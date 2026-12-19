@@ -80,6 +80,8 @@ pub struct WorkTree {
     pub tree_id: String,
     pub dirty_paths: Vec<String>,
     pub layer_heads: BTreeMap<String, String>,
+    /// The line instance this input was captured from, read under its workspace lock.
+    pub storage_key: Option<String>,
     pub(crate) edits: Option<(Entries, Entries)>,
     _pin: RunPin,
 }
@@ -812,16 +814,10 @@ impl Repo {
         Ok(files.into_iter().collect())
     }
 
-    /// Regular files only. Build-cache timestamp updates must not follow symlinks or gitlinks.
-    pub fn committed_source_blobs(&self, commit: &str) -> Result<Vec<(String, GitOid)>> {
-        Ok(self.read_commit_git_entries(commit)?.into_iter()
-            .filter(|(_, leaf)| !leaf.is_symlink() && !leaf.is_gitlink())
-            .map(|(path, leaf)| (path, leaf.oid)).collect())
-    }
-
-    pub fn committed_symlinks(&self, commit: &str) -> Result<HashSet<String>> {
-        Ok(self.read_commit_git_entries(commit)?.into_iter()
-            .filter(|(_, leaf)| leaf.is_symlink()).map(|(path, _)| path).collect())
+    /// Every committed file and link of `commit`, from one walk: path → (blob, whether it is a link).
+    pub fn committed_tree(&self, commit: &str) -> Result<BTreeMap<String, (GitOid, bool)>> {
+        Ok(self.read_commit_git_entries(commit)?.into_iter().filter(|(_, leaf)| !leaf.is_gitlink())
+            .map(|(path, leaf)| (path, (leaf.oid, leaf.is_symlink()))).collect())
     }
 
     /// Encrypt and write a flat map of private layer files into `~/.layr/objects/blobs/`.
@@ -850,7 +846,7 @@ impl Repo {
                     kind,
                     mode: f.mode,
                     size: f.bytes.len() as u64,
-                    mtime: f.mtime,
+                    mtime: f.mtime, mtime_nsec: 0, epoch_mtime: false,
                     git_oid: None,
                     object_id: Some(blob_id),
                     symlink_target: f.symlink.then(|| String::from_utf8_lossy(&f.bytes).to_string()),
@@ -2085,7 +2081,7 @@ impl Repo {
             .iter()
             .map(|l| (l.name.clone(), BTreeMap::new()))
             .collect();
-        self.walk_workspace(line, &layers, &[], |rel, owner, path, meta| {
+        self.walk_workspace(line, &layers, &[], None, |rel, owner, path, meta| {
             by_layer.entry(owner).or_default().insert(rel, FlatFile::read(path, meta)?);
             Ok(())
         })?;
@@ -2093,17 +2089,26 @@ impl Repo {
     }
 
     pub fn status(&self, line_name: &str) -> Result<StatusReport> {
-        self.status_with_live(line_name, |_| None)
+        self.status_with_options(line_name, true, |_| None, None)
     }
 
-    pub fn status_with_live(&self, line_name: &str, live: impl Fn(&str) -> Option<HashSet<String>>) -> Result<StatusReport> {
-        self.status_with_options(line_name, true, live)
+    /// Map each layer head of `line` to its committed tree ID.
+    pub fn line_head_trees(&self, line: &LineRecord) -> Result<BTreeMap<String, String>> {
+        line.layer_heads.iter()
+            .map(|(layer, oid)| Ok((layer.clone(), self.get_commit(oid)?.context("missing head commit")?.tree_id)))
+            .collect()
     }
 
-    pub fn status_with_options(&self, line_name: &str, all_overlaps: bool, live: impl Fn(&str) -> Option<HashSet<String>>) -> Result<StatusReport> {
+    /// `live` lists another LayrFS line's dirty paths. `own` is what a live LayrFS host reports for
+    /// this line: when its lower trees are the line's heads, only the paths it lists are read.
+    pub fn status_with_options(
+        &self, line_name: &str, all_overlaps: bool, live: impl Fn(&str) -> Option<HashSet<String>>, own: Option<LiveLower>,
+    ) -> Result<StatusReport> {
         self.repair_pending_workspace(line_name)?;
         let line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
-        let (changes_by_layer, all_dirty) = self.status_fast_native(&line)?;
+        let own = own.filter(|o| line.mount_kind == "fuse" && self.line_head_trees(&line).is_ok_and(|h| h == o.trees)).map(|o| o.dirty);
+        let scan = self.scan_layers_against(&line, &self.effective_layers_for_line(Path::new(&line.path))?, None, own.as_ref())?;
+        let (changes_by_layer, all_dirty) = (scan.changes, scan.dirty);
 
         // This is a last-observed hint for listing and offline lines only.
         if line.dirty_paths != all_dirty {
@@ -2177,7 +2182,7 @@ impl Repo {
         let line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
         let root = Path::new(&line.path);
         if base.is_some() && line.mount_kind == "lazy" { bail!("cannot diff against an unavailable workspace"); }
-        let scan = self.scan_layers_against(&line, &self.effective_layers_for_line(root)?, base.as_ref())?;
+        let scan = self.scan_layers_against(&line, &self.effective_layers_for_line(root)?, base.as_ref(), None)?;
         for (name, items) in scan.changes {
             if layer.is_some_and(|l| l != name) || items.is_empty() { continue; }
             let head = base.as_ref().map(|c| &c.oid).or_else(|| line.layer_heads.get(&name));
@@ -2275,7 +2280,10 @@ impl Repo {
             bail!("input_changed: workspace changed while capturing the tree");
         }
         let tree_id = self.write_git_tree_from_entries(&entries)?.to_hex();
-        self.pin_tree(tree_id, line.layer_heads, dirty_paths)
+        let storage_key = line.storage_key().to_owned();
+        let mut tree = self.pin_tree(tree_id, line.layer_heads, dirty_paths)?;
+        tree.storage_key = Some(storage_key);
+        Ok(tree)
     }
 
     /// Keep a detached revision reachable while a local check is queued or running.
@@ -2288,7 +2296,7 @@ impl Repo {
     /// The caller holds the shared snapshot barrier through object creation and pinning.
     pub(crate) fn pin_tree(&self, tree_id: String, layer_heads: BTreeMap<String, String>, dirty_paths: Vec<String>) -> Result<WorkTree> {
         let pin = self.pin_run_roots("tree", &(&tree_id, &layer_heads))?;
-        Ok(WorkTree { tree_id, layer_heads, dirty_paths, edits: None, _pin: pin })
+        Ok(WorkTree { tree_id, layer_heads, dirty_paths, storage_key: None, edits: None, _pin: pin })
     }
 
     /// The caller holds the shared snapshot barrier from ingestion through pinning.

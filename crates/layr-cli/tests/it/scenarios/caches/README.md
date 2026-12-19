@@ -1,4 +1,4 @@
-# Caches: Workspace Build Caches, Adapters, Actions & Retest
+# Caches: Workspace Build Caches, Adapters & Actions
 
 ## Areas
 

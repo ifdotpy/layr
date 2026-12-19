@@ -21,7 +21,7 @@ inputs:
     required: false
     default: 'setup'
   enable-layr-cc:
-    description: 'Expose layr-cc symlink and export RUSTC_WRAPPER=layr-cc'
+    description: 'Expose the layr-cc symlink for C/C++ compiler wrapping'
     required: false
     default: 'true'
   cache-name:
@@ -38,21 +38,18 @@ runs:
       env:
         LAYR_VERSION: ${{ inputs.version }}
         LAYR_CLOUD_URL: ${{ inputs.cloud-url }}
+        INPUT_ENABLE_LAYR_CC: ${{ inputs.enable-layr-cc }}
       run: |
         set -euo pipefail
         mkdir -p "${HOME}/.local/bin"
         if ! command -v layr >/dev/null 2>&1; then
-          if [ "${LAYR_VERSION}" = "latest" ]; then
-            curl -fsSL "${LAYR_CLOUD_URL}/p/layr/install.sh" | sh -s -- --prefix "${HOME}/.local"
-          else
-            curl -fsSL "${LAYR_CLOUD_URL}/p/layr/install.sh" | sh -s -- --prefix "${HOME}/.local" --version "${LAYR_VERSION}"
-          fi
+          # The installer reads LAYR_VERSION and installs into LAYR_INSTALL_DIR (default ~/.local/bin).
+          curl -fsSL "${LAYR_CLOUD_URL}/p/layr/install.sh" | LAYR_INSTALL_DIR="${HOME}/.local/bin" sh
         fi
         echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
-        if [ "${{ inputs.enable-layr-cc }}" = "true" ]; then
+        if [ "${INPUT_ENABLE_LAYR_CC}" = "true" ]; then
           LAYR_BIN="$(command -v layr || echo "${HOME}/.local/bin/layr")"
           ln -sf "${LAYR_BIN}" "${HOME}/.local/bin/layr-cc"
-          echo "RUSTC_WRAPPER=layr-cc" >> "${GITHUB_ENV}"
         fi
         "${HOME}/.local/bin/layr" version || layr version
 
@@ -70,10 +67,11 @@ runs:
         REMOTE_URL="${LAYR_CLOUD_URL%/}/v2/p/${LAYR_PROJECT}"
         layr remote add --local cloud "${REMOTE_URL}" --caches auto --layer main || true
         layr pull cloud --caches || true
+        # Warm declared caches (best-effort on cold start).
         if [ -n "${LAYR_CACHE_NAME}" ]; then
-          layr cache warm "${LAYR_CACHE_NAME}" || true
+          layr --json cache warm "${LAYR_CACHE_NAME}" || true
         else
-          layr cache warm || true
+          layr --json cache warm || true
         fi
 
     - name: Save and push warm build caches to Layr Cloud
@@ -87,8 +85,13 @@ runs:
         set -euo pipefail
         export PATH="${HOME}/.local/bin:${PATH}"
         if [ -n "${LAYR_CACHE_NAME}" ]; then
-          layr cache save "${LAYR_CACHE_NAME}"
+          SAVE_JSON="$(layr --json cache save "${LAYR_CACHE_NAME}")"
         else
-          layr cache save
+          SAVE_JSON="$(layr --json cache save)"
         fi
-        layr push cloud --caches
+        echo "${SAVE_JSON}"
+        if printf '%s\n' "${SAVE_JSON}" | grep -Eq '"tree"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]+"'; then
+          layr push cloud --caches
+        else
+          echo "::warning::Layr skipped saving caches (no cache entry published); see JSON output above."
+        fi

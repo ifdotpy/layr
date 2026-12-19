@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -2039,19 +2039,20 @@ pub(crate) fn merge_meta_snapshots(
             base.refs.push(r.clone());
         }
     }
-    // Cache entries
+    // Cache entries (deduplicating clean `<tc>` and partial `v3/<tc>` siblings by `created_at`)
     for ce in &incoming.cache_entries {
-        if let Some(ex) = base.cache_entries.iter_mut().find(|x| {
-            x.commit_oid == ce.commit_oid
-                && x.cache_name == ce.cache_name
-                && x.os == ce.os
-                && x.arch == ce.arch
-                && x.toolchain == ce.toolchain
-        }) {
-            *ex = ce.clone();
-        } else {
-            base.cache_entries.push(ce.clone());
-        }
+        let raw = layr_cache::raw_toolchain(&ce.toolchain);
+        let newer = base.cache_entries.iter().any(|x| {
+            x.commit_oid == ce.commit_oid && x.cache_name == ce.cache_name && x.os == ce.os && x.arch == ce.arch
+                && layr_cache::raw_toolchain(&x.toolchain) == raw
+                && (x.created_at, x.toolchain == raw) > (ce.created_at, ce.toolchain == raw)
+        });
+        if newer { continue; }
+        base.cache_entries.retain(|x| {
+            !(x.commit_oid == ce.commit_oid && x.cache_name == ce.cache_name && x.os == ce.os && x.arch == ce.arch
+                && layr_cache::raw_toolchain(&x.toolchain) == raw)
+        });
+        base.cache_entries.push(ce.clone());
     }
     // Action cache entries
     for ac in &incoming.action_cache {
@@ -2098,7 +2099,7 @@ pub fn prune_meta_snapshot_caches(meta: &mut ProjectMetaSnapshot, max_keep: usiz
             ce.cache_name.clone(),
             ce.os.clone(),
             ce.arch.clone(),
-            ce.toolchain.clone(),
+            layr_cache::raw_toolchain(&ce.toolchain).to_owned(),
         );
         groups.entry(key).or_default().push(ce);
     }
@@ -2152,25 +2153,25 @@ impl StreamWarmReport {
 struct StreamFileDest {
     path: PathBuf,
     mode: u32,
-    mtime: i64,
+    mtime: Option<SystemTime>,
 }
 
-fn apply_stream_file_meta(f: &fs::File, dest: &StreamFileDest) {
+fn apply_stream_file_meta(f: &fs::File, dest: &StreamFileDest) -> Result<()> {
     #[cfg(unix)]
     {
         let perm = if dest.mode != 0 { dest.mode & 0o777 } else { 0o644 };
         let _ = f.set_permissions(fs::Permissions::from_mode(perm));
     }
-    if dest.mtime > 0 {
-        let _ = f.set_modified(UNIX_EPOCH + Duration::from_secs(dest.mtime as u64));
+    if let Some(time) = dest.mtime {
+        layr_objects::fsutil::set_mtime(f, time).with_context(|| format!("set mtime of {}", dest.path.display()))?;
     }
+    Ok(())
 }
 
 fn write_streamed_file(dest: &StreamFileDest, bytes: &[u8]) -> Result<()> {
     let mut f = fs::File::create(&dest.path).with_context(|| format!("create {}", dest.path.display()))?;
     f.write_all(bytes).with_context(|| format!("write {}", dest.path.display()))?;
-    apply_stream_file_meta(&f, dest);
-    Ok(())
+    apply_stream_file_meta(&f, dest)
 }
 
 fn decode_and_write_streamed_blob(
@@ -2323,8 +2324,15 @@ pub fn stream_fetch_and_warm_cache(
     let t_total = Instant::now();
     let workspace = fs::canonicalize(workspace)
         .with_context(|| format!("canonicalize workspace {}", workspace.display()))?;
+    if cache_path.contains('\\') {
+        bail!("invalid cache path '{cache_path}': backslashes are not allowed");
+    }
     Repo::validate_workspace_rel_path(&workspace, cache_path)?;
-    let target_dir = workspace.join(cache_path);
+    let norm_path = layr_core::normalize_repo_path(cache_path.trim_end_matches('/'))?;
+    if norm_path.is_empty() || norm_path == "." {
+        bail!("invalid cache path '{cache_path}'");
+    }
+    let target_dir = workspace.join(&norm_path);
 
     // 1. Resolve Git HEAD + ordered ancestors directly from the existing checkout (~15ms).
     let rev_out = Command::new("git")
@@ -2381,18 +2389,20 @@ pub fn stream_fetch_and_warm_cache(
             }
         };
 
-    // 3. Match nearest warm cache entry for current (os, arch, toolchain).
+    // 3. Match nearest warm cache entry for current (os, arch, toolchain), accepting both
+    // clean unprefixed rows and `v<N>/` rows carrying obligations.
     let platform = PlatformKey::for_workspace(adapter_name, &workspace);
     if !platform.known() { bail!("toolchain_unavailable: cannot verify adapter '{adapter_name}'"); }
+    let ver_tc = platform.versioned_toolchain();
     let mut by_commit: HashMap<&str, &crate::protocol::CacheEntryRecord> = HashMap::new();
     for ce in &snap.cache_entries {
         if (ce.cache_name == cache_name || ce.cache_name == cache_path)
             && ce.os == platform.os
             && ce.arch == platform.arch
-            && ce.toolchain == platform.toolchain
+            && (ce.toolchain == platform.toolchain || ce.toolchain == ver_tc)
         {
             match by_commit.get(ce.commit_oid.as_str()) {
-                Some(prev) if prev.created_at >= ce.created_at => {}
+                Some(prev) if (prev.created_at, prev.toolchain == platform.toolchain) >= (ce.created_at, ce.toolchain == platform.toolchain) => {}
                 _ => {
                     by_commit.insert(ce.commit_oid.as_str(), ce);
                 }
@@ -2447,8 +2457,8 @@ pub fn stream_fetch_and_warm_cache(
         async move {
             // 4a. BFS walk cache directory Tree blobs in parallel waves.
             let mut pending_dirs: Vec<(ObjectId, PathBuf)> = vec![(root_tree_id, tmp_dir.clone())];
-            let mut dirs_to_create: Vec<PathBuf> = Vec::new();
-            let mut symlinks: Vec<(PathBuf, String)> = Vec::new();
+            let mut dirs_to_create: Vec<(PathBuf, Option<SystemTime>)> = Vec::new();
+            let mut symlinks: Vec<(PathBuf, String, Option<SystemTime>)> = Vec::new();
             let mut file_dests: HashMap<ObjectId, Vec<StreamFileDest>> = HashMap::new();
 
             while !pending_dirs.is_empty() {
@@ -2486,13 +2496,13 @@ pub fn stream_fetch_and_warm_cache(
                         match te.kind {
                             EntryKind::Dir => {
                                 if let Some(sub) = te.object_id {
-                                    dirs_to_create.push(p.clone());
+                                    dirs_to_create.push((p.clone(), te.modified()?));
                                     pending_dirs.push((sub, p));
                                 }
                             }
                             EntryKind::Symlink => {
                                 if let Some(target) = &te.symlink_target {
-                                    symlinks.push((p, target.clone()));
+                                    symlinks.push((p, target.clone(), te.modified()?));
                                 }
                             }
                             EntryKind::File | EntryKind::Executable | EntryKind::Conflict => {
@@ -2500,7 +2510,7 @@ pub fn stream_fetch_and_warm_cache(
                                     file_dests.entry(oid).or_default().push(StreamFileDest {
                                         path: p,
                                         mode: te.mode,
-                                        mtime: te.mtime,
+                                        mtime: te.modified()?,
                                     });
                                 }
                             }
@@ -2510,15 +2520,18 @@ pub fn stream_fetch_and_warm_cache(
             }
 
             // 4b. Create all directories and symlinks inside staging dir.
-            for d in &dirs_to_create {
+            for (d, _) in &dirs_to_create {
                 fs::create_dir_all(d)?;
             }
-            for (link_path, link_target) in &symlinks {
+            for (link_path, link_target, time) in &symlinks {
                 if link_path.symlink_metadata().is_ok() {
                     let _ = fs::remove_file(link_path);
                 }
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(link_target, link_path)?;
+                if let Some(time) = time {
+                    layr_objects::fsutil::set_link_mtime(link_path, *time).with_context(|| format!("set mtime of {}", link_path.display()))?;
+                }
             }
 
             // 4c. Stream all unique file blobs in parallel waves directly to disk (ZERO pool write!).
@@ -2598,13 +2611,19 @@ pub fn stream_fetch_and_warm_cache(
                                 f.write_all(part)?;
                                 bw.fetch_add(part.len() as u64, Ordering::Relaxed);
                             }
-                            apply_stream_file_meta(&f, dest);
+                            apply_stream_file_meta(&f, dest)?;
                         }
                     }
                     Ok(())
                 })
                 .await
                 .map_err(|e| anyhow!("assemble chunked file panicked: {e}"))??;
+            }
+            // 4e. Directory times, deepest first, once nothing is written into them any more.
+            for (d, time) in dirs_to_create.iter().rev() {
+                if let Some(time) = time {
+                    layr_objects::fsutil::set_mtime(&fs::File::open(d)?, *time).with_context(|| format!("set mtime of {}", d.display()))?;
+                }
             }
             Ok(())
         }
@@ -2618,9 +2637,10 @@ pub fn stream_fetch_and_warm_cache(
 
     let t_reloc = Instant::now();
     let (warm_hit, exact_hit, cold_fallback, diagnostic) = match layr_cache::store::install_git_cache(
-        &tmp_dir, &workspace, cache_path, adapter_name, entry.baseline_mtime, &entry.commit_oid, &head_oid,
+        &tmp_dir, &workspace, &layr_core::CacheDecl { path: norm_path.clone(), adapter: adapter_name.into(), history: None, limit_gb: None },
+        &PlatformKey::exact(&entry.os, &entry.arch, &entry.toolchain), entry.baseline_mtime, &entry.commit_oid, &head_oid,
     ) {
-        Ok(()) => (true, exact_hit, false, None),
+        Ok(diag) => (true, exact_hit, false, diag),
         Err(err) => {
             let _ = fs::remove_dir_all(&tmp_dir);
             (false, false, true, Some(format!("cache restore failed: {err:#}")))
@@ -2659,5 +2679,30 @@ mod git_url_tests {
             let parsed = RemoteTransport::parse(url).map(|t| t.is_git()).unwrap_or(false);
             assert_eq!(layr_core::git_remotes::is_git_remote_url(url), parsed, "{url}");
         }
+    }
+
+    #[test]
+    fn dual_key_sync_merge_and_prune_share_bucket_and_replace_older_sibling() {
+        let mk = |oid: &str, tc: &str, created: i64| crate::protocol::CacheEntryRecord {
+            commit_oid: oid.into(), cache_name: "target".into(), os: "linux".into(), arch: "x86_64".into(),
+            toolchain: tc.into(), tree_id: format!("t-{oid}-{created}"), baseline_mtime: 100, bytes: 10,
+            created_at: created, last_used_at: created,
+        };
+        let mut base = crate::protocol::ProjectMetaSnapshot {
+            cache_entries: vec![mk("c1", "v3/rustc", 105), mk("c2", "rustc", 90)],
+            ..Default::default()
+        };
+        let incoming = crate::protocol::ProjectMetaSnapshot {
+            cache_entries: vec![mk("c1", "rustc", 200)],
+            ..Default::default()
+        };
+        base = super::merge_meta_snapshots(base, &incoming);
+        assert_eq!(base.cache_entries.len(), 2);
+        let c1 = base.cache_entries.iter().find(|c| c.commit_oid == "c1").unwrap();
+        assert_eq!((c1.toolchain.as_str(), c1.created_at), ("rustc", 200));
+        base.cache_entries.push(mk("c3", "v3/rustc", 150));
+        super::prune_meta_snapshot_caches(&mut base, 1);
+        assert_eq!(base.cache_entries.len(), 1);
+        assert_eq!(base.cache_entries[0].commit_oid, "c1");
     }
 }

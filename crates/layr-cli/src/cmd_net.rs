@@ -923,10 +923,11 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
     let vfs_info = if cfg!(target_os = "macos") {
         "macOS FSKit (single-volume ProjectVfs via liblayr_vfs_fskit.a + native host caches)"
     } else if cfg!(target_os = "linux") {
-        match (PathBuf::from("/dev/fuse").exists(), layr_vfs_fuse::fuse_uring_available()) {
-            (true, true) => "Linux FUSE3 (/dev/fuse present, io_uring=enabled, --no-open)",
-            (true, false) => "Linux FUSE3 (/dev/fuse present, /dev/fuse fallback, --no-open)",
-            (false, _) => "Linux FUSE3 (/dev/fuse missing -> native materialized workspace fallback)",
+        match (PathBuf::from("/dev/fuse").exists(), layr_vfs_fuse::fuse_direct_io_mmap_available(), layr_vfs_fuse::fuse_uring_available()) {
+            (true, true, true) => "Linux FUSE3 (/dev/fuse present, direct-io-mmap=ok, io_uring=enabled)",
+            (true, true, false) => "Linux FUSE3 (/dev/fuse present, direct-io-mmap=ok, /dev/fuse fallback)",
+            (true, false, _) => "Linux FUSE3 (kernel < 6.6 lacks FUSE_DIRECT_IO_ALLOW_MMAP -> native materialized workspace fallback)",
+            (false, _, _) => "Linux FUSE3 (/dev/fuse missing -> native materialized workspace fallback)",
         }
     } else {
         "native materialized workspace"

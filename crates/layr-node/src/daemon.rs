@@ -188,6 +188,10 @@ pub struct NodeHealthResponse {
     pub hotset_prefetched_chunks: u64,
     #[serde(default = "default_health_block_backend")]
     pub block_backend: String,
+    /// The daemon attaches only raw images (`noop` toolchain) by name. An older daemon also
+    /// attached build images, which carry no build evidence.
+    #[serde(default)]
+    pub raw_images_by_name: bool,
 }
 
 enum AttachedBlockDevice {
@@ -336,8 +340,11 @@ impl DaemonState {
 
         let snap = self.fetch_meta_snapshot(&req.project, peer_url, s3_url)?;
         let mut by_commit: HashMap<&str, &layr_net::CacheEntryRecord> = HashMap::new();
+        // Only raw images (`cache save-ext4`) attach by name. A build image carries no checked build
+        // evidence yet, so it attaches only by an explicit tree id.
+        let raw = layr_cache::PlatformKey::for_adapter("noop").toolchain;
         for ce in &snap.cache_entries {
-            if ce.cache_name == cache_name {
+            if ce.cache_name == cache_name && ce.toolchain == raw {
                 match by_commit.get(ce.commit_oid.as_str()) {
                     Some(prev) if prev.created_at >= ce.created_at => {}
                     _ => {
@@ -351,7 +358,7 @@ impl DaemonState {
             .iter()
             .find_map(|oid| by_commit.get(oid.as_str()).copied())
             .or_else(|| by_commit.values().copied().max_by_key(|ce| ce.created_at))
-            .ok_or_else(|| anyhow!("no warm '{cache_name}' entry found for project '{}'", req.project))?;
+            .ok_or_else(|| anyhow!("no raw image '{cache_name}' found for project '{}'; attach a build image with --tree-id", req.project))?;
 
         Ok((
             ObjectId::from_hex(&matched.tree_id)?,
@@ -1058,6 +1065,7 @@ impl DaemonState {
             block_backend: resolve_block_backend(self.cfg.block_backend)
                 .as_str()
                 .to_string(),
+            raw_images_by_name: true,
         }
     }
 }

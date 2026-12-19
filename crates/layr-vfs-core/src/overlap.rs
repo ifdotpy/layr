@@ -5,7 +5,7 @@
 //! Git fsmonitor queries in `O(dirty)` without scanning 400k-file trees or running OS
 //! directory watchers.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -178,69 +178,20 @@ impl OverlapRegistry {
         out
     }
 
-    /// Return sorted line names currently holding dirty edits on `rel_path` (excluding `exclude_line`).
+    /// Return sorted line names that touched `rel_path` or any ancestor directory of `rel_path`
+    /// (excluding `exclude_line`): candidates, not confirmed changes (catches renamed directories).
     pub fn lines_for_path(&self, rel_path: &str, exclude_line: Option<&str>) -> Vec<String> {
         let g = self.inner.read().unwrap();
-        let mut out: Vec<String> = g
-            .path_to_lines
-            .get(rel_path)
-            .map(|lines| {
-                lines
-                    .iter()
-                    .filter(|l| Some(l.as_str()) != exclude_line)
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        out.sort();
-        out
-    }
-
-    /// Compute overlapping dirty files between `line_name` and all other active lines
-    /// strictly in `O(dirty_files_in_this_line)`.
-    ///
-    /// Returns deterministically sorted `Vec<(other_line_name, sorted_overlapping_paths)>`.
-    pub fn overlaps_for(&self, line_name: &str) -> Vec<(String, Vec<String>)> {
-        let g = self.inner.read().unwrap();
-        let my_paths = match g.line_to_paths.get(line_name) {
-            Some(p) if !p.is_empty() => p,
-            _ => return Vec::new(),
-        };
-
-        let mut by_other: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for path in my_paths {
-            if let Some(lines) = g.path_to_lines.get(path) {
-                for other in lines {
-                    if other != line_name {
-                        by_other
-                            .entry(other.clone())
-                            .or_default()
-                            .push(path.clone());
-                    }
+        let mut seen = HashSet::new();
+        for probe in std::iter::successors(Some(rel_path), |p| p.rfind('/').map(|i| &p[..i])) {
+            if let Some(lines) = g.path_to_lines.get(probe) {
+                for l in lines {
+                    if Some(l.as_str()) != exclude_line { seen.insert(l.clone()); }
                 }
             }
         }
-
-        by_other
-            .into_iter()
-            .map(|(other, mut paths)| {
-                paths.sort();
-                (other, paths)
-            })
-            .collect()
-    }
-
-    /// Return all paths currently touched by 2 or more lines (`path -> sorted line names`).
-    pub fn all_overlaps(&self) -> BTreeMap<String, Vec<String>> {
-        let g = self.inner.read().unwrap();
-        let mut out = BTreeMap::new();
-        for (path, lines) in &g.path_to_lines {
-            if lines.len() >= 2 {
-                let mut sorted: Vec<String> = lines.iter().cloned().collect();
-                sorted.sort();
-                out.insert(path.clone(), sorted);
-            }
-        }
+        let mut out: Vec<String> = seen.into_iter().collect();
+        out.sort();
         out
     }
 }
@@ -358,9 +309,15 @@ impl FsMonitorLog {
     ///
     /// Returns `(new_token, sorted_changed_paths)`.
     pub fn fsmonitor_since(&self, token: u64) -> (u64, Vec<String>) {
+        let (now, out, _) = self.since(token);
+        (now, out)
+    }
+
+    /// `fsmonitor_since`, and whether the answer is a full one (no token, or one before a reset).
+    fn since(&self, token: u64) -> (u64, Vec<String>, bool) {
         let g = self.inner.lock().unwrap();
         let now = self.clock.load(Ordering::Acquire);
-        let full = token == 0 || token < g.reset_clock;
+        let full = token == 0 || token < g.reset_clock || token > now;
         let mut out: Vec<String> = g
             .changes
             .iter()
@@ -373,30 +330,40 @@ impl FsMonitorLog {
             })
             .collect();
         out.sort();
-        (now, out)
+        (now, out, full)
     }
 
     /// Git `fsmonitor--daemon` / hook v2 string token wrapper (`"layr:<gen>:<clock>"`).
-    /// Legacy `"0"` or `"layr:<clock>"` tokens (or tokens from another mount generation)
-    /// trigger a full rescan so a restarted mount can never match an older token.
+    /// `"0"` asks for every recorded path. Legacy `"layr:<clock>"` tokens, tokens from another mount
+    /// generation and tokens older than a reset also get Git's trivial response `/` (everything may
+    /// have changed), so a restarted or reset mount never answers for an interval it lost.
     pub fn fsmonitor_query_v2(&self, token: &str) -> (String, Vec<String>) {
-        let trimmed = token.trim();
-        let parsed = trimmed
-            .strip_prefix("layr:")
-            .and_then(|rest| rest.split_once(':'))
-            .and_then(|(g, c)| {
-                let gen_id = g.parse::<u64>().ok()?;
-                (gen_id == self.generation).then(|| c.parse::<u64>().ok()).flatten()
-            })
-            .unwrap_or(0);
-        let (new_tok, paths) = self.fsmonitor_since(parsed);
+        let parsed = fsmonitor_position(token.trim()).filter(|(g, _)| *g == self.generation).map_or(0, |(_, clock)| clock);
+        let (new_tok, mut paths, full) = self.since(parsed);
+        if full && token.trim() != "0" { paths.insert(0, "/".into()); }
         (format!("layr:{}:{new_tok}", self.generation), paths)
     }
+}
+
+/// A change log position `layr:<generation>:<clock>`, in decimal digits. Any other form is not
+/// a position.
+pub fn fsmonitor_position(token: &str) -> Option<(u64, u64)> {
+    let (generation, clock) = token.strip_prefix("layr:")?.split_once(':')?;
+    let number = |s: &str| s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse().ok()).flatten();
+    Some((number(generation)?, number(clock)?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_well_formed_token_is_a_change_log_position() {
+        assert_eq!(fsmonitor_position("layr:3:17"), Some((3, 17)));
+        for bad in ["0", "layr:3", "layr:3:", "layr:+3:1", "layr:3:1:2", "layr:-1:2", "git:3:1", " layr:3:1"] {
+            assert_eq!(fsmonitor_position(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn overlap_radar_and_fsmonitor_o_dirty() {
@@ -406,14 +373,9 @@ mod tests {
         reg.mark_dirty("b", "src/shared.rs");
         reg.mark_dirty("b", "src/only_b.rs");
 
-        assert_eq!(
-            reg.overlaps_for("a"),
-            vec![("b".to_string(), vec!["src/shared.rs".to_string()])]
-        );
-        assert_eq!(
-            reg.overlaps_for("b"),
-            vec![("a".to_string(), vec!["src/shared.rs".to_string()])]
-        );
+        assert_eq!(reg.lines_for_path("src/shared.rs", Some("a")), vec!["b"]);
+        assert_eq!(reg.lines_for_path("src/shared.rs", Some("b")), vec!["a"]);
+        assert!(reg.lines_for_path("src/main.rs", Some("a")).is_empty());
 
         let log = FsMonitorLog::new();
         let t0 = log.current_token();
@@ -436,19 +398,37 @@ mod tests {
         assert!(tok.starts_with(&format!("layr:{}:", other.generation)));
     }
 
+    /// Only a position this log issued, after its last reset, answers for an interval. Anything
+    /// else gets Git's trivial response `/`, and `0` gets every recorded path.
+    #[test]
+    fn fsmonitor_answers_only_for_its_own_positions() {
+        let log = FsMonitorLog::new();
+        log.record_change("a");
+        let (token, _) = log.fsmonitor_query_v2("0");
+        assert_eq!(log.fsmonitor_query_v2("0").1, ["a"]);
+        log.record_change("b");
+        assert_eq!(log.fsmonitor_query_v2(&token).1, ["b"]);
+        let generation = log.generation;
+        for stale in ["layr:1", "layr:x:1", &format!("layr:{}:1", generation + 1), &format!("layr:{generation}:999")] {
+            assert_eq!(log.fsmonitor_query_v2(stale).1[0], "/", "{stale}");
+        }
+        log.record_reset(["c"]);
+        assert_eq!(log.fsmonitor_query_v2(&token).1, ["/", "a", "b", "c"]);
+    }
+
     #[test]
     fn dirty_listener_receives_monotonic_seq_and_queries_registry_without_deadlock() {
         let reg = Arc::new(OverlapRegistry::new());
         assert_eq!(reg.dirty_seq(), 0);
 
-        let observed: Arc<Mutex<Vec<(String, String, u64, Vec<String>, Vec<(String, Vec<String>)>)>>> =
+        let observed: Arc<Mutex<Vec<(String, String, u64, Vec<String>, Vec<String>)>>> =
             Arc::new(Mutex::new(Vec::new()));
 
         let reg_cb = reg.clone();
         let obs_cb = observed.clone();
         reg.set_dirty_listener(Some(Arc::new(move |line, path, seq| {
             let dirty = reg_cb.dirty_paths_for(line);
-            let overlaps = reg_cb.overlaps_for(line);
+            let overlaps = reg_cb.lines_for_path(path, Some(line));
             obs_cb
                 .lock()
                 .unwrap()
@@ -481,15 +461,12 @@ mod tests {
         assert_eq!(events[1].1, "src/lib.rs");
         assert_eq!(events[1].2, 2);
         assert_eq!(events[1].3, vec!["src/lib.rs".to_string()]);
-        assert_eq!(
-            events[1].4,
-            vec![("line-a".to_string(), vec!["src/lib.rs".to_string()])]
-        );
+        assert_eq!(events[1].4, vec!["line-a".to_string()]);
 
         assert_eq!(events[2].0, "line-a");
         assert_eq!(events[2].1, "src/lib.rs");
         assert_eq!(events[2].2, 3);
         assert!(events[2].3.is_empty());
-        assert!(events[2].4.is_empty());
+        assert_eq!(events[2].4, vec!["line-b".to_string()]);
     }
 }

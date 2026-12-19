@@ -90,9 +90,13 @@ pub struct OverlaySnapshot {
     pub root_opaque: bool,
     pub root_whiteouts: HashSet<String>,
     pub root_mode: u32,
-    pub root_mtime: i64,
+    /// `(secs, nsec)`, and whether it was set rather than taken from the lower layers.
+    pub root_mtime: (i64, u32),
+    pub root_explicit_mtime: bool,
     pub entries: Vec<SnapshotEntry>,
     pub dirty_paths: HashSet<String>,
+    pub managed_links: BTreeMap<String, String>,
+    pub managed_link_ids: BTreeMap<String, u64>,
 }
 
 /// Manages `<state_dir>/epochs/` directories, CoW upper files, and checkpoint snapshots.
@@ -231,6 +235,11 @@ impl EpochManager {
         Ok(snap)
     }
 
+    /// Return `(active_epoch, next_epoch_id)` without mutating state.
+    pub fn peek_checkpoint(&self) -> (u64, u64) {
+        (self.active_epoch, self.next_epoch_id)
+    }
+
     /// Freeze the current active epoch with `snapshot` and open a fresh writable epoch on top.
     /// Returns the frozen checkpoint epoch ID.
     pub fn push_checkpoint(&mut self, snapshot: OverlaySnapshot) -> VfsResult<u64> {
@@ -245,6 +254,12 @@ impl EpochManager {
     pub fn replay_push_checkpoint(&mut self, epoch_id: u64, snapshot: OverlaySnapshot) -> VfsResult<()> {
         self.freeze_snapshot(epoch_id, snapshot);
         self.activate_epoch(epoch_id.saturating_add(1))
+    }
+
+    /// Return the snapshot for `target_epoch` and the next active epoch ID without mutating state.
+    pub fn peek_rollback(&self, target_epoch: u64) -> VfsResult<(OverlaySnapshot, u64)> {
+        let snap = self.snapshots.get(&target_epoch).ok_or(VfsError::NotFound)?.clone();
+        Ok((snap, self.next_epoch_id))
     }
 
     /// Roll back to `target_epoch`, discarding snapshots newer than `target_epoch` and
@@ -301,7 +316,7 @@ impl EpochManager {
     /// Clone all epochs CoW to `dst_state_dir/epochs` (`< 1 ms` via APFS `clonefile` / Linux `FICLONE`).
     pub fn fork_epochs_to(&self, dst_state_dir: &Path) -> VfsResult<()> {
         let dst_epochs = dst_state_dir.join("epochs");
-        reflink_dir(&self.epochs_dir, &dst_epochs)?;
+        reflink_dir(&self.epochs_dir, &dst_epochs, false)?;
         Ok(())
     }
 
@@ -311,17 +326,13 @@ impl EpochManager {
         self.snapshots.clear();
     }
 
-    /// Clear all epochs and restart cleanly at epoch 0 (used on `switch_base(..., reset_upper = true)`).
-    pub fn reset_all(&mut self) -> VfsResult<()> {
+    /// Stage a fresh epoch without deleting old epoch directories yet, returning old paths to
+    /// remove ONLY AFTER the compacted journal is durably published.
+    pub fn reset_all(&mut self) -> VfsResult<Vec<PathBuf>> {
+        let mut obsolete = Vec::new();
         if self.epochs_dir.is_dir() {
             for entry in fs::read_dir(&self.epochs_dir)? {
-                let entry = entry?;
-                let p = entry.path();
-                if p.is_dir() {
-                    let _ = fs::remove_dir_all(&p);
-                } else {
-                    let _ = fs::remove_file(&p);
-                }
+                obsolete.push(entry?.path());
             }
         }
         self.snapshots.clear();
@@ -332,7 +343,7 @@ impl EpochManager {
         self.next_epoch_id = fresh.saturating_add(1);
         self.active_epoch = fresh;
         self.ensure_epoch_dir(fresh)?;
-        Ok(())
+        Ok(obsolete)
     }
 
     pub fn ensure_epoch_dir(&self, epoch_id: u64) -> VfsResult<PathBuf> {

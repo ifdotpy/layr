@@ -89,3 +89,129 @@ path = "b"
     fs::remove_dir_all(&home)?;
     Ok(())
 }
+
+/// A graph restored from an older commit is published for HEAD, by a check or a manual save,
+/// only with every input changed since its commit: a fork rebuilds what they changed.
+#[test]
+fn a_restored_graph_publishes_for_head_with_its_changed_inputs() -> anyhow::Result<()> {
+    if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipping: ninja unavailable");
+        return Ok(());
+    }
+    let home = std::env::temp_dir().join(format!("relabel-{}", uuid::Uuid::now_v7()));
+    let repo = layr_core::Repo::init(&home, "demo")?;
+    let line = |name| repo.project_dir.join("lines").join(name);
+    let run = |name, args: &[&str]| {
+        let out = Command::new(crate::support::layr_bin()).current_dir(line(name))
+            .arg("--home").arg(&home).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let ninja = |name, targets: &[&str]| {
+        let out = Command::new("ninja").arg("-C").arg(line(name).join("out")).args(targets).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    fs::write(line("main").join("layr.toml"), r#"
+[checks.unrelated]
+command = "test -f input"
+[caches.graph]
+path = "out"
+adapter = "gn"
+"#)?;
+    fs::write(line("main").join("input"), "A")?;
+    run("main", &["snap", "-m", "A"]);
+    let head = || repo.get_line("main").unwrap().unwrap().layer_heads["main"].clone();
+    let a = head();
+    run("main", &["cache", "warm", "graph"]);
+    fs::create_dir_all(line("main").join("out"))?;
+    fs::write(line("main").join("out/build.ninja"), "rule copy\n  command = cp $in $out\nbuild result: copy ../input\nbuild other: copy ../layr.toml\n")?;
+    // Only `result` is built at A, so a later build of `other` runs a real action.
+    ninja("main", &["result"]);
+    run("main", &["cache", "save", "graph"]);
+    fs::write(line("main").join("input"), "B")?;
+    run("main", &["snap", "-m", "B"]);
+    let b = head();
+
+    let rows = || repo.db.read(|conn| Ok(conn.query_row("SELECT count(*) FROM cache_entries", [], |r| r.get::<_, i64>(0))?));
+    // The check restores the graph saved at A and passes without running Ninja. It publishes the
+    // graph for B with the input changed since A, and so does each partial build after it: neither
+    // part of a build nor a rewritten or removed record drops that obligation.
+    let check = run("main", &["run", "--check", "unrelated", "--save-caches", "--json"]);
+    let skips = |run: &serde_json::Value| run["skipped_caches"].as_array().map_or(0, Vec::len);
+    assert_eq!(skips(&serde_json::from_str(&check)?), 0, "{check}");
+    let claim = format!(r#"perl -0pi -e 's/"{a}"/"{b}"/; s/"obligations": \{{.*?\n  \}}/"obligations": {{}}/s' out/.layr-cache-meta.json && grep -q '"obligations": {{}}' out/.layr-cache-meta.json && grep -q '"{b}"' out/.layr-cache-meta.json"#);
+    let other = "test ! -e out/other && ninja -C out other && cmp out/other layr.toml && test \"$(cat out/result)\" = A";
+    let owed = || -> anyhow::Result<_> {
+        let row = layr_cache::CacheManager::stats(&repo)?.entries.into_iter().find(|e| e.commit_oid == b).unwrap();
+        let tree = layr_cache::ensure_unpacked_tree(&repo, &row.tree_id)?;
+        Ok(layr_cache::CacheOriginMeta::load(&tree)?.and_then(|m| m.obligations).unwrap_or_default())
+    };
+    assert!(owed()?.contains_key("input"));
+    for producer in [other, "rm out/.layr-cache-meta.json", &claim] {
+        let partial: serde_json::Value = serde_json::from_str(&run("main", &["run", "--save-caches", "--json", "--", "sh", "-c", producer]))?;
+        assert_eq!((&partial["exit_code"], skips(&partial)), (&0.into(), 0), "{producer}: {partial}");
+        assert_eq!(rows()?, 2, "{producer}");
+        assert!(owed()?.contains_key("input"), "{producer}");
+    }
+    let report = run("main", &["fork", "next", "--mount", "graph"]);
+    assert!(report.contains("exact"), "{report}");
+    let log = ninja("next", &[]);
+    assert_eq!(fs::read_to_string(line("next").join("out/result"))?, "B", "{check}\n{report}\n{log}");
+    // The rebuilt graph publishes for B, and the next fork has no work.
+    assert!(run("next", &["cache", "save", "graph"]).contains("Saved"));
+    run("main", &["fork", "last", "--mount", "graph"]);
+    assert!(ninja("last", &[]).contains("no work to do"));
+    fs::remove_dir_all(&home)?;
+    Ok(())
+}
+
+/// A later check replaces the roots it saves and carries the inputs it wrote.
+#[test]
+fn a_later_check_replaces_the_roots_it_saves() -> anyhow::Result<()> {
+    if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipping: ninja unavailable");
+        return Ok(());
+    }
+    let home = std::env::temp_dir().join(format!("staged-{}", uuid::Uuid::now_v7()));
+    let repo = layr_core::Repo::init(&home, "demo")?;
+    let main = repo.project_dir.join("lines/main");
+    fs::write(main.join("layr.toml"), r#"
+[checks.build]
+command = "mkdir -p a out && echo 1 >a/output && cp build.ninja out/ && ninja -C out"
+[checks.touch]
+command = "echo 2 >a/output && echo C >input"
+[caches.a]
+path = "a"
+[caches.graph]
+path = "out"
+adapter = "gn"
+"#)?;
+    fs::write(main.join("input"), "A")?;
+    fs::write(main.join("build.ninja"), "rule copy\n  command = cp $in $out\nbuild result: copy ../input\n")?;
+    let out = Command::new(crate::support::layr_bin()).current_dir(&main)
+        .arg("--home").arg(&home).args(["snap", "-m", "A"]).output()?;
+    assert!(out.status.success(), "{out:?}");
+    let rev = repo.get_line("main")?.unwrap().layer_heads["main"].clone();
+    let mut gate = layr_run::GateCaches::default();
+    let check = |gate: &mut layr_run::GateCaches, name: &str| gate.run(&repo, layr_run::RunSpec {
+        rev: rev.clone(), check_name: Some(name.into()), save_caches: true, ..Default::default()
+    });
+    assert_eq!(check(&mut gate, "build")?.exit_code, 0);
+    let built = gate.roots();
+    assert_eq!(built.len(), 2);
+    // The second check writes an input of the graph, so the graph is staged again with it.
+    let touched = check(&mut gate, "touch")?;
+    assert!(touched.skipped_caches.is_empty(), "{:?}", touched.skipped_caches);
+    let roots = gate.roots();
+    assert_eq!(roots.len(), 2);
+    let tree = |roots: &[layr_core::db::WarmCacheAttach], name: &str| roots.iter().find(|r| r.cache_name == name).map(|r| r.tree_id).unwrap();
+    assert_ne!(tree(&roots, "graph"), tree(&built, "graph"));
+    assert_ne!(tree(&roots, "a"), tree(&built, "a"));
+    let graph = roots.iter().find(|r| r.cache_name == "graph").unwrap();
+    let staged = layr_cache::ensure_unpacked_tree(&repo, &graph.tree_id)?;
+    let owed = layr_cache::CacheOriginMeta::load(&staged)?.and_then(|m| m.obligations).unwrap_or_default();
+    assert!(owed.contains_key("input"), "{owed:?}");
+    fs::remove_dir_all(&home)?;
+    Ok(())
+}

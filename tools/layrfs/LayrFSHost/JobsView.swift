@@ -129,7 +129,7 @@ struct TroubleshootView: View {
                     model.perform("layr sys doctor", ["sys", "doctor"], in: model.homes.map { Target(home: $0.path) })
                 }
                 action("Cache & compiler stats (layr sys stats)",
-                       "Shows layr-cc, layr-rustc, and build cache hit rates and storage breakdown.",
+                       "Shows layr-cc and build cache hit rates and storage breakdown.",
                        "chart.bar.xaxis") {
                     model.perform("layr sys stats", ["sys", "stats"], in: model.homes.map { Target(home: $0.path) })
                 }

@@ -46,7 +46,7 @@ inputs:
     description: Install layr-cc symlink and export CC/CXX wrappers.
     default: "false"
   enable-rustc:
-    description: Install layr-rustc symlink and export RUSTC_WRAPPER=layr-rustc.
+    description: Deprecated passthrough compatibility flag (installs layr-rustc passthrough symlink).
     default: "false"
   node-socket:
     description: Path to the local layr-node daemon Unix socket.
@@ -61,7 +61,7 @@ inputs:
     description: Number of cache entries retained on S3 during save (mode=save).
     default: "1"
   sweep:
-    description: Run the cache adapter's sweep before snapshotting (mode=save, prunes stale Cargo fingerprints, deps, and incremental sessions).
+    description: Deprecated no-op kept for existing workflows (mode=save). Layr no longer prunes Cargo caches before a save.
     default: "false"
   command:
     description: Failing command label for mode=debug-freeze.
@@ -125,9 +125,17 @@ runs:
         if [ "${INPUT_PREFER_PREINSTALLED}" = "true" ] && PRE="$(command -v layr 2>/dev/null)" && [ -x "${PRE}" ]; then
           VER_OUT="$("${PRE}" --version 2>/dev/null || true)"
           if [ "${INPUT_VERSION}" = "latest" ] || printf '%s' "${VER_OUT}" | grep -Fq "layr ${WANT_VER}"; then
+            [[ "${PRE}" = /* ]] || PRE="${PWD}/${PRE}"
             LAYR_BIN="${PRE}"
             RESOLVED_TAG="v$(printf '%s' "${VER_OUT}" | awk '{print $2}')"
             echo "layr: reusing preinstalled ${LAYR_BIN} (${VER_OUT})"
+            if [ "${INPUT_ENABLE_CC}" = "true" ] || [ "${INPUT_ENABLE_RUSTC}" = "true" ]; then
+              CC_DIR="${RUNNER_TEMP:-$HOME}/layr-cc-bin"
+              mkdir -p "${CC_DIR}"
+              if [ "${INPUT_ENABLE_CC}" = "true" ]; then ln -sf "${PRE}" "${CC_DIR}/layr-cc"; fi
+              if [ "${INPUT_ENABLE_RUSTC}" = "true" ]; then ln -sf "${PRE}" "${CC_DIR}/layr-rustc"; fi
+              echo "${CC_DIR}" >> "${GITHUB_PATH}"
+            fi
           fi
         fi
 
@@ -161,6 +169,9 @@ runs:
           LAYR_BIN="${BIN_DIR}/layr"
         fi
 
+        if [ "${INPUT_ENABLE_RUSTC}" = "true" ]; then
+          echo "::warning::enable-rustc is deprecated; layr-rustc runs as a transparent passthrough." >&2
+        fi
         {
           echo "LAYR_HOME=${LAYR_HOME_DIR}"
           echo "LAYR_PROJECT=${INPUT_PROJECT}"
@@ -186,13 +197,12 @@ runs:
         INPUT_POD_ID: ${{ inputs.pod-id }}
         INPUT_PEER_PUSH_RETRIES: ${{ inputs.peer-push-retries }}
         INPUT_KEEP_CACHE_ENTRIES: ${{ inputs.keep-cache-entries }}
-        INPUT_SWEEP: ${{ inputs.sweep }}
         INPUT_COMMAND: ${{ inputs.command }}
         INPUT_EXIT_CODE: ${{ inputs.exit-code }}
         INPUT_NOTES: ${{ inputs.notes }}
+        LAYR_BIN: ${{ steps.install.outputs.layr-bin }}
       run: |
         set -euo pipefail
-        LAYR_BIN="${{ steps.install.outputs.layr-bin }}"
         POD_ID="${INPUT_POD_ID}"
         STATE_ID="${INPUT_FROM_STATE}"
         USE_LAYR="false"
@@ -211,6 +221,8 @@ runs:
 
         PEER_URL=""
         S3_URL="${INPUT_S3}"
+        WANT_REMOTE_PUSH="false"
+        if [ -n "${INPUT_REMOTE}" ] || [ -n "${INPUT_S3}" ]; then WANT_REMOTE_PUSH="true"; fi
         if [[ "${INPUT_REMOTE}" == s3://* ]]; then
           S3_URL="${S3_URL:-${INPUT_REMOTE}}"
         elif [ -n "${INPUT_REMOTE}" ]; then
@@ -247,16 +259,18 @@ runs:
                   fi
                 fi
                 FALLBACK_CACHE="${CACHE%-erofs}"
+                FETCH_ARGS=(-p "${INPUT_PROJECT}" cache fetch-warm "${FALLBACK_CACHE}" --workspace "${INPUT_WORKSPACE}")
+                if [ -n "${INPUT_TARGET_PATH}" ]; then FETCH_ARGS+=(--cache-path "${INPUT_TARGET_PATH}"); fi
                 if [ -n "${PEER_URL}" ]; then
-                  if OUT="$("${LAYR_BIN}" -p "${INPUT_PROJECT}" cache fetch-warm "${FALLBACK_CACHE}" --remote "${PEER_URL}" --workspace "${INPUT_WORKSPACE}" 2>&1)"; then
+                  if OUT="$("${LAYR_BIN}" "${FETCH_ARGS[@]}" --remote "${PEER_URL}" 2>&1)"; then
                     echo "${OUT}"
                     if printf '%s\n' "${OUT}" | grep -Fq "warm_hit=true"; then USE_LAYR="true"; BACKEND="peer"; continue; fi
                   fi
                 fi
                 if [ -n "${S3_URL}" ]; then
-                  if OUT="$("${LAYR_BIN}" -p "${INPUT_PROJECT}" cache fetch-warm "${FALLBACK_CACHE}" --remote "${S3_URL}" --workspace "${INPUT_WORKSPACE}" 2>&1)"; then
+                  if OUT="$("${LAYR_BIN}" "${FETCH_ARGS[@]}" --remote "${S3_URL}" 2>&1)"; then
                     echo "${OUT}"
-                    if printf '%s\n' "${OUT}" | grep -Fq "warm_hit=true"; then USE_LAYR="true"; BACKEND="s3"; fi
+                    if printf '%s\n' "${OUT}" | grep -Fq "warm_hit=true"; then USE_LAYR="true"; BACKEND="s3"; continue; fi
                   fi
                 fi
               done
@@ -299,26 +313,38 @@ runs:
             if [ ! -d "${LAYR_HOME}/projects/${INPUT_PROJECT}" ]; then
               "${LAYR_BIN}" new "${INPUT_PROJECT}" --from-git "${INPUT_WORKSPACE}"
             fi
-            SNAP_ARGS=(-p "${INPUT_PROJECT}" snap --artifact "${ARTIFACT}" --format erofs --workspace "${INPUT_WORKSPACE}")
-            if [ "${INPUT_SWEEP}" = "true" ]; then SNAP_ARGS+=(--sweep); fi
-            "${LAYR_BIN}" "${SNAP_ARGS[@]}"
-            if [ -n "${PEER_URL}" ]; then
-              "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote list 2>/dev/null | grep -Eq '^peer[[:space:]]' || \
-                "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote add peer "${PEER_URL}" --caches auto
-              attempt=1
-              while [ "${attempt}" -le "${INPUT_PEER_PUSH_RETRIES}" ]; do
-                if "${LAYR_BIN}" -p "${INPUT_PROJECT}" push peer --caches; then break; fi
-                if [ "${attempt}" -lt "${INPUT_PEER_PUSH_RETRIES}" ]; then sleep $((attempt * 2)); fi
-                attempt=$((attempt + 1))
-              done
+            SNAP_ARGS=(-p "${INPUT_PROJECT}" --json snap --artifact "${ARTIFACT}" --format tree --workspace "${INPUT_WORKSPACE}")
+            SAVE_JSON="$("${LAYR_BIN}" "${SNAP_ARGS[@]}")"
+            echo "${SAVE_JSON}"
+            if printf '%s\n' "${SAVE_JSON}" | grep -Eq '"tree"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]+"'; then
+              PUSH_OK="false"
+              if [ -n "${PEER_URL}" ]; then
+                "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote list 2>/dev/null | grep -Eq '^peer[[:space:]]' || \
+                  "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote add peer "${PEER_URL}" --caches auto
+                attempt=1
+                while [ "${attempt}" -le "${INPUT_PEER_PUSH_RETRIES}" ]; do
+                  if "${LAYR_BIN}" -p "${INPUT_PROJECT}" push peer --caches; then PUSH_OK="true"; break; fi
+                  if [ "${attempt}" -lt "${INPUT_PEER_PUSH_RETRIES}" ]; then sleep $((attempt * 2)); fi
+                  attempt=$((attempt + 1))
+                done
+              fi
+              if [ -n "${S3_URL}" ]; then
+                "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote list 2>/dev/null | grep -Eq '^s3[[:space:]]' || \
+                  "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote add s3 "${S3_URL}" --caches auto
+                if "${LAYR_BIN}" -p "${INPUT_PROJECT}" push s3 --caches --keep-cache-entries "${INPUT_KEEP_CACHE_ENTRIES}"; then
+                  PUSH_OK="true"
+                fi
+              fi
+              if [ "${WANT_REMOTE_PUSH}" = "false" ]; then PUSH_OK="true"; fi
+              if [ "${PUSH_OK}" = "true" ]; then
+                USE_LAYR="true"
+                BACKEND="save"
+              else
+                echo "::warning::Layr saved '${ARTIFACT}' locally, but remote push failed." >&2
+              fi
+            else
+              echo "::warning::Layr did not publish cache '${ARTIFACT}' (no cache entry saved); see JSON output above."
             fi
-            if [ -n "${S3_URL}" ]; then
-              "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote list 2>/dev/null | grep -Eq '^s3[[:space:]]' || \
-                "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote add s3 "${S3_URL}" --caches auto
-              "${LAYR_BIN}" -p "${INPUT_PROJECT}" push s3 --caches --keep-cache-entries "${INPUT_KEEP_CACHE_ENTRIES}"
-            fi
-            USE_LAYR="true"
-            BACKEND="save"
             ;;
 
           *)

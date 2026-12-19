@@ -85,7 +85,7 @@ impl Repo {
         if name.is_empty()
             || name == "."
             || name == ".."
-            || name == ".work-slots"
+            || name.starts_with(crate::WORK_SLOTS_DIR)
             || name.starts_with('-')
             || name.contains('/')
             || name.contains('\\')

@@ -427,10 +427,9 @@ pub struct RemoteRunResponse {
     pub stderr: String,
     pub duration_ms: u64,
     pub runner_peer_id: String,
-    #[serde(default)]
-    pub check_attachment: Option<AttachmentRecord>,
-    #[serde(default)]
-    pub updated_caches: Vec<CacheEntryRecord>,
+    #[serde(default)] pub check_attachment: Option<AttachmentRecord>,
+    #[serde(default)] pub updated_caches: Vec<CacheEntryRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub skipped_caches: Vec<layr_cache::SkippedSave>,
 }
 
 /// Server-injected callback invoked on `POST /v2/projects/{project}/run`.
@@ -516,7 +515,7 @@ pub fn read_project_meta_snapshot(
             Vec::new()
         };
 
-        // Action cache entries (`cc:*` / `dm:*` / `retest:*`) are served on-demand via
+        // Action cache entries (`cc:*` / `dm:*`) are served on-demand via
         // `GET`/`PUT /v2/projects/{project}/action/{key}` rather than dumped into ProjectMetaSnapshot.
         let changes: Vec<ChangeRecord> = query_rows(
             conn,
@@ -1014,14 +1013,11 @@ pub(crate) fn apply_project_meta_checked(
         Repo::record_synced_refs_tx(tx, source, &before_refs, &moved)?;
 
         for ce in &req.cache_entries {
-            tx.execute(
-                "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                 ON CONFLICT(commit_oid, cache_name, os, arch, toolchain) DO UPDATE SET
-                   tree_id = excluded.tree_id, baseline_mtime = excluded.baseline_mtime, bytes = excluded.bytes,
-                   last_used_at = MAX(cache_entries.last_used_at, excluded.last_used_at)",
-                params![ce.commit_oid, ce.cache_name, ce.os, ce.arch, ce.toolchain, ce.tree_id, ce.baseline_mtime, ce.bytes as i64, ce.created_at, ce.last_used_at],
-            )?;
+            let tree_id = layr_objects::ObjectId::from_hex(&ce.tree_id).map_err(|e| anyhow::anyhow!("invalid cache tree_id: {e}"))?;
+            layr_core::db::WarmCacheAttach {
+                cache_name: ce.cache_name.clone(), os: ce.os.clone(), arch: ce.arch.clone(),
+                toolchain: ce.toolchain.clone(), tree_id, baseline_mtime: ce.baseline_mtime, bytes: ce.bytes,
+            }.apply_synced_tx(tx, &ce.commit_oid, ce.created_at, ce.last_used_at)?;
             resp.accepted_caches += 1;
         }
         for ac in &req.action_cache {

@@ -3,8 +3,7 @@ display = "Node / pnpm / npm / yarn / bun"
 aliases = ["npm", "pnpm", "yarn", "bun", "node"]
 default_paths = ["node_modules"]
 default_path_alias = "npm"
-ungated_lockfiles = ["yarn.lock", "bun.lock", "bun.lockb"]
-require_lockfile_for_alias = "node"
+lockfile_alias = "node"
 canary_channel = "pnpm"
 parses_formats = true
 format_versions = []
@@ -12,7 +11,6 @@ format_versions = []
 [[ops]]
 op = "relocate"
 program = "pnpm"
-lockfile = "pnpm-lock.yaml"
 from = [12, 15, 0]
 except = []
 notes = "Verifies lockfile BLAKE3 hash and rejects symlink escapes out of workspace."
@@ -20,7 +18,6 @@ notes = "Verifies lockfile BLAKE3 hash and rejects symlink escapes out of worksp
 [[ops]]
 op = "relocate"
 program = "npm"
-lockfile = "package-lock.json"
 from = [10, 5, 1]
 except = []
 notes = "Verifies package-lock.json freshness and internal symlinks."

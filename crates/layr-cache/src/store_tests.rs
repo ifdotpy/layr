@@ -1,4 +1,5 @@
 use super::*;
+use layr_objects::{git_hash, GitObjKind};
 
 fn tmp_ws(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
@@ -19,8 +20,18 @@ fn tracked(root: &Path, rel: &str, bytes: &[u8]) -> (String, GitOid) {
 }
 
 fn set_mtime(root: &Path, rel: &str, t: SystemTime) {
-    let rd = RootDir::open(root).unwrap();
-    set_regular_file_mtime(&rd, Path::new(rel), t, None).unwrap();
+    fs::File::options().write(true).open(root.join(rel)).unwrap().set_modified(t).unwrap();
+}
+
+/// Plan one graph of revision `w`, whose files are `blobs`, with `changed` dirty, as the Git provider
+/// does. Returns the links the adapter must check because they could not be given a time.
+fn plan(root: &Path, baseline: i64, blobs: Vec<(String, GitOid)>, changed: HashSet<String>) -> Vec<String> {
+    let mut batch = RestoreBatch { head: Some("w".into()), dirty: changed.into_iter().collect(), ..Default::default() };
+    batch.listings.insert("w".into(), blobs.into_iter().map(|(p, oid)| (p, (oid, false))).collect());
+    let (unbumpable, _) = batch.prepare(History::Git(root), root, Some("w"), Some(baseline), None).unwrap();
+    batch.restored_graph("w", baseline, None);
+    batch.lower(root).unwrap();
+    unbumpable
 }
 
 #[cfg(unix)]
@@ -41,11 +52,9 @@ fn changed_link_bumps_tracked_target_and_never_backdates_it() {
 
     let mut changed = HashSet::new();
     changed.insert("ports/etcher/port/ui/attar-host/native-sink.js".to_owned());
-    let rep = apply_source_mtimes(&root, baseline, Some((vec![a.clone(), b.clone()], changed)), &[]).unwrap();
-    assert_eq!(rep.changed_bumped, 1);
-    assert_eq!(rep.unchanged_clamped, 1);
+    assert!(plan(&root, baseline, vec![a.clone(), b.clone()], changed).is_empty());
     assert!(root.join(&a.0).metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64));
-    assert_eq!(root.join(&b.0).metadata().unwrap().modified().unwrap(), UNIX_EPOCH + Duration::from_secs((baseline - 1) as u64));
+    assert_eq!(root.join(&b.0).metadata().unwrap().modified().unwrap(), old);
     assert_eq!(link.symlink_metadata().unwrap().modified().unwrap(), link_lstat_before);
     let _ = fs::remove_dir_all(&root);
 }
@@ -58,8 +67,7 @@ fn dangling_changed_link_fails_closed() {
     std::os::unix::fs::symlink("missing/target.js", &link).unwrap();
     let baseline = layr_core::now_unix() - 60;
     let changed = HashSet::from(["dangling.js".to_owned()]);
-    let rep = apply_source_mtimes(&root, baseline, Some((Vec::new(), changed)), &[]).unwrap();
-    assert_eq!(rep.unbumpable, vec!["dangling.js"]);
+    assert_eq!(plan(&root, baseline, Vec::new(), changed), vec!["dangling.js"]);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -76,8 +84,8 @@ fn external_directory_output_and_loop_links_fail_closed() {
 
     let check_unbumpable = |blobs: Vec<(String, GitOid)>, paths: &[&str], expect: &str| {
         let changed: HashSet<String> = paths.iter().map(|s| (*s).to_owned()).collect();
-        let rep = apply_source_mtimes(&root, baseline, Some((blobs, changed)), &[]).unwrap();
-        assert!(rep.unbumpable.iter().any(|u| u == expect), "expected {expect} in {:?}", rep.unbumpable);
+        let unbumpable = plan(&root, baseline, blobs, changed);
+        assert!(unbumpable.iter().any(|u| u == expect), "expected {expect} in {unbumpable:?}");
     };
 
     // 1. External target
@@ -108,7 +116,7 @@ fn external_directory_output_and_loop_links_fail_closed() {
     // 5. Ancestor symlink rejected by descriptor-relative traversal
     std::os::unix::fs::symlink(&outside, root.join("anc_link")).unwrap();
     let rd = RootDir::open(&root).unwrap();
-    assert!(set_regular_file_mtime(&rd, Path::new("anc_link/secret.txt"), SystemTime::now(), None).is_err());
+    assert!(set_regular_file_mtime(&rd, Path::new("anc_link/secret.txt"), SystemTime::now(), None, None).is_err());
     assert_eq!(ext_file.metadata().unwrap().modified().unwrap(), old);
 
     // 6-9. Chained, non-canonical `dir/..`, and trailing-slash links stay unbumpable without touching `src.rs`
@@ -147,12 +155,10 @@ fn unix_literal_backslash_target_is_not_normalized_to_slash() {
 
     let mut changed = HashSet::new();
     changed.insert("link".to_owned());
-    let rep = apply_source_mtimes(&root, baseline, Some((vec![literal.clone(), nested.clone()], changed)), &[]).unwrap();
-    assert_eq!(rep.changed_bumped, 1);
-    assert_eq!(rep.unchanged_clamped, 1);
-    // `a\b` must be bumped, while `a/b` stays clamped old.
+    assert!(plan(&root, baseline, vec![literal.clone(), nested.clone()], changed).is_empty());
+    // `a\b` must be bumped, while `a/b`, already older than the outputs, keeps its time.
     assert!(root.join(&literal.0).metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64));
-    assert_eq!(root.join(&nested.0).metadata().unwrap().modified().unwrap(), UNIX_EPOCH + Duration::from_secs((baseline - 1) as u64));
+    assert_eq!(root.join(&nested.0).metadata().unwrap().modified().unwrap(), old);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -160,7 +166,7 @@ fn unix_literal_backslash_target_is_not_normalized_to_slash() {
 fn missing_git_history_fails_closed() {
     let root = tmp_ws("missing-history");
     let baseline = layr_core::now_unix() - 60;
-    let err = apply_source_mtimes(&root, baseline, None, &[]).unwrap_err();
+    let err = sync_workspace_source_mtimes_from_git(&root, "out", None, "w", "w", baseline, None, |_, _| Ok(())).unwrap_err();
     assert!(err.is::<crate::adapters::MtimeUnavailable>(), "expected MtimeUnavailable when history is absent, got: {err:#}");
     let _ = fs::remove_dir_all(&root);
 }
@@ -183,11 +189,9 @@ fn read_only_inputs_take_timestamps() {
 
     let mut changed = HashSet::new();
     changed.insert(dirty.0.clone());
-    let rep = apply_source_mtimes(&root, baseline, Some((vec![clean.clone(), dirty.clone()], changed)), &[]).unwrap();
-    assert_eq!(rep.changed_bumped, 1);
-    assert_eq!(rep.unchanged_clamped, 1);
+    assert!(plan(&root, baseline, vec![clean.clone(), dirty.clone()], changed).is_empty());
     assert!(dirty_path.metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64));
-    assert_eq!(clean_path.metadata().unwrap().modified().unwrap(), UNIX_EPOCH + Duration::from_secs((baseline - 1) as u64));
+    assert_eq!(clean_path.metadata().unwrap().modified().unwrap(), old);
 
     let _ = fs::set_permissions(&clean_path, fs::Permissions::from_mode(0o644));
     let _ = fs::set_permissions(&dirty_path, fs::Permissions::from_mode(0o644));
@@ -229,4 +233,218 @@ fn summarize_warnings_enforces_byte_cap_and_exact_omitted_count() {
     assert!(shown > 0, "{s3}");
     let expected_suffix = format!(" (+{} more)", many.len() - shown);
     assert!(s3.ends_with(&expected_suffix), "got '{s3}', expected suffix '{expected_suffix}'");
+}
+
+/// A restore gives a directory the fresh time only when its entries changed between the graph's
+/// commit and HEAD: both parents of a move, each new or removed level, never a content edit.
+#[test]
+fn only_changed_directory_entries_bump_their_directory() {
+    let root = tmp_ws("membership");
+    let baseline = layr_core::now_unix() - 60;
+    let old = UNIX_EPOCH + Duration::from_secs((baseline - 10) as u64);
+    let head: Vec<_> = ["src/a", "src/b", "keep/k", "new/sub/x", "moved/r"].iter().map(|p| tracked(&root, p, p.as_bytes())).collect();
+    let listing = |files: &[(String, GitOid)]| files.iter().map(|(p, oid)| (p.clone(), (*oid, false))).collect::<Listing>();
+    let mut warm = listing(&head);
+    warm.insert("src/a".into(), (git_hash(GitObjKind::Blob, b"before"), false));
+    for p in ["new/sub/x", "moved/r"] { warm.remove(p); }
+    for p in ["gone/g", "old/r"] { warm.insert(p.into(), (git_hash(GitObjKind::Blob, p.as_bytes()), false)); }
+    let dirs = ["", "src", "keep", "new", "new/sub", "moved"];
+    for d in dirs { fs::File::open(root.join(d)).unwrap().set_modified(old).unwrap(); }
+    let mut batch = RestoreBatch { head: Some("h".into()), ..Default::default() };
+    batch.listings.insert("h".into(), listing(&head));
+    batch.listings.insert("w".into(), warm);
+    batch.diffs.insert("w".into(), ["src/a", "gone/g", "new/sub/x", "old/r", "moved/r"].map(String::from).into());
+    batch.prepare(History::Git(&root), &root, Some("w"), Some(baseline), None).unwrap();
+    let bumped: Vec<&str> = dirs.into_iter().filter(|d| fs::metadata(root.join(d)).unwrap().modified().unwrap() > old).collect();
+    assert_eq!(bumped, ["", "new", "new/sub", "moved"]);
+    assert!(fs::metadata(root.join("src/a")).unwrap().modified().unwrap() > old);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Eviction removes an unpacked tree only while no row references it, checked under the write lock
+/// every publisher takes: a row saved after the victims were chosen keeps its directory.
+#[test]
+fn unpacked_tree_of_a_saved_row_survives_eviction_cleanup() {
+    let dir = tmp_ws("evict-recheck");
+    let repo = Repo::init(&dir.join("home"), "demo").unwrap();
+    let src = dir.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("f"), "x").unwrap();
+    let rec = CacheManager::save_seed(&repo, &format!("{:040x}", 1), "c", &src, "none", &PlatformKey::current("test")).unwrap();
+    let tree = rec.tree_id.to_hex();
+    let unpacked = ensure_unpacked_tree(&repo, &rec.tree_id).unwrap();
+    assert!(!remove_unpacked_if_unused(&repo, &tree).unwrap());
+    assert!(unpacked.is_dir());
+    repo.db.write(|tx| { tx.execute("DELETE FROM cache_entries", [])?; Ok(()) }).unwrap();
+    assert!(remove_unpacked_if_unused(&repo, &tree).unwrap());
+    let left: Vec<_> = fs::read_dir(unpacked.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(!unpacked.exists() && left.is_empty(), "{left:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Two partial exact graphs carrying different replay times for the same input converge to the
+/// verified final file time on disk, in both sidecars, and in both reports regardless of restore
+/// order—both when lowered to max(P) and when a preserved live sibling retains a newer file time.
+#[test]
+fn two_partial_exact_graphs_share_final_replay_time() {
+    let now = layr_core::now_unix();
+    let p1 = (now - 10, 111_000_000u32);
+    let p2 = (now - 5, 222_000_000u32);
+    let orig = (now - 1, 333_000_000u32);
+    let baseline = now - 60;
+    for protected in [false, true] {
+        for rev in [false, true] {
+            let root = tmp_ws(&format!("two-replay-{protected}-{rev}"));
+            let input = tracked(&root, "input", b"A");
+            set_mtime(&root, "input", UNIX_EPOCH + Duration::new(orig.0 as u64, orig.1));
+            let listing: Listing = [(input.0.clone(), (input.1, false))].into();
+            let (d1, d2) = (root.join("g1"), root.join("g2"));
+            fs::create_dir_all(&d1).unwrap();
+            fs::create_dir_all(&d2).unwrap();
+            let platform = PlatformKey::current("ninja-1.13.2");
+            let make = |dir: &Path, path: &str, stamp: Stamp| {
+                let mut m = CacheOriginMeta::verified("head", "ninja", &platform, Path::new(path));
+                m.obligations.as_mut().unwrap().insert("input".into(), stamp);
+                m.save(dir).unwrap();
+                let mut rep = MaterializeReport::empty("line", path, dir.to_path_buf(), dir.to_path_buf());
+                rep.warm_hit = true;
+                rep.exact_hit = true;
+                rep.platform = Some(platform.clone());
+                (CacheDecl { path: path.into(), adapter: "ninja".into(), history: None, limit_gb: None }, m, rep)
+            };
+            let mut pair = [make(&d1, "g1", p1), make(&d2, "g2", p2)];
+            if rev { pair.reverse(); }
+            let mut batch = RestoreBatch { head: Some("head".into()), ..Default::default() };
+            batch.listings.insert("head".into(), listing);
+            if protected {
+                let sib = root.join("sib");
+                fs::create_dir_all(&sib).unwrap();
+                fs::write(sib.join("out"), "old").unwrap();
+                set_mtime(&root, "sib/out", UNIX_EPOCH + Duration::from_secs((now - 30) as u64));
+                batch.preserve(Some("ninja"), &sib, Some(now - 30));
+            }
+            for (decl, meta, rep) in &mut pair {
+                batch.prepare(History::Git(&root), &root, Some("head"), Some(baseline), meta.obligations.as_ref()).unwrap();
+                batch.restored_graph("head", baseline, Some(baseline));
+                batch.include(decl, rep).unwrap();
+            }
+            let mut reports = [pair[0].2.clone(), pair[1].2.clone()];
+            batch.finish(&root, &mut reports).unwrap();
+            let expected = if protected { orig } else { p2 };
+            let on_disk = stamp_of(fs::metadata(root.join("input")).unwrap().modified().unwrap());
+            assert_eq!(on_disk, expected, "protected={protected} rev={rev}");
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+}
+
+/// Finalization verifies regular-file type (rejecting a directory swapped in before `finish`) and
+/// reads back actual disk mtime for inputs shared by an ancestor and a partial exact graph—both
+/// under clock skew with a preserved sibling and after a touch between `prepare` and `finish`.
+#[test]
+fn restore_finish_verifies_regular_file_type_and_mixed_bump_replay_readback() {
+    let now = layr_core::now_unix();
+    let p_stamp = (now - 10, 111_000_000u32);
+    let baseline = now - 60;
+    let platform = PlatformKey::current("ninja-1.13.2");
+
+    // 1. Pure replay swapped to a directory before `finish` must record `(0, 0)` uncertain evidence.
+    for rev in [false, true] {
+        let root = tmp_ws(&format!("replay-dir-swap-{rev}"));
+        let input = tracked(&root, "input", b"A");
+        set_mtime(&root, "input", UNIX_EPOCH + Duration::from_secs((now - 20) as u64));
+        let listing: Listing = [(input.0.clone(), (input.1, false))].into();
+        let (d1, d2) = (root.join("g1"), root.join("g2"));
+        fs::create_dir_all(&d1).unwrap();
+        fs::create_dir_all(&d2).unwrap();
+        let make = |dir: &Path, path: &str, stamp: Stamp| {
+            let mut m = CacheOriginMeta::verified("head", "ninja", &platform, Path::new(path));
+            m.obligations.as_mut().unwrap().insert("input".into(), stamp);
+            m.save(dir).unwrap();
+            let mut rep = MaterializeReport::empty("line", path, dir.to_path_buf(), dir.to_path_buf());
+            rep.warm_hit = true;
+            rep.exact_hit = true;
+            rep.platform = Some(platform.clone());
+            (CacheDecl { path: path.into(), adapter: "ninja".into(), history: None, limit_gb: None }, m, rep)
+        };
+        let mut pair = [make(&d1, "g1", p_stamp), make(&d2, "g2", (now - 5, 222_000_000))];
+        if rev { pair.reverse(); }
+        let mut batch = RestoreBatch { head: Some("head".into()), ..Default::default() };
+        batch.listings.insert("head".into(), listing);
+        for (decl, meta, rep) in &mut pair {
+            batch.prepare(History::Git(&root), &root, Some("head"), Some(baseline), meta.obligations.as_ref()).unwrap();
+            batch.restored_graph("head", baseline, Some(baseline));
+            batch.include(decl, rep).unwrap();
+        }
+        fs::remove_file(root.join("input")).unwrap();
+        fs::create_dir(root.join("input")).unwrap();
+        let mut reports = [pair[0].2.clone(), pair[1].2.clone()];
+        batch.finish(&root, &mut reports).unwrap();
+        let settled = reports[0].origin.as_ref().and_then(|o| o.settled_at);
+        let captured = crate::inputs::capture_obligations(&root, &batch.listings["head"], (baseline, 0), settled, None, false, 100).unwrap();
+        assert_eq!(captured.get("input"), Some(&(0, 0)), "rev={rev}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 2. Shared ancestor + partial exact input under future clock skew (with preserved sibling) or
+    // touched between `prepare` and `finish` keeps the actual final disk mtime captured at save.
+    for mode in ["skew", "touch"] {
+        for rev in [false, true] {
+            let root = tmp_ws(&format!("mixed-readback-{mode}-{rev}"));
+            let input = tracked(&root, "input", b"B");
+            let head_listing: Listing = [(input.0.clone(), (input.1, false))].into();
+            let old_listing: Listing = [("input".into(), (git_hash(GitObjKind::Blob, b"A"), false))].into();
+            if mode == "skew" {
+                set_mtime(&root, "input", UNIX_EPOCH + Duration::new((now + 60) as u64, 444_000_000));
+            }
+            let (d_anc, d_par) = (root.join("anc"), root.join("par"));
+            fs::create_dir_all(&d_anc).unwrap();
+            fs::create_dir_all(&d_par).unwrap();
+            let m_anc = CacheOriginMeta::verified("old", "ninja", &platform, Path::new("anc"));
+            m_anc.save(&d_anc).unwrap();
+            let mut m_par = CacheOriginMeta::verified("head", "ninja", &platform, Path::new("par"));
+            m_par.obligations.as_mut().unwrap().insert("input".into(), p_stamp);
+            m_par.save(&d_par).unwrap();
+            let mk_rep = |dir: &Path, name: &str, exact: bool| {
+                let mut rep = MaterializeReport::empty("line", name, dir.to_path_buf(), dir.to_path_buf());
+                rep.warm_hit = true;
+                rep.exact_hit = exact;
+                rep.platform = Some(platform.clone());
+                rep
+            };
+            let mut items = [
+                (CacheDecl { path: "anc".into(), adapter: "ninja".into(), history: None, limit_gb: None }, "old", m_anc, mk_rep(&d_anc, "anc", false)),
+                (CacheDecl { path: "par".into(), adapter: "ninja".into(), history: None, limit_gb: None }, "head", m_par, mk_rep(&d_par, "par", true)),
+            ];
+            if rev { items.reverse(); }
+            let mut batch = RestoreBatch { head: Some("head".into()), ..Default::default() };
+            batch.listings.insert("head".into(), head_listing);
+            batch.listings.insert("old".into(), old_listing);
+            batch.diffs.insert("old".into(), ["input".to_string()].into());
+            batch.diffs.insert("head".into(), HashSet::new());
+            if mode == "skew" {
+                let sib = root.join("sib");
+                fs::create_dir_all(&sib).unwrap();
+                fs::write(sib.join("out"), "old").unwrap();
+                batch.preserve(Some("ninja"), &sib, Some(now - 30));
+            }
+            for (decl, commit, meta, rep) in &mut items {
+                batch.prepare(History::Git(&root), &root, Some(commit), Some(baseline), meta.obligations.as_ref()).unwrap();
+                batch.restored_graph(commit, baseline, Some(baseline));
+                batch.include(decl, rep).unwrap();
+            }
+            if mode == "touch" {
+                std::thread::sleep(Duration::from_millis(20));
+                let later = SystemTime::now();
+                set_mtime(&root, "input", later);
+            }
+            let mut reports = [items[0].3.clone(), items[1].3.clone()];
+            batch.finish(&root, &mut reports).unwrap();
+            let on_disk = stamp_of(fs::metadata(root.join("input")).unwrap().modified().unwrap());
+            let settled = reports[0].origin.as_ref().and_then(|o| o.settled_at);
+            let captured = crate::inputs::capture_obligations(&root, &batch.listings["head"], (baseline, 0), settled, None, false, 100).unwrap();
+            assert_eq!(captured.get("input"), Some(&on_disk), "mode={mode} rev={rev}");
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
 }

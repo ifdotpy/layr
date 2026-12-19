@@ -17,7 +17,7 @@ Build caches are modeled as a dedicated first-class concept **`Cache`**, sharing
 
 - **Indexing:** Keyed by **`(commit_id, os, arch, toolchain_fingerprint) → cache_tree_id`** — a single commit naturally carries warm caches for macOS arm64, Linux x86_64, and Linux arm64 simultaneously without mutating the commit or polluting source history.
 - **Propagation (`inherit-warm`):** Binary build artifacts are never 3-way merged or rebased. When a `Line` or `Run` opens at a commit that has no exact cache match, it inherits the nearest warm ancestor's cache tree and builds only the delta.
-- **Retention:** Governed by explicit per-project LRU budgets (`history` count and disk `limit`), plus explicit `layr cache clean` and periodic adapter sweep (`Op::Sweep`) to prune orphaned build artifacts.
+- **Retention:** Governed by explicit per-project LRU budgets (`history` count and disk `limit`), plus explicit `layr cache clean`. The Cargo adapter sweep was removed: it found nothing to prune in Cargo 1.100+ layouts and was unsafe on mixed ones.
 - **Lazy synchronization:** Caches never block `layr push` of source code. Warm caches replicate asynchronously according to each remote's local policy (`ADR-0008`).
 
 ### 2. Content-Addressed Filesystem Trees as the Primary Cache Mechanism
@@ -39,18 +39,19 @@ Protected target refs (such as `main`) enforce an **Atomic Merge-with-Warm-Cache
 
 ### 4. Unified Domain for Optional Action and Test Caches
 
-Key-value caches that are not directory trees — specifically an optional C/C++ compiler action cache (`layr-cc`, useful for cold C++/Chromium builds or toolchain transitions) and incremental test result memoization (`retest`) — live inside the same **`Cache`** domain:
+Key-value caches that are not directory trees — specifically an optional C/C++ compiler action cache (`layr-cc`, useful for cold C++/Chromium builds or toolchain transitions) and memoized command results (`layr run --memo`, which replaced the unsound `layr cache retest`) — belong to the same **`Cache`** domain, with different local storage:
 
-- They share `~/.layr/objects/`, one unified disk budget, one `layr cache stats|gc` CLI surface, and the same LAN/S3 sync transport.
+- `layr-cc` stores each output in the object store with a row in the project's `action_cache` table, so it shares the disk budget, `layr cache stats|gc` and the remote sync transport with the tree caches.
+- `run --memo` keeps its index and signed attestations as files under `LAYR_HOME/memo_cache`; project cache stats and eviction do not count them. A configured peer can share them through the action-cache transport.
 - Because warm tree caches with `CARGO_INCREMENTAL=1` outperform compiler wrappers for Rust, `layr-cc` is scoped strictly as an optional C/C++ cold-build accelerator and never dictates core VCS architecture.
 
 ## Consequences
 
 - Incremental builds in freshly created agent lines complete in seconds (`CARGO_INCREMENTAL=1` and Ninja `.ninja_deps` remain intact).
-- All cache surfaces (`target/`, `out/`, `node_modules/`, `layr-cc`, `retest`) live under one coherent `Cache` concept instead of splitting across unrelated subsystems.
+- All cache surfaces (`target/`, `out/`, `node_modules/`, `layr-cc`, `run --memo`) live under one coherent `Cache` concept instead of splitting across unrelated subsystems.
 - Source `Layer`s stay mathematically pure with zero build-system flags or LRU eviction risks.
 
 ## Rejected Alternatives
 
-- **Treating build caches as source `Layer`s:** Forces incompatible flags (platform scoping, LRU eviction, relocation adapters, no 3-way merge, lazy sync) onto `Layer`, risks accidental eviction of source secrets, and leaves `layr-cc`/`retest` orphaned in a second subsystem.
+- **Treating build caches as source `Layer`s:** Forces incompatible flags (platform scoping, LRU eviction, relocation adapters, no 3-way merge, lazy sync) onto `Layer`, and risks accidental eviction of source secrets.
 - **Relying primarily on per-file compiler wrappers (`sccache`):** Disables `CARGO_INCREMENTAL=1`, misses linker/dependency/JS caches, and adds wrapper latency to every compile step.

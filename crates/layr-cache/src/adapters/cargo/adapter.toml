@@ -14,10 +14,3 @@ program = "cargo"
 from = [1, 85, 0]
 except = []
 notes = "Relocates classic `.fingerprint/` and 1.100+ `build/<crate>/<hash>/fingerprint/` metadata."
-
-[[ops]]
-op = "sweep"
-program = "cargo"
-from = [1, 100, 0]
-except = []
-notes = "Sweeps stale Cargo unit artifacts while keeping live fingerprints."

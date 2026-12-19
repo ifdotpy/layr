@@ -35,7 +35,7 @@ impl Checkout {
     fn new(name: &str) -> Self {
         let root = std::env::temp_dir().join(format!("layr-cc-flags-{name}-{}", rand::random::<u64>()));
         let repo = Repo::init(&root.join("home"), "chromium").unwrap();
-        for dir in ["src", "build/config", "out/A/obj", "out/B/obj"] {
+        for dir in [".git", "src", "build/config", "out/A/obj", "out/B/obj"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         fs::write(root.join("src/a.h"), "#define VALUE 7\n").unwrap();
@@ -106,14 +106,14 @@ for a in "$@"; do
     -o) out=$a; prev=; continue ;;
     -MF) mf=$a; prev=; continue ;;
     -MQ|-MT) tgt=$a; prev=; continue ;;
-    -isysroot) prev=; continue ;;
+    -isysroot|-Xclang) prev=; continue ;;
     -mllvm) case "$a" in -*) ;; *) echo "bad -mllvm value $a" >&2; exit 7 ;; esac; prev=; continue ;;
   esac
   case "$a" in
     --version) echo "layr test stub clang 1.0"; exit 0 ;;
     -E) mode=E ;;
     -c) mode=C ;;
-    -o|-MF|-MQ|-MT|-mllvm|-isysroot) prev=$a ;;
+    -o|-MF|-MQ|-MT|-mllvm|-isysroot|-Xclang) prev=$a ;;
     -MD|-MMD|-M) md=1 ;;
     --warning-suppression-mappings=*) supp=${a#*=} ;;
     -*) ;;
@@ -686,4 +686,326 @@ fn chromium_linux_crel_and_vectorize_flags_cache_and_distinguish_keys() {
     let crel_obj = compile_read(&crel, "miss");
     assert_ne!(plain_obj, crel_obj, "CREL object must differ from plain ELF object");
     assert_eq!(compile_read(&crel, "hit"), crel_obj);
+}
+
+#[test]
+fn universal_section_addrsig_gcc_toolchain_and_declared_clang_plugins_cache_soundly() {
+    let checkout = Checkout::new("universal-plugins");
+    let compiler = stub_compiler(&checkout.root);
+    let a = checkout.out("A");
+    let rules = checkout.root.join("build/config/rules.txt");
+    let cfg = checkout.root.join("build/config/plugin_cfg.yaml");
+    fs::write(&rules, "+src/\n-vendor/\n").unwrap();
+    fs::write(&cfg, "strict: true\n").unwrap();
+
+    // Without layr.toml declaration, any -Xclang -add-plugin fails closed.
+    let plugin_flags = [
+        "-fno-unique-section-names",
+        "-faddrsig",
+        "--gcc-toolchain=/opt/sdk/toolchain",
+        "-Xclang", "-add-plugin", "-Xclang", "my-check",
+        "-Xclang", "-plugin-arg-my-check", "-Xclang", "strict-mode",
+        "-Xclang", "-plugin-arg-my-check", "-Xclang", "exclude-dir=../../vendor/",
+        "-Xclang", "-plugin-arg-my-check", "-Xclang", "config=../../build/config/plugin_cfg.yaml",
+        "-Xclang", "-add-plugin", "-Xclang", "path-audit",
+        "-Xclang", "-plugin-arg-path-audit", "-Xclang", "../../build/config/rules.txt",
+    ];
+    assert!(checkout.parse(&command("clang++", &plugin_flags)).is_err());
+
+    // Declare plugins generically via layr.toml: tracked line config + project-local config both work.
+    fs::write(
+        checkout.root.join("layr.toml"),
+        "[action_cache]\nclang_plugins = [\"my-check\"]\n",
+    ).unwrap();
+    fs::write(
+        checkout.repo.project_dir.join("layr.toml"),
+        "[action_cache]\nclang_plugins = [\"path-audit\"]\n",
+    ).unwrap();
+
+    let args = command(&compiler, &plugin_flags);
+    assert_eq!(checkout.build(&a, &args), Ok("miss"));
+    let obj = fs::read(a.join("obj/a.o")).unwrap();
+    fs::remove_file(a.join("obj/a.o")).unwrap();
+    assert_eq!(checkout.build(&a, &args), Ok("hit"));
+    assert_eq!(fs::read(a.join("obj/a.o")).unwrap(), obj);
+
+    // Editing, creating, or deleting any file-valued plugin argument invalidates immediately.
+    fs::write(&rules, "+src/\n+lib/\n").unwrap();
+    assert_eq!(checkout.build(&a, &args), Ok("miss"));
+    assert_eq!(checkout.build(&a, &args), Ok("hit"));
+    fs::write(&cfg, "strict: false\n").unwrap();
+    assert_eq!(checkout.build(&a, &args), Ok("miss"));
+    fs::remove_file(&cfg).unwrap();
+    assert_eq!(checkout.build(&a, &args), Ok("miss"));
+    fs::write(&cfg, "strict: true\n").unwrap();
+
+    // Plugin flags stay out of both preprocess_args and canonical_args, while --gcc-toolchain reaches -E
+    // and disables direct mode so newer sibling GCC installations cannot cause stale direct hits.
+    let parsed = checkout.parse(&command("clang++", &plugin_flags)).unwrap();
+    assert!(!parsed.direct_allowed);
+    assert!(parsed.preprocess_args.iter().any(|x| x == "--gcc-toolchain=/opt/sdk/toolchain"));
+    assert!(!parsed.preprocess_args.iter().any(|x| x == "-add-plugin" || x.starts_with("-plugin-arg-")));
+    assert!(!parsed.canonical_args.iter().any(|x| x == "my-check" || x == "-add-plugin" || x.starts_with("-plugin-arg-")));
+    assert!(parsed.plugin_args.iter().any(|(f, v, _)| f == "-add-plugin" && v == "my-check"));
+    assert!(parsed.plugin_args.iter().any(|(_, v, files)| v == "../../build/config/rules.txt" && files.len() == 1));
+    assert!(parsed.plugin_args.iter().any(|(_, v, files)| v == "config=../../build/config/plugin_cfg.yaml" && files.len() == 1));
+    assert!(parsed.plugin_args.iter().any(|(_, v, files)| v == "exclude-dir=../../vendor/" && files.is_empty()));
+
+    // Opposite toggles, toolchain paths, and plugin declarations produce distinct keys.
+    let ctx = ActionExecCtx { cwd: a.clone(), ..ActionExecCtx::from_current_process() };
+    let src = blake3::hash(b"");
+    let key = |f: &[&str]| {
+        let p = checkout.parse(&command("clang++", f)).unwrap_or_else(|e| panic!("{f:?}: {e}"));
+        compute_direct_key("clang++\0stub", &p, &src, &ctx)
+    };
+    assert_ne!(key(&["-fno-unique-section-names"]), key(&["-funique-section-names"]));
+    assert_ne!(key(&["-faddrsig"]), key(&["-fno-addrsig"]));
+    assert_ne!(key(&["--gcc-toolchain=/sdk/a"]), key(&["--gcc-toolchain=/sdk/b"]));
+    assert_ne!(
+        key(&["-Xclang", "-add-plugin", "-Xclang", "my-check"]),
+        key(&["-Xclang", "-add-plugin", "-Xclang", "path-audit"]),
+    );
+
+    // Finding 4: exact literal preserved (two empty files never collide; literal blake3:<hex> never collides),
+    // filenames containing '=' are hashed, and directories / mode-000 parents / empty plugin names fail closed.
+    let strict = a.join("strict");
+    let relaxed = a.join("relaxed");
+    let eq_file = a.join("rules=2026");
+    let rules_dir = a.join("rules_dir");
+    let hidden_dir = a.join("hidden");
+    fs::write(&strict, "").unwrap();
+    fs::write(&relaxed, "").unwrap();
+    fs::write(&eq_file, "v1\n").unwrap();
+    fs::create_dir_all(&rules_dir).unwrap();
+    fs::write(rules_dir.join("child.txt"), "x").unwrap();
+    fs::create_dir_all(&hidden_dir).unwrap();
+    fs::write(hidden_dir.join("rules"), "secret").unwrap();
+    let empty_digest = format!("blake3:{}", blake3::hash(b"").to_hex());
+    assert_ne!(
+        key(&["-Xclang", "-plugin-arg-my-check", "-Xclang", "strict"]),
+        key(&["-Xclang", "-plugin-arg-my-check", "-Xclang", "relaxed"]),
+    );
+    assert_ne!(
+        key(&["-Xclang", "-plugin-arg-my-check", "-Xclang", "config=strict"]),
+        key(&["-Xclang", "-plugin-arg-my-check", "-Xclang", "config=relaxed"]),
+    );
+    assert_ne!(
+        key(&["-Xclang", "-plugin-arg-my-check", "-Xclang", "strict"]),
+        key(&["-Xclang", "-plugin-arg-my-check", "-Xclang", &empty_digest]),
+    );
+    let eq_k1 = key(&["-Xclang", "-plugin-arg-my-check", "-Xclang", "rules=2026"]);
+    fs::write(&eq_file, "v2\n").unwrap();
+    let eq_k2 = key(&["-Xclang", "-plugin-arg-my-check", "-Xclang", "rules=2026"]);
+    assert_ne!(eq_k1, eq_k2, "editing file literally named 'rules=2026' must invalidate key");
+
+    // Existing directory must bypass caching.
+    assert!(checkout.parse(&command("clang++", &["-Xclang", "-plugin-arg-my-check", "-Xclang", "rules_dir"])).is_err());
+    assert!(checkout.parse(&command("clang++", &["-Xclang", "-plugin-arg-my-check", "-Xclang", "dir=rules_dir"])).is_err());
+
+    // Mode-000 parent directory must bypass caching (not silently treat as absent).
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&hidden_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden_res = checkout.parse(&command("clang++", &["-Xclang", "-plugin-arg-my-check", "-Xclang", "hidden/rules"]));
+    fs::set_permissions(&hidden_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(hidden_res.is_err(), "mode-000 parent dir must fail closed");
+
+    // Empty plugin names in layr.toml must be ignored so -plugin-arg- cannot be accepted.
+    fs::write(checkout.root.join("layr.toml"), "[action_cache]\nclang_plugins = [\"\", \"my-check\"]\n").unwrap();
+    assert!(checkout.parse(&command("clang++", &["-Xclang", "-plugin-arg-", "-Xclang", "x"])).is_err());
+    assert!(checkout.parse(&command("clang++", &["-Xclang", "-add-plugin", "-Xclang", ""])).is_err());
+
+    // Undeclared plugins, dynamic -load, missing -Xclang wrapper, non-clang drivers, separate --gcc-toolchain, and empty --gcc-toolchain= fail closed.
+    for bad in [
+        &["--gcc-toolchain="][..],
+        &["--gcc-toolchain", "/sdk/a"],
+        &["-Xclang", "-load", "-Xclang", "libplugin.so"],
+        &["-Xclang", "-add-plugin", "-Xclang", "undeclared"],
+        &["-Xclang", "-add-plugin", "my-check"],
+        &["-Xclang", "-plugin-arg-undeclared", "-Xclang", "foo"],
+    ] {
+        assert!(checkout.parse(&command("clang++", bad)).is_err(), "expected passthrough for {bad:?}");
+    }
+    assert!(checkout.parse(&command("g++", &["-Xclang", "-add-plugin", "-Xclang", "my-check"])).is_err());
+
+    // Rule-dependent shim: editing a plugin rule file changes compiler exit code / object bytes.
+    let shim = checkout.root.join("rule-shim-dir/clang++");
+    fs::create_dir_all(shim.parent().unwrap()).unwrap();
+    fs::write(&shim, r#"#!/bin/sh
+mode=; out=; mf=; src=; prev=; rule=
+for a in "$@"; do
+  case "$prev" in
+    -o) out=$a; prev=; continue ;;
+    -MF) mf=$a; prev=; continue ;;
+    -MQ|-MT) prev=; continue ;;
+    -Xclang) case "$a" in rule=*) rule=${a#rule=} ;; esac; prev=; continue ;;
+  esac
+  case "$a" in
+    --version) echo "rule-shim clang 1.0"; exit 0 ;;
+    -E) mode=E ;; -c) mode=C ;;
+    -o|-MF|-MQ|-MT|-Xclang) prev=$a ;;
+    -*) ;;
+    *) src=$a ;;
+  esac
+done
+if [ "$mode" = E ]; then
+  [ -n "$mf" ] && printf '%s: %s\n' "${out:-a.o}" "$src" > "$mf"
+  cat "$src"
+elif [ "$mode" = C ]; then
+  content=$(cat "$rule")
+  [ "$content" = "deny" ] && exit 1
+  printf 'OBJ:%s\n' "$content" > "$out"
+fi
+"#).unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let rule_file = a.join("shim.rules");
+    fs::write(&rule_file, "allow-v1").unwrap();
+    let shim_args = command(shim.to_str().unwrap(), &["-Xclang", "-plugin-arg-my-check", "-Xclang", "rule=shim.rules"]);
+    assert_eq!(checkout.build(&a, &shim_args), Ok("miss"));
+    assert_eq!(fs::read_to_string(a.join("obj/a.o")).unwrap(), "OBJ:allow-v1\n");
+    assert_eq!(checkout.build(&a, &shim_args), Ok("hit"));
+    fs::write(&rule_file, "allow-v2").unwrap();
+    assert_eq!(checkout.build(&a, &shim_args), Ok("miss"));
+    assert_eq!(fs::read_to_string(a.join("obj/a.o")).unwrap(), "OBJ:allow-v2\n");
+
+    // Finding 1 (TOCTOU): mutating a plugin rule between lookup and store must skip caching
+    // so a failing rule ("deny") can never permanently cache a succeeding object.
+    fs::write(&rule_file, "deny").unwrap();
+    let miss_ctx = ActionExecCtx { cwd: a.clone(), ..ActionExecCtx::from_current_process() };
+    let miss = match ActionCache::lookup_in_ctx(&checkout.repo.pool, &checkout.repo.db, &shim_args, &miss_ctx, None).unwrap() {
+        ActionLookupOutcome::Miss(m) => m,
+        other => panic!("expected miss for deny rule, got {other:?}"),
+    };
+    fs::write(&rule_file, "allow-race").unwrap();
+    compile(&a, &shim_args);
+    assert!(ActionCache::store_prepared(&checkout.repo.pool, &checkout.repo.db, &miss).unwrap().is_none(),
+        "changed plugin rule must prevent storing prepared miss");
+    fs::write(&rule_file, "deny").unwrap();
+    let _ = fs::remove_file(a.join("obj/a.o"));
+    assert!(matches!(
+        ActionCache::lookup_in_ctx(&checkout.repo.pool, &checkout.repo.db, &shim_args, &miss_ctx, None).unwrap(),
+        ActionLookupOutcome::Miss(_)
+    ), "direct lookup must miss when race was rejected");
+    let pp_ctx = ActionExecCtx { disable_direct: true, ..miss_ctx.clone() };
+    assert!(matches!(
+        ActionCache::lookup_in_ctx(&checkout.repo.pool, &checkout.repo.db, &shim_args, &pp_ctx, None).unwrap(),
+        ActionLookupOutcome::Miss(_)
+    ), "preprocessed lookup must miss when race was rejected");
+
+    // Also catch absence followed by creation between lookup and store.
+    let late_rule = a.join("late.rules");
+    let _ = fs::remove_file(&late_rule);
+    let late_args = command(shim.to_str().unwrap(), &["-Xclang", "-plugin-arg-my-check", "-Xclang", "rule=late.rules"]);
+    let late_miss = match ActionCache::lookup_in_ctx(&checkout.repo.pool, &checkout.repo.db, &late_args, &miss_ctx, None).unwrap() {
+        ActionLookupOutcome::Miss(m) => m,
+        other => panic!("expected miss for absent late rule, got {other:?}"),
+    };
+    fs::write(&late_rule, "allow-late").unwrap();
+    compile(&a, &late_args);
+    assert!(ActionCache::store_prepared(&checkout.repo.pool, &checkout.repo.db, &late_miss).unwrap().is_none(),
+        "creating a previously absent plugin candidate must prevent storing prepared miss");
+
+    // Serialized PreparedCompileMiss stays linear in plugin argument length even with hundreds of '=' signs
+    // (kept under macOS PATH_MAX=1024 even under long TMPDIRs).
+    let many_eq = format!("{}end", format!("{}x/", "=".repeat(240)).repeat(2));
+    let many_eq_args = command(shim.to_str().unwrap(), &["-Xclang", "-plugin-arg-my-check", "-Xclang", &many_eq]);
+    let many_eq_miss = match ActionCache::lookup_in_ctx(&checkout.repo.pool, &checkout.repo.db, &many_eq_args, &miss_ctx, None).unwrap() {
+        ActionLookupOutcome::Miss(m) => m,
+        other => panic!("expected miss for many-equals plugin arg, got {other:?}"),
+    };
+    let encoded_len = serde_json::to_vec(&many_eq_miss).unwrap().len();
+    assert!(encoded_len < many_eq.len() * 2 + 4096, "PreparedCompileMiss blew up to {encoded_len} bytes for {}-byte arg", many_eq.len());
+
+    // Finding 3: pre-existing oversized last_remote_error in stats JSON is normalized on next counter write.
+    let stats_path = checkout.repo.db.path().with_file_name(STATS_FILE_NAME);
+    let huge = "E".repeat(16_384);
+    fs::write(&stats_path, serde_json::to_vec(&PersistedCounters {
+        remote_errors: 1,
+        last_remote_error: Some(huge),
+        ..PersistedCounters::default()
+    }).unwrap()).unwrap();
+    bump_counter(&checkout.repo.db, CounterKind::Hit).unwrap();
+    let raw_after = fs::read_to_string(&stats_path).unwrap();
+    assert!(raw_after.len() < 1024, "oversized last_remote_error must be truncated on write, got {} bytes", raw_after.len());
+    let persisted: PersistedCounters = serde_json::from_str(&raw_after).unwrap();
+    assert!(persisted.last_remote_error.as_deref().unwrap().len() <= MAX_REMOTE_ERROR_BYTES);
+
+    if !system_clang() || !cfg!(target_os = "linux") {
+        return;
+    }
+    fs::write(checkout.root.join("src/a.cc"), "int sec_a() { return 1; }\nint sec_b() { return 2; }\n").unwrap();
+    let unique = command("clang++", &["-O2", "-ffunction-sections", "-funique-section-names", "-fno-addrsig"]);
+    let non_unique = command("clang++", &["-O2", "-ffunction-sections", "-fno-unique-section-names", "-faddrsig"]);
+    let compile_read = |cmd: &[String], want: &'static str| {
+        assert_eq!(checkout.build(&a, cmd), Ok(want));
+        let bytes = fs::read(a.join("obj/a.o")).unwrap();
+        fs::remove_file(a.join("obj/a.o")).unwrap();
+        bytes
+    };
+    let (u_obj, nu_obj) = (compile_read(&unique, "miss"), compile_read(&non_unique, "miss"));
+    assert_ne!(u_obj, nu_obj);
+    assert_eq!((compile_read(&unique, "hit"), compile_read(&non_unique, "hit")), (u_obj, nu_obj));
+}
+
+// Regression tests with real Clang for Findings 1, 2, 3 from Slice 5 adversarial review.
+#[test]
+fn real_clang_gcc_toolchain_and_plugin_payload_isolation() {
+    if !system_clang() || !cfg!(target_os = "linux") {
+        return;
+    }
+    let checkout = Checkout::new("clang-s5-regressions");
+    fs::write(checkout.root.join("layr.toml"), "[action_cache]\nclang_plugins = [\"audit\"]\n").unwrap();
+    let a = checkout.out("A");
+
+    // Finding 1: adding a newer GCC installation under --gcc-toolchain= must not return stale direct hits.
+    let triple = if cfg!(target_arch = "aarch64") { "aarch64-linux-gnu" } else { "x86_64-pc-linux-gnu" };
+    fs::create_dir_all(a.join(format!("sdk/lib/gcc/{triple}/13"))).unwrap();
+    fs::write(a.join(format!("sdk/lib/gcc/{triple}/13/crtbegin.o")), []).unwrap();
+    fs::create_dir_all(a.join("sdk/include/c++/13")).unwrap();
+    fs::write(a.join("sdk/include/c++/13/num.h"), "#define NUM 13\n").unwrap();
+    fs::write(a.join("tc.cc"), "#include <num.h>\nint num = NUM;\n").unwrap();
+    let tc_args: Vec<String> = ["clang++", "--gcc-toolchain=sdk", "-c", "tc.cc", "-o", "tc.o"].into_iter().map(String::from).collect();
+    ActionCache::zero_stats(&checkout.repo.db).unwrap();
+    assert_eq!(checkout.build(&a, &tc_args), Ok("miss"));
+    let obj13 = fs::read(a.join("tc.o")).unwrap();
+    assert_eq!(checkout.build(&a, &tc_args), Ok("hit"));
+    let st = ActionCache::stats(&checkout.repo.db).unwrap();
+    assert_eq!((st.hits, st.direct_hits), (1, 0), "--gcc-toolchain= must use preprocessed hits, not direct mode");
+    fs::create_dir_all(a.join(format!("sdk/lib/gcc/{triple}/14"))).unwrap();
+    fs::write(a.join(format!("sdk/lib/gcc/{triple}/14/crtbegin.o")), []).unwrap();
+    fs::create_dir_all(a.join("sdk/include/c++/14")).unwrap();
+    fs::write(a.join("sdk/include/c++/14/num.h"), "#define NUM 14\n").unwrap();
+    assert_eq!(checkout.build(&a, &tc_args), Ok("miss"), "newer GCC version under --gcc-toolchain= must invalidate");
+    let obj14 = fs::read(a.join("tc.o")).unwrap();
+    assert_ne!(obj13, obj14, "recompiled object must reflect GCC 14 header");
+
+    // Finding 2: plugin payload `-I` must not consume the following `-Ifirst` include dir.
+    fs::create_dir_all(a.join("first")).unwrap();
+    fs::create_dir_all(a.join("second")).unwrap();
+    fs::write(a.join("second/n.h"), "#define K 2\n").unwrap();
+    fs::write(a.join("inc.cc"), "#include <n.h>\nint k = K;\n").unwrap();
+    let inc_args: Vec<String> = [
+        "clang++", "-c", "inc.cc", "-o", "inc.o",
+        "-Xclang", "-plugin-arg-audit", "-Xclang", "-I", "-Ifirst", "-Isecond",
+    ].into_iter().map(String::from).collect();
+    assert_eq!(checkout.build(&a, &inc_args), Ok("miss"));
+    let obj_k2 = fs::read(a.join("inc.o")).unwrap();
+    assert_eq!(checkout.build(&a, &inc_args), Ok("hit"));
+    fs::write(a.join("first/n.h"), "#define K 1\n").unwrap();
+    assert_eq!(checkout.build(&a, &inc_args), Ok("miss"), "shadowing header in -Ifirst must invalidate direct hit");
+    let obj_k1 = fs::read(a.join("inc.o")).unwrap();
+    assert_ne!(obj_k2, obj_k1);
+
+    // Finding 3: plugin payload `-gno-record-command-line` must not disable `-grecord-command-line`.
+    fs::write(a.join("rec.cc"), "int x = 1;\n").unwrap();
+    let rec1: Vec<String> = [
+        "clang++", "-g", "-grecord-command-line", "-c", "rec.cc", "-o", "first.o",
+        "-Xclang", "-plugin-arg-audit", "-Xclang", "-gno-record-command-line",
+    ].into_iter().map(String::from).collect();
+    let rec2: Vec<String> = [
+        "clang++", "-g", "-grecord-command-line", "-c", "rec.cc", "-o", "second.o",
+        "-Xclang", "-plugin-arg-audit", "-Xclang", "-gno-record-command-line",
+    ].into_iter().map(String::from).collect();
+    assert_eq!(checkout.build(&a, &rec1), Ok("miss"));
+    assert_eq!(checkout.build(&a, &rec2), Ok("miss"), "changing -o with -grecord-command-line must miss despite plugin payload");
+    assert_ne!(fs::read(a.join("first.o")).unwrap(), fs::read(a.join("second.o")).unwrap());
 }

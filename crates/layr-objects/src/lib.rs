@@ -153,6 +153,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&out_dir);
     }
 
+    /// A cache tree keeps every time exactly, directory and link times included, through a checkout
+    /// and a copy that keeps times. A time before 1970 fails the checkout instead of taking the
+    /// unpack clock.
+    #[cfg(unix)]
+    #[test]
+    fn cache_trees_keep_exact_times_and_reject_ones_before_1970() {
+        use std::time::UNIX_EPOCH;
+        let (pool_dir, src, out, bad) = (tmp_dir("times-pool"), tmp_dir("times-src"), tmp_dir("times-out"), tmp_dir("times-bad"));
+        let pool = ObjectPool::open(&pool_dir).unwrap();
+        std::fs::create_dir_all(src.join("dd")).unwrap();
+        let at = |p: &str, t| std::fs::File::options().write(true).open(src.join(p)).unwrap().set_modified(t).unwrap();
+        for p in ["zero", "dd/file", "before"] { std::fs::write(src.join(p), "aaaa").unwrap(); }
+        at("zero", UNIX_EPOCH + Duration::from_nanos(5));
+        at("dd/file", UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789));
+        at("before", UNIX_EPOCH - Duration::from_secs(10));
+        std::os::unix::fs::symlink("file", src.join("dd/link")).unwrap();
+        fsutil::set_link_mtime(&src.join("dd/link"), UNIX_EPOCH + Duration::new(1_600_000_000, 7)).unwrap();
+        std::fs::File::open(src.join("dd")).unwrap().set_modified(UNIX_EPOCH + Duration::new(1_650_000_000, 9)).unwrap();
+        let time = |p: &std::path::Path| p.symlink_metadata().unwrap().modified().unwrap();
+
+        let (tree, _) = pool.ingest_dir_as_cache_tree(&src).unwrap();
+        let err = pool.checkout_cache_tree(&tree, &bad).unwrap_err();
+        assert!(format!("{err:#}").contains("before 1970"), "{err:#}");
+        std::fs::remove_file(src.join("before")).unwrap();
+        let (tree, _) = pool.ingest_dir_as_cache_tree(&src).unwrap();
+        pool.checkout_cache_tree(&tree, &out).unwrap();
+        let copy = out.with_extension("copy");
+        reflink::reflink_dir(&out, &copy, true).unwrap();
+        for p in ["zero", "dd/file", "dd/link", "dd"] {
+            assert_eq!(time(&out.join(p)), time(&src.join(p)), "checkout {p}");
+            assert_eq!(time(&copy.join(p)), time(&src.join(p)), "copy {p}");
+        }
+        for d in [pool_dir, src, out, bad, copy] { let _ = std::fs::remove_dir_all(d); }
+    }
+
+    /// A tool can rewrite a file in place and put its old time back (`touch -r`, archive
+    /// extractors, `rsync -t`). Only the inode change time shows the new content.
+    #[cfg(unix)]
+    #[test]
+    fn ingest_stat_index_rereads_an_in_place_rewrite_with_the_old_mtime() {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+        // Leave the racy window, so each ingest relies on the stat key alone.
+        let settle = || std::thread::sleep(Duration::from_millis(2100));
+        let pool_dir = tmp_dir("stat-idx-rewrite-pool");
+        let src_dir = tmp_dir("stat-idx-rewrite-src");
+        let out_dir = tmp_dir("stat-idx-rewrite-out");
+        let pool = ObjectPool::open(&pool_dir).unwrap();
+        let file = src_dir.join("a.bin");
+        std::fs::write(&file, b"alpha-0001").unwrap();
+        // Outside the racy window, with nanoseconds.
+        let past = std::time::SystemTime::now() - Duration::from_secs(10) + Duration::from_nanos(123_456_789);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(past).unwrap();
+        let before = std::fs::metadata(&file).unwrap();
+        settle();
+        let (first, _) = pool.ingest_dir_as_cache_tree(&src_dir).unwrap();
+
+        let mut f = std::fs::File::options().write(true).open(&file).unwrap();
+        f.write_all(b"bravo-0002").unwrap();
+        f.set_modified(before.modified().unwrap()).unwrap();
+        drop(f);
+        let after = std::fs::metadata(&file).unwrap();
+        assert_eq!((after.dev(), after.ino(), after.len()), (before.dev(), before.ino(), before.len()));
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        settle();
+
+        let (second, _) = pool.ingest_dir_as_cache_tree(&src_dir).unwrap();
+        pool.checkout_cache_tree(&second, &out_dir).unwrap();
+        assert_eq!(std::fs::read(out_dir.join("a.bin")).unwrap(), b"bravo-0002");
+        assert_ne!(first, second);
+        let _ = std::fs::remove_dir_all(&pool_dir);
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
     #[test]
     fn zero_byte_corrupt_loose_objects_are_not_deduplicated_and_recover_cleanly() {
         let dir = tmp_dir("zero-byte-guard");

@@ -13,22 +13,10 @@ fn cli_live_host_fuse3_mount_checkpoint_fork_overlap_fsmonitor_and_run() {
 
     let home = tmp_dir("live-fuse-cli");
 
-    // 1. Start real `layr2 host start` in background with Drop guard so it never leaks on panic!
-    struct HostGuard(std::process::Child);
-    impl Drop for HostGuard {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let mut host_guard = HostGuard(
-        Command::new(layr_bin())
-            .arg("--home")
-            .arg(&home)
-            .args(["host", "start", "--listen", "127.0.0.1:0"])
-            .spawn()
-            .expect("spawn layr2 host start"),
-    );
+    // 1. Start a real `layr host start`; its guard stops it and unmounts leftovers on panic.
+    let mut host_cmd = Command::new(layr_bin());
+    host_cmd.arg("--home").arg(&home);
+    let host = crate::support::Host::start(host_cmd, &home).expect("spawn layr host start");
 
     // Wait up to 5s for host.json & health
     let mut ready = false;
@@ -87,7 +75,7 @@ fn cli_live_host_fuse3_mount_checkpoint_fork_overlap_fsmonitor_and_run() {
     let status = || layr_ok(&home, Some(&main_dir), &["status"]);
     fs::write(main_dir.join("src.txt"), "native edit").unwrap();
     let clean = status();
-    assert!(!clean.contains("No live coverage") && !clean.contains("also dirty in"), "{clean}");
+    assert!(!clean.contains("Incomplete working-file coverage") && !clean.contains("also dirty in"), "{clean}");
 
     // 4. Live 1-ms VFS checkpoint save -> unlink -> rollback!
     fs::write(dir_a.join("src.txt"), "edited-in-live-fuse3\n").unwrap();
@@ -191,6 +179,6 @@ fn cli_live_host_fuse3_mount_checkpoint_fork_overlap_fsmonitor_and_run() {
     layr_ok(&home, Some(&main_dir), &["line", "delete", "live-b", "--force"]);
     layr_ok(&home, Some(&main_dir), &["line", "delete", "live-a", "--force"]);
     layr_ok(&home, None, &["host", "stop"]);
-    let _ = host_guard.0.wait();
+    drop(host);
     let _ = fs::remove_dir_all(&home);
 }

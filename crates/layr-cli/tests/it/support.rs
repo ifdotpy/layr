@@ -132,3 +132,70 @@ impl RepoFixture {
         self.sb.layr(layr_bin(), Some(cwd), args)
     }
 }
+
+/// A `layr host` started for a test. On drop it stops the host and lazily
+/// unmounts any LayrFS mount still left under its home, so a failed or
+/// killed test never leaves an `ENOTCONN` mount behind.
+pub struct Host(Option<std::process::Child>, PathBuf);
+
+impl Host {
+    pub fn start(mut cmd: Command, home: &Path) -> anyhow::Result<Self> {
+        let mut child = cmd
+            .args(["host", "start", "--listen", "127.0.0.1:0"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !home.join("host.json").is_file() {
+            if let Some(status) = child.try_wait()? {
+                anyhow::bail!("layr host exited early: {status}");
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("timed out waiting for host.json");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        Ok(Self(Some(child), home.to_path_buf()))
+    }
+
+    /// A host for `sb` when `backend` needs one.
+    #[allow(dead_code)]
+    pub fn for_backend(sb: &Sandbox, backend: Backend) -> Option<Self> {
+        backend.caps().contains(layr_testkit::Caps::NEEDS_DAEMON).then(|| {
+            let mut cmd = Command::new(layr_bin());
+            cmd.env("LAYR_HOME", sb.home()).env("LAYR_ROOT", sb.layr_root());
+            Host::start(cmd, sb.home()).unwrap()
+        })
+    }
+
+    /// Kill the host like a crash would. Its mounts stay behind until drop.
+    pub fn kill_and_disarm(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while child.try_wait().ok().flatten().is_none() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let home = std::fs::canonicalize(&self.1).unwrap_or_else(|_| self.1.clone());
+        let rows = layr_objects::mountinfo::read().unwrap_or_default();
+        // `fusermount3 -u` takes the topmost mount at a path, which can be a test's own over a line.
+        let top: std::collections::BTreeMap<_, _> = rows.iter().filter(|r| r.mount_point.starts_with(&home)).map(|r| (&r.mount_point, r)).collect();
+        for row in top.values().filter(|r| r.source.starts_with("layr:")) {
+            let _ = Command::new("fusermount3").arg("-uz").arg(&row.mount_point).status();
+        }
+    }
+}

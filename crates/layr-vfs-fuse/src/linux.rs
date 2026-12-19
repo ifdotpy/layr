@@ -3,7 +3,7 @@
 //! Architecture & invariants:
 //! - Thin `fuser::Filesystem` shim (`LayrFuseFs`) directly over `Arc<LineVfs>` with
 //!   ZERO duplicate inode/tree/overlay state.
-//! - Negotiates `FUSE_NO_OPEN_SUPPORT` (when `cfg.no_open`), `FUSE_NO_OPENDIR_SUPPORT`,
+//! - Negotiates `FUSE_DIRECT_IO_ALLOW_MMAP`, `FUSE_NO_OPENDIR_SUPPORT`,
 //!   `FUSE_DO_READDIRPLUS`, `FUSE_READDIRPLUS_AUTO`, `FUSE_PARALLEL_DIROPS`,
 //!   `FUSE_HANDLE_KILLPRIV_V2`, `FUSE_CACHE_SYMLINKS`, and `FUSE_OVER_IO_URING` (only
 //!   when `/sys/module/fuse/parameters/enable_uring == "Y"`, `io_uring_setup` is allowed,
@@ -11,6 +11,10 @@
 //!   `/dev/fuse`).
 //! - `opendir` returns `ENOSYS` (when `FUSE_NO_OPENDIR_SUPPORT` is negotiated) so the
 //!   kernel caches directories with zero `opendir`/`releasedir` RPCs.
+//! - Read-only file handles keep the page cache. Writable handles use `FOPEN_DIRECT_IO` when the
+//!   kernel can still map them (`FUSE_DIRECT_IO_ALLOW_MMAP`): a short or failed write then never
+//!   leaves bytes in kernel pages that the upper file does not hold, and the kernel drops cached
+//!   pages of the range before it sends the write.
 //! - Stable immutable directory cursors in `readdir` and `readdirplus` (backed by
 //!   `LineVfs::readdir` snapshots): never skip entries on concurrent `rm -rf`, report
 //!   `d_ino == st_ino`, and roll back unused `nlookup` increments on buffer-full in
@@ -68,6 +72,12 @@ const EOF_OFFSET: u64 = i64::MAX as u64;
 thread_local! {
     /// Reusable per-worker read buffer to avoid allocating `vec![0u8; 1MiB]` per FUSE `read()`.
     static READ_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Check whether this Linux kernel supports `FUSE_DIRECT_IO_ALLOW_MMAP` (Linux 6.6+),
+/// which live writable FUSE lines require for coherent direct I/O + shared mappings.
+pub fn fuse_direct_io_mmap_available() -> bool {
+    layr_objects::fsutil::linux_kernel_at_least(6, 6)
 }
 
 /// Check whether Linux FUSE-over-`io_uring` is enabled in the kernel
@@ -306,7 +316,6 @@ pub struct LayrFuseFs {
     cfg: FuseMountConfig,
     attr_ttl: Duration,
     use_uring_requested: bool,
-    negotiated_no_open: AtomicBool,
     negotiated_no_opendir: AtomicBool,
     negotiated_uring: AtomicBool,
     dir_cursors: DirCursorCache,
@@ -317,7 +326,6 @@ impl std::fmt::Debug for LayrFuseFs {
         f.debug_struct("LayrFuseFs")
             .field("line_name", &self.vfs.line_name())
             .field("mount_point", &self.cfg.mount_point)
-            .field("no_open", &self.negotiated_no_open.load(Ordering::Relaxed))
             .field(
                 "no_opendir",
                 &self.negotiated_no_opendir.load(Ordering::Relaxed),
@@ -329,14 +337,13 @@ impl std::fmt::Debug for LayrFuseFs {
 
 impl LayrFuseFs {
     /// Construct a new [`LayrFuseFs`] adapter over `vfs`.
-    pub fn new(vfs: Arc<LineVfs>, cfg: FuseMountConfig, use_uring_requested: bool) -> Self {
+    fn new(vfs: Arc<LineVfs>, cfg: FuseMountConfig, use_uring_requested: bool) -> Self {
         let attr_ttl = Duration::from_secs(cfg.attr_ttl_secs);
         Self {
             vfs,
             cfg,
             attr_ttl,
             use_uring_requested,
-            negotiated_no_open: AtomicBool::new(false),
             negotiated_no_opendir: AtomicBool::new(false),
             negotiated_uring: AtomicBool::new(false),
             dir_cursors: DirCursorCache::new(DIR_CURSOR_CACHE_CAPACITY),
@@ -346,6 +353,16 @@ impl LayrFuseFs {
     /// Return the underlying [`LineVfs`].
     pub fn vfs(&self) -> &Arc<LineVfs> {
         &self.vfs
+    }
+
+    /// Writable handles use `FOPEN_DIRECT_IO` (with `FUSE_DIRECT_IO_ALLOW_MMAP` negotiated at init)
+    /// so every write goes directly to the VFS without kernel page-cache staleness.
+    fn file_open_flags(open_flags: i32) -> FopenFlags {
+        if open_flags & libc::O_ACCMODE != libc::O_RDONLY {
+            FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_DIRECT_IO
+        } else {
+            FopenFlags::FOPEN_KEEP_CACHE
+        }
     }
 
     /// Convert a `layr-vfs-core` [`FileAttr`] into a `fuser::FileAttr` guaranteeing
@@ -358,7 +375,7 @@ impl LayrFuseFs {
             blocks: attr.blocks,
             atime: unix_to_system_time(attr.atime, 0),
             mtime: unix_to_system_time(attr.mtime, attr.mtime_nsec),
-            ctime: unix_to_system_time(attr.ctime, attr.mtime_nsec),
+            ctime: unix_to_system_time(attr.ctime, attr.ctime_nsec),
             crtime: UNIX_EPOCH,
             kind: to_fuse_file_type(attr.kind),
             perm: (attr.mode & 0o7777) as u16,
@@ -460,10 +477,9 @@ impl Filesystem for LayrFuseFs {
         let _ = config.set_max_write(MAX_IO_SIZE);
         let _ = config.set_max_readahead(MAX_IO_SIZE);
 
-        if self.cfg.no_open && caps.contains(InitFlags::FUSE_NO_OPEN_SUPPORT) {
-            let _ = config.add_capabilities(InitFlags::FUSE_NO_OPEN_SUPPORT);
-            self.negotiated_no_open.store(true, Ordering::Release);
-        }
+        // Every open reaches `open`, which picks the handle's cache mode (no `FUSE_NO_OPEN_SUPPORT`).
+        require_direct_io_mmap(caps)?;
+        let _ = config.add_capabilities(InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP);
 
         if caps.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT) {
             let _ = config.add_capabilities(InitFlags::FUSE_NO_OPENDIR_SUPPORT);
@@ -619,13 +635,10 @@ impl Filesystem for LayrFuseFs {
         Self::send_empty(self.vfs.rename(parent.0, old_name, newparent.0, new_name), reply);
     }
 
-    fn open(&self, _req: &Request, _ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        if self.negotiated_no_open.load(Ordering::Acquire) {
-            // Zero-message open: kernel sets `fc->no_open = 1` and skips future OPEN/RELEASE RPCs.
-            reply.error(Errno::ENOSYS);
-        } else {
-            reply.opened(FileHandle(0), FopenFlags::FOPEN_KEEP_CACHE);
-        }
+    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+        let writable = (flags.0 & libc::O_ACCMODE) != libc::O_RDONLY;
+        if writable { self.vfs.mark_ino_dirty_for_open(ino.0); }
+        reply.opened(FileHandle(u64::from(writable)), Self::file_open_flags(flags.0));
     }
 
     fn read(
@@ -644,13 +657,16 @@ impl Filesystem for LayrFuseFs {
             return;
         }
 
-        // Fast path for upper files: positional read into reusable thread-local buffer
-        // (zero `vec![0u8; 1MiB]` per call!).
-        if let Some(upper_abs) = self.vfs.upper_file_path_for_ino(ino.0) {
-            if let Ok(file) = self.vfs.fd_cache().get_or_open_read(ino.0, &upper_abs) {
-                // Confirm no concurrent CoW epoch transition swapped `upper_abs` while opening.
-                if self.vfs.upper_file_path_for_ino(ino.0).as_deref() == Some(upper_abs.as_path()) {
-                    let want = size as usize;
+        // Fast path for upper files: sample the fd-cache generation BEFORE looking up `upper_abs`
+        // so a concurrent CoW/truncate cannot publish a frozen descriptor under the new generation.
+        let fd_gen = self.vfs.fd_cache().inval_gen();
+        if let Some((upper_abs, _)) = self.vfs.upper_file_for_ino(ino.0) {
+            if let Ok(file) = self.vfs.fd_cache().get_or_open_read_checked(ino.0, &upper_abs, fd_gen) {
+                // Confirm no concurrent CoW epoch transition swapped `upper_abs` while opening,
+                // and clamp to the freshly read committed size.
+                if let Some((p, file_size)) = self.vfs.upper_file_for_ino(ino.0) && p == upper_abs {
+                    // Bytes past the recorded size belong to no write (`LineVfs::read` clamps too).
+                    let want = (size as u64).min(file_size.saturating_sub(offset)) as usize;
                     READ_BUF.with(|cell| {
                         let mut buf = cell.borrow_mut();
                         if buf.len() < want {
@@ -737,25 +753,29 @@ impl Filesystem for LayrFuseFs {
     fn release(
         &self,
         _req: &Request,
-        _ino: INodeNo,
-        _fh: FileHandle,
+        ino: INodeNo,
+        fh: FileHandle,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        if fh.0 == 1 { self.vfs.release_writable_open(ino.0); }
         reply.ok();
     }
 
     fn fsync(
         &self,
         _req: &Request,
-        _ino: INodeNo,
+        ino: INodeNo,
         _fh: FileHandle,
-        _datasync: bool,
+        datasync: bool,
         reply: ReplyEmpty,
     ) {
-        reply.ok();
+        match self.vfs.sync_inode(ino.0, datasync) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(vfs_err_to_errno(e)),
+        }
     }
 
     /// Returns `ENOSYS` when `FUSE_NO_OPENDIR_SUPPORT` was negotiated so the kernel
@@ -903,7 +923,10 @@ impl Filesystem for LayrFuseFs {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        reply.ok();
+        match self.vfs.sync_journal() {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(vfs_err_to_errno(e)),
+        }
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
@@ -959,7 +982,7 @@ impl Filesystem for LayrFuseFs {
         name: &OsStr,
         mode: u32,
         _umask: u32,
-        _flags: i32,
+        flags: i32,
         reply: ReplyCreate,
     ) {
         let name = match os_str_to_str(name) {
@@ -971,13 +994,15 @@ impl Filesystem for LayrFuseFs {
         };
         match self.vfs.create(parent.0, name, mode & 0o7777) {
             Ok(attr) => {
+                let writable = (flags & libc::O_ACCMODE) != libc::O_RDONLY;
+                if writable { self.vfs.mark_ino_dirty_for_open(attr.ino); }
                 let fuse_attr = self.to_fuse_attr(&attr);
                 reply.created(
                     &self.attr_ttl,
                     &fuse_attr,
                     Generation(attr.generation),
-                    FileHandle(0),
-                    FopenFlags::FOPEN_KEEP_CACHE,
+                    FileHandle(u64::from(writable)),
+                    Self::file_open_flags(flags),
                 );
             }
             Err(e) => reply.error(vfs_err_to_errno(e)),
@@ -1132,7 +1157,8 @@ impl FuseHub {
         // returning to the caller.
         if let Err(err) = wait_until_mount_ready(&cfg.mount_point) {
             let _ = bg.umount();
-            let _ = bg.join();
+            // A session that refused the kernel (`init`) says why.
+            let err = bg.join().map_or_else(anyhow::Error::from, |()| err);
             return Err(err).with_context(|| {
                 format!(
                     "FUSE mount for line '{name}' at {} did not become ready",
@@ -1281,11 +1307,6 @@ impl FuseHub {
             .map(|m| m.vfs.clone())
     }
 
-    /// Query `O(dirty)` overlapping modified files between `name` and all other active lines.
-    pub fn overlaps_for(&self, name: &str) -> Vec<(String, Vec<String>)> {
-        self.overlap_registry.overlaps_for(name)
-    }
-
     fn require_line(&self, name: &str) -> Result<Arc<LineVfs>> {
         self.get_line(name).ok_or_else(|| anyhow!("line '{name}' is not mounted"))
     }
@@ -1379,6 +1400,15 @@ impl Drop for FuseHub {
             if let Some(s) = m.session.as_mut() { s.disarm_mount(); }
         }
     }
+}
+
+/// A writable handle needs direct I/O that programs can still map: without it, the kernel would
+/// cache bytes the core refused, and a save could take them. Such a kernel gets no writable mount.
+fn require_direct_io_mmap(caps: InitFlags) -> io::Result<()> {
+    if caps.contains(InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP) { return Ok(()); }
+    Err(io::Error::new(io::ErrorKind::Unsupported, "this kernel's FUSE lacks FUSE_DIRECT_IO_ALLOW_MMAP (Linux 6.6 or later), \
+        which live lines need to keep written bytes coherent; upgrade the kernel, or use a native checkout \
+        (`layr line new <name> --attach <dir>`)"))
 }
 
 fn wait_until_mount_ready(mount_point: &Path) -> Result<()> {
@@ -1669,6 +1699,7 @@ mod tests {
     /// Check whether `/dev/fuse` is accessible and `fusermount3`/`fusermount` (or root mount)
     /// is available in this test environment.
     fn fuse_mount_available() -> bool {
+        if !crate::fuse_direct_io_mmap_available() { return false; }
         if OpenOptions::new()
             .read(true)
             .write(true)
@@ -1752,7 +1783,7 @@ mod tests {
                 kind: EntryKind::File,
                 mode: 0o600,
                 size: priv_src_bytes.len() as u64,
-                mtime: 1_750_000_000,
+                mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false,
                 git_oid: None,
                 object_id: Some(priv_src_blob_id),
                 symlink_target: None,
@@ -1779,7 +1810,7 @@ mod tests {
                 kind: EntryKind::File,
                 mode: 0o600,
                 size: secret_bytes.len() as u64,
-                mtime: 1_750_000_000,
+                mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false,
                 git_oid: None,
                 object_id: Some(secret_id),
                 symlink_target: None,
@@ -1792,7 +1823,7 @@ mod tests {
                 kind: EntryKind::Dir,
                 mode: 0o755,
                 size: 0,
-                mtime: 1_750_000_000,
+                mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false,
                 git_oid: None,
                 object_id: Some(priv_src_tree_id),
                 symlink_target: None,
@@ -2021,6 +2052,23 @@ mod tests {
         );
         assert!(fs::metadata(mnt_a.join("README.md")).unwrap().mtime() > baseline);
 
+        // R5: the kernel sees a real ctime. A same-size overwrite with its old mtime put back, and
+        // a rename (which returns no attributes), both move it forward.
+        let ctime = |p: &Path| { let m = fs::metadata(p).unwrap(); (m.ctime(), m.ctime_nsec(), m.mtime(), m.mtime_nsec(), m.len()) };
+        let readme = mnt_a.join("README.md");
+        let before = ctime(&readme);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(&readme, b"MODIFIED IN LINE-A\n").unwrap();
+        let old_mtime = std::time::UNIX_EPOCH + std::time::Duration::new(before.2 as u64, before.3 as u32);
+        fs::File::options().write(true).open(&readme).unwrap().set_modified(old_mtime).unwrap();
+        let after = ctime(&readme);
+        assert_eq!((after.2, after.3, after.4), (before.2, before.3, before.4), "same size, mtime put back");
+        assert!((after.0, after.1) > (before.0, before.1), "a backdated same-size overwrite must advance ctime");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::rename(&readme, mnt_a.join("README.moved")).unwrap();
+        assert!((ctime(&mnt_a.join("README.moved")).0, ctime(&mnt_a.join("README.moved")).1) > (after.0, after.1), "rename must advance ctime");
+        fs::rename(mnt_a.join("README.moved"), &readme).unwrap();
+
         // Truncating a file (including clearing suid/sgid on size change!)
         let suid_path = mnt_a.join("suid_test.bin");
         fs::write(&suid_path, b"0123456789abcdef").unwrap();
@@ -2042,10 +2090,7 @@ mod tests {
 
         // Editing README.md in line-b triggers shared O(dirty) OverlapRegistry radar!
         fs::write(mnt_b.join("README.md"), b"modified in line-b\n").unwrap();
-        assert_eq!(
-            hub.overlaps_for("line-a"),
-            vec![("line-b".to_string(), vec!["README.md".to_string()])]
-        );
+        assert_eq!(hub.overlap_registry().lines_for_path("README.md", None), vec!["line-a", "line-b"]);
 
         // fsmonitor_since tracks dirty changes in O(dirty).
         let (_tok1, changed) = hub.fsmonitor_since("line-a", tok0).unwrap();
@@ -2057,6 +2102,177 @@ mod tests {
         hub.unmount_line("line-b").unwrap();
         assert!(hub.list_mounted().is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A write the server applies only in part (here under its `RLIMIT_FSIZE`) or not at all must
+    /// not leave its bytes in kernel pages (`rev5af3/instant4k.rs`, `instant_error.rs`). The writer
+    /// reads right after its `pwrite` returns, on the same descriptor and on a read-only one whose
+    /// pages were cached, with no delay. Both handle kinds still map shared and private.
+    #[test]
+    fn live_fuse_partial_write_keeps_kernel_pages_and_upper_file_coherent() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::FileExt;
+        if !fuse_mount_available() {
+            eprintln!("skipping live FUSE test: /dev/fuse or fusermount3 unavailable");
+            return;
+        }
+        let dir = tmp_dir("partial");
+        let hub = FuseHub::with_defaults();
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let vfs = Arc::new(LineVfs::open(LineConfig::new("x", dir.join("state"), pool, hub.tree_cache().clone(), vec![], 1_700_000_000)).unwrap());
+        let mnt = dir.join("mnt");
+        hub.mount_line("x", vfs.clone(), FuseMountConfig::new(&mnt)).unwrap();
+        let f = mnt.join("f");
+        fs::write(&f, [b'd'; 4096]).unwrap();
+        let (rw, ro) = (OpenOptions::new().read(true).write(true).open(&f).unwrap(), fs::File::open(&f).unwrap());
+        let ino = fs::metadata(&f).unwrap().ino();
+        // (server file size limit, write offset, what the writer sees)
+        for (limit, at, seen) in [(3002, 3000, 2), (2, 0, 100 + libc::EIO)] {
+            ro.read_exact_at(&mut [0; 4096], 0).unwrap(); // the kernel caches the pages
+            // SAFETY: the child only sleeps, writes, reads into the stack and exits; the limit is
+            // restored right after.
+            let status = unsafe {
+                let pid = libc::fork();
+                if pid == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    let wrote = rw.write_at(b"FFFF", at).map_or_else(|e| 100 + e.raw_os_error().unwrap_or(0), |n| n as i32);
+                    let (mut same, mut other) = ([0; 4], [0; 4]);
+                    let same_ok = rw.read_exact_at(&mut same, at).is_ok() && same == *b"FFdd";
+                    let other_ok = ro.read_exact_at(&mut other, at).is_ok() && other == *b"FFdd";
+                    libc::_exit(if !same_ok { 201 } else if !other_ok { 202 } else { wrote });
+                }
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                let mut old: libc::rlimit = std::mem::zeroed();
+                libc::getrlimit(libc::RLIMIT_FSIZE, &mut old);
+                libc::setrlimit(libc::RLIMIT_FSIZE, &libc::rlimit { rlim_cur: limit, ..old });
+                let mut status = 0;
+                libc::waitpid(pid, &mut status, 0);
+                libc::setrlimit(libc::RLIMIT_FSIZE, &old);
+                libc::WEXITSTATUS(status)
+            };
+            assert_eq!(status, seen, "201: the writer read unwritten bytes, 202: a cached reader did");
+            assert_eq!(vfs.read(ino, at, 4).unwrap(), b"FFdd", "the prefix up to the limit landed");
+            let served = vfs.read(ino, 0, 8192).unwrap();
+            assert_eq!(served.len(), 4096);
+            assert_eq!(fs::read(&f).unwrap(), served, "kernel pages match the upper file");
+            assert_eq!(fs::metadata(&f).unwrap().len(), vfs.getattr(ino).unwrap().size);
+            // SAFETY: the descriptor is open.
+            assert_eq!(unsafe { libc::posix_fadvise(ro.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) }, 0);
+            assert_eq!(fs::read(&f).unwrap(), served, "evicted pages read back the same bytes");
+        }
+        // SAFETY: each mapping covers the open file's 4096 bytes and is unmapped before it closes.
+        let map = |file: &fs::File, prot, flags| unsafe {
+            let p = libc::mmap(std::ptr::null_mut(), 4096, prot, flags, file.as_raw_fd(), 0);
+            assert_ne!(p, libc::MAP_FAILED, "{}", io::Error::last_os_error());
+            std::slice::from_raw_parts_mut(p.cast::<u8>(), 4096)
+        };
+        let unmap = |m: &mut [u8]| unsafe { assert_eq!(libc::munmap(m.as_mut_ptr().cast(), m.len()), 0) };
+        let served = vfs.read(ino, 0, 4096).unwrap();
+        for (file, flags) in [(&ro, libc::MAP_SHARED), (&ro, libc::MAP_PRIVATE), (&rw, libc::MAP_SHARED), (&rw, libc::MAP_PRIVATE)] {
+            let m = map(file, libc::PROT_READ, flags);
+            assert_eq!(&m[..], &served[..]);
+            unmap(m);
+        }
+        let private = map(&rw, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE);
+        private[1] = b'P';
+        unmap(private);
+        let shared = map(&rw, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED);
+        shared[0] = b'M';
+        // SAFETY: `shared` is a live mapping of 4096 bytes.
+        assert_eq!(unsafe { libc::msync(shared.as_mut_ptr().cast(), 4096, libc::MS_SYNC) }, 0);
+        unmap(shared);
+        assert_eq!(vfs.read(ino, 0, 2).unwrap(), [b'M', served[1]], "a shared map writes back, a private one does not");
+        assert_eq!(fs::read(&f).unwrap()[..2], [b'M', served[1]]);
+        // Bytes past the recorded size that no record covers never reach the kernel, not even the
+        // tail of a mapping's last page.
+        rw.set_len(4094).unwrap();
+        let (backing, _) = vfs.upper_file_for_ino(ino).unwrap();
+        OpenOptions::new().append(true).open(&backing).unwrap().write_all(b"ZZ").unwrap();
+        // SAFETY: the descriptor is open.
+        assert_eq!(unsafe { libc::posix_fadvise(ro.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) }, 0);
+        let m = map(&ro, libc::PROT_READ, libc::MAP_SHARED);
+        assert_eq!(m[4094..], [0, 0]);
+        unmap(m);
+        drop((rw, ro));
+        hub.unmount_line("x").unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The upper file whose next `ftruncate` fails with `EIO`, as a host that cannot cut it would.
+    #[cfg(target_env = "gnu")]
+    static FAIL_TRUNCATE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+    /// Every `File::set_len` of this test binary comes here (`rev5af4/shrink.rs`).
+    #[cfg(target_env = "gnu")]
+    #[unsafe(no_mangle)]
+    extern "C" fn ftruncate64(fd: libc::c_int, len: libc::off64_t) -> libc::c_int {
+        let mut fail = FAIL_TRUNCATE.lock().unwrap();
+        if fail.is_some() && fs::read_link(format!("/proc/self/fd/{fd}")).ok() == *fail {
+            *fail = None;
+            // SAFETY: `errno` is this thread's.
+            unsafe { *libc::__errno_location() = libc::EIO };
+            return -1;
+        }
+        drop(fail);
+        // SAFETY: the plain system call with the caller's arguments.
+        unsafe { libc::syscall(libc::SYS_ftruncate, fd, len) as libc::c_int }
+    }
+
+    /// A shrink whose upper file cannot be cut after its record has still happened: the kernel
+    /// learns the new size at once, so a reader with cached pages and a direct reader agree before
+    /// any `stat`, and so do a reopen and a later growth, which reads zeros (`rev5af4/shrink.rs`).
+    #[cfg(target_env = "gnu")]
+    #[test]
+    fn live_fuse_committed_shrink_holds_when_the_host_cannot_cut() {
+        use std::os::unix::fs::FileExt;
+        if !fuse_mount_available() {
+            eprintln!("skipping live FUSE test: /dev/fuse or fusermount3 unavailable");
+            return;
+        }
+        for size in [0, 1] {
+            let dir = tmp_dir("shrink");
+            let hub = FuseHub::with_defaults();
+            let pool = ObjectPool::open(dir.join("objects")).unwrap();
+            let open = || Arc::new(LineVfs::open(LineConfig::new("x", dir.join("state"), pool.clone(), hub.tree_cache().clone(), vec![], 1_700_000_000)).unwrap());
+            let vfs = open();
+            let mnt = dir.join("mnt");
+            hub.mount_line("x", vfs.clone(), FuseMountConfig::new(&mnt)).unwrap();
+            let f = mnt.join("f");
+            fs::write(&f, b"abcd").unwrap();
+            let (rw, ro) = (OpenOptions::new().read(true).write(true).open(&f).unwrap(), fs::File::open(&f).unwrap());
+            let ino = ro.metadata().unwrap().ino();
+            let read = |h: &fs::File| { let mut b = [0; 4]; let n = h.read_at(&mut b, 0).unwrap(); b[..n].to_vec() };
+            assert_eq!(read(&ro), b"abcd"); // the kernel caches the pages
+            let backing = fs::canonicalize(vfs.upper_file_for_ino(ino).unwrap().0).unwrap();
+            *FAIL_TRUNCATE.lock().unwrap() = Some(backing.clone());
+            rw.set_len(size).unwrap();
+            assert!(FAIL_TRUNCATE.lock().unwrap().is_none(), "the host failed the cut");
+            assert_eq!(fs::read(&backing).unwrap(), b"abcd");
+            let kept = b"abcd"[..size as usize].to_vec();
+            assert_eq!((read(&ro), read(&rw), vfs.read(ino, 0, 4).unwrap()), (kept.clone(), kept.clone(), kept.clone()), "size {size}");
+            assert_eq!(ro.metadata().unwrap().len(), size);
+            drop((rw, ro));
+            hub.unmount_line("x").unwrap();
+            drop(vfs);
+            let vfs = open();
+            let ino = vfs.lookup(ROOT_INO, "f").unwrap().ino;
+            assert_eq!(vfs.read(ino, 0, 8).unwrap(), kept, "size {size}: reopen");
+            vfs.setattr(ino, SetAttr { size: Some(4), ..Default::default() }).unwrap();
+            let grown = [kept.as_slice(), &[0; 4][size as usize..]].concat();
+            assert_eq!(vfs.read(ino, 0, 8).unwrap(), grown, "size {size}: growth reads zeros");
+            vfs.unmount();
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn writable_mounts_require_direct_io_mmap() {
+        let err = require_direct_io_mmap(InitFlags::empty()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("FUSE_DIRECT_IO_ALLOW_MMAP"), "{err}");
+        require_direct_io_mmap(InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP).unwrap();
+        assert_eq!(LayrFuseFs::file_open_flags(libc::O_RDWR), FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_DIRECT_IO);
+        assert_eq!(LayrFuseFs::file_open_flags(libc::O_RDONLY), FopenFlags::FOPEN_KEEP_CACHE);
     }
 
     #[test]
@@ -2507,5 +2723,42 @@ mod tests {
         .unwrap_err();
         assert!(err2.contains("boom"), "{err2}");
         assert!(t1.elapsed() < Duration::from_secs(1), "stderr drain hung: {:?}", t1.elapsed());
+    }
+
+    /// Regression for the FUSE read fast-path generation race: capturing `inval_gen()` BEFORE
+    /// `upper_file_for_ino` ensures a concurrent checkpoint + truncate cannot let a slow reader
+    /// publish the frozen epoch's descriptor under the new generation.
+    #[test]
+    fn fuse_read_checked_generation_rejects_frozen_descriptor_after_truncate() {
+        let dir = std::env::temp_dir().join(format!("layr-fuse-fdgen-{}", rand::random::<u64>()));
+        let pool = layr_objects::ObjectPool::open(dir.join("pool")).unwrap();
+        let tc = Arc::new(layr_vfs_core::TreeCache::new());
+        let vfs = LineVfs::open(layr_vfs_core::LineConfig::new("a", dir.join("st"), pool, tc, vec![], 1_700_000_000)).unwrap();
+        let attr = vfs.create(layr_vfs_core::ROOT_INO, "f", 0o644).unwrap();
+        vfs.write(attr.ino, 0, b"OLD").unwrap();
+        vfs.checkpoint("cp").unwrap();
+
+        // Reader R1 samples fd_gen and upper path A BEFORE truncate.
+        let gen1 = vfs.fd_cache().inval_gen();
+        let (path_a, _) = vfs.upper_file_for_ino(attr.ino).unwrap();
+        // Concurrent truncate allocates path B and invalidates fd_cache (without populating it).
+        vfs.setattr(attr.ino, layr_vfs_core::SetAttr { size: Some(0), ..Default::default() }).unwrap();
+        // R1 opens A with stale gen1 BEFORE any write populates fd_cache for B -> reads OLD, must NOT cache A.
+        let fd_a = vfs.fd_cache().get_or_open_read_checked(attr.ino, &path_a, gen1).unwrap();
+        let mut old_buf = [0u8; 3];
+        fd_a.read_at(&mut old_buf, 0).unwrap();
+        assert_eq!(&old_buf, b"OLD");
+        // Write NEW directly to path B so the read descriptor cache is not pre-populated via write().
+        let (path_b, _) = vfs.upper_file_for_ino(attr.ino).unwrap();
+        assert_ne!(path_a, path_b);
+        fs::write(&path_b, b"NEW").unwrap();
+        // Reader R2 samples current gen2 and path B -> must NOT see stale cached fd_a (OLD).
+        let gen2 = vfs.fd_cache().inval_gen();
+        let fd_b = vfs.fd_cache().get_or_open_read_checked(attr.ino, &path_b, gen2).unwrap();
+        let mut buf = [0u8; 3];
+        fd_b.read_at(&mut buf, 0).unwrap();
+        assert_eq!(&buf, b"NEW");
+        vfs.unmount();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

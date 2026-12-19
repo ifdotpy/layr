@@ -1,4 +1,4 @@
-//! Local compiler cache socket for `layr-cc` and `layr-rustc`.
+//! Local compiler cache socket for `layr-cc`.
 //!
 //! When a local `layr host` or `layr peer serve` daemon is running, `layr-cc` connects over a
 //! local Unix Domain Socket using only `std::os::unix::net::UnixStream` — avoiding per-invocation
@@ -37,7 +37,6 @@ mod imp {
     use anyhow::{Context, Result};
     use layr_cache::{
         ActionCache, ActionCacheRemote, ActionExecCtx, ActionLookupOutcome, PreparedCompileMiss,
-        PreparedRustcMiss, RustcActionCache, RustcExecCtx, RustcLookupOutcome,
     };
     use layr_core::Repo;
     use layr_net::PeerActionCache;
@@ -73,17 +72,6 @@ mod imp {
             prepared: PreparedCompileMiss,
             local_only: bool,
         },
-        RustcLookup {
-            project: String,
-            args: Vec<String>,
-            ctx: RustcExecCtx,
-            local_only: bool,
-        },
-        RustcStore {
-            project: String,
-            prepared: PreparedRustcMiss,
-            local_only: bool,
-        },
     }
 
     #[derive(Debug, Serialize, Deserialize)]
@@ -98,17 +86,11 @@ mod imp {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             degraded: Option<String>,
         },
-        RustcMiss {
-            prepared: PreparedRustcMiss,
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            degraded: Option<String>,
-        },
         Passthrough {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             degraded: Option<String>,
-            /// Why `layr-cc` did not cache the command. Absent for `layr-rustc`.
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            reason: Option<String>,
+            /// Why `layr-cc` did not cache the command.
+            reason: String,
         },
         Stored {
             #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -165,10 +147,7 @@ mod imp {
 
     fn handle_request(state: &Arc<CcDaemonState>, req: CcReq) -> CcResp {
         let project = match &req {
-            CcReq::Lookup { project, .. }
-            | CcReq::Store { project, .. }
-            | CcReq::RustcLookup { project, .. }
-            | CcReq::RustcStore { project, .. } => project.as_str(),
+            CcReq::Lookup { project, .. } | CcReq::Store { project, .. } => project.as_str(),
         };
         let entry = match state.get_or_open(project) {
             Ok(e) => e,
@@ -180,27 +159,6 @@ mod imp {
         let take_degraded = |local_only: bool| {
             remote_for(local_only).and_then(|r| r.take_degraded_notice())
         };
-        let finish_store = |local_only: bool,
-                            res: Result<Option<Box<dyn FnOnce(&PeerActionCache) -> bool + Send>>>,
-                            on_err: fn(&layr_core::ProjectDb)|
-         -> CcResp {
-            match res {
-                Ok(Some(push)) => {
-                    let degraded = take_degraded(local_only);
-                    if !local_only && let Some(rem) = entry.remote.clone() {
-                        let entry_bg = entry.clone();
-                        tokio::task::spawn_blocking(move || {
-                            if !push(&rem) {
-                                on_err(&entry_bg.repo.db);
-                            }
-                        });
-                    }
-                    CcResp::Stored { degraded }
-                }
-                Ok(None) => CcResp::Stored { degraded: None },
-                Err(e) => CcResp::Error { message: e.to_string() },
-            }
-        };
         match req {
             CcReq::Lookup { args, ctx, local_only, .. } => {
                 let remote_ref = remote_for(local_only).map(|r| r as &dyn ActionCacheRemote);
@@ -209,43 +167,25 @@ mod imp {
                 match outcome {
                     Ok(ActionLookupOutcome::Hit { .. }) => CcResp::Hit { degraded },
                     Ok(ActionLookupOutcome::Miss(prepared)) => CcResp::Miss { prepared, degraded },
-                    Ok(ActionLookupOutcome::Passthrough { reason }) => {
-                        CcResp::Passthrough { degraded, reason: Some(reason) }
-                    }
+                    Ok(ActionLookupOutcome::Passthrough { reason }) => CcResp::Passthrough { degraded, reason },
                     Err(e) => CcResp::Error { message: e.to_string() },
                 }
             }
             CcReq::Store { prepared, local_only, .. } => {
-                let res = ActionCache::store_prepared(&entry.repo.pool, &entry.repo.db, &prepared).map(|opt| {
-                    opt.map(|(key, oid, payload)| {
-                        Box::new(move |rem: &PeerActionCache| rem.put_action(&key, &oid, &payload))
-                            as Box<dyn FnOnce(&PeerActionCache) -> bool + Send>
-                    })
-                });
-                finish_store(local_only, res, ActionCache::record_remote_error)
-            }
-            CcReq::RustcLookup { args, ctx, local_only, .. } => {
-                let remote_ref = remote_for(local_only).map(|r| r as &dyn ActionCacheRemote);
-                let outcome = RustcActionCache::lookup_in_ctx(&entry.repo.pool, &entry.repo.db, &args, &ctx, remote_ref);
-                let degraded = take_degraded(local_only);
-                match outcome {
-                    Ok(RustcLookupOutcome::Hit { .. }) => CcResp::Hit { degraded },
-                    Ok(RustcLookupOutcome::Miss(prepared)) => CcResp::RustcMiss { prepared, degraded },
-                    Ok(RustcLookupOutcome::Passthrough) => CcResp::Passthrough { degraded, reason: None },
+                match ActionCache::store_prepared(&entry.repo.pool, &entry.repo.db, &prepared) {
+                    Ok(Some((key, oid, payload))) => {
+                        let degraded = take_degraded(local_only);
+                        if !local_only && let Some(rem) = entry.remote.clone() {
+                            let entry_bg = entry.clone();
+                            tokio::task::spawn_blocking(move || {
+                                ActionCache::record_remote_errors(&entry_bg.repo.db, &rem.put_action(&key, &oid, &payload));
+                            });
+                        }
+                        CcResp::Stored { degraded }
+                    }
+                    Ok(None) => CcResp::Stored { degraded: None },
                     Err(e) => CcResp::Error { message: e.to_string() },
                 }
-            }
-            CcReq::RustcStore { prepared, local_only, .. } => {
-                let res = RustcActionCache::store_prepared_with_manifest(&entry.repo.pool, &entry.repo.db, &prepared)
-                    .map(|opt| {
-                        opt.map(|stored| {
-                            Box::new(move |rem: &PeerActionCache| {
-                                rem.put_action(&stored.action_key, &stored.action_oid, &stored.action_payload)
-                                    && rem.put_action(&stored.direct_key, &stored.manifest_oid, &stored.manifest_payload)
-                            }) as Box<dyn FnOnce(&PeerActionCache) -> bool + Send>
-                        })
-                    });
-                finish_store(local_only, res, RustcActionCache::record_remote_error)
             }
         }
     }
@@ -423,7 +363,8 @@ mod imp {
             .unwrap_or(false)
     }
 
-    fn try_exec_daemon_inner(home: &Path, project: &str, args: &[String], is_rustc: bool) -> Option<i32> {
+    /// Zero-Tokio, zero-SQLite client fast path for `layr-cc`.
+    pub fn try_exec_via_cc_daemon(home: &Path, project: &str, args: &[String]) -> Option<i32> {
         if args.is_empty() || env_flag("LAYR_CC_NO_DAEMON") {
             return None;
         }
@@ -434,20 +375,11 @@ mod imp {
         let mut reader = BufReader::new(stream.try_clone().ok()?);
 
         let local_only = env_flag("LAYR_CC_LOCAL_ONLY");
-        let lookup = if is_rustc {
-            CcReq::RustcLookup {
-                project: project.to_string(),
-                args: args.to_vec(),
-                ctx: RustcExecCtx::from_current_process(),
-                local_only,
-            }
-        } else {
-            CcReq::Lookup {
-                project: project.to_string(),
-                args: args.to_vec(),
-                ctx: ActionExecCtx::from_current_process(),
-                local_only,
-            }
+        let lookup = CcReq::Lookup {
+            project: project.to_string(),
+            args: args.to_vec(),
+            ctx: ActionExecCtx::from_current_process(),
+            local_only,
         };
         let resp = send_req(&mut stream, &mut reader, &lookup)?;
         let emit_deg = |deg: Option<String>| {
@@ -463,18 +395,12 @@ mod imp {
             }
             CcResp::Passthrough { degraded, reason } => {
                 emit_deg(degraded);
-                if let Some(reason) = reason {
-                    layr_cache::explain_passthrough(&reason);
-                }
+                layr_cache::explain_passthrough(&reason);
                 return Some(run_real_compiler(args));
             }
-            CcResp::Miss { prepared, degraded } if !is_rustc => {
+            CcResp::Miss { prepared, degraded } => {
                 emit_deg(degraded);
                 CcReq::Store { project: project.to_string(), prepared, local_only }
-            }
-            CcResp::RustcMiss { prepared, degraded } if is_rustc => {
-                emit_deg(degraded);
-                CcReq::RustcStore { project: project.to_string(), prepared, local_only }
             }
             _ => return None,
         };
@@ -485,16 +411,6 @@ mod imp {
             }
         }
         Some(exit_code)
-    }
-
-    /// Zero-Tokio, zero-SQLite client fast path for `layr-cc`.
-    pub fn try_exec_via_cc_daemon(home: &Path, project: &str, args: &[String]) -> Option<i32> {
-        try_exec_daemon_inner(home, project, args, false)
-    }
-
-    /// Zero-Tokio, zero-SQLite client fast path for `layr-rustc` (`RUSTC_WRAPPER=layr-rustc`).
-    pub fn try_exec_rustc_via_cc_daemon(home: &Path, project: &str, args: &[String]) -> Option<i32> {
-        try_exec_daemon_inner(home, project, args, true)
     }
 }
 
@@ -512,17 +428,9 @@ mod imp {
     pub fn try_exec_via_cc_daemon(_home: &Path, _project: &str, _args: &[String]) -> Option<i32> {
         None
     }
-
-    pub fn try_exec_rustc_via_cc_daemon(
-        _home: &Path,
-        _project: &str,
-        _args: &[String],
-    ) -> Option<i32> {
-        None
-    }
 }
 
-pub use imp::{spawn_cc_uds_server, try_exec_rustc_via_cc_daemon, try_exec_via_cc_daemon};
+pub use imp::{spawn_cc_uds_server, try_exec_via_cc_daemon};
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -625,70 +533,6 @@ mod tests {
         assert_eq!(stats.direct_hits, 1);
         assert_eq!(stats.passthroughs, 1);
         assert_eq!(stats.passthrough_reasons.get("unsupported flag -fno-new-unknown-flag-for-test"), Some(&1));
-
-        let _ = shutdown_tx.send(());
-        drop(rt);
-        let _ = fs::remove_dir_all(&home);
-        let _ = fs::remove_dir_all(&work);
-    }
-
-    #[test]
-    fn cc_daemon_uds_rustc_roundtrip_miss_store_and_hit() {
-        if !Command::new("rustc")
-            .arg("-vV")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-        {
-            return;
-        }
-        let home = std::env::temp_dir().join(format!(
-            "layr-rustc-uds-home-{}",
-            uuid::Uuid::now_v7().simple()
-        ));
-        let work = std::env::temp_dir().join(format!(
-            "layr-rustc-uds-work-{}",
-            uuid::Uuid::now_v7().simple()
-        ));
-        let out_dir = work.join("out");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&out_dir).unwrap();
-        let repo = Repo::init(&home, "demo").unwrap();
-
-        let src = work.join("lib.rs");
-        fs::write(&src, b"pub fn triple(x: i32) -> i32 { x * 3 }\n").unwrap();
-        let args = vec![
-            "rustc".to_string(),
-            "--crate-name".into(),
-            "demo_tri".into(),
-            "--crate-type".into(),
-            "rlib".into(),
-            "--emit=dep-info,metadata,link".into(),
-            "--out-dir".into(),
-            out_dir.to_string_lossy().to_string(),
-            src.to_string_lossy().to_string(),
-        ];
-
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let (_sock, shutdown_tx) = rt
-            .block_on(async { spawn_cc_uds_server(home.clone()) })
-            .unwrap();
-
-        // 1st compile via UDS -> Miss + local rustc + Store
-        assert_eq!(try_exec_rustc_via_cc_daemon(&home, "demo", &args), Some(0));
-        let rlib = out_dir.join("libdemo_tri.rlib");
-        assert!(rlib.is_file());
-        let bytes1 = fs::read(&rlib).unwrap();
-
-        // Remove outputs -> 2nd compile via UDS -> instant Hit!
-        let _ = fs::remove_dir_all(&out_dir);
-        fs::create_dir_all(&out_dir).unwrap();
-        assert_eq!(try_exec_rustc_via_cc_daemon(&home, "demo", &args), Some(0));
-        assert_eq!(fs::read(&rlib).unwrap(), bytes1);
-
-        let st = layr_cache::RustcActionCache::stats(&repo.db).unwrap();
-        assert_eq!(st.misses, 1);
-        assert_eq!(st.hits, 1);
 
         let _ = shutdown_tx.send(());
         drop(rt);

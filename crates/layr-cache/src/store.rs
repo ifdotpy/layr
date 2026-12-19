@@ -2,57 +2,47 @@
 //! materialization with managed symlinks, and unified LRU eviction (ADR-0006).
 
 use crate::adapters::{
-    adapter_for_name, clamp_baseline_mtime, dir_disk_usage, CacheOriginMeta,
-    RelocateContext, RelocateReport, SweepReport, CACHE_META_FILE,
+    adapter_for_name, adapter_known_non_mtime, clamp_baseline_mtime, dir_disk_usage, legacy_rows_enabled,
+    node::{installed, installed_at, InstallChecks, NO_LOCKFILE_SENTINEL},
+    raw_toolchain, stamp_to_system_time, CacheOriginMeta, RelocateContext, RelocateReport, Stamp,
+    CACHE_META_FILE, ORIGIN_VERSION,
 };
+use crate::inputs::{capture_obligations, stamp_of};
 use anyhow::{anyhow, bail, Context, Result};
 use layr_core::{db::WarmCacheAttach, now_unix, CacheDecl, LineRecord, Repo};
-use layr_objects::{
-    git_hash, reflink_dir, EntryKind, GitObjKind, GitOid, ObjectId,
-    Tree, TreeEntry,
-};
+use layr_objects::{git_hash, reflink_dir, EntryKind, GitObjKind, GitOid, ObjectId, Tree, TreeEntry};
 use rayon::prelude::*;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub use crate::adapters::{adapter_is_mtime_based, PlatformKey};
+pub use crate::adapters::{adapter_evidence, adapter_is_mtime_based, work_slot_eligible, Evidence, PlatformKey};
+pub use layr_api::{SkipReason, SkippedSave};
 
 const UNVERIFIED_TOOLCHAIN: &str = "unverified_toolchain: build system must validate live outputs";
 
+/// The columns `cache_entry_from_row` reads, in order.
+const ENTRY_COLUMNS: &str = "commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at";
+
 fn cache_entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CacheEntryRecord> {
     let tid_s: String = r.get(5)?;
-    let tree_id = ObjectId::from_hex(&tid_s).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, e.into_boxed_dyn_error())
-    })?;
+    let tree_id = ObjectId::from_hex(&tid_s)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, e.into_boxed_dyn_error()))?;
     Ok(CacheEntryRecord {
-        commit_oid: r.get(0)?,
-        cache_name: r.get(1)?,
-        os: r.get(2)?,
-        arch: r.get(3)?,
-        toolchain: r.get(4)?,
-        tree_id,
-        baseline_mtime: r.get(6)?,
-        bytes: r.get::<_, i64>(7)?.max(0) as u64,
-        created_at: r.get(8)?,
-        last_used_at: r.get(9)?,
+        commit_oid: r.get(0)?, cache_name: r.get(1)?, os: r.get(2)?, arch: r.get(3)?, toolchain: r.get(4)?,
+        tree_id, baseline_mtime: r.get(6)?, bytes: r.get::<_, i64>(7)?.max(0) as u64,
+        created_at: r.get(8)?, last_used_at: r.get(9)?,
     })
 }
 
 fn delete_cache_key_tx(
-    tx: &rusqlite::Transaction<'_>,
-    commit_oid: &str,
-    cache_name: &str,
-    os: &str,
-    arch: &str,
-    toolchain: &str,
+    tx: &rusqlite::Transaction<'_>, commit_oid: &str, cache_name: &str, os: &str, arch: &str, toolchain: &str,
 ) -> rusqlite::Result<usize> {
     tx.execute(
-        "DELETE FROM cache_entries
-         WHERE commit_oid = ?1 AND cache_name = ?2 AND os = ?3 AND arch = ?4 AND toolchain = ?5",
+        "DELETE FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain=?5",
         params![commit_oid, cache_name, os, arch, toolchain],
     )
 }
@@ -62,7 +52,8 @@ pub fn verify_unbumpable_dir(
     baseline_mtime: i64, old_root: Option<&Path>, unbumpable: &[String], bumped_links: &[String],
 ) -> Result<Vec<String>> {
     if unbumpable.is_empty() && bumped_links.is_empty() { return Ok(Vec::new()); }
-    let origin = CacheOriginMeta::load(dir)?;
+    // Only a caller that does not know the adapter (a mounted image) needs the record.
+    let origin = if adapter_name.is_some() { None } else { CacheOriginMeta::load(dir)? };
     let Some(name) = adapter_name.or_else(|| origin.as_ref().map(|m| m.adapter.as_str()).filter(|s| !s.is_empty())) else {
         if unbumpable.is_empty() { return Ok(Vec::new()); }
         bail!(crate::adapters::MtimeUnavailable(format!(
@@ -84,14 +75,18 @@ pub fn verify_unbumpable_dir(
         cache_dir: dir.to_path_buf(),
         cache_rel_path: cache_rel_path.to_string(),
         baseline_mtime,
+        origin: None,
     };
     adapter_for_name(name).verify_unbumpable(&rctx, unbumpable, bumped_links)
 }
 
+/// Relocate `dir`, whose record the caller read as `origin`, and record the new root. An input
+/// older than the graph's oldest comparison point binds none of its outputs, so its obligation is
+/// dropped; one of unknown time stays. Returns the report, the effective baseline, the old root and
+/// the record now saved.
 fn relocate_dir(
-    dir: &Path, workspace_root: &Path, cache_rel_path: &str, adapter_name: &str, entry_baseline_mtime: i64,
-) -> Result<(RelocateReport, i64, Option<PathBuf>)> {
-    let origin = CacheOriginMeta::load(dir)?;
+    dir: &Path, origin: Option<CacheOriginMeta>, workspace_root: &Path, cache_rel_path: &str, adapter_name: &str, entry_baseline_mtime: i64,
+) -> Result<(RelocateReport, i64, Option<PathBuf>, CacheOriginMeta)> {
     if let Some(meta) = &origin { meta.check_path(Path::new(cache_rel_path))?; }
     let old_root = origin.as_ref().and_then(|o| o.origin_root.as_deref()).map(PathBuf::from);
     let rctx = RelocateContext {
@@ -100,6 +95,7 @@ fn relocate_dir(
         cache_dir: dir.to_path_buf(),
         cache_rel_path: cache_rel_path.to_string(),
         baseline_mtime: origin.as_ref().map_or(entry_baseline_mtime, |o| o.baseline_mtime),
+        origin: origin.clone(),
     };
     crate::adapters::registry::check_runtime_gate(adapter_name, "relocate", workspace_root, Some(Path::new(cache_rel_path)))?;
     let rep = adapter_for_name(adapter_name).relocate(&rctx)?;
@@ -108,16 +104,19 @@ fn relocate_dir(
     meta.origin_root = Some(workspace_root.to_string_lossy().to_string());
     meta.adapter = adapter_name.to_string();
     meta.baseline_mtime = eff_baseline;
+    if let Some(owed) = &mut meta.obligations { owed.retain(|_, s| *s == (0, 0) || s.0 >= eff_baseline); }
     meta.save(dir)?;
-    Ok((rep, eff_baseline, old_root))
+    Ok((rep, eff_baseline, old_root, meta))
 }
 
+/// `check_sources` writes the graph's mandatory source times from its effective baseline and obligations.
+#[allow(clippy::too_many_arguments)]
 fn relocate_and_verify(
-    dir: &Path, workspace_root: &Path, cache_rel_path: &str, adapter_name: &str, entry_baseline_mtime: i64,
-    check_sources: impl FnOnce(i64) -> Result<(Vec<String>, Vec<String>)>,
+    dir: &Path, origin: Option<CacheOriginMeta>, workspace_root: &Path, cache_rel_path: &str, adapter_name: &str, entry_baseline_mtime: i64,
+    check_sources: impl FnOnce(i64, Option<&BTreeMap<String, Stamp>>) -> Result<(Vec<String>, Vec<String>)>,
 ) -> Result<(RelocateReport, i64)> {
-    let (mut rep, eff, old_root) = relocate_dir(dir, workspace_root, cache_rel_path, adapter_name, entry_baseline_mtime)?;
-    let (unbumpable, bumped_links) = check_sources(eff)?;
+    let (mut rep, eff, old_root, meta) = relocate_dir(dir, origin, workspace_root, cache_rel_path, adapter_name, entry_baseline_mtime)?;
+    let (unbumpable, bumped_links) = check_sources(eff, meta.obligations.as_ref())?;
     if !unbumpable.is_empty() || !bumped_links.is_empty() {
         rep.warnings.extend(verify_unbumpable_dir(
             dir, workspace_root, cache_rel_path, Some(adapter_name), eff, old_root.as_deref(), &unbumpable, &bumped_links,
@@ -127,22 +126,16 @@ fn relocate_and_verify(
 }
 
 const MAX_WARNING_SUMMARY_BYTES: usize = 512;
+use crate::action_cache::truncate_diagnostic;
 const MAX_WARNING_SUMMARY_ITEMS: usize = 4;
 const WARNING_SUFFIX_RESERVE_BYTES: usize = 32;
-const TRUNCATION_SUFFIX: &str = "...";
-
-fn truncate_diagnostic(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes { return text.to_string(); }
-    let end = text.floor_char_boundary(max_bytes.saturating_sub(TRUNCATION_SUFFIX.len()));
-    format!("{}{TRUNCATION_SUFFIX}", &text[..end])
-}
 
 fn summarize_warnings(warnings: &[String]) -> Option<String> {
     if warnings.is_empty() { return None; }
     let joined = warnings.join("; ");
     if joined.len() <= MAX_WARNING_SUMMARY_BYTES { return Some(joined); }
     fn category(w: &str) -> &str {
-        if w.contains("unbumpable input") { "unbumpable" }
+        if w.contains("unbumpable input") || w.contains("retargeted link") { "unbumpable" }
         else if w.contains("corrupted") { "corrupted" }
         else { w.split(|c: char| c.is_whitespace() || c == ':').next().unwrap_or("") }
     }
@@ -175,7 +168,7 @@ fn summarize_warnings(warnings: &[String]) -> Option<String> {
         }
         if out.is_empty() {
             let rest = warnings.len() - 1;
-            let tail = if rest == 0 { TRUNCATION_SUFFIX.into() } else { format!("{TRUNCATION_SUFFIX} (+{rest} more)") };
+            let tail = if rest == 0 { "...".into() } else { format!("... (+{rest} more)") };
             let avail = MAX_WARNING_SUMMARY_BYTES.saturating_sub(tail.len());
             out.push_str(&warnings[idx][..warnings[idx].floor_char_boundary(warnings[idx].len().min(avail))]);
             out.push_str(&tail);
@@ -190,6 +183,7 @@ fn summarize_warnings(warnings: &[String]) -> Option<String> {
 }
 
 /// Prepared native host warm-cache mounts + FUSE baseline mtime state.
+#[derive(Default)]
 pub struct FuseWarmCaches {
     pub baseline_mtime: i64,
     pub bump_paths: Vec<String>,
@@ -210,6 +204,14 @@ struct DeferredSource {
     linked: Option<PathBuf>,
 }
 
+/// The order to restore `caches` in: by name, with installs last, each workspace root before the
+/// packages below it (path depth, then name). A package's links resolve through its root's install.
+pub fn restore_order(caches: BTreeMap<String, CacheDecl>) -> Vec<(String, CacheDecl)> {
+    let mut caches: Vec<_> = caches.into_iter().collect();
+    caches.sort_by_key(|(_, decl)| (adapter_evidence(&decl.adapter) == Evidence::Install).then(|| Path::new(&decl.path).components().count()));
+    caches
+}
+
 /// Whether to restore `name` from the store. A fork restores only the caches named with
 /// `--mount`; its live copies are kept or rejected regardless of the selection.
 pub fn restore_selected(names: &[String], name: &str, fork: bool) -> bool {
@@ -221,16 +223,7 @@ pub fn prepare_fuse_caches(
     repo: &Repo, owner_id: &str, mount_root: &Path, commit_oid: Option<&str>,
     initial_baseline: i64, names: &[String], source: Option<&LineRecord>,
 ) -> Result<FuseWarmCaches> {
-    let mut out = FuseWarmCaches {
-        baseline_mtime: initial_baseline,
-        bump_paths: Vec::new(),
-        managed_links: BTreeMap::new(),
-        cache_dirs: Vec::new(),
-        reports: Vec::new(),
-        batch: RestoreBatch::default(),
-        fork: source.is_some(),
-        deferred_sources: BTreeMap::new(),
-    };
+    let mut out = FuseWarmCaches { baseline_mtime: initial_baseline, fork: source.is_some(), ..Default::default() };
     let Some(cid) = commit_oid else { return Ok(out) };
     if let Some(commit) = repo.get_commit(cid)? {
         out.baseline_mtime = commit.timestamp.min(now_unix().saturating_sub(3));
@@ -239,14 +232,13 @@ pub fn prepare_fuse_caches(
         Some(line) => repo.load_effective_config(Some(Path::new(&line.path)))?,
         None => repo.load_effective_config_at_commit(Some(cid))?,
     };
-    for (cname, decl) in &rcfg.caches {
+    for (cname, decl) in &restore_order(rcfg.caches) {
         let selected = restore_selected(names, cname, source.is_some());
         Repo::validate_workspace_rel_path(mount_root, &decl.path)?;
         let adapter = adapter_for_name(&decl.adapter);
         if selected && adapter.uses_mtime() {
-            // The checkout selects the toolchain *after* mount. Bound lower
-            // mtimes by all candidate snapshots so an older hit need not read
-            // or copy up every unchanged source through the mounted filesystem.
+            // The checkout selects the toolchain *after* mount. Bound lower mtimes by candidate
+            // snapshots so an older hit need not copy up unchanged sources through FUSE.
             let oldest: Option<i64> = repo.db.read(|conn| Ok(conn.query_row(
                 "SELECT MIN(baseline_mtime) FROM cache_entries WHERE cache_name IN (?1,?2) AND baseline_mtime > 0",
                 params![cname, decl.path], |row| row.get(0),
@@ -258,7 +250,7 @@ pub fn prepare_fuse_caches(
         // A fork already carries physical directories in its filesystem snapshot.
         // Restore or validate these after mounting, when relative inputs are visible.
         if adapter.in_workspace() {
-            let rel = decl.path.trim_end_matches('/');
+            let rel = &decl.path;
             if let Some(line) = source {
                 let root = PathBuf::from(&line.path);
                 Repo::validate_workspace_rel_path(&root, rel)?;
@@ -302,11 +294,11 @@ pub fn prepare_fuse_caches(
             repo, owner_id, mount_root, cname, decl, cid, &platform, direct_unpack_enabled(), false, &[], batch,
         ));
         let live = from.map(|src| (dir.as_path(), src));
-        let Some(rep) = CacheManager::adopt_or_restore(repo, owner_id, cname, decl, live, mount_root, &mut out.batch, restore)? else { continue };
+        let Some(mut rep) = CacheManager::adopt_or_restore(repo, owner_id, cname, decl, live, mount_root, &mut out.batch, restore)? else { continue };
         if let Some(eff) = rep.baseline_mtime {
             out.baseline_mtime = out.baseline_mtime.min(eff.saturating_sub(1));
         }
-        out.batch.include(decl, &rep);
+        out.batch.include(decl, &mut rep)?;
         out.reports.push(rep);
     }
     Ok(out)
@@ -315,10 +307,10 @@ pub fn prepare_fuse_caches(
 impl FuseWarmCaches {
     pub fn finish_line(&mut self, repo: &Repo, line: &LineRecord) -> Result<()> {
         if self.fork { self.batch.workspace = Some(line.clone()); }
-        self.finish_mount(repo, &line.name, Path::new(&line.path), line.layer_heads.get("main").map(String::as_str))
+        self.finish_mount(repo, &line.name, Path::new(&line.path), line.layer_heads.get("main").map(String::as_str), None)
     }
 
-    pub fn finish_mount(&mut self, repo: &Repo, owner: &str, root: &Path, head: Option<&str>) -> Result<()> {
+    pub fn finish_mount(&mut self, repo: &Repo, owner: &str, root: &Path, head: Option<&str>, mut slots: Option<&mut WorkSlots>) -> Result<()> {
         // A fork carries its source line's timestamps. Only a fresh mount
         // guarantees the lower files all have the requested timestamp.
         self.batch.lower = (!self.fork).then_some(self.baseline_mtime);
@@ -340,17 +332,30 @@ impl FuseWarmCaches {
             }
             // A mounted path cannot reflink from the host's unpacked store.
             let direct = adapter.in_workspace() || direct_unpack_enabled();
+            let slot = slots.as_deref_mut();
             let restore = head.filter(|_| live.is_none_or(|src| src.restore)).map(|cid| move |batch: &mut RestoreBatch| {
-                CacheManager::restore_into_workspace(repo, owner, root, name, decl, cid,
-                    &PlatformKey::for_workspace(&decl.adapter, root), direct, false, &[], batch)
+                let mut slot_diag = None;
+                if let Some(slots) = slot {
+                    match CacheManager::restore_work_slot(repo, slots, owner, name, decl, cid, root, batch)? {
+                        Ok(Some(rep)) => return Ok(rep),
+                        Ok(None) => {}
+                        Err(diag) => slot_diag = Some(diag),
+                    }
+                }
+                let mut rep = CacheManager::restore_into_workspace(repo, owner, root, name, decl, cid,
+                    &PlatformKey::for_workspace(&decl.adapter, root), direct, false, &[], batch)?;
+                if let Some(d) = slot_diag {
+                    rep.diagnostic = Some(rep.diagnostic.map_or(d.clone(), |old| format!("{d}; {old}")));
+                }
+                Ok(rep)
             });
             let live = live.map(|src| (dir.as_path(), src.root.as_path()));
-            let Some(rep) = CacheManager::adopt_or_restore(repo, owner, name, decl, live, root, &mut self.batch, restore)? else { continue };
-            self.batch.include(decl, &rep);
+            let Some(mut rep) = CacheManager::adopt_or_restore(repo, owner, name, decl, live, root, &mut self.batch, restore)? else { continue };
+            self.batch.include(decl, &mut rep)?;
             self.reports.push(rep);
         }
-        self.batch.finish(root);
-        Ok(())
+        if let Some(slots) = slots { slots.absorb(&self.batch); }
+        self.batch.finish(root, &mut self.reports)
     }
 }
 
@@ -401,7 +406,21 @@ pub struct MaterializeReport {
     pub baseline_mtime: Option<i64>,
     pub relocate_report: Option<RelocateReport>,
     pub diagnostic: Option<String>,
+    /// Pending inputs of the restored outputs whose times this restore replayed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub replayed_obligations: usize,
+    /// Evidence for the outputs before any command ran: what a save compares against.
+    #[serde(skip)]
+    pub origin: Option<CacheOriginMeta>,
+    /// The platform the outputs were selected for.
+    #[serde(skip)]
+    pub platform: Option<PlatformKey>,
+    /// The directory is on a read-only mount, so nothing was materialized or can be recorded.
+    #[serde(skip)]
+    pub read_only: bool,
 }
+
+fn is_zero(n: &usize) -> bool { *n == 0 }
 
 /// Result of running LRU eviction across `cache_entries` and `action_cache`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -411,7 +430,7 @@ pub struct EvictReport {
     pub freed_bytes: u64,
     pub remaining_bytes: u64,
     pub cleaned_unpacked_dirs: usize,
-    /// `_unpacked/<tree>` dirs kept because a restore holds their lock.
+    /// `_unpacked/<tree>` dirs kept because a restore holds their lock or a row saved meanwhile uses them.
     #[serde(default)]
     pub in_use_skipped: Vec<String>,
 }
@@ -430,12 +449,149 @@ pub struct CacheStats {
     pub cache_entry_count: usize,
     pub cache_entry_bytes: u64,
     pub action_cache_count: usize,
-    pub retest_cache_count: usize,
     pub action_cache_bytes: u64,
+    pub retest_cache_count: usize,
     pub total_bytes: u64,
     pub unpacked_dir_count: usize,
     pub line_cache_dir_count: usize,
     pub entries: Vec<CacheEntryRecord>,
+}
+
+/// What the save gate decided: publish, with the install identity it checked and the pending
+/// What a save gate decides: publish with optional `(v3_id, legacy_id)` install identity and
+/// pending input obligations, or skip.
+enum Admission {
+    Publish(Option<(String, String)>, BTreeMap<String, Stamp>),
+    Skip(SkippedSave),
+}
+
+/// The most pending inputs a published graph carries. A longer history skips the save; it is never cut.
+const MAX_OBLIGATIONS: usize = 20_000;
+
+/// Cheap early-exit check: true when `dir` holds no file or symlink other than the root sidecar.
+fn graph_is_empty(dir: &Path) -> Result<bool> {
+    fn walk(dir: &Path, root: bool) -> std::io::Result<bool> {
+        for e in fs::read_dir(dir)? {
+            let e = e?;
+            let empty = if e.file_type()?.is_dir() { walk(&e.path(), false)? } else { root && e.file_name() == CACHE_META_FILE };
+            if !empty { return Ok(false); }
+        }
+        Ok(true)
+    }
+    walk(dir, true).with_context(|| format!("read {}", dir.display()))
+}
+
+/// Exact oldest comparison time across outputs in `dir`: every file, symlink (own + target), and
+/// `.ninja_log` entry, excluding the root sidecar and adapter-defined root sentinels (`skip`).
+/// `Ok(None)` means the graph has no comparison outputs.
+fn comparison_floor_stamp(dir: &Path, skip: &[&str]) -> Result<Option<Stamp>> {
+    let mut floor: Option<Stamp> = None;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).with_context(|| format!("read {}", d.display()))? {
+            let path = e?.path();
+            if d == dir && let Some(n) = path.file_name().and_then(|n| n.to_str())
+                && (n == CACHE_META_FILE || skip.contains(&n))
+            {
+                continue;
+            }
+            let own = path.symlink_metadata()?;
+            if own.is_dir() { stack.push(path); continue; }
+            let is_link = own.is_symlink();
+            let is_file = own.is_file();
+            if let Ok(t) = own.modified() {
+                floor = Some(floor.map_or(stamp_of(t), |cur| cur.min(stamp_of(t))));
+            }
+            if is_link && let Ok(t) = path.metadata().and_then(|m| m.modified()) {
+                floor = Some(floor.map_or(stamp_of(t), |cur| cur.min(stamp_of(t))));
+            }
+            if path.file_name().is_some_and(|n| n == ".ninja_log") {
+                if !is_file { bail!("unsafe build metadata {}", path.display()); }
+                crate::adapters::ninja::bound_by_ninja_log(&path, &mut floor, false, false, &mut std::collections::HashMap::new())?;
+            }
+        }
+    }
+    Ok(floor)
+}
+
+/// What a save did. A skip publishes nothing; a row the revision already has stays.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Published(CacheEntryRecord),
+    Skipped(SkippedSave),
+}
+
+/// The one save gate. For `Evidence::History`, computes obligations directly from the saved
+/// outputs' comparison floor (`mtime >= floor`, `ctime >= max(floor, settled_at)`), plus any
+/// tracked input modified/reverted during `layr run`.
+impl CacheManager {
+    #[allow(clippy::too_many_arguments)]
+    fn admit(
+        adapter: &str, name: &str, dir: &Path, root: Option<&Path>, rel: &Path, platform: &PlatformKey,
+        origin: Option<&CacheOriginMeta>, history: History<'_>, head: &str,
+        run_start: Option<Stamp>, checks: &mut InstallChecks,
+    ) -> Result<Admission> {
+        let evidence = adapter_evidence(adapter);
+        let skip = |reason| Ok(Admission::Skip(SkippedSave {
+            cache_name: name.to_owned(), requested_commit: head.to_owned(), reason,
+            origin_commit: origin.and_then(CacheOriginMeta::commit).map(str::to_owned),
+        }));
+        if evidence == Evidence::None { return Ok(Admission::Publish(None, BTreeMap::new())); }
+        if evidence == Evidence::Install {
+            if origin.and_then(|o| o.platform.as_ref()).is_some_and(|saved| !platform.known() || saved.raw() != platform.raw()) {
+                return skip(SkipReason::Changed);
+            }
+            return match root.filter(|root| !rel.as_os_str().is_empty()
+                && fs::canonicalize(root.join(rel)).is_ok_and(|at| fs::canonicalize(dir).is_ok_and(|dir| dir == at)))
+                .and_then(|root| installed(&adapter.to_ascii_lowercase(), root, rel, checks))
+            {
+                Some(identity) => Ok(Admission::Publish(Some(identity), BTreeMap::new())),
+                None => skip(SkipReason::Unverified),
+            };
+        }
+        if !platform.known() { return skip(SkipReason::Changed); }
+        if let Some(o) = origin && (o.platform.is_some() || o.graph_path.is_some() || !o.adapter.is_empty())
+            && !o.selected_for(adapter, platform, rel)
+        {
+            return skip(SkipReason::Changed);
+        }
+        let Ok(floor) = comparison_floor_stamp(dir, adapter_for_name(adapter).floor_skip_files()) else { return skip(SkipReason::Unknown) };
+        let Some(floor) = floor else {
+            // A restore that degraded to an empty graph (`obligations: None`) must not publish empty
+            // outputs over a warm ancestor.
+            if origin.is_some_and(|o| o.obligations.is_none()) { return skip(SkipReason::Unknown); }
+            return Ok(Admission::Publish(None, BTreeMap::new()));
+        };
+        let owed = if let Some(root) = root {
+            let Ok(listing) = history.listing(head) else { return skip(SkipReason::Unknown) };
+            let verify_blobs = matches!(history, History::Git(_));
+            match capture_obligations(root, &listing, floor, origin.and_then(|o| o.settled_at), run_start, verify_blobs, MAX_OBLIGATIONS) {
+                Ok(owed) => owed,
+                Err(reason) => return skip(reason),
+            }
+        } else if let Some((commit, prev)) = origin.and_then(CacheOriginMeta::origin) && commit == head {
+            let mut owed = prev.clone();
+            if owed.len() > MAX_OBLIGATIONS { owed.retain(|_, s| *s == (0, 0) || *s >= floor); }
+            if owed.len() > MAX_OBLIGATIONS { return skip(SkipReason::PendingInputs); }
+            owed
+        } else {
+            return skip(SkipReason::Unknown);
+        };
+        Ok(Admission::Publish(None, owed))
+    }
+}
+
+/// Whether `dir` takes new entries: `Ok(false)` on a read-only mount, which refuses them even in
+/// a directory that already exists. The probe is a new file with a unique name, removed only
+/// because this call created it. A missing directory and other failures are errors.
+fn writable(dir: &Path) -> std::io::Result<bool> {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let probe = dir.join(format!(".layr-write-probe.{}.{nanos}", std::process::id()));
+    match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(_) => fs::remove_file(probe).map(|()| true),
+        Err(e) if e.kind() == std::io::ErrorKind::ReadOnlyFilesystem => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// High-level manager for Layr v2 build caches (ADR-0006).
@@ -453,7 +609,8 @@ impl MaterializeReport {
         Self {
             line_name: scope.to_owned(), cache_name: name.to_owned(), native_dir, symlink_path,
             warm_hit: false, exact_hit: false, inherited_from: None, cold_fallback: false,
-            preserved: false, tree_id: None, baseline_mtime: None, relocate_report: None, diagnostic: None,
+            preserved: false, tree_id: None, baseline_mtime: None, relocate_report: None, diagnostic: None, origin: None, platform: None,
+            read_only: false, replayed_obligations: 0,
         }
     }
 }
@@ -466,10 +623,7 @@ pub fn cache_native_dir(
     decl_path: &str,
 ) -> PathBuf {
     let safe_name = sanitize_cache_dir_name(cache_name);
-    let leaf = Path::new(decl_path.trim_end_matches('/'))
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty() && *s != "." && *s != "..");
+    let leaf = Path::new(decl_path).file_name().and_then(|s| s.to_str());
     let base = project_dir.join("caches").join(scope).join(&safe_name);
     match leaf {
         Some(l) if l != safe_name => base.join(l),
@@ -478,22 +632,23 @@ pub fn cache_native_dir(
 }
 
 impl CacheManager {
-    /// Ingest `src_dir` as a content-addressed cache tree in `repo.pool` and record
-    /// the entry in `meta.sqlite` `cache_entries` inside a short WAL transaction.
+    /// Ingest `src_dir` as a content-addressed cache tree in `repo.pool` and record the entry in
+    /// `meta.sqlite` `cache_entries`. `origin` is the caller's evidence for its outputs.
     pub fn save_cache(
         repo: &Repo, commit_oid: &str, cache_name: &str, src_dir: &Path, adapter: &str, platform: &PlatformKey,
-    ) -> Result<CacheEntryRecord> {
+        origin: Option<&CacheOriginMeta>,
+    ) -> Result<SaveOutcome> {
         let barrier = Repo::snapshot_barrier(&repo.home)?;
         barrier.lock_shared()?;
-        let rec = Self::stage_cache(repo, commit_oid, cache_name, src_dir, adapter, platform, None, None)?;
-        Self::record_entry(repo, &rec)?;
-        Ok(rec)
+        let out = Self::stage_cache(repo, commit_oid, cache_name, src_dir, adapter, platform, None, None, origin, None, &mut InstallChecks::default())?;
+        if let SaveOutcome::Published(rec) = &out { Self::record_entry(repo, rec)?; }
+        Ok(out)
     }
 
     /// Resolve a declared cache dir safely, permitting only the managed symlink to `caches/<scope>/...`.
     pub fn declared_dir(repo: &Repo, root: &Path, scope: Option<&str>, name: &str, decl: &CacheDecl) -> Result<PathBuf> {
         Repo::validate_workspace_rel_path(root, &decl.path)?;
-        let dir = root.join(decl.path.trim_end_matches('/'));
+        let dir = root.join(&decl.path);
         if !dir.is_symlink() { return Ok(dir); }
         if let Some(scope) = scope {
             let backing = cache_native_dir(&repo.project_dir, scope, name, &decl.path);
@@ -505,31 +660,76 @@ impl CacheManager {
         bail!("unsafe cache dir {}", dir.display())
     }
 
-    /// Save a declared cache under the shared snapshot barrier, updating live origin metadata if needed.
-    pub fn save_declared(
-        repo: &Repo, root: &Path, scope: Option<&str>, head: &str,
-        name: &str, decl: &CacheDecl, platform: &PlatformKey,
-    ) -> Result<CacheEntryRecord> {
-        let dir = Self::declared_dir(repo, root, scope, name, decl)?;
-        let barrier = Repo::snapshot_barrier(&repo.home)?;
-        barrier.lock_shared()?;
-        let (entry, meta) = Self::ingest(repo, head, name, &dir, &decl.adapter, platform, Some(root), Some(Path::new(&decl.path)))?;
-        if scope.is_some() && adapter_for_name(&decl.adapter).executable(&decl.adapter).is_some() { meta.save(&dir)?; }
-        Self::record_entry(repo, &entry)?;
-        Ok(entry)
+    /// Check whether `dir` is eligible to publish as a clean, zero-obligation EROFS image.
+    #[allow(clippy::too_many_arguments)]
+    pub fn can_publish_clean_image(
+        repo: &Repo, root: &Path, dir: &Path, in_line: bool, head: &str, name: &str, decl: &CacheDecl,
+        platform: &PlatformKey, checks: &mut InstallChecks,
+    ) -> Result<bool> {
+        let evidence = adapter_evidence(&decl.adapter);
+        if evidence == Evidence::None { return Ok(true); }
+        let origin = CacheOriginMeta::load(dir)?;
+        let history = if in_line { History::Layr(repo) } else { History::Git(root) };
+        Ok(matches!(
+            Self::admit(&decl.adapter, name, dir, Some(root), Path::new(&decl.path), platform, origin.as_ref(), history, head, None, checks)?,
+            Admission::Publish(_, owed) if owed.is_empty()
+        ))
     }
 
-    /// Ingest `src_dir` into the object pool without writing `cache_entries`; caller MUST hold `snapshot_barrier`.
+    /// Save the declared cache at `dir` (from `declared_dir`) under the shared snapshot barrier.
+    /// `in_line` says `root` is a Layr line. `checks` holds the install record checks of this batch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_declared(
+        repo: &Repo, root: &Path, dir: &Path, in_line: bool, head: &str, name: &str, decl: &CacheDecl, platform: &PlatformKey,
+        checks: &mut InstallChecks,
+    ) -> Result<SaveOutcome> {
+        let evidence = adapter_evidence(&decl.adapter);
+        let origin = if evidence == Evidence::None { None } else { CacheOriginMeta::load(dir)? };
+        let rel = Path::new(&decl.path);
+        let history = if in_line { History::Layr(repo) } else { History::Git(root) };
+        let (install_ids, owed) = match Self::admit(&decl.adapter, name, dir, Some(root), rel, platform, origin.as_ref(), history, head, None, checks)? {
+            Admission::Publish(identity, owed) => (identity, owed),
+            Admission::Skip(skip) => return Ok(SaveOutcome::Skipped(skip)),
+        };
+        let barrier = Repo::snapshot_barrier(&repo.home)?;
+        barrier.lock_shared()?;
+        let (entry, mut meta) = Self::ingest(repo, head, name, dir, &decl.adapter, platform, Some(root), Some(rel), install_ids, owed)?;
+        if adapter_for_name(&decl.adapter).executable(&decl.adapter).is_some() {
+            // Preserve the workspace's post-lowering marker across saves so unchanged lowered
+            // sources are not misclassified as modified on subsequent saves.
+            meta.settled_at = origin.as_ref().and_then(|o| o.settled_at);
+            meta.save(dir)?;
+        }
+        Self::record_entry(repo, &entry)?;
+        Ok(SaveOutcome::Published(entry))
+    }
+
+    /// Admit and ingest `src_dir` into the object pool without writing `cache_entries`; caller MUST
+    /// hold `snapshot_barrier`. `checks` holds the install record checks of this save batch.
     #[allow(clippy::too_many_arguments)]
     pub fn stage_cache(
         repo: &Repo, commit_oid: &str, cache_name: &str, src_dir: &Path,
         adapter: &str, platform: &PlatformKey, explicit_origin_root: Option<&Path>, cache_rel_path: Option<&Path>,
-    ) -> Result<CacheEntryRecord> {
+        origin: Option<&CacheOriginMeta>, run_start: Option<Stamp>, checks: &mut InstallChecks,
+    ) -> Result<SaveOutcome> {
         let rel = cache_rel_path.or_else(|| explicit_origin_root.and_then(|root| src_dir.strip_prefix(root).ok()));
-        Ok(Self::ingest(repo, commit_oid, cache_name, src_dir, adapter, platform, explicit_origin_root, rel)?.0)
+        match Self::admit(adapter, cache_name, src_dir, explicit_origin_root, rel.unwrap_or(Path::new("")), platform, origin, History::Layr(repo), commit_oid, run_start, checks)? {
+            Admission::Publish(identity, owed) => Ok(SaveOutcome::Published(
+                Self::ingest(repo, commit_oid, cache_name, src_dir, adapter, platform, explicit_origin_root, rel, identity, owed)?.0,
+            )),
+            Admission::Skip(skip) => Ok(SaveOutcome::Skipped(skip)),
+        }
     }
 
-    fn ingest(repo: &Repo, commit_oid: &str, cache_name: &str, src_dir: &Path, adapter: &str, platform: &PlatformKey, explicit_origin_root: Option<&Path>, rel: Option<&Path>) -> Result<(CacheEntryRecord, CacheOriginMeta)> {
+    /// Every save path publishes through here, after the one gate (`admit`), with the install
+    /// identity it checked. Clean graphs (`owed.is_empty()`) publish under the unprefixed
+    /// toolchain so 2.15.x peers share them directly; partial graphs carrying obligations publish
+    /// under `v<ORIGIN_VERSION>/<toolchain>` so older peers never read them.
+    #[allow(clippy::too_many_arguments)]
+    fn ingest(
+        repo: &Repo, commit_oid: &str, cache_name: &str, src_dir: &Path, adapter: &str, platform: &PlatformKey,
+        explicit_origin_root: Option<&Path>, rel: Option<&Path>, install_ids: Option<(String, String)>, owed: BTreeMap<String, Stamp>,
+    ) -> Result<(CacheEntryRecord, CacheOriginMeta)> {
         let handler = adapter_for_name(adapter);
         if src_dir.is_symlink() { bail!("unsafe cache dir {}", src_dir.display()); }
         let real_src = fs::canonicalize(src_dir).with_context(|| format!("cache source directory not found: {}", src_dir.display()))?;
@@ -541,19 +741,30 @@ impl CacheManager {
         let effective_rel = rel.map(Path::to_path_buf).or_else(|| {
             origin_root.as_deref().and_then(|root| real_src.strip_prefix(root).ok().map(Path::to_path_buf))
         });
-        CacheOriginMeta::check_save(src_dir, effective_rel.as_deref(), platform)?;
-        let graph_path = if handler.in_workspace() {
+        if handler.in_workspace() {
             let root = explicit_origin_root.context("missing workspace for build graph")?;
             let path = effective_rel.as_deref().context("cache outside workspace")?;
             Repo::validate_workspace_rel_path(root, path.to_str().context("invalid cache path")?)?;
-            Some(path.to_owned())
-        } else { None };
-        let mut meta = CacheOriginMeta {
-            adapter: adapter.into(), platform: Some(platform.clone()),
-            source_commit: handler.uses_mtime().then(|| commit_oid.to_owned()), graph_path, ..Default::default()
+        }
+        let evidence = handler.evidence() != Evidence::None;
+        let row_toolchain = if handler.evidence() == Evidence::History && !owed.is_empty() {
+            platform.versioned_toolchain()
+        } else {
+            platform.raw().toolchain
         };
-        handler.capture_inputs(origin_root.as_deref().map(Path::new), effective_rel.as_deref(), &mut meta)?;
-        meta.origin_root = origin_root;
+        let (install_identity, lockfile_hash) = match install_ids {
+            Some((v3_id, legacy_id)) => (Some(v3_id), Some(legacy_id)),
+            None => (None, None),
+        };
+        let mut meta = CacheOriginMeta {
+            source_commit: evidence.then(|| commit_oid.to_owned()),
+            version: if evidence { ORIGIN_VERSION } else { 0 },
+            obligations: evidence.then_some(owed),
+            lockfile_hash,
+            install_identity,
+            origin_root,
+            ..CacheOriginMeta::selected(adapter, Some(platform), effective_rel.as_deref().unwrap_or(Path::new("")))
+        };
         let (raw_tree_id, total_bytes, baseline) = repo.pool.ingest_cache(&real_src, CACHE_META_FILE, handler.in_workspace())
             .with_context(|| format!("ingest cache dir {}", real_src.display()))?;
         let baseline_mtime = baseline.unwrap_or_else(now_unix);
@@ -562,7 +773,7 @@ impl CacheManager {
         let now = now_unix();
         Ok((CacheEntryRecord {
             commit_oid: commit_oid.to_string(), cache_name: cache_name.to_string(),
-            os: platform.os.clone(), arch: platform.arch.clone(), toolchain: platform.toolchain.clone(),
+            os: platform.os.clone(), arch: platform.arch.clone(), toolchain: row_toolchain,
             tree_id, baseline_mtime, bytes: total_bytes, created_at: now, last_used_at: now,
         }, meta))
     }
@@ -575,6 +786,9 @@ impl CacheManager {
         if entries.is_empty() { return Ok(()); }
         repo.db.write(|tx| {
             for rec in entries {
+                let raw = raw_toolchain(&rec.toolchain);
+                let sibling = if raw.len() == rec.toolchain.len() { format!("v{ORIGIN_VERSION}/{raw}") } else { raw.to_owned() };
+                delete_cache_key_tx(tx, &rec.commit_oid, &rec.cache_name, &rec.os, &rec.arch, &sibling)?;
                 rec.warm_root().record_tx(tx, &rec.commit_oid, rec.created_at, rec.last_used_at)?;
             }
             Ok(())
@@ -584,8 +798,8 @@ impl CacheManager {
     /// Find a warm cache for `(commit_oid, cache_name, platform)`.
     ///
     /// Checks exact `commit_oid` first; if absent, walks commit ancestors via BFS
-    /// (`inherit-warm`, ADR-0006) to locate the nearest warm ancestor. Updates `last_used_at`
-    /// on hit.
+    /// (`inherit-warm`, ADR-0006) to locate the nearest warm ancestor. Matches both `v<N>/<tc>`
+    /// (partial builds with obligations) and unprefixed `<tc>` (clean builds and 2.15.x rows).
     pub fn find_warm_cache(
         repo: &Repo,
         commit_oid: &str,
@@ -593,19 +807,20 @@ impl CacheManager {
         platform: &PlatformKey,
     ) -> Result<Option<CacheEntryRecord>> {
         if !platform.known() { return Ok(None); }
+        let raw_tc = platform.raw().toolchain;
+        let ver_tc = platform.versioned_toolchain();
         let found: Option<CacheEntryRecord> = repo.db.read(|conn| {
-            // A cold cache name must not trigger thousands of parent lookups.
             let any: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM cache_entries WHERE cache_name=?1 AND os=?2 AND arch=?3 AND toolchain=?4)",
-                params![cache_name, platform.os, platform.arch, platform.toolchain], |r| r.get(0),
+                "SELECT EXISTS(SELECT 1 FROM cache_entries WHERE cache_name=?1 AND os=?2 AND arch=?3 AND toolchain IN (?4, ?5))",
+                params![cache_name, platform.os, platform.arch, ver_tc, raw_tc], |r| r.get(0),
             )?;
             if !any { return Ok(None); }
-            let mut stmt = conn.prepare(
-                "SELECT commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at
-                 FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain=?5",
-            )?;
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {ENTRY_COLUMNS} FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain IN (?5, ?6)
+                 ORDER BY created_at DESC, (toolchain = ?6) DESC LIMIT 1",
+            ))?;
             Repo::find_ancestor(conn, commit_oid, 8192, |oid| {
-                Ok(stmt.query_row(params![oid, cache_name, platform.os, platform.arch, platform.toolchain],
+                Ok(stmt.query_row(params![oid, cache_name, platform.os, platform.arch, ver_tc, raw_tc],
                     cache_entry_from_row).optional()?)
             })
         })?;
@@ -714,136 +929,113 @@ impl CacheManager {
         Ok(Some(rep))
     }
 
-    /// Compute a prefix-grouped slot key (`<scope_prefix>-<commit_hash>`) for an isolated per-line
-    /// `run --work` build cache so saving a new commit's slot prunes obsolete commits for the same
-    /// `(line_instance, cache_name, no_private)`.
-    pub fn work_slot_key(commit_oid: &str, no_private: bool, cache_name: &str) -> (String, String) {
-        let mut scope = blake3::Hasher::new();
-        scope.update(if no_private { b"1\0" } else { b"0\0" });
-        scope.update(cache_name.as_bytes());
-        let pfx = scope.finalize().to_hex()[..16].to_string();
-        let ch = blake3::hash(commit_oid.as_bytes()).to_hex()[..16].to_string();
-        (pfx.clone(), format!("{pfx}-{ch}"))
-    }
-
-    /// Restore an isolated per-line `run --work` build cache slot into `ephemeral_line`'s managed
-    /// backing directory (mounted as a symlink at `run_root/<decl.path>`), preserving full source
-    /// line isolation and marking `prev_dirty ∪ current_dirty` fresh in `batch`.
+    /// Restore an isolated per-line `run --work` build cache slot into `owner`'s managed
+    /// backing directory (linked at `run_root/<decl.path>`), preserving full source
+    /// line isolation and marking the slot's accumulated dirty paths fresh in `batch`.
     #[allow(clippy::too_many_arguments)]
     pub fn restore_work_slot(
-        repo: &Repo, src_storage_key: &str, slot_key: &str, ephemeral_line: &LineRecord, name: &str,
+        repo: &Repo, slots: &WorkSlots, owner: &str, name: &str,
         decl: &CacheDecl, commit_oid: &str, run_root: &Path, batch: &mut RestoreBatch,
-        accumulated_dirty: &mut std::collections::BTreeSet<String>,
-    ) -> Result<Option<MaterializeReport>> {
-        let handler = adapter_for_name(&decl.adapter);
-        if handler.in_workspace() || !handler.uses_mtime() { return Ok(None); }
+    ) -> Result<std::result::Result<Option<MaterializeReport>, String>> {
+        if !work_slot_eligible(&decl.adapter) { return Ok(Ok(None)); }
         Repo::validate_workspace_rel_path(run_root, &decl.path)?;
-        let slots_root = repo.project_dir.join("caches").join(".work-slots").join(src_storage_key);
-        let (slot_dir, lock_path) = (slots_root.join(slot_key), slots_root.join(format!("{slot_key}.lock")));
-        if !lock_path.exists() { return Ok(None); }
-        let lock = fs::OpenOptions::new().read(true).write(true).open(&lock_path)?;
+        let (slot_dir, lock_path) = slots.slot(repo, name);
+        let Ok(lock) = fs::OpenOptions::new().read(true).write(true).open(&lock_path) else { return Ok(Ok(None)) };
         lock.lock_shared()?;
-        if !fs::symlink_metadata(&slot_dir).is_ok_and(|m| m.is_dir()) { return Ok(None); }
-        let Ok(meta_raw) = fs::read(slot_dir.join(".layr-work-slot.json")) else { return Ok(None); };
-        let Ok(meta) = serde_json::from_slice::<WorkSlotMeta>(&meta_raw) else { return Ok(None); };
+        // GC removes a deleted line's slot with its lock file.
+        if !same_file(&lock, &lock_path) || !fs::symlink_metadata(&slot_dir).is_ok_and(|m| m.is_dir()) { return Ok(Ok(None)); }
+        // The slot's record names the commit and identity its outputs were selected for, and its dirt.
         let platform = PlatformKey::for_workspace(&decl.adapter, run_root);
-        if meta.commit_oid != commit_oid || !platform.known() || meta.platform != platform { return Ok(None); }
-        let backing = cache_native_dir(&repo.project_dir, &ephemeral_line.name, name, &decl.path);
+        let Some(meta) = CacheOriginMeta::load(&slot_dir).ok().flatten() else { return Ok(Ok(None)) };
+        if !meta.origin().is_some_and(|(commit, _)| commit == commit_oid && platform.known() && meta.selected_for(&decl.adapter, &platform, Path::new(&decl.path))) {
+            return Ok(Ok(None));
+        }
+        let backing = cache_native_dir(&repo.project_dir, owner, name, &decl.path);
         validate_cache_dir(repo, &backing)?;
         let tmp = tmp_sibling(&backing, "wslot")?;
         let res = (|| -> Result<MaterializeReport> {
-            copy_slot_dir_contained(&slot_dir, &tmp, Some(".layr-work-slot.json"))?;
-            let (reloc, eff) = relocate_and_verify(&tmp, run_root, &decl.path, &decl.adapter, meta.baseline_mtime, |eff| {
-                accumulated_dirty.extend(meta.dirty_paths.iter().cloned());
-                batch.dirty.extend(meta.dirty_paths);
-                batch.prepare(repo, run_root, commit_oid, commit_oid, eff)
+            copy_slot_dir_contained(&slot_dir, &tmp, &[])?;
+            let times = dir_times(&tmp)?;
+            // The slot's dirt is among its obligations, of unknown time; the caller absorbs the batch's
+            // fresh inputs into `slots`.
+            let (reloc, eff) = relocate_and_verify(&tmp, Some(meta.clone()), run_root, &decl.path, &decl.adapter, meta.baseline_mtime, |eff, owed| {
+                batch.prepare(History::Layr(repo), run_root, Some(commit_oid), Some(eff), owed)
             })?;
+            let newest = batch.settle_outputs(&tmp, times, run_root)?;
+            let replayed = batch.restored_graph(commit_oid, eff, newest);
             if backing.exists() { remove_path_any(&backing)?; }
             fs::rename(&tmp, &backing)?;
-            let link = run_root.join(decl.path.trim_end_matches('/'));
-            if let Some(p) = link.parent() { fs::create_dir_all(p)?; }
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&backing, &link)?;
-            let mut rep = MaterializeReport::empty(&ephemeral_line.name, name, backing, link);
-            (rep.exact_hit, rep.warm_hit, rep.inherited_from, rep.baseline_mtime, rep.relocate_report) =
-                (true, true, Some(commit_oid.to_string()), Some(eff), Some(reloc));
+            let link = run_root.join(&decl.path);
+            // A FUSE mount already serves this managed link.
+            if fs::read_link(&link).ok().as_ref() != Some(&backing) {
+                if let Some(p) = link.parent() { fs::create_dir_all(p)?; }
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&backing, &link)?;
+            }
+            let mut rep = MaterializeReport::empty(owner, name, backing, link);
+            (rep.exact_hit, rep.warm_hit, rep.inherited_from, rep.baseline_mtime, rep.relocate_report, rep.platform, rep.replayed_obligations) =
+                (true, true, Some(commit_oid.to_string()), Some(eff), Some(reloc), Some(platform), replayed);
             Ok(rep)
         })();
-        if res.is_err() { let _ = remove_path_any(&tmp); }
-        Ok(res.ok())
+        match res {
+            Ok(rep) => Ok(Ok(Some(rep))),
+            Err(err) => {
+                let _ = remove_path_any(&tmp);
+                Ok(Err(truncate_diagnostic(&format!("work_slot_fallback: {err:#}"), MAX_WARNING_SUMMARY_BYTES)))
+            }
+        }
     }
 
-    /// Best-effort publish of a warmed ephemeral `run --work` build cache into its isolated per-line
-    /// `.work-slots/<storage_key>/` slot under an exclusive non-blocking lock, pruning stale commit
-    /// slots for the same `(line_instance, cache_name, no_private)`.
+    /// Best-effort publish of a warmed ephemeral `run --work` build cache into the line instance's
+    /// slot, swapped under the slot's exclusive lock. Captures obligations directly from `run_cache`
+    /// and `run_root`, merged with `slots.dirty`.
     #[allow(clippy::too_many_arguments)]
     pub fn save_work_slot(
-        repo: &Repo, scope_prefix: &str, slot_key: &str, src_name: &str, src_storage_key: &str,
-        commit_oid: &str, decl: &CacheDecl, run_cache: &Path, run_root: &Path,
-        dirty_paths: &std::collections::BTreeSet<String>, exit_code: i32,
+        repo: &Repo, slots: &WorkSlots, commit_oid: &str, name: &str, decl: &CacheDecl,
+        run_cache: &Path, run_root: &Path, exit_code: i32, origin: Option<&CacheOriginMeta>,
+        modified_since: Option<Stamp>,
     ) -> Result<bool> {
         let handler = adapter_for_name(&decl.adapter);
-        if handler.in_workspace() || !handler.uses_mtime()
+        if !work_slot_eligible(&decl.adapter)
             || (exit_code != 0 && !(exit_code > 0 && exit_code < 128 && handler.allows_partial_work_cache()))
         {
             return Ok(false);
         }
-        let Some(cur_src) = repo.get_line(src_name)? else { return Ok(false); };
-        if cur_src.storage_key() != src_storage_key || cur_src.layer_heads.get("main").map(String::as_str) != Some(commit_oid)
-            || !fs::symlink_metadata(run_cache).is_ok_and(|m| m.is_dir()) || fs::read_dir(run_cache)?.next().is_none()
-        {
-            return Ok(false);
-        }
+        if !fs::symlink_metadata(run_cache).is_ok_and(|m| m.is_dir()) { return Ok(false); }
+        let Ok(Some(floor)) = comparison_floor_stamp(run_cache, handler.floor_skip_files()) else { return Ok(false) };
         let platform = PlatformKey::for_workspace(&decl.adapter, run_root);
-        if !platform.known() { return Ok(false); }
-        CacheOriginMeta::check_save(run_cache, None, &platform)?;
-        let slots_root = repo.project_dir.join("caches").join(".work-slots").join(src_storage_key);
-        fs::create_dir_all(&slots_root)?;
-        let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
-            .open(slots_root.join(format!("{slot_key}.lock")))?;
-        if lock.try_lock().is_err() { return Ok(false); }
-        let slot_dir = slots_root.join(slot_key);
+        let rel = Path::new(&decl.path);
+        if !platform.known() || origin.is_some_and(|o| !o.selected_for(&decl.adapter, &platform, rel)) { return Ok(false); }
+        let (slot_dir, lock_path) = slots.slot(repo, name);
+        fs::create_dir_all(lock_path.parent().context("slot lock has no parent")?)?;
+        let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&lock_path)?;
+        if lock.try_lock().is_err() || !same_file(&lock, &lock_path) { return Ok(false); }
+        let Ok(listing) = repo.committed_tree(commit_oid) else { return Ok(false) };
+        let Ok(mut owed) = capture_obligations(run_root, &listing, floor, origin.and_then(|o| o.settled_at), modified_since, false, MAX_OBLIGATIONS) else { return Ok(false) };
+        for p in &slots.dirty { owed.insert(p.clone(), (0, 0)); }
+        if owed.len() > MAX_OBLIGATIONS { return Ok(false); }
         let tmp = tmp_sibling(&slot_dir, "save")?;
-        let res = (|| -> Result<()> {
-            copy_slot_dir_contained(run_cache, &tmp, Some(".layr-work-slot.json"))?;
-            let slot_meta_path = tmp.join(".layr-work-slot.json");
-            let baseline_mtime = oldest_mtime(&tmp).unwrap_or_else(now_unix);
-            let mut origin = CacheOriginMeta::load(&tmp)?.unwrap_or_default();
-            origin.origin_root = Some(run_root.to_string_lossy().into_owned());
-            origin.source_commit = Some(commit_oid.to_string());
-            origin.platform = Some(platform.clone());
-            origin.baseline_mtime = baseline_mtime;
-            handler.capture_inputs(Some(run_root), Some(Path::new(&decl.path)), &mut origin)?;
-            origin.save(&tmp)?;
-            let slot_meta = WorkSlotMeta {
-                commit_oid: commit_oid.to_string(), platform, dirty_paths: dirty_paths.iter().cloned().collect(), baseline_mtime,
-            };
-            fs::write(&slot_meta_path, serde_json::to_vec(&slot_meta)?)?;
-            let old = slot_dir.exists().then(|| tmp_sibling(&slot_dir, "old")).transpose()?;
-            if let Some(ref old_dir) = old { fs::rename(&slot_dir, old_dir)?; }
-            if let Err(e) = fs::rename(&tmp, &slot_dir) {
-                if let Some(ref old_dir) = old { fs::rename(old_dir, &slot_dir)?; }
-                return Err(e.into());
+        let res = (|| -> Result<bool> {
+            let baseline_mtime = copy_slot_dir_contained(run_cache, &tmp, &[CACHE_META_FILE])?.unwrap_or_else(now_unix);
+            CacheOriginMeta {
+                origin_root: Some(run_root.to_string_lossy().into_owned()), baseline_mtime, obligations: Some(owed),
+                ..CacheOriginMeta::verified(commit_oid, &decl.adapter, &platform, rel)
+            }.save(&tmp)?;
+            // Only the line instance the input came from, still at the input's commit, owns the slot.
+            let source = repo.get_line(&slots.line)?;
+            if source.as_ref().is_none_or(|l| l.storage_key() != slots.storage_key || l.layer_heads.get("main").map(String::as_str) != Some(commit_oid)) {
+                remove_path_any(&tmp)?;
+                return Ok(false);
             }
-            if let Some(old_dir) = old { let _ = remove_path_any(&old_dir); }
-            let prefix_dash = format!("{scope_prefix}-");
-            if let Ok(rd) = fs::read_dir(&slots_root) {
-                for e in rd.flatten() {
-                    let fname = e.file_name().to_string_lossy().into_owned();
-                    let stem = fname.strip_suffix(".lock").unwrap_or(&fname);
-                    if stem.starts_with(&prefix_dash) && stem != slot_key { let _ = remove_path_any(&e.path()); }
-                }
-            }
-            Ok(())
+            replace_dir(&tmp, &slot_dir, |_| Ok(true))
         })();
         if res.is_err() { let _ = remove_path_any(&tmp); }
-        res.map(|()| true)
+        res
     }
 
     /// Check a live copy at `dir` with the declared adapter as if it had been saved in `from`,
-    /// relocating it in place for `to`. Its oldest output is the baseline, so a source edited
-    /// after any output stays newer than every clamped output. A rejected copy is moved to
-    /// a unique sibling outside the workspace and is never attached.
+    /// relocating it in place for `to`. Captures donor obligations directly from `from` against
+    /// `dir`'s comparison floor so live forks work uniformly on every filesystem.
     fn adopt_live(
         repo: &Repo, scope: &str, name: &str, decl: &CacheDecl, dir: &Path, from: &Path, to: &Path, batch: &mut RestoreBatch,
     ) -> Result<MaterializeReport> {
@@ -851,33 +1043,68 @@ impl CacheManager {
         if handler.uses_mtime() { batch.read_workspace(repo)?; }
         let backing = cache_native_dir(&repo.project_dir, scope, name, &decl.path);
         validate_cache_dir(repo, &backing)?;
-        let mut rep = MaterializeReport::empty(scope, name, dir.into(), to.join(decl.path.trim_end_matches('/')));
+        let mut rep = MaterializeReport::empty(scope, name, dir.into(), to.join(&decl.path));
         let res = (|| {
             let loaded = CacheOriginMeta::load(dir)?;
-            let had_origin_meta = loaded.is_some();
+            let unmarked = loaded.is_none();
             let mut meta = loaded.unwrap_or_default();
+            if handler.evidence() == Evidence::Install {
+                let alias = decl.adapter.to_ascii_lowercase();
+                if !unmarked && meta.install_identity.is_none() {
+                    if meta.lockfile_hash.is_none() {
+                        bail!("node_modules cache missing recorded lockfile hash");
+                    }
+                    bail!("unverified: legacy install lacks manifest identity");
+                }
+                let (v3_id, legacy_id) = installed(&alias, from, Path::new(&decl.path), &mut InstallChecks::default())
+                    .context("unverified: the install does not match its lockfile")?;
+                if !unmarked && meta.install_identity.as_deref() != Some(v3_id.as_str()) {
+                    bail!("unverified: the install does not match its saved lockfile hash");
+                }
+                meta.version = ORIGIN_VERSION;
+                meta.install_identity = Some(v3_id);
+                meta.lockfile_hash = Some(legacy_id);
+            }
             if let Some(saved) = &meta.platform {
                 let current = PlatformKey::for_workspace(&decl.adapter, to);
-                if !current.known() || saved != &current {
+                if !current.known() || saved.raw() != current.raw() {
                     bail!("toolchain_changed: incompatible live build");
                 }
             } else if handler.executable(&decl.adapter).is_some() {
                 rep.diagnostic = Some(UNVERIFIED_TOOLCHAIN.into());
             }
-            let (unbumpable, bumped_links) = if handler.uses_mtime() {
-                batch.prepare_live(repo, to, meta.source_commit.as_deref())
-                    .context("mtime_unavailable: cannot verify changed inputs. Rebuild required")?
-            } else { (Vec::new(), Vec::new()) };
-            meta.origin_root = Some(from.to_string_lossy().into_owned());
-            meta.baseline_mtime = oldest_mtime(dir).unwrap_or_else(now_unix);
-            if !had_origin_meta {
-                handler.capture_inputs(Some(from), Some(Path::new(&decl.path)), &mut meta)?;
+            let floor = if handler.uses_mtime() { comparison_floor_stamp(dir, handler.floor_skip_files())? } else { None };
+            if let Some(floor) = floor {
+                let donor_commit = meta.commit().map(str::to_owned).or_else(|| batch.head.clone());
+                let Some(commit) = donor_commit else {
+                    bail!("unverified: donor build history is unknown");
+                };
+                let listing = History::Layr(repo).listing(&commit)?;
+                let captured = capture_obligations(from, &listing, floor, meta.settled_at, None, false, MAX_OBLIGATIONS)
+                    .map_err(|r| match r {
+                        SkipReason::PendingInputs => anyhow!("pending_inputs: donor has too many changed inputs"),
+                        _ => anyhow!("unknown: cannot capture donor inputs"),
+                    })?;
+                meta.version = ORIGIN_VERSION;
+                meta.source_commit.get_or_insert(commit);
+                meta.obligations.get_or_insert_default().extend(captured);
             }
-            meta.save(dir)?;
-            relocate_and_verify(dir, to, &decl.path, &decl.adapter, meta.baseline_mtime, |_| Ok((unbumpable, bumped_links)))
-                .map_err(|err| if err.is::<crate::adapters::MtimeUnavailable>() {
-                    err.context("mtime_unavailable: rebuild required")
-                } else { err })
+            meta.origin_root = Some(from.to_string_lossy().into_owned());
+            meta.baseline_mtime = floor.map(|s| s.0.min(clamp_baseline_mtime(0))).unwrap_or_else(now_unix);
+            let (commit, baseline) = (meta.source_commit.clone(), meta.baseline_mtime);
+            if handler.uses_mtime() {
+                verify_donor_copy_mtimes(dir, &from.join(&decl.path))?;
+            }
+            let times = if handler.uses_mtime() { dir_times(dir)? } else { Vec::new() };
+            let (reloc, eff) = relocate_and_verify(dir, Some(meta), to, &decl.path, &decl.adapter, baseline, |_, owed| {
+                if !handler.uses_mtime() { return Ok((Vec::new(), Vec::new())); }
+                batch.prepare(History::Layr(repo), to, commit.as_deref(), None, owed)
+                    .context("mtime_unavailable: cannot verify changed inputs. Rebuild required")
+            }).map_err(|err| if err.is::<crate::adapters::MtimeUnavailable>() {
+                err.context("mtime_unavailable: rebuild required")
+            } else { err })?;
+            if handler.uses_mtime() { batch.settle_outputs(dir, times, to)?; }
+            Ok((reloc, eff))
         })();
         match res {
             Ok((reloc, eff)) => {
@@ -910,11 +1137,11 @@ impl CacheManager {
         let line_root = Path::new(&line.path);
         fs::create_dir_all(line_root)?;
         let mut batch = RestoreBatch::for_workspace(line);
-        let rep = Self::restore_into_workspace(
+        let mut rep = Self::restore_into_workspace(
             repo, line_name, line_root, cache_name, cache_decl, commit_oid, platform, direct_unpack, true, &[], &mut batch,
         )?;
-        batch.include(cache_decl, &rep);
-        batch.finish(line_root);
+        batch.include(cache_decl, &mut rep)?;
+        batch.finish(line_root, std::slice::from_mut(&mut rep))?;
         Ok(rep)
     }
 
@@ -947,7 +1174,7 @@ impl CacheManager {
         if link || physical {
             Repo::validate_workspace_rel_path(workspace_root, &decl.path)?;
         }
-        let path = workspace_root.join(decl.path.trim_end_matches('/'));
+        let path = workspace_root.join(&decl.path);
         let native_dir = if physical {
             let dir = Self::declared_dir(repo, workspace_root, Some(scope), cache_name, decl)?;
             if dir.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
@@ -960,6 +1187,7 @@ impl CacheManager {
             dir
         };
         let mut rep = MaterializeReport::empty(scope, cache_name, native_dir, path);
+        rep.platform = Some(platform.clone());
         if physical && rep.native_dir.is_dir() && fs::read_dir(&rep.native_dir)?.next().is_some()
             && CacheOriginMeta::load(&rep.native_dir)?.and_then(|m| m.platform).is_none()
         {
@@ -967,8 +1195,10 @@ impl CacheManager {
             rep.diagnostic = Some(UNVERIFIED_TOOLCHAIN.into());
             return Ok(rep);
         }
+        let raw_tc = platform.raw().toolchain;
+        let ver_tc = platform.versioned_toolchain();
         let mut warm = staged.iter().find(|r| platform.known() && r.commit_oid == commit_oid && r.cache_name == cache_name
-            && r.os == platform.os && r.arch == platform.arch && r.toolchain == platform.toolchain).cloned();
+            && r.os == platform.os && r.arch == platform.arch && (r.toolchain == raw_tc || r.toolchain == ver_tc)).cloned();
         if warm.is_none() {
             warm = Self::find_warm_cache(repo, commit_oid, cache_name, platform)?;
         }
@@ -979,15 +1209,12 @@ impl CacheManager {
             let uses_mtime = adapter_is_mtime_based(&decl.adapter);
             if uses_mtime { batch.read_workspace(repo)?; }
             let mut blocked = false;
-            let check_sources = |baseline| -> Result<(Vec<String>, Vec<String>)> {
+            match stage_warm_entry(repo, &entry, &rep.native_dir, workspace_root, decl, direct_unpack, batch, |batch, eff, owed| {
                 if !uses_mtime { return Ok((Vec::new(), Vec::new())); }
-                batch.prepare(repo, workspace_root, &entry.commit_oid, commit_oid, baseline).map_err(|err| {
-                    blocked = true;
-                    err
-                })
-            };
-            match stage_warm_entry(repo, &entry, &rep.native_dir, workspace_root, decl, direct_unpack, check_sources) {
-                Ok((reloc, eff_baseline)) => {
+                batch.prepare(History::Layr(repo), workspace_root, Some(&entry.commit_oid), Some(eff), owed).inspect_err(|_| blocked = true)
+            }) {
+                Ok((reloc, eff_baseline, newest)) => {
+                    if uses_mtime { rep.replayed_obligations = batch.restored_graph(&entry.commit_oid, eff_baseline, newest); }
                     rep.warm_hit = true;
                     rep.exact_hit = entry.commit_oid == commit_oid;
                     layr_objects::cost::inc(if rep.exact_hit {
@@ -1021,9 +1248,8 @@ impl CacheManager {
         } else if !platform.known() {
             rep.diagnostic = Some(format!("toolchain_unavailable: {}", decl.adapter));
         } else if repo.db.read(|conn| Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM cache_entries WHERE cache_name IN (?1, ?2)
-             AND os=?3 AND arch=?4 AND toolchain<>?5)",
-            params![cache_name, decl.path, platform.os, platform.arch, platform.toolchain], |r| r.get::<_, bool>(0),
+            "SELECT EXISTS(SELECT 1 FROM cache_entries WHERE cache_name IN (?1, ?2) AND os=?3 AND arch=?4 AND toolchain NOT IN (?5, ?6))",
+            params![cache_name, decl.path, platform.os, platform.arch, raw_tc, ver_tc], |r| r.get::<_, bool>(0),
         )?))? {
             rep.diagnostic = Some("toolchain_changed: no compatible entry".into());
         }
@@ -1040,16 +1266,18 @@ impl CacheManager {
             rep.preserved = true;
         }
         if let Some(saved) = CacheOriginMeta::load(&rep.native_dir)?.and_then(|m| m.platform)
-            && (!platform.known() || &saved != platform)
+            && (!platform.known() || saved.raw() != platform.raw())
         {
             bail!("toolchain_changed: {} is unchanged. Start a clean build before warming it", rep.native_dir.display());
         }
         if rep.preserved { return Ok(rep); }
-        rep.preserved = fs::read_dir(&rep.native_dir).is_ok_and(|mut d| d.next().is_some());
-        if let Err(err) = fs::create_dir_all(&rep.native_dir) {
-            if !physical || err.kind() != std::io::ErrorKind::ReadOnlyFilesystem {
-                return Err(err.into());
-            }
+        rep.preserved = rep.native_dir.is_dir() && !graph_is_empty(&rep.native_dir)?;
+        rep.read_only = match fs::create_dir_all(&rep.native_dir) {
+            Ok(()) => physical && !writable(&rep.native_dir)?,
+            Err(err) if physical && err.kind() == std::io::ErrorKind::ReadOnlyFilesystem => true,
+            Err(err) => return Err(err.into()),
+        };
+        if rep.read_only {
             // A read-only mount may be inspected without materializing outputs.
             rep.diagnostic = Some("read_only: cache path is not writable".into());
             return Ok(rep);
@@ -1060,108 +1288,49 @@ impl CacheManager {
         Ok(rep)
     }
 
-    /// Run a cache adapter's `sweep()` for a specific declared cache path.
-    pub fn sweep_line_cache_path(
-        repo: &Repo,
-        line_name: &str,
-        cache_name: &str,
-        decl_path: &str,
-        adapter: &str,
-    ) -> Result<SweepReport> {
-        let native_dir = cache_native_dir(&repo.project_dir, line_name, cache_name, decl_path);
-        if !native_dir.is_dir() {
-            return Ok(SweepReport::default());
-        }
-        let line_root = repo
-            .get_line(line_name)?
-            .map(|l| PathBuf::from(l.path))
-            .filter(|p| p.is_dir())
-            .ok_or_else(|| anyhow::anyhow!("line '{line_name}' workspace directory not found"))?;
-        crate::adapters::registry::check_runtime_gate(adapter, "sweep", &line_root, Some(Path::new(decl_path)))?;
-        adapter_for_name(adapter).sweep(&native_dir)
-    }
-
     /// Enforce both `max_history_per_cache` (per `(cache_name, os, arch, toolchain)` group)
     /// and global `max_total_bytes` LRU budget across `cache_entries` and `action_cache`.
-    /// Also removes orphaned `_unpacked/<tree_id>` directories.
+    /// Also removes orphaned `_unpacked/<tree_id>` directories. Victims are chosen and deleted in
+    /// one write transaction, so a row a save or restore touched meanwhile is never deleted.
     pub fn evict_lru(
         repo: &Repo,
         max_history_per_cache: usize,
         max_total_bytes: u64,
     ) -> Result<EvictReport> {
-        struct RawCacheRow {
-            commit_oid: String, cache_name: String, os: String, arch: String, toolchain: String,
-            tree_id: String, bytes: u64, created_at: i64, last_used_at: i64,
-        }
-        struct ActionRow { key: String, bytes: u64, created_at: i64, last_used_at: i64 }
-        enum EvictItem { Cache(RawCacheRow), Action(ActionRow) }
-        impl EvictItem {
-            fn meta(&self) -> (i64, i64, u64) {
-                match self {
-                    Self::Cache(r) => (r.last_used_at, r.created_at, r.bytes),
-                    Self::Action(r) => (r.last_used_at, r.created_at, r.bytes),
+        let (evicted_cache_entries, evicted_action_entries, freed_bytes, total_bytes, remaining_tree_ids) = repo.db.write(|tx| {
+            let rows = tx.prepare(&format!("SELECT {ENTRY_COLUMNS} FROM cache_entries"))?
+                .query_map([], cache_entry_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            // ((last used, created, bytes), cache row or action key), the pool of the byte budget.
+            let mut pool: Vec<((i64, i64, u64), Result<CacheEntryRecord, String>)> = tx.prepare("SELECT key, bytes, created_at, last_used_at FROM action_cache")?
+                .query_map([], |r| Ok(((r.get(3)?, r.get(2)?, r.get::<_, i64>(1)?.max(0) as u64), Err(r.get(0)?))))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut groups: BTreeMap<(String, String, String, String), Vec<CacheEntryRecord>> = BTreeMap::new();
+            for r in rows {
+                groups.entry((r.cache_name.clone(), r.os.clone(), r.arch.clone(), raw_toolchain(&r.toolchain).to_owned())).or_default().push(r);
+            }
+            let mut evict = Vec::new();
+            for mut list in groups.into_values() {
+                list.sort_by(newest_first);
+                evict.extend(list.split_off(max_history_per_cache.min(list.len())));
+                pool.extend(list.into_iter().map(|c| ((c.last_used_at, c.created_at, c.bytes), Ok(c))));
+            }
+            let mut total: u64 = pool.iter().map(|(m, _)| m.2).sum();
+            let mut freed: u64 = evict.iter().map(|c| c.bytes).sum();
+            pool.sort_by(|(a, _), (b, _)| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| b.2.cmp(&a.2)));
+            let (mut remaining, mut actions) = (HashSet::new(), 0);
+            for ((_, _, bytes), item) in pool {
+                let over = total > max_total_bytes;
+                if over { total -= bytes; freed += bytes; }
+                match (over, item) {
+                    (false, Ok(c)) => { remaining.insert(c.tree_id.to_hex()); }
+                    (false, Err(_)) => {}
+                    (true, Ok(c)) => evict.push(c),
+                    (true, Err(key)) => { tx.execute("DELETE FROM action_cache WHERE key = ?1", params![key])?; actions += 1; }
                 }
             }
-        }
-
-        let (cache_rows, action_rows): (Vec<RawCacheRow>, Vec<ActionRow>) = repo.db.read(|conn| {
-            let c_out = conn.prepare("SELECT commit_oid, cache_name, os, arch, toolchain, tree_id, bytes, created_at, last_used_at FROM cache_entries")?
-                .query_map([], |r| Ok(RawCacheRow {
-                    commit_oid: r.get(0)?, cache_name: r.get(1)?, os: r.get(2)?, arch: r.get(3)?,
-                    toolchain: r.get(4)?, tree_id: r.get(5)?, bytes: r.get::<_, i64>(6)?.max(0) as u64,
-                    created_at: r.get(7)?, last_used_at: r.get(8)?,
-                }))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            let a_out = conn.prepare("SELECT key, bytes, created_at, last_used_at FROM action_cache")?
-                .query_map([], |r| Ok(ActionRow {
-                    key: r.get(0)?, bytes: r.get::<_, i64>(1)?.max(0) as u64,
-                    created_at: r.get(2)?, last_used_at: r.get(3)?,
-                }))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok((c_out, a_out))
+            for c in &evict { delete_cache_key_tx(tx, &c.commit_oid, &c.cache_name, &c.os, &c.arch, &c.toolchain)?; }
+            Ok((evict.len(), actions, freed, total, remaining))
         })?;
-
-        let (mut evict_caches, mut evict_actions, mut surviving_caches) = (Vec::new(), Vec::new(), Vec::new());
-        let mut groups: BTreeMap<(String, String, String, String), Vec<RawCacheRow>> = BTreeMap::new();
-        for row in cache_rows {
-            groups.entry((row.cache_name.clone(), row.os.clone(), row.arch.clone(), row.toolchain.clone())).or_default().push(row);
-        }
-        for mut list in groups.into_values() {
-            list.sort_by(|a, b| b.last_used_at.cmp(&a.last_used_at).then_with(|| b.created_at.cmp(&a.created_at)).then_with(|| b.commit_oid.cmp(&a.commit_oid)));
-            for (idx, row) in list.into_iter().enumerate() {
-                if idx < max_history_per_cache { surviving_caches.push(row); } else { evict_caches.push(row); }
-            }
-        }
-
-        let mut total_bytes: u64 = surviving_caches.iter().map(|r| r.bytes).sum::<u64>() + action_rows.iter().map(|r| r.bytes).sum::<u64>();
-        let mut remaining_tree_ids: HashSet<String> = HashSet::new();
-        if total_bytes > max_total_bytes {
-            let mut pool_items: Vec<EvictItem> = surviving_caches.into_iter().map(EvictItem::Cache)
-                .chain(action_rows.into_iter().map(EvictItem::Action)).collect();
-            pool_items.sort_by(|a, b| {
-                let ((au, ac, ab), (bu, bc, bb)) = (a.meta(), b.meta());
-                au.cmp(&bu).then_with(|| ac.cmp(&bc)).then_with(|| bb.cmp(&ab))
-            });
-            for item in pool_items {
-                let (_, _, bytes) = item.meta();
-                if total_bytes > max_total_bytes {
-                    total_bytes = total_bytes.saturating_sub(bytes);
-                    match item { EvictItem::Cache(c) => evict_caches.push(c), EvictItem::Action(a) => evict_actions.push(a) }
-                } else if let EvictItem::Cache(c) = item {
-                    remaining_tree_ids.insert(c.tree_id);
-                }
-            }
-        } else {
-            remaining_tree_ids.extend(surviving_caches.into_iter().map(|c| c.tree_id));
-        }
-
-        let freed_bytes: u64 = evict_caches.iter().map(|r| r.bytes).sum::<u64>() + evict_actions.iter().map(|r| r.bytes).sum::<u64>();
-        let (evicted_cache_entries, evicted_action_entries) = (evict_caches.len(), evict_actions.len());
-        if evicted_cache_entries > 0 || evicted_action_entries > 0 {
-            repo.db.write(|tx| {
-                for c in &evict_caches { delete_cache_key_tx(tx, &c.commit_oid, &c.cache_name, &c.os, &c.arch, &c.toolchain)?; }
-                for a in &evict_actions { tx.execute("DELETE FROM action_cache WHERE key = ?1", params![a.key])?; }
-                Ok(())
-            })?;
-        }
 
         let (mut cleaned_unpacked_dirs, mut in_use_skipped) = (0usize, Vec::new());
         let unpacked_root = repo.project_dir.join("caches/_unpacked");
@@ -1184,21 +1353,13 @@ impl CacheManager {
     pub fn clean_line_caches(repo: &Repo, line_name: &str) -> Result<CleanReport> {
         let mut report = CleanReport::default();
         let line_caches_dir = repo.project_dir.join("caches").join(line_name);
-
-        // Remove managed symlinks in the line workspace pointing into `line_caches_dir`
-        if let Some(line) = repo.get_line(line_name)? {
-            let line_root = PathBuf::from(&line.path);
-            if line_root.is_dir() {
-                unlink_managed_symlinks_in(&line_root, &line_caches_dir, 0, &mut report.removed_symlinks)?;
-            }
+        if let Some(line) = repo.get_line(line_name)? && Path::new(&line.path).is_dir() {
+            unlink_managed_symlinks_in(Path::new(&line.path), &line_caches_dir, 0, &mut report.removed_symlinks)?;
         }
-
         if line_caches_dir.is_dir() {
-            let (_, bytes) = dir_disk_usage(&line_caches_dir);
-            fs::remove_dir_all(&line_caches_dir)
-                .with_context(|| format!("remove {}", line_caches_dir.display()))?;
+            report.freed_bytes += dir_disk_usage(&line_caches_dir);
+            fs::remove_dir_all(&line_caches_dir).with_context(|| format!("remove {}", line_caches_dir.display()))?;
             report.removed_dirs += 1;
-            report.freed_bytes += bytes;
         }
         Ok(report)
     }
@@ -1225,7 +1386,7 @@ impl CacheManager {
             if !grace.is_zero() && !meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= grace) { continue; }
             let Ok(canon_target) = fs::canonicalize(&path) else { continue; };
             if canon_target.parent() != Some(canon_caches.as_path()) || layr_core::dir_contains_project_db(&canon_target) { continue; }
-            let (_, bytes) = dir_disk_usage(&canon_target);
+            let bytes = dir_disk_usage(&canon_target);
             if fs::remove_dir_all(&canon_target).is_ok() {
                 report.removed_dirs += 1;
                 report.freed_bytes += bytes;
@@ -1239,18 +1400,15 @@ impl CacheManager {
 
     pub fn stats_with_conn(project_dir: &Path, conn: &rusqlite::Connection) -> Result<CacheStats> {
         let mut st = CacheStats::default();
-        for r in conn.prepare("SELECT commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at FROM cache_entries ORDER BY last_used_at DESC, created_at DESC")?.query_map([], cache_entry_from_row)? {
+        for r in conn.prepare(&format!("SELECT {ENTRY_COLUMNS} FROM cache_entries ORDER BY last_used_at DESC, created_at DESC"))?.query_map([], cache_entry_from_row)? {
             let rec = r?;
             st.cache_entry_count += 1;
             st.cache_entry_bytes += rec.bytes;
             st.entries.push(rec);
         }
-        for r in conn.prepare("SELECT key, bytes FROM action_cache")?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
-            let (key, bytes) = r?;
-            let bytes = bytes.max(0) as u64;
-            if key.starts_with("retest:") { st.retest_cache_count += 1; } else { st.action_cache_count += 1; }
-            st.action_cache_bytes += bytes;
-        }
+        let (count, bytes): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(MAX(bytes, 0)), 0) FROM action_cache", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        (st.action_cache_count, st.action_cache_bytes) = (count as usize, bytes as u64);
         st.total_bytes = st.cache_entry_bytes + st.action_cache_bytes;
         for e in fs::read_dir(project_dir.join("caches")).into_iter().flatten().flatten() {
             if !e.path().is_dir() { continue; }
@@ -1284,66 +1442,77 @@ fn resolve_cache_name(repo: &Repo, line_name: &str, cache_decl: &CacheDecl) -> R
 }
 
 fn sanitize_cache_dir_name(name: &str) -> String {
-    let trimmed = name.trim_matches('/');
-    if trimmed.is_empty() {
-        return "cache".to_string();
-    }
-    if trimmed == "." || trimmed == ".." { return format!("_{trimmed}"); }
-    trimmed.replace(['/', '\\'], "__")
+    let t = name.trim_matches('/');
+    if t.is_empty() { "cache".into() } else if matches!(t, "." | "..") { format!("_{t}") } else { t.replace(['/', '\\'], "__") }
 }
 
 fn direct_unpack_enabled() -> bool {
-    std::env::var("LAYR_CACHE_DIRECT_UNPACK")
-        .ok()
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes"
-            )
-        })
-        .unwrap_or(false)
+    std::env::var("LAYR_CACHE_DIRECT_UNPACK").ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
-/// Unique hidden sibling path of `dir` for staging or swapping (`.tmp-<tag>-<leaf>-<pid>-<ns>`).
-#[derive(Serialize, Deserialize)]
-struct WorkSlotMeta {
-    commit_oid: String,
-    platform: PlatformKey,
-    dirty_paths: Vec<String>,
-    baseline_mtime: i64,
+/// A line's private `run --work` build slots, restored and saved alike by native and FUSE runs.
+/// `dirty` paths stay newer than slot outputs: restored changes, old and current dirt, command mutations.
+pub struct WorkSlots { pub line: String, pub storage_key: String, pub no_private: bool, pub dirty: BTreeSet<String> }
+
+impl WorkSlots {
+    /// One slot directory and one stable lock per `(line instance, cache name, no_private)`. The
+    /// `v3-` prefix isolates new slots from 2.15.x pruners (which match `<hex>-*`) inside `.work-slots`.
+    fn slot(&self, repo: &Repo, cache_name: &str) -> (PathBuf, PathBuf) {
+        let scope = [if self.no_private { &b"1\0"[..] } else { b"0\0" }, cache_name.as_bytes()].concat();
+        let key = format!("v{ORIGIN_VERSION}-{}", &blake3::hash(&scope).to_hex()[..16]);
+        let root = repo.project_dir.join("caches").join(layr_core::WORK_SLOTS_DIR).join(&self.storage_key);
+        (root.join(&key), root.join(format!("{key}.lock")))
+    }
+
+    /// A command need not rebuild what a restore marked changed, e.g. the paths changed since an
+    /// inherited graph's commit. Keep them fresh whenever this slot is restored.
+    pub fn absorb(&mut self, batch: &RestoreBatch) { self.dirty.extend(batch.bumped.keys().cloned()); }
 }
 
-/// Clone `src` into fresh `dst` via parallel reflinks while refusing any symlink escaping `src`.
-fn copy_slot_dir_contained(src: &Path, dst: &Path, skip_root_file: Option<&str>) -> Result<()> {
+/// Clone `src` into fresh `dst` via parallel reflinks while refusing any symlink escaping `src`,
+/// leaving out the root files named in `skip`. Returns the oldest copied time in seconds.
+fn copy_slot_dir_contained(src: &Path, dst: &Path, skip: &[&str]) -> Result<Option<i64>> {
     use rayon::prelude::*;
-    fn walk(cur: &Path, dst: &Path, depth: usize, skip: Option<&str>, files: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    type Copies = (Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, SystemTime)>);
+    fn walk(cur: &Path, dst: &Path, skip: &[&str], copies: &mut Copies, oldest: &mut Option<i64>) -> Result<()> {
         fs::create_dir_all(dst)?;
         for entry in fs::read_dir(cur)? {
             let entry = entry?;
             let name = entry.file_name();
-            if depth == 0 && skip.is_some_and(|s| name == s) { continue; }
-            let (sp, dp, ft) = (entry.path(), dst.join(&name), entry.file_type()?);
-            if ft.is_dir() {
-                walk(&sp, &dp, depth + 1, None, files)?;
-            } else if ft.is_file() {
-                files.push((sp, dp));
-            } else if ft.is_symlink() {
+            if skip.iter().any(|s| name == *s) { continue; }
+            let (sp, dp, meta) = (entry.path(), dst.join(&name), entry.metadata()?);
+            if let Ok(t) = meta.modified()?.duration_since(UNIX_EPOCH) {
+                let secs = t.as_secs() as i64;
+                *oldest = Some(oldest.map_or(secs, |cur| cur.min(secs)));
+            }
+            if meta.is_dir() {
+                walk(&sp, &dp, &[], copies, oldest)?;
+                copies.1.push((dp, meta.modified()?));
+            } else if meta.is_file() {
+                copies.0.push((sp, dp));
+            } else if meta.is_symlink() {
                 let target = fs::read_link(&sp)?;
                 if target.is_absolute() || target.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
                     bail!("unsafe symlink in cache slot: {}", sp.display());
                 }
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(&target, &dp)?;
+                layr_objects::fsutil::set_link_mtime(&dp, meta.modified()?)?;
             }
         }
         Ok(())
     }
     if dst.symlink_metadata().is_ok() { bail!("destination already exists: {}", dst.display()); }
-    let mut files = Vec::new();
-    walk(src, dst, 0, skip_root_file, &mut files)?;
-    files.par_iter().try_for_each(|(sp, dp)| layr_objects::reflink_file(sp, dp))
+    let (mut copies, mut oldest) = (Copies::default(), None);
+    walk(src, dst, skip, &mut copies, &mut oldest)?;
+    copies.0.par_iter().try_for_each(|(sp, dp)| layr_objects::reflink::reflink_file_exact(sp, dp))?;
+    // Children first, after their contents exist.
+    for (dir, time) in copies.1 { layr_objects::fsutil::set_mtime(&fs::File::open(&dir)?, time)?; }
+    Ok(oldest)
 }
 
+/// Unique hidden sibling path of `dir` for staging or swapping (`.tmp-<tag>-<leaf>-<pid>-<ns>`).
 fn tmp_sibling(dir: &Path, tag: &str) -> Result<PathBuf> {
     let parent = dir
         .parent()
@@ -1370,15 +1539,12 @@ fn touch_entry(repo: &Repo, entry: &CacheEntryRecord) -> Result<()> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stage_warm_entry(
-    repo: &Repo,
-    entry: &CacheEntryRecord,
-    native_dir: &Path,
-    workspace_root: &Path,
-    decl: &CacheDecl,
-    direct_unpack: bool,
-    check_sources: impl FnOnce(i64) -> Result<(Vec<String>, Vec<String>)>,
-) -> Result<(RelocateReport, i64)> {
+    repo: &Repo, entry: &CacheEntryRecord, native_dir: &Path, workspace_root: &Path,
+    decl: &CacheDecl, direct_unpack: bool, batch: &mut RestoreBatch,
+    check_sources: impl FnOnce(&mut RestoreBatch, i64, Option<&BTreeMap<String, Stamp>>) -> Result<(Vec<String>, Vec<String>)>,
+) -> Result<(RelocateReport, i64, Option<i64>)> {
     touch_entry(repo, entry)?;
     // Hold the tree for the whole copy so an eviction cannot remove it under us.
     let _lease = lock_unpacked_shared(repo, &entry.tree_id.to_hex())?;
@@ -1392,18 +1558,25 @@ fn stage_warm_entry(
                 .with_context(|| format!("direct checkout cache tree {}", entry.tree_id))?;
         } else {
             let unpacked = ensure_unpacked_tree(repo, &entry.tree_id)?;
-            reflink_dir(&unpacked, &staging)
+            reflink_dir(&unpacked, &staging, adapter_is_mtime_based(&decl.adapter))
                 .with_context(|| format!("reflink_dir {} -> {}", unpacked.display(), staging.display()))?;
         }
+        let origin = check_row(&staging, workspace_root, History::Layr(repo), &entry.commit_oid, &PlatformKey::exact(&entry.os, &entry.arch, &entry.toolchain), decl)?;
+        // Settle before the graph replaces the old one: an unreadable output fails the restore.
         let relocate = |dir: &Path| {
-            relocate_and_verify(dir, workspace_root, &decl.path, &decl.adapter, entry.baseline_mtime, check_sources)
+            // Only an mtime graph reads directory times; a 5,000-directory `node_modules` skips the walk.
+            let mtime = adapter_is_mtime_based(&decl.adapter);
+            let times = if mtime { dir_times(dir)? } else { Vec::new() };
+            let (rep, eff) = relocate_and_verify(dir, origin, workspace_root, &decl.path, &decl.adapter, entry.baseline_mtime, |eff, owed| check_sources(batch, eff, owed))?;
+            let newest = if mtime { batch.settle_outputs(dir, times, workspace_root)? } else { None };
+            Ok((rep, eff, newest))
         };
         if adapter_for_name(&decl.adapter).in_workspace() {
             // Some build systems validate paths relative to their installed location.
-            replace_dir(&staging, native_dir, || relocate(native_dir))
+            replace_dir(&staging, native_dir, |_| relocate(native_dir))
         } else {
             let out = relocate(&staging)?;
-            replace_dir(&staging, native_dir, || Ok(out))
+            replace_dir(&staging, native_dir, |_| Ok(out))
         }
     })();
     if res.is_err() {
@@ -1412,25 +1585,107 @@ fn stage_warm_entry(
     res
 }
 
-/// Keep the old Git build until both relocation and source checks succeed.
-/// Some adapters require the final checkout-relative path during validation.
-pub fn install_git_cache(
-    staged: &Path, root: &Path, path: &str, adapter: &str, baseline: i64, warm: &str, head: &str,
-) -> Result<()> {
-    let dst = root.join(path);
-    replace_dir(staged, &dst, || {
-        let (_, effective, old_root) = relocate_dir(&dst, root, path, adapter, baseline)?;
-        if adapter_is_mtime_based(adapter) {
-            sync_workspace_source_mtimes_from_git_checked(root, warm, head, effective, |unbumpable, bumped_links| {
-                verify_unbumpable_dir(&dst, root, path, Some(adapter), effective, old_root.as_deref(), unbumpable, bumped_links).map(|_| ())
-            })?;
+/// A staged tree must carry the evidence its row claims. A `v<N>/` row, a v<N> sidecar, or strict
+/// mode (`LAYR_CACHE_LEGACY_ROWS=0`) requires full versioned origin evidence. Legacy 2.15.x rows
+/// (`version == 0` under an unprefixed toolchain) are accepted when `legacy_rows_enabled()` is on,
+/// with Node installs still verified against the workspace lockfile.
+fn check_row(dir: &Path, workspace_root: &Path, history: History<'_>, commit: &str, platform: &PlatformKey, decl: &CacheDecl) -> Result<Option<CacheOriginMeta>> {
+    let meta = CacheOriginMeta::load(dir)?;
+    let evidence = adapter_evidence(&decl.adapter);
+    if evidence == Evidence::None { return Ok(meta); }
+    if let Some(meta) = &meta { meta.check_path(Path::new(&decl.path))?; }
+    let strict = raw_toolchain(&platform.toolchain).len() != platform.toolchain.len()
+        || !legacy_rows_enabled()
+        || meta.as_ref().is_some_and(|m| m.version == ORIGIN_VERSION);
+    if strict {
+        if !meta.as_ref().is_some_and(|m| m.origin().is_some_and(|(c, _)| c == commit)
+            && platform.known() && m.selected_for(&decl.adapter, platform, Path::new(&decl.path)))
+        {
+            bail!("row_mismatch: the saved tree is not the build its row names");
         }
-        Ok(())
-    })
+    } else {
+        if let Some(saved) = meta.as_ref().and_then(|m| m.platform.as_ref())
+            && (!platform.known() || saved.raw() != platform.raw())
+        {
+            bail!("row_mismatch: incompatible legacy cache platform");
+        }
+        if evidence == Evidence::Install {
+            let saved = meta.as_ref().and_then(|m| m.lockfile_hash.as_deref())
+                .ok_or_else(|| anyhow!("row_mismatch: legacy install missing recorded lockfile hash"))?;
+            let staged = installed_at(&decl.adapter.to_ascii_lowercase(), workspace_root, Path::new(&decl.path), dir)
+                .ok_or_else(|| anyhow!("row_mismatch: legacy install does not match workspace lockfile"))?;
+            if saved == NO_LOCKFILE_SENTINEL && (staged.has_manifests || staged.unhashed_legacy_oids.values().any(Option::is_some)) {
+                bail!("row_mismatch: legacy lockless cache cannot verify package manifests or shrinkwrap");
+            }
+            if saved != staged.legacy_id && saved != staged.v3_id {
+                bail!("row_mismatch: legacy install does not match saved lockfile hash");
+            }
+            // Legacy 2.15.x digests omitted `package.json`, `pnpm-workspace.yaml`, and
+            // `npm-shrinkwrap.json`; verify every ancestor file matches the cached commit before
+            // persisting the upgraded v3 identity into staging.
+            let listing = history.listing(commit)
+                .map_err(|_| anyhow!("row_mismatch: cannot verify legacy install manifests for commit {commit}"))?;
+            for (mpath, ws_oid) in &staged.unhashed_legacy_oids {
+                if listing.get(mpath).copied() != ws_oid.map(|oid| (oid, false)) {
+                    bail!("row_mismatch: legacy install input '{mpath}' changed since cached commit");
+                }
+            }
+            let mut upgraded = meta.unwrap_or_else(|| CacheOriginMeta::selected(&decl.adapter, Some(platform), Path::new(&decl.path)));
+            upgraded.version = ORIGIN_VERSION;
+            upgraded.source_commit = Some(commit.to_owned());
+            upgraded.install_identity = Some(staged.v3_id);
+            upgraded.lockfile_hash = Some(staged.legacy_id);
+            upgraded.save(dir)?;
+            return Ok(Some(upgraded));
+        }
+    }
+    Ok(meta)
+}
+
+/// Keep the old Git build until relocation, output settlement, and source checks succeed under the
+/// workspace Git cache lock. Clean sources are lowered only after the replacement commits, so any
+/// pre-commit failure restores the old graph with its inputs intact.
+pub fn install_git_cache(
+    staged: &Path, root: &Path, decl: &CacheDecl, platform: &PlatformKey, baseline: i64, warm: &str, head: &str,
+) -> Result<Option<String>> {
+    let path_norm = layr_core::normalize_repo_path(decl.path.trim_end_matches('/'))?;
+    if path_norm.is_empty() || path_norm == "." { bail!("invalid cache path '{}'", decl.path); }
+    Repo::validate_workspace_rel_path(root, &path_norm)?;
+    let norm_decl = CacheDecl { path: path_norm.clone(), ..decl.clone() };
+    let adapter = norm_decl.adapter.as_str();
+    let origin = check_row(staged, root, History::Git(root), warm, platform, &norm_decl)?;
+    let dst = root.join(&path_norm);
+    let _mtime_lock = (adapter_is_mtime_based(adapter) && root.is_dir())
+        .then(|| lock_git_cache(root))
+        .transpose()?;
+    let committed = replace_dir(staged, &dst, |displaced| {
+        let times = if _mtime_lock.is_some() { dir_times(&dst)? } else { Vec::new() };
+        let (_, effective, old_root, meta) = relocate_dir(&dst, origin, root, &path_norm, adapter, baseline)?;
+        if _mtime_lock.is_none() { return Ok(None); }
+        let displaced = displaced.and_then(|p| p.strip_prefix(root).ok()).and_then(Path::to_str);
+        let batch = plan_git_workspace_mtimes(root, &path_norm, displaced, warm, head, effective, meta.obligations.as_ref(), |unbumpable, bumped_links| {
+            verify_unbumpable_dir(&dst, root, &path_norm, Some(adapter), effective, old_root.as_deref(), unbumpable, bumped_links).map(|_| ())
+        })?;
+        let mut batch = batch;
+        batch.settle_outputs(&dst, times, root)?;
+        meta.save(&dst)?;
+        Ok(Some((batch, meta)))
+    })?;
+    if let Some((batch, mut meta)) = committed {
+        if let Err(err) = batch.lower(root) {
+            return Ok(Some(format!("cache installed, but source lowering failed: {err:#}")));
+        }
+        if let Some(settled) = layr_objects::fsutil::advance_clock_marker(root) {
+            meta.settled_at = Some(settled);
+            let _ = meta.save(&dst);
+        }
+    }
+    Ok(None)
 }
 
 /// Move `staged` to `dst`, replacing what is there; restores the old `dst` if the move fails.
-fn replace_dir<T>(staged: &Path, dst: &Path, validate: impl FnOnce() -> Result<T>) -> Result<T> {
+/// Passes the displaced old directory's temporary path (when `dst` existed) to `validate`.
+fn replace_dir<T>(staged: &Path, dst: &Path, validate: impl FnOnce(Option<&Path>) -> Result<T>) -> Result<T> {
     let old = tmp_sibling(staged, "old")?;
     let had_old = match fs::rename(dst, &old) {
         Ok(()) => true,
@@ -1443,14 +1698,20 @@ fn replace_dir<T>(staged: &Path, dst: &Path, validate: impl FnOnce() -> Result<T
         }
         return Err(err).with_context(|| format!("publish cache dir {}", dst.display()));
     }
-    let result = validate();
-    if result.is_err() {
-        fs::rename(dst, staged)?;
-        if had_old { fs::rename(&old, dst)?; }
-    } else if had_old {
-        let _ = remove_path_any(&old);
+    match validate(had_old.then_some(old.as_path())) {
+        Ok(val) => {
+            if had_old { let _ = remove_path_any(&old); }
+            Ok(val)
+        }
+        Err(err) => {
+            let mut rb = Vec::new();
+            if let Err(e) = fs::rename(dst, staged) { rb.push(format!("move failed dir back: {e}")); }
+            if had_old && let Err(e) = fs::rename(&old, dst) {
+                rb.push(format!("restore previous dir from {}: {e}", old.display()));
+            }
+            Err(if rb.is_empty() { err } else { err.context(format!("rollback incomplete ({})", rb.join("; "))) })
+        }
     }
-    result
 }
 
 /// A lock on `caches/_unpacked/<tree>`. A restore holds it shared while it reads the dir.
@@ -1493,29 +1754,38 @@ fn lock_unpacked(repo: &Repo, tree_hex: &str, exclusive: bool) -> Result<Option<
     }
 }
 
-#[cfg(unix)]
 fn same_file(file: &fs::File, path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (file.metadata(), fs::metadata(path)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-        _ => false,
-    }
+    let (Ok(a), Ok(b)) = (file.metadata(), fs::metadata(path)) else { return false };
+    let (ka, kb) = (layr_objects::fsutil::FileStatKey::of(&a), layr_objects::fsutil::FileStatKey::of(&b));
+    (ka.dev != 0 || ka.ino != 0) && ka.dev == kb.dev && ka.ino == kb.ino
 }
 
-#[cfg(not(unix))]
-fn same_file(_: &fs::File, path: &Path) -> bool {
-    path.is_file()
-}
-
-/// Remove `_unpacked/<tree>` unless a restore holds its lock. Returns false when in use.
+/// Remove `_unpacked/<tree>` unless a restore holds its lock or a row references the tree. Returns
+/// false when in use. The reference check and the move aside run in one write transaction, which
+/// excludes every publisher, so a row saved meanwhile keeps its directory.
 fn remove_unpacked_if_unused(repo: &Repo, tree_hex: &str) -> Result<bool> {
-    let dir = repo.project_dir.join("caches/_unpacked").join(tree_hex);
-    if !dir.is_dir() {
-        return Ok(true);
+    let unpacked_root = repo.project_dir.join("caches/_unpacked");
+    // Sweep any leftover `.tmp-evict-*` directories from prior failed removals.
+    if let Ok(rd) = fs::read_dir(&unpacked_root) {
+        for e in rd.flatten() {
+            if e.file_name().to_str().is_some_and(|n| n.starts_with(".tmp-evict-")) {
+                let _ = remove_path_any(&e.path());
+            }
+        }
     }
-    let Some(_lock) = try_lock_unpacked_exclusive(repo, tree_hex)? else { return Ok(false) };
-    fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
+    let dir = unpacked_root.join(tree_hex);
+    if !dir.is_dir() { return Ok(true); }
+    let Some(lock) = try_lock_unpacked_exclusive(repo, tree_hex)? else { return Ok(false) };
+    let aside = tmp_sibling(&dir, "evict")?;
+    let moved = repo.db.write(|tx| {
+        let used: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM cache_entries WHERE tree_id = ?1)", params![tree_hex], |r| r.get(0))?;
+        if !used { fs::rename(&dir, &aside).with_context(|| format!("move aside {}", dir.display()))?; }
+        Ok(!used)
+    })?;
+    if !moved { return Ok(false); }
     let _ = fs::remove_file(unpacked_lock_path(repo, tree_hex));
+    drop(lock);
+    let _ = remove_path_any(&aside);
     Ok(true)
 }
 
@@ -1539,7 +1809,7 @@ pub struct EvictedEntry {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct SaveEviction {
     pub evicted: Vec<EvictedEntry>,
-    /// `_unpacked/<tree>` dirs kept because a restore uses them.
+    /// `_unpacked/<tree>` dirs kept because a restore uses them or a row saved meanwhile does.
     pub in_use_skipped: Vec<String>,
     pub freed_bytes: u64,
 }
@@ -1551,100 +1821,76 @@ impl CacheManager {
     /// caches are not touched. Pool objects are freed later by `sys gc`.
     pub fn evict_after_save(repo: &Repo, saved: &CacheEntryRecord, history: Option<usize>, limit_gb: Option<u64>) -> Result<SaveEviction> {
         let mut out = SaveEviction::default();
-        if history.is_none() && limit_gb.is_none() {
-            return Ok(out);
-        }
-        let rows: Vec<CacheEntryRecord> = repo.db.query_vec(
-            "SELECT commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at
-             FROM cache_entries WHERE cache_name = ?1",
-            params![saved.cache_name],
-            cache_entry_from_row,
-        )?;
-        let now = now_unix();
-        let key = |r: &CacheEntryRecord| (r.commit_oid.clone(), r.os.clone(), r.arch.clone(), r.toolchain.clone());
-        let protected = |r: &CacheEntryRecord| key(r) == key(saved) || r.last_used_at >= now - EVICT_PROTECT_RECENT_SECS;
-        let mut evict: BTreeMap<(String, String, String, String), (&CacheEntryRecord, &'static str)> = BTreeMap::new();
-        if let Some(keep) = history {
-            let mut groups: BTreeMap<(String, String, String), Vec<&CacheEntryRecord>> = BTreeMap::new();
-            for r in &rows {
-                groups.entry((r.os.clone(), r.arch.clone(), r.toolchain.clone())).or_default().push(r);
-            }
-            for list in groups.values_mut() {
-                list.sort_by(|a, b| b.last_used_at.cmp(&a.last_used_at)
-                    .then_with(|| b.created_at.cmp(&a.created_at))
-                    .then_with(|| b.commit_oid.cmp(&a.commit_oid)));
-                for r in list.iter().skip(keep).filter(|r| !protected(r)) {
-                    evict.insert(key(r), (r, "history"));
+        if history.is_none() && limit_gb.is_none() { return Ok(out); }
+        let trees = repo.db.write(|tx| {
+            let rows = tx.prepare(&format!("SELECT {ENTRY_COLUMNS} FROM cache_entries WHERE cache_name = ?1"))?
+                .query_map(params![saved.cache_name], cache_entry_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let now = now_unix();
+            let key = |r: &CacheEntryRecord| (r.commit_oid.clone(), r.os.clone(), r.arch.clone(), r.toolchain.clone());
+            let protected = |r: &CacheEntryRecord| key(r) == key(saved) || r.last_used_at >= now - EVICT_PROTECT_RECENT_SECS;
+            let mut evict: BTreeMap<_, (&CacheEntryRecord, &'static str)> = BTreeMap::new();
+            if let Some(keep) = history {
+                let mut groups: BTreeMap<_, Vec<&CacheEntryRecord>> = BTreeMap::new();
+                for r in &rows { groups.entry((&r.os, &r.arch, raw_toolchain(&r.toolchain))).or_default().push(r); }
+                for list in groups.values_mut() {
+                    list.sort_by(|a, b| newest_first(a, b));
+                    for r in list.iter().skip(keep).filter(|r| !protected(r)) { evict.insert(key(r), (r, "history")); }
                 }
             }
-        }
-        if let Some(gb) = limit_gb {
-            let limit = gb.saturating_mul(1024 * 1024 * 1024);
-            let mut left: Vec<&CacheEntryRecord> = rows.iter().filter(|r| !evict.contains_key(&key(r))).collect();
-            let mut total: u64 = left.iter().map(|r| r.bytes).sum();
-            left.sort_by(|a, b| a.last_used_at.cmp(&b.last_used_at).then_with(|| a.created_at.cmp(&b.created_at)));
-            for r in left {
-                if total <= limit { break; }
-                if protected(r) { continue; }
-                total -= r.bytes;
-                evict.insert(key(r), (r, "limit_gb"));
+            if let Some(gb) = limit_gb {
+                let limit = gb.saturating_mul(1024 * 1024 * 1024);
+                let mut left: Vec<&CacheEntryRecord> = rows.iter().filter(|r| !evict.contains_key(&key(r))).collect();
+                let mut total: u64 = left.iter().map(|r| r.bytes).sum();
+                left.sort_by(|a, b| newest_first(b, a));
+                for r in left.into_iter().filter(|r| !protected(r)) {
+                    if total <= limit { break; }
+                    total -= r.bytes;
+                    evict.insert(key(r), (r, "limit_gb"));
+                }
             }
-        }
-        if evict.is_empty() {
-            return Ok(out);
-        }
-        let trees: HashSet<String> = evict.values().map(|(r, _)| r.tree_id.to_hex()).collect();
-        let still_used: HashSet<String> = repo.db.write(|tx| {
-            for (r, _) in evict.values() {
+            let mut trees = BTreeSet::new();
+            for (r, reason) in evict.into_values() {
                 delete_cache_key_tx(tx, &r.commit_oid, &r.cache_name, &r.os, &r.arch, &r.toolchain)?;
+                trees.insert(r.tree_id.to_hex());
+                out.freed_bytes += r.bytes;
+                out.evicted.push(EvictedEntry {
+                    cache_name: r.cache_name.clone(), commit_oid: r.commit_oid.clone(), os: r.os.clone(),
+                    arch: r.arch.clone(), toolchain: r.toolchain.clone(), bytes: r.bytes, reason,
+                });
             }
-            let mut used = HashSet::new();
-            for t in &trees {
-                let any: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM cache_entries WHERE tree_id = ?1)", params![t], |r| r.get(0))?;
-                if any { used.insert(t.clone()); }
-            }
-            Ok(used)
+            trees.into_iter().filter_map(|t| {
+                match tx.query_row("SELECT EXISTS(SELECT 1 FROM cache_entries WHERE tree_id = ?1)", params![t], |r| r.get::<_, bool>(0)) {
+                    Ok(false) => Some(Ok(t)),
+                    Ok(true) => None,
+                    Err(e) => Some(Err(e.into())),
+                }
+            }).collect::<Result<Vec<_>>>()
         })?;
-        for (r, reason) in evict.into_values() {
-            out.freed_bytes += r.bytes;
-            out.evicted.push(EvictedEntry {
-                cache_name: r.cache_name.clone(), commit_oid: r.commit_oid.clone(), os: r.os.clone(),
-                arch: r.arch.clone(), toolchain: r.toolchain.clone(), bytes: r.bytes, reason,
-            });
-        }
-        let mut trees: Vec<_> = trees.difference(&still_used).cloned().collect();
-        trees.sort();
         for t in trees {
-            if !remove_unpacked_if_unused(repo, &t)? {
-                out.in_use_skipped.push(format!("_unpacked/{t}"));
-            }
+            if !remove_unpacked_if_unused(repo, &t)? { out.in_use_skipped.push(format!("_unpacked/{t}")); }
         }
         Ok(out)
     }
 }
 
+/// Most recently used first; ties by creation, then commit.
+fn newest_first(a: &CacheEntryRecord, b: &CacheEntryRecord) -> std::cmp::Ordering {
+    b.last_used_at.cmp(&a.last_used_at).then_with(|| b.created_at.cmp(&a.created_at)).then_with(|| b.commit_oid.cmp(&a.commit_oid))
+}
+
 pub fn ensure_unpacked_tree(repo: &Repo, tree_id: &ObjectId) -> Result<PathBuf> {
     let final_dir = repo.project_dir.join("caches/_unpacked").join(tree_id.to_hex());
-    if final_dir.is_dir() {
-        return Ok(final_dir);
-    }
+    if final_dir.is_dir() { return Ok(final_dir); }
     let tmp_dir = tmp_sibling(&final_dir, "unpack")?;
     if let Err(err) = repo.pool.checkout_cache_tree(tree_id, &tmp_dir) {
         let _ = fs::remove_dir_all(&tmp_dir);
         return Err(err).with_context(|| format!("checkout cache tree {tree_id}"));
     }
-
     match fs::rename(&tmp_dir, &final_dir) {
         Ok(()) => Ok(final_dir),
         Err(err) => {
             let _ = fs::remove_dir_all(&tmp_dir);
-            if final_dir.is_dir() {
-                Ok(final_dir)
-            } else {
-                Err(err).with_context(|| {
-                    format!("publish unpacked cache tree {}", final_dir.display())
-                })
-            }
+            if final_dir.is_dir() { Ok(final_dir) } else { Err(err).with_context(|| format!("publish unpacked cache tree {}", final_dir.display())) }
         }
     }
 }
@@ -1665,7 +1911,7 @@ fn attach_origin_meta_to_tree(
             kind: EntryKind::File,
             mode: 0o644,
             size: meta_bytes.len() as u64,
-            mtime: meta.baseline_mtime,
+            mtime: meta.baseline_mtime, mtime_nsec: 0, epoch_mtime: false,
             git_oid: None,
             object_id: Some(meta_oid),
             symlink_target: None,
@@ -1717,82 +1963,134 @@ fn infer_origin_root(repo: &Repo, src_dir: &Path, real_src: &Path) -> Result<Opt
     Ok(abs_src.parent().map(|p| p.to_string_lossy().to_string()))
 }
 
-/// Newest output time under `dir`, rounded up to whole seconds. `Ok(None)` means no outputs.
-/// A restore creates directories, so their times say nothing about the build. Each one gets
-/// the time of the newest output: a directory can itself be a Ninja output. A link counts
-/// with the time of its target, as build tools read it. An unreadable entry is an error:
-/// its age is unknown, so the caller must not treat the graph as old.
-fn settle_restored_outputs(dir: &Path) -> std::io::Result<Option<i64>> {
+/// Directory times under `dir`, children first, as the restore copied them from the tree.
+fn dir_times(dir: &Path) -> std::io::Result<Vec<(PathBuf, SystemTime)>> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            out.extend(dir_times(&e.path())?);
+            out.push((e.path(), e.metadata()?.modified()?));
+        }
+    }
+    Ok(out)
+}
+
+/// Newest output time under `dir`, directories included, rounded up to whole seconds, plus any
+/// replayed obligation path whose timestamp equals an output's timestamp (same tick — ambiguous
+/// ordering, so the caller upgrades it to `fresh`).
+fn settle_restored_outputs(
+    dir: &Path, times: Vec<(PathBuf, SystemTime)>, fresh: SystemTime, replayed: &BTreeMap<String, SystemTime>,
+) -> std::io::Result<(Option<i64>, Vec<String>)> {
+    for (d, time) in times {
+        // Relocation removes the directories of units it invalidates.
+        match fs::File::open(&d) {
+            Ok(dir) => layr_objects::fsutil::set_mtime(&dir, time)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
     let root = dir.canonicalize()?;
+    let mut hit_exact: std::collections::HashSet<SystemTime> = std::collections::HashSet::new();
+    let mut hit_sec: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut newest: Option<i64> = None;
-    let mut dirs = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         for e in fs::read_dir(&d)? {
-            let e = e?;
-            if e.file_name() == CACHE_META_FILE { continue; }
-            let path = e.path();
-            let mut meta = path.symlink_metadata()?;
-            if meta.is_dir() {
-                dirs.push(path.clone());
-                stack.push(path);
-                continue;
-            }
-            if meta.is_symlink() {
-                meta = match path.metadata() {
+            let path = e?.path();
+            // Only the root's sidecar is metadata; a nested file of that name is an output.
+            if d == dir && path.file_name().is_some_and(|n| n == CACHE_META_FILE) { continue; }
+            let lmeta = path.symlink_metadata()?;
+            if lmeta.is_dir() { stack.push(path.clone()); }
+            let meta = if lmeta.is_symlink() {
+                match path.metadata() {
                     // The walk reaches a directory inside the cache on its own.
                     Ok(m) if m.is_dir() && path.canonicalize()?.starts_with(&root) => continue,
                     Ok(m) => m,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(e) => return Err(e),
-                };
+                }
+            } else { lmeta };
+            let modified = meta.modified()?;
+            if modified >= fresh { return Err(std::io::Error::other(format!("cached output {} is not older than this machine's clock", path.display()))); }
+            if !replayed.is_empty() {
+                hit_exact.insert(modified);
+                if path.file_name().is_some_and(|n| n == ".ninja_log")
+                    && let Ok(text) = fs::read_to_string(&path)
+                {
+                    let v5 = text.lines().next() == Some("# ninja log v5");
+                    for line in text.lines().skip(1) {
+                        if let Some(Ok(raw)) = line.split('\t').nth(2).map(str::parse::<u64>) && raw > 0 {
+                            let secs_only = v5 && raw < 1_000_000_000_000;
+                            let dur = if secs_only { Duration::from_secs(raw) } else { Duration::from_nanos(raw) };
+                            if let Some(at) = UNIX_EPOCH.checked_add(dur) {
+                                hit_exact.insert(at);
+                                if secs_only { hit_sec.insert(raw); }
+                            }
+                        }
+                    }
+                }
             }
-            if let Ok(t) = meta.modified()?.duration_since(UNIX_EPOCH) {
+            if let Ok(t) = modified.duration_since(UNIX_EPOCH) {
                 let secs = t.as_secs() as i64 + i64::from(t.subsec_nanos() > 0);
                 newest = Some(newest.map_or(secs, |cur| cur.max(secs)));
             }
         }
     }
-    if let Some(secs) = newest {
-        let time = UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64);
-        for d in dirs {
-            fs::File::open(&d)?.set_modified(time)?;
-        }
-    }
-    Ok(newest)
+    let ambiguous = replayed.iter()
+        .filter(|(_, req)| hit_exact.contains(req) || req.duration_since(UNIX_EPOCH).ok().is_some_and(|d| hit_sec.contains(&d.as_secs())))
+        .map(|(p, _)| p.clone())
+        .collect();
+    Ok((newest, ambiguous))
 }
 
-/// Oldest live output, ignoring cache metadata.
-fn oldest_mtime(dir: &Path) -> Option<i64> {
-    fn walk(d: &Path, acc: &mut Option<i64>) {
-        let Ok(entries) = fs::read_dir(d) else { return };
-        for e in entries.flatten() {
-            let Ok(meta) = e.metadata() else { continue };
-            if e.file_name() == CACHE_META_FILE { continue; }
-            if let Some(secs) = meta.modified().ok().and_then(|m| m.duration_since(UNIX_EPOCH).ok()) {
-                let secs = secs.as_secs() as i64;
-                *acc = Some(acc.map_or(secs, |cur| cur.min(secs)));
-            }
-            if meta.is_dir() {
-                walk(&e.path(), acc);
+/// Verify that every regular file in a forked live mtime cache copy kept its donor's exact mtime.
+/// Fails closed if the donor directory is missing/unreadable or any copied file's timestamp drifted.
+fn verify_donor_copy_mtimes(copy_dir: &Path, donor_dir: &Path) -> Result<()> {
+    let cc = copy_dir.canonicalize().with_context(|| format!("canonicalize live cache copy {}", copy_dir.display()))?;
+    let dc = donor_dir.canonicalize().with_context(|| format!("donor cache {} unavailable", donor_dir.display()))?;
+    if !dc.is_dir() { bail!("donor cache {} is not a directory", donor_dir.display()); }
+    if cc == dc { return Ok(()); }
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        for e in fs::read_dir(cc.join(&rel))? {
+            let e = e?;
+            let child_rel = if rel.as_os_str().is_empty() { PathBuf::from(e.file_name()) } else { rel.join(e.file_name()) };
+            if rel.as_os_str().is_empty() && e.file_name() == CACHE_META_FILE { continue; }
+            let cm = e.path().symlink_metadata()?;
+            if cm.is_dir() { stack.push(child_rel); continue; }
+            if !cm.is_file() { continue; }
+            let dm = dc.join(&child_rel).symlink_metadata()
+                .with_context(|| format!("donor missing copied file {}", child_rel.display()))?;
+            if !dm.is_file() || cm.modified()? != dm.modified()? {
+                bail!("mtime_unavailable: live copy timestamp of {} does not match donor", child_rel.display());
             }
         }
     }
-    let mut acc = None;
-    walk(dir, &mut acc);
-    acc
+    Ok(())
+}
+
+fn git_out(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let out = std::process::Command::new("git").current_dir(root).args(args).output().ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
+/// Files and links of `rev` in the native Git checkout at `root`.
+fn git_tree(root: &Path, rev: &str) -> Option<Listing> {
+    let tree = git_out(root, &["ls-tree", "-r", "-z", rev])?;
+    std::str::from_utf8(&tree).ok()?.split_terminator('\0').filter_map(|row| {
+        let (header, path) = row.split_once('\t')?;
+        match header.split_whitespace().collect::<Vec<_>>()[..] {
+            [mode, "blob", oid] => Some(GitOid::from_hex(oid).ok().map(|oid| (path.to_owned(), (oid, mode == "120000")))),
+            _ => None,
+        }
+    }).collect()
 }
 
 fn remove_path_any(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.is_dir() && !meta.file_type().is_symlink() {
-                fs::remove_dir_all(path)?;
-            } else {
-                fs::remove_file(path)?;
-            }
-            Ok(())
-        }
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Ok(fs::remove_dir_all(path)?),
+        Ok(_) => Ok(fs::remove_file(path)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }
@@ -1818,7 +2116,7 @@ fn install_managed_symlink(native_dir: &Path, symlink_path: &Path) -> Result<()>
         let directory = symlink_path.symlink_metadata()?.is_dir();
         symlink(native_dir, &staged)?;
         let result = if directory {
-            replace_dir(&staged, symlink_path, || Ok(()))
+            replace_dir(&staged, symlink_path, |_| Ok(()))
         } else {
             fs::rename(&staged, symlink_path).map_err(Into::into)
         };
@@ -1829,32 +2127,15 @@ fn install_managed_symlink(native_dir: &Path, symlink_path: &Path) -> Result<()>
     bail!("managed cache symlinks require Unix")
 }
 
-fn unlink_managed_symlinks_in(
-    dir: &Path,
-    line_caches_dir: &Path,
-    depth: usize,
-    removed: &mut usize,
-) -> Result<()> {
-    if depth > 4 {
-        return Ok(());
-    }
+fn unlink_managed_symlinks_in(dir: &Path, line_caches_dir: &Path, depth: usize, removed: &mut usize) -> Result<()> {
+    if depth > 4 { return Ok(()); }
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let fname = entry.file_name().to_string_lossy().to_string();
-        if fname == ".git" {
-            continue;
-        }
+        if entry.file_name() == ".git" { continue; }
         let path = entry.path();
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
         if meta.file_type().is_symlink() {
-            if let Ok(target) = fs::read_link(&path) {
-                if target.starts_with(line_caches_dir) && fs::remove_file(&path).is_ok() {
-                    *removed += 1;
-                }
-            }
+            if fs::read_link(&path).is_ok_and(|t| t.starts_with(line_caches_dir)) && fs::remove_file(&path).is_ok() { *removed += 1; }
         } else if meta.is_dir() {
             unlink_managed_symlinks_in(&path, line_caches_dir, depth + 1, removed)?;
         }
@@ -1862,49 +2143,80 @@ fn unlink_managed_symlinks_in(
     Ok(())
 }
 
-/// Result of synchronizing workspace source `mtime`s against a warm cache's baseline.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SourceMtimeSyncReport {
-    pub unchanged_clamped: usize,
-    pub changed_bumped: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unbumpable: Vec<String>,
+/// The files and links of a revision: path → (blob, whether it is a link).
+pub type Listing = BTreeMap<String, (GitOid, bool)>;
+
+/// Where a batch reads revisions: Layr history, or the native Git checkout it restores into.
+#[derive(Clone, Copy)]
+enum History<'a> { Layr(&'a Repo), Git(&'a Path) }
+
+impl History<'_> {
+    fn listing(self, commit: &str) -> Result<Listing> {
+        match self {
+            Self::Layr(repo) => repo.committed_tree(commit),
+            Self::Git(root) => git_tree(root, commit).ok_or_else(|| anyhow!(no_history())),
+        }
+    }
+
+    fn diff(self, from: &str, to: &str) -> Result<HashSet<String>> {
+        if from == to { return Ok(HashSet::new()); }
+        let paths = match self {
+            Self::Layr(repo) => repo.changed_paths_between(from, to)?,
+            Self::Git(root) => git_out(root, &["diff", "--name-only", "--no-renames", "-z", from, to])
+                .and_then(|d| String::from_utf8(d).ok()).map(|d| d.split_terminator('\0').map(str::to_owned).collect()),
+        };
+        Ok(paths.ok_or_else(|| anyhow!(no_history()))?.into_iter().collect())
+    }
 }
 
-type SourcePaths = (Vec<(String, GitOid)>, HashSet<String>);
+fn no_history() -> crate::adapters::MtimeUnavailable {
+    crate::adapters::MtimeUnavailable("cannot verify changed inputs: source history unavailable".into())
+}
 
-/// All restored graphs share one source tree. An exact hit must never
-/// backdate inputs that changed since another graph's ancestor.
+/// The one clock plan of a restore. All restored graphs share one source tree, so each input gets
+/// one time that is right for every graph:
+/// * L: an input that differs from a graph's commit, is dirty, or carries an obligation of unknown
+///   time gets the batch's fresh time: after every restored output, never in the future;
+/// * P: an input a graph carries an obligation for gets at least that time, which is already a
+///   source time, and goes back to exactly it when nothing needs it newer;
+/// * U: any other clean input goes just below the outputs of every graph with the same file.
+///
+/// Mandatory times (L, P) are written and read back while the graph can still roll back; optional
+/// lowering (P, U) runs in `finish`, which then records each graph's evidence once.
 #[derive(Default)]
 pub struct RestoreBatch {
     head: Option<String>,
     /// An explicit warm must report a failed restore to the caller.
     pub explicit: bool,
-    commits: HashSet<String>,
-    changed: HashSet<String>,
     workspace: Option<LineRecord>,
+    fresh: Option<SystemTime>,
+    /// Inputs whose entries may differ from HEAD: fresh, with every directory above them.
     dirty: Vec<String>,
-    clean: Option<Vec<(String, SystemTime)>>,
-    baseline: Option<i64>,
-    live_floor: Option<i64>,
-    lower: Option<i64>,
-    /// Paths that must stay newer than every output: dirty, edited, or changed for a live graph.
-    fixed: HashSet<String>,
-    /// Paths changed between each restored entry's commit and HEAD.
+    /// Untracked names: the directories above them get the fresh time; they keep their own.
+    untracked: Vec<String>,
+    listings: BTreeMap<String, Listing>,
+    /// Paths changed between each restored graph's commit and HEAD.
     diffs: BTreeMap<String, HashSet<String>>,
-    /// `(entry commit, baseline, newest output second)` of each restored mtime-based cache.
-    /// `None` when the cache has no outputs.
-    restored: Vec<(String, i64, Option<i64>)>,
-    /// Timestamps this batch gave to changed paths.
-    bumped: BTreeMap<String, SystemTime>,
-    /// Changed paths in this batch whose mtime could not be bumped (e.g. external/dir/dangling symlinks).
+    /// Clean committed files, their mtime, and optional `FileStatKey` pin (in Git mode), from the one scan of the checkout.
+    clean: Option<Vec<(String, SystemTime, Option<layr_objects::fsutil::FileStatKey>)>>,
+    /// The time of every file of a freshly mounted lower layer.
+    lower: Option<i64>,
+    live_floor: Option<i64>,
+    /// L inputs and the time each was given (`None`: none could be).
+    bumped: BTreeMap<String, Option<SystemTime>>,
+    /// L inputs that are never lowered: dirty, edited, link targets, and changed for a live graph.
+    fixed: HashSet<String>,
+    /// P of each input.
+    replay: BTreeMap<String, SystemTime>,
+    /// `(commit, baseline, newest output second, owed paths)` of each restored graph. `None`: no outputs.
+    restored: Vec<(String, i64, Option<i64>, HashSet<String>)>,
+    /// Obligation paths of the graph most recently prepared, attached in `restored_graph`.
+    last_owed: HashSet<String>,
     unbumpable: HashSet<String>,
-    /// Changed direct symlinks whose in-workspace target was bumped (Cargo still checks dep-info).
+    /// Changed links whose in-workspace target got the fresh time (Cargo still checks dep-info).
     bumped_links: HashSet<String>,
-    /// Authoritative committed regular source paths keyed by `head`, populated lazily on symlink hits.
-    tracked_sources: Option<(String, HashSet<String>)>,
-    /// Committed symlinks per cached commit OID, so symlink->file or symlink->deleted transitions are caught.
-    warm_symlinks: BTreeMap<String, HashSet<String>>,
+    /// Evidence `finish` installs in each restored or cold graph.
+    stamps: Vec<(PathBuf, CacheOriginMeta)>,
 }
 
 impl RestoreBatch {
@@ -1927,260 +2239,482 @@ impl RestoreBatch {
         Self { head: line.layer_heads.get("main").cloned(), dirty: line.dirty_paths.clone(), ..Default::default() }
     }
 
-    /// A rename can replace a source with an older file. Use the same
-    /// freshness rule for a copied build and a restored snapshot.
-    fn changed_inputs(&self, repo: &Repo, from: Option<&str>, to: Option<&str>) -> Result<HashSet<String>> {
-        let mut paths: HashSet<_> = self.dirty.iter().cloned().collect();
-        if let (Some(from), Some(to)) = (from, to) && from != to {
-            if let Some(d) = self.diffs.get(from) {
-                paths.extend(d.iter().cloned());
-            } else {
-                paths.extend(repo.changed_paths_between(from, to)?.context("missing source history")?);
-            }
-        }
-        Ok(paths)
+    /// The L time of this batch, read once from the clock.
+    fn fresh(&mut self) -> SystemTime { *self.fresh.get_or_insert_with(SystemTime::now) }
+
+    fn load(&mut self, history: History, commit: &str) -> Result<()> {
+        if !self.listings.contains_key(commit) { self.listings.insert(commit.to_owned(), history.listing(commit)?); }
+        Ok(())
     }
 
-    fn mark_changed(
-        &mut self,
-        repo: &Repo,
-        root: &Path,
-        head: Option<&str>,
-        warm: Option<&str>,
-        relevant: &HashSet<String>,
-        time: SystemTime,
+    /// Write the mandatory times for one graph of `warm` (`None`: a live copy of unknown origin)
+    /// in the checkout at `root`. `eff` is the graph's oldest comparison point (`None`: a live copy,
+    /// whose checkout is not scanned); `owed` its obligations. Returns the links its adapter must
+    /// check: those that could not be given a time, and those that changed or whose target did.
+    fn prepare(
+        &mut self, history: History, root: &Path, warm: Option<&str>, eff: Option<i64>, owed: Option<&BTreeMap<String, Stamp>>,
     ) -> Result<(Vec<String>, Vec<String>)> {
-        let fresh: HashSet<String> = relevant.iter().filter(|p| !self.changed.contains(*p)).cloned().collect();
-        let tracked = &mut self.tracked_sources;
-        let (_, targets, new_unbumpable, new_bumped_links) = bump_changed(root, &fresh, time, |rel| {
-            let Some(h) = head else { return Ok(false); };
-            if tracked.as_ref().is_none_or(|(cached_head, _)| cached_head != h) {
-                let set = repo.committed_source_blobs(h)?.into_iter().map(|(p, _)| p).collect();
-                *tracked = Some((h.to_owned(), set));
+        let fresh = self.fresh();
+        let head = self.head.clone();
+        let (warm, head) = (warm.or(head.as_deref()), head.as_deref());
+        let diff = match (warm, head) {
+            (Some(w), _) if self.diffs.contains_key(w) => self.diffs[w].clone(),
+            (Some(w), Some(h)) => history.diff(w, h)?,
+            _ => HashSet::new(),
+        };
+        if let Some(w) = warm { self.diffs.insert(w.to_owned(), diff.clone()); }
+        self.last_owed = owed.into_iter().flatten().map(|(p, _)| p.clone()).collect();
+        let mut uncertain: HashSet<String> = self.dirty.iter().cloned().collect();
+        let mut owed_times = Vec::new();
+        for (p, &stamp) in owed.into_iter().flatten() {
+            if stamp == (0, 0) {
+                uncertain.insert(p.clone());
+                continue;
             }
-            Ok(tracked.as_ref().is_some_and(|(_, set)| set.contains(rel)))
-        })?;
-        for p in fresh.iter().chain(&targets) {
-            if !new_unbumpable.contains(p) { self.bumped.insert(p.clone(), time); }
+            let Some(time) = stamp_to_system_time(stamp) else {
+                bail!("invalid obligation timestamp for '{p}'");
+            };
+            if time > fresh { uncertain.insert(p.clone()); } else if !diff.contains(p) { owed_times.push((p, time)); }
         }
-        self.fixed.extend(targets.iter().cloned());
-        self.unbumpable.extend(new_unbumpable);
-        self.bumped_links.extend(new_bumped_links);
-        self.changed.extend(fresh.into_iter().chain(targets));
-        let mut unbump: Vec<String> = relevant.iter().filter(|p| self.unbumpable.contains(*p)).cloned().collect();
-        let mut links: HashSet<String> = relevant.iter().filter(|p| self.bumped_links.contains(*p)).cloned().collect();
-        if let Some(w) = warm && !relevant.is_empty() {
-            if !self.warm_symlinks.contains_key(w) {
-                self.warm_symlinks.insert(w.to_owned(), repo.committed_symlinks(w)?);
+        if let Some(head) = head && self.clean.is_none() && eff.is_some_and(|eff| self.lower.is_none_or(|ts| ts >= eff)) {
+            self.load(history, head)?;
+            self.clean = Some(classify_sources(root, &self.listings[head], matches!(history, History::Git(_)), &mut uncertain));
+        }
+        let root_dir = RootDir::open(root)?;
+        // P: record every obligation regardless of restore order, and raise to it when not already
+        // at `fresh`; `finish` lowers back to `max(P, L_bound)`. A link or missing input becomes uncertain.
+        let mut replayed = Vec::new();
+        for (p, time) in owed_times {
+            if uncertain.contains(p) { continue; }
+            if let Some(prev) = self.bumped.get(p) {
+                if prev.is_none() {
+                    uncertain.insert(p.clone());
+                } else {
+                    let at = self.replay.entry(p.clone()).or_insert(time);
+                    *at = (*at).max(time);
+                    replayed.push(p.as_str());
+                }
+                continue;
             }
-            if let Some(ws) = self.warm_symlinks.get(w) {
-                for p in relevant { if ws.contains(p) && !self.unbumpable.contains(p) { links.insert(p.clone()); } }
+            match set_regular_file_mtime(&root_dir, Path::new(p), time, None, None) {
+                Ok(SetMtime::Updated) => {
+                    let at = self.replay.entry(p.clone()).or_insert(time);
+                    *at = (*at).max(time);
+                    replayed.push(p.as_str());
+                }
+                Ok(_) => { uncertain.insert(p.clone()); }
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => { uncertain.insert(p.clone()); }
+                Err(e) => return Err(e).with_context(|| format!("cannot replay the time of '{p}'")),
             }
+        }
+        // Each directory above a replayed input gets the latest P below it, never one of another subtree.
+        let mut dir_max: BTreeMap<String, SystemTime> = BTreeMap::new();
+        for p in replayed {
+            for d in ancestors(p) {
+                let at = dir_max.entry(d.to_owned()).or_insert(self.replay[p]);
+                *at = (*at).max(self.replay[p]);
+            }
+        }
+        bump_dirs(&root_dir, dir_max)?;
+        // L, with every input fixed so far: each graph's adapter checks the links among them.
+        let mut relevant: HashSet<String> = uncertain.iter().chain(&diff).chain(self.bumped.keys()).cloned().collect();
+        let (warm, head) = (warm.filter(|_| !relevant.is_empty()), head.filter(|_| !relevant.is_empty()));
+        for commit in warm.iter().chain(&head) { self.load(history, commit)?; }
+        let (old, new) = (warm.map(|w| &self.listings[w]), head.map(|h| &self.listings[h]));
+        let dirs = old.zip(new).map(|(old, new)| membership_dirs(old, new, &diff)).unwrap_or_default();
+        let is_source = |rel: &str| new.and_then(|l| l.get(rel)).is_some_and(|e| !e.1);
+        // An uncertain path may be a directory whose entries changed: it and every directory above it.
+        let dirs = dirs.into_iter().chain(uncertain.iter().flat_map(|p| std::iter::once(p.as_str()).chain(ancestors(p)))
+            .chain(self.untracked.iter().flat_map(|p| ancestors(p))).map(str::to_owned));
+        let (targets, unbumpable, links) = bump_changed(&root_dir, root, &relevant, dirs, fresh, is_source)?;
+        for p in relevant.iter().chain(&targets) {
+            self.bumped.insert(p.clone(), (!unbumpable.contains(p)).then_some(fresh));
+        }
+        self.fixed.extend(uncertain.into_iter().chain(targets));
+        self.unbumpable.extend(unbumpable);
+        self.bumped_links.extend(links);
+        let (mut unbump, mut links): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+        for p in relevant.drain() {
+            if self.unbumpable.contains(&p) { unbump.push(p); } else if self.bumped_links.contains(&p) || old.and_then(|l| l.get(&p)).is_some_and(|e| e.1) { links.push(p); }
         }
         unbump.sort();
-        let mut links: Vec<String> = links.into_iter().collect();
         links.sort();
         Ok((unbump, links))
     }
 
-    fn prepare_live(&mut self, repo: &Repo, root: &Path, origin: Option<&str>) -> Result<(Vec<String>, Vec<String>)> {
-        let head = self.head.clone();
-        let mut paths = self.changed_inputs(repo, origin, head.as_deref())?;
-        paths.extend(self.dirty.iter().cloned());
-        paths.extend(self.fixed.iter().cloned());
-        self.fixed.extend(paths.iter().cloned());
-        self.mark_changed(repo, root, head.as_deref(), origin.or(head.as_deref()), &paths, SystemTime::now())
+    /// A restored mtime graph: its commit, baseline and newest output second (`None`: no outputs).
+    /// Returns how many pending inputs it carries, all replayed.
+    fn restored_graph(&mut self, from: &str, baseline: i64, newest: Option<i64>) -> usize {
+        let owed = std::mem::take(&mut self.last_owed);
+        let replayed = owed.len();
+        self.restored.push((from.to_owned(), baseline, newest, owed));
+        replayed
     }
 
-    /// Keep the previous directory available for rollback until all mandatory
-    /// timestamps for this graph have been applied. Never backdate a source here.
-    fn prepare(&mut self, repo: &Repo, root: &Path, warm: &str, head: &str, baseline: i64) -> Result<(Vec<String>, Vec<String>)> {
-        // Fresh FUSE lower files already predate the outputs. No source tree
-        // walk, hashing, or copy-up is needed for unchanged paths.
-        let scan = self.clean.is_none() && self.lower.is_none_or(|ts| ts >= baseline);
-        if !scan && self.commits.contains(warm) {
-            let mut relevant: HashSet<String> = self.dirty.iter().cloned().collect();
-            self.fixed.extend(relevant.iter().cloned());
-            if let Some(d) = self.diffs.get(warm) { relevant.extend(d.iter().cloned()); }
-            relevant.extend(self.fixed.iter().cloned());
-            return self.mark_changed(repo, root, Some(head), Some(warm), &relevant, changed_mtime(baseline));
-        }
-        let mut fixed: HashSet<String> = self.dirty.iter().cloned().collect();
-        let diff = match self.diffs.get(warm) {
-            Some(d) => d.clone(),
-            None if warm == head => HashSet::new(),
-            None => repo.changed_paths_between(warm, head)?.context("missing source history")?.into_iter().collect(),
-        };
-        self.diffs.insert(warm.to_owned(), diff.clone());
-        // Classify every tracked file. A file changed for one cache can be unchanged for another.
-        let clean = if scan { Some(classify_sources(root, &repo.committed_source_blobs(head)?, &mut fixed)) } else { None };
-        self.fixed.extend(fixed.iter().cloned());
-        let mut relevant: HashSet<String> = self.fixed.iter().cloned().collect();
-        relevant.extend(diff);
-        let res = self.mark_changed(repo, root, Some(head), Some(warm), &relevant, changed_mtime(baseline))?;
-        if scan { self.clean = clean; }
-        Ok(res)
-    }
-
-    pub fn include(&mut self, decl: &CacheDecl, report: &MaterializeReport) {
+    /// Record the evidence for a restored, attached, cold or kept cache: the restored tree's or live
+    /// copy's own evidence, checked against its row, or for a cold start the identity selected now.
+    /// A degraded restore has unknown history. `finish` installs it next to the outputs once every
+    /// source time is final, and gives the same record to the report. A kept directory that this
+    /// batch did not relocate keeps its record.
+    pub fn include(&mut self, decl: &CacheDecl, report: &mut MaterializeReport) -> Result<()> {
+        let evidence = adapter_evidence(&decl.adapter);
         if report.preserved {
-            self.preserve(decl, &report.native_dir, report.baseline_mtime);
-        } else if let (Some(from), Some(ts)) = (&report.inherited_from, report.baseline_mtime)
-            && adapter_is_mtime_based(&decl.adapter)
-        {
-            self.commits.insert(from.clone());
-            self.baseline = Some(self.baseline.map_or(ts, |old| old.min(ts)));
-            // The baseline can be the oldest output. A changed input must beat the newest one.
-            // An unreadable graph counts as newer than every source, so it rebuilds.
-            let newest = settle_restored_outputs(&report.native_dir).unwrap_or(Some(i64::MAX));
-            self.restored.push((from.clone(), ts, newest));
+            self.preserve(Some(&decl.adapter), &report.native_dir, report.baseline_mtime);
         }
+        if (report.preserved && (report.relocate_report.is_none() || evidence != Evidence::History))
+            || (evidence == Evidence::Install && report.warm_hit)
+        {
+            // An install only names its revision in a skip: it publishes by its manager's record.
+            report.origin = CacheOriginMeta::load(&report.native_dir)?;
+            return Ok(());
+        }
+        // A read-only mount materializes nothing, so it has no graph to record.
+        let Some(head) = self.head.clone().filter(|_| evidence == Evidence::History && !report.read_only) else { return Ok(()) };
+        let selected = || CacheOriginMeta::selected(&decl.adapter, report.platform.as_ref(), Path::new(&decl.path));
+        let meta = if report.warm_hit || report.preserved {
+            CacheOriginMeta::load(&report.native_dir)?.unwrap_or_default()
+        } else if report.cold_fallback {
+            selected()
+        } else {
+            CacheOriginMeta { version: ORIGIN_VERSION, obligations: Some(BTreeMap::new()), source_commit: Some(head), ..selected() }
+        };
+        self.stamps.push((report.native_dir.clone(), meta));
+        Ok(())
+    }
+
+    /// Restore directory times, verify all outputs are strictly older than `fresh`, and upgrade any
+    /// replayed obligation whose timestamp equaled an output's timestamp to `fresh`.
+    fn settle_outputs(&mut self, dir: &Path, times: Vec<(PathBuf, SystemTime)>, root: &Path) -> Result<Option<i64>> {
+        let fresh = self.fresh();
+        let (newest, ambiguous) = settle_restored_outputs(dir, times, fresh, &self.replay)?;
+        if !ambiguous.is_empty() {
+            let root_dir = RootDir::open(root)?;
+            let mut dirs = BTreeMap::new();
+            for p in &ambiguous {
+                self.replay.remove(p);
+                self.fixed.insert(p.clone());
+                let bumped = set_regular_file_mtime(&root_dir, Path::new(p), fresh, None, None)
+                    .with_context(|| format!("cannot bump ambiguous input '{p}'"))? == SetMtime::Updated;
+                self.bumped.insert(p.clone(), bumped.then_some(fresh));
+                for d in ancestors(p) { dirs.insert(d.to_owned(), fresh); }
+            }
+            bump_dirs(&root_dir, dirs)?;
+        }
+        Ok(newest)
     }
 
     /// A live graph can be older than HEAD even when its sources are clean.
-    /// Keep inputs that may already be newer than its oldest output fresh.
-    pub fn preserve(&mut self, decl: &CacheDecl, dir: &Path, baseline: Option<i64>) {
-        if adapter_is_mtime_based(&decl.adapter)
-            && let Some(ts) = baseline.or_else(|| oldest_mtime(dir))
-        {
-            self.live_floor = Some(self.live_floor.map_or(ts, |old| old.min(ts)));
+    /// Keep inputs that may already be newer than its oldest comparison time fresh. Only a
+    /// genuinely absent directory or one whose declared and sidecar identities are positively
+    /// non-mtime is exempt; unknown, conflicting, pending-obligation, or unreadable siblings
+    /// suppress lowering conservatively. Never trust sidecar `baseline_mtime` as a lower bound.
+    pub fn preserve(&mut self, adapter: Option<&str>, dir: &Path, baseline: Option<i64>) {
+        match fs::metadata(dir) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => { self.live_floor = Some(0); return; }
         }
+        let (exempt, has_pending) = match CacheOriginMeta::load(dir) {
+            Ok(meta) => {
+                let exempt = match (adapter, &meta) {
+                    (Some(a), None) => adapter_known_non_mtime(a),
+                    (Some(a), Some(m)) => adapter_known_non_mtime(a) && adapter_known_non_mtime(&m.adapter),
+                    (None, Some(m)) => adapter_known_non_mtime(&m.adapter),
+                    (None, None) => false,
+                };
+                let has_pending = meta.as_ref().is_some_and(|m| m.obligations.as_ref().is_none_or(|o| !o.is_empty()));
+                (exempt, has_pending)
+            }
+            Err(_) => (false, true),
+        };
+        if exempt { return; }
+        if has_pending { self.live_floor = Some(0); return; }
+        let ts = match baseline.filter(|&t| t > 0) {
+            Some(ts) => ts,
+            None => match comparison_floor_stamp(dir, adapter.map_or(&[], |a| adapter_for_name(a).floor_skip_files())) {
+                Ok(None) => return,
+                Ok(Some(s)) => s.0.min(clamp_baseline_mtime(0)),
+                Err(_) => 0,
+            },
+        };
+        self.live_floor = Some(self.live_floor.map_or(ts, |old| old.min(ts)));
     }
 
-    /// Give each clean source the oldest time that is correct for every restored cache:
-    /// older than the outputs of each cache whose commit has the same file, and newer
-    /// than the outputs of each cache whose commit has a different file. When no time
-    /// meets both, the file keeps its newer time and the affected caches rebuild.
-    pub fn finish(&self, root: &Path) {
-        let Some(clean) = &self.clean else { return };
-        if self.restored.is_empty() { return; }
-        let Ok(root_dir) = RootDir::open(root) else { return };
-        clean.par_iter().for_each(|(rel, time)| {
-            if self.fixed.contains(rel) { return; }
-            let (mut lower, mut upper) = (None::<i64>, self.live_floor);
-            for (commit, baseline, newest) in &self.restored {
+    /// Lower what may be lowered, then install each graph's identity record (stamped with the
+    /// post-lowering filesystem clock reading) and attach it to `reports`.
+    pub fn finish(&mut self, root: &Path, reports: &mut [MaterializeReport]) -> Result<()> {
+        self.lower(root)?;
+        let settled = layr_objects::fsutil::advance_clock_marker(root);
+        for (dir, mut meta) in std::mem::take(&mut self.stamps) {
+            if meta.version == ORIGIN_VERSION && settled.is_some() { meta.settled_at = settled; }
+            meta.save(&dir)?;
+            for report in reports.iter_mut().filter(|r| r.native_dir == dir) { report.origin = Some(meta.clone()); }
+        }
+        Ok(())
+    }
+
+    /// Optional lowering. An input with an obligation goes back to exactly its latest one; any other
+    /// clean input to the oldest time that is correct for every restored graph: older than the
+    /// outputs of each graph whose commit has the same file, and newer than the outputs of each
+    /// graph whose commit has another. When no time meets both, or a live graph may need the input
+    /// newer, it keeps its time.
+    fn lower(&self, root: &Path) -> Result<()> {
+        if self.restored.is_empty() { return Ok(()); }
+        let Ok(root_dir) = RootDir::open(root) else { return Ok(()) };
+        let live = |time: SystemTime| self.live_floor.is_some_and(|ts| time >= UNIX_EPOCH + Duration::from_secs(ts.max(0) as u64));
+        let lower_file = |rel: &str, target: SystemTime, expected: SystemTime, orig: SystemTime, pin: Option<&layr_objects::fsutil::FileStatKey>| -> Result<()> {
+            if live(orig) || target >= expected || Repo::validate_workspace_rel_path(root, rel).is_err() { return Ok(()); }
+            set_regular_file_mtime(&root_dir, Path::new(rel), target, Some(expected), pin).with_context(|| format!("cannot keep the time of '{rel}'"))?;
+            Ok(())
+        };
+        let sparse: Vec<(String, SystemTime, Option<layr_objects::fsutil::FileStatKey>)>;
+        let candidates: &[(String, SystemTime, Option<layr_objects::fsutil::FileStatKey>)] = match &self.clean {
+            Some(clean) => clean,
+            None => {
+                let mut seen: BTreeMap<&str, SystemTime> = BTreeMap::new();
+                for (rel, t) in &self.bumped {
+                    if let Some(t) = t { seen.insert(rel.as_str(), *t); }
+                }
+                for (rel, &t) in &self.replay {
+                    seen.entry(rel.as_str()).or_insert_with(|| {
+                        root.join(rel).symlink_metadata().and_then(|m| m.modified()).unwrap_or(t)
+                    });
+                }
+                sparse = seen.into_iter().map(|(r, t)| (r.to_owned(), t, None)).collect();
+                &sparse
+            }
+        };
+        candidates.par_iter().filter(|(rel, _, _)| !self.fixed.contains(rel)).try_for_each(|(rel, orig_time, pin)| -> Result<()> {
+            let (mut floor, mut upper) = (None::<i64>, self.live_floor);
+            for (commit, baseline, newest, owed) in &self.restored {
                 if self.diffs.get(commit).is_none_or(|d| d.contains(rel)) {
                     let Some(newest) = newest else { continue };
-                    let newest = (*newest).max(*baseline);
-                    lower = Some(lower.map_or(newest, |l| l.max(newest)));
-                } else {
+                    floor = floor.max(Some((*newest).max(*baseline)));
+                } else if !owed.contains(rel) {
                     upper = Some(upper.map_or(*baseline, |u| u.min(*baseline)));
                 }
             }
-            let Some(target) = upper.map(|u| u.saturating_sub(1).max(1)) else { return };
-            if lower.is_some_and(|l| l.saturating_add(2) > target) { return; }
-            if self.live_floor.is_some_and(|ts| *time >= UNIX_EPOCH + Duration::from_secs(ts.max(0) as u64)) { return; }
-            if Repo::validate_workspace_rel_path(root, rel).is_err() { return; }
-            let expected = self.bumped.get(rel).copied().unwrap_or(*time);
-            let _ = set_regular_file_mtime(&root_dir, Path::new(rel), UNIX_EPOCH + Duration::from_secs(target as u64), Some(expected));
-        });
-    }
-}
-
-/// Inspect a native Git checkout without importing its history into Layr, running `verify` on
-/// any unbumpable paths or bumped symlinks BEFORE backdating clean sources and rejecting missing history.
-pub fn sync_workspace_source_mtimes_from_git_checked(
-    root: &Path, warm: &str, head: &str, baseline: i64,
-    verify: impl FnOnce(&[String], &[String]) -> Result<()>,
-) -> Result<SourceMtimeSyncReport> {
-    if baseline <= 0 || !root.is_dir() { return Ok(SourceMtimeSyncReport::default()); }
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git").current_dir(root).args(args).output().ok()?;
-        out.status.success().then_some(out.stdout)
-    };
-    let paths = || -> Option<(SourcePaths, HashSet<String>)> {
-        let mut changed = HashSet::new();
-        if warm != head {
-            let diff = git(&["diff", "--name-only", "--no-renames", "-z", warm, head])?;
-            changed.extend(std::str::from_utf8(&diff).ok()?.split_terminator('\0').map(str::to_owned));
-        }
-        // Untracked files are never backdated. In particular, the newly installed
-        // cache itself can be an untracked directory or a managed symlink.
-        let status = git(&["status", "--porcelain", "--no-renames", "--untracked-files=no", "-z"])?;
-        for entry in std::str::from_utf8(&status).ok()?.split_terminator('\0') {
-            changed.insert(entry.get(3..)?.to_owned());
-        }
-        let tree = git(&["ls-tree", "-r", "-z", head])?;
-        let mut blobs = Vec::new();
-        let mut warm_links = HashSet::new();
-        for entry in std::str::from_utf8(&tree).ok()?.split_terminator('\0') {
-            let (header, path) = entry.split_once('\t')?;
-            let mut fields = header.split_whitespace();
-            let mode = fields.next()?;
-            if mode == "120000" {
-                if warm == head { warm_links.insert(path.to_owned()); }
-                continue;
-            }
-            if fields.next()? != "blob" { continue; }
-            blobs.push((path.to_owned(), GitOid::from_hex(fields.next()?).ok()?));
-        }
-        if warm != head {
-            let wtree = git(&["ls-tree", "-r", "-z", warm])?;
-            for entry in std::str::from_utf8(&wtree).ok()?.split_terminator('\0') {
-                let (header, path) = entry.split_once('\t')?;
-                if header.starts_with("120000 ") { warm_links.insert(path.to_owned()); }
-            }
-        }
-        Some(((blobs, changed), warm_links))
-    };
-    let (paths, warm_links) = match paths() {
-        Some((p, wl)) => (Some(p), wl),
-        None => (None, HashSet::new()),
-    };
-    apply_source_mtimes_checked(root, baseline, paths, &[], &warm_links, verify)
-}
-
-#[cfg(test)]
-fn apply_source_mtimes(root: &Path, baseline: i64, paths: Option<SourcePaths>, dirty: &[String]) -> Result<SourceMtimeSyncReport> {
-    apply_source_mtimes_checked(root, baseline, paths, dirty, &HashSet::new(), |_, _| Ok(()))
-}
-
-fn apply_source_mtimes_checked(
-    root: &Path, baseline: i64, paths: Option<SourcePaths>, dirty: &[String], warm_links: &HashSet<String>,
-    verify: impl FnOnce(&[String], &[String]) -> Result<()>,
-) -> Result<SourceMtimeSyncReport> {
-    let new = changed_mtime(baseline);
-    let Some((blobs, mut changed)) = paths else {
-        bail!(crate::adapters::MtimeUnavailable("cannot verify changed inputs: git history unavailable".into()));
-    };
-    changed.extend(dirty.iter().cloned());
-    let clean = classify_sources(root, &blobs, &mut changed);
-    let mut tracked: Option<HashSet<&str>> = None;
-    let (changed_bumped, targets, unbumpable_set, mut bumped_links_set) = bump_changed(root, &changed, new, |rel| {
-        Ok(tracked
-            .get_or_insert_with(|| blobs.iter().map(|(p, _)| p.as_str()).collect())
-            .contains(rel))
-    })?;
-    for p in &changed {
-        if warm_links.contains(p) && !unbumpable_set.contains(p) { bumped_links_set.insert(p.clone()); }
-    }
-    changed.extend(targets);
-    let mut unbumpable: Vec<String> = unbumpable_set.into_iter().collect();
-    let mut bumped_links: Vec<String> = bumped_links_set.into_iter().collect();
-    unbumpable.sort();
-    bumped_links.sort();
-    if !unbumpable.is_empty() || !bumped_links.is_empty() { verify(&unbumpable, &bumped_links)?; }
-    let unchanged_clamped = clamp_clean(root, &clean, &changed, baseline, None);
-    Ok(SourceMtimeSyncReport { unchanged_clamped, changed_bumped, unbumpable })
-}
-
-fn classify_sources(root: &Path, files: &[(String, GitOid)], changed: &mut HashSet<String>) -> Vec<(String, SystemTime)> {
-    let (clean, modified): (Vec<_>, Vec<_>) = files.par_iter()
-        .filter(|(rel, _)| !changed.contains(rel))
-        .partition_map(|(rel, oid)| {
-            let path = root.join(rel);
-            if Repo::validate_workspace_rel_path(root, rel).is_ok()
-                && let Ok(meta) = path.symlink_metadata()
-                && meta.is_file()
-                && let Ok(time) = meta.modified()
-                && fs::read(&path).is_ok_and(|bytes| git_hash(GitObjKind::Blob, &bytes) == *oid)
-            {
-                rayon::iter::Either::Left((rel.clone(), time))
+            let p_time = self.replay.get(rel).copied();
+            let expected = self.bumped.get(rel).copied().flatten()
+                .unwrap_or_else(|| p_time.map_or(*orig_time, |p| (*orig_time).max(p)));
+            let target = if let Some(p_time) = p_time {
+                let min_l = floor.map(|l| UNIX_EPOCH + Duration::from_secs(l.saturating_add(2).max(0) as u64));
+                min_l.map_or(p_time, |l| p_time.max(l))
             } else {
-                rayon::iter::Either::Right(rel.clone())
+                let Some(secs) = upper.map(|u| u.saturating_sub(1)).filter(|&t| t >= 1 && floor.is_none_or(|l| l.saturating_add(2) <= t)) else { return Ok(()) };
+                UNIX_EPOCH + Duration::from_secs(secs as u64)
+            };
+            let pre_time = if self.clean.is_none() && self.bumped.contains_key(rel) {
+                self.lower.map_or(*orig_time, |ts| UNIX_EPOCH + Duration::from_secs(ts.max(0) as u64))
+            } else {
+                *orig_time
+            };
+            lower_file(rel, target, expected, pre_time, pin.as_ref())
+        })
+    }
+}
+
+fn lock_git_cache(root: &Path) -> Result<fs::File> {
+    let git_path = git_out(root, &["rev-parse", "--git-path", "layr-git-caches.lock"])
+        .and_then(|o| String::from_utf8(o).ok())
+        .ok_or_else(|| anyhow!(no_history()))?;
+    let lock_path = root.join(git_path.trim());
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)
+        .with_context(|| format!("open {}", lock_path.display()))?;
+    lock.lock().with_context(|| format!("lock {}", lock_path.display()))?;
+    Ok(lock)
+}
+
+/// Discover sibling caches in a Git checkout statelessly from `layr.toml` and untracked
+/// directories carrying `.layr-cache-meta.json` (recursing boundedly until a sidecar is found).
+/// Returns `(siblings, unreadable)` where `unreadable` is true if any untracked subtree could not
+/// be inspected or exceeded the scan depth (caller fails closed and suppresses lowering).
+fn discover_git_siblings(root: &Path, cache_norm: &str, displaced: Option<&str>) -> Result<(BTreeMap<String, Option<String>>, bool)> {
+    const MAX_DEPTH: usize = 6;
+    fn scan(
+        root: &Path, rel: &str, depth: usize, cache_norm: &str, displaced: Option<&str>,
+        siblings: &mut BTreeMap<String, Option<String>>, unreadable: &mut bool,
+    ) {
+        if rel == cache_norm || displaced.is_some_and(|d| d == rel) { return; }
+        let abs = root.join(rel);
+        match fs::symlink_metadata(abs.join(CACHE_META_FILE)) {
+            Ok(m) if m.is_file() => { siblings.entry(rel.to_owned()).or_insert(None); return; }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => { *unreadable = true; return; }
+        }
+        let Ok(rd) = fs::read_dir(&abs) else { *unreadable = true; return; };
+        for sub in rd {
+            let Ok(sub) = sub else { *unreadable = true; continue; };
+            let Ok(ft) = sub.file_type() else { *unreadable = true; continue; };
+            if !ft.is_dir() { continue; }
+            let Some(name) = sub.file_name().to_str().map(str::to_owned) else { *unreadable = true; continue; };
+            if name == ".git" { continue; }
+            if depth >= MAX_DEPTH { *unreadable = true; continue; }
+            scan(root, &format!("{rel}/{name}"), depth + 1, cache_norm, displaced, siblings, unreadable);
+        }
+    }
+    let mut siblings: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let cfg = layr_core::RepoConfig::load(root)?;
+    for decl in cfg.caches.into_values() {
+        if decl.path.contains('\\') { bail!("invalid cache path '{}'", decl.path); }
+        Repo::validate_workspace_rel_path(root, &decl.path)?;
+        let p = layr_core::normalize_repo_path(decl.path.trim_end_matches('/'))?;
+        if p.is_empty() || p == "." { bail!("invalid cache path '{}'", decl.path); }
+        siblings.insert(p, Some(decl.adapter));
+    }
+    let displaced = displaced.map(|d| d.trim_end_matches('/'));
+    let mut unreadable = false;
+    match git_out(root, &["ls-files", "--others", "--directory", "-z"]).and_then(|raw| String::from_utf8(raw).ok()) {
+        None => unreadable = true,
+        Some(text) => {
+            let sidecar_suffix = format!("/{CACHE_META_FILE}");
+            for entry in text.split_terminator('\0') {
+                if let Some(dir) = entry.strip_suffix('/') {
+                    let Ok(norm) = layr_core::normalize_repo_path(dir) else { unreadable = true; continue; };
+                    scan(root, &norm, 1, cache_norm, displaced, &mut siblings, &mut unreadable);
+                } else if let Some(parent) = entry.strip_suffix(&sidecar_suffix) {
+                    // Partly tracked directories emit individual untracked files, including sidecars.
+                    let Ok(norm) = layr_core::normalize_repo_path(parent) else { unreadable = true; continue; };
+                    if norm != cache_norm && displaced.is_none_or(|d| d != norm) {
+                        match fs::symlink_metadata(root.join(entry)) {
+                            Ok(m) if m.is_file() => { siblings.entry(norm).or_insert(None); }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            _ => { unreadable = true; }
+                        }
+                    }
+                }
             }
-        });
-    changed.extend(modified);
+        }
+    }
+    siblings.remove(cache_norm);
+    if let Some(d) = displaced { siblings.remove(d); }
+    Ok((siblings, unreadable))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_git_workspace_mtimes(
+    root: &Path, cache: &str, displaced: Option<&str>, warm: &str, head: &str, baseline: i64,
+    owed: Option<&BTreeMap<String, Stamp>>, verify: impl FnOnce(&[String], &[String]) -> Result<()>,
+) -> Result<RestoreBatch> {
+    let git = |args: &[&str]| git_out(root, args).and_then(|o| String::from_utf8(o).ok()).ok_or_else(|| anyhow!(no_history()));
+    let cache_norm = layr_core::normalize_repo_path(cache.trim_end_matches('/'))?;
+    let (siblings, unreadable) = discover_git_siblings(root, &cache_norm, displaced)?;
+    let status = git(&["status", "--porcelain", "--no-renames", "--untracked-files=no", "-z"])?;
+    let dirty = status.split_terminator('\0').map(|e| e.get(3..).map(str::to_owned)).collect::<Option<_>>().ok_or_else(|| anyhow!(no_history()))?;
+    let excludes: Vec<String> = [Some(cache_norm.as_str()), displaced.map(|d| d.trim_end_matches('/'))].into_iter().flatten()
+        .chain(siblings.keys().map(String::as_str))
+        .map(|p| format!(":(exclude,literal){p}")).collect();
+    let args: Vec<&str> = ["ls-files", "--others", "--exclude-standard", "-z", "--"].into_iter().chain(excludes.iter().map(String::as_str)).collect();
+    let untracked = git(&args)?.split_terminator('\0').map(str::to_owned).collect();
+    let mut batch = RestoreBatch { head: Some(head.to_owned()), dirty, untracked, ..Default::default() };
+    if unreadable { batch.live_floor = Some(0); }
+    for (sib, cfg_adapter) in &siblings {
+        let sib_path = root.join(sib);
+        if Repo::validate_workspace_rel_path(root, sib).is_err() || sib_path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+            batch.live_floor = Some(0);
+        } else {
+            batch.preserve(cfg_adapter.as_deref(), &sib_path, None);
+        }
+    }
+    let (unbumpable, links) = batch.prepare(History::Git(root), root, Some(warm), Some(baseline), owed)?;
+    if !unbumpable.is_empty() || !links.is_empty() { verify(&unbumpable, &links)?; }
+    batch.fixed.extend(batch.diffs.get(warm).into_iter().flatten().cloned());
+    batch.restored_graph(warm, baseline, None);
+    Ok(batch)
+}
+
+/// Plan the native Git checkout at `root` for one graph of `warm`, without importing its history
+/// into Layr. Sibling caches (from `layr.toml` and untracked sidecars) bound lowering so no source
+/// goes back below a sibling's outputs.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_workspace_source_mtimes_from_git(
+    root: &Path, cache: &str, displaced: Option<&str>, warm: &str, head: &str, baseline: i64, owed: Option<&BTreeMap<String, Stamp>>,
+    verify: impl FnOnce(&[String], &[String]) -> Result<()>,
+) -> Result<()> {
+    if !root.is_dir() { return Ok(()); }
+    let _lock = lock_git_cache(root)?;
+    let batch = plan_git_workspace_mtimes(root, cache, displaced, warm, head, baseline, owed, verify)?;
+    batch.lower(root)
+}
+
+fn ancestors(rel: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(rel), |p| (!p.is_empty()).then(|| p.rfind('/').map_or("", |i| &p[..i]))).skip(1)
+}
+
+/// The directories whose entries changed between `old` and `new` for the changed `paths`: the
+/// parent of each path added, removed or retyped, and above it each directory added or removed.
+/// A path whose content alone changed leaves its directory as it was.
+fn membership_dirs(old: &Listing, new: &Listing, paths: &HashSet<String>) -> BTreeSet<String> {
+    let has_dir = |l: &Listing, d: &str| l.range(format!("{d}/")..).next().is_some_and(|(k, _)| k.strip_prefix(d).is_some_and(|r| r.starts_with('/')));
+    let mut dirs = BTreeSet::new();
+    for p in paths {
+        if old.get(p).zip(new.get(p)).is_some_and(|(a, b)| a.1 == b.1) { continue; }
+        for d in ancestors(p) {
+            if !dirs.insert(d.to_owned()) || d.is_empty() || (has_dir(old, d) && has_dir(new, d)) { break; }
+        }
+    }
+    dirs
+}
+
+/// Stat committed entries not already marked changed/dirty. In mutable Git checkouts
+/// (`verify_blobs`), verify both regular-file content (pinning `FileStatKey` to defeat TOCTOU
+/// replacements before lowering) and tracked symlink targets against `oid` so `--assume-unchanged`
+/// edits or retargeted symlinks never lower stale inputs.
+fn classify_sources(
+    root: &Path,
+    listing: &Listing,
+    verify_blobs: bool,
+    changed: &mut HashSet<String>,
+) -> Vec<(String, SystemTime, Option<layr_objects::fsutil::FileStatKey>)> {
+    let entries: Vec<(&String, &(GitOid, bool))> = listing.iter().filter(|(rel, _)| !changed.contains(*rel)).collect();
+    let results: Vec<Result<Option<(String, SystemTime, Option<layr_objects::fsutil::FileStatKey>)>, String>> = entries.par_iter()
+        .map(|&(rel, &(oid, is_link))| {
+            if !verify_blobs && is_link { return Ok(None); }
+            let path = root.join(rel);
+            layr_objects::cost::inc(layr_objects::cost::Cost::FilesStat);
+            if Repo::validate_workspace_rel_path(root, rel).is_err() { return Err(rel.clone()); }
+            let Ok(meta) = path.symlink_metadata() else { return Err(rel.clone()); };
+            if is_link {
+                return if meta.is_symlink() && !crate::inputs::differs_from_head(&path, oid, true) {
+                    Ok(None)
+                } else {
+                    Err(rel.clone())
+                };
+            }
+            if !meta.is_file() { return Err(rel.clone()); }
+            if !verify_blobs {
+                return meta.modified().map(|t| Some((rel.clone(), t, None))).map_err(|_| rel.clone());
+            }
+            // Pin stat key from the same O_NOFOLLOW fd whose bytes match `oid` to close TOCTOU.
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let Ok(mut f) = opts.open(&path) else { return Err(rel.clone()); };
+            let Ok(fmeta) = f.metadata() else { return Err(rel.clone()); };
+            if !fmeta.is_file() { return Err(rel.clone()); }
+            let mut bytes = Vec::new();
+            if std::io::Read::read_to_end(&mut f, &mut bytes).is_err() || git_hash(GitObjKind::Blob, &bytes) != oid {
+                return Err(rel.clone());
+            }
+            let Ok(after) = f.metadata() else { return Err(rel.clone()); };
+            let pin = layr_objects::fsutil::FileStatKey::of(&after);
+            if pin != layr_objects::fsutil::FileStatKey::of(&fmeta) { return Err(rel.clone()); }
+            after.modified().map(|t| Some((rel.clone(), t, Some(pin)))).map_err(|_| rel.clone())
+        })
+        .collect();
+    let mut clean = Vec::new();
+    for res in results {
+        match res {
+            Ok(Some(item)) => clean.push(item),
+            Ok(None) => {}
+            Err(rel) => { changed.insert(rel); }
+        }
+    }
     clean
 }
 
@@ -2225,81 +2759,65 @@ fn resolve_in_workspace_target(root: &RootDir, rel: &str) -> Result<Option<Strin
     }
 }
 
-/// Bump mtime on every changed regular input and every tracked in-workspace symlink target.
-/// Symlinks that cannot be safely bumped (external, dangling, directory, cyclic, untracked,
-/// or behind a symlinked parent) are returned in `unbumpable` for adapter dep-graph checks.
+/// Give `time` to every changed regular input older than it, to every tracked in-workspace target
+/// of a changed link, and to every existing directory of `dirs`, reading each write back.
+/// Returns the targets, the links that could not be given a time (external, dangling, directory,
+/// cyclic, untracked, or behind a linked parent), and the links whose target got it.
 fn bump_changed(
-    root: &Path,
-    changed: &HashSet<String>,
-    time: SystemTime,
-    mut is_source: impl FnMut(&str) -> Result<bool>,
-) -> Result<(usize, Vec<String>, HashSet<String>, HashSet<String>)> {
-    let root_dir = RootDir::open(root)?;
+    root_dir: &RootDir, root: &Path, changed: &HashSet<String>, dirs: impl Iterator<Item = String>, time: SystemTime,
+    is_source: impl Fn(&str) -> bool,
+) -> Result<(Vec<String>, HashSet<String>, HashSet<String>)> {
     let links = std::sync::Mutex::new(Vec::new());
     let unbumpable = std::sync::Mutex::new(HashSet::new());
-    let mut bumped: usize = changed.par_iter().map(|rel| -> Result<usize> {
-        let norm = layr_core::normalize_repo_path(rel)?;
-        if norm != *rel { bail!("non-canonical workspace path '{rel}'"); }
+    // The root's own entries changed: only `dirs` gives it a time.
+    changed.par_iter().filter(|rel| !rel.is_empty()).try_for_each(|rel| -> Result<()> {
+        if layr_core::normalize_repo_path(rel)? != *rel { bail!("non-canonical workspace path '{rel}'"); }
         if Repo::ensure_no_symlink_ancestors(root, rel).is_err() {
             unbumpable.lock().unwrap().insert(rel.clone());
-            return Ok(0);
+            return Ok(());
         }
-        match set_regular_file_mtime(&root_dir, Path::new(rel), time, None) {
-            Ok(SetMtime::Updated) => Ok(1),
-            Ok(SetMtime::Skipped) => Ok(0),
-            Ok(SetMtime::Symlink) => { links.lock().unwrap().push(rel.as_str()); Ok(0) }
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-                unbumpable.lock().unwrap().insert(rel.clone());
-                Ok(0)
-            }
+        match set_regular_file_mtime(root_dir, Path::new(rel), time, None, None) {
+            Ok(SetMtime::Updated | SetMtime::Skipped) => Ok(()),
+            Ok(SetMtime::Symlink) => { links.lock().unwrap().push(rel.as_str()); Ok(()) }
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => { unbumpable.lock().unwrap().insert(rel.clone()); Ok(()) }
             Err(e) => Err(e).with_context(|| format!("cannot mark changed input '{rel}' newer than cached outputs")),
         }
-    }).sum::<Result<usize>>()?;
-
-    let (mut targets, mut seen, mut bumped_links) = (Vec::new(), HashSet::new(), HashSet::new());
+    })?;
+    bump_dirs(root_dir, dirs.map(|d| (d, time)).collect())?;
+    let (mut targets, mut bumped_links) = (Vec::new(), HashSet::new());
     let mut unbumpable = unbumpable.into_inner().unwrap();
     for rel in links.into_inner().unwrap() {
-        let Some(target) = resolve_in_workspace_target(&root_dir, rel)? else {
-            unbumpable.insert(rel.to_owned());
-            continue;
-        };
-        if !is_source(&target)? || Repo::validate_workspace_rel_path(root, &target).is_err() {
-            unbumpable.insert(rel.to_owned());
-            continue;
-        }
-        bumped_links.insert(rel.to_owned());
-        if !seen.insert(target.clone()) { continue; }
-        match set_regular_file_mtime(&root_dir, Path::new(&target), time, None) {
-            Ok(SetMtime::Updated) => {
-                if !changed.contains(&target) { bumped += 1; }
-                targets.push(target);
+        let target = resolve_in_workspace_target(root_dir, rel)?
+            .filter(|t| is_source(t) && Repo::validate_workspace_rel_path(root, t).is_ok());
+        let res = target.as_ref().map(|t| set_regular_file_mtime(root_dir, Path::new(t), time, None, None));
+        match (target, res) {
+            (Some(t), Some(Ok(SetMtime::Updated))) => { bumped_links.insert(rel.to_owned()); targets.push(t); }
+            (Some(t), Some(Err(e))) if e.kind() != std::io::ErrorKind::InvalidInput => {
+                return Err(e).with_context(|| format!("cannot mark '{t}' newer than cached outputs"));
             }
-            Ok(SetMtime::Skipped | SetMtime::Symlink) => { unbumpable.insert(rel.to_owned()); }
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => { unbumpable.insert(rel.to_owned()); }
-            Err(e) => return Err(e).with_context(|| format!("cannot mark '{target}' newer than cached outputs")),
+            _ => { unbumpable.insert(rel.to_owned()); }
         }
     }
-    Ok((bumped, targets, unbumpable, bumped_links))
+    Ok((targets, unbumpable, bumped_links))
 }
 
-fn clamp_clean(root: &Path, clean: &[(String, SystemTime)], changed: &HashSet<String>, baseline: i64, live_floor: Option<i64>) -> usize {
-    let Ok(root_dir) = RootDir::open(root) else { return 0 };
-    let oldest = live_floor.map_or(baseline, |ts| baseline.min(ts)).max(1);
-    let old = UNIX_EPOCH + Duration::from_secs((oldest - 1) as u64);
-    // Failing to lower a clean timestamp can only cause extra work. Never
-    // lower inputs edited since verification or still needed by a live graph.
-    clean.par_iter().filter(|(rel, time)| {
-        !changed.contains(rel)
-            && live_floor.is_none_or(|ts| *time < UNIX_EPOCH + Duration::from_secs(ts.max(0) as u64))
-            && Repo::validate_workspace_rel_path(root, rel).is_ok()
-            && matches!(set_regular_file_mtime(&root_dir, Path::new(rel), old, Some(*time)), Ok(SetMtime::Updated))
-    }).count()
-}
-
-// Saved outputs have second resolution. A source edited during the same
-// second must still compare strictly newer than the restored output.
-fn changed_mtime(baseline: i64) -> SystemTime {
-    SystemTime::now().max(UNIX_EPOCH + Duration::from_secs(baseline.saturating_add(2).max(0) as u64))
+/// A changed entry changes the directory that lists it, and tools that watch a directory compare
+/// its time (Ninja directory inputs, Cargo `rerun-if-changed=<dir>`). Each existing directory of
+/// `dirs` gets its time once, never an older one.
+fn bump_dirs(root_dir: &RootDir, dirs: BTreeMap<String, SystemTime>) -> Result<()> {
+    dirs.into_par_iter().try_for_each(|(d, time)| {
+        let dir = if d.is_empty() { root_dir.file()? } else {
+            match open_regular_nofollow(root_dir, Path::new(&d)) {
+                Ok(OpenRegular::File(f)) if f.metadata()?.is_dir() => f,
+                Ok(_) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => return Ok(()),
+                Err(e) => return Err(e.into()),
+            }
+        };
+        if dir.metadata()?.modified()? < time { dir.set_modified(time)?; }
+        if dir.metadata()?.modified()? < time { bail!("cannot mark directory '{d}' newer than cached outputs"); }
+        Ok(())
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2331,6 +2849,8 @@ impl RootDir {
         }
         Ok(Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }))
     }
+
+    fn file(&self) -> std::io::Result<fs::File> { Ok(self.0.try_clone()?.into()) }
 }
 
 #[cfg(not(unix))]
@@ -2341,6 +2861,8 @@ impl RootDir {
     fn open(root: &Path) -> std::io::Result<Self> {
         Ok(Self(root.to_path_buf()))
     }
+
+    fn file(&self) -> std::io::Result<fs::File> { fs::File::open(&self.0) }
 }
 
 #[cfg(unix)]
@@ -2355,66 +2877,38 @@ enum OpenRegular {
 #[cfg(unix)]
 fn open_parent_dir(root: &RootDir, rel: &Path) -> std::io::Result<Option<(Option<std::os::fd::OwnedFd>, std::ffi::CString)>> {
     use std::ffi::CString;
+    use std::io::{Error, ErrorKind};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::path::Component;
 
+    let inv = |msg: &str| Error::new(ErrorKind::InvalidInput, msg);
     let mut parts = Vec::new();
     for c in rel.components() {
         match c {
-            Component::Normal(s) => {
-                if s == ".git" {
-                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "path enters .git"));
-                }
-                parts.push(
-                    CString::new(s.as_bytes())
-                        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL byte"))?,
-                );
-            }
+            Component::Normal(s) if s == ".git" => return Err(inv("path enters .git")),
+            Component::Normal(s) => parts.push(CString::new(s.as_bytes()).map_err(|_| inv("path contains NUL byte"))?),
             Component::CurDir => {}
-            _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid workspace relative path")),
+            _ => return Err(inv("invalid workspace relative path")),
         }
     }
-    let Some(leaf) = parts.pop() else {
-        return Ok(None);
-    };
+    let Some(leaf) = parts.pop() else { return Ok(None) };
     let mut owned_dir: Option<OwnedFd> = None;
-
     for parent in parts {
         let dir_fd = owned_dir.as_ref().map_or(root.0.as_raw_fd(), AsRawFd::as_raw_fd);
         // SAFETY: `dir_fd` is a valid directory fd and `parent` is a NUL-terminated single component.
-        let fd = unsafe {
-            libc::openat(
-                dir_fd,
-                parent.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
+        let fd = unsafe { libc::openat(dir_fd, parent.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
         if fd < 0 {
-            let err = std::io::Error::last_os_error();
+            let err = Error::last_os_error();
             return match err.raw_os_error() {
                 Some(libc::ENOENT) => Ok(None),
+                Some(libc::ELOOP) => Err(inv("ancestor component is a symbolic link")),
                 Some(libc::ENOTDIR) => {
-                    // POSIX permits `ENOTDIR` or `ELOOP` for `O_DIRECTORY | O_NOFOLLOW` on a symlink.
                     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
                     // SAFETY: `dir_fd` is valid, `parent` is NUL-terminated, `st` is writable.
-                    let is_link = unsafe {
-                        libc::fstatat(dir_fd, parent.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) == 0
-                            && (st.assume_init().st_mode & libc::S_IFMT) == libc::S_IFLNK
-                    };
-                    if is_link {
-                        Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "ancestor component is a symbolic link",
-                        ))
-                    } else {
-                        Ok(None)
-                    }
+                    let is_link = unsafe { libc::fstatat(dir_fd, parent.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) == 0 && (st.assume_init().st_mode & libc::S_IFMT) == libc::S_IFLNK };
+                    if is_link { Err(inv("ancestor component is a symbolic link")) } else { Ok(None) }
                 }
-                Some(libc::ELOOP) => Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "ancestor component is a symbolic link",
-                )),
                 _ => Err(err),
             };
         }
@@ -2427,49 +2921,32 @@ fn open_parent_dir(root: &RootDir, rel: &Path) -> std::io::Result<Option<(Option
 fn read_link_nofollow(root: &RootDir, rel: &Path) -> std::io::Result<PathBuf> {
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStringExt;
-    let Some((owned_dir, leaf)) = open_parent_dir(root, rel)? else {
-        return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
-    };
+    let Some((owned_dir, leaf)) = open_parent_dir(root, rel)? else { return Err(std::io::ErrorKind::NotFound.into()) };
     let dir_fd = owned_dir.as_ref().map_or(root.0.as_raw_fd(), AsRawFd::as_raw_fd);
     let mut buf = vec![0u8; 4096];
     loop {
         // SAFETY: `dir_fd` is a valid directory fd, `leaf` is NUL-terminated, `buf` is writable.
         let n = unsafe { libc::readlinkat(dir_fd, leaf.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
-        if n < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        if n < 0 { return Err(std::io::Error::last_os_error()); }
         let n = n as usize;
-        if n < buf.len() {
-            buf.truncate(n);
-            return Ok(PathBuf::from(std::ffi::OsString::from_vec(buf)));
-        }
+        if n < buf.len() { buf.truncate(n); return Ok(PathBuf::from(std::ffi::OsString::from_vec(buf))); }
         buf.resize(buf.len().saturating_mul(2), 0);
     }
 }
 
 #[cfg(not(unix))]
-fn read_link_nofollow(root: &RootDir, rel: &Path) -> std::io::Result<PathBuf> {
-    fs::read_link(root.0.join(rel))
-}
+fn read_link_nofollow(root: &RootDir, rel: &Path) -> std::io::Result<PathBuf> { fs::read_link(root.0.join(rel)) }
 
 /// Pin `rel` under `root` via step-by-step `openat(..., O_NOFOLLOW)` so swapping an ancestor or
 /// leaf component cannot escape the workspace or race with the expected-mtime check.
 #[cfg(unix)]
 fn open_regular_nofollow(root: &RootDir, rel: &Path) -> std::io::Result<OpenRegular> {
     use std::os::fd::{AsRawFd, FromRawFd};
-    let Some((owned_dir, leaf)) = open_parent_dir(root, rel)? else {
-        return Ok(OpenRegular::Skipped);
-    };
+    let Some((owned_dir, leaf)) = open_parent_dir(root, rel)? else { return Ok(OpenRegular::Skipped) };
     let dir_fd = owned_dir.as_ref().map_or(root.0.as_raw_fd(), AsRawFd::as_raw_fd);
     // `O_NONBLOCK` prevents blocking if a FIFO sits at the leaf before `fstat` rejects it.
-    // SAFETY: `dir_fd` is a valid directory fd and `leaf` is a NUL-terminated single component.
-    let fd = unsafe {
-        libc::openat(
-            dir_fd,
-            leaf.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
+    // SAFETY: `dir_fd` is a valid directory fd and `leaf` is NUL-terminated.
+    let fd = unsafe { libc::openat(dir_fd, leaf.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
     if fd < 0 {
         let err = std::io::Error::last_os_error();
         return match err.raw_os_error() {
@@ -2497,28 +2974,16 @@ fn open_regular_nofollow(root: &RootDir, rel: &Path) -> std::io::Result<OpenRegu
     }
 }
 
-#[cfg(unix)]
-fn set_fd_mtime(file: &fs::File, target: SystemTime) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    let d = target.duration_since(UNIX_EPOCH).map_err(std::io::Error::other)?;
-    let tv_sec: libc::time_t = d.as_secs().try_into().map_err(std::io::Error::other)?;
-    let times = [
-        libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
-        libc::timespec { tv_sec, tv_nsec: d.subsec_nanos() as libc::c_long },
-    ];
-    // SAFETY: `file` is an open descriptor and `times` points to two initialized `timespec` values.
-    if unsafe { libc::futimens(file.as_raw_fd(), times.as_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Update a regular file's mtime without following symlinks.
-/// On Unix, descriptor-relative traversal (`openat(..., O_NOFOLLOW)` + `fstat` + `futimens`)
-/// pins the target inode so ancestor/leaf symlink swaps cannot escape the workspace and
-/// read-only (`0444`) files work. Callers (`bump_changed`) resolve symlinks explicitly.
-#[cfg(unix)]
-fn set_regular_file_mtime(root: &RootDir, rel: &Path, target: SystemTime, expected: Option<SystemTime>) -> std::io::Result<SetMtime> {
+/// Update a regular file's mtime without following symlinks. Without `expected`, raise it to at
+/// least `target` and read it back (mandatory). With it, only lower it from exactly that time
+/// (optional): a time the filesystem does not keep exactly goes back to `expected`, and an error
+/// means it could not. On Unix, descriptor-relative traversal (`openat(..., O_NOFOLLOW)` + `fstat`
+/// + `futimens` via `File::set_modified`) pins the target inode so ancestor/leaf symlink swaps
+/// cannot escape the workspace and read-only (`0444`) files work. Callers (`bump_changed`) resolve
+/// symlinks explicitly.
+fn set_regular_file_mtime(
+    root: &RootDir, rel: &Path, target: SystemTime, expected: Option<SystemTime>, pin: Option<&layr_objects::fsutil::FileStatKey>,
+) -> std::io::Result<SetMtime> {
     let file = match open_regular_nofollow(root, rel)? {
         OpenRegular::File(f) => f,
         OpenRegular::Skipped => return Ok(SetMtime::Skipped),
@@ -2526,34 +2991,47 @@ fn set_regular_file_mtime(root: &RootDir, rel: &Path, target: SystemTime, expect
     };
     let meta = file.metadata()?;
     if !meta.is_file() { return Ok(SetMtime::Skipped); }
+    if let Some(pin) = pin && layr_objects::fsutil::FileStatKey::of(&meta) != *pin { return Ok(SetMtime::Skipped); }
     let current = meta.modified()?;
-    if expected.is_some_and(|time| current != time) { return Ok(SetMtime::Skipped); }
-    if current == target { return Ok(SetMtime::Updated); }
-    set_fd_mtime(&file, target)?;
-    if expected.is_none() && file.metadata()?.modified()? < target {
-        return Err(std::io::Error::other("filesystem did not retain the required modification time"));
+    let Some(expected) = expected else {
+        if current >= target { return Ok(SetMtime::Updated); }
+        file.set_modified(target)?;
+        if file.metadata()?.modified()? < target {
+            return Err(std::io::Error::other("filesystem did not retain the required modification time"));
+        }
+        return Ok(SetMtime::Updated);
+    };
+    if current != expected || target >= expected || file.set_modified(target).is_err() { return Ok(SetMtime::Skipped); }
+    if file.metadata()?.modified()? == target { return Ok(SetMtime::Updated); }
+    file.set_modified(expected)?;
+    if file.metadata()?.modified()? != expected {
+        return Err(std::io::Error::other("filesystem did not keep the modification time it had"));
     }
-    Ok(SetMtime::Updated)
+    Ok(SetMtime::Skipped)
 }
 
-#[cfg(not(unix))]
-fn set_regular_file_mtime(root: &RootDir, rel: &Path, target: SystemTime, expected: Option<SystemTime>) -> std::io::Result<SetMtime> {
-    let path = root.0.join(rel);
-    let meta = match path.symlink_metadata() {
-        Ok(m) if m.is_symlink() => return Ok(SetMtime::Symlink),
-        Ok(m) if m.is_file() => m,
-        Ok(_) => return Ok(SetMtime::Skipped),
-        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Ok(SetMtime::Skipped),
-        Err(e) => return Err(e),
-    };
-    let current = meta.modified()?;
-    if expected.is_some_and(|time| current != time) { return Ok(SetMtime::Skipped); }
-    if current == target { return Ok(SetMtime::Updated); }
-    fs::OpenOptions::new().write(true).open(&path)?.set_modified(target)?;
-    if expected.is_none() && path.symlink_metadata()?.modified()? < target {
-        return Err(std::io::Error::other("filesystem did not retain the required modification time"));
+#[cfg(test)]
+impl CacheManager {
+    /// Save `src_dir` as a clean build of `commit_oid`, past the gate.
+    pub(crate) fn save_seed(
+        repo: &Repo, commit_oid: &str, cache_name: &str, src_dir: &Path, adapter: &str, platform: &PlatformKey,
+    ) -> Result<CacheEntryRecord> {
+        let install_ids = if adapter_evidence(adapter) == Evidence::Install {
+            let real = fs::canonicalize(src_dir)?;
+            let rel = infer_origin_root(repo, src_dir, &real)?
+                .and_then(|root| Some(real.strip_prefix(fs::canonicalize(root).ok()?).ok()?.to_owned()))
+                .filter(|rel| !rel.as_os_str().is_empty())
+                .context("cannot save node cache without a workspace-relative path")?;
+            let root = real.ancestors().nth(rel.components().count()).context("workspace root")?;
+            let id = crate::adapters::node::install_identity(&adapter.to_ascii_lowercase(), root, Some(&rel))?;
+            Some((id.clone(), id))
+        } else { None };
+        let barrier = Repo::snapshot_barrier(&repo.home)?;
+        barrier.lock_shared()?;
+        let (rec, _) = Self::ingest(repo, commit_oid, cache_name, src_dir, adapter, platform, None, None, install_ids, BTreeMap::new())?;
+        Self::record_entry(repo, &rec)?;
+        Ok(rec)
     }
-    Ok(SetMtime::Updated)
 }
 
 #[cfg(test)]

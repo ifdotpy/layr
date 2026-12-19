@@ -10,8 +10,8 @@ Implementation of the Layr v2 architecture ([`docs/adr/0001`–`0009`](adr/READM
 | `layr-core` | Per-project SQLite WAL metadata, independent stacked layer DAGs (`main` = Git SHA-1, `private` = encrypted), commit-message leak guard, 3-way merge with first-class conflicts, revsets, atomic `op_log`/`undo`, local lines, O(dirty) overlap radar, native `.git/` interop |
 | `layr-vfs-core` | Shared cross-OS LayrFS engine: `Arc`-shared `TreeCache`, generational `InodeSlab` (`nlookup` refcounting), 1-ms stacked `EpochManager`, CRC32 `MetadataJournal`, stable `ReaddirCache` cursors, bounded `FdCache`, deterministic `MtimePolicy`, `OverlapRegistry`, `FsMonitorLog`, `ProjectVfs` |
 | `layr-vfs-fskit` | macOS 27 FSKit C ABI staticlib (`liblayr_vfs_fskit.a`) + bridging header (`include/layr_vfs_fskit.h`) + thin Swift shim (`swift/LayrFS2Shim.swift`) |
-| `layr-vfs-fuse` | Linux FUSE3 adapter (`--no-open`, `io_uring` with `/dev/fuse` fallback, `FuseHub`, `ENOSYS` `opendir`, stable `readdir`/`readdirplus`) |
-| `layr-cache` | First-class build caches (`inherit-warm`, native reflink + managed symlink, `CargoAdapter`/`NodeAdapter`/`NinjaAdapter`), `layr-cc` C/C++ action cache, `retest` memoization |
+| `layr-vfs-fuse` | Linux FUSE3 adapter (direct-I/O writable handles, `io_uring` with `/dev/fuse` fallback, `FuseHub`, `ENOSYS` `opendir`, stable `readdir`/`readdirplus`) |
+| `layr-cache` | First-class build caches (`inherit-warm`, native reflink + managed symlink, `CargoAdapter`/`NodeAdapter`/`NinjaAdapter`), `layr-cc` C/C++ action cache |
 | `layr-net` | Ed25519/X25519 `Peer` identity, 1-command LAN pairing, HTTP/1.1+HTTP/2 `PeerServer`/`PeerClient` (incl. remote `run`), unified `Remote` mesh (`peer://`, `layr://`, `s3://`, `git://`), `ReadThroughCascade` |
 | `layr-collab` | Lightweight `Change`, unified signed immutable Ed25519 `Attachment` (`check`/`review`/`artifact`/`screenshot`), merge gate, Atomic Merge-with-Warm-Cache |
 | `layr-run` | Unified ephemeral `Workspace::run` (local, `--check`, `--on <peer>`), automated `bisect`, and `drain_merge_queue` |
@@ -157,10 +157,63 @@ clean directory. A relative input like `../source` can now mean another file.
 Use `run --work` or `fork --from-line` for unsaved work.
 
 Save with `layr cache save build`, then use `layr fork try --mount build`.
-A saved directory records its platform, toolchain and, for timestamp-based
-builds, the source commit in `.layr-cache-meta.json`.
+Save only after the build has finished and no process still holds a writable
+shared mapping (`mmap`) of a file in the cache: a write through a mapping keeps
+the file's times, so the save can keep an older copy of that file.
+A saved directory records its platform, toolchain, adapter and path and, for
+timestamp-based builds, the commit it was built for and any pending input
+obligations in `.layr-cache-meta.json`.
+When saving a timestamp-based build at HEAD, Layr computes its comparison floor
+(the oldest output mtime, symlink target mtime, or `.ninja_log` entry, excluding
+Cargo root sentinels) and captures every tracked input on the workspace's filesystem
+device whose `mtime >= floor` or whose `ctime >= max(floor, settled_at)` (including
+moved/replaced ancestor directories, Git `--assume-unchanged` edits, and inputs
+modified during `layr run`; inputs on another device or without `ctime` skip with
+`reason: "unknown"`). Clean builds with zero obligations publish under the unprefixed
+`<toolchain>` key so 2.15.x peers share them directly; partial builds with pending
+obligations publish under `v3/<toolchain>` so older peers never read them. Legacy
+2.15.x cache rows continue to warm automatically on upgrade when sound (set
+`LAYR_CACHE_LEGACY_ROWS=0` to require v3 sidecar evidence strictly).
+A save that cannot prove its build prints `Skipped cache 'build': <reason>`. With `--json`, `skipped` (and
+`skipped_caches` of `layr run --json`) gives `requested_commit`,
+`origin_commit` (the revision a Layr record names for the outputs, else null) and `reason`: `unknown`,
+`pending_inputs`, `unverified`, `changed` or `image`. The next restore at HEAD
+inherits the older build and gives the changed sources newer timestamps, so the
+build system rebuilds what they affect.
+A Node install (adapter `npm`, `pnpm`, `yarn`, `bun` or `node`) is keyed by the
+lockfiles, `package.json` and `pnpm-workspace.yaml` files from the workspace root
+down to the cache. The nearest lockfile names the manager, whatever Node adapter
+is declared; without a lockfile the declared adapter names it. Layr never
+installs packages (it only asks the package manager for its version): install
+from the lockfile yourself and save with `layr cache save`, or run the install
+with `layr run --save-caches -- <install>`. The install, its record, lockfiles
+and every cached package tree must stay unchanged until the save ends. With a lockfile, the save publishes
+only when the manager's own record in `node_modules` matches it (npm
+`.package-lock.json` with the installed versions and link targets, pnpm
+`.pnpm/lock.yaml`, Yarn 1 `.yarn-integrity`); otherwise it is `unverified`. In a
+workspace the root's record covers the package caches, and the root restores
+before its packages. An install without a lockfile, and Bun and Yarn Berry
+installs, which keep no comparable record, are saved as they are. A linked
+lockfile or manifest, or lockfiles of two managers in one directory, are
+refused. npm's record names versions, not contents, and only what the lockfile
+names: after `npm install --package-lock-only` swaps a package for another of
+the same version or removes one, the record still matches while the old package
+stays installed. Run a real install after any lockfile-only change. A lockfile
+the package manager refuses is a manual edit and is not validated by Layr. As in earlier versions, the key does not see lifecycle scripts that
+read other files, `NODE_ENV` or other install profiles, or edits inside
+`node_modules` after the install. In the run that first installs a pnpm workspace whose
+packages are separate caches, the package links resolve from Layr's cache
+directory and may not be readable until the next restore.
+EROFS images (`cache save --erofs`) are built for plain outputs and clean
+zero-obligation builds (order-flattened to one baseline timestamp, so use
+`--erofs` only for complete builds; partial builds carrying obligations are
+skipped with `reason: "image"`). `layr node mount` attaches an image by cache
+name only when it is a raw image from `cache save-ext4` (toolchain `noop`), and
+only through a NodeDaemon that advertises `raw_images_by_name`; any other image,
+including a `--erofs` build image, attaches explicitly with `--tree-id`.
 For a live fork, an unmarked build is copied with an `unverified_toolchain`
-warning. The build system must validate it. A known mismatch rejects the
+warning; an unmarked Node install only when its manager's record matches the
+lockfile. The build system must validate it. A known mismatch rejects the
 copy and looks for a compatible snapshot. On a cold start regenerate the graph,
 for example with `gn gen out/Default`. The source line keeps its outputs.
 When no compatible snapshot exists, `cache warm` returns `toolchain_changed`
@@ -196,8 +249,8 @@ A moved Siso build needs `siso fs relocate`. If this command or a format
 check fails, the cache report gives the reason. Layr does not fetch checkout
 dependencies or run project hooks.
 
-`layr-cc` and `layr-rustc` accept simple UTF-8 response files (`@args.rsp`).
-C and C++ runs preprocess each response-file invocation before reusing an
+`layr-cc` accepts simple UTF-8 response files (`@args.rsp`).
+It preprocesses each response-file invocation before reusing an
 object. For Clang framework searches (`-F`, `-iframework`, or an explicit
 Darwin SDK root), the cache adapter records the search paths and expanded
 includes during preprocessing. On a repeat build, it checks for newly
@@ -208,27 +261,40 @@ and incomplete search traces still require preprocessing. Layr hashes the
 source and all included headers, since preprocessing can lose column
 positions used by the compiler. Layr caches only recognized C/C++ options
 that produce one object and an optional dependency file. Other modes such as split DWARF go to the compiler.
-Rust needs an explicit `--emit=dep-info` alongside the requested outputs. The compiler
-receives the original arguments. Nested files, C/C++ quoting or escapes,
-Rust shell syntax and more than 4 MiB of response text bypass caching.
-Rustc option groups, unstable `-Z` modes and implicit library searches
-(`-L`, `-l`, bare `--extern`) also run directly. An explicit `--extern name=path`
-lets Layr hash the dependency. For C/C++, `-W` warning flags are supported, but
-`-Wa,`, `-Wl,` and `-Wp,` are not. Each supported flag is part of the cache key
-as written. For `--warning-suppression-mappings=` and `-fsanitize-ignorelist=`,
-the key holds the file contents. `-mllvm` is supported only with LLVM options
-that Layr knows. Objective-C sources (`.m`, `.mm`) are cached with `-fobjc-arc`,
-`-fno-objc-arc`, `-fobjc-arc-exceptions`, `-fno-objc-arc-exceptions`,
-`-fobjc-weak`, `-fblocks` and `-x objective-c` (also written
-`-xobjective-c`). `-Xclang` is supported only with `-sys-header-deps` (GN
-`system_headers_in_deps`). With it, the stored depfile also lists system
-headers, and an edit of a system header misses as always. Other `-Xclang`
-arguments are not supported: they can load front-end plugins or write other
-files. The passthrough reason names the argument. A compiler
-invocation can bypass the object cache while the build directory stays warm.
+The compiler receives the original arguments. Nested files, quoting or escapes
+and more than 4 MiB of response text bypass caching.
+`-W` warning flags, `--gcc-toolchain=<dir>` (preprocessed hits only, since Clang
+selects the highest GCC version under the root dynamically),
+`-fno-unique-section-names`, `-faddrsig` and `-Wa,--crel` (plus `--no-crel` and
+`--allow-experimental-crel`) are supported; other `-Wa,`, `-Wl,` and `-Wp,`
+options are not. Each supported flag is part of the cache key as written. For
+`--warning-suppression-mappings=` and `-fsanitize-ignorelist=`, the key holds
+the file contents. `-mllvm` is supported only with LLVM options that Layr knows.
+Objective-C sources (`.m`, `.mm`) are cached with `-fobjc-arc`, `-fno-objc-arc`,
+`-fobjc-arc-exceptions`, `-fno-objc-arc-exceptions`, `-fobjc-weak`, `-fblocks`
+and `-x objective-c` (also written `-xobjective-c`). `-Xclang` accepts
+`-sys-header-deps` (adds system headers to the `-MMD` depfile). Projects that
+use built-in Clang AST/diagnostic plugins (compiled into `clang`, without
+`-Xclang -load`) may declare their names under `[action_cache] clang_plugins =
+[...]` in tracked or project-local `layr.toml`. Opting a plugin in asserts that
+it is read-only, deterministic, and depends only on the source/headers, compiler
+binary, tracked codegen environment variables, and regular files named directly
+by its `-Xclang -plugin-arg-<name>` values (no directory scanning, nested config
+includes, extra environment variables, or side-effect outputs). Layr keeps the
+exact plugin argument text in the key, content-hashes any regular file named by
+the full value or a suffix after `=`, rechecks those observations before storing
+a miss, and bypasses caching when a candidate path is a directory, non-regular
+file, unreadable, or inaccessible (like source files and headers, plugin input
+files are assumed not to be mutated and reverted in place during a single
+compilation). Undeclared
+plugins, `-Xclang -load`, and other `-Xclang` arguments bypass caching and name
+the argument in the passthrough reason. A compiler invocation can bypass the
+object cache while the build directory stays warm.
 
-`layr sys stats` shows the number of uncached commands and the most frequent
-reasons, for example `unsupported flag -fexample`. The counts are also in
+`layr sys stats` shows the number of uncached commands, the most frequent
+reasons (for example `unsupported flag -fexample`), and the count and concise
+most recent reason for attempted remote action-cache RPC failures (peers skipped
+during offline backoff do not increment `remote_errors`). The counts are also in
 `action_cache_stats.json` and in `layr sys stats --json`. Set `LAYR_CC_EXPLAIN=1`
 to make `layr-cc` print `layr-cc: passthrough: <reason>` on stderr for each
 uncached command. `layr-cc --version` prints the Layr version, and
@@ -411,7 +477,7 @@ socket and sync move when the old process exits. During that interval
 `draining.mounted_lines` lists the remaining mounts and another restart is
 deferred. An explicit `daemon stop` shuts down both processes.
 
-During an upgrade, `layr-cc` and `layr-rustc` access the cache directly until a
+During an upgrade, `layr-cc` accesses the cache directly until a
 daemon of the same Layr version takes over the compiler socket. If you still
 use a 2.9.2 wrapper with an older daemon, set `LAYR_CC_NO_DAEMON=1` for the
 build and rebuild any affected targets.
@@ -437,7 +503,9 @@ cargo test --workspace
 `layr run` checks the selected commit. `layr run --work --check test` freezes
 tracked and new non-ignored files before queueing. It leaves the source Git
 index and HEAD untouched. Save changes to `layr.toml` and upper layers first.
-Work attempts neither certify a commit nor publish its caches. The JSON
+Work attempts neither certify a commit nor publish its caches. A work run reuses
+the previous one's build directories only where Layr can watch its writes: on a
+native tmpfs workspace each work run starts cold. The JSON
 `run` field identifies the attempt, input tree, layer snapshot and whether
 the source still matches at completion. A checkpoint does not advance HEAD.
 A named check uses the selected revision's configuration with the project

@@ -16,12 +16,12 @@
 //!   uses owner-writable `0o700`/`0o600`), eliminating the `0555` parent chmod trap
 //!   and `0444` git-pack `EACCES`.
 
-use crate::mtime::MtimePolicy;
+use crate::mtime::{ns_time, wall_clock_ns, MtimePolicy};
 use crate::tree_cache::LowerTreeRef;
 use crate::types::{FileAttr, FileType, ROOT_INO};
 use layr_objects::{GitOid, LayerKey, ObjectId};
 use std::collections::{BTreeMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// Maximum directory depth guarded against cycles during ancestor walks.
@@ -94,11 +94,15 @@ pub struct Inode {
     /// decremented by `forget`).
     pub nlookup: AtomicU64,
     pub size: AtomicU64,
-    /// When `in_upper || has_explicit_mtime`, holds the exact Unix seconds mtime.
+    /// When `in_upper || has_explicit_mtime`, holds the exact `(secs, nsec)` mtime.
     /// When unmodified lower, holds the raw lower entry mtime (clamped dynamically by
-    /// `MtimePolicy::lower_mtime` so baseline updates apply in O(1)).
-    pub mtime: AtomicI64,
-    pub mtime_nsec: AtomicU32,
+    /// `MtimePolicy::lower_mtime` so baseline updates apply in O(1)). Guarded by a mutex
+    /// so `attr()` never observes a torn `(secs, nsec)` pair across concurrent updates.
+    mtime: Mutex<(i64, u32)>,
+    /// Wall-clock nanoseconds of the last change to this inode's content or metadata, never taken
+    /// from a caller's `mtime`. Invariant: every mutation must call `touch()` so external
+    /// consumers (such as Git's `trustctime` index stat cache) observe every change.
+    pub ctime_ns: AtomicU64,
     pub has_explicit_mtime: AtomicBool,
     /// Logical POSIX permission bits (`0o7777`).
     pub mode: AtomicU32,
@@ -108,6 +112,10 @@ pub struct Inode {
     pub nlink: AtomicU32,
     /// Parent inode number (`ROOT_INO` for root, `0` when detached).
     pub parent_ino: AtomicU64,
+    /// Active writable FUSE open descriptors (`open`/`create` with write access until `release`).
+    pub writable_opens: AtomicU32,
+    /// Serializes per-inode upper-file writes/truncates with journal persistence and rollback.
+    pub write_lock: Mutex<()>,
     pub state: Mutex<InodeState>,
 }
 
@@ -117,12 +125,9 @@ impl Inode {
         let size = self.size.load(Ordering::Acquire);
         let in_upper = self.in_upper.load(Ordering::Acquire);
         let explicit = self.has_explicit_mtime.load(Ordering::Acquire);
-        let raw_mtime = self.mtime.load(Ordering::Acquire);
-        let (mtime, mtime_nsec) = if in_upper || explicit {
-            (raw_mtime, self.mtime_nsec.load(Ordering::Acquire))
-        } else {
-            (mtime_policy.lower_mtime(raw_mtime), 0)
-        };
+        let raw = self.get_mtime();
+        let (mtime, mtime_nsec) = if in_upper || explicit { raw } else { mtime_policy.lower_mtime(raw) };
+        let (ctime, ctime_nsec) = ns_time(self.ctime_ns.load(Ordering::Acquire));
         let nlink = match self.kind {
             // Merged directories MUST report st_nlink = 1 so GNU/BSD `find` & `fts`
             // disable subdirectory-count leaf optimization and descend into lower trees.
@@ -141,9 +146,34 @@ impl Inode {
             gid,
             mtime,
             mtime_nsec,
-            ctime: mtime,
+            ctime,
+            ctime_nsec,
             atime: mtime,
         }
+    }
+
+    /// Record a change: every mutation of content, size, mode, times, name or children calls this.
+    #[inline]
+    pub fn touch(&self) {
+        self.ctime_ns.store(wall_clock_ns(), Ordering::Release);
+    }
+
+    #[inline]
+    pub fn get_mtime(&self) -> (i64, u32) {
+        *self.mtime.lock().unwrap()
+    }
+
+    #[inline]
+    pub fn set_mtime(&self, pair: (i64, u32)) {
+        *self.mtime.lock().unwrap() = pair;
+    }
+
+    /// This directory's entries changed at `(secs, nsec)`. Like a kernel filesystem, its `mtime`
+    /// moves with its `ctime`, so a build tool that watches the directory sees the change.
+    pub fn entries_changed(&self, pair: (i64, u32)) {
+        self.set_mtime(pair);
+        self.has_explicit_mtime.store(true, Ordering::Release);
+        self.touch();
     }
 
     #[inline]
@@ -210,6 +240,7 @@ impl InodeInit {
 
 struct Slot {
     generation: u64,
+    min_ctime_ns: u64,
     node: Option<Arc<Inode>>,
 }
 
@@ -217,9 +248,13 @@ struct SlabInner {
     /// Index 0 is unused sentinel; index 1 is `ROOT_INO`.
     slots: Vec<Slot>,
     free_list: Vec<usize>,
+    upper_free_list: Vec<usize>,
     live_count: usize,
     /// Minimum generation assigned to newly allocated slots (bumped on rollback / switch_base).
     min_generation: u64,
+    /// `ctime` of inodes in never-used slots: the slab's creation or last base change. A reused
+    /// slot gets the current time instead, so its number never repeats an older `ctime`.
+    base_ctime_ns: u64,
 }
 
 /// Generational inode slab with O(1) lookup and free-list reuse.
@@ -243,13 +278,15 @@ impl InodeSlab {
             kind: FileType::Directory,
             nlookup: AtomicU64::new(1),
             size: AtomicU64::new(0),
-            mtime: AtomicI64::new(root_mtime),
-            mtime_nsec: AtomicU32::new(0),
+            mtime: Mutex::new((root_mtime, 0)),
+            ctime_ns: AtomicU64::new(wall_clock_ns()),
             has_explicit_mtime: AtomicBool::new(false),
             mode: AtomicU32::new(0o755),
             in_upper: AtomicBool::new(false),
             nlink: AtomicU32::new(1),
             parent_ino: AtomicU64::new(ROOT_INO),
+            writable_opens: AtomicU32::new(0),
+            write_lock: Mutex::new(()),
             state: Mutex::new(InodeState {
                 name: String::new(),
                 attached: true,
@@ -268,16 +305,20 @@ impl InodeSlab {
                 slots: vec![
                     Slot {
                         generation: 0,
+                        min_ctime_ns: 0,
                         node: None,
                     },
                     Slot {
                         generation: 1,
+                        min_ctime_ns: 0,
                         node: Some(root),
                     },
                 ],
                 free_list: Vec::new(),
+                upper_free_list: Vec::new(),
                 live_count: 1,
                 min_generation: 1,
+                base_ctime_ns: wall_clock_ns(),
             }),
         }
     }
@@ -301,19 +342,27 @@ impl InodeSlab {
     /// Allocate a fresh inode slot (reusing freed slots with incremented generation).
     pub fn alloc(&self, init: InodeInit) -> Arc<Inode> {
         let mut g = self.inner.write().unwrap();
-        let min_gen = g.min_generation;
-        let (idx, generation) = if let Some(free_idx) = g.free_list.pop() {
+        let (min_gen, base_ctime) = (g.min_generation, g.base_ctime_ns);
+        let free_idx = if init.in_upper {
+            g.upper_free_list.pop().or_else(|| g.free_list.pop())
+        } else {
+            g.free_list.pop()
+        };
+        let (idx, generation, ctime_ns) = if let Some(free_idx) = free_idx {
             let slot = &mut g.slots[free_idx];
             slot.generation = slot.generation.saturating_add(1).max(min_gen).max(1);
-            (free_idx, slot.generation)
+            let floor = slot.min_ctime_ns.saturating_add(1);
+            let ctime = if init.in_upper { wall_clock_ns().max(floor) } else { base_ctime.max(floor) };
+            (free_idx, slot.generation, ctime)
         } else {
             let idx = g.slots.len();
             let generation = min_gen.max(1);
             g.slots.push(Slot {
                 generation,
+                min_ctime_ns: 0,
                 node: None,
             });
-            (idx, generation)
+            (idx, generation, if init.in_upper { wall_clock_ns() } else { base_ctime })
         };
 
         let dir = if init.kind == FileType::Directory {
@@ -333,13 +382,15 @@ impl InodeSlab {
             kind: init.kind,
             nlookup: AtomicU64::new(init.initial_nlookup),
             size: AtomicU64::new(init.size),
-            mtime: AtomicI64::new(init.mtime),
-            mtime_nsec: AtomicU32::new(init.mtime_nsec),
+            mtime: Mutex::new((init.mtime, init.mtime_nsec)),
+            ctime_ns: AtomicU64::new(ctime_ns),
             has_explicit_mtime: AtomicBool::new(init.has_explicit_mtime),
             mode: AtomicU32::new(init.mode & 0o7777),
             in_upper: AtomicBool::new(init.in_upper),
             nlink: AtomicU32::new(1),
             parent_ino: AtomicU64::new(init.parent_ino),
+            writable_opens: AtomicU32::new(0),
+            write_lock: Mutex::new(()),
             state: Mutex::new(InodeState {
                 name: init.name,
                 attached: true,
@@ -368,17 +419,27 @@ impl InodeSlab {
         let slot = g.slots.get_mut(idx)?;
         let removed = slot.node.take()?;
         slot.generation = slot.generation.saturating_add(1).max(1);
+        slot.min_ctime_ns = slot.min_ctime_ns.max(removed.ctime_ns.load(Ordering::Acquire));
         removed.generation.store(slot.generation, Ordering::Release);
-        g.free_list.push(idx);
+        if removed.in_upper.load(Ordering::Acquire) { g.upper_free_list.push(idx); } else { g.free_list.push(idx); }
         g.live_count = g.live_count.saturating_sub(1);
         Some(removed)
     }
 
+    /// The lower base changed: every inode allocated from a never-used slot from now on gets a
+    /// `ctime` after this call, so a path first looked up after the change never shows an older one.
+    pub fn restart_ctime(&self) {
+        self.inner.write().unwrap().base_ctime_ns = wall_clock_ns();
+    }
+
     /// Bump the generation epoch across all slots and live inodes (including `ROOT_INO`),
     /// guaranteeing that every inode allocated or queried after `rollback` or `switch_base`
-    /// carries a strictly greater `generation` than before.
+    /// carries a strictly greater `generation` and a newer `ctime` than before.
     pub fn bump_all_generations(&self) {
+        self.restart_ctime();
         let mut g = self.inner.write().unwrap();
+        let recycled: Vec<usize> = g.upper_free_list.drain(..).collect();
+        g.free_list.extend(recycled);
         g.min_generation = g.min_generation.saturating_add(1).max(1);
         let floor = g.min_generation;
         for slot in g.slots.iter_mut().skip(1) {
@@ -386,6 +447,7 @@ impl InodeSlab {
             slot.generation = next;
             if let Some(ref node) = slot.node {
                 node.generation.store(next, Ordering::Release);
+                node.touch();
             }
         }
     }
@@ -578,5 +640,23 @@ mod tests {
         dir.parent_ino.store(0, Ordering::Release);
         assert!(!slab.is_attached(child.ino));
         assert_eq!(slab.path_of(child.ino), None);
+    }
+
+    /// A freed slot reused for another file never repeats the earlier file's `ctime`, while a
+    /// never-used slot gets the slab's base time.
+    #[test]
+    fn a_reused_slot_gets_a_newer_ctime() {
+        let slab = InodeSlab::new_with_root(Vec::new(), 1_700_000_000);
+        let init = |name: &str| InodeInit::new(FileType::Regular, ROOT_INO, name.into(), 0o644, 100);
+        let first = slab.alloc(init("a"));
+        let fresh = slab.alloc(init("b"));
+        assert_eq!(first.ctime_ns.load(Ordering::Acquire), fresh.ctime_ns.load(Ordering::Acquire), "fresh slots share the base time");
+        first.touch();
+        let seen = first.ctime_ns.load(Ordering::Acquire);
+        slab.free(first.ino);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let reused = slab.alloc(init("c"));
+        assert_eq!(reused.ino, first.ino);
+        assert!(reused.ctime_ns.load(Ordering::Acquire) > seen);
     }
 }

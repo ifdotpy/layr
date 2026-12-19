@@ -500,6 +500,12 @@ mod tests {
         let cfg_a = GlobalConfig::load_or_init(&home_a).unwrap();
         let runner_peer = cfg_a.peer.clone();
 
+        fn skipped(commit: &str) -> layr_cache::SkippedSave {
+            layr_cache::SkippedSave {
+                cache_name: "target".into(), requested_commit: commit.into(), origin_commit: Some("a".repeat(40)),
+                reason: layr_cache::SkipReason::PendingInputs,
+            }
+        }
         let handler: RemoteRunHandler = Arc::new(move |req: RemoteRunRequest| {
             let start = std::time::Instant::now();
             let output = Command::new(&req.command[0])
@@ -528,7 +534,7 @@ mod tests {
                 check_attachment: Some(AttachmentRecord {
                     id: att_id,
                     target_kind: "commit".to_string(),
-                    target_id: req.commit_oid,
+                    target_id: req.commit_oid.clone(),
                     kind: "check".to_string(),
                     author_peer: runner_peer.id.clone(),
                     signature: sig,
@@ -537,6 +543,7 @@ mod tests {
                     created_at: now_unix(),
                 }),
                 updated_caches: vec![],
+                skipped_caches: req.save_caches.then(|| skipped(&req.commit_oid)).into_iter().collect(),
             })
         });
 
@@ -584,6 +591,11 @@ mod tests {
             .unwrap();
 
         assert_eq!(resp.exit_code, 0);
+        assert_eq!(resp.skipped_caches, vec![skipped("0123456789abcdef0123456789abcdef01234567")]);
+        // An older peer sends no skips.
+        let mut old = serde_json::to_value(&resp).unwrap();
+        old.as_object_mut().unwrap().remove("skipped_caches");
+        assert!(serde_json::from_value::<RemoteRunResponse>(old).unwrap().skipped_caches.is_empty());
         assert_eq!(resp.stdout.trim(), "stdout:ok-42");
         assert_eq!(resp.stderr.trim(), "stderr:warn");
         assert_eq!(resp.runner_peer_id, cfg_a.peer.id);
@@ -1261,9 +1273,11 @@ mod tests {
         let old_baseline = now_unix() - 600;
         layr_cache::CacheOriginMeta {
             origin_root: Some(old_root.to_string()),
-            adapter: "cargo".to_string(),
             baseline_mtime: old_baseline,
-            ..Default::default()
+            version: layr_cache::adapters::ORIGIN_VERSION,
+            source_commit: Some(main_oid.clone()),
+            obligations: Some(Default::default()),
+            ..layr_cache::CacheOriginMeta::selected("cargo", Some(&layr_cache::PlatformKey::for_adapter("cargo")), Path::new("target"))
         }
         .save(&target_fixture)
         .unwrap();
@@ -1698,11 +1712,237 @@ mod tests {
         assert!(notice.contains("layr-cc: peer_degraded peer=wsl "), "{notice}");
         assert!(notice.contains("falling back to local cache"), "{notice}");
         let c_stats = ActionCache::stats(&repo_c.db).unwrap();
+        assert_eq!(
+            c_stats.remote_errors, 1,
+            "expected exactly 1 remote_error on initial offline probe (backoff skips must not inflate it), got {c_stats:?}"
+        );
         assert!(
-            c_stats.remote_errors >= 1,
-            "expected remote_errors >= 1 after offline peer fallback, got {c_stats:?}"
+            c_stats.last_remote_error.as_deref().is_some_and(|e| e.contains("wsl (get):")),
+            "expected last_remote_error to record failing peer and op, got {c_stats:?}"
         );
 
+        // 4. Subsequent compile during backoff window stays local and must NOT increment remote_errors.
+        let src3 = work.join("hello3.c");
+        fs::write(&src3, b"int add_four(int x) { return x + 4; }\n").unwrap();
+        let out_c3 = work.join("c3.o");
+        let args_c3 = vec![
+            args_c2[0].clone(),
+            "-c".into(),
+            src3.to_string_lossy().to_string(),
+            "-o".into(),
+            out_c3.to_string_lossy().to_string(),
+        ];
+        let res_c3 = ActionCache::exec_compiler_detailed_with_remote(
+            &repo_c.pool,
+            &repo_c.db,
+            &args_c3,
+            Some(&rem_c as &dyn ActionCacheRemote),
+        )
+        .unwrap();
+        assert!(matches!(res_c3, ActionExecOutcome::Miss { exit_code: 0, .. }));
+        assert!(out_c3.is_file());
+        let c_stats_after = ActionCache::stats(&repo_c.db).unwrap();
+        assert_eq!(
+            c_stats_after.remote_errors, 1,
+            "backoff skips must not inflate remote_errors, got {c_stats_after:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_action_cache_multi_peer_error_accounting_and_bounds() {
+        use layr_cache::{ActionCache, ActionCacheRemote, ActionExecOutcome};
+        use layr_objects::ObjectId;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let cc_path = std::path::Path::new("/usr/bin/cc");
+        if !cc_path.is_file() { return; }
+        let cc = cc_path.to_string_lossy().to_string();
+
+        // Spawn a responder that always returns HTTP 500 with a 4 KiB single-line body.
+        async fn spawn_http_500(tag: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body = format!("{tag}:{}", "X".repeat(4096));
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let body = body.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = sock.read(&mut buf).await;
+                        let resp = format!(
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            format!("peer://{addr}")
+        }
+
+        let err_url_1 = spawn_http_500("ERR1").await;
+        let err_url_2 = spawn_http_500("ERR2").await;
+
+        let home_srv = tmp_dir("mp-srv");
+        let home_seed = tmp_dir("mp-seed");
+        let home_cli = tmp_dir("mp-cli");
+        let repo_srv = Repo::init(&home_srv, "proj").unwrap();
+        let repo_seed = Repo::init(&home_seed, "proj").unwrap();
+        let repo_cli = Repo::init(&home_cli, "proj").unwrap();
+        for r in [&repo_seed, &repo_cli] {
+            register_peer(
+                &repo_srv.db,
+                &PeerRecord {
+                    peer_id: r.global_cfg.peer.id.clone(),
+                    name: r.global_cfg.peer.name.clone(),
+                    pub_sign: r.global_cfg.peer.sign_public_b64.clone(),
+                    pub_box: r.global_cfg.peer.box_public_b64.clone(),
+                    caps: vec!["read".into(), "write".into(), "layer:*".into()],
+                    added_at: now_unix(),
+                },
+            ).unwrap();
+        }
+        let server = PeerServer::bind(&home_srv, "127.0.0.1:0", None, None).await.unwrap();
+        let ok_url = server.peer_url();
+
+        // Seed valid object on healthy server via repo_seed.
+        let mut g_seed = GlobalConfig::load_or_init(&home_seed).unwrap();
+        g_seed.remotes.insert("ok".into(), RemotePolicyConfig {
+            url: ok_url.clone(), priority: 10, caches: CacheSyncPolicy::OnDemand,
+            layers: vec!["main".into()], peer_id: Some(repo_srv.global_cfg.peer.id.clone()),
+            auth_token: None, sync: SyncMode::Manual,
+        });
+        g_seed.save(&home_seed).unwrap();
+        let work = tmp_dir("mp-work");
+        let src = work.join("a.c");
+        fs::write(&src, b"int f(void) { return 42; }\n").unwrap();
+        let rem_seed = PeerActionCache::from_repo(&repo_seed).unwrap().unwrap();
+        let seed_args = vec![cc.clone(), "-c".into(), src.to_string_lossy().into(), "-o".into(), work.join("seed.o").to_string_lossy().into()];
+        assert!(matches!(
+            ActionCache::exec_compiler_detailed_with_remote(&repo_seed.pool, &repo_seed.db, &seed_args, Some(&rem_seed as &dyn ActionCacheRemote)).unwrap(),
+            ActionExecOutcome::Miss { exit_code: 0, .. }
+        ));
+
+        // 1. Peer1 (priority 1) returns HTTP 500 with 4 KiB body; Peer2 (priority 2) returns valid hit.
+        // Both the remote hit AND peer1's RPC error must be recorded, with bounded last_remote_error.
+        let mut g_cli = GlobalConfig::load_or_init(&home_cli).unwrap();
+        g_cli.remotes.insert("bad1".into(), RemotePolicyConfig {
+            url: err_url_1.clone(), priority: 1, caches: CacheSyncPolicy::OnDemand,
+            layers: vec!["main".into()], peer_id: None, auth_token: None, sync: SyncMode::Manual,
+        });
+        g_cli.remotes.insert("good".into(), RemotePolicyConfig {
+            url: ok_url.clone(), priority: 2, caches: CacheSyncPolicy::OnDemand,
+            layers: vec!["main".into()], peer_id: Some(repo_srv.global_cfg.peer.id.clone()),
+            auth_token: None, sync: SyncMode::Manual,
+        });
+        g_cli.save(&home_cli).unwrap();
+        let rem_cli = PeerActionCache::from_repo(&repo_cli).unwrap().unwrap();
+        let cli_args = vec![cc.clone(), "-c".into(), src.to_string_lossy().into(), "-o".into(), work.join("cli.o").to_string_lossy().into()];
+        let out = ActionCache::exec_compiler_detailed_with_remote(
+            &repo_cli.pool, &repo_cli.db, &cli_args, Some(&rem_cli as &dyn ActionCacheRemote),
+        ).unwrap();
+        assert!(matches!(out, ActionExecOutcome::Hit { .. }), "expected failover hit from peer2, got {out:?}");
+        let st1 = ActionCache::stats(&repo_cli.db).unwrap();
+        assert_eq!((st1.remote_hits, st1.remote_errors), (1, 1), "prior peer1 error must not be discarded on peer2 hit: {st1:?}");
+        let err1 = st1.last_remote_error.as_deref().unwrap_or("");
+        assert!(err1.contains("bad1 (get):") && err1.contains("500"), "unexpected error: {err1}");
+        assert!(err1.len() <= layr_cache::action_cache::MAX_REMOTE_ERROR_BYTES, "error must be bounded: len={}", err1.len());
+
+        // 2. Two failing peers count BOTH attempted GET failures and BOTH attempted PUT failures,
+        // and subsequent backoff-skipped calls record 0 errors while keeping last_remote_error.
+        let home_two = tmp_dir("mp-two");
+        let repo_two = Repo::init(&home_two, "proj").unwrap();
+        let mut g_two = GlobalConfig::load_or_init(&home_two).unwrap();
+        g_two.remotes.insert("bad1".into(), RemotePolicyConfig {
+            url: err_url_1.clone(), priority: 1, caches: CacheSyncPolicy::OnDemand,
+            layers: vec!["main".into()], peer_id: None, auth_token: None, sync: SyncMode::Manual,
+        });
+        g_two.remotes.insert("bad2".into(), RemotePolicyConfig {
+            url: err_url_2.clone(), priority: 2, caches: CacheSyncPolicy::OnDemand,
+            layers: vec!["main".into()], peer_id: None, auth_token: None, sync: SyncMode::Manual,
+        });
+        g_two.save(&home_two).unwrap();
+        let rem_two = PeerActionCache::from_repo(&repo_two).unwrap().unwrap();
+        let get_res = rem_two.get_action("cc:nonexistent");
+        assert!(get_res.hit.is_none());
+        assert_eq!(get_res.errors.count, 2, "two failing peers must count 2 errors: {get_res:?}");
+        let get_err = get_res.errors.last_error.as_deref().unwrap_or("");
+        assert!(get_err.contains("bad2 (get):") && get_err.contains("500") && get_err.len() <= layr_cache::action_cache::MAX_REMOTE_ERROR_BYTES);
+        // While both are in backoff, neither GET nor PUT increments error count.
+        assert_eq!(rem_two.get_action("cc:nonexistent").errors.count, 0);
+        assert_eq!(rem_two.put_action("cc:nonexistent", &ObjectId::ZERO, b"x").count, 0);
+
+        // Clear backoff files, run a failed PUT, then expire backoff and run a failed GET:
+        // each operation returns its own RemoteActionErrors without cross-attribution.
+        let clear_backoff = || {
+            let dir = home_two.join("peer_backoff");
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for e in rd.flatten() { let _ = fs::remove_file(e.path()); }
+            }
+        };
+        clear_backoff();
+        let put_errs = rem_two.put_action("cc:k1", &ObjectId::ZERO, b"payload");
+        clear_backoff();
+        let get_errs = rem_two.get_action("cc:k2").errors;
+        assert_eq!(put_errs.count, 2);
+        assert!(put_errs.last_error.as_deref().unwrap_or("").contains("bad2 (put):"));
+        assert_eq!(get_errs.count, 2);
+        assert!(get_errs.last_error.as_deref().unwrap_or("").contains("bad2 (get):"));
+
+        // 3. Finding 2: local restore (EISDIR) and DB upsert errors after peer1 500 + peer2 hit
+        // must still persist peer1's RPC error without adding a fake second error.
+        for fail_kind in ["eisdir", "db_trigger"] {
+            let home_f = tmp_dir(&format!("mp-fail-{fail_kind}"));
+            let repo_f = Repo::init(&home_f, "proj").unwrap();
+            register_peer(
+                &repo_srv.db,
+                &PeerRecord {
+                    peer_id: repo_f.global_cfg.peer.id.clone(),
+                    name: repo_f.global_cfg.peer.name.clone(),
+                    pub_sign: repo_f.global_cfg.peer.sign_public_b64.clone(),
+                    pub_box: repo_f.global_cfg.peer.box_public_b64.clone(),
+                    caps: vec!["read".into(), "write".into(), "layer:*".into()],
+                    added_at: now_unix(),
+                },
+            ).unwrap();
+            let mut g_f = GlobalConfig::load_or_init(&home_f).unwrap();
+            g_f.remotes.insert("bad1".into(), RemotePolicyConfig {
+                url: err_url_1.clone(), priority: 1, caches: CacheSyncPolicy::OnDemand,
+                layers: vec!["main".into()], peer_id: None, auth_token: None, sync: SyncMode::Manual,
+            });
+            g_f.remotes.insert("good".into(), RemotePolicyConfig {
+                url: ok_url.clone(), priority: 2, caches: CacheSyncPolicy::OnDemand,
+                layers: vec!["main".into()], peer_id: Some(repo_srv.global_cfg.peer.id.clone()),
+                auth_token: None, sync: SyncMode::Manual,
+            });
+            g_f.save(&home_f).unwrap();
+            let rem_f = PeerActionCache::from_repo(&repo_f).unwrap().unwrap();
+            let out_f = work.join(format!("fail-{fail_kind}.o"));
+            if fail_kind == "eisdir" {
+                fs::create_dir_all(&out_f).unwrap();
+            } else {
+                repo_f.db.write(|tx| {
+                    tx.execute(
+                        "CREATE TRIGGER block_cc_insert BEFORE INSERT ON action_cache BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+                        [],
+                    )?;
+                    Ok(())
+                }).unwrap();
+            }
+            let args_f = vec![cc.clone(), "-c".into(), src.to_string_lossy().into(), "-o".into(), out_f.to_string_lossy().into()];
+            let res = ActionCache::exec_compiler_detailed_with_remote(
+                &repo_f.pool, &repo_f.db, &args_f, Some(&rem_f as &dyn ActionCacheRemote),
+            );
+            assert!(res.is_err(), "{fail_kind}: expected local error, got {res:?}");
+            let st_f = ActionCache::stats(&repo_f.db).unwrap();
+            assert_eq!((st_f.remote_hits, st_f.remote_errors), (0, 1), "{fail_kind}: must retain prior peer1 error: {st_f:?}");
+            assert!(
+                st_f.last_remote_error.as_deref().is_some_and(|e| e.contains("bad1 (get):") && e.contains("500")),
+                "{fail_kind}: expected bad1 (get) 500 reason, got {st_f:?}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

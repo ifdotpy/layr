@@ -1,7 +1,7 @@
 //! `layr-vfs-fuse`: Linux FUSE adapter over `layr-vfs-core` (ADR-0005).
 //!
 //! - On Linux: exposes [`LayrFuseFs`] (implementing `fuser::Filesystem` directly over
-//!   `Arc<LineVfs>` with `--no-open`, FUSE-over-`io_uring` auto-detection + `/dev/fuse`
+//!   `Arc<LineVfs>` with direct-I/O writable handles, FUSE-over-`io_uring` auto-detection + `/dev/fuse`
 //!   fallback, stable `readdir`/`readdirplus` cursors, reusable thread-local read buffers,
 //!   exact `forget(ino, nlookup)` forwarding, and `FUSE_HANDLE_KILLPRIV_V2` suid/sgid
 //!   clearing) and [`FuseHub`] (multi-line unprivileged mount hub sharing one
@@ -39,8 +39,6 @@ pub struct FuseMountConfig {
     /// Prefer FUSE-over-`io_uring` when `/sys/module/fuse/parameters/enable_uring == "Y"`
     /// and kernel advertises `FUSE_OVER_IO_URING`; falls back cleanly to `/dev/fuse` otherwise.
     pub use_uring: bool,
-    /// Negotiate `FUSE_NO_OPEN_SUPPORT` (zero-message open/release per ADR-0005 benchmarks).
-    pub no_open: bool,
     /// File owner UID reported in FUSE attributes (defaults to current effective UID).
     pub uid: u32,
     /// File owner GID reported in FUSE attributes (defaults to current effective GID).
@@ -56,7 +54,6 @@ impl Default for FuseMountConfig {
             mount_point: PathBuf::new(),
             allow_other: false,
             use_uring: true,
-            no_open: true,
             uid,
             gid,
             attr_ttl_secs: DEFAULT_ATTR_TTL_SECS,
@@ -66,7 +63,7 @@ impl Default for FuseMountConfig {
 
 impl FuseMountConfig {
     /// Create a [`FuseMountConfig`] for `mount_point` with ADR-0005 defaults
-    /// (`use_uring = true`, `no_open = true`, `attr_ttl_secs = 3600`, current effective UID/GID).
+    /// (`use_uring = true`, `attr_ttl_secs = 3600`, current effective UID/GID).
     pub fn new(mount_point: impl AsRef<Path>) -> Self {
         Self {
             mount_point: mount_point.as_ref().to_path_buf(),
@@ -136,7 +133,6 @@ mod tests {
         assert_eq!(cfg.mount_point, PathBuf::from("/tmp/layr-line-a"));
         assert!(!cfg.allow_other);
         assert!(cfg.use_uring);
-        assert!(cfg.no_open);
         assert_eq!(cfg.attr_ttl_secs, 3600);
         let (uid, gid) = current_uid_gid();
         assert_eq!(cfg.uid, uid);
@@ -160,10 +156,7 @@ mod tests {
 
         reg.mark_dirty("alpha", "src/lib.rs");
         reg.mark_dirty("beta", "src/lib.rs");
-        assert_eq!(
-            hub.overlaps_for("alpha"),
-            vec![("beta".to_string(), vec!["src/lib.rs".to_string()])]
-        );
+        assert_eq!(hub.overlap_registry().lines_for_path("src/lib.rs", Some("alpha")), vec!["beta"]);
     }
 
     #[cfg(not(target_os = "linux"))]

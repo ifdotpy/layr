@@ -123,6 +123,8 @@ pub struct RepoConfig {
     pub git: GitDecl,
     #[serde(default, skip_serializing_if = "RebaseDecl::is_empty")]
     pub rebase: RebaseDecl,
+    #[serde(default, skip_serializing_if = "ActionCacheDecl::is_empty")]
+    pub action_cache: ActionCacheDecl,
     /// Project-local `[caches.<name>]` tables without `path`. They set only the eviction
     /// limits of a cache that the tracked `layr.toml` declares.
     #[serde(skip)]
@@ -154,6 +156,18 @@ pub fn take_cache_limits(tbl: &mut toml::Table) -> Result<BTreeMap<String, Cache
         out.insert(name, limits);
     }
     Ok(out)
+}
+
+/// `[action_cache]` in `layr.toml` (project-local or tracked).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActionCacheDecl {
+    /// Built-in Clang diagnostic plugins (without `-load`) that are read-only and safe to cache.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clang_plugins: Vec<String>,
+}
+
+impl ActionCacheDecl {
+    pub fn is_empty(&self) -> bool { self.clang_plugins.is_empty() }
 }
 
 /// `[rebase]` in `layr.toml`.
@@ -208,7 +222,8 @@ pub struct LayerDecl {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CacheDecl {
-    /// Directory relative to the workspace root.
+    /// Directory relative to the workspace root, without `.` components or a trailing slash.
+    #[serde(deserialize_with = "workspace_rel")]
     pub path: String,
     /// Opaque relocation adapter identifier.
     #[serde(default = "default_adapter")]
@@ -219,6 +234,14 @@ pub struct CacheDecl {
     /// Keep the entries of this cache under this size. Unset: no automatic eviction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_gb: Option<u64>,
+}
+
+/// Spell a declared path one way, so `./a//b/` is `a/b` everywhere. A path that is not
+/// workspace-relative stays as written for the mount's validation to reject.
+fn workspace_rel<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    let raw = String::deserialize(d)?;
+    let parts: Vec<&str> = raw.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    Ok(if raw.starts_with('/') || parts.is_empty() { raw } else { parts.join("/") })
 }
 
 fn default_adapter() -> String {
@@ -436,6 +459,41 @@ impl RepoConfig {
         let mut cfg = Self::parse(&toml::to_string(&tbl)?)?;
         cfg.cache_limits = limits;
         Ok(cfg)
+    }
+
+    /// Declared read-only Clang plugins from `<project_dir>/layr.toml` and the Git workspace
+    /// root's `layr.toml`, cached in-process only when the file's stat key is settled and trusted.
+    pub fn load_action_cache_plugins(project_dir: &Path, cwd: &Path) -> Vec<String> {
+        use std::sync::{Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, (layr_objects::fsutil::FileStatKey, Vec<String>)>>> = OnceLock::new();
+        #[derive(Deserialize, Default)]
+        struct ActionCacheOnly { #[serde(default)] action_cache: ActionCacheDecl }
+        let read_plugins = |path: &Path| -> Vec<String> {
+            if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) { return Vec::new(); }
+            let Ok(file) = fs::File::open(path) else { return Vec::new(); };
+            let now = crate::now_unix();
+            let stat = file.metadata().ok().map(|m| layr_objects::fsutil::FileStatKey::of(&m));
+            let trusted = stat.as_ref().is_some_and(|s| s.trusted(&file, now));
+            let map = CACHE.get_or_init(Default::default);
+            if trusted && let Some(s) = &stat && let Some((k, v)) = map.lock().unwrap().get(path) && k == s {
+                return v.clone();
+            }
+            let val = fs::read_to_string(path).ok()
+                .and_then(|s| toml::from_str::<ActionCacheOnly>(&s).ok())
+                .map(|c| c.action_cache.clang_plugins)
+                .unwrap_or_default();
+            if trusted && let Some(s) = stat { map.lock().unwrap().insert(path.to_path_buf(), (s, val.clone())); }
+            val
+        };
+        let mut out = Vec::new();
+        let mut push = |items: Vec<String>| {
+            for p in items { if !p.is_empty() && !out.contains(&p) { out.push(p); } }
+        };
+        push(read_plugins(&project_dir.join("layr.toml")));
+        if let Some(line_root) = cwd.ancestors().find(|d| d.join(".git").exists()) {
+            push(read_plugins(&line_root.join("layr.toml")));
+        }
+        out
     }
 
     /// Render as a TOML table, with `cache_limits` back under `[caches]`.

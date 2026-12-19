@@ -3,7 +3,7 @@
 use crate::repo::Repo;
 use anyhow::{bail, Result};
 use layr_objects::{git_codec::git_tree_entries, EntryKind, GcReport, GitObjKind, GitOid, ObjectId, ObjectPool, Tree};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -143,14 +143,33 @@ impl Repo {
             storage_keys.insert(line.storage_key().to_owned());
             storage_keys.insert(line.name);
         }
-        // Prune `.work-slots/<storage_key>` directories belonging to deleted lines even when no `run-*` dirs exist.
-        if let Some(caches) = self.validated_project_subdir("caches")
-            && let Ok(rd) = fs::read_dir(caches.join(".work-slots"))
-        {
-            for entry in rd.flatten() {
-                let sk = entry.file_name().to_string_lossy().into_owned();
-                if !storage_keys.contains(&sk) && entry.file_type().is_ok_and(|ft| ft.is_dir()) && !dry_run {
-                    let _ = fs::remove_dir_all(entry.path());
+        // Prune work-slot stores belonging to closed/deleted lines.
+        if let Some(caches) = self.validated_project_subdir("caches") && !dry_run {
+            let slots_root = caches.join(crate::WORK_SLOTS_DIR);
+            let locks = |dir: &Path| fs::read_dir(dir).and_then(|rd| rd.map(|e| e.map(|e| e.path())).collect::<std::io::Result<BTreeSet<_>>>())
+                .ok().map(|paths| paths.into_iter().filter(|p| p.extension().is_some_and(|x| x == "lock")).collect::<BTreeSet<_>>());
+            if fs::symlink_metadata(&slots_root).is_ok_and(|m| m.is_dir()) {
+                for store in fs::read_dir(&slots_root).into_iter().flatten().flatten() {
+                    let key = store.file_name().to_string_lossy().into_owned();
+                    if storage_keys.contains(&key) || !store.file_type().is_ok_and(|ft| ft.is_dir()) { continue; }
+                    let Some(listed) = locks(&store.path()) else { continue };
+                    let held: Option<Vec<_>> = listed.iter()
+                        .map(|p| {
+                            if !fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) { return None; }
+                            let mut opts = fs::OpenOptions::new();
+                            opts.read(true).write(true);
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::OpenOptionsExt;
+                                opts.custom_flags(libc::O_NOFOLLOW);
+                            }
+                            opts.open(p).ok().filter(|f| f.metadata().is_ok_and(|m| m.is_file()) && f.try_lock().is_ok())
+                        }).collect();
+                    if held.is_some() && locks(&store.path()).as_ref() == Some(&listed)
+                        && !self.list_lines()?.iter().any(|l| l.storage_key() == key || l.name == key)
+                    {
+                        let _ = fs::remove_dir_all(store.path());
+                    }
                 }
             }
         }

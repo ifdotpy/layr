@@ -265,6 +265,9 @@ pub struct LayerPinRecord {
 
 pub const STALE_OVERLAP_SECS: i64 = 7 * 86_400;
 
+/// Private `run --work` build slots under `<project>/caches/`, one directory per line instance.
+pub const WORK_SLOTS_DIR: &str = ".work-slots";
+
 pub fn format_age(age_secs: i64) -> String {
     let s = age_secs.max(0);
     if s >= 86_400 { format!("{}d", s / 86_400) }
@@ -281,4 +284,12 @@ pub fn now_unix() -> i64 {
 
 pub fn new_change_id() -> String {
     format!("chg-{}", uuid::Uuid::now_v7().simple())
+}
+
+/// What a live LayrFS host reports for a line: the root tree of each lower layer, by layer name,
+/// and every path that differs from them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveLower {
+    pub trees: std::collections::BTreeMap<String, String>,
+    pub dirty: std::collections::HashSet<String>,
 }

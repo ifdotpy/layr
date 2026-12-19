@@ -149,6 +149,10 @@ fn dir_is_writable_dir(p: &Path) -> bool {
 }
 
 fn fuse_is_usable() -> bool {
+    #[cfg(target_os = "linux")]
+    if !layr_objects::fsutil::linux_kernel_at_least(6, 6) {
+        return false;
+    }
     let dev_ok = OpenOptions::new().read(true).write(true).open("/dev/fuse").is_ok();
     if !dev_ok {
         return false;

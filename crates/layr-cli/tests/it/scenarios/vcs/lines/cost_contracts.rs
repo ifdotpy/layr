@@ -440,6 +440,10 @@ fn log_why_and_git_commands_scale_as_o_1_db_opens() {
         fx.layr(&fx.main, ["snap", "-m", "main edit"]).ok().unwrap();
         fx.layr(&feat, ["land", "main"]).ok().unwrap();
     }
+    // Settle both lines past the racy-ctime window and warm their stat caches, so the measured
+    // status writes nothing.
+    wait_past_racy_ctime_window(unix_now_secs());
+    for fx in [&fx20, &fx40] { fx.layr(&fx.line("feat"), ["status", "--json"]).ok().unwrap(); }
     let (st_out20, st20) = fx20.layr(&fx20.line("feat"), ["status", "--json"]).measure().unwrap();
     let (st_out40, st40) = fx40.layr(&fx40.line("feat"), ["status", "--json"]).measure().unwrap();
     assert_eq!(st_out20.json_value().unwrap()["base_ahead"], 2);
@@ -482,6 +486,8 @@ fn undo_land_and_warm_run_work_obey_cost_contracts() {
     fx.layr(&topic, ["snap", "-m", "topic change"]).ok().unwrap();
     fs::write(fx.main.join("main_only.txt"), "from main\n").unwrap();
     fx.layr(&fx.main, ["snap", "-m", "main change"]).ok().unwrap();
+    wait_past_racy_ctime_window(unix_now_secs());
+    for line in [&topic, &fx.main] { fx.layr(line, ["status", "--json"]).ok().unwrap(); }
 
     let (_, l_prev) = fx.layr(&topic, ["land", "--preview", "--json"]).measure().unwrap();
     assert_cost!(l_prev, { ObjectsWritten <= 4, SqlWriteTxns <= 2, DbOpens <= 64 });
@@ -499,12 +505,22 @@ fn undo_land_and_warm_run_work_obey_cost_contracts() {
         )
         .measure()
         .unwrap();
+    assert_cost!(run_cold, { ObjectsWritten <= 1, ObjectBytesWritten <= 128, BytesHashed <= 1024, DbOpens <= 64 });
+    // A native work slot is reused only where the run's writes can be watched (not on tmpfs).
+    if !layr_objects::fsutil::path_has_trusted_ctime(&fx.main) {
+        let (cold_out, run_second) = fx
+            .layr(&fx.main, ["run", "--work", "--", "sh", "-c", "test ! -e target/debug/dep.rlib && echo cold"])
+            .measure()
+            .unwrap();
+        assert_eq!(cold_out.stdout.trim(), "cold", "without ctime scope, work slot must stay cold");
+        assert_cost!(run_second, { ObjectsWritten <= 1, ObjectBytesWritten <= 128, BytesHashed <= 1024, DbOpens <= 64 });
+        return;
+    }
     let (warm_out, run_warm) = fx
         .layr(&fx.main, ["run", "--work", "--", "sh", "-c", "wc -c < target/debug/dep.rlib"])
         .measure()
         .unwrap();
     assert_eq!(warm_out.stdout.trim(), "4099", "warm run --work must reuse 4099-byte target/debug/dep.rlib from work slot");
-    assert_cost!(run_cold, { ObjectsWritten <= 1, ObjectBytesWritten <= 128, BytesHashed <= 1024, DbOpens <= 64 });
     assert_cost!(run_warm, { ObjectsWritten <= 1, ObjectBytesWritten <= 128, BytesHashed <= 1024, CopyFallbackFiles <= 4, CacheMiss == 0, DbOpens <= 64 });
 }
 

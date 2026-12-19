@@ -1,5 +1,5 @@
 //! Thin OS VFS Host Controller (`layr2 host`) bridging CLI commands to live LayrFS mounts
-//! (`FuseHub` on Linux FUSE3 with `--no-open` + `io_uring`, and `ProjectVfs` / `layrfs2` FSKit
+//! (`FuseHub` on Linux FUSE3 with `io_uring`, and `ProjectVfs` / `layrfs2` FSKit
 //! on macOS) — holding ZERO SQLite write locks (ADR-0002, ADR-0005).
 
 pub mod recovery;
@@ -149,19 +149,20 @@ pub struct FsMonitorResponse {
     pub paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dirty_paths: Option<Vec<String>>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct OverlapsResponse {
-    pub overlaps: BTreeMap<String, Vec<String>>,
+    /// The root tree of each lower layer that `dirty_paths` differ from. Older hosts omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lower: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WhoElseHostResponse {
     /// Mounted lines of this project covered by the live VFS host.
     pub covered_lines: Vec<String>,
-    /// Subset of `covered_lines` currently holding dirty edits on the queried path.
+    /// Subset of `covered_lines` that touched the queried path: candidates, not confirmed changes.
     pub dirty_lines: Vec<String>,
+    /// Lower tree IDs per covered line so callers verify the mounted view matches line heads.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lower_by_line: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 fn hub_key(project: &str, line_name: &str) -> String {
@@ -244,7 +245,7 @@ impl VfsHostState {
         let hub = Arc::new(FuseHub::new(Arc::new(TreeCache::new()), Arc::new(OverlapRegistry::new())));
         let sync = Arc::new(crate::sync_loop::SyncCoordinator::new(home.clone()));
         sync.attach_overlap_registry(hub.overlap_registry());
-        let vfs_backend = if cfg!(target_os = "linux") && Path::new("/dev/fuse").exists() {
+        let vfs_backend = if cfg!(target_os = "linux") && Path::new("/dev/fuse").exists() && layr_vfs_fuse::fuse_direct_io_mmap_available() {
             if fuse_uring_available() { "linux-fuse3-uring" } else { "linux-fuse3-devfuse" }
         } else if cfg!(target_os = "macos") { "macos-fskit" } else { "materialized" }.to_string();
         Self { home, hub, vfs_backend, sync, trash_reaper: Arc::new(TrashReaperSignal::new()) }
@@ -465,26 +466,44 @@ async fn handle_control_req(
         (Method::GET, "/_host/overlaps") => {
             let params = parse_query(&query);
             let (project, line) = (params.get("project").cloned().unwrap_or_default(), params.get("line").cloned().unwrap_or_default());
-            let mut overlaps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            if line.is_empty() { return err_resp(StatusCode::BAD_REQUEST, "missing line"); }
+            let key = hub_key(&project, &line);
             let prefix = format!("{project}/");
-            for (sibling, paths) in state.hub.overlaps_for(&hub_key(&project, &line)) {
-                let short_sib = sibling.strip_prefix(&prefix).unwrap_or(&sibling).to_string();
-                for p in paths { overlaps.entry(p).or_default().push(short_sib.clone()); }
+            let mut overlaps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            if let Some(dirty) = state.hub.get_line(&key).and_then(|cur| cur.open_dirty_paths()) {
+                let mut siblings: Vec<(String, Arc<LineVfs>)> = state.hub.list_mounted().into_iter()
+                    .filter(|k| k != &key)
+                    .filter_map(|k| k.strip_prefix(&prefix).map(ToOwned::to_owned).zip(state.hub.get_line(&k)))
+                    .collect();
+                siblings.sort_by(|a, b| a.0.cmp(&b.0));
+                for p in dirty {
+                    let sibs: Vec<String> = siblings.iter()
+                        .filter_map(|(name, v)| v.who_else_snapshot(&p).is_some_and(|(_, d)| d).then(|| name.clone()))
+                        .collect();
+                    if !sibs.is_empty() { overlaps.insert(p, sibs); }
+                }
             }
-            json_resp(StatusCode::OK, &OverlapsResponse { overlaps })
+            json_resp(StatusCode::OK, &serde_json::json!({ "overlaps": overlaps }))
         }
         (Method::GET, "/_host/who-else") => {
             let params = parse_query(&query);
             let project = params.get("project").cloned().unwrap_or_default();
             let rel_path = params.get("path").cloned().unwrap_or_default();
             let prefix = format!("{project}/");
-            let strip = |it: Vec<String>| -> Vec<String> {
-                it.into_iter().filter_map(|k| k.strip_prefix(&prefix).map(ToOwned::to_owned)).collect()
-            };
-            json_resp(StatusCode::OK, &WhoElseHostResponse {
-                covered_lines: strip(state.hub.list_mounted()),
-                dirty_lines: strip(state.hub.overlap_registry().lines_for_path(&rel_path, None)),
-            })
+            let mut covered_lines = Vec::new();
+            let mut dirty_lines = Vec::new();
+            let mut lower_by_line = BTreeMap::new();
+            for key in state.hub.list_mounted() {
+                if let Some(line) = key.strip_prefix(&prefix)
+                    && let Some(vfs) = state.hub.get_line(&key)
+                    && let Some((lower, is_dirty)) = vfs.who_else_snapshot(&rel_path)
+                {
+                    covered_lines.push(line.to_owned());
+                    if is_dirty { dirty_lines.push(line.to_owned()); }
+                    lower_by_line.insert(line.to_owned(), lower);
+                }
+            }
+            json_resp(StatusCode::OK, &WhoElseHostResponse { covered_lines, dirty_lines, lower_by_line })
         }
         (Method::GET, "/_host/fsmonitor") => {
             let params = parse_query(&query);
@@ -495,8 +514,8 @@ async fn handle_control_req(
             let token = params.get("token").map(String::as_str).unwrap_or("0");
             match state.hub.fsmonitor_query_v2(&key, token) {
                 Ok((new_tok, paths)) => {
-                    let dirty_paths = state.hub.get_line(&key).map(|v| v.dirty_paths().into_iter().collect());
-                    json_resp(StatusCode::OK, &FsMonitorResponse { token: new_tok, paths, dirty_paths })
+                    let (lower, dirty_paths) = state.hub.get_line(&key).map(|v| v.dirty_against_lower()).unzip();
+                    json_resp(StatusCode::OK, &FsMonitorResponse { token: new_tok, paths, dirty_paths, lower })
                 }
                 Err(e) => err_resp(StatusCode::NOT_FOUND, e),
             }
@@ -590,7 +609,6 @@ fn mount_line_blocking(state: &VfsHostState, req: MountLineRequest, recovery_ino
 
     let mut mcfg = FuseMountConfig::new(&mount_point);
     mcfg.use_uring = req.use_uring;
-    mcfg.no_open = true;
     recovery::mount(state, key, vfs, mcfg, recovery_inode)
 }
 
@@ -629,7 +647,6 @@ fn fork_line_blocking(state: &VfsHostState, req: ForkLineRequest) -> Result<()> 
     }
     let mut mcfg = FuseMountConfig::new(&dst_mount);
     mcfg.use_uring = true;
-    mcfg.no_open = true;
     recovery::mount(state, dst_key, forked, mcfg, None)
 }
 
@@ -1051,7 +1068,10 @@ pub fn host_try_fork(home: &Path, req: &ForkLineRequest) -> Result<bool> {
     let Some(st) = line_owner(home, &req.project, &req.src_line) else { return Ok(false); };
     if !st.vfs_backend.starts_with("linux-fuse3") { return Ok(false); }
     let resp = blocking_client()?.post(format!("http://{}/_host/fork", st.control_addr)).json(req).send()?;
-    Ok(resp.status().is_success())
+    if !resp.status().is_success() {
+        bail!("host fork failed ({}): {}", resp.status(), resp.text().unwrap_or_default());
+    }
+    Ok(true)
 }
 
 fn lock_fskit_manifest(home: &Path, project: &str) -> Result<(PathBuf, fs::File)> {
@@ -1189,9 +1209,29 @@ pub fn host_try_switch_base(
 
 /// Query a running LayrFS host for live pre-edit overlap on `rel_path`.
 /// Returns a map of `mounted_line_name -> is_dirty_on_rel_path` for lines covered by the host.
+#[cfg(test)]
 pub fn host_try_who_else(home: &Path, project: &str, rel_path: &str) -> Option<std::collections::HashMap<String, bool>> {
+    let out = host_try_who_else_raw(home, project, rel_path)?;
+    let dirty_set: std::collections::HashSet<String> = out.dirty_lines.into_iter().collect();
+    Some(out.covered_lines.into_iter().map(|line| { let d = dirty_set.contains(&line); (line, d) }).collect())
+}
+
+pub fn host_try_who_else_verified(repo: &layr_core::Repo, rel_path: &str) -> Option<std::collections::HashMap<String, bool>> {
+    let out = host_try_who_else_raw(&repo.home, &repo.project, rel_path)?;
+    let dirty_set: std::collections::HashSet<String> = out.dirty_lines.into_iter().collect();
+    let mut map = std::collections::HashMap::new();
+    for line in out.covered_lines {
+        let Some(lower) = out.lower_by_line.get(&line) else { continue; };
+        let Ok(Some(lr)) = repo.get_line(&line) else { continue; };
+        if repo.line_head_trees(&lr).ok().as_ref() != Some(lower) { continue; }
+        map.insert(line.clone(), dirty_set.contains(&line));
+    }
+    Some(map)
+}
+
+fn host_try_who_else_raw(home: &Path, project: &str, rel_path: &str) -> Option<WhoElseHostResponse> {
     let ep = percent_encode(rel_path);
-    let out: WhoElseHostResponse = fskit_try_json::<(), _>(home, project, "GET", &format!("/_host/who-else?path={ep}"), None)
+    fskit_try_json::<(), _>(home, project, "GET", &format!("/_host/who-else?path={ep}"), None)
         .or_else(|| {
             let st = load_host_state(home)?;
             let url = format!("/_host/who-else?project={}&path={ep}", percent_encode(project));
@@ -1200,11 +1240,10 @@ pub fn host_try_who_else(home: &Path, project: &str, rel_path: &str) -> Option<s
                 && let Some(previous) = host_get_json::<WhoElseHostResponse>(&old, &url) {
                 out.covered_lines.extend(previous.covered_lines);
                 out.dirty_lines.extend(previous.dirty_lines);
+                out.lower_by_line.extend(previous.lower_by_line);
             }
             Some(out)
-        })?;
-    let dirty_set: std::collections::HashSet<String> = out.dirty_lines.into_iter().collect();
-    Some(out.covered_lines.into_iter().map(|line| { let d = dirty_set.contains(&line); (line, d) }).collect())
+        })
 }
 
 /// A crashed extension may leave a socket behind. Only fall back to the

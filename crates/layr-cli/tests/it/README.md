@@ -19,7 +19,7 @@ Single integration test binary for `layr-cli`, organized by semantic hierarchy
 |---|---|---|
 | `vcs` | Lines, stacked layers, merge/conflicts, history, Git interop | [scenarios/vcs/README.md](scenarios/vcs/README.md) |
 | `fs` | LayrFS VFS, daemon lifecycle, overlap radar, GC/sweep | [scenarios/fs/README.md](scenarios/fs/README.md) |
-| `caches` | Build caches, adapters, action caches, retest | [scenarios/caches/README.md](scenarios/caches/README.md) |
+| `caches` | Build caches, adapters, action caches | [scenarios/caches/README.md](scenarios/caches/README.md) |
 | `workflows` | Ephemeral `run`, diagnostics (`compare`/`minimize`/`bisect`), collaboration, release | [scenarios/workflows/README.md](scenarios/workflows/README.md) |
 | `network` | Peer identity/trust, remotes, continuous sync, node accelerator | [scenarios/network/README.md](scenarios/network/README.md) |
 | `surface` | CLI ergonomics, legacy aliases, MCP parity | [scenarios/surface/README.md](scenarios/surface/README.md) |

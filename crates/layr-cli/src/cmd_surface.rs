@@ -314,7 +314,8 @@ pub struct SnapOptions {
     pub artifact: Option<String>,
     #[arg(long, default_value = "tree", hide_short_help = true, help_heading = "Advanced")]
     pub format: String,
-    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    /// Deprecated no-op
+    #[arg(long, hide = true)]
     pub sweep: bool,
     #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub workspace: Option<PathBuf>,
@@ -385,14 +386,7 @@ pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<()> {
                 if erofs && (opts.img.push_oci.is_some() || (p.exists() && opts.workspace.is_none())) {
                     return cmd_node::cmd_image_compose(ctx, vec![p.to_owned()], opts.img);
                 }
-                return cmd_collab::cmd_cache_save(
-                    ctx,
-                    Some(artifact),
-                    opts.sweep,
-                    opts.workspace,
-                    false,
-                    erofs,
-                );
+                return cmd_collab::cmd_cache_save(ctx, Some(artifact), opts.workspace, false, erofs);
             }
             other => bail!(
                 "unknown --format '{other}' (expected one of: tree, erofs, ext4, block-cow, crash)"
@@ -617,7 +611,7 @@ pub(crate) fn build_run_digest(res: &layr_run::RunResult, job: &layr_run::Job) -
         run: res.run.clone(),
         exit_code: res.exit_code, duration_ms: res.duration_ms, commit_oid: Some(res.commit_oid.clone()),
         skipped: res.skipped_unchanged, reused_from_commit: res.reused_from_commit.clone(),
-        work_slots_saved: res.work_slots_saved,
+        work_slots_saved: res.work_slots_saved, skipped_caches: res.skipped_caches.clone(),
         state_id: None, log_ref: None, total_lines, signal_lines, tail: tail.into(),
     }
 }

@@ -20,6 +20,7 @@ pub enum VfsError {
     PermissionDenied,
     ReadOnly,
     CrossDevice,
+    Busy,
     Stale,
     Io(String),
     Other(String),
@@ -40,6 +41,7 @@ impl VfsError {
             Self::PermissionDenied => libc::EACCES,
             Self::ReadOnly => libc::EROFS,
             Self::CrossDevice => libc::EXDEV,
+            Self::Busy => libc::EBUSY,
             Self::Stale => libc::ESTALE,
             Self::Io(_) | Self::Other(_) => libc::EIO,
         }
@@ -60,6 +62,7 @@ impl fmt::Display for VfsError {
             Self::PermissionDenied => f.write_str("permission denied"),
             Self::ReadOnly => f.write_str("read-only filesystem"),
             Self::CrossDevice => f.write_str("cross-device link"),
+            Self::Busy => f.write_str("device or resource busy"),
             Self::Stale => f.write_str("stale file handle"),
             Self::Io(msg) => write!(f, "i/o error: {msg}"),
             Self::Other(msg) => f.write_str(msg),
@@ -124,6 +127,7 @@ pub struct FileAttr {
     pub mtime: i64,
     pub mtime_nsec: u32,
     pub ctime: i64,
+    pub ctime_nsec: u32,
     pub atime: i64,
 }
 

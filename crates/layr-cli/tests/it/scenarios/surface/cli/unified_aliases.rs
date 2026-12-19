@@ -63,7 +63,9 @@ fn e2e_v23_unified_cli_surface_and_legacy_aliases() {
     .trim()
     .to_string();
 
-    // 3. Artifact snapshot (`layr snap --artifact target`) MUST NOT move HEAD.
+    // 3. Artifact snapshot (`layr snap --artifact target`) MUST NOT move HEAD. The build starts
+    //    from an empty directory Layr recorded.
+    layr_ok(&home, Some(&main_dir), &["cache", "warm", "target"]);
     fs::create_dir_all(main_dir.join("target/debug")).unwrap();
     fs::write(main_dir.join("target/debug/out.rlib"), "fake-rlib").unwrap();
     let art_out = layr_ok(&home, Some(&main_dir), &["snap", "--artifact", "target", "--format", "tree"]);
@@ -217,6 +219,7 @@ fn json_flag_never_emits_non_json_across_cli_surface() {
             assert_eq!(err["ok"], false, "`layr --json {}` error JSON missing ok=false: {err}", args.join(" "));
             assert!(err["error"].is_string(), "`layr --json {}` error JSON missing error string: {err}", args.join(" "));
         }
+        stderr.into_owned()
     };
 
     for ok_cmd in [
@@ -266,13 +269,21 @@ fn json_flag_never_emits_non_json_across_cli_surface() {
         assert_json(err_cmd, false);
     }
 
-    // `cache save --sweep --json` with a declared workspace cache must emit one valid JSON doc.
+    // The deprecated `--sweep` warns once in human mode and never disturbs JSON output or errors.
     fs::write(main_dir.join("layr.toml"), "version = 1\n[caches.out]\nadapter = \"exec\"\npath = \"out\"\n").unwrap();
     fs::write(main_dir.join(".gitignore"), "out/\n").unwrap();
     layr_ok(&home, Some(&main_dir), &["snap", "-m", "declare exec cache"]);
     fs::create_dir_all(main_dir.join("out")).unwrap();
     fs::write(main_dir.join("out/artifact.bin"), "ok\n").unwrap();
-    assert_json(&["cache", "save", "--sweep"], true);
+    for args in [&["cache", "save", "--sweep"][..], &["snap", "--artifact", "out", "--sweep"]] {
+        assert!(!assert_json(args, true).contains("--sweep is deprecated"), "{args:?}");
+        let human = run_layr(&home, Some(&main_dir), args);
+        assert!(human.status.success(), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&human.stderr).matches("--sweep is deprecated").count(), 1, "{args:?}");
+    }
+    for args in [&["cache", "save", "--workspace", "missing", "--sweep"][..], &["snap", "--artifact", "out", "--format", "unknown", "--sweep"]] {
+        assert_json(args, false);
+    }
 
     // `run --memo <name> --freeze-on-fail --json` with non-zero exit + freeze must emit ONE valid JSON doc.
     let memo_fail = run_layr(&home, Some(&main_dir), &[

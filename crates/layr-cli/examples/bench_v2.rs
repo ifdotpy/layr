@@ -251,7 +251,7 @@ fn main() {
                 kind: layr_objects::EntryKind::File,
                 mode: 0o644,
                 size: big_data.len() as u64,
-                mtime: baseline_mtime,
+                mtime: baseline_mtime, mtime_nsec: 0, epoch_mtime: false,
                 git_oid: None,
                 object_id: Some(big_blob_id),
                 symlink_target: None,
@@ -312,7 +312,6 @@ fn main() {
             let vfs = Arc::new(LineVfs::open(cfg).unwrap());
             let mut mcfg = FuseMountConfig::new(&mnt);
             mcfg.use_uring = uring_avail;
-            mcfg.no_open = true;
             hub.mount_line("bench-fuse", vfs.clone(), mcfg).unwrap();
             let mnt_ms = t_mnt.elapsed().as_secs_f64() * 1000.0;
 

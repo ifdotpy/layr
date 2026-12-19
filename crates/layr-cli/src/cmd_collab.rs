@@ -3,7 +3,7 @@ use crate::host_vfs::{
     host_health, host_try_fsmonitor, host_try_mount_line, host_try_unmount_line, MountLineRequest,
 };
 use anyhow::{anyhow, bail, Result};
-use layr_cache::{ActionCache, CacheManager, RustcActionCache, TestCache};
+use layr_cache::{ActionCache, CacheManager};
 use layr_collab::{
     add_comment, add_review, attach_release_files, attach_screenshot, get_change,
     list_attachments, list_changes, open_change_with_expect, queue_change_with_expect,
@@ -32,8 +32,8 @@ impl RunHost for FuseHost {
         Ok(())
     }
 
-    fn live(&self, repo: &Repo, id: &str) -> bool {
-        host_try_fsmonitor(&repo.home, &repo.project, id, "0").is_some()
+    fn changes(&self, repo: &Repo, id: &str, token: &str) -> Option<(String, Vec<String>)> {
+        host_try_fsmonitor(&repo.home, &repo.project, id, token).map(|fm| (fm.token, fm.paths))
     }
 
     fn unmount(&self, repo: &Repo, id: &str) -> bool {
@@ -309,7 +309,7 @@ pub fn cmd_protect(ctx: &CliCtx, ref_name: Option<String>, checks: Vec<String>, 
 }
 
 /// A build restored for HEAD may backdate its inputs. Check the source
-/// once, before sweeping or publishing any of the requested directories.
+/// once, before publishing any of the requested directories.
 pub(crate) fn check_cache_source(
     repo: &layr_core::Repo, root: &Path, scope: Option<&str>, cfg: &layr_core::RepoConfig, name: Option<&str>,
 ) -> Result<()> {
@@ -334,7 +334,7 @@ pub(crate) fn check_cache_source(
         }
         let status = Command::new("git").current_dir(root)
             .args(["status", "--porcelain", "--untracked-files=normal", "--"])
-            .args(cfg.caches.values().map(|d| format!(":(exclude,literal){}", d.path.trim_end_matches('/'))))
+            .args(cfg.caches.values().map(|d| format!(":(exclude,literal){}", d.path)))
             .output()?;
         if !status.status.success() { bail!("cannot verify Git workspace: {}", String::from_utf8_lossy(&status.stderr)); }
         if !status.stdout.is_empty() {
@@ -347,7 +347,6 @@ pub(crate) fn check_cache_source(
 pub fn cmd_cache_save(
     ctx: &CliCtx,
     name: Option<String>,
-    sweep: bool,
     workspace: Option<PathBuf>,
     erofs: bool,
     erofs_only: bool,
@@ -401,68 +400,59 @@ pub fn cmd_cache_save(
     let scope = (!external).then(|| ctx.active_line());
     check_cache_source(&repo, &root, scope.as_deref(), &rcfg, name.as_deref())?;
     let mut saved = 0usize;
-    let mut results = Vec::new();
-    for (cname, decl) in &rcfg.caches {
-        if let Some(ref filter) = name {
-            if filter != cname {
-                continue;
-            }
-        }
+    let (mut results, mut skipped, mut checks) = (Vec::new(), Vec::new(), layr_cache::InstallChecks::default());
+    for (cname, decl) in rcfg.caches.iter().filter(|(c, _)| name.as_ref().is_none_or(|n| n == *c)) {
         let dir = CacheManager::declared_dir(&repo, &root, scope.as_deref(), cname, decl)?;
-        if dir.exists() {
-            let platform = layr_cache::PlatformKey::for_workspace(&decl.adapter, &root);
-            // Validate before a sweep can mutate the source. EROFS-only
-            // skips the regular ingestion path and needs the same check.
-            if sweep || erofs_only {
-                layr_cache::CacheOriginMeta::check_save(&dir, Some(Path::new(&decl.path)), &platform)?;
-            }
-            if sweep {
-                layr_cache::adapters::registry::check_runtime_gate(&decl.adapter, "sweep", &root, Some(Path::new(&decl.path)))?;
-                let srep = layr_cache::adapter_for_name(&decl.adapter).sweep(&dir)?;
-                if !ctx.json {
-                    println!("Swept '{cname}': removed {} files, freed {:.2} MiB", srep.removed_files, mib(srep.freed_bytes));
+        if !dir.try_exists()? { continue; }
+        saved += 1;
+        let platform = layr_cache::PlatformKey::for_workspace(&decl.adapter, &root);
+        let (entry, skip, can_image) = if erofs_only {
+            let ok = CacheManager::can_publish_clean_image(&repo, &root, &dir, !external, &head, cname, decl, &platform, &mut checks)?;
+            let sk = (!ok).then(|| layr_cache::SkippedSave {
+                cache_name: cname.clone(), requested_commit: head.clone(), reason: layr_cache::SkipReason::Image,
+                origin_commit: layr_cache::CacheOriginMeta::load(&dir).ok().flatten().as_ref().and_then(|m| m.commit()).map(str::to_owned),
+            });
+            (None, sk, ok)
+        } else {
+            match CacheManager::save_declared(&repo, &root, &dir, !external, &head, cname, decl, &platform, &mut checks)? {
+                layr_cache::SaveOutcome::Published(entry) => {
+                    let clean = entry.toolchain == platform.raw().toolchain;
+                    (Some(entry), None, clean)
                 }
+                layr_cache::SaveOutcome::Skipped(skip) => (None, Some(skip), false),
             }
-            let mut entry = None;
-            if !erofs_only {
-                let e = CacheManager::save_declared(&repo, &root, scope.as_deref(), &head, cname, decl, &platform)?;
-                if !ctx.json {
-                    println!(
-                        "Saved cache '{cname}' for {} ({} bytes, tree {})",
-                        short_oid(&head),
-                        e.bytes,
-                        short_oid(&e.tree_id.to_hex())
-                    );
-                }
-                entry = Some(e);
-            }
-            if erofs || erofs_only {
-                let erofs_name = format!("{cname}-erofs");
-                crate::cmd_node::save_erofs_cache_entry(
-                    &repo,
-                    &head,
-                    &erofs_name,
-                    &dir,
-                    platform,
-                    external.then(|| root.to_string_lossy().into_owned()),
-                    None,
-                    ctx.json,
-                )?;
-            }
-            // Evict only after every part of this save succeeded.
-            if let Some(e) = entry {
-                let eviction = CacheManager::evict_after_save(&repo, &e, decl.history, decl.limit_gb)?;
-                if !ctx.json {
-                    print_save_eviction(&eviction);
-                }
-                results.push(serde_json::json!({
-                    "cache": cname, "commit": head, "bytes": e.bytes, "tree": e.tree_id.to_hex(), "eviction": eviction,
-                }));
-            }
-            saved += 1;
+        };
+        if let Some(skip) = skip {
+            if !ctx.json { println!("Skipped cache '{cname}': {}", skip.reason); }
+            skipped.push(skip);
+            continue;
         }
+        let refused = (erofs || erofs_only) && !can_image;
+        let want_image = (erofs || erofs_only) && can_image;
+        if let Some(e) = &entry && !ctx.json {
+            println!("Saved cache '{cname}' for {} ({} bytes, tree {})", short_oid(&head), e.bytes, short_oid(&e.tree_id.to_hex()));
+        }
+        if refused && !ctx.json { println!("Skipped image '{cname}-erofs': {}", layr_cache::SkipReason::Image); }
+        let image = want_image.then(|| crate::cmd_node::save_erofs_cache_entry(
+            &repo, &head, &format!("{cname}-erofs"), &dir, platform, external.then(|| root.to_string_lossy().into_owned()), None, ctx.json,
+        )).transpose()?;
+        // Evict only after every part of this save succeeded; cleanup errors never fail a committed save.
+        let eviction = entry.as_ref().and_then(|e| match CacheManager::evict_after_save(&repo, e, decl.history, decl.limit_gb) {
+            Ok(ev) => Some(ev),
+            Err(err) => {
+                if !ctx.json { eprintln!("warning: post-save eviction failed: {err:#}"); }
+                None
+            }
+        });
+        if let Some(ev) = &eviction && !ctx.json { print_save_eviction(ev); }
+        let bytes = entry.as_ref().or(image.as_ref()).map(|e| e.bytes);
+        let tree = entry.as_ref().or(image.as_ref()).map(|e| e.tree_id.to_hex());
+        results.push(serde_json::json!({
+            "cache": cname, "commit": head, "bytes": bytes, "tree": tree,
+            "image": image, "image_skipped": refused.then_some(layr_cache::SkipReason::Image), "eviction": eviction,
+        }));
     }
-    ctx.emit_or(&serde_json::json!({ "saved": results }), || {
+    ctx.emit_or(&serde_json::json!({ "saved": results, "skipped": skipped }), || {
         if saved == 0 {
             println!("No matching cache directories found in layr.toml / workspace '{}'.", root.display());
         }
@@ -519,7 +509,14 @@ pub fn cmd_cache_fetch_warm(ctx: &CliCtx, args: FetchWarmArgs) -> Result<()> {
         }
     });
     let decl = rcfg.caches.get(&cname).cloned().unwrap_or_else(|| layr_cache::adapters::workspace_cache(None));
-    let eff_path = cache_path.unwrap_or(decl.path);
+    let eff_path = match cache_path {
+        Some(p) => {
+            if p.contains('\\') { bail!("invalid cache path '{p}': backslashes are not allowed"); }
+            layr_core::Repo::validate_workspace_rel_path(&workspace, &p)?;
+            layr_core::normalize_repo_path(p.trim_end_matches('/'))?
+        }
+        None => decl.path,
+    };
     let eff_adapter = adapter.unwrap_or(decl.adapter);
 
     let cfg = layr_core::GlobalConfig::load_or_init(&ctx.home)?;
@@ -605,30 +602,27 @@ pub(crate) fn warm_line_mode(
         layr_cache::store::RestoreBatch::for_workspace(source.unwrap_or(line))
     };
     batch.explicit = explicit;
-    for (name, decl) in config.caches {
+    for (name, decl) in layr_cache::restore_order(config.caches) {
         let selected = layr_cache::restore_selected(names, &name, source.is_some());
         layr_core::Repo::validate_workspace_rel_path(root, &decl.path)?;
-        let path = root.join(decl.path.trim_end_matches('/'));
+        let path = root.join(&decl.path);
         let has_head = line.layer_heads.contains_key("main");
         let restore = (selected && has_head).then_some(|batch: &mut _| CacheManager::restore_for_batch(repo, line, &name, &decl, &[], batch));
         let live = source.map(|from| (path.as_path(), Path::new(&from.path)));
         match CacheManager::adopt_or_restore(repo, &line.name, &name, &decl, live, root, &mut batch, restore)? {
-            Some(rep) => {
-                batch.include(&decl, &rep);
+            Some(mut rep) => {
+                batch.include(&decl, &mut rep)?;
                 outcomes.insert(name, cache_outcome(&rep));
             }
             None if selected => { outcomes.insert(name, "cold: no commit".into()); }
-            None if source.is_none() => {
-                if let Ok(dir) = CacheManager::declared_dir(repo, root, Some(&line.name), &name, &decl)
-                    && dir.is_dir()
-                {
-                    batch.preserve(&decl, &dir, None);
-                }
-            }
+            None if source.is_none() => match CacheManager::declared_dir(repo, root, Some(&line.name), &name, &decl) {
+                Ok(dir) => batch.preserve(Some(&decl.adapter), &dir, None),
+                Err(_) => batch.preserve(None, &path, None),
+            },
             None => {}
         }
     }
-    batch.finish(root);
+    batch.finish(root, &mut [])?;
     Ok(outcomes)
 }
 
@@ -651,40 +645,42 @@ pub fn cmd_cache_warm(ctx: &CliCtx, name: Option<String>) -> Result<()> {
     ctx.emit_or(&outcomes, || print_caches(&outcomes))
 }
 
-fn format_action_cache_line(label: &str, entries: usize, hits: u64, misses: u64, direct: u64, remote: u64, remote_errs: u64) -> String {
-    let mut extra = Vec::new();
-    if direct > 0 { extra.push(format!("direct={direct}")); }
-    if remote > 0 { extra.push(format!("remote={remote}")); }
-    if remote_errs > 0 { extra.push(format!("remote_errors={remote_errs}")); }
-    if extra.is_empty() {
-        format!("Action cache ({label}): {entries} entries, hits={hits}, misses={misses}")
-    } else {
-        format!("Action cache ({label}): {entries} entries, hits={hits} ({}), misses={misses}", extra.join(", "))
-    }
+pub(crate) fn rustc_cache_compat_stats() -> serde_json::Value {
+    serde_json::json!({
+        "hits": 0, "misses": 0, "passthroughs": 0, "stored_entries": 0, "stored_bytes": 0,
+        "remote_hits": 0, "remote_errors": 0,
+    })
 }
 
 pub fn cmd_cache_stats(ctx: &CliCtx) -> Result<()> {
     let repo = ctx.open_repo()?;
-    let (st, cc, rc) = (CacheManager::stats(&repo)?, ActionCache::stats(&repo.db)?, RustcActionCache::stats(&repo.db)?);
+    let (st, cc) = (CacheManager::stats(&repo)?, ActionCache::stats(&repo.db)?);
     if ctx.json {
-        return ctx.emit_json(&serde_json::json!({ "caches": st, "action_cache": cc, "rustc_cache": rc }));
+        return ctx.emit_json(&serde_json::json!({
+            "caches": st, "action_cache": cc, "rustc_cache": rustc_cache_compat_stats(),
+        }));
     }
     println!("Build caches: {} entries, {:.2} MiB total ({} unpacked trees)",
         st.cache_entry_count, mib(st.total_bytes), st.unpacked_dir_count);
-    println!("{}", format_action_cache_line("layr-cc", cc.stored_entries, cc.hits, cc.misses, cc.direct_hits, cc.remote_hits, cc.remote_errors));
+    let hit_detail: Vec<String> = [("direct", cc.direct_hits), ("remote", cc.remote_hits)]
+        .into_iter().filter(|(_, n)| *n > 0).map(|(k, n)| format!("{k}={n}")).collect();
+    let hit_detail = if hit_detail.is_empty() { String::new() } else { format!(" ({})", hit_detail.join(", ")) };
+    let err_part = if cc.remote_errors > 0 { format!(", remote_errors={}", cc.remote_errors) } else { String::new() };
+    println!("Action cache (layr-cc): {} entries, hits={}{hit_detail}, misses={}{err_part}", cc.stored_entries, cc.hits, cc.misses);
+    if let Some(err) = &cc.last_remote_error { println!("  last remote error: {err}"); }
     if cc.passthroughs > 0 {
         println!("Uncached (layr-cc): {} commands; top reasons:", cc.passthroughs);
         let mut reasons: Vec<_> = cc.passthrough_reasons.iter().collect();
         reasons.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         for (reason, count) in reasons.into_iter().take(10) { println!("  {count:>8}  {reason}"); }
     }
-    if rc.stored_entries > 0 || rc.hits > 0 || rc.misses > 0 {
-        println!("{}", format_action_cache_line("layr-rustc", rc.stored_entries, rc.hits, rc.misses, 0, rc.remote_hits, rc.remote_errors));
-    }
     Ok(())
 }
 
 pub fn cmd_cache_sweep(ctx: &CliCtx, name: Option<String>, dry_run: bool, grace_secs: u64, trash_only: bool) -> Result<()> {
+    if let Some(n) = name && !ctx.json {
+        eprintln!("warning: per-cache sweep ('{n}') is deprecated and is a no-op; sweeping orphan run state only");
+    }
     if trash_only {
         if !ctx.home.is_dir() { return Ok(()); }
         let locks = ctx.home.join("locks");
@@ -712,27 +708,10 @@ pub fn cmd_cache_sweep(ctx: &CliCtx, name: Option<String>, dry_run: bool, grace_
     }
     let repo = ctx.open_repo()?;
     let runs = repo.sweep_orphan_run_state(std::time::Duration::from_secs(grace_secs), dry_run)?;
-    let mut swept = Vec::new();
-    // Line cache sweeps have no dry run, so `--dry-run` only lists run state.
-    if !dry_run {
-        let line_name = ctx.active_line();
-        let line = repo.get_line(&line_name)?.ok_or_else(|| anyhow::anyhow!("line '{line_name}' not found"))?;
-        let rcfg = repo.load_effective_config(Some(Path::new(&line.path)))?;
-        for (cname, decl) in &rcfg.caches {
-            if name.as_ref().is_some_and(|filter| filter != cname) { continue; }
-            swept.push((cname.clone(), CacheManager::sweep_line_cache_path(&repo, &line_name, cname, &decl.path, &decl.adapter)?));
-        }
-    }
     if ctx.json {
-        let caches: Vec<_> = swept.iter().map(|(cname, rep)| serde_json::json!({
-            "cache": cname, "removed_files": rep.removed_files, "freed_bytes": rep.freed_bytes,
-        })).collect();
-        return ctx.emit_json(&serde_json::json!({ "run_state": runs, "caches": caches }));
+        return ctx.emit_json(&serde_json::json!({ "run_state": runs, "caches": [] }));
     }
     print_run_state_sweep(&runs);
-    for (cname, rep) in swept {
-        println!("Swept '{cname}': removed {} files, freed {:.2} MiB", rep.removed_files, mib(rep.freed_bytes));
-    }
     Ok(())
 }
 
@@ -771,24 +750,68 @@ pub fn cmd_cache_cc(ctx: &CliCtx, args: Vec<String>) -> Result<i32> {
     Ok(ActionCache::exec_compiler_with_remote(&repo.pool, &repo.db, &args, remote.as_ref().map(|r| r as &dyn layr_cache::ActionCacheRemote)))
 }
 
+fn collect_retest_inputs(root: &Path, dir: &Path, out: &mut std::collections::BTreeSet<(String, PathBuf)>) -> Result<()> {
+    use anyhow::Context;
+    for entry in fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_dir() && !ft.is_symlink() {
+            collect_retest_inputs(root, &path, out)?;
+        } else {
+            let label = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            out.insert((label, path));
+        }
+    }
+    Ok(())
+}
+
 pub fn cmd_cache_retest(ctx: &CliCtx, test_name: String, inputs: Vec<PathBuf>, command: Vec<String>) -> Result<i32> {
-    let (repo, _, line) = ctx.open_line()?;
+    use anyhow::Context;
+    if !ctx.json { eprintln!("warning: `layr cache retest` is deprecated; use `layr run --memo` instead"); }
+    if command.is_empty() { bail!("`layr cache retest` is deprecated; pass a command after `--` or use `layr run --memo`"); }
+    let (_, _, line) = ctx.open_line()?;
     let root = PathBuf::from(&line.path);
     let input_paths = if inputs.is_empty() { vec![PathBuf::from(".")] } else { inputs };
-    let hash = TestCache::hash_inputs(&root, &input_paths)?;
-    if TestCache::check_by_hash(&repo.pool, &repo.db, &test_name, &hash)?.is_cached_pass() {
-        ctx.emit_or(&serde_json::json!({ "test_name": test_name, "hash": hash, "cached_pass": true, "exit_code": 0 }), || {
-            println!("[retest] CACHED_PASS {test_name} (hash {})", short_oid(&hash));
-        })?;
-        return Ok(0);
+    let mut expanded = std::collections::BTreeSet::new();
+    for raw in &input_paths {
+        let full = if raw.is_absolute() { raw.clone() } else { root.join(raw) };
+        match fs::symlink_metadata(&full) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => collect_retest_inputs(&root, &full, &mut expanded)?,
+            _ => {
+                let label = raw.strip_prefix(&root).unwrap_or(raw).to_string_lossy().replace('\\', "/");
+                expanded.insert((label, full));
+            }
+        }
     }
-    if command.is_empty() { bail!("retest miss for '{test_name}' and no command provided after `--`"); }
-    let started = std::time::Instant::now();
+    let mut final_buf = b"layr-retest-v1\0".to_vec();
+    for (label, full) in expanded {
+        let mut entry_buf = label.as_bytes().to_vec();
+        entry_buf.push(0);
+        match fs::symlink_metadata(&full) {
+            Ok(m) if m.file_type().is_symlink() => {
+                entry_buf.extend_from_slice(b"SYMLINK\0");
+                entry_buf.extend_from_slice(fs::read_link(&full)?.to_string_lossy().as_bytes());
+            }
+            Ok(m) if m.is_file() => {
+                let bytes = fs::read(&full).with_context(|| format!("read {}", full.display()))?;
+                entry_buf.extend_from_slice(b"FILE\0");
+                entry_buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                entry_buf.extend_from_slice(&bytes);
+            }
+            Ok(_) => entry_buf.extend_from_slice(b"OTHER\0"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => entry_buf.extend_from_slice(b"MISSING\0"),
+            Err(e) => return Err(e).with_context(|| format!("stat {}", full.display())),
+        }
+        let digest = layr_objects::ObjectId::hash_bytes(&entry_buf);
+        final_buf.extend_from_slice(label.as_bytes());
+        final_buf.push(0);
+        final_buf.extend_from_slice(&digest.0);
+    }
+    let hash = layr_objects::ObjectId::hash_bytes(&final_buf).to_hex();
     let out = Command::new(&command[0]).args(&command[1..]).current_dir(&root).output()?;
     let code = out.status.code().unwrap_or(1);
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
-    let status = if code == 0 { layr_cache::TestStatus::Pass } else { layr_cache::TestStatus::Fail };
-    TestCache::record_with_hash(&repo.pool, &repo.db, &test_name, &hash, status, code, started.elapsed().as_millis() as u64, stdout.clone(), stderr.clone())?;
     ctx.emit_or(&serde_json::json!({ "test_name": test_name, "hash": hash, "cached_pass": false, "exit_code": code, "stdout": stdout, "stderr": stderr }), || {
         if !stdout.is_empty() { print!("{stdout}"); }
         if !stderr.is_empty() { eprint!("{stderr}"); }

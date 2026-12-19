@@ -53,11 +53,60 @@ impl WarmCacheAttach {
             "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(commit_oid, cache_name, os, arch, toolchain)
-             DO UPDATE SET tree_id=excluded.tree_id, baseline_mtime=excluded.baseline_mtime, bytes=excluded.bytes, last_used_at=excluded.last_used_at",
+             DO UPDATE SET tree_id=excluded.tree_id, baseline_mtime=excluded.baseline_mtime, bytes=excluded.bytes,
+               created_at=MAX(cache_entries.created_at, excluded.created_at), last_used_at=MAX(cache_entries.last_used_at, excluded.last_used_at)",
             rusqlite::params![commit, self.cache_name, self.os, self.arch, self.toolchain,
                 self.tree_id.to_hex(), self.baseline_mtime, self.bytes as i64, created, used],
         ).with_context(|| format!("publish cache '{}'", self.cache_name))?;
         Ok(())
+    }
+
+    /// Apply a synced cache entry with the same precedence as S3 snapshot merge: newer `created_at`
+    /// wins, clean `<tc>` beats `v3/<tc>` on equal-second ties, losing arrivals are ignored (while
+    /// advancing `last_used_at` if newer), and a winning arrival deletes any redundant sibling spelling.
+    pub fn apply_synced_tx(&self, tx: &Transaction<'_>, commit: &str, created: i64, used: i64) -> Result<()> {
+        let raw = self.toolchain.strip_prefix("v3/").unwrap_or(&self.toolchain);
+        let is_clean = raw.len() == self.toolchain.len();
+        let sibling = if is_clean { format!("v3/{raw}") } else { raw.to_owned() };
+        let existing: Vec<(String, i64, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT toolchain, created_at, last_used_at FROM cache_entries
+                 WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain IN (?5, ?6)",
+            )?;
+            let rows = stmt.query_map(
+                rusqlite::params![commit, self.cache_name, self.os, self.arch, self.toolchain, sibling],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut max_used = used;
+        let mut winner: Option<&(String, i64, i64)> = None;
+        for row in &existing {
+            max_used = max_used.max(row.2);
+            let beats_incoming = row.1 > created || (row.1 == created && row.0 != self.toolchain && !is_clean);
+            if beats_incoming && winner.is_none_or(|w| row.1 > w.1 || (row.1 == w.1 && !row.0.starts_with("v3/"))) {
+                winner = Some(row);
+            }
+        }
+        if let Some((win_tc, _, win_used)) = winner {
+            let loser = if win_tc == &self.toolchain { &sibling } else { &self.toolchain };
+            tx.execute(
+                "DELETE FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain=?5",
+                rusqlite::params![commit, self.cache_name, self.os, self.arch, loser],
+            )?;
+            if max_used > *win_used {
+                tx.execute(
+                    "UPDATE cache_entries SET last_used_at=?1 WHERE commit_oid=?2 AND cache_name=?3 AND os=?4 AND arch=?5 AND toolchain=?6",
+                    rusqlite::params![max_used, commit, self.cache_name, self.os, self.arch, win_tc],
+                )?;
+            }
+            return Ok(());
+        }
+        tx.execute(
+            "DELETE FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain=?5",
+            rusqlite::params![commit, self.cache_name, self.os, self.arch, sibling],
+        )?;
+        self.record_tx(tx, commit, created, max_used)
     }
 }
 
@@ -359,7 +408,8 @@ impl ProjectDb {
                      SELECT rowid FROM (
                          SELECT rowid,
                                 ROW_NUMBER() OVER (
-                                    PARTITION BY cache_name, os, arch, toolchain
+                                    PARTITION BY cache_name, os, arch,
+                                        CASE WHEN toolchain LIKE 'v3/%' THEN substr(toolchain, 4) ELSE toolchain END
                                     ORDER BY created_at DESC, last_used_at DESC, rowid DESC
                                 ) AS rn
                          FROM cache_entries
@@ -518,5 +568,70 @@ impl ProjectDb {
         let out = f(&tx)?;
         tx.commit()?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synced_cache_entry_prefers_newer_and_clean_on_tie_and_shares_prune_bucket() {
+        let dir = std::env::temp_dir().join(format!("layr-db-sync-{}", rand::random::<u64>()));
+        let db = ProjectDb::open(dir.join("meta.sqlite")).unwrap();
+        let oid = |b: u8| layr_objects::ObjectId::hash_bytes(&[b]);
+        let attach = |tc: &str, b: u8| WarmCacheAttach {
+            cache_name: "cargo".into(), os: "linux".into(), arch: "x86_64".into(),
+            toolchain: tc.into(), tree_id: oid(b), baseline_mtime: 100, bytes: 10,
+        };
+        let rows = || -> Vec<(String, String, i64, i64)> {
+            db.query_vec(
+                "SELECT toolchain, tree_id, created_at, last_used_at FROM cache_entries WHERE commit_oid='c1' ORDER BY toolchain",
+                [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ).unwrap()
+        };
+        // 1. Newer raw (200), then older raw (100) ignored, then equal-second v3 (200) ignored.
+        db.write(|tx| {
+            attach("rust", 1).apply_synced_tx(tx, "c1", 200, 200)?;
+            attach("rust", 2).apply_synced_tx(tx, "c1", 100, 250)?;
+            attach("v3/rust", 3).apply_synced_tx(tx, "c1", 200, 200)?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(rows(), vec![("rust".into(), oid(1).to_hex(), 200, 250)]);
+
+        // 2. Strictly newer v3 (300) replaces raw (200); older raw (100) is ignored (no duplicate).
+        db.write(|tx| {
+            attach("v3/rust", 4).apply_synced_tx(tx, "c1", 300, 300)?;
+            attach("rust", 5).apply_synced_tx(tx, "c1", 100, 100)?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(rows(), vec![("v3/rust".into(), oid(4).to_hex(), 300, 300)]);
+
+        // 3. Equal-second clean raw (300) beats v3 (300) and deletes sibling.
+        db.write(|tx| attach("rust", 6).apply_synced_tx(tx, "c1", 300, 300)).unwrap();
+        assert_eq!(rows(), vec![("rust".into(), oid(6).to_hex(), 300, 300)]);
+
+        // 4. Pre-seeded mixed-client duplicate rows (both raw and v3 at 200) are deduplicated even
+        //    on an older incoming arrival (150), keeping c0 inside a 2-commit retention limit.
+        db.write(|tx| {
+            attach("rust", 9).record_tx(tx, "c0", 100, 100)?;
+            attach("v3/rust", 10).record_tx(tx, "c1", 300, 200)?; // pre-existing mixed-client duplicate alongside raw@300
+            attach("v3/rust", 11).apply_synced_tx(tx, "c1", 150, 350)?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(rows(), vec![("rust".into(), oid(6).to_hex(), 300, 350)]);
+        assert_eq!(db.prune_cache_entries_keep(2).unwrap(), 0);
+
+        // 5. Shared 2-commit retention bucket across raw and v3/ spellings.
+        db.write(|tx| {
+            attach("v3/rust", 7).apply_synced_tx(tx, "c2", 400, 400)?;
+            attach("rust", 8).apply_synced_tx(tx, "c3", 500, 500)?;
+            Ok(())
+        }).unwrap();
+        let evicted = db.prune_cache_entries_keep(2).unwrap();
+        assert_eq!(evicted, 2);
+        let kept: Vec<String> = db.query_vec("SELECT commit_oid FROM cache_entries ORDER BY commit_oid", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, vec!["c2", "c3"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

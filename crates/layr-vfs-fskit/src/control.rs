@@ -814,22 +814,40 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
             }
         }
         ("GET", "/_host/overlaps") => {
-            let line = parse_query(&req.query).remove("line").unwrap_or_default();
-            if line.is_empty() {
-                return HttpResponse::error(400, "missing 'line' query parameter");
+            let Some(line) = parse_query(&req.query).remove("line").filter(|s| !s.is_empty()) else {
+                return HttpResponse::error(400, "missing 'line' query param");
+            };
+            let mut overlaps: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+            if let Some(dirty) = state.project.line(&line).and_then(|cur| cur.open_dirty_paths()) {
+                let mut siblings: Vec<_> = state.project.list_lines().into_iter()
+                    .filter(|l| l != &line)
+                    .filter_map(|l| state.project.line(&l).map(|v| (l, v)))
+                    .collect();
+                siblings.sort_by(|a, b| a.0.cmp(&b.0));
+                for p in dirty {
+                    let sibs: Vec<String> = siblings.iter()
+                        .filter_map(|(name, v)| v.who_else_snapshot(&p).is_some_and(|(_, d)| d).then(|| name.clone()))
+                        .collect();
+                    if !sibs.is_empty() { overlaps.insert(p, sibs); }
+                }
             }
-            let mut overlaps: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for (sibling, paths) in state.project.overlaps_for(&line) {
-                for p in paths { overlaps.entry(p).or_default().push(sibling.clone()); }
-            }
-            for siblings in overlaps.values_mut() { siblings.sort(); siblings.dedup(); }
             HttpResponse::json(200, &serde_json::json!({ "overlaps": overlaps }))
         }
         ("GET", "/_host/who-else") => {
             let rel_path = parse_query(&req.query).remove("path").unwrap_or_default();
-            let covered_lines = state.project.list_lines();
-            let dirty_lines = state.project.overlap_registry().lines_for_path(&rel_path, None);
-            HttpResponse::json(200, &serde_json::json!({ "covered_lines": covered_lines, "dirty_lines": dirty_lines }))
+            let mut covered_lines = Vec::new();
+            let mut dirty_lines = Vec::new();
+            let mut lower_by_line = std::collections::BTreeMap::new();
+            for l in state.project.list_lines() {
+                if let Some(v) = state.project.line(&l) && let Some((lower, is_dirty)) = v.who_else_snapshot(&rel_path) {
+                    covered_lines.push(l.clone());
+                    if is_dirty { dirty_lines.push(l.clone()); }
+                    lower_by_line.insert(l, lower);
+                }
+            }
+            HttpResponse::json(200, &serde_json::json!({
+                "covered_lines": covered_lines, "dirty_lines": dirty_lines, "lower_by_line": lower_by_line,
+            }))
         }
         ("GET", "/_host/fsmonitor") => {
             let params = parse_query(&req.query);
@@ -840,8 +858,8 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
             let token = params.get("token").map(String::as_str).unwrap_or("0");
             let vfs = mounted_line!(&line);
             let (new_tok, paths) = vfs.fsmonitor_query_v2(token);
-            let dirty_paths: Vec<String> = vfs.dirty_paths().into_iter().collect();
-            HttpResponse::json(200, &serde_json::json!({ "token": new_tok, "paths": paths, "dirty_paths": dirty_paths }))
+            let (lower, dirty_paths) = vfs.dirty_against_lower();
+            HttpResponse::json(200, &serde_json::json!({ "token": new_tok, "paths": paths, "dirty_paths": dirty_paths, "lower": lower }))
         }
         _ => HttpResponse::error(404, format!("unknown control route {} {}", req.method, req.path)),
     }

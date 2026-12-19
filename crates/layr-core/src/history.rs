@@ -281,11 +281,11 @@ impl<'a> LineQuery<'a> {
         Ok(self.bases[head].clone())
     }
 
-    fn entry(&mut self, oid: &str, path: &str) -> Result<Option<GitTreeLeaf>> {
+    fn walk_entry(&mut self, oid: &str, path: &str) -> Result<Option<(GitOid, u32)>> {
         if oid.len() != 40 {
             let commit = self.repo.get_commit(oid)?.ok_or_else(|| anyhow!("missing commit {oid}"))?;
             return Ok(self.repo.read_file_in_commit(&commit, path)?.map(|(bytes, mode)| {
-                GitTreeLeaf::from_git_mode(mode, layr_objects::git_hash(GitObjKind::Blob, &bytes))
+                (layr_objects::git_hash(GitObjKind::Blob, &bytes), mode)
             }));
         }
         if !self.trees.contains_key(oid) {
@@ -293,7 +293,7 @@ impl<'a> LineQuery<'a> {
                 .query_row([oid], |r| r.get(0))?;
             self.trees.insert(oid.to_owned(), GitOid::from_hex(&tree)?);
         }
-        let found = walk_git_path(self.trees[oid], path, |dir, part| {
+        walk_git_path(self.trees[oid], path, |dir, part| {
             if let std::collections::hash_map::Entry::Vacant(slot) = self.dirs.entry(dir) {
                 let (kind, raw) = self.repo.pool.get_git_object(&dir)?;
                 if kind != GitObjKind::Tree { bail!("expected Git tree {dir}"); }
@@ -305,8 +305,19 @@ impl<'a> LineQuery<'a> {
                 slot.insert(entries);
             }
             Ok(self.dirs[&dir].get(part.as_bytes()).copied())
-        })?;
-        Ok(found.filter(|&(_, mode)| mode != 0o040000).map(|(oid, mode)| GitTreeLeaf { oid, mode }))
+        })
+    }
+
+    fn entry(&mut self, oid: &str, path: &str) -> Result<Option<GitTreeLeaf>> {
+        Ok(self.walk_entry(oid, path)?.filter(|&(_, mode)| mode != 0o040000).map(|(oid, mode)| GitTreeLeaf { oid, mode }))
+    }
+
+    fn has_tracked_dir(&mut self, oid: &str, dir: &str) -> bool {
+        if oid.len() != 40 {
+            let Ok(Some(commit)) = self.repo.get_commit(oid) else { return false; };
+            return self.repo.has_private_dir(&commit.layer, &commit.tree_id, dir).unwrap_or(false);
+        }
+        self.walk_entry(oid, dir).ok().flatten().is_some_and(|(_, mode)| mode == 0o040000)
     }
 
     fn unlanded(&mut self, head: &str) -> Result<Vec<String>> {
@@ -325,21 +336,45 @@ impl<'a> LineQuery<'a> {
 
     fn source(&mut self, line: &LineRecord, layer: &str, path: &str, live: Option<bool>,
               probe: &mut WorkspaceProbe, uncovered: &mut Vec<String>) -> Option<WhoElseSource> {
-        if live == Some(true) { return Some(WhoElseSource::Live); }
-        let native = live.is_none() && line.mount_kind == "native" && Path::new(&line.path).is_dir();
-        let result = self.probe(line, layer, path, native.then_some(probe));
-        if (result.is_err() || !native && live.is_none()) && uncovered.last() != Some(&line.name) {
+        // The live set holds touched paths, including same-byte writes and same-mode chmods, so a
+        // live hit is only a candidate: compare the mounted view with the line's head. A legacy
+        // FSKit volume next to a native checkout is a view this cannot read.
+        // Touch the sibling's directory only when its view will be read: a stuck mount must not
+        // hang a query that does not need it.
+        let root = || Path::new(&line.path).is_dir();
+        let (view, covered) = match (line.mount_kind.as_str(), live) {
+            ("native", _) if root() => (Some(WhoElseSource::WorkingTree), live != Some(true)),
+            ("fuse", Some(true)) if root() && !self.repo.vfs_offline(line) => (Some(WhoElseSource::Live), true),
+            ("fuse", Some(false)) => (None, true),
+            _ => (None, false),
+        };
+        let mut incomplete = !covered;
+        let result = self.probe(line, layer, path, view.map(|source| (source, probe)), &mut incomplete);
+        if (result.is_err() || incomplete) && uncovered.last() != Some(&line.name) {
             uncovered.push(line.name.clone());
         }
         result.unwrap_or_default()
     }
 
-    fn probe(&mut self, line: &LineRecord, layer: &str, path: &str, probe: Option<&mut WorkspaceProbe>) -> Result<Option<WhoElseSource>> {
+    fn probe(&mut self, line: &LineRecord, layer: &str, path: &str, view: Option<(WhoElseSource, &mut WorkspaceProbe)>,
+             incomplete: &mut bool) -> Result<Option<WhoElseSource>> {
         if line.mount_kind == "lazy" { return Ok(None); }
         let head = line.layer_heads.get(layer);
         let current = head.map(|h| self.entry(h, path)).transpose()?.flatten();
-        if let Some(probe) = probe && probe.dirty(self.repo, &self.conn, line, layer, path, current.as_ref())? {
-            return Ok(Some(WhoElseSource::WorkingTree));
+        if let Some((source, probe)) = view {
+            let mut tracked_dirs = HashSet::new();
+            for h in line.layer_heads.values() {
+                for p in Path::new(path).ancestors().skip(1).filter(|p| !p.as_os_str().is_empty()) {
+                    let s = p.to_string_lossy();
+                    if self.has_tracked_dir(h, &s) { tracked_dirs.insert(s.into_owned()); }
+                }
+            }
+            match probe.dirty(self.repo, &self.conn, line, layer, path, current.as_ref(), &mut |d| tracked_dirs.contains(d)) {
+                Ok(true) => return Ok(Some(source)),
+                Ok(false) => {}
+                // An unreadable working file leaves coverage incomplete; saved work still counts.
+                Err(_) => *incomplete = true,
+            }
         }
         if layer == "main" && let Some(head) = head {
             let base = self.base(head)?;
@@ -750,6 +785,14 @@ impl Repo {
         }
     }
 
+    fn has_private_dir(&self, layer: &str, tree_id: &str, dir: &str) -> Result<bool> {
+        let keys = self.layer_keys()?;
+        let plain = self.get_private_object_any_key(layer, "tree", &ObjectId::from_hex(tree_id)?, keys.get(layer))?;
+        let tree: layr_objects::Tree = serde_json::from_slice(&plain)?;
+        let prefix = format!("{dir}/");
+        Ok(tree.entries.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix)))
+    }
+
     fn read_private_file(&self, layer: &str, tree_id: &str, norm: &str) -> Result<Option<(Vec<u8>, u32)>> {
         let keys = self.layer_keys()?;
         let key = keys.get(layer);
@@ -1037,11 +1080,11 @@ impl Repo {
             for (layer, files) in &st.changes_by_layer {
                 for file in files {
                     let path = file.path.as_str();
-                    let live_hit = dirty.as_ref().map(|paths| paths.contains(path));
+                    // Check `path` and every non-empty ancestor directory so renamed directories match.
+                    let live_hit = dirty.as_ref().map(|paths| {
+                        std::iter::successors(Some(path), |p| p.rfind('/').map(|i| &p[..i])).any(|p| paths.contains(p))
+                    });
                     if let Some(source) = query.source(line, layer, path, live_hit, &mut probe, &mut st.uncovered_lines) {
-                        // Live FUSE lines have in-memory dirty upper-layer edits (whose chmod/whiteout
-                        // activity cannot be bounded by mtime alone); keep active live dirty hits visible.
-                        if source == WhoElseSource::Live { probe.uncertain_dirty = true; }
                         hits.push((path, source));
                     }
                 }

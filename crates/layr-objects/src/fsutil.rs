@@ -1,61 +1,221 @@
 //! Single source of truth for local filesystem magic constants and `ctime` trust probes.
 
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const EXT_SUPER_MAGIC: i64 = 0xEF53;
 pub const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
 pub const XFS_SUPER_MAGIC: i64 = 0x5846_5342;
-pub const TMPFS_MAGIC: i64 = 0x0102_1994;
 pub const ZFS_SUPER_MAGIC: i64 = 0x2FC1_2FC1;
 
 #[cfg(target_os = "linux")]
-fn is_trusted_statfs(st: &libc::statfs) -> bool {
-    matches!(
-        st.f_type as i64,
-        EXT_SUPER_MAGIC | BTRFS_SUPER_MAGIC | XFS_SUPER_MAGIC | TMPFS_MAGIC | ZFS_SUPER_MAGIC
-    )
+fn statfs_trusted_ctime(st: &libc::statfs) -> bool {
+    matches!(st.f_type as i64, EXT_SUPER_MAGIC | BTRFS_SUPER_MAGIC | XFS_SUPER_MAGIC | ZFS_SUPER_MAGIC)
 }
 
 #[cfg(target_os = "macos")]
-fn is_trusted_statfs(st: &libc::statfs) -> bool {
+fn statfs_trusted_ctime(st: &libc::statfs) -> bool {
     let name = unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) }
         .to_string_lossy()
         .to_ascii_lowercase();
     matches!(name.as_str(), "apfs" | "hfs")
 }
 
-/// Return true if `file` lives on a local filesystem whose kernel driver monotonically
-/// updates `ctime` on content writes and `utimensat` (explicitly excluding FUSE and network FS).
+/// Where a stat was read: an open descriptor, or a path.
+#[derive(Clone, Copy)]
+pub enum StatAt<'a> {
+    File(&'a File),
+    Path(&'a Path),
+}
+
+/// Whether `ctime` on the filesystem of `at` stands for content across commands: the kernel driver
+/// advances `ctime` on every write, mapped writes included (not FUSE, network mounts, overlayfs, or
+/// tmpfs). A descriptor is asked directly, so the answer is about the opened object.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn file_has_trusted_ctime(file: &File) -> bool {
+pub fn has_trusted_ctime(at: StatAt<'_>) -> bool {
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::AsRawFd;
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `st` is valid writable POD memory and `file` holds a live open fd.
-    (unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) } == 0) && is_trusted_statfs(&st)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn file_has_trusted_ctime(_file: &File) -> bool {
-    false
-}
-
-/// Path-based variant of `file_has_trusted_ctime`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn path_has_trusted_ctime(path: &Path) -> bool {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
-        return false;
+    // SAFETY: the descriptor is open, the path is NUL-terminated and `st` is writable POD memory.
+    let rc = match at {
+        StatAt::File(file) => unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) },
+        StatAt::Path(path) => {
+            let Some(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()).ok() else { return false };
+            unsafe { libc::statfs(cpath.as_ptr(), &mut st) }
+        }
     };
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `cpath` is NUL-terminated and `st` is valid writable POD memory.
-    (unsafe { libc::statfs(cpath.as_ptr(), &mut st) } == 0) && is_trusted_statfs(&st)
+    rc == 0 && statfs_trusted_ctime(&st)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn path_has_trusted_ctime(_path: &Path) -> bool {
+pub fn has_trusted_ctime(_at: StatAt<'_>) -> bool {
     false
+}
+
+pub fn path_has_trusted_ctime(path: &Path) -> bool {
+    has_trusted_ctime(StatAt::Path(path))
+}
+
+fn touch_atime_marker(file: &File) -> Option<FileStatKey> {
+    for _ in 0..2 {
+        let accessed = file.metadata().ok()?.accessed().ok()?;
+        file.set_times(std::fs::FileTimes::new().set_accessed(accessed)).ok()?;
+    }
+    let marker = FileStatKey::of(&file.metadata().ok()?);
+    (marker.ctime_secs > 0).then_some(marker)
+}
+
+/// A reading of the file clock on `file`'s filesystem: setting the object's access time to itself
+/// advances its `ctime` to the clock. Touched twice to defeat Linux multigrain timestamps. `None`
+/// when the filesystem does not keep durable `ctime`, or the object cannot be touched.
+pub fn ctime_marker(file: &File) -> Option<FileStatKey> {
+    if !has_trusted_ctime(StatAt::File(file)) { return None; }
+    touch_atime_marker(file)
+}
+
+/// A reading of the `ctime` clock on `path`'s filesystem (works on any writable POSIX filesystem
+/// including ext4, btrfs, apfs, tmpfs, overlayfs, and LayrFS).
+pub fn fs_clock_marker(path: &Path) -> Option<(i64, u32)> {
+    let m = touch_atime_marker(&File::open(path).ok()?)?;
+    u32::try_from(m.ctime_nanos).ok().filter(|&ns| ns < 1_000_000_000).map(|ns| (m.ctime_secs, ns))
+}
+
+/// Wait until the filesystem `ctime` clock on `path` strictly advances past its current tick
+/// (zero sleep on multigrain kernels; 1–4 ms on coarse-jiffy kernels) so earlier writes are
+/// strictly older than the returned marker.
+pub fn advance_clock_marker(path: &Path) -> Option<(i64, u32)> {
+    let file = File::open(path).ok()?;
+    let to_stamp = |m: FileStatKey| {
+        u32::try_from(m.ctime_nanos).ok().filter(|&ns| ns < 1_000_000_000).map(|ns| (m.ctime_secs, ns))
+    };
+    let start = to_stamp(touch_atime_marker(&file)?)?;
+    for _ in 0..50 {
+        let cur = to_stamp(touch_atime_marker(&file)?)?;
+        if cur > start { return Some(cur); }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    Some(start)
+}
+
+/// Whether the running Linux kernel version is at least `(min_major, min_minor)`.
+#[cfg(target_os = "linux")]
+pub fn linux_kernel_at_least(min_major: u32, min_minor: u32) -> bool {
+    let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+    // SAFETY: `uts` is valid writable memory.
+    if unsafe { libc::uname(&mut uts) } != 0 { return false; }
+    // SAFETY: `uts.release` is NUL-terminated by `uname(2)`.
+    let rel = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) }.to_string_lossy();
+    let mut parts = rel.split(|c: char| !c.is_ascii_digit()).filter_map(|p| p.parse::<u32>().ok());
+    matches!((parts.next(), parts.next()), (Some(maj), Some(min)) if (maj, min) >= (min_major, min_minor))
+}
+
+/// Set the `mtime` of `file` and check the filesystem kept exactly that time. A later output time
+/// can hide an input edit from a build tool, and an earlier one can reorder outputs built within
+/// one second (Ninja `restat`), so a filesystem with coarser times fails the restore.
+pub fn set_mtime(file: &File, time: SystemTime) -> std::io::Result<()> {
+    file.set_modified(time)?;
+    if file.metadata()?.modified()? != time {
+        return Err(std::io::Error::other("the filesystem did not keep the exact modification time"));
+    }
+    Ok(())
+}
+
+/// Set the `mtime` of the symlink `path` itself, never of its target. With `exact`, check the
+/// filesystem kept exactly that time.
+#[cfg(unix)]
+pub fn set_link_mtime(path: &Path, time: SystemTime) -> std::io::Result<()> {
+    set_link_mtime_inner(path, time, true)
+}
+
+#[cfg(unix)]
+pub(crate) fn set_link_mtime_inner(path: &Path, time: SystemTime, exact: bool) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let (secs, nsec) = time_parts(time);
+    let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let times = [
+        libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
+        libc::timespec { tv_sec: secs as libc::time_t, tv_nsec: nsec as libc::c_long },
+    ];
+    // SAFETY: the path is NUL-terminated and `times` holds two initialized values.
+    if unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if exact && path.symlink_metadata()?.modified()? != time {
+        return Err(std::io::Error::other("the filesystem did not keep the exact link time"));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn set_link_mtime(_path: &Path, _time: SystemTime) -> std::io::Result<()> { Ok(()) }
+
+#[cfg(not(unix))]
+pub(crate) fn set_link_mtime_inner(_path: &Path, _time: SystemTime, _exact: bool) -> std::io::Result<()> { Ok(()) }
+
+/// `(secs, nsec)` of `time` since the Unix epoch, signed like `timespec`: before 1970 the seconds
+/// are negative and the nanoseconds still count forward.
+pub fn time_parts(time: SystemTime) -> (i64, u32) {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            let secs = -(d.as_secs() as i64);
+            if d.subsec_nanos() == 0 { (secs, 0) } else { (secs - 1, 1_000_000_000 - d.subsec_nanos()) }
+        }
+    }
+}
+
+/// The stat fields that change on every write to a file, including an in-place rewrite that
+/// puts the old `mtime` back: the kernel still advances `ctime`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileStatKey {
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_secs: i64,
+    pub mtime_nanos: u32,
+    pub ctime_secs: i64,
+    pub ctime_nanos: i64,
+}
+
+impl FileStatKey {
+    pub fn of(meta: &Metadata) -> Self {
+        let (mtime_secs, mtime_nanos) = meta.modified().map_or((0, 0), time_parts);
+        // Without `ctime` the key is never trusted.
+        #[cfg(unix)]
+        let (dev, ino, ctime_secs, ctime_nanos) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+        };
+        #[cfg(not(unix))]
+        let (dev, ino, ctime_secs, ctime_nanos) = (0, 0, 0, 0);
+        Self { dev, ino, size: meta.len(), mtime_secs, mtime_nanos, ctime_secs, ctime_nanos }
+    }
+
+    /// Whether this key of the open `file`, read no earlier than `now` (a clock read before the
+    /// stat), can stand for the file's content: an unchanged key then means unchanged content.
+    /// That needs a filesystem whose kernel keeps `ctime` across commands, a key outside the
+    /// racy window ([`Self::settled`]) and a quiescent producer: bytes changed through a writable
+    /// shared mapping keep both times.
+    pub fn trusted(&self, file: &File, now: i64) -> bool {
+        self.settled(now) && has_trusted_ctime(StatAt::File(file))
+    }
+
+    /// Both times are outside the one-second racy window before `now`, so a later write in the
+    /// same clock tick cannot keep the key.
+    pub fn settled(&self, now: i64) -> bool {
+        self.mtime_secs > 0
+            && self.mtime_secs.saturating_add(1) < now
+            && self.ctime_secs > 0
+            && self.ctime_secs.saturating_add(1) < now
+    }
+
+    /// Whether this key, read after `marker` was taken on the same filesystem, can stand for the
+    /// file's content: its `ctime` is strictly older than the marker, so any later write changes it.
+    pub fn before(&self, marker: &FileStatKey) -> bool {
+        self.dev == marker.dev && self.ctime_secs > 0 && (self.ctime_secs, self.ctime_nanos) < (marker.ctime_secs, marker.ctime_nanos)
+    }
 }
 
 /// Normalize a strictly workspace-relative path into forward-slash form.
@@ -82,4 +242,60 @@ pub fn normalize_rel_path(path: &Path, allow_parent_pop: bool) -> Option<String>
         }
     }
     (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A key stands for content only once it is settled, and only where the kernel keeps `ctime`.
+    #[test]
+    fn a_stat_key_is_trusted_only_settled_on_a_ctime_filesystem() {
+        let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let settled = |key: FileStatKey| FileStatKey { mtime_secs: now - 10, ctime_secs: now - 10, ..key };
+        let file = std::env::temp_dir().join(format!("stat-trust-{}", std::process::id()));
+        std::fs::write(&file, b"x").unwrap();
+        let open = File::open(&file).unwrap();
+        let fresh = FileStatKey::of(&open.metadata().unwrap());
+        assert!(!fresh.trusted(&open, now), "a key from this second can miss a write in the same tick");
+        assert_eq!(settled(fresh).trusted(&open, now), path_has_trusted_ctime(&file));
+        std::fs::remove_file(&file).unwrap();
+        // procfs, like FUSE and network mounts, does not keep `ctime` for content writes.
+        if let Ok(proc) = File::open("/proc/self/stat") {
+            assert!(!settled(FileStatKey::of(&proc.metadata().unwrap())).trusted(&proc, now));
+        }
+    }
+
+    /// A key read after a marker stands for its content only when its `ctime` is strictly older
+    /// than the marker's, at nanosecond precision, on the marker's device.
+    #[test]
+    fn a_key_stands_for_its_content_only_strictly_before_the_marker() {
+        let key = |dev, mtime_secs, ctime_secs, ctime_nanos| FileStatKey { dev, ino: 1, size: 1, mtime_secs, mtime_nanos: 0, ctime_secs, ctime_nanos };
+        let marker = key(7, 100, 100, 500);
+        assert!(key(7, 100, 100, 499).before(&marker), "an output written just before");
+        assert!(!key(7, 100, 100, 500).before(&marker), "an equal tick can hide a later write");
+        assert!(!key(7, 100, 100, 501).before(&marker), "a fresh output");
+        assert!(key(7, 1, 99, 0).before(&marker), "a backdated mtime with an older ctime");
+        assert!(!key(7, 1, 100, 600).before(&marker), "a backdated mtime written after the marker");
+        assert!(!key(7, 100, 0, 0).before(&marker), "no ctime");
+        assert!(!key(8, 100, 50, 0).before(&marker), "another device");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_is_newer_than_every_earlier_write() {
+        let dir = std::env::temp_dir().join(format!("ctime-marker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("f");
+        for _ in 0..100 {
+            std::fs::write(&file, b"x").unwrap();
+            let Some(marker) = ctime_marker(&File::open(&dir).unwrap()) else { break };
+            // A coarse clock can give both the same tick, which `before` rejects.
+            let earlier = FileStatKey::of(&std::fs::metadata(&file).unwrap());
+            assert!(earlier.before(&marker) || (earlier.ctime_secs, earlier.ctime_nanos) == (marker.ctime_secs, marker.ctime_nanos));
+            std::fs::write(&file, b"y").unwrap();
+            assert!(!FileStatKey::of(&std::fs::metadata(&file).unwrap()).before(&marker));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

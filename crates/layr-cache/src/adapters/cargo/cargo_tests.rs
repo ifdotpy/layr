@@ -36,14 +36,18 @@ impl Project {
 
     fn save(&self, commit: &str) {
         let platform = PlatformKey::for_adapter("cargo");
-        CacheManager::save_cache(&self.repo, commit, "target", &self.main.join("target"), "cargo", &platform).unwrap();
+        CacheManager::save_seed(&self.repo, commit, "target", &self.main.join("target"), "cargo", &platform).unwrap();
     }
 
     // Fork a line at a later commit and restore the cache from its ancestor, as `layr fork` does.
-    fn fork(&self, name: &str) -> (MaterializeReport, PathBuf) {
+    fn fork(&self, name: &str) -> (MaterializeReport, PathBuf) { self.fork_with(name, |_| {}) }
+
+    // `checkout` changes the line's workspace before the restore.
+    fn fork_with(&self, name: &str, checkout: impl FnOnce(&Path)) -> (MaterializeReport, PathBuf) {
         self.write("README.md", name.as_bytes());
         let commit = self.commit(name);
         let line = PathBuf::from(self.repo.line_new(name, Some(&commit), None).unwrap().path);
+        checkout(&line);
         let platform = PlatformKey::for_adapter("cargo");
         let decl = workspace_cache(None);
         let rep = CacheManager::materialize_into_line_with_platform(&self.repo, name, "target", &decl, &commit, &platform)
@@ -227,6 +231,73 @@ fn real_build_script_dtrace_file_restores_warm() {
     assert!(warm < cold, "warm {warm}, cold {cold}");
 }
 
+fn cargo(dir: &Path, cmd: &str) -> String {
+    let out = Command::new("cargo").args([cmd, "--offline", "-q"])
+        .env("CARGO_TARGET_DIR", dir.join("target")).env("RUSTC_WRAPPER", "").env("CARGO_BUILD_RUSTC_WRAPPER", "")
+        .current_dir(dir).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+// Real Cargo: a file deleted since the build changes the directory a build script watches
+// (`rerun-if-changed=watched`). The restore marks that directory changed, also where the checkout
+// keeps an old directory time, so the script runs again.
+#[test]
+fn real_restore_reruns_a_build_script_watching_a_directory_with_a_deleted_file() {
+    let project = Project::new("watched");
+    project.write("Cargo.toml", b"[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    project.write("src/main.rs", br#"fn main() { print!("{}", env!("DATA")); }"#);
+    project.write("build.rs", br#"fn main() {
+        println!("cargo:rerun-if-changed=watched");
+        println!("cargo:rustc-env=DATA={}", std::path::Path::new("watched/a").exists());
+    }"#);
+    project.write("watched/a", b"a");
+    project.write("watched/b", b"b");
+    let commit = project.commit("A");
+    assert_eq!(cargo(&project.main, "run"), "true");
+    project.save(&commit);
+
+    fs::remove_file(project.main.join("watched/a")).unwrap();
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    let (rep, target) = project.fork_with("agent", |line| fs::File::open(line.join("watched")).unwrap().set_modified(old).unwrap());
+    assert!(rep.warm_hit && !rep.cold_fallback, "{:?}", rep.diagnostic);
+    assert_eq!(cargo(target.parent().unwrap(), "run"), "false");
+}
+
+// Real Cargo: a restore keeps every target time, so Cargo compares as it did at the build, and
+// a source changed since then is newer than every output, so the binary is rebuilt.
+#[test]
+fn real_restore_keeps_target_times_and_rebuilds_a_changed_source() {
+    let project = Project::new("times");
+    project.write("Cargo.toml", b"[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    project.write("src/main.rs", br#"fn main() { print!("A"); }"#);
+    let commit = project.commit("A");
+    assert_eq!(cargo(&project.main, "run"), "A");
+    cargo(&project.main, "check");
+    let times = |target: &Path| -> Vec<(PathBuf, std::time::SystemTime)> {
+        let mut found = Vec::new();
+        let mut stack = vec![target.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let (path, meta) = { let e = entry.unwrap(); (e.path(), e.metadata().unwrap()) };
+                if meta.is_dir() { stack.push(path); } else if !path.ends_with(crate::CACHE_META_FILE) {
+                    found.push((path.strip_prefix(target).unwrap().to_path_buf(), meta.modified().unwrap()));
+                }
+            }
+        }
+        found.sort();
+        found
+    };
+    let saved = times(&project.main.join("target"));
+    project.save(&commit);
+
+    project.write("src/main.rs", br#"fn main() { print!("B"); }"#);
+    let (rep, target) = project.fork("agent");
+    assert!(rep.warm_hit && !rep.cold_fallback, "{:?}", rep.diagnostic);
+    assert_eq!(times(&target), saved, "every target file keeps its time");
+    assert_eq!(cargo(target.parent().unwrap(), "run"), "B");
+}
+
 #[cfg(unix)]
 #[test]
 fn verify_unbumpable_cargo_binary_dep_rerun_manifest_and_ninja_edges() {
@@ -262,7 +333,7 @@ fn verify_unbumpable_cargo_binary_dep_rerun_manifest_and_ninja_edges() {
     fs::write(u_bin.join("dep-lib-chain"), &bin).unwrap();
     fs::write(u_rerun.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["assets"]}}]}"#).unwrap();
     fs::write(u_clean.join("lib-clean.json"), r#"{"local":[{"Precalculated":"0.6.2"}]}"#).unwrap();
-    let ctx = RelocateContext { old_root: Some(old_ws.clone()), new_root: new_ws.clone(), cache_dir: cache.clone(), cache_rel_path: "target".into(), baseline_mtime: 100 };
+    let ctx = RelocateContext { old_root: Some(old_ws.clone()), new_root: new_ws.clone(), cache_dir: cache.clone(), cache_rel_path: "target".into(), baseline_mtime: 100, origin: None };
 
     // 1. Relocate rewrites kind=1 absolute old_ws path in binary dep-* while preserving checksum & format.
     CargoAdapter.relocate(&ctx).unwrap();
@@ -282,6 +353,8 @@ fn verify_unbumpable_cargo_binary_dep_rerun_manifest_and_ninja_edges() {
     assert!(CargoAdapter.verify_unbumpable(&ctx, &[".cargo".into()], &[]).is_err());
     let w = CargoAdapter.verify_unbumpable(&ctx, &["crates/app/assets/link".into()], &["crates/chain/data/b.txt".into()]).unwrap();
     assert_eq!(w.len(), 2, "{w:?}");
+    assert!(w.iter().any(|w| w.contains("(retargeted link 'crates/chain/data/b.txt')")), "{w:?}");
+    assert!(w.iter().any(|w| w.contains("(unbumpable input 'crates/app/assets/link')")), "{w:?}");
     assert!(!u_bin.exists() && !u_rerun.exists() && u_clean.exists());
 
     // 3. Ninja: unrelated stays warm; mid-token `$` continuation, `|` without spaces, arbitrary `subninja` extension,
@@ -291,7 +364,7 @@ fn verify_unbumpable_cargo_binary_dep_rerun_manifest_and_ninja_edges() {
     fs::write(ncache.join("build.ninja"), "build note.txt: copy ../nd$\n    ata/n.txt|../ws_root_alias/hdr.h\nsubninja obj/edges.inc\n").unwrap();
     fs::write(ncache.join("obj/edges.inc"), "build o.o: cc ../ninc/chain.h\n").unwrap();
     fs::write(ncache.join("o.o.d"), "o.o: ../inc/h.h\n").unwrap();
-    let nctx = RelocateContext { old_root: None, new_root: new_ws.clone(), cache_dir: ncache.clone(), cache_rel_path: "out".into(), baseline_mtime: 100 };
+    let nctx = RelocateContext { old_root: None, new_root: new_ws.clone(), cache_dir: ncache.clone(), cache_rel_path: "out".into(), baseline_mtime: 100, origin: None };
     assert!(NinjaAdapter.verify_unbumpable(&nctx, &["ui/unrelated.js".into()], &[]).unwrap().is_empty());
     for hit in ["ndata/n.txt", "hdr.h", "ninc/c2.h", "inc/h.h"] {
         assert!(NinjaAdapter.verify_unbumpable(&nctx, &[hit.into()], &[]).is_err(), "ninja missed {hit}");
@@ -326,7 +399,7 @@ fn verify_unbumpable_collapses_many_units_into_compact_summary() {
     }
     let ctx = RelocateContext {
         old_root: None, new_root: ws.clone(), cache_dir: cache.clone(),
-        cache_rel_path: "target".into(), baseline_mtime: 100,
+        cache_rel_path: "target".into(), baseline_mtime: 100, origin: None,
     };
     let warnings = CargoAdapter.verify_unbumpable(&ctx, &["shared/active.txt".into()], &[]).unwrap();
     assert_eq!(warnings, vec!["invalidated 12 units (unbumpable input 'shared/active.txt')"]);
@@ -345,5 +418,5 @@ fn verify_unbumpable_collapses_many_units_into_compact_summary() {
     }
     let w2 = CargoAdapter.verify_unbumpable(&ctx, &inputs, &[]).unwrap();
     assert_eq!(w2.len(), 1, "{w2:?}");
-    assert!(w2[0].starts_with("invalidated 5 units (unbumpable inputs: ") && w2[0].ends_with(", +2 more)"), "{w2:?}");
+    assert!(w2[0].starts_with("invalidated 5 units (unbumpable input '") && w2[0].ends_with(", +2 more)"), "{w2:?}");
 }

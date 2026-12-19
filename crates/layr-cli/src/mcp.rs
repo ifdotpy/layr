@@ -7,7 +7,7 @@ use crate::cmd_surface;
 use crate::cmd_vcs;
 use crate::context::CliCtx;
 use anyhow::{anyhow, Result};
-use layr_cache::{ActionCache, CacheManager, RustcActionCache};
+use layr_cache::{ActionCache, CacheManager};
 use layr_collab::{get_change, list_attachments, list_changes, ChangeStatus};
 use layr_core::CommitOptions;
 use serde::{Deserialize, Serialize};
@@ -354,7 +354,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                     "api_major": layr_api::API_MAJOR, "release": layr_api::RELEASE,
                     "caches": CacheManager::stats(&repo)?,
                     "action_cache": ActionCache::stats(&repo.db)?,
-                    "rustc_cache": RustcActionCache::stats(&repo.db)?,
+                    "rustc_cache": crate::cmd_collab::rustc_cache_compat_stats(),
                 }))?)
             }
             "layr_review" => {
@@ -454,8 +454,11 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                     let root = std::path::Path::new(&line_rec.path);
                     crate::cmd_collab::check_cache_source(&repo, root, Some(&line), &cfg, Some(&artifact))?;
                     let platform = layr_cache::PlatformKey::for_workspace(&decl.adapter, root);
-                    let entry = CacheManager::save_declared(&repo, root, Some(&line), head, &artifact, decl, &platform)?;
-                    return Ok(serde_json::to_string(&entry)?);
+                    let dir = CacheManager::declared_dir(&repo, root, Some(&line), &artifact, decl)?;
+                    return Ok(match CacheManager::save_declared(&repo, root, &dir, true, head, &artifact, decl, &platform, &mut Default::default())? {
+                        layr_cache::SaveOutcome::Published(entry) => serde_json::to_string(&entry)?,
+                        layr_cache::SaveOutcome::Skipped(skip) => serde_json::to_string(&serde_json::json!({ "skipped": skip }))?,
+                    });
                 }
                 if a.amend && a.message.as_deref().is_some_and(|m| m.trim().is_empty()) {
                     anyhow::bail!("commit message cannot be empty");

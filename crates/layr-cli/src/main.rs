@@ -494,6 +494,7 @@ struct PairArgs {
 
 #[derive(clap::Args, Debug, Clone)]
 struct SweepArgs {
+    /// Deprecated positional cache name (no-op; run state is swept project-wide)
     name: Option<String>,
     /// List what would be removed; remove nothing
     #[arg(long)]
@@ -595,7 +596,7 @@ enum SysCmd {
         #[arg(long)]
         max_cache_gb: Option<u64>,
     },
-    /// Sweep stale build-cache artifacts and state left by finished runs
+    /// Remove state left by finished runs
     Sweep(SweepArgs),
     /// Show build-cache and action-cache stats
     Stats,
@@ -794,9 +795,12 @@ enum LayerCmd {
 
 #[derive(Subcommand, Debug)]
 enum CacheCmd {
+    /// Save declared caches for HEAD. Run it after the build finished and no process holds a
+    /// writable shared mapping of a file in the cache: a write through one keeps the file's times.
     Save {
         name: Option<String>,
-        #[arg(long)]
+        /// Deprecated no-op
+        #[arg(long, hide = true)]
         sweep: bool,
         #[arg(long)]
         workspace: Option<PathBuf>,
@@ -814,7 +818,7 @@ enum CacheCmd {
     Warm { name: Option<String> },
     FetchWarm(cmd_collab::FetchWarmArgs),
     Stats,
-    /// Sweep stale build-cache artifacts and state left by finished runs
+    /// Remove state left by finished runs
     Sweep(SweepArgs),
     Clean,
     Gc {
@@ -825,6 +829,8 @@ enum CacheCmd {
         #[arg(last = true)]
         args: Vec<String>,
     },
+    /// Deprecated: runs the command uncached (use `layr run --memo`)
+    #[command(hide = true)]
     Retest {
         test_name: String,
         #[arg(long = "input")]
@@ -989,18 +995,48 @@ enum ConfigCmd {
 }
 
 fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
-    let mut args = env::args();
+    let mut args = env::args_os();
     let argv0 = args.next()?;
     let bin_name = std::path::Path::new(&argv0)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    let is_cc = bin_name == "layr-cc" || bin_name == "layr2-cc";
-    let is_rustc = bin_name == "layr-rustc" || bin_name == "layr2-rustc";
-    if !is_cc && !is_rustc {
+    if bin_name == "layr-rustc" || bin_name == "layr2-rustc" {
+        let rustc_args: Vec<std::ffi::OsString> = args.collect();
+        match rustc_args.first().and_then(|s| s.to_str()) {
+            Some("--version" | "-V") if rustc_args.len() == 1 => {
+                println!("{bin_name} {} (deprecated passthrough)", env!("CARGO_PKG_VERSION"));
+                return Some(ExitCode::SUCCESS);
+            }
+            Some("--help" | "-h") => {
+                println!("Usage: {bin_name} <rustc> [args...]\n\nDeprecated no-op passthrough; build-cache sharing uses `layr cache` and `layr run`.");
+                return Some(ExitCode::SUCCESS);
+            }
+            None if rustc_args.is_empty() => {
+                println!("Usage: {bin_name} <rustc> [args...]\n\nDeprecated no-op passthrough; build-cache sharing uses `layr cache` and `layr run`.");
+                return Some(ExitCode::from(2));
+            }
+            _ => {
+                let code = std::process::Command::new(&rustc_args[0]).args(&rustc_args[1..]).status()
+                    .map(|s| s.code().unwrap_or(1)).unwrap_or(127);
+                return Some(ExitCode::from(u8::try_from(code).unwrap_or(1)));
+            }
+        }
+    }
+    if bin_name != "layr-cc" && bin_name != "layr2-cc" {
         return None;
     }
-    let compiler_args: Vec<String> = args.collect();
+    let raw_args: Vec<std::ffi::OsString> = args.collect();
+    let passthrough_os = |argv: &[std::ffi::OsString]| -> ExitCode {
+        let code = argv.first().and_then(|prog| {
+            std::process::Command::new(prog).args(&argv[1..]).status().ok().map(|s| s.code().unwrap_or(1))
+        }).unwrap_or(1);
+        ExitCode::from(u8::try_from(code).unwrap_or(1))
+    };
+    let Some(compiler_args) = raw_args.iter().map(|a| a.to_str().map(str::to_owned)).collect::<Option<Vec<String>>>() else {
+        // Non-UTF-8 arguments cannot go through the text cache protocol; run unchanged without lossy mangling.
+        return Some(passthrough_os(&raw_args));
+    };
     // The first argument is the compiler, so these never hide a compile.
     match compiler_args.first().map(String::as_str) {
         Some("--version" | "-V") => {
@@ -1008,9 +1044,8 @@ fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
             return Some(ExitCode::SUCCESS);
         }
         Some("--help" | "-h") | None => {
-            let kind = if is_rustc { "rustc" } else { "C, C++ or Objective-C compiler" };
             println!("Usage: {bin_name} <compiler> [args...]\n");
-            println!("Runs the {kind} through the Layr compile cache of the current project.");
+            println!("Runs the C, C++ or Objective-C compiler through the Layr compile cache of the current project.");
             println!("Uncacheable commands run unchanged and count as passthroughs.");
             println!("  LAYR_CC_EXPLAIN=1   print 'layr-cc: passthrough: <reason>' on stderr for each one");
             println!("  layr sys stats      shows the top passthrough reasons of the project");
@@ -1038,15 +1073,10 @@ fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
         }
     };
 
-    if let Some(ref project) = project_opt {
-        let daemon_code = if is_rustc {
-            cc_daemon::try_exec_rustc_via_cc_daemon(&home, project, &compiler_args)
-        } else {
-            cc_daemon::try_exec_via_cc_daemon(&home, project, &compiler_args)
-        };
-        if let Some(code) = daemon_code {
-            return Some(ExitCode::from(code.clamp(0, 255) as u8));
-        }
+    if let Some(project) = &project_opt
+        && let Some(code) = cc_daemon::try_exec_via_cc_daemon(&home, project, &compiler_args)
+    {
+        return Some(ExitCode::from(code.clamp(0, 255) as u8));
     }
 
     let code = match project_opt
@@ -1058,21 +1088,7 @@ fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
             let remote_ref = remote
                 .as_ref()
                 .map(|r| r as &dyn layr_cache::ActionCacheRemote);
-            if is_rustc {
-                layr_cache::RustcActionCache::exec_rustc_with_remote(
-                    &repo.pool,
-                    &repo.db,
-                    &compiler_args,
-                    remote_ref,
-                )
-            } else {
-                layr_cache::ActionCache::exec_compiler_with_remote(
-                    &repo.pool,
-                    &repo.db,
-                    &compiler_args,
-                    remote_ref,
-                )
-            }
+            layr_cache::ActionCache::exec_compiler_with_remote(&repo.pool, &repo.db, &compiler_args, remote_ref)
         }
         Err(_) => {
             // Outside a Layr project, run the underlying compiler transparently so builds never break!
@@ -1203,6 +1219,14 @@ fn normalize_legacy_argv(argv: Vec<String>) -> Vec<String> {
     argv
 }
 
+/// Older pinned GitHub Actions still pass `--sweep`; warn before any save path runs. Under `--json`
+/// stderr carries only the error document, so the warning is skipped there.
+fn warn_deprecated_sweep(ctx: &CliCtx, sweep: bool) {
+    if sweep && !ctx.json {
+        eprintln!("warning: --sweep is deprecated and does nothing; Layr no longer prunes Cargo caches before a save");
+    }
+}
+
 fn run_cli(cli: Cli) -> Result<i32> {
     let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let cwd = if let Some(dir) = cli.cwd {
@@ -1241,7 +1265,10 @@ fn run_cli(cli: Cli) -> Result<i32> {
             let name = name.ok_or_else(|| anyhow::anyhow!("specify a workspace name: `layr close <name>`"))?;
             cmd_vcs::cmd_line_delete(&ctx, name, force, reason.as_deref(), expect_tip.as_deref())?;
         }
-        Cmd::Snap(opts) => cmd_surface::cmd_snap(&ctx, opts)?,
+        Cmd::Snap(opts) => {
+            warn_deprecated_sweep(&ctx, opts.sweep);
+            cmd_surface::cmd_snap(&ctx, opts)?
+        }
         Cmd::Status { all_overlaps, paths } => cmd_vcs::cmd_status(&ctx, paths, all_overlaps)?,
         Cmd::Diff(opts) => {
             let body = opts.render(&ctx, false)?;
@@ -1484,7 +1511,10 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 workspace,
                 erofs,
                 erofs_only,
-            } => cmd_collab::cmd_cache_save(&ctx, name, sweep, workspace, erofs, erofs_only)?,
+            } => {
+                warn_deprecated_sweep(&ctx, sweep);
+                cmd_collab::cmd_cache_save(&ctx, name, workspace, erofs, erofs_only)?
+            }
             CacheCmd::SaveExt4 {
                 name,
                 image_path,
@@ -1497,11 +1527,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             CacheCmd::Clean => cmd_collab::cmd_cache_clean(&ctx)?,
             CacheCmd::Gc { max_gb } => cmd_collab::cmd_cache_gc(&ctx, max_gb)?,
             CacheCmd::Cc { args } => return cmd_collab::cmd_cache_cc(&ctx, args),
-            CacheCmd::Retest {
-                test_name,
-                inputs,
-                command,
-            } => return cmd_collab::cmd_cache_retest(&ctx, test_name, inputs, command),
+            CacheCmd::Retest { test_name, inputs, command } => return cmd_collab::cmd_cache_retest(&ctx, test_name, inputs, command),
         },
         Cmd::Bisect {
             good,

@@ -12,6 +12,11 @@ use std::sync::Arc;
 const UNSUPPORTED_MSG: &str = "Unsupported on this OS (Linux FUSE only)";
 
 /// Returns `false` on non-Linux operating systems.
+pub fn fuse_direct_io_mmap_available() -> bool {
+    false
+}
+
+/// Returns `false` on non-Linux operating systems.
 pub fn fuse_uring_available() -> bool {
     false
 }
@@ -82,10 +87,6 @@ impl FuseHub {
 
     pub fn get_line(&self, _name: &str) -> Option<Arc<LineVfs>> {
         None
-    }
-
-    pub fn overlaps_for(&self, name: &str) -> Vec<(String, Vec<String>)> {
-        self.overlap_registry.overlaps_for(name)
     }
 
     pub fn fsmonitor_since(&self, _name: &str, _token: u64) -> Result<(u64, Vec<String>)> {

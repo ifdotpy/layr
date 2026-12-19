@@ -25,8 +25,26 @@ fn try_clonefile(src: &Path, dst: &Path) -> std::io::Result<bool> {
 }
 
 /// Clone a single file using OS copy-on-write reflink when available, falling back to copy.
-/// Preserves permissions and modification time (`mtime`) across all platforms/filesystems.
+/// Preserves permissions and best-effort modification time (`mtime`) across all platforms/filesystems.
 pub fn reflink_file(src: &Path, dst: &Path) -> Result<()> {
+    reflink_file_mode(src, dst, false)
+}
+
+/// Clone a single file and verify the filesystem kept the exact `mtime` (for mtime build caches).
+pub fn reflink_file_exact(src: &Path, dst: &Path) -> Result<()> {
+    reflink_file_mode(src, dst, true)
+}
+
+fn apply_file_mtime(file: &fs::File, dst: &Path, time: std::time::SystemTime, exact: bool) -> Result<()> {
+    if exact {
+        crate::fsutil::set_mtime(file, time).with_context(|| format!("set mtime of {}", dst.display()))
+    } else {
+        let _ = file.set_modified(time);
+        Ok(())
+    }
+}
+
+fn reflink_file_mode(src: &Path, dst: &Path, exact: bool) -> Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -48,12 +66,9 @@ pub fn reflink_file(src: &Path, dst: &Path) -> Result<()> {
             // SAFETY: FICLONE ioctl takes source fd by value.
             let rc = unsafe { libc::ioctl(d.as_raw_fd(), FICLONE as _, s.as_raw_fd()) };
             if rc == 0 {
-                if let Ok(meta) = s.metadata() {
-                    let _ = fs::set_permissions(dst, meta.permissions());
-                    if let Ok(mtime) = meta.modified() {
-                        let _ = d.set_modified(mtime);
-                    }
-                }
+                let meta = s.metadata()?;
+                apply_file_mtime(&d, dst, meta.modified()?, exact)?;
+                let _ = fs::set_permissions(dst, meta.permissions());
                 crate::cost::inc(crate::cost::Cost::ReflinkFiles);
                 return Ok(());
             }
@@ -62,33 +77,29 @@ pub fn reflink_file(src: &Path, dst: &Path) -> Result<()> {
         }
     }
 
-    let src_meta = fs::metadata(src).ok();
+    let src_meta = fs::metadata(src)?;
     let copied = fs::copy(src, dst)
         .with_context(|| format!("copy {} -> {}", src.display(), dst.display()))?;
     crate::cost::inc(crate::cost::Cost::CopyFallbackFiles);
     crate::cost::add(crate::cost::Cost::CopyFallbackBytes, copied);
-    if let Some(meta) = src_meta {
-        if let Ok(mtime) = meta.modified() {
-            if let Ok(f) = fs::File::open(dst).or_else(|_| fs::OpenOptions::new().write(true).open(dst)) {
-                let _ = f.set_modified(mtime);
-            }
-        }
-    }
-    Ok(())
+    let f = fs::File::open(dst).or_else(|_| fs::OpenOptions::new().write(true).open(dst))?;
+    apply_file_mtime(&f, dst, src_meta.modified()?, exact)
 }
 
 /// Clone a whole directory tree using OS reflink when possible (macOS `clonefile` supports
-/// whole directories atomically; Linux clones files with `FICLONE`).
-pub fn reflink_dir(src: &Path, dst: &Path) -> Result<()> {
-    reflink_dir_inner(src, dst, true)
+/// whole directories atomically; Linux clones files with `FICLONE`). Files keep their times;
+/// directories and links keep theirs when `keep_times`, which a build tool comparing them needs.
+pub fn reflink_dir(src: &Path, dst: &Path, keep_times: bool) -> Result<()> {
+    reflink_dir_inner(src, dst, true, keep_times)
 }
 
-/// Clone a whole directory tree into a fresh destination, refusing to overwrite if `dst` exists.
+/// Clone a whole directory tree into a fresh destination with all its times, refusing to
+/// overwrite if `dst` exists.
 pub fn reflink_dir_no_replace(src: &Path, dst: &Path) -> Result<()> {
-    reflink_dir_inner(src, dst, false)
+    reflink_dir_inner(src, dst, false, true)
 }
 
-fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool) -> Result<()> {
+fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool, keep_times: bool) -> Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -115,7 +126,7 @@ fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool) -> Result<(
         _ => {}
     }
 
-    create_tree(dst, || CopyPlan::default().copy(src, dst))
+    create_tree(dst, || CopyPlan { keep_times, exact_times: keep_times, ..Default::default() }.copy(src, dst))
 }
 
 fn create_tree<T>(dst: &Path, fill: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -145,7 +156,7 @@ pub fn populate_workspace(src: &Path, dst: &Path, caches: &Path, workspace: Opti
     if caches.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
         bail!("unsafe project cache root {}", caches.display());
     }
-    let mut plan = CopyPlan { caches: Some((caches, canonical)), ..Default::default() };
+    let mut plan = CopyPlan { caches: Some((caches, canonical)), keep_times: true, exact_times: false, ..Default::default() };
     if let Some((from, to)) = workspace {
         plan.roots.push(CopyRoot::new(from, to)?);
     }
@@ -157,11 +168,16 @@ pub fn populate_workspace(src: &Path, dst: &Path, caches: &Path, workspace: Opti
 #[derive(Default)]
 struct CopyPlan {
     files: Vec<(PathBuf, PathBuf)>,
-    dirs: Vec<(PathBuf, fs::Permissions)>,
+    /// Destination directories, children first, with their source metadata.
+    dirs: Vec<(PathBuf, fs::Metadata)>,
     caches: Option<(PathBuf, PathBuf)>,
     // Source and destination of the workspace, then each enclosing cache.
     roots: Vec<CopyRoot>,
     links: Vec<(PathBuf, PathBuf)>,
+    /// Give directories and plain links their source times.
+    keep_times: bool,
+    /// Fail when the filesystem does not retain exact nanosecond times (for mtime build caches).
+    exact_times: bool,
 }
 
 /// Resolve trusted roots once. Link targets may use either spelling, but
@@ -181,8 +197,14 @@ impl CopyRoot {
 impl CopyPlan {
     fn copy(&mut self, src: &Path, dst: &Path) -> Result<()> {
         self.collect(src, dst)?;
-        self.files.par_iter().try_for_each(|(sp, dp)| reflink_file(sp, dp))?;
-        for (dir, mode) in &self.dirs { let _ = fs::set_permissions(dir, mode.clone()); }
+        let exact = self.exact_times;
+        self.files.par_iter().try_for_each(|(sp, dp)| reflink_file_mode(sp, dp, exact))?;
+        for (dir, meta) in &self.dirs {
+            if self.keep_times {
+                apply_file_mtime(&fs::File::open(dir)?, dir, meta.modified()?, exact)?;
+            }
+            let _ = fs::set_permissions(dir, meta.permissions());
+        }
         Ok(())
     }
 
@@ -196,7 +218,8 @@ impl CopyPlan {
                 let target = fs::read_link(&sp)?;
                 if self.caches.is_some() && self.copy_link(src, &dp, &target)? { continue; }
                 #[cfg(unix)]
-                std::os::unix::fs::symlink(target, dp)?;
+                std::os::unix::fs::symlink(target, &dp)?;
+                if self.keep_times { crate::fsutil::set_link_mtime_inner(&dp, entry.metadata()?.modified()?, self.exact_times)?; }
             } else if kind.is_dir() {
                 fs::create_dir(&dp)?;
                 self.collect(&sp, &dp)?;
@@ -204,7 +227,7 @@ impl CopyPlan {
                 self.files.push((sp, dp));
             }
         }
-        self.dirs.push((dst.into(), src.symlink_metadata()?.permissions()));
+        self.dirs.push((dst.into(), src.symlink_metadata()?));
         Ok(())
     }
 

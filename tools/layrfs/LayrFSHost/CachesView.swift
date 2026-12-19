@@ -1,5 +1,5 @@
-// Caches & Layers: stacked access layers (`layr layer list`), `layr-cc` / `layr-rustc` action cache metrics,
-// and build cache entries (`layr sys stats --json`) with GC & sweep controls.
+// Caches & Layers: stacked access layers (`layr layer list`), `layr-cc` action cache metrics,
+// and build cache entries (`layr sys stats --json`) with GC and run-state cleanup controls.
 
 import SwiftUI
 
@@ -62,7 +62,7 @@ struct CachesView: View {
                     .disabled(model.homes.isEmpty)
                     Button("Run GC") { cleaning = true }
                         .disabled(model.homes.isEmpty)
-                    ProjectMenu("Sweep Caches") {
+                    ProjectMenu("Clean Run State") {
                         model.perform("layr sys sweep", ["sys", "sweep"], in: $0)
                     }
                 }
@@ -84,14 +84,9 @@ struct CachesView: View {
         HStack(spacing: 20) {
             let ccBytes = model.sysStats.values.reduce(Int64(0)) { $0 + ($1.action_cache?.stored_bytes ?? 0) }
             let ccEntries = model.sysStats.values.reduce(Int64(0)) { $0 + ($1.action_cache?.stored_entries ?? 0) }
-            let rsBytes = model.sysStats.values.reduce(Int64(0)) { $0 + ($1.rustc_cache?.stored_bytes ?? 0) }
-            let rsEntries = model.sysStats.values.reduce(Int64(0)) { $0 + ($1.rustc_cache?.stored_entries ?? 0) }
 
             Label("layr-cc: \(model.totalCcHits)/\(model.totalCcLookups) hits (\(ccEntries) objs, \(ccBytes.bytes))",
                   systemImage: "hammer")
-                .font(.callout)
-            Label("layr-rustc: \(model.totalRustcHits)/\(model.totalRustcLookups) hits (\(rsEntries) objs, \(rsBytes.bytes))",
-                  systemImage: "gearshape.2")
                 .font(.callout)
             Spacer()
         }

@@ -44,20 +44,6 @@ fn warm_cache(fx: &RepoFixture, line_dir: &Path, cache_name: &str) -> Result<Str
         .ok_or_else(|| anyhow::anyhow!("missing cache key '{cache_name}' in warm outcomes: {outcomes:?}"))
 }
 
-fn assert_sweep_rejected(fx: &RepoFixture, line_dir: &Path, cache_name: &str, why: &str) -> Result<()> {
-    let out = fx.layr(line_dir, ["cache", "sweep", cache_name]).run()?;
-    assert!(
-        !out.success
-            && (out.stderr.contains("unsupported_version")
-                || out.stdout.contains("unsupported_version")),
-        "{why}: expected unsupported_version rejection, got success={} stdout={} stderr={}",
-        out.success,
-        out.stdout,
-        out.stderr
-    );
-    Ok(())
-}
-
 fn setup_cargo_with_warm_cache(label: &str, project: &str) -> Result<RepoFixture> {
     let fx = RepoFixture::init(label, project);
     fs::write(
@@ -65,8 +51,13 @@ fn setup_cargo_with_warm_cache(label: &str, project: &str) -> Result<RepoFixture
         "[caches.target]\npath = \"target\"\nadapter = \"cargo\"\n",
     )?;
     fixtures::seed_rust_crate(&fx.main)?;
+    // The first build writes `Cargo.lock`. Layr publishes only a build that started from an
+    // empty directory it recorded at HEAD, so rebuild from one.
     fx.sb.cmd("cargo", Some(&fx.main), ["build", "--offline"]).ok()?;
     fx.layr(&fx.main, ["snap", "-m", "base"]).ok()?;
+    fs::remove_dir_all(fx.main.join("target"))?;
+    fx.layr(&fx.main, ["cache", "warm", "target"]).ok()?;
+    fx.sb.cmd("cargo", Some(&fx.main), ["build", "--offline"]).ok()?;
     fx.layr(&fx.main, ["cache", "save", "target"]).ok()?;
     Ok(fx)
 }
@@ -89,7 +80,8 @@ fn setup_node_with_warm_cache(
     assert!(fx.main.join(lockfile).is_file(), "{mgr} did not generate {lockfile}");
     assert!(fx.main.join("node_modules").is_dir(), "{mgr} did not populate node_modules");
     fx.layr(&fx.main, ["snap", "-m", "base"]).ok()?;
-    fx.layr(&fx.main, ["cache", "save", "deps"]).ok()?;
+    let save = fx.layr(&fx.main, ["cache", "save", "deps"]).ok()?;
+    assert!(save.stdout.contains("Saved cache 'deps'"), "{mgr}: {}", save.stdout);
     Ok(fx)
 }
 
@@ -162,7 +154,11 @@ fn real_cargo_and_ninja_warm_cache_relocates_across_lines() -> Result<()> {
             "[caches.out]\npath = \"out\"\nadapter = \"ninja\"\n",
         )?;
         fixtures::seed_ninja_c_app(&fx.main)?;
+        let rules = fs::read(fx.main.join("out/build.ninja"))?;
+        fs::remove_dir_all(fx.main.join("out"))?;
         fx.layr(&fx.main, ["snap", "-m", "base"]).ok()?;
+        fx.layr(&fx.main, ["cache", "warm", "out"]).ok()?;
+        fs::write(fx.main.join("out/build.ninja"), rules)?;
         fx.sb.cmd("ninja", Some(&fx.main), ["-C", "out"]).ok()?;
         assert!(fx.main.join("out/.ninja_deps").is_file(), "ninja did not create .ninja_deps");
         fx.layr(&fx.main, ["cache", "save", "out"]).ok()?;
@@ -180,9 +176,9 @@ fn real_cargo_and_ninja_warm_cache_relocates_across_lines() -> Result<()> {
 
 /// Runtime enforcement of `adapter.toml` version gates:
 /// - `cargo 1.84.0` (< relocate floor `1.85.0`) degrades warm cache restore to cold fallback.
-/// - `cargo 1.99.0` (>= relocate `1.85.0`, < sweep `1.100.0`) allows relocate but fails closed on `cache sweep`.
+/// - `cargo 1.99.0` (>= relocate `1.85.0`) restores the warm cache.
 #[test]
-fn version_gate_rejects_below_floor_cargo_on_relocate_and_sweep() -> Result<()> {
+fn version_gate_rejects_below_floor_cargo_on_relocate() -> Result<()> {
     if !require_or_skip("cargo") {
         return Ok(());
     }
@@ -198,19 +194,17 @@ fn version_gate_rejects_below_floor_cargo_on_relocate_and_sweep() -> Result<()> 
         "expected cold fallback with unsupported_version for cargo 1.84.0, got: {reloc_msg}"
     );
 
-    // 2. Between relocate (1.85.0) and sweep (1.100.0): `cargo 1.99.0` warms fine, rejects sweep.
+    // 2. At or above the relocate floor (1.85.0): `cargo 1.99.0` warms fine.
     #[cfg(unix)]
     fx.sb.shim_version_tool("cargo", "cargo 1.99.0 (synthetic)")?;
-    fx.layr(&fx.main, ["fork", "mid-sweep"]).ok()?;
-    let mid_sweep = fx.line("mid-sweep");
-    let mid_msg = warm_cache(&fx, &mid_sweep, "target")?;
+    fx.layr(&fx.main, ["fork", "above-floor"]).ok()?;
+    let above_msg = warm_cache(&fx, &fx.line("above-floor"), "target")?;
     assert!(
-        mid_msg == "exact" || mid_msg.starts_with("exact:"),
-        "expected cargo 1.99.0 to pass relocate gate (>=1.85.0) with exact hit, got: {mid_msg}"
+        above_msg == "exact" || above_msg.starts_with("exact:"),
+        "expected cargo 1.99.0 to pass relocate gate (>=1.85.0) with exact hit, got: {above_msg}"
     );
-    assert_sweep_rejected(&fx, &mid_sweep, "target", "cargo 1.99.0 (<1.100.0)")?;
 
-    // 3. Failing `cargo --version` probe must fail closed on both relocate and sweep.
+    // 3. Failing `cargo --version` probe must fail closed on relocate.
     #[cfg(unix)]
     fx.sb.shim_script("cargo", "#!/bin/sh\nexit 1\n")?;
     fx.layr(&fx.main, ["fork", "broken-probe"]).ok()?;
@@ -219,7 +213,6 @@ fn version_gate_rejects_below_floor_cargo_on_relocate_and_sweep() -> Result<()> 
         broken_msg.starts_with("cold:") && broken_msg.contains("unsupported_version"),
         "failing cargo --version must fail closed on relocate, got: {broken_msg}"
     );
-    assert_sweep_rejected(&fx, &mid_sweep, "target", "failing cargo --version")?;
 
     // 4. Clang 17.0.6 (< 18.0.0) must block check reuse (`skipped` stays false).
     #[cfg(unix)]

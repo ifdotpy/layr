@@ -218,13 +218,11 @@ pub(super) fn recover_line(host: &VfsHostState, repo: &Repo, name: &str, strict_
 
 pub fn recover(host: &VfsHostState) -> BTreeMap<String, String> {
     let mut errors = BTreeMap::new();
-    if !host.vfs_backend.starts_with("linux-fuse3") {
-        return errors;
-    }
+    let fuse_active = host.vfs_backend.starts_with("linux-fuse3");
     let projects = match Repo::list_projects(&host.home) {
         Ok(projects) => projects,
         Err(e) => {
-            errors.insert("projects".to_owned(), format!("{e:#}"));
+            if fuse_active { errors.insert("projects".to_owned(), format!("{e:#}")); }
             return errors;
         }
     };
@@ -239,16 +237,62 @@ pub fn recover(host: &VfsHostState) -> BTreeMap<String, String> {
                         && !line.is_attached
                         && line.storage_id.is_some()
                         && host.hub.get_line(&hub_key(&project, &line.name)).is_none()
-                        && let Err(e) = recover_line(host, &repo, &line.name, false)
                     {
-                        errors.insert(hub_key(&project, &line.name), format!("{e:#}"));
+                        if !fuse_active {
+                            let state_dir = repo.validated_project_subdir("vfs-state")
+                                .unwrap_or_else(|| repo.project_dir.join("vfs-state"))
+                                .join(line.storage_key());
+                            #[cfg(target_os = "linux")]
+                            let (why, action) = if !layr_vfs_fuse::fuse_direct_io_mmap_available() {
+                                ("Linux >= 6.6 with FUSE direct-I/O mmap is required", "upgrade kernel or downgrade Layr")
+                            } else {
+                                ("FUSE3 is unavailable on this host (check /dev/fuse and fusermount3)", "restore FUSE3 access or inspect upper files")
+                            };
+                            #[cfg(not(target_os = "linux"))]
+                            let (why, action) = ("FUSE3 is unavailable on this host", "inspect upper files");
+                            errors.insert(
+                                hub_key(&project, &line.name),
+                                format!(
+                                    "stranded FUSE line (host backend is '{}'; {why}): {action} to preserve uncommitted work (state at {}, upper files under {}/epochs)",
+                                    host.vfs_backend, state_dir.display(), state_dir.display(),
+                                ),
+                            );
+                        } else if let Err(e) = recover_line(host, &repo, &line.name, false) {
+                            errors.insert(hub_key(&project, &line.name), format!("{e:#}"));
+                        }
                     }
                 }
             }
             Err(e) => {
-                errors.insert(project, format!("{e:#}"));
+                if fuse_active { errors.insert(project, format!("{e:#}")); }
             }
         }
     }
     errors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stranded_fuse_line_reports_real_vfs_state_path_when_backend_is_materialized() {
+        let dir = std::env::temp_dir().join(format!("layr-rec-stranded-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let repo = Repo::init(&home, "demo").unwrap();
+        let sid = "-0123456789abcdef0123456789abcdef";
+        repo.db.write(|tx| {
+            tx.execute("UPDATE lines SET mount_kind='fuse', storage_id=?1 WHERE name='main'", rusqlite::params![sid])?;
+            Ok(())
+        }).unwrap();
+        let mut host = VfsHostState::new(home.clone());
+        host.vfs_backend = "materialized".to_owned();
+        let errs = recover(&host);
+        let msg = errs.get("demo/main").expect("stranded FUSE line must be reported");
+        let expected_state = repo.project_dir.join("vfs-state").join(sid);
+        assert!(msg.contains(&expected_state.display().to_string()), "expected state path in: {msg}");
+        assert!(msg.contains("/epochs"), "expected epochs hint in: {msg}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

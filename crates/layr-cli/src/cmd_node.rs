@@ -93,6 +93,9 @@ pub fn cmd_node_mount(ctx: &CliCtx, args: NodeMountArgs) -> Result<()> {
         _ => None,
     };
 
+    if tree_id.is_none() && !node_health(&socket)?.raw_images_by_name {
+        bail!("image_mount_requires_new_daemon: upgrade layr-node or pass --tree-id for by-name image mounts");
+    }
     let req = MountRequest {
         project,
         pod_id,
@@ -115,8 +118,8 @@ pub fn cmd_node_mount(ctx: &CliCtx, args: NodeMountArgs) -> Result<()> {
         if !skip_git_mtime_sync && rep.baseline_mtime > 0
             && let (Some(head), Some(warm)) = (&head_oid, &rep.commit_oid)
         {
-            let check = layr_cache::sync_workspace_source_mtimes_from_git_checked(
-                ws, warm, head, rep.baseline_mtime, |unbumpable, bumped_links| {
+            let check = layr_cache::sync_workspace_source_mtimes_from_git(
+                ws, &target_path, None, warm, head, rep.baseline_mtime, None, |unbumpable, bumped_links| {
                     layr_cache::verify_unbumpable_dir(
                         Path::new(&rep.merged_path), ws, &target_path, None, rep.baseline_mtime, None, unbumpable, bumped_links,
                     ).map(|_| ())
@@ -216,26 +219,24 @@ pub fn cmd_node_status(ctx: &CliCtx, socket: PathBuf) -> Result<()> {
 pub fn save_erofs_cache_entry(
     repo: &Repo, commit_oid: &str, cache_name: &str, dir: &Path, plat: PlatformKey,
     origin_root: Option<String>, chunk_size_kb: Option<usize>, quiet: bool,
-) -> Result<()> {
+) -> Result<layr_cache::CacheEntryRecord> {
     let baseline = now_unix().saturating_sub(2).max(1);
     let chunk_size = chunk_size_kb.map(|k| k * 1024).unwrap_or(DEFAULT_CACHE_CHUNK_SIZE);
     let rep = build_erofs_tree_to_pool(dir, baseline, 1001, 1001, chunk_size, origin_root, &repo.pool)?;
     let now = now_unix();
-    layr_cache::CacheManager::record_entry(
-        repo,
-        &layr_cache::CacheEntryRecord {
-            commit_oid: commit_oid.to_string(), cache_name: cache_name.to_string(),
-            os: plat.os, arch: plat.arch, toolchain: plat.toolchain, tree_id: rep.tree_id,
-            baseline_mtime: baseline, bytes: rep.manifest.total_bytes, created_at: now, last_used_at: now,
-        },
-    )?;
+    let entry = layr_cache::CacheEntryRecord {
+        commit_oid: commit_oid.to_string(), cache_name: cache_name.to_string(),
+        os: plat.os, arch: plat.arch, toolchain: plat.toolchain, tree_id: rep.tree_id,
+        baseline_mtime: baseline, bytes: rep.manifest.total_bytes, created_at: now, last_used_at: now,
+    };
+    layr_cache::CacheManager::record_entry(repo, &entry)?;
     if !quiet {
         println!(
             "Saved EROFS cache '{cache_name}' for {} ({} bytes, {} chunks, {} meta_chunks, tree {})",
             short_oid(commit_oid), rep.manifest.total_bytes, rep.chunk_count, rep.manifest.metadata_chunks, short_oid(&rep.tree_id.to_hex()),
         );
     }
-    Ok(())
+    Ok(entry)
 }
 
 /// Chunk a raw ext4 image file (e.g. warm `PGDATA` snapshot) into 64 KiB BLAKE3 CAS chunks

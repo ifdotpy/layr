@@ -61,6 +61,24 @@ mod tests {
         LineVfs::open(LineConfig::new(name, state.into(), pool, tc, layers, base)).unwrap()
     }
 
+    /// Run `op` with the process file size limit `extra` bytes past the journal's length: data
+    /// writes fit, and the next journal frame fails partway (`EFBIG`) and is cut off again.
+    fn journal_limited<R>(journal: &std::path::Path, extra: u64, op: impl FnOnce() -> R) -> R {
+        let len = std::fs::metadata(journal).unwrap().len();
+        // SAFETY: plain libc calls; the limit is restored before the checks.
+        let res = unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let mut lim = std::mem::zeroed::<libc::rlimit>();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut lim), 0);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &libc::rlimit { rlim_cur: len + extra, ..lim }), 0);
+            let res = op();
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &lim), 0);
+            res
+        };
+        assert_eq!(std::fs::metadata(journal).unwrap().len(), len, "the torn frame is cut off");
+        res
+    }
+
     fn tmp_dir(tag: &str) -> TempDir {
         let p = std::env::temp_dir().join(format!(
             "layr-vfs-core-{}-{}-{}",
@@ -116,7 +134,7 @@ mod tests {
         let mut priv_src_entries = BTreeMap::new();
         priv_src_entries.insert(
             "secret.rs".into(),
-            TreeEntry { name: "secret.rs".into(), kind: EntryKind::File, mode: 0o600, size: extra_src.len() as u64, mtime: 1_750_000_000, git_oid: None, object_id: Some(extra_src_id), symlink_target: None },
+            TreeEntry { name: "secret.rs".into(), kind: EntryKind::File, mode: 0o600, size: extra_src.len() as u64, mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false, git_oid: None, object_id: Some(extra_src_id), symlink_target: None },
         );
         let priv_src_tree = Tree {
             entries: priv_src_entries,
@@ -128,15 +146,15 @@ mod tests {
         let mut root_entries = BTreeMap::new();
         root_entries.insert(
             ".env.secret".into(),
-            TreeEntry { name: ".env.secret".into(), kind: EntryKind::File, mode: 0o600, size: secret_bytes.len() as u64, mtime: 1_750_000_000, git_oid: None, object_id: Some(secret_id), symlink_target: None },
+            TreeEntry { name: ".env.secret".into(), kind: EntryKind::File, mode: 0o600, size: secret_bytes.len() as u64, mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false, git_oid: None, object_id: Some(secret_id), symlink_target: None },
         );
         root_entries.insert(
             "config.toml".into(),
-            TreeEntry { name: "config.toml".into(), kind: EntryKind::File, mode: 0o644, size: override_cfg.len() as u64, mtime: 1_750_000_000, git_oid: None, object_id: Some(override_cfg_id), symlink_target: None },
+            TreeEntry { name: "config.toml".into(), kind: EntryKind::File, mode: 0o644, size: override_cfg.len() as u64, mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false, git_oid: None, object_id: Some(override_cfg_id), symlink_target: None },
         );
         root_entries.insert(
             "src".into(),
-            TreeEntry { name: "src".into(), kind: EntryKind::Dir, mode: 0o755, size: 0, mtime: 1_750_000_000, git_oid: None, object_id: Some(priv_src_id), symlink_target: None },
+            TreeEntry { name: "src".into(), kind: EntryKind::Dir, mode: 0o755, size: 0, mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false, git_oid: None, object_id: Some(priv_src_id), symlink_target: None },
         );
         let priv_root = Tree {
             entries: root_entries,
@@ -312,7 +330,7 @@ mod tests {
         let f2 = vfs.lookup(ROOT_INO, "open_unlinked.bin").unwrap();
         assert_eq!(f.ino, f2.ino);
 
-        let backing_path = vfs.upper_file_path_for_ino(f.ino).unwrap();
+        let backing_path = vfs.upper_file_for_ino(f.ino).unwrap().0;
         assert!(backing_path.is_file());
 
         // Unlink while open (nlookup == 2): name vanishes, inode & backing upper file SURVIVE!
@@ -351,7 +369,7 @@ mod tests {
         let mut entries = BTreeMap::new();
         entries.insert(
             "huge.bin".into(),
-            TreeEntry { name: "huge.bin".into(), kind: EntryKind::File, mode: 0o644, size: big_payload.len() as u64, mtime: 1_700_000_000, git_oid: None, object_id: Some(big_id), symlink_target: None },
+            TreeEntry { name: "huge.bin".into(), kind: EntryKind::File, mode: 0o644, size: big_payload.len() as u64, mtime: 1_700_000_000, mtime_nsec: 0, epoch_mtime: false, git_oid: None, object_id: Some(big_id), symlink_target: None },
         );
         let tree_id = pool_src.put_blob(&Tree { entries }.encode().unwrap()).unwrap();
 
@@ -426,7 +444,7 @@ mod tests {
                 kind: EntryKind::File,
                 mode: 0o444, // read-only file too!
                 size: 12,
-                mtime: 1_700_000_000,
+                mtime: 1_700_000_000, mtime_nsec: 0, epoch_mtime: false,
                 git_oid: None,
                 object_id: Some(mod_file_id),
                 symlink_target: None,
@@ -444,7 +462,7 @@ mod tests {
                 kind: EntryKind::Dir,
                 mode: 0o555, // read-only directory!
                 size: 0,
-                mtime: 1_700_000_000,
+                mtime: 1_700_000_000, mtime_nsec: 0, epoch_mtime: false,
                 git_oid: None,
                 object_id: Some(ro_tree_id),
                 symlink_target: None,
@@ -697,8 +715,8 @@ mod tests {
         );
 
         // O(dirty) Overlap Radar detects exact overlap on `src/lib.rs`!
-        assert_eq!(proj.overlaps_for("a"), vec![("b".to_string(), vec!["src/lib.rs".to_string()])]);
-        assert_eq!(proj.overlaps_for("b"), vec![("a".to_string(), vec!["src/lib.rs".to_string()])]);
+        assert_eq!(proj.overlap_registry().lines_for_path("src/lib.rs", Some("a")), vec!["b"]);
+        assert_eq!(proj.overlap_registry().lines_for_path("src/lib.rs", Some("b")), vec!["a"]);
 
         // Built-in `git fsmonitor` v2 query returns exact dirty file since `tok0` in O(dirty)!
         let (tok1, changed) = proj.fsmonitor_since("a", tok0).unwrap();
@@ -821,7 +839,7 @@ mod tests {
         let mut entries = BTreeMap::new();
         entries.insert(
             "big.bin".into(),
-            TreeEntry { name: "big.bin".into(), kind: EntryKind::File, mode: 0o644, size: payload.len() as u64, mtime: 1_700_000_000, git_oid: None, object_id: Some(big_id), symlink_target: None },
+            TreeEntry { name: "big.bin".into(), kind: EntryKind::File, mode: 0o644, size: payload.len() as u64, mtime: 1_700_000_000, mtime_nsec: 0, epoch_mtime: false, git_oid: None, object_id: Some(big_id), symlink_target: None },
         );
         let root_id = pool.put_blob(&Tree { entries }.encode().unwrap()).unwrap();
 
@@ -862,7 +880,7 @@ mod tests {
                     kind: EntryKind::File,
                     mode: 0o644,
                     size: data.len() as u64,
-                    mtime: 1_700_000_000,
+                    mtime: 1_700_000_000, mtime_nsec: 0, epoch_mtime: false,
                     git_oid: None,
                     object_id: Some(id),
                     symlink_target: None,
@@ -1232,7 +1250,7 @@ mod tests {
         let cb: DirtyEventCallback = Arc::new(move |line, path, seq| {
             // Querying the registry inside the callback MUST NOT deadlock!
             let dirty = reg_cb.dirty_paths_for(line);
-            let _ = reg_cb.overlaps_for(line);
+            let _ = reg_cb.lines_for_path(path, Some(line));
             ev_cb
                 .lock()
                 .unwrap()
@@ -1672,7 +1690,7 @@ mod tests {
         let sec_blob = pool.put_blob(b"top-secret\n").unwrap();
         let mut flat_entries = BTreeMap::new();
         flat_entries.insert("secrets/dev".to_string(), TreeEntry {
-            name: "secrets/dev".into(), kind: EntryKind::File, mode: 0o644, size: 11, mtime: 1_700_000_000,
+            name: "secrets/dev".into(), kind: EntryKind::File, mode: 0o644, size: 11, mtime: 1_700_000_000, mtime_nsec: 0, epoch_mtime: false,
             git_oid: None, object_id: Some(sec_blob), symlink_target: None,
         });
         let priv_tree = pool.put_blob(&Tree { entries: flat_entries }.encode().unwrap()).unwrap();
@@ -2330,13 +2348,13 @@ mod tests {
         let updated = b.setattr(b_readme.ino, SetAttr { mtime: Some(1_699_999_900), mtime_nsec: Some(0), ..Default::default() }).unwrap();
         assert_eq!(updated.mtime, 1_699_999_900);
         assert!(b.dirty_paths().is_empty(), "SetMtime must not mark lower file dirty");
-        assert!(reg.overlaps_for("line-a").is_empty());
+        assert!(reg.lines_for_path("README.md", Some("line-a")).is_empty());
         assert_ne!(b.fsmonitor_query_v2(&tok_before).0, tok_before, "fsmonitor must still see stat update");
 
         // Line A makes a real edit to README.md: line B must NOT appear in overlaps.
         let a_readme = a.lookup(ROOT_INO, "README.md").unwrap();
         a.write(a_readme.ino, 0, b"real edit\n").unwrap();
-        assert!(reg.overlaps_for("line-a").is_empty(), "clean sibling with SetMtime must not overlap: {:?}", reg.overlaps_for("line-a"));
+        assert!(reg.lines_for_path("README.md", Some("line-a")).is_empty(), "clean sibling with SetMtime must not overlap");
 
         // Replaying the journal on remount must keep line B clean while preserving explicit mtime.
         b.unmount();
@@ -2344,7 +2362,7 @@ mod tests {
         let b_readme2 = b_reopened.lookup(ROOT_INO, "README.md").unwrap();
         assert_eq!(b_readme2.mtime, 1_699_999_900);
         assert!(b_reopened.dirty_paths().is_empty(), "replayed SetMtime must not mark file dirty");
-        assert!(reg.overlaps_for("line-a").is_empty());
+        assert!(reg.lines_for_path("README.md", Some("line-a")).is_empty());
 
         // Journal compaction via base switch + remount must NOT emit a spurious Chmod and
         // resurrect false overlaps for mtime-only lower entries, while still preserving explicit
@@ -2358,14 +2376,1084 @@ mod tests {
         let b_readme3 = b_compacted.lookup(ROOT_INO, "README.md").unwrap();
         assert_eq!(b_readme3.mtime, 1_699_999_900);
         assert!(!b_compacted.dirty_paths().iter().any(|p| p == "README.md"), "replayed compacted SetMtime must not mark file dirty");
-        assert!(reg.overlaps_for("line-a").is_empty());
+        assert!(reg.lines_for_path("README.md", Some("line-a")).is_empty());
         let src_after = b_compacted.lookup(ROOT_INO, "src").unwrap();
         assert_eq!(src_after.mode & 0o7777, 0o2755, "compaction must preserve special dir permission bits");
 
         // Real edit on line B still registers overlap immediately.
         b_compacted.write(b_readme3.ino, 0, b"other edit\n").unwrap();
-        assert_eq!(reg.overlaps_for("line-a"), vec![("line-b".to_string(), vec!["README.md".to_string()])]);
+        assert_eq!(reg.lines_for_path("README.md", Some("line-a")), vec!["line-b"]);
         a.unmount();
         b_compacted.unmount();
+    }
+
+    /// A rollback and a compaction keep the exact time of the root and of a lower symlink.
+    #[test]
+    fn rollback_and_compaction_keep_exact_root_and_lower_symlink_times() {
+        let dir = tmp_dir("exact-times");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let link = GitTreeEntry { mode: 0o120000, name: "l".into(), oid: gblob(&pool, b"target") };
+        let tree = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[link])).unwrap();
+        let layers = vec![LayerSpec::git("main", tree, 1_700_000_000)];
+        let vfs = open_vfs("x", dir.join("state"), pool.clone(), tc.clone(), layers.clone(), 1_700_000_000);
+        let l = vfs.lookup(ROOT_INO, "l").unwrap().ino;
+        let set = |vfs: &LineVfs, ino, (mtime, nsec)| { vfs.setattr(ino, SetAttr { mtime: Some(mtime), mtime_nsec: Some(nsec), ..Default::default() }).unwrap(); };
+        let times = |vfs: &LineVfs| {
+            let (root, l) = (vfs.getattr(ROOT_INO).unwrap(), vfs.lookup(ROOT_INO, "l").unwrap());
+            ((root.mtime, root.mtime_nsec), (l.kind, l.mtime, l.mtime_nsec, vfs.readlink(l.ino).unwrap()))
+        };
+        set(&vfs, ROOT_INO, (1_600_000_000, 123));
+        set(&vfs, l, (1_500_000_000, 7));
+        let expected = times(&vfs);
+        assert_eq!(expected, ((1_600_000_000, 123), (FileType::Symlink, 1_500_000_000, 7, "target".into())));
+        let cp = vfs.checkpoint("a").unwrap();
+        set(&vfs, ROOT_INO, (1_600_000_001, 456));
+        set(&vfs, vfs.lookup(ROOT_INO, "l").unwrap().ino, (1_500_000_001, 8));
+        vfs.rollback(cp).unwrap();
+        assert_eq!(times(&vfs), expected, "rollback");
+        // An in-place base switch compacts the journal; replay then reads only the compacted ops.
+        vfs.switch_base(layers.clone(), None, false).unwrap();
+        vfs.unmount();
+        drop(vfs);
+        let vfs = open_vfs("x", dir.join("state"), pool, tc, layers, 1_700_000_000);
+        assert_eq!(times(&vfs), expected, "compaction and replay");
+        vfs.unmount();
+    }
+
+    /// Installing, retargeting and removing a managed link change its parent's entries, as do the
+    /// directories it creates, so the parent's `mtime` moves, and a reopen replays these exact
+    /// times (`rev5af1/managed.rs`). Installing the same link again, as each mount does, and replay
+    /// change nothing.
+    #[test]
+    fn managed_links_move_and_replay_their_parent_times() {
+        let dir = tmp_dir("managed-times");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let open = || open_vfs("x", dir.join("state"), pool.clone(), tc.clone(), vec![], 1_700_000_000);
+        let mt = |vfs: &LineVfs, rel: &str| {
+            let a = if rel.is_empty() { vfs.getattr(ROOT_INO) } else { vfs.lookup(ROOT_INO, rel) }.unwrap();
+            (a.mtime, a.mtime_nsec)
+        };
+        let vfs = open();
+        let mut last = mt(&vfs, "");
+        let mut moves = |vfs: &LineVfs, what: &str, op: &dyn Fn(&LineVfs)| {
+            op(vfs);
+            let now = mt(vfs, "");
+            assert!(now > last, "{what} must move the root mtime");
+            last = now;
+        };
+        moves(&vfs, "install", &|v| { v.set_managed_link("out", "somewhere").unwrap(); });
+        moves(&vfs, "retarget", &|v| { v.set_managed_link("out", "somewhere-else").unwrap(); });
+        let same = mt(&vfs, "");
+        vfs.set_managed_link("out", "somewhere-else").unwrap();
+        assert_eq!(mt(&vfs, ""), same, "the same link again");
+        moves(&vfs, "remove", &|v| v.remove_managed_link("out").unwrap());
+        moves(&vfs, "install in a new directory", &|v| { v.set_managed_link("build/out", "somewhere").unwrap(); });
+        assert_eq!(mt(&vfs, "build"), mt(&vfs, ""), "the new directory and its parent share the change");
+        vfs.set_managed_link("test", "somewhere").unwrap();
+        moves(&vfs, "POSIX unlink", &|v| v.unlink(ROOT_INO, "test").unwrap());
+        let expected = (mt(&vfs, ""), mt(&vfs, "build"));
+        vfs.unmount();
+        drop(vfs);
+        let vfs = open();
+        assert_eq!((mt(&vfs, ""), mt(&vfs, "build")), expected, "reopen replays the exact times");
+        vfs.set_managed_link("build/out", "somewhere").unwrap();
+        assert_eq!((mt(&vfs, ""), mt(&vfs, "build")), expected, "a mount installs the same link again");
+        vfs.unmount();
+    }
+
+    /// A journal append that fails partway (`rev5af1/torn.rs`) must not leave a torn frame: replay
+    /// stops at one, and every later acknowledged operation would be lost on reopen. A write whose
+    /// record failed also gives back the bytes it added past the recorded size, so a later write
+    /// past them reads zeros there, before and after a reopen.
+    #[test]
+    fn failed_journal_appends_keep_later_operations_and_the_recorded_size() {
+        let dir = tmp_dir("torn");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let open = || open_vfs("x", dir.join("state"), pool.clone(), tc.clone(), vec![], 1_700_000_000);
+        let journal = dir.join("state/journal.bin");
+        let vfs = open();
+        let f = vfs.create(ROOT_INO, "f", 0o644).unwrap().ino;
+        vfs.write(f, 0, b"dddd").unwrap();
+        let limited = |op: &dyn Fn() -> VfsResult<usize>| assert!(journal_limited(&journal, 3, op).is_err());
+        limited(&|| vfs.write(f, 0, b"FFFF"));
+        limited(&|| vfs.write(f, 4, b"XY"));
+        assert_eq!(vfs.getattr(f).unwrap().size, 4);
+        let later = vfs.create(ROOT_INO, "later", 0o644).unwrap().ino;
+        assert_eq!(vfs.write(later, 0, b"abc").unwrap(), 3);
+        vfs.unmount();
+        drop(vfs);
+        let vfs = open();
+        let later = vfs.lookup(ROOT_INO, "later").unwrap();
+        assert_eq!(vfs.read(later.ino, 0, 16).unwrap(), b"abc");
+        let f = vfs.lookup(ROOT_INO, "f").unwrap().ino;
+        assert_eq!(vfs.getattr(f).unwrap().size, 4);
+        vfs.write(f, 8, b"z").unwrap();
+        assert_eq!(&vfs.read(f, 4, 16).unwrap(), b"\0\0\0\0z");
+        vfs.unmount();
+    }
+
+    /// A truncate whose record fails changes nothing (`rev5af3/retry.rs`): a shrink records before
+    /// it cuts, so every byte stays, also after a reopen, and a growth gives back what it added.
+    /// Bytes past the recorded size that no record covers (left when a failed write's rollback
+    /// fails too, `rev5af3/repair.rs`) never show: a growing truncate and a write past them read
+    /// zeros there.
+    #[test]
+    fn failed_truncates_keep_their_bytes_and_growth_never_shows_unrecorded_bytes() {
+        use std::io::Write;
+        let dir = tmp_dir("truncate-fail");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let open = || open_vfs("x", dir.join("state"), pool.clone(), tc.clone(), vec![], 1_700_000_000);
+        let journal = dir.join("state/journal.bin");
+        let size = |size| SetAttr { size: Some(size), ..Default::default() };
+        let vfs = open();
+        let f = vfs.create(ROOT_INO, "f", 0o644).unwrap().ino;
+        vfs.write(f, 0, b"dddd").unwrap();
+        let (backing, _) = vfs.upper_file_for_ino(f).unwrap();
+        for failed in [1, 6] { assert!(journal_limited(&journal, 3, || vfs.setattr(f, size(failed))).is_err()); }
+        assert_eq!((vfs.getattr(f).unwrap().size, vfs.read(f, 0, 16).unwrap()), (4, b"dddd".to_vec()));
+        assert_eq!(std::fs::read(&backing).unwrap(), b"dddd");
+        vfs.unmount();
+        drop(vfs);
+        let vfs = open();
+        let f = vfs.lookup(ROOT_INO, "f").unwrap().ino;
+        assert_eq!((vfs.getattr(f).unwrap().size, vfs.read(f, 0, 16).unwrap()), (4, b"dddd".to_vec()));
+        vfs.write(f, 1, b"x").unwrap();
+        assert_eq!(vfs.read(f, 0, 16).unwrap(), b"dxdd");
+        let (backing, _) = vfs.upper_file_for_ino(f).unwrap();
+        let unrecorded = || std::fs::OpenOptions::new().append(true).open(&backing).unwrap().write_all(b"XY").unwrap();
+        unrecorded();
+        vfs.write(f, 0, b"A").unwrap();
+        assert_eq!(vfs.read(f, 0, 16).unwrap(), b"Axdd");
+        vfs.setattr(f, size(6)).unwrap();
+        assert_eq!(vfs.read(f, 0, 16).unwrap(), b"Axdd\0\0");
+        unrecorded();
+        vfs.write(f, 8, b"z").unwrap();
+        assert_eq!(vfs.read(f, 0, 16).unwrap(), b"Axdd\0\0\0\0z");
+        vfs.unmount();
+        drop(vfs);
+        let vfs = open();
+        let f = vfs.lookup(ROOT_INO, "f").unwrap().ino;
+        assert_eq!(vfs.read(f, 0, 16).unwrap(), b"Axdd\0\0\0\0z");
+        vfs.unmount();
+    }
+
+    /// A managed link change whose record fails leaves the namespace, the registry and the parent's
+    /// time as they were, so a retry makes the same change and a reopen replays it exactly
+    /// (`rev5af3/whiteout.rs`, `rev5af3/retry.rs`). A POSIX unlink of a link that shadows a lower
+    /// file records its whiteout in the same frame.
+    #[test]
+    fn failed_managed_link_records_change_nothing_and_retries_replay_exactly() {
+        let dir = tmp_dir("managed-fail");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let src = dir.join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("out"), "lower").unwrap();
+        let layers = vec![LayerSpec::layr("main", pool.ingest_dir_as_cache_tree(&src).unwrap().0)];
+        let open = || open_vfs("x", dir.join("state"), pool.clone(), tc.clone(), layers.clone(), 1_700_000_000);
+        let journal = dir.join("state/journal.bin");
+        let root_time = |vfs: &LineVfs| { let a = vfs.getattr(ROOT_INO).unwrap(); (a.mtime, a.mtime_nsec) };
+        let kind = |vfs: &LineVfs, name: &str| vfs.lookup(ROOT_INO, name).map(|a| a.kind);
+        let vfs = open();
+        assert!(journal_limited(&journal, 3, || vfs.set_managed_link("build/out", "cache")).is_err());
+        assert!(matches!(kind(&vfs, "build"), Err(VfsError::NotFound)), "a failed install creates nothing");
+        vfs.set_managed_link("out", "cache").unwrap();
+        vfs.set_managed_link("gone", "cache").unwrap();
+        // Each limit stops inside the one frame of each removal.
+        let (dirty, (token, _)) = (vfs.dirty_paths(), vfs.fsmonitor_since(0));
+        for extra in [0, 3, 20] {
+            let before = root_time(&vfs);
+            assert!(journal_limited(&journal, extra, || vfs.unlink(ROOT_INO, "out")).is_err());
+            assert!(journal_limited(&journal, extra, || vfs.remove_managed_link("gone")).is_err());
+            assert_eq!((kind(&vfs, "out").unwrap(), kind(&vfs, "gone").unwrap()), (FileType::Symlink, FileType::Symlink));
+            assert_eq!((root_time(&vfs), vfs.managed_links().len()), (before, 2));
+            assert_eq!((vfs.dirty_paths(), vfs.fsmonitor_since(token).1), (dirty.clone(), Vec::new()));
+        }
+        vfs.unlink(ROOT_INO, "out").unwrap();
+        vfs.remove_managed_link("gone").unwrap();
+        let removed = root_time(&vfs);
+        assert!(vfs.managed_links().is_empty());
+        vfs.unmount();
+        drop(vfs);
+        let vfs = open();
+        assert!(matches!(kind(&vfs, "out"), Err(VfsError::NotFound)), "the whiteout replays");
+        assert!(matches!(kind(&vfs, "gone"), Err(VfsError::NotFound)));
+        assert_eq!(root_time(&vfs), removed, "the parent's time replays exactly");
+        assert!(vfs.managed_links().is_empty());
+        vfs.unmount();
+    }
+
+    /// A managed link removal and a POSIX unlink of the same link, started together in each of
+    /// many directories (`rev5af4/race.rs`): whichever wins, the parent keeps the time that a
+    /// reopen replays. A stale removal leaves anything else at the name alone: a file created
+    /// after the link went records nothing (`rev5af4/replacement.rs`), and one renamed over a
+    /// link that the registry still holds stays on replay.
+    #[test]
+    fn managed_link_removal_races_unlink_and_spares_what_replaced_it() {
+        let dir = tmp_dir("managed-race");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let open = || open_vfs("x", dir.join("state"), pool.clone(), tc.clone(), vec![], 1_700_000_000);
+        let time = |vfs: &LineVfs, ino| { let a = vfs.getattr(ino).unwrap(); (a.mtime, a.mtime_nsec) };
+        let vfs = open();
+        let dirs: Vec<u64> = (0..1000).map(|i| {
+            vfs.set_managed_link(&format!("d{i}/l"), "cache").unwrap();
+            vfs.lookup(ROOT_INO, &format!("d{i}")).unwrap().ino
+        }).collect();
+        for (i, &d) in dirs.iter().enumerate() {
+            let (start, path) = (std::sync::Barrier::new(2), format!("d{i}/l"));
+            std::thread::scope(|s| {
+                s.spawn(|| { start.wait(); let _ = vfs.remove_managed_link(&path); });
+                s.spawn(|| { start.wait(); let _ = vfs.unlink(d, "l"); });
+            });
+        }
+        let live: Vec<_> = dirs.iter().map(|&d| time(&vfs, d)).collect();
+        assert!(vfs.managed_links().is_empty());
+
+        let journal = dir.join("state/journal.bin");
+        vfs.set_managed_link("f", "cache").unwrap();
+        vfs.unlink(ROOT_INO, "f").unwrap();
+        let f = vfs.create(ROOT_INO, "f", 0o644).unwrap().ino;
+        vfs.write(f, 0, b"app").unwrap();
+        let len = std::fs::metadata(&journal).unwrap().len();
+        vfs.remove_managed_link("f").unwrap();
+        assert_eq!(std::fs::metadata(&journal).unwrap().len(), len, "nothing to record");
+        vfs.set_managed_link("g", "cache").unwrap();
+        let h = vfs.create(ROOT_INO, "h", 0o644).unwrap().ino;
+        vfs.write(h, 0, b"new").unwrap();
+        vfs.rename(ROOT_INO, "h", ROOT_INO, "g").unwrap();
+        vfs.remove_managed_link("g").unwrap();
+        let root = time(&vfs, ROOT_INO);
+        let check = |vfs: &LineVfs| {
+            for (name, bytes) in [("f", b"app"), ("g", b"new")] {
+                let a = vfs.lookup(ROOT_INO, name).unwrap();
+                assert_eq!((a.kind, vfs.read(a.ino, 0, 8).unwrap()), (FileType::Regular, bytes.to_vec()), "{name}");
+            }
+            assert!(vfs.managed_links().is_empty());
+            assert_eq!(time(vfs, ROOT_INO), root);
+        };
+        check(&vfs);
+        vfs.unmount();
+        drop(vfs);
+        let vfs = open();
+        check(&vfs);
+        for (i, before) in live.iter().enumerate() {
+            let d = vfs.lookup(ROOT_INO, &format!("d{i}")).unwrap().ino;
+            assert!(matches!(vfs.lookup(d, "l"), Err(VfsError::NotFound)), "d{i}");
+            assert_eq!(&time(&vfs, d), before, "d{i}: reopen replays the live time");
+        }
+        vfs.unmount();
+    }
+
+    /// A create of each kind and an unlink of a sibling, started together in each of many
+    /// directories (`review-s3-r5-fix5-astra.md`: 916/3,000 parents differed): the parent keeps
+    /// the time that a reopen replays. A create whose record fails adds nothing.
+    #[test]
+    fn create_races_unlink_and_a_failed_create_changes_nothing() {
+        let dir = tmp_dir("create-race");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let open = || open_vfs("x", dir.join("state"), pool.clone(), tc.clone(), vec![], 1_700_000_000);
+        let time = |vfs: &LineVfs, ino| { let a = vfs.getattr(ino).unwrap(); (a.mtime, a.mtime_nsec) };
+        let vfs = open();
+        let dirs: Vec<u64> = (0..1000).map(|i| {
+            let d = vfs.mkdir(ROOT_INO, &format!("d{i}"), 0o755).unwrap().ino;
+            vfs.create(d, "old", 0o644).unwrap();
+            d
+        }).collect();
+        for (i, &d) in dirs.iter().enumerate() {
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    start.wait();
+                    match i % 3 {
+                        0 => vfs.create(d, "new", 0o644).map(drop),
+                        1 => vfs.mkdir(d, "new", 0o755).map(drop),
+                        _ => vfs.symlink(d, "new", "old").map(drop),
+                    }.unwrap();
+                });
+                s.spawn(|| { start.wait(); vfs.unlink(d, "old").unwrap(); });
+            });
+        }
+        let live: Vec<_> = dirs.iter().map(|&d| time(&vfs, d)).collect();
+
+        let journal = dir.join("state/journal.bin");
+        let (dirty, (token, _)) = (vfs.dirty_paths(), vfs.fsmonitor_since(0));
+        for extra in [0, 3, 20] {
+            let before = time(&vfs, ROOT_INO);
+            assert!(journal_limited(&journal, extra, || vfs.create(ROOT_INO, "f", 0o644)).is_err());
+            assert!(journal_limited(&journal, extra, || vfs.mkdir(ROOT_INO, "g", 0o755)).is_err());
+            assert!(journal_limited(&journal, extra, || vfs.symlink(ROOT_INO, "h", "f")).is_err());
+            for name in ["f", "g", "h"] { assert!(matches!(vfs.lookup(ROOT_INO, name), Err(VfsError::NotFound)), "{name}"); }
+            assert_eq!(time(&vfs, ROOT_INO), before);
+            // A failed record is no change: neither the dirty set nor the monitor sees one.
+            assert_eq!((vfs.dirty_paths(), vfs.fsmonitor_since(token).1), (dirty.clone(), Vec::new()));
+        }
+        vfs.create(ROOT_INO, "f", 0o644).unwrap();
+        let root = time(&vfs, ROOT_INO);
+        vfs.unmount();
+        drop(vfs);
+        let vfs = open();
+        assert_eq!(time(&vfs, ROOT_INO), root);
+        for name in ["g", "h"] { assert!(matches!(vfs.lookup(ROOT_INO, name), Err(VfsError::NotFound)), "{name}"); }
+        let mismatched: Vec<_> = live.iter().enumerate().filter(|&(i, before)| {
+            let d = vfs.lookup(ROOT_INO, &format!("d{i}")).unwrap().ino;
+            assert!(vfs.lookup(d, "new").is_ok() && matches!(vfs.lookup(d, "old"), Err(VfsError::NotFound)), "d{i}");
+            time(&vfs, d) != *before
+        }).map(|(i, _)| i).collect();
+        assert!(mismatched.is_empty(), "reopen replays the live parent time: {} of 1000 differ", mismatched.len());
+        vfs.unmount();
+    }
+
+    #[test]
+    fn fork_after_rename_over_managed_link_keeps_replacement_and_clears_inherited_links() {
+        let dir = tmp_dir("fork-rename-managed");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let shadow_oid = gblob(&pool, b"lower");
+        let root_tree = pool.put_git_object(
+            GitObjKind::Tree,
+            &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "shadow".into(), oid: shadow_oid }]),
+        ).unwrap();
+        let layers = vec![LayerSpec { name: "main".into(), source: LayerSource::GitTree { root_tree, default_mtime: 1_700_000_000 } }];
+        let open = |name: &str, state: PathBuf| {
+            open_vfs(name, state, pool.clone(), tc.clone(), layers.clone(), 1_700_000_000)
+        };
+        let time = |vfs: &LineVfs, ino| { let a = vfs.getattr(ino).unwrap(); (a.mtime, a.mtime_nsec) };
+
+        let parent_state = dir.join("parent");
+        let child_state = dir.join("child");
+        let parent = open("parent", parent_state.clone());
+        parent.set_managed_link("out", "cache1").unwrap();
+        parent.set_managed_link("keep", "cache2").unwrap();
+        parent.set_managed_link("shadow", "cache3").unwrap();
+        parent.set_managed_link("a/b/sub", "cache4").unwrap();
+        parent.set_managed_link("moved", "cache5").unwrap();
+        parent.set_managed_link("pkg/out", "cache6").unwrap();
+        let h = parent.create(ROOT_INO, "h", 0o644).unwrap().ino;
+        parent.write(h, 0, b"app").unwrap();
+        parent.rename(ROOT_INO, "h", ROOT_INO, "out").unwrap();
+        parent.rename(ROOT_INO, "moved", ROOT_INO, "saved").unwrap();
+        parent.rename(ROOT_INO, "pkg", ROOT_INO, "other").unwrap();
+        assert_eq!(parent.managed_links().get("saved").map(String::as_str), Some("cache5"));
+        assert_eq!(parent.managed_links().get("other/out").map(String::as_str), Some("cache6"));
+        assert!(!parent.managed_links().contains_key("out"));
+
+        let child = parent.fork_state(child_state.clone(), "child").unwrap();
+        let root_t = time(&child, ROOT_INO);
+        let b_t = time(&child, child.lookup(child.lookup(ROOT_INO, "a").unwrap().ino, "b").unwrap().ino);
+        let check_child = |vfs: &LineVfs| {
+            let out = vfs.lookup(ROOT_INO, "out").unwrap();
+            assert_eq!((out.kind, vfs.read(out.ino, 0, 8).unwrap()), (FileType::Regular, b"app".to_vec()));
+            assert!(matches!(vfs.lookup(ROOT_INO, "keep"), Err(VfsError::NotFound)));
+            assert!(matches!(vfs.lookup(ROOT_INO, "saved"), Err(VfsError::NotFound)));
+            let other = vfs.lookup(ROOT_INO, "other").unwrap();
+            assert!(matches!(vfs.lookup(other.ino, "out"), Err(VfsError::NotFound)));
+            let shadow = vfs.lookup(ROOT_INO, "shadow").unwrap();
+            assert_eq!((shadow.kind, vfs.read(shadow.ino, 0, 8).unwrap()), (FileType::Regular, b"lower".to_vec()));
+            let a = vfs.lookup(ROOT_INO, "a").unwrap();
+            let b = vfs.lookup(a.ino, "b").unwrap();
+            assert_eq!(time(vfs, b.ino), b_t);
+            assert!(matches!(vfs.lookup(b.ino, "sub"), Err(VfsError::NotFound)));
+            assert!(vfs.managed_links().is_empty());
+            assert_eq!(time(vfs, ROOT_INO), root_t);
+        };
+        check_child(&child);
+        child.unmount();
+        drop(child);
+        let child_reopened = open("child", child_state);
+        check_child(&child_reopened);
+        child_reopened.unmount();
+
+        let out = parent.lookup(ROOT_INO, "out").unwrap();
+        assert_eq!((out.kind, parent.read(out.ino, 0, 8).unwrap()), (FileType::Regular, b"app".to_vec()));
+        parent.unmount();
+        drop(parent);
+        let parent_reopened = open("parent", parent_state);
+        let out = parent_reopened.lookup(ROOT_INO, "out").unwrap();
+        assert_eq!((out.kind, parent_reopened.read(out.ino, 0, 8).unwrap()), (FileType::Regular, b"app".to_vec()));
+        parent_reopened.unmount();
+    }
+
+    /// A link added after a checkpoint to the target of a link the checkpoint holds is another
+    /// link: rollback keeps both, live and after reopen.
+    #[test]
+    fn rollback_keeps_a_later_alias_of_a_checkpointed_managed_link() {
+        let dir = tmp_dir("rollback-alias");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let open = || open_vfs("x", dir.join("state"), pool.clone(), tc.clone(), vec![], 1_700_000_000);
+        let vfs = open();
+        vfs.set_managed_link("z", "cache").unwrap();
+        let ep = vfs.checkpoint("z").unwrap();
+        vfs.set_managed_link("a", "cache").unwrap();
+        vfs.rollback(ep).unwrap();
+        let check = |vfs: &LineVfs| {
+            assert_eq!(vfs.managed_links().into_iter().collect::<Vec<_>>(), [("a".into(), "cache".into()), ("z".into(), "cache".into())]);
+            for name in ["a", "z"] { assert_eq!(vfs.lookup(ROOT_INO, name).unwrap().kind, FileType::Symlink, "{name}"); }
+        };
+        check(&vfs);
+        vfs.unmount();
+        drop(vfs);
+        check(&open());
+    }
+
+    #[test]
+    fn rollback_with_post_checkpoint_managed_links_preserves_checkpoint_files_live_and_reopened() {
+        let dir = tmp_dir("rollback-post-managed");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let open = |name: &str, state: PathBuf| {
+            open_vfs(name, state, pool.clone(), tc.clone(), vec![], 1_700_000_000)
+        };
+
+        // 1. Ancestor and leaf collisions: checkpointed regular files must not be displaced or cause NotDir.
+        let s1 = dir.join("collide");
+        let v1 = open("col", s1.clone());
+        let src = v1.create(ROOT_INO, "source", 0o644).unwrap().ino;
+        v1.write(src, 0, b"app").unwrap();
+        let leaf = v1.create(ROOT_INO, "leaf", 0o644).unwrap().ino;
+        v1.write(leaf, 0, b"keep").unwrap();
+        v1.set_managed_link("out", "cache-orig").unwrap();
+        let ep1 = v1.checkpoint("cp").unwrap();
+        v1.unlink(ROOT_INO, "source").unwrap();
+        v1.unlink(ROOT_INO, "leaf").unwrap();
+        v1.unlink(ROOT_INO, "out").unwrap();
+        v1.set_managed_link("source/sub", "cache-anc").unwrap();
+        v1.set_managed_link("leaf", "cache-leaf").unwrap();
+        v1.set_managed_link("out/new", "cache-nested").unwrap();
+        let rec = v1.create(ROOT_INO, "recent", 0o644).unwrap().ino;
+        v1.write(rec, 0, b"later").unwrap();
+        v1.rollback(ep1).unwrap();
+        let check1 = |v: &LineVfs| {
+            let s = v.lookup(ROOT_INO, "source").unwrap();
+            assert_eq!((s.kind, v.read(s.ino, 0, 8).unwrap()), (FileType::Regular, b"app".to_vec()));
+            let l = v.lookup(ROOT_INO, "leaf").unwrap();
+            assert_eq!((l.kind, v.read(l.ino, 0, 8).unwrap()), (FileType::Regular, b"keep".to_vec()));
+            assert!(matches!(v.lookup(ROOT_INO, "recent"), Err(VfsError::NotFound)));
+            let out = v.lookup(ROOT_INO, "out").unwrap();
+            assert_eq!(out.kind, FileType::Directory);
+            assert_eq!(v.lookup(out.ino, "new").unwrap().kind, FileType::Symlink);
+            assert_eq!(v.managed_links().get("out/new").map(String::as_str), Some("cache-nested"));
+            assert!(!v.managed_links().contains_key("source/sub"));
+            assert!(!v.managed_links().contains_key("leaf"));
+        };
+        check1(&v1);
+        v1.unmount();
+        drop(v1);
+        let v1r = open("col", s1);
+        check1(&v1r);
+        v1r.unmount();
+
+        // 2. Nested conflict when checkpointed `out` is still registered alongside post-checkpoint `out/new`.
+        let s2 = dir.join("nested");
+        let v2 = open("nes", s2.clone());
+        v2.set_managed_link("out", "cache-orig").unwrap();
+        let ep2 = v2.checkpoint("cp").unwrap();
+        v2.unlink(ROOT_INO, "out").unwrap();
+        v2.set_managed_link("out/new", "cache-nested").unwrap();
+        v2.rollback(ep2).unwrap();
+        let check2 = |v: &LineVfs| {
+            let out = v.lookup(ROOT_INO, "out").unwrap();
+            assert_eq!(out.kind, FileType::Directory);
+            assert_eq!(v.lookup(out.ino, "new").unwrap().kind, FileType::Symlink);
+        };
+        check2(&v2);
+        v2.unmount();
+        drop(v2);
+        let v2r = open("nes", s2);
+        check2(&v2r);
+        v2r.unmount();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_rename_journal_append_keeps_namespace_and_fork_isolation_intact() {
+        let dir = tmp_dir("failed-rename-fork");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let open = |name: &str, state: PathBuf| {
+            open_vfs(name, state, pool.clone(), tc.clone(), vec![], 1_700_000_000)
+        };
+        let p_state = dir.join("parent");
+        let p = open("parent", p_state.clone());
+        let journal = p_state.join("journal.bin");
+        p.set_managed_link("out", "parent-cache").unwrap();
+        p.set_managed_link("pkg/out", "parent-pkg-cache").unwrap();
+        let h = p.create(ROOT_INO, "h", 0o644).unwrap().ino;
+        p.write(h, 0, b"app").unwrap();
+
+        // A rename whose journal append fails rolls back cleanly, preserving managed links and live state.
+        assert!(journal_limited(&journal, 3, || p.rename(ROOT_INO, "out", ROOT_INO, "source")).is_err());
+        assert!(journal_limited(&journal, 3, || p.rename(ROOT_INO, "pkg", ROOT_INO, "other")).is_err());
+        assert!(journal_limited(&journal, 3, || p.rename(ROOT_INO, "h", ROOT_INO, "out")).is_err());
+
+        assert_eq!(p.managed_links().get("out").map(String::as_str), Some("parent-cache"));
+        assert_eq!(p.managed_links().get("pkg/out").map(String::as_str), Some("parent-pkg-cache"));
+        assert_eq!(p.lookup(ROOT_INO, "out").unwrap().kind, FileType::Symlink);
+        assert!(matches!(p.lookup(ROOT_INO, "source"), Err(VfsError::NotFound)));
+        assert!(matches!(p.lookup(ROOT_INO, "other"), Err(VfsError::NotFound)));
+        let h_a = p.lookup(ROOT_INO, "h").unwrap();
+        assert_eq!(p.read(h_a.ino, 0, 8).unwrap(), b"app");
+
+        // Fork and reopen child: zero inherited parent links live or after reopen!
+        let c_state = dir.join("child");
+        let c = p.fork_state(c_state.clone(), "child").unwrap();
+        let check_c = |v: &LineVfs| {
+            assert!(v.managed_links().is_empty());
+            assert!(matches!(v.lookup(ROOT_INO, "out"), Err(VfsError::NotFound)));
+            assert!(matches!(v.lookup(ROOT_INO, "source"), Err(VfsError::NotFound)));
+            let pkg = v.lookup(ROOT_INO, "pkg").unwrap();
+            assert!(matches!(v.lookup(pkg.ino, "out"), Err(VfsError::NotFound)));
+            let h = v.lookup(ROOT_INO, "h").unwrap();
+            assert_eq!(v.read(h.ino, 0, 8).unwrap(), b"app");
+        };
+        check_c(&c);
+        c.unmount();
+        drop(c);
+        let cr = open("child", c_state);
+        check_c(&cr);
+        cr.unmount();
+        p.unmount();
+    }
+
+    #[test]
+    fn legacy_journal_with_renamed_managed_links_replays_and_forks_cleanly() {
+        let dir = tmp_dir("legacy-rename-managed");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let open = |name: &str, state: PathBuf| {
+            open_vfs(name, state, pool.clone(), tc.clone(), vec![], 1_700_000_000)
+        };
+        let p_state = dir.join("parent");
+        std::fs::create_dir_all(&p_state).unwrap();
+        let (mut j, _) = MetadataJournal::open_and_replay(p_state.join("journal.bin")).unwrap();
+        j.append(&JournalOp::ManagedLink { path: "out".into(), target: "parent-cache".into(), mtime_ns: 1_700_000_001_000_000_000 }).unwrap();
+        j.append(&JournalOp::ManagedLink { path: "pkg/target".into(), target: "parent-pkg".into(), mtime_ns: 1_700_000_002_000_000_000 }).unwrap();
+        j.append(&JournalOp::Rename { from: "out".into(), to: "saved".into(), mtime_ns: 1_700_000_003_000_000_000 }).unwrap();
+        j.append(&JournalOp::Rename { from: "pkg".into(), to: "renamed".into(), mtime_ns: 1_700_000_004_000_000_000 }).unwrap();
+        drop(j);
+
+        let p = open("parent", p_state);
+        assert_eq!(p.managed_links().get("saved").map(String::as_str), Some("parent-cache"));
+        assert_eq!(p.managed_links().get("renamed/target").map(String::as_str), Some("parent-pkg"));
+        assert!(!p.managed_links().contains_key("out"));
+        assert!(!p.managed_links().contains_key("pkg/target"));
+
+        let c_state = dir.join("child");
+        let c = p.fork_state(c_state.clone(), "child").unwrap();
+        let check_c = |v: &LineVfs| {
+            assert!(v.managed_links().is_empty());
+            assert!(matches!(v.lookup(ROOT_INO, "saved"), Err(VfsError::NotFound)));
+            let ren = v.lookup(ROOT_INO, "renamed").unwrap();
+            assert!(matches!(v.lookup(ren.ino, "target"), Err(VfsError::NotFound)));
+        };
+        check_c(&c);
+        c.unmount();
+        drop(c);
+        let cr = open("child", c_state);
+        check_c(&cr);
+        cr.unmount();
+        p.unmount();
+
+        // Also check legacy journal where a moved managed link was rolled back before a regular file reused the name.
+        let h_state = dir.join("hist-parent");
+        std::fs::create_dir_all(&h_state).unwrap();
+        let (mut j, _) = MetadataJournal::open_and_replay(h_state.join("journal.bin")).unwrap();
+        j.append(&JournalOp::ManagedLink { path: "out".into(), target: "cache".into(), mtime_ns: 1_700_000_001_000_000_000 }).unwrap();
+        j.append(&JournalOp::EpochPush { epoch_id: 0, label: "orig".into(), timestamp: 1_700_000_002 }).unwrap();
+        j.append(&JournalOp::Rename { from: "out".into(), to: "saved".into(), mtime_ns: 1_700_000_003_000_000_000 }).unwrap();
+        j.append(&JournalOp::EpochRollback { target_epoch: 0, new_active_epoch: 2 }).unwrap();
+        drop(j);
+        let hp = open("hist", h_state.clone());
+        assert_eq!(hp.managed_links().get("out").map(String::as_str), Some("cache"));
+        assert!(!hp.managed_links().contains_key("saved"));
+        let f = hp.create(ROOT_INO, "saved", 0o644).unwrap().ino;
+        hp.write(f, 0, b"app").unwrap();
+        let cp = hp.checkpoint("keep").unwrap();
+        hp.rollback(cp).unwrap();
+        let check_hp = |v: &LineVfs| {
+            assert_eq!(v.managed_links().get("out").map(String::as_str), Some("cache"));
+            assert!(!v.managed_links().contains_key("saved"));
+            let s = v.lookup(ROOT_INO, "saved").unwrap();
+            assert_eq!((s.kind, v.read(s.ino, 0, 8).unwrap()), (FileType::Regular, b"app".to_vec()));
+        };
+        check_hp(&hp);
+        hp.unmount();
+        drop(hp);
+        let hpr = open("hist", h_state);
+        check_hp(&hpr);
+        hpr.unmount();
+    }
+
+    /// Only `(0, 0)` is a missing time: a lower file and directory at 1970 + 5 ns keep it, as pool
+    /// checkout does (`rev5af1/lower.rs`), instead of taking the layer default.
+    #[test]
+    fn lower_entries_at_epoch_plus_nanoseconds_keep_their_time() {
+        let dir = tmp_dir("epoch-ns");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let src = dir.join("src");
+        std::fs::create_dir_all(src.join("d")).unwrap();
+        std::fs::write(src.join("f"), b"aaaa").unwrap();
+        let epoch_ns = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(5);
+        for p in ["f", "d"] { std::fs::File::open(src.join(p)).unwrap().set_modified(epoch_ns).unwrap(); }
+        let (tree, _) = pool.ingest_dir_as_cache_tree(&src).unwrap();
+        let vfs = open_vfs("x", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::layr("main", tree)], 1_800_000_000);
+        for name in ["f", "d"] {
+            let a = vfs.lookup(ROOT_INO, name).unwrap();
+            assert_eq!((a.mtime, a.mtime_nsec), (0, 5), "{name}");
+        }
+        vfs.unmount();
+    }
+
+    /// R5: every change advances a wall-clock `ctime` that a supplied `mtime` never sets, so an
+    /// unchanged `(ino, size, mtime, ctime)` stands for unchanged bytes on LayrFS.
+    #[test]
+    fn real_ctime_advances_on_every_change_and_never_follows_a_supplied_mtime() {
+        let dir = tmp_dir("real-ctime");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let base = 1_700_000_000;
+        let main_of = |readme: &[u8]| {
+            let readme = gblob(&pool, readme);
+            let tree = encode_git_tree(&[
+                GitTreeEntry { mode: 0o100644, name: "README.md".into(), oid: readme },
+                GitTreeEntry { mode: 0o040000, name: "src".into(), oid: pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[])).unwrap() },
+            ]);
+            vec![LayerSpec::git("main", pool.put_git_object(GitObjKind::Tree, &tree).unwrap(), base)]
+        };
+        let (layers_a, layers_b) = (main_of(b"AAAAAA"), main_of(b"BBBBBB"));
+        let vfs = open_vfs("line", dir.join("state"), pool.clone(), tc.clone(), layers_a.clone(), base);
+        let key = |a: &FileAttr| (a.ino, a.size, a.mtime, a.mtime_nsec, a.ctime, a.ctime_nsec);
+        let ct = |vfs: &LineVfs, ino: u64| { let a = vfs.getattr(ino).unwrap(); (a.ctime, a.ctime_nsec) };
+        let mt = |vfs: &LineVfs, ino: u64| { let a = vfs.getattr(ino).unwrap(); (a.mtime, a.mtime_nsec) };
+        // Runs `op` and checks that it moved the `ctime` of every inode in `inos` forward, and the
+        // `mtime` of every directory in `dirs`, whose entries it changed.
+        let advances = |vfs: &LineVfs, inos: &[u64], dirs: &[u64], what: &str, op: &dyn Fn()| {
+            let before: Vec<_> = inos.iter().map(|&i| ct(vfs, i)).collect();
+            let dirs_before: Vec<_> = dirs.iter().map(|&i| mt(vfs, i)).collect();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            op();
+            for (&i, b) in inos.iter().zip(before) { assert!(ct(vfs, i) > b, "{what} must advance ctime of inode {i}"); }
+            for (&i, b) in dirs.iter().zip(dirs_before) { assert!(mt(vfs, i) > b, "{what} must advance mtime of directory {i}"); }
+        };
+
+        let readme = vfs.lookup(ROOT_INO, "README.md").unwrap().ino;
+        let src = vfs.lookup(ROOT_INO, "src").unwrap().ino;
+        advances(&vfs, &[readme], &[], "write", &|| { vfs.write(readme, 0, b"CCCCCC").unwrap(); });
+        advances(&vfs, &[readme], &[], "truncate", &|| { vfs.setattr(readme, SetAttr { size: Some(3), ..Default::default() }).unwrap(); });
+        advances(&vfs, &[readme], &[], "chmod", &|| { vfs.setattr(readme, SetAttr { mode: Some(0o600), ..Default::default() }).unwrap(); });
+        let old = vfs.getattr(readme).unwrap();
+        advances(&vfs, &[readme], &[], "a backdated mtime", &|| { vfs.setattr(readme, SetAttr { mtime: Some(base - 50), mtime_nsec: Some(7), ..Default::default() }).unwrap(); });
+        let set = vfs.getattr(readme).unwrap();
+        assert_eq!((set.mtime, set.mtime_nsec), (base - 50, 7));
+        assert!((set.ctime, set.ctime_nsec) > (old.ctime, old.ctime_nsec) && set.ctime > base, "ctime follows the clock, not the mtime");
+
+        let made = std::cell::Cell::new(0);
+        advances(&vfs, &[src], &[src], "create", &|| made.set(vfs.create(src, "f", 0o644).unwrap().ino));
+        let f = made.get();
+        advances(&vfs, &[src], &[src], "mkdir", &|| made.set(vfs.mkdir(src, "d", 0o755).unwrap().ino));
+        let d = made.get();
+        advances(&vfs, &[src], &[src], "symlink", &|| { vfs.symlink(src, "l", "f").unwrap(); });
+        advances(&vfs, &[f, src, ROOT_INO], &[src, ROOT_INO], "rename", &|| vfs.rename(src, "f", ROOT_INO, "g").unwrap());
+        let (victim, mover) = (vfs.create(src, "victim", 0o644).unwrap().ino, vfs.create(src, "mover", 0o644).unwrap().ino);
+        advances(&vfs, &[victim, mover, src], &[src], "rename over a victim", &|| vfs.rename(src, "mover", src, "victim").unwrap());
+        advances(&vfs, &[d, src], &[src], "rmdir", &|| vfs.rmdir(src, "d").unwrap());
+        advances(&vfs, &[f, ROOT_INO], &[ROOT_INO], "unlink of an open file", &|| vfs.unlink(ROOT_INO, "g").unwrap());
+
+        // A rollback and a base switch to same-size bytes under the same mtime change the key.
+        let readme_key = key(&vfs.getattr(readme).unwrap());
+        let epoch = vfs.checkpoint("cp").unwrap();
+        vfs.write(readme, 0, b"DDDDDD").unwrap();
+        vfs.rollback(epoch).unwrap();
+        let rolled = key(&vfs.lookup(ROOT_INO, "README.md").unwrap());
+        assert_eq!((rolled.1, rolled.2, rolled.3), (readme_key.1, readme_key.2, readme_key.3));
+        assert!((rolled.4, rolled.5) > (readme_key.4, readme_key.5), "rollback must give a newer ctime");
+        vfs.switch_base(layers_a.clone(), Some(base), true).unwrap();
+        let at_a = key(&vfs.lookup(ROOT_INO, "README.md").unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        for reset_upper in [true, false] {
+            let next = if reset_upper { &layers_b } else { &layers_a };
+            vfs.switch_base(next.clone(), Some(base), reset_upper).unwrap();
+            let after = key(&vfs.lookup(ROOT_INO, "README.md").unwrap());
+            assert_eq!((after.1, after.2, after.3), (at_a.1, at_a.2, at_a.3), "same size and mtime");
+            assert!((after.4, after.5) > (at_a.4, at_a.5), "switch_base (reset_upper={reset_upper}) must give a newer ctime");
+        }
+
+        // Replay keeps exact mtime nanoseconds, of files and of directories whose entries changed,
+        // and stamps ctime at replay time.
+        let readme = vfs.lookup(ROOT_INO, "README.md").unwrap().ino;
+        vfs.write(readme, 0, b"EE").unwrap();
+        let written = vfs.getattr(readme).unwrap();
+        let src = vfs.lookup(ROOT_INO, "src").unwrap().ino;
+        vfs.create(src, "late", 0o644).unwrap();
+        vfs.unlink(src, "late").unwrap();
+        vfs.create(ROOT_INO, "top", 0o644).unwrap();
+        let dir_times = (mt(&vfs, src), mt(&vfs, ROOT_INO));
+        vfs.unmount();
+        drop(vfs);
+        let reopened_at = wall_clock_now();
+        let vfs = open_vfs("line", dir.join("state"), pool.clone(), tc.clone(), layers_a.clone(), base);
+        let replayed = vfs.lookup(ROOT_INO, "README.md").unwrap();
+        assert_eq!((replayed.mtime, replayed.mtime_nsec, replayed.size), (written.mtime, written.mtime_nsec, written.size));
+        assert!((replayed.ctime, replayed.ctime_nsec) >= reopened_at, "replay stamps ctime at replay time");
+        let src = vfs.lookup(ROOT_INO, "src").unwrap().ino;
+        assert_eq!((mt(&vfs, src), mt(&vfs, ROOT_INO)), dir_times, "replay keeps directory times");
+        vfs.unmount();
+
+        // A path first looked up after an in-place base switch never shows a ctime from before it.
+        let vfs = open_vfs("fresh", dir.join("state-fresh"), pool.clone(), tc.clone(), layers_a, base);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let marker = wall_clock_now();
+        vfs.switch_base(layers_b, Some(base), false).unwrap();
+        let switched = vfs.lookup(ROOT_INO, "README.md").unwrap();
+        assert_eq!(vfs.read(switched.ino, 0, 16).unwrap(), b"BBBBBB");
+        assert!((switched.ctime, switched.ctime_nsec) > marker, "an unlooked-up path gets a ctime after the switch");
+        assert!(ct(&vfs, ROOT_INO) > marker, "the root's bindings changed");
+        vfs.unmount();
+    }
+
+    #[test]
+    fn managed_link_retry_after_journal_error_and_shadowed_unlink_survive_reopen() {
+        let dir = tmp_dir("managed-retry-shadow");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let base = 1_700_000_000i64;
+        let src = dir.join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("out"), "lower").unwrap();
+        let (tree_id, _) = pool.ingest_dir_as_cache_tree(&src).unwrap();
+        let layers = vec![LayerSpec::layr("main", tree_id)];
+
+        // 1. Unlinking a managed link that shadowed a lower entry must persist the whiteout across reopen.
+        let vfs = open_vfs("shadow", dir.join("state-shadow"), pool.clone(), tc.clone(), layers.clone(), base);
+        assert_eq!(vfs.lookup(ROOT_INO, "out").unwrap().kind, FileType::Regular);
+        vfs.set_managed_link("out", "cache").unwrap();
+        assert_eq!(vfs.lookup(ROOT_INO, "out").unwrap().kind, FileType::Symlink);
+        vfs.unlink(ROOT_INO, "out").unwrap();
+        assert!(matches!(vfs.lookup(ROOT_INO, "out"), Err(VfsError::NotFound)));
+        vfs.unmount();
+        drop(vfs);
+        let vfs = open_vfs("shadow", dir.join("state-shadow"), pool.clone(), tc.clone(), layers, base);
+        assert!(matches!(vfs.lookup(ROOT_INO, "out"), Err(VfsError::NotFound)),
+            "whiteout after unlinking a managed link shadowing lower must survive reopen");
+        vfs.unmount();
+
+        // 2. Retrying set_managed_link after a transient journal EFBIG must persist across reopen.
+        #[cfg(unix)]
+        {
+            let vfs = open_vfs("retry", dir.join("state-retry"), pool.clone(), tc.clone(), vec![], base);
+            let jpath = dir.join("state-retry/journal.bin");
+            let jlen = jpath.metadata().unwrap().len();
+            unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN); }
+            let mut old_lim: libc::rlimit = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut old_lim) }, 0);
+            let tight = libc::rlimit { rlim_cur: jlen + 3, ..old_lim };
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &tight) }, 0);
+            let first = vfs.set_managed_link("build/out", "link");
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &old_lim) }, 0);
+            assert!(first.is_err(), "expected journal EFBIG on first attempt");
+            vfs.set_managed_link("build/out", "link").unwrap();
+            vfs.unmount();
+            drop(vfs);
+            let vfs = open_vfs("retry", dir.join("state-retry"), pool, tc, vec![], base);
+            assert_eq!(vfs.managed_links().get("build/out").map(String::as_str), Some("link"),
+                "retried set_managed_link must be journaled and survive reopen");
+            let b = vfs.lookup(ROOT_INO, "build").unwrap();
+            assert_eq!(vfs.lookup(b.ino, "out").unwrap().kind, FileType::Symlink);
+            vfs.unmount();
+        }
+    }
+
+    #[test]
+    fn failed_setattr_and_checkpoint_and_retargeted_managed_link_stay_consistent() {
+        let dir = tmp_dir("consistency-fixes");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let base = 1_700_000_000i64;
+        let state = dir.join("state");
+
+        // 1. OverlapRegistry matches descendants of a renamed/dirty directory prefix.
+        let reg = Arc::new(OverlapRegistry::new());
+        reg.mark_dirty("other", "src");
+        assert_eq!(reg.lines_for_path("src/sub/main.rs", None), vec!["other".to_string()]);
+
+        // 2. Retargeting a managed link `a -> Y` and adding an unrelated alias `b -> X` must
+        //    keep both links across rollback (never conflate `b` with a legacy rename of `a`).
+        let vfs = open_vfs("retarget", state.clone(), pool.clone(), tc.clone(), vec![], base);
+        vfs.set_managed_link("a", "/tmp/X").unwrap();
+        let cp = vfs.checkpoint("cp1").unwrap();
+        vfs.set_managed_link("a", "/tmp/Y").unwrap();
+        vfs.set_managed_link("b", "/tmp/X").unwrap();
+        vfs.rollback(cp).unwrap();
+        let links = vfs.managed_links();
+        assert_eq!(links.get("a").map(String::as_str), Some("/tmp/Y"));
+        assert_eq!(links.get("b").map(String::as_str), Some("/tmp/X"));
+
+        // 3. Failed setattr and failed checkpoint journal append must leave live state unchanged
+        //    and keep subsequent rollback + reopen clean.
+        #[cfg(unix)]
+        {
+            let f = vfs.create(ROOT_INO, "f.txt", 0o644).unwrap();
+            vfs.write(f.ino, 0, b"hello").unwrap();
+            let before = vfs.getattr(f.ino).unwrap();
+            let epochs_before = vfs.epochs().len();
+            let jlen = state.join("journal.bin").metadata().unwrap().len();
+            unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN); }
+            let mut old_lim: libc::rlimit = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut old_lim) }, 0);
+            let tight = libc::rlimit { rlim_cur: jlen + 3, ..old_lim };
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &tight) }, 0);
+            let bad_attr = vfs.setattr(f.ino, SetAttr { mode: Some(0o755), mtime: Some(1_700_000_999), ..Default::default() });
+            let bad_cp = vfs.checkpoint("should-fail");
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &old_lim) }, 0);
+            assert!(bad_attr.is_err());
+            assert!(bad_cp.is_err());
+            let after = vfs.getattr(f.ino).unwrap();
+            assert_eq!(after.mode, before.mode);
+            assert_eq!(after.mtime, before.mtime);
+            assert_eq!(vfs.epochs().len(), epochs_before, "failed checkpoint must not register an unlogged epoch");
+        }
+        vfs.unmount();
+        drop(vfs);
+        let reopened = open_vfs("retarget", state, pool, tc, vec![], base);
+        assert_eq!(reopened.managed_links().get("a").map(String::as_str), Some("/tmp/Y"));
+        assert_eq!(reopened.managed_links().get("b").map(String::as_str), Some("/tmp/X"));
+        reopened.unmount();
+
+        // 4. Replacing a lower regular file `d` with a directory + nested managed link `d/cache`,
+        //    then compacting via `switch_base`, must reopen cleanly without NotDir.
+        let src = dir.join("lower-src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("d"), "lower-file").unwrap();
+        let (tid, _) = ObjectPool::open(dir.join("objects")).unwrap().ingest_dir_as_cache_tree(&src).unwrap();
+        let layers = vec![LayerSpec::layr("main", tid)];
+        let st2 = dir.join("state-compact-managed");
+        let pool2 = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc2 = Arc::new(TreeCache::new());
+        let vfs2 = open_vfs("compact-ml", st2.clone(), pool2.clone(), tc2.clone(), layers.clone(), base);
+        vfs2.unlink(ROOT_INO, "d").unwrap();
+        vfs2.mkdir(ROOT_INO, "d", 0o755).unwrap();
+        vfs2.set_managed_link("d/cache", "/tmp/cache").unwrap();
+        vfs2.switch_base(layers.clone(), Some(base), false).unwrap();
+        vfs2.unmount();
+        drop(vfs2);
+        let reopened2 = open_vfs("compact-ml", st2, pool2.clone(), tc2.clone(), layers, base);
+        let d_attr = reopened2.lookup(ROOT_INO, "d").unwrap();
+        assert_eq!(d_attr.kind, FileType::Directory);
+        assert_eq!(reopened2.lookup(d_attr.ino, "cache").unwrap().kind, FileType::Symlink);
+        reopened2.unmount();
+
+        // 5. Chained legacy renames (`b->a`, `c->b`) followed by reusing `c->Z`: rolling back
+        //    propagates `staying` backward so all three links (`a->X`, `b->Y`, `c->Z`) survive.
+        let st3 = dir.join("state-chain-ml");
+        std::fs::create_dir_all(&st3).unwrap();
+        {
+            let mut j = crate::journal::MetadataJournal::open_and_replay(&st3.join("journal.bin")).unwrap().0;
+            for op in [
+                crate::journal::JournalOp::ManagedLink { path: "b".into(), target: "/tmp/X".into(), mtime_ns: 0 },
+                crate::journal::JournalOp::ManagedLink { path: "c".into(), target: "/tmp/Y".into(), mtime_ns: 0 },
+                crate::journal::JournalOp::EpochPush { epoch_id: 0, label: "cp0".into(), timestamp: base },
+                crate::journal::JournalOp::Rename { from: "b".into(), to: "a".into(), mtime_ns: 0 },
+                crate::journal::JournalOp::Rename { from: "c".into(), to: "b".into(), mtime_ns: 0 },
+                crate::journal::JournalOp::ManagedLink { path: "c".into(), target: "/tmp/Z".into(), mtime_ns: 0 },
+            ] { j.append(&op).unwrap(); }
+            j.sync().unwrap();
+        }
+        let vfs3 = open_vfs("chain-ml", st3.clone(), pool2.clone(), tc2.clone(), vec![], base);
+        vfs3.rollback(0).unwrap();
+        let ml = vfs3.managed_links();
+        assert_eq!(ml.get("a").map(String::as_str), Some("/tmp/X"));
+        assert_eq!(ml.get("b").map(String::as_str), Some("/tmp/Y"));
+        assert_eq!(ml.get("c").map(String::as_str), Some("/tmp/Z"));
+        vfs3.unmount();
+        drop(vfs3);
+        let reopened3 = open_vfs("chain-ml", st3, pool2.clone(), tc2.clone(), vec![], base);
+        let ml2 = reopened3.managed_links();
+        assert_eq!(ml2.get("a").map(String::as_str), Some("/tmp/X"));
+        assert_eq!(ml2.get("b").map(String::as_str), Some("/tmp/Y"));
+        assert_eq!(ml2.get("c").map(String::as_str), Some("/tmp/Z"));
+        reopened3.unmount();
+
+        // 6. All four per-install identity rollback cases (live + reopened):
+        //    (a) cp(z->X), rename z->m, set a->X -> a->X, z->X
+        //    (b) cp(z->X), remove z, set a->X -> a->X
+        //    (c) cp(a->X, b->Y), set a->Y, set b->X -> a->Y, b->X
+        //    (d) cp(z->X), rename z->m, fork, set a->X in child, rollback child -> a->X
+        let check_ml = |name: &str, setup: &dyn Fn(&LineVfs), want: &[(&str, &str)]| {
+            let st = dir.join(format!("state-id-{name}"));
+            let vfs = open_vfs(name, st.clone(), pool2.clone(), tc2.clone(), vec![], base);
+            setup(&vfs);
+            vfs.rollback(0).unwrap();
+            let expected: BTreeMap<String, String> = want.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
+            assert_eq!(vfs.managed_links(), expected, "{name} live");
+            vfs.unmount();
+            drop(vfs);
+            let re = open_vfs(name, st, pool2.clone(), tc2.clone(), vec![], base);
+            assert_eq!(re.managed_links(), expected, "{name} reopened");
+            re.unmount();
+        };
+        check_ml("row1", &|v| {
+            v.set_managed_link("z", "/tmp/X").unwrap();
+            v.checkpoint("cp").unwrap();
+            v.rename(ROOT_INO, "z", ROOT_INO, "m").unwrap();
+            v.set_managed_link("a", "/tmp/X").unwrap();
+        }, &[("a", "/tmp/X"), ("z", "/tmp/X")]);
+        check_ml("row2", &|v| {
+            v.set_managed_link("z", "/tmp/X").unwrap();
+            v.checkpoint("cp").unwrap();
+            v.remove_managed_link("z").unwrap();
+            v.set_managed_link("a", "/tmp/X").unwrap();
+        }, &[("a", "/tmp/X")]);
+        check_ml("row3", &|v| {
+            v.set_managed_link("a", "/tmp/X").unwrap();
+            v.set_managed_link("b", "/tmp/Y").unwrap();
+            v.checkpoint("cp").unwrap();
+            v.set_managed_link("a", "/tmp/Y").unwrap();
+            v.set_managed_link("b", "/tmp/X").unwrap();
+        }, &[("a", "/tmp/Y"), ("b", "/tmp/X")]);
+        {
+            let st_p = dir.join("state-id-row4-p");
+            let st_c = dir.join("state-id-row4-c");
+            let vp = open_vfs("row4-p", st_p, pool2.clone(), tc2.clone(), vec![], base);
+            vp.set_managed_link("z", "/tmp/X").unwrap();
+            vp.checkpoint("cp").unwrap();
+            vp.rename(ROOT_INO, "z", ROOT_INO, "m").unwrap();
+            let vc = vp.fork_state(&st_c, "row4-c").unwrap();
+            vc.set_managed_link("a", "/tmp/X").unwrap();
+            vc.rollback(0).unwrap();
+            let expected: BTreeMap<String, String> = [("a".into(), "/tmp/X".into())].into();
+            assert_eq!(vc.managed_links(), expected, "row4 live");
+            vc.unmount();
+            vp.unmount();
+            drop((vc, vp));
+            let re = open_vfs("row4-c", st_c, pool2.clone(), tc2.clone(), vec![], base);
+            assert_eq!(re.managed_links(), expected, "row4 reopened");
+            re.unmount();
+        }
+
+        // 7. Replacing a moved managed-link directory (`a/x -> X`, rename a->b, set b -> Y)
+        //    retires `b/x` so compaction + reopen succeeds cleanly; sibling `b2/x` survives.
+        let st_rep = dir.join("state-replace-moved-dir");
+        let v_rep = open_vfs("rep-dir", st_rep.clone(), pool2.clone(), tc2.clone(), vec![], base);
+        v_rep.set_managed_link("a/x", "/tmp/X").unwrap();
+        v_rep.set_managed_link("b2/x", "/tmp/S").unwrap();
+        v_rep.rename(ROOT_INO, "a", ROOT_INO, "b").unwrap();
+        v_rep.set_managed_link("b", "/tmp/Y").unwrap();
+        v_rep.switch_base(vec![], Some(base), false).unwrap();
+        v_rep.unmount();
+        drop(v_rep);
+        let re_rep = open_vfs("rep-dir", st_rep, pool2.clone(), tc2.clone(), vec![], base);
+        assert_eq!(re_rep.managed_links(), BTreeMap::from([("b".into(), "/tmp/Y".into()), ("b2/x".into(), "/tmp/S".into())]));
+        re_rep.unmount();
+
+        // 8. Synthetic managed-link parent (`pkg/out -> X`) stays clean across compaction,
+        //    switch_base with lower file/symlink at `pkg`, removal, and fork; `open_dirty_paths`
+        //    returns None while freezing.
+        let st_syn = dir.join("state-syn-parent");
+        let v_syn = open_vfs("syn-parent", st_syn.clone(), pool2.clone(), tc2.clone(), vec![], base);
+        v_syn.set_managed_link("pkg/out", "/tmp/X").unwrap();
+        assert!(v_syn.dirty_paths().is_empty());
+        // New base has a regular file at `pkg`: upper clean dir shadows it and survives reopen.
+        let file_tree = {
+            let b = gblob(&pool2, b"lower-file");
+            pool2.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "pkg".into(), oid: b }])).unwrap()
+        };
+        let file_layers = vec![LayerSpec { name: "main".into(), source: LayerSource::GitTree { root_tree: file_tree, default_mtime: base } }];
+        v_syn.switch_base(file_layers.clone(), Some(base), false).unwrap();
+        v_syn.unmount();
+        drop(v_syn);
+        let re_syn = open_vfs("syn-parent", st_syn.clone(), pool2.clone(), tc2.clone(), file_layers, base);
+        assert!(re_syn.lookup(ROOT_INO, "pkg").is_ok());
+        assert!(re_syn.dirty_paths().is_empty(), "synthetic parent shadowing lower file must stay clean: {:?}", re_syn.dirty_paths());
+        assert_eq!(re_syn.open_dirty_paths(), Some(vec![]));
+        re_syn.freeze_for_detach(None).unwrap();
+        assert_eq!(re_syn.open_dirty_paths(), None, "freezing line must not report overlaps");
+        re_syn.unfreeze_detach();
+        // Also verify shadowing a lower symlink at `pkg` survives switch_base + reopen cleanly.
+        let sym_tree = {
+            let b = gblob(&pool2, b"/elsewhere");
+            pool2.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o120000, name: "pkg".into(), oid: b }])).unwrap()
+        };
+        let sym_layers = vec![LayerSpec { name: "main".into(), source: LayerSource::GitTree { root_tree: sym_tree, default_mtime: base } }];
+        re_syn.switch_base(sym_layers.clone(), Some(base), false).unwrap();
+        re_syn.unmount();
+        drop(re_syn);
+        let re_sym = open_vfs("syn-parent", st_syn.clone(), pool2.clone(), tc2.clone(), sym_layers, base);
+        assert!(re_sym.dirty_paths().is_empty(), "synthetic parent shadowing lower symlink must stay clean: {:?}", re_sym.dirty_paths());
+        // Removing managed link + in-place compaction + reopen keeps `pkg` clean (and with user edit, only `pkg/user` dirty).
+        let pkg_ino = re_sym.lookup(ROOT_INO, "pkg").unwrap().ino;
+        let u = re_sym.create(pkg_ino, "user", 0o644).unwrap();
+        re_sym.write(u.ino, 0, b"hi").unwrap();
+        re_sym.remove_managed_link("pkg/out").unwrap();
+        re_sym.switch_base(vec![], Some(base), false).unwrap();
+        re_sym.unmount();
+        drop(re_sym);
+        let re_after_rm = open_vfs("syn-parent", st_syn, pool2.clone(), tc2.clone(), vec![], base);
+        assert_eq!(re_after_rm.dirty_paths(), vec!["pkg/user".to_string()]);
+        re_after_rm.unmount();
+
+        // 8b. Child whiteout under a clean synthetic parent keeps parent clean across remove/fork + reopen.
+        let lower_pkg_tree = {
+            let b = gblob(&pool2, b"x");
+            let sub = pool2.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "x".into(), oid: b }])).unwrap();
+            pool2.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o040000, name: "pkg".into(), oid: sub }])).unwrap()
+        };
+        let lower_pkg = vec![LayerSpec { name: "main".into(), source: LayerSource::GitTree { root_tree: lower_pkg_tree, default_mtime: base } }];
+        let st_wo = dir.join("state-syn-whiteout");
+        let st_wo_fork = dir.join("state-syn-whiteout-fork");
+        let v_wo = open_vfs("syn-wo", st_wo.clone(), pool2.clone(), tc2.clone(), vec![], base);
+        v_wo.set_managed_link("pkg/out", "/tmp/X").unwrap();
+        v_wo.switch_base(lower_pkg.clone(), Some(base), false).unwrap();
+        let pkg_i = v_wo.lookup(ROOT_INO, "pkg").unwrap().ino;
+        v_wo.unlink(pkg_i, "x").unwrap();
+        let v_wo_fork = v_wo.fork_state(&st_wo_fork, "syn-wo-fork").unwrap();
+        v_wo_fork.switch_base(lower_pkg.clone(), Some(base), false).unwrap();
+        v_wo_fork.unmount();
+        drop(v_wo_fork);
+        v_wo.remove_managed_link("pkg/out").unwrap();
+        v_wo.switch_base(lower_pkg.clone(), Some(base), false).unwrap();
+        v_wo.unmount();
+        drop(v_wo);
+        for (lbl, st_dir) in [("remove", st_wo), ("fork", st_wo_fork)] {
+            let re = open_vfs(lbl, st_dir, pool2.clone(), tc2.clone(), lower_pkg.clone(), base);
+            assert_eq!(re.dirty_paths(), vec!["pkg/x".to_string()], "whiteout parent must stay clean ({lbl})");
+            assert_eq!(re.who_else_snapshot("pkg/other").map(|(_, d)| d), Some(false), "no false sibling overlap ({lbl})");
+            re.unmount();
+        }
+
+        // 9. Bounded inode slab capacity across repeated switch_base(reset) and copy-up + rollback.
+        let lower_tree = {
+            let b = gblob(&pool2, b"seed");
+            pool2.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "f".into(), oid: b }])).unwrap()
+        };
+        let lower_layers = vec![LayerSpec { name: "main".into(), source: LayerSource::GitTree { root_tree: lower_tree, default_mtime: base } }];
+        let st_cap = dir.join("state-cap");
+        let v_cap = open_vfs("cap", st_cap, pool2, tc2, lower_layers.clone(), base);
+        v_cap.set_managed_link("out", "/tmp/X").unwrap();
+        let mut max_ino = 0u64;
+        for _ in 0..32 {
+            let a = v_cap.lookup(ROOT_INO, "out").unwrap();
+            max_ino = max_ino.max(a.ino);
+            v_cap.forget(a.ino, 1);
+            v_cap.switch_base(lower_layers.clone(), Some(base), true).unwrap();
+        }
+        assert!(max_ino <= 4, "reset+reinstall cycle must reuse inode slots (max_ino={max_ino})");
+        v_cap.remove_managed_link("out").unwrap();
+        let cp_id = v_cap.checkpoint("cp0").unwrap();
+        let mut max_rb_ino = 0u64;
+        for _ in 0..32 {
+            let a = v_cap.lookup(ROOT_INO, "f").unwrap();
+            max_rb_ino = max_rb_ino.max(a.ino);
+            v_cap.write(a.ino, 0, b"X").unwrap();
+            v_cap.forget(a.ino, 1);
+            v_cap.rollback(cp_id).unwrap();
+        }
+        assert!(max_rb_ino <= 4, "copy-up+rollback cycle must reuse inode slots (max_rb_ino={max_rb_ino})");
+        v_cap.unmount();
     }
 }

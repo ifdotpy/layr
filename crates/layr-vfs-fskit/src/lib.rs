@@ -64,7 +64,7 @@ pub struct LayrVfsAttr {
     pub nlink: u32,
     pub uid: u32,
     pub gid: u32,
-    pub _pad: u32,
+    pub ctime_nsec: u32,
     pub ctime_sec: i64,
     pub atime_sec: i64,
 }
@@ -75,7 +75,7 @@ impl From<FileAttr> for LayrVfsAttr {
             ino: a.ino, generation: a.generation, size: a.size, blocks: a.blocks,
             mtime_sec: a.mtime, mtime_nsec: a.mtime_nsec, file_type: file_type_to_c(a.kind),
             mode: a.mode, posix_mode: a.posix_mode(), nlink: a.nlink, uid: a.uid, gid: a.gid,
-            _pad: 0, ctime_sec: a.ctime, atime_sec: a.atime,
+            ctime_nsec: a.ctime_nsec, ctime_sec: a.ctime, atime_sec: a.atime,
         }
     }
 }
@@ -829,7 +829,7 @@ mod tests {
                 kind: EntryKind::File,
                 mode: 0o600,
                 size: secret_bytes.len() as u64,
-                mtime: 1_750_000_000,
+                mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false,
                 git_oid: None,
                 object_id: Some(secret_id),
                 symlink_target: None,
@@ -1916,7 +1916,7 @@ mod tests {
             );
             assert_eq!(&buf[..nread], b"saved-v1\n");
 
-            // 3. POST /_host/fork-line -> edit app.txt in fork -> verify GET /_host/overlaps!
+            // 3. POST /_host/fork-line -> edit app.txt in fork -> verify GET /_host/who-else.
             let (st, forked) = unix_http_request(
                 &sock_path,
                 "POST",
@@ -1956,10 +1956,15 @@ mod tests {
                 0
             );
 
-            let (st, overlaps) =
-                unix_http_request(&sock_path, "GET", "/_host/overlaps?line=main", None);
-            assert_eq!(st, 200, "overlaps failed: {overlaps}");
-            assert_eq!(overlaps["overlaps"]["app.txt"], serde_json::json!(["feat"]));
+            let (st, who) =
+                unix_http_request(&sock_path, "GET", "/_host/who-else?path=app.txt", None);
+            assert_eq!(st, 200, "who-else failed: {who}");
+            assert_eq!(who["dirty_lines"], serde_json::json!(["feat", "main"]));
+            let (st_bad, _) = unix_http_request(&sock_path, "GET", "/_host/overlaps", None);
+            assert_eq!(st_bad, 400);
+            let (st_ov, ov) = unix_http_request(&sock_path, "GET", "/_host/overlaps?line=main", None);
+            assert_eq!(st_ov, 200, "overlaps failed: {ov}");
+            assert_eq!(ov["overlaps"]["app.txt"], serde_json::json!(["feat"]));
 
             // 4. GET /_host/fsmonitor (initial + incremental after creating a new file).
             let (st, fsm1) = unix_http_request(
