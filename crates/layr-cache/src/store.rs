@@ -1083,7 +1083,7 @@ impl CacheManager {
                 let captured = capture_obligations(from, &listing, floor, meta.settled_at, None, false, MAX_OBLIGATIONS)
                     .map_err(|r| match r {
                         SkipReason::PendingInputs => anyhow!("pending_inputs: donor has too many changed inputs"),
-                        _ => anyhow!("{r}: cannot capture donor inputs"),
+                        _ => anyhow!("unknown: cannot capture donor inputs"),
                     })?;
                 meta.version = ORIGIN_VERSION;
                 meta.source_commit.get_or_insert(commit);
@@ -1610,22 +1610,25 @@ fn check_row(dir: &Path, workspace_root: &Path, history: History<'_>, commit: &s
             bail!("row_mismatch: incompatible legacy cache platform");
         }
         if evidence == Evidence::Install {
+            let saved = meta.as_ref().and_then(|m| m.lockfile_hash.as_deref())
+                .ok_or_else(|| anyhow!("row_mismatch: legacy install missing recorded lockfile hash"))?;
             let staged = installed_at(&decl.adapter.to_ascii_lowercase(), workspace_root, Path::new(&decl.path), dir)
                 .ok_or_else(|| anyhow!("row_mismatch: legacy install does not match workspace lockfile"))?;
-            if let Some(saved) = meta.as_ref().and_then(|m| m.lockfile_hash.as_deref())
-                && saved != staged.legacy_id && saved != staged.v3_id
-            {
+            if saved == "none" && (staged.has_manifests || staged.unhashed_legacy_oids.values().any(Option::is_some)) {
+                bail!("row_mismatch: legacy lockless cache cannot verify package manifests or shrinkwrap");
+            }
+            if saved != staged.legacy_id && saved != staged.v3_id {
                 bail!("row_mismatch: legacy install does not match saved lockfile hash");
             }
-            // Legacy 2.15.x digests omitted `package.json`/`pnpm-workspace.yaml`; verify every
-            // ancestor manifest blob matches the cached commit before accepting reuse, then
-            // persist the verified v3 identity into staging so later live forks catch manifest drift.
+            // Legacy 2.15.x digests omitted `package.json`, `pnpm-workspace.yaml`, and
+            // `npm-shrinkwrap.json`; verify every ancestor file matches the cached commit before
+            // persisting the upgraded v3 identity into staging.
             let listing = history.listing(commit)
                 .map_err(|_| anyhow!("row_mismatch: cannot verify legacy install manifests for commit {commit}"))?;
-            for (mpath, ws_oid) in &staged.manifest_oids {
+            for (mpath, ws_oid) in &staged.unhashed_legacy_oids {
                 let commit_oid = listing.get(mpath).filter(|(_, is_link)| !*is_link).map(|(oid, _)| *oid);
                 if commit_oid != *ws_oid {
-                    bail!("row_mismatch: legacy install manifest '{mpath}' changed since cached commit");
+                    bail!("row_mismatch: legacy install input '{mpath}' changed since cached commit");
                 }
             }
             let mut upgraded = meta.unwrap_or_else(|| CacheOriginMeta::selected(&decl.adapter, Some(platform), Path::new(&decl.path)));

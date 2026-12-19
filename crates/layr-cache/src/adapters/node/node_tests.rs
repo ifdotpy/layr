@@ -588,3 +588,107 @@ fn legacy_npm_and_pnpm_verify_staged_modules_and_interop_identities() {
     fs::write(ws5.join("packages/a/node_modules/dep/package.json"), br#"{"name":"dep","version":"1.0.0"}"#).unwrap();
     assert!(super::installed("npm", &ws5, Path::new("packages/a/node_modules"), &mut InstallChecks::default()).is_some());
 }
+
+#[test]
+fn legacy_node_restore_rejects_missing_hash_absent_sidecar_and_shrinkwrap_none() {
+    let dir = TempDirGuard::new("legacy-node-restore");
+    let repo = Repo::init(&dir.0.join("home"), "app").unwrap();
+    let ws = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+    let snap = |msg: &str| repo.commit("main", CommitOptions { message: msg.into(), ..Default::default() }).unwrap()[0].oid.clone();
+    let restore = |line: &layr_core::LineRecord, name: &str, decl: &layr_core::CacheDecl| {
+        let mut batch = crate::store::RestoreBatch::for_workspace(line);
+        CacheManager::restore_for_batch(&repo, line, name, decl, &[], &mut batch).unwrap()
+    };
+
+    // 1. Yarn Berry: unchanged package.json, yarn.lock changes dep 1.0.0 -> 1.1.0.
+    fs::write(ws.join("package.json"), br#"{"name":"app","dependencies":{"dep":"^1.0.0"}}"#).unwrap();
+    let yarn_a = b"__metadata:\n  version: 8\n\"dep@npm:^1.0.0\":\n  version: 1.0.0\n";
+    let yarn_b = b"__metadata:\n  version: 8\n\"dep@npm:^1.0.0\":\n  version: 1.1.0\n";
+    fs::write(ws.join("yarn.lock"), yarn_a).unwrap();
+    let commit_a = snap("A");
+    let decl_yarn = layr_core::CacheDecl { path: "node_modules".into(), adapter: "yarn".into(), history: None, limit_gb: None };
+    let platform = PlatformKey::for_workspace("yarn", &ws);
+    let legacy_hash_a = super::installed("yarn", &ws, Path::new("node_modules"), &mut InstallChecks::default()).unwrap().1;
+
+    let publish_legacy = |commit: &str, name: &str, src: &Path, meta: Option<&CacheOriginMeta>| {
+        let _ = fs::remove_file(src.join(crate::CACHE_META_FILE));
+        if let Some(m) = meta { m.save(src).unwrap(); }
+        let (tree_id, bytes) = repo.pool.ingest_dir_as_cache_tree(src).unwrap();
+        let rec = crate::CacheEntryRecord {
+            commit_oid: commit.to_owned(), cache_name: name.to_owned(),
+            os: platform.os.clone(), arch: platform.arch.clone(), toolchain: platform.raw().toolchain,
+            tree_id, baseline_mtime: 1_700_000_000, bytes, created_at: 1_700_000_000, last_used_at: 1_700_000_000,
+        };
+        CacheManager::record_entry(&repo, &rec).unwrap();
+    };
+    let pkg_a = dir.0.join("yarn-pkg-a");
+    fs::create_dir_all(pkg_a.join("dep")).unwrap();
+    fs::write(pkg_a.join("dep/package.json"), br#"{"name":"dep","version":"1.0.0"}"#).unwrap();
+
+    // (a) Valid legacy sidecar at A warms cleanly and upgrades sidecar to v3 install_identity.
+    let valid_meta = CacheOriginMeta {
+        adapter: "yarn".into(), version: 0, lockfile_hash: Some(legacy_hash_a),
+        baseline_mtime: 1_700_000_000, ..Default::default()
+    };
+    publish_legacy(&commit_a, "yarn_ok", &pkg_a, Some(&valid_meta));
+    let line_a = repo.get_line("main").unwrap().unwrap();
+    let rep_ok = restore(&line_a, "yarn_ok", &decl_yarn);
+    assert!(rep_ok.warm_hit && !rep_ok.cold_fallback, "valid legacy Yarn Berry must warm: {rep_ok:?}");
+    let upgraded = CacheOriginMeta::load(&rep_ok.native_dir).unwrap().unwrap();
+    assert_eq!(upgraded.version, crate::adapters::ORIGIN_VERSION);
+    assert!(upgraded.install_identity.is_some());
+
+    // Commit B updates yarn.lock only (package.json unchanged).
+    let _ = fs::remove_dir_all(ws.join("node_modules"));
+    fs::write(ws.join("yarn.lock"), yarn_b).unwrap();
+    snap("B");
+    let line_b = repo.get_line("main").unwrap().unwrap();
+
+    // (b) Missing lockfile_hash in legacy sidecar -> cold fallback at B.
+    let no_hash_meta = CacheOriginMeta { adapter: "yarn".into(), version: 0, lockfile_hash: None, baseline_mtime: 1_700_000_000, ..Default::default() };
+    publish_legacy(&commit_a, "yarn_nohash", &pkg_a, Some(&no_hash_meta));
+    let rep_nohash = restore(&line_b, "yarn_nohash", &decl_yarn);
+    assert!(rep_nohash.cold_fallback && !rep_nohash.warm_hit, "legacy row missing lockfile_hash must go cold: {rep_nohash:?}");
+
+    // (c) Absent sidecar in legacy tree -> cold fallback at B.
+    publish_legacy(&commit_a, "yarn_nosidecar", &pkg_a, None);
+    let rep_noside = restore(&line_b, "yarn_nosidecar", &decl_yarn);
+    assert!(rep_noside.cold_fallback && !rep_noside.warm_hit, "legacy row without sidecar must go cold: {rep_noside:?}");
+
+    // 2. Legacy npm-shrinkwrap.json (recorded as lockfile_hash="none" by 2.15.x): nested-to-hoisted
+    //    change between A and B must go cold and never install stale nested dep@1.0.0.
+    fs::remove_file(ws.join("yarn.lock")).unwrap();
+    fs::create_dir_all(ws.join("packages/a")).unwrap();
+    fs::write(ws.join("package.json"), br#"{"name":"root","workspaces":["packages/*"],"dependencies":{"dep":"2.0.0"}}"#).unwrap();
+    fs::write(ws.join("packages/a/package.json"), br#"{"name":"a","dependencies":{"dep":"*"}}"#).unwrap();
+    let sw_a = br#"{"lockfileVersion":3,"packages":{"":{"name":"root"},"node_modules/dep":{"version":"2.0.0"},"packages/a/node_modules/dep":{"version":"1.0.0"}}}"#;
+    let sw_b = br#"{"lockfileVersion":3,"packages":{"":{"name":"root"},"node_modules/dep":{"version":"2.0.0"}}}"#;
+    fs::write(ws.join("npm-shrinkwrap.json"), sw_a).unwrap();
+    let commit_sw_a = snap("SW-A");
+    let child_src = dir.0.join("sw-child-a");
+    fs::create_dir_all(child_src.join("dep")).unwrap();
+    fs::write(child_src.join("dep/package.json"), br#"{"name":"dep","version":"1.0.0"}"#).unwrap();
+    let sw_legacy_meta = CacheOriginMeta { adapter: "npm".into(), version: 0, lockfile_hash: Some("none".into()), baseline_mtime: 1_700_000_000, ..Default::default() };
+    let npm_platform = PlatformKey::for_workspace("npm", &ws);
+    {
+        let _ = fs::remove_file(child_src.join(crate::CACHE_META_FILE));
+        sw_legacy_meta.save(&child_src).unwrap();
+        let (tree_id, bytes) = repo.pool.ingest_dir_as_cache_tree(&child_src).unwrap();
+        let rec = crate::CacheEntryRecord {
+            commit_oid: commit_sw_a.clone(), cache_name: "sw_child".into(),
+            os: npm_platform.os.clone(), arch: npm_platform.arch.clone(), toolchain: npm_platform.raw().toolchain,
+            tree_id, baseline_mtime: 1_700_000_000, bytes, created_at: 1_700_000_000, last_used_at: 1_700_000_000,
+        };
+        CacheManager::record_entry(&repo, &rec).unwrap();
+    }
+    fs::write(ws.join("npm-shrinkwrap.json"), sw_b).unwrap();
+    fs::create_dir_all(ws.join("node_modules/dep")).unwrap();
+    fs::write(ws.join("node_modules/.package-lock.json"), sw_b).unwrap();
+    fs::write(ws.join("node_modules/dep/package.json"), br#"{"name":"dep","version":"2.0.0"}"#).unwrap();
+    snap("SW-B");
+    let line_sw_b = repo.get_line("main").unwrap().unwrap();
+    let decl_child = layr_core::CacheDecl { path: "packages/a/node_modules".into(), adapter: "npm".into(), history: None, limit_gb: None };
+    let rep_sw = restore(&line_sw_b, "sw_child", &decl_child);
+    assert!(rep_sw.cold_fallback && !rep_sw.warm_hit, "legacy shrinkwrap lockfile_hash=none must go cold: {rep_sw:?}");
+    assert!(!rep_sw.native_dir.join("dep").exists(), "stale nested dep@1.0.0 must not be installed");
+}

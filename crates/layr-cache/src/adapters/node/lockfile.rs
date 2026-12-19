@@ -47,11 +47,13 @@ struct NodeInputs {
     nearest: Option<Lock>,
 }
 
-/// Verified install identity and manifest blob OIDs for legacy compatibility checks.
+/// Verified install identity and unhashed legacy file OIDs (`package.json`, `pnpm-workspace.yaml`,
+/// `npm-shrinkwrap.json`) for legacy compatibility checks.
 pub(crate) struct StagedInstall {
     pub v3_id: String,
     pub legacy_id: String,
-    pub manifest_oids: BTreeMap<String, Option<GitOid>>,
+    pub has_manifests: bool,
+    pub unhashed_legacy_oids: BTreeMap<String, Option<GitOid>>,
 }
 
 /// Lockfiles counted by 2.15.x (`npm-shrinkwrap.json` was added in v3).
@@ -62,30 +64,31 @@ const LEGACY_LOCKFILES: &[&str] = &["pnpm-lock.yaml", "package-lock.json", "yarn
 fn inputs(alias: &str, root: &Path, rel: Option<&Path>) -> Result<NodeInputs> {
     let (mut hasher, mut legacy_hasher) = (blake3::Hasher::new(), blake3::Hasher::new());
     let (mut nearest, mut found_legacy, mut has_manifests) = (None, false, false);
-    let mut manifest_oids = BTreeMap::new();
+    let mut unhashed_legacy_oids = BTreeMap::new();
     for (prefix, dir) in cache_ancestor_dirs(root, rel)? {
         let mut level: Option<Lock> = None;
         for name in LOCKFILES.iter().map(|(name, ..)| *name).chain(MANIFESTS.iter().copied()) {
-            let is_manifest = MANIFESTS.contains(&name);
+            let unhashed_in_legacy = !LEGACY_LOCKFILES.contains(&name);
             let path = dir.join(name);
             let bytes = match fs::symlink_metadata(&path) {
                 Ok(m) if m.is_file() => fs::read(&path).with_context(|| format!("read {}", path.display()))?,
                 Ok(_) => bail!("{} is not a regular file", path.display()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if is_manifest { manifest_oids.insert(format!("{prefix}{name}"), None); }
+                    if unhashed_in_legacy { unhashed_legacy_oids.insert(format!("{prefix}{name}"), None); }
                     continue;
                 }
                 Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
             };
             let parts = [prefix.as_bytes(), name.as_bytes(), &[0], &(bytes.len() as u64).to_le_bytes(), &bytes];
             for part in parts { hasher.update(part); }
-            if LEGACY_LOCKFILES.contains(&name) {
+            if !unhashed_in_legacy {
                 found_legacy = true;
                 for part in parts { legacy_hasher.update(part); }
+            } else {
+                unhashed_legacy_oids.insert(format!("{prefix}{name}"), Some(git_hash(GitObjKind::Blob, &bytes)));
             }
             let Some(&(_, manager, record)) = LOCKFILES.iter().find(|(lock, ..)| *lock == name) else {
                 has_manifests = true;
-                manifest_oids.insert(format!("{prefix}{name}"), Some(git_hash(GitObjKind::Blob, &bytes)));
                 continue;
             };
             match &level {
@@ -99,7 +102,7 @@ fn inputs(alias: &str, root: &Path, rel: Option<&Path>) -> Result<NodeInputs> {
     let id = hex::encode(hasher.finalize().as_bytes());
     let v3_id = if nearest.is_some() { id } else { format!("{NO_LOCKFILE_SENTINEL}:{alias}:{id}") };
     let legacy_id = if found_legacy { hex::encode(legacy_hasher.finalize().as_bytes()) } else { NO_LOCKFILE_SENTINEL.to_owned() };
-    Ok(NodeInputs { v3_id, legacy_id, has_manifests, manifest_oids, nearest })
+    Ok(NodeInputs { v3_id, legacy_id, has_manifests, manifest_oids: unhashed_legacy_oids, nearest })
 }
 
 /// The manager of the lockfile nearest to the cache at `rel`, and that lockfile, as the identity
@@ -135,7 +138,8 @@ pub(crate) fn installed_at(alias: &str, root: &Path, rel: &Path, modules_dir: &P
     let parsed = inputs(alias, root, Some(rel)).ok()?;
     let Some(lock) = parsed.nearest else {
         return (!parsed.has_manifests).then_some(StagedInstall {
-            v3_id: parsed.v3_id, legacy_id: parsed.legacy_id, manifest_oids: parsed.manifest_oids,
+            v3_id: parsed.v3_id, legacy_id: parsed.legacy_id,
+            has_manifests: parsed.has_manifests, unhashed_legacy_oids: parsed.manifest_oids,
         });
     };
     let lock_dir = lock.path.parent().unwrap_or(Path::new(""));
@@ -143,7 +147,8 @@ pub(crate) fn installed_at(alias: &str, root: &Path, rel: &Path, modules_dir: &P
     let under_lock = cache_abs.strip_prefix(lock_dir).ok()?;
     let cache_prefix = layr_objects::fsutil::normalize_rel_path(under_lock, false)?;
     lock.recorded_in(Some((&cache_prefix, modules_dir))).then_some(StagedInstall {
-        v3_id: parsed.v3_id, legacy_id: parsed.legacy_id, manifest_oids: parsed.manifest_oids,
+        v3_id: parsed.v3_id, legacy_id: parsed.legacy_id,
+        has_manifests: parsed.has_manifests, unhashed_legacy_oids: parsed.manifest_oids,
     })
 }
 
