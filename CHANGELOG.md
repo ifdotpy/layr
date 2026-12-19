@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.16.2](https://github.com/ifdotpy/layr/compare/v2.16.1...v2.16.2) (2026-12-19)
+
+
+### Bug Fixes
+
+* **cache:** accept layr-node mounts/pods/&lt;id&gt; overlay path and raise NBD timeout to 120s ([#524](https://github.com/ifdotpy/layr/issues/524)) ([bebf9c1](https://github.com/ifdotpy/layr/commit/bebf9c131cfdf3070bbdee93c9e7f0597e725328))
+
 ## [2.16.1](https://github.com/ifdotpy/layr/compare/v2.16.0...v2.16.1) (2026-12-19)
 
 
