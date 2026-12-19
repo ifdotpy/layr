@@ -645,13 +645,18 @@ impl CacheManager {
         Ok(out)
     }
 
-    /// True when `target` is a real `<pod_dir>/merged` overlayfs directory created by
-    /// `layr-node-daemon` (with sibling `upper/` and `work/` directories).
+    /// True when `target` is a real `layr-node-daemon` overlay mount directory — either
+    /// `<mount_root>/pods/<pod_id>` (the daemon's runtime layout, e.g. `/mnt/layr-run/mounts/pods/<id>`)
+    /// or `<pod_dir>/merged` with sibling `upper/` and `work/` directories.
     pub fn is_node_overlay_mount(target: &Path) -> bool {
-        target.is_absolute()
-            && target.file_name().is_some_and(|n| n == "merged")
-            && target.symlink_metadata().is_ok_and(|m| m.is_dir())
-            && target.parent().is_some_and(|p| p.join("upper").is_dir() && p.join("work").is_dir())
+        if !target.is_absolute() || !target.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
+        let is_pods_mount = target.parent().is_some_and(|p| p.file_name().is_some_and(|n| n == "pods"))
+            && target.parent().and_then(Path::parent).is_some_and(|gp| gp.file_name().is_some_and(|n| n == "mounts"));
+        let is_merged_dir = target.file_name().is_some_and(|n| n == "merged")
+            && target.parent().is_some_and(|p| p.join("upper").is_dir() && p.join("work").is_dir());
+        is_pods_mount || is_merged_dir
     }
 
     /// Resolve a declared cache dir safely, permitting only the managed symlink to `caches/<scope>/...`

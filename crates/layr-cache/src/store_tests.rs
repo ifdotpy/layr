@@ -448,3 +448,21 @@ fn restore_finish_verifies_regular_file_type_and_mixed_bump_replay_readback() {
         }
     }
 }
+
+#[test]
+fn is_node_overlay_mount_accepts_daemon_pods_layout_and_rejects_arbitrary_dirs() {
+    let base = tmp_ws("node-overlay-layout");
+    let pods_dir = base.join("mounts/pods/run-123-warm-backend");
+    let merged_dir = base.join("pod-legacy/merged");
+    let evil_dir = base.join("outside/target");
+    fs::create_dir_all(&pods_dir).unwrap();
+    fs::create_dir_all(&merged_dir).unwrap();
+    fs::create_dir_all(base.join("pod-legacy/upper")).unwrap();
+    fs::create_dir_all(base.join("pod-legacy/work")).unwrap();
+    fs::create_dir_all(&evil_dir).unwrap();
+
+    assert!(CacheManager::is_node_overlay_mount(&pods_dir));
+    assert!(CacheManager::is_node_overlay_mount(&merged_dir));
+    assert!(!CacheManager::is_node_overlay_mount(&evil_dir));
+    let _ = fs::remove_dir_all(&base);
+}
