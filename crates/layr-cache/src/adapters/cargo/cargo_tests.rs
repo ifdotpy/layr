@@ -1074,9 +1074,50 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
     let w_chain_alias = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
     assert!(!w_chain_alias.is_empty() && !u_run.exists(), "chained in-repo directory aliases must fail closed: {w_chain_alias:?}");
+    // Diamond aliases (`hop/inner/l1 -> ../../deep/dir/real`, `hop/inner/l2 -> ../../deep/dir/real/tools`,
+    // `a -> hop/inner`): only `a/l2` resolves `../../../ext-sibling-ws/app`.
+    std::os::unix::fs::symlink("../../deep/dir/real/tools", sw_ws.join("hop/inner/l2")).unwrap();
+    fs::write(
+        sw_ws.join("deep/dir/real/tools/Cargo.toml"),
+        "[package]\nname = \"nested-tools\"\nversion = \"0.1.0\"\n[dependencies]\nver-pkg = { path = \"../../../ext-sibling-ws/app\" }\n",
+    ).unwrap();
+    fs::create_dir_all(&u_run).unwrap();
+    fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    let w_diamond = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(!w_diamond.is_empty() && !u_run.exists(), "diamond in-repo directory aliases must fail closed: {w_diamond:?}");
     let _ = fs::remove_file(sw_ws.join("a"));
     let _ = fs::remove_dir_all(sw_ws.join("hop"));
     let _ = fs::remove_dir_all(sw_ws.join("deep"));
+    // Overlapping aliases (inner target inside outer target: `a -> hop/inner`,
+    // `hop/inner/links -> deep/dir/real`, `tools` at `hop/inner/deep/dir/real/tools`):
+    // only `a/links/tools` resolves `../../../../ext-sibling-ws/app` (N6 / Astra #1/#2).
+    fs::create_dir_all(sw_ws.join("hop/inner/deep/dir/real/tools/src")).unwrap();
+    fs::write(
+        sw_ws.join("hop/inner/deep/dir/real/tools/Cargo.toml"),
+        "[package]\nname = \"ov-tools\"\nversion = \"0.1.0\"\n[dependencies]\nver-pkg = { path = \"../../../../ext-sibling-ws/app\" }\n",
+    ).unwrap();
+    std::os::unix::fs::symlink("deep/dir/real", sw_ws.join("hop/inner/links")).unwrap();
+    std::os::unix::fs::symlink("hop/inner", sw_ws.join("a")).unwrap();
+    fs::create_dir_all(&u_run).unwrap();
+    fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    let w_overlap = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(!w_overlap.is_empty() && !u_run.exists(), "overlapping in-repo directory aliases must fail closed: {w_overlap:?}");
+    let _ = fs::remove_file(sw_ws.join("a"));
+    let _ = fs::remove_dir_all(sw_ws.join("hop"));
+    // Self-link cycle with `../../../../ext-sibling-ws/app` (S2H4): only `self-link/self-link/tools`
+    // lands on `ext-sibling-ws/app` (2 cycle repeats <= `max_up = 4`).
+    fs::create_dir_all(sw_ws.join("s2h4-tools/src")).unwrap();
+    fs::write(
+        sw_ws.join("s2h4-tools/Cargo.toml"),
+        "[package]\nname = \"s2h4-tools\"\nversion = \"0.1.0\"\n[dependencies]\nver-pkg = { path = \"../../../../ext-sibling-ws/app\" }\n",
+    ).unwrap();
+    std::os::unix::fs::symlink(".", sw_ws.join("self-link")).unwrap();
+    fs::create_dir_all(&u_run).unwrap();
+    fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    let w_s2h4 = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(!w_s2h4.is_empty() && !u_run.exists(), "self-link S2H4 needing 2 cycle repeats must fail closed: {w_s2h4:?}");
+    let _ = fs::remove_file(sw_ws.join("self-link"));
+    let _ = fs::remove_dir_all(sw_ws.join("s2h4-tools"));
     // Seeding through a deeper alias (`ext/aliases/driver -> repo/driver`) expands `[workspace] members`
     // under both lexical (`ext/mid-canon`) and canonical (`mid-canon`) bases.
     fs::create_dir_all(sw_ws.join("driver/src")).unwrap();
@@ -1117,6 +1158,31 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     let w_300 = CargoAdapter.verify_unbumpable(&sym_ctx, &["shared/link".into()], &[]).unwrap();
     assert!(w_300.is_empty() && u_run.exists(), "300-crate symlinked-root glob workspace must stay warm: {w_300:?}");
     let _ = fs::remove_dir_all(sw_ws.join("crates"));
+    // Non-seeded in-repo workspace under symlinked root (`sym_ctx`): glob anchor + >512 literal
+    // members stay warm (`is_lex_alias == false`), while a `lex_root`-only path dep fails closed.
+    fs::write(sw_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\"]\n").unwrap();
+    fs::create_dir_all(sw_ws.join("aux-sym/crates/p0/src")).unwrap();
+    fs::write(sw_ws.join("aux-sym/crates/p0/Cargo.toml"), "[package]\nname = \"aux-p0\"\nversion = \"0.1.0\"\n").unwrap();
+    let mut aux_members = String::from("[workspace]\nmembers = [\"crates/*\"");
+    for i in 0..520 {
+        let ld = sw_ws.join(format!("aux-sym/lit/l{i}"));
+        fs::create_dir_all(ld.join("src")).unwrap();
+        fs::write(ld.join("Cargo.toml"), format!("[package]\nname = \"aux-l{i}\"\nversion = \"0.1.0\"\n")).unwrap();
+        aux_members.push_str(&format!(", \"lit/l{i}\""));
+    }
+    aux_members.push_str("]\n");
+    fs::write(sw_ws.join("aux-sym/Cargo.toml"), &aux_members).unwrap();
+    let w_sym_aux = CargoAdapter.verify_unbumpable(&sym_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(w_sym_aux.is_empty() && u_run.exists(), "non-seeded glob + 520 literal members under symlinked root must stay warm: {w_sym_aux:?}");
+    fs::write(
+        sw_ws.join("aux-sym/crates/p0/Cargo.toml"),
+        "[package]\nname = \"aux-p0\"\nversion = \"0.1.0\"\n[dependencies]\nver-pkg = { path = \"../../../../../ext-sibling-ws/app\" }\n",
+    ).unwrap();
+    let w_sym_lex_dep = CargoAdapter.verify_unbumpable(&sym_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(!w_sym_lex_dep.is_empty() && !u_run.exists(), "non-seeded lex_root path dep under symlinked root must fail closed: {w_sym_lex_dep:?}");
+    let _ = fs::remove_dir_all(sw_ws.join("aux-sym"));
+    fs::create_dir_all(&u_run).unwrap();
+    fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
     fs::write(sw_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\", \"../../mid-canon\"]\n").unwrap();
     let w_sym_root = CargoAdapter.verify_unbumpable(&sym_ctx, &["shared/link".into()], &[]).unwrap();
     assert!(!w_sym_root.is_empty() && !u_run.exists(), "symlinked workspace root must preserve lexical members: {w_sym_root:?}");
