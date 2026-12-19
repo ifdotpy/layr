@@ -214,3 +214,53 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn git_push_preserves_transport_url_insteadof_consistently_with_lease_and_fetch() -> anyhow::Result<()> {
+    let root = tmp_dir("push-insteadof");
+    let home = root.join("home");
+    let bare_a = root.join("bare-a.git");
+    let bare_b = root.join("bare-b.git");
+    let git = |dir: &Path, args: &[&str]| {
+        assert_ok(&Command::new("git").current_dir(dir).args(args).output().unwrap(), args[0]).trim().to_owned()
+    };
+    git(&root, &["init", "--bare", bare_a.to_str().unwrap()]);
+    git(&root, &["init", "--bare", bare_b.to_str().unwrap()]);
+
+    let repo = layr_core::Repo::init(&home, "app")?;
+    let main = repo.project_dir.join("lines/main");
+    assert_ok(&run_layr(&home, Some(&main), &["trust", "remote", "add", "origin", bare_a.to_str().unwrap()]), "add");
+    fs::write(main.join("f.txt"), "c1")?;
+    assert_ok(&run_layr(&home, Some(&main), &["snap", "-m", "c1"]), "snap1");
+    let c1 = git(&main, &["rev-parse", "HEAD"]);
+
+    let run_with_rewrite = |args: &[&str]| {
+        Command::new(layr_bin())
+            .current_dir(&main)
+            .arg("--home").arg(&home)
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", format!("url.{}.insteadOf", bare_b.display()))
+            .env("GIT_CONFIG_VALUE_0", bare_a.as_os_str())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Ordinary push with `url.<B>.insteadOf = <A>` must update B and leave A empty.
+    assert_ok(&run_with_rewrite(&["push", "origin"]), "push1");
+    assert_eq!(git(&bare_b, &["rev-parse", "refs/heads/main"]), c1);
+    assert!(!Command::new("git").args(["--git-dir", bare_a.to_str().unwrap(), "rev-parse", "--verify", "refs/heads/main"]).output()?.status.success());
+
+    // 2. Leased push `--expect <c1>` must check lease, push, and read back on B while leaving A empty.
+    fs::write(main.join("f.txt"), "c2")?;
+    assert_ok(&run_layr(&home, Some(&main), &["snap", "-m", "c2"]), "snap2");
+    let c2 = git(&main, &["rev-parse", "HEAD"]);
+    assert_ok(&run_with_rewrite(&["push", "origin", "--expect", &c1]), "push2");
+    assert_eq!(git(&bare_b, &["rev-parse", "refs/heads/main"]), c2);
+    assert!(!Command::new("git").args(["--git-dir", bare_a.to_str().unwrap(), "rev-parse", "--verify", "refs/heads/main"]).output()?.status.success());
+
+    // 3. Fetch with the same rewrite reads B cleanly.
+    assert_ok(&run_with_rewrite(&["fetch", "origin"]), "fetch");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

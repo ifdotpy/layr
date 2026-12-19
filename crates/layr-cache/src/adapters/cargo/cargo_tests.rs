@@ -574,15 +574,74 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     let canon_ws = fs::canonicalize(&ws).unwrap();
     let canon_cache = fs::canonicalize(&cache).unwrap();
     let unb = vec!["unrelated/x".to_owned()];
-    let wctx = super::WatchCtx {
+    let wctx = super::watch::WatchCtx {
         root: &ws, canon_root: Some(&canon_ws), canon_cache: Some(&canon_cache),
-        ws_cache: ws.join("target"), new_prefix: &ws.to_string_lossy(), old_prefix: None,
+        ws_cache: ws.join("target"), canon_ws_cache: Some(canon_ws.join("target")),
+        new_prefix: &ws.to_string_lossy(), old_prefix: None,
         new_norm: ws.to_string_lossy().replace('\\', "/"), old_norm: None, ws_rel: None, unbumpable: &unb,
     };
     let mut dir_cache = std::collections::HashMap::new();
-    let mut state = super::WalkState { dir_cache: &mut dir_cache, visited: std::collections::HashSet::new(), budget: 0 };
+    let mut state = super::watch::WalkState { dir_cache: &mut dir_cache, visited: std::collections::HashSet::new(), budget: 0 };
     let canon_dag = fs::canonicalize(dag.join("l0")).unwrap();
-    assert_eq!(super::trace_path_to_workspace(&canon_dag, ".", &wctx, &mut state, 0), None);
+    assert_eq!(super::watch::trace_path_to_workspace(&canon_dag, ".", &wctx, &mut state, 0), None);
     assert!(state.visited.len() <= 17 && state.budget <= 40, "converging DAG must be O(N): visited={} budget={}", state.visited.len(), state.budget);
-    assert_eq!(super::trace_path_to_workspace(&canon_ws, "target", &wctx, &mut state, 0), None, "managed cache symlink must not walk target/");
+    assert_eq!(super::watch::trace_path_to_workspace(&canon_ws, "target", &wctx, &mut state, 0), None, "managed cache symlink must not walk target/");
+
+    // 10. Managed cache symlink pointing to a DIFFERENT previous backing dir (during staging restore)
+    // must be skipped before dereferencing the symlink (even if previous backing contains a hitting link).
+    let prev_backing = root.0.join("prev-backing");
+    let staging = root.0.join("staging-cache");
+    fs::create_dir_all(&prev_backing).unwrap();
+    fs::create_dir_all(staging.join("debug/.fingerprint/prec-8888888888888888")).unwrap();
+    fs::create_dir_all(staging.join("debug/deps")).unwrap();
+    std::os::unix::fs::symlink(ws.join("shared/link"), prev_backing.join("stale_link")).unwrap();
+    std::os::unix::fs::symlink(&prev_backing, ws.join("crates/prec/target")).unwrap();
+    fs::write(staging.join("debug/deps/libprec-8888888888888888.d"), format!("libprec.rlib: {}/crates/prec/src/lib.rs\n", ws.display())).unwrap();
+    fs::write(staging.join("debug/.fingerprint/prec-8888888888888888/run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    let staging_ctx = RelocateContext {
+        old_root: None, new_root: ws.clone(), cache_dir: staging.clone(),
+        cache_rel_path: "crates/prec/target".into(), baseline_mtime: 100, origin: None,
+    };
+    assert!(CargoAdapter.verify_unbumpable(&staging_ctx, &["shared/link".into()], &[]).unwrap().is_empty(),
+        "staging restore must skip crates/prec/target symlink to previous backing dir");
+
+    // 11. Aggregate hyphenated binary dep-info (`debug/some-pkg.d`) must invalidate `.fingerprint/some-pkg-*`
+    // rather than failing with MtimeUnavailable.
+    let u_hyph = staging.join("debug/.fingerprint/some-pkg-9999999999999999");
+    fs::create_dir_all(&u_hyph).unwrap();
+    fs::write(staging.join("debug/some-pkg.d"), format!("some-pkg: {}/crates/pkg/src/main.rs\n", ws.display())).unwrap();
+    let w_hyph = CargoAdapter.verify_unbumpable(&staging_ctx, &["crates/pkg/src/main.rs".into()], &[]).unwrap();
+    assert_eq!(w_hyph.len(), 1, "hyphenated binary dep-info must invalidate unit cleanly: {w_hyph:?}");
+    assert!(!u_hyph.exists());
+
+    // 12. Same-name multi-version Cargo packages (`ver-pkg` 2.0.0 in workspace `v2/` depending on
+    // `ver-pkg` 1.0.0 in `v1/`): both `../sources` and `../v1` shared-source layouts must invalidate
+    // when `v2/link -> ../shared/link` changes.
+    let mv = Cleanup(std::env::temp_dir().join(format!("layr-cargo-mv-{}", rand::random::<u64>())));
+    let (mv_ws, mv_cache) = (mv.0.join("ws"), mv.0.join("target"));
+    for d in ["v2", "v1/src", "sources", "shared"] { fs::create_dir_all(mv_ws.join(d)).unwrap(); }
+    fs::write(mv_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"v2\"]\nexclude = [\"v1\"]\n").unwrap();
+    fs::write(mv_ws.join("v2/Cargo.toml"), "[package]\nname = \"ver-pkg\"\nversion = \"2.0.0\"\n[dependencies]\nold = { package = \"ver-pkg\", path = \"../v1\" }\n").unwrap();
+    fs::write(mv_ws.join("v1/Cargo.toml"), "[package]\nname = \"ver-pkg\"\nversion = \"1.0.0\"\n").unwrap();
+    fs::write(mv_ws.join("shared/target.txt"), "v1").unwrap();
+    std::os::unix::fs::symlink("target.txt", mv_ws.join("shared/link")).unwrap();
+    std::os::unix::fs::symlink("../shared/link", mv_ws.join("v2/link")).unwrap();
+    let mv_ctx = RelocateContext {
+        old_root: None, new_root: mv_ws.clone(), cache_dir: mv_cache.clone(),
+        cache_rel_path: "target".into(), baseline_mtime: 100, origin: None,
+    };
+    for (src_dir, tag) in [("sources", "external-sources"), ("v1/src", "same-name-dep-sources")] {
+        let _ = fs::remove_dir_all(&mv_cache);
+        let u_v1 = mv_cache.join("debug/.fingerprint/ver-pkg-aaaaaaaaaaaaaaaa");
+        let u_v2 = mv_cache.join("debug/.fingerprint/ver-pkg-bbbbbbbbbbbbbbbb");
+        for u in [&u_v1, &u_v2] { fs::create_dir_all(u).unwrap(); }
+        fs::create_dir_all(mv_cache.join("debug/deps")).unwrap();
+        fs::create_dir_all(mv_cache.join("debug/build/ver-pkg-bbbbbbbbbbbbbbbb")).unwrap();
+        fs::write(mv_cache.join("debug/deps/libver_pkg-aaaaaaaaaaaaaaaa.d"), format!("lib: {}/v1/src/lib.rs\n", mv_ws.display())).unwrap();
+        fs::write(mv_cache.join("debug/build/ver-pkg-bbbbbbbbbbbbbbbb/build-script-build.d"), format!("b: {}/{src_dir}/build.rs\n", mv_ws.display())).unwrap();
+        fs::write(mv_cache.join("debug/deps/demo-bbbbbbbbbbbbbbbb.d"), format!("demo: {}/{src_dir}/main.rs\n", mv_ws.display())).unwrap();
+        fs::write(u_v2.join("run-build-script-b.json"), r#"{"local":[{"Precalculated":"1700000000.0s (build.rs)"}]}"#).unwrap();
+        let w = CargoAdapter.verify_unbumpable(&mv_ctx, &["shared/link".into()], &[]).unwrap();
+        assert!(!w.is_empty() && !u_v2.exists(), "same-name multi-version ({tag}) must invalidate v2: {w:?}");
+    }
 }

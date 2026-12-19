@@ -566,7 +566,7 @@ pub(crate) fn push_ref(
     let tmp = make_temp_git_bridge(pool)?;
     let _guard = TempDirGuard(tmp.clone());
     write_git_ref_checked(&tmp, remote_ref, &local_oid.to_hex())?;
-    let mut cmd = clean_git_cmd();
+    let mut cmd = Command::new("git");
     cmd.arg("--git-dir").arg(&tmp).arg("push");
     if let Some(lock) = lock {
         // Noninteractive push reads EOF. Using the empty branch lock as stdin
