@@ -995,34 +995,38 @@ enum ConfigCmd {
 }
 
 fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
-    let mut args = env::args();
+    let mut args = env::args_os();
     let argv0 = args.next()?;
     let bin_name = std::path::Path::new(&argv0)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
     if bin_name == "layr-rustc" || bin_name == "layr2-rustc" {
-        let rustc_args: Vec<String> = args.collect();
-        match rustc_args.first().map(String::as_str) {
+        let rustc_args: Vec<std::ffi::OsString> = args.collect();
+        match rustc_args.first().and_then(|s| s.to_str()) {
             Some("--version" | "-V") if rustc_args.len() == 1 => {
                 println!("{bin_name} {} (deprecated passthrough)", env!("CARGO_PKG_VERSION"));
                 return Some(ExitCode::SUCCESS);
             }
-            Some("--help" | "-h") | None => {
+            Some("--help" | "-h") => {
                 println!("Usage: {bin_name} <rustc> [args...]\n\nDeprecated no-op passthrough; build-cache sharing uses `layr cache` and `layr run`.");
-                return Some(if rustc_args.is_empty() { ExitCode::from(2) } else { ExitCode::SUCCESS });
+                return Some(ExitCode::SUCCESS);
             }
-            Some(rustc) => {
-                let code = std::process::Command::new(rustc).args(&rustc_args[1..]).status()
+            None if rustc_args.is_empty() => {
+                println!("Usage: {bin_name} <rustc> [args...]\n\nDeprecated no-op passthrough; build-cache sharing uses `layr cache` and `layr run`.");
+                return Some(ExitCode::from(2));
+            }
+            _ => {
+                let code = std::process::Command::new(&rustc_args[0]).args(&rustc_args[1..]).status()
                     .map(|s| s.code().unwrap_or(1)).unwrap_or(127);
-                return Some(ExitCode::from((code & 0xff) as u8));
+                return Some(ExitCode::from(u8::try_from(code).unwrap_or(1)));
             }
         }
     }
     if bin_name != "layr-cc" && bin_name != "layr2-cc" {
         return None;
     }
-    let compiler_args: Vec<String> = args.collect();
+    let compiler_args: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
     // The first argument is the compiler, so these never hide a compile.
     match compiler_args.first().map(String::as_str) {
         Some("--version" | "-V") => {
@@ -1513,7 +1517,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             CacheCmd::Clean => cmd_collab::cmd_cache_clean(&ctx)?,
             CacheCmd::Gc { max_gb } => cmd_collab::cmd_cache_gc(&ctx, max_gb)?,
             CacheCmd::Cc { args } => return cmd_collab::cmd_cache_cc(&ctx, args),
-            CacheCmd::Retest { test_name, inputs: _, command } => return cmd_collab::cmd_cache_retest(&ctx, test_name, command),
+            CacheCmd::Retest { test_name, inputs, command } => return cmd_collab::cmd_cache_retest(&ctx, test_name, inputs, command),
         },
         Cmd::Bisect {
             good,

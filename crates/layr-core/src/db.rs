@@ -53,7 +53,8 @@ impl WarmCacheAttach {
             "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(commit_oid, cache_name, os, arch, toolchain)
-             DO UPDATE SET tree_id=excluded.tree_id, baseline_mtime=excluded.baseline_mtime, bytes=excluded.bytes, last_used_at=excluded.last_used_at",
+             DO UPDATE SET tree_id=excluded.tree_id, baseline_mtime=excluded.baseline_mtime, bytes=excluded.bytes,
+               created_at=MAX(cache_entries.created_at, excluded.created_at), last_used_at=MAX(cache_entries.last_used_at, excluded.last_used_at)",
             rusqlite::params![commit, self.cache_name, self.os, self.arch, self.toolchain,
                 self.tree_id.to_hex(), self.baseline_mtime, self.bytes as i64, created, used],
         ).with_context(|| format!("publish cache '{}'", self.cache_name))?;
@@ -359,7 +360,8 @@ impl ProjectDb {
                      SELECT rowid FROM (
                          SELECT rowid,
                                 ROW_NUMBER() OVER (
-                                    PARTITION BY cache_name, os, arch, toolchain
+                                    PARTITION BY cache_name, os, arch,
+                                        CASE WHEN toolchain LIKE 'v3/%' THEN substr(toolchain, 4) ELSE toolchain END
                                     ORDER BY created_at DESC, last_used_at DESC, rowid DESC
                                 ) AS rn
                          FROM cache_entries

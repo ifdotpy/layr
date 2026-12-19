@@ -93,6 +93,9 @@ pub fn cmd_node_mount(ctx: &CliCtx, args: NodeMountArgs) -> Result<()> {
         _ => None,
     };
 
+    if tree_id.is_none() && from_state.is_none() && !node_health(&socket)?.raw_images_by_name {
+        bail!("image_mount_requires_new_daemon: upgrade layr-node or pass --tree-id for by-name image mounts");
+    }
     let req = MountRequest {
         project,
         pod_id,

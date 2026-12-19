@@ -149,6 +149,14 @@ fn dir_is_writable_dir(p: &Path) -> bool {
 }
 
 fn fuse_is_usable() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let mut u: libc::utsname = unsafe { std::mem::zeroed() };
+        if unsafe { libc::uname(&mut u) } != 0 { return false; }
+        let rel = unsafe { std::ffi::CStr::from_ptr(u.release.as_ptr()) }.to_string_lossy();
+        let mut parts = rel.split(|c: char| !c.is_ascii_digit()).filter_map(|p| p.parse::<u32>().ok());
+        if !matches!((parts.next(), parts.next()), (Some(maj), Some(min)) if (maj, min) >= (6, 6)) { return false; }
+    }
     let dev_ok = OpenOptions::new().read(true).write(true).open("/dev/fuse").is_ok();
     if !dev_ok {
         return false;

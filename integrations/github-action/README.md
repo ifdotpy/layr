@@ -17,18 +17,15 @@ Supports **Linux (`x86_64`, `aarch64`)** and **macOS (`darwin-aarch64`)** with m
 | `mount` | `""` | Comma-separated cache names to warm (`target`) or mount (raw non-evidence images). |
 | `from-state` | `""` | Optional frozen PR `state_id` for cross-pod build-once mounts. |
 | `enable-cc` | `false` | Symlink `layr-cc` and export `CC`/`CXX` wrappers. |
+| `enable-rustc` | `false` | Deprecated. Symlinks `layr-rustc` as a transparent passthrough to `rustc` with a warning. |
 | `node-socket` | `/run/layr/api.sock` | Unix socket path of the host `layr-node` daemon. |
 | `pod-id` | `${{ github.run_id }}-${{ github.job }}` | Unique pod/job identifier passed to `layr fork --pod-id`. |
 | `sweep` | `false` | Deprecated and ignored. Layr no longer prunes Cargo caches before a save. |
 
-### Removed `layr-rustc` wrapper
+### Notes on `enable-rustc` and node-erofs build images
 
-Layr releases after 2.15.x no longer ship the `layr-rustc` wrapper. An Action pinned to an older tag still downloads the
-latest binary by default, and with `enable-rustc: "true"` it sets `RUSTC_WRAPPER=layr-rustc`, so
-Cargo fails before it compiles anything. Remove `enable-rustc` from the workflow and unset
-`RUSTC_WRAPPER` wherever it names `layr-rustc` (shell profile, job `env`, `build.rustc-wrapper` in
-`.cargo/config.toml`), or pin `version` to a 2.15.x release until you have migrated. `layr-cc` for
-C/C++ is unchanged. See [docs/removed-cache-features.md](../../docs/removed-cache-features.md) for the other changes.
+- `enable-rustc: "true"` remains accepted for backward compatibility: `layr-rustc` runs as a transparent passthrough to `rustc` (no compiler caching) and prints a deprecation warning. `layr-cc` for C/C++ is unchanged.
+- `mode: save` publishes build caches as content-addressed trees (`--format tree`), and `layr-node` attaches only raw (`noop`) images by cache name. When `mode: mount` targets a build cache on a runner with `layr-node`, by-name EROFS mount falls back gracefully to verified streaming warm (`fetch-warm`, setting `backend=peer` or `backend=s3`). Raw images (`cache save-ext4`) and explicit `--tree-id` mounts continue using `backend=node-erofs`. See [docs/removed-cache-features.md](../../docs/removed-cache-features.md) for details.
 
 ## Outputs
 

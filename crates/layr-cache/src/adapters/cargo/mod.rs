@@ -72,6 +72,10 @@ impl CacheAdapter for CargoAdapter {
         Some(workspace_version("rustc", root).unwrap_or_else(|| unknown_toolchain("rustc")))
     }
 
+    fn floor_skip_files(&self) -> &'static [&'static str] {
+        &["CACHEDIR.TAG", ".rustc_info.json", ".cargo-lock"]
+    }
+
     fn hotness_tier(&self, ancestors: &[&str], name: &str) -> u8 {
         if name == ".rustc_info.json" || name == ".cargo-lock" || ancestors.contains(&".fingerprint") {
             return 0;

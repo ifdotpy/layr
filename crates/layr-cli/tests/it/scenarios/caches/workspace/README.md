@@ -20,10 +20,11 @@
 | `canary_tools` | `real_pnpm_and_npm_lockfile_warm_cache_relocates_across_lines` | Real `pnpm` and `npm` offline installs produce lockfiles + `node_modules` that save, |
 | `canary_tools` | `version_gate_rejects_below_floor_cargo_on_relocate` | Runtime enforcement of `adapter.toml` version gates: |
 | `evidence` | `a_graph_is_not_published_as_an_image` | A clean zero-obligation graph publishes as an EROFS image; a partial graph carrying pending |
-| `evidence` | `a_mount_by_name_needs_a_daemon_that_attaches_only_raw_images` | Backward-compatibility smoke check: `layr-rustc` passthrough, `layr cache retest`, |
+| `evidence` | `a_mount_by_name_needs_a_daemon_that_attaches_only_raw_images` | The client mounts an image by name only from a daemon that advertises `raw_images_by_name`. |
 | `evidence` | `a_remounted_overlay_saves_what_it_shows` | overlayfs stat keys outlive a mount: another mount at the same path can show other lower files |
 | `evidence` | `a_restore_keeps_an_output_named_like_its_probe` | A restore probes whether a graph directory takes files without touching an output that |
 | `evidence` | `an_existing_empty_graph_on_a_read_only_mount_is_read_only` | A restore treats an existing empty graph directory on a read-only mount like a missing one. |
+| `evidence` | `deprecated_cli_shims_and_json_shapes_stay_compatible` | Backward-compatibility smoke check: `layr-rustc` passthrough, `layr cache retest` (from a |
 | `evidence` | `dir_input::btrfs` | dir input btrfs |
 | `evidence` | `dir_input::fuse` | dir input fuse |
 | `evidence` | `dir_input::plain` | dir input plain |

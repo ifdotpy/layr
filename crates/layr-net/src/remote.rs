@@ -2039,19 +2039,20 @@ pub(crate) fn merge_meta_snapshots(
             base.refs.push(r.clone());
         }
     }
-    // Cache entries
+    // Cache entries (deduplicating clean `<tc>` and partial `v3/<tc>` siblings by `created_at`)
     for ce in &incoming.cache_entries {
-        if let Some(ex) = base.cache_entries.iter_mut().find(|x| {
-            x.commit_oid == ce.commit_oid
-                && x.cache_name == ce.cache_name
-                && x.os == ce.os
-                && x.arch == ce.arch
-                && x.toolchain == ce.toolchain
-        }) {
-            *ex = ce.clone();
-        } else {
-            base.cache_entries.push(ce.clone());
-        }
+        let raw = layr_cache::raw_toolchain(&ce.toolchain);
+        let newer = base.cache_entries.iter().any(|x| {
+            x.commit_oid == ce.commit_oid && x.cache_name == ce.cache_name && x.os == ce.os && x.arch == ce.arch
+                && layr_cache::raw_toolchain(&x.toolchain) == raw
+                && (x.created_at, x.toolchain == raw) > (ce.created_at, ce.toolchain == raw)
+        });
+        if newer { continue; }
+        base.cache_entries.retain(|x| {
+            !(x.commit_oid == ce.commit_oid && x.cache_name == ce.cache_name && x.os == ce.os && x.arch == ce.arch
+                && layr_cache::raw_toolchain(&x.toolchain) == raw)
+        });
+        base.cache_entries.push(ce.clone());
     }
     // Action cache entries
     for ac in &incoming.action_cache {
@@ -2098,7 +2099,7 @@ pub fn prune_meta_snapshot_caches(meta: &mut ProjectMetaSnapshot, max_keep: usiz
             ce.cache_name.clone(),
             ce.os.clone(),
             ce.arch.clone(),
-            ce.toolchain.clone(),
+            layr_cache::raw_toolchain(&ce.toolchain).to_owned(),
         );
         groups.entry(key).or_default().push(ce);
     }
@@ -2401,7 +2402,7 @@ pub fn stream_fetch_and_warm_cache(
             && (ce.toolchain == platform.toolchain || ce.toolchain == ver_tc)
         {
             match by_commit.get(ce.commit_oid.as_str()) {
-                Some(prev) if (prev.created_at, prev.toolchain == ver_tc) >= (ce.created_at, ce.toolchain == ver_tc) => {}
+                Some(prev) if (prev.created_at, prev.toolchain == platform.toolchain) >= (ce.created_at, ce.toolchain == platform.toolchain) => {}
                 _ => {
                     by_commit.insert(ce.commit_oid.as_str(), ce);
                 }
@@ -2678,5 +2679,30 @@ mod git_url_tests {
             let parsed = RemoteTransport::parse(url).map(|t| t.is_git()).unwrap_or(false);
             assert_eq!(layr_core::git_remotes::is_git_remote_url(url), parsed, "{url}");
         }
+    }
+
+    #[test]
+    fn dual_key_sync_merge_and_prune_share_bucket_and_replace_older_sibling() {
+        let mk = |oid: &str, tc: &str, created: i64| crate::protocol::CacheEntryRecord {
+            commit_oid: oid.into(), cache_name: "target".into(), os: "linux".into(), arch: "x86_64".into(),
+            toolchain: tc.into(), tree_id: format!("t-{oid}-{created}"), baseline_mtime: 100, bytes: 10,
+            created_at: created, last_used_at: created,
+        };
+        let mut base = crate::protocol::ProjectMetaSnapshot {
+            cache_entries: vec![mk("c1", "v3/rustc", 105), mk("c2", "rustc", 90)],
+            ..Default::default()
+        };
+        let incoming = crate::protocol::ProjectMetaSnapshot {
+            cache_entries: vec![mk("c1", "rustc", 200)],
+            ..Default::default()
+        };
+        base = super::merge_meta_snapshots(base, &incoming);
+        assert_eq!(base.cache_entries.len(), 2);
+        let c1 = base.cache_entries.iter().find(|c| c.commit_oid == "c1").unwrap();
+        assert_eq!((c1.toolchain.as_str(), c1.created_at), ("rustc", 200));
+        base.cache_entries.push(mk("c3", "v3/rustc", 150));
+        super::prune_meta_snapshot_caches(&mut base, 1);
+        assert_eq!(base.cache_entries.len(), 1);
+        assert_eq!(base.cache_entries[0].commit_oid, "c1");
     }
 }

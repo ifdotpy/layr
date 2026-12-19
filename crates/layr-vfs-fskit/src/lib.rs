@@ -1960,6 +1960,11 @@ mod tests {
                 unix_http_request(&sock_path, "GET", "/_host/who-else?path=app.txt", None);
             assert_eq!(st, 200, "who-else failed: {who}");
             assert_eq!(who["dirty_lines"], serde_json::json!(["feat", "main"]));
+            let (st_bad, _) = unix_http_request(&sock_path, "GET", "/_host/overlaps", None);
+            assert_eq!(st_bad, 400);
+            let (st_ov, ov) = unix_http_request(&sock_path, "GET", "/_host/overlaps?line=main", None);
+            assert_eq!(st_ov, 200, "overlaps failed: {ov}");
+            assert_eq!(ov["overlaps"]["app.txt"], serde_json::json!(["feat"]));
 
             // 4. GET /_host/fsmonitor (initial + incremental after creating a new file).
             let (st, fsm1) = unix_http_request(

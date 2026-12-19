@@ -3272,11 +3272,100 @@ mod tests {
         assert_eq!(ml.get("c").map(String::as_str), Some("/tmp/Z"));
         vfs3.unmount();
         drop(vfs3);
-        let reopened3 = open_vfs("chain-ml", st3, pool2, tc2, vec![], base);
+        let reopened3 = open_vfs("chain-ml", st3, pool2.clone(), tc2.clone(), vec![], base);
         let ml2 = reopened3.managed_links();
         assert_eq!(ml2.get("a").map(String::as_str), Some("/tmp/X"));
         assert_eq!(ml2.get("b").map(String::as_str), Some("/tmp/Y"));
         assert_eq!(ml2.get("c").map(String::as_str), Some("/tmp/Z"));
         reopened3.unmount();
+
+        // 6. All four per-install identity rollback cases (live + reopened):
+        //    (a) cp(z->X), rename z->m, set a->X -> a->X, z->X
+        //    (b) cp(z->X), remove z, set a->X -> a->X
+        //    (c) cp(a->X, b->Y), set a->Y, set b->X -> a->Y, b->X
+        //    (d) cp(z->X), rename z->m, fork, set a->X in child, rollback child -> a->X
+        let check_ml = |name: &str, setup: &dyn Fn(&LineVfs), want: &[(&str, &str)]| {
+            let st = dir.join(format!("state-id-{name}"));
+            let vfs = open_vfs(name, st.clone(), pool2.clone(), tc2.clone(), vec![], base);
+            setup(&vfs);
+            vfs.rollback(0).unwrap();
+            let expected: BTreeMap<String, String> = want.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
+            assert_eq!(vfs.managed_links(), expected, "{name} live");
+            vfs.unmount();
+            drop(vfs);
+            let re = open_vfs(name, st, pool2.clone(), tc2.clone(), vec![], base);
+            assert_eq!(re.managed_links(), expected, "{name} reopened");
+            re.unmount();
+        };
+        check_ml("row1", &|v| {
+            v.set_managed_link("z", "/tmp/X").unwrap();
+            v.checkpoint("cp").unwrap();
+            v.rename(ROOT_INO, "z", ROOT_INO, "m").unwrap();
+            v.set_managed_link("a", "/tmp/X").unwrap();
+        }, &[("a", "/tmp/X"), ("z", "/tmp/X")]);
+        check_ml("row2", &|v| {
+            v.set_managed_link("z", "/tmp/X").unwrap();
+            v.checkpoint("cp").unwrap();
+            v.remove_managed_link("z").unwrap();
+            v.set_managed_link("a", "/tmp/X").unwrap();
+        }, &[("a", "/tmp/X")]);
+        check_ml("row3", &|v| {
+            v.set_managed_link("a", "/tmp/X").unwrap();
+            v.set_managed_link("b", "/tmp/Y").unwrap();
+            v.checkpoint("cp").unwrap();
+            v.set_managed_link("a", "/tmp/Y").unwrap();
+            v.set_managed_link("b", "/tmp/X").unwrap();
+        }, &[("a", "/tmp/Y"), ("b", "/tmp/X")]);
+        {
+            let st_p = dir.join("state-id-row4-p");
+            let st_c = dir.join("state-id-row4-c");
+            let vp = open_vfs("row4-p", st_p, pool2.clone(), tc2.clone(), vec![], base);
+            vp.set_managed_link("z", "/tmp/X").unwrap();
+            vp.checkpoint("cp").unwrap();
+            vp.rename(ROOT_INO, "z", ROOT_INO, "m").unwrap();
+            let vc = vp.fork_state(&st_c, "row4-c").unwrap();
+            vc.set_managed_link("a", "/tmp/X").unwrap();
+            vc.rollback(0).unwrap();
+            let expected: BTreeMap<String, String> = [("a".into(), "/tmp/X".into())].into();
+            assert_eq!(vc.managed_links(), expected, "row4 live");
+            vc.unmount();
+            vp.unmount();
+            drop((vc, vp));
+            let re = open_vfs("row4-c", st_c, pool2.clone(), tc2.clone(), vec![], base);
+            assert_eq!(re.managed_links(), expected, "row4 reopened");
+            re.unmount();
+        }
+
+        // 7. Replacing a moved managed-link directory (`a/x -> X`, rename a->b, set b -> Y)
+        //    retires `b/x` so compaction + reopen succeeds cleanly; sibling `b2/x` survives.
+        let st_rep = dir.join("state-replace-moved-dir");
+        let v_rep = open_vfs("rep-dir", st_rep.clone(), pool2.clone(), tc2.clone(), vec![], base);
+        v_rep.set_managed_link("a/x", "/tmp/X").unwrap();
+        v_rep.set_managed_link("b2/x", "/tmp/S").unwrap();
+        v_rep.rename(ROOT_INO, "a", ROOT_INO, "b").unwrap();
+        v_rep.set_managed_link("b", "/tmp/Y").unwrap();
+        v_rep.switch_base(vec![], Some(base), false).unwrap();
+        v_rep.unmount();
+        drop(v_rep);
+        let re_rep = open_vfs("rep-dir", st_rep, pool2.clone(), tc2.clone(), vec![], base);
+        assert_eq!(re_rep.managed_links(), BTreeMap::from([("b".into(), "/tmp/Y".into()), ("b2/x".into(), "/tmp/S".into())]));
+        re_rep.unmount();
+
+        // 8. Synthetic managed-link parent (`pkg/out -> X`) stays clean (no Radar hit) after
+        //    compaction + reopen, and `open_dirty_paths` returns None while freezing.
+        let st_syn = dir.join("state-syn-parent");
+        let v_syn = open_vfs("syn-parent", st_syn.clone(), pool2.clone(), tc2.clone(), vec![], base);
+        v_syn.set_managed_link("pkg/out", "/tmp/X").unwrap();
+        assert!(v_syn.dirty_paths().is_empty());
+        v_syn.switch_base(vec![], Some(base), false).unwrap();
+        v_syn.unmount();
+        drop(v_syn);
+        let re_syn = open_vfs("syn-parent", st_syn, pool2, tc2, vec![], base);
+        assert!(re_syn.dirty_paths().is_empty(), "synthetic parent must stay clean after reopen: {:?}", re_syn.dirty_paths());
+        assert_eq!(re_syn.open_dirty_paths(), Some(vec![]));
+        re_syn.freeze_for_detach(None).unwrap();
+        assert_eq!(re_syn.open_dirty_paths(), None, "freezing line must not report overlaps");
+        re_syn.unfreeze_detach();
+        re_syn.unmount();
     }
 }

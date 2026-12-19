@@ -17,6 +17,7 @@ pub use exec::NoopAdapter;
 pub use ninja::NinjaAdapter;
 pub use node::NodeAdapter;
 pub use origin::{adapter_evidence, CacheOriginMeta, Evidence, Stamp, CACHE_META_FILE, ORIGIN_VERSION};
+pub(crate) use origin::stamp_to_system_time;
 pub(crate) use exec::ExecutableAdapter;
 
 const MTIME_SAFETY_MARGIN_SECS: i64 = 2;
@@ -111,18 +112,21 @@ impl PlatformKey {
 
     /// Toolchain key under the `v<ORIGIN_VERSION>/` namespace for rows carrying obligations.
     pub fn versioned_toolchain(&self) -> String {
-        let pfx = format!("v{ORIGIN_VERSION}/");
-        if self.toolchain.starts_with(&pfx) { self.toolchain.clone() } else { format!("{pfx}{}", self.toolchain) }
+        format!("v{ORIGIN_VERSION}/{}", raw_toolchain(&self.toolchain))
     }
 
     /// Strip any `v<ORIGIN_VERSION>/` prefix so sidecar identities match 2.15.x peers.
     pub fn raw(&self) -> Self {
-        let pfx = format!("v{ORIGIN_VERSION}/");
-        match self.toolchain.strip_prefix(&pfx) {
-            Some(tc) => Self::exact(&self.os, &self.arch, tc),
-            None => self.clone(),
-        }
+        let tc = raw_toolchain(&self.toolchain);
+        if tc.len() == self.toolchain.len() { self.clone() } else { Self::exact(&self.os, &self.arch, tc) }
     }
+}
+
+/// Strip the `v<ORIGIN_VERSION>/` prefix from a toolchain key, returning the raw 2.15.x spelling.
+pub fn raw_toolchain(tc: &str) -> &str {
+    const PFX: &str = "v3/";
+    debug_assert_eq!(ORIGIN_VERSION, 3);
+    tc.strip_prefix(PFX).unwrap_or(tc)
 }
 
 pub fn legacy_rows_enabled() -> bool {
@@ -260,6 +264,8 @@ pub trait CacheAdapter: Send + Sync {
     fn evidence(&self) -> Evidence { if self.uses_mtime() { Evidence::History } else { Evidence::None } }
     fn allows_partial_work_cache(&self) -> bool { false }
     fn in_workspace(&self) -> bool { false }
+    /// Root-level sentinel files that never act as compiled outputs in the comparison floor.
+    fn floor_skip_files(&self) -> &'static [&'static str] { &[] }
 
     /// Some adapters verify dependencies in the destination checkout after mount.
     fn needs_workspace(&self) -> bool { false }

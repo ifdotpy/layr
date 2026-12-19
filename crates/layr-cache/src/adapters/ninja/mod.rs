@@ -26,13 +26,8 @@ impl CacheAdapter for NinjaAdapter {
     fn identity(&self, name: &str, root: &Path) -> Option<String> {
         let name = &*name.to_ascii_lowercase();
         let probe = || {
-            let revisions = self.checkout_identity(name, root)?;
-            // A graph can mix drivers. Neither clang++ nor c++ has to be an alias of the C compiler.
-            let search = std::env::var("PATH").ok()?;
-            let drivers = C_DRIVERS.par_iter().filter_map(|&bin| {
-                let path = executable_path(bin, &search, root)?;
-                Some(workspace_binary_at(bin, root, &path).map(|id| (bin, id)))
-            }).collect::<Option<Vec<_>>>()?;
+            let (revisions, search) = (self.checkout_identity(name, root)?, std::env::var("PATH").ok()?);
+            let drivers = C_DRIVERS.par_iter().filter_map(|&bin| executable_path(bin, &search, root).map(|p| workspace_binary_at(bin, root, &p).map(|id| (bin, id)))).collect::<Option<Vec<_>>>()?;
             if drivers.is_empty() && !root.join(CLANG_REVISION).is_file() { return None; }
             let compiler = blake3::hash(&serde_json::to_vec(&drivers).ok()?);
             let builder = match name { "siso" => workspace_version("siso", root)?, "gn" => workspace_version("gn", root).unwrap_or_default(), _ => workspace_version("ninja", root).unwrap_or_default() };
@@ -110,9 +105,13 @@ fn verify_graph(
         let entry = entry?;
         if dir == ctx.cache_dir && entry.file_name() == CACHE_META_FILE { continue; }
         let (path, kind, name) = (entry.path(), entry.file_type()?, entry.file_name().to_string_lossy().into_owned());
-        // Sources go no later than every time Ninja compares: directories, followed links and log records.
         if unbumpable.is_empty() && path.exists() { report.baseline_mtime = report.baseline_mtime.min(Some(super::output_secs(&path)?)); }
-        if unbumpable.is_empty() && name == ".ninja_log" { let mut f = report.baseline_mtime.map(|s| (s, 0)); bound_by_ninja_log(&path, &mut f)?; report.baseline_mtime = f.map(|s| s.0); }
+        if unbumpable.is_empty() && name == ".ninja_log" {
+            if !kind.is_file() { bail!("unsafe build metadata {}", path.display()); }
+            let mut f = report.baseline_mtime.map(|s| (s, 0));
+            bound_by_ninja_log(&path, &mut f, ctx.origin.as_ref().is_none_or(|m| m.version < super::ORIGIN_VERSION))?;
+            report.baseline_mtime = f.map(|s| s.0);
+        }
         if kind.is_dir() { verify_graph(&path, old, ctx, report, unbumpable, scan)?; continue; }
         if name == ".siso_deps" && !dir.join(".siso_fs_state").is_file() { bail!("unsupported_format: Siso dependencies without filesystem state"); }
         if name.ends_with(".ninja") || name.ends_with(".d") || matches!(&*name, "args.gn" | ".ninja_deps" | ".siso_fs_state") {
@@ -125,28 +124,29 @@ fn verify_graph(
             if name != "args.gn" { report.checked_files += 1; }
         }
     }
-    if siso {
-        let from = old.context("missing original Siso workspace")?;
-        if from != root {
-            let out = Command::new("siso").current_dir(root).args(["fs", "relocate", "-C"]).arg(dir).arg("-from").arg(from).output().context("siso fs relocate")?;
-            if !out.status.success() { bail!("siso fs relocate: {}", String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("failed")); }
-            report.rewritten_files += 1;
-        }
+    if siso && let Some(from) = Some(old.context("missing original Siso workspace")?) && from != root {
+        let out = Command::new("siso").current_dir(root).args(["fs", "relocate", "-C"]).arg(dir).arg("-from").arg(from).output().context("siso fs relocate")?;
+        if !out.status.success() { bail!("siso fs relocate: {}", String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("failed")); }
+        report.rewritten_files += 1;
     }
     Ok(())
 }
 
-/// The oldest `.ninja_log` restat time (start ms, end ms, time: 0 if missing, ns in v6/v7 and
-/// Ninja 1.9-1.11 v5, s in earlier v5, output, hash) bounds `baseline`. Future times are foreign.
-pub(crate) fn bound_by_ninja_log(path: &Path, baseline: &mut Option<crate::adapters::Stamp>) -> Result<()> {
+/// Oldest `.ninja_log` restat time bounds `baseline`; future times are foreign. When `legacy_sec`
+/// is true (2.15.x whole-second trees) and the log mtime has 0 ns, same-second entries are floored.
+pub(crate) fn bound_by_ninja_log(path: &Path, baseline: &mut Option<crate::adapters::Stamp>, legacy_sec: bool) -> Result<()> {
     let (text, written) = (fs::read_to_string(path)?, fs::metadata(path)?.modified()?);
-    let bad = |what: &str| MtimeUnavailable(format!("{what} in {}", path.display()));
+    let (w_dur, bad) = (written.duration_since(UNIX_EPOCH).unwrap_or_default(), |w: &str| MtimeUnavailable(format!("{w} in {}", path.display())));
+    let sec_trunc = legacy_sec && w_dur.subsec_nanos() == 0;
     let unit: fn(u64) -> Duration = match text.lines().next() { Some("# ninja log v5") => |v| if v >= 1_000_000_000_000 { Duration::from_nanos(v) } else { Duration::from_secs(v) }, Some("# ninja log v6" | "# ninja log v7") => Duration::from_nanos, _ => bail!(bad("unknown Ninja log format")) };
     for line in text.lines().skip(1) {
         let mut f = line.split('\t');
         let (Some(Ok(_)), Some(Ok(_)), Some(Ok(at)), Some(out), Some(hash), None) = (f.next().map(str::parse::<u64>), f.next().map(str::parse::<u64>), f.next().map(|t| t.parse().map(unit)), f.next(), f.next(), f.next()) else { bail!(bad("malformed record")) };
-        if out.is_empty() || hash.is_empty() || UNIX_EPOCH.checked_add(at).is_none_or(|t| t > written) { bail!(bad("malformed record or one after the last write")); }
-        if !at.is_zero() { *baseline = (*baseline).min(Some((at.as_secs() as i64, at.subsec_nanos()))); }
+        if out.is_empty() || hash.is_empty() || UNIX_EPOCH.checked_add(at).is_none_or(|t| if sec_trunc { at.as_secs() > w_dur.as_secs() } else { t > written }) { bail!(bad("malformed record or one after the last write")); }
+        if !at.is_zero() {
+            let st = (at.as_secs() as i64, if sec_trunc { 0 } else { at.subsec_nanos() });
+            *baseline = Some(baseline.map_or(st, |cur| cur.min(st)));
+        }
     }
     Ok(())
 }

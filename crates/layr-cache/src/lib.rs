@@ -19,7 +19,7 @@ pub use action_cache::{
     CODEGEN_ENV_VARS, EXPLAIN_ENV, explain_passthrough,
 };
 pub use adapters::{
-    adapter_for_name, clamp_baseline_mtime, CacheAdapter, CacheOriginMeta, CargoAdapter,
+    adapter_for_name, clamp_baseline_mtime, raw_toolchain, CacheAdapter, CacheOriginMeta, CargoAdapter,
     NinjaAdapter, NodeAdapter, NoopAdapter, RelocateContext, RelocateReport,
     CACHE_META_FILE,
 };
@@ -1774,7 +1774,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         let platform = PlatformKey::current("gn-empty-test");
         let head = format!("{:040x}", 1);
         let stage = |origin: Option<&CacheOriginMeta>| CacheManager::stage_cache(
-            &repo, &head, "graph", &root.join(rel), "gn", &platform, Some(&root), Some(rel), origin, &mut Default::default()).unwrap();
+            &repo, &head, "graph", &root.join(rel), "gn", &platform, Some(&root), Some(rel), origin, None, &mut Default::default()).unwrap();
         let skip = |origin| match stage(Some(&origin)) { SaveOutcome::Skipped(s) => (s.reason, s.origin_commit), out => panic!("{out:?}") };
         assert!(matches!(stage(None), SaveOutcome::Published(_)));
         assert_eq!(skip(CacheOriginMeta::selected("gn", Some(&platform), rel)), (SkipReason::Unknown, None));
@@ -1802,7 +1802,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         write_file_all(&src.join("artifact.bin"), b"new");
         let saved = CacheManager::save_seed(&repo, &new, "target", &src, "none", &platform).unwrap();
         write_file_all(&src.join("artifact.bin"), b"replacement");
-        let SaveOutcome::Published(replacement) = CacheManager::stage_cache(&repo, &old, "target", &src, "none", &platform, None, None, None, &mut Default::default()).unwrap() else { panic!() };
+        let SaveOutcome::Published(replacement) = CacheManager::stage_cache(&repo, &old, "target", &src, "none", &platform, None, None, None, None, &mut Default::default()).unwrap() else { panic!() };
 
         // Hold the writer lock: eviction reads its victims, then waits to delete them.
         let mut conn = repo.db.connect().unwrap();

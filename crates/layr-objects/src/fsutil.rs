@@ -8,35 +8,18 @@ pub const EXT_SUPER_MAGIC: i64 = 0xEF53;
 pub const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
 pub const XFS_SUPER_MAGIC: i64 = 0x5846_5342;
 pub const ZFS_SUPER_MAGIC: i64 = 0x2FC1_2FC1;
-pub const OVERLAYFS_SUPER_MAGIC: i64 = 0x794C_7630;
-
-/// How long the `ctime` of a filesystem's files can stand for their content.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum CtimeScope {
-    /// Only while one mount stays mounted. overlayfs gives a written file the upper layer's
-    /// `ctime`, but another mount can take its device number and show other lower files under
-    /// the same keys. This also needs immutable lower layers and an upper layer whose driver
-    /// keeps `ctime` for mapped writes (not tmpfs).
-    Mount,
-    /// Across commands: the kernel driver advances `ctime` on every write, mapped writes included.
-    Durable,
-}
 
 #[cfg(target_os = "linux")]
-fn statfs_scope(st: &libc::statfs) -> Option<CtimeScope> {
-    match st.f_type as i64 {
-        EXT_SUPER_MAGIC | BTRFS_SUPER_MAGIC | XFS_SUPER_MAGIC | ZFS_SUPER_MAGIC => Some(CtimeScope::Durable),
-        OVERLAYFS_SUPER_MAGIC => Some(CtimeScope::Mount),
-        _ => None,
-    }
+fn statfs_trusted_ctime(st: &libc::statfs) -> bool {
+    matches!(st.f_type as i64, EXT_SUPER_MAGIC | BTRFS_SUPER_MAGIC | XFS_SUPER_MAGIC | ZFS_SUPER_MAGIC)
 }
 
 #[cfg(target_os = "macos")]
-fn statfs_scope(st: &libc::statfs) -> Option<CtimeScope> {
+fn statfs_trusted_ctime(st: &libc::statfs) -> bool {
     let name = unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) }
         .to_string_lossy()
         .to_ascii_lowercase();
-    matches!(name.as_str(), "apfs" | "hfs").then_some(CtimeScope::Durable)
+    matches!(name.as_str(), "apfs" | "hfs")
 }
 
 /// Where a stat was read: an open descriptor, or a path.
@@ -46,11 +29,11 @@ pub enum StatAt<'a> {
     Path(&'a Path),
 }
 
-/// How long `ctime` on the filesystem of `at` stands for content. `None`: the kernel does not
-/// keep it for every content write (FUSE, network filesystems, and tmpfs, whose mapped writes
-/// keep both times). A descriptor is asked directly, so the answer is about the opened object.
+/// Whether `ctime` on the filesystem of `at` stands for content across commands: the kernel driver
+/// advances `ctime` on every write, mapped writes included (not FUSE, network mounts, overlayfs, or
+/// tmpfs). A descriptor is asked directly, so the answer is about the opened object.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn ctime_scope(at: StatAt<'_>) -> Option<CtimeScope> {
+pub fn has_trusted_ctime(at: StatAt<'_>) -> bool {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::AsRawFd;
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
@@ -58,43 +41,44 @@ pub fn ctime_scope(at: StatAt<'_>) -> Option<CtimeScope> {
     let rc = match at {
         StatAt::File(file) => unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) },
         StatAt::Path(path) => {
-            let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+            let Some(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()).ok() else { return false };
             unsafe { libc::statfs(cpath.as_ptr(), &mut st) }
         }
     };
-    if rc == 0 { statfs_scope(&st) } else { None }
+    rc == 0 && statfs_trusted_ctime(&st)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn ctime_scope(_at: StatAt<'_>) -> Option<CtimeScope> {
-    None
-}
-
-/// Whether `ctime` on the filesystem of `at` stands for content across commands.
-pub fn has_trusted_ctime(at: StatAt<'_>) -> bool {
-    ctime_scope(at) == Some(CtimeScope::Durable)
+pub fn has_trusted_ctime(_at: StatAt<'_>) -> bool {
+    false
 }
 
 pub fn path_has_trusted_ctime(path: &Path) -> bool {
     has_trusted_ctime(StatAt::Path(path))
 }
 
-/// A reading of the file clock on `file`'s filesystem: setting the object's access time to itself
-/// advances its `ctime` to the clock. Every later write on that filesystem gets a `ctime` at or
-/// after it. The object is touched twice: a kernel with multigrain timestamps gives the first
-/// touch the time of the latest write to any file, and the second one, after the first was read,
-/// a strictly newer time. With a coarse clock, writes in the same tick keep the marker's time.
-/// On overlayfs the touch copies the object up, so the marker reads the upper layer's clock,
-/// which later writes use. `None` when the filesystem does not keep `ctime` for `scope`, or the
-/// object cannot be touched.
-pub fn ctime_marker(file: &File, scope: CtimeScope) -> Option<FileStatKey> {
-    if ctime_scope(StatAt::File(file)) < Some(scope) { return None; }
+fn touch_atime_marker(file: &File) -> Option<FileStatKey> {
     for _ in 0..2 {
         let accessed = file.metadata().ok()?.accessed().ok()?;
         file.set_times(std::fs::FileTimes::new().set_accessed(accessed)).ok()?;
     }
     let marker = FileStatKey::of(&file.metadata().ok()?);
     (marker.ctime_secs > 0).then_some(marker)
+}
+
+/// A reading of the file clock on `file`'s filesystem: setting the object's access time to itself
+/// advances its `ctime` to the clock. Touched twice to defeat Linux multigrain timestamps. `None`
+/// when the filesystem does not keep durable `ctime`, or the object cannot be touched.
+pub fn ctime_marker(file: &File) -> Option<FileStatKey> {
+    if !has_trusted_ctime(StatAt::File(file)) { return None; }
+    touch_atime_marker(file)
+}
+
+/// A reading of the `ctime` clock on `path`'s filesystem (works on any writable POSIX filesystem
+/// including ext4, btrfs, apfs, tmpfs, overlayfs, and LayrFS).
+pub fn fs_clock_marker(path: &Path) -> Option<(i64, u32)> {
+    let m = touch_atime_marker(&File::open(path).ok()?)?;
+    u32::try_from(m.ctime_nanos).ok().filter(|&ns| ns < 1_000_000_000).map(|ns| (m.ctime_secs, ns))
 }
 
 /// Set the `mtime` of `file` and check the filesystem kept exactly that time. A later output time
@@ -276,7 +260,7 @@ mod tests {
         let file = dir.join("f");
         for _ in 0..100 {
             std::fs::write(&file, b"x").unwrap();
-            let Some(marker) = ctime_marker(&File::open(&dir).unwrap(), CtimeScope::Durable) else { break };
+            let Some(marker) = ctime_marker(&File::open(&dir).unwrap()) else { break };
             // A coarse clock can give both the same tick, which `before` rejects.
             let earlier = FileStatKey::of(&std::fs::metadata(&file).unwrap());
             assert!(earlier.before(&marker) || (earlier.ctime_secs, earlier.ctime_nanos) == (marker.ctime_secs, marker.ctime_nanos));

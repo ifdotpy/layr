@@ -1013,12 +1013,15 @@ pub(crate) fn apply_project_meta_checked(
         Repo::record_synced_refs_tx(tx, source, &before_refs, &moved)?;
 
         for ce in &req.cache_entries {
+            let sibling = ce.toolchain.strip_prefix("v3/").map(str::to_owned).unwrap_or_else(|| format!("v3/{}", ce.toolchain));
+            tx.execute("DELETE FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain=?5 AND created_at<=?6",
+                params![ce.commit_oid, ce.cache_name, ce.os, ce.arch, sibling, ce.created_at])?;
             tx.execute(
                 "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(commit_oid, cache_name, os, arch, toolchain) DO UPDATE SET
                    tree_id = excluded.tree_id, baseline_mtime = excluded.baseline_mtime, bytes = excluded.bytes,
-                   last_used_at = MAX(cache_entries.last_used_at, excluded.last_used_at)",
+                   created_at = MAX(cache_entries.created_at, excluded.created_at), last_used_at = MAX(cache_entries.last_used_at, excluded.last_used_at)",
                 params![ce.commit_oid, ce.cache_name, ce.os, ce.arch, ce.toolchain, ce.tree_id, ce.baseline_mtime, ce.bytes as i64, ce.created_at, ce.last_used_at],
             )?;
             resp.accepted_caches += 1;

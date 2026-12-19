@@ -507,7 +507,7 @@ fn undo_land_and_warm_run_work_obey_cost_contracts() {
         .unwrap();
     assert_cost!(run_cold, { ObjectsWritten <= 1, ObjectBytesWritten <= 128, BytesHashed <= 1024, DbOpens <= 64 });
     // A native work slot is reused only where the run's writes can be watched (not on tmpfs).
-    if layr_objects::fsutil::ctime_scope(layr_objects::fsutil::StatAt::Path(&fx.main)).is_none() {
+    if !layr_objects::fsutil::path_has_trusted_ctime(&fx.main) {
         let (cold_out, run_second) = fx
             .layr(&fx.main, ["run", "--work", "--", "sh", "-c", "test ! -e target/debug/dep.rlib && echo cold"])
             .measure()

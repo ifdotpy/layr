@@ -1,5 +1,5 @@
 use crate::crypto::LayerKey;
-use crate::fsutil::{ctime_marker, has_trusted_ctime, CtimeScope, FileStatKey, StatAt};
+use crate::fsutil::{ctime_marker, has_trusted_ctime, FileStatKey, StatAt};
 use crate::git_codec::{decode_loose_git, encode_loose_git, GitObjKind};
 use crate::id::{GitOid, ObjectId};
 use anyhow::{anyhow, bail, Context, Result};
@@ -638,7 +638,7 @@ impl ObjectPool {
         // Without a marker, a settled key on the directory's own device, if its filesystem keeps
         // `ctime` across commands. overlayfs keeps it only for one mount, so it gets no rows.
         let opened = fs::File::open(dir).ok();
-        let marker = opened.as_ref().and_then(|d| ctime_marker(d, CtimeScope::Durable));
+        let marker = opened.as_ref().and_then(ctime_marker);
         let durable_dev = opened.filter(|d| marker.is_none() && has_trusted_ctime(StatAt::File(d))).and_then(|d| Some(FileStatKey::of(&d.metadata().ok()?).dev));
         let trust = |stat: &FileStatKey| match &marker {
             Some(marker) => stat.before(marker),

@@ -54,7 +54,7 @@ impl CacheAdapter for NodeAdapter {
         let old_root = ctx.old_root.clone();
 
         // 1. The lockfiles and manifests from the root to the cache, and the manager, are unchanged.
-        verify_lockfile(self.0, &ctx.new_root, &ctx.cache_rel_path, ctx.origin.as_ref().and_then(|m| m.lockfile_hash.as_deref()))?;
+        verify_lockfile(self.0, &ctx.new_root, &ctx.cache_rel_path, ctx.origin.as_ref())?;
 
         // 2. Re-point links that leave the cache, then verify every link resolves. Absolute links
         //    under the old root move to the new root. Relative links that climb out of the cache

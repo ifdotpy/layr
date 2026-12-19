@@ -263,15 +263,15 @@ fn an_empty_save_seeds_a_manual_build(backend: Backend) {
 }
 layr_testkit::backends!(empty_seed, [plain, btrfs, overlayfs], an_empty_save_seeds_a_manual_build);
 
-/// A source rewritten for a build and reverted (updating its mtime) is captured as an obligation
-/// on every filesystem, so a fork rebuilds from it cleanly.
+/// A source rewritten for a build and put back with its old bytes and time (`touch -r`) is still
+/// captured via `ctime`, so a fork rebuilds from it cleanly.
 fn a_put_back_input_is_written(backend: Backend) {
     let Some(p) = Project::ninja("put-back", backend) else { return };
     p.ok(&["snap", "-m", "A"]);
     p.ok(&["cache", "warm", "graph"]);
     p.build(&p.main);
     let put_back = Command::new("sh").current_dir(&p.main)
-        .args(["-c", "cp -p input ref && echo Z >input && ninja -C out && sleep 0.02 && cat ref >input && rm ref"]).output().unwrap();
+        .args(["-c", "cp -p input ref && echo Z >input && ninja -C out && cat ref >input && touch -r ref input && rm ref"]).output().unwrap();
     assert!(put_back.status.success(), "{put_back:?}");
     assert_eq!(fs::read_to_string(p.main.join("out/result")).unwrap(), "Z\n");
     let save: serde_json::Value = serde_json::from_str(&p.ok(&["--json", "cache", "save", "graph"])).unwrap();
@@ -283,8 +283,10 @@ fn a_put_back_input_is_written(backend: Backend) {
 }
 layr_testkit::backends!(put_back, [plain, btrfs, overlayfs], a_put_back_input_is_written);
 
-/// A command that modifies a tracked source input during a saving run leaves that input recorded
-/// as an obligation so a fork rebuilds from HEAD.
+/// A command that moves a source directory away, builds from a replacement, and moves it back
+/// leaves every original file's mtime unchanged, but `src`'s `ctime` advances so every tracked
+/// input beneath `src` is recorded as an obligation and rebuilt on fork. A symlink naming a file
+/// the build writes (`config -> generated`) stays clean.
 fn a_directory_moved_and_put_back_is_written(backend: Backend) {
     let Some(p) = Project::checked("moved-dir", backend, "src/input") else { return };
     fs::create_dir(p.main.join("src")).unwrap();
@@ -293,7 +295,7 @@ fn a_directory_moved_and_put_back_is_written(backend: Backend) {
     p.ok(&["snap", "-m", "A"]);
     let (run, skipped) = p.run(&["--save-caches", "--", "sh", "-c", &format!("{} && echo new >generated", ninja_build("src/input"))]);
     assert!(skipped.is_empty() && p.rows() == 1, "{run}");
-    let dance = "echo Z >src/input && ninja -C out";
+    let dance = "mv src ref && mkdir src && echo Z >src/input && ninja -C out && rm -r src && mv ref src";
     let (run, skipped) = p.run(&["--save-caches", "--", "sh", "-c", dance]);
     assert!(skipped.is_empty(), "{run}");
     let (outcome, result) = p.fork("next", &[]);
@@ -373,28 +375,65 @@ fn a_graph_is_not_published_as_an_image() {
     assert_eq!((&both["saved"][0]["image"], &both["saved"][0]["image_skipped"]), (&serde_json::Value::Null, &"image".into()), "{both}");
 }
 
-/// Backward-compatibility smoke check: `layr-rustc` passthrough, `layr cache retest`,
-/// `layr cache sweep <name>`, and `layr cache stats --json` preserve 2.15.1 interfaces.
+/// The client mounts an image by name only from a daemon that advertises `raw_images_by_name`.
 #[test]
 fn a_mount_by_name_needs_a_daemon_that_attaches_only_raw_images() {
+    use std::io::{Read, Write};
+    let p = Project::new("legacy-daemon", Backend::Plain, "");
+    let socket = std::path::PathBuf::from(format!("/tmp/layr-node-{}-{}.sock", std::process::id(), p.sb.home().display().to_string().len()));
+    let _ = fs::remove_file(&socket);
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let daemon = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for stream in listener.incoming().take(1) {
+            let mut stream = stream.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            requests.push(String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or_default().to_owned());
+            let body = r#"{"status":"ok","version":"2.14.5","active_ro_trees":0,"active_pod_mounts":0,"mem_hits":0,"nvme_hits":0,"remote_fetches":0,"bytes_fetched":0,"nvme_pool_bytes":0}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        }
+        requests
+    });
+    fs::create_dir_all(p.main.join("target")).unwrap();
+    fs::write(p.main.join("target/own"), "own").unwrap();
+    let socket_arg = socket.to_string_lossy().into_owned();
+    let workspace = p.main.to_string_lossy().into_owned();
+    let out = p.sb.layr(layr_bin(), Some(&p.main), ["-p", "demo", "node", "mount", "--socket", &socket_arg, "--workspace", &workspace, "--pod-id", "pod"]).run().unwrap();
+    assert!(!out.success && out.stderr.contains("--tree-id"), "{}\n{}", out.stdout, out.stderr);
+    assert_eq!(daemon.join().unwrap(), ["GET /v1/health HTTP/1.1"]);
+    assert_eq!(fs::read_to_string(p.main.join("target/own")).unwrap(), "own");
+    fs::remove_file(socket).unwrap();
+}
+
+/// Backward-compatibility smoke check: `layr-rustc` passthrough, `layr cache retest` (from a
+/// subdirectory, emitting `hash`), `layr cache sweep <name>`, and `layr cache stats --json`
+/// (all 7 `rustc_cache` counters) preserve 2.15.1 interfaces.
+#[test]
+fn deprecated_cli_shims_and_json_shapes_stay_compatible() {
     let p = Project::new("compat-shims", Backend::Plain, "");
+    fs::create_dir_all(p.main.join("sub")).unwrap();
+    fs::write(p.main.join("root-marker"), "ok").unwrap();
     p.ok(&["snap", "-m", "A"]);
     // `layr-rustc` multicall passthrough executes its compiler argument transparently.
     let rustc_link = p.sb.home().join("layr-rustc");
     std::os::unix::fs::symlink(layr_bin(), &rustc_link).unwrap();
     let out = p.sb.cmd(&rustc_link, Some(&p.main), ["sh", "-c", "echo rustc-pass-ok"]).run().unwrap();
     assert!(out.success && out.stdout.trim() == "rustc-pass-ok", "{}\n{}", out.stdout, out.stderr);
-    // `layr cache retest` runs the command uncached with exit code preserved.
-    let rt = p.sb.layr(layr_bin(), Some(&p.main), ["--json", "cache", "retest", "t1", "--", "sh", "-c", "echo rt-ok"]).run().unwrap();
+    // `layr cache retest` from a subdirectory runs in the selected line root and emits string `hash`.
+    let rt = p.sb.layr(layr_bin(), Some(&p.main.join("sub")), ["--json", "cache", "retest", "t1", "--input", "root-marker", "--", "sh", "-c", "test -f root-marker && echo rt-ok"]).run().unwrap();
     assert!(rt.success, "{}\n{}", rt.stdout, rt.stderr);
     let rtj: serde_json::Value = serde_json::from_str(&rt.stdout).unwrap();
     assert_eq!((rtj["test_name"].as_str(), rtj["cached_pass"].as_bool(), rtj["exit_code"].as_i64()), (Some("t1"), Some(false), Some(0)));
+    assert!(rtj["hash"].as_str().is_some_and(|h| !h.is_empty()), "{rtj}");
     // `layr cache sweep <name> --json` accepts positional name and emits `caches: []`.
     let sw: serde_json::Value = serde_json::from_str(&p.ok(&["--json", "cache", "sweep", "cargo"])).unwrap();
     assert_eq!(sw["caches"], serde_json::json!([]));
-    // `layr cache stats --json` preserves `rustc_cache` and `caches.retest_cache_count`.
+    // `layr cache stats --json` preserves all 7 `rustc_cache` counters and `caches.retest_cache_count`.
     let st: serde_json::Value = serde_json::from_str(&p.ok(&["--json", "cache", "stats"])).unwrap();
-    assert_eq!(st["rustc_cache"]["hits"], 0);
+    for k in ["hits", "misses", "passthroughs", "stored_entries", "stored_bytes", "remote_hits", "remote_errors"] {
+        assert_eq!(st["rustc_cache"][k], 0, "missing rustc_cache.{k}: {st}");
+    }
     assert_eq!(st["caches"]["retest_cache_count"], 0);
 }
 

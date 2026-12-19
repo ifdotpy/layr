@@ -132,8 +132,8 @@ runs:
             if [ "${INPUT_ENABLE_CC}" = "true" ] || [ "${INPUT_ENABLE_RUSTC}" = "true" ]; then
               CC_DIR="${RUNNER_TEMP:-$HOME}/layr-cc-bin"
               mkdir -p "${CC_DIR}"
-              [ "${INPUT_ENABLE_CC}" = "true" ] && ln -sf "${PRE}" "${CC_DIR}/layr-cc"
-              [ "${INPUT_ENABLE_RUSTC}" = "true" ] && ln -sf "${PRE}" "${CC_DIR}/layr-rustc"
+              if [ "${INPUT_ENABLE_CC}" = "true" ]; then ln -sf "${PRE}" "${CC_DIR}/layr-cc"; fi
+              if [ "${INPUT_ENABLE_RUSTC}" = "true" ]; then ln -sf "${PRE}" "${CC_DIR}/layr-rustc"; fi
               echo "${CC_DIR}" >> "${GITHUB_PATH}"
             fi
           fi
@@ -200,9 +200,9 @@ runs:
         INPUT_COMMAND: ${{ inputs.command }}
         INPUT_EXIT_CODE: ${{ inputs.exit-code }}
         INPUT_NOTES: ${{ inputs.notes }}
+        LAYR_BIN: ${{ steps.install.outputs.layr-bin }}
       run: |
         set -euo pipefail
-        LAYR_BIN="${{ steps.install.outputs.layr-bin }}"
         POD_ID="${INPUT_POD_ID}"
         STATE_ID="${INPUT_FROM_STATE}"
         USE_LAYR="false"
@@ -259,14 +259,16 @@ runs:
                   fi
                 fi
                 FALLBACK_CACHE="${CACHE%-erofs}"
+                FETCH_EXTRA=()
+                if [ -n "${INPUT_TARGET_PATH}" ]; then FETCH_EXTRA+=(--cache-path "${INPUT_TARGET_PATH}"); fi
                 if [ -n "${PEER_URL}" ]; then
-                  if OUT="$("${LAYR_BIN}" -p "${INPUT_PROJECT}" cache fetch-warm "${FALLBACK_CACHE}" --remote "${PEER_URL}" --workspace "${INPUT_WORKSPACE}" 2>&1)"; then
+                  if OUT="$("${LAYR_BIN}" -p "${INPUT_PROJECT}" cache fetch-warm "${FALLBACK_CACHE}" --remote "${PEER_URL}" --workspace "${INPUT_WORKSPACE}" "${FETCH_EXTRA[@]}" 2>&1)"; then
                     echo "${OUT}"
                     if printf '%s\n' "${OUT}" | grep -Fq "warm_hit=true"; then USE_LAYR="true"; BACKEND="peer"; continue; fi
                   fi
                 fi
                 if [ -n "${S3_URL}" ]; then
-                  if OUT="$("${LAYR_BIN}" -p "${INPUT_PROJECT}" cache fetch-warm "${FALLBACK_CACHE}" --remote "${S3_URL}" --workspace "${INPUT_WORKSPACE}" 2>&1)"; then
+                  if OUT="$("${LAYR_BIN}" -p "${INPUT_PROJECT}" cache fetch-warm "${FALLBACK_CACHE}" --remote "${S3_URL}" --workspace "${INPUT_WORKSPACE}" "${FETCH_EXTRA[@]}" 2>&1)"; then
                     echo "${OUT}"
                     if printf '%s\n' "${OUT}" | grep -Fq "warm_hit=true"; then USE_LAYR="true"; BACKEND="s3"; continue; fi
                   fi

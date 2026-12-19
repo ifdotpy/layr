@@ -324,10 +324,7 @@ pub struct LayrFuseFs {
     attr_ttl: Duration,
     use_uring_requested: bool,
     negotiated_no_opendir: AtomicBool,
-    negotiated_direct_io_mmap: AtomicBool,
     negotiated_uring: AtomicBool,
-    notifier: Arc<std::sync::OnceLock<Notifier>>,
-    write_inval_tx: std::sync::OnceLock<std::sync::mpsc::SyncSender<(u64, i64, i64)>>,
     dir_cursors: DirCursorCache,
 }
 
@@ -347,7 +344,7 @@ impl std::fmt::Debug for LayrFuseFs {
 
 impl LayrFuseFs {
     /// Construct a new [`LayrFuseFs`] adapter over `vfs`.
-    fn new(vfs: Arc<LineVfs>, cfg: FuseMountConfig, use_uring_requested: bool, notifier: Arc<std::sync::OnceLock<Notifier>>) -> Self {
+    fn new(vfs: Arc<LineVfs>, cfg: FuseMountConfig, use_uring_requested: bool) -> Self {
         let attr_ttl = Duration::from_secs(cfg.attr_ttl_secs);
         Self {
             vfs,
@@ -355,10 +352,7 @@ impl LayrFuseFs {
             attr_ttl,
             use_uring_requested,
             negotiated_no_opendir: AtomicBool::new(false),
-            negotiated_direct_io_mmap: AtomicBool::new(false),
             negotiated_uring: AtomicBool::new(false),
-            notifier,
-            write_inval_tx: std::sync::OnceLock::new(),
             dir_cursors: DirCursorCache::new(DIR_CURSOR_CACHE_CAPACITY),
         }
     }
@@ -368,35 +362,14 @@ impl LayrFuseFs {
         &self.vfs
     }
 
-    /// Writable handles use `FOPEN_DIRECT_IO` when the kernel negotiated `FUSE_DIRECT_IO_ALLOW_MMAP`
-    /// (Linux 6.6+), and page-cached handles with short/failed-write invalidation on older kernels.
-    fn file_open_flags_for(open_flags: i32, direct_io_mmap: bool) -> FopenFlags {
-        if direct_io_mmap && open_flags & libc::O_ACCMODE != libc::O_RDONLY {
+    /// Writable handles use `FOPEN_DIRECT_IO` (with `FUSE_DIRECT_IO_ALLOW_MMAP` negotiated at init)
+    /// so every write goes directly to the VFS without kernel page-cache staleness.
+    fn file_open_flags(open_flags: i32) -> FopenFlags {
+        if open_flags & libc::O_ACCMODE != libc::O_RDONLY {
             FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_DIRECT_IO
         } else {
             FopenFlags::FOPEN_KEEP_CACHE
         }
-    }
-
-    fn file_open_flags(&self, open_flags: i32) -> FopenFlags {
-        Self::file_open_flags_for(open_flags, self.negotiated_direct_io_mmap.load(Ordering::Acquire))
-    }
-
-    /// On kernels without `FUSE_DIRECT_IO_ALLOW_MMAP`, asynchronously invalidate cached pages
-    /// covered by a short or failed write without blocking the FUSE worker thread.
-    fn invalidate_written_range(&self, ino: u64, offset: u64, len: usize) {
-        if len == 0 { return; }
-        let Some(notifier) = self.notifier.get().cloned() else { return };
-        let tx = self.write_inval_tx.get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, i64, i64)>(256);
-            let _ = std::thread::Builder::new().name("layr-fuse-inval".into()).spawn(move || {
-                while let Ok((ino, off, len)) = rx.recv() {
-                    let _ = ignore_inval_err(notifier.inval_inode(INodeNo(ino), off, len));
-                }
-            });
-            tx
-        });
-        let _ = tx.try_send((ino, i64::try_from(offset).unwrap_or(0), i64::try_from(len).unwrap_or(0)));
     }
 
     /// Convert a `layr-vfs-core` [`FileAttr`] into a `fuser::FileAttr` guaranteeing
@@ -512,12 +485,8 @@ impl Filesystem for LayrFuseFs {
         let _ = config.set_max_readahead(MAX_IO_SIZE);
 
         // Every open reaches `open`, which picks the handle's cache mode (no `FUSE_NO_OPEN_SUPPORT`).
-        if caps.contains(InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP) {
-            let _ = config.add_capabilities(InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP);
-            self.negotiated_direct_io_mmap.store(true, Ordering::Release);
-        } else {
-            eprintln!("layr-vfs-fuse: kernel lacks FUSE_DIRECT_IO_ALLOW_MMAP; falling back to page-cached writable handles with short-write invalidation");
-        }
+        require_direct_io_mmap(caps)?;
+        let _ = config.add_capabilities(InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP);
 
         if caps.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT) {
             let _ = config.add_capabilities(InitFlags::FUSE_NO_OPENDIR_SUPPORT);
@@ -676,7 +645,7 @@ impl Filesystem for LayrFuseFs {
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
         let writable = (flags.0 & libc::O_ACCMODE) != libc::O_RDONLY;
         if writable { self.vfs.mark_ino_dirty_for_open(ino.0); }
-        reply.opened(FileHandle(u64::from(writable)), self.file_open_flags(flags.0));
+        reply.opened(FileHandle(u64::from(writable)), Self::file_open_flags(flags.0));
     }
 
     fn read(
@@ -695,10 +664,11 @@ impl Filesystem for LayrFuseFs {
             return;
         }
 
-        // Fast path for upper files: positional read into reusable thread-local buffer
-        // (zero `vec![0u8; 1MiB]` per call!).
+        // Fast path for upper files: sample the fd-cache generation BEFORE looking up `upper_abs`
+        // so a concurrent CoW/truncate cannot publish a frozen descriptor under the new generation.
+        let fd_gen = self.vfs.fd_cache().inval_gen();
         if let Some((upper_abs, _)) = self.vfs.upper_file_for_ino(ino.0) {
-            if let Ok(file) = self.vfs.fd_cache().get_or_open_read(ino.0, &upper_abs) {
+            if let Ok(file) = self.vfs.fd_cache().get_or_open_read_checked(ino.0, &upper_abs, fd_gen) {
                 // Confirm no concurrent CoW epoch transition swapped `upper_abs` while opening,
                 // and clamp to the freshly read committed size.
                 if let Some((p, file_size)) = self.vfs.upper_file_for_ino(ino.0) && p == upper_abs {
@@ -770,18 +740,8 @@ impl Filesystem for LayrFuseFs {
         }
 
         match self.vfs.write(ino.0, offset, data) {
-            Ok(written) => {
-                if written < data.len() && !self.negotiated_direct_io_mmap.load(Ordering::Acquire) {
-                    self.invalidate_written_range(ino.0, offset.saturating_add(written as u64), data.len() - written);
-                }
-                reply.written(u32::try_from(written).unwrap_or(u32::MAX));
-            }
-            Err(e) => {
-                if !self.negotiated_direct_io_mmap.load(Ordering::Acquire) {
-                    self.invalidate_written_range(ino.0, offset, data.len());
-                }
-                reply.error(vfs_err_to_errno(e));
-            }
+            Ok(written) => reply.written(u32::try_from(written).unwrap_or(u32::MAX)),
+            Err(e) => reply.error(vfs_err_to_errno(e)),
         }
     }
 
@@ -1049,7 +1009,7 @@ impl Filesystem for LayrFuseFs {
                     &fuse_attr,
                     Generation(attr.generation),
                     FileHandle(u64::from(writable)),
-                    self.file_open_flags(flags),
+                    Self::file_open_flags(flags),
                 );
             }
             Err(e) => reply.error(vfs_err_to_errno(e)),
@@ -1166,8 +1126,7 @@ impl FuseHub {
         let mut mount_cfg = cfg.clone();
         mount_cfg.allow_other = try_allow_other;
         let fuser_cfg = build_fuser_config(&name, try_allow_other);
-        let notifier_slot = Arc::new(std::sync::OnceLock::new());
-        let fs_adapter = LayrFuseFs::new(vfs.clone(), mount_cfg, want_uring, notifier_slot.clone());
+        let fs_adapter = LayrFuseFs::new(vfs.clone(), mount_cfg, want_uring);
         let session = match Session::new(fs_adapter, &cfg.mount_point, &fuser_cfg) {
             Ok(session) => session,
             Err(err) if try_allow_other && is_permission_denied(&err) => {
@@ -1177,7 +1136,7 @@ impl FuseHub {
                 let mut fallback_cfg = cfg.clone();
                 fallback_cfg.allow_other = false;
                 let fallback_fuser_cfg = build_fuser_config(&name, false);
-                let fallback_adapter = LayrFuseFs::new(vfs.clone(), fallback_cfg, want_uring, notifier_slot.clone());
+                let fallback_adapter = LayrFuseFs::new(vfs.clone(), fallback_cfg, want_uring);
                 Session::new(fallback_adapter, &cfg.mount_point, &fallback_fuser_cfg)
                     .with_context(|| {
                         format!(
@@ -1194,7 +1153,6 @@ impl FuseHub {
             }
         };
         let notifier = session.notifier();
-        let _ = notifier_slot.set(notifier.clone());
         let mut bg = session.spawn().with_context(|| {
             format!(
                 "failed to spawn FUSE session thread for line '{name}' at {}",
@@ -1449,6 +1407,15 @@ impl Drop for FuseHub {
             if let Some(s) = m.session.as_mut() { s.disarm_mount(); }
         }
     }
+}
+
+/// A writable handle needs direct I/O that programs can still map: without it, the kernel would
+/// cache bytes the core refused, and a save could take them. Such a kernel gets no writable mount.
+fn require_direct_io_mmap(caps: InitFlags) -> io::Result<()> {
+    if caps.contains(InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP) { return Ok(()); }
+    Err(io::Error::new(io::ErrorKind::Unsupported, "this kernel's FUSE lacks FUSE_DIRECT_IO_ALLOW_MMAP (Linux 6.6 or later), \
+        which live lines need to keep written bytes coherent; upgrade the kernel, or use a native checkout \
+        (`layr line new <name> --attach <dir>`)"))
 }
 
 fn wait_until_mount_ready(mount_point: &Path) -> Result<()> {
@@ -2306,11 +2273,13 @@ mod tests {
     }
 
     #[test]
-    fn writable_open_flags_depend_on_negotiated_direct_io_mmap() {
-        assert_eq!(LayrFuseFs::file_open_flags_for(libc::O_RDWR, true), FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_DIRECT_IO);
-        assert_eq!(LayrFuseFs::file_open_flags_for(libc::O_RDWR, false), FopenFlags::FOPEN_KEEP_CACHE);
-        assert_eq!(LayrFuseFs::file_open_flags_for(libc::O_RDONLY, true), FopenFlags::FOPEN_KEEP_CACHE);
-        assert_eq!(LayrFuseFs::file_open_flags_for(libc::O_RDONLY, false), FopenFlags::FOPEN_KEEP_CACHE);
+    fn writable_mounts_require_direct_io_mmap() {
+        let err = require_direct_io_mmap(InitFlags::empty()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("FUSE_DIRECT_IO_ALLOW_MMAP"), "{err}");
+        require_direct_io_mmap(InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP).unwrap();
+        assert_eq!(LayrFuseFs::file_open_flags(libc::O_RDWR), FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_DIRECT_IO);
+        assert_eq!(LayrFuseFs::file_open_flags(libc::O_RDONLY), FopenFlags::FOPEN_KEEP_CACHE);
     }
 
     #[test]
@@ -2761,5 +2730,38 @@ mod tests {
         .unwrap_err();
         assert!(err2.contains("boom"), "{err2}");
         assert!(t1.elapsed() < Duration::from_secs(1), "stderr drain hung: {:?}", t1.elapsed());
+    }
+
+    /// Regression for the FUSE read fast-path generation race: capturing `inval_gen()` BEFORE
+    /// `upper_file_for_ino` ensures a concurrent checkpoint + truncate cannot let a slow reader
+    /// publish the frozen epoch's descriptor under the new generation.
+    #[test]
+    fn fuse_read_checked_generation_rejects_frozen_descriptor_after_truncate() {
+        let dir = std::env::temp_dir().join(format!("layr-fuse-fdgen-{}", rand::random::<u64>()));
+        let pool = layr_objects::ObjectPool::open(dir.join("pool")).unwrap();
+        let tc = Arc::new(layr_vfs_core::TreeCache::new());
+        let vfs = LineVfs::open(layr_vfs_core::LineConfig::new("a", dir.join("st"), pool, tc, vec![], 1_700_000_000)).unwrap();
+        let attr = vfs.create(layr_vfs_core::ROOT_INO, "f", 0o644).unwrap();
+        vfs.write(attr.ino, 0, b"OLD").unwrap();
+        vfs.checkpoint("cp").unwrap();
+
+        // Reader R1 samples fd_gen and upper path A BEFORE truncate.
+        let gen1 = vfs.fd_cache().inval_gen();
+        let (path_a, _) = vfs.upper_file_for_ino(attr.ino).unwrap();
+        // Concurrent truncate allocates path B and invalidates fd_cache.
+        vfs.setattr(attr.ino, layr_vfs_core::SetAttr { size: Some(0), ..Default::default() }).unwrap();
+        vfs.write(attr.ino, 0, b"NEW").unwrap();
+        // R1 opens A with stale gen1 -> must NOT be inserted into fd_cache.
+        let _ = vfs.fd_cache().get_or_open_read_checked(attr.ino, &path_a, gen1).unwrap();
+        // Reader R2 samples current gen2 and path B -> reads NEW, never OLD.
+        let gen2 = vfs.fd_cache().inval_gen();
+        let (path_b, _) = vfs.upper_file_for_ino(attr.ino).unwrap();
+        assert_ne!(path_a, path_b);
+        let fd_b = vfs.fd_cache().get_or_open_read_checked(attr.ino, &path_b, gen2).unwrap();
+        let mut buf = [0u8; 3];
+        fd_b.read_at(&mut buf, 0).unwrap();
+        assert_eq!(&buf, b"NEW");
+        vfs.unmount();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

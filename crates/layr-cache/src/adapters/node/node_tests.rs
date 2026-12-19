@@ -323,7 +323,7 @@ fn stage_cache_and_inferred_save_capture_nested_lockfile() {
     std::os::unix::fs::symlink(&managed, &nested_nm).unwrap();
     let stage = |src: &Path| CacheManager::stage_cache(
         &repo, &c1, "web_nm", src, "npm", &plat, Some(&ws), Some(Path::new("packages/web/node_modules")),
-        Some(&CacheOriginMeta::verified(&c1, "npm", &plat, Path::new("packages/web/node_modules"))), &mut InstallChecks::default(),
+        Some(&CacheOriginMeta::verified(&c1, "npm", &plat, Path::new("packages/web/node_modules"))), None, &mut InstallChecks::default(),
     ).unwrap();
     let SaveOutcome::Published(staged) = stage(&managed) else { panic!("linked") };
     let meta2 = read_meta(&staged.tree_id);
@@ -337,7 +337,7 @@ fn stage_cache_and_inferred_save_capture_nested_lockfile() {
     // 3. Ambiguous managed node save without an explicit workspace-relative path fails closed
     let out = CacheManager::stage_cache(
         &repo, &c1, "web_nm", &managed, "npm", &plat, Some(&ws), None, Some(&CacheOriginMeta::verified(&c1, "npm", &plat, Path::new(""))),
-        &mut InstallChecks::default(),
+        None, &mut InstallChecks::default(),
     ).unwrap();
     assert!(matches!(&out, SaveOutcome::Skipped(skip) if skip.reason == crate::SkipReason::Unverified), "{out:?}");
     let managed_backing = repo.project_dir.join("caches/main/web_nm");
@@ -363,7 +363,7 @@ fn directory_lockfile_and_unrecognized_managed_scope_fail_closed() {
     let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
     let out = CacheManager::stage_cache(
         &repo, &c1, "web_nm", &orphan_managed, "npm", &PlatformKey::for_adapter("npm"), None, None,
-        Some(&CacheOriginMeta::verified(&c1, "npm", &PlatformKey::for_adapter("npm"), Path::new(""))), &mut InstallChecks::default(),
+        Some(&CacheOriginMeta::verified(&c1, "npm", &PlatformKey::for_adapter("npm"), Path::new(""))), None, &mut InstallChecks::default(),
     ).unwrap();
     assert!(matches!(out, SaveOutcome::Skipped(_)), "{out:?}");
 }
@@ -452,4 +452,56 @@ fn marked_node_donor_requires_install_record_and_save_rejects_platform_relabel()
     fs::write(ws.join("package-lock.json"), bad_lock).unwrap();
     fs::write(nm.join(".package-lock.json"), bad_lock).unwrap();
     assert!(super::installed("npm", &ws, Path::new("node_modules"), &mut InstallChecks::default()).is_none());
+}
+
+#[test]
+fn legacy_npm_and_pnpm_verify_staged_modules_and_interop_identities() {
+    let dir = TempDirGuard::new("legacy-node-staged");
+    let ws = dir.0.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    // 1. Legacy npm restore into an EMPTY workspace checks `staged` packages, not `ws/node_modules`.
+    let lock = br#"{"lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/dep":{"version":"1.0.0"}}}"#;
+    fs::write(ws.join("package-lock.json"), lock).unwrap();
+    let staged_good = dir.0.join("staged-good");
+    fs::create_dir_all(staged_good.join("dep")).unwrap();
+    fs::write(staged_good.join(".package-lock.json"), lock).unwrap();
+    fs::write(staged_good.join("dep/package.json"), br#"{"name":"dep","version":"1.0.0"}"#).unwrap();
+    assert!(super::installed_at("npm", &ws, Path::new("node_modules"), &staged_good).is_some(),
+        "valid staged npm tree must verify even when workspace node_modules does not exist yet");
+
+    // 2. Populated workspace with dep@1 must NOT validate a corrupted staged tree holding dep@2.
+    fs::create_dir_all(ws.join("node_modules/dep")).unwrap();
+    fs::write(ws.join("node_modules/dep/package.json"), br#"{"name":"dep","version":"1.0.0"}"#).unwrap();
+    let staged_bad = dir.0.join("staged-bad");
+    fs::create_dir_all(staged_bad.join("dep")).unwrap();
+    fs::write(staged_bad.join(".package-lock.json"), lock).unwrap();
+    fs::write(staged_bad.join("dep/package.json"), br#"{"name":"dep","version":"2.0.0"}"#).unwrap();
+    assert!(super::installed_at("npm", &ws, Path::new("node_modules"), &staged_bad).is_none(),
+        "stale staged dep@2 must fail even when workspace node_modules has dep@1");
+
+    // 3. Legacy 2.15.x pnpm lockfile-only hash verifies cleanly alongside package.json, and symlink `.pnpm` is rejected.
+    let ws2 = dir.0.join("ws-pnpm");
+    fs::create_dir_all(&ws2).unwrap();
+    let plock = b"lockfileVersion: '9.0'\n";
+    fs::write(ws2.join("pnpm-lock.yaml"), plock).unwrap();
+    fs::write(ws2.join("package.json"), br#"{"name":"app","version":"1.0.0"}"#).unwrap();
+    let staged_pnpm = dir.0.join("staged-pnpm");
+    fs::create_dir_all(staged_pnpm.join(".pnpm")).unwrap();
+    fs::write(staged_pnpm.join(".pnpm/lock.yaml"), plock).unwrap();
+    let (v3_id, legacy_id) = super::installed_at("pnpm", &ws2, Path::new("node_modules"), &staged_pnpm).unwrap();
+    assert_ne!(v3_id, legacy_id, "v3 identity hashes package.json + lockfile while legacy hashes lockfile only");
+    let legacy_meta = CacheOriginMeta { version: 0, lockfile_hash: Some(legacy_id.clone()), ..Default::default() };
+    super::verify_lockfile("pnpm", &ws2, "node_modules", Some(&legacy_meta)).unwrap();
+    #[cfg(unix)]
+    {
+        let outside = dir.0.join("outside-pnpm");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("lock.yaml"), plock).unwrap();
+        let staged_esc = dir.0.join("staged-pnpm-esc");
+        fs::create_dir_all(&staged_esc).unwrap();
+        std::os::unix::fs::symlink(&outside, staged_esc.join(".pnpm")).unwrap();
+        assert!(super::installed_at("pnpm", &ws2, Path::new("node_modules"), &staged_esc).is_none(),
+            "symlinked .pnpm inside staged dir must be rejected");
+    }
 }

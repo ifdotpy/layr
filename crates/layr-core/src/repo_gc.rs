@@ -145,18 +145,23 @@ impl Repo {
         }
         // Prune work-slot stores belonging to closed/deleted lines.
         if let Some(caches) = self.validated_project_subdir("caches") && !dry_run {
+            let slots_root = caches.join(crate::WORK_SLOTS_DIR);
             let locks = |dir: &Path| fs::read_dir(dir).and_then(|rd| rd.map(|e| e.map(|e| e.path())).collect::<std::io::Result<BTreeSet<_>>>())
                 .ok().map(|paths| paths.into_iter().filter(|p| p.extension().is_some_and(|x| x == "lock")).collect::<BTreeSet<_>>());
-            for store in fs::read_dir(caches.join(crate::WORK_SLOTS_DIR)).into_iter().flatten().flatten() {
-                let key = store.file_name().to_string_lossy().into_owned();
-                if storage_keys.contains(&key) || !store.file_type().is_ok_and(|ft| ft.is_dir()) { continue; }
-                let Some(listed) = locks(&store.path()) else { continue };
-                let held: Option<Vec<_>> = listed.iter()
-                    .map(|p| fs::OpenOptions::new().read(true).write(true).open(p).ok().filter(|f| f.try_lock().is_ok())).collect();
-                if held.is_some() && locks(&store.path()).as_ref() == Some(&listed)
-                    && !self.list_lines()?.iter().any(|l| l.storage_key() == key || l.name == key)
-                {
-                    let _ = fs::remove_dir_all(store.path());
+            if fs::symlink_metadata(&slots_root).is_ok_and(|m| m.is_dir()) {
+                for store in fs::read_dir(&slots_root).into_iter().flatten().flatten() {
+                    let key = store.file_name().to_string_lossy().into_owned();
+                    if storage_keys.contains(&key) || !store.file_type().is_ok_and(|ft| ft.is_dir()) { continue; }
+                    let Some(listed) = locks(&store.path()) else { continue };
+                    let held: Option<Vec<_>> = listed.iter()
+                        .map(|p| fs::symlink_metadata(p).ok().filter(|m| m.is_file())
+                            .and_then(|_| fs::OpenOptions::new().read(true).write(true).open(p).ok())
+                            .filter(|f| f.try_lock().is_ok())).collect();
+                    if held.is_some() && locks(&store.path()).as_ref() == Some(&listed)
+                        && !self.list_lines()?.iter().any(|l| l.storage_key() == key || l.name == key)
+                    {
+                        let _ = fs::remove_dir_all(store.path());
+                    }
                 }
             }
         }

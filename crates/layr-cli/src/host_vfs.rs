@@ -245,7 +245,7 @@ impl VfsHostState {
         let hub = Arc::new(FuseHub::new(Arc::new(TreeCache::new()), Arc::new(OverlapRegistry::new())));
         let sync = Arc::new(crate::sync_loop::SyncCoordinator::new(home.clone()));
         sync.attach_overlap_registry(hub.overlap_registry());
-        let vfs_backend = if cfg!(target_os = "linux") && Path::new("/dev/fuse").exists() {
+        let vfs_backend = if cfg!(target_os = "linux") && Path::new("/dev/fuse").exists() && layr_vfs_fuse::fuse_direct_io_mmap_available() {
             if fuse_uring_available() { "linux-fuse3-uring" } else { "linux-fuse3-devfuse" }
         } else if cfg!(target_os = "macos") { "macos-fskit" } else { "materialized" }.to_string();
         Self { home, hub, vfs_backend, sync, trash_reaper: Arc::new(TrashReaperSignal::new()) }
@@ -469,11 +469,15 @@ async fn handle_control_req(
             let key = hub_key(&project, &line);
             let prefix = format!("{project}/");
             let mut overlaps: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            if let Some(cur) = state.hub.get_line(&key) {
-                for p in cur.dirty_paths() {
-                    let sibs: Vec<String> = state.hub.list_mounted().into_iter()
-                        .filter_map(|k| (k != key).then(|| k.strip_prefix(&prefix).map(ToOwned::to_owned)).flatten()
-                            .filter(|_| state.hub.get_line(&k).is_some_and(|v| v.who_else_snapshot(&p).is_some_and(|(_, d)| d))))
+            if let Some(dirty) = state.hub.get_line(&key).and_then(|cur| cur.open_dirty_paths()) {
+                let mut siblings: Vec<(String, Arc<LineVfs>)> = state.hub.list_mounted().into_iter()
+                    .filter(|k| k != &key)
+                    .filter_map(|k| k.strip_prefix(&prefix).map(ToOwned::to_owned).zip(state.hub.get_line(&k)))
+                    .collect();
+                siblings.sort_by(|a, b| a.0.cmp(&b.0));
+                for p in dirty {
+                    let sibs: Vec<String> = siblings.iter()
+                        .filter_map(|(name, v)| v.who_else_snapshot(&p).is_some_and(|(_, d)| d).then(|| name.clone()))
                         .collect();
                     if !sibs.is_empty() { overlaps.insert(p, sibs); }
                 }

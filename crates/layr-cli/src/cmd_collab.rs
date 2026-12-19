@@ -646,7 +646,10 @@ pub fn cmd_cache_warm(ctx: &CliCtx, name: Option<String>) -> Result<()> {
 }
 
 pub(crate) fn rustc_cache_compat_stats() -> serde_json::Value {
-    serde_json::json!({ "hits": 0, "misses": 0, "passthroughs": 0, "stored_entries": 0, "stored_bytes": 0 })
+    serde_json::json!({
+        "hits": 0, "misses": 0, "passthroughs": 0, "stored_entries": 0, "stored_bytes": 0,
+        "remote_hits": 0, "remote_errors": 0,
+    })
 }
 
 pub fn cmd_cache_stats(ctx: &CliCtx) -> Result<()> {
@@ -747,13 +750,28 @@ pub fn cmd_cache_cc(ctx: &CliCtx, args: Vec<String>) -> Result<i32> {
     Ok(ActionCache::exec_compiler_with_remote(&repo.pool, &repo.db, &args, remote.as_ref().map(|r| r as &dyn layr_cache::ActionCacheRemote)))
 }
 
-pub fn cmd_cache_retest(ctx: &CliCtx, test_name: String, command: Vec<String>) -> Result<i32> {
+pub fn cmd_cache_retest(ctx: &CliCtx, test_name: String, inputs: Vec<PathBuf>, command: Vec<String>) -> Result<i32> {
     if !ctx.json { eprintln!("warning: `layr cache retest` is deprecated; use `layr run --memo` instead"); }
     if command.is_empty() { bail!("`layr cache retest` is deprecated; pass a command after `--` or use `layr run --memo`"); }
-    let out = Command::new(&command[0]).args(&command[1..]).output()?;
+    let root = ctx.open_line().map(|(_, _, l)| PathBuf::from(l.path)).ok();
+    let mut buf = Vec::new();
+    buf.extend_from_slice(test_name.as_bytes());
+    buf.push(0);
+    for c in &command { buf.extend_from_slice(c.as_bytes()); buf.push(0); }
+    for inp in &inputs {
+        buf.extend_from_slice(inp.to_string_lossy().as_bytes());
+        buf.push(0);
+        let p = root.as_deref().map_or_else(|| inp.clone(), |r| r.join(inp));
+        if let Ok(b) = fs::read(&p) { buf.extend_from_slice(&b); }
+    }
+    let hash = layr_objects::git_hash(layr_objects::GitObjKind::Blob, &buf).to_hex();
+    let mut cmd = Command::new(&command[0]);
+    cmd.args(&command[1..]);
+    if let Some(dir) = &root { cmd.current_dir(dir); }
+    let out = cmd.output()?;
     let code = out.status.code().unwrap_or(1);
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
-    ctx.emit_or(&serde_json::json!({ "test_name": test_name, "cached_pass": false, "exit_code": code, "stdout": stdout, "stderr": stderr }), || {
+    ctx.emit_or(&serde_json::json!({ "test_name": test_name, "hash": hash, "cached_pass": false, "exit_code": code, "stdout": stdout, "stderr": stderr }), || {
         if !stdout.is_empty() { print!("{stdout}"); }
         if !stderr.is_empty() { eprint!("{stderr}"); }
     })?;

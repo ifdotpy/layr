@@ -321,11 +321,10 @@ impl GateCaches {
     /// A later check replaces the roots it saved and keeps the others. The combined set is
     /// pinned before the old pin is dropped.
     fn stage(&mut self, repo: &Repo, entries: Vec<CacheEntryRecord>) -> Result<()> {
-        fn key<'a>(c: &'a CacheEntryRecord, pfx: &str) -> (&'a str, &'a str, &'a str, &'a str) {
-            (&c.cache_name, &c.os, &c.arch, c.toolchain.strip_prefix(pfx).unwrap_or(&c.toolchain))
+        fn key(c: &CacheEntryRecord) -> (&str, &str, &str, &str) {
+            (&c.cache_name, &c.os, &c.arch, layr_cache::raw_toolchain(&c.toolchain))
         }
-        let pfx = format!("v{}/", layr_cache::adapters::ORIGIN_VERSION);
-        let mut merged: Vec<_> = self.entries.iter().filter(|old| entries.iter().all(|new| key(new, &pfx) != key(old, &pfx))).cloned().collect();
+        let mut merged: Vec<_> = self.entries.iter().filter(|old| entries.iter().all(|new| key(new) != key(old))).cloned().collect();
         merged.extend(entries);
         let pin = repo.pin_cache_trees(&merged.iter().map(|c| c.tree_id).collect::<Vec<_>>())?;
         *self = Self { entries: merged, _pin: Some(pin) };
@@ -648,6 +647,7 @@ fn run_local(
         job.prepare_outputs(&run_root, decl);
     }
     let cutoff = now_unix().saturating_sub(1);
+    let run_start = layr_objects::fsutil::fs_clock_marker(&run_root).or(Some((cutoff, 0)));
     let (exit_code, stdout, stderr) = if let Some(job) = job {
         (job.execute(&mut cmd)?, String::new(), String::new())
     } else {
@@ -675,12 +675,11 @@ fn run_local(
         hook(&run_root, spec, exit_code, &managed);
     }
 
-    let modified_since = Some((cutoff, 0));
     let will_save_caches = exit_code == 0 && may_publish && !materialized_caches.is_empty();
     let mut work_slots_saved = 0usize;
     if let Some(slots) = &mut slots && slot_scan {
         for (name, decl, dir, origin) in &materialized_caches {
-            if CacheManager::save_work_slot(repo, slots, commit_oid, name, decl, dir, &run_root, exit_code, origin.as_ref(), modified_since).unwrap_or(false) {
+            if CacheManager::save_work_slot(repo, slots, commit_oid, name, decl, dir, &run_root, exit_code, origin.as_ref(), run_start).unwrap_or(false) {
                 work_slots_saved += 1;
             }
         }
@@ -700,8 +699,8 @@ fn run_local(
                 // link with a directory of its own (`npm ci` does).
                 let staged = CacheManager::declared_dir(repo, &run_root, Some(&run_id), name, decl).and_then(|dir| {
                     if !dir.try_exists()? { return Ok(None); }
-                    CacheManager::stage_cache_since(repo, commit_oid, name, &dir, &decl.adapter, &PlatformKey::for_workspace(&decl.adapter, &run_root),
-                        Some(&run_root), Some(std::path::Path::new(&decl.path)), origin.as_ref(), modified_since, &mut checks).map(Some)
+                    CacheManager::stage_cache(repo, commit_oid, name, &dir, &decl.adapter, &PlatformKey::for_workspace(&decl.adapter, &run_root),
+                        Some(&run_root), Some(std::path::Path::new(&decl.path)), origin.as_ref(), run_start, &mut checks).map(Some)
                 });
                 match staged {
                     Ok(Some(SaveOutcome::Published(rec))) => entries.push(rec),
@@ -1318,7 +1317,6 @@ mod tests {
     use layr_core::{CacheDecl, CheckDecl, CommitOptions};
     use layr_net::{pair_with_peer, PeerPairState, PeerServer};
 
-    /// A mount host whose change log answers each query with the next scripted reply.
     fn tmp_home(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("layr2-run-{}-{}", name, uuid::Uuid::now_v7().simple()));
         let _ = fs::remove_dir_all(&p);

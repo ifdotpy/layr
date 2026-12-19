@@ -342,7 +342,7 @@ fn two_partial_exact_graphs_share_final_replay_time() {
 /// reads back actual disk mtime for inputs shared by an ancestor and a partial exact graph—both
 /// under clock skew with a preserved sibling and after a touch between `prepare` and `finish`.
 #[test]
-fn finalize_verifies_regular_file_type_and_mixed_bump_replay_readback() {
+fn restore_finish_verifies_regular_file_type_and_mixed_bump_replay_readback() {
     let now = layr_core::now_unix();
     let p_stamp = (now - 10, 111_000_000u32);
     let baseline = now - 60;
@@ -380,7 +380,8 @@ fn finalize_verifies_regular_file_type_and_mixed_bump_replay_readback() {
         fs::create_dir(root.join("input")).unwrap();
         let mut reports = [pair[0].2.clone(), pair[1].2.clone()];
         batch.finish(&root, &mut reports).unwrap();
-        let captured = crate::inputs::capture_obligations(&root, &batch.listings["head"], Path::new("g1"), (baseline, 0), None, 100).unwrap();
+        let settled = reports[0].origin.as_ref().and_then(|o| o.settled_at);
+        let captured = crate::inputs::capture_obligations(&root, &batch.listings["head"], Path::new("g1"), (baseline, 0), settled, None, 100).unwrap();
         assert_eq!(captured.get("input"), Some(&(0, 0)), "rev={rev}");
         let _ = fs::remove_dir_all(&root);
     }
@@ -440,7 +441,8 @@ fn finalize_verifies_regular_file_type_and_mixed_bump_replay_readback() {
             let mut reports = [items[0].3.clone(), items[1].3.clone()];
             batch.finish(&root, &mut reports).unwrap();
             let on_disk = stamp_of(fs::metadata(root.join("input")).unwrap().modified().unwrap());
-            let captured = crate::inputs::capture_obligations(&root, &batch.listings["head"], Path::new("par"), (baseline, 0), None, 100).unwrap();
+            let settled = reports[0].origin.as_ref().and_then(|o| o.settled_at);
+            let captured = crate::inputs::capture_obligations(&root, &batch.listings["head"], Path::new("par"), (baseline, 0), settled, None, 100).unwrap();
             assert_eq!(captured.get("input"), Some(&on_disk), "mode={mode} rev={rev}");
             let _ = fs::remove_dir_all(&root);
         }

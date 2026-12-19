@@ -74,6 +74,19 @@ fn touched_paths_are_not_overlaps(backend: Backend) {
     assert_eq!((&status["overlaps"], &status["uncovered_lines"]), (&json!({ "x": ["sib"] }), &Value::Null));
     let source = if backend.caps().contains(Caps::NEEDS_DAEMON) { "live" } else { "working_tree" };
     assert_eq!(who["matches"], json!([{ "line": "sib", "source": source }]));
+    if backend.caps().contains(Caps::NEEDS_DAEMON)
+        && let Ok(raw) = fs::read_to_string(l.sb.home().join("host-state.json"))
+        && let Ok(st) = serde_json::from_str::<Value>(&raw)
+        && let Some(addr) = st["control_addr"].as_str()
+    {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        write!(s, "GET /_host/overlaps?project=app&line=viewer HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).unwrap();
+        let body: Value = serde_json::from_str(buf.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["overlaps"]["x"], json!(["sib"]), "{body}");
+    }
 }
 
 layr_testkit::backends!(touched_paths_are_not_overlaps, [plain, btrfs, overlayfs, fuse, apfs], touched_paths_are_not_overlaps);

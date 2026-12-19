@@ -240,6 +240,7 @@ impl InodeInit {
 
 struct Slot {
     generation: u64,
+    min_ctime_ns: u64,
     node: Option<Arc<Inode>>,
 }
 
@@ -247,6 +248,7 @@ struct SlabInner {
     /// Index 0 is unused sentinel; index 1 is `ROOT_INO`.
     slots: Vec<Slot>,
     free_list: Vec<usize>,
+    upper_free_list: Vec<usize>,
     live_count: usize,
     /// Minimum generation assigned to newly allocated slots (bumped on rollback / switch_base).
     min_generation: u64,
@@ -303,14 +305,17 @@ impl InodeSlab {
                 slots: vec![
                     Slot {
                         generation: 0,
+                        min_ctime_ns: 0,
                         node: None,
                     },
                     Slot {
                         generation: 1,
+                        min_ctime_ns: 0,
                         node: Some(root),
                     },
                 ],
                 free_list: Vec::new(),
+                upper_free_list: Vec::new(),
                 live_count: 1,
                 min_generation: 1,
                 base_ctime_ns: wall_clock_ns(),
@@ -337,19 +342,22 @@ impl InodeSlab {
     /// Allocate a fresh inode slot (reusing freed slots with incremented generation).
     pub fn alloc(&self, init: InodeInit) -> Arc<Inode> {
         let mut g = self.inner.write().unwrap();
-        let min_gen = g.min_generation;
-        let (idx, generation, ctime_ns) = if let Some(free_idx) = g.free_list.pop() {
+        let (min_gen, base_ctime) = (g.min_generation, g.base_ctime_ns);
+        let pool = if init.in_upper { &mut g.upper_free_list } else { &mut g.free_list };
+        let (idx, generation, ctime_ns) = if let Some(free_idx) = pool.pop() {
             let slot = &mut g.slots[free_idx];
             slot.generation = slot.generation.saturating_add(1).max(min_gen).max(1);
-            (free_idx, slot.generation, wall_clock_ns())
+            let ctime = if init.in_upper { wall_clock_ns() } else { base_ctime.max(slot.min_ctime_ns.saturating_add(1)) };
+            (free_idx, slot.generation, ctime)
         } else {
             let idx = g.slots.len();
             let generation = min_gen.max(1);
             g.slots.push(Slot {
                 generation,
+                min_ctime_ns: 0,
                 node: None,
             });
-            (idx, generation, g.base_ctime_ns)
+            (idx, generation, if init.in_upper { wall_clock_ns() } else { base_ctime })
         };
 
         let dir = if init.kind == FileType::Directory {
@@ -406,8 +414,9 @@ impl InodeSlab {
         let slot = g.slots.get_mut(idx)?;
         let removed = slot.node.take()?;
         slot.generation = slot.generation.saturating_add(1).max(1);
+        slot.min_ctime_ns = slot.min_ctime_ns.max(removed.ctime_ns.load(Ordering::Acquire));
         removed.generation.store(slot.generation, Ordering::Release);
-        g.free_list.push(idx);
+        if removed.in_upper.load(Ordering::Acquire) { g.upper_free_list.push(idx); } else { g.free_list.push(idx); }
         g.live_count = g.live_count.saturating_sub(1);
         Some(removed)
     }

@@ -130,6 +130,8 @@ adapter = "gn"
     let build = |line: &Path, dir: &str| run_ninja(&line.join("out").join(dir));
     for (name, value) in [("a", "one"), ("b", "two")] {
         fs::write(main.join("input"), value)?;
+        let old = (name == "a").then(|| std::time::SystemTime::now() - std::time::Duration::from_secs(60));
+        if let Some(t) = old { age_sources(&main, t - std::time::Duration::from_secs(1))?; }
         run(&["snap", "-m", value]);
         run(&["cache", "warm", name]);
         let cache = main.join("out").join(value);
@@ -140,12 +142,10 @@ build result: copy ../../input
 build extra: copy ../../extra
 "#)?;
         build(&main, value);
-        if name == "a" {
+        if let Some(t) = old {
             // Force distinct baselines even when both snapshots are saved
             // in the same second. The unchanged edge must remain clean.
-            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
-            age_sources(&main, old)?;
-            fs::File::open(cache.join("extra"))?.set_modified(old)?;
+            fs::File::open(cache.join("extra"))?.set_modified(t)?;
         }
         run(&["cache", "save", name]);
     }
@@ -782,16 +782,16 @@ fn save_two_graphs(home: &Path, main: &Path, older_age: u64, newer_age: u64) -> 
     fs::write(main.join("layr.toml"), "[caches.a]\npath = \"out/one\"\nadapter = \"gn\"\n[caches.b]\npath = \"out/two\"\nadapter = \"gn\"\n")?;
     fs::write(main.join("extra"), "base")?;
     for (name, dir, value, age) in [("a", "one", "first", older_age), ("b", "two", "second", newer_age)] {
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
         fs::write(main.join("input"), value)?;
+        age_sources(main, when - std::time::Duration::from_secs(1))?;
         run_layr(home, main, &["snap", "-m", value]);
         run_layr(home, main, &["cache", "warm", name]);
         let cache = main.join("out").join(dir);
         fs::create_dir_all(&cache)?;
         fs::write(cache.join("build.ninja"), "rule copy\n  command = cp $in $out\nbuild result: copy ../../input\nbuild extra: copy ../../extra\n")?;
         run_ninja(&cache);
-        // Give the saved outputs (and their sources) a known baseline, as if built `age` secs ago.
-        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
-        age_sources(main, when)?;
+        // Give the saved outputs a known baseline, as if built `age` secs ago.
         age_outputs(&cache, when)?;
         run_layr(home, main, &["cache", "save", name]);
     }
@@ -889,15 +889,15 @@ fn empty_ancestor_cache_does_not_dirty_an_exact_graph() -> anyhow::Result<()> {
     fs::create_dir_all(main.join("out/one"))?;
     run(&main, &["cache", "save", "a"]);
 
+    let baseline = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
     fs::write(main.join("input"), "second")?;
+    age_sources(&main, baseline - std::time::Duration::from_secs(1))?;
     run(&main, &["snap", "-m", "second"]);
     run(&main, &["cache", "warm", "b"]);
     let two = main.join("out/two");
     fs::create_dir_all(&two)?;
     fs::write(two.join("build.ninja"), "rule copy\n  command = cp $in $out\nbuild result: copy ../../input\nbuild extra: copy ../../extra\n")?;
     build(&main);
-    let baseline = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
-    age_sources(&main, baseline)?;
     age_outputs(&two, baseline)?;
     run(&main, &["cache", "save", "b"]);
 
@@ -929,16 +929,11 @@ fn folders_of_an_ancestor_cache_do_not_dirty_an_exact_graph() -> anyhow::Result<
     let main = repo.project_dir.join("lines/main");
     let run = |cwd: &Path, args: &[&str]| run_layr(&home, cwd, args);
     let build = |line: &Path, out_dir: &str| run_ninja(&line.join(out_dir));
-    // Everything under `dir` gets one age, as if the build ran `secs` ago.
-    let age = |dir: &Path, secs: u64| -> anyhow::Result<std::time::SystemTime> {
-        let time = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
-        age_sources(&main, time)?;
-        age_outputs(dir, time)?;
-        Ok(time)
-    };
     let rules = |input: &str| format!("rule copy\n  command = cp $in $out\nbuild sub/deep/result: copy ../../{input}\n");
+    let t1 = std::time::SystemTime::now() - std::time::Duration::from_secs(300);
     fs::write(main.join("layr.toml"), "[caches.a]\npath = \"out/one\"\nadapter = \"gn\"\n[caches.b]\npath = \"out/two\"\nadapter = \"gn\"\n")?;
     fs::write(main.join("shared"), "first")?;
+    age_sources(&main, t1 - std::time::Duration::from_secs(1))?;
     run(&main, &["snap", "-m", "first"]);
     run(&main, &["cache", "warm", "a"]);
     let (one, two) = (main.join("out/one"), main.join("out/two"));
@@ -947,17 +942,19 @@ fn folders_of_an_ancestor_cache_do_not_dirty_an_exact_graph() -> anyhow::Result<
     build(&main, "out/one");
     std::os::unix::fs::symlink("sub", one.join("link"))?;
     std::os::unix::fs::symlink("sub/deep/result", one.join("latest"))?;
-    age(&one, 300)?;
+    age_outputs(&one, t1)?;
     run(&main, &["cache", "save", "a"]);
 
+    let baseline = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
     fs::write(main.join("added"), "second")?;
     fs::write(main.join("shared"), "changed")?;
+    age_sources(&main, baseline - std::time::Duration::from_secs(1))?;
     run(&main, &["snap", "-m", "second"]);
     run(&main, &["cache", "warm", "b"]);
     fs::create_dir_all(&two)?;
     fs::write(two.join("build.ninja"), rules("added"))?;
     build(&main, "out/two");
-    let baseline = age(&two, 100)?;
+    age_outputs(&two, baseline)?;
     run(&main, &["cache", "save", "b"]);
 
     let report = run(&main, &["fork", "f", "--mount", "all"]);

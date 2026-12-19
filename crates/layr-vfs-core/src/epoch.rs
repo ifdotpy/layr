@@ -96,6 +96,7 @@ pub struct OverlaySnapshot {
     pub entries: Vec<SnapshotEntry>,
     pub dirty_paths: HashSet<String>,
     pub managed_links: BTreeMap<String, String>,
+    pub managed_link_ids: BTreeMap<String, u64>,
 }
 
 /// Manages `<state_dir>/epochs/` directories, CoW upper files, and checkpoint snapshots.

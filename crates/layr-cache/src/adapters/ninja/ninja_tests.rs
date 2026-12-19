@@ -371,14 +371,14 @@ fn ninja_v5_nanosecond_log_and_epoch_zero_round_trip() {
         "# ninja log v5\n0\t5\t1700000000123456789\tns.o\taaaa\n",
     ).unwrap();
     let mut base = Some((i64::MAX, u32::MAX));
-    super::bound_by_ninja_log(&out.join(".ninja_log"), &mut base).unwrap();
+    super::bound_by_ninja_log(&out.join(".ninja_log"), &mut base, false).unwrap();
     assert_eq!(base, Some((1_700_000_000, 123_456_789)));
     fs::write(
         out.join(".ninja_log"),
         "# ninja log v5\n0\t5\t1700000005\tsec.o\tbbbb\n",
     ).unwrap();
     let mut base_sec = Some((i64::MAX, u32::MAX));
-    super::bound_by_ninja_log(&out.join(".ninja_log"), &mut base_sec).unwrap();
+    super::bound_by_ninja_log(&out.join(".ninja_log"), &mut base_sec, false).unwrap();
     assert_eq!(base_sec, Some((1_700_000_005, 0)));
 
     // Exact Unix epoch zero (1970-01-01T00:00:00Z) round-trips through ObjectPool cache trees.
@@ -432,4 +432,85 @@ fn git_install_rejects_empty_registry_bad_toml_and_preserves_dir_mtime() {
     assert_eq!(install_git_cache(&root.0.join("saved"), &root.0, &decl, &platform, 1_700_000_100, &head, &head).unwrap(), None);
     assert_eq!(fs::metadata(root.0.join("out")).unwrap().modified().unwrap(), old);
     assert_eq!(fs::metadata(root.0.join("out/sub")).unwrap().modified().unwrap(), old);
+}
+
+#[test]
+fn git_depth3_sibling_assume_unchanged_legacy_log_and_stamp_overflow() {
+    use crate::{store::install_git_cache, CacheOriginMeta, PlatformKey};
+    use std::process::Command;
+    if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) { return; }
+    let run = |cwd: &Path, script: &str| {
+        let out = Command::new("sh").current_dir(cwd).args(["-c", script]).output().unwrap();
+        assert!(out.status.success(), "{script}\n{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    // 1. Legacy whole-second `.ninja_log` (0ns file mtime with subsec record) accepted when legacy=true, rejected when legacy=false.
+    let dir = Cleanup(std::env::temp_dir().join(format!("layr-ninja-r1-{}", rand::random::<u64>())));
+    fs::create_dir_all(&dir.0).unwrap();
+    let log = dir.0.join(".ninja_log");
+    fs::write(&log, "# ninja log v7\n0\t5\t1700000100123456789\tapp\taaaa\n").unwrap();
+    at(&log, UNIX_EPOCH + Duration::from_secs(1_700_000_100));
+    let mut b_strict = None;
+    assert!(super::bound_by_ninja_log(&log, &mut b_strict, false).is_err());
+    let mut b_legacy = None;
+    super::bound_by_ninja_log(&log, &mut b_legacy, true).unwrap();
+    assert_eq!(b_legacy, Some((1_700_000_100, 0)));
+
+    // 2. Invalid obligation timestamp `[9223372036854775807, 1000000000]` rejected cleanly without panic.
+    let bad_dir = dir.0.join("bad-stamp");
+    fs::create_dir_all(&bad_dir).unwrap();
+    fs::write(bad_dir.join(crate::CACHE_META_FILE),
+        r#"{"adapter":"ninja","baseline_mtime":1700000100,"version":3,"obligations":{"a":[9223372036854775807,1000000000]}}"#).unwrap();
+    assert!(CacheOriginMeta::load(&bad_dir).is_err());
+
+    // 3. Depth-3 untracked Git sibling (`out/linux/one`) protects `input` from being lowered by `out/two`,
+    //    and `--assume-unchanged` hidden edits are never lowered.
+    let root = dir.0.join("repo");
+    fs::create_dir_all(root.join("out/linux/one")).unwrap();
+    fs::create_dir_all(root.join("out/two")).unwrap();
+    fs::write(root.join("out/linux/one/build.ninja"), "rule cp\n  command = cp $in $out\nbuild app: cp ../../../input\n").unwrap();
+    fs::write(root.join("out/two/build.ninja"), "rule cp\n  command = cp $in $out\nbuild app: cp ../../input\n").unwrap();
+    let c_a = run(&root, "git init -q && echo A >input && git add input && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm A --no-verify && ninja -C out/linux/one >&2 && mv out/linux/one saved1 && git rev-parse HEAD");
+    let c_b = run(&root, "echo B >input && git add input && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm B --no-verify && ninja -C out/two >&2 && mv out/two saved2 && git rev-parse HEAD");
+    let platform = PlatformKey::current("ninja-1.13.2");
+    let stamp_dir = |d: &Path, commit: &str, path: &str, secs: u64| {
+        let t = UNIX_EPOCH + Duration::from_secs(secs);
+        let ns = t.duration_since(UNIX_EPOCH).unwrap().as_nanos().to_string();
+        let lp = d.join(".ninja_log");
+        let txt: String = fs::read_to_string(&lp).unwrap().lines().enumerate().map(|(i, l)| {
+            let mut f: Vec<&str> = l.split('\t').collect();
+            if i > 0 && f.len() > 2 { f[2] = &ns; }
+            f.join("\t") + "\n"
+        }).collect();
+        fs::write(&lp, txt).unwrap();
+        for p in ["build.ninja", ".ninja_log", "app"] { at(&d.join(p), t); }
+        at(d, t);
+        let mut m = CacheOriginMeta::verified(commit, "ninja", &platform, Path::new(path));
+        m.baseline_mtime = secs as i64;
+        m.save(d).unwrap();
+    };
+    stamp_dir(&root.join("saved1"), &c_a, "out/linux/one", 1_700_000_200);
+    stamp_dir(&root.join("saved2"), &c_b, "out/two", 1_700_000_100);
+    let d1 = layr_core::CacheDecl { path: "out/linux/one".into(), adapter: "ninja".into(), history: None, limit_gb: None };
+    let d2 = layr_core::CacheDecl { path: "out/two".into(), adapter: "ninja".into(), history: None, limit_gb: None };
+    assert_eq!(install_git_cache(&root.join("saved1"), &root, &d1, &platform, 1_700_000_200, &c_a, &c_b).unwrap(), None);
+    let raised = fs::metadata(root.join("input")).unwrap().modified().unwrap();
+    assert!(raised > UNIX_EPOCH + Duration::from_secs(1_700_000_200));
+    assert_eq!(install_git_cache(&root.join("saved2"), &root, &d2, &platform, 1_700_000_100, &c_b, &c_b).unwrap(), None);
+    assert!(fs::metadata(root.join("input")).unwrap().modified().unwrap() > UNIX_EPOCH + Duration::from_secs(1_700_000_200),
+        "depth-3 untracked sibling must block lowering input below its outputs");
+
+    // 4. `--assume-unchanged` local edit is never lowered below outputs.
+    fs::remove_dir_all(root.join("out")).unwrap();
+    fs::create_dir_all(root.join("out/two")).unwrap();
+    fs::write(root.join("out/two/build.ninja"), "rule cp\n  command = cp $in $out\nbuild app: cp ../../input\n").unwrap();
+    run(&root, "ninja -C out/two >&2 && mv out/two saved3");
+    stamp_dir(&root.join("saved3"), &c_b, "out/two", 1_700_000_100);
+    run(&root, "git update-index --assume-unchanged input && echo HIDDEN >input");
+    let hidden_mtime = fs::metadata(root.join("input")).unwrap().modified().unwrap();
+    assert_eq!(install_git_cache(&root.join("saved3"), &root, &d2, &platform, 1_700_000_100, &c_b, &c_b).unwrap(), None);
+    let after = fs::metadata(root.join("input")).unwrap().modified().unwrap();
+    assert!(after >= hidden_mtime && after > UNIX_EPOCH + Duration::from_secs(1_700_000_100),
+        "hidden --assume-unchanged edit must not be lowered: {after:?} vs {hidden_mtime:?}");
 }

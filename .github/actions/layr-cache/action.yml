@@ -38,6 +38,7 @@ runs:
       env:
         LAYR_VERSION: ${{ inputs.version }}
         LAYR_CLOUD_URL: ${{ inputs.cloud-url }}
+        INPUT_ENABLE_LAYR_CC: ${{ inputs.enable-layr-cc }}
       run: |
         set -euo pipefail
         mkdir -p "${HOME}/.local/bin"
@@ -46,7 +47,7 @@ runs:
           curl -fsSL "${LAYR_CLOUD_URL}/p/layr/install.sh" | LAYR_INSTALL_DIR="${HOME}/.local/bin" sh
         fi
         echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
-        if [ "${{ inputs.enable-layr-cc }}" = "true" ]; then
+        if [ "${INPUT_ENABLE_LAYR_CC}" = "true" ]; then
           LAYR_BIN="$(command -v layr || echo "${HOME}/.local/bin/layr")"
           ln -sf "${LAYR_BIN}" "${HOME}/.local/bin/layr-cc"
         fi

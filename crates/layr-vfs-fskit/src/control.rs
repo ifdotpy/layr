@@ -814,12 +814,19 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
             }
         }
         ("GET", "/_host/overlaps") => {
-            let line = parse_query(&req.query).remove("line").unwrap_or_default();
+            let Some(line) = parse_query(&req.query).remove("line").filter(|s| !s.is_empty()) else {
+                return HttpResponse::error(400, "missing 'line' query param");
+            };
             let mut overlaps: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
-            if let Some(cur) = state.project.line(&line) {
-                for p in cur.dirty_paths() {
-                    let sibs: Vec<String> = state.project.list_lines().into_iter()
-                        .filter(|l| l != &line && state.project.line(l).is_some_and(|v| v.who_else_snapshot(&p).is_some_and(|(_, d)| d)))
+            if let Some(dirty) = state.project.line(&line).and_then(|cur| cur.open_dirty_paths()) {
+                let mut siblings: Vec<_> = state.project.list_lines().into_iter()
+                    .filter(|l| l != &line)
+                    .filter_map(|l| state.project.line(&l).map(|v| (l, v)))
+                    .collect();
+                siblings.sort_by(|a, b| a.0.cmp(&b.0));
+                for p in dirty {
+                    let sibs: Vec<String> = siblings.iter()
+                        .filter_map(|(name, v)| v.who_else_snapshot(&p).is_some_and(|(_, d)| d).then(|| name.clone()))
                         .collect();
                     if !sibs.is_empty() { overlaps.insert(p, sibs); }
                 }

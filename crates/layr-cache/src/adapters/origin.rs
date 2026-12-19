@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use super::{adapter_for_name, PlatformKey};
 
 /// What a save must show before it publishes (`CacheManager::admit`). Adapters that need any
@@ -32,8 +34,15 @@ pub const CACHE_META_FILE: &str = ".layr-cache-meta.json";
 /// Version of the build evidence below. Rows, slots and sidecars of another version are never read as evidence.
 pub const ORIGIN_VERSION: u32 = 3;
 
-/// A file time in seconds and nanoseconds.
+/// A file time in seconds and nanoseconds (`nanos < 1_000_000_000`).
 pub type Stamp = (i64, u32);
+
+/// Convert a non-negative `Stamp` to a `SystemTime`, rejecting out-of-range nanoseconds or
+/// `SystemTime` overflow instead of panicking.
+pub(crate) fn stamp_to_system_time((secs, nanos): Stamp) -> Option<SystemTime> {
+    if secs < 0 || nanos >= 1_000_000_000 { return None; }
+    UNIX_EPOCH.checked_add(Duration::new(secs as u64, nanos))
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CacheOriginMeta {
@@ -42,6 +51,10 @@ pub struct CacheOriginMeta {
     pub baseline_mtime: i64,
     #[serde(default)]
     pub lockfile_hash: Option<String>,
+    /// Stronger v3 install identity (lockfiles + manifests + manager). Ignored by 2.15.x peers,
+    /// which continue reading `lockfile_hash`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<PlatformKey>,
     /// The source revision the outputs were built for.
@@ -56,6 +69,10 @@ pub struct CacheOriginMeta {
     /// Empty: the outputs were verified at `source_commit`. Absent: unknown history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub obligations: Option<BTreeMap<String, Stamp>>,
+    /// Workspace filesystem `ctime` clock reading right after restore finished lowering clean
+    /// sources, so a subsequent save distinguishes post-restore edits from restore lowering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_at: Option<Stamp>,
 }
 
 impl CacheOriginMeta {
@@ -108,6 +125,16 @@ impl CacheOriginMeta {
         let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
         let meta: Self =
             serde_json::from_str(&raw).with_context(|| format!("parse {}", p.display()))?;
+        if let Some(ob) = &meta.obligations {
+            for (k, &s) in ob {
+                if s != (0, 0) && stamp_to_system_time(s).is_none() {
+                    bail!("invalid obligation timestamp for '{k}' in {}", p.display());
+                }
+            }
+        }
+        if let Some(s) = meta.settled_at && stamp_to_system_time(s).is_none() {
+            bail!("invalid settled_at timestamp in {}", p.display());
+        }
         Ok(Some(meta))
     }
 

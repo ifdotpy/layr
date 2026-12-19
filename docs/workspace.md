@@ -159,26 +159,21 @@ Use `run --work` or `fork --from-line` for unsaved work.
 Save with `layr cache save build`, then use `layr fork try --mount build`.
 Save only after the build has finished and no process still holds a writable
 shared mapping (`mmap`) of a file in the cache: a write through a mapping keeps
-the file's times, so the save can keep an older copy of that file. Layr trusts
-file times on ext4, btrfs, XFS, ZFS, APFS and HFS+. On overlayfs it trusts them
-only within one `layr run` on a native workspace, while that run holds the mount:
-the times come from the upper layer, so keep the mount tree stable (no bind mounts
-or overmounts added or removed during the run), keep the lower layers unchanged,
-do not edit the upper layer out of band and do not put it on tmpfs. A save or
-restore there reads every file again and cannot continue a live record across
-commands, so a manual save of a non-empty timestamp-based build on overlayfs is
-`unknown`: build it with `layr run --save-caches -- <build>`.
+the file's times, so the save can keep an older copy of that file.
 A saved directory records its platform, toolchain, adapter and path and, for
-timestamp-based builds, the commit it was built for in `.layr-cache-meta.json`.
-A timestamp-based build is published for HEAD only when it started at HEAD from
-a Layr restore or an empty directory and no tracked input was written since.
-Seed one with `layr run --save-caches -- <build>` where Layr can watch writes. For a manual build on a filesystem
-with trusted file times across commands, save the empty directory or run `layr cache warm build` at HEAD before
-building, then save. On overlayfs and mounted lines, a manual save is `unknown` and only `layr run --save-caches`
-seeds a build; on native tmpfs, Layr cannot watch mapped writes and does not publish a non-empty timestamp-based build
-either way. After an upgrade that changes the cache
-format, each cache starts cold once with `format_changed`; seed it the same way.
-A save without that evidence prints `Skipped cache 'build': <reason>`. With `--json`, `skipped` (and
+timestamp-based builds, the commit it was built for and any pending input
+obligations in `.layr-cache-meta.json`.
+When saving a timestamp-based build at HEAD, Layr computes its comparison floor
+(the oldest output mtime, symlink target mtime, or `.ninja_log` entry, excluding
+Cargo root sentinels) and captures every tracked input whose `mtime >= floor` or
+whose `ctime >= max(floor, settled_at)` (including moved/replaced ancestor
+directories and inputs modified during `layr run`). Clean builds with zero
+obligations publish under the unprefixed `<toolchain>` key so 2.15.x peers share
+them directly; partial builds with pending obligations publish under
+`v3/<toolchain>` so older peers never read them. Legacy 2.15.x cache rows
+continue to warm automatically on upgrade (set `LAYR_CACHE_LEGACY_ROWS=0` to
+require v3 sidecar evidence strictly).
+A save that cannot prove its build prints `Skipped cache 'build': <reason>`. With `--json`, `skipped` (and
 `skipped_caches` of `layr run --json`) gives `requested_commit`,
 `origin_commit` (the revision a Layr record names for the outputs, else null) and `reason`: `unknown`,
 `pending_inputs`, `unverified`, `changed` or `image`. The next restore at HEAD
@@ -208,11 +203,13 @@ read other files, `NODE_ENV` or other install profiles, or edits inside
 `node_modules` after the install. In the run that first installs a pnpm workspace whose
 packages are separate caches, the package links resolve from Layr's cache
 directory and may not be readable until the next restore.
-EROFS images (`cache save --erofs`) are made only for plain outputs. `layr node
-mount` attaches an image by cache name only when it is a raw image from
-`cache save-ext4` (toolchain `noop`), and only through a NodeDaemon that reports
-this rule; any other image, including a plain `--erofs` one, attaches with
-`--tree-id`.
+EROFS images (`cache save --erofs`) are built for plain outputs and clean
+zero-obligation builds (order-flattened to one baseline timestamp, so use
+`--erofs` only for complete builds; partial builds carrying obligations are
+skipped with `reason: "image"`). `layr node mount` attaches an image by cache
+name only when it is a raw image from `cache save-ext4` (toolchain `noop`), and
+only through a NodeDaemon that advertises `raw_images_by_name`; any other image,
+including a `--erofs` build image, attaches explicitly with `--tree-id`.
 For a live fork, an unmarked build is copied with an `unverified_toolchain`
 warning; an unmarked Node install only when its manager's record matches the
 lockfile. The build system must validate it. A known mismatch rejects the
