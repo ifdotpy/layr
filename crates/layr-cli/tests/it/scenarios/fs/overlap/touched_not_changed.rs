@@ -74,18 +74,24 @@ fn touched_paths_are_not_overlaps(backend: Backend) {
     assert_eq!((&status["overlaps"], &status["uncovered_lines"]), (&json!({ "x": ["sib"] }), &Value::Null));
     let source = if backend.caps().contains(Caps::NEEDS_DAEMON) { "live" } else { "working_tree" };
     assert_eq!(who["matches"], json!([{ "line": "sib", "source": source }]));
-    if backend.caps().contains(Caps::NEEDS_DAEMON)
-        && let Ok(raw) = fs::read_to_string(l.sb.home().join("host-state.json"))
-        && let Ok(st) = serde_json::from_str::<Value>(&raw)
-        && let Some(addr) = st["control_addr"].as_str()
-    {
+    #[cfg(target_os = "linux")]
+    if backend.caps().contains(Caps::NEEDS_DAEMON) {
         use std::io::{Read, Write};
-        let mut s = std::net::TcpStream::connect(addr).unwrap();
-        write!(s, "GET /_host/overlaps?project=app&line=viewer HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
-        let mut buf = String::new();
-        s.read_to_string(&mut buf).unwrap();
-        let body: Value = serde_json::from_str(buf.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let raw = fs::read_to_string(l.sb.home().join("host.json")).expect("host.json");
+        let st: Value = serde_json::from_str(&raw).expect("host-state json");
+        let addr = st["control_addr"].as_str().expect("control_addr");
+        let req = |path: &str| {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            write!(s, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+            let mut buf = String::new();
+            s.read_to_string(&mut buf).unwrap();
+            buf
+        };
+        let ok_resp = req("/_host/overlaps?project=app&line=viewer");
+        assert!(ok_resp.starts_with("HTTP/1.1 200"), "{ok_resp}");
+        let body: Value = serde_json::from_str(ok_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(body["overlaps"]["x"], json!(["sib"]), "{body}");
+        assert!(req("/_host/overlaps?project=app").starts_with("HTTP/1.1 400"));
     }
 }
 

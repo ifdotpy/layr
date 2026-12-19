@@ -2,7 +2,7 @@
 
 mod lockfile;
 pub use lockfile::{installed, InstallChecks};
-pub(crate) use lockfile::{installed_at, nearest_lock};
+pub(crate) use lockfile::{has_manifests, installed_at, nearest_lock};
 #[cfg(test)]
 pub(crate) use lockfile::install_identity;
 

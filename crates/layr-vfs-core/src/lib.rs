@@ -3351,21 +3351,80 @@ mod tests {
         assert_eq!(re_rep.managed_links(), BTreeMap::from([("b".into(), "/tmp/Y".into()), ("b2/x".into(), "/tmp/S".into())]));
         re_rep.unmount();
 
-        // 8. Synthetic managed-link parent (`pkg/out -> X`) stays clean (no Radar hit) after
-        //    compaction + reopen, and `open_dirty_paths` returns None while freezing.
+        // 8. Synthetic managed-link parent (`pkg/out -> X`) stays clean across compaction,
+        //    switch_base with lower file/symlink at `pkg`, removal, and fork; `open_dirty_paths`
+        //    returns None while freezing.
         let st_syn = dir.join("state-syn-parent");
         let v_syn = open_vfs("syn-parent", st_syn.clone(), pool2.clone(), tc2.clone(), vec![], base);
         v_syn.set_managed_link("pkg/out", "/tmp/X").unwrap();
         assert!(v_syn.dirty_paths().is_empty());
-        v_syn.switch_base(vec![], Some(base), false).unwrap();
+        // New base has a regular file at `pkg`: upper clean dir shadows it and survives reopen.
+        let file_tree = {
+            let b = gblob(&pool2, b"lower-file");
+            pool2.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "pkg".into(), oid: b }])).unwrap()
+        };
+        let file_layers = vec![LayerSpec { name: "main".into(), source: LayerSource::GitTree { root_tree: file_tree, default_mtime: base } }];
+        v_syn.switch_base(file_layers.clone(), Some(base), false).unwrap();
         v_syn.unmount();
         drop(v_syn);
-        let re_syn = open_vfs("syn-parent", st_syn, pool2, tc2, vec![], base);
-        assert!(re_syn.dirty_paths().is_empty(), "synthetic parent must stay clean after reopen: {:?}", re_syn.dirty_paths());
+        let re_syn = open_vfs("syn-parent", st_syn.clone(), pool2.clone(), tc2.clone(), file_layers, base);
+        assert!(re_syn.lookup(ROOT_INO, "pkg").is_ok());
+        assert!(re_syn.dirty_paths().is_empty(), "synthetic parent shadowing lower file must stay clean: {:?}", re_syn.dirty_paths());
         assert_eq!(re_syn.open_dirty_paths(), Some(vec![]));
         re_syn.freeze_for_detach(None).unwrap();
         assert_eq!(re_syn.open_dirty_paths(), None, "freezing line must not report overlaps");
         re_syn.unfreeze_detach();
+        // Also verify shadowing a lower symlink at `pkg` survives switch_base + reopen cleanly.
+        let sym_tree = {
+            let b = gblob(&pool2, b"/elsewhere");
+            pool2.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o120000, name: "pkg".into(), oid: b }])).unwrap()
+        };
+        let sym_layers = vec![LayerSpec { name: "main".into(), source: LayerSource::GitTree { root_tree: sym_tree, default_mtime: base } }];
+        re_syn.switch_base(sym_layers.clone(), Some(base), false).unwrap();
         re_syn.unmount();
+        drop(re_syn);
+        let re_sym = open_vfs("syn-parent", st_syn.clone(), pool2.clone(), tc2.clone(), sym_layers, base);
+        assert!(re_sym.dirty_paths().is_empty(), "synthetic parent shadowing lower symlink must stay clean: {:?}", re_sym.dirty_paths());
+        // Removing managed link + in-place compaction + reopen keeps `pkg` clean (and with user edit, only `pkg/user` dirty).
+        let pkg_ino = re_sym.lookup(ROOT_INO, "pkg").unwrap().ino;
+        let u = re_sym.create(pkg_ino, "user", 0o644).unwrap();
+        re_sym.write(u.ino, 0, b"hi").unwrap();
+        re_sym.remove_managed_link("pkg/out").unwrap();
+        re_sym.switch_base(vec![], Some(base), false).unwrap();
+        re_sym.unmount();
+        drop(re_sym);
+        let re_after_rm = open_vfs("syn-parent", st_syn, pool2.clone(), tc2.clone(), vec![], base);
+        assert_eq!(re_after_rm.dirty_paths(), vec!["pkg/user".to_string()]);
+        re_after_rm.unmount();
+
+        // 9. Bounded inode slab capacity across repeated switch_base(reset) and copy-up + rollback.
+        let lower_tree = {
+            let b = gblob(&pool2, b"seed");
+            pool2.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "f".into(), oid: b }])).unwrap()
+        };
+        let lower_layers = vec![LayerSpec { name: "main".into(), source: LayerSource::GitTree { root_tree: lower_tree, default_mtime: base } }];
+        let st_cap = dir.join("state-cap");
+        let v_cap = open_vfs("cap", st_cap, pool2, tc2, lower_layers.clone(), base);
+        v_cap.set_managed_link("out", "/tmp/X").unwrap();
+        let mut max_ino = 0u64;
+        for _ in 0..32 {
+            let a = v_cap.lookup(ROOT_INO, "out").unwrap();
+            max_ino = max_ino.max(a.ino);
+            v_cap.forget(a.ino, 1);
+            v_cap.switch_base(lower_layers.clone(), Some(base), true).unwrap();
+        }
+        assert!(max_ino <= 4, "reset+reinstall cycle must reuse inode slots (max_ino={max_ino})");
+        v_cap.remove_managed_link("out").unwrap();
+        let cp_id = v_cap.checkpoint("cp0").unwrap();
+        let mut max_rb_ino = 0u64;
+        for _ in 0..32 {
+            let a = v_cap.lookup(ROOT_INO, "f").unwrap();
+            max_rb_ino = max_rb_ino.max(a.ino);
+            v_cap.write(a.ino, 0, b"X").unwrap();
+            v_cap.forget(a.ino, 1);
+            v_cap.rollback(cp_id).unwrap();
+        }
+        assert!(max_rb_ino <= 4, "copy-up+rollback cycle must reuse inode slots (max_rb_ino={max_rb_ino})");
+        v_cap.unmount();
     }
 }

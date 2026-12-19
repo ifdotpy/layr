@@ -343,11 +343,16 @@ impl InodeSlab {
     pub fn alloc(&self, init: InodeInit) -> Arc<Inode> {
         let mut g = self.inner.write().unwrap();
         let (min_gen, base_ctime) = (g.min_generation, g.base_ctime_ns);
-        let pool = if init.in_upper { &mut g.upper_free_list } else { &mut g.free_list };
-        let (idx, generation, ctime_ns) = if let Some(free_idx) = pool.pop() {
+        let free_idx = if init.in_upper {
+            g.upper_free_list.pop().or_else(|| g.free_list.pop())
+        } else {
+            g.free_list.pop()
+        };
+        let (idx, generation, ctime_ns) = if let Some(free_idx) = free_idx {
             let slot = &mut g.slots[free_idx];
             slot.generation = slot.generation.saturating_add(1).max(min_gen).max(1);
-            let ctime = if init.in_upper { wall_clock_ns() } else { base_ctime.max(slot.min_ctime_ns.saturating_add(1)) };
+            let floor = slot.min_ctime_ns.saturating_add(1);
+            let ctime = if init.in_upper { wall_clock_ns().max(floor) } else { base_ctime.max(floor) };
             (free_idx, slot.generation, ctime)
         } else {
             let idx = g.slots.len();
@@ -433,6 +438,8 @@ impl InodeSlab {
     pub fn bump_all_generations(&self) {
         self.restart_ctime();
         let mut g = self.inner.write().unwrap();
+        let recycled: Vec<usize> = g.upper_free_list.drain(..).collect();
+        g.free_list.extend(recycled);
         g.min_generation = g.min_generation.saturating_add(1).max(1);
         let floor = g.min_generation;
         for slot in g.slots.iter_mut().skip(1) {

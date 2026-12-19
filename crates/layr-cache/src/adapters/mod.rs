@@ -124,9 +124,8 @@ impl PlatformKey {
 
 /// Strip the `v<ORIGIN_VERSION>/` prefix from a toolchain key, returning the raw 2.15.x spelling.
 pub fn raw_toolchain(tc: &str) -> &str {
-    const PFX: &str = "v3/";
-    debug_assert_eq!(ORIGIN_VERSION, 3);
-    tc.strip_prefix(PFX).unwrap_or(tc)
+    const _: () = assert!(ORIGIN_VERSION == 3);
+    tc.strip_prefix("v3/").unwrap_or(tc)
 }
 
 pub fn legacy_rows_enabled() -> bool {

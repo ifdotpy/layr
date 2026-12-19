@@ -58,6 +58,7 @@ pub enum JournalOp {
         mtime: i64,
         opaque: bool,
         mtime_nsec: u32,
+        clean: bool,
     },
     /// `mtime_ns` (in this, the next two and the managed link ops): when the parent's entries
     /// changed, in nanoseconds since the epoch, or 0 when the parent keeps its time (older frames,
@@ -460,7 +461,7 @@ macro_rules! journal_op_codec {
 journal_op_codec! {
     TAG_WRITE => Write { path, upper_file, epoch, size, mtime, mode; mtime_nsec },
     TAG_CREATE => Create { path, upper_file, epoch, mode, mtime; mtime_nsec },
-    TAG_MKDIR => Mkdir { path, mode, mtime, opaque; mtime_nsec },
+    TAG_MKDIR => Mkdir { path, mode, mtime, opaque; mtime_nsec, clean },
     TAG_UNLINK => Unlink { path; mtime_ns },
     TAG_RMDIR => Rmdir { path; mtime_ns },
     TAG_RENAME => Rename { from, to; mtime_ns },

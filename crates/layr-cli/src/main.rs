@@ -1026,7 +1026,17 @@ fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
     if bin_name != "layr-cc" && bin_name != "layr2-cc" {
         return None;
     }
-    let compiler_args: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+    let raw_args: Vec<std::ffi::OsString> = args.collect();
+    let passthrough_os = |argv: &[std::ffi::OsString]| -> ExitCode {
+        let code = argv.first().and_then(|prog| {
+            std::process::Command::new(prog).args(&argv[1..]).status().ok().map(|s| s.code().unwrap_or(1))
+        }).unwrap_or(1);
+        ExitCode::from(u8::try_from(code).unwrap_or(1))
+    };
+    let Some(compiler_args) = raw_args.iter().map(|a| a.to_str().map(str::to_owned)).collect::<Option<Vec<String>>>() else {
+        // Non-UTF-8 arguments cannot go through the text cache protocol; run unchanged without lossy mangling.
+        return Some(passthrough_os(&raw_args));
+    };
     // The first argument is the compiler, so these never hide a compile.
     match compiler_args.first().map(String::as_str) {
         Some("--version" | "-V") => {

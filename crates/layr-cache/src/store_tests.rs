@@ -116,7 +116,7 @@ fn external_directory_output_and_loop_links_fail_closed() {
     // 5. Ancestor symlink rejected by descriptor-relative traversal
     std::os::unix::fs::symlink(&outside, root.join("anc_link")).unwrap();
     let rd = RootDir::open(&root).unwrap();
-    assert!(set_regular_file_mtime(&rd, Path::new("anc_link/secret.txt"), SystemTime::now(), None).is_err());
+    assert!(set_regular_file_mtime(&rd, Path::new("anc_link/secret.txt"), SystemTime::now(), None, None).is_err());
     assert_eq!(ext_file.metadata().unwrap().modified().unwrap(), old);
 
     // 6-9. Chained, non-canonical `dir/..`, and trailing-slash links stay unbumpable without touching `src.rs`
@@ -381,7 +381,7 @@ fn restore_finish_verifies_regular_file_type_and_mixed_bump_replay_readback() {
         let mut reports = [pair[0].2.clone(), pair[1].2.clone()];
         batch.finish(&root, &mut reports).unwrap();
         let settled = reports[0].origin.as_ref().and_then(|o| o.settled_at);
-        let captured = crate::inputs::capture_obligations(&root, &batch.listings["head"], Path::new("g1"), (baseline, 0), settled, None, 100).unwrap();
+        let captured = crate::inputs::capture_obligations(&root, &batch.listings["head"], (baseline, 0), settled, None, false, 100).unwrap();
         assert_eq!(captured.get("input"), Some(&(0, 0)), "rev={rev}");
         let _ = fs::remove_dir_all(&root);
     }
@@ -442,7 +442,7 @@ fn restore_finish_verifies_regular_file_type_and_mixed_bump_replay_readback() {
             batch.finish(&root, &mut reports).unwrap();
             let on_disk = stamp_of(fs::metadata(root.join("input")).unwrap().modified().unwrap());
             let settled = reports[0].origin.as_ref().and_then(|o| o.settled_at);
-            let captured = crate::inputs::capture_obligations(&root, &batch.listings["head"], Path::new("par"), (baseline, 0), settled, None, 100).unwrap();
+            let captured = crate::inputs::capture_obligations(&root, &batch.listings["head"], (baseline, 0), settled, None, false, 100).unwrap();
             assert_eq!(captured.get("input"), Some(&on_disk), "mode={mode} rev={rev}");
             let _ = fs::remove_dir_all(&root);
         }

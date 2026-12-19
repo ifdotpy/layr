@@ -218,13 +218,11 @@ pub(super) fn recover_line(host: &VfsHostState, repo: &Repo, name: &str, strict_
 
 pub fn recover(host: &VfsHostState) -> BTreeMap<String, String> {
     let mut errors = BTreeMap::new();
-    if !host.vfs_backend.starts_with("linux-fuse3") {
-        return errors;
-    }
+    let fuse_active = host.vfs_backend.starts_with("linux-fuse3");
     let projects = match Repo::list_projects(&host.home) {
         Ok(projects) => projects,
         Err(e) => {
-            errors.insert("projects".to_owned(), format!("{e:#}"));
+            if fuse_active { errors.insert("projects".to_owned(), format!("{e:#}")); }
             return errors;
         }
     };
@@ -239,14 +237,24 @@ pub fn recover(host: &VfsHostState) -> BTreeMap<String, String> {
                         && !line.is_attached
                         && line.storage_id.is_some()
                         && host.hub.get_line(&hub_key(&project, &line.name)).is_none()
-                        && let Err(e) = recover_line(host, &repo, &line.name, false)
                     {
-                        errors.insert(hub_key(&project, &line.name), format!("{e:#}"));
+                        if !fuse_active {
+                            let upper = repo.project_dir.join("vfs").join(line.storage_key()).join("upper");
+                            errors.insert(
+                                hub_key(&project, &line.name),
+                                format!(
+                                    "stranded FUSE line (host backend is '{}'; Linux >= 6.6 with FUSE direct-I/O mmap is required): upgrade kernel or downgrade Layr to commit uncommitted work (upper state at {})",
+                                    host.vfs_backend, upper.display(),
+                                ),
+                            );
+                        } else if let Err(e) = recover_line(host, &repo, &line.name, false) {
+                            errors.insert(hub_key(&project, &line.name), format!("{e:#}"));
+                        }
                     }
                 }
             }
             Err(e) => {
-                errors.insert(project, format!("{e:#}"));
+                if fuse_active { errors.insert(project, format!("{e:#}")); }
             }
         }
     }

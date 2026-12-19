@@ -154,9 +154,17 @@ impl Repo {
                     if storage_keys.contains(&key) || !store.file_type().is_ok_and(|ft| ft.is_dir()) { continue; }
                     let Some(listed) = locks(&store.path()) else { continue };
                     let held: Option<Vec<_>> = listed.iter()
-                        .map(|p| fs::symlink_metadata(p).ok().filter(|m| m.is_file())
-                            .and_then(|_| fs::OpenOptions::new().read(true).write(true).open(p).ok())
-                            .filter(|f| f.try_lock().is_ok())).collect();
+                        .map(|p| {
+                            if !fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) { return None; }
+                            let mut opts = fs::OpenOptions::new();
+                            opts.read(true).write(true);
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::OpenOptionsExt;
+                                opts.custom_flags(libc::O_NOFOLLOW);
+                            }
+                            opts.open(p).ok().filter(|f| f.metadata().is_ok_and(|m| m.is_file()) && f.try_lock().is_ok())
+                        }).collect();
                     if held.is_some() && locks(&store.path()).as_ref() == Some(&listed)
                         && !self.list_lines()?.iter().any(|l| l.storage_key() == key || l.name == key)
                     {

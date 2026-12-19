@@ -81,6 +81,35 @@ pub fn fs_clock_marker(path: &Path) -> Option<(i64, u32)> {
     u32::try_from(m.ctime_nanos).ok().filter(|&ns| ns < 1_000_000_000).map(|ns| (m.ctime_secs, ns))
 }
 
+/// Wait until the filesystem `ctime` clock on `path` strictly advances past its current tick
+/// (zero sleep on multigrain kernels; 1–4 ms on coarse-jiffy kernels) so earlier writes are
+/// strictly older than the returned marker.
+pub fn advance_clock_marker(path: &Path) -> Option<(i64, u32)> {
+    let file = File::open(path).ok()?;
+    let to_stamp = |m: FileStatKey| {
+        u32::try_from(m.ctime_nanos).ok().filter(|&ns| ns < 1_000_000_000).map(|ns| (m.ctime_secs, ns))
+    };
+    let start = to_stamp(touch_atime_marker(&file)?)?;
+    for _ in 0..50 {
+        let cur = to_stamp(touch_atime_marker(&file)?)?;
+        if cur > start { return Some(cur); }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    Some(start)
+}
+
+/// Whether the running Linux kernel version is at least `(min_major, min_minor)`.
+#[cfg(target_os = "linux")]
+pub fn linux_kernel_at_least(min_major: u32, min_minor: u32) -> bool {
+    let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+    // SAFETY: `uts` is valid writable memory.
+    if unsafe { libc::uname(&mut uts) } != 0 { return false; }
+    // SAFETY: `uts.release` is NUL-terminated by `uname(2)`.
+    let rel = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) }.to_string_lossy();
+    let mut parts = rel.split(|c: char| !c.is_ascii_digit()).filter_map(|p| p.parse::<u32>().ok());
+    matches!((parts.next(), parts.next()), (Some(maj), Some(min)) if (maj, min) >= (min_major, min_minor))
+}
+
 /// Set the `mtime` of `file` and check the filesystem kept exactly that time. A later output time
 /// can hide an input edit from a build tool, and an earlier one can reorder outputs built within
 /// one second (Ninja `restat`), so a filesystem with coarser times fails the restore.

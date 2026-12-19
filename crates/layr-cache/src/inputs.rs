@@ -7,6 +7,7 @@
 //! rewrites (`touch -r`, `cp -p`) while ignoring clean source lowerings from a prior restore.
 
 use crate::adapters::Stamp;
+use crate::store::SkipReason;
 use layr_objects::{git_hash, GitObjKind, GitOid};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -46,7 +47,7 @@ fn read_regular_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn differs_from_head(path: &Path, oid: GitOid, is_link: bool) -> bool {
+pub(crate) fn differs_from_head(path: &Path, oid: GitOid, is_link: bool) -> bool {
     if is_link {
         fs::read_link(path).ok().is_none_or(|t| git_hash(GitObjKind::Blob, t.as_os_str().as_encoded_bytes()) != oid)
     } else {
@@ -65,31 +66,29 @@ fn has_ancestor_in(rel: &str, set: &HashSet<&str>) -> bool {
     false
 }
 
-/// Capture obligations for a timestamp graph at `cache_rel` in `root`:
+/// Capture obligations for a timestamp graph in `root`:
 /// * Ancestor directories of `tracked` are checked top-down first so a symlinked or missing
 ///   ancestor is never traversed; every tracked file beneath a missing, non-directory, or
-///   metadata-changed ancestor (`ctime >= ctime_floor`) gets `(0, 0)`.
-/// * Every tracked file/link with `mtime >= floor`, `ctime >= ctime_floor`, or (when `run_start`
-///   is set) modified/reverted during the run gets its exact `mtime` (when `mtime > floor` and
-///   unbackdated) or `(0, 0)` (when equal-tick, backdated, missing, wrong-typed, or dirty).
+///   metadata-changed ancestor (`ctime >= ctime_floor`) gets `(0, 0)` (even when the directory
+///   also contains the cache itself, preventing `mv src ref && ... && mv ref src` bypasses).
+/// * Every tracked file/link with `mtime >= floor`, `ctime >= ctime_floor`, content differing
+///   from HEAD (when `verify_blobs` is true for mutable Git workspaces, or when touched at/after
+///   `run_start`) gets its exact `mtime` (when `mtime > floor` and unbackdated) or `(0, 0)`.
 ///
-/// Returns `None` if `root` or an input cannot be stat'd, crosses devices, lacks `ctime`, or
-/// obligations exceed `max`.
+/// Returns `Err(SkipReason::Unknown)` if `root` or an input cannot be stat'd, crosses devices,
+/// or lacks `ctime`, and `Err(SkipReason::PendingInputs)` if obligations exceed `max`.
 pub(crate) fn capture_obligations(
     root: &Path,
     tracked: &BTreeMap<String, (GitOid, bool)>,
-    cache_rel: &Path,
     floor: Stamp,
     settled_at: Option<Stamp>,
     run_start: Option<Stamp>,
+    verify_blobs: bool,
     max: usize,
-) -> Option<BTreeMap<String, Stamp>> {
-    let root_dev = dev_and_ctime(&fs::symlink_metadata(root).ok()?)?.0;
+) -> Result<BTreeMap<String, Stamp>, SkipReason> {
+    let root_meta = fs::metadata(root).ok().filter(|m| m.is_dir()).ok_or(SkipReason::Unknown)?;
+    let root_dev = dev_and_ctime(&root_meta).ok_or(SkipReason::Unknown)?.0;
     let ctime_floor = settled_at.map_or(floor, |s| floor.max(s));
-    let cache_str = cache_rel.to_string_lossy();
-    let cache_ancestors: BTreeSet<&str> = std::iter::successors(Some(cache_str.as_ref()), |p| {
-        p.rfind('/').map(|i| &p[..i])
-    }).collect();
 
     let mut dirs = BTreeSet::new();
     for rel in tracked.keys() {
@@ -108,69 +107,64 @@ pub(crate) fn capture_obligations(
     let mut tainted_dirs: HashSet<&str> = HashSet::new();
     let mut out = BTreeMap::new();
     for d in dirs {
-        let in_cache_anc = cache_ancestors.contains(d);
         if has_ancestor_in(d, &tainted_dirs) {
             tainted_dirs.insert(d);
-            if !in_cache_anc { out.insert(d.to_owned(), (0, 0)); }
-            if out.len() > max { return None; }
+            out.insert(d.to_owned(), (0, 0));
+            if out.len() > max { return Err(SkipReason::PendingInputs); }
             continue;
         }
         match fs::symlink_metadata(root.join(d)) {
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
                 tainted_dirs.insert(d);
-                if !in_cache_anc { out.insert(d.to_owned(), (0, 0)); }
+                out.insert(d.to_owned(), (0, 0));
             }
-            Err(_) => return None,
+            Err(_) => return Err(SkipReason::Unknown),
             Ok(m) if !m.is_dir() => {
                 tainted_dirs.insert(d);
-                if !in_cache_anc { out.insert(d.to_owned(), (0, 0)); }
+                out.insert(d.to_owned(), (0, 0));
             }
             Ok(m) => {
-                let (dev, ct) = dev_and_ctime(&m)?;
-                if dev != root_dev { return None; }
-                let mt = stamp_of(m.modified().ok()?);
+                let (dev, ct) = dev_and_ctime(&m).ok_or(SkipReason::Unknown)?;
+                if dev != root_dev { return Err(SkipReason::Unknown); }
+                let mt = stamp_of(m.modified().map_err(|_| SkipReason::Unknown)?);
                 let touched_after = ct >= ctime_floor || run_start.is_some_and(|s| ct >= s && ct > mt);
-                if !in_cache_anc {
-                    if touched_after {
-                        tainted_dirs.insert(d);
-                        out.insert(d.to_owned(), (0, 0));
-                    } else if mt >= floor {
-                        out.insert(d.to_owned(), if mt > floor { mt } else { (0, 0) });
-                    }
-                } else if ct > mt && (ct >= ctime_floor || run_start.is_some_and(|s| ct >= s)) {
+                if touched_after {
                     tainted_dirs.insert(d);
+                    out.insert(d.to_owned(), (0, 0));
+                } else if mt >= floor {
+                    out.insert(d.to_owned(), if mt > floor { mt } else { (0, 0) });
                 }
             }
         }
-        if out.len() > max { return None; }
+        if out.len() > max { return Err(SkipReason::PendingInputs); }
     }
 
     let files: Vec<(&String, &(GitOid, bool))> = tracked.iter().collect();
-    let file_hits: Option<Vec<Option<(String, Stamp)>>> = files.par_iter().map(|&(rel, &(oid, is_link))| {
+    let file_hits: Result<Vec<Option<(String, Stamp)>>, SkipReason> = files.par_iter().map(|&(rel, &(oid, is_link))| {
         if has_ancestor_in(rel, &tainted_dirs) {
-            return Some(Some(((*rel).clone(), (0, 0))));
+            return Ok(Some(((*rel).clone(), (0, 0))));
         }
         let p = root.join(rel);
         match fs::symlink_metadata(&p) {
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Some(Some(((*rel).clone(), (0, 0)))),
-            Err(_) => None,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(Some(((*rel).clone(), (0, 0)))),
+            Err(_) => Err(SkipReason::Unknown),
             Ok(m) => {
                 if m.is_symlink() != is_link || (!is_link && !m.is_file()) {
-                    return Some(Some(((*rel).clone(), (0, 0))));
+                    return Ok(Some(((*rel).clone(), (0, 0))));
                 }
-                let (dev, ct) = dev_and_ctime(&m)?;
-                if dev != root_dev { return None; }
-                let mt = stamp_of(m.modified().ok()?);
+                let (dev, ct) = dev_and_ctime(&m).ok_or(SkipReason::Unknown)?;
+                if dev != root_dev { return Err(SkipReason::Unknown); }
+                let mt = stamp_of(m.modified().map_err(|_| SkipReason::Unknown)?);
                 let t_max = mt.max(ct);
                 let touched_after = ct >= ctime_floor || run_start.is_some_and(|s| ct >= s && ct > mt);
-                if run_start.is_some_and(|s| t_max >= s) && differs_from_head(&p, oid, is_link) {
-                    Some(Some(((*rel).clone(), (0, 0))))
+                if (verify_blobs || run_start.is_some_and(|s| t_max >= s)) && differs_from_head(&p, oid, is_link) {
+                    Ok(Some(((*rel).clone(), (0, 0))))
                 } else if mt > floor && (!touched_after || ct <= mt) {
-                    Some(Some(((*rel).clone(), mt)))
+                    Ok(Some(((*rel).clone(), mt)))
                 } else if mt >= floor || touched_after {
-                    Some(Some(((*rel).clone(), (0, 0))))
+                    Ok(Some(((*rel).clone(), (0, 0))))
                 } else {
-                    Some(None)
+                    Ok(None)
                 }
             }
         }
@@ -178,9 +172,9 @@ pub(crate) fn capture_obligations(
 
     for (k, v) in file_hits?.into_iter().flatten() {
         out.insert(k, v);
-        if out.len() > max { return None; }
+        if out.len() > max { return Err(SkipReason::PendingInputs); }
     }
-    Some(out)
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -224,16 +218,16 @@ mod tests {
             ("src/missing.rs".into(), (git_hash(GitObjKind::Blob, b"gone"), false)),
         ]);
         // Settle right after setup so setup ctimes are strictly before `settled`.
-        let settled = layr_objects::fsutil::fs_clock_marker(root.path()).unwrap();
+        let settled = layr_objects::fsutil::advance_clock_marker(root.path()).unwrap();
         // Floor = 1_000_000_009: captures `src/new.rs` (> floor) and `src/missing.rs` ((0, 0)),
         // while `src/old.rs` (< floor, ctime < settled) stays clean.
-        let owed = capture_obligations(root.path(), &tracked, Path::new("target"), (1_000_000_009, 0), Some(settled), None, 100).unwrap();
+        let owed = capture_obligations(root.path(), &tracked, (1_000_000_009, 0), Some(settled), None, false, 100).unwrap();
         assert_eq!(owed, BTreeMap::from([
             ("src/missing.rs".into(), (0, 0)),
             ("src/new.rs".into(), (1_000_000_010, 0)),
         ]));
         // Exact equal tick (`mt == floor`) is captured conservatively as `(0, 0)`.
-        let equal = capture_obligations(root.path(), &tracked, Path::new("target"), (1_000_000_010, 0), Some(settled), None, 100).unwrap();
+        let equal = capture_obligations(root.path(), &tracked, (1_000_000_010, 0), Some(settled), None, false, 100).unwrap();
         assert_eq!(equal, BTreeMap::from([
             ("src/missing.rs".into(), (0, 0)),
             ("src/new.rs".into(), (0, 0)),
@@ -241,14 +235,14 @@ mod tests {
         // Backdated rewrite with old mtime restored (`touch -r`) after `settled` is caught via ctime.
         fs::write(root.path().join("src/old.rs"), "old").unwrap();
         set_sec(&root.path().join("src/old.rs"), 1_000_000_000);
-        let backdated = capture_obligations(root.path(), &tracked, Path::new("target"), (1_000_000_009, 0), Some(settled), None, 100).unwrap();
+        let backdated = capture_obligations(root.path(), &tracked, (1_000_000_009, 0), Some(settled), None, false, 100).unwrap();
         assert_eq!(backdated.get("src/old.rs"), Some(&(0, 0)));
 
         // Re-settle, then swap `src/sub` away and back: `src/sub/dirty.rs` is untouched, but `src/sub` ctime advances.
-        let settled2 = layr_objects::fsutil::fs_clock_marker(root.path()).unwrap();
+        let settled2 = layr_objects::fsutil::advance_clock_marker(root.path()).unwrap();
         fs::rename(root.path().join("src/sub"), root.path().join("src/sub_ref")).unwrap();
         fs::rename(root.path().join("src/sub_ref"), root.path().join("src/sub")).unwrap();
-        let moved = capture_obligations(root.path(), &tracked, Path::new("target"), (1_000_000_009, 0), Some(settled2), None, 100).unwrap();
+        let moved = capture_obligations(root.path(), &tracked, (1_000_000_009, 0), Some(settled2), None, false, 100).unwrap();
         assert_eq!(moved.get("src/sub/dirty.rs"), Some(&(0, 0)));
 
         // Symlinked ancestor directory is never traversed outside `root` and marks descendants `(0, 0)`.
@@ -258,12 +252,19 @@ mod tests {
             let esc_tracked = BTreeMap::from([
                 ("esc/secret.rs".into(), (git_hash(GitObjKind::Blob, b"outside"), false)),
             ]);
-            let esc = capture_obligations(root.path(), &esc_tracked, Path::new("target"), (2_000_000_000, 0), Some(settled2), None, 100).unwrap();
+            let esc = capture_obligations(root.path(), &esc_tracked, (2_000_000_000, 0), Some(settled2), None, false, 100).unwrap();
             assert_eq!(esc.get("esc"), Some(&(0, 0)));
             assert_eq!(esc.get("esc/secret.rs"), Some(&(0, 0)));
         }
 
-        // Overflow returns None.
-        assert!(capture_obligations(root.path(), &tracked, Path::new("target"), (1_000_000_009, 0), Some(settled2), None, 1).is_none());
+        // Overflow returns PendingInputs; missing root returns Unknown.
+        assert_eq!(
+            capture_obligations(root.path(), &tracked, (1_000_000_009, 0), Some(settled2), None, false, 1).unwrap_err(),
+            SkipReason::PendingInputs,
+        );
+        assert_eq!(
+            capture_obligations(&root.path().join("no-such-root"), &tracked, (1_000_000_009, 0), Some(settled2), None, false, 100).unwrap_err(),
+            SkipReason::Unknown,
+        );
     }
 }

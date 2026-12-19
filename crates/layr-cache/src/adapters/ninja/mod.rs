@@ -2,13 +2,17 @@
 
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
-use std::{fs, path::Path, process::Command, time::{Duration, UNIX_EPOCH}};
+use std::{fs, path::Path, process::Command};
 
 use super::{
     checkout_revisions, clamp_baseline_mtime, executable_path, normalize_prefix, workspace_binary_at, workspace_version, CacheAdapter,
     MtimeUnavailable, RelocateContext, RelocateReport, CACHE_META_FILE, CLANG_REVISION, C_DRIVERS, RUST_REVISION,
 };
 use crate::cache_common::dep_matches_unbumpable;
+
+mod log;
+pub(crate) use log::bound_by_ninja_log;
+use log::verify_ninja_deps;
 
 /// reports `baseline_mtime` for `LayrFS` deterministic `mtime` (ADR-0005, ADR-0006).
 #[derive(Clone, Copy, Debug, Default)]
@@ -27,10 +31,21 @@ impl CacheAdapter for NinjaAdapter {
         let name = &*name.to_ascii_lowercase();
         let probe = || {
             let (revisions, search) = (self.checkout_identity(name, root)?, std::env::var("PATH").ok()?);
-            let drivers = C_DRIVERS.par_iter().filter_map(|&bin| executable_path(bin, &search, root).map(|p| workspace_binary_at(bin, root, &p).map(|id| (bin, id)))).collect::<Option<Vec<_>>>()?;
+            // A graph can mix drivers (clang + clang++, cc + c++), so hash every present driver.
+            let drivers = C_DRIVERS
+                .par_iter()
+                .filter_map(|&bin| {
+                    executable_path(bin, &search, root)
+                        .map(|p| workspace_binary_at(bin, root, &p).map(|id| (bin, id)))
+                })
+                .collect::<Option<Vec<_>>>()?;
             if drivers.is_empty() && !root.join(CLANG_REVISION).is_file() { return None; }
             let compiler = blake3::hash(&serde_json::to_vec(&drivers).ok()?);
-            let builder = match name { "siso" => workspace_version("siso", root)?, "gn" => workspace_version("gn", root).unwrap_or_default(), _ => workspace_version("ninja", root).unwrap_or_default() };
+            let builder = match name {
+                "siso" => workspace_version("siso", root)?,
+                "gn" => workspace_version("gn", root).unwrap_or_default(),
+                _ => workspace_version("ninja", root).unwrap_or_default(),
+            };
             Some(format!("{name}:{compiler}:{revisions}:{builder}"))
         };
         Some(probe().unwrap_or_else(|| super::unknown_toolchain(name)))
@@ -108,8 +123,10 @@ fn verify_graph(
         if unbumpable.is_empty() && path.exists() { report.baseline_mtime = report.baseline_mtime.min(Some(super::output_secs(&path)?)); }
         if unbumpable.is_empty() && name == ".ninja_log" {
             if !kind.is_file() { bail!("unsafe build metadata {}", path.display()); }
+            // Sources go no later than every time Ninja compares against them, including `.ninja_log` restat times.
             let mut f = report.baseline_mtime.map(|s| (s, 0));
-            bound_by_ninja_log(&path, &mut f, ctx.origin.as_ref().is_none_or(|m| m.version < super::ORIGIN_VERSION))?;
+            let legacy = ctx.origin.as_ref().is_none_or(|m| m.version < super::ORIGIN_VERSION);
+            bound_by_ninja_log(&path, &mut f, legacy, legacy)?;
             report.baseline_mtime = f.map(|s| s.0);
         }
         if kind.is_dir() { verify_graph(&path, old, ctx, report, unbumpable, scan)?; continue; }
@@ -124,28 +141,21 @@ fn verify_graph(
             if name != "args.gn" { report.checked_files += 1; }
         }
     }
-    if siso && let Some(from) = Some(old.context("missing original Siso workspace")?) && from != root {
-        let out = Command::new("siso").current_dir(root).args(["fs", "relocate", "-C"]).arg(dir).arg("-from").arg(from).output().context("siso fs relocate")?;
-        if !out.status.success() { bail!("siso fs relocate: {}", String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("failed")); }
-        report.rewritten_files += 1;
-    }
-    Ok(())
-}
-
-/// Oldest `.ninja_log` restat time bounds `baseline`; future times are foreign. When `legacy_sec`
-/// is true (2.15.x whole-second trees) and the log mtime has 0 ns, same-second entries are floored.
-pub(crate) fn bound_by_ninja_log(path: &Path, baseline: &mut Option<crate::adapters::Stamp>, legacy_sec: bool) -> Result<()> {
-    let (text, written) = (fs::read_to_string(path)?, fs::metadata(path)?.modified()?);
-    let (w_dur, bad) = (written.duration_since(UNIX_EPOCH).unwrap_or_default(), |w: &str| MtimeUnavailable(format!("{w} in {}", path.display())));
-    let sec_trunc = legacy_sec && w_dur.subsec_nanos() == 0;
-    let unit: fn(u64) -> Duration = match text.lines().next() { Some("# ninja log v5") => |v| if v >= 1_000_000_000_000 { Duration::from_nanos(v) } else { Duration::from_secs(v) }, Some("# ninja log v6" | "# ninja log v7") => Duration::from_nanos, _ => bail!(bad("unknown Ninja log format")) };
-    for line in text.lines().skip(1) {
-        let mut f = line.split('\t');
-        let (Some(Ok(_)), Some(Ok(_)), Some(Ok(at)), Some(out), Some(hash), None) = (f.next().map(str::parse::<u64>), f.next().map(str::parse::<u64>), f.next().map(|t| t.parse().map(unit)), f.next(), f.next(), f.next()) else { bail!(bad("malformed record")) };
-        if out.is_empty() || hash.is_empty() || UNIX_EPOCH.checked_add(at).is_none_or(|t| if sec_trunc { at.as_secs() > w_dur.as_secs() } else { t > written }) { bail!(bad("malformed record or one after the last write")); }
-        if !at.is_zero() {
-            let st = (at.as_secs() as i64, if sec_trunc { 0 } else { at.subsec_nanos() });
-            *baseline = Some(baseline.map_or(st, |cur| cur.min(st)));
+    if siso {
+        let from = old.context("missing original Siso workspace")?;
+        if from != root {
+            let out = Command::new("siso")
+                .current_dir(root)
+                .args(["fs", "relocate", "-C"])
+                .arg(dir)
+                .arg("-from")
+                .arg(from)
+                .output()
+                .context("siso fs relocate")?;
+            if !out.status.success() {
+                bail!("siso fs relocate: {}", String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("failed"));
+            }
+            report.rewritten_files += 1;
         }
     }
     Ok(())
@@ -163,7 +173,7 @@ fn tokenize_ninja(rest: &str, split_words: bool) -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn check_ninja_dep(clean: &str, path: &Path, loc: Option<usize>, root: &Path, old_prefix: Option<&str>, new_prefix: &str, base_rel: Option<&str>, unbumpable: &[String]) -> Result<()> {
+pub(super) fn check_ninja_dep(clean: &str, path: &Path, loc: Option<usize>, root: &Path, old_prefix: Option<&str>, new_prefix: &str, base_rel: Option<&str>, unbumpable: &[String]) -> Result<()> {
     if is_foreign_abs_path(clean, old_prefix, new_prefix) { bail!("foreign absolute path '{clean}' in {}{}", path.display(), loc.map_or(String::new(), |l| format!(":{l}"))); }
     if !unbumpable.is_empty() && let Some(u) = dep_matches_unbumpable(clean, root, new_prefix, old_prefix, base_rel, unbumpable, false) { bail!(MtimeUnavailable(format!("cannot mark changed input '{u}' newer than cached outputs"))); }
     Ok(())
@@ -222,28 +232,6 @@ fn verify_ninja_file_recursive(path: &Path, ctx: &RelocateContext, old_prefix: O
         let inc_path = if Path::new(&inc).is_absolute() { std::path::PathBuf::from(&inc) } else { ctx.cache_dir.join(&inc) };
         if !inc_path.is_file() { bail!(MtimeUnavailable(format!("cannot verify ninja include '{inc}' for unbumpable input '{}'", unbumpable[0]))); }
         verify_ninja_file_recursive(&inc_path, ctx, old_prefix, new_prefix, base_rel, unbumpable, scan, false)?;
-    }
-    Ok(())
-}
-
-fn verify_ninja_deps(path: &Path, root: &Path, old_prefix: Option<&str>, new_prefix: &str, base_rel: Option<&str>, unbumpable: &[String]) -> Result<()> {
-    let raw = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    if raw.len() < 16 || &raw[..12] != b"# ninjadeps\n" { bail!("unsupported_format: corrupted .ninja_deps header in {}", path.display()); }
-    let version = u32::from_le_bytes(raw[12..16].try_into()?);
-    if !super::registry::format_versions("ninja").contains(&version) { bail!("unsupported_format: unsupported .ninja_deps version {version} in {}", path.display()); }
-    let mut pos = 16usize;
-    while pos + 4 <= raw.len() {
-        let header = u32::from_le_bytes(raw[pos..pos + 4].try_into()?);
-        pos += 4;
-        let (is_deps, size) = ((header & 0x8000_0000) != 0, (header & 0x7fff_ffff) as usize);
-        if size == 0 || pos + size > raw.len() { bail!("truncated .ninja_deps record at offset {pos} in {}", path.display()); }
-        let payload = &raw[pos..pos + size];
-        pos += size;
-        if !is_deps {
-            let name = payload.len().checked_sub(4).map(|end| &payload[..end]).with_context(|| format!("malformed .ninja_deps path record in {}", path.display()))?;
-            let dep_path = std::str::from_utf8(name).with_context(|| format!("invalid UTF-8 path in {}", path.display()))?.trim_end_matches('\0');
-            check_ninja_dep(dep_path, path, None, root, old_prefix, new_prefix, base_rel, unbumpable)?;
-        }
     }
     Ok(())
 }

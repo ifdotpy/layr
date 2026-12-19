@@ -371,14 +371,14 @@ fn ninja_v5_nanosecond_log_and_epoch_zero_round_trip() {
         "# ninja log v5\n0\t5\t1700000000123456789\tns.o\taaaa\n",
     ).unwrap();
     let mut base = Some((i64::MAX, u32::MAX));
-    super::bound_by_ninja_log(&out.join(".ninja_log"), &mut base, false).unwrap();
+    super::bound_by_ninja_log(&out.join(".ninja_log"), &mut base, false, false).unwrap();
     assert_eq!(base, Some((1_700_000_000, 123_456_789)));
     fs::write(
         out.join(".ninja_log"),
         "# ninja log v5\n0\t5\t1700000005\tsec.o\tbbbb\n",
     ).unwrap();
     let mut base_sec = Some((i64::MAX, u32::MAX));
-    super::bound_by_ninja_log(&out.join(".ninja_log"), &mut base_sec, false).unwrap();
+    super::bound_by_ninja_log(&out.join(".ninja_log"), &mut base_sec, false, false).unwrap();
     assert_eq!(base_sec, Some((1_700_000_005, 0)));
 
     // Exact Unix epoch zero (1970-01-01T00:00:00Z) round-trips through ObjectPool cache trees.
@@ -445,17 +445,28 @@ fn git_depth3_sibling_assume_unchanged_legacy_log_and_stamp_overflow() {
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     };
 
-    // 1. Legacy whole-second `.ninja_log` (0ns file mtime with subsec record) accepted when legacy=true, rejected when legacy=false.
+    // 1. Legacy whole-second `.ninja_log`: unambiguous single-output log is accepted and upgrades
+    //    its own mtime so a subsequent strict save succeeds; two outputs sharing a whole second
+    //    with distinct sub-second times (collapsed ordering) are rejected.
     let dir = Cleanup(std::env::temp_dir().join(format!("layr-ninja-r1-{}", rand::random::<u64>())));
     fs::create_dir_all(&dir.0).unwrap();
     let log = dir.0.join(".ninja_log");
     fs::write(&log, "# ninja log v7\n0\t5\t1700000100123456789\tapp\taaaa\n").unwrap();
     at(&log, UNIX_EPOCH + Duration::from_secs(1_700_000_100));
     let mut b_strict = None;
-    assert!(super::bound_by_ninja_log(&log, &mut b_strict, false).is_err());
+    assert!(super::bound_by_ninja_log(&log, &mut b_strict, false, false).is_err());
     let mut b_legacy = None;
-    super::bound_by_ninja_log(&log, &mut b_legacy, true).unwrap();
+    super::bound_by_ninja_log(&log, &mut b_legacy, true, true).unwrap();
     assert_eq!(b_legacy, Some((1_700_000_100, 0)));
+    let mut b_after_upgrade = None;
+    super::bound_by_ninja_log(&log, &mut b_after_upgrade, false, false).unwrap();
+    assert_eq!(b_after_upgrade, Some((1_700_000_100, 123_456_789)));
+
+    let ambig = dir.0.join(".ninja_log_ambig");
+    fs::write(&ambig, "# ninja log v7\n0\t5\t1700000100055000000\tapp\taaaa\n0\t5\t1700000100077000000\tgen\tbbbb\n").unwrap();
+    at(&ambig, UNIX_EPOCH + Duration::from_secs(1_700_000_100));
+    assert!(super::bound_by_ninja_log(&ambig, &mut None, true, true).is_err(),
+        "two outputs sharing a truncated second with distinct ns must be rejected");
 
     // 2. Invalid obligation timestamp `[9223372036854775807, 1000000000]` rejected cleanly without panic.
     let bad_dir = dir.0.join("bad-stamp");
@@ -501,16 +512,55 @@ fn git_depth3_sibling_assume_unchanged_legacy_log_and_stamp_overflow() {
     assert!(fs::metadata(root.join("input")).unwrap().modified().unwrap() > UNIX_EPOCH + Duration::from_secs(1_700_000_200),
         "depth-3 untracked sibling must block lowering input below its outputs");
 
-    // 4. `--assume-unchanged` local edit is never lowered below outputs.
-    fs::remove_dir_all(root.join("out")).unwrap();
+    // 4. Partly tracked sibling directory (`out/linux/one/.gitkeep` tracked in Git) still discovers
+    //    the direct sidecar file emitted by `git ls-files --others --directory` and blocks lowering.
+    fs::write(root.join("out/linux/one/.gitkeep"), "").unwrap();
+    let c_c = run(&root, "git add -f out/linux/one/.gitkeep && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm C --no-verify && git rev-parse HEAD");
     fs::create_dir_all(root.join("out/two")).unwrap();
     fs::write(root.join("out/two/build.ninja"), "rule cp\n  command = cp $in $out\nbuild app: cp ../../input\n").unwrap();
-    run(&root, "ninja -C out/two >&2 && mv out/two saved3");
-    stamp_dir(&root.join("saved3"), &c_b, "out/two", 1_700_000_100);
-    run(&root, "git update-index --assume-unchanged input && echo HIDDEN >input");
+    run(&root, "ninja -C out/two >&2 && mv out/two saved2b");
+    stamp_dir(&root.join("saved2b"), &c_c, "out/two", 1_700_000_100);
+    assert_eq!(install_git_cache(&root.join("saved2b"), &root, &d2, &platform, 1_700_000_100, &c_c, &c_c).unwrap(), None);
+    assert!(fs::metadata(root.join("input")).unwrap().modified().unwrap() > UNIX_EPOCH + Duration::from_secs(1_700_000_200),
+        "direct sidecar in partly-tracked sibling dir must block lowering");
+
+    // 5. `--assume-unchanged` local file edit and retargeted symlink are never lowered below outputs.
+    fs::remove_dir_all(root.join("out")).unwrap();
+    fs::create_dir_all(root.join("out/two")).unwrap();
+    fs::write(root.join("out/two/build.ninja"), "rule cat2\n  command = cat $in > $out\nbuild app: cat2 ../../input ../../selected\n").unwrap();
+    fs::write(root.join("other"), "OTHER\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("input", root.join("selected")).unwrap();
+    let c_d = run(&root, "git add other selected && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm D --no-verify && ninja -C out/two >&2 && mv out/two saved3 && git rev-parse HEAD");
+    stamp_dir(&root.join("saved3"), &c_d, "out/two", 1_700_000_100);
+    run(&root, "git update-index --assume-unchanged input selected && echo HIDDEN >input");
+    #[cfg(unix)]
+    {
+        fs::remove_file(root.join("selected")).unwrap();
+        std::os::unix::fs::symlink("other", root.join("selected")).unwrap();
+    }
     let hidden_mtime = fs::metadata(root.join("input")).unwrap().modified().unwrap();
-    assert_eq!(install_git_cache(&root.join("saved3"), &root, &d2, &platform, 1_700_000_100, &c_b, &c_b).unwrap(), None);
+    assert_eq!(install_git_cache(&root.join("saved3"), &root, &d2, &platform, 1_700_000_100, &c_d, &c_d).unwrap(), None);
     let after = fs::metadata(root.join("input")).unwrap().modified().unwrap();
     assert!(after >= hidden_mtime && after > UNIX_EPOCH + Duration::from_secs(1_700_000_100),
         "hidden --assume-unchanged edit must not be lowered: {after:?} vs {hidden_mtime:?}");
+    #[cfg(unix)]
+    assert!(fs::metadata(root.join("other")).unwrap().modified().unwrap() > UNIX_EPOCH + Duration::from_secs(1_700_000_100),
+        "target of hidden --assume-unchanged retargeted symlink must stay newer than cached outputs");
+
+    // 6. Manual Git save with an `--assume-unchanged` edit records an obligation (never publishes
+    //    clean under unprefixed toolchain for HEAD).
+    let home = dir.0.join("layr-home");
+    let repo = layr_core::Repo::init(&home, "git-assume").unwrap();
+    let out_dir = root.join("out/two");
+    let save_out = crate::CacheManager::save_declared(
+        &repo, &root, &out_dir, false, &c_d, "two", &d2, &platform, &mut crate::InstallChecks::default(),
+    ).unwrap();
+    let crate::SaveOutcome::Published(rec) = save_out else { panic!("expected published v3 entry, got {save_out:?}"); };
+    assert!(rec.toolchain.starts_with("v3/"), "hidden --assume-unchanged edit must publish with obligations under v3/: {}", rec.toolchain);
+    let saved_meta = CacheOriginMeta::load(&out_dir).unwrap().unwrap();
+    let owed = saved_meta.obligations.unwrap();
+    assert_eq!(owed.get("input"), Some(&(0, 0)), "hidden edit must be recorded as obligation: {owed:?}");
+    #[cfg(unix)]
+    assert_eq!(owed.get("selected"), Some(&(0, 0)), "hidden retargeted symlink must be recorded as obligation: {owed:?}");
 }

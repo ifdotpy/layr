@@ -631,7 +631,7 @@ impl LineVfs {
                 in_upper: true, initial_nlookup: 1, opaque: true,
                 ..InodeInit::new(FileType::Directory, parent, name.to_string(), perm, 0)
             };
-            Ok((init, None, Box::new(move |path, (mtime, mtime_nsec)| JournalOp::Mkdir { path, mode: perm, mtime, opaque: true, mtime_nsec })))
+            Ok((init, None, Box::new(move |path, (mtime, mtime_nsec)| JournalOp::Mkdir { path, mode: perm, mtime, opaque: true, mtime_nsec, clean: false })))
         })
     }
 
@@ -1327,7 +1327,7 @@ impl LineVfs {
     // Internal Helpers
     // -------------------------------------------------------------------------
 
-    fn append_snapshot_ops(snap: &OverlaySnapshot, managed: &BTreeMap<String, String>, ops: &mut Vec<JournalOp>) -> Vec<JournalOp> {
+    fn append_snapshot_ops(snap: &OverlaySnapshot, ops: &mut Vec<JournalOp>) -> Vec<JournalOp> {
         for wo in &snap.root_whiteouts {
             ops.push(JournalOp::Unlink { path: wo.clone(), mtime_ns: 0 });
         }
@@ -1357,12 +1357,9 @@ impl LineVfs {
                     }
                 }
                 SnapshotEntryKind::Dir { mode, mtime, mtime_nsec, in_upper, has_explicit_mtime, has_explicit_mode, opaque, whiteouts, .. } => {
-                    let prefix = format!("{}/", entry.rel_path);
-                    let synthetic_parent = *in_upper && !snap.dirty_paths.contains(&entry.rel_path)
-                        && !*opaque && whiteouts.is_empty() && !*has_explicit_mode
-                        && managed.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix));
-                    if (*in_upper && !synthetic_parent) || *opaque {
-                        ops.push(JournalOp::Mkdir { path: entry.rel_path.clone(), mode: *mode, mtime: *mtime, opaque: *opaque, mtime_nsec: *mtime_nsec });
+                    if *in_upper || *opaque {
+                        let clean = !snap.dirty_paths.contains(&entry.rel_path) && !*opaque && whiteouts.is_empty();
+                        ops.push(JournalOp::Mkdir { path: entry.rel_path.clone(), mode: *mode, mtime: *mtime, opaque: *opaque, mtime_nsec: *mtime_nsec, clean });
                     } else if *has_explicit_mode {
                         ops.push(JournalOp::Chmod { path: entry.rel_path.clone(), mode: *mode });
                     }
@@ -1503,14 +1500,14 @@ impl LineVfs {
         let mut frozen = self.epochs.read().unwrap().frozen_snapshots();
         let mut ops = Vec::new();
 
-        // Preserve frozen checkpoints across compaction so `rollback_epoch` survives restarts,
-        // emitting each snapshot's overlay entries BEFORE its managed links so a directory
-        // replacing a lower regular file is created before any nested managed link.
+        // Public compaction (`switch_base`) expires rollback checkpoints first, so `frozen` is
+        // normally empty; if any frozen checkpoint ever remained, note that compacted `ManagedLink`
+        // records do not carry per-install IDs.
         for (idx, (epoch_id, fsnap)) in frozen.iter_mut().enumerate() {
             self.materialize_relocated_snapshot(fsnap, *epoch_id, &cur_root)?;
             self.epochs.write().unwrap().replace_frozen_snapshot(*epoch_id, fsnap.clone());
             if idx > 0 { ops.push(JournalOp::Demote { path: String::new() }); }
-            let dir_times = Self::append_snapshot_ops(fsnap, &fsnap.managed_links, &mut ops);
+            let dir_times = Self::append_snapshot_ops(fsnap, &mut ops);
             for (path, target) in &fsnap.managed_links {
                 ops.push(JournalOp::ManagedLink { path: path.clone(), target: target.clone(), mtime_ns: 0 });
             }
@@ -1524,7 +1521,7 @@ impl LineVfs {
             ops.push(JournalOp::Demote { path: String::new() });
         }
         let live_links = self.managed_links.read().unwrap().clone();
-        let dir_times = Self::append_snapshot_ops(&snap, &live_links, &mut ops);
+        let dir_times = Self::append_snapshot_ops(&snap, &mut ops);
         for (path, target) in &live_links {
             ops.push(JournalOp::ManagedLink { path: path.clone(), target: target.clone(), mtime_ns: 0 });
         }
@@ -2850,7 +2847,7 @@ impl LineVfs {
                     self.replay_upper_file(&norm, upper_file, *epoch, *size, mode, (*mtime, *mtime_nsec))?;
                     self.mark_dirty_path(&norm);
                 }
-                JournalOp::Mkdir { path, mode, mtime, opaque, mtime_nsec } => {
+                JournalOp::Mkdir { path, mode, mtime, opaque, mtime_nsec, clean } => {
                     let norm = normalize_rel_path(path)?;
                     let (parent_ino, base) = self.resolve_parent_dir(&norm, Some((*mtime, *mtime_nsec)))?;
                     let parent_node = self.slab.get(parent_ino).ok_or(VfsError::NotFound)?;
@@ -2862,7 +2859,7 @@ impl LineVfs {
                             if *opaque && let Some(d) = existing.state.lock().unwrap().dir.as_mut() {
                                 d.opaque = true;
                             }
-                            self.mark_dirty_path(&norm);
+                            if !*clean { self.mark_dirty_path(&norm); }
                             continue;
                         }
                         self.detach_child_by_name(parent_ino, &base)?;
@@ -2873,7 +2870,7 @@ impl LineVfs {
                     });
                     insert_dir_child(&parent_node, base, node.ino)?;
                     self.replay_entries_changed(&norm, (*mtime, *mtime_nsec));
-                    self.mark_dirty_path(&norm);
+                    if !*clean { self.mark_dirty_path(&norm); }
                 }
                 JournalOp::Unlink { path, mtime_ns } | JournalOp::Rmdir { path, mtime_ns } => self.replay_unlink(path, *mtime_ns, true, false)?,
                 JournalOp::Rename { from, to, mtime_ns } => {

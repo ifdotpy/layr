@@ -2,7 +2,7 @@
 
 Thin composite GitHub Action for installing **Layr v2.3+** (with the `layr-cc` compiler wrapper) and warming build caches via either:
 
-- **Instant CoW node mounts** (`layr fork --pod-id ...`) when running on EKS / self-hosted runners with the [`layr-node` DaemonSet](../helm/layr-node/README.md) socket mounted at `/run/layr/api.sock`, or
+- **Instant CoW node mounts** (`layr fork --pod-id ...`) for raw (`noop`) images or explicit `--tree-id` mounts when running on EKS / self-hosted runners with the [`layr-node` DaemonSet](../helm/layr-node/README.md) socket mounted at `/run/layr/api.sock`, or
 - **Single-pass streaming cache warm** (`layr cache fetch-warm`) on standard GitHub-hosted runners when `remote` is configured.
 
 Supports **Linux (`x86_64`, `aarch64`)** and **macOS (`darwin-aarch64`)** with mandatory SHA-256 verification against GitHub Releases.

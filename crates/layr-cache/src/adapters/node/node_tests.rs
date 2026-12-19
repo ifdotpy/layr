@@ -489,7 +489,8 @@ fn legacy_npm_and_pnpm_verify_staged_modules_and_interop_identities() {
     let staged_pnpm = dir.0.join("staged-pnpm");
     fs::create_dir_all(staged_pnpm.join(".pnpm")).unwrap();
     fs::write(staged_pnpm.join(".pnpm/lock.yaml"), plock).unwrap();
-    let (v3_id, legacy_id) = super::installed_at("pnpm", &ws2, Path::new("node_modules"), &staged_pnpm).unwrap();
+    let staged_res = super::installed_at("pnpm", &ws2, Path::new("node_modules"), &staged_pnpm).unwrap();
+    let (v3_id, legacy_id) = (staged_res.v3_id, staged_res.legacy_id);
     assert_ne!(v3_id, legacy_id, "v3 identity hashes package.json + lockfile while legacy hashes lockfile only");
     let legacy_meta = CacheOriginMeta { version: 0, lockfile_hash: Some(legacy_id.clone()), ..Default::default() };
     super::verify_lockfile("pnpm", &ws2, "node_modules", Some(&legacy_meta)).unwrap();
@@ -503,5 +504,50 @@ fn legacy_npm_and_pnpm_verify_staged_modules_and_interop_identities() {
         std::os::unix::fs::symlink(&outside, staged_esc.join(".pnpm")).unwrap();
         assert!(super::installed_at("pnpm", &ws2, Path::new("node_modules"), &staged_esc).is_none(),
             "symlinked .pnpm inside staged dir must be rejected");
+    }
+
+    // 4. Nested npm child cache (`packages/a/node_modules`) under a root lockfile validates
+    //    against staged dir (rejecting stale 2.0.0 even when workspace holds 1.0.0), and root
+    //    cache restores cleanly before child is installed.
+    let ws3 = dir.0.join("ws-nested");
+    fs::create_dir_all(ws3.join("packages/a/node_modules/dep")).unwrap();
+    let nested_lock = br#"{"lockfileVersion":3,"packages":{"":{"name":"root"},"node_modules/rootdep":{"version":"1.0.0"},"packages/a/node_modules/dep":{"version":"1.0.0"}}}"#;
+    fs::write(ws3.join("package-lock.json"), nested_lock).unwrap();
+    fs::write(ws3.join("packages/a/node_modules/dep/package.json"), br#"{"name":"dep","version":"1.0.0"}"#).unwrap();
+    let staged_root = dir.0.join("staged-root");
+    fs::create_dir_all(staged_root.join("rootdep")).unwrap();
+    fs::write(staged_root.join(".package-lock.json"), nested_lock).unwrap();
+    fs::write(staged_root.join("rootdep/package.json"), br#"{"name":"rootdep","version":"1.0.0"}"#).unwrap();
+    assert!(super::installed_at("npm", &ws3, Path::new("node_modules"), &staged_root).is_some(),
+        "root cache verifies its own packages before child cache is installed");
+    fs::create_dir_all(ws3.join("node_modules/rootdep")).unwrap();
+    fs::write(ws3.join("node_modules/.package-lock.json"), nested_lock).unwrap();
+    fs::write(ws3.join("node_modules/rootdep/package.json"), br#"{"name":"rootdep","version":"1.0.0"}"#).unwrap();
+    let staged_child_bad = dir.0.join("staged-child-bad");
+    fs::create_dir_all(staged_child_bad.join("dep")).unwrap();
+    fs::write(staged_child_bad.join("dep/package.json"), br#"{"name":"dep","version":"2.0.0"}"#).unwrap();
+    assert!(super::installed_at("npm", &ws3, Path::new("packages/a/node_modules"), &staged_child_bad).is_none(),
+        "nested child staged dep@2 must fail even when workspace holds dep@1");
+    let staged_child_good = dir.0.join("staged-child-good");
+    fs::create_dir_all(staged_child_good.join("dep")).unwrap();
+    fs::write(staged_child_good.join("dep/package.json"), br#"{"name":"dep","version":"1.0.0"}"#).unwrap();
+    assert!(super::installed_at("npm", &ws3, Path::new("packages/a/node_modules"), &staged_child_good).is_some());
+
+    // 5. Intermediate symlink (`@scope -> outside`) in staged npm cache is rejected before relocation.
+    #[cfg(unix)]
+    {
+        let ws4 = dir.0.join("ws-scope");
+        fs::create_dir_all(&ws4).unwrap();
+        let slock = br#"{"lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/@scope/pkg":{"version":"1.0.0"}}}"#;
+        fs::write(ws4.join("package-lock.json"), slock).unwrap();
+        let out_scope = dir.0.join("outside-scope");
+        fs::create_dir_all(out_scope.join("pkg")).unwrap();
+        fs::write(out_scope.join("pkg/package.json"), br#"{"name":"@scope/pkg","version":"1.0.0"}"#).unwrap();
+        let staged_scope = dir.0.join("staged-scope");
+        fs::create_dir_all(&staged_scope).unwrap();
+        fs::write(staged_scope.join(".package-lock.json"), slock).unwrap();
+        std::os::unix::fs::symlink(&out_scope, staged_scope.join("@scope")).unwrap();
+        assert!(super::installed_at("npm", &ws4, Path::new("node_modules"), &staged_scope).is_none(),
+            "intermediate symlink @scope in staged tree must be rejected");
     }
 }

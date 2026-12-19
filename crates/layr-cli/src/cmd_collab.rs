@@ -750,25 +750,67 @@ pub fn cmd_cache_cc(ctx: &CliCtx, args: Vec<String>) -> Result<i32> {
     Ok(ActionCache::exec_compiler_with_remote(&repo.pool, &repo.db, &args, remote.as_ref().map(|r| r as &dyn layr_cache::ActionCacheRemote)))
 }
 
+fn collect_retest_inputs(root: &Path, dir: &Path, out: &mut std::collections::BTreeSet<(String, PathBuf)>) -> Result<()> {
+    use anyhow::Context;
+    for entry in fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_name() == ".git" || entry.file_name() == ".layr" { continue; }
+        let meta = fs::symlink_metadata(&path).with_context(|| format!("stat {}", path.display()))?;
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            collect_retest_inputs(root, &path, out)?;
+        } else {
+            let label = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            out.insert((label, path));
+        }
+    }
+    Ok(())
+}
+
 pub fn cmd_cache_retest(ctx: &CliCtx, test_name: String, inputs: Vec<PathBuf>, command: Vec<String>) -> Result<i32> {
+    use anyhow::Context;
     if !ctx.json { eprintln!("warning: `layr cache retest` is deprecated; use `layr run --memo` instead"); }
     if command.is_empty() { bail!("`layr cache retest` is deprecated; pass a command after `--` or use `layr run --memo`"); }
-    let root = ctx.open_line().map(|(_, _, l)| PathBuf::from(l.path)).ok();
-    let mut buf = Vec::new();
-    buf.extend_from_slice(test_name.as_bytes());
-    buf.push(0);
-    for c in &command { buf.extend_from_slice(c.as_bytes()); buf.push(0); }
-    for inp in &inputs {
-        buf.extend_from_slice(inp.to_string_lossy().as_bytes());
-        buf.push(0);
-        let p = root.as_deref().map_or_else(|| inp.clone(), |r| r.join(inp));
-        if let Ok(b) = fs::read(&p) { buf.extend_from_slice(&b); }
+    let (_, _, line) = ctx.open_line()?;
+    let root = PathBuf::from(&line.path);
+    let input_paths = if inputs.is_empty() { vec![PathBuf::from(".")] } else { inputs };
+    let mut expanded = std::collections::BTreeSet::new();
+    for raw in &input_paths {
+        let full = if raw.is_absolute() { raw.clone() } else { root.join(raw) };
+        match fs::symlink_metadata(&full) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => collect_retest_inputs(&root, &full, &mut expanded)?,
+            _ => {
+                let label = raw.strip_prefix(&root).unwrap_or(raw).to_string_lossy().replace('\\', "/");
+                expanded.insert((label, full));
+            }
+        }
     }
-    let hash = layr_objects::git_hash(layr_objects::GitObjKind::Blob, &buf).to_hex();
-    let mut cmd = Command::new(&command[0]);
-    cmd.args(&command[1..]);
-    if let Some(dir) = &root { cmd.current_dir(dir); }
-    let out = cmd.output()?;
+    let mut final_buf = b"layr-retest-v1\0".to_vec();
+    for (label, full) in expanded {
+        let mut entry_buf = label.as_bytes().to_vec();
+        entry_buf.push(0);
+        match fs::symlink_metadata(&full) {
+            Ok(m) if m.file_type().is_symlink() => {
+                entry_buf.extend_from_slice(b"SYMLINK\0");
+                entry_buf.extend_from_slice(fs::read_link(&full)?.to_string_lossy().as_bytes());
+            }
+            Ok(m) if m.is_file() => {
+                let bytes = fs::read(&full).with_context(|| format!("read {}", full.display()))?;
+                entry_buf.extend_from_slice(b"FILE\0");
+                entry_buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                entry_buf.extend_from_slice(&bytes);
+            }
+            Ok(_) => entry_buf.extend_from_slice(b"OTHER\0"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => entry_buf.extend_from_slice(b"MISSING\0"),
+            Err(e) => return Err(e).with_context(|| format!("stat {}", full.display())),
+        }
+        let digest = layr_objects::ObjectId::hash_bytes(&entry_buf);
+        final_buf.extend_from_slice(label.as_bytes());
+        final_buf.push(0);
+        final_buf.extend_from_slice(&digest.0);
+    }
+    let hash = layr_objects::ObjectId::hash_bytes(&final_buf).to_hex();
+    let out = Command::new(&command[0]).args(&command[1..]).current_dir(&root).output()?;
     let code = out.status.code().unwrap_or(1);
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
     ctx.emit_or(&serde_json::json!({ "test_name": test_name, "hash": hash, "cached_pass": false, "exit_code": code, "stdout": stdout, "stderr": stderr }), || {

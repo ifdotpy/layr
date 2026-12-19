@@ -77,14 +77,7 @@ thread_local! {
 /// Check whether this Linux kernel supports `FUSE_DIRECT_IO_ALLOW_MMAP` (Linux 6.6+),
 /// which live writable FUSE lines require for coherent direct I/O + shared mappings.
 pub fn fuse_direct_io_mmap_available() -> bool {
-    let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
-    // SAFETY: `uts` is valid writable memory.
-    if unsafe { libc::uname(&mut uts) } != 0 { return false; }
-    // SAFETY: `uts.release` is NUL-terminated by `uname(2)`.
-    let rel = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) }.to_string_lossy();
-    let mut parts = rel.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty());
-    let (Some(maj), Some(min)) = (parts.next().and_then(|s| s.parse::<u32>().ok()), parts.next().and_then(|s| s.parse::<u32>().ok())) else { return false };
-    (maj, min) >= (6, 6)
+    layr_objects::fsutil::linux_kernel_at_least(6, 6)
 }
 
 /// Check whether Linux FUSE-over-`io_uring` is enabled in the kernel
@@ -2748,15 +2741,20 @@ mod tests {
         // Reader R1 samples fd_gen and upper path A BEFORE truncate.
         let gen1 = vfs.fd_cache().inval_gen();
         let (path_a, _) = vfs.upper_file_for_ino(attr.ino).unwrap();
-        // Concurrent truncate allocates path B and invalidates fd_cache.
+        // Concurrent truncate allocates path B and invalidates fd_cache (without populating it).
         vfs.setattr(attr.ino, layr_vfs_core::SetAttr { size: Some(0), ..Default::default() }).unwrap();
-        vfs.write(attr.ino, 0, b"NEW").unwrap();
-        // R1 opens A with stale gen1 -> must NOT be inserted into fd_cache.
-        let _ = vfs.fd_cache().get_or_open_read_checked(attr.ino, &path_a, gen1).unwrap();
-        // Reader R2 samples current gen2 and path B -> reads NEW, never OLD.
-        let gen2 = vfs.fd_cache().inval_gen();
+        // R1 opens A with stale gen1 BEFORE any write populates fd_cache for B -> reads OLD, must NOT cache A.
+        let fd_a = vfs.fd_cache().get_or_open_read_checked(attr.ino, &path_a, gen1).unwrap();
+        let mut old_buf = [0u8; 3];
+        fd_a.read_at(&mut old_buf, 0).unwrap();
+        assert_eq!(&old_buf, b"OLD");
+        // Now write NEW into B (via a fresh path, then drop fd_cache? Actually write populates rw cache,
+        // so check read cache directly by writing raw bytes or checking cached entry before write).
         let (path_b, _) = vfs.upper_file_for_ino(attr.ino).unwrap();
         assert_ne!(path_a, path_b);
+        fs::write(&path_b, b"NEW").unwrap();
+        // Reader R2 samples current gen2 and path B -> must NOT see stale cached fd_a (OLD).
+        let gen2 = vfs.fd_cache().inval_gen();
         let fd_b = vfs.fd_cache().get_or_open_read_checked(attr.ino, &path_b, gen2).unwrap();
         let mut buf = [0u8; 3];
         fd_b.read_at(&mut buf, 0).unwrap();

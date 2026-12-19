@@ -285,8 +285,9 @@ layr_testkit::backends!(put_back, [plain, btrfs, overlayfs], a_put_back_input_is
 
 /// A command that moves a source directory away, builds from a replacement, and moves it back
 /// leaves every original file's mtime unchanged, but `src`'s `ctime` advances so every tracked
-/// input beneath `src` is recorded as an obligation and rebuilt on fork. A symlink naming a file
-/// the build writes (`config -> generated`) stays clean.
+/// input beneath `src` is recorded as an obligation and rebuilt on fork — even when the cache
+/// itself lives inside `src` (`src/out`). A symlink naming a file the build writes (`config ->
+/// generated`) stays clean.
 fn a_directory_moved_and_put_back_is_written(backend: Backend) {
     let Some(p) = Project::checked("moved-dir", backend, "src/input") else { return };
     fs::create_dir(p.main.join("src")).unwrap();
@@ -301,8 +302,42 @@ fn a_directory_moved_and_put_back_is_written(backend: Backend) {
     let (outcome, result) = p.fork("next", &[]);
     assert_eq!(result.as_deref(), Some("Z\n"), "{outcome}");
     assert_eq!(p.rebuilt("next"), "A");
+
+    // Nested layout: cache `src/out` inside swapped `src` also taints `src/input`.
+    let p2 = Project::new("moved-nested", backend, "[caches.graph]\npath = \"src/out\"\nadapter = \"ninja\"\n");
+    fs::create_dir(p2.main.join("src")).unwrap();
+    fs::write(p2.main.join("src/input"), "A").unwrap();
+    p2.ok(&["snap", "-m", "A"]);
+    let nested = "mv src ref && mkdir -p src/out && echo Z >src/input && printf 'rule copy\\n  command = cp $in $out\\nbuild result: copy ../input\\n' >src/out/build.ninja && ninja -C src/out && sleep .04 && mv src tmp && mv ref src && rm -rf src/out && mv tmp/out src/ && rm -r tmp";
+    let (run2, skipped2) = p2.run(&["--save-caches", "--", "sh", "-c", nested]);
+    assert!(skipped2.is_empty(), "{run2}");
+    p2.ok(&["fork", "next2", "--mount", "graph"]);
+    assert_eq!(fs::read_to_string(p2.line("next2").join("src/out/result")).unwrap(), "Z\n");
+    let built = Command::new("ninja").arg("-C").arg(p2.line("next2").join("src/out")).output().unwrap();
+    assert!(built.status.success(), "{built:?}");
+    assert_eq!(fs::read_to_string(p2.line("next2").join("src/out/result")).unwrap(), "A");
 }
 layr_testkit::backends!(moved_dir, [plain, btrfs, fuse], a_directory_moved_and_put_back_is_written);
+
+/// Saving an unchanged restored tree twice preserves `settled_at` so lowered sources stay clean
+/// and the next warm restore needs zero Ninja rebuilds.
+fn repeated_save_of_unchanged_restored_tree_stays_warm(backend: Backend) {
+    let Some(p) = Project::ninja("resave-warm", backend) else { return };
+    p.ok(&["snap", "-m", "A"]);
+    p.ok(&["cache", "warm", "graph"]);
+    p.build(&p.main);
+    p.ok(&["cache", "save", "graph"]);
+    p.ok(&["fork", "f1", "--mount", "graph"]);
+    // Save twice without changing anything in f1.
+    p.layr(&p.line("f1"), &["cache", "save", "graph"]);
+    p.layr(&p.line("f1"), &["cache", "save", "graph"]);
+    p.ok(&["fork", "f2", "--mount", "graph"]);
+    let dry = Command::new("ninja").args(["-C"]).arg(p.line("f2").join("out")).arg("-n").output().unwrap();
+    assert!(dry.status.success() && String::from_utf8_lossy(&dry.stdout).contains("no work to do"),
+        "expected warm no-op after repeated save: stdout={} stderr={}",
+        String::from_utf8_lossy(&dry.stdout), String::from_utf8_lossy(&dry.stderr));
+}
+layr_testkit::backends!(resave_warm, [plain, btrfs, fuse], repeated_save_of_unchanged_restored_tree_stays_warm);
 
 /// Outputs are published under the toolchain they were selected for. A compiler replaced while
 /// the command runs makes them answer for neither.
@@ -385,7 +420,7 @@ fn a_mount_by_name_needs_a_daemon_that_attaches_only_raw_images() {
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let daemon = std::thread::spawn(move || {
         let mut requests = Vec::new();
-        for stream in listener.incoming().take(1) {
+        for stream in listener.incoming().take(2) {
             let mut stream = stream.unwrap();
             let mut buf = [0u8; 4096];
             let n = stream.read(&mut buf).unwrap();
@@ -401,7 +436,10 @@ fn a_mount_by_name_needs_a_daemon_that_attaches_only_raw_images() {
     let workspace = p.main.to_string_lossy().into_owned();
     let out = p.sb.layr(layr_bin(), Some(&p.main), ["-p", "demo", "node", "mount", "--socket", &socket_arg, "--workspace", &workspace, "--pod-id", "pod"]).run().unwrap();
     assert!(!out.success && out.stderr.contains("--tree-id"), "{}\n{}", out.stdout, out.stderr);
-    assert_eq!(daemon.join().unwrap(), ["GET /v1/health HTTP/1.1"]);
+    let state_id = "a".repeat(64);
+    let out2 = p.sb.layr(layr_bin(), Some(&p.main), ["-p", "demo", "node", "mount", "--socket", &socket_arg, "--workspace", &workspace, "--pod-id", "pod", "--from-state", &state_id]).run().unwrap();
+    assert!(!out2.success && out2.stderr.contains("--tree-id"), "{}\n{}", out2.stdout, out2.stderr);
+    assert_eq!(daemon.join().unwrap(), ["GET /v1/health HTTP/1.1", "GET /v1/health HTTP/1.1"]);
     assert_eq!(fs::read_to_string(p.main.join("target/own")).unwrap(), "own");
     fs::remove_file(socket).unwrap();
 }
@@ -420,12 +458,37 @@ fn deprecated_cli_shims_and_json_shapes_stay_compatible() {
     std::os::unix::fs::symlink(layr_bin(), &rustc_link).unwrap();
     let out = p.sb.cmd(&rustc_link, Some(&p.main), ["sh", "-c", "echo rustc-pass-ok"]).run().unwrap();
     assert!(out.success && out.stdout.trim() == "rustc-pass-ok", "{}\n{}", out.stdout, out.stderr);
-    // `layr cache retest` from a subdirectory runs in the selected line root and emits string `hash`.
-    let rt = p.sb.layr(layr_bin(), Some(&p.main.join("sub")), ["--json", "cache", "retest", "t1", "--input", "root-marker", "--", "sh", "-c", "test -f root-marker && echo rt-ok"]).run().unwrap();
+    // `layr cache retest` from a subdirectory runs in the selected line root, hashes directories
+    // recursively (64-hex), and fails when the requested project does not exist.
+    let rt = p.sb.layr(layr_bin(), Some(&p.main.join("sub")), ["--json", "cache", "retest", "t1", "--input", ".", "--", "sh", "-c", "test -f root-marker && echo rt-ok"]).run().unwrap();
     assert!(rt.success, "{}\n{}", rt.stdout, rt.stderr);
     let rtj: serde_json::Value = serde_json::from_str(&rt.stdout).unwrap();
     assert_eq!((rtj["test_name"].as_str(), rtj["cached_pass"].as_bool(), rtj["exit_code"].as_i64()), (Some("t1"), Some(false), Some(0)));
-    assert!(rtj["hash"].as_str().is_some_and(|h| !h.is_empty()), "{rtj}");
+    let h1 = rtj["hash"].as_str().unwrap().to_owned();
+    assert_eq!(h1.len(), 64, "{rtj}");
+    fs::write(p.main.join("sub/changed"), "v2").unwrap();
+    let rt2 = p.sb.layr(layr_bin(), Some(&p.main.join("sub")), ["--json", "cache", "retest", "t1", "--input", ".", "--", "true"]).run().unwrap();
+    assert!(rt2.success);
+    let h2 = serde_json::from_str::<serde_json::Value>(&rt2.stdout).unwrap()["hash"].as_str().unwrap().to_owned();
+    assert_ne!(h1, h2, "editing a file under a hashed directory must change retest hash");
+    let bad_proj = p.sb.layr(layr_bin(), Some(&p.main), ["-p", "no-such-proj", "--json", "cache", "retest", "t1", "--", "true"]).run().unwrap();
+    assert!(!bad_proj.success, "missing project must fail instead of falling back to cwd");
+    // `layr-cc` preserves non-UTF-8 Unix path arguments verbatim without lossy replacement.
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let cc_link = p.sb.home().join("layr-cc");
+        std::os::unix::fs::symlink(layr_bin(), &cc_link).unwrap();
+        let bad_dir = p.sb.home().join("nonutf8");
+        fs::create_dir_all(&bad_dir).unwrap();
+        let raw_name = OsStr::from_bytes(b"src-\xff.c");
+        let rep_name = OsStr::from_bytes("src-\u{fffd}.c".as_bytes());
+        fs::write(bad_dir.join(raw_name), "intended\n").unwrap();
+        fs::write(bad_dir.join(rep_name), "wrong\n").unwrap();
+        let out = Command::new(&cc_link).current_dir(&bad_dir).arg("/bin/cat").arg(raw_name).output().unwrap();
+        assert!(out.status.success() && out.stdout == b"intended\n", "{out:?}");
+    }
     // `layr cache sweep <name> --json` accepts positional name and emits `caches: []`.
     let sw: serde_json::Value = serde_json::from_str(&p.ok(&["--json", "cache", "sweep", "cargo"])).unwrap();
     assert_eq!(sw["caches"], serde_json::json!([]));

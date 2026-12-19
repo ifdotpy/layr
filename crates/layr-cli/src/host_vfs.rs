@@ -466,6 +466,7 @@ async fn handle_control_req(
         (Method::GET, "/_host/overlaps") => {
             let params = parse_query(&query);
             let (project, line) = (params.get("project").cloned().unwrap_or_default(), params.get("line").cloned().unwrap_or_default());
+            if line.is_empty() { return err_resp(StatusCode::BAD_REQUEST, "missing line"); }
             let key = hub_key(&project, &line);
             let prefix = format!("{project}/");
             let mut overlaps: BTreeMap<String, Vec<String>> = BTreeMap::new();

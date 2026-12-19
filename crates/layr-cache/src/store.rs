@@ -507,7 +507,7 @@ fn comparison_floor_stamp(dir: &Path, skip: &[&str]) -> Result<Option<Stamp>> {
             }
             if path.file_name().is_some_and(|n| n == ".ninja_log") {
                 if !is_file { bail!("unsafe build metadata {}", path.display()); }
-                crate::adapters::ninja::bound_by_ninja_log(&path, &mut floor, false)?;
+                crate::adapters::ninja::bound_by_ninja_log(&path, &mut floor, false, false)?;
             }
         }
     }
@@ -564,9 +564,10 @@ impl CacheManager {
         };
         let owed = if let Some(root) = root {
             let Ok(listing) = history.listing(head) else { return skip(SkipReason::Unknown) };
-            match capture_obligations(root, &listing, rel, floor, origin.and_then(|o| o.settled_at), run_start, MAX_OBLIGATIONS) {
-                Some(owed) => owed,
-                None => return skip(SkipReason::PendingInputs),
+            let verify_blobs = matches!(history, History::Git(_));
+            match capture_obligations(root, &listing, floor, origin.and_then(|o| o.settled_at), run_start, verify_blobs, MAX_OBLIGATIONS) {
+                Ok(owed) => owed,
+                Err(reason) => return skip(reason),
             }
         } else if let Some((commit, prev)) = origin.and_then(CacheOriginMeta::origin) && commit == head {
             let mut owed = prev.clone();
@@ -692,8 +693,13 @@ impl CacheManager {
         };
         let barrier = Repo::snapshot_barrier(&repo.home)?;
         barrier.lock_shared()?;
-        let (entry, meta) = Self::ingest(repo, head, name, dir, &decl.adapter, platform, Some(root), Some(rel), install_ids, owed)?;
-        if adapter_for_name(&decl.adapter).executable(&decl.adapter).is_some() { meta.save(dir)?; }
+        let (entry, mut meta) = Self::ingest(repo, head, name, dir, &decl.adapter, platform, Some(root), Some(rel), install_ids, owed)?;
+        if adapter_for_name(&decl.adapter).executable(&decl.adapter).is_some() {
+            // Preserve the workspace's post-lowering marker across saves so unchanged lowered
+            // sources are not misclassified as modified on subsequent saves.
+            meta.settled_at = origin.as_ref().and_then(|o| o.settled_at);
+            meta.save(dir)?;
+        }
         Self::record_entry(repo, &entry)?;
         Ok(SaveOutcome::Published(entry))
     }
@@ -1005,7 +1011,7 @@ impl CacheManager {
         let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&lock_path)?;
         if lock.try_lock().is_err() || !same_file(&lock, &lock_path) { return Ok(false); }
         let Ok(listing) = repo.committed_tree(commit_oid) else { return Ok(false) };
-        let Some(mut owed) = capture_obligations(run_root, &listing, rel, floor, origin.and_then(|o| o.settled_at), modified_since, MAX_OBLIGATIONS) else { return Ok(false) };
+        let Ok(mut owed) = capture_obligations(run_root, &listing, floor, origin.and_then(|o| o.settled_at), modified_since, false, MAX_OBLIGATIONS) else { return Ok(false) };
         for p in &slots.dirty { owed.insert(p.clone(), (0, 0)); }
         if owed.len() > MAX_OBLIGATIONS { return Ok(false); }
         let tmp = tmp_sibling(&slot_dir, "save")?;
@@ -1043,10 +1049,16 @@ impl CacheManager {
             let unmarked = loaded.is_none();
             let mut meta = loaded.unwrap_or_default();
             if handler.evidence() == Evidence::Install {
+                let alias = decl.adapter.to_ascii_lowercase();
                 if !unmarked && meta.install_identity.is_none() && meta.lockfile_hash.is_none() {
                     bail!("node_modules cache missing recorded lockfile hash");
                 }
-                let (v3_id, legacy_id) = installed(&decl.adapter.to_ascii_lowercase(), from, Path::new(&decl.path), &mut InstallChecks::default())
+                if !unmarked && meta.install_identity.is_none() && meta.lockfile_hash.as_deref() == Some("none")
+                    && crate::adapters::node::has_manifests(&alias, from, Path::new(&decl.path))
+                {
+                    bail!("unverified: legacy lockless cache cannot verify package manifests");
+                }
+                let (v3_id, legacy_id) = installed(&alias, from, Path::new(&decl.path), &mut InstallChecks::default())
                     .context("unverified: the install does not match its lockfile")?;
                 if !unmarked {
                     let ok = match meta.install_identity.as_deref() {
@@ -1074,8 +1086,8 @@ impl CacheManager {
                     bail!("unverified: donor build history is unknown");
                 };
                 let listing = History::Layr(repo).listing(&commit)?;
-                let captured = capture_obligations(from, &listing, Path::new(&decl.path), floor, meta.settled_at, None, MAX_OBLIGATIONS)
-                    .context("pending_inputs: donor has too many changed inputs")?;
+                let captured = capture_obligations(from, &listing, floor, meta.settled_at, None, false, MAX_OBLIGATIONS)
+                    .map_err(|r| anyhow!("{r}: donor input capture failed"))?;
                 meta.version = ORIGIN_VERSION;
                 meta.source_commit.get_or_insert(commit);
                 meta.obligations.get_or_insert_default().extend(captured);
@@ -1552,7 +1564,7 @@ fn stage_warm_entry(
             reflink_dir(&unpacked, &staging, adapter_is_mtime_based(&decl.adapter))
                 .with_context(|| format!("reflink_dir {} -> {}", unpacked.display(), staging.display()))?;
         }
-        let origin = check_row(&staging, workspace_root, &entry.commit_oid, &PlatformKey::exact(&entry.os, &entry.arch, &entry.toolchain), decl)?;
+        let origin = check_row(&staging, workspace_root, History::Layr(repo), &entry.commit_oid, &PlatformKey::exact(&entry.os, &entry.arch, &entry.toolchain), decl)?;
         // Settle before the graph replaces the old one: an unreadable output fails the restore.
         let relocate = |dir: &Path| {
             // Only an mtime graph reads directory times; a 5,000-directory `node_modules` skips the walk.
@@ -1580,7 +1592,7 @@ fn stage_warm_entry(
 /// mode (`LAYR_CACHE_LEGACY_ROWS=0`) requires full versioned origin evidence. Legacy 2.15.x rows
 /// (`version == 0` under an unprefixed toolchain) are accepted when `legacy_rows_enabled()` is on,
 /// with Node installs still verified against the workspace lockfile.
-fn check_row(dir: &Path, workspace_root: &Path, commit: &str, platform: &PlatformKey, decl: &CacheDecl) -> Result<Option<CacheOriginMeta>> {
+fn check_row(dir: &Path, workspace_root: &Path, history: History<'_>, commit: &str, platform: &PlatformKey, decl: &CacheDecl) -> Result<Option<CacheOriginMeta>> {
     let meta = CacheOriginMeta::load(dir)?;
     let evidence = adapter_evidence(&decl.adapter);
     if evidence == Evidence::None { return Ok(meta); }
@@ -1601,12 +1613,22 @@ fn check_row(dir: &Path, workspace_root: &Path, commit: &str, platform: &Platfor
             bail!("row_mismatch: incompatible legacy cache platform");
         }
         if evidence == Evidence::Install {
-            let (v3_id, legacy_id) = installed_at(&decl.adapter.to_ascii_lowercase(), workspace_root, Path::new(&decl.path), dir)
+            let staged = installed_at(&decl.adapter.to_ascii_lowercase(), workspace_root, Path::new(&decl.path), dir)
                 .ok_or_else(|| anyhow!("row_mismatch: legacy install does not match workspace lockfile"))?;
             if let Some(saved) = meta.as_ref().and_then(|m| m.lockfile_hash.as_deref())
-                && saved != legacy_id && saved != v3_id
+                && saved != staged.legacy_id && saved != staged.v3_id
             {
                 bail!("row_mismatch: legacy install does not match saved lockfile hash");
+            }
+            // Legacy 2.15.x digests omitted `package.json`/`pnpm-workspace.yaml`; verify every
+            // ancestor manifest blob matches the cached commit before accepting reuse.
+            let listing = history.listing(commit)
+                .map_err(|_| anyhow!("row_mismatch: cannot verify legacy install manifests for commit {commit}"))?;
+            for (mpath, ws_oid) in &staged.manifest_oids {
+                let commit_oid = listing.get(mpath).filter(|(_, is_link)| !*is_link).map(|(oid, _)| *oid);
+                if commit_oid != *ws_oid {
+                    bail!("row_mismatch: legacy install manifest '{mpath}' changed since cached commit");
+                }
             }
         }
     }
@@ -1624,7 +1646,7 @@ pub fn install_git_cache(
     Repo::validate_workspace_rel_path(root, &path_norm)?;
     let norm_decl = CacheDecl { path: path_norm.clone(), ..decl.clone() };
     let adapter = norm_decl.adapter.as_str();
-    let origin = check_row(staged, root, warm, platform, &norm_decl)?;
+    let origin = check_row(staged, root, History::Git(root), warm, platform, &norm_decl)?;
     let dst = root.join(&path_norm);
     let _mtime_lock = (adapter_is_mtime_based(adapter) && root.is_dir())
         .then(|| lock_git_cache(root))
@@ -1642,13 +1664,14 @@ pub fn install_git_cache(
         meta.save(&dst)?;
         Ok(Some((batch, meta)))
     })?;
-    if let Some((batch, mut meta)) = committed {
+    if let Some((mut batch, mut meta)) = committed {
         if let Err(err) = batch.lower(root) {
             return Ok(Some(format!("cache installed, but source lowering failed: {err:#}")));
         }
-        if let Some(settled) = layr_objects::fsutil::fs_clock_marker(root) {
+        if let Some(settled) = layr_objects::fsutil::advance_clock_marker(root) {
             meta.settled_at = Some(settled);
             let _ = meta.save(&dst);
+            batch.stamp_preserved_settled(settled);
         }
     }
     Ok(None)
@@ -2168,11 +2191,13 @@ pub struct RestoreBatch {
     listings: BTreeMap<String, Listing>,
     /// Paths changed between each restored graph's commit and HEAD.
     diffs: BTreeMap<String, HashSet<String>>,
-    /// Clean committed files and their time, from the one scan of the checkout.
-    clean: Option<Vec<(String, SystemTime)>>,
+    /// Clean committed files, their mtime, and optional `FileStatKey` pin (in Git mode), from the one scan of the checkout.
+    clean: Option<Vec<(String, SystemTime, Option<layr_objects::fsutil::FileStatKey>)>>,
     /// The time of every file of a freshly mounted lower layer.
     lower: Option<i64>,
     live_floor: Option<i64>,
+    /// Preserved sibling cache directories whose sidecar `settled_at` should advance after lowering.
+    preserved_dirs: Vec<PathBuf>,
     /// L inputs and the time each was given (`None`: none could be).
     bumped: BTreeMap<String, Option<SystemTime>>,
     /// L inputs that are never lowered: dirty, edited, link targets, and changed for a live graph.
@@ -2249,8 +2274,7 @@ impl RestoreBatch {
         }
         if let Some(head) = head && self.clean.is_none() && eff.is_some_and(|eff| self.lower.is_none_or(|ts| ts >= eff)) {
             self.load(history, head)?;
-            let files: Vec<_> = self.listings[head].iter().filter(|(_, e)| !e.1).map(|(p, e)| (p.clone(), e.0)).collect();
-            self.clean = Some(classify_sources(root, &files, matches!(history, History::Git(_)), &mut uncertain));
+            self.clean = Some(classify_sources(root, &self.listings[head], matches!(history, History::Git(_)), &mut uncertain));
         }
         let root_dir = RootDir::open(root)?;
         // P: record every obligation regardless of restore order, and raise to it when not already
@@ -2268,7 +2292,7 @@ impl RestoreBatch {
                 }
                 continue;
             }
-            match set_regular_file_mtime(&root_dir, Path::new(p), time, None) {
+            match set_regular_file_mtime(&root_dir, Path::new(p), time, None, None) {
                 Ok(SetMtime::Updated) => {
                     let at = self.replay.entry(p.clone()).or_insert(time);
                     *at = (*at).max(time);
@@ -2365,7 +2389,7 @@ impl RestoreBatch {
             for p in &ambiguous {
                 self.replay.remove(p);
                 self.fixed.insert(p.clone());
-                let bumped = set_regular_file_mtime(&root_dir, Path::new(p), fresh, None)
+                let bumped = set_regular_file_mtime(&root_dir, Path::new(p), fresh, None, None)
                     .with_context(|| format!("cannot bump ambiguous input '{p}'"))? == SetMtime::Updated;
                 self.bumped.insert(p.clone(), bumped.then_some(fresh));
                 for d in ancestors(p) { dirs.insert(d.to_owned(), fresh); }
@@ -2401,6 +2425,7 @@ impl RestoreBatch {
             Err(_) => (false, true),
         };
         if exempt { return; }
+        self.preserved_dirs.push(dir.to_path_buf());
         if has_pending { self.live_floor = Some(0); return; }
         let ts = match baseline.filter(|&t| t > 0) {
             Some(ts) => ts,
@@ -2413,15 +2438,27 @@ impl RestoreBatch {
         self.live_floor = Some(self.live_floor.map_or(ts, |old| old.min(ts)));
     }
 
+    fn stamp_preserved_settled(&mut self, settled: Stamp) {
+        for dir in std::mem::take(&mut self.preserved_dirs) {
+            if let Ok(Some(mut meta)) = CacheOriginMeta::load(&dir) && meta.version == ORIGIN_VERSION {
+                meta.settled_at = Some(meta.settled_at.map_or(settled, |old| old.max(settled)));
+                let _ = meta.save(&dir);
+            }
+        }
+    }
+
     /// Lower what may be lowered, then install each graph's identity record (stamped with the
     /// post-lowering filesystem clock reading) and attach it to `reports`.
     pub fn finish(&mut self, root: &Path, reports: &mut [MaterializeReport]) -> Result<()> {
         self.lower(root)?;
-        let settled = layr_objects::fsutil::fs_clock_marker(root);
+        let settled = layr_objects::fsutil::advance_clock_marker(root);
         for (dir, mut meta) in std::mem::take(&mut self.stamps) {
             if meta.version == ORIGIN_VERSION && settled.is_some() { meta.settled_at = settled; }
             meta.save(&dir)?;
             for report in reports.iter_mut().filter(|r| r.native_dir == dir) { report.origin = Some(meta.clone()); }
+        }
+        if !self.restored.is_empty() && let Some(s) = settled {
+            self.stamp_preserved_settled(s);
         }
         Ok(())
     }
@@ -2435,13 +2472,13 @@ impl RestoreBatch {
         if self.restored.is_empty() { return Ok(()); }
         let Ok(root_dir) = RootDir::open(root) else { return Ok(()) };
         let live = |time: SystemTime| self.live_floor.is_some_and(|ts| time >= UNIX_EPOCH + Duration::from_secs(ts.max(0) as u64));
-        let lower_file = |rel: &str, target: SystemTime, expected: SystemTime, orig: SystemTime| -> Result<()> {
+        let lower_file = |rel: &str, target: SystemTime, expected: SystemTime, orig: SystemTime, pin: Option<&layr_objects::fsutil::FileStatKey>| -> Result<()> {
             if live(orig) || target >= expected || Repo::validate_workspace_rel_path(root, rel).is_err() { return Ok(()); }
-            set_regular_file_mtime(&root_dir, Path::new(rel), target, Some(expected)).with_context(|| format!("cannot keep the time of '{rel}'"))?;
+            set_regular_file_mtime(&root_dir, Path::new(rel), target, Some(expected), pin).with_context(|| format!("cannot keep the time of '{rel}'"))?;
             Ok(())
         };
-        let sparse: Vec<(String, SystemTime)>;
-        let candidates: &[(String, SystemTime)] = match &self.clean {
+        let sparse: Vec<(String, SystemTime, Option<layr_objects::fsutil::FileStatKey>)>;
+        let candidates: &[(String, SystemTime, Option<layr_objects::fsutil::FileStatKey>)] = match &self.clean {
             Some(clean) => clean,
             None => {
                 let mut seen: BTreeMap<&str, SystemTime> = BTreeMap::new();
@@ -2453,11 +2490,11 @@ impl RestoreBatch {
                         root.join(rel).symlink_metadata().and_then(|m| m.modified()).unwrap_or(t)
                     });
                 }
-                sparse = seen.into_iter().map(|(r, t)| (r.to_owned(), t)).collect();
+                sparse = seen.into_iter().map(|(r, t)| (r.to_owned(), t, None)).collect();
                 &sparse
             }
         };
-        candidates.par_iter().filter(|(rel, _)| !self.fixed.contains(rel)).try_for_each(|(rel, orig_time)| -> Result<()> {
+        candidates.par_iter().filter(|(rel, _, _)| !self.fixed.contains(rel)).try_for_each(|(rel, orig_time, pin)| -> Result<()> {
             let (mut floor, mut upper) = (None::<i64>, self.live_floor);
             for (commit, baseline, newest, owed) in &self.restored {
                 if self.diffs.get(commit).is_none_or(|d| d.contains(rel)) {
@@ -2482,7 +2519,7 @@ impl RestoreBatch {
             } else {
                 *orig_time
             };
-            lower_file(rel, target, expected, pre_time)
+            lower_file(rel, target, expected, pre_time, pin.as_ref())
         })
     }
 }
@@ -2540,10 +2577,22 @@ fn discover_git_siblings(root: &Path, cache_norm: &str, displaced: Option<&str>)
     match git_out(root, &["ls-files", "--others", "--directory", "-z"]).and_then(|raw| String::from_utf8(raw).ok()) {
         None => unreadable = true,
         Some(text) => {
+            let sidecar_suffix = format!("/{CACHE_META_FILE}");
             for entry in text.split_terminator('\0') {
-                let Some(dir) = entry.strip_suffix('/') else { continue };
-                let Ok(norm) = layr_core::normalize_repo_path(dir) else { unreadable = true; continue; };
-                scan(root, &norm, 1, cache_norm, displaced, &mut siblings, &mut unreadable);
+                if let Some(dir) = entry.strip_suffix('/') {
+                    let Ok(norm) = layr_core::normalize_repo_path(dir) else { unreadable = true; continue; };
+                    scan(root, &norm, 1, cache_norm, displaced, &mut siblings, &mut unreadable);
+                } else if let Some(parent) = entry.strip_suffix(&sidecar_suffix) {
+                    // Partly tracked directories emit individual untracked files, including sidecars.
+                    let Ok(norm) = layr_core::normalize_repo_path(parent) else { unreadable = true; continue; };
+                    if norm != cache_norm && displaced.is_none_or(|d| d != norm) {
+                        match fs::symlink_metadata(root.join(entry)) {
+                            Ok(m) if m.is_file() => { siblings.entry(norm).or_insert(None); }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            _ => { unreadable = true; }
+                        }
+                    }
+                }
             }
         }
     }
@@ -2617,27 +2666,64 @@ fn membership_dirs(old: &Listing, new: &Listing, paths: &HashSet<String>) -> BTr
     dirs
 }
 
-/// Stat committed files not already marked changed/dirty. In mutable Git checkouts
-/// (`verify_blobs`), also verify the content matches `oid` before lowering so `--assume-unchanged`
-/// or edits racing `git status` are never backdated.
-fn classify_sources(root: &Path, files: &[(String, GitOid)], verify_blobs: bool, changed: &mut HashSet<String>) -> Vec<(String, SystemTime)> {
-    let (clean, missing): (Vec<_>, Vec<_>) = files.par_iter()
-        .filter(|(rel, _)| !changed.contains(rel))
-        .partition_map(|(rel, oid)| {
+/// Stat committed entries not already marked changed/dirty. In mutable Git checkouts
+/// (`verify_blobs`), verify both regular-file content (pinning `FileStatKey` to defeat TOCTOU
+/// replacements before lowering) and tracked symlink targets against `oid` so `--assume-unchanged`
+/// edits or retargeted symlinks never lower stale inputs.
+fn classify_sources(
+    root: &Path,
+    listing: &Listing,
+    verify_blobs: bool,
+    changed: &mut HashSet<String>,
+) -> Vec<(String, SystemTime, Option<layr_objects::fsutil::FileStatKey>)> {
+    let entries: Vec<(&String, &(GitOid, bool))> = listing.iter().filter(|(rel, _)| !changed.contains(*rel)).collect();
+    let results: Vec<Result<Option<(String, SystemTime, Option<layr_objects::fsutil::FileStatKey>)>, String>> = entries.par_iter()
+        .map(|&(rel, &(oid, is_link))| {
+            if !verify_blobs && is_link { return Ok(None); }
             let path = root.join(rel);
             layr_objects::cost::inc(layr_objects::cost::Cost::FilesStat);
-            if Repo::validate_workspace_rel_path(root, rel).is_ok()
-                && let Ok(meta) = path.symlink_metadata()
-                && meta.is_file()
-                && let Ok(time) = meta.modified()
-                && (!verify_blobs || fs::read(&path).ok().is_some_and(|b| git_hash(GitObjKind::Blob, &b) == *oid))
-            {
-                rayon::iter::Either::Left((rel.clone(), time))
-            } else {
-                rayon::iter::Either::Right(rel.clone())
+            if Repo::validate_workspace_rel_path(root, rel).is_err() { return Err(rel.clone()); }
+            let Ok(meta) = path.symlink_metadata() else { return Err(rel.clone()); };
+            if is_link {
+                return if meta.is_symlink() && !crate::inputs::differs_from_head(&path, oid, true) {
+                    Ok(None)
+                } else {
+                    Err(rel.clone())
+                };
             }
-        });
-    changed.extend(missing);
+            if !meta.is_file() { return Err(rel.clone()); }
+            if !verify_blobs {
+                return meta.modified().map(|t| Some((rel.clone(), t, None))).map_err(|_| rel.clone());
+            }
+            // Pin stat key from the same O_NOFOLLOW fd whose bytes match `oid` to close TOCTOU.
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let Ok(mut f) = opts.open(&path) else { return Err(rel.clone()); };
+            let Ok(fmeta) = f.metadata() else { return Err(rel.clone()); };
+            if !fmeta.is_file() { return Err(rel.clone()); }
+            let mut bytes = Vec::new();
+            if std::io::Read::read_to_end(&mut f, &mut bytes).is_err() || git_hash(GitObjKind::Blob, &bytes) != oid {
+                return Err(rel.clone());
+            }
+            let Ok(after) = f.metadata() else { return Err(rel.clone()); };
+            let pin = layr_objects::fsutil::FileStatKey::of(&after);
+            if pin != layr_objects::fsutil::FileStatKey::of(&fmeta) { return Err(rel.clone()); }
+            after.modified().map(|t| Some((rel.clone(), t, Some(pin)))).map_err(|_| rel.clone())
+        })
+        .collect();
+    let mut clean = Vec::new();
+    for res in results {
+        match res {
+            Ok(Some(item)) => clean.push(item),
+            Ok(None) => {}
+            Err(rel) => { changed.insert(rel); }
+        }
+    }
     clean
 }
 
@@ -2699,7 +2785,7 @@ fn bump_changed(
             unbumpable.lock().unwrap().insert(rel.clone());
             return Ok(());
         }
-        match set_regular_file_mtime(root_dir, Path::new(rel), time, None) {
+        match set_regular_file_mtime(root_dir, Path::new(rel), time, None, None) {
             Ok(SetMtime::Updated | SetMtime::Skipped) => Ok(()),
             Ok(SetMtime::Symlink) => { links.lock().unwrap().push(rel.as_str()); Ok(()) }
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => { unbumpable.lock().unwrap().insert(rel.clone()); Ok(()) }
@@ -2712,7 +2798,7 @@ fn bump_changed(
     for rel in links.into_inner().unwrap() {
         let target = resolve_in_workspace_target(root_dir, rel)?
             .filter(|t| is_source(t) && Repo::validate_workspace_rel_path(root, t).is_ok());
-        let res = target.as_ref().map(|t| set_regular_file_mtime(root_dir, Path::new(t), time, None));
+        let res = target.as_ref().map(|t| set_regular_file_mtime(root_dir, Path::new(t), time, None, None));
         match (target, res) {
             (Some(t), Some(Ok(SetMtime::Updated))) => { bumped_links.insert(rel.to_owned()); targets.push(t); }
             (Some(t), Some(Err(e))) if e.kind() != std::io::ErrorKind::InvalidInput => {
@@ -2904,7 +2990,9 @@ fn open_regular_nofollow(root: &RootDir, rel: &Path) -> std::io::Result<OpenRegu
 /// + `futimens` via `File::set_modified`) pins the target inode so ancestor/leaf symlink swaps
 /// cannot escape the workspace and read-only (`0444`) files work. Callers (`bump_changed`) resolve
 /// symlinks explicitly.
-fn set_regular_file_mtime(root: &RootDir, rel: &Path, target: SystemTime, expected: Option<SystemTime>) -> std::io::Result<SetMtime> {
+fn set_regular_file_mtime(
+    root: &RootDir, rel: &Path, target: SystemTime, expected: Option<SystemTime>, pin: Option<&layr_objects::fsutil::FileStatKey>,
+) -> std::io::Result<SetMtime> {
     let file = match open_regular_nofollow(root, rel)? {
         OpenRegular::File(f) => f,
         OpenRegular::Skipped => return Ok(SetMtime::Skipped),
@@ -2912,6 +3000,7 @@ fn set_regular_file_mtime(root: &RootDir, rel: &Path, target: SystemTime, expect
     };
     let meta = file.metadata()?;
     if !meta.is_file() { return Ok(SetMtime::Skipped); }
+    if let Some(pin) = pin && layr_objects::fsutil::FileStatKey::of(&meta) != *pin { return Ok(SetMtime::Skipped); }
     let current = meta.modified()?;
     let Some(expected) = expected else {
         if current >= target { return Ok(SetMtime::Updated); }

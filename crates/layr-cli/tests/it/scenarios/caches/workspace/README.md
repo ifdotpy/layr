@@ -77,6 +77,9 @@
 | `evidence` | `put_back::btrfs` | put back btrfs |
 | `evidence` | `put_back::overlayfs` | put back overlayfs |
 | `evidence` | `put_back::plain` | put back plain |
+| `evidence` | `resave_warm::btrfs` | resave warm btrfs |
+| `evidence` | `resave_warm::fuse` | resave warm fuse |
+| `evidence` | `resave_warm::plain` | resave warm plain |
 | `evidence` | `restat_order::btrfs` | restat order btrfs |
 | `evidence` | `restat_order::fuse` | restat order fuse |
 | `evidence` | `restat_order::plain` | restat order plain |

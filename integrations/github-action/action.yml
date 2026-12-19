@@ -259,16 +259,16 @@ runs:
                   fi
                 fi
                 FALLBACK_CACHE="${CACHE%-erofs}"
-                FETCH_EXTRA=()
-                if [ -n "${INPUT_TARGET_PATH}" ]; then FETCH_EXTRA+=(--cache-path "${INPUT_TARGET_PATH}"); fi
+                FETCH_ARGS=(-p "${INPUT_PROJECT}" cache fetch-warm "${FALLBACK_CACHE}" --workspace "${INPUT_WORKSPACE}")
+                if [ -n "${INPUT_TARGET_PATH}" ]; then FETCH_ARGS+=(--cache-path "${INPUT_TARGET_PATH}"); fi
                 if [ -n "${PEER_URL}" ]; then
-                  if OUT="$("${LAYR_BIN}" -p "${INPUT_PROJECT}" cache fetch-warm "${FALLBACK_CACHE}" --remote "${PEER_URL}" --workspace "${INPUT_WORKSPACE}" "${FETCH_EXTRA[@]}" 2>&1)"; then
+                  if OUT="$("${LAYR_BIN}" "${FETCH_ARGS[@]}" --remote "${PEER_URL}" 2>&1)"; then
                     echo "${OUT}"
                     if printf '%s\n' "${OUT}" | grep -Fq "warm_hit=true"; then USE_LAYR="true"; BACKEND="peer"; continue; fi
                   fi
                 fi
                 if [ -n "${S3_URL}" ]; then
-                  if OUT="$("${LAYR_BIN}" -p "${INPUT_PROJECT}" cache fetch-warm "${FALLBACK_CACHE}" --remote "${S3_URL}" --workspace "${INPUT_WORKSPACE}" "${FETCH_EXTRA[@]}" 2>&1)"; then
+                  if OUT="$("${LAYR_BIN}" "${FETCH_ARGS[@]}" --remote "${S3_URL}" 2>&1)"; then
                     echo "${OUT}"
                     if printf '%s\n' "${OUT}" | grep -Fq "warm_hit=true"; then USE_LAYR="true"; BACKEND="s3"; continue; fi
                   fi

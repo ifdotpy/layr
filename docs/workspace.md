@@ -165,14 +165,15 @@ timestamp-based builds, the commit it was built for and any pending input
 obligations in `.layr-cache-meta.json`.
 When saving a timestamp-based build at HEAD, Layr computes its comparison floor
 (the oldest output mtime, symlink target mtime, or `.ninja_log` entry, excluding
-Cargo root sentinels) and captures every tracked input whose `mtime >= floor` or
-whose `ctime >= max(floor, settled_at)` (including moved/replaced ancestor
-directories and inputs modified during `layr run`). Clean builds with zero
-obligations publish under the unprefixed `<toolchain>` key so 2.15.x peers share
-them directly; partial builds with pending obligations publish under
-`v3/<toolchain>` so older peers never read them. Legacy 2.15.x cache rows
-continue to warm automatically on upgrade (set `LAYR_CACHE_LEGACY_ROWS=0` to
-require v3 sidecar evidence strictly).
+Cargo root sentinels) and captures every tracked input on the workspace's filesystem
+device whose `mtime >= floor` or whose `ctime >= max(floor, settled_at)` (including
+moved/replaced ancestor directories, Git `--assume-unchanged` edits, and inputs
+modified during `layr run`; inputs on another device or without `ctime` skip with
+`reason: "unknown"`). Clean builds with zero obligations publish under the unprefixed
+`<toolchain>` key so 2.15.x peers share them directly; partial builds with pending
+obligations publish under `v3/<toolchain>` so older peers never read them. Legacy
+2.15.x cache rows continue to warm automatically on upgrade when sound (set
+`LAYR_CACHE_LEGACY_ROWS=0` to require v3 sidecar evidence strictly).
 A save that cannot prove its build prints `Skipped cache 'build': <reason>`. With `--json`, `skipped` (and
 `skipped_caches` of `layr run --json`) gives `requested_commit`,
 `origin_commit` (the revision a Layr record names for the outputs, else null) and `reason`: `unknown`,
