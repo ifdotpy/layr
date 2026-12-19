@@ -721,17 +721,36 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
         let w = CargoAdapter.verify_unbumpable(&nw_ctx, &["shared/link".into()], &[]).unwrap();
         assert!(!w.is_empty() && !u.exists(), "nested workspace ({tag}) must invalidate: {w:?}");
     }
-    // Positive control: genuine root workspace build with matching aggregate `debug/libdemo.d` stays warm.
-    fs::write(nw_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\"]\n").unwrap();
-    let _ = fs::remove_dir_all(&nw_cache);
-    let u_ok = nw_cache.join("debug/.fingerprint/ver-pkg-eeeeeeeeeeeeeeee");
-    fs::create_dir_all(&u_ok).unwrap();
-    fs::create_dir_all(nw_cache.join("debug/deps")).unwrap();
-    fs::write(nw_cache.join("debug/deps/libver_pkg-eeeeeeeeeeeeeeee.d"), "lib: demo/src/lib.rs\n").unwrap();
-    fs::write(nw_cache.join("debug/libver_pkg.d"), format!("lib: {}/demo/src/lib.rs\n", nw_ws.display())).unwrap();
-    fs::write(u_ok.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
-    assert!(CargoAdapter.verify_unbumpable(&nw_ctx, &["shared/link".into()], &[]).unwrap().is_empty());
-    assert!(u_ok.exists(), "genuine root workspace build must stay warm on unrelated symlink");
+    // Positive control: genuine single-workspace root build (no colliding nested `workspace/`)
+    // stays warm on unrelated symlink changes across `build + check`, `--features`, `--target`,
+    // and target dir named `build`.
+    let sw = Cleanup(std::env::temp_dir().join(format!("layr-cargo-single-{}", rand::random::<u64>())));
+    let (sw_ws, sw_cache) = (sw.0.join("repo"), sw.0.join("repo/build"));
+    for d in ["demo/src", "shared"] { fs::create_dir_all(sw_ws.join(d)).unwrap(); }
+    fs::write(sw_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\"]\n").unwrap();
+    fs::write(sw_ws.join("demo/Cargo.toml"), "[package]\nname = \"ver-pkg\"\nversion = \"1.0.0\"\n").unwrap();
+    fs::write(sw_ws.join("demo/src/lib.rs"), "").unwrap();
+    fs::write(sw_ws.join("demo/build.rs"), "fn main() {}\n").unwrap();
+    let sw_ctx = RelocateContext {
+        old_root: None, new_root: sw_ws.clone(), cache_dir: sw_cache.clone(),
+        cache_rel_path: "build".into(), baseline_mtime: 100, origin: None,
+    };
+    let u_ok = sw_cache.join("debug/.fingerprint/ver-pkg-eeeeeeeeeeeeeeee");
+    let u_chk_dup = sw_cache.join("debug/.fingerprint/ver-pkg-e1e1e1e1e1e1e1e1");
+    let u_bs_host = sw_cache.join("debug/.fingerprint/ver-pkg-e2e2e2e2e2e2e2e2");
+    for u in [&u_ok, &u_chk_dup, &u_bs_host] { fs::create_dir_all(u).unwrap(); }
+    fs::create_dir_all(sw_cache.join("x86_64-unknown-linux-gnu/debug/deps")).unwrap();
+    fs::create_dir_all(sw_cache.join("debug/build/ver-pkg-e2e2e2e2e2e2e2e2")).unwrap();
+    fs::write(sw_cache.join("debug/build/ver-pkg-e2e2e2e2e2e2e2e2/build-script-build.d"), "b: demo/build.rs\n").unwrap();
+    fs::write(sw_cache.join("x86_64-unknown-linux-gnu/debug/deps/libver_pkg-eeeeeeeeeeeeeeee.d"), "lib: demo/src/lib.rs\n").unwrap();
+    fs::write(sw_cache.join("x86_64-unknown-linux-gnu/debug/libver_pkg.d"), format!("lib: {}/demo/src/lib.rs {}/demo/build.rs\n", sw_ws.display(), sw_ws.display())).unwrap();
+    // Simulate `cargo build` + `cargo check` + `--features` (multiple bin/run hashes sharing same PackageId 1322478694) + `--target` + target dir named `build`.
+    fs::write(u_ok.join("run-build-script-b.json"), r#"{"deps":[[1322478694,"build_script_build",false,11]],"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    fs::write(u_chk_dup.join("run-build-script-b.json"), r#"{"deps":[[1322478694,"build_script_build",false,22]],"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    fs::write(u_ok.join("lib-ver_pkg.json"), r#"{"deps":[[1322478694,"build_script_build",false,33]]}"#).unwrap();
+    fs::write(u_chk_dup.join("lib-ver_pkg.json"), r#"{"deps":[[1322478694,"build_script_build",false,44]]}"#).unwrap();
+    assert!(CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap().is_empty());
+    assert!(u_ok.exists() && u_chk_dup.exists(), "single-workspace build+check+features+target-triple+build-dir must stay warm");
 
     // 15. Symlink escaping through managed `target/` after a child component (`../target/debug/../../other/link`)
     // must still invalidate for both physical and symlinked target directories.
@@ -773,28 +792,27 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     assert!(super::watch::star_match("v*", "vé") && super::watch::star_match("v*é", "v123é"));
     assert!(!super::watch::star_match("a*a", "a") && super::watch::star_match("*-x*", "ab-xc"));
     fs::write(
-        nw_ws.join("Cargo.lock"),
+        sw_ws.join("Cargo.lock"),
         "[[package]]\nname = \"ver-pkg\"\nversion = \"1.0.0\"\n[[package]]\nname = \"ver-pkg\"\nversion = \"2.0.0\"\n",
     ).unwrap();
-    let w_lock = CargoAdapter.verify_unbumpable(&nw_ctx, &["shared/link".into()], &[]).unwrap();
+    let w_lock = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
     assert!(!w_lock.is_empty() && !u_ok.exists(), "Cargo.lock local multi-version duplicate must fail closed: {w_lock:?}");
     fs::create_dir_all(&u_ok).unwrap();
-    fs::write(u_ok.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    fs::write(u_ok.join("run-build-script-b.json"), r#"{"deps":[[1322478694,"build_script_build",false,11]],"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
     fs::write(
-        nw_ws.join("Cargo.lock"),
+        sw_ws.join("Cargo.lock"),
         "[[package]]\nname = \"ver-pkg\"\nversion = \"1.0.0\"\n\
          [[package]]\nname = \"syn\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
          [[package]]\nname = \"syn\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
     ).unwrap();
-    assert!(CargoAdapter.verify_unbumpable(&nw_ctx, &["shared/link".into()], &[]).unwrap().is_empty());
+    assert!(CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap().is_empty());
     assert!(u_ok.exists(), "registry-only multi-version lock entries must stay warm");
 
-    // 17. Shared target with BOTH outer (1.0.0) and inner (2.0.0) fingerprints + ONLY outer
-    // aggregate `debug/demo.d` (outer built last, or outer build + inner test/check): per-profile
-    // unit ambiguity must fail closed and invalidate both sets, while multi-version external
-    // registry crates (per-unit absolute paths) stay warm.
+    // 17. Shared target with outer (1.0.0) + inner (2.0.0 or same-version 1.0.0 or `build = false`)
+    // AND orphaned outer aggregate `debug/demo.d` on a 2nd change: repo-wide Cargo.toml collision
+    // scan and build-script PackageId/presence checks must invalidate `ver-pkg` every time, while
+    // multi-version external registry crates (per-unit absolute paths) stay warm.
     let _ = fs::remove_dir_all(&nw_cache);
-    let _ = fs::remove_file(nw_ws.join("Cargo.lock"));
     fs::write(nw_ws.join("demo/src/main.rs"), "fn main() {}\n").unwrap();
     fs::write(nw_ws.join("demo/build.rs"), "fn main() {}\n").unwrap();
     let u_out_run = nw_cache.join("debug/.fingerprint/ver-pkg-1111111111111111");
@@ -806,11 +824,10 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     fs::write(nw_cache.join("debug/deps/demo-3333333333333333.d"), "demo: demo/src/main.rs\n").unwrap();
     fs::write(nw_cache.join("debug/deps/demo-4444444444444444.d"), "demo: demo/src/main.rs\n").unwrap();
     fs::write(nw_cache.join("debug/demo.d"), format!("demo: {}/demo/src/main.rs {}/demo/build.rs\n", nw_ws.display(), nw_ws.display())).unwrap();
-    fs::write(u_out_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
-    fs::write(u_in_run.join("run-build-script-b.json"), r#"{"local":[{"Precalculated":"1700000000.0s (alias)"}]}"#).unwrap();
-    fs::write(u_out_bin.join("bin-demo.json"), r#"{"deps":[[1,"build_script_build",false,111]]}"#).unwrap();
-    fs::write(u_in_bin.join("bin-demo.json"), r#"{"deps":[[1,"build_script_build",false,222]]}"#).unwrap();
-    // External multi-version crate in the same profile with per-unit absolute paths must stay warm.
+    fs::write(u_out_run.join("run-build-script-b.json"), r#"{"deps":[[100,"build_script_custom",false,1]],"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    fs::write(u_in_run.join("run-build-script-b.json"), r#"{"deps":[[200,"build_script_custom",false,2]],"local":[{"Precalculated":"1700000000.0s (alias)"}]}"#).unwrap();
+    fs::write(u_out_bin.join("bin-demo.json"), r#"{"deps":[]}"#).unwrap();
+    fs::write(u_in_bin.join("test-bin-demo.json"), r#"{"deps":[[200,"build_script_custom",false,2]]}"#).unwrap();
     let ext_v2 = nw.0.join("ext_v2");
     fs::create_dir_all(ext_v2.join("src")).unwrap();
     fs::write(ext_v2.join("Cargo.toml"), "[package]\nname = \"ext_git\"\nversion = \"2.0.0\"\n").unwrap();
@@ -822,22 +839,31 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     fs::write(u_ext1.join("lib-ext_git.json"), r#"{"local":[{"Precalculated":"1700000000.0s (build.rs)"}]}"#).unwrap();
     fs::write(u_ext2.join("lib-ext_git.json"), r#"{"local":[{"Precalculated":"1700000000.0s (build.rs)"}]}"#).unwrap();
     let w_amb = CargoAdapter.verify_unbumpable(&nw_ctx, &["shared/link".into()], &[]).unwrap();
-    assert!(!w_amb.is_empty() && !u_out_run.exists() && !u_in_run.exists(), "shared target outer-last ambiguity must invalidate ver-pkg: {w_amb:?}");
+    assert!(!w_amb.is_empty() && !u_out_run.exists() && !u_in_run.exists(), "shared target must invalidate ver-pkg on 1st change: {w_amb:?}");
     assert!(u_ext1.exists() && u_ext2.exists(), "multi-version external registry crates with per-unit abs paths must stay warm");
+    // 2nd successive change: only inner test units remain alongside orphaned outer `debug/demo.d`!
+    fs::create_dir_all(&u_in_run).unwrap();
+    fs::create_dir_all(&u_in_bin).unwrap();
+    fs::write(u_in_run.join("run-build-script-b.json"), r#"{"deps":[[200,"build_script_custom",false,2]],"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    fs::write(u_in_bin.join("test-bin-demo.json"), r#"{"deps":[[200,"build_script_custom",false,2]]}"#).unwrap();
+    let w_amb2 = CargoAdapter.verify_unbumpable(&nw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(!w_amb2.is_empty() && !u_in_run.exists(), "2nd change with orphaned outer aggregate must still invalidate: {w_amb2:?}");
 
-    // Also isolate relative-only `cargo check` when `demo/src/lib.rs` DOES exist in the outer workspace.
-    let _ = fs::remove_dir_all(&nw_cache);
-    let u_chk = nw_cache.join("debug/.fingerprint/ver-pkg-7777777777777777");
+    // Also isolate relative-only `cargo check` in a clean single workspace (outer `demo/src/lib.rs`
+    // exists, NO colliding `workspace/`, NO aggregate `debug/libver_pkg.d`).
+    let _ = fs::remove_dir_all(&sw_cache);
+    let _ = fs::remove_file(sw_ws.join("Cargo.lock"));
+    let u_chk = sw_cache.join("debug/.fingerprint/ver-pkg-7777777777777777");
     fs::create_dir_all(&u_chk).unwrap();
-    fs::create_dir_all(nw_cache.join("debug/deps")).unwrap();
-    fs::write(nw_cache.join("debug/deps/libver_pkg-7777777777777777.d"), "lib: demo/src/lib.rs\n").unwrap();
+    fs::create_dir_all(sw_cache.join("debug/deps")).unwrap();
+    fs::write(sw_cache.join("debug/deps/libver_pkg-7777777777777777.d"), "lib: demo/src/lib.rs\n").unwrap();
     fs::write(u_chk.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
-    let w_chk = CargoAdapter.verify_unbumpable(&nw_ctx, &["shared/link".into()], &[]).unwrap();
-    assert!(!w_chk.is_empty() && !u_chk.exists(), "relative-only cargo check must fail closed even when outer file exists: {w_chk:?}");
+    let w_chk = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(!w_chk.is_empty() && !u_chk.exists(), "relative-only cargo check without aggregate must fail closed: {w_chk:?}");
 
-    // 18. Unix symlink names containing literal backslashes (`a\b`, directly in package or inside
-    // an external aliased dir) must preserve native OS path components and invalidate.
-    for via_ext in [false, true] {
+    // 18. Unix special spellings: literal backslash names (`a\b`, directly or in external dir),
+    // two leading backslashes (`\\alias`), and repeated separator in absolute watch (`<repo>//alias`).
+    for mode in ["direct-bs", "ext-bs", "leading-double-bs", "double-slash-abs"] {
         let bs = Cleanup(std::env::temp_dir().join(format!("layr-cargo-bs-{}", rand::random::<u64>())));
         let (repo, ext_d) = (bs.0.join("repo"), bs.0.join("ext"));
         for d in ["app/src", "other"] { fs::create_dir_all(repo.join(d)).unwrap(); }
@@ -847,24 +873,38 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
         fs::write(repo.join("app/src/main.rs"), "fn main() {}\n").unwrap();
         fs::write(repo.join("other/old.txt"), "OLD").unwrap();
         std::os::unix::fs::symlink("old.txt", repo.join("other/link")).unwrap();
-        if via_ext {
-            std::os::unix::fs::symlink(repo.join("other/link"), ext_d.join(r"a\b")).unwrap();
-            std::os::unix::fs::symlink(&ext_d, repo.join("app/alias")).unwrap();
-        } else {
-            std::os::unix::fs::symlink("../other/link", repo.join(r"app/a\b")).unwrap();
-        }
+        let watch_json = match mode {
+            "direct-bs" => {
+                std::os::unix::fs::symlink("../other/link", repo.join(r"app/a\b")).unwrap();
+                r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#.to_owned()
+            }
+            "ext-bs" => {
+                std::os::unix::fs::symlink(repo.join("other/link"), ext_d.join(r"a\b")).unwrap();
+                std::os::unix::fs::symlink(&ext_d, repo.join("app/alias")).unwrap();
+                r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#.to_owned()
+            }
+            "leading-double-bs" => {
+                std::os::unix::fs::symlink("../other/link", repo.join(r"app/\\alias")).unwrap();
+                r#"{"local":[{"RerunIfChanged":{"paths":["\\\\alias"]}}]}"#.to_owned()
+            }
+            _ => {
+                std::os::unix::fs::symlink(repo.join("other/link"), ext_d.join("leaf")).unwrap();
+                std::os::unix::fs::symlink(&ext_d, repo.join("alias")).unwrap();
+                format!(r#"{{"local":[{{"RerunIfChanged":{{"paths":["{}//alias"]}}}}]}}"#, repo.display())
+            }
+        };
         let tdir = repo.join("target");
         let u_bs = tdir.join("debug/.fingerprint/app-8888888888888888");
         fs::create_dir_all(&u_bs).unwrap();
         fs::create_dir_all(tdir.join("debug/deps")).unwrap();
         fs::write(tdir.join("debug/deps/app-8888888888888888.d"), "app: app/src/main.rs\n").unwrap();
         fs::write(tdir.join("debug/app.d"), format!("app: {}/app/src/main.rs\n", repo.display())).unwrap();
-        fs::write(u_bs.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+        fs::write(u_bs.join("run-build-script-b.json"), &watch_json).unwrap();
         let bctx = RelocateContext {
             old_root: None, new_root: repo.clone(), cache_dir: tdir,
             cache_rel_path: "target".into(), baseline_mtime: 100, origin: None,
         };
         let w = CargoAdapter.verify_unbumpable(&bctx, &["other/link".into()], &[]).unwrap();
-        assert!(!w.is_empty() && !u_bs.exists(), "backslash symlink name (via_ext={via_ext}) must invalidate: {w:?}");
+        assert!(!w.is_empty() && !u_bs.exists(), "special watch ({mode}) must invalidate: {w:?}");
     }
 }
