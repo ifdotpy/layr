@@ -680,8 +680,13 @@ mod tests {
         let rep = sync_push(&repo_a, "origin", None).unwrap();
         assert_eq!(rep.transport, "git");
         assert_eq!(rep.synced_refs, 1);
+        assert!(rep.synced_commits >= 1);
+        assert!(rep.transferred_git >= 3, "expected pushed git objects >= 3, got {}", rep.transferred_git);
         assert_eq!(rep.synced_caches, 0);
         assert!(rep.filtered_layers.contains(&"private".to_string()));
+        let rep2 = sync_push(&repo_a, "origin", None).unwrap();
+        assert_eq!(rep2.synced_commits, 0);
+        assert_eq!(rep2.transferred_git, 0);
 
         // Verify canonical Git SHA-1 parity AND zero private file leakage in the bare repo!
         let rev_parse = Command::new("git")
@@ -714,9 +719,38 @@ mod tests {
 
         let pull_rep = sync_pull(&repo_b, "origin", None).unwrap();
         assert_eq!(pull_rep.transport, "git");
+        assert!(pull_rep.transferred_git >= 3, "expected pulled git objects >= 3, got {}", pull_rep.transferred_git);
+        assert_eq!(pull_rep.synced_commits, 1);
+        let pull_rep2 = sync_pull(&repo_b, "origin", None).unwrap();
+        assert_eq!(pull_rep2.transferred_git, 0, "repeat pull must import 0 git objects");
+        assert_eq!(pull_rep2.synced_commits, 0, "repeat pull must index 0 commits");
         let pulled = repo_b.get_commit(&pub_c[0].oid).unwrap().unwrap();
         assert_eq!(repo_b.read_commit_files(&pulled).unwrap()["README.md"].bytes, b"# Public Layr Repo\n");
 
+        // Incremental fast-forward push counts exact delta objects; tag sharing HEAD transfers 0 objects;
+        // tag with a unique commit transfers its objects via sync_push_tags; then pushing main to that
+        // already-transferred commit transfers 0 objects (shared history).
+        fs::write(main_dir.join("delta.txt"), "delta-2").unwrap();
+        let pub_c2 = repo_a
+            .commit("main", CommitOptions { message: "delta 2".into(), ..Default::default() })
+            .unwrap();
+        let rep3 = sync_push(&repo_a, "origin", None).unwrap();
+        assert_eq!(rep3.synced_commits, 1);
+        assert!(rep3.transferred_git >= 3, "expected incremental git objects >= 3, got {}", rep3.transferred_git);
+        repo_a.set_ref("main", "refs/tags/v-same", &pub_c2[0].oid, false).unwrap();
+        let tag_same = sync_push_tags(&repo_a, "origin").unwrap();
+        assert_eq!(tag_same.synced_refs, 1);
+        assert_eq!(tag_same.transferred_git, 0, "tag on already-pushed commit must transfer 0 objects");
+        fs::write(main_dir.join("tag_only.txt"), "tag-only").unwrap();
+        let pub_c3 = repo_a
+            .commit("main", CommitOptions { message: "tag commit".into(), ..Default::default() })
+            .unwrap();
+        repo_a.set_ref("main", "refs/tags/v-new", &pub_c3[0].oid, false).unwrap();
+        let tag_new = sync_push_tags(&repo_a, "origin").unwrap();
+        assert!(tag_new.transferred_git >= 3, "tag with unpushed commit must count transferred objects, got {}", tag_new.transferred_git);
+        let rep4 = sync_push(&repo_a, "origin", None).unwrap();
+        assert_eq!(rep4.synced_commits, 1);
+        assert_eq!(rep4.transferred_git, 0, "main fast-forward onto commit already on remote via tag must transfer 0 objects");
     }
 
     #[test]

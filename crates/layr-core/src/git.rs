@@ -509,16 +509,27 @@ pub fn git_push_public(
     local_oid: &GitOid,
     remote_ref: &str,
 ) -> Result<()> {
-    git_push_public_with_lease(pool, remote_url, local_oid, remote_ref, None)
+    git_push_public_outcome(pool, remote_url, local_oid, remote_ref).map(drop)
 }
 
-/// Outcome of pushing a ref to a Git remote, parsed from `git push --porcelain`.
+/// Push a public ref (tag or branch) without running a commit-count walk, returning actual
+/// transferred pack objects parsed from `git push --progress`.
+pub fn git_push_public_outcome(
+    pool: &ObjectPool,
+    remote_url: &str,
+    local_oid: &GitOid,
+    remote_ref: &str,
+) -> Result<GitPushOutcome> {
+    push_ref(pool, remote_url, local_oid, remote_ref, PushMode::FastForward(None), None, None)
+}
+
+/// Outcome of pushing a ref to a Git remote, parsed from `git push --porcelain --progress`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitPushOutcome {
     /// Remote ref already pointed at `local_oid` (0 new commits pushed).
     UpToDate,
-    /// Remote ref was created or updated with the exact commit count computed in the bridge.
-    Updated { pushed_commits: usize },
+    /// Remote ref was created or updated with commit count and actual transferred pack objects.
+    Updated { pushed_commits: usize, pushed_objects: usize },
 }
 
 pub fn git_push_public_with_lease(
@@ -538,10 +549,19 @@ pub fn push_tracked(
     push_ref(pool, url, oid, name, mode, Some(lock), None)
 }
 
+fn parse_git_pack_total(stderr: &str) -> Option<usize> {
+    stderr.split(['\n', '\r']).rev().find_map(|line| {
+        let rest = line.trim().strip_prefix("Total ")?;
+        let (n, tail) = rest.split_once(' ')?;
+        (tail.starts_with("(delta ") && tail.contains("reused ")).then(|| n.parse().ok()).flatten()
+    })
+}
+
 pub(crate) fn push_ref(
     pool: &ObjectPool, remote_url: &str, local_oid: &GitOid, remote_ref: &str,
     mode: PushMode<'_>, lock: Option<&fs::File>, after_precheck: Option<&std::sync::Barrier>,
 ) -> Result<GitPushOutcome> {
+    let count_commits = lock.is_some();
     validate_strict_git_ref_name(remote_ref)?;
     let tmp = make_temp_git_bridge(pool)?;
     let _guard = TempDirGuard(tmp.clone());
@@ -610,13 +630,18 @@ pub(crate) fn push_ref(
         cmd.arg(format!("--force-with-lease={remote_ref}:{old}"));
     }
 
-    cmd.arg("--porcelain");
+    cmd.env("LC_ALL", "C").args(["--porcelain", "--progress"]);
     let status = cmd
         .args([remote_url, &format!("{local_oid}:{remote_ref}")])
         .output()
         .context("spawn git push")?;
     if !status.status.success() {
-        let stderr = String::from_utf8_lossy(&status.stderr).trim().to_string();
+        let raw_err = String::from_utf8_lossy(&status.stderr);
+        let stderr = raw_err.lines()
+            .map(|l| l.rsplit('\r').next().unwrap_or(l).trim())
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
         if let Some(expected_old) = expected {
             let actual_desc = match git_ls_remote_oid_in_bridge(&tmp, remote_url, remote_ref) {
                 Ok(Some(a)) => a.to_hex(),
@@ -631,8 +656,10 @@ pub(crate) fn push_ref(
     }
 
     let porcelain = String::from_utf8_lossy(&status.stdout);
+    let pushed_objects = parse_git_pack_total(&String::from_utf8_lossy(&status.stderr)).unwrap_or(0);
     let rev_count = |spec: &str| -> Option<usize> {
-        let out = Command::new("git")
+        let out = clean_git_cmd()
+            .arg("--no-replace-objects")
             .arg("--git-dir")
             .arg(&tmp)
             .args(["rev-list", "--count", spec])
@@ -643,15 +670,15 @@ pub(crate) fn push_ref(
             .then(|| String::from_utf8_lossy(&out.stdout).trim().parse::<usize>().ok())
             .flatten()
     };
-    let mut outcome = GitPushOutcome::Updated { pushed_commits: 1 };
+    let mut outcome = GitPushOutcome::Updated { pushed_commits: usize::from(count_commits), pushed_objects };
     for line in porcelain.lines() {
         let cols: Vec<&str> = line.split('\t').collect();
         if cols.len() >= 3 && cols[1].ends_with(remote_ref) {
             match cols[0] {
                 "=" => outcome = GitPushOutcome::UpToDate,
                 "*" => {
-                    let pushed_commits = rev_count(&local_oid.to_hex()).unwrap_or(1);
-                    outcome = GitPushOutcome::Updated { pushed_commits };
+                    let pushed_commits = if count_commits { rev_count(&local_oid.to_hex()).unwrap_or(1) } else { 0 };
+                    outcome = GitPushOutcome::Updated { pushed_commits, pushed_objects };
                 }
                 _ => {
                     let summary = cols[2].trim();
@@ -661,10 +688,10 @@ pub(crate) fn push_ref(
                         .map(|(old, _)| old.trim())
                         .filter(|s| !s.is_empty());
                     // Resolve the old OID strictly as a commit object in the bridge (never a tag/branch name).
-                    let pushed_commits = old_short
-                        .and_then(|old| rev_count(&format!("{old}^{{commit}}..{local_oid}")))
-                        .unwrap_or(1);
-                    outcome = GitPushOutcome::Updated { pushed_commits };
+                    let pushed_commits = if count_commits {
+                        old_short.and_then(|old| rev_count(&format!("{old}^{{commit}}..{local_oid}"))).unwrap_or(1)
+                    } else { 0 };
+                    outcome = GitPushOutcome::Updated { pushed_commits, pushed_objects };
                 }
             }
             break;
@@ -1049,5 +1076,19 @@ struct TempDirGuard(PathBuf);
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod pack_progress_tests {
+    use super::parse_git_pack_total;
+
+    #[test]
+    fn parse_git_pack_total_handles_progress_variants() {
+        assert_eq!(parse_git_pack_total("Total 12 (delta 3), reused 0 (delta 0), pack-reused 0 (from 0)\n"), Some(12));
+        assert_eq!(parse_git_pack_total("Enumerating objects: 3, done.\rWriting objects: 100% (3/3), done.\rTotal 0 (delta 0), reused 0 (delta 0)\n"), Some(0));
+        assert_eq!(parse_git_pack_total("remote: Total 99 (delta 1), reused 0 (delta 0)\n"), None);
+        assert_eq!(parse_git_pack_total("Everything up-to-date\n"), None);
+        assert_eq!(parse_git_pack_total("Total 5 (delta 1)\n"), None);
     }
 }

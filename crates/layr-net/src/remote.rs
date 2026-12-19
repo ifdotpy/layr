@@ -14,7 +14,7 @@ use crate::s3_sigv4::SigV4S3Client;
 use anyhow::{anyhow, bail, Context, Result};
 use layr_cache::PlatformKey;
 use layr_core::{
-    git::{git_push_public, push_tracked, GitPushOutcome, PushMode},
+    git::{git_push_public_outcome, push_tracked, GitPushOutcome, PushMode},
     CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo, SyncMode,
 };
 use layr_objects::{
@@ -578,12 +578,14 @@ pub fn sync_push(repo: &Repo, remote_name: &str, include_caches_override: Option
 pub fn sync_push_tags(repo: &Repo, remote_name: &str) -> Result<SyncReport> {
     let (_cfg, policy) = resolve_remote_policy(repo, remote_name)?;
     if let RemoteTransport::Git { ref url } = RemoteTransport::parse(&policy.url)? {
-        let mut pushed_refs = 0usize;
+        let (mut pushed_refs, mut transferred_git) = (0usize, 0usize);
         for r in repo.list_refs(Some(layr_core::MAIN_LAYER), None)?.into_iter().filter(|r| r.name.starts_with("refs/tags/") && layr_core::git::validate_strict_git_ref_name(&r.name).is_ok()) {
-            git_push_public(&repo.pool, url, &GitOid::from_hex(&r.target_oid)?, &r.name)?;
+            if let GitPushOutcome::Updated { pushed_objects, .. } = git_push_public_outcome(&repo.pool, url, &GitOid::from_hex(&r.target_oid)?, &r.name)? {
+                transferred_git += pushed_objects;
+            }
             pushed_refs += 1;
         }
-        return Ok(SyncReport { synced_refs: pushed_refs, ..SyncReport::new(remote_name, "git") });
+        return Ok(SyncReport { transferred_git, synced_refs: pushed_refs, ..SyncReport::new(remote_name, "git") });
     }
     sync_push_layers(repo, remote_name, Some(&[layr_core::MAIN_LAYER.to_string()]), Some(false))
 }
@@ -627,7 +629,7 @@ pub fn sync_push_with_options(
                 if l.name != layr_core::MAIN_LAYER || l.visibility.is_encrypted() { filtered.insert(l.name); }
             }
             let expected_git_oid = expected_resolved.as_deref().map(GitOid::from_hex).transpose()?;
-            let (mut pushed_refs, mut pushed_ref_oids, mut pushed_main, mut synced_commits) = (0usize, BTreeMap::new(), false, 0usize);
+            let (mut pushed_refs, mut pushed_ref_oids, mut pushed_main, mut synced_commits, mut transferred_git) = (0usize, BTreeMap::new(), false, 0usize, 0usize);
             for r in repo.list_refs(Some(layr_core::MAIN_LAYER), None)? {
                 if (r.name != "refs/heads/main" && !r.name.starts_with("refs/tags/")) || layr_core::git::validate_strict_git_ref_name(&r.name).is_err() { continue; }
                 let oid = GitOid::from_hex(&r.target_oid)?;
@@ -637,9 +639,12 @@ pub fn sync_push_with_options(
                         Ok((oid, push_tracked(&repo.pool, url, &oid, &r.name, mode, lock)?))
                     })?;
                     pushed_main = true;
-                    synced_commits = match outcome { GitPushOutcome::UpToDate => 0, GitPushOutcome::Updated { pushed_commits } => pushed_commits };
-                } else {
-                    git_push_public(&repo.pool, url, &oid, &r.name)?;
+                    if let GitPushOutcome::Updated { pushed_commits, pushed_objects } = outcome {
+                        synced_commits = pushed_commits;
+                        transferred_git += pushed_objects;
+                    }
+                } else if let GitPushOutcome::Updated { pushed_objects, .. } = git_push_public_outcome(&repo.pool, url, &oid, &r.name)? {
+                    transferred_git += pushed_objects;
                 }
                 pushed_ref_oids.insert(r.name, oid.to_hex());
                 pushed_refs += 1;
@@ -647,7 +652,7 @@ pub fn sync_push_with_options(
             if expected_git_oid.is_some() && !pushed_main {
                 bail!("cannot push with --expect: local ref 'refs/heads/main' not found");
             }
-            Ok(SyncReport { synced_commits, synced_refs: pushed_refs, filtered_layers: filtered.into_iter().collect(), pushed_ref_oids, ..SyncReport::new(remote_name, "git") })
+            Ok(SyncReport { transferred_git, synced_commits, synced_refs: pushed_refs, filtered_layers: filtered.into_iter().collect(), pushed_ref_oids, ..SyncReport::new(remote_name, "git") })
         }
         RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
             let allowed_layers = compute_allowed_layers(&policy, explicit_layers);
@@ -1065,7 +1070,7 @@ pub fn sync_pull_if_changed(
 
     match &transport {
         RemoteTransport::Git { url } => {
-            let _tip = repo.fetch_from_git_remote_named(Some(remote_name), url, "main")?;
+            let (_tip, transferred_git, synced_commits) = repo.fetch_from_git_remote_stats(Some(remote_name), url, "main")?;
             let filtered: Vec<String> = policy
                 .layers
                 .iter()
@@ -1073,8 +1078,8 @@ pub fn sync_pull_if_changed(
                 .cloned()
                 .collect();
             let report = SyncReport {
-                transferred_git: 1,
-                synced_commits: 1,
+                transferred_git,
+                synced_commits,
                 synced_refs: 1,
                 filtered_layers: filtered,
                 ..SyncReport::new(remote_name, "git")

@@ -15,6 +15,20 @@ use crate::adapters::registry::cache_ancestor_dirs;
 /// Prefix of the identity of an install without a lockfile.
 pub(crate) const NO_LOCKFILE_SENTINEL: &str = "none";
 
+/// Read a `.layr-lockfile.blake3` sidecar (2.15.x reader parity; regular file only).
+pub(crate) fn legacy_lockfile_sidecar(dir: &Path) -> Option<String> {
+    let p = dir.join(".layr-lockfile.blake3");
+    fs::symlink_metadata(&p).ok().filter(|m| m.is_file())
+        .and_then(|_| fs::read_to_string(&p).ok())
+        .map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+/// True when `path`'s filename is one of the lockfiles hashed by 2.15.x.
+pub(crate) fn is_legacy_lockfile(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    LEGACY_LOCKFILES.contains(&name)
+}
+
 /// Each lockfile, its manager, and the record of the installed lockfile that manager keeps in
 /// `node_modules` (Bun keeps none).
 const LOCKFILES: &[(&str, &str, Option<&str>)] = &[
@@ -38,23 +52,25 @@ struct Lock {
 }
 
 /// The v3 identity (lockfiles + manifests + manager), legacy 2.15.x lockfile-only digest (or
-/// `"none"`), unhashed legacy file OIDs (`package.json`, `pnpm-workspace.yaml`,
-/// `npm-shrinkwrap.json`) along ancestor dirs, and the nearest lockfile.
+/// `"none"`), all ancestor lockfile & manifest Git blob OIDs (present or absent), and the nearest
+/// lockfile.
 struct NodeInputs {
     v3_id: String,
     legacy_id: String,
     has_manifests: bool,
-    unhashed_legacy_oids: BTreeMap<String, Option<GitOid>>,
+    input_oids: BTreeMap<String, Option<GitOid>>,
     nearest: Option<Lock>,
 }
 
-/// Verified install identity and unhashed legacy file OIDs (`package.json`, `pnpm-workspace.yaml`,
-/// `npm-shrinkwrap.json`) for legacy compatibility checks.
+/// Verified install identity and ancestor lockfile/manifest OIDs for legacy compatibility checks.
+/// `self_verified` is true only when `modules_dir` itself carried and matched an exact in-tree
+/// lockfile record (`.package-lock.json`, `.pnpm/lock.yaml`, or Yarn 1 `.yarn-integrity`).
 pub(crate) struct StagedInstall {
     pub v3_id: String,
     pub legacy_id: String,
     pub has_manifests: bool,
-    pub unhashed_legacy_oids: BTreeMap<String, Option<GitOid>>,
+    pub input_oids: BTreeMap<String, Option<GitOid>>,
+    pub self_verified: bool,
 }
 
 /// Lockfiles counted by 2.15.x (`npm-shrinkwrap.json` was added in v3).
@@ -65,28 +81,26 @@ const LEGACY_LOCKFILES: &[&str] = &["pnpm-lock.yaml", "package-lock.json", "yarn
 fn inputs(alias: &str, root: &Path, rel: Option<&Path>) -> Result<NodeInputs> {
     let (mut hasher, mut legacy_hasher) = (blake3::Hasher::new(), blake3::Hasher::new());
     let (mut nearest, mut found_legacy, mut has_manifests) = (None, false, false);
-    let mut unhashed_legacy_oids = BTreeMap::new();
+    let mut input_oids = BTreeMap::new();
     for (prefix, dir) in cache_ancestor_dirs(root, rel)? {
         let mut level: Option<Lock> = None;
         for name in LOCKFILES.iter().map(|(name, ..)| *name).chain(MANIFESTS.iter().copied()) {
-            let unhashed_in_legacy = !LEGACY_LOCKFILES.contains(&name);
             let path = dir.join(name);
             let bytes = match fs::symlink_metadata(&path) {
                 Ok(m) if m.is_file() => fs::read(&path).with_context(|| format!("read {}", path.display()))?,
                 Ok(_) => bail!("{} is not a regular file", path.display()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if unhashed_in_legacy { unhashed_legacy_oids.insert(format!("{prefix}{name}"), None); }
+                    input_oids.insert(format!("{prefix}{name}"), None);
                     continue;
                 }
                 Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
             };
             let parts = [prefix.as_bytes(), name.as_bytes(), &[0], &(bytes.len() as u64).to_le_bytes(), &bytes];
             for part in parts { hasher.update(part); }
-            if !unhashed_in_legacy {
+            input_oids.insert(format!("{prefix}{name}"), Some(git_hash(GitObjKind::Blob, &bytes)));
+            if LEGACY_LOCKFILES.contains(&name) {
                 found_legacy = true;
                 for part in parts { legacy_hasher.update(part); }
-            } else {
-                unhashed_legacy_oids.insert(format!("{prefix}{name}"), Some(git_hash(GitObjKind::Blob, &bytes)));
             }
             let Some(&(_, manager, record)) = LOCKFILES.iter().find(|(lock, ..)| *lock == name) else {
                 has_manifests = true;
@@ -103,7 +117,7 @@ fn inputs(alias: &str, root: &Path, rel: Option<&Path>) -> Result<NodeInputs> {
     let id = hex::encode(hasher.finalize().as_bytes());
     let v3_id = if nearest.is_some() { id } else { format!("{NO_LOCKFILE_SENTINEL}:{alias}:{id}") };
     let legacy_id = if found_legacy { hex::encode(legacy_hasher.finalize().as_bytes()) } else { NO_LOCKFILE_SENTINEL.to_owned() };
-    Ok(NodeInputs { v3_id, legacy_id, has_manifests, unhashed_legacy_oids, nearest })
+    Ok(NodeInputs { v3_id, legacy_id, has_manifests, input_oids, nearest })
 }
 
 /// The manager of the lockfile nearest to the cache at `rel`, and that lockfile, as the identity
@@ -129,7 +143,7 @@ pub fn installed(alias: &str, root: &Path, rel: &Path, checks: &mut InstallCheck
     let parsed = inputs(alias, root, Some(rel)).ok()?;
     let Some(lock) = parsed.nearest else { return Some((parsed.v3_id, parsed.legacy_id)) };
     let path = lock.path.clone();
-    checks.0.entry(path).or_insert_with(|| lock.recorded_in(None)).then_some((parsed.v3_id, parsed.legacy_id))
+    checks.0.entry(path).or_insert_with(|| lock.recorded_in(None).is_some()).then_some((parsed.v3_id, parsed.legacy_id))
 }
 
 /// Verify an unpacked/staged `modules_dir` against the workspace lockfile (used when restoring a
@@ -140,16 +154,19 @@ pub(crate) fn installed_at(alias: &str, root: &Path, rel: &Path, modules_dir: &P
     let Some(lock) = parsed.nearest else {
         return (!parsed.has_manifests).then_some(StagedInstall {
             v3_id: parsed.v3_id, legacy_id: parsed.legacy_id,
-            has_manifests: parsed.has_manifests, unhashed_legacy_oids: parsed.unhashed_legacy_oids,
+            has_manifests: parsed.has_manifests, input_oids: parsed.input_oids,
+            self_verified: false,
         });
     };
     let lock_dir = lock.path.parent().unwrap_or(Path::new(""));
     let cache_abs = root.join(rel);
     let under_lock = cache_abs.strip_prefix(lock_dir).ok()?;
     let cache_prefix = layr_objects::fsutil::normalize_rel_path(under_lock, false)?;
-    lock.recorded_in(Some((&cache_prefix, modules_dir))).then_some(StagedInstall {
+    let self_verified = lock.recorded_in(Some((&cache_prefix, modules_dir)))?;
+    Some(StagedInstall {
         v3_id: parsed.v3_id, legacy_id: parsed.legacy_id,
-        has_manifests: parsed.has_manifests, unhashed_legacy_oids: parsed.unhashed_legacy_oids,
+        has_manifests: parsed.has_manifests, input_oids: parsed.input_oids,
+        self_verified,
     })
 }
 
@@ -176,18 +193,20 @@ fn read_contained_file(base: &Path, rel: &str) -> Option<Vec<u8>> {
 }
 
 impl Lock {
-    fn recorded_in(&self, staged: Option<(&str, &Path)>) -> bool {
-        let Some(record) = self.record else { return true };
+    /// Returns `Some(self_verified)` when the install matches the lockfile, where `self_verified`
+    /// is true only when `staged`'s own `modules_dir` held and matched an exact in-tree record.
+    fn recorded_in(&self, staged: Option<(&str, &Path)>) -> Option<bool> {
+        let Some(record) = self.record else { return Some(false) };
         let dir = self.path.parent().unwrap_or(Path::new(""));
-        let record_base = match staged {
-            Some(("node_modules", m)) => m.to_path_buf(),
-            _ => dir.join("node_modules"),
+        let (record_base, in_staged) = match staged {
+            Some(("node_modules", m)) => (m.to_path_buf(), true),
+            _ => (dir.join("node_modules"), false),
         };
         let read = || read_contained_file(&record_base, record);
         match self.manager {
-            "pnpm" => read().is_some_and(|installed| pnpm_installed(&self.bytes, &installed)),
-            "npm" => read().is_some_and(|installed| npm_installed(dir, staged, &self.bytes, &installed)),
-            _ => yarn_installed(&self.bytes, read),
+            "pnpm" => read().is_some_and(|installed| pnpm_installed(&self.bytes, &installed)).then_some(in_staged),
+            "npm" => read().is_some_and(|installed| npm_installed(dir, staged, &self.bytes, &installed)).then_some(in_staged),
+            _ => yarn_installed(&self.bytes, read).map(|checked| checked && in_staged),
         }
     }
 }
@@ -327,8 +346,10 @@ fn npm_package_installed(dir: &Path, staged_leaf: Option<(&Path, &str)>, lock: &
 /// resolved source in `.yarn-integrity`. Yarn Berry starts its lockfile with a `__metadata` block
 /// holding the lockfile version, writes every stanza field as `key: value`, and keeps no comparable
 /// record. Any other lockfile is not recognized.
-fn yarn_installed(lock: &[u8], record: impl FnOnce() -> Option<Vec<u8>>) -> bool {
-    let Ok(lock) = std::str::from_utf8(lock) else { return false };
+/// Returns `Some(true)` for Yarn 1 verified against `.yarn-integrity`, `Some(false)` for Yarn
+/// Berry (which keeps no comparable record), and `None` for invalid or mismatched lockfiles.
+fn yarn_installed(lock: &[u8], record: impl FnOnce() -> Option<Vec<u8>>) -> Option<bool> {
+    let Ok(lock) = std::str::from_utf8(lock) else { return None };
     let comment = |l: &&str| l.starts_with('#') || l.trim().is_empty();
     let classic = lock.lines().take_while(comment).any(|l| l == "# yarn lockfile v1");
     let mut body = lock.lines().skip_while(comment);
@@ -337,9 +358,9 @@ fn yarn_installed(lock: &[u8], record: impl FnOnce() -> Option<Vec<u8>>) -> bool
         && lock.lines().filter_map(|l| l.strip_prefix("  ")).filter(|f| !f.starts_with(' '))
             .all(|f| f.split_once(':').is_some_and(|(key, _)| !key.contains(' ')));
     match (classic, berry) {
-        (false, true) => true,
-        (true, false) => record().and_then(|r| json(&r)).is_some_and(|r| yarn_classic_installed(lock, &r)),
-        _ => false,
+        (false, true) => Some(false),
+        (true, false) => record().and_then(|r| json(&r)).is_some_and(|r| yarn_classic_installed(lock, &r)).then_some(true),
+        _ => None,
     }
 }
 
