@@ -1390,31 +1390,6 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     assert!(!w_anc_pw.is_empty() && !u_run.exists(), "ancestor package.workspace must fail closed: {w_anc_pw:?}");
     let _ = fs::remove_dir_all(sw_ws.join("anc-caller"));
     let _ = fs::remove_dir_all(sw.0.join("ext-anc"));
-    // Literal repeated self-links to an unseen external target (both direct and seeded) must still
-    // inspect the target and fail closed (never cut before an equivalent shorter path is seen).
-    std::os::unix::fs::symlink(".", sw_ws.join("self-link")).unwrap();
-    std::os::unix::fs::symlink(sw.0.join("ext-sibling-ws"), sw_ws.join("bridge-ext")).unwrap();
-    fs::create_dir_all(sw_ws.join("lit-rep-tools/src")).unwrap();
-    fs::write(
-        sw_ws.join("lit-rep-tools/Cargo.toml"),
-        "[package]\nname = \"lit-rep-tools\"\nversion = \"0.1.0\"\n[dependencies]\nver-pkg = { path = \"../self-link/self-link/self-link/bridge-ext/app\" }\n",
-    ).unwrap();
-    fs::create_dir_all(&u_run).unwrap();
-    fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
-    let w_lit_rep_direct = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
-    assert!(!w_lit_rep_direct.is_empty() && !u_run.exists(), "direct literal repeated self-link to unseen package must fail closed: {w_lit_rep_direct:?}");
-    let _ = fs::remove_dir_all(sw_ws.join("lit-rep-tools"));
-    fs::write(
-        sw_ws.join("Cargo.toml"),
-        "[workspace]\nmembers = [\"demo\"]\n[workspace.dependencies]\nver-pkg = { path = \"self-link/self-link/bridge-ext/app\" }\n",
-    ).unwrap();
-    fs::create_dir_all(&u_run).unwrap();
-    fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
-    let w_lit_rep_seed = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
-    assert!(!w_lit_rep_seed.is_empty() && !u_run.exists(), "seeded literal repeated self-link to unseen package must fail closed: {w_lit_rep_seed:?}");
-    let _ = fs::remove_file(sw_ws.join("bridge-ext"));
-    let _ = fs::remove_file(sw_ws.join("self-link"));
-    fs::write(sw_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\"]\n").unwrap();
     // External workspace with `self -> .` and `../self/helper` stays warm (seeded & non-seeded).
     let ext_self = sw.0.join("ext-self-ws");
     fs::create_dir_all(ext_self.join("foo/src")).unwrap();
@@ -1515,4 +1490,151 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
     let w_fifo = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
     assert!(!w_fifo.is_empty() && !u_run.exists(), "FIFO Cargo.toml must fail closed without stalling: {w_fifo:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn cargo_watch_cycle_and_cascade_soundness() {
+    use crate::adapters::cargo::CargoAdapter;
+    use crate::adapters::{CacheAdapter, RelocateContext};
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("layr-{tag}-{}", rand::random::<u64>()));
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+    let mk_fixture = || -> (TempDir, PathBuf, PathBuf, RelocateContext) {
+        let tmp = TempDir::new("cargo_cycle_cascade");
+        let ws = tmp.0.join("ws");
+        let cache = ws.join("build");
+        fs::create_dir_all(ws.join("demo/src")).unwrap();
+        fs::create_dir_all(ws.join("shared")).unwrap();
+        fs::write(ws.join("shared/v1"), "OLD").unwrap();
+        std::os::unix::fs::symlink("v1", ws.join("shared/link")).unwrap();
+        fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\"]\n").unwrap();
+        fs::write(ws.join("demo/Cargo.toml"), "[package]\nname = \"ver-pkg\"\nversion = \"1.0.0\"\n").unwrap();
+        fs::write(ws.join("demo/src/lib.rs"), "").unwrap();
+        let u_run = cache.join("debug/.fingerprint/ver-pkg-bbbbbbbbbbbbbbbb");
+        fs::create_dir_all(&u_run).unwrap();
+        fs::create_dir_all(cache.join("debug/deps")).unwrap();
+        fs::write(
+            cache.join("debug/libver_pkg.d"),
+            format!("lib: {}/demo/src/lib.rs\n", ws.display()),
+        ).unwrap();
+        fs::write(cache.join("debug/deps/libver_pkg-bbbbbbbbbbbbbbbb.d"), "lib: demo/src/lib.rs\n").unwrap();
+        fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+        let ctx = RelocateContext {
+            old_root: None, new_root: ws.clone(), cache_dir: cache,
+            cache_rel_path: "build".into(), baseline_mtime: 100, origin: None,
+        };
+        (tmp, ws, u_run, ctx)
+    };
+
+    // 1. Isolated literal repeated self-links (direct & seeded) with zero leftover ambient `max_up`:
+    // target is ONLY reachable via `self/self/...` (not via any top-level external dir symlink).
+    for seeded in [false, true] {
+        let (tmp, ws, u_run, ctx) = mk_fixture();
+        let ext = tmp.0.join("ext-lit");
+        fs::create_dir_all(ext.join("app/src")).unwrap();
+        fs::write(ext.join("app/Cargo.toml"), "[package]\nname = \"ver-pkg\"\nversion = \"2.0.0\"\n").unwrap();
+        std::os::unix::fs::symlink(".", ext.join("self")).unwrap();
+        if seeded {
+            fs::write(
+                ws.join("Cargo.toml"),
+                "[workspace]\nmembers = [\"demo\"]\n[workspace.dependencies]\nver-pkg = { path = \"../ext-lit/self/self/app\" }\n",
+            ).unwrap();
+        } else {
+            fs::create_dir_all(ws.join("tools/src")).unwrap();
+            fs::write(
+                ws.join("tools/Cargo.toml"),
+                "[package]\nname = \"tools\"\nversion = \"0.1.0\"\n[dependencies]\nver-pkg = { path = \"../../ext-lit/self/self/self/app\" }\n",
+            ).unwrap();
+        }
+        let w = CargoAdapter.verify_unbumpable(&ctx, &["shared/link".into()], &[]).unwrap();
+        assert!(!w.is_empty() && !u_run.exists(), "isolated literal repeated self-link (seeded={seeded}) must fail closed: {w:?}");
+    }
+
+    // 2. Multi-hop transitive `..` cascade (2-hop scan & seed, plus 5-trailing-component deep cascade
+    // where a cut happens before any symlink is popped, then a later hop pops the symlink).
+    for mode in ["scan", "seed", "deep"] {
+        let (tmp, ws, u_run, ctx) = mk_fixture();
+        let ext = tmp.0.join("ext-casc");
+        std::os::unix::fs::symlink(".", { fs::create_dir_all(&ext).unwrap(); ext.join("self") }).unwrap();
+        fs::create_dir_all(ext.join("sibling/src")).unwrap();
+        fs::write(ext.join("sibling/Cargo.toml"), "[package]\nname = \"ver-pkg\"\nversion = \"2.0.0\"\n").unwrap();
+        if mode == "deep" {
+            fs::create_dir_all(ext.join("i/j/k/foo/src")).unwrap();
+            fs::create_dir_all(ext.join("i/j/mid/src")).unwrap();
+            fs::create_dir_all(ext.join("i/leaf/src")).unwrap();
+            fs::create_dir_all(ext.join("top/src")).unwrap();
+            fs::write(ext.join("i/j/k/foo/Cargo.toml"), "[package]\nname = \"foo\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../../mid\" }\n").unwrap();
+            fs::write(ext.join("i/j/mid/Cargo.toml"), "[package]\nname = \"mid\"\nversion = \"0.1.0\"\n[dependencies]\nleaf = { path = \"../../leaf\" }\n").unwrap();
+            fs::write(ext.join("i/leaf/Cargo.toml"), "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\n[dependencies]\ntop = { path = \"../../top\" }\n").unwrap();
+            fs::write(ext.join("top/Cargo.toml"), "[package]\nname = \"top\"\nversion = \"0.1.0\"\n[dependencies]\nver-pkg = { path = \"../sibling\" }\n").unwrap();
+            fs::write(
+                ws.join("Cargo.toml"),
+                "[workspace]\nmembers = [\"demo\"]\n[workspace.dependencies]\na = { package = \"foo\", path = \"../ext-casc/self/i/j/k/foo\" }\nb = { package = \"foo\", path = \"../ext-casc/self/self/i/j/k/foo\" }\n",
+            ).unwrap();
+        } else {
+            fs::create_dir_all(ext.join("foo/src")).unwrap();
+            fs::create_dir_all(ext.join("helper/src")).unwrap();
+            fs::create_dir_all(ext.join("leaf/src")).unwrap();
+            fs::write(ext.join("foo/Cargo.toml"), "[package]\nname = \"foo\"\nversion = \"0.1.0\"\n[dependencies]\nhelper = { path = \"../../helper\" }\n").unwrap();
+            fs::write(ext.join("helper/Cargo.toml"), "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n[dependencies]\nleaf = { path = \"../../leaf\" }\n").unwrap();
+            fs::write(ext.join("leaf/Cargo.toml"), "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\n[dependencies]\nver-pkg = { path = \"../sibling\" }\n").unwrap();
+            if mode == "seed" {
+                fs::write(
+                    ws.join("Cargo.toml"),
+                    "[workspace]\nmembers = [\"demo\"]\n[workspace.dependencies]\na = { package = \"foo\", path = \"../ext-casc/self/foo\" }\nb = { package = \"foo\", path = \"../ext-casc/self/self/foo\" }\n",
+                ).unwrap();
+            } else {
+                fs::create_dir_all(ws.join("a-short/src")).unwrap();
+                fs::create_dir_all(ws.join("b-long/src")).unwrap();
+                fs::write(ws.join("a-short/Cargo.toml"), "[package]\nname = \"a-short\"\nversion = \"0.1.0\"\n[dependencies]\nfoo = { path = \"../../ext-casc/self/foo\" }\n").unwrap();
+                fs::write(ws.join("b-long/Cargo.toml"), "[package]\nname = \"b-long\"\nversion = \"0.1.0\"\n[dependencies]\nfoo = { path = \"../../ext-casc/self/self/foo\" }\n").unwrap();
+            }
+        }
+        let w = CargoAdapter.verify_unbumpable(&ctx, &["shared/link".into()], &[]).unwrap();
+        assert!(!w.is_empty() && !u_run.exists(), "multi-hop cascade ({mode}) must fail closed: {w:?}");
+    }
+
+    // 3. `find_workspace_owner` symlink-crossing jump (`max_up == 1`).
+    {
+        let (tmp, ws, u_run, ctx) = mk_fixture();
+        let sub = tmp.0.join("ext-wsjump/sub");
+        fs::create_dir_all(sub.join("d1/foo/src")).unwrap();
+        fs::create_dir_all(sub.join("a/src")).unwrap();
+        std::os::unix::fs::symlink("..", sub.join("d1/back")).unwrap();
+        fs::write(sub.join("Cargo.toml"), "[package]\nname = \"ext-sub\"\nversion = \"0.1.0\"\n[dependencies]\nver-pkg = { path = \"../foo\" }\n").unwrap();
+        fs::write(sub.join("d1/Cargo.toml"), "[workspace]\nmembers = [\"back/a\"]\n[workspace.dependencies]\next-sub = { path = \"..\" }\n").unwrap();
+        fs::write(sub.join("d1/foo/Cargo.toml"), "[package]\nname = \"ver-pkg\"\nversion = \"2.0.0\"\n").unwrap();
+        fs::write(sub.join("a/Cargo.toml"), "[package]\nname = \"ext-a\"\nversion = \"0.1.0\"\n[dependencies]\next-sub.workspace = true\n").unwrap();
+        fs::create_dir_all(ws.join("a-short/src")).unwrap();
+        fs::create_dir_all(ws.join("b-long/src")).unwrap();
+        fs::write(ws.join("a-short/Cargo.toml"), "[package]\nname = \"a-short\"\nversion = \"0.1.0\"\n[dependencies]\next-a = { path = \"../../ext-wsjump/sub/d1/back/a\" }\n").unwrap();
+        fs::write(ws.join("b-long/Cargo.toml"), "[package]\nname = \"b-long\"\nversion = \"0.1.0\"\n[dependencies]\next-a = { path = \"../../ext-wsjump/sub/d1/back/d1/back/a\" }\n").unwrap();
+        let w = CargoAdapter.verify_unbumpable(&ctx, &["shared/link".into()], &[]).unwrap();
+        assert!(!w.is_empty() && !u_run.exists(), "find_workspace_owner symlink-crossing jump must fail closed: {w:?}");
+    }
+
+    // 4. Multiple distinct self-links (`self0..self3 -> .`) in one workspace stay warm and bounded.
+    {
+        let (_tmp, ws, u_run, ctx) = mk_fixture();
+        let mut deps = String::new();
+        for i in 0..4 {
+            std::os::unix::fs::symlink(".", ws.join(format!("self{i}"))).unwrap();
+            fs::create_dir_all(ws.join(format!("h{i}/src"))).unwrap();
+            fs::write(ws.join(format!("h{i}/Cargo.toml")), format!("[package]\nname = \"h{i}\"\nversion = \"0.1.0\"\n")).unwrap();
+            deps.push_str(&format!("h{i} = {{ path = \"../self{i}/h{i}\" }}\n"));
+        }
+        fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\", \"h0\", \"h1\", \"h2\", \"h3\"]\n").unwrap();
+        fs::write(ws.join("demo/Cargo.toml"), format!("[package]\nname = \"ver-pkg\"\nversion = \"1.0.0\"\n[dependencies]\n{deps}")).unwrap();
+        let w = CargoAdapter.verify_unbumpable(&ctx, &["shared/link".into()], &[]).unwrap();
+        assert!(w.is_empty() && u_run.exists(), "multiple distinct self-links (self0..self3) must stay warm: {w:?}");
+    }
 }
