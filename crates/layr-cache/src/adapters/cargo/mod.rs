@@ -6,7 +6,7 @@ mod cargo_tests;
 mod watch;
 
 use bin_dep::{cargo_binary_dep_hits, relocate_cargo_binary_dep};
-use watch::{collect_cargo_pkg_roots, fingerprint_json_hits, WatchCtx};
+use watch::{collect_cargo_pkg_roots, fingerprint_json_hits, PkgScope, WatchCtx};
 
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
@@ -246,14 +246,15 @@ impl CacheAdapter for CargoAdapter {
             ws_rel: ws_rel.as_deref(),
             unbumpable: &all_links,
         };
-        let pkg_roots = collect_cargo_pkg_roots(&wctx, &ctx.cache_dir, &work);
+        let (pkg_roots, ws_complete) = collect_cargo_pkg_roots(&wctx, &ctx.cache_dir, &work);
+        let incomplete_empty = PkgScope::default();
         let mut dir_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
         let mut checked_deps = 0usize;
         let mut hits: Vec<(Vec<PathBuf>, String, String, bool)> = Vec::new();
         for (path, kind) in &work {
             let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             let unit_pkg = unit_pkg_and_hash_from_fingerprint(path).map(|(p, _)| p);
-            let scope = unit_pkg.as_deref().and_then(|p| pkg_roots.get(p));
+            let scope = unit_pkg.as_deref().and_then(|p| pkg_roots.get(p)).or_else(|| (!ws_complete).then_some(&incomplete_empty));
             match kind {
                 CargoFileKind::DepInfo => {
                     checked_deps += 1;

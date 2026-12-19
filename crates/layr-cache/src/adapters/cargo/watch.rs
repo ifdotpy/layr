@@ -57,6 +57,10 @@ fn lex_join(base: &Path, rel: &str) -> PathBuf {
     out
 }
 
+fn toml_pkg_name(val: &toml::Value) -> Option<&str> {
+    val.get("package").or_else(|| val.get("project"))?.get("name")?.as_str()
+}
+
 fn resolve_dir_pkg(
     dir: &Path, canon_root: &Path, canon_cache: Option<&Path>,
     cache: &mut HashMap<PathBuf, Option<(String, PkgRoot)>>,
@@ -70,7 +74,7 @@ fn resolve_dir_pkg(
         if d.join("Cargo.toml").is_file() {
             result = fs::read_to_string(d.join("Cargo.toml")).ok()
                 .and_then(|s| toml::from_str::<toml::Value>(&s).ok())
-                .and_then(|v| v.get("package")?.get("name")?.as_str().map(str::to_owned))
+                .and_then(|v| toml_pkg_name(&v).map(str::to_owned))
                 .and_then(|name| {
                     let canon_d = fs::canonicalize(d).ok()?;
                     if canon_cache.is_some_and(|c| canon_d.starts_with(c)) { return None; }
@@ -88,17 +92,15 @@ fn resolve_dir_pkg(
     result
 }
 
-fn glob_match_seg(pat: &str, name: &str) -> bool {
-    let (p, s) = (pat.as_bytes(), name.as_bytes());
-    let (mut pi, mut si, mut star, mut match_i) = (0usize, 0usize, None, 0usize);
-    while si < s.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si]) { pi += 1; si += 1; }
-        else if pi < p.len() && p[pi] == b'*' { star = Some(pi); match_i = si; pi += 1; }
-        else if let Some(st) = star { pi = st + 1; match_i += 1; si = match_i; }
-        else { return false; }
-    }
-    while pi < p.len() && p[pi] == b'*' { pi += 1; }
-    pi == p.len()
+fn star_match(pat: &str, name: &str) -> bool {
+    let mut parts = pat.split('*');
+    let Some(first) = parts.next() else { return true };
+    let Some(mut rest) = name.strip_prefix(first) else { return false };
+    let Some(last) = parts.next_back() else { return rest.is_empty() };
+    let Some(mid) = rest.strip_suffix(last) else { return false };
+    rest = mid;
+    for p in parts { let Some(i) = rest.find(p) else { return false }; rest = &rest[i + p.len()..]; }
+    true
 }
 
 fn collect_toml_path_deps(val: &toml::Value, base: &Path, out: &mut Vec<PathBuf>) {
@@ -112,14 +114,18 @@ fn seed_workspace_pkg_roots(ws_base: &Path, canon_root: &Path, wctx: &WatchCtx<'
     while let Some(dir) = queue.pop() {
         if seen.len() >= 512 { complete = false; break; }
         let manifest = dir.join("Cargo.toml");
-        if !manifest.is_file() { continue; }
+        match fs::metadata(&manifest) {
+            Ok(m) if m.is_file() => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => continue,
+            _ => { complete = false; continue; }
+        }
         let Ok(canon_d) = fs::canonicalize(&dir) else { complete = false; continue; };
         if !seen.insert(canon_d.clone()) || wctx.is_managed_cache(&canon_d) || wctx.canon_cache.is_some_and(|c| canon_d.starts_with(c)) {
             continue;
         }
         let Ok(raw) = fs::read_to_string(canon_d.join("Cargo.toml")) else { complete = false; continue; };
         let Ok(val) = toml::from_str::<toml::Value>(&raw) else { complete = false; continue; };
-        if let Some(name) = val.get("package").and_then(|p| p.get("name")).and_then(toml::Value::as_str) {
+        if let Some(name) = toml_pkg_name(&val) {
             let root = match canon_d.strip_prefix(canon_root) {
                 Ok(rel) => PkgRoot::Workspace(rel.to_string_lossy().replace('\\', "/")),
                 Err(_) => PkgRoot::External(canon_d.clone()),
@@ -129,16 +135,24 @@ fn seed_workspace_pkg_roots(ws_base: &Path, canon_root: &Path, wctx: &WatchCtx<'
         }
         if let Some(members) = val.get("workspace").and_then(|w| w.get("members")).and_then(toml::Value::as_array) {
             for pat in members.iter().filter_map(toml::Value::as_str) {
-                if pat.contains('[') || pat.contains(']') || pat.contains("**") { complete = false; continue; }
+                if is_abs_dep_path(pat) || pat.contains(['?', '[', ']', '\\']) || pat.contains("**") {
+                    complete = false;
+                    continue;
+                }
                 let mut frontier = vec![canon_d.clone()];
                 for seg in pat.split('/').filter(|s| !s.is_empty() && *s != ".") {
                     let mut next = Vec::new();
                     for d in frontier {
-                        if !seg.contains(['*', '?']) { next.push(d.join(seg)); }
+                        if !seg.contains('*') { next.push(d.join(seg)); }
                         else if let Ok(rd) = fs::read_dir(&d) {
-                            for e in rd.flatten() {
-                                if e.path().is_dir() && glob_match_seg(seg, &e.file_name().to_string_lossy()) {
-                                    next.push(e.path());
+                            for entry in rd {
+                                let Ok(e) = entry else { complete = false; continue; };
+                                let p = e.path();
+                                match fs::metadata(&p) {
+                                    Ok(m) if m.is_dir() && star_match(seg, &e.file_name().to_string_lossy()) => next.push(p),
+                                    Ok(_) => {}
+                                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                                    Err(_) => complete = false,
                                 }
                             }
                         } else { complete = false; }
@@ -151,17 +165,45 @@ fn seed_workspace_pkg_roots(ws_base: &Path, canon_root: &Path, wctx: &WatchCtx<'
         }
         collect_toml_path_deps(&val, &canon_d, &mut queue);
     }
+    // Check `Cargo.lock` directly: any package name with >= 2 versions where at least one is a
+    // local/path package (no `source` field) is marked incomplete so multi-version local collisions
+    // always fail closed regardless of workspace manifest layout.
+    let lock_path = ws_base.join("Cargo.lock");
+    match fs::metadata(&lock_path) {
+        Ok(m) if m.is_file() => match fs::read_to_string(&lock_path).ok().and_then(|s| toml::from_str::<toml::Value>(&s).ok()) {
+            Some(v) => {
+                let mut counts: HashMap<String, (usize, bool)> = HashMap::new();
+                for pkg in v.get("package").and_then(toml::Value::as_array).into_iter().flatten() {
+                    if let Some(name) = pkg.get("name").and_then(toml::Value::as_str) {
+                        let e = counts.entry(name.to_owned()).or_insert((0, false));
+                        e.0 += 1;
+                        if pkg.get("source").is_none() { e.1 = true; }
+                    }
+                }
+                for (name, (n, has_local)) in counts {
+                    if n >= 2 && has_local { map.entry(name).or_default().complete = false; }
+                }
+            }
+            None => complete = false,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => complete = false,
+    }
     complete
 }
 
-pub(super) fn collect_cargo_pkg_roots(wctx: &WatchCtx<'_>, cache_dir: &Path, work: &[(PathBuf, CargoFileKind)]) -> BTreeMap<String, PkgScope> {
-    let Some(canon_root) = wctx.canon_root else { return BTreeMap::new() };
+pub(super) fn collect_cargo_pkg_roots(wctx: &WatchCtx<'_>, cache_dir: &Path, work: &[(PathBuf, CargoFileKind)]) -> (BTreeMap<String, PkgScope>, bool) {
+    let Some(canon_root) = wctx.canon_root else { return (BTreeMap::new(), false) };
     let ws_base = wctx.ws_rel.map_or_else(|| wctx.root.to_path_buf(), |w| wctx.root.join(w));
-    // Map unit hashes to exact Cargo package names (both classic `.fingerprint/<pkg>-<hash>` and 1.100 `build/<pkg>/<hash>/fingerprint`).
+    // Map unit hashes to exact Cargo package names and record exact build-script unit hashes from fingerprint JSONs.
     let mut hash_to_pkg: HashMap<String, Option<String>> = HashMap::new();
+    let mut build_script_hashes: HashSet<String> = HashSet::new();
     for (path, kind) in work {
         if !matches!(kind, CargoFileKind::FingerprintJson | CargoFileKind::Timestamp) { continue; }
         if let Some((pkg, hash)) = unit_pkg_and_hash_from_fingerprint(path) {
+            if *kind == CargoFileKind::FingerprintJson && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("build-script-")) {
+                build_script_hashes.insert(hash.clone());
+            }
             hash_to_pkg.entry(hash)
                 .and_modify(|cur| { if cur.as_deref() != Some(pkg.as_str()) { *cur = None; } })
                 .or_insert(Some(pkg));
@@ -171,13 +213,17 @@ pub(super) fn collect_cargo_pkg_roots(wctx: &WatchCtx<'_>, cache_dir: &Path, wor
     let ws_complete = seed_workspace_pkg_roots(&ws_base, canon_root, wctx, &mut map);
     for (path, kind) in work {
         if *kind != CargoFileKind::DepInfo { continue; }
-        let pkg = unit_pkg_and_hash_from_fingerprint(path).map(|(p, _)| p).or_else(|| {
-            let (_, hash) = split_cargo_unit_hash(path.file_stem()?.to_str()?)?;
-            hash_to_pkg.get(hash).and_then(Clone::clone)
-        });
+        let unit_info = unit_pkg_and_hash_from_fingerprint(path);
+        let (pkg, dep_hash) = match unit_info {
+            Some((p, h)) => (Some(p), Some(h)),
+            None => match path.file_stem().and_then(|s| s.to_str()).and_then(split_cargo_unit_hash) {
+                Some((_, h)) => (hash_to_pkg.get(h).and_then(Clone::clone), Some(h.to_owned())),
+                None => (None, None),
+            },
+        };
         let (Some(pkg), Ok(text)) = (pkg, fs::read_to_string(path)) else { continue };
-        let is_build_script_dep = path.file_name().and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("build-script-") || n.starts_with("build_script_"));
+        let in_build_dir = path.parent().and_then(Path::parent).and_then(Path::file_name).is_some_and(|n| n == "build");
+        let is_build_script_dep = in_build_dir || dep_hash.as_deref().is_some_and(|h| build_script_hashes.contains(h));
         let mut found_for_dep = false;
         for_each_makefile_prereq(&text, |tok| {
             let b = tok.as_bytes();
@@ -206,7 +252,7 @@ pub(super) fn collect_cargo_pkg_roots(wctx: &WatchCtx<'_>, cache_dir: &Path, wor
     if !ws_complete {
         for scope in map.values_mut() { scope.complete = false; }
     }
-    map
+    (map, ws_complete)
 }
 
 fn push_path_components(p: &Path, base: &mut PathBuf, queue: &mut VecDeque<String>) {

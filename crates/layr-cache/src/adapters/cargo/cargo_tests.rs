@@ -630,10 +630,17 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
         old_root: None, new_root: mv_ws.clone(), cache_dir: mv_cache.clone(),
         cache_rel_path: "target".into(), baseline_mtime: 100, origin: None,
     };
+    let abs_v2 = format!("[\"{}\"]", mv_ws.join("v2").display());
+    fs::create_dir_all(mv_ws.join("vé")).unwrap();
+    fs::write(mv_ws.join("vé/Cargo.toml"), "[project]\nname = \"ver-pkg\"\nversion = \"2.0.0\"\n[dependencies]\nold = { package = \"ver-pkg\", path = \"../v1\" }\n").unwrap();
+    std::os::unix::fs::symlink("../shared/link", mv_ws.join("vé/link")).unwrap();
     for (members, src_dir, tag) in [
         ("[\"v2\"]", "sources", "external-sources"),
         ("[\"v2\"]", "v1/src", "same-name-dep-sources"),
         ("[\"v[2]\"]", "v1/src", "bracket-glob-same-name"),
+        ("[\"v?\"]", "v1/src", "utf8-qmark-glob-same-name"),
+        (abs_v2.as_str(), "v1/src", "abs-member-same-name"),
+        ("[\"vé\"]", "v1/src", "legacy-project-table-same-name"),
     ] {
         fs::write(mv_ws.join("Cargo.toml"), format!("[workspace]\nmembers = {members}\nexclude = [\"v1\"]\n")).unwrap();
         let _ = fs::remove_dir_all(&mv_cache);
@@ -652,15 +659,16 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
 
     // 13. Shared library source outside package dir + named relative watch (`rerun-if-changed=alias`
     // with different basename from `shared/link`): uncertain ownership must retain seeded candidate
-    // and invalidate conservatively rather than dropping the candidate root.
-    fs::write(mv_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"v2\"]\nexclude = [\"v1\"]\n").unwrap();
+    // and invalidate conservatively (including when package is named `build-script-demo` under an
+    // incomplete workspace glob `members = ["v[2]"]`).
+    fs::write(mv_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"v[2]\"]\nexclude = [\"v1\"]\n").unwrap();
     std::os::unix::fs::symlink("../shared/link", mv_ws.join("v2/alias")).unwrap();
     let _ = fs::remove_dir_all(&mv_cache);
-    let u_rel = mv_cache.join("debug/.fingerprint/ver-pkg-cccccccccccccccc");
+    let u_rel = mv_cache.join("debug/.fingerprint/build-script-demo-cccccccccccccccc");
     fs::create_dir_all(&u_rel).unwrap();
     fs::create_dir_all(mv_cache.join("debug/deps")).unwrap();
-    fs::write(mv_cache.join("debug/deps/libver_pkg-cccccccccccccccc.d"), format!("lib: {}/sources/lib.rs\n", mv_ws.display())).unwrap();
+    fs::write(mv_cache.join("debug/deps/build_script_demo-cccccccccccccccc.d"), format!("lib: {}/sources/lib.rs\n", mv_ws.display())).unwrap();
     fs::write(u_rel.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["alias"]}}]}"#).unwrap();
     let w_rel = CargoAdapter.verify_unbumpable(&mv_ctx, &["shared/link".into()], &[]).unwrap();
-    assert!(!w_rel.is_empty() && !u_rel.exists(), "uncertain package with relative watch must invalidate: {w_rel:?}");
+    assert!(!w_rel.is_empty() && !u_rel.exists(), "uncertain build-script-demo with relative watch must invalidate: {w_rel:?}");
 }
