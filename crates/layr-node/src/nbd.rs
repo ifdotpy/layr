@@ -229,7 +229,7 @@ mod linux_nbd {
                     NBD_FLAG_SEND_FLUSH
                 };
             let _ = libc::ioctl(raw_nbd, NBD_SET_FLAGS as _, flags as libc::c_ulong);
-            let _ = libc::ioctl(raw_nbd, NBD_SET_TIMEOUT as _, 30 as libc::c_ulong);
+            let _ = libc::ioctl(raw_nbd, NBD_SET_TIMEOUT as _, 120 as libc::c_ulong);
             if libc::ioctl(raw_nbd, NBD_SET_SOCK as _, raw_sock as libc::c_ulong) < 0 {
                 bail!("NBD_SET_SOCK failed: {}", std::io::Error::last_os_error());
             }
