@@ -748,7 +748,7 @@ pub fn git_fetch_public(
 }
 
 /// Import reachable canonical Git objects starting at `tip` from any existing `.git` directory
-/// into `pool`. Used both by `git_fetch_public` and `layr init --from-git` / `import-v1`.
+/// into `pool`. Used both by `git_fetch_public` and `layr init --from-git`.
 pub fn import_git_dir_objects(
     git_dir: &Path,
     pool: &ObjectPool,
@@ -944,84 +944,6 @@ pub fn import_git_objects_batch(
     }
 
     Ok(imported)
-}
-
-/// Collect the commit OID plus all tree and blob OIDs of a single commit snapshot
-/// (skipping `160000` `commit` submodule entries).
-pub fn collect_snapshot_objects(git_dir: &Path, commit_hex: &str) -> Result<Vec<GitOid>> {
-    let commit_oid = rev_parse_oid(git_dir, &format!("{commit_hex}^{{commit}}"), "commit")?;
-    let root_tree_oid = rev_parse_oid(git_dir, &format!("{commit_oid}^{{tree}}"), "tree")?;
-
-    let ls_tree = git_in(git_dir)
-        .args(["ls-tree", "-r", "-t", "-z", &root_tree_oid.to_hex()])
-        .output()
-        .context("git ls-tree -r -t -z")?;
-    if !ls_tree.status.success() {
-        bail!("git ls-tree failed: {}", String::from_utf8_lossy(&ls_tree.stderr).trim());
-    }
-
-    let mut seen = HashSet::from([commit_oid, root_tree_oid]);
-    let mut oids = vec![commit_oid, root_tree_oid];
-
-    for entry in ls_tree.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
-        let meta = entry.iter().position(|&b| b == b'\t').map_or(entry, |pos| &entry[..pos]);
-        let meta_str = std::str::from_utf8(meta).context("utf8 in git ls-tree metadata")?;
-        let mut parts = meta_str.split_whitespace();
-        let (Some(mode), Some(obj_type), Some(oid_hex)) = (parts.next(), parts.next(), parts.next()) else {
-            continue;
-        };
-        if mode == "160000" || obj_type == "commit" {
-            continue;
-        }
-        let oid = GitOid::from_hex(oid_hex)?;
-        if seen.insert(oid) {
-            oids.push(oid);
-        }
-    }
-
-    Ok(oids)
-}
-
-/// Collect up to `max_commits` commit OIDs reachable from `tips` (commits only).
-pub fn collect_commit_history(
-    git_dir: &Path,
-    tips: &[String],
-    max_commits: usize,
-) -> Result<Vec<GitOid>> {
-    if tips.is_empty() || max_commits == 0 {
-        return Ok(Vec::new());
-    }
-    let mut cmd = clean_git_cmd();
-    cmd.arg("--git-dir")
-        .arg(git_dir)
-        .arg("rev-list")
-        .arg(format!("--max-count={max_commits}"));
-    for tip in tips {
-        cmd.arg(tip);
-    }
-    cmd.arg("--");
-
-    let out = cmd.output().context("git rev-list --max-count")?;
-    if !out.status.success() {
-        bail!(
-            "git rev-list failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-
-    let mut seen = HashSet::new();
-    let mut oids = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let hex = line.trim();
-        if hex.is_empty() {
-            continue;
-        }
-        let oid = GitOid::from_hex(hex)?;
-        if seen.insert(oid) {
-            oids.push(oid);
-        }
-    }
-    Ok(oids)
 }
 
 fn make_temp_git_bridge(pool: &ObjectPool) -> Result<PathBuf> {

@@ -403,7 +403,7 @@ Scrape ready-to-use Prometheus metrics from `PeerServer` (`:7420/metrics`) and `
 | **Trust & Operations** | `layr trust` | Peer identity & mesh (`id`, `invite`, `pair`, `join`, `peers`, `grant`, `revoke`, `gate`, `remote`) |
 | | `layr daemon` | Unified background daemon (`start --role local\|peer\|node`, `stop`, `status`) |
 | | `layr sys` | Maintenance & diagnostics (`gc`, `sweep`, `stats`, `doctor`, `config`, `update`, `version`, `watch`) |
-| | `layr git` | Git compatibility bridge & plumbing (`fsmonitor`, `rev-parse`, `import-v1`, `show`, `blame`, `ref`, `tag`, `stash`, `rebase`, `cherry-pick`, `revert`) |
+| | `layr git` | Git compatibility bridge & plumbing (`fsmonitor`, `rev-parse`, `show`, `blame`, `ref`, `tag`, `stash`, `rebase`, `cherry-pick`, `revert`) |
 | | `layr mcp` | Native Model Context Protocol stdio JSON-RPC 2.0 server (`layr mcp serve`) |
 
 > **100% backwards-compatible aliases:** All legacy v2 commands (`commit`, `line`, `merge`, `cache`, `peer`, `host`, `node`, `debug`, `init`, `clone`, `fetch`, `remote`, `change`, `queue`, `protect`, `bisect`, `doctor`, `gc`, `update`, `watch`, `show`, `blame`, `ref`, `tag`, `stash`, `rebase`, `cherry-pick`, `revert`, `op`, `checkpoint`) remain supported as hidden CLI aliases so existing scripts and CI pipelines continue to work unchanged.

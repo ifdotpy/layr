@@ -20,8 +20,8 @@
 
 mod clang;
 use crate::cache_common::{
-    find_makefile_rule_colon, is_native_executable_binary, lookup_action_oid, read_json_file,
-    resolve_under, run_passthrough, tokenize_makefile_prereqs, touch_action_keys,
+    for_each_makefile_prereq, is_native_executable_binary, lookup_action_oid, read_json_file,
+    resolve_under, run_passthrough, touch_action_keys,
     upsert_action_row, write_json_file, write_output_file_atomic, ResponseFiles,
 };
 use crate::digest_cache::{hash_file_blake3, hash_file_blake3_cached};
@@ -1196,16 +1196,8 @@ fn extract_include_search_dirs(input_file: &Path, canonical_args: &[String], cwd
 
 /// Parse a Makefile `.d` depfile into the ordered list of dependency paths (skipping the target).
 fn parse_makefile_deps(text: &str) -> Vec<String> {
-    // Join Makefile line continuations (`\` + optional CR + LF).
-    let joined = text.replace("\\\r\n", " ").replace("\\\n", " ");
-    let Some(first_rule) = joined.lines().find(|l| l.contains(':')) else {
-        return Vec::new();
-    };
-    let Some(ci) = find_makefile_rule_colon(first_rule) else {
-        return Vec::new();
-    };
     let mut deps = Vec::new();
-    tokenize_makefile_prereqs(&first_rule[ci + 1..], true, |tok| deps.push(tok));
+    for_each_makefile_prereq(text, true, true, |tok| { deps.push(tok.to_owned()); false });
     deps
 }
 

@@ -58,20 +58,74 @@ pub enum RemoteChunkFetcher {
     },
 }
 
-pub(crate) fn peer_client_from_url(home: &Path, peer_url: &str) -> Result<Option<Arc<PeerClient>>> {
-    let cfg = GlobalConfig::load_or_init(home)?;
+pub(crate) fn peer_client_from_cfg(
+    cfg: &GlobalConfig, peer_url: &str, timeout: Option<std::time::Duration>,
+) -> Result<Option<Arc<PeerClient>>> {
     let (RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url }) =
         RemoteTransport::parse(peer_url)?
     else {
         return Ok(None);
     };
-    let tok = cfg
-        .remotes
-        .values()
-        .find(|r| r.url == peer_url)
-        .and_then(|r| r.auth_token.clone())
+    let tok = cfg.remotes.values().find(|r| r.url == peer_url).and_then(|r| r.auth_token.clone())
         .or_else(|| std::env::var("LAYR_AUTH_TOKEN").ok().filter(|s| !s.is_empty()));
-    Ok(Some(Arc::new(PeerClient::new(base_url, cfg.peer)?.with_bearer_token(tok))))
+    let c = match timeout {
+        Some(t) => PeerClient::new_with_timeout(base_url, cfg.peer.clone(), t)?,
+        None => PeerClient::new(base_url, cfg.peer.clone())?,
+    };
+    Ok(Some(Arc::new(c.with_bearer_token(tok))))
+}
+
+pub(crate) fn peer_client_from_url(home: &Path, peer_url: &str) -> Result<Option<Arc<PeerClient>>> {
+    peer_client_from_cfg(&GlobalConfig::load_or_init(home)?, peer_url, None)
+}
+
+pub(crate) fn push_tree_closure_to_peer(
+    pool: &ObjectPool,
+    client: Arc<PeerClient>,
+    tree_id: ObjectId,
+    rt_handle: Option<&tokio::runtime::Handle>,
+) -> Result<usize> {
+    let mut all_ids = std::collections::HashSet::from([tree_id]);
+    let tree = layr_objects::Tree::decode(&pool.get_blob(&tree_id)?)?;
+    for te in tree.entries.values() {
+        if let Some(oid) = te.object_id {
+            pool.collect_blob_closure(&oid, &mut all_ids)?;
+        }
+    }
+    let id_list: Vec<ObjectId> = all_ids.into_iter().collect();
+    let pool = pool.clone();
+    let fut = async move {
+        let mut missing = Vec::new();
+        for page in id_list.chunks(4096) {
+            match client.has_objects(page, &[]).await {
+                Ok(resp) => missing.extend(resp.missing_blobs.iter().filter_map(|h| ObjectId::from_hex(h).ok())),
+                Err(_) => missing.extend_from_slice(page),
+            }
+        }
+        if missing.is_empty() { return Ok::<usize, anyhow::Error>(0); }
+        let sem = Arc::new(tokio::sync::Semaphore::new(8));
+        let mut set = tokio::task::JoinSet::new();
+        for batch in missing.chunks(128).map(|c| c.to_vec()) {
+            let (permit, c, p) = (sem.clone().acquire_owned().await?, client.clone(), pool.clone());
+            set.spawn(async move {
+                let _permit = permit;
+                let items: Vec<_> = batch.iter()
+                    .filter_map(|oid| p.get_blob_raw_frame(oid).ok().map(|f| (layr_net::protocol::BATCH_KIND_BLOB, oid.to_hex(), f)))
+                    .collect();
+                if items.is_empty() { return Ok::<usize, anyhow::Error>(0); }
+                let n = items.len();
+                c.batch_put(&items).await?;
+                Ok(n)
+            });
+        }
+        let mut total = 0usize;
+        while let Some(res) = set.join_next().await { total += res??; }
+        Ok(total)
+    };
+    match rt_handle {
+        Some(h) => h.block_on(fut),
+        None => tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(fut),
+    }
 }
 
 impl RemoteChunkFetcher {

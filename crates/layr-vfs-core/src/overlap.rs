@@ -353,6 +353,39 @@ pub fn fsmonitor_position(token: &str) -> Option<(u64, u64)> {
     Some((number(generation)?, number(clock)?))
 }
 
+/// Compute `path -> sibling lines` overlaps for `cur` against `siblings` (`(line_name, LineVfs)`).
+pub fn collect_line_overlaps(
+    cur: Option<&crate::LineVfs>,
+    mut siblings: Vec<(String, Arc<crate::LineVfs>)>,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut overlaps = std::collections::BTreeMap::new();
+    let Some(dirty) = cur.and_then(|c| c.open_dirty_paths()) else { return overlaps; };
+    siblings.sort_by(|a, b| a.0.cmp(&b.0));
+    for p in dirty {
+        let sibs: Vec<String> = siblings.iter()
+            .filter_map(|(name, v)| v.who_else_snapshot(&p).is_some_and(|(_, d)| d).then(|| name.clone()))
+            .collect();
+        if !sibs.is_empty() { overlaps.insert(p, sibs); }
+    }
+    overlaps
+}
+
+/// Collect `(covered_lines, dirty_lines, lower_by_line)` for `rel_path` across mounted lines.
+pub fn collect_line_who_else<'a>(
+    lines: impl IntoIterator<Item = (String, Arc<crate::LineVfs>)>,
+    rel_path: &'a str,
+) -> (Vec<String>, Vec<String>, std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>) {
+    let (mut covered, mut dirty, mut lower_by_line) = (Vec::new(), Vec::new(), std::collections::BTreeMap::new());
+    for (name, vfs) in lines {
+        if let Some((lower, is_dirty)) = vfs.who_else_snapshot(rel_path) {
+            covered.push(name.clone());
+            if is_dirty { dirty.push(name.clone()); }
+            lower_by_line.insert(name, lower);
+        }
+    }
+    (covered, dirty, lower_by_line)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

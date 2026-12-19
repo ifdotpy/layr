@@ -2364,6 +2364,36 @@ impl LineVfs {
         Ok(())
     }
 
+    fn classify_dir_refresh(
+        &self, dir_ino: u64, dir_node: &Inode, dir_rel: &str, parent_opaque: bool,
+        old_root: &[LowerDirBinding], new_root: &[LowerDirBinding], is_anc: impl Fn(&str) -> bool,
+    ) -> VfsResult<(bool, Vec<LowerDirBinding>, HashSet<String>, Vec<(String, u64)>, Option<Vec<LowerDirBinding>>, Option<u32>, bool, bool, bool)> {
+        let (is_opaque, cur_bindings, whiteouts, child_pairs): (bool, Vec<LowerDirBinding>, HashSet<String>, Vec<(String, u64)>) = {
+            let st = dir_node.state.lock().unwrap();
+            let d = st.dir.as_ref().ok_or(VfsError::NotDir)?;
+            let b = match &st.lower_ref { Some(LowerRef::Dirs(v)) => v.clone(), _ => Vec::new() };
+            (d.opaque, b, d.whiteouts.clone(), d.children.iter().map(|(k, &v)| (k.clone(), v)).collect())
+        };
+        let (mut new_bindings, mut new_dir_mode, mut same_as_new, mut dir_was_detached, mut dir_stays_opaque) = (None, None, false, false, false);
+        if dir_ino != ROOT_INO {
+            if let Some(ResolvedLower::Dir { entry, sub_bindings, .. }) = self.resolve_lower_path(new_root, dir_rel)? {
+                new_dir_mode = Some(if entry.mode & 0o7777 != 0 { entry.mode & 0o7777 } else { 0o755 });
+                new_bindings = Some(sub_bindings);
+            }
+            same_as_new = !parent_opaque && !is_opaque && !cur_bindings.is_empty()
+                && new_bindings.as_deref().is_some_and(|nb| lower_dirs_same(&cur_bindings, nb));
+            if !same_as_new {
+                dir_was_detached = parent_opaque || is_opaque || (!cur_bindings.is_empty()
+                    && !matches!(self.resolve_lower_path(old_root, dir_rel)?,
+                        Some(ResolvedLower::Dir { sub_bindings, .. }) if lower_dirs_same(&cur_bindings, &sub_bindings)));
+                if dir_was_detached {
+                    dir_stays_opaque = parent_opaque || new_bindings.is_none() || !is_anc(dir_rel);
+                }
+            }
+        }
+        Ok((is_opaque, cur_bindings, whiteouts, child_pairs, new_bindings, new_dir_mode, same_as_new, dir_was_detached, dir_stays_opaque))
+    }
+
     fn preflight_detached_dirs(
         &self,
         dir_ino: u64,
@@ -2376,43 +2406,23 @@ impl LineVfs {
         let Some(dir_node) = self.slab.get(dir_ino) else { return Ok(()); };
         let is_anc = |rel: &str| clear_paths.iter().any(|c| c.len() > rel.len() && c.starts_with(rel) && c.as_bytes()[rel.len()] == b'/');
         let join = |p: &str, name: &str| if p.is_empty() { name.to_string() } else { format!("{p}/{name}") };
-        let (is_opaque, cur_bindings, whiteouts, child_pairs): (bool, Vec<LowerDirBinding>, HashSet<String>, Vec<(String, u64)>) = {
-            let st = dir_node.state.lock().unwrap();
-            let d = st.dir.as_ref().ok_or(VfsError::NotDir)?;
-            let b = match &st.lower_ref { Some(LowerRef::Dirs(v)) => v.clone(), _ => Vec::new() };
-            (d.opaque, b, d.whiteouts.clone(), d.children.iter().map(|(k, &v)| (k.clone(), v)).collect())
-        };
-        let (mut dir_stays_opaque, mut dir_was_detached) = (false, false);
-        if dir_ino != ROOT_INO {
-            let new_bindings = match self.resolve_lower_path(new_root, dir_rel)? {
-                Some(ResolvedLower::Dir { sub_bindings, .. }) => Some(sub_bindings),
-                _ => None,
-            };
-            let same_as_new = !parent_opaque && !is_opaque && !cur_bindings.is_empty()
-                && new_bindings.as_deref().is_some_and(|nb| lower_dirs_same(&cur_bindings, nb));
-            if !same_as_new {
-                dir_was_detached = parent_opaque || is_opaque || (!cur_bindings.is_empty()
-                    && !matches!(self.resolve_lower_path(old_root, dir_rel)?,
-                        Some(ResolvedLower::Dir { sub_bindings, .. }) if lower_dirs_same(&cur_bindings, &sub_bindings)));
-                if dir_was_detached {
-                    dir_stays_opaque = parent_opaque || new_bindings.is_none() || !is_anc(dir_rel);
-                    if !dir_stays_opaque && let Some(ref nb) = new_bindings {
-                        for b in nb { let _ = self.tree_cache.get_tree(&self.pool, &b.tree_ref)?; }
-                    }
-                    if !is_opaque && !cur_bindings.is_empty() {
-                        let child_names: HashSet<&str> = child_pairs.iter().map(|(k, _)| k.as_str()).collect();
-                        let mut names = std::collections::BTreeSet::new();
-                        for b in &cur_bindings { names.extend(self.tree_cache.get_tree(&self.pool, &b.tree_ref)?.entries.keys().cloned()); }
-                        for name in names {
-                            if !whiteouts.contains(&name) && !child_names.contains(name.as_str()) {
-                                self.preflight_lower_entry(&cur_bindings, &name)?;
-                            }
-                        }
+        let (is_opaque, cur_bindings, whiteouts, child_pairs, new_bindings, _, _, dir_was_detached, dir_stays_opaque) =
+            self.classify_dir_refresh(dir_ino, &dir_node, dir_rel, parent_opaque, old_root, new_root, is_anc)?;
+        if dir_was_detached {
+            if !dir_stays_opaque && let Some(ref nb) = new_bindings {
+                for b in nb { let _ = self.tree_cache.get_tree(&self.pool, &b.tree_ref)?; }
+            }
+            if !is_opaque && !cur_bindings.is_empty() {
+                let child_names: HashSet<&str> = child_pairs.iter().map(|(k, _)| k.as_str()).collect();
+                let mut names = std::collections::BTreeSet::new();
+                for b in &cur_bindings { names.extend(self.tree_cache.get_tree(&self.pool, &b.tree_ref)?.entries.keys().cloned()); }
+                for name in names {
+                    if !whiteouts.contains(&name) && !child_names.contains(name.as_str()) {
+                        self.preflight_lower_entry(&cur_bindings, &name)?;
                     }
                 }
             }
-        }
-        if !dir_was_detached {
+        } else {
             for w in &whiteouts {
                 let full = join(dir_rel, w);
                 if clear_paths.iter().any(|c| c == &full) || is_anc(&full) {
@@ -2449,82 +2459,49 @@ impl LineVfs {
         let Some(dir_node) = self.slab.get(dir_ino) else { return Ok(()); };
         let is_anc = |rel: &str| ctx.clear_paths.iter().any(|c| c.len() > rel.len() && c.starts_with(rel) && c.as_bytes()[rel.len()] == b'/');
         let join = |p: &str, name: &str| if p.is_empty() { name.to_string() } else { format!("{p}/{name}") };
+        let (is_opaque, cur_bindings, whiteouts, orig_children, new_bindings, new_dir_mode, same_as_new, dir_was_detached, dir_stays_opaque) =
+            self.classify_dir_refresh(dir_ino, &dir_node, dir_rel, parent_opaque, ctx.old_root, ctx.new_root, is_anc)?;
 
-        let (mut dir_stays_opaque, mut dir_was_detached) = (false, false);
-        let mut new_dir_mode: Option<u32> = None;
-
-        if dir_ino != ROOT_INO {
-            let (is_opaque, cur_bindings, whiteouts, child_names) = {
-                let st = dir_node.state.lock().unwrap();
-                let d = st.dir.as_ref().ok_or(VfsError::NotDir)?;
-                let b = match &st.lower_ref { Some(LowerRef::Dirs(v)) => v.clone(), _ => Vec::new() };
-                (d.opaque, b, d.whiteouts.clone(), d.children.keys().cloned().collect::<HashSet<_>>())
-            };
-            let new_bindings = match self.resolve_lower_path(ctx.new_root, dir_rel)? {
-                Some(ResolvedLower::Dir { entry, sub_bindings, .. }) => {
-                    new_dir_mode = Some(if entry.mode & 0o7777 != 0 { entry.mode & 0o7777 } else { 0o755 });
-                    Some(sub_bindings)
+        if dir_ino != ROOT_INO && !same_as_new {
+            dir_node.touch();
+            if !dir_was_detached {
+                if new_bindings.is_none() { dir_node.in_upper.store(true, Ordering::Release); }
+                dir_node.state.lock().unwrap().lower_ref = new_bindings.map(LowerRef::Dirs);
+            } else {
+                // Step A: complete `D.children` from `cur_bindings` unconditionally (never skipping clear_set).
+                if !is_opaque && !cur_bindings.is_empty() {
+                    let child_names: HashSet<&str> = orig_children.iter().map(|(k, _)| k.as_str()).collect();
+                    let mut missing = Vec::new();
+                    for b in &cur_bindings {
+                        for name in self.tree_cache.get_tree(&self.pool, &b.tree_ref)?.entries.keys() {
+                            if !whiteouts.contains(name) && !child_names.contains(name.as_str()) {
+                                missing.push(name.clone());
+                            }
+                        }
+                    }
+                    missing.sort();
+                    missing.dedup();
+                    for name in missing { self.resolve_child(dir_ino, &name, false)?; }
                 }
-                _ => None,
-            };
-
-            let same_as_new = !parent_opaque && !is_opaque && !cur_bindings.is_empty()
-                && new_bindings.as_deref().is_some_and(|nb| lower_dirs_same(&cur_bindings, nb));
-
-            if !same_as_new {
-                dir_node.touch();
-                let is_detached = parent_opaque
-                    || is_opaque
-                    || (!cur_bindings.is_empty()
-                        && !matches!(
-                            self.resolve_lower_path(ctx.old_root, dir_rel)?,
-                            Some(ResolvedLower::Dir { sub_bindings, .. })
-                                if lower_dirs_same(&cur_bindings, &sub_bindings)
-                        ));
-                if !is_detached {
-                    if new_bindings.is_none() {
-                        dir_node.in_upper.store(true, Ordering::Release);
-                    }
-                    dir_node.state.lock().unwrap().lower_ref = new_bindings.map(LowerRef::Dirs);
+                // Step B: stay opaque OR bind to `new_bindings` with exact complement whiteouts.
+                if dir_stays_opaque {
+                    let mut st = dir_node.state.lock().unwrap();
+                    if let Some(d) = st.dir.as_mut() { d.opaque = true; d.whiteouts.clear(); }
+                    st.lower_ref = None;
+                    dir_node.in_upper.store(true, Ordering::Release);
                 } else {
-                    dir_was_detached = true;
-                    // Step A: complete `D.children` from `cur_bindings` unconditionally (never skipping clear_set).
-                    if !is_opaque && !cur_bindings.is_empty() {
-                        let mut missing = Vec::new();
-                        for b in &cur_bindings {
-                            for name in self.tree_cache.get_tree(&self.pool, &b.tree_ref)?.entries.keys() {
-                                if !whiteouts.contains(name) && !child_names.contains(name) {
-                                    missing.push(name.clone());
-                                }
-                            }
-                        }
-                        missing.sort();
-                        missing.dedup();
-                        for name in missing {
-                            self.resolve_child(dir_ino, &name, false)?;
+                    let nb = new_bindings.as_ref().unwrap();
+                    let cur_children: HashSet<String> = dir_node.state.lock().unwrap().dir
+                        .as_ref().map(|d| d.children.keys().cloned().collect()).unwrap_or_default();
+                    let mut comp_wos = HashSet::new();
+                    for b in nb {
+                        for name in self.tree_cache.get_tree(&self.pool, &b.tree_ref)?.entries.keys() {
+                            if !cur_children.contains(name) { comp_wos.insert(name.clone()); }
                         }
                     }
-                    // Step B: stay opaque OR bind to `new_bindings` with exact complement whiteouts.
-                    if parent_opaque || new_bindings.is_none() || !is_anc(dir_rel) {
-                        let mut st = dir_node.state.lock().unwrap();
-                        if let Some(d) = st.dir.as_mut() { d.opaque = true; d.whiteouts.clear(); }
-                        st.lower_ref = None;
-                        dir_node.in_upper.store(true, Ordering::Release);
-                        dir_stays_opaque = true;
-                    } else {
-                        let nb = new_bindings.as_ref().unwrap();
-                        let cur_children: HashSet<String> = dir_node.state.lock().unwrap().dir
-                            .as_ref().map(|d| d.children.keys().cloned().collect()).unwrap_or_default();
-                        let mut comp_wos = HashSet::new();
-                        for b in nb {
-                            for name in self.tree_cache.get_tree(&self.pool, &b.tree_ref)?.entries.keys() {
-                                if !cur_children.contains(name) { comp_wos.insert(name.clone()); }
-                            }
-                        }
-                        let mut st = dir_node.state.lock().unwrap();
-                        if let Some(d) = st.dir.as_mut() { d.opaque = false; d.whiteouts = comp_wos; }
-                        st.lower_ref = new_bindings.map(LowerRef::Dirs);
-                    }
+                    let mut st = dir_node.state.lock().unwrap();
+                    if let Some(d) = st.dir.as_mut() { d.opaque = false; d.whiteouts = comp_wos; }
+                    st.lower_ref = new_bindings.map(LowerRef::Dirs);
                 }
             }
         }

@@ -6,6 +6,8 @@
 //! zero polling and removes the socket file cleanly.
 
 use crate::{parse_layers_json, parse_layers_value, ProjectState};
+use layr_objects::fsutil::parse_query;
+use layr_vfs_core::overlap::{collect_line_overlaps, collect_line_who_else};
 use layr_vfs_core::{LayerSpec, LineConfig, LineVfs, VfsError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -124,20 +126,15 @@ impl ControlServer {
         for &fd in &pipe_fds {
             unsafe {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
-                if flags >= 0 {
-                    libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-                }
+                if flags >= 0 { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC); }
                 let fl = libc::fcntl(fd, libc::F_GETFL);
-                if fl >= 0 {
-                    libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
-                }
+                if fl >= 0 { libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK); }
             }
         }
         let (wake_read_fd, wake_write_fd) = (pipe_fds[0], pipe_fds[1]);
         let shutdown = Arc::new(AtomicBool::new(false));
         let in_flight = Arc::new((Mutex::new(0usize), Condvar::new()));
         let (t_shutdown, t_in_flight) = (shutdown.clone(), in_flight.clone());
-
         let handle = thread::Builder::new()
             .name("layrfs2-control".into())
             .spawn(move || {
@@ -145,50 +142,26 @@ impl ControlServer {
                 unsafe { libc::close(wake_read_fd); }
             })
             .map_err(|e| {
-                unsafe {
-                    libc::close(wake_read_fd);
-                    libc::close(wake_write_fd);
-                }
+                unsafe { libc::close(wake_read_fd); libc::close(wake_write_fd); }
                 cleanup_control_files(&sock_path, ctl_path.as_deref());
                 io_errno(&e)
             })?;
-
-        Ok(Self {
-            sock_path,
-            ctl_path,
-            shutdown,
-            wake_write_fd,
-            in_flight,
-            thread: Some(handle),
-        })
+        Ok(Self { sock_path, ctl_path, shutdown, wake_write_fd, in_flight, thread: Some(handle) })
     }
 
-    pub(crate) fn stop(mut self) {
-        self.stop_inner();
-    }
+    pub(crate) fn stop(mut self) { self.stop_inner(); }
 
     fn stop_inner(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         if self.wake_write_fd >= 0 {
             let byte: u8 = 1;
-            unsafe {
-                let _ = libc::write(
-                    self.wake_write_fd,
-                    &byte as *const u8 as *const libc::c_void,
-                    1,
-                );
-            }
+            unsafe { let _ = libc::write(self.wake_write_fd, &byte as *const u8 as *const libc::c_void, 1); }
         }
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
+        if let Some(handle) = self.thread.take() { let _ = handle.join(); }
         if self.wake_write_fd >= 0 {
-            unsafe {
-                libc::close(self.wake_write_fd);
-            }
+            unsafe { libc::close(self.wake_write_fd); }
             self.wake_write_fd = -1;
         }
-        // Wait briefly for any active connection handler threads to finish.
         let (lock, cvar) = &*self.in_flight;
         if let Ok(guard) = lock.lock() {
             let _ = cvar.wait_timeout_while(guard, Duration::from_secs(2), |cnt| *cnt > 0);
@@ -198,9 +171,7 @@ impl ControlServer {
 }
 
 impl Drop for ControlServer {
-    fn drop(&mut self) {
-        self.stop_inner();
-    }
+    fn drop(&mut self) { self.stop_inner(); }
 }
 
 struct InFlightGuard(Arc<(Mutex<usize>, Condvar)>);
@@ -210,64 +181,36 @@ impl Drop for InFlightGuard {
         let (lock, cvar) = &*self.0;
         if let Ok(mut g) = lock.lock() {
             *g = g.saturating_sub(1);
-            if *g == 0 {
-                cvar.notify_all();
-            }
+            if *g == 0 { cvar.notify_all(); }
         }
     }
 }
 
 fn accept_loop(
-    listener: ControlListener,
-    wake_read_fd: RawFd,
-    state: Arc<ProjectState>,
-    shutdown: Arc<AtomicBool>,
-    in_flight: Arc<(Mutex<usize>, Condvar)>,
+    listener: ControlListener, wake_read_fd: RawFd, state: Arc<ProjectState>,
+    shutdown: Arc<AtomicBool>, in_flight: Arc<(Mutex<usize>, Condvar)>,
 ) {
     let listener_fd = listener.raw_fd();
     while !shutdown.load(Ordering::Acquire) {
         let mut fds = [
-            libc::pollfd {
-                fd: listener_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wake_read_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
+            libc::pollfd { fd: listener_fd, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: wake_read_fd, events: libc::POLLIN, revents: 0 },
         ];
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
             break;
         }
-        if shutdown.load(Ordering::Acquire) || (fds[1].revents & libc::POLLIN) != 0 {
-            break;
-        }
-        if (fds[0].revents & libc::POLLIN) == 0 {
-            continue;
-        }
-
+        if shutdown.load(Ordering::Acquire) || (fds[1].revents & libc::POLLIN) != 0 { break; }
+        if (fds[0].revents & libc::POLLIN) == 0 { continue; }
         loop {
-            if shutdown.load(Ordering::Acquire) {
-                return;
-            }
+            if shutdown.load(Ordering::Acquire) { return; }
             let res = match &listener {
                 ControlListener::Unix(ul) => ul.accept().map(|(s, _)| {
-                    let _ = s.set_nonblocking(false);
-                    let _ = s.set_read_timeout(Some(IO_TIMEOUT));
-                    let _ = s.set_write_timeout(Some(IO_TIMEOUT));
+                    let _ = (s.set_nonblocking(false), s.set_read_timeout(Some(IO_TIMEOUT)), s.set_write_timeout(Some(IO_TIMEOUT)));
                     spawn_conn(s, None, &state, &in_flight);
                 }),
                 ControlListener::Tcp { listener: tl, token } => tl.accept().map(|(s, _)| {
-                    let _ = s.set_nonblocking(false);
-                    let _ = s.set_read_timeout(Some(IO_TIMEOUT));
-                    let _ = s.set_write_timeout(Some(IO_TIMEOUT));
+                    let _ = (s.set_nonblocking(false), s.set_read_timeout(Some(IO_TIMEOUT)), s.set_write_timeout(Some(IO_TIMEOUT)));
                     spawn_conn(s, Some(token.clone()), &state, &in_flight);
                 }),
             };
@@ -281,38 +224,17 @@ fn accept_loop(
 }
 
 fn spawn_conn<S: Read + Write + Send + 'static>(
-    mut stream: S,
-    required_token: Option<String>,
-    state: &Arc<ProjectState>,
-    in_flight: &Arc<(Mutex<usize>, Condvar)>,
+    mut stream: S, required_token: Option<String>, state: &Arc<ProjectState>, in_flight: &Arc<(Mutex<usize>, Condvar)>,
 ) {
-    let can_spawn = {
-        let (lock, _) = &**in_flight;
-        if let Ok(mut g) = lock.lock() {
-            if *g < MAX_CONCURRENT_CONNS {
-                *g += 1;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        }
-    };
+    let can_spawn = in_flight.0.lock().is_ok_and(|mut g| (*g < MAX_CONCURRENT_CONNS).then(|| *g += 1).is_some());
     if can_spawn {
-        let st = state.clone();
-        let guard = InFlightGuard(in_flight.clone());
-        let _ = thread::Builder::new()
-            .name("layrfs2-ctrl-req".into())
-            .spawn(move || {
-                let _guard = guard;
-                let _ = catch_unwind(AssertUnwindSafe(|| {
-                    handle_connection(stream, required_token.as_deref(), &st);
-                }));
-            });
+        let (st, guard) = (state.clone(), InFlightGuard(in_flight.clone()));
+        let _ = thread::Builder::new().name("layrfs2-ctrl-req".into()).spawn(move || {
+            let _guard = guard;
+            let _ = catch_unwind(AssertUnwindSafe(|| handle_connection(stream, required_token.as_deref(), &st)));
+        });
     } else {
-        let resp = HttpResponse::error(503, "control server busy");
-        let _ = write_http_response(&mut stream, &resp);
+        let _ = write_http_response(&mut stream, &HttpResponse::error(503, "control server busy"));
     }
 }
 
@@ -395,147 +317,75 @@ fn handle_connection<S: Read + Write>(
     let _ = write_http_response(&mut stream, &resp);
 }
 
-fn read_line_capped<R: BufRead>(
-    reader: &mut R,
-    max_remaining: &mut usize,
-) -> Result<Option<String>, HttpResponse> {
+fn read_line_capped<R: BufRead>(reader: &mut R, max_remaining: &mut usize) -> Result<Option<String>, HttpResponse> {
     let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
-        .map_err(|e| HttpResponse::error(400, format!("read error: {e}")))?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if n > *max_remaining {
-        return Err(HttpResponse::error(413, "HTTP headers too large"));
-    }
+    let n = reader.read_line(&mut line).map_err(|e| HttpResponse::error(400, format!("read error: {e}")))?;
+    if n == 0 { return Ok(None); }
+    if n > *max_remaining { return Err(HttpResponse::error(413, "HTTP headers too large")); }
     *max_remaining -= n;
     Ok(Some(line))
 }
 
 fn parse_http_request<R: BufRead>(reader: &mut R) -> Result<Option<HttpRequest>, HttpResponse> {
     let mut budget = MAX_HEADER_BYTES;
-    let Some(req_line) = read_line_capped(reader, &mut budget)? else {
-        return Ok(None);
-    };
-    let req_line = req_line.trim_end_matches(['\r', '\n']);
-    let mut parts = req_line.split_whitespace();
-    let method = parts
-        .next()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| HttpResponse::error(400, "missing HTTP method"))?
-        .to_string();
-    let target = parts
-        .next()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| HttpResponse::error(400, "missing HTTP request target"))?;
-    let _version = parts
-        .next()
-        .filter(|s| s.starts_with("HTTP/"))
-        .ok_or_else(|| HttpResponse::error(400, "invalid HTTP version"))?;
-
-    let (path, query) = match target.split_once('?') {
-        Some((p, q)) => (p.to_string(), q.to_string()),
-        None => (target.to_string(), String::new()),
-    };
-
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
-    let mut auth_token: Option<String> = None;
-
+    let Some(req_line) = read_line_capped(reader, &mut budget)? else { return Ok(None); };
+    let mut parts = req_line.trim_end_matches(['\r', '\n']).split_whitespace();
+    let method = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| HttpResponse::error(400, "missing HTTP method"))?.to_string();
+    let target = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| HttpResponse::error(400, "missing HTTP request target"))?;
+    parts.next().filter(|s| s.starts_with("HTTP/")).ok_or_else(|| HttpResponse::error(400, "invalid HTTP version"))?;
+    let (path, query) = target.split_once('?').map_or((target.to_string(), String::new()), |(p, q)| (p.to_string(), q.to_string()));
+    let (mut content_length, mut chunked, mut auth_token) = (None, false, None);
     loop {
-        let Some(hdr_line) = read_line_capped(reader, &mut budget)? else {
-            return Err(HttpResponse::error(400, "unexpected EOF in HTTP headers"));
-        };
+        let Some(hdr_line) = read_line_capped(reader, &mut budget)? else { return Err(HttpResponse::error(400, "unexpected EOF in HTTP headers")); };
         let trimmed = hdr_line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            break;
-        }
+        if trimmed.is_empty() { break; }
         if let Some((name, val)) = trimmed.split_once(':') {
-            let lname = name.trim().to_ascii_lowercase();
-            let val = val.trim();
-            if lname == "content-length" {
-                let len = val
-                    .parse::<usize>()
-                    .map_err(|_| HttpResponse::error(400, "invalid Content-Length"))?;
-                if len > MAX_BODY_BYTES {
-                    return Err(HttpResponse::error(413, "request body too large"));
+            let (lname, val) = (name.trim().to_ascii_lowercase(), val.trim());
+            match lname.as_str() {
+                "content-length" => {
+                    let len = val.parse::<usize>().map_err(|_| HttpResponse::error(400, "invalid Content-Length"))?;
+                    if len > MAX_BODY_BYTES { return Err(HttpResponse::error(413, "request body too large")); }
+                    content_length = Some(len);
                 }
-                content_length = Some(len);
-            } else if lname == "transfer-encoding"
-                && val.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
-            } else if lname == "authorization" {
-                if let Some(tok) = val.strip_prefix("Bearer ").or_else(|| val.strip_prefix("bearer ")) {
-                    auth_token = Some(tok.trim().to_string());
-                }
-            } else if lname == "x-layr-token" {
-                auth_token = Some(val.to_string());
+                "transfer-encoding" if val.to_ascii_lowercase().contains("chunked") => chunked = true,
+                "authorization" => if let Some(tok) = val.strip_prefix("Bearer ").or_else(|| val.strip_prefix("bearer ")) { auth_token = Some(tok.trim().to_string()); },
+                "x-layr-token" => auth_token = Some(val.to_string()),
+                _ => {}
             }
         }
     }
-
     let body = if chunked {
         read_chunked_body(reader)?
     } else if let Some(len) = content_length {
         let mut buf = vec![0u8; len];
-        reader
-            .read_exact(&mut buf)
-            .map_err(|e| HttpResponse::error(400, format!("short HTTP body: {e}")))?;
+        reader.read_exact(&mut buf).map_err(|e| HttpResponse::error(400, format!("short HTTP body: {e}")))?;
         buf
     } else {
         Vec::new()
     };
-
-    Ok(Some(HttpRequest {
-        method,
-        path,
-        query,
-        auth_token,
-        body,
-    }))
+    Ok(Some(HttpRequest { method, path, query, auth_token, body }))
 }
 
 fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, HttpResponse> {
-    let mut out = Vec::new();
-    let mut size_line = String::new();
+    let (mut out, mut size_line) = (Vec::new(), String::new());
     loop {
         size_line.clear();
-        let n = reader
-            .read_line(&mut size_line)
-            .map_err(|e| HttpResponse::error(400, format!("chunk size read error: {e}")))?;
-        if n == 0 {
+        if reader.read_line(&mut size_line).map_err(|e| HttpResponse::error(400, format!("chunk size read error: {e}")))? == 0 {
             return Err(HttpResponse::error(400, "unexpected EOF in chunked body"));
         }
-        let hex_part = size_line
-            .trim()
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let chunk_len = usize::from_str_radix(hex_part, 16)
-            .map_err(|_| HttpResponse::error(400, "invalid chunk size"))?;
+        let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| HttpResponse::error(400, "invalid chunk size"))?;
         if chunk_len == 0 {
-            // Consume optional trailing headers until blank line.
             loop {
                 size_line.clear();
-                let m = reader.read_line(&mut size_line).unwrap_or(0);
-                if m == 0 || size_line.trim_end_matches(['\r', '\n']).is_empty() {
-                    break;
-                }
+                if reader.read_line(&mut size_line).unwrap_or(0) == 0 || size_line.trim_end_matches(['\r', '\n']).is_empty() { break; }
             }
             break;
         }
-        if out.len().saturating_add(chunk_len) > MAX_BODY_BYTES {
-            return Err(HttpResponse::error(413, "chunked body too large"));
-        }
+        if out.len().saturating_add(chunk_len) > MAX_BODY_BYTES { return Err(HttpResponse::error(413, "chunked body too large")); }
         let start = out.len();
         out.resize(start + chunk_len, 0);
-        reader
-            .read_exact(&mut out[start..])
-            .map_err(|e| HttpResponse::error(400, format!("short chunk body: {e}")))?;
-        // Consume trailing CRLF after chunk data.
+        reader.read_exact(&mut out[start..]).map_err(|e| HttpResponse::error(400, format!("short chunk body: {e}")))?;
         size_line.clear();
         let _ = reader.read_line(&mut size_line);
     }
@@ -647,35 +497,6 @@ fn parse_optional_layers(
         Some(other) => parse_layers_value(other, default_mtime)
             .map_err(|_| HttpResponse::error(400, "invalid layers_json array")),
     }
-}
-
-fn parse_query(query: &str) -> BTreeMap<String, String> {
-    query
-        .split('&')
-        .filter(|p| !p.is_empty())
-        .map(|pair| {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            (percent_decode(k), percent_decode(v))
-        })
-        .collect()
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = ((bytes[i + 1] as char).to_digit(16), (bytes[i + 2] as char).to_digit(16))
-        {
-            out.push(((hi << 4) | lo) as u8);
-            i += 3;
-            continue;
-        }
-        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn handle_add_mount(state: &ProjectState, is_run: bool, name: &str, m: &MountCommon) -> HttpResponse {
@@ -817,34 +638,17 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
             let Some(line) = parse_query(&req.query).remove("line").filter(|s| !s.is_empty()) else {
                 return HttpResponse::error(400, "missing 'line' query param");
             };
-            let mut overlaps: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
-            if let Some(dirty) = state.project.line(&line).and_then(|cur| cur.open_dirty_paths()) {
-                let mut siblings: Vec<_> = state.project.list_lines().into_iter()
-                    .filter(|l| l != &line)
-                    .filter_map(|l| state.project.line(&l).map(|v| (l, v)))
-                    .collect();
-                siblings.sort_by(|a, b| a.0.cmp(&b.0));
-                for p in dirty {
-                    let sibs: Vec<String> = siblings.iter()
-                        .filter_map(|(name, v)| v.who_else_snapshot(&p).is_some_and(|(_, d)| d).then(|| name.clone()))
-                        .collect();
-                    if !sibs.is_empty() { overlaps.insert(p, sibs); }
-                }
-            }
+            let siblings = state.project.list_lines().into_iter()
+                .filter(|l| l != &line)
+                .filter_map(|l| state.project.line(&l).map(|v| (l, v)))
+                .collect();
+            let overlaps = collect_line_overlaps(state.project.line(&line).as_deref(), siblings);
             HttpResponse::json(200, &serde_json::json!({ "overlaps": overlaps }))
         }
         ("GET", "/_host/who-else") => {
             let rel_path = parse_query(&req.query).remove("path").unwrap_or_default();
-            let mut covered_lines = Vec::new();
-            let mut dirty_lines = Vec::new();
-            let mut lower_by_line = std::collections::BTreeMap::new();
-            for l in state.project.list_lines() {
-                if let Some(v) = state.project.line(&l) && let Some((lower, is_dirty)) = v.who_else_snapshot(&rel_path) {
-                    covered_lines.push(l.clone());
-                    if is_dirty { dirty_lines.push(l.clone()); }
-                    lower_by_line.insert(l, lower);
-                }
-            }
+            let lines = state.project.list_lines().into_iter().filter_map(|l| state.project.line(&l).map(|v| (l, v)));
+            let (covered_lines, dirty_lines, lower_by_line) = collect_line_who_else(lines, &rel_path);
             HttpResponse::json(200, &serde_json::json!({
                 "covered_lines": covered_lines, "dirty_lines": dirty_lines, "lower_by_line": lower_by_line,
             }))

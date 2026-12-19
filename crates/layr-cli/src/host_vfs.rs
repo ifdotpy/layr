@@ -12,7 +12,9 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use layr_core::Repo;
+use layr_objects::fsutil::{parse_query, percent_encode};
 use layr_objects::{GitOid, ObjectId, ObjectPool};
+use layr_vfs_core::overlap::{collect_line_overlaps, collect_line_who_else};
 use layr_vfs_core::{LayerSpec, LineConfig, LineVfs, OverlapRegistry, TreeCache, WritePolicy};
 use layr_vfs_fuse::{fuse_uring_available, FuseHub, FuseMountConfig, UnmountStatus};
 use serde::{Deserialize, Serialize};
@@ -467,42 +469,21 @@ async fn handle_control_req(
             let params = parse_query(&query);
             let (project, line) = (params.get("project").cloned().unwrap_or_default(), params.get("line").cloned().unwrap_or_default());
             if line.is_empty() { return err_resp(StatusCode::BAD_REQUEST, "missing line"); }
-            let key = hub_key(&project, &line);
-            let prefix = format!("{project}/");
-            let mut overlaps: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            if let Some(dirty) = state.hub.get_line(&key).and_then(|cur| cur.open_dirty_paths()) {
-                let mut siblings: Vec<(String, Arc<LineVfs>)> = state.hub.list_mounted().into_iter()
-                    .filter(|k| k != &key)
-                    .filter_map(|k| k.strip_prefix(&prefix).map(ToOwned::to_owned).zip(state.hub.get_line(&k)))
-                    .collect();
-                siblings.sort_by(|a, b| a.0.cmp(&b.0));
-                for p in dirty {
-                    let sibs: Vec<String> = siblings.iter()
-                        .filter_map(|(name, v)| v.who_else_snapshot(&p).is_some_and(|(_, d)| d).then(|| name.clone()))
-                        .collect();
-                    if !sibs.is_empty() { overlaps.insert(p, sibs); }
-                }
-            }
+            let (key, prefix) = (hub_key(&project, &line), format!("{project}/"));
+            let siblings = state.hub.list_mounted().into_iter()
+                .filter(|k| k != &key)
+                .filter_map(|k| k.strip_prefix(&prefix).map(ToOwned::to_owned).zip(state.hub.get_line(&k)))
+                .collect();
+            let overlaps = collect_line_overlaps(state.hub.get_line(&key).as_deref(), siblings);
             json_resp(StatusCode::OK, &serde_json::json!({ "overlaps": overlaps }))
         }
         (Method::GET, "/_host/who-else") => {
             let params = parse_query(&query);
-            let project = params.get("project").cloned().unwrap_or_default();
-            let rel_path = params.get("path").cloned().unwrap_or_default();
+            let (project, rel_path) = (params.get("project").cloned().unwrap_or_default(), params.get("path").cloned().unwrap_or_default());
             let prefix = format!("{project}/");
-            let mut covered_lines = Vec::new();
-            let mut dirty_lines = Vec::new();
-            let mut lower_by_line = BTreeMap::new();
-            for key in state.hub.list_mounted() {
-                if let Some(line) = key.strip_prefix(&prefix)
-                    && let Some(vfs) = state.hub.get_line(&key)
-                    && let Some((lower, is_dirty)) = vfs.who_else_snapshot(&rel_path)
-                {
-                    covered_lines.push(line.to_owned());
-                    if is_dirty { dirty_lines.push(line.to_owned()); }
-                    lower_by_line.insert(line.to_owned(), lower);
-                }
-            }
+            let lines = state.hub.list_mounted().into_iter()
+                .filter_map(|k| k.strip_prefix(&prefix).map(ToOwned::to_owned).zip(state.hub.get_line(&k)));
+            let (covered_lines, dirty_lines, lower_by_line) = collect_line_who_else(lines, &rel_path);
             json_resp(StatusCode::OK, &WhoElseHostResponse { covered_lines, dirty_lines, lower_by_line })
         }
         (Method::GET, "/_host/fsmonitor") => {
@@ -522,45 +503,6 @@ async fn handle_control_req(
         }
         _ => err_resp(StatusCode::NOT_FOUND, format!("unknown control route {path}")),
     }
-}
-
-fn parse_query(q: &str) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    for pair in q.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            map.insert(percent_decode(k), percent_decode(v));
-        }
-    }
-    map
-}
-
-fn percent_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
-fn percent_decode(s: &str) -> String {
-    let (bytes, mut out, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0);
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len()
-            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(v) = u8::from_str_radix(hex_str, 16)
-        {
-            out.push(v);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub fn mount_gate(home: &Path) -> Result<fs::File> {
@@ -722,45 +664,19 @@ pub fn has_live_vfs_control(home: &Path, project: &str) -> bool {
 /// live macOS FSKit `LayrFS2Volume` instances without remounting!
 #[cfg(unix)]
 fn unix_http_raw(sock: &Path, method: &str, path_and_query: &str, payload: &[u8]) -> Option<(u16, Vec<u8>)> {
-    use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::os::unix::net::UnixStream;
-    let exchange = |mut s: Box<dyn ReadWrite>, auth: Option<&str>| -> Option<Vec<u8>> {
-        let auth_hdr = auth.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
-        let head = format!(
-            "{method} {path_and_query} HTTP/1.1\r\nHost: localhost\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            payload.len()
-        );
-        s.write_all(head.as_bytes()).ok()?;
-        if !payload.is_empty() { s.write_all(payload).ok()?; }
-        s.flush().ok()?;
-        let mut out = Vec::new();
-        s.read_to_end(&mut out).ok()?;
-        Some(out)
-    };
-    trait ReadWrite: Read + Write {}
-    impl<T: Read + Write> ReadWrite for T {}
     let to = Some(std::time::Duration::from_secs(5));
-    let resp_bytes = if sock.exists() {
-        let s = UnixStream::connect(sock).ok()?;
+    if sock.exists() {
+        let mut s = UnixStream::connect(sock).ok()?;
         let _ = (s.set_read_timeout(to), s.set_write_timeout(to));
-        exchange(Box::new(s), None)?
+        layr_objects::fsutil::http1_exchange(&mut s, method, path_and_query, None, payload, true).ok()
     } else {
         let info: serde_json::Value = serde_json::from_slice(&fs::read(sock.with_extension("ctl")).ok()?).ok()?;
-        let s = TcpStream::connect(info.get("addr")?.as_str()?).ok()?;
+        let mut s = TcpStream::connect(info.get("addr")?.as_str()?).ok()?;
         let _ = (s.set_read_timeout(to), s.set_write_timeout(to));
-        exchange(Box::new(s), info.get("token")?.as_str())?
-    };
-    let pos = resp_bytes.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let head = String::from_utf8_lossy(&resp_bytes[..pos]);
-    let status_code: u16 = head.lines().next()?.split_whitespace().nth(1)?.parse().ok()?;
-    let expected_len: usize = head.lines().skip(1).find_map(|l| {
-        let (k, v) = l.split_once(':')?;
-        k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
-    })?;
-    let body = &resp_bytes[pos + 4..];
-    if body.len() != expected_len { return None; }
-    Some((status_code, body.to_vec()))
+        layr_objects::fsutil::http1_exchange(&mut s, method, path_and_query, info.get("token")?.as_str(), payload, true).ok()
+    }
 }
 
 #[cfg(unix)]

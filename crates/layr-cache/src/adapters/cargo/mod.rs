@@ -6,7 +6,7 @@ mod cargo_tests;
 mod watch;
 
 use bin_dep::{cargo_binary_dep_hits, relocate_cargo_binary_dep};
-use watch::{collect_cargo_pkg_roots, fingerprint_json_hits, PkgScope, WatchCtx};
+use watch::{collect_cargo_unit_roots, fingerprint_json_hits, WatchCtx};
 
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
@@ -24,7 +24,7 @@ use super::{
     unknown_toolchain, workspace_version, CacheAdapter,
     MtimeUnavailable, RelocateContext, RelocateReport, CACHE_META_FILE,
 };
-use crate::cache_common::{dep_matches_unbumpable, find_makefile_rule_colon, tokenize_makefile_prereqs};
+use crate::cache_common::{dep_matches_unbumpable, for_each_makefile_prereq};
 
 /// Relocates Cargo `.d` dep-info files and `.fingerprint/*/*.json` files when a warm
 /// `target/` directory is materialized into a new line path.
@@ -246,15 +246,14 @@ impl CacheAdapter for CargoAdapter {
             ws_rel: ws_rel.as_deref(),
             unbumpable: &all_links,
         };
-        let (pkg_roots, ws_complete) = collect_cargo_pkg_roots(&wctx, &ctx.cache_dir, &work);
-        let incomplete_empty = PkgScope::default();
+        let (unit_roots, strict_unproved) = collect_cargo_unit_roots(&wctx, &ctx.cache_dir, &work);
         let mut dir_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
         let mut checked_deps = 0usize;
         let mut hits: Vec<(Vec<PathBuf>, String, String, bool)> = Vec::new();
         for (path, kind) in &work {
             let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             let unit_pkg = unit_pkg_and_hash_from_fingerprint(path).map(|(p, _)| p);
-            let scope = unit_pkg.as_deref().and_then(|p| pkg_roots.get(p)).or_else(|| (!ws_complete).then_some(&incomplete_empty));
+            let unit_root = path.parent().and_then(|d| unit_roots.get(d));
             match kind {
                 CargoFileKind::DepInfo => {
                     checked_deps += 1;
@@ -269,7 +268,7 @@ impl CacheAdapter for CargoAdapter {
                 CargoFileKind::FingerprintJson => {
                     let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
                     let val: Value = serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
-                    if let Some(u) = fingerprint_json_hits(&val, &wctx, scope, &mut dir_cache) {
+                    if let Some(u) = fingerprint_json_hits(&val, &wctx, unit_root, strict_unproved, &mut dir_cache) {
                         let mut units = path.parent().map(|p| vec![p.to_path_buf()]).unwrap_or_default();
                         // Invalidating a build-script run unit must also invalidate its package's compiled units
                         // so updated `cargo:rustc-env` / cfg outputs are rebuilt on the very first build.
@@ -282,7 +281,7 @@ impl CacheAdapter for CargoAdapter {
                 CargoFileKind::Timestamp if fname.starts_with("dep-") => {
                     checked_deps += 1;
                     let raw = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-                    let hit = match cargo_binary_dep_hits(&raw, &wctx, scope, &mut dir_cache) {
+                    let hit = match cargo_binary_dep_hits(&raw, &wctx, unit_root, strict_unproved, &mut dir_cache) {
                         Ok(hit) => hit,
                         Err(_) => Some(all_links[0].clone()),
                     };
@@ -365,7 +364,7 @@ impl CargoWalk {
 }
 
 // `<pkg>-<16 hex digits>` as in `build/<pkg>-<hash>` and `.fingerprint/<pkg>-<hash>`.
-fn split_cargo_unit_hash(name: &str) -> Option<(&str, &str)> {
+pub(super) fn split_cargo_unit_hash(name: &str) -> Option<(&str, &str)> {
     let (prefix, hash) = name.rsplit_once('-')?;
     (!prefix.is_empty() && hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some((prefix, hash))
 }
@@ -420,31 +419,40 @@ fn collect_cargo_metadata_files(
     Ok(())
 }
 
-/// The fingerprint directory(ies) of the Cargo unit(s) that wrote the dep-info file `path`.
-/// Removing them makes Cargo rebuild those units (and their dependents) and nothing else.
-fn cargo_unit_fingerprints(cache_dir: &Path, path: &Path) -> Vec<PathBuf> {
-    let Some(parent) = path.parent() else { return Vec::new() };
-    let Some(parent_name) = parent.file_name().and_then(|n| n.to_str()) else { return Vec::new() };
+/// The single fingerprint directory of a 1-to-1 unit dep-info file (`out/*.d`,
+/// `build/<pkg>-<hash>/*.d`, `deps/*-<hash>.d`, `examples/*-<hash>.d`), excluding aggregate
+/// profile `.d` files (`<profile>/lib<crate>.d`).
+fn unit_dep_fingerprint_dir(cache_dir: &Path, path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let parent_name = parent.file_name()?.to_str()?;
     // Cargo 1.100: build/<pkg>/<hash>/out/<crate>-<hash>.d
     if parent_name == "out" {
-        return parent.parent().map(|p| p.join("fingerprint")).filter(|p| p.is_dir()).into_iter().collect();
+        return parent.parent().map(|p| p.join("fingerprint")).filter(|p| p.is_dir() && p.starts_with(cache_dir));
     }
-    let Some(grandparent) = parent.parent() else { return Vec::new() };
+    let grandparent = parent.parent()?;
     // Classic: build/<pkg>-<hash>/<script>-<hash>.d shares its unit name with .fingerprint/.
     if grandparent.file_name().is_some_and(|n| n == "build") && is_classic_unit(parent) {
-        return grandparent.parent().map(|p| p.join(".fingerprint").join(parent_name)).filter(|p| p.is_dir()).into_iter().collect();
+        return grandparent.parent().map(|p| p.join(".fingerprint").join(parent_name)).filter(|p| p.is_dir() && p.starts_with(cache_dir));
     }
     // Classic: deps/<crate>-<hash>.d and examples/<name>-<hash>.d.
     if matches!(parent_name, "deps" | "examples") {
-        let Some((_, hash)) = path.file_stem().and_then(|s| s.to_str()).and_then(split_cargo_unit_hash) else { return Vec::new() };
-        let Ok(rd) = fs::read_dir(grandparent.join(".fingerprint")) else { return Vec::new() };
+        let (_, hash) = path.file_stem()?.to_str().and_then(split_cargo_unit_hash)?;
+        let rd = fs::read_dir(grandparent.join(".fingerprint")).ok()?;
         let mut units = rd.filter_map(|e| {
             let e = e.ok()?;
             (e.file_name().to_str().and_then(split_cargo_unit_hash).map(|(_, h)| h) == Some(hash)).then(|| e.path())
         });
-        let Some(unit) = units.next() else { return Vec::new() };
-        return (units.next().is_none() && unit.starts_with(cache_dir)).then_some(unit).into_iter().collect();
+        let unit = units.next()?;
+        return (units.next().is_none() && unit.starts_with(cache_dir)).then_some(unit);
     }
+    None
+}
+
+/// The fingerprint directory(ies) of the Cargo unit(s) that wrote the dep-info file `path`.
+/// Removing them makes Cargo rebuild those units (and their dependents) and nothing else.
+fn cargo_unit_fingerprints(cache_dir: &Path, path: &Path) -> Vec<PathBuf> {
+    if let Some(unit) = unit_dep_fingerprint_dir(cache_dir, path) { return vec![unit]; }
+    let Some(parent) = path.parent() else { return Vec::new() };
     // Aggregate profile dep-info `<profile>/lib<crate>.d` or `<profile>/<bin>.d`: map to matching units.
     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
         let mut found = package_fingerprint_dirs_in(cache_dir, parent, &stem.replace('-', "_"));
@@ -519,23 +527,9 @@ fn cargo_workspace_rel(root: &Path, cache_rel_path: &str) -> Option<String> {
     None
 }
 
-pub(super) fn for_each_makefile_prereq(text: &str, mut f: impl FnMut(&str) -> bool) {
-    let mut cont = String::new();
-    for raw_line in text.lines().chain(std::iter::once("")) {
-        let trimmed = raw_line.trim_end_matches('\r');
-        if let Some(stripped) = trimmed.strip_suffix('\\') { cont.push_str(stripped); cont.push(' '); continue; }
-        let line = if cont.is_empty() { trimmed.to_owned() } else { cont.push_str(trimmed); std::mem::take(&mut cont) };
-        if line.trim_start().starts_with('#') { continue; }
-        let Some(colon) = find_makefile_rule_colon(&line) else { continue };
-        let mut stop = false;
-        tokenize_makefile_prereqs(&line[colon + 1..], false, |tok| { if !stop { stop = f(&tok); } });
-        if stop { break; }
-    }
-}
-
 fn dep_info_hits<'a>(text: &str, root: &Path, new_prefix: &str, old_prefix: Option<&str>, ws_rel: Option<&str>, unbumpable: &'a [String]) -> Option<&'a str> {
     let mut matched = None;
-    for_each_makefile_prereq(text, |tok| {
+    for_each_makefile_prereq(text, false, false, |tok| {
         matched = dep_matches_unbumpable(tok, root, new_prefix, old_prefix, ws_rel, unbumpable, false);
         matched.is_some()
     });

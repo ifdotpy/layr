@@ -14,10 +14,10 @@ use crate::erofs::{
 };
 use anyhow::{anyhow, bail, Context, Result};
 use layr_core::{now_unix, verify_peer_signature, GlobalConfig};
-use layr_net::{PeerClient, RemoteTransport};
+use layr_net::PeerClient;
 use layr_objects::{ObjectId, ObjectPool, Tree};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -130,7 +130,9 @@ pub fn debug_freeze_with_managed(
         file_count += rep.manifest.file_count;
 
         if let Some(ref remote_url) = spec.remote_url {
-            push_tree_closure_to_peer(pool, &rep.tree_id, remote_url, &cfg)?;
+            if let Some(client) = crate::block_store::peer_client_from_cfg(&cfg, remote_url, Some(std::time::Duration::from_secs(30))).ok().flatten() {
+                crate::block_store::push_tree_closure_to_peer(pool, client, rep.tree_id, None)?;
+            }
         }
     }
 
@@ -178,7 +180,7 @@ pub fn debug_freeze_with_managed(
     fs::write(local_dir.join(format!("{state_id}.json")), &manifest_bytes)?;
 
     if let Some(ref remote_url) = spec.remote_url {
-        if let Some(client) = resolve_peer_client(remote_url, &cfg) {
+        if let Some(client) = crate::block_store::peer_client_from_cfg(&cfg, remote_url, Some(std::time::Duration::from_secs(30))).ok().flatten() {
             let key = format!("debug-snap:{state_id}");
             let _ = client.put_action_blocking(&spec.project, &key, &state_oid, &manifest_bytes);
         }
@@ -206,7 +208,7 @@ pub fn debug_restore(
 ) -> Result<DebugRestoreReport> {
     let t0 = Instant::now();
     let cfg = GlobalConfig::load_or_init(layr_home)?;
-    let client = remote_url.and_then(|u| resolve_peer_client(u, &cfg));
+    let client = remote_url.and_then(|u| crate::block_store::peer_client_from_cfg(&cfg, u, Some(std::time::Duration::from_secs(30))).ok().flatten());
 
     // 1. Load DebugSnapshotManifest from local cache, local pool, or remote peer.
     let local_file = layr_home.join("debug_snapshots").join(format!("{state_id}.json"));
@@ -289,11 +291,11 @@ pub fn debug_restore(
                 .enable_all()
                 .build()?;
             let fetcher = match client.clone() {
-                Some(c) => RemoteChunkFetcher::Peer(Arc::new(c)),
+                Some(c) => RemoteChunkFetcher::Peer(c),
                 None => RemoteChunkFetcher::None,
             };
 
-            let tree_bytes = fetch_blob_with_peer(pool, &tree_oid, client.as_ref(), &rt)?;
+            let tree_bytes = fetch_blob_with_peer(pool, &tree_oid, client.as_deref(), &rt)?;
             let tree = Tree::decode(&tree_bytes)?;
             let img_oid = tree
                 .entries
@@ -306,10 +308,10 @@ pub fn debug_restore(
                 .and_then(|e| e.object_id)
                 .ok_or_else(|| anyhow!("snapshot tree {tree_hex} missing {IMAGE_ENTRY_MANIFEST}"))?;
 
-            let man_bytes = fetch_blob_with_peer(pool, &man_oid, client.as_ref(), &rt)?;
+            let man_bytes = fetch_blob_with_peer(pool, &man_oid, client.as_deref(), &rt)?;
             let img_manifest: BlockImageManifest = serde_json::from_slice(&man_bytes)?;
             if !pool.has_blob(&img_oid) {
-                let raw = fetch_raw_frame_with_peer(pool, &img_oid, client.as_ref(), &rt)?;
+                let raw = fetch_raw_frame_with_peer(pool, &img_oid, client.as_deref(), &rt)?;
                 pool.put_blob_raw_frame(&img_oid, &raw, false)?;
             }
             let cm = pool.get_chunk_manifest(&img_oid)?;
@@ -339,21 +341,6 @@ pub fn debug_restore(
     })
 }
 
-fn resolve_peer_client(remote_url: &str, cfg: &GlobalConfig) -> Option<PeerClient> {
-    let transport = RemoteTransport::parse(remote_url).ok()?;
-    match transport {
-        RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
-            PeerClient::new_with_timeout(
-                base_url,
-                cfg.peer.clone(),
-                std::time::Duration::from_secs(30),
-            )
-            .ok()
-        }
-        _ => None,
-    }
-}
-
 fn fetch_blob_with_peer(
     pool: &ObjectPool,
     oid: &ObjectId,
@@ -380,54 +367,4 @@ fn fetch_raw_frame_with_peer(
     let c = peer.ok_or_else(|| anyhow!("blob {} missing locally and no --remote given", oid.to_hex()))?;
     rt.block_on(c.get_blob(oid))?
         .ok_or_else(|| anyhow!("blob {} not found on peer", oid.to_hex()))
-}
-
-fn push_tree_closure_to_peer(
-    pool: &ObjectPool,
-    tree_id: &ObjectId,
-    remote_url: &str,
-    cfg: &GlobalConfig,
-) -> Result<()> {
-    let Some(client) = resolve_peer_client(remote_url, cfg) else {
-        return Ok(());
-    };
-    let mut seen = HashSet::new();
-    seen.insert(*tree_id);
-    let tree = Tree::decode(&pool.get_blob(tree_id)?)?;
-    for te in tree.entries.values() {
-        if let Some(oid) = te.object_id {
-            pool.collect_blob_closure(&oid, &mut seen)?;
-        }
-    }
-    let ids: Vec<ObjectId> = seen.into_iter().collect();
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(async {
-        let mut missing = Vec::new();
-        for batch in ids.chunks(512) {
-            let has = client.has_objects(batch, &[]).await?;
-            let have: HashSet<String> = has.have_blobs.into_iter().collect();
-            for oid in batch {
-                if !have.contains(&oid.to_hex()) {
-                    missing.push(*oid);
-                }
-            }
-        }
-        for batch in missing.chunks(64) {
-            let mut items = Vec::with_capacity(batch.len());
-            for oid in batch {
-                items.push((
-                    layr_net::protocol::BATCH_KIND_BLOB,
-                    oid.to_hex(),
-                    pool.get_blob_raw_frame(oid)?,
-                ));
-            }
-            if !items.is_empty() {
-                client.batch_put(&items).await?;
-            }
-        }
-        Ok::<(), anyhow::Error>(())
-    })
 }

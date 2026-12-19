@@ -1262,15 +1262,6 @@ fn authenticate_request(
     Ok(peer)
 }
 
-fn parse_query_params(query: Option<&str>) -> BTreeMap<String, String> {
-    query
-        .into_iter()
-        .flat_map(|q| q.split('&'))
-        .filter(|p| !p.is_empty())
-        .map(|p| p.split_once('=').map_or((p.to_string(), String::new()), |(k, v)| (k.to_string(), v.to_string())))
-        .collect()
-}
-
 fn parse_body_json<T: for<'de> Deserialize<'de>>(body: &[u8], label: &str) -> std::result::Result<T, HttpError> {
     serde_json::from_slice(body).map_err(|e| HttpError::bad_request(format!("invalid {label} JSON: {e}")))
 }
@@ -1286,7 +1277,7 @@ async fn dispatch_request(
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| path.clone());
-    let query = parse_query_params(uri.query());
+    let query = layr_objects::fsutil::parse_query(uri.query().unwrap_or(""));
     let headers = req.headers().clone();
 
     let body_bytes = req
@@ -1624,19 +1615,12 @@ impl PeerClient {
         Self::new_with_timeout(base_url, local_peer, std::time::Duration::from_secs(120))
     }
 
-    pub fn new_with_timeout(
-        base_url: impl Into<String>,
-        local_peer: LocalPeerConfig,
-        timeout: std::time::Duration,
-    ) -> Result<Self> {
-        let base_url = base_url.into().trim_end_matches('/').to_string();
-        let client = build_http_client_with_timeout(timeout)?;
-        let bearer_token = resolve_bearer_token(None);
+    pub fn new_with_timeout(base_url: impl Into<String>, local_peer: LocalPeerConfig, timeout: std::time::Duration) -> Result<Self> {
         Ok(Self {
-            base_url,
+            base_url: base_url.into().trim_end_matches('/').to_string(),
             local_peer,
-            client,
-            bearer_token,
+            client: build_http_client_with_timeout(timeout)?,
+            bearer_token: resolve_bearer_token(None),
         })
     }
 
@@ -1647,106 +1631,56 @@ impl PeerClient {
         self
     }
 
-    pub fn base_url(&self) -> &str {
-        &self.base_url
-    }
+    pub fn base_url(&self) -> &str { &self.base_url }
 
     async fn send_signed_extra(
-        &self,
-        method: reqwest::Method,
-        path_and_query: &str,
-        body: Vec<u8>,
-        content_type: Option<&str>,
-        extra_headers: &[(&str, &str)],
+        &self, method: reqwest::Method, path_and_query: &str, body: Vec<u8>,
+        content_type: Option<&str>, extra_headers: &[(&str, &str)],
     ) -> Result<reqwest::Response> {
         let auth = sign_request(&self.local_peer, method.as_str(), path_and_query, &body)?;
-        let url = format!("{}{}", self.base_url, path_and_query);
-        let mut req = self
-            .client
-            .request(method, &url)
-            .header(HEADER_PEER, auth.peer_id)
-            .header(HEADER_TS, auth.ts)
-            .header(HEADER_SIG, auth.sig);
-        if let Some(tok) = &self.bearer_token {
-            req = req.header("authorization", format!("Bearer {tok}"));
-        }
-        if let Some(ct) = content_type {
-            req = req.header("content-type", ct);
-        }
-        for (k, v) in extra_headers {
-            req = req.header(*k, *v);
-        }
-        if !body.is_empty() {
-            req = req.body(body);
-        }
+        let url = format!("{}{path_and_query}", self.base_url);
+        let mut req = self.client.request(method, &url)
+            .header(HEADER_PEER, auth.peer_id).header(HEADER_TS, auth.ts).header(HEADER_SIG, auth.sig);
+        if let Some(tok) = &self.bearer_token { req = req.header("authorization", format!("Bearer {tok}")); }
+        if let Some(ct) = content_type { req = req.header("content-type", ct); }
+        for (k, v) in extra_headers { req = req.header(*k, *v); }
+        if !body.is_empty() { req = req.body(body); }
         req.send().await.with_context(|| format!("HTTP request {url}"))
     }
 
-    async fn send_signed(
-        &self,
-        method: reqwest::Method,
-        path_and_query: &str,
-        body: Vec<u8>,
-        content_type: Option<&str>,
-    ) -> Result<reqwest::Response> {
+    async fn send_signed(&self, method: reqwest::Method, path_and_query: &str, body: Vec<u8>, content_type: Option<&str>) -> Result<reqwest::Response> {
         self.send_signed_extra(method, path_and_query, body, content_type, &[]).await
     }
 
     async fn ensure_ok(resp: reqwest::Response, label: &str) -> Result<reqwest::Response> {
         let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            bail!("{label} failed ({status}): {}", text.trim());
-        }
+        if !status.is_success() { bail!("{label} failed ({status}): {}", resp.text().await.unwrap_or_default().trim()); }
         Ok(resp)
     }
 
     async fn get_opt_bytes(&self, path: &str) -> Result<Option<Vec<u8>>> {
         let resp = self.send_signed(reqwest::Method::GET, path, Vec::new(), None).await?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        let resp = Self::ensure_ok(resp, &format!("GET {path}")).await?;
-        Ok(Some(resp.bytes().await?.to_vec()))
+        if resp.status() == reqwest::StatusCode::NOT_FOUND { return Ok(None); }
+        Ok(Some(Self::ensure_ok(resp, &format!("GET {path}")).await?.bytes().await?.to_vec()))
     }
 
     async fn post_signed_json<Req: Serialize + ?Sized, Resp: for<'de> Deserialize<'de>>(
-        &self,
-        path: &str,
-        req: &Req,
-        decode_label: &'static str,
+        &self, path: &str, req: &Req, decode_label: &'static str,
     ) -> Result<Resp> {
-        let resp = self
-            .send_signed(reqwest::Method::POST, path, serde_json::to_vec(req)?, Some("application/json"))
-            .await?;
-        Self::ensure_ok(resp, &format!("POST {path}"))
-            .await?
-            .json()
-            .await
-            .context(decode_label)
+        let resp = self.send_signed(reqwest::Method::POST, path, serde_json::to_vec(req)?, Some("application/json")).await?;
+        Self::ensure_ok(resp, &format!("POST {path}")).await?.json().await.context(decode_label)
     }
 
-    fn project_meta_path(
-        project: &str,
-        layers: Option<&[String]>,
-        include_caches: bool,
-        since_ts: Option<i64>,
-    ) -> String {
+    fn project_meta_path(project: &str, layers: Option<&[String]>, include_caches: bool, since_ts: Option<i64>) -> String {
         let mut params = Vec::new();
-        if let Some(ls) = layers.filter(|l| !l.is_empty()) {
-            params.push(format!("layers={}", ls.join(",")));
-        }
+        if let Some(ls) = layers.filter(|l| !l.is_empty()) { params.push(format!("layers={}", ls.join(","))); }
         params.push(format!("include_caches={}", usize::from(include_caches)));
-        if let Some(ts) = since_ts {
-            params.push(format!("since_ts={ts}"));
-        }
+        if let Some(ts) = since_ts { params.push(format!("since_ts={ts}")); }
         format!("/v2/projects/{project}/meta?{}", params.join("&"))
     }
 
     async fn put_signed_bytes(&self, path: &str, body: &[u8], extra_headers: &[(&str, &str)]) -> Result<()> {
-        let resp = self
-            .send_signed_extra(reqwest::Method::PUT, path, body.to_vec(), Some("application/octet-stream"), extra_headers)
-            .await?;
+        let resp = self.send_signed_extra(reqwest::Method::PUT, path, body.to_vec(), Some("application/octet-stream"), extra_headers).await?;
         Self::ensure_ok(resp, &format!("PUT {path}")).await?;
         Ok(())
     }

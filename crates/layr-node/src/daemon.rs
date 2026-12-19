@@ -979,71 +979,7 @@ impl DaemonState {
     fn push_erofs_tree_to_peer(&self, peer_url: &str, tree_id: ObjectId) -> Result<usize> {
         let client = peer_client_from_url(&self.cfg.layr_home, peer_url)?
             .ok_or_else(|| anyhow!("freeze push requires a peer:// or layr:// remote"))?;
-
-        let mut all_ids = std::collections::HashSet::new();
-        all_ids.insert(tree_id);
-        let tree = Tree::decode(&self.pool.get_blob(&tree_id)?)?;
-        for te in tree.entries.values() {
-            if let Some(oid) = te.object_id {
-                self.pool.collect_blob_closure(&oid, &mut all_ids)?;
-            }
-        }
-        let id_list: Vec<ObjectId> = all_ids.into_iter().collect();
-        let missing_ids: Vec<ObjectId> = self.rt.block_on(async {
-            let mut missing = Vec::new();
-            for page in id_list.chunks(4096) {
-                match client.has_objects(page, &[]).await {
-                    Ok(resp) => {
-                        for hex in resp.missing_blobs {
-                            if let Ok(oid) = ObjectId::from_hex(&hex) {
-                                missing.push(oid);
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        missing.extend_from_slice(page);
-                    }
-                }
-            }
-            missing
-        });
-
-        if missing_ids.is_empty() {
-            return Ok(0);
-        }
-
-        let pool = self.pool.clone();
-        let batches: Vec<Vec<ObjectId>> = missing_ids.chunks(128).map(|c| c.to_vec()).collect();
-        let pushed: usize = self.rt.block_on(async move {
-            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
-            let mut join_set = tokio::task::JoinSet::new();
-            for batch in batches {
-                let permit = sem.clone().acquire_owned().await?;
-                let c = client.clone();
-                let p = pool.clone();
-                join_set.spawn(async move {
-                    let _permit = permit;
-                    let mut items: Vec<(u8, String, Vec<u8>)> = Vec::with_capacity(batch.len());
-                    for oid in &batch {
-                        if let Ok(frame) = p.get_blob_raw_frame(oid) {
-                            items.push((layr_net::protocol::BATCH_KIND_BLOB, oid.to_hex(), frame));
-                        }
-                    }
-                    if items.is_empty() {
-                        return Ok::<usize, anyhow::Error>(0);
-                    }
-                    let n = items.len();
-                    c.batch_put(&items).await?;
-                    Ok(n)
-                });
-            }
-            let mut total = 0usize;
-            while let Some(res) = join_set.join_next().await {
-                total += res??;
-            }
-            Ok::<usize, anyhow::Error>(total)
-        })?;
-        Ok(pushed)
+        crate::block_store::push_tree_closure_to_peer(&self.pool, client, tree_id, Some(&self.rt))
     }
 
     pub fn handle_health(&self) -> NodeHealthResponse {

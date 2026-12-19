@@ -9,9 +9,11 @@ use rusqlite::params;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -85,6 +87,33 @@ pub(crate) fn tokenize_makefile_prereqs(rest: &str, ninja: bool, mut on_tok: imp
     flush(&mut cur);
 }
 
+/// Iterate Makefile `.d` prerequisites across continuation-joined lines (stopping early when `f` returns `true`).
+pub(crate) fn for_each_makefile_prereq(text: &str, ninja: bool, first_rule_only: bool, mut f: impl FnMut(&str) -> bool) {
+    let mut cont = String::new();
+    for raw_line in text.lines().chain(std::iter::once("")) {
+        let trimmed = raw_line.trim_end_matches('\r');
+        if let Some(stripped) = trimmed.strip_suffix('\\') { cont.push_str(stripped); cont.push(' '); continue; }
+        let line = if cont.is_empty() { trimmed.to_owned() } else { cont.push_str(trimmed); std::mem::take(&mut cont) };
+        if line.trim_start().starts_with('#') { continue; }
+        let Some(colon) = find_makefile_rule_colon(&line) else { continue };
+        let mut stop = false;
+        tokenize_makefile_prereqs(&line[colon + 1..], ninja, |tok| { if !stop { stop = f(&tok); } });
+        if stop || first_rule_only { break; }
+    }
+}
+
+pub(crate) fn push_path_components(p: &Path, base: &mut PathBuf, queue: &mut VecDeque<OsString>, keep_root: bool) {
+    for c in p.components() {
+        match c {
+            Component::Prefix(pr) if keep_root => base.push(pr.as_os_str()),
+            Component::RootDir if keep_root => base.push(c.as_os_str()),
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => queue.push_back(OsString::from("..")),
+            Component::Normal(s) => queue.push_back(s.to_os_string()),
+        }
+    }
+}
+
 pub(crate) fn is_abs_dep_path(p: &str) -> bool {
     let b = p.as_bytes();
     p.starts_with('/') || p.starts_with("\\\\") || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\'))
@@ -103,59 +132,66 @@ pub(crate) fn path_overlaps_unbumpable<'a>(norm: &str, unbumpable: &'a [String],
     })
 }
 
-/// Follow an on-disk path component-by-component (up to 16 symlink hops) to detect if an
-/// unchanged alias or `..` step traverses any path in `unbumpable`.
-pub(crate) fn symlink_chain_hits<'a>(root: &Path, start: &str, unbumpable: &'a [String]) -> Option<&'a str> {
-    let root_s = root.to_string_lossy();
-    let root_p = root_s.trim_end_matches('/');
-    let mut cur = start.to_owned();
-    for _ in 0..16 {
-        let mut built = Vec::new();
-        let mut redirected = None;
-        let segs: Vec<&str> = cur.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
-        for (i, seg) in segs.iter().enumerate() {
-            if *seg == ".." {
-                if built.pop().is_none() { return unbumpable.first().map(String::as_str); }
-                continue;
-            }
-            built.push(*seg);
-            let rel = built.join("/");
-            let hit = if i + 1 == segs.len() {
-                path_overlaps_unbumpable(&rel, unbumpable, false)
-            } else {
-                is_unbumpable_or_ancestor(&rel, unbumpable)
-            };
-            if let Some(u) = hit { return Some(u); }
-            let full = root.join(&rel);
-            let Ok(meta) = full.symlink_metadata() else { continue };
-            if meta.file_type().is_symlink() {
-                let Ok(target) = fs::read_link(&full) else { return unbumpable.first().map(String::as_str); };
-                let t = target.to_string_lossy();
-                let mut next_parts: Vec<String> = if t.starts_with('/') {
-                    let t_trim = t.trim_end_matches('/');
-                    if t_trim == root_p {
-                        Vec::new()
-                    } else if let Some(r) = t_trim.strip_prefix(root_p).and_then(|r| r.strip_prefix('/')) {
-                        vec![r.to_owned()]
-                    } else {
-                        return None;
-                    }
-                } else {
-                    let mut p: Vec<String> = built[..built.len() - 1].iter().map(|s| (*s).to_owned()).collect();
-                    p.push(t.into_owned());
-                    p
-                };
-                if i + 1 < segs.len() { next_parts.push(segs[i + 1..].join("/")); }
-                redirected = Some(next_parts.join("/"));
-                break;
-            }
+/// Follow an on-disk path component-by-component (up to 16 symlink hops) checking whether any
+/// traversed component or terminal target overlaps `unbumpable` under `canon_root`.
+/// Optional callbacks allow callers to skip managed caches and inspect terminal directories.
+pub(crate) fn trace_symlink_queue(
+    base: &Path,
+    mut queue: VecDeque<OsString>,
+    canon_root: &Path,
+    unbumpable: &[String],
+    fail_on_escape: bool,
+    is_ignored_dir: &dyn Fn(&Path) -> bool,
+    on_terminal_dir: &mut dyn FnMut(&Path) -> Option<String>,
+) -> Option<String> {
+    let mut cur = base.to_path_buf();
+    let mut hops = 0usize;
+    let check_in_root = |p: &Path, at_end: bool| -> Option<String> {
+        let rel = p.strip_prefix(canon_root).ok()?;
+        let s: Cow<'_, str> = if cfg!(windows) { rel.to_string_lossy().replace('\\', "/").into() } else { rel.to_string_lossy() };
+        if s.is_empty() { return at_end.then(|| unbumpable[0].clone()); }
+        if at_end { path_overlaps_unbumpable(&s, unbumpable, false).map(str::to_owned) }
+        else { is_unbumpable_or_ancestor(&s, unbumpable).map(str::to_owned) }
+    };
+    if let Some(hit) = check_in_root(&cur, queue.is_empty()) { return Some(hit); }
+    while let Some(seg) = queue.pop_front() {
+        if seg == ".." {
+            if fail_on_escape && cur == canon_root { return unbumpable.first().cloned(); }
+            cur.pop();
+        } else {
+            cur.push(&seg);
         }
-        match redirected {
-            Some(next) => cur = next,
-            None => return None,
+        if let Some(hit) = check_in_root(&cur, queue.is_empty()) { return Some(hit); }
+        if is_ignored_dir(&cur) && queue.is_empty() { return None; }
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                hops += 1;
+                if hops > 16 { return unbumpable.first().cloned(); }
+                let Ok(target) = fs::read_link(&cur) else { return unbumpable.first().cloned(); };
+                let mut next_base = if target.is_absolute() { PathBuf::new() } else { cur.parent().unwrap_or(Path::new("/")).to_path_buf() };
+                let mut next_q = VecDeque::new();
+                push_path_components(&target, &mut next_base, &mut next_q, true);
+                next_q.append(&mut queue);
+                cur = next_base;
+                queue = next_q;
+                if let Some(hit) = check_in_root(&cur, queue.is_empty()) { return Some(hit); }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return unbumpable.first().cloned(),
         }
     }
-    unbumpable.first().map(String::as_str)
+    if is_ignored_dir(&cur) { return None; }
+    if fs::symlink_metadata(&cur).is_ok_and(|m| m.is_dir()) { return on_terminal_dir(&cur); }
+    None
+}
+
+pub(crate) fn symlink_chain_hits(root: &Path, start: &str, unbumpable: &[String]) -> Option<String> {
+    if unbumpable.is_empty() { return None; }
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut queue = VecDeque::new();
+    push_path_components(Path::new(start), &mut PathBuf::new(), &mut queue, false);
+    trace_symlink_queue(&canon_root, queue, &canon_root, unbumpable, true, &|_| false, &mut |_| None)
 }
 
 /// Normalize a dep-file path against the workspace root (and optional relative base dir) and
@@ -182,7 +218,9 @@ pub(crate) fn dep_matches_unbumpable<'a>(
         (None, Some(b)) if !b.is_empty() => format!("{b}/{s}"),
         (None, _) => s.to_owned(),
     };
-    if let Some(u) = symlink_chain_hits(root, &joined, unbumpable) { return Some(u); }
+    if let Some(hit) = symlink_chain_hits(root, &joined, unbumpable) {
+        return unbumpable.iter().find(|u| **u == hit).map(String::as_str).or_else(|| unbumpable.first().map(String::as_str));
+    }
     let mut parts: Vec<&str> = Vec::new();
     let mut had_leading_parent = false;
     for seg in joined.split('/') {

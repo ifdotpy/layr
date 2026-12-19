@@ -244,6 +244,73 @@ pub fn normalize_rel_path(path: &Path, allow_parent_pop: bool) -> Option<String>
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
+pub fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { out.push(b as char); }
+        else { out.push_str(&format!("%{b:02X}")); }
+    }
+    out
+}
+
+pub fn percent_decode(s: &str) -> String {
+    let (bytes, mut out, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0);
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(v) = u8::from_str_radix(hex, 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn parse_query(query: &str) -> std::collections::BTreeMap<String, String> {
+    query.split('&').filter(|p| !p.is_empty()).map(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        (percent_decode(k), percent_decode(v))
+    }).collect()
+}
+
+/// Blocking HTTP/1.1 JSON request/response exchange over any local `Read + Write` stream.
+/// When `verify_content_length` is true, requires a matching `Content-Length` header.
+pub fn http1_exchange<S: std::io::Read + std::io::Write>(
+    stream: &mut S, method: &str, path_and_query: &str, auth_bearer: Option<&str>,
+    payload: &[u8], verify_content_length: bool,
+) -> std::io::Result<(u16, Vec<u8>)> {
+    let auth = auth_bearer.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+    let head = format!(
+        "{method} {path_and_query} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    if !payload.is_empty() { stream.write_all(payload)?; }
+    stream.flush()?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let pos = raw.windows(4).position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed HTTP response"))?;
+    let hdr = String::from_utf8_lossy(&raw[..pos]);
+    let code: u16 = hdr.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|s| s.parse().ok())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing HTTP status code"))?;
+    let body = &raw[pos + 4..];
+    if verify_content_length {
+        let expected: usize = hdr.lines().skip(1).find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+        }).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing Content-Length"))?;
+        if body.len() != expected {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated HTTP body"));
+        }
+    }
+    Ok((code, body.to_vec()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

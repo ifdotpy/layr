@@ -31,12 +31,12 @@ const FILE_BUDGETS: &[(&str, usize)] = &[
     ("crates/layr-cli/src/mcp.rs", 695),
     ("crates/layr-core/src/repo.rs", 5390),
     ("crates/layr-core/src/repo_merge.rs", 1050),
-    ("crates/layr-net/src/protocol.rs", 1930),
-    ("crates/layr-net/src/remote.rs", 2680),
+    ("crates/layr-net/src/protocol.rs", 1870),
+    ("crates/layr-net/src/remote.rs", 2550),
     ("crates/layr-node/src/erofs.rs", 1235),
 ];
 
-const TOTAL_PROD_LOC_BUDGET: usize = 69_735;
+const TOTAL_PROD_LOC_BUDGET: usize = 67_100;
 
 fn unraw(ident: &syn::Ident) -> String {
     let s = ident.to_string();
