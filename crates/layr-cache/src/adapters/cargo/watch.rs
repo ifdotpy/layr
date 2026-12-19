@@ -62,9 +62,20 @@ fn lex_join(base: &Path, rel: &str) -> PathBuf {
     out
 }
 
+fn cargo_profile_name(cache_dir: &Path, path: &Path) -> Option<String> {
+    let comps: Vec<&str> = path.strip_prefix(cache_dir).ok()?
+        .components().filter_map(|c| c.as_os_str().to_str()).collect();
+    if let Some(i) = comps.iter().position(|c| matches!(*c, ".fingerprint" | "build" | "deps" | "examples")) {
+        return i.checked_sub(1).map(|p| comps[p].to_owned());
+    }
+    (comps.len() >= 2).then(|| comps[comps.len() - 2].to_owned())
+}
+
 /// Bounded scan of `canon_root` for any `Cargo.toml` outside `seeded_dirs` (other workspaces or
-/// standalone packages in the same repo that could share a `--target-dir`). Records their package
-/// names in `colliding_pkgs` and returns `false` if any manifest/dir cannot be read or budget hits.
+/// standalone packages in the same repo that could share a `--target-dir`). Stays strictly inside
+/// `canon_root` (does not traverse symlinks to external trees), checks `is_file()` before reading
+/// so special files like FIFOs never stall verification, records colliding package names, and
+/// returns `false` if any manifest/dir cannot be read or the entry budget is reached.
 fn scan_repo_other_cargo_manifests(
     canon_root: &Path, seeded_dirs: &HashSet<PathBuf>, wctx: &WatchCtx<'_>, cache_dir: &Path,
 ) -> (HashSet<String>, bool) {
@@ -75,32 +86,38 @@ fn scan_repo_other_cargo_manifests(
         let Ok(rd) = fs::read_dir(&dir) else { complete = false; continue; };
         for entry in rd {
             budget += 1;
-            if budget > 20_000 { complete = false; break 'walk; }
+            if budget > 100_000 { complete = false; break 'walk; }
             let Ok(entry) = entry else { complete = false; continue; };
             let name = entry.file_name();
-            if name == ".git" || name == "node_modules" { continue; }
+            if name == ".git" { continue; }
             let p = entry.path();
             if p == cache_dir || p == wctx.ws_cache || wctx.is_managed_cache(&p) { continue; }
             if name == "Cargo.toml" {
                 if !seeded_dirs.contains(&dir) {
-                    match fs::read_to_string(&p).ok().and_then(|s| toml::from_str::<toml::Value>(&s).ok()) {
-                        Some(v) => { if let Some(pkg) = toml_pkg_name(&v) { colliding.insert(pkg.to_owned()); } }
-                        None => complete = false,
+                    match fs::metadata(&p) {
+                        Ok(m) if m.is_file() => match fs::read_to_string(&p).ok().and_then(|s| toml::from_str::<toml::Value>(&s).ok()) {
+                            Some(v) => { if let Some(pkg) = toml_pkg_name(&v) { colliding.insert(pkg.to_owned()); } }
+                            None => complete = false,
+                        },
+                        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+                        _ => complete = false,
                     }
                 }
                 continue;
             }
-            match fs::metadata(&p) {
-                Ok(m) if m.is_dir() => {
-                    let Ok(canon_d) = fs::canonicalize(&p) else { complete = false; continue; };
-                    if canon_d == cache_dir || wctx.is_managed_cache(&canon_d) || wctx.canon_cache.is_some_and(|c| canon_d.starts_with(c)) {
-                        continue;
-                    }
-                    if visited.insert(canon_d.clone()) { stack.push(canon_d); }
-                }
-                Ok(_) => {}
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
-                Err(_) => complete = false,
+            let Ok(ft) = entry.file_type() else { complete = false; continue; };
+            if ft.is_dir() {
+                if visited.insert(p.clone()) { stack.push(p); }
+            } else if ft.is_symlink()
+                && let Ok(canon_d) = fs::canonicalize(&p)
+                && canon_d.starts_with(canon_root)
+                && canon_d.is_dir()
+                && canon_d != cache_dir
+                && !wctx.is_managed_cache(&canon_d)
+                && !wctx.canon_cache.is_some_and(|c| canon_d.starts_with(c))
+                && visited.insert(canon_d.clone())
+            {
+                stack.push(canon_d);
             }
         }
     }
@@ -253,39 +270,61 @@ pub(super) fn collect_cargo_pkg_roots(wctx: &WatchCtx<'_>, cache_dir: &Path, wor
     let canon_norm = canon_root.to_string_lossy().replace('\\', "/");
     let canon_norm = canon_norm.trim_end_matches('/');
     // Map unit hashes to exact Cargo package names, record exact build-script hashes, and detect
-    // cross-workspace package ambiguity via build-script `PackageId` (`deps[..][0]`, stable across
-    // build/check/clippy/features/target-triples in one workspace, distinct across versions) and
-    // inconsistent build-script dependency presence (e.g. outer `build = false` + inner `build.rs`).
+    // cross-workspace ambiguity per `(profile_name, pkg)` via:
+    // 1. Multiple distinct `build-script-*.json` hashes sharing identical build configuration
+    //    `(profile_name, pkg, features, declared_features, target, profile_hash, rustflags, config)`
+    //    (separates external sibling workspaces of different versions while keeping `build+check`,
+    //    `clippy`, `--features`, `--target <triple>`, `links`-deps, and `--all-targets` warm).
+    // 2. Inconsistent build-script dependency presence (e.g. outer `build = false` + inner `build.rs`).
+    // 3. Test-only surviving units with no live `bin-*`/`lib-*`/`example-*` producer in that profile
+    //    (prevents an orphaned outer aggregate `.d` from certifying a subsequent inner test run).
     let mut hash_to_pkg: HashMap<String, Option<String>> = HashMap::new();
     let mut build_script_hashes: HashSet<String> = HashSet::new();
-    let mut bs_pkg_ids: HashMap<String, u64> = HashMap::new();
-    let (mut has_run_bs, mut non_script_without_bs, mut ambiguous_pkgs) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let mut seen_bs_cfg: HashMap<(String, String, String), String> = HashMap::new();
+    let mut has_run_bs: HashSet<(String, String)> = HashSet::new();
+    let mut non_script_without_bs: HashSet<(String, String)> = HashSet::new();
+    let mut has_test_unit: HashSet<(String, String)> = HashSet::new();
+    let mut has_non_test_unit: HashSet<(String, String)> = HashSet::new();
+    let mut ambiguous_profile_pkgs: HashSet<(String, String)> = HashSet::new();
     for (path, kind) in work {
         if !matches!(kind, CargoFileKind::FingerprintJson | CargoFileKind::Timestamp) { continue; }
         if let Some((pkg, hash)) = unit_pkg_and_hash_from_fingerprint(path) {
             if *kind == CargoFileKind::FingerprintJson
                 && let Some(fname) = path.file_name().and_then(|n| n.to_str())
+                && let Some(prof) = cargo_profile_name(cache_dir, path)
             {
                 let is_bs = fname.starts_with("build-script-");
                 let is_run = fname.starts_with("run-build-script-");
-                if is_bs { build_script_hashes.insert(hash.clone()); }
-                if is_run { has_run_bs.insert(pkg.clone()); }
-                if !is_bs
-                    && let Ok(raw) = fs::read_to_string(path)
-                    && let Ok(val) = serde_json::from_str::<Value>(&raw)
-                    && let Some(deps) = val.get("deps").and_then(Value::as_array)
-                {
-                    let mut saw_bs_dep = false;
-                    for dep in deps {
-                        if dep.get(1).and_then(Value::as_str).is_some_and(|n| n.starts_with("build_script_"))
-                            && let Some(pid) = dep.get(0).and_then(Value::as_u64)
-                        {
-                            saw_bs_dep = true;
-                            let cur = bs_pkg_ids.entry(pkg.clone()).or_insert(pid);
-                            if *cur != pid { ambiguous_pkgs.insert(pkg.clone()); }
-                        }
+                let pp = (prof, pkg.clone());
+                if is_bs {
+                    build_script_hashes.insert(hash.clone());
+                    if let Ok(raw) = fs::read_to_string(path)
+                        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+                    {
+                        let cfg_key = format!(
+                            "{}|{}|{}|{}|{}|{}",
+                            val.get("features").unwrap_or(&Value::Null),
+                            val.get("declared_features").unwrap_or(&Value::Null),
+                            val.get("target").unwrap_or(&Value::Null),
+                            val.get("profile").unwrap_or(&Value::Null),
+                            val.get("rustflags").unwrap_or(&Value::Null),
+                            val.get("config").unwrap_or(&Value::Null),
+                        );
+                        let prev = seen_bs_cfg.entry((pp.0.clone(), pp.1.clone(), cfg_key)).or_insert_with(|| hash.clone());
+                        if *prev != hash { ambiguous_profile_pkgs.insert(pp.clone()); }
                     }
-                    if !is_run && !saw_bs_dep { non_script_without_bs.insert(pkg.clone()); }
+                } else if is_run {
+                    has_run_bs.insert(pp);
+                } else {
+                    if fname.starts_with("test-") { has_test_unit.insert(pp.clone()); }
+                    else { has_non_test_unit.insert(pp.clone()); }
+                    if let Ok(raw) = fs::read_to_string(path)
+                        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+                        && let Some(deps) = val.get("deps").and_then(Value::as_array)
+                        && !deps.iter().any(|d| d.get(1).and_then(Value::as_str).is_some_and(|n| n.starts_with("build_script_")))
+                    {
+                        non_script_without_bs.insert(pp);
+                    }
                 }
             }
             hash_to_pkg.entry(hash)
@@ -293,8 +332,10 @@ pub(super) fn collect_cargo_pkg_roots(wctx: &WatchCtx<'_>, cache_dir: &Path, wor
                 .or_insert(Some(pkg));
         }
     }
-    for pkg in &has_run_bs {
-        if non_script_without_bs.contains(pkg) { ambiguous_pkgs.insert(pkg.clone()); }
+    for pp in &has_run_bs {
+        if non_script_without_bs.contains(pp) || (has_test_unit.contains(pp) && !has_non_test_unit.contains(pp)) {
+            ambiguous_profile_pkgs.insert(pp.clone());
+        }
     }
     let (mut map, mut dir_pkgs) = (BTreeMap::<String, PkgScope>::new(), HashMap::<PathBuf, Option<(String, PkgRoot)>>::new());
     let (ws_has_manifest, mut ws_complete, seeded_dirs) = seed_workspace_pkg_roots(&ws_base, canon_root, wctx, &mut map);
@@ -303,8 +344,10 @@ pub(super) fn collect_cargo_pkg_roots(wctx: &WatchCtx<'_>, cache_dir: &Path, wor
     } else {
         (HashSet::new(), true)
     };
-    let (mut abs_pkg_roots, mut abs_paths, mut unit_abs_proved) = (HashMap::<String, Vec<PkgRoot>>::new(), HashSet::<PathBuf>::new(), HashSet::<String>::new());
-    let mut unit_deps: Vec<(String, Option<String>, bool, String)> = Vec::new();
+    let mut abs_pkg_roots: HashMap<(String, String), Vec<PkgRoot>> = HashMap::new();
+    let mut abs_paths: HashSet<(String, PathBuf)> = HashSet::new();
+    let mut unit_abs_proved: HashSet<(String, String)> = HashSet::new();
+    let mut unit_deps: Vec<(String, String, Option<String>, bool, String)> = Vec::new();
     let is_cache = |p: &Path| p.starts_with(cache_dir) || p.starts_with(&wctx.ws_cache) || wctx.canon_cache.is_some_and(|c| p.starts_with(c));
     let abs_cand = |tok: &str, norm: &str| -> Option<PathBuf> {
         if let Some(r) = wctx.strip_ws_prefix(norm)
@@ -317,11 +360,12 @@ pub(super) fn collect_cargo_pkg_roots(wctx: &WatchCtx<'_>, cache_dir: &Path, wor
         let b = tok.as_bytes();
         b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && !matches!(b.get(2), Some(b'/' | b'\\'))
     };
-    // Pass 1: gather positive absolute-path evidence from ALL `.d` files (including `<profile>/<name>.d`).
+    // Pass 1: gather positive per-profile-name absolute-path evidence from ALL `.d` files
+    // (including `<profile>/<name>.d` and `<triple>/<profile>/<name>.d`).
     // Any absolute workspace path outside `seeded_dirs` proves this target dir was built by another workspace.
     for (path, kind) in work {
         if *kind != CargoFileKind::DepInfo { continue; }
-        let Ok(text) = fs::read_to_string(path) else { continue };
+        let (Some(prof), Ok(text)) = (cargo_profile_name(cache_dir, path), fs::read_to_string(path)) else { continue };
         let unit_info = unit_pkg_and_hash_from_fingerprint(path);
         let in_build_dir = unit_info.is_some() && path.parent().and_then(Path::parent).and_then(Path::file_name).is_some_and(|n| n == "build");
         let (pkg, dep_hash) = match unit_info {
@@ -344,21 +388,24 @@ pub(super) fn collect_cargo_pkg_roots(wctx: &WatchCtx<'_>, cache_dir: &Path, wor
                     let canon_d = if rel.is_empty() { canon_root.to_path_buf() } else { canon_root.join(rel) };
                     if !seeded_dirs.contains(&canon_d) { ws_complete = false; }
                 }
-                let ar = abs_pkg_roots.entry(found_pkg.clone()).or_default();
+                let ar = abs_pkg_roots.entry((prof.clone(), found_pkg.clone())).or_default();
                 if !ar.contains(&found_root) { ar.push(found_root.clone()); }
                 let scope = map.entry(found_pkg).or_insert_with(|| PkgScope { roots: Vec::new(), complete: ws_complete });
                 if !scope.roots.contains(&found_root) { scope.roots.push(found_root); }
             }
-            abs_paths.insert(cand);
+            abs_paths.insert((prof.clone(), cand));
             false
         });
-        if let Some(pkg) = pkg { unit_deps.push((pkg, dep_hash, in_build_dir, text)); }
+        if let Some(pkg) = pkg { unit_deps.push((prof, pkg, dep_hash, in_build_dir, text)); }
     }
-    // Pass 2: verify each unit `.d` file against absolute evidence, repo-wide manifest uniqueness,
-    // and build-script package-id consistency rather than trusting guessed-workspace relative paths alone.
-    for (pkg, dep_hash, in_build_dir, text) in unit_deps {
+    // Pass 2: verify each unit `.d` file against same-profile-name absolute evidence, repo-wide
+    // manifest uniqueness, and build-script config consistency. Non-build-script relative paths
+    // (such as `tests/*.rs` or `benches/*.rs`) are accepted when they resolve inside an already
+    // proven root for `(prof, pkg)` and the package name is unique across the repository.
+    for (prof, pkg, dep_hash, in_build_dir, text) in unit_deps {
         let is_build_script_dep = in_build_dir || dep_hash.as_deref().is_some_and(|h| build_script_hashes.contains(h));
-        let rel_blocked = !ws_has_manifest || !repo_scan_complete || colliding_pkgs.contains(&pkg) || ambiguous_pkgs.contains(&pkg);
+        let pp = (prof.clone(), pkg.clone());
+        let rel_blocked = !ws_has_manifest || !repo_scan_complete || colliding_pkgs.contains(&pkg) || ambiguous_profile_pkgs.contains(&pp);
         let (mut found_for_dep, mut found_abs, mut saw_rel, mut rel_proved) = (false, false, false, false);
         for_each_makefile_prereq(&text, |tok| {
             if is_env_tok(tok) { return false; }
@@ -370,30 +417,38 @@ pub(super) fn collect_cargo_pkg_roots(wctx: &WatchCtx<'_>, cache_dir: &Path, wor
             if is_cache(&cand) { return false; }
             if !is_abs {
                 saw_rel = true;
-                if rel_blocked || !abs_paths.contains(&cand) || !cand.exists() { return false; }
-                rel_proved = true;
+                if rel_blocked || !cand.exists() { return false; }
+                if is_build_script_dep && !abs_paths.contains(&(prof.clone(), cand.clone())) { return false; }
+                if abs_paths.contains(&(prof.clone(), cand.clone())) { rel_proved = true; }
             }
             let dir = if cand.is_dir() { Some(cand.as_path()) } else { cand.parent() };
             if let Some(d) = dir
                 && let Some((found_pkg, found_root)) = resolve_dir_pkg(d, canon_root, wctx.canon_cache, &mut dir_pkgs)
                 && found_pkg == pkg
-                && (is_abs || abs_pkg_roots.get(&pkg).is_some_and(|rs| rs.contains(&found_root)))
+                && (is_abs || abs_pkg_roots.get(&pp).is_some_and(|rs| rs.contains(&found_root)))
             {
                 found_for_dep = true;
                 if is_abs { found_abs = true; }
             }
             false
         });
-        if found_abs && !saw_rel { unit_abs_proved.insert(pkg.clone()); }
+        if found_abs && !saw_rel { unit_abs_proved.insert(pp); }
         if (!found_for_dep && !is_build_script_dep) || (is_build_script_dep && saw_rel && !rel_proved) {
             map.entry(pkg).or_default().complete = false;
         }
     }
+    let abs_only_pkgs: HashSet<&str> = unit_abs_proved.iter().map(|(_, p)| p.as_str()).collect();
+    for pp in &ambiguous_profile_pkgs {
+        if !unit_abs_proved.contains(pp) {
+            map.entry(pp.1.clone()).or_default().complete = false;
+        }
+    }
+    let proved_pkgs: HashSet<&str> = abs_pkg_roots.keys().map(|(_, p)| p.as_str()).collect();
     for (pkg, scope) in &mut map {
-        let needs_ws_unique = !unit_abs_proved.contains(pkg);
+        let needs_ws_unique = !abs_only_pkgs.contains(pkg.as_str());
         if !ws_complete
-            || !abs_pkg_roots.contains_key(pkg)
-            || (needs_ws_unique && (!repo_scan_complete || colliding_pkgs.contains(pkg) || ambiguous_pkgs.contains(pkg)))
+            || !proved_pkgs.contains(pkg.as_str())
+            || (needs_ws_unique && (!repo_scan_complete || colliding_pkgs.contains(pkg)))
         {
             scope.complete = false;
         }
