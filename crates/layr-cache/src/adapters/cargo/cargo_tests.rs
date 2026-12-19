@@ -521,4 +521,68 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     fs::write(u_root.join("run-build-script-b.json"), r#"{"local":[{"Precalculated":"1700000000.0s (src/lib.rs)"}]}"#).unwrap();
     assert_eq!(CargoAdapter.verify_unbumpable(&ctx, &[], &["ports/etcher/native-sink.js".into()]).unwrap().len(), 1);
     assert!(!u_root.exists());
+
+    // 7. Distinct Cargo package names `dup-pkg` vs `dup_pkg` must NOT collide on `-`/`_` normalization:
+    // if `dup-pkg` has shared sources inside `dup_pkg/`, its root remains unknown and fails closed.
+    fs::create_dir_all(ws.join("crates/dup_a")).unwrap();
+    fs::create_dir_all(ws.join("crates/dup_b/src")).unwrap();
+    fs::write(ws.join("crates/dup_a/Cargo.toml"), "[package]\nname = \"dup-pkg\"\n").unwrap();
+    fs::write(ws.join("crates/dup_b/Cargo.toml"), "[package]\nname = \"dup_pkg\"\n").unwrap();
+    std::os::unix::fs::symlink("../../shared/link", ws.join("crates/dup_a/link")).unwrap();
+    let u_dup_pre = cache.join("debug/.fingerprint/dup-pkg-6666666666666666");
+    let u_dup_dot = cache.join("debug/.fingerprint/dup-pkg-7777777777777777");
+    fs::create_dir_all(&u_dup_pre).unwrap();
+    fs::create_dir_all(&u_dup_dot).unwrap();
+    fs::create_dir_all(cache.join("debug/build/dup-pkg-6666666666666666")).unwrap();
+    fs::write(cache.join("debug/build/dup-pkg-6666666666666666/build-script-build.d"), format!("b: {}/crates/dup_b/src/build.rs\n", ws.display())).unwrap();
+    fs::write(cache.join("debug/deps/demo-6666666666666666.d"), format!("demo: {}/crates/dup_b/src/main.rs\n", ws.display())).unwrap();
+    fs::write(u_dup_pre.join("run-build-script-b.json"), r#"{"local":[{"Precalculated":"1700000000.0s (src/main.rs)"}]}"#).unwrap();
+    fs::write(u_dup_dot.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    let w_dup = CargoAdapter.verify_unbumpable(&ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(!w_dup.is_empty() && !u_dup_pre.exists() && !u_dup_dot.exists(), "colliding `-`/`_` package must fail closed: {w_dup:?}");
+
+    // 8. Nested member precise file watch (`src/lib.rs` and BinDepKind::Package) must NOT falsely
+    // invalidate on unrelated sibling changes inside the same package (`crates/prec/images/pic`).
+    fs::create_dir_all(ws.join("crates/prec/src")).unwrap();
+    fs::create_dir_all(ws.join("crates/prec/images")).unwrap();
+    fs::write(ws.join("crates/prec/Cargo.toml"), "[package]\nname = \"prec\"\n").unwrap();
+    fs::write(ws.join("crates/prec/src/lib.rs"), "").unwrap();
+    let u_prec = cache.join("debug/.fingerprint/prec-8888888888888888");
+    fs::create_dir_all(&u_prec).unwrap();
+    fs::write(cache.join("debug/deps/libprec-8888888888888888.d"), format!("libprec.rlib: {}/crates/prec/src/lib.rs\n", ws.display())).unwrap();
+    fs::write(u_prec.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["src/lib.rs"]}}]}"#).unwrap();
+    fs::write(u_prec.join("dep-lib-prec"), {
+        let mut d = Vec::new();
+        d.extend_from_slice(&1u32.to_le_bytes()); d.extend_from_slice(b"\xff\x01");
+        d.extend_from_slice(&1u32.to_le_bytes()); d.push(0); // BinDepKind::Package
+        d.extend_from_slice(&(10u32).to_le_bytes()); d.extend_from_slice(b"src/lib.rs"); d.push(0);
+        d.extend_from_slice(&0u32.to_le_bytes()); d
+    }).unwrap();
+    assert!(CargoAdapter.verify_unbumpable(&ctx, &["crates/prec/images/pic".into()], &[]).unwrap().is_empty());
+    assert!(u_prec.exists(), "precise file watch must not invalidate on unrelated sibling in same package");
+
+    // 9. Managed Layr cache symlink (`ws/target -> cache`) must be skipped (not walked as package content)
+    // and converging symlink DAG must visit each directory once (linear work, not exponential).
+    std::os::unix::fs::symlink(&cache, ws.join("target")).unwrap();
+    let dag = root.0.join("dag");
+    for i in 0..=16 { fs::create_dir_all(dag.join(format!("l{i}"))).unwrap(); }
+    for i in 0..16 {
+        let next = dag.join(format!("l{}", i + 1));
+        std::os::unix::fs::symlink(&next, dag.join(format!("l{i}/a"))).unwrap();
+        std::os::unix::fs::symlink(&next, dag.join(format!("l{i}/b"))).unwrap();
+    }
+    let canon_ws = fs::canonicalize(&ws).unwrap();
+    let canon_cache = fs::canonicalize(&cache).unwrap();
+    let unb = vec!["unrelated/x".to_owned()];
+    let wctx = super::WatchCtx {
+        root: &ws, canon_root: Some(&canon_ws), canon_cache: Some(&canon_cache),
+        ws_cache: ws.join("target"), new_prefix: &ws.to_string_lossy(), old_prefix: None,
+        new_norm: ws.to_string_lossy().replace('\\', "/"), old_norm: None, ws_rel: None, unbumpable: &unb,
+    };
+    let mut dir_cache = std::collections::HashMap::new();
+    let mut state = super::WalkState { dir_cache: &mut dir_cache, visited: std::collections::HashSet::new(), budget: 0 };
+    let canon_dag = fs::canonicalize(dag.join("l0")).unwrap();
+    assert_eq!(super::trace_path_to_workspace(&canon_dag, ".", &wctx, &mut state, 0), None);
+    assert!(state.visited.len() <= 17 && state.budget <= 40, "converging DAG must be O(N): visited={} budget={}", state.visited.len(), state.budget);
+    assert_eq!(super::trace_path_to_workspace(&canon_ws, "target", &wctx, &mut state, 0), None, "managed cache symlink must not walk target/");
 }

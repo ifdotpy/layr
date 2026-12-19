@@ -22,7 +22,7 @@ use super::{
     unknown_toolchain, workspace_version, CacheAdapter,
     MtimeUnavailable, RelocateContext, RelocateReport, CACHE_META_FILE,
 };
-use crate::cache_common::{dep_matches_unbumpable, find_makefile_rule_colon, path_overlaps_unbumpable, symlink_chain_hits, tokenize_makefile_prereqs};
+use crate::cache_common::{dep_matches_unbumpable, find_makefile_rule_colon, is_abs_dep_path, is_unbumpable_or_ancestor, path_overlaps_unbumpable, symlink_chain_hits, tokenize_makefile_prereqs};
 
 /// Relocates Cargo `.d` dep-info files and `.fingerprint/*/*.json` files when a warm
 /// `target/` directory is materialized into a new line path.
@@ -227,8 +227,11 @@ impl CacheAdapter for CargoAdapter {
             root: &ctx.new_root,
             canon_root: canon_root.as_deref(),
             canon_cache: canon_cache.as_deref(),
+            ws_cache: ctx.new_root.join(ctx.cache_rel_path.trim_matches('/')),
             new_prefix: &new_prefix,
             old_prefix: old_prefix.as_deref(),
+            new_norm: new_prefix.replace('\\', "/"),
+            old_norm: old_prefix.as_deref().map(|o| o.replace('\\', "/")),
             ws_rel: ws_rel.as_deref(),
             unbumpable: &all_links,
         };
@@ -238,7 +241,7 @@ impl CacheAdapter for CargoAdapter {
         let mut hits: Vec<(Vec<PathBuf>, String, String, bool)> = Vec::new();
         for (path, kind) in &work {
             let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let unit_pkg = unit_pkg_from_fingerprint(path);
+            let unit_pkg = unit_pkg_and_hash_from_fingerprint(path).map(|(p, _)| p);
             let roots = unit_pkg.as_deref().and_then(|p| pkg_roots.get(p)).map(Vec::as_slice);
             match kind {
                 CargoFileKind::DepInfo => {
@@ -534,15 +537,18 @@ fn target_already_in_dep(root: &Path, link_rel: &str, text: &str, new_prefix: &s
     dep_info_hits(text, root, new_prefix, old_prefix, ws_rel, &[rel]).is_some()
 }
 
-fn unit_pkg_from_fingerprint(path: &Path) -> Option<String> {
+fn unit_pkg_and_hash_from_fingerprint(path: &Path) -> Option<(String, String)> {
     let parent = path.parent()?;
     let pname = parent.file_name()?.to_str()?;
     // Cargo 1.100: build/<pkg>/<hash>/fingerprint/<file> or build/<pkg>/<hash>/out/<file>
     if matches!(pname, "fingerprint" | "out") {
-        return parent.parent()?.parent()?.file_name()?.to_str().map(|s| s.replace('-', "_"));
+        let hash_dir = parent.parent()?;
+        let hash = hash_dir.file_name()?.to_str()?;
+        let pkg = hash_dir.parent()?.file_name()?.to_str()?;
+        return (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| (pkg.to_owned(), hash.to_owned()));
     }
-    // Classic: .fingerprint/<pkg>-<hash>/<file>
-    split_cargo_unit_hash(pname).map(|(p, _)| p.replace('-', "_"))
+    // Classic: .fingerprint/<pkg>-<hash>/<file> or build/<pkg>-<hash>/<file>
+    split_cargo_unit_hash(pname).map(|(p, h)| (p.to_owned(), h.to_owned()))
 }
 
 fn package_fingerprint_dirs(cache_dir: &Path, fp_file: &Path, pkg: &str) -> Vec<PathBuf> {
@@ -556,11 +562,10 @@ fn package_fingerprint_dirs(cache_dir: &Path, fp_file: &Path, pkg: &str) -> Vec<
 }
 
 fn package_fingerprint_dirs_in(cache_dir: &Path, profile: &Path, pkg: &str) -> Vec<PathBuf> {
-    let norm = |s: &str| s.replace('-', "_");
     let mut found = Vec::new();
     if let Ok(rd) = fs::read_dir(profile.join("build")) {
         for entry in rd.flatten() {
-            if norm(&entry.file_name().to_string_lossy()) == pkg && let Ok(hashes) = fs::read_dir(entry.path()) {
+            if entry.file_name().to_str() == Some(pkg) && let Ok(hashes) = fs::read_dir(entry.path()) {
                 for h in hashes.flatten() {
                     let fp = h.path().join("fingerprint");
                     if fp.is_dir() && fp.starts_with(cache_dir) { found.push(fp); }
@@ -570,7 +575,7 @@ fn package_fingerprint_dirs_in(cache_dir: &Path, profile: &Path, pkg: &str) -> V
     }
     if let Ok(rd) = fs::read_dir(profile.join(".fingerprint")) {
         for entry in rd.flatten() {
-            if let Some((p, _)) = split_cargo_unit_hash(&entry.file_name().to_string_lossy()) && norm(p) == pkg && entry.path().is_dir() && entry.path().starts_with(cache_dir) {
+            if let Some((p, _)) = split_cargo_unit_hash(&entry.file_name().to_string_lossy()) && p == pkg && entry.path().is_dir() && entry.path().starts_with(cache_dir) {
                 found.push(entry.path());
             }
         }
@@ -585,24 +590,20 @@ pub(super) struct WatchCtx<'a> {
     pub root: &'a Path,
     pub canon_root: Option<&'a Path>,
     pub canon_cache: Option<&'a Path>,
+    pub ws_cache: PathBuf,
     pub new_prefix: &'a str,
     pub old_prefix: Option<&'a str>,
+    pub new_norm: String,
+    pub old_norm: Option<String>,
     pub ws_rel: Option<&'a str>,
     pub unbumpable: &'a [String],
 }
 
-pub(super) fn is_abs_dep_path(p: &str) -> bool {
-    let b = p.as_bytes();
-    p.starts_with('/') || p.starts_with("\\\\") || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\'))
-}
-
-fn manifest_package_name(dir: &Path, cache: &mut HashMap<PathBuf, Option<String>>) -> Option<String> {
-    if let Some(cached) = cache.get(dir) { return cached.clone(); }
-    let name = fs::read_to_string(dir.join("Cargo.toml")).ok()
-        .and_then(|s| toml::from_str::<toml::Value>(&s).ok())
-        .and_then(|v| v.get("package")?.get("name")?.as_str().map(|n| n.replace('-', "_")));
-    cache.insert(dir.to_path_buf(), name.clone());
-    name
+impl WatchCtx<'_> {
+    fn strip_ws_prefix<'a>(&self, norm: &'a str) -> Option<&'a str> {
+        norm.strip_prefix(&self.new_norm).and_then(|r| r.strip_prefix('/'))
+            .or_else(|| self.old_norm.as_deref().and_then(|o| norm.strip_prefix(o)).and_then(|r| r.strip_prefix('/')))
+    }
 }
 
 fn lex_join(base: &Path, rel: &str) -> PathBuf {
@@ -613,56 +614,74 @@ fn lex_join(base: &Path, rel: &str) -> PathBuf {
     out
 }
 
+fn resolve_dir_pkg(
+    dir: &Path, canon_root: &Path, canon_cache: Option<&Path>,
+    cache: &mut HashMap<PathBuf, Option<(String, PkgRoot)>>,
+) -> Option<(String, PkgRoot)> {
+    let mut visited = Vec::new();
+    let (mut cur, mut result) = (Some(dir), None);
+    for _ in 0..32 {
+        let Some(d) = cur else { break };
+        if let Some(hit) = cache.get(d) { result = hit.clone(); break; }
+        visited.push(d.to_path_buf());
+        if d.join("Cargo.toml").is_file() {
+            result = fs::read_to_string(d.join("Cargo.toml")).ok()
+                .and_then(|s| toml::from_str::<toml::Value>(&s).ok())
+                .and_then(|v| v.get("package")?.get("name")?.as_str().map(str::to_owned))
+                .and_then(|name| {
+                    let canon_d = fs::canonicalize(d).ok()?;
+                    if canon_cache.is_some_and(|c| canon_d.starts_with(c)) { return None; }
+                    let root = match canon_d.strip_prefix(canon_root) {
+                        Ok(rel) => PkgRoot::Workspace(rel.to_string_lossy().replace('\\', "/")),
+                        Err(_) => PkgRoot::External(canon_d),
+                    };
+                    Some((name, root))
+                });
+            break;
+        }
+        cur = d.parent();
+    }
+    for d in visited { cache.insert(d, result.clone()); }
+    result
+}
+
 fn collect_cargo_pkg_roots(wctx: &WatchCtx<'_>, cache_dir: &Path, work: &[(PathBuf, CargoFileKind)]) -> BTreeMap<String, Vec<PkgRoot>> {
     let Some(canon_root) = wctx.canon_root else { return BTreeMap::new() };
-    let new_norm = wctx.new_prefix.replace('\\', "/");
-    let old_norm = wctx.old_prefix.map(|o| o.replace('\\', "/"));
     let ws_base = wctx.ws_rel.map_or_else(|| wctx.root.to_path_buf(), |w| wctx.root.join(w));
-    // Map classic `.fingerprint/<pkg>-<16hex>` hashes to package names so renamed binaries resolve accurately.
+    // Map unit hashes to exact Cargo package names (both classic `.fingerprint/<pkg>-<hash>` and 1.100 `build/<pkg>/<hash>/fingerprint`).
     let mut hash_to_pkg: HashMap<String, Option<String>> = HashMap::new();
     for (path, kind) in work {
         if !matches!(kind, CargoFileKind::FingerprintJson | CargoFileKind::Timestamp) { continue; }
-        let Some(parent) = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) else { continue };
-        if let Some((pkg, hash)) = split_cargo_unit_hash(parent) {
-            let norm = pkg.replace('-', "_");
-            hash_to_pkg.entry(hash.to_owned())
-                .and_modify(|cur| { if cur.as_deref() != Some(norm.as_str()) { *cur = None; } })
-                .or_insert(Some(norm));
+        if let Some((pkg, hash)) = unit_pkg_and_hash_from_fingerprint(path) {
+            hash_to_pkg.entry(hash)
+                .and_modify(|cur| { if cur.as_deref() != Some(pkg.as_str()) { *cur = None; } })
+                .or_insert(Some(pkg));
         }
     }
-    let (mut map, mut names) = (BTreeMap::<String, Vec<PkgRoot>>::new(), HashMap::<PathBuf, Option<String>>::new());
+    let (mut map, mut dir_pkgs) = (BTreeMap::<String, Vec<PkgRoot>>::new(), HashMap::<PathBuf, Option<(String, PkgRoot)>>::new());
     for (path, kind) in work {
         if *kind != CargoFileKind::DepInfo { continue; }
-        let pkg = unit_pkg_from_fingerprint(path).or_else(|| {
-            let stem = path.file_stem()?.to_str()?;
-            if let Some((_, hash)) = split_cargo_unit_hash(stem) && let Some(Some(p)) = hash_to_pkg.get(hash) { return Some(p.clone()); }
-            let s = split_cargo_unit_hash(stem).map_or(stem, |(p, _)| p);
-            Some(s.strip_prefix("lib").unwrap_or(s).replace('-', "_"))
+        let pkg = unit_pkg_and_hash_from_fingerprint(path).map(|(p, _)| p).or_else(|| {
+            let (_, hash) = split_cargo_unit_hash(path.file_stem()?.to_str()?)?;
+            hash_to_pkg.get(hash).and_then(Clone::clone)
         });
         let (Some(pkg), Ok(text)) = (pkg, fs::read_to_string(path)) else { continue };
         for_each_makefile_prereq(&text, |tok| {
             let b = tok.as_bytes();
             if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && !matches!(b.get(2), Some(b'/' | b'\\')) { return false; }
-            let norm = tok.replace('\\', "/");
-            let cand = if let Some(r) = norm.strip_prefix(&new_norm).and_then(|r| r.strip_prefix('/')) { lex_join(wctx.root, r) }
-                else if let Some(r) = old_norm.as_deref().and_then(|o| norm.strip_prefix(o)).and_then(|r| r.strip_prefix('/')) { lex_join(wctx.root, r) }
+            let norm: std::borrow::Cow<'_, str> = if tok.contains('\\') { tok.replace('\\', "/").into() } else { tok.into() };
+            let cand = if let Some(r) = wctx.strip_ws_prefix(&norm) { lex_join(wctx.root, r) }
                 else if is_abs_dep_path(tok) { PathBuf::from(tok) }
                 else { lex_join(&ws_base, &norm) };
-            if cand.starts_with(cache_dir) || wctx.canon_cache.is_some_and(|c| cand.starts_with(c)) { return false; }
-            let mut cur = cand.parent();
-            for _ in 0..32 {
-                let Some(d) = cur else { break };
-                if !d.join("Cargo.toml").is_file() { cur = d.parent(); continue; }
-                if manifest_package_name(d, &mut names).as_deref() == Some(pkg.as_str()) && let Ok(canon_d) = fs::canonicalize(d) {
-                    if wctx.canon_cache.is_some_and(|c| canon_d.starts_with(c)) { break; }
-                    let found = match canon_d.strip_prefix(canon_root) {
-                        Ok(rel) => PkgRoot::Workspace(rel.to_string_lossy().replace('\\', "/")),
-                        Err(_) => PkgRoot::External(canon_d),
-                    };
-                    let entry = map.entry(pkg.clone()).or_default();
-                    if !entry.contains(&found) { entry.push(found); }
-                }
-                break;
+            if cand.starts_with(cache_dir) || cand.starts_with(&wctx.ws_cache) || wctx.canon_cache.is_some_and(|c| cand.starts_with(c)) {
+                return false;
+            }
+            if let Some(parent) = cand.parent()
+                && let Some((found_pkg, found_root)) = resolve_dir_pkg(parent, canon_root, wctx.canon_cache, &mut dir_pkgs)
+                && found_pkg == pkg
+            {
+                let entry = map.entry(pkg.clone()).or_default();
+                if !entry.contains(&found_root) { entry.push(found_root); }
             }
             false
         });
@@ -682,13 +701,19 @@ fn push_path_components(p: &Path, base: &mut PathBuf, queue: &mut std::collectio
     }
 }
 
-/// Trace `base/rel` hop-by-hop (up to 16 symlink hops) and check whether any traversed path,
+struct WalkState<'a> {
+    dir_cache: &'a mut HashMap<PathBuf, Option<String>>,
+    visited: HashSet<PathBuf>,
+    budget: usize,
+}
+
+/// Trace `base/rel` hop-by-hop (up to 16 symlink hops) and check whether any traversed component,
 /// resolved target, or symlink inside a resolved directory overlaps `wctx.unbumpable` inside
-/// `canon_root` (fail-closed on unreadable/cyclic links or >20k directory entries).
+/// `canon_root` (fail-closed on unreadable/cyclic links, depth > 32, or > 20k combined entries).
 fn trace_path_to_workspace(
-    base: &Path, rel: &str, wctx: &WatchCtx<'_>, dir_cache: &mut HashMap<PathBuf, Option<String>>,
-    in_progress: &mut Vec<PathBuf>,
+    base: &Path, rel: &str, wctx: &WatchCtx<'_>, state: &mut WalkState<'_>, depth: usize,
 ) -> Option<String> {
+    if depth > 32 { return Some(wctx.unbumpable[0].clone()); }
     let Some(canon_root) = wctx.canon_root else { return Some(wctx.unbumpable[0].clone()) };
     let mut cur = base.to_path_buf();
     let mut queue: std::collections::VecDeque<String> = rel.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").map(str::to_owned).collect();
@@ -696,7 +721,11 @@ fn trace_path_to_workspace(
     let check_in_root = |p: &Path, at_end: bool| -> Option<String> {
         let s = p.strip_prefix(canon_root).ok()?.to_string_lossy().replace('\\', "/");
         if s.is_empty() { return at_end.then(|| wctx.unbumpable[0].clone()); }
-        path_overlaps_unbumpable(&s, wctx.unbumpable, false).map(str::to_owned)
+        if at_end {
+            path_overlaps_unbumpable(&s, wctx.unbumpable, false).map(str::to_owned)
+        } else {
+            is_unbumpable_or_ancestor(&s, wctx.unbumpable).map(str::to_owned)
+        }
     };
     if let Some(hit) = check_in_root(&cur, queue.is_empty()) { return Some(hit); }
     while let Some(seg) = queue.pop_front() {
@@ -726,46 +755,42 @@ fn trace_path_to_workspace(
             Err(_) => return Some(wctx.unbumpable[0].clone()),
         }
     }
+    if wctx.canon_cache.is_some_and(|c| cur == c) { return None; }
     if fs::symlink_metadata(&cur).is_ok_and(|m| m.is_dir()) {
-        return dir_symlinks_hit(&cur, wctx, dir_cache, in_progress);
+        return dir_symlinks_hit(&cur, wctx, state, depth);
     }
     None
 }
 
-fn dir_symlinks_hit(
-    dir: &Path, wctx: &WatchCtx<'_>, cache: &mut HashMap<PathBuf, Option<String>>, in_progress: &mut Vec<PathBuf>,
-) -> Option<String> {
-    if in_progress.iter().any(|p| p == dir) { return None; }
-    if in_progress.is_empty() && let Some(cached) = cache.get(dir) { return cached.clone(); }
-    in_progress.push(dir.to_path_buf());
-    let (mut stack, mut seen, mut hit) = (vec![dir.to_path_buf()], 0usize, None);
+fn dir_symlinks_hit(dir: &Path, wctx: &WatchCtx<'_>, state: &mut WalkState<'_>, depth: usize) -> Option<String> {
+    if depth == 0 && let Some(cached) = state.dir_cache.get(dir) { return cached.clone(); }
+    if !state.visited.insert(dir.to_path_buf()) { return None; }
+    let (mut stack, mut hit) = (vec![dir.to_path_buf()], None);
     'walk: while let Some(d) = stack.pop() {
         let Ok(rd) = fs::read_dir(&d) else { hit = Some(wctx.unbumpable[0].clone()); break; };
         for entry in rd {
-            seen += 1;
-            if seen > 20_000 { hit = Some(wctx.unbumpable[0].clone()); break 'walk; }
+            state.budget += 1;
+            if state.budget > 20_000 { hit = Some(wctx.unbumpable[0].clone()); break 'walk; }
             let Ok(entry) = entry else { hit = Some(wctx.unbumpable[0].clone()); break 'walk; };
             let Ok(ft) = entry.file_type() else { hit = Some(wctx.unbumpable[0].clone()); break 'walk; };
             let p = entry.path();
             if ft.is_symlink() {
-                if let Some(u) = trace_path_to_workspace(&d, &entry.file_name().to_string_lossy(), wctx, cache, in_progress) {
+                if let Some(u) = trace_path_to_workspace(&d, &entry.file_name().to_string_lossy(), wctx, state, depth + 1) {
                     hit = Some(u);
                     break 'walk;
                 }
-            } else if ft.is_dir() && entry.file_name() != ".git" && wctx.canon_cache.is_none_or(|c| p != c) {
+            } else if ft.is_dir() && entry.file_name() != ".git" && wctx.canon_cache.is_none_or(|c| p != c) && state.visited.insert(p.clone()) {
                 stack.push(p);
             }
         }
     }
-    in_progress.pop();
-    if in_progress.is_empty() { cache.insert(dir.to_path_buf(), hit.clone()); }
+    if depth == 0 { state.dir_cache.insert(dir.to_path_buf(), hit.clone()); }
     hit
 }
 
 pub(super) fn roots_rel_hits(roots: &[PkgRoot], rel: &str, wctx: &WatchCtx<'_>, dir_cache: &mut HashMap<PathBuf, Option<String>>) -> Option<String> {
     let Some(canon_root) = wctx.canon_root else { return Some(wctx.unbumpable[0].clone()) };
     let q = if rel.is_empty() { "." } else { rel };
-    let mut in_progress = Vec::new();
     for r in roots {
         let base = match r {
             PkgRoot::Workspace(b) => {
@@ -774,27 +799,24 @@ pub(super) fn roots_rel_hits(roots: &[PkgRoot], rel: &str, wctx: &WatchCtx<'_>, 
             }
             PkgRoot::External(ext_dir) => ext_dir.clone(),
         };
-        if let Some(u) = trace_path_to_workspace(&base, q, wctx, dir_cache, &mut in_progress) { return Some(u); }
+        let mut state = WalkState { dir_cache, visited: HashSet::new(), budget: 0 };
+        if let Some(u) = trace_path_to_workspace(&base, q, wctx, &mut state, 0) { return Some(u); }
     }
     None
 }
 
 pub(super) fn trace_abs_hit(p: &str, wctx: &WatchCtx<'_>, dir_cache: &mut HashMap<PathBuf, Option<String>>) -> Option<String> {
-    let norm = p.replace('\\', "/");
-    let new_norm = wctx.new_prefix.replace('\\', "/");
-    let old_norm = wctx.old_prefix.map(|o| o.replace('\\', "/"));
-    let mut in_progress = Vec::new();
-    if let Some(r) = norm.strip_prefix(&new_norm).and_then(|r| r.strip_prefix('/')) {
-        return trace_path_to_workspace(wctx.canon_root?, r, wctx, dir_cache, &mut in_progress);
-    }
-    if let Some(r) = old_norm.as_deref().and_then(|o| norm.strip_prefix(o)).and_then(|r| r.strip_prefix('/')) {
-        return trace_path_to_workspace(wctx.canon_root?, r, wctx, dir_cache, &mut in_progress);
+    let Some(canon_root) = wctx.canon_root else { return Some(wctx.unbumpable[0].clone()) };
+    let norm: std::borrow::Cow<'_, str> = if p.contains('\\') { p.replace('\\', "/").into() } else { p.into() };
+    let mut state = WalkState { dir_cache, visited: HashSet::new(), budget: 0 };
+    if let Some(r) = wctx.strip_ws_prefix(&norm) {
+        return trace_path_to_workspace(canon_root, r, wctx, &mut state, 0);
     }
     let (mut base, mut q) = (PathBuf::new(), std::collections::VecDeque::new());
     push_path_components(Path::new(p), &mut base, &mut q);
     if base.as_os_str().is_empty() { return None; }
     let rel: Vec<_> = q.into_iter().collect();
-    trace_path_to_workspace(&base, &rel.join("/"), wctx, dir_cache, &mut in_progress)
+    trace_path_to_workspace(&base, &rel.join("/"), wctx, &mut state, 0)
 }
 
 fn fingerprint_json_hits(val: &Value, wctx: &WatchCtx<'_>, pkg_roots: Option<&[PkgRoot]>, dir_cache: &mut HashMap<PathBuf, Option<String>>) -> Option<String> {

@@ -4558,22 +4558,22 @@ impl Repo {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
-    fn fetch_git_layer_inner(&self, layer_name: &str, remote_name: Option<&str>, remote_url: &str, branch: &str) -> Result<GitOid> {
+    fn fetch_git_layer_inner(&self, layer_name: &str, remote_name: Option<&str>, remote_url: &str, branch: &str) -> Result<(GitOid, usize, usize)> {
         let short_branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
         let remote_ref = if branch.starts_with("refs/") { branch.to_string() } else { format!("refs/heads/{short_branch}") };
         let fetch = || {
-            let (tip, _) = git_fetch_public(&self.pool, remote_url, &remote_ref)?;
-            self.index_git_history(layer_name, &[tip], true)?;
-            Ok((tip, tip))
+            let (tip, imported) = git_fetch_public(&self.pool, remote_url, &remote_ref)?;
+            let indexed = self.index_git_history(layer_name, &[tip], true)?;
+            Ok((tip, (tip, imported.len(), indexed)))
         };
         if layer_name == "main" && let Some(remote) = remote_name {
             return self.exchange_git_branch(remote, short_branch, Some(&remote_ref), |_| fetch());
         }
-        let tip = fetch()?.0;
+        let (tip, stats) = fetch()?;
         let local = if layer_name == "main" { remote_ref } else { format!("refs/layers/{layer_name}/heads/{short_branch}") };
         self.record_git_ref(layer_name, &local, &tip.to_hex(), true)?;
         if layer_name == "main" && local == MAIN_REF { self.sync_main_mirrors(); }
-        Ok(tip)
+        Ok(stats)
     }
 
     fn record_git_ref(&self, layer: &str, name: &str, oid: &str, ff_only: bool) -> Result<()> {
@@ -4620,7 +4620,14 @@ impl Repo {
     }
 
     /// Fetch `branch` from a Git remote, recording `refs/remotes/<remote>/<branch>` and fast-forwarding local branch only.
-    pub fn fetch_from_git_remote_named(&self, remote_name: Option<&str>, remote_url: &str, branch: &str) -> Result<GitOid> { self.fetch_git_layer_inner("main", remote_name, remote_url, branch) }
+    pub fn fetch_from_git_remote_named(&self, remote_name: Option<&str>, remote_url: &str, branch: &str) -> Result<GitOid> {
+        self.fetch_from_git_remote_stats(remote_name, remote_url, branch).map(|(tip, _, _)| tip)
+    }
+
+    /// Fetch `branch` from a Git remote, returning `(tip, imported_git_objects, indexed_commits)`.
+    pub fn fetch_from_git_remote_stats(&self, remote_name: Option<&str>, remote_url: &str, branch: &str) -> Result<(GitOid, usize, usize)> {
+        self.fetch_git_layer_inner("main", remote_name, remote_url, branch)
+    }
 
     pub fn import_from_git_dir(&self, git_dir: &Path, ref_name: &str) -> Result<GitOid> {
         let tip = GitOid::from_hex(&Self::run_git_stdout("--git-dir", git_dir, &["rev-parse", ref_name])?)?;
@@ -4670,7 +4677,7 @@ impl Repo {
         Ok(oid)
     }
 
-    pub fn fetch_layer_from_git_remote(&self, layer_name: &str, remote_url: &str, branch: &str) -> Result<GitOid> { self.fetch_git_layer_inner(layer_name, None, remote_url, branch) }
+    pub fn fetch_layer_from_git_remote(&self, layer_name: &str, remote_url: &str, branch: &str) -> Result<GitOid> { self.fetch_git_layer_inner(layer_name, None, remote_url, branch).map(|(tip, _, _)| tip) }
 
     pub fn index_git_commits(&self, oids: &[GitOid]) -> Result<usize> { self.index_git_commits_for_layer(crate::layer::MAIN_LAYER, oids) }
 

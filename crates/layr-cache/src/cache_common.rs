@@ -85,8 +85,13 @@ pub(crate) fn tokenize_makefile_prereqs(rest: &str, ninja: bool, mut on_tok: imp
     flush(&mut cur);
 }
 
-fn is_unbumpable_or_ancestor<'a>(rel: &str, unbumpable: &'a [String]) -> Option<&'a str> {
-    unbumpable.iter().map(String::as_str).find(|&u| u == rel || rel.starts_with(&format!("{u}/")))
+pub(crate) fn is_abs_dep_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    p.starts_with('/') || p.starts_with("\\\\") || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\'))
+}
+
+pub(crate) fn is_unbumpable_or_ancestor<'a>(rel: &str, unbumpable: &'a [String]) -> Option<&'a str> {
+    unbumpable.iter().map(String::as_str).find(|&u| u == rel || (rel.starts_with(u) && rel.as_bytes().get(u.len()) == Some(&b'/')))
 }
 
 pub(crate) fn path_overlaps_unbumpable<'a>(norm: &str, unbumpable: &'a [String], suffix_mode: bool) -> Option<&'a str> {
@@ -171,7 +176,7 @@ pub(crate) fn dep_matches_unbumpable<'a>(
     if s == root_p || old_p == Some(s) { return unbumpable.first().map(String::as_str); }
     let rel = s.strip_prefix(root_p).and_then(|r| r.strip_prefix('/'))
         .or_else(|| old_p.and_then(|o| s.strip_prefix(o)).and_then(|r| r.strip_prefix('/')));
-    if rel.is_none() && s.starts_with('/') { return None; }
+    if rel.is_none() && is_abs_dep_path(raw) { return None; }
     let joined = match (rel, base_rel) {
         (Some(r), _) => r.to_owned(),
         (None, Some(b)) if !b.is_empty() => format!("{b}/{s}"),

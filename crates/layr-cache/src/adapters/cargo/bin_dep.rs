@@ -3,7 +3,7 @@
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
-use crate::cache_common::dep_matches_unbumpable;
+use crate::cache_common::{dep_matches_unbumpable, is_abs_dep_path};
 
 use super::{read_with_mtime, write_relocated};
 
@@ -112,7 +112,7 @@ pub(super) fn cargo_binary_dep_hits(
             continue;
         }
         let p = std::str::from_utf8(&data[range])?;
-        if kind == BinDepKind::Package && let Some(roots) = known_roots && !super::is_abs_dep_path(p) {
+        if kind == BinDepKind::Package && let Some(roots) = known_roots && !is_abs_dep_path(p) {
             if let Some(u) = super::roots_rel_hits(roots, p, wctx, dir_cache) {
                 return Ok(Some(u));
             }
@@ -121,7 +121,7 @@ pub(super) fn cargo_binary_dep_hits(
         if let Some(u) = dep_matches_unbumpable(p, wctx.root, wctx.new_prefix, wctx.old_prefix, wctx.ws_rel, wctx.unbumpable, kind == BinDepKind::Package) {
             return Ok(Some(u.to_owned()));
         }
-        if kind == BinDepKind::Absolute && super::is_abs_dep_path(p) && let Some(u) = super::trace_abs_hit(p, wctx, dir_cache) {
+        if kind == BinDepKind::Absolute && is_abs_dep_path(p) && let Some(u) = super::trace_abs_hit(p, wctx, dir_cache) {
             return Ok(Some(u));
         }
     }

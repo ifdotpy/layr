@@ -719,6 +719,11 @@ mod tests {
 
         let pull_rep = sync_pull(&repo_b, "origin", None).unwrap();
         assert_eq!(pull_rep.transport, "git");
+        assert!(pull_rep.transferred_git >= 3, "expected pulled git objects >= 3, got {}", pull_rep.transferred_git);
+        assert_eq!(pull_rep.synced_commits, 1);
+        let pull_rep2 = sync_pull(&repo_b, "origin", None).unwrap();
+        assert_eq!(pull_rep2.transferred_git, 0, "repeat pull must import 0 git objects");
+        assert_eq!(pull_rep2.synced_commits, 0, "repeat pull must index 0 commits");
         let pulled = repo_b.get_commit(&pub_c[0].oid).unwrap().unwrap();
         assert_eq!(repo_b.read_commit_files(&pulled).unwrap()["README.md"].bytes, b"# Public Layr Repo\n");
 

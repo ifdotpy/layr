@@ -889,4 +889,15 @@ fn legacy_npm_and_pnpm_self_verified_without_lockfile_hash() {
         publish(&commit_yb, "berry_sidecar_link", &berry_src, None);
         assert!(restore(&line_yb, "berry_sidecar_link", &decl_yarn).cold_fallback, "symlinked .layr-lockfile.blake3 must be ignored/cold");
     }
+
+    // 10. Bun has no in-tree lockfile record (`self_verified == false`): hashless legacy cache must go cold even when bun.lock is unchanged.
+    let _ = fs::remove_file(ws.join("yarn.lock"));
+    fs::write(ws.join("bun.lock"), b"{ \"lockfileVersion\": 0, \"packages\": {} }\n").unwrap();
+    let commit_bun = snap("BUN-1");
+    let bun_src = dir.0.join("bun-nm");
+    fs::create_dir_all(&bun_src).unwrap();
+    publish(&commit_bun, "bun_nohash", &bun_src, None);
+    let decl_bun = layr_core::CacheDecl { path: "node_modules".into(), adapter: "bun".into(), history: None, limit_gb: None };
+    let line_bun = repo.get_line("main").unwrap().unwrap();
+    assert!(restore(&line_bun, "bun_nohash", &decl_bun).cold_fallback, "hashless Bun cache must fail closed even on unchanged lockfile");
 }

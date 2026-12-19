@@ -566,7 +566,7 @@ pub(crate) fn push_ref(
     let tmp = make_temp_git_bridge(pool)?;
     let _guard = TempDirGuard(tmp.clone());
     write_git_ref_checked(&tmp, remote_ref, &local_oid.to_hex())?;
-    let mut cmd = Command::new("git");
+    let mut cmd = clean_git_cmd();
     cmd.arg("--git-dir").arg(&tmp).arg("push");
     if let Some(lock) = lock {
         // Noninteractive push reads EOF. Using the empty branch lock as stdin
@@ -636,7 +636,12 @@ pub(crate) fn push_ref(
         .output()
         .context("spawn git push")?;
     if !status.status.success() {
-        let stderr = String::from_utf8_lossy(&status.stderr).trim().to_string();
+        let raw_err = String::from_utf8_lossy(&status.stderr);
+        let stderr = raw_err.lines()
+            .map(|l| l.rsplit('\r').next().unwrap_or(l).trim())
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
         if let Some(expected_old) = expected {
             let actual_desc = match git_ls_remote_oid_in_bridge(&tmp, remote_url, remote_ref) {
                 Ok(Some(a)) => a.to_hex(),
@@ -1071,5 +1076,19 @@ struct TempDirGuard(PathBuf);
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod pack_progress_tests {
+    use super::parse_git_pack_total;
+
+    #[test]
+    fn parse_git_pack_total_handles_progress_variants() {
+        assert_eq!(parse_git_pack_total("Total 12 (delta 3), reused 0 (delta 0), pack-reused 0 (from 0)\n"), Some(12));
+        assert_eq!(parse_git_pack_total("Enumerating objects: 3, done.\rWriting objects: 100% (3/3), done.\rTotal 0 (delta 0), reused 0 (delta 0)\n"), Some(0));
+        assert_eq!(parse_git_pack_total("remote: Total 99 (delta 1), reused 0 (delta 0)\n"), None);
+        assert_eq!(parse_git_pack_total("Everything up-to-date\n"), None);
+        assert_eq!(parse_git_pack_total("Total 5 (delta 1)\n"), None);
     }
 }

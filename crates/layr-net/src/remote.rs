@@ -1070,7 +1070,7 @@ pub fn sync_pull_if_changed(
 
     match &transport {
         RemoteTransport::Git { url } => {
-            let _tip = repo.fetch_from_git_remote_named(Some(remote_name), url, "main")?;
+            let (_tip, transferred_git, synced_commits) = repo.fetch_from_git_remote_stats(Some(remote_name), url, "main")?;
             let filtered: Vec<String> = policy
                 .layers
                 .iter()
@@ -1078,8 +1078,8 @@ pub fn sync_pull_if_changed(
                 .cloned()
                 .collect();
             let report = SyncReport {
-                transferred_git: 1,
-                synced_commits: 1,
+                transferred_git,
+                synced_commits,
                 synced_refs: 1,
                 filtered_layers: filtered,
                 ..SyncReport::new(remote_name, "git")
