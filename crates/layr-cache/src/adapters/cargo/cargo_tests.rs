@@ -944,23 +944,24 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
     fs::write(u_tst.join("test-bin-demo.json"), r#"{"deps":[[1,"build_script_build",false,1]]}"#).unwrap();
     fs::write(u_rel.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
-    // (b) `node_modules/` is skipped, 520 in-repo vendor manifests with `[lib] path` do not trip
-    // the external 512 cap, and a missing in-repo glob anchor (`optional/*`) stays warm.
+    // (b) `node_modules/` is skipped, 520 in-repo vendor manifests with `[lib] path` + 520 non-Cargo
+    // in-repo dir symlinks do not trip the external 512 cap, and a missing glob anchor stays warm.
     fs::create_dir_all(sw_ws.join("node_modules/pkg")).unwrap();
     fs::write(sw_ws.join("node_modules/pkg/Cargo.toml"), "[package]\nname = \"ver-pkg\"\nversion = \"1.0.0\"\n").unwrap();
     fs::create_dir_all(sw_ws.join("aux-ws")).unwrap();
     fs::write(sw_ws.join("aux-ws/Cargo.toml"), "[workspace]\nmembers = [\"optional/*\"]\n").unwrap();
+    fs::create_dir_all(sw_ws.join("empty-target")).unwrap();
+    fs::create_dir_all(sw_ws.join("many-links")).unwrap();
     for i in 0..520 {
         let vd = sw_ws.join(format!("vendor/c{i}"));
         fs::create_dir_all(vd.join("src")).unwrap();
         fs::write(vd.join("src/lib.rs"), "").unwrap();
         fs::write(vd.join("Cargo.toml"), format!("[package]\nname = \"v{i}\"\nversion = \"0.1.0\"\n[lib]\npath = \"src/lib.rs\"\n")).unwrap();
+        std::os::unix::fs::symlink("../empty-target", sw_ws.join(format!("many-links/l{i}"))).unwrap();
     }
     let w_warm = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
-    assert!(w_warm.is_empty() && u_run.exists() && u_rel.exists(), "clippy/version-bump/cross-profile/node_modules/520-vendor/missing-glob must stay warm: {w_warm:?}");
-    let _ = fs::remove_dir_all(sw_ws.join("node_modules"));
-    let _ = fs::remove_dir_all(sw_ws.join("aux-ws"));
-    let _ = fs::remove_dir_all(sw_ws.join("vendor"));
+    assert!(w_warm.is_empty() && u_run.exists() && u_rel.exists(), "clippy/version-bump/cross-profile/node_modules/520-vendor/520-links/missing-glob must stay warm: {w_warm:?}");
+    for d in ["node_modules", "aux-ws", "vendor", "many-links", "empty-target"] { let _ = fs::remove_dir_all(sw_ws.join(d)); }
     // (c) External directory symlinks & declared path deps from other in-repo manifests:
     // - symlink to an unrelated external `[workspace]` (no colliding name) stays warm;
     // - symlink to a colliding external `[workspace]` (`rust -> ../ext-sibling-ws`) fails closed;
@@ -1045,22 +1046,51 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     assert!(!w_anchor.is_empty() && !u_run.exists(), "trailing glob through in-repo symlink anchor must fail closed: {w_anchor:?}");
     let _ = fs::remove_dir_all(sw_ws.join("tools"));
     let _ = fs::remove_dir_all(sw_ws.join("deep"));
-    // Seeding through an alias expands `[workspace] members` under both lexical and canonical bases.
+    // Nested standalone package under an in-repo directory alias (`links -> deep/dir/real`,
+    // `deep/dir/real/tools` declaring `../../../ext-sibling-ws/app` reachable via `links/tools`).
+    fs::create_dir_all(sw_ws.join("deep/dir/real/tools/src")).unwrap();
+    fs::write(
+        sw_ws.join("deep/dir/real/tools/Cargo.toml"),
+        "[package]\nname = \"nested-tools\"\nversion = \"0.1.0\"\n[dependencies]\nver-pkg = { path = \"../../../ext-sibling-ws/app\" }\n",
+    ).unwrap();
+    std::os::unix::fs::symlink("deep/dir/real", sw_ws.join("links")).unwrap();
+    fs::create_dir_all(&u_run).unwrap();
+    fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    let w_nested_alias = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(!w_nested_alias.is_empty() && !u_run.exists(), "nested package under in-repo directory alias must fail closed: {w_nested_alias:?}");
+    let _ = fs::remove_file(sw_ws.join("links"));
+    let _ = fs::remove_dir_all(sw_ws.join("deep"));
+    // Seeding through a deeper alias (`ext/aliases/driver -> repo/driver`) expands `[workspace] members`
+    // under both lexical (`ext/mid-canon`) and canonical (`mid-canon`) bases.
     fs::create_dir_all(sw_ws.join("driver/src")).unwrap();
     fs::write(sw_ws.join("driver/Cargo.toml"), "[package]\nname = \"driver\"\nversion = \"0.1.0\"\n[workspace]\nmembers = [\"../../mid-canon\"]\n").unwrap();
-    fs::create_dir_all(sw.0.join("ext-aliases")).unwrap();
-    std::os::unix::fs::symlink(sw_ws.join("driver"), sw.0.join("ext-aliases/driver")).unwrap();
+    fs::create_dir_all(sw.0.join("ext/aliases")).unwrap();
+    std::os::unix::fs::symlink(sw_ws.join("driver"), sw.0.join("ext/aliases/driver")).unwrap();
     fs::create_dir_all(sw.0.join("mid-canon/src")).unwrap();
     fs::write(
         sw.0.join("mid-canon/Cargo.toml"),
         "[package]\nname = \"mid-canon\"\nversion = \"0.1.0\"\n[dependencies]\nver-pkg = { path = \"../ext-sibling-ws/app\" }\n",
     ).unwrap();
-    fs::write(sw_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\"]\n[workspace.dependencies]\ndriver = { path = \"../ext-aliases/driver\" }\n").unwrap();
+    fs::write(sw_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\"]\n[workspace.dependencies]\ndriver = { path = \"../ext/aliases/driver\" }\n").unwrap();
     fs::create_dir_all(&u_run).unwrap();
     fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
     let w_alias_seed = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
-    assert!(!w_alias_seed.is_empty() && !u_run.exists(), "seeding through alias must expand canonical workspace members: {w_alias_seed:?}");
+    assert!(!w_alias_seed.is_empty() && !u_run.exists(), "seeding through deeper alias must expand canonical workspace members: {w_alias_seed:?}");
     let _ = fs::remove_dir_all(sw_ws.join("driver"));
+    // Symlinked workspace root (`alias-root -> repo`, deeper parent): initial `ws_base` preserves
+    // lexical members (`../../mid-lex`) distinct from canonical root members.
+    let sym_base = sw.0.join("sym-parent");
+    fs::create_dir_all(&sym_base).unwrap();
+    std::os::unix::fs::symlink(&sw_ws, sym_base.join("alias-repo")).unwrap();
+    fs::write(sw_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\", \"../../mid-canon\"]\n").unwrap();
+    let sym_ctx = RelocateContext {
+        old_root: None, new_root: sym_base.join("alias-repo"), cache_dir: sw_cache.clone(),
+        cache_rel_path: "build".into(), baseline_mtime: 100, origin: None,
+    };
+    fs::create_dir_all(&u_run).unwrap();
+    fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    let w_sym_root = CargoAdapter.verify_unbumpable(&sym_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(!w_sym_root.is_empty() && !u_run.exists(), "symlinked workspace root must preserve lexical members: {w_sym_root:?}");
     fs::write(sw_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\"]\n[workspace.dependencies]\nver-pkg = { path = \"../ext-sibling-ws/app\" }\n").unwrap();
     fs::create_dir_all(&u_run).unwrap();
     fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();

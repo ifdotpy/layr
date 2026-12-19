@@ -94,8 +94,24 @@ fn scan_repo_other_cargo_manifests(
 ) -> (HashSet<String>, bool) {
     let (mut colliding, mut complete, mut budget) = (HashSet::new(), true, 0usize);
     let (mut ext_queue, mut ext_seen, mut ext_count) = (Vec::<PathBuf>::new(), HashSet::<PathBuf>::new(), 0usize);
+    let lex_root = lex_resolve(wctx.root, ".");
+    let mut aliases_by_target: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut manifest_dirs: Vec<PathBuf> = seeded_dirs.iter().filter(|d| d.starts_with(canon_root)).cloned().collect();
+    fn push_in_repo_aliases(
+        dir: &Path, canon_root: &Path, aliases_by_target: &HashMap<PathBuf, Vec<PathBuf>>, ext_queue: &mut Vec<PathBuf>,
+    ) {
+        if aliases_by_target.is_empty() { return; }
+        for anc in dir.ancestors() {
+            if !anc.starts_with(canon_root) { break; }
+            if let Some(aliases) = aliases_by_target.get(anc) && let Ok(rel) = dir.strip_prefix(anc) {
+                for alias_p in aliases {
+                    ext_queue.push(if rel.as_os_str().is_empty() { alias_p.clone() } else { alias_p.join(rel) });
+                }
+            }
+        }
+    }
     fn inspect_manifest(
-        mpath: &Path, base: &Path, canon_root: &Path, record_pkg: bool,
+        mpath: &Path, base: &Path, canon_root: &Path, lex_root: &Path, record_pkg: bool,
         colliding: &mut HashSet<String>, ext_queue: &mut Vec<PathBuf>, complete: &mut bool,
     ) {
         match fs::metadata(mpath) {
@@ -114,7 +130,7 @@ fn scan_repo_other_cargo_manifests(
                                     } else {
                                         let anchor = lex_resolve(b, pfx.rsplit_once('/').map_or("", |(d, _)| d));
                                         match fs::canonicalize(&anchor) {
-                                            Ok(c) if c == anchor && c.starts_with(canon_root) => {}
+                                            Ok(c) if c.starts_with(canon_root) && (c == anchor || anchor.strip_prefix(lex_root).ok() == c.strip_prefix(canon_root).ok()) => {}
                                             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
                                             _ => *complete = false,
                                         }
@@ -126,6 +142,7 @@ fn scan_repo_other_cargo_manifests(
                         }
                     };
                     push_refs(base);
+                    if lex_root != canon_root && let Ok(rel) = base.strip_prefix(canon_root) { push_refs(&lex_root.join(rel)); }
                     if let Ok(cm) = fs::canonicalize(mpath) && let Some(mp) = cm.parent() && mp != base { push_refs(mp); }
                 }
                 None => *complete = false,
@@ -149,7 +166,8 @@ fn scan_repo_other_cargo_manifests(
             if name == "Cargo.toml" {
                 if !seeded_dirs.contains(&dir) {
                     ext_seen.insert(dir.clone());
-                    inspect_manifest(&p, &dir, canon_root, true, &mut colliding, &mut ext_queue, &mut complete);
+                    manifest_dirs.push(dir.clone());
+                    inspect_manifest(&p, &dir, canon_root, &lex_root, true, &mut colliding, &mut ext_queue, &mut complete);
                 }
                 continue;
             }
@@ -159,13 +177,14 @@ fn scan_repo_other_cargo_manifests(
             } else if ft.is_symlink() && let Ok(canon_d) = fs::canonicalize(&p) && canon_d.is_dir() && !wctx.in_managed_cache(&canon_d) {
                 if canon_d.starts_with(canon_root) {
                     if canon_d != cache_dir && visited.insert(canon_d.clone()) { stack.push(canon_d.clone()); }
-                    if p != canon_d { ext_queue.push(p); }
+                    if p != canon_d { aliases_by_target.entry(canon_d).or_default().push(p); }
                 } else {
                     ext_queue.push(p);
                 }
             }
         }
     }
+    for m_dir in &manifest_dirs { push_in_repo_aliases(m_dir, canon_root, &aliases_by_target, &mut ext_queue); }
     while let Some(cand) = ext_queue.pop() {
         budget += 1;
         if budget > 100_000 { complete = false; break; }
@@ -174,11 +193,13 @@ fn scan_repo_other_cargo_manifests(
             Ok(m) if m.is_dir() => {
                 let Ok(canon_d) = fs::canonicalize(&cand) else { complete = false; continue; };
                 if wctx.in_managed_cache(&canon_d) || (seeded_dirs.contains(&canon_d) && cand == canon_d) { continue; }
-                if !canon_d.starts_with(canon_root) || cand != canon_d {
+                let has_manifest = cand.join("Cargo.toml").exists();
+                if !canon_d.starts_with(canon_root) || (cand != canon_d && has_manifest) {
                     ext_count += 1;
                     if ext_count > 512 { complete = false; break; }
                 }
-                inspect_manifest(&cand.join("Cargo.toml"), &cand, canon_root, !seeded_dirs.contains(&canon_d), &mut colliding, &mut ext_queue, &mut complete);
+                inspect_manifest(&cand.join("Cargo.toml"), &cand, canon_root, &lex_root, !seeded_dirs.contains(&canon_d), &mut colliding, &mut ext_queue, &mut complete);
+                if has_manifest { push_in_repo_aliases(&cand, canon_root, &aliases_by_target, &mut ext_queue); }
             }
             Ok(_) => {}
             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
@@ -243,8 +264,7 @@ fn collect_toml_path_deps(val: &toml::Value, base: &Path, out: &mut Vec<PathBuf>
 fn seed_workspace_pkg_roots(
     ws_base: &Path, canon_root: &Path, wctx: &WatchCtx<'_>, map: &mut BTreeMap<String, PkgScope>,
 ) -> (bool, bool, HashSet<PathBuf>) {
-    let start = fs::canonicalize(ws_base).unwrap_or_else(|_| lex_resolve(ws_base, "."));
-    let (mut queue, mut seen_lex, mut seen, mut complete) = (vec![start], HashSet::new(), HashSet::new(), true);
+    let (mut queue, mut seen_lex, mut seen, mut complete) = (vec![lex_resolve(ws_base, ".")], HashSet::new(), HashSet::new(), true);
     while let Some(dir) = queue.pop() {
         if seen.len() >= 512 || seen_lex.len() >= 4096 { complete = false; break; }
         let manifest = dir.join("Cargo.toml");
