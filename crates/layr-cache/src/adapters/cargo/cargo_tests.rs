@@ -1223,11 +1223,14 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     assert!(!w_dup_seed.is_empty() && !u_run.exists(), "seeded duplicate local root must fail closed without Cargo.lock: {w_dup_seed:?}");
     fs::write(sw_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\"]\n").unwrap();
 
-    // Workspace inheritance (`package.workspace` and implicit parent workspace search):
-    // - Ordinary in-repo inheritance stays warm.
+    // Workspace inheritance (`package.workspace`, implicit ancestor search, `workspace.exclude`,
+    // double symlinks, and self-link warm controls):
+    // - Ordinary in-repo inheritance (with AND without `self-link -> .` + `..` path dep) stays warm.
     // - In-repo member with `package.workspace = "../../ext-inherit-ws"` + `ver-pkg.workspace = true`
     //   fails closed.
-    // - Transitive external bridge package with implicit `ver-pkg.workspace = true` fails closed.
+    // - Transitive external bridge package (both with and without `workspace = true`) fails closed.
+    // - Combined directory symlink + manifest symlink resolves `canon_d` and fails closed.
+    // - `workspace.exclude` keeps searching upward to an enclosing workspace and fails closed.
     // - Seeded crate with `package.workspace = "../../ext-inherit-ws"` fails closed.
     fs::create_dir_all(sw_ws.join("helper/src")).unwrap();
     fs::write(sw_ws.join("helper/Cargo.toml"), "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n").unwrap();
@@ -1244,6 +1247,16 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
     let w_inherit_warm = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
     assert!(w_inherit_warm.is_empty() && u_run.exists(), "ordinary in-repo workspace inheritance must stay warm: {w_inherit_warm:?}");
+    std::os::unix::fs::symlink(".", sw_ws.join("self-link")).unwrap();
+    let w_inherit_self_warm = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(w_inherit_self_warm.is_empty() && u_run.exists(), "self-link with package.workspace = \"..\" must stay warm (no ELOOP): {w_inherit_self_warm:?}");
+    fs::write(
+        sw_ws.join("in-member/Cargo.toml"),
+        "[package]\nname = \"in-member\"\nversion = \"0.1.0\"\n[dependencies]\nhelper = { path = \"../helper\" }\n",
+    ).unwrap();
+    let w_dep_self_warm = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(w_dep_self_warm.is_empty() && u_run.exists(), "self-link with ../helper path dep must stay warm (no ELOOP): {w_dep_self_warm:?}");
+    let _ = fs::remove_file(sw_ws.join("self-link"));
     let _ = fs::remove_dir_all(sw_ws.join("in-member"));
     let _ = fs::remove_dir_all(sw_ws.join("helper"));
     fs::write(sw_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\"]\n").unwrap();
@@ -1256,9 +1269,14 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
         inh_ws.join("crates/bridge/Cargo.toml"),
         "[package]\nname = \"bridge\"\nversion = \"0.1.0\"\n[dependencies]\nver-pkg.workspace = true\n",
     ).unwrap();
+    fs::create_dir_all(inh_ws.join("crates/plain/src")).unwrap();
+    fs::write(
+        inh_ws.join("crates/plain/Cargo.toml"),
+        "[package]\nname = \"plain\"\nversion = \"0.1.0\"\n",
+    ).unwrap();
     fs::write(
         inh_ws.join("Cargo.toml"),
-        "[workspace]\nmembers = [\"demo\", \"crates/bridge\"]\n[workspace.dependencies]\nver-pkg = { path = \"demo\" }\n",
+        "[workspace]\nmembers = [\"demo\", \"crates/bridge\", \"crates/plain\"]\n[workspace.dependencies]\nver-pkg = { path = \"demo\" }\n",
     ).unwrap();
     fs::create_dir_all(sw_ws.join("inh-tools/src")).unwrap();
     fs::write(
@@ -1267,6 +1285,17 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     ).unwrap();
     let w_pkg_ws = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
     assert!(!w_pkg_ws.is_empty() && !u_run.exists(), "explicit package.workspace inheritance must fail closed: {w_pkg_ws:?}");
+    // `package.workspace` `..` hops counted into `max_up` across self-link cycles.
+    std::os::unix::fs::symlink(".", sw_ws.join("self-link")).unwrap();
+    fs::write(
+        sw_ws.join("inh-tools/Cargo.toml"),
+        "[package]\nname = \"inh-tools\"\nversion = \"0.1.0\"\nworkspace = \"../../../../ext-inherit-ws\"\n[dependencies]\nver-pkg.workspace = true\n",
+    ).unwrap();
+    fs::create_dir_all(&u_run).unwrap();
+    fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    let w_pkg_ws_hops = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(!w_pkg_ws_hops.is_empty() && !u_run.exists(), "package.workspace .. hops across self-link must fail closed: {w_pkg_ws_hops:?}");
+    let _ = fs::remove_file(sw_ws.join("self-link"));
     // Transitive external bridge with implicit workspace inheritance (no `package.workspace`).
     fs::write(
         sw_ws.join("inh-tools/Cargo.toml"),
@@ -1276,6 +1305,15 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
     let w_imp_ws = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
     assert!(!w_imp_ws.is_empty() && !u_run.exists(), "transitive implicit workspace inheritance must fail closed: {w_imp_ws:?}");
+    // Transitive external member with neither `workspace = true` nor `package.workspace`.
+    fs::write(
+        sw_ws.join("inh-tools/Cargo.toml"),
+        "[package]\nname = \"inh-tools\"\nversion = \"0.1.0\"\n[dependencies]\nplain = { path = \"../../ext-inherit-ws/crates/plain\" }\n",
+    ).unwrap();
+    fs::create_dir_all(&u_run).unwrap();
+    fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    let w_plain_ext = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(!w_plain_ext.is_empty() && !u_run.exists(), "plain external workspace member must fail closed: {w_plain_ext:?}");
     // Seeded manifest pointing to external workspace via `package.workspace`.
     fs::write(
         sw_ws.join("inh-tools/Cargo.toml"),
@@ -1290,6 +1328,39 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     let w_seed_ws = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
     assert!(!w_seed_ws.is_empty() && !u_run.exists(), "seeded package.workspace inheritance must fail closed: {w_seed_ws:?}");
     let _ = fs::remove_dir_all(sw_ws.join("inh-tools"));
+    fs::write(sw_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\"]\n").unwrap();
+    // Double symlink (`repo/dbl-link -> ext-inherit-ws/crates/dbl` and `Cargo.toml -> templates/dbl/Cargo.toml`).
+    let tpl_dbl = sw.0.join("templates/dbl");
+    fs::create_dir_all(&tpl_dbl).unwrap();
+    fs::write(
+        tpl_dbl.join("Cargo.toml"),
+        "[package]\nname = \"dbl\"\nversion = \"0.1.0\"\nworkspace = \"../..\"\n[dependencies]\nver-pkg.workspace = true\n",
+    ).unwrap();
+    fs::create_dir_all(inh_ws.join("crates/dbl/src")).unwrap();
+    std::os::unix::fs::symlink(tpl_dbl.join("Cargo.toml"), inh_ws.join("crates/dbl/Cargo.toml")).unwrap();
+    std::os::unix::fs::symlink(inh_ws.join("crates/dbl"), sw_ws.join("dbl-link")).unwrap();
+    fs::create_dir_all(&u_run).unwrap();
+    fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    let w_dbl_sym = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(!w_dbl_sym.is_empty() && !u_run.exists(), "double symlink (dir + Cargo.toml) must resolve canon_d and fail closed: {w_dbl_sym:?}");
+    let _ = fs::remove_file(sw_ws.join("dbl-link"));
+    // `workspace.exclude` skips past the excluding workspace to an enclosing outer workspace.
+    fs::create_dir_all(sw_ws.join("excl-tools/src")).unwrap();
+    fs::write(
+        sw_ws.join("excl-tools/Cargo.toml"),
+        "[package]\nname = \"excl-tools\"\nversion = \"0.1.0\"\n[dependencies]\nver-pkg.workspace = true\n",
+    ).unwrap();
+    fs::write(sw_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\"]\nexclude = [\"excl-tools\"]\n").unwrap();
+    fs::write(
+        sw.0.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"ext-inherit-ws/demo\", \"ws/excl-tools\"]\n[workspace.dependencies]\nver-pkg = { path = \"ext-inherit-ws/demo\" }\n",
+    ).unwrap();
+    fs::create_dir_all(&u_run).unwrap();
+    fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    let w_excl_ws = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(!w_excl_ws.is_empty() && !u_run.exists(), "workspace.exclude must keep searching upward to outer workspace: {w_excl_ws:?}");
+    let _ = fs::remove_file(sw.0.join("Cargo.toml"));
+    let _ = fs::remove_dir_all(sw_ws.join("excl-tools"));
     fs::write(sw_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\"]\n").unwrap();
 
     // Direct manifest references respect queue bounds (fail closed without unbounded allocation).

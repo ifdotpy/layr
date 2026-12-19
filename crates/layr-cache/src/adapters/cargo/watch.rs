@@ -123,41 +123,46 @@ fn scan_repo_other_cargo_manifests(
     canon_root: &Path, seeded_dirs: &HashSet<PathBuf>, seed_max_up: usize, wctx: &WatchCtx<'_>, cache_dir: &Path,
 ) -> (HashSet<String>, bool) {
     let (mut colliding, mut complete, mut budget) = (HashSet::new(), true, 0usize);
-    let (mut ext_queue, mut ext_seen, mut ext_count) = (Vec::<(PathBuf, Vec<u32>)>::new(), HashSet::<PathBuf>::new(), 0usize);
+    let (mut ext_queue, mut ext_seen, mut ext_count) = (Vec::<(PathBuf, Vec<(u32, usize)>)>::new(), HashSet::<PathBuf>::new(), 0usize);
     let mut enqueued: HashSet<PathBuf> = HashSet::new();
-    let mut ws_anc_cache: HashMap<PathBuf, Result<Option<PathBuf>, ()>> = HashMap::new();
+    let mut ws_anc_cache: HashMap<PathBuf, Result<Vec<(PathBuf, usize)>, ()>> = HashMap::new();
     let lex_root = lex_resolve(wctx.root, ".");
     let mut aliases_by_target: HashMap<PathBuf, Vec<(u32, PathBuf)>> = HashMap::new();
     let (mut next_aid, mut has_shrinking_alias, mut max_up, mut saw_cycle_cut) = (0u32, false, seed_max_up, false);
     let mut manifest_dirs: Vec<PathBuf> = seeded_dirs.iter().filter(|d| d.starts_with(canon_root)).cloned().collect();
     fn push_in_repo_aliases(
-        dir: &Path, chain: &[u32], canon_root: &Path, max_up: usize, has_shrinking_alias: bool,
+        dir: &Path, chain: &[(u32, usize)], canon_root: &Path, max_up: usize, has_shrinking_alias: bool,
         aliases_by_target: &HashMap<PathBuf, Vec<(u32, PathBuf)>>,
-        ext_seen: &HashSet<PathBuf>, enqueued: &mut HashSet<PathBuf>, ext_queue: &mut Vec<(PathBuf, Vec<u32>)>,
+        ext_seen: &HashSet<PathBuf>, enqueued: &mut HashSet<PathBuf>, ext_queue: &mut Vec<(PathBuf, Vec<(u32, usize)>)>,
         saw_cycle_cut: &mut bool, complete: &mut bool,
     ) {
         if aliases_by_target.is_empty() || !*complete { return; }
         for anc in dir.ancestors() {
             if !anc.starts_with(canon_root) { break; }
             if let Some(aliases) = aliases_by_target.get(anc) && let Ok(rel) = dir.strip_prefix(anc) {
+                let anc_len = anc.components().count();
                 for (aid, alias_p) in aliases {
                     let next = if rel.as_os_str().is_empty() { alias_p.clone() } else { alias_p.join(rel) };
-                    if chain.iter().filter(|&&id| id == *aid).count() > max_up {
+                    if chain.iter().filter(|&&(id, _)| id == *aid).count() > max_up {
                         if has_shrinking_alias { *complete = false; return; }
                         *saw_cycle_cut = true;
                         continue;
                     }
-                    let mut next_chain = chain.to_vec();
-                    next_chain.push(*aid);
+                    let alias_len = alias_p.components().count();
+                    let mut next_chain: Vec<(u32, usize)> = chain
+                        .iter()
+                        .filter_map(|&(id, end)| (end > anc_len).then_some((id, end - anc_len + alias_len)))
+                        .collect();
+                    next_chain.push((*aid, alias_len));
                     if !push_bounded(next.clone(), (next, next_chain), ext_seen, enqueued, ext_queue, complete) { return; }
                 }
             }
         }
     }
     fn inspect_manifest(
-        mpath: &Path, base: &Path, canon_root: &Path, lex_root: &Path, record_pkg: bool,
-        colliding: &mut HashSet<String>, ext_seen: &HashSet<PathBuf>, enqueued: &mut HashSet<PathBuf>,
-        ext_queue: &mut Vec<(PathBuf, Vec<u32>)>, ws_anc_cache: &mut HashMap<PathBuf, Result<Option<PathBuf>, ()>>,
+        mpath: &Path, base: &Path, canon_d: &Path, chain: &[(u32, usize)], canon_root: &Path, lex_root: &Path,
+        record_pkg: bool, colliding: &mut HashSet<String>, ext_seen: &HashSet<PathBuf>, enqueued: &mut HashSet<PathBuf>,
+        ext_queue: &mut Vec<(PathBuf, Vec<(u32, usize)>)>, ws_anc_cache: &mut HashMap<PathBuf, Result<Vec<(PathBuf, usize)>, ()>>,
         max_up: &mut usize, saw_cycle_cut: bool, complete: &mut bool,
     ) {
         if !*complete { return; }
@@ -166,15 +171,27 @@ fn scan_repo_other_cargo_manifests(
                 Some(v) => {
                     if record_pkg && let Some(pkg) = toml_pkg_name(&v) { colliding.insert(pkg.to_owned()); }
                     let prev_max_up = *max_up;
-                    let check_anc_ws = has_toml_workspace_inherit(&v) || base.starts_with(canon_root) || base.starts_with(lex_root);
-                    let mut push_refs = |b: &Path| {
+                    let mut push_refs = |b: &Path, keep_chain: bool| {
                         if !*complete { return; }
-                        if !collect_toml_path_deps(&v, b, max_up, &mut |d| push_bounded(d.clone(), (d, Vec::new()), ext_seen, enqueued, ext_queue, complete)) {
+                        let make_chain = |d: &Path| -> Vec<(u32, usize)> {
+                            if keep_chain && !chain.is_empty() {
+                                let common = b.components().zip(d.components()).take_while(|(x, y)| x == y).count();
+                                chain.iter().copied().filter(|&(_, end)| end <= common).collect()
+                            } else {
+                                Vec::new()
+                            }
+                        };
+                        if !collect_toml_path_deps(&v, b, max_up, &mut |d| {
+                            let c = make_chain(&d);
+                            push_bounded(d.clone(), (d, c), ext_seen, enqueued, ext_queue, complete)
+                        }) {
                             return;
                         }
-                        match find_workspace_owner(&v, b, check_anc_ws, ws_anc_cache, max_up) {
-                            Ok(Some(ws_dir)) => if !push_bounded(ws_dir.clone(), (ws_dir, Vec::new()), ext_seen, enqueued, ext_queue, complete) { return; }
-                            Ok(None) => {}
+                        match find_workspace_owner(&v, b, ws_anc_cache, max_up) {
+                            Ok(owners) => for ws_dir in owners {
+                                let c = make_chain(&ws_dir);
+                                if !push_bounded(ws_dir.clone(), (ws_dir, c), ext_seen, enqueued, ext_queue, complete) { return; }
+                            }
                             Err(()) => { *complete = false; return; }
                         }
                         if let Some(members) = v.get("workspace").and_then(|w| w.get("members")) {
@@ -196,14 +213,21 @@ fn scan_repo_other_cargo_manifests(
                                     }
                                 } else {
                                     let m = lex_resolve(b, pat);
-                                    if !push_bounded(m.clone(), (m, Vec::new()), ext_seen, enqueued, ext_queue, complete) { return; }
+                                    let c = make_chain(&m);
+                                    if !push_bounded(m.clone(), (m, c), ext_seen, enqueued, ext_queue, complete) { return; }
                                 }
                             }
                         }
                     };
-                    push_refs(base);
-                    if lex_root != canon_root && let Ok(rel) = base.strip_prefix(canon_root) { push_refs(&lex_root.join(rel)); }
-                    if let Ok(cm) = fs::canonicalize(mpath) && let Some(mp) = cm.parent() && mp != base { push_refs(mp); }
+                    push_refs(base, true);
+                    if canon_d != base { push_refs(canon_d, false); }
+                    if lex_root != canon_root && let Ok(rel) = canon_d.strip_prefix(canon_root) {
+                        let lb = if rel.as_os_str().is_empty() { lex_root.to_path_buf() } else { lex_root.join(rel) };
+                        if lb != base && lb != canon_d { push_refs(&lb, false); }
+                    }
+                    if let Ok(cm) = fs::canonicalize(mpath) && let Some(mp) = cm.parent() && mp != base && mp != canon_d {
+                        push_refs(mp, false);
+                    }
                     if saw_cycle_cut && *max_up > prev_max_up { *complete = false; }
                 }
                 None => *complete = false,
@@ -230,7 +254,7 @@ fn scan_repo_other_cargo_manifests(
                 if !seeded_dirs.contains(&dir) {
                     ext_seen.insert(dir.clone());
                     manifest_dirs.push(dir.clone());
-                    inspect_manifest(&p, &dir, canon_root, &lex_root, true, &mut colliding, &ext_seen, &mut enqueued, &mut ext_queue, &mut ws_anc_cache, &mut max_up, false, &mut complete);
+                    inspect_manifest(&p, &dir, &dir, &[], canon_root, &lex_root, true, &mut colliding, &ext_seen, &mut enqueued, &mut ext_queue, &mut ws_anc_cache, &mut max_up, false, &mut complete);
                     if !complete { break 'walk; }
                 }
                 continue;
@@ -272,7 +296,7 @@ fn scan_repo_other_cargo_manifests(
                     ext_count += 1;
                     if ext_count > 512 { complete = false; break; }
                 }
-                inspect_manifest(&cand.join("Cargo.toml"), &cand, canon_root, &lex_root, !seeded_dirs.contains(&canon_d), &mut colliding, &ext_seen, &mut enqueued, &mut ext_queue, &mut ws_anc_cache, &mut max_up, saw_cycle_cut, &mut complete);
+                inspect_manifest(&cand.join("Cargo.toml"), &cand, &canon_d, &chain, canon_root, &lex_root, !seeded_dirs.contains(&canon_d), &mut colliding, &ext_seen, &mut enqueued, &mut ext_queue, &mut ws_anc_cache, &mut max_up, saw_cycle_cut, &mut complete);
                 if has_manifest {
                     push_in_repo_aliases(&cand, &chain, canon_root, max_up, has_shrinking_alias, &aliases_by_target, &ext_seen, &mut enqueued, &mut ext_queue, &mut saw_cycle_cut, &mut complete);
                 }
@@ -294,58 +318,77 @@ fn toml_pkg_workspace(val: &toml::Value) -> Option<Result<&str, ()>> {
     Some(w.as_str().ok_or(()))
 }
 
-fn has_toml_workspace_inherit(val: &toml::Value) -> bool {
-    let Some(tbl) = val.as_table() else { return false };
-    tbl.get("workspace").and_then(toml::Value::as_bool) == Some(true)
-        || tbl.values().any(|v| v.is_table() && has_toml_workspace_inherit(v))
-}
-
 fn find_ws_at_or_above(
-    start: &Path, cache: &mut HashMap<PathBuf, Result<Option<PathBuf>, ()>>,
-) -> Result<Option<PathBuf>, ()> {
-    let mut visited = Vec::new();
-    let (mut cur, mut result) = (Some(start), Err(()));
+    start: &Path, cache: &mut HashMap<PathBuf, Result<Vec<(PathBuf, usize)>, ()>>,
+) -> Result<Vec<(PathBuf, usize)>, ()> {
+    let mut visited: Vec<(PathBuf, Vec<(PathBuf, usize)>)> = Vec::new();
+    let (mut cur, mut tail) = (Some(start), Err(()));
     for _ in 0..64 {
-        let Some(d) = cur else { result = Ok(None); break; };
-        if let Some(hit) = cache.get(d) { result = hit.clone(); break; }
-        visited.push(d.to_path_buf());
+        let Some(d) = cur else { tail = Ok(Vec::new()); break; };
+        if let Some(hit) = cache.get(d) { tail = hit.clone(); break; }
+        let (mut local, mut stop) = (Vec::new(), false);
         let m = d.join("Cargo.toml");
         match fs::metadata(&m) {
             Ok(md) if md.is_file() => match fs::read_to_string(&m).ok().and_then(|s| toml::from_str::<toml::Value>(&s).ok()) {
-                Some(v) if v.get("workspace").is_some_and(toml::Value::is_table) => {
-                    result = Ok(Some(d.to_path_buf()));
-                    break;
+                Some(v) => {
+                    if let Some(ws) = v.get("workspace") {
+                        if !ws.is_table() { tail = Err(()); visited.push((d.to_path_buf(), local)); break; }
+                        local.push((d.to_path_buf(), 0));
+                        match ws.get("exclude") {
+                            None => stop = true,
+                            Some(ex) if ex.as_array().is_some_and(Vec::is_empty) => stop = true,
+                            Some(ex) if ex.is_array() => {}
+                            Some(_) => { tail = Err(()); visited.push((d.to_path_buf(), local)); break; }
+                        }
+                    }
+                    if let Some(pw) = toml_pkg_workspace(&v) {
+                        match pw {
+                            Ok(p) => local.push((lex_resolve(d, p), up_hops(p))),
+                            Err(()) => { tail = Err(()); visited.push((d.to_path_buf(), local)); break; }
+                        }
+                    }
                 }
-                Some(v) if v.get("workspace").is_some() => { result = Err(()); break; }
-                Some(_) => {}
-                None => { result = Err(()); break; }
+                None => { tail = Err(()); visited.push((d.to_path_buf(), local)); break; }
             },
             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
-            _ => { result = Err(()); break; }
+            _ => { tail = Err(()); visited.push((d.to_path_buf(), local)); break; }
         }
-        let Some(next) = d.parent() else { result = Ok(None); break; };
+        visited.push((d.to_path_buf(), local));
+        if stop { tail = Ok(Vec::new()); break; }
+        let Some(next) = d.parent() else { tail = Ok(Vec::new()); break; };
         cur = Some(next);
     }
-    for d in visited { cache.insert(d, result.clone()); }
-    result
+    match tail {
+        Ok(mut acc) => {
+            for (d, mut local) in visited.into_iter().rev() {
+                local.extend(acc.iter().cloned());
+                acc = local;
+                cache.insert(d, Ok(acc.clone()));
+            }
+            Ok(acc)
+        }
+        Err(()) => {
+            for (d, _) in visited { cache.insert(d, Err(())); }
+            Err(())
+        }
+    }
 }
 
 fn find_workspace_owner(
-    v: &toml::Value, b: &Path, check_anc_ws: bool,
-    ws_anc_cache: &mut HashMap<PathBuf, Result<Option<PathBuf>, ()>>,
+    v: &toml::Value, b: &Path,
+    ws_anc_cache: &mut HashMap<PathBuf, Result<Vec<(PathBuf, usize)>, ()>>,
     max_up: &mut usize,
-) -> Result<Option<PathBuf>, ()> {
+) -> Result<Vec<PathBuf>, ()> {
     if let Some(ws) = v.get("workspace") && !ws.is_table() { return Err(()); }
     if let Some(ws) = toml_pkg_workspace(v) {
         let p = ws?;
         *max_up = (*max_up).max(up_hops(p));
-        return Ok(Some(lex_resolve(b, p)));
+        return Ok(vec![lex_resolve(b, p)]);
     }
-    if v.get("workspace").is_some() { return Ok(None); }
-    if check_anc_ws && let Some(parent) = b.parent() {
-        return find_ws_at_or_above(parent, ws_anc_cache);
-    }
-    Ok(None)
+    if v.get("workspace").is_some() { return Ok(Vec::new()); }
+    let Some(parent) = b.parent() else { return Ok(Vec::new()) };
+    let owners = find_ws_at_or_above(parent, ws_anc_cache)?;
+    Ok(owners.into_iter().map(|(d, hops)| { *max_up = (*max_up).max(hops); d }).collect())
 }
 
 fn resolve_dir_pkg(
@@ -411,7 +454,7 @@ fn seed_workspace_pkg_roots(
     let start = lex_resolve(ws_base, ".");
     let (mut queue, mut enqueued) = (vec![start.clone()], HashSet::from([start]));
     let (mut seen_lex, mut seen, mut complete, mut max_up) = (HashSet::new(), HashSet::new(), true, 0usize);
-    let mut ws_anc_cache: HashMap<PathBuf, Result<Option<PathBuf>, ()>> = HashMap::new();
+    let mut ws_anc_cache: HashMap<PathBuf, Result<Vec<(PathBuf, usize)>, ()>> = HashMap::new();
     while let Some(dir) = queue.pop() {
         if !complete { break; }
         if seen.len() >= 512 || seen_lex.len() >= 4096 { complete = false; break; }
@@ -490,14 +533,14 @@ fn seed_workspace_pkg_roots(
                 }
             }
         }
-        let check_anc_ws = has_toml_workspace_inherit(&val) || dir.starts_with(canon_root) || dir.starts_with(&lex_root);
         for b in &bases {
             if !collect_toml_path_deps(&val, b, &mut max_up, &mut |d| push_bounded(d.clone(), d, &seen_lex, &mut enqueued, &mut queue, &mut complete)) {
                 break;
             }
-            match find_workspace_owner(&val, b, check_anc_ws, &mut ws_anc_cache, &mut max_up) {
-                Ok(Some(ws_dir)) => if !push_bounded(ws_dir.clone(), ws_dir, &seen_lex, &mut enqueued, &mut queue, &mut complete) { break; }
-                Ok(None) => {}
+            match find_workspace_owner(&val, b, &mut ws_anc_cache, &mut max_up) {
+                Ok(owners) => for ws_dir in owners {
+                    if !push_bounded(ws_dir.clone(), ws_dir, &seen_lex, &mut enqueued, &mut queue, &mut complete) { break; }
+                }
                 Err(()) => { complete = false; break; }
             }
         }
