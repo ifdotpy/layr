@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.17.0](https://github.com/ifdotpy/layr/compare/v2.16.3...v2.17.0) (2026-12-19)
+
+
+### Features
+
+* **cache:** unify cache volumes, NodeImageEngine, MountLease, and peer StorePolicy ([#529](https://github.com/ifdotpy/layr/issues/529)) ([cf6d474](https://github.com/ifdotpy/layr/commit/cf6d474a27df2645daba1a24da0b46f37760878f))
+
 ## [2.16.3](https://github.com/ifdotpy/layr/compare/v2.16.2...v2.16.3) (2026-12-19)
 
 
