@@ -1256,6 +1256,12 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     ).unwrap();
     let w_dep_self_warm = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
     assert!(w_dep_self_warm.is_empty() && u_run.exists(), "self-link with ../helper path dep must stay warm (no ELOOP): {w_dep_self_warm:?}");
+    fs::write(
+        sw_ws.join("in-member/Cargo.toml"),
+        "[package]\nname = \"in-member\"\nversion = \"0.1.0\"\n[dependencies]\nhelper = { path = \"../self-link/helper\" }\n",
+    ).unwrap();
+    let w_lit_self_warm = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(w_lit_self_warm.is_empty() && u_run.exists(), "literal ../self-link/helper path dep must stay warm (no ELOOP): {w_lit_self_warm:?}");
     let _ = fs::remove_file(sw_ws.join("self-link"));
     let _ = fs::remove_dir_all(sw_ws.join("in-member"));
     let _ = fs::remove_dir_all(sw_ws.join("helper"));
@@ -1362,6 +1368,89 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     let _ = fs::remove_file(sw.0.join("Cargo.toml"));
     let _ = fs::remove_dir_all(sw_ws.join("excl-tools"));
     fs::write(sw_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\"]\n").unwrap();
+    // Ancestor `package.workspace` pointer outside repo (only reachable via `find_ws_at_or_above`,
+    // plus hop count across self-link).
+    let ext_anc = sw.0.join("ext-anc/parent");
+    fs::create_dir_all(ext_anc.join("child/src")).unwrap();
+    fs::write(
+        ext_anc.join("Cargo.toml"),
+        "[package]\nname = \"anc-parent\"\nversion = \"0.1.0\"\nworkspace = \"../../ext-inherit-ws\"\n",
+    ).unwrap();
+    fs::write(
+        ext_anc.join("child/Cargo.toml"),
+        "[package]\nname = \"anc-child\"\nversion = \"0.1.0\"\n[dependencies]\nver-pkg.workspace = true\n",
+    ).unwrap();
+    fs::create_dir_all(sw_ws.join("anc-caller/src")).unwrap();
+    fs::write(
+        sw_ws.join("anc-caller/Cargo.toml"),
+        "[package]\nname = \"anc-caller\"\nversion = \"0.1.0\"\n[dependencies]\nanc-child = { path = \"../../ext-anc/parent/child\" }\n",
+    ).unwrap();
+    fs::create_dir_all(&u_run).unwrap();
+    fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    let w_anc_pw = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(!w_anc_pw.is_empty() && !u_run.exists(), "ancestor package.workspace must fail closed: {w_anc_pw:?}");
+    let _ = fs::remove_dir_all(sw_ws.join("anc-caller"));
+    let _ = fs::remove_dir_all(sw.0.join("ext-anc"));
+    // Ancestor `package.workspace` hop count across self-link (parent in repo, 4 hops up).
+    fs::create_dir_all(sw_ws.join("anc-parent/child/src")).unwrap();
+    fs::write(
+        sw_ws.join("anc-parent/Cargo.toml"),
+        "[package]\nname = \"anc-parent\"\nversion = \"0.1.0\"\nworkspace = \"../../../../ext-inherit-ws\"\n",
+    ).unwrap();
+    fs::write(
+        sw_ws.join("anc-parent/child/Cargo.toml"),
+        "[package]\nname = \"anc-child\"\nversion = \"0.1.0\"\n[dependencies]\nver-pkg.workspace = true\n",
+    ).unwrap();
+    std::os::unix::fs::symlink(".", sw_ws.join("self-link")).unwrap();
+    fs::create_dir_all(&u_run).unwrap();
+    fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    let w_anc_pw_hops = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(!w_anc_pw_hops.is_empty() && !u_run.exists(), "ancestor package.workspace .. hops across self-link must fail closed: {w_anc_pw_hops:?}");
+    let _ = fs::remove_file(sw_ws.join("self-link"));
+    let _ = fs::remove_dir_all(sw_ws.join("anc-parent"));
+    // Symlinked repo root (`sym_ctx`: `sym-parent/alias-repo -> ws`) combined with external dir
+    // symlink AND internal shortcut must preserve lexical `base` rebase onto `lex_root`.
+    let ext_elsewhere = sw.0.join("elsewhere-sym");
+    fs::create_dir_all(ext_elsewhere.join("src")).unwrap();
+    fs::write(
+        ext_elsewhere.join("Cargo.toml"),
+        "[package]\nname = \"ext-elsewhere\"\nversion = \"0.1.0\"\nworkspace = \"../../../ext-inherit-ws\"\n[dependencies]\nver-pkg.workspace = true\n",
+    ).unwrap();
+    std::os::unix::fs::symlink(&ext_elsewhere, sw_ws.join("ext-linked")).unwrap();
+    fs::create_dir_all(&u_run).unwrap();
+    fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    let w_sym_ext_link = CargoAdapter.verify_unbumpable(&sym_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(!w_sym_ext_link.is_empty() && !u_run.exists(), "symlinked repo root + external dir link must preserve lex_root rebase: {w_sym_ext_link:?}");
+    let _ = fs::remove_file(sw_ws.join("ext-linked"));
+    fs::create_dir_all(sw_ws.join("deep/inner/tools/src")).unwrap();
+    fs::write(
+        sw_ws.join("deep/inner/tools/Cargo.toml"),
+        "[package]\nname = \"deep-tools\"\nversion = \"0.1.0\"\n[dependencies]\nver-pkg = { path = \"../../../../ext-sibling-ws/app\" }\n",
+    ).unwrap();
+    std::os::unix::fs::symlink("deep/inner", sw_ws.join("short-a")).unwrap();
+    fs::create_dir_all(&u_run).unwrap();
+    fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    let w_sym_in_alias = CargoAdapter.verify_unbumpable(&sym_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(!w_sym_in_alias.is_empty() && !u_run.exists(), "symlinked repo root + internal shortcut must preserve lex_root rebase: {w_sym_in_alias:?}");
+    let _ = fs::remove_file(sw_ws.join("short-a"));
+    let _ = fs::remove_dir_all(sw_ws.join("deep"));
+    // Nested excluding workspaces with shared `Rc<WsNode>` ancestor cache stay warm and bounded.
+    let mut nest = sw_ws.join("nest-excl");
+    for d in 0..16 {
+        fs::create_dir_all(&nest).unwrap();
+        fs::write(nest.join("Cargo.toml"), format!("[workspace]\nmembers = []\nexclude = [\"d{d}\"]\n")).unwrap();
+        nest = nest.join(format!("d{d}"));
+    }
+    for i in 0..20 {
+        let leaf = nest.join(format!("mid/a/b/c/leaf{i}"));
+        fs::create_dir_all(leaf.join("src")).unwrap();
+        fs::write(leaf.join("Cargo.toml"), format!("[package]\nname = \"nest-leaf-{i}\"\nversion = \"0.1.0\"\n")).unwrap();
+    }
+    fs::create_dir_all(&u_run).unwrap();
+    fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    let w_nested_excl_warm = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(w_nested_excl_warm.is_empty() && u_run.exists(), "nested excluding workspaces must stay warm with bounded cache: {w_nested_excl_warm:?}");
+    let _ = fs::remove_dir_all(sw_ws.join("nest-excl"));
 
     // Direct manifest references respect queue bounds (fail closed without unbounded allocation).
     let mut fan_toml = String::from("[package]\nname = \"fan\"\nversion = \"0.1.0\"\n[dependencies]\n");
