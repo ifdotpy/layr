@@ -92,7 +92,7 @@ fn resolve_dir_pkg(
     result
 }
 
-fn star_match(pat: &str, name: &str) -> bool {
+pub(super) fn star_match(pat: &str, name: &str) -> bool {
     let mut parts = pat.split('*');
     let Some(first) = parts.next() else { return true };
     let Some(mut rest) = name.strip_prefix(first) else { return false };
@@ -109,7 +109,9 @@ fn collect_toml_path_deps(val: &toml::Value, base: &Path, out: &mut Vec<PathBuf>
     for v in tbl.values() { if v.is_table() { collect_toml_path_deps(v, base, out); } }
 }
 
-fn seed_workspace_pkg_roots(ws_base: &Path, canon_root: &Path, wctx: &WatchCtx<'_>, map: &mut BTreeMap<String, PkgScope>) -> bool {
+fn seed_workspace_pkg_roots(
+    ws_base: &Path, canon_root: &Path, wctx: &WatchCtx<'_>, map: &mut BTreeMap<String, PkgScope>,
+) -> (bool, bool, HashSet<PathBuf>) {
     let (mut queue, mut seen, mut complete) = (vec![ws_base.to_path_buf()], HashSet::new(), true);
     while let Some(dir) = queue.pop() {
         if seen.len() >= 512 { complete = false; break; }
@@ -168,33 +170,38 @@ fn seed_workspace_pkg_roots(ws_base: &Path, canon_root: &Path, wctx: &WatchCtx<'
     // Check `Cargo.lock` directly: any package name with >= 2 versions where at least one is a
     // local/path package (no `source` field) is marked incomplete so multi-version local collisions
     // always fail closed regardless of workspace manifest layout.
-    let lock_path = ws_base.join("Cargo.lock");
-    match fs::metadata(&lock_path) {
-        Ok(m) if m.is_file() => match fs::read_to_string(&lock_path).ok().and_then(|s| toml::from_str::<toml::Value>(&s).ok()) {
-            Some(v) => {
-                let mut counts: HashMap<String, (usize, bool)> = HashMap::new();
-                for pkg in v.get("package").and_then(toml::Value::as_array).into_iter().flatten() {
-                    if let Some(name) = pkg.get("name").and_then(toml::Value::as_str) {
-                        let e = counts.entry(name.to_owned()).or_insert((0, false));
-                        e.0 += 1;
-                        if pkg.get("source").is_none() { e.1 = true; }
+    let has_manifest = !seen.is_empty();
+    if has_manifest {
+        let lock_path = ws_base.join("Cargo.lock");
+        match fs::metadata(&lock_path) {
+            Ok(m) if m.is_file() => match fs::read_to_string(&lock_path).ok().and_then(|s| toml::from_str::<toml::Value>(&s).ok()) {
+                Some(v) => {
+                    let mut counts: HashMap<String, (usize, bool)> = HashMap::new();
+                    for pkg in v.get("package").and_then(toml::Value::as_array).into_iter().flatten() {
+                        if let Some(name) = pkg.get("name").and_then(toml::Value::as_str) {
+                            let e = counts.entry(name.to_owned()).or_insert((0, false));
+                            e.0 += 1;
+                            if pkg.get("source").is_none() { e.1 = true; }
+                        }
+                    }
+                    for (name, (n, has_local)) in counts {
+                        if n >= 2 && has_local { map.entry(name).or_default().complete = false; }
                     }
                 }
-                for (name, (n, has_local)) in counts {
-                    if n >= 2 && has_local { map.entry(name).or_default().complete = false; }
-                }
-            }
-            None => complete = false,
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        _ => complete = false,
+                None => complete = false,
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => complete = false,
+        }
     }
-    complete
+    (has_manifest, complete, seen)
 }
 
 pub(super) fn collect_cargo_pkg_roots(wctx: &WatchCtx<'_>, cache_dir: &Path, work: &[(PathBuf, CargoFileKind)]) -> (BTreeMap<String, PkgScope>, bool) {
     let Some(canon_root) = wctx.canon_root else { return (BTreeMap::new(), false) };
     let ws_base = wctx.ws_rel.map_or_else(|| wctx.root.to_path_buf(), |w| wctx.root.join(w));
+    let canon_norm = canon_root.to_string_lossy().replace('\\', "/");
+    let canon_norm = canon_norm.trim_end_matches('/');
     // Map unit hashes to exact Cargo package names and record exact build-script unit hashes from fingerprint JSONs.
     let mut hash_to_pkg: HashMap<String, Option<String>> = HashMap::new();
     let mut build_script_hashes: HashSet<String> = HashSet::new();
@@ -210,10 +217,26 @@ pub(super) fn collect_cargo_pkg_roots(wctx: &WatchCtx<'_>, cache_dir: &Path, wor
         }
     }
     let (mut map, mut dir_pkgs) = (BTreeMap::<String, PkgScope>::new(), HashMap::<PathBuf, Option<(String, PkgRoot)>>::new());
-    let ws_complete = seed_workspace_pkg_roots(&ws_base, canon_root, wctx, &mut map);
+    let (ws_has_manifest, mut ws_complete, seeded_dirs) = seed_workspace_pkg_roots(&ws_base, canon_root, wctx, &mut map);
+    let (mut abs_pkg_roots, mut abs_paths) = (HashMap::<String, Vec<PkgRoot>>::new(), HashSet::<PathBuf>::new());
+    let mut unit_deps: Vec<(String, Option<String>, bool, String)> = Vec::new();
+    let is_cache = |p: &Path| p.starts_with(cache_dir) || p.starts_with(&wctx.ws_cache) || wctx.canon_cache.is_some_and(|c| p.starts_with(c));
+    let abs_cand = |tok: &str, norm: &str| -> Option<PathBuf> {
+        if let Some(r) = wctx.strip_ws_prefix(norm).or_else(|| norm.strip_prefix(canon_norm).and_then(|r| r.strip_prefix('/'))) {
+            Some(lex_join(wctx.root, r))
+        } else if is_abs_dep_path(tok) { Some(PathBuf::from(tok)) } else { None }
+    };
+    let is_env_tok = |tok: &str| {
+        let b = tok.as_bytes();
+        b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && !matches!(b.get(2), Some(b'/' | b'\\'))
+    };
+    // Pass 1: gather positive absolute-path evidence from ALL `.d` files (including aggregate `<profile>/<name>.d`).
+    // Any absolute workspace path outside `seeded_dirs` proves this target dir was built by another workspace.
     for (path, kind) in work {
         if *kind != CargoFileKind::DepInfo { continue; }
+        let Ok(text) = fs::read_to_string(path) else { continue };
         let unit_info = unit_pkg_and_hash_from_fingerprint(path);
+        let in_build_dir = unit_info.is_some() && path.parent().and_then(Path::parent).and_then(Path::file_name).is_some_and(|n| n == "build");
         let (pkg, dep_hash) = match unit_info {
             Some((p, h)) => (Some(p), Some(h)),
             None => match path.file_stem().and_then(|s| s.to_str()).and_then(split_cargo_unit_hash) {
@@ -221,36 +244,62 @@ pub(super) fn collect_cargo_pkg_roots(wctx: &WatchCtx<'_>, cache_dir: &Path, wor
                 None => (None, None),
             },
         };
-        let (Some(pkg), Ok(text)) = (pkg, fs::read_to_string(path)) else { continue };
-        let in_build_dir = path.parent().and_then(Path::parent).and_then(Path::file_name).is_some_and(|n| n == "build");
-        let is_build_script_dep = in_build_dir || dep_hash.as_deref().is_some_and(|h| build_script_hashes.contains(h));
-        let mut found_for_dep = false;
         for_each_makefile_prereq(&text, |tok| {
-            let b = tok.as_bytes();
-            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && !matches!(b.get(2), Some(b'/' | b'\\')) { return false; }
+            if is_env_tok(tok) { return false; }
             let norm: std::borrow::Cow<'_, str> = if tok.contains('\\') { tok.replace('\\', "/").into() } else { tok.into() };
-            let cand = if let Some(r) = wctx.strip_ws_prefix(&norm) { lex_join(wctx.root, r) }
-                else if is_abs_dep_path(tok) { PathBuf::from(tok) }
-                else { lex_join(&ws_base, &norm) };
-            if cand.starts_with(cache_dir) || cand.starts_with(&wctx.ws_cache) || wctx.canon_cache.is_some_and(|c| cand.starts_with(c)) {
-                return false;
+            let Some(cand) = abs_cand(tok, &norm) else { return false };
+            if is_cache(&cand) { return false; }
+            let dir = if cand.is_dir() { Some(cand.as_path()) } else { cand.parent() };
+            if let Some(d) = dir
+                && let Some((found_pkg, found_root)) = resolve_dir_pkg(d, canon_root, wctx.canon_cache, &mut dir_pkgs)
+            {
+                if let PkgRoot::Workspace(ref rel) = found_root {
+                    let canon_d = if rel.is_empty() { canon_root.to_path_buf() } else { canon_root.join(rel) };
+                    if !seeded_dirs.contains(&canon_d) { ws_complete = false; }
+                }
+                let ar = abs_pkg_roots.entry(found_pkg.clone()).or_default();
+                if !ar.contains(&found_root) { ar.push(found_root.clone()); }
+                let scope = map.entry(found_pkg).or_insert_with(|| PkgScope { roots: Vec::new(), complete: ws_complete });
+                if !scope.roots.contains(&found_root) { scope.roots.push(found_root); }
             }
-            if let Some(parent) = cand.parent()
-                && let Some((found_pkg, found_root)) = resolve_dir_pkg(parent, canon_root, wctx.canon_cache, &mut dir_pkgs)
+            abs_paths.insert(cand);
+            false
+        });
+        if let Some(pkg) = pkg { unit_deps.push((pkg, dep_hash, in_build_dir, text)); }
+    }
+    // Pass 2: verify each unit `.d` file against absolute evidence rather than trusting guessed-workspace relative paths alone.
+    for (pkg, dep_hash, in_build_dir, text) in unit_deps {
+        let is_build_script_dep = in_build_dir || dep_hash.as_deref().is_some_and(|h| build_script_hashes.contains(h));
+        let (mut found_for_dep, mut saw_rel, mut rel_proved) = (false, false, false);
+        for_each_makefile_prereq(&text, |tok| {
+            if is_env_tok(tok) { return false; }
+            let norm: std::borrow::Cow<'_, str> = if tok.contains('\\') { tok.replace('\\', "/").into() } else { tok.into() };
+            let (cand, is_abs) = match abs_cand(tok, &norm) {
+                Some(c) => (c, true),
+                None => (lex_join(&ws_base, &norm), false),
+            };
+            if is_cache(&cand) { return false; }
+            if !is_abs {
+                saw_rel = true;
+                if !ws_has_manifest || !abs_paths.contains(&cand) || !cand.exists() { return false; }
+                rel_proved = true;
+            }
+            let dir = if cand.is_dir() { Some(cand.as_path()) } else { cand.parent() };
+            if let Some(d) = dir
+                && let Some((found_pkg, found_root)) = resolve_dir_pkg(d, canon_root, wctx.canon_cache, &mut dir_pkgs)
                 && found_pkg == pkg
+                && (is_abs || abs_pkg_roots.get(&pkg).is_some_and(|rs| rs.contains(&found_root)))
             {
                 found_for_dep = true;
-                let scope = map.entry(pkg.clone()).or_insert_with(|| PkgScope { roots: Vec::new(), complete: ws_complete });
-                if !scope.roots.contains(&found_root) { scope.roots.push(found_root); }
             }
             false
         });
-        if !found_for_dep && !is_build_script_dep {
+        if (!found_for_dep && !is_build_script_dep) || (is_build_script_dep && saw_rel && !rel_proved) {
             map.entry(pkg).or_default().complete = false;
         }
     }
-    if !ws_complete {
-        for scope in map.values_mut() { scope.complete = false; }
+    for (pkg, scope) in &mut map {
+        if !ws_complete || !abs_pkg_roots.contains_key(pkg) { scope.complete = false; }
     }
     (map, ws_complete)
 }
@@ -294,7 +343,7 @@ pub(super) fn trace_path_to_workspace(
     while let Some(seg) = queue.pop_front() {
         if seg == ".." { cur.pop(); } else { cur.push(&seg); }
         if let Some(hit) = check_in_root(&cur, queue.is_empty()) { return Some(hit); }
-        if wctx.is_managed_cache(&cur) && queue.front().map(String::as_str) != Some("..") { return None; }
+        if wctx.is_managed_cache(&cur) && queue.is_empty() { return None; }
         match fs::symlink_metadata(&cur) {
             Ok(m) if m.file_type().is_symlink() => {
                 hops += 1;
