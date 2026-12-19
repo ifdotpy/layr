@@ -1714,6 +1714,16 @@ mod surface_tests {
     /// Checked bidirectionally with EXACT leaf equality (never prefixes) so any newly added
     /// command or newly covered command immediately fails CI.
     const UNCOVERED_ALLOWLIST: &[(&str, &str)] = &[
+        ("cache cc", "Compiler cache helper covered via cc_daemon unit tests"),
+        ("cache clean", "Cache cleanup covered by cache store unit tests"),
+        ("cache fetch-warm", "Warm cache prefetch requires remote peer/S3"),
+        ("cache gc", "Cache GC covered by layr-core/layr-net unit tests"),
+        ("cache mount", "EROFS/ext4 volume mount requires Linux layr-node-daemon; covered by cmd_cache_vol tests"),
+        ("cache publish", "EROFS/ext4 volume publish covered by cmd_cache_vol unit tests"),
+        ("cache save-ext4", "Linux ext4 image publish requires Linux e2fsprogs"),
+        ("cache status", "Cache volume lease status requires layr-node-daemon"),
+        ("cache sweep", "Cache sweep covered by layr-core unit tests"),
+        ("cache unmount", "EROFS/ext4 volume unmount requires layr-node-daemon"),
         ("daemon restart", "Daemon restart lifecycle covered via daemon_lifecycle.rs"),
         ("daemon start", "Daemon start lifecycle covered via daemon_lifecycle.rs"),
         ("daemon stop", "Daemon stop lifecycle covered via daemon_lifecycle.rs"),
@@ -2040,5 +2050,28 @@ mod surface_tests {
             .map(str::to_owned)
             .collect();
         assert_eq!(listed, expected, "layr --help Commands: section drifted from Cli::command()");
+    }
+
+    #[test]
+    fn cli_clap_debug_assert_and_daemon_start_parse() {
+        Cli::command().debug_assert();
+        Cli::try_parse_from([
+            "layr", "daemon", "start", "--role", "peer",
+            "--listen", "0.0.0.0:7780", "--keep-cache-entries", "15",
+            "--max-action-cache-mb", "20480", "--max-pool-gb", "90",
+            "--max-entry-gb", "32", "--max-project-gb", "45",
+            "--gc-watermark-percent", "85", "--gc-interval-secs", "3600",
+            "--gc-grace-secs", "1800", "--prewarm-pool",
+        ])
+        .expect("peer daemon start flags must parse");
+        Cli::try_parse_from([
+            "layr", "daemon", "start", "--role", "node",
+            "--socket", "/mnt/layr-run/api.sock", "--data-root", "/tmp/data",
+            "--mount-root", "/mnt/layr-run/mounts", "--peer", "peer://127.0.0.1:7780",
+            "--mem-cache-mb", "1024", "--uid", "1001", "--gid", "1001",
+            "--snapshotter-socket", "/run/layr/snapshotter.sock",
+            "--snapshotter-root", "/tmp/snap", "--drain-timeout-secs", "60",
+        ])
+        .expect("node daemon start flags must parse");
     }
 }
