@@ -2748,8 +2748,7 @@ mod tests {
         let mut old_buf = [0u8; 3];
         fd_a.read_at(&mut old_buf, 0).unwrap();
         assert_eq!(&old_buf, b"OLD");
-        // Now write NEW into B (via a fresh path, then drop fd_cache? Actually write populates rw cache,
-        // so check read cache directly by writing raw bytes or checking cached entry before write).
+        // Write NEW directly to path B so the read descriptor cache is not pre-populated via write().
         let (path_b, _) = vfs.upper_file_for_ino(attr.ino).unwrap();
         assert_ne!(path_a, path_b);
         fs::write(&path_b, b"NEW").unwrap();

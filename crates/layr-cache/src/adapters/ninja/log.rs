@@ -22,6 +22,7 @@ pub(crate) fn bound_by_ninja_log(
     baseline: &mut Option<Stamp>,
     legacy_sec: bool,
     upgrade_log_mtime: bool,
+    legacy_secs: &mut HashMap<u64, u32>,
 ) -> Result<()> {
     let text = fs::read_to_string(path)?;
     let written = fs::metadata(path)?.modified()?;
@@ -68,14 +69,14 @@ pub(crate) fn bound_by_ninja_log(
         }
     }
     if sec_trunc {
-        let mut by_sec: HashMap<u64, u32> = HashMap::new();
+        // Check sub-second ambiguity across all `.ninja_log` files in the restored tree.
         for at in latest_by_out.values() {
-            if let Some(&prev_ns) = by_sec.get(&at.as_secs()) {
+            if let Some(&prev_ns) = legacy_secs.get(&at.as_secs()) {
                 if prev_ns != at.subsec_nanos() {
                     bail!(bad("ambiguous sub-second output ordering in legacy Ninja log"));
                 }
             } else {
-                by_sec.insert(at.as_secs(), at.subsec_nanos());
+                legacy_secs.insert(at.as_secs(), at.subsec_nanos());
             }
         }
         if upgrade_log_mtime

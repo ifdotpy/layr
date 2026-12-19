@@ -559,4 +559,32 @@ fn legacy_npm_and_pnpm_verify_staged_modules_and_interop_identities() {
         assert!(super::installed("npm", &ws4, Path::new("node_modules"), &mut InstallChecks::default()).is_some(),
             "FUSE managed-symlink node_modules root must still verify on live save");
     }
+
+    // 6. Optional dependency omitted from hidden lockfile must be absent or match lockfile version
+    //    (both in staged child restore and in live workspace verification).
+    let ws5 = dir.0.join("ws-opt");
+    fs::create_dir_all(ws5.join("node_modules/rootdep")).unwrap();
+    let opt_lock = br#"{"lockfileVersion":3,"packages":{"":{"name":"root"},"node_modules/rootdep":{"version":"1.0.0"},"packages/a/node_modules/dep":{"version":"1.0.0","optional":true}}}"#;
+    let opt_hidden = br#"{"lockfileVersion":3,"packages":{"":{"name":"root"},"node_modules/rootdep":{"version":"1.0.0"}}}"#;
+    fs::write(ws5.join("package-lock.json"), opt_lock).unwrap();
+    fs::write(ws5.join("node_modules/.package-lock.json"), opt_hidden).unwrap();
+    fs::write(ws5.join("node_modules/rootdep/package.json"), br#"{"name":"rootdep","version":"1.0.0"}"#).unwrap();
+    // Absent optional dep passes both live and staged.
+    let staged_opt_empty = dir.0.join("staged-opt-empty");
+    fs::create_dir_all(&staged_opt_empty).unwrap();
+    assert!(super::installed("npm", &ws5, Path::new("packages/a/node_modules"), &mut InstallChecks::default()).is_some());
+    assert!(super::installed_at("npm", &ws5, Path::new("packages/a/node_modules"), &staged_opt_empty).is_some());
+    // Wrong version 2.0.0 present on disk fails staged AND live.
+    let staged_opt_bad = dir.0.join("staged-opt-bad");
+    fs::create_dir_all(staged_opt_bad.join("dep")).unwrap();
+    fs::write(staged_opt_bad.join("dep/package.json"), br#"{"name":"dep","version":"2.0.0"}"#).unwrap();
+    assert!(super::installed_at("npm", &ws5, Path::new("packages/a/node_modules"), &staged_opt_bad).is_none(),
+        "omitted optional dep present at wrong version in staging must be rejected");
+    fs::create_dir_all(ws5.join("packages/a/node_modules/dep")).unwrap();
+    fs::write(ws5.join("packages/a/node_modules/dep/package.json"), br#"{"name":"dep","version":"2.0.0"}"#).unwrap();
+    assert!(super::installed("npm", &ws5, Path::new("packages/a/node_modules"), &mut InstallChecks::default()).is_none(),
+        "omitted optional dep present at wrong version in workspace must fail live admission");
+    // Matching version 1.0.0 passes.
+    fs::write(ws5.join("packages/a/node_modules/dep/package.json"), br#"{"name":"dep","version":"1.0.0"}"#).unwrap();
+    assert!(super::installed("npm", &ws5, Path::new("packages/a/node_modules"), &mut InstallChecks::default()).is_some());
 }

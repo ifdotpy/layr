@@ -128,11 +128,6 @@ pub fn installed(alias: &str, root: &Path, rel: &Path, checks: &mut InstallCheck
     checks.0.entry(path).or_insert_with(|| lock.recorded_in(None)).then_some((parsed.v3_id, parsed.legacy_id))
 }
 
-/// Whether any Node manifest (`package.json`, `pnpm-workspace.yaml`) exists along `rel`'s ancestors.
-pub(crate) fn has_manifests(alias: &str, root: &Path, rel: &Path) -> bool {
-    inputs(alias, root, Some(rel)).is_ok_and(|p| p.has_manifests)
-}
-
 /// Verify an unpacked/staged `modules_dir` against the workspace lockfile (used when restoring a
 /// legacy 2.15.x row that lacks `ORIGIN_VERSION` evidence). Validates packages belonging to `rel`
 /// strictly inside `modules_dir`, and refuses lockless legacy rows when manifests exist.
@@ -222,6 +217,51 @@ fn lf(text: &str) -> Cow<'_, str> {
     if text.contains('\r') { Cow::Owned(text.replace("\r\n", "\n")) } else { Cow::Borrowed(text) }
 }
 
+fn split_node_modules(path: &str) -> Option<(&str, &str)> {
+    path.strip_prefix("node_modules/").map(|rest| ("", rest))
+        .or_else(|| path.split_once("/node_modules/"))
+}
+
+/// An optional package omitted from npm's hidden lockfile must be genuinely absent on disk (with no
+/// symlinked parent dirs) or, if present, match the lockfile's recorded version/link.
+fn npm_optional_absent_or_installed(
+    dir: &Path, staged: Option<(&str, &Path)>, lock: &Map<String, Value>, path: &str, want: &Value,
+) -> bool {
+    let leaf = match staged {
+        Some((cache_prefix, modules_dir)) => {
+            let pfx = format!("{cache_prefix}/");
+            let Some(rest) = path.strip_prefix(&pfx) else { return true };
+            Some((modules_dir, rest))
+        }
+        None => None,
+    };
+    let (base, rel) = match leaf {
+        Some((m, rest)) => (m.to_path_buf(), rest),
+        None => match split_node_modules(path) {
+            Some((prefix, rest)) => (dir.join(prefix).join("node_modules"), rest),
+            None => (dir.to_path_buf(), path),
+        },
+    };
+    if rel.contains('\0') { return false; }
+    let comps: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    if comps.is_empty() || comps.iter().any(|&c| c == "." || c == "..") { return false; }
+    let mut cur = base;
+    for &c in &comps[..comps.len() - 1] {
+        cur.push(c);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.is_dir() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            _ => return false,
+        }
+    }
+    cur.push(comps[comps.len() - 1]);
+    match fs::symlink_metadata(&cur) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(_) => npm_package_installed(dir, leaf, lock, path, want),
+        Err(_) => false,
+    }
+}
+
 /// npm's hidden lockfile lists what is installed: every package of the lockfile with the same
 /// version and source, except optional packages it skipped. `npm install --package-lock-only`
 /// rewrites it without installing, so each listed package must also be installed (see
@@ -230,7 +270,7 @@ fn npm_installed(dir: &Path, staged: Option<(&str, &Path)>, lock: &[u8], hidden:
     fn packages(v: &Value) -> Option<&Map<String, Value>> { v.get("packages")?.as_object() }
     let (Some(lock), Some(hidden)) = (json(lock), json(hidden)) else { return false };
     let (Some(lock), Some(hidden)) = (packages(&lock), packages(&hidden)) else { return false };
-    let installed = |(path, _): &(&String, &Value)| path.contains("node_modules/");
+    let installed = |(path, _): &(&String, &Value)| split_node_modules(path).is_some();
     let same = |a: &Value, b: &Value| ["version", "resolved", "integrity", "link"].iter().all(|f| a.get(f) == b.get(f));
     let prefix = staged.map(|(p, _)| format!("{p}/"));
     hidden.iter().filter(installed).all(|(p, got)| {
@@ -242,8 +282,10 @@ fn npm_installed(dir: &Path, staged: Option<(&str, &Path)>, lock: &[u8], hidden:
             },
             _ => npm_package_installed(dir, None, lock, p, got),
         }
-    }) && lock.iter().filter(installed)
-        .all(|(p, want)| hidden.get(p).map_or(want.get("optional") == Some(&true.into()), |got| same(want, got)))
+    }) && lock.iter().filter(installed).all(|(p, want)| match hidden.get(p) {
+        Some(got) => same(want, got),
+        None => want.get("optional") == Some(&true.into()) && npm_optional_absent_or_installed(dir, staged, lock, p, want),
+    })
 }
 
 /// A package at `path` below `dir` (or mapped via `(modules_dir, rest)` when verifying a staged
@@ -259,7 +301,7 @@ fn npm_package_installed(dir: &Path, staged_leaf: Option<(&Path, &str)>, lock: &
     let logical = dir.join(path);
     let Some(at) = (match staged_leaf {
         Some((m, rest)) => resolve_contained_path(m, rest),
-        None => match path.split_once("node_modules/") {
+        None => match split_node_modules(path) {
             // On FUSE lines `.../node_modules` itself may be a Layr managed symlink; check containment inside it.
             Some((prefix, rest)) => resolve_contained_path(&dir.join(prefix).join("node_modules"), rest),
             None => resolve_contained_path(dir, path),

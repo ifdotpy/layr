@@ -1358,7 +1358,7 @@ impl LineVfs {
                 }
                 SnapshotEntryKind::Dir { mode, mtime, mtime_nsec, in_upper, has_explicit_mtime, has_explicit_mode, opaque, whiteouts, .. } => {
                     if *in_upper || *opaque {
-                        let clean = !snap.dirty_paths.contains(&entry.rel_path) && !*opaque && whiteouts.is_empty();
+                        let clean = !snap.dirty_paths.contains(&entry.rel_path) && !*opaque;
                         ops.push(JournalOp::Mkdir { path: entry.rel_path.clone(), mode: *mode, mtime: *mtime, opaque: *opaque, mtime_nsec: *mtime_nsec, clean });
                     } else if *has_explicit_mode {
                         ops.push(JournalOp::Chmod { path: entry.rel_path.clone(), mode: *mode });

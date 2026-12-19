@@ -239,12 +239,22 @@ pub fn recover(host: &VfsHostState) -> BTreeMap<String, String> {
                         && host.hub.get_line(&hub_key(&project, &line.name)).is_none()
                     {
                         if !fuse_active {
-                            let upper = repo.project_dir.join("vfs").join(line.storage_key()).join("upper");
+                            let state_dir = repo.validated_project_subdir("vfs-state")
+                                .unwrap_or_else(|| repo.project_dir.join("vfs-state"))
+                                .join(line.storage_key());
+                            #[cfg(target_os = "linux")]
+                            let why = if !layr_vfs_fuse::fuse_direct_io_mmap_available() {
+                                "Linux >= 6.6 with FUSE direct-I/O mmap is required"
+                            } else {
+                                "FUSE3 is unavailable on this host (check /dev/fuse and fusermount3)"
+                            };
+                            #[cfg(not(target_os = "linux"))]
+                            let why = "FUSE3 is unavailable on this host";
                             errors.insert(
                                 hub_key(&project, &line.name),
                                 format!(
-                                    "stranded FUSE line (host backend is '{}'; Linux >= 6.6 with FUSE direct-I/O mmap is required): upgrade kernel or downgrade Layr to commit uncommitted work (upper state at {})",
-                                    host.vfs_backend, upper.display(),
+                                    "stranded FUSE line (host backend is '{}'; {why}): upgrade kernel or downgrade Layr to commit uncommitted work (state at {}, upper files under {}/epochs)",
+                                    host.vfs_backend, state_dir.display(), state_dir.display(),
                                 ),
                             );
                         } else if let Err(e) = recover_line(host, &repo, &line.name, false) {
@@ -259,4 +269,30 @@ pub fn recover(host: &VfsHostState) -> BTreeMap<String, String> {
         }
     }
     errors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stranded_fuse_line_reports_real_vfs_state_path_when_backend_is_materialized() {
+        let dir = std::env::temp_dir().join(format!("layr-rec-stranded-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let repo = Repo::init(&home, "demo").unwrap();
+        let sid = "-0123456789abcdef0123456789abcdef";
+        repo.db.write(|tx| {
+            tx.execute("UPDATE lines SET mount_kind='fuse', storage_id=?1 WHERE name='main'", rusqlite::params![sid])?;
+            Ok(())
+        }).unwrap();
+        let mut host = VfsHostState::new(home.clone());
+        host.vfs_backend = "materialized".to_owned();
+        let errs = recover(&host);
+        let msg = errs.get("demo/main").expect("stranded FUSE line must be reported");
+        let expected_state = repo.project_dir.join("vfs-state").join(sid);
+        assert!(msg.contains(&expected_state.display().to_string()), "expected state path in: {msg}");
+        assert!(msg.contains("/epochs"), "expected epochs hint in: {msg}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

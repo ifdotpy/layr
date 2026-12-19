@@ -27,14 +27,14 @@ Layr no longer prunes Cargo `target` folders before a save.
 ## Linux `< 6.6` live FUSE lines (intentional behavior change)
 
 - Writable Linux FUSE3 lines now strictly require kernel `FUSE_DIRECT_IO_ALLOW_MMAP` (Linux 6.6+) so rejected writes and shared mappings cannot observe stale page-cache bytes. On kernels older than 6.6, the host starts in `materialized` mode instead of mounting FUSE.
-- **Migration on Linux `< 6.6`:** commit (`layr snap`) or close live FUSE lines before upgrading Layr. If any live FUSE line from 2.15.x remains unmounted after upgrade, `layr host` recovery reports it explicitly in `recovery_errors` with its upper-layer path so you can upgrade the kernel, temporarily downgrade Layr to commit the work, or inspect the upper files before closing the line.
+- **Migration on Linux `< 6.6`:** commit (`layr snap`) or close live FUSE lines before upgrading Layr. If any live FUSE line from 2.15.x remains unmounted after upgrade, `layr host` recovery reports it explicitly in `recovery_errors` with its state directory (`vfs-state/<storage_key>` and `epochs/` upper files) so you can upgrade the kernel, temporarily downgrade Layr to commit the work, or inspect the upper files before closing the line.
 
 ## Legacy 2.15.x cache rows
 
 - Clean builds publish under unprefixed `<toolchain>` keys (directly shared with 2.15.x peers); partial builds with pending obligations publish under `v3/<toolchain>`.
 - Legacy 2.15.x rows warm automatically on upgrade when sound:
   - Node installs are verified against the workspace lockfile, staged `node_modules` packages, and exact manifest (`package.json` / `pnpm-workspace.yaml`) equality against the cached commit (legacy lockless installs with manifests and legacy rows whose manifests changed go cold intentionally).
-  - Ninja graphs whose 2.15.x whole-second timestamps collapsed sub-second ordering between two outputs in `.ninja_log` go cold intentionally and re-save with exact nanosecond timestamps.
+  - Multi-output Ninja/GN/Siso caches saved by 2.15.x are typically rebuilt once on upgrade because 2.15.x truncated output mtimes to whole seconds (any two outputs finishing in the same second with distinct nanoseconds collapse ordering and go cold so the cache re-saves with exact nanosecond timestamps; single-output or distinct-second graphs warm directly).
 - Set `LAYR_CACHE_LEGACY_ROWS=0` to require v3 sidecar evidence strictly.
 
 ## JSON output

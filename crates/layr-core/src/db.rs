@@ -89,6 +89,11 @@ impl WarmCacheAttach {
             }
         }
         if let Some((win_tc, _, win_used)) = winner {
+            let loser = if win_tc == &self.toolchain { &sibling } else { &self.toolchain };
+            tx.execute(
+                "DELETE FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain=?5",
+                rusqlite::params![commit, self.cache_name, self.os, self.arch, loser],
+            )?;
             if max_used > *win_used {
                 tx.execute(
                     "UPDATE cache_entries SET last_used_at=?1 WHERE commit_oid=?2 AND cache_name=?3 AND os=?4 AND arch=?5 AND toolchain=?6",
@@ -606,14 +611,25 @@ mod tests {
         db.write(|tx| attach("rust", 6).apply_synced_tx(tx, "c1", 300, 300)).unwrap();
         assert_eq!(rows(), vec![("rust".into(), oid(6).to_hex(), 300, 300)]);
 
-        // 4. Shared 2-commit retention bucket across raw and v3/ spellings.
+        // 4. Pre-seeded mixed-client duplicate rows (both raw and v3 at 200) are deduplicated even
+        //    on an older incoming arrival (150), keeping c0 inside a 2-commit retention limit.
+        db.write(|tx| {
+            attach("rust", 9).record_tx(tx, "c0", 100, 100)?;
+            attach("v3/rust", 10).record_tx(tx, "c1", 300, 200)?; // pre-existing mixed-client duplicate alongside raw@300
+            attach("v3/rust", 11).apply_synced_tx(tx, "c1", 150, 350)?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(rows(), vec![("rust".into(), oid(6).to_hex(), 300, 350)]);
+        assert_eq!(db.prune_cache_entries_keep(2).unwrap(), 0);
+
+        // 5. Shared 2-commit retention bucket across raw and v3/ spellings.
         db.write(|tx| {
             attach("v3/rust", 7).apply_synced_tx(tx, "c2", 400, 400)?;
             attach("rust", 8).apply_synced_tx(tx, "c3", 500, 500)?;
             Ok(())
         }).unwrap();
         let evicted = db.prune_cache_entries_keep(2).unwrap();
-        assert_eq!(evicted, 1);
+        assert_eq!(evicted, 2);
         let kept: Vec<String> = db.query_vec("SELECT commit_oid FROM cache_entries ORDER BY commit_oid", [], |r| r.get(0)).unwrap();
         assert_eq!(kept, vec!["c2", "c3"]);
         let _ = std::fs::remove_dir_all(&dir);

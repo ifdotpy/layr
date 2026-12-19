@@ -755,9 +755,8 @@ fn collect_retest_inputs(root: &Path, dir: &Path, out: &mut std::collections::BT
     for entry in fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
         let entry = entry?;
         let path = entry.path();
-        if entry.file_name() == ".git" || entry.file_name() == ".layr" { continue; }
-        let meta = fs::symlink_metadata(&path).with_context(|| format!("stat {}", path.display()))?;
-        if meta.is_dir() && !meta.file_type().is_symlink() {
+        let ft = entry.file_type()?;
+        if ft.is_dir() && !ft.is_symlink() {
             collect_retest_inputs(root, &path, out)?;
         } else {
             let label = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");

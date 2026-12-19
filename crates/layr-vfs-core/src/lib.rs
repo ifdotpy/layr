@@ -3397,6 +3397,35 @@ mod tests {
         assert_eq!(re_after_rm.dirty_paths(), vec!["pkg/user".to_string()]);
         re_after_rm.unmount();
 
+        // 8b. Child whiteout under a clean synthetic parent keeps parent clean across remove/fork + reopen.
+        let lower_pkg_tree = {
+            let b = gblob(&pool2, b"x");
+            let sub = pool2.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "x".into(), oid: b }])).unwrap();
+            pool2.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o040000, name: "pkg".into(), oid: sub }])).unwrap()
+        };
+        let lower_pkg = vec![LayerSpec { name: "main".into(), source: LayerSource::GitTree { root_tree: lower_pkg_tree, default_mtime: base } }];
+        let st_wo = dir.join("state-syn-whiteout");
+        let st_wo_fork = dir.join("state-syn-whiteout-fork");
+        let v_wo = open_vfs("syn-wo", st_wo.clone(), pool2.clone(), tc2.clone(), vec![], base);
+        v_wo.set_managed_link("pkg/out", "/tmp/X").unwrap();
+        v_wo.switch_base(lower_pkg.clone(), Some(base), false).unwrap();
+        let pkg_i = v_wo.lookup(ROOT_INO, "pkg").unwrap().ino;
+        v_wo.unlink(pkg_i, "x").unwrap();
+        let v_wo_fork = v_wo.fork_state(&st_wo_fork, "syn-wo-fork").unwrap();
+        v_wo_fork.switch_base(lower_pkg.clone(), Some(base), false).unwrap();
+        v_wo_fork.unmount();
+        drop(v_wo_fork);
+        v_wo.remove_managed_link("pkg/out").unwrap();
+        v_wo.switch_base(lower_pkg.clone(), Some(base), false).unwrap();
+        v_wo.unmount();
+        drop(v_wo);
+        for (lbl, st_dir) in [("remove", st_wo), ("fork", st_wo_fork)] {
+            let re = open_vfs(lbl, st_dir, pool2.clone(), tc2.clone(), lower_pkg.clone(), base);
+            assert_eq!(re.dirty_paths(), vec!["pkg/x".to_string()], "whiteout parent must stay clean ({lbl})");
+            assert_eq!(re.who_else_snapshot("pkg/other").map(|(_, d)| d), Some(false), "no false sibling overlap ({lbl})");
+            re.unmount();
+        }
+
         // 9. Bounded inode slab capacity across repeated switch_base(reset) and copy-up + rollback.
         let lower_tree = {
             let b = gblob(&pool2, b"seed");

@@ -371,14 +371,14 @@ fn ninja_v5_nanosecond_log_and_epoch_zero_round_trip() {
         "# ninja log v5\n0\t5\t1700000000123456789\tns.o\taaaa\n",
     ).unwrap();
     let mut base = Some((i64::MAX, u32::MAX));
-    super::bound_by_ninja_log(&out.join(".ninja_log"), &mut base, false, false).unwrap();
+    super::bound_by_ninja_log(&out.join(".ninja_log"), &mut base, false, false, &mut std::collections::HashMap::new()).unwrap();
     assert_eq!(base, Some((1_700_000_000, 123_456_789)));
     fs::write(
         out.join(".ninja_log"),
         "# ninja log v5\n0\t5\t1700000005\tsec.o\tbbbb\n",
     ).unwrap();
     let mut base_sec = Some((i64::MAX, u32::MAX));
-    super::bound_by_ninja_log(&out.join(".ninja_log"), &mut base_sec, false, false).unwrap();
+    super::bound_by_ninja_log(&out.join(".ninja_log"), &mut base_sec, false, false, &mut std::collections::HashMap::new()).unwrap();
     assert_eq!(base_sec, Some((1_700_000_005, 0)));
 
     // Exact Unix epoch zero (1970-01-01T00:00:00Z) round-trips through ObjectPool cache trees.
@@ -454,19 +454,40 @@ fn git_depth3_sibling_assume_unchanged_legacy_log_and_stamp_overflow() {
     fs::write(&log, "# ninja log v7\n0\t5\t1700000100123456789\tapp\taaaa\n").unwrap();
     at(&log, UNIX_EPOCH + Duration::from_secs(1_700_000_100));
     let mut b_strict = None;
-    assert!(super::bound_by_ninja_log(&log, &mut b_strict, false, false).is_err());
+    assert!(super::bound_by_ninja_log(&log, &mut b_strict, false, false, &mut std::collections::HashMap::new()).is_err());
     let mut b_legacy = None;
-    super::bound_by_ninja_log(&log, &mut b_legacy, true, true).unwrap();
+    super::bound_by_ninja_log(&log, &mut b_legacy, true, true, &mut std::collections::HashMap::new()).unwrap();
     assert_eq!(b_legacy, Some((1_700_000_100, 0)));
     let mut b_after_upgrade = None;
-    super::bound_by_ninja_log(&log, &mut b_after_upgrade, false, false).unwrap();
+    super::bound_by_ninja_log(&log, &mut b_after_upgrade, false, false, &mut std::collections::HashMap::new()).unwrap();
     assert_eq!(b_after_upgrade, Some((1_700_000_100, 123_456_789)));
 
     let ambig = dir.0.join(".ninja_log_ambig");
     fs::write(&ambig, "# ninja log v7\n0\t5\t1700000100055000000\tapp\taaaa\n0\t5\t1700000100077000000\tgen\tbbbb\n").unwrap();
     at(&ambig, UNIX_EPOCH + Duration::from_secs(1_700_000_100));
-    assert!(super::bound_by_ninja_log(&ambig, &mut None, true, true).is_err(),
+    assert!(super::bound_by_ninja_log(&ambig, &mut None, true, true, &mut std::collections::HashMap::new()).is_err(),
         "two outputs sharing a truncated second with distinct ns must be rejected");
+
+    // Cross-log ambiguity: parent and nested `.ninja_log` each have one output, sharing a
+    // truncated second with distinct nanoseconds -> rejected across the tree.
+    let split = dir.0.join("split-graph");
+    fs::create_dir_all(split.join("sub")).unwrap();
+    fs::write(split.join("build.ninja"), "rule cp\n  command = cp $in $out\nbuild app: cp sub/gen\n").unwrap();
+    fs::write(split.join("sub/build.ninja"), "rule cp\n  command = cp $in $out\nbuild gen: cp ../../input\n").unwrap();
+    fs::write(split.join(".ninja_log"), "# ninja log v7\n0\t5\t1700000100055000000\tapp\taaaa\n").unwrap();
+    fs::write(split.join("sub/.ninja_log"), "# ninja log v7\n0\t5\t1700000100077000000\tgen\tbbbb\n").unwrap();
+    at(&split.join(".ninja_log"), UNIX_EPOCH + Duration::from_secs(1_700_000_100));
+    at(&split.join("sub/.ninja_log"), UNIX_EPOCH + Duration::from_secs(1_700_000_100));
+    let split_ctx = RelocateContext {
+        cache_dir: split.clone(),
+        cache_rel_path: "out".into(),
+        old_root: None,
+        new_root: dir.0.clone(),
+        baseline_mtime: 1_700_000_100,
+        origin: Some(CacheOriginMeta { version: 0, ..Default::default() }),
+    };
+    assert!(NinjaAdapter.relocate(&split_ctx).is_err(),
+        "cross-log same-second distinct-ns legacy graph must be rejected");
 
     // 2. Invalid obligation timestamp `[9223372036854775807, 1000000000]` rejected cleanly without panic.
     let bad_dir = dir.0.join("bad-stamp");

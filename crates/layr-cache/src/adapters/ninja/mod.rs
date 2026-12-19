@@ -71,7 +71,12 @@ impl CacheAdapter for NinjaAdapter {
 }
 
 #[derive(Default)]
-struct NinjaScan { visited: std::collections::HashSet<(std::path::PathBuf, bool)>, extra_deps: Vec<String>, outside_out: bool }
+struct NinjaScan {
+    visited: std::collections::HashSet<(std::path::PathBuf, bool)>,
+    extra_deps: Vec<String>,
+    outside_out: bool,
+    legacy_secs: std::collections::HashMap<u64, u32>,
+}
 
 fn has_non_out_var(s: &str) -> bool {
     let mut rest = s;
@@ -126,7 +131,7 @@ fn verify_graph(
             // Sources go no later than every time Ninja compares against them, including `.ninja_log` restat times.
             let mut f = report.baseline_mtime.map(|s| (s, 0));
             let legacy = ctx.origin.as_ref().is_none_or(|m| m.version < super::ORIGIN_VERSION);
-            bound_by_ninja_log(&path, &mut f, legacy, legacy)?;
+            bound_by_ninja_log(&path, &mut f, legacy, legacy, &mut scan.legacy_secs)?;
             report.baseline_mtime = f.map(|s| s.0);
         }
         if kind.is_dir() { verify_graph(&path, old, ctx, report, unbumpable, scan)?; continue; }

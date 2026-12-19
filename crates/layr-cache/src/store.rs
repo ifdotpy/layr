@@ -507,7 +507,7 @@ fn comparison_floor_stamp(dir: &Path, skip: &[&str]) -> Result<Option<Stamp>> {
             }
             if path.file_name().is_some_and(|n| n == ".ninja_log") {
                 if !is_file { bail!("unsafe build metadata {}", path.display()); }
-                crate::adapters::ninja::bound_by_ninja_log(&path, &mut floor, false, false)?;
+                crate::adapters::ninja::bound_by_ninja_log(&path, &mut floor, false, false, &mut std::collections::HashMap::new())?;
             }
         }
     }
@@ -1050,24 +1050,18 @@ impl CacheManager {
             let mut meta = loaded.unwrap_or_default();
             if handler.evidence() == Evidence::Install {
                 let alias = decl.adapter.to_ascii_lowercase();
-                if !unmarked && meta.install_identity.is_none() && meta.lockfile_hash.is_none() {
-                    bail!("node_modules cache missing recorded lockfile hash");
-                }
-                if !unmarked && meta.install_identity.is_none() && meta.lockfile_hash.as_deref() == Some("none")
-                    && crate::adapters::node::has_manifests(&alias, from, Path::new(&decl.path))
-                {
-                    bail!("unverified: legacy lockless cache cannot verify package manifests");
+                if !unmarked && meta.install_identity.is_none() {
+                    if meta.lockfile_hash.is_none() {
+                        bail!("node_modules cache missing recorded lockfile hash");
+                    }
+                    bail!("unverified: legacy install lacks manifest identity");
                 }
                 let (v3_id, legacy_id) = installed(&alias, from, Path::new(&decl.path), &mut InstallChecks::default())
                     .context("unverified: the install does not match its lockfile")?;
-                if !unmarked {
-                    let ok = match meta.install_identity.as_deref() {
-                        Some(saved) => saved == v3_id,
-                        None => meta.lockfile_hash.as_deref() == Some(legacy_id.as_str())
-                            || meta.lockfile_hash.as_deref() == Some(v3_id.as_str()),
-                    };
-                    if !ok { bail!("unverified: the install does not match its saved lockfile hash"); }
+                if !unmarked && meta.install_identity.as_deref() != Some(v3_id.as_str()) {
+                    bail!("unverified: the install does not match its saved lockfile hash");
                 }
+                meta.version = ORIGIN_VERSION;
                 meta.install_identity = Some(v3_id);
                 meta.lockfile_hash = Some(legacy_id);
             }
@@ -1087,7 +1081,10 @@ impl CacheManager {
                 };
                 let listing = History::Layr(repo).listing(&commit)?;
                 let captured = capture_obligations(from, &listing, floor, meta.settled_at, None, false, MAX_OBLIGATIONS)
-                    .map_err(|r| anyhow!("{r}: donor input capture failed"))?;
+                    .map_err(|r| match r {
+                        SkipReason::PendingInputs => anyhow!("pending_inputs: donor has too many changed inputs"),
+                        _ => anyhow!("{r}: cannot capture donor inputs"),
+                    })?;
                 meta.version = ORIGIN_VERSION;
                 meta.source_commit.get_or_insert(commit);
                 meta.obligations.get_or_insert_default().extend(captured);
@@ -1621,7 +1618,8 @@ fn check_row(dir: &Path, workspace_root: &Path, history: History<'_>, commit: &s
                 bail!("row_mismatch: legacy install does not match saved lockfile hash");
             }
             // Legacy 2.15.x digests omitted `package.json`/`pnpm-workspace.yaml`; verify every
-            // ancestor manifest blob matches the cached commit before accepting reuse.
+            // ancestor manifest blob matches the cached commit before accepting reuse, then
+            // persist the verified v3 identity into staging so later live forks catch manifest drift.
             let listing = history.listing(commit)
                 .map_err(|_| anyhow!("row_mismatch: cannot verify legacy install manifests for commit {commit}"))?;
             for (mpath, ws_oid) in &staged.manifest_oids {
@@ -1630,6 +1628,13 @@ fn check_row(dir: &Path, workspace_root: &Path, history: History<'_>, commit: &s
                     bail!("row_mismatch: legacy install manifest '{mpath}' changed since cached commit");
                 }
             }
+            let mut upgraded = meta.unwrap_or_else(|| CacheOriginMeta::selected(&decl.adapter, Some(platform), Path::new(&decl.path)));
+            upgraded.version = ORIGIN_VERSION;
+            upgraded.source_commit = Some(commit.to_owned());
+            upgraded.install_identity = Some(staged.v3_id);
+            upgraded.lockfile_hash = Some(staged.legacy_id);
+            upgraded.save(dir)?;
+            return Ok(Some(upgraded));
         }
     }
     Ok(meta)
@@ -1664,14 +1669,13 @@ pub fn install_git_cache(
         meta.save(&dst)?;
         Ok(Some((batch, meta)))
     })?;
-    if let Some((mut batch, mut meta)) = committed {
+    if let Some((batch, mut meta)) = committed {
         if let Err(err) = batch.lower(root) {
             return Ok(Some(format!("cache installed, but source lowering failed: {err:#}")));
         }
         if let Some(settled) = layr_objects::fsutil::advance_clock_marker(root) {
             meta.settled_at = Some(settled);
             let _ = meta.save(&dst);
-            batch.stamp_preserved_settled(settled);
         }
     }
     Ok(None)
@@ -2196,8 +2200,6 @@ pub struct RestoreBatch {
     /// The time of every file of a freshly mounted lower layer.
     lower: Option<i64>,
     live_floor: Option<i64>,
-    /// Preserved sibling cache directories whose sidecar `settled_at` should advance after lowering.
-    preserved_dirs: Vec<PathBuf>,
     /// L inputs and the time each was given (`None`: none could be).
     bumped: BTreeMap<String, Option<SystemTime>>,
     /// L inputs that are never lowered: dirty, edited, link targets, and changed for a live graph.
@@ -2425,7 +2427,6 @@ impl RestoreBatch {
             Err(_) => (false, true),
         };
         if exempt { return; }
-        self.preserved_dirs.push(dir.to_path_buf());
         if has_pending { self.live_floor = Some(0); return; }
         let ts = match baseline.filter(|&t| t > 0) {
             Some(ts) => ts,
@@ -2438,15 +2439,6 @@ impl RestoreBatch {
         self.live_floor = Some(self.live_floor.map_or(ts, |old| old.min(ts)));
     }
 
-    fn stamp_preserved_settled(&mut self, settled: Stamp) {
-        for dir in std::mem::take(&mut self.preserved_dirs) {
-            if let Ok(Some(mut meta)) = CacheOriginMeta::load(&dir) && meta.version == ORIGIN_VERSION {
-                meta.settled_at = Some(meta.settled_at.map_or(settled, |old| old.max(settled)));
-                let _ = meta.save(&dir);
-            }
-        }
-    }
-
     /// Lower what may be lowered, then install each graph's identity record (stamped with the
     /// post-lowering filesystem clock reading) and attach it to `reports`.
     pub fn finish(&mut self, root: &Path, reports: &mut [MaterializeReport]) -> Result<()> {
@@ -2456,9 +2448,6 @@ impl RestoreBatch {
             if meta.version == ORIGIN_VERSION && settled.is_some() { meta.settled_at = settled; }
             meta.save(&dir)?;
             for report in reports.iter_mut().filter(|r| r.native_dir == dir) { report.origin = Some(meta.clone()); }
-        }
-        if !self.restored.is_empty() && let Some(s) = settled {
-            self.stamp_preserved_settled(s);
         }
         Ok(())
     }

@@ -320,7 +320,8 @@ fn a_directory_moved_and_put_back_is_written(backend: Backend) {
 layr_testkit::backends!(moved_dir, [plain, btrfs, fuse], a_directory_moved_and_put_back_is_written);
 
 /// Saving an unchanged restored tree twice preserves `settled_at` so lowered sources stay clean
-/// and the next warm restore needs zero Ninja rebuilds.
+/// and the next warm restore needs zero Ninja rebuilds; conversely, warming a sibling graph never
+/// advances another graph's `settled_at` to hide a prior timestamp-preserving (`cp -p`/`touch -r`) edit.
 fn repeated_save_of_unchanged_restored_tree_stays_warm(backend: Backend) {
     let Some(p) = Project::ninja("resave-warm", backend) else { return };
     p.ok(&["snap", "-m", "A"]);
@@ -328,14 +329,44 @@ fn repeated_save_of_unchanged_restored_tree_stays_warm(backend: Backend) {
     p.build(&p.main);
     p.ok(&["cache", "save", "graph"]);
     p.ok(&["fork", "f1", "--mount", "graph"]);
-    // Save twice without changing anything in f1.
-    p.layr(&p.line("f1"), &["cache", "save", "graph"]);
-    p.layr(&p.line("f1"), &["cache", "save", "graph"]);
+    // Save twice without changing anything in f1: both must publish cleanly.
+    for _ in 0..2 {
+        let j: serde_json::Value = serde_json::from_str(&p.layr(&p.line("f1"), &["--json", "cache", "save", "graph"])).unwrap();
+        assert!(j["skipped"].as_array().unwrap().is_empty() && j["saved"].as_array().unwrap().len() == 1, "{j}");
+    }
     p.ok(&["fork", "f2", "--mount", "graph"]);
     let dry = Command::new("ninja").args(["-C"]).arg(p.line("f2").join("out")).arg("-n").output().unwrap();
     assert!(dry.status.success() && String::from_utf8_lossy(&dry.stdout).contains("no work to do"),
         "expected warm no-op after repeated save: stdout={} stderr={}",
         String::from_utf8_lossy(&dry.stdout), String::from_utf8_lossy(&dry.stderr));
+
+    // Two-graph sibling warm must never erase put-back ctime evidence for the other graph.
+    let cfg = "[caches.one]\npath = \"one\"\nadapter = \"gn\"\n[caches.two]\npath = \"two\"\nadapter = \"gn\"\n";
+    let p2 = Project::new("sibling-putback", backend, cfg);
+    fs::write(p2.main.join("input"), "A\n").unwrap();
+    p2.ok(&["snap", "-m", "A"]);
+    p2.ok(&["cache", "warm", "one"]);
+    p2.ok(&["cache", "warm", "two"]);
+    let mk = |d: &Path| {
+        fs::create_dir_all(d).unwrap();
+        fs::write(d.join("build.ninja"), "rule cp\n  command = cp $in $out\nbuild result: cp ../input\n").unwrap();
+        assert!(Command::new("ninja").arg("-C").arg(d).output().unwrap().status.success());
+    };
+    mk(&p2.main.join("one"));
+    mk(&p2.main.join("two"));
+    p2.ok(&["cache", "save", "one"]);
+    p2.ok(&["cache", "save", "two"]);
+    let put = Command::new("sh").current_dir(&p2.main).args([
+        "-c", "cp -p input ref && echo Z >input && ninja -C one && sleep .04 && cat ref >input && touch -r ref input && rm ref",
+    ]).output().unwrap();
+    assert!(put.status.success(), "{put:?}");
+    p2.ok(&["cache", "warm", "two"]);
+    p2.ok(&["cache", "save", "one"]);
+    p2.ok(&["fork", "next", "--mount", "one"]);
+    assert_eq!(fs::read_to_string(p2.line("next").join("one/result")).unwrap(), "Z\n");
+    assert!(Command::new("ninja").arg("-C").arg(p2.line("next").join("one")).output().unwrap().status.success());
+    assert_eq!(fs::read_to_string(p2.line("next").join("one/result")).unwrap(), "A\n",
+        "warming sibling `two` must not hide put-back edit on `one`");
 }
 layr_testkit::backends!(resave_warm, [plain, btrfs, fuse], repeated_save_of_unchanged_restored_tree_stays_warm);
 
