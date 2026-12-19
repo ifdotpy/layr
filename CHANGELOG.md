@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.16.0](https://github.com/ifdotpy/layr/compare/v2.15.1...v2.16.0) (2026-12-19)
+
+
+### Features
+
+* **cache:** simplify cache proof, add 2.15.x compat, and optimize FUSE3 ([#520](https://github.com/ifdotpy/layr/issues/520)) ([4711837](https://github.com/ifdotpy/layr/commit/471183737566428f821ba9ba002edf45b0ca003d))
+
 ## [2.15.1](https://github.com/ifdotpy/layr/compare/v2.15.0...v2.15.1) (2026-12-18)
 
 
