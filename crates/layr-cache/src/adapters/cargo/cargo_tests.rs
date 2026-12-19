@@ -421,6 +421,7 @@ fn verify_unbumpable_collapses_many_units_into_compact_summary() {
     assert!(w2[0].starts_with("invalidated 5 units (unbumpable input '") && w2[0].ends_with(", +2 more)"), "{w2:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     use super::{CacheAdapter, CargoAdapter, RelocateContext};
@@ -429,43 +430,95 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
         fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
     }
     let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-scope-{}", rand::random::<u64>())));
-    let (ws, cache) = (root.0.join("ws"), root.0.join("target"));
+    let (ws, cache, ext) = (root.0.join("ws"), root.0.join("target"), root.0.join("ext_git"));
     fs::create_dir_all(ws.join("crates/alpha/src")).unwrap();
     fs::create_dir_all(ws.join("crates/beta/src")).unwrap();
+    fs::create_dir_all(ws.join("crates/common")).unwrap();
+    fs::create_dir_all(ws.join("crates/pkg/src")).unwrap();
+    fs::create_dir_all(ws.join("shared")).unwrap();
+    fs::create_dir_all(ext.join("src")).unwrap();
     fs::write(ws.join("crates/alpha/Cargo.toml"), "[package]\nname = \"alpha\"\n").unwrap();
     fs::write(ws.join("crates/beta/Cargo.toml"), "[package]\nname = \"beta\"\n").unwrap();
+    fs::write(ws.join("crates/common/Cargo.toml"), "[package]\nname = \"common\"\n").unwrap();
+    fs::write(ws.join("crates/pkg/Cargo.toml"), "[package]\nname = \"some-pkg\"\n").unwrap();
+    fs::write(ext.join("Cargo.toml"), "[package]\nname = \"ext_git\"\n").unwrap();
+    fs::write(ws.join("shared/target.txt"), "v1").unwrap();
+    std::os::unix::fs::symlink("target.txt", ws.join("shared/link")).unwrap();
 
-    let (u_alpha, u_beta, u_ext) = (
+    let (u_alpha, u_beta, u_ext, u_shared_build) = (
         cache.join(format!("debug/.fingerprint/alpha-{H1}")),
         cache.join(format!("debug/.fingerprint/beta-{H2}")),
         cache.join("debug/.fingerprint/ext_git-3333333333333333"),
+        cache.join("debug/.fingerprint/some-pkg-4444444444444444"),
     );
-    for u in [&u_alpha, &u_beta, &u_ext] { fs::create_dir_all(u).unwrap(); }
+    for u in [&u_alpha, &u_beta, &u_ext, &u_shared_build] { fs::create_dir_all(u).unwrap(); }
     fs::create_dir_all(cache.join("debug/deps")).unwrap();
+    fs::create_dir_all(cache.join("debug/build/some-pkg-4444444444444444")).unwrap();
     fs::write(cache.join(format!("debug/deps/libalpha-{H1}.d")), format!("libalpha.rlib: {}/crates/alpha/src/lib.rs\n", ws.display())).unwrap();
     fs::write(cache.join(format!("debug/deps/libbeta-{H2}.d")), format!("libbeta.rlib: {}/crates/beta/src/lib.rs\n", ws.display())).unwrap();
-    fs::write(cache.join("debug/deps/libext_git-3333333333333333.d"), "libext_git.rlib: /external/cargo/git/ext_git/src/lib.rs\n").unwrap();
+    // External dep with OUT_DIR generated file + comment line: must still resolve strictly to ext_git (not workspace).
+    fs::write(
+        cache.join("debug/deps/libext_git-3333333333333333.d"),
+        format!("# env-dep:VALUE=OLD\nlibext_git.rlib: {}/src/lib.rs {}/debug/build/ext_git-3333333333333333/out/gen.rs\n", ext.display(), cache.display()),
+    ).unwrap();
+    // Shared build script in `common` + renamed binary `different-bin` sharing hash 4444... with `some-pkg`.
+    fs::write(
+        cache.join("debug/build/some-pkg-4444444444444444/build-script-build.d"),
+        format!("build: {}/crates/pkg/../common/script.rs\n", ws.display()),
+    ).unwrap();
+    fs::write(
+        cache.join("debug/deps/different_bin-4444444444444444.d"),
+        format!("different_bin: {}/crates/pkg/src/main.rs\n", ws.display()),
+    ).unwrap();
     fs::write(u_alpha.join("run-build-script-b.json"), r#"{"local":[{"Precalculated":"1700000000.0s (src/lib.rs)"}]}"#).unwrap();
     fs::write(u_beta.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
     fs::write(u_ext.join("run-build-script-b.json"), r#"{"local":[{"Precalculated":"1700000000.0s (build.rs)"},{"RerunIfChanged":{"paths":["build.rs"]}}]}"#).unwrap();
+    fs::write(u_shared_build.join("run-build-script-b.json"), r#"{"local":[{"Precalculated":"1700000000.0s (src/main.rs)"}]}"#).unwrap();
 
     let ctx = RelocateContext {
         old_root: None, new_root: ws.clone(), cache_dir: cache.clone(),
         cache_rel_path: "target".into(), baseline_mtime: 100, origin: None,
     };
 
-    // Unrelated retargeted JS symlink outside every Rust package must invalidate 0 units.
+    // 1. Unrelated retargeted JS symlink outside every Rust package must invalidate 0 units.
     let w0 = CargoAdapter.verify_unbumpable(&ctx, &[], &["ports/etcher/port/ui/attar-host/native-sink.js".into()]).unwrap();
-    assert!(w0.is_empty(), "unrelated symlink must not invalidate Precalculated/RerunIfChanged('.')/external units: {w0:?}");
-    assert!(u_alpha.exists() && u_beta.exists() && u_ext.exists());
+    assert!(w0.is_empty(), "unrelated symlink must not invalidate proven-scope units: {w0:?}");
+    assert!(u_alpha.exists() && u_beta.exists() && u_ext.exists() && u_shared_build.exists());
 
-    // A retargeted link inside crates/alpha invalidates ONLY alpha.
-    let w1 = CargoAdapter.verify_unbumpable(&ctx, &[], &["crates/alpha/data/link.js".into()]).unwrap();
-    assert_eq!(w1, vec!["invalidated 1 unit (retargeted link 'crates/alpha/data/link.js')"]);
+    // 2. Shared build script crate `some-pkg` (proven via hash -> crates/pkg, NOT crates/common) invalidates on crates/pkg/link.
+    let w_pkg = CargoAdapter.verify_unbumpable(&ctx, &["crates/pkg/link".into()], &[]).unwrap();
+    assert_eq!(w_pkg, vec!["invalidated 1 unit (unbumpable input 'crates/pkg/link')"]);
+    assert!(!u_shared_build.exists() && u_alpha.exists() && u_beta.exists() && u_ext.exists());
+
+    // 3. Unchanged symlink inside `crates/alpha` pointing to changed workspace `shared/link` MUST invalidate alpha (and not beta/ext).
+    std::os::unix::fs::symlink("../../shared/link", ws.join("crates/alpha/shared")).unwrap();
+    let w_alias = CargoAdapter.verify_unbumpable(&ctx, &["shared/link".into()], &[]).unwrap();
+    assert_eq!(w_alias, vec!["invalidated 1 unit (unbumpable input 'shared/link')"]);
     assert!(!u_alpha.exists() && u_beta.exists() && u_ext.exists());
 
-    // A retargeted link inside crates/beta invalidates ONLY beta (external crate stays intact).
-    let w2 = CargoAdapter.verify_unbumpable(&ctx, &[], &["crates/beta/link.js".into()]).unwrap();
-    assert_eq!(w2, vec!["invalidated 1 unit (retargeted link 'crates/beta/link.js')"]);
-    assert!(!u_beta.exists() && u_ext.exists());
+    // 4. External crate symlink pointing back into workspace (`ext/shared -> ../ws/shared`) MUST invalidate ext_git.
+    std::os::unix::fs::symlink(ws.join("shared"), ext.join("shared")).unwrap();
+    fs::write(u_ext.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["shared/link"]}}]}"#).unwrap();
+    let w_ext = CargoAdapter.verify_unbumpable(&ctx, &["shared/link".into()], &[]).unwrap();
+    assert_eq!(w_ext, vec!["invalidated 1 unit (unbumpable input 'shared/link')"]);
+    assert!(!u_ext.exists() && u_beta.exists());
+
+    // 5. Retargeted link inside crates/beta invalidates ONLY beta.
+    let w_beta = CargoAdapter.verify_unbumpable(&ctx, &[], &["crates/beta/link.js".into()]).unwrap();
+    assert_eq!(w_beta, vec!["invalidated 1 unit (retargeted link 'crates/beta/link.js')"]);
+    assert!(!u_beta.exists());
+
+    // 6. Root package (`PkgRoot::Workspace("")`) watching `src/lib.rs` must stay warm on unrelated
+    // symlink changes, while `Precalculated` (`.`) on the root package invalidates as expected.
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(ws.join("Cargo.toml"), "[package]\nname = \"root_pkg\"\n").unwrap();
+    let u_root = cache.join("debug/.fingerprint/root_pkg-5555555555555555");
+    fs::create_dir_all(&u_root).unwrap();
+    fs::write(cache.join("debug/deps/libroot_pkg-5555555555555555.d"), format!("libroot_pkg.rlib: {}/src/lib.rs\n", ws.display())).unwrap();
+    fs::write(u_root.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["src/lib.rs"]}}]}"#).unwrap();
+    assert!(CargoAdapter.verify_unbumpable(&ctx, &[], &["ports/etcher/native-sink.js".into()]).unwrap().is_empty());
+    assert!(u_root.exists());
+    fs::write(u_root.join("run-build-script-b.json"), r#"{"local":[{"Precalculated":"1700000000.0s (src/lib.rs)"}]}"#).unwrap();
+    assert_eq!(CargoAdapter.verify_unbumpable(&ctx, &[], &["ports/etcher/native-sink.js".into()]).unwrap().len(), 1);
+    assert!(!u_root.exists());
 }

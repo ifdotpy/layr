@@ -1,7 +1,7 @@
 //! Cargo binary dep-info (`dep-*` in `.fingerprint/` / `build/*/fingerprint/`) codec and relocation.
 
 use anyhow::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::cache_common::dep_matches_unbumpable;
 
@@ -99,34 +99,29 @@ pub(super) fn relocate_cargo_binary_dep(path: &Path, old: &str, new: &str) -> Re
     Ok(Ok(write_relocated(path, &out, orig_mtime)?))
 }
 
-pub(super) fn cargo_binary_dep_hits<'a>(
+pub(super) fn cargo_binary_dep_hits(
     data: &[u8],
-    root: &Path,
-    new_prefix: &str,
-    old_prefix: Option<&str>,
-    ws_rel: Option<&str>,
-    pkg_scope: Option<&[String]>,
-    unbumpable: &'a [String],
-) -> Result<Option<&'a str>> {
+    wctx: &super::WatchCtx<'_>,
+    pkg_roots: Option<&[super::PkgRoot]>,
+    dir_cache: &mut std::collections::HashMap<PathBuf, Option<String>>,
+) -> Result<Option<String>> {
     let entries = parse_cargo_binary_dep(data).ok_or_else(|| anyhow::anyhow!("unsupported Cargo binary dep-info"))?;
+    let known_roots = pkg_roots.filter(|r| !r.is_empty());
     for (kind, range) in entries {
         if kind == BinDepKind::Target {
             continue;
         }
         let p = std::str::from_utf8(&data[range])?;
-        if kind == BinDepKind::Package {
-            match pkg_scope {
-                Some([]) if !super::is_abs_dep_path(p) && !p.split(['/', '\\']).any(|s| s == "..") => continue,
-                Some(bases) if !bases.is_empty() => {
-                    if let Some(u) = bases.iter().find_map(|b| dep_matches_unbumpable(p, root, new_prefix, old_prefix, Some(b), unbumpable, false)) {
-                        return Ok(Some(u));
-                    }
-                    continue;
-                }
-                _ => {}
+        if kind == BinDepKind::Package && let Some(roots) = known_roots && !super::is_abs_dep_path(p) {
+            if let Some(u) = super::roots_rel_hits(roots, p, wctx, dir_cache) {
+                return Ok(Some(u));
             }
+            continue;
         }
-        if let Some(u) = dep_matches_unbumpable(p, root, new_prefix, old_prefix, ws_rel, unbumpable, kind == BinDepKind::Package) {
+        if let Some(u) = dep_matches_unbumpable(p, wctx.root, wctx.new_prefix, wctx.old_prefix, wctx.ws_rel, wctx.unbumpable, kind == BinDepKind::Package) {
+            return Ok(Some(u.to_owned()));
+        }
+        if kind == BinDepKind::Absolute && super::is_abs_dep_path(p) && let Some(u) = super::trace_abs_hit(p, wctx, dir_cache) {
             return Ok(Some(u));
         }
     }

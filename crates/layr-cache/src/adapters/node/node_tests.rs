@@ -807,4 +807,86 @@ fn legacy_npm_and_pnpm_self_verified_without_lockfile_hash() {
     let line_c = repo.get_line("main").unwrap().unwrap();
     let rep_cl = restore(&line_c, "npm_nohash", &decl_root);
     assert!(rep_cl.cold_fallback && !rep_cl.warm_hit, "changed package-lock.json must reject legacy npm cache: {rep_cl:?}");
+
+    // 6. Ancestor lockfile drift rejects hashless nested standalone package (packages/web has its own lockfile, root lockfile changes).
+    fs::create_dir_all(ws.join("packages/web")).unwrap();
+    fs::write(ws.join("packages/web/package.json"), br#"{"name":"web","dependencies":{"dep":"1.0.0"}}"#).unwrap();
+    fs::write(ws.join("packages/web/package-lock.json"), lock_a).unwrap();
+    let commit_web_a = snap("WEB-A");
+    publish(&commit_web_a, "web_npm", &root_src, None);
+    let decl_web = layr_core::CacheDecl { path: "packages/web/node_modules".into(), adapter: "npm".into(), history: None, limit_gb: None };
+    let line_wa = repo.get_line("main").unwrap().unwrap();
+    assert!(restore(&line_wa, "web_npm", &decl_web).warm_hit, "unchanged ancestor + matching web lock must warm");
+    let _ = fs::remove_dir_all(ws.join("packages/web/node_modules"));
+    fs::write(ws.join("package-lock.json"), lock_a).unwrap(); // root lockfile changed (lock_b -> lock_a)
+    snap("WEB-B");
+    let line_wb = repo.get_line("main").unwrap().unwrap();
+    assert!(restore(&line_wb, "web_npm", &decl_web).cold_fallback, "changed ancestor lockfile must reject hashless nested npm cache");
+
+    // 7. pnpm multi-doc: unchanged env+main doc warms; changed configDependencies env doc goes cold!
+    let _ = fs::remove_file(ws.join("package-lock.json"));
+    let _ = fs::remove_dir_all(ws.join("packages"));
+    let pnpm_main = "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      dep:\n        specifier: 1.0.0\n        version: 1.0.0\n";
+    let pnpm_doc1 = format!("---\nlockfileVersion: '9.0'\nimporters:\n  .:\n    configDependencies:\n      cfg: 1.0.0\n---\n{pnpm_main}");
+    let pnpm_doc2 = format!("---\nlockfileVersion: '9.0'\nimporters:\n  .:\n    configDependencies:\n      cfg: 2.0.0\n---\n{pnpm_main}");
+    fs::write(ws.join("pnpm-lock.yaml"), &pnpm_doc1).unwrap();
+    let commit_p1 = snap("PNPM-1");
+    let pnpm_src = dir.0.join("pnpm-nm");
+    fs::create_dir_all(pnpm_src.join(".pnpm")).unwrap();
+    fs::write(pnpm_src.join(".pnpm/lock.yaml"), pnpm_main).unwrap();
+    publish(&commit_p1, "pnpm_nohash", &pnpm_src, None);
+    let decl_pnpm = layr_core::CacheDecl { path: "node_modules".into(), adapter: "pnpm".into(), history: None, limit_gb: None };
+    let line_p1 = repo.get_line("main").unwrap().unwrap();
+    assert!(restore(&line_p1, "pnpm_nohash", &decl_pnpm).warm_hit, "unchanged pnpm multi-doc without hash must warm");
+    let _ = fs::remove_dir_all(ws.join("node_modules"));
+    fs::write(ws.join("pnpm-lock.yaml"), &pnpm_doc2).unwrap();
+    snap("PNPM-2");
+    let line_p2 = repo.get_line("main").unwrap().unwrap();
+    assert!(restore(&line_p2, "pnpm_nohash", &decl_pnpm).cold_fallback, "changed pnpm env-doc must reject hashless cache");
+
+    // 8. Yarn 1 classic: unchanged lock warms; integrity-only change (same resolved URL) goes cold!
+    let _ = fs::remove_file(ws.join("pnpm-lock.yaml"));
+    let y_res = "https://registry.yarnpkg.com/dep/-/dep-1.0.0.tgz#abc";
+    let y1 = format!("# yarn lockfile v1\n\ndep@1.0.0:\n  version \"1.0.0\"\n  resolved \"{y_res}\"\n  integrity sha512-aaa\n");
+    let y2 = format!("# yarn lockfile v1\n\ndep@1.0.0:\n  version \"1.0.0\"\n  resolved \"{y_res}\"\n  integrity sha512-bbb\n");
+    fs::write(ws.join("yarn.lock"), &y1).unwrap();
+    let commit_y1 = snap("YARN-1");
+    let yarn_src = dir.0.join("yarn-nm");
+    fs::create_dir_all(&yarn_src).unwrap();
+    fs::write(yarn_src.join(".yarn-integrity"), format!(r#"{{"lockfileEntries":{{"dep@1.0.0":"{y_res}"}}}}"#)).unwrap();
+    publish(&commit_y1, "yarn1_nohash", &yarn_src, None);
+    let decl_yarn = layr_core::CacheDecl { path: "node_modules".into(), adapter: "yarn".into(), history: None, limit_gb: None };
+    let line_y1 = repo.get_line("main").unwrap().unwrap();
+    assert!(restore(&line_y1, "yarn1_nohash", &decl_yarn).warm_hit, "unchanged Yarn 1 without hash must warm");
+    let _ = fs::remove_dir_all(ws.join("node_modules"));
+    fs::write(ws.join("yarn.lock"), &y2).unwrap();
+    snap("YARN-2");
+    let line_y2 = repo.get_line("main").unwrap().unwrap();
+    assert!(restore(&line_y2, "yarn1_nohash", &decl_yarn).cold_fallback, "Yarn 1 integrity drift must reject hashless cache");
+
+    // 9. `.layr-lockfile.blake3` sidecar is genuinely consumed on Yarn Berry (where self_verified == false): matching warms, stale & symlink fail.
+    let berry = b"__metadata:\n  version: 8\n\"dep@npm:1.0.0\":\n  version: 1.0.0\n";
+    fs::write(ws.join("yarn.lock"), berry).unwrap();
+    let commit_yb = snap("BERRY-1");
+    let berry_legacy_id = super::installed("yarn", &ws, Path::new("node_modules"), &mut InstallChecks::default()).unwrap().1;
+    let berry_src = dir.0.join("berry-nm");
+    fs::create_dir_all(&berry_src).unwrap();
+    fs::write(berry_src.join(".layr-lockfile.blake3"), format!("{berry_legacy_id}\n")).unwrap();
+    publish(&commit_yb, "berry_sidecar_ok", &berry_src, None);
+    let line_yb = repo.get_line("main").unwrap().unwrap();
+    let rep_ok = restore(&line_yb, "berry_sidecar_ok", &decl_yarn);
+    assert!(rep_ok.warm_hit && !rep_ok.cold_fallback, "Yarn Berry with matching .layr-lockfile.blake3 sidecar must warm: {rep_ok:?}");
+    let _ = fs::remove_dir_all(ws.join("node_modules"));
+    fs::write(berry_src.join(".layr-lockfile.blake3"), "0".repeat(64)).unwrap();
+    publish(&commit_yb, "berry_sidecar_bad", &berry_src, None);
+    assert!(restore(&line_yb, "berry_sidecar_bad", &decl_yarn).cold_fallback, "stale .layr-lockfile.blake3 must go cold");
+    #[cfg(unix)]
+    {
+        fs::remove_file(berry_src.join(".layr-lockfile.blake3")).unwrap();
+        let target = dir.0.join("ext-hash");
+        fs::write(&target, format!("{berry_legacy_id}\n")).unwrap();
+        std::os::unix::fs::symlink(&target, berry_src.join(".layr-lockfile.blake3")).unwrap();
+        publish(&commit_yb, "berry_sidecar_link", &berry_src, None);
+        assert!(restore(&line_yb, "berry_sidecar_link", &decl_yarn).cold_fallback, "symlinked .layr-lockfile.blake3 must be ignored/cold");
+    }
 }

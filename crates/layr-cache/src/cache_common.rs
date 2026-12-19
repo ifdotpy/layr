@@ -89,7 +89,7 @@ fn is_unbumpable_or_ancestor<'a>(rel: &str, unbumpable: &'a [String]) -> Option<
     unbumpable.iter().map(String::as_str).find(|&u| u == rel || rel.starts_with(&format!("{u}/")))
 }
 
-fn path_overlaps_unbumpable<'a>(norm: &str, unbumpable: &'a [String], suffix_mode: bool) -> Option<&'a str> {
+pub(crate) fn path_overlaps_unbumpable<'a>(norm: &str, unbumpable: &'a [String], suffix_mode: bool) -> Option<&'a str> {
     unbumpable.iter().map(String::as_str).find(|&u| {
         u == norm || u.starts_with(&format!("{norm}/")) || norm.starts_with(&format!("{u}/"))
             || (suffix_mode

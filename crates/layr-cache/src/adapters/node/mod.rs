@@ -2,7 +2,7 @@
 
 mod lockfile;
 pub use lockfile::{installed, InstallChecks};
-pub(crate) use lockfile::{installed_at, legacy_lockfile_sidecar, nearest_lock, NO_LOCKFILE_SENTINEL};
+pub(crate) use lockfile::{installed_at, is_legacy_lockfile, legacy_lockfile_sidecar, nearest_lock, NO_LOCKFILE_SENTINEL};
 #[cfg(test)]
 pub(crate) use lockfile::install_identity;
 
