@@ -1368,8 +1368,7 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     let _ = fs::remove_file(sw.0.join("Cargo.toml"));
     let _ = fs::remove_dir_all(sw_ws.join("excl-tools"));
     fs::write(sw_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\"]\n").unwrap();
-    // Ancestor `package.workspace` pointer outside repo (only reachable via `find_ws_at_or_above`,
-    // plus hop count across self-link).
+    // Ancestor `package.workspace` pointer outside repo (only reachable via `find_ws_at_or_above`).
     let ext_anc = sw.0.join("ext-anc/parent");
     fs::create_dir_all(ext_anc.join("child/src")).unwrap();
     fs::write(
@@ -1391,23 +1390,60 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     assert!(!w_anc_pw.is_empty() && !u_run.exists(), "ancestor package.workspace must fail closed: {w_anc_pw:?}");
     let _ = fs::remove_dir_all(sw_ws.join("anc-caller"));
     let _ = fs::remove_dir_all(sw.0.join("ext-anc"));
-    // Ancestor `package.workspace` hop count across self-link (parent in repo, 4 hops up).
-    fs::create_dir_all(sw_ws.join("anc-parent/child/src")).unwrap();
-    fs::write(
-        sw_ws.join("anc-parent/Cargo.toml"),
-        "[package]\nname = \"anc-parent\"\nversion = \"0.1.0\"\nworkspace = \"../../../../ext-inherit-ws\"\n",
-    ).unwrap();
-    fs::write(
-        sw_ws.join("anc-parent/child/Cargo.toml"),
-        "[package]\nname = \"anc-child\"\nversion = \"0.1.0\"\n[dependencies]\nver-pkg.workspace = true\n",
-    ).unwrap();
+    // Literal repeated self-links to an unseen external target (both direct and seeded) must still
+    // inspect the target and fail closed (never cut before an equivalent shorter path is seen).
     std::os::unix::fs::symlink(".", sw_ws.join("self-link")).unwrap();
+    std::os::unix::fs::symlink(sw.0.join("ext-sibling-ws"), sw_ws.join("bridge-ext")).unwrap();
+    fs::create_dir_all(sw_ws.join("lit-rep-tools/src")).unwrap();
+    fs::write(
+        sw_ws.join("lit-rep-tools/Cargo.toml"),
+        "[package]\nname = \"lit-rep-tools\"\nversion = \"0.1.0\"\n[dependencies]\nver-pkg = { path = \"../self-link/self-link/self-link/bridge-ext/app\" }\n",
+    ).unwrap();
     fs::create_dir_all(&u_run).unwrap();
     fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
-    let w_anc_pw_hops = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
-    assert!(!w_anc_pw_hops.is_empty() && !u_run.exists(), "ancestor package.workspace .. hops across self-link must fail closed: {w_anc_pw_hops:?}");
+    let w_lit_rep_direct = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(!w_lit_rep_direct.is_empty() && !u_run.exists(), "direct literal repeated self-link to unseen package must fail closed: {w_lit_rep_direct:?}");
+    let _ = fs::remove_dir_all(sw_ws.join("lit-rep-tools"));
+    fs::write(
+        sw_ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"demo\"]\n[workspace.dependencies]\nver-pkg = { path = \"self-link/self-link/bridge-ext/app\" }\n",
+    ).unwrap();
+    fs::create_dir_all(&u_run).unwrap();
+    fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    let w_lit_rep_seed = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(!w_lit_rep_seed.is_empty() && !u_run.exists(), "seeded literal repeated self-link to unseen package must fail closed: {w_lit_rep_seed:?}");
+    let _ = fs::remove_file(sw_ws.join("bridge-ext"));
     let _ = fs::remove_file(sw_ws.join("self-link"));
-    let _ = fs::remove_dir_all(sw_ws.join("anc-parent"));
+    fs::write(sw_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\"]\n").unwrap();
+    // External workspace with `self -> .` and `../self/helper` stays warm (seeded & non-seeded).
+    let ext_self = sw.0.join("ext-self-ws");
+    fs::create_dir_all(ext_self.join("foo/src")).unwrap();
+    fs::create_dir_all(ext_self.join("helper/src")).unwrap();
+    fs::write(ext_self.join("Cargo.toml"), "[workspace]\nmembers = [\"foo\"]\n").unwrap();
+    fs::write(
+        ext_self.join("foo/Cargo.toml"),
+        "[package]\nname = \"ext-foo\"\nversion = \"0.1.0\"\n[dependencies]\next-helper = { path = \"../self/helper\" }\n",
+    ).unwrap();
+    fs::write(ext_self.join("helper/Cargo.toml"), "[package]\nname = \"ext-helper\"\nversion = \"0.1.0\"\n").unwrap();
+    std::os::unix::fs::symlink(".", ext_self.join("self")).unwrap();
+    fs::create_dir_all(sw_ws.join("ext-caller/src")).unwrap();
+    fs::write(
+        sw_ws.join("ext-caller/Cargo.toml"),
+        "[package]\nname = \"ext-caller\"\nversion = \"0.1.0\"\n[dependencies]\next-foo = { path = \"../../ext-self-ws/foo\" }\n",
+    ).unwrap();
+    fs::create_dir_all(&u_run).unwrap();
+    fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    let w_ext_self_scan = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(w_ext_self_scan.is_empty() && u_run.exists(), "external workspace self-link (scan) must stay warm: {w_ext_self_scan:?}");
+    fs::write(
+        sw_ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"demo\"]\n[workspace.dependencies]\next-foo = { path = \"../ext-self-ws/foo\" }\n",
+    ).unwrap();
+    let w_ext_self_seed = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(w_ext_self_seed.is_empty() && u_run.exists(), "external workspace self-link (seed) must stay warm: {w_ext_self_seed:?}");
+    let _ = fs::remove_dir_all(sw_ws.join("ext-caller"));
+    let _ = fs::remove_dir_all(&ext_self);
+    fs::write(sw_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\"]\n").unwrap();
     // Symlinked repo root (`sym_ctx`: `sym-parent/alias-repo -> ws`) combined with external dir
     // symlink AND internal shortcut must preserve lexical `base` rebase onto `lex_root`.
     let ext_elsewhere = sw.0.join("elsewhere-sym");
@@ -1422,12 +1458,12 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     let w_sym_ext_link = CargoAdapter.verify_unbumpable(&sym_ctx, &["shared/link".into()], &[]).unwrap();
     assert!(!w_sym_ext_link.is_empty() && !u_run.exists(), "symlinked repo root + external dir link must preserve lex_root rebase: {w_sym_ext_link:?}");
     let _ = fs::remove_file(sw_ws.join("ext-linked"));
-    fs::create_dir_all(sw_ws.join("deep/inner/tools/src")).unwrap();
+    fs::create_dir_all(sw_ws.join("deep/inner/sub/tools/src")).unwrap();
     fs::write(
-        sw_ws.join("deep/inner/tools/Cargo.toml"),
+        sw_ws.join("deep/inner/sub/tools/Cargo.toml"),
         "[package]\nname = \"deep-tools\"\nversion = \"0.1.0\"\n[dependencies]\nver-pkg = { path = \"../../../../ext-sibling-ws/app\" }\n",
     ).unwrap();
-    std::os::unix::fs::symlink("deep/inner", sw_ws.join("short-a")).unwrap();
+    std::os::unix::fs::symlink("deep/inner/sub", sw_ws.join("short-a")).unwrap();
     fs::create_dir_all(&u_run).unwrap();
     fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
     let w_sym_in_alias = CargoAdapter.verify_unbumpable(&sym_ctx, &["shared/link".into()], &[]).unwrap();
