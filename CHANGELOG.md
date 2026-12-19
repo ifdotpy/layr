@@ -1,11 +1,7 @@
 # Changelog
 
-## [3.0.0](https://github.com/ifdotpy/layr/compare/v2.15.1...v3.0.0) (2026-12-19)
+## [2.16.0](https://github.com/ifdotpy/layr/compare/v2.15.1...v2.16.0) (2026-12-19)
 
-
-### ⚠ BREAKING CHANGES
-
-* **cache:** Drops layr-rustc and bumps cache key namespace (one-time cold seed after upgrade); manual cache save on overlayfs or mounted lines skips as unknown (use `layr run --save-caches`).
 
 ### Features
 
