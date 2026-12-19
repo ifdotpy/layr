@@ -49,6 +49,10 @@ pub struct PeerServeFlags {
     #[arg(long, default_value_t = 0)]
     pub keep_cache_entries: usize,
     #[arg(long, default_value_t = 0)]
+    pub max_action_cache_mb: u64,
+    #[arg(long, default_value_t = 0)]
+    pub max_pool_gb: u64,
+    #[arg(long, default_value_t = 0)]
     pub gc_interval_secs: u64,
     #[arg(long, default_value_t = 600)]
     pub gc_grace_secs: u64,
@@ -70,7 +74,7 @@ impl PeerServeOptions {
     pub fn for_pairing(listen: String, pair_caps: Option<Vec<String>>, pair_layers: Vec<String>, pair_ttl: u64, pair_project: Option<String>) -> Self {
         Self {
             listen, pair_caps,
-            flags: PeerServeFlags { enable_pair: true, pair_layers, pair_ttl, pair_project, keep_cache_entries: 0, gc_interval_secs: 0, gc_grace_secs: 600, prewarm_pool: false },
+            flags: PeerServeFlags { enable_pair: true, pair_layers, pair_ttl, pair_project, keep_cache_entries: 0, max_action_cache_mb: 0, max_pool_gb: 0, gc_interval_secs: 0, gc_grace_secs: 600, prewarm_pool: false },
         }
     }
 }
@@ -140,6 +144,32 @@ pub fn prune_home_cache_entries(home: &Path, keep_entries: usize) -> Result<usiz
             .prune_cache_entries_keep(keep_entries)?;
     }
     Ok(pruned)
+}
+
+fn prune_home_action_cache(home: &Path, max_bytes_per_project: u64) -> Result<usize> {
+    let mut pruned = 0usize;
+    for proj in Repo::list_projects(home)? {
+        let db_path = home.join("projects").join(&proj).join("meta.sqlite");
+        if !db_path.is_file() {
+            continue;
+        }
+        pruned += layr_core::ProjectDb::open_existing(&db_path)?
+            .prune_action_cache_to_bytes(max_bytes_per_project)?;
+    }
+    Ok(pruned)
+}
+
+fn prune_oldest_home_cache_entry_keeping_one(home: &Path) -> Result<bool> {
+    for proj in Repo::list_projects(home)? {
+        let db_path = home.join("projects").join(&proj).join("meta.sqlite");
+        if !db_path.is_file() {
+            continue;
+        }
+        if layr_core::ProjectDb::open_existing(&db_path)?.prune_oldest_cache_entry_keeping_one()? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn wait_for_shutdown_signal() -> Result<()> {
@@ -214,16 +244,38 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
         let gc_task = (flags.gc_interval_secs > 0).then(|| {
             let (home, keep, notify, gc_coord) = (ctx.home.clone(), flags.keep_cache_entries, stop_notify.clone(), server.gc_coordinator());
             let (interval, grace) = (Duration::from_secs(flags.gc_interval_secs), Duration::from_secs(flags.gc_grace_secs));
+            let max_action_bytes = flags.max_action_cache_mb.saturating_mul(1024 * 1024);
+            let max_pool_bytes = flags.max_pool_gb.saturating_mul(1024 * 1024 * 1024);
             let pin_ttl = grace.max(Duration::from_secs(1800));
             tokio::spawn(async move {
                 loop {
                     tokio::select! { _ = tokio::time::sleep(interval) => {}, _ = notify.notified() => break }
                     let h = home.clone();
                     match gc_coord.run_exclusive(pin_ttl, move |pinned_blobs, pinned_git| -> Result<_> {
-                        Ok((
-                            prune_home_cache_entries(&h, keep)?,
-                            Repo::gc_all_projects_with_pins(&h, grace, pinned_blobs, pinned_git)?,
-                        ))
+                        let mut pruned = prune_home_cache_entries(&h, keep)?;
+                        if max_action_bytes > 0 {
+                            pruned += prune_home_action_cache(&h, max_action_bytes)?;
+                        }
+                        let mut rep = Repo::gc_all_projects_with_pins(&h, grace, pinned_blobs, pinned_git)?;
+                        if rep.scanned_objects == 0 {
+                            let corrupt = Repo::prune_corrupt_cache_entries(&h, grace, pinned_blobs)?;
+                            if corrupt > 0 {
+                                pruned += corrupt;
+                                rep = Repo::gc_all_projects_with_pins(&h, grace, pinned_blobs, pinned_git)?;
+                            }
+                        }
+                        if max_pool_bytes > 0 && rep.kept_bytes > max_pool_bytes {
+                            let mut freed_meta = prune_home_action_cache(&h, 0)?;
+                            while rep.kept_bytes > max_pool_bytes {
+                                if freed_meta == 0 && !prune_oldest_home_cache_entry_keeping_one(&h)? {
+                                    break;
+                                }
+                                pruned += freed_meta.max(1);
+                                freed_meta = 0;
+                                rep = Repo::gc_all_projects_with_pins(&h, grace, pinned_blobs, pinned_git)?;
+                            }
+                        }
+                        Ok((pruned, rep))
                     }).await {
                         Ok((pruned, rep)) => eprintln!("Background GC: pruned {pruned} cache entries, scanned {} objects, deleted {}, freed {:.2} MiB (kept {:.2} MiB)",
                             rep.scanned_objects, rep.deleted_objects, mib(rep.freed_bytes), mib(rep.kept_bytes)),

@@ -2313,4 +2313,32 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         assert!(fs::symlink_metadata(mount.join("out")).is_err(), "FUSE prepare must not link into the mount");
 
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn declared_dir_accepts_node_overlay_mount_only_for_external_workspace() {
+        let home = tmp_dir("node-overlay-declared");
+        let repo = Repo::init(&home, "app").unwrap();
+        let ws = home.join("ext-ws");
+        let pod_dir = home.join("mounts/pod-1");
+        let merged = pod_dir.join("merged");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&merged).unwrap();
+        fs::create_dir_all(pod_dir.join("upper")).unwrap();
+        fs::create_dir_all(pod_dir.join("work")).unwrap();
+        std::os::unix::fs::symlink(&merged, ws.join("target")).unwrap();
+
+        let decl = layr_core::CacheDecl { path: "target".into(), adapter: "cargo".into(), history: None, limit_gb: None };
+        // External workspace (`scope = None`) resolves the node-daemon overlay mount cleanly.
+        assert_eq!(CacheManager::declared_dir(&repo, &ws, None, "target", &decl).unwrap(), merged);
+        // Managed Layr line (`scope = Some`) still rejects non-backing symlinks.
+        assert!(CacheManager::declared_dir(&repo, &ws, Some("main"), "target", &decl).is_err());
+
+        // Arbitrary symlinks without sibling upper/work remain rejected even for external workspaces.
+        let evil = home.join("evil");
+        fs::create_dir_all(&evil).unwrap();
+        fs::remove_file(ws.join("target")).unwrap();
+        std::os::unix::fs::symlink(&evil, ws.join("target")).unwrap();
+        assert!(CacheManager::declared_dir(&repo, &ws, None, "target", &decl).is_err());
+    }
 }
