@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.17.3](https://github.com/ifdotpy/layr/compare/v2.17.2...v2.17.3) (2026-12-20)
+
+
+### Performance
+
+* **gc:** make peer GC non-blocking and skip decompressing RAW1 leaf blobs ([#534](https://github.com/ifdotpy/layr/issues/534)) ([1f1dc56](https://github.com/ifdotpy/layr/commit/1f1dc5605c7020e41798a1581c22469da1e5d245))
+
 ## [2.17.2](https://github.com/ifdotpy/layr/compare/v2.17.1...v2.17.2) (2026-12-20)
 
 
