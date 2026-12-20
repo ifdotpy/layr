@@ -15,8 +15,8 @@ pub use git_codec::{
 };
 pub use id::{GitOid, ObjectId};
 pub use pool::{
-    decode_and_verify_blob_frame, ChunkManifest, DecodedBlobFrame, EntryKind, GcReport, ObjectPool,
-    ReadThroughFetcher, Tree, TreeEntry,
+    decode_and_verify_blob_frame, ChunkManifest, DecodedBlobFrame, EntryKind, GcReport,
+    GcSweepPlan, ObjectPool, ReadThroughFetcher, Tree, TreeEntry,
 };
 pub use reflink::{reflink_dir, reflink_dir_no_replace, reflink_file};
 
@@ -375,6 +375,51 @@ mod tests {
             assert_eq!(rep.deleted_objects, 0, "symlinked bucket must abort sweep");
             assert!(pool.has_git(&git_oid), "real live git object must not be deleted via symlinked bucket");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_raw_leaf_index_persists_and_still_fails_closed_on_missing_or_truncated_chunk() {
+        let dir = tmp_dir("raw-leaf-idx");
+        let pool = ObjectPool::open(&dir).unwrap();
+        let c1 = pool.put_raw_chunk(b"chunk-one-payload").unwrap();
+        let c2 = pool.put_raw_chunk(b"chunk-two-payload").unwrap();
+        let orphan = pool.put_raw_chunk(b"orphan-payload").unwrap();
+        let manifest = pool.put_chunked_manifest(34, vec![c1, c2]).unwrap();
+        let live: HashSet<ObjectId> = [manifest].into_iter().collect();
+
+        // First sweep populates `.gc-raw-index` and deletes orphan while preserving c1/c2.
+        let rep1 = pool.sweep_unreferenced(&live, &HashSet::new(), Duration::ZERO).unwrap();
+        assert_eq!(rep1.deleted_objects, 1);
+        assert!(dir.join(".gc-raw-index").is_file(), ".gc-raw-index must be persisted");
+        assert!(pool.has_blob(&c1) && pool.has_blob(&c2) && !pool.has_blob(&orphan));
+
+        // Second sweep uses warm `.gc-raw-index`, deletes newly added orphan, preserves live chunks.
+        let orphan2 = pool.put_raw_chunk(b"orphan-two-payload").unwrap();
+        let rep2 = pool.sweep_unreferenced(&live, &HashSet::new(), Duration::ZERO).unwrap();
+        assert_eq!(rep2.deleted_objects, 1);
+        assert!(!pool.has_blob(&orphan2) && pool.has_blob(&c1) && pool.has_blob(&c2));
+
+        // Even with warm `.gc-raw-index`, deleting a referenced chunk MUST fail closed!
+        let orphan3 = pool.put_raw_chunk(b"orphan-three-payload").unwrap();
+        let c2_path = pool.blob_path(&c2);
+        let c2_bytes = std::fs::read(&c2_path).unwrap();
+        std::fs::remove_file(&c2_path).unwrap();
+        let rep3 = pool.sweep_unreferenced(&live, &HashSet::new(), Duration::ZERO).unwrap();
+        assert_eq!(rep3.deleted_objects, 0, "missing indexed chunk must abort blob sweep");
+        assert!(pool.has_blob(&orphan3));
+
+        // Truncated chunk (< MIN_BLOB_FRAME_LEN) MUST ALSO fail closed!
+        std::fs::write(&c2_path, b"tiny").unwrap();
+        let rep4 = pool.sweep_unreferenced(&live, &HashSet::new(), Duration::ZERO).unwrap();
+        assert_eq!(rep4.deleted_objects, 0, "truncated indexed chunk must abort blob sweep");
+        assert!(pool.has_blob(&orphan3));
+
+        // Restoring c2 lets GC delete orphan3 cleanly.
+        std::fs::write(&c2_path, c2_bytes).unwrap();
+        let rep5 = pool.sweep_unreferenced(&live, &HashSet::new(), Duration::ZERO).unwrap();
+        assert_eq!(rep5.deleted_objects, 1);
+        assert!(!pool.has_blob(&orphan3));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,7 +2,7 @@
 
 use crate::repo::Repo;
 use anyhow::{bail, Result};
-use layr_objects::{git_codec::git_tree_entries, EntryKind, GcReport, GitObjKind, GitOid, ObjectId, ObjectPool, Tree};
+use layr_objects::{git_codec::git_tree_entries, EntryKind, GcReport, GcSweepPlan, GitObjKind, GitOid, ObjectId, ObjectPool, Tree};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -34,14 +34,14 @@ impl Repo {
         Self::gc_all_projects_with_pins(home, grace, &HashSet::new(), &HashSet::new())
     }
 
-    /// Fail-closed cross-project garbage collection that additionally treats `pinned_blobs`
-    /// and `pinned_git` as live roots (e.g. objects verified or uploaded by in-flight peer pushes).
-    pub fn gc_all_projects_with_pins(
+    /// Collect all live blob and Git roots across `<home>/projects/` plus `debug_snapshots`
+    /// and caller-supplied pins. Returns `(live_blobs, live_git, complete_blob_mark, complete_git_mark)`.
+    pub fn collect_all_projects_live_objects(
         home: impl AsRef<Path>,
-        grace: Duration,
+        grace: Option<Duration>,
         pinned_blobs: &HashSet<ObjectId>,
         pinned_git: &HashSet<GitOid>,
-    ) -> Result<GcReport> {
+    ) -> Result<(HashSet<ObjectId>, HashSet<GitOid>, bool, bool)> {
         let home = home.as_ref();
         let pool = ObjectPool::open(home.join("objects"))?;
         let barrier = Self::snapshot_barrier(home)?;
@@ -55,8 +55,10 @@ impl Repo {
             let pname = pdir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             match Self::open_dir(home, pdir, pname).and_then(|r| {
                 let res = r.collect_live_objects(&mut live_blobs, &mut live_git);
-                r.sweep_orphan_run_dirs(grace);
-                let _ = r.sweep_trash();
+                if let Some(g) = grace {
+                    r.sweep_orphan_run_dirs(g);
+                    let _ = r.sweep_trash();
+                }
                 res
             }) {
                 Ok((b_ok, g_ok)) => { complete_blob_mark &= b_ok; complete_git_mark &= g_ok; }
@@ -64,6 +66,37 @@ impl Repo {
             }
         }
         complete_blob_mark &= collect_debug_snapshot_blobs(&home.join("debug_snapshots"), &pool, &mut live_blobs);
+        Ok((live_blobs, live_git, complete_blob_mark, complete_git_mark))
+    }
+
+    /// Non-destructive cross-project GC planner: marks live objects across all projects and
+    /// scans the pool without unlinking files yet, allowing `PeerServer` to keep serving
+    /// concurrent HTTP handlers during marking and scanning.
+    pub fn plan_gc_all_projects_with_pins(
+        home: impl AsRef<Path>,
+        grace: Duration,
+        pinned_blobs: &HashSet<ObjectId>,
+        pinned_git: &HashSet<GitOid>,
+    ) -> Result<GcSweepPlan> {
+        let home = home.as_ref();
+        let pool = ObjectPool::open(home.join("objects"))?;
+        let (live_blobs, live_git, complete_blob_mark, complete_git_mark) =
+            Self::collect_all_projects_live_objects(home, Some(grace), pinned_blobs, pinned_git)?;
+        pool.plan_sweep_unreferenced_opts(&live_blobs, &live_git, grace, complete_blob_mark, complete_git_mark)
+    }
+
+    /// Fail-closed cross-project garbage collection that additionally treats `pinned_blobs`
+    /// and `pinned_git` as live roots (e.g. objects verified or uploaded by in-flight peer pushes).
+    pub fn gc_all_projects_with_pins(
+        home: impl AsRef<Path>,
+        grace: Duration,
+        pinned_blobs: &HashSet<ObjectId>,
+        pinned_git: &HashSet<GitOid>,
+    ) -> Result<GcReport> {
+        let home = home.as_ref();
+        let pool = ObjectPool::open(home.join("objects"))?;
+        let (live_blobs, live_git, complete_blob_mark, complete_git_mark) =
+            Self::collect_all_projects_live_objects(home, Some(grace), pinned_blobs, pinned_git)?;
         pool.sweep_unreferenced_opts(&live_blobs, &live_git, grace, complete_blob_mark, complete_git_mark)
     }
 

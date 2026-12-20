@@ -3417,4 +3417,46 @@ mod tests {
         assert!(st_after.last_gc.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn nonblocking_gc_protects_pinned_and_concurrently_pushed_objects() {
+        let dir = std::env::temp_dir().join(format!("layr-net-nbgc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home_srv = dir.join("srv");
+        let _cfg_srv = GlobalConfig::load_or_init(&home_srv).unwrap();
+        let srv_pool = ObjectPool::open(home_srv.join("objects")).unwrap();
+
+        let gc = GcCoordinator::new();
+        let pinned_blob = srv_pool.put_blob(b"pinned-by-has").unwrap();
+        let orphan_blob = srv_pool.put_blob(b"dead-orphan").unwrap();
+        gc.pin_objects(&[pinned_blob], &[]);
+
+        // Non-blocking sweep deletes only the unpinned orphan while preserving the pinned blob.
+        let rep = gc
+            .run_nonblocking_sweep(&home_srv, std::time::Duration::ZERO, std::time::Duration::from_secs(1800))
+            .await
+            .unwrap();
+        assert_eq!(rep.deleted_objects, 1, "only orphan should be swept: {rep:?}");
+        assert!(srv_pool.has_blob(&pinned_blob));
+        assert!(!srv_pool.has_blob(&orphan_blob));
+
+        // Zero-dead fast path succeeds even while an HTTP handler holds a shared `read_owned()` guard!
+        let _active_handler = gc.read_owned().await;
+        let rep_empty = gc
+            .run_nonblocking_sweep(&home_srv, std::time::Duration::ZERO, std::time::Duration::from_secs(1800))
+            .await
+            .unwrap();
+        assert_eq!(rep_empty.deleted_objects, 0);
+        assert_eq!(rep_empty.scanned_objects, 1);
+        drop(_active_handler);
+
+        // Expired pin is swept cleanly once TTL=0.
+        let rep_final = gc
+            .run_nonblocking_sweep(&home_srv, std::time::Duration::ZERO, std::time::Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(rep_final.deleted_objects, 1);
+        assert!(!srv_pool.has_blob(&pinned_blob));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
