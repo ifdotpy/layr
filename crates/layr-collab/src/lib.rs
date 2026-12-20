@@ -900,6 +900,7 @@ mod tests {
                 os: "macos".into(),
                 arch: "aarch64".into(),
                 toolchain: "rustc 1.100.0".into(),
+                format: layr_core::db::CACHE_FORMAT_TREE.into(),
                 tree_id: cache_blob,
                 baseline_mtime: 1_700_000_000,
                 bytes: 4096,

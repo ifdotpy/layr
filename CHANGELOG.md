@@ -1,5 +1,27 @@
 # Changelog
 
+## [2.17.1](https://github.com/ifdotpy/layr/compare/v2.17.0...v2.17.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **cli:** remove duplicate snapshotter Clap args in daemon start ([#531](https://github.com/ifdotpy/layr/issues/531)) ([5a6a225](https://github.com/ifdotpy/layr/commit/5a6a225f6ac4bfd67a2d970ec047e5ed66d4eaa8))
+* **cli:** remove duplicate snapshotter Clap args in daemon start and add debug_assert test ([5a6a225](https://github.com/ifdotpy/layr/commit/5a6a225f6ac4bfd67a2d970ec047e5ed66d4eaa8))
+
+## [2.17.0](https://github.com/ifdotpy/layr/compare/v2.16.3...v2.17.0) (2026-12-19)
+
+
+### Features
+
+* **cache:** unify cache volumes, NodeImageEngine, MountLease, and peer StorePolicy ([#529](https://github.com/ifdotpy/layr/issues/529)) ([cf6d474](https://github.com/ifdotpy/layr/commit/cf6d474a27df2645daba1a24da0b46f37760878f))
+
+## [2.16.3](https://github.com/ifdotpy/layr/compare/v2.16.2...v2.16.3) (2026-12-19)
+
+
+### Bug Fixes
+
+* **daemon:** restart on autoupdate and skip idle sync work ([#527](https://github.com/ifdotpy/layr/issues/527)) ([06f8ae0](https://github.com/ifdotpy/layr/commit/06f8ae0cec3fd5ef4c65bf81e0ee77907f1edf8a))
+
 ## [2.16.2](https://github.com/ifdotpy/layr/compare/v2.16.1...v2.16.2) (2026-12-19)
 
 

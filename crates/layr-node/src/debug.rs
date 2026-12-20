@@ -265,15 +265,9 @@ pub fn debug_restore(
                             project: project.to_string(),
                             pod_id: format!("debug-{}", &state_id[..12.min(state_id.len())]),
                             tree_id: Some(tree_hex.to_string()),
-                            cache_name: None,
-                            ancestors: vec![],
-                            extra_lower_trees: vec![],
-                            from_state: None,
                             remote_url: remote_url.map(ToOwned::to_owned),
-                            s3_url: None,
                             mode: "overlay".to_string(),
-                            owner_uid: None,
-                            owner_gid: None,
+                            ..MountRequest::default()
                         },
                     )?;
                     let link = out_dir.join("state");

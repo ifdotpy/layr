@@ -806,7 +806,7 @@ fn run_on_remote_peer(repo: &Repo, commit_oid: &str, remote_name: &str, spec: &R
             if ce.commit_oid != commit_oid { bail!("remote cache belongs to another commit"); }
             Ok(CacheEntryRecord {
                 commit_oid: ce.commit_oid, cache_name: ce.cache_name,
-                os: ce.os, arch: ce.arch, toolchain: ce.toolchain,
+                os: ce.os, arch: ce.arch, toolchain: ce.toolchain, format: ce.format,
                 tree_id: ObjectId::from_hex(&ce.tree_id)?, baseline_mtime: ce.baseline_mtime,
                 bytes: ce.bytes, created_at: ce.created_at, last_used_at: ce.last_used_at,
             })
@@ -897,6 +897,7 @@ pub fn build_remote_run_handler(home: PathBuf) -> RemoteRunHandler {
                 os: c.os,
                 arch: c.arch,
                 toolchain: c.toolchain,
+                format: c.format,
                 tree_id: c.tree_id.to_hex(),
                 baseline_mtime: c.baseline_mtime,
                 bytes: c.bytes,

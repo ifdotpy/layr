@@ -47,6 +47,7 @@ pub(super) enum PkgRoot {
 pub(super) struct WatchCtx<'a> {
     pub root: &'a Path,
     pub canon_root: Option<&'a Path>,
+    pub root_is_symlinked: bool,
     pub canon_cache: Option<&'a Path>,
     pub ws_cache: PathBuf,
     pub canon_ws_cache: Option<PathBuf>,
@@ -71,15 +72,26 @@ impl WatchCtx<'_> {
     fn in_managed_cache(&self, p: &Path) -> bool {
         self.is_managed_cache(p) || self.canon_cache.is_some_and(|c| p.starts_with(c))
     }
-
-    fn root_parent_is_symlinked(&self) -> bool {
-        let Some(cr) = self.canon_root else { return true };
-        fs::canonicalize(self.root.parent().unwrap_or(self.root)).ok().as_deref() != cr.parent()
-    }
 }
 
 fn norm_os_path(p: &Path) -> String {
     if cfg!(windows) { p.to_string_lossy().replace('\\', "/") } else { p.to_string_lossy().into_owned() }
+}
+
+fn lex_norm_str(s: &str) -> String {
+    let abs = s.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in s.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|&p| p != "..") { parts.pop(); }
+                else if !abs { parts.push(".."); }
+            }
+            other => parts.push(other),
+        }
+    }
+    if abs { format!("/{}", parts.join("/")) } else { parts.join("/") }
 }
 
 fn toml_pkg_name(val: &toml::Value) -> Option<&str> {
@@ -161,21 +173,19 @@ fn in_skipped_repo_dir(p: &Path, canon_root: &Path, wctx: &WatchCtx<'_>) -> bool
     })
 }
 
-fn ext_dir_has_manifest_or_overflow(targets: &HashSet<PathBuf>) -> bool {
+fn ext_dir_has_manifest_or_overflow(targets: &HashSet<PathBuf>, budget: &mut usize) -> bool {
     let mut visited = HashSet::new();
     let mut stack: Vec<PathBuf> = targets.iter().cloned().collect();
-    let mut budget = 0usize;
     while let Some(dir) = stack.pop() {
         if !visited.insert(dir.clone()) { continue; }
         let Ok(rd) = fs::read_dir(&dir) else { return true; };
         for entry in rd {
-            budget += 1;
-            if budget > 1_024 { return true; }
+            *budget += 1;
+            if *budget > 100_000 { return true; }
             let Ok(entry) = entry else { return true; };
-            let name = entry.file_name();
-            if name == "Cargo.toml" { return true; }
+            if entry.file_name() == "Cargo.toml" { return true; }
             let Ok(ft) = entry.file_type() else { return true; };
-            if ft.is_dir() && name != ".git" && name != "node_modules" {
+            if ft.is_dir() {
                 stack.push(entry.path());
             } else if ft.is_symlink() && let Ok(c) = fs::canonicalize(entry.path()) && c.is_dir() {
                 stack.push(c);
@@ -271,12 +281,15 @@ impl RepoInventory {
                 } else if ft.is_dir() {
                     stack.push(p);
                 } else if ft.is_symlink() && let Ok(canon_d) = fs::canonicalize(&p) && canon_d.is_dir() && !wctx.in_managed_cache(&canon_d) {
-                    if canon_d.starts_with(canon_root) { in_repo_link_targets.insert(canon_d); }
-                    else { ext_link_targets.insert(canon_d); }
+                    if canon_d.starts_with(canon_root) && !in_skipped_repo_dir(&canon_d, canon_root, wctx) {
+                        in_repo_link_targets.insert(canon_d);
+                    } else {
+                        ext_link_targets.insert(canon_d);
+                    }
                 }
             }
         }
-        if inv.clean && !ext_link_targets.is_empty() && ext_dir_has_manifest_or_overflow(&ext_link_targets) {
+        if inv.clean && !ext_link_targets.is_empty() && ext_dir_has_manifest_or_overflow(&ext_link_targets, &mut budget) {
             inv.clean = false;
         }
         if inv.clean && glob_anchors.iter().any(|a| a.join("node_modules/Cargo.toml").exists() || a.join(".git/Cargo.toml").exists()) {
@@ -382,7 +395,7 @@ pub(super) fn collect_cargo_unit_roots(
         b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && !matches!(b.get(2), Some(b'/' | b'\\'))
     };
     let mut unit_deps: HashMap<PathBuf, Vec<String>> = HashMap::new();
-    let mut unit_pkg_rels: HashMap<PathBuf, (String, Vec<String>)> = HashMap::new();
+    let mut unit_pkg_rels: HashMap<PathBuf, (String, Vec<String>, HashSet<String>)> = HashMap::new();
     let mut hash_to_unit: HashMap<(String, String), Option<PathBuf>> = HashMap::new();
     let mut run_bs_units: Vec<(PathBuf, String, PathBuf)> = Vec::new();
     for (path, kind) in work {
@@ -406,10 +419,21 @@ pub(super) fn collect_cargo_unit_roots(
                     if let Ok(raw) = fs::read(path)
                         && let Some(entries) = parse_cargo_binary_dep(&raw)
                     {
-                        let rels = entries.into_iter().filter_map(|(k, r)| {
-                            (k == BinDepKind::Package).then(|| std::str::from_utf8(&raw[r]).ok().map(str::to_owned)).flatten()
-                        }).collect();
-                        unit_pkg_rels.insert(unit_dir.to_path_buf(), (pkg, rels));
+                        let (mut rels, mut non_pkg) = (Vec::new(), HashSet::new());
+                        for (k, r) in entries {
+                            let Ok(s) = std::str::from_utf8(&raw[r]) else { continue };
+                            if k == BinDepKind::Package {
+                                rels.push(s.to_owned());
+                            } else if matches!(k, BinDepKind::Absolute | BinDepKind::Workspace) {
+                                let norm = if cfg!(windows) && s.contains('\\') { s.replace('\\', "/") } else { s.to_owned() };
+                                let lex = lex_norm_str(&norm);
+                                if let Some(ws) = wctx.strip_ws_prefix(&norm) { non_pkg.insert(ws.to_owned()); }
+                                if let Some(ws) = wctx.strip_ws_prefix(&lex) { non_pkg.insert(ws.to_owned()); }
+                                non_pkg.insert(norm);
+                                non_pkg.insert(lex);
+                            }
+                        }
+                        unit_pkg_rels.insert(unit_dir.to_path_buf(), (pkg, rels, non_pkg));
                     }
                 } else if fname.starts_with("build-script-") && let Ok(raw) = fs::read_to_string(path) {
                     let h = raw.trim();
@@ -440,17 +464,65 @@ pub(super) fn collect_cargo_unit_roots(
         }).as_deref() == Some(pkg)
     };
 
-    for (unit_dir, (pkg, pkg_rels)) in &unit_pkg_rels {
+    for (unit_dir, (pkg, pkg_rels, non_pkg)) in &unit_pkg_rels {
         let Some(dep_toks) = unit_deps.get(unit_dir) else { continue };
         let clean_rels: Vec<String> = pkg_rels.iter()
             .filter(|r| !r.is_empty() && !Path::new(r).is_absolute() && !Path::new(r).components().any(|c| matches!(c, Component::ParentDir)))
             .map(|r| if cfg!(windows) { r.replace('\\', "/") } else { r.clone() })
             .collect();
-        if clean_rels.is_empty() { continue; }
+        // Non-path crates (crates.io registry, git, vendored) write an empty `dep-*` file;
+        // prove their external root directly when every `.d` token lies under one unique external
+        // `<dir>/Cargo.toml` declaring `pkg` (without symlinks).
+        if clean_rels.is_empty() {
+            if pkg_rels.is_empty() && non_pkg.is_empty() && !dep_toks.is_empty() {
+                let mut agreed: Option<(PathBuf, bool)> = None;
+                let mut ok = true;
+                for tok in dep_toks {
+                    let norm: Cow<'_, str> = if cfg!(windows) && tok.contains('\\') { tok.replace('\\', "/").into() } else { tok.into() };
+                    let tp = Path::new(norm.as_ref());
+                    if !is_abs_dep_path(tok) || wctx.strip_ws_prefix(&norm).is_some()
+                        || tp.components().any(|c| matches!(c, Component::ParentDir))
+                    { ok = false; break; }
+                    let mut cur = tp.parent();
+                    let mut found = None;
+                    for _ in 0..16 {
+                        let Some(anc) = cur else { break };
+                        match fs::symlink_metadata(anc.join("Cargo.toml")) {
+                            Ok(m) if m.is_file() => {
+                                found = resolve_external_no_symlink(anc, wctx.root)
+                                    .filter(|(c, _)| !c.starts_with(canon_root) && !wctx.in_managed_cache(c) && manifest_matches(c, pkg));
+                                break;
+                            }
+                            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => cur = anc.parent(),
+                            _ => break,
+                        }
+                    }
+                    let Some((cr, sp)) = found else { ok = false; break; };
+                    match &mut agreed {
+                        None => agreed = Some((cr, sp)),
+                        Some((prev, prev_sp)) if *prev == cr => *prev_sp |= sp,
+                        _ => { ok = false; break; }
+                    }
+                }
+                if ok && let Some((canon_r, sym_pfx)) = agreed {
+                    unit_roots.insert(unit_dir.clone(), pkg_root_from_canon(canon_r, sym_pfx, canon_root));
+                }
+            }
+            continue;
+        }
 
         let mut tok_set: HashSet<(u8, String)> = HashSet::with_capacity(dep_toks.len());
         for tok in dep_toks {
             let norm: Cow<'_, str> = if cfg!(windows) && tok.contains('\\') { tok.replace('\\', "/").into() } else { tok.into() };
+            if !non_pkg.is_empty() {
+                let lex = lex_norm_str(&norm);
+                if non_pkg.contains(norm.as_ref()) || non_pkg.contains(&lex)
+                    || wctx.strip_ws_prefix(&norm).is_some_and(|w| non_pkg.contains(w))
+                    || wctx.strip_ws_prefix(&lex).is_some_and(|w| non_pkg.contains(w))
+                {
+                    continue;
+                }
+            }
             let entry = if let Some(ws_sub) = wctx.strip_ws_prefix(&norm) {
                 (TOK_WS_ABS, ws_sub.to_owned())
             } else if is_abs_dep_path(tok) {
@@ -618,7 +690,7 @@ pub(super) fn root_rel_hits(root: &PkgRoot, rel: &str, wctx: &WatchCtx<'_>, dir_
         PkgRoot::Workspace(b) => {
             if let Some(u) = dep_matches_unbumpable(q, wctx.root, wctx.new_prefix, wctx.old_prefix, Some(b), wctx.unbumpable, false) { return Some(u.to_owned()); }
             let base = if b.is_empty() { canon_root.to_path_buf() } else { canon_root.join(b) };
-            (base, wctx.root_parent_is_symlinked())
+            (base, wctx.root_is_symlinked)
         }
         PkgRoot::External { dir, has_prefix_symlink } => {
             if *has_prefix_symlink && Path::new(q).components().any(|c| matches!(c, Component::ParentDir)) {
@@ -636,7 +708,7 @@ pub(super) fn trace_abs_hit(p: &str, wctx: &WatchCtx<'_>, dir_cache: &mut HashMa
     let norm: Cow<'_, str> = if cfg!(windows) && p.contains('\\') { p.replace('\\', "/").into() } else { p.into() };
     let mut state = WalkState { dir_cache, visited: HashSet::new(), budget: 0 };
     if let Some(r) = wctx.strip_ws_prefix(&norm) {
-        return trace_path_to_workspace(canon_root, Path::new(r), wctx, &mut state, 0, wctx.root_parent_is_symlinked());
+        return trace_path_to_workspace(canon_root, Path::new(r), wctx, &mut state, 0, wctx.root_is_symlinked);
     }
     let (mut base, mut q) = (PathBuf::new(), VecDeque::new());
     push_path_components(Path::new(p), &mut base, &mut q, true);

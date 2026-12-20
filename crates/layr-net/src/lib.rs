@@ -6,12 +6,18 @@ pub mod cascade;
 pub mod gc_coord;
 pub mod pairing;
 pub mod peer;
+pub mod policy;
 pub mod protocol;
 pub mod remote;
 pub mod s3_sigv4;
 
 pub use cascade::{CascadeStats, PeerActionCache, ReadThroughCascade};
 pub use gc_coord::GcCoordinator;
+pub use policy::{
+    prune_home_cache_entries, prune_project_caches, resolve_peer_client_url, AdminCacheGroup,
+    AdminGcResponse, AdminProjectSummary, AdminPruneRequest, AdminPruneResponse,
+    AdminStatusResponse, StorePolicy, StorePolicyState,
+};
 pub use pairing::{
     caps_for_role, generate_pair_code, handle_pair_request, pair_with_peer, pair_with_peer_async,
     ConsumedPairGrant, PairGrantedLayer, PairOutcome, PairRequest, PairResponse, PeerPairState,
@@ -1534,6 +1540,7 @@ mod tests {
                     os: "linux".into(),
                     arch: "aarch64".into(),
                     toolchain: "rustc-1.90".into(),
+                    format: layr_core::db::CACHE_FORMAT_TREE.into(),
                     tree_id: "ct1".into(),
                     baseline_mtime: 100,
                     bytes: 10,
@@ -1546,6 +1553,7 @@ mod tests {
                     os: "linux".into(),
                     arch: "aarch64".into(),
                     toolchain: "rustc-1.90".into(),
+                    format: layr_core::db::CACHE_FORMAT_TREE.into(),
                     tree_id: "ct2".into(),
                     baseline_mtime: 200,
                     bytes: 20,
@@ -1558,6 +1566,7 @@ mod tests {
                     os: "linux".into(),
                     arch: "aarch64".into(),
                     toolchain: "rustc-1.90".into(),
+                    format: layr_core::db::CACHE_FORMAT_TREE.into(),
                     tree_id: "ct3".into(),
                     baseline_mtime: 300,
                     bytes: 30,
@@ -1570,6 +1579,7 @@ mod tests {
                     os: "linux".into(),
                     arch: "x86_64".into(),
                     toolchain: "rustc-1.90".into(),
+                    format: layr_core::db::CACHE_FORMAT_TREE.into(),
                     tree_id: "ct4".into(),
                     baseline_mtime: 100,
                     bytes: 15,
@@ -3326,5 +3336,85 @@ mod tests {
         assert!(!srv_pool.has_git(&reused_git));
         assert!(!srv_pool.has_blob(&fresh_blob));
         assert!(!srv_pool.has_blob(&put_blob));
+    }
+
+    #[tokio::test]
+    async fn store_policy_rejects_oversized_entry_and_serves_admin_endpoints() {
+        let dir = std::env::temp_dir().join(format!("layr-net-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home_srv = dir.join("srv");
+        let home_cli = dir.join("cli");
+        let cfg_cli = GlobalConfig::load_or_init(&home_cli).unwrap();
+        let _cfg_srv = GlobalConfig::load_or_init(&home_srv).unwrap();
+
+        let srv_peers_db = open_home_peers_db(&home_srv).unwrap();
+        register_peer(
+            &srv_peers_db,
+            &PeerRecord {
+                peer_id: cfg_cli.peer.id.clone(),
+                name: cfg_cli.peer.name.clone(),
+                pub_sign: cfg_cli.peer.sign_public_b64.clone(),
+                pub_box: cfg_cli.peer.box_public_b64.clone(),
+                caps: vec!["read".into(), "write".into(), "layer:*".into()],
+                added_at: now_unix(),
+            },
+        )
+        .unwrap();
+
+        let policy = StorePolicy {
+            max_entry_bytes: 512,
+            gc_grace_secs: 0,
+            ..StorePolicy::default()
+        };
+        let server = PeerServer::bind_with_policy(&home_srv, "127.0.0.1:0", None, None, policy).await.unwrap();
+        let client = PeerClient::new(server.http_url(), cfg_cli.peer.clone()).unwrap();
+
+        // 1. Oversized cache entry (> 512B) is rejected with 413 Payload Too Large!
+        let big_req = ProjectPushRequest {
+            cache_entries: vec![CacheEntryRecord {
+                commit_oid: "c1".into(), cache_name: "target-erofs".into(),
+                os: "linux".into(), arch: "aarch64".into(), toolchain: "noop".into(),
+                format: layr_core::db::CACHE_FORMAT_EROFS.into(), tree_id: "00".repeat(32),
+                baseline_mtime: 100, bytes: 1024, created_at: 100, last_used_at: 100,
+            }],
+            ..Default::default()
+        };
+        let err = client.push_project_meta("demo", &big_req).await.unwrap_err();
+        assert!(err.to_string().contains("413") || err.to_string().contains("max_entry_bytes"), "{err:#}");
+
+        // 2. Entry within limit succeeds and shows up in GET /v2/admin/status with explicit format!
+        let srv_pool = ObjectPool::open(home_srv.join("objects")).unwrap();
+        let tree_blob = srv_pool.put_blob(b"valid-tree-blob").unwrap();
+        let ok_req = ProjectPushRequest {
+            cache_entries: vec![CacheEntryRecord {
+                commit_oid: "c1".into(), cache_name: "target-erofs".into(),
+                os: "linux".into(), arch: "aarch64".into(), toolchain: "rustc 1.100.0".into(),
+                format: layr_core::db::CACHE_FORMAT_EROFS.into(), tree_id: tree_blob.to_hex(),
+                baseline_mtime: 100, bytes: 256, created_at: 100, last_used_at: 100,
+            }],
+            ..Default::default()
+        };
+        let push_resp = client.push_project_meta("demo", &ok_req).await.unwrap();
+        assert_eq!(push_resp.accepted_caches, 1);
+
+        let st = client.admin_status().await.unwrap();
+        let demo = st.projects.iter().find(|p| p.project == "demo").unwrap();
+        assert_eq!(demo.total_cache_bytes, 256);
+        assert_eq!(demo.caches.len(), 1);
+        assert_eq!(demo.caches[0].format, "erofs");
+        assert_eq!(demo.caches[0].toolchain, "rustc 1.100.0");
+
+        // 3. POST /v2/admin/prune removes the entry and runs GC cleanly!
+        let pruned = client.admin_prune(&AdminPruneRequest {
+            project: "demo".into(), cache_name: Some("target-erofs".into()), run_gc: true,
+        }).await.unwrap();
+        assert_eq!(pruned.pruned_entries, 1);
+        assert!(pruned.gc.is_some());
+
+        let st_after = client.admin_status().await.unwrap();
+        let demo_after = st_after.projects.iter().find(|p| p.project == "demo").unwrap();
+        assert_eq!(demo_after.total_cache_bytes, 0);
+        assert!(st_after.last_gc.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

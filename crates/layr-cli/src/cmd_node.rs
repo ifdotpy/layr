@@ -74,7 +74,8 @@ pub fn cmd_node_mount(ctx: &CliCtx, args: NodeMountArgs) -> Result<()> {
     }
     let req = MountRequest {
         project, pod_id, tree_id, cache_name: Some(cache_name.clone()), ancestors, from_state,
-        extra_lower_trees: extra_lower, remote_url: remote, s3_url: s3, mode, owner_uid: None, owner_gid: None,
+        extra_lower_trees: extra_lower, remote_url: remote, s3_url: s3, mode,
+        ..MountRequest::default()
     };
     let rep = node_mount(&socket, &req)?;
 
@@ -142,7 +143,9 @@ pub fn save_erofs_cache_entry(
     let now = now_unix();
     let entry = layr_cache::CacheEntryRecord {
         commit_oid: commit_oid.to_string(), cache_name: cache_name.to_string(),
-        os: plat.os, arch: plat.arch, toolchain: plat.toolchain, tree_id: rep.tree_id,
+        os: plat.os, arch: plat.arch, toolchain: plat.toolchain,
+        format: layr_core::db::CACHE_FORMAT_EROFS.to_string(),
+        tree_id: rep.tree_id,
         baseline_mtime: baseline, bytes: rep.manifest.total_bytes, created_at: now, last_used_at: now,
     };
     layr_cache::CacheManager::record_entry(repo, &entry)?;
@@ -169,8 +172,9 @@ pub fn cmd_cache_save_ext4(ctx: &CliCtx, cache_name: String, image_path: PathBuf
     let plat = PlatformKey::for_adapter("noop");
     layr_cache::CacheManager::record_entry(&repo, &layr_cache::CacheEntryRecord {
         commit_oid: commit_oid.clone(), cache_name: cache_name.clone(), os: plat.os, arch: plat.arch,
-        toolchain: plat.toolchain, tree_id: rep.tree_id, baseline_mtime: baseline,
-        bytes: rep.manifest.total_bytes, created_at: now, last_used_at: now,
+        toolchain: plat.toolchain, format: layr_core::db::CACHE_FORMAT_EXT4.to_string(),
+        tree_id: rep.tree_id, baseline_mtime: baseline, bytes: rep.manifest.total_bytes,
+        created_at: now, last_used_at: now,
     })?;
     ctx.emit_or(&serde_json::json!({ "cache": cache_name, "commit": commit_oid, "bytes": rep.manifest.total_bytes, "chunks": rep.chunk_count, "tree": rep.tree_id.to_hex() }), || {
         println!("Saved ext4 CoW image '{cache_name}' for {} ({} bytes, {} chunks, tree {})", short_oid(&commit_oid), rep.manifest.total_bytes, rep.chunk_count, short_oid(&rep.tree_id.to_hex()));

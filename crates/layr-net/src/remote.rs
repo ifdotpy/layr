@@ -2555,7 +2555,7 @@ mod git_url_tests {
     fn dual_key_sync_merge_and_prune_share_bucket_and_replace_older_sibling() {
         let mk = |oid: &str, tc: &str, created: i64| crate::protocol::CacheEntryRecord {
             commit_oid: oid.into(), cache_name: "target".into(), os: "linux".into(), arch: "x86_64".into(),
-            toolchain: tc.into(), tree_id: format!("t-{oid}-{created}"), baseline_mtime: 100, bytes: 10,
+            toolchain: tc.into(), format: layr_core::db::CACHE_FORMAT_TREE.into(), tree_id: format!("t-{oid}-{created}"), baseline_mtime: 100, bytes: 10,
             created_at: created, last_used_at: created,
         };
         let mut base = crate::protocol::ProjectMetaSnapshot {

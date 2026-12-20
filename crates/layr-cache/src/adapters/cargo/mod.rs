@@ -237,6 +237,7 @@ impl CacheAdapter for CargoAdapter {
         let wctx = WatchCtx {
             root: &ctx.new_root,
             canon_root: canon_root.as_deref(),
+            root_is_symlinked: canon_root.as_deref() != Some(ctx.new_root.as_path()),
             canon_cache: canon_cache.as_deref(),
             ws_cache,
             canon_ws_cache,

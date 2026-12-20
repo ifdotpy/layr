@@ -30,6 +30,7 @@ macro_rules! print {
 }
 
 mod cc_daemon;
+mod cmd_cache_vol;
 mod cmd_collab;
 mod cmd_net;
 mod cmd_node;
@@ -293,6 +294,11 @@ Global
         #[command(subcommand)]
         sub: GitBridgeCmd,
     },
+    /// Mount, publish, and inspect cache volumes
+    Cache {
+        #[command(subcommand)]
+        sub: CacheCmd,
+    },
     /// Model Context Protocol stdio server (`layr mcp serve`)
     Mcp {
         #[command(subcommand)]
@@ -334,11 +340,6 @@ Global
     Checkpoint {
         #[command(subcommand)]
         sub: CheckpointCmd,
-    },
-    #[command(hide = true)]
-    Cache {
-        #[command(subcommand)]
-        sub: CacheCmd,
     },
     #[command(hide = true)]
     Bisect {
@@ -791,6 +792,24 @@ enum LayerCmd {
 
 #[derive(Subcommand, Debug)]
 enum CacheCmd {
+    /// Mount a remote EROFS/ext4 cache volume via `layr-node-daemon`
+    Mount(cmd_cache_vol::CacheMountArgs),
+    /// Publish a directory or ext4 image as a cache volume (and push to peer)
+    Publish(cmd_cache_vol::CachePublishArgs),
+    /// Unmount an active cache volume lease
+    Unmount {
+        #[arg(long)]
+        pod_id: String,
+        #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET)]
+        socket: PathBuf,
+    },
+    /// Show local, node-lease, and optional remote peer cache status
+    Status {
+        #[arg(long, alias = "remote")]
+        peer: Option<String>,
+        #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET)]
+        socket: PathBuf,
+    },
     /// Save declared caches for HEAD. Run it after the build finished and no process holds a
     /// writable shared mapping of a file in the cache: a write through one keeps the file's times.
     Save {
@@ -949,6 +968,26 @@ enum PeerCmd {
         peer_id: String,
         #[arg(value_delimiter = ',')]
         caps: Vec<String>,
+    },
+    /// Inspect remote peer pool, policy, and per-project cache usage
+    Status {
+        #[arg(long, alias = "remote")]
+        peer: String,
+    },
+    /// Trigger an immediate policy GC cycle on a remote peer
+    Gc {
+        #[arg(long, alias = "remote")]
+        peer: String,
+    },
+    /// Prune cache entries for a project on a remote peer
+    Prune {
+        project: String,
+        #[arg(long, alias = "remote")]
+        peer: String,
+        #[arg(long)]
+        cache: Option<String>,
+        #[arg(long)]
+        gc: bool,
     },
 }
 
@@ -1500,6 +1539,10 @@ fn run_cli(cli: Cli) -> Result<i32> {
             CheckpointCmd::List => cmd_vcs::cmd_checkpoint_list(&ctx)?,
         },
         Cmd::Cache { sub } => match sub {
+            CacheCmd::Mount(args) => cmd_cache_vol::cmd_cache_mount(&ctx, args)?,
+            CacheCmd::Publish(args) => cmd_cache_vol::cmd_cache_publish(&ctx, args)?,
+            CacheCmd::Unmount { pod_id, socket } => cmd_node::cmd_node_unmount(&ctx, socket, pod_id)?,
+            CacheCmd::Status { peer, socket } => cmd_cache_vol::cmd_cache_status(&ctx, peer, socket)?,
             CacheCmd::Save {
                 name,
                 sweep,
@@ -1583,6 +1626,9 @@ fn run_cli(cli: Cli) -> Result<i32> {
             PeerCmd::Join { addr, code, layers } => cmd_net::cmd_peer_join(&ctx, addr, code, layers)?,
             PeerCmd::List => cmd_net::cmd_peer_list(&ctx)?,
             PeerCmd::Grant { peer_id, caps } => cmd_net::cmd_peer_grant(&ctx, peer_id, caps)?,
+            PeerCmd::Status { peer } => cmd_net::cmd_peer_admin_status(&ctx, peer)?,
+            PeerCmd::Gc { peer } => cmd_net::cmd_peer_admin_gc(&ctx, peer)?,
+            PeerCmd::Prune { project, peer, cache, gc } => cmd_net::cmd_peer_admin_prune(&ctx, peer, project, cache, gc)?,
         },
         Cmd::Clone {
             source,
@@ -1663,6 +1709,16 @@ mod surface_tests {
     /// Checked bidirectionally with EXACT leaf equality (never prefixes) so any newly added
     /// command or newly covered command immediately fails CI.
     const UNCOVERED_ALLOWLIST: &[(&str, &str)] = &[
+        ("cache cc", "Compiler cache helper covered via cc_daemon unit tests"),
+        ("cache clean", "Cache cleanup covered by cache store unit tests"),
+        ("cache fetch-warm", "Warm cache prefetch requires remote peer/S3"),
+        ("cache gc", "Cache GC covered by layr-core/layr-net unit tests"),
+        ("cache mount", "EROFS/ext4 volume mount requires Linux layr-node-daemon; covered by cmd_cache_vol tests"),
+        ("cache publish", "EROFS/ext4 volume publish covered by cmd_cache_vol unit tests"),
+        ("cache save-ext4", "Linux ext4 image publish requires Linux e2fsprogs"),
+        ("cache status", "Cache volume lease status requires layr-node-daemon"),
+        ("cache sweep", "Cache sweep covered by layr-core unit tests"),
+        ("cache unmount", "EROFS/ext4 volume unmount requires layr-node-daemon"),
         ("daemon restart", "Daemon restart lifecycle covered via daemon_lifecycle.rs"),
         ("daemon start", "Daemon start lifecycle covered via daemon_lifecycle.rs"),
         ("daemon stop", "Daemon stop lifecycle covered via daemon_lifecycle.rs"),
@@ -1988,5 +2044,28 @@ mod surface_tests {
             .map(str::to_owned)
             .collect();
         assert_eq!(listed, expected, "layr --help Commands: section drifted from Cli::command()");
+    }
+
+    #[test]
+    fn cli_clap_debug_assert_and_daemon_start_parse() {
+        Cli::command().debug_assert();
+        Cli::try_parse_from([
+            "layr", "daemon", "start", "--role", "peer",
+            "--listen", "0.0.0.0:7780", "--keep-cache-entries", "15",
+            "--max-action-cache-mb", "20480", "--max-pool-gb", "90",
+            "--max-entry-gb", "32", "--max-project-gb", "45",
+            "--gc-watermark-percent", "85", "--gc-interval-secs", "3600",
+            "--gc-grace-secs", "1800", "--prewarm-pool",
+        ])
+        .expect("peer daemon start flags must parse");
+        Cli::try_parse_from([
+            "layr", "daemon", "start", "--role", "node",
+            "--socket", "/mnt/layr-run/api.sock", "--data-root", "/tmp/data",
+            "--mount-root", "/mnt/layr-run/mounts", "--peer", "peer://127.0.0.1:7780",
+            "--mem-cache-mb", "1024", "--uid", "1001", "--gid", "1001",
+            "--snapshotter-socket", "/run/layr/snapshotter.sock",
+            "--snapshotter-root", "/tmp/snap", "--drain-timeout-secs", "60",
+        ])
+        .expect("node daemon start flags must parse");
     }
 }

@@ -670,6 +670,8 @@ fn every_public_cli_command_executes_a_real_cost_contract() {
     let (mcp_out, c_mcp) = fx.layr(&fx.main, ["mcp", "serve"]).stdin(mcp_req).measure().unwrap();
     assert_eq!(mcp_out.stdout.lines().filter(|l| !l.trim().is_empty()).count(), 2);
     assert_cost!(c_mcp, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 50 });
+    let (_, c_cache) = fx.layr(&fx.main, ["cache", "status", "--json"]).measure().unwrap();
+    assert_cost!(c_cache, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 16 });
 
     let verified = layr_testkit::cost::finish_cost_audit();
     let missing: Vec<String> = expected.difference(&verified).cloned().collect();

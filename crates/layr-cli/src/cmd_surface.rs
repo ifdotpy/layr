@@ -11,9 +11,7 @@ use crate::cmd_node;
 use crate::cmd_vcs;
 use crate::context::CliCtx;
 use anyhow::{anyhow, bail, Result};
-use layr_node::{
-    run_node_daemon, run_snapshotter_server, BlockBackendMode, NodeDaemonConfig, SnapshotterConfig,
-};
+use layr_node::{BlockBackendMode, NodeDaemonConfig};
 use std::path::{Path, PathBuf};
 
 fn is_remote_source(s: &str) -> bool {
@@ -124,6 +122,15 @@ pub struct NodeServeArgs {
     /// Block device backend for EROFS/ext4 mounts (`node` role): `auto` (ublk if available else nbd), `ublk`, or `nbd`
     #[arg(long, default_value = "auto")]
     pub block_backend: String,
+    /// Optional containerd snapshotter Unix socket to host in-process on the shared NodeImageEngine
+    #[arg(long)]
+    pub snapshotter_socket: Option<PathBuf>,
+    /// Metadata root for the in-process containerd snapshotter
+    #[arg(long)]
+    pub snapshotter_root: Option<PathBuf>,
+    /// Graceful SIGTERM drain window (seconds) before force-unmounting active leases
+    #[arg(long, default_value_t = 30)]
+    pub drain_timeout_secs: u64,
 }
 
 impl NodeServeArgs {
@@ -141,6 +148,9 @@ impl NodeServeArgs {
             default_gid: self.gid,
             metrics_listen: self.metrics_listen,
             block_backend,
+            snapshotter_socket: self.snapshotter_socket,
+            snapshotter_root: self.snapshotter_root,
+            drain_timeout_secs: self.drain_timeout_secs,
         })
     }
 }
@@ -810,10 +820,6 @@ pub struct DaemonStartOptions {
     /// Also serve the `containerd` v2 proxy snapshotter alongside the node daemon (`node` role)
     #[arg(long)]
     pub snapshotter: bool,
-    #[arg(long, default_value = "/run/layr/snapshotter.sock")]
-    pub snapshotter_socket: PathBuf,
-    #[arg(long, default_value = "/mnt/k8s-disks/0/layr-snapshotter")]
-    pub snapshotter_root: PathBuf,
 }
 
 /// `layr daemon start --role local|peer|node` — one unified daemon entry point.
@@ -835,28 +841,14 @@ pub fn cmd_daemon_start(ctx: &CliCtx, opts: DaemonStartOptions) -> Result<()> {
             },
         ),
         "node" => {
-            let n = opts.node;
-            if !opts.snapshotter {
-                return cmd_node::cmd_node_serve(ctx, n);
+            let mut n = opts.node;
+            if opts.snapshotter && n.snapshotter_socket.is_none() {
+                n.snapshotter_socket = Some(PathBuf::from("/run/layr/snapshotter.sock"));
+                if n.snapshotter_root.is_none() {
+                    n.snapshotter_root = Some(PathBuf::from("/mnt/k8s-disks/0/layr-snapshotter"));
+                }
             }
-            let (node_socket, default_peer) = (n.socket.clone(), n.peer.clone());
-            let node_cfg = n.into_daemon_config(ctx.home.clone())?;
-            let snap_cfg = SnapshotterConfig {
-                socket_path: opts.snapshotter_socket,
-                root_dir: opts.snapshotter_root,
-                node_socket,
-                default_peer,
-            };
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?;
-            rt.block_on(async {
-                tokio::try_join!(
-                    run_node_daemon(node_cfg),
-                    run_snapshotter_server(snap_cfg),
-                )?;
-                Ok::<_, anyhow::Error>(())
-            })
+            cmd_node::cmd_node_serve(ctx, n)
         }
         other => bail!("unknown --role '{other}' (expected: local, peer, or node)"),
     }

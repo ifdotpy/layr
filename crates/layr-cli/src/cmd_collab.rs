@@ -388,7 +388,16 @@ pub fn cmd_cache_save(
         saved += 1;
         let platform = layr_cache::PlatformKey::for_workspace(&decl.adapter, &root);
         let (entry, skip, can_image) = if erofs_only {
-            let ok = (external && CacheManager::is_node_overlay_mount(&dir))
+            let daemon_lease_ok = external
+                && std::env::var("LAYR_NODE_SOCKET").ok()
+                    .map(PathBuf::from)
+                    .filter(|s| s.exists())
+                    .and_then(|s| layr_node::node_lease_info(&s, &layr_node::LeaseQueryRequest {
+                        pod_id: None, path: Some(dir.display().to_string()),
+                    }).ok().flatten())
+                    .is_some();
+            let ok = daemon_lease_ok
+                || (external && CacheManager::is_node_overlay_mount(&dir))
                 || CacheManager::can_publish_clean_image(&repo, &root, &dir, !external, &head, cname, decl, &platform, &mut checks)?;
             let sk = (!ok).then(|| layr_cache::SkippedSave {
                 cache_name: cname.clone(), requested_commit: head.clone(), reason: layr_cache::SkipReason::Image,

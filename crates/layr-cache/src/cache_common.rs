@@ -147,6 +147,9 @@ pub(crate) fn trace_symlink_queue(
     let mut cur = base.to_path_buf();
     let mut hops = 0usize;
     let check_in_root = |p: &Path, at_end: bool| -> Option<String> {
+        if at_end && !p.as_os_str().is_empty() && canon_root.starts_with(p) {
+            return unbumpable.first().cloned();
+        }
         let rel = p.strip_prefix(canon_root).ok()?;
         let s: Cow<'_, str> = if cfg!(windows) { rel.to_string_lossy().replace('\\', "/").into() } else { rel.to_string_lossy() };
         if s.is_empty() { return at_end.then(|| unbumpable[0].clone()); }

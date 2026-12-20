@@ -36,27 +36,41 @@ pub struct ProjectDb {
     path: PathBuf,
 }
 
+pub const CACHE_FORMAT_TREE: &str = "tree";
+pub const CACHE_FORMAT_EROFS: &str = "erofs";
+pub const CACHE_FORMAT_EXT4: &str = "ext4";
+
+pub fn default_cache_format() -> String {
+    CACHE_FORMAT_TREE.to_string()
+}
+
 /// A prepared cache root. Only the metadata write runs under SQLite's writer lock.
 pub struct WarmCacheAttach {
     pub cache_name: String,
     pub os: String,
     pub arch: String,
     pub toolchain: String,
+    pub format: String,
     pub tree_id: layr_objects::ObjectId,
     pub baseline_mtime: i64,
     pub bytes: u64,
 }
 
 impl WarmCacheAttach {
+    pub fn effective_format(&self) -> &str {
+        if self.format.is_empty() { CACHE_FORMAT_TREE } else { &self.format }
+    }
+
     pub fn record_tx(&self, tx: &Transaction<'_>, commit: &str, created: i64, used: i64) -> Result<()> {
         tx.execute(
-            "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at, format)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(commit_oid, cache_name, os, arch, toolchain)
              DO UPDATE SET tree_id=excluded.tree_id, baseline_mtime=excluded.baseline_mtime, bytes=excluded.bytes,
+               format=excluded.format,
                created_at=MAX(cache_entries.created_at, excluded.created_at), last_used_at=MAX(cache_entries.last_used_at, excluded.last_used_at)",
             rusqlite::params![commit, self.cache_name, self.os, self.arch, self.toolchain,
-                self.tree_id.to_hex(), self.baseline_mtime, self.bytes as i64, created, used],
+                self.tree_id.to_hex(), self.baseline_mtime, self.bytes as i64, created, used, self.effective_format()],
         ).with_context(|| format!("publish cache '{}'", self.cache_name))?;
         Ok(())
     }
@@ -179,6 +193,7 @@ CREATE TABLE IF NOT EXISTS cache_entries (
     bytes INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
     last_used_at INTEGER NOT NULL,
+    format TEXT NOT NULL DEFAULT 'tree',
     PRIMARY KEY (commit_oid, cache_name, os, arch, toolchain)
 );
 CREATE INDEX IF NOT EXISTS idx_cache_lru ON cache_entries(last_used_at);
@@ -283,7 +298,7 @@ CREATE TABLE IF NOT EXISTS stat_cache (
 );
 "#;
 
-const CURRENT_SCHEMA_VERSION: i32 = 19;
+const CURRENT_SCHEMA_VERSION: i32 = 20;
 
 impl ProjectDb {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -472,6 +487,38 @@ impl ProjectDb {
         })
     }
 
+    /// Delete all `cache_entries` rows (or only rows matching `cache_name`) for this project.
+    pub fn prune_cache_entries(&self, cache_name: Option<&str>) -> Result<usize> {
+        self.write(|tx| {
+            let n = match cache_name {
+                Some(name) => tx.execute("DELETE FROM cache_entries WHERE cache_name = ?1", rusqlite::params![name])?,
+                None => tx.execute("DELETE FROM cache_entries", [])?,
+            };
+            Ok(n)
+        })
+    }
+
+    /// Return `(cache_name, format, toolchain, entry_count, total_bytes)` groups for admin/status inspection.
+    pub fn cache_entries_summary(&self) -> Result<Vec<(String, String, String, usize, u64)>> {
+        self.query_vec(
+            "SELECT cache_name, format, toolchain, COUNT(*), COALESCE(SUM(bytes), 0)
+             FROM cache_entries
+             GROUP BY cache_name, format, toolchain
+             ORDER BY cache_name ASC, format ASC, toolchain ASC",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)?.max(0) as usize, r.get::<_, i64>(4)?.max(0) as u64)),
+        )
+    }
+
+    /// Total recorded cache bytes (`cache_entries` + `action_cache`) for this project.
+    pub fn total_cache_bytes(&self) -> Result<u64> {
+        self.read(|conn| {
+            let c: i64 = conn.query_row("SELECT COALESCE(SUM(bytes), 0) FROM cache_entries", [], |r| r.get(0))?;
+            let a: i64 = conn.query_row("SELECT COALESCE(SUM(bytes), 0) FROM action_cache", [], |r| r.get(0))?;
+            Ok(c.max(0) as u64 + a.max(0) as u64)
+        })
+    }
+
     pub fn connect(&self) -> Result<Connection> {
         let mut conn = Connection::open(&self.path)
             .with_context(|| format!("open sqlite {}", self.path.display()))?;
@@ -568,6 +615,11 @@ impl ProjectDb {
                     [],
                 )?;
             }
+            if !has_col("cache_entries", "format")? {
+                tx.execute("ALTER TABLE cache_entries ADD COLUMN format TEXT NOT NULL DEFAULT 'tree'", [])?;
+                tx.execute("UPDATE cache_entries SET format = 'erofs' WHERE cache_name LIKE '%-erofs'", [])?;
+                tx.execute("UPDATE cache_entries SET format = 'ext4' WHERE cache_name LIKE '%-ext4'", [])?;
+            }
             tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
             Ok(())
         })
@@ -632,7 +684,7 @@ mod tests {
         let oid = |b: u8| layr_objects::ObjectId::hash_bytes(&[b]);
         let attach = |tc: &str, b: u8| WarmCacheAttach {
             cache_name: "cargo".into(), os: "linux".into(), arch: "x86_64".into(),
-            toolchain: tc.into(), tree_id: oid(b), baseline_mtime: 100, bytes: 10,
+            toolchain: tc.into(), format: CACHE_FORMAT_TREE.into(), tree_id: oid(b), baseline_mtime: 100, bytes: 10,
         };
         let rows = || -> Vec<(String, String, i64, i64)> {
             db.query_vec(
@@ -682,6 +734,42 @@ mod tests {
         assert_eq!(evicted, 2);
         let kept: Vec<String> = db.query_vec("SELECT commit_oid FROM cache_entries ORDER BY commit_oid", [], |r| r.get(0)).unwrap();
         assert_eq!(kept, vec!["c2", "c3"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_format_column_backfill_and_admin_helpers() {
+        let dir = std::env::temp_dir().join(format!("layr-db-fmt-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("meta.sqlite");
+        // Seed a legacy v19 database without the `format` column to verify non-destructive migration.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE cache_entries (
+                    commit_oid TEXT NOT NULL, cache_name TEXT NOT NULL, os TEXT NOT NULL, arch TEXT NOT NULL,
+                    toolchain TEXT NOT NULL, tree_id TEXT NOT NULL, baseline_mtime INTEGER NOT NULL,
+                    bytes INTEGER NOT NULL, created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL,
+                    PRIMARY KEY (commit_oid, cache_name, os, arch, toolchain)
+                );
+                INSERT INTO cache_entries VALUES('c1','target-erofs','linux','aarch64','noop','aa',1,100,10,10);
+                INSERT INTO cache_entries VALUES('c1','pgdata-ext4','linux','aarch64','noop','bb',1,200,10,10);
+                INSERT INTO cache_entries VALUES('c1','target','linux','aarch64','tc1','cc',1,300,10,10);
+                PRAGMA user_version = 19;",
+            ).unwrap();
+        }
+        let db = ProjectDb::open(&db_path).unwrap();
+        let summary = db.cache_entries_summary().unwrap();
+        assert_eq!(summary, vec![
+            ("pgdata-ext4".into(), "ext4".into(), "noop".into(), 1, 200),
+            ("target".into(), "tree".into(), "tc1".into(), 1, 300),
+            ("target-erofs".into(), "erofs".into(), "noop".into(), 1, 100),
+        ]);
+        assert_eq!(db.total_cache_bytes().unwrap(), 600);
+        assert_eq!(db.prune_cache_entries(Some("pgdata-ext4")).unwrap(), 1);
+        assert_eq!(db.total_cache_bytes().unwrap(), 400);
+        assert_eq!(db.prune_cache_entries(None).unwrap(), 2);
+        assert_eq!(db.total_cache_bytes().unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

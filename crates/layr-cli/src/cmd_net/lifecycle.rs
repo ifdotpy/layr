@@ -275,3 +275,51 @@ pub fn restart(ctx: &CliCtx) -> Result<()> {
         std::thread::sleep(Duration::from_millis(40));
     }
 }
+
+/// Strip one-shot handoff flags (`--replace-pid`) before re-execing an updated daemon.
+pub(super) fn restart_args(args: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+    let (mut out, mut skip_next) = (Vec::with_capacity(args.len()), false);
+    for arg in args {
+        if std::mem::take(&mut skip_next) { continue; }
+        if arg.to_str() == Some("--replace-pid") { skip_next = true; continue; }
+        if arg.to_str().is_some_and(|s| s.starts_with("--replace-pid=")) { continue; }
+        out.push(arg.clone());
+    }
+    out
+}
+
+/// Replace the running daemon process image in-place after all locks and listeners are dropped.
+pub(super) fn exec_in_place(exe: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        Err(Command::new(exe).args(restart_args(&raw_args)).exec()).with_context(|| format!("re-execing updated layr binary {}", exe.display()))
+    }
+    #[cfg(not(unix))]
+    { let _ = exe; Ok(()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::restart_args;
+    use std::ffi::OsString;
+
+    #[test]
+    fn restart_args_strips_replace_pid_forms() {
+        let input: Vec<OsString> = [
+            "--home", "/tmp/h", "daemon", "start", "--replace-pid", "1234",
+            "--listen", "0.0.0.0:7420", "--replace-pid=5678", "--autoupdate",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        let expected: Vec<OsString> = [
+            "--home", "/tmp/h", "daemon", "start", "--listen", "0.0.0.0:7420", "--autoupdate",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(restart_args(&input), expected);
+    }
+}
