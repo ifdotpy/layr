@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.18.0](https://github.com/ifdotpy/layr/compare/v2.17.3...v2.18.0) (2026-12-20)
+
+
+### Features
+
+* **storage:** add immutable packfile store, adaptive NBD read-ahead, NVMe LRU limits, atomic pool stats, and project deletion ([#536](https://github.com/ifdotpy/layr/issues/536)) ([9415129](https://github.com/ifdotpy/layr/commit/94151293fa069f9aa8fb996d39f068b02efac590))
+
 ## [2.17.3](https://github.com/ifdotpy/layr/compare/v2.17.2...v2.17.3) (2026-12-20)
 
 
