@@ -2,7 +2,7 @@
 //! `PGDATA` block-CoW forks) and `layr cache save --erofs` / `save-ext4`.
 
 use crate::context::{mib, CliCtx};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use layr_cache::PlatformKey;
 use layr_core::{now_unix, short_oid, Repo};
 use layr_node::{
@@ -46,77 +46,42 @@ pub struct NodeMountArgs {
 }
 
 pub fn cmd_node_serve(ctx: &CliCtx, args: crate::cmd_surface::NodeServeArgs) -> Result<()> {
-    let cfg = args.into_daemon_config(ctx.home.clone())?;
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    rt.block_on(run_node_daemon(cfg))
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?
+        .block_on(run_node_daemon(args.into_daemon_config(ctx.home.clone())?))
 }
 
 pub fn cmd_node_mount(ctx: &CliCtx, args: NodeMountArgs) -> Result<()> {
     let NodeMountArgs {
         socket, workspace, cache_name, target_path, pod_id, remote, s3, tree_id, from_state, extra_lower, mode, skip_git_mtime_sync,
     } = args;
-    let project = ctx
-        .project
-        .clone()
-        .or_else(|| {
-            workspace
-                .as_ref()
-                .and_then(|w| w.file_name())
-                .and_then(|s| s.to_str())
-                .map(ToOwned::to_owned)
-        })
-        .ok_or_else(|| anyhow!("pass -p <project> or --workspace <dir>"))?;
-
-    let mut ancestors: Vec<String> = Vec::new();
-    let mut head_oid: Option<String> = None;
+    let project = ctx.project_for_workspace(workspace.as_deref())?;
+    let (mut ancestors, mut head_oid) = (Vec::new(), None);
     let canon_ws = match workspace {
         Some(ref w) if w.is_dir() => {
             let c = fs::canonicalize(w)?;
-            if let Ok(out) = Command::new("git")
-                .arg("-C")
-                .arg(&c)
-                .args(["rev-list", "--max-count=512", "HEAD"])
-                .output()
+            if let Ok(out) = Command::new("git").arg("-C").arg(&c).args(["rev-list", "--max-count=512", "HEAD"]).output()
+                && out.status.success()
             {
-                if out.status.success() {
-                    ancestors = String::from_utf8_lossy(&out.stdout)
-                        .lines()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned)
-                        .collect();
-                    head_oid = ancestors.first().cloned();
-                }
+                ancestors = String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned).collect();
+                head_oid = ancestors.first().cloned();
             }
             Some(c)
         }
         _ => None,
     };
-
     if tree_id.is_none() && !node_health(&socket)?.raw_images_by_name {
         bail!("image_mount_requires_new_daemon: upgrade layr-node or pass --tree-id for by-name image mounts");
     }
     let req = MountRequest {
-        project,
-        pod_id,
-        tree_id,
-        cache_name: Some(cache_name.clone()),
-        ancestors,
-        from_state,
-        extra_lower_trees: extra_lower,
-        remote_url: remote,
-        s3_url: s3,
-        mode,
+        project, pod_id, tree_id, cache_name: Some(cache_name.clone()), ancestors, from_state,
+        extra_lower_trees: extra_lower, remote_url: remote, s3_url: s3, mode,
         ..MountRequest::default()
     };
     let rep = node_mount(&socket, &req)?;
 
     // Link `<workspace>/<target_path>` -> `rep.merged_path` if workspace was provided.
     if let Some(ref ws) = canon_ws {
-        // A failed timestamp check must not replace the current build.
-        if !skip_git_mtime_sync && rep.baseline_mtime > 0
-            && let (Some(head), Some(warm)) = (&head_oid, &rep.commit_oid)
-        {
+        if !skip_git_mtime_sync && rep.baseline_mtime > 0 && let (Some(head), Some(warm)) = (&head_oid, &rep.commit_oid) {
             let check = layr_cache::sync_workspace_source_mtimes_from_git(
                 ws, &target_path, None, warm, head, rep.baseline_mtime, None, |unbumpable, bumped_links| {
                     layr_cache::verify_unbumpable_dir(
@@ -124,75 +89,35 @@ pub fn cmd_node_mount(ctx: &CliCtx, args: NodeMountArgs) -> Result<()> {
                     ).map(|_| ())
                 },
             );
-            if let Err(e) = check {
-                node_unmount(&socket, &req.pod_id)?;
-                return Err(e);
-            }
+            if let Err(e) = check { node_unmount(&socket, &req.pod_id)?; return Err(e); }
         }
         let link_path = ws.join(&target_path);
-        if let Some(parent) = link_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        if let Some(parent) = link_path.parent() { fs::create_dir_all(parent)?; }
         if let Ok(meta) = fs::symlink_metadata(&link_path) {
-            if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
-                fs::remove_dir_all(&link_path)?;
-            } else {
-                fs::remove_file(&link_path)?;
-            }
+            if meta.file_type().is_dir() && !meta.file_type().is_symlink() { fs::remove_dir_all(&link_path)?; }
+            else { fs::remove_file(&link_path)?; }
         }
         #[cfg(unix)]
         std::os::unix::fs::symlink(&rep.merged_path, &link_path)?;
     }
 
-    if ctx.json {
-        ctx.emit_json(&rep)?;
-    } else {
+    ctx.emit_or(&rep, || {
         println!(
             "Mounted '{cache_name}' at {} (tree={}, bytes={}, shared_ro_hit={}, meta_chunks={}, mount_ms={})",
-            rep.merged_path,
-            short_oid(&rep.tree_id),
-            rep.total_bytes,
-            rep.shared_ro_hit,
-            rep.metadata_chunks_fetched,
-            rep.mount_ms,
+            rep.merged_path, short_oid(&rep.tree_id), rep.total_bytes, rep.shared_ro_hit, rep.metadata_chunks_fetched, rep.mount_ms,
         );
-    }
-    Ok(())
+    })
 }
 
 pub fn cmd_node_unmount(ctx: &CliCtx, socket: PathBuf, pod_id: String) -> Result<()> {
     node_unmount(&socket, &pod_id)?;
-    ctx.emit_or(&serde_json::json!({ "ok": true, "pod_id": pod_id }), || {
-        println!("Unmounted pod '{pod_id}'");
-    })
+    ctx.emit_or(&serde_json::json!({ "ok": true, "pod_id": pod_id }), || println!("Unmounted pod '{pod_id}'"))
 }
 
-pub fn cmd_node_freeze(
-    ctx: &CliCtx,
-    socket: PathBuf,
-    pod_id: String,
-    remote: Option<String>,
-    push: bool,
-) -> Result<()> {
-    let project = ctx
-        .project
-        .clone()
-        .unwrap_or_else(|| "default".to_string());
-    let rep = node_freeze(
-        &socket,
-        &FreezeRequest {
-            project,
-            pod_id,
-            remote_url: remote,
-            push_to_peer: push,
-        },
-    )?;
-    ctx.emit_or(&rep, || {
-        println!(
-            "Froze state {} ({} files, {} bytes, pushed_chunks={}, freeze_ms={})",
-            rep.state_id, rep.files, rep.bytes, rep.chunks_pushed, rep.freeze_ms
-        );
-    })
+pub fn cmd_node_freeze(ctx: &CliCtx, socket: PathBuf, pod_id: String, remote: Option<String>, push: bool) -> Result<()> {
+    let project = ctx.project.clone().unwrap_or_else(|| "default".to_string());
+    let rep = node_freeze(&socket, &FreezeRequest { project, pod_id, remote_url: remote, push_to_peer: push })?;
+    ctx.emit_or(&rep, || println!("Froze state {} ({} files, {} bytes, pushed_chunks={}, freeze_ms={})", rep.state_id, rep.files, rep.bytes, rep.chunks_pushed, rep.freeze_ms))
 }
 
 pub fn cmd_node_status(ctx: &CliCtx, socket: PathBuf) -> Result<()> {
@@ -200,15 +125,8 @@ pub fn cmd_node_status(ctx: &CliCtx, socket: PathBuf) -> Result<()> {
     ctx.emit_or(&rep, || {
         println!(
             "Layr NodeDaemon v{} ({}): ro_trees={} pod_mounts={} mem_hits={} nvme_hits={} remote_fetches={} fetched_mb={:.1} nvme_pool_mb={:.1}",
-            rep.version,
-            rep.status,
-            rep.active_ro_trees,
-            rep.active_pod_mounts,
-            rep.mem_hits,
-            rep.nvme_hits,
-            rep.remote_fetches,
-            mib(rep.bytes_fetched),
-            mib(rep.nvme_pool_bytes),
+            rep.version, rep.status, rep.active_ro_trees, rep.active_pod_mounts, rep.mem_hits, rep.nvme_hits,
+            rep.remote_fetches, mib(rep.bytes_fetched), mib(rep.nvme_pool_bytes),
         );
     })
 }
@@ -242,121 +160,48 @@ pub fn save_erofs_cache_entry(
 
 /// Chunk a raw ext4 image file (e.g. warm `PGDATA` snapshot) into 64 KiB BLAKE3 CAS chunks
 /// and register it in `cache_entries` under `cache_name` (e.g. `pgdata-ext4`).
-pub fn cmd_cache_save_ext4(
-    ctx: &CliCtx,
-    cache_name: String,
-    image_path: PathBuf,
-    workspace: PathBuf,
-) -> Result<()> {
-    let project = ctx
-        .project
-        .clone()
-        .or_else(|| {
-            workspace
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(ToOwned::to_owned)
-        })
-        .ok_or_else(|| anyhow!("pass -p <project>"))?;
+pub fn cmd_cache_save_ext4(ctx: &CliCtx, cache_name: String, image_path: PathBuf, workspace: PathBuf) -> Result<()> {
+    let project = ctx.project_for_workspace(Some(&workspace))?;
     let repo = Repo::open(&ctx.home, &project).or_else(|_| Repo::init(&ctx.home, &project))?;
-    let rev_out = Command::new("git")
-        .arg("-C")
-        .arg(&workspace)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .context("git rev-parse HEAD")?;
-    if !rev_out.status.success() {
-        bail!("git rev-parse HEAD failed in {}", workspace.display());
-    }
+    let rev_out = Command::new("git").arg("-C").arg(&workspace).args(["rev-parse", "HEAD"]).output().context("git rev-parse HEAD")?;
+    if !rev_out.status.success() { bail!("git rev-parse HEAD failed in {}", workspace.display()); }
     let commit_oid = String::from_utf8_lossy(&rev_out.stdout).trim().to_string();
     let baseline = now_unix().saturating_sub(2).max(1);
     let rep = build_raw_ext4_tree_to_pool(&image_path, baseline, DEFAULT_IMAGE_CHUNK_SIZE, &repo.pool)?;
-    let plat = PlatformKey::for_adapter("noop");
     let now = now_unix();
-    layr_cache::CacheManager::record_entry(
-        &repo,
-        &layr_cache::CacheEntryRecord {
-            commit_oid: commit_oid.clone(),
-            cache_name: cache_name.clone(),
-            os: plat.os,
-            arch: plat.arch,
-            toolchain: plat.toolchain,
-            format: layr_core::db::CACHE_FORMAT_EXT4.to_string(),
-            tree_id: rep.tree_id,
-            baseline_mtime: baseline,
-            bytes: rep.manifest.total_bytes,
-            created_at: now,
-            last_used_at: now,
-        },
-    )?;
+    let plat = PlatformKey::for_adapter("noop");
+    layr_cache::CacheManager::record_entry(&repo, &layr_cache::CacheEntryRecord {
+        commit_oid: commit_oid.clone(), cache_name: cache_name.clone(), os: plat.os, arch: plat.arch,
+        toolchain: plat.toolchain, format: layr_core::db::CACHE_FORMAT_EXT4.to_string(),
+        tree_id: rep.tree_id, baseline_mtime: baseline, bytes: rep.manifest.total_bytes,
+        created_at: now, last_used_at: now,
+    })?;
     ctx.emit_or(&serde_json::json!({ "cache": cache_name, "commit": commit_oid, "bytes": rep.manifest.total_bytes, "chunks": rep.chunk_count, "tree": rep.tree_id.to_hex() }), || {
         println!("Saved ext4 CoW image '{cache_name}' for {} ({} bytes, {} chunks, tree {})", short_oid(&commit_oid), rep.manifest.total_bytes, rep.chunk_count, short_oid(&rep.tree_id.to_hex()));
     })
 }
 
-// =============================================================================
-// Phase 2: `layr image compose` & `layr snapshotter serve`
-// =============================================================================
-
-pub fn cmd_image_compose(
-    ctx: &CliCtx,
-    layers: Vec<PathBuf>,
-    img: crate::cmd_surface::ImageSpecArgs,
-) -> Result<()> {
+pub fn cmd_image_compose(ctx: &CliCtx, layers: Vec<PathBuf>, img: crate::cmd_surface::ImageSpecArgs) -> Result<()> {
     let project = ctx.project.clone().unwrap_or_else(|| "images".to_string());
     let pool = ObjectPool::open(ctx.home.join("objects"))?;
     let spec = ImageComposeSpec {
-        layers,
-        project,
-        arch: img.oci.arch,
-        os: img.oci.os,
-        entrypoint: img.oci.entrypoint,
-        cmd: img.oci.cmd,
-        env: img.oci.env,
-        workdir: img.oci.workdir,
-        user: img.oci.user,
-        peer_url: img.remote,
-        s3_url: img.s3,
-        oci_ref: img.push_oci,
-        oci_auth_token: img.oci.oci_token,
+        layers, project, arch: img.oci.arch, os: img.oci.os, entrypoint: img.oci.entrypoint,
+        cmd: img.oci.cmd, env: img.oci.env, workdir: img.oci.workdir, user: img.oci.user,
+        peer_url: img.remote, s3_url: img.s3, oci_ref: img.push_oci, oci_auth_token: img.oci.oci_token,
     };
     let rep = compose_and_publish_image(&ctx.home, &pool, &spec)?;
-    if ctx.json {
-        ctx.emit_json(&rep)?;
-    } else {
-        println!(
-            "Composed EROFS image tree={} ({} files, {} bytes, {} chunks, {} pushed) in {} ms (push {} ms)",
-            rep.tree_id,
-            rep.file_count,
-            rep.total_bytes,
-            rep.chunk_count,
-            rep.chunks_pushed,
-            rep.compose_ms,
-            rep.push_ms,
-        );
+    ctx.emit_or(&rep, || {
+        println!("Composed EROFS image tree={} ({} files, {} bytes, {} chunks, {} pushed) in {} ms (push {} ms)",
+            rep.tree_id, rep.file_count, rep.total_bytes, rep.chunk_count, rep.chunks_pushed, rep.compose_ms, rep.push_ms);
         if let (Some(r), Some(d)) = (&rep.oci_ref, &rep.oci_manifest_digest) {
             println!("Published 2 KiB OCI v1.1 manifest: {r} ({d})");
         }
-    }
-    Ok(())
+    })
 }
 
-pub fn cmd_snapshotter_serve(
-    socket: PathBuf,
-    root_dir: PathBuf,
-    node_socket: PathBuf,
-    default_peer: Option<String>,
-) -> Result<()> {
-    let cfg = SnapshotterConfig {
-        socket_path: socket,
-        root_dir,
-        node_socket,
-        default_peer,
-    };
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(run_snapshotter_server(cfg))
+pub fn cmd_snapshotter_serve(socket: PathBuf, root_dir: PathBuf, node_socket: PathBuf, default_peer: Option<String>) -> Result<()> {
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?
+        .block_on(run_snapshotter_server(SnapshotterConfig { socket_path: socket, root_dir, node_socket, default_peer }))
 }
 
 // =============================================================================

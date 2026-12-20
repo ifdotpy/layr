@@ -15,7 +15,7 @@ Implementation of the Layr v2 architecture ([`docs/adr/0001`–`0009`](adr/READM
 | `layr-net` | Ed25519/X25519 `Peer` identity, 1-command LAN pairing, HTTP/1.1+HTTP/2 `PeerServer`/`PeerClient` (incl. remote `run`), unified `Remote` mesh (`peer://`, `layr://`, `s3://`, `git://`), `ReadThroughCascade` |
 | `layr-collab` | Lightweight `Change`, unified signed immutable Ed25519 `Attachment` (`check`/`review`/`artifact`/`screenshot`), merge gate, Atomic Merge-with-Warm-Cache |
 | `layr-run` | Unified ephemeral `Workspace::run` (local, `--check`, `--on <peer>`), automated `bisect`, and `drain_merge_queue` |
-| `layr-cli` | Single binary `layr2` + `layr-cc` multicall + thin `layr2 host` + `layr2 import-v1` non-destructive migrator |
+| `layr-cli` | Single binary `layr2` + `layr-cc` multicall + thin `layr2 host` |
 | `layr-testkit` | Dev-only integration harness (`Sandbox`, `Template`, `Backend`/`Caps`, deterministic `Cost` contracts, `TestConfig`) |
 
 ## Testing & Adapter Governance

@@ -110,6 +110,12 @@ impl CliCtx {
         ))
     }
 
+    pub fn project_for_workspace(&self, workspace: Option<&Path>) -> Result<String> {
+        self.project.clone()
+            .or_else(|| workspace?.file_name()?.to_str().map(ToOwned::to_owned))
+            .ok_or_else(|| anyhow!("pass -p <project> (or a named workspace directory)"))
+    }
+
     pub fn open_repo_with_cascade(home: &Path, project: &str) -> Result<Repo> {
         let mut repo = Repo::open(home, project)?;
         if let Ok(cascade) = layr_net::ReadThroughCascade::from_repo(&repo)

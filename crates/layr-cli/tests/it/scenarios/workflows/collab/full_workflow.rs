@@ -3,7 +3,7 @@ use std::process::Command;
 use crate::support::{layr_bin, layr_ok, run_layr, tmp_dir};
 
 #[test]
-fn cli_full_workflow_layers_checkpoints_overlap_queue_and_import_v1() {
+fn cli_full_workflow_layers_checkpoints_overlap_and_queue() {
     let home = tmp_dir("workflow");
 
     // 1. Doctor & Peer ID
@@ -102,95 +102,16 @@ fn cli_full_workflow_layers_checkpoints_overlap_queue_and_import_v1() {
     let op_out = layr_ok(&home, Some(&a1_dir), &["op", "log"]);
     assert!(!op_out.trim().is_empty());
 
-    // 8. One-shot non-destructive `migrate-v1 --verify` from a realistic Layr v1 store layout
-    //    (`projects/legacy-app/git`, `meta/db/layr.sqlite`, `refs/layr/states/<display>`, dirty files, config!)
-    let v1_store = tmp_dir("v1-store");
-    let v1_work = tmp_dir("v1-work");
-    let v1_proj = v1_store.join("projects/legacy-app");
-    let v1_bare = v1_proj.join("git");
-    fs::create_dir_all(&v1_bare).unwrap();
-    fs::create_dir_all(v1_proj.join("meta/db")).unwrap();
-    fs::create_dir_all(v1_proj.join("lines/main")).unwrap();
-    assert!(Command::new("git").args(["init", "--bare", v1_bare.to_str().unwrap()]).status().unwrap().success());
-    assert!(Command::new("git").args(["init", "-b", "main", v1_work.to_str().unwrap()]).status().unwrap().success());
-    assert!(Command::new("git").current_dir(&v1_work).args(["config", "user.email", "t@layr.dev"]).status().unwrap().success());
-    assert!(Command::new("git").current_dir(&v1_work).args(["config", "user.name", "Tester"]).status().unwrap().success());
-    fs::write(v1_work.join("README.md"), "# legacy v1\n").unwrap();
-    assert!(Command::new("git").current_dir(&v1_work).args(["add", "."]).status().unwrap().success());
-    assert!(Command::new("git").current_dir(&v1_work).args(["commit", "-m", "v1 initial"]).status().unwrap().success());
-    let expected_sha = String::from_utf8(
-        Command::new("git").current_dir(&v1_work).args(["rev-parse", "HEAD"]).output().unwrap().stdout
-    ).unwrap().trim().to_string();
-    let fake_display = "deadbeef00112233445566778899aabb";
-    assert!(Command::new("git")
-        .current_dir(&v1_work)
-        .args(["push", v1_bare.to_str().unwrap(), &format!("main:refs/layr/states/{fake_display}")])
-        .status()
-        .unwrap()
-        .success());
-    // Populate realistic v1 `layr.sqlite` metadata + uncommitted dirty file in `lines/main`
-    {
-        let conn = rusqlite::Connection::open(v1_proj.join("meta/db/layr.sqlite")).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE states (id TEXT PRIMARY KEY, display TEXT UNIQUE, kind TEXT, line TEXT, time INTEGER, rec TEXT, present INTEGER DEFAULT 1, deleted INTEGER DEFAULT 0, dropped INTEGER DEFAULT 0, machine TEXT);
-             CREATE TABLE lines (id TEXT PRIMARY KEY, name TEXT, owner INTEGER, machine TEXT, head TEXT, deleted INTEGER DEFAULT 0, time INTEGER, ord TEXT);
-             CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT, ord TEXT);
-             CREATE TABLE tags (name TEXT PRIMARY KEY, state TEXT, message TEXT, time INTEGER, deleted INTEGER DEFAULT 0, ord TEXT);
-             CREATE TABLE git_map (state TEXT, gcommit TEXT, PRIMARY KEY(state, gcommit));
-             INSERT INTO states(id, display, kind, line, time) VALUES('st-1', 'deadbeef00112233445566778899aabb', 'commit', 'ln-1', 1796416759695);
-             INSERT INTO lines(id, name, head, deleted, time) VALUES('ln-1', 'main', 'st-1', 0, 1796416759695);
-             INSERT INTO lines(id, name, head, deleted, time) VALUES('ln-2', 'feature-migrated', 'st-1', 0, 1796416759695);
-             INSERT INTO config(key, value) VALUES('check.fast', '\"tools/check-fast\"');
-             INSERT INTO config(key, value) VALUES('checks.lines', '{\"main\":[\"fast\"]}');
-             INSERT INTO config(key, value) VALUES('cloud.remote.garage.url', '\"s3://attar-artifacts/layr-stores/legacy-app\"');",
-        )
-        .unwrap();
-    }
-    fs::write(v1_proj.join("lines/main/README.md"), "# legacy v1\n").unwrap();
-    fs::write(v1_proj.join("lines/main/UNCOMMITTED.txt"), "keep-me\n").unwrap();
-
-    let imp_out = layr_ok(&home, None, &["migrate-v1", v1_store.to_str().unwrap(), "--verify", "--skip-caches"]);
-    assert!(imp_out.contains("legacy-app"));
-    assert!(imp_out.contains("verified:  PASS (1 files match v1 main 100%"));
-    assert!(imp_out.contains("s3://attar-artifacts/layr-stores/legacy-app-v2"));
-    let imported_main = home.join("projects/legacy-app/lines/main");
-    let imported_readme = fs::read_to_string(imported_main.join("README.md")).unwrap();
-    assert_eq!(imported_readme, "# legacy v1\n");
+    // 8. Project config get/set & GC stats/run
+    layr_ok(&home, Some(&main_dir), &["config", "set", "check.unit", "cargo test"]);
     assert_eq!(
-        fs::read_to_string(imported_main.join("UNCOMMITTED.txt")).unwrap(),
-        "keep-me\n",
-        "migrate-v1 must preserve uncommitted dirty files!"
-    );
-    let rev_out = layr_ok(&home, Some(&imported_main), &["rev-parse", "@"]);
-    assert_eq!(rev_out.trim(), expected_sha, "migrate-v1 MUST preserve exact Git SHA-1 parity!");
-    let cfg_fast = layr_ok(&home, Some(&imported_main), &["config", "get", "check.fast"]);
-    assert_eq!(cfg_fast.trim(), "tools/check-fast");
-    layr_ok(&home, Some(&imported_main), &["config", "set", "check.unit", "cargo test"]);
-    assert_eq!(
-        layr_ok(&home, Some(&imported_main), &["config", "get", "check.unit"])
-        .trim(),
+        layr_ok(&home, Some(&main_dir), &["config", "get", "check.unit"]).trim(),
         "cargo test"
     );
-    let v2_sha = String::from_utf8(
-        Command::new("git")
-            .current_dir(&imported_main)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-    assert_eq!(v2_sha, expected_sha, "migrate-v1 MUST preserve exact native .git SHA-1 parity!");
-
-    // 9. GC stats & GC run
     let gc_stats = layr_ok(&home, Some(&main_dir), &["gc", "--stats"]);
     assert!(gc_stats.contains("ObjectPool:"));
     layr_ok(&home, Some(&main_dir), &["gc", "--grace-secs", "0"]);
 
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(&cc_dir);
-    let _ = fs::remove_dir_all(&v1_store);
-    let _ = fs::remove_dir_all(&v1_work);
 }

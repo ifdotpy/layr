@@ -732,3 +732,176 @@ fn legacy_node_restore_rejects_missing_hash_absent_sidecar_and_shrinkwrap_none()
         assert!(!rep_link.native_dir.join("dep").exists(), "stale nested dep@1.0.0 must not be installed after symlink delete");
     }
 }
+
+#[test]
+fn legacy_npm_and_pnpm_self_verified_without_lockfile_hash() {
+    let dir = TempDirGuard::new("legacy-self-verified");
+    let repo = Repo::init(&dir.0.join("home"), "demo").unwrap();
+    let ws = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+    let snap = |msg: &str| repo.commit("main", CommitOptions { message: msg.into(), ..Default::default() }).unwrap()[0].oid.clone();
+
+    fs::create_dir_all(ws.join("packages/a")).unwrap();
+    fs::write(ws.join("package.json"), br#"{"name":"root","dependencies":{"dep":"1.0.0"}}"#).unwrap();
+    let lock_a = br#"{"lockfileVersion":3,"packages":{"":{"name":"root"},"node_modules/dep":{"version":"1.0.0"}}}"#;
+    let lock_b = br#"{"lockfileVersion":3,"packages":{"":{"name":"root"},"node_modules/dep":{"version":"2.0.0"}}}"#;
+    fs::write(ws.join("package-lock.json"), lock_a).unwrap();
+    let commit_a = snap("A");
+
+    let npm_platform = PlatformKey::for_workspace("npm", &ws);
+    let root_src = dir.0.join("root-nm");
+    fs::create_dir_all(root_src.join("dep")).unwrap();
+    fs::write(root_src.join(".package-lock.json"), lock_a).unwrap();
+    fs::write(root_src.join("dep/package.json"), br#"{"name":"dep","version":"1.0.0"}"#).unwrap();
+
+    let publish = |commit: &str, name: &str, src: &Path, meta: Option<&CacheOriginMeta>| {
+        let _ = fs::remove_file(src.join(crate::CACHE_META_FILE));
+        if let Some(m) = meta { m.save(src).unwrap(); }
+        let (tree_id, bytes) = repo.pool.ingest_dir_as_cache_tree(src).unwrap();
+        let rec = crate::CacheEntryRecord {
+            commit_oid: commit.into(), cache_name: name.into(),
+            os: npm_platform.os.clone(), arch: npm_platform.arch.clone(), toolchain: npm_platform.raw().toolchain,
+            format: layr_core::db::CACHE_FORMAT_TREE.to_string(),
+            tree_id, baseline_mtime: 1_700_000_000, bytes, created_at: 1_700_000_000, last_used_at: 1_700_000_000,
+        };
+        CacheManager::record_entry(&repo, &rec).unwrap();
+    };
+    let restore = |line: &layr_core::LineRecord, name: &str, decl: &layr_core::CacheDecl| {
+        let mut batch = crate::store::RestoreBatch::for_workspace(line);
+        CacheManager::restore_for_batch(&repo, line, name, decl, &[], &mut batch).unwrap()
+    };
+
+    let decl_root = layr_core::CacheDecl { path: "node_modules".into(), adapter: "npm".into(), history: None, limit_gb: None };
+    let line_a = repo.get_line("main").unwrap().unwrap();
+
+    // 1. Standalone legacy npm cache with NO sidecar (2.14.x layout) warms via in-tree .package-lock.json and upgrades to v3.
+    publish(&commit_a, "npm_nosidecar", &root_src, None);
+    let rep_no = restore(&line_a, "npm_nosidecar", &decl_root);
+    assert!(rep_no.warm_hit && !rep_no.cold_fallback, "self-verified legacy npm without sidecar must warm: {rep_no:?}");
+    let upgraded = CacheOriginMeta::load(&rep_no.native_dir).unwrap().unwrap();
+    assert_eq!(upgraded.version, crate::adapters::ORIGIN_VERSION);
+    assert!(upgraded.install_identity.is_some());
+
+    // 2. Standalone legacy npm cache with lockfile_hash: None warms cleanly via in-tree .package-lock.json.
+    let no_hash = CacheOriginMeta { adapter: "npm".into(), version: 0, lockfile_hash: None, baseline_mtime: 1_700_000_000, ..Default::default() };
+    publish(&commit_a, "npm_nohash", &root_src, Some(&no_hash));
+    let rep_nh = restore(&line_a, "npm_nohash", &decl_root);
+    assert!(rep_nh.warm_hit && !rep_nh.cold_fallback, "self-verified legacy npm missing lockfile_hash must warm: {rep_nh:?}");
+
+    // 3. Nested npm workspace child missing lockfile_hash is NOT self-verified (record lives outside staged dir) -> cold.
+    let child_src = dir.0.join("child-nm");
+    fs::create_dir_all(child_src.join("dep")).unwrap();
+    fs::write(child_src.join("dep/package.json"), br#"{"name":"dep","version":"1.0.0"}"#).unwrap();
+    publish(&commit_a, "npm_child_nohash", &child_src, Some(&no_hash));
+    let decl_child = layr_core::CacheDecl { path: "packages/a/node_modules".into(), adapter: "npm".into(), history: None, limit_gb: None };
+    let rep_ch = restore(&line_a, "npm_child_nohash", &decl_child);
+    assert!(rep_ch.cold_fallback && !rep_ch.warm_hit, "nested workspace child without lockfile_hash must stay cold: {rep_ch:?}");
+
+    // 4. Drifted package.json with unchanged lockfile still rejects self-verified legacy npm cache.
+    let _ = fs::remove_dir_all(ws.join("node_modules"));
+    fs::write(ws.join("package.json"), br#"{"name":"root","dependencies":{"dep":"1.0.0","extra":"1.0.0"}}"#).unwrap();
+    snap("B-manifest");
+    let line_b = repo.get_line("main").unwrap().unwrap();
+    let rep_bm = restore(&line_b, "npm_nohash", &decl_root);
+    assert!(rep_bm.cold_fallback && !rep_bm.warm_hit, "changed package.json must reject legacy npm cache: {rep_bm:?}");
+
+    // 5. Drifted package-lock.json rejects self-verified legacy npm cache.
+    fs::write(ws.join("package.json"), br#"{"name":"root","dependencies":{"dep":"1.0.0"}}"#).unwrap();
+    fs::write(ws.join("package-lock.json"), lock_b).unwrap();
+    snap("C-lock");
+    let line_c = repo.get_line("main").unwrap().unwrap();
+    let rep_cl = restore(&line_c, "npm_nohash", &decl_root);
+    assert!(rep_cl.cold_fallback && !rep_cl.warm_hit, "changed package-lock.json must reject legacy npm cache: {rep_cl:?}");
+
+    // 6. Ancestor lockfile drift rejects hashless nested standalone package (packages/web has its own lockfile, root lockfile changes).
+    fs::create_dir_all(ws.join("packages/web")).unwrap();
+    fs::write(ws.join("packages/web/package.json"), br#"{"name":"web","dependencies":{"dep":"1.0.0"}}"#).unwrap();
+    fs::write(ws.join("packages/web/package-lock.json"), lock_a).unwrap();
+    let commit_web_a = snap("WEB-A");
+    publish(&commit_web_a, "web_npm", &root_src, None);
+    let decl_web = layr_core::CacheDecl { path: "packages/web/node_modules".into(), adapter: "npm".into(), history: None, limit_gb: None };
+    let line_wa = repo.get_line("main").unwrap().unwrap();
+    assert!(restore(&line_wa, "web_npm", &decl_web).warm_hit, "unchanged ancestor + matching web lock must warm");
+    let _ = fs::remove_dir_all(ws.join("packages/web/node_modules"));
+    fs::write(ws.join("package-lock.json"), lock_a).unwrap(); // root lockfile changed (lock_b -> lock_a)
+    snap("WEB-B");
+    let line_wb = repo.get_line("main").unwrap().unwrap();
+    assert!(restore(&line_wb, "web_npm", &decl_web).cold_fallback, "changed ancestor lockfile must reject hashless nested npm cache");
+
+    // 7. pnpm multi-doc: unchanged env+main doc warms; changed configDependencies env doc goes cold!
+    let _ = fs::remove_file(ws.join("package-lock.json"));
+    let _ = fs::remove_dir_all(ws.join("packages"));
+    let pnpm_main = "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      dep:\n        specifier: 1.0.0\n        version: 1.0.0\n";
+    let pnpm_doc1 = format!("---\nlockfileVersion: '9.0'\nimporters:\n  .:\n    configDependencies:\n      cfg: 1.0.0\n---\n{pnpm_main}");
+    let pnpm_doc2 = format!("---\nlockfileVersion: '9.0'\nimporters:\n  .:\n    configDependencies:\n      cfg: 2.0.0\n---\n{pnpm_main}");
+    fs::write(ws.join("pnpm-lock.yaml"), &pnpm_doc1).unwrap();
+    let commit_p1 = snap("PNPM-1");
+    let pnpm_src = dir.0.join("pnpm-nm");
+    fs::create_dir_all(pnpm_src.join(".pnpm")).unwrap();
+    fs::write(pnpm_src.join(".pnpm/lock.yaml"), pnpm_main).unwrap();
+    publish(&commit_p1, "pnpm_nohash", &pnpm_src, None);
+    let decl_pnpm = layr_core::CacheDecl { path: "node_modules".into(), adapter: "pnpm".into(), history: None, limit_gb: None };
+    let line_p1 = repo.get_line("main").unwrap().unwrap();
+    assert!(restore(&line_p1, "pnpm_nohash", &decl_pnpm).warm_hit, "unchanged pnpm multi-doc without hash must warm");
+    let _ = fs::remove_dir_all(ws.join("node_modules"));
+    fs::write(ws.join("pnpm-lock.yaml"), &pnpm_doc2).unwrap();
+    snap("PNPM-2");
+    let line_p2 = repo.get_line("main").unwrap().unwrap();
+    assert!(restore(&line_p2, "pnpm_nohash", &decl_pnpm).cold_fallback, "changed pnpm env-doc must reject hashless cache");
+
+    // 8. Yarn 1 classic: unchanged lock warms; integrity-only change (same resolved URL) goes cold!
+    let _ = fs::remove_file(ws.join("pnpm-lock.yaml"));
+    let y_res = "https://registry.yarnpkg.com/dep/-/dep-1.0.0.tgz#abc";
+    let y1 = format!("# yarn lockfile v1\n\ndep@1.0.0:\n  version \"1.0.0\"\n  resolved \"{y_res}\"\n  integrity sha512-aaa\n");
+    let y2 = format!("# yarn lockfile v1\n\ndep@1.0.0:\n  version \"1.0.0\"\n  resolved \"{y_res}\"\n  integrity sha512-bbb\n");
+    fs::write(ws.join("yarn.lock"), &y1).unwrap();
+    let commit_y1 = snap("YARN-1");
+    let yarn_src = dir.0.join("yarn-nm");
+    fs::create_dir_all(&yarn_src).unwrap();
+    fs::write(yarn_src.join(".yarn-integrity"), format!(r#"{{"lockfileEntries":{{"dep@1.0.0":"{y_res}"}}}}"#)).unwrap();
+    publish(&commit_y1, "yarn1_nohash", &yarn_src, None);
+    let decl_yarn = layr_core::CacheDecl { path: "node_modules".into(), adapter: "yarn".into(), history: None, limit_gb: None };
+    let line_y1 = repo.get_line("main").unwrap().unwrap();
+    assert!(restore(&line_y1, "yarn1_nohash", &decl_yarn).warm_hit, "unchanged Yarn 1 without hash must warm");
+    let _ = fs::remove_dir_all(ws.join("node_modules"));
+    fs::write(ws.join("yarn.lock"), &y2).unwrap();
+    snap("YARN-2");
+    let line_y2 = repo.get_line("main").unwrap().unwrap();
+    assert!(restore(&line_y2, "yarn1_nohash", &decl_yarn).cold_fallback, "Yarn 1 integrity drift must reject hashless cache");
+
+    // 9. `.layr-lockfile.blake3` sidecar is genuinely consumed on Yarn Berry (where self_verified == false): matching warms, stale & symlink fail.
+    let berry = b"__metadata:\n  version: 8\n\"dep@npm:1.0.0\":\n  version: 1.0.0\n";
+    fs::write(ws.join("yarn.lock"), berry).unwrap();
+    let commit_yb = snap("BERRY-1");
+    let berry_legacy_id = super::installed("yarn", &ws, Path::new("node_modules"), &mut InstallChecks::default()).unwrap().1;
+    let berry_src = dir.0.join("berry-nm");
+    fs::create_dir_all(&berry_src).unwrap();
+    fs::write(berry_src.join(".layr-lockfile.blake3"), format!("{berry_legacy_id}\n")).unwrap();
+    publish(&commit_yb, "berry_sidecar_ok", &berry_src, None);
+    let line_yb = repo.get_line("main").unwrap().unwrap();
+    let rep_ok = restore(&line_yb, "berry_sidecar_ok", &decl_yarn);
+    assert!(rep_ok.warm_hit && !rep_ok.cold_fallback, "Yarn Berry with matching .layr-lockfile.blake3 sidecar must warm: {rep_ok:?}");
+    let _ = fs::remove_dir_all(ws.join("node_modules"));
+    fs::write(berry_src.join(".layr-lockfile.blake3"), "0".repeat(64)).unwrap();
+    publish(&commit_yb, "berry_sidecar_bad", &berry_src, None);
+    assert!(restore(&line_yb, "berry_sidecar_bad", &decl_yarn).cold_fallback, "stale .layr-lockfile.blake3 must go cold");
+    #[cfg(unix)]
+    {
+        fs::remove_file(berry_src.join(".layr-lockfile.blake3")).unwrap();
+        let target = dir.0.join("ext-hash");
+        fs::write(&target, format!("{berry_legacy_id}\n")).unwrap();
+        std::os::unix::fs::symlink(&target, berry_src.join(".layr-lockfile.blake3")).unwrap();
+        publish(&commit_yb, "berry_sidecar_link", &berry_src, None);
+        assert!(restore(&line_yb, "berry_sidecar_link", &decl_yarn).cold_fallback, "symlinked .layr-lockfile.blake3 must be ignored/cold");
+    }
+
+    // 10. Bun has no in-tree lockfile record (`self_verified == false`): hashless legacy cache must go cold even when bun.lock is unchanged.
+    let _ = fs::remove_file(ws.join("yarn.lock"));
+    fs::write(ws.join("bun.lock"), b"{ \"lockfileVersion\": 0, \"packages\": {} }\n").unwrap();
+    let commit_bun = snap("BUN-1");
+    let bun_src = dir.0.join("bun-nm");
+    fs::create_dir_all(&bun_src).unwrap();
+    publish(&commit_bun, "bun_nohash", &bun_src, None);
+    let decl_bun = layr_core::CacheDecl { path: "node_modules".into(), adapter: "bun".into(), history: None, limit_gb: None };
+    let line_bun = repo.get_line("main").unwrap().unwrap();
+    assert!(restore(&line_bun, "bun_nohash", &decl_bun).cold_fallback, "hashless Bun cache must fail closed even on unchanged lockfile");
+}

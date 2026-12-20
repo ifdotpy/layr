@@ -23,9 +23,8 @@ pub use conflict::{
 };
 pub use db::ProjectDb;
 pub use git::{
-    collect_commit_history, collect_snapshot_objects, git_fetch_public, git_ls_remote_oid,
-    git_push_public, git_push_public_with_lease, import_git_dir_objects, import_git_objects_batch,
-    GitPushOutcome,
+    git_fetch_public, git_ls_remote_oid, git_push_public, git_push_public_with_lease,
+    import_git_dir_objects, import_git_objects_batch, GitPushOutcome,
 };
 pub use history::{normalize_repo_path, RawFileAtRev};
 pub use layer::{unlock_peer_layers, LayerRouter, MAIN_LAYER};
@@ -282,15 +281,8 @@ mod tests {
 
         let repo = Repo::init(&home, "demo").unwrap();
 
-        // 1. collect_snapshot_objects captures c3 + trees + current blobs, skipping old_only.txt and 160000 submod!
-        let snap = collect_snapshot_objects(&src_git_dir, &c3.to_hex()).unwrap();
-        assert!(snap.contains(&c3));
-        assert!(snap.contains(&root_blob));
-        assert!(snap.contains(&nested_blob));
-        assert!(!snap.contains(&old_blob), "snapshot must not include blobs from older commits");
-        assert!(!snap.contains(&fake_submod_oid), "snapshot must skip 160000 submodule entries");
-
-        // 2. import_git_objects_batch imports snapshot + gracefully ignores missing OIDs and duplicates!
+        // 1. import_git_objects_batch imports objects + gracefully ignores missing OIDs and duplicates!
+        let snap = vec![c3, root_blob, nested_blob];
         let mut batch_req = snap.clone();
         batch_req.push(c3); // duplicate
         batch_req.push(fake_submod_oid); // missing in git_dir
@@ -304,12 +296,7 @@ mod tests {
         let imported_again = import_git_objects_batch(&src_git_dir, &repo.pool, &snap).unwrap();
         assert!(imported_again.is_empty());
 
-        // 3. collect_commit_history respects max_commits and returns commits only.
-        let hist_2 = collect_commit_history(&src_git_dir, &[c3.to_hex()], 2).unwrap();
-        assert_eq!(hist_2, vec![c3, c2]);
-        let hist_all = collect_commit_history(&src_git_dir, &[c3.to_hex()], 10).unwrap();
-        assert_eq!(hist_all, vec![c3, c2, c1]);
-
+        let hist_all = vec![c3, c2, c1];
         let hist_imported = import_git_objects_batch(&src_git_dir, &repo.pool, &hist_all).unwrap();
         assert_eq!(hist_imported, vec![c2, c1]); // c3 was already imported
         for oid in &hist_all {

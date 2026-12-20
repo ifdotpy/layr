@@ -583,8 +583,7 @@ pub fn cmd_push(
             report.synced_git_layers = gl_rep.synced.iter().map(|(l, _)| l.clone()).collect();
         }
         if !ctx.json {
-            println!("Pushed to '{rname}': {} blobs, {} git objects, {} commits, {} refs",
-                report.transferred_blobs, report.transferred_git, report.synced_commits, report.synced_refs);
+            println!("Pushed to '{rname}': {}", sync_counts(&report));
             for (ref_name, oid) in &report.pushed_ref_oids { println!("  {ref_name} -> {oid}"); }
             if !report.synced_git_layers.is_empty() { println!("  git layers pushed: {}", report.synced_git_layers.join(", ")); }
         }
@@ -598,8 +597,15 @@ pub fn cmd_fetch(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> 
     let repo = ctx.open_repo()?;
     let rname = pick_remote(ctx, Some(&repo), remote)?;
     let report = sync_pull(&repo, &rname, include_caches.then_some(true))?;
-    ctx.emit_or(&report, || println!("Fetched from '{rname}': {} blobs, {} git objects, {} commits, {} refs",
-        report.transferred_blobs, report.transferred_git, report.synced_commits, report.synced_refs))
+    ctx.emit_or(&report, || println!("Fetched from '{rname}': {}", sync_counts(&report)))
+}
+
+fn sync_counts(r: &layr_net::SyncReport) -> String {
+    if r.transport == "git" {
+        format!("{} git objects, {} commits, {} refs", r.transferred_git, r.synced_commits, r.synced_refs)
+    } else {
+        format!("{} blobs, {} git objects, {} commits, {} refs", r.transferred_blobs, r.transferred_git, r.synced_commits, r.synced_refs)
+    }
 }
 
 fn collect_ff_layer_updates(repo: &Repo, line: &layr_core::LineRecord, require_ff: bool, quiet: bool) -> Result<Vec<(String, String)>> {
@@ -671,8 +677,7 @@ pub fn cmd_pull(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> R
 
 fn emit_pull_git_layers_summary(ctx: &CliCtx, headline: &str, report: &layr_net::SyncReport) -> Result<()> {
     if ctx.json { return ctx.emit_json(report); }
-    println!("{headline}: {} blobs, {} git objects, {} commits, {} refs",
-        report.transferred_blobs, report.transferred_git, report.synced_commits, report.synced_refs);
+    println!("{headline}: {}", sync_counts(report));
     if !report.synced_git_layers.is_empty() { println!("  git layers mounted: {}", report.synced_git_layers.join(", ")); }
     for (lname, _) in &report.skipped_unauthorized_layers {
         println!("  skipped unauthorized git layer '{lname}' (access denied / unreachable — mounted authorized layers only)");

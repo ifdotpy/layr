@@ -28,6 +28,7 @@ fn e2e_v23_unified_cli_surface_and_legacy_aliases() {
         "  daemon ",
         "  sys ",
         "  git ",
+        "  cache ",
         "  mcp ",
     ] {
         assert!(help.contains(expected), "missing v2.3 command `{expected}` in --help:\n{help}");
@@ -36,7 +37,6 @@ fn e2e_v23_unified_cli_surface_and_legacy_aliases() {
         "  commit ",
         "  line ",
         "  merge ",
-        "  cache ",
         "  peer ",
         "  host ",
         "  node ",

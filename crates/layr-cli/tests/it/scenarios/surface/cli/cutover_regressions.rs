@@ -22,6 +22,10 @@ fn cli_regression_attar_164_cutover_defects() {
     //    enforced automatically by direct `layr merge` into protected `main`!
     layr_ok(&home, Some(&main_dir), &["config", "set", "check.fast", "test -f ok.flag"]);
     layr_ok(&home, Some(&main_dir), &["protect", "main", "--require", "fast"]);
+    let prot_list = layr_ok(&home, Some(&main_dir), &["protect"]);
+    assert!(prot_list.contains("main") && prot_list.contains("fast"), "protect list: {prot_list}");
+    let prot_cfg = layr_ok(&home, Some(&main_dir), &["config", "get", "protect.main"]);
+    assert!(prot_cfg.contains("fast"), "config get protect.main: {prot_cfg}");
 
     // Run `--check fast` on base (no ok.flag) -> MUST find check.fast and exit non-zero (NOT "not defined"!)
     let run_fail = run_layr(&home, Some(&main_dir), &["run", "--check", "fast", "@"]);
@@ -89,83 +93,7 @@ fn cli_regression_attar_164_cutover_defects() {
         "default git push must NOT leak local line branches to GitHub! refs={refs_out}"
     );
 
-    // 4. Defect #4: `migrate-v1` on a Layr v1 store with unreadable sqlite DB MUST FAIL LOUDLY,
-    //    and once readable MUST migrate versioned `@<uuidv7>` protect, remote.*.url, regenerable,
-    //    and strip v1 LAYR_ROOT/LAYR_SOCKET prefix from checks!
-    let v1_store = std::env::temp_dir().join(format!("layr2-cli-164-v1-{}", uuid::Uuid::now_v7().simple()));
-    let v1_work = std::env::temp_dir().join(format!("layr2-cli-164-v1w-{}", uuid::Uuid::now_v7().simple()));
-    let v1_proj = v1_store.join("projects/v1app");
-    let v1_bare = v1_proj.join("git");
-    fs::create_dir_all(v1_proj.join("meta/db")).unwrap();
-    fs::create_dir_all(v1_proj.join("lines/main")).unwrap();
-    assert!(Command::new("git").args(["init", "--bare", v1_bare.to_str().unwrap()]).status().unwrap().success());
-    assert!(Command::new("git").args(["init", "-b", "main", v1_work.to_str().unwrap()]).status().unwrap().success());
-    assert!(Command::new("git").current_dir(&v1_work).args(["config", "user.email", "t@layr.dev"]).status().unwrap().success());
-    assert!(Command::new("git").current_dir(&v1_work).args(["config", "user.name", "Tester"]).status().unwrap().success());
-    fs::write(v1_work.join("README.md"), "v1\n").unwrap();
-    assert!(Command::new("git").current_dir(&v1_work).args(["add", "."]).status().unwrap().success());
-    assert!(Command::new("git").current_dir(&v1_work).args(["commit", "-m", "v1"]).status().unwrap().success());
-    let disp = "11223344556677889900aabbccddeeff";
-    assert!(Command::new("git")
-        .current_dir(&v1_work)
-        .args(["push", v1_bare.to_str().unwrap(), &format!("main:refs/layr/states/{disp}")])
-        .status()
-        .unwrap()
-        .success());
-    let db_path = v1_proj.join("meta/db/layr.sqlite");
-    {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE states (id TEXT PRIMARY KEY, display TEXT UNIQUE, kind TEXT, line TEXT, time INTEGER);
-             CREATE TABLE lines (id TEXT PRIMARY KEY, name TEXT, head TEXT, deleted INTEGER DEFAULT 0, time INTEGER);
-             CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT);
-             CREATE TABLE tags (name TEXT PRIMARY KEY, state TEXT, deleted INTEGER DEFAULT 0);
-             CREATE TABLE git_map (state TEXT, gcommit TEXT, PRIMARY KEY(state, gcommit));
-             INSERT INTO states(id, display, kind, line, time) VALUES('s1', '11223344556677889900aabbccddeeff', 'commit', 'l1', 1796416759695);
-             INSERT INTO lines(id, name, head, deleted, time) VALUES('l1', 'main', 's1', 0, 1796416759695);
-             INSERT INTO config(key, value) VALUES('protect@01a17789-4c75-71e2-80a8-e98fe9a0fcd6', '{\"main\":{\"check\":[\"fast\"]}}');
-             INSERT INTO config(key, value) VALUES('remote.upstream.url@01a17789-4c75-71e2-80a8-e98fe9a0fcd6', '\"git@github.com:occam-tech/attar.git\"');
-             INSERT INTO config(key, value) VALUES('regenerable@01a17789-4c75-71e2-80a8-e98fe9a0fcd6', '[\"target\"]');
-             INSERT INTO config(key, value) VALUES('check.fast', '\"export LAYR_ROOT=/mnt/attar/layr-store LAYR_SOCKET=/run/layr.sock && tools/check-fast\"');",
-        )
-        .unwrap();
-    }
-
-    // Make DB unreadable -> migrate-v1 MUST FAIL LOUDLY (never degrade silently!)
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o000)).unwrap();
-        let unreadable = run_layr(
-            &home,
-            None,
-            &["migrate-v1", v1_store.to_str().unwrap(), "--verify", "--skip-caches"],
-        );
-        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(
-            !unreadable.status.success(),
-            "migrate-v1 MUST fail loudly when meta/db/layr.sqlite is unreadable!"
-        );
-    }
-
-    // Now readable -> migrate-v1 MUST migrate protect, remote.upstream.url, regenerable, and strip LAYR_ROOT!
-    layr_ok(&home, None, &["migrate-v1", v1_store.to_str().unwrap(), "--verify", "--skip-caches"]);
-    let v1app_main = home.join("projects/v1app/lines/main");
-    let mig_check = layr_ok(&home, Some(&v1app_main), &["config", "get", "check.fast"]);
-    assert_eq!(mig_check.trim(), "tools/check-fast", "v1 LAYR_ROOT/LAYR_SOCKET prefix must be stripped");
-    let mig_prot = layr_ok(&home, Some(&v1app_main), &["config", "get", "protect.main"]);
-    assert!(mig_prot.contains("fast"), "v1 protect@uuid must be migrated: {mig_prot}");
-    let list_prot = layr_ok(&home, Some(&v1app_main), &["protect"]);
-    assert!(
-        list_prot.contains("refs/heads/main") && list_prot.contains("fast"),
-        "layr protect (no args) must list migrated protections from checks_json: {list_prot}"
-    );
-    let mig_cache = layr_ok(&home, Some(&v1app_main), &["config", "get", "cache.target"]);
-    assert!(mig_cache.contains("cargo"), "v1 regenerable target must be migrated: {mig_cache}");
-    let mig_remotes = layr_ok(&home, Some(&v1app_main), &["remote", "list"]);
-    assert!(mig_remotes.contains("upstream"), "v1 remote.upstream.url@uuid must be migrated: {mig_remotes}");
-
-    // 5. Queue run dirty-workspace safety (exact repro from attar#164 follow-up on v2.0.4):
+    // 4. Queue run dirty-workspace safety (exact repro from attar#164 follow-up on v2.0.4):
     //    (a) Unrelated unsaved edit in `main` MUST survive `layr queue run` untouched + stay in `status`.
     //    (b) Colliding unsaved edit in `main` MUST fail loudly without advancing `main` or losing the edit!
     layr_ok(&home, None, &["init", "qsafe"]);
@@ -223,6 +151,4 @@ fn cli_regression_attar_164_cutover_defects() {
 
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(&bare);
-    let _ = fs::remove_dir_all(&v1_store);
-    let _ = fs::remove_dir_all(&v1_work);
 }

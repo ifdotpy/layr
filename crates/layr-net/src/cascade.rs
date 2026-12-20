@@ -244,156 +244,80 @@ impl ReadThroughFetcher for ReadThroughCascade {
 
     /// Batched background prefetch of missing chunks/blobs across priority-ordered remotes.
     fn prefetch_blobs(&self, ids: &[ObjectId]) {
-        if ids.is_empty() || self.remotes.is_empty() {
-            return;
-        }
-
-        // Filter out already cached or currently in-flight IDs.
-        let mut to_fetch = Vec::new();
-        {
+        if ids.is_empty() || self.remotes.is_empty() { return; }
+        let to_fetch: Vec<ObjectId> = {
             let cache = self.prefetch_blobs_cache.lock().ok();
-            let mut inflight = match self.inflight_blobs.lock() {
-                Ok(g) => g,
-                Err(_) => return,
-            };
-            for &id in ids {
-                if cache.as_ref().map(|c| c.contains_key(&id)).unwrap_or(false) {
-                    continue;
-                }
-                if inflight.insert(id) {
-                    to_fetch.push(id);
-                }
-            }
-        }
-        if to_fetch.is_empty() {
-            return;
-        }
+            let Ok(mut inflight) = self.inflight_blobs.lock() else { return };
+            ids.iter().copied().filter(|id| !cache.as_ref().is_some_and(|c| c.contains_key(id)) && inflight.insert(*id)).collect()
+        };
+        if to_fetch.is_empty() { return; }
 
-        let remotes = self.remotes.clone();
-        let cache = self.prefetch_blobs_cache.clone();
-        let inflight = self.inflight_blobs.clone();
-        let objects_dir = self.objects_dir.clone();
-
+        let (remotes, cache, inflight, objects_dir) = (
+            self.remotes.clone(), self.prefetch_blobs_cache.clone(), self.inflight_blobs.clone(), self.objects_dir.clone(),
+        );
         net_runtime().spawn(async move {
-            let mut remaining: Vec<ObjectId> = to_fetch.clone();
+            let mut remaining = to_fetch.clone();
             let pool = objects_dir.as_deref().and_then(|d| ObjectPool::open(d).ok());
-
+            let store_blob = |pool: &Option<ObjectPool>, cache: &Mutex<HashMap<ObjectId, Vec<u8>>>, id: ObjectId, frame: Vec<u8>| -> bool {
+                if validate_raw_blob_frame(&frame).is_err() { return false; }
+                if let Some(p) = pool { let _ = p.put_blob_raw_frame(&id, &frame, false); } else { cache_prefetched(cache, id, frame); }
+                true
+            };
             for remote in remotes.iter() {
-                if remaining.is_empty() {
-                    break;
-                }
+                if remaining.is_empty() { break; }
+                let mut done = HashSet::new();
                 match &remote.backend {
                     CascadeBackend::Peer(client) => {
-                        // Batch check which chunks this peer holds via POST /v2/objects/has!
-                        let available: Vec<ObjectId> = match client.has_objects(&remaining, &[]).await
-                        {
-                            Ok(has) => has
-                                .have_blobs
-                                .into_iter()
-                                .filter_map(|h| ObjectId::from_hex(&h).ok())
-                                .collect(),
-                            Err(_) => continue,
-                        };
-                        if available.is_empty() {
-                            continue;
-                        }
-                        let mut fetched_ids = HashSet::new();
-                        // Fetch chunks concurrently in small batches of 8.
-                        for batch in available.chunks(8) {
-                            let mut handles = Vec::with_capacity(batch.len());
-                            for &id in batch {
+                        let Ok(has) = client.has_objects(&remaining, &[]).await else { continue };
+                        let avail: Vec<ObjectId> = has.have_blobs.into_iter().filter_map(|h| ObjectId::from_hex(&h).ok()).collect();
+                        for batch in avail.chunks(8) {
+                            let handles: Vec<_> = batch.iter().map(|&id| {
                                 let c = client.clone();
-                                handles.push(tokio::spawn(async move {
-                                    (id, c.get_blob(&id).await.ok().flatten())
-                                }));
-                            }
+                                tokio::spawn(async move { (id, c.get_blob(&id).await.ok().flatten()) })
+                            }).collect();
                             for h in handles {
-                                if let Ok((id, Some(frame))) = h.await {
-                                    if validate_raw_blob_frame(&frame).is_err() {
-                                        continue;
-                                    }
-                                    fetched_ids.insert(id);
-                                    if let Some(ref p) = pool {
-                                        let _ = p.put_blob_raw_frame(&id, &frame, false);
-                                    } else {
-                                        cache_prefetched(&cache, id, frame);
-                                    }
-                                }
+                                if let Ok((id, Some(frame))) = h.await && store_blob(&pool, &cache, id, frame) { done.insert(id); }
                             }
                         }
-                        remaining.retain(|id| !fetched_ids.contains(id));
                     }
                     CascadeBackend::S3(store) => {
-                        let store = store.clone();
-                        let batch = remaining.clone();
-                        let pool_clone = pool.clone();
-                        let cache_clone = cache.clone();
-                        let fetched = tokio::task::spawn_blocking(move || {
-                            let mut done = HashSet::new();
-                            for id in batch {
-                                if let Ok(Some(frame)) = store.get_blob(&id) {
-                                    if validate_raw_blob_frame(&frame).is_err() {
-                                        continue;
+                        let (store, batch, pool_c, cache_c) = (store.clone(), remaining.clone(), pool.clone(), cache.clone());
+                        done = tokio::task::spawn_blocking(move || {
+                            batch.into_iter().filter(|&id| {
+                                store.get_blob(&id).ok().flatten().is_some_and(|frame| {
+                                    validate_raw_blob_frame(&frame).is_ok() && {
+                                        if let Some(ref p) = pool_c { let _ = p.put_blob_raw_frame(&id, &frame, false); }
+                                        else { cache_prefetched(&cache_c, id, frame); }
+                                        true
                                     }
-                                    done.insert(id);
-                                    if let Some(ref p) = pool_clone {
-                                        let _ = p.put_blob_raw_frame(&id, &frame, false);
-                                    } else {
-                                        cache_prefetched(&cache_clone, id, frame);
-                                    }
-                                }
-                            }
-                            done
-                        })
-                        .await
-                        .unwrap_or_default();
-                        remaining.retain(|id| !fetched.contains(id));
+                                })
+                            }).collect()
+                        }).await.unwrap_or_default();
                     }
                 }
+                remaining.retain(|id| !done.contains(id));
             }
-
-            if let Ok(mut g) = inflight.lock() {
-                for id in to_fetch {
-                    g.remove(&id);
-                }
-            }
+            if let Ok(mut g) = inflight.lock() { for id in to_fetch { g.remove(&id); } }
         });
     }
 
     fn prefetch_git(&self, oids: &[GitOid]) {
-        if oids.is_empty() || self.remotes.is_empty() {
-            return;
-        }
-        let oids = oids.to_vec();
-        let remotes = self.remotes.clone();
-        let cache = self.prefetch_git_cache.clone();
-        let objects_dir = self.objects_dir.clone();
-
+        if oids.is_empty() || self.remotes.is_empty() { return; }
+        let (mut remaining, remotes, cache, objects_dir) = (
+            oids.to_vec(), self.remotes.clone(), self.prefetch_git_cache.clone(), self.objects_dir.clone(),
+        );
         net_runtime().spawn(async move {
-            let mut remaining = oids;
             let pool = objects_dir.as_deref().and_then(|d| ObjectPool::open(d).ok());
             for remote in remotes.iter() {
-                if remaining.is_empty() {
-                    break;
-                }
-                if let CascadeBackend::Peer(client) = &remote.backend {
-                    let available: Vec<GitOid> = match client.has_objects(&[], &remaining).await {
-                        Ok(has) => has
-                            .have_git
-                            .into_iter()
-                            .filter_map(|h| GitOid::from_hex(&h).ok())
-                            .collect(),
-                        Err(_) => continue,
-                    };
+                if remaining.is_empty() { break; }
+                if let CascadeBackend::Peer(client) = &remote.backend
+                    && let Ok(has) = client.has_objects(&[], &remaining).await
+                {
                     let mut done = HashSet::new();
-                    for oid in available {
+                    for oid in has.have_git.into_iter().filter_map(|h| GitOid::from_hex(&h).ok()) {
                         if let Ok(Some(raw)) = client.get_git(&oid).await {
                             done.insert(oid);
-                            if let Some(ref p) = pool {
-                                let _ = p.put_git_raw(&oid, &raw);
-                            } else {
-                                cache_prefetched(&cache, oid, raw);
-                            }
+                            if let Some(ref p) = pool { let _ = p.put_git_raw(&oid, &raw); } else { cache_prefetched(&cache, oid, raw); }
                         }
                     }
                     remaining.retain(|id| !done.contains(id));
@@ -500,55 +424,28 @@ impl PeerActionCache {
     }
 
     fn is_in_backoff(path: &Path) -> bool {
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return false;
-        };
-        let Ok(until) = raw.trim().parse::<u64>() else {
-            return false;
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        now < until
+        std::fs::read_to_string(path).ok().and_then(|r| r.trim().parse::<i64>().ok())
+            .is_some_and(|until| layr_core::now_unix() < until)
     }
 
     fn mark_backoff(&self, ep: &ActionPeerEndpoint, op: &str, err: &anyhow::Error) -> String {
         let was_active = Self::is_in_backoff(&ep.backoff_file);
-        if let Some(parent) = ep.backoff_file.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let until_str = (now + ACTION_PEER_BACKOFF_SECS).to_string();
-        let tmp = ep
-            .backoff_file
-            .with_extension(format!("tmp.{}", std::process::id()));
-        if std::fs::write(&tmp, &until_str).is_ok() {
-            let _ = std::fs::rename(&tmp, &ep.backoff_file);
-        } else {
-            let _ = std::fs::write(&ep.backoff_file, &until_str);
-        }
+        if let Some(parent) = ep.backoff_file.parent() { let _ = std::fs::create_dir_all(parent); }
+        let until_str = (layr_core::now_unix() + ACTION_PEER_BACKOFF_SECS as i64).to_string();
+        let tmp = ep.backoff_file.with_extension(format!("tmp.{}", std::process::id()));
+        if std::fs::write(&tmp, &until_str).is_ok() { let _ = std::fs::rename(&tmp, &ep.backoff_file); }
+        else { let _ = std::fs::write(&ep.backoff_file, &until_str); }
         let raw = err.to_string();
         let first = raw.lines().next().unwrap_or("unreachable").trim();
         let compact = first.find("failed (").map(|i| &first[i..]).unwrap_or(first);
         let reason = truncate_diagnostic(&format!("{} ({op}): {compact}", ep.name), MAX_REMOTE_ERROR_BYTES);
         if !was_active {
-            let summary = truncate_diagnostic(compact, 140);
             let notice = format!(
                 "layr-cc: peer_degraded peer={} url={} op={} backoff_secs={} reason={} (falling back to local cache)",
-                ep.name,
-                ep.client.base_url(),
-                op,
-                ACTION_PEER_BACKOFF_SECS,
-                summary,
+                ep.name, ep.client.base_url(), op, ACTION_PEER_BACKOFF_SECS, truncate_diagnostic(compact, 140),
             );
             eprintln!("{notice}");
-            if let Ok(mut g) = self.last_degraded.lock() {
-                *g = Some(notice);
-            }
+            if let Ok(mut g) = self.last_degraded.lock() { *g = Some(notice); }
         }
         reason
     }

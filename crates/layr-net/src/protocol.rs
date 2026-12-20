@@ -1276,15 +1276,6 @@ fn authenticate_request(
     Ok(peer)
 }
 
-fn parse_query_params(query: Option<&str>) -> BTreeMap<String, String> {
-    query
-        .into_iter()
-        .flat_map(|q| q.split('&'))
-        .filter(|p| !p.is_empty())
-        .map(|p| p.split_once('=').map_or((p.to_string(), String::new()), |(k, v)| (k.to_string(), v.to_string())))
-        .collect()
-}
-
 fn parse_body_json<T: for<'de> Deserialize<'de>>(body: &[u8], label: &str) -> std::result::Result<T, HttpError> {
     serde_json::from_slice(body).map_err(|e| HttpError::bad_request(format!("invalid {label} JSON: {e}")))
 }
@@ -1300,7 +1291,12 @@ async fn dispatch_request(
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| path.clone());
-    let query = parse_query_params(uri.query());
+    // Peer query params stay raw (matching client serialization and signed `path_and_query`)
+    // so literal percent-containing identifiers like `team%41` round-trip unchanged.
+    let query: BTreeMap<String, String> = uri.query().unwrap_or("")
+        .split('&').filter(|p| !p.is_empty())
+        .map(|p| { let (k, v) = p.split_once('=').unwrap_or((p, "")); (k.to_owned(), v.to_owned()) })
+        .collect();
     let headers = req.headers().clone();
 
     let body_bytes = req
@@ -1652,19 +1648,12 @@ impl PeerClient {
         Self::new_with_timeout(base_url, local_peer, std::time::Duration::from_secs(120))
     }
 
-    pub fn new_with_timeout(
-        base_url: impl Into<String>,
-        local_peer: LocalPeerConfig,
-        timeout: std::time::Duration,
-    ) -> Result<Self> {
-        let base_url = base_url.into().trim_end_matches('/').to_string();
-        let client = build_http_client_with_timeout(timeout)?;
-        let bearer_token = resolve_bearer_token(None);
+    pub fn new_with_timeout(base_url: impl Into<String>, local_peer: LocalPeerConfig, timeout: std::time::Duration) -> Result<Self> {
         Ok(Self {
-            base_url,
+            base_url: base_url.into().trim_end_matches('/').to_string(),
             local_peer,
-            client,
-            bearer_token,
+            client: build_http_client_with_timeout(timeout)?,
+            bearer_token: resolve_bearer_token(None),
         })
     }
 
@@ -1675,38 +1664,20 @@ impl PeerClient {
         self
     }
 
-    pub fn base_url(&self) -> &str {
-        &self.base_url
-    }
+    pub fn base_url(&self) -> &str { &self.base_url }
 
     async fn send_signed_extra(
-        &self,
-        method: reqwest::Method,
-        path_and_query: &str,
-        body: Vec<u8>,
-        content_type: Option<&str>,
-        extra_headers: &[(&str, &str)],
+        &self, method: reqwest::Method, path_and_query: &str, body: Vec<u8>,
+        content_type: Option<&str>, extra_headers: &[(&str, &str)],
     ) -> Result<reqwest::Response> {
         let auth = sign_request(&self.local_peer, method.as_str(), path_and_query, &body)?;
-        let url = format!("{}{}", self.base_url, path_and_query);
-        let mut req = self
-            .client
-            .request(method, &url)
-            .header(HEADER_PEER, auth.peer_id)
-            .header(HEADER_TS, auth.ts)
-            .header(HEADER_SIG, auth.sig);
-        if let Some(tok) = &self.bearer_token {
-            req = req.header("authorization", format!("Bearer {tok}"));
-        }
-        if let Some(ct) = content_type {
-            req = req.header("content-type", ct);
-        }
-        for (k, v) in extra_headers {
-            req = req.header(*k, *v);
-        }
-        if !body.is_empty() {
-            req = req.body(body);
-        }
+        let url = format!("{}{path_and_query}", self.base_url);
+        let mut req = self.client.request(method, &url)
+            .header(HEADER_PEER, auth.peer_id).header(HEADER_TS, auth.ts).header(HEADER_SIG, auth.sig);
+        if let Some(tok) = &self.bearer_token { req = req.header("authorization", format!("Bearer {tok}")); }
+        if let Some(ct) = content_type { req = req.header("content-type", ct); }
+        for (k, v) in extra_headers { req = req.header(*k, *v); }
+        if !body.is_empty() { req = req.body(body); }
         req.send().await.with_context(|| format!("HTTP request {url}"))
     }
 
@@ -1736,9 +1707,7 @@ impl PeerClient {
     }
 
     async fn put_signed_bytes(&self, path: &str, body: &[u8], extra_headers: &[(&str, &str)]) -> Result<()> {
-        let resp = self
-            .send_signed_extra(reqwest::Method::PUT, path, body.to_vec(), Some("application/octet-stream"), extra_headers)
-            .await?;
+        let resp = self.send_signed_extra(reqwest::Method::PUT, path, body.to_vec(), Some("application/octet-stream"), extra_headers).await?;
         Self::ensure_ok(resp, &format!("PUT {path}")).await?;
         Ok(())
     }

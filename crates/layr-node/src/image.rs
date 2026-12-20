@@ -9,12 +9,11 @@
 use crate::erofs::{build_erofs_tree_to_pool, DEFAULT_IMAGE_CHUNK_SIZE};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
-use layr_core::{now_unix, GlobalConfig};
-use layr_net::{PeerClient, RemoteTransport};
-use layr_objects::{ObjectId, ObjectPool, Tree};
+use layr_core::now_unix;
+use layr_objects::ObjectPool;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -123,7 +122,9 @@ pub fn compose_and_publish_image(
     let t_push = Instant::now();
     let mut chunks_pushed = 0usize;
     if let Some(ref peer_url) = spec.peer_url {
-        chunks_pushed = push_tree_closure_to_peer(layr_home, pool, peer_url, rep.tree_id)?;
+        let client = crate::block_store::peer_client_from_url(layr_home, peer_url)?
+            .ok_or_else(|| anyhow!("image peer push requires peer:// or layr:// remote"))?;
+        chunks_pushed = crate::block_store::push_tree_closure_to_peer(pool, client, rep.tree_id, None)?;
     }
 
     let oci_manifest_digest = if let Some(ref oci_ref) = spec.oci_ref {
@@ -171,59 +172,6 @@ fn copy_dir_merge(src: &Path, dst: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn push_tree_closure_to_peer(
-    layr_home: &Path,
-    pool: &ObjectPool,
-    peer_url: &str,
-    tree_id: ObjectId,
-) -> Result<usize> {
-    let gcfg = GlobalConfig::load_or_init(layr_home)?;
-    let (RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url }) =
-        RemoteTransport::parse(peer_url)?
-    else {
-        bail!("image peer push requires peer:// or layr:// remote");
-    };
-    let tok = gcfg
-        .remotes
-        .values()
-        .find(|r| r.url == peer_url)
-        .and_then(|r| r.auth_token.clone())
-        .or_else(|| std::env::var("LAYR_AUTH_TOKEN").ok().filter(|s| !s.is_empty()));
-    let client = PeerClient::new(base_url, gcfg.peer)?.with_bearer_token(tok);
-
-    let mut all_ids = HashSet::new();
-    all_ids.insert(tree_id);
-    let tree = Tree::decode(&pool.get_blob(&tree_id)?)?;
-    for te in tree.entries.values() {
-        if let Some(oid) = te.object_id {
-            pool.collect_blob_closure(&oid, &mut all_ids)?;
-        }
-    }
-    let id_list: Vec<ObjectId> = all_ids.into_iter().collect();
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    let pushed = rt.block_on(async move {
-        let mut count = 0usize;
-        for chunk in id_list.chunks(64) {
-            let mut items: Vec<(u8, String, Vec<u8>)> = Vec::with_capacity(chunk.len());
-            for oid in chunk {
-                if let Ok(frame) = pool.get_blob_raw_frame(oid) {
-                    items.push((layr_net::protocol::BATCH_KIND_BLOB, oid.to_hex(), frame));
-                }
-            }
-            if !items.is_empty() {
-                let n = items.len();
-                client.batch_put(&items).await?;
-                count += n;
-            }
-        }
-        Ok::<usize, anyhow::Error>(count)
-    })?;
-    Ok(pushed)
 }
 
 /// Build a tiny valid empty gzipped tar layer (~120 bytes) + OCI config + 2 KiB OCI v1.1 manifest

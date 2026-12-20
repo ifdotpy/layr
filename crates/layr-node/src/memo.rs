@@ -5,7 +5,7 @@
 
 use anyhow::{bail, Context, Result};
 use layr_core::{now_unix, verify_peer_signature, GlobalConfig};
-use layr_net::{PeerClient, RemoteTransport};
+use layr_net::PeerClient;
 use layr_objects::ObjectId;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -182,7 +182,8 @@ pub fn run_memoized_with_vfs_trace(
         std::env::consts::OS,
     );
 
-    let peer_client = resolve_peer_client(spec.remote_url.as_deref(), &cfg);
+    let peer_client = spec.remote_url.as_deref()
+        .and_then(|u| crate::block_store::peer_client_from_cfg(&cfg, u, Some(std::time::Duration::from_secs(10))).ok().flatten());
     let local_store_dir = layr_home.join("memo_cache");
     fs::create_dir_all(&local_store_dir)?;
 
@@ -191,7 +192,7 @@ pub fn run_memoized_with_vfs_trace(
     if !spec.no_cache {
         let candidates = load_candidate_attestations(
             &local_store_dir,
-            peer_client.as_ref(),
+            peer_client.as_deref(),
             &spec.project,
             &action_seed,
         );
@@ -315,7 +316,7 @@ pub fn run_memoized_with_vfs_trace(
     if att.body.exit_code == 0 || spec.cache_failures {
         let _ = store_attestation(
             &local_store_dir,
-            peer_client.as_ref(),
+            peer_client.as_deref(),
             &spec.project,
             &action_seed,
             &att_oid,
@@ -467,22 +468,6 @@ fn truncate_output(s: &str) -> String {
     }
     let end = s.floor_char_boundary(MAX_STORED_OUTPUT_BYTES);
     format!("{}\n...[truncated]", &s[..end])
-}
-
-fn resolve_peer_client(remote_url: Option<&str>, cfg: &GlobalConfig) -> Option<PeerClient> {
-    let raw = remote_url?;
-    let transport = RemoteTransport::parse(raw).ok()?;
-    match transport {
-        RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
-            PeerClient::new_with_timeout(
-                base_url,
-                cfg.peer.clone(),
-                std::time::Duration::from_secs(10),
-            )
-            .ok()
-        }
-        _ => None,
-    }
 }
 
 fn load_candidate_attestations(

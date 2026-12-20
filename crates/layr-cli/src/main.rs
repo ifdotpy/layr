@@ -39,7 +39,6 @@ mod cmd_surface;
 mod cmd_vcs;
 mod context;
 mod host_vfs;
-mod import_v1;
 mod experiment;
 mod jobs;
 mod mcp;
@@ -650,9 +649,6 @@ enum GitBridgeCmd {
         #[arg(long)]
         short: bool,
     },
-    /// Migrate a Layr v1 store or Git repo into Layr v2
-    #[command(alias = "migrate-v1")]
-    ImportV1(import_v1::MigrateV1Options),
     /// Show commit details, files, or exact file bytes (`<rev>:<path>`)
     Show {
         #[arg(default_value = "@")]
@@ -1217,7 +1213,7 @@ fn normalize_legacy_argv(argv: Vec<String>) -> Vec<String> {
     }
     let single: Option<&[&str]> = match sub {
         "show" | "blame" | "rebase" | "stash" | "cherry-pick" | "revert" | "ref" | "tag"
-        | "fsmonitor" | "rev-parse" | "import-v1" | "migrate-v1" => Some(&["git", sub]),
+        | "fsmonitor" | "rev-parse" => Some(&["git", sub]),
         "protect" => Some(&["trust", "gate"]),
         "remote" => Some(&["trust", "remote"]),
         "update" | "self-update" | "upgrade" => Some(&["sys", "update"]),
@@ -1487,7 +1483,6 @@ fn run_cli(cli: Cli) -> Result<i32> {
         Cmd::Git { sub } => match sub {
             GitBridgeCmd::Fsmonitor { version, token } => cmd_vcs::cmd_fsmonitor(&ctx, version, token)?,
             GitBridgeCmd::RevParse { rev, layer, short } => cmd_vcs::cmd_rev_parse(&ctx, rev, layer, short)?,
-            GitBridgeCmd::ImportV1(opts) => import_v1::cmd_migrate_v1(&ctx, opts)?,
             GitBridgeCmd::Show { rev, layer } => cmd_vcs::cmd_show(&ctx, rev, layer)?,
             GitBridgeCmd::Blame { path, rev, layer } => cmd_vcs::cmd_blame(&ctx, path, rev, layer)?,
             GitBridgeCmd::Ref { sub } => match sub {
@@ -1728,7 +1723,6 @@ mod surface_tests {
         ("daemon start", "Daemon start lifecycle covered via daemon_lifecycle.rs"),
         ("daemon stop", "Daemon stop lifecycle covered via daemon_lifecycle.rs"),
         ("git fsmonitor", "Git fsmonitor v2 protocol helper invoked by git daemon"),
-        ("git import-v1", "Legacy Layr v1 migration helper"),
         ("layer grant", "Multi-peer encrypted layer grant covered by layr-core/layr-net tests"),
         ("release", "Release/version bump workflow (covered by unit/release tests)"),
         ("sys config list", "Global config listing command"),

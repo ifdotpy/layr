@@ -58,20 +58,79 @@ pub enum RemoteChunkFetcher {
     },
 }
 
-pub(crate) fn peer_client_from_url(home: &Path, peer_url: &str) -> Result<Option<Arc<PeerClient>>> {
-    let cfg = GlobalConfig::load_or_init(home)?;
+pub(crate) fn peer_client_from_cfg(
+    cfg: &GlobalConfig, peer_url: &str, timeout: Option<std::time::Duration>,
+) -> Result<Option<Arc<PeerClient>>> {
     let (RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url }) =
         RemoteTransport::parse(peer_url)?
     else {
         return Ok(None);
     };
-    let tok = cfg
-        .remotes
-        .values()
-        .find(|r| r.url == peer_url)
-        .and_then(|r| r.auth_token.clone())
+    let tok = cfg.remotes.values().find(|r| r.url == peer_url).and_then(|r| r.auth_token.clone())
         .or_else(|| std::env::var("LAYR_AUTH_TOKEN").ok().filter(|s| !s.is_empty()));
-    Ok(Some(Arc::new(PeerClient::new(base_url, cfg.peer)?.with_bearer_token(tok))))
+    let c = match timeout {
+        Some(t) => PeerClient::new_with_timeout(base_url, cfg.peer.clone(), t)?,
+        None => PeerClient::new(base_url, cfg.peer.clone())?,
+    };
+    Ok(Some(Arc::new(c.with_bearer_token(tok))))
+}
+
+pub(crate) fn peer_client_from_url(home: &Path, peer_url: &str) -> Result<Option<Arc<PeerClient>>> {
+    peer_client_from_cfg(&GlobalConfig::load_or_init(home)?, peer_url, None)
+}
+
+pub(crate) fn push_tree_closure_to_peer(
+    pool: &ObjectPool,
+    client: Arc<PeerClient>,
+    tree_id: ObjectId,
+    rt_handle: Option<&tokio::runtime::Handle>,
+) -> Result<usize> {
+    let mut all_ids = std::collections::HashSet::from([tree_id]);
+    let tree = layr_objects::Tree::decode(&pool.get_blob(&tree_id)?)?;
+    for te in tree.entries.values() {
+        if let Some(oid) = te.object_id {
+            pool.collect_blob_closure(&oid, &mut all_ids)?;
+        }
+    }
+    let id_list: Vec<ObjectId> = all_ids.into_iter().collect();
+    let pool = pool.clone();
+    let fut = async move {
+        let mut missing = Vec::new();
+        for page in id_list.chunks(4096) {
+            match client.has_objects(page, &[]).await {
+                Ok(resp) => {
+                    let have: std::collections::HashSet<&str> = resp.have_blobs.iter().map(String::as_str).collect();
+                    missing.extend(page.iter().filter(|oid| !have.contains(oid.to_hex().as_str())).copied());
+                }
+                Err(_) => missing.extend_from_slice(page),
+            }
+        }
+        if missing.is_empty() { return Ok::<usize, anyhow::Error>(0); }
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut set = tokio::task::JoinSet::new();
+        for batch in missing.chunks(64).map(|c| c.to_vec()) {
+            let (permit, c, p) = (sem.clone().acquire_owned().await?, client.clone(), pool.clone());
+            set.spawn(async move {
+                let _permit = permit;
+                let items: Vec<_> = batch.iter()
+                    .map(|oid| Ok::<_, anyhow::Error>((layr_net::protocol::BATCH_KIND_BLOB, oid.to_hex(), p.get_blob_raw_frame(oid)?)))
+                    .collect::<Result<_>>()?;
+                if !c.batch_put(&items).await? {
+                    for (oid, (_, _, frame)) in batch.iter().zip(&items) {
+                        c.put_blob(oid, frame, false).await?;
+                    }
+                }
+                Ok::<usize, anyhow::Error>(items.len())
+            });
+        }
+        let mut total = 0usize;
+        while let Some(res) = set.join_next().await { total += res??; }
+        Ok(total)
+    };
+    match rt_handle {
+        Some(h) => h.block_on(fut),
+        None => tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(fut),
+    }
 }
 
 impl RemoteChunkFetcher {
@@ -1624,5 +1683,73 @@ impl BlockBackend for CowBlockDevice {
 
     fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
         self.base.runtime_handle()
+    }
+}
+
+#[cfg(test)]
+mod push_closure_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn push_tree_closure_handles_incomplete_has_404_batch_and_missing_local_frame() {
+        let tmp = std::env::temp_dir().join(format!("layr-push-closure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cfg = GlobalConfig::load_or_init(&tmp).unwrap();
+        let pool = ObjectPool::open(tmp.join("objects")).unwrap();
+        let b1 = pool.put_blob(b"hello-world").unwrap();
+        let mut tree = layr_objects::Tree::default();
+        tree.entries.insert("a.txt".into(), layr_objects::TreeEntry {
+            name: "a.txt".into(), kind: layr_objects::EntryKind::File, mode: 0o644, size: 11,
+            mtime: 1, mtime_nsec: 0, epoch_mtime: false, git_oid: None, object_id: Some(b1), symlink_target: None,
+        });
+        let tree_id = pool.put_blob(&tree.encode().unwrap()).unwrap();
+
+        let spawn_peer = |has_body: &'static str, batch_status: u16| -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+            let (batch_hits, put_hits) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (bh, ph) = (batch_hits.clone(), put_hits.clone());
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                for stream in listener.incoming().flatten() {
+                    let (mut s, bh, ph) = (stream, bh.clone(), ph.clone());
+                    std::thread::spawn(move || {
+                        let mut buf = [0u8; 8192];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let line = String::from_utf8_lossy(&buf[..n]);
+                        let (st, body) = if line.starts_with("POST /v2/objects/has ") { (200, has_body) }
+                            else if line.starts_with("POST /v2/objects/batch-put ") { bh.fetch_add(1, Ordering::Relaxed); (batch_status, "{}") }
+                            else if line.starts_with("PUT /v2/objects/blob/") { ph.fetch_add(1, Ordering::Relaxed); (200, "{}") }
+                            else { (404, "{}") };
+                        let _ = write!(s, "HTTP/1.1 {st} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    });
+                }
+            });
+            (format!("http://{addr}"), batch_hits, put_hits)
+        };
+        let mk_client = |url: String| Arc::new(PeerClient::new(url, cfg.peer.clone()).unwrap());
+
+        // 1. Incomplete `has` reply (`have_blobs: []`, absent `missing_blobs`) still uploads all objects.
+        let (u1, bh1, ph1) = spawn_peer(r#"{"have_blobs":[]}"#, 200);
+        assert_eq!(push_tree_closure_to_peer(&pool, mk_client(u1), tree_id, None).unwrap(), 2);
+        assert_eq!((bh1.load(Ordering::Relaxed), ph1.load(Ordering::Relaxed)), (1, 0));
+
+        // 2. Unsupported `batch-put` (404) falls back to individual PUTs.
+        let (u2, bh2, ph2) = spawn_peer(r#"{"have_blobs":[]}"#, 404);
+        assert_eq!(push_tree_closure_to_peer(&pool, mk_client(u2), tree_id, None).unwrap(), 2);
+        assert_eq!((bh2.load(Ordering::Relaxed), ph2.load(Ordering::Relaxed)), (1, 2));
+
+        // 3. Fully present `have_blobs` skips upload cleanly.
+        let both = Box::leak(format!(r#"{{"have_blobs":["{}","{}"]}}"#, tree_id.to_hex(), b1.to_hex()).into_boxed_str());
+        let (u3, bh3, ph3) = spawn_peer(both, 200);
+        assert_eq!(push_tree_closure_to_peer(&pool, mk_client(u3), tree_id, None).unwrap(), 0);
+        assert_eq!((bh3.load(Ordering::Relaxed), ph3.load(Ordering::Relaxed)), (0, 0));
+
+        // 4. Missing local blob frame returns Err instead of silently skipping.
+        std::fs::remove_file(pool.blob_path(&b1)).unwrap();
+        let (u4, _, _) = spawn_peer(r#"{"have_blobs":[]}"#, 200);
+        assert!(push_tree_closure_to_peer(&pool, mk_client(u4), tree_id, None).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

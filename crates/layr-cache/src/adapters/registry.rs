@@ -70,10 +70,6 @@ pub struct AdapterManifest {
     pub aliases: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub program_aliases: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub default_paths: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_path_alias: Option<String>,
     /// The generic alias of an adapter whose lockfiles name the package manager (`node`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lockfile_alias: Option<String>,
@@ -177,20 +173,6 @@ pub fn resolve_alias(lower_name: &str) -> Option<(&'static str, &'static str)> {
 /// Return declared supported binary format versions (e.g. `.ninja_deps` `[3, 4]`) for an adapter.
 pub fn format_versions(adapter_id: &str) -> &'static [u32] {
     builtin_manifests().get(adapter_id).map(|m| m.format_versions.as_slice()).unwrap_or(&[])
-}
-
-/// Map a relative cache path (e.g. `"target"`, `"apps/web/node_modules"`) to its declared
-/// adapter alias using `default_paths` in `adapters/*/adapter.toml`, or `"none"`.
-pub fn adapter_for_default_path(rel_path: &str) -> &'static str {
-    let clean = rel_path.trim().trim_matches('/');
-    for (&id, manifest) in builtin_manifests() {
-        for pat in &manifest.default_paths {
-            if clean == pat || clean.ends_with(&format!("/{pat}")) {
-                return manifest.default_path_alias.as_deref().unwrap_or(id);
-            }
-        }
-    }
-    "none"
 }
 
 /// Return `(prefix, dir)` pairs from `repo_root` through every ancestor directory of `cache_rel_path`.
