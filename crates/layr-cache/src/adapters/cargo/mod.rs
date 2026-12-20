@@ -271,11 +271,12 @@ impl CacheAdapter for CargoAdapter {
                 CargoFileKind::FingerprintJson => {
                     let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
                     let val: Value = serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
-                    if let Some(u) = fingerprint_json_hits(&val, &wctx, unit_root, &mut dir_cache) {
+                    let is_run_bs = fname.starts_with("run-build-script-");
+                    if let Some(u) = fingerprint_json_hits(&val, &wctx, unit_root, is_run_bs, &mut dir_cache) {
                         let mut units = path.parent().map(|p| vec![p.to_path_buf()]).unwrap_or_default();
                         // Invalidating a build-script run unit must also invalidate its package's compiled units
                         // so updated `cargo:rustc-env` / cfg outputs are rebuilt on the very first build.
-                        if fname.starts_with("run-build-script-") && let Some(pkg) = unit_pkg.as_deref() {
+                        if is_run_bs && let Some(pkg) = unit_pkg.as_deref() {
                             units.extend(package_fingerprint_dirs(&ctx.cache_dir, path, pkg));
                         }
                         hits.push((units, path.display().to_string(), u, false));

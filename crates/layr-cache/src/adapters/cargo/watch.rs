@@ -462,6 +462,7 @@ pub(super) fn collect_cargo_unit_roots(
 
     let mut inv: Option<RepoInventory> = None;
     let mut manifest_names: HashMap<PathBuf, Result<Option<String>, ()>> = HashMap::new();
+    let mut anc_manifests: HashMap<PathBuf, Result<Option<(PathBuf, bool, String)>, ()>> = HashMap::new();
     let mut unit_roots: HashMap<PathBuf, PkgRoot> = HashMap::new();
     let mut manifest_name = |canon_d: &Path| -> Result<Option<String>, ()> {
         manifest_names.entry(canon_d.to_path_buf()).or_insert_with(|| {
@@ -492,25 +493,28 @@ pub(super) fn collect_cargo_unit_roots(
                     let mut found: Option<(PathBuf, bool)> = None;
                     for _ in 0..32 {
                         let Some(anc) = cur else { break };
-                        match fs::symlink_metadata(anc.join("Cargo.toml")) {
-                            Ok(m) if m.is_file() => {
-                                let resolved = if let Some(rel) = wctx.strip_ws_prefix(&norm_os_path(anc)) {
-                                    resolve_no_symlink(canon_root, rel).ok().flatten().map(|c| (c, false))
-                                } else {
-                                    resolve_external_no_symlink(anc, wctx.root)
-                                };
-                                let Some((c, sp)) = resolved else { ok = false; break; };
-                                match manifest_name(&c) {
-                                    Ok(Some(ref n)) if n == pkg => {
-                                        if found.is_some() || wctx.in_managed_cache(&c) { ok = false; break; }
-                                        found = Some((c, sp));
-                                    }
-                                    Ok(_) => {}
-                                    Err(()) => { ok = false; break; }
+                        let entry = anc_manifests.entry(anc.to_path_buf()).or_insert_with(|| {
+                            match fs::symlink_metadata(anc.join("Cargo.toml")) {
+                                Ok(m) if m.is_file() => {
+                                    let resolved = if let Some(rel) = wctx.strip_ws_prefix(&norm_os_path(anc)) {
+                                        resolve_no_symlink(canon_root, rel).ok().flatten().map(|c| (c, false))
+                                    } else {
+                                        resolve_external_no_symlink(anc, wctx.root)
+                                    };
+                                    let (c, sp) = resolved.ok_or(())?;
+                                    Ok(manifest_name(&c)?.map(|n| (c, sp, n)))
                                 }
+                                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
+                                _ => Err(()),
                             }
-                            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
-                            _ => { ok = false; break; }
+                        });
+                        match entry {
+                            Ok(Some((c, sp, n))) if n == pkg => {
+                                if found.is_some() || wctx.in_managed_cache(c) { ok = false; break; }
+                                found = Some((c.clone(), *sp));
+                            }
+                            Ok(_) => {}
+                            Err(()) => { ok = false; break; }
                         }
                         cur = anc.parent();
                     }
@@ -740,9 +744,11 @@ pub(super) fn trace_abs_hit(p: &str, wctx: &WatchCtx<'_>, dir_cache: &mut HashMa
     trace_with_dirs(&base, q, wctx, &mut state, 0, false)
 }
 
-pub(super) fn fingerprint_json_hits(val: &Value, wctx: &WatchCtx<'_>, unit_root: Option<&PkgRoot>, dir_cache: &mut HashMap<PathBuf, Option<String>>) -> Option<String> {
+pub(super) fn fingerprint_json_hits(
+    val: &Value, wctx: &WatchCtx<'_>, unit_root: Option<&PkgRoot>, is_run_bs: bool, dir_cache: &mut HashMap<PathBuf, Option<String>>,
+) -> Option<String> {
     for item in val.get("local")?.as_array()? {
-        if item.get("Precalculated").and_then(Value::as_str).is_some_and(|s| s.contains("s (")) {
+        if item.get("Precalculated").and_then(Value::as_str).is_some_and(|s| is_run_bs || s.contains("s (")) {
             let Some(r) = unit_root else { return Some(wctx.unbumpable[0].clone()); };
             if let Some(u) = root_rel_hits(r, ".", wctx, dir_cache) { return Some(u); }
             continue;

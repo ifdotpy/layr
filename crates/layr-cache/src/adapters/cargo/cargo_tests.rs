@@ -942,23 +942,32 @@ fn real_cargo_r28_abs_include_node_modules_alias_ancestor_watch_and_registry_war
     let w4 = CargoAdapter.verify_unbumpable(&ctx4, &["docs/y".into()], &[]).unwrap();
     assert!(w4.is_empty(), "vendored/registry build script must stay warm on unrelated symlink: {w4:?}");
 
-    // 5. In-repo `vendor/` crate stays warm on unrelated symlink.
+    // 5. In-repo `vendor/` crate stays warm on unrelated symlink and invalidates on watched input.
     let r5 = Cleanup(std::env::temp_dir().join(format!("layr-cargo-inrepovend-{}", rand::random::<u64>())));
-    let (ws5, vend5) = (r5.0.join("ws"), r5.0.join("ws/vendor/regcrate-0.1.0"));
-    for d in ["src", ".cargo", "docs"] { fs::create_dir_all(ws5.join(d)).unwrap(); }
+    let (ws5, vend5, target5) = (r5.0.join("ws"), r5.0.join("ws/vendor/regcrate-0.1.0"), r5.0.join("ws/target"));
+    for d in ["src", ".cargo", "docs", "shared"] { fs::create_dir_all(ws5.join(d)).unwrap(); }
     fs::create_dir_all(vend5.join("src")).unwrap();
+    let (o5, n5) = (r5.0.join("OLD"), r5.0.join("NEW"));
+    fs::write(&o5, "OLD").unwrap(); set_old_mtime(&o5);
+    fs::write(&n5, "NEW").unwrap(); set_old_mtime(&n5);
+    std::os::unix::fs::symlink(&o5, ws5.join("shared/data")).unwrap();
+    std::os::unix::fs::symlink("../../shared/data", vend5.join("alias")).unwrap();
     fs::write(vend5.join("Cargo.toml"), "[package]\nname = \"regcrate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
-    fs::write(vend5.join("build.rs"), "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }\n").unwrap();
-    fs::write(vend5.join("src/lib.rs"), "pub fn k() -> u32 { 42 }\n").unwrap();
+    fs::write(vend5.join("build.rs"), "fn main() { println!(\"cargo:rerun-if-changed=alias\"); println!(\"cargo:rustc-env=VAL={}\", std::fs::read_to_string(\"alias\").unwrap()); }\n").unwrap();
+    fs::write(vend5.join("src/lib.rs"), "pub const V: &str = env!(\"VAL\");\n").unwrap();
     fs::write(vend5.join(".cargo-checksum.json"), r#"{"files":{}}"#).unwrap();
     fs::write(ws5.join(".cargo/config.toml"), "[source.crates-io]\nreplace-with = \"vendored\"\n[source.vendored]\ndirectory = \"vendor\"\n").unwrap();
     fs::write(ws5.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nregcrate = \"0.1.0\"\n").unwrap();
-    fs::write(ws5.join("src/lib.rs"), "pub fn g() -> u32 { regcrate::k() }\n").unwrap();
+    fs::write(ws5.join("src/main.rs"), "fn main() { println!(\"{}\", regcrate::V); }\n#[test] fn probe() { main(); }\n").unwrap();
     fs::write(ws5.join("docs/x"), "x").unwrap();
     std::os::unix::fs::symlink("x", ws5.join("docs/y")).unwrap();
-    assert!(std::process::Command::new("cargo").args(["build", "--offline"]).current_dir(&ws5).env("CARGO_TARGET_DIR", ws5.join("target")).status().unwrap().success());
-    let ctx5 = RelocateContext { old_root: None, new_root: ws5.clone(), cache_dir: ws5.join("target"), cache_rel_path: "target".into(), baseline_mtime: 100, origin: None };
-    assert!(CargoAdapter.verify_unbumpable(&ctx5, &["docs/y".into()], &[]).unwrap().is_empty(), "in-repo vendor build script must stay warm");
+    assert!(run_test_bin(&ws5, &target5, &[]).contains("OLD"));
+    let ctx5 = RelocateContext { old_root: None, new_root: ws5.clone(), cache_dir: target5.clone(), cache_rel_path: "target".into(), baseline_mtime: 100, origin: None };
+    assert!(CargoAdapter.verify_unbumpable(&ctx5, &["docs/y".into()], &[]).unwrap().is_empty(), "in-repo vendor build script must stay warm on unrelated symlink");
+    fs::remove_file(ws5.join("shared/data")).unwrap();
+    std::os::unix::fs::symlink(&n5, ws5.join("shared/data")).unwrap();
+    assert!(!CargoAdapter.verify_unbumpable(&ctx5, &["shared/data".into()], &[]).unwrap().is_empty(), "in-repo vendor build script must invalidate on watched symlink");
+    assert!(run_test_bin(&ws5, &target5, &[]).contains("NEW"));
 
     // 6. Vendored crate with `build = "nested/build.rs"` + nested same-name `nested/Cargo.toml` MUST fail closed.
     let r6 = Cleanup(std::env::temp_dir().join(format!("layr-cargo-vendnest-{}", rand::random::<u64>())));
@@ -1009,4 +1018,33 @@ fn real_cargo_r28_abs_include_node_modules_alias_ancestor_watch_and_registry_war
     let ctx7 = RelocateContext { old_root: None, new_root: ws7.clone(), cache_dir: target7.clone(), cache_rel_path: "target".into(), baseline_mtime: 100, origin: None };
     assert!(!CargoAdapter.verify_unbumpable(&ctx7, &["shared/data".into()], &[]).unwrap().is_empty(), "watched dir must traverse .git/alias symlink");
     assert!(run_test_bin(&ws7, &target7, &[]).contains("NEW"));
+
+    // 8. Vendored build script with implicit watch (version-only `Precalculated` on run unit):
+    // unrelated link stays warm, retargeted workspace symlink invalidates on same-path restore.
+    let r8 = Cleanup(std::env::temp_dir().join(format!("layr-cargo-vendimpl-{}", rand::random::<u64>())));
+    let (ws8, vend8, target8) = (r8.0.join("ws"), r8.0.join("ws/vendor/regcrate-0.1.0"), r8.0.join("ws/target"));
+    for d in ["src", ".cargo", "docs", "shared"] { fs::create_dir_all(ws8.join(d)).unwrap(); }
+    fs::create_dir_all(vend8.join("src")).unwrap();
+    let (o8, n8) = (r8.0.join("OLD"), r8.0.join("NEW"));
+    fs::write(&o8, "OLD").unwrap(); set_old_mtime(&o8);
+    fs::write(&n8, "NEW").unwrap(); set_old_mtime(&n8);
+    std::os::unix::fs::symlink(&o8, ws8.join("shared/data")).unwrap();
+    std::os::unix::fs::symlink("../../shared/data", vend8.join("alias")).unwrap();
+    fs::write(vend8.join("Cargo.toml"), "[package]\nname = \"regcrate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    fs::write(vend8.join(".cargo-checksum.json"), r#"{"files":{}}"#).unwrap();
+    fs::write(vend8.join("src/lib.rs"), "pub const V: &str = env!(\"VAL\");\n").unwrap();
+    fs::write(vend8.join("build.rs"), "fn main() { println!(\"cargo:rustc-env=VAL={}\", std::fs::read_to_string(\"alias\").unwrap()); }\n").unwrap();
+    fs::write(ws8.join(".cargo/config.toml"), "[source.crates-io]\nreplace-with = \"vendored\"\n[source.vendored]\ndirectory = \"vendor\"\n").unwrap();
+    fs::write(ws8.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nregcrate = \"0.1.0\"\n").unwrap();
+    fs::write(ws8.join("src/main.rs"), "fn main() { println!(\"{}\", regcrate::V); }\n#[test] fn probe() { main(); }\n").unwrap();
+    fs::write(ws8.join("docs/x"), "x").unwrap();
+    std::os::unix::fs::symlink("x", ws8.join("docs/y")).unwrap();
+    assert!(run_test_bin(&ws8, &target8, &[]).contains("OLD"));
+    let ctx8 = RelocateContext { old_root: Some(ws8.clone()), new_root: ws8.clone(), cache_dir: target8.clone(), cache_rel_path: "target".into(), baseline_mtime: 100, origin: None };
+    assert!(CargoAdapter.verify_unbumpable(&ctx8, &[], &["docs/y".into()]).unwrap().is_empty(), "vendored implicit-watch build script must stay warm on unrelated symlink");
+    fs::remove_file(ws8.join("shared/data")).unwrap();
+    std::os::unix::fs::symlink(&n8, ws8.join("shared/data")).unwrap();
+    CargoAdapter.relocate(&ctx8).unwrap();
+    assert!(!CargoAdapter.verify_unbumpable(&ctx8, &[], &["shared/data".into()]).unwrap().is_empty(), "vendored implicit-watch build script must invalidate on retargeted symlink");
+    assert!(run_test_bin(&ws8, &target8, &[]).contains("NEW"));
 }

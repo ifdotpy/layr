@@ -1291,6 +1291,8 @@ async fn dispatch_request(
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| path.clone());
+    // Peer query params stay raw (matching client serialization and signed `path_and_query`)
+    // so literal percent-containing identifiers like `team%41` round-trip unchanged.
     let query: BTreeMap<String, String> = uri.query().unwrap_or("")
         .split('&').filter(|p| !p.is_empty())
         .map(|p| { let (k, v) = p.split_once('=').unwrap_or((p, "")); (k.to_owned(), v.to_owned()) })
