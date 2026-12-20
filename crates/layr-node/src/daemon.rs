@@ -42,6 +42,7 @@ use tokio::net::{TcpListener, UnixListener};
 pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
 fn default_drain_timeout_secs() -> u64 { 30 }
+fn default_max_ro_trees() -> usize { crate::engine::MAX_IDLE_RO_MOUNTS }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeDaemonConfig {
@@ -71,6 +72,12 @@ pub struct NodeDaemonConfig {
     /// Graceful drain window on SIGTERM before force-unmounting active leases (default 30s).
     #[serde(default = "default_drain_timeout_secs")]
     pub drain_timeout_secs: u64,
+    /// Maximum idle read-only EROFS mounts retained on the node before LRU eviction (default 8).
+    #[serde(default = "default_max_ro_trees")]
+    pub max_ro_trees: usize,
+    /// Maximum local NVMe chunk cache size in GiB before LRU eviction (0 = unlimited).
+    #[serde(default)]
+    pub max_nvme_gb: u64,
 }
 
 impl Default for NodeDaemonConfig {
@@ -90,6 +97,8 @@ impl Default for NodeDaemonConfig {
             snapshotter_socket: None,
             snapshotter_root: None,
             drain_timeout_secs: default_drain_timeout_secs(),
+            max_ro_trees: default_max_ro_trees(),
+            max_nvme_gb: 0,
         }
     }
 }
@@ -231,6 +240,8 @@ pub struct NodeHealthResponse {
     pub mem_hits: u64,
     pub nvme_hits: u64,
     pub remote_fetches: u64,
+    #[serde(default)]
+    pub remote_rpcs: u64,
     pub bytes_fetched: u64,
     pub nvme_pool_bytes: u64,
     #[serde(default)]
@@ -319,16 +330,19 @@ pub struct DaemonState {
 
 impl DaemonState {
     pub fn new(cfg: NodeDaemonConfig, rt: tokio::runtime::Handle) -> Result<Self> {
-        let engine = Arc::new(NodeImageEngine::new(
-            cfg.data_root.clone(),
-            cfg.mount_root.clone(),
-            cfg.layr_home.clone(),
-            cfg.peer_url.clone(),
-            cfg.s3_prefix.clone(),
-            cfg.mem_cache_mb,
-            cfg.block_backend,
-            rt,
-        )?);
+        let engine = Arc::new(
+            NodeImageEngine::new(
+                cfg.data_root.clone(),
+                cfg.mount_root.clone(),
+                cfg.layr_home.clone(),
+                cfg.peer_url.clone(),
+                cfg.s3_prefix.clone(),
+                cfg.mem_cache_mb,
+                cfg.block_backend,
+                rt,
+            )?
+            .with_limits(cfg.max_ro_trees, cfg.max_nvme_gb.saturating_mul(1024 * 1024 * 1024)),
+        );
         Ok(Self {
             cfg,
             engine,
@@ -768,6 +782,7 @@ impl DaemonState {
             mem_hits: self.engine.stats.mem_hits.load(Ordering::Relaxed),
             nvme_hits: self.engine.stats.nvme_hits.load(Ordering::Relaxed),
             remote_fetches: self.engine.stats.remote_fetches.load(Ordering::Relaxed),
+            remote_rpcs: self.engine.stats.remote_rpcs.load(Ordering::Relaxed),
             bytes_fetched: self.engine.stats.bytes_fetched.load(Ordering::Relaxed),
             nvme_pool_bytes: self.engine.nvme_pool_bytes(),
             hotset_prefetched_chunks: self.engine.stats.hotset_prefetched_chunks.load(Ordering::Relaxed),
@@ -813,7 +828,7 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
         let _ = Command::new("modprobe").arg("erofs").status();
         let _ = Command::new("modprobe").arg("overlay").status();
         if matches!(cfg.block_backend, BlockBackendMode::Auto | BlockBackendMode::Ublk) {
-            let _ = Command::new("modprobe").arg("ublk_drv").status();
+            let _ = Command::new("modprobe").args(["-q", "ublk_drv"]).status();
         }
         let _ = crate::nbd::ensure_nbd_module();
     }

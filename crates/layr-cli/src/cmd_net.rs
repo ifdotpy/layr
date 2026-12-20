@@ -125,9 +125,10 @@ fn prewarm_object_pool_page_cache(home: &Path, stop: &AtomicBool) {
     let started = Instant::now();
     let max_bytes = prewarm_memory_budget_bytes();
     let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
-    for sub in ["objects/blobs", "objects/git"] {
+    for sub in ["objects/packs", "objects/blobs", "objects/git"] {
         let root = home.join(sub);
         if !root.is_dir() { continue; }
+        let is_packs = sub == "objects/packs";
         let mut stack = vec![root];
         while let Some(dir) = stack.pop() {
             if stop.load(Ordering::Relaxed) { return; }
@@ -136,7 +137,9 @@ fn prewarm_object_pool_page_cache(home: &Path, stop: &AtomicBool) {
                 let p = entry.path();
                 let Ok(meta) = fs::symlink_metadata(&p) else { continue };
                 if meta.is_dir() { stack.push(p); }
-                else if meta.is_file() { files.push((meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len(), p)); }
+                else if meta.is_file() && (!is_packs || p.extension().is_some_and(|e| e == "pack")) {
+                    files.push((meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len(), p));
+                }
             }
         }
     }
@@ -299,11 +302,22 @@ pub fn cmd_peer_admin_gc(ctx: &CliCtx, peer_url: String) -> Result<()> {
     })
 }
 
-pub fn cmd_peer_admin_prune(ctx: &CliCtx, peer_url: String, project: String, cache_name: Option<String>, run_gc: bool) -> Result<()> {
+pub fn cmd_peer_admin_prune(
+    ctx: &CliCtx,
+    peer_url: String,
+    project: String,
+    cache_name: Option<String>,
+    run_gc: bool,
+    delete_project: bool,
+) -> Result<()> {
     let rep = layr_net::resolve_peer_client_url(&ctx.home, &peer_url)?
-        .admin_prune_blocking(&layr_net::AdminPruneRequest { project, cache_name, run_gc })?;
+        .admin_prune_blocking(&layr_net::AdminPruneRequest { project, cache_name, run_gc, delete_project })?;
     ctx.emit_or(&rep, || {
-        println!("Pruned {} cache entries from '{}'", rep.pruned_entries, rep.project);
+        if rep.project_deleted {
+            println!("Deleted project '{}' ({} cache entries)", rep.project, rep.pruned_entries);
+        } else {
+            println!("Pruned {} cache entries from '{}'", rep.pruned_entries, rep.project);
+        }
         if let Some(ref gc) = rep.gc {
             println!("GC freed {:.1} MiB (kept {:.1} MiB)", mib(gc.freed_bytes), mib(gc.kept_bytes));
         }

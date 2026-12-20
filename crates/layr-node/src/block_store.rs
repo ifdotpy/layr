@@ -251,6 +251,10 @@ impl ChunkLru {
         self.map.is_empty()
     }
 
+    pub fn contains(&self, id: &ObjectId) -> bool {
+        self.map.contains_key(id)
+    }
+
     fn get(&self, id: &ObjectId) -> Option<Arc<Vec<u8>>> {
         self.map.get(id).cloned()
     }
@@ -282,6 +286,7 @@ pub struct ChunkStats {
     pub peer_hits: AtomicU64,
     pub s3_hits: AtomicU64,
     pub remote_fetches: AtomicU64,
+    pub remote_rpcs: AtomicU64,
     pub bytes_fetched: AtomicU64,
     pub hotset_prefetched_chunks: AtomicU64,
 }
@@ -309,6 +314,7 @@ impl ChunkStats {
         let peer = self.peer_hits.load(Ordering::Relaxed);
         let s3 = self.s3_hits.load(Ordering::Relaxed);
         let bytes = self.bytes_fetched.load(Ordering::Relaxed);
+        let rpcs = self.remote_rpcs.load(Ordering::Relaxed);
         let hotset_prefetched = self.hotset_prefetched_chunks.load(Ordering::Relaxed);
         format!(
             "# HELP layr_node_chunk_hits_total Total chunk reads satisfied by cache tier.\n\
@@ -317,6 +323,9 @@ impl ChunkStats {
              layr_node_chunk_hits_total{{tier=\"nvme\"}} {nvme}\n\
              layr_node_chunk_hits_total{{tier=\"peer\"}} {peer}\n\
              layr_node_chunk_hits_total{{tier=\"s3\"}} {s3}\n\
+             # HELP layr_node_remote_rpcs_total Total remote batch-get RPCs issued by this node.\n\
+             # TYPE layr_node_remote_rpcs_total counter\n\
+             layr_node_remote_rpcs_total {rpcs}\n\
              # HELP layr_node_bytes_fetched_total Total compressed chunk bytes fetched from remote tiers.\n\
              # TYPE layr_node_bytes_fetched_total counter\n\
              layr_node_bytes_fetched_total {bytes}\n\
@@ -816,9 +825,10 @@ struct FetchReq {
 type InflightMap = Arc<Mutex<HashMap<ObjectId, Vec<oneshot::Sender<Result<Arc<Vec<u8>>>>>>>>;
 
 const COALESCE_WINDOW: Duration = Duration::from_micros(1200);
-const MAX_COALESCE_BATCH: usize = 32;
+const MAX_COALESCE_BATCH: usize = 64;
 const MAX_INFLIGHT_RPCS: usize = 8;
-const SEQ_PREFETCH_NEIGHBORS: usize = 6;
+const RANDOM_PREFETCH_NEIGHBORS: usize = 2;
+const MAX_SEQ_READAHEAD: usize = 48;
 
 /// Shared lazy-paging read-only block device backed by a Layr `ChunkManifest` + 3-tier cache:
 /// - Tier 1: Shared RAM LRU
@@ -1326,15 +1336,19 @@ async fn run_coalescing_fetcher(
     rt: tokio::runtime::Handle,
 ) {
     let sem = Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS));
+    let mut prev_tail_idx: Option<usize> = None;
+    let mut seq_window: usize = RANDOM_PREFETCH_NEIGHBORS;
 
     while let Some(first) = rx.recv().await {
         let mut batch_ids: Vec<ObjectId> = Vec::with_capacity(MAX_COALESCE_BATCH);
         let mut batch_seen: HashSet<ObjectId> = HashSet::with_capacity(MAX_COALESCE_BATCH);
+        let mut min_idx = first.chunk_idx;
         let mut last_idx = first.chunk_idx;
 
         let try_enqueue = |req: FetchReq,
                            batch_ids: &mut Vec<ObjectId>,
                            batch_seen: &mut HashSet<ObjectId>,
+                           min_idx: &mut usize,
                            last_idx: &mut usize| {
             // Re-check RAM LRU first (a previous batch might have just resolved this chunk)
             if let Some(hit) = lru.lock().unwrap().get(&req.id) {
@@ -1351,16 +1365,17 @@ async fn run_coalescing_fetcher(
             inf.insert(req.id, vec![req.reply]);
             if batch_seen.insert(req.id) {
                 batch_ids.push(req.id);
-                *last_idx = req.chunk_idx;
+                *min_idx = (*min_idx).min(req.chunk_idx);
+                *last_idx = (*last_idx).max(req.chunk_idx);
             }
         };
 
-        try_enqueue(first, &mut batch_ids, &mut batch_seen, &mut last_idx);
+        try_enqueue(first, &mut batch_ids, &mut batch_seen, &mut min_idx, &mut last_idx);
 
         // Drain any immediately pending requests without sleeping
         while batch_ids.len() < MAX_COALESCE_BATCH {
             match rx.try_recv() {
-                Ok(req) => try_enqueue(req, &mut batch_ids, &mut batch_seen, &mut last_idx),
+                Ok(req) => try_enqueue(req, &mut batch_ids, &mut batch_seen, &mut min_idx, &mut last_idx),
                 Err(_) => break,
             }
         }
@@ -1375,7 +1390,7 @@ async fn run_coalescing_fetcher(
                 }
                 match tokio::time::timeout(rem, rx.recv()).await {
                     Ok(Some(req)) => {
-                        try_enqueue(req, &mut batch_ids, &mut batch_seen, &mut last_idx);
+                        try_enqueue(req, &mut batch_ids, &mut batch_seen, &mut min_idx, &mut last_idx);
                     }
                     _ => break,
                 }
@@ -1386,10 +1401,20 @@ async fn run_coalescing_fetcher(
             continue;
         }
 
-        // For small sequential reads, opportunistically prefetch up to `SEQ_PREFETCH_NEIGHBORS`
-        // sequential chunks AND register them in `inflight` so concurrent faults never re-fetch!
-        if batch_ids.len() <= 16 {
-            let end_idx = (last_idx + 1 + SEQ_PREFETCH_NEIGHBORS).min(chunks.len());
+        // Adaptive sequential read-ahead: ramp 4 -> 8 -> 16 -> 32 -> 48 chunks on sequential
+        // reads (e.g. rustc .rlib / linker scans), drop to 2 chunks on random faults.
+        let is_sequential = prev_tail_idx.is_some_and(|p| {
+            min_idx > p && min_idx <= p.saturating_add(seq_window.max(8) + 4)
+        }) || (batch_ids.len() >= 2 && last_idx.saturating_sub(min_idx) <= batch_ids.len() + 2);
+        seq_window = if is_sequential {
+            (seq_window.max(2) * 2).min(MAX_SEQ_READAHEAD)
+        } else {
+            RANDOM_PREFETCH_NEIGHBORS
+        };
+        prev_tail_idx = Some(last_idx);
+
+        if batch_ids.len() < MAX_COALESCE_BATCH {
+            let end_idx = (last_idx + 1 + seq_window).min(chunks.len());
             let lru_g = lru.lock().unwrap();
             let mut inf_g = inflight.lock().unwrap();
             for &nid in &chunks[last_idx + 1..end_idx] {
@@ -1447,6 +1472,7 @@ async fn execute_remote_batch(
     stats: Arc<ChunkStats>,
     nvme_tx: mpsc::Sender<(ObjectId, Vec<u8>)>,
 ) {
+    stats.remote_rpcs.fetch_add(1, Ordering::Relaxed);
     let fetch_res = fetcher.fetch_batch_with_tier_async(&batch_ids).await;
     let decoded_map: Result<HashMap<ObjectId, (Arc<Vec<u8>>, Vec<u8>, FetchTier)>> = match fetch_res {
         Ok(frames) => {

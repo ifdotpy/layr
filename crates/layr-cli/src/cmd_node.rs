@@ -124,9 +124,9 @@ pub fn cmd_node_status(ctx: &CliCtx, socket: PathBuf) -> Result<()> {
     let rep = node_health(&socket)?;
     ctx.emit_or(&rep, || {
         println!(
-            "Layr NodeDaemon v{} ({}): ro_trees={} pod_mounts={} mem_hits={} nvme_hits={} remote_fetches={} fetched_mb={:.1} nvme_pool_mb={:.1}",
+            "Layr NodeDaemon v{} ({}): ro_trees={} pod_mounts={} mem_hits={} nvme_hits={} remote_fetches={} rpcs={} fetched_mb={:.1} nvme_pool_mb={:.1}",
             rep.version, rep.status, rep.active_ro_trees, rep.active_pod_mounts, rep.mem_hits, rep.nvme_hits,
-            rep.remote_fetches, mib(rep.bytes_fetched), mib(rep.nvme_pool_bytes),
+            rep.remote_fetches, rep.remote_rpcs, mib(rep.bytes_fetched), mib(rep.nvme_pool_bytes),
         );
     })
 }

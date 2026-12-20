@@ -101,6 +101,8 @@ pub struct NodeImageEngine {
     pub(crate) stats: Arc<ChunkStats>,
     pub(crate) shared_lru: Arc<Mutex<ChunkLru>>,
     pub(crate) nvme_pool_bytes: Arc<AtomicU64>,
+    pub(crate) max_idle_ro_mounts: usize,
+    pub(crate) max_nvme_bytes: u64,
     ro_mount_lock: Mutex<()>,
     ro_use_seq: AtomicU64,
     pub(crate) ro_mounts: Mutex<HashMap<String, Arc<SharedRoMount>>>,
@@ -138,12 +140,22 @@ impl NodeImageEngine {
             stats: Arc::new(ChunkStats::default()),
             shared_lru,
             nvme_pool_bytes: Arc::new(AtomicU64::new(0)),
+            max_idle_ro_mounts: MAX_IDLE_RO_MOUNTS,
+            max_nvme_bytes: 0,
             ro_mount_lock: Mutex::new(()),
             ro_use_seq: AtomicU64::new(1),
             ro_mounts: Mutex::new(HashMap::new()),
             ro_leases: Mutex::new(HashMap::new()),
             peer_clients: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn with_limits(mut self, max_idle_ro_mounts: usize, max_nvme_bytes: u64) -> Self {
+        if max_idle_ro_mounts > 0 {
+            self.max_idle_ro_mounts = max_idle_ro_mounts;
+        }
+        self.max_nvme_bytes = max_nvme_bytes;
+        self
     }
 
     pub fn pool(&self) -> &ObjectPool { &self.pool }
@@ -155,9 +167,45 @@ impl NodeImageEngine {
     pub fn nvme_pool_bytes(&self) -> u64 { self.nvme_pool_bytes.load(Ordering::Relaxed) }
 
     pub fn refresh_nvme_pool_bytes(&self) {
-        if let Ok((_, bytes)) = self.pool.disk_stats() {
+        if let Ok((_, mut bytes)) = self.pool.disk_stats() {
+            if self.max_nvme_bytes > 0 && bytes > self.max_nvme_bytes {
+                bytes = self.evict_nvme_to_cap(bytes);
+            }
             self.nvme_pool_bytes.store(bytes, Ordering::Relaxed);
         }
+    }
+
+    /// Evict oldest loose NVMe cache blobs not currently in RAM LRU until pool size falls to 85%
+    /// of `max_nvme_bytes` (safe because NVMe is a read-through cache backed by peer/S3).
+    pub fn evict_nvme_to_cap(&self, current_bytes: u64) -> u64 {
+        let target = self.max_nvme_bytes.saturating_mul(85) / 100;
+        if current_bytes <= target {
+            return current_bytes;
+        }
+        let blobs_root = self.pool.root().join("blobs");
+        let Ok(buckets) = fs::read_dir(&blobs_root) else { return current_bytes };
+        let mut files: Vec<(std::time::SystemTime, u64, ObjectId, PathBuf)> = Vec::new();
+        for b in buckets.flatten() {
+            let Ok(rd) = fs::read_dir(b.path()) else { continue };
+            for f in rd.flatten() {
+                let p = f.path();
+                let Ok(m) = fs::symlink_metadata(&p) else { continue };
+                if !m.is_file() { continue; }
+                let fname = f.file_name().to_string_lossy().into_owned();
+                let Ok(id) = ObjectId::from_hex(&fname) else { continue };
+                files.push((m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len(), id, p));
+            }
+        }
+        files.sort_by_key(|(mt, _, _, _)| *mt);
+        let mut bytes = current_bytes;
+        for (_, len, id, path) in files {
+            if bytes <= target { break; }
+            if self.shared_lru.lock().unwrap().contains(&id) { continue; }
+            if fs::remove_file(&path).is_ok() {
+                bytes = bytes.saturating_sub(len);
+            }
+        }
+        bytes
     }
 
     pub(crate) fn get_or_create_peer_client(&self, peer_url: &str) -> Result<Option<Arc<PeerClient>>> {
@@ -349,7 +397,7 @@ impl NodeImageEngine {
             return Ok((existing, true, 0));
         }
 
-        self.evict_idle_ro_mounts(MAX_IDLE_RO_MOUNTS);
+        self.evict_idle_ro_mounts(self.max_idle_ro_mounts);
 
         let (manifest, dev, prefetched) =
             self.load_block_device(tree_id, peer_url, s3_url, project, cache_name)?;
@@ -429,7 +477,7 @@ impl NodeImageEngine {
             }
         }
         if removed {
-            self.evict_idle_ro_mounts(MAX_IDLE_RO_MOUNTS);
+            self.evict_idle_ro_mounts(self.max_idle_ro_mounts);
         }
         removed
     }

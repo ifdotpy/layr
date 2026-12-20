@@ -1,0 +1,395 @@
+//! Append-only immutable pack/slab storage (`objects/packs/pack-*.{pack,idx}`) for verified
+//! non-private `RAW1` leaf blobs.
+//!
+//! Eliminates inode/open()/stat() overhead on large CI object pools (~1M loose blobs -> ~250
+//! immutable 128 MiB packs) while remaining 100% backwards-compatible with loose `objects/blobs/`
+//! files and lock-free concurrent readers (`pread` on cached open `Arc<File>` descriptors).
+
+use crate::id::ObjectId;
+use anyhow::{bail, Context, Result};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const PACK_IDX_MAGIC: &[u8; 8] = b"LPK1\0\0\0\0";
+const PACK_IDX_REC_LEN: usize = 44; // 32B ObjectId + 8B u64 offset + 4B u32 len
+const MIN_BLOB_FRAME_LEN: u64 = 16;
+
+pub const PACK_TARGET_BYTES: u64 = 128 * 1024 * 1024;
+pub const DEFAULT_COMPACT_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const DEFAULT_MIN_PACK_BLOBS: usize = 256;
+
+#[derive(Clone, Copy, Debug)]
+struct PackLoc {
+    pack_idx: usize,
+    offset: u64,
+    len: u32,
+}
+
+struct PackFile {
+    name: String,
+    file: Arc<File>,
+    size_bytes: u64,
+    mtime: SystemTime,
+}
+
+#[derive(Default)]
+struct PackState {
+    dir_mtime: Option<SystemTime>,
+    packs: Vec<PackFile>,
+    index: HashMap<ObjectId, PackLoc>,
+    total_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PackCompactReport {
+    pub packs_written: usize,
+    pub blobs_packed: u64,
+    pub bytes_packed: u64,
+    pub loose_removed: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PackGcReport {
+    pub scanned_objects: u64,
+    pub deleted_objects: u64,
+    pub freed_bytes: u64,
+    pub kept_bytes: u64,
+    pub packs_removed: usize,
+    pub packs_repacked: usize,
+}
+
+pub struct PackStore {
+    root: PathBuf,
+    tmp_dir: PathBuf,
+    state: RwLock<PackState>,
+}
+
+impl PackStore {
+    pub fn open(root: PathBuf, tmp_dir: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&tmp_dir)?;
+        let store = Self { root, tmp_dir, state: RwLock::new(PackState::default()) };
+        store.reload();
+        Ok(store)
+    }
+
+    pub fn reload(&self) {
+        let dir_mtime = fs::metadata(&self.root).ok().and_then(|m| m.modified().ok());
+        let mut packs = Vec::new();
+        let mut index = HashMap::new();
+        let mut total_bytes = 0u64;
+        let Ok(rd) = fs::read_dir(&self.root) else { return };
+        let mut idx_files: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "idx"))
+            .collect();
+        idx_files.sort();
+        for idx_path in idx_files {
+            let Some(stem) = idx_path.file_stem().and_then(|s| s.to_str()) else { continue };
+            let pack_path = self.root.join(format!("{stem}.pack"));
+            let (Ok(file), Ok(meta), Ok(idx_bytes)) =
+                (File::open(&pack_path), fs::metadata(&pack_path), fs::read(&idx_path))
+            else {
+                continue;
+            };
+            let Some(body) = idx_bytes.strip_prefix(PACK_IDX_MAGIC) else { continue };
+            if !body.len().is_multiple_of(PACK_IDX_REC_LEN) { continue; }
+            let pack_len = meta.len();
+            let pack_idx = packs.len();
+            let mut valid = true;
+            let mut entries = Vec::with_capacity(body.len() / PACK_IDX_REC_LEN);
+            for rec in body.chunks_exact(PACK_IDX_REC_LEN) {
+                let id = ObjectId(rec[0..32].try_into().unwrap());
+                let offset = u64::from_le_bytes(rec[32..40].try_into().unwrap());
+                let len = u32::from_le_bytes(rec[40..44].try_into().unwrap());
+                if (len as u64) < MIN_BLOB_FRAME_LEN || offset.saturating_add(len as u64) > pack_len {
+                    valid = false;
+                    break;
+                }
+                entries.push((id, PackLoc { pack_idx, offset, len }));
+            }
+            if !valid { continue; }
+            packs.push(PackFile {
+                name: stem.to_string(),
+                file: Arc::new(file),
+                size_bytes: pack_len,
+                mtime: meta.modified().unwrap_or(UNIX_EPOCH),
+            });
+            total_bytes += pack_len;
+            for (id, loc) in entries {
+                index.entry(id).or_insert(loc);
+            }
+        }
+        *self.state.write().unwrap_or_else(|e| e.into_inner()) =
+            PackState { dir_mtime, packs, index, total_bytes };
+    }
+
+    pub fn refresh_if_changed(&self) -> bool {
+        let cur = fs::metadata(&self.root).ok().and_then(|m| m.modified().ok());
+        let same = self.state.read().unwrap_or_else(|e| e.into_inner()).dir_mtime == cur;
+        if same {
+            return false;
+        }
+        self.reload();
+        true
+    }
+
+    pub fn contains(&self, id: &ObjectId) -> bool {
+        self.state.read().unwrap_or_else(|e| e.into_inner()).index.contains_key(id)
+    }
+
+    pub fn stats(&self) -> (u64, u64) {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        (st.index.len() as u64, st.total_bytes)
+    }
+
+    pub fn all_ids(&self) -> HashSet<ObjectId> {
+        self.state.read().unwrap_or_else(|e| e.into_inner()).index.keys().copied().collect()
+    }
+
+    pub fn read_frame(&self, id: &ObjectId) -> Option<Result<Vec<u8>>> {
+        let (file, offset, len) = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let loc = *st.index.get(id)?;
+            (st.packs[loc.pack_idx].file.clone(), loc.offset, loc.len as usize)
+        };
+        Some(read_exact_at_file(&file, offset, len))
+    }
+
+    pub fn write_pack(&self, items: &[(ObjectId, Vec<u8>)]) -> Result<String> {
+        if items.is_empty() {
+            bail!("cannot write empty pack");
+        }
+        let stem = format!(
+            "pack-{}-{}-{:08x}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos(),
+            std::process::id(),
+            rand::random::<u32>()
+        );
+        let tmp_pack = self.tmp_dir.join(format!("{stem}.pack.tmp"));
+        let tmp_idx = self.tmp_dir.join(format!("{stem}.idx.tmp"));
+        let dst_pack = self.root.join(format!("{stem}.pack"));
+        let dst_idx = self.root.join(format!("{stem}.idx"));
+
+        let mut idx_buf = Vec::with_capacity(PACK_IDX_MAGIC.len() + items.len() * PACK_IDX_REC_LEN);
+        idx_buf.extend_from_slice(PACK_IDX_MAGIC);
+        {
+            let mut pf = File::create(&tmp_pack).context("create temp pack")?;
+            let mut offset = 0u64;
+            for (id, frame) in items {
+                let len = u32::try_from(frame.len()).context("blob exceeds u32 pack length")?;
+                pf.write_all(frame).context("write pack frame")?;
+                idx_buf.extend_from_slice(&id.0);
+                idx_buf.extend_from_slice(&offset.to_le_bytes());
+                idx_buf.extend_from_slice(&len.to_le_bytes());
+                offset = offset.saturating_add(len as u64);
+            }
+            pf.flush()?;
+        }
+        fs::write(&tmp_idx, &idx_buf).context("write temp pack idx")?;
+        if let Err(e) = fs::rename(&tmp_pack, &dst_pack) {
+            let _ = fs::remove_file(&tmp_pack);
+            let _ = fs::remove_file(&tmp_idx);
+            return Err(e.into());
+        }
+        if let Err(e) = fs::rename(&tmp_idx, &dst_idx) {
+            let _ = fs::remove_file(&tmp_idx);
+            let _ = fs::remove_file(&dst_pack);
+            return Err(e.into());
+        }
+        self.reload();
+        Ok(stem)
+    }
+
+    /// Pack live non-private loose `RAW1` blobs into immutable ~128 MiB packs (bounded by
+    /// `budget_bytes`), then unlink the redundant loose copies once their pack is published.
+    pub fn compact_loose_raw_blobs(
+        &self,
+        blobs_dir: &Path,
+        live_blobs: &HashSet<ObjectId>,
+        budget_bytes: u64,
+        min_count: usize,
+    ) -> Result<PackCompactReport> {
+        self.refresh_if_changed();
+        let mut candidates: Vec<(ObjectId, PathBuf, u64)> = Vec::new();
+        let mut total_cand_bytes = 0u64;
+        {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            for &id in live_blobs {
+                if st.index.contains_key(&id) {
+                    continue;
+                }
+                let path = blobs_dir.join(id.bucket()).join(id.to_hex());
+                let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+                if meta.file_type().is_symlink() || !meta.is_file() || meta.len() < MIN_BLOB_FRAME_LEN {
+                    continue;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    // Never pack mode-0600 private E2EE blobs into shared packfiles.
+                    if (meta.permissions().mode() & 0o077) == 0 {
+                        continue;
+                    }
+                }
+                let len = meta.len();
+                if budget_bytes > 0 && total_cand_bytes.saturating_add(len) > budget_bytes && !candidates.is_empty() {
+                    break;
+                }
+                total_cand_bytes = total_cand_bytes.saturating_add(len);
+                candidates.push((id, path, len));
+            }
+        }
+        if candidates.len() < min_count {
+            return Ok(PackCompactReport::default());
+        }
+
+        let mut report = PackCompactReport::default();
+        let mut cur_items: Vec<(ObjectId, Vec<u8>)> = Vec::new();
+        let mut cur_paths: Vec<PathBuf> = Vec::new();
+        let mut cur_bytes = 0u64;
+
+        let flush_pack = |items: &mut Vec<(ObjectId, Vec<u8>)>,
+                          paths: &mut Vec<PathBuf>,
+                          bytes: &mut u64,
+                          rep: &mut PackCompactReport|
+         -> Result<()> {
+            if items.is_empty() {
+                return Ok(());
+            }
+            self.write_pack(items)?;
+            rep.packs_written += 1;
+            rep.blobs_packed += items.len() as u64;
+            rep.bytes_packed += *bytes;
+            for p in paths.drain(..) {
+                if fs::remove_file(&p).is_ok() {
+                    rep.loose_removed += 1;
+                }
+            }
+            items.clear();
+            *bytes = 0;
+            Ok(())
+        };
+
+        for (id, path, _) in candidates {
+            let Ok(mut f) = File::open(&path) else { continue };
+            let mut magic = [0u8; 4];
+            if f.read_exact(&mut magic).is_err() || &magic != b"RAW1" {
+                continue;
+            }
+            let mut frame = Vec::new();
+            frame.extend_from_slice(&magic);
+            if f.read_to_end(&mut frame).is_err() || (frame.len() as u64) < MIN_BLOB_FRAME_LEN {
+                continue;
+            }
+            let flen = frame.len() as u64;
+            if !cur_items.is_empty() && cur_bytes.saturating_add(flen) > PACK_TARGET_BYTES {
+                flush_pack(&mut cur_items, &mut cur_paths, &mut cur_bytes, &mut report)?;
+            }
+            cur_items.push((id, frame));
+            cur_paths.push(path);
+            cur_bytes = cur_bytes.saturating_add(flen);
+        }
+        flush_pack(&mut cur_items, &mut cur_paths, &mut cur_bytes, &mut report)?;
+        Ok(report)
+    }
+
+    /// Reclaim dead space inside packfiles: drops 100%-dead packs older than `grace` in O(1),
+    /// and repacks packs with >50% dead bytes into fresh immutable packs before removing old ones.
+    pub fn gc_packs(&self, live_blobs: &HashSet<ObjectId>, grace: Duration) -> Result<PackGcReport> {
+        self.refresh_if_changed();
+        let now = SystemTime::now();
+        let plan: Vec<(String, Arc<File>, u64, bool, Vec<(ObjectId, u64, u32)>, u64, u64)> = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let mut by_pack: Vec<Vec<(ObjectId, u64, u32)>> = vec![Vec::new(); st.packs.len()];
+            for (&id, &loc) in &st.index {
+                by_pack[loc.pack_idx].push((id, loc.offset, loc.len));
+            }
+            st.packs
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let old_enough = now.duration_since(p.mtime).unwrap_or_default() >= grace;
+                    let (mut live, mut dead_n, mut dead_b) = (Vec::new(), 0u64, 0u64);
+                    for (id, off, len) in by_pack[i].drain(..) {
+                        if live_blobs.contains(&id) {
+                            live.push((id, off, len));
+                        } else {
+                            dead_n += 1;
+                            dead_b += len as u64;
+                        }
+                    }
+                    (p.name.clone(), p.file.clone(), p.size_bytes, old_enough, live, dead_n, dead_b)
+                })
+                .collect()
+        };
+
+        let mut report = PackGcReport::default();
+        let mut changed = false;
+        for (name, file, size_bytes, old_enough, live, dead_n, dead_b) in plan {
+            let total_n = live.len() as u64 + dead_n;
+            report.scanned_objects += total_n;
+            if !old_enough || dead_n == 0 {
+                report.kept_bytes += size_bytes;
+                continue;
+            }
+            let live_b: u64 = live.iter().map(|(_, _, l)| *l as u64).sum();
+            if live.is_empty() {
+                let _ = fs::remove_file(self.root.join(format!("{name}.idx")));
+                let _ = fs::remove_file(self.root.join(format!("{name}.pack")));
+                report.deleted_objects += dead_n;
+                report.freed_bytes += size_bytes;
+                report.packs_removed += 1;
+                changed = true;
+            } else if dead_b > live_b {
+                let mut surviving = Vec::with_capacity(live.len());
+                let mut read_ok = true;
+                for (id, off, len) in live {
+                    match read_exact_at_file(&file, off, len as usize) {
+                        Ok(frame) => surviving.push((id, frame)),
+                        Err(_) => { read_ok = false; break; }
+                    }
+                }
+                if read_ok && self.write_pack(&surviving).is_ok() {
+                    let _ = fs::remove_file(self.root.join(format!("{name}.idx")));
+                    let _ = fs::remove_file(self.root.join(format!("{name}.pack")));
+                    report.deleted_objects += dead_n;
+                    report.freed_bytes += size_bytes.saturating_sub(live_b);
+                    report.kept_bytes += live_b;
+                    report.packs_repacked += 1;
+                    changed = true;
+                } else {
+                    report.kept_bytes += size_bytes;
+                }
+            } else {
+                report.kept_bytes += size_bytes;
+            }
+        }
+        if changed {
+            self.reload();
+        }
+        Ok(report)
+    }
+}
+
+fn read_exact_at_file(file: &File, offset: u64, len: usize) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; len];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(&mut buf, offset).context("pread pack frame")?;
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Seek;
+        let mut f = file.try_clone()?;
+        f.seek(std::io::SeekFrom::Start(offset))?;
+        f.read_exact(&mut buf)?;
+    }
+    Ok(buf)
+}

@@ -2,6 +2,7 @@ use crate::crypto::LayerKey;
 use crate::fsutil::{ctime_marker, has_trusted_ctime, FileStatKey, StatAt};
 use crate::git_codec::{decode_loose_git, encode_loose_git, GitObjKind};
 use crate::id::{GitOid, ObjectId};
+use crate::pack::{PackCompactReport, PackGcReport, PackStore};
 use anyhow::{anyhow, bail, Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -149,6 +150,7 @@ pub fn decode_and_verify_blob_frame(expected_id: &ObjectId, frame: &[u8]) -> Res
 #[derive(Clone)]
 pub struct ObjectPool {
     root: PathBuf,
+    packs: Arc<PackStore>,
     fetcher: Option<Arc<dyn ReadThroughFetcher>>,
 }
 
@@ -164,7 +166,25 @@ impl ObjectPool {
         fs::create_dir_all(root.join("blobs"))?;
         fs::create_dir_all(root.join("git"))?;
         fs::create_dir_all(root.join("tmp"))?;
-        Ok(Self { root, fetcher: None })
+        let packs = Arc::new(PackStore::open(root.join("packs"), root.join("tmp"))?);
+        Ok(Self { root, packs, fetcher: None })
+    }
+
+    pub fn reload_packs(&self) {
+        self.packs.reload();
+    }
+
+    pub fn compact_loose_raw_blobs(
+        &self,
+        live_blobs: &HashSet<ObjectId>,
+        budget_bytes: u64,
+        min_count: usize,
+    ) -> Result<PackCompactReport> {
+        self.packs.compact_loose_raw_blobs(&self.root.join("blobs"), live_blobs, budget_bytes, min_count)
+    }
+
+    pub fn gc_packs(&self, live_blobs: &HashSet<ObjectId>, grace: Duration) -> Result<PackGcReport> {
+        self.packs.gc_packs(live_blobs, grace)
     }
 
     pub fn with_fetcher(mut self, fetcher: Arc<dyn ReadThroughFetcher>) -> Self {
@@ -191,7 +211,9 @@ impl ObjectPool {
     }
 
     pub fn has_blob(&self, id: &ObjectId) -> bool {
-        is_valid_existing_file(&self.blob_path(id), MIN_BLOB_FRAME_LEN)
+        self.packs.contains(id)
+            || is_valid_existing_file(&self.blob_path(id), MIN_BLOB_FRAME_LEN)
+            || (self.packs.refresh_if_changed() && self.packs.contains(id))
     }
 
     pub fn has_git(&self, oid: &GitOid) -> bool {
@@ -331,7 +353,7 @@ impl ObjectPool {
     fn put_raw_frame(&self, magic: &[u8; 4], payload: &[u8], private: bool) -> Result<ObjectId> {
         let id = ObjectId::hash_tagged(magic, payload);
         let path = self.blob_path(&id);
-        if is_valid_existing_file(&path, MIN_BLOB_FRAME_LEN) {
+        if (!private && self.packs.contains(&id)) || is_valid_existing_file(&path, MIN_BLOB_FRAME_LEN) {
             crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
             return Ok(id);
         }
@@ -346,27 +368,37 @@ impl ObjectPool {
 
     /// Read raw encoded frame bytes (for zero-knowledge peer/S3 replication).
     pub fn get_blob_raw_frame(&self, id: &ObjectId) -> Result<Vec<u8>> {
-        let path = self.blob_path(id);
-        if !is_valid_existing_file(&path, MIN_BLOB_FRAME_LEN) {
-            if let Some(f) = &self.fetcher {
-                if let Some(bytes) = f.fetch_blob(id)? {
-                    self.atomic_write(&path, &bytes, false, MIN_BLOB_FRAME_LEN)?;
-                    return Ok(bytes);
-                }
-            }
-            if path.is_file() {
-                bail!("corrupt truncated object {id}");
-            }
-            bail!("missing object {id}");
+        if let Some(res) = self.packs.read_frame(id) {
+            crate::cost::inc(crate::cost::Cost::ObjectReads);
+            return res;
         }
-        crate::cost::inc(crate::cost::Cost::ObjectReads);
-        Ok(fs::read(&path)?)
+        let path = self.blob_path(id);
+        if is_valid_existing_file(&path, MIN_BLOB_FRAME_LEN) {
+            crate::cost::inc(crate::cost::Cost::ObjectReads);
+            return Ok(fs::read(&path)?);
+        }
+        if self.packs.refresh_if_changed()
+            && let Some(res) = self.packs.read_frame(id)
+        {
+            crate::cost::inc(crate::cost::Cost::ObjectReads);
+            return res;
+        }
+        if let Some(f) = &self.fetcher {
+            if let Some(bytes) = f.fetch_blob(id)? {
+                self.atomic_write(&path, &bytes, false, MIN_BLOB_FRAME_LEN)?;
+                return Ok(bytes);
+            }
+        }
+        if path.is_file() {
+            bail!("corrupt truncated object {id}");
+        }
+        bail!("missing object {id}");
     }
 
     /// Store an already-encoded frame received from a remote peer/S3 (verifying hash!).
     pub fn put_blob_raw_frame(&self, expected_id: &ObjectId, frame: &[u8], private: bool) -> Result<()> {
         let dst = self.blob_path(expected_id);
-        if is_valid_existing_file(&dst, MIN_BLOB_FRAME_LEN) {
+        if (!private && self.packs.contains(expected_id)) || is_valid_existing_file(&dst, MIN_BLOB_FRAME_LEN) {
             crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
             return Ok(());
         }
@@ -776,10 +808,10 @@ impl ObjectPool {
         if !out.insert(*id) {
             return Ok(());
         }
-        let frame = fs::read(self.blob_path(id))?;
+        let frame = self.get_blob_raw_frame(id)?;
         if let DecodedBlobFrame::Chunked(manifest) = decode_and_verify_blob_frame(id, &frame)? {
             for cid in manifest.chunks {
-                if !self.blob_path(&cid).exists() {
+                if !self.has_blob(&cid) {
                     bail!("missing chunk {cid} referenced by manifest {id}");
                 }
                 out.insert(cid);
@@ -822,17 +854,21 @@ impl ObjectPool {
     /// Transitively expand `CHK1` manifests reachable from `live_blobs` without decompressing
     /// or hashing `RAW1` leaf blobs. Returns `None` (fail-closed) on any read/verify error.
     pub fn expand_live_blobs(&self, live_blobs: &HashSet<ObjectId>) -> Option<HashSet<ObjectId>> {
-        let known_raw = self.load_raw_leaf_index();
-        self.expand_live_blobs_with_index(live_blobs, &known_raw).map(|(all, _)| all)
+        self.packs.refresh_if_changed();
+        let (known_raw, packed_raw) = (self.load_raw_leaf_index(), self.packs.all_ids());
+        self.expand_live_blobs_with_index(live_blobs, &known_raw, &packed_raw).map(|(all, _)| all)
     }
 
     fn expand_live_blobs_with_index(
         &self,
         live_blobs: &HashSet<ObjectId>,
         known_raw: &HashSet<ObjectId>,
+        packed_raw: &HashSet<ObjectId>,
     ) -> Option<(HashSet<ObjectId>, HashSet<ObjectId>)> {
         use std::io::Read;
-        let (mut all, mut frontier) = (live_blobs.clone(), live_blobs.iter().copied().collect::<Vec<_>>());
+        let mut all = live_blobs.clone();
+        // Packed blobs are immutable verified RAW1 leaves; loose roots are always inspected on disk.
+        let mut frontier: Vec<ObjectId> = live_blobs.iter().copied().filter(|id| !packed_raw.contains(id)).collect();
         let (mut newly_raw, mut ok) = (HashSet::new(), true);
         while !frontier.is_empty() && ok {
             let batch: Result<Vec<(ObjectId, bool, Vec<ObjectId>)>> = frontier.par_iter().map(|id| {
@@ -861,7 +897,9 @@ impl ObjectPool {
                     for (id, is_raw, chunks) in results {
                         if is_raw { newly_raw.insert(id); } else {
                             for cid in chunks {
-                                if all.insert(cid) && !known_raw.contains(&cid) { frontier.push(cid); }
+                                if all.insert(cid) && !known_raw.contains(&cid) && !packed_raw.contains(&cid) {
+                                    frontier.push(cid);
+                                }
                             }
                         }
                     }
@@ -930,22 +968,25 @@ impl ObjectPool {
     ) -> Result<GcSweepPlan> {
         let mut plan = GcSweepPlan::default();
         if sweep_blobs {
-            let known_raw = self.load_raw_leaf_index();
-            if let Some((expanded, newly_raw)) = self.expand_live_blobs_with_index(live_blobs, &known_raw)
+            self.packs.refresh_if_changed();
+            let (known_raw, packed_raw) = (self.load_raw_leaf_index(), self.packs.all_ids());
+            if let Some((expanded, newly_raw)) = self.expand_live_blobs_with_index(live_blobs, &known_raw, &packed_raw)
                 && let Some((sc, kp, valid_vec, dead_blobs)) = self.scan_bucket_dir(
                     "blobs", false, MIN_BLOB_FRAME_LEN, grace,
                     &|_, name| ObjectId::from_hex(name).ok(),
-                    &|id| expanded.contains(id),
+                    &|id| expanded.contains(id) && !packed_raw.contains(id),
                 )
             {
-                let valid_on_disk: HashSet<ObjectId> = valid_vec.into_iter().collect();
+                let mut valid_on_disk: HashSet<ObjectId> = valid_vec.into_iter().collect();
+                valid_on_disk.extend(packed_raw.iter().copied());
                 if expanded.iter().all(|id| valid_on_disk.contains(id)) {
                     plan.scanned_objects += sc;
                     plan.kept_bytes += kp;
                     plan.dead_blobs = dead_blobs;
-                    let mut updated: HashSet<ObjectId> = known_raw.iter().copied().filter(|id| valid_on_disk.contains(id)).collect();
+                    plan.expanded_live_blobs = Some(expanded);
+                    let mut updated: HashSet<ObjectId> = known_raw.iter().copied().filter(|id| valid_on_disk.contains(id) && !packed_raw.contains(id)).collect();
                     let before = updated.len();
-                    updated.extend(newly_raw.into_iter().filter(|id| valid_on_disk.contains(id)));
+                    updated.extend(newly_raw.into_iter().filter(|id| valid_on_disk.contains(id) && !packed_raw.contains(id)));
                     if updated.len() != known_raw.len() || updated.len() != before {
                         self.save_raw_leaf_index(&updated);
                     }
@@ -986,6 +1027,13 @@ impl ObjectPool {
         let mut rep = GcReport { scanned_objects: plan.scanned_objects, kept_bytes: plan.kept_bytes, ..Default::default() };
         for path_len in plan.dead_blobs.into_iter().map(|(_, p, l)| (p, l)).chain(plan.dead_git.into_iter().map(|(_, p, l)| (p, l))) {
             if fs::remove_file(&path_len.0).is_ok() { rep.deleted_objects += 1; rep.freed_bytes += path_len.1; } else { rep.kept_bytes += path_len.1; }
+        }
+        if let Some(ref live) = plan.expanded_live_blobs {
+            let pgc = self.packs.gc_packs(live, grace)?;
+            rep.scanned_objects += pgc.scanned_objects;
+            rep.deleted_objects += pgc.deleted_objects;
+            rep.freed_bytes += pgc.freed_bytes;
+            rep.kept_bytes += pgc.kept_bytes;
         }
         Ok(rep)
     }
@@ -1031,9 +1079,11 @@ impl ObjectPool {
     }
 
     pub fn disk_stats(&self) -> Result<(u64, u64)> {
+        self.packs.refresh_if_changed();
+        let (pc, pb) = self.packs.stats();
         let (bc, bb) = self.subdir_stats("blobs");
         let (gc, gb) = self.subdir_stats("git");
-        Ok((bc + gc, bb + gb))
+        Ok((pc + bc + gc, pb + bb + gb))
     }
 }
 
@@ -1043,6 +1093,7 @@ pub struct GcSweepPlan {
     pub kept_bytes: u64,
     pub dead_blobs: Vec<(ObjectId, PathBuf, u64)>,
     pub dead_git: Vec<(GitOid, PathBuf, u64)>,
+    pub expanded_live_blobs: Option<HashSet<ObjectId>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

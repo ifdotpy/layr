@@ -96,12 +96,16 @@ pub struct AdminPruneRequest {
     pub cache_name: Option<String>,
     #[serde(default)]
     pub run_gc: bool,
+    #[serde(default)]
+    pub delete_project: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AdminPruneResponse {
     pub project: String,
     pub pruned_entries: usize,
+    #[serde(default)]
+    pub project_deleted: bool,
     #[serde(default)]
     pub gc: Option<AdminGcResponse>,
 }
@@ -229,6 +233,21 @@ impl StorePolicy {
     }
 }
 
+pub fn delete_project_dir(home: &Path, project: &str) -> Result<usize> {
+    if project.is_empty() || project.contains("..") || project.contains('/') || project.contains('\\') {
+        anyhow::bail!("invalid project name '{project}'");
+    }
+    let proj_dir = home.join("projects").join(project);
+    if !proj_dir.is_dir() {
+        anyhow::bail!("project '{project}' not found");
+    }
+    let pruned = proj_dir.join("meta.sqlite").is_file()
+        .then(|| ProjectDb::open_existing(&proj_dir.join("meta.sqlite")).ok().and_then(|db| db.prune_cache_entries(None).ok()).unwrap_or(0))
+        .unwrap_or(0);
+    std::fs::remove_dir_all(&proj_dir)?;
+    Ok(pruned)
+}
+
 pub fn prune_project_caches(home: &Path, project: &str, cache_name: Option<&str>) -> Result<usize> {
     if project.is_empty() || project.contains("..") || project.contains('/') || project.contains('\\') {
         anyhow::bail!("invalid project name '{project}'");
@@ -348,14 +367,17 @@ pub(crate) async fn handle_admin_endpoint(
         (&http::Method::POST, "gc") => {
             let rep = policy_state.policy.run_gc_cycle(home.to_path_buf(), gc).await
                 .map_err(|e| (http::StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+            pool.reload_packs();
             policy_state.record_gc(&rep);
             serde_json::to_vec(&rep).map_err(|e| (http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
         }
         (&http::Method::POST, "prune") => {
             let req: AdminPruneRequest = serde_json::from_slice(body)
                 .map_err(|e| (http::StatusCode::BAD_REQUEST, format!("invalid AdminPruneRequest JSON: {e}")))?;
-            let (h, proj, cname) = (home.to_path_buf(), req.project.clone(), req.cache_name.clone());
-            let pruned_entries = tokio::task::spawn_blocking(move || prune_project_caches(&h, &proj, cname.as_deref()))
+            let (h, proj, cname, del_proj) = (home.to_path_buf(), req.project.clone(), req.cache_name.clone(), req.delete_project);
+            let pruned_entries = tokio::task::spawn_blocking(move || {
+                if del_proj { delete_project_dir(&h, &proj) } else { prune_project_caches(&h, &proj, cname.as_deref()) }
+            })
                 .await
                 .map_err(|e| (http::StatusCode::INTERNAL_SERVER_ERROR, format!("admin prune panicked: {e}")))?
                 .map_err(|e| {
@@ -366,12 +388,13 @@ pub(crate) async fn handle_admin_endpoint(
             let gc_rep = if req.run_gc {
                 let rep = policy_state.policy.run_gc_cycle(home.to_path_buf(), gc).await
                     .map_err(|e| (http::StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+                pool.reload_packs();
                 policy_state.record_gc(&rep);
                 Some(rep)
             } else {
                 None
             };
-            serde_json::to_vec(&AdminPruneResponse { project: req.project, pruned_entries, gc: gc_rep })
+            serde_json::to_vec(&AdminPruneResponse { project: req.project, pruned_entries, project_deleted: req.delete_project, gc: gc_rep })
                 .map_err(|e| (http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
         }
         _ => Err((http::StatusCode::NOT_FOUND, format!("unknown admin endpoint: {method} /v2/admin/{subpath}"))),

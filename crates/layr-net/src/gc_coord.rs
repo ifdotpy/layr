@@ -2,7 +2,9 @@
 
 use anyhow::{anyhow, Result};
 use layr_core::Repo;
-use layr_objects::{GcReport, GitOid, ObjectId, ObjectPool};
+use layr_objects::{
+    GcReport, GitOid, ObjectId, ObjectPool, DEFAULT_COMPACT_BUDGET_BYTES, DEFAULT_MIN_PACK_BLOBS,
+};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -110,7 +112,8 @@ impl GcCoordinator {
         let plan = tokio::task::spawn_blocking(move || Repo::plan_gc_all_projects_with_pins(&h_plan, grace, &pb, &pg))
             .await.map_err(|e| anyhow!("GC plan task panicked: {e}"))??;
         let mut report = GcReport { scanned_objects: plan.scanned_objects, kept_bytes: plan.kept_bytes, ..Default::default() };
-        let (mut dead_blobs, mut dead_git) = (plan.dead_blobs, plan.dead_git);
+        let (mut dead_blobs, mut dead_git, expanded_live) =
+            (plan.dead_blobs, plan.dead_git, plan.expanded_live_blobs);
         while !dead_blobs.is_empty() || !dead_git.is_empty() {
             if self.push_epoch.load(Ordering::Acquire) != epoch_before {
                 let (next_epoch, pb, pg) = self.snapshot_pins(pin_ttl);
@@ -140,6 +143,19 @@ impl GcCoordinator {
             report.freed_bytes += freed;
             report.kept_bytes += kept;
             tokio::task::yield_now().await;
+        }
+        if let Some(live) = expanded_live {
+            let h_pack = home.to_path_buf();
+            let pgc = tokio::task::spawn_blocking(move || -> Result<_> {
+                let pool = ObjectPool::open(h_pack.join("objects"))?;
+                let gc_rep = pool.gc_packs(&live, grace)?;
+                let _ = pool.compact_loose_raw_blobs(&live, DEFAULT_COMPACT_BUDGET_BYTES, DEFAULT_MIN_PACK_BLOBS);
+                Ok(gc_rep)
+            }).await.map_err(|e| anyhow!("GC pack phase panicked: {e}"))??;
+            report.scanned_objects += pgc.scanned_objects;
+            report.deleted_objects += pgc.deleted_objects;
+            report.freed_bytes += pgc.freed_bytes;
+            report.kept_bytes += pgc.kept_bytes;
         }
         Ok(report)
     }
