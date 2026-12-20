@@ -1292,8 +1292,9 @@ async fn dispatch_request(
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| path.clone());
     let query: BTreeMap<String, String> = uri.query().unwrap_or("")
-        .split('&').filter_map(|p| p.split_once('='))
-        .map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+        .split('&').filter(|p| !p.is_empty())
+        .map(|p| { let (k, v) = p.split_once('=').unwrap_or((p, "")); (k.to_owned(), v.to_owned()) })
+        .collect();
     let headers = req.headers().clone();
 
     let body_bytes = req

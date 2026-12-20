@@ -7,13 +7,14 @@
 //! compile unit via `deps[i][3]`'s little-endian fingerprint hash (skipping `links` dependency
 //! run units whose hashes belong to other packages).
 //!
-//! Absolute `.d` paths (external path deps, crates.io registry) prove their unit root directly
-//! without a repository scan (rejecting symlinked external roots). Workspace-relative `.d` paths
-//! require a clean flat physical repository inventory: no symlinked `Cargo.toml`, no external
-//! directory symlink containing a `Cargo.toml`, no manifest edge crossing a symlink or skipped
-//! directory (`.git`, `node_modules`, managed cache), no directory symlink aliasing an affected
-//! package or workspace-with-refs, and a unique physical package name across the repo, linked
-//! external closure, and `Cargo.lock`.
+//! Absolute `.d` paths (external path deps, crates.io registry, git, vendored) prove their unit
+//! root directly (rejecting symlinked roots, `..` in `.d`, or ambiguous same-name enclosing
+//! manifests); in-repo vendored roots also require the clean repository inventory proof below.
+//! Workspace-relative `.d` paths require a clean flat physical repository inventory: no symlinked
+//! `Cargo.toml`, no external or skipped-dir directory symlink containing a `Cargo.toml`, no
+//! manifest edge crossing a symlink or skipped directory (`.git`, `node_modules`, managed cache),
+//! no directory symlink aliasing an affected package or workspace-with-refs, and a unique physical
+//! package name across the repo, linked external closure, and `Cargo.lock`.
 //!
 //! Unproved units ALWAYS fail closed per unit on `Precalculated`, relative `RerunIfChanged`, and
 //! relative `BinDepKind::Package` entries.
@@ -429,6 +430,10 @@ pub(super) fn collect_cargo_unit_roots(
                                 let lex = lex_norm_str(&norm);
                                 if let Some(ws) = wctx.strip_ws_prefix(&norm) { non_pkg.insert(ws.to_owned()); }
                                 if let Some(ws) = wctx.strip_ws_prefix(&lex) { non_pkg.insert(ws.to_owned()); }
+                                if k == BinDepKind::Workspace && let Some(w) = wctx.ws_rel {
+                                    non_pkg.insert(format!("{w}/{norm}"));
+                                    non_pkg.insert(format!("{w}/{lex}"));
+                                }
                                 non_pkg.insert(norm);
                                 non_pkg.insert(lex);
                             }
@@ -456,12 +461,12 @@ pub(super) fn collect_cargo_unit_roots(
     }
 
     let mut inv: Option<RepoInventory> = None;
-    let mut manifest_names: HashMap<PathBuf, Option<String>> = HashMap::new();
+    let mut manifest_names: HashMap<PathBuf, Result<Option<String>, ()>> = HashMap::new();
     let mut unit_roots: HashMap<PathBuf, PkgRoot> = HashMap::new();
-    let mut manifest_matches = |canon_d: &Path, pkg: &str| -> bool {
+    let mut manifest_name = |canon_d: &Path| -> Result<Option<String>, ()> {
         manifest_names.entry(canon_d.to_path_buf()).or_insert_with(|| {
-            read_regular_toml(&canon_d.join("Cargo.toml")).ok().flatten().and_then(|v| toml_pkg_name(&v).map(str::to_owned))
-        }).as_deref() == Some(pkg)
+            read_regular_toml(&canon_d.join("Cargo.toml")).map(|v| v.and_then(|t| toml_pkg_name(&t).map(str::to_owned)))
+        }).clone()
     };
 
     for (unit_dir, (pkg, pkg_rels, non_pkg)) in &unit_pkg_rels {
@@ -471,8 +476,8 @@ pub(super) fn collect_cargo_unit_roots(
             .map(|r| if cfg!(windows) { r.replace('\\', "/") } else { r.clone() })
             .collect();
         // Non-path crates (crates.io registry, git, vendored) write an empty `dep-*` file;
-        // prove their external root directly when every `.d` token lies under one unique external
-        // `<dir>/Cargo.toml` declaring `pkg` (without symlinks).
+        // prove their root directly when every `.d` token is absolute (no `..`) and has exactly
+        // one enclosing `<dir>/Cargo.toml` declaring `pkg` across all ancestors (without symlinks).
         if clean_rels.is_empty() {
             if pkg_rels.is_empty() && non_pkg.is_empty() && !dep_toks.is_empty() {
                 let mut agreed: Option<(PathBuf, bool)> = None;
@@ -480,23 +485,36 @@ pub(super) fn collect_cargo_unit_roots(
                 for tok in dep_toks {
                     let norm: Cow<'_, str> = if cfg!(windows) && tok.contains('\\') { tok.replace('\\', "/").into() } else { tok.into() };
                     let tp = Path::new(norm.as_ref());
-                    if !is_abs_dep_path(tok) || wctx.strip_ws_prefix(&norm).is_some()
-                        || tp.components().any(|c| matches!(c, Component::ParentDir))
-                    { ok = false; break; }
+                    if !is_abs_dep_path(tok) || tp.components().any(|c| matches!(c, Component::ParentDir)) {
+                        ok = false; break;
+                    }
                     let mut cur = tp.parent();
-                    let mut found = None;
-                    for _ in 0..16 {
+                    let mut found: Option<(PathBuf, bool)> = None;
+                    for _ in 0..32 {
                         let Some(anc) = cur else { break };
                         match fs::symlink_metadata(anc.join("Cargo.toml")) {
                             Ok(m) if m.is_file() => {
-                                found = resolve_external_no_symlink(anc, wctx.root)
-                                    .filter(|(c, _)| !c.starts_with(canon_root) && !wctx.in_managed_cache(c) && manifest_matches(c, pkg));
-                                break;
+                                let resolved = if let Some(rel) = wctx.strip_ws_prefix(&norm_os_path(anc)) {
+                                    resolve_no_symlink(canon_root, rel).ok().flatten().map(|c| (c, false))
+                                } else {
+                                    resolve_external_no_symlink(anc, wctx.root)
+                                };
+                                let Some((c, sp)) = resolved else { ok = false; break; };
+                                match manifest_name(&c) {
+                                    Ok(Some(ref n)) if n == pkg => {
+                                        if found.is_some() || wctx.in_managed_cache(&c) { ok = false; break; }
+                                        found = Some((c, sp));
+                                    }
+                                    Ok(_) => {}
+                                    Err(()) => { ok = false; break; }
+                                }
                             }
-                            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => cur = anc.parent(),
-                            _ => break,
+                            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+                            _ => { ok = false; break; }
                         }
+                        cur = anc.parent();
                     }
+                    if !ok || cur.is_some() { ok = false; break; }
                     let Some((cr, sp)) = found else { ok = false; break; };
                     match &mut agreed {
                         None => agreed = Some((cr, sp)),
@@ -505,6 +523,12 @@ pub(super) fn collect_cargo_unit_roots(
                     }
                 }
                 if ok && let Some((canon_r, sym_pfx)) = agreed {
+                    if canon_r.starts_with(canon_root) {
+                        let inv = inv.get_or_insert_with(|| RepoInventory::scan(canon_root, &ws_base, wctx, cache_dir));
+                        if !inv.clean || inv.ambiguous.contains(pkg) || inv.pkgs.get(pkg).is_none_or(|rs| rs.len() != 1 || rs[0] != canon_r) {
+                            continue;
+                        }
+                    }
                     unit_roots.insert(unit_dir.clone(), pkg_root_from_canon(canon_r, sym_pfx, canon_root));
                 }
             }
@@ -553,7 +577,7 @@ pub(super) fn collect_cargo_unit_roots(
             };
             if let Some((canon_r, is_abs, sym_pfx)) = resolved
                 && !wctx.in_managed_cache(&canon_r)
-                && manifest_matches(&canon_r, pkg)
+                && manifest_name(&canon_r).ok().flatten().as_deref() == Some(pkg.as_str())
             {
                 let e = cands.entry(canon_r).or_insert_with(|| (is_abs, sym_pfx, Vec::new()));
                 e.0 |= is_abs;
@@ -674,7 +698,7 @@ fn dir_symlinks_hit(dir: &Path, wctx: &WatchCtx<'_>, state: &mut WalkState<'_>, 
                     hit = Some(u);
                     break 'walk;
                 }
-            } else if ft.is_dir() && entry.file_name() != ".git" && state.visited.insert(p.clone()) {
+            } else if ft.is_dir() && state.visited.insert(p.clone()) {
                 stack.push(p);
             }
         }

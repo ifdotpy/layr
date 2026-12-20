@@ -278,15 +278,18 @@ fn percent_decode_with(s: &str, plus_as_space: bool) -> String {
 
 pub fn percent_decode(s: &str) -> String { percent_decode_with(s, false) }
 
-fn parse_query_with(query: &str, plus_as_space: bool) -> std::collections::BTreeMap<String, String> {
+pub fn parse_query(query: &str) -> std::collections::BTreeMap<String, String> {
     query.split('&').filter_map(|pair| pair.split_once('='))
-        .map(|(k, v)| (percent_decode_with(k, plus_as_space), percent_decode_with(v, plus_as_space)))
+        .map(|(k, v)| (percent_decode_with(k, false), percent_decode_with(v, false)))
         .collect()
 }
 
-pub fn parse_query(query: &str) -> std::collections::BTreeMap<String, String> { parse_query_with(query, false) }
-
-pub fn parse_query_form(query: &str) -> std::collections::BTreeMap<String, String> { parse_query_with(query, true) }
+pub fn parse_query_form(query: &str) -> std::collections::BTreeMap<String, String> {
+    query.split('&').filter(|p| !p.is_empty()).map(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        (percent_decode_with(k, true), percent_decode_with(v, true))
+    }).collect()
+}
 
 /// Blocking HTTP/1.1 JSON request/response exchange over any local `Read + Write` stream.
 /// When `verify_content_length` is true, requires a matching `Content-Length` header.
@@ -384,9 +387,10 @@ mod tests {
         let q = parse_query("k=a+b&k&p=c%2Bd");
         assert_eq!(q.get("k").map(String::as_str), Some("a+b"));
         assert_eq!(q.get("p").map(String::as_str), Some("c+d"));
-        let qf = parse_query_form("a=x+y&b=x%2By");
+        let qf = parse_query_form("a=x+y&b=x%2By&c=v&c");
         assert_eq!(qf.get("a").map(String::as_str), Some("x y"));
         assert_eq!(qf.get("b").map(String::as_str), Some("x+y"));
+        assert_eq!(qf.get("c").map(String::as_str), Some(""));
 
         struct MockStream { written: Vec<u8>, resp: std::io::Cursor<Vec<u8>> }
         impl std::io::Read for MockStream {
