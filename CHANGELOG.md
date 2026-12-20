@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.17.2](https://github.com/ifdotpy/layr/compare/v2.17.1...v2.17.2) (2026-12-20)
+
+
+### Bug Fixes
+
+* **cache:** scope Cargo watch roots, self-verify legacy Node caches, count git objects, and remove legacy v1 migrator ([#526](https://github.com/ifdotpy/layr/issues/526)) ([bbe993c](https://github.com/ifdotpy/layr/commit/bbe993ce2dcd0fcba0f125b714080d31af53d374))
+
 ## [2.17.1](https://github.com/ifdotpy/layr/compare/v2.17.0...v2.17.1) (2026-12-19)
 
 
