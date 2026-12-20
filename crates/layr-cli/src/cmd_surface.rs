@@ -131,6 +131,12 @@ pub struct NodeServeArgs {
     /// Graceful SIGTERM drain window (seconds) before force-unmounting active leases
     #[arg(long, default_value_t = 30)]
     pub drain_timeout_secs: u64,
+    /// Maximum idle read-only EROFS mounts retained before LRU eviction (`node` role)
+    #[arg(long, default_value_t = 8)]
+    pub max_ro_trees: usize,
+    /// Maximum local NVMe chunk cache size in GiB before LRU eviction (`node` role, 0 = unlimited)
+    #[arg(long, default_value_t = 0)]
+    pub max_nvme_gb: u64,
 }
 
 impl NodeServeArgs {
@@ -151,6 +157,8 @@ impl NodeServeArgs {
             snapshotter_socket: self.snapshotter_socket,
             snapshotter_root: self.snapshotter_root,
             drain_timeout_secs: self.drain_timeout_secs,
+            max_ro_trees: self.max_ro_trees,
+            max_nvme_gb: self.max_nvme_gb,
         })
     }
 }

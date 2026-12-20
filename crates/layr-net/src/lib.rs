@@ -3406,15 +3406,24 @@ mod tests {
 
         // 3. POST /v2/admin/prune removes the entry and runs GC cleanly!
         let pruned = client.admin_prune(&AdminPruneRequest {
-            project: "demo".into(), cache_name: Some("target-erofs".into()), run_gc: true,
+            project: "demo".into(), cache_name: Some("target-erofs".into()), run_gc: true, delete_project: false,
         }).await.unwrap();
         assert_eq!(pruned.pruned_entries, 1);
+        assert!(!pruned.project_deleted);
         assert!(pruned.gc.is_some());
 
         let st_after = client.admin_status().await.unwrap();
         let demo_after = st_after.projects.iter().find(|p| p.project == "demo").unwrap();
         assert_eq!(demo_after.total_cache_bytes, 0);
         assert!(st_after.last_gc.is_some());
+
+        // 4. POST /v2/admin/prune with delete_project=true removes the retired project directory!
+        let del = client.admin_prune(&AdminPruneRequest {
+            project: "demo".into(), cache_name: None, run_gc: true, delete_project: true,
+        }).await.unwrap();
+        assert!(del.project_deleted);
+        let st_deleted = client.admin_status().await.unwrap();
+        assert!(st_deleted.projects.iter().all(|p| p.project != "demo"), "deleted project must vanish from admin status");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

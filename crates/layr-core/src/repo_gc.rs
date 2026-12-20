@@ -484,7 +484,7 @@ impl Repo {
             complete_git_mark &= collect_git_tree_oids_parallel(&self.pool, &git_root_trees, live_git);
             let mut q5 = conn.prepare("SELECT tree_id FROM cache_entries")?;
             for r in q5.query_map([], |r| r.get::<_, String>(0))? {
-                if let Ok(tid) = ObjectId::from_hex(&r?) && self.pool.blob_path(&tid).exists()
+                if let Ok(tid) = ObjectId::from_hex(&r?) && self.pool.has_blob(&tid)
                     && !collect_cache_tree_oids(&self.pool, &tid, live_blobs, &mut visited_cache_trees)
                 {
                     complete_blob_mark = false;
@@ -493,7 +493,7 @@ impl Repo {
             let mut q6 = conn.prepare("SELECT object_id FROM action_cache UNION ALL SELECT object_id FROM run_logs
                 UNION ALL SELECT value FROM run_logs, json_each(report, '$.artifacts')")?;
             for r in q6.query_map([], |r| r.get::<_, String>(0))? {
-                if let Ok(oid) = ObjectId::from_hex(&r?) && self.pool.blob_path(&oid).exists() {
+                if let Ok(oid) = ObjectId::from_hex(&r?) && self.pool.has_blob(&oid) {
                     live_blobs.insert(oid);
                 }
             }
@@ -997,14 +997,14 @@ fn collect_git_tree_oids_parallel(pool: &ObjectPool, roots: &HashSet<GitOid>, ou
 fn collect_cache_tree_oids(pool: &ObjectPool, id: &ObjectId, out: &mut HashSet<ObjectId>, visited: &mut HashSet<ObjectId>) -> bool {
     if !visited.insert(*id) { return true; }
     out.insert(*id);
-    if !pool.blob_path(id).exists() { return false; }
+    if !pool.has_blob(id) { return false; }
     let Ok(raw) = pool.get_blob(id) else { return false; };
     let Ok(tree) = Tree::decode(&raw) else { return false; };
     let mut complete = true;
     for e in tree.entries.values() {
         if let Some(sub) = e.object_id {
             if e.kind == EntryKind::Dir { complete &= collect_cache_tree_oids(pool, &sub, out, visited); }
-            else if pool.blob_path(&sub).exists() { out.insert(sub); }
+            else if pool.has_blob(&sub) { out.insert(sub); }
         }
     }
     complete

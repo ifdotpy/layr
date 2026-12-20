@@ -50,7 +50,7 @@ use tokio::sync::oneshot;
 /// Prevents OOM DoS from untrusted or corrupt `raw_len` headers before calling `ObjectPool::put_blob_raw_frame`.
 pub const MAX_NETWORK_FRAME_RAW_LEN: u64 = 64 * 1024 * 1024;
 const MAX_BATCH_GET_BYTES: usize = 48 * 1024 * 1024;
-const POOL_STATS_CACHE_TTL: Duration = Duration::from_secs(5);
+const POOL_STATS_CACHE_TTL: Duration = Duration::from_secs(300);
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
 pub const BATCH_MAGIC: &[u8; 4] = b"LBP1";
@@ -1057,7 +1057,9 @@ struct ServerMetrics {
 
 impl ServerMetrics {
     fn new() -> Self { Self::default() }
-    fn invalidate_pool_stats(&self) { *self.pool_stats_cache.lock().unwrap_or_else(|e| e.into_inner()) = None; }
+    fn record_stored(&self, count: u64, bytes: u64) {
+        if let Some((_, b, sz)) = self.pool_stats_cache.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { *b += count; *sz += bytes; }
+    }
     async fn pool_stats(&self, pool: ObjectPool) -> (u64, u64) {
         if let Some((at, blobs, bytes)) = *self.pool_stats_cache.lock().unwrap_or_else(|e| e.into_inner())
             && at.elapsed() < POOL_STATS_CACHE_TTL { return (blobs, bytes); }
@@ -1410,7 +1412,7 @@ async fn dispatch_request(
             gc.pin_objects(&parsed_blobs.iter().map(|(id, _)| *id).collect::<Vec<_>>(), &parsed_git.iter().map(|(id, _)| *id).collect::<Vec<_>>());
             Ok::<_, HttpError>((nb, ng))
         }).await.map_err(|e| HttpError::internal(anyhow!("objects/batch-put task panicked: {e}")))??;
-        state.metrics.invalidate_pool_stats();
+        state.metrics.record_stored((stored_blobs + stored_git) as u64, body_bytes.len() as u64);
         return Ok(json_response(StatusCode::OK, &serde_json::json!({ "stored_blobs": stored_blobs, "stored_git": stored_git, "skipped": 0 })));
     }
 
@@ -1470,7 +1472,7 @@ async fn dispatch_request(
                     state.gc.pin_objects(&[], &[git_oid]);
                     ("oid", git_oid.to_hex())
                 };
-                state.metrics.invalidate_pool_stats();
+                state.metrics.record_stored(1, body_bytes.len() as u64);
                 return Ok(json_response(StatusCode::OK, &serde_json::json!({ "stored": true, key: val })));
             }
             _ => return Err(HttpError::new(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")),
@@ -1519,7 +1521,7 @@ async fn dispatch_request(
                         return Err(HttpError::bad_request(format!("action payload digest mismatch: header={expected_oid} computed={stored_oid}")));
                     }
                     state.gc.pin_objects(&[stored_oid], &[]);
-                    state.metrics.invalidate_pool_stats();
+                    state.metrics.record_stored(1, body_bytes.len() as u64);
                     let repo = open_or_init_repo(project, &peer)?;
                     let (now, stored_len) = (layr_core::now_unix(), body_bytes.len() as i64);
                     repo.db.write(|tx| {

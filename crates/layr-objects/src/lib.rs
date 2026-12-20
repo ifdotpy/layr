@@ -4,6 +4,7 @@ pub mod fsutil;
 pub mod git_codec;
 pub mod id;
 pub mod mountinfo;
+pub mod pack;
 pub mod pool;
 pub mod reflink;
 
@@ -14,6 +15,10 @@ pub use git_codec::{
     GitCommitData, GitObjKind, GitTreeEntry,
 };
 pub use id::{GitOid, ObjectId};
+pub use pack::{
+    PackCompactReport, PackGcReport, PackStore, DEFAULT_COMPACT_BUDGET_BYTES,
+    DEFAULT_MIN_PACK_BLOBS, PACK_TARGET_BYTES,
+};
 pub use pool::{
     decode_and_verify_blob_frame, ChunkManifest, DecodedBlobFrame, EntryKind, GcReport,
     GcSweepPlan, ObjectPool, ReadThroughFetcher, Tree, TreeEntry,
@@ -420,6 +425,48 @@ mod tests {
         let rep5 = pool.sweep_unreferenced(&live, &HashSet::new(), Duration::ZERO).unwrap();
         assert_eq!(rep5.deleted_objects, 1);
         assert!(!pool.has_blob(&orphan3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_store_compacts_raw_blobs_preserves_private_and_gcs_dead_packs() {
+        let dir = tmp_dir("pack-store");
+        let pool = ObjectPool::open(&dir).unwrap();
+        let reader_pool = ObjectPool::open(&dir).unwrap();
+
+        let b1 = pool.put_raw_chunk(b"packed-blob-one-aaaaaaaa").unwrap();
+        let b2 = pool.put_raw_chunk(b"packed-blob-two-bbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+        let b3 = pool.put_raw_chunk(b"packed-blob-three-cccccccccccccccccccccccccccc").unwrap();
+        let priv_blob = pool.put_encrypted_blob(b"secret-private-ciphertext").unwrap();
+        let manifest = pool.put_chunked_manifest(100, vec![b1, b2, b3]).unwrap();
+
+        let live: HashSet<ObjectId> = [manifest, b1, b2, b3, priv_blob].into_iter().collect();
+        let compact = pool.compact_loose_raw_blobs(&live, 0, 1).unwrap();
+        assert_eq!(compact.packs_written, 1);
+        assert_eq!(compact.blobs_packed, 3, "only non-private RAW1 blobs must be packed");
+        assert_eq!(compact.loose_removed, 3);
+
+        // Loose copies removed for b1..b3; private blob & CHK1 manifest remain loose!
+        assert!(!pool.blob_path(&b1).exists() && !pool.blob_path(&b2).exists());
+        assert!(pool.blob_path(&priv_blob).exists(), "private 0600 blob must remain loose");
+        assert!(pool.blob_path(&manifest).exists(), "CHK1 manifest must remain loose");
+
+        // Second already-open ObjectPool instance discovers the new pack automatically via refresh_if_changed!
+        assert!(reader_pool.has_blob(&b1));
+        assert_eq!(reader_pool.get_blob(&b2).unwrap(), b"packed-blob-two-bbbbbbbbbbbbbbbbbbbbbbbb");
+        assert_eq!(reader_pool.get_blob(&b3).unwrap(), b"packed-blob-three-cccccccccccccccccccccccccccc");
+
+        // GC with only b1 live (>50% dead bytes in pack) repacks b1 and frees b2+b3!
+        let only_b1: HashSet<ObjectId> = [b1, priv_blob].into_iter().collect();
+        let rep = pool.sweep_unreferenced(&only_b1, &HashSet::new(), Duration::ZERO).unwrap();
+        assert!(rep.deleted_objects >= 2, "dead packed blobs must be reclaimed via repack: {rep:?}");
+        assert!(pool.has_blob(&b1) && !pool.has_blob(&b2) && !pool.has_blob(&b3));
+        assert_eq!(pool.get_blob(&b1).unwrap(), b"packed-blob-one-aaaaaaaa");
+
+        // GC with nothing live drops the remaining packfile completely in O(1)!
+        let rep2 = pool.sweep_unreferenced(&HashSet::new(), &HashSet::new(), Duration::ZERO).unwrap();
+        assert!(rep2.deleted_objects >= 1);
+        assert!(!pool.has_blob(&b1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

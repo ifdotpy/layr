@@ -988,6 +988,9 @@ enum PeerCmd {
         cache: Option<String>,
         #[arg(long)]
         gc: bool,
+        /// Delete the entire project directory on the peer (use for retired projects)
+        #[arg(long)]
+        delete_project: bool,
     },
 }
 
@@ -1628,7 +1631,9 @@ fn run_cli(cli: Cli) -> Result<i32> {
             PeerCmd::Grant { peer_id, caps } => cmd_net::cmd_peer_grant(&ctx, peer_id, caps)?,
             PeerCmd::Status { peer } => cmd_net::cmd_peer_admin_status(&ctx, peer)?,
             PeerCmd::Gc { peer } => cmd_net::cmd_peer_admin_gc(&ctx, peer)?,
-            PeerCmd::Prune { project, peer, cache, gc } => cmd_net::cmd_peer_admin_prune(&ctx, peer, project, cache, gc)?,
+            PeerCmd::Prune { project, peer, cache, gc, delete_project } => {
+                cmd_net::cmd_peer_admin_prune(&ctx, peer, project, cache, gc, delete_project)?
+            }
         },
         Cmd::Clone {
             source,
