@@ -253,10 +253,16 @@ pub fn percent_encode(s: &str) -> String {
     out
 }
 
-pub fn percent_decode(s: &str) -> String {
+fn percent_decode_with(s: &str, plus_as_space: bool) -> String {
     let (bytes, mut out, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0);
     while i < bytes.len() {
+        if bytes[i] == b'+' && plus_as_space {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'%' && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit() && bytes[i + 2].is_ascii_hexdigit()
             && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
             && let Ok(v) = u8::from_str_radix(hex, 16)
         {
@@ -270,12 +276,17 @@ pub fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-pub fn parse_query(query: &str) -> std::collections::BTreeMap<String, String> {
-    query.split('&').filter(|p| !p.is_empty()).map(|pair| {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        (percent_decode(k), percent_decode(v))
-    }).collect()
+pub fn percent_decode(s: &str) -> String { percent_decode_with(s, false) }
+
+fn parse_query_with(query: &str, plus_as_space: bool) -> std::collections::BTreeMap<String, String> {
+    query.split('&').filter_map(|pair| pair.split_once('='))
+        .map(|(k, v)| (percent_decode_with(k, plus_as_space), percent_decode_with(v, plus_as_space)))
+        .collect()
 }
+
+pub fn parse_query(query: &str) -> std::collections::BTreeMap<String, String> { parse_query_with(query, false) }
+
+pub fn parse_query_form(query: &str) -> std::collections::BTreeMap<String, String> { parse_query_with(query, true) }
 
 /// Blocking HTTP/1.1 JSON request/response exchange over any local `Read + Write` stream.
 /// When `verify_content_length` is true, requires a matching `Content-Length` header.
@@ -364,5 +375,36 @@ mod tests {
             assert!(!FileStatKey::of(&std::fs::metadata(&file).unwrap()).before(&marker));
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn percent_query_and_http1_exchange_roundtrip() {
+        assert_eq!(percent_encode("a+b c~ü"), "a%2Bb%20c~%C3%BC");
+        assert_eq!(percent_decode("a+b%2B%20%+1%ZZ"), "a+b+ %+1%ZZ");
+        let q = parse_query("k=a+b&k&p=c%2Bd");
+        assert_eq!(q.get("k").map(String::as_str), Some("a+b"));
+        assert_eq!(q.get("p").map(String::as_str), Some("c+d"));
+        let qf = parse_query_form("a=x+y&b=x%2By");
+        assert_eq!(qf.get("a").map(String::as_str), Some("x y"));
+        assert_eq!(qf.get("b").map(String::as_str), Some("x+y"));
+
+        struct MockStream { written: Vec<u8>, resp: std::io::Cursor<Vec<u8>> }
+        impl std::io::Read for MockStream {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> { self.resp.read(buf) }
+        }
+        impl std::io::Write for MockStream {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { self.written.extend_from_slice(buf); Ok(buf.len()) }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let mut s = MockStream { written: Vec::new(), resp: std::io::Cursor::new(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()) };
+        let (code, body) = http1_exchange(&mut s, "POST", "/x", Some("tok"), b"{}", true).unwrap();
+        assert_eq!((code, body), (200, b"ok".to_vec()));
+        assert!(String::from_utf8_lossy(&s.written).contains("Authorization: Bearer tok\r\n"));
+        let mut bad = MockStream { written: Vec::new(), resp: std::io::Cursor::new(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nok".to_vec()) };
+        assert!(http1_exchange(&mut bad, "GET", "/x", None, b"", true).is_err());
+        let mut eof = MockStream { written: Vec::new(), resp: std::io::Cursor::new(b"HTTP/1.1 200 OK\r\n\r\nok".to_vec()) };
+        assert!(http1_exchange(&mut eof, "GET", "/x", None, b"", true).is_err());
+        let mut eof2 = MockStream { written: Vec::new(), resp: std::io::Cursor::new(b"HTTP/1.1 200 OK\r\n\r\nok".to_vec()) };
+        assert_eq!(http1_exchange(&mut eof2, "GET", "/x", None, b"", false).unwrap(), (200, b"ok".to_vec()));
     }
 }

@@ -329,9 +329,26 @@ fn verify_unbumpable_cargo_binary_dep_rerun_manifest_and_ninja_edges() {
         cache.join(format!("debug/.fingerprint/app-{H2}")),
         cache.join("debug/.fingerprint/clean-1111111111111111"),
     );
-    for u in [&u_bin, &u_rerun, &u_clean] { fs::create_dir_all(u).unwrap(); }
+    let u_app_bs = cache.join("debug/.fingerprint/app-3333333333333333");
+    for u in [&u_bin, &u_rerun, &u_clean, &u_app_bs] { fs::create_dir_all(u).unwrap(); }
+    fs::create_dir_all(cache.join("debug/deps")).unwrap();
+    fs::create_dir_all(cache.join("debug/build/app-3333333333333333")).unwrap();
+    fs::write(new_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
+    fs::write(new_ws.join("crates/chain/Cargo.toml"), "[package]\nname = \"chain\"\n").unwrap();
+    fs::write(new_ws.join("crates/app/Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
+    fs::write(cache.join(format!("debug/deps/libchain-{H1}.d")), "libchain.rlib: crates/chain/src/lib.rs\n").unwrap();
+    fs::write(cache.join("debug/build/app-3333333333333333/build-script-build.d"), "bs: crates/app/build.rs\n").unwrap();
+    let app_h: u64 = 0x0807_0605_0403_0201;
+    let mut app_bin = Vec::new();
+    app_bin.extend_from_slice(&1u32.to_le_bytes()); app_bin.extend_from_slice(b"\xff\x01");
+    app_bin.extend_from_slice(&1u32.to_le_bytes()); app_bin.push(0); push_str(&mut app_bin, "build.rs"); app_bin.push(0);
+    app_bin.extend_from_slice(&0u32.to_le_bytes());
+    fs::write(u_app_bs.join("dep-build-script-build"), &app_bin).unwrap();
+    fs::write(u_app_bs.join("build-script-build"), format!("{:016x}", app_h.swap_bytes())).unwrap();
     fs::write(u_bin.join("dep-lib-chain"), &bin).unwrap();
-    fs::write(u_rerun.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["assets"]}}]}"#).unwrap();
+    fs::write(u_rerun.join("run-build-script-b.json"), format!(
+        r#"{{"local":[{{"RerunIfChanged":{{"paths":["assets"]}}}}],"deps":[[0,"build_script_build",false,{app_h}]]}}"#
+    )).unwrap();
     fs::write(u_clean.join("lib-clean.json"), r#"{"local":[{"Precalculated":"0.6.2"}]}"#).unwrap();
     let ctx = RelocateContext { old_root: Some(old_ws.clone()), new_root: new_ws.clone(), cache_dir: cache.clone(), cache_rel_path: "target".into(), baseline_mtime: 100, origin: None };
 
@@ -720,4 +737,95 @@ fn real_cargo_per_unit_scoping_and_unrelated_symlink() {
     std::os::unix::fs::symlink("../../shared/target.txt", ws.join("crates/beta/escape.txt")).unwrap();
     let w2 = CargoAdapter.verify_unbumpable(&ctx, &["shared/target.txt".into()], &[]).unwrap();
     assert!(!w2.is_empty(), "package-scoped symlink in beta must invalidate real Cargo beta unit");
+
+    // Empty `[workspace]` under an unrelated directory alias (`alias -> fixtures`) stays warm.
+    fs::create_dir_all(ws.join("fixtures")).unwrap();
+    fs::write(ws.join("fixtures/Cargo.toml"), "[workspace]\n").unwrap();
+    std::os::unix::fs::symlink("fixtures", ws.join("alias")).unwrap();
+    let w3 = CargoAdapter.verify_unbumpable(&ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(w3.is_empty(), "unrelated alias to empty [workspace] must stay warm: {w3:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn real_cargo_nested_ws_symlinked_roots_links_and_skipped_dir() {
+    use super::{CacheAdapter, CargoAdapter, RelocateContext};
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+    let run_cargo = |dir: &Path, target: &Path, args: &[&str]| {
+        let st = std::process::Command::new("cargo").args(args).current_dir(dir)
+            .env("CARGO_TARGET_DIR", target).env("CARGO_INCREMENTAL", "0").status().unwrap();
+        assert!(st.success(), "cargo {args:?} failed in {}", dir.display());
+    };
+
+    // 1. Subdirectory workspace sharing repo-root target (no root Cargo.toml) MUST fail closed.
+    let r1 = Cleanup(std::env::temp_dir().join(format!("layr-cargo-nested-{}", rand::random::<u64>())));
+    let (repo, nested, target) = (r1.0.join("repo"), r1.0.join("repo/nested"), r1.0.join("repo/target"));
+    for d in ["nested/src", "shared1"] { fs::create_dir_all(repo.join(d)).unwrap(); }
+    fs::write(repo.join("shared1/input.txt"), "OLD").unwrap();
+    std::os::unix::fs::symlink("../shared1", nested.join("data")).unwrap();
+    fs::write(nested.join("Cargo.toml"), "[package]\nname = \"foo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    fs::write(nested.join("build.rs"), "fn main() { println!(\"cargo:rerun-if-changed=data/input.txt\"); }\n").unwrap();
+    fs::write(nested.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    run_cargo(&nested, &target, &["check", "--offline"]);
+    let ctx1 = RelocateContext { old_root: None, new_root: repo, cache_dir: target, cache_rel_path: "target".into(), baseline_mtime: 100, origin: None };
+    let w1 = CargoAdapter.verify_unbumpable(&ctx1, &["shared1/input.txt".into()], &[]).unwrap();
+    assert!(!w1.is_empty(), "nested workspace without root Cargo.toml must fail closed");
+
+    // 2. Symlinked workspace member -> external pkg + external symlinked path dep + node_modules glob.
+    let r2 = Cleanup(std::env::temp_dir().join(format!("layr-cargo-sympkg-{}", rand::random::<u64>())));
+    let (ws, deep_m, deep_d, links) = (r2.0.join("ws"), r2.0.join("deep/ext_m"), r2.0.join("deep/ext_d"), r2.0.join("links"));
+    for d in ["crates/watched_dir", "shared", "node_modules", "crates/nm_app/src"] { fs::create_dir_all(ws.join(d)).unwrap(); }
+    for d in [&deep_m, &deep_d] { fs::create_dir_all(d.join("src")).unwrap(); }
+    fs::create_dir_all(&links).unwrap();
+    fs::write(ws.join("shared/secret.txt"), "v1").unwrap();
+    std::os::unix::fs::symlink("../../shared/secret.txt", ws.join("crates/watched_dir/link.txt")).unwrap();
+    std::os::unix::fs::symlink(&deep_m, ws.join("crates/ext_member")).unwrap();
+    std::os::unix::fs::symlink(&deep_d, links.join("ext_link")).unwrap();
+    std::os::unix::fs::symlink("../crates/nm_app", ws.join("node_modules/alias")).unwrap();
+    fs::write(deep_m.join("Cargo.toml"), "[package]\nname = \"ext_m\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    fs::write(deep_m.join("build.rs"), "fn main() { println!(\"cargo:rerun-if-changed=../watched_dir\"); }\n").unwrap();
+    fs::write(deep_m.join("src/lib.rs"), "pub fn m() {}\n").unwrap();
+    fs::write(deep_d.join("Cargo.toml"), "[package]\nname = \"ext_d\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    fs::write(deep_d.join("build.rs"), "fn main() { println!(\"cargo:rerun-if-changed=../../ws/shared/secret.txt\"); }\n").unwrap();
+    fs::write(deep_d.join("src/lib.rs"), "pub fn e() {}\n").unwrap();
+    fs::write(ws.join("crates/nm_app/Cargo.toml"), format!(
+        "[package]\nname = \"nm_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\next_d = {{ path = \"{}\" }}\n",
+        links.join("ext_link").display()
+    )).unwrap();
+    fs::write(ws.join("crates/nm_app/build.rs"), "fn main() { println!(\"cargo:rerun-if-changed=../crates/watched_dir\"); }\n").unwrap();
+    fs::write(ws.join("crates/nm_app/src/lib.rs"), "pub fn n() { ext_d::e(); }\n").unwrap();
+    fs::write(ws.join("Cargo.toml"), "[workspace]\nresolver = \"2\"\nmembers = [\"crates/ext_*\", \"node_modules/alias*\"]\n").unwrap();
+    run_cargo(&ws, &ws.join("target"), &["check", "--offline", "--workspace"]);
+    let ctx2 = RelocateContext { old_root: None, new_root: ws.clone(), cache_dir: ws.join("target"), cache_rel_path: "target".into(), baseline_mtime: 100, origin: None };
+    let w2 = CargoAdapter.verify_unbumpable(&ctx2, &["shared/secret.txt".into()], &[]).unwrap();
+    assert!(!w2.is_empty(), "symlinked pkg root and node_modules glob must fail closed");
+    // All 3 packages (ext_m, ext_d, nm_app) must have their run-build-script fingerprints removed!
+    let mut left_runs = Vec::new();
+    let mut stack = vec![ws.join("target")];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() { stack.push(p); }
+            else if e.file_name().to_str().is_some_and(|n| n.starts_with("run-build-script-")) { left_runs.push(p); }
+        }
+    }
+    assert!(left_runs.is_empty(), "every symlinked/node_modules build script must be invalidated, left: {left_runs:?}");
+
+    // 3. Build script depending on a `links` crate stays warm on unrelated change, invalidates on own change.
+    let r3 = Cleanup(std::env::temp_dir().join(format!("layr-cargo-links-{}", rand::random::<u64>())));
+    let ws3 = r3.0.join("ws");
+    for d in ["sys/src", "wrap/src", "other"] { fs::create_dir_all(ws3.join(d)).unwrap(); }
+    fs::write(ws3.join("Cargo.toml"), "[workspace]\nresolver = \"2\"\nmembers = [\"sys\", \"wrap\"]\n").unwrap();
+    fs::write(ws3.join("sys/Cargo.toml"), "[package]\nname = \"sys\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"zzfoo\"\n").unwrap();
+    fs::write(ws3.join("sys/build.rs"), "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }\n").unwrap();
+    fs::write(ws3.join("sys/src/lib.rs"), "").unwrap();
+    fs::write(ws3.join("wrap/Cargo.toml"), "[package]\nname = \"wrap\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nsys = { path = \"../sys\" }\n").unwrap();
+    fs::write(ws3.join("wrap/build.rs"), "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }\n").unwrap();
+    fs::write(ws3.join("wrap/src/lib.rs"), "").unwrap();
+    fs::write(ws3.join("other/unrelated.txt"), "x").unwrap();
+    run_cargo(&ws3, &ws3.join("target"), &["build", "--offline", "--workspace"]);
+    let ctx3 = RelocateContext { old_root: None, new_root: ws3.clone(), cache_dir: ws3.join("target"), cache_rel_path: "target".into(), baseline_mtime: 100, origin: None };
+    assert!(CargoAdapter.verify_unbumpable(&ctx3, &["other/unrelated.txt".into()], &[]).unwrap().is_empty(), "links-dep build script must stay warm");
+    assert!(!CargoAdapter.verify_unbumpable(&ctx3, &["wrap/build.rs".into()], &[]).unwrap().is_empty(), "links-dep build script must invalidate on own build.rs");
 }

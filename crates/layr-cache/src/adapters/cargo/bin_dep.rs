@@ -103,7 +103,6 @@ pub(super) fn cargo_binary_dep_hits(
     data: &[u8],
     wctx: &super::watch::WatchCtx<'_>,
     unit_root: Option<&super::watch::PkgRoot>,
-    strict_unproved: bool,
     dir_cache: &mut std::collections::HashMap<PathBuf, Option<String>>,
 ) -> Result<Option<String>> {
     let entries = parse_cargo_binary_dep(data).ok_or_else(|| anyhow::anyhow!("unsupported Cargo binary dep-info"))?;
@@ -113,17 +112,15 @@ pub(super) fn cargo_binary_dep_hits(
         }
         let p = std::str::from_utf8(&data[range])?;
         if kind == BinDepKind::Package && !Path::new(p).is_absolute() {
-            if let Some(root) = unit_root {
-                if let Some(u) = super::watch::root_rel_hits(root, p, wctx, dir_cache) {
-                    return Ok(Some(u));
-                }
-                continue;
-            }
-            if strict_unproved {
+            let Some(root) = unit_root else {
                 return Ok(Some(wctx.unbumpable[0].clone()));
+            };
+            if let Some(u) = super::watch::root_rel_hits(root, p, wctx, dir_cache) {
+                return Ok(Some(u));
             }
+            continue;
         }
-        if let Some(u) = dep_matches_unbumpable(p, wctx.root, wctx.new_prefix, wctx.old_prefix, wctx.ws_rel, wctx.unbumpable, kind == BinDepKind::Package) {
+        if let Some(u) = dep_matches_unbumpable(p, wctx.root, wctx.new_prefix, wctx.old_prefix, wctx.ws_rel, wctx.unbumpable, false) {
             return Ok(Some(u.to_owned()));
         }
         if kind == BinDepKind::Absolute && Path::new(p).is_absolute() && let Some(u) = super::watch::trace_abs_hit(p, wctx, dir_cache) {

@@ -163,8 +163,9 @@ pub fn cmd_cache_save_ext4(ctx: &CliCtx, cache_name: String, image_path: PathBuf
     let rev_out = Command::new("git").arg("-C").arg(&workspace).args(["rev-parse", "HEAD"]).output().context("git rev-parse HEAD")?;
     if !rev_out.status.success() { bail!("git rev-parse HEAD failed in {}", workspace.display()); }
     let commit_oid = String::from_utf8_lossy(&rev_out.stdout).trim().to_string();
-    let (baseline, now) = (now_unix().saturating_sub(2).max(1), now_unix());
+    let baseline = now_unix().saturating_sub(2).max(1);
     let rep = build_raw_ext4_tree_to_pool(&image_path, baseline, DEFAULT_IMAGE_CHUNK_SIZE, &repo.pool)?;
+    let now = now_unix();
     let plat = PlatformKey::for_adapter("noop");
     layr_cache::CacheManager::record_entry(&repo, &layr_cache::CacheEntryRecord {
         commit_oid: commit_oid.clone(), cache_name: cache_name.clone(), os: plat.os, arch: plat.arch,

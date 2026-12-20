@@ -169,6 +169,7 @@ impl CacheAdapter for CargoAdapter {
         let mut warnings = Vec::new();
         let mut broken = broken.into_inner().unwrap_or_else(|e| e.into_inner());
         broken.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        let fp_map = (!broken.is_empty()).then(|| index_classic_fingerprints(&work));
         let mut invalidated = HashSet::new();
         let mut corrupt_details = Vec::new();
         for (path, kind, problem) in broken {
@@ -176,7 +177,7 @@ impl CacheAdapter for CargoAdapter {
             let units = if kind == CargoFileKind::Timestamp {
                 path.parent().filter(|p| p.starts_with(&ctx.cache_dir)).map(|p| vec![p.to_path_buf()]).unwrap_or_default()
             } else {
-                cargo_unit_fingerprints(&ctx.cache_dir, &path)
+                cargo_unit_fingerprints(&ctx.cache_dir, &path, fp_map.as_ref().unwrap())
             };
             if units.is_empty() {
                 warnings.push(format!("left {file} unchanged: {problem}"));
@@ -246,7 +247,8 @@ impl CacheAdapter for CargoAdapter {
             ws_rel: ws_rel.as_deref(),
             unbumpable: &all_links,
         };
-        let (unit_roots, strict_unproved) = collect_cargo_unit_roots(&wctx, &ctx.cache_dir, &work);
+        let fp_by_profile_hash = index_classic_fingerprints(&work);
+        let unit_roots = collect_cargo_unit_roots(&wctx, &ctx.cache_dir, &work, &fp_by_profile_hash);
         let mut dir_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
         let mut checked_deps = 0usize;
         let mut hits: Vec<(Vec<PathBuf>, String, String, bool)> = Vec::new();
@@ -259,16 +261,16 @@ impl CacheAdapter for CargoAdapter {
                     checked_deps += 1;
                     let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
                     if let Some(u) = dep_info_hits(&text, &ctx.new_root, &new_prefix, old_prefix.as_deref(), ws_rel.as_deref(), unbumpable) {
-                        hits.push((cargo_unit_fingerprints(&ctx.cache_dir, path), path.display().to_string(), u.to_owned(), false));
+                        hits.push((cargo_unit_fingerprints(&ctx.cache_dir, path, &fp_by_profile_hash), path.display().to_string(), u.to_owned(), false));
                     } else if let Some(u) = dep_info_hits(&text, &ctx.new_root, &new_prefix, old_prefix.as_deref(), ws_rel.as_deref(), bumped_links) {
                         let target_in_dep = target_already_in_dep(&ctx.new_root, u, &text, &new_prefix, old_prefix.as_deref(), ws_rel.as_deref());
-                        hits.push((cargo_unit_fingerprints(&ctx.cache_dir, path), path.display().to_string(), u.to_owned(), target_in_dep));
+                        hits.push((cargo_unit_fingerprints(&ctx.cache_dir, path, &fp_by_profile_hash), path.display().to_string(), u.to_owned(), target_in_dep));
                     }
                 }
                 CargoFileKind::FingerprintJson => {
                     let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
                     let val: Value = serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
-                    if let Some(u) = fingerprint_json_hits(&val, &wctx, unit_root, strict_unproved, &mut dir_cache) {
+                    if let Some(u) = fingerprint_json_hits(&val, &wctx, unit_root, &mut dir_cache) {
                         let mut units = path.parent().map(|p| vec![p.to_path_buf()]).unwrap_or_default();
                         // Invalidating a build-script run unit must also invalidate its package's compiled units
                         // so updated `cargo:rustc-env` / cfg outputs are rebuilt on the very first build.
@@ -281,7 +283,7 @@ impl CacheAdapter for CargoAdapter {
                 CargoFileKind::Timestamp if fname.starts_with("dep-") => {
                     checked_deps += 1;
                     let raw = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-                    let hit = match cargo_binary_dep_hits(&raw, &wctx, unit_root, strict_unproved, &mut dir_cache) {
+                    let hit = match cargo_binary_dep_hits(&raw, &wctx, unit_root, &mut dir_cache) {
                         Ok(hit) => hit,
                         Err(_) => Some(all_links[0].clone()),
                     };
@@ -419,10 +421,29 @@ fn collect_cargo_metadata_files(
     Ok(())
 }
 
+fn index_classic_fingerprints(work: &[(PathBuf, CargoFileKind)]) -> HashMap<(PathBuf, String), Option<PathBuf>> {
+    let mut map: HashMap<(PathBuf, String), Option<PathBuf>> = HashMap::new();
+    for (path, kind) in work {
+        if *kind == CargoFileKind::Entry
+            && let Some(parent) = path.parent()
+            && parent.file_name().is_some_and(|n| n == ".fingerprint")
+            && let Some(profile) = parent.parent()
+            && let Some((_, h)) = path.file_name().and_then(|n| n.to_str()).and_then(split_cargo_unit_hash)
+        {
+            map.entry((profile.to_path_buf(), h.to_owned()))
+                .and_modify(|cur| { if cur.as_deref() != Some(path.as_path()) { *cur = None; } })
+                .or_insert(Some(path.clone()));
+        }
+    }
+    map
+}
+
 /// The single fingerprint directory of a 1-to-1 unit dep-info file (`out/*.d`,
 /// `build/<pkg>-<hash>/*.d`, `deps/*-<hash>.d`, `examples/*-<hash>.d`), excluding aggregate
 /// profile `.d` files (`<profile>/lib<crate>.d`).
-fn unit_dep_fingerprint_dir(cache_dir: &Path, path: &Path) -> Option<PathBuf> {
+pub(super) fn unit_dep_fingerprint_dir_with_map(
+    cache_dir: &Path, path: &Path, fp_by_profile_hash: &HashMap<(PathBuf, String), Option<PathBuf>>,
+) -> Option<PathBuf> {
     let parent = path.parent()?;
     let parent_name = parent.file_name()?.to_str()?;
     // Cargo 1.100: build/<pkg>/<hash>/out/<crate>-<hash>.d
@@ -435,23 +456,21 @@ fn unit_dep_fingerprint_dir(cache_dir: &Path, path: &Path) -> Option<PathBuf> {
         return grandparent.parent().map(|p| p.join(".fingerprint").join(parent_name)).filter(|p| p.is_dir() && p.starts_with(cache_dir));
     }
     // Classic: deps/<crate>-<hash>.d and examples/<name>-<hash>.d.
-    if matches!(parent_name, "deps" | "examples") {
-        let (_, hash) = path.file_stem()?.to_str().and_then(split_cargo_unit_hash)?;
-        let rd = fs::read_dir(grandparent.join(".fingerprint")).ok()?;
-        let mut units = rd.filter_map(|e| {
-            let e = e.ok()?;
-            (e.file_name().to_str().and_then(split_cargo_unit_hash).map(|(_, h)| h) == Some(hash)).then(|| e.path())
-        });
-        let unit = units.next()?;
-        return (units.next().is_none() && unit.starts_with(cache_dir)).then_some(unit);
+    if matches!(parent_name, "deps" | "examples")
+        && let Some((_, hash)) = path.file_stem().and_then(|s| s.to_str()).and_then(split_cargo_unit_hash)
+    {
+        return fp_by_profile_hash.get(&(grandparent.to_path_buf(), hash.to_owned())).and_then(Clone::clone)
+            .filter(|u| u.starts_with(cache_dir));
     }
     None
 }
 
 /// The fingerprint directory(ies) of the Cargo unit(s) that wrote the dep-info file `path`.
 /// Removing them makes Cargo rebuild those units (and their dependents) and nothing else.
-fn cargo_unit_fingerprints(cache_dir: &Path, path: &Path) -> Vec<PathBuf> {
-    if let Some(unit) = unit_dep_fingerprint_dir(cache_dir, path) { return vec![unit]; }
+fn cargo_unit_fingerprints(
+    cache_dir: &Path, path: &Path, fp_by_profile_hash: &HashMap<(PathBuf, String), Option<PathBuf>>,
+) -> Vec<PathBuf> {
+    if let Some(unit) = unit_dep_fingerprint_dir_with_map(cache_dir, path, fp_by_profile_hash) { return vec![unit]; }
     let Some(parent) = path.parent() else { return Vec::new() };
     // Aggregate profile dep-info `<profile>/lib<crate>.d` or `<profile>/<bin>.d`: map to matching units.
     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {

@@ -130,7 +130,7 @@ pub fn debug_freeze_with_managed(
         file_count += rep.manifest.file_count;
 
         if let Some(ref remote_url) = spec.remote_url {
-            if let Some(client) = crate::block_store::peer_client_from_cfg(&cfg, remote_url, Some(std::time::Duration::from_secs(30))).ok().flatten() {
+            if let Some(client) = crate::block_store::peer_client_from_cfg(&cfg, remote_url, Some(std::time::Duration::from_secs(120))).ok().flatten() {
                 crate::block_store::push_tree_closure_to_peer(pool, client, rep.tree_id, None)?;
             }
         }

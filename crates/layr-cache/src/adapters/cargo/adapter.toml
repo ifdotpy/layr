@@ -2,8 +2,6 @@
 display = "Cargo / rustc"
 aliases = ["cargo", "rust"]
 program_aliases = { rust = "cargo" }
-default_paths = ["target"]
-default_path_alias = "cargo"
 canary_channel = "rustup"
 parses_formats = true
 format_versions = []

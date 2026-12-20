@@ -6,7 +6,7 @@
 //! zero polling and removes the socket file cleanly.
 
 use crate::{parse_layers_json, parse_layers_value, ProjectState};
-use layr_objects::fsutil::parse_query;
+use layr_objects::fsutil::parse_query_form;
 use layr_vfs_core::overlap::{collect_line_overlaps, collect_line_who_else};
 use layr_vfs_core::{LayerSpec, LineConfig, LineVfs, VfsError};
 use serde::{Deserialize, Serialize};
@@ -635,7 +635,7 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
             }
         }
         ("GET", "/_host/overlaps") => {
-            let Some(line) = parse_query(&req.query).remove("line").filter(|s| !s.is_empty()) else {
+            let Some(line) = parse_query_form(&req.query).remove("line").filter(|s| !s.is_empty()) else {
                 return HttpResponse::error(400, "missing 'line' query param");
             };
             let siblings = state.project.list_lines().into_iter()
@@ -646,7 +646,7 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
             HttpResponse::json(200, &serde_json::json!({ "overlaps": overlaps }))
         }
         ("GET", "/_host/who-else") => {
-            let rel_path = parse_query(&req.query).remove("path").unwrap_or_default();
+            let rel_path = parse_query_form(&req.query).remove("path").unwrap_or_default();
             let lines = state.project.list_lines().into_iter().filter_map(|l| state.project.line(&l).map(|v| (l, v)));
             let (covered_lines, dirty_lines, lower_by_line) = collect_line_who_else(lines, &rel_path);
             HttpResponse::json(200, &serde_json::json!({
@@ -654,7 +654,7 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
             }))
         }
         ("GET", "/_host/fsmonitor") => {
-            let params = parse_query(&req.query);
+            let params = parse_query_form(&req.query);
             let line = params.get("line").cloned().unwrap_or_default();
             if line.is_empty() {
                 return HttpResponse::error(400, "missing 'line' query parameter");

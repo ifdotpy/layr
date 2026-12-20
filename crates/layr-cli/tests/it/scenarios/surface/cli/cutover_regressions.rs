@@ -22,6 +22,10 @@ fn cli_regression_attar_164_cutover_defects() {
     //    enforced automatically by direct `layr merge` into protected `main`!
     layr_ok(&home, Some(&main_dir), &["config", "set", "check.fast", "test -f ok.flag"]);
     layr_ok(&home, Some(&main_dir), &["protect", "main", "--require", "fast"]);
+    let prot_list = layr_ok(&home, Some(&main_dir), &["protect"]);
+    assert!(prot_list.contains("main") && prot_list.contains("fast"), "protect list: {prot_list}");
+    let prot_cfg = layr_ok(&home, Some(&main_dir), &["config", "get", "protect.main"]);
+    assert!(prot_cfg.contains("fast"), "config get protect.main: {prot_cfg}");
 
     // Run `--check fast` on base (no ok.flag) -> MUST find check.fast and exit non-zero (NOT "not defined"!)
     let run_fail = run_layr(&home, Some(&main_dir), &["run", "--check", "fast", "@"]);

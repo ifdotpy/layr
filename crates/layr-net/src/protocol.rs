@@ -1277,7 +1277,9 @@ async fn dispatch_request(
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| path.clone());
-    let query = layr_objects::fsutil::parse_query(uri.query().unwrap_or(""));
+    let query: BTreeMap<String, String> = uri.query().unwrap_or("")
+        .split('&').filter_map(|p| p.split_once('='))
+        .map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
     let headers = req.headers().clone();
 
     let body_bytes = req

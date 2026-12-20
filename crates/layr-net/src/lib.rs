@@ -2026,6 +2026,9 @@ mod tests {
             snap_future.commits.is_empty(),
             "since_ts cursor must filter out older commits"
         );
+        repo_srv.create_private_layer("team%41", vec![".env*".into()]).unwrap();
+        let snap_pct = client.get_project_meta("proj", Some(&["team%41".into()]), false).await.unwrap();
+        assert_eq!(snap_pct.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), vec!["team%41"]);
 
         server.shutdown();
     }

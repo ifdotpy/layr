@@ -1,8 +1,6 @@
 # Sharded adapter specification for `node` (folder name is the adapter ID).
 display = "Node / pnpm / npm / yarn / bun"
 aliases = ["npm", "pnpm", "yarn", "bun", "node"]
-default_paths = ["node_modules"]
-default_path_alias = "npm"
 lockfile_alias = "node"
 canary_channel = "pnpm"
 parses_formats = true
