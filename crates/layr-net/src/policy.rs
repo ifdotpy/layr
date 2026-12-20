@@ -184,48 +184,48 @@ impl StorePolicy {
         Ok(AdminStatusResponse { pool_blobs, pool_bytes, policy: self.clone(), projects, last_gc })
     }
 
-    /// Execute one full policy-enforced GC cycle under `gc_coord` exclusive lock.
+    /// Execute one full policy-enforced GC cycle without stalling concurrent peer handlers.
     pub async fn run_gc_cycle(&self, home: PathBuf, gc_coord: &GcCoordinator) -> Result<AdminGcResponse> {
-        let policy = self.clone();
-        let grace = Duration::from_secs(policy.gc_grace_secs);
+        let _serial = gc_coord.lock_gc_serial().await;
+        let (policy, grace) = (self.clone(), Duration::from_secs(self.gc_grace_secs));
         let pin_ttl = grace.max(Duration::from_secs(1800));
-        gc_coord.run_exclusive(pin_ttl, move |pinned_blobs, pinned_git| -> Result<AdminGcResponse> {
-            let mut pruned_entries = prune_home_cache_entries(&home, policy.keep_cache_entries)?;
-            if policy.max_action_cache_bytes > 0 {
-                pruned_entries += prune_home_action_cache(&home, policy.max_action_cache_bytes)?;
+        let (h_meta, p_meta) = (home.clone(), policy.clone());
+        let mut pruned_entries = tokio::task::spawn_blocking(move || -> Result<usize> {
+            let mut n = prune_home_cache_entries(&h_meta, p_meta.keep_cache_entries)?;
+            if p_meta.max_action_cache_bytes > 0 { n += prune_home_action_cache(&h_meta, p_meta.max_action_cache_bytes)?; }
+            if p_meta.max_project_bytes > 0 { n += prune_over_project_quota(&h_meta, p_meta.max_project_bytes)?; }
+            Ok(n)
+        }).await.map_err(|e| anyhow!("GC metadata prune panicked: {e}"))??;
+        let mut rep = gc_coord.run_nonblocking_sweep(&home, grace, pin_ttl).await?;
+        let mut corrupt_pruned = 0usize;
+        if rep.scanned_objects == 0 {
+            let ((_, pb, _), h) = (gc_coord.snapshot_pins(pin_ttl), home.clone());
+            corrupt_pruned = tokio::task::spawn_blocking(move || Repo::prune_corrupt_cache_entries(&h, grace, &pb))
+                .await.map_err(|e| anyhow!("GC corrupt prune panicked: {e}"))??;
+            if corrupt_pruned > 0 {
+                pruned_entries += corrupt_pruned;
+                rep = gc_coord.run_nonblocking_sweep(&home, grace, pin_ttl).await?;
             }
-            if policy.max_project_bytes > 0 {
-                pruned_entries += prune_over_project_quota(&home, policy.max_project_bytes)?;
-            }
-            let mut rep = Repo::gc_all_projects_with_pins(&home, grace, pinned_blobs, pinned_git)?;
-            let mut corrupt_pruned = 0usize;
-            if rep.scanned_objects == 0 {
-                corrupt_pruned = Repo::prune_corrupt_cache_entries(&home, grace, pinned_blobs)?;
-                if corrupt_pruned > 0 {
-                    pruned_entries += corrupt_pruned;
-                    rep = Repo::gc_all_projects_with_pins(&home, grace, pinned_blobs, pinned_git)?;
+        }
+        if policy.max_pool_bytes > 0 && rep.kept_bytes > policy.max_pool_bytes {
+            let h = home.clone();
+            let mut freed_meta = tokio::task::spawn_blocking(move || prune_home_action_cache(&h, 0))
+                .await.map_err(|e| anyhow!("GC action prune panicked: {e}"))??;
+            while rep.kept_bytes > policy.max_pool_bytes {
+                if freed_meta == 0 {
+                    let h = home.clone();
+                    if !tokio::task::spawn_blocking(move || prune_oldest_home_cache_entry_keeping_one(&h))
+                        .await.map_err(|e| anyhow!("GC oldest prune panicked: {e}"))?? { break; }
                 }
+                pruned_entries += freed_meta.max(1);
+                freed_meta = 0;
+                rep = gc_coord.run_nonblocking_sweep(&home, grace, pin_ttl).await?;
             }
-            if policy.max_pool_bytes > 0 && rep.kept_bytes > policy.max_pool_bytes {
-                let mut freed_meta = prune_home_action_cache(&home, 0)?;
-                while rep.kept_bytes > policy.max_pool_bytes {
-                    if freed_meta == 0 && !prune_oldest_home_cache_entry_keeping_one(&home)? {
-                        break;
-                    }
-                    pruned_entries += freed_meta.max(1);
-                    freed_meta = 0;
-                    rep = Repo::gc_all_projects_with_pins(&home, grace, pinned_blobs, pinned_git)?;
-                }
-            }
-            Ok(AdminGcResponse {
-                pruned_entries,
-                corrupt_pruned,
-                scanned_objects: rep.scanned_objects,
-                deleted_objects: rep.deleted_objects,
-                freed_bytes: rep.freed_bytes,
-                kept_bytes: rep.kept_bytes,
-            })
-        }).await
+        }
+        Ok(AdminGcResponse {
+            pruned_entries, corrupt_pruned, scanned_objects: rep.scanned_objects,
+            deleted_objects: rep.deleted_objects, freed_bytes: rep.freed_bytes, kept_bytes: rep.kept_bytes,
+        })
     }
 }
 

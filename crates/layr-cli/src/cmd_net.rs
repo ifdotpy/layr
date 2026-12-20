@@ -245,13 +245,15 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
                         _ = pstate.watermark_notify.notified() => {},
                         _ = notify.notified() => break,
                     }
+                    let gc_t0 = std::time::Instant::now();
                     match pstate.policy.run_gc_cycle(home.clone(), &gc_coord).await {
                         Ok(rep) => {
                             pstate.record_gc(&rep);
                             eprintln!(
-                                "Background GC: pruned {} entries (corrupt {}), scanned {} objects, deleted {}, freed {:.2} MiB (kept {:.2} MiB)",
+                                "Background GC: pruned {} entries (corrupt {}), scanned {} objects, deleted {}, freed {:.2} MiB (kept {:.2} MiB) in {:.2}s",
                                 rep.pruned_entries, rep.corrupt_pruned, rep.scanned_objects,
                                 rep.deleted_objects, mib(rep.freed_bytes), mib(rep.kept_bytes),
+                                gc_t0.elapsed().as_secs_f64(),
                             );
                         }
                         Err(e) => eprintln!("Background GC error: {e:#}"),

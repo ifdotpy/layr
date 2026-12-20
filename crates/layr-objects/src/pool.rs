@@ -26,6 +26,8 @@ const MIN_BLOB_FRAME_LEN: u64 = 16;
 const MIN_GIT_OBJECT_LEN: u64 = 8;
 /// `stat_index/*.tsv`: `dev ino size mtime mtime_ns ctime ctime_ns oid path` per trusted file.
 const STAT_INDEX_HEADER: &str = "#v2";
+const RAW_LEAF_INDEX_MAGIC: &[u8; 8] = b"RAWIDX1\0";
+const RAW_LEAF_INDEX_NAME: &str = ".gc-raw-index";
 
 /// True only when `path` is a regular file with at least `min_len` bytes, so truncated or
 /// zero-byte leftovers from a crash / read-only remount are never silently deduplicated against.
@@ -796,6 +798,180 @@ impl ObjectPool {
         self.sweep_unreferenced_opts(live_blobs, live_git, grace, true, true)
     }
 
+    /// Load the cached set of verified `RAW1` leaf blob IDs (`objects/.gc-raw-index`).
+    fn load_raw_leaf_index(&self) -> HashSet<ObjectId> {
+        let Ok(bytes) = fs::read(self.root.join(RAW_LEAF_INDEX_NAME)) else { return HashSet::new(); };
+        let Some(body) = bytes.strip_prefix(RAW_LEAF_INDEX_MAGIC) else { return HashSet::new(); };
+        if !body.len().is_multiple_of(32) { return HashSet::new(); }
+        body.chunks_exact(32).map(|c| ObjectId(c.try_into().unwrap())).collect()
+    }
+
+    fn save_raw_leaf_index(&self, ids: &HashSet<ObjectId>) {
+        let mut buf = Vec::with_capacity(RAW_LEAF_INDEX_MAGIC.len() + ids.len() * 32);
+        buf.extend_from_slice(RAW_LEAF_INDEX_MAGIC);
+        for id in ids { buf.extend_from_slice(&id.0); }
+        let tmp = self.root.join("tmp").join(format!(
+            "rawidx-{}-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos(), rand::random::<u32>(),
+        ));
+        if fs::write(&tmp, &buf).is_ok() && fs::rename(&tmp, self.root.join(RAW_LEAF_INDEX_NAME)).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+
+    /// Transitively expand `CHK1` manifests reachable from `live_blobs` without decompressing
+    /// or hashing `RAW1` leaf blobs. Returns `None` (fail-closed) on any read/verify error.
+    pub fn expand_live_blobs(&self, live_blobs: &HashSet<ObjectId>) -> Option<HashSet<ObjectId>> {
+        let known_raw = self.load_raw_leaf_index();
+        self.expand_live_blobs_with_index(live_blobs, &known_raw).map(|(all, _)| all)
+    }
+
+    fn expand_live_blobs_with_index(
+        &self,
+        live_blobs: &HashSet<ObjectId>,
+        known_raw: &HashSet<ObjectId>,
+    ) -> Option<(HashSet<ObjectId>, HashSet<ObjectId>)> {
+        use std::io::Read;
+        let (mut all, mut frontier) = (live_blobs.clone(), live_blobs.iter().copied().collect::<Vec<_>>());
+        let (mut newly_raw, mut ok) = (HashSet::new(), true);
+        while !frontier.is_empty() && ok {
+            let batch: Result<Vec<(ObjectId, bool, Vec<ObjectId>)>> = frontier.par_iter().map(|id| {
+                let mut file = fs::File::open(self.blob_path(id))?;
+                let len = file.metadata()?.len();
+                if len < MIN_BLOB_FRAME_LEN { bail!("truncated object frame for {id}"); }
+                let mut magic = [0u8; 4];
+                file.read_exact(&mut magic)?;
+                match &magic {
+                    b"RAW1" => Ok((*id, true, Vec::new())),
+                    b"CHK1" => {
+                        let mut frame = Vec::with_capacity(len as usize);
+                        frame.extend_from_slice(&magic);
+                        file.read_to_end(&mut frame)?;
+                        match decode_and_verify_blob_frame(id, &frame)? {
+                            DecodedBlobFrame::Chunked(m) => Ok((*id, false, m.chunks)),
+                            DecodedBlobFrame::Raw(_) => Ok((*id, true, Vec::new())),
+                        }
+                    }
+                    _ => bail!("unknown object magic in {id}"),
+                }
+            }).collect();
+            match batch {
+                Ok(results) => {
+                    frontier.clear();
+                    for (id, is_raw, chunks) in results {
+                        if is_raw { newly_raw.insert(id); } else {
+                            for cid in chunks {
+                                if all.insert(cid) && !known_raw.contains(&cid) { frontier.push(cid); }
+                            }
+                        }
+                    }
+                }
+                Err(_) => { ok = false; }
+            }
+        }
+        ok.then_some((all, newly_raw))
+    }
+
+    fn scan_bucket_dir<K: Send + Eq + std::hash::Hash + Copy>(
+        &self,
+        subdir: &str,
+        require_prefix2: bool,
+        min_valid_len: u64,
+        grace: Duration,
+        parse_key: &(dyn Fn(&str, &str) -> Option<K> + Sync),
+        is_live: &(dyn Fn(&K) -> bool + Sync),
+    ) -> Option<(u64, u64, Vec<K>, Vec<(K, PathBuf, u64)>)> {
+        let now = SystemTime::now();
+        let dir = self.root.join(subdir);
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) { return None; }
+        let mut buckets = Vec::new();
+        for entry in fs::read_dir(&dir).ok()? {
+            let b = entry.ok()?;
+            let ft = b.file_type().ok()?;
+            if ft.is_symlink() { return None; }
+            if ft.is_dir() { buckets.push(b); }
+        }
+        let parts: Vec<_> = buckets.par_iter().map(|b| {
+            let prefix = b.file_name().to_string_lossy().into_owned();
+            if require_prefix2 && prefix.len() != 2 { return (0u64, 0u64, Vec::new(), Vec::new()); }
+            let Ok(files) = fs::read_dir(b.path()) else { return (0, 0, Vec::new(), Vec::new()); };
+            let (mut sc, mut kp, mut valid, mut dead) = (0u64, 0u64, Vec::new(), Vec::new());
+            for f in files.flatten() {
+                let path = f.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+                if meta.file_type().is_symlink() || !meta.is_file() { continue; }
+                let fname = f.file_name().to_string_lossy().into_owned();
+                let Some(key) = parse_key(&prefix, &fname) else { continue };
+                let len = meta.len();
+                if min_valid_len > 0 && len >= min_valid_len { valid.push(key); }
+                sc += 1;
+                if is_live(&key) { kp += len; continue; }
+                let age = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).unwrap_or_default();
+                if age >= grace { dead.push((key, path, len)); } else { kp += len; }
+            }
+            (sc, kp, valid, dead)
+        }).collect();
+        let (mut sc, mut kp) = (0u64, 0u64);
+        let mut valid = Vec::with_capacity(parts.iter().map(|p| p.2.len()).sum());
+        let mut dead = Vec::new();
+        for (b_sc, b_kp, b_v, b_d) in parts { sc += b_sc; kp += b_kp; valid.extend(b_v); dead.extend(b_d); }
+        Some((sc, kp, valid, dead))
+    }
+
+    /// Non-destructive mark-and-scan GC planner: identifies dead blobs/git objects older than
+    /// `grace` without unlinking them, so `PeerServer` can scan completely lock-free.
+    pub fn plan_sweep_unreferenced_opts(
+        &self,
+        live_blobs: &HashSet<ObjectId>,
+        live_git: &HashSet<GitOid>,
+        grace: Duration,
+        sweep_blobs: bool,
+        sweep_git: bool,
+    ) -> Result<GcSweepPlan> {
+        let mut plan = GcSweepPlan::default();
+        if sweep_blobs {
+            let known_raw = self.load_raw_leaf_index();
+            if let Some((expanded, newly_raw)) = self.expand_live_blobs_with_index(live_blobs, &known_raw)
+                && let Some((sc, kp, valid_vec, dead_blobs)) = self.scan_bucket_dir(
+                    "blobs", false, MIN_BLOB_FRAME_LEN, grace,
+                    &|_, name| ObjectId::from_hex(name).ok(),
+                    &|id| expanded.contains(id),
+                )
+            {
+                let valid_on_disk: HashSet<ObjectId> = valid_vec.into_iter().collect();
+                if expanded.iter().all(|id| valid_on_disk.contains(id)) {
+                    plan.scanned_objects += sc;
+                    plan.kept_bytes += kp;
+                    plan.dead_blobs = dead_blobs;
+                    let mut updated: HashSet<ObjectId> = known_raw.iter().copied().filter(|id| valid_on_disk.contains(id)).collect();
+                    let before = updated.len();
+                    updated.extend(newly_raw.into_iter().filter(|id| valid_on_disk.contains(id)));
+                    if updated.len() != known_raw.len() || updated.len() != before {
+                        self.save_raw_leaf_index(&updated);
+                    }
+                }
+            }
+        }
+        if sweep_git
+            && let Some((sc, kp, _, dead_git)) = self.scan_bucket_dir(
+                "git", true, 0, grace,
+                &|pfx, name| {
+                    if pfx.len() != 2 || name.len() != 38 { return None; }
+                    let mut hex_buf = [0u8; 40];
+                    hex_buf[..2].copy_from_slice(pfx.as_bytes());
+                    hex_buf[2..].copy_from_slice(name.as_bytes());
+                    std::str::from_utf8(&hex_buf).ok().and_then(|s| GitOid::from_hex(s).ok())
+                },
+                &|oid| live_git.contains(oid),
+            )
+        {
+            plan.scanned_objects += sc;
+            plan.kept_bytes += kp;
+            plan.dead_git = dead_git;
+        }
+        Ok(plan)
+    }
+
     /// Lock-free mark-and-sweep GC with optional blob/git sweep gates (disabled when any
     /// reachable private or Git tree could not be enumerated cleanly).
     pub fn sweep_unreferenced_opts(
@@ -806,105 +982,12 @@ impl ObjectPool {
         sweep_blobs: bool,
         sweep_git: bool,
     ) -> Result<GcReport> {
-        let now = SystemTime::now();
-        let mut report = GcReport::default();
-
-        // Expand chunk manifests transitively for all live blobs in parallel (fail-closed on any read/verify error).
-        let expanded: Option<HashSet<ObjectId>> = if sweep_blobs {
-            let mut all: HashSet<ObjectId> = live_blobs.iter().copied().collect();
-            let mut frontier: Vec<ObjectId> = live_blobs.iter().copied().collect();
-            let mut ok = true;
-            while !frontier.is_empty() && ok {
-                let batch: Result<Vec<Vec<ObjectId>>> = frontier
-                    .par_iter()
-                    .map(|id| {
-                        let frame = fs::read(self.blob_path(id))?;
-                        match decode_and_verify_blob_frame(id, &frame)? {
-                            DecodedBlobFrame::Raw(_) => Ok(Vec::new()),
-                            DecodedBlobFrame::Chunked(m) => {
-                                for cid in &m.chunks {
-                                    if !self.blob_path(cid).exists() {
-                                        bail!("missing chunk {cid} referenced by manifest {id}");
-                                    }
-                                }
-                                Ok(m.chunks)
-                            }
-                        }
-                    })
-                    .collect();
-                match batch {
-                    Ok(chunks) => {
-                        frontier.clear();
-                        for list in chunks {
-                            for cid in list {
-                                if all.insert(cid) { frontier.push(cid); }
-                            }
-                        }
-                    }
-                    Err(_) => { ok = false; }
-                }
-            }
-            ok.then_some(all)
-        } else {
-            None
-        };
-
-        let mut sweep_bucket_dir = |subdir: &str, require_prefix2: bool, is_live: &(dyn Fn(&str, &str) -> Option<bool> + Sync)| {
-            let dir = self.root.join(subdir);
-            if !fs::symlink_metadata(&dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) { return; }
-            let Ok(rd) = fs::read_dir(&dir) else { return };
-            let mut buckets = Vec::new();
-            for entry in rd {
-                let Ok(b) = entry else { return };
-                let Ok(ft) = b.file_type() else { return };
-                // Fail closed if any bucket entry is a symlink (prevents aliased bucket deletion).
-                if ft.is_symlink() { return; }
-                if ft.is_dir() { buckets.push(b); }
-            }
-            let (scanned, deleted, freed, kept) = buckets
-                .par_iter()
-                .map(|b| {
-                    let prefix = b.file_name().to_string_lossy().into_owned();
-                    if require_prefix2 && prefix.len() != 2 { return (0u64, 0u64, 0u64, 0u64); }
-                    let Ok(files) = fs::read_dir(b.path()) else { return (0, 0, 0, 0) };
-                    let (mut sc, mut del, mut fr, mut kp) = (0u64, 0u64, 0u64, 0u64);
-                    for f in files.flatten() {
-                        let Ok(meta) = fs::symlink_metadata(f.path()) else { continue };
-                        if meta.file_type().is_symlink() || !meta.is_file() { continue; }
-                        let fname = f.file_name().to_string_lossy().into_owned();
-                        let Some(live) = is_live(&prefix, &fname) else { continue };
-                        sc += 1;
-                        if live { kp += meta.len(); continue; }
-                        let age = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).unwrap_or_default();
-                        if age >= grace && fs::remove_file(f.path()).is_ok() {
-                            del += 1;
-                            fr += meta.len();
-                        } else {
-                            kp += meta.len();
-                        }
-                    }
-                    (sc, del, fr, kp)
-                })
-                .reduce(|| (0, 0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3));
-            report.scanned_objects += scanned;
-            report.deleted_objects += deleted;
-            report.freed_bytes += freed;
-            report.kept_bytes += kept;
-        };
-        if let Some(ref expanded) = expanded {
-            sweep_bucket_dir("blobs", false, &|_, name| ObjectId::from_hex(name).ok().map(|id| expanded.contains(&id)));
+        let plan = self.plan_sweep_unreferenced_opts(live_blobs, live_git, grace, sweep_blobs, sweep_git)?;
+        let mut rep = GcReport { scanned_objects: plan.scanned_objects, kept_bytes: plan.kept_bytes, ..Default::default() };
+        for path_len in plan.dead_blobs.into_iter().map(|(_, p, l)| (p, l)).chain(plan.dead_git.into_iter().map(|(_, p, l)| (p, l))) {
+            if fs::remove_file(&path_len.0).is_ok() { rep.deleted_objects += 1; rep.freed_bytes += path_len.1; } else { rep.kept_bytes += path_len.1; }
         }
-        if sweep_git {
-            sweep_bucket_dir("git", true, &|pfx, name| {
-                let mut hex_buf = [0u8; 40];
-                if pfx.len() != 2 || name.len() != 38 { return None; }
-                hex_buf[..2].copy_from_slice(pfx.as_bytes());
-                hex_buf[2..].copy_from_slice(name.as_bytes());
-                let s = std::str::from_utf8(&hex_buf).ok()?;
-                GitOid::from_hex(s).ok().map(|oid| live_git.contains(&oid))
-            });
-        }
-        Ok(report)
+        Ok(rep)
     }
 
     pub fn subdir_stats_readonly(root: &Path, sub: &str) -> (u64, u64) {
@@ -952,6 +1035,14 @@ impl ObjectPool {
         let (gc, gb) = self.subdir_stats("git");
         Ok((bc + gc, bb + gb))
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GcSweepPlan {
+    pub scanned_objects: u64,
+    pub kept_bytes: u64,
+    pub dead_blobs: Vec<(ObjectId, PathBuf, u64)>,
+    pub dead_git: Vec<(GitOid, PathBuf, u64)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

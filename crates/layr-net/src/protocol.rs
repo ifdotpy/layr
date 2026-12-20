@@ -1530,6 +1530,7 @@ async fn dispatch_request(
                         )?;
                         Ok(())
                     }).map_err(HttpError::internal)?;
+                    state.gc.note_metadata_commit();
                     return Ok(json_response(StatusCode::OK, &serde_json::json!({ "stored": true, "key": key, "object_id": stored_oid.to_hex() })));
                 }
                 _ => return Err(HttpError::new(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")),
@@ -1572,10 +1573,11 @@ async fn dispatch_request(
                     let repo = open_or_init_repo(project, &peer)?;
                     let source = format!("peer {} ({})", peer.name, layr_core::short_oid(&peer.peer_id));
                     let resp = apply_project_meta_checked(&repo, &push_req, Some(&peer), &source)?;
+                    state.gc.note_metadata_commit();
                     for why in &resp.refused_refs { eprintln!("layr peer: refused ref from {source} for '{project}': {why}"); }
                     if !push_req.cache_entries.is_empty() && state.policy.policy.max_pool_bytes > 0 {
-                        let (_, pool_bytes) = state.metrics.pool_stats(state.pool.clone()).await;
-                        state.policy.maybe_signal_watermark(pool_bytes);
+                        let st = state.clone();
+                        tokio::spawn(async move { st.policy.maybe_signal_watermark(st.metrics.pool_stats(st.pool.clone()).await.1); });
                     }
                     return Ok(json_response(StatusCode::OK, &resp));
                 }
