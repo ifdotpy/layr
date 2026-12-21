@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.18.1](https://github.com/ifdotpy/layr/compare/v2.18.0...v2.18.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **gc:** coordinate packfile GC with push_epoch, pins, and shared ObjectPool ([#538](https://github.com/ifdotpy/layr/issues/538)) ([50169a2](https://github.com/ifdotpy/layr/commit/50169a2672d6ad63cff106396f37b7c9366b9088))
+
 ## [2.18.0](https://github.com/ifdotpy/layr/compare/v2.17.3...v2.18.0) (2026-12-20)
 
 
