@@ -2,7 +2,7 @@ use crate::crypto::LayerKey;
 use crate::fsutil::{ctime_marker, has_trusted_ctime, FileStatKey, StatAt};
 use crate::git_codec::{decode_loose_git, encode_loose_git, GitObjKind};
 use crate::id::{GitOid, ObjectId};
-use crate::pack::{PackCompactReport, PackGcReport, PackStore};
+use crate::pack::{PackCompactReport, PackGcCandidate, PackGcReport, PackStore};
 use anyhow::{anyhow, bail, Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -185,6 +185,18 @@ impl ObjectPool {
 
     pub fn gc_packs(&self, live_blobs: &HashSet<ObjectId>, grace: Duration) -> Result<PackGcReport> {
         self.packs.gc_packs(live_blobs, grace)
+    }
+
+    pub fn plan_gc_packs(&self, live_blobs: &HashSet<ObjectId>, grace: Duration) -> (PackGcReport, Vec<PackGcCandidate>) {
+        self.packs.plan_gc_packs(live_blobs, grace)
+    }
+
+    pub fn write_repack_candidate(&self, cand: &PackGcCandidate) -> Result<bool> {
+        self.packs.write_repack_candidate(cand)
+    }
+
+    pub fn remove_pack_files(&self, name: &str) {
+        self.packs.remove_pack_files(name);
     }
 
     pub fn with_fetcher(mut self, fetcher: Arc<dyn ReadThroughFetcher>) -> Self {

@@ -1146,19 +1146,14 @@ struct ServerState {
 
 /// Live HTTP/1.1 + HTTP/2 Peer Server serving objects, metadata, pairing, and remote runs.
 pub struct PeerServer {
-    local_addr: SocketAddr,
-    gc: Arc<GcCoordinator>,
-    policy: Arc<crate::policy::StorePolicyState>,
-    pair_state: Option<Arc<PeerPairState>>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
-    task: Option<tokio::task::JoinHandle<()>>,
+    local_addr: SocketAddr, pool: ObjectPool, gc: Arc<GcCoordinator>,
+    policy: Arc<crate::policy::StorePolicyState>, pair_state: Option<Arc<PeerPairState>>,
+    shutdown_tx: Option<oneshot::Sender<()>>, task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl PeerServer {
     /// Bind and start serving Layr v2 peer endpoints on `listen_addr` (e.g. `"127.0.0.1:0"`).
-    pub async fn bind(
-        home: impl AsRef<Path>, listen_addr: &str, pair_state: Option<Arc<PeerPairState>>, remote_run_handler: Option<RemoteRunHandler>,
-    ) -> Result<Self> {
+    pub async fn bind(home: impl AsRef<Path>, listen_addr: &str, pair_state: Option<Arc<PeerPairState>>, remote_run_handler: Option<RemoteRunHandler>) -> Result<Self> {
         Self::bind_with_policy(home, listen_addr, pair_state, remote_run_handler, crate::policy::StorePolicy::default()).await
     }
 
@@ -1173,7 +1168,7 @@ impl PeerServer {
         let policy = Arc::new(crate::policy::StorePolicyState::new(store_policy));
         let listener = TcpListener::bind(listen_addr).await.with_context(|| format!("bind PeerServer on {listen_addr}"))?;
         let local_addr = listener.local_addr()?;
-        let state = Arc::new(ServerState { home, pool, gc: gc.clone(), policy: policy.clone(), pair_state: pair_state.clone(), remote_run_handler, metrics: ServerMetrics::new() });
+        let state = Arc::new(ServerState { home, pool: pool.clone(), gc: gc.clone(), policy: policy.clone(), pair_state: pair_state.clone(), remote_run_handler, metrics: ServerMetrics::new() });
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             loop {
@@ -1194,7 +1189,7 @@ impl PeerServer {
                 }
             }
         });
-        Ok(Self { local_addr, gc, policy, pair_state, shutdown_tx: Some(shutdown_tx), task: Some(task) })
+        Ok(Self { local_addr, pool, gc, policy, pair_state, shutdown_tx: Some(shutdown_tx), task: Some(task) })
     }
     pub fn local_addr(&self) -> SocketAddr { self.local_addr }
     pub fn http_url(&self) -> String { format!("http://{}", self.local_addr) }
@@ -1202,6 +1197,7 @@ impl PeerServer {
     pub fn pair_state(&self) -> Option<Arc<PeerPairState>> { self.pair_state.clone() }
     pub fn gc_coordinator(&self) -> Arc<GcCoordinator> { self.gc.clone() }
     pub fn policy_state(&self) -> Arc<crate::policy::StorePolicyState> { self.policy.clone() }
+    pub fn object_pool(&self) -> ObjectPool { self.pool.clone() }
     /// Gracefully stop accepting new connections.
     pub fn shutdown(mut self) { self.stop_inner(); }
     fn stop_inner(&mut self) {

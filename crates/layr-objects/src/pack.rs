@@ -36,9 +36,20 @@ struct PackFile {
     mtime: SystemTime,
 }
 
+#[derive(Clone, Debug)]
+pub struct PackGcCandidate {
+    pub name: String,
+    pub size_bytes: u64,
+    pub live_bytes: u64,
+    pub dead_ids: Vec<ObjectId>,
+    pub surviving: Vec<(ObjectId, u64, u32)>,
+    file: Arc<File>,
+}
+
 #[derive(Default)]
 struct PackState {
     dir_mtime: Option<SystemTime>,
+    idx_count: usize,
     packs: Vec<PackFile>,
     index: HashMap<ObjectId, PackLoc>,
     total_bytes: u64,
@@ -89,6 +100,7 @@ impl PackStore {
             .filter(|p| p.extension().is_some_and(|e| e == "idx"))
             .collect();
         idx_files.sort();
+        let idx_count = idx_files.len();
         for idx_path in idx_files {
             let Some(stem) = idx_path.file_stem().and_then(|s| s.to_str()) else { continue };
             let pack_path = self.root.join(format!("{stem}.pack"));
@@ -126,13 +138,19 @@ impl PackStore {
             }
         }
         *self.state.write().unwrap_or_else(|e| e.into_inner()) =
-            PackState { dir_mtime, packs, index, total_bytes };
+            PackState { dir_mtime, idx_count, packs, index, total_bytes };
     }
 
     pub fn refresh_if_changed(&self) -> bool {
         let cur = fs::metadata(&self.root).ok().and_then(|m| m.modified().ok());
-        let same = self.state.read().unwrap_or_else(|e| e.into_inner()).dir_mtime == cur;
-        if same {
+        let (prev_mtime, prev_count) = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            (st.dir_mtime, st.idx_count)
+        };
+        let cur_count = fs::read_dir(&self.root)
+            .map(|rd| rd.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "idx")).count())
+            .unwrap_or(prev_count);
+        if prev_mtime == cur && prev_count == cur_count {
             return false;
         }
         self.reload();
@@ -299,75 +317,89 @@ impl PackStore {
         Ok(report)
     }
 
+    /// Read-only phase of packfile GC: scans loaded packs without mutating disk and returns
+    /// base counters for untouched packs plus drop/repack candidates for lock-coordinated commit.
+    pub fn plan_gc_packs(&self, live_blobs: &HashSet<ObjectId>, grace: Duration) -> (PackGcReport, Vec<PackGcCandidate>) {
+        self.refresh_if_changed();
+        let now = SystemTime::now();
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut by_pack: Vec<Vec<(ObjectId, u64, u32)>> = vec![Vec::new(); st.packs.len()];
+        for (&id, &loc) in &st.index {
+            by_pack[loc.pack_idx].push((id, loc.offset, loc.len));
+        }
+        let mut report = PackGcReport::default();
+        let mut candidates = Vec::new();
+        for (i, p) in st.packs.iter().enumerate() {
+            let old_enough = now.duration_since(p.mtime).unwrap_or_default() >= grace;
+            let (mut surviving, mut dead_ids, mut dead_b) = (Vec::new(), Vec::new(), 0u64);
+            for (id, off, len) in by_pack[i].drain(..) {
+                if live_blobs.contains(&id) {
+                    surviving.push((id, off, len));
+                } else {
+                    dead_ids.push(id);
+                    dead_b += len as u64;
+                }
+            }
+            report.scanned_objects += surviving.len() as u64 + dead_ids.len() as u64;
+            let live_bytes: u64 = surviving.iter().map(|(_, _, l)| *l as u64).sum();
+            if !old_enough || dead_ids.is_empty() || (!surviving.is_empty() && dead_b <= live_bytes) {
+                report.kept_bytes += p.size_bytes;
+                continue;
+            }
+            candidates.push(PackGcCandidate {
+                name: p.name.clone(),
+                size_bytes: p.size_bytes,
+                live_bytes,
+                dead_ids,
+                surviving,
+                file: p.file.clone(),
+            });
+        }
+        (report, candidates)
+    }
+
+    /// Additive lock-free repack helper: writes surviving frames of `cand` into a new immutable
+    /// packfile without removing the old pack. Returns `Ok(true)` when ready to unlink the old pack.
+    pub fn write_repack_candidate(&self, cand: &PackGcCandidate) -> Result<bool> {
+        if cand.surviving.is_empty() {
+            return Ok(true);
+        }
+        let mut items = Vec::with_capacity(cand.surviving.len());
+        for &(id, off, len) in &cand.surviving {
+            let Ok(frame) = read_exact_at_file(&cand.file, off, len as usize) else {
+                return Ok(false);
+            };
+            items.push((id, frame));
+        }
+        Ok(self.write_pack(&items).is_ok())
+    }
+
+    /// Unlink `{name}.idx` and `{name}.pack` from disk. Call `reload()` after batch removals.
+    pub fn remove_pack_files(&self, name: &str) {
+        let _ = fs::remove_file(self.root.join(format!("{name}.idx")));
+        let _ = fs::remove_file(self.root.join(format!("{name}.pack")));
+    }
+
     /// Reclaim dead space inside packfiles: drops 100%-dead packs older than `grace` in O(1),
     /// and repacks packs with >50% dead bytes into fresh immutable packs before removing old ones.
     pub fn gc_packs(&self, live_blobs: &HashSet<ObjectId>, grace: Duration) -> Result<PackGcReport> {
-        self.refresh_if_changed();
-        let now = SystemTime::now();
-        let plan: Vec<(String, Arc<File>, u64, bool, Vec<(ObjectId, u64, u32)>, u64, u64)> = {
-            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-            let mut by_pack: Vec<Vec<(ObjectId, u64, u32)>> = vec![Vec::new(); st.packs.len()];
-            for (&id, &loc) in &st.index {
-                by_pack[loc.pack_idx].push((id, loc.offset, loc.len));
-            }
-            st.packs
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let old_enough = now.duration_since(p.mtime).unwrap_or_default() >= grace;
-                    let (mut live, mut dead_n, mut dead_b) = (Vec::new(), 0u64, 0u64);
-                    for (id, off, len) in by_pack[i].drain(..) {
-                        if live_blobs.contains(&id) {
-                            live.push((id, off, len));
-                        } else {
-                            dead_n += 1;
-                            dead_b += len as u64;
-                        }
-                    }
-                    (p.name.clone(), p.file.clone(), p.size_bytes, old_enough, live, dead_n, dead_b)
-                })
-                .collect()
-        };
-
-        let mut report = PackGcReport::default();
+        let (mut report, candidates) = self.plan_gc_packs(live_blobs, grace);
         let mut changed = false;
-        for (name, file, size_bytes, old_enough, live, dead_n, dead_b) in plan {
-            let total_n = live.len() as u64 + dead_n;
-            report.scanned_objects += total_n;
-            if !old_enough || dead_n == 0 {
-                report.kept_bytes += size_bytes;
-                continue;
-            }
-            let live_b: u64 = live.iter().map(|(_, _, l)| *l as u64).sum();
-            if live.is_empty() {
-                let _ = fs::remove_file(self.root.join(format!("{name}.idx")));
-                let _ = fs::remove_file(self.root.join(format!("{name}.pack")));
-                report.deleted_objects += dead_n;
-                report.freed_bytes += size_bytes;
-                report.packs_removed += 1;
-                changed = true;
-            } else if dead_b > live_b {
-                let mut surviving = Vec::with_capacity(live.len());
-                let mut read_ok = true;
-                for (id, off, len) in live {
-                    match read_exact_at_file(&file, off, len as usize) {
-                        Ok(frame) => surviving.push((id, frame)),
-                        Err(_) => { read_ok = false; break; }
-                    }
-                }
-                if read_ok && self.write_pack(&surviving).is_ok() {
-                    let _ = fs::remove_file(self.root.join(format!("{name}.idx")));
-                    let _ = fs::remove_file(self.root.join(format!("{name}.pack")));
-                    report.deleted_objects += dead_n;
-                    report.freed_bytes += size_bytes.saturating_sub(live_b);
-                    report.kept_bytes += live_b;
-                    report.packs_repacked += 1;
-                    changed = true;
+        for cand in candidates {
+            if self.write_repack_candidate(&cand)? {
+                self.remove_pack_files(&cand.name);
+                report.deleted_objects += cand.dead_ids.len() as u64;
+                if cand.surviving.is_empty() {
+                    report.freed_bytes += cand.size_bytes;
+                    report.packs_removed += 1;
                 } else {
-                    report.kept_bytes += size_bytes;
+                    report.freed_bytes += cand.size_bytes.saturating_sub(cand.live_bytes);
+                    report.kept_bytes += cand.live_bytes;
+                    report.packs_repacked += 1;
                 }
+                changed = true;
             } else {
-                report.kept_bytes += size_bytes;
+                report.kept_bytes += cand.size_bytes;
             }
         }
         if changed {

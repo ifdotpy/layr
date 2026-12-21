@@ -16,7 +16,7 @@ pub use git_codec::{
 };
 pub use id::{GitOid, ObjectId};
 pub use pack::{
-    PackCompactReport, PackGcReport, PackStore, DEFAULT_COMPACT_BUDGET_BYTES,
+    PackCompactReport, PackGcCandidate, PackGcReport, PackStore, DEFAULT_COMPACT_BUDGET_BYTES,
     DEFAULT_MIN_PACK_BLOBS, PACK_TARGET_BYTES,
 };
 pub use pool::{

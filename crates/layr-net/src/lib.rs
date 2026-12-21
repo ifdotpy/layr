@@ -3468,4 +3468,62 @@ mod tests {
         assert!(!srv_pool.has_blob(&pinned_blob));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn nonblocking_gc_protects_packed_blobs_under_pins_and_concurrent_push() {
+        let dir = std::env::temp_dir().join(format!("layr-net-pack-gc-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home_srv = dir.join("srv");
+        let _cfg_srv = GlobalConfig::load_or_init(&home_srv).unwrap();
+        let srv_pool = ObjectPool::open(home_srv.join("objects")).unwrap();
+
+        let b_keep = srv_pool.put_blob(b"packed-keep-blob-11111111").unwrap();
+        let b_race = srv_pool.put_blob(b"packed-race-blob-222222222222222222222222222222").unwrap();
+        let live: std::collections::HashSet<_> = [b_keep, b_race].into_iter().collect();
+        let compact = srv_pool.compact_loose_raw_blobs(&live, 0, 1).unwrap();
+        assert_eq!(compact.packs_written, 1);
+
+        // Case 1: b_race is pinned by an in-flight probe/upload; pack GC must keep it intact.
+        let gc = GcCoordinator::new();
+        gc.pin_objects(&[b_race], &[]);
+        let rep = gc
+            .run_nonblocking_sweep_with_pool(
+                &home_srv,
+                Some(&srv_pool),
+                std::time::Duration::ZERO,
+                std::time::Duration::from_secs(1800),
+            )
+            .await
+            .unwrap();
+        assert!(srv_pool.has_blob(&b_race), "pinned packed blob must survive GC: {rep:?}");
+        assert_eq!(srv_pool.get_blob(&b_race).unwrap(), b"packed-race-blob-222222222222222222222222222222");
+
+        // Case 2: concurrent read_owned() handler pins b_race and bumps push_epoch right before
+        // pack unlink acquires the write lock — pack unlink must abort without losing b_race!
+        let gc2 = GcCoordinator::new();
+        let handler_guard = gc2.read_owned().await;
+        let gc2_clone = std::sync::Arc::new(gc2);
+        let sweep_gc = gc2_clone.clone();
+        let sweep_home = home_srv.clone();
+        let sweep_pool = srv_pool.clone();
+        let sweep_task = tokio::spawn(async move {
+            sweep_gc
+                .run_nonblocking_sweep_with_pool(
+                    &sweep_home,
+                    Some(&sweep_pool),
+                    std::time::Duration::ZERO,
+                    std::time::Duration::from_secs(1800),
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        gc2_clone.pin_objects(&[b_race], &[]);
+        gc2_clone.note_metadata_commit();
+        drop(handler_guard);
+        let rep2 = sweep_task.await.unwrap();
+        assert!(srv_pool.has_blob(&b_race), "concurrently pushed/pinned packed blob must survive GC: {rep2:?}");
+        assert_eq!(srv_pool.get_blob(&b_race).unwrap(), b"packed-race-blob-222222222222222222222222222222");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
