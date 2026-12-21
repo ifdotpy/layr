@@ -104,15 +104,25 @@ impl GcCoordinator {
     }
 
     /// Non-blocking cross-project GC sweep: mark & scan run without holding the handler write
-    /// lock, and dead files are unlinked in small batches (`UNLINK_BATCH_SIZE`) under brief
-    /// write locks after re-checking `pins` and `push_epoch`.
+    /// lock, and dead files / packs are unlinked in small batches under brief write locks after
+    /// re-checking `pins` and `push_epoch`.
     pub async fn run_nonblocking_sweep(&self, home: &Path, grace: Duration, pin_ttl: Duration) -> Result<GcReport> {
+        self.run_nonblocking_sweep_with_pool(home, None, grace, pin_ttl).await
+    }
+
+    pub async fn run_nonblocking_sweep_with_pool(
+        &self,
+        home: &Path,
+        shared_pool: Option<&ObjectPool>,
+        grace: Duration,
+        pin_ttl: Duration,
+    ) -> Result<GcReport> {
         let (mut epoch_before, pb, pg) = self.snapshot_pins(pin_ttl);
         let h_plan = home.to_path_buf();
         let plan = tokio::task::spawn_blocking(move || Repo::plan_gc_all_projects_with_pins(&h_plan, grace, &pb, &pg))
             .await.map_err(|e| anyhow!("GC plan task panicked: {e}"))??;
         let mut report = GcReport { scanned_objects: plan.scanned_objects, kept_bytes: plan.kept_bytes, ..Default::default() };
-        let (mut dead_blobs, mut dead_git, expanded_live) =
+        let (mut dead_blobs, mut dead_git, mut expanded_live) =
             (plan.dead_blobs, plan.dead_git, plan.expanded_live_blobs);
         while !dead_blobs.is_empty() || !dead_git.is_empty() {
             if self.push_epoch.load(Ordering::Acquire) != epoch_before {
@@ -122,6 +132,7 @@ impl GcCoordinator {
                     let (lb, lg, b_ok, g_ok) = Repo::collect_all_projects_live_objects(&h, None, &pb, &pg)?;
                     Ok((b_ok.then(|| ObjectPool::open(h.join("objects")).ok().and_then(|p| p.expand_live_blobs(&lb))).flatten(), g_ok.then_some(lg)))
                 }).await.map_err(|e| anyhow!("GC recheck panicked: {e}"))??;
+                expanded_live = live_b.clone();
                 retain_dead(&mut dead_blobs, live_b, &mut report.kept_bytes);
                 retain_dead(&mut dead_git, live_g, &mut report.kept_bytes);
                 epoch_before = next_epoch;
@@ -144,18 +155,52 @@ impl GcCoordinator {
             report.kept_bytes += kept;
             tokio::task::yield_now().await;
         }
-        if let Some(live) = expanded_live {
-            let h_pack = home.to_path_buf();
-            let pgc = tokio::task::spawn_blocking(move || -> Result<_> {
-                let pool = ObjectPool::open(h_pack.join("objects"))?;
-                let gc_rep = pool.gc_packs(&live, grace)?;
-                let _ = pool.compact_loose_raw_blobs(&live, DEFAULT_COMPACT_BUDGET_BYTES, DEFAULT_MIN_PACK_BLOBS);
-                Ok(gc_rep)
-            }).await.map_err(|e| anyhow!("GC pack phase panicked: {e}"))??;
-            report.scanned_objects += pgc.scanned_objects;
-            report.deleted_objects += pgc.deleted_objects;
-            report.freed_bytes += pgc.freed_bytes;
-            report.kept_bytes += pgc.kept_bytes;
+        // Re-verify live blob closure if any metadata commit occurred during planning or unlinking.
+        if expanded_live.is_some() && self.push_epoch.load(Ordering::Acquire) != epoch_before {
+            let (next_epoch, pb, pg) = self.snapshot_pins(pin_ttl);
+            let h = home.to_path_buf();
+            expanded_live = tokio::task::spawn_blocking(move || -> Result<_> {
+                let (lb, _, b_ok, _) = Repo::collect_all_projects_live_objects(&h, None, &pb, &pg)?;
+                Ok(b_ok.then(|| ObjectPool::open(h.join("objects")).ok().and_then(|p| p.expand_live_blobs(&lb))).flatten())
+            }).await.map_err(|e| anyhow!("GC pack recheck panicked: {e}"))??;
+            epoch_before = next_epoch;
+        }
+        if let Some(mut live) = expanded_live {
+            live.extend(self.snapshot_pins(pin_ttl).1);
+            let pool = match shared_pool { Some(p) => p.clone(), None => ObjectPool::open(home.join("objects"))? };
+            let (p_plan, live_plan) = (pool.clone(), live.clone());
+            let (base_rep, candidates) = tokio::task::spawn_blocking(move || p_plan.plan_gc_packs(&live_plan, grace))
+                .await.map_err(|e| anyhow!("GC pack plan panicked: {e}"))?;
+            report.scanned_objects += base_rep.scanned_objects;
+            report.kept_bytes += base_rep.kept_bytes;
+            let mut removed_any = false;
+            for cand in candidates {
+                if self.push_epoch.load(Ordering::Acquire) != epoch_before { report.kept_bytes += cand.size_bytes; continue; }
+                let (p_repack, cand_ref) = (pool.clone(), cand.clone());
+                let repack_ok = tokio::task::spawn_blocking(move || p_repack.write_repack_candidate(&cand_ref))
+                    .await.map_err(|e| anyhow!("GC pack repack panicked: {e}"))??;
+                if !repack_ok { report.kept_bytes += cand.size_bytes; continue; }
+                let guard = self.lock.clone().write_owned().await;
+                let (_, live_pb, _) = self.snapshot_pins(pin_ttl);
+                if self.push_epoch.load(Ordering::Acquire) == epoch_before && !cand.dead_ids.iter().any(|id| live_pb.contains(id)) {
+                    let (p_rm, name) = (pool.clone(), cand.name.clone());
+                    tokio::task::spawn_blocking(move || { let _guard = guard; p_rm.remove_pack_files(&name); })
+                        .await.map_err(|e| anyhow!("GC pack unlink panicked: {e}"))?;
+                    report.deleted_objects += cand.dead_ids.len() as u64;
+                    report.freed_bytes += if cand.surviving.is_empty() { cand.size_bytes } else { cand.size_bytes.saturating_sub(cand.live_bytes) };
+                    if !cand.surviving.is_empty() { report.kept_bytes += cand.live_bytes; }
+                    removed_any = true;
+                } else {
+                    drop(guard);
+                    report.kept_bytes += cand.size_bytes;
+                }
+                tokio::task::yield_now().await;
+            }
+            let p_comp = pool.clone();
+            tokio::task::spawn_blocking(move || {
+                if removed_any { p_comp.reload_packs(); }
+                let _ = p_comp.compact_loose_raw_blobs(&live, DEFAULT_COMPACT_BUDGET_BYTES, DEFAULT_MIN_PACK_BLOBS);
+            }).await.map_err(|e| anyhow!("GC pack compact panicked: {e}"))?;
         }
         Ok(report)
     }

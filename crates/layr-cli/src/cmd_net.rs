@@ -234,8 +234,8 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
         }
 
         let gc_task = (flags.gc_interval_secs > 0 || policy.max_pool_bytes > 0).then(|| {
-            let (home, notify, gc_coord, pstate) = (
-                ctx.home.clone(), stop_notify.clone(), server.gc_coordinator(), server.policy_state(),
+            let (home, notify, gc_coord, pstate, pool) = (
+                ctx.home.clone(), stop_notify.clone(), server.gc_coordinator(), server.policy_state(), server.object_pool(),
             );
             let interval = Duration::from_secs(flags.gc_interval_secs.max(3600));
             let has_timer = flags.gc_interval_secs > 0;
@@ -249,8 +249,9 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
                         _ = notify.notified() => break,
                     }
                     let gc_t0 = std::time::Instant::now();
-                    match pstate.policy.run_gc_cycle(home.clone(), &gc_coord).await {
+                    match pstate.policy.run_gc_cycle_with_pool(home.clone(), Some(&pool), &gc_coord).await {
                         Ok(rep) => {
+                            pool.reload_packs();
                             pstate.record_gc(&rep);
                             eprintln!(
                                 "Background GC: pruned {} entries (corrupt {}), scanned {} objects, deleted {}, freed {:.2} MiB (kept {:.2} MiB) in {:.2}s",

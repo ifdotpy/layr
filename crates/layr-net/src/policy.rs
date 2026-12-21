@@ -190,6 +190,10 @@ impl StorePolicy {
 
     /// Execute one full policy-enforced GC cycle without stalling concurrent peer handlers.
     pub async fn run_gc_cycle(&self, home: PathBuf, gc_coord: &GcCoordinator) -> Result<AdminGcResponse> {
+        self.run_gc_cycle_with_pool(home, None, gc_coord).await
+    }
+
+    pub async fn run_gc_cycle_with_pool(&self, home: PathBuf, pool: Option<&ObjectPool>, gc_coord: &GcCoordinator) -> Result<AdminGcResponse> {
         let _serial = gc_coord.lock_gc_serial().await;
         let (policy, grace) = (self.clone(), Duration::from_secs(self.gc_grace_secs));
         let pin_ttl = grace.max(Duration::from_secs(1800));
@@ -200,7 +204,7 @@ impl StorePolicy {
             if p_meta.max_project_bytes > 0 { n += prune_over_project_quota(&h_meta, p_meta.max_project_bytes)?; }
             Ok(n)
         }).await.map_err(|e| anyhow!("GC metadata prune panicked: {e}"))??;
-        let mut rep = gc_coord.run_nonblocking_sweep(&home, grace, pin_ttl).await?;
+        let mut rep = gc_coord.run_nonblocking_sweep_with_pool(&home, pool, grace, pin_ttl).await?;
         let mut corrupt_pruned = 0usize;
         if rep.scanned_objects == 0 {
             let ((_, pb, _), h) = (gc_coord.snapshot_pins(pin_ttl), home.clone());
@@ -208,7 +212,7 @@ impl StorePolicy {
                 .await.map_err(|e| anyhow!("GC corrupt prune panicked: {e}"))??;
             if corrupt_pruned > 0 {
                 pruned_entries += corrupt_pruned;
-                rep = gc_coord.run_nonblocking_sweep(&home, grace, pin_ttl).await?;
+                rep = gc_coord.run_nonblocking_sweep_with_pool(&home, pool, grace, pin_ttl).await?;
             }
         }
         if policy.max_pool_bytes > 0 && rep.kept_bytes > policy.max_pool_bytes {
@@ -223,7 +227,7 @@ impl StorePolicy {
                 }
                 pruned_entries += freed_meta.max(1);
                 freed_meta = 0;
-                rep = gc_coord.run_nonblocking_sweep(&home, grace, pin_ttl).await?;
+                rep = gc_coord.run_nonblocking_sweep_with_pool(&home, pool, grace, pin_ttl).await?;
             }
         }
         Ok(AdminGcResponse {
@@ -365,7 +369,7 @@ pub(crate) async fn handle_admin_endpoint(
             serde_json::to_vec(&rep).map_err(|e| (http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
         }
         (&http::Method::POST, "gc") => {
-            let rep = policy_state.policy.run_gc_cycle(home.to_path_buf(), gc).await
+            let rep = policy_state.policy.run_gc_cycle_with_pool(home.to_path_buf(), Some(pool), gc).await
                 .map_err(|e| (http::StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
             pool.reload_packs();
             policy_state.record_gc(&rep);
@@ -386,7 +390,7 @@ pub(crate) async fn handle_admin_endpoint(
                     (code, msg)
                 })?;
             let gc_rep = if req.run_gc {
-                let rep = policy_state.policy.run_gc_cycle(home.to_path_buf(), gc).await
+                let rep = policy_state.policy.run_gc_cycle_with_pool(home.to_path_buf(), Some(pool), gc).await
                     .map_err(|e| (http::StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
                 pool.reload_packs();
                 policy_state.record_gc(&rep);
