@@ -30,6 +30,7 @@ macro_rules! print {
 }
 
 mod cc_daemon;
+mod cmd_cache_seed;
 mod cmd_cache_vol;
 mod cmd_collab;
 mod cmd_net;
@@ -844,6 +845,8 @@ enum CacheCmd {
         #[arg(last = true)]
         args: Vec<String>,
     },
+    /// Seed `layr-cc` action cache from a warm Ninja/GN out-dir or compile_commands.json
+    SeedCc(cmd_cache_seed::CacheSeedCcArgs),
     /// Deprecated: runs the command uncached (use `layr run --memo`)
     #[command(hide = true)]
     Retest {
@@ -1568,6 +1571,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             CacheCmd::Clean => cmd_collab::cmd_cache_clean(&ctx)?,
             CacheCmd::Gc { max_gb } => cmd_collab::cmd_cache_gc(&ctx, max_gb)?,
             CacheCmd::Cc { args } => return cmd_collab::cmd_cache_cc(&ctx, args),
+            CacheCmd::SeedCc(args) => cmd_cache_seed::cmd_cache_seed_cc(&ctx, args)?,
             CacheCmd::Retest { test_name, inputs, command } => return cmd_collab::cmd_cache_retest(&ctx, test_name, inputs, command),
         },
         Cmd::Bisect {
@@ -1721,6 +1725,7 @@ mod surface_tests {
         ("cache mount", "EROFS/ext4 volume mount requires Linux layr-node-daemon; covered by cmd_cache_vol tests"),
         ("cache publish", "EROFS/ext4 volume publish covered by cmd_cache_vol unit tests"),
         ("cache save-ext4", "Linux ext4 image publish requires Linux e2fsprogs"),
+        ("cache seed-cc", "Compiler action cache seeder covered via layr-cache and cmd_cache_seed unit tests"),
         ("cache status", "Cache volume lease status requires layr-node-daemon"),
         ("cache sweep", "Cache sweep covered by layr-core unit tests"),
         ("cache unmount", "EROFS/ext4 volume unmount requires layr-node-daemon"),
