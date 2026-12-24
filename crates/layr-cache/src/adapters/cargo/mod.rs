@@ -54,7 +54,7 @@ fn summarize_unbumpable_warnings(counts: &BTreeMap<String, usize>) -> Vec<String
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CargoFileKind {
+pub(super) enum CargoFileKind {
     DepInfo,
     FingerprintJson,
     RootOutput,
@@ -63,6 +63,9 @@ enum CargoFileKind {
     Artifact,
     /// A directory or a link: only its time counts, the target's for a link.
     Entry,
+    /// Non-comparison file or directory (Cargo lock/sentinel, `OUT_DIR`, `incremental/`).
+    /// Checked for future/pre-1970 times, but never lowers the comparison baseline.
+    Ignored,
 }
 
 impl CacheAdapter for CargoAdapter {
@@ -78,6 +81,10 @@ impl CacheAdapter for CargoAdapter {
         &["CACHEDIR.TAG", ".rustc_info.json", ".cargo-lock"]
     }
 
+    fn input_floor(&self, cache_dir: &Path, root: Option<&Path>, cache_rel_path: &str) -> Result<Option<crate::inputs::InputFloor>> {
+        watch::cargo_input_floor(cache_dir, root, cache_rel_path)
+    }
+
     fn hotness_tier(&self, ancestors: &[&str], name: &str) -> u8 {
         if name == ".rustc_info.json" || name == ".cargo-lock" || ancestors.contains(&".fingerprint") {
             return 0;
@@ -85,7 +92,7 @@ impl CacheAdapter for CargoAdapter {
         if name.ends_with(".rmeta")
             || name.ends_with(".d")
             || (ancestors.contains(&"build")
-                && matches!(name, "output" | "root-output" | "invoked.timestamp"))
+                && matches!(name, "output" | "stdout" | "root-output" | "invoked.timestamp"))
         {
             return 1;
         }
@@ -120,14 +127,24 @@ impl CacheAdapter for CargoAdapter {
         collect_cargo_metadata_files(&ctx.cache_dir, CargoWalk::default(), &mut work)?;
 
         let (rewritten, checked) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        // Sources go no later than the oldest output second, so every output keeps its time and
-        // the order Cargo compared at build time.
-        let oldest = std::sync::atomic::AtomicI64::new(clamp_baseline_mtime(ctx.baseline_mtime));
+        // Sources go no later than the oldest comparison output second, so every output keeps
+        // its time and the order Cargo compared at build time.
+        let init_cap = clamp_baseline_mtime(ctx.baseline_mtime);
+        let oldest = std::sync::atomic::AtomicI64::new(init_cap);
+        let all_oldest = std::sync::atomic::AtomicI64::new(init_cap);
+        let has_comparison = std::sync::atomic::AtomicBool::new(false);
         let broken = std::sync::Mutex::new(Vec::new());
 
         work.par_iter().try_for_each(|(path, kind)| -> Result<()> {
-            if *kind != CargoFileKind::Entry { checked.fetch_add(1, Ordering::Relaxed); }
-            oldest.fetch_min(super::output_secs(path)?, Ordering::Relaxed);
+            if !matches!(kind, CargoFileKind::Entry | CargoFileKind::Ignored) {
+                checked.fetch_add(1, Ordering::Relaxed);
+            }
+            let secs = super::output_secs(path)?;
+            all_oldest.fetch_min(secs, Ordering::Relaxed);
+            if !matches!(kind, CargoFileKind::Ignored | CargoFileKind::StaleBuildCache) {
+                oldest.fetch_min(secs, Ordering::Relaxed);
+                has_comparison.store(true, Ordering::Relaxed);
+            }
             match kind {
                 CargoFileKind::DepInfo => {
                     match relocate_dep_info_file(path, old_rewrite, &new_prefix)? {
@@ -161,7 +178,7 @@ impl CacheAdapter for CargoAdapter {
                         }
                     }
                 }
-                CargoFileKind::Artifact | CargoFileKind::Entry => {}
+                CargoFileKind::Artifact | CargoFileKind::Entry | CargoFileKind::Ignored => {}
             }
             Ok(())
         })?;
@@ -197,7 +214,7 @@ impl CacheAdapter for CargoAdapter {
 
         let mut notes = Vec::new();
         if let Some(old) = old_rewrite { notes.push(format!("relocated cargo metadata {old} -> {new_prefix}")); }
-        let baseline = oldest.into_inner();
+        let baseline = if has_comparison.load(Ordering::Relaxed) { oldest.into_inner() } else { all_oldest.into_inner() };
         notes.push(format!("sources at or before {baseline}"));
         Ok(RelocateReport {
             rewritten_files: rewritten.load(Ordering::Relaxed),
@@ -226,28 +243,10 @@ impl CacheAdapter for CargoAdapter {
         let ws_rel = cargo_workspace_rel(&ctx.new_root, &ctx.cache_rel_path);
         let mut work = Vec::new();
         collect_cargo_metadata_files(&ctx.cache_dir, CargoWalk::default(), &mut work)?;
-        let rel_cache = ctx.cache_rel_path.trim_matches('/');
-        let ws_cache = ctx.new_root.join(rel_cache);
-        let canon_ws_cache = canon_root.as_deref().map(|cr| {
-            Path::new(rel_cache).parent()
-                .and_then(|p| fs::canonicalize(cr.join(p)).ok())
-                .and_then(|cp| Path::new(rel_cache).file_name().map(|f| cp.join(f)))
-                .unwrap_or_else(|| cr.join(rel_cache))
-        });
-        let wctx = WatchCtx {
-            root: &ctx.new_root,
-            canon_root: canon_root.as_deref(),
-            root_is_symlinked: canon_root.as_deref() != Some(ctx.new_root.as_path()),
-            canon_cache: canon_cache.as_deref(),
-            ws_cache,
-            canon_ws_cache,
-            new_prefix: &new_prefix,
-            old_prefix: old_prefix.as_deref(),
-            new_norm: if cfg!(windows) { new_prefix.replace('\\', "/") } else { new_prefix.clone() },
-            old_norm: old_prefix.as_deref().map(|o| if cfg!(windows) { o.replace('\\', "/") } else { o.to_owned() }),
-            ws_rel: ws_rel.as_deref(),
-            unbumpable: &all_links,
-        };
+        let wctx = WatchCtx::new(
+            &ctx.new_root, canon_root.as_deref(), canon_cache.as_deref(), &ctx.cache_rel_path,
+            &new_prefix, old_prefix.as_deref(), ws_rel.as_deref(), &all_links,
+        );
         let fp_by_profile_hash = index_classic_fingerprints(&work);
         let unit_roots = collect_cargo_unit_roots(&wctx, &ctx.cache_dir, &work, &fp_by_profile_hash);
         let mut dir_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
@@ -328,10 +327,11 @@ impl CacheAdapter for CargoAdapter {
 
 /// Position of the walk in a Cargo target directory.
 #[derive(Clone, Copy, Debug, Default)]
-struct CargoWalk {
+pub(super) struct CargoWalk {
     in_fingerprint: bool,
     in_run: bool,
     in_build: bool,
+    in_incremental: bool,
     /// Directory levels below a profile's `build/`.
     build_depth: Option<usize>,
     /// Inside a build script's `OUT_DIR`, or below a unit's `out/`. Cargo writes
@@ -347,6 +347,7 @@ impl CargoWalk {
         next.in_fingerprint |= name == ".fingerprint" || name == "fingerprint";
         next.in_run |= name == "run";
         next.in_build |= name == "build";
+        next.in_incremental |= name == "incremental" && !self.in_fingerprint && self.build_depth.is_none();
         if self.foreign {
             return next;
         }
@@ -367,6 +368,14 @@ impl CargoWalk {
     }
 }
 
+fn is_cargo_non_comparison_file(walk: CargoWalk, fname: &str) -> bool {
+    if !walk.nested && matches!(fname, "CACHEDIR.TAG" | ".rustc_info.json" | ".cargo-lock") {
+        return true;
+    }
+    !walk.in_fingerprint && !walk.in_run && walk.build_depth.is_none()
+        && matches!(fname, ".cargo-lock" | ".cargo-build-lock" | ".cargo-artifact-lock")
+}
+
 // `<pkg>-<16 hex digits>` as in `build/<pkg>-<hash>` and `.fingerprint/<pkg>-<hash>`.
 pub(super) fn split_cargo_unit_hash(name: &str) -> Option<(&str, &str)> {
     let (prefix, hash) = name.rsplit_once('-')?;
@@ -377,7 +386,7 @@ fn is_classic_unit(dir: &Path) -> bool {
     dir.file_name().and_then(|n| n.to_str()).and_then(split_cargo_unit_hash).is_some()
 }
 
-fn collect_cargo_metadata_files(
+pub(super) fn collect_cargo_metadata_files(
     dir: &Path,
     walk: CargoWalk,
     out: &mut Vec<(PathBuf, CargoFileKind)>,
@@ -388,7 +397,10 @@ fn collect_cargo_metadata_files(
         let ft = entry.file_type()?;
         if ft.is_symlink() {
             // A dangling link has no time a build tool reads.
-            if path.exists() { out.push((path, CargoFileKind::Entry)); }
+            if path.exists() {
+                let kind = if walk.foreign || walk.in_incremental { CargoFileKind::Ignored } else { CargoFileKind::Entry };
+                out.push((path, kind));
+            }
             continue;
         }
         let fname = entry.file_name().to_string_lossy().to_string();
@@ -399,18 +411,20 @@ fn collect_cargo_metadata_files(
         if ft.is_dir() {
             // Support both classic Cargo `.fingerprint/` / `build/<crate>-<hash>/`
             // and Cargo 1.100 `build/<crate>/<hash>/fingerprint/` / `run/`.
-            collect_cargo_metadata_files(&path, walk.enter(dir, &fname), out)?;
-            out.push((path, CargoFileKind::Entry));
+            let next = walk.enter(dir, &fname);
+            collect_cargo_metadata_files(&path, next, out)?;
+            let kind = if next.foreign || next.in_incremental { CargoFileKind::Ignored } else { CargoFileKind::Entry };
+            out.push((path, kind));
         } else if ft.is_file() {
             let kind = if walk.in_build && fname == "CMakeCache.txt" {
                 CargoFileKind::StaleBuildCache
-            } else if walk.foreign {
-                CargoFileKind::Artifact
+            } else if walk.foreign || walk.in_incremental || is_cargo_non_comparison_file(walk, &fname) {
+                CargoFileKind::Ignored
             } else if path.extension().and_then(|e| e.to_str()) == Some("d") {
                 CargoFileKind::DepInfo
             } else if walk.in_fingerprint && path.extension().and_then(|e| e.to_str()) == Some("json") {
                 CargoFileKind::FingerprintJson
-            } else if (walk.in_run || walk.in_build) && (fname == "root-output" || fname == "output") {
+            } else if (walk.in_run || walk.in_build) && matches!(fname.as_str(), "root-output" | "output" | "stdout") {
                 CargoFileKind::RootOutput
             } else if walk.in_fingerprint || fname == "invoked.timestamp" {
                 CargoFileKind::Timestamp
@@ -423,7 +437,7 @@ fn collect_cargo_metadata_files(
     Ok(())
 }
 
-fn index_classic_fingerprints(work: &[(PathBuf, CargoFileKind)]) -> HashMap<(PathBuf, String), Option<PathBuf>> {
+pub(super) fn index_classic_fingerprints(work: &[(PathBuf, CargoFileKind)]) -> HashMap<(PathBuf, String), Option<PathBuf>> {
     let mut map: HashMap<(PathBuf, String), Option<PathBuf>> = HashMap::new();
     for (path, kind) in work {
         if *kind == CargoFileKind::Entry
@@ -536,7 +550,7 @@ fn rewrite_json_strings(val: &mut Value, old: &str, new: &str) -> bool {
     }
 }
 
-fn cargo_workspace_rel(root: &Path, cache_rel_path: &str) -> Option<String> {
+pub(super) fn cargo_workspace_rel(root: &Path, cache_rel_path: &str) -> Option<String> {
     let mut dir = Path::new(cache_rel_path.trim_matches('/')).parent();
     while let Some(d) = dir {
         let key = if cfg!(windows) { d.to_string_lossy().replace('\\', "/") } else { d.to_string_lossy().into_owned() };

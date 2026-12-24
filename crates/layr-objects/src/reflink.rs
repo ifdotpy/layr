@@ -117,6 +117,12 @@ fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool, keep_times:
     #[cfg(target_os = "macos")]
     match try_clonefile(src, dst) {
         Ok(true) => {
+            if keep_times
+                && let Err(err) = restore_cloned_dir_times(src, dst)
+            {
+                let _ = fs::remove_dir_all(dst);
+                return Err(err);
+            }
             crate::cost::inc(crate::cost::Cost::ReflinkDirs);
             return Ok(());
         }
@@ -127,6 +133,32 @@ fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool, keep_times:
     }
 
     create_tree(dst, || CopyPlan { keep_times, exact_times: keep_times, ..Default::default() }.copy(src, dst))
+}
+
+/// APFS `clonefile` keeps file and symlink times, but populating cloned child
+/// entries advances every non-empty directory's mtime to `now`. Restore exact
+/// directory mtimes deepest-first from `src` onto `dst`.
+#[cfg(target_os = "macos")]
+fn restore_cloned_dir_times(src: &Path, dst: &Path) -> Result<()> {
+    fn walk(src: &Path, dst: &Path, dirs: &mut Vec<(PathBuf, std::time::SystemTime)>) -> Result<()> {
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                let sp = entry.path();
+                let dp = dst.join(entry.file_name());
+                walk(&sp, &dp, dirs)?;
+                dirs.push((dp, entry.metadata()?.modified()?));
+            }
+        }
+        Ok(())
+    }
+    let mut dirs = Vec::new();
+    walk(src, dst, &mut dirs)?;
+    dirs.push((dst.to_path_buf(), fs::metadata(src)?.modified()?));
+    for (dir, time) in dirs {
+        apply_file_mtime(&fs::File::open(&dir)?, &dir, time, true)?;
+    }
+    Ok(())
 }
 
 fn create_tree<T>(dst: &Path, fill: impl FnOnce() -> Result<T>) -> Result<T> {

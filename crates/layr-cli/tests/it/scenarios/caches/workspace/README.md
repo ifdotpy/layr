@@ -17,6 +17,7 @@
 | `cache_publication` | `a_restored_graph_publishes_for_head_with_its_changed_inputs` | A graph restored from an older commit is published for HEAD, by a check or a manual save, |
 | `cache_publication` | `cache_roots_publish_as_one_after_the_last_check` | cache roots publish as one after the last check |
 | `canary_tools` | `real_cargo_and_ninja_warm_cache_relocates_across_lines` | Real `cargo`, `ninja`, and `clang` builds save warm caches and relocate cleanly to forked lines. |
+| `canary_tools` | `real_cargo_fork_exact_commit_hits_100pct_fresh_and_edit_recompiles` | Real `cargo` multi-crate workspace with two Cargo caches (`cargo` + `cargo_osr`), |
 | `canary_tools` | `real_pnpm_and_npm_lockfile_warm_cache_relocates_across_lines` | Real `pnpm` and `npm` offline installs produce lockfiles + `node_modules` that save, |
 | `canary_tools` | `version_gate_rejects_below_floor_cargo_on_relocate` | Runtime enforcement of `adapter.toml` version gates: |
 | `evidence` | `a_graph_is_not_published_as_an_image` | A clean zero-obligation graph publishes as an EROFS image; a partial graph carrying pending |
