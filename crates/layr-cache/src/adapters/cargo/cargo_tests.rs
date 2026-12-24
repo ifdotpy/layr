@@ -1358,19 +1358,23 @@ fn hotness_tier_and_dir_state_handle_1100_layout_and_edge_crate_names() {
         HOTNESS_TIER_ARTIFACT, HOTNESS_TIER_COLD, HOTNESS_TIER_DEPS, HOTNESS_TIER_METADATA,
     };
 
+    // `ancestors` is ordered parent-first (matching `layr-node/src/erofs.rs::file_hotness_tier`).
     // Classic `.fingerprint` and Cargo 1.100+/1.101+ `build/<pkg>/<hash>/fingerprint/` both get tier 0,
-    // while a crate literally named `fingerprint` keeps its `.rlib` in tier 2 (not tier 0).
-    assert_eq!(CargoAdapter.hotness_tier(&["debug", ".fingerprint", "app-0123456789abcdef"], "lib-app.json"), HOTNESS_TIER_METADATA);
-    assert_eq!(CargoAdapter.hotness_tier(&["debug", "build", "app", H1, "fingerprint"], "lib-app.json"), HOTNESS_TIER_METADATA);
-    assert_eq!(CargoAdapter.hotness_tier(&["debug", "build", "app", H1, "fingerprint"], "dep-lib-app"), HOTNESS_TIER_METADATA);
-    assert_eq!(CargoAdapter.hotness_tier(&["debug", "build", "fingerprint", H1, "fingerprint"], "lib-fingerprint.json"), HOTNESS_TIER_METADATA);
-    assert_eq!(CargoAdapter.hotness_tier(&["debug", "build", "fingerprint", H1, "out"], "libfingerprint.rlib"), HOTNESS_TIER_ARTIFACT);
-    assert_eq!(CargoAdapter.hotness_tier(&["debug", "build", "app", H1, "out"], "libapp.d"), HOTNESS_TIER_DEPS);
-    assert_eq!(CargoAdapter.hotness_tier(&["debug", "build", "app", H1, "out"], "libapp.rmeta"), HOTNESS_TIER_DEPS);
-    assert_eq!(CargoAdapter.hotness_tier(&["debug", "build", "app", H1, "run"], "output"), HOTNESS_TIER_DEPS);
-    assert_eq!(CargoAdapter.hotness_tier(&["debug", "build", "app", H1, "run", "out"], "generated.bin"), HOTNESS_TIER_COLD);
+    // while a crate named `fingerprint`, `out/fingerprint/`, or `[profile.fingerprint]` stay out of tier 0.
+    assert_eq!(CargoAdapter.hotness_tier(&["app-0123456789abcdef", ".fingerprint", "debug"], "lib-app.json"), HOTNESS_TIER_METADATA);
+    assert_eq!(CargoAdapter.hotness_tier(&["fingerprint", H1, "app", "build", "debug"], "lib-app.json"), HOTNESS_TIER_METADATA);
+    assert_eq!(CargoAdapter.hotness_tier(&["fingerprint", H1, "app", "build", "debug"], "dep-lib-app"), HOTNESS_TIER_METADATA);
+    assert_eq!(CargoAdapter.hotness_tier(&["fingerprint", H1, "fingerprint", "build", "debug"], "lib-fingerprint.json"), HOTNESS_TIER_METADATA);
+    assert_eq!(CargoAdapter.hotness_tier(&["out", H1, "fingerprint", "build", "debug"], "libfingerprint.rlib"), HOTNESS_TIER_ARTIFACT);
+    assert_eq!(CargoAdapter.hotness_tier(&["fingerprint", "out", H1, "p", "build", "debug"], "file.rlib"), HOTNESS_TIER_ARTIFACT);
+    assert_eq!(CargoAdapter.hotness_tier(&["deps", "fingerprint"], "libapp.rlib"), HOTNESS_TIER_ARTIFACT);
+    assert_eq!(CargoAdapter.hotness_tier(&["out", H1, "app", "build", "debug"], "libapp.d"), HOTNESS_TIER_DEPS);
+    assert_eq!(CargoAdapter.hotness_tier(&["out", H1, "app", "build", "debug"], "libapp.rmeta"), HOTNESS_TIER_DEPS);
+    assert_eq!(CargoAdapter.hotness_tier(&["run", H1, "app", "build", "debug"], "output"), HOTNESS_TIER_DEPS);
+    assert_eq!(CargoAdapter.hotness_tier(&["out", H1, "app", "build", "debug"], "generated.bin"), HOTNESS_TIER_COLD);
 
-    // CargoDirState must classify a 1.100+/1.101+ crate whose name ends in `-<16 hex>` properly.
+    // CargoDirState must classify a 1.100+/1.101+ crate whose name ends in `-<16 hex>`,
+    // `*.trim-paths.json` sidecars, and a custom `[profile.fingerprint]` with target triple.
     struct Cleanup(PathBuf);
     impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
     let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-hashpkg-{}", rand::random::<u64>())));
@@ -1380,8 +1384,13 @@ fn hotness_tier_and_dir_state_handle_1100_layout_and_edge_crate_names() {
         (format!("debug/build/{pkg}/{H2}/fingerprint/lib-foo.json"), CargoFileKind::FingerprintJson),
         (format!("debug/build/{pkg}/{H2}/fingerprint/dep-lib-foo"), CargoFileKind::Timestamp),
         (format!("debug/build/{pkg}/{H2}/out/foo-{H2}.d"), CargoFileKind::DepInfo),
+        (format!("debug/build/{pkg}/{H2}/out/foo.trim-paths.json"), CargoFileKind::TrimPathsJson),
+        (format!("debug/foo.trim-paths.json"), CargoFileKind::TrimPathsJson),
         (format!("debug/build/{pkg}/{H1}/run/output"), CargoFileKind::RootOutput),
         (format!("debug/build/{pkg}/{H1}/out/gen.rs"), CargoFileKind::Ignored),
+        (format!("debug/build/{pkg}/{H1}/out/foreign.trim-paths.json"), CargoFileKind::Ignored),
+        (format!("x86_64-unknown-linux-gnu/fingerprint/build/{pkg}/{H1}/run/root-output"), CargoFileKind::RootOutput),
+        (format!("x86_64-unknown-linux-gnu/fingerprint/build/{pkg}/{H1}/out/CMakeCache.txt"), CargoFileKind::StaleBuildCache),
     ];
     for (rel, _) in &files {
         let p = target.join(rel);
@@ -1399,21 +1408,103 @@ fn hotness_tier_and_dir_state_handle_1100_layout_and_edge_crate_names() {
     }
 }
 
+fn rustc_host_triple() -> String {
+    let out = Command::new("rustc").arg("-vV").output().unwrap();
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("host: "))
+        .expect("rustc -vV host")
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn real_cargo_fingerprint_profile_with_target_triple_relocates_build_script_and_cmake() {
+    let triple = rustc_host_triple();
+    let project = Project::new("fp-profile");
+    project.write(
+        "Cargo.toml",
+        b"[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[profile.fingerprint]\ninherits = \"dev\"\n",
+    );
+    project.write("input.txt", b"old");
+    project.write(
+        "build.rs",
+        b"use std::{env, fs, path::PathBuf};\n\
+          fn main() {\n\
+              println!(\"cargo:rerun-if-changed=build.rs\");\n\
+              let ws = env::current_dir().unwrap();\n\
+              let out = PathBuf::from(env::var(\"OUT_DIR\").unwrap());\n\
+              fs::write(out.join(\"CMakeCache.txt\"), format!(\"CMAKE_HOME_DIRECTORY:INTERNAL={}\\n\", ws.display())).unwrap();\n\
+              println!(\"cargo:rustc-env=EXTRA={}/input.txt\", ws.display());\n\
+          }\n",
+    );
+    project.write("src/main.rs", b"fn main() { print!(\"v1 {}\", include_str!(env!(\"EXTRA\"))); }\n");
+    let commit = project.commit("init");
+
+    let run = |dir: &Path| -> String {
+        let out = Command::new("cargo")
+            .args(["run", "--target", &triple, "--profile", "fingerprint", "--offline", "-q"])
+            .env("CARGO_TARGET_DIR", dir.join("target"))
+            .env("RUSTC_WRAPPER", "")
+            .env("CARGO_BUILD_RUSTC_WRAPPER", "")
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    assert_eq!(run(&project.main), "v1 old");
+    project.save(&commit);
+
+    let (rep, forked_target) = project.fork("longer-fingerprint-profile-line");
+    assert!(rep.warm_hit && !rep.cold_fallback, "{:?}", rep.diagnostic);
+    assert_eq!(rep.diagnostic, None);
+    let forked_root = forked_target.parent().unwrap();
+
+    // CMakeCache.txt carrying the old workspace prefix must have been cleaned up during relocation.
+    let mut stack = vec![forked_target.clone()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if e.file_type().unwrap().is_dir() { stack.push(p); }
+            else { assert_ne!(e.file_name(), "CMakeCache.txt", "stale CMakeCache.txt left at {}", p.display()); }
+        }
+    }
+
+    // Edit destination input.txt and main.rs literal while keeping the original checkout intact;
+    // the rebuilt binary must read destination `input.txt` ("v2 new"), NOT the old line ("v2 old").
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    fs::write(forked_root.join("input.txt"), b"new").unwrap();
+    fs::write(forked_root.join("src/main.rs"), b"fn main() { print!(\"v2 {}\", include_str!(env!(\"EXTRA\"))); }\n").unwrap();
+    assert_eq!(run(forked_root), "v2 new", "[profile.fingerprint] + --target must relocate build-script env paths");
+}
+
 #[test]
 fn real_cargo_1101_trim_paths_and_build_profile_relocate_fresh() {
     if !cargo_version_at_least(1, 101) {
+        eprintln!("SKIP: real_cargo_1101_trim_paths_and_build_profile_relocate_fresh requires cargo >= 1.101");
         return;
     }
 
-    let check_fresh_then_edit = |name: &str, config_toml: Option<&str>, cargo_toml: &str, expect_profile_dir: &str| {
+    let check_fresh_then_edit = |name: &str, config_toml: Option<&str>, cargo_toml: &str, expect_profile_dir: &str, expect_trim_sidecar: bool| {
         let project = Project::new(name);
         if let Some(cfg) = config_toml {
             project.write(".cargo/config.toml", cfg.as_bytes());
         }
         project.write("Cargo.toml", cargo_toml.as_bytes());
-        project.write("src/main.rs", b"fn main() { print!(\"v1\"); }\n");
+        project.write("input.txt", b"old");
+        project.write(
+            "build.rs",
+            b"fn main() {\n\
+                  println!(\"cargo:rerun-if-changed=build.rs\");\n\
+                  println!(\"cargo:rustc-env=EXTRA={}/input.txt\", std::env::current_dir().unwrap().display());\n\
+              }\n",
+        );
+        project.write("src/main.rs", b"fn main() { print!(\"v1 {}\", include_str!(env!(\"EXTRA\"))); }\n");
         let commit = project.commit("init");
-        assert_eq!(cargo(&project.main, "run"), "v1");
+        assert_eq!(cargo(&project.main, "run"), "v1 old");
         assert!(project.main.join("target").join(expect_profile_dir).is_dir(), "expected target/{expect_profile_dir} for {name}");
         project.save(&commit);
 
@@ -1421,6 +1512,29 @@ fn real_cargo_1101_trim_paths_and_build_profile_relocate_fresh() {
         assert!(rep.warm_hit && !rep.cold_fallback, "{name}: {:?}", rep.diagnostic);
         assert_eq!(rep.diagnostic, None, "{name}: unexpected diagnostic");
         let forked_root = forked_target.parent().unwrap();
+        let old_prefix = project.prefix();
+        let new_prefix = forked_root.display().to_string();
+
+        // Verify any Cargo 1.101 `*.trim-paths.json` sidecars were relocated away from the old checkout.
+        let mut trim_sidecars = 0usize;
+        let mut stack = vec![forked_target.clone()];
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if e.file_type().unwrap().is_dir() {
+                    stack.push(p);
+                } else if e.file_name().to_string_lossy().ends_with(".trim-paths.json") {
+                    trim_sidecars += 1;
+                    let body = fs::read_to_string(&p).unwrap();
+                    assert!(!body.contains(&old_prefix), "{name}: stale old prefix in {}", p.display());
+                    assert!(body.contains(&new_prefix), "{name}: missing new prefix in {}", p.display());
+                }
+            }
+        }
+        if expect_trim_sidecar {
+            assert!(trim_sidecars > 0, "{name}: expected at least one *.trim-paths.json sidecar");
+        }
+
         let build_out = Command::new("cargo")
             .args(["build", "--offline", "-v"])
             .env("CARGO_TARGET_DIR", &forked_target)
@@ -1436,10 +1550,12 @@ fn real_cargo_1101_trim_paths_and_build_profile_relocate_fresh() {
             "{name} expected 100% Fresh after relocation, got:\n{stderr}"
         );
 
-        // Editing source in the relocated line must rebuild and produce updated output.
+        // Editing both input.txt and main.rs must read destination input.txt ("v2 new"), proving
+        // the adapter relocated build-script metadata (not just Cargo's relative fingerprints).
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        fs::write(forked_root.join("src/main.rs"), b"fn main() { print!(\"v2\"); }\n").unwrap();
-        assert_eq!(cargo(forked_root, "run"), "v2", "{name}: edited source must rebuild");
+        fs::write(forked_root.join("input.txt"), b"new").unwrap();
+        fs::write(forked_root.join("src/main.rs"), b"fn main() { print!(\"v2 {}\", include_str!(env!(\"EXTRA\"))); }\n").unwrap();
+        assert_eq!(cargo(forked_root, "run"), "v2 new", "{name}: edited source must read relocated destination input");
     };
 
     check_fresh_then_edit(
@@ -1447,18 +1563,21 @@ fn real_cargo_1101_trim_paths_and_build_profile_relocate_fresh() {
         None,
         "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[profile.dev]\ntrim-paths = \"object\"\n",
         "debug",
+        true,
     );
     check_fresh_then_edit(
         "trim-all",
         None,
         "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[profile.dev]\ntrim-paths = \"all\"\n",
         "debug",
+        false,
     );
     check_fresh_then_edit(
         "build-profile",
         Some("[build]\nprofile = \"fast\"\n"),
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[profile.fast]\ninherits = \"dev\"\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[profile.fast]\ninherits = \"dev\"\ntrim-paths = \"object\"\n",
         "fast",
+        true,
     );
 }
 

@@ -13,9 +13,11 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
+use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+/// Unified symlink hop limit across verification and floor tracing (matches POSIX `SYMLOOP_MAX`).
 pub(crate) const MAX_SYMLINK_HOPS: usize = 32;
 pub(crate) const MAX_DIR_WALK_DEPTH: usize = 32;
 pub(crate) const MAX_DIR_WALK_BUDGET: usize = 20_000;
@@ -173,62 +175,69 @@ pub(crate) fn is_unbumpable_or_ancestor<'a>(rel: &str, unbumpable: &'a [String])
     unbumpable.iter().map(String::as_str).find(|&u| u == rel || (rel.starts_with(u) && rel.as_bytes().get(u.len()) == Some(&b'/')))
 }
 
+fn has_delimited_seg(hay: &str, needle: &str) -> bool {
+    let mut off = 0;
+    while let Some(rel) = hay[off..].find('/') {
+        let start = off + rel + 1;
+        if hay[start..].strip_prefix(needle).is_some_and(|r| r.starts_with('/')) { return true; }
+        off = start;
+    }
+    false
+}
+
 pub(crate) fn path_overlaps_unbumpable<'a>(norm: &str, unbumpable: &'a [String], suffix_mode: bool) -> Option<&'a str> {
     unbumpable.iter().map(String::as_str).find(|&u| {
-        u == norm || u.starts_with(&format!("{norm}/")) || norm.starts_with(&format!("{u}/"))
+        u == norm
+            || u.strip_prefix(norm).is_some_and(|r| r.starts_with('/'))
+            || norm.strip_prefix(u).is_some_and(|r| r.starts_with('/'))
             || (suffix_mode
-                && (u.ends_with(&format!("/{norm}")) || norm.ends_with(&format!("/{u}"))
-                    || u.contains(&format!("/{norm}/")) || norm.contains(&format!("/{u}/"))))
+                && (u.strip_suffix(norm).is_some_and(|l| l.ends_with('/'))
+                    || norm.strip_suffix(u).is_some_and(|l| l.ends_with('/'))
+                    || has_delimited_seg(u, norm)
+                    || has_delimited_seg(norm, u)))
     })
 }
 
-pub(crate) enum WalkStep<T> {
-    Continue,
-    Done(T),
-}
-
 /// Core bounded symlink-following path walker shared by `trace_symlink_queue` and Cargo's
-/// `input_floor` path tracer.
+/// `input_floor` path tracer. Returns `Break(v)` on early stop, `Continue(end)` on completion.
 pub(crate) fn walk_symlink_queue<T>(
     mut cur: PathBuf,
     mut queue: VecDeque<OsString>,
     on_parent_escape: &dyn Fn(&Path) -> Option<T>,
-    on_step: &mut dyn FnMut(&Path, bool, bool) -> WalkStep<T>,
-    on_missing: &dyn Fn(&Path, bool, std::io::ErrorKind) -> WalkStep<T>,
+    on_step: &mut dyn FnMut(&Path, bool, bool) -> ControlFlow<T>,
+    on_missing: &dyn Fn(&Path, bool, std::io::ErrorKind) -> ControlFlow<T>,
     on_err: &dyn Fn() -> T,
-) -> std::result::Result<PathBuf, T> {
+) -> ControlFlow<T, PathBuf> {
     let mut hops = 0usize;
-    if let WalkStep::Done(v) = on_step(&cur, queue.is_empty(), false) { return Err(v); }
+    on_step(&cur, queue.is_empty(), false)?;
     while let Some(seg) = queue.pop_front() {
         if seg == ".." {
-            if let Some(v) = on_parent_escape(&cur) { return Err(v); }
+            if let Some(v) = on_parent_escape(&cur) { return ControlFlow::Break(v); }
             cur.pop();
         } else {
             cur.push(&seg);
         }
-        if let WalkStep::Done(v) = on_step(&cur, queue.is_empty(), false) { return Err(v); }
+        on_step(&cur, queue.is_empty(), false)?;
         match fs::symlink_metadata(&cur) {
             Ok(m) if m.file_type().is_symlink() => {
-                if let WalkStep::Done(v) = on_step(&cur, queue.is_empty(), true) { return Err(v); }
+                on_step(&cur, queue.is_empty(), true)?;
                 hops += 1;
-                if hops > MAX_SYMLINK_HOPS { return Err(on_err()); }
-                let Ok(target) = fs::read_link(&cur) else { return Err(on_err()); };
+                if hops > MAX_SYMLINK_HOPS { return ControlFlow::Break(on_err()); }
+                let Ok(target) = fs::read_link(&cur) else { return ControlFlow::Break(on_err()); };
                 let mut next_base = if target.is_absolute() { PathBuf::new() } else { cur.parent().unwrap_or(Path::new("/")).to_path_buf() };
                 let mut next_q = VecDeque::new();
                 push_path_components(&target, &mut next_base, &mut next_q, true);
                 next_q.append(&mut queue);
                 cur = next_base;
                 queue = next_q;
-                if let WalkStep::Done(v) = on_step(&cur, queue.is_empty(), false) { return Err(v); }
+                on_step(&cur, queue.is_empty(), false)?;
             }
             Ok(_) => {}
-            Err(e) if is_not_found_or_not_dir(&e) => {
-                if let WalkStep::Done(v) = on_missing(&cur, queue.is_empty(), e.kind()) { return Err(v); }
-            }
-            Err(_) => return Err(on_err()),
+            Err(e) if is_not_found_or_not_dir(&e) => on_missing(&cur, queue.is_empty(), e.kind())?,
+            Err(_) => return ControlFlow::Break(on_err()),
         }
     }
-    Ok(cur)
+    ControlFlow::Continue(cur)
 }
 
 /// Follow an on-disk path component-by-component (up to `MAX_SYMLINK_HOPS` symlink hops) checking
@@ -258,22 +267,22 @@ pub(crate) fn trace_symlink_queue(
         queue,
         &|p| (fail_on_escape && p == canon_root).then(|| unbumpable.first().cloned()),
         &mut |p, at_end, is_link| {
-            if is_link { return WalkStep::Continue; }
-            if let Some(hit) = check_in_root(p, at_end) { return WalkStep::Done(Some(hit)); }
-            if at_end && is_ignored_dir(p) { return WalkStep::Done(None); }
-            WalkStep::Continue
+            if is_link { return ControlFlow::Continue(()); }
+            if let Some(hit) = check_in_root(p, at_end) { return ControlFlow::Break(Some(hit)); }
+            if at_end && is_ignored_dir(p) { return ControlFlow::Break(None); }
+            ControlFlow::Continue(())
         },
         &|_, _, kind| {
-            if kind == std::io::ErrorKind::NotFound { WalkStep::Continue }
-            else { WalkStep::Done(unbumpable.first().cloned()) }
+            if kind == std::io::ErrorKind::NotFound { ControlFlow::Continue(()) }
+            else { ControlFlow::Break(unbumpable.first().cloned()) }
         },
         &|| unbumpable.first().cloned(),
     );
     match res {
-        Err(v) => v,
-        Ok(cur) if is_ignored_dir(&cur) => None,
-        Ok(cur) if fs::symlink_metadata(&cur).is_ok_and(|m| m.is_dir()) => on_terminal_dir(&cur),
-        Ok(_) => None,
+        ControlFlow::Break(v) => v,
+        ControlFlow::Continue(cur) if is_ignored_dir(&cur) => None,
+        ControlFlow::Continue(cur) if fs::symlink_metadata(&cur).is_ok_and(|m| m.is_dir()) => on_terminal_dir(&cur),
+        ControlFlow::Continue(_) => None,
     }
 }
 
@@ -292,6 +301,7 @@ pub(crate) fn dep_matches_unbumpable<'a>(
     raw: &str, root: &Path, root_prefix: &str, old_prefix: Option<&str>, base_rel: Option<&str>,
     unbumpable: &'a [String], allow_suffix: bool,
 ) -> Option<&'a str> {
+    if unbumpable.is_empty() { return None; }
     let win = cfg!(windows)
         || old_prefix.is_some_and(|p| p.contains('\\'))
         || (raw.len() >= 3 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':' && raw.as_bytes()[2] == b'\\');

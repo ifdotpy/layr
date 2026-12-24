@@ -24,21 +24,21 @@
 //! sharing the same `CARGO_TARGET_DIR` is out of scope.
 
 use anyhow::Result;
-use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 
 use crate::adapters::{normalize_prefix, Stamp};
 use crate::cache_common::{
     dep_matches_unbumpable, for_each_makefile_prereq, is_abs_dep_path, is_not_found_or_not_dir,
     norm_os_path, norm_slashes, push_path_components, resolve_no_symlink, trace_symlink_queue,
-    walk_symlink_queue, WalkStep, MAX_DIR_WALK_BUDGET, MAX_DIR_WALK_DEPTH,
+    walk_symlink_queue, MAX_DIR_WALK_BUDGET, MAX_DIR_WALK_DEPTH,
 };
 use crate::inputs::{stamp_of, InputFloor};
 
-use super::bin_dep::{parse_cargo_binary_dep, BinDepEntries, BinDepKind};
+use super::bin_dep::{parse_cargo_binary_dep, BinDepKind};
 use super::{
     cargo_workspace_rel, collect_cargo_metadata_files, index_classic_fingerprints,
     is_cargo_unit_hash, unit_dep_fingerprint_dir_with_map, unit_pkg_and_hash_from_fingerprint,
@@ -411,72 +411,11 @@ fn join_tok_pfx(space: u8, pfx: &str, rel: &str) -> String {
     else { format!("{pfx}/{rel}") }
 }
 
-/// Single parallel read/parse pass over Cargo metadata files shared by `collect_cargo_unit_roots`,
-/// `verify_unbumpable`, and `cargo_input_floor` (avoids reading/parsing every `.d`, `dep-*`, and
-/// `*.json` file twice).
-#[derive(Default)]
-pub(super) struct CargoParsedMeta {
-    pub dep_info: HashMap<PathBuf, std::result::Result<String, String>>,
-    pub bin_deps: HashMap<PathBuf, std::result::Result<(Vec<u8>, Option<BinDepEntries>), String>>,
-    pub fp_json: HashMap<PathBuf, std::result::Result<Value, String>>,
-    pub bs_hashes: HashMap<PathBuf, String>,
-}
-
-impl CargoParsedMeta {
-    fn merge(mut self, other: Self) -> Self {
-        self.dep_info.extend(other.dep_info);
-        self.bin_deps.extend(other.bin_deps);
-        self.fp_json.extend(other.fp_json);
-        self.bs_hashes.extend(other.bs_hashes);
-        self
-    }
-
-    pub(super) fn load(
-        work: &[(PathBuf, CargoFileKind)],
-        cache_dir: &Path,
-        fp_by_profile_hash: &HashMap<(PathBuf, String), Option<PathBuf>>,
-        all_dep_info: bool,
-    ) -> Self {
-        work.par_iter()
-            .fold(Self::default, |mut acc, (path, kind)| {
-                let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                match kind {
-                    CargoFileKind::DepInfo
-                        if all_dep_info || unit_dep_fingerprint_dir_with_map(cache_dir, path, fp_by_profile_hash).is_some() =>
-                    {
-                        acc.dep_info.insert(path.clone(), fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display())));
-                    }
-                    CargoFileKind::FingerprintJson => {
-                        let r = fs::read_to_string(path)
-                            .map_err(|e| format!("read {}: {e}", path.display()))
-                            .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|e| format!("parse {}: {e}", path.display())));
-                        acc.fp_json.insert(path.clone(), r);
-                    }
-                    CargoFileKind::Timestamp if fname.starts_with("dep-") => {
-                        let r = fs::read(path)
-                            .map_err(|e| format!("read {}: {e}", path.display()))
-                            .map(|raw| { let e = parse_cargo_binary_dep(&raw); (raw, e) });
-                        acc.bin_deps.insert(path.clone(), r);
-                    }
-                    CargoFileKind::Timestamp if fname.starts_with("build-script-") => {
-                        if let Ok(raw) = fs::read_to_string(path) && is_cargo_unit_hash(raw.trim()) {
-                            acc.bs_hashes.insert(path.clone(), raw.trim().to_ascii_lowercase());
-                        }
-                    }
-                    _ => {}
-                }
-                acc
-            })
-            .reduce(Self::default, Self::merge)
-    }
-}
-
 pub(super) fn collect_cargo_unit_roots(
     wctx: &WatchCtx<'_>,
     cache_dir: &Path,
     work: &[(PathBuf, CargoFileKind)],
     fp_by_profile_hash: &HashMap<(PathBuf, String), Option<PathBuf>>,
-    parsed: &CargoParsedMeta,
 ) -> HashMap<PathBuf, PkgRoot> {
     let Some(canon_root) = wctx.canon_root else { return HashMap::new() };
     let ws_base = wctx.ws_rel.map_or_else(|| wctx.root.to_path_buf(), |w| wctx.root.join(w));
@@ -487,7 +426,8 @@ pub(super) fn collect_cargo_unit_roots(
         let b = tok.as_bytes();
         b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && !matches!(b.get(2), Some(b'/' | b'\\'))
     };
-    let mut unit_deps: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    // Keep only paths per unit so `.d` files are streamed and dropped one unit at a time (bounded RSS).
+    let mut unit_dep_files: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
     let mut unit_pkg_rels: HashMap<PathBuf, (String, Vec<String>, HashSet<String>)> = HashMap::new();
     let mut hash_to_unit: HashMap<(String, String), Option<PathBuf>> = HashMap::new();
     let mut run_bs_units: Vec<(PathBuf, String, PathBuf)> = Vec::new();
@@ -495,24 +435,18 @@ pub(super) fn collect_cargo_unit_roots(
         let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         match kind {
             CargoFileKind::DepInfo => {
-                if let Some(unit_dir) = unit_dep_fingerprint_dir_with_map(cache_dir, path, fp_by_profile_hash)
-                    && let Some(Ok(text)) = parsed.dep_info.get(path)
-                {
-                    let entry = unit_deps.entry(unit_dir).or_default();
-                    for_each_makefile_prereq(text, false, false, |tok| {
-                        if !is_env_tok(tok) { entry.push(tok.to_owned()); }
-                        false
-                    });
+                if let Some(unit_dir) = unit_dep_fingerprint_dir_with_map(cache_dir, path, fp_by_profile_hash) {
+                    unit_dep_files.entry(unit_dir).or_default().push(path.clone());
                 }
             }
             CargoFileKind::Timestamp => {
                 let Some(unit_dir) = path.parent() else { continue };
                 let Some((pkg, _)) = unit_pkg_and_hash_from_fingerprint(path) else { continue };
                 if fname.starts_with("dep-") {
-                    if let Some(Ok((raw, Some(entries)))) = parsed.bin_deps.get(path) {
+                    if let Ok(raw) = fs::read(path) && let Some(entries) = parse_cargo_binary_dep(&raw) {
                         let (mut rels, mut non_pkg) = (Vec::new(), HashSet::new());
-                        for &(k, ref r) in entries {
-                            let Ok(s) = std::str::from_utf8(&raw[r.clone()]) else { continue };
+                        for (k, r) in entries {
+                            let Ok(s) = std::str::from_utf8(&raw[r]) else { continue };
                             if k == BinDepKind::Package {
                                 rels.push(s.to_owned());
                             } else if matches!(k, BinDepKind::Absolute | BinDepKind::Workspace) {
@@ -530,10 +464,13 @@ pub(super) fn collect_cargo_unit_roots(
                         }
                         unit_pkg_rels.insert(unit_dir.to_path_buf(), (pkg, rels, non_pkg));
                     }
-                } else if let Some(h) = parsed.bs_hashes.get(path) {
-                    hash_to_unit.entry((pkg, h.clone()))
-                        .and_modify(|cur| { if cur.as_deref() != Some(unit_dir) { *cur = None; } })
-                        .or_insert(Some(unit_dir.to_path_buf()));
+                } else if fname.starts_with("build-script-") && let Ok(raw) = fs::read_to_string(path) {
+                    let h = raw.trim();
+                    if is_cargo_unit_hash(h) {
+                        hash_to_unit.entry((pkg, h.to_ascii_lowercase()))
+                            .and_modify(|cur| { if cur.as_deref() != Some(unit_dir) { *cur = None; } })
+                            .or_insert(Some(unit_dir.to_path_buf()));
+                    }
                 }
             }
             CargoFileKind::FingerprintJson if fname.starts_with("run-build-script-") => {
@@ -558,7 +495,20 @@ pub(super) fn collect_cargo_unit_roots(
     };
 
     for (unit_dir, (pkg, pkg_rels, non_pkg)) in &unit_pkg_rels {
-        let Some(dep_toks) = unit_deps.get(unit_dir) else { continue };
+        let Some(dep_paths) = unit_dep_files.get(unit_dir) else { continue };
+        let mut dep_toks = Vec::new();
+        let mut read_any = false;
+        for dp in dep_paths {
+            if let Ok(text) = fs::read_to_string(dp) {
+                read_any = true;
+                for_each_makefile_prereq(&text, false, false, |tok| {
+                    if !is_env_tok(tok) { dep_toks.push(tok.to_owned()); }
+                    false
+                });
+            }
+        }
+        if !read_any { continue; }
+        let dep_toks = &dep_toks;
         let clean_rels: Vec<String> = pkg_rels.iter()
             .filter(|r| !r.is_empty() && !Path::new(r).is_absolute() && !Path::new(r).components().any(|c| matches!(c, Component::ParentDir)))
             .map(|r| norm_slashes(r).into_owned())
@@ -720,7 +670,8 @@ pub(super) fn collect_cargo_unit_roots(
     }
 
     for (run_dir, pkg, json_path) in run_bs_units {
-        let Some(Ok(val)) = parsed.fp_json.get(&json_path) else { continue };
+        let Ok(raw) = fs::read_to_string(&json_path) else { continue };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else { continue };
         let Some(deps) = val.get("deps").and_then(Value::as_array) else { continue };
         let mut resolved: Option<PkgRoot> = None;
         let mut ok = true;
@@ -979,13 +930,13 @@ fn trace_path_hops(
         cur,
         q,
         &|p| p.parent().is_none().then_some(None),
-        &mut |p, _, is_link| if reject(p, is_link) { WalkStep::Done(None) } else { WalkStep::Continue },
-        &|_, at_end, _| WalkStep::Done(if allow_missing_leaf && at_end { Some(None) } else { None }),
+        &mut |p, _, is_link| if reject(p, is_link) { ControlFlow::Break(None) } else { ControlFlow::Continue(()) },
+        &|_, at_end, _| ControlFlow::Break(if allow_missing_leaf && at_end { Some(None) } else { None }),
         &|| None,
     );
     match res {
-        Err(v) => v,
-        Ok(end) => fs::canonicalize(&end).ok().map(Some),
+        ControlFlow::Break(v) => v,
+        ControlFlow::Continue(end) => fs::canonicalize(&end).ok().map(Some),
     }
 }
 
@@ -1087,9 +1038,7 @@ pub(super) fn cargo_input_floor(
     let (canon_cache, ws_rel) = (fs::canonicalize(cache_dir).ok(), cargo_workspace_rel(root, cache_rel_path));
     let wctx = WatchCtx::new(root, Some(&canon_root), canon_cache.as_deref(), cache_rel_path, &new_prefix, old_prefix, ws_rel.as_deref(), &[]);
     let fp_by_profile_hash = index_classic_fingerprints(&work);
-    let mut parsed = CargoParsedMeta::load(&work, cache_dir, &fp_by_profile_hash, false);
-    let unit_roots = collect_cargo_unit_roots(&wctx, cache_dir, &work, &fp_by_profile_hash, &parsed);
-    parsed.dep_info.clear();
+    let unit_roots = collect_cargo_unit_roots(&wctx, cache_dir, &work, &fp_by_profile_hash);
     let proven_ws_root = {
         let rel = wctx.ws_rel.unwrap_or("");
         resolve_no_symlink(&canon_root, rel).ok().flatten()
@@ -1105,14 +1054,12 @@ pub(super) fn cargo_input_floor(
     for (path, kind) in &work {
         if *kind != CargoFileKind::Timestamp || !path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("dep-")) { continue; }
         let ts = base_ts(path);
-        let Some(Ok((raw, Some(entries)))) = parsed.bin_deps.get(path) else {
-            floor.min_global(ts);
-            continue;
-        };
+        let Ok(raw) = fs::read(path) else { floor.min_global(ts); continue; };
+        let Some(entries) = parse_cargo_binary_dep(&raw) else { floor.min_global(ts); continue; };
         parsed_deps.insert(path.clone());
         let unit_root = path.parent().and_then(|d| unit_roots.get(d));
-        for &(k, ref r) in entries {
-            let Ok(p) = std::str::from_utf8(&raw[r.clone()]) else { floor.min_global(ts); break; };
+        for (k, r) in entries {
+            let Ok(p) = std::str::from_utf8(&raw[r]) else { floor.min_global(ts); break; };
             if k == BinDepKind::Target {
                 record_target_rel(canon_cache.as_deref(), p, ts, &canon_root, &wctx, &mut dir_cache, &mut floor);
             } else if Path::new(p).is_absolute() || k == BinDepKind::Absolute {
@@ -1136,8 +1083,9 @@ pub(super) fn cargo_input_floor(
     for (path, kind) in &work {
         if *kind != CargoFileKind::FingerprintJson { continue; }
         let ts = base_ts(path);
-        let Some(local) = parsed.fp_json.get(path).and_then(|r| r.as_ref().ok())
-            .and_then(|v| v.get("local").and_then(Value::as_array)) else { floor.min_global(ts); continue; };
+        let Ok(raw) = fs::read_to_string(path) else { floor.min_global(ts); continue; };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else { floor.min_global(ts); continue; };
+        let Some(local) = val.get("local").and_then(Value::as_array) else { floor.min_global(ts); continue; };
         let unit_root = path.parent().and_then(|d| unit_roots.get(d));
         let is_run_bs = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("run-build-script-"));
         for item in local {

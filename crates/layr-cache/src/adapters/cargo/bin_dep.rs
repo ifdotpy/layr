@@ -1,6 +1,7 @@
 //! Cargo binary dep-info (`dep-*` in `.fingerprint/` / `build/*/fingerprint/`) codec and relocation.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::cache_common::{dep_matches_unbumpable, is_abs_dep_bytes};
@@ -111,17 +112,20 @@ pub(super) fn relocate_cargo_binary_dep(path: &Path, old: &str, new: &str) -> Re
 }
 
 pub(super) fn cargo_binary_dep_hits(
-    data: &[u8],
-    entries: &[(BinDepKind, std::ops::Range<usize>)],
+    path: &Path,
     wctx: &super::watch::WatchCtx<'_>,
     unit_root: Option<&super::watch::PkgRoot>,
     dir_cache: &mut std::collections::HashMap<PathBuf, Option<String>>,
 ) -> Result<Option<String>> {
-    for &(kind, ref range) in entries {
+    let data = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let Some(entries) = parse_cargo_binary_dep(&data) else {
+        return Ok(Some(wctx.unbumpable[0].clone()));
+    };
+    for (kind, range) in entries {
         if kind == BinDepKind::Target {
             continue;
         }
-        let p = std::str::from_utf8(&data[range.clone()])?;
+        let p = std::str::from_utf8(&data[range])?;
         if kind == BinDepKind::Package && !Path::new(p).is_absolute() {
             let Some(root) = unit_root else {
                 return Ok(Some(wctx.unbumpable[0].clone()));

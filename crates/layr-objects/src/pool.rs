@@ -844,8 +844,8 @@ impl ObjectPool {
     fn load_raw_leaf_index(&self) -> HashSet<ObjectId> {
         let Ok(bytes) = fs::read(self.root.join(RAW_LEAF_INDEX_NAME)) else { return HashSet::new(); };
         let Some(body) = bytes.strip_prefix(RAW_LEAF_INDEX_MAGIC) else { return HashSet::new(); };
-        if !body.len().is_multiple_of(32) { return HashSet::new(); }
-        body.as_chunks::<32>().0.iter().map(|&c| ObjectId(c)).collect()
+        if !body.len().is_multiple_of(ObjectId::LEN) { return HashSet::new(); }
+        body.as_chunks::<{ ObjectId::LEN }>().0.iter().map(|&c| ObjectId(c)).collect()
     }
 
     fn save_raw_leaf_index(&self, ids: &HashSet<ObjectId>) {

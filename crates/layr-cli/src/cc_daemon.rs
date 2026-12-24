@@ -203,10 +203,15 @@ mod imp {
         }
         #[cfg(target_os = "linux")]
         let listener = {
+            use std::os::unix::fs::PermissionsExt;
+            // Matches `UnixListener::bind` (kernel clamps `u32::MAX` to `somaxconn`).
+            const CC_LISTEN_BACKLOG: u32 = u32::MAX;
             let sock = tokio::net::UnixSocket::new_stream().context("create layr-cc UDS socket")?;
             sock.set_permissions(tokio::net::unix::Permissions::from_mode(0o600)).context("set 0600 on layr-cc UDS")?;
             sock.bind(&sock_path).with_context(|| format!("bind layr-cc UDS {}", sock_path.display()))?;
-            sock.listen(128).with_context(|| format!("listen layr-cc UDS {}", sock_path.display()))?
+            // Restore owner rw even when a restrictive process umask (e.g. 0200/0777) masked bind().
+            let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+            sock.listen(CC_LISTEN_BACKLOG).with_context(|| format!("listen layr-cc UDS {}", sock_path.display()))?
         };
         #[cfg(not(target_os = "linux"))]
         let listener = {

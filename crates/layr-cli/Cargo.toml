@@ -47,4 +47,4 @@ blake3.workspace = true
 insta.workspace = true
 layr-testkit.workspace = true
 layr-vfs-fskit = { path = "../layr-vfs-fskit" }
-syn = { version = "3", features = ["full", "visit"] }
+syn = { version = "2", features = ["full", "visit"] }

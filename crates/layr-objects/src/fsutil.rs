@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use std::fs::{File, Metadata};
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const EXT_SUPER_MAGIC: i64 = 0xEF53;
@@ -229,14 +228,13 @@ impl FileStatKey {
     }
 }
 
-/// Atomically write `bytes` to `path` via a unique sibling temp file (`create_new` + `rename`).
+/// Atomically write `bytes` to `path` via a short, destination-length-independent sibling temp
+/// file (`create_new` + random nonce + `rename`), retrying on rare `AlreadyExists` collisions.
 pub fn write_file_atomic(path: &Path, bytes: &[u8], tag: &str, mode: Option<u32>, sync: bool) -> Result<()> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    const MAX_TEMP_ATTEMPTS: usize = 8;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("out");
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{fname}.{tag}.{}.{seq}.tmp", std::process::id()));
+    std::fs::create_dir_all(parent).with_context(|| format!("create parent dir {}", parent.display()))?;
+    let pid = std::process::id();
     let mut opts = std::fs::OpenOptions::new();
     opts.create_new(true).write(true);
     #[cfg(unix)]
@@ -246,7 +244,16 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8], tag: &str, mode: Option<u32>
     }
     #[cfg(not(unix))]
     let _ = mode;
-    let mut file = opts.open(&tmp).with_context(|| format!("create temp {}", tmp.display()))?;
+    let mut attempt = 0;
+    let (tmp, mut file) = loop {
+        attempt += 1;
+        let cand = parent.join(format!(".layr-{tag}.tmp.{pid}.{:016x}", rand::random::<u64>()));
+        match opts.open(&cand) {
+            Ok(f) => break (cand, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < MAX_TEMP_ATTEMPTS => continue,
+            Err(e) => return Err(e).with_context(|| format!("create temp {}", cand.display())),
+        }
+    };
     let res = file.write_all(bytes).and_then(|()| if sync { file.sync_all() } else { Ok(()) });
     drop(file);
     if let Err(e) = res.and_then(|()| std::fs::rename(&tmp, path)) {
@@ -448,5 +455,30 @@ mod tests {
         assert!(http1_exchange(&mut eof, "GET", "/x", None, b"", true).is_err());
         let mut eof2 = MockStream { written: Vec::new(), resp: std::io::Cursor::new(b"HTTP/1.1 200 OK\r\n\r\nok".to_vec()) };
         assert_eq!(http1_exchange(&mut eof2, "GET", "/x", None, b"", false).unwrap(), (200, b"ok".to_vec()));
+    }
+
+    #[test]
+    fn write_file_atomic_handles_long_names_modes_and_cleans_up_on_rename_error() {
+        let dir = std::env::temp_dir().join(format!("layr-fsutil-atomic-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Near-NAME_MAX (250-byte) ASCII destination must succeed because temp names are short.
+        let long_path = dir.join("a".repeat(250));
+        write_file_atomic(&long_path, b"payload", "cost", Some(0o600), true).unwrap();
+        assert_eq!(std::fs::read(&long_path).unwrap(), b"payload");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&long_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode & 0o077, 0, "group/other bits must be cleared for mode 0600");
+        }
+        // Renaming onto an existing directory fails and must clean up the temp file.
+        let blocked = dir.join("is-a-dir");
+        std::fs::create_dir_all(&blocked).unwrap();
+        assert!(write_file_atomic(&blocked, b"fail", "cost", None, false).is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "stray temp files left after failed rename: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

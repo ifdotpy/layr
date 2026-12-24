@@ -184,7 +184,7 @@ pub fn git_tree_entries(mut raw: &[u8]) -> impl Iterator<Item = Result<(&[u8], G
             if matches!(name, b"" | b"." | b"..") || name.eq_ignore_ascii_case(b".git") || name.contains(&b'/') {
                 bail!("malformed git tree: unsafe entry name");
             }
-            let (oid, tail) = after_nul.split_at_checked(20).ok_or_else(|| anyhow!("truncated git tree entry oid"))?;
+            let (oid, tail) = after_nul.split_at_checked(GitOid::LEN).ok_or_else(|| anyhow!("truncated git tree entry oid"))?;
             raw = tail;
             Ok((name, GitOid(oid.try_into()?), mode))
         })())

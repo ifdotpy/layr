@@ -460,7 +460,7 @@ mod tests {
         let hotset_dir = hs_path.parent().unwrap();
         for entry in fs::read_dir(hotset_dir).unwrap() {
             let name = entry.unwrap().file_name().to_string_lossy().to_string();
-            assert!(!name.contains(".tmp."), "stray temp file left behind: {name}");
+            assert!(!name.contains(".tmp.") && !name.starts_with(".layr-"), "stray temp file left behind: {name}");
         }
 
         // Mount #2: fresh device with cold RAM LRU loads learned hotset and enqueues exact chunks.

@@ -11,8 +11,8 @@ use crate::adapters::{MtimeUnavailable, Stamp};
 
 const NINJA_LOG_V5_NANOS_THRESHOLD: u64 = 1_000_000_000_000;
 const NINJA_DEPS_MAGIC: &[u8] = b"# ninjadeps\n";
-const NINJA_DEPS_HEADER_LEN: usize = 16;
 const NINJA_DEPS_U32_LEN: usize = 4;
+const NINJA_DEPS_HEADER_LEN: usize = NINJA_DEPS_MAGIC.len() + NINJA_DEPS_U32_LEN;
 const NINJA_DEPS_RECORD_DEPS_BIT: u32 = 0x8000_0000;
 const NINJA_DEPS_RECORD_SIZE_MASK: u32 = 0x7fff_ffff;
 

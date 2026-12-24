@@ -264,6 +264,7 @@ pub trait CacheAdapter: Send + Sync {
     }
 
     /// Classify a file inside a cache directory into an EROFS placement hotness tier (0 = hottest, 3 = cold).
+    /// `ancestors` is ordered parent-first (immediate parent at index `0`, walking up to cache root).
     fn hotness_tier(&self, _ancestors: &[&str], _name: &str) -> u8 { HOTNESS_TIER_COLD }
 
     fn uses_mtime(&self) -> bool { false }
