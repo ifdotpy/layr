@@ -669,7 +669,7 @@ pub fn cmd_cache_sweep(ctx: &CliCtx, name: Option<String>, dry_run: bool, grace_
         let _ = fs::create_dir_all(&locks);
         let pending = locks.join("trash-sweep.pending");
         let _ = fs::write(&pending, b"1");
-        let Ok(lock) = fs::OpenOptions::new().create(true).read(true).write(true).open(locks.join("trash-sweep.lock")) else {
+        let Ok(lock) = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(locks.join("trash-sweep.lock")) else {
             return Ok(());
         };
         let mut failed = std::collections::HashSet::new();

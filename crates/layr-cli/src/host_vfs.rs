@@ -993,7 +993,7 @@ pub fn host_try_fork(home: &Path, req: &ForkLineRequest) -> Result<bool> {
 fn lock_fskit_manifest(home: &Path, project: &str) -> Result<(PathBuf, fs::File)> {
     let proj_dir = home.join("projects").join(project);
     fs::create_dir_all(&proj_dir)?;
-    let lock = fs::OpenOptions::new().create(true).read(true).write(true).open(proj_dir.join("layrfs2-project.json.lock"))?;
+    let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(proj_dir.join("layrfs2-project.json.lock"))?;
     lock.lock()?;
     Ok((proj_dir.join("layrfs2-project.json"), lock))
 }

@@ -197,8 +197,8 @@ impl CommitGraph {
         if let Some(res) = self.try_linear_main_fast_path(&mut stmt, head_id, main_id, 64)? {
             return Ok(res);
         }
-        let mut marks = Vec::new();
-        marks.resize(self.nodes.len(), 0u8);
+        let n = self.nodes.len();
+        let mut marks = vec![0u8; n];
         let head_order = self.mark_ancestors(&mut stmt, head_id, 1, &mut marks)?;
         let main_order = self.mark_ancestors(&mut stmt, main_id, 2, &mut marks)?;
         marks.resize(self.nodes.len(), 0);

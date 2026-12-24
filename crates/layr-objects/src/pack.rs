@@ -114,8 +114,9 @@ impl PackStore {
             let pack_len = meta.len();
             let pack_idx = packs.len();
             let mut valid = true;
-            let mut entries = Vec::with_capacity(body.len() / PACK_IDX_REC_LEN);
-            for rec in body.chunks_exact(PACK_IDX_REC_LEN) {
+            let (recs, _) = body.as_chunks::<PACK_IDX_REC_LEN>();
+            let mut entries = Vec::with_capacity(recs.len());
+            for rec in recs {
                 let id = ObjectId(rec[0..32].try_into().unwrap());
                 let offset = u64::from_le_bytes(rec[32..40].try_into().unwrap());
                 let len = u32::from_le_bytes(rec[40..44].try_into().unwrap());

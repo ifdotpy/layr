@@ -395,21 +395,21 @@ fn fast_forward_clean_lines(repo: &Repo) -> Result<()> {
         let mut changed = false;
 
         // 1. Check `main` head fast-forward for `main` line (or lines tracking `refs/heads/main`).
-        if line.name == "main" || line.attached_ref.as_deref() == Some("refs/heads/main") {
-            if let Some(main_ref) = repo.get_ref("main", "refs/heads/main")? {
-                let cur_head = line.layer_heads.get("main").map(String::as_str);
-                let can_ff = match cur_head {
-                    None => true,
-                    Some(h) if h != main_ref.target_oid => {
-                        repo.is_ancestor(h, &main_ref.target_oid).unwrap_or(false)
-                    }
-                    _ => false,
-                };
-                if can_ff {
-                    line.layer_heads
-                        .insert("main".to_string(), main_ref.target_oid);
-                    changed = true;
+        if (line.name == "main" || line.attached_ref.as_deref() == Some("refs/heads/main"))
+            && let Some(main_ref) = repo.get_ref("main", "refs/heads/main")?
+        {
+            let cur_head = line.layer_heads.get("main").map(String::as_str);
+            let can_ff = match cur_head {
+                None => true,
+                Some(h) if h != main_ref.target_oid => {
+                    repo.is_ancestor(h, &main_ref.target_oid).unwrap_or(false)
                 }
+                _ => false,
+            };
+            if can_ff {
+                line.layer_heads
+                    .insert("main".to_string(), main_ref.target_oid);
+                changed = true;
             }
         }
 

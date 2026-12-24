@@ -438,7 +438,7 @@ impl InodeSlab {
     pub fn bump_all_generations(&self) {
         self.restart_ctime();
         let mut g = self.inner.write().unwrap();
-        let recycled: Vec<usize> = g.upper_free_list.drain(..).collect();
+        let recycled = std::mem::take(&mut g.upper_free_list);
         g.free_list.extend(recycled);
         g.min_generation = g.min_generation.saturating_add(1).max(1);
         let floor = g.min_generation;

@@ -2351,6 +2351,7 @@ mod tests {
         {
             let mut f = OpenOptions::new()
                 .create(true)
+                .truncate(true)
                 .read(true)
                 .write(true)
                 .open(&ephemeral)

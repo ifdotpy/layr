@@ -531,24 +531,20 @@ fn git_global_config(key: &str) -> Option<String> {
 }
 
 fn hostname_fallback() -> String {
-    if let Ok(h) = std::env::var("HOSTNAME") {
-        if !h.trim().is_empty() {
-            return h;
-        }
+    if let Ok(h) = std::env::var("HOSTNAME") && !h.trim().is_empty() {
+        return h;
     }
     #[cfg(unix)]
     {
         let mut buf = [0u8; 128];
         // SAFETY: gethostname writes NUL-terminated ASCII into buf.
         let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
-        if rc == 0 {
-            if let Some(nul) = buf.iter().position(|&b| b == 0) {
-                if let Ok(s) = std::str::from_utf8(&buf[..nul]) {
-                    if !s.is_empty() {
-                        return s.split('.').next().unwrap_or(s).to_string();
-                    }
-                }
-            }
+        if rc == 0
+            && let Some((head, _)) = buf.split_once(|&b| b == 0)
+            && let Ok(s) = std::str::from_utf8(head)
+            && !s.is_empty()
+        {
+            return s.split('.').next().unwrap_or(s).to_string();
         }
     }
     "workstation".to_string()

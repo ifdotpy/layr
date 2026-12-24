@@ -65,8 +65,9 @@ pub fn decode_loose_git(compressed: &[u8]) -> Result<(GitObjKind, GitOid, Vec<u8
     if dec.total_in() as usize != compressed.len() {
         bail!("trailing bytes after zlib stream in git object");
     }
-    let nul = raw.iter().position(|&b| b == 0).ok_or_else(|| anyhow!("missing NUL in git object"))?;
-    let header = std::str::from_utf8(&raw[..nul])?;
+    let (header_bytes, body) = raw.split_once(|&b| b == 0).ok_or_else(|| anyhow!("missing NUL in git object"))?;
+    let nul = header_bytes.len();
+    let header = std::str::from_utf8(header_bytes)?;
     let (kind_str, len_str) = header
         .split_once(' ')
         .ok_or_else(|| anyhow!("malformed git object header '{header}'"))?;
@@ -78,7 +79,7 @@ pub fn decode_loose_git(compressed: &[u8]) -> Result<(GitObjKind, GitOid, Vec<u8
         bail!("noncanonical git object length '{len_str}'");
     }
     let expected_len: usize = len_str.parse()?;
-    let actual_len = raw.len() - (nul + 1);
+    let actual_len = body.len();
     if actual_len != expected_len {
         bail!("git object length mismatch: header={expected_len}, actual={actual_len}");
     }
@@ -177,16 +178,14 @@ pub fn git_tree_entries(mut raw: &[u8]) -> impl Iterator<Item = Result<(&[u8], G
         if raw.is_empty() { return None; }
         let entry = std::mem::take(&mut raw);
         Some((|| {
-            let sp = entry.iter().position(|&b| b == b' ').ok_or_else(|| anyhow!("malformed git tree: missing space"))?;
-            let mode = u32::from_str_radix(std::str::from_utf8(&entry[..sp])?, 8)?;
-            let rest = &entry[sp + 1..];
-            let nul = rest.iter().position(|&b| b == 0).ok_or_else(|| anyhow!("malformed git tree: missing NUL"))?;
-            let name = &rest[..nul];
+            let (mode_bytes, rest) = entry.split_once(|&b| b == b' ').ok_or_else(|| anyhow!("malformed git tree: missing space"))?;
+            let mode = u32::from_str_radix(std::str::from_utf8(mode_bytes)?, 8)?;
+            let (name, after_nul) = rest.split_once(|&b| b == 0).ok_or_else(|| anyhow!("malformed git tree: missing NUL"))?;
             if matches!(name, b"" | b"." | b"..") || name.eq_ignore_ascii_case(b".git") || name.contains(&b'/') {
                 bail!("malformed git tree: unsafe entry name");
             }
-            let oid = rest.get(nul + 1..nul + 21).ok_or_else(|| anyhow!("truncated git tree entry oid"))?;
-            raw = &rest[nul + 21..];
+            let (oid, tail) = after_nul.split_at_checked(20).ok_or_else(|| anyhow!("truncated git tree entry oid"))?;
+            raw = tail;
             Ok((name, GitOid(oid.try_into()?), mode))
         })())
     })

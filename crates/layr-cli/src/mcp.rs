@@ -110,10 +110,8 @@ fn non_empty(s: Option<String>) -> Option<String> {
 }
 
 fn require_explicit_cwd_in_line(cwd_override: Option<&str>, req_ctx: &CliCtx) -> Result<()> {
-    if let Some(raw) = cwd_override {
-        if !raw.trim().is_empty() && req_ctx.line.is_none() {
-            anyhow::bail!("requested cwd '{raw}' is not inside an active Layr workspace line");
-        }
+    if let Some(raw) = cwd_override && !raw.trim().is_empty() && req_ctx.line.is_none() {
+        anyhow::bail!("requested cwd '{raw}' is not inside an active Layr workspace line");
     }
     Ok(())
 }
@@ -636,7 +634,7 @@ pub fn handle_mcp_line(ctx: &CliCtx, raw_line: &str) -> Option<String> {
         Err(e) => return serde_json::to_string(&JsonRpcResp::err(None, -32700, format!("parse error: {e}"))).ok(),
     };
     // Notifications (any JSON-RPC 2.0 request with no `id`) receive no response.
-    if req.id.is_none() { return None; }
+    req.id.as_ref()?;
 
     let resp = match req.method.as_str() {
         "initialize" => JsonRpcResp::ok(req.id, json!({

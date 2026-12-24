@@ -186,7 +186,7 @@ pub(crate) fn build_mapped_tree(
     if !dir.is_dir() {
         bail!("EROFS source directory does not exist: {}", dir.display());
     }
-    if chunk_size == 0 || chunk_size % EROFS_BLOCK_SIZE != 0 {
+    if chunk_size == 0 || !chunk_size.is_multiple_of(EROFS_BLOCK_SIZE) {
         bail!("chunk_size must be a positive multiple of 4096, got {chunk_size}");
     }
 
@@ -439,7 +439,7 @@ pub fn build_raw_ext4_tree_to_pool(
     if !img_path.is_file() {
         bail!("raw disk image does not exist: {}", img_path.display());
     }
-    if chunk_size == 0 || chunk_size % EROFS_BLOCK_SIZE != 0 {
+    if chunk_size == 0 || !chunk_size.is_multiple_of(EROFS_BLOCK_SIZE) {
         bail!("chunk_size must be a positive multiple of 4096, got {chunk_size}");
     }
     let raw_len = fs::metadata(img_path)?.len();
@@ -998,7 +998,7 @@ impl<'a> ErofsReader<'a> {
             }
             let bslice = &self.img[boff..boff + maxsize];
             let nameoff0 = u16::from_le_bytes([bslice[8], bslice[9]]) as usize;
-            if strict && (nameoff0 < EROFS_DIRENT_SIZE || nameoff0 > maxsize || nameoff0 % EROFS_DIRENT_SIZE != 0) {
+            if strict && (nameoff0 < EROFS_DIRENT_SIZE || nameoff0 > maxsize || !nameoff0.is_multiple_of(EROFS_DIRENT_SIZE)) {
                 bail!("malformed EROFS directory block nameoff0={nameoff0} (maxsize={maxsize})");
             }
             let count = nameoff0 / EROFS_DIRENT_SIZE;

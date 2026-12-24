@@ -50,6 +50,7 @@ mod imp {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+    #[cfg(not(target_os = "linux"))]
     use tokio::net::UnixListener;
     use tokio::sync::oneshot;
 
@@ -201,13 +202,20 @@ mod imp {
         if sock_path.exists() {
             let _ = fs::remove_file(&sock_path);
         }
-        let listener = UnixListener::bind(&sock_path)
-            .with_context(|| format!("bind layr-cc UDS {}", sock_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
-        }
+        #[cfg(target_os = "linux")]
+        let listener = {
+            let sock = tokio::net::UnixSocket::new_stream().context("create layr-cc UDS socket")?;
+            sock.set_permissions(tokio::net::unix::Permissions::from_mode(0o600)).context("set 0600 on layr-cc UDS")?;
+            sock.bind(&sock_path).with_context(|| format!("bind layr-cc UDS {}", sock_path.display()))?;
+            sock.listen(128).with_context(|| format!("listen layr-cc UDS {}", sock_path.display()))?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let listener = {
+            let listener = UnixListener::bind(&sock_path).with_context(|| format!("bind layr-cc UDS {}", sock_path.display()))?;
+            #[cfg(unix)]
+            { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)); }
+            listener
+        };
 
         let state = Arc::new(CcDaemonState::new(home));
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
