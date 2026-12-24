@@ -1040,6 +1040,10 @@ fn m160_flags_are_accepted_and_malformed_variants_rejected() {
         "-Xclang=-sys-header-deps", "-Xclang=-fno-cxx-modules",
         "-Xclang=-fno-lifetime-safety-inference", "-Xclang=-falloc-token-mode=typefunchashpointersplit",
         "-Wa,-fdebug-compilation-dir,.", "-Wa,--crel,-fdebug-compilation-dir,../src",
+        "-ObjC", "-ObjC++",
+        "-gsimple-template-names", "-gno-simple-template-names",
+        "-gsimple-template-names=simple", "-gsimple-template-names=mangled",
+        "-mmark-bti-property",
     ];
     for flag in valid_single {
         let parsed = checkout.parse(&command("clang++", &[flag])).unwrap_or_else(|e| panic!("{flag}: {e}"));
@@ -1075,8 +1079,20 @@ fn m160_flags_are_accepted_and_malformed_variants_rejected() {
     assert!(checkout.parse(&command("clang++", &["-Xclang", "-sys-header-deps"])).unwrap().has_sys_header_deps);
     assert!(checkout.parse(&command("clang++", &["-Xclang=-sys-header-deps"])).unwrap().has_sys_header_deps);
 
+    // -ObjC and -ObjC++ are Clang-only (kept in both canonical_args and preprocess_args, rejected on g++).
+    for flag in ["-ObjC", "-ObjC++"] {
+        let parsed = checkout.parse(&command("clang++", &[flag])).unwrap();
+        assert!(parsed.canonical_args.iter().any(|a| a == flag));
+        assert!(parsed.preprocess_args.iter().any(|a| a == flag));
+        assert_eq!(
+            checkout.parse(&command("g++", &[flag])).err().as_deref(),
+            Some(format!("unsupported flag {flag}").as_str()),
+        );
+    }
+
     // Malformed / unsafe variants must fail closed
     let invalid: &[&[&str]] = &[
+        &["-gsimple-template-names=bogus"],
         &["-fsanitize=function"],
         &["-fno-sanitize=address"],
         &["-fvisibility-global-new-delete=bogus"],

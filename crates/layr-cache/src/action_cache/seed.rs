@@ -60,6 +60,11 @@ pub struct SeedReport {
 #[derive(Debug)]
 enum EntryOutcome { Seeded, AlreadyCached, SkippedStale, SkippedPassthrough(String) }
 
+enum WorkItem {
+    MissingOutput,
+    Compile { dir: PathBuf, out: Option<String>, argv: Vec<String> },
+}
+
 struct NinjaDepsEntry { recorded_mtime: SystemTime, whole_sec: bool, deps: Vec<String> }
 
 impl NinjaDepsEntry {
@@ -227,44 +232,104 @@ pub fn seed_from_compdb_file(
     seed_compdb(pool, db, &load_compdb_from_file(compdb_path)?, opts)
 }
 
+fn fast_starts_with_cc(cmd: &str) -> bool {
+    let mut toks = cmd.split_ascii_whitespace().peekable();
+    loop {
+        let Some(&first) = toks.peek() else { return false };
+        let clean = first.trim_matches(|c| c == '"' || c == '\'');
+        if bin_stem_lower(clean) == "layr" {
+            let mut look = toks.clone();
+            if look.next().is_some() && look.next() == Some("cache") && look.next() == Some("cc") && look.next() == Some("--") {
+                toks = look;
+                continue;
+            }
+        }
+        if matches!(bin_stem_lower(clean).as_str(), "layr-cc" | "sccache" | "ccache") {
+            toks.next();
+            continue;
+        }
+        return first.starts_with(['"', '\'']) || is_supported_cc_binary(clean);
+    }
+}
+
+fn classify_entry(entry: &CompDbEntry, canon_dirs: &HashMap<&str, PathBuf>) -> Option<WorkItem> {
+    let dir = canon_dirs.get(entry.directory.as_str())?;
+    let missing_out = entry.output.as_deref().is_some_and(|out| !resolve_under(dir, Path::new(out)).is_file());
+    if let Some(args) = &entry.arguments && !args.is_empty() {
+        let stripped = strip_compiler_wrappers(args);
+        if stripped.is_empty() || !is_supported_cc_binary(&stripped[0]) || !stripped[1..].iter().any(|a| a == "-c") {
+            return None;
+        }
+        return Some(if missing_out {
+            WorkItem::MissingOutput
+        } else {
+            WorkItem::Compile { dir: dir.clone(), out: entry.output.clone(), argv: stripped.to_vec() }
+        });
+    }
+    let cmd = entry.command.as_deref()?.trim();
+    if cmd.is_empty() || !cmd.contains("-c") || !fast_starts_with_cc(cmd) {
+        return None;
+    }
+    // Skip full shell-word splitting for unbuilt Ninja edges whose `.o` is absent on disk.
+    if missing_out && !cmd.starts_with(['"', '\'']) && cmd.split_ascii_whitespace().any(|t| t == "-c") {
+        return Some(WorkItem::MissingOutput);
+    }
+    let raw_argv = split_shell_command(cmd)?;
+    let stripped = strip_compiler_wrappers(&raw_argv);
+    if stripped.is_empty() || !is_supported_cc_binary(&stripped[0]) || !stripped[1..].iter().any(|a| a == "-c") {
+        return None;
+    }
+    Some(if missing_out {
+        WorkItem::MissingOutput
+    } else {
+        WorkItem::Compile { dir: dir.clone(), out: entry.output.clone(), argv: stripped.to_vec() }
+    })
+}
+
 /// Seed `layr-cc` action cache (`cc:` + `dm:`) from compilation database entries without recompiling.
 pub fn seed_compdb(pool: &ObjectPool, db: &ProjectDb, entries: &[CompDbEntry], opts: &SeedOptions) -> Result<SeedReport> {
     let started = Instant::now();
-    let mut work: Vec<(PathBuf, Option<String>, Vec<String>)> = Vec::new();
+    let mut canon_dirs: HashMap<&str, PathBuf> = HashMap::new();
     for entry in entries {
-        let raw_argv = if let Some(args) = &entry.arguments && !args.is_empty() {
-            args.clone()
-        } else if let Some(cmd) = &entry.command && !cmd.trim().is_empty() {
-            let Some(split) = split_shell_command(cmd) else { continue };
-            split
-        } else {
-            continue;
-        };
-        let stripped = strip_compiler_wrappers(&raw_argv);
-        if stripped.is_empty() || !is_supported_cc_binary(&stripped[0]) || !stripped[1..].iter().any(|a| a == "-c") {
-            continue;
+        canon_dirs.entry(entry.directory.as_str()).or_insert_with(|| {
+            let raw = PathBuf::from(&entry.directory);
+            fs::canonicalize(&raw).unwrap_or(raw)
+        });
+    }
+
+    let run_pipeline = || -> Vec<EntryOutcome> {
+        let mut work: Vec<WorkItem> = entries.par_iter().filter_map(|e| classify_entry(e, &canon_dirs)).collect();
+        if let Some(lim) = opts.limit {
+            let (mut built, mut keep) = (0usize, 0usize);
+            for item in &work {
+                keep += 1;
+                if matches!(item, WorkItem::Compile { .. }) {
+                    built += 1;
+                    if built >= lim { break; }
+                }
+            }
+            work.truncate(keep);
         }
-        let raw_dir = PathBuf::from(&entry.directory);
-        let dir = fs::canonicalize(&raw_dir).unwrap_or(raw_dir);
-        work.push((dir, entry.output.clone(), stripped.to_vec()));
-        if opts.limit.is_some_and(|lim| work.len() >= lim) { break; }
-    }
-
-    let mut ninja_deps: HashMap<PathBuf, NinjaDepsMap> = HashMap::new();
-    for (dir, _, _) in &work {
-        ninja_deps.entry(dir.clone()).or_insert_with(|| NinjaDepsMap::load(dir));
-    }
-
-    let version_memo: Mutex<HashMap<(String, PathBuf), Option<String>>> = Mutex::new(HashMap::new());
-    let run_all = || -> Vec<EntryOutcome> {
+        let mut ninja_deps: HashMap<PathBuf, NinjaDepsMap> = HashMap::new();
+        for item in &work {
+            if let WorkItem::Compile { dir, .. } = item {
+                ninja_deps.entry(dir.clone()).or_insert_with(|| NinjaDepsMap::load(dir));
+            }
+        }
+        let version_memo: Mutex<HashMap<(String, PathBuf), Option<String>>> = Mutex::new(HashMap::new());
         work.par_iter()
-            .map(|(dir, out, argv)| seed_one(pool, db, dir, out.as_deref(), argv, &opts.env, &ninja_deps, &version_memo))
+            .map(|item| match item {
+                WorkItem::MissingOutput => EntryOutcome::SkippedStale,
+                WorkItem::Compile { dir, out, argv } => {
+                    seed_one(pool, db, dir, out.as_deref(), argv, &opts.env, &ninja_deps, &version_memo)
+                }
+            })
             .collect()
     };
     let outcomes = if let Some(jobs) = opts.jobs && jobs > 0 {
-        rayon::ThreadPoolBuilder::new().num_threads(jobs).build()?.install(run_all)
+        rayon::ThreadPoolBuilder::new().num_threads(jobs).build()?.install(run_pipeline)
     } else {
-        run_all()
+        run_pipeline()
     };
 
     let mut report = SeedReport { total: outcomes.len(), ..SeedReport::default() };

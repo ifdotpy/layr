@@ -570,8 +570,11 @@ fn object_only_flag(arg: &str) -> bool {
     matches!(arg,
         "-g" | "-g0" | "-g1" | "-g2" | "-g3" | "-gline-tables-only" | "-ggdb"
         | "-grecord-command-line" | "-gno-record-command-line" | "-grecord-gcc-switches" | "-gno-record-gcc-switches"
+        | "-gsimple-template-names" | "-gno-simple-template-names"
+        | "-gsimple-template-names=simple" | "-gsimple-template-names=mangled"
         | "-O" | "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Oz" | "-Og" | "-Ofast"
         | "-fstack-protector-strong" | "-fstack-protector-all" | "-moutline" | "-mno-outline"
+        | "-mmark-bti-property"
         | "-pthread" | "-pipe" | "-pedantic" | "-pedantic-errors" | "-w"
         | "-nostdinc" | "-nostdinc++" | "-m32" | "-m64"
         | "-Wall" | "-Wextra" | "-Wpedantic" | "-Werror"
@@ -859,10 +862,12 @@ fn parse_cacheable_compile(
             i += 1;
             continue;
         }
-        // Clang runs itself as -cc1 and lists resource headers in the depfile.
-        // GCC finds cc1 and as relative to its own spelling, and only the
-        // driver binary is in the key.
-        if a == "-no-canonical-prefixes" {
+        // Clang-only driver flags:
+        // - `-no-canonical-prefixes`: Clang runs itself as -cc1 and lists resource headers in the
+        //   depfile; GCC finds cc1 and as relative to its own spelling.
+        // - `-ObjC` / `-ObjC++`: Clang deterministic language toggles equivalent to
+        //   `-x objective-c` / `-x objective-c++`.
+        if matches!(a.as_str(), "-no-canonical-prefixes" | "-ObjC" | "-ObjC++") {
             if !is_clang_driver(compiler) {
                 return Err(unsupported(a));
             }
