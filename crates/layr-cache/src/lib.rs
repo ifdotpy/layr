@@ -18,6 +18,11 @@ pub use action_cache::{
     ActionLookupOutcome, PreparedCompileMiss, RemoteActionErrors, RemoteActionGet,
     CODEGEN_ENV_VARS, EXPLAIN_ENV, explain_passthrough,
 };
+pub use action_cache::seed::{
+    CompDbEntry, SeedOptions, SeedReport, load_compdb_from_file, load_compdb_from_ninja,
+    seed_compdb, seed_from_compdb_file, seed_from_ninja_dir, split_shell_command,
+    strip_compiler_wrappers,
+};
 pub use adapters::{
     adapter_for_name, clamp_baseline_mtime, raw_toolchain, CacheAdapter, CacheOriginMeta, CargoAdapter,
     NinjaAdapter, NodeAdapter, NoopAdapter, RelocateContext, RelocateReport,

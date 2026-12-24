@@ -1009,3 +1009,212 @@ fn real_clang_gcc_toolchain_and_plugin_payload_isolation() {
     assert_eq!(checkout.build(&a, &rec2), Ok("miss"), "changing -o with -grecord-command-line must miss despite plugin payload");
     assert_ne!(fs::read(a.join("first.o")).unwrap(), fs::read(a.join("second.o")).unwrap());
 }
+
+#[test]
+fn m160_flags_are_accepted_and_malformed_variants_rejected() {
+    let checkout = Checkout::new("m160-flags");
+    let valid_single: &[&str] = &[
+        "-fmodule-local-hints", "-fno-module-local-hints",
+        "-fsized-deallocation", "-fno-sized-deallocation",
+        "-falign-functions", "-fno-align-functions",
+        "-fobjc-exceptions", "-fno-objc-exceptions",
+        "-fshort-enums", "-fno-short-enums",
+        "-fparse-all-comments", "-fno-parse-all-comments",
+        "-fexperimental-relative-c++-abi-vtables", "-fno-experimental-relative-c++-abi-vtables",
+        "-mavx512f", "-mno-avx512f", "-mavx512bw", "-mavx512cd", "-mavx512dq", "-mavx512vl",
+        "-mavx512vnni", "-mavx512vbmi", "-mavx512fp16", "-mavx512bf16", "-mavxvnni",
+        "-mavxvnniint8", "-mgfni", "-mamx-int8", "-mamx-tile", "-mamx-fp16", "-mno-amx-fp16",
+        "-fsanitize=alloc-token", "-fsanitize=array-bounds,alloc-token",
+        "-fsanitize-trap=alloc-token", "-fsanitize-ignore-for-ubsan-feature=alloc-token",
+        "-fno-sanitize=function", "-fno-sanitize=alloc-token", "-fno-sanitize=array-bounds,function",
+        "-fvisibility-global-new-delete=default", "-fvisibility-global-new-delete=protected",
+        "-fvisibility-global-new-delete=hidden", "-fvisibility-global-new-delete=force-hidden",
+        "-ferror-limit=19",
+        "-mbranch-protection=none", "-mbranch-protection=standard",
+        "-mbranch-protection=bti+pac-ret+leaf+b-key+pc+gcs",
+        "-mprefer-vector-width=256", "-mprefer-vector-width=none",
+        "-mcmodel=tiny", "-mcmodel=small", "-mcmodel=kernel", "-mcmodel=medium", "-mcmodel=large",
+        "--system-header-prefix=v8", "--no-system-header-prefix=cppgc/",
+        "-miphoneos-version-min=16.0", "-mios-version-min=17.4", "-mios-simulator-version-min=18.0",
+        "-mtargetos=ios26.0-simulator",
+        "-Xclang=-sys-header-deps", "-Xclang=-fno-cxx-modules",
+        "-Xclang=-fno-lifetime-safety-inference", "-Xclang=-falloc-token-mode=typefunchashpointersplit",
+        "-Wa,-fdebug-compilation-dir,.", "-Wa,--crel,-fdebug-compilation-dir,../src",
+    ];
+    for flag in valid_single {
+        let parsed = checkout.parse(&command("clang++", &[flag])).unwrap_or_else(|e| panic!("{flag}: {e}"));
+        assert!(parsed.canonical_args.iter().any(|a| a == flag), "missing {flag} in canonical_args");
+    }
+
+    // Multi-token M160 flags: -Xclang pairs and -mllvm
+    let multi_cases: &[&[&str]] = &[
+        &["-Xclang", "-fno-cxx-modules"],
+        &["-Xclang", "-fno-lifetime-safety-inference"],
+        &["-Xclang", "-falloc-token-mode=typefunchashpointersplit"],
+        &["-Xclang", "-target-feature", "-Xclang", "+aes"],
+        &["-Xclang", "-target-feature", "-Xclang", "-sse4.2"],
+        &["-Xclang=-target-feature", "-Xclang=+crc"],
+        &["-mllvm", "-machine-outliner-reruns=2"],
+    ];
+    for flags in multi_cases {
+        let parsed = checkout.parse(&command("clang++", flags)).unwrap_or_else(|e| panic!("{flags:?}: {e}"));
+        for tok in *flags {
+            assert!(parsed.canonical_args.iter().any(|a| a == tok), "{flags:?}: missing {tok} in canonical_args");
+            assert!(parsed.preprocess_args.iter().any(|a| a == tok), "{flags:?}: missing {tok} in preprocess_args");
+        }
+    }
+
+    // -Wa,-fdebug-compilation-dir,<dir> sets explicit_compilation_dir = true
+    let wa_plain = checkout.parse(&command("clang++", &["-Wa,--crel"])).unwrap();
+    assert!(!wa_plain.explicit_compilation_dir);
+    let wa_dir = checkout.parse(&command("clang++", &["-Wa,-fdebug-compilation-dir,."])).unwrap();
+    assert!(wa_dir.explicit_compilation_dir);
+    assert!(!wa_dir.preprocess_args.iter().any(|a| a.starts_with("-Wa,")));
+
+    // -Xclang -sys-header-deps and -Xclang=-sys-header-deps set has_sys_header_deps
+    assert!(checkout.parse(&command("clang++", &["-Xclang", "-sys-header-deps"])).unwrap().has_sys_header_deps);
+    assert!(checkout.parse(&command("clang++", &["-Xclang=-sys-header-deps"])).unwrap().has_sys_header_deps);
+
+    // Malformed / unsafe variants must fail closed
+    let invalid: &[&[&str]] = &[
+        &["-fsanitize=function"],
+        &["-fno-sanitize=address"],
+        &["-fvisibility-global-new-delete=bogus"],
+        &["-ferror-limit="],
+        &["-ferror-limit=10a"],
+        &["-mbranch-protection="],
+        &["-mbranch-protection=bti+"],
+        &["-mbranch-protection=bti+bogus"],
+        &["-mprefer-vector-width=abc"],
+        &["-mcmodel=huge"],
+        &["--system-header-prefix="],
+        &["--no-system-header-prefix="],
+        &["-mios-version-min=16.0;bad"],
+        &["-mtargetos="],
+        &["-mtargetos=ios;bad"],
+        &["-Xclang="],
+        &["-Xclang=-falloc-token-mode="],
+        &["-Xclang=-falloc-token-mode=bad-mode"],
+        &["-Xclang", "-target-feature"],
+        &["-Xclang", "-target-feature", "+aes"],
+        &["-Xclang", "-target-feature", "-Xclang", "aes"],
+        &["-Xclang", "-target-feature", "-Xclang", "+"],
+        &["-mllvm", "-machine-outliner-reruns="],
+        &["-mllvm", "-machine-outliner-reruns=abc"],
+        &["-Wa,-fdebug-compilation-dir"],
+        &["-Wa,-fdebug-compilation-dir,"],
+        &["-Wa,-fdebug-compilation-dir,.,--bogus"],
+    ];
+    for flags in invalid {
+        assert!(checkout.parse(&command("clang++", flags)).is_err(), "expected rejection for {flags:?}");
+    }
+}
+
+#[test]
+fn clang_keys_ignore_path_while_gcc_keeps_path() {
+    let checkout = Checkout::new("path-free");
+    let a = checkout.out("A");
+    let base_ctx = ActionExecCtx { cwd: a.clone(), ..ActionExecCtx::from_current_process() };
+    let mut ctx1 = base_ctx.clone();
+    let mut ctx2 = base_ctx.clone();
+    let orig_path = base_ctx.env.get("PATH").cloned().unwrap_or_else(|| "/usr/bin:/bin".into());
+    ctx1.env.insert("PATH".into(), format!("/nonexistent/alpha:{orig_path}"));
+    ctx2.env.insert("PATH".into(), format!("/nonexistent/beta:{orig_path}:/extra/gamma"));
+
+    // GCC keeps PATH in the key; Clang excludes PATH from the key.
+    let src_hash = blake3::hash(b"int x = 1;\n");
+    let gcc_parsed = checkout.parse(&command("g++", &[])).unwrap();
+    assert_ne!(
+        compute_direct_key("g++\0stub", &gcc_parsed, &src_hash, &ctx1),
+        compute_direct_key("g++\0stub", &gcc_parsed, &src_hash, &ctx2),
+        "g++ must keep PATH in compile_key",
+    );
+    let clang_parsed = checkout.parse(&command("clang++", &[])).unwrap();
+    assert_eq!(
+        compute_direct_key("clang++\0stub", &clang_parsed, &src_hash, &ctx1),
+        compute_direct_key("clang++\0stub", &clang_parsed, &src_hash, &ctx2),
+        "clang++ must exclude PATH from compile_key",
+    );
+    // Other codegen env vars like CPATH still affect clang++ keys.
+    let mut ctx3 = ctx1.clone();
+    ctx3.env.insert("CPATH".into(), "/some/include/dir".into());
+    assert_ne!(
+        compute_direct_key("clang++\0stub", &clang_parsed, &src_hash, &ctx1),
+        compute_direct_key("clang++\0stub", &clang_parsed, &src_hash, &ctx3),
+    );
+
+    if !system_clang() {
+        return;
+    }
+    let args = command("clang++", &["-O2", "-c"]);
+    let args: Vec<String> = args.into_iter().filter(|a| a != "-c").chain(["-c".into()]).collect();
+    // Build #1 with PATH #1 -> miss
+    ActionCache::zero_stats(&checkout.repo.db).unwrap();
+    match ActionCache::lookup_in_ctx(&checkout.repo.pool, &checkout.repo.db, &args, &ctx1, None).unwrap() {
+        ActionLookupOutcome::Miss(miss) => {
+            compile(&a, &args);
+            assert!(ActionCache::store_prepared(&checkout.repo.pool, &checkout.repo.db, &miss).unwrap().is_some());
+        }
+        other => panic!("expected miss, got {other:?}"),
+    }
+    let obj1 = fs::read(a.join("obj/a.o")).unwrap();
+    fs::remove_file(a.join("obj/a.o")).unwrap();
+
+    // Build #2 with completely different PATH #2 -> Direct Mode hit!
+    match ActionCache::lookup_in_ctx(&checkout.repo.pool, &checkout.repo.db, &args, &ctx2, None).unwrap() {
+        ActionLookupOutcome::Hit { .. } => {}
+        other => panic!("expected direct hit across PATH change, got {other:?}"),
+    }
+    assert_eq!(fs::read(a.join("obj/a.o")).unwrap(), obj1);
+    let st_direct = ActionCache::stats(&checkout.repo.db).unwrap();
+    assert_eq!(st_direct.direct_hits, 1);
+    fs::remove_file(a.join("obj/a.o")).unwrap();
+
+    // Build #3 with PATH #2 and disable_direct=true -> Preprocessed hit!
+    let pp_ctx2 = ActionExecCtx { disable_direct: true, ..ctx2 };
+    match ActionCache::lookup_in_ctx(&checkout.repo.pool, &checkout.repo.db, &args, &pp_ctx2, None).unwrap() {
+        ActionLookupOutcome::Hit { .. } => {}
+        other => panic!("expected preprocessed hit across PATH change, got {other:?}"),
+    }
+    assert_eq!(fs::read(a.join("obj/a.o")).unwrap(), obj1);
+    let st_pp = ActionCache::stats(&checkout.repo.db).unwrap();
+    assert_eq!(st_pp.hits, 2);
+    assert_eq!(st_pp.direct_hits, 1);
+}
+
+#[test]
+fn sys_header_deps_uses_single_pass_preprocessor_with_identical_deps() {
+    if !system_clang() {
+        return;
+    }
+    let checkout = Checkout::new("sys-header-deps");
+    fs::write(checkout.root.join("src/a.cc"), "#include <stddef.h>\n#include \"a.h\"\nsize_t v() { return VALUE; }\n").unwrap();
+    let a = checkout.out("A");
+    let ctx = ActionExecCtx { cwd: a.clone(), ..ActionExecCtx::from_current_process() };
+
+    for flags in [&["-Xclang", "-sys-header-deps"][..], &["-Xclang=-sys-header-deps"][..]] {
+        let args = command("clang++", flags);
+        let parsed = checkout.parse(&args).unwrap();
+        assert!(parsed.has_sys_header_deps);
+        let pp_single = run_preprocessor("clang++", &parsed, &ctx, false).expect("single-pass preprocess");
+        let (_, m_depfile) = preprocess("clang++", &parsed, &ctx, "-M", false).expect("-E -M preprocess");
+        let m_deps = parse_makefile_deps(&m_depfile);
+        assert_eq!(pp_single.dependencies, m_deps, "single-pass -MMD -Xclang -sys-header-deps must match -E -M");
+        assert!(pp_single.dependencies.len() >= 3, "expected source + local + system headers, got {:?}", pp_single.dependencies);
+    }
+
+    // Prove via a counting wrapper around clang++ that only ONE -E invocation occurs.
+    use std::os::unix::fs::PermissionsExt;
+    let count_file = checkout.root.join("e_count.txt");
+    let wrapper = checkout.root.join("clang++");
+    fs::write(&wrapper, format!(
+        "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"-E\" ] && echo 1 >> \"{}\"; done\nexec clang++ \"$@\"\n",
+        count_file.display()
+    )).unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let args = command(wrapper.to_str().unwrap(), &["-Xclang", "-sys-header-deps"]);
+    let parsed = checkout.parse(&args).unwrap();
+    let _ = run_preprocessor(wrapper.to_str().unwrap(), &parsed, &ctx, false).unwrap();
+    let invocations = fs::read_to_string(&count_file).unwrap().lines().count();
+    assert_eq!(invocations, 1, "expected single -E pass with -Xclang -sys-header-deps, got {invocations}");
+}

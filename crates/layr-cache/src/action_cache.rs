@@ -19,6 +19,7 @@
 //!   or non-deterministic `__DATE__`/`__TIME__`/`__TIMESTAMP__` macro usage.
 
 mod clang;
+pub mod seed;
 use crate::cache_common::{
     for_each_makefile_prereq, is_native_executable_binary, lookup_action_oid, read_json_file,
     resolve_under, run_passthrough, touch_action_keys,
@@ -502,6 +503,8 @@ struct ParsedCompile {
     dep_flags: Vec<String>,
     dep_target_flags: Vec<String>,
     explicit_compilation_dir: bool,
+    is_clang: bool,
+    has_sys_header_deps: bool,
     direct_allowed: bool,
     /// Original spellings of content-keyed file flags. The compiler names these
     /// files in the depfile, so a direct hit must match them too.
@@ -556,6 +559,8 @@ const TOGGLE_F_FLAGS: &[&str] = &[
     "merge-all-constants", "lifetime-dse", "complete-member-pointers",
     "diagnostics-show-inlining-chain", "tree-vectorize", "vectorize", "slp-vectorize",
     "objc-weak", "blocks", "objc-arc", "objc-arc-exceptions",
+    "module-local-hints", "sized-deallocation", "align-functions", "objc-exceptions",
+    "short-enums", "parse-all-comments", "experimental-relative-c++-abi-vtables",
 ];
 
 // A hit can reproduce one object and its optional dependency file. Keep the
@@ -588,6 +593,8 @@ fn object_only_flag(arg: &str) -> bool {
 const X86_ISA_FEATURES: &[&str] = &[
     "mmx", "sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2",
     "avx", "avx2", "fma", "f16c", "bmi", "bmi2", "popcnt", "aes", "pclmul", "sha",
+    "avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl", "avx512vnni", "avx512vbmi",
+    "avx512fp16", "avx512bf16", "avxvnni", "avxvnniint8", "gfni", "amx-int8", "amx-tile", "amx-fp16",
 ];
 
 fn x86_isa_flag(arg: &str) -> bool {
@@ -596,11 +603,23 @@ fn x86_isa_flag(arg: &str) -> bool {
         .is_some_and(|feat| X86_ISA_FEATURES.contains(&feat))
 }
 
-// Deterministic integrated-assembler flags that only alter relocation encoding in the single `.o`.
-fn assembler_flag(arg: &str) -> bool {
-    arg.strip_prefix("-Wa,").is_some_and(|rest| {
-        !rest.is_empty() && rest.split(',').all(|o| matches!(o, "--crel" | "--no-crel" | "--allow-experimental-crel"))
-    })
+// Deterministic integrated-assembler flags that only alter relocation encoding or debug compilation dir.
+fn assembler_flag(arg: &str) -> Option<bool> {
+    let rest = arg.strip_prefix("-Wa,")?;
+    if rest.is_empty() { return None; }
+    let mut iter = rest.split(',');
+    let mut has_comp_dir = false;
+    while let Some(opt) = iter.next() {
+        match opt {
+            "--crel" | "--no-crel" | "--allow-experimental-crel" => {}
+            "-fdebug-compilation-dir" => {
+                if iter.next().is_none_or(str::is_empty) { return None; }
+                has_comp_dir = true;
+            }
+            _ => return None,
+        }
+    }
+    Some(has_comp_dir)
 }
 
 // `-Wa,`, `-Wl,` and `-Wp,` pass options to other tools and always contain a
@@ -629,12 +648,26 @@ fn object_only_value_flag(arg: &str) -> bool {
     match flag {
         "-ffp-contract" => matches!(value, "on" | "off" | "fast" | "fast-honor-pragmas"),
         "-ftrivial-auto-var-init" => matches!(value, "uninitialized" | "pattern" | "zero"),
-        "-mmacos-version-min" | "-mmacosx-version-min" => {
+        "-mmacos-version-min" | "-mmacosx-version-min"
+        | "-miphoneos-version-min" | "-mios-version-min" | "-mios-simulator-version-min" => {
             !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit() || b == b'.')
         }
+        "-mtargetos" => !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')),
         "-fsanitize" | "-fsanitize-trap" | "-fsanitize-ignore-for-ubsan-feature" => {
-            value.split(',').all(|check| UBSAN_CHECKS.contains(&check))
+            value.split(',').all(|check| check == "alloc-token" || UBSAN_CHECKS.contains(&check))
         }
+        "-fno-sanitize" => {
+            value.split(',').all(|check| matches!(check, "alloc-token" | "function") || UBSAN_CHECKS.contains(&check))
+        }
+        "-fvisibility-global-new-delete" => matches!(value, "default" | "protected" | "hidden" | "force-hidden"),
+        "-ferror-limit" => !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),
+        "-mbranch-protection" => {
+            matches!(value, "none" | "standard")
+                || (!value.is_empty() && value.split('+').all(|t| matches!(t, "bti" | "pac-ret" | "leaf" | "b-key" | "pc" | "gcs")))
+        }
+        "-mprefer-vector-width" => value == "none" || (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())),
+        "-mcmodel" => matches!(value, "tiny" | "small" | "kernel" | "medium" | "large"),
+        "--system-header-prefix" | "--no-system-header-prefix" => !value.is_empty(),
         // Explicit CPU targets are deterministic; `native` (and `native+...`) depends on host CPU.
         "-march" | "-mcpu" | "-mtune" => {
             let base = value.split('+').next().unwrap_or("");
@@ -655,6 +688,9 @@ fn mllvm_option(value: &str) -> bool {
     if let Some(v) = value.strip_prefix("-enable-ext-tsp-block-placement=") {
         return matches!(v, "0" | "1" | "true" | "false");
     }
+    if let Some(v) = value.strip_prefix("-machine-outliner-reruns=") {
+        return !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+    }
     [
         "-instcombine-lower-dbg-declare=",
         "-split-threshold-for-reg-with-hint=",
@@ -665,13 +701,31 @@ fn mllvm_option(value: &str) -> bool {
     })
 }
 
-// Front-end options accepted after -Xclang. -sys-header-deps adds system
+// Front-end options accepted after -Xclang (or -Xclang=<val>). -sys-header-deps adds system
 // headers to the -MMD depfile and does not change the object. Built-in plugins
 // declared read-only in `[action_cache] clang_plugins` in `layr.toml` are
 // accepted without `-load`; any plugin argument naming a regular file is
 // content-hashed into the key.
 fn xclang_option(value: &str) -> bool {
-    value == "-sys-header-deps"
+    matches!(value, "-sys-header-deps" | "-fno-cxx-modules" | "-fno-lifetime-safety-inference")
+        || value
+            .strip_prefix("-falloc-token-mode=")
+            .is_some_and(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+fn xclang_target_feature(value: &str) -> bool {
+    value.strip_prefix(['+', '-']).is_some_and(|feat| {
+        !feat.is_empty() && feat.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    })
+}
+
+fn xclang_next(args: &[String], i: usize) -> Option<(&str, usize)> {
+    let cur = args.get(i)?.as_str();
+    if cur == "-Xclang" {
+        args.get(i + 1).map(|v| (v.as_str(), 2))
+    } else {
+        cur.strip_prefix("-Xclang=").filter(|v| !v.is_empty()).map(|v| (v, 1))
+    }
 }
 
 fn plugin_path_candidates(val: &str) -> impl Iterator<Item = (usize, &str)> {
@@ -705,28 +759,26 @@ fn observe_plugin_value(
 }
 
 fn parse_xclang_plugin(
-    db: &ProjectDb, compiler: &str, args: &[String], i: usize, cwd: &Path,
+    db: &ProjectDb, compiler: &str, args: &[String], i: usize, next: &str, step1: usize, cwd: &Path,
     plugins: &[String], plugin_args: &mut Vec<(String, String, Vec<(usize, String)>)>,
 ) -> Result<usize, String> {
-    let next = args[i + 1].as_str();
-    let Some(val) = is_clang_driver(compiler)
-        .then(|| args.get(i + 2).filter(|s| s.as_str() == "-Xclang").and_then(|_| args.get(i + 3)))
-        .flatten()
-    else { return Err(unsupported(&format!("-Xclang {next}"))); };
+    let Some((val, step2)) = is_clang_driver(compiler).then(|| xclang_next(args, i + step1)).flatten() else {
+        return Err(unsupported(&format!("-Xclang {next}")));
+    };
     if next == "-add-plugin" {
         if val.is_empty() || !plugins.iter().any(|p| p == val) {
             return Err(unsupported(&format!("-Xclang -add-plugin {val}")));
         }
-        plugin_args.push((next.into(), val.clone(), Vec::new()));
-        return Ok(4);
+        plugin_args.push((next.into(), val.to_string(), Vec::new()));
+        return Ok(step1 + step2);
     }
     let plugin = next.strip_prefix("-plugin-arg-").unwrap_or("");
     if plugin.is_empty() || !plugins.iter().any(|p| p == plugin) {
         return Err(unsupported(&format!("-Xclang {next}")));
     }
     let obs = observe_plugin_value(db, cwd, next, val)?;
-    plugin_args.push((next.into(), val.clone(), obs));
-    Ok(4)
+    plugin_args.push((next.into(), val.to_string(), obs));
+    Ok(step1 + step2)
 }
 
 // Flags that name a file the compiler reads. The key holds the file's
@@ -768,6 +820,7 @@ fn parse_cacheable_compile(
     let value = |i: usize| args.get(i + 1).ok_or_else(|| format!("flag {} without a value", args[i]));
     let mut has_c = false;
     let mut explicit_compilation_dir = false;
+    let mut has_sys_header_deps = false;
     let mut direct_allowed = true;
     let (mut g_record, mut f_record) = (false, false);
     let mut output_file: Option<PathBuf> = None;
@@ -869,12 +922,32 @@ fn parse_cacheable_compile(
         // -Xclang passes the next argument to the compiler front end, which can
         // load plugins or write other files. Accept only known front-end options,
         // and name any other argument in the reason.
-        if a == "-Xclang" {
-            let next = value(i)?;
+        if a == "-Xclang" || a.starts_with("-Xclang=") {
+            let (next, step) = if a == "-Xclang" {
+                (value(i)?.as_str(), 2usize)
+            } else {
+                let Some(val) = a.strip_prefix("-Xclang=").filter(|v| !v.is_empty()) else {
+                    return Err(unsupported(a));
+                };
+                (val, 1usize)
+            };
             if xclang_option(next) {
-                canonical_args.extend([a.clone(), next.clone()]);
-                preprocess_args.extend([a.clone(), next.clone()]);
-                i += 2;
+                if next == "-sys-header-deps" { has_sys_header_deps = true; }
+                canonical_args.extend_from_slice(&args[i..i + step]);
+                preprocess_args.extend_from_slice(&args[i..i + step]);
+                i += step;
+                continue;
+            }
+            if next == "-target-feature" {
+                let Some((feat, step2)) = xclang_next(&args, i + step) else {
+                    return Err(unsupported(&format!("-Xclang {next}")));
+                };
+                if !xclang_target_feature(feat) {
+                    return Err(unsupported(&format!("-Xclang {next} -Xclang {feat}")));
+                }
+                canonical_args.extend_from_slice(&args[i..i + step + step2]);
+                preprocess_args.extend_from_slice(&args[i..i + step + step2]);
+                i += step + step2;
                 continue;
             }
             if next == "-add-plugin" || next.starts_with("-plugin-arg-") {
@@ -883,10 +956,10 @@ fn parse_cacheable_compile(
                         .map(|p| layr_core::RepoConfig::load_action_cache_plugins(p, cwd))
                         .unwrap_or_default()
                 });
-                i += parse_xclang_plugin(db, compiler, &args, i, cwd, plugins, &mut plugin_args)?;
+                i += parse_xclang_plugin(db, compiler, &args, i, next, step, cwd, plugins, &mut plugin_args)?;
                 continue;
             }
-            return Err(unsupported(&format!("-Xclang {next}")));
+            return Err(if step == 1 { unsupported(a) } else { unsupported(&format!("-Xclang {next}")) });
         }
         if let Some(lang) = a.strip_prefix("-x").filter(|lang| !lang.is_empty()) {
             if !supported_language(lang) {
@@ -920,7 +993,8 @@ fn parse_cacheable_compile(
             // Clang selects the highest GCC version under this root dynamically, so
             // direct manifests cannot validate new sibling versions; use -E hits only.
             direct_allowed = false;
-        } else if assembler_flag(a) {
+        } else if let Some(has_comp_dir) = assembler_flag(a) {
+            if has_comp_dir { explicit_compilation_dir = true; }
             canonical_args.push(a.clone());
             i += 1;
             continue;
@@ -977,6 +1051,8 @@ fn parse_cacheable_compile(
         dep_flags,
         dep_target_flags,
         explicit_compilation_dir,
+        is_clang: is_clang_driver(compiler),
+        has_sys_header_deps,
         direct_allowed,
         content_paths,
         plugin_args,
@@ -1000,11 +1076,13 @@ fn run_preprocessor(
     compiler: &str, parsed: &ParsedCompile, ctx: &ActionExecCtx, trace: bool,
 ) -> Option<PreprocessResult> {
     // Preserve the caller's exact -MMD output, but always use the full list
-    // (including system headers) to identify a compilation.
+    // (including system headers) to identify a compilation. When Clang runs
+    // with `-Xclang -sys-header-deps`, its `-MMD` output already includes
+    // system headers, so a second `-E -M` invocation is unnecessary.
     let filtered = parsed.dep_flags.iter().any(|f| f == "-MMD");
     let mode = if filtered { "-MMD" } else { "-MD" };
     let (out, depfile) = preprocess(compiler, parsed, ctx, mode, trace)?;
-    let dependencies = if filtered {
+    let dependencies = if filtered && !(parsed.is_clang && parsed.has_sys_header_deps) {
         parse_makefile_deps(&preprocess(compiler, parsed, ctx, "-M", false)?.1)
     } else {
         parse_makefile_deps(&depfile)
@@ -1069,7 +1147,13 @@ fn compile_key(
     }
     hasher.update(b"\0");
     // Hash codegen-affecting environment variables in deterministic order.
+    // Clang `-c` runs its own `-cc1` and integrated assembler and never searches `PATH`
+    // (`-fno-integrated-as` is rejected); compiler binary BLAKE3 + `--version` + SDK/include
+    // env vars remain in the key. Non-Clang drivers (e.g. gcc) keep `PATH` in the key.
     for &var in CODEGEN_ENV_VARS {
+        if parsed.is_clang && var == "PATH" {
+            continue;
+        }
         if let Some(val) = ctx.env.get(var) {
             hasher.update(b"env:");
             hasher.update(var.as_bytes());
