@@ -1048,3 +1048,310 @@ fn real_cargo_r28_abs_include_node_modules_alias_ancestor_watch_and_registry_war
     assert!(!CargoAdapter.verify_unbumpable(&ctx8, &[], &["shared/data".into()]).unwrap().is_empty(), "vendored implicit-watch build script must invalidate on retargeted symlink");
     assert!(run_test_bin(&ws8, &target8, &[]).contains("NEW"));
 }
+
+#[test]
+fn bin_dep_parses_unix_windows_drive_and_unc_absolute_paths() {
+    use super::bin_dep::{parse_cargo_binary_dep, BinDepKind};
+
+    let encode = |items: &[(u8, &str)]| -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(b"\xff\x01");
+        out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+        for (kind, path) in items {
+            out.push(*kind);
+            out.extend_from_slice(&(path.len() as u32).to_le_bytes());
+            out.extend_from_slice(path.as_bytes());
+            out.push(0);
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out
+    };
+
+    let cases = [
+        (1u8, "/unix/path/lib.rs", BinDepKind::Absolute),
+        (1, r"C:\foo\bar", BinDepKind::Absolute),
+        (1, "D:/foo/bar", BinDepKind::Absolute),
+        (1, r"\\server\share\foo", BinDepKind::Absolute),
+        (1, "debug/build/app-0123456789abcdef/out/gen.rs", BinDepKind::Target),
+        (1, "C:rel/path.rs", BinDepKind::Target),
+        (0, "src/lib.rs", BinDepKind::Package),
+        (2, "crates/shared/src/lib.rs", BinDepKind::Workspace),
+    ];
+    let raw = encode(&cases.iter().map(|(k, p, _)| (*k, *p)).collect::<Vec<_>>());
+    let parsed = parse_cargo_binary_dep(&raw).expect("valid binary dep-info");
+    assert_eq!(parsed.len(), cases.len());
+    for ((got_kind, range), (_, path, want_kind)) in parsed.iter().zip(cases.iter()) {
+        assert_eq!(got_kind, want_kind, "path={path}");
+        assert_eq!(&raw[range.clone()], path.as_bytes());
+    }
+
+    // Absolute Windows/UNC paths with Package (0) or Workspace (2) kind must fail closed.
+    for bad_kind in [0u8, 2] {
+        for abs_path in [r"C:\foo\bar", "D:/foo/bar", r"\\server\share\foo"] {
+            assert!(
+                parse_cargo_binary_dep(&encode(&[(bad_kind, abs_path)])).is_none(),
+                "kind={bad_kind} path={abs_path} must be rejected"
+            );
+        }
+    }
+}
+
+#[test]
+fn custom_incremental_profile_is_not_ignored_while_profile_incremental_is() {
+    use super::{collect_cargo_metadata_files, CargoFileKind, CargoWalk};
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+    let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-inc-profile-{}", rand::random::<u64>())));
+    let target = root.0.join("target");
+    let files = [
+        ("incremental/deps/app-0123456789abcdef.d", CargoFileKind::DepInfo),
+        ("incremental/.fingerprint/app-0123456789abcdef/lib-app.json", CargoFileKind::FingerprintJson),
+        ("incremental/libapp.rlib", CargoFileKind::Artifact),
+        ("incremental/incremental/app-123/s-1/dep-graph.bin", CargoFileKind::Ignored),
+        ("debug/incremental/app-123/s-1/dep-graph.bin", CargoFileKind::Ignored),
+        ("x86_64-unknown-linux-musl/incremental/deps/app-0123456789abcdef.d", CargoFileKind::DepInfo),
+        ("x86_64-unknown-linux-musl/debug/incremental/app-123/dep-graph.bin", CargoFileKind::Ignored),
+    ];
+    for (rel, _) in &files {
+        let p = target.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, b"data").unwrap();
+    }
+    let mut work = Vec::new();
+    collect_cargo_metadata_files(&target, CargoWalk::default(), &mut work).unwrap();
+    let by_rel: std::collections::HashMap<PathBuf, CargoFileKind> = work
+        .into_iter()
+        .map(|(p, k)| (p.strip_prefix(&target).unwrap().to_path_buf(), k))
+        .collect();
+    for (rel, want) in &files {
+        assert_eq!(by_rel.get(Path::new(rel)), Some(want), "unexpected classification for {rel}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cargo_input_floor_workspace_dep_and_precalculated_fail_closed_invariants() {
+    use super::{CacheAdapter, CargoAdapter};
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+    let encode = |items: &[(u8, &str)]| -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(b"\xff\x01");
+        out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+        for (kind, path) in items {
+            out.push(*kind);
+            out.extend_from_slice(&(path.len() as u32).to_le_bytes());
+            out.extend_from_slice(path.as_bytes());
+            out.push(0);
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out
+    };
+
+    // 1. Valid [workspace] + existing Workspace-kind dep stays scoped; missing path fails global.
+    let r1 = Cleanup(std::env::temp_dir().join(format!("layr-cargo-wsdep-{}", rand::random::<u64>())));
+    let (ws, target) = (r1.0.join("ws"), r1.0.join("ws/target"));
+    fs::create_dir_all(ws.join("crates/shared/src")).unwrap();
+    fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
+    fs::write(ws.join("crates/shared/Cargo.toml"), "[package]\nname = \"shared\"\n").unwrap();
+    fs::write(ws.join("crates/shared/src/lib.rs"), "pub fn x() {}\n").unwrap();
+    let fp = target.join(format!("debug/.fingerprint/shared-{H1}"));
+    fs::create_dir_all(&fp).unwrap();
+    fs::write(fp.join("dep-lib-shared"), encode(&[(2, "crates/shared/src/lib.rs")])).unwrap();
+    let f_ok = CargoAdapter.input_floor(&target, Some(&ws), "target").unwrap().unwrap();
+    assert!(f_ok.global.is_none(), "valid workspace dep should stay scoped: {f_ok:?}");
+    assert!(f_ok.files.contains_key("crates/shared/src/lib.rs"), "missing file floor: {f_ok:?}");
+
+    // Missing path in Workspace-kind dep must fail closed to global.
+    fs::write(fp.join("dep-lib-shared"), encode(&[(2, "crates/missing/src/lib.rs")])).unwrap();
+    let f_missing = CargoAdapter.input_floor(&target, Some(&ws), "target").unwrap().unwrap();
+    assert!(f_missing.global.is_some(), "missing workspace dep must fail closed to global: {f_missing:?}");
+
+    // Non-workspace [package] Cargo.toml at root must fail closed to global on Workspace-kind dep.
+    fs::write(ws.join("Cargo.toml"), "[package]\nname = \"solo\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(fp.join("dep-lib-shared"), encode(&[(2, "crates/shared/src/lib.rs")])).unwrap();
+    let f_non_ws = CargoAdapter.input_floor(&target, Some(&ws), "target").unwrap().unwrap();
+    assert!(f_non_ws.global.is_some(), "non-workspace Cargo.toml must fail closed to global: {f_non_ws:?}");
+
+    // Member cache path where member Cargo.toml has only [package] must fail closed to global.
+    fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
+    let member_target = ws.join("crates/shared/target");
+    let mfp = member_target.join(format!("debug/.fingerprint/shared-{H1}"));
+    fs::create_dir_all(&mfp).unwrap();
+    fs::write(mfp.join("dep-lib-shared"), encode(&[(2, "src/lib.rs")])).unwrap();
+    let f_member = CargoAdapter.input_floor(&member_target, Some(&ws), "crates/shared/target").unwrap().unwrap();
+    assert!(f_member.global.is_some(), "member Cargo.toml without [workspace] must fail closed: {f_member:?}");
+
+    // 2. P2-1: registry version-string Precalculated on non-run unit skips dir_escapes_scope,
+    // while timestamp ("s (") and run-build-script Precalculated still fail closed when unproved.
+    let r2 = Cleanup(std::env::temp_dir().join(format!("layr-cargo-precalc-{}", rand::random::<u64>())));
+    let (ws2, t2) = (r2.0.join("ws"), r2.0.join("ws/target"));
+    fs::create_dir_all(ws2.join("src")).unwrap();
+    fs::write(ws2.join("Cargo.toml"), "[workspace]\nmembers = [\".\"]\n[package]\nname = \"app\"\n").unwrap();
+    fs::write(ws2.join("src/lib.rs"), "").unwrap();
+    let reg_fp = t2.join(format!("debug/.fingerprint/bigreg-{H1}"));
+    fs::create_dir_all(&reg_fp).unwrap();
+    fs::write(reg_fp.join("lib-bigreg.json"), r#"{"local":[{"Precalculated":"0.59.0"}]}"#).unwrap();
+    let f_reg = CargoAdapter.input_floor(&t2, Some(&ws2), "target").unwrap().unwrap();
+    assert!(f_reg.global.is_none(), "registry version Precalculated must not fail global: {f_reg:?}");
+
+    fs::write(reg_fp.join("lib-bigreg.json"), r#"{"local":[{"Precalculated":"12345s (src/lib.rs)"}]}"#).unwrap();
+    let f_ts = CargoAdapter.input_floor(&t2, Some(&ws2), "target").unwrap().unwrap();
+    assert!(f_ts.global.is_some(), "timestamp Precalculated on unproved unit must fail global: {f_ts:?}");
+
+    fs::remove_file(reg_fp.join("lib-bigreg.json")).unwrap();
+    fs::write(reg_fp.join("run-build-script-build.json"), r#"{"local":[{"Precalculated":"0.1.0"}]}"#).unwrap();
+    let f_run = CargoAdapter.input_floor(&t2, Some(&ws2), "target").unwrap().unwrap();
+    assert!(f_run.global.is_some(), "run-build-script Precalculated on unproved unit must fail global: {f_run:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn real_cargo_out_dir_symlink_to_workspace_file_captures_obligation_and_recompiles() {
+    use super::{CacheAdapter, CargoAdapter};
+    use layr_objects::{git_hash, GitObjKind};
+    use std::collections::BTreeMap;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+    let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-outdir-sym-{}", rand::random::<u64>())));
+    let ws = root.0.join("ws");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(ws.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    fs::write(ws.join("src/secret.rs"), "pub fn val() -> u32 { 1 }\n").unwrap();
+    fs::write(ws.join("src/main.rs"), "include!(concat!(env!(\"OUT_DIR\"), \"/linked.rs\"));\nfn main() { print!(\"{}\", val()); }\n").unwrap();
+    fs::write(
+        ws.join("build.rs"),
+        "use std::{env, fs, os::unix::fs::symlink, path::PathBuf};\n\
+         fn main() {\n\
+             println!(\"cargo:rerun-if-changed=build.rs\");\n\
+             let out = PathBuf::from(env::var(\"OUT_DIR\").unwrap()).canonicalize().unwrap();\n\
+             let manifest = PathBuf::from(env::var(\"CARGO_MANIFEST_DIR\").unwrap()).canonicalize().unwrap();\n\
+             let depth = out.strip_prefix(&manifest).unwrap().components().count();\n\
+             let mut rel = PathBuf::new();\n\
+             for _ in 0..depth { rel.push(\"..\"); }\n\
+             rel.push(\"src/secret.rs\");\n\
+             let dst = out.join(\"linked.rs\");\n\
+             let _ = fs::remove_file(&dst);\n\
+             symlink(&rel, &dst).unwrap();\n\
+         }\n",
+    ).unwrap();
+    let target = ws.join("target");
+    assert_eq!(cargo(&ws, "run"), "1");
+
+    // Verify input_floor catches the workspace target reached through OUT_DIR/linked.rs.
+    let floor = CargoAdapter.input_floor(&target, Some(&ws), "target").unwrap().unwrap();
+    assert!(
+        floor.global.is_some() || floor.files.contains_key("src/secret.rs"),
+        "OUT_DIR symlink to workspace file must record floor on src/secret.rs or global: {floor:?}"
+    );
+
+    // Edit src/secret.rs after the build (without rebuilding), capture obligations, lower all
+    // non-owed files below baseline, and confirm Cargo still recompiles to "2".
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::write(ws.join("src/secret.rs"), "pub fn val() -> u32 { 2 }\n").unwrap();
+
+    let mut tracked = BTreeMap::new();
+    for rel in ["Cargo.toml", "build.rs", "src/main.rs", "src/secret.rs"] {
+        let bytes = fs::read(ws.join(rel)).unwrap();
+        tracked.insert(rel.to_owned(), (git_hash(GitObjKind::Blob, &bytes), false));
+    }
+    let owed = crate::inputs::capture_obligations(&ws, &tracked, &floor, None, None, false, 100).unwrap();
+    assert!(owed.contains_key("src/secret.rs"), "edited workspace target of OUT_DIR symlink must be owed: {owed:?}");
+
+    // Simulate a restore lowering non-owed files below the build baseline while keeping `owed`.
+    let baseline = floor.min_output.0.saturating_sub(2);
+    let old = UNIX_EPOCH + Duration::from_secs(baseline.max(1) as u64);
+    for rel in tracked.keys() {
+        if !owed.contains_key(rel) {
+            fs::File::options().write(true).open(ws.join(rel)).unwrap().set_modified(old).unwrap();
+        }
+    }
+    assert_eq!(cargo(&ws, "run"), "2", "Cargo must recompile after editing workspace file reached via OUT_DIR symlink");
+
+    // Dangling OUT_DIR symlink referenced by BinDepKind::Target must fail closed to global.
+    let mut stack = vec![target.join("debug/build")];
+    let mut linked_path = None;
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if e.file_type().unwrap().is_dir() { stack.push(p); }
+            else if e.file_name() == "linked.rs" { linked_path = Some(p); break; }
+        }
+    }
+    let linked_path = linked_path.expect("found OUT_DIR/linked.rs");
+    fs::remove_file(&linked_path).unwrap();
+    std::os::unix::fs::symlink("missing_target.rs", &linked_path).unwrap();
+    let f_dangling = CargoAdapter.input_floor(&target, Some(&ws), "target").unwrap().unwrap();
+    assert!(f_dangling.global.is_some(), "dangling OUT_DIR symlink must fail closed to global: {f_dangling:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn real_cargo_rerun_if_changed_scans_node_modules_symlink_escape_and_recompiles() {
+    use super::{CacheAdapter, CargoAdapter};
+    use layr_objects::{git_hash, GitObjKind};
+    use std::collections::BTreeMap;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+    let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-nm-escape-{}", rand::random::<u64>())));
+    let ws = root.0.join("ws");
+    for d in ["crates/app/src", "crates/app/frontend/node_modules/@app", "packages/ui"] {
+        fs::create_dir_all(ws.join(d)).unwrap();
+    }
+    // Also declare frontend/node_modules as a sibling cache in layr.toml to verify
+    // dir_escapes_scope does not skip sibling caches or node_modules inside watched dirs.
+    fs::write(
+        ws.join("layr.toml"),
+        "[caches.cargo]\npath = \"target\"\nadapter = \"cargo\"\n[caches.nm]\npath = \"crates/app/frontend/node_modules\"\nadapter = \"npm\"\n",
+    ).unwrap();
+    fs::write(ws.join("Cargo.toml"), "[workspace]\nresolver = \"2\"\nmembers = [\"crates/app\"]\n").unwrap();
+    fs::write(ws.join("crates/app/Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    fs::write(ws.join("packages/ui/banner.txt"), "v1").unwrap();
+    std::os::unix::fs::symlink("../../../../../packages/ui", ws.join("crates/app/frontend/node_modules/@app/ui")).unwrap();
+    fs::write(
+        ws.join("crates/app/build.rs"),
+        "fn main() {\n\
+             println!(\"cargo:rerun-if-changed=frontend\");\n\
+             let text = std::fs::read_to_string(\"frontend/node_modules/@app/ui/banner.txt\").unwrap();\n\
+             println!(\"cargo:rustc-env=BANNER={}\", text.trim());\n\
+         }\n",
+    ).unwrap();
+    fs::write(ws.join("crates/app/src/main.rs"), "fn main() { print!(\"{}\", env!(\"BANNER\")); }\n").unwrap();
+
+    let target = ws.join("target");
+    assert_eq!(cargo(&ws, "run"), "v1");
+
+    // dir_escapes_scope must NOT skip frontend/node_modules and must fail closed to global.
+    let floor = CargoAdapter.input_floor(&target, Some(&ws), "target").unwrap().unwrap();
+    assert!(floor.global.is_some(), "symlink escape inside watched frontend/node_modules must fail closed to global: {floor:?}");
+
+    // Edit packages/ui/banner.txt after build (without rebuilding), capture obligations,
+    // lower non-owed files below baseline, and verify Cargo recompiles to "v2".
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::write(ws.join("packages/ui/banner.txt"), "v2").unwrap();
+
+    let mut tracked = BTreeMap::new();
+    for rel in ["Cargo.toml", "crates/app/Cargo.toml", "crates/app/build.rs", "crates/app/src/main.rs", "packages/ui/banner.txt"] {
+        let bytes = fs::read(ws.join(rel)).unwrap();
+        tracked.insert(rel.to_owned(), (git_hash(GitObjKind::Blob, &bytes), false));
+    }
+    let owed = crate::inputs::capture_obligations(&ws, &tracked, &floor, None, None, false, 100).unwrap();
+    assert!(owed.contains_key("packages/ui/banner.txt"), "edited file in packages/ui must be owed: {owed:?}");
+
+    let baseline = floor.min_output.0.saturating_sub(2);
+    let old = UNIX_EPOCH + Duration::from_secs(baseline.max(1) as u64);
+    for rel in tracked.keys() {
+        if !owed.contains_key(rel) {
+            fs::File::options().write(true).open(ws.join(rel)).unwrap().set_modified(old).unwrap();
+        }
+    }
+    assert_eq!(cargo(&ws, "run"), "v2", "Cargo must recompile after editing packages/ui reached via frontend/node_modules");
+}

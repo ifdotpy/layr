@@ -381,7 +381,7 @@ fn restore_finish_verifies_regular_file_type_and_mixed_bump_replay_readback() {
         let mut reports = [pair[0].2.clone(), pair[1].2.clone()];
         batch.finish(&root, &mut reports).unwrap();
         let settled = reports[0].origin.as_ref().and_then(|o| o.settled_at);
-        let captured = crate::inputs::capture_obligations(&root, &batch.listings["head"], (baseline, 0), settled, None, false, 100).unwrap();
+        let captured = crate::inputs::capture_obligations(&root, &batch.listings["head"], &crate::inputs::InputFloor::uniform((baseline, 0)), settled, None, false, 100).unwrap();
         assert_eq!(captured.get("input"), Some(&(0, 0)), "rev={rev}");
         let _ = fs::remove_dir_all(&root);
     }
@@ -442,7 +442,7 @@ fn restore_finish_verifies_regular_file_type_and_mixed_bump_replay_readback() {
             batch.finish(&root, &mut reports).unwrap();
             let on_disk = stamp_of(fs::metadata(root.join("input")).unwrap().modified().unwrap());
             let settled = reports[0].origin.as_ref().and_then(|o| o.settled_at);
-            let captured = crate::inputs::capture_obligations(&root, &batch.listings["head"], (baseline, 0), settled, None, false, 100).unwrap();
+            let captured = crate::inputs::capture_obligations(&root, &batch.listings["head"], &crate::inputs::InputFloor::uniform((baseline, 0)), settled, None, false, 100).unwrap();
             assert_eq!(captured.get("input"), Some(&on_disk), "mode={mode} rev={rev}");
             let _ = fs::remove_dir_all(&root);
         }
@@ -465,4 +465,139 @@ fn is_node_overlay_mount_accepts_daemon_pods_layout_and_rejects_arbitrary_dirs()
     assert!(CacheManager::is_node_overlay_mount(&merged_dir));
     assert!(!CacheManager::is_node_overlay_mount(&evil_dir));
     let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn multi_cache_restore_preserves_dir_mtimes_and_rejects_future_outputs() {
+    use layr_core::CommitOptions;
+    let home = tmp_ws("multi-cargo-dir-mtime");
+    let repo = Repo::init(&home, "demo").unwrap();
+    let main_line = repo.get_line("main").unwrap().unwrap();
+    let main_root = PathBuf::from(&main_line.path);
+    fs::write(
+        main_root.join("layr.toml"),
+        "[caches.cargo]\npath = \"target\"\nadapter = \"cargo\"\n[caches.cargo_osr]\npath = \"osr/target\"\nadapter = \"cargo\"\n",
+    ).unwrap();
+    fs::create_dir_all(main_root.join("src")).unwrap();
+    fs::create_dir_all(main_root.join("osr/src")).unwrap();
+    fs::write(main_root.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+    fs::write(main_root.join("osr/src/lib.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+    let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
+
+    let past = SystemTime::now() - Duration::from_secs(60);
+    let seed_target = |rel_cache: &str, with_stale_cmake: bool| {
+        let dir = main_root.join(rel_cache);
+        let debug = dir.join("debug");
+        let out_dir = debug.join("build/pkg-0123456789abcdef/out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let art = debug.join("libpkg.rlib");
+        fs::write(&art, b"rlib").unwrap();
+        fs::File::options().write(true).open(&art).unwrap().set_modified(past).unwrap();
+        if with_stale_cmake {
+            let cm = out_dir.join("CMakeCache.txt");
+            fs::write(&cm, format!("CMAKE_HOME_DIRECTORY:INTERNAL={}\n", main_root.display())).unwrap();
+            fs::File::options().write(true).open(&cm).unwrap().set_modified(past).unwrap();
+        }
+        // Set directory mtimes deepest-first to `past`.
+        for d in [&out_dir, out_dir.parent().unwrap(), debug.join("build").as_path(), &debug] {
+            fs::File::open(d).unwrap().set_modified(past).unwrap();
+        }
+        dir
+    };
+
+    let t1 = seed_target("target", false);
+    let t2 = seed_target("osr/target", true);
+    let platform = PlatformKey::for_workspace("cargo", &main_root);
+    let d1 = CacheDecl { path: "target".into(), adapter: "cargo".into(), history: None, limit_gb: None };
+    let d2 = CacheDecl { path: "osr/target".into(), adapter: "cargo".into(), history: None, limit_gb: None };
+    CacheManager::save_seed(&repo, &c1, "cargo", &t1, "cargo", &platform).unwrap();
+    CacheManager::save_seed(&repo, &c1, "cargo_osr", &t2, "cargo", &platform).unwrap();
+
+    // Restore both caches in one RestoreBatch: cache #1 initializes `batch.fresh`, then cache #2
+    // clones via `reflink_dir` and removes stale `CMakeCache.txt` inside `debug/build/.../out`.
+    // Directory mtimes must stay at `past` (never bumped to `now >= fresh`).
+    let forked = repo.line_new("forked", Some(&c1), None).unwrap();
+    let forked_root = PathBuf::from(&forked.path);
+    let mut batch = RestoreBatch::for_snapshot(&forked);
+    let mut r1 = CacheManager::restore_for_batch(&repo, &forked, "cargo", &d1, &[], &mut batch).unwrap();
+    batch.include(&d1, &mut r1).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let mut r2 = CacheManager::restore_for_batch(&repo, &forked, "cargo_osr", &d2, &[], &mut batch).unwrap();
+    batch.include(&d2, &mut r2).unwrap();
+    batch.finish(&forked_root, &mut [r1.clone(), r2.clone()]).unwrap();
+
+    assert!(r1.exact_hit && !r1.cold_fallback && r1.diagnostic.is_none(), "cargo restore failed: {r1:?}");
+    assert!(r2.exact_hit && !r2.cold_fallback && r2.diagnostic.is_none(), "cargo_osr restore failed: {r2:?}");
+    assert!(!r2.native_dir.join("debug/build/pkg-0123456789abcdef/out/CMakeCache.txt").exists(), "stale CMakeCache.txt should be removed");
+    assert_eq!(fs::metadata(r2.native_dir.join("debug")).unwrap().modified().unwrap(), past, "debug dir mtime must be preserved");
+    assert!(fs::metadata(forked_root.join("src")).unwrap().modified().unwrap() < past, "clean workspace subdir must be lowered");
+
+    // Genuine future-dated cached output file must still fail closed (`ahead of the local clock`
+    // during relocation, and `not older than this machine's clock` in `settle_restored_outputs`).
+    let future = SystemTime::now() + Duration::from_secs(120);
+    let fut_file = t2.join("debug/future.rlib");
+    fs::write(&fut_file, b"future").unwrap();
+    fs::File::options().write(true).open(&fut_file).unwrap().set_modified(future).unwrap();
+    fs::write(main_root.join("osr/src/lib.rs"), "pub fn b() -> i32 { 3 }\n").unwrap();
+    let c2 = repo.commit("main", CommitOptions { message: "c2".into(), ..Default::default() }).unwrap()[0].oid.clone();
+    CacheManager::save_seed(&repo, &c2, "cargo_osr", &t2, "cargo", &platform).unwrap();
+
+    let fut_line = repo.line_new("future-check", Some(&c2), None).unwrap();
+    let mut fut_batch = RestoreBatch::for_snapshot(&fut_line);
+    let fut_rep = CacheManager::restore_for_batch(&repo, &fut_line, "cargo_osr", &d2, &[], &mut fut_batch).unwrap();
+    assert!(
+        !fut_rep.warm_hit && fut_rep.cold_fallback
+            && fut_rep.diagnostic.as_deref().is_some_and(|d| d.contains("ahead of the local clock")),
+        "future-dated cached output must fail closed: {fut_rep:?}"
+    );
+    let settle_err = settle_restored_outputs(&t2, Vec::new(), SystemTime::now(), &BTreeMap::new()).unwrap_err();
+    assert!(
+        settle_err.to_string().contains("is not older than this machine's clock"),
+        "settle_restored_outputs must still reject output >= fresh: {settle_err}"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn set_dir_mtime_maps_symlinked_ancestor_invalid_input_to_ok_without_aborting_restore() {
+    let root = tmp_ws("dir-mtime-sym-anc");
+    let outside = tmp_ws("dir-mtime-outside");
+    let ext_sub = outside.join("sub");
+    fs::create_dir_all(&ext_sub).unwrap();
+    let now = layr_core::now_unix();
+    let expected = UNIX_EPOCH + Duration::from_secs((now - 10) as u64);
+    let target = UNIX_EPOCH + Duration::from_secs((now - 60) as u64);
+    fs::File::open(&ext_sub).unwrap().set_modified(expected).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("anc")).unwrap();
+
+    // Direct call on symlinked ancestor must map InvalidInput to Ok(()) and leave external dir untouched.
+    let rd = RootDir::open(&root).unwrap();
+    set_dir_mtime(&rd, Path::new("anc/sub"), target, expected).unwrap();
+    assert_eq!(fs::metadata(&ext_sub).unwrap().modified().unwrap(), expected);
+
+    // RestoreBatch::finish with a symlinked ancestor in clean_dirs must still complete and save stamps.
+    let cache_dir = root.join("g1");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let platform = PlatformKey::current("ninja-1.13.2");
+    let meta = CacheOriginMeta::verified("head", "ninja", &platform, Path::new("g1"));
+    let mut rep = MaterializeReport::empty("line", "g1", cache_dir.clone(), cache_dir.clone());
+    rep.warm_hit = true;
+    rep.exact_hit = true;
+    rep.platform = Some(platform);
+    let mut batch = RestoreBatch {
+        head: Some("head".into()),
+        clean_dirs: Some(vec![("anc/sub".into(), expected)]),
+        ..Default::default()
+    };
+    batch.restored_graph("head", now - 59, Some(now - 59));
+    batch.stamps.push((cache_dir.clone(), meta));
+    let mut reports = [rep];
+    batch.finish(&root, &mut reports).unwrap();
+    assert!(CacheOriginMeta::load(&cache_dir).unwrap().is_some(), "restore must save stamps");
+    assert_eq!(fs::metadata(&ext_sub).unwrap().modified().unwrap(), expected);
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&outside);
 }

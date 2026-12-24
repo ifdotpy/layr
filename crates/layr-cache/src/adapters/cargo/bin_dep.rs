@@ -3,12 +3,12 @@
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
-use crate::cache_common::dep_matches_unbumpable;
+use crate::cache_common::{dep_matches_unbumpable, is_abs_dep_bytes};
 
 use super::{read_with_mtime, write_relocated};
 
 /// Cargo binary dep-info entry kind (`EncodedDepInfo::serialize` format 1).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BinDepKind {
     Package,
     Target,
@@ -47,7 +47,7 @@ pub(super) fn parse_cargo_binary_dep(data: &[u8]) -> Option<Vec<(BinDepKind, std
             let c = bytes(&mut at)?;
             std::str::from_utf8(&data[c]).ok()?;
         }
-        let abs = data[path.clone()].starts_with(b"/");
+        let abs = is_abs_dep_bytes(&data[path.clone()]);
         let k = match (kind, abs) {
             (0, false) => BinDepKind::Package,
             (1, false) => BinDepKind::Target,
@@ -82,7 +82,7 @@ pub(super) fn relocate_cargo_binary_dep(path: &Path, old: &str, new: &str) -> Re
         if kind == BinDepKind::Absolute
             && let Ok(s) = std::str::from_utf8(&data[range.clone()])
             && let Some(rest) = s.strip_prefix(old)
-            && (rest.is_empty() || rest.starts_with('/'))
+            && (rest.is_empty() || rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\')))
         {
             let replaced = format!("{new}{rest}");
             out.extend_from_slice(&data[cursor..range.start - 4]);

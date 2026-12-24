@@ -59,8 +59,13 @@ pub fn path_has_trusted_ctime(path: &Path) -> bool {
 
 fn touch_atime_marker(file: &File) -> Option<FileStatKey> {
     for _ in 0..2 {
-        let accessed = file.metadata().ok()?.accessed().ok()?;
-        file.set_times(std::fs::FileTimes::new().set_accessed(accessed)).ok()?;
+        let meta = file.metadata().ok()?;
+        // On macOS APFS, `futimens` with only `atime` (`mtime = UTIME_OMIT`) leaves `ctime`
+        // unchanged; `fchmod` with the current mode advances `ctime` without touching `mtime`.
+        #[cfg(target_os = "macos")]
+        file.set_permissions(meta.permissions()).ok()?;
+        #[cfg(not(target_os = "macos"))]
+        file.set_times(std::fs::FileTimes::new().set_accessed(meta.accessed().ok()?)).ok()?;
     }
     let marker = FileStatKey::of(&file.metadata().ok()?);
     (marker.ctime_secs > 0).then_some(marker)

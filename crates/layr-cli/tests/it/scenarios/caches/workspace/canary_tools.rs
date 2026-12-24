@@ -254,3 +254,151 @@ fn version_gate_rejects_below_floor_cargo_on_relocate() -> Result<()> {
     }
     Ok(())
 }
+
+/// Real `cargo` multi-crate workspace with two Cargo caches (`cargo` + `cargo_osr`),
+/// `rerun-if-changed=<dir>`, old-mtime `OUT_DIR` files, and an incremental rebuild after atomic
+/// file edits: a fresh `layr fork` at the exact cache commit restores both caches as `exact` and
+/// hits 100% Fresh (0 workspace crates recompiled), while editing a single workspace file triggers
+/// recompilation immediately.
+#[test]
+fn real_cargo_fork_exact_commit_hits_100pct_fresh_and_edit_recompiles() -> Result<()> {
+    if !require_or_skip("cargo") {
+        return Ok(());
+    }
+    let fx = RepoFixture::init("canary-cargo-100pct-fresh", "cargo-fresh");
+    fs::write(
+        fx.main.join("layr.toml"),
+        "[caches.cargo]\npath = \"target\"\nadapter = \"cargo\"\n\n[caches.cargo_osr]\npath = \"osr/target\"\nadapter = \"cargo\"\n",
+    )?;
+    for d in ["crates/unchanged/src", "crates/dir_watch/src", "crates/rebuilt/src", "crates/app/src", "osr/src"] {
+        fs::create_dir_all(fx.main.join(d))?;
+    }
+    fs::write(
+        fx.main.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\nexclude = [\"osr\"]\n",
+    )?;
+    fs::write(
+        fx.main.join("crates/unchanged/Cargo.toml"),
+        "[package]\nname = \"unchanged\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    fs::write(fx.main.join("crates/unchanged/src/lib.rs"), "pub fn base() -> i32 { 10 }\n")?;
+
+    fs::write(
+        fx.main.join("crates/dir_watch/Cargo.toml"),
+        "[package]\nname = \"dir_watch\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    // Watches the `src` directory via `rerun-if-changed=src` and writes a very old file in `OUT_DIR`.
+    fs::write(
+        fx.main.join("crates/dir_watch/build.rs"),
+        "use std::{fs, path::PathBuf, time::{Duration, UNIX_EPOCH}};\n\
+         fn main() {\n\
+             println!(\"cargo:rerun-if-changed=src\");\n\
+             let out = PathBuf::from(std::env::var(\"OUT_DIR\").unwrap()).join(\"prebuilt.dat\");\n\
+             fs::write(&out, b\"ok\").unwrap();\n\
+             let _ = fs::File::options().write(true).open(&out).and_then(|f| f.set_modified(UNIX_EPOCH + Duration::from_secs(1000)));\n\
+         }\n",
+    )?;
+    fs::write(fx.main.join("crates/dir_watch/src/lib.rs"), "pub fn watched() -> i32 { 20 }\n")?;
+
+    fs::write(
+        fx.main.join("crates/rebuilt/Cargo.toml"),
+        "[package]\nname = \"rebuilt\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nunchanged = { path = \"../unchanged\" }\ndir_watch = { path = \"../dir_watch\" }\n",
+    )?;
+    fs::write(
+        fx.main.join("crates/rebuilt/src/lib.rs"),
+        "pub fn sum() -> i32 { unchanged::base() + dir_watch::watched() + 1 }\n",
+    )?;
+
+    fs::write(
+        fx.main.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nrebuilt = { path = \"../rebuilt\" }\n",
+    )?;
+    fs::write(fx.main.join("crates/app/src/main.rs"), "fn main() { println!(\"{}\", rebuilt::sum()); }\n")?;
+
+    fs::write(
+        fx.main.join("osr/Cargo.toml"),
+        "[package]\nname = \"osr_bin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    fs::write(fx.main.join("osr/src/main.rs"), "fn main() { println!(\"osr\"); }\n")?;
+
+    // Generate lockfiles, snap base commit, warm managed cache dirs, and run initial full builds at T0.
+    fx.sb.cmd("cargo", Some(&fx.main), ["generate-lockfile", "--offline"]).ok()?;
+    fx.sb.cmd("cargo", Some(&fx.main.join("osr")), ["generate-lockfile", "--offline"]).ok()?;
+    fx.layr(&fx.main, ["snap", "-m", "base"]).ok()?;
+    fx.layr(&fx.main, ["cache", "warm"]).ok()?;
+    fx.sb.cmd("cargo", Some(&fx.main), ["build", "--offline"]).ok()?;
+    fx.sb.cmd("cargo", Some(&fx.main.join("osr")), ["build", "--offline"]).ok()?;
+
+    // Advance clock past T0, atomically edit workspace crates (updating parent dir ctimes/mtimes
+    // while Cargo lock files and `unchanged` remain at T0), snap, rebuild incrementally, and save.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let atomic_write = |path: &Path, body: &str| -> Result<()> {
+        let tmp = path.with_extension("rs.tmp");
+        fs::write(&tmp, body)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    };
+    atomic_write(&fx.main.join("crates/dir_watch/src/lib.rs"), "pub fn watched() -> i32 { 25 }\n")?;
+    atomic_write(&fx.main.join("crates/rebuilt/src/lib.rs"), "pub fn sum() -> i32 { unchanged::base() + dir_watch::watched() + 2 }\n")?;
+    fx.layr(&fx.main, ["snap", "-m", "incremental edit"]).ok()?;
+    fx.sb.cmd("cargo", Some(&fx.main), ["build", "--offline"]).ok()?;
+
+    let save_cargo = fx.layr(&fx.main, ["cache", "save", "cargo"]).ok()?;
+    assert!(save_cargo.stdout.contains("Saved cache 'cargo'"), "save cargo: {}", save_cargo.stdout);
+    let save_osr = fx.layr(&fx.main, ["cache", "save", "cargo_osr"]).ok()?;
+    assert!(save_osr.stdout.contains("Saved cache 'cargo_osr'"), "save cargo_osr: {}", save_osr.stdout);
+
+    // Fork after the build clock advances so every checked-out file starts with a fork-time mtime
+    // newer than Cargo's saved outputs.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let fork_json = fx.layr(&fx.main, ["fork", "worker", "--from", "main", "--json"]).ok()?.json_value()?;
+    assert_eq!(fork_json["caches"]["cargo"], "exact", "cargo must hit exact cleanly: {fork_json}");
+    assert_eq!(fork_json["caches"]["cargo_osr"], "exact", "cargo_osr must hit exact cleanly: {fork_json}");
+
+    let collect_fresh = |dir: &Path| -> Result<BTreeMap<String, bool>> {
+        let out = fx.sb.cmd("cargo", Some(dir), ["build", "--offline", "--message-format=json"]).ok()?;
+        let mut map = BTreeMap::new();
+        for line in out.stdout.lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            if v.get("reason").and_then(|r| r.as_str()) == Some("compiler-artifact")
+                && let Some(name) = v.pointer("/target/name").and_then(|n| n.as_str())
+                && let Some(fresh) = v.get("fresh").and_then(|f| f.as_bool())
+            {
+                map.entry(name.to_owned()).and_modify(|cur| *cur &= fresh).or_insert(fresh);
+            }
+        }
+        Ok(map)
+    };
+
+    let worker = fx.line("worker");
+    let root_fresh = collect_fresh(&worker)?;
+    for crate_name in ["unchanged", "dir_watch", "rebuilt", "app"] {
+        assert_eq!(
+            root_fresh.get(crate_name),
+            Some(&true),
+            "workspace crate '{crate_name}' must be 100% Fresh on forked line: {root_fresh:?}"
+        );
+    }
+    let osr_fresh = collect_fresh(&worker.join("osr"))?;
+    assert_eq!(
+        osr_fresh.get("osr_bin"),
+        Some(&true),
+        "osr_bin must be 100% Fresh on forked line: {osr_fresh:?}"
+    );
+
+    // Editing a single workspace file must immediately trigger recompilation of that crate and its
+    // dependent while unaffected crates remain Fresh.
+    fs::write(
+        worker.join("crates/rebuilt/src/lib.rs"),
+        "pub fn sum() -> i32 { unchanged::base() + dir_watch::watched() + 99 }\n",
+    )?;
+    let after_edit = collect_fresh(&worker)?;
+    assert_eq!(after_edit.get("rebuilt"), Some(&false), "edited crate must recompile: {after_edit:?}");
+    assert_eq!(after_edit.get("app"), Some(&false), "dependent crate must recompile: {after_edit:?}");
+    assert_eq!(after_edit.get("unchanged"), Some(&true), "unrelated crate must stay Fresh: {after_edit:?}");
+    assert_eq!(after_edit.get("dir_watch"), Some(&true), "unrelated dir_watch crate must stay Fresh: {after_edit:?}");
+
+    let run = fx.sb.cmd("cargo", Some(&worker), ["run", "--offline", "-q", "-p", "app"]).ok()?;
+    assert_eq!(run.stdout.trim(), "134");
+    Ok(())
+}

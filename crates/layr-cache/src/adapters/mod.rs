@@ -266,6 +266,12 @@ pub trait CacheAdapter: Send + Sync {
     /// Root-level sentinel files that never act as compiled outputs in the comparison floor.
     fn floor_skip_files(&self) -> &'static [&'static str] { &[] }
 
+    /// Exact per-input comparison floor for obligation capture at save time.
+    /// `Ok(None)` means the graph holds no comparison outputs.
+    fn input_floor(&self, cache_dir: &Path, _root: Option<&Path>, _cache_rel_path: &str) -> Result<Option<crate::inputs::InputFloor>> {
+        Ok(crate::store::comparison_floor_stamp(cache_dir, self.floor_skip_files())?.map(crate::inputs::InputFloor::uniform))
+    }
+
     /// Some adapters verify dependencies in the destination checkout after mount.
     fn needs_workspace(&self) -> bool { false }
 
