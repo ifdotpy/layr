@@ -155,8 +155,17 @@ fn restore_cloned_dir_times(src: &Path, dst: &Path) -> Result<()> {
     let mut dirs = Vec::new();
     walk(src, dst, &mut dirs)?;
     dirs.push((dst.to_path_buf(), fs::metadata(src)?.modified()?));
+    use std::os::unix::fs::OpenOptionsExt;
     for (dir, time) in dirs {
-        apply_file_mtime(&fs::File::open(&dir)?, &dir, time, true)?;
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(&dir)
+            .with_context(|| format!("open cloned dir {}", dir.display()))?;
+        if !f.metadata()?.is_dir() {
+            bail!("expected cloned directory at {}", dir.display());
+        }
+        apply_file_mtime(&f, &dir, time, true)?;
     }
     Ok(())
 }
@@ -316,5 +325,40 @@ impl CopyPlan {
             self.roots.pop();
         }
         Ok(true)
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_reflink_tests {
+    use super::restore_cloned_dir_times;
+    use std::fs;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn restore_cloned_dir_times_uses_nofollow_and_rejects_symlink_dst() {
+        let base = std::env::temp_dir().join(format!("layr-reflink-nofollow-{}", rand::random::<u64>()));
+        let (src, dst, outside) = (base.join("src"), base.join("dst"), base.join("outside"));
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let src_time = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        let ext_time = UNIX_EPOCH + Duration::from_secs(1_650_000_000);
+        fs::File::open(src.join("sub")).unwrap().set_modified(src_time).unwrap();
+        fs::File::open(&src).unwrap().set_modified(src_time).unwrap();
+        fs::File::open(&outside).unwrap().set_modified(ext_time).unwrap();
+
+        // Symlink in destination must be rejected without modifying the external target's mtime.
+        std::os::unix::fs::symlink(&outside, dst.join("sub")).unwrap();
+        assert!(restore_cloned_dir_times(&src, &dst).is_err());
+        assert_eq!(fs::metadata(&outside).unwrap().modified().unwrap(), ext_time);
+
+        // Regular directory destination succeeds and restores exact source directory mtimes.
+        fs::remove_file(dst.join("sub")).unwrap();
+        fs::create_dir(dst.join("sub")).unwrap();
+        restore_cloned_dir_times(&src, &dst).unwrap();
+        assert_eq!(fs::metadata(dst.join("sub")).unwrap().modified().unwrap(), src_time);
+        assert_eq!(fs::metadata(&dst).unwrap().modified().unwrap(), src_time);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -337,17 +337,28 @@ pub(super) struct CargoWalk {
     /// Inside a build script's `OUT_DIR`, or below a unit's `out/`. Cargo writes
     /// no metadata there: the files can be anything, including other `.d` formats.
     foreign: bool,
-    /// Below the cache root.
-    nested: bool,
+    /// Directory depth below the cache root (`0` = at cache root).
+    depth: usize,
+}
+
+fn is_cargo_profile_dir(dir: &Path) -> bool {
+    [".fingerprint", "deps", "build", "examples", "incremental"]
+        .iter()
+        .any(|s| fs::symlink_metadata(dir.join(s)).is_ok_and(|m| m.is_dir()))
 }
 
 impl CargoWalk {
     fn enter(self, parent: &Path, name: &str) -> Self {
-        let mut next = Self { nested: true, ..self };
+        let mut next = Self { depth: self.depth + 1, ..self };
         next.in_fingerprint |= name == ".fingerprint" || name == "fingerprint";
         next.in_run |= name == "run";
         next.in_build |= name == "build";
-        next.in_incremental |= name == "incremental" && !self.in_fingerprint && self.build_depth.is_none();
+        let in_other_sub = matches!(parent.file_name().and_then(|n| n.to_str()), Some("deps" | "examples" | "doc" | "package" | "tmp"));
+        next.in_incremental |= name == "incremental"
+            && !self.in_fingerprint
+            && self.build_depth.is_none()
+            && !in_other_sub
+            && ((self.depth == 1 && !is_cargo_profile_dir(&parent.join(name))) || self.depth == 2);
         if self.foreign {
             return next;
         }
@@ -369,7 +380,7 @@ impl CargoWalk {
 }
 
 fn is_cargo_non_comparison_file(walk: CargoWalk, fname: &str) -> bool {
-    if !walk.nested && matches!(fname, "CACHEDIR.TAG" | ".rustc_info.json" | ".cargo-lock") {
+    if walk.depth == 0 && matches!(fname, "CACHEDIR.TAG" | ".rustc_info.json" | ".cargo-lock") {
         return true;
     }
     !walk.in_fingerprint && !walk.in_run && walk.build_depth.is_none()
@@ -405,7 +416,7 @@ pub(super) fn collect_cargo_metadata_files(
         }
         let fname = entry.file_name().to_string_lossy().to_string();
         // Only the root's sidecar is metadata; a nested file of that name is an output.
-        if fname == CACHE_META_FILE && !walk.nested {
+        if fname == CACHE_META_FILE && walk.depth == 0 {
             continue;
         }
         if ft.is_dir() {

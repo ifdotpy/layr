@@ -114,9 +114,14 @@ pub(crate) fn push_path_components(p: &Path, base: &mut PathBuf, queue: &mut Vec
     }
 }
 
+pub(crate) fn is_abs_dep_bytes(b: &[u8]) -> bool {
+    b.starts_with(b"/")
+        || b.starts_with(b"\\\\")
+        || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\'))
+}
+
 pub(crate) fn is_abs_dep_path(p: &str) -> bool {
-    let b = p.as_bytes();
-    p.starts_with('/') || p.starts_with("\\\\") || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\'))
+    is_abs_dep_bytes(p.as_bytes())
 }
 
 pub(crate) fn is_unbumpable_or_ancestor<'a>(rel: &str, unbumpable: &'a [String]) -> Option<&'a str> {

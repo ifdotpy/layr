@@ -3103,9 +3103,11 @@ fn set_regular_file_mtime(
 /// Optionally lower a clean subdirectory's mtime without following symlinks when it still holds
 /// `expected`. Restores `expected` if the filesystem does not keep `target` exactly.
 fn set_dir_mtime(root: &RootDir, rel: &Path, target: SystemTime, expected: SystemTime) -> std::io::Result<()> {
-    let dir = match open_regular_nofollow(root, rel)? {
-        OpenRegular::File(f) => f,
-        OpenRegular::Skipped | OpenRegular::Symlink => return Ok(()),
+    let dir = match open_regular_nofollow(root, rel) {
+        Ok(OpenRegular::File(f)) => f,
+        Ok(OpenRegular::Skipped | OpenRegular::Symlink) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => return Ok(()),
+        Err(e) => return Err(e),
     };
     let meta = dir.metadata()?;
     if !meta.is_dir() || meta.modified()? != expected || target >= expected || dir.set_modified(target).is_err() {

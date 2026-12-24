@@ -558,3 +558,46 @@ fn multi_cache_restore_preserves_dir_mtimes_and_rejects_future_outputs() {
     );
     let _ = fs::remove_dir_all(&home);
 }
+
+#[cfg(unix)]
+#[test]
+fn set_dir_mtime_maps_symlinked_ancestor_invalid_input_to_ok_without_aborting_restore() {
+    let root = tmp_ws("dir-mtime-sym-anc");
+    let outside = tmp_ws("dir-mtime-outside");
+    let ext_sub = outside.join("sub");
+    fs::create_dir_all(&ext_sub).unwrap();
+    let now = layr_core::now_unix();
+    let expected = UNIX_EPOCH + Duration::from_secs((now - 10) as u64);
+    let target = UNIX_EPOCH + Duration::from_secs((now - 60) as u64);
+    fs::File::open(&ext_sub).unwrap().set_modified(expected).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("anc")).unwrap();
+
+    // Direct call on symlinked ancestor must map InvalidInput to Ok(()) and leave external dir untouched.
+    let rd = RootDir::open(&root).unwrap();
+    set_dir_mtime(&rd, Path::new("anc/sub"), target, expected).unwrap();
+    assert_eq!(fs::metadata(&ext_sub).unwrap().modified().unwrap(), expected);
+
+    // RestoreBatch::finish with a symlinked ancestor in clean_dirs must still complete and save stamps.
+    let cache_dir = root.join("g1");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let platform = PlatformKey::current("ninja-1.13.2");
+    let meta = CacheOriginMeta::verified("head", "ninja", &platform, Path::new("g1"));
+    let mut rep = MaterializeReport::empty("line", "g1", cache_dir.clone(), cache_dir.clone());
+    rep.warm_hit = true;
+    rep.exact_hit = true;
+    rep.platform = Some(platform);
+    let mut batch = RestoreBatch {
+        head: Some("head".into()),
+        clean_dirs: Some(vec![("anc/sub".into(), expected)]),
+        ..Default::default()
+    };
+    batch.restored_graph("head", now - 59, Some(now - 59));
+    batch.stamps.push((cache_dir.clone(), meta));
+    let mut reports = [rep];
+    batch.finish(&root, &mut reports).unwrap();
+    assert!(CacheOriginMeta::load(&cache_dir).unwrap().is_some(), "restore must save stamps");
+    assert_eq!(fs::metadata(&ext_sub).unwrap().modified().unwrap(), expected);
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&outside);
+}
