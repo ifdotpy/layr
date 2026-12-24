@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.19.1](https://github.com/ifdotpy/layr/compare/v2.19.0...v2.19.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **cache:** preserve APFS dir mtimes and achieve 100% fresh Cargo forks ([#542](https://github.com/ifdotpy/layr/issues/542)) ([b099c88](https://github.com/ifdotpy/layr/commit/b099c88d143ca3ec0fd7e4b98d410ea22ca508d0))
+
 ## [2.19.0](https://github.com/ifdotpy/layr/compare/v2.18.1...v2.19.0) (2026-12-24)
 
 
