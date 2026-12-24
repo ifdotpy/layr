@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.19.0](https://github.com/ifdotpy/layr/compare/v2.18.1...v2.19.0) (2026-12-24)
+
+
+### Features
+
+* **cache:** support Chromium M160 flags, PATH-free clang keys, single-pass -E, and cache seed-cc ([#540](https://github.com/ifdotpy/layr/issues/540)) ([783c2b1](https://github.com/ifdotpy/layr/commit/783c2b15b345848eb5e53835c26cf4e54aa93c41))
+
 ## [2.18.1](https://github.com/ifdotpy/layr/compare/v2.18.0...v2.18.1) (2026-12-21)
 
 
