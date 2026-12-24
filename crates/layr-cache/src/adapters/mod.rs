@@ -23,6 +23,12 @@ pub(crate) use exec::ExecutableAdapter;
 const MTIME_SAFETY_MARGIN_SECS: i64 = 2;
 const UNKNOWN_TOOLCHAIN_SUFFIX: &str = "-unknown";
 
+/// EROFS placement hotness tiers (0 = hottest metadata, 3 = cold bulk outputs).
+pub(crate) const HOTNESS_TIER_METADATA: u8 = 0;
+pub(crate) const HOTNESS_TIER_DEPS: u8 = 1;
+pub(crate) const HOTNESS_TIER_ARTIFACT: u8 = 2;
+pub(crate) const HOTNESS_TIER_COLD: u8 = 3;
+
 pub(crate) fn unknown_toolchain(name: &str) -> String {
     format!("{name}{UNKNOWN_TOOLCHAIN_SUFFIX}")
 }
@@ -53,6 +59,7 @@ impl std::error::Error for MtimeUnavailable {}
 
 pub(crate) const CLANG_REVISION: &str = "third_party/llvm-build/Release+Asserts/cr_build_revision";
 pub(crate) const RUST_REVISION: &str = "third_party/rust-toolchain/VERSION";
+const MAX_REVISION_FILE_BYTES: u64 = 4096;
 
 pub(crate) fn checkout_revisions(root: &Path, paths: &[&str]) -> Option<String> {
     let mut hash = blake3::Hasher::new();
@@ -60,7 +67,7 @@ pub(crate) fn checkout_revisions(root: &Path, paths: &[&str]) -> Option<String> 
         let path = root.join(rel);
         match path.symlink_metadata() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Ok(meta) if meta.is_file() && (1..=4096).contains(&meta.len()) => {}
+            Ok(meta) if meta.is_file() && (1..=MAX_REVISION_FILE_BYTES).contains(&meta.len()) => {}
             _ => return None,
         }
         hash.update(rel.as_bytes()).update(blake3::hash(&fs::read(path).ok()?).as_bytes());
@@ -257,7 +264,7 @@ pub trait CacheAdapter: Send + Sync {
     }
 
     /// Classify a file inside a cache directory into an EROFS placement hotness tier (0 = hottest, 3 = cold).
-    fn hotness_tier(&self, _ancestors: &[&str], _name: &str) -> u8 { 3 }
+    fn hotness_tier(&self, _ancestors: &[&str], _name: &str) -> u8 { HOTNESS_TIER_COLD }
 
     fn uses_mtime(&self) -> bool { false }
     fn evidence(&self) -> Evidence { if self.uses_mtime() { Evidence::History } else { Evidence::None } }
@@ -294,7 +301,7 @@ pub(crate) const C_DRIVERS: [&str; 6] = ["clang", "clang++", "cc", "c++", "gcc",
 
 /// Classify a cache file for EROFS block placement (metadata = tier 0, rest owned by adapter).
 pub fn cache_hotness_tier(adapter: &dyn CacheAdapter, ancestors: &[&str], name: &str) -> u8 {
-    if name == CACHE_META_FILE || name == "CACHEDIR.TAG" { 0 } else { adapter.hotness_tier(ancestors, name) }
+    if name == CACHE_META_FILE || name == "CACHEDIR.TAG" { HOTNESS_TIER_METADATA } else { adapter.hotness_tier(ancestors, name) }
 }
 
 /// Resolve the `CacheAdapter` owning a materialized cache directory from its sidecar metadata.

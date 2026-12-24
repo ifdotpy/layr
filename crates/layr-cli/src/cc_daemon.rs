@@ -124,11 +124,10 @@ mod imp {
         fn get_or_open(&self, project: &str) -> Result<Arc<CachedProject>> {
             {
                 let guard = self.projects.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = guard.get(project) {
-                    if entry.loaded_at.elapsed() < PROJECT_CACHE_TTL {
+                if let Some(entry) = guard.get(project)
+                    && entry.loaded_at.elapsed() < PROJECT_CACHE_TTL {
                         return Ok(entry.clone());
                     }
-                }
             }
             let repo = Repo::open(&self.home, project)?;
             let remote = PeerActionCache::from_repo_ignoring_env(&repo)
@@ -413,11 +412,10 @@ mod imp {
             _ => return None,
         };
         let exit_code = run_real_compiler(args);
-        if exit_code == 0 {
-            if let Some(CcResp::Stored { degraded }) = send_req(&mut stream, &mut reader, &store_req) {
+        if exit_code == 0
+            && let Some(CcResp::Stored { degraded }) = send_req(&mut stream, &mut reader, &store_req) {
                 emit_deg(degraded);
             }
-        }
         Some(exit_code)
     }
 }

@@ -251,11 +251,10 @@ pub fn run_memoized_with_vfs_trace(
         .cloned()
         .collect();
     for extra in &spec.extra_inputs {
-        if let Some(rel) = normalize_rel_path(extra) {
-            if !read_candidates.contains(&rel) {
+        if let Some(rel) = normalize_rel_path(extra)
+            && !read_candidates.contains(&rel) {
                 read_candidates.push(rel);
             }
-        }
     }
 
     // Hash all read files in parallel with rayon + blake3.

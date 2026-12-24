@@ -232,17 +232,15 @@ fn detect_from_marker(cwd: &Path) -> Option<(String, Option<String>)> {
     let mut cur = Some(cwd);
     while let Some(dir) = cur {
         let marker = dir.join(".layr-project");
-        if marker.is_file() {
-            if let Ok(raw) = fs::read_to_string(&marker) {
+        if marker.is_file()
+            && let Ok(raw) = fs::read_to_string(&marker) {
                 let mut parts = raw.trim().split(':');
-                if let Some(p) = parts.next() {
-                    if !p.is_empty() {
+                if let Some(p) = parts.next()
+                    && !p.is_empty() {
                         let l = parts.next().filter(|s| !s.is_empty()).map(str::to_string);
                         return Some((p.to_string(), l));
                     }
-                }
             }
-        }
         cur = dir.parent();
     }
     None

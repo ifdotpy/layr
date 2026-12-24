@@ -345,11 +345,10 @@ impl CompiledWritePolicy {
             return false;
         }
         let norm = normalize_policy_path(rel_path);
-        if let Some(ref deny) = self.deny_set {
-            if deny.is_match(norm) {
+        if let Some(ref deny) = self.deny_set
+            && deny.is_match(norm) {
                 return false;
             }
-        }
         if let Some(ref allow) = self.allow_set {
             return allow.is_match(norm);
         }
@@ -361,11 +360,10 @@ impl CompiledWritePolicy {
             return false;
         }
         let norm = normalize_policy_path(rel_path);
-        if let Some(ref deny) = self.deny_set {
-            if deny.is_match(norm) || (!norm.is_empty() && deny.is_match(format!("{norm}/"))) {
+        if let Some(ref deny) = self.deny_set
+            && (deny.is_match(norm) || (!norm.is_empty() && deny.is_match(format!("{norm}/")))) {
                 return false;
             }
-        }
         let Some(ref allow) = self.allow_set else {
             return true;
         };
@@ -418,13 +416,12 @@ fn build_glob_set(patterns: &[String]) -> GlobSet {
         // prefix itself (`crates/foo`) and if it ends with `/` (e.g. `crates/foo/`), match
         // everything beneath it (`crates/foo/**`).
         if let Some(prefix) = pat.strip_suffix("/**") {
-            if !prefix.is_empty() {
-                if let Ok(glob) = GlobBuilder::new(prefix).literal_separator(true).build() {
+            if !prefix.is_empty()
+                && let Ok(glob) = GlobBuilder::new(prefix).literal_separator(true).build() {
                     builder.add(glob);
                 }
-            }
-        } else if let Some(prefix) = pat.strip_suffix('/') {
-            if !prefix.is_empty() {
+        } else if let Some(prefix) = pat.strip_suffix('/')
+            && !prefix.is_empty() {
                 if let Ok(glob) = GlobBuilder::new(prefix).literal_separator(true).build() {
                     builder.add(glob);
                 }
@@ -435,7 +432,6 @@ fn build_glob_set(patterns: &[String]) -> GlobSet {
                     builder.add(glob);
                 }
             }
-        }
     }
     builder.build().unwrap_or_else(|_| GlobSet::empty())
 }

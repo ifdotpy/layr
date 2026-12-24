@@ -7,6 +7,15 @@ use crate::cache_common::{dep_matches_unbumpable, is_abs_dep_bytes};
 
 use super::{read_with_mtime, write_relocated};
 
+const DEP_INFO_VERSION: u32 = 1;
+const DEP_INFO_TAG: u8 = 0xff;
+const DEP_INFO_SUBVER: u8 = 1;
+const CHECKSUM_HEADER_LEN: usize = 8;
+const U32_LEN: usize = 4;
+const RAW_KIND_PACKAGE: u8 = 0;
+const RAW_KIND_TARGET_OR_ABS: u8 = 1;
+const RAW_KIND_WORKSPACE: u8 = 2;
+
 /// Cargo binary dep-info entry kind (`EncodedDepInfo::serialize` format 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BinDepKind {
@@ -16,7 +25,9 @@ pub(super) enum BinDepKind {
     Workspace,
 }
 
-pub(super) fn parse_cargo_binary_dep(data: &[u8]) -> Option<Vec<(BinDepKind, std::ops::Range<usize>)>> {
+pub(super) type BinDepEntries = Vec<(BinDepKind, std::ops::Range<usize>)>;
+
+pub(super) fn parse_cargo_binary_dep(data: &[u8]) -> Option<BinDepEntries> {
     let mut at = 0usize;
     let take = |at: &mut usize, n: usize| -> Option<std::ops::Range<usize>> {
         let end = at.checked_add(n).filter(|&e| e <= data.len())?;
@@ -25,7 +36,7 @@ pub(super) fn parse_cargo_binary_dep(data: &[u8]) -> Option<Vec<(BinDepKind, std
         Some(r)
     };
     let u8_ = |at: &mut usize| take(at, 1).map(|r| data[r.start]);
-    let u32_ = |at: &mut usize| take(at, 4).and_then(|r| Some(u32::from_le_bytes(data[r].try_into().ok()?) as usize));
+    let u32_ = |at: &mut usize| take(at, U32_LEN).and_then(|r| Some(u32::from_le_bytes(data[r].try_into().ok()?) as usize));
     let flag = |at: &mut usize| match u8_(at)? {
         0 => Some(false),
         1 => Some(true),
@@ -35,7 +46,7 @@ pub(super) fn parse_cargo_binary_dep(data: &[u8]) -> Option<Vec<(BinDepKind, std
         let n = u32_(at)?;
         take(at, n)
     };
-    if (u32_(&mut at)?, u8_(&mut at)?, u8_(&mut at)?) != (1, 0xff, 1) {
+    if (u32_(&mut at)?, u8_(&mut at)?, u8_(&mut at)?) != (DEP_INFO_VERSION as usize, DEP_INFO_TAG, DEP_INFO_SUBVER) {
         return None;
     }
     let mut out = Vec::new();
@@ -43,16 +54,16 @@ pub(super) fn parse_cargo_binary_dep(data: &[u8]) -> Option<Vec<(BinDepKind, std
         let kind = u8_(&mut at)?;
         let path = bytes(&mut at)?;
         if flag(&mut at)? {
-            take(&mut at, 8)?;
+            take(&mut at, CHECKSUM_HEADER_LEN)?;
             let c = bytes(&mut at)?;
             std::str::from_utf8(&data[c]).ok()?;
         }
         let abs = is_abs_dep_bytes(&data[path.clone()]);
         let k = match (kind, abs) {
-            (0, false) => BinDepKind::Package,
-            (1, false) => BinDepKind::Target,
-            (1, true) => BinDepKind::Absolute,
-            (2, false) => BinDepKind::Workspace,
+            (RAW_KIND_PACKAGE, false) => BinDepKind::Package,
+            (RAW_KIND_TARGET_OR_ABS, false) => BinDepKind::Target,
+            (RAW_KIND_TARGET_OR_ABS, true) => BinDepKind::Absolute,
+            (RAW_KIND_WORKSPACE, false) => BinDepKind::Workspace,
             _ => return None,
         };
         out.push((k, path));
@@ -85,7 +96,7 @@ pub(super) fn relocate_cargo_binary_dep(path: &Path, old: &str, new: &str) -> Re
             && (rest.is_empty() || rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\')))
         {
             let replaced = format!("{new}{rest}");
-            out.extend_from_slice(&data[cursor..range.start - 4]);
+            out.extend_from_slice(&data[cursor..range.start - U32_LEN]);
             out.extend_from_slice(&(replaced.len() as u32).to_le_bytes());
             out.extend_from_slice(replaced.as_bytes());
             cursor = range.end;
@@ -101,16 +112,16 @@ pub(super) fn relocate_cargo_binary_dep(path: &Path, old: &str, new: &str) -> Re
 
 pub(super) fn cargo_binary_dep_hits(
     data: &[u8],
+    entries: &[(BinDepKind, std::ops::Range<usize>)],
     wctx: &super::watch::WatchCtx<'_>,
     unit_root: Option<&super::watch::PkgRoot>,
     dir_cache: &mut std::collections::HashMap<PathBuf, Option<String>>,
 ) -> Result<Option<String>> {
-    let entries = parse_cargo_binary_dep(data).ok_or_else(|| anyhow::anyhow!("unsupported Cargo binary dep-info"))?;
-    for (kind, range) in entries {
+    for &(kind, ref range) in entries {
         if kind == BinDepKind::Target {
             continue;
         }
-        let p = std::str::from_utf8(&data[range])?;
+        let p = std::str::from_utf8(&data[range.clone()])?;
         if kind == BinDepKind::Package && !Path::new(p).is_absolute() {
             let Some(root) = unit_root else {
                 return Ok(Some(wctx.unbumpable[0].clone()));

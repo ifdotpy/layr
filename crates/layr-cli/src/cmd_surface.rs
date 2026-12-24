@@ -264,8 +264,8 @@ pub fn cmd_fork(ctx: &CliCtx, opts: ForkOptions) -> Result<()> {
     }
 
     // 1. Restore a frozen crash snapshot: `layr fork [out_dir] --from crash:<state_id>`
-    if let Some(ref from_spec) = opts.from {
-        if let Some(state_id) = from_spec.strip_prefix("crash:") {
+    if let Some(ref from_spec) = opts.from
+        && let Some(state_id) = from_spec.strip_prefix("crash:") {
             let out_dir = opts
                 .name
                 .as_deref()
@@ -280,7 +280,6 @@ pub fn cmd_fork(ctx: &CliCtx, opts: ForkOptions) -> Result<()> {
                 opts.mount_crash,
             );
         }
-    }
 
     // 2. Cluster node CoW mount: `layr fork --pod-id <pod> ...`
     if let Some(pod_id) = opts.pod_id {

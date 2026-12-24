@@ -80,11 +80,7 @@ impl SnapshotterState {
     }
 
     fn persist(&self, store: &SnapshotMetaStore) -> Result<()> {
-        let meta_path = self.cfg.root_dir.join("meta.json");
-        let tmp = self.cfg.root_dir.join("meta.json.tmp");
-        fs::write(&tmp, serde_json::to_vec(store)?)?;
-        fs::rename(&tmp, &meta_path)?;
-        Ok(())
+        layr_objects::fsutil::write_file_atomic(&self.cfg.root_dir.join("meta.json"), &serde_json::to_vec(store)?, "meta", None, false)
     }
 
     fn snap_dir(&self, id: u64) -> PathBuf {
@@ -398,11 +394,10 @@ async fn handle_grpc(
         .status(StatusCode::OK)
         .header("content-type", "application/grpc")
         .header("grpc-status", grpc_status.to_string());
-    if !grpc_msg.is_empty() {
-        if let Ok(hv) = HeaderValue::from_str(&grpc_msg.replace(['\r', '\n'], " ")) {
+    if !grpc_msg.is_empty()
+        && let Ok(hv) = HeaderValue::from_str(&grpc_msg.replace(['\r', '\n'], " ")) {
             builder = builder.header("grpc-message", hv);
         }
-    }
     Ok(builder.body(Full::new(Bytes::from(framed))).unwrap())
 }
 

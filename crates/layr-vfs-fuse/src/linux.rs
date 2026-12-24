@@ -660,8 +660,8 @@ impl Filesystem for LayrFuseFs {
         // Fast path for upper files: sample the fd-cache generation BEFORE looking up `upper_abs`
         // so a concurrent CoW/truncate cannot publish a frozen descriptor under the new generation.
         let fd_gen = self.vfs.fd_cache().inval_gen();
-        if let Some((upper_abs, _)) = self.vfs.upper_file_for_ino(ino.0) {
-            if let Ok(file) = self.vfs.fd_cache().get_or_open_read_checked(ino.0, &upper_abs, fd_gen) {
+        if let Some((upper_abs, _)) = self.vfs.upper_file_for_ino(ino.0)
+            && let Ok(file) = self.vfs.fd_cache().get_or_open_read_checked(ino.0, &upper_abs, fd_gen) {
                 // Confirm no concurrent CoW epoch transition swapped `upper_abs` while opening,
                 // and clamp to the freshly read committed size.
                 if let Some((p, file_size)) = self.vfs.upper_file_for_ino(ino.0) && p == upper_abs {
@@ -702,7 +702,6 @@ impl Filesystem for LayrFuseFs {
                 }
                 self.vfs.fd_cache().drop_read_fd(ino.0);
             }
-        }
 
         match self.vfs.read(ino.0, offset, size) {
             Ok(data) => reply.data(&data),

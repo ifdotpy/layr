@@ -292,16 +292,14 @@ impl TreeCache {
             if matches!(entry.kind, EntryKind::Dir) {
                 continue;
             }
-            if let Some(oid) = entry.git_oid {
-                if !pool.has_git(&oid) {
+            if let Some(oid) = entry.git_oid
+                && !pool.has_git(&oid) {
                     missing_git.push(oid);
                 }
-            }
-            if let Some(id) = entry.object_id {
-                if !pool.has_blob(&id) {
+            if let Some(id) = entry.object_id
+                && !pool.has_blob(&id) {
                     missing_blobs.push(id);
                 }
-            }
         }
         if !missing_git.is_empty() {
             fetcher.prefetch_git(&missing_git);

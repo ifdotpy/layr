@@ -1975,11 +1975,10 @@ fn infer_origin_root(repo: &Repo, src_dir: &Path, real_src: &Path) -> Result<Opt
     }
 
     // 2. Preserve existing sidecar metadata if present
-    if let Ok(Some(existing)) = CacheOriginMeta::load(real_src) {
-        if existing.origin_root.is_some() {
+    if let Ok(Some(existing)) = CacheOriginMeta::load(real_src)
+        && existing.origin_root.is_some() {
             return Ok(existing.origin_root);
         }
-    }
 
     // Never treat an unrecognized managed backing directory under `<project>/caches` as a workspace.
     let caches_root = repo.project_dir.join("caches");

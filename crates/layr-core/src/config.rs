@@ -344,11 +344,10 @@ pub fn verify_peer_signature(pub_sign_b64: &str, msg: &[u8], sig_b64: &str) -> R
 /// Resolve Layr home directory (`$LAYR_HOME`, `$LAYR2_HOME`, or `~/.layr`).
 pub fn layr_home() -> PathBuf {
     for var in ["LAYR_HOME", "LAYR2_HOME"] {
-        if let Ok(v) = std::env::var(var) {
-            if !v.trim().is_empty() {
+        if let Ok(v) = std::env::var(var)
+            && !v.trim().is_empty() {
                 return PathBuf::from(v);
             }
-        }
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
     PathBuf::from(home).join(".layr")

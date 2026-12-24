@@ -309,11 +309,7 @@ impl S3Store {
 
     pub async fn put_bytes_async(&self, rel: &str, bytes: Vec<u8>) -> Result<()> {
         if let Some(p) = self.local_path(rel) {
-            if let Some(parent) = p.parent() { fs::create_dir_all(parent)?; }
-            let tmp = p.with_extension(format!("tmp.{}.{}", std::process::id(), rand::random::<u32>()));
-            fs::write(&tmp, &bytes)?;
-            fs::rename(&tmp, &p)?;
-            return Ok(());
+            return layr_objects::fsutil::write_file_atomic(&p, &bytes, "s3", None, false);
         }
         if let Some((url, req)) = self.http_req(reqwest::Method::PUT, rel) {
             let resp = req.header("content-type", "application/octet-stream").body(bytes).send().await?;
@@ -412,11 +408,10 @@ pub fn sync_push_git_layers_with_expect(
     let mut report = GitLayerSyncReport::default();
 
     for layer in git_layers {
-        if let Some(ref f) = filter {
-            if !f.contains(layer.name.as_str()) {
+        if let Some(ref f) = filter
+            && !f.contains(layer.name.as_str()) {
                 continue;
             }
-        }
         let Some(ref remote_url) = layer.remote_url else {
             continue;
         };
@@ -471,11 +466,10 @@ pub fn sync_pull_git_layers(
     let mut updated_heads: Vec<(String, String)> = Vec::new();
 
     for layer in git_layers {
-        if let Some(ref f) = filter {
-            if !f.contains(layer.name.as_str()) {
+        if let Some(ref f) = filter
+            && !f.contains(layer.name.as_str()) {
                 continue;
             }
-        }
         let Some(ref remote_url) = layer.remote_url else {
             continue;
         };

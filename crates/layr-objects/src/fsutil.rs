@@ -1,7 +1,11 @@
 //! Single source of truth for local filesystem magic constants and `ctime` trust probes.
 
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use std::fs::{File, Metadata};
+use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const EXT_SUPER_MAGIC: i64 = 0xEF53;
@@ -173,14 +177,16 @@ pub fn time_parts(time: SystemTime) -> (i64, u32) {
 
 /// The stat fields that change on every write to a file, including an in-place rewrite that
 /// puts the old `mtime` back: the kernel still advances `ctime`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileStatKey {
     pub dev: u64,
     pub ino: u64,
     pub size: u64,
     pub mtime_secs: i64,
     pub mtime_nanos: u32,
+    #[serde(default)]
     pub ctime_secs: i64,
+    #[serde(default)]
     pub ctime_nanos: i64,
 }
 
@@ -221,6 +227,33 @@ impl FileStatKey {
     pub fn before(&self, marker: &FileStatKey) -> bool {
         self.dev == marker.dev && self.ctime_secs > 0 && (self.ctime_secs, self.ctime_nanos) < (marker.ctime_secs, marker.ctime_nanos)
     }
+}
+
+/// Atomically write `bytes` to `path` via a unique sibling temp file (`create_new` + `rename`).
+pub fn write_file_atomic(path: &Path, bytes: &[u8], tag: &str, mode: Option<u32>, sync: bool) -> Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("out");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{fname}.{tag}.{}.{seq}.tmp", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    if let Some(m) = mode {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(m);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut file = opts.open(&tmp).with_context(|| format!("create temp {}", tmp.display()))?;
+    let res = file.write_all(bytes).and_then(|()| if sync { file.sync_all() } else { Ok(()) });
+    drop(file);
+    if let Err(e) = res.and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write {} via {}", path.display(), tmp.display()));
+    }
+    Ok(())
 }
 
 /// Normalize a strictly workspace-relative path into forward-slash form.

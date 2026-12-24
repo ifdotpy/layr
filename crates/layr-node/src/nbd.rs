@@ -260,11 +260,10 @@ mod linux_nbd {
             .unwrap_or("nbd0");
         let sys_size = format!("/sys/block/{dev_name}/size");
         for _ in 0..50 {
-            if let Ok(s) = fs::read_to_string(&sys_size) {
-                if s.trim() != "0" && !s.trim().is_empty() {
+            if let Ok(s) = fs::read_to_string(&sys_size)
+                && s.trim() != "0" && !s.trim().is_empty() {
                     break;
                 }
-            }
             thread::sleep(std::time::Duration::from_millis(5));
         }
 

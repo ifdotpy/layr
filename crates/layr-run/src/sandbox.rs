@@ -236,11 +236,10 @@ fn build_linux_landlock_command(
     // Collect pre-canonicalized CStrings for `pre_exec` (async-signal-safe: zero allocations inside closure!)
     let mut rw_cpaths: Vec<CString> = Vec::new();
     let push_path = |vec: &mut Vec<CString>, p: &Path| {
-        if let Ok(c) = fs::canonicalize(p) {
-            if let Ok(cs) = CString::new(c.as_os_str().as_bytes()) {
+        if let Ok(c) = fs::canonicalize(p)
+            && let Ok(cs) = CString::new(c.as_os_str().as_bytes()) {
                 vec.push(cs);
             }
-        }
     };
 
     push_path(&mut rw_cpaths, workspace_dir);

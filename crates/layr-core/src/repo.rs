@@ -1588,11 +1588,10 @@ impl Repo {
     ) -> Result<()> {
         let root = Path::new(&line.path);
         for (rel, of) in old_files {
-            if let Some(r) = skip_non_main_router {
-                if r.layer_for_path(rel) != "main" {
+            if let Some(r) = skip_non_main_router
+                && r.layer_for_path(rel) != "main" {
                     continue;
                 }
-            }
             let changed_or_deleted = match new_files.get(rel) {
                 None => true,
                 Some(nf) => !Self::flat_file_same_content(of, nf),
@@ -1614,11 +1613,10 @@ impl Repo {
                 continue;
             }
             // Also safe if disk already matches the target `new_files` content.
-            if let Some(nf) = new_files.get(rel) {
-                if Self::disk_matches_flat_file(&dst, nf) {
+            if let Some(nf) = new_files.get(rel)
+                && Self::disk_matches_flat_file(&dst, nf) {
                     continue;
                 }
-            }
             bail!(
                 "local uncommitted changes to '{rel}' in line '{}' would be overwritten; commit or stash them first",
                 line.name
@@ -2526,9 +2524,8 @@ impl Repo {
                     !remaining_conflicts.is_empty() || remaining_tree_conflict,
                 )?;
                 self.set_commit_conflict_paths(&rec.oid, &remaining_conflicts)?;
-                if layer_name == crate::layer::MAIN_LAYER {
-                    if let Some(ref_name) = &line.attached_ref { self.ensure_ref_admits_commit(ref_name, &rec.oid)?; }
-                }
+                if layer_name == crate::layer::MAIN_LAYER
+                    && let Some(ref_name) = &line.attached_ref { self.ensure_ref_admits_commit(ref_name, &rec.oid)?; }
                 line.layer_heads.insert(layer_name.clone(), rec.oid.clone());
                 created.push(rec);
                 continue;
@@ -2828,13 +2825,12 @@ impl Repo {
                     "expected target OID {exp_oid} does not match current line '{line_name}' head {ours_oid}; target untouched"
                 );
             }
-            if let Some(ref actual_ref) = base_ref_oid {
-                if actual_ref != &exp_oid {
+            if let Some(ref actual_ref) = base_ref_oid
+                && actual_ref != &exp_oid {
                     bail!(
                         "expected target OID {exp_oid} does not match current ref '{ref_name}' ({actual_ref}); target untouched"
                     );
                 }
-            }
             Some(exp_oid)
         } else {
             None
@@ -2923,11 +2919,10 @@ impl Repo {
         }
         let ref_name = Self::line_attached_ref(&line);
         let cur_ref_oid = self.get_ref("main", &ref_name)?.map(|r| r.target_oid);
-        if let Some(exp_ref) = expected_ref_old {
-            if cur_ref_oid.as_deref() != Some(exp_ref) {
+        if let Some(exp_ref) = expected_ref_old
+            && cur_ref_oid.as_deref() != Some(exp_ref) {
                 bail!(MergeTargetChanged(format!("target ref '{ref_name}' changed before merge finalized: expected {exp_ref}, actual {}; target untouched", cur_ref_oid.as_deref().unwrap_or("<missing>"))));
             }
-        }
         if let Some(ref actual) = cur_ref_oid && actual != expected_old && !self.is_ancestor(actual, expected_old)? {
             bail!("target ref '{ref_name}' advanced independently of line '{}' (line {expected_old}, ref {actual}); target untouched", line.name);
         }
@@ -4899,11 +4894,10 @@ pub(crate) fn find_nested_git_or_project_db(root: &Path) -> NestedHazard {
             // Continue descending into `.git` and `.layr-cache` to catch nested Layr DBs,
             // while suppressing nested Git repository detection inside them.
             let next_skip_git = skip_git || is_git_dir || fname == ".layr-cache";
-            if !next_skip_git && p.join(".git").symlink_metadata().is_ok() {
-                if let Ok(rel) = p.strip_prefix(root) {
+            if !next_skip_git && p.join(".git").symlink_metadata().is_ok()
+                && let Ok(rel) = p.strip_prefix(root) {
                     return NestedHazard::GitRepo(rel.to_string_lossy().replace('\\', "/"));
                 }
-            }
             stack.push((p, next_skip_git));
         }
     }

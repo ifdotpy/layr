@@ -96,14 +96,13 @@ pub(crate) fn resolve_block_backend_with(
 pub fn is_ublk_fallback_error(err: &anyhow::Error) -> bool {
     for cause in err.chain() {
         if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
-            if let Some(code) = io_err.raw_os_error() {
-                if matches!(
+            if let Some(code) = io_err.raw_os_error()
+                && matches!(
                     code,
                     libc::ENOSYS | libc::EPERM | libc::EACCES | libc::ENOENT | libc::ENODEV
                 ) {
                     return true;
                 }
-            }
             if matches!(
                 io_err.kind(),
                 std::io::ErrorKind::NotFound

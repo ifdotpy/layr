@@ -188,13 +188,7 @@ pub(crate) fn write_alternates_atomic(alt_path: &Path, body: &str) -> Result<()>
     if fs::symlink_metadata(alt_path).is_ok_and(|m| m.file_type().is_symlink()) {
         bail!("refusing to write through symlinked Git alternates '{}'", alt_path.display());
     }
-    let tmp = alt_path.with_extension(format!("tmp-{}", uuid::Uuid::now_v7().simple()));
-    fs::write(&tmp, body)?;
-    if let Err(e) = fs::rename(&tmp, alt_path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    Ok(())
+    layr_objects::fsutil::write_file_atomic(alt_path, body.as_bytes(), "alt", None, false)
 }
 
 /// Ensure a line's native `.git/` control directory exists (either directly or linked via
@@ -907,19 +901,17 @@ pub fn import_git_objects_batch(
         };
         batch_bytes = batch_bytes.saturating_add(size);
         batch.push((oid, kind, obj_buf));
-        if batch.len() >= MAX_BATCH_ITEMS || batch_bytes >= MAX_BATCH_BYTES {
-            if let Err(e) = flush_batch(&mut batch, &mut batch_bytes, &mut imported) {
+        if (batch.len() >= MAX_BATCH_ITEMS || batch_bytes >= MAX_BATCH_BYTES)
+            && let Err(e) = flush_batch(&mut batch, &mut batch_bytes, &mut imported) {
                 parse_err = Some(e);
                 break;
             }
-        }
     }
 
-    if parse_err.is_none() {
-        if let Err(e) = flush_batch(&mut batch, &mut batch_bytes, &mut imported) {
+    if parse_err.is_none()
+        && let Err(e) = flush_batch(&mut batch, &mut batch_bytes, &mut imported) {
             parse_err = Some(e);
         }
-    }
 
     drop(reader);
     let status = child.wait().context("wait git cat-file --batch")?;

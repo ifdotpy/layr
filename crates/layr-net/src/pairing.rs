@@ -347,8 +347,8 @@ pub fn handle_pair_request(
             // Wrap and persist on server if server holds the layer key.
             if repo.grant_layer_to_peer(layer_name, &req.peer_id, &peer_box_pub).is_ok() {
                 let updated_layers = repo.list_layers()?;
-                if let Some(updated) = updated_layers.into_iter().find(|l| l.name == *layer_name) {
-                    if let Some(wk) = updated
+                if let Some(updated) = updated_layers.into_iter().find(|l| l.name == *layer_name)
+                    && let Some(wk) = updated
                         .wrapped_keys
                         .into_iter()
                         .find(|w| w.peer_id == req.peer_id)
@@ -362,7 +362,6 @@ pub fn handle_pair_request(
                             wrapped_key: wk,
                         });
                     }
-                }
             }
         }
     }
@@ -512,11 +511,10 @@ pub async fn pair_with_peer_async(
 
     // Also include any layer:<name> capabilities returned by server (e.g. zero-knowledge sync)
     for cap in &pair_resp.granted_caps {
-        if let Some(lname) = cap.strip_prefix("layer:") {
-            if !lname.is_empty() && lname != "*" {
+        if let Some(lname) = cap.strip_prefix("layer:")
+            && !lname.is_empty() && lname != "*" {
                 layers_allowed.insert(lname.to_string());
             }
-        }
     }
 
     // Save the remote into `~/.layr/config.toml` with symmetric LAN defaults.

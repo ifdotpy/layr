@@ -1049,24 +1049,33 @@ fn real_cargo_r28_abs_include_node_modules_alias_ancestor_watch_and_registry_war
     assert!(run_test_bin(&ws8, &target8, &[]).contains("NEW"));
 }
 
+fn encode_bin_dep(items: &[(u8, &str)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(b"\xff\x01");
+    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    for (kind, path) in items {
+        out.push(*kind);
+        out.extend_from_slice(&(path.len() as u32).to_le_bytes());
+        out.extend_from_slice(path.as_bytes());
+        out.push(0);
+    }
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out
+}
+
+fn cargo_version_at_least(major: u32, minor: u32) -> bool {
+    let Ok(out) = Command::new("cargo").arg("--version").output() else { return false };
+    if !out.status.success() { return false; }
+    let s = String::from_utf8_lossy(&out.stdout);
+    let Some(ver) = s.split_whitespace().nth(1) else { return false };
+    let mut parts = ver.split(|c: char| !c.is_ascii_digit()).filter_map(|p| p.parse::<u32>().ok());
+    matches!((parts.next(), parts.next()), (Some(maj), Some(min)) if (maj, min) >= (major, minor))
+}
+
 #[test]
 fn bin_dep_parses_unix_windows_drive_and_unc_absolute_paths() {
     use super::bin_dep::{parse_cargo_binary_dep, BinDepKind};
-
-    let encode = |items: &[(u8, &str)]| -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&1u32.to_le_bytes());
-        out.extend_from_slice(b"\xff\x01");
-        out.extend_from_slice(&(items.len() as u32).to_le_bytes());
-        for (kind, path) in items {
-            out.push(*kind);
-            out.extend_from_slice(&(path.len() as u32).to_le_bytes());
-            out.extend_from_slice(path.as_bytes());
-            out.push(0);
-        }
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out
-    };
 
     let cases = [
         (1u8, "/unix/path/lib.rs", BinDepKind::Absolute),
@@ -1078,7 +1087,7 @@ fn bin_dep_parses_unix_windows_drive_and_unc_absolute_paths() {
         (0, "src/lib.rs", BinDepKind::Package),
         (2, "crates/shared/src/lib.rs", BinDepKind::Workspace),
     ];
-    let raw = encode(&cases.iter().map(|(k, p, _)| (*k, *p)).collect::<Vec<_>>());
+    let raw = encode_bin_dep(&cases.iter().map(|(k, p, _)| (*k, *p)).collect::<Vec<_>>());
     let parsed = parse_cargo_binary_dep(&raw).expect("valid binary dep-info");
     assert_eq!(parsed.len(), cases.len());
     for ((got_kind, range), (_, path, want_kind)) in parsed.iter().zip(cases.iter()) {
@@ -1090,7 +1099,7 @@ fn bin_dep_parses_unix_windows_drive_and_unc_absolute_paths() {
     for bad_kind in [0u8, 2] {
         for abs_path in [r"C:\foo\bar", "D:/foo/bar", r"\\server\share\foo"] {
             assert!(
-                parse_cargo_binary_dep(&encode(&[(bad_kind, abs_path)])).is_none(),
+                parse_cargo_binary_dep(&encode_bin_dep(&[(bad_kind, abs_path)])).is_none(),
                 "kind={bad_kind} path={abs_path} must be rejected"
             );
         }
@@ -1099,7 +1108,7 @@ fn bin_dep_parses_unix_windows_drive_and_unc_absolute_paths() {
 
 #[test]
 fn custom_incremental_profile_is_not_ignored_while_profile_incremental_is() {
-    use super::{collect_cargo_metadata_files, CargoFileKind, CargoWalk};
+    use super::{collect_cargo_metadata_files, CargoDirState, CargoFileKind};
 
     struct Cleanup(PathBuf);
     impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
@@ -1120,7 +1129,7 @@ fn custom_incremental_profile_is_not_ignored_while_profile_incremental_is() {
         fs::write(&p, b"data").unwrap();
     }
     let mut work = Vec::new();
-    collect_cargo_metadata_files(&target, CargoWalk::default(), &mut work).unwrap();
+    collect_cargo_metadata_files(&target, CargoDirState::Root, &mut work).unwrap();
     let by_rel: std::collections::HashMap<PathBuf, CargoFileKind> = work
         .into_iter()
         .map(|(p, k)| (p.strip_prefix(&target).unwrap().to_path_buf(), k))
@@ -1137,20 +1146,6 @@ fn cargo_input_floor_workspace_dep_and_precalculated_fail_closed_invariants() {
 
     struct Cleanup(PathBuf);
     impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
-    let encode = |items: &[(u8, &str)]| -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&1u32.to_le_bytes());
-        out.extend_from_slice(b"\xff\x01");
-        out.extend_from_slice(&(items.len() as u32).to_le_bytes());
-        for (kind, path) in items {
-            out.push(*kind);
-            out.extend_from_slice(&(path.len() as u32).to_le_bytes());
-            out.extend_from_slice(path.as_bytes());
-            out.push(0);
-        }
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out
-    };
 
     // 1. Valid [workspace] + existing Workspace-kind dep stays scoped; missing path fails global.
     let r1 = Cleanup(std::env::temp_dir().join(format!("layr-cargo-wsdep-{}", rand::random::<u64>())));
@@ -1161,19 +1156,19 @@ fn cargo_input_floor_workspace_dep_and_precalculated_fail_closed_invariants() {
     fs::write(ws.join("crates/shared/src/lib.rs"), "pub fn x() {}\n").unwrap();
     let fp = target.join(format!("debug/.fingerprint/shared-{H1}"));
     fs::create_dir_all(&fp).unwrap();
-    fs::write(fp.join("dep-lib-shared"), encode(&[(2, "crates/shared/src/lib.rs")])).unwrap();
+    fs::write(fp.join("dep-lib-shared"), encode_bin_dep(&[(2, "crates/shared/src/lib.rs")])).unwrap();
     let f_ok = CargoAdapter.input_floor(&target, Some(&ws), "target").unwrap().unwrap();
     assert!(f_ok.global.is_none(), "valid workspace dep should stay scoped: {f_ok:?}");
     assert!(f_ok.files.contains_key("crates/shared/src/lib.rs"), "missing file floor: {f_ok:?}");
 
     // Missing path in Workspace-kind dep must fail closed to global.
-    fs::write(fp.join("dep-lib-shared"), encode(&[(2, "crates/missing/src/lib.rs")])).unwrap();
+    fs::write(fp.join("dep-lib-shared"), encode_bin_dep(&[(2, "crates/missing/src/lib.rs")])).unwrap();
     let f_missing = CargoAdapter.input_floor(&target, Some(&ws), "target").unwrap().unwrap();
     assert!(f_missing.global.is_some(), "missing workspace dep must fail closed to global: {f_missing:?}");
 
     // Non-workspace [package] Cargo.toml at root must fail closed to global on Workspace-kind dep.
     fs::write(ws.join("Cargo.toml"), "[package]\nname = \"solo\"\nversion = \"0.1.0\"\n").unwrap();
-    fs::write(fp.join("dep-lib-shared"), encode(&[(2, "crates/shared/src/lib.rs")])).unwrap();
+    fs::write(fp.join("dep-lib-shared"), encode_bin_dep(&[(2, "crates/shared/src/lib.rs")])).unwrap();
     let f_non_ws = CargoAdapter.input_floor(&target, Some(&ws), "target").unwrap().unwrap();
     assert!(f_non_ws.global.is_some(), "non-workspace Cargo.toml must fail closed to global: {f_non_ws:?}");
 
@@ -1182,7 +1177,7 @@ fn cargo_input_floor_workspace_dep_and_precalculated_fail_closed_invariants() {
     let member_target = ws.join("crates/shared/target");
     let mfp = member_target.join(format!("debug/.fingerprint/shared-{H1}"));
     fs::create_dir_all(&mfp).unwrap();
-    fs::write(mfp.join("dep-lib-shared"), encode(&[(2, "src/lib.rs")])).unwrap();
+    fs::write(mfp.join("dep-lib-shared"), encode_bin_dep(&[(2, "src/lib.rs")])).unwrap();
     let f_member = CargoAdapter.input_floor(&member_target, Some(&ws), "crates/shared/target").unwrap().unwrap();
     assert!(f_member.global.is_some(), "member Cargo.toml without [workspace] must fail closed: {f_member:?}");
 
@@ -1354,4 +1349,192 @@ fn real_cargo_rerun_if_changed_scans_node_modules_symlink_escape_and_recompiles(
         }
     }
     assert_eq!(cargo(&ws, "run"), "v2", "Cargo must recompile after editing packages/ui reached via frontend/node_modules");
+}
+
+#[test]
+fn hotness_tier_and_dir_state_handle_1100_layout_and_edge_crate_names() {
+    use super::{
+        collect_cargo_metadata_files, CacheAdapter, CargoAdapter, CargoDirState, CargoFileKind,
+        HOTNESS_TIER_ARTIFACT, HOTNESS_TIER_COLD, HOTNESS_TIER_DEPS, HOTNESS_TIER_METADATA,
+    };
+
+    // Classic `.fingerprint` and Cargo 1.100+/1.101+ `build/<pkg>/<hash>/fingerprint/` both get tier 0,
+    // while a crate literally named `fingerprint` keeps its `.rlib` in tier 2 (not tier 0).
+    assert_eq!(CargoAdapter.hotness_tier(&["debug", ".fingerprint", "app-0123456789abcdef"], "lib-app.json"), HOTNESS_TIER_METADATA);
+    assert_eq!(CargoAdapter.hotness_tier(&["debug", "build", "app", H1, "fingerprint"], "lib-app.json"), HOTNESS_TIER_METADATA);
+    assert_eq!(CargoAdapter.hotness_tier(&["debug", "build", "app", H1, "fingerprint"], "dep-lib-app"), HOTNESS_TIER_METADATA);
+    assert_eq!(CargoAdapter.hotness_tier(&["debug", "build", "fingerprint", H1, "fingerprint"], "lib-fingerprint.json"), HOTNESS_TIER_METADATA);
+    assert_eq!(CargoAdapter.hotness_tier(&["debug", "build", "fingerprint", H1, "out"], "libfingerprint.rlib"), HOTNESS_TIER_ARTIFACT);
+    assert_eq!(CargoAdapter.hotness_tier(&["debug", "build", "app", H1, "out"], "libapp.d"), HOTNESS_TIER_DEPS);
+    assert_eq!(CargoAdapter.hotness_tier(&["debug", "build", "app", H1, "out"], "libapp.rmeta"), HOTNESS_TIER_DEPS);
+    assert_eq!(CargoAdapter.hotness_tier(&["debug", "build", "app", H1, "run"], "output"), HOTNESS_TIER_DEPS);
+    assert_eq!(CargoAdapter.hotness_tier(&["debug", "build", "app", H1, "run", "out"], "generated.bin"), HOTNESS_TIER_COLD);
+
+    // CargoDirState must classify a 1.100+/1.101+ crate whose name ends in `-<16 hex>` properly.
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+    let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-hashpkg-{}", rand::random::<u64>())));
+    let target = root.0.join("target");
+    let pkg = format!("foo-{H1}");
+    let files = [
+        (format!("debug/build/{pkg}/{H2}/fingerprint/lib-foo.json"), CargoFileKind::FingerprintJson),
+        (format!("debug/build/{pkg}/{H2}/fingerprint/dep-lib-foo"), CargoFileKind::Timestamp),
+        (format!("debug/build/{pkg}/{H2}/out/foo-{H2}.d"), CargoFileKind::DepInfo),
+        (format!("debug/build/{pkg}/{H1}/run/output"), CargoFileKind::RootOutput),
+        (format!("debug/build/{pkg}/{H1}/out/gen.rs"), CargoFileKind::Ignored),
+    ];
+    for (rel, _) in &files {
+        let p = target.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, b"data").unwrap();
+    }
+    let mut work = Vec::new();
+    collect_cargo_metadata_files(&target, CargoDirState::Root, &mut work).unwrap();
+    let by_rel: std::collections::HashMap<PathBuf, CargoFileKind> = work
+        .into_iter()
+        .map(|(p, k)| (p.strip_prefix(&target).unwrap().to_path_buf(), k))
+        .collect();
+    for (rel, want) in &files {
+        assert_eq!(by_rel.get(Path::new(rel)), Some(want), "unexpected classification for {rel}");
+    }
+}
+
+#[test]
+fn real_cargo_1101_trim_paths_and_build_profile_relocate_fresh() {
+    if !cargo_version_at_least(1, 101) {
+        return;
+    }
+
+    let check_fresh_then_edit = |name: &str, config_toml: Option<&str>, cargo_toml: &str, expect_profile_dir: &str| {
+        let project = Project::new(name);
+        if let Some(cfg) = config_toml {
+            project.write(".cargo/config.toml", cfg.as_bytes());
+        }
+        project.write("Cargo.toml", cargo_toml.as_bytes());
+        project.write("src/main.rs", b"fn main() { print!(\"v1\"); }\n");
+        let commit = project.commit("init");
+        assert_eq!(cargo(&project.main, "run"), "v1");
+        assert!(project.main.join("target").join(expect_profile_dir).is_dir(), "expected target/{expect_profile_dir} for {name}");
+        project.save(&commit);
+
+        let (rep, forked_target) = project.fork("longer-relocated-line-name");
+        assert!(rep.warm_hit && !rep.cold_fallback, "{name}: {:?}", rep.diagnostic);
+        assert_eq!(rep.diagnostic, None, "{name}: unexpected diagnostic");
+        let forked_root = forked_target.parent().unwrap();
+        let build_out = Command::new("cargo")
+            .args(["build", "--offline", "-v"])
+            .env("CARGO_TARGET_DIR", &forked_target)
+            .env("RUSTC_WRAPPER", "")
+            .env("CARGO_BUILD_RUSTC_WRAPPER", "")
+            .current_dir(forked_root)
+            .output()
+            .unwrap();
+        assert!(build_out.status.success(), "{name} build failed: {}", String::from_utf8_lossy(&build_out.stderr));
+        let stderr = String::from_utf8_lossy(&build_out.stderr);
+        assert!(
+            !stderr.lines().any(|l| l.trim_start().starts_with("Compiling ")),
+            "{name} expected 100% Fresh after relocation, got:\n{stderr}"
+        );
+
+        // Editing source in the relocated line must rebuild and produce updated output.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        fs::write(forked_root.join("src/main.rs"), b"fn main() { print!(\"v2\"); }\n").unwrap();
+        assert_eq!(cargo(forked_root, "run"), "v2", "{name}: edited source must rebuild");
+    };
+
+    check_fresh_then_edit(
+        "trim-object",
+        None,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[profile.dev]\ntrim-paths = \"object\"\n",
+        "debug",
+    );
+    check_fresh_then_edit(
+        "trim-all",
+        None,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[profile.dev]\ntrim-paths = \"all\"\n",
+        "debug",
+    );
+    check_fresh_then_edit(
+        "build-profile",
+        Some("[build]\nprofile = \"fast\"\n"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[profile.fast]\ninherits = \"dev\"\n",
+        "fast",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn real_cargo_verify_unbumpable_and_input_floor_symmetry() {
+    use super::{CacheAdapter, CargoAdapter, RelocateContext};
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+    let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-sym-{}", rand::random::<u64>())));
+    let ws = root.0.join("ws");
+    let ext = root.0.join("ext");
+    for d in ["crates/a/src", "crates/a/watched/.git", "crates/b/src", "shared"] {
+        fs::create_dir_all(ws.join(d)).unwrap();
+    }
+    fs::create_dir_all(&ext).unwrap();
+    fs::write(ws.join("Cargo.toml"), "[workspace]\nresolver = \"2\"\nmembers = [\"crates/a\", \"crates/b\"]\n").unwrap();
+    fs::write(ws.join("crates/a/Cargo.toml"), "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    fs::write(ws.join("crates/b/Cargo.toml"), "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    fs::write(ws.join("crates/a/src/msg.txt"), "hello").unwrap();
+    fs::write(ws.join("shared/secret.txt"), "s1").unwrap();
+    fs::write(ext.join("ext.txt"), "e1").unwrap();
+    std::os::unix::fs::symlink("../../../../shared/secret.txt", ws.join("crates/a/watched/.git/alias.txt")).unwrap();
+    fs::write(
+        ws.join("crates/a/build.rs"),
+        "fn main() {\n\
+             println!(\"cargo:rerun-if-changed=watched\");\n\
+             let s = std::fs::read_to_string(\"watched/.git/alias.txt\").unwrap();\n\
+             println!(\"cargo:rustc-env=SECRET={}\", s.trim());\n\
+         }\n",
+    ).unwrap();
+    fs::write(
+        ws.join("crates/a/src/lib.rs"),
+        "pub fn msg() -> &'static str { concat!(include_str!(\"msg.txt\"), env!(\"SECRET\")) }\n",
+    ).unwrap();
+    fs::write(ws.join("crates/b/src/lib.rs"), "pub fn b() -> u32 { 42 }\n").unwrap();
+
+    let target = ws.join("target");
+    assert_eq!(cargo(&ws, "build"), "");
+
+    // Both `input_floor` (global due to watched/.git/alias.txt escaping crates/a/watched) AND
+    // `verify_unbumpable` (invalidates crate_a on shared/secret.txt) must agree!
+    let floor = CargoAdapter.input_floor(&target, Some(&ws), "target").unwrap().unwrap();
+    assert!(floor.global.is_some(), "watched/.git/alias.txt escape must fail floor closed to global: {floor:?}");
+    assert!(floor.files.contains_key("crates/a/src/msg.txt"), "include_str! file must be tracked: {floor:?}");
+    assert!(floor.files.contains_key("crates/b/src/lib.rs"), "sibling crate file must be tracked: {floor:?}");
+    let rctx = RelocateContext {
+        old_root: Some(ws.clone()),
+        new_root: ws.clone(),
+        cache_dir: target.clone(),
+        cache_rel_path: "target".into(),
+        baseline_mtime: 0,
+        origin: None,
+    };
+    let hit_escape = CargoAdapter.verify_unbumpable(&rctx, &["shared/secret.txt".into()], &[]).unwrap();
+    assert!(!hit_escape.is_empty(), "verify_unbumpable must invalidate crate_a on shared/secret.txt via watched/.git/alias.txt: {hit_escape:?}");
+
+    // Removing the escape symlink makes `input_floor` stay scoped AND leaves unrelated `shared/secret.txt`
+    // warm in `verify_unbumpable`, while `crates/a/src/msg.txt` is tracked in both.
+    fs::remove_file(ws.join("crates/a/watched/.git/alias.txt")).unwrap();
+    fs::write(
+        ws.join("crates/a/build.rs"),
+        "fn main() { println!(\"cargo:rerun-if-changed=watched\"); println!(\"cargo:rustc-env=SECRET=plain\"); }\n",
+    ).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert_eq!(cargo(&ws, "build"), "");
+
+    let floor_clean = CargoAdapter.input_floor(&target, Some(&ws), "target").unwrap().unwrap();
+    assert!(floor_clean.global.is_none(), "clean watched dir without escape must stay scoped: {floor_clean:?}");
+    assert!(floor_clean.files.contains_key("crates/a/src/msg.txt"), "msg.txt tracked in clean floor");
+    assert!(floor_clean.subtrees.contains_key("crates/a/watched"), "watched subtree tracked in clean floor");
+    assert!(!floor_clean.files.contains_key("shared/secret.txt"), "unrelated file must not be in clean floor");
+
+    let warm = CargoAdapter.verify_unbumpable(&rctx, &["shared/secret.txt".into()], &[]).unwrap();
+    assert!(warm.is_empty(), "unrelated file must not invalidate any unit in clean workspace: {warm:?}");
+    let hit = CargoAdapter.verify_unbumpable(&rctx, &["crates/a/src/msg.txt".into()], &[]).unwrap();
+    assert!(!hit.is_empty(), "tracked include_str! file must invalidate its unit: {hit:?}");
 }

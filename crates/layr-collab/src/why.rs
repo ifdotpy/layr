@@ -147,11 +147,10 @@ fn collect_path_notes(
             if already_seen.contains(&att.id) {
                 continue;
             }
-            if let Some(cutoff) = max_created_at {
-                if att.created_at > cutoff {
+            if let Some(cutoff) = max_created_at
+                && att.created_at > cutoff {
                     continue;
                 }
-            }
             let note_layer = att
                 .payload
                 .get("layer")
@@ -221,13 +220,11 @@ fn build_origin_evidence(
         // Recorded pre-landing source heads get explicit `QueueLanding` basis ONLY when the
         // queried commit itself is that change's merged landing commit.
         for ch in &changes {
-            if classify_change_basis(ch, origin_oid) == WhyBasis::QueueLanding {
-                if let Some(ref src) = ch.source_head_oid {
-                    if seen_commit_targets.insert(src.clone()) {
+            if classify_change_basis(ch, origin_oid) == WhyBasis::QueueLanding
+                && let Some(ref src) = ch.source_head_oid
+                    && seen_commit_targets.insert(src.clone()) {
                         commit_targets.push((src.clone(), WhyBasis::QueueLanding));
                     }
-                }
-            }
         }
         for s in &siblings {
             if seen_commit_targets.insert(s.clone()) {

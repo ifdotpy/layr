@@ -642,11 +642,10 @@ fn walk_dir_recursive(
                 dir_count,
             )?;
         } else if ft.is_file() {
-            if let Some(cutoff) = skip_files_at_or_before_mtime {
-                if is_mtime_at_or_before(&meta, cutoff) {
+            if let Some(cutoff) = skip_files_at_or_before_mtime
+                && is_mtime_at_or_before(&meta, cutoff) {
                     continue;
                 }
-            }
             *file_count += 1;
             nodes.push(FsNode {
                 name,
@@ -1090,11 +1089,10 @@ pub fn verify_erofs_bytes(img: &[u8], rel_path: &str) -> Result<Vec<u8>> {
 pub fn extract_erofs_bytes(img: &[u8], dst: &Path) -> Result<u64> {
     let r = ErofsReader::parse(img, false)?;
     fn walk_extract(r: &ErofsReader<'_>, nid: u64, out_dir: &Path, extracted: &mut u64) -> Result<()> {
-        if let Ok(meta) = fs::symlink_metadata(out_dir) {
-            if meta.file_type().is_symlink() {
+        if let Ok(meta) = fs::symlink_metadata(out_dir)
+            && meta.file_type().is_symlink() {
                 bail!("refusing to extract EROFS through symlink directory {}", out_dir.display());
             }
-        }
         fs::create_dir_all(out_dir)?;
         let (mode, size, blk) = r
             .read_inode(nid)
@@ -1124,11 +1122,10 @@ pub fn extract_erofs_bytes(img: &[u8], dst: &Path) -> Result<u64> {
                 }
                 _ => {
                     let data = r.checked_slice(cblk, csize)?;
-                    if let Ok(meta) = fs::symlink_metadata(&child_path) {
-                        if meta.file_type().is_symlink() {
+                    if let Ok(meta) = fs::symlink_metadata(&child_path)
+                        && meta.file_type().is_symlink() {
                             fs::remove_file(&child_path)?;
                         }
-                    }
                     fs::write(&child_path, data)?;
                     #[cfg(unix)]
                     {

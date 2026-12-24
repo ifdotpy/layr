@@ -395,12 +395,11 @@ impl ObjectPool {
             crate::cost::inc(crate::cost::Cost::ObjectReads);
             return res;
         }
-        if let Some(f) = &self.fetcher {
-            if let Some(bytes) = f.fetch_blob(id)? {
+        if let Some(f) = &self.fetcher
+            && let Some(bytes) = f.fetch_blob(id)? {
                 self.atomic_write(&path, &bytes, false, MIN_BLOB_FRAME_LEN)?;
                 return Ok(bytes);
             }
-        }
         if path.is_file() {
             bail!("corrupt truncated object {id}");
         }
@@ -485,12 +484,11 @@ impl ObjectPool {
     pub fn get_git_raw(&self, oid: &GitOid) -> Result<Vec<u8>> {
         let path = self.git_path(oid);
         if !is_valid_existing_file(&path, MIN_GIT_OBJECT_LEN) {
-            if let Some(f) = &self.fetcher {
-                if let Some(bytes) = f.fetch_git(oid)? {
+            if let Some(f) = &self.fetcher
+                && let Some(bytes) = f.fetch_git(oid)? {
                     self.put_git_raw(oid, &bytes)?;
                     return Ok(bytes);
                 }
-            }
             if path.is_file() {
                 bail!("corrupt truncated git object {oid}");
             }
