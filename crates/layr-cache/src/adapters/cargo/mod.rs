@@ -146,8 +146,13 @@ impl CacheAdapter for CargoAdapter {
         let all_oldest = std::sync::atomic::AtomicI64::new(init_cap);
         let has_comparison = std::sync::atomic::AtomicBool::new(false);
         let broken = std::sync::Mutex::new(Vec::new());
+        // Cargo 1.101 hard-links `<profile>/*.trim-paths.json` and `build/<pkg>/<hash>/out/*.trim-paths.json`
+        // to the same inode; serialize sidecar stat/rewrite/set_mtime to avoid truncating races.
+        let trim_paths_lock = std::sync::Mutex::new(());
 
         work.par_iter().try_for_each(|(path, kind)| -> Result<()> {
+            let _trim_guard = (*kind == CargoFileKind::TrimPathsJson)
+                .then(|| trim_paths_lock.lock().unwrap_or_else(|e| e.into_inner()));
             if !matches!(kind, CargoFileKind::Entry | CargoFileKind::Ignored) {
                 checked.fetch_add(1, Ordering::Relaxed);
             }
@@ -165,8 +170,13 @@ impl CacheAdapter for CargoAdapter {
                         Err(problem) => broken.lock().unwrap_or_else(|e| e.into_inner()).push((path.clone(), *kind, problem)),
                     }
                 }
-                CargoFileKind::FingerprintJson | CargoFileKind::TrimPathsJson => {
+                CargoFileKind::FingerprintJson => {
                     if relocate_fingerprint_json(path, old_rewrite, &new_prefix)? {
+                        rewritten.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                CargoFileKind::TrimPathsJson => {
+                    if relocate_trim_paths_json(path, old_rewrite, &new_prefix)? {
                         rewritten.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -295,7 +305,8 @@ impl CacheAdapter for CargoAdapter {
                 }
                 CargoFileKind::Timestamp if fname.starts_with("dep-") => {
                     checked_deps += 1;
-                    if let Some(u) = cargo_binary_dep_hits(path, &wctx, unit_root, &mut dir_cache).unwrap_or_else(|_| Some(all_links[0].clone())) {
+                    let data = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+                    if let Some(u) = cargo_binary_dep_hits(&data, &wctx, unit_root, &mut dir_cache).unwrap_or_else(|_| Some(all_links[0].clone())) {
                         let mut units = path.parent().map(|p| vec![p.to_path_buf()]).unwrap_or_default();
                         if fname.starts_with("dep-build-script-") && let Some(pkg) = unit_pkg.as_deref() {
                             units.extend(package_fingerprint_dirs(&ctx.cache_dir, path, pkg));
@@ -420,7 +431,7 @@ impl CargoDirState {
         }
         if path.extension().and_then(|e| e.to_str()) == Some("d") { CargoFileKind::DepInfo }
         else if self == Self::Fingerprint && path.extension().and_then(|e| e.to_str()) == Some("json") { CargoFileKind::FingerprintJson }
-        else if matches!(self, Self::Profile { .. } | Self::ProfileSub | Self::BuildUnitOut) && fname.ends_with(".trim-paths.json") { CargoFileKind::TrimPathsJson }
+        else if matches!(self, Self::Root | Self::Profile { .. } | Self::ProfileSub | Self::BuildUnitOut) && fname.ends_with(".trim-paths.json") { CargoFileKind::TrimPathsJson }
         else if matches!(self, Self::RunDir | Self::ClassicBuildUnit | Self::BuildHash { .. }) && matches!(fname, "root-output" | "output" | "stdout") { CargoFileKind::RootOutput }
         else if self == Self::Fingerprint || fname == "invoked.timestamp" { CargoFileKind::Timestamp }
         else { CargoFileKind::Artifact }
@@ -567,12 +578,19 @@ fn relocate_dep_info_file(path: &Path, old_prefix: Option<&str>, new_prefix: &st
     Ok(Ok(write_relocated(path, updated.as_bytes(), orig_mtime)?))
 }
 
-fn relocate_fingerprint_json(path: &Path, old_prefix: Option<&str>, new_prefix: &str) -> Result<bool> {
+fn relocate_json_file(
+    path: &Path, old_prefix: Option<&str>, new_prefix: &str, label: &str,
+    rewrite: impl FnOnce(&mut Value, &str, &str) -> bool,
+) -> Result<bool> {
     let (bytes, orig_mtime) = read_with_mtime(path)?;
-    let mut val: Value = serde_json::from_slice(&bytes).with_context(|| format!("corrupted Cargo fingerprint JSON in {}", path.display()))?;
+    let mut val: Value = serde_json::from_slice(&bytes).with_context(|| format!("corrupted Cargo {label} JSON in {}", path.display()))?;
     let Some(old) = old_prefix else { return Ok(false); };
-    if !rewrite_json_strings(&mut val, old, new_prefix) { return Ok(false); }
+    if !rewrite(&mut val, old, new_prefix) { return Ok(false); }
     write_relocated(path, &serde_json::to_vec(&val)?, orig_mtime)
+}
+
+fn relocate_fingerprint_json(path: &Path, old_prefix: Option<&str>, new_prefix: &str) -> Result<bool> {
+    relocate_json_file(path, old_prefix, new_prefix, "fingerprint", rewrite_json_strings)
 }
 
 fn rewrite_json_strings(val: &mut Value, old: &str, new: &str) -> bool {
@@ -582,6 +600,29 @@ fn rewrite_json_strings(val: &mut Value, old: &str, new: &str) -> bool {
         Value::Object(map) => map.values_mut().fold(false, |acc, v| acc | rewrite_json_strings(v, old, new)),
         _ => false,
     }
+}
+
+/// Rewrite a path only when it equals `old` or is a path-component descendant (`old/...`),
+/// preserving sibling paths sharing a string prefix (e.g. `../main-other`).
+fn rewrite_path_prefix(s: &mut String, old: &str, new: &str) -> bool {
+    let Some(rest) = s.strip_prefix(old) else { return false };
+    if !rest.is_empty() && !rest.starts_with('/') && !(cfg!(windows) && rest.starts_with('\\')) { return false; }
+    *s = format!("{new}{rest}");
+    true
+}
+
+fn relocate_trim_paths_json(path: &Path, old_prefix: Option<&str>, new_prefix: &str) -> Result<bool> {
+    relocate_json_file(path, old_prefix, new_prefix, "trim-paths", |val, old, new| {
+        let mut changed = val.get_mut("workspace_root")
+            .and_then(|v| match v { Value::String(s) => Some(s), _ => None })
+            .is_some_and(|ws| rewrite_path_prefix(ws, old, new));
+        for item in val.get_mut("remaps").and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(Value::String(to)) = item.get_mut("to") {
+                changed |= rewrite_path_prefix(to, old, new);
+            }
+        }
+        changed
+    })
 }
 
 pub(super) fn cargo_workspace_rel(root: &Path, cache_rel_path: &str) -> Option<String> {

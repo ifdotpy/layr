@@ -17,7 +17,7 @@ use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-/// Unified symlink hop limit across verification and floor tracing (matches POSIX `SYMLOOP_MAX`).
+/// Shared symlink hop bound across verification and floor tracing (inherited from floor walker).
 pub(crate) const MAX_SYMLINK_HOPS: usize = 32;
 pub(crate) const MAX_DIR_WALK_DEPTH: usize = 32;
 pub(crate) const MAX_DIR_WALK_BUDGET: usize = 20_000;

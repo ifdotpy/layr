@@ -1490,6 +1490,14 @@ fn real_cargo_1101_trim_paths_and_build_profile_relocate_fresh() {
 
     let check_fresh_then_edit = |name: &str, config_toml: Option<&str>, cargo_toml: &str, expect_profile_dir: &str, expect_trim_sidecar: bool| {
         let project = Project::new(name);
+        // Create an external sibling crate whose directory name shares the `lines/main` prefix
+        // (`lines/main-other`) to verify `*.trim-paths.json` preserves external sibling remaps.
+        let sib_dir = project.main.with_file_name("main-other");
+        fs::create_dir_all(sib_dir.join("src")).unwrap();
+        fs::write(sib_dir.join("Cargo.toml"), "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        fs::write(sib_dir.join("src/lib.rs"), "pub fn tag() -> &'static str { \"sib\" }\n").unwrap();
+        let sib_path_str = sib_dir.display().to_string();
+
         if let Some(cfg) = config_toml {
             project.write(".cargo/config.toml", cfg.as_bytes());
         }
@@ -1502,9 +1510,24 @@ fn real_cargo_1101_trim_paths_and_build_profile_relocate_fresh() {
                   println!(\"cargo:rustc-env=EXTRA={}/input.txt\", std::env::current_dir().unwrap().display());\n\
               }\n",
         );
-        project.write("src/main.rs", b"fn main() { print!(\"v1 {}\", include_str!(env!(\"EXTRA\"))); }\n");
+        project.write("src/main.rs", b"fn main() { print!(\"v1 {} {}\", other::tag(), include_str!(env!(\"EXTRA\"))); }\n");
         let commit = project.commit("init");
-        assert_eq!(cargo(&project.main, "run"), "v1 old");
+
+        let run_pinned = |dir: &Path, args: &[&str]| -> std::process::Output {
+            Command::new("cargo")
+                .args(args)
+                .env("CARGO_TARGET_DIR", dir.join("target"))
+                .env("CARGO_PROFILE_DEV_DEBUG", "2")
+                .env("CARGO_PROFILE_FAST_DEBUG", "2")
+                .env("RUSTC_WRAPPER", "")
+                .env("CARGO_BUILD_RUSTC_WRAPPER", "")
+                .current_dir(dir)
+                .output()
+                .unwrap()
+        };
+        let out0 = run_pinned(&project.main, &["run", "--offline", "-q"]);
+        assert!(out0.status.success(), "{name}: {}", String::from_utf8_lossy(&out0.stderr));
+        assert_eq!(String::from_utf8_lossy(&out0.stdout), "v1 sib old");
         assert!(project.main.join("target").join(expect_profile_dir).is_dir(), "expected target/{expect_profile_dir} for {name}");
         project.save(&commit);
 
@@ -1515,7 +1538,8 @@ fn real_cargo_1101_trim_paths_and_build_profile_relocate_fresh() {
         let old_prefix = project.prefix();
         let new_prefix = forked_root.display().to_string();
 
-        // Verify any Cargo 1.101 `*.trim-paths.json` sidecars were relocated away from the old checkout.
+        // Parse each Cargo 1.101 `*.trim-paths.json` sidecar: workspace paths must move to
+        // `new_prefix`, while the external `../main-other` sibling remap must remain intact.
         let mut trim_sidecars = 0usize;
         let mut stack = vec![forked_target.clone()];
         while let Some(d) = stack.pop() {
@@ -1525,9 +1549,21 @@ fn real_cargo_1101_trim_paths_and_build_profile_relocate_fresh() {
                     stack.push(p);
                 } else if e.file_name().to_string_lossy().ends_with(".trim-paths.json") {
                     trim_sidecars += 1;
-                    let body = fs::read_to_string(&p).unwrap();
-                    assert!(!body.contains(&old_prefix), "{name}: stale old prefix in {}", p.display());
-                    assert!(body.contains(&new_prefix), "{name}: missing new prefix in {}", p.display());
+                    let val: serde_json::Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+                    if let Some(ws) = val.get("workspace_root").and_then(serde_json::Value::as_str) {
+                        assert_eq!(ws, new_prefix, "{name}: workspace_root not relocated in {}", p.display());
+                    }
+                    let mut saw_sibling = false;
+                    for item in val.get("remaps").and_then(serde_json::Value::as_array).into_iter().flatten() {
+                        if let Some(to) = item.get("to").and_then(serde_json::Value::as_str) {
+                            assert!(
+                                !to.starts_with(&format!("{old_prefix}/")) && to != old_prefix,
+                                "{name}: stale workspace remap '{to}' in {}", p.display()
+                            );
+                            if to == sib_path_str { saw_sibling = true; }
+                        }
+                    }
+                    assert!(saw_sibling, "{name}: sibling remap '{sib_path_str}' corrupted in {}: {val}", p.display());
                 }
             }
         }
@@ -1535,14 +1571,7 @@ fn real_cargo_1101_trim_paths_and_build_profile_relocate_fresh() {
             assert!(trim_sidecars > 0, "{name}: expected at least one *.trim-paths.json sidecar");
         }
 
-        let build_out = Command::new("cargo")
-            .args(["build", "--offline", "-v"])
-            .env("CARGO_TARGET_DIR", &forked_target)
-            .env("RUSTC_WRAPPER", "")
-            .env("CARGO_BUILD_RUSTC_WRAPPER", "")
-            .current_dir(forked_root)
-            .output()
-            .unwrap();
+        let build_out = run_pinned(forked_root, &["build", "--offline", "-v"]);
         assert!(build_out.status.success(), "{name} build failed: {}", String::from_utf8_lossy(&build_out.stderr));
         let stderr = String::from_utf8_lossy(&build_out.stderr);
         assert!(
@@ -1550,35 +1579,95 @@ fn real_cargo_1101_trim_paths_and_build_profile_relocate_fresh() {
             "{name} expected 100% Fresh after relocation, got:\n{stderr}"
         );
 
-        // Editing both input.txt and main.rs must read destination input.txt ("v2 new"), proving
+        // Editing both input.txt and main.rs must read destination input.txt ("v2 sib new"), proving
         // the adapter relocated build-script metadata (not just Cargo's relative fingerprints).
         std::thread::sleep(std::time::Duration::from_millis(1100));
         fs::write(forked_root.join("input.txt"), b"new").unwrap();
-        fs::write(forked_root.join("src/main.rs"), b"fn main() { print!(\"v2 {}\", include_str!(env!(\"EXTRA\"))); }\n").unwrap();
-        assert_eq!(cargo(forked_root, "run"), "v2 new", "{name}: edited source must read relocated destination input");
+        fs::write(forked_root.join("src/main.rs"), b"fn main() { print!(\"v2 {} {}\", other::tag(), include_str!(env!(\"EXTRA\"))); }\n").unwrap();
+        let out2 = run_pinned(forked_root, &["run", "--offline", "-q"]);
+        assert!(out2.status.success(), "{name}: {}", String::from_utf8_lossy(&out2.stderr));
+        assert_eq!(String::from_utf8_lossy(&out2.stdout), "v2 sib new", "{name}: edited source must read relocated destination input");
     };
 
     check_fresh_then_edit(
         "trim-object",
         None,
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[profile.dev]\ntrim-paths = \"object\"\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nother = { path = \"../main-other\" }\n\n[profile.dev]\ntrim-paths = \"object\"\n",
         "debug",
         true,
     );
     check_fresh_then_edit(
         "trim-all",
         None,
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[profile.dev]\ntrim-paths = \"all\"\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nother = { path = \"../main-other\" }\n\n[profile.dev]\ntrim-paths = \"all\"\n",
         "debug",
         false,
     );
     check_fresh_then_edit(
         "build-profile",
         Some("[build]\nprofile = \"fast\"\n"),
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[profile.fast]\ninherits = \"dev\"\ntrim-paths = \"object\"\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nother = { path = \"../main-other\" }\n\n[profile.fast]\ninherits = \"dev\"\ntrim-paths = \"object\"\n",
         "fast",
         true,
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn hardlinked_trim_paths_sidecars_relocate_without_race_and_preserve_sibling_prefix() {
+    use super::{CacheAdapter, CargoAdapter, RelocateContext};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+    let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-hl-trim-{}", rand::random::<u64>())));
+    let old_ws = root.0.join("lines/main");
+    let new_ws = root.0.join("lines/longer-fork");
+    let sib_ws = root.0.join("lines/main-other");
+    fs::create_dir_all(&new_ws).unwrap();
+    let old_s = old_ws.display().to_string();
+    let new_s = new_ws.display().to_string();
+    let sib_s = sib_ws.display().to_string();
+    let orig_json = serde_json::json!({
+        "workspace_root": old_s,
+        "remaps": [
+            { "from": "/cargo/ws", "to": old_s },
+            { "from": "/cargo/target", "to": format!("{old_s}/target/debug") },
+            { "from": "/cargo/deps/other-0.1.0", "to": sib_s }
+        ]
+    });
+    let orig_bytes = serde_json::to_vec(&orig_json).unwrap();
+    let stamp = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+    // Repeat 25 times across parallel Rayon workers with hard-linked profile + unit sidecars.
+    for iter in 0..25 {
+        let target = root.0.join(format!("t-{iter}"));
+        let p_top = target.join("debug/app.trim-paths.json");
+        let p_unit = target.join(format!("debug/build/app/{H1}/out/app.trim-paths.json"));
+        fs::create_dir_all(p_unit.parent().unwrap()).unwrap();
+        fs::write(&p_top, &orig_bytes).unwrap();
+        fs::File::open(&p_top).unwrap().set_modified(stamp).unwrap();
+        fs::hard_link(&p_top, &p_unit).unwrap();
+
+        let rctx = RelocateContext {
+            old_root: Some(old_ws.clone()),
+            new_root: new_ws.clone(),
+            cache_dir: target.clone(),
+            cache_rel_path: "target".into(),
+            baseline_mtime: 1_750_000_000,
+            origin: None,
+        };
+        CargoAdapter.relocate(&rctx).unwrap();
+
+        for p in [&p_top, &p_unit] {
+            assert_eq!(fs::metadata(p).unwrap().modified().unwrap(), stamp, "mtime must be preserved");
+            let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap();
+            assert_eq!(v["workspace_root"], new_s);
+            assert_eq!(v["remaps"][0]["to"], new_s);
+            assert_eq!(v["remaps"][1]["to"], format!("{new_s}/target/debug"));
+            assert_eq!(v["remaps"][2]["to"], sib_s, "sibling path sharing checkout prefix must be preserved");
+        }
+    }
 }
 
 #[cfg(unix)]
