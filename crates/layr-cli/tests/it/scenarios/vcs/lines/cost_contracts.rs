@@ -757,7 +757,10 @@ fn fork_seeds_the_new_line_stat_cache() {
     fx.layr(&fx.main, ["fork", "child", "--from-line", "main", "--json"]).ok().unwrap();
     let child = fx.main.parent().unwrap().join("child");
     let (_, first) = fx.layr(&child, ["status", "--json"]).measure().unwrap();
-    assert_cost!(first, { FilesStat == 100, StatCacheHits == 100, FilesHashed == 0, SqlWriteTxns == 0 });
+    // `fork --from-line` starts with Unrecorded write activity, so the first scan records `0` in one txn.
+    assert_cost!(first, { FilesStat == 100, StatCacheHits == 100, FilesHashed == 0, SqlWriteTxns == 1 });
+    let (_, second) = fx.layr(&child, ["status", "--json"]).measure().unwrap();
+    assert_cost!(second, { FilesStat == 100, StatCacheHits == 100, FilesHashed == 0, SqlWriteTxns == 0 });
 
     // Close it and fork again under the same name: the new line starts from its own seeds only.
     fs::write(child.join("pkg_00/f_000.rs"), "pub const V_0_0: usize = 999;\n").unwrap();
