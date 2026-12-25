@@ -465,11 +465,11 @@ pub(crate) fn sync_line_dot_git_cas(
 
 /// Query the current OID of `remote_ref` on a Git remote via `git ls-remote`.
 pub fn git_ls_remote_oid(
-    pool: &ObjectPool,
+    _pool: &ObjectPool,
     remote_url: &str,
     remote_ref: &str,
 ) -> Result<Option<GitOid>> {
-    let tmp = make_temp_git_bridge(pool)?;
+    let tmp = make_temp_git_bridge()?;
     let _guard = TempDirGuard(tmp.clone());
     git_ls_remote_oid_in_bridge(&tmp, remote_url, remote_ref)
 }
@@ -558,8 +558,9 @@ pub(crate) fn push_ref(
 ) -> Result<GitPushOutcome> {
     let count_commits = lock.is_some();
     validate_strict_git_ref_name(remote_ref)?;
-    let tmp = make_temp_git_bridge(pool)?;
+    let tmp = make_temp_git_bridge()?;
     let _guard = TempDirGuard(tmp.clone());
+    fs::write(tmp.join("objects/info/alternates"), format!("{}\n", pool.git_objects_dir().display()))?;
     write_git_ref_checked(&tmp, remote_ref, &local_oid.to_hex())?;
     let mut cmd = Command::new("git");
     cmd.arg("--git-dir").arg(&tmp).arg("push");
@@ -726,9 +727,10 @@ pub fn git_fetch_public(
     remote_url: &str,
     remote_ref: &str,
 ) -> Result<(GitOid, GitImport)> {
-    let tmp = make_temp_git_bridge(pool)?;
+    let tmp = make_temp_git_bridge()?;
     let _guard = TempDirGuard(tmp.clone());
 
+    // Fetch must be self-contained until import_git_dir_objects pins the pool.
     let out = git_in(&tmp)
         .args(["fetch", "--no-tags", remote_url, &format!("{remote_ref}:refs/tmp/fetched")])
         .output()
@@ -748,6 +750,8 @@ pub struct GitImport {
     pub imported: Vec<GitOid>,
     /// Imported blobs already found free of conflict markers while their bodies were in memory.
     pub clean_blobs: HashSet<GitOid>,
+    /// [`ObjectPool::import_pin`]: keep it until a ref reaches `tip`, then drop it.
+    pub pin: Option<std::fs::File>,
 }
 
 /// Import reachable canonical Git objects starting at `tip` from any existing `.git` directory
@@ -772,12 +776,14 @@ pub fn import_git_dir_objects(
         .collect::<Result<_>>()?;
     let mut seen = HashSet::with_capacity(oids.len());
     let unique: Vec<GitOid> = oids.into_iter().filter(|oid| seen.insert(*oid)).collect();
+    // Packs this import reuses must survive GC until the caller records a ref to `tip`.
+    let pin = Some(pool.import_pin()?);
     let missing = pool.missing_git(&unique);
     // Like Git's `transfer.unpackLimit`: a few objects stay loose, a bulk import becomes one pack.
     if missing.len() < PACK_IMPORT_MIN_OBJECTS {
         let imported = import_git_objects_batch(git_dir, pool, &missing)?;
         require_imported(git_dir, pool, &missing, &imported)?;
-        return Ok(GitImport { imported, ..Default::default() });
+        return Ok(GitImport { imported, pin, ..Default::default() });
     }
     let objects_dir = git_objects_dir(git_dir)?;
     let clean = |kind: GitObjKind, body: &[u8]| kind == GitObjKind::Blob && !crate::conflict::contains_conflict_markers(body);
@@ -790,7 +796,7 @@ pub fn import_git_dir_objects(
     let absent: HashSet<GitOid> = via_git.into_iter().collect();
     let mut imported = from_git;
     imported.extend(missing.into_iter().filter(|oid| !absent.contains(oid)));
-    Ok(GitImport { imported, clean_blobs: report.kept.into_iter().collect() })
+    Ok(GitImport { imported, clean_blobs: report.kept.into_iter().collect(), pin })
 }
 
 /// `git rev-list` listed every one of `wanted`, so each must now be in the pool: an object that
@@ -798,7 +804,8 @@ pub fn import_git_dir_objects(
 /// history must not be imported without it.
 fn require_imported(git_dir: &Path, pool: &ObjectPool, wanted: &[GitOid], imported: &[GitOid]) -> Result<()> {
     let got: HashSet<&GitOid> = imported.iter().collect();
-    if let Some(lost) = wanted.iter().find(|oid| !got.contains(oid) && !pool.has_git(oid)) {
+    let skipped: Vec<_> = wanted.iter().copied().filter(|oid| !got.contains(oid)).collect();
+    if let Some(lost) = pool.missing_git_for_transfer(&skipped)?.into_iter().next() {
         bail!("Git object {lost} is reachable in {} but could not be read; the repository is damaged (try `git fsck`)", git_dir.display());
     }
     Ok(())
@@ -812,6 +819,19 @@ fn require_imported_accepts_objects_stored_by_another_process() -> Result<()> {
     let lost = GitOid([9; 20]);
     require_imported(&dir, &pool, &[stored], &[])?;
     assert!(format!("{:#}", require_imported(&dir, &pool, &[stored, lost], &[]).unwrap_err()).contains(&lost.to_string()));
+    #[cfg(unix)]
+    {
+        // A concurrent writer's pack only counts if this import can protect it from GC.
+        let git = pool.git_objects_dir();
+        pool.import_git_objects_packed(&git, &[stored], &|_, _| false)?;
+        fs::remove_file(pool.git_path(&stored))?;
+        require_imported(&dir, &pool, &[stored], &[])?;
+        let outside = dir.join("outside");
+        fs::rename(git.join("pack"), &outside)?;
+        std::os::unix::fs::symlink(outside, git.join("pack"))?;
+        assert!(pool.has_git(&stored));
+        assert!(format!("{:#}", require_imported(&dir, &pool, &[stored], &[]).unwrap_err()).contains(&stored.to_string()));
+    }
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
@@ -830,7 +850,7 @@ fn git_objects_dir(git_dir: &Path) -> Result<PathBuf> {
 }
 
 /// Import a batch of canonical Git objects from `git_dir` into `pool` using a single
-/// `git cat-file --batch` pipe. Deduplicates OIDs, skips objects already present in `pool`,
+/// `git cat-file --batch` pipe. Deduplicates OIDs, skips loose objects and packs refreshed under the GC lock,
 /// and ignores `<oid> missing` responses gracefully.
 pub fn import_git_objects_batch(
     git_dir: &Path,
@@ -838,12 +858,8 @@ pub fn import_git_objects_batch(
     oids: &[GitOid],
 ) -> Result<Vec<GitOid>> {
     let mut seen = HashSet::with_capacity(oids.len());
-    let mut missing = Vec::new();
-    for &oid in oids {
-        if seen.insert(oid) && !pool.has_git(&oid) {
-            missing.push(oid);
-        }
-    }
+    let unique: Vec<_> = oids.iter().copied().filter(|oid| seen.insert(*oid)).collect();
+    let missing = pool.missing_git_for_transfer(&unique)?;
     if missing.is_empty() {
         return Ok(Vec::new());
     }
@@ -864,7 +880,7 @@ pub fn import_git_objects_batch(
 
     let writer_handle = std::thread::spawn(move || -> std::io::Result<()> {
         let mut w = BufWriter::new(&mut stdin);
-        for oid in missing {
+        for oid in unique.into_iter().filter(|oid| missing.contains(oid)) {
             writeln!(w, "{oid}")?;
         }
         w.flush()?;
@@ -1003,7 +1019,7 @@ pub fn import_git_objects_batch(
     Ok(imported)
 }
 
-fn make_temp_git_bridge(pool: &ObjectPool) -> Result<PathBuf> {
+fn make_temp_git_bridge() -> Result<PathBuf> {
     let tmp = std::env::temp_dir().join(format!(
         "layr2-gitbridge-{}-{}",
         std::process::id(),
@@ -1013,7 +1029,6 @@ fn make_temp_git_bridge(pool: &ObjectPool) -> Result<PathBuf> {
     fs::create_dir_all(tmp.join("refs/heads"))?;
     fs::write(tmp.join("HEAD"), "ref: refs/heads/main\n")?;
     fs::write(tmp.join("config"), "[core]\n\trepositoryformatversion = 0\n\tbare = true\n")?;
-    fs::write(tmp.join("objects/info/alternates"), format!("{}\n", pool.git_objects_dir().display()))?;
     Ok(tmp)
 }
 

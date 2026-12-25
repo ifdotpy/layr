@@ -1111,6 +1111,8 @@ pub fn cmd_gc(ctx: &CliCtx, stats_only: bool, grace_secs: u64, max_cache_gb: Opt
     ctx.emit_or(&rep, || {
         println!("Cross-project GC: scanned {} objects, deleted {}, freed {:.2} MiB (kept {:.2} MiB)",
             rep.scanned_objects, rep.deleted_objects, mib(rep.freed_bytes), mib(rep.kept_bytes));
+        if rep.git_packs_removed > 0 { println!("Git import packs: removed {}", rep.git_packs_removed); }
+        for k in &rep.git_packs_kept { println!("Git import pack kept, {}: {}", k.name, k.reason); }
     })
 }
 

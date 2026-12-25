@@ -335,7 +335,7 @@ CREATE TABLE IF NOT EXISTS stat_cache (
 );
 "#;
 
-const CURRENT_SCHEMA_VERSION: i32 = 22;
+pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 22;
 
 impl ProjectDb {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {

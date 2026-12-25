@@ -1376,14 +1376,17 @@ async fn dispatch_request(
             let _g = _gc_guard;
             let blob_res: Vec<_> = req_obj.blobs.into_par_iter()
                 .filter_map(|s| ObjectId::from_hex(&s).ok().map(|id| (pool.has_blob(&id), id, s))).collect();
-            let git_res: Vec<_> = req_obj.git.into_par_iter()
-                .filter_map(|s| GitOid::from_hex(&s).ok().map(|oid| (pool.has_git(&oid), oid, s))).collect();
+            let (oids, names): (Vec<_>, Vec<_>) = req_obj.git.into_iter()
+                .filter_map(|s| GitOid::from_hex(&s).ok().map(|oid| (oid, s))).unzip();
+            let missing = pool.missing_git_for_transfer(&oids).map_err(HttpError::internal)?;
             let (mut resp, mut pin_b, mut pin_g) = (ObjectsHasResponse::default(), Vec::new(), Vec::new());
             for (have, id, s) in blob_res { if have { pin_b.push(id); resp.have_blobs.push(s); } else { resp.missing_blobs.push(s); } }
-            for (have, oid, s) in git_res { if have { pin_g.push(oid); resp.have_git.push(s); } else { resp.missing_git.push(s); } }
+            for (oid, s) in oids.into_iter().zip(names) {
+                if missing.contains(&oid) { resp.missing_git.push(s); } else { pin_g.push(oid); resp.have_git.push(s); }
+            }
             gc.pin_objects(&pin_b, &pin_g);
-            resp
-        }).await.map_err(|e| HttpError::internal(anyhow!("objects/has task panicked: {e}")))?;
+            Ok::<_, HttpError>(resp)
+        }).await.map_err(|e| HttpError::internal(anyhow!("objects/has task panicked: {e}")))??;
         return Ok(json_response(StatusCode::OK, &resp));
     }
 

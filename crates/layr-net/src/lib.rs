@@ -3293,6 +3293,59 @@ mod tests {
         );
     }
 
+    fn seed_old_pack(pool: &ObjectPool) -> layr_objects::GitOid {
+        let tmp = tmp_dir("source");
+        let src = ObjectPool::open(&tmp).unwrap();
+        let oid = src.put_git_object(GitObjKind::Blob, b"reused payload").unwrap();
+        let report = pool.import_git_objects_packed(&src.git_objects_dir(), &[oid], &|_, _| false).unwrap();
+        assert_eq!(report.packed, 1);
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        for entry in fs::read_dir(pool.git_objects_dir().join("pack")).unwrap() {
+            fs::File::options().write(true).open(entry.unwrap().path()).unwrap().set_modified(old).unwrap();
+        }
+        oid
+    }
+
+    fn assert_pack_survives_grace(pool: &ObjectPool, oid: layr_objects::GitOid) {
+        // Model the gap before publishing refs, with no live roots yet.
+        let rep = pool.sweep_with_mark(std::time::Duration::from_secs(3600), || {
+            Ok((Default::default(), Default::default(), true, true))
+        }).unwrap();
+        assert_eq!(rep.git_packs_removed, 0, "{rep:?}");
+        assert!(!pool.git_path(&oid).exists());
+        assert_eq!(pool.get_git_object(&oid).unwrap().1, b"reused payload");
+    }
+
+    #[tokio::test]
+    async fn peer_has_refreshes_old_pack() {
+        let srv = init_named_home("has-server", "srv");
+        let cli = init_named_home("has-client", "cli");
+        let (server, _) = bind_and_pair(&srv, &cli, None, None, vec!["*".into()]).await;
+        let client = PeerClient::new(server.http_url(), GlobalConfig::load_or_init(&cli).unwrap().peer).unwrap();
+        let pool = ObjectPool::open(srv.join("objects")).unwrap();
+        let oid = seed_old_pack(&pool);
+        assert_eq!(client.has_objects(&[], &[oid]).await.unwrap().have_git, [oid.to_hex()]);
+        assert_pack_survives_grace(&pool, oid);
+        server.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_pull_refreshes_old_pack() {
+        let srv = init_named_home("pull-server", "srv");
+        let cli = init_named_home("pull-client", "cli");
+        let src = Repo::init(&srv, "demo").unwrap();
+        let line = PathBuf::from(src.get_line("main").unwrap().unwrap().path);
+        fs::write(line.join("file"), b"reused payload").unwrap();
+        commit_layer(&src, "main", "add file", Some("main"));
+        let (server, _) = bind_and_pair(&srv, &cli, Some("demo"), Some("demo"), vec![]).await;
+        let dst = Repo::init(&cli, "demo").unwrap();
+        let oid = seed_old_pack(&dst.pool);
+        let report = sync_pull(&dst, "srv", None).unwrap();
+        assert_eq!(report.transferred_git, 2, "only the commit and tree");
+        assert_pack_survives_grace(&dst.pool, oid);
+        server.shutdown();
+    }
+
     #[tokio::test]
     async fn peer_gc_preserves_objects_pinned_by_has_batch_put_and_put_until_ttl_expires() {
         let home_srv = init_named_home("gc-pin-srv", "srv");

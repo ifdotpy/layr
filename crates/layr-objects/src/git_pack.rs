@@ -199,6 +199,16 @@ impl GitPack {
 
     pub fn path(&self) -> &Path { &self.pack_path }
 
+    /// Number of objects in the pack.
+    pub fn len(&self) -> usize { self.count }
+
+    pub fn is_empty(&self) -> bool { self.count == 0 }
+
+    /// Every object ID the index lists, in index order.
+    pub fn oids(&self) -> impl Iterator<Item = GitOid> + '_ {
+        (0..self.count).map(|i| GitOid(self.oid_at(i).try_into().expect("index entries are 20 bytes")))
+    }
+
     fn oid_at(&self, i: usize) -> &[u8] {
         let at = IDX_HEADER + i * 20;
         &self.idx[at..at + 20]
@@ -527,17 +537,29 @@ impl GitPackSet {
         bail!("Git object {oid} is not in a readable pack, and some packs could not be opened: {}", st.failed.join("; "))
     }
 
+    fn unchanged(&self, st: &PackSetState) -> bool {
+        st.loaded && st.failed.is_empty() && self.scan().is_ok_and(|(mtime, names)| st.dir_mtime == mtime && st.idx_names == names)
+    }
+
+    /// Avoid re-reading and verifying every index for each batch of a transfer.
+    pub(crate) fn reload_if_changed(&self) {
+        if self.unchanged(&self.state.read().unwrap_or_else(|e| e.into_inner())) { return; }
+        self.reload();
+    }
+
     /// Find `oid`, checking the directory for added packs on a miss. A hit in a pack whose index
     /// is gone (pack GC) reloads the set first, so an existence check never trusts a deleted pack.
-    fn lookup(&self, oid: &GitOid) -> Result<Option<(Arc<GitPack>, u64)>> {
+    pub(crate) fn lookup(&self, oid: &GitOid) -> Result<Option<(Arc<GitPack>, u64)>> {
         {
             let st = self.state.read().unwrap_or_else(|e| e.into_inner());
             if st.loaded {
                 if let Some(hit) = Self::find_in(&st, oid) {
-                    if hit.0.idx_path.is_file() { return Ok(Some(hit)); }
-                } else if st.failed.is_empty() && let Ok((dir_mtime, idx_names)) = self.scan()
-                    && st.dir_mtime == dir_mtime && st.idx_names == idx_names
-                {
+                    if hit.0.idx_path.is_file() && hit.0.pack_path.is_file()
+                        && fs::metadata(&self.dir).and_then(|m| m.modified()).is_ok_and(|t| Some(t) == st.dir_mtime)
+                    {
+                        return Ok(Some(hit));
+                    }
+                } else if self.unchanged(&st) {
                     return Ok(None);
                 }
             }
@@ -552,6 +574,11 @@ impl GitPackSet {
 
     /// Whether a pack holds `oid`. Fails when no readable pack holds it and a pack is unreadable.
     pub fn contains(&self, oid: &GitOid) -> Result<bool> { Ok(self.lookup(oid)?.is_some()) }
+
+    /// A snapshot for one import. The caller holds the shared GC barrier.
+    pub(crate) fn loaded_packs(&self) -> Vec<Arc<GitPack>> {
+        self.state.read().unwrap_or_else(|e| e.into_inner()).packs.clone()
+    }
 
     /// Look up `oid` in the readable packs loaded now, without checking the directory for new packs.
     pub fn contains_loaded(&self, oid: &GitOid) -> bool {
@@ -724,18 +751,22 @@ impl GitPackWriter {
         }
         let name = format!("pack-{}", hex::encode(sum));
         let (pack, index) = (pack_dir.join(format!("{name}.pack")), pack_dir.join(format!("{name}.idx")));
+        let reused = |path: PathBuf| -> Result<PackWrite> {
+            freshen_pack(&path)?;
+            Ok(PackWrite::Existing(path))
+        };
         // Same content gives the same name. Keep an existing pair only when it is complete;
         // otherwise replace it with the pack just written.
-        if complete_pair(&pack, &index, &sum) { return Ok(PackWrite::Existing(pack)); }
+        if complete_pair(&pack, &index, &sum) { return reused(pack); }
         // Another import may publish the same pair at any moment, so a failed rename accepts a
         // complete pair. The final `.pack` is never removed: without its `.idx` it is never read.
         if let Err(e) = fs::rename(&self.tmp_pack, &pack) {
-            if complete_pair(&pack, &index, &sum) { return Ok(PackWrite::Existing(pack)); }
+            if complete_pair(&pack, &index, &sum) { return reused(pack); }
             return Err(e).with_context(|| format!("move {} into place", pack.display()));
         }
         sync_dir(pack_dir)?;
         if let Err(e) = fs::rename(&tmp_idx, &index) {
-            if complete_pair(&pack, &index, &sum) { return Ok(PackWrite::Existing(pack)); }
+            if complete_pair(&pack, &index, &sum) { return reused(pack); }
             return Err(e).with_context(|| format!("move {} into place", index.display()));
         }
         sync_dir(pack_dir)?;
@@ -769,6 +800,40 @@ fn sha1_of(reader: &mut impl Read) -> Result<[u8; 20]> {
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finalize().into())
+}
+
+/// Set the modification time of `pack` and its index to now. GC removes a pack only when its
+/// files still have the times it saw while planning, so a pack in use by an import survives.
+pub(crate) fn freshen_pack(pack: &Path) -> Result<()> {
+    let dir = pack.parent().context("missing Git pack directory")?;
+    let git = dir.parent().context("missing Git objects directory")?;
+    let index = pack.with_extension("idx");
+    // Open both files before changing either timestamp so a symlink leaves its sibling untouched.
+    #[cfg(unix)]
+    let (idx, data) = {
+        use rustix::fs::{open, openat, Mode, OFlags};
+        // Git packs can be read-only. Pin each directory so a rename cannot redirect openat.
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let git_fd = open(git, flags | OFlags::DIRECTORY, Mode::empty()).with_context(|| format!("open {}", git.display()))?;
+        let name = dir.file_name().context("missing pack directory name")?;
+        let dir_fd = openat(&git_fd, name, flags | OFlags::DIRECTORY, Mode::empty())
+            .with_context(|| format!("open {}", dir.display()))?;
+        let member = |path: &Path| -> Result<File> {
+            let name = path.file_name().context("missing pack file name")?;
+            Ok(openat(&dir_fd, name, flags, Mode::empty()).with_context(|| format!("open {}", path.display()))?.into())
+        };
+        (member(&index)?, member(pack)?)
+    };
+    #[cfg(not(unix))]
+    let (idx, data) = {
+        for path in [git, dir, &index, pack] {
+            if fs::symlink_metadata(path)?.is_symlink() { bail!("refusing to freshen through {}", path.display()); }
+        }
+        (File::options().write(true).open(&index)?, File::options().write(true).open(pack)?)
+    };
+    let now = SystemTime::now();
+    idx.set_modified(now).with_context(|| format!("freshen {}", index.display()))?;
+    data.set_modified(now).with_context(|| format!("freshen {}", pack.display()))
 }
 
 /// Read-only object access to another repository's objects directory and its alternates.
@@ -1190,6 +1255,19 @@ mod tests {
         fs::remove_file(&pack).unwrap();
         assert!(!set.contains(&oid).unwrap());
         assert!(set.read(&oid).unwrap().is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_cached_read_rejects_a_missing_pack_even_with_its_index() {
+        let dir = tmp_dir("missing-data");
+        let obj = blob_entry(b"missing data\n");
+        let pack = raw_pack(&dir, std::slice::from_ref(&obj));
+        let set = GitPackSet::new(dir.join("pack"));
+        assert!(set.read(&obj.0).unwrap().is_some());
+        fs::remove_file(pack).unwrap();
+        assert!(set.read(&obj.0).is_err());
+        assert!(set.contains(&obj.0).is_err());
         let _ = fs::remove_dir_all(dir);
     }
 

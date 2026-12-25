@@ -259,13 +259,56 @@ impl ObjectPool {
         is_valid_existing_file(&self.git_path(oid), MIN_GIT_OBJECT_LEN) || self.git_packs.contains(oid).unwrap_or(false)
     }
 
-    /// The subset of `oids` that `has_git` would reject, checked in parallel after one pack reload.
-    /// Objects of an unreadable pack count as missing, so an import writes them again.
+    // A write can skip its loose copy only if GC will give the pack a new grace period.
+    fn freshen_packed_git(&self, oid: &GitOid) -> Result<bool> {
+        // A linked git directory would redirect the loose fallback too.
+        if !fs::symlink_metadata(self.git_objects_dir())?.is_dir() {
+            bail!("{} is a symlink or not a directory", self.git_objects_dir().display());
+        }
+        if !fs::symlink_metadata(self.git_packs.dir()).is_ok_and(|m| m.is_dir()) { return Ok(false); }
+        let Ok(_pin) = self.import_pin() else { return Ok(false) };
+        let Ok(Some((pack, _))) = self.git_packs.lookup(oid) else { return Ok(false) };
+        Ok(crate::git_pack::freshen_pack(pack.path()).is_ok())
+    }
+
+    /// Check one transfer batch under the GC barrier. Release it before any network I/O.
+    pub fn missing_git_for_transfer(&self, oids: &[GitOid]) -> Result<HashSet<GitOid>> {
+        if oids.is_empty() { return Ok(HashSet::new()); }
+        let _pin = self.import_pin()?;
+        self.git_packs.reload_if_changed();
+        Ok(oids.par_iter().copied().filter(self.needs_git_write()).collect())
+    }
+
+    /// Return objects without a freshened pack or valid loose copy, after one pack reload.
+    /// Call while holding [`Self::import_pin`] and keep the pin until a ref reaches the objects.
     pub fn missing_git(&self, oids: &[GitOid]) -> Vec<GitOid> {
         self.git_packs.reload();
-        oids.par_iter().copied()
-            .filter(|oid| !self.git_packs.contains_loaded(oid) && !is_valid_existing_file(&self.git_path(oid), MIN_GIT_OBJECT_LEN))
-            .collect()
+        oids.par_iter().copied().filter(self.needs_git_write()).collect()
+    }
+
+    fn needs_git_write(&self) -> impl Fn(&GitOid) -> bool + Sync + '_ {
+        // Share one freshening result per pack across workers, without allocating a path per object.
+        let packs: Vec<_> = self.git_packs.loaded_packs().into_iter().map(|p| (p, std::sync::OnceLock::new())).collect();
+        move |oid| {
+            let packed = packs.iter().any(|(pack, fresh)| {
+                pack.find(oid).is_some() && *fresh.get_or_init(|| crate::git_pack::freshen_pack(pack.path()).is_ok())
+            });
+            !packed && !is_valid_existing_file(&self.git_path(oid), MIN_GIT_OBJECT_LEN)
+        }
+    }
+
+    /// A shared hold on the GC snapshot barrier (`objects/.snapshot.lock`). GC marks and removes
+    /// Git packs under the exclusive lock, so neither happens between an import's first
+    /// [`Self::missing_git`] and the ref that makes its objects reachable.
+    pub fn import_pin(&self) -> Result<fs::File> {
+        let f = self.snapshot_barrier_file()?;
+        f.lock_shared().context("lock the snapshot barrier")?;
+        Ok(f)
+    }
+
+    fn snapshot_barrier_file(&self) -> Result<fs::File> {
+        let path = self.root.join(".snapshot.lock");
+        fs::OpenOptions::new().create(true).read(true).append(true).open(&path).with_context(|| format!("open {}", path.display()))
     }
 
     /// Whether any copy of `oid` exists, even a damaged loose file that `has_git` rejects. Fails
@@ -599,7 +642,7 @@ impl ObjectPool {
     /// Store a canonical Git object (`Layer("main")` ONLY) in `objects/git/<xx>/<sha1>`.
     pub fn put_git_object(&self, kind: GitObjKind, body: &[u8]) -> Result<GitOid> {
         let (oid, compressed) = encode_loose_git(kind, body)?;
-        if matches!(self.git_packs.contains(&oid), Ok(true)) {
+        if self.freshen_packed_git(&oid)? {
             crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
             return Ok(oid);
         }
@@ -614,7 +657,7 @@ impl ObjectPool {
         if actual != *expected_oid {
             bail!("git object SHA-1 mismatch: expected {expected_oid}, got {actual}");
         }
-        if matches!(self.git_packs.contains(expected_oid), Ok(true)) {
+        if self.freshen_packed_git(expected_oid)? {
             crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
             return Ok(());
         }
@@ -1171,8 +1214,145 @@ impl ObjectPool {
         Ok(plan)
     }
 
-    /// Lock-free mark-and-sweep GC with optional blob/git sweep gates (disabled when any
-    /// reachable private or Git tree could not be enumerated cleanly).
+    /// Recheck both parent directories and the complete listing before unlinking anything.
+    fn git_pack_files(&self) -> Result<Vec<String>> {
+        let dir = self.git_packs.dir();
+        for path in [self.root.join("git"), dir.to_owned()] {
+            match fs::symlink_metadata(&path) {
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => bail!("{} is a symlink or not a directory", path.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+            }
+        }
+        let mut names = Vec::new();
+        for entry in fs::read_dir(dir).context("list the pack directory")? {
+            let name = entry?.file_name().into_string().map_err(|n| anyhow!("file name {n:?} is not UTF-8"))?;
+            if matches!(name.as_str(), "multi-pack-index" | "multi-pack-index.d") {
+                bail!("{name} exists, and GC does not handle packs it may cover");
+            }
+            let hash = name.strip_prefix("pack-").and_then(|rest| rest.split_once('.')).map(|(hash, _)| hash);
+            if !hash.is_some_and(|h| h.len() == 40 && h.bytes().all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))) {
+                bail!("unknown file in the pack directory: {name}");
+            }
+            names.push(name);
+        }
+        Ok(names)
+    }
+
+    /// Plan removal of `git/pack/` packs (bulk Git imports). A pack is dead only when it is older
+    /// than `grace`, has both `.pack` and `.idx` and no files other than `.rev`, `.bitmap` and
+    /// `.mtimes`, its index opens and matches its pack, and not one object it lists is in
+    /// `live_git`. Anything else keeps the pack; packs kept for a reason other than age or live
+    /// objects are listed with that reason. A symlinked or unexpected layout keeps every pack.
+    fn plan_git_pack_gc(&self, live_git: &HashSet<GitOid>, grace: Duration) -> GitPackGcPlan {
+        let mut plan = GitPackGcPlan::default();
+        let keep = |plan: &mut GitPackGcPlan, name: &str, reason: String| plan.kept.push(KeptGitPack { name: name.to_owned(), reason });
+        let dir = self.git_packs.dir();
+        let names = match self.git_pack_files() {
+            Ok(names) => names,
+            Err(e) => { keep(&mut plan, "git/pack", format!("{e:#}")); return plan; }
+        };
+        let mut groups: BTreeMap<String, PackGroup> = BTreeMap::new();
+        for fname in names {
+            let (stem, ext) = fname.split_once('.').expect("validated pack file name");
+            let group = groups.entry(stem.to_owned()).or_default();
+            let path = dir.join(&fname);
+            let meta = match fs::symlink_metadata(&path) { Ok(m) => m, Err(e) => { group.poison.get_or_insert(format!("cannot stat {fname}: {e}")); continue; } };
+            group.bytes += meta.len();
+            match meta.modified() {
+                Ok(t) if meta.is_file() => group.files.push((ext.to_owned(), path, meta.len(), t)),
+                Ok(_) => { group.poison.get_or_insert(format!("{fname} is not a regular file")); }
+                Err(e) => { group.poison.get_or_insert(format!("cannot read the time of {fname}: {e}")); }
+            }
+        }
+        let now = SystemTime::now();
+        for (name, group) in groups {
+            let PackGroup { bytes, mut files, poison } = group;
+            if let Some(reason) = poison { plan.kept_bytes += bytes; keep(&mut plan, &name, reason); continue; }
+            let youngest = files.iter().map(|f| now.duration_since(f.3).unwrap_or_default()).min().unwrap_or_default();
+            if youngest < grace { plan.kept_bytes += bytes; continue; }
+            if let Some((ext, ..)) = files.iter().find(|f| !matches!(f.0.as_str(), "pack" | "idx" | "rev" | "bitmap" | "mtimes")) {
+                plan.kept_bytes += bytes;
+                keep(&mut plan, &name, format!("has a .{ext} file"));
+                continue;
+            }
+            let file = |ext: &str| files.iter().find(|f| f.0 == ext).map(|f| f.1.clone());
+            let (Some(idx_path), Some(_)) = (file("idx"), file("pack")) else {
+                plan.kept_bytes += bytes;
+                let missing = if file("idx").is_none() { "idx" } else { "pack" };
+                keep(&mut plan, &name, format!("no .{missing}: an unfinished write or files Layr did not create"));
+                continue;
+            };
+            let pack = match crate::git_pack::GitPack::open(&idx_path) {
+                Ok(p) => p,
+                Err(e) => { plan.kept_bytes += bytes; keep(&mut plan, &name, format!("{e:#}")); continue; }
+            };
+            plan.scanned_objects += pack.len() as u64;
+            if pack.oids().any(|oid| live_git.contains(&oid)) { plan.kept_bytes += bytes; continue; }
+            // Remove the index first, so Git and Layr stop looking into the pack before its data goes.
+            files.sort_by_key(|f| match f.0.as_str() { "idx" => 0, "pack" => 2, _ => 1 });
+            plan.dead.push(DeadGitPack { name, files: files.into_iter().map(|(_, p, l, t)| (p, l, t)).collect(), objects: pack.len() as u64 });
+        }
+        plan
+    }
+
+    /// Remove packs that [`Self::plan_git_pack_gc`] found dead, under the exclusive snapshot
+    /// barrier. A pack whose files changed since planning (an import freshened it) is kept, and
+    /// so is the rest of a pack once one of its files fails to go.
+    fn remove_git_packs(&self, dead: Vec<DeadGitPack>, rep: &mut GcReport) {
+        if dead.is_empty() { return; }
+        let kept = |rep: &mut GcReport, pack: &DeadGitPack, from: usize, reason: String| {
+            rep.kept_bytes += pack.files[from..].iter().map(|f| f.1).sum::<u64>();
+            rep.git_packs_kept.push(KeptGitPack { name: pack.name.clone(), reason });
+        };
+        let listed = match self.git_pack_files() {
+            Ok(names) => names,
+            Err(e) => { for pack in &dead { kept(rep, pack, 0, format!("{e:#}")); } return; }
+        };
+        for pack in dead {
+            let prefix = format!("{}.", pack.name);
+            let unchanged = listed.iter().filter(|n| n.starts_with(&prefix)).count() == pack.files.len()
+                && pack.files.iter().all(|(p, len, t)| fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() == *len && m.modified().ok() == Some(*t)));
+            if !unchanged { kept(rep, &pack, 0, "its files changed after GC planned (an import reused it)".into()); continue; }
+            match pack.files.iter().position(|(p, ..)| fs::remove_file(p).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)) {
+                None => {
+                    rep.git_packs_removed += 1;
+                    rep.deleted_objects += pack.objects;
+                    rep.freed_bytes += pack.files.iter().map(|f| f.1).sum::<u64>();
+                }
+                Some(i) => {
+                    rep.freed_bytes += pack.files[..i].iter().map(|f| f.1).sum::<u64>();
+                    kept(rep, &pack, i, format!("cannot remove {}", pack.files[i].0.display()));
+                }
+            }
+        }
+        self.git_packs.reload();
+    }
+
+    /// Hold the exclusive barrier from the first root through pack deletion. With zero grace,
+    /// even a pack published between marking and planning would otherwise look dead.
+    pub fn sweep_with_mark(
+        &self, grace: Duration,
+        mark: impl FnOnce() -> Result<(HashSet<ObjectId>, HashSet<GitOid>, bool, bool)>,
+    ) -> Result<GcReport> {
+        let barrier = self.snapshot_barrier_file()?;
+        barrier.lock().context("lock the snapshot barrier")?;
+        let (blobs, git, sweep_blobs, sweep_git) = mark()?;
+        let mut rep = GcReport::default();
+        if sweep_git {
+            let packs = self.plan_git_pack_gc(&git, grace);
+            rep.scanned_objects = packs.scanned_objects;
+            rep.kept_bytes = packs.kept_bytes;
+            rep.git_packs_kept = packs.kept;
+            self.remove_git_packs(packs.dead, &mut rep);
+        }
+        drop(barrier);
+        self.sweep_loose_and_blob_packs(&blobs, &git, grace, sweep_blobs, sweep_git, rep)
+    }
+
+    /// Sweep loose objects and blob packs from a prior mark. Git packs require a mark under
+    /// the same barrier as deletion, via [`Self::sweep_with_mark`].
     pub fn sweep_unreferenced_opts(
         &self,
         live_blobs: &HashSet<ObjectId>,
@@ -1181,8 +1361,16 @@ impl ObjectPool {
         sweep_blobs: bool,
         sweep_git: bool,
     ) -> Result<GcReport> {
+        self.sweep_loose_and_blob_packs(live_blobs, live_git, grace, sweep_blobs, sweep_git, GcReport::default())
+    }
+
+    fn sweep_loose_and_blob_packs(
+        &self, live_blobs: &HashSet<ObjectId>, live_git: &HashSet<GitOid>, grace: Duration,
+        sweep_blobs: bool, sweep_git: bool, mut rep: GcReport,
+    ) -> Result<GcReport> {
         let plan = self.plan_sweep_unreferenced_opts(live_blobs, live_git, grace, sweep_blobs, sweep_git)?;
-        let mut rep = GcReport { scanned_objects: plan.scanned_objects, kept_bytes: plan.kept_bytes, ..Default::default() };
+        rep.scanned_objects += plan.scanned_objects;
+        rep.kept_bytes += plan.kept_bytes;
         for path_len in plan.dead_blobs.into_iter().map(|(_, p, l)| (p, l)).chain(plan.dead_git.into_iter().map(|(_, p, l)| (p, l))) {
             if fs::remove_file(&path_len.0).is_ok() { rep.deleted_objects += 1; rep.freed_bytes += path_len.1; } else { rep.kept_bytes += path_len.1; }
         }
@@ -1254,12 +1442,30 @@ pub struct GcSweepPlan {
     pub expanded_live_blobs: Option<HashSet<ObjectId>>,
 }
 
+/// `pack-<hash>.*` files of one pack; `poison` keeps the pack.
+#[derive(Default)]
+struct PackGroup { bytes: u64, files: Vec<(String, PathBuf, u64, SystemTime)>, poison: Option<String> }
+
+#[derive(Default)]
+struct GitPackGcPlan { scanned_objects: u64, kept_bytes: u64, dead: Vec<DeadGitPack>, kept: Vec<KeptGitPack> }
+
+/// A `git/pack/` pack that GC may delete: its files in removal order, with the size and time seen.
+struct DeadGitPack { name: String, files: Vec<(PathBuf, u64, SystemTime)>, objects: u64 }
+
+/// A `git/pack/` pack that GC kept, and why.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KeptGitPack { pub name: String, pub reason: String }
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GcReport {
     pub scanned_objects: u64,
     pub deleted_objects: u64,
     pub freed_bytes: u64,
     pub kept_bytes: u64,
+    #[serde(default)]
+    pub git_packs_removed: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub git_packs_kept: Vec<KeptGitPack>,
 }
 
 fn zstd_compress(input: &[u8]) -> Result<Vec<u8>> {
@@ -1277,4 +1483,304 @@ fn zstd_decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
         .map_err(|code| anyhow!("zstd decompress failed: {}", zstd_safe::get_error_name(code)))?;
     dst.truncate(n);
     Ok(dst)
+}
+
+#[cfg(test)]
+mod git_pack_gc_tests {
+    use super::*;
+    use std::process::Command;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("layr-pack-gc-{tag}-{}-{:x}", std::process::id(), rand::random::<u64>()));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    /// A pool holding one imported pack of a small repository, with every pack file two hours old.
+    fn pool_with_old_pack() -> (PathBuf, ObjectPool, Vec<GitOid>, PathBuf) {
+        let base = tmp("src");
+        let src = base.join("src");
+        fs::create_dir_all(&src).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git").current_dir(&src).args(args).env("GIT_CONFIG_NOSYSTEM", "1").env("HOME", &base)
+                .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@example.com").output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        for i in 0..10 { fs::write(src.join(format!("f{i}")), format!("file {i}\n")).unwrap(); }
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "c"]);
+        let oids: Vec<GitOid> = git(&["rev-list", "--objects", "HEAD"]).lines().map(|l| GitOid::from_hex(l.split(' ').next().unwrap()).unwrap()).collect();
+        let pool = ObjectPool::open(base.join("objects")).unwrap();
+        pool.import_git_objects_packed(&src.join(".git/objects"), &oids, &|_, _| false).unwrap();
+        let pack = fs::read_dir(pool.git_packs.dir()).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "pack")).unwrap();
+        age(&pack);
+        (base, pool, oids, pack)
+    }
+
+    fn age(pack: &Path) {
+        let old = SystemTime::now() - Duration::from_secs(7200);
+        for p in [pack.with_extension("idx"), pack.to_path_buf()] { File::options().write(true).open(p).unwrap().set_modified(old).unwrap(); }
+    }
+
+    use std::fs::File;
+    const GRACE: Duration = Duration::from_secs(3600);
+
+    fn check_pack_reuse(write: impl FnOnce(&ObjectPool, GitOid, GitObjKind, &[u8])) {
+        let (base, pool, oids, _) = pool_with_old_pack();
+        let oid = oids[0];
+        let (kind, body) = pool.get_git_object(&oid).unwrap();
+        assert_eq!(pool.plan_git_pack_gc(&HashSet::new(), GRACE).dead.len(), 1);
+        write(&pool, oid, kind, &body);
+        assert!(!pool.git_path(&oid).exists());
+        let rep = pool.sweep_with_mark(GRACE, || Ok((HashSet::new(), HashSet::new(), true, true))).unwrap();
+        assert_eq!(rep.git_packs_removed, 0, "{rep:?}");
+        assert_eq!(pool.get_git_object(&oid).unwrap(), (kind, body));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn put_git_object_refreshes_old_pack() {
+        check_pack_reuse(|pool, oid, kind, body| assert_eq!(pool.put_git_object(kind, body).unwrap(), oid));
+    }
+
+    #[test]
+    fn put_git_raw_refreshes_old_pack() {
+        check_pack_reuse(|pool, oid, kind, body| pool.put_git_raw(&oid, &encode_loose_git(kind, body).unwrap().1).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn freshen_read_only_pack() {
+        use std::os::unix::fs::PermissionsExt;
+        let (base, _, _, pack) = pool_with_old_pack();
+        let files = [pack.with_extension("idx"), pack];
+        for path in &files { fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap(); }
+        crate::git_pack::freshen_pack(&files[1]).unwrap();
+        for path in files {
+            let meta = fs::metadata(path).unwrap();
+            assert!(meta.modified().unwrap().elapsed().unwrap() < GRACE);
+            assert_eq!(meta.permissions().mode() & 0o777, 0o444);
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_pack_requires_a_loose_copy() {
+        let (base, pool, oids, pack) = pool_with_old_pack();
+        let before = pack_times(&pack);
+        redirect(&pack, &base.join("outside.pack"));
+        let raw = pool.get_git_raw(&oids[0]).unwrap();
+        assert_eq!(pool.missing_git_for_transfer(&oids).unwrap(), oids.iter().copied().collect());
+        pool.put_git_raw(&oids[0], &raw).unwrap();
+        assert_eq!(pack_times(&pack), before);
+        assert_eq!(fs::read(pool.git_path(&oids[0])).unwrap(), raw);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn redirect(path: &Path, target: &Path) {
+        fs::rename(path, target).unwrap();
+        std::os::unix::fs::symlink(target, path).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn pack_times(pack: &Path) -> [SystemTime; 2] {
+        [pack.with_extension("idx"), pack.to_owned()].map(|p| fs::metadata(p).unwrap().modified().unwrap())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_pack_directory_requires_a_loose_copy() {
+        let (base, pool, oids, pack) = pool_with_old_pack();
+        let raw = pool.get_git_raw(&oids[0]).unwrap();
+        let before = pack_times(&pack);
+        redirect(pool.git_packs.dir(), &base.join("outside"));
+        assert_eq!(pool.missing_git_for_transfer(&oids).unwrap().len(), oids.len());
+        pool.put_git_raw(&oids[0], &raw).unwrap();
+        assert_eq!(pack_times(&pack), before);
+        assert_eq!(fs::read(pool.git_path(&oids[0])).unwrap(), raw);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_git_directory_cannot_be_freshened() {
+        let (base, pool, oids, pack) = pool_with_old_pack();
+        let before = pack_times(&pack);
+        let raw = pool.get_git_raw(&oids[0]).unwrap();
+        redirect(&pool.git_objects_dir(), &base.join("outside"));
+        assert_eq!(pool.missing_git_for_transfer(&oids).unwrap().len(), oids.len());
+        assert!(pool.put_git_raw(&oids[0], &raw).is_err());
+        assert!(!pool.git_path(&oids[0]).exists());
+        assert_eq!(pack_times(&pack), before);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_refresh_reuses_loose_fallback() {
+        let (base, pool, oids, pack) = pool_with_old_pack();
+        let raw = pool.get_git_raw(&oids[0]).unwrap();
+        redirect(&pack, &base.join("outside.pack"));
+        pool.put_git_raw(&oids[0], &raw).unwrap();
+        assert!(pool.git_path(&oids[0]).is_file());
+        assert!(pool.missing_git_for_transfer(&oids[..1]).unwrap().is_empty());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_refresh_tries_next_matching_pack() {
+        let (base, pool, oids, _) = pool_with_old_pack();
+        pool.import_git_objects_packed(&base.join("src/.git/objects"), &oids[..1], &|_, _| false).unwrap();
+        let packs = pool.git_packs.loaded_packs();
+        assert_eq!(packs.len(), 2);
+        let second = packs[1].path();
+        age(second);
+        redirect(packs[0].path(), &base.join("outside.pack"));
+        assert!(pool.missing_git_for_transfer(&oids[..1]).unwrap().is_empty());
+        assert!(pack_times(second).iter().all(|t| t.elapsed().unwrap() < GRACE));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn zero_grace_pack_gc_and_imports_exclude_each_other() {
+        let (base, pool, _, pack) = pool_with_old_pack();
+        let pin = pool.import_pin().unwrap();
+        let barrier = pool.snapshot_barrier_file().unwrap();
+        assert!(matches!(barrier.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        drop(pin);
+        let rep = pool.sweep_with_mark(Duration::ZERO, || {
+            assert!(matches!(barrier.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)));
+            Ok((HashSet::new(), HashSet::new(), true, true))
+        }).unwrap();
+        assert_eq!(rep.git_packs_removed, 1);
+        assert!(!pack.exists());
+        barrier.try_lock_shared().unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// An import that reuses a pack between GC planning and removal keeps the pack: it freshens
+    /// the pack, and removal rechecks the files under the exclusive snapshot barrier.
+    #[test]
+    fn pack_reused_by_an_import_after_planning_is_kept() {
+        let (base, pool, oids, pack) = pool_with_old_pack();
+        let plan = pool.plan_git_pack_gc(&HashSet::new(), GRACE);
+        assert_eq!(plan.dead.len(), 1);
+        {
+            let _pin = pool.import_pin().unwrap();
+            assert!(pool.missing_git(&oids).is_empty(), "every object is in the pack");
+        }
+        let mut rep = GcReport::default();
+        pool.remove_git_packs(plan.dead, &mut rep);
+        assert_eq!(rep.git_packs_removed, 0, "{rep:?}");
+        assert!(rep.git_packs_kept.iter().any(|k| k.reason.contains("changed")), "{rep:?}");
+        assert!(pack.is_file() && pack.with_extension("idx").is_file());
+        assert!(pool.plan_git_pack_gc(&HashSet::new(), GRACE).dead.is_empty(), "a freshened pack is young");
+
+        // Writing the same pack again reuses the existing pair and freshens it too.
+        age(&pack);
+        let src_objects = base.join("src/.git/objects");
+        pool.import_git_objects_packed(&src_objects, &oids, &|_, _| false).unwrap();
+        assert!(pool.plan_git_pack_gc(&HashSet::new(), GRACE).dead.is_empty(), "a reused pack is young");
+
+        // Nobody reuses it: it goes, index first, and this pool stops reporting its objects.
+        age(&pack);
+        let plan = pool.plan_git_pack_gc(&HashSet::new(), GRACE);
+        let mut rep = GcReport::default();
+        pool.remove_git_packs(plan.dead, &mut rep);
+        assert_eq!(rep.git_packs_removed, 1, "{rep:?}");
+        assert!(!pack.exists() && !pack.with_extension("idx").exists());
+        assert!(!pool.has_git(&oids[0]));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Another pool that loaded the pack before GC removed it stops reporting its objects.
+    #[test]
+    fn an_open_pool_sees_a_removed_pack_as_gone() {
+        let (base, pool, oids, pack) = pool_with_old_pack();
+        let other = ObjectPool::open(base.join("objects")).unwrap();
+        assert!(other.has_git(&oids[0]));
+        let plan = pool.plan_git_pack_gc(&HashSet::new(), GRACE);
+        let mut rep = GcReport::default();
+        pool.remove_git_packs(plan.dead, &mut rep);
+        assert_eq!(rep.git_packs_removed, 1, "{rep:?}");
+        assert!(!pack.exists());
+        assert!(other.get_git_object(&oids[0]).is_err(), "a cached read must not serve an unlinked pack");
+        assert!(!other.has_git(&oids[0]), "a cached pack must not count after its index is gone");
+        assert_eq!(other.missing_git(&oids).len(), oids.len());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Layouts GC does not handle keep every pack, with a reason.
+    #[test]
+    fn pack_gc_keeps_packs_in_layouts_it_does_not_handle() {
+        let (base, pool, _, pack) = pool_with_old_pack();
+        let dir = pool.git_packs.dir().to_path_buf();
+        let kept = |want: &str| {
+            let plan = pool.plan_git_pack_gc(&HashSet::new(), GRACE);
+            assert!(plan.dead.is_empty() && plan.kept.iter().any(|k| k.reason.contains(want)), "{want}: {:?}", plan.kept);
+        };
+        let hash = pack.file_stem().unwrap().to_str().unwrap().strip_prefix("pack-").unwrap();
+        let upper = dir.join(format!("pack-{}.keep", hash.to_ascii_uppercase()));
+        fs::write(&upper, b"").unwrap();
+        kept("unknown file");
+        fs::remove_file(upper).unwrap();
+        fs::write(dir.join("unknown-layout"), b"").unwrap();
+        kept("unknown file");
+        fs::remove_file(dir.join("unknown-layout")).unwrap();
+        fs::write(dir.join("multi-pack-index"), b"").unwrap();
+        kept("multi-pack-index");
+        fs::remove_file(dir.join("multi-pack-index")).unwrap();
+        fs::create_dir(dir.join("multi-pack-index.d")).unwrap();
+        kept("multi-pack-index.d");
+        fs::remove_dir(dir.join("multi-pack-index.d")).unwrap();
+        for ext in ["promisor", "keep.lock", "keep"] {
+            let extra = pack.with_extension(ext);
+            fs::write(&extra, b"").unwrap();
+            File::options().write(true).open(&extra).unwrap().set_modified(SystemTime::now() - Duration::from_secs(7200)).unwrap();
+            kept(&format!(".{ext} file"));
+            fs::remove_file(&extra).unwrap();
+        }
+        let idx = pack.with_extension("idx");
+        let moved = base.join("held.idx");
+        fs::rename(&idx, &moved).unwrap();
+        kept("no .idx");
+        fs::rename(&moved, &idx).unwrap();
+
+        // Layout changes after the scan must also stop deletion.
+        let before = pool.plan_git_pack_gc(&HashSet::new(), GRACE);
+        assert_eq!(before.dead.len(), 1);
+        fs::write(dir.join("multi-pack-index"), b"").unwrap();
+        let mut rep = GcReport::default();
+        pool.remove_git_packs(before.dead, &mut rep);
+        assert!(rep.git_packs_kept.iter().any(|k| k.reason.contains("multi-pack-index")));
+        assert!(pack.is_file() && idx.is_file());
+        fs::remove_file(dir.join("multi-pack-index")).unwrap();
+
+        // A symlinked pack directory: GC never deletes in the link target.
+        #[cfg(unix)]
+        let before = pool.plan_git_pack_gc(&HashSet::new(), GRACE);
+        let outside = base.join("outside");
+        fs::rename(&dir, &outside).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &dir).unwrap();
+            let mut rep = GcReport::default();
+            let plan = pool.plan_git_pack_gc(&HashSet::new(), GRACE);
+            assert!(plan.kept.iter().any(|k| k.reason.contains("symlink")), "{:?}", plan.kept);
+            pool.remove_git_packs(plan.dead, &mut rep);
+            assert_eq!(rep.git_packs_removed, 0);
+            assert_eq!(before.dead.len(), 1);
+            pool.remove_git_packs(before.dead, &mut rep);
+            assert!(rep.git_packs_kept.iter().any(|k| k.reason.contains("symlink")));
+            assert!(outside.join(pack.file_name().unwrap()).is_file());
+            assert!(outside.join(idx.file_name().unwrap()).is_file());
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
 }
