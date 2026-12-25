@@ -308,7 +308,274 @@ fn e2e_native_git_head_drift_blocks_run_and_land_with_warning() {
     }
     layr_ok(&home, Some(&main_dir), &["snap", "-m", "ignores reference-transaction hook"]);
     assert!(!layr_ok(&home, Some(&main_dir), &["status"]).contains("Warning:"));
+    let _ = fs::remove_file(&hook);
 
+    // 9. Native `git commit` blocks `layr push` / `layr push --branch` (even `--force`) and `layr pull`
+    //    with an explicit "ahead of Layr head" hint, while `--tags` and clean `main` pushes with a
+    //    drifted sibling continue cleanly and still mirror `origin/main` into the sibling.
+    let bare = tmp_dir("git-head-drift-bare");
+    assert!(Command::new("git").args(["init", "--bare", "-q", bare.to_str().unwrap()]).status().unwrap().success());
+    layr_ok(&home, Some(&main_dir), &["remote", "add", "--local", "origin", bare.to_str().unwrap()]);
+    layr_ok(&home, Some(&main_dir), &["push", "origin"]);
+    let pushed_base = layr_ok(&home, Some(&main_dir), &["rev-parse", "@"]).trim().to_string();
+    let bare_ref = |r: &str| {
+        let o = Command::new("git").arg("--git-dir").arg(&bare).args(["rev-parse", "--verify", "-q", r]).output().unwrap();
+        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    assert_eq!(bare_ref("refs/heads/main").as_deref(), Some(pushed_base.as_str()));
+
+    layr_ok(&home, Some(&main_dir), &["git", "tag", "v-pending"]);
+    fs::write(main_dir.join("native-push.txt"), "from git commit\n").unwrap();
+    git_in(&main_dir, &["add", "native-push.txt"]);
+    git_in(&main_dir, &["commit", "-m", "accidental git commit"]);
+
+    let bad_push = run_layr(&home, Some(&main_dir), &["push", "origin"]);
+    let bad_push_err = String::from_utf8_lossy(&bad_push.stderr);
+    assert!(!bad_push.status.success(), "push origin must fail when main has native Git commit");
+    assert!(
+        bad_push_err.contains("native Git HEAD") && bad_push_err.contains("ahead of Layr head")
+            && bad_push_err.contains("layr snap -m") && bad_push_err.contains("git reset --soft"),
+        "expected actionable ahead-of-Layr-head error, got: {bad_push_err}"
+    );
+    assert_eq!(bare_ref("refs/heads/main").as_deref(), Some(pushed_base.as_str()));
+    assert_eq!(bare_ref("refs/tags/v-pending"), None, "blocked push must not publish pending tags");
+
+    // `--tags` on a Git remote remains exempt.
+    layr_ok(&home, Some(&main_dir), &["push", "origin", "--tags"]);
+    assert_eq!(bare_ref("refs/tags/v-pending").as_deref(), Some(pushed_base.as_str()));
+
+    // Adopting directly with `layr snap` (no reset needed) unblocks `layr push origin`.
+    layr_ok(&home, Some(&main_dir), &["snap", "-m", "adopt native push"]);
+    let adopted = layr_ok(&home, Some(&main_dir), &["rev-parse", "@"]).trim().to_string();
+    let ok_push = run_layr(&home, Some(&main_dir), &["push", "origin"]);
+    assert!(ok_push.status.success(), "push after snap failed: {}", String::from_utf8_lossy(&ok_push.stderr));
+    assert!(!String::from_utf8_lossy(&ok_push.stderr).contains("native Git HEAD"));
+    assert_eq!(bare_ref("refs/heads/main").as_deref(), Some(adopted.as_str()));
+
+    // Drifted sibling blocks `--branch` (with or without `--force`), but does not block `main` push
+    // and still gets its own `origin/main` mirror updated without touching its native HEAD.
+    layr_ok(&home, Some(&main_dir), &["fork", "sib-drift"]);
+    let sib_dir = home.join("projects/app/lines/sib-drift");
+    fs::write(sib_dir.join("sib.txt"), "native sib\n").unwrap();
+    git_in(&sib_dir, &["add", "sib.txt"]);
+    git_in(&sib_dir, &["commit", "-m", "native on sibling"]);
+    let sib_native_head = String::from_utf8_lossy(
+        &Command::new("git").current_dir(&sib_dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+    ).trim().to_string();
+    for args in [&["push", "origin", "--branch", "sib-drift"][..], &["push", "origin", "--branch", "sib-drift", "--force"][..]] {
+        let out = run_layr(&home, Some(&sib_dir), args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains("native Git HEAD") && err.contains("ahead of Layr head"), "args={args:?} err={err}");
+    }
+    assert_eq!(bare_ref("refs/heads/sib-drift"), None);
+
+    fs::write(main_dir.join("main-next.txt"), "next\n").unwrap();
+    layr_ok(&home, Some(&main_dir), &["snap", "-m", "main next"]);
+    let main_next = layr_ok(&home, Some(&main_dir), &["rev-parse", "@"]).trim().to_string();
+    let main_push = run_layr(&home, Some(&main_dir), &["push", "origin"]);
+    let main_push_err = String::from_utf8_lossy(&main_push.stderr);
+    assert!(main_push.status.success() && !main_push_err.contains("native Git HEAD"), "unexpected main push stderr: {main_push_err}");
+    assert_eq!(bare_ref("refs/heads/main").as_deref(), Some(main_next.as_str()));
+    let sib_origin = String::from_utf8_lossy(
+        &Command::new("git").current_dir(&sib_dir).args(["rev-parse", "refs/remotes/origin/main"]).output().unwrap().stdout,
+    ).trim().to_string();
+    let sib_head_after = String::from_utf8_lossy(
+        &Command::new("git").current_dir(&sib_dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+    ).trim().to_string();
+    assert_eq!(sib_origin, main_next, "origin/main mirror should still update in drifted sibling");
+    assert_eq!(sib_head_after, sib_native_head, "sibling native HEAD must remain untouched");
+
+    // Pushing `origin` from inside drifted sibling still pushes clean `main` AND warns about `sib-drift`.
+    let push_from_sib = run_layr(&home, Some(&sib_dir), &["push", "origin"]);
+    let push_from_sib_err = String::from_utf8_lossy(&push_from_sib.stderr);
+    assert!(
+        push_from_sib.status.success()
+            && push_from_sib_err.contains("warning:")
+            && push_from_sib_err.contains("native Git HEAD")
+            && push_from_sib_err.contains("ahead of Layr head"),
+        "expected warning when pushing origin from drifted sibling, got: {push_from_sib_err}"
+    );
+
+    // Non-Git remote preflight blocks on drifted active line OR drifted sibling (including `--tags` and `--layer '*'`),
+    // while explicit non-main `--layer` skips the main-HEAD guard.
+    layr_ok(&home, Some(&main_dir), &["remote", "add", "--local", "cloud", "peer://127.0.0.1:1"]);
+    for (cwd, args) in [
+        (&sib_dir, &["push", "cloud"][..]),
+        (&sib_dir, &["push", "cloud", "--tags"][..]),
+        (&sib_dir, &["push", "cloud", "--layer", "*"][..]),
+        (&main_dir, &["push", "cloud"][..]),
+    ] {
+        let out = run_layr(&home, Some(cwd), args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains("native Git HEAD"), "cwd={cwd:?} cloud args={args:?} err={err}");
+    }
+    let priv_push = run_layr(&home, Some(&sib_dir), &["push", "cloud", "--layer", "notes"]);
+    assert!(!String::from_utf8_lossy(&priv_push.stderr).contains("native Git HEAD"), "non-main layer push must not trip main HEAD guard");
+    layr_ok(&home, Some(&main_dir), &["remote", "remove", "--local", "cloud"]);
+
+    // Project-local `layr.toml` with partial `[caches.<name>]` limits (no `path`) must keep local remotes visible.
+    let proj_toml = home.join("projects/app/layr.toml");
+    let orig_toml = fs::read_to_string(&proj_toml).unwrap();
+    fs::write(&proj_toml, format!("{orig_toml}\n[caches.target]\nhistory = 3\n")).unwrap();
+    layr_ok(&home, Some(&main_dir), &["push"]);
+    fs::write(&proj_toml, orig_toml).unwrap();
+
+    // Both empty and non-empty native commits on `main` must block `layr pull origin` BEFORE
+    // advancing `refs/heads/main`, so `git reset --soft` AND `layr snap -m ...` both recover cleanly.
+    let remote_next = String::from_utf8_lossy(
+        &Command::new("git").current_dir(&bare)
+            .env("GIT_AUTHOR_NAME", "Remote").env("GIT_AUTHOR_EMAIL", "r@e")
+            .env("GIT_COMMITTER_NAME", "Remote").env("GIT_COMMITTER_EMAIL", "r@e")
+            .args(["commit-tree", "refs/heads/main^{tree}", "-p", &main_next, "-m", "remote advance"])
+            .output().unwrap().stdout,
+    ).trim().to_string();
+    assert!(Command::new("git").current_dir(&bare).args(["update-ref", "refs/heads/main", &remote_next]).status().unwrap().success());
+    git_in(&main_dir, &["commit", "--allow-empty", "-m", "empty native commit"]);
+    let main_native_head = String::from_utf8_lossy(
+        &Command::new("git").current_dir(&main_dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+    ).trim().to_string();
+    let pull_blocked = run_layr(&home, Some(&main_dir), &["pull", "origin"]);
+    let pull_err = String::from_utf8_lossy(&pull_blocked.stderr);
+    assert!(!pull_blocked.status.success() && pull_err.contains("native Git HEAD") && pull_err.contains("ahead of Layr head"), "pull err: {pull_err}");
+    let main_head_after_pull = String::from_utf8_lossy(
+        &Command::new("git").current_dir(&main_dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+    ).trim().to_string();
+    assert_eq!(main_head_after_pull, main_native_head, "blocked pull must preserve native Git HEAD");
+    // Private-layer snap on a drifted native HEAD must fail BEFORE advancing SQLite heads or touching HEAD.
+    let heads_before_priv_drift: String = db.query_row("SELECT layer_heads_json FROM lines WHERE name = 'main'", [], |r| r.get(0)).unwrap();
+    fs::write(main_dir.join("notes/drifted.txt"), "private edit\n").unwrap();
+    let priv_drift = run_layr(&home, Some(&main_dir), &["snap", "--layer", "notes", "-m", "priv while drifted"]);
+    assert!(!priv_drift.status.success() && String::from_utf8_lossy(&priv_drift.stderr).contains("native Git HEAD"));
+    let heads_after_priv_drift: String = db.query_row("SELECT layer_heads_json FROM lines WHERE name = 'main'", [], |r| r.get(0)).unwrap();
+    assert_eq!(heads_after_priv_drift, heads_before_priv_drift, "failed private snap must not advance DB heads");
+    assert_eq!(
+        String::from_utf8_lossy(&Command::new("git").current_dir(&main_dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout).trim(),
+        main_native_head
+    );
+    let _ = fs::remove_file(main_dir.join("notes/drifted.txt"));
+    // Non-empty native commit: `layr snap` must still succeed after blocked `pull` (refs/heads/main did not advance),
+    // including when `layr pull origin` is attempted from a clean sibling line!
+    layr_ok(&home, Some(&main_dir), &["fork", "clean-sib"]);
+    let clean_sib = home.join("projects/app/lines/clean-sib");
+    fs::write(main_dir.join("nonempty-pull.txt"), "local\n").unwrap();
+    git_in(&main_dir, &["add", "nonempty-pull.txt"]);
+    git_in(&main_dir, &["commit", "-m", "nonempty native"]);
+    let pull_from_clean_sib = run_layr(&home, Some(&clean_sib), &["pull", "origin"]);
+    assert!(!pull_from_clean_sib.status.success() && String::from_utf8_lossy(&pull_from_clean_sib.stderr).contains("native Git HEAD"));
+    let pull_blocked2 = run_layr(&home, Some(&main_dir), &["pull", "origin"]);
+    assert!(!pull_blocked2.status.success() && String::from_utf8_lossy(&pull_blocked2.stderr).contains("native Git HEAD"));
+    layr_ok(&home, Some(&main_dir), &["snap", "-m", "adopt after blocked pull"]);
+    layr_ok(&home, Some(&main_dir), &["undo"]);
+    let _ = fs::remove_file(main_dir.join("nonempty-pull.txt"));
+    layr_ok(&home, Some(&main_dir), &["pull", "origin"]);
+    assert_eq!(layr_ok(&home, Some(&main_dir), &["rev-parse", "@"]).trim(), remote_next);
+
+    // 10. Pending upper-layer repair with unborn Layr `main` + native Git commit must preserve staged-only index edits.
+    let home_unborn = tmp_dir("git-head-drift-unborn");
+    layr_ok(&home_unborn, None, &["init", "uapp"]);
+    let umain = home_unborn.join("projects/uapp/lines/main");
+    layr_ok(&home_unborn, Some(&umain), &["layer", "create", "notes", "--paths", "notes/**", "--visibility", "private"]);
+    fs::create_dir_all(umain.join("notes")).unwrap();
+    fs::write(umain.join("notes/n.txt"), "note\n").unwrap();
+    layr_ok(&home_unborn, Some(&umain), &["snap", "--layer", "notes", "-m", "notes only"]);
+    layr_ok(&home_unborn, Some(&umain), &["remote", "add", "--local", "origin", bare.to_str().unwrap()]);
+    fs::write(umain.join("native.txt"), "native\n").unwrap();
+    git_in(&umain, &["add", "native.txt"]);
+    git_in(&umain, &["commit", "-m", "native on unborn layr main"]);
+    fs::write(umain.join("staged-keep.txt"), "precious\n").unwrap();
+    git_in(&umain, &["add", "staged-keep.txt"]);
+    fs::remove_file(umain.join("staged-keep.txt")).unwrap();
+    let udb = rusqlite::Connection::open(home_unborn.join("projects/uapp/meta.sqlite")).unwrap();
+    udb.execute("UPDATE lines SET pending_from_heads_json = '{}' WHERE name = 'main'", []).unwrap();
+    let upush = run_layr(&home_unborn, Some(&umain), &["push", "origin"]);
+    let upush_err = String::from_utf8_lossy(&upush.stderr);
+    assert!(!upush.status.success() && upush_err.contains("native Git HEAD") && upush_err.contains("git update-ref -d HEAD"), "upush_err={upush_err}");
+    let kept = Command::new("git").current_dir(&umain).args(["show", ":staged-keep.txt"]).output().unwrap();
+    assert!(kept.status.success() && String::from_utf8_lossy(&kept.stdout) == "precious\n", "pending repair must preserve staged-only index edits");
+
+    // 11. `layr new --from-git <path> <project>` transfers `origin` (relative `*.git` paths resolved
+    //     to canonical absolute paths, SCP-style SSH URLs, and skips unsafe credential/helper URLs).
+    let src_git = tmp_dir("from-git-origin-src");
+    git_in(&src_git, &["init", "-b", "main"]);
+    fs::write(src_git.join("readme.txt"), "from git\n").unwrap();
+    git_in(&src_git, &["add", "readme.txt"]);
+    git_in(&src_git, &["commit", "-m", "seed"]);
+    let rel_bare = src_git.join("remotes/upstream.git");
+    fs::create_dir_all(rel_bare.parent().unwrap()).unwrap();
+    assert!(Command::new("git").args(["init", "--bare", "-q", rel_bare.to_str().unwrap()]).status().unwrap().success());
+    git_in(&src_git, &["remote", "add", "origin", "remotes/upstream.git"]);
+    let home_imp = tmp_dir("from-git-origin-home");
+    layr_ok(&home_imp, None, &["new", "--from-git", src_git.to_str().unwrap(), "arb2"]);
+    let imp_main = home_imp.join("projects/arb2/lines/main");
+    let imp_remote = String::from_utf8_lossy(&Command::new("git").current_dir(&imp_main).args(["remote", "get-url", "origin"]).output().unwrap().stdout).trim().to_string();
+    assert_eq!(imp_remote, fs::canonicalize(&rel_bare).unwrap().to_str().unwrap());
+    layr_ok(&home_imp, Some(&imp_main), &["push", "origin"]);
+    layr_ok(&home_imp, Some(&imp_main), &["pull", "origin"]);
+    let pushed_imp = String::from_utf8_lossy(&Command::new("git").arg("--git-dir").arg(&rel_bare).args(["rev-parse", "refs/heads/main"]).output().unwrap().stdout).trim().to_string();
+    assert_eq!(pushed_imp, layr_ok(&home_imp, Some(&imp_main), &["rev-parse", "@"]).trim());
+
+    // Non-`git` SCP-style SSH, host-alias, and bracketed IPv6 origins transfer cleanly (with or without `.git`).
+    for (proj, ssh_url) in [("arb-ssh", "alex@magritte-server:/srv/arb2"), ("arb-alias", "gh-work:org/repo"), ("arb-v6", "[::1]:org/repo.git")] {
+        git_in(&src_git, &["remote", "set-url", "origin", ssh_url]);
+        layr_ok(&home_imp, None, &["new", "--from-git", src_git.to_str().unwrap(), proj]);
+        let got = String::from_utf8_lossy(&Command::new("git").current_dir(home_imp.join("projects").join(proj).join("lines/main")).args(["remote", "get-url", "origin"]).output().unwrap().stdout).trim().to_string();
+        assert_eq!(got, ssh_url);
+    }
+
+    // Ambiguous multi-URL, distinct-pushurl, and repo-local pushInsteadOf origins are skipped with a warning.
+    git_in(&src_git, &["remote", "set-url", "origin", "https://github.com/o/a.git"]);
+    git_in(&src_git, &["config", "--add", "remote.origin.url", "https://github.com/o/b.git"]);
+    let multi = run_layr(&home_imp, None, &["new", "--from-git", src_git.to_str().unwrap(), "arb-multi"]);
+    assert!(multi.status.success() && String::from_utf8_lossy(&multi.stderr).contains("skipped importing 'origin'"));
+    assert!(!fs::read_to_string(home_imp.join("projects/arb-multi/layr.toml")).unwrap_or_default().contains("origin"));
+    git_in(&src_git, &["config", "--unset-all", "remote.origin.url"]);
+    git_in(&src_git, &["config", "remote.origin.url", "https://github.com/o/a.git"]);
+    git_in(&src_git, &["config", "remote.origin.pushurl", "https://github.com/o/fork.git"]);
+    let split_push = run_layr(&home_imp, None, &["new", "--from-git", src_git.to_str().unwrap(), "arb-pushurl"]);
+    assert!(split_push.status.success() && String::from_utf8_lossy(&split_push.stderr).contains("skipped importing 'origin'"));
+    assert!(!fs::read_to_string(home_imp.join("projects/arb-pushurl/layr.toml")).unwrap_or_default().contains("origin"));
+    git_in(&src_git, &["config", "remote.origin.pushurl", "https://github.com/o/a.git\r"]);
+    let cr_push = run_layr(&home_imp, None, &["new", "--from-git", src_git.to_str().unwrap(), "arb-crpush"]);
+    assert!(cr_push.status.success() && String::from_utf8_lossy(&cr_push.stderr).contains("skipped importing 'origin'"));
+    assert!(!fs::read_to_string(home_imp.join("projects/arb-crpush/layr.toml")).unwrap_or_default().contains("origin"));
+    git_in(&src_git, &["config", "--unset-all", "remote.origin.pushurl"]);
+    git_in(&src_git, &["config", "url.git@github.com:.pushInsteadOf", "https://github.com/"]);
+    let push_instead = run_layr(&home_imp, None, &["new", "--from-git", src_git.to_str().unwrap(), "arb-pushinsteadof"]);
+    assert!(push_instead.status.success() && String::from_utf8_lossy(&push_instead.stderr).contains("skipped importing 'origin'"));
+    assert!(!fs::read_to_string(home_imp.join("projects/arb-pushinsteadof/layr.toml")).unwrap_or_default().contains("origin"));
+    git_in(&src_git, &["config", "--unset-all", "url.git@github.com:.pushInsteadOf"]);
+
+    // Single-argument `layr new --full` routes host aliases (with or without `/`) through `cmd_clone`
+    // as project `repo` (offline check: pre-creating `repo` triggers `already exists` before any SSH call).
+    layr_ok(&home_imp, None, &["init", "repo"]);
+    for src in ["gh-work:org/repo", "gh-work:repo.git", "[::1]:repo.git"] {
+        let single_alias = run_layr(&home_imp, None, &["new", "--full", src]);
+        let single_err = String::from_utf8_lossy(&single_alias.stderr);
+        assert!(!single_alias.status.success() && single_err.contains("project 'repo' already exists"), "src={src} single_err={single_err}");
+    }
+
+    // Credential-bearing (including token-only HTTPS), trailing-space, remote-helper, unknown-scheme,
+    // and option-injection URLs are rejected without echoing the URL.
+    for (proj, bad_url) in [
+        ("arb-pw", "https://u:supersecret@github.com/o/r.git"),
+        ("arb-tok", "https://tokensecret@github.com/o/r.git"),
+        ("arb-sp", "https://github.com/o/r.git "),
+        ("arb-ext", "ext::/tmp/evil.git"),
+        ("arb-scheme", "ext://evil.git"),
+        ("arb-opt", "user@-oProxyCommand=sh:repo.git"),
+    ] {
+        git_in(&src_git, &["remote", "set-url", "origin", bad_url]);
+        let out = run_layr(&home_imp, None, &["new", "--from-git", src_git.to_str().unwrap(), proj]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && err.contains("skipped importing 'origin'") && !err.contains("supersecret") && !err.contains("tokensecret") && !err.contains("evil.git") && !err.contains("ProxyCommand"), "proj={proj} err={err}");
+        let cfg = fs::read_to_string(home_imp.join("projects").join(proj).join("layr.toml")).unwrap_or_default();
+        assert!(!cfg.contains("origin"), "unsafe origin must not be persisted for {proj}: {cfg}");
+    }
+
+    let _ = fs::remove_dir_all(&home_imp);
+    let _ = fs::remove_dir_all(&src_git);
+    let _ = fs::remove_dir_all(&home_unborn);
+    let _ = fs::remove_dir_all(&bare);
     let _ = fs::remove_dir_all(&home);
 }
 

@@ -114,13 +114,10 @@ impl RemoteTransport {
             }
             return Ok(Self::S3 { bucket, prefix, endpoint, local_dir });
         }
-        if url.starts_with("git://") || url.starts_with("ssh://") || url.starts_with("git@") || url.starts_with("file://") {
-            return Ok(Self::Git { url: url.to_string() });
-        }
         if url.starts_with("http://") || url.starts_with("https://") {
             return Ok(if layr_core::git_remotes::is_git_http_url(url) { Self::Git { url: url.to_string() } } else { Self::Peer { base_url: url.trim_end_matches('/').to_string() } });
         }
-        if url.starts_with('/') || url.starts_with("./") || url.starts_with("../") || url.ends_with(".git") || Path::new(url).exists() {
+        if layr_core::git_remotes::is_git_remote_url(url) || Path::new(url).exists() {
             return Ok(Self::Git { url: url.to_string() });
         }
         bail!("unrecognized remote URL scheme: '{url}'");
@@ -355,9 +352,7 @@ pub fn effective_remotes(repo: &Repo) -> (GlobalConfig, BTreeMap<String, RemoteP
     let mut merged = cfg.remotes.clone();
     // Only trust local `<project_dir>/layr.toml` (never committed `main/layr.toml`) for remote
     // URLs/sync policies, and inherit global credentials ONLY when the URL matches.
-    if repo.project_dir.join("layr.toml").is_file()
-        && let Ok(local_cfg) = layr_core::RepoConfig::load(&repo.project_dir)
-    {
+    if let Ok(local_cfg) = repo.load_project_local_config() {
         for (name, mut p) in local_cfg.remotes {
             if let Some(gp) = cfg.remotes.get(&name)
                 && p.url.trim_end_matches('/') == gp.url.trim_end_matches('/')
@@ -403,18 +398,11 @@ pub fn sync_push_git_layers_with_expect(
         None => None,
     };
     let git_layers = repo.sync_declared_layers_from_config(None)?;
-    let filter: Option<HashSet<&str>> =
-        explicit_layers.map(|ls| ls.iter().map(|s| s.as_str()).collect());
     let mut report = GitLayerSyncReport::default();
 
     for layer in git_layers {
-        if let Some(ref f) = filter
-            && !f.contains(layer.name.as_str()) {
-                continue;
-            }
-        let Some(ref remote_url) = layer.remote_url else {
-            continue;
-        };
+        if explicit_layers.is_some_and(|ls| !ls.contains(&layer.name)) { continue; }
+        let Some(ref remote_url) = layer.remote_url else { continue; };
         let short_branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
         let has_local_ref = repo
             .get_ref(&layer.name, &format!("refs/layers/{}/heads/{short_branch}", layer.name))?
@@ -458,27 +446,14 @@ pub fn sync_pull_git_layers(
     let line_opt = repo.get_line(line_name)?;
     let line_path_buf = line_opt.as_ref().map(|l| PathBuf::from(&l.path));
     let git_layers = repo.sync_declared_layers_with_remote_trust(line_path_buf.as_deref(), graceful_partial)?;
-    let filter: Option<HashSet<&str>> =
-        explicit_layers.map(|ls| ls.iter().map(|s| s.as_str()).collect());
     let short_branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
-
     let mut report = GitLayerSyncReport::default();
-    let mut updated_heads: Vec<(String, String)> = Vec::new();
 
     for layer in git_layers {
-        if let Some(ref f) = filter
-            && !f.contains(layer.name.as_str()) {
-                continue;
-            }
-        let Some(ref remote_url) = layer.remote_url else {
-            continue;
-        };
+        if explicit_layers.is_some_and(|ls| !ls.contains(&layer.name)) { continue; }
+        let Some(ref remote_url) = layer.remote_url else { continue; };
         match repo.fetch_layer_from_git_remote(&layer.name, remote_url, short_branch) {
-            Ok(tip) => {
-                let hex = tip.to_hex();
-                report.synced.push((layer.name.clone(), hex.clone()));
-                updated_heads.push((layer.name, hex));
-            }
+            Ok(tip) => report.synced.push((layer.name, tip.to_hex())),
             Err(e) => {
                 let msg = e.to_string();
                 if is_empty_git_remote_ref_error(&msg) {
@@ -492,21 +467,21 @@ pub fn sync_pull_git_layers(
         }
     }
 
-    if !updated_heads.is_empty() {
+    if !report.synced.is_empty() {
         let _ws_lock = repo.lock_line_workspace(line_name)?;
         repo.repair_pending_workspace_unlocked(line_name)?;
         if let Some(mut line) = repo.get_line(line_name)? {
             let old_heads = line.layer_heads.clone();
             let mut applied: Vec<(String, String)> = Vec::new();
-            for (lname, oid) in updated_heads {
-                let can_ff = match line.layer_heads.get(&lname).map(String::as_str) {
+            for (lname, oid) in &report.synced {
+                let can_ff = match line.layer_heads.get(lname).map(String::as_str) {
                     None => true,
                     Some(cur) if cur == oid => false,
-                    Some(cur) => repo.is_ancestor(cur, &oid)?,
+                    Some(cur) => repo.is_ancestor(cur, oid)?,
                 };
                 if can_ff {
                     line.layer_heads.insert(lname.clone(), oid.clone());
-                    applied.push((lname, oid));
+                    applied.push((lname.clone(), oid.clone()));
                 }
             }
             if !applied.is_empty() {
@@ -539,19 +514,8 @@ pub fn sync_pull_git_layers(
     Ok(report)
 }
 
-fn effective_include_caches(
-    transport: &RemoteTransport,
-    policy: &RemotePolicyConfig,
-    override_opt: Option<bool>,
-) -> bool {
-    if transport.is_git() {
-        // ADR-0008: git:// remotes are strictly caches = Never.
-        return false;
-    }
-    match override_opt {
-        Some(v) => v,
-        None => policy.caches == CacheSyncPolicy::Auto,
-    }
+fn effective_include_caches(transport: &RemoteTransport, policy: &RemotePolicyConfig, override_opt: Option<bool>) -> bool {
+    !transport.is_git() && override_opt.unwrap_or(policy.caches == CacheSyncPolicy::Auto)
 }
 
 /// Push local commits, refs, objects, and (per policy) warm caches to a configured remote.
@@ -613,7 +577,7 @@ pub fn sync_push_with_options(
                 if l.name != layr_core::MAIN_LAYER || l.visibility.is_encrypted() { filtered.insert(l.name); }
             }
             let expected_git_oid = expected_resolved.as_deref().map(GitOid::from_hex).transpose()?;
-            let (mut pushed_refs, mut pushed_ref_oids, mut pushed_main, mut synced_commits, mut transferred_git) = (0usize, BTreeMap::new(), false, 0usize, 0usize);
+            let (mut pushed_ref_oids, mut synced_commits, mut transferred_git) = (BTreeMap::new(), 0usize, 0usize);
             for r in repo.list_refs(Some(layr_core::MAIN_LAYER), None)? {
                 if (r.name != "refs/heads/main" && !r.name.starts_with("refs/tags/")) || layr_core::git::validate_strict_git_ref_name(&r.name).is_err() { continue; }
                 let oid = GitOid::from_hex(&r.target_oid)?;
@@ -622,7 +586,6 @@ pub fn sync_push_with_options(
                         let mode = PushMode::FastForward(expected_git_oid.as_ref());
                         Ok((oid, push_tracked(&repo.pool, url, &oid, &r.name, mode, lock)?))
                     })?;
-                    pushed_main = true;
                     if let GitPushOutcome::Updated { pushed_commits, pushed_objects } = outcome {
                         synced_commits = pushed_commits;
                         transferred_git += pushed_objects;
@@ -631,12 +594,11 @@ pub fn sync_push_with_options(
                     transferred_git += pushed_objects;
                 }
                 pushed_ref_oids.insert(r.name, oid.to_hex());
-                pushed_refs += 1;
             }
-            if expected_git_oid.is_some() && !pushed_main {
+            if expected_git_oid.is_some() && !pushed_ref_oids.contains_key("refs/heads/main") {
                 bail!("cannot push with --expect: local ref 'refs/heads/main' not found");
             }
-            Ok(SyncReport { transferred_git, synced_commits, synced_refs: pushed_refs, filtered_layers: filtered.into_iter().collect(), pushed_ref_oids, ..SyncReport::new(remote_name, "git") })
+            Ok(SyncReport { transferred_git, synced_commits, synced_refs: pushed_ref_oids.len(), filtered_layers: filtered.into_iter().collect(), pushed_ref_oids, ..SyncReport::new(remote_name, "git") })
         }
         RemoteTransport::Peer { .. } | RemoteTransport::LayrCloud { .. } | RemoteTransport::S3 { .. } => {
             let allowed_layers = compute_allowed_layers(&policy, explicit_layers);
@@ -1244,7 +1206,7 @@ fn apply_pulled_snapshot(
     })
 }
 
-fn compute_allowed_layers(
+pub fn compute_allowed_layers(
     policy: &RemotePolicyConfig,
     explicit: Option<&[String]>,
 ) -> BTreeSet<String> {
@@ -2534,14 +2496,22 @@ mod git_url_tests {
     /// It must agree with `RemoteTransport::parse`.
     #[test]
     fn core_git_url_rule_matches_parse() {
-        for url in [
-            "git@github.com:o/p.git", "ssh://git@h/p", "git://h/p", "file:///srv/p", "https://github.com/o/p",
-            "https://h/p.git", "http://h/p.git?x=1", "/srv/p.git", "./p.git", "../p.git", "p.git",
-            "peer://100.77.236.71:7421", "https://cloud.layr.ws/v2/p/layr-cloud", "layr://cloud.layr.ws", "layr+http://h:1",
-            "s3://b/p", "s3+file:///d", "http://10.0.0.1:7420",
+        for (url, expected) in [
+            ("git@github.com:o/p.git", true), ("alice@magritte-server:org/arb2", true), ("alice@magritte-server:/srv/arb2", true),
+            ("ssh://git@[::1]:1/srv/x.git", true), ("git@[::1]:srv/x.git", true), ("[::1]:org/repo.git", true), ("[-bad]:org/repo.git", false), ("/srv/a::b.git", true), ("https://[::1]:1/o/x.git", true),
+            ("gh-work:org/repo.git", true), ("gh-work:org/repo", true), ("magritte-server:/srv/arb2", true),
+            ("ssh://git@h/p", true), ("git://h/p", true), ("file:///srv/p", true), ("https://github.com/o/p", true),
+            ("https://h/p.git", true), ("http://h/p.git?x=1", true), ("/srv/p.git", true), ("./p.git", true), ("../p.git", true), ("p.git", true),
+            ("peer://100.77.236.71:7421", false), ("https://cloud.layr.ws/v2/p/layr-cloud", false), ("layr://cloud.layr.ws", false), ("layr+http://h:1", false),
+            ("s3://b/p", false), ("s3+file:///d", false), ("http://10.0.0.1:7420", false),
+            ("ext::/tmp/evil.git", false), ("foo_bar::/tmp/evil.git", false), ("::evil.git", false), ("ext://evil.git", false), ("fd://1/evil.git", false),
+            ("user@host::cmd", false), ("user@host::cmd.git", false), ("git@host::cmd", false), ("git@[::1]::cmd.git", false), ("git@no-colon", false),
+            ("user@-oProxyCommand=sh:repo", false), ("user@-oProxyCommand=sh:repo.git", false), ("git@[-oProxyCommand=sh:repo", false),
+            ("@host:repo", false), ("@host:repo.git", false), ("user@:repo", false), ("user@:repo.git", false), ("-evil.git", false), ("localhost:7420", false),
         ] {
             let parsed = RemoteTransport::parse(url).map(|t| t.is_git()).unwrap_or(false);
-            assert_eq!(layr_core::git_remotes::is_git_remote_url(url), parsed, "{url}");
+            assert_eq!(layr_core::git_remotes::is_git_remote_url(url), expected, "is_git_remote_url({url})");
+            assert_eq!(parsed, expected, "RemoteTransport::parse({url})");
         }
     }
 

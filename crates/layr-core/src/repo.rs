@@ -1908,7 +1908,9 @@ impl Repo {
             .with_context(|| format!("parse pending_from_heads_json for line '{line_name}'"))?;
         if let Some(line) = self.get_line(line_name)? {
             self.sync_line_workspace_from_trees(&line, &from_heads)?;
-            self.refresh_line_git_cas_unlocked(line_name, Some(from_heads.get(crate::layer::MAIN_LAYER).map(String::as_str)))?;
+            if line.layer_heads.get(crate::layer::MAIN_LAYER) != from_heads.get(crate::layer::MAIN_LAYER) {
+                self.refresh_line_git_cas_unlocked(line_name, Some(from_heads.get(crate::layer::MAIN_LAYER).map(String::as_str)))?;
+            }
             self.clear_workspace_sync_pending(line_name, &line.layer_heads)?;
         }
         Ok(true)
@@ -2442,13 +2444,15 @@ impl Repo {
         if Path::new(&line.path).join(".git/objects/info/alternates").symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
             bail!("refusing to commit: '{}' has symlinked Git alternates", line.path);
         }
-        if dirty_layers.iter().any(|l| l == crate::layer::MAIN_LAYER) {
+        let snapping_main = dirty_layers.iter().any(|l| l == crate::layer::MAIN_LAYER);
+        if snapping_main {
             self.ensure_no_index_only_content(Path::new(&line.path), orig_heads.get(crate::layer::MAIN_LAYER).map(String::as_str), path_filter.is_some(), &path_matches)?;
         }
         let dg = Path::new(&line.path).join(".git");
         if dg.is_dir() && !dg.join("HEAD").try_exists()? && (dg.join("index").symlink_metadata().is_ok() || crate::git::read_synced_index_head_checked(&dg).map_or(true, |o| o.is_some())) {
             bail!("refusing to snap while .git/HEAD is missing and Git state exists");
         }
+        if !snapping_main || opts.require_git_head_synced { self.check_line_git_head_synced(&line)?; }
         let unlocked_keys = self.layer_keys()?;
         for lname in &dirty_layers {
             if eff_layers.iter().find(|l| l.name == *lname).is_some_and(|l| l.visibility.is_encrypted())
@@ -2594,7 +2598,10 @@ impl Repo {
             self.apply_prepared_layer_sync_tx(tx, &prepared_sync)?;
             Ok(())
         })?;
-        self.refresh_line_git_unlocked(line_name)?;
+        if snapping_main {
+            let expected_old = opts.require_git_head_synced.then_some(orig_heads.get(crate::layer::MAIN_LAYER).map(String::as_str));
+            self.refresh_line_git_cas_unlocked(line_name, expected_old)?;
+        }
         Ok(created)
     }
 
@@ -4447,9 +4454,6 @@ impl Repo {
         let wt_heads = Self::linked_worktree_heads(&dg)?;
         let owned = |name: &str| Self::mirrorable_ref(name) && own_ref != name
             && head.trim() != name && !wt_heads.contains(name) && crate::git::validate_strict_git_ref_name(name).is_ok();
-        if let Some(h) = crate::git::resolve_git_ref_oid(&dg, "HEAD") && self.get_commit(&h)?.is_none() {
-            bail!("native Git HEAD");
-        }
         let mut refs = if names.is_empty() {
             self.list_refs(Some("main"), None)?
         } else {
@@ -4629,6 +4633,42 @@ impl Repo {
         import_git_dir_objects(git_dir, &self.pool, &tip)?;
         self.index_git_history("main", &[tip], true)?;
         self.set_ref("main", "refs/heads/main", &tip.to_hex(), false)?;
+        let local_origin = |extra: &[&str]| {
+            let out = crate::git::clean_git_cmd().arg("--git-dir").arg(git_dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "")
+                .args(["remote", "get-url", "--all"]).args(extra).arg("origin").output().ok()?;
+            out.status.success().then_some(out.stdout)
+        };
+        if let Some(raw) = local_origin(&[]) {
+            let mut rcfg = self.load_project_local_config()?;
+            if !raw.is_empty() && !rcfg.remotes.contains_key("origin") {
+                let single = (local_origin(&["--push"]).as_ref() == Some(&raw))
+                    .then(|| std::str::from_utf8(&raw).ok().and_then(|s| s.strip_suffix('\n')).filter(|s| !s.is_empty() && !s.contains('\n')))
+                    .flatten();
+                let resolved = single.and_then(|url| {
+                    if !url.starts_with('/') && !url.contains("://") && !crate::git_remotes::is_git_remote_helper(url)
+                        && !crate::git_remotes::is_scp_ssh_url(url, true)
+                    {
+                        let base = if git_dir.file_name().is_some_and(|n| n == ".git") { git_dir.parent().unwrap_or(git_dir) } else { git_dir };
+                        let p = base.join(url);
+                        p.exists().then(|| fs::canonicalize(&p).ok().and_then(|c| c.to_str().map(str::to_owned))).flatten()
+                    } else { Some(url.to_owned()) }
+                });
+                let http_userinfo = |u: &str| u.strip_prefix("https://").or_else(|| u.strip_prefix("http://"))
+                    .is_some_and(|r| r.trim_start_matches('/').split(['/', '?', '#']).next().unwrap_or("").contains('@'));
+                if let Some(u) = resolved && !u.starts_with('-') && !http_userinfo(&u)
+                    && crate::git_remotes::origin_url_ok(&u) && crate::git_remotes::is_git_remote_url(&u)
+                {
+                    rcfg.remotes.insert("origin".into(), crate::RemotePolicyConfig {
+                        url: u, priority: 50, layers: vec![crate::MAIN_LAYER.into()],
+                        caches: crate::CacheSyncPolicy::Never, peer_id: None, auth_token: None, sync: crate::SyncMode::Manual,
+                    });
+                    self.save_repo_config(&rcfg)?;
+                } else {
+                    eprintln!("warning: skipped importing 'origin' remote from source Git repo; add it manually with `layr remote add --local origin <url>`");
+                }
+            }
+        }
         if let Some(mut line) = self.get_line("main")? {
             line.layer_heads.insert("main".to_string(), tip.to_hex());
             self.update_line_main_head(&line, &tip.to_hex())?;

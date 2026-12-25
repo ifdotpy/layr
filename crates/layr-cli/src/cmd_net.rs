@@ -516,16 +516,27 @@ pub fn cmd_remote_remove(ctx: &CliCtx, name: String, local: bool) -> Result<()> 
     })
 }
 
-fn pick_remote(ctx: &CliCtx, repo: Option<&Repo>, remote_opt: Option<String>) -> Result<String> {
+fn pick_remote(repo: &Repo, remote_opt: Option<String>) -> Result<String> {
     if let Some(r) = remote_opt { return Ok(r); }
-    let mut merged = GlobalConfig::load_or_init(&ctx.home)?.remotes;
-    if let Some(r) = repo && let Ok(rcfg) = r.load_project_local_config() {
-        for (k, v) in rcfg.remotes { merged.insert(k, v); }
-    }
+    let (_, merged) = layr_net::effective_remotes(repo);
     if merged.contains_key("origin") { return Ok("origin".into()); }
-    let mut items: Vec<_> = merged.iter().collect();
-    items.sort_by_key(|(_, r)| r.priority);
-    items.first().map(|(k, _)| (*k).clone()).ok_or_else(|| anyhow!("no remotes configured; pass a remote name or run `layr remote add`"))
+    merged.into_iter().min_by_key(|(_, r)| r.priority).map(|(k, _)| k)
+        .ok_or_else(|| anyhow!("no remotes configured; pass a remote name or run `layr remote add`"))
+}
+
+fn check_line_record_synced(repo: &Repo, line: layr_core::LineRecord) -> Result<Option<layr_core::LineRecord>> {
+    if let Err(e) = repo.check_line_git_head_synced(&line) {
+        if !repo.repair_pending_workspace(&line.name).map_err(|r| anyhow!("{e:#} (repair failed: {r:#})"))? { return Err(e); }
+        let Some(reloaded) = repo.get_line(&line.name)? else { return Ok(None); };
+        repo.check_line_git_head_synced(&reloaded)?;
+        return Ok(Some(reloaded));
+    }
+    Ok(Some(line))
+}
+
+fn check_line_head_synced(repo: &Repo, line_name: &str) -> Result<Option<layr_core::LineRecord>> {
+    let Some(line) = repo.get_line(line_name)? else { return Ok(None); };
+    check_line_record_synced(repo, line)
 }
 
 /// `layr push <git-remote> --branch <name>`: publish the current line's `main` layer head to
@@ -539,13 +550,13 @@ pub fn cmd_push_branch(ctx: &CliCtx, remote: Option<String>, branch: &str, force
         bail!("'{branch}' is not a valid Git branch name");
     }
     let repo = ctx.open_repo()?;
-    let rname = pick_remote(ctx, Some(&repo), remote)?;
+    let line_name = ctx.active_line();
+    let rname = pick_remote(&repo, remote)?;
     let (_cfg, policy) = resolve_remote_policy(&repo, &rname)?;
     let RemoteTransport::Git { url } = RemoteTransport::parse(&policy.url)? else {
         bail!("--branch works only with Git remotes; '{rname}' is not a Git remote");
     };
-    let line_name = ctx.active_line();
-    let line = repo.get_line(&line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+    let line = check_line_head_synced(&repo, &line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
     let head = layr_objects::GitOid::from_hex(line.layer_heads.get("main").ok_or_else(|| anyhow!("line '{line_name}' has no commits on layer 'main'"))?)?;
     let remote_ref = format!("refs/heads/{branch}");
     let current = repo.sync_git_branch(&rname, branch, |lock| {
@@ -578,14 +589,39 @@ pub fn cmd_push(
         return Ok(());
     }
     let target_remotes: Vec<String> = if all_remotes {
-        let mut names_set: std::collections::BTreeSet<String> = GlobalConfig::load_or_init(&ctx.home)?.remotes.into_keys().collect();
-        if let Ok(rcfg) = repo.load_project_local_config() { names_set.extend(rcfg.remotes.into_keys()); }
-        let names: Vec<String> = names_set.into_iter().collect();
+        let names: Vec<String> = layr_net::effective_remotes(&repo).1.into_keys().collect();
         if names.is_empty() { bail!("no remotes configured; run `layr remote add`"); }
         names
     } else {
-        vec![pick_remote(ctx, Some(&repo), remote)?]
+        vec![pick_remote(&repo, remote)?]
     };
+
+    let mut checked = std::collections::BTreeSet::<String>::new();
+    let active = ctx.active_line();
+    let main_layer = [layr_core::MAIN_LAYER.to_string()];
+    let mut warn_active = false;
+    for rname in &target_remotes {
+        let (_, policy) = resolve_remote_policy(&repo, rname)?;
+        if matches!(RemoteTransport::parse(&policy.url)?, RemoteTransport::Git { .. }) {
+            if !tags_only && (layers.is_empty() || layers.iter().any(|l| l == layr_core::MAIN_LAYER)) {
+                if checked.insert(layr_core::MAIN_LAYER.into()) { check_line_head_synced(&repo, layr_core::MAIN_LAYER)?; }
+                warn_active = true;
+            }
+        } else {
+            let req = if tags_only { Some(main_layer.as_slice()) } else { (!layers.is_empty()).then_some(layers.as_slice()) };
+            let allowed = layr_net::compute_allowed_layers(&policy, req);
+            if allowed.contains("*") || allowed.contains(layr_core::MAIN_LAYER) {
+                for line in repo.list_lines()? {
+                    if checked.insert(line.name.clone()) { check_line_record_synced(&repo, line)?; }
+                }
+            }
+        }
+    }
+    if warn_active && !checked.contains(&active)
+        && let Err(e) = check_line_head_synced(&repo, &active)
+    {
+        eprintln!("warning: {e:#}");
+    }
 
     let cache_opt = if include_caches { Some(true) } else { None };
     let mut reports = Vec::with_capacity(target_remotes.len());
@@ -612,7 +648,7 @@ pub fn cmd_push(
 
 pub fn cmd_fetch(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> Result<()> {
     let repo = ctx.open_repo()?;
-    let rname = pick_remote(ctx, Some(&repo), remote)?;
+    let rname = pick_remote(&repo, remote)?;
     let report = sync_pull(&repo, &rname, include_caches.then_some(true))?;
     ctx.emit_or(&report, || println!("Fetched from '{rname}': {}", sync_counts(&report)))
 }
@@ -658,16 +694,22 @@ fn collect_ff_layer_updates(repo: &Repo, line: &layr_core::LineRecord, require_f
 
 pub fn cmd_pull(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> Result<()> {
     let repo = ctx.open_repo()?;
-    let rname = pick_remote(ctx, Some(&repo), remote)?;
+    let rname = pick_remote(&repo, remote)?;
+    let line_name = ctx.active_line();
+    check_line_head_synced(&repo, &line_name)?;
+    if line_name != layr_core::MAIN_LAYER { check_line_head_synced(&repo, layr_core::MAIN_LAYER)?; }
     let mut report = sync_pull(&repo, &rname, include_caches.then_some(true))?;
     // Update active line working copy if main or unlocked private layer refs advanced cleanly (strict FF + clean tree!)
-    let line_name = ctx.active_line();
+    let _ws_lock = repo.lock_line_workspace(&line_name)?;
     if let Some(mut line) = repo.get_line(&line_name)? {
         let updates = collect_ff_layer_updates(&repo, &line, true, ctx.json)?;
         let is_lazy = line.mount_kind == "lazy";
         if is_lazy || !updates.is_empty() {
-            let can_advance = is_lazy || repo.workspace_changes(&line_name)?.values().all(Vec::is_empty);
+            if !is_lazy { repo.repair_pending_workspace_unlocked(&line_name)?; }
+            repo.check_line_git_head_synced(&line)?;
+            let can_advance = is_lazy || repo.workspace_changes_unlocked(&line)?.values().all(Vec::is_empty);
             if can_advance {
+                let expected_old = (!is_lazy).then(|| line.layer_heads.get("main").cloned()).flatten();
                 let old_heads = if is_lazy { std::collections::BTreeMap::new() } else { line.layer_heads.clone() };
                 for (lname, oid) in updates { line.layer_heads.insert(lname, oid); }
                 if is_lazy { line.layer_heads.retain(|l, o| repo.is_layer_head_readable(l, o)); }
@@ -679,17 +721,24 @@ pub fn cmd_pull(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> R
                     )?;
                     Ok(())
                 })?;
-                repo.refresh_line_git(&line_name)?;
+                if line.layer_heads.get("main") != old_heads.get("main") {
+                    repo.refresh_line_git_cas_unlocked(&line_name, Some(expected_old.as_deref()))?;
+                }
             } else if !ctx.json {
                 eprintln!("Note: line '{line_name}' has uncommitted changes; fetched refs updated without advancing working copy.");
             }
         }
     }
-    // Gracefully pull any authorized `visibility = "git"` stacked access layers declared in layr.toml (ADR-0009).
-    let gl_rep = sync_pull_git_layers(&repo, &line_name, None, layr_core::MAIN_LAYER, true)?;
-    report.synced_git_layers = gl_rep.synced.iter().map(|(l, _)| l.clone()).collect();
-    report.skipped_unauthorized_layers = gl_rep.skipped_unauthorized;
+    drop(_ws_lock);
+    pull_git_layers_into(&repo, &line_name, &mut report)?;
     emit_pull_git_layers_summary(ctx, &format!("Pulled from '{rname}'"), &report)
+}
+
+fn pull_git_layers_into(repo: &Repo, line_name: &str, report: &mut layr_net::SyncReport) -> Result<()> {
+    let gl_rep = sync_pull_git_layers(repo, line_name, None, layr_core::MAIN_LAYER, true)?;
+    report.synced_git_layers = gl_rep.synced.into_iter().map(|(l, _)| l).collect();
+    report.skipped_unauthorized_layers = gl_rep.skipped_unauthorized;
+    Ok(())
 }
 
 fn emit_pull_git_layers_summary(ctx: &CliCtx, headline: &str, report: &layr_net::SyncReport) -> Result<()> {
@@ -703,8 +752,7 @@ fn emit_pull_git_layers_summary(ctx: &CliCtx, headline: &str, report: &layr_net:
 }
 
 pub fn cmd_clone(ctx: &CliCtx, source: String, project: String, lazy: bool, remote_name: String, priority: u32) -> Result<()> {
-    let is_url = source.contains("://") || source.ends_with(".git") || source.starts_with('/')
-        || source.starts_with("./") || source.starts_with("../") || source.starts_with("git@");
+    let is_url = source.contains("://") || layr_core::git_remotes::is_git_remote_url(&source);
     let (rname, url_opt) = if is_url { (remote_name, Some(source.as_str())) } else { (source.clone(), None) };
     Repo::validate_project_name(&project)?;
     if lazy {
@@ -739,9 +787,7 @@ pub fn cmd_clone(ctx: &CliCtx, source: String, project: String, lazy: bool, remo
             repo.refresh_line_git(layr_core::MAIN_LAYER)?;
         }
     }
-    let gl_rep = sync_pull_git_layers(&repo, layr_core::MAIN_LAYER, None, layr_core::MAIN_LAYER, true)?;
-    rep.synced_git_layers = gl_rep.synced.iter().map(|(l, _)| l.clone()).collect();
-    rep.skipped_unauthorized_layers = gl_rep.skipped_unauthorized;
+    pull_git_layers_into(&repo, layr_core::MAIN_LAYER, &mut rep)?;
     clone_guard.commit();
     emit_pull_git_layers_summary(ctx, &format!("Cloned '{project}' from '{rname}'"), &rep)
 }
@@ -1256,6 +1302,62 @@ mod tests {
         assert_eq!(line.mount_kind, "fuse", "pull must preserve mount_kind on non-lazy lines");
         assert_eq!(std::fs::read_to_string(Path::new(&line.path).join("a.txt")).unwrap(), "v2\n");
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lazy_clone_hydrates_on_pull_with_unborn_git_head() {
+        let base = std::env::temp_dir().join(format!("layr-lazy-pull-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
+        let (home_a, home_b) = (base.join("a"), base.join("b"));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        GlobalConfig::load_or_init(&home_a).unwrap();
+        let cfg_b = GlobalConfig::load_or_init(&home_b).unwrap();
+        let server_a = rt.block_on(async { PeerServer::bind(&home_a, "127.0.0.1:0", None, None).await.unwrap() });
+        layr_net::register_peer_in_home(&home_a, None, &layr_core::PeerRecord {
+            peer_id: cfg_b.peer.id.clone(), name: cfg_b.peer.name.clone(),
+            pub_sign: cfg_b.peer.sign_public_b64.clone(), pub_box: cfg_b.peer.box_public_b64.clone(),
+            caps: vec!["read".into(), "write".into(), "layer:main".into()], added_at: layr_core::now_unix(),
+        }).unwrap();
+        let repo_a = Repo::init(&home_a, "demo").unwrap();
+        let main_a = PathBuf::from(repo_a.get_line("main").unwrap().unwrap().path);
+        std::fs::write(main_a.join("hello.txt"), "hydrated\n").unwrap();
+        let head = repo_a.commit("main", layr_core::CommitOptions { message: "init".into(), ..Default::default() }).unwrap()[0].oid.clone();
+
+        let ctx_b = CliCtx::explicit(Some(home_b.clone()), Some("demo".into()), Some("main".into()), true, base.clone()).unwrap();
+        cmd_clone(&ctx_b, server_a.peer_url(), "demo".into(), true, "origin".into(), 10).unwrap();
+        let repo_b = Repo::open(&home_b, "demo").unwrap();
+        let line_lazy = repo_b.get_line("main").unwrap().unwrap();
+        let lazy_dir = PathBuf::from(&line_lazy.path);
+        assert_eq!(line_lazy.mount_kind, "lazy");
+        assert!(!lazy_dir.join("hello.txt").exists());
+        drop(repo_b);
+
+        // Untouched lazy clone (unborn `.git/HEAD`) must allow `push` before hydration.
+        cmd_push(&ctx_b, Some("origin".into()), vec![], false, false, false, None, None).unwrap();
+
+        // A real non-empty native commit made inside a lazy clone must block `pull` and `push`,
+        // and following the reported recovery commands must allow hydration without losing files.
+        std::fs::write(lazy_dir.join("native.txt"), "keep\n").unwrap();
+        assert!(std::process::Command::new("git").current_dir(&lazy_dir).args(["add", "native.txt"]).status().unwrap().success());
+        let git_c = std::process::Command::new("git").current_dir(&lazy_dir)
+            .args(["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-m", "native on lazy"])
+            .output().unwrap();
+        assert!(git_c.status.success());
+        let pull_err = cmd_pull(&ctx_b, Some("origin".into()), false).unwrap_err().to_string();
+        assert!(pull_err.contains("native Git HEAD") && pull_err.contains("git update-ref -d HEAD && git rm --cached -r --ignore-unmatch .") && !pull_err.contains("layr snap"), "pull_err={pull_err}");
+        assert!(cmd_push(&ctx_b, Some("origin".into()), vec![], false, false, false, None, None).unwrap_err().to_string().contains("native Git HEAD"));
+        assert!(std::process::Command::new("git").current_dir(&lazy_dir).args(["update-ref", "-d", "HEAD"]).status().unwrap().success());
+        assert!(std::process::Command::new("git").current_dir(&lazy_dir).args(["rm", "--cached", "-r", "--ignore-unmatch", "."]).status().unwrap().success());
+
+        cmd_pull(&ctx_b, Some("origin".into()), false).unwrap();
+        let repo_b = Repo::open(&home_b, "demo").unwrap();
+        let line_after = repo_b.get_line("main").unwrap().unwrap();
+        assert_eq!(line_after.mount_kind, "native");
+        assert_eq!(line_after.layer_heads.get("main").map(String::as_str), Some(head.as_str()));
+        assert_eq!(std::fs::read_to_string(lazy_dir.join("hello.txt")).unwrap(), "hydrated\n");
+        assert_eq!(std::fs::read_to_string(lazy_dir.join("native.txt")).unwrap(), "keep\n");
+
+        server_a.shutdown();
         let _ = std::fs::remove_dir_all(&base);
     }
 }

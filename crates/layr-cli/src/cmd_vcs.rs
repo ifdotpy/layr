@@ -30,15 +30,6 @@ pub fn cmd_init(ctx: &CliCtx, name: Option<String>, from_git: Option<PathBuf>) -
         let git_dir = if git_src.join(".git").is_dir() { git_src.join(".git") } else { git_src.clone() };
         if !git_dir.is_dir() { bail!("git repository not found at {}", git_src.display()); }
         let oid = repo.import_from_git_dir(&git_dir, "HEAD")?;
-        let mut line = repo.get_line(layr_core::MAIN_LAYER)?.unwrap();
-        line.layer_heads.insert(layr_core::MAIN_LAYER.into(), oid.to_hex());
-        repo.db.write(|tx| {
-            tx.execute("UPDATE lines SET layer_heads_json = ?1 WHERE name = 'main'", rusqlite::params![serde_json::to_string(&line.layer_heads)?])?;
-            Ok(())
-        })?;
-        repo.set_ref(layr_core::MAIN_LAYER, "refs/heads/main", &oid.to_hex(), false)?;
-        repo.materialize_line_layers(&line)?;
-        repo.refresh_line_git(layr_core::MAIN_LAYER)?;
         let (uncommitted, gitignored) = if git_src.join(".git").is_dir() { scan_git_working_tree_unimported(&git_src) } else { (Vec::new(), Vec::new()) };
         if ctx.json {
             return ctx.emit_json(&serde_json::json!({

@@ -32,12 +32,31 @@ pub fn origin_url_ok(url: &str) -> bool {
     plain && !password
 }
 
+/// Whether `url` uses Git remote-helper syntax (`<helper>::<address>`), distinct from IPv6 `[::1]` and absolute paths.
+pub fn is_git_remote_helper(url: &str) -> bool {
+    url.split_once("::").is_some_and(|(h, _)| !h.contains(['/', '[']))
+}
+
+/// Whether `url` is an SCP-style SSH remote (`user@host:path`, `user@[ipv6]:path`, or with
+/// `allow_alias` a host alias like `gh-work:org/repo`).
+pub fn is_scp_ssh_url(url: &str, allow_alias: bool) -> bool {
+    let (has_user, rest) = match url.split_once('@') {
+        Some((u, r)) if !u.is_empty() && !u.starts_with('-') && !u.contains(['/', ':']) => (true, r),
+        Some(_) => return false,
+        None if allow_alias => (false, url),
+        None => return false,
+    };
+    let Some((host, path)) = (if let Some(s) = rest.strip_prefix('[') { s.split_once("]:") } else { rest.split_once(':') }) else { return false; };
+    !host.is_empty() && !host.starts_with('-') && !host.contains(['/', '[', ']'])
+        && !path.is_empty() && !path.starts_with(':') && !path.starts_with("//")
+        && (has_user || path.contains('/') || path.ends_with(".git"))
+}
+
 /// Whether `url` can be the setting `git.origin`: `origin_url_ok`, and a network URL (https, ssh,
 /// git, or the `user@host:path` form of ssh). It applies to every line folder of the project, so
 /// no local path and no remote helper.
 pub fn origin_setting_ok(url: &str) -> bool {
-    let network = ["https://", "ssh://", "git://"].iter().any(|p| url.starts_with(p))
-        || url.split_once(':').is_some_and(|(host, _)| host.contains('@') && !host.contains('/'));
+    let network = ["https://", "ssh://", "git://"].iter().any(|p| url.starts_with(p)) || is_scp_ssh_url(url, false);
     network && origin_url_ok(url)
 }
 
@@ -48,12 +67,10 @@ pub fn remote_name_ok(name: &str) -> bool {
 
 /// Whether an `http(s)://` remote URL names a Git server (and not a Layr peer or cloud).
 pub fn is_git_http_url(url: &str) -> bool {
-    let without_scheme = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or(url);
-    let host = without_scheme.split('/').next().unwrap_or("").rsplit('@').next().unwrap_or("").to_ascii_lowercase();
-    if without_scheme.split('?').next().unwrap_or(without_scheme).ends_with(".git") {
-        return true;
-    }
-    matches!(host.as_str(), "github.com" | "www.github.com" | "gitlab.com" | "bitbucket.org" | "codeberg.org")
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or(url);
+    let host = rest.split('/').next().unwrap_or("").rsplit('@').next().unwrap_or("").to_ascii_lowercase();
+    rest.split('?').next().unwrap_or(rest).ends_with(".git")
+        || matches!(host.as_str(), "github.com" | "www.github.com" | "gitlab.com" | "bitbucket.org" | "codeberg.org")
 }
 
 /// Whether a Layr remote URL is a Git remote, by the same rules as `RemoteTransport::parse` in
@@ -61,16 +78,14 @@ pub fn is_git_http_url(url: &str) -> bool {
 /// depend on the current folder).
 pub fn is_git_remote_url(raw: &str) -> bool {
     let url = raw.trim();
-    if ["peer://", "layr+http://", "layr://", "s3+file://", "s3://"].iter().any(|p| url.starts_with(p)) {
+    if is_git_remote_helper(url) || ["peer://", "layr+http://", "layr://", "s3+file://", "s3://"].iter().any(|p| url.starts_with(p)) {
         return false;
     }
-    if ["git://", "ssh://", "git@", "file://"].iter().any(|p| url.starts_with(p)) {
-        return true;
-    }
-    if url.starts_with("http://") || url.starts_with("https://") {
-        return is_git_http_url(url);
-    }
-    url.starts_with('/') || url.starts_with("./") || url.starts_with("../") || url.ends_with(".git")
+    if ["git://", "ssh://", "file://"].iter().any(|p| url.starts_with(p)) || is_scp_ssh_url(url, true) { return true; }
+    if url.starts_with("http://") || url.starts_with("https://") { return is_git_http_url(url); }
+    if url.contains("://") { return false; }
+    url.starts_with('/') || url.starts_with("./") || url.starts_with("../")
+        || (!url.starts_with('-') && url.ends_with(".git") && url.split_once(':').is_none_or(|(pre, _)| pre.contains('/')))
 }
 
 /// The `[remote]` sections for `remotes` (name -> URL). A name or URL that git config would need to
@@ -97,15 +112,10 @@ fn section_kind(line: &str) -> Option<bool> {
 
 /// The config text `text` without its `remote` sections. Every other section stays as it is.
 pub fn without_remotes(text: &str) -> String {
-    let mut out = String::new();
-    let mut in_remote = false;
+    let (mut out, mut in_remote) = (String::new(), false);
     for line in text.split_inclusive('\n') {
-        if let Some(remote) = section_kind(line) {
-            in_remote = remote;
-        }
-        if !in_remote {
-            out.push_str(line);
-        }
+        if let Some(remote) = section_kind(line) { in_remote = remote; }
+        if !in_remote { out.push_str(line); }
     }
     out
 }
@@ -113,9 +123,7 @@ pub fn without_remotes(text: &str) -> String {
 /// `text` with its `remote` sections replaced by those for `remotes`.
 pub fn with_remotes(text: &str, remotes: &BTreeMap<String, String>) -> String {
     let mut out = without_remotes(text);
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
-    }
+    if !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
     out.push_str(&render_remote_config(remotes));
     out
 }

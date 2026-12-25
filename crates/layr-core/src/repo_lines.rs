@@ -506,6 +506,7 @@ impl Repo {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e).with_context(|| format!("cannot inspect {}", dg.display())),
             }
+            self.sync_git_alternates_if_stale(&dg);
             let synced_head = crate::git::read_synced_index_head_checked(&dg)?;
             if !dg.join("HEAD").try_exists()? {
                 if synced_head.is_some() || dg.join("index").symlink_metadata().is_ok() {
@@ -520,10 +521,8 @@ impl Repo {
             let expect_detached = layr_head.is_some() && crate::git::is_expected_detached_branch(&dg, &branch_ref);
             let valid_head = if expect_detached { GitOid::from_hex(trimmed).is_ok() } else { trimmed == format!("ref: {branch_ref}") };
             if !valid_head {
-                bail!(
-                    "line '{}' ({}) has native Git HEAD '{trimmed}' instead of {}; inspect `git status` or run `layr snap -m ...`",
-                    line.name, line.path, if expect_detached { "detached HEAD" } else { &branch_ref },
-                );
+                let (expected, fix) = if expect_detached { ("detached HEAD", "detach HEAD".into()) } else { (branch_ref.as_str(), format!("run `git switch {}`", line.name)) };
+                bail!("line '{}' ({}) has native Git HEAD '{trimmed}' instead of {expected}; inspect `git status` and {fix}", line.name, line.path);
             }
             let git_head = crate::git::resolve_git_head_checked(&dg)?;
             if git_head.as_deref() == layr_head {
@@ -536,29 +535,26 @@ impl Repo {
                 }
                 continue;
             }
-            let Some(git_oid) = git_head else {
-                if let Some(lh) = layr_head {
-                    bail!(
-                        "line '{}' ({}) has unborn native Git HEAD while Layr head is {}; inside that line run `layr snap -m ...` to snapshot the working tree into Layr, or inspect `git status` and run `git reset --soft {}` to realign HEAD without discarding files",
-                        line.name, line.path, short_oid(lh), short_oid(lh),
-                    );
-                }
-                continue;
+            // A fresh lazy clone keeps `.git/HEAD` unborn until hydration, and a known Layr commit
+            // matching `.git/layr-index-synced` is an unrefreshed offline mirror, not native drift.
+            if line.mount_kind == "lazy" && git_head.is_none() && synced_head.is_none() { continue; }
+            if let Some(ref oid) = git_head && synced_head == git_head && self.get_commit(oid)?.is_some() { continue; }
+            let show = |o: Option<&str>| o.map_or_else(|| "<unborn>".into(), short_oid);
+            let relation = match (git_head.as_deref(), layr_head) {
+                (Some(g), Some(l)) if crate::git::clean_git_in(&dg).args(["merge-base", "--is-ancestor", l, g]).output().is_ok_and(|o| o.status.success()) => "ahead of",
+                _ => "differs from",
             };
-            let native_unknown = self.get_commit(&git_oid)?.is_none();
-            // A known Layr commit matching `.git/layr-index-synced` is an unrefreshed offline
-            // mirror (Layr moved ahead without touching `.git`), not native Git drift.
-            if !native_unknown && synced_head.as_deref() == Some(git_oid.as_str()) { continue; }
-            if let Some(lh) = layr_head {
-                bail!(
-                    "line '{}' ({}) has native Git HEAD {} differing from Layr head {}; inside that line run `layr snap -m ...` to snapshot the working tree into Layr, or inspect `git status` and run `git reset --soft {}` to realign HEAD without discarding files",
-                    line.name, line.path, short_oid(&git_oid), short_oid(lh), short_oid(lh),
-                );
-            }
-            bail!(
-                "line '{}' ({}) has native Git HEAD {} with no Layr commits; inside that line run `layr snap -m ...` to snapshot the working tree into Layr",
-                line.name, line.path, short_oid(&git_oid),
-            );
+            let hint = if line.mount_kind == "lazy" {
+                "save any native Git commits from that unhydrated lazy clone, then clear its HEAD and index (`git update-ref -d HEAD && git rm --cached -r --ignore-unmatch .`) before `layr pull`".into()
+            } else {
+                let reset = match layr_head {
+                    Some(h) => format!(", or `git reset --soft {}` to realign HEAD and keep files", short_oid(h)),
+                    None => ", or `git update-ref -d HEAD` to restore unborn HEAD and keep files".into(),
+                };
+                format!("inside that line run `layr snap -m ...` to record the working tree as a Layr commit{reset}")
+            };
+            bail!("line '{}' ({}) has native Git HEAD {} ({relation} Layr head {}); {hint}",
+                line.name, line.path, show(git_head.as_deref()), show(layr_head));
         }
         Ok(())
     }

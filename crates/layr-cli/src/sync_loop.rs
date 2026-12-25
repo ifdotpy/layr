@@ -277,45 +277,22 @@ impl SyncCoordinator {
 /// Commit clean, non-conflicting dirty files on `main` for any layer declaring `auto_snap = true`.
 fn auto_snap_eligible_layers(repo: &Repo) -> Result<()> {
     let rcfg = repo.load_repo_config().unwrap_or_default();
-    let auto_layers: Vec<String> = rcfg
-        .layers
-        .iter()
-        .filter(|(_, decl)| decl.auto_snap)
-        .map(|(name, _)| name.clone())
-        .collect();
-    if auto_layers.is_empty() {
-        return Ok(());
-    }
-
-    let Some(main_line) = repo.get_line("main")? else {
-        return Ok(());
-    };
-    if !Path::new(&main_line.path).is_dir() {
-        return Ok(());
-    }
-
+    let auto_layers: Vec<String> = rcfg.layers.iter().filter(|(_, d)| d.auto_snap).map(|(n, _)| n.clone()).collect();
+    if auto_layers.is_empty() { return Ok(()); }
+    let Some(main_line) = repo.get_line("main")? else { return Ok(()); };
+    if !Path::new(&main_line.path).is_dir() { return Ok(()); }
     let st = repo.status("main")?;
+    if st.git_head_warning.is_some() { return Ok(()); }
     for layer_name in auto_layers {
-        let Some(entries) = st.changes_by_layer.get(&layer_name) else {
-            continue;
-        };
-        if entries.is_empty() {
+        let Some(entries) = st.changes_by_layer.get(&layer_name) else { continue; };
+        if entries.is_empty() || entries.iter().any(|e| e.kind == FileChangeKind::Conflicted || st.overlaps.contains_key(&e.path)) {
             continue;
         }
-        let has_conflict_or_overlap = entries.iter().any(|e| {
-            e.kind == FileChangeKind::Conflicted || st.overlaps.contains_key(&e.path)
-        });
-        if has_conflict_or_overlap {
-            continue;
-        }
-        repo.commit(
-            "main",
-            CommitOptions {
-                message: "auto-snap: continuous sync".to_string(),
-                layer: Some(layer_name),
-                ..Default::default()
-            },
-        )?;
+        let _ws_lock = repo.lock_line_workspace("main")?;
+        if repo.get_line("main")?.is_none_or(|l| repo.check_line_git_head_synced(&l).is_err()) { return Ok(()); }
+        repo.commit_unlocked("main", CommitOptions { message: "auto-snap: continuous sync".into(), layer: Some(layer_name), require_git_head_synced: true, ..Default::default() })?;
+        drop(_ws_lock);
+        repo.sync_main_mirrors();
     }
     Ok(())
 }
@@ -329,6 +306,15 @@ fn auto_snap_eligible_layers(repo: &Repo) -> Result<()> {
 /// - When `FULL_EXCHANGE_SECS` have passed since the last full exchange, both steps run
 ///   without the ETag and the digest.
 fn sync_project_with_continuous_remote(repo: &Repo, remote_name: &str, state: &mut PairState) -> Result<Exchange> {
+    let checks_main = layr_net::resolve_remote_policy(repo, remote_name).ok().is_some_and(|(_, p)| {
+        let a = layr_net::compute_allowed_layers(&p, None);
+        a.contains("*") || a.contains(layr_core::MAIN_LAYER)
+    });
+    let ensure_synced = || -> Result<()> {
+        if checks_main { for l in repo.list_lines()? { repo.check_line_git_head_synced(&l)?; } }
+        Ok(())
+    };
+    ensure_synced()?;
     let full = state.last_full.is_none_or(|t| t.elapsed() >= Duration::from_secs(FULL_EXCHANGE_SECS));
     let mut ex = Exchange::default();
     let mut remote_missing_project = false;
@@ -363,6 +349,7 @@ fn sync_project_with_continuous_remote(repo: &Repo, remote_name: &str, state: &m
         let digest = push_snapshot_digest(repo, remote_name).ok();
         let same = !full && digest.is_some() && digest == state.push_digest;
         if !same {
+            ensure_synced()?;
             state.push_digest = None;
             sync_push(repo, remote_name, None)?;
             state.push_digest = digest;
@@ -384,80 +371,52 @@ fn is_project_not_found_error(msg: &str) -> bool {
 /// Fast-forward ONLY clean local lines whose tracked refs advanced cleanly.
 /// Never overwrites dirty local edits on any line.
 fn fast_forward_clean_lines(repo: &Repo) -> Result<()> {
-    let lines = repo.list_lines()?;
-    let layers = repo.list_layers()?;
-    let unlocked = repo.layer_keys().unwrap_or_default();
-
-    for mut line in lines {
-        let line_path = Path::new(&line.path);
-        let is_lazy = line.mount_kind == "lazy";
-        let old_heads = line.layer_heads.clone();
-        let mut changed = false;
-
-        // 1. Check `main` head fast-forward for `main` line (or lines tracking `refs/heads/main`).
-        if (line.name == "main" || line.attached_ref.as_deref() == Some("refs/heads/main"))
-            && let Some(main_ref) = repo.get_ref("main", "refs/heads/main")?
-        {
-            let cur_head = line.layer_heads.get("main").map(String::as_str);
-            let can_ff = match cur_head {
+    let (lines, layers, unlocked) = (repo.list_lines()?, repo.list_layers()?, repo.layer_keys().unwrap_or_default());
+    for line in lines {
+        let (line_path, is_lazy) = (Path::new(&line.path), line.mount_kind == "lazy");
+        let mut new_heads = line.layer_heads.clone();
+        let mut try_ff = |layer: &str, ref_name: &str, check_readable: bool| -> Result<()> {
+            let Some(r) = repo.get_ref(layer, ref_name)? else { return Ok(()); };
+            let can_ff = match line.layer_heads.get(layer).map(String::as_str) {
                 None => true,
-                Some(h) if h != main_ref.target_oid => {
-                    repo.is_ancestor(h, &main_ref.target_oid).unwrap_or(false)
-                }
+                Some(h) if h != r.target_oid => repo.is_ancestor(h, &r.target_oid).unwrap_or(false),
                 _ => false,
             };
-            if can_ff {
-                line.layer_heads
-                    .insert("main".to_string(), main_ref.target_oid);
-                changed = true;
+            if can_ff && (!check_readable || repo.is_layer_head_readable(layer, &r.target_oid)) {
+                new_heads.insert(layer.to_owned(), r.target_oid);
             }
+            Ok(())
+        };
+        if line.name == "main" || line.attached_ref.as_deref() == Some("refs/heads/main") {
+            try_ff("main", "refs/heads/main", false)?;
         }
-
-        // 2. Check upper layers (private, asset, git) fast-forward.
         for layer in &layers {
-            if layer.name == "main" {
-                continue;
-            }
-            if layer.visibility.is_encrypted() && !unlocked.contains_key(&layer.name) {
-                continue;
-            }
-            let ref_name = format!("refs/layers/{}/heads/main", layer.name);
-            if let Some(layer_ref) = repo.get_ref(&layer.name, &ref_name)? {
-                let cur_head = line.layer_heads.get(&layer.name).map(String::as_str);
-                let can_ff = match cur_head {
-                    None => true,
-                    Some(h) if h != layer_ref.target_oid => {
-                        repo.is_ancestor(h, &layer_ref.target_oid).unwrap_or(false)
-                    }
-                    _ => false,
-                };
-                if can_ff && repo.is_layer_head_readable(&layer.name, &layer_ref.target_oid) {
-                    line.layer_heads
-                        .insert(layer.name.clone(), layer_ref.target_oid);
-                    changed = true;
-                }
+            if layer.name != "main" && (!layer.visibility.is_encrypted() || unlocked.contains_key(&layer.name)) {
+                try_ff(&layer.name, &format!("refs/layers/{}/heads/main", layer.name), true)?;
             }
         }
-
-        if changed {
-            // Skip lines with uncommitted edits (never overwrite dirty local work!).
-            if !is_lazy && line_path.is_dir()
-                && !repo.workspace_changes(&line.name).is_ok_and(|changes| changes.values().all(Vec::is_empty))
+        if new_heads != line.layer_heads {
+            let _ws_lock = repo.lock_line_workspace(&line.name)?;
+            if !is_lazy && repo.repair_pending_workspace_unlocked(&line.name).is_err() { continue; }
+            let Some(mut cur) = repo.get_line(&line.name)? else { continue; };
+            if cur.layer_heads != line.layer_heads || cur.mount_kind != line.mount_kind { continue; }
+            // Skip lines with uncommitted edits or drifted native Git HEAD (never overwrite local work!).
+            if repo.check_line_git_head_synced(&cur).is_err()
+                || (!is_lazy && line_path.is_dir() && !repo.workspace_changes_unlocked(&cur).is_ok_and(|c| c.values().all(Vec::is_empty)))
             {
                 continue;
             }
-            if !is_lazy && line_path.is_dir() {
-                repo.sync_line_workspace_from_trees(&line, &old_heads)?;
-            }
+            let old_heads = std::mem::replace(&mut cur.layer_heads, new_heads);
+            if !is_lazy && line_path.is_dir() { repo.sync_line_workspace_from_trees(&cur, &old_heads)?; }
             repo.db.write(|tx| {
                 tx.execute(
                     "UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]' WHERE name = ?2",
-                    rusqlite::params![serde_json::to_string(&line.layer_heads)?, line.name],
+                    rusqlite::params![serde_json::to_string(&cur.layer_heads)?, cur.name],
                 )?;
                 Ok(())
             })?;
-            if !is_lazy && line_path.is_dir() {
-                let _ = repo.refresh_line_git(&line.name);
+            if !is_lazy && line_path.is_dir() && cur.layer_heads.get("main") != old_heads.get("main") {
+                let _ = repo.refresh_line_git_cas_unlocked(&cur.name, Some(old_heads.get("main").map(String::as_str)));
             }
         }
     }
@@ -791,5 +750,76 @@ mod tests {
         server_b.shutdown();
         let _ = fs::remove_dir_all(&home_a);
         let _ = fs::remove_dir_all(&home_b);
+    }
+
+    #[test]
+    fn continuous_sync_skips_auto_snap_and_fast_forward_on_drifted_native_git_head() {
+        let home = tmp_home("native-head-skip");
+        let repo = Repo::init(&home, "demo").unwrap();
+        let main = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        fs::write(main.join("layr.toml"), "[layers.notes]\npaths = [\"notes/**\"]\nvisibility = \"private\"\nauto_snap = true\n").unwrap();
+        fs::write(main.join("a.txt"), "v1\n").unwrap();
+        let c1 = repo.commit("main", CommitOptions { message: "v1".into(), ..Default::default() }).unwrap()[0].oid.clone();
+        repo.sync_declared_layers_from_config(Some(&main)).unwrap();
+        fs::create_dir_all(main.join("notes")).unwrap();
+        fs::write(main.join("notes/n.txt"), "dirty private\n").unwrap();
+
+        // Create an empty native `git commit` on `main` (clean working tree vs Layr main head)
+        // AND advance `refs/heads/main` in SQLite via a sibling commit to simulate a pulled ref.
+        let (sib, _) = repo.create_native_line("sib", Some("main"), None, false, None, |_| Ok(())).unwrap();
+        fs::write(PathBuf::from(&sib.path).join("b.txt"), "from-remote\n").unwrap();
+        let c2 = repo.commit("sib", CommitOptions { message: "remote".into(), ..Default::default() }).unwrap()[0].oid.clone();
+        repo.set_ref("main", "refs/heads/main", &c2, false).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").current_dir(&main)
+                .args(["-c", "user.name=T", "-c", "user.email=t@e"]).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["commit", "--allow-empty", "-m", "native empty"]);
+        let native_head = git(&["rev-parse", "HEAD"]);
+        assert_ne!(native_head, c1);
+
+        auto_snap_eligible_layers(&repo).unwrap();
+        assert_eq!(git(&["rev-parse", "HEAD"]), native_head, "auto-snap must preserve drifted native HEAD");
+        assert!(!repo.get_line("main").unwrap().unwrap().layer_heads.contains_key("notes"), "auto-snap must skip drifted main");
+
+        // Remove the dirty private file so the workspace is completely clean, proving fast-forward
+        // is blocked specifically by the drifted native Git HEAD guard (not dirty files).
+        fs::remove_file(main.join("notes/n.txt")).unwrap();
+        assert!(repo.workspace_changes("main").unwrap().values().all(Vec::is_empty));
+        fast_forward_clean_lines(&repo).unwrap();
+
+        assert_eq!(git(&["rev-parse", "HEAD"]), native_head, "fast-forward must preserve drifted native HEAD");
+        assert_eq!(repo.get_line("main").unwrap().unwrap().layer_heads.get("main").map(String::as_str), Some(c1.as_str()));
+
+        // A full SyncCoordinator cycle against a continuous peer must fail closed with the drift
+        // diagnostic in `last_error` instead of pushing stale refs or reporting success.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let home_b = tmp_home("native-head-peer-b");
+        let cfg_a = GlobalConfig::load_or_init(&home).unwrap();
+        let cfg_b = GlobalConfig::load_or_init(&home_b).unwrap();
+        let server_b = rt.block_on(async { PeerServer::bind(&home_b, "127.0.0.1:0", None, None).await.unwrap() });
+        register_peer_in_home(&home_b, None, &PeerRecord {
+            peer_id: cfg_a.peer.id.clone(), name: cfg_a.peer.name.clone(),
+            pub_sign: cfg_a.peer.sign_public_b64.clone(), pub_box: cfg_a.peer.box_public_b64.clone(),
+            caps: vec!["read".into(), "write".into(), "layer:main".into()], added_at: now_unix(),
+        }).unwrap();
+        let mut rcfg = repo.load_project_local_config().unwrap();
+        rcfg.remotes.insert("peer-b".into(), RemotePolicyConfig {
+            url: server_b.peer_url(), priority: 10, caches: CacheSyncPolicy::OnDemand, layers: vec!["main".into()],
+            peer_id: Some(cfg_b.peer.id.clone()), auth_token: None, sync: SyncMode::Continuous,
+        });
+        repo.save_repo_config(&rcfg).unwrap();
+        let coord = SyncCoordinator::new(home.clone());
+        let snap = coord.run_cycle_blocking();
+        assert_eq!(snap.last_cycle.pushed, 0, "drifted cycle must not push stale refs");
+        assert_eq!(snap.last_cycle.failed, 1, "drifted cycle must fail closed");
+        assert!(snap.last_error.as_deref().is_some_and(|e| e.contains("native Git HEAD")), "last_error={:?}", snap.last_error);
+
+        server_b.shutdown();
+        let _ = fs::remove_dir_all(&home_b);
+        let _ = fs::remove_dir_all(&home);
     }
 }

@@ -144,6 +144,7 @@ pub struct CommitOptions {
     pub amend: bool,
     pub allow_mixed: bool,
     pub author: Option<String>,
+    pub require_git_head_synced: bool,
 }
 
 /// `snap --amend` refused: the head commit is already part of history that a ref or
