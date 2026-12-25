@@ -350,7 +350,7 @@ pub fn http1_exchange<S: std::io::Read + std::io::Write>(
     let sent = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(payload)).and_then(|()| stream.flush());
     // A server may answer and close before it reads the body, like the node daemon's draining 503.
     // Its answer stays readable and carries the reason; the write error stands only without one.
-    let broke = match sent { Ok(()) => None, Err(e) if matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset) => Some(e), Err(e) => return Err(e) };
+    let broke = match sent { Ok(()) => None, Err(e) if matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::NotConnected) => Some(e), Err(e) => return Err(e) };
     let mut raw = Vec::new();
     let read = stream.read_to_end(&mut raw);
     if let Some(e) = broke && (read.is_err() || !raw.windows(4).any(|w| w == b"\r\n\r\n")) { return Err(e); }
@@ -401,6 +401,34 @@ mod tests {
         let (code, body) = http1_exchange(&mut client, "POST", "/v1/mount", None, &payload, true).unwrap();
         server.join().unwrap();
         assert_eq!((code, body.as_slice()), (503, br#"{"error":"node daemon is draining"}"#.as_slice()));
+    }
+
+    /// macOS Unix sockets can report ENOTCONN (`ErrorKind::NotConnected`) when the peer closes
+    /// mid-write; `http1_exchange` must still read the response already buffered in the socket.
+    #[test]
+    fn http1_exchange_returns_an_answer_after_not_connected_write() {
+        struct EarlyCloseStream { response: std::io::Cursor<Vec<u8>> }
+        impl std::io::Read for EarlyCloseStream {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> { self.response.read(buf) }
+        }
+        impl std::io::Write for EarlyCloseStream {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "Socket is not connected"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let body = br#"{"error":"node daemon is draining"}"#;
+        let resp = format!("HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        let mut raw = resp.into_bytes();
+        raw.extend_from_slice(body);
+        let mut s = EarlyCloseStream { response: std::io::Cursor::new(raw) };
+        let (code, got) = http1_exchange(&mut s, "POST", "/v1/mount", None, b"{}", true).unwrap();
+        assert_eq!((code, got.as_slice()), (503, body.as_slice()));
+
+        // Without response headers, NotConnected must still be returned as an error.
+        let mut empty = EarlyCloseStream { response: std::io::Cursor::new(Vec::new()) };
+        let err = http1_exchange(&mut empty, "POST", "/v1/mount", None, b"{}", true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotConnected);
     }
 
     /// A key stands for content only once it is settled, and only where the kernel keeps `ctime`.
