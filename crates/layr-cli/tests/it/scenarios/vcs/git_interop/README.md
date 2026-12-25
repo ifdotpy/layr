@@ -16,6 +16,7 @@
 | `dot_git_index` | `e2e_native_git_head_drift_blocks_run_and_land_with_warning` | e2e native git head drift blocks run and land with warning |
 | `dot_git_index` | `e2e_native_line_and_run_expose_dot_git_and_index` | e2e native line and run expose dot git and index |
 | `dot_git_index` | `managed_cache_symlinks_excluded_and_snap_lists_files` | Managed cache symlinks stay hidden via `.git/info/exclude` and `layr snap` lists captured files. |
+| `from_git_import` | `from_git_bulk_import_writes_one_pack_matching_source_tree_and_files` | `layr new --from-git` copies a whole history (deltified pack, loose objects and an alternate) |
 | `push_and_config` | `e2e_commit_author_config_and_git_branch_push` | e2e commit author config and git branch push |
 | `push_and_config` | `e2e_line_git_config_shows_project_remotes_and_git_origin` | e2e line git config shows project remotes and git origin |
 | `refs_and_tags` | `git_ref_and_tag_lifecycle` | Create, list, and delete mutable refs while verifying tags remain immutable. |
