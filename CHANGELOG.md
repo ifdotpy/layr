@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.20.2](https://github.com/ifdotpy/layr/compare/v2.20.1...v2.20.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* **git:** exclude managed cache symlinks in git info/exclude and list captured files in snap ([#549](https://github.com/ifdotpy/layr/issues/549)) ([9db0509](https://github.com/ifdotpy/layr/commit/9db0509bafcc0f7aa0e3d4412bbffcf6abb5542c))
+
 ## [2.20.1](https://github.com/ifdotpy/layr/compare/v2.20.0...v2.20.1) (2026-12-25)
 
 
