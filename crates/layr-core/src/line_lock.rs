@@ -6,11 +6,11 @@
 //! before it releases the lock. A request names refs, never values: the holder writes the current
 //! values from SQLite, so requests can be merged and applied in any order.
 
-use crate::model::LineRecord;
 use crate::repo::Repo;
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 
 /// A held line workspace lock. Dropping it applies queued ref mirror updates, then unlocks.
@@ -18,6 +18,8 @@ pub struct LineLock<'a> {
     file: Option<fs::File>,
     repo: &'a Repo,
     line: String,
+    /// Requests this lock already tried to apply. Only new ones justify locking again.
+    attempted: HashSet<PathBuf>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -30,18 +32,16 @@ struct MirrorRequest {
 
 impl<'a> LineLock<'a> {
     fn held(repo: &'a Repo, line: &str, file: fs::File) -> Self {
-        let lock = Self { file: Some(file), repo, line: line.to_owned() };
+        let mut lock = Self { file: Some(file), repo, line: line.to_owned(), attempted: HashSet::new() };
         // A previous holder can have exited without applying the queue.
         lock.drain();
         lock
     }
 
-    /// Whether every queued request was applied and removed.
-    fn drain(&self) -> bool {
-        let applied = self.repo.apply_ref_queue(&self.line);
-        if let Err(e) = &applied {
-            eprintln!("warning: queued Git refs not updated in line '{}': {e:#}", self.line);
-        }
+    /// Whether the queued refs were synced. Requests stay queued when they were not.
+    fn drain(&mut self) -> bool {
+        let applied = self.repo.apply_ref_queue(&self.line, &mut self.attempted);
+        if let Err(e) = &applied { eprintln!("warning: queued Git refs not updated in line '{}': {e:#}", self.line); }
         applied.is_ok()
     }
 }
@@ -51,19 +51,16 @@ impl Drop for LineLock<'_> {
         let Some(mut file) = self.file.take() else { return };
         if std::thread::panicking() { return; }
         loop {
-            let drained = self.drain();
+            let synced = self.drain();
             drop(file);
             // A request queued after the drain found this lock busy. Its writer saw the lock
             // held, so it relies on this check after unlocking. Another holder takes over if
-            // the lock is busy again. After a failure the next holder retries, not this loop.
-            if !drained || !self.repo.ref_queue_pending(&self.line) { return; }
+            // the lock is busy again. After a failed sync the next holder retries, not this loop.
+            if !synced || !self.repo.new_ref_requests(&self.line, &self.attempted) { return; }
             match self.repo.try_line_lock_file(&self.line) {
                 Ok(Some(f)) => file = f,
                 Ok(None) => return,
-                Err(e) => {
-                    eprintln!("warning: queued Git refs not updated in line '{}': {e:#}", self.line);
-                    return;
-                }
+                Err(e) => return eprintln!("warning: queued Git refs not updated in line '{}': {e:#}", self.line),
             }
         }
     }
@@ -84,7 +81,7 @@ impl Repo {
     }
 
     /// `None` when another process or file handle holds the lock.
-    fn try_line_lock_file(&self, line_name: &str) -> Result<Option<fs::File>> {
+    pub(crate) fn try_line_lock_file(&self, line_name: &str) -> Result<Option<fs::File>> {
         let file = Self::open_lock_file(&self.line_workspace_lock_path(line_name))?;
         match file.try_lock() {
             Ok(()) => Ok(Some(file)),
@@ -96,7 +93,7 @@ impl Repo {
     /// Apply refs queued for a line whose holder exited without applying them (for example a
     /// crash or an older Layr). Never waits: a current holder applies them on release.
     pub(crate) fn apply_queued_refs_if_idle(&self, line_name: &str) {
-        if !self.ref_queue_pending(line_name) { return; }
+        if !self.new_ref_requests(line_name, &HashSet::new()) { return; }
         match self.try_line_lock_file(line_name) {
             Ok(Some(file)) => drop(LineLock::held(self, line_name, file)),
             Ok(None) => {}
@@ -104,50 +101,40 @@ impl Repo {
         }
     }
 
-    fn ref_queue_dir(&self, line_name: &str) -> PathBuf {
+    pub(crate) fn ref_queue_dir(&self, line_name: &str) -> PathBuf {
         self.line_workspace_lock_path(line_name).with_extension("refs")
     }
 
     /// Mirror refs into one line. Queue the update instead of waiting when the line is busy.
     pub(crate) fn mirror_line_refs_or_queue(&self, line_name: &str, names: &[&str], removed: &[(String, HashSet<String>)]) -> Result<()> {
         if let Some(file) = self.try_line_lock_file(line_name)? {
-            let lock = LineLock::held(self, line_name, file);
-            return self.sync_line_refs_held(&lock, names, removed);
+            let _lock = LineLock::held(self, line_name, file);
+            let Some(line) = self.get_line(line_name)? else { return Ok(()) };
+            return self.sync_line_refs_unlocked(&line, names, removed, false, None);
         }
         self.queue_ref_request(line_name, names, removed)?;
         // The holder can release between the first try and the queue write. Then nobody
         // else will apply the request, so take the lock now and apply it.
-        if let Some(file) = self.try_line_lock_file(line_name)? {
-            drop(LineLock::held(self, line_name, file));
-        }
+        if let Some(file) = self.try_line_lock_file(line_name)? { drop(LineLock::held(self, line_name, file)); }
         Ok(())
     }
 
-    fn sync_line_refs_held(&self, lock: &LineLock<'_>, names: &[&str], removed: &[(String, HashSet<String>)]) -> Result<()> {
-        let Some(line) = self.get_line(&lock.line)? else { return Ok(()) };
-        self.sync_line_refs_unlocked(&line, names, removed, false, None)
-    }
-
-    fn queue_ref_request(&self, line_name: &str, names: &[&str], removed: &[(String, HashSet<String>)]) -> Result<()> {
-        let dir = self.ref_queue_dir(line_name);
-        fs::create_dir_all(&dir)?;
+    pub(crate) fn queue_ref_request(&self, line_name: &str, names: &[&str], removed: &[(String, HashSet<String>)]) -> Result<()> {
         let req = MirrorRequest {
             names: names.iter().map(|n| (*n).to_owned()).collect(),
             removed: removed.iter().map(|(n, oids)| (n.clone(), oids.iter().cloned().collect())).collect(),
         };
-        let id = uuid::Uuid::now_v7().simple().to_string();
-        let tmp = dir.join(format!(".{id}.tmp"));
-        fs::write(&tmp, serde_json::to_vec(&req)?)?;
-        // Publish complete requests only, so a reader never sees a partial file.
-        fs::rename(&tmp, dir.join(format!("{id}.json"))).with_context(|| format!("queue Git refs for line '{line_name}'"))?;
-        Ok(())
+        // Atomic publication: a reader never sees a partial request.
+        let path = self.ref_queue_dir(line_name).join(format!("{}.json", uuid::Uuid::now_v7().simple()));
+        layr_objects::fsutil::write_file_atomic(&path, &serde_json::to_vec(&req)?, "refs", None, false)
     }
 
     fn queued_ref_requests(&self, line_name: &str) -> Result<Vec<PathBuf>> {
-        let rd = match fs::read_dir(self.ref_queue_dir(line_name)) {
+        let dir = self.ref_queue_dir(line_name);
+        let rd = match fs::read_dir(&dir) {
             Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
         };
         let mut files = Vec::new();
         for entry in rd {
@@ -158,51 +145,186 @@ impl Repo {
         Ok(files)
     }
 
-    fn ref_queue_pending(&self, line_name: &str) -> bool {
-        // An unreadable queue directory is reported by the next drain under the lock.
-        self.queued_ref_requests(line_name).is_ok_and(|f| !f.is_empty())
+    /// Whether requests other than `attempted` are queued. An unreadable queue counts, so a
+    /// drain under the lock reports the error.
+    fn new_ref_requests(&self, line_name: &str, attempted: &HashSet<PathBuf>) -> bool {
+        self.queued_ref_requests(line_name).map_or(true, |f| f.iter().any(|p| !attempted.contains(p)))
     }
 
-    /// Apply queued requests. Call only while holding the line's workspace lock. Removes exactly
-    /// the requests it read; a request queued meanwhile waits for the next drain.
-    fn apply_ref_queue(&self, line_name: &str) -> Result<()> {
+    /// Apply queued requests. Call only while holding the line's workspace lock. Requests are
+    /// removed only after their refs were synced; a request queued meanwhile waits for the next
+    /// drain. An `Err` means nothing was synced and every request is still queued.
+    fn apply_ref_queue(&self, line_name: &str, attempted: &mut HashSet<PathBuf>) -> Result<()> {
         let files = self.queued_ref_requests(line_name)?;
         if files.is_empty() { return Ok(()); }
-        let mut all = false;
-        let mut unreadable = false;
-        let mut names = BTreeSet::new();
-        let mut removed: BTreeMap<String, HashSet<String>> = BTreeMap::new();
-        for f in &files {
-            match fs::read(f).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice::<MirrorRequest>(&b)?)) {
+        attempted.extend(files.iter().cloned());
+        let (mut all, mut names, mut removed) = (false, BTreeSet::new(), BTreeMap::<String, HashSet<String>>::new());
+        let (mut read, mut corrupt) = (Vec::new(), Vec::new());
+        for f in files {
+            let bytes = match fs::read(&f) {
+                Ok(b) => b,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| format!("read {}", f.display())),
+            };
+            match serde_json::from_slice::<MirrorRequest>(&bytes) {
                 Ok(req) => {
                     all |= req.names.is_empty();
                     names.extend(req.names);
                     for (n, oids) in req.removed { removed.entry(n).or_default().extend(oids); }
                 }
                 // Without its removals the request can only set refs, never prune them.
-                Err(_) => { all = true; unreadable = true; }
+                Err(e) => { all = true; corrupt.push((f.clone(), e)); }
+            }
+            read.push(f);
+        }
+        if let Some(line) = self.get_line(line_name)? {
+            let names: Vec<&str> = if all { Vec::new() } else { names.iter().map(String::as_str).collect() };
+            let pruned: Vec<_> = removed.iter().map(|(n, o)| (n.clone(), o.clone())).collect();
+            // A ref deleted and then re-created still held an old target that the new owner
+            // never wrote. The queued removal proves Layr wrote it, so it may be replaced.
+            self.sync_line_refs_unlocked(&line, &names, &pruned, false, Some(&removed))?;
+        }
+        for (f, e) in &corrupt { eprintln!("warning: dropped corrupt queued Git ref request {}: {e}; refs were set, none pruned", f.display()); }
+        for f in &read {
+            if let Err(e) = fs::remove_file(f) && e.kind() != ErrorKind::NotFound {
+                eprintln!("warning: applied queued Git ref request {} not removed: {e}", f.display());
             }
         }
-        let result = self.get_line(line_name).and_then(|line| match line {
-            Some(line) => self.sync_queued(&line, all, &names, &removed),
-            None => Ok(()),
-        });
-        // Failures are reported like a direct mirror update, which is not retried either.
-        let mut stuck = None;
-        for f in &files {
-            if let Err(e) = fs::remove_file(f) && e.kind() != std::io::ErrorKind::NotFound { stuck = Some((f, e)); }
-        }
-        if unreadable { eprintln!("warning: unreadable queued Git ref request in line '{line_name}'; refs were set, none pruned"); }
-        result?;
-        match stuck {
-            Some((f, e)) => Err(e).with_context(|| format!("remove applied request {}", f.display())),
-            None => Ok(()),
-        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::CommitOptions;
+    use std::path::Path;
+
+    struct Fx { home: PathBuf, repo: Repo }
+    impl Drop for Fx { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.home); } }
+
+    fn fx() -> Fx {
+        let home = std::env::temp_dir().join(format!("layr2-line-lock-{}", uuid::Uuid::now_v7().simple()));
+        let repo = Repo::init(&home, "demo").unwrap();
+        Fx { home, repo }
     }
 
-    fn sync_queued(&self, line: &LineRecord, all: bool, names: &BTreeSet<String>, removed: &BTreeMap<String, HashSet<String>>) -> Result<()> {
-        let names: Vec<&str> = if all { Vec::new() } else { names.iter().map(String::as_str).collect() };
-        let removed: Vec<(String, HashSet<String>)> = removed.iter().map(|(n, o)| (n.clone(), o.clone())).collect();
-        self.sync_line_refs_unlocked(line, &names, &removed, false, None)
+    fn snap(repo: &Repo, line: &str, file: &str, body: &str) -> String {
+        let path = Path::new(&repo.get_line(line).unwrap().unwrap().path).join(file);
+        fs::write(path, body).unwrap();
+        repo.commit(line, CommitOptions { message: format!("{line} {file}"), ..Default::default() }).unwrap().last().unwrap().oid.clone()
+    }
+
+    /// A mirror ref of a line, read through Git, or `None` when absent.
+    fn git_ref(repo: &Repo, line: &str, name: &str) -> Option<String> {
+        let path = repo.get_line(line).unwrap().unwrap().path;
+        let out = std::process::Command::new("git").current_dir(path).args(["rev-parse", "--verify", "-q", name]).output().unwrap();
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    fn queued(repo: &Repo, line: &str) -> usize { repo.queued_ref_requests(line).unwrap().len() }
+
+    /// A raw holder: keeps the lock without the guard's drain, like another process or a crash.
+    fn hold(repo: &Repo, line: &str) -> fs::File { repo.try_line_lock_file(line).unwrap().unwrap() }
+
+    fn setup() -> (Fx, String) {
+        let f = fx();
+        let base = snap(&f.repo, "main", "a.txt", "base");
+        f.repo.line_fork("main", "busy").unwrap();
+        (f, base)
+    }
+
+    #[test]
+    fn a_request_left_by_a_crashed_holder_is_applied_by_the_next_lock_taker() {
+        let (f, base) = setup();
+        let raw = hold(&f.repo, "busy");
+        let next = snap(&f.repo, "main", "a.txt", "next");
+        assert_eq!(queued(&f.repo, "busy"), 1);
+        assert_eq!(git_ref(&f.repo, "busy", "refs/heads/main").unwrap(), base);
+        drop(raw); // The holder exits without applying the queue.
+        assert_eq!(queued(&f.repo, "busy"), 1);
+        drop(f.repo.lock_line_workspace("busy").unwrap());
+        assert_eq!(git_ref(&f.repo, "busy", "refs/heads/main").unwrap(), next);
+        assert_eq!(queued(&f.repo, "busy"), 0);
+    }
+
+    #[test]
+    fn status_applies_the_queue_of_an_idle_line_and_never_waits_for_a_busy_one() {
+        let (f, _) = setup();
+        let raw = hold(&f.repo, "busy");
+        let next = snap(&f.repo, "main", "a.txt", "next");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| { f.repo.repair_pending_workspace("busy").unwrap(); tx.send(()).unwrap(); });
+            rx.recv_timeout(std::time::Duration::from_secs(30)).expect("status waited for the busy line");
+        });
+        assert_eq!(queued(&f.repo, "busy"), 1);
+        drop(raw);
+        f.repo.repair_pending_workspace("busy").unwrap();
+        assert_eq!(queued(&f.repo, "busy"), 0);
+        assert_eq!(git_ref(&f.repo, "busy", "refs/heads/main").unwrap(), next);
+    }
+
+    #[test]
+    fn a_corrupt_request_is_dropped_only_after_the_other_refs_are_synced() {
+        let (f, _) = setup();
+        let raw = hold(&f.repo, "busy");
+        let next = snap(&f.repo, "main", "a.txt", "next");
+        let bad = f.repo.ref_queue_dir("busy").join("00000000000000000000000000000000.json");
+        fs::write(&bad, b"{not json").unwrap();
+        drop(raw);
+        // A line whose Git mirror cannot be synced keeps every request, the corrupt one too.
+        let git = Path::new(&f.repo.get_line("busy").unwrap().unwrap().path).join(".git");
+        let moved = git.with_file_name("git-away");
+        fs::rename(&git, &moved).unwrap();
+        drop(f.repo.lock_line_workspace("busy").unwrap());
+        assert_eq!(queued(&f.repo, "busy"), 2);
+        fs::rename(&moved, &git).unwrap();
+        drop(f.repo.lock_line_workspace("busy").unwrap());
+        assert_eq!(queued(&f.repo, "busy"), 0);
+        assert!(!bad.exists());
+        assert_eq!(git_ref(&f.repo, "busy", "refs/heads/main").unwrap(), next);
+    }
+
+    #[test]
+    fn requests_for_a_closed_line_are_discarded() {
+        let (f, _) = setup();
+        let raw = hold(&f.repo, "busy");
+        snap(&f.repo, "main", "a.txt", "next");
+        assert_eq!(queued(&f.repo, "busy"), 1);
+        drop(raw);
+        f.repo.line_delete("busy", false).unwrap();
+        assert_eq!(queued(&f.repo, "busy"), 0);
+    }
+
+    #[test]
+    fn a_ref_closed_and_recreated_while_the_line_was_busy_gets_the_new_target() {
+        let f = fx();
+        let base = snap(&f.repo, "main", "a.txt", "base");
+        f.repo.line_fork("main", "doomed").unwrap();
+        let old = snap(&f.repo, "doomed", "b.txt", "doomed work");
+        f.repo.line_fork("main", "busy").unwrap();
+        assert_eq!(git_ref(&f.repo, "busy", "refs/heads/doomed").unwrap(), old);
+        let raw = hold(&f.repo, "busy");
+        f.repo.line_delete("doomed", false).unwrap();
+        f.repo.line_fork("main", "doomed").unwrap();
+        drop(raw);
+        drop(f.repo.lock_line_workspace("busy").unwrap());
+        assert_eq!(git_ref(&f.repo, "busy", "refs/heads/doomed").unwrap(), base);
+        assert_eq!(queued(&f.repo, "busy"), 0);
+    }
+
+    #[test]
+    fn applying_a_request_twice_changes_nothing_more() {
+        let (f, _) = setup();
+        let raw = hold(&f.repo, "busy");
+        let next = snap(&f.repo, "main", "a.txt", "next");
+        f.repo.queue_ref_request("busy", &["refs/heads/main"], &[]).unwrap();
+        drop(raw);
+        drop(f.repo.lock_line_workspace("busy").unwrap());
+        f.repo.queue_ref_request("busy", &["refs/heads/main"], &[]).unwrap();
+        drop(f.repo.lock_line_workspace("busy").unwrap());
+        assert_eq!(git_ref(&f.repo, "busy", "refs/heads/main").unwrap(), next);
+        assert_eq!(queued(&f.repo, "busy"), 0);
     }
 }

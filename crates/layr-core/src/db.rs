@@ -661,6 +661,20 @@ impl ProjectDb {
         })
     }
 
+    /// Run `f` over `0..total` in IMMEDIATE transactions of at most `per_tx` items on one
+    /// connection, so a large write never holds the writer lock for long. Earlier chunks stay
+    /// committed when one fails.
+    pub fn write_chunked(&self, total: usize, per_tx: usize, mut f: impl FnMut(&Transaction<'_>, std::ops::Range<usize>) -> Result<()>) -> Result<()> {
+        let mut conn = self.connect()?;
+        for start in (0..total).step_by(per_tx.max(1)) {
+            layr_objects::cost::inc(layr_objects::cost::Cost::SqlWriteTxns);
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            f(&tx, start..total.min(start + per_tx.max(1)))?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
     /// Execute a short IMMEDIATE write transaction (millisecond-transaction invariant).
     pub fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         layr_objects::cost::inc(layr_objects::cost::Cost::SqlWriteTxns);
@@ -675,6 +689,26 @@ impl ProjectDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_chunked_covers_every_item_once_in_bounded_transactions() {
+        let dir = std::env::temp_dir().join(format!("layr-db-chunks-{}", rand::random::<u64>()));
+        let db = ProjectDb::open(dir.join("meta.sqlite")).unwrap();
+        let mut seen = Vec::new();
+        db.write_chunked(1203, 500, |_, r| { seen.push(r); Ok(()) }).unwrap();
+        assert_eq!(seen, vec![0..500, 500..1000, 1000..1203]);
+        db.write_chunked(0, 500, |_, _| panic!("no transaction for no rows")).unwrap();
+        // A failed chunk stops the write and keeps the chunks before it.
+        db.write(|tx| Ok(tx.execute_batch("CREATE TABLE t(v INTEGER)")?)).unwrap();
+        let err = db.write_chunked(30, 10, |tx, r| {
+            if r.start == 20 { anyhow::bail!("stop") }
+            for v in r { tx.execute("INSERT INTO t VALUES(?1)", [v as i64])?; }
+            Ok(())
+        });
+        assert!(err.is_err());
+        assert_eq!(db.query_opt("SELECT COUNT(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), Some(20));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn synced_cache_entry_prefers_newer_and_clean_on_tie_and_shares_prune_bucket() {

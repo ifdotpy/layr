@@ -223,7 +223,7 @@ fn classify_layer_changes<B, C>(
     }
 }
 
-/// Stat cache rows per SQLite write transaction: a few milliseconds of writer lock each.
+/// Stat cache rows per write transaction: the shared writer lock is held for milliseconds, and a failed chunk only costs rehashing.
 const STAT_CACHE_TX_ROWS: usize = 500;
 
 fn trusted_device(root: &Path) -> Option<i64> {
@@ -864,25 +864,6 @@ impl Repo {
         Ok((file.mode, oid, keep_bytes.then_some(file.bytes), update))
     }
 
-    /// Delete `stale` and store `updates` in transactions of at most `STAT_CACHE_TX_ROWS` rows.
-    /// Rows are independent cache entries. Short transactions keep a large tree from holding
-    /// the project's SQLite writer lock, which every line shares (ADR-0002). A failed write only
-    /// costs rehashing later, so it stops at the first failure.
-    fn write_stat_cache(&self, line_name: &str, stale: &[String], updates: &[(String, StatEntry)]) {
-        let total = stale.len() + updates.len();
-        for start in (0..total).step_by(STAT_CACHE_TX_ROWS) {
-            let end = (start + STAT_CACHE_TX_ROWS).min(total);
-            let dels = &stale[start.min(stale.len())..end.min(stale.len())];
-            let ins = &updates[start.saturating_sub(stale.len())..end.saturating_sub(stale.len())];
-            let written = self.db.write(|tx| {
-                let mut del = tx.prepare_cached("DELETE FROM stat_cache WHERE line_name = ?1 AND path = ?2")?;
-                for p in dels { del.execute(params![line_name, p])?; }
-                Self::insert_stat_entries_tx(tx, line_name, ins)
-            });
-            if written.is_err() { break; }
-        }
-    }
-
     fn insert_stat_entries_tx(tx: &rusqlite::Transaction<'_>, line_name: &str, entries: &[(String, StatEntry)]) -> Result<()> {
         if entries.is_empty() { return Ok(()); }
         let mut stmt = tx.prepare_cached(
@@ -975,7 +956,12 @@ impl Repo {
         }
 
         let stale_paths: Vec<String> = stat_map.keys().filter(|k| !seen_git_paths.contains(*k)).cloned().collect();
-        if trusted_ctime { self.write_stat_cache(&line.name, &stale_paths, &stat_updates); }
+        let (dels, ins) = (&stale_paths, &stat_updates);
+        let _ = trusted_ctime.then(|| self.db.write_chunked(dels.len() + ins.len(), STAT_CACHE_TX_ROWS, |tx, r| {
+            let mut del = tx.prepare_cached("DELETE FROM stat_cache WHERE line_name = ?1 AND path = ?2")?;
+            for p in &dels[r.start.min(dels.len())..r.end.min(dels.len())] { del.execute(params![line.name, p])?; }
+            Self::insert_stat_entries_tx(tx, &line.name, &ins[r.start.saturating_sub(dels.len())..r.end.saturating_sub(dels.len())])
+        }));
         for (layer_name, cur_with_gl) in &mut scan.git {
             let head = line.layer_heads.get(layer_name);
             let (base_entries, head_has_conflicts) = heads.remove(layer_name).unwrap_or_default();
@@ -1015,30 +1001,6 @@ mod tests {
     use super::*;
     use crate::model::CommitOptions;
     use std::time::Instant;
-
-    #[test]
-    fn stat_cache_writes_split_into_short_transactions_without_losing_rows() {
-        let home = std::env::temp_dir().join(format!("layr2-stat-chunks-{}", uuid::Uuid::now_v7().simple()));
-        let repo = Repo::init(&home, "chunks").unwrap();
-        let entry = |i: usize| StatEntry {
-            dev: 1, ino: i as i64, size: i as i64, mtime_sec: 1, mtime_nsec: 0, ctime_sec: 1, ctime_nsec: 0,
-            mode: 0o644, git_oid: format!("{i:040x}"),
-        };
-        let n = STAT_CACHE_TX_ROWS * 2 + 7;
-        let first: Vec<_> = (0..n).map(|i| (format!("f{i}"), entry(i))).collect();
-        repo.write_stat_cache("main", &[], &first);
-        assert_eq!(repo.load_stat_cache("main", true).len(), n);
-        // One pass that deletes across a transaction boundary and adds rows after the deletes.
-        let stale: Vec<String> = (0..STAT_CACHE_TX_ROWS + 3).map(|i| format!("f{i}")).collect();
-        let more: Vec<_> = (0..5).map(|i| (format!("g{i}"), entry(10_000 + i))).collect();
-        repo.write_stat_cache("main", &stale, &more);
-        let rows = repo.load_stat_cache("main", true);
-        assert_eq!(rows.len(), n - stale.len() + more.len());
-        assert!(stale.iter().all(|p| !rows.contains_key(p)));
-        assert_eq!(rows["g4"], entry(10_004));
-        assert_eq!(rows[&format!("f{}", n - 1)], entry(n - 1));
-        let _ = fs::remove_dir_all(home);
-    }
 
     #[test]
     fn large_tree_2000_files_lazy_merge_rebase_sync_and_stat_cache_status() {

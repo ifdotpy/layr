@@ -681,3 +681,18 @@ fn every_public_cli_command_executes_a_real_cost_contract() {
         missing.join("\n  - ")
     );
 }
+
+/// The first `status` stores over 500 stat cache rows in short transactions, and a second `status` hits every one.
+#[test]
+fn first_status_stores_the_stat_cache_in_500_row_transactions() {
+    let (fx, created_sec) = setup_seeded_repo("cost-stat-chunks", 1200);
+    if !has_trusted_ctime(&fx) {
+        return;
+    }
+    wait_past_racy_ctime_window(created_sec);
+    // 1200 rows in one transaction would hold the project's only SQLite writer lock for all of them.
+    let (_, first) = fx.layr(&fx.main, ["status", "--json"]).measure().unwrap();
+    assert_cost!(first, { FilesHashed == 1200, SqlWriteTxns == 3 });
+    let (_, second) = fx.layr(&fx.main, ["status", "--json"]).measure().unwrap();
+    assert_cost!(second, { StatCacheHits == 1200, FilesHashed == 0, SqlWriteTxns == 0 });
+}

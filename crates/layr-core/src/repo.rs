@@ -4262,7 +4262,7 @@ impl Repo {
                 if let Some(&cur_oid) = cur_main_refs.get(own.as_str()) && restored_main_refs.get(own.as_str()) != Some(&cur_oid)
                     && Self::line_written_ref_oids_tx(tx, l, &own)?.contains(cur_oid)
                 {
-                    undone_owned.insert(own, cur_oid.to_owned());
+                    undone_owned.insert(own, HashSet::from([cur_oid.to_owned()]));
                 }
             }
             tx.execute("DELETE FROM refs", [])?;
@@ -4337,7 +4337,7 @@ impl Repo {
 
     /// Update selected refs, or reconcile all public refs after undo. Neither
     /// operation may reset the index, run a sibling's Git hooks, or require a mount.
-    fn sync_line_refs(&self, line_name: &str, names: &[&str], removed: &[(String, HashSet<String>)], extra_old: Option<&BTreeMap<String, String>>) -> Result<()> {
+    fn sync_line_refs(&self, line_name: &str, names: &[&str], removed: &[(String, HashSet<String>)], extra_old: Option<&BTreeMap<String, HashSet<String>>>) -> Result<()> {
         let _lock = self.lock_line_workspace(line_name)?;
         let Some(line) = self.get_line(line_name)? else { return Ok(()) };
         self.sync_line_refs_unlocked(&line, names, removed, false, extra_old)
@@ -4400,9 +4400,9 @@ impl Repo {
         Ok(oids)
     }
 
-    fn can_overwrite_mirror_ref(&self, name: &str, old: &str, extra_old: Option<&BTreeMap<String, String>>) -> Result<bool> {
+    fn can_overwrite_mirror_ref(&self, name: &str, old: &str, extra_old: Option<&BTreeMap<String, HashSet<String>>>) -> Result<bool> {
         if self.get_commit(old)?.is_none() { return Ok(false); }
-        if !name.starts_with("refs/heads/") || name == MAIN_REF || extra_old.and_then(|m| m.get(name)).map(String::as_str) == Some(old) {
+        if !name.starts_with("refs/heads/") || name == MAIN_REF || extra_old.and_then(|m| m.get(name)).is_some_and(|o| o.contains(old)) {
             return Ok(true);
         }
         let lines = self.list_lines()?;
@@ -4431,7 +4431,7 @@ impl Repo {
 
     pub(crate) fn sync_line_refs_unlocked(
         &self, line: &LineRecord, names: &[&str], removed: &[(String, HashSet<String>)],
-        allow_unborn_head: bool, extra_old: Option<&BTreeMap<String, String>>,
+        allow_unborn_head: bool, extra_old: Option<&BTreeMap<String, HashSet<String>>>,
     ) -> Result<()> {
         let line_name = line.name.as_str();
         Self::validate_line_name(line_name)?;
@@ -4503,7 +4503,7 @@ impl Repo {
     fn mirror_git_refs(
         &self, dg: &Path, scopes: &[&str], refs: &[RefRecord], prune: &[(String, HashSet<String>)],
         prune_absent_heads: Option<(&str, Option<&str>, &HashSet<&str>, &HashSet<String>)>,
-        extra_old: Option<&BTreeMap<String, String>>,
+        extra_old: Option<&BTreeMap<String, HashSet<String>>>,
     ) -> Result<()> {
         if refs.is_empty() && prune.is_empty() && prune_absent_heads.is_none() { return Ok(()); }
         let mut args = vec!["for-each-ref", "--format=%(refname) %(objectname)"];
