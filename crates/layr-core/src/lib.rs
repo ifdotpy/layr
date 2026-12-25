@@ -3903,15 +3903,16 @@ url = "git://example.com/repo.git"
     #[cfg(unix)]
     fn vfs_offline_accepts_managed_git_link_through_symlinked_home() {
         let real = tmp_home("vfs-offline-real");
-        let alias = real.with_file_name(format!("{}-alias", real.file_name().unwrap().to_string_lossy()));
-        std::os::unix::fs::symlink(&*real, &alias).unwrap();
+        // `remove_dir_all` on a symlink removes only the link, so dropping `alias` never touches `real`.
+        let alias = TempDir(real.with_file_name(format!("{}-alias", real.file_name().unwrap().to_string_lossy())));
+        std::os::unix::fs::symlink(&*real, &*alias).unwrap();
         let repo = Repo::init(&alias, "demo").unwrap();
         repo.line_new("live", None, None).unwrap();
         repo.db.write(|tx| { tx.execute("UPDATE lines SET mount_kind = 'fuse', is_attached = 1 WHERE name = 'live'", [])?; Ok(()) }).unwrap();
         let line = repo.get_line("live").unwrap().unwrap();
         let root = Path::new(&line.path);
         let mirror = repo.project_dir.join("git").join(format!("{}.git", line.storage_key()));
-        assert!(mirror.starts_with(&alias), "project dir must keep the symlinked spelling: {}", mirror.display());
+        assert!(mirror.starts_with(&*alias), "project dir must keep the symlinked spelling: {}", mirror.display());
         fs::create_dir_all(mirror.parent().unwrap()).unwrap();
         fs::rename(root.join(".git"), &mirror).unwrap();
         let relink = |target: &Path| {
@@ -3928,6 +3929,16 @@ url = "git://example.com/repo.git"
         fs::create_dir_all(&foreign).unwrap();
         relink(&foreign.join(format!("{}.git", line.storage_key())));
         assert!(repo.vfs_offline(&line), "link to a directory outside the project must be offline");
-        let _ = fs::remove_file(&alias);
+        // A foreign symlink that resolves to the mirror is still a foreign link.
+        std::os::unix::fs::symlink(&mirror, foreign.join("via.git")).unwrap();
+        relink(&foreign.join("via.git"));
+        assert!(repo.vfs_offline(&line), "foreign symlink to the mirror must be offline");
+        // A missing mirror still counts as online; a mirror that is itself a symlink does not.
+        let moved = real.join("moved.git");
+        fs::rename(&mirror, &moved).unwrap();
+        relink(&mirror);
+        assert!(!repo.vfs_offline(&line), "missing mirror must still count as online");
+        std::os::unix::fs::symlink(&moved, &mirror).unwrap();
+        assert!(repo.vfs_offline(&line), "mirror that is a symlink must be offline");
     }
 }
