@@ -22,6 +22,7 @@
 | `refs_and_tags` | `live_fuse_line_on_main_warns_with_age_and_detach_hint` | Landing `main` while an older FUSE line has `main` checked out preserves HEAD and warns with age plus detach/remount hints. |
 | `tracking_refs` | `git_push_preserves_transport_url_insteadof_consistently_with_lease_and_fetch` | git push preserves transport url insteadof consistently with lease and fetch |
 | `tracking_refs` | `git_tracking_refs_follow_confirmed_branches_without_touching_workspaces` | git tracking refs follow confirmed branches without touching workspaces |
+| `tracking_refs` | `rebase_onto_remote_ref_refuses_native_fetch_drift_and_reports_no_op` | Rebase onto `origin/main` refuses when a native `git fetch` moved it past Layr's copy, and says so when there is nothing to replay. |
 <!-- tests:end -->
 
 ## Code

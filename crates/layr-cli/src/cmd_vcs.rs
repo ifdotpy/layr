@@ -1055,6 +1055,12 @@ pub fn cmd_rebase(ctx: &CliCtx, onto: String, stop_on_conflicts: Option<bool>) -
     print_union_merged(&res.union_merged);
     for oid in &res.dropped_commits { println!("dropped {}: its change is already in {onto}", short_oid(oid)); }
     print_conflicts_kept("committed", &res.conflicted_paths, res.has_conflicts);
+    // `rebase_with` returns no base only when the line already contains `onto` and nothing moved.
+    if res.base_oid.is_none() {
+        let target = repo.resolve_single_rev(Some(&line), "main", &onto)?.map(|o| short_oid(&o)).unwrap_or_default();
+        println!("Already up to date: line '{line}' already contains {onto} ({target}); head stays at {}", short_oid(&res.commit_oid));
+        return Ok(());
+    }
     if res.has_conflicts { println!("Rebased onto {onto} -> {} with conflicts in: {}", short_oid(&res.commit_oid), res.conflicted_paths.join(", ")); }
     else { println!("Rebased cleanly -> {}", short_oid(&res.commit_oid)); }
     Ok(())

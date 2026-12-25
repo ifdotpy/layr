@@ -339,7 +339,7 @@ impl Repo {
         result
     }
 
-    fn line_git_dirs(&self, line: &LineRecord) -> Vec<PathBuf> {
+    pub(crate) fn line_git_dirs(&self, line: &LineRecord) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
         let mut seen = HashSet::new();
         let mut push = |p: PathBuf| {

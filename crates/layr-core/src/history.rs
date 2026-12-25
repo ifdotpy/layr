@@ -511,12 +511,14 @@ impl Repo {
         let head = self.get_line(name)?.and_then(|mut l| l.layer_heads.remove(layer));
         if current || head.is_some() { return Ok(head); }
 
-        self.db.read(|conn| {
+        let mut remote_ref: Option<(String, String)> = None;
+        let resolved = self.db.read(|conn| {
             let mut refs = conn.prepare("SELECT target_oid FROM refs WHERE layer=?1 AND name=?2")?;
             for candidate in [rev.to_owned(), format!("refs/heads/{rev}"), format!("refs/tags/{rev}"),
                               format!("refs/keep/{rev}"), format!("refs/layers/{layer}/heads/{rev}"),
                               format!("refs/remotes/{rev}")] {
-                if let Some(oid) = refs.query_row([layer, &candidate], |r| r.get(0)).optional()? {
+                if let Some(oid) = refs.query_row([layer, &candidate], |r| r.get::<_, String>(0)).optional()? {
+                    if candidate.starts_with("refs/remotes/") { remote_ref = Some((candidate, oid.clone())); }
                     return Ok(Some(oid));
                 }
             }
@@ -534,7 +536,30 @@ impl Repo {
                     crate::short_oid(a), crate::short_oid(&b));
             }
             Ok(first)
-        })
+        })?;
+        if let Some((name, oid)) = remote_ref {
+            self.check_remote_ref_matches_native_git(line.unwrap_or("main"), rev, &name, &oid)?;
+        }
+        Ok(resolved)
+    }
+
+    /// Layr records `refs/remotes/<remote>/<branch>` only on `layr fetch`/`layr pull`, while a
+    /// native `git fetch` in the line moves the same ref in its `.git`. When the two disagree,
+    /// either answer could be the one the user means, so refuse instead of picking one silently.
+    fn check_remote_ref_matches_native_git(&self, line_name: &str, rev: &str, ref_name: &str, layr_oid: &str) -> Result<()> {
+        let Some(line) = self.get_line(line_name)? else { return Ok(()) };
+        for dg in self.line_git_dirs(&line) {
+            if !dg.is_dir() { continue; }
+            let Some(native) = crate::git::resolve_git_ref_oid(&dg, ref_name) else { continue };
+            if native != layr_oid {
+                let remote = ref_name.strip_prefix("refs/remotes/").and_then(|r| r.split('/').next()).unwrap_or("<remote>");
+                bail!(
+                    "'{rev}' is ambiguous: Layr records {ref_name} at {} (last `layr fetch {remote}`), but Git in line '{line_name}' has it at {} (native `git fetch`); run `layr fetch {remote}` to update Layr's copy, or pass the commit hash",
+                    crate::short_oid(layr_oid), crate::short_oid(&native),
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Determine which layer owns `rel_path` (explicit override if provided, otherwise router).
