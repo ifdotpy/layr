@@ -1966,8 +1966,9 @@ impl Repo {
     fn sync_shared_refs(&self, dg: &Path, mode: Option<(&str, bool)>) {
         let prefix = "refs/remotes/";
         if let Err(e) = self.list_refs(Some("main"), None).and_then(|all_refs| {
-            let head = fs::read_to_string(dg.join("HEAD"))?;
-            let head_ref = head.trim().strip_prefix("ref: ");
+            let mg = crate::git_refs::MirrorGit::open(dg)?;
+            let head = mg.head_target()?;
+            let head_ref = head.as_deref();
             let wt_heads = Self::linked_worktree_heads(dg)?;
             let live: HashSet<&str> = all_refs.iter().map(|r| r.name.as_str()).collect();
             let (scopes, refs, absent): (&[&str], Vec<_>, Option<(&str, Option<&str>, &HashSet<&str>, &HashSet<String>)>) = match mode {
@@ -1980,7 +1981,7 @@ impl Repo {
                     }
                 }
             };
-            self.db.read(|conn| self.mirror_git_refs(conn, dg, scopes, &refs, &[], absent, None))
+            self.db.read(|conn| self.mirror_git_refs(conn, &mg, scopes, &refs, &[], absent, None))
         }) {
             eprintln!("warning: cannot reconcile shared refs in {}: {e:#}", dg.display());
         }
@@ -4310,9 +4311,12 @@ impl Repo {
             }
         }
         drop(ws_locks);
-        for name in unchanged_refs {
-            if let Err(e) = self.sync_line_refs(name, &[], &removed_sets, Some(&undone_owned)) {
-                eprintln!("warning: refs not updated in line '{name}': {e:#}");
+        if !unchanged_refs.is_empty() {
+            let conn = self.db.connect()?;
+            for name in unchanged_refs {
+                if let Err(e) = self.sync_line_refs_on(&conn, name, &[], &removed_sets, Some(&undone_owned)) {
+                    eprintln!("warning: refs not updated in line '{name}': {e:#}");
+                }
             }
         }
         Ok(entry)
@@ -4332,8 +4336,8 @@ impl Repo {
         }
     }
 
-    /// One SQLite connection and no Git process for the whole fan-out: the per-line cost is
-    /// a lock, two indexed reads and the ref files themselves.
+    /// One SQLite connection for the whole fan-out and no Git process (beyond one `git var` per
+    /// process for reflog identity): the per-line cost is a lock, two indexed reads and the ref files.
     fn mirror_refs_in_lines(&self, names: &[&str], removed: &[(String, HashSet<String>)]) {
         let listed = self.db.connect().and_then(|conn| {
             let mut stmt = conn.prepare("SELECT name FROM lines ORDER BY CASE WHEN name='main' THEN 0 ELSE 1 END, name")?;
@@ -4355,10 +4359,6 @@ impl Repo {
 
     /// Update selected refs, or reconcile all public refs after undo. Neither
     /// operation may reset the index, run a sibling's Git hooks, or require a mount.
-    fn sync_line_refs(&self, line_name: &str, names: &[&str], removed: &[(String, HashSet<String>)], extra_old: Option<&BTreeMap<String, String>>) -> Result<()> {
-        self.sync_line_refs_on(&self.db.connect()?, line_name, names, removed, extra_old)
-    }
-
     /// Re-read the line and the refs under the line's lock, even on a shared connection:
     /// each autocommit read sees the latest committed value, so a slower writer never
     /// regresses a mirror that a newer writer already updated.
@@ -4505,7 +4505,8 @@ impl Repo {
             bail!("not a Layr Git mirror");
         }
 
-        let head = crate::git_refs::read_head_target(&dg)?.unwrap_or_default();
+        let mg = crate::git_refs::MirrorGit::open(&dg)?;
+        let head = mg.head_target()?.unwrap_or_default();
         let own_ref = Self::line_attached_ref(line);
         let wt_heads = Self::linked_worktree_heads(&dg)?;
         let owned = |name: &str| Self::mirrorable_ref(name) && own_ref != name
@@ -4528,9 +4529,9 @@ impl Repo {
         }
         for (name, _) in removed {
             if refs.iter().any(|r| r.name == *name) || !Self::mirrorable_ref(name) { continue; }
-            if wt_heads.contains(name) && crate::git_refs::resolve_ref(&dg, name)?.is_some() {
+            if wt_heads.contains(name) && mg.resolve_ref(name)?.is_some() {
                 eprintln!("warning: preserving Git ref {name} in {} (checked out in a linked worktree)", dg.display());
-            } else if head.trim() == name && name != &own_ref && crate::git_refs::resolve_ref(&dg, name)?.is_some() {
+            } else if head.trim() == name && name != &own_ref && mg.resolve_ref(name)?.is_some() {
                 eprintln!("warning: preserving Git ref {name} in {} (checked out in HEAD)", dg.display());
             }
         }
@@ -4539,20 +4540,20 @@ impl Repo {
                 && !refs.iter().any(|r| r.name == *name)
         }).cloned().collect();
         refs.retain(|r| owned(&r.name));
-        self.mirror_git_refs(conn, &dg, names, &refs, &prune, None, extra_old)
+        self.mirror_git_refs(conn, &mg, names, &refs, &prune, None, extra_old)
     }
 
     /// One in-process read per mirror, including packed refs. An old tip outside
     /// Layr's history belongs to native Git. CAS protects concurrent updates.
     #[allow(clippy::too_many_arguments)]
     fn mirror_git_refs(
-        &self, conn: &rusqlite::Connection, dg: &Path, scopes: &[&str], refs: &[RefRecord], prune: &[(String, HashSet<String>)],
+        &self, conn: &rusqlite::Connection, mg: &crate::git_refs::MirrorGit<'_>, scopes: &[&str], refs: &[RefRecord], prune: &[(String, HashSet<String>)],
         prune_absent_heads: Option<(&str, Option<&str>, &HashSet<&str>, &HashSet<String>)>,
         extra_old: Option<&BTreeMap<String, String>>,
     ) -> Result<()> {
         if refs.is_empty() && prune.is_empty() && prune_absent_heads.is_none() { return Ok(()); }
-        crate::git_refs::ensure_files_backend(dg)?;
-        let owned = crate::git_refs::read_refs(dg, scopes)?;
+        let dg = mg.dir();
+        let owned = mg.read_refs(scopes)?;
         let current: BTreeMap<&str, &str> = owned.iter().map(|(n, o)| (n.as_str(), o.as_str())).collect();
         let mut edits = Vec::new();
         if let Some((own_ref, head_ref, live, wt_heads)) = prune_absent_heads {
@@ -4579,7 +4580,7 @@ impl Repo {
                 edits.push((r.name.as_str(), Some(r.target_oid.as_str()), old));
             }
         }
-        if !edits.is_empty() { crate::git::update_mirrors(dg, edits.into_iter()); }
+        mg.apply_edits(edits);
         Ok(())
     }
 

@@ -737,6 +737,9 @@ fn close_and_land_fanout_cost(label: &str, siblings: usize) -> [(usize, u64); 3]
     let main_tip = git_ref("main", "refs/heads/main").unwrap();
     assert!(names.iter().all(|n| git_ref(n, "refs/heads/main").as_deref() == Some(main_tip.as_str())), "land must move refs/heads/main in every sibling");
 
+    // Let the files `land` wrote age past the racy-ctime window, so `snap` sees the same stat
+    // cache state at every line count.
+    wait_past_racy_ctime_window(unix_now_secs());
     fs::write(fx.main.join("c.txt"), "c\n").unwrap();
     let before = log.count();
     let (_, snap_cost) = fx.layr(&fx.main, ["snap", "-m", "main"]).measure().unwrap();
@@ -746,9 +749,9 @@ fn close_and_land_fanout_cost(label: &str, siblings: usize) -> [(usize, u64); 3]
     [close, land, snap]
 }
 
-/// `close`, `land` and `snap` on `main` start the same number of Git processes and open SQLite
-/// the same number of times with 2 or 24 sibling lines: the ref fan-out into sibling `.git/` mirrors runs in
-/// process on one connection, not one `git` and one database open per line.
+/// `close`, `land` and `snap` on `main` keep Git spawns and SQLite opens constant from 2 to 24 lines.
+/// The ref fan-out into sibling `.git/` mirrors runs in process on one connection, not one `git`
+/// and one database open per line.
 #[test]
 #[cfg(unix)]
 fn close_and_land_spawn_constant_git_processes_across_line_count() {

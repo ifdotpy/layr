@@ -954,30 +954,6 @@ fn make_temp_git_bridge(pool: &ObjectPool) -> Result<PathBuf> {
 
 /// Use Git's ref locks and compare with the observed value, including packed
 /// refs. A zero old OID requires absence. A zero new OID removes the ref.
-/// Apply mirror edits `(name, new, old)` in process, each its own compare-and-swap, so one
-/// contended or conflicting ref never blocks unrelated updates. No Git process is spawned.
-pub(crate) fn update_mirrors<'a>(dg: &Path, edits: impl Iterator<Item = (&'a str, Option<&'a str>, &'a str)>) {
-    fn apply(dg: &Path, name: &str, new: Option<&str>, old: &str) -> Result<()> {
-        validate_strict_git_ref_name(name)?;
-        for path in [name, &format!("logs/{name}")] {
-            crate::Repo::ensure_no_symlink_ancestors(dg, path)?;
-            if dg.join(path).symlink_metadata().is_ok_and(|m| !m.is_file()) { bail!("invalid Git path {path}"); }
-        }
-        if fs::read_to_string(dg.join(name)).is_ok_and(|v| v.starts_with("ref:")) { bail!("symbolic ref {name}"); }
-        let old = if old.is_empty() && new.is_some() { GitOid::ZERO } else { GitOid::from_hex(old)? };
-        let new = new.map(GitOid::from_hex).transpose()?;
-        crate::git_refs::cas_update(dg, name, new, old)
-    }
-
-    if let Err(e) = crate::git_refs::ensure_files_backend(dg) {
-        eprintln!("warning: cannot update refs in {}: {e:#}", dg.display());
-        return;
-    }
-    for (name, new, old) in edits {
-        if let Err(e) = apply(dg, name, new, old) { eprintln!("warning: cannot mirror {name} in {}: {e:#}", dg.display()); }
-    }
-}
-
 struct TempDirGuard(PathBuf);
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
