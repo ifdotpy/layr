@@ -84,9 +84,9 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
                 "revset": { "type": "string" }, "author": { "type": "string" }, "since": { "type": "string" },
                 "until": { "type": "string" }, "grep": { "type": "string" }, "pickaxe": { "type": "string" }, "path": { "type": "string" },
                 "layer": { "type": "string" }, "limit": { "type": "integer" }, "cwd": { "type": "string" } } } },
-            { "name": "layr_run", "description": "Check edits with work. bg returns id. Read by id and cursor. compare REV/id. minimize substr. bisect GOOD..BAD.",
+            { "name": "layr_run", "description": "Check edits with work. bg returns id. Read by id and cursor; id+wait blocks until done (timeout secs caps it, then timed_out). compare REV/id. minimize substr. bisect GOOD..BAD.",
               "inputSchema": { "type": "object", "properties": {
-                "bg": { "type": "boolean" }, "id": { "type": "string" }, "wait": { "type": "boolean" },
+                "bg": { "type": "boolean" }, "id": { "type": "string" }, "wait": { "type": "boolean" }, "timeout": { "type": "number" },
                 "cursor": { "type": "integer" }, "cancel": { "type": "boolean" },
                 "artifact": { "type": "string" }, "compare": { "type": "string" },
                 "minimize": { "type": "string" }, "bisect": { "type": "string" }, "no_private": { "type": "boolean" },

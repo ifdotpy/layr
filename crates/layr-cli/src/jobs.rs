@@ -17,9 +17,12 @@ pub struct Control {
     /// Inspect a local attempt.
     #[arg(long, conflicts_with_all = ["rev", "check", "command", "work", "memo", "bisect"])]
     pub id: Option<String>,
-    /// Wait for completion.
+    /// Block until the run ends and exit with its code. Event-driven: returns as soon as it finishes.
     #[arg(long, requires = "id")]
     pub wait: bool,
+    /// Like --wait, but give up after SECS: report the live state with `timed_out` and exit 124.
+    #[arg(long, requires = "id", conflicts_with = "cancel", value_name = "SECS")]
+    pub timeout: Option<f64>,
     /// Stop the queued or running command and wait for cleanup.
     #[arg(long, requires = "id")]
     pub cancel: bool,
@@ -37,9 +40,19 @@ pub struct Control {
     pub minimize: Option<String>,
 }
 
+/// `layr run --id ID --timeout` exit code, as for `timeout(1)`. The JSON `timed_out` field is authoritative.
+pub const TIMEOUT_EXIT: i32 = 124;
+
 impl Control {
     pub fn experiment(&self) -> bool {
         (self.compare.is_some() && self.id.is_none()) || self.minimize.is_some()
+    }
+
+    /// `None`: do not wait. `Some(None)`: wait until done. `Some(Some(limit))`: wait at most `limit`.
+    pub fn wait_limit(&self) -> Result<Option<Option<std::time::Duration>>> {
+        let limit = self.timeout.map(std::time::Duration::try_from_secs_f64).transpose()
+            .map_err(|e| anyhow::anyhow!("invalid timeout: {e}"))?;
+        Ok((self.wait || limit.is_some()).then_some(limit))
     }
 }
 
@@ -56,8 +69,9 @@ fn launch(ctx: &CliCtx, opts: &UnifiedRunOptions) -> Result<Value> {
     serde_json::to_writer(input, opts)?;
     let mut line = String::new();
     BufReader::new(output).read_line(&mut line)?;
-    let ack: Value = serde_json::from_str(&line).context("worker exited before capturing input")?;
+    let mut ack: Value = serde_json::from_str(&line).context("worker exited before capturing input")?;
     if let Some(err) = ack["error"].as_str() { bail!("{err}"); }
+    if let Some(id) = ack["id"].as_str() { ack["next"] = json!([format!("layr run --id {id} --timeout 300")]); }
     Ok(ack)
 }
 
@@ -66,9 +80,9 @@ pub fn dispatch(ctx: &CliCtx, opts: UnifiedRunOptions) -> Result<Value> {
     let ctl = &opts.control;
     if let Some(id) = &ctl.id {
         let repo = ctx.open_repo()?;
-        let mut report = Job::inspect(&repo, id, ctl.wait, ctl.cancel, ctl.cursor, ctl.artifact.as_deref())?;
-        if let Some(base) = &ctl.compare {
-            let prior = Job::inspect(&repo, base, false, false, None, None)?;
+        let mut report = Job::inspect(&repo, id, ctl.wait_limit()?, ctl.cancel, ctl.cursor, ctl.artifact.as_deref())?;
+        if let Some(base) = &ctl.compare && report["timed_out"] != true {
+            let prior = Job::inspect(&repo, base, None, false, None, None)?;
             report["comparison"] = compare(&prior, &report);
         }
         return Ok(report);

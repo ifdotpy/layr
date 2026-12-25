@@ -175,6 +175,7 @@ impl Repo {
                     let _ = fs::remove_file(entry.path());
                     let _ = fs::remove_file(entry.path().with_extension("cancel"));
                     let _ = fs::remove_file(entry.path().with_extension("result"));
+                    let _ = fs::remove_file(entry.path().with_extension("result.tmp"));
                 }
                 continue;
             }

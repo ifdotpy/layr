@@ -88,6 +88,218 @@ fn reconnect_wait_stream_and_cancel() {
     fs::remove_dir_all(home).unwrap();
 }
 
+/// A fake run whose worker lock the test holds, so completion happens exactly when the test says.
+struct HeldRun { id: String, lock: fs::File }
+
+impl HeldRun {
+    fn new(repo: &layr_core::Repo, n: u8) -> Self {
+        let id = format!("run-{:032x}", 0xfeed_0000_u128 + u128::from(n));
+        let lock = fs::File::create_new(repo.project_dir.join(format!("runs/.{id}.log"))).unwrap();
+        lock.lock().unwrap();
+        Self { id, lock }
+    }
+    /// Commit a report the way the worker does: before it releases the lock.
+    fn commit(&self, repo: &layr_core::Repo, report: Value) {
+        repo.db.write(|tx| Ok(tx.execute("INSERT INTO run_logs(commit_oid, object_id, run_id, report) VALUES ('', '', ?1, ?2)",
+            rusqlite::params![self.id, report.to_string()])?)).unwrap();
+    }
+}
+
+fn exits_within(child: &mut std::process::Child, limit: Duration) -> bool {
+    let started = std::time::Instant::now();
+    while started.elapsed() < limit {
+        if child.try_wait().unwrap().is_some() { return true; }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+#[test]
+fn wait_returns_on_completion_and_timeout_keeps_the_run_alive() {
+    let home = std::env::temp_dir().join(format!("wait-{}", uuid::Uuid::now_v7()));
+    let repo = layr_core::Repo::init(&home, "demo").unwrap();
+    let root = home.join("projects/demo/lines/main");
+    let layr = |args: &[&str]| {
+        let mut c = Command::new(crate::support::layr_bin());
+        c.current_dir(&root).arg("--home").arg(&home).args(["--json", "run"]).args(args);
+        c
+    };
+    let cli = |args: &[&str]| -> (Option<i32>, Value) {
+        let out = layr(args).output().unwrap();
+        (out.status.code(), serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{args:?} {out:?}")))
+    };
+    let bg = |script: &str| -> String {
+        let (code, ack) = cli(&["--bg", "--", "sh", "-c", script]);
+        assert_eq!(code, Some(0), "{ack}");
+        let id = ack["id"].as_str().unwrap().to_string();
+        assert_eq!(ack["next"][0], format!("layr run --id {id} --timeout 300"));
+        id
+    };
+    fs::write(root.join("input"), "base").unwrap();
+    assert!(Command::new(crate::support::layr_bin()).current_dir(&root).arg("--home").arg(&home)
+        .args(["snap", "-m", "base"]).status().unwrap().success());
+    fs::create_dir_all(repo.project_dir.join("runs")).unwrap();
+
+    // Race: a report committed under the worker's lock is terminal, never `timed_out`.
+    let held = HeldRun::new(&repo, 1);
+    held.commit(&repo, json!({"state":"passed","exit_code":0}));
+    let (code, done) = cli(&["--id", &held.id, "--timeout", "0.05"]);
+    assert_eq!((code, done["state"].as_str(), done.get("timed_out")), (Some(0), Some("passed"), None), "{done}");
+    let fallback = HeldRun::new(&repo, 2);
+    fs::write(repo.project_dir.join(format!("runs/.{}.result", fallback.id)), r#"{"state":"failed","exit_code":7}"#).unwrap();
+    let (code, done) = cli(&["--id", &fallback.id, "--timeout", "0.05"]);
+    assert_eq!((code, done.get("timed_out")), (Some(7), None), "{done}");
+    // A fallback still being staged is not a result yet.
+    let staging = HeldRun::new(&repo, 4);
+    fs::write(repo.project_dir.join(format!("runs/.{}.result.tmp", staging.id)), r#"{"state":"fai"#).unwrap();
+    let (code, live) = cli(&["--id", &staging.id, "--timeout", "0.05"]);
+    assert_eq!((code, live["timed_out"].as_bool()), (Some(124), Some(true)), "{live}");
+    let (code, live) = cli(&["--id", &staging.id]);
+    assert_eq!((code, live["state"].as_str()), (Some(0), Some("queued")), "{live}");
+
+    // Latency: both waiters are already blocked; release wakes them, with no polling interval.
+    let pending = HeldRun::new(&repo, 3);
+    let (code, live) = cli(&["--id", &pending.id, "--timeout", "0.05"]);
+    assert_eq!((code, live["timed_out"].as_bool(), live["state"].as_str()), (Some(124), Some(true), Some("queued")), "{live}");
+    let mut waiters: Vec<_> = [&["--timeout", "120"][..], &["--wait"]].iter()
+        .map(|w| layr(&[&["--id", pending.id.as_str()][..], w].concat()).stdout(Stdio::piped()).spawn().unwrap()).collect();
+    // Under load a waiter may still be starting; it must be blocked, not finished.
+    std::thread::sleep(Duration::from_secs(2));
+    for w in &mut waiters { assert!(w.try_wait().unwrap().is_none(), "returned before completion"); }
+    pending.commit(&repo, json!({"state":"failed","exit_code":5}));
+    pending.lock.unlock().unwrap();
+    for w in &mut waiters {
+        assert!(exits_within(w, Duration::from_secs(1)), "completion to return took over 1 s");
+        assert_eq!(w.wait().unwrap().code(), Some(5));
+    }
+
+    // Real runs: success, the stored result when already finished, and failure codes.
+    let ok = bg("sleep 1; exit 0");
+    let (code, done) = cli(&["--id", &ok, "--timeout", "60"]);
+    assert_eq!((code, done["state"].as_str(), done.get("timed_out")), (Some(0), Some("passed"), None), "{done}");
+    for args in [&["--id", ok.as_str(), "--wait"][..], &["--id", ok.as_str(), "--timeout", "30"], &["--id", ok.as_str(), "--timeout", "0"]] {
+        let (code, again) = cli(args);
+        assert_eq!((code, again["exit_code"].as_i64(), again.get("timed_out")), (Some(0), Some(0), None), "{again}");
+    }
+    let bad = bg("echo boom; exit 3");
+    let (code, failed) = cli(&["--id", &bad, "--timeout", "60", "--cursor", "0"]);
+    assert_eq!((code, failed["state"].as_str(), failed["log"].as_str()), (Some(3), Some("failed"), Some("boom\n")), "{failed}");
+    let own = bg("exit 124");
+    let (code, own) = cli(&["--id", &own, "--timeout", "60"]);
+    assert_eq!((code, own["state"].as_str(), own.get("timed_out")), (Some(124), Some("failed"), None), "{own}");
+
+    // Repeat after 124 until the run ends.
+    let later = bg("sleep 2; exit 6");
+    let mut expiries = 0;
+    let last = loop {
+        let (code, report) = cli(&["--id", &later, "--timeout", "0.4"]);
+        if code != Some(124) { break (code, report); }
+        assert_eq!(report["timed_out"], true);
+        expiries += 1;
+        assert!(expiries < 200, "never finished");
+    };
+    assert!(expiries > 0);
+    assert_eq!((last.0, last.1["state"].as_str(), last.1.get("timed_out")), (Some(6), Some("failed"), None), "{}", last.1);
+
+    // Timeout keeps the run alive and skips work that needs a finished run.
+    let slow = bg("echo started; sleep 30");
+    let started = std::time::Instant::now();
+    let (code, pending) = cli(&["--id", &slow, "--timeout", "0.3"]);
+    assert!(started.elapsed() < Duration::from_secs(20), "waited for the run instead of the timeout");
+    assert_eq!((code, pending["timed_out"].as_bool()), (Some(124), Some(true)), "{pending}");
+    assert!(matches!(pending["state"].as_str(), Some("queued" | "running")), "{pending}");
+    assert!(pending.get("exit_code").is_none());
+    let (code, partial) = cli(&["--id", &slow, "--timeout", "0.1", "--artifact", "report"]);
+    assert_eq!((code, partial["timed_out"].as_bool(), partial.get("log")), (Some(124), Some(true), None), "{partial}");
+    let (code, partial) = cli(&["--id", &slow, "--timeout", "0.1", "--compare", &ok]);
+    assert_eq!((code, partial.get("comparison")), (Some(124), None), "{partial}");
+    let (code, partial) = cli(&["--id", &slow, "--timeout", "0.1", "--cursor", "0"]);
+    assert_eq!((code, partial["log"].is_string()), (Some(124), true), "{partial}");
+    let (_, status) = cli(&["--id", &slow]);
+    assert!(status.get("timed_out").is_none(), "{status}");
+
+    // --cancel always waits for cleanup, so a timeout is rejected before any side effect.
+    let out = layr(&["--id", &slow, "--cancel", "--timeout", "1"]).output().unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(matches!(cli(&["--id", &slow]).1["state"].as_str(), Some("queued" | "running")));
+    assert_eq!(cli(&["--id", &slow, "--cancel"]).1["state"], "cancelled");
+    let (code, cancelled) = cli(&["--id", &slow, "--timeout", "5"]);
+    assert_eq!((code, cancelled["state"].as_str(), cancelled.get("timed_out")), (Some(1), Some("cancelled"), None), "{cancelled}");
+    let lost = "run-0123456789abcdef0123456789abcdee";
+    fs::write(repo.project_dir.join(format!("runs/.{lost}.log")), "partial").unwrap();
+    let (code, gone) = cli(&["--id", lost, "--timeout", "5"]);
+    assert_eq!((code, gone["state"].as_str(), gone.get("timed_out")), (Some(1), Some("lost"), None), "{gone}");
+
+    for args in [&["--timeout", "1", "--", "true"][..], &["--id", &ok, "--timeout=-1"], &["--id", &ok, "--timeout=NaN"],
+        &["--id", &ok, "--timeout=inf"], &["--id", &ok, "--timeout", "x"]] {
+        let out = layr(args).output().unwrap();
+        assert!(!out.status.success(), "{args:?} {out:?}");
+    }
+    drop((held, fallback, staging));
+    fs::remove_dir_all(home).unwrap();
+}
+
+/// Threads and descriptors of a live process.
+fn usage(pid: u32) -> (usize, usize) {
+    if cfg!(target_os = "linux") {
+        let count = |d: &str| fs::read_dir(format!("/proc/{pid}/{d}")).unwrap().count();
+        return (count("task"), count("fd"));
+    }
+    let lines = |cmd: &mut Command| String::from_utf8(cmd.output().unwrap().stdout).unwrap().lines().count();
+    (lines(Command::new("ps").args(["-M", "-p", &pid.to_string()])), lines(Command::new("lsof").args(["-n", "-P", "-p", &pid.to_string()])))
+}
+
+#[test]
+fn mcp_timeouts_reuse_one_waiter_per_run() {
+    use std::io::BufRead;
+    let home = std::env::temp_dir().join(format!("mcp-wait-{}", uuid::Uuid::now_v7()));
+    let _repo = layr_core::Repo::init(&home, "demo").unwrap();
+    let root = home.join("projects/demo/lines/main");
+    fs::write(root.join("input"), "base").unwrap();
+    assert!(Command::new(crate::support::layr_bin()).current_dir(&root).arg("--home").arg(&home)
+        .args(["snap", "-m", "base"]).status().unwrap().success());
+    let mut server = Command::new(crate::support::layr_bin()).current_dir(&root).arg("--home").arg(&home)
+        .args(["mcp", "serve"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let (mut input, mut output) = (server.stdin.take().unwrap(), std::io::BufReader::new(server.stdout.take().unwrap()));
+    let mut call = |mut args: Value| -> Result<Value, String> {
+        args["cwd"] = json!(root);
+        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"layr_run","arguments":args}})).unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap().to_string();
+        if reply["result"]["isError"] == true { Err(text) } else { Ok(serde_json::from_str(&text).unwrap()) }
+    };
+    let slow = call(json!({"bg":true,"command":["sh","-c","sleep 30"]})).unwrap()["id"].as_str().unwrap().to_string();
+    let expire = |call: &mut dyn FnMut(Value) -> Result<Value, String>, timeout: f64| {
+        let report = call(json!({"id":slow,"timeout":timeout})).unwrap();
+        assert_eq!(report["timed_out"], true, "{report}");
+    };
+    assert_eq!(call(json!({"id":slow})).unwrap().get("timed_out"), None);
+    let base = usage(server.id());
+    for _ in 0..4 { expire(&mut call, 0.0); }
+    assert_eq!(usage(server.id()), base, "a zero timeout must not start a waiter");
+    expire(&mut call, 0.05);
+    let waiting = usage(server.id());
+    assert_eq!(waiting, (base.0 + 1, base.1 + 1), "one waiter thread and descriptor per live run");
+    for _ in 0..12 { expire(&mut call, 0.05); }
+    assert_eq!(usage(server.id()), waiting, "repeated timeouts must reuse the waiter");
+    assert!(call(json!({"id":slow,"timeout":-1})).is_err());
+    assert!(call(json!({"id":slow,"cancel":true,"timeout":1})).is_err());
+    assert_eq!(call(json!({"id":slow,"cancel":true})).unwrap()["state"], "cancelled");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let settled = |u: (usize, usize)| u.0 <= base.0 && u.1 <= base.1;
+    while !settled(usage(server.id())) && std::time::Instant::now() < deadline { std::thread::sleep(Duration::from_millis(50)); }
+    assert!(settled(usage(server.id())), "the waiter must exit with its run: {:?} vs {base:?}", usage(server.id()));
+    // Runs share the FIFO lease, so this one starts only after the cancelled run released it.
+    let quick = call(json!({"bg":true,"command":["sh","-c","sleep 0.5; exit 4"]})).unwrap()["id"].as_str().unwrap().to_string();
+    let done = call(json!({"id":quick,"timeout":60})).unwrap();
+    assert_eq!((done["exit_code"].as_i64(), done.get("timed_out")), (Some(4), None), "{done}");
+    drop(input);
+    server.wait().unwrap();
+    fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn failed_attempts_keep_only_public_outputs_and_compare_matched_measurements() {
     let home = std::env::temp_dir().join(format!("compare-{}", uuid::Uuid::now_v7()));
