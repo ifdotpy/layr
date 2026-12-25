@@ -6,7 +6,7 @@ Implementation of the Layr v2 architecture ([`docs/adr/0001`–`0009`](adr/READM
 
 | Crate | Role |
 |---|---|
-| `layr-objects` | BLAKE3/SHA-1 content-addressed object pool, ChaCha20-Poly1305 AEAD + X25519 private layer keys, native Git loose codec, reflink helpers, cross-project GC |
+| `layr-objects` | BLAKE3/SHA-1 content-addressed object pool, ChaCha20-Poly1305 AEAD + X25519 private layer keys, native Git loose and pack codec, reflink helpers, cross-project GC |
 | `layr-core` | Per-project SQLite WAL metadata, independent stacked layer DAGs (`main` = Git SHA-1, `private` = encrypted), commit-message leak guard, 3-way merge with first-class conflicts, revsets, atomic `op_log`/`undo`, local lines, O(dirty) overlap radar, native `.git/` interop |
 | `layr-vfs-core` | Shared cross-OS LayrFS engine: `Arc`-shared `TreeCache`, generational `InodeSlab` (`nlookup` refcounting), 1-ms stacked `EpochManager`, CRC32 `MetadataJournal`, stable `ReaddirCache` cursors, bounded `FdCache`, deterministic `MtimePolicy`, `OverlapRegistry`, `FsMonitorLog`, `ProjectVfs` |
 | `layr-vfs-fskit` | macOS 27 FSKit C ABI staticlib (`liblayr_vfs_fskit.a`) + bridging header (`include/layr_vfs_fskit.h`) + thin Swift shim (`swift/LayrFS2Shim.swift`) |

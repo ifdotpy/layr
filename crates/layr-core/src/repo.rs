@@ -4644,9 +4644,9 @@ impl Repo {
         let short_branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
         let remote_ref = if branch.starts_with("refs/") { branch.to_string() } else { format!("refs/heads/{short_branch}") };
         let fetch = || {
-            let (tip, imported) = git_fetch_public(&self.pool, remote_url, &remote_ref)?;
-            let indexed = self.index_git_history(layer_name, &[tip], true)?;
-            Ok((tip, (tip, imported.len(), indexed)))
+            let (tip, import) = git_fetch_public(&self.pool, remote_url, &remote_ref)?;
+            let indexed = self.index_git_history_scanned(layer_name, &[tip], true, &import.clean_blobs)?;
+            Ok((tip, (tip, import.imported.len(), indexed)))
         };
         if layer_name == "main" && let Some(remote) = remote_name {
             return self.exchange_git_branch(remote, short_branch, Some(&remote_ref), |_| fetch());
@@ -4712,9 +4712,21 @@ impl Repo {
     }
 
     pub fn import_from_git_dir(&self, git_dir: &Path, ref_name: &str) -> Result<GitOid> {
+        self.import_git_dir_into_main(git_dir, ref_name, false)
+    }
+
+    /// [`Self::import_from_git_dir`] for a project created under `guard`: the project stays
+    /// invisible until the caller commits the guard, and dropping the guard after a failure
+    /// deletes it, so the main line's files can be written in place without per-file staging.
+    pub fn import_new_project_from_git(&self, git_dir: &Path, ref_name: &str, guard: &CloneProjectGuard) -> Result<GitOid> {
+        if guard.project != self.project || !guard.owns_dir() { bail!("clone reservation for project '{}' is no longer valid", self.project); }
+        self.import_git_dir_into_main(git_dir, ref_name, true)
+    }
+
+    fn import_git_dir_into_main(&self, git_dir: &Path, ref_name: &str, reserved: bool) -> Result<GitOid> {
         let tip = GitOid::from_hex(&Self::run_git_stdout("--git-dir", git_dir, &["rev-parse", ref_name])?)?;
-        import_git_dir_objects(git_dir, &self.pool, &tip)?;
-        self.index_git_history("main", &[tip], true)?;
+        let import = import_git_dir_objects(git_dir, &self.pool, &tip)?;
+        self.index_git_history_scanned("main", &[tip], true, &import.clean_blobs)?;
         self.set_ref("main", "refs/heads/main", &tip.to_hex(), false)?;
         let local_origin = |extra: &[&str]| {
             let out = crate::git::clean_git_cmd().arg("--git-dir").arg(git_dir)
@@ -4753,10 +4765,12 @@ impl Repo {
             }
         }
         if let Some(mut line) = self.get_line("main")? {
+            if line.mount_kind != "native" { bail!("cannot import Git history into main line with mount kind '{}'", line.mount_kind); }
+            let _ws_lock = self.lock_line_workspace("main")?;
             line.layer_heads.insert("main".to_string(), tip.to_hex());
             self.update_line_main_head(&line, &tip.to_hex())?;
-            self.materialize_line_layers(&line)?;
-            self.refresh_line_git("main")?;
+            if reserved { self.materialize_fresh_line_layers(&line)?; } else { self.materialize_line_layers(&line)?; }
+            self.refresh_line_git_unlocked("main")?;
         }
         Ok(tip)
     }
@@ -4773,8 +4787,8 @@ impl Repo {
             _ => Self::run_git_stdout("-C", git_dir, &["remote", "get-url", "origin"]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         };
         let layer = self.create_git_layer(name, patterns, resolved_remote)?;
-        import_git_dir_objects(&resolved_git_dir, &self.pool, &tip)?;
-        self.index_git_history(name, &[tip], true)?;
+        let import = import_git_dir_objects(&resolved_git_dir, &self.pool, &tip)?;
+        self.index_git_history_scanned(name, &[tip], true, &import.clean_blobs)?;
         let tip_hex = tip.to_hex();
         self.set_ref(name, &format!("refs/layers/{name}/heads/main"), &tip_hex, false)?;
         Ok((layer, tip_hex))
@@ -4808,6 +4822,11 @@ impl Repo {
     /// Imports follow the reachable DAG, including gaps under indexed tips. An explicit batch
     /// (e.g. a depth-limited snapshot) only rechecks the requested commits and their conflicts.
     fn index_git_history(&self, layer_name: &str, roots: &[GitOid], follow_parents: bool) -> Result<usize> {
+        self.index_git_history_scanned(layer_name, roots, follow_parents, &HashSet::new())
+    }
+
+    /// `clean_blobs` were checked for conflict markers during import and are not read again.
+    fn index_git_history_scanned(&self, layer_name: &str, roots: &[GitOid], follow_parents: bool, clean_blobs: &HashSet<GitOid>) -> Result<usize> {
         let mut conn = self.db.connect()?;
         let read = conn.transaction()?;
         let mut lookup = read.prepare("SELECT parents_json, tree_id, conflict_paths_json FROM commits WHERE oid = ?1")?;
@@ -4839,7 +4858,7 @@ impl Repo {
                     Ok((GitObjKind::Commit, raw)) => raw,
                     Ok((kind, _)) => bail!("expected Git commit {oid}, got {kind:?}"),
                     // A shallow repository may legitimately end at an absent parent.
-                    Err(_) if !requested.contains(&oid) && !self.pool.git_path(&oid).try_exists()? => continue,
+                    Err(_) if !requested.contains(&oid) && !self.pool.git_object_exists(&oid)? => continue,
                     Err(e) => return Err(e),
                 };
                 let gc = decode_git_commit(&raw).with_context(|| format!("decode Git commit {oid}"))?;
@@ -4866,11 +4885,15 @@ impl Repo {
                         }
                     }
                 }
-                for (path, entry) in candidates {
-                    if let Some((boid, 0o100644 | 0o100755)) = entry
-                        && (follow_parents || self.pool.has_git(&boid))
-                        && contains_conflict_markers(&self.pool.get_git_object(&boid)?.1)
-                    { conflict_paths.push(String::from_utf8(path).unwrap_or_else(|_| Self::LEGACY_UNSCOPED_CONFLICT.into())); }
+                // Read the changed blobs in parallel; a root commit lists its whole tree.
+                let candidates: Vec<_> = candidates.into_iter().collect();
+                let flagged = candidates.par_iter().map(|(_, entry)| -> Result<bool> {
+                    let Some((boid, 0o100644 | 0o100755)) = *entry else { return Ok(false) };
+                    if clean_blobs.contains(&boid) { return Ok(false); }
+                    Ok((follow_parents || self.pool.has_git(&boid)) && contains_conflict_markers(&self.pool.get_git_object(&boid)?.1))
+                }).collect::<Result<Vec<bool>>>()?;
+                for ((path, _), hit) in candidates.into_iter().zip(flagged) {
+                    if hit { conflict_paths.push(String::from_utf8(path).unwrap_or_else(|_| Self::LEGACY_UNSCOPED_CONFLICT.into())); }
                 }
             }
             let paths = serde_json::to_string(&conflict_paths)?;
@@ -5114,3 +5137,94 @@ pub(crate) fn same_fs_dev(a: &Path, b: &Path) -> bool {
 }
 #[cfg(not(unix))]
 pub(crate) fn same_fs_dev(_a: &Path, _b: &Path) -> bool { true }
+
+/// A bulk import scans blobs for conflict markers while packing them, and indexing trusts that scan.
+#[test]
+fn packed_git_import_flags_committed_conflict_markers() -> Result<()> {
+    let home = std::env::temp_dir().join(format!("layr-packed-import-{}", uuid::Uuid::now_v7()));
+    let src = home.join("src");
+    fs::create_dir_all(&src)?;
+    let git = |args: &[&str]| -> Result<String> {
+        let out = crate::git::clean_git_cmd().current_dir(&src).args(args)
+            .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@example.com").output()?;
+        if !out.status.success() { bail!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr)); }
+        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    };
+    git(&["init", "-q", "-b", "main"])?;
+    for i in 0..120 { fs::write(src.join(format!("f{i}.txt")), format!("file {i}\n"))?; }
+    fs::write(src.join("merge.txt"), "<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n")?;
+    git(&["add", "-A"])?;
+    git(&["commit", "-q", "-m", "conflicted"])?;
+    let conflicted = git(&["rev-parse", "HEAD"])?;
+    fs::write(src.join("merge.txt"), "a\n")?;
+    git(&["commit", "-q", "-am", "resolved"])?;
+
+    let repo = Repo::init(home.join("layr"), "imp")?;
+    let tip = repo.import_from_git_dir(&src.join(".git"), "HEAD")?;
+    assert_eq!(repo.pool.get_git_object(&GitOid::from_hex(&conflicted)?)?.0, GitObjKind::Commit);
+    assert!(!repo.pool.git_path(&tip).exists(), "a bulk import must be packed, not loose");
+    assert!(repo.get_commit(&conflicted)?.context("conflicted commit")?.has_conflicts);
+    assert!(!repo.get_commit(&tip.to_hex())?.context("tip commit")?.has_conflicts);
+    let _ = fs::remove_dir_all(&home);
+    Ok(())
+}
+
+#[cfg(test)]
+fn git_test_repo(dir: &Path, files: usize) -> Result<impl Fn(&[&str]) -> Result<String> + '_> {
+    fs::create_dir_all(dir)?;
+    let git = move |args: &[&str]| -> Result<String> {
+        let out = crate::git::clean_git_cmd().current_dir(dir).args(args)
+            .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@example.com").output()?;
+        if !out.status.success() { bail!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr)); }
+        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    };
+    git(&["init", "-q", "-b", "main"])?;
+    for i in 0..files { fs::write(dir.join(format!("f{i}.txt")), format!("file {i}\n"))?; }
+    git(&["add", "-A"])?;
+    git(&["commit", "-q", "-m", "files"])?;
+    Ok(git)
+}
+
+/// A source repository that lost a reachable object is refused on the loose and packed paths.
+#[test]
+fn git_import_fails_closed_when_a_source_object_is_missing() -> Result<()> {
+    let home = std::env::temp_dir().join(format!("layr-missing-import-{}", uuid::Uuid::now_v7()));
+    for (name, files) in [("small", 3), ("bulk", 150)] {
+        let src = home.join(name);
+        let git = git_test_repo(&src, files)?;
+        let blob = git(&["rev-parse", "HEAD:f1.txt"])?;
+        fs::remove_file(src.join(".git/objects").join(&blob[..2]).join(&blob[2..]))?;
+        let repo = Repo::init(home.join(format!("layr-{name}")), "imp")?;
+        let err = format!("{:#}", repo.import_from_git_dir(&src.join(".git"), "HEAD").unwrap_err());
+        assert!(err.contains(&blob), "{name}: {err}");
+    }
+    let _ = fs::remove_dir_all(&home);
+    Ok(())
+}
+
+/// A failure while writing a new project's files leaves no project behind.
+#[test]
+fn failed_new_project_import_leaves_no_project() -> Result<()> {
+    let home = std::env::temp_dir().join(format!("layr-failed-import-{}", uuid::Uuid::now_v7()));
+    let src = home.join("src");
+    let git = git_test_repo(&src, 150)?;
+    // No filesystem accepts a 300-byte name, so writing the line fails partway through.
+    let oid = git(&["rev-parse", "HEAD:f0.txt"])?;
+    git(&["update-index", "--add", "--cacheinfo", &format!("100644,{oid},{}.txt", "n".repeat(300))])?;
+    git(&["commit", "-q", "-m", "long name"])?;
+    let layr_home = home.join("layr");
+    {
+        let guard = CloneProjectGuard::reserve(&layr_home, "imp")?;
+        let repo = Repo::init_reserved(&layr_home, "imp", &guard)?;
+        let err = repo.import_new_project_from_git(&src.join(".git"), "HEAD", &guard).unwrap_err();
+        let from_write = err.chain().filter_map(|e| e.downcast_ref::<std::io::Error>())
+            .any(|e| e.kind() == std::io::ErrorKind::InvalidFilename);
+        assert!(from_write, "the failure must come from writing files: {err:#}");
+    }
+    assert!(!layr_home.join("projects/imp").exists(), "a failed import must remove the project");
+    assert!(Repo::open(&layr_home, "imp").is_err());
+    let _ = fs::remove_dir_all(&home);
+    Ok(())
+}

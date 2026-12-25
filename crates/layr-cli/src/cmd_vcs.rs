@@ -22,14 +22,20 @@ pub fn cmd_init(ctx: &CliCtx, name: Option<String>, from_git: Option<PathBuf>) -
         from_git.as_deref().and_then(|p| p.file_name()).or_else(|| ctx.cwd.file_name())
             .map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "project".to_string())
     });
-    let repo = Repo::init(&ctx.home, &project_name)?;
+    // An import reserves the project: until it succeeds no command opens it, and a failure removes it.
+    let guard = from_git.is_some().then(|| layr_core::CloneProjectGuard::reserve(&ctx.home, &project_name)).transpose()?;
+    let repo = match &guard {
+        Some(g) => Repo::init_reserved(&ctx.home, &project_name, g)?,
+        None => Repo::init(&ctx.home, &project_name)?,
+    };
     #[cfg(target_os = "macos")]
     crate::host_vfs::ensure_fskit_manifest(&repo)?;
     let main_line = repo.get_line(layr_core::MAIN_LAYER)?.ok_or_else(|| anyhow!("main line missing after init"))?;
-    if let Some(git_src) = from_git {
+    if let (Some(git_src), Some(guard)) = (from_git, guard) {
         let git_dir = if git_src.join(".git").is_dir() { git_src.join(".git") } else { git_src.clone() };
         if !git_dir.is_dir() { bail!("git repository not found at {}", git_src.display()); }
-        let oid = repo.import_from_git_dir(&git_dir, "HEAD")?;
+        let oid = repo.import_new_project_from_git(&git_dir, "HEAD", &guard)?;
+        guard.commit();
         let (uncommitted, gitignored) = if git_src.join(".git").is_dir() { scan_git_working_tree_unimported(&git_src) } else { (Vec::new(), Vec::new()) };
         if ctx.json {
             return ctx.emit_json(&serde_json::json!({

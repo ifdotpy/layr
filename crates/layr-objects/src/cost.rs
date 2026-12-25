@@ -40,6 +40,8 @@ define_costs! {
     ObjectBytesWritten,
     ObjectsDeduped,
     ObjectReads,
+    GitPacksWritten,
+    GitObjectsPacked,
     // Reflink / copy fallback (layr-objects/src/reflink.rs)
     ReflinkFiles,
     ReflinkDirs,

@@ -26,7 +26,7 @@ pub use conflict::{
 pub use db::ProjectDb;
 pub use git::{
     git_fetch_public, git_ls_remote_oid, git_push_public, git_push_public_with_lease,
-    import_git_dir_objects, import_git_objects_batch, GitPushOutcome,
+    import_git_dir_objects, import_git_objects_batch, GitImport, GitPushOutcome,
 };
 pub use history::{normalize_repo_path, RawFileAtRev};
 pub use layer::{unlock_peer_layers, LayerRouter, MAIN_LAYER};

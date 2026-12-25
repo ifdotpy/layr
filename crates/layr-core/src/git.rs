@@ -3,7 +3,8 @@
 //! Because `Layer("main")` stores canonical Git SHA-1 blobs, trees, and commits in
 //! `~/.layr/objects/git/`, a Line's native `.git/` directory needs only `HEAD`, `refs/`,
 //! `config` (`core.splitIndex`, `core.checkStat=minimal`), and `objects/info/alternates`
-//! pointing at `~/.layr/objects/git` — zero pack duplication and zero private-layer leakage!
+//! pointing at `~/.layr/objects/git` (loose objects plus bulk-import packs in `pack/`), with no
+//! per-line object copies and no private-layer leakage.
 
 use anyhow::{anyhow, bail, Context, Result};
 use layr_objects::{GitObjKind, GitOid, ObjectPool};
@@ -724,7 +725,7 @@ pub fn git_fetch_public(
     pool: &ObjectPool,
     remote_url: &str,
     remote_ref: &str,
-) -> Result<(GitOid, Vec<GitOid>)> {
+) -> Result<(GitOid, GitImport)> {
     let tmp = make_temp_git_bridge(pool)?;
     let _guard = TempDirGuard(tmp.clone());
 
@@ -741,13 +742,21 @@ pub fn git_fetch_public(
     Ok((tip, imported))
 }
 
+/// Objects copied by [`import_git_dir_objects`].
+#[derive(Debug, Default)]
+pub struct GitImport {
+    pub imported: Vec<GitOid>,
+    /// Imported blobs already found free of conflict markers while their bodies were in memory.
+    pub clean_blobs: HashSet<GitOid>,
+}
+
 /// Import reachable canonical Git objects starting at `tip` from any existing `.git` directory
 /// into `pool`. Used both by `git_fetch_public` and `layr init --from-git`.
 pub fn import_git_dir_objects(
     git_dir: &Path,
     pool: &ObjectPool,
     tip: &GitOid,
-) -> Result<Vec<GitOid>> {
+) -> Result<GitImport> {
     let rev_list = git_in(git_dir)
         .args(["rev-list", "--objects", &tip.to_hex()])
         .output()
@@ -761,7 +770,63 @@ pub fn import_git_dir_objects(
         .filter_map(|line| line.split_whitespace().next())
         .map(GitOid::from_hex)
         .collect::<Result<_>>()?;
-    import_git_objects_batch(git_dir, pool, &oids)
+    let mut seen = HashSet::with_capacity(oids.len());
+    let unique: Vec<GitOid> = oids.into_iter().filter(|oid| seen.insert(*oid)).collect();
+    let missing = pool.missing_git(&unique);
+    // Like Git's `transfer.unpackLimit`: a few objects stay loose, a bulk import becomes one pack.
+    if missing.len() < PACK_IMPORT_MIN_OBJECTS {
+        let imported = import_git_objects_batch(git_dir, pool, &missing)?;
+        require_imported(git_dir, pool, &missing, &imported)?;
+        return Ok(GitImport { imported, ..Default::default() });
+    }
+    let objects_dir = git_objects_dir(git_dir)?;
+    let clean = |kind: GitObjKind, body: &[u8]| kind == GitObjKind::Blob && !crate::conflict::contains_conflict_markers(body);
+    let report = pool.import_git_objects_packed(&objects_dir, &missing, &clean)?;
+    // Objects outside the objects directories (e.g. a promisor remote), and objects too large to
+    // read in memory from a pack, still come from Git, as loose files.
+    let via_git: Vec<GitOid> = report.absent.into_iter().chain(report.large).collect();
+    let from_git = import_git_objects_batch(git_dir, pool, &via_git)?;
+    require_imported(git_dir, pool, &via_git, &from_git)?;
+    let absent: HashSet<GitOid> = via_git.into_iter().collect();
+    let mut imported = from_git;
+    imported.extend(missing.into_iter().filter(|oid| !absent.contains(oid)));
+    Ok(GitImport { imported, clean_blobs: report.kept.into_iter().collect() })
+}
+
+/// `git rev-list` listed every one of `wanted`, so each must now be in the pool: an object that
+/// neither this import nor another process stored means a damaged source repository, and
+/// history must not be imported without it.
+fn require_imported(git_dir: &Path, pool: &ObjectPool, wanted: &[GitOid], imported: &[GitOid]) -> Result<()> {
+    let got: HashSet<&GitOid> = imported.iter().collect();
+    if let Some(lost) = wanted.iter().find(|oid| !got.contains(oid) && !pool.has_git(oid)) {
+        bail!("Git object {lost} is reachable in {} but could not be read; the repository is damaged (try `git fsck`)", git_dir.display());
+    }
+    Ok(())
+}
+
+#[test]
+fn require_imported_accepts_objects_stored_by_another_process() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("layr-require-imported-{}", uuid::Uuid::now_v7()));
+    let pool = ObjectPool::open(&dir)?;
+    let stored = pool.put_git_object(GitObjKind::Blob, b"stored elsewhere\n")?;
+    let lost = GitOid([9; 20]);
+    require_imported(&dir, &pool, &[stored], &[])?;
+    assert!(format!("{:#}", require_imported(&dir, &pool, &[stored, lost], &[]).unwrap_err()).contains(&lost.to_string()));
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Objects at or above this count are imported as one pack instead of loose files.
+const PACK_IMPORT_MIN_OBJECTS: usize = 100;
+
+/// The objects directory of `git_dir`, following `commondir` for linked worktrees.
+fn git_objects_dir(git_dir: &Path) -> Result<PathBuf> {
+    let out = git_in(git_dir).args(["rev-parse", "--git-path", "objects"]).output().context("git rev-parse --git-path objects")?;
+    if !out.status.success() {
+        bail!("git rev-parse --git-path objects failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let path = PathBuf::from(std::str::from_utf8(&out.stdout)?.trim_end_matches(['\r', '\n']));
+    Ok(if path.is_absolute() { path } else { std::env::current_dir()?.join(path) })
 }
 
 /// Import a batch of canonical Git objects from `git_dir` into `pool` using a single

@@ -1,6 +1,7 @@
 use crate::crypto::LayerKey;
 use crate::fsutil::{ctime_marker, has_trusted_ctime, FileStatKey, StatAt};
 use crate::git_codec::{decode_loose_git, encode_loose_git, GitObjKind};
+use crate::git_pack::{encode_pack_entry, GitPackSet, GitPackWriter, ObjectTooLarge, PackWrite, SourceGitObjects, MAX_PACKED_OBJECT};
 use crate::id::{GitOid, ObjectId};
 use crate::pack::{PackCompactReport, PackGcCandidate, PackGcReport, PackStore};
 use anyhow::{anyhow, bail, Context, Result};
@@ -141,16 +142,38 @@ pub fn decode_and_verify_blob_frame(expected_id: &ObjectId, frame: &[u8]) -> Res
     }
 }
 
+/// Result of [`ObjectPool::import_git_objects_packed`].
+#[derive(Debug, Default)]
+pub struct PackedImport {
+    /// Objects written to the new pack.
+    pub packed: usize,
+    /// Objects not found in the source objects directories, for the caller to import another way.
+    pub absent: Vec<GitOid>,
+    /// Packed objects for which `keep` returned true.
+    pub kept: Vec<GitOid>,
+    /// Objects over [`MAX_PACKED_OBJECT`], for the caller to import another way.
+    pub large: Vec<GitOid>,
+    /// The most bytes reserved at once for reads and encoded entries (see
+    /// [`ObjectPool::import_git_objects_packed`]).
+    pub peak_bytes: usize,
+}
+
+/// Payload budget for parallel reads and their queued entries. The writer may retry one
+/// larger read after all workers have finished the batch.
+pub(crate) const PACK_IMPORT_BUFFER: usize = 256 << 20;
+
 /// Shared lock-free content-addressed object pool (`~/.layr/objects/`).
 ///
 /// Layout:
 /// - `blobs/<xx>/<blake3>`: zstd-compressed blobs, trees, chunk manifests, encrypted private objects, caches
 /// - `git/<xx>/<sha1>`: canonical zlib-compressed Git loose objects for `Layer("main")` ONLY
 ///   (physically separated so `.git/objects/info/alternates` can point straight here with zero leak!)
+/// - `git/pack/pack-<sha1>.{pack,idx}`: the same kind of objects in Git packs (bulk imports)
 #[derive(Clone)]
 pub struct ObjectPool {
     root: PathBuf,
     packs: Arc<PackStore>,
+    git_packs: Arc<GitPackSet>,
     fetcher: Option<Arc<dyn ReadThroughFetcher>>,
 }
 
@@ -167,11 +190,13 @@ impl ObjectPool {
         fs::create_dir_all(root.join("git"))?;
         fs::create_dir_all(root.join("tmp"))?;
         let packs = Arc::new(PackStore::open(root.join("packs"), root.join("tmp"))?);
-        Ok(Self { root, packs, fetcher: None })
+        let git_packs = Arc::new(GitPackSet::new(root.join("git").join("pack")));
+        Ok(Self { root, packs, git_packs, fetcher: None })
     }
 
     pub fn reload_packs(&self) {
         self.packs.reload();
+        self.git_packs.reload();
     }
 
     pub fn compact_loose_raw_blobs(
@@ -228,8 +253,115 @@ impl ObjectPool {
             || (self.packs.refresh_if_changed() && self.packs.contains(id))
     }
 
+    /// An unreadable pack counts as not holding `oid`: callers fetch or import it again, and a
+    /// read of it fails (see [`GitPackSet`]).
     pub fn has_git(&self, oid: &GitOid) -> bool {
-        is_valid_existing_file(&self.git_path(oid), MIN_GIT_OBJECT_LEN)
+        is_valid_existing_file(&self.git_path(oid), MIN_GIT_OBJECT_LEN) || self.git_packs.contains(oid).unwrap_or(false)
+    }
+
+    /// The subset of `oids` that `has_git` would reject, checked in parallel after one pack reload.
+    /// Objects of an unreadable pack count as missing, so an import writes them again.
+    pub fn missing_git(&self, oids: &[GitOid]) -> Vec<GitOid> {
+        self.git_packs.reload();
+        oids.par_iter().copied()
+            .filter(|oid| !self.git_packs.contains_loaded(oid) && !is_valid_existing_file(&self.git_path(oid), MIN_GIT_OBJECT_LEN))
+            .collect()
+    }
+
+    /// Whether any copy of `oid` exists, even a damaged loose file that `has_git` rejects. Fails
+    /// when it is in no readable pack and a pack could not be opened.
+    pub fn git_object_exists(&self, oid: &GitOid) -> Result<bool> {
+        Ok(self.git_path(oid).try_exists()? || self.git_packs.contains(oid)?)
+    }
+
+    /// Copy `oids` from another repository's objects directory (and its alternates) into one new
+    /// pack. Each object is read directly, its ID verified, and the pack is durable before this
+    /// returns. `keep` sees every packed object while its body is in memory. Entries go into the
+    /// pack in the order of `oids`, so the same input gives the same pack.
+    ///
+    /// Each parallel batch reserves at most 256 MiB for payloads. Each slot covers either
+    /// buffered deltas, base and target, or the body and its encoded entry. A read too big
+    /// for a slot is retried in order by the writer after the parallel batch finishes,
+    /// using space reserved inside that same budget. Objects above the 64 MiB per-buffer
+    /// limit go to `large` for the caller to handle through Git.
+    /// These are payload lengths, not RSS. Allocation slack, codec state, indexes, caller
+    /// memory and the process-wide 64 MiB delta cache are separate.
+    pub fn import_git_objects_packed(
+        &self, objects_dir: &Path, oids: &[GitOid], keep: &(dyn Fn(GitObjKind, &[u8]) -> bool + Sync),
+    ) -> Result<PackedImport> {
+        self.import_git_objects_packed_limited(objects_dir, oids, keep, MAX_PACKED_OBJECT, PACK_IMPORT_BUFFER)
+    }
+
+    pub(crate) fn import_git_objects_packed_limited(
+        &self, objects_dir: &Path, oids: &[GitOid], keep: &(dyn Fn(GitObjKind, &[u8]) -> bool + Sync), limit: usize, budget: usize,
+    ) -> Result<PackedImport> {
+        if oids.is_empty() { return Ok(PackedImport::default()); }
+        let limit = limit.min(MAX_PACKED_OBJECT);
+        let src = SourceGitObjects::open(objects_dir, limit)?;
+        let mut writer = GitPackWriter::create(&self.root.join("tmp"), u32::try_from(oids.len())?)?;
+        let mut out = PackedImport::default();
+        enum Fetched {
+            Packed(Vec<u8>, bool),
+            Absent,
+            Large,
+            Retry(usize),
+        }
+        // Three buffers during delta resolution. During encoding the third covers zlib
+        // expansion, with room for headers even for empty objects.
+        let slot = |cap: usize| 3 * cap + 64;
+        let fetch = |oid: &GitOid, cap: usize| -> Result<Fetched> {
+            match src.read_limited(oid, cap) {
+                Ok(Some((kind, body))) => {
+                    let entry = encode_pack_entry(kind, &body)?;
+                    if entry.len() + body.len() > slot(cap) { bail!("encoded Git object {oid} exceeds its slot"); }
+                    Ok(Fetched::Packed(entry, keep(kind, &body)))
+                }
+                Ok(None) => Ok(Fetched::Absent),
+                Err(e) => match e.downcast_ref::<ObjectTooLarge>() {
+                    Some(err) if err.size <= limit as u64 && cap < limit => {
+                        Ok(Fetched::Retry((err.size as usize).max(cap * 2).min(limit)))
+                    }
+                    Some(_) => Ok(Fetched::Large),
+                    None => Err(e),
+                },
+            }
+        };
+        // Leave room for one full-size read alongside all later entries. A test budget
+        // smaller than one such read permits only the current object, with no lookahead.
+        let remaining = budget.saturating_sub(slot(limit));
+        let cap = limit.min(256 << 10).min(remaining / 3);
+        let width = (1 + remaining / slot(cap)).min(4096);
+        for batch in oids.chunks(width) {
+            let reserved = batch.len() * slot(cap);
+            out.peak_bytes = out.peak_bytes.max(reserved);
+            let entries = batch.par_iter().map(|oid| fetch(oid, cap)).collect::<Result<Vec<_>>>()?;
+            for (i, (oid, mut item)) in batch.iter().zip(entries).enumerate() {
+                // No worker holds a read buffer or waits for space here. Every retry frees
+                // its previous buffers before increasing the cap, even with a one-byte budget.
+                while let Fetched::Retry(next) = item {
+                    out.peak_bytes = out.peak_bytes.max((batch.len() - i - 1) * slot(cap) + slot(next));
+                    item = fetch(oid, next)?;
+                }
+                match item {
+                    Fetched::Packed(entry, keep) => {
+                        writer.append(*oid, &entry)?;
+                        crate::cost::add(crate::cost::Cost::ObjectBytesWritten, entry.len() as u64);
+                        if keep { out.kept.push(*oid); }
+                    }
+                    Fetched::Absent => out.absent.push(*oid),
+                    Fetched::Large => out.large.push(*oid),
+                    Fetched::Retry(_) => unreachable!(),
+                }
+            }
+        }
+        out.packed = oids.len() - out.absent.len() - out.large.len();
+        if out.packed == 0 { return Ok(out); }
+        if let PackWrite::Written(_) = writer.finish(self.git_packs.dir())? {
+            crate::cost::inc(crate::cost::Cost::GitPacksWritten);
+            crate::cost::add(crate::cost::Cost::GitObjectsPacked, out.packed as u64);
+        }
+        self.git_packs.reload();
+        Ok(out)
     }
 
     /// Lock-free atomic write (temp file + rename, optional mode 0600 for private blobs).
@@ -467,6 +599,10 @@ impl ObjectPool {
     /// Store a canonical Git object (`Layer("main")` ONLY) in `objects/git/<xx>/<sha1>`.
     pub fn put_git_object(&self, kind: GitObjKind, body: &[u8]) -> Result<GitOid> {
         let (oid, compressed) = encode_loose_git(kind, body)?;
+        if matches!(self.git_packs.contains(&oid), Ok(true)) {
+            crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
+            return Ok(oid);
+        }
         let path = self.git_path(&oid);
         self.atomic_write(&path, &compressed, false, MIN_GIT_OBJECT_LEN)?;
         Ok(oid)
@@ -478,12 +614,20 @@ impl ObjectPool {
         if actual != *expected_oid {
             bail!("git object SHA-1 mismatch: expected {expected_oid}, got {actual}");
         }
+        if matches!(self.git_packs.contains(expected_oid), Ok(true)) {
+            crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
+            return Ok(());
+        }
         self.atomic_write(&self.git_path(expected_oid), compressed, false, MIN_GIT_OBJECT_LEN)
     }
 
     pub fn get_git_raw(&self, oid: &GitOid) -> Result<Vec<u8>> {
         let path = self.git_path(oid);
         if !is_valid_existing_file(&path, MIN_GIT_OBJECT_LEN) {
+            if let Some((kind, body)) = self.git_packs.read(oid)? {
+                crate::cost::inc(crate::cost::Cost::ObjectReads);
+                return Ok(encode_loose_git(kind, &body)?.1);
+            }
             if let Some(f) = &self.fetcher
                 && let Some(bytes) = f.fetch_git(oid)? {
                     self.put_git_raw(oid, &bytes)?;
@@ -505,6 +649,10 @@ impl ObjectPool {
     }
 
     pub fn get_git_object(&self, oid: &GitOid) -> Result<(GitObjKind, Vec<u8>)> {
+        if !is_valid_existing_file(&self.git_path(oid), MIN_GIT_OBJECT_LEN) && let Some(packed) = self.git_packs.read(oid)? {
+            crate::cost::inc(crate::cost::Cost::ObjectReads);
+            return Ok(packed);
+        }
         let raw = self.get_git_raw(oid)?;
         let (kind, actual, body) = decode_loose_git(&raw)?;
         if actual != *oid {

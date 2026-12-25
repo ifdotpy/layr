@@ -2,6 +2,7 @@ pub mod cost;
 pub mod crypto;
 pub mod fsutil;
 pub mod git_codec;
+pub mod git_pack;
 pub mod id;
 pub mod mountinfo;
 pub mod pack;
@@ -21,7 +22,7 @@ pub use pack::{
 };
 pub use pool::{
     decode_and_verify_blob_frame, ChunkManifest, DecodedBlobFrame, EntryKind, GcReport,
-    GcSweepPlan, ObjectPool, ReadThroughFetcher, Tree, TreeEntry,
+    GcSweepPlan, ObjectPool, PackedImport, ReadThroughFetcher, Tree, TreeEntry,
 };
 pub use reflink::{reflink_dir, reflink_dir_no_replace, reflink_file};
 
