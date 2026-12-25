@@ -102,6 +102,7 @@ fn close_after_land_uses_status_ignore_rules() -> anyhow::Result<()> {
         let _host = Host::start(layr_cmd(&home, &main), &home)?;
         exercise("fuse")?;
     }
+    crate::support::wait_for_trash_reapers(&home);
     fs::remove_dir_all(&home)?;
     Ok(())
 }

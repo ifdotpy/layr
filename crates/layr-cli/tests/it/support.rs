@@ -18,6 +18,20 @@ pub fn sandbox_for(label: &str, backend: Backend) -> Sandbox {
     Sandbox::new_for_backend(label, backend).expect("create backend test sandbox")
 }
 
+/// Wait until no detached `layr sys sweep --trash-only` worker of `home` runs. `layr close`
+/// starts one and returns at once; it writes under `home/locks`, so a test that removes `home`
+/// right after a close races with it. `spawn` returns after the exec, so a worker that close
+/// started is already visible here.
+pub fn wait_for_trash_reapers(home: &Path) {
+    let pattern = format!("--home {} sys sweep --trash-only", home.display());
+    let idle = layr_testkit::wait_until(std::time::Duration::from_secs(60), std::time::Duration::from_millis(20), || {
+        let out = Command::new("pgrep").arg("-f").arg("--").arg(&pattern).output().expect("run pgrep");
+        assert!(matches!(out.status.code(), Some(0 | 1)), "pgrep failed: {out:?}");
+        out.status.code() == Some(1)
+    });
+    assert!(idle, "a trash reaper of {} still runs after 60s", home.display());
+}
+
 /// Legacy-compatible temporary directory under `$TMPDIR` with safety checks.
 pub fn tmp_dir(name: &str) -> PathBuf {
     layr_testkit::sandbox::assert_safe_test_environment()

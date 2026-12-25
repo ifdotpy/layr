@@ -505,21 +505,18 @@ fn deprecated_cli_shims_and_json_shapes_stay_compatible() {
     assert_ne!(h1, h2, "editing a file under a hashed directory must change retest hash");
     let bad_proj = p.sb.layr(layr_bin(), Some(&p.main), ["-p", "no-such-proj", "--json", "cache", "retest", "t1", "--", "true"]).run().unwrap();
     assert!(!bad_proj.success, "missing project must fail instead of falling back to cwd");
-    // `layr-cc` preserves non-UTF-8 Unix path arguments verbatim without lossy replacement.
+    // `layr-cc` passes non-UTF-8 Unix arguments to the compiler byte for byte, without lossy
+    // replacement. The compiler prints its argument, so the test needs no file with such a name:
+    // APFS refuses names that are not valid UTF-8 (EILSEQ).
     #[cfg(unix)]
     {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
         let cc_link = p.sb.home().join("layr-cc");
         std::os::unix::fs::symlink(layr_bin(), &cc_link).unwrap();
-        let bad_dir = p.sb.home().join("nonutf8");
-        fs::create_dir_all(&bad_dir).unwrap();
-        let raw_name = OsStr::from_bytes(b"src-\xff.c");
-        let rep_name = OsStr::from_bytes("src-\u{fffd}.c".as_bytes());
-        fs::write(bad_dir.join(raw_name), "intended\n").unwrap();
-        fs::write(bad_dir.join(rep_name), "wrong\n").unwrap();
-        let out = Command::new(&cc_link).current_dir(&bad_dir).arg("/bin/cat").arg(raw_name).output().unwrap();
-        assert!(out.status.success() && out.stdout == b"intended\n", "{out:?}");
+        let raw_arg = OsStr::from_bytes(b"src-\xff.c");
+        let out = Command::new(&cc_link).current_dir(&p.main).arg("printf").arg("%s").arg(raw_arg).output().unwrap();
+        assert!(out.status.success() && out.stdout == raw_arg.as_bytes(), "{out:?}");
     }
     // `layr cache sweep <name> --json` accepts positional name and emits `caches: []`.
     let sw: serde_json::Value = serde_json::from_str(&p.ok(&["--json", "cache", "sweep", "cargo"])).unwrap();
