@@ -81,6 +81,31 @@ mod tests {
         TempDir(p)
     }
 
+    /// Peer GC pruners walk every project; one written by a newer Layr is skipped untouched.
+    #[test]
+    fn home_pruners_skip_a_project_from_a_newer_layr() {
+        let home = tmp_dir("newer-schema-prune");
+        let repo = Repo::init(&*home, "app").unwrap();
+        repo.db.write(|tx| {
+            for i in 0..3i64 {
+                tx.execute(
+                    "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at) VALUES(?1, 'cargo', 'linux', 'x86_64', 'rust', '00', 0, 10, ?2, ?2)",
+                    rusqlite::params![format!("c{i}"), i],
+                )?;
+            }
+            Ok(())
+        }).unwrap();
+        let bump = |d: i32| repo.db.write(|tx| {
+            let v: i32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            tx.pragma_update(None, "user_version", v + d)?;
+            Ok(())
+        }).unwrap();
+        bump(1);
+        assert_eq!(prune_home_cache_entries(&home, 1).unwrap(), 0);
+        bump(-1);
+        assert_eq!(prune_home_cache_entries(&home, 1).unwrap(), 2, "control: the same rows are pruned by a current schema");
+    }
+
     fn init_named_home(name: &str, peer_name: &str) -> TempDir {
         let home = tmp_dir(name);
         let mut cfg = GlobalConfig::load_or_init(&home).unwrap();

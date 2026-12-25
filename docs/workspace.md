@@ -35,6 +35,29 @@ Implementation of the Layr v2 architecture ([`docs/adr/0001`–`0009`](adr/READM
   summary line (`stale_overlap_lines` in JSON); pass `--all-overlaps` (or MCP
   `all_overlaps: true`) to expand them. The `last_dirty` count in `line list` is
   the last observation and can be stale.
+- `layr sys archive <line>...` parks idle lines. The workspace folder moves with
+  one rename to `<project>/archive/`, so uncommitted, untracked and ignored
+  files, the line's `.git` index and its commits stay as they were. Archived
+  lines leave `line list`, the `status` overlap scan, Git ref mirroring, fork,
+  land and sync checks; GC still keeps their commits. `layr sys restore <line>`
+  brings a line back byte for byte. `layr sys archive --inactive-days N` lists
+  native lines with no commit, changed file or creation in N days and changes
+  nothing until you pass `--apply`. `layr sys config set
+  lines.archive_after_days N` makes `layr sys sweep` apply that policy
+  (`--dry-run` shows it). Archive refuses `main`, the current line, attached
+  and LayrFS lines, a pending workspace update, a mount, and any line a process
+  uses (current folder or open file, this command included), a line with a
+  legacy FSKit view, and a line with linked Git worktrees. The inactivity policy
+  also skips a line whose write times cannot be trusted. `layr sys archive
+  --list` shows archived lines.
+  A Layr binary older than this feature does not know archived lines, and its
+  GC sweeps every project in `LAYR_HOME`: `layr sys gc`, and the background GC
+  of an older `layr host` or daemon. Either one can delete commits and objects
+  that only archived lines hold. Upgrade every Layr binary and running daemon
+  on the machine before you archive. From this version on, every sweeper leaves
+  a project database written by a newer Layr alone: `layr sys gc` and peer GC
+  skip it with a warning, and project commands such as `layr cache gc` and
+  `layr cache sweep` refuse.
 - `fork --from-line` isolates managed build directories, including unsaved outputs.
   With `--mount all`, inspect `caches` in JSON for exact or ancestor hits, preserved
   builds, cold starts and missing declarations. A copied build must pass the

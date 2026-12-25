@@ -241,6 +241,11 @@ pub struct Repo {
     pub global_cfg: GlobalConfig,
 }
 
+// Test hook: runs inside `collect_referenced_cache_scopes` after the workspaces are listed and
+// before their symlinks are scanned, to force a concurrent move into that window.
+#[cfg(test)]
+thread_local! { pub(crate) static SCOPE_SCAN_HOOK: std::cell::Cell<Option<fn(&Repo)>> = const { std::cell::Cell::new(None) }; }
+
 impl Repo {
     fn single_normal_component(name: &str) -> bool {
         let mut comps = Path::new(name).components();
@@ -434,6 +439,9 @@ impl Repo {
 
     pub(crate) fn merge_project_local_config(&self, cfg: &mut RepoConfig) -> Result<()> {
         let local_path = self.project_dir.join("layr.toml");
+        // `[lines]` is a machine-local policy: a tracked layr.toml never sets it, even when no
+        // project-local file exists.
+        cfg.lines = crate::config::LinesDecl::default();
         if local_path.is_file() {
             let raw = fs::read_to_string(&local_path)?;
             let mut raw_tbl: toml::Table = toml::from_str(&raw)?;
@@ -484,6 +492,7 @@ impl Repo {
                 }
             }
             if local.rebase.stop_on_conflicts.is_some() { cfg.rebase.stop_on_conflicts = local.rebase.stop_on_conflicts; }
+            cfg.lines = local.lines;
         }
         Ok(())
     }
@@ -1372,11 +1381,16 @@ impl Repo {
     pub fn validated_caches_root(&self) -> Option<PathBuf> { self.validated_project_subdir("caches") }
 
     /// Collect `<project_dir>/caches/<scope>` names still used by any surviving line or workspace symlink.
-    pub fn referenced_cache_scopes(&self) -> Result<HashSet<String>> {
-        self.collect_referenced_cache_scopes(true)
+    pub fn referenced_cache_scopes(&self, dry_run: bool) -> Result<HashSet<String>> {
+        self.collect_referenced_cache_scopes(true, dry_run)
     }
 
-    pub(crate) fn collect_referenced_cache_scopes(&self, deep_scan: bool) -> Result<HashSet<String>> {
+    /// `dry_run`: the caller deletes nothing, so the archive-move lock is taken only if its file
+    /// exists (a dry run must not create it).
+    pub(crate) fn collect_referenced_cache_scopes(&self, deep_scan: bool, dry_run: bool) -> Result<HashSet<String>> {
+        // Shared from the DB read to the end of the symlink scan: no archive or restore can
+        // move a workspace in between, so every workspace is found where the DB says it is.
+        let _moves = self.lock_archive_moves_shared(!dry_run)?;
         let (mut referenced, mut workspaces, mut seen_ws) = (HashSet::new(), Vec::new(), HashSet::new());
         let mut push_ws = |p: PathBuf, label: &str| -> Result<bool> {
             match fs::symlink_metadata(&p) {
@@ -1386,9 +1400,14 @@ impl Repo {
                 Err(e) => Err(e).with_context(|| format!("stat {label} {}", p.display())),
             }
         };
-        for line in self.list_lines()? {
-            referenced.insert(line.name);
+        let (lines, archived) = self.lines_and_archived()?;
+        for line in lines {
             let _ = push_ws(PathBuf::from(&line.path), "line workspace")?;
+            referenced.insert(line.name);
+        }
+        for a in archived {
+            for p in self.archived_workspace_candidates(&a) { let _ = push_ws(p, "archived line workspace")?; }
+            referenced.insert(a.name);
         }
         let lines_root = self.project_dir.join("lines");
         match fs::symlink_metadata(&lines_root) {
@@ -1401,6 +1420,8 @@ impl Repo {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).with_context(|| format!("stat lines root {}", lines_root.display())),
         }
+        #[cfg(test)]
+        SCOPE_SCAN_HOOK.with(|h| if let Some(f) = h.get() { f(self) });
         let Some(canon_caches) = self.validated_caches_root() else { return Ok(referenced); };
         let raw_caches = self.project_dir.join("caches");
         let project_cfg_res = self.load_project_local_config();
@@ -1762,6 +1783,7 @@ impl Repo {
     }
 
     pub(crate) fn insert_line_row(&self, tx: &rusqlite::Transaction<'_>, l: &LineRecord, pending: Option<&str>) -> Result<()> {
+        if Self::line_is_archived_tx(tx, &l.name)? { bail!("line '{}' is archived; restore it with `layr sys restore {}`", l.name, l.name); }
         let managed = self.is_managed_line_parts(&l.name, &l.path, l.storage_id.as_deref(), l.is_attached);
         let stored_path = if managed { self.project_dir.join("lines").join(&l.name).to_string_lossy().to_string() } else { l.path.clone() };
         tx.execute(
@@ -1875,6 +1897,29 @@ impl Repo {
 
     pub(crate) fn line_workspace_lock_path(&self, line_name: &str) -> PathBuf {
         self.project_dir.join("locks").join(format!("line-{}.lock", ObjectId::hash_bytes(line_name.as_bytes()).to_hex()))
+    }
+
+    fn archive_move_lock_path(&self) -> PathBuf { self.project_dir.join("locks").join("archive-move.lock") }
+
+    /// Archive and restore hold this exclusively around their DB write, rename and rollback.
+    /// Lock order: line workspace lock, then this, then the snapshot barrier.
+    pub(crate) fn lock_archive_moves(&self) -> Result<fs::File> {
+        Self::lock_file_path(&self.archive_move_lock_path(), "archive moves")
+    }
+
+    /// Shared side, for readers that need workspaces to stay where the DB says. With `create`
+    /// false a missing lock file means no lock (for callers that must not write).
+    pub(crate) fn lock_archive_moves_shared(&self, create: bool) -> Result<Option<fs::File>> {
+        let path = self.archive_move_lock_path();
+        let file = if create { Self::open_lock_file(&path)? } else {
+            match fs::OpenOptions::new().read(true).open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e).with_context(|| format!("open lock {}", path.display())),
+            }
+        };
+        file.lock_shared().context("lock archive moves (shared)")?;
+        Ok(Some(file))
     }
 
     pub fn lock_line_workspace(&self, line_name: &str) -> Result<fs::File> {
@@ -2024,7 +2069,7 @@ impl Repo {
         Ok(remotes)
     }
 
-    fn sync_git_dir_remotes(&self, git_dir: &Path) {
+    pub(crate) fn sync_git_dir_remotes(&self, git_dir: &Path) {
         if let Err(e) = self.line_git_remotes().and_then(|r| crate::git_remotes::sync_git_config_remotes(git_dir, &r)) {
             eprintln!("warning: git remotes in {} not updated: {e:#}", git_dir.join("config").display());
         }
@@ -4020,7 +4065,7 @@ impl Repo {
                 || r.name.starts_with("refs/tags/") || r.name.contains("/heads/");
             if held && r.name != own_ref && !is_own_remote_copy(&r.name) { tips.push((format!("ref {}", r.name), r.target_oid)); }
         }
-        for l in self.list_lines()? {
+        for l in self.list_lines_with_archived()? {
             if l.name == line.name { continue; }
             if let Some(h) = l.layer_heads.get(layer) { tips.push((format!("line '{}'", l.name), h.clone())); }
         }
@@ -4084,7 +4129,8 @@ impl Repo {
 
     /// The line whose head in `layer` is published as `ref_name`, with that head.
     fn line_on_ref_tx(tx: &rusqlite::Connection, layer: &str, ref_name: &str) -> Result<Option<(String, String)>> {
-        let mut st = tx.prepare("SELECT name, attached_ref, layer_heads_json FROM lines")?;
+        let mut st = tx.prepare("SELECT name, attached_ref, layer_heads_json FROM lines
+            UNION ALL SELECT name, json_extract(row_json, '$.attached_ref'), json_extract(row_json, '$.layer_heads_json') FROM archived_lines")?;
         let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?)))?;
         for row in rows {
             let (name, attached, heads_json) = row?;
@@ -4437,7 +4483,7 @@ impl Repo {
         if !name.starts_with("refs/heads/") || name == MAIN_REF || extra_old.and_then(|m| m.get(name)).map(String::as_str) == Some(old) {
             return Ok(true);
         }
-        let lines = self.list_lines()?;
+        let lines = self.list_lines_with_archived()?;
         let Some(owner) = lines.iter().find(|l| Self::line_attached_ref(l) == name) else { return Ok(true); };
         self.db.read(|conn| Ok(Self::line_written_ref_oids_tx(conn, owner, name)?.contains(old)))
     }
@@ -4461,7 +4507,7 @@ impl Repo {
         })
     }
 
-    fn sync_line_refs_unlocked(
+    pub(crate) fn sync_line_refs_unlocked(
         &self, line: &LineRecord, names: &[&str], removed: &[(String, HashSet<String>)],
         allow_unborn_head: bool, extra_old: Option<&BTreeMap<String, String>>,
     ) -> Result<()> {

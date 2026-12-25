@@ -55,6 +55,9 @@ impl Repo {
         for pdir in project_dirs {
             let pname = pdir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             match Self::open_dir(home, pdir, pname).and_then(|r| {
+                // A newer schema may hold roots this binary cannot read: mark nothing as
+                // complete and touch nothing in that project.
+                if r.db.skip_for_sweep("GC") { return Ok((false, false)); }
                 let res = r.collect_live_objects(&mut live_blobs, &mut live_git);
                 if let Some(g) = grace {
                     r.sweep_orphan_run_dirs(g);
@@ -119,6 +122,7 @@ impl Repo {
             if !db_path.is_file() { continue; }
             let pname = pdir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let Ok(db) = crate::ProjectDb::open_existing(&db_path) else { continue; };
+            if db.skip_for_sweep("corrupt cache prune") { continue; }
             let rows: Vec<(i64, String, String, String, i64)> = db.read(|conn| {
                 let mut stmt = conn.prepare("SELECT rowid, commit_oid, cache_name, tree_id, created_at FROM cache_entries")?;
                 let out = stmt
@@ -250,6 +254,7 @@ impl Repo {
     /// the dir is older than `grace`, and no visible process has its current directory,
     /// executable or an open file under it. With `dry_run`, nothing is removed.
     pub fn sweep_orphan_run_state(&self, grace: Duration, dry_run: bool) -> Result<RunStateSweep> {
+        self.db.ensure_schema_not_newer("the run-state sweep")?;
         let mut report = RunStateSweep { dry_run, ..Default::default() };
         let Ok(canon_proj) = fs::canonicalize(&self.project_dir) else { return Ok(report) };
         let mut candidates = Vec::new();
@@ -263,7 +268,7 @@ impl Repo {
             }
         }
         let mut storage_keys: HashSet<String> = HashSet::new();
-        for line in self.list_lines()? {
+        for line in self.list_lines_with_archived()? {
             storage_keys.insert(line.storage_key().to_owned());
             storage_keys.insert(line.name);
         }
@@ -290,7 +295,7 @@ impl Repo {
                             opts.open(p).ok().filter(|f| f.metadata().is_ok_and(|m| m.is_file()) && f.try_lock().is_ok())
                         }).collect();
                     if held.is_some() && locks(&store.path()).as_ref() == Some(&listed)
-                        && !self.list_lines()?.iter().any(|l| l.storage_key() == key || l.name == key)
+                        && !self.list_lines_with_archived()?.iter().any(|l| l.storage_key() == key || l.name == key)
                     {
                         let _ = fs::remove_dir_all(store.path());
                     }
@@ -298,7 +303,7 @@ impl Repo {
             }
         }
         if candidates.is_empty() { return Ok(report); }
-        let referenced = self.referenced_cache_scopes()?;
+        let referenced = self.referenced_cache_scopes(dry_run)?;
         let runs = canon_proj.join("runs");
         let Some(mount_points) = read_active_mount_points() else { bail!("cannot read active mount points") };
         let held = crate::proc_paths::held_paths();
@@ -397,6 +402,8 @@ impl Repo {
         live_blobs: &mut HashSet<ObjectId>,
         live_git: &mut HashSet<GitOid>,
     ) -> Result<(bool, bool)> {
+        // A schema newer than this binary may hold roots it cannot read (archived lines were one).
+        if self.db.schema_is_newer_than_binary()? { return Ok((false, false)); }
         let (mut complete_blob_mark, mut complete_git_mark) = (true, true);
         let keys = match self.layer_keys() {
             Ok(k) => k,
@@ -413,6 +420,7 @@ impl Repo {
             let mut q1 = conn.prepare("SELECT layer, target_oid FROM refs")?;
             for row in q1.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? { roots.push(row?); }
             let mut line_paths: Vec<PathBuf> = Vec::new();
+            let mut archived_paths: Vec<Vec<PathBuf>> = Vec::new();
             let mut q2 = conn.prepare("SELECT name, path, storage_id, is_attached, layer_heads_json, pending_from_heads_json FROM lines")?;
             for row in q2.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)? != 0, r.get::<_, String>(4)?, r.get::<_, Option<String>>(5)?)))? {
                 let (name, p, sid, is_att, h, pending) = row?;
@@ -423,6 +431,15 @@ impl Repo {
                         Err(_) => { complete_blob_mark = false; complete_git_mark = false; }
                     }
                 }
+            }
+            // Archived lines keep their heads, pending heads and Git dirs (index, reflog) as roots.
+            match self.list_archived_lines_conn(conn) {
+                Ok(archived) => for a in archived {
+                    archived_paths.push(self.archived_workspace_candidates(&a));
+                    roots.extend(a.record.layer_heads);
+                    roots.extend(a.pending_heads.unwrap_or_default());
+                },
+                Err(_) => { complete_blob_mark = false; complete_git_mark = false; }
             }
             let mut q3 = conn.prepare("SELECT head_oid, source_head_oid FROM changes WHERE status IN ('open', 'queued')")?;
             for row in q3.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))? {
@@ -541,7 +558,7 @@ impl Repo {
                     Err(_) => complete_blob_mark = false,
                 }
             }
-            complete_git_mark &= mark_native_git_roots(&self.project_dir, &line_paths, live_git);
+            complete_git_mark &= mark_native_git_roots(&self.project_dir, &line_paths, &archived_paths, live_git);
             Ok(())
         })?;
         Ok((complete_blob_mark, complete_git_mark))
@@ -925,13 +942,22 @@ fn git_metadata_dir_safe(dir: &Path) -> bool {
     true
 }
 
+/// `archived_paths` holds, per archived line, the folders that may hold its workspace. Every
+/// candidate `.git` that exists is marked. The mark is incomplete when none exists or one has no
+/// `HEAD`, so the line's index and reflog objects are never swept on a guess.
 fn mark_native_git_roots(
     project_dir: &Path,
     line_paths: &[PathBuf],
+    archived_paths: &[Vec<PathBuf>],
     live_git: &mut HashSet<GitOid>,
 ) -> bool {
     let mut complete = true;
     let mut git_dirs: Vec<PathBuf> = line_paths.iter().map(|lp| lp.join(".git")).collect();
+    for group in archived_paths {
+        let found: Vec<PathBuf> = group.iter().map(|p| p.join(".git")).filter(|g| fs::symlink_metadata(g).is_ok()).collect();
+        if found.is_empty() || found.iter().any(|g| fs::symlink_metadata(g.join("HEAD")).is_err()) { complete = false; }
+        git_dirs.extend(found);
+    }
     let proj_git = project_dir.join("git");
     match fs::read_dir(&proj_git) {
         Ok(rd) => {

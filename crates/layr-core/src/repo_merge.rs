@@ -816,6 +816,13 @@ impl Repo {
     pub(crate) fn scan_layers_against(
         &self, line: &LineRecord, layers: &[LayerRecord], base: Option<&CommitRecord>, live_dirty: Option<&HashSet<String>>,
     ) -> Result<WorkspaceScan> {
+        self.scan_workspace(line, layers, base, live_dirty, true)
+    }
+
+    /// Archive plans need a fresh scan without updating the line's activity or stat cache.
+    pub(crate) fn scan_workspace(
+        &self, line: &LineRecord, layers: &[LayerRecord], base: Option<&CommitRecord>, live_dirty: Option<&HashSet<String>>, persist: bool,
+    ) -> Result<WorkspaceScan> {
         if line.mount_kind == "lazy" { return Ok(WorkspaceScan::default()); }
         let root = Path::new(&line.path);
         if !root.is_absolute() { bail!("line '{}' has an ambiguous relative workspace path '{}'; recreate or re-attach with an absolute path", line.name, line.path); }
@@ -824,7 +831,7 @@ impl Repo {
         self.sync_git_alternates_if_stale(&root.join(".git"));
 
         let fence = StatFence::read(root, false);
-        if fence.is_none() { self.drop_untrusted_stat_cache(&line.name); }
+        if persist && fence.is_none() { self.drop_untrusted_stat_cache(&line.name); }
         let stat_map = self.load_stat_cache(&line.name, fence);
         let records = base.is_none() && line.mount_kind == "native" && !line.pending_workspace_op;
         let mut scan = WorkspaceScan::default();
@@ -900,8 +907,10 @@ impl Repo {
                 Self::flat_file_same_content, |_, cf| !cf.symlink && contains_conflict_markers(&cf.bytes),
                 &mut scan.changes, &mut scan.dirty);
         }
-        let activity = records.then(|| Self::dirty_write_activity(root, &scan.dirty)).filter(|at| *at != line.write_activity);
-        self.write_scan_state(line, fence.is_some(), &stale_paths, &stat_updates, activity)?;
+        if persist {
+            let activity = records.then(|| Self::dirty_write_activity(root, &scan.dirty)).filter(|at| *at != line.write_activity);
+            self.write_scan_state(line, fence.is_some(), &stale_paths, &stat_updates, activity)?;
+        }
         Ok(scan)
     }
 }

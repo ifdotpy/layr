@@ -598,8 +598,27 @@ enum SysCmd {
         #[arg(long)]
         max_cache_gb: Option<u64>,
     },
-    /// Remove state left by finished runs and record activity of lines never scanned
+    /// Sweep finished runs, record missing line activity and archive idle lines if configured
     Sweep(SweepArgs),
+    /// Archive lines: commands that walk lines skip them; every file and commit is kept
+    Archive {
+        /// Lines to archive now
+        names: Vec<String>,
+        /// Without names: list lines with no activity for N days (default `lines.archive_after_days`)
+        #[arg(long, conflicts_with = "names")]
+        inactive_days: Option<u32>,
+        /// Without names: archive the listed lines instead of only showing them
+        #[arg(long, conflicts_with = "names")]
+        apply: bool,
+        /// List archived lines
+        #[arg(long, conflicts_with_all = ["names", "inactive_days", "apply"])]
+        list: bool,
+    },
+    /// Restore archived lines exactly as they were archived
+    Restore {
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
     /// Show build-cache and action-cache stats
     Stats,
     /// Diagnose storage, identity, Git interop, and VFS
@@ -1484,6 +1503,8 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 max_cache_gb,
             } => cmd_net::cmd_gc(&ctx, stats, grace_secs, max_cache_gb)?,
             SysCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(&ctx, s.name, s.dry_run, s.grace_secs, s.trash_only, true)?,
+            SysCmd::Archive { names, inactive_days, apply, list } => cmd_vcs::cmd_archive(&ctx, names, inactive_days, apply, list)?,
+            SysCmd::Restore { names } => cmd_vcs::cmd_restore(&ctx, names)?,
             SysCmd::Stats => cmd_collab::cmd_cache_stats(&ctx)?,
             SysCmd::Doctor => cmd_net::cmd_doctor(&ctx)?,
             SysCmd::Config { sub } => match sub {
@@ -1729,21 +1750,16 @@ mod surface_tests {
     const UNCOVERED_ALLOWLIST: &[(&str, &str)] = &[
         ("cache cc", "Compiler cache helper covered via cc_daemon unit tests"),
         ("cache fetch-warm", "Warm cache prefetch requires remote peer/S3"),
-        ("cache gc", "Cache GC covered by layr-core/layr-net unit tests"),
         ("cache mount", "EROFS/ext4 volume mount requires Linux layr-node-daemon; covered by cmd_cache_vol tests"),
         ("cache publish", "EROFS/ext4 volume publish covered by cmd_cache_vol unit tests"),
         ("cache save-ext4", "Linux ext4 image publish requires Linux e2fsprogs"),
         ("cache seed-cc", "Compiler action cache seeder covered via layr-cache and cmd_cache_seed unit tests"),
-        ("cache status", "Cache volume lease status requires layr-node-daemon"),
-        ("cache sweep", "Cache sweep covered by layr-core unit tests"),
         ("cache unmount", "EROFS/ext4 volume unmount requires layr-node-daemon"),
         ("daemon restart", "Daemon restart lifecycle covered via daemon_lifecycle.rs"),
         ("daemon start", "Daemon start lifecycle covered via daemon_lifecycle.rs"),
         ("daemon stop", "Daemon stop lifecycle covered via daemon_lifecycle.rs"),
         ("git fsmonitor", "Git fsmonitor v2 protocol helper invoked by git daemon"),
         ("layer grant", "Multi-peer encrypted layer grant covered by layr-core/layr-net tests"),
-        ("release", "Release/version bump workflow (covered by unit/release tests)"),
-        ("sys config list", "Global config listing command"),
         ("sys update", "Self-updater fetches GitHub releases over the network"),
         ("sys watch", "Long-running file watcher daemon"),
         ("trust grant", "Multi-peer encrypted trust grant requires peer key exchange"),
@@ -1948,8 +1964,8 @@ mod surface_tests {
         fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
             let m = node.method.to_string();
             if m == "layr" {
-                // `sb.layr(bin, cwd, ["sub", ...])`
-                if let Some(arg) = node.args.iter().nth(2) {
+                // `sb.layr(bin, cwd, ["sub", ...])` or `fx.layr(cwd, ["sub", ...])`: args come last.
+                if let Some(arg) = node.args.last() {
                     self.inspect_args_expr(arg);
                 }
             } else if m == "args" && self.receiver_is_layr_cmd(&node.receiver) {

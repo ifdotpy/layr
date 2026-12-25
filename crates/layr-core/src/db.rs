@@ -208,6 +208,17 @@ CREATE TABLE IF NOT EXISTS lines (
     write_activity_gen INTEGER NOT NULL DEFAULT 0
 );
 
+-- Lines moved out of `lines` by `layr sys archive`. `row_json` is the original `lines` row,
+-- column by column; `archive_dir` is relative to the project folder.
+CREATE TABLE IF NOT EXISTS archived_lines (
+    name TEXT PRIMARY KEY,
+    row_json TEXT NOT NULL,
+    archive_dir TEXT NOT NULL,
+    archived_at INTEGER NOT NULL,
+    last_activity INTEGER NOT NULL,
+    dirty_paths INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS cache_entries (
     commit_oid TEXT NOT NULL,
     cache_name TEXT NOT NULL,
@@ -324,7 +335,7 @@ CREATE TABLE IF NOT EXISTS stat_cache (
 );
 "#;
 
-const CURRENT_SCHEMA_VERSION: i32 = 21;
+const CURRENT_SCHEMA_VERSION: i32 = 22;
 
 impl ProjectDb {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -335,7 +346,8 @@ impl ProjectDb {
         }
         let db = Self::with_path(path);
         if existed {
-            let ver = db.read(|conn| Ok(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?)).unwrap_or(0);
+            let ver = db.read(|conn| Ok(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?))
+                .with_context(|| format!("read schema version of {}", db.path.display()))?;
             if ver >= CURRENT_SCHEMA_VERSION {
                 return Ok(db);
             }
@@ -430,7 +442,8 @@ impl ProjectDb {
             .with_context(|| format!("open existing sqlite {}", path.display()))?;
         let file = before.filter(|b| file_identity(&path) == Some(*b)); // no replace raced the open
         configure_conn(&mut conn, BUSY_TIMEOUT, true)?;
-        let ver: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap_or(0);
+        let ver: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))
+            .with_context(|| format!("read schema version of {}", path.display()))?;
         let db = Self::with_path(path);
         if ver < CURRENT_SCHEMA_VERSION {
             drop(conn);
@@ -467,6 +480,31 @@ impl ProjectDb {
             *slot = Some(shared);
         }
         out
+    }
+
+    /// True when the database was written by a newer Layr (higher `user_version`). Sweepers must
+    /// then stop: the newer schema may hold roots this binary does not know.
+    pub fn schema_is_newer_than_binary(&self) -> Result<bool> {
+        let ver: i32 = self.read(|conn| Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?))?;
+        Ok(ver > CURRENT_SCHEMA_VERSION)
+    }
+
+    /// For sweepers scoped to one project: refuse before any row or folder changes.
+    pub fn ensure_schema_not_newer(&self, what: &str) -> Result<()> {
+        if self.schema_is_newer_than_binary()? {
+            anyhow::bail!("{} was written by a newer Layr; upgrade Layr before running {what}", self.path.display());
+        }
+        Ok(())
+    }
+
+    /// For sweepers that walk every project: true means skip this one. An unreadable version
+    /// also skips (fail closed). Prints why.
+    pub fn skip_for_sweep(&self, what: &str) -> bool {
+        match self.schema_is_newer_than_binary() {
+            Ok(false) => false,
+            Ok(true) => { eprintln!("warning: {what} skipped {}: written by a newer Layr", self.path.display()); true }
+            Err(e) => { eprintln!("warning: {what} skipped {}: schema version unreadable: {e:#}", self.path.display()); true }
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -598,6 +636,10 @@ impl ProjectDb {
         // Non-destructive forward migration for existing meta.sqlite databases (ADR-0009),
         // serialized inside an IMMEDIATE write transaction so concurrent first opens never race.
         self.write(|tx| {
+            // Re-read under the write lock: another process may have migrated meanwhile, and a
+            // newer Layr's version must never be overwritten with this binary's.
+            let ver: i32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            if ver >= CURRENT_SCHEMA_VERSION { return Ok(()); }
             let has_col = |table: &str, col_name: &str| -> Result<bool> {
                 let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
                 let found = stmt
@@ -696,6 +738,16 @@ impl ProjectDb {
         self.with_conn(|conn| f(conn))
     }
 
+    /// Run `f` inside one deferred read transaction, so every query sees the same snapshot.
+    pub fn read_snapshot<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let out = f(&tx)?;
+            tx.finish()?;
+            Ok(out)
+        })
+    }
+
     /// Query a vector of mapped rows in one short read connection.
     pub fn query_vec<T, P: rusqlite::Params>(
         &self,
@@ -747,6 +799,40 @@ impl ProjectDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A database from a newer Layr keeps its version: neither `open` nor a direct schema init
+    /// stamps this binary's version over it.
+    #[test]
+    fn schema_init_never_downgrades_a_newer_version() {
+        let dir = std::env::temp_dir().join(format!("layr-db-newer-{}", rand::random::<u64>()));
+        let db = ProjectDb::open(dir.join("meta.sqlite")).unwrap();
+        let ver = |db: &ProjectDb| db.read(|c| Ok(c.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?)).unwrap();
+        db.write(|tx| { tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 1)?; Ok(()) }).unwrap();
+        db.init_schema().unwrap();
+        assert_eq!(ver(&db), CURRENT_SCHEMA_VERSION + 1);
+        let reopened = ProjectDb::open_existing(dir.join("meta.sqlite")).unwrap();
+        assert_eq!(ver(&reopened), CURRENT_SCHEMA_VERSION + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Archive and restore move a row between `lines` and `archived_lines` in one commit. Two
+    /// reads in `read_snapshot` see the tables before or after that commit, never half of it.
+    #[test]
+    fn read_snapshot_never_sees_half_of_a_row_move() {
+        let dir = std::env::temp_dir().join(format!("layr-db-snapshot-{}", rand::random::<u64>()));
+        let db = ProjectDb::open(dir.join("meta.sqlite")).unwrap();
+        db.write(|tx| { tx.execute_batch("CREATE TABLE a(n TEXT); CREATE TABLE b(n TEXT); INSERT INTO a VALUES('x');")?; Ok(()) }).unwrap();
+        let count = |c: &Connection, t: &str| -> Result<i64> { Ok(c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))?) };
+        let move_row = |from: &str, to: &str| db.write(|tx| {
+            tx.execute_batch(&format!("DELETE FROM {from}; INSERT INTO {to} VALUES('x');"))?;
+            Ok(())
+        }).unwrap();
+        let seen = db.read_snapshot(|c| { let a = count(c, "a")?; move_row("a", "b"); Ok(a + count(c, "b")?) }).unwrap();
+        assert_eq!(seen, 1, "the row must be seen exactly once");
+        let seen = db.read(|c| { let b = count(c, "b")?; move_row("b", "a"); Ok(b + count(c, "a")?) }).unwrap();
+        assert_eq!(seen, 2, "control: two plain reads see the row twice");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn synced_cache_entry_prefers_newer_and_clean_on_tie_and_shares_prune_bucket() {
@@ -808,6 +894,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn schema_21_adds_archived_lines_without_resetting_write_activity() {
+        for existing in [false, true] {
+            let dir = std::env::temp_dir().join(format!("layr-db-archive-{}", rand::random::<u64>()));
+            let path = dir.join("meta.sqlite");
+            let db = ProjectDb::open(&path).unwrap();
+            db.write(|tx| Ok(tx.execute_batch(
+                "DROP TABLE archived_lines;
+                 INSERT INTO lines(name, path, layer_heads_json, change_id, created_at, write_activity_at, write_activity_gen)
+                 VALUES('old', '/old', '{}', 'c', 1, -1, 42);
+                 PRAGMA user_version = 21;",
+            )?)).unwrap();
+            drop(db);
+            let db = if existing { ProjectDb::open_existing(&path) } else { ProjectDb::open(&path) }.unwrap();
+            db.read(|conn| {
+                assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?, CURRENT_SCHEMA_VERSION);
+                assert!(conn.table_exists(None, "archived_lines")?);
+                let row: (i64, i64) = conn.query_row("SELECT write_activity_at, write_activity_gen FROM lines WHERE name = 'old'",
+                    [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                assert_eq!(row, (-1, 42));
+                Ok(())
+            }).unwrap();
+            drop(db);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     /// A schema-20 database gains `lines.write_activity_at` and `write_activity_gen` on open: the
     /// version advances and old rows read them as NULL ("never recorded") and generation 0, with both
     /// `open` and `open_existing`.
@@ -819,7 +932,8 @@ mod tests {
             let db_path = dir.join("meta.sqlite");
             drop(ProjectDb::open(&db_path).unwrap());
             Connection::open(&db_path).unwrap().execute_batch(
-                "ALTER TABLE lines DROP COLUMN write_activity_at;
+                "DROP TABLE archived_lines;
+                 ALTER TABLE lines DROP COLUMN write_activity_at;
                  ALTER TABLE lines DROP COLUMN write_activity_gen;
                  INSERT INTO lines(name, path, layer_heads_json, change_id, created_at) VALUES('old', '/old', '{}', 'c', 1);
                  PRAGMA user_version = 20;",
@@ -832,6 +946,7 @@ mod tests {
                 "SELECT write_activity_at, write_activity_gen FROM lines WHERE name = 'old'", [], |r| Ok((r.get(0)?, r.get(1)?)),
             ).unwrap();
             assert_eq!((at, generation), (None, 0), "existing={existing}");
+            assert!(conn.table_exists(None, "archived_lines").unwrap());
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

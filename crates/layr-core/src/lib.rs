@@ -8,6 +8,7 @@ pub mod layer;
 pub mod model;
 pub mod proc_paths;
 pub mod repo;
+mod repo_archive;
 mod repo_gc;
 mod repo_lines;
 mod repo_merge;
@@ -16,7 +17,7 @@ pub mod revset;
 pub mod run_delta;
 
 pub use config::{
-    AuthorConfig, CacheDecl, CacheSyncPolicy, CheckDecl, GitDecl, GlobalConfig, LayerDecl, LocalPeerConfig, ProtectDecl,
+    AuthorConfig, CacheDecl, CacheSyncPolicy, CheckDecl, GitDecl, GlobalConfig, LayerDecl, LinesDecl, LocalPeerConfig, ProtectDecl,
     RemotePolicyConfig, RepoConfig, SyncMode, layr_home, verify_peer_signature,
 };
 pub use conflict::{
@@ -31,6 +32,7 @@ pub use history::{normalize_repo_path, RawFileAtRev};
 pub use layer::{unlock_peer_layers, LayerRouter, MAIN_LAYER};
 pub use model::*;
 pub use repo::{short_oid, CloneProjectGuard, FlatFile, PreparedMerge, Repo};
+pub use repo_archive::{ArchiveCandidate, ArchivedLine, ARCHIVE_DIR};
 pub use repo_gc::{dir_contains_project_db, discover_project_dirs, ActivityBackfill, RunStateRemoved, RunStateSkip, RunStateSweep};
 pub use revset::{eval_revset, RevsetContext};
 
@@ -134,6 +136,44 @@ mod tests {
         assert!(git_log.status.success());
         assert_eq!(String::from_utf8_lossy(&git_log.stdout).trim(), pub_commits[0].oid);
 
+    }
+
+    /// A cache-scope scan holds the archive-move lock from its DB read to the end of its symlink
+    /// scan. The hook runs inside that window and archives the line only if it can take the lock
+    /// exclusively; without the lock the folder would leave `lines/` mid-scan and the scope only
+    /// its symlink names would look unreferenced.
+    #[test]
+    fn cache_scope_scan_holds_archive_moves_until_its_symlink_scan_ends() -> anyhow::Result<()> {
+        use std::cell::Cell;
+        thread_local! { static SAW: Cell<&'static str> = const { Cell::new("not run") }; }
+        fn archive_feat_if_unlocked(repo: &Repo) {
+            crate::repo::SCOPE_SCAN_HOOK.with(|h| h.set(None));
+            let path = repo.project_dir.join("locks/archive-move.lock");
+            let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).unwrap();
+            let state = if lock.try_lock().is_ok() {
+                drop(lock);
+                repo.line_archive("feat", None, None).unwrap();
+                "moved"
+            } else { "blocked" };
+            SAW.with(|s| s.set(state));
+        }
+        let home = tmp_home("scope-scan-move");
+        let repo = Repo::init(&home, "project")?;
+        fs::write(repo.project_dir.join("lines/main/a.txt"), "a")?;
+        snap_msg(&repo, "main", "seed");
+        let feat = repo.line_new("feat", None, None)?;
+        let scope = repo.project_dir.join("caches/shared-scope");
+        fs::create_dir_all(&scope)?;
+        std::os::unix::fs::symlink(&scope, Path::new(&feat.path).join("linked"))?;
+
+        crate::repo::SCOPE_SCAN_HOOK.with(|h| h.set(Some(archive_feat_if_unlocked)));
+        let scopes = repo.referenced_cache_scopes(false)?;
+        assert_eq!(SAW.with(|s| s.get()), "blocked", "an archive must not move a workspace inside the scan");
+        assert!(scopes.contains("shared-scope"), "{scopes:?}");
+        // After the scan the archive runs, and the scope is found through archive/.
+        repo.line_archive("feat", None, None)?;
+        assert!(repo.referenced_cache_scopes(false)?.contains("shared-scope"));
+        Ok(())
     }
 
     #[test]
