@@ -15,13 +15,8 @@ use layr_node::{BlockBackendMode, NodeDaemonConfig};
 use std::path::{Path, PathBuf};
 
 fn is_remote_source(s: &str) -> bool {
-    s.starts_with("peer://")
-        || s.starts_with("layr://")
-        || s.starts_with("s3://")
-        || s.starts_with("http://")
-        || s.starts_with("https://")
-        || s.starts_with("git://")
-        || s.starts_with("git@")
+    ["peer://", "layr://", "layr+http://", "s3://", "s3+file://", "http://", "https://", "git://", "ssh://"].iter().any(|p| s.starts_with(p))
+        || layr_core::git_remotes::is_scp_ssh_url(s, true)
 }
 
 /// `layr new [src] [name]` — create a new project, import from local Git, or lazily clone a remote.
@@ -43,7 +38,7 @@ pub fn cmd_new(
             let project = name
                 .or_else(|| {
                     s.trim_end_matches('/')
-                        .rsplit('/')
+                        .rsplit(['/', ':'])
                         .next()
                         .map(|seg| seg.trim_end_matches(".git").to_string())
                         .filter(|seg| !seg.is_empty())
