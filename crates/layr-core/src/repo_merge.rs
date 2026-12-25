@@ -4,9 +4,10 @@
 use crate::conflict::{contains_conflict_markers, extract_conflict_hunks, merge_3way_for_path, merge_3way_union};
 use crate::layer::LayerRouter;
 use crate::model::{
-    now_unix, CommitRecord, FileChangeKind, FileStatus, LayerRecord, LineRecord, MergeResult, UnionMerge,
+    CommitRecord, FileChangeKind, FileStatus, LayerRecord, LineRecord, MergeResult, UnionMerge,
 };
 use crate::repo::{parse_author_name_email, FlatFile, Repo};
+use crate::stat_cache::{trusted_device, StatEntry, StatFence, StatSeeds};
 use anyhow::{anyhow, bail, Context, Result};
 use layr_objects::{
     decode_git_tree, encode_git_tree, git_hash, GitObjKind, GitOid, GitTreeEntry, ObjectPool,
@@ -62,46 +63,6 @@ impl GitTreeLeaf {
     #[inline] pub fn is_gitlink(&self) -> bool { self.mode == 0o160000 }
     #[inline] pub fn same_as(&self, other: &Self) -> bool { self.oid == other.oid && self.mode == other.mode }
     #[inline] pub fn git_mode(&self) -> u32 { self.mode }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct StatEntry {
-    dev: i64, ino: i64, size: i64, mtime_sec: i64, mtime_nsec: i64,
-    ctime_sec: i64, ctime_nsec: i64, mode: i64, git_oid: String,
-}
-
-impl StatEntry {
-    fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Self)> {
-        Ok((r.get(0)?, Self {
-            dev: r.get(1)?, ino: r.get(2)?, size: r.get(3)?, mtime_sec: r.get(4)?, mtime_nsec: r.get(5)?,
-            ctime_sec: r.get(6)?, ctime_nsec: r.get(7)?, mode: r.get(8)?, git_oid: r.get(9)?,
-        }))
-    }
-
-    fn from_meta(meta: &fs::Metadata, git_oid: String) -> Self {
-        let k = layr_objects::fsutil::FileStatKey::of(meta);
-        #[cfg(unix)]
-        let mode = (meta.permissions().mode() & 0o777) as i64;
-        #[cfg(not(unix))]
-        let mode = 0o644;
-        Self {
-            dev: k.dev as i64, ino: k.ino as i64, size: k.size as i64,
-            mtime_sec: k.mtime_secs, mtime_nsec: k.mtime_nanos as i64,
-            ctime_sec: k.ctime_secs, ctime_nsec: k.ctime_nanos, mode, git_oid,
-        }
-    }
-
-    fn reusable(&self, root_dev: Option<i64>, now: i64) -> bool {
-        root_dev == Some(self.dev) && self.mtime_sec > 0 && self.mtime_sec.saturating_add(1) < now
-            && self.ctime_sec > 0 && self.ctime_sec.saturating_add(1) < now
-    }
-
-    fn matches(&self, cur: &Self) -> bool {
-        self.dev == cur.dev && self.ino == cur.ino && self.size == cur.size
-            && self.mtime_sec == cur.mtime_sec && self.mtime_nsec == cur.mtime_nsec
-            && self.ctime_sec == cur.ctime_sec && self.ctime_nsec == cur.ctime_nsec
-            && ((self.mode & 0o111) != 0) == ((cur.mode & 0o111) != 0)
-    }
 }
 
 impl FlatFile {
@@ -223,14 +184,6 @@ fn classify_layer_changes<B, C>(
     }
 }
 
-fn trusted_device(root: &Path) -> Option<i64> {
-    #[cfg(unix)]
-    if layr_objects::fsutil::path_has_trusted_ctime(root) {
-        return Some(root.metadata().ok()?.dev() as i64);
-    }
-    None
-}
-
 /// Per-sibling inputs reused across all paths in a single overlap query.
 #[derive(Default)]
 pub(crate) struct WorkspaceProbe {
@@ -315,14 +268,15 @@ impl WorkspaceProbe {
         if meta.is_file() {
             use rusqlite::OptionalExtension;
             let stat = StatEntry::from_meta(&meta, String::new());
-            if stat.reusable(*self.device.get_or_init(|| trusted_device(root)), now_unix())
+            // No clock reading here: probing a sibling never writes into its workspace.
+            if self.device.get_or_init(|| trusted_device(root)).is_some_and(|dev| stat.settled(&StatFence::coarse(dev)))
                 && let Some((_, entry)) = conn.prepare_cached(
                     "SELECT path, dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, mode, git_oid
                      FROM stat_cache WHERE line_name = ?1 AND path = ?2"
                 )?.query_row(params![line.name, rel], StatEntry::from_row).optional()?
                 && entry.matches(&stat)
             {
-                let dirty = entry.git_oid != leaf.oid.to_hex() || GitTreeLeaf::from_git_mode(stat.mode as u32, leaf.oid) != *leaf;
+                let dirty = entry.git_oid != leaf.oid.to_hex() || GitTreeLeaf::from_git_mode(stat.mode(), leaf.oid) != *leaf;
                 if dirty { self.note_meta(root, &meta); }
                 return Ok(dirty);
             }
@@ -821,74 +775,38 @@ impl Repo {
         Ok((scan.changes, scan.dirty))
     }
 
-    fn load_stat_cache(&self, line_name: &str, trusted: bool) -> HashMap<String, StatEntry> {
-        if !trusted { return HashMap::new(); }
-        self.db
-            .query_vec(
-                "SELECT path, dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, mode, git_oid FROM stat_cache WHERE line_name = ?1",
-                params![line_name],
-                StatEntry::from_row,
-            )
-            .unwrap_or_default()
-            .into_iter()
-            .collect()
-    }
-
-    fn stat_hash_file(
-        path: &Path, meta: &fs::Metadata, rel: &str, stat_map: &HashMap<String, StatEntry>,
-        root_dev: Option<i64>, now_sec: i64, keep_bytes: bool,
-    ) -> Result<(u32, GitOid, Option<Vec<u8>>, Option<StatEntry>)> {
-        let stat = StatEntry::from_meta(meta, String::new());
-        let reusable = meta.is_file() && stat.reusable(root_dev, now_sec);
-        if reusable && let Some(e) = stat_map.get(rel).filter(|e| e.matches(&stat))
-            && let Ok(oid) = GitOid::from_hex(&e.git_oid)
-        {
-            layr_objects::cost::inc(layr_objects::cost::Cost::StatCacheHits);
-            return Ok((stat.mode as u32, oid, None, None));
-        }
-        if !keep_bytes && meta.is_file() {
-            let (oid, len) = layr_objects::hash_git_blob_file(path, meta.len())?;
-            layr_objects::cost::inc(layr_objects::cost::Cost::FilesHashed);
-            layr_objects::cost::add(layr_objects::cost::Cost::BytesHashed, len);
-            let update = reusable.then(|| StatEntry { git_oid: oid.to_hex(), ..stat });
-            return Ok((FlatFile::mode(meta), oid, None, update));
-        }
-        let file = FlatFile::read(path, meta)?;
-        layr_objects::cost::inc(layr_objects::cost::Cost::FilesHashed);
-        layr_objects::cost::add(layr_objects::cost::Cost::BytesHashed, file.bytes.len() as u64);
-        let oid = git_hash(GitObjKind::Blob, &file.bytes);
-        let update = reusable.then(|| StatEntry { git_oid: oid.to_hex(), ..stat });
-        Ok((file.mode, oid, keep_bytes.then_some(file.bytes), update))
-    }
-
-    fn insert_stat_entries_tx(tx: &rusqlite::Transaction<'_>, line_name: &str, entries: &[(String, StatEntry)]) -> Result<()> {
-        if entries.is_empty() { return Ok(()); }
-        let mut stmt = tx.prepare_cached(
-            "INSERT OR REPLACE INTO stat_cache(line_name, path, dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, mode, git_oid)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        )?;
-        for (p, e) in entries {
-            stmt.execute(params![line_name, p, e.dev, e.ino, e.size, e.mtime_sec, e.mtime_nsec, e.ctime_sec, e.ctime_nsec, e.mode, e.git_oid])?;
-        }
-        Ok(())
-    }
-
     /// Compare all visible files, including private edits, without storing private data in Git.
     pub(crate) fn fork_files(&self, line: &LineRecord, isolated: &[String]) -> Result<BTreeMap<String, (u32, GitOid)>> {
+        Ok(self.fork_files_with_seeds(line, isolated, false)?.0)
+    }
+
+    /// [`Self::fork_files`], plus the settled stats of files in Git-backed layers, which can seed
+    /// the line's stat cache. Private layer files are never cached. With `fresh` (a new copy being
+    /// verified), every file is read, and the clock first moves past the copy's last write.
+    pub(crate) fn fork_files_with_seeds(&self, line: &LineRecord, isolated: &[String], fresh: bool) -> Result<(BTreeMap<String, (u32, GitOid)>, StatSeeds)> {
         use rayon::prelude::*;
         let root = Path::new(&line.path);
         let layers = self.effective_layers_for_record(line)?;
-        let (root_dev, now_sec) = (trusted_device(root), now_unix());
-        let stat_map = self.load_stat_cache(&line.name, root_dev.is_some());
+        let git_backed: HashSet<&str> = layers.iter()
+            .filter(|l| l.name == crate::layer::MAIN_LAYER || l.visibility.is_git_backed()).map(|l| l.name.as_str()).collect();
+        let fence = StatFence::read(root, fresh);
+        let stat_map = if fresh { HashMap::new() } else { self.load_stat_cache(&line.name, fence) };
         let mut pending = Vec::new();
-        let (links, _) = self.walk_workspace(line, &layers, isolated, None, |rel, _, path, meta| Ok(pending.push((rel, path.to_path_buf(), meta.clone()))))?;
-        let hashed: Vec<(String, (u32, GitOid))> = pending.par_iter().map(|(rel, path, meta)| {
-            let (mode, oid, _, _) = Self::stat_hash_file(path, meta, rel, &stat_map, root_dev, now_sec, false)?;
-            Ok((rel.clone(), (mode, oid)))
+        let (links, _) = self.walk_workspace(line, &layers, isolated, None, |rel, owner, path, meta| {
+            Ok(pending.push((rel, git_backed.contains(owner.as_str()), path.to_path_buf(), meta.clone())))
+        })?;
+        let hashed: Vec<(String, (u32, GitOid), Option<StatEntry>)> = pending.par_iter().map(|(rel, cacheable, path, meta)| {
+            let (mode, oid, _, update) = Self::stat_hash_file(path, meta, rel, &stat_map, fence, false)?;
+            Ok((rel.clone(), (mode, oid), update.filter(|_| *cacheable)))
         }).collect::<Result<Vec<_>>>()?;
-        let mut files: BTreeMap<String, (u32, GitOid)> = hashed.into_iter().collect();
+        let mut seeds = Vec::new();
+        let mut files = BTreeMap::new();
+        for (rel, file, update) in hashed {
+            if let Some(u) = update { seeds.push((rel.clone(), u)); }
+            files.insert(rel, file);
+        }
         for (p, oid) in links { files.insert(p, (0o160000, oid)); }
-        Ok(files)
+        Ok((files, StatSeeds(seeds)))
     }
 
     pub(crate) fn scan_layers(&self, line: &LineRecord, layers: &[LayerRecord]) -> Result<WorkspaceScan> {
@@ -906,9 +824,9 @@ impl Repo {
         if self.vfs_offline(line) { bail!("line '{}' is an offline LayrFS line; start `layr host` first", line.name); }
         self.sync_git_alternates_if_stale(&root.join(".git"));
 
-        let (root_dev, now_sec) = (trusted_device(root), now_unix());
-        let trusted_ctime = root_dev.is_some();
-        let stat_map = self.load_stat_cache(&line.name, trusted_ctime);
+        let fence = StatFence::read(root, false);
+        if fence.is_none() { self.drop_untrusted_stat_cache(&line.name); }
+        let stat_map = self.load_stat_cache(&line.name, fence);
         let mut scan = WorkspaceScan::default();
         for l in layers {
             if l.name == "main" || l.visibility.is_git_backed() { scan.git.insert(l.name.clone(), BTreeMap::new()); } else { scan.private.insert(l.name.clone(), BTreeMap::new()); }
@@ -938,7 +856,7 @@ impl Repo {
                 files.insert(rel, (leaf.clone(), None));
                 return Ok(());
             }
-            let (mode, oid, bytes, update) = Self::stat_hash_file(path, meta, &rel, &stat_map, root_dev, now_sec, true)?;
+            let (mode, oid, bytes, update) = Self::stat_hash_file(path, meta, &rel, &stat_map, fence, true)?;
             if let Some(u) = update { stat_updates.push((rel.clone(), u)); }
             files.insert(rel, (GitTreeLeaf::from_git_mode(mode, oid), bytes));
             Ok(())
@@ -953,13 +871,7 @@ impl Repo {
         }
 
         let stale_paths: Vec<String> = stat_map.keys().filter(|k| !seen_git_paths.contains(*k)).cloned().collect();
-        if trusted_ctime && (!stat_updates.is_empty() || !stale_paths.is_empty()) {
-            let _ = self.db.write(|tx| {
-                let mut del = tx.prepare_cached("DELETE FROM stat_cache WHERE line_name = ?1 AND path = ?2")?;
-                for p in &stale_paths { del.execute(params![line.name, p])?; }
-                Self::insert_stat_entries_tx(tx, &line.name, &stat_updates)
-            });
-        }
+        if fence.is_some() { self.write_stat_cache(&line.name, &stale_paths, &stat_updates); }
         for (layer_name, cur_with_gl) in &mut scan.git {
             let head = line.layer_heads.get(layer_name);
             let (base_entries, head_has_conflicts) = heads.remove(layer_name).unwrap_or_default();

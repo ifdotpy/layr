@@ -22,6 +22,7 @@
 | `cost_contracts` | `every_public_cli_command_executes_a_real_cost_contract` | Every visible public top-level CLI command executes a real, non-vacuous runtime cost contract. |
 | `cost_contracts` | `fork_and_close_scale_as_o_1_db_work_with_zero_hashing` | `fork` and `close` do zero content hashing on a warmed workspace, O(1) SQL write transactions, |
 | `cost_contracts` | `fork_from_line_reuses_warm_stat_cache` | `fork --from-line` reuses the source line's warm `stat_cache` for pre/post source checks and |
+| `cost_contracts` | `fork_seeds_the_new_line_stat_cache` | `fork --from-line` hashes the copy to verify it and seeds the new line's stat cache with those |
 | `cost_contracts` | `layer_review_release_trust_daemon_and_sys_obey_cost_contracts` | `layer`, `review`, `release`, `trust`, `daemon`, and `sys` commands obey zero-write read and bounded write budgets. |
 | `cost_contracts` | `log_why_and_git_commands_scale_as_o_1_db_opens` | `log` (default, `--path`, `-S`), `why`, and `git` (`show`, `blame`, `stash`, `revert`, `cherry-pick`) scale in O(1) DB opens. |
 | `cost_contracts` | `mcp_serve_readonly_session_obeys_zero_write_cost_contract` | `mcp serve` read-only JSON-RPC session executes with zero hashing, zero object writes, and zero SQL write txns. |
@@ -30,6 +31,8 @@
 | `cost_contracts` | `noop_snap_and_amend_obey_cost_contracts_and_golden` | Clean no-op `snap` writes zero objects/txns, and `snap --amend` after 1 edit hashes O(1) files. |
 | `cost_contracts` | `push_and_pull_incremental_scale_as_o_1_db_opens` | Incremental `push` and no-op `pull` against a local bare Git remote scale in O(1) DB opens. |
 | `cost_contracts` | `single_file_snap_scales_as_o_dirty_not_o_tree` | Single-file `snap` hashes O(1) files and runs O(1) write transactions as tree size doubles (100 -> 200). |
+| `cost_contracts` | `stat_cache_detects_immediate_changes_that_keep_size_and_mtime` | A cached stat never hides a change made right after the scan that cached it: an edit in the |
+| `cost_contracts` | `status_right_after_writes_hashes_only_dirty_files` | Files written just now are cached by the first scan: the stat cache fences on the filesystem |
 | `cost_contracts` | `sys_gc_db_opens_stay_constant_across_history_depth` | `sys gc` opens the SQLite DB a bounded constant number of times independent of commit history |
 | `cost_contracts` | `undo_land_and_warm_run_work_obey_cost_contracts` | `undo`, `land` (`--preview` and `--rebase --close`), and warm `run --work` obey bounded cost contracts. |
 | `lifecycle` | `native_line_fork_and_close_enforce_dirty_guard_and_cleanup` | `fork` and legacy `line fork` inherit exact head & content; `close` and legacy `line delete` |
