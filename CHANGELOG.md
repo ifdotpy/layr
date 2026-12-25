@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.20.1](https://github.com/ifdotpy/layr/compare/v2.20.0...v2.20.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **git:** fail closed on native Git HEAD drift and import origin in --from-git ([#547](https://github.com/ifdotpy/layr/issues/547)) ([686fddd](https://github.com/ifdotpy/layr/commit/686fdddab3e46befeae6ed089cd6c0d257a342b5))
+
 ## [2.20.0](https://github.com/ifdotpy/layr/compare/v2.19.1...v2.20.0) (2026-12-25)
 
 
