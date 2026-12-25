@@ -1,3 +1,4 @@
+mod archive;
 mod amend_guard;
 mod cost_contracts;
 mod db_concurrency;

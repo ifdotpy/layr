@@ -125,6 +125,9 @@ pub struct RepoConfig {
     pub rebase: RebaseDecl,
     #[serde(default, skip_serializing_if = "ActionCacheDecl::is_empty")]
     pub action_cache: ActionCacheDecl,
+    /// Line lifecycle policy. Read from the project-local `layr.toml` only.
+    #[serde(default, skip_serializing_if = "LinesDecl::is_empty")]
+    pub lines: LinesDecl,
     /// Project-local `[caches.<name>]` tables without `path`. They set only the eviction
     /// limits of a cache that the tracked `layr.toml` declares.
     #[serde(skip)]
@@ -168,6 +171,20 @@ pub struct ActionCacheDecl {
 
 impl ActionCacheDecl {
     pub fn is_empty(&self) -> bool { self.clang_plugins.is_empty() }
+}
+
+/// `[lines]` in the project-local `layr.toml`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LinesDecl {
+    /// `lines.archive_after_days`: `layr sys sweep` archives native lines with no activity
+    /// (commit, changed file, creation) for this many days. Unset means never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_after_days: Option<u32>,
+}
+
+impl LinesDecl {
+    pub fn is_empty(&self) -> bool { self.archive_after_days.is_none() }
 }
 
 /// `[rebase]` in `layr.toml`.

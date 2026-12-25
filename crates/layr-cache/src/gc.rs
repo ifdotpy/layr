@@ -70,7 +70,12 @@ fn plan_reachable_entries(
 
     {
         let mut stmt = conn.prepare(
-            "SELECT name, layer_heads_json, pending_from_heads_json, storage_id FROM lines",
+            // Archived lines keep their caches. json_extract keeps SQL types, so a missing or
+            // mistyped column fails the row read and the whole GC (fail closed).
+            "SELECT name, layer_heads_json, pending_from_heads_json, storage_id, 0 FROM lines
+             UNION ALL SELECT name, json_extract(row_json, '$.layer_heads_json'),
+                json_extract(row_json, '$.pending_from_heads_json'), json_extract(row_json, '$.storage_id'), 1
+             FROM archived_lines",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -78,11 +83,12 @@ fn plan_reachable_entries(
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
                 r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)? != 0,
             ))
         })?;
         for row in rows {
-            let (name, heads_json, pending_json, storage_id) = row?;
-            active_lines += 1;
+            let (name, heads_json, pending_json, storage_id, archived) = row?;
+            if !archived { active_lines += 1; }
             if let Some(sid) = storage_id { active_storage_keys.insert(sid); }
             active_storage_keys.insert(name.clone());
             for raw in [Some(heads_json), pending_json].into_iter().flatten() {
@@ -262,7 +268,7 @@ fn sweep_orphan_work_slots(
                 in_use_skipped.push(format!("{}/{key}", layr_core::WORK_SLOTS_DIR));
                 continue;
             }
-            if repo.list_lines()?.iter().any(|l| l.storage_key() == key || l.name == key) {
+            if repo.list_lines_with_archived()?.iter().any(|l| l.storage_key() == key || l.name == key) {
                 continue;
             }
             removed += 1;
@@ -287,7 +293,7 @@ fn sweep_orphan_work_slots(
             in_use_skipped.push(format!("{}/{key}", layr_core::WORK_SLOTS_DIR));
             continue;
         }
-        if repo.list_lines()?.iter().any(|l| l.storage_key() == key || l.name == key) {
+        if repo.list_lines_with_archived()?.iter().any(|l| l.storage_key() == key || l.name == key) {
             continue;
         }
         let bytes = dir_disk_usage(&store.path());
@@ -318,6 +324,7 @@ impl CacheManager {
     }
 
     pub fn gc_unreachable_with_grace(repo: &Repo, dry_run: bool, grace: Duration) -> Result<ReachableGcReport> {
+        repo.db.ensure_schema_not_newer("cache GC")?;
         let leased_trees = probe_leased_unpacked_trees(repo, dry_run)?;
         let recent_cutoff = (!grace.is_zero())
             .then(|| now_unix().saturating_sub(grace.as_secs().min(i64::MAX as u64) as i64));
@@ -377,7 +384,7 @@ impl CacheManager {
 
         let (mut removed_orphan_line_dirs, mut removed_orphan_line_bytes) = (0usize, 0u64);
         if let Some(canon_caches) = repo.validated_caches_root() {
-            let referenced = repo.referenced_cache_scopes()?;
+            let referenced = repo.referenced_cache_scopes(dry_run)?;
             let now = SystemTime::now();
             for entry in fs::read_dir(&canon_caches).into_iter().flatten().flatten() {
                 let path = entry.path();
@@ -407,7 +414,7 @@ impl CacheManager {
                     in_use_skipped.push(format!("caches/{name}"));
                     continue;
                 };
-                if repo.get_line(&name)?.is_some() || repo.referenced_cache_scopes()?.contains(&name) {
+                if repo.get_line(&name)?.is_some() || repo.referenced_cache_scopes(false)?.contains(&name) {
                     continue;
                 }
                 let bytes = dir_disk_usage(&canon_target);

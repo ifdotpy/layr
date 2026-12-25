@@ -111,10 +111,13 @@ impl Repo {
     }
 
     pub fn list_lines(&self) -> Result<Vec<LineRecord>> {
-        Ok(self.db.query_vec(
-            &format!("SELECT {} FROM lines ORDER BY CASE WHEN name='main' THEN 0 ELSE 1 END, name", Self::LINE_COLS),
-            [], Self::line_from_row,
-        )?.into_iter().map(|l| self.resolve_line(l)).collect())
+        self.db.read(|conn| self.list_lines_conn(conn))
+    }
+
+    pub(crate) fn list_lines_conn(&self, conn: &rusqlite::Connection) -> Result<Vec<LineRecord>> {
+        let mut stmt = conn.prepare(&format!("SELECT {} FROM lines ORDER BY CASE WHEN name='main' THEN 0 ELSE 1 END, name", Self::LINE_COLS))?;
+        let rows = stmt.query_map([], Self::line_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().map(|l| self.resolve_line(l)).collect())
     }
 
     pub fn line_new(&self, name: &str, rev: Option<&str>, attach_path: Option<&Path>) -> Result<LineRecord> {
@@ -241,6 +244,7 @@ impl Repo {
         names.dedup();
         let locks = names.into_iter().map(|n| self.lock_line_workspace(n)).collect::<Result<_>>()?;
         if self.get_line(name)?.is_some() { bail!("line '{name}' already exists"); }
+        if self.get_archived_line(name)?.is_some() { bail!("line '{name}' is archived; restore it with `layr sys restore {name}`"); }
         if let Some(src) = source {
             self.repair_pending_workspace_unlocked(&src.name)?;
             if !self.get_line(&src.name)?.is_some_and(|l| l.storage_key() == src.storage_key()
@@ -751,12 +755,12 @@ impl Repo {
             Self::clear_stat_cache_tx(tx, name)?;
             let oid: Option<String> = if explicit {
                 tx.query_row(
-                    "DELETE FROM refs WHERE layer = 'main' AND name = ?1 AND immutable = 0 AND NOT EXISTS (SELECT 1 FROM lines WHERE attached_ref = ?1) RETURNING target_oid",
+                    "DELETE FROM refs WHERE layer = 'main' AND name = ?1 AND immutable = 0 AND NOT EXISTS (SELECT 1 FROM lines WHERE attached_ref = ?1) AND NOT EXISTS (SELECT 1 FROM archived_lines WHERE json_extract(row_json, '$.attached_ref') = ?1) RETURNING target_oid",
                     params![line_ref], |r| r.get(0),
                 ).optional()?
             } else if let Some(head_oid) = implicit_head && written.contains(head_oid) {
                 tx.query_row(
-                    "DELETE FROM refs WHERE layer = 'main' AND name = ?1 AND target_oid = ?2 AND immutable = 0 AND NOT EXISTS (SELECT 1 FROM lines WHERE attached_ref = ?1) RETURNING target_oid",
+                    "DELETE FROM refs WHERE layer = 'main' AND name = ?1 AND target_oid = ?2 AND immutable = 0 AND NOT EXISTS (SELECT 1 FROM lines WHERE attached_ref = ?1) AND NOT EXISTS (SELECT 1 FROM archived_lines WHERE json_extract(row_json, '$.attached_ref') = ?1) RETURNING target_oid",
                     params![line_ref, head_oid], |r| r.get(0),
                 ).optional()?
             } else { None };
@@ -820,7 +824,7 @@ impl Repo {
                     fs::read_to_string(&marker).ok().is_some_and(|s| s.trim() == sid)
                 });
                 if (owned_isolated || !crate::repo_gc::dir_contains_project_db(&canon_target))
-                    && let Ok(referenced) = self.collect_referenced_cache_scopes(!owned_isolated)
+                    && let Ok(referenced) = self.collect_referenced_cache_scopes(!owned_isolated, false)
                     && !referenced.contains(name)
                 {
                     retire(&canon_target, "cache");

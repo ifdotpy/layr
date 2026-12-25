@@ -1335,6 +1335,8 @@ pub fn cmd_line_list(ctx: &CliCtx) -> Result<()> {
         let head = l.layer_heads.get(layr_core::MAIN_LAYER).map(|h| short_oid(h)).unwrap_or_else(|| "empty".into());
         println!("{:<18} {:<10} last_dirty={:<3} {}", l.name, head, l.dirty_paths.len(), l.path);
     }
+    let archived = repo.list_archived_lines()?.len();
+    if archived > 0 { println!("({archived} archived lines not shown: `layr sys archive --list`)"); }
     Ok(())
 }
 
@@ -1360,12 +1362,7 @@ fn check_offline_state(repo: &Repo, line: &layr_core::LineRecord) -> Result<()> 
 // Older macOS clients exposed a native checkout and an independent writable
 // FSKit upper under the same name. A native scan cannot see the latter.
 fn has_legacy_view(repo: &Repo, line: &layr_core::LineRecord) -> Result<bool> {
-    if repo.project_dir.join("vfs-state").join(line.storage_key()).try_exists()? { return Ok(true); }
-    let path = repo.project_dir.join("layrfs2-project.json");
-    if !path.try_exists()? { return Ok(false); }
-    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
-    let lines = manifest["lines"].as_array().context("invalid FSKit manifest")?;
-    Ok(lines.iter().any(|entry| entry["name"] == line.name))
+    repo.has_legacy_fskit_view(line)
 }
 
 fn check_native_view(repo: &Repo, line: &layr_core::LineRecord) -> Result<Option<String>> {
@@ -2162,8 +2159,12 @@ pub fn cmd_config_list(ctx: &CliCtx) -> Result<()> {
             or_unset(cache.history.map(|h| h.to_string())), or_unset(cache.limit_gb.map(|g| g.to_string())));
     }
     if let Some(url) = &cfg.git.origin { println!("{GIT_ORIGIN_KEY}={url}"); }
+    if let Some(days) = cfg.lines.archive_after_days { println!("{ARCHIVE_AFTER_DAYS_KEY}={days}"); }
     Ok(())
 }
+
+/// Project-local `[lines] archive_after_days` (see `layr sys archive`).
+const ARCHIVE_AFTER_DAYS_KEY: &str = "lines.archive_after_days";
 
 /// `user.name` / `user.email` live in the machine config (`~/.layr/config.toml`, `[author]`).
 fn author_config_field(key: &str) -> Option<&'static str> {
@@ -2191,6 +2192,10 @@ pub fn cmd_config_get(ctx: &CliCtx, key: String) -> Result<()> {
         let value = repo.load_project_local_config()?.git.origin.ok_or_else(|| anyhow!("config key '{key}' not found"))?;
         return print_config_value(ctx, &key, &value);
     }
+    if key == ARCHIVE_AFTER_DAYS_KEY {
+        let value = repo.load_project_local_config()?.lines.archive_after_days.ok_or_else(|| anyhow!("config key '{key}' not found"))?;
+        return print_config_value(ctx, &key, &value.to_string());
+    }
     let line_path = repo.get_line(&ctx.active_line())?.map(|l| PathBuf::from(l.path));
     let cfg = repo.load_effective_config(line_path.as_deref())?;
     let value = if let Some(name) = key.strip_prefix("check.") {
@@ -2200,7 +2205,7 @@ pub fn cmd_config_get(ctx: &CliCtx, key: String) -> Result<()> {
     } else if let Some(name) = key.strip_prefix("cache.") {
         serde_json::to_string(cfg.caches.get(name).ok_or_else(|| anyhow!("config key '{key}' not found"))?)?
     } else {
-        bail!("unsupported config key '{key}' (use check.<name>, protect.<ref>, cache.<name>, git.origin, user.name, or user.email)");
+        bail!("unsupported config key '{key}' (use check.<name>, protect.<ref>, cache.<name>, git.origin, lines.archive_after_days, user.name, or user.email)");
     };
     print_config_value(ctx, &key, &value)
 }
@@ -2224,8 +2229,18 @@ pub fn cmd_config_set(ctx: &CliCtx, key: String, value: String) -> Result<()> {
     }
     let repo = ctx.open_repo()?;
     if key == GIT_ORIGIN_KEY { return set_git_origin(ctx, &repo, &key, value.trim()); }
+    if key == ARCHIVE_AFTER_DAYS_KEY {
+        let v = value.trim();
+        let days = if v.is_empty() || v == "0" { None } else { Some(v.parse::<u32>().with_context(|| format!("{key} must be a whole number of days"))?) };
+        let mut cfg = repo.load_project_local_config()?;
+        cfg.lines.archive_after_days = days;
+        repo.save_repo_config(&cfg)?;
+        if ctx.json { return ctx.emit_json(&serde_json::json!({ "ok": true, "key": key, "value": days })); }
+        match days { Some(d) => println!("Set {key} = {d} (`layr sys sweep` archives lines inactive this long)"), None => println!("Removed {key}") }
+        return Ok(());
+    }
     let Some(name) = key.strip_prefix("check.") else {
-        bail!("unsupported config set key '{key}' (supports check.<name>, git.origin, user.name, user.email)");
+        bail!("unsupported config set key '{key}' (supports check.<name>, git.origin, lines.archive_after_days, user.name, user.email)");
     };
     // Patch only `checks.<name>.command` in `<project_dir>/layr.toml` so committed check fields
     // (`save_caches`, `peer`, `inputs`) and other local settings remain untouched.
@@ -2282,6 +2297,121 @@ fn scan_git_working_tree_unimported(git_src: &Path) -> (Vec<String>, Vec<String>
     uncommitted.sort();
     gitignored.sort();
     (uncommitted, gitignored)
+}
+
+/// "2 of 5 lines not archived:" followed by one line per failure.
+pub(crate) fn failure_summary(verb: &str, failed: &[(String, String)], total: usize) -> String {
+    let mut out = format!("{} of {total} lines not {verb}:", failed.len());
+    for (name, why) in failed { out.push_str(&format!("\n  '{name}': {why}")); }
+    out
+}
+
+/// Result of one archive policy run (`layr sys archive` without names, `layr sys sweep`).
+#[derive(serde::Serialize)]
+pub(crate) struct ArchivePlan {
+    pub inactive_days: u32,
+    pub applied: bool,
+    pub archived: Vec<String>,
+    pub failed: Vec<(String, String)>,
+    pub candidates: Vec<layr_core::ArchiveCandidate>,
+}
+
+/// List lines inactive for `days` and, with `apply`, archive the ones that are not blocked.
+pub(crate) fn run_archive_policy(ctx: &CliCtx, repo: &layr_core::Repo, days: u32, apply: bool) -> Result<ArchivePlan> {
+    let (cutoff, candidates) = repo.archive_candidates(i64::from(days) * 86_400, ctx.line.as_deref())?;
+    let (mut archived, mut failed) = (Vec::new(), Vec::new());
+    if apply {
+        for c in candidates.iter().filter(|c| c.blocked.is_none()) {
+            match repo.line_archive(&c.name, ctx.line.as_deref(), Some(cutoff)) {
+                Ok(_) => archived.push(c.name.clone()),
+                Err(e) => failed.push((c.name.clone(), format!("{e:#}"))),
+            }
+        }
+    }
+    Ok(ArchivePlan { inactive_days: days, applied: apply, archived, failed, candidates })
+}
+
+pub(crate) fn print_archive_plan(plan: &ArchivePlan) {
+    let now = now_unix();
+    let ready = plan.candidates.iter().filter(|c| c.blocked.is_none()).count();
+    println!("Lines inactive for {}+ days: {} ({ready} can be archived, {} blocked)",
+        plan.inactive_days, plan.candidates.len(), plan.candidates.len() - ready);
+    for c in &plan.candidates {
+        let age = layr_core::format_age(now - c.last_activity);
+        let kept = if c.dirty_paths > 0 { format!(", {} changed files kept", c.dirty_paths) } else { String::new() };
+        match &c.blocked {
+            Some(why) => println!("  blocked        {:<24} last activity {age} ago: {why}", c.name),
+            None if !plan.applied => println!("  would archive  {:<24} last activity {age} ago{kept}", c.name),
+            None if plan.archived.contains(&c.name) => println!("  archived       {:<24} last activity {age} ago{kept}", c.name),
+            None => {}
+        }
+    }
+    for (name, why) in &plan.failed { println!("  failed         {name:<24} {why}"); }
+    if !plan.applied && ready > 0 { println!("Nothing changed. Pass --apply to archive them."); }
+    if !plan.archived.is_empty() { println!("Restore a line with `layr sys restore <name>`."); }
+}
+
+/// `layr sys archive`: archive named lines; without names, show (or `--apply`) the inactivity policy.
+pub fn cmd_archive(ctx: &CliCtx, names: Vec<String>, inactive_days: Option<u32>, apply: bool, list: bool) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    if list {
+        let archived = repo.list_archived_lines()?;
+        if ctx.json { return ctx.emit_json(&archived); }
+        if archived.is_empty() { println!("No archived lines."); }
+        let now = now_unix();
+        for a in &archived {
+            println!("{:<24} archived {} ago, last activity {} ago, {} changed files kept  {}",
+                a.name, layr_core::format_age(now - a.archived_at), layr_core::format_age(now - a.last_activity), a.dirty_paths, a.archive_dir.display());
+        }
+        return Ok(());
+    }
+    if !names.is_empty() {
+        let (mut done, mut failed) = (Vec::new(), Vec::new());
+        for name in &names {
+            match repo.line_archive(name, ctx.line.as_deref(), None) {
+                Ok(a) => done.push(a),
+                Err(e) => failed.push((name.clone(), format!("{e:#}"))),
+            }
+        }
+        if ctx.json {
+            ctx.emit_json(&serde_json::json!({ "archived": done, "failed": failed }))?;
+        } else {
+            for a in &done {
+                let kept = if a.dirty_paths > 0 { format!(" ({} changed files kept)", a.dirty_paths) } else { String::new() };
+                println!("Archived line '{}'{kept} -> {}", a.name, a.archive_dir.display());
+            }
+            if !done.is_empty() { println!("Restore with `layr sys restore <name>`."); }
+        }
+        if !failed.is_empty() { bail!("{}", failure_summary("archived", &failed, names.len())); }
+        return Ok(());
+    }
+    let days = match inactive_days.or(repo.load_project_local_config()?.lines.archive_after_days.filter(|d| *d > 0)) {
+        Some(d) => d,
+        None => bail!("pass line names, or --inactive-days <N>, or set `layr sys config set lines.archive_after_days <N>`"),
+    };
+    let plan = run_archive_policy(ctx, &repo, days, apply)?;
+    if ctx.json { ctx.emit_json(&plan)?; } else { print_archive_plan(&plan); }
+    if !plan.failed.is_empty() { bail!("{}", failure_summary("archived", &plan.failed, plan.failed.len() + plan.archived.len())); }
+    Ok(())
+}
+
+/// `layr sys restore <name>...`: bring archived lines back exactly as they were archived.
+pub fn cmd_restore(ctx: &CliCtx, names: Vec<String>) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let (mut done, mut failed) = (Vec::new(), Vec::new());
+    for name in &names {
+        match repo.line_restore(name) {
+            Ok(l) => done.push(l),
+            Err(e) => failed.push((name.clone(), format!("{e:#}"))),
+        }
+    }
+    if ctx.json {
+        ctx.emit_json(&serde_json::json!({ "restored": done, "failed": failed }))?;
+    } else {
+        for l in &done { println!("Restored line '{}' at {}", l.name, l.path); }
+    }
+    if !failed.is_empty() { bail!("{}", failure_summary("restored", &failed, names.len())); }
+    Ok(())
 }
 
 #[cfg(test)]

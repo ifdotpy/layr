@@ -260,7 +260,16 @@ pub fn prune_project_caches(home: &Path, project: &str, cache_name: Option<&str>
     if !db_path.is_file() {
         anyhow::bail!("project '{project}' not found");
     }
-    ProjectDb::open_existing(&db_path)?.prune_cache_entries(cache_name)
+    let db = ProjectDb::open_existing(&db_path)?;
+    db.ensure_schema_not_newer("cache prune")?;
+    db.prune_cache_entries(cache_name)
+}
+
+/// Opens a project database for a home-wide pruner, or `None` when the project must be skipped
+/// (written by a newer Layr, whose rows this binary may not understand).
+fn open_for_sweep(db_path: &Path, what: &str) -> Result<Option<ProjectDb>> {
+    let db = ProjectDb::open_existing(db_path)?;
+    Ok((!db.skip_for_sweep(what)).then_some(db))
 }
 
 pub fn prune_home_cache_entries(home: &Path, keep_entries: usize) -> Result<usize> {
@@ -268,8 +277,8 @@ pub fn prune_home_cache_entries(home: &Path, keep_entries: usize) -> Result<usiz
     let mut pruned = 0usize;
     for proj in Repo::list_projects(home)? {
         let db_path = home.join("projects").join(&proj).join("meta.sqlite");
-        if db_path.is_file() {
-            pruned += ProjectDb::open_existing(&db_path)?.prune_cache_entries_keep(keep_entries)?;
+        if db_path.is_file() && let Some(db) = open_for_sweep(&db_path, "cache entry prune")? {
+            pruned += db.prune_cache_entries_keep(keep_entries)?;
         }
     }
     Ok(pruned)
@@ -279,8 +288,8 @@ fn prune_home_action_cache(home: &Path, max_bytes_per_project: u64) -> Result<us
     let mut pruned = 0usize;
     for proj in Repo::list_projects(home)? {
         let db_path = home.join("projects").join(&proj).join("meta.sqlite");
-        if db_path.is_file() {
-            pruned += ProjectDb::open_existing(&db_path)?.prune_action_cache_to_bytes(max_bytes_per_project)?;
+        if db_path.is_file() && let Some(db) = open_for_sweep(&db_path, "action cache prune")? {
+            pruned += db.prune_action_cache_to_bytes(max_bytes_per_project)?;
         }
     }
     Ok(pruned)
@@ -291,7 +300,7 @@ fn prune_over_project_quota(home: &Path, max_project_bytes: u64) -> Result<usize
     for proj in Repo::list_projects(home)? {
         let db_path = home.join("projects").join(&proj).join("meta.sqlite");
         if !db_path.is_file() { continue; }
-        let db = ProjectDb::open_existing(&db_path)?;
+        let Some(db) = open_for_sweep(&db_path, "project quota prune")? else { continue };
         while db.total_cache_bytes()? > max_project_bytes {
             if !db.prune_oldest_cache_entry_keeping_one()? {
                 break;
@@ -307,14 +316,14 @@ fn prune_oldest_home_cache_entry_keeping_one(home: &Path) -> Result<bool> {
     for proj in Repo::list_projects(home)? {
         let db_path = home.join("projects").join(&proj).join("meta.sqlite");
         if !db_path.is_file() { continue; }
-        if let Ok(db) = ProjectDb::open_existing(&db_path) {
+        if let Ok(Some(db)) = open_for_sweep(&db_path, "pool size prune") {
             projects_by_size.push((db.total_cache_bytes().unwrap_or(0), db_path));
         }
     }
     // Evict from the largest project first so one bloated repo bears eviction pressure first.
     projects_by_size.sort_by(|a, b| b.0.cmp(&a.0));
     for (_, db_path) in projects_by_size {
-        if ProjectDb::open_existing(&db_path)?.prune_oldest_cache_entry_keeping_one()? {
+        if let Some(db) = open_for_sweep(&db_path, "pool size prune")? && db.prune_oldest_cache_entry_keeping_one()? {
             return Ok(true);
         }
     }

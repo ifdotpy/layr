@@ -1089,6 +1089,7 @@ pub fn cmd_gc(ctx: &CliCtx, stats_only: bool, grace_secs: u64, max_cache_gb: Opt
     let grace = Duration::from_secs(grace_secs);
     for proj in Repo::list_projects(&ctx.home)? {
         let Ok(repo) = Repo::open(&ctx.home, &proj) else { continue };
+        if repo.db.skip_for_sweep("sys gc") { continue; }
         if let Some(gb) = max_cache_gb {
             let rep = CacheManager::evict_lru(&repo, 3usize, gb * 1024 * 1024 * 1024)?;
             if !ctx.json {

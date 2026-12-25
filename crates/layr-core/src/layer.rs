@@ -736,7 +736,7 @@ impl Repo {
             }
         }
         let keys = self.layer_keys()?;
-        for line in self.list_lines()? {
+        for line in self.list_lines_with_archived()? {
             for l in existing_layers {
                 if l.name == MAIN_LAYER { continue; }
                 let Some(oid) = line.layer_heads.get(&l.name) else { continue; };

@@ -1340,6 +1340,7 @@ impl CacheManager {
         max_history_per_cache: usize,
         max_total_bytes: u64,
     ) -> Result<EvictReport> {
+        repo.db.ensure_schema_not_newer("cache eviction")?;
         let (evicted_cache_entries, evicted_action_entries, freed_bytes, total_bytes, remaining_tree_ids) = repo.db.write(|tx| {
             let rows = tx.prepare(&format!("SELECT {ENTRY_COLUMNS} FROM cache_entries"))?
                 .query_map([], cache_entry_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1417,9 +1418,10 @@ impl CacheManager {
     /// respects `grace` based on directory modification time so concurrent `layr fork` or
     /// `layr run` operations are never disturbed.
     pub fn clean_orphaned_cache_dirs(repo: &Repo, grace: Duration) -> Result<CleanReport> {
+        repo.db.ensure_schema_not_newer("the orphaned cache sweep")?;
         let mut report = CleanReport::default();
         let Some(canon_caches) = repo.validated_caches_root() else { return Ok(report); };
-        let referenced = repo.referenced_cache_scopes()?;
+        let referenced = repo.referenced_cache_scopes(false)?;
         let now = SystemTime::now();
         for entry in fs::read_dir(&canon_caches).into_iter().flatten().flatten() {
             let path = entry.path();
