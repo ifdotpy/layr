@@ -4676,7 +4676,7 @@ impl Repo {
                     });
                     self.save_repo_config(&rcfg)?;
                 } else {
-                    eprintln!("warning: skipped importing 'origin' remote from source Git repo; add it manually with `layr remote add --local origin <url>`");
+                    eprintln!("warning: skipped importing 'origin' remote from source Git repo; add it manually with `layr trust remote add --local origin <url>`");
                 }
             }
         }

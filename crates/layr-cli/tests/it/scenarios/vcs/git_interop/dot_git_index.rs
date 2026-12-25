@@ -688,6 +688,29 @@ fn managed_cache_symlinks_excluded_and_snap_lists_files() {
         let _ = fs::remove_file(&alias_home);
     }
 
+    // 6. `layr pull` with no remotes or a URL hints `layr trust remote add`, and `git:///path`
+    //    explains to use a local path or `file:///path` instead of treating it as a network host.
+    let no_rem = run_layr(&home, Some(&main_dir), &["pull"]);
+    let no_rem_err = String::from_utf8_lossy(&no_rem.stderr);
+    assert!(!no_rem.status.success() && no_rem_err.contains("layr trust remote add"), "no_rem_err={no_rem_err}");
+    let url_pull = run_layr(&home, Some(&main_dir), &["pull", "https://user:secret_tok@github.com/org/repo.git"]);
+    let url_pull_err = String::from_utf8_lossy(&url_pull.stderr);
+    assert!(!url_pull.status.success() && url_pull_err.contains("layr trust remote add --local") && !url_pull_err.contains("secret_tok"), "url_pull_err={url_pull_err}");
+    let bad_git = run_layr(&home, Some(&main_dir), &["trust", "remote", "add", "--local", "origin", "git:///tmp/local-repo"]);
+    let bad_git_err = String::from_utf8_lossy(&bad_git.stderr);
+    assert!(!bad_git.status.success() && bad_git_err.contains("--full file:///tmp/local-repo") && bad_git_err.contains("'/tmp/local-repo'"), "bad_git_err={bad_git_err}");
+    let bad_new = run_layr(&home, None, &["new", "git:///tmp/local-repo", "badproj"]);
+    let bad_new_err = String::from_utf8_lossy(&bad_new.stderr);
+    assert!(!bad_new.status.success() && bad_new_err.contains("--full file:///tmp/local-repo") && !home.join("projects/badproj").exists(), "bad_new_err={bad_new_err}");
+    // Single-argument `layr new --full file:///...` routes cleanly to `cmd_clone`.
+    let file_bare = tmp_dir("file-url-bare");
+    assert!(Command::new("git").args(["init", "--bare", "-q", file_bare.to_str().unwrap()]).status().unwrap().success());
+    layr_ok(&home, Some(&main_dir), &["trust", "remote", "add", "--local", "fb", file_bare.to_str().unwrap()]);
+    layr_ok(&home, Some(&main_dir), &["push", "fb"]);
+    let file_clone = run_layr(&home, None, &["new", "--full", &format!("file://{}", file_bare.display())]);
+    assert!(file_clone.status.success(), "file_clone failed: {}", String::from_utf8_lossy(&file_clone.stderr));
+    let _ = fs::remove_dir_all(&file_bare);
+
     let _ = fs::remove_dir_all(&home);
 }
 
