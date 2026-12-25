@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.20.0](https://github.com/ifdotpy/layr/compare/v2.19.1...v2.20.0) (2026-12-25)
+
+
+### Features
+
+* **cache:** upgrade to Rust 1.101.0, simplify Cargo adapter, and improve cache save diagnostics ([#545](https://github.com/ifdotpy/layr/issues/545)) ([102616b](https://github.com/ifdotpy/layr/commit/102616becb9a62ced26065c670e1ec1be88e4303))
+
 ## [2.19.1](https://github.com/ifdotpy/layr/compare/v2.19.0...v2.19.1) (2026-12-24)
 
 
