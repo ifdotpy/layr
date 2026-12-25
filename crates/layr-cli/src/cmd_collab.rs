@@ -565,12 +565,12 @@ pub(crate) fn warm_line(
     repo: &layr_core::Repo, line: &layr_core::LineRecord, names: &[String], source: Option<&layr_core::LineRecord>,
     explicit: bool,
 ) -> Result<CacheOutcomes> {
-    warm_line_mode(repo, line, names, source, explicit, false)
+    warm_line_mode(repo, line, names, source, explicit, false, None)
 }
 
 pub(crate) fn warm_line_mode(
     repo: &layr_core::Repo, line: &layr_core::LineRecord, names: &[String], source: Option<&layr_core::LineRecord>,
-    explicit: bool, fresh_checkout: bool,
+    explicit: bool, fresh_checkout: bool, from_hint: Option<&str>,
 ) -> Result<CacheOutcomes> {
     let root = Path::new(&line.path);
     let config = repo.load_effective_config(Some(root))?;
@@ -586,6 +586,24 @@ pub(crate) fn warm_line_mode(
         layr_core::Repo::validate_workspace_rel_path(root, &decl.path)?;
         let path = root.join(&decl.path);
         let has_head = line.layer_heads.contains_key("main");
+        if source.is_none() && fresh_checkout && selected && has_head {
+            let head = &line.layer_heads["main"];
+            let platform = layr_cache::PlatformKey::for_workspace(&decl.adapter, root);
+            if !CacheManager::has_exact_cache(repo, head, &name, &decl.path, &platform)? {
+                let has_store_ancestor = CacheManager::find_warm_cache(repo, head, &name, &platform)?.is_some()
+                    || (name != decl.path && CacheManager::find_warm_cache(repo, head, &decl.path, &platform)?.is_some());
+                let adopted = if has_store_ancestor {
+                    CacheManager::adopt_from_donor_lines(repo, line, from_hint, &name, &decl, false, true, &mut batch)?
+                } else {
+                    CacheManager::adopt_from_donor_lines(repo, line, from_hint, &name, &decl, true, false, &mut batch)?
+                };
+                if let Some(mut rep) = adopted {
+                    batch.include(&decl, &mut rep)?;
+                    outcomes.insert(name, cache_outcome(&rep));
+                    continue;
+                }
+            }
+        }
         let restore = (selected && has_head).then_some(|batch: &mut _| CacheManager::restore_for_batch(repo, line, &name, &decl, &[], batch));
         let live = source.map(|from| (path.as_path(), Path::new(&from.path)));
         match CacheManager::adopt_or_restore(repo, &line.name, &name, &decl, live, root, &mut batch, restore)? {
@@ -711,13 +729,32 @@ pub fn cmd_cache_clean(ctx: &CliCtx) -> Result<()> {
     ctx.emit_or(&rep, || println!("Cleaned line '{line_name}' caches: removed {} dirs, freed {:.2} MiB", rep.removed_dirs, mib(rep.freed_bytes)))
 }
 
-pub fn cmd_cache_gc(ctx: &CliCtx, max_gb: u64) -> Result<()> {
+pub fn cmd_cache_gc(ctx: &CliCtx, max_gb: Option<u64>, dry_run: bool) -> Result<()> {
     let repo = ctx.open_repo()?;
-    let rep = CacheManager::evict_lru(&repo, 3usize, max_gb * 1024 * 1024 * 1024)?;
+    if let Some(gb) = max_gb {
+        if dry_run { bail!("--dry-run is only supported in reachability GC mode (omit --max-gb)"); }
+        let rep = CacheManager::evict_lru(&repo, 3usize, gb * 1024 * 1024 * 1024)?;
+        return ctx.emit_or(&rep, || {
+            for p in &rep.in_use_skipped { println!("in use, skipped: {p}"); }
+            println!("Cache GC (lru): evicted {} entries, removed {} unpacked trees, freed {:.2} MiB",
+                rep.evicted_cache_entries, rep.cleaned_unpacked_dirs, mib(rep.freed_bytes));
+        });
+    }
+    let rep = CacheManager::gc_unreachable(&repo, dry_run)?;
     ctx.emit_or(&rep, || {
         for p in &rep.in_use_skipped { println!("in use, skipped: {p}"); }
-        println!("Cache GC: evicted {} entries, removed {} unpacked trees, freed {:.2} MiB",
-            rep.evicted_cache_entries, rep.cleaned_unpacked_dirs, mib(rep.freed_bytes));
+        let tag = if rep.dry_run { "reachable, dry-run" } else { "reachable" };
+        let verb = if rep.dry_run { "would remove" } else { "removed" };
+        println!("Cache GC ({tag}): {} active line(s), {} root commit(s)", rep.active_lines, rep.root_commits);
+        println!(
+            "  build_caches: {} kept ({:.2} MiB), {verb} {} unreachable entries ({:.2} MiB), {} unpacked trees, {} orphan line dirs, {} orphan work slots",
+            rep.kept_cache_entries, mib(rep.kept_cache_bytes), rep.evicted_cache_entries,
+            mib(rep.evicted_cache_bytes), rep.cleaned_unpacked_dirs, rep.removed_orphan_line_dirs, rep.removed_orphan_work_slots,
+        );
+        println!(
+            "  action_cache: {} entries ({:.2} MiB) kept",
+            rep.action_cache_entries, mib(rep.action_cache_bytes),
+        );
     })
 }
 

@@ -71,7 +71,7 @@ impl InputFloor {
         self.min_ancestors(d, f)
     }
 
-    fn for_file(&self, rel: &str) -> Option<Stamp> {
+    pub(crate) fn for_file(&self, rel: &str) -> Option<Stamp> {
         let mut f = self.global;
         if let Some(&s) = self.files.get(rel) { f = Some(f.map_or(s, |c| c.min(s))); }
         self.min_ancestors(rel, f)

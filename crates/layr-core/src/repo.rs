@@ -1895,6 +1895,10 @@ impl Repo {
         self.db.query_opt("SELECT pending_from_heads_json FROM lines WHERE name = ?1", params![line_name], |r| r.get::<_, Option<String>>(0)).map(|o| o.flatten())
     }
 
+    pub fn has_pending_workspace_op(&self, line_name: &str) -> Result<bool> {
+        Ok(self.read_pending_workspace_json(line_name)?.is_some())
+    }
+
     pub fn repair_pending_workspace(&self, line_name: &str) -> Result<bool> {
         if self.read_pending_workspace_json(line_name)?.is_none() {
             return Ok(false);

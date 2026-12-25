@@ -120,7 +120,7 @@ fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool, keep_times:
             if keep_times
                 && let Err(err) = restore_cloned_dir_times(src, dst)
             {
-                let _ = fs::remove_dir_all(dst);
+                remove_dir_tree_best_effort(dst);
                 return Err(err);
             }
             crate::cost::inc(crate::cost::Cost::ReflinkDirs);
@@ -170,10 +170,40 @@ fn restore_cloned_dir_times(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+fn remove_dir_tree_best_effort(dst: &Path) {
+    if fs::remove_dir_all(dst).is_ok() { return; }
+    let mut stack = vec![dst.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(m) = fs::symlink_metadata(&d) else { continue };
+        if m.file_type().is_symlink() { continue; }
+        #[cfg(unix)]
+        if m.is_dir() {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mode = m.permissions().mode();
+            if mode & 0o700 != 0o700
+                && let Ok(f) = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(&d)
+            {
+                let _ = f.set_permissions(fs::Permissions::from_mode(mode | 0o700));
+            }
+            if let Ok(rd) = fs::read_dir(&d) { stack.extend(rd.flatten().map(|e| e.path())); }
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = m.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(&d, perms);
+            }
+            if m.is_dir() && let Ok(rd) = fs::read_dir(&d) { stack.extend(rd.flatten().map(|e| e.path())); }
+        }
+    }
+    let _ = fs::remove_dir_all(dst);
+}
+
 fn create_tree<T>(dst: &Path, fill: impl FnOnce() -> Result<T>) -> Result<T> {
     fs::create_dir(dst)?;
     let result = fill();
-    if result.is_err() { let _ = fs::remove_dir_all(dst); }
+    if result.is_err() { remove_dir_tree_best_effort(dst); }
     result
 }
 
@@ -197,7 +227,7 @@ pub fn populate_workspace(src: &Path, dst: &Path, caches: &Path, workspace: Opti
     if caches.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
         bail!("unsafe project cache root {}", caches.display());
     }
-    let mut plan = CopyPlan { caches: Some((caches, canonical)), keep_times: true, exact_times: false, ..Default::default() };
+    let mut plan = CopyPlan { caches: Some((caches, canonical)), keep_times: true, exact_times: false, skip_root_mtime: true, ..Default::default() };
     if let Some((from, to)) = workspace {
         plan.roots.push(CopyRoot::new(from, to)?);
     }
@@ -219,6 +249,8 @@ struct CopyPlan {
     keep_times: bool,
     /// Fail when the filesystem does not retain exact nanosecond times (for mtime build caches).
     exact_times: bool,
+    /// Do not lower the caller-reserved workspace root's mtime (preserves APFS birth time).
+    skip_root_mtime: bool,
 }
 
 /// Resolve trusted roots once. Link targets may use either spelling, but
@@ -241,7 +273,7 @@ impl CopyPlan {
         let exact = self.exact_times;
         self.files.par_iter().try_for_each(|(sp, dp)| reflink_file_mode(sp, dp, exact))?;
         for (dir, meta) in &self.dirs {
-            if self.keep_times {
+            if self.keep_times && (!self.skip_root_mtime || dir != dst) {
                 apply_file_mtime(&fs::File::open(dir)?, dir, meta.modified()?, exact)?;
             }
             let _ = fs::set_permissions(dir, meta.permissions());

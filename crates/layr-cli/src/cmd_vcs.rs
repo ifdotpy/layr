@@ -945,10 +945,17 @@ pub(crate) fn execute_land(
     let merge_union = std::mem::take(&mut res.union_merged);
     res.union_merged = rebase_union;
     layr_core::add_union_merges(&mut res.union_merged, merge_union);
-    let close_target = if !extra.close || res.has_conflicts { None }
-        else if source != merge_dest_line && source != "main" && repo.get_line(source)?.is_some() { Some(source.to_owned()) }
-        else if merge_dest_line != line && line != "main" { Some(line) }
+    let source_line_name = if res.has_conflicts { None }
+        else if source != merge_dest_line && repo.get_line(source)?.is_some() { Some(source.to_owned()) }
+        else if merge_dest_line != line { Some(line.clone()) }
         else { None };
+    if let Some(ref src_line) = source_line_name
+        && let Err(err) = layr_cache::CacheManager::promote_landed_caches(&repo, src_line, &merge_dest_line, &landed_src_oid, &res.commit_oid)
+    {
+        eprintln!("warning: landed cleanly, but cache promotion from '{src_line}' to '{merge_dest_line}' skipped: {err:#}");
+    }
+    let close_target = if !extra.close || res.has_conflicts { None }
+        else { source_line_name.filter(|s| s != "main") };
     let (mut closed_line, mut kept_open_reason) = (None, None);
     if let Some(target_to_close) = close_target {
         match close_line_checked_at_tip(ctx, &repo, &target_to_close, false, Some(&landed_src_oid)) {
@@ -1293,7 +1300,7 @@ pub(crate) fn create_line_with_policy(repo: &Repo, mounts: &[String], args: Line
     let fresh_checkout = attach_path.is_none() && !replay;
     let (line, mut caches) = repo.create_native_line(&name, from.as_deref(), attach_path.as_deref(), !no_private, None, |line| {
         let cache_existed = repo.project_dir.join("caches").join(&line.name).symlink_metadata().is_ok();
-        let outcomes = crate::cmd_collab::warm_line_mode(repo, line, mounts, None, false, fresh_checkout)?;
+        let outcomes = crate::cmd_collab::warm_line_mode(repo, line, mounts, None, false, fresh_checkout, from.as_deref())?;
         if !cache_existed { repo.mark_line_cache_owner(line); }
         Ok(outcomes)
     })?;

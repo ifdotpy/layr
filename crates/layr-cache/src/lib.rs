@@ -10,7 +10,9 @@ pub mod action_cache;
 pub mod adapters;
 mod cache_common;
 mod digest_cache;
+pub mod gc;
 pub mod inputs;
+pub mod promote;
 pub mod store;
 
 pub use action_cache::{
@@ -29,6 +31,8 @@ pub use adapters::{
     CACHE_META_FILE,
 };
 pub use adapters::node::InstallChecks;
+pub use gc::ReachableGcReport;
+pub use promote::PromoteReport;
 pub use store::{
     adapter_is_mtime_based, adapter_evidence, cache_native_dir, Evidence, work_slot_eligible, ensure_unpacked_tree,
     prepare_fuse_caches, restore_order, restore_selected,
@@ -40,6 +44,9 @@ pub use store::{
     WorkSlots,
     lock_unpacked_shared, UnpackedLock, EVICT_PROTECT_RECENT_SECS,
 };
+
+#[cfg(test)]
+mod lifecycle_tests;
 
 #[cfg(test)]
 mod tests {

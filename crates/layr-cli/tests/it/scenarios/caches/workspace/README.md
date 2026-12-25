@@ -16,6 +16,7 @@
 | `cache_publication` | `a_later_check_replaces_the_roots_it_saves` | A later check replaces the roots it saves and carries the inputs it wrote. |
 | `cache_publication` | `a_restored_graph_publishes_for_head_with_its_changed_inputs` | A graph restored from an older commit is published for HEAD, by a check or a manual save, |
 | `cache_publication` | `cache_roots_publish_as_one_after_the_last_check` | cache roots publish as one after the last check |
+| `cache_publication` | `cache_save_distinguishes_undeclared_caches_from_missing_dirs` | cache save distinguishes undeclared caches from missing dirs |
 | `canary_tools` | `real_cargo_and_ninja_warm_cache_relocates_across_lines` | Real `cargo`, `ninja`, and `clang` builds save warm caches and relocate cleanly to forked lines. |
 | `canary_tools` | `real_cargo_fork_exact_commit_hits_100pct_fresh_and_edit_recompiles` | Real `cargo` multi-crate workspace with two Cargo caches (`cargo` + `cargo_osr`), |
 | `canary_tools` | `real_pnpm_and_npm_lockfile_warm_cache_relocates_across_lines` | Real `pnpm` and `npm` offline installs produce lockfiles + `node_modules` that save, |
@@ -103,6 +104,10 @@
 | `evidence` | `yarn_quoted::btrfs` | yarn quoted btrfs |
 | `evidence` | `yarn_quoted::fuse` | yarn quoted fuse |
 | `evidence` | `yarn_quoted::plain` | yarn quoted plain |
+| `line_local_lifecycle` | `cache_gc_reachable_preserves_open_lines_and_keeps_max_gb_compat` | `layr cache gc` defaults to reachability mode (keeping every cache reachable from `main` and |
+| `line_local_lifecycle` | `fork_reflinks_noop_sdk_cache_isolates_and_close_leaves_zero_orphans` | `layr fork` CoW-reflinks `adapter = "none"` SDK trees (with read-only files and nested subdirs), |
+| `line_local_lifecycle` | `land_cache_promotion_fails_closed_on_conflict_and_corrupt_source` | Conflicted lands and corrupt source caches fail closed without overwriting `main`'s working cache. |
+| `line_local_lifecycle` | `land_promotes_cargo_and_sdk_caches_and_next_fork_is_100pct_fresh` | `layr land` promotes warm `target/` and `.sdk/` from the feature line into `main` via CoW |
 | `multi_graph_clock` | `a_fresh_fuse_lower_keeps_an_exact_graph_warm_next_to_an_ancestor` | A fresh FUSE lower gives every source one old time, so the restore skips the source scan. |
 | `multi_graph_clock` | `all_restored_graphs_share_one_source_clock` | all restored graphs share one source clock |
 | `multi_graph_clock` | `close_after_land_uses_status_ignore_rules` | close after land uses status ignore rules |
