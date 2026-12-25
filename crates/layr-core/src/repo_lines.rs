@@ -469,12 +469,14 @@ impl Repo {
     pub fn vfs_offline(&self, line: &LineRecord) -> bool {
         if line.mount_kind != "fuse" { return false; }
         let root = Path::new(&line.path);
-        if line.is_attached {
-            let Some(git) = self.validated_project_subdir("git") else { return true; };
-            fs::read_link(root.join(".git")).ok() != Some(git.join(format!("{}.git", line.storage_key())))
-        } else {
-            root.parent().is_none_or(|p| same_fs_dev(p, root))
-        }
+        if !line.is_attached { return root.parent().is_none_or(|p| same_fs_dev(p, root)); }
+        let Some(git) = self.validated_project_subdir("git") else { return true; };
+        // Layr writes the link from the uncanonicalized project dir (`/var/...` on macOS, any symlinked LAYR_HOME),
+        // so compare the link's directory by identity. The name must be this line's mirror, and the mirror must not
+        // be a symlink (refresh writes through it); a missing mirror still counts as online.
+        let Ok(t) = fs::read_link(root.join(".git")).map(|t| root.join(t)) else { return true; };
+        t.file_name().is_none_or(|n| *n != *format!("{}.git", line.storage_key()) || fs::symlink_metadata(git.join(n)).is_ok_and(|m| m.file_type().is_symlink()))
+            || t.parent().and_then(|p| fs::canonicalize(p).ok()).as_ref() != Some(&git)
     }
 
     /// If `rev` targets a line (including parent-suffix expressions like `@~1`, `feat ^`, or
