@@ -100,7 +100,7 @@ fn restart_verifies_ownership_and_reports_the_running_version() -> Result<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn land_respects_exact_write_policy() -> Result<()> {
-    if !std::path::Path::new("/dev/fuse").exists() { return Ok(()); }
+    if !layr_testkit::Backend::Fuse.require_or_skip() { return Ok(()); }
     let mut host = Host::new()?;
     let lines = layr_core::Repo::init(&host.home, "demo")?.project_dir.join("lines");
     fs::write(lines.join("main/saved"), "lower")?;
@@ -133,7 +133,7 @@ fn land_respects_exact_write_policy() -> Result<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn recover_registered_fuse_lines_after_stop_and_crash() -> Result<()> {
-    if !std::path::Path::new("/dev/fuse").exists() {
+    if !layr_testkit::Backend::Fuse.require_or_skip() {
         return Ok(());
     }
     let mut host = Host::new()?;
@@ -217,7 +217,7 @@ fn recover_registered_fuse_lines_after_stop_and_crash() -> Result<()> {
 #[test]
 fn live_restart_keeps_open_files_and_routes_new_mounts_to_the_successor() -> Result<()> {
     use std::io::Write;
-    if !std::path::Path::new("/dev/fuse").exists() {
+    if !layr_testkit::Backend::Fuse.require_or_skip() {
         return Ok(());
     }
     let mut host = Host::new()?;
@@ -331,7 +331,7 @@ fn predecessor_recovers_after_successor_sigterm() -> Result<()> {
 
 #[cfg(target_os = "linux")]
 fn check_successor_exit(signal: i32) -> Result<()> {
-    if !std::path::Path::new("/dev/fuse").exists() {
+    if !layr_testkit::Backend::Fuse.require_or_skip() {
         return Ok(());
     }
     let mut host = Host::new()?;
@@ -366,7 +366,7 @@ fn check_successor_exit(signal: i32) -> Result<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn restart_racing_predecessor_exit_preserves_both_generations() -> Result<()> {
-    if !std::path::Path::new("/dev/fuse").exists() {
+    if !layr_testkit::Backend::Fuse.require_or_skip() {
         return Ok(());
     }
     let mut host = Host::new()?;

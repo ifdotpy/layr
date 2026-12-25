@@ -18,4 +18,5 @@ fuser = { path = "../../vendor/fuser" }
 rustix.workspace = true
 
 [dev-dependencies]
+layr-testkit.workspace = true
 rand.workspace = true
