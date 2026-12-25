@@ -128,6 +128,41 @@ impl RemoteTransport {
 
     pub fn is_git(&self) -> bool { matches!(self, Self::Git { .. }) }
 
+    /// URL and project of a project-scoped gateway URL: Layr Cloud answers each project at
+    /// `<origin>[/<prefix>]/p/<project>` (`/v2/p/<project>`). `Ok(None)` for an unscoped peer.
+    /// Fails closed on a scoped URL that the gateway could read as another route: a bad or
+    /// path-changing escape, a missing project, extra segments, a query or a fragment.
+    fn cloud_scope(&self) -> Result<Option<(reqwest::Url, String)>> {
+        let (Self::Peer { base_url } | Self::LayrCloud { base_url }) = self else { return Ok(None) };
+        let url = reqwest::Url::parse(base_url).with_context(|| format!("invalid remote URL '{base_url}'"))?;
+        let mut segs = url.path_segments().into_iter().flatten().map(|seg| {
+            let bad = || anyhow!("remote URL '{base_url}' has a bad or path-changing escape in '{seg}'");
+            let mut parts = seg.split('%');
+            let mut out = parts.next().unwrap_or_default().as_bytes().to_vec();
+            for part in parts {
+                let hex = part.get(..2).filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit())).ok_or_else(bad)?;
+                out.extend([u8::from_str_radix(hex, 16)?].iter().chain(&part.as_bytes()[2..]));
+            }
+            String::from_utf8(out).ok().filter(|d| !d.contains(['/', '\0'])).ok_or_else(bad)
+        }).collect::<Result<Vec<_>>>()?;
+        while segs.last().is_some_and(String::is_empty) { segs.pop(); }
+        let Some(at) = segs.iter().position(|seg| seg == "p") else { return Ok(None) };
+        match &segs[at + 1..] {
+            [project] if !project.is_empty() && url.query().is_none() && url.fragment().is_none() => Ok(Some((url, project.clone()))),
+            _ => bail!("remote URL '{base_url}' is a Layr Cloud route but not <origin>/v2/p/<project> without a query or fragment"),
+        }
+    }
+
+    /// Refuse a project-scoped remote URL (`.../v2/p/<project>`) that serves another project.
+    /// Without this check every request goes to `/v2/projects/<local>/...` under the other
+    /// project's gateway, which answers `404 unknown v2 endpoint`.
+    pub fn ensure_serves_project(&self, remote_name: &str, project: &str) -> Result<()> {
+        let Some((mut url, scoped)) = self.cloud_scope()?.filter(|(_, scoped)| scoped != project) else { return Ok(()) };
+        let shown = url.to_string();
+        if let Ok(mut segs) = url.path_segments_mut() { segs.pop_if_empty().pop().push(project); }
+        bail!("remote '{remote_name}' ({shown}) serves Layr Cloud project '{scoped}', but this project is '{project}'; add a project remote for it: `layr trust remote add --local {remote_name} {url}`")
+    }
+
     pub fn label(&self) -> &'static str {
         match self { Self::Git { .. } => "git", Self::LayrCloud { .. } => "layr", Self::Peer { .. } => "peer", Self::S3 { .. } => "s3" }
     }
@@ -529,7 +564,8 @@ pub fn sync_push(repo: &Repo, remote_name: &str, include_caches_override: Option
     sync_push_layers(repo, remote_name, None, include_caches_override)
 }
 
-pub fn sync_push_tags(repo: &Repo, remote_name: &str) -> Result<SyncReport> {
+/// Push tags. A non-Git remote gets `main`, without the refs of `held_lines`.
+pub fn sync_push_tags(repo: &Repo, remote_name: &str, held_lines: &BTreeSet<String>) -> Result<SyncReport> {
     let (_cfg, policy) = resolve_remote_policy(repo, remote_name)?;
     if let RemoteTransport::Git { ref url } = RemoteTransport::parse(&policy.url)? {
         let (mut pushed_refs, mut transferred_git) = (0usize, 0usize);
@@ -541,7 +577,7 @@ pub fn sync_push_tags(repo: &Repo, remote_name: &str) -> Result<SyncReport> {
         }
         return Ok(SyncReport { transferred_git, synced_refs: pushed_refs, ..SyncReport::new(remote_name, "git") });
     }
-    sync_push_layers(repo, remote_name, Some(&[layr_core::MAIN_LAYER.to_string()]), Some(false))
+    sync_push_with_options(repo, remote_name, Some(&[layr_core::MAIN_LAYER.to_string()]), Some(false), None, None, held_lines)
 }
 
 pub fn sync_push_layers(repo: &Repo, remote_name: &str, explicit_layers: Option<&[String]>, include_caches_override: Option<bool>) -> Result<SyncReport> {
@@ -552,15 +588,27 @@ pub fn sync_push_with_expect(
     repo: &Repo, remote_name: &str, explicit_layers: Option<&[String]>,
     include_caches_override: Option<bool>, expected_target_oid: Option<&str>,
 ) -> Result<SyncReport> {
-    sync_push_with_options(repo, remote_name, explicit_layers, include_caches_override, expected_target_oid, None)
+    sync_push_with_options(repo, remote_name, explicit_layers, include_caches_override, expected_target_oid, None, &BTreeSet::new())
 }
 
+/// Drop `refs/heads/<line>` of each line in `held_lines` from a push snapshot. A line whose
+/// native Git `HEAD` drifted from its Layr head has no single published state; holding its
+/// ref back leaves the remote's copy unchanged instead of publishing either side.
+fn hold_line_refs(snapshot: &mut ProjectMetaSnapshot, held_lines: &BTreeSet<String>) {
+    snapshot.refs.retain(|r| r.layer != layr_core::MAIN_LAYER || r.name.strip_prefix("refs/heads/").is_none_or(|l| !held_lines.contains(l)));
+}
+
+/// [`sync_push`] with every option. For `peer://`, `layr://` and `s3://` remotes the refs of
+/// `held_lines` are not sent (see [`hold_line_refs`]); `main` must never be held.
 pub fn sync_push_with_options(
     repo: &Repo, remote_name: &str, explicit_layers: Option<&[String]>,
     include_caches_override: Option<bool>, expected_target_oid: Option<&str>, keep_cache_entries: Option<usize>,
+    held_lines: &BTreeSet<String>,
 ) -> Result<SyncReport> {
+    if held_lines.contains(layr_core::MAIN_LAYER) { bail!("line 'main' cannot be held back from a push"); }
     let (cfg, policy) = resolve_remote_policy(repo, remote_name)?;
     let transport = RemoteTransport::parse(&policy.url)?;
+    transport.ensure_serves_project(remote_name, &repo.project)?;
     let include_caches = effective_include_caches(&transport, &policy, include_caches_override);
     let expected_resolved = match expected_target_oid {
         Some(exp) => Some(if let Ok(oid) = GitOid::from_hex(exp) { oid.to_hex() } else {
@@ -609,6 +657,7 @@ pub fn sync_push_with_options(
         RemoteTransport::Peer { .. } | RemoteTransport::LayrCloud { .. } | RemoteTransport::S3 { .. } => {
             let allowed_layers = compute_allowed_layers(&policy, explicit_layers);
             let mut snapshot = read_project_meta_snapshot(repo, Some(&allowed_layers), include_caches)?;
+            hold_line_refs(&mut snapshot, held_lines);
             crate::protocol::prune_unreachable_encrypted_commits(&mut snapshot);
             let pushed_ref_oids = main_head_ref_oids(&snapshot);
             let (pushed_blobs, pushed_git, skipped, synced_commits, synced_refs, synced_caches) = match &transport {
@@ -693,15 +742,17 @@ pub fn sync_push_with_options(
 /// Digest of what [`sync_push`] would send to a `peer://` or `layr://` remote now: the remote
 /// URL, the layer filter, the cache setting and the metadata snapshot. Equal digests mean
 /// that a push would send the same request again.
-pub fn push_snapshot_digest(repo: &Repo, remote_name: &str) -> Result<String> {
+pub fn push_snapshot_digest(repo: &Repo, remote_name: &str, held_lines: &BTreeSet<String>) -> Result<String> {
     let (_cfg, policy) = resolve_remote_policy(repo, remote_name)?;
     let transport = RemoteTransport::parse(&policy.url)?;
     if !matches!(transport, RemoteTransport::Peer { .. } | RemoteTransport::LayrCloud { .. }) {
         bail!("push digest is only defined for peer:// and layr:// remotes");
     }
+    transport.ensure_serves_project(remote_name, &repo.project)?;
     let include_caches = effective_include_caches(&transport, &policy, None);
     let allowed_layers = compute_allowed_layers(&policy, None);
     let mut snapshot = read_project_meta_snapshot(repo, Some(&allowed_layers), include_caches)?;
+    hold_line_refs(&mut snapshot, held_lines);
     crate::protocol::prune_unreachable_encrypted_commits(&mut snapshot);
     let mut hasher = blake3::Hasher::new();
     hasher.update(policy.url.as_bytes());
@@ -968,6 +1019,7 @@ pub fn sync_pull_if_changed(
 ) -> Result<PullOutcome> {
     let (cfg, policy) = resolve_remote_policy(repo, remote_name)?;
     let transport = RemoteTransport::parse(&policy.url)?;
+    transport.ensure_serves_project(remote_name, &repo.project)?;
 
     let fetch_cache_meta = if transport.is_git() {
         false
@@ -1060,6 +1112,7 @@ pub fn lazy_clone_project(
             .ok_or_else(|| anyhow!("remote '{remote_name}' not configured"))?
     };
     let transport = RemoteTransport::parse(&policy.url)?;
+    transport.ensure_serves_project(remote_name, project)?;
     if matches!(transport, RemoteTransport::Git { .. }) {
         bail!("--lazy zero-blob clone requires a peer://, layr://, or s3:// remote (git:// transfers packs)");
     }
@@ -2226,6 +2279,7 @@ pub fn stream_fetch_and_warm_cache(
     // 2. Fetch remote metadata (`include_caches = true`).
     let cfg = GlobalConfig::load_or_init(home)?;
     let transport = RemoteTransport::parse(remote_url)?;
+    transport.ensure_serves_project(remote_url, project)?;
     if transport.is_git() { bail!("git:// remotes do not store build caches"); }
     let transport_label = transport.label().to_string();
     let backend = PullBackend::connect(&transport, cfg.peer, auth_token)?;
@@ -2496,7 +2550,69 @@ pub fn stream_fetch_and_warm_cache(
 
 #[cfg(test)]
 mod git_url_tests {
-    use super::RemoteTransport;
+    use super::{hold_line_refs, ProjectMetaSnapshot, RemoteTransport};
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn project_scoped_remote_must_name_this_project() {
+        let scoped = |url: &str| RemoteTransport::parse(url).unwrap().cloud_scope().map(|s| s.map(|(_, p)| p));
+        let is = |url: &str, want: Option<&str>| assert_eq!(scoped(url).unwrap().as_deref(), want, "{url}");
+        is("https://cloud.layr.ws/v2/p/layr-cloud", Some("layr-cloud"));
+        is("https://cloud.layr.ws/v2/p/layr/", Some("layr"));
+        is("https://cloud.layr.ws/v2/p/layr//", Some("layr"));
+        is("layr://cloud.layr.ws/p/app", Some("app"));
+        // The parser resolves dot segments as the request line will; escapes are decoded.
+        is("https://h/v2/p/other/.", Some("other"));
+        is("https://h/v2/p/layr/../other", Some("other"));
+        is("https://h/v2/p/layr/%2E%2E/other", Some("other"));
+        is("https://h/v2/%70/other", Some("other"));
+        is("https://h/v2/p/layr%2Dcloud", Some("layr-cloud"));
+        is("https://h/v2/p/my%20app", Some("my app"));
+        is("https://h/v2/p/Layr", Some("Layr"));
+        is("https://h/V2/P/other", None);
+        is("layr://cloud.layr.ws", None);
+        is("peer://100.77.236.71:7421", None);
+        is("http://10.0.0.1:7420", None);
+        is("http://10.0.0.1:7420/?x=a/b", None);
+        is("s3://b/p", None);
+        is("git@github.com:o/p.git", None);
+        for bad in [
+            "https://h/v2/p/other/?x=1", "https://h/v2/p/other?x=a/b", "https://h/v2/p/other#frag", "https://h/v2/p/other/extra",
+            "https://h/v2/p/", "https://h/v2/p", "https://h/v2/p/a%2Fb", "https://h/v2/p/a%00b", "https://h/v2/p/a%zz", "https://h/v2/p/a%4",
+            "https://h/v2/p/a%FF", "https://h/v2/p/a%+1", "https://h/v2/p/a%-1",
+        ] {
+            assert!(scoped(bad).is_err(), "{bad} must fail closed, got {:?}", scoped(bad));
+        }
+
+        let check = |url: &str, project: &str| RemoteTransport::parse(url).unwrap().ensure_serves_project("cloud", project);
+        check("https://cloud.layr.ws/v2/p/layr-cloud", "layr-cloud").unwrap();
+        check("https://cloud.layr.ws/v2/p/layr%2Dcloud/", "layr-cloud").unwrap();
+        check("peer://h:1", "layr").unwrap();
+        check("s3://b/p", "layr").unwrap();
+        let err = check("https://cloud.layr.ws/v2/p/layr-cloud/", "layr").unwrap_err().to_string();
+        assert!(
+            err.contains("remote 'cloud'") && err.contains("project 'layr-cloud'") && err.contains("this project is 'layr'")
+                && err.ends_with("`layr trust remote add --local cloud https://cloud.layr.ws/v2/p/layr`"),
+            "{err}"
+        );
+        let err = check("https://h/v2/%70/other", "my app").unwrap_err().to_string();
+        assert!(err.ends_with("`layr trust remote add --local cloud https://h/v2/%70/my%20app`"), "{err}");
+        assert!(check("https://cloud.layr.ws/v2/p/layr", "Layr").is_err(), "project names are case-sensitive");
+        assert!(check("https://h/v2/p/layr/?x=1", "layr").is_err(), "a query on a scoped URL fails closed");
+    }
+
+    #[test]
+    fn held_line_refs_leave_the_push_snapshot() {
+        let r = |layer: &str, name: &str| layr_core::RefRecord { layer: layer.into(), name: name.into(), target_oid: "0".repeat(40), immutable: false, updated_at: 0 };
+        let mut snap = ProjectMetaSnapshot {
+            project: "p".into(),
+            refs: vec![r("main", "refs/heads/main"), r("main", "refs/heads/drift"), r("main", "refs/heads/drift/sub"), r("notes", "refs/heads/drift"), r("main", "refs/tags/drift")],
+            ..Default::default()
+        };
+        hold_line_refs(&mut snap, &BTreeSet::from(["drift".to_string()]));
+        let left: Vec<(&str, &str)> = snap.refs.iter().map(|r| (r.layer.as_str(), r.name.as_str())).collect();
+        assert_eq!(left, [("main", "refs/heads/main"), ("main", "refs/heads/drift/sub"), ("notes", "refs/heads/drift"), ("main", "refs/tags/drift")]);
+    }
 
     /// `layr_core::git_remotes::is_git_remote_url` picks the remotes for line `.git/config` files.
     /// It must agree with `RemoteTransport::parse`.

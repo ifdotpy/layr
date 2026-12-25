@@ -743,7 +743,7 @@ mod tests {
         assert_eq!(rep3.synced_commits, 1);
         assert!(rep3.transferred_git >= 3, "expected incremental git objects >= 3, got {}", rep3.transferred_git);
         repo_a.set_ref("main", "refs/tags/v-same", &pub_c2[0].oid, false).unwrap();
-        let tag_same = sync_push_tags(&repo_a, "origin").unwrap();
+        let tag_same = sync_push_tags(&repo_a, "origin", &Default::default()).unwrap();
         assert_eq!(tag_same.synced_refs, 1);
         assert_eq!(tag_same.transferred_git, 0, "tag on already-pushed commit must transfer 0 objects");
         fs::write(main_dir.join("tag_only.txt"), "tag-only").unwrap();
@@ -751,7 +751,7 @@ mod tests {
             .commit("main", CommitOptions { message: "tag commit".into(), ..Default::default() })
             .unwrap();
         repo_a.set_ref("main", "refs/tags/v-new", &pub_c3[0].oid, false).unwrap();
-        let tag_new = sync_push_tags(&repo_a, "origin").unwrap();
+        let tag_new = sync_push_tags(&repo_a, "origin", &Default::default()).unwrap();
         assert!(tag_new.transferred_git >= 3, "tag with unpushed commit must count transferred objects, got {}", tag_new.transferred_git);
         let rep4 = sync_push(&repo_a, "origin", None).unwrap();
         assert_eq!(rep4.synced_commits, 1);

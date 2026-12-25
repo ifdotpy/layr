@@ -1686,8 +1686,10 @@ impl PeerClient {
     }
     pub(crate) async fn ensure_ok(resp: reqwest::Response, label: &str) -> Result<reqwest::Response> {
         let status = resp.status();
-        if !status.is_success() { bail!("{label} failed ({status}): {}", resp.text().await.unwrap_or_default().trim()); }
-        Ok(resp)
+        if status.is_success() { return Ok(resp); }
+        let body = resp.text().await.unwrap_or_default();
+        let hint = if body.contains("unknown v2 endpoint") { "; a Layr Cloud remote URL must name this project: <origin>/v2/p/<project>" } else { "" };
+        bail!("{label} failed ({status}): {}{hint}", body.trim())
     }
     async fn get_opt_bytes(&self, path: &str) -> Result<Option<Vec<u8>>> {
         let resp = self.send_signed(reqwest::Method::GET, path, Vec::new(), None).await?;

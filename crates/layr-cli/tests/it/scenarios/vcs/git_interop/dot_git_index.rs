@@ -396,22 +396,38 @@ fn e2e_native_git_head_drift_blocks_run_and_land_with_warning() {
         "expected warning when pushing origin from drifted sibling, got: {push_from_sib_err}"
     );
 
-    // Non-Git remote preflight blocks on drifted active line OR drifted sibling (including `--tags` and `--layer '*'`),
+    // Non-Git remote preflight blocks on a drifted active line (including `--tags` and `--layer '*'`),
     // while explicit non-main `--layer` skips the main-HEAD guard.
     layr_ok(&home, Some(&main_dir), &["remote", "add", "--local", "cloud", "peer://127.0.0.1:1"]);
-    for (cwd, args) in [
-        (&sib_dir, &["push", "cloud"][..]),
-        (&sib_dir, &["push", "cloud", "--tags"][..]),
-        (&sib_dir, &["push", "cloud", "--layer", "*"][..]),
-        (&main_dir, &["push", "cloud"][..]),
-    ] {
-        let out = run_layr(&home, Some(cwd), args);
+    for args in [&["push", "cloud"][..], &["push", "cloud", "--tags"][..], &["push", "cloud", "--layer", "*"][..]] {
+        let out = run_layr(&home, Some(&sib_dir), args);
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success() && err.contains("native Git HEAD"), "cwd={cwd:?} cloud args={args:?} err={err}");
+        assert!(!out.status.success() && err.contains("native Git HEAD"), "cloud args={args:?} err={err}");
     }
     let priv_push = run_layr(&home, Some(&sib_dir), &["push", "cloud", "--layer", "notes"]);
     assert!(!String::from_utf8_lossy(&priv_push.stderr).contains("native Git HEAD"), "non-main layer push must not trip main HEAD guard");
     layr_ok(&home, Some(&main_dir), &["remote", "remove", "--local", "cloud"]);
+
+    // A drifted sibling does not block a non-Git push from another line: the push names the
+    // sibling and holds back only its ref, so neither of its two heads is published.
+    let store = tmp_dir("git-head-drift-s3");
+    layr_ok(&home, Some(&main_dir), &["remote", "add", "--local", "mirror", &format!("s3+file://{}", store.display())]);
+    for args in [&["push", "mirror", "--tags"][..], &["push", "mirror"][..]] {
+        let out = run_layr(&home, Some(&main_dir), args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?} with drifted sibling failed: {err}");
+        assert!(
+            err.contains("warning: not pushing line 'sib-drift'") && err.contains("native Git HEAD"),
+            "{args:?}: expected a warning naming the drifted sibling, got: {err}"
+        );
+        let meta_path = walkdir_find(&store, "meta.json").expect("s3+file mirror has meta.json");
+        let meta: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+        let ref_names: Vec<&str> = meta["refs"].as_array().unwrap().iter().filter_map(|r| r["name"].as_str()).collect();
+        assert!(ref_names.contains(&"refs/heads/main"), "{args:?}: refs={ref_names:?}");
+        assert!(!ref_names.contains(&"refs/heads/sib-drift"), "{args:?}: drifted line ref must be held back: {ref_names:?}");
+    }
+    layr_ok(&home, Some(&main_dir), &["remote", "remove", "--local", "mirror"]);
+    let _ = fs::remove_dir_all(&store);
 
     // Project-local `layr.toml` with partial `[caches.<name>]` limits (no `path`) must keep local remotes visible.
     let proj_toml = home.join("projects/app/layr.toml");
@@ -946,4 +962,16 @@ fn closed_line_prunes_mirrored_branch_refs_and_preserves_native_git() {
     let _ = fs::remove_dir_all(&unborn_home);
 
     let _ = fs::remove_dir_all(&home);
+}
+
+fn walkdir_find(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = walkdir_find(&path, name) { return Some(found); }
+        } else if path.file_name().is_some_and(|n| n == name) {
+            return Some(path);
+        }
+    }
+    None
 }

@@ -16,10 +16,10 @@
 
 use anyhow::Result;
 use layr_core::{now_unix, CommitOptions, FileChangeKind, Repo, SyncMode};
-use layr_net::{effective_remotes, push_snapshot_digest, sync_pull_if_changed, sync_push, PullOutcome, RemoteTransport};
+use layr_net::{effective_remotes, push_snapshot_digest, sync_pull_if_changed, sync_push_with_options, PullOutcome, RemoteTransport};
 use layr_vfs_core::OverlapRegistry;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -310,11 +310,19 @@ fn sync_project_with_continuous_remote(repo: &Repo, remote_name: &str, state: &m
         let a = layr_net::compute_allowed_layers(&p, None);
         a.contains("*") || a.contains(layr_core::MAIN_LAYER)
     });
-    let ensure_synced = || -> Result<()> {
-        if checks_main { for l in repo.list_lines()? { repo.check_line_git_head_synced(&l)?; } }
-        Ok(())
+    // A drifted `main` fails the cycle; any other drifted line only holds its own ref back.
+    let held_lines = || -> Result<BTreeMap<String, String>> {
+        let mut held = BTreeMap::new();
+        for l in if checks_main { repo.list_lines()? } else { Vec::new() } {
+            match repo.check_line_git_head_synced(&l) {
+                Err(e) if l.name == layr_core::MAIN_LAYER => return Err(e),
+                Err(e) => { held.insert(l.name, format!("{e:#}")); }
+                Ok(()) => {}
+            }
+        }
+        Ok(held)
     };
-    ensure_synced()?;
+    held_lines()?;
     let full = state.last_full.is_none_or(|t| t.elapsed() >= Duration::from_secs(FULL_EXCHANGE_SECS));
     let mut ex = Exchange::default();
     let mut remote_missing_project = false;
@@ -345,13 +353,16 @@ fn sync_project_with_continuous_remote(repo: &Repo, remote_name: &str, state: &m
     // (When `remote_missing_project` is true, this bootstraps the project on the peer.)
     let has_local_refs = !repo.list_refs(None, None).unwrap_or_default().is_empty();
     if has_local_refs || !remote_missing_project {
+        // Lines drift or recover during the pull: decide after it, and digest exactly what is pushed.
+        let held_why = held_lines()?;
+        let held: BTreeSet<String> = held_why.keys().cloned().collect();
         // A digest error only costs the skip: push as before.
-        let digest = push_snapshot_digest(repo, remote_name).ok();
+        let digest = push_snapshot_digest(repo, remote_name, &held).ok();
         let same = !full && digest.is_some() && digest == state.push_digest;
         if !same {
-            ensure_synced()?;
+            for (line, why) in &held_why { eprintln!("layr sync: not pushing line '{line}' to '{remote_name}': {why}"); }
             state.push_digest = None;
-            sync_push(repo, remote_name, None)?;
+            sync_push_with_options(repo, remote_name, None, None, None, None, &held)?;
             state.push_digest = digest;
             ex.pushed = true;
         }
@@ -730,7 +741,7 @@ mod tests {
             peer_id: Some(cfg_b.peer.id.clone()), auth_token: None, sync: SyncMode::Continuous,
         });
         repo_a.save_repo_config(&rcfg).unwrap();
-        sync_push(&repo_a, "peer-b", None).unwrap();
+        layr_net::sync_push(&repo_a, "peer-b", None).unwrap();
 
         // Fork a sibling line on peer A whose `.git/refs/heads/main` carries a sentinel value.
         let (feat, _) = repo_a.create_native_line("feat", Some("main"), None, false, None, |_| Ok(())).unwrap();
@@ -750,6 +761,87 @@ mod tests {
         server_b.shutdown();
         let _ = fs::remove_dir_all(&home_a);
         let _ = fs::remove_dir_all(&home_b);
+    }
+
+    fn continuous_peer(repo: &Repo, home: &Path, rt: &tokio::runtime::Runtime, label: &str) -> (PeerServer, PathBuf) {
+        let home_b = tmp_home(label);
+        let cfg_a = GlobalConfig::load_or_init(home).unwrap();
+        let cfg_b = GlobalConfig::load_or_init(&home_b).unwrap();
+        let server_b = rt.block_on(async { PeerServer::bind(&home_b, "127.0.0.1:0", None, None).await.unwrap() });
+        register_peer_in_home(&home_b, None, &PeerRecord {
+            peer_id: cfg_a.peer.id.clone(), name: cfg_a.peer.name.clone(),
+            pub_sign: cfg_a.peer.sign_public_b64.clone(), pub_box: cfg_a.peer.box_public_b64.clone(),
+            caps: vec!["read".into(), "write".into(), "layer:main".into()], added_at: now_unix(),
+        }).unwrap();
+        let mut rcfg = repo.load_project_local_config().unwrap();
+        rcfg.remotes.insert("peer-b".into(), RemotePolicyConfig {
+            url: server_b.peer_url(), priority: 10, caches: CacheSyncPolicy::OnDemand, layers: vec!["main".into()],
+            peer_id: Some(cfg_b.peer.id.clone()), auth_token: None, sync: SyncMode::Continuous,
+        });
+        repo.save_repo_config(&rcfg).unwrap();
+        (server_b, home_b)
+    }
+
+    #[test]
+    fn continuous_sync_holds_back_only_a_drifted_sibling_line() {
+        let home = tmp_home("drifted-sibling");
+        let repo = Repo::init(&home, "demo").unwrap();
+        let main = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        fs::write(main.join("a.txt"), "v1\n").unwrap();
+        let c1 = repo.commit("main", CommitOptions { message: "v1".into(), ..Default::default() }).unwrap()[0].oid.clone();
+        let (sib, _) = repo.create_native_line("sib", Some("main"), None, false, None, |_| Ok(())).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (server_b, home_b) = continuous_peer(&repo, &home, &rt, "drifted-sibling-peer-b");
+        let coord = SyncCoordinator::new(home.clone());
+        let remote_ref = |name: &str| Repo::open(&home_b, "demo").unwrap().get_ref("main", name).unwrap().map(|r| r.target_oid);
+
+        assert_eq!(coord.run_cycle_blocking().last_cycle.failed, 0);
+        assert_eq!(remote_ref("refs/heads/sib").as_deref(), Some(c1.as_str()));
+
+        // The sibling moves in Layr, then drifts in Git: its remote ref keeps the last pushed value.
+        fs::write(PathBuf::from(&sib.path).join("b.txt"), "sib\n").unwrap();
+        let c2 = repo.commit("sib", CommitOptions { message: "sib".into(), ..Default::default() }).unwrap()[0].oid.clone();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").current_dir(&sib.path)
+                .args(["-c", "user.name=T", "-c", "user.email=t@e"]).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["commit", "--allow-empty", "-m", "native on sib"]);
+        assert!(repo.check_line_git_head_synced(&repo.get_line("sib").unwrap().unwrap()).is_err());
+        let snap = coord.run_cycle_blocking();
+        assert_eq!(snap.last_cycle.failed, 0, "a drifted sibling must not fail the cycle: {:?}", snap.last_error);
+        assert_eq!(remote_ref("refs/heads/main").as_deref(), Some(c1.as_str()));
+        assert_eq!(remote_ref("refs/heads/sib").as_deref(), Some(c1.as_str()), "a held line keeps its remote ref, never moved or deleted");
+
+        // Once the drift clears, the next incremental cycle pushes the ref: the digest covered the held set.
+        git(&["reset", "--soft", &c2]);
+        let snap = coord.run_cycle_blocking();
+        assert_eq!((snap.last_cycle.failed, snap.last_cycle.pushed), (0, 1), "{:?}", snap.last_error);
+        assert_eq!(remote_ref("refs/heads/sib").as_deref(), Some(c2.as_str()));
+
+        server_b.shutdown();
+        let _ = fs::remove_dir_all(&home_b);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn continuous_sync_refuses_a_remote_scoped_to_another_project() {
+        let home = tmp_home("scope-mismatch");
+        let repo = Repo::init(&home, "demo").unwrap();
+        let main = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        fs::write(main.join("a.txt"), "v1\n").unwrap();
+        repo.commit("main", CommitOptions { message: "v1".into(), ..Default::default() }).unwrap();
+        let mut rcfg = repo.load_project_local_config().unwrap();
+        rcfg.remotes.insert("cloud".into(), RemotePolicyConfig {
+            url: "http://127.0.0.1:1/v2/p/other".into(), priority: 10, caches: CacheSyncPolicy::OnDemand, layers: vec!["main".into()],
+            peer_id: None, auth_token: None, sync: SyncMode::Continuous,
+        });
+        repo.save_repo_config(&rcfg).unwrap();
+        let snap = SyncCoordinator::new(home.clone()).run_cycle_blocking();
+        assert_eq!((snap.last_cycle.failed, snap.last_cycle.pushed), (1, 0));
+        assert!(snap.last_error.as_deref().is_some_and(|e| e.contains("serves Layr Cloud project 'other'") && e.contains("this project is 'demo'")),
+            "last_error={:?}", snap.last_error);
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]

@@ -77,7 +77,7 @@ impl ReadThroughCascade {
         let (cfg, merged) = effective_remotes(repo);
         let merged_cfg = GlobalConfig {
             peer: cfg.peer,
-            remotes: merged,
+            remotes: merged.into_iter().filter(|(_, p)| serves_project(p, &repo.project)).collect(),
             defaults: cfg.defaults,
             author: cfg.author,
         };
@@ -353,6 +353,11 @@ pub struct PeerActionCache {
     last_degraded: Arc<Mutex<Option<String>>>,
 }
 
+/// A remote URL scoped to another Layr Cloud project (or malformed as one) never serves `project`.
+fn serves_project(policy: &RemotePolicyConfig, project: &str) -> bool {
+    RemoteTransport::parse(&policy.url).is_ok_and(|t| t.ensure_serves_project("", project).is_ok())
+}
+
 impl PeerActionCache {
     /// Build a `PeerActionCache` from merged global + project remotes for `repo`.
     /// Returns `Ok(None)` when `LAYR_CC_LOCAL_ONLY=1` or no cache-enabled `peer://`/`layr://`
@@ -373,7 +378,7 @@ impl PeerActionCache {
         let (cfg, merged) = effective_remotes(repo);
         let mut entries: Vec<(String, RemotePolicyConfig)> = merged
             .into_iter()
-            .filter(|(_, p)| p.caches != CacheSyncPolicy::Never)
+            .filter(|(_, p)| p.caches != CacheSyncPolicy::Never && serves_project(p, &repo.project))
             .collect();
         entries.sort_by(|(na, pa), (nb, pb)| pa.priority.cmp(&pb.priority).then_with(|| na.cmp(nb)));
 

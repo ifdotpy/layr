@@ -439,6 +439,9 @@ Browse the complete [ADR Index](docs/adr/README.md) for invariants and design tr
 - Warm Spot/local runners executing `layr run --sandbox` and reporting native GitHub Check Runs;
 - Signed release hosting (`/p/<project>/install.sh`, `layr sys update`).
 
+Each Cloud project has its own remote URL. Add it per project, because a URL that names another project is refused:
+`layr trust remote add --local cloud https://cloud.layr.ws/v2/p/<project>`.
+
 ## Contributing
 
 ```sh
