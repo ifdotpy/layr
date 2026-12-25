@@ -43,6 +43,7 @@ const ARTIFACT_MAGIC: &[u8; 4] = b"LCC2";
 const STATS_FILE_NAME: &str = "action_cache_stats.json";
 const COMPILER_DIGESTS_FILE_NAME: &str = "compiler_digests.json";
 const PROFILE_DIGESTS_FILE_NAME: &str = "profile_digests.json";
+const MAX_PROFILE_MEM_CACHE_ENTRIES: usize = 1024;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static PROFILE_DIGESTS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -82,8 +83,7 @@ pub const MAX_REMOTE_ERROR_BYTES: usize = 200;
 pub fn truncate_diagnostic(text: &str, max_bytes: usize) -> String {
     let line = text.lines().next().unwrap_or("").trim();
     if line.len() <= max_bytes { return line.to_string(); }
-    let budget = max_bytes.saturating_sub(3);
-    let end = (0..=budget.min(line.len())).rev().find(|&i| line.is_char_boundary(i)).unwrap_or(0);
+    let end = line.floor_char_boundary(max_bytes.saturating_sub(3).min(line.len()));
     format!("{}...", &line[..end])
 }
 
@@ -799,7 +799,7 @@ fn supported_language(lang: &str) -> bool {
 
 fn unsupported(flag: &str) -> String {
     const MAX: usize = 120;
-    let end = (0..=MAX.min(flag.len())).rev().find(|&i| flag.is_char_boundary(i)).unwrap_or(0);
+    let end = flag.floor_char_boundary(MAX.min(flag.len()));
     let tail = if end < flag.len() { "..." } else { "" };
     format!("unsupported flag {}{tail}", &flag[..end])
 }
@@ -1334,11 +1334,10 @@ fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedC
                 probe(relative);
             }
         }
-        if !matched {
-            if let Some(name) = abs.file_name() {
+        if !matched
+            && let Some(name) = abs.file_name() {
                 probe(Path::new(name));
             }
-        }
         // Re-open the compiler's spelling on hits so a retargeted symlink invalidates.
         headers.push((abs.to_string_lossy().to_string(), digest));
     }
@@ -1504,15 +1503,8 @@ struct CachedCompilerDigest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedProfileDigest {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime_secs: i64,
-    mtime_nanos: u32,
-    #[serde(default)]
-    ctime_secs: i64,
-    #[serde(default)]
-    ctime_nanos: i64,
+    #[serde(flatten)]
+    key: FileStatKey,
     blake3: String,
 }
 
@@ -1552,57 +1544,27 @@ fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
     let path_key = canon.to_string_lossy().to_string();
     if safe_to_cache {
         let map: BTreeMap<String, CachedProfileDigest> = read_json_file(&cache_path);
-        if let Some(entry) = map.get(&path_key)
-            && (entry.dev, entry.ino, entry.size, entry.mtime_secs, entry.mtime_nanos, entry.ctime_secs, entry.ctime_nanos)
-                == (stat_key.dev, stat_key.ino, stat_key.size, stat_key.mtime_secs, stat_key.mtime_nanos, stat_key.ctime_secs, stat_key.ctime_nanos)
-        {
+        if let Some(entry) = map.get(&path_key) && entry.key == stat_key {
             if let Ok(mut guard) = mem.write() {
-                if guard.len() >= 1024 { guard.clear(); }
+                if guard.len() >= MAX_PROFILE_MEM_CACHE_ENTRIES { guard.clear(); }
                 guard.insert(canon, (stat_key, entry.blake3.clone()));
             }
             return Some(entry.blake3.clone());
         }
     }
 
-    use std::io::Read as _;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let digest = hasher.finalize().to_hex().to_string();
+    let digest = crate::digest_cache::hash_open_file_blake3(&mut file).ok()?;
     let stable_after = safe_to_cache
-        && file
-            .metadata()
-            .ok()
-            .is_some_and(|m2| FileStatKey::of(&m2) == stat_key);
+        && file.metadata().ok().is_some_and(|m2| FileStatKey::of(&m2) == stat_key);
     if stable_after {
         if let Ok(mut guard) = mem.write() {
-            if guard.len() >= 1024 {
-                guard.clear();
-            }
+            if guard.len() >= MAX_PROFILE_MEM_CACHE_ENTRIES { guard.clear(); }
             guard.insert(canon, (stat_key.clone(), digest.clone()));
         }
         let lock = PROFILE_DIGESTS_LOCK.get_or_init(|| Mutex::new(()));
         if let Ok(_guard) = lock.lock() {
             let mut map: BTreeMap<String, CachedProfileDigest> = read_json_file(&cache_path);
-            map.insert(
-                path_key,
-                CachedProfileDigest {
-                    dev: stat_key.dev,
-                    ino: stat_key.ino,
-                    size: stat_key.size,
-                    mtime_secs: stat_key.mtime_secs,
-                    mtime_nanos: stat_key.mtime_nanos,
-                    ctime_secs: stat_key.ctime_secs,
-                    ctime_nanos: stat_key.ctime_nanos,
-                    blake3: digest.clone(),
-                },
-            );
+            map.insert(path_key, CachedProfileDigest { key: stat_key, blake3: digest.clone() });
             write_json_file(&cache_path, &map, "prof");
         }
     }

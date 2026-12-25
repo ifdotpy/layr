@@ -215,3 +215,39 @@ adapter = "gn"
     fs::remove_dir_all(&home)?;
     Ok(())
 }
+
+#[test]
+fn cache_save_distinguishes_undeclared_caches_from_missing_dirs() -> anyhow::Result<()> {
+    let home = std::env::temp_dir().join(format!("cache-save-diag-{}", uuid::Uuid::now_v7()));
+    let repo = layr_core::Repo::init(&home, "demo")?;
+    let main = repo.project_dir.join("lines/main");
+    let run = |args: &[&str]| {
+        let out = Command::new(crate::support::layr_bin()).current_dir(&main)
+            .arg("--home").arg(&home).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // 1. `.layrattributes` with `regenerable`, but no `[caches.*]` in `layr.toml`.
+    fs::write(main.join(".layrattributes"), "target/** regenerable\n")?;
+    fs::create_dir_all(main.join("target"))?;
+    run(&["snap", "-m", "init"]);
+    let empty_out = run(&["cache", "save"]);
+    assert!(empty_out.contains("[caches.cargo]"), "{empty_out}");
+    assert!(empty_out.contains("path = \"target\""), "{empty_out}");
+    assert!(empty_out.contains("adapter = \"cargo\""), "{empty_out}");
+    assert!(empty_out.contains(".layrattributes") && empty_out.contains("regenerable"), "{empty_out}");
+
+    // 2. `[caches.cargo]` declared, but `target/` does not exist on disk; unknown name filter also distinct.
+    fs::remove_dir_all(main.join("target"))?;
+    fs::write(main.join("layr.toml"), "[caches.cargo]\npath = \"target\"\nadapter = \"cargo\"\n")?;
+    run(&["snap", "-m", "declare cache"]);
+    let missing_out = run(&["cache", "save"]);
+    assert!(missing_out.contains("do not exist on disk"), "{missing_out}");
+    assert!(!missing_out.contains("[caches.cargo]"), "{missing_out}");
+    let unknown_out = run(&["cache", "save", "nope"]);
+    assert!(unknown_out.contains("No cache named 'nope'"), "{unknown_out}");
+
+    fs::remove_dir_all(&home)?;
+    Ok(())
+}

@@ -9,6 +9,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use super::check_ninja_dep;
 use crate::adapters::{MtimeUnavailable, Stamp};
 
+const NINJA_LOG_V5_NANOS_THRESHOLD: u64 = 1_000_000_000_000;
+const NINJA_DEPS_MAGIC: &[u8] = b"# ninjadeps\n";
+const NINJA_DEPS_U32_LEN: usize = 4;
+const NINJA_DEPS_HEADER_LEN: usize = NINJA_DEPS_MAGIC.len() + NINJA_DEPS_U32_LEN;
+const NINJA_DEPS_RECORD_DEPS_BIT: u32 = 0x8000_0000;
+const NINJA_DEPS_RECORD_SIZE_MASK: u32 = 0x7fff_ffff;
+
 /// Oldest `.ninja_log` restat time bounds `baseline`; future times are foreign.
 ///
 /// When `legacy_sec` is true (2.15.x whole-second pool trees) and the log mtime has 0 ns:
@@ -32,7 +39,7 @@ pub(crate) fn bound_by_ninja_log(
     let unit: fn(u64) -> Duration = match text.lines().next() {
         Some("# ninja log v5") => |v| {
             // Ninja v5 wrote nanoseconds on Linux/macOS and whole seconds on older builds.
-            if v >= 1_000_000_000_000 { Duration::from_nanos(v) } else { Duration::from_secs(v) }
+            if v >= NINJA_LOG_V5_NANOS_THRESHOLD { Duration::from_nanos(v) } else { Duration::from_secs(v) }
         },
         Some("# ninja log v6" | "# ninja log v7") => Duration::from_nanos,
         _ => bail!(bad("unknown Ninja log format")),
@@ -100,18 +107,18 @@ pub(super) fn verify_ninja_deps(
     unbumpable: &[String],
 ) -> Result<()> {
     let raw = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    if raw.len() < 16 || &raw[..12] != b"# ninjadeps\n" {
+    if raw.len() < NINJA_DEPS_HEADER_LEN || &raw[..NINJA_DEPS_MAGIC.len()] != NINJA_DEPS_MAGIC {
         bail!("unsupported_format: corrupted .ninja_deps header in {}", path.display());
     }
-    let version = u32::from_le_bytes(raw[12..16].try_into()?);
+    let version = u32::from_le_bytes(raw[NINJA_DEPS_MAGIC.len()..NINJA_DEPS_HEADER_LEN].try_into()?);
     if !crate::adapters::registry::format_versions("ninja").contains(&version) {
         bail!("unsupported_format: unsupported .ninja_deps version {version} in {}", path.display());
     }
-    let mut pos = 16usize;
-    while pos + 4 <= raw.len() {
-        let header = u32::from_le_bytes(raw[pos..pos + 4].try_into()?);
-        pos += 4;
-        let (is_deps, size) = ((header & 0x8000_0000) != 0, (header & 0x7fff_ffff) as usize);
+    let mut pos = NINJA_DEPS_HEADER_LEN;
+    while pos + NINJA_DEPS_U32_LEN <= raw.len() {
+        let header = u32::from_le_bytes(raw[pos..pos + NINJA_DEPS_U32_LEN].try_into()?);
+        pos += NINJA_DEPS_U32_LEN;
+        let (is_deps, size) = ((header & NINJA_DEPS_RECORD_DEPS_BIT) != 0, (header & NINJA_DEPS_RECORD_SIZE_MASK) as usize);
         if size == 0 || pos + size > raw.len() {
             bail!("truncated .ninja_deps record at offset {pos} in {}", path.display());
         }
@@ -120,7 +127,7 @@ pub(super) fn verify_ninja_deps(
         if !is_deps {
             let name = payload
                 .len()
-                .checked_sub(4)
+                .checked_sub(NINJA_DEPS_U32_LEN)
                 .map(|end| &payload[..end])
                 .with_context(|| format!("malformed .ninja_deps path record in {}", path.display()))?;
             let dep_path = std::str::from_utf8(name)

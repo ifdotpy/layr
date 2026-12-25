@@ -17,9 +17,10 @@ use layr_core::now_unix;
 use layr_objects::fsutil::FileStatKey;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
+
+const MAX_DIGEST_CACHE_ENTRIES: usize = 65_536;
 
 /// Hash a file's contents using BLAKE3 with a process-local, racy-safe stat memo on trusted
 /// local filesystems. Always hashes directly on FUSE/FSKit, non-Unix, or within the 1s racy window.
@@ -33,45 +34,33 @@ pub(crate) fn hash_file_blake3_cached(path: &Path) -> Result<String> {
     let key_before = FileStatKey::of(&meta_before);
     let safe_before = key_before.trusted(&file, now);
 
-    if safe_before {
-        if let Ok(guard) = cache.read() {
-            if let Some((cached_key, cached_hex)) = guard.get(path) {
-                if *cached_key == key_before {
+    if safe_before
+        && let Ok(guard) = cache.read()
+            && let Some((cached_key, cached_hex)) = guard.get(path)
+                && *cached_key == key_before {
                     return Ok(cached_hex.clone());
                 }
-            }
-        }
-    }
 
     let hex_digest = hash_open_file_blake3(&mut file)?;
 
-    if safe_before {
-        if file.metadata().is_ok_and(|m| FileStatKey::of(&m) == key_before)
+    if safe_before
+        && file.metadata().is_ok_and(|m| FileStatKey::of(&m) == key_before)
             && let Ok(mut guard) = cache.write()
         {
-            if guard.len() >= 65_536 {
+            if guard.len() >= MAX_DIGEST_CACHE_ENTRIES {
                 guard.clear();
             }
             guard.insert(path.to_path_buf(), (key_before, hex_digest.clone()));
         }
-    }
     Ok(hex_digest)
 }
 
 pub(crate) fn hash_file_blake3(path: &Path) -> Result<String> {
-    let mut f = File::open(path)?;
-    hash_open_file_blake3(&mut f)
+    hash_open_file_blake3(&mut File::open(path)?)
 }
 
-fn hash_open_file_blake3(file: &mut File) -> Result<String> {
+pub(crate) fn hash_open_file_blake3(file: &mut File) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; 256 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize().as_bytes()))
+    hasher.update_reader(file)?;
+    Ok(hasher.finalize().to_hex().to_string())
 }

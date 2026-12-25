@@ -6,6 +6,7 @@ use std::str::FromStr;
 macro_rules! impl_hex_id {
     ($name:ident, $len:literal, $short:literal) => {
         impl $name {
+            pub const LEN: usize = $len;
             pub const ZERO: Self = Self([0u8; $len]);
             pub fn to_hex(&self) -> String { hex::encode(self.0) }
             pub fn short(&self) -> String { self.to_hex()[..$short].to_string() }

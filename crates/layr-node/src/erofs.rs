@@ -186,7 +186,7 @@ pub(crate) fn build_mapped_tree(
     if !dir.is_dir() {
         bail!("EROFS source directory does not exist: {}", dir.display());
     }
-    if chunk_size == 0 || chunk_size % EROFS_BLOCK_SIZE != 0 {
+    if chunk_size == 0 || !chunk_size.is_multiple_of(EROFS_BLOCK_SIZE) {
         bail!("chunk_size must be a positive multiple of 4096, got {chunk_size}");
     }
 
@@ -439,7 +439,7 @@ pub fn build_raw_ext4_tree_to_pool(
     if !img_path.is_file() {
         bail!("raw disk image does not exist: {}", img_path.display());
     }
-    if chunk_size == 0 || chunk_size % EROFS_BLOCK_SIZE != 0 {
+    if chunk_size == 0 || !chunk_size.is_multiple_of(EROFS_BLOCK_SIZE) {
         bail!("chunk_size must be a positive multiple of 4096, got {chunk_size}");
     }
     let raw_len = fs::metadata(img_path)?.len();
@@ -642,11 +642,10 @@ fn walk_dir_recursive(
                 dir_count,
             )?;
         } else if ft.is_file() {
-            if let Some(cutoff) = skip_files_at_or_before_mtime {
-                if is_mtime_at_or_before(&meta, cutoff) {
+            if let Some(cutoff) = skip_files_at_or_before_mtime
+                && is_mtime_at_or_before(&meta, cutoff) {
                     continue;
                 }
-            }
             *file_count += 1;
             nodes.push(FsNode {
                 name,
@@ -998,7 +997,7 @@ impl<'a> ErofsReader<'a> {
             }
             let bslice = &self.img[boff..boff + maxsize];
             let nameoff0 = u16::from_le_bytes([bslice[8], bslice[9]]) as usize;
-            if strict && (nameoff0 < EROFS_DIRENT_SIZE || nameoff0 > maxsize || nameoff0 % EROFS_DIRENT_SIZE != 0) {
+            if strict && (nameoff0 < EROFS_DIRENT_SIZE || nameoff0 > maxsize || !nameoff0.is_multiple_of(EROFS_DIRENT_SIZE)) {
                 bail!("malformed EROFS directory block nameoff0={nameoff0} (maxsize={maxsize})");
             }
             let count = nameoff0 / EROFS_DIRENT_SIZE;
@@ -1090,11 +1089,10 @@ pub fn verify_erofs_bytes(img: &[u8], rel_path: &str) -> Result<Vec<u8>> {
 pub fn extract_erofs_bytes(img: &[u8], dst: &Path) -> Result<u64> {
     let r = ErofsReader::parse(img, false)?;
     fn walk_extract(r: &ErofsReader<'_>, nid: u64, out_dir: &Path, extracted: &mut u64) -> Result<()> {
-        if let Ok(meta) = fs::symlink_metadata(out_dir) {
-            if meta.file_type().is_symlink() {
+        if let Ok(meta) = fs::symlink_metadata(out_dir)
+            && meta.file_type().is_symlink() {
                 bail!("refusing to extract EROFS through symlink directory {}", out_dir.display());
             }
-        }
         fs::create_dir_all(out_dir)?;
         let (mode, size, blk) = r
             .read_inode(nid)
@@ -1124,11 +1122,10 @@ pub fn extract_erofs_bytes(img: &[u8], dst: &Path) -> Result<u64> {
                 }
                 _ => {
                     let data = r.checked_slice(cblk, csize)?;
-                    if let Ok(meta) = fs::symlink_metadata(&child_path) {
-                        if meta.file_type().is_symlink() {
+                    if let Ok(meta) = fs::symlink_metadata(&child_path)
+                        && meta.file_type().is_symlink() {
                             fs::remove_file(&child_path)?;
                         }
-                    }
                     fs::write(&child_path, data)?;
                     #[cfg(unix)]
                     {

@@ -5,11 +5,10 @@
 //! Write-only in production code: business logic must never branch on counter values.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 macro_rules! define_costs {
@@ -131,41 +130,11 @@ pub struct CostReport {
     pub counters: CostSnapshot,
 }
 
-fn write_json_atomic(path: &Path, body: &str) -> Result<()> {
-    use std::io::Write;
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".layr-cost-{}-{seq}.tmp", std::process::id()));
-
-    let write_res = (|| -> Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .with_context(|| format!("create temp cost snapshot {}", tmp.display()))?;
-        f.write_all(body.as_bytes())?;
-        drop(f);
-        fs::rename(&tmp, path)
-            .with_context(|| format!("publish cost snapshot {}", path.display()))?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
-}
-
 /// Write the clap-resolved top-level command name and current cost snapshot atomically.
 pub fn write_report(path: &Path, command: &str) -> Result<()> {
     let report = CostReport { command: command.to_string(), counters: snapshot() };
-    write_json_atomic(path, &format!("{}\n", serde_json::to_string_pretty(&report)?))
+    let body = format!("{}\n", serde_json::to_string_pretty(&report)?);
+    crate::fsutil::write_file_atomic(path, body.as_bytes(), "cost", None, false)
 }
 
 #[cfg(test)]

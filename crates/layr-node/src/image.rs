@@ -313,11 +313,10 @@ fn upload_oci_blob(
     if let Some(a) = auth {
         hreq = hreq.header("Authorization", a);
     }
-    if let Ok(r) = hreq.send() {
-        if r.status().is_success() {
+    if let Ok(r) = hreq.send()
+        && r.status().is_success() {
             return Ok(());
         }
-    }
 
     let start_url = format!("{base}/v2/{repo}/blobs/uploads/");
     let mut sreq = client.post(&start_url);
@@ -371,12 +370,11 @@ fn resolve_oci_auth_header(host: &str, explicit_token: Option<&str>) -> Result<O
         let encoded = base64::engine::general_purpose::STANDARD.encode(format!("AWS:{tok}"));
         return Ok(Some(format!("Basic {encoded}")));
     }
-    if let Ok(tok) = std::env::var("LAYR_OCI_TOKEN") {
-        if !tok.is_empty() {
+    if let Ok(tok) = std::env::var("LAYR_OCI_TOKEN")
+        && !tok.is_empty() {
             let encoded = base64::engine::general_purpose::STANDARD.encode(format!("AWS:{tok}"));
             return Ok(Some(format!("Basic {encoded}")));
         }
-    }
     // Auto-fetch ECR auth token if host matches `<acct>.dkr.ecr.<region>.amazonaws.com`
     if host.contains(".dkr.ecr.") && host.ends_with(".amazonaws.com") {
         let parts: Vec<&str> = host.split('.').collect();
@@ -385,8 +383,8 @@ fn resolve_oci_auth_header(host: &str, explicit_token: Option<&str>) -> Result<O
             let out = Command::new("aws")
                 .args(["ecr", "get-login-password", "--region", region])
                 .output();
-            if let Ok(o) = out {
-                if o.status.success() {
+            if let Ok(o) = out
+                && o.status.success() {
                     let pw = String::from_utf8_lossy(&o.stdout).trim().to_string();
                     if !pw.is_empty() {
                         let encoded =
@@ -394,7 +392,6 @@ fn resolve_oci_auth_header(host: &str, explicit_token: Option<&str>) -> Result<O
                         return Ok(Some(format!("Basic {encoded}")));
                     }
                 }
-            }
         }
     }
     Ok(None)

@@ -571,7 +571,7 @@ enum TrustCmd {
 #[derive(Subcommand, Debug)]
 enum DaemonCmd {
     /// Start the unified Layr daemon (`--role local | peer | node`)
-    Start(cmd_surface::DaemonStartOptions),
+    Start(Box<cmd_surface::DaemonStartOptions>),
     /// Start the current binary and keep existing mounts on their original host until closed
     Restart,
     /// Stop the running local daemon
@@ -1206,12 +1206,12 @@ fn normalize_legacy_argv(argv: Vec<String>) -> Vec<String> {
         let mut out = Vec::with_capacity(argv.len() + 1);
         out.extend_from_slice(&argv[..=i]);
         for arg in &argv[i + 1..] {
-            if let Some(digits) = arg.strip_prefix('-') {
-                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-                    out.push("-n".to_string());
-                    out.push(digits.to_string());
-                    continue;
-                }
+            if let Some(digits) = arg.strip_prefix('-')
+                && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                out.push("-n".to_string());
+                out.push(digits.to_string());
+                continue;
             }
             out.push(arg.clone());
         }
@@ -1461,7 +1461,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             McpCmd::Serve => mcp::cmd_mcp_serve(&ctx)?,
         },
         Cmd::Daemon { sub } => match sub {
-            DaemonCmd::Start(opts) => cmd_surface::cmd_daemon_start(&ctx, opts)?,
+            DaemonCmd::Start(opts) => cmd_surface::cmd_daemon_start(&ctx, *opts)?,
             DaemonCmd::Stop => cmd_net::cmd_host_stop(&ctx)?,
             DaemonCmd::Restart => cmd_net::lifecycle::restart(&ctx)?,
             DaemonCmd::Status { role, socket } => {

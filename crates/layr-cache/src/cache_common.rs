@@ -12,12 +12,59 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
+use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static COMMON_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Shared symlink hop bound across verification and floor tracing (inherited from floor walker).
+pub(crate) const MAX_SYMLINK_HOPS: usize = 32;
+pub(crate) const MAX_DIR_WALK_DEPTH: usize = 32;
+pub(crate) const MAX_DIR_WALK_BUDGET: usize = 20_000;
+const MAX_RESPONSE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+pub(crate) fn norm_slashes(s: &str) -> Cow<'_, str> {
+    if cfg!(windows) && s.contains('\\') { s.replace('\\', "/").into() } else { s.into() }
+}
+
+pub(crate) fn norm_os_path(p: &Path) -> String {
+    norm_slashes(&p.to_string_lossy()).into_owned()
+}
+
+pub(crate) fn is_not_found_or_not_dir(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+}
+
+/// Resolve `p` against canonical `base` without crossing any symlink.
+/// Returns `Ok(None)` if a component does not exist, `Err(())` on any symlink or I/O error.
+pub(crate) fn resolve_no_symlink(base: &Path, p: &str) -> std::result::Result<Option<PathBuf>, ()> {
+    let check = |cur: &Path| match fs::symlink_metadata(cur) {
+        Ok(m) if !m.is_symlink() => Ok(true),
+        Err(e) if is_not_found_or_not_dir(&e) => Ok(false),
+        _ => Err(()),
+    };
+    let mut cur = if Path::new(p).is_absolute() { PathBuf::new() } else { base.to_path_buf() };
+    for c in Path::new(p).components() {
+        match c {
+            Component::Prefix(pr) => cur.push(pr.as_os_str()),
+            Component::RootDir => cur.push(c.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !cur.as_os_str().is_empty() && !check(&cur)? { return Ok(None); }
+                cur.pop();
+            }
+            Component::Normal(s) => {
+                cur.push(s);
+                if !check(&cur)? { return Ok(None); }
+            }
+        }
+    }
+    match fs::canonicalize(&cur) {
+        Ok(c) => Ok(Some(c)),
+        Err(e) if is_not_found_or_not_dir(&e) => Ok(None),
+        Err(_) => Err(()),
+    }
+}
 
 pub(crate) fn resolve_under(cwd: &Path, p: &Path) -> PathBuf {
     if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) }
@@ -128,70 +175,115 @@ pub(crate) fn is_unbumpable_or_ancestor<'a>(rel: &str, unbumpable: &'a [String])
     unbumpable.iter().map(String::as_str).find(|&u| u == rel || (rel.starts_with(u) && rel.as_bytes().get(u.len()) == Some(&b'/')))
 }
 
+fn has_delimited_seg(hay: &str, needle: &str) -> bool {
+    let mut off = 0;
+    while let Some(rel) = hay[off..].find('/') {
+        let start = off + rel + 1;
+        if hay[start..].strip_prefix(needle).is_some_and(|r| r.starts_with('/')) { return true; }
+        off = start;
+    }
+    false
+}
+
 pub(crate) fn path_overlaps_unbumpable<'a>(norm: &str, unbumpable: &'a [String], suffix_mode: bool) -> Option<&'a str> {
     unbumpable.iter().map(String::as_str).find(|&u| {
-        u == norm || u.starts_with(&format!("{norm}/")) || norm.starts_with(&format!("{u}/"))
+        u == norm
+            || u.strip_prefix(norm).is_some_and(|r| r.starts_with('/'))
+            || norm.strip_prefix(u).is_some_and(|r| r.starts_with('/'))
             || (suffix_mode
-                && (u.ends_with(&format!("/{norm}")) || norm.ends_with(&format!("/{u}"))
-                    || u.contains(&format!("/{norm}/")) || norm.contains(&format!("/{u}/"))))
+                && (u.strip_suffix(norm).is_some_and(|l| l.ends_with('/'))
+                    || norm.strip_suffix(u).is_some_and(|l| l.ends_with('/'))
+                    || has_delimited_seg(u, norm)
+                    || has_delimited_seg(norm, u)))
     })
 }
 
-/// Follow an on-disk path component-by-component (up to 16 symlink hops) checking whether any
-/// traversed component or terminal target overlaps `unbumpable` under `canon_root`.
-/// Optional callbacks allow callers to skip managed caches and inspect terminal directories.
-pub(crate) fn trace_symlink_queue(
-    base: &Path,
+/// Core bounded symlink-following path walker shared by `trace_symlink_queue` and Cargo's
+/// `input_floor` path tracer. Returns `Break(v)` on early stop, `Continue(end)` on completion.
+pub(crate) fn walk_symlink_queue<T>(
+    mut cur: PathBuf,
     mut queue: VecDeque<OsString>,
-    canon_root: &Path,
-    unbumpable: &[String],
-    fail_on_escape: bool,
-    is_ignored_dir: &dyn Fn(&Path) -> bool,
-    on_terminal_dir: &mut dyn FnMut(&Path) -> Option<String>,
-) -> Option<String> {
-    let mut cur = base.to_path_buf();
+    on_parent_escape: &dyn Fn(&Path) -> Option<T>,
+    on_step: &mut dyn FnMut(&Path, bool, bool) -> ControlFlow<T>,
+    on_missing: &dyn Fn(&Path, bool, std::io::ErrorKind) -> ControlFlow<T>,
+    on_err: &dyn Fn() -> T,
+) -> ControlFlow<T, PathBuf> {
     let mut hops = 0usize;
-    let check_in_root = |p: &Path, at_end: bool| -> Option<String> {
-        if at_end && !p.as_os_str().is_empty() && canon_root.starts_with(p) {
-            return unbumpable.first().cloned();
-        }
-        let rel = p.strip_prefix(canon_root).ok()?;
-        let s: Cow<'_, str> = if cfg!(windows) { rel.to_string_lossy().replace('\\', "/").into() } else { rel.to_string_lossy() };
-        if s.is_empty() { return at_end.then(|| unbumpable[0].clone()); }
-        if at_end { path_overlaps_unbumpable(&s, unbumpable, false).map(str::to_owned) }
-        else { is_unbumpable_or_ancestor(&s, unbumpable).map(str::to_owned) }
-    };
-    if let Some(hit) = check_in_root(&cur, queue.is_empty()) { return Some(hit); }
+    on_step(&cur, queue.is_empty(), false)?;
     while let Some(seg) = queue.pop_front() {
         if seg == ".." {
-            if fail_on_escape && cur == canon_root { return unbumpable.first().cloned(); }
+            if let Some(v) = on_parent_escape(&cur) { return ControlFlow::Break(v); }
             cur.pop();
         } else {
             cur.push(&seg);
         }
-        if let Some(hit) = check_in_root(&cur, queue.is_empty()) { return Some(hit); }
-        if is_ignored_dir(&cur) && queue.is_empty() { return None; }
+        on_step(&cur, queue.is_empty(), false)?;
         match fs::symlink_metadata(&cur) {
             Ok(m) if m.file_type().is_symlink() => {
+                on_step(&cur, queue.is_empty(), true)?;
                 hops += 1;
-                if hops > 16 { return unbumpable.first().cloned(); }
-                let Ok(target) = fs::read_link(&cur) else { return unbumpable.first().cloned(); };
+                if hops > MAX_SYMLINK_HOPS { return ControlFlow::Break(on_err()); }
+                let Ok(target) = fs::read_link(&cur) else { return ControlFlow::Break(on_err()); };
                 let mut next_base = if target.is_absolute() { PathBuf::new() } else { cur.parent().unwrap_or(Path::new("/")).to_path_buf() };
                 let mut next_q = VecDeque::new();
                 push_path_components(&target, &mut next_base, &mut next_q, true);
                 next_q.append(&mut queue);
                 cur = next_base;
                 queue = next_q;
-                if let Some(hit) = check_in_root(&cur, queue.is_empty()) { return Some(hit); }
+                on_step(&cur, queue.is_empty(), false)?;
             }
             Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return unbumpable.first().cloned(),
+            Err(e) if is_not_found_or_not_dir(&e) => on_missing(&cur, queue.is_empty(), e.kind())?,
+            Err(_) => return ControlFlow::Break(on_err()),
         }
     }
-    if is_ignored_dir(&cur) { return None; }
-    if fs::symlink_metadata(&cur).is_ok_and(|m| m.is_dir()) { return on_terminal_dir(&cur); }
-    None
+    ControlFlow::Continue(cur)
+}
+
+/// Follow an on-disk path component-by-component (up to `MAX_SYMLINK_HOPS` symlink hops) checking
+/// whether any traversed component or terminal target overlaps `unbumpable` under `canon_root`.
+/// Optional callbacks allow callers to skip managed caches and inspect terminal directories.
+pub(crate) fn trace_symlink_queue(
+    base: &Path,
+    queue: VecDeque<OsString>,
+    canon_root: &Path,
+    unbumpable: &[String],
+    fail_on_escape: bool,
+    is_ignored_dir: &dyn Fn(&Path) -> bool,
+    on_terminal_dir: &mut dyn FnMut(&Path) -> Option<String>,
+) -> Option<String> {
+    let check_in_root = |p: &Path, at_end: bool| -> Option<String> {
+        if at_end && !p.as_os_str().is_empty() && canon_root.starts_with(p) {
+            return unbumpable.first().cloned();
+        }
+        let rel = p.strip_prefix(canon_root).ok()?;
+        let s = norm_os_path(rel);
+        if s.is_empty() { return at_end.then(|| unbumpable[0].clone()); }
+        if at_end { path_overlaps_unbumpable(&s, unbumpable, false).map(str::to_owned) }
+        else { is_unbumpable_or_ancestor(&s, unbumpable).map(str::to_owned) }
+    };
+    let res = walk_symlink_queue(
+        base.to_path_buf(),
+        queue,
+        &|p| (fail_on_escape && p == canon_root).then(|| unbumpable.first().cloned()),
+        &mut |p, at_end, is_link| {
+            if is_link { return ControlFlow::Continue(()); }
+            if let Some(hit) = check_in_root(p, at_end) { return ControlFlow::Break(Some(hit)); }
+            if at_end && is_ignored_dir(p) { return ControlFlow::Break(None); }
+            ControlFlow::Continue(())
+        },
+        &|_, _, kind| {
+            if kind == std::io::ErrorKind::NotFound { ControlFlow::Continue(()) }
+            else { ControlFlow::Break(unbumpable.first().cloned()) }
+        },
+        &|| unbumpable.first().cloned(),
+    );
+    match res {
+        ControlFlow::Break(v) => v,
+        ControlFlow::Continue(cur) if is_ignored_dir(&cur) => None,
+        ControlFlow::Continue(cur) if fs::symlink_metadata(&cur).is_ok_and(|m| m.is_dir()) => on_terminal_dir(&cur),
+        ControlFlow::Continue(_) => None,
+    }
 }
 
 pub(crate) fn symlink_chain_hits(root: &Path, start: &str, unbumpable: &[String]) -> Option<String> {
@@ -209,6 +301,7 @@ pub(crate) fn dep_matches_unbumpable<'a>(
     raw: &str, root: &Path, root_prefix: &str, old_prefix: Option<&str>, base_rel: Option<&str>,
     unbumpable: &'a [String], allow_suffix: bool,
 ) -> Option<&'a str> {
+    if unbumpable.is_empty() { return None; }
     let win = cfg!(windows)
         || old_prefix.is_some_and(|p| p.contains('\\'))
         || (raw.len() >= 3 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':' && raw.as_bytes()[2] == b'\\');
@@ -294,7 +387,7 @@ impl ResponseFiles {
         let mut files = Vec::new();
         let mut expanded = Vec::new();
         // Bound total input to the daemon, including repeated references to the same file.
-        let mut remaining = 4 * 1024 * 1024u64;
+        let mut remaining = MAX_RESPONSE_FILE_BYTES;
         for arg in args {
             let Some(name) = arg.strip_prefix('@') else {
                 expanded.push(arg.clone());
@@ -369,29 +462,7 @@ pub(crate) fn is_native_executable_binary(path: &Path) -> bool {
 }
 
 pub(crate) fn write_output_file_atomic(path: &Path, bytes: &[u8], tag: &str) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let seq = COMMON_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("out");
-    let tmp = parent.join(format!(
-        ".{file_name}.{tag}.{}.{}.tmp",
-        std::process::id(),
-        seq
-    ));
-    let mut file = fs::File::create_new(&tmp).with_context(|| format!("create temp {}", tmp.display()))?;
-    let written = file.write_all(bytes);
-    drop(file);
-    if let Err(e) = written.and_then(|_| fs::rename(&tmp, path)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("write {} via {}", path.display(), tmp.display()));
-    }
-    Ok(())
+    layr_objects::fsutil::write_file_atomic(path, bytes, tag, None, false)
 }
 
 pub(crate) fn read_json_file<T: DeserializeOwned + Default>(path: &Path) -> T {

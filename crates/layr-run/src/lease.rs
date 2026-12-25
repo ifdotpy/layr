@@ -122,13 +122,11 @@ mod imp {
     fn read_slots_from_file(path: &Path) -> Option<usize> {
         let raw = fs::read_to_string(path).ok()?;
         for line in raw.lines() {
-            if let Some(rest) = line.strip_prefix("slots=") {
-                if let Ok(n) = rest.trim().parse::<usize>() {
-                    if n > 0 {
+            if let Some(rest) = line.strip_prefix("slots=")
+                && let Ok(n) = rest.trim().parse::<usize>()
+                    && n > 0 {
                         return Some(n);
                     }
-                }
-            }
         }
         None
     }
@@ -157,13 +155,12 @@ mod imp {
 
     /// Return true (and remove `path`) if no live process holds `LOCK_SH` on it.
     fn reap_if_dead(path: &Path) -> bool {
-        if let Ok(probe) = OpenOptions::new().read(true).write(true).open(path) {
-            if probe.try_lock().is_ok() {
+        if let Ok(probe) = OpenOptions::new().read(true).write(true).open(path)
+            && probe.try_lock().is_ok() {
                 let _ = fs::remove_file(path);
                 let _ = retry_eintr(|| probe.unlock());
                 return true;
             }
-        }
         false
     }
 
@@ -243,8 +240,8 @@ mod imp {
             let _ = fs::set_permissions(&lease_dir, fs::Permissions::from_mode(0o700));
 
             // 1. Check nested re-entrancy via inherited ticket name.
-            if let Some(raw_tid) = inherited_ticket.map(str::trim).filter(|s| !s.is_empty()) {
-                if raw_tid.starts_with("active-") && is_valid_ticket_name(raw_tid) {
+            if let Some(raw_tid) = inherited_ticket.map(str::trim).filter(|s| !s.is_empty())
+                && raw_tid.starts_with("active-") && is_valid_ticket_name(raw_tid) {
                     let _mtx = FlockGuard::lock_exclusive(&mutex_path)?;
                     let ticket_path = lease_dir.join(raw_tid);
                     if ticket_path.is_file() && !reap_if_dead(&ticket_path) {
@@ -263,7 +260,6 @@ mod imp {
                         });
                     }
                 }
-            }
 
             // 2. Enqueue a monotonically ordered waiting ticket under the coordinator mutex.
             let kind_char = match mode {
@@ -368,11 +364,10 @@ mod imp {
         fn drop(&mut self) {
             // Release our `LOCK_SH` explicitly BEFORE probing whether any nested holder remains.
             self.ticket_guard.take();
-            if let Some(ref name) = self.ticket_name {
-                if let Ok(_mtx) = FlockGuard::lock_exclusive(&self.mutex_path) {
+            if let Some(ref name) = self.ticket_name
+                && let Ok(_mtx) = FlockGuard::lock_exclusive(&self.mutex_path) {
                     let _ = reap_if_dead(&self.lease_dir.join(name));
                 }
-            }
         }
     }
 }

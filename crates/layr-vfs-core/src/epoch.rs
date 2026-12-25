@@ -144,12 +144,11 @@ impl EpochManager {
         if epoch >= self.next_epoch_id {
             self.next_epoch_id = epoch.saturating_add(1);
         }
-        if let Some(seq_str) = rel_path.rsplit('/').next().and_then(|s| s.strip_prefix("u_")) {
-            if let Ok(seq) = seq_str.parse::<u64>() {
+        if let Some(seq_str) = rel_path.rsplit('/').next().and_then(|s| s.strip_prefix("u_"))
+            && let Ok(seq) = seq_str.parse::<u64>() {
                 self.next_file_seq
                     .fetch_max(seq.saturating_add(1), Ordering::AcqRel);
             }
-        }
     }
 
     /// Return the absolute host path for a stored relative upper path (`e_<id>/files/u_<seq>`).

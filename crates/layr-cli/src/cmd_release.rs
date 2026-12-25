@@ -143,11 +143,10 @@ pub fn extract_tar_gz_member(tar_gz: &[u8], member_basename: &str) -> Result<Vec
             // PAX extended header: `<len> <key>=<value>\n`
             if let Ok(text) = std::str::from_utf8(data) {
                 for line in text.lines() {
-                    if let Some((_, kv)) = line.split_once(' ') {
-                        if let Some(p) = kv.strip_prefix("path=") {
+                    if let Some((_, kv)) = line.split_once(' ')
+                        && let Some(p) = kv.strip_prefix("path=") {
                             pax_path = Some(p.to_string());
                         }
-                    }
                 }
             }
             continue;

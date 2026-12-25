@@ -308,8 +308,8 @@ impl ProjectDb {
             std::fs::create_dir_all(parent)?;
         }
         let db = Self { path };
-        if existed {
-            if let Ok(conn) = db.connect() {
+        if existed
+            && let Ok(conn) = db.connect() {
                 let ver: i32 = conn
                     .pragma_query_value(None, "user_version", |r| r.get(0))
                     .unwrap_or(0);
@@ -317,7 +317,6 @@ impl ProjectDb {
                     return Ok(db);
                 }
             }
-        }
         db.init_schema()?;
         Ok(db)
     }

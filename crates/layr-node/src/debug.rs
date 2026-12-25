@@ -100,8 +100,8 @@ pub fn debug_freeze_with_managed(
     let mut file_count: u64 = 0;
 
     // 1. If a live pod overlay exists on `layr-node-daemon`, freeze its NVMe upperdir!
-    if let (Some(sock), Some(pod_id)) = (&spec.node_socket, &spec.pod_id) {
-        if sock.exists() {
+    if let (Some(sock), Some(pod_id)) = (&spec.node_socket, &spec.pod_id)
+        && sock.exists() {
             let frep = node_freeze(
                 sock,
                 &FreezeRequest {
@@ -116,7 +116,6 @@ pub fn debug_freeze_with_managed(
             total_bytes += frep.bytes;
             file_count += frep.files;
         }
-    }
 
     // 2. If `--dir` was passed, compile it directly into a chunked EROFS tree and push delta chunks.
     if let Some(ref dir) = spec.capture_dir {
@@ -129,11 +128,10 @@ pub fn debug_freeze_with_managed(
         total_bytes += rep.manifest.total_bytes;
         file_count += rep.manifest.file_count;
 
-        if let Some(ref remote_url) = spec.remote_url {
-            if let Some(client) = crate::block_store::peer_client_from_cfg(&cfg, remote_url, Some(std::time::Duration::from_secs(120))).ok().flatten() {
+        if let Some(ref remote_url) = spec.remote_url
+            && let Some(client) = crate::block_store::peer_client_from_cfg(&cfg, remote_url, Some(std::time::Duration::from_secs(120))).ok().flatten() {
                 crate::block_store::push_tree_closure_to_peer(pool, client, rep.tree_id, None)?;
             }
-        }
     }
 
     let git_head = spec.workspace.as_deref().and_then(|w| {
@@ -179,12 +177,11 @@ pub fn debug_freeze_with_managed(
     fs::create_dir_all(&local_dir)?;
     fs::write(local_dir.join(format!("{state_id}.json")), &manifest_bytes)?;
 
-    if let Some(ref remote_url) = spec.remote_url {
-        if let Some(client) = crate::block_store::peer_client_from_cfg(&cfg, remote_url, Some(std::time::Duration::from_secs(30))).ok().flatten() {
+    if let Some(ref remote_url) = spec.remote_url
+        && let Some(client) = crate::block_store::peer_client_from_cfg(&cfg, remote_url, Some(std::time::Duration::from_secs(30))).ok().flatten() {
             let key = format!("debug-snap:{state_id}");
             let _ = client.put_action_blocking(&spec.project, &key, &state_oid, &manifest_bytes);
         }
-    }
 
     Ok(DebugFreezeReport {
         state_id,
@@ -256,9 +253,9 @@ pub fn debug_restore(
         .or(manifest.body.capture_tree_id.as_deref());
 
     if let Some(tree_hex) = tree_hex {
-        if use_mount {
-            if let Some(sock) = node_socket {
-                if sock.exists() {
+        if use_mount
+            && let Some(sock) = node_socket
+                && sock.exists() {
                     let mrep = node_mount(
                         sock,
                         &MountRequest {
@@ -276,8 +273,6 @@ pub fn debug_restore(
                     std::os::unix::fs::symlink(&mrep.merged_path, &link)?;
                     mounted_path = Some(mrep.merged_path);
                 }
-            }
-        }
 
         if mounted_path.is_none() {
             let tree_oid = ObjectId::from_hex(tree_hex)?;

@@ -118,8 +118,8 @@ pub fn eval_revset(ctx: &dyn RevsetContext, expr: &str) -> Result<Vec<String>> {
         }
         return Ok(out);
     }
-    if let Some((base, n_str)) = s.rsplit_once('~') {
-        if !base.is_empty() && n_str.chars().all(|ch| ch.is_ascii_digit()) && !n_str.is_empty() {
+    if let Some((base, n_str)) = s.rsplit_once('~')
+        && !base.is_empty() && n_str.chars().all(|ch| ch.is_ascii_digit()) && !n_str.is_empty() {
             let n: usize = n_str.parse()?;
             let mut cur = eval_revset(ctx, base)?;
             for _ in 0..n {
@@ -133,7 +133,6 @@ pub fn eval_revset(ctx: &dyn RevsetContext, expr: &str) -> Result<Vec<String>> {
             }
             return Ok(cur);
         }
-    }
 
     ctx.resolve_atom(s)
 }

@@ -575,46 +575,7 @@ pub fn decode_hotset_indices(bytes: &[u8]) -> Result<Vec<u32>> {
 
 /// Atomically persist a learned hot-set chunk index list (tmp + `sync_all` + rename).
 pub fn save_hotset_indices(path: &Path, indices: &[u32]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create hotset directory {}", parent.display()))?;
-    }
-    let buf = encode_hotset_indices(indices);
-
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("hotset.bin");
-    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-
-    let write_res = (|| -> Result<()> {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp_path)
-            .with_context(|| format!("create temp hotset {}", tmp_path.display()))?;
-        f.write_all(&buf)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e).with_context(|| {
-            format!(
-                "atomic rename hotset {} -> {}",
-                tmp_path.display(),
-                path.display()
-            )
-        });
-    }
-    Ok(())
+    layr_objects::fsutil::write_file_atomic(path, &encode_hotset_indices(indices), "hotset", None, true)
 }
 
 /// Load a persisted hot-set chunk index list. Returns an empty `Vec` if the file does not exist.

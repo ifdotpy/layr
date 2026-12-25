@@ -438,9 +438,9 @@ pub fn queue_change_with_expect(
         let next_upd = now_s.max(cur_upd);
         let next_ms = if already_q { cur_eff } else { now_ms.max(cur_eff.saturating_add(1)) };
         let next_ems = if exp_oid.is_some() { now_ms.max(cur_ems.saturating_add(1)) } else { cur_ems };
-        let next_seq = if already_q && cur_seq.is_some() { cur_seq.unwrap() }
+        let next_seq = if already_q && let Some(s) = cur_seq { s }
             else { tx.query_row("SELECT COALESCE(MAX(queue_seq), 0) FROM changes", [], |r| r.get::<_, i64>(0))?.saturating_add(1) };
-        let next_qat = if already_q && cur_qat.is_some() { cur_qat.unwrap() } else {
+        let next_qat = if already_q && let Some(q) = cur_qat { q } else {
             let max_q: i64 = tx.query_row("SELECT COALESCE(MAX(CASE WHEN queued_at < 1000000000000 THEN queued_at * 1000 ELSE queued_at END), 0) FROM changes WHERE status = 'queued'", [], |r| r.get(0))?;
             now_ms.max(max_q.saturating_add(1))
         };

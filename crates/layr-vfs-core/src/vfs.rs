@@ -2897,12 +2897,11 @@ impl LineVfs {
                     }
                 }
                 JournalOp::SetMtime { path, mtime, mtime_nsec } => {
-                    if let Ok(norm) = normalize_meta_path(path) {
-                        if let Some(n) = self.resolve_path_ino(&norm).and_then(|i| self.slab.get(i)) {
+                    if let Ok(norm) = normalize_meta_path(path)
+                        && let Some(n) = self.resolve_path_ino(&norm).and_then(|i| self.slab.get(i)) {
                             n.set_mtime((*mtime, *mtime_nsec));
                             n.has_explicit_mtime.store(true, Ordering::Release);
                         }
-                    }
                 }
                 JournalOp::EpochPush { epoch_id, label, timestamp } => {
                     let snap = self.capture_overlay_snapshot(label, *timestamp);

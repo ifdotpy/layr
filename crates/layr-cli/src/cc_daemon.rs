@@ -50,6 +50,7 @@ mod imp {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+    #[cfg(not(target_os = "linux"))]
     use tokio::net::UnixListener;
     use tokio::sync::oneshot;
 
@@ -123,11 +124,10 @@ mod imp {
         fn get_or_open(&self, project: &str) -> Result<Arc<CachedProject>> {
             {
                 let guard = self.projects.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = guard.get(project) {
-                    if entry.loaded_at.elapsed() < PROJECT_CACHE_TTL {
+                if let Some(entry) = guard.get(project)
+                    && entry.loaded_at.elapsed() < PROJECT_CACHE_TTL {
                         return Ok(entry.clone());
                     }
-                }
             }
             let repo = Repo::open(&self.home, project)?;
             let remote = PeerActionCache::from_repo_ignoring_env(&repo)
@@ -201,13 +201,25 @@ mod imp {
         if sock_path.exists() {
             let _ = fs::remove_file(&sock_path);
         }
-        let listener = UnixListener::bind(&sock_path)
-            .with_context(|| format!("bind layr-cc UDS {}", sock_path.display()))?;
-        #[cfg(unix)]
-        {
+        #[cfg(target_os = "linux")]
+        let listener = {
             use std::os::unix::fs::PermissionsExt;
+            // Matches `UnixListener::bind` (kernel clamps `u32::MAX` to `somaxconn`).
+            const CC_LISTEN_BACKLOG: u32 = u32::MAX;
+            let sock = tokio::net::UnixSocket::new_stream().context("create layr-cc UDS socket")?;
+            sock.set_permissions(tokio::net::unix::Permissions::from_mode(0o600)).context("set 0600 on layr-cc UDS")?;
+            sock.bind(&sock_path).with_context(|| format!("bind layr-cc UDS {}", sock_path.display()))?;
+            // Restore owner rw even when a restrictive process umask (e.g. 0200/0777) masked bind().
             let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
-        }
+            sock.listen(CC_LISTEN_BACKLOG).with_context(|| format!("listen layr-cc UDS {}", sock_path.display()))?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let listener = {
+            let listener = UnixListener::bind(&sock_path).with_context(|| format!("bind layr-cc UDS {}", sock_path.display()))?;
+            #[cfg(unix)]
+            { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)); }
+            listener
+        };
 
         let state = Arc::new(CcDaemonState::new(home));
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -405,11 +417,10 @@ mod imp {
             _ => return None,
         };
         let exit_code = run_real_compiler(args);
-        if exit_code == 0 {
-            if let Some(CcResp::Stored { degraded }) = send_req(&mut stream, &mut reader, &store_req) {
+        if exit_code == 0
+            && let Some(CcResp::Stored { degraded }) = send_req(&mut stream, &mut reader, &store_req) {
                 emit_deg(degraded);
             }
-        }
         Some(exit_code)
     }
 }

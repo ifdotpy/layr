@@ -395,12 +395,11 @@ impl ObjectPool {
             crate::cost::inc(crate::cost::Cost::ObjectReads);
             return res;
         }
-        if let Some(f) = &self.fetcher {
-            if let Some(bytes) = f.fetch_blob(id)? {
+        if let Some(f) = &self.fetcher
+            && let Some(bytes) = f.fetch_blob(id)? {
                 self.atomic_write(&path, &bytes, false, MIN_BLOB_FRAME_LEN)?;
                 return Ok(bytes);
             }
-        }
         if path.is_file() {
             bail!("corrupt truncated object {id}");
         }
@@ -485,12 +484,11 @@ impl ObjectPool {
     pub fn get_git_raw(&self, oid: &GitOid) -> Result<Vec<u8>> {
         let path = self.git_path(oid);
         if !is_valid_existing_file(&path, MIN_GIT_OBJECT_LEN) {
-            if let Some(f) = &self.fetcher {
-                if let Some(bytes) = f.fetch_git(oid)? {
+            if let Some(f) = &self.fetcher
+                && let Some(bytes) = f.fetch_git(oid)? {
                     self.put_git_raw(oid, &bytes)?;
                     return Ok(bytes);
                 }
-            }
             if path.is_file() {
                 bail!("corrupt truncated git object {oid}");
             }
@@ -846,8 +844,8 @@ impl ObjectPool {
     fn load_raw_leaf_index(&self) -> HashSet<ObjectId> {
         let Ok(bytes) = fs::read(self.root.join(RAW_LEAF_INDEX_NAME)) else { return HashSet::new(); };
         let Some(body) = bytes.strip_prefix(RAW_LEAF_INDEX_MAGIC) else { return HashSet::new(); };
-        if !body.len().is_multiple_of(32) { return HashSet::new(); }
-        body.chunks_exact(32).map(|c| ObjectId(c.try_into().unwrap())).collect()
+        if !body.len().is_multiple_of(ObjectId::LEN) { return HashSet::new(); }
+        body.as_chunks::<{ ObjectId::LEN }>().0.iter().map(|&c| ObjectId(c)).collect()
     }
 
     fn save_raw_leaf_index(&self, ids: &HashSet<ObjectId>) {

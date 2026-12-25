@@ -445,21 +445,22 @@ pub fn cmd_cache_save(
     }
     ctx.emit_or(&serde_json::json!({ "saved": results, "skipped": skipped }), || {
         if saved == 0 {
-            println!("No matching cache directories found in layr.toml / workspace '{}'.", root.display());
+            if rcfg.caches.is_empty() {
+                println!("No [caches.*] entries declared in layr.toml (.layrattributes `regenerable` only excludes paths from snapshots).\nAdd e.g.:\n  [caches.cargo]\n  path = \"target\"\n  adapter = \"cargo\"");
+            } else if let Some(n) = &name && !rcfg.caches.contains_key(n) {
+                println!("No cache named '{n}' declared in layr.toml.");
+            } else {
+                println!("Declared cache directories do not exist on disk in '{}'.", root.display());
+            }
         }
     })
 }
 
 fn print_save_eviction(ev: &layr_cache::SaveEviction) {
     for e in &ev.evicted {
-        println!(
-            "evicted: {} {} ({} {}, {:.2} MiB): {}",
-            e.cache_name, short_oid(&e.commit_oid), e.os, e.arch, mib(e.bytes), e.reason
-        );
+        println!("evicted: {} {} ({} {}, {:.2} MiB): {}", e.cache_name, short_oid(&e.commit_oid), e.os, e.arch, mib(e.bytes), e.reason);
     }
-    for p in &ev.in_use_skipped {
-        println!("in use, skipped: {p}");
-    }
+    for p in &ev.in_use_skipped { println!("in use, skipped: {p}"); }
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -484,11 +485,7 @@ pub fn cmd_cache_fetch_warm(ctx: &CliCtx, args: FetchWarmArgs) -> Result<()> {
 
     let rcfg = RepoConfig::load(&workspace).unwrap_or_default();
     let cname = name.unwrap_or_else(|| {
-        if rcfg.caches.len() == 1 {
-            rcfg.caches.keys().next().cloned().unwrap_or_else(|| "target".to_string())
-        } else {
-            "target".to_string()
-        }
+        (rcfg.caches.len() == 1).then(|| rcfg.caches.keys().next().cloned()).flatten().unwrap_or_else(|| "target".to_string())
     });
     let decl = rcfg.caches.get(&cname).cloned().unwrap_or_else(|| layr_cache::adapters::workspace_cache(None));
     let eff_path = match cache_path {
@@ -669,7 +666,7 @@ pub fn cmd_cache_sweep(ctx: &CliCtx, name: Option<String>, dry_run: bool, grace_
         let _ = fs::create_dir_all(&locks);
         let pending = locks.join("trash-sweep.pending");
         let _ = fs::write(&pending, b"1");
-        let Ok(lock) = fs::OpenOptions::new().create(true).read(true).write(true).open(locks.join("trash-sweep.lock")) else {
+        let Ok(lock) = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(locks.join("trash-sweep.lock")) else {
             return Ok(());
         };
         let mut failed = std::collections::HashSet::new();

@@ -403,8 +403,8 @@ pub fn execute_commit_and_sync(
     }
     if let Some(lr) = &pre_line && !is_fuse { check_native_view(repo, lr)?; }
     let commits = repo.commit_unlocked(line, opts)?;
-    if is_fuse {
-        if let Ok(Some(updated_line)) = repo.get_line(line) {
+    if is_fuse
+        && let Ok(Some(updated_line)) = repo.get_line(line) {
             let clear_paths = repo.committed_changed_paths(&prev_heads, &updated_line.layer_heads, &commits);
             let ts = now_unix();
             match host_try_switch_base(&ctx.home, &repo.project, line, ts, updated_line.layer_heads, false, clear_paths) {
@@ -430,7 +430,6 @@ pub fn execute_commit_and_sync(
                 }
             }
         }
-    }
     drop(_ws_lock);
     if line == "main" { repo.sync_main_mirrors(); }
     Ok(commits)
@@ -1459,12 +1458,11 @@ fn close_line_checked_at_tip(
         bail!("failed to unmount live LayrFS line '{name}', refusing to delete active mount");
     }
     #[cfg(target_os = "linux")]
-    if detached == Detach::Absent && !native && !lr.is_attached && force {
-        if let Some(lines_dir) = repo.validated_project_subdir("lines") {
+    if detached == Detach::Absent && !native && !lr.is_attached && force
+        && let Some(lines_dir) = repo.validated_project_subdir("lines") {
             let key = format!("{}/{name}", repo.project);
             crate::host_vfs::recovery::detach_dead_mount(&lines_dir.join(name), &key)?;
         }
-    }
     if !force && detached != Detach::Checked {
         if native {
             // Legacy native FSKit close: always recheck detached journal when detach was not
@@ -2228,9 +2226,7 @@ pub fn cmd_config_set(ctx: &CliCtx, key: String, value: String) -> Result<()> {
     let entry = checks.entry(name.to_string()).or_insert_with(|| toml::Value::Table(toml::Table::new()))
         .as_table_mut().ok_or_else(|| anyhow!("[checks.{name}] in layr.toml is not a table"))?;
     entry.insert("command".into(), toml::Value::String(value.clone()));
-    let tmp = local_path.with_extension(format!("toml.tmp.{}", std::process::id()));
-    fs::write(&tmp, toml::to_string_pretty(&root)?)?;
-    fs::rename(&tmp, &local_path)?;
+    layr_objects::fsutil::write_file_atomic(&local_path, toml::to_string_pretty(&root)?.as_bytes(), "toml", None, false)?;
     print_config_set(ctx, &key, &value)
 }
 
