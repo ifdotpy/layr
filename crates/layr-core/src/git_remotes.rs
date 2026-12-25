@@ -182,21 +182,26 @@ const EXCLUDE_END: &str = "# layr-managed-caches-end";
 const INHERITED_START: &str = "# layr-inherited-excludes-start";
 const INHERITED_END: &str = "# layr-inherited-excludes-end";
 
-/// Query the common repository so our own override can never feed back into itself.
-fn inherited_excludes(dg: &Path, path: &Path) -> Result<Vec<u8>> {
-    let common = dg.join(fs::read_to_string(dg.join("commondir"))?.trim()).canonicalize()?;
-    let output = crate::git::clean_git_in(&common).args(["config", "--path", "--get", "core.excludesFile"]).output()?;
-    let source = match output.status.code() {
-        Some(0) => Some(std::path::PathBuf::from(std::str::from_utf8(&output.stdout)?.trim_end())),
-        Some(1) => std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
+/// Keep the user's last setting (including a migrated per-line setting)
+/// underneath the managed worktree override. Never inherit our own output.
+pub(crate) fn inherited_excludes(dg: &Path, path: &Path) -> Result<Vec<u8>> {
+    let output = crate::git::clean_git_in(dg).args(["config", "-z", "--path", "--get-all", "core.excludesFile"]).output()?;
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        bail!("cannot read core.excludesFile: {}", String::from_utf8_lossy(&output.stderr));
+    }
+    let managed = path.canonicalize().ok();
+    let source = std::str::from_utf8(&output.stdout)?.split_terminator('\0').rev()
+        .map(std::path::PathBuf::from).find(|src| {
+            src != path && !(src.is_absolute() && managed.is_some() && src.canonicalize().ok() == managed)
+        }).or_else(|| {
+            std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
             .or_else(|| {
                 let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
                 #[cfg(windows)]
                 let home = home.or_else(|| std::env::var_os("USERPROFILE"));
                 home.map(|v| Path::new(&v).join(".config"))
-            }).map(|p| p.join("git/ignore")),
-        _ => bail!("cannot read core.excludesFile: {}", String::from_utf8_lossy(&output.stderr)),
-    };
+            }).map(|p| p.join("git/ignore"))
+        });
     let Some(mut src) = source.filter(|s| !s.as_os_str().is_empty()) else { return Ok(Vec::new()); };
     if src.is_relative() {
         let back = fs::read_to_string(dg.join("gitdir"))?;
@@ -220,7 +225,7 @@ fn configure_excludes(dg: &Path, path: &Path, enable: bool) -> Result<()> {
         .is_some_and(|cfg| cfg.windows(key.len()).any(|w| w.eq_ignore_ascii_case(key))) { return Ok(()); }
     let mut cmd = crate::git::clean_git_in(dg);
     cmd.args(["config", "--worktree"]);
-    if enable { cmd.arg("core.excludesFile").arg(path); }
+    if enable { cmd.args(["--fixed-value", "--replace-all", "core.excludesFile"]).arg(path).arg(path); }
     else { cmd.args(["--fixed-value", "--unset-all", "core.excludesFile"]).arg(path); }
     let out = cmd.output()?;
     if !out.status.success() && (enable || out.status.code() != Some(5)) {
@@ -275,7 +280,7 @@ pub fn sync_git_info_exclude<S: AsRef<str>>(dot_git_dir: &Path, paths: &[S]) -> 
         let tmp = info.join(format!(".exclude.{}.tmp", uuid::Uuid::now_v7().simple()));
         write_atomic_replacing(&tmp, &path, &user, existed, false, None)?;
     }
-    if linked { configure_excludes(dot_git_dir, &path, enable)?; }
+    if linked { configure_excludes(dot_git_dir, &dot_git_dir.canonicalize()?.join("info/exclude"), enable)?; }
     Ok(())
 }
 

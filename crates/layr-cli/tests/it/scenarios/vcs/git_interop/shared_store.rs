@@ -4,13 +4,13 @@ use crate::support::{assert_ok, layr_bin, layr_err, layr_ok, legacy_mirrors, san
 use layr_core::{Repo, resolve_line_git_dir};
 use std::{fs, path::{Path, PathBuf}, process::Command};
 
-fn git(root: &Path, args: &[&str]) -> String {
+pub(super) fn git(root: &Path, args: &[&str]) -> String {
     let output = Command::new("git").current_dir(root)
         .args(["-c", "user.name=Test", "-c", "user.email=t@example.com"]).args(args).output().unwrap();
     assert_ok(&output, &args.join(" ")).trim().to_owned()
 }
 
-fn setup(label: &str, legacy: bool) -> (Sandbox, Repo, PathBuf) {
+pub(super) fn setup(label: &str, legacy: bool) -> (Sandbox, Repo, PathBuf) {
     let sb = sandbox(label);
     let repo = Repo::init(sb.home(), "app").unwrap();
     if legacy { legacy_mirrors(&repo); }

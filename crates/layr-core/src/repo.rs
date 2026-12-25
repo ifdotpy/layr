@@ -1903,7 +1903,7 @@ impl Repo {
     /// Acquire an exclusive advisory lock for workspace + `.git` synchronization on `line_name`
     /// using Rust std `File::lock()` (prevents concurrent `status` repair from racing an active
     /// `land`/`rebase` on `.git/index.lock`).
-    fn open_lock_file(lock_path: &Path) -> Result<fs::File> {
+    pub(crate) fn open_lock_file(lock_path: &Path) -> Result<fs::File> {
         if let Some(par) = lock_path.parent() { fs::create_dir_all(par)?; }
         fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(lock_path)
             .with_context(|| format!("open lock {}", lock_path.display()))

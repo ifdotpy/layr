@@ -259,7 +259,11 @@ impl Repo {
         if let Some(src) = source { names.push(&src.name); }
         names.sort_unstable();
         names.dedup();
-        let locks = names.into_iter().map(|n| self.lock_line_workspace(n)).collect::<Result<_>>()?;
+        let mut locks = names.into_iter().map(|n| self.lock_line_workspace(n)).collect::<Result<Vec<_>>>()?;
+        // A new name is absent from the migration's workspace lock set.
+        let gate = self.git_migration_gate()?;
+        gate.lock_shared()?;
+        locks.push(gate);
         if self.get_line(name)?.is_some() { bail!("line '{name}' already exists"); }
         if self.get_archived_line(name)?.is_some() { bail!("line '{name}' is archived; restore it with `layr sys restore {name}`"); }
         if let Some(src) = source {

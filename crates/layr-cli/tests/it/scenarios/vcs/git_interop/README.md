@@ -17,6 +17,18 @@
 | `dot_git_index` | `e2e_native_line_and_run_expose_dot_git_and_index` | e2e native line and run expose dot git and index |
 | `dot_git_index` | `managed_cache_symlinks_excluded_and_snap_lists_files` | Managed cache symlinks stay hidden via `.git/info/exclude` and `layr snap` lists captured files. |
 | `from_git_import` | `from_git_bulk_import_writes_one_pack_matching_source_tree_and_files` | `layr new --from-git` copies a whole history (deltified pack, loose objects and an alternate) |
+| `migrate_git` | `dry_run_creates_zero_files_with_drifted_native_siblings` | dry run creates zero files with drifted native siblings |
+| `migrate_git` | `keep_backup_preserves_original_mirrors` | keep backup preserves original mirrors |
+| `migrate_git` | `mid_switch_failure_restores_every_original` | mid switch failure restores every original |
+| `migrate_git` | `missing_objects_fail_before_publication` | missing objects fail before publication |
+| `migrate_git` | `post_switch_status_failure_restores_all_mirrors` | post switch status failure restores all mirrors |
+| `migrate_git` | `refuses_independent_stash_stacks` | refuses independent stash stacks |
+| `migrate_git` | `refuses_pending_mounted_and_newer_projects` | refuses pending mounted and newer projects |
+| `migrate_git` | `refuses_ref_collisions_and_duplicate_checkout` | refuses ref collisions and duplicate checkout |
+| `migrate_git` | `refuses_unsafe_metadata_and_linked_worktrees` | refuses unsafe metadata and linked worktrees |
+| `migrate_git` | `rejects_divergent_native_branches_and_tags` | rejects divergent native branches and tags |
+| `migrate_git` | `rich_migration_survives_both_collectors_and_line_lifecycle` | rich migration survives both collectors and line lifecycle |
+| `migrate_git` | `superseded_owner_tip_after_amend_is_not_native_drift` | superseded owner tip after amend is not native drift |
 | `push_and_config` | `e2e_commit_author_config_and_git_branch_push` | e2e commit author config and git branch push |
 | `push_and_config` | `e2e_line_git_config_shows_project_remotes_and_git_origin` | e2e line git config shows project remotes and git origin |
 | `refs_and_tags` | `git_ref_and_tag_lifecycle` | Create, list, and delete mutable refs while verifying tags remain immutable. |
@@ -55,3 +67,4 @@
 
 - `crates/layr-core/src/git.rs`
 - `crates/layr-core/src/git_remotes.rs`
+- `crates/layr-core/src/git_migrate.rs`

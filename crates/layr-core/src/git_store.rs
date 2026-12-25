@@ -57,6 +57,10 @@ impl Repo {
     pub(crate) fn init_common_git(&self) -> Result<()> {
         let dir = self.common_git();
         fs::create_dir(&dir)?;
+        self.init_git_store_at(&dir)
+    }
+
+    pub(crate) fn init_git_store_at(&self, dir: &Path) -> Result<()> {
         for p in ["objects/info", "refs/heads", "refs/tags", "logs/refs", "worktrees", "info"] {
             fs::create_dir_all(dir.join(p))?;
         }
@@ -72,10 +76,15 @@ impl Repo {
         else { Path::new(&line.path).join(".git") }
     }
 
-    pub(crate) fn registration_path(&self, line: &LineRecord) -> Result<PathBuf> {
+    pub(crate) fn registration_id(line: &LineRecord) -> Result<&str> {
         if Self::line_attached_ref(line) != format!("refs/heads/{}", line.name) { bail!("unexpected attached branch for {}", line.name); }
         let id = line.storage_id.as_deref().context("missing Git worktree id")?;
         if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { bail!("invalid Git worktree id"); }
+        Ok(id)
+    }
+
+    pub(crate) fn registration_path(&self, line: &LineRecord) -> Result<PathBuf> {
+        let id = Self::registration_id(line)?;
         let common = self.common_git();
         plain_dir(&common)?;
         plain_dir(&common.join("worktrees"))?;
