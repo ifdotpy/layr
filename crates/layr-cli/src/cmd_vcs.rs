@@ -205,9 +205,14 @@ pub fn cmd_status(ctx: &CliCtx, paths: Vec<String>, all_overlaps: bool) -> Resul
         for p in &paths {
             if let Some(norm) = resolve_cli_repo_path(ctx, &repo, &line, p)? { norms.push(norm); }
         }
-        if norms.len() == 1 { return cmd_who_else(ctx, norms.remove(0)); }
+        if norms.len() == 1 {
+            let rep = query_who_else_in(ctx, repo, &norms.remove(0))?;
+            if ctx.json { return ctx.emit_json(&rep); }
+            print_who_else_human(&rep);
+            return Ok(());
+        }
         if norms.len() > 1 {
-            let reps: Vec<_> = norms.into_iter().map(|n| query_who_else(ctx, &n)).collect::<Result<_>>()?;
+            let reps: Vec<_> = norms.into_iter().map(|n| query_who_else_in(ctx, repo.clone(), &n)).collect::<Result<_>>()?;
             if ctx.json { return ctx.emit_json(&reps); }
             for (i, rep) in reps.iter().enumerate() { if i > 0 { println!(); } print_who_else_human(rep); }
             return Ok(());
@@ -542,7 +547,17 @@ fn resolve_file_ctx(
     explicit_layer: Option<&str>,
     rev: Option<&str>,
 ) -> Result<(Repo, String, String, String, String)> {
-    let repo = ctx.open_repo()?;
+    resolve_file_ctx_in(ctx, ctx.open_repo()?, path, explicit_layer, rev)
+}
+
+/// [`resolve_file_ctx`] on a `Repo` the command already opened.
+fn resolve_file_ctx_in(
+    ctx: &CliCtx,
+    repo: Repo,
+    path: &str,
+    explicit_layer: Option<&str>,
+    rev: Option<&str>,
+) -> Result<(Repo, String, String, String, String)> {
     let line = ctx.active_line();
     let norm = resolve_cli_repo_path(ctx, &repo, &line, path)?
         .ok_or_else(|| anyhow!("path '{path}' refers to the workspace root, not a file"))?;
@@ -629,7 +644,11 @@ pub fn cmd_blame(ctx: &CliCtx, path: String, rev: Option<String>, layer: Option<
 }
 
 pub fn query_who_else(ctx: &CliCtx, path: &str) -> Result<layr_api::WhoElseReport> {
-    let (repo, line, norm, layer, _) = resolve_file_ctx(ctx, path, None, None)?;
+    query_who_else_in(ctx, ctx.open_repo()?, path)
+}
+
+fn query_who_else_in(ctx: &CliCtx, repo: Repo, path: &str) -> Result<layr_api::WhoElseReport> {
+    let (repo, line, norm, layer, _) = resolve_file_ctx_in(ctx, repo, path, None, None)?;
     let live = host_try_who_else_verified(&repo, &norm);
     let mut rep = repo.who_else(&line, &norm, live.as_ref())?;
     rep.notes = layr_collab::notes_for_path(&repo, &norm, &layer).unwrap_or_default();
@@ -657,13 +676,6 @@ fn print_who_else_human(rep: &layr_api::WhoElseReport) {
         let excerpt: String = n.body.lines().next().unwrap_or("").chars().take(240).collect();
         println!("  [{}] {}", n.tag, excerpt);
     }
-}
-
-pub fn cmd_who_else(ctx: &CliCtx, path: String) -> Result<()> {
-    let rep = query_who_else(ctx, &path)?;
-    if ctx.json { return ctx.emit_json(&rep); }
-    print_who_else_human(&rep);
-    Ok(())
 }
 
 /// Parse a 1-based inclusive `-L A,B` or `-L A-B` or `-L A` line range string.

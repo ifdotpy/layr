@@ -377,6 +377,8 @@ impl GlobalConfig {
     /// Git `user.name` / `user.email`, then the peer name and email.
     pub fn commit_identity(&self) -> (String, String) {
         let cfg = self.author.clone().unwrap_or_default();
+        // Both Git values come from one `git config` run, made only if a value is needed.
+        let git = std::cell::OnceCell::new();
         let pick = |env_key: &str, cfg_val: &str, git_key: &str, peer_val: &str| -> String {
             let env_val = std::env::var(env_key).unwrap_or_default();
             if !env_val.trim().is_empty() {
@@ -385,8 +387,8 @@ impl GlobalConfig {
             if !cfg_val.trim().is_empty() {
                 return cfg_val.trim().to_string();
             }
-            if let Some(v) = git_global_config(git_key) {
-                return v;
+            if let Some(v) = git.get_or_init(git_global_identity).get(git_key) {
+                return v.clone();
             }
             peer_val.to_string()
         };
@@ -515,18 +517,29 @@ impl RepoConfig {
     }
 }
 
-fn git_global_config(key: &str) -> Option<String> {
+/// Global Git `user.name` and `user.email`, each the last value set as `git config --get`
+/// reports it, with empty values left out.
+fn git_global_identity() -> BTreeMap<String, String> {
     let out = std::process::Command::new("git")
-        .args(["config", "--global", "--get", key])
+        .args(["config", "--global", "-z", "--get-regexp", r"^user\.(name|email)$"])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
+        .output();
+    let mut found = BTreeMap::new();
+    let Ok(out) = out else { return found };
     if !out.status.success() {
-        return None;
+        return found;
     }
-    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!v.is_empty()).then_some(v)
+    // `-z` prints `<key>\n<value>\0` per entry, in file order: a later entry wins.
+    for entry in out.stdout.split(|&b| b == 0) {
+        let entry = String::from_utf8_lossy(entry);
+        if entry.is_empty() { continue; }
+        // A key set without `=` has no newline and no value.
+        let (key, value) = entry.split_once('\n').unwrap_or((&entry, ""));
+        let value = value.trim();
+        if value.is_empty() { found.remove(key); } else { found.insert(key.to_owned(), value.to_owned()); }
+    }
+    found
 }
 
 fn hostname_fallback() -> String {

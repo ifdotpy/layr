@@ -185,27 +185,96 @@ fn list_resolved_lines_readonly(home: &Path, project: &str) -> Option<Vec<(Strin
     }).collect())
 }
 
-fn detect_from_cwd(home: &Path, cwd: &Path) -> Option<(String, Option<String>)> {
-    let canon_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let projects = Repo::list_projects(home).unwrap_or_default();
+/// The one project whose folder holds `canon_cwd`, when that is certain without opening any
+/// project. Managed lines live in their own project folder, and attaching refuses paths inside
+/// the home or any project folder, so a cwd inside a real (not symlinked) project folder can
+/// only belong to that project. A symlinked project entry makes this unsure: `None`.
+fn project_folder_holding(home: &Path, canon_cwd: &Path) -> Option<String> {
+    let projects_dir = home.join("projects");
+    let canon_projects = fs::canonicalize(&projects_dir).ok()?;
+    let Some(std::path::Component::Normal(first)) = canon_cwd.strip_prefix(&canon_projects).ok()?.components().next() else { return None };
+    let no_symlinks = fs::read_dir(&projects_dir).ok()?
+        .all(|e| e.and_then(|e| e.file_type()).is_ok_and(|t| !t.is_symlink()));
+    no_symlinks.then(|| first.to_string_lossy().into_owned())
+}
+
+/// Project names whose lines can hold `canon_cwd`, not yet checked to be Layr projects:
+/// [`best_line`] checks each with the same probe that reads its lines.
+fn candidate_names(home: &Path, canon_cwd: &Path) -> Vec<String> {
+    if let Some(name) = project_folder_holding(home, canon_cwd) { return vec![name]; }
+    let mut names: Vec<String> = fs::read_dir(home.join("projects"))
+        .map(|entries| entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// The Layr projects whose folder can hold `canon_cwd`.
+fn candidate_projects(home: &Path, canon_cwd: &Path) -> Vec<String> {
+    match project_folder_holding(home, canon_cwd) {
+        Some(name) => {
+            let is_project = layr_core::ProjectDb::is_layr_project_db(&home.join("projects").join(&name).join("meta.sqlite"));
+            if is_project { vec![name] } else { Vec::new() }
+        }
+        None => Repo::list_projects(home).unwrap_or_default(),
+    }
+}
+
+/// The project named by the `.git` link of the line holding `canon_cwd`. A LayrFS line's `.git`
+/// links into `<home>/projects/<project>/git/`, so this finds a line on a mount outside the home
+/// without opening every project. It is only a hint: the caller still finds the line in that
+/// project's own table. A native line's `.git` is a folder and gives no hint.
+fn git_link_project(home: &Path, canon_cwd: &Path) -> Option<String> {
+    let dot_git = canon_cwd.ancestors().map(|d| d.join(".git")).find(|g| g.symlink_metadata().is_ok())?;
+    let target = fs::read_link(dot_git).ok()?;
+    let projects_dir = home.join("projects");
+    let canon_projects = fs::canonicalize(&projects_dir).unwrap_or_else(|_| projects_dir.clone());
+    let rel = target.strip_prefix(&projects_dir).or_else(|_| target.strip_prefix(&canon_projects)).ok()?;
+    match rel.components().next()? {
+        std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+        _ => None,
+    }
+}
+
+/// The longest line path among `projects` that holds `canon_cwd`. A line holds the cwd when
+/// its folder is the same directory (device and inode) as the cwd or one of its ancestors,
+/// which are canonical paths. This equals comparing canonical paths, but costs one `stat` per
+/// line instead of a `realpath`, which on a LayrFS mount is a round trip per path component.
+fn best_line(home: &Path, projects: &[String], canon_cwd: &Path) -> Option<(usize, String, String, PathBuf)> {
+    use std::os::unix::fs::MetadataExt;
+    let ancestors: Vec<(&Path, u64, u64)> = canon_cwd.ancestors()
+        .filter_map(|a| fs::metadata(a).ok().map(|m| (a, m.dev(), m.ino())))
+        .collect();
     let mut best: Option<(usize, String, String, PathBuf)> = None;
-    for pname in &projects {
+    for pname in projects {
         let Some(lines) = list_resolved_lines_readonly(home, pname) else { continue };
         for (lname, lpath) in lines {
             let raw = Path::new(&lpath);
             if !raw.is_absolute() { continue; }
-            let lp = fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
-            if (canon_cwd == lp || canon_cwd.starts_with(&lp))
-                && best.as_ref().is_none_or(|(bl, _, _, _)| lp.as_os_str().len() > *bl)
-            {
+            let held = match fs::metadata(raw) {
+                Ok(m) => ancestors.iter().find(|(_, dev, ino)| (*dev, *ino) == (m.dev(), m.ino())).map(|(a, _, _)| a.to_path_buf()),
+                // A missing line folder can only match by its recorded path.
+                Err(_) => canon_cwd.starts_with(raw).then(|| raw.to_path_buf()),
+            };
+            if let Some(lp) = held && best.as_ref().is_none_or(|(bl, _, _, _)| lp.as_os_str().len() > *bl) {
                 best = Some((lp.as_os_str().len(), pname.clone(), lname, lp));
             }
         }
     }
-    if let Some((_, proj, line, lp)) = best {
+    best
+}
+
+fn detect_from_cwd(home: &Path, cwd: &Path) -> Option<(String, Option<String>)> {
+    let canon_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    // Lines of different projects never nest (attaching refuses overlaps, and a LayrFS mount
+    // holds the lines of one project), so a line of the hinted project that holds the cwd is
+    // the only match. Otherwise check every candidate.
+    let hinted = git_link_project(home, &canon_cwd).and_then(|p| best_line(home, &[p], &canon_cwd));
+    if let Some((_, proj, line, lp)) = hinted.or_else(|| best_line(home, &candidate_names(home, &canon_cwd), &canon_cwd)) {
         if has_nested_project_db(&lp, &canon_cwd) { return None; }
         return Some((proj, Some(line)));
     }
+    let projects = candidate_projects(home, &canon_cwd);
     let projects_dir = home.join("projects");
     for proj in projects {
         let proj_dir = projects_dir.join(&proj);
@@ -250,6 +319,42 @@ fn detect_from_marker(cwd: &Path) -> Option<(String, Option<String>)> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// A line outside the home is found by its `.git` link without opening other projects, a
+    /// wrong or missing link falls back to checking every project, and a cwd reached through a
+    /// symlink matches its line by directory identity, as canonical paths would.
+    #[test]
+    fn cwd_detection_takes_the_git_link_hint_and_matches_lines_by_identity() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let base = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("layr-ctx-hint-{}-{nanos}", std::process::id()));
+        let home = base.join("home");
+        let _a = Repo::init(&home, "a").unwrap();
+        let b = Repo::init(&home, "b").unwrap();
+        let work = base.join("outside/work");
+        b.line_new("att", None, Some(&work)).unwrap();
+        fs::create_dir_all(work.join("src")).unwrap();
+        let want = Some(("b".to_owned(), Some("att".to_owned())));
+        // A plain `.git` folder gives no hint: every project is checked.
+        assert_eq!(git_link_project(&home, &work), None);
+        assert_eq!(detect_from_cwd(&home, &work.join("src")), want);
+        // A `.git` link into project `b` (as on a LayrFS line) names `b`.
+        fs::remove_dir_all(work.join(".git")).unwrap();
+        std::os::unix::fs::symlink(home.join("projects/b/git/att.git"), work.join(".git")).unwrap();
+        assert_eq!(git_link_project(&home, &work.join("src")).as_deref(), Some("b"));
+        assert_eq!(detect_from_cwd(&home, &work.join("src")), want);
+        // A link into a project without that line is only a hint: the scan still finds `b`.
+        fs::remove_file(work.join(".git")).unwrap();
+        std::os::unix::fs::symlink(home.join("projects/a/git/att.git"), work.join(".git")).unwrap();
+        assert_eq!(git_link_project(&home, &work).as_deref(), Some("a"));
+        assert_eq!(detect_from_cwd(&home, &work.join("src")), want);
+        // A cwd reached through a symlinked folder still matches the line.
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&work, &link).unwrap();
+        assert_eq!(detect_from_cwd(&home, &link.join("src")), want);
+        // A cwd inside a project folder opens only that project and still finds its lines.
+        assert_eq!(detect_from_cwd(&home, &b.project_dir.join("lines/main")), Some(("b".to_owned(), Some("main".to_owned()))));
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn cwd_detection_supports_runs_and_blocks_nested_or_internal_fallback() {
