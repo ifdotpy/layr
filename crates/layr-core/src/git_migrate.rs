@@ -330,7 +330,8 @@ struct Inventory {
 
 fn git_at(dir: &Path) -> Command {
     let mut cmd = git::clean_git_in(dir);
-    cmd.env("GIT_OPTIONAL_LOCKS", "0").env("GIT_NO_LAZY_FETCH", "1").args(["-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0"]);
+    cmd.env("GIT_OPTIONAL_LOCKS", "0").env("GIT_NO_LAZY_FETCH", "1")
+        .args(["-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", "-c", "maintenance.auto=0"]);
     cmd
 }
 
@@ -417,8 +418,28 @@ impl Inventory {
             stores,
             remotes: BTreeMap::new(),
         };
-        let names: BTreeSet<_> =
-            inv.recorded.keys().chain(inv.mirrors.iter().flat_map(|m| m.refs.keys())).filter(|n| !private(n)).cloned().collect();
+        let mirror_refs: BTreeSet<String> = inv.mirrors.iter().flat_map(|m| m.refs.keys()).filter(|n| !private(n)).cloned().collect();
+        let ref_collides = |a: &str, b: &str| {
+            let (a, b) = (a.to_lowercase(), b.to_lowercase());
+            a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
+        };
+        let mut names = mirror_refs.clone();
+        for (name, sql) in &inv.recorded {
+            if private(name) || names.contains(name) { continue; }
+            // A namespace-detached line stores its head in `HEAD` + `layr-detached`; skip its
+            // SQLite-only `refs/heads/<line>` when a mirror ref blocks that namespace and `HEAD`
+            // already contains the SQLite commit.
+            let detached_owner = inv.mirrors.iter().find(|m| {
+                !m.head.starts_with("ref: ") && Repo::line_attached_ref(&m.line) == *name
+            });
+            if let Some(owner) = detached_owner
+                && mirror_refs.iter().any(|r| ref_collides(name, r))
+                && (owner.head == *sql || inv.ancestor(sql, &owner.head)?)
+            {
+                continue;
+            }
+            names.insert(name.clone());
+        }
         collision_check(names.iter().chain(heads.keys()))?;
         for name in names {
             match inv.resolve(&name, db) {
@@ -629,7 +650,10 @@ fn clean_worktree_config(wt: &Path, config: &Path, remotes: &BTreeMap<String, St
         }
     }
     for &(key, value) in &entries {
-        if matches!(key, "core.repositoryformatversion" | "core.worktree") || key.starts_with("extensions.") {
+        if key == "core.worktree" || (key.starts_with("extensions.") && !matches!(key, "extensions.worktreeconfig" | "extensions.noop")) {
+            bail!("unsupported Git config key {key} in {}", config.display());
+        }
+        if matches!(key, "core.repositoryformatversion" | "extensions.worktreeconfig" | "extensions.noop") {
             remove.insert((key, value));
         }
         let Some((name, field)) = key.strip_prefix("remote.").and_then(|k| k.rsplit_once('.')) else { continue };
@@ -658,7 +682,7 @@ fn clean_worktree_config(wt: &Path, config: &Path, remotes: &BTreeMap<String, St
 }
 
 impl Mirror {
-    fn stage(&self, repo: &Repo, stage: &Path, remotes: &BTreeMap<String, String>) -> Result<()> {
+    fn stage(&self, repo: &Repo, stage: &Path, remotes: &BTreeMap<String, String>, plan_refs: &Refs) -> Result<()> {
         let wt = stage.join("worktrees").join(self.id());
         let final_dir = repo.project_dir.canonicalize()?.join("common.git/worktrees").join(self.id());
         fs::create_dir(&wt)?;
@@ -693,7 +717,13 @@ impl Mirror {
             }
         }
         let branch = Repo::line_attached_ref(&self.line);
-        if git::is_expected_detached_branch(&self.dir, &branch) {
+        let branch_lc = branch.to_lowercase();
+        let ref_conflict = !self.head.starts_with("ref: ")
+            && plan_refs.keys().chain(self.refs.keys()).any(|r| {
+                let r = r.to_lowercase();
+                r.starts_with(&format!("{branch_lc}/")) || branch_lc.starts_with(&format!("{r}/"))
+            });
+        if git::is_expected_detached_branch(&self.dir, &branch) || ref_conflict {
             fs::write(wt.join("layr-detached"), branch)?;
         }
         fs::write(wt.join("commondir"), "../..\n")?;
@@ -751,7 +781,7 @@ impl Inventory {
         }
         drop(alts);
         for m in &self.mirrors {
-            m.stage(repo, stage, &self.remotes).with_context(|| format!("stage {}", m.dir.display()))?;
+            m.stage(repo, stage, &self.remotes, &self.plan.refs).with_context(|| format!("stage {}", m.dir.display()))?;
         }
         for (name, value) in &self.plan.refs {
             write_ref(stage, name, value)?;

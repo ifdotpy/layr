@@ -29,6 +29,7 @@
 | `migrate_git` | `missing_objects_fail_before_publication` | missing objects fail before publication |
 | `migrate_git` | `only_git_stores_are_alternates` | only git stores are alternates |
 | `migrate_git` | `post_switch_status_failure_restores_all_mirrors` | post switch status failure restores all mirrors |
+| `migrate_git` | `preserves_packed_namespace_detached_lines` | A legacy namespace-detached line whose conflicting ref was packed still keeps `layr-detached`. |
 | `migrate_git` | `refuses_conflicting_sqlite_stash` | refuses conflicting sqlite stash |
 | `migrate_git` | `refuses_dangling_symbolic_refs` | refuses dangling symbolic refs |
 | `migrate_git` | `refuses_distinct_tags_on_one_history` | refuses distinct tags on one history |

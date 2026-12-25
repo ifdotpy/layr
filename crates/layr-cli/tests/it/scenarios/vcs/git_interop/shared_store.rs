@@ -6,7 +6,8 @@ use std::{fs, path::{Path, PathBuf}, process::Command};
 
 pub(super) fn git(root: &Path, args: &[&str]) -> String {
     let output = Command::new("git").current_dir(root)
-        .args(["-c", "user.name=Test", "-c", "user.email=t@example.com"]).args(args).output().unwrap();
+        .args(["-c", "user.name=Test", "-c", "user.email=t@example.com", "-c", "gc.auto=0", "-c", "maintenance.auto=0"])
+        .args(args).output().unwrap();
     assert_ok(&output, &args.join(" ")).trim().to_owned()
 }
 

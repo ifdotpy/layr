@@ -592,3 +592,23 @@ fn rejects_private_ref_collisions_within_one_mirror() -> anyhow::Result<()> {
     refused(&repo, &main, &["collision", "refs/worktree/a"]);
     Ok(())
 }
+
+/// A legacy namespace-detached line whose conflicting ref was packed still keeps `layr-detached`.
+#[test]
+fn preserves_packed_namespace_detached_lines() -> anyhow::Result<()> {
+    let (sb, repo, main) = setup("packed-detached", true);
+    layr_ok(sb.home(), Some(&main), &["ref", "set", "refs/heads/topic/nested", "@"]);
+    let topic = PathBuf::from(repo.line_new("topic", None, None)?.path);
+    assert!(!fs::read_to_string(topic.join(".git/HEAD"))?.starts_with("ref: "));
+    // Packing refs prunes the loose `.git/refs/heads/topic/` directory.
+    git(&topic, &["pack-refs", "--all"]);
+    assert!(!topic.join(".git/refs/heads/topic").exists());
+    layr_ok(sb.home(), Some(&main), &["sys", "migrate-git", "--apply"]);
+    let dg = resolve_line_git_dir(&topic)?;
+    assert_eq!(fs::read_to_string(dg.join("layr-detached"))?, "refs/heads/topic");
+    fs::write(topic.join("seed"), "next")?;
+    layr_ok(sb.home(), Some(&topic), &["snap", "-m", "after migrate"]);
+    layr_ok(sb.home(), Some(&main), &["land", "topic"]);
+    layr_ok(sb.home(), Some(&main), &["close", "topic"]);
+    Ok(())
+}
