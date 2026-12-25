@@ -621,7 +621,7 @@ enum SysCmd {
     },
     /// Show build-cache and action-cache stats
     Stats,
-    /// Plan a move from per-line Git mirrors to common.git
+    /// Plan or apply a move from per-line Git mirrors to common.git
     MigrateGit(cmd_net::MigrateGit),
     /// Diagnose storage, identity, Git interop, and VFS
     Doctor,

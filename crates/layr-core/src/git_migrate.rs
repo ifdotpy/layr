@@ -24,6 +24,7 @@ pub struct Migration {
     pub archived: usize,
     pub refs: Refs,
     pub native_objects: usize,
+    pub storage_ids: BTreeMap<String, String>,
     pub backup: Option<PathBuf>,
 }
 
@@ -34,7 +35,8 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn read(home: &Path, project: &Path, db: &Connection) -> Result<Self> {
+    fn read(project: &Path, db: &Connection) -> Result<Self> {
+        let home = project.parent().and_then(Path::parent).context("invalid project path")?;
         let version: i32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(version <= crate::db::CURRENT_SCHEMA_VERSION, "newer schema version {version}, upgrade Layr first");
         let mut stmt = db.prepare(&format!("SELECT {} FROM lines ORDER BY name", Repo::LINE_COLS))?;
@@ -64,20 +66,38 @@ impl Repo {
         Self::open_lock_file(&self.project_dir.join("locks/git-migration.lock"))
     }
 
-    pub fn migrate_git(home: &Path, project: &str, apply: bool, keep_backup: bool) -> Result<Migration> {
-        let (root, mut probe) = Self::open_project_db_readonly(home, project)?;
-        let home = root.parent().and_then(Path::parent).context("invalid project path")?;
-        let snapshot = Snapshot::read(home, &root, &*probe.transaction()?)?;
-        drop(probe);
-        if shared(&root, &snapshot)? {
-            return Ok(Migration { state: "shared", ..Default::default() });
-        }
-        if !apply {
-            return Ok(Inventory::read(home, &root, snapshot)?.plan);
-        }
+    pub(crate) fn lock_git_migration_shared(&self) -> Result<fs::File> {
+        let gate = self.git_migration_gate()?;
+        gate.lock_shared()?;
+        Ok(gate)
+    }
 
+    /// Inspect all registrations without opening a writable project.
+    pub fn git_layout(home: &Path, project: &str) -> Result<&'static str> {
+        let (root, mut probe) = Self::open_project_db_readonly(home, project)?;
+        let snapshot = Snapshot::read(&root, &*probe.transaction()?)?;
+        Ok(if shared(&root, &snapshot)? {
+            "shared common.git"
+        } else {
+            "legacy per-line .git mirrors (run layr sys migrate-git)"
+        })
+    }
+
+    pub fn migrate_git(home: &Path, project: &str, apply: bool, keep_backup: bool) -> Result<Migration> {
+        let home = Self::abs_home_path(home)?;
+        let home = home.as_path();
+        if !apply {
+            let (root, mut probe) = Self::open_project_db_readonly(home, project)?;
+            let db = probe.transaction()?;
+            let snapshot = Snapshot::read(&root, &db)?;
+            if shared(&root, &snapshot)? {
+                return Ok(Migration { state: "shared", ..Default::default() });
+            }
+            return Ok(Inventory::read(home, &root, snapshot, &db, false)?.plan);
+        }
         let repo = Self::open(home, project)?;
-        ensure!(!repo.db.schema_is_newer_than_binary()?, "newer schema, upgrade Layr first");
+        let root = &repo.project_dir;
+        let snapshot = repo.db.read_snapshot(|db| Snapshot::read(root, db))?;
         // Same order as fork, archive and restore. Hold through verification.
         // No pool writes: the shared barrier excludes GC without an import pin.
         let names = snapshot.names();
@@ -87,20 +107,36 @@ impl Repo {
         let _moves = repo.lock_archive_moves()?;
         let barrier = Self::snapshot_barrier(home)?;
         barrier.lock_shared()?;
-        let locked = repo.db.read_snapshot(|db| Snapshot::read(home, &root, db))?;
-        ensure!(locked.names() == names, "active lines changed, rerun migration");
-        if shared(&root, &locked)? {
-            return Ok(Migration { state: "shared", ..Default::default() });
+        let inventory = repo.db.read_snapshot(|db| {
+            let locked = Snapshot::read(root, db)?;
+            ensure!(locked.names() == names, "active lines changed, rerun migration");
+            if shared(root, &locked)? {
+                return Ok(None);
+            }
+            Ok(Some(Inventory::read(home, root, locked, db, true)?))
+        })?;
+        match inventory {
+            Some(inv) => inv.apply(&repo, keep_backup),
+            None => Ok(Migration { state: "shared", ..Default::default() }),
         }
-        Inventory::read(home, &root, locked)?.apply(&repo, keep_backup)
     }
 }
 
 fn shared(root: &Path, snapshot: &Snapshot) -> Result<bool> {
+    absent(&root.join("common.git.migrating"))?;
     let common = root.join("common.git");
     if !common.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         absent(&common)?;
-        absent(&root.join("common.git.migrating"))?;
+        for entry in fs::read_dir(root)? {
+            ensure!(
+                !entry?.file_name().to_string_lossy().starts_with("legacy-git-backup-"),
+                "incomplete Git migration, inspect legacy-git-backup-* in {}",
+                root.display()
+            );
+        }
+        for line in snapshot.lines.iter().filter(|l| l.mount_kind == "native") {
+            ensure!(!Path::new(&line.path).join(".git").is_file(), "incomplete Git migration at {}/.git", line.path);
+        }
         return Ok(false);
     }
     // A crash between renames must never be reported as a successful retry.
@@ -110,11 +146,11 @@ fn shared(root: &Path, snapshot: &Snapshot) -> Result<bool> {
             continue;
         }
         let workspace = Path::new(&line.path);
-        let wt = common.join("worktrees").join(line.storage_key());
+        let wt = common.join("worktrees").join(Repo::registration_id(line)?);
         ensure!(
             workspace.join(".git").symlink_metadata().is_ok_and(|m| m.is_file())
                 && wt.join("locked").is_file()
-                && crate::resolve_line_git_dir(workspace)? == wt.canonicalize()?,
+                && crate::resolve_line_git_dir(workspace).is_ok_and(|dir| wt.canonicalize().is_ok_and(|path| dir == path)),
             "incomplete Git migration at {}/.git, inspect legacy-git-backup-* in {}",
             line.path,
             root.display()
@@ -154,13 +190,18 @@ fn files(dir: &Path, legacy: bool) -> Result<Files> {
             let rel = path.strip_prefix(dir)?;
             let kind = entry.file_type()?;
             ensure!(kind.is_dir() || kind.is_file(), "symlink or special file {}", path.display());
-            ensure!(!entry.file_name().to_string_lossy().ends_with(".lock"), "active Git lock {}", path.display());
+            ensure!(
+                entry.file_name() != "gc.pid" && !entry.file_name().to_string_lossy().ends_with(".lock"),
+                "active Git lock {}",
+                path.display()
+            );
             ensure!(
                 !legacy
-                    || !matches!(
-                        rel.to_str(),
-                        Some("worktrees" | "commondir" | "gitdir" | "modules" | "shallow" | "info/grafts" | "reftable")
-                    ),
+                    || rel != Path::new("info/grafts")
+                        && !matches!(
+                            rel.to_str(),
+                            Some("worktrees" | "commondir" | "gitdir" | "modules" | "shallow" | "reftable")
+                        ),
                 "unsupported Git metadata {}, resolve it before migration",
                 path.display()
             );
@@ -174,6 +215,10 @@ fn files(dir: &Path, legacy: bool) -> Result<Files> {
         }
     }
     Ok(result)
+}
+
+fn git_path(path: &Path) -> Result<String> {
+    Ok(path.to_str().context("non UTF-8 ref")?.replace(std::path::MAIN_SEPARATOR, "/"))
 }
 
 struct Mirror {
@@ -198,7 +243,7 @@ fn target(raw: &str) -> Result<String> {
 }
 
 impl Mirror {
-    fn read(line: LineRecord, objects: &mut BTreeSet<GitOid>) -> Result<Self> {
+    fn read(line: LineRecord, objects: &mut BTreeSet<GitOid>, stores: &[PathBuf; 2], home: &Path) -> Result<Self> {
         Repo::validate_line_name(&line.name)?;
         ensure!(line.mount_kind == "native", "{} uses {} storage, migrate only native lines", line.name, line.mount_kind);
         ensure!(!line.pending_workspace_op, "{} has a pending workspace operation, run layr status first", line.name);
@@ -214,6 +259,21 @@ impl Mirror {
         }
         plain_dir(&dir.join("objects"))?;
         plain_dir(&dir.join("refs"))?;
+        if files.contains_key(Path::new("objects/info/alternates")) {
+            for raw in fs::read_to_string(dir.join("objects/info/alternates"))?.lines().filter(|s| !s.is_empty()) {
+                let alt = Path::new(raw);
+                let known = stores.iter().any(|store| {
+                    alt == store || alt.canonicalize().ok().zip(store.canonicalize().ok()).is_some_and(|(a, b)| a == b)
+                });
+                // After a home move only missing Layr paths may be rebound.
+                let packs = stores[1].strip_prefix(home)?;
+                ensure!(
+                    alt.is_absolute()
+                        && (known || (!alt.try_exists()? && (alt.ends_with("objects/git") || alt.ends_with(packs)))),
+                    "unsupported Git alternate {raw}"
+                );
+            }
+        }
         let head = target(&fs::read_to_string(dir.join("HEAD"))?).context("invalid HEAD")?;
         let mut refs = Refs::new();
         if files.contains_key(Path::new("packed-refs")) {
@@ -228,8 +288,8 @@ impl Mirror {
         }
         for rel in files.keys() {
             if rel.starts_with("refs") {
-                let name = rel.to_str().context("non UTF-8 ref")?;
-                git::validate_strict_git_ref_name(name)?;
+                let name = git_path(rel)?;
+                git::validate_strict_git_ref_name(&name)?;
                 refs.insert(name.to_owned(), target(&fs::read_to_string(dir.join(rel))?).with_context(|| name.to_owned())?);
             } else if rel.starts_with("objects/pack") {
                 if rel.extension().is_some_and(|ext| ext == "idx") {
@@ -238,13 +298,14 @@ impl Mirror {
                     ensure!(files.contains_key(&rel.with_extension("idx")), "missing pack index for {}", rel.display());
                 }
             } else if let Ok(p) = rel.strip_prefix("objects")
-                && let Some((bucket, rest)) = p.to_str().and_then(|s| s.split_once('/'))
+                && let Some((bucket, rest)) = p.to_str().and_then(|s| s.split_once(std::path::MAIN_SEPARATOR))
                 && bucket.len() == 2
                 && rest.len() == 38
             {
                 objects.insert(GitOid::from_hex(&format!("{bucket}{rest}"))?);
             }
         }
+        collision_check(refs.keys().filter(|n| private(n)))?;
         if let Some(branch) = head.strip_prefix("ref: ") {
             ensure!(refs.contains_key(branch) || !line.layer_heads.contains_key("main"), "HEAD points to missing {branch}");
         }
@@ -262,6 +323,8 @@ impl Mirror {
 struct Inventory {
     mirrors: Vec<Mirror>,
     recorded: Refs,
+    stores: [PathBuf; 2],
+    remotes: BTreeMap<String, String>,
     plan: Migration,
 }
 
@@ -296,15 +359,22 @@ fn collision_check<'a>(names: impl Iterator<Item = &'a String>) -> Result<()> {
 }
 
 impl Inventory {
-    fn read(home: &Path, root: &Path, snapshot: Snapshot) -> Result<Self> {
+    fn read(home: &Path, root: &Path, snapshot: Snapshot, db: &Connection, apply: bool) -> Result<Self> {
+        let stores = [home.join("objects/git"), root.join("git-packs")];
+        let mut storage_ids = BTreeMap::new();
         let mut objects = BTreeSet::new();
         let mut ids = BTreeSet::new();
         let mut heads = BTreeMap::new();
         let mut mirrors = Vec::new();
         let mut errors = Vec::new();
-        for line in snapshot.lines {
+        for mut line in snapshot.lines {
+            if line.storage_id.is_none() {
+                let id = if apply { Repo::new_line_storage_id() } else { format!("-preview-{}", mirrors.len()) };
+                storage_ids.insert(line.name.clone(), id.clone());
+                line.storage_id = Some(id);
+            }
             let label = format!("{} ({}/.git)", line.name, line.path);
-            match Mirror::read(line, &mut objects) {
+            match Mirror::read(line, &mut objects, &stores, home) {
                 Ok(m) => {
                     ensure!(
                         crate::repo::same_fs_dev(&m.dir, &root.canonicalize()?),
@@ -324,7 +394,6 @@ impl Inventory {
         }
         ensure!(errors.is_empty(), "{}", errors.join("\n"));
         let mut native_objects = 0;
-        let stores = [home.join("objects/git"), root.join("git-packs"), home.join("objects/packs")];
         let packs = stores.iter().map(|s| GitPackSet::new(s.join("pack"))).collect::<Vec<_>>();
         'object: for oid in objects {
             for (store, pack) in stores.iter().zip(&packs) {
@@ -340,16 +409,19 @@ impl Inventory {
                 lines: mirrors.len(),
                 archived: mirrors.len() - snapshot.active,
                 native_objects,
+                storage_ids,
                 ..Default::default()
             },
             mirrors,
             recorded: snapshot.refs,
+            stores,
+            remotes: BTreeMap::new(),
         };
         let names: BTreeSet<_> =
             inv.recorded.keys().chain(inv.mirrors.iter().flat_map(|m| m.refs.keys())).filter(|n| !private(n)).cloned().collect();
         collision_check(names.iter().chain(heads.keys()))?;
         for name in names {
-            match inv.resolve(&name, root) {
+            match inv.resolve(&name, db) {
                 Ok(value) => {
                     inv.plan.refs.insert(name, value);
                 }
@@ -374,10 +446,14 @@ impl Inventory {
                 }
             }
         }
-        for value in inv.plan.refs.values() {
-            if !value.starts_with("ref: ") {
-                tips.insert(GitOid::from_hex(value)?);
+        for (name, value) in &inv.plan.refs {
+            let mut resolved = value;
+            let mut seen = BTreeSet::new();
+            while let Some(next) = resolved.strip_prefix("ref: ") {
+                ensure!(seen.insert(next), "symbolic ref cycle at {name}");
+                resolved = inv.plan.refs.get(next).with_context(|| format!("dangling symbolic ref {name} -> {next}"))?;
             }
+            tips.insert(GitOid::from_hex(resolved)?);
         }
         if !tips.is_empty() {
             verify_objects(inv.combined_git()?, &tips, false)?;
@@ -387,10 +463,21 @@ impl Inventory {
 
     fn combined_git(&self) -> Result<Command> {
         let mut cmd = git_at(&self.mirrors.first().context("missing Git mirror")?.dir);
-        cmd.env(
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-            std::env::join_paths(self.mirrors.iter().skip(1).map(|m| m.dir.join("objects")))?,
-        );
+        // Git accepts C-quoted entries. A line name like fix:login can
+        // itself contain the platform path-list separator.
+        let separator = if cfg!(windows) { ";" } else { ":" };
+        let mut paths = Vec::new();
+        for path in
+            self.mirrors.iter().skip(1).map(|m| m.dir.join("objects")).chain(self.stores.iter().filter(|p| p.is_dir()).cloned())
+        {
+            let raw = path.to_str().context("non UTF-8 Git alternate")?;
+            paths.push(if raw.contains(separator) {
+                format!("\"{}\"", raw.replace('\\', "\\\\").replace('"', "\\\""))
+            } else {
+                raw.to_owned()
+            });
+        }
+        cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", paths.join(separator));
         Ok(cmd)
     }
 
@@ -409,7 +496,7 @@ impl Inventory {
         }
     }
 
-    fn resolve(&self, name: &str, root: &Path) -> Result<String> {
+    fn resolve(&self, name: &str, db: &Connection) -> Result<String> {
         let sources: Vec<_> = self.mirrors.iter().filter_map(|m| Some((m, m.refs.get(name)?))).collect();
         let sql = self.recorded.get(name);
         let Some(&(first, initial)) = sources.first() else {
@@ -429,27 +516,41 @@ impl Inventory {
         if name == "refs/stash" {
             let log = Path::new("logs/refs/stash");
             ensure!(
-                sources.iter().all(|(m, v)| *v == initial && m.files.get(log) == first.files.get(log)),
+                sql.is_none_or(|v| v == initial)
+                    && sources.iter().all(|(m, v)| *v == initial && m.files.get(log) == first.files.get(log)),
                 "{}. Convert one stash to a branch or pop it first",
                 conflict()
             );
             return Ok(initial.clone());
         }
+        if !name.starts_with("refs/heads/") && !name.starts_with("refs/remotes/") {
+            ensure!(sources.iter().all(|(_, v)| *v == initial) && sql.is_none_or(|v| v == initial), "{}", conflict());
+            return Ok(initial.clone());
+        }
         if let Some((owner, tip)) = sources.iter().find(|(m, _)| name.strip_prefix("refs/heads/") == Some(&m.line.name)) {
             let mut history = None;
-            for (_, other) in &sources {
-                if Some(*other) == sql || self.ancestor(other, tip).with_context(conflict)? {
+            let tips: BTreeSet<_> = sources.iter().map(|(_, v)| *v).chain(sql).collect();
+            for other in tips {
+                if self.ancestor(other, tip).with_context(conflict)? {
                     continue;
                 }
                 // An amend can leave a sibling on a former, non-ancestor tip.
                 // Require evidence for this branch and this generation of the
                 // owning line. Mere membership in the object pool proves neither.
-                if history.is_none() {
-                    let db =
-                        crate::ProjectDb::open_layr_probe(&root.join("meta.sqlite")).ok().context("cannot read line history")?;
-                    history = Some(Repo::line_written_ref_oids_tx(&db, &owner.line, name)?);
+                let mut generation = owner.line.clone();
+                if self.plan.storage_ids.contains_key(&generation.name) {
+                    generation.storage_id = None;
                 }
-                ensure!(history.as_ref().is_some_and(|h| h.contains(*other)), "{}", conflict());
+                let current = generation.layer_heads.get("main").context("missing owner head").with_context(conflict)?;
+                ensure!(
+                    self.ancestor(current, tip).with_context(conflict)? && !self.ancestor(tip, other).with_context(conflict)?,
+                    "{}",
+                    conflict()
+                );
+                if history.is_none() {
+                    history = Some(Repo::line_written_ref_oids_tx(db, &generation, name)?);
+                }
+                ensure!(history.as_ref().is_some_and(|h| h.contains(other) && other != current), "{}", conflict());
             }
             return Ok((*tip).clone());
         }
@@ -464,7 +565,6 @@ impl Inventory {
         let mut winner = initial;
         for (i, a) in tips.iter().enumerate() {
             for b in tips.iter().take(i) {
-                // Distinct annotated tags can peel to the same commit.
                 if self.ancestor(a, b).with_context(conflict)? == self.ancestor(b, a).with_context(conflict)? {
                     bail!("{}", conflict());
                 }
@@ -491,8 +591,74 @@ fn write_ref(dir: &Path, name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+fn needs_hooks_path(wt: &Path) -> Result<bool> {
+    // git_at disables hooks on the command line, so query the real config here.
+    let out = git::clean_git_in(wt).args(["config", "--get", "core.hooksPath"]).output()?;
+    match out.status.code() {
+        Some(0) => return Ok(false),
+        Some(1) => (),
+        _ => bail!("read core.hooksPath: {}", String::from_utf8_lossy(&out.stderr)),
+    }
+    for entry in fs::read_dir(wt.join("hooks"))? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() && !entry.file_name().to_string_lossy().ends_with(".sample") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn clean_worktree_config(wt: &Path, config: &Path, remotes: &BTreeMap<String, String>) -> Result<()> {
+    let edit = || {
+        let mut cmd = git_at(wt);
+        cmd.args(["config", "--file"]).arg(config);
+        cmd
+    };
+    // Ask Git to parse quoting, key case and whitespace. Remove only generated
+    // values, retaining user settings even in the same remote section.
+    let raw = run(edit().args(["--null", "--list"]))?;
+    let entries: Vec<_> =
+        std::str::from_utf8(&raw)?.split_terminator('\0').map(|pair| pair.split_once('\n').unwrap_or((pair, ""))).collect();
+    let mut remove = BTreeSet::new();
+    let mut managed = BTreeSet::new();
+    for &(key, value) in &entries {
+        if let Some(name) = key.strip_prefix("remote.").and_then(|k| k.strip_suffix(".pushurl"))
+            && value == git_remotes::PUSH_DISABLED_URL
+        {
+            managed.insert(name);
+        }
+    }
+    for &(key, value) in &entries {
+        if matches!(key, "core.repositoryformatversion" | "core.worktree") || key.starts_with("extensions.") {
+            remove.insert((key, value));
+        }
+        let Some((name, field)) = key.strip_prefix("remote.").and_then(|k| k.rsplit_once('.')) else { continue };
+        let managed = managed.contains(name);
+        let current = remotes.get(name);
+        let generated = match field {
+            "pushurl" => value == git_remotes::PUSH_DISABLED_URL,
+            "url" => {
+                if managed && entries.iter().filter(|(k, _)| *k == key).any(|(_, v)| *v != value) {
+                    bail!("ambiguous URLs for Layr remote {name}, reconcile before migration");
+                }
+                managed || current.is_some_and(|url| url == value)
+            }
+            "fetch" => (managed || current.is_some()) && value == format!("+refs/heads/*:refs/remotes/{name}/*"),
+            _ => false,
+        };
+        if generated {
+            remove.insert((key, value));
+        }
+    }
+    for (key, value) in remove {
+        run(edit().args(["--fixed-value", "--unset-all", key, value]))?;
+    }
+    run(edit().args(["--replace-all", "core.bare", "false"]))?;
+    Ok(())
+}
+
 impl Mirror {
-    fn stage(&self, repo: &Repo, stage: &Path) -> Result<()> {
+    fn stage(&self, repo: &Repo, stage: &Path, remotes: &BTreeMap<String, String>) -> Result<()> {
         let wt = stage.join("worktrees").join(self.id());
         let final_dir = repo.project_dir.canonicalize()?.join("common.git/worktrees").join(self.id());
         fs::create_dir(&wt)?;
@@ -511,8 +677,8 @@ impl Mirror {
                     copy(&src, &dst)?;
                 }
             } else if rel.starts_with("logs/refs") {
-                let name = rel.strip_prefix("logs")?.to_str().context("invalid ref log")?;
-                if private(name) {
+                let name = git_path(rel.strip_prefix("logs")?)?;
+                if private(&name) {
                     copy(&src, &wt.join(rel))?;
                 } else {
                     copy(&src, &wt.join("layr-legacy").join(rel))?;
@@ -526,28 +692,21 @@ impl Mirror {
                 write_ref(&wt, name, value)?;
             }
         }
+        let branch = Repo::line_attached_ref(&self.line);
+        if git::is_expected_detached_branch(&self.dir, &branch) {
+            fs::write(wt.join("layr-detached"), branch)?;
+        }
         fs::write(wt.join("commondir"), "../..\n")?;
         fs::write(wt.join("locked"), "layr-managed worktree\n")?;
         fs::write(wt.join("gitdir"), format!("{}\n", self.dir.display()))?;
         let mut cfg = fs::read_to_string(self.dir.join("config"))?;
-        // Strip only Layr-generated remote blocks. Keep local remote settings,
-        // branch configuration, user identity and existing worktree overrides.
-        for (name, url) in repo.line_git_remotes()? {
-            let block = git_remotes::render_remote_config(&BTreeMap::from([(name, url)]));
-            if let Some((header, _)) = block.split_once('\n') {
-                // Further native settings in that section still need the header.
-                cfg = cfg.replace(&block, &format!("{header}\n"));
-            }
-        }
         if self.files.contains_key(Path::new("config.worktree")) {
             cfg.push('\n');
             cfg.push_str(&fs::read_to_string(self.dir.join("config.worktree"))?);
         }
         let config = wt.join("config.worktree");
         fs::write(&config, cfg)?;
-        for (key, value) in [("core.bare", "false"), ("core.repositoryformatversion", "1")] {
-            run(git_at(&wt).args(["config", "--file"]).arg(&config).args(["--replace-all", key, value]))?;
-        }
+        clean_worktree_config(&wt, &config, remotes)?;
         let exclude = wt.join("info/exclude");
         if exclude.is_file() {
             let final_path = final_dir.join("info/exclude");
@@ -558,7 +717,7 @@ impl Mirror {
             }
             run(git_at(&wt).args(["config", "--file"]).arg(&config).args(["--add", "core.excludesFile"]).arg(final_path))?;
         }
-        if wt.join("hooks").is_dir() {
+        if wt.join("hooks").is_dir() && needs_hooks_path(&wt)? {
             run(git_at(&wt)
                 .args(["config", "--file"])
                 .arg(&config)
@@ -569,7 +728,8 @@ impl Mirror {
     }
 
     fn gitfile(&self, common: &Path) -> String {
-        format!("gitdir: {}\n", common.join("worktrees").join(self.id()).display())
+        let dir = if self.line.is_attached { common.join("worktrees") } else { PathBuf::from("../../common.git/worktrees") };
+        format!("gitdir: {}\n", dir.join(self.id()).display())
     }
 
     fn unchanged(&self, dir: &Path) -> Result<()> {
@@ -583,15 +743,15 @@ impl Mirror {
 
 impl Inventory {
     fn stage(&self, repo: &Repo, stage: &Path) -> Result<()> {
-        git_remotes::sync_git_config_remotes(stage, &repo.line_git_remotes()?)?;
+        git_remotes::sync_git_config_remotes(stage, &self.remotes)?;
         let mut alts = fs::OpenOptions::new().append(true).open(stage.join("objects/info/alternates"))?;
-        for dir in [repo.git_packs_dir(), repo.home.join("objects/packs")] {
-            if dir.is_dir() {
-                writeln!(alts, "{}", dir.display())?;
-            }
+        let packs = repo.git_packs_dir();
+        if packs.is_dir() {
+            writeln!(alts, "{}", packs.display())?;
         }
+        drop(alts);
         for m in &self.mirrors {
-            m.stage(repo, stage).with_context(|| format!("stage {}", m.dir.display()))?;
+            m.stage(repo, stage, &self.remotes).with_context(|| format!("stage {}", m.dir.display()))?;
         }
         for (name, value) in &self.plan.refs {
             write_ref(stage, name, value)?;
@@ -662,6 +822,7 @@ impl Inventory {
     fn apply(mut self, repo: &Repo, keep: bool) -> Result<Migration> {
         let stage = repo.project_dir.join("common.git.migrating");
         let backup = repo.project_dir.join(format!("legacy-git-backup-{}-{}", crate::now_unix(), uuid::Uuid::now_v7()));
+        self.remotes = repo.line_git_remotes()?;
         fs::create_dir(&stage)?;
         let result = (|| {
             repo.init_git_store_at(&stage)?;
@@ -669,35 +830,62 @@ impl Inventory {
             for m in &self.mirrors {
                 m.unchanged(&m.dir)?;
             }
+            self.assign_ids(repo)?;
             self.check_snapshot(repo)?;
             self.publish(repo, &stage, &backup)
         })();
         if let Err(e) = result {
             if stage.is_dir() {
-                fs::remove_dir_all(&stage).with_context(|| format!("{e:#}, cleanup {}", stage.display()))?;
+                crate::repo_gc::remove_git_tree(&stage).with_context(|| format!("{e:#}, cleanup {}", stage.display()))?;
             }
             return Err(e);
         }
         if keep {
             self.plan.backup = Some(backup);
         } else {
-            fs::remove_dir_all(&backup)
+            crate::repo_gc::remove_git_tree(&backup)
                 .with_context(|| format!("migration verified, cannot remove backup {}", backup.display()))?;
         }
         self.plan.state = "migrated";
         Ok(self.plan)
     }
 
+    // Assign once, before any gitfile can point at an ID. The IDs are valid
+    // legacy identities too, so a crash or rollback can reuse them on retry.
+    fn assign_ids(&self, repo: &Repo) -> Result<()> {
+        if self.plan.storage_ids.is_empty() {
+            return Ok(());
+        }
+        repo.db.write(|tx| {
+            for (i, m) in self.mirrors.iter().enumerate() {
+                let line = &m.line;
+                let Some(id) = self.plan.storage_ids.get(&line.name) else { continue };
+                let n = if i < self.plan.lines - self.plan.archived {
+                    tx.execute("UPDATE lines SET storage_id=?1, is_attached=?2 WHERE name=?3 AND storage_id IS NULL AND created_at=?4",
+                        rusqlite::params![id, line.is_attached, line.name, line.created_at])?
+                } else {
+                    tx.execute("UPDATE archived_lines SET row_json=json_set(row_json,'$.storage_id',?1)
+                        WHERE name=?2 AND json_extract(row_json,'$.storage_id') IS NULL AND json_extract(row_json,'$.created_at')=?3",
+                        rusqlite::params![id, line.name, line.created_at])?
+                };
+                ensure!(n == 1, "line {} changed during migration", line.name);
+            }
+            Ok(())
+        })
+    }
+
     fn check_snapshot(&self, repo: &Repo) -> Result<()> {
-        let current = repo.db.read_snapshot(|db| Snapshot::read(&repo.home, &repo.project_dir, db))?;
+        let current = repo.db.read_snapshot(|db| Snapshot::read(&repo.project_dir, db))?;
         ensure!(
-            current.refs == self.recorded
+            repo.line_git_remotes()? == self.remotes
+                && current.refs == self.recorded
                 && current.active == self.plan.lines - self.plan.archived
                 && current.lines.len() == self.mirrors.len()
                 && current.lines.iter().zip(&self.mirrors).all(|(line, m)| {
                     line.name == m.line.name
                         && line.path == m.line.path
-                        && line.storage_key() == m.id()
+                        && line.storage_id == m.line.storage_id
+                        && line.is_attached == m.line.is_attached
                         && line.mount_kind == "native"
                         && !line.pending_workspace_op
                         && line.layer_heads == m.line.layer_heads
@@ -712,10 +900,7 @@ impl Inventory {
         let staged = files(stage, false)?;
         absent(&common)?;
         fs::create_dir(backup)?;
-        if let Err(e) = fs::rename(stage, &common) {
-            fs::remove_dir(backup).with_context(|| format!("{e}, cleanup {}", backup.display()))?;
-            return Err(e).with_context(|| format!("publish {}", common.display()));
-        }
+        let mut published = false;
         let prepared = backup.join("gitfile");
         let mut moved = 0;
         let mut linked = 0;
@@ -732,6 +917,8 @@ impl Inventory {
                 linked += 1;
                 fs::remove_file(&prepared)?;
             }
+            fs::rename(stage, &common).with_context(|| format!("publish {}", common.display()))?;
+            published = true;
             self.verify(&common, Some(repo))?;
             self.check_snapshot(repo)?;
             for m in &self.mirrors {
@@ -740,6 +927,10 @@ impl Inventory {
             Ok(())
         })();
         if let Err(e) = result {
+            let retired = backup.join("common.git");
+            if published {
+                fs::rename(&common, &retired).with_context(|| format!("{e:#}, cannot roll back {}", common.display()))?;
+            }
             let mut failed = Vec::new();
             for (i, m) in self.mirrors[..moved].iter().enumerate().rev() {
                 let restore = (|| -> Result<()> {
@@ -759,16 +950,15 @@ impl Inventory {
                 }
             }
             ensure!(failed.is_empty(), "{e:#}, incomplete rollback, originals at {}: {}", backup.display(), failed.join(", "));
-            // Stop publishing first. Never discard concurrent native writes
-            // made through a gitfile while post-switch checks were running.
-            let retired = backup.join("common.git");
-            fs::rename(&common, &retired).with_context(|| format!("{e:#}, cannot roll back {}", common.display()))?;
-            ensure!(
-                files(&retired, false).is_ok_and(|current| current == staged),
-                "{e:#}, migration rolled back, changed shared store preserved in {}",
-                retired.display()
-            );
-            fs::rename(&retired, stage).with_context(|| format!("{e:#}, cleanup {}", retired.display()))?;
+            // Never discard native writes made during post-switch checks.
+            if published {
+                ensure!(
+                    files(&retired, false).is_ok_and(|current| current == staged),
+                    "{e:#}, migration rolled back, changed shared store preserved in {}",
+                    retired.display()
+                );
+                fs::rename(&retired, stage).with_context(|| format!("{e:#}, cleanup {}", retired.display()))?;
+            }
             if prepared.try_exists()? {
                 fs::remove_file(prepared)?;
             }
@@ -814,6 +1004,26 @@ fn verify_objects(mut cmd: Command, objects: &BTreeSet<GitOid>, index: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removes_readonly_migration_trees() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("layr-cleanup-{}", uuid::Uuid::now_v7()));
+        for name in ["legacy-git-backup-test", "common.git.migrating"] {
+            let tree = root.join(name);
+            let dir = tree.join("objects/pack");
+            fs::create_dir_all(&dir)?;
+            let file = dir.join("test.pack");
+            fs::write(&file, "pack")?;
+            for path in [&file, &dir] {
+                let mut perms = path.metadata()?.permissions();
+                perms.set_readonly(true);
+                fs::set_permissions(path, perms)?;
+            }
+            crate::repo_gc::remove_git_tree(&tree)?;
+            assert!(!tree.exists());
+        }
+        Ok(fs::remove_dir(root)?)
+    }
 
     #[test]
     fn checks_all_path_prefixes_even_with_intervening_names() {

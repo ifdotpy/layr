@@ -368,11 +368,17 @@ impl Repo {
 
     fn validate_open_project_db(project_dir: &Path, project: &str) -> Result<PathBuf> {
         let db_path = project_dir.join("meta.sqlite");
-        if !ProjectDb::is_layr_project_db(&db_path) {
-            bail!("layr project '{project}' not found at {}", project_dir.display());
-        }
+        Self::ensure_project_not_cloning(project_dir, project)?;
+        ProjectDb::inspect_project(&db_path, true).map_err(|v| Self::probe_error(project_dir, project, v))?;
         Self::ensure_project_not_cloning(project_dir, project)?;
         Ok(db_path)
+    }
+
+    fn probe_error(dir: &Path, project: &str, verdict: Option<bool>) -> anyhow::Error {
+        match verdict {
+            None => anyhow!("cannot read {}: check permissions and locks, then run layr --project {project} status to recover the WAL", dir.join("meta.sqlite").display()),
+            Some(_) => anyhow!("layr project '{project}' not found at {}", dir.display()),
+        }
     }
 
     /// Open a validated project's `meta.sqlite` strictly read-only without initializing `ObjectPool`
@@ -383,7 +389,7 @@ impl Repo {
         let project_dir = home.join("projects").join(project);
         // One probe connection both checks that this is a Layr project DB and serves the reads.
         let conn = ProjectDb::open_layr_probe(&project_dir.join("meta.sqlite"))
-            .map_err(|_| anyhow!("layr project '{project}' not found at {}", project_dir.display()))?;
+            .map_err(|v| Self::probe_error(&project_dir, project, v))?;
         Self::ensure_project_not_cloning(&project_dir, project)?;
         Ok((project_dir, conn))
     }
@@ -543,6 +549,7 @@ impl Repo {
     }
 
     pub fn save_repo_config(&self, cfg: &RepoConfig) -> Result<()> {
+        let _gate = self.lock_git_migration_shared()?;
         fs::create_dir_all(&self.project_dir)?;
         let dst = self.project_dir.join("layr.toml");
         let mut rendered_tbl: toml::Table = cfg.to_table()?;
@@ -1081,12 +1088,19 @@ impl Repo {
     }
 
     pub fn set_ref(&self, layer: &str, name: &str, target_oid: &str, immutable: bool) -> Result<()> {
+        let gate = self.lock_git_migration_shared()?;
+        self.set_ref_db(layer, name, target_oid, immutable)?;
+        drop(gate);
+        if layer == crate::layer::MAIN_LAYER { self.mirror_moved_main_refs(&[name]); }
+        Ok(())
+    }
+
+    fn set_ref_db(&self, layer: &str, name: &str, target_oid: &str, immutable: bool) -> Result<()> {
         let now = now_unix();
         self.write_op("ref_set", &format!("set {layer}:{name} -> {}", short_oid(target_oid)), |tx| {
             Self::mutable_ref_target(tx, layer, name)?;
             Self::upsert_ref_tx(tx, layer, name, target_oid, immutable, now)
         })?;
-        if layer == crate::layer::MAIN_LAYER { self.mirror_moved_main_refs(&[name]); }
         Ok(())
     }
 
@@ -1121,12 +1135,14 @@ impl Repo {
     }
 
     pub fn delete_ref(&self, layer: &str, name: &str) -> Result<()> {
+        let gate = self.lock_git_migration_shared()?;
         if layer == "main" { self.check_branch_owner(name, None)?; }
         let old_oid = self.write_op("ref_delete", &format!("delete {layer}:{name}"), |tx| {
             let prev = Self::mutable_ref_target(tx, layer, name)?;
             tx.execute("DELETE FROM refs WHERE layer = ?1 AND name = ?2", params![layer, name])?;
             Ok(prev)
         })?;
+        drop(gate);
         if layer == crate::layer::MAIN_LAYER && let Some(oid) = old_oid {
             self.mirror_refs_in_lines(&[name], &[(name.to_owned(), HashSet::from([oid]))]);
         }
@@ -2129,6 +2145,7 @@ impl Repo {
     /// Rewrite the `remote` sections of every line's `.git/config` from `line_git_remotes`, without
     /// touching refs or the index. Returns the names of the lines whose config changed.
     pub fn sync_all_line_git_remotes(&self) -> Result<Vec<String>> {
+        let _gate = self.lock_git_migration_shared()?;
         let remotes = self.line_git_remotes()?;
         if self.shared_git() {
             if !crate::git_remotes::sync_git_config_remotes(&self.common_git(), &remotes)? { return Ok(Vec::new()); }
@@ -4317,6 +4334,7 @@ impl Repo {
         let names: BTreeSet<_> = pre_lines.iter().filter(|l| current_heads_by_line.get(&l.name) != Some(&l.layer_heads))
             .chain(removed.iter().copied()).map(|l| &l.name).collect();
         let ws_locks = names.into_iter().map(|n| self.lock_line_workspace(n)).collect::<Result<Vec<_>>>()?;
+        let gate = self.lock_git_migration_shared()?;
         let empty_heads = BTreeMap::new();
         for l in &pre_lines {
             let prev_opt = current_heads_by_line.get(&l.name);
@@ -4455,8 +4473,9 @@ impl Repo {
                 unchanged_refs.push(l.name.as_str());
             }
         }
-        drop(ws_locks);
         if self.shared_git() { self.sync_common_refs(&[], &removed_sets)?; return Ok(entry); }
+        drop(gate);
+        drop(ws_locks);
         for name in unchanged_refs {
             if let Err(e) = self.sync_line_refs(name, &[], &removed_sets, Some(&undone_owned)) {
                 eprintln!("warning: refs not updated in line '{name}': {e:#}");
@@ -4489,10 +4508,17 @@ impl Repo {
     }
 
     fn mirror_refs_in_lines(&self, names: &[&str], removed: &[(String, HashSet<String>)]) {
+        let gate = match self.lock_git_migration_shared() {
+            Ok(gate) => gate,
+            Err(e) => { eprintln!("warning: {names:?} saved but cannot lock Git mirrors: {e:#}"); return; }
+        };
         if self.shared_git() {
             if let Err(e) = self.sync_common_refs(names, removed) { eprintln!("warning: {names:?} not published to common.git: {e:#}"); }
             return;
         }
+        // Migration takes workspace locks first. Never wait for one under
+        // the gate. sync_line_refs rechecks the layout under the line lock.
+        drop(gate);
         let lines = match self.list_lines() {
             Ok(lines) => lines,
             Err(e) => { eprintln!("warning: {names:?} saved but cannot list Git mirrors: {e:#}"); return; }
@@ -4509,6 +4535,8 @@ impl Repo {
     /// operation may reset the index, run a sibling's Git hooks, or require a mount.
     fn sync_line_refs(&self, line_name: &str, names: &[&str], removed: &[(String, HashSet<String>)], extra_old: Option<&BTreeMap<String, String>>) -> Result<()> {
         let _lock = self.lock_line_workspace(line_name)?;
+        let _gate = self.lock_git_migration_shared()?;
+        if self.shared_git() { return self.sync_common_refs(names, removed); }
         let Some(line) = self.get_line(line_name)? else { return Ok(()) };
         self.sync_line_refs_unlocked(&line, names, removed, false, extra_old)
     }
@@ -4731,15 +4759,17 @@ impl Repo {
         let fetch = || {
             let (tip, import) = git_fetch_public(&self.pool, remote_url, &remote_ref)?;
             let indexed = self.index_git_history_scanned(layer_name, &[tip], true, &import.clean_blobs)?;
-            Ok((tip, ((tip, import.imported.len(), indexed), import.pin)))
+            Ok((tip, (tip, import.imported.len(), indexed), import.pin))
         };
         if layer_name == "main" && let Some(remote) = remote_name {
-            return self.exchange_git_branch(remote, short_branch, Some(&remote_ref), |_| fetch()).map(|(stats, _pin)| stats);
+            return self.exchange_git_branch(remote, short_branch, Some(&remote_ref), |_| fetch());
         }
-        let (tip, (stats, pin)) = fetch()?;
+        let gate = self.lock_git_migration_shared()?;
+        let (tip, stats, pin) = fetch()?;
         let local = if layer_name == "main" { remote_ref } else { format!("refs/layers/{layer_name}/heads/{short_branch}") };
         self.record_git_ref(layer_name, &local, &tip.to_hex(), true)?;
         drop(pin);
+        drop(gate);
         if layer_name == "main" && local == MAIN_REF { self.sync_main_mirrors(); }
         Ok(stats)
     }
@@ -4761,16 +4791,17 @@ impl Repo {
 
     /// Serialize server observations of a branch, never holding SQLite across Git I/O.
     pub fn sync_git_branch<T>(&self, remote: &str, branch: &str, exchange: impl FnOnce(&fs::File) -> Result<(GitOid, T)>) -> Result<T> {
-        self.exchange_git_branch(remote, branch, None, exchange)
+        self.exchange_git_branch(remote, branch, None, |lock| exchange(lock).map(|(oid, result)| (oid, result, None)))
     }
 
-    fn exchange_git_branch<T>(&self, remote: &str, branch: &str, fetch_ref: Option<&str>, exchange: impl FnOnce(&fs::File) -> Result<(GitOid, T)>) -> Result<T> {
+    fn exchange_git_branch<T>(&self, remote: &str, branch: &str, fetch_ref: Option<&str>, exchange: impl FnOnce(&fs::File) -> Result<(GitOid, T, Option<fs::File>)>) -> Result<T> {
+        let gate = self.lock_git_migration_shared()?;
         let name = format!("refs/remotes/{remote}/{branch}");
         let mirror = crate::git::validate_strict_git_ref_name(&name).is_ok();
         if !mirror { eprintln!("warning: {name} cannot be mirrored as a Git ref"); }
         let id = ObjectId::hash_bytes(name.as_bytes()).to_hex();
         let lock = Self::lock_file_path(&self.project_dir.join(format!("locks/tracking-{id}")), &name)?;
-        let (oid, result) = exchange(&lock)?;
+        let (oid, result, pin) = exchange(&lock)?;
         if crate::git::validate_git_ref_name(&name).is_ok() {
             self.record_git_ref("main", &name, &oid.to_hex(), false)
                 .with_context(|| format!("Git confirmed {name} at {oid}, but local tracking failed"))?;
@@ -4778,7 +4809,9 @@ impl Repo {
         // Fetch may advance the local branch, while push only records the server tip.
         // Reconcile both from SQLite in one Git transaction even on a no-op.
         let local = fetch_ref.map_or(Ok(()), |r| self.record_git_ref("main", r, &oid.to_hex(), true));
+        drop(pin);
         drop(lock);
+        drop(gate);
         let mut names = Vec::new();
         if mirror { names.push(name.as_str()); }
         if branch == "main" { names.push(MAIN_REF); }
@@ -4811,10 +4844,13 @@ impl Repo {
 
     fn import_git_dir_into_main(&self, git_dir: &Path, ref_name: &str, reserved: bool) -> Result<GitOid> {
         let tip = GitOid::from_hex(&Self::run_git_stdout("--git-dir", git_dir, &["rev-parse", ref_name])?)?;
+        let gate = self.lock_git_migration_shared()?;
         let import = import_git_dir_objects(git_dir, &self.pool, &tip)?;
         self.index_git_history_scanned("main", &[tip], true, &import.clean_blobs)?;
-        self.set_ref("main", "refs/heads/main", &tip.to_hex(), false)?;
+        self.set_ref_db("main", MAIN_REF, &tip.to_hex(), false)?;
         drop(import);
+        drop(gate);
+        self.mirror_moved_main_refs(&[MAIN_REF]);
         let local_origin = |extra: &[&str]| {
             let out = crate::git::clean_git_cmd().arg("--git-dir").arg(git_dir)
                 .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "")
@@ -4874,11 +4910,13 @@ impl Repo {
             _ => Self::run_git_stdout("-C", git_dir, &["remote", "get-url", "origin"]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         };
         let layer = self.create_git_layer(name, patterns, resolved_remote)?;
+        let gate = self.lock_git_migration_shared()?;
         let import = import_git_dir_objects(&resolved_git_dir, &self.pool, &tip)?;
         self.index_git_history_scanned(name, &[tip], true, &import.clean_blobs)?;
         let tip_hex = tip.to_hex();
-        self.set_ref(name, &format!("refs/layers/{name}/heads/main"), &tip_hex, false)?;
+        self.set_ref_db(name, &format!("refs/layers/{name}/heads/main"), &tip_hex, false)?;
         drop(import);
+        drop(gate);
         Ok((layer, tip_hex))
     }
 

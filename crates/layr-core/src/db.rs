@@ -55,10 +55,16 @@ impl std::fmt::Debug for ProjectDb {
     }
 }
 
+#[cfg(unix)]
 fn file_identity(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
+
+// Without a stable file identity, with_conn opens a fresh connection rather
+// than risking reads against a replaced project database.
+#[cfg(not(unix))]
+fn file_identity(_: &Path) -> Option<(u64, u64)> { None }
 
 pub const CACHE_FORMAT_TREE: &str = "tree";
 pub const CACHE_FORMAT_EROFS: &str = "erofs";
@@ -372,6 +378,10 @@ impl ProjectDb {
     /// [`Self::probe_layr_project_db`] that keeps the read-only probe connection of a Layr
     /// project DB, so a caller that reads next needs no second open. `Err` carries the verdict.
     pub fn open_layr_probe(path: &Path) -> std::result::Result<Connection, Option<bool>> {
+        Self::inspect_project(path, false)
+    }
+
+    pub(crate) fn inspect_project(path: &Path, recover: bool) -> std::result::Result<Connection, Option<bool>> {
         use std::io::Read;
         match std::fs::metadata(path) {
             Ok(m) if m.is_file() => {}
@@ -399,13 +409,13 @@ impl ProjectDb {
                 |r| r.get::<_, i64>(0),
             )
         };
-        let mut conn = Self::open_probe(path).ok_or(None)?;
+        let mut conn = Self::probe_connection(path, false, recover).ok_or(None)?;
         let mut columns = inspect(&conn);
         // An exclusive writer can checkpoint and remove -shm while this
         // read-only probe waits for it. Reopen once against the new WAL state.
         if columns.as_ref().is_err_and(|e| e.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen)) {
             drop(conn);
-            conn = Self::probe_connection(path, true).ok_or(None)?;
+            conn = Self::probe_connection(path, true, recover).ok_or(None)?;
             columns = inspect(&conn);
         }
         match columns {
@@ -417,17 +427,18 @@ impl ProjectDb {
 
     /// Short read-only inspection of meta.sqlite. Never initialize or migrate a project.
     pub fn open_probe(path: &Path) -> Option<Connection> {
-        Self::probe_connection(path, false)
+        Self::probe_connection(path, false, false)
     }
 
-    fn probe_connection(path: &Path, after_cantopen: bool) -> Option<Connection> {
-        // Even a read-only connection can create -shm. Use readonly_shm
-        // whenever a WAL exists, including an exclusive writer's empty WAL.
+    fn probe_connection(path: &Path, after_cantopen: bool, recover: bool) -> Option<Connection> {
+        // A read-only connection can rebuild -shm. Allow this only during
+        // explicit project open. Discovery and dry runs must leave no files.
         // Only after SQLite has checked the lock and failed to open -shm
         // may we read a checkpointed database with an empty WAL directly.
         let mode = match path.with_file_name("meta.sqlite-wal").symlink_metadata() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => "immutable=1",
             Ok(m) if after_cantopen && m.is_file() && m.len() == 0 => "immutable=1",
+            Ok(m) if recover && m.is_file() && m.len() > 0 => "",
             _ => "readonly_shm=1",
         };
         let uri = format!(

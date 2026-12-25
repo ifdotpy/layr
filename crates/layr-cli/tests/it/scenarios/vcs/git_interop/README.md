@@ -17,18 +17,34 @@
 | `dot_git_index` | `e2e_native_line_and_run_expose_dot_git_and_index` | e2e native line and run expose dot git and index |
 | `dot_git_index` | `managed_cache_symlinks_excluded_and_snap_lists_files` | Managed cache symlinks stay hidden via `.git/info/exclude` and `layr snap` lists captured files. |
 | `from_git_import` | `from_git_bulk_import_writes_one_pack_matching_source_tree_and_files` | `layr new --from-git` copies a whole history (deltified pack, loose objects and an alternate) |
+| `migrate_git` | `backfills_missing_storage_ids_only_on_apply` | backfills missing storage ids only on apply |
+| `migrate_git` | `branch_exchange_holds_migration_gate` | branch exchange holds migration gate |
+| `migrate_git` | `detached_line_survives_migration` | detached line survives migration |
+| `migrate_git` | `doctor_detects_interrupted_migration` | doctor detects interrupted migration |
 | `migrate_git` | `dry_run_creates_zero_files_with_drifted_native_siblings` | dry run creates zero files with drifted native siblings |
+| `migrate_git` | `home_can_move_before_and_after_migration` | home can move before and after migration |
 | `migrate_git` | `keep_backup_preserves_original_mirrors` | keep backup preserves original mirrors |
 | `migrate_git` | `mid_switch_failure_restores_every_original` | mid switch failure restores every original |
+| `migrate_git` | `migration_preserves_hook_selection` | migration preserves hook selection |
 | `migrate_git` | `missing_objects_fail_before_publication` | missing objects fail before publication |
+| `migrate_git` | `only_git_stores_are_alternates` | only git stores are alternates |
 | `migrate_git` | `post_switch_status_failure_restores_all_mirrors` | post switch status failure restores all mirrors |
+| `migrate_git` | `refuses_conflicting_sqlite_stash` | refuses conflicting sqlite stash |
+| `migrate_git` | `refuses_dangling_symbolic_refs` | refuses dangling symbolic refs |
+| `migrate_git` | `refuses_distinct_tags_on_one_history` | refuses distinct tags on one history |
+| `migrate_git` | `refuses_divergent_sqlite_owner` | refuses divergent sqlite owner |
+| `migrate_git` | `refuses_foreign_alternates` | refuses foreign alternates |
 | `migrate_git` | `refuses_independent_stash_stacks` | refuses independent stash stacks |
 | `migrate_git` | `refuses_pending_mounted_and_newer_projects` | refuses pending mounted and newer projects |
 | `migrate_git` | `refuses_ref_collisions_and_duplicate_checkout` | refuses ref collisions and duplicate checkout |
+| `migrate_git` | `refuses_rewound_owner_even_with_line_history` | refuses rewound owner even with line history |
 | `migrate_git` | `refuses_unsafe_metadata_and_linked_worktrees` | refuses unsafe metadata and linked worktrees |
 | `migrate_git` | `rejects_divergent_native_branches_and_tags` | rejects divergent native branches and tags |
+| `migrate_git` | `rejects_private_ref_collisions_within_one_mirror` | rejects private ref collisions within one mirror |
 | `migrate_git` | `rich_migration_survives_both_collectors_and_line_lifecycle` | rich migration survives both collectors and line lifecycle |
+| `migrate_git` | `stale_managed_remotes_leave_no_worktree_overrides` | stale managed remotes leave no worktree overrides |
 | `migrate_git` | `superseded_owner_tip_after_amend_is_not_native_drift` | superseded owner tip after amend is not native drift |
+| `migrate_git` | `wal_recovery_is_reserved_for_project_open` | wal recovery is reserved for project open |
 | `push_and_config` | `e2e_commit_author_config_and_git_branch_push` | e2e commit author config and git branch push |
 | `push_and_config` | `e2e_line_git_config_shows_project_remotes_and_git_origin` | e2e line git config shows project remotes and git origin |
 | `refs_and_tags` | `git_ref_and_tag_lifecycle` | Create, list, and delete mutable refs while verifying tags remain immutable. |

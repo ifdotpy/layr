@@ -235,7 +235,7 @@ fn refuses_unsafe_metadata_and_linked_worktrees() -> anyhow::Result<()> {
     let (sb, repo, main) = setup("unsafe", true);
     let dir = main.join(".git");
     let other = sb.dir().join("outside");
-    for name in ["index.lock", "refs/heads/main.lock"] {
+    for name in ["index.lock", "refs/heads/main.lock", "gc.pid"] {
         fs::write(dir.join(name), "")?;
         refused(&repo, &main, &[name, "active Git lock"]);
         fs::remove_file(dir.join(name))?;
@@ -344,5 +344,251 @@ fn superseded_owner_tip_after_amend_is_not_native_drift() -> anyhow::Result<()> 
     git(&sibling, &["update-ref", "refs/heads/main", &old]);
     let plan: Value = layr_json(sb.home(), Some(&main), &["sys", "migrate-git", "--json"]);
     assert_eq!(plan["refs"]["refs/heads/main"], new);
+    Ok(())
+}
+
+#[test]
+fn wal_recovery_is_reserved_for_project_open() -> anyhow::Result<()> {
+    let (sb, repo, main) = setup("wal", true);
+    let wal = repo.project_dir.join("meta.sqlite-wal");
+    let shm = repo.project_dir.join("meta.sqlite-shm");
+    let db = repo.project_dir.join("meta.sqlite");
+    // Save a crash image before closing the last connection checkpoints it.
+    let writer = repo.db.connect()?;
+    writer.execute_batch("PRAGMA wal_autocheckpoint=0; CREATE TABLE recovered(n INTEGER)")?;
+    let image = fs::read(&db)?;
+    let bytes = fs::read(&wal)?;
+    assert!(bytes.len() > 32);
+    drop(writer);
+    drop(repo);
+    fs::write(&db, image)?;
+    fs::write(&wal, bytes)?;
+    assert!(!shm.exists());
+    let before = manifest(sb.home());
+    for args in [&["--project", "app", "sys", "migrate-git"][..], &["sys", "migrate-git"]] {
+        let out = layr_err(sb.home(), Some(&main), args);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("WAL"), "{out:?}");
+    }
+    assert_eq!(manifest(sb.home()), before);
+    let opened = Repo::open(sb.home(), "app")?;
+    opened.db.read(|db| Ok(db.execute_batch("SELECT * FROM recovered")?))?;
+    Ok(())
+}
+
+#[test]
+fn refuses_divergent_sqlite_owner() -> anyhow::Result<()> {
+    let (sb, repo, main) = setup("divergent", true);
+    let base = git(&main, &["rev-parse", "HEAD"]);
+    fs::write(main.join("seed"), "sqlite")?;
+    layr_ok(sb.home(), Some(&main), &["snap", "-m", "sqlite"]);
+    git(&main, &["reset", "--hard", &base]);
+    git(&main, &["commit", "--allow-empty", "-m", "native"]);
+    refused(&repo, &main, &["ambiguous refs/heads/main", "SQLite="]);
+    Ok(())
+}
+
+#[test]
+fn refuses_rewound_owner_even_with_line_history() -> anyhow::Result<()> {
+    let (sb, repo, main) = setup("rewind", true);
+    let base = git(&main, &["rev-parse", "HEAD"]);
+    fs::write(main.join("seed"), "sqlite")?;
+    layr_ok(sb.home(), Some(&main), &["snap", "-m", "sqlite"]);
+    git(&main, &["reset", "--hard", &base]);
+    refused(&repo, &main, &["ambiguous refs/heads/main", "SQLite="]);
+    Ok(())
+}
+
+#[test]
+fn refuses_distinct_tags_on_one_history() -> anyhow::Result<()> {
+    let (_sb, repo, main) = setup("tag-history", true);
+    let other = PathBuf::from(repo.line_new("other", None, None)?.path);
+    git(&main, &["tag", "--no-sign", "release"]);
+    git(&other, &["commit", "--allow-empty", "-m", "later"]);
+    git(&other, &["tag", "--no-sign", "release"]);
+    refused(&repo, &main, &["ambiguous refs/tags/release"]);
+    Ok(())
+}
+
+#[test]
+fn refuses_conflicting_sqlite_stash() -> anyhow::Result<()> {
+    let (_sb, repo, main) = setup("sql-stash", true);
+    repo.set_ref("main", "refs/stash", &git(&main, &["rev-parse", "HEAD"]), false)?;
+    fs::write(main.join("seed"), "saved")?;
+    git(&main, &["stash", "push"]);
+    refused(&repo, &main, &["ambiguous refs/stash", "SQLite="]);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn detached_line_survives_migration() -> anyhow::Result<()> {
+    let (sb, repo, main) = setup("detached", true);
+    repo.line_new("earlier", None, None)?;
+    let work = PathBuf::from(repo.line_new("fix:login", None, None)?.path);
+    layr_ok(sb.home(), Some(&main), &["sys", "migrate-git", "--apply"]);
+    fs::write(work.join("seed"), "new")?;
+    layr_ok(sb.home(), Some(&work), &["snap", "-m", "change"]);
+    layr_ok(sb.home(), Some(&work), &["status"]);
+    layr_ok(sb.home(), Some(&work), &["land"]);
+    layr_ok(sb.home(), Some(&main), &["close", "fix:login"]);
+    Ok(())
+}
+
+#[test]
+fn migration_preserves_hook_selection() -> anyhow::Result<()> {
+    let (sb, repo, main) = setup("hooks", true);
+    let custom = PathBuf::from(repo.line_new("custom", None, None)?.path);
+    let configured = PathBuf::from(repo.line_new("configured", None, None)?.path);
+    for root in [&main, &custom, &configured] {
+        fs::create_dir_all(root.join(".git/hooks"))?;
+        fs::write(root.join(".git/hooks/pre-commit.sample"), "sample")?;
+        if root != &main {
+            fs::write(root.join(".git/hooks/pre-commit"), "custom")?;
+        }
+    }
+    git(&configured, &["config", "core.hooksPath", ".githooks"]);
+    let hooks = |root: &Path| git(root, &["config", "--default", "unset", "--get", "core.hooksPath"]);
+    let inherited = hooks(&main);
+    layr_ok(sb.home(), Some(&main), &["sys", "migrate-git", "--apply"]);
+    assert_eq!(hooks(&main), inherited);
+    assert_eq!(hooks(&configured), ".githooks");
+    if inherited == "unset" {
+        assert_eq!(Path::new(&hooks(&custom)), resolve_line_git_dir(&custom)?.join("hooks"));
+    } else {
+        assert_eq!(hooks(&custom), inherited);
+    }
+    Ok(())
+}
+
+#[test]
+fn doctor_detects_interrupted_migration() -> anyhow::Result<()> {
+    let (sb, repo, main) = setup("interrupted", true);
+    let doctor = || layr_ok(sb.home(), Some(&main), &["sys", "doctor"]);
+    let stage = repo.project_dir.join("common.git.migrating");
+    fs::create_dir(&stage)?;
+    assert!(doctor().contains("common.git.migrating"));
+    fs::rename(stage, repo.common_git())?;
+    fs::write(repo.common_git().join("HEAD"), "ref: refs/heads/main\n")?;
+    fs::create_dir(repo.common_git().join("worktrees"))?;
+    assert!(doctor().contains("incomplete Git migration"));
+    Ok(())
+}
+
+#[test]
+fn only_git_stores_are_alternates() -> anyhow::Result<()> {
+    let (sb, repo, main) = setup("stores", true);
+    fs::create_dir_all(sb.home().join("objects/packs"))?;
+    fs::create_dir_all(repo.git_packs_dir())?;
+    layr_ok(sb.home(), Some(&main), &["sys", "migrate-git", "--apply"]);
+    let alts = fs::read_to_string(repo.common_git().join("objects/info/alternates"))?;
+    assert_eq!(alts.lines().map(PathBuf::from).collect::<Vec<_>>(), [repo.pool.git_objects_dir(), repo.git_packs_dir()]);
+    Ok(())
+}
+
+#[test]
+fn refuses_foreign_alternates() -> anyhow::Result<()> {
+    let (sb, repo, main) = setup("alternates", true);
+    fs::write(
+        main.join(".git/objects/info/alternates"),
+        format!("{}\n{}\n", repo.pool.git_objects_dir().display(), sb.dir().display()),
+    )?;
+    refused(&repo, &main, &["unsupported Git alternate"]);
+    Ok(())
+}
+
+#[test]
+fn refuses_dangling_symbolic_refs() -> anyhow::Result<()> {
+    let (_sb, repo, main) = setup("symbolic", true);
+    git(&main, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/gone"]);
+    refused(&repo, &main, &["dangling", "refs/remotes/origin/gone"]);
+    Ok(())
+}
+
+#[test]
+fn home_can_move_before_and_after_migration() -> anyhow::Result<()> {
+    let (sb, repo, main) = setup("relocated", true);
+    let tip = git(&main, &["rev-parse", "HEAD"]);
+    drop(repo);
+    let moved = sb.dir().join("moved");
+    fs::rename(sb.home(), &moved)?;
+    let line = moved.join("projects/app/lines/main");
+    layr_ok(&moved, Some(&line), &["sys", "migrate-git"]);
+    layr_ok(&moved, Some(&line), &["sys", "migrate-git", "--apply"]);
+    fs::rename(&moved, sb.home())?;
+    layr_ok(sb.home(), Some(&main), &["status"]);
+    assert_eq!(git(&main, &["rev-parse", "HEAD"]), tip);
+    Ok(())
+}
+
+#[test]
+fn stale_managed_remotes_leave_no_worktree_overrides() -> anyhow::Result<()> {
+    let (sb, repo, main) = setup("remotes", true);
+    for name in ["origin", "gone"] {
+        layr_ok(sb.home(), Some(&main), &["remote", "add", "--local", name, "git@github.com:org/old.git"]);
+    }
+    git(&main, &["config", "remote.origin.prune", "true"]);
+    let mut cfg = repo.load_project_local_config()?;
+    cfg.remotes.remove("gone");
+    cfg.remotes.get_mut("origin").unwrap().url = "git@github.com:org/new.git".into();
+    repo.save_repo_config(&cfg)?;
+    layr_ok(sb.home(), Some(&main), &["sys", "migrate-git", "--apply"]);
+    let remotes = git(&main, &["remote", "-v"]);
+    assert_eq!(remotes.lines().count(), 2, "{remotes}");
+    assert!(remotes.contains("new.git") && !remotes.contains("old.git"));
+    assert_eq!(git(&main, &["config", "remote.origin.prune"]), "true");
+    let keys = git(&main, &["config", "--worktree", "--name-only", "--list"]);
+    assert!(!keys.contains("core.repositoryformatversion") && !keys.contains("extensions."), "{keys}");
+    Ok(())
+}
+
+#[test]
+fn backfills_missing_storage_ids_only_on_apply() -> anyhow::Result<()> {
+    let (sb, repo, main) = setup("legacy-ids", true);
+    repo.line_new("parked", None, None)?;
+    layr_ok(sb.home(), Some(&main), &["sys", "archive", "parked"]);
+    repo.db.write(|tx| {
+        Ok(tx.execute_batch(
+            "UPDATE lines SET storage_id=NULL;
+        UPDATE archived_lines SET row_json=json_set(row_json,'$.storage_id',NULL)",
+        )?)
+    })?;
+    let plan = || layr_ok(sb.home(), Some(&main), &["sys", "migrate-git"]);
+    let first = plan();
+    assert!(first.contains("preview"));
+    assert_eq!(plan(), first);
+    assert!(repo.get_line("main")?.unwrap().storage_id.is_none());
+    layr_ok(sb.home(), Some(&main), &["sys", "migrate-git", "--apply"]);
+    layr_ok(sb.home(), Some(&main), &["sys", "restore", "parked"]);
+    assert!(repo.get_line("parked")?.unwrap().storage_id.is_some());
+    let id = repo.get_line("main")?.unwrap().storage_id.unwrap();
+    assert_eq!(resolve_line_git_dir(&main)?, repo.common_git().canonicalize()?.join("worktrees").join(id));
+    layr_ok(sb.home(), Some(&main), &["status"]);
+    Ok(())
+}
+
+#[test]
+fn branch_exchange_holds_migration_gate() -> anyhow::Result<()> {
+    let (sb, repo, main) = setup("gate", true);
+    let tip = layr_objects::GitOid::from_hex(&git(&main, &["rev-parse", "HEAD"]))?;
+    let gate = fs::File::create(repo.project_dir.join("locks/git-migration.lock"))?;
+    gate.try_lock()?;
+    gate.unlock()?;
+    repo.sync_git_branch("origin", "main", |_| {
+        assert!(matches!(gate.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        Ok((tip, ()))
+    })?;
+    // The exclusive publisher must acquire the gate and see the exchanged tip.
+    let report: Value = layr_json(sb.home(), Some(&main), &["sys", "migrate-git", "--apply", "--json"]);
+    assert_eq!(report["refs"]["refs/remotes/origin/main"], tip.to_hex());
+    gate.try_lock()?;
+    Ok(())
+}
+
+#[test]
+fn rejects_private_ref_collisions_within_one_mirror() -> anyhow::Result<()> {
+    let (_sb, repo, main) = setup("private", true);
+    let oid = git(&main, &["rev-parse", "HEAD"]);
+    fs::write(main.join(".git/packed-refs"), format!("{oid} refs/worktree/a\n{oid} refs/worktree/A/b\n"))?;
+    refused(&repo, &main, &["collision", "refs/worktree/a"]);
     Ok(())
 }

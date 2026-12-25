@@ -1050,6 +1050,7 @@ pub fn cmd_migrate_git(ctx: &CliCtx, args: MigrateGit) -> Result<()> {
         println!("{title}: {} lines ({} archived), {} refs, {} native-only objects",
             report.lines, report.archived, report.refs.len(), report.native_objects);
         for (name, oid) in &report.refs { println!("  {name} {oid}"); }
+        for (name, id) in &report.storage_ids { println!("  {name} worktree id {id}"); }
         if let Some(path) = &report.backup { println!("Backup: {}", path.display()); }
         if !args.apply { println!("Stop native Git writers, then run layr sys migrate-git --apply to switch to common.git"); }
     })
@@ -1060,12 +1061,8 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
     let projects = Repo::list_projects(&ctx.home)?;
     let mut stores = std::collections::BTreeMap::new();
     for project in &projects {
-        let path = ctx.home.join("projects").join(project).join("common.git");
-        let store = match path.symlink_metadata() {
-            Ok(m) if m.is_dir() && path.join("HEAD").is_file() => "shared common.git",
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "legacy per-line .git mirrors (run layr sys migrate-git)",
-            _ => "invalid common.git",
-        };
+        let store = Repo::git_layout(&ctx.home, project).map(str::to_owned)
+            .unwrap_or_else(|e| format!("incomplete Git migration or invalid layout: {e:#}"));
         stores.insert(project, store);
     }
     let ((blob_count, blob_bytes), (git_count, git_bytes)) = pool_object_stats(&ctx.home);
