@@ -2578,17 +2578,21 @@ url = "git://example.com/repo.git"
         fs::write(lock_repo.project_dir.join("lines/main/live.txt"), "keep-me\n").unwrap();
         let _ = lock_repo.commit(MAIN_LAYER, CommitOptions { message: "live".into(), ..Default::default() }).unwrap();
         let live_head = lock_repo.get_line(MAIN_LAYER).unwrap().unwrap().layer_heads[MAIN_LAYER].clone();
+        // Another process holds the lock while this one has no open connection, as after a
+        // finished command: drop the handle (and its shared connection) first.
+        let (lock_dir, lock_pool) = (lock_repo.project_dir.clone(), lock_repo.pool.clone());
+        drop(lock_repo);
         {
-            let locker = rusqlite::Connection::open(lock_repo.project_dir.join("meta.sqlite")).unwrap();
+            let locker = rusqlite::Connection::open(lock_dir.join("meta.sqlite")).unwrap();
             locker.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;").unwrap();
             let _: i64 = locker.query_row("SELECT COUNT(*) FROM commits", [], |r| r.get(0)).unwrap();
-            assert_eq!(ProjectDb::probe_layr_project_db(&lock_repo.project_dir.join("meta.sqlite")), None, "locked Layr DB must return None");
-            assert!(dir_contains_project_db(&lock_repo.project_dir), "locked Layr DB must still protect directory");
+            assert_eq!(ProjectDb::probe_layr_project_db(&lock_dir.join("meta.sqlite")), None, "locked Layr DB must return None");
+            assert!(dir_contains_project_db(&lock_dir), "locked Layr DB must still protect directory");
             let gc_locked = Repo::gc_all_projects(&lock_home, std::time::Duration::ZERO).unwrap();
             assert_eq!(gc_locked.deleted_objects, 0, "GC must fail-closed when any Layr DB is locked");
             let _ = locker.execute_batch("ROLLBACK;");
         }
-        assert!(lock_repo.pool.get_git_object(&layr_objects::GitOid::from_hex(&live_head).unwrap()).is_ok());
+        assert!(lock_pool.get_git_object(&layr_objects::GitOid::from_hex(&live_head).unwrap()).is_ok());
 
         // (3) Legacy nested projects under `.git/team` and `sub/git/app` (with bare git dir) survive GC!
         let bare_sub = lock_home.join("projects/org/sub/git");
@@ -2602,11 +2606,11 @@ url = "git://example.com/repo.git"
         }
         Repo::gc_all_projects(&lock_home, std::time::Duration::ZERO).unwrap();
         for (pname, head) in &git_nested_heads {
-            assert!(lock_repo.pool.get_git_object(&layr_objects::GitOid::from_hex(head).unwrap()).is_ok(), "{pname} must survive GC");
+            assert!(lock_pool.get_git_object(&layr_objects::GitOid::from_hex(head).unwrap()).is_ok(), "{pname} must survive GC");
         }
         // Round 27 & 28: corrupt Layr meta.sqlite (byte 100 AND byte 21 NotADatabase) causes GC to fail-closed!
         {
-            let db_p = lock_repo.project_dir.join("meta.sqlite");
+            let db_p = lock_dir.join("meta.sqlite");
             let orig = fs::read(&db_p).unwrap();
             for off in [100usize, 21usize] {
                 let mut bad = orig.clone();

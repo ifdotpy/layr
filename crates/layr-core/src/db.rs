@@ -5,6 +5,7 @@
 use anyhow::{Context, Result};
 use rusqlite::{Connection, Transaction};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn attach_cost_trace(conn: &mut Connection) {
@@ -31,9 +32,32 @@ fn configure_conn(conn: &mut Connection, timeout: Duration, rw: bool) -> Result<
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Debug)]
+/// A handle to one project database. Clones share one reusable connection, so a command that
+/// opens its `Repo` once opens SQLite once. Every `read`/`write` call still runs in autocommit
+/// mode or in its own short transaction: no transaction, and so no snapshot, spans two calls,
+/// and each call sees every commit made before it starts, exactly like a fresh connection.
+#[derive(Clone)]
 pub struct ProjectDb {
     path: PathBuf,
+    shared: Arc<Mutex<Option<SharedConn>>>,
+}
+
+/// The reusable connection and the identity of the file it opened, so a replaced
+/// `meta.sqlite` (project removed and created again) is never served from the old file.
+struct SharedConn {
+    conn: Connection,
+    file: (u64, u64),
+}
+
+impl std::fmt::Debug for ProjectDb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProjectDb").field("path", &self.path).finish()
+    }
+}
+
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
 pub const CACHE_FORMAT_TREE: &str = "tree";
@@ -307,16 +331,13 @@ impl ProjectDb {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let db = Self { path };
-        if existed
-            && let Ok(conn) = db.connect() {
-                let ver: i32 = conn
-                    .pragma_query_value(None, "user_version", |r| r.get(0))
-                    .unwrap_or(0);
-                if ver >= CURRENT_SCHEMA_VERSION {
-                    return Ok(db);
-                }
+        let db = Self::with_path(path);
+        if existed {
+            let ver = db.read(|conn| Ok(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?)).unwrap_or(0);
+            if ver >= CURRENT_SCHEMA_VERSION {
+                return Ok(db);
             }
+        }
         db.init_schema()?;
         Ok(db)
     }
@@ -327,25 +348,34 @@ impl ProjectDb {
     /// `Some(false)` for a readable non-Layr file/DB, or `None` on I/O, permission, busy, or lock
     /// errors so fail-closed callers (GC, cleanup) halt instead of dropping live projects.
     pub fn probe_layr_project_db(path: &Path) -> Option<bool> {
+        match Self::open_layr_probe(path) {
+            Ok(_) => Some(true),
+            Err(verdict) => verdict,
+        }
+    }
+
+    /// [`Self::probe_layr_project_db`] that keeps the read-only probe connection of a Layr
+    /// project DB, so a caller that reads next needs no second open. `Err` carries the verdict.
+    pub fn open_layr_probe(path: &Path) -> std::result::Result<Connection, Option<bool>> {
         use std::io::Read;
         match std::fs::metadata(path) {
             Ok(m) if m.is_file() => {}
-            Ok(_) => return Some(false),
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Some(false),
-            Err(_) => return None,
+            Ok(_) => return Err(Some(false)),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Err(Some(false)),
+            Err(_) => return Err(None),
         }
-        let Ok(mut f) = std::fs::File::open(path) else { return None; };
+        let Ok(mut f) = std::fs::File::open(path) else { return Err(None); };
         let mut hdr = [0u8; 16];
         match f.read_exact(&mut hdr) {
             Ok(()) if &hdr == b"SQLite format 3\0" => {}
-            Ok(()) => return Some(false),
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Some(false),
-            Err(_) => return None,
+            Ok(()) => return Err(Some(false)),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(Some(false)),
+            Err(_) => return Err(None),
         }
         drop(f);
-        let conn = Self::open_probe(path)?;
+        let conn = Self::open_probe(path).ok_or(None)?;
         // Project discovery must tolerate the same WAL contention as open_existing.
-        conn.busy_timeout(BUSY_TIMEOUT).ok()?;
+        conn.busy_timeout(BUSY_TIMEOUT).map_err(|_| None)?;
         match conn.query_row(
             "SELECT \
              (SELECT COUNT(*) FROM pragma_table_info('layers') WHERE name IN ('name','visibility','wrapped_keys_json','paths_json')) \
@@ -354,9 +384,9 @@ impl ProjectDb {
             [],
             |r| r.get::<_, i64>(0),
         ) {
-            Ok(12) => Some(true),
-            Ok(_) => Some(false),
-            Err(_) => None,
+            Ok(12) => Ok(conn),
+            Ok(_) => Err(Some(false)),
+            Err(_) => Err(None),
         }
     }
 
@@ -393,16 +423,48 @@ impl ProjectDb {
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let before = file_identity(&path);
         let mut conn = Connection::open_with_flags(&path, flags)
             .with_context(|| format!("open existing sqlite {}", path.display()))?;
-        configure_conn(&mut conn, BUSY_TIMEOUT, false)?;
+        let file = before.filter(|b| file_identity(&path) == Some(*b)); // no replace raced the open
+        configure_conn(&mut conn, BUSY_TIMEOUT, true)?;
         let ver: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap_or(0);
-        drop(conn);
-        let db = Self { path };
+        let db = Self::with_path(path);
         if ver < CURRENT_SCHEMA_VERSION {
+            drop(conn);
             db.init_schema()?;
+        } else if let Some(file) = file {
+            // Keep the connection that checked the schema as this handle's shared connection.
+            *db.shared.lock().unwrap_or_else(|e| e.into_inner()) = Some(SharedConn { conn, file });
         }
         Ok(db)
+    }
+
+    fn with_path(path: PathBuf) -> Self {
+        Self { path, shared: Arc::new(Mutex::new(None)) }
+    }
+
+    /// Run `f` on this handle's shared connection, taken out of the slot so no lock is held
+    /// while `f` runs: nested and racing calls open their own connection instead of waiting,
+    /// and a panic drops it (rolling back its transaction) without poisoning the lock. It goes
+    /// back only with no transaction open, so the next call never reads an old snapshot.
+    fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        let taken = self.shared.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let before = file_identity(&self.path);
+        let mut shared = match taken.filter(|s| before == Some(s.file)) {
+            Some(shared) => shared,
+            // Keep a new connection only if no replace of the file raced its open.
+            None => match (self.connect()?, before) {
+                (conn, Some(file)) if file_identity(&self.path) == Some(file) => SharedConn { conn, file },
+                (conn, _) => return f(&mut { conn }),
+            },
+        };
+        let out = f(&mut shared.conn);
+        let mut slot = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.conn.is_autocommit() && slot.is_none() {
+            *slot = Some(shared);
+        }
+        out
     }
 
     pub fn path(&self) -> &Path {
@@ -526,6 +588,7 @@ impl ProjectDb {
     }
 
     fn init_schema(&self) -> Result<()> {
+        *self.shared.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let conn = self.connect()?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
@@ -626,8 +689,7 @@ impl ProjectDb {
 
     /// Execute a short read-only metadata query.
     pub fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let conn = self.connect()?;
-        f(&conn)
+        self.with_conn(|conn| f(conn))
     }
 
     /// Query a vector of mapped rows in one short read connection.
@@ -664,11 +726,17 @@ impl ProjectDb {
     /// Execute a short IMMEDIATE write transaction (millisecond-transaction invariant).
     pub fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         layr_objects::cost::inc(layr_objects::cost::Cost::SqlWriteTxns);
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let out = f(&tx)?;
-        tx.commit()?;
-        Ok(out)
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let out = f(&tx)?;
+            tx.commit()?;
+            // Closing the last connection used to fold the WAL into `meta.sqlite` after every
+            // write. The shared connection stays open, so fold it here: then the main file alone
+            // holds every committed write once no reader pins the WAL. The commit is already
+            // durable in the WAL, so a checkpoint that cannot finish is not a failed write.
+            let _ = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
+            Ok(out)
+        })
     }
 }
 
@@ -769,6 +837,110 @@ mod tests {
         assert_eq!(db.total_cache_bytes().unwrap(), 400);
         assert_eq!(db.prune_cache_entries(None).unwrap(), 2);
         assert_eq!(db.total_cache_bytes().unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The shared connection must behave like a fresh connection per call: every call sees
+    /// every commit made before it starts (no snapshot is carried between calls), nested and
+    /// concurrent calls never wait on or lock each other, and a replaced file is reopened.
+    #[test]
+    fn shared_connection_never_serves_an_old_snapshot_or_locks() {
+        let dir = std::env::temp_dir().join(format!("layr-db-shared-{}", rand::random::<u64>()));
+        let path = dir.join("meta.sqlite");
+        let a = ProjectDb::open(&path).unwrap();
+        let other = ProjectDb::open_existing(&path).unwrap();
+        let pin = |db: &ProjectDb, glob: String| {
+            db.write(|tx| Ok(tx.execute("INSERT INTO layer_pins(layer, path_glob, pinned_at) VALUES('main', ?1, 0)", [glob])?)).unwrap();
+        };
+        let count = |db: &ProjectDb| -> i64 { db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM layer_pins", [], |r| r.get(0))?)).unwrap() };
+
+        // 1. A commit by another connection is visible to the next call.
+        pin(&a, "a0".into());
+        assert_eq!(count(&a), 1);
+        pin(&other, "b0".into());
+        assert_eq!(count(&a), 2, "the shared connection served an old snapshot");
+
+        // 2. Nested calls take a fresh connection instead of deadlocking on the shared one.
+        let nested = a.read(|c| {
+            let mut stmt = c.prepare("SELECT path_glob FROM layer_pins ORDER BY path_glob")?;
+            let mut rows = stmt.query([])?;
+            let _first = rows.next()?;
+            pin(&a, "a1".into());
+            Ok(count(&a))
+        }).unwrap();
+        assert_eq!(nested, 3);
+
+        // 3. A transaction left open inside a call is never carried into the next call.
+        a.read(|c| {
+            c.execute_batch("BEGIN")?;
+            Ok(c.query_row("SELECT COUNT(*) FROM layer_pins", [], |r| r.get::<_, i64>(0))?)
+        }).unwrap();
+        pin(&other, "b1".into());
+        assert_eq!(count(&a), 4, "an open transaction leaked into the next call");
+        pin(&a, "a2".into());
+
+        // 4. Writers on clones of one handle and on other handles, with readers, never fail
+        //    with "database is locked" and never lose a write.
+        let threads: Vec<_> = (0..8).map(|t| {
+            let db = if t % 2 == 0 { a.clone() } else { ProjectDb::open_existing(&path).unwrap() };
+            std::thread::spawn(move || for i in 0..40 {
+                db.write(|tx| Ok(tx.execute("INSERT INTO layer_pins(layer, path_glob, pinned_at) VALUES('main', ?1, 0)", [format!("t{t}-{i}")])?)).unwrap();
+                let seen: i64 = db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM layer_pins WHERE path_glob LIKE ?1", [format!("t{t}-%")], |r| r.get(0))?)).unwrap();
+                assert_eq!(seen, i + 1, "a thread did not see its own committed write");
+            })
+        }).collect();
+        for t in threads { t.join().unwrap(); }
+        assert_eq!(count(&a), 5 + 8 * 40);
+
+        // 5. With shared connections still open and no reader pinning the WAL, a copy of the
+        //    main file alone holds every committed write, as when each call closed its connection.
+        pin(&a, "after".into());
+        let copy = dir.join("copy.sqlite");
+        std::fs::copy(&path, &copy).unwrap();
+        let copied: i64 = Connection::open(&copy).unwrap().query_row("SELECT COUNT(*) FROM layer_pins", [], |r| r.get(0)).unwrap();
+        assert_eq!(copied, 6 + 8 * 40, "committed writes stayed only in the WAL");
+
+        // 6. A removed and recreated database is reopened, not read through the old file.
+        drop(other);
+        for suffix in ["", "-wal", "-shm"] { let _ = std::fs::remove_file(dir.join(format!("meta.sqlite{suffix}"))); }
+        let fresh = ProjectDb::open(&path).unwrap();
+        pin(&fresh, "new".into());
+        assert_eq!(count(&a), 1, "the shared connection kept reading the removed file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A panic inside a call must not poison the shared slot or keep its open transaction:
+    /// the next call sees new commits and the shared connection is reused again.
+    #[test]
+    fn panic_inside_a_call_keeps_connection_sharing() {
+        let dir = std::env::temp_dir().join(format!("layr-db-panic-{}", rand::random::<u64>()));
+        let path = dir.join("meta.sqlite");
+        let a = ProjectDb::open(&path).unwrap();
+        let other = ProjectDb::open_existing(&path).unwrap();
+        let pin = |db: &ProjectDb, glob: &str| {
+            db.write(|tx| Ok(tx.execute("INSERT INTO layer_pins(layer, path_glob, pinned_at) VALUES('main', ?1, 0)", [glob])?)).unwrap();
+        };
+        let count = |db: &ProjectDb| -> i64 { db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM layer_pins", [], |r| r.get(0))?)).unwrap() };
+        pin(&a, "a0");
+        assert_eq!(count(&a), 1);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = a.read(|c| -> Result<()> {
+                c.execute_batch("BEGIN")?;
+                let _: i64 = c.query_row("SELECT COUNT(*) FROM layer_pins", [], |r| r.get(0))?;
+                panic!("panic inside a call with an open transaction");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert!(!a.shared.is_poisoned(), "a panic inside a call poisoned the shared slot");
+
+        pin(&other, "b0");
+        assert_eq!(count(&a), 2, "the next call read through the panicked call's snapshot");
+        // A connection-local TEMP table proves the following call reuses the same connection.
+        a.read(|c| Ok(c.execute_batch("CREATE TEMP TABLE shared_marker(x)")?)).unwrap();
+        let reused: i64 = a.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM temp.sqlite_master WHERE name = 'shared_marker'", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(reused, 1, "the shared connection was not reused after a panic");
+        drop((a, other));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -375,9 +375,9 @@ impl Repo {
         Self::validate_open_project_name(project)?;
         let home = Self::abs_home_path(home.as_ref())?;
         let project_dir = home.join("projects").join(project);
-        let db_path = Self::validate_open_project_db(&project_dir, project)?;
-        let conn = ProjectDb::open_probe(&db_path)
-            .ok_or_else(|| anyhow!("cannot open layr project '{project}' database read-only"))?;
+        // One probe connection both checks that this is a Layr project DB and serves the reads.
+        let conn = ProjectDb::open_layr_probe(&project_dir.join("meta.sqlite"))
+            .map_err(|_| anyhow!("layr project '{project}' not found at {}", project_dir.display()))?;
         Self::ensure_project_not_cloning(&project_dir, project)?;
         Ok((project_dir, conn))
     }

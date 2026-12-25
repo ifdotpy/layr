@@ -242,6 +242,41 @@ fn fork_and_close_scale_as_o_1_db_work_with_zero_hashing() {
     });
 }
 
+/// `status`, the overlap radar, `fork` and `snap` open SQLite a fixed number of times: one
+/// shared connection per command plus the project checks, whatever the number of lines, other
+/// projects in the home, or files in the tree.
+#[test]
+fn status_radar_fork_and_snap_db_opens_are_constant() {
+    let measure = |label: &str, files: usize, lines: usize, projects: usize| -> [layr_testkit::MeasuredCost; 4] {
+        let (fx, _) = setup_seeded_repo(label, files);
+        for p in 0..projects {
+            fx.sb.layr(crate::support::layr_bin(), None, ["init", &format!("other{p}")]).ok().unwrap();
+        }
+        for i in 0..lines {
+            let name = format!("sib{i}");
+            fx.layr(&fx.main, ["fork", &name]).ok().unwrap();
+            fs::write(fx.line(&name).join("pkg_00/f_000.rs"), format!("// sibling {i}\n")).unwrap();
+            fx.layr(&fx.line(&name), ["status"]).ok().unwrap();
+        }
+        let status = fx.layr(&fx.main, ["status"]).measure().unwrap().1;
+        let (out, radar) = fx.layr(&fx.main, ["--json", "status", "pkg_00/f_000.rs"]).measure().unwrap();
+        let who: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(who["matches"].as_array().map(Vec::len), Some(lines), "radar must list every edited sibling: {who}");
+        let fork = fx.layr(&fx.main, ["fork", "probe"]).measure().unwrap().1;
+        fs::write(fx.main.join("pkg_01/f_000.rs"), "// one edit\n").unwrap();
+        let snap = fx.layr(&fx.main, ["snap", "-m", "one edit"]).measure().unwrap().1;
+        [status, radar, fork, snap]
+    };
+    let small = measure("cost-db-opens-small", 20, 1, 0);
+    let big = measure("cost-db-opens-big", 80, 6, 5);
+    // 1 to find the line from the cwd, 2 to check and open the project, 1 for the line query.
+    for (limit, s, b) in [(4, &small[0], &big[0]), (4, &small[1], &big[1]), (3, &small[2], &big[2]), (3, &small[3], &big[3])] {
+        assert_cost!(s, { DbOpens <= limit });
+        assert_cost!(b, { DbOpens <= limit });
+        assert_scaling!(s, b, { DbOpens: Scaling::Const });
+    }
+}
+
 /// Clean `diff`, 1-file dirty `diff`, and revision `diff @^..@` scale as O(dirty/changed), not O(tree).
 #[test]
 fn diff_working_and_rev_scale_as_o_changed_not_o_tree() {
