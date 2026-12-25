@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.21.0](https://github.com/ifdotpy/layr/compare/v2.20.2...v2.21.0) (2026-12-25)
+
+
+### Features
+
+* **cache:** line-local CoW reflink adoption, land promotion, and reachability GC ([#552](https://github.com/ifdotpy/layr/issues/552)) ([0f83fa3](https://github.com/ifdotpy/layr/commit/0f83fa3b325ee924bea72c29f13c55543f715732))
+
+
+### Bug Fixes
+
+* **cache:** preserve Cargo env-dep values and invalidate stale units on relocate ([#544](https://github.com/ifdotpy/layr/issues/544)) ([7306fdd](https://github.com/ifdotpy/layr/commit/7306fdd1aebcf265e05a7b37c51f067f85b2b016))
+* **cli:** use canonical layr trust remote add hints and reject empty-host git:/// URLs ([#553](https://github.com/ifdotpy/layr/issues/553)) ([e9ce408](https://github.com/ifdotpy/layr/commit/e9ce4085f228100c03d645d24925f9d5e9b0d276))
+
 ## [2.20.2](https://github.com/ifdotpy/layr/compare/v2.20.1...v2.20.2) (2026-12-25)
 
 
