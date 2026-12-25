@@ -17,7 +17,7 @@
 | `amend_guard` | `amend_without_message_preserves_multiline_body_and_trailers` | `snap --amend` without `-m` preserves full multiline messages, trailers, and Change-IDs across paths, deleted dirs, and layers. |
 | `cost_contracts` | `clean_merge_scales_as_o_changed_not_o_tree` | Clean 3-way `merge` scales in O(changed) objects and transactions, independent of tree size |
 | `cost_contracts` | `clean_status_reads_zero_file_contents_after_stat_cache_warm` | Clean `status` on a warmed workspace reads zero file contents and writes zero objects or txns. |
-| `cost_contracts` | `close_and_land_spawn_constant_git_processes_across_line_count` | `close` and `land` start the same number of Git processes and open SQLite the same number |
+| `cost_contracts` | `close_and_land_spawn_constant_git_processes_across_line_count` | `close`, `land` and `snap` on `main` start the same number of Git processes and open SQLite |
 | `cost_contracts` | `diff_working_and_rev_scale_as_o_changed_not_o_tree` | Clean `diff`, 1-file dirty `diff`, and revision `diff @^..@` scale as O(dirty/changed), not O(tree). |
 | `cost_contracts` | `dirty_status_scales_as_o_dirty_not_o_tree` | Dirty `status` with 1 modified file hashes O(1) files as tree size doubles (100 -> 200). |
 | `cost_contracts` | `every_public_cli_command_executes_a_real_cost_contract` | Every visible public top-level CLI command executes a real, non-vacuous runtime cost contract. |

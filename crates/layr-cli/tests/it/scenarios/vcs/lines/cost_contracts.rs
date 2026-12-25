@@ -707,7 +707,7 @@ impl GitSpawnLog {
 /// Git processes spawned and SQLite connections opened by `close` and by `land` in a project
 /// with `siblings` extra lines, each of which mirrors the closed line's branch and `main`.
 #[cfg(unix)]
-fn close_and_land_fanout_cost(label: &str, siblings: usize) -> [(usize, u64); 2] {
+fn close_and_land_fanout_cost(label: &str, siblings: usize) -> [(usize, u64); 3] {
     let fx = RepoFixture::init(label, "demo");
     fs::write(fx.main.join("a.txt"), "a\n").unwrap();
     fx.layr(&fx.main, ["snap", "-m", "base"]).ok().unwrap();
@@ -736,16 +736,23 @@ fn close_and_land_fanout_cost(label: &str, siblings: usize) -> [(usize, u64); 2]
     let land = (log.count() - before, land_cost.get(layr_testkit::Cost::DbOpens));
     let main_tip = git_ref("main", "refs/heads/main").unwrap();
     assert!(names.iter().all(|n| git_ref(n, "refs/heads/main").as_deref() == Some(main_tip.as_str())), "land must move refs/heads/main in every sibling");
-    [close, land]
+
+    fs::write(fx.main.join("c.txt"), "c\n").unwrap();
+    let before = log.count();
+    let (_, snap_cost) = fx.layr(&fx.main, ["snap", "-m", "main"]).measure().unwrap();
+    let snap = (log.count() - before, snap_cost.get(layr_testkit::Cost::DbOpens));
+    let main_tip = git_ref("main", "refs/heads/main").unwrap();
+    assert!(names.iter().all(|n| git_ref(n, "refs/heads/main").as_deref() == Some(main_tip.as_str())), "snap on main must move refs/heads/main in every sibling");
+    [close, land, snap]
 }
 
-/// `close` and `land` start the same number of Git processes and open SQLite the same number
-/// of times with 2 or 24 sibling lines: the ref fan-out into sibling `.git/` mirrors runs in
+/// `close`, `land` and `snap` on `main` start the same number of Git processes and open SQLite
+/// the same number of times with 2 or 24 sibling lines: the ref fan-out into sibling `.git/` mirrors runs in
 /// process on one connection, not one `git` and one database open per line.
 #[test]
 #[cfg(unix)]
 fn close_and_land_spawn_constant_git_processes_across_line_count() {
     let small = close_and_land_fanout_cost("git-spawn-few", 2);
     let large = close_and_land_fanout_cost("git-spawn-many", 24);
-    assert_eq!(small, large, "[close, land] (Git spawns, DbOpens) must not grow with sibling lines: 2 lines {small:?}, 24 lines {large:?}");
+    assert_eq!(small, large, "[close, land, snap main] (Git spawns, DbOpens) must not grow with sibling lines: 2 lines {small:?}, 24 lines {large:?}");
 }
