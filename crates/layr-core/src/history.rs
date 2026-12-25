@@ -1135,72 +1135,52 @@ impl Repo {
 
     /// Return repo-relative paths that differ between two commits (fast OID-only Git tree diff
     /// when both use Git objects; full map comparison for encrypted/private layers).
-    /// Returns `Ok(None)` if either commit is missing or has a malformed Git tree ID.
     pub fn changed_paths_between(&self, oid_a: &str, oid_b: &str) -> Result<Option<Vec<String>>> {
-        if oid_a == oid_b {
-            return Ok(Some(Vec::new()));
-        }
-        let (Some(ca), Some(cb)) = (self.get_commit(oid_a)?, self.get_commit(oid_b)?) else {
-            return Ok(None);
-        };
-        if ca.layer == cb.layer && ca.tree_id == cb.tree_id {
-            return Ok(Some(Vec::new()));
-        }
-        self.diff_commit_pair_paths(Some(&ca), &cb)
+        if oid_a == oid_b { return Ok(Some(Vec::new())); }
+        let (Some(ca), Some(cb)) = (self.get_commit(oid_a)?, self.get_commit(oid_b)?) else { return Ok(None); };
+        if ca.layer == cb.layer && ca.tree_id == cb.tree_id { return Ok(Some(Vec::new())); }
+        Ok(self.diff_commit_pair_changes(Some(&ca), &cb)?.map(|v| v.into_iter().map(|(_, p)| p).collect()))
     }
 
-    /// Return repo-relative paths introduced by `commit` relative to its first parent
-    /// (or all paths in a root commit).
-    pub fn commit_changed_paths(&self, commit: &CommitRecord) -> Result<Option<Vec<String>>> {
-        let parent = match commit.parents.first() {
-            Some(p_oid) => match self.get_commit(p_oid)? {
-                Some(pc) => Some(pc),
-                None => return Ok(None),
-            },
+    /// Return `(kind, path)` changes introduced by `commit` relative to `base_oid` (or empty tree).
+    pub fn commit_file_changes_from(&self, commit: &CommitRecord, base_oid: Option<&str>) -> Result<Option<Vec<(crate::FileChangeKind, String)>>> {
+        let base = match base_oid {
+            Some(oid) => match self.get_commit(oid)? { Some(pc) => Some(pc), None => return Ok(None) },
             None => None,
         };
-        self.diff_commit_pair_paths(parent.as_ref(), commit)
+        self.diff_commit_pair_changes(base.as_ref(), commit)
     }
 
-    fn diff_commit_pair_paths(
-        &self,
-        ca: Option<&CommitRecord>,
-        cb: &CommitRecord,
-    ) -> Result<Option<Vec<String>>> {
+    /// Return repo-relative paths introduced by `commit` relative to its first parent.
+    pub fn commit_changed_paths(&self, commit: &CommitRecord) -> Result<Option<Vec<String>>> {
+        Ok(self.commit_file_changes_from(commit, commit.parents.first().map(String::as_str))?.map(|v| v.into_iter().map(|(_, p)| p).collect()))
+    }
+
+    fn diff_commit_pair_changes(&self, ca: Option<&CommitRecord>, cb: &CommitRecord) -> Result<Option<Vec<(crate::FileChangeKind, String)>>> {
         let mut changed = Vec::new();
-        let both_git = self.layer_uses_git_objects(&cb.layer)
-            && ca.is_none_or(|c| self.layer_uses_git_objects(&c.layer));
+        let both_git = self.layer_uses_git_objects(&cb.layer) && ca.is_none_or(|c| self.layer_uses_git_objects(&c.layer));
         if both_git {
-            let ta = match ca {
-                Some(c) => match GitOid::from_hex(&c.tree_id) {
-                    Ok(t) => Some(t),
-                    Err(_) => return Ok(None),
-                },
-                None => None,
-            };
-            let Ok(tb) = GitOid::from_hex(&cb.tree_id) else {
-                return Ok(None);
-            };
-            self.diff_git_tree_paths("", ta, Some(tb), &mut changed)?;
+            let ta = match ca { Some(c) => match GitOid::from_hex(&c.tree_id) { Ok(t) => Some(t), Err(_) => return Ok(None) }, None => None };
+            let Ok(tb) = GitOid::from_hex(&cb.tree_id) else { return Ok(None); };
+            self.diff_git_tree_entries(b"", ta, Some(tb), &mut |path, a, b| {
+                let kind = match (a, b) { (None, Some(_)) => crate::FileChangeKind::Added, (Some(_), None) => crate::FileChangeKind::Deleted, _ => crate::FileChangeKind::Modified };
+                changed.push((kind, String::from_utf8(path)?));
+                Ok(())
+            })?;
         } else {
-            let fa = match ca {
-                Some(c) => self.read_commit_files(c)?,
-                None => BTreeMap::new(),
-            };
+            let fa = match ca { Some(c) => self.read_commit_files(c)?, None => BTreeMap::new() };
             let fb = self.read_commit_files(cb)?;
             for (p, b) in &fb {
-                if !matches!(fa.get(p), Some(a) if a.bytes == b.bytes && a.mode == b.mode && a.symlink == b.symlink) {
-                    changed.push(p.clone());
+                match fa.get(p) {
+                    None => changed.push((crate::FileChangeKind::Added, p.clone())),
+                    Some(a) if a.bytes != b.bytes || a.mode != b.mode || a.symlink != b.symlink => changed.push((crate::FileChangeKind::Modified, p.clone())),
+                    _ => {}
                 }
             }
-            for p in fa.keys() {
-                if !fb.contains_key(p) {
-                    changed.push(p.clone());
-                }
-            }
+            for p in fa.keys() { if !fb.contains_key(p) { changed.push((crate::FileChangeKind::Deleted, p.clone())); } }
         }
-        changed.sort();
-        changed.dedup();
+        changed.sort_by(|a, b| a.1.cmp(&b.1));
+        changed.dedup_by(|a, b| a.1 == b.1);
         Ok(Some(changed))
     }
 
@@ -1212,38 +1192,17 @@ impl Repo {
     pub fn committed_changed_paths(
         &self, prev_heads: &BTreeMap<String, String>, new_heads: &BTreeMap<String, String>, commits: &[CommitRecord],
     ) -> Vec<String> {
+        let mut pairs: HashSet<_> = new_heads.iter().map(|(l, h)| (prev_heads.get(l), h)).collect();
+        for c in commits { pairs.extend([(prev_heads.get(&c.layer), &c.oid), (c.parents.first(), &c.oid)]); }
         let mut out = Vec::new();
-        let mut pairs = HashSet::new();
-        for c in commits {
-            pairs.insert((prev_heads.get(&c.layer), &c.oid));
-            pairs.insert((c.parents.first(), &c.oid));
-        }
-        pairs.extend(new_heads.iter().map(|(layer, head)| (prev_heads.get(layer), head)));
         for (prev, head) in pairs {
             if prev == Some(head) { continue; }
             let old = prev.and_then(|oid| self.get_commit(oid).ok().flatten());
-            if let Ok(Some(commit)) = self.get_commit(head)
-                && let Ok(Some(paths)) = self.diff_commit_pair_paths(old.as_ref(), &commit)
-            {
-                out.extend(paths);
-            }
+            if let Ok(Some(commit)) = self.get_commit(head) && let Ok(Some(changes)) = self.diff_commit_pair_changes(old.as_ref(), &commit) { out.extend(changes.into_iter().map(|(_, p)| p)); }
         }
         out.sort();
         out.dedup();
         out
-    }
-
-    pub(crate) fn diff_git_tree_paths(
-        &self,
-        prefix: &str,
-        tree_a: Option<GitOid>,
-        tree_b: Option<GitOid>,
-        out: &mut Vec<String>,
-    ) -> Result<()> {
-        self.diff_git_tree_entries(prefix.as_bytes(), tree_a, tree_b, &mut |path, _, _| {
-            out.push(String::from_utf8(path)?);
-            Ok(())
-        })
     }
 
     /// Visit each changed leaf with both sides, including file/directory transitions.

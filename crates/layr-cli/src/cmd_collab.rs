@@ -602,6 +602,7 @@ pub(crate) fn warm_line_mode(
         }
     }
     batch.finish(root, &mut [])?;
+    repo.sync_line_cache_excludes(line);
     Ok(outcomes)
 }
 

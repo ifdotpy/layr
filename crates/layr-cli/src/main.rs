@@ -1719,7 +1719,6 @@ mod surface_tests {
     /// command or newly covered command immediately fails CI.
     const UNCOVERED_ALLOWLIST: &[(&str, &str)] = &[
         ("cache cc", "Compiler cache helper covered via cc_daemon unit tests"),
-        ("cache clean", "Cache cleanup covered by cache store unit tests"),
         ("cache fetch-warm", "Warm cache prefetch requires remote peer/S3"),
         ("cache gc", "Cache GC covered by layr-core/layr-net unit tests"),
         ("cache mount", "EROFS/ext4 volume mount requires Linux layr-node-daemon; covered by cmd_cache_vol tests"),

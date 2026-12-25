@@ -128,43 +128,89 @@ pub fn with_remotes(text: &str, remotes: &BTreeMap<String, String>) -> String {
     out
 }
 
+fn read_non_symlink(path: &Path, label: &str) -> Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => bail!("refusing to write through symlinked {label} '{}'", path.display()),
+        Ok(_) => Ok(Some(fs::read(path)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn write_atomic_replacing(tmp: &Path, path: &Path, data: &[u8], copy_mode: bool, sync: bool, busy_msg: Option<&str>) -> Result<()> {
+    let mut f = match fs::OpenOptions::new().write(true).create_new(true).open(tmp) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && busy_msg.is_some() => bail!("{}", busy_msg.unwrap()),
+        Err(e) => return Err(e.into()),
+    };
+    let written = (|| -> Result<()> {
+        #[cfg(unix)]
+        if copy_mode {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(fs::metadata(path)?.permissions().mode() & 0o777))?;
+        }
+        f.write_all(data)?;
+        if sync { f.sync_all()?; }
+        fs::rename(tmp, path)?;
+        Ok(())
+    })();
+    if written.is_err() { let _ = fs::remove_file(tmp); }
+    written
+}
+
 /// Replace the `remote` sections of `<dot_git_dir>/config` with those for `remotes`. Other sections
 /// stay. The write takes git's own `config.lock`, so it never races a `git config` write. Returns
 /// whether the file changed; a missing `config` is left missing.
 pub fn sync_git_config_remotes(dot_git_dir: &Path, remotes: &BTreeMap<String, String>) -> Result<bool> {
     let path = dot_git_dir.join("config");
-    let cur = match fs::symlink_metadata(&path) {
-        Ok(m) if m.file_type().is_symlink() => bail!("refusing to write through symlinked Git config '{}'", path.display()),
-        Ok(_) => fs::read_to_string(&path)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.into()),
-    };
+    let Some(raw) = read_non_symlink(&path, "Git config")? else { return Ok(false); };
+    let cur = String::from_utf8(raw).map_err(|e| anyhow::anyhow!("non-UTF-8 Git config '{}': {e}", path.display()))?;
     let want = with_remotes(&cur, remotes);
-    if want == cur {
-        return Ok(false);
-    }
+    if want == cur { return Ok(false); }
     let lock = dot_git_dir.join("config.lock");
-    let mut f = match fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => bail!("'{}' exists: another git process writes the config", lock.display()),
-        Err(e) => return Err(e.into()),
+    let busy = format!("'{}' exists: another git process writes the config", lock.display());
+    write_atomic_replacing(&lock, &path, want.as_bytes(), true, true, Some(&busy)).map(|()| true)
+}
+
+const EXCLUDE_START: &str = "# layr-managed-caches-start";
+const EXCLUDE_END: &str = "# layr-managed-caches-end";
+
+/// Maintain a managed block in `<dot_git_dir>/info/exclude` for literal workspace cache paths
+/// (directory-only `.gitignore` rules like `/target/` do not ignore managed symlinks).
+pub fn sync_git_info_exclude<S: AsRef<str>>(dot_git_dir: &Path, paths: &[S]) -> Result<()> {
+    let Ok(dm) = fs::symlink_metadata(dot_git_dir) else { return Ok(()); };
+    if dm.file_type().is_symlink() { bail!("refusing to write through symlinked Git dir '{}'", dot_git_dir.display()); }
+    if !dm.is_dir() { return Ok(()); }
+    let info = dot_git_dir.join("info");
+    if fs::symlink_metadata(&info).is_ok_and(|m| m.file_type().is_symlink()) { bail!("refusing to write through symlinked Git info dir '{}'", info.display()); }
+    let path = info.join("exclude");
+    let (cur, existed) = match read_non_symlink(&path, "Git exclude")? {
+        Some(b) => (b, true),
+        None if paths.is_empty() => return Ok(()),
+        None => (Vec::new(), false),
     };
-    let written = (|| -> Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&path)?.permissions().mode() & 0o777;
-            f.set_permissions(fs::Permissions::from_mode(mode))?;
-        }
-        f.write_all(want.as_bytes())?;
-        f.sync_all()?;
-        fs::rename(&lock, &path)?;
-        Ok(())
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&lock);
+    let (mut user, mut in_block) = (Vec::with_capacity(cur.len()), false);
+    for line in cur.split_inclusive(|&b| b == b'\n') {
+        let trimmed = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n")).unwrap_or(line);
+        if trimmed == EXCLUDE_START.as_bytes() { in_block = true; continue; }
+        if in_block { if trimmed == EXCLUDE_END.as_bytes() { in_block = false; } continue; }
+        user.extend_from_slice(line);
     }
-    written.map(|_| true)
+    if in_block { bail!("unterminated '{EXCLUDE_START}' block in {}", path.display()); }
+    let entries: std::collections::BTreeSet<String> = paths.iter().filter_map(|raw| {
+        let p = raw.as_ref().trim_matches('/').trim_start_matches("./").trim_matches('/');
+        (!p.is_empty() && !p.contains(['\n', '\r'])).then(|| format!("/{}\n", p.replace('\\', "\\\\").replace('*', "\\*").replace('?', "\\?").replace('[', "\\[").replace(' ', "\\ ")))
+    }).collect();
+    if !entries.is_empty() {
+        if !user.is_empty() && !user.ends_with(b"\n") { user.push(b'\n'); }
+        user.extend_from_slice(EXCLUDE_START.as_bytes()); user.push(b'\n');
+        for e in entries { user.extend_from_slice(e.as_bytes()); }
+        user.extend_from_slice(EXCLUDE_END.as_bytes()); user.push(b'\n');
+    }
+    if user == cur { return Ok(()); }
+    fs::create_dir_all(&info)?;
+    let tmp = info.join(format!(".exclude.{}.tmp", uuid::Uuid::now_v7().simple()));
+    write_atomic_replacing(&tmp, &path, &user, existed, false, None)
 }
 
 #[cfg(test)]
@@ -256,6 +302,43 @@ mod tests {
         fs::write(dot_git.join("config.lock"), "").unwrap();
         assert!(sync_git_config_remotes(&dot_git, &BTreeMap::new()).is_err());
         assert!(fs::read_to_string(dot_git.join("config")).unwrap().contains("[remote \"origin\"]"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_git_info_exclude_manages_block_and_preserves_user_rules() {
+        let dir = std::env::temp_dir().join(format!("layr-git-exclude-{}", uuid::Uuid::now_v7().simple()));
+        let dot_git = dir.join(".git");
+        fs::create_dir_all(&dot_git).unwrap();
+        // Empty paths does not create info/exclude.
+        sync_git_info_exclude(&dot_git, &Vec::<&str>::new()).unwrap();
+        assert!(!dot_git.join("info/exclude").exists());
+        // Preserves user rules (even without trailing newline or non-UTF-8 bytes), escapes metacharacters, deduplicates, and is idempotent.
+        fs::create_dir_all(dot_git.join("info")).unwrap();
+        fs::write(dot_git.join("info/exclude"), b"*.bak\n\xffraw").unwrap();
+        sync_git_info_exclude(&dot_git, &["target/", "/./target", "out[1]", "my dir", "bad\nline"]).unwrap();
+        let want = b"*.bak\n\xffraw\n# layr-managed-caches-start\n/my\\ dir\n/out\\[1]\n/target\n# layr-managed-caches-end\n";
+        assert_eq!(fs::read(dot_git.join("info/exclude")).unwrap(), want);
+        sync_git_info_exclude(&dot_git, &["target", "out[1]", "my dir"]).unwrap();
+        assert_eq!(fs::read(dot_git.join("info/exclude")).unwrap(), want);
+        // Clearing managed paths restores user rules cleanly.
+        sync_git_info_exclude(&dot_git, &Vec::<&str>::new()).unwrap();
+        assert_eq!(fs::read(dot_git.join("info/exclude")).unwrap(), b"*.bak\n\xffraw\n");
+        // Unterminated block and symlinked .git / info / exclude fail closed.
+        fs::write(dot_git.join("info/exclude"), "*.bak\n# layr-managed-caches-start\n/target\n").unwrap();
+        assert!(sync_git_info_exclude(&dot_git, &["target"]).is_err());
+        #[cfg(unix)]
+        {
+            let link_git = dir.join("link.git");
+            std::os::unix::fs::symlink(&dot_git, &link_git).unwrap();
+            assert!(sync_git_info_exclude(&link_git, &["target"]).is_err());
+            let foreign = dir.join("foreign-exclude");
+            fs::write(&foreign, "keep\n").unwrap();
+            fs::remove_file(dot_git.join("info/exclude")).unwrap();
+            std::os::unix::fs::symlink(&foreign, dot_git.join("info/exclude")).unwrap();
+            assert!(sync_git_info_exclude(&dot_git, &["target"]).is_err());
+            assert_eq!(fs::read_to_string(&foreign).unwrap(), "keep\n");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

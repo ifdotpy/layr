@@ -220,31 +220,15 @@ pub fn cmd_status(ctx: &CliCtx, paths: Vec<String>, all_overlaps: bool) -> Resul
         let heads: Vec<String> = st.layer_heads.iter().map(|(l, oid)| format!("{l}@{}", short_oid(oid))).collect();
         println!("Heads:   {}", heads.join("  "));
     }
-    if let Some(ref w) = st.git_head_warning {
-        println!("Warning: {w}");
-    }
+    if let Some(ref w) = st.git_head_warning { println!("Warning: {w}"); }
     if st.base_ahead > 0 || st.base_behind > 0 { println!("vs main: {} ahead, {} behind", st.base_ahead, st.base_behind); }
-    if let Some(ref ck) = st.latest_checkpoint {
-        println!("Ckpt:    epoch {}{}", ck.epoch, ck.label.as_deref().map(|l| format!(" ({l})")).unwrap_or_default());
-    }
-    let total_changes: usize = st.changes_by_layer.values().map(|v| v.len()).sum();
-    if total_changes == 0 {
-        if st.head_has_conflicts {
-            println!("HEAD has unresolved conflicts (e.g. file/directory conflict) — resolve and run `layr snap`.");
-        } else {
-            println!("Working copy clean.");
-        }
+    if let Some(ref ck) = st.latest_checkpoint { println!("Ckpt:    epoch {}{}", ck.epoch, ck.label.as_deref().map(|l| format!(" ({l})")).unwrap_or_default()); }
+    if st.changes_by_layer.values().all(Vec::is_empty) {
+        if st.head_has_conflicts { println!("HEAD has unresolved conflicts (e.g. file/directory conflict) — resolve and run `layr snap`."); }
+        else { println!("Working copy clean."); }
     } else {
         for (layer, items) in &st.changes_by_layer {
-            for e in items {
-                let code = match e.kind {
-                    FileChangeKind::Added => "A",
-                    FileChangeKind::Modified => "M",
-                    FileChangeKind::Deleted => "D",
-                    FileChangeKind::Conflicted => "!",
-                };
-                println!("  {code} [{layer}] {}", e.path);
-            }
+            for e in items { println!("  {} [{layer}] {}", change_code(&e.kind), e.path); }
         }
     }
     if !st.overlaps.is_empty() || !st.stale_overlap_lines.is_empty() {
@@ -379,12 +363,13 @@ impl DiffArgs {
 /// Shared snapshot + live LayrFS (FUSE3) base-switch helper used by CLI & MCP.
 /// Always clears ONLY paths actually committed so unselected files, dirty sibling layers, and
 /// `.gitignore`-matched local artifacts are preserved untouched.
-pub fn execute_commit_and_sync(
-    ctx: &CliCtx,
-    repo: &Repo,
-    line: &str,
-    opts: CommitOptions,
-) -> Result<Vec<layr_core::CommitRecord>> {
+pub fn execute_commit_and_sync(ctx: &CliCtx, repo: &Repo, line: &str, opts: CommitOptions) -> Result<Vec<layr_core::CommitRecord>> {
+    Ok(execute_commit_with_prev(ctx, repo, line, opts)?.0)
+}
+
+fn execute_commit_with_prev(
+    ctx: &CliCtx, repo: &Repo, line: &str, opts: CommitOptions,
+) -> Result<(Vec<layr_core::CommitRecord>, BTreeMap<String, String>)> {
     let _ws_lock = repo.lock_line_workspace(line)?;
     let pre_line = repo.get_line(line)?;
     let prev_heads = pre_line.as_ref().map(|l| l.layer_heads.clone()).unwrap_or_default();
@@ -423,36 +408,41 @@ pub fn execute_commit_and_sync(
         }
     drop(_ws_lock);
     if line == "main" { repo.sync_main_mirrors(); }
-    Ok(commits)
+    Ok((commits, prev_heads))
 }
 
 pub fn cmd_commit(ctx: &CliCtx, message: String, layer: Option<String>, amend: bool, allow_mixed: bool, paths: Vec<String>, pre_resolved: bool) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
-    let norm_paths = if pre_resolved {
-        paths
-    } else {
-        let mut out = Vec::with_capacity(paths.len());
-        for raw in paths {
-            if raw.is_empty() { bail!("path cannot be empty"); }
-            if let Some(p) = resolve_cli_repo_path(ctx, &repo, &line, &raw)? { out.push(p); }
-        }
-        out
+    let norm_paths = if pre_resolved { paths } else {
+        paths.into_iter().filter_map(|raw| {
+            if raw.is_empty() { Some(Err(anyhow!("path cannot be empty"))) } else { resolve_cli_repo_path(ctx, &repo, &line, &raw).transpose() }
+        }).collect::<Result<Vec<_>>>()?
     };
-    let commits = execute_commit_and_sync(ctx, &repo, &line, CommitOptions {
+    let (commits, prev_heads) = execute_commit_with_prev(ctx, &repo, &line, CommitOptions {
         message, layer, allow_mixed, amend, paths: norm_paths, ..Default::default()
     })?;
     ctx.emit_or(&commits, || {
         for c in &commits {
             let base = c.on_base.as_ref().map(|b| format!(" (on base {})", short_oid(&b.to_hex()))).unwrap_or_default();
-            let scope = if c.layer == layr_core::MAIN_LAYER {
-                line.clone()
-            } else {
-                format!("{line}/{}", c.layer)
-            };
+            let scope = if c.layer == layr_core::MAIN_LAYER { line.clone() } else { format!("{line}/{}", c.layer) };
             println!("[{scope} {}]{base} {}", short_oid(&c.oid), c.message.lines().next().unwrap_or(""));
+            let cmp = if amend { prev_heads.get(&c.layer).map(String::as_str) } else { c.parents.first().map(String::as_str) };
+            match repo.commit_file_changes_from(c, cmp) {
+                Ok(Some(mut files)) => {
+                    files.sort_by_key(|(k, _)| match k { FileChangeKind::Added => 0u8, FileChangeKind::Modified => 1, _ => 2 });
+                    for (k, p) in files.iter().take(20) { println!("  {} {p}", change_code(k)); }
+                    if files.len() > 20 { println!("  ... (+{} more)", files.len() - 20); }
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("warning: could not list committed files: {e:#}"),
+            }
         }
     })
+}
+
+fn change_code(kind: &FileChangeKind) -> &'static str {
+    match kind { FileChangeKind::Added => "A", FileChangeKind::Modified => "M", FileChangeKind::Deleted => "D", FileChangeKind::Conflicted => "!" }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1534,6 +1524,8 @@ fn create_live_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, Str
     let cache_existed = repo.project_dir.join("caches").join(&line.name).symlink_metadata().is_ok();
     let mut warm = layr_cache::store::prepare_fuse_caches(repo, &line.name, &mount, head, now_unix(), mounts, source)?;
     let mut managed_links = std::mem::take(&mut warm.managed_links);
+    let cache_links: Vec<&str> = managed_links.keys().map(String::as_str).collect();
+    layr_core::git_remotes::sync_git_info_exclude(&git, &cache_links)?;
     managed_links.insert(".git".into(), git.to_string_lossy().into_owned());
     let state_dir = state.to_string_lossy().into_owned();
     let mut req = MountLineRequest {

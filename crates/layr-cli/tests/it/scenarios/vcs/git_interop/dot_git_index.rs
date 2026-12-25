@@ -579,6 +579,118 @@ fn e2e_native_git_head_drift_blocks_run_and_land_with_warning() {
     let _ = fs::remove_dir_all(&home);
 }
 
+/// Managed cache symlinks stay hidden via `.git/info/exclude` and `layr snap` lists captured files.
+#[test]
+fn managed_cache_symlinks_excluded_and_snap_lists_files() {
+    let home = tmp_dir("cache-exclude-and-snap-list");
+    layr_ok(&home, None, &["init", "app"]);
+    let main_dir = home.join("projects/app/lines/main");
+    fs::write(main_dir.join(".gitignore"), "/target/\nnotes/\n").unwrap();
+    fs::write(main_dir.join("layr.toml"), "[caches.cargo]\npath = \"target\"\nadapter = \"cargo\"\n").unwrap();
+    fs::write(main_dir.join("keep.txt"), "v1\n").unwrap();
+    fs::write(main_dir.join("drop.txt"), "bye\n").unwrap();
+    let init_snap = layr_ok(&home, Some(&main_dir), &["snap", "-m", "seed"]);
+    assert!(init_snap.contains("  A keep.txt\n") && init_snap.contains("  A .gitignore\n"), "init_snap={init_snap}");
+
+    // 1. `layr snap` reports A/M/D with newly added untracked files listed before modified/deleted.
+    fs::write(main_dir.join("keep.txt"), "v2\n").unwrap();
+    fs::remove_file(main_dir.join("drop.txt")).unwrap();
+    fs::write(main_dir.join("_tmp_stray"), "").unwrap();
+    let snap_out = layr_ok(&home, Some(&main_dir), &["snap", "-m", "mixed"]);
+    let pos_a = snap_out.find("  A _tmp_stray\n").unwrap_or_else(|| panic!("missing A _tmp_stray in: {snap_out}"));
+    let pos_m = snap_out.find("  M keep.txt\n").unwrap_or_else(|| panic!("missing M keep.txt in: {snap_out}"));
+    let pos_d = snap_out.find("  D drop.txt\n").unwrap_or_else(|| panic!("missing D drop.txt in: {snap_out}"));
+    assert!(pos_a < pos_m && pos_m < pos_d, "expected A before M before D: {snap_out}");
+
+    // 2. Private-layer snap lists A/M/D as well, and `--json` stays pure JSON.
+    layr_ok(&home, Some(&main_dir), &["layer", "create", "priv", "--paths", "notes/**", "--visibility", "private"]);
+    fs::create_dir_all(main_dir.join("notes")).unwrap();
+    fs::write(main_dir.join("notes/secret.md"), "s1\n").unwrap();
+    let priv_out = layr_ok(&home, Some(&main_dir), &["snap", "--layer", "priv", "-m", "priv seed"]);
+    assert!(priv_out.contains("  A notes/secret.md\n"), "priv_out={priv_out}");
+    fs::write(main_dir.join("notes/secret.md"), "s2\n").unwrap();
+    let json_out = layr_ok(&home, Some(&main_dir), &["snap", "--layer", "priv", "-m", "priv json", "--json"]);
+    let parsed: serde_json::Value = serde_json::from_str(&json_out).expect("valid json");
+    assert!(parsed.is_array());
+
+    // 3. >20 files truncate with `... (+N more)`, and `--amend` compares against the pre-amend head
+    //    so a newly captured untracked file is not concealed behind 25 prior files.
+    for i in 0..25 { fs::write(main_dir.join(format!("bulk_{i:02}.txt")), "x\n").unwrap(); }
+    let bulk_out = layr_ok(&home, Some(&main_dir), &["snap", "-m", "bulk"]);
+    assert!(bulk_out.contains("  ... (+6 more)\n"), "bulk_out={bulk_out}");
+    fs::write(main_dir.join("_amend_stray"), "").unwrap();
+    let amend_out = layr_ok(&home, Some(&main_dir), &["snap", "--amend", "-m", "bulk amended"]);
+    assert!(amend_out.contains("  A _amend_stray\n") && !amend_out.contains("bulk_00.txt"), "amend_out={amend_out}");
+
+    // 4. `layr line new` excludes managed `target` symlink via `.git/info/exclude`, preserves user
+    //    rules across `snap` (even through a symlinked LAYR_HOME), does NOT misclassify a user
+    //    symlink chained through `target` (`app -> target/app`), and `cache clean` drops the exclude
+    //    even when run through the aliased `LAYR_HOME`.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("target/app", main_dir.join("app")).unwrap();
+        layr_ok(&home, Some(&main_dir), &["snap", "-m", "track user symlink"]);
+    }
+    layr_ok(&home, Some(&main_dir), &["line", "new", "feat"]);
+    let feat_dir = home.join("projects/app/lines/feat");
+    assert!(feat_dir.join("target").symlink_metadata().unwrap().file_type().is_symlink());
+    let git_status_ok = |dir: &std::path::Path| {
+        let out = Command::new("git").current_dir(dir).args(["status", "--porcelain"]).output().unwrap();
+        assert!(out.status.success(), "git status failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    assert!(git_status_ok(&feat_dir).is_empty(), "managed cache symlink must not appear untracked");
+    let excl = fs::read_to_string(feat_dir.join(".git/info/exclude")).unwrap();
+    assert!(excl.contains("/target\n"), "exclude={excl}");
+    fs::write(feat_dir.join(".git/info/exclude"), format!("*.local\n{excl}")).unwrap();
+
+    #[cfg(unix)]
+    {
+        // Deleting tracked `app -> target/app` on main and rebasing `feat` must remove `app` on disk.
+        fs::write(feat_dir.join("target/app"), "bin\n").unwrap();
+        fs::remove_file(main_dir.join("app")).unwrap();
+        layr_ok(&home, Some(&main_dir), &["snap", "-m", "drop user symlink"]);
+        layr_ok(&home, Some(&feat_dir), &["git", "rebase", "main"]);
+        assert!(feat_dir.join("app").symlink_metadata().is_err(), "tracked symlink through target must be removed on rebase");
+    }
+
+    #[cfg(unix)]
+    let alias_home = {
+        let alias_home = tmp_dir("layr-home-alias");
+        let _ = fs::remove_dir_all(&alias_home);
+        std::os::unix::fs::symlink(&home, &alias_home).unwrap();
+        let alias_feat = alias_home.join("projects/app/lines/feat");
+        fs::write(alias_feat.join("keep.txt"), "v3\n").unwrap();
+        layr_ok(&alias_home, Some(&alias_feat), &["snap", "-m", "via alias home"]);
+        let excl_after = fs::read_to_string(feat_dir.join(".git/info/exclude")).unwrap();
+        assert!(excl_after.contains("*.local\n") && excl_after.contains("/target\n"), "excl_after={excl_after}");
+        // `layr cache clean` through the aliased LAYR_HOME must unlink `target` and remove its exclusion.
+        layr_ok(&alias_home, Some(&alias_feat), &["cache", "clean"]);
+        alias_home
+    };
+    #[cfg(not(unix))]
+    layr_ok(&home, Some(&feat_dir), &["cache", "clean"]);
+    assert!(feat_dir.join("target").symlink_metadata().is_err(), "cache clean must remove managed symlink");
+    fs::write(feat_dir.join("target"), "plain file\n").unwrap();
+    assert!(git_status_ok(&feat_dir).contains("?? target"), "regular file after cache clean must be visible");
+
+    // 5. Foreign symlinked `.git` is never modified by `layr cache warm`.
+    #[cfg(unix)]
+    {
+        let foreign_git = tmp_dir("foreign-git-dir");
+        fs::create_dir_all(foreign_git.join("info")).unwrap();
+        fs::write(foreign_git.join("info/exclude"), "foreign-only\n").unwrap();
+        fs::remove_dir_all(feat_dir.join(".git")).unwrap();
+        std::os::unix::fs::symlink(&foreign_git, feat_dir.join(".git")).unwrap();
+        let _ = run_layr(&home, Some(&feat_dir), &["cache", "warm"]);
+        assert_eq!(fs::read_to_string(foreign_git.join("info/exclude")).unwrap(), "foreign-only\n");
+        let _ = fs::remove_dir_all(&foreign_git);
+        let _ = fs::remove_file(&alias_home);
+    }
+
+    let _ = fs::remove_dir_all(&home);
+}
+
 #[test]
 fn closed_line_prunes_mirrored_branch_refs_and_preserves_native_git() {
     let home = tmp_dir("closed-line-ref-prune");
