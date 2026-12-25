@@ -1,11 +1,15 @@
 # Agent rules for layr
 
-- Do not create Git worktrees for this repository. Create a line with `layr line new <task> main`.
-  Save changes with `layr add <files>` and `layr save -m`. Publish with `layr push cloud`.
-  Review and queue changes in Layr Cloud. GitHub is a mirror, not the merge target.
-  Do not publish unrelated records from shared sessions. In Studio, use the Layr workspace mode.
+- Work in a Layr line, not a Git worktree. From the `main` line:
+  1. `layr line new <task> --from main`, then work in the folder it prints.
+  2. Commit with `layr snap -m "<title>"`. Layr tracks edits itself; there is no add step.
+  3. Before you open a pull request: `layr fetch origin`, then `layr git rebase origin/main`.
+  4. Publish with `layr push origin --branch <task>`, then open a pull request against `main`
+     with `gh pr create`. GitHub is where changes are reviewed and merged.
+  5. After the merge: `layr pull origin` in the `main` line, then `layr close <task>`.
 - Never run layr tests as root, and never in OrbStack or another VM that shares the host home
-  folder. Integration test stores live under `$TMPDIR` with their own `LAYR_HOME`.
+  folder. Integration test stores live under `$TMPDIR` with their own `LAYR_HOME`. Use a
+  scratch `LAYR_HOME` for manual experiments too.
 - For tests and build-cache adapters, follow the directory-hierarchy SSOT documented in
   `crates/layr-cli/tests/it/README.md` and `SUPPORTED_ADAPTERS.md` (run with `cargo nextest`
   and verify `bash tools/checks/v2-guards.sh`).

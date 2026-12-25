@@ -442,9 +442,10 @@ Browse the complete [ADR Index](docs/adr/README.md) for invariants and design tr
 ## Contributing
 
 ```sh
-cd v2
-cargo test --workspace
+cargo nextest run --workspace
 ```
+
+Agents and contributors: see [AGENTS.md](AGENTS.md).
 
 Repository: [https://github.com/ifdotpy/layr](https://github.com/ifdotpy/layr)
 
