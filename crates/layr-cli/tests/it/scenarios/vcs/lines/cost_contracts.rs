@@ -681,3 +681,117 @@ fn every_public_cli_command_executes_a_real_cost_contract() {
         missing.join("\n  - ")
     );
 }
+
+/// Move the filesystem `ctime` clock past the tick of the last write (4 ms jiffies on some Linux
+/// kernels), so the next scan's fence is strictly later than that write.
+fn advance_fs_tick(fx: &RepoFixture) {
+    let tick = fx.sb.home().join(".tick");
+    fs::write(&tick, "").unwrap();
+    layr_objects::fsutil::advance_clock_marker(&tick).unwrap();
+}
+
+/// Files written just now are cached by the first scan: the stat cache fences on the filesystem
+/// clock, not on whole seconds, so a second `status` right away hashes only the dirty files.
+#[test]
+fn status_right_after_writes_hashes_only_dirty_files() {
+    let (fx, _) = setup_seeded_repo("cost-fresh-status", 100);
+    if !has_trusted_ctime(&fx) {
+        return;
+    }
+    advance_fs_tick(&fx);
+    fx.layr(&fx.main, ["status", "--json"]).ok().unwrap();
+    let (_, clean) = fx.layr(&fx.main, ["status", "--json"]).measure().unwrap();
+    assert_cost!(clean, { FilesStat == 100, StatCacheHits == 100, FilesHashed == 0, SqlWriteTxns == 0 });
+
+    fs::write(fx.main.join("pkg_02/f_000.rs"), "pub const V_2_0: usize = 777;\n").unwrap();
+    advance_fs_tick(&fx);
+    let (_, dirty) = fx.layr(&fx.main, ["status", "--json"]).measure().unwrap();
+    assert_cost!(dirty, { StatCacheHits == 99, FilesHashed == 1 });
+    let (_, again) = fx.layr(&fx.main, ["status", "--json"]).measure().unwrap();
+    assert_cost!(again, { StatCacheHits == 100, FilesHashed == 0, SqlWriteTxns == 0 });
+}
+
+/// `fork --from-line` hashes the copy to verify it and seeds the new line's stat cache with those
+/// hashes, so the first `status` in the new line hashes nothing.
+#[test]
+fn fork_seeds_the_new_line_stat_cache() {
+    let (fx, _) = setup_seeded_repo("cost-fork-seed", 100);
+    if !has_trusted_ctime(&fx) {
+        return;
+    }
+    fx.layr(&fx.main, ["fork", "child", "--from-line", "main", "--json"]).ok().unwrap();
+    let child = fx.main.parent().unwrap().join("child");
+    let (_, first) = fx.layr(&child, ["status", "--json"]).measure().unwrap();
+    assert_cost!(first, { FilesStat == 100, StatCacheHits == 100, FilesHashed == 0, SqlWriteTxns == 0 });
+
+    // Close it and fork again under the same name: the new line starts from its own seeds only.
+    fs::write(child.join("pkg_00/f_000.rs"), "pub const V_0_0: usize = 999;\n").unwrap();
+    advance_fs_tick(&fx);
+    fx.layr(&child, ["status", "--json"]).ok().unwrap();
+    fx.layr(&fx.main, ["close", "--force", "--reason", "reuse test", "child"]).ok().unwrap();
+    fx.layr(&fx.main, ["fork", "child", "--from-line", "main", "--json"]).ok().unwrap();
+    let (out, again) = fx.layr(&child, ["status"]).measure().unwrap();
+    assert_cost!(again, { StatCacheHits == 100, FilesHashed == 0 });
+    assert!(!out.stdout.contains("pkg_00/f_000.rs"), "a reused name must not inherit the closed line's edit:\n{}", out.stdout);
+}
+
+/// A cached stat never hides a change made right after the scan that cached it: an edit in the
+/// same second, a size- and mtime-preserving edit, `chmod +x`, and a replaced inode.
+#[test]
+fn stat_cache_detects_immediate_changes_that_keep_size_and_mtime() {
+    use std::os::unix::fs::PermissionsExt;
+    let (fx, _) = setup_seeded_repo("stat-cache-racy-edits", 20);
+    if !has_trusted_ctime(&fx) {
+        return;
+    }
+    let warm = |fx: &RepoFixture| {
+        advance_fs_tick(fx);
+        fx.layr(&fx.main, ["status"]).ok().unwrap();
+        let (_, c) = fx.layr(&fx.main, ["status"]).measure().unwrap();
+        assert_cost!(c, { FilesHashed == 0 });
+    };
+    let assert_dirty = |fx: &RepoFixture, rel: &str| {
+        let out = fx.layr(&fx.main, ["status"]).ok().unwrap().stdout;
+        assert!(out.contains(rel), "status must report {rel}:\n{out}");
+    };
+    let same_size_edit = |path: &std::path::Path, from: &str, to: &str| {
+        let mtime = fs::metadata(path).unwrap().modified().unwrap();
+        let text = fs::read_to_string(path).unwrap().replace(from, to);
+        fs::write(path, text).unwrap();
+        fs::File::options().write(true).open(path).unwrap().set_modified(mtime).unwrap();
+    };
+
+    // Right after the scan that cached it, with the same size and mtime: only `ctime` differs.
+    warm(&fx);
+    let a = fx.main.join("pkg_00/f_001.rs");
+    let before = fs::metadata(&a).unwrap();
+    same_size_edit(&a, "= 1;", "= 9;");
+    let after = fs::metadata(&a).unwrap();
+    assert_eq!((before.len(), before.modified().unwrap()), (after.len(), after.modified().unwrap()));
+    assert_dirty(&fx, "pkg_00/f_001.rs");
+
+    warm(&fx);
+    let b = fx.main.join("pkg_00/f_002.rs");
+    fs::set_permissions(&b, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_dirty(&fx, "pkg_00/f_002.rs");
+
+    // A new inode with the same size and mtime, renamed over the cached path.
+    warm(&fx);
+    let c = fx.main.join("pkg_00/f_003.rs");
+    let mtime = fs::metadata(&c).unwrap().modified().unwrap();
+    let tmp = fx.main.join("pkg_00/f_003.rs.tmp");
+    fs::write(&tmp, fs::read_to_string(&c).unwrap().replace("= 3;", "= 8;")).unwrap();
+    fs::File::options().write(true).open(&tmp).unwrap().set_modified(mtime).unwrap();
+    fs::rename(&tmp, &c).unwrap();
+    assert_dirty(&fx, "pkg_00/f_003.rs");
+
+    // All three stay dirty on a later scan that reads nothing.
+    advance_fs_tick(&fx);
+    fx.layr(&fx.main, ["status"]).ok().unwrap();
+    let (out, last) = fx.layr(&fx.main, ["status"]).measure().unwrap();
+    assert_cost!(last, { FilesHashed == 0 });
+    let out = out.stdout;
+    for rel in ["pkg_00/f_001.rs", "pkg_00/f_002.rs", "pkg_00/f_003.rs"] {
+        assert!(out.contains(rel), "status must still report {rel}:\n{out}");
+    }
+}

@@ -157,6 +157,8 @@ impl Repo {
 
     fn persist_new_line_op(&self, kind: &str, summary: &str, rec: &LineRecord) -> Result<()> {
         self.write_op(kind, summary, |tx| {
+            // Rows left by an earlier line of the same name never reach the new one.
+            Self::clear_stat_cache_tx(tx, &rec.name)?;
             self.insert_line_row(tx, rec, None)?;
             if let Some(oid) = rec.layer_heads.get(crate::layer::MAIN_LAYER) {
                 Self::upsert_ref_tx(tx, crate::layer::MAIN_LAYER, &format!("refs/heads/{}", rec.name), oid, false, rec.created_at)?;
@@ -333,6 +335,7 @@ impl Repo {
             let restored = work.as_ref().map(|w| self.apply_work_entries(&rec, w)).transpose()?;
             let prepared = prepare(&rec)?;
             // External editors do not take our locks. Verify the copy before publishing it.
+            let mut seeds = None;
             if let Some((src, mut before, links)) = original {
                 if self.fork_files(src, &[])? != before { bail!("input_changed: source changed while forking"); }
                 let mut isolated = Vec::new();
@@ -343,15 +346,19 @@ impl Repo {
                     { bail!("input_changed: managed link changed while forking"); }
                     isolated.push(path);
                 }
-                if self.fork_files(&rec, &isolated)? != before {
+                let (copied, found) = self.fork_files_with_seeds(&rec, &isolated, true)?;
+                if copied != before {
                     bail!("input_changed: copied files or staged submodules differ from source");
                 }
+                seeds = Some(found);
             }
             if let Some(entries) = restored && !self.work_files_match(&rec, &entries)? {
                 bail!("input_changed: workspace no longer matches the recorded input");
             }
             if owned.is_some() && !Self::is_pinned(&path, &owned) { bail!("input_changed: workspace directory replaced"); }
             self.persist_new_line_op(kind, &summary, &rec)?;
+            // The copy was hashed above to verify it, so the first scan of the new line can reuse it.
+            if let Some(seeds) = &seeds { self.seed_stat_cache(&rec.name, seeds); }
             Ok((rec, prepared))
         })();
         if result.is_err() && !existing && Self::is_pinned(&path, &owned) {
@@ -695,6 +702,7 @@ impl Repo {
                 Self::line_written_ref_oids_tx(tx, &line, &line_ref)?
             } else { HashSet::new() };
             tx.execute("DELETE FROM lines WHERE name = ?1", params![name])?;
+            Self::clear_stat_cache_tx(tx, name)?;
             let oid: Option<String> = if explicit {
                 tx.query_row(
                     "DELETE FROM refs WHERE layer = 'main' AND name = ?1 AND immutable = 0 AND NOT EXISTS (SELECT 1 FROM lines WHERE attached_ref = ?1) RETURNING target_oid",

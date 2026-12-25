@@ -11,6 +11,7 @@ pub mod repo;
 mod repo_gc;
 mod repo_lines;
 mod repo_merge;
+mod stat_cache;
 pub mod revset;
 pub mod run_delta;
 
@@ -3520,6 +3521,46 @@ url = "git://example.com/repo.git"
         fs::write(repo.project_dir.join("layr.toml"), "[caches.cargo]\nadapter = \"cargo\"\n").unwrap();
         let err = repo.load_effective_config(Some(&main)).unwrap_err();
         assert!(format!("{err:#}").contains("may only set `history` and `limit_gb`"), "{err:#}");
+    }
+
+    #[test]
+    fn reused_line_name_never_inherits_stat_cache_rows() {
+        let home = tmp_home("stat-cache-reuse");
+        let repo = Repo::init(&home, "p").unwrap();
+        let main_dir = repo.project_dir.join("lines/main");
+        fs::write(main_dir.join("a.txt"), "AAAA\n").unwrap();
+        snap_msg(&repo, "main", "init");
+        let rows = |name: &str| -> i64 {
+            repo.db.read(|c| Ok(c.query_row("SELECT count(*) FROM stat_cache WHERE line_name = ?1", [name], |r| r.get(0))?)).unwrap()
+        };
+        // Rows left under a name by an older layr, or a crash, never reach a new line of that name.
+        repo.db.write(|tx| {
+            tx.execute("INSERT INTO stat_cache(line_name, path, dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, mode, git_oid)
+                        VALUES('feat', 'a.txt', 1, 1, 5, 1, 0, 1, 0, 420, 'deadbeef')", [])?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(rows("feat"), 1);
+        let feat = repo.line_new_with_options("feat", None, None, true).unwrap();
+        assert_eq!(rows("feat"), 0, "creating a line must drop rows of an earlier line with its name");
+
+        // Closing the line drops the rows its scans stored.
+        if let Some(dev) = crate::stat_cache::trusted_device(Path::new(&feat.path)) {
+            // Move the clock past the checkout's last write, so its files are settled on coarse-tick kernels.
+            assert!(crate::stat_cache::clock_marker(Path::new(&feat.path), dev, true).is_some());
+            repo.workspace_changes("feat").unwrap();
+            assert!(rows("feat") > 0, "a scan of a trusted workspace stores its stats");
+        }
+        repo.line_delete_returning_ref("feat", true).unwrap();
+        assert_eq!(rows("feat"), 0, "closing a line must drop its stat-cache rows");
+
+        // A scan on an untrusted filesystem drops rows stored while it was trusted.
+        repo.db.write(|tx| {
+            tx.execute("INSERT OR REPLACE INTO stat_cache(line_name, path, dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, mode, git_oid)
+                        VALUES('main', 'a.txt', 1, 1, 5, 1, 0, 1, 0, 420, 'deadbeef')", [])?;
+            Ok(())
+        }).unwrap();
+        repo.drop_untrusted_stat_cache("main");
+        assert_eq!(rows("main"), 0, "an untrusted scan must drop the line's stat keys");
     }
 
     #[test]
