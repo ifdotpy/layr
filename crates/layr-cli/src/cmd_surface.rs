@@ -15,7 +15,7 @@ use layr_node::{BlockBackendMode, NodeDaemonConfig};
 use std::path::{Path, PathBuf};
 
 fn is_remote_source(s: &str) -> bool {
-    ["peer://", "layr://", "layr+http://", "s3://", "s3+file://", "http://", "https://", "git://", "ssh://"].iter().any(|p| s.starts_with(p))
+    ["peer://", "layr://", "layr+http://", "s3://", "s3+file://", "http://", "https://", "git://", "ssh://", "file://"].iter().any(|p| s.starts_with(p))
         || layr_core::git_remotes::is_scp_ssh_url(s, true)
 }
 

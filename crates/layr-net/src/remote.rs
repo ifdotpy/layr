@@ -106,16 +106,19 @@ impl RemoteTransport {
             if bucket.is_empty() { bail!("invalid s3:// URL '{url}': missing bucket name"); }
             let mut endpoint = std::env::var("LAYR_S3_ENDPOINT").ok().filter(|s| !s.is_empty());
             let mut local_dir = std::env::var("LAYR_S3_LOCAL_DIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
-            if let Some(q) = query_part {
-                for (k, v) in q.split('&').filter_map(|p| p.split_once('=')) {
-                    if k == "endpoint" && !v.is_empty() { endpoint = Some(v.to_string()); }
-                    else if k == "local_dir" && !v.is_empty() { local_dir = Some(PathBuf::from(v)); }
-                }
+            for (k, v) in query_part.into_iter().flat_map(|q| q.split('&')).filter_map(|p| p.split_once('=')).filter(|(_, v)| !v.is_empty()) {
+                if k == "endpoint" { endpoint = Some(v.to_string()); } else if k == "local_dir" { local_dir = Some(PathBuf::from(v)); }
             }
             return Ok(Self::S3 { bucket, prefix, endpoint, local_dir });
         }
         if url.starts_with("http://") || url.starts_with("https://") {
             return Ok(if layr_core::git_remotes::is_git_http_url(url) { Self::Git { url: url.to_string() } } else { Self::Peer { base_url: url.trim_end_matches('/').to_string() } });
+        }
+        if let Some(rest) = url.strip_prefix("git://") && (rest.is_empty() || rest.starts_with(['/', ':'])) {
+            if rest.starts_with('/') {
+                bail!("invalid git:// URL '{url}': git:// is the Git TCP protocol (git://host/path); for a local Git path use '{rest}' (or `--full file://{rest}` / `--from-git {rest}`)");
+            }
+            bail!("invalid git:// URL '{url}': missing host (expected git://host/path)");
         }
         if layr_core::git_remotes::is_git_remote_url(url) || Path::new(url).exists() {
             return Ok(Self::Git { url: url.to_string() });
@@ -370,6 +373,9 @@ pub fn resolve_remote_policy(repo: &Repo, remote_name: &str) -> Result<(GlobalCo
     let (cfg, merged) = effective_remotes(repo);
     if let Some(p) = merged.get(remote_name) { return Ok((cfg, p.clone())); }
     if let Some(p) = repo.global_cfg.remotes.get(remote_name) { return Ok((repo.global_cfg.clone(), p.clone())); }
+    if remote_name.contains("://") || layr_core::git_remotes::is_git_remote_url(remote_name) {
+        bail!("remote URL is not configured in layr.toml or ~/.layr/config.toml (add it first with `layr trust remote add --local <name> <url>`)");
+    }
     bail!("remote '{remote_name}' is not configured in layr.toml or ~/.layr/config.toml");
 }
 
@@ -2504,6 +2510,7 @@ mod git_url_tests {
             ("https://h/p.git", true), ("http://h/p.git?x=1", true), ("/srv/p.git", true), ("./p.git", true), ("../p.git", true), ("p.git", true),
             ("peer://100.77.236.71:7421", false), ("https://cloud.layr.ws/v2/p/layr-cloud", false), ("layr://cloud.layr.ws", false), ("layr+http://h:1", false),
             ("s3://b/p", false), ("s3+file:///d", false), ("http://10.0.0.1:7420", false),
+            ("git:///srv/p", false), ("git:///srv/p.git", false), ("git://", false), ("git://:9418/p", false),
             ("ext::/tmp/evil.git", false), ("foo_bar::/tmp/evil.git", false), ("::evil.git", false), ("ext://evil.git", false), ("fd://1/evil.git", false),
             ("user@host::cmd", false), ("user@host::cmd.git", false), ("git@host::cmd", false), ("git@[::1]::cmd.git", false), ("git@no-colon", false),
             ("user@-oProxyCommand=sh:repo", false), ("user@-oProxyCommand=sh:repo.git", false), ("git@[-oProxyCommand=sh:repo", false),

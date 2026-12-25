@@ -52,11 +52,15 @@ pub fn is_scp_ssh_url(url: &str, allow_alias: bool) -> bool {
         && (has_user || path.contains('/') || path.ends_with(".git"))
 }
 
+fn is_git_tcp_url(url: &str) -> bool {
+    url.strip_prefix("git://").is_some_and(|r| !r.is_empty() && !r.starts_with(['/', ':']))
+}
+
 /// Whether `url` can be the setting `git.origin`: `origin_url_ok`, and a network URL (https, ssh,
 /// git, or the `user@host:path` form of ssh). It applies to every line folder of the project, so
 /// no local path and no remote helper.
 pub fn origin_setting_ok(url: &str) -> bool {
-    let network = ["https://", "ssh://", "git://"].iter().any(|p| url.starts_with(p)) || is_scp_ssh_url(url, false);
+    let network = url.starts_with("https://") || url.starts_with("ssh://") || is_git_tcp_url(url) || is_scp_ssh_url(url, false);
     network && origin_url_ok(url)
 }
 
@@ -81,7 +85,7 @@ pub fn is_git_remote_url(raw: &str) -> bool {
     if is_git_remote_helper(url) || ["peer://", "layr+http://", "layr://", "s3+file://", "s3://"].iter().any(|p| url.starts_with(p)) {
         return false;
     }
-    if ["git://", "ssh://", "file://"].iter().any(|p| url.starts_with(p)) || is_scp_ssh_url(url, true) { return true; }
+    if url.starts_with("ssh://") || url.starts_with("file://") || is_git_tcp_url(url) || is_scp_ssh_url(url, true) { return true; }
     if url.starts_with("http://") || url.starts_with("https://") { return is_git_http_url(url); }
     if url.contains("://") { return false; }
     url.starts_with('/') || url.starts_with("./") || url.starts_with("../")
@@ -230,7 +234,7 @@ mod tests {
 
     #[test]
     fn the_setting_takes_network_urls_only() {
-        for url in ["/srv/p.git", "./p.git", "file:///srv/p.git", "ext::sh -c x", "peer://h:7421", "", "https://h/a b"] {
+        for url in ["/srv/p.git", "./p.git", "file:///srv/p.git", "git:///srv/p.git", "git://", "git://:9418/p", "ext::sh -c x", "peer://h:7421", "", "https://h/a b"] {
             assert!(!origin_setting_ok(url), "{url}");
         }
     }

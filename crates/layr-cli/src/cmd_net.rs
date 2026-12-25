@@ -436,6 +436,24 @@ pub struct RemoteAddArgs {
     pub local: bool,
 }
 
+fn edit_remotes(
+    ctx: &CliCtx, local: bool, edit: impl FnOnce(&mut std::collections::BTreeMap<String, RemotePolicyConfig>) -> Result<()>,
+) -> Result<(&'static str, Option<String>)> {
+    if local {
+        let repo = ctx.open_repo()?;
+        let mut rcfg = repo.load_project_local_config()?;
+        edit(&mut rcfg.remotes)?;
+        repo.save_repo_config(&rcfg)?;
+        repo.sync_all_line_git_remotes()?;
+        Ok(("project", Some(repo.project)))
+    } else {
+        let mut cfg = GlobalConfig::load_or_init(&ctx.home)?;
+        edit(&mut cfg.remotes)?;
+        cfg.save(&ctx.home)?;
+        Ok(("global", None))
+    }
+}
+
 pub fn cmd_remote_add(ctx: &CliCtx, args: RemoteAddArgs) -> Result<()> {
     let RemoteAddArgs { name, url, priority, layers, caches, sync, local } = args;
     let policy = match caches.trim().to_ascii_lowercase().as_str() {
@@ -449,71 +467,41 @@ pub fn cmd_remote_add(ctx: &CliCtx, args: RemoteAddArgs) -> Result<()> {
         "continuous" => (SyncMode::Continuous, "continuous"),
         other => bail!("invalid --sync mode '{other}' (expected 'manual' or 'continuous')"),
     };
-    let final_layers = if layers.is_empty() {
-        vec![if matches!(RemoteTransport::parse(&url), Ok(RemoteTransport::Git { .. })) { layr_core::MAIN_LAYER } else { "*" }.to_string()]
-    } else { layers };
-    let remote_cfg = RemotePolicyConfig {
-        url: url.clone(), priority, layers: final_layers, caches: policy, peer_id: None, auth_token: None, sync: sync_mode,
-    };
-    let (scope, project) = if local {
-        let repo = ctx.open_repo()?;
-        let mut rcfg = repo.load_project_local_config()?;
-        rcfg.remotes.insert(name.clone(), remote_cfg);
-        repo.save_repo_config(&rcfg)?;
-        repo.sync_all_line_git_remotes()?;
-        ("project", Some(repo.project))
-    } else {
-        let mut cfg = GlobalConfig::load_or_init(&ctx.home)?;
-        cfg.remotes.insert(name.clone(), remote_cfg);
-        cfg.save(&ctx.home)?;
-        ("global", None)
-    };
+    let transport = RemoteTransport::parse(&url)?;
+    let final_layers = if layers.is_empty() { vec![if transport.is_git() { layr_core::MAIN_LAYER } else { "*" }.to_string()] } else { layers };
+    let remote_cfg = RemotePolicyConfig { url: url.clone(), priority, layers: final_layers, caches: policy, peer_id: None, auth_token: None, sync: sync_mode };
+    let (scope, project) = edit_remotes(ctx, local, |remotes| { remotes.insert(name.clone(), remote_cfg); Ok(()) })?;
     let mut payload = serde_json::json!({ "name": name, "url": url, "priority": priority, "sync": sync_str, "scope": scope });
     if let Some(ref p) = project { payload["project"] = p.clone().into(); }
-    ctx.emit_or(&payload, || match project {
-        Some(ref p) => println!("Added project-local remote '{name}' -> {url} (priority={priority}, sync={sync_str}) in project '{p}'"),
-        None => println!("Added remote '{name}' -> {url} (priority={priority}, sync={sync_str})"),
-    })
+    let in_proj = project.as_deref().map_or(String::new(), |p| format!(" in project '{p}'"));
+    let prefix = if project.is_some() { "project-local " } else { "" };
+    ctx.emit_or(&payload, || println!("Added {prefix}remote '{name}' -> {url} (priority={priority}, sync={sync_str}){in_proj}"))
 }
 
 pub fn cmd_remote_list(ctx: &CliCtx) -> Result<()> {
-    let cfg = GlobalConfig::load_or_init(&ctx.home)?;
     let mut merged: std::collections::BTreeMap<String, (RemotePolicyConfig, &'static str)> =
-        cfg.remotes.into_iter().map(|(k, v)| (k, (v, "global"))).collect();
+        GlobalConfig::load_or_init(&ctx.home)?.remotes.into_iter().map(|(k, v)| (k, (v, "global"))).collect();
     if let Ok(repo) = ctx.open_repo() && let Ok(rcfg) = repo.load_project_local_config() {
-        for (k, v) in rcfg.remotes { merged.insert(k, (v, "project")); }
+        merged.extend(rcfg.remotes.into_iter().map(|(k, v)| (k, (v, "project"))));
     }
-    if ctx.json {
-        let map: std::collections::BTreeMap<String, RemotePolicyConfig> = merged.into_iter().map(|(k, (v, _))| (k, v)).collect();
-        return ctx.emit_json(&map);
-    }
+    if ctx.json { return ctx.emit_json(&merged.into_iter().map(|(k, (v, _))| (k, v)).collect::<std::collections::BTreeMap<_, _>>()); }
     if merged.is_empty() { println!("(no remotes configured)"); return Ok(()); }
     let mut items: Vec<_> = merged.iter().collect();
     items.sort_by_key(|(_, (r, _))| r.priority);
     for (name, (r, scope)) in items {
-        let sync_str = match r.sync { SyncMode::Manual => "manual", SyncMode::Continuous => "continuous" };
-        println!("{:<16} [{:<7}] prio={:<3} sync={:<10} layers={:?} caches={:?}  {}", name, scope, r.priority, sync_str, r.layers, r.caches, r.url);
+        let sync = if r.sync == SyncMode::Continuous { "continuous" } else { "manual" };
+        println!("{:<16} [{:<7}] prio={:<3} sync={:<10} layers={:?} caches={:?}  {}", name, scope, r.priority, sync, r.layers, r.caches, r.url);
     }
     Ok(())
 }
 
 pub fn cmd_remote_remove(ctx: &CliCtx, name: String, local: bool) -> Result<()> {
-    let scope = if local {
-        let repo = ctx.open_repo()?;
-        let mut rcfg = repo.load_project_local_config()?;
-        if rcfg.remotes.remove(&name).is_none() { bail!("project-local remote '{name}' not found"); }
-        repo.save_repo_config(&rcfg)?;
-        repo.sync_all_line_git_remotes()?;
-        "project"
-    } else {
-        let mut cfg = GlobalConfig::load_or_init(&ctx.home)?;
-        if cfg.remotes.remove(&name).is_none() { bail!("remote '{name}' not found"); }
-        cfg.save(&ctx.home)?;
-        "global"
-    };
-    ctx.emit_or(&serde_json::json!({ "removed": name, "scope": scope }), || {
-        println!("Removed {}remote '{name}'", if local { "project-local " } else { "" });
-    })
+    let prefix = if local { "project-local " } else { "" };
+    let (scope, _) = edit_remotes(ctx, local, |remotes| {
+        if remotes.remove(&name).is_none() { bail!("{prefix}remote '{name}' not found"); }
+        Ok(())
+    })?;
+    ctx.emit_or(&serde_json::json!({ "removed": name, "scope": scope }), || println!("Removed {prefix}remote '{name}'"))
 }
 
 fn pick_remote(repo: &Repo, remote_opt: Option<String>) -> Result<String> {
@@ -521,7 +509,7 @@ fn pick_remote(repo: &Repo, remote_opt: Option<String>) -> Result<String> {
     let (_, merged) = layr_net::effective_remotes(repo);
     if merged.contains_key("origin") { return Ok("origin".into()); }
     merged.into_iter().min_by_key(|(_, r)| r.priority).map(|(k, _)| k)
-        .ok_or_else(|| anyhow!("no remotes configured; pass a remote name or run `layr remote add`"))
+        .ok_or_else(|| anyhow!("no remotes configured; pass a remote name or run `layr trust remote add`"))
 }
 
 fn check_line_record_synced(repo: &Repo, line: layr_core::LineRecord) -> Result<Option<layr_core::LineRecord>> {
@@ -590,7 +578,7 @@ pub fn cmd_push(
     }
     let target_remotes: Vec<String> = if all_remotes {
         let names: Vec<String> = layr_net::effective_remotes(&repo).1.into_keys().collect();
-        if names.is_empty() { bail!("no remotes configured; run `layr remote add`"); }
+        if names.is_empty() { bail!("no remotes configured; run `layr trust remote add`"); }
         names
     } else {
         vec![pick_remote(&repo, remote)?]
@@ -754,6 +742,7 @@ fn emit_pull_git_layers_summary(ctx: &CliCtx, headline: &str, report: &layr_net:
 pub fn cmd_clone(ctx: &CliCtx, source: String, project: String, lazy: bool, remote_name: String, priority: u32) -> Result<()> {
     let is_url = source.contains("://") || layr_core::git_remotes::is_git_remote_url(&source);
     let (rname, url_opt) = if is_url { (remote_name, Some(source.as_str())) } else { (source.clone(), None) };
+    let parsed_transport = url_opt.map(RemoteTransport::parse).transpose()?;
     Repo::validate_project_name(&project)?;
     if lazy {
         let rep = lazy_clone_project(&ctx.home, &project, &rname, url_opt, priority)?;
@@ -764,9 +753,7 @@ pub fn cmd_clone(ctx: &CliCtx, source: String, project: String, lazy: bool, remo
     let repo = Repo::init_reserved(&ctx.home, &project, &clone_guard)?;
     if let Some(url) = url_opt {
         let mut rcfg = repo.load_project_local_config()?;
-        let default_layers = if matches!(RemoteTransport::parse(url), Ok(RemoteTransport::Git { .. })) {
-            vec![layr_core::MAIN_LAYER.to_string()]
-        } else { vec!["*".to_string()] };
+        let default_layers = vec![if parsed_transport.is_some_and(|t| t.is_git()) { layr_core::MAIN_LAYER } else { "*" }.to_string()];
         rcfg.remotes.insert(rname.clone(), RemotePolicyConfig {
             url: url.to_string(), priority, caches: CacheSyncPolicy::OnDemand,
             layers: default_layers, peer_id: None, auth_token: None, sync: SyncMode::Manual,
