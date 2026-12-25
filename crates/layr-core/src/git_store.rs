@@ -10,12 +10,21 @@ use std::{collections::HashSet, fs, path::{Path, PathBuf}};
 pub fn resolve_line_git_dir(root: &Path) -> Result<PathBuf> {
     let path = root.join(".git");
     let meta = path.symlink_metadata()?;
-    if meta.is_dir() { return Ok(path); }
+    if meta.is_dir() { return Ok(path.canonicalize()?); }
     let dir = if meta.is_symlink() {
         root.join(fs::read_link(&path)?)
     } else {
         if !meta.is_file() || meta.len() > 8192 { bail!("invalid gitfile {}", path.display()); }
-        let raw = fs::read_to_string(&path)?;
+        use std::io::Read;
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let file = opts.open(&path)?;
+        if !file.metadata()?.is_file() { bail!("invalid gitfile {}", path.display()); }
+        let mut raw = String::new();
+        file.take(8193).read_to_string(&mut raw)?;
+        if raw.len() > 8192 { bail!("oversized gitfile {}", path.display()); }
         let value = raw.trim_end_matches(['\n','\r']).strip_prefix("gitdir: ")
             .filter(|s| !s.is_empty() && !s.contains(['\n','\r'])).context("invalid .git gitfile")?;
         root.join(value)
@@ -31,6 +40,11 @@ fn plain_dir(path: &Path) -> Result<()> {
 
 fn write(path: &Path, data: &str) -> Result<()> {
     layr_objects::fsutil::write_file_atomic(path, data.as_bytes(), "git", None, false)
+}
+
+pub(crate) enum WorktreeUndo {
+    Reattach(LineRecord),
+    Release(LineRecord),
 }
 
 impl Repo {
@@ -105,16 +119,16 @@ impl Repo {
         let common = self.common_git();
         plain_dir(&common)?;
         plain_dir(&common.join("worktrees"))?;
-        for entry in fs::read_dir(common.join("worktrees"))? {
-            let dir = entry?.path();
-            if Some(dir.as_path()) == owner { continue; }
-            plain_dir(&dir)?;
-            let raw = fs::read_to_string(dir.join("HEAD"))?;
-            if let Some(other) = raw.trim().strip_prefix("ref: ") && collides(name, other) {
+        for (dir, other) in worktree_heads(&common, owner)? {
+            if collides(name, &other) {
                 bail!("Git branch {name} conflicts with {other} checked out in {}", dir.display());
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn linked_worktree_heads(dg: &Path) -> Result<HashSet<String>> {
+        Ok(worktree_heads(dg, None)?.into_iter().map(|(_, head)| head).collect())
     }
 
     fn register_worktree(&self, line: &LineRecord, dir: &Path) -> Result<()> {
@@ -197,8 +211,8 @@ impl Repo {
 
     /// Publish only once preparation, copy verification and SQLite constraints
     /// have succeeded. A failed fork must never claim a branch on a retry.
-    pub(crate) fn publish_new_branch(&self, line: &LineRecord) -> Result<()> {
-        if !self.shared_git() { return Ok(()); }
+    pub(crate) fn publish_new_branch(&self, line: &LineRecord) -> Result<bool> {
+        if !self.shared_git() { return Ok(false); }
         let dir = self.registration_path(line)?;
         let name = Self::line_attached_ref(line);
         self.check_branch_owner(&name, Some(&dir))?;
@@ -209,31 +223,63 @@ impl Repo {
             if head.trim() != format!("ref: {name}") { bail!("Git HEAD moved during fork"); }
             if let Some(oid) = line.layer_heads.get("main") {
                 git::update_refs(&self.common_git(), [(name.as_str(), Some(oid.as_str()), "")].into_iter())?;
+                return Ok(true);
             }
+        }
+        Ok(false)
+    }
+
+    /// Keep a detached checkout usable until retirement succeeds, including
+    /// external workspaces which are never retired by Layr.
+    pub(crate) fn release_worktree(&self, line: &LineRecord, oid: Option<&str>, force: bool) -> Result<()> {
+        let dir = self.registration_path(line)?;
+        let name = Self::line_attached_ref(line);
+        self.check_branch_owner(&name, Some(&dir))?;
+        let missing = force && !dir.try_exists()?;
+        let attached = if missing { false } else {
+            plain_dir(&dir)?;
+            if git::is_expected_detached_branch(&dir, &name) { return Ok(()); }
+            if !dir.join("HEAD").symlink_metadata()?.is_file() { bail!("invalid worktree HEAD"); }
+            let raw = fs::read_to_string(dir.join("HEAD"))?;
+            raw.trim().strip_prefix("ref:").map(str::trim) == Some(&name)
+        };
+        if !attached && !force { bail!("Git HEAD moved before closing {}", line.name); }
+        if force {
+            if git::validate_strict_git_ref_name(&name).is_err() { return Ok(()); }
+            let refs = Self::run_git_stdout("--git-dir", &self.common_git(),
+                &["for-each-ref", "--format=%(refname) %(objectname)", &name])?;
+            let actual = refs.lines().filter_map(|s| s.split_once(' ')).find(|(n,_)| *n == name).map(|(_,o)| o);
+            if actual != oid {
+                // Leave a native branch untouched, even on an originally unborn line.
+                if attached && let Some(tip) = actual.or(oid) {
+                    git::detach_head(&dir, &name, tip, actual)?;
+                }
+                return Ok(());
+            }
+        }
+        if let Some(old) = oid {
+            if attached { return git::detach_and_delete(&self.common_git(), line.storage_key(), &name, old); }
+            git::update_refs(&self.common_git(), [(name.as_str(), None, old)].into_iter())?;
+        } else if attached {
+            if git::resolve_git_head_checked(&dir)?.is_some() { bail!("Git branch {name} has a native commit"); }
+            git::set_symbolic_head(&dir, &format!("refs/layr/unborn/{}", line.storage_key()))?;
         }
         Ok(())
     }
 
-    /// Closing an attached line or undoing creation leaves the directory
-    /// behind. Keep its index and registration, but free the branch name.
-    pub(crate) fn release_worktree(&self, line: &LineRecord, oid: Option<&str>, keep: bool) -> Result<()> {
-        let dir = self.registration_path(line)?;
-        let name = Self::line_attached_ref(line);
-        if git::is_expected_detached_branch(&dir, &name) { return Ok(()); }
-        self.check_branch_owner(&name, Some(&dir))?;
-        if keep && fs::read_to_string(dir.join("HEAD"))?.trim() == format!("ref: {name}") {
-            if let Some(old) = oid {
-                return git::detach_and_delete(&self.common_git(), line.storage_key(), &name, old);
+    /// Roll back completed Git operations in reverse order if SQLite fails.
+    pub(crate) fn with_worktree_rollback<T>(&self, f: impl FnOnce(&mut Vec<WorktreeUndo>) -> Result<T>) -> Result<T> {
+        let mut changes = Vec::new();
+        f(&mut changes).map_err(|mut err| {
+            for change in changes.into_iter().rev() {
+                let rollback = match &change {
+                    WorktreeUndo::Reattach(line) => self.reattach_worktree(line),
+                    WorktreeUndo::Release(line) => self.release_worktree(line, line.layer_heads.get("main").map(String::as_str), false),
+                };
+                if let Err(e) = rollback { err = err.context(format!("also failed to restore Git state: {e:#}")); }
             }
-            // There is no commit to detach to in an unborn checkout.
-            if git::resolve_git_head_checked(&dir)?.is_some() { bail!("Git branch {name} has a native commit"); }
-            let target = format!("refs/layr/unborn/{}", line.storage_key());
-            let out = git::clean_git_in(&dir).args(["-c", "core.hooksPath=/dev/null", "symbolic-ref", "HEAD", &target]).output()?;
-            if !out.status.success() { bail!("cannot release {name}: {}", String::from_utf8_lossy(&out.stderr)); }
-        } else if let Some(old) = oid {
-            git::update_refs(&self.common_git(), [(name.as_str(), None, old)].into_iter())?;
-        }
-        Ok(())
+            err
+        })
     }
 
     pub(crate) fn reattach_worktree(&self, line: &LineRecord) -> Result<()> {
@@ -248,14 +294,19 @@ impl Repo {
         let dg = self.common_git();
         plain_dir(&dg)?;
         let mut checked_out = Self::linked_worktree_heads(&dg)?;
-        // A checkout switched by native Git still owns its original branch.
+        let mut detached = HashSet::new();
+        // Native switches must not give up a line's original branch. A line
+        // detached for a namespace collision reserves only its exact name.
         if names.is_empty() || names.iter().any(|name| name.starts_with("refs/heads/")) {
-            checked_out.extend(self.list_lines()?.iter().map(Self::line_attached_ref));
-            checked_out.extend(self.db.query_vec("SELECT name FROM archived_lines", [], |row| {
-                Ok(format!("refs/heads/{}", row.get::<_, String>(0)?))
-            })?);
+            for line in self.list_lines_with_archived()? {
+                let name = Self::line_attached_ref(&line);
+                if line.storage_id.is_some() && git::is_expected_detached_branch(&self.registration_path(&line)?, &name) {
+                    detached.insert(name.to_lowercase());
+                } else { checked_out.insert(name); }
+            }
         }
-        let allowed = |n: &str| Self::mirrorable_ref(n) && !checked_out.iter().any(|r| collides(n, r));
+        let allowed = |n: &str| Self::mirrorable_ref(n) && !detached.contains(&n.to_lowercase())
+            && !checked_out.iter().any(|r| collides(n, r));
         let refs = if names.is_empty() { self.list_refs(Some("main"), None)? }
             else { names.iter().map(|n| self.get_ref("main", n)).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect() };
         let refs: Vec<_> = refs.into_iter().filter(|r| allowed(&r.name)).collect();
@@ -267,4 +318,42 @@ impl Repo {
 pub(crate) fn collides(a: &str, b: &str) -> bool {
     let (a, b) = (a.to_lowercase(), b.to_lowercase());
     a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
+}
+
+pub(crate) fn parse_worktree_head(raw: &str) -> Result<Option<&str>> {
+    let value = raw.trim();
+    if let Some(name) = value.strip_prefix("ref:").map(str::trim) {
+        git::validate_strict_git_ref_name(name)?;
+        return Ok(Some(name));
+    }
+    if value.len() != 40 || GitOid::from_hex(value)? == GitOid::ZERO { bail!("invalid worktree HEAD"); }
+    Ok(None)
+}
+
+fn worktree_heads(common: &Path, owner: Option<&Path>) -> Result<Vec<(PathBuf, String)>> {
+    let root = common.join("worktrees");
+    let mut heads = Vec::new();
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(heads),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries {
+        let dir = entry?.path();
+        if Some(dir.as_path()) == owner { continue; }
+        let read = || -> Result<Option<String>> {
+            let meta = dir.symlink_metadata()?;
+            if meta.is_file() && dir.ends_with(".DS_Store") { return Ok(None); }
+            if !meta.is_dir() || !dir.join("HEAD").symlink_metadata()?.is_file() { bail!("invalid worktree registration"); }
+            Ok(parse_worktree_head(&fs::read_to_string(dir.join("HEAD"))?)?.map(str::to_owned))
+        };
+        match read() {
+            Ok(Some(head)) => heads.push((dir, head)),
+            Ok(None) => {}
+            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                && !dir.try_exists()? => continue,
+            Err(e) => return Err(e.context(format!("inspect worktree {}", dir.display()))),
+        }
+    }
+    Ok(heads)
 }

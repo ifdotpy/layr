@@ -101,7 +101,7 @@ pub(crate) fn clock_marker(root: &Path, dev: i64, advance: bool) -> Option<(i64,
         let meta = dir.metadata().ok()?;
         let file = if meta.is_file() && meta.nlink() == 1 { dir } else {
             if !meta.is_dir() { return None; }
-            if dir.metadata().ok()?.dev() as i64 != dev { return None; }
+            if meta.dev() as i64 != dev { return None; }
             let name = c"layr-clock";
             // SAFETY: `dir` is an open directory descriptor and `name` is NUL-terminated.
             let open_ro = || unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
@@ -276,6 +276,20 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(d.join("ws/.git")).unwrap();
         d
+    }
+
+    #[test]
+    fn gitfile_clock_requires_single_link() {
+        let d = tmp("gitfile");
+        let root = d.join("ws");
+        let git = root.join(".git");
+        fs::remove_dir(&git).unwrap();
+        fs::write(&git, "gitdir: ../registration\n").unwrap();
+        let dev = git.metadata().unwrap().dev() as i64;
+        assert!(clock_marker(&root, dev, false).is_some());
+        fs::hard_link(&git, d.join("alias")).unwrap();
+        assert!(clock_marker(&root, dev, false).is_none());
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

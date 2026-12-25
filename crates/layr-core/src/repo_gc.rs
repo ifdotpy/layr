@@ -950,6 +950,19 @@ fn git_metadata_dir_safe(dir: &Path) -> bool {
     true
 }
 
+fn valid_registration(dir: &Path) -> bool {
+    for name in ["HEAD", "commondir", "gitdir", "index"] {
+        match dir.join(name).symlink_metadata() {
+            Ok(m) if m.is_file() => {}
+            Err(e) if name == "index" && e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return false,
+        }
+    }
+    fs::read_to_string(dir.join("HEAD")).is_ok_and(|s| crate::git_store::parse_worktree_head(&s).is_ok())
+        && fs::read_to_string(dir.join("commondir")).is_ok_and(|s| s.trim() == "../..")
+        && fs::read_to_string(dir.join("gitdir")).is_ok_and(|s| !s.trim().is_empty())
+}
+
 /// `archived_paths` holds, per archived line, the folders that may hold its workspace. Every
 /// candidate `.git` that exists is marked. The mark is incomplete when none exists or one has no
 /// `HEAD`, so the line's index and reflog objects are never swept on a guess.
@@ -977,8 +990,8 @@ fn mark_native_git_roots(
         for entry in entries {
             let Ok(entry) = entry else { return false; };
             let dir = entry.path();
-            if !entry.file_type().is_ok_and(|t| t.is_dir()) || !dir.join("HEAD").is_file()
-                || !fs::read_to_string(dir.join("commondir")).is_ok_and(|s| s.trim() == "../..") { return false; }
+            if dir.ends_with(".DS_Store") && entry.file_type().is_ok_and(|t| t.is_file()) { continue; }
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) || !valid_registration(&dir) { return false; }
             git_dirs.push(dir);
         }
     }
@@ -996,9 +1009,14 @@ fn mark_native_git_roots(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => complete = false,
     }
+    let legacy = proj_git.canonicalize().ok();
     let mut seen = HashSet::new();
     for raw_dg in git_dirs {
-        let dg = match fs::metadata(&raw_dg) {
+        let dg = match raw_dg.symlink_metadata() {
+            Ok(m) if m.is_symlink() => match raw_dg.canonicalize() {
+                Ok(dir) if dir.is_dir() && dir.parent().is_some_and(|p| Some(p) == registrations.as_deref() || Some(p) == legacy.as_deref()) => dir,
+                _ => { complete = false; continue; }
+            },
             Ok(m) if m.is_dir() => raw_dg,
             Ok(m) if m.is_file() => match crate::resolve_line_git_dir(raw_dg.parent().unwrap()) {
                 Ok(dir) if dir.parent() == registrations.as_deref() => dir,
@@ -1038,7 +1056,17 @@ fn mark_native_git_roots(
         // Without --single-worktree Git includes every registered HEAD, index
         // and reflog in the common walk. Validate each directory above, but
         // avoid repeating that whole walk once per line.
-        if registered { continue; }
+        if registered {
+            match fs::read_dir(dg.join("refs")) {
+                Ok(mut entries) => match entries.next() {
+                    None => continue,
+                    Some(Ok(_)) => args.insert(2, "--single-worktree"),
+                    Some(Err(_)) => return false,
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return false,
+            }
+        }
         match crate::git::clean_git_cmd().arg("--no-replace-objects").arg("--git-dir").arg(&dg).args(&args).output() {
             Ok(out) if out.status.success() && out.stderr.is_empty() => {
                 for line in String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()) {
@@ -1465,4 +1493,46 @@ fn gc_keeps_import_packs_when_a_project_database_is_newer() {
     assert_eq!(rep.git_packs_removed, 0, "{rep:?}");
     assert_eq!(import_pack_names(&home).len(), 1);
     let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_rejects_broken_registrations_and_foreign_symlinks() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let home = std::env::temp_dir().join(format!("gc-registration-{}", uuid::Uuid::now_v7()));
+    let repo = Repo::init(&home, "demo")?;
+    let main = repo.project_dir.join("lines/main");
+    fs::write(main.join("seed"), "base")?;
+    repo.commit("main", crate::CommitOptions { message: "base".into(), ..Default::default() })?;
+    let dg = crate::resolve_line_git_dir(&main)?;
+    let complete = || mark_native_git_roots(&repo.project_dir, std::slice::from_ref(&main), &[], &mut HashSet::new());
+    assert!(complete());
+    let mut accepted = Vec::new();
+    for file in ["gitdir", "commondir", "HEAD", "index"] {
+        let path = dg.join(file);
+        let saved = home.join(file);
+        fs::rename(&path, &saved)?;
+        if file == "gitdir" {
+            if complete() { accepted.push("missing gitdir"); }
+            fs::write(&path, "\n")?;
+            if complete() { accepted.push("empty gitdir"); }
+            fs::remove_file(&path)?;
+        }
+        if file == "HEAD" {
+            fs::write(&path, "broken\n")?;
+            if complete() { accepted.push("corrupt HEAD"); }
+            fs::remove_file(&path)?;
+        }
+        symlink(&saved, &path)?;
+        if complete() { accepted.push(file); }
+        fs::remove_file(&path)?;
+        fs::rename(saved, path)?;
+    }
+    let foreign = Repo::init(&home, "foreign")?;
+    fs::remove_file(main.join(".git"))?;
+    symlink(foreign.common_git(), main.join(".git"))?;
+    if complete() { accepted.push("foreign"); }
+    fs::remove_dir_all(home)?;
+    assert!(accepted.is_empty(), "{accepted:?}");
+    Ok(())
 }

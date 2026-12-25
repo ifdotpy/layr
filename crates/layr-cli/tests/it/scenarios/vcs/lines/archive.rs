@@ -318,7 +318,10 @@ fn archive_refuses_lines_it_cannot_move_safely() {
     fs::create_dir_all(fx.sb.home().join("projects/app/vfs-state").join(&sid)).unwrap();
     assert!(err_text(&fx, &fx.main, &["sys", "archive", "fskit"]).contains("legacy FSKit view"));
 
-    fs::create_dir_all(layr_core::resolve_line_git_dir(&fx.line("wt")).unwrap().join("worktrees/other")).unwrap();
+    let other = fx.line("wt").join("other");
+    assert!(std::process::Command::new("git").current_dir(&fx.main)
+        .args(["worktree", "add", "--detach"]).arg(&other).status().unwrap().success());
+    assert!(repo(&fx).common_git().join("worktrees/other/gitdir").is_file());
     assert!(err_text(&fx, &fx.main, &["sys", "archive", "wt"]).contains("linked Git worktrees"));
 
     assert!(err_text(&fx, &fx.line("cwd"), &["--line", "main", "sys", "archive", "cwd"]).contains("runs inside it"));

@@ -58,6 +58,86 @@ mod tests {
         TempDir(p)
     }
 
+    #[test]
+    fn worktree_ownership_handles_finder_files_and_compact_symrefs() -> anyhow::Result<()> {
+        let home = tmp_home("compact-ref");
+        let repo = Repo::init(&home, "demo")?;
+        let root = repo.common_git().join("worktrees");
+        fs::write(root.join(".DS_Store"), "metadata")?;
+        repo.check_branch_owner("refs/heads/foo", None)?;
+        fs::create_dir(root.join("other"))?;
+        fs::write(root.join("other/HEAD"), "ref:refs/heads/foo\n")?;
+        assert!(repo.check_branch_owner("refs/heads/foo", None).is_err());
+        assert!(Repo::linked_worktree_heads(&repo.common_git())?.contains("refs/heads/foo"));
+        fs::remove_file(root.join("other/HEAD"))?;
+        assert!(Repo::linked_worktree_heads(&repo.common_git()).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aliased_pool_adds_import_packs_once() -> anyhow::Result<()> {
+        let home = tmp_home("alt-alias");
+        let repo = Repo::init(&home, "demo")?;
+        let alias = home.join("alias");
+        std::os::unix::fs::symlink(&home, &alias)?;
+        let alt = repo.common_git().join("objects/info/alternates");
+        fs::write(&alt, format!("{}\n", alias.join(repo.pool.git_objects_dir().strip_prefix(&home)?).display()))?;
+        fs::create_dir_all(repo.git_packs_dir())?;
+        for _ in 0..2 { assert!(repo.sync_git_alternates_if_stale(&repo.common_git())); }
+        assert_eq!(fs::read_to_string(alt)?.lines().filter(|l| Path::new(l) == repo.git_packs_dir()).count(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reattach_checks_both_git_directories_and_rolls_back() -> anyhow::Result<()> {
+        let home = tmp_home("reattach");
+        let repo = Repo::init(&home, "demo")?;
+        fs::write(repo.project_dir.join("lines/main/file"), "seed")?;
+        let oid = snap_msg(&repo, "main", "seed")[0].oid.clone();
+        let external = tmp_home("reattach-ext");
+        let line = repo.line_new("ext", None, Some(&external))?;
+        let dg = repo.line_git_dir(&line);
+        repo.line_delete("ext", false)?;
+        let attach = || git::reattach_head(&dg, line.storage_key(), "refs/heads/ext", Some(&oid));
+        for path in [repo.common_git().join("refs/heads"), dg.join("HEAD")] {
+            let saved = path.with_extension("saved");
+            fs::rename(&path, &saved)?;
+            std::os::unix::fs::symlink(&saved, &path)?;
+            assert!(attach().is_err(), "{}", path.display());
+            fs::remove_file(&path)?;
+            fs::rename(saved, path)?;
+        }
+        fs::write(dg.join("HEAD.lock"), "busy")?;
+        assert!(attach().is_err());
+        assert!(git::resolve_git_ref_oid(&repo.common_git(), "refs/heads/ext").is_none());
+        fs::remove_file(dg.join("HEAD.lock"))?;
+        attach()?;
+        assert_eq!(fs::read_to_string(dg.join("HEAD"))?.trim(), "ref: refs/heads/ext");
+        Ok(())
+    }
+
+    #[test]
+    fn aborted_line_operation_releases_published_branch() -> anyhow::Result<()> {
+        let home = tmp_home("abort-op");
+        let repo = Repo::init(&home, "demo")?;
+        fs::write(repo.project_dir.join("lines/main/file"), "seed")?;
+        snap_msg(&repo, "main", "seed");
+        let existing = repo.line_new("existing", None, None)?;
+        repo.db.write(|tx| {
+            tx.execute_batch("CREATE TRIGGER reject_op BEFORE INSERT ON op_log BEGIN SELECT RAISE(ABORT, 'op failed'); END;")?;
+            Ok(())
+        })?;
+        assert!(repo.line_new("aborted", None, None).is_err());
+        assert!(repo.get_line("aborted")?.is_none());
+        assert!(git::resolve_git_ref_oid(&repo.common_git(), "refs/heads/aborted").is_none());
+        assert!(repo.line_delete("existing", false).is_err());
+        assert!(repo.get_line("existing")?.is_some());
+        repo.check_line_git_head_synced(&existing)?;
+        Ok(())
+    }
+
     fn snap_msg(repo: &Repo, line: &str, msg: &str) -> Vec<CommitRecord> {
         repo.commit(line, CommitOptions { message: msg.into(), ..Default::default() }).unwrap()
     }
@@ -2424,7 +2504,7 @@ url = "git://example.com/repo.git"
         test_line.path = r18_home.to_string_lossy().into_owned();
         let empty_nested = r18_home.join("nested-empty-test");
         fs::create_dir_all(empty_nested.join("sub1/sub2")).unwrap();
-        Repo::write_flat_file(&test_line, "nested-empty-test", &FlatFile { bytes: b"ok\n".to_vec(), mode: 0o644, mtime: 0, symlink: false }).unwrap();
+        r18.write_flat_file(&test_line, "nested-empty-test", &FlatFile { bytes: b"ok\n".to_vec(), mode: 0o644, mtime: 0, symlink: false }).unwrap();
         assert_eq!(fs::read_to_string(&empty_nested).unwrap(), "ok\n");
 
         // A missing Git directory uses the reserved staging area. Never follow
@@ -2434,7 +2514,7 @@ url = "git://example.com/repo.git"
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&r18_main, &staging).unwrap();
-            assert!(Repo::write_flat_file(&test_line, "nested-empty-test", &FlatFile {
+            assert!(r18.write_flat_file(&test_line, "nested-empty-test", &FlatFile {
                 bytes: b"bad".to_vec(), mode: 0o644, mtime: 0, symlink: false,
             }).is_err());
             fs::remove_file(staging).unwrap();
@@ -2444,7 +2524,7 @@ url = "git://example.com/repo.git"
         let prior = r18_home.join("prior");
         fs::create_dir_all(r18_home.join(".git")).unwrap();
         fs::hard_link(&empty_nested, &prior).unwrap();
-        Repo::write_flat_file(&test_line, "nested-empty-test", &FlatFile { bytes: b"next".to_vec(), mode: 0o755, mtime: 0, symlink: false }).unwrap();
+        r18.write_flat_file(&test_line, "nested-empty-test", &FlatFile { bytes: b"next".to_vec(), mode: 0o755, mtime: 0, symlink: false }).unwrap();
         assert_eq!(fs::read(&prior).unwrap(), b"ok\n");
         assert_eq!(fs::read(&empty_nested).unwrap(), b"next");
         assert_eq!(FlatFile::mode(&prior.metadata().unwrap()), 0o644);

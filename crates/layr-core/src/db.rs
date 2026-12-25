@@ -201,6 +201,7 @@ CREATE TABLE IF NOT EXISTS lines (
     dirty_paths_json TEXT NOT NULL DEFAULT '[]',
     unlanded_paths_json TEXT NOT NULL DEFAULT '[]',
     pending_from_heads_json TEXT,
+    pending_git_only INTEGER NOT NULL DEFAULT 0,
     storage_id TEXT,
     is_attached INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
@@ -335,7 +336,7 @@ CREATE TABLE IF NOT EXISTS stat_cache (
 );
 "#;
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 22;
+pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 23;
 
 impl ProjectDb {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -657,6 +658,7 @@ impl ProjectDb {
                 ("lines", "unlanded_paths_json", "ALTER TABLE lines ADD COLUMN unlanded_paths_json TEXT NOT NULL DEFAULT '[]'"),
                 ("commits", "conflict_paths_json", "ALTER TABLE commits ADD COLUMN conflict_paths_json TEXT NOT NULL DEFAULT '[]'"),
                 ("lines", "pending_from_heads_json", "ALTER TABLE lines ADD COLUMN pending_from_heads_json TEXT"),
+                ("lines", "pending_git_only", "ALTER TABLE lines ADD COLUMN pending_git_only INTEGER NOT NULL DEFAULT 0"),
                 ("lines", "storage_id", "ALTER TABLE lines ADD COLUMN storage_id TEXT"),
                 ("changes", "queue_seq", "ALTER TABLE changes ADD COLUMN queue_seq INTEGER"),
                 ("changes", "updated_ms", "ALTER TABLE changes ADD COLUMN updated_ms INTEGER NOT NULL DEFAULT 0"),
@@ -902,6 +904,7 @@ mod tests {
             let db = ProjectDb::open(&path).unwrap();
             db.write(|tx| Ok(tx.execute_batch(
                 "DROP TABLE archived_lines;
+                 ALTER TABLE lines DROP COLUMN pending_git_only;
                  INSERT INTO lines(name, path, layer_heads_json, change_id, created_at, write_activity_at, write_activity_gen)
                  VALUES('old', '/old', '{}', 'c', 1, -1, 42);
                  PRAGMA user_version = 21;",
@@ -911,6 +914,7 @@ mod tests {
             db.read(|conn| {
                 assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?, CURRENT_SCHEMA_VERSION);
                 assert!(conn.table_exists(None, "archived_lines")?);
+                assert!(!conn.query_row("SELECT pending_git_only FROM lines WHERE name = 'old'", [], |r| r.get::<_, bool>(0))?);
                 let row: (i64, i64) = conn.query_row("SELECT write_activity_at, write_activity_gen FROM lines WHERE name = 'old'",
                     [], |r| Ok((r.get(0)?, r.get(1)?)))?;
                 assert_eq!(row, (-1, 42));

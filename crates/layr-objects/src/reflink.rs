@@ -285,7 +285,7 @@ impl CopyPlan {
     fn collect(&mut self, src: &Path, dst: &Path) -> Result<()> {
         for entry in fs::read_dir(src)? {
             let entry = entry?;
-            if self.skip_git && src == self.roots[0].raw && entry.file_name().eq_ignore_ascii_case(".git") { continue; }
+            if self.skip_git && self.roots.last().is_some_and(|r| src == r.raw) && entry.file_name().eq_ignore_ascii_case(".git") { continue; }
             let sp = entry.path();
             let dp = dst.join(entry.file_name());
             let kind = entry.file_type()?;

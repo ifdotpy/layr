@@ -950,16 +950,18 @@ impl Repo {
     }
 
     fn insert_commit_row(&self, rec: &CommitRecord, msg_blob: &[u8], raw_git: Option<&[u8]>) -> Result<()> {
+        self.db.write(|tx| Self::insert_commit_row_tx(tx, rec, msg_blob, raw_git))
+    }
+
+    fn insert_commit_row_tx(tx: &rusqlite::Transaction<'_>, rec: &CommitRecord, msg_blob: &[u8], raw_git: Option<&[u8]>) -> Result<()> {
         let parents_json = serde_json::to_string(&rec.parents)?;
         let on_base = rec.on_base.map(|g| g.to_hex());
-        self.db.write(|tx| {
-            tx.execute(
-                "INSERT OR IGNORE INTO commits(oid, layer, change_id, parents_json, tree_id, on_base, author, message_blob, has_conflicts, timestamp, raw_git)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![rec.oid, rec.layer, rec.change_id, parents_json, rec.tree_id, on_base, rec.author, msg_blob, i32::from(rec.has_conflicts), rec.timestamp, raw_git],
-            )?;
-            Ok(())
-        })
+        tx.execute(
+            "INSERT OR IGNORE INTO commits(oid, layer, change_id, parents_json, tree_id, on_base, author, message_blob, has_conflicts, timestamp, raw_git)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![rec.oid, rec.layer, rec.change_id, parents_json, rec.tree_id, on_base, rec.author, msg_blob, i32::from(rec.has_conflicts), rec.timestamp, raw_git],
+        )?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -968,6 +970,18 @@ impl Repo {
         message: &str, author_name: &str, author_email: &str,
         change_id: Option<String>, timestamp: Option<i64>, has_conflicts: bool,
     ) -> Result<CommitRecord> {
+        let (rec, raw) = self.prepare_git_commit_record(layer_name, tree_oid, parents, on_base, message,
+            author_name, author_email, change_id, timestamp, has_conflicts)?;
+        self.insert_commit_row(&rec, rec.message.as_bytes(), Some(&raw))?;
+        Ok(rec)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_git_commit_record(
+        &self, layer_name: &str, tree_oid: GitOid, parents: Vec<GitOid>, on_base: Option<GitOid>,
+        message: &str, author_name: &str, author_email: &str,
+        change_id: Option<String>, timestamp: Option<i64>, has_conflicts: bool,
+    ) -> Result<(CommitRecord, Vec<u8>)> {
         let (ts, cid) = (timestamp.unwrap_or_else(now_unix), change_id.unwrap_or_else(new_change_id));
         let effective_on_base = if layer_name == "main" { None } else { on_base };
         let git_message = match effective_on_base {
@@ -987,8 +1001,7 @@ impl Repo {
             on_base: effective_on_base, author: format!("{author_name} <{author_email}>"),
             message: git_message, has_conflicts, timestamp: ts,
         };
-        self.insert_commit_row(&rec, rec.message.as_bytes(), Some(&raw_git))?;
-        Ok(rec)
+        Ok((rec, raw_git))
     }
 
     /// Create a canonical Git commit on `main` or any `visibility = "git"` stacked access layer
@@ -1159,6 +1172,11 @@ impl Repo {
         let Some(commit) = self.get_commit(commit_oid)? else {
             bail!("commit '{commit_oid}' not found");
         };
+        self.check_commit_protection(ref_name, &commit)
+    }
+
+    fn check_commit_protection(&self, ref_name: &str, commit: &CommitRecord) -> Result<()> {
+        let commit_oid = commit.oid.as_str();
         let Some(prot) = self.get_protection(ref_name)? else {
             return Ok(());
         };
@@ -1533,7 +1551,7 @@ impl Repo {
     }
 
     /// Publish complete files on native lines. The VFS authorizes the final path.
-    pub(crate) fn write_flat_file(line: &LineRecord, rel: &str, f: &FlatFile) -> Result<()> {
+    pub(crate) fn write_flat_file(&self, line: &LineRecord, rel: &str, f: &FlatFile) -> Result<()> {
         let root = Path::new(&line.path);
         let dst = root.join(rel);
         if Self::disk_matches_flat_file(&dst, f) { return Ok(()); }
@@ -1555,8 +1573,8 @@ impl Repo {
             if result.is_err() { let _ = fs::remove_file(tmp); }
             result
         };
-        let git = root.join(".git");
-        if git.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        if let Ok(git) = self.checked_git_dir(line, root)
+            && git.symlink_metadata().is_ok_and(|m| m.is_dir()) && same_fs_dev(parent, &git) {
             match publish(&git) {
                 Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
                 result => return Ok(result?),
@@ -1764,7 +1782,7 @@ impl Repo {
         }
         for (rel, f) in &new_files {
             if !old_files.get(rel).is_some_and(|of| Self::flat_file_same_content(of, f)) {
-                Self::write_flat_file(line, rel, f)?;
+                self.write_flat_file(line, rel, f)?;
             }
         }
         for gl in self.main_gitlink_dirs(line)? {
@@ -1823,7 +1841,7 @@ impl Repo {
             for d in dirs { fs::create_dir_all(root.join(d))?; }
         }
         new_files.par_iter().try_for_each(|(rel, f)| -> Result<()> {
-            if !fresh { return Self::write_flat_file(line, rel, f); }
+            if !fresh { return self.write_flat_file(line, rel, f); }
             f.write_to(&root.join(rel), true)?;
             Ok(())
         })?;
@@ -1871,7 +1889,7 @@ impl Repo {
         let heads_json = serde_json::to_string(reconciled_heads)?;
         self.db.write(|tx| {
             tx.execute(
-                "UPDATE lines SET pending_from_heads_json = NULL, write_activity_gen = write_activity_gen + 1
+                "UPDATE lines SET pending_from_heads_json = NULL, pending_git_only = 0, write_activity_gen = write_activity_gen + 1
                  WHERE name = ?1 AND layer_heads_json = ?2",
                 params![line_name, heads_json],
             )?;
@@ -1961,13 +1979,19 @@ impl Repo {
     }
 
     pub fn repair_pending_workspace_unlocked(&self, line_name: &str) -> Result<bool> {
-        let Some(raw) = self.read_pending_workspace_json(line_name)? else {
+        let Some((raw, git_only)) = self.db.query_opt(
+            "SELECT pending_from_heads_json, pending_git_only FROM lines WHERE name = ?1 AND pending_from_heads_json IS NOT NULL",
+            [line_name], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))? else {
             return Ok(false);
         };
         let from_heads: BTreeMap<String, String> = serde_json::from_str(&raw)
             .with_context(|| format!("parse pending_from_heads_json for line '{line_name}'"))?;
         if let Some(line) = self.get_line(line_name)? {
-            self.sync_line_workspace_from_trees(&line, &from_heads)?;
+            if git_only {
+                if self.vfs_offline(&line) || !Path::new(&line.path).is_dir() { bail!("cannot repair Git on offline line '{line_name}'"); }
+                self.check_no_staged_git_index_edits(&line, from_heads.get("main").map(String::as_str), false, false,
+                    line.layer_heads.get("main").map(String::as_str))?;
+            } else { self.sync_line_workspace_from_trees(&line, &from_heads)?; }
             if line.layer_heads.get(crate::layer::MAIN_LAYER) != from_heads.get(crate::layer::MAIN_LAYER) {
                 self.refresh_line_git_cas_unlocked(line_name, Some(from_heads.get(crate::layer::MAIN_LAYER).map(String::as_str)))?;
             }
@@ -1994,7 +2018,7 @@ impl Repo {
 
     /// Register a mounted live FUSE line row using the single canonical `insert_line_row` SQL.
     pub fn register_fuse_line(&self, line: &LineRecord) -> Result<()> {
-        if self.shared_git() { return self.persist_new_line_op("line_new", &format!("create line {}", line.name), line); }
+        if self.shared_git() { return self.persist_line(line, None); }
         self.db.write(|tx| self.insert_line_row(tx, line, None))?;
         self.finish_line_creation(line);
         Ok(())
@@ -2512,6 +2536,8 @@ impl Repo {
             }
         }
         let mut created = Vec::new();
+        // Keep the commit row, line heads and recovery marker in one transaction.
+        let mut git_rows = Vec::new();
         if (if self.shared_git() { self.common_git() } else { self.line_git_dir(&line) }).join("objects/info/alternates").symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
             bail!("refusing to commit: '{}' has symlinked Git alternates", line.path);
         }
@@ -2597,14 +2623,14 @@ impl Repo {
                         .or_else(|| line.layer_heads.get(crate::layer::MAIN_LAYER).and_then(|s| GitOid::from_hex(s).ok()))
                     })
                     .flatten();
-                let rec = self.create_git_layer_commit_from_entries(
-                    layer_name, &entries, parents, on_base, commit_msg,
+                let (rec, raw) = self.prepare_git_commit_record(
+                    layer_name, self.write_git_tree_from_entries(&entries)?, parents, on_base, commit_msg,
                     &author_name, &author_email, cid, None,
                     !remaining_conflicts.is_empty() || remaining_tree_conflict,
                 )?;
-                self.set_commit_conflict_paths(&rec.oid, &remaining_conflicts)?;
+                git_rows.push((created.len(), raw, remaining_conflicts));
                 if layer_name == crate::layer::MAIN_LAYER
-                    && let Some(ref_name) = &line.attached_ref { self.ensure_ref_admits_commit(ref_name, &rec.oid)?; }
+                    && let Some(ref_name) = &line.attached_ref { self.check_commit_protection(ref_name, &rec)?; }
                 line.layer_heads.insert(layer_name.clone(), rec.oid.clone());
                 created.push(rec);
                 continue;
@@ -2654,19 +2680,26 @@ impl Repo {
         let now = now_unix();
         let summary_msg = created.first().map_or(opts.message.as_str(), |c| c.message.lines().next().unwrap_or(""));
         let shared = self.shared_git();
-        if shared && snapping_main && self.common_git().join(format!("refs/heads/{line_name}.lock")).try_exists()? {
+        if shared && snapping_main && crate::git::validate_strict_git_ref_name(&format!("refs/heads/{line_name}")).is_ok()
+            && self.common_git().join(format!("refs/heads/{line_name}.lock")).try_exists()? {
             bail!("Git branch refs/heads/{line_name} is locked");
         }
         self.write_op("commit", &format!("commit on {line_name}: {summary_msg}"), |tx| {
+            for (index, raw, conflicts) in git_rows {
+                let rec = &created[index];
+                Self::insert_commit_row_tx(tx, rec, rec.message.as_bytes(), Some(&raw))?;
+                Self::set_commit_conflict_paths_tx(tx, &rec.oid, &conflicts)?;
+            }
             let changed = tx.execute(
                 "UPDATE lines SET layer_heads_json = ?1, change_id = ?2, dirty_paths_json = '[]', write_activity_at = ?5,
+                 pending_from_heads_json = CASE WHEN ?6 THEN ?4 END, pending_git_only = ?6,
                  write_activity_gen = write_activity_gen + 1 WHERE name = ?3 AND layer_heads_json = ?4",
                 params![
                     serde_json::to_string(&line.layer_heads)?,
                     line.change_id,
                     line_name,
                     orig_heads_json,
-                    activity.and_then(WriteActivity::to_db)
+                    activity.and_then(WriteActivity::to_db), snapping_main
                 ],
             )?;
             if changed != 1 { bail!("line '{line_name}' changed concurrently during commit; retry"); }
@@ -2683,6 +2716,7 @@ impl Repo {
         if snapping_main {
             let expected = (shared || opts.require_git_head_synced).then_some(orig_heads.get(crate::layer::MAIN_LAYER).map(String::as_str));
             self.refresh_line_git_cas_unlocked(line_name, expected)?;
+            self.clear_workspace_sync_pending(line_name, &line.layer_heads)?;
         }
         Ok(created)
     }
@@ -3387,7 +3421,7 @@ impl Repo {
                 Self::verify_ref_can_advance_tx(tx, "main", &ref_name, expected_main, &line.name)?;
             }
             cur_heads.insert("main".into(), new_oid.to_string());
-            tx.execute("UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]', pending_from_heads_json = ?2, write_activity_gen = write_activity_gen + 1 WHERE name = ?3",
+            tx.execute("UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]', pending_from_heads_json = ?2, pending_git_only = 0, write_activity_gen = write_activity_gen + 1 WHERE name = ?3",
                 params![serde_json::to_string(&cur_heads)?, old_heads_json, line.name])?;
             Self::upsert_ref_tx(tx, "main", &ref_name, new_oid, false, now)?;
             Ok(cur_heads)
@@ -3424,7 +3458,7 @@ impl Repo {
                 cache.record_tx(tx, new_oid, now, now)?;
             }
             cur_heads.insert("main".into(), new_oid.to_string());
-            tx.execute("UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]', pending_from_heads_json = ?2, write_activity_gen = write_activity_gen + 1 WHERE name = ?3",
+            tx.execute("UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]', pending_from_heads_json = ?2, pending_git_only = 0, write_activity_gen = write_activity_gen + 1 WHERE name = ?3",
                 params![serde_json::to_string(&cur_heads)?, cur_heads_json, line.name])?;
             if let (Some(summary), Some(before_json)) = (op_summary, before) {
                 let after_json = Self::snapshot_state_json_tx(tx)?;
@@ -3458,7 +3492,7 @@ impl Repo {
         let (now, line_ref) = (now_unix(), Self::line_attached_ref(&l2));
         self.write_op("stash_push", &format!("stash push {line_name}"), |tx| {
             let changed = tx.execute(
-                "UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]', pending_from_heads_json = ?2,
+                "UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]', pending_from_heads_json = ?2, pending_git_only = 0,
                  write_activity_gen = write_activity_gen + 1 WHERE name = ?3 AND layer_heads_json = ?4",
                 params![serde_json::to_string(&l2.layer_heads)?, stashed_heads_json, line_name, stashed_heads_json],
             )?;
@@ -3632,7 +3666,7 @@ impl Repo {
         for rel in &stash_changed {
             if let Some(leaf) = merged.get(rel) {
                 let flat = self.leaf_to_flat_file(leaf)?;
-                Self::write_flat_file(&line, rel, &flat)?;
+                self.write_flat_file(&line, rel, &flat)?;
             }
         }
 
@@ -4247,7 +4281,7 @@ impl Repo {
     }
 
     pub fn undo_expected(&self, expected_op_id: Option<&str>) -> Result<OpLogEntry> {
-        let cur_lines_vec = self.list_lines().unwrap_or_default();
+        let cur_lines_vec = self.list_lines()?;
         let current_heads_by_line: BTreeMap<String, BTreeMap<String, String>> = cur_lines_vec.iter().map(|l| (l.name.clone(), l.layer_heads.clone())).collect();
         let current_mount_kinds: BTreeMap<String, String> = cur_lines_vec.iter().map(|l| (l.name.clone(), l.mount_kind.clone())).collect();
 
@@ -4278,7 +4312,11 @@ impl Repo {
         // Sort alphabetically by line name so multi-line workspace locks follow the same canonical
         // order as `lock_line_creation` and `atomic_merge_with_warm_cache_cas`.
         pre_lines.sort_by(|a, b| a.name.cmp(&b.name));
-        let (mut ws_locks, empty_heads) = (Vec::new(), BTreeMap::new());
+        let removed: Vec<_> = cur_lines_vec.iter().filter(|l| !pre_lines.iter().any(|p| l.name == p.name)).collect();
+        let names: BTreeSet<_> = pre_lines.iter().filter(|l| current_heads_by_line.get(&l.name) != Some(&l.layer_heads))
+            .chain(removed.iter().copied()).map(|l| &l.name).collect();
+        let ws_locks = names.into_iter().map(|n| self.lock_line_workspace(n)).collect::<Result<Vec<_>>>()?;
+        let empty_heads = BTreeMap::new();
         for l in &pre_lines {
             let prev_opt = current_heads_by_line.get(&l.name);
             if prev_opt.is_none_or(|p| p != &l.layer_heads) {
@@ -4319,19 +4357,14 @@ impl Repo {
                 if prev_opt.is_some() && self.vfs_offline(l) {
                     bail!("cannot undo on offline LayrFS line '{}'; start `layr host` first", l.name);
                 }
-                ws_locks.push(self.lock_line_workspace(&l.name)?);
                 self.check_tree_transition_safe(l, prev_opt.unwrap_or(&empty_heads), &l.layer_heads)?;
             }
         }
 
-        let removed: Vec<_> = cur_lines_vec.iter().filter(|l| !pre_lines.iter().any(|p| l.name == p.name)).collect();
         if self.shared_git() {
-            for l in &removed {
-                ws_locks.push(self.lock_line_workspace(&l.name)?);
-                self.check_line_git_head_synced(l)?;
-            }
+            for l in &removed { self.check_line_git_head_synced(l)?; }
         }
-        let (entry, lines, sync_from_by_line, main_refs_changed, removed_main_refs, undone_owned) = self.db.write(|tx| {
+        let (entry, lines, sync_from_by_line, main_refs_changed, removed_main_refs, undone_owned) = self.with_worktree_rollback(|changes| self.db.write(|tx| {
             let (seq, op_id, kind, summary, before_json, after_json, created_at) = Self::read_latest_op_row(tx)?.ok_or_else(|| anyhow!("nothing to undo (op_log is empty)"))?;
             let must_match = expected_op_id.unwrap_or(&pre_op_id);
             if op_id != must_match { bail!("refused undo: latest op_id is '{op_id}' ({summary}), expected '{must_match}' (another operation ran concurrently; retry or check `layr undo --log`)"); }
@@ -4342,6 +4375,8 @@ impl Repo {
             let expected_line_heads: BTreeMap<String, BTreeMap<String, String>> = expected_lines.iter().map(|l| (l.name.clone(), l.layer_heads.clone())).collect();
             let cur_line_heads: BTreeMap<String, BTreeMap<String, String>> = tx.prepare("SELECT name, layer_heads_json FROM lines")?.query_map([], |r| Ok((r.get::<_, String>(0)?, serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default())))?.collect::<rusqlite::Result<_>>()?;
             if cur_line_heads != expected_line_heads || cur_line_heads != current_heads_by_line { bail!("refused undo: lines diverged since op '{op_id}' (another line update occurred)"); }
+            let git_only: HashSet<String> = tx.prepare("SELECT name FROM lines WHERE pending_git_only")?
+                .query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             let existing_pending: BTreeMap<String, String> = tx.prepare("SELECT name, pending_from_heads_json FROM lines WHERE pending_from_heads_json IS NOT NULL")?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<_>>()?;
             if before_json != pre_before_json { bail!("refused undo: snapshot changed during workspace checks"); }
             let mut lines = pre_lines;
@@ -4378,16 +4413,23 @@ impl Repo {
                     else { let prev = current_heads_by_line.get(&l.name).cloned(); sync_from.insert(l.name.clone(), prev.clone()); prev.as_ref().map(serde_json::to_string).transpose()? }
                 } else { existing_pending.get(&l.name).cloned() };
                 self.insert_line_row(tx, l, pending.as_deref())?;
+                if !changed && git_only.contains(&l.name) { tx.execute("UPDATE lines SET pending_git_only = 1 WHERE name = ?1", [&l.name])?; }
             }
             tx.execute("DELETE FROM op_log WHERE seq = ?1", params![seq])?;
             if self.shared_git() {
-                for l in &removed { self.release_worktree(l, l.layer_heads.get("main").map(String::as_str), true)?; }
+                for &l in &removed {
+                    self.release_worktree(l, l.layer_heads.get("main").map(String::as_str), false)?;
+                    changes.push(crate::git_store::WorktreeUndo::Reattach(l.clone()));
+                }
                 for l in &lines {
-                    if l.is_attached && !current_heads_by_line.contains_key(&l.name) { self.reattach_worktree(l)?; }
+                    if l.is_attached && !current_heads_by_line.contains_key(&l.name) {
+                        self.reattach_worktree(l)?;
+                        changes.push(crate::git_store::WorktreeUndo::Release(l.clone()));
+                    }
                 }
             }
             Ok((OpLogEntry { seq, op_id, kind, summary, created_at }, lines, sync_from, main_refs_changed, removed_main_refs, undone_owned))
-        })?;
+        }))?;
 
         let removed_sets: Vec<(String, HashSet<String>)> = removed_main_refs.into_iter().map(|(n, o)| (n, HashSet::from([o]))).collect();
         let mut unchanged_refs = Vec::new();
@@ -4425,9 +4467,10 @@ impl Repo {
         self.mirror_refs_in_lines(&[MAIN_REF], &[]);
     }
 
-    /// Mirror moved main-layer refs that every line's `.git` shows: `main` and `refs/remotes/*`.
+    /// Legacy mirrors expose only the main-layer refs that every line's `.git` shows: `main` and `refs/remotes/*`.
     pub fn mirror_moved_main_refs<S: AsRef<str>>(&self, names: &[S]) {
-        let names: Vec<&str> = names.iter().map(AsRef::as_ref).filter(|n| *n == MAIN_REF || n.starts_with("refs/remotes/")).collect();
+        let shared = self.shared_git();
+        let names: Vec<&str> = names.iter().map(AsRef::as_ref).filter(|n| shared || *n == MAIN_REF || n.starts_with("refs/remotes/")).collect();
         if !names.is_empty() { self.mirror_refs_in_lines(&names, &[]); }
     }
 
@@ -4463,24 +4506,6 @@ impl Repo {
         let _lock = self.lock_line_workspace(line_name)?;
         let Some(line) = self.get_line(line_name)? else { return Ok(()) };
         self.sync_line_refs_unlocked(&line, names, removed, false, extra_old)
-    }
-
-    pub(crate) fn linked_worktree_heads(dg: &Path) -> Result<HashSet<String>> {
-        let wt_dir = dg.join("worktrees");
-        let rd = match fs::read_dir(&wt_dir) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
-            Err(e) => return Err(e).with_context(|| format!("cannot read {}", wt_dir.display())),
-        };
-        let mut heads = HashSet::new();
-        for entry in rd {
-            let entry = entry.with_context(|| format!("cannot read {}", wt_dir.display()))?;
-            if !entry.file_type()?.is_dir() { continue; }
-            let hp = entry.path().join("HEAD");
-            let raw = fs::read_to_string(&hp).with_context(|| format!("cannot read {}", hp.display()))?;
-            if let Some(r) = raw.trim().strip_prefix("ref: ") { heads.insert(r.to_owned()); }
-        }
-        Ok(heads)
     }
 
     fn main_ref_oid<'a>(rs: &'a [RefRecord], name: &str) -> Option<&'a str> {

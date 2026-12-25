@@ -15,6 +15,7 @@ use std::process::{Command, Stdio};
 
 pub(crate) fn clean_git_cmd() -> Command {
     let mut cmd = Command::new("git");
+    cmd.args(["-c", "core.fsmonitor=false"]);
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("GIT_") { cmd.env_remove(k); }
     }
@@ -40,7 +41,7 @@ pub(crate) const INDEX_SYNCED_MARKER: &str = "layr-index-synced";
 
 pub(crate) fn clean_git_in(dot_git_dir: &Path) -> Command {
     let mut cmd = clean_git_cmd();
-    cmd.current_dir(dot_git_dir).args(["--no-replace-objects", "-c", "core.fsmonitor=false"]).arg("--git-dir").arg(dot_git_dir);
+    cmd.current_dir(dot_git_dir).arg("--no-replace-objects").arg("--git-dir").arg(dot_git_dir);
     cmd
 }
 
@@ -415,7 +416,7 @@ pub(crate) fn sync_index(
             }
             if line_dir != dot_git_dir {
                 let ui_out = clean_git_cmd().current_dir(if line_dir.is_dir() { line_dir } else { dot_git_dir })
-                    .args(["--no-replace-objects", "-c", "core.fsmonitor=false"])
+                    .arg("--no-replace-objects")
                     .arg("--git-dir")
                     .arg(dot_git_dir)
                     .arg("--work-tree")
@@ -1073,15 +1074,64 @@ pub(crate) fn detach_and_delete(dg: &Path, id: &str, branch: &str, old: &str) ->
     update_refs_inner(dg, [(branch, None, old)].into_iter(), true, Some(format!("update {head} {oid} {oid}\n")))
 }
 
+pub(crate) fn detach_head(dir: &Path, branch: &str, tip: &str, old: Option<&str>) -> Result<()> {
+    if old.is_some() { return update_branch_ref_cas(dir, "HEAD", tip, old); }
+    // Git rejects a zero-OID CAS against a dangling symref. Hold its actual
+    // HEAD lock and compare the symbolic target before replacing it.
+    let lock = dir.join("HEAD.lock");
+    let head = dir.join("HEAD");
+    let mut file = fs::File::create_new(&lock)?;
+    let result = (|| -> Result<()> {
+        if fs::read_to_string(&head)?.trim().strip_prefix("ref:").map(str::trim) != Some(branch) {
+            bail!("Git HEAD moved before detaching {branch}");
+        }
+        writeln!(file, "{}", GitOid::from_hex(tip)?)?;
+        drop(file);
+        fs::rename(&lock, head)?;
+        Ok(())
+    })();
+    if result.is_err() { let _ = fs::remove_file(lock); }
+    result
+}
+
 pub(crate) fn reattach_head(dir: &Path, id: &str, branch: &str, oid: Option<&str>) -> Result<()> {
     validate_strict_git_ref_name(branch)?;
-    let old = match oid {
-        Some(oid) => format!("oid {}", GitOid::from_hex(oid)?),
-        None => format!("ref refs/layr/unborn/{id}"),
+    let common = dir.parent().and_then(Path::parent).context("missing common Git directory")?;
+    for (base, name) in [(common, branch), (dir, "HEAD")] {
+        for path in [name, &format!("logs/{name}")] {
+            crate::Repo::ensure_no_symlink_ancestors(base, path)?;
+            if base.join(path).symlink_metadata().is_ok_and(|m| !m.is_file()) { bail!("invalid Git path {path}"); }
+        }
+    }
+    let expected = match oid {
+        Some(oid) => GitOid::from_hex(oid)?.to_string(),
+        None => format!("ref: refs/layr/unborn/{id}"),
     };
-    let command = format!("symref-update HEAD {branch} {old}\n");
-    let edits = oid.map(|o| (branch, Some(o), ""));
-    update_refs_inner(dir, edits.into_iter(), true, Some(command))
+    let verify = || -> Result<()> {
+        if fs::read_to_string(dir.join("HEAD"))?.trim() != expected { bail!("Git HEAD moved before reattach"); }
+        Ok(())
+    };
+    verify()?;
+    if let Some(old) = oid {
+        update_refs(common, [(branch, Some(old), "")].into_iter())?;
+    } else if resolve_git_head_checked(dir)?.is_some() || resolve_git_ref_oid(common, branch).is_some() {
+        bail!("cannot restore unborn branch {branch}");
+    }
+    let result = verify().and_then(|_| set_symbolic_head(dir, branch));
+    if let Err(e) = result {
+        if let Some(old) = oid {
+            update_refs(common, [(branch, None, old)].into_iter())
+                .with_context(|| format!("{e:#}; also failed to roll back {branch}"))?;
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub(crate) fn set_symbolic_head(dir: &Path, target: &str) -> Result<()> {
+    let out = clean_git_in(dir).args(["-c", "core.hooksPath=/dev/null", "symbolic-ref", "HEAD", target]).output()?;
+    if !out.status.success() { bail!("cannot set HEAD to {target}: {}", String::from_utf8_lossy(&out.stderr)); }
+    Ok(())
 }
 
 fn update_refs_inner<'a>(

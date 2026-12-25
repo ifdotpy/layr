@@ -1042,8 +1042,8 @@ fn update_macos_fskit_manifest_heads(
     }, || Ok(()))
 }
 
-pub fn delete_with_fskit_manifest(repo: &Repo, line_name: &str) -> Result<Option<(String, std::collections::HashSet<String>)>> {
-    let delete = || repo.line_delete_returning_ref(line_name, true);
+pub fn delete_with_fskit_manifest(repo: &Repo, line_name: &str, force: bool) -> Result<Option<(String, std::collections::HashSet<String>)>> {
+    let delete = || repo.delete_checked_line(line_name, force);
     if !repo.project_dir.join("layrfs2-project.json").try_exists()? { return delete(); }
     edit_fskit_lines(&repo.home, &repo.project, |lines| {
         let before = lines.len();

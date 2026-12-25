@@ -32,11 +32,12 @@ pub fn cmd_init(ctx: &CliCtx, name: Option<String>, from_git: Option<PathBuf>) -
     crate::host_vfs::ensure_fskit_manifest(&repo)?;
     let main_line = repo.get_line(layr_core::MAIN_LAYER)?.ok_or_else(|| anyhow!("main line missing after init"))?;
     if let (Some(git_src), Some(guard)) = (from_git, guard) {
-        let git_dir = if git_src.join(".git").is_dir() { git_src.join(".git") } else { git_src.clone() };
+        let worktree = git_src.join(".git").try_exists()?;
+        let git_dir = if worktree { layr_core::resolve_line_git_dir(&git_src)? } else { git_src.clone() };
         if !git_dir.is_dir() { bail!("git repository not found at {}", git_src.display()); }
         let oid = repo.import_new_project_from_git(&git_dir, "HEAD", &guard)?;
         guard.commit();
-        let (uncommitted, gitignored) = if git_src.join(".git").is_dir() { scan_git_working_tree_unimported(&git_src) } else { (Vec::new(), Vec::new()) };
+        let (uncommitted, gitignored) = if worktree { scan_git_working_tree_unimported(&git_src) } else { (Vec::new(), Vec::new()) };
         if ctx.json {
             return ctx.emit_json(&serde_json::json!({
                 "project": project_name, "path": main_line.path, "imported_oid": oid.to_hex(),
@@ -819,6 +820,7 @@ pub(crate) fn execute_land(
     // Check destination HEAD drift BEFORE `-m` auto-snap so a drifted target never leaves an
     // orphaned commit on the source line.
     if !queue && !extra.preview {
+        repo.repair_pending_workspace(&merge_dest_line)?;
         repo.check_rev_git_head_synced(Some(&line), &merge_dest_line)?;
     }
     // Composite `-m`: auto-snapshot dirty `main` changes on the active line before landing/queueing.
@@ -829,6 +831,7 @@ pub(crate) fn execute_land(
         }
     }
     let rev_expr = rev.as_deref().unwrap_or("@");
+    if !extra.preview { repo.repair_pending_workspace(rev.as_deref().unwrap_or(&line))?; }
     if queue {
         let check_queue_range = |target_ref_name: &str, head_oid: &str| -> Result<()> {
             let target_oid = repo.get_ref("main", target_ref_name)?.map(|r| r.target_oid);
@@ -1073,7 +1076,7 @@ pub fn cmd_rebase(ctx: &CliCtx, onto: String, stop_on_conflicts: Option<bool>) -
     let (repo, line) = (ctx.open_repo()?, ctx.active_line());
     let stop = stop_rebase_on_conflicts(&repo, &line, stop_on_conflicts)?;
     let onto_oid = repo.resolve_single_rev(Some(&line), "main", &onto)?.ok_or_else(|| anyhow!("cannot resolve '{onto}'"))?;
-    let res = repo.rebase_with(&line, &onto_oid, stop).map_err(|e| emit_conflict_stop(ctx, e))?;
+    let res = repo.rebase_with(&line, &onto, stop).map_err(|e| emit_conflict_stop(ctx, e))?;
     if ctx.json { return emit_unstopped_json(ctx, &res); }
     if res.base_oid.is_none() { // only when the line already contains `onto`
         println!("Already up to date: line '{line}' already contains {onto} ({}); head stays at {}", short_oid(&onto_oid), short_oid(&res.commit_oid));
@@ -1417,7 +1420,7 @@ fn close_line_checked_at_tip(
     let native = lr.mount_kind != "fuse";
     if native && !has_legacy_view(repo, &lr)? {
         if !force { repo.check_line_clean_for_delete_unlocked(name)?; }
-        let pruned = repo.line_delete_returning_ref(name, true)?;
+        let pruned = repo.delete_checked_line(name, force)?;
         drop(ws_lock);
         repo.prune_closed_line_ref(pruned);
         crate::host_vfs::trigger_trash_reap(&ctx.home);
@@ -1492,7 +1495,7 @@ fn close_line_checked_at_tip(
             format!("line '{name}' was detached and is now offline; restart `layr host` to remount it or pass --force")
         })?;
     }
-    let pruned = crate::host_vfs::delete_with_fskit_manifest(repo, name)?;
+    let pruned = crate::host_vfs::delete_with_fskit_manifest(repo, name, force)?;
     drop(ws_lock);
     repo.prune_closed_line_ref(pruned);
     crate::host_vfs::trigger_trash_reap(&ctx.home);
@@ -1583,6 +1586,9 @@ fn create_live_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, Str
             // A lost or timed-out response may leave this state mounted. Never remove
             // backing dirs or recurse through a potentially live mountpoint.
             owned.disarm();
+            if repo.shared_git() {
+                fs::remove_dir_all(&git).with_context(|| format!("{e:#}; could not remove {}", git.display()))?;
+            }
             return Err(e);
         }
     };

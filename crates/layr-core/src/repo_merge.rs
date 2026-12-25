@@ -464,8 +464,14 @@ impl Repo {
 
     pub(crate) fn set_commit_conflict_paths(&self, commit_oid: &str, paths: &[String]) -> Result<()> {
         if paths.is_empty() { return Ok(()); }
-        let json = serde_json::to_string(paths)?;
-        self.db.write(|tx| { tx.execute("UPDATE commits SET conflict_paths_json = ?1 WHERE oid = ?2", params![json, commit_oid])?; Ok(()) })
+        self.db.write(|tx| Self::set_commit_conflict_paths_tx(tx, commit_oid, paths))
+    }
+
+    pub(crate) fn set_commit_conflict_paths_tx(tx: &rusqlite::Transaction<'_>, commit_oid: &str, paths: &[String]) -> Result<()> {
+        if !paths.is_empty() {
+            tx.execute("UPDATE commits SET conflict_paths_json = ?1 WHERE oid = ?2", params![serde_json::to_string(paths)?, commit_oid])?;
+        }
+        Ok(())
     }
 
     pub(crate) fn get_commit_conflict_paths(&self, commit_oid: &str) -> Result<Vec<String>> {
@@ -690,7 +696,7 @@ impl Repo {
             Self::validate_workspace_rel_path(root, rel)?;
             if nf.is_gitlink() { fs::create_dir_all(root.join(rel))?; continue; }
             let flat = self.leaf_to_flat_file(nf)?;
-            Self::write_flat_file(line, rel, &flat)?;
+            self.write_flat_file(line, rel, &flat)?;
         }
         Ok(())
     }

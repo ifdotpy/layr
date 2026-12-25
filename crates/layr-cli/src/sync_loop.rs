@@ -385,6 +385,7 @@ fn fast_forward_clean_lines(repo: &Repo) -> Result<()> {
     let (lines, layers, unlocked) = (repo.list_lines()?, repo.list_layers()?, repo.layer_keys().unwrap_or_default());
     for line in lines {
         let (line_path, is_lazy) = (Path::new(&line.path), line.mount_kind == "lazy");
+        if line.pending_workspace_op && repo.repair_pending_workspace(&line.name).is_err() { continue; }
         let mut new_heads = line.layer_heads.clone();
         let mut try_ff = |layer: &str, ref_name: &str, check_readable: bool| -> Result<()> {
             let Some(r) = repo.get_ref(layer, ref_name)? else { return Ok(()); };
@@ -418,17 +419,7 @@ fn fast_forward_clean_lines(repo: &Repo) -> Result<()> {
                 continue;
             }
             let old_heads = std::mem::replace(&mut cur.layer_heads, new_heads);
-            if !is_lazy && line_path.is_dir() { repo.sync_line_workspace_from_trees(&cur, &old_heads)?; }
-            repo.db.write(|tx| {
-                tx.execute(
-                    "UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]' WHERE name = ?2",
-                    rusqlite::params![serde_json::to_string(&cur.layer_heads)?, cur.name],
-                )?;
-                Ok(())
-            })?;
-            if !is_lazy && line_path.is_dir() && cur.layer_heads.get("main") != old_heads.get("main") {
-                repo.refresh_line_git_cas_unlocked(&cur.name, Some(old_heads.get("main").map(String::as_str)))?;
-            }
+            repo.advance_clean_line_unlocked(&cur, &old_heads, !is_lazy && line_path.is_dir())?;
         }
     }
 
@@ -451,6 +442,31 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn fast_forward_retries_git_without_another_remote_move() -> Result<()> {
+        let home = tmp_home("ff-index");
+        let repo = Repo::init(&home, "demo")?;
+        let main = repo.project_dir.join("lines/main");
+        fs::write(main.join("file"), "base")?;
+        repo.commit("main", CommitOptions { message: "base".into(), ..Default::default() })?;
+        let sibling = repo.line_new("other", None, None)?;
+        fs::write(Path::new(&sibling.path).join("file"), "next")?;
+        let tip = repo.commit("other", CommitOptions { message: "next".into(), ..Default::default() })?[0].oid.clone();
+        repo.set_ref("main", "refs/heads/main", &tip, false)?;
+        let lock = layr_core::resolve_line_git_dir(&main)?.join("index.lock");
+        fs::write(&lock, "busy")?;
+        assert!(fast_forward_clean_lines(&repo).is_err());
+        assert!(repo.has_pending_workspace_op("main")?);
+        fs::remove_file(lock)?;
+        fs::write(main.join("file"), "later")?;
+        fast_forward_clean_lines(&repo)?;
+        assert!(!repo.has_pending_workspace_op("main")?);
+        repo.check_line_git_head_synced(&repo.get_line("main")?.unwrap())?;
+        assert_eq!(fs::read_to_string(main.join("file"))?, "later");
+        fs::remove_dir_all(home)?;
+        Ok(())
     }
 
     #[test]

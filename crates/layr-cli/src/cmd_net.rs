@@ -705,21 +705,10 @@ pub fn cmd_pull(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> R
             repo.check_line_git_head_synced(&line)?;
             let can_advance = is_lazy || repo.workspace_changes_unlocked(&line)?.values().all(Vec::is_empty);
             if can_advance {
-                let expected_old = (!is_lazy).then(|| line.layer_heads.get("main").cloned()).flatten();
                 let old_heads = if is_lazy { std::collections::BTreeMap::new() } else { line.layer_heads.clone() };
                 for (lname, oid) in updates { line.layer_heads.insert(lname, oid); }
                 if is_lazy { line.layer_heads.retain(|l, o| repo.is_layer_head_readable(l, o)); }
-                repo.sync_line_workspace_from_trees(&line, &old_heads)?;
-                repo.db.write(|tx| {
-                    tx.execute(
-                        "UPDATE lines SET layer_heads_json = ?1, mount_kind = CASE WHEN mount_kind = 'lazy' THEN 'native' ELSE mount_kind END, dirty_paths_json = '[]' WHERE name = ?2",
-                        rusqlite::params![serde_json::to_string(&line.layer_heads)?, line_name],
-                    )?;
-                    Ok(())
-                })?;
-                if line.layer_heads.get("main") != old_heads.get("main") {
-                    repo.refresh_line_git_cas_unlocked(&line_name, Some(expected_old.as_deref()))?;
-                }
+                repo.advance_clean_line_unlocked(&line, &old_heads, true)?;
             } else if !ctx.json {
                 eprintln!("Note: line '{line_name}' has uncommitted changes; fetched refs updated without advancing working copy.");
             }

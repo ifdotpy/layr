@@ -304,6 +304,19 @@ impl Repo {
         if gm.file_type().is_symlink() || !gm.is_dir() || (!self.shared_git() && dg.join("commondir").try_exists()?) { bail!("{} is not a plain Layr Git mirror", dg.display()); }
         let head = dg.join("HEAD");
         if !fs::symlink_metadata(&head).is_ok_and(|m| m.is_file()) { bail!("{} is not a plain file", head.display()); }
+        if self.shared_git() {
+            let root = dir.canonicalize()?;
+            for entry in fs::read_dir(self.common_git().join("worktrees"))? {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() || entry.path() == dg { continue; }
+                let back = entry.path().join("gitdir");
+                if !back.symlink_metadata()?.is_file() { bail!("invalid linked worktree {}", back.display()); }
+                let location = entry.path().join(fs::read_to_string(back)?.trim());
+                if location.starts_with(dir) || location.canonicalize().is_ok_and(|p| p.starts_with(&root)) {
+                    bail!("it has linked Git worktrees in {}", entry.path().display());
+                }
+            }
+        }
         match fs::read_dir(dg.join("worktrees")) {
             Ok(mut rd) => if rd.next().is_some() { bail!("it has linked Git worktrees in {}", dg.join("worktrees").display()); },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -395,7 +408,13 @@ impl Repo {
             let e = anyhow!(e).context(format!("move {} to {}", managed.display(), target.display()));
             return Err(match undo { Ok(()) => e, Err(u) => e.context(format!("also failed to restore the line row: {u:#}")) });
         }
-        self.relink_worktree(&line, &target)?;
+        if let Err(e) = self.relink_worktree(&line, &target) {
+            fs::rename(&target, &managed).with_context(|| format!("{e:#}; also failed to move {} back", target.display()))?;
+            self.db.write(|tx| Self::reinsert_archived_row_tx(tx, name, None))
+                .with_context(|| format!("{e:#}; also failed to restore line {name}"))?;
+            self.relink_worktree(&line, &managed).with_context(|| format!("{e:#}; also failed to restore Git link"))?;
+            return Err(e);
+        }
         drop(barrier);
         drop(moves);
         self.get_archived_line(name)?.context("archived row vanished")
@@ -492,7 +511,7 @@ impl Repo {
         let line = self.get_line(name)?.context("restored row vanished")?;
         let dg = self.line_git_dir(&line);
         if !self.sync_git_alternates_if_stale(&dg) { eprintln!("warning: restored line '{name}', but its Git alternates could not be refreshed"); }
-        if self.shared_git() { return Ok(line); }
+        if self.shared_git() { self.sync_line_cache_excludes(&line); return Ok(line); }
         self.sync_git_dir_remotes(&dg);
         self.finish_line_creation(&line);
         if let Err(e) = self.sync_line_refs_unlocked(&line, &[], &[], false, None) {

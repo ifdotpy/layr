@@ -206,14 +206,18 @@ mod tests {
         std::fs::write(main.join("a.txt"), "2").unwrap();
         let c2 = commit_layer(&repo, "main", "two", None)[0].oid.clone();
         let name = "refs/remotes/studio/main";
+        let names = [name, "refs/tags/build", "refs/heads/peer-branch"];
         let push = |oid: &str| protocol::ProjectPushRequest {
-            refs: vec![layr_core::RefRecord { layer: "main".into(), name: name.into(), target_oid: oid.into(), immutable: false, updated_at: 1 }],
+            refs: names.map(|n| layr_core::RefRecord { layer: "main".into(), name: n.into(), target_oid: oid.into(), immutable: false, updated_at: 1 }).into(),
             ..Default::default()
         };
         for oid in [&c1, &c2] {
             protocol::apply_project_meta_checked(&repo, &push(oid), None, "test").unwrap();
-            let out = std::process::Command::new("git").current_dir(&main).args(["rev-parse", name]).output().unwrap();
-            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), oid.as_str());
+            for n in names {
+                let out = std::process::Command::new("git").current_dir(&main).args(["rev-parse", n]).output().unwrap();
+                assert!(out.status.success(), "{n}");
+                assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), oid.as_str());
+            }
             assert_eq!(repo.resolve_single_rev(Some("main"), "main", "studio/main").unwrap().as_deref(), Some(oid.as_str()));
         }
     }
