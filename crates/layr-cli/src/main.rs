@@ -498,7 +498,7 @@ struct PairArgs {
 struct SweepArgs {
     /// Deprecated positional cache name (no-op; run state is swept project-wide)
     name: Option<String>,
-    /// List what would be removed; remove nothing
+    /// List what would be removed or scanned; change nothing
     #[arg(long)]
     dry_run: bool,
     /// Keep run state younger than this many seconds
@@ -598,7 +598,7 @@ enum SysCmd {
         #[arg(long)]
         max_cache_gb: Option<u64>,
     },
-    /// Remove state left by finished runs
+    /// Remove state left by finished runs and record activity of lines never scanned
     Sweep(SweepArgs),
     /// Show build-cache and action-cache stats
     Stats,
@@ -1483,7 +1483,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 grace_secs,
                 max_cache_gb,
             } => cmd_net::cmd_gc(&ctx, stats, grace_secs, max_cache_gb)?,
-            SysCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(&ctx, s.name, s.dry_run, s.grace_secs, s.trash_only)?,
+            SysCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(&ctx, s.name, s.dry_run, s.grace_secs, s.trash_only, true)?,
             SysCmd::Stats => cmd_collab::cmd_cache_stats(&ctx)?,
             SysCmd::Doctor => cmd_net::cmd_doctor(&ctx)?,
             SysCmd::Config { sub } => match sub {
@@ -1576,7 +1576,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             CacheCmd::Warm { name } => cmd_collab::cmd_cache_warm(&ctx, name)?,
             CacheCmd::FetchWarm(args) => cmd_collab::cmd_cache_fetch_warm(&ctx, args)?,
             CacheCmd::Stats => cmd_collab::cmd_cache_stats(&ctx)?,
-            CacheCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(&ctx, s.name, s.dry_run, s.grace_secs, s.trash_only)?,
+            CacheCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(&ctx, s.name, s.dry_run, s.grace_secs, s.trash_only, false)?,
             CacheCmd::Clean => cmd_collab::cmd_cache_clean(&ctx)?,
             CacheCmd::Gc { max_gb, reachable: _, dry_run } => cmd_collab::cmd_cache_gc(&ctx, max_gb, dry_run)?,
             CacheCmd::Cc { args } => return cmd_collab::cmd_cache_cc(&ctx, args),

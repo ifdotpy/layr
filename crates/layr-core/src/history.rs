@@ -4,7 +4,7 @@
 //! and the in-process MCP server (`layr_show`, `layr_blame`, `layr_status`, `layr_why`).
 
 use crate::layer::LayerRouter;
-use crate::model::{CommitRecord, LineRecord};
+use crate::model::{CommitRecord, LineRecord, WriteActivity};
 use crate::repo_merge::{GitTreeLeaf, WorkspaceProbe};
 use crate::repo::Repo;
 use anyhow::{anyhow, bail, Context, Result};
@@ -1090,6 +1090,7 @@ impl Repo {
                 }
             }
             if hits.is_empty() { continue; }
+            let mut unrecorded = false;
             let mut activity = line.created_at.max(probe.latest_dirty_mtime);
             if !all_overlaps && !probe.uncertain_dirty && activity < stale_before {
                 let mut ts_stmt = query.conn.prepare_cached("SELECT timestamp FROM commits WHERE oid = ?1")?;
@@ -1101,20 +1102,15 @@ impl Repo {
             }
             if !all_overlaps && !probe.uncertain_dirty && activity < stale_before {
                 // Check non-overlapping dirty files before declaring the whole sibling inactive >7d.
+                // A native line's own scans record them (`write_activity_at`), so this costs no sibling
+                // workspace walk. A line with no trusted record stays visible.
                 if let Some(live_paths) = &dirty {
                     if !live_paths.is_empty() { probe.uncertain_dirty = true; }
                 } else if line.mount_kind == "native" && root.is_dir() {
-                    match self.status_fast_native(line) {
-                        Ok((_, extra_dirty)) => {
-                            for rel in extra_dirty {
-                                let full = root.join(&rel);
-                                match full.symlink_metadata() {
-                                    Ok(m) => probe.note_meta(root, &m),
-                                    Err(_) => probe.note_closest_ancestor(root, &full),
-                                }
-                            }
-                        }
-                        Err(_) => probe.uncertain_dirty = true,
+                    match line.write_activity {
+                        WriteActivity::Untrusted => probe.uncertain_dirty = true,
+                        WriteActivity::Recorded(at) => probe.latest_dirty_mtime = probe.latest_dirty_mtime.max(at),
+                        WriteActivity::Unrecorded => (probe.uncertain_dirty, unrecorded) = (true, true),
                     }
                 }
                 activity = activity.max(probe.latest_dirty_mtime);
@@ -1122,6 +1118,7 @@ impl Repo {
             if !all_overlaps && !probe.uncertain_dirty && activity < stale_before {
                 st.stale_overlap_lines.push(line.name.clone());
             } else {
+                if unrecorded && activity < stale_before { st.unrecorded_overlap_lines.push(line.name.clone()); }
                 for (path, source) in hits {
                     st.overlaps.entry(path.to_owned()).or_default().push(line.name.clone());
                     if source == WhoElseSource::Unlanded {

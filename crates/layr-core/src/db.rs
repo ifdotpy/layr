@@ -203,7 +203,9 @@ CREATE TABLE IF NOT EXISTS lines (
     pending_from_heads_json TEXT,
     storage_id TEXT,
     is_attached INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    write_activity_at INTEGER,
+    write_activity_gen INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS cache_entries (
@@ -322,7 +324,7 @@ CREATE TABLE IF NOT EXISTS stat_cache (
 );
 "#;
 
-const CURRENT_SCHEMA_VERSION: i32 = 20;
+const CURRENT_SCHEMA_VERSION: i32 = 21;
 
 impl ProjectDb {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -617,6 +619,8 @@ impl ProjectDb {
                 ("changes", "queue_seq", "ALTER TABLE changes ADD COLUMN queue_seq INTEGER"),
                 ("changes", "updated_ms", "ALTER TABLE changes ADD COLUMN updated_ms INTEGER NOT NULL DEFAULT 0"),
                 ("changes", "expect_ms", "ALTER TABLE changes ADD COLUMN expect_ms INTEGER NOT NULL DEFAULT 0"),
+                ("lines", "write_activity_at", "ALTER TABLE lines ADD COLUMN write_activity_at INTEGER"),
+                ("lines", "write_activity_gen", "ALTER TABLE lines ADD COLUMN write_activity_gen INTEGER NOT NULL DEFAULT 0"),
             ];
             if !has_col("run_logs", "run_id")? {
                 tx.execute_batch("ALTER TABLE run_logs ADD COLUMN run_id TEXT;
@@ -802,6 +806,34 @@ mod tests {
         let kept: Vec<String> = db.query_vec("SELECT commit_oid FROM cache_entries ORDER BY commit_oid", [], |r| r.get(0)).unwrap();
         assert_eq!(kept, vec!["c2", "c3"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A schema-20 database gains `lines.write_activity_at` and `write_activity_gen` on open: the
+    /// version advances and old rows read them as NULL ("never recorded") and generation 0, with both
+    /// `open` and `open_existing`.
+    #[test]
+    fn schema_20_lines_gain_null_write_activity_on_open() {
+        for existing in [false, true] {
+            let dir = std::env::temp_dir().join(format!("layr-db-activity-{}", rand::random::<u64>()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db_path = dir.join("meta.sqlite");
+            drop(ProjectDb::open(&db_path).unwrap());
+            Connection::open(&db_path).unwrap().execute_batch(
+                "ALTER TABLE lines DROP COLUMN write_activity_at;
+                 ALTER TABLE lines DROP COLUMN write_activity_gen;
+                 INSERT INTO lines(name, path, layer_heads_json, change_id, created_at) VALUES('old', '/old', '{}', 'c', 1);
+                 PRAGMA user_version = 20;",
+            ).unwrap();
+            let db = if existing { ProjectDb::open_existing(&db_path) } else { ProjectDb::open(&db_path) }.unwrap();
+            let conn = Connection::open(db.path()).unwrap();
+            let ver: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+            assert_eq!(ver, CURRENT_SCHEMA_VERSION);
+            let (at, generation): (Option<i64>, i64) = conn.query_row(
+                "SELECT write_activity_at, write_activity_gen FROM lines WHERE name = 'old'", [], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            assert_eq!((at, generation), (None, 0), "existing={existing}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

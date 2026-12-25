@@ -199,23 +199,22 @@ impl WorkspaceProbe {
         if let Ok(d) = meta.modified().and_then(|t| t.duration_since(UNIX_EPOCH).map_err(std::io::Error::other)) {
             self.latest_dirty_mtime = self.latest_dirty_mtime.max(d.as_secs() as i64);
         }
-        #[cfg(unix)]
-        if self.device.get_or_init(|| trusted_device(root)).is_some() {
+        #[cfg(unix)] // A ctime counts only on the trusted root's own device, not on a nested mount.
+        if self.device.get_or_init(|| trusted_device(root)).is_some_and(|dev| dev == meta.dev() as i64) {
             self.latest_dirty_mtime = self.latest_dirty_mtime.max(meta.ctime());
-        } else {
-            self.uncertain_dirty = true;
-        }
+        } else { self.uncertain_dirty = true; }
+        #[cfg(not(unix))] { let _ = root; self.uncertain_dirty = true; }
     }
 
     pub(crate) fn note_closest_ancestor(&mut self, root: &Path, path: &Path) {
         let mut cur = path.parent();
         while let Some(dir) = cur {
             if !dir.starts_with(root) { break; }
-            if let Ok(meta) = dir.symlink_metadata() {
-                self.note_meta(root, &meta);
-                return;
+            match dir.symlink_metadata() {
+                Ok(meta) => return self.note_meta(root, &meta),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => cur = dir.parent(),
+                Err(_) => break,
             }
-            cur = dir.parent();
         }
         self.uncertain_dirty = true;
     }
@@ -827,6 +826,7 @@ impl Repo {
         let fence = StatFence::read(root, false);
         if fence.is_none() { self.drop_untrusted_stat_cache(&line.name); }
         let stat_map = self.load_stat_cache(&line.name, fence);
+        let records = base.is_none() && line.mount_kind == "native" && !line.pending_workspace_op;
         let mut scan = WorkspaceScan::default();
         for l in layers {
             if l.name == "main" || l.visibility.is_git_backed() { scan.git.insert(l.name.clone(), BTreeMap::new()); } else { scan.private.insert(l.name.clone(), BTreeMap::new()); }
@@ -871,7 +871,6 @@ impl Repo {
         }
 
         let stale_paths: Vec<String> = stat_map.keys().filter(|k| !seen_git_paths.contains(*k)).cloned().collect();
-        if fence.is_some() { self.write_stat_cache(&line.name, &stale_paths, &stat_updates); }
         for (layer_name, cur_with_gl) in &mut scan.git {
             let head = line.layer_heads.get(layer_name);
             let (base_entries, head_has_conflicts) = heads.remove(layer_name).unwrap_or_default();
@@ -901,7 +900,8 @@ impl Repo {
                 Self::flat_file_same_content, |_, cf| !cf.symlink && contains_conflict_markers(&cf.bytes),
                 &mut scan.changes, &mut scan.dirty);
         }
-
+        let activity = records.then(|| Self::dirty_write_activity(root, &scan.dirty)).filter(|at| *at != line.write_activity);
+        self.write_scan_state(line, fence.is_some(), &stale_paths, &stat_updates, activity)?;
         Ok(scan)
     }
 }

@@ -847,6 +847,7 @@ fn closed_line_prunes_mirrored_branch_refs_and_preserves_native_git() {
         layer_heads: std::collections::BTreeMap::from([("main".into(), pre_oid.clone())]), active_epoch: 0,
         attached_ref: None, change_id: layr_core::new_change_id(), dirty_paths: Vec::new(), unlanded_paths: Vec::new(),
         storage_id: Some(layr_core::Repo::new_line_storage_id()), is_attached: false, created_at: layr_core::now_unix(),
+        write_activity: Default::default(), write_activity_gen: 0, pending_workspace_op: false,
     };
     repo.register_fuse_line(&pre_line).unwrap();
     layr_ok(&home, Some(&main_dir), &["close", "pre-existing", "--force"]);
@@ -863,6 +864,7 @@ fn closed_line_prunes_mirrored_branch_refs_and_preserves_native_git() {
         layer_heads: std::collections::BTreeMap::from([("main".into(), pre_oid.clone())]), active_epoch: 0,
         attached_ref: None, change_id: layr_core::new_change_id(), dirty_paths: Vec::new(), unlanded_paths: Vec::new(),
         storage_id: Some(layr_core::Repo::new_line_storage_id()), is_attached: false, created_at: layr_core::now_unix(),
+        write_activity: Default::default(), write_activity_gen: 0, pending_workspace_op: false,
     };
     repo.register_fuse_line(&post_line).unwrap();
     repo.set_ref("main", "refs/heads/post-ref-set", &pre_oid, false).unwrap();

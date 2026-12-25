@@ -82,6 +82,10 @@ pub struct StatusReport {
     /// Sibling lines inactive >7d that also touch dirty paths (folded unless `--all-overlaps`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stale_overlap_lines: Vec<String>,
+    /// Overlapping native lines shown only because they have no recorded write activity (run
+    /// `layr sys sweep` to record it). Every other signal says they are inactive >7d.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unrecorded_overlap_lines: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uncovered_lines: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -444,6 +448,7 @@ mod tests {
             overlaps: BTreeMap::new(),
             unlanded_overlaps: BTreeMap::new(),
             stale_overlap_lines: Vec::new(),
+            unrecorded_overlap_lines: Vec::new(),
             uncovered_lines: Vec::new(),
             head_has_conflicts: false,
             unlanded_paths: Vec::new(),

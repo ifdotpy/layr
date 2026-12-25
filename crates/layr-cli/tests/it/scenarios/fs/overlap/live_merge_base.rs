@@ -53,7 +53,7 @@ fn status_rechecks_live_paths_and_tracks_the_current_merge_base() {
     fs::remove_dir_all(home).unwrap();
 }
 
-/// Inactive (>7d) siblings fold in `status` unless `--all-overlaps` is passed; fresh edits, dir deletes, or outside-path edits expand them.
+/// Inactive (>7d) siblings fold in `status` unless `--all-overlaps` is passed; fresh edits, dir deletes, or outside-path edits a line's own scan recorded expand them.
 #[test]
 fn stale_overlaps_fold_by_default_and_expand_with_all_overlaps() {
     let home = tmp_dir("stale-overlap");
@@ -93,9 +93,12 @@ fn stale_overlaps_fold_by_default_and_expand_with_all_overlaps() {
     assert_eq!(all_json["overlaps"]["d/f"], serde_json::json!(["stale-del"]));
     assert!(all_json.get("stale_overlap_lines").is_none());
 
-    // Whole-directory deletion (`rm -rf d`) and fresh edit outside overlapping path (`y`) both expand their siblings.
+    // Whole-directory deletion (`rm -rf d`) on the overlapping path and a fresh edit outside it (`y`) both
+    // expand their siblings. Status does not scan sibling workspaces: the edit outside counts once a scan
+    // of that line (its own `status`, `snap`, `diff`) records its write activity.
     fs::remove_dir_all(dir("stale-del/d")).unwrap();
     fs::write(dir("stale/y"), "fresh outside overlap\n").unwrap();
+    run("stale", &["status"]);
     let reactivated = json("viewer", &["--json", "status"]);
     assert_eq!(reactivated["overlaps"]["x"], serde_json::json!(["fresh", "stale"]));
     assert_eq!(reactivated["overlaps"]["d/f"], serde_json::json!(["stale-del"]));

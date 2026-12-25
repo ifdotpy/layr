@@ -823,7 +823,7 @@ pub fn atomic_merge_with_warm_cache_cas(
             merged_heads.insert("main".into(), merged_commit.oid.clone());
             let heads_json = serde_json::to_string(&merged_heads)?;
             tx.execute(
-                "UPDATE lines SET layer_heads_json = ?1, pending_from_heads_json = COALESCE(pending_from_heads_json, ?2) WHERE name = ?3",
+                "UPDATE lines SET layer_heads_json = ?1, pending_from_heads_json = COALESCE(pending_from_heads_json, ?2), write_activity_gen = write_activity_gen + 1 WHERE name = ?3",
                 params![heads_json, cur_heads_json, new_line.name],
             )?;
             let mut updated_line = new_line.clone();

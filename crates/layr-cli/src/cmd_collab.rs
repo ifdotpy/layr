@@ -675,7 +675,8 @@ pub fn cmd_cache_stats(ctx: &CliCtx) -> Result<()> {
     Ok(())
 }
 
-pub fn cmd_cache_sweep(ctx: &CliCtx, name: Option<String>, dry_run: bool, grace_secs: u64, trash_only: bool) -> Result<()> {
+/// `backfill` (`sys sweep`): also record write activity once for lines that have none.
+pub fn cmd_cache_sweep(ctx: &CliCtx, name: Option<String>, dry_run: bool, grace_secs: u64, trash_only: bool, backfill: bool) -> Result<()> {
     if let Some(n) = name && !ctx.json {
         eprintln!("warning: per-cache sweep ('{n}') is deprecated and is a no-op; sweeping orphan run state only");
     }
@@ -706,10 +707,22 @@ pub fn cmd_cache_sweep(ctx: &CliCtx, name: Option<String>, dry_run: bool, grace_
     }
     let repo = ctx.open_repo()?;
     let runs = repo.sweep_orphan_run_state(std::time::Duration::from_secs(grace_secs), dry_run)?;
+    let activity = backfill.then(|| repo.backfill_write_activity(dry_run)).transpose()?;
     if ctx.json {
-        return ctx.emit_json(&serde_json::json!({ "run_state": runs, "caches": [] }));
+        let mut out = serde_json::json!({ "run_state": runs, "caches": [] });
+        if let Some(a) = &activity { out["line_activity"] = serde_json::to_value(a)?; }
+        return ctx.emit_json(&out);
     }
     print_run_state_sweep(&runs);
+    match activity.filter(|a| !a.lines.is_empty()) {
+        Some(a) if a.dry_run => println!("Line activity: would scan {} line(s) with no record: {}", a.lines.len(), a.lines.join(", ")),
+        Some(a) => {
+            println!("Line activity: recorded {} of {} line(s) with no record", a.recorded.len() + a.untrusted.len(), a.lines.len());
+            if !a.untrusted.is_empty() { println!("  untrusted file times, always shown as active: {}", a.untrusted.join(", ")); }
+            for (line, why) in &a.unrecorded { println!("  not recorded: {line} ({why})"); }
+        }
+        None => {}
+    }
     Ok(())
 }
 

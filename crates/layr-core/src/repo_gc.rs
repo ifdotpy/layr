@@ -1,5 +1,6 @@
 //! Cross-project fail-closed garbage collection and ephemeral run-directory sweeping (ADR-0002).
 
+use crate::model::{LineRecord, WriteActivity};
 use crate::repo::Repo;
 use anyhow::{bail, Result};
 use layr_objects::{git_codec::git_tree_entries, EntryKind, GcReport, GcSweepPlan, GitObjKind, GitOid, ObjectId, ObjectPool, Tree};
@@ -206,6 +207,41 @@ impl Repo {
                 if removed { let _ = fs::remove_file(&lock_path); }
             }
         }
+    }
+
+    /// Scan once each native line that has no recorded write activity, so sibling `status` can fold
+    /// it when it is inactive. Lines from before the record existed have none until they are scanned.
+    /// A busy workspace or a pending workspace operation is left for a later sweep.
+    pub fn backfill_write_activity(&self, dry_run: bool) -> Result<ActivityBackfill> {
+        let mut report = ActivityBackfill { dry_run, ..Default::default() };
+        let scannable = |l: &LineRecord| l.mount_kind == "native" && Path::new(&l.path).is_dir();
+        for line in self.list_lines()? {
+            if !scannable(&line) || line.write_activity != WriteActivity::Unrecorded { continue; }
+            report.lines.push(line.name.clone());
+            if dry_run { continue; }
+            let skip = |report: &mut ActivityBackfill, why: &str| { report.unrecorded.insert(line.name.clone(), why.to_owned()); };
+            let Ok(_lock) = self.try_lock_line_workspace(&line.name) else { skip(&mut report, "workspace is busy"); continue; };
+            let Some(line) = self.get_line(&line.name)? else { skip(&mut report, "line was closed"); continue; };
+            if !scannable(&line) { skip(&mut report, "the line changed before the scan"); continue; }
+            // Another process can record the line between `list_lines` and here.
+            match line.write_activity {
+                WriteActivity::Recorded(_) => { report.recorded.push(line.name); continue; }
+                WriteActivity::Untrusted => { report.untrusted.push(line.name); continue; }
+                WriteActivity::Unrecorded => {}
+            }
+            if line.pending_workspace_op { skip(&mut report, "a workspace operation is pending"); continue; }
+            if let Err(e) = self.effective_layers_for_line(Path::new(&line.path)).and_then(|layers| self.scan_layers(&line, &layers)) {
+                skip(&mut report, &format!("{e:#}"));
+                continue;
+            }
+            match self.get_line(&line.name)?.map(|l| l.write_activity) {
+                None => skip(&mut report, "line was closed"),
+                Some(WriteActivity::Unrecorded) => skip(&mut report, "the line changed during the scan"),
+                Some(WriteActivity::Untrusted) => report.untrusted.push(line.name),
+                Some(WriteActivity::Recorded(_)) => report.recorded.push(line.name),
+            }
+        }
+        Ok(report)
     }
 
     /// Remove state that a finished run left behind after its `runs/run-X` dir is gone:
@@ -510,6 +546,19 @@ impl Repo {
         })?;
         Ok((complete_blob_mark, complete_git_mark))
     }
+}
+
+/// Result of [`Repo::backfill_write_activity`]: native lines with no recorded write activity.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct ActivityBackfill {
+    pub dry_run: bool,
+    /// Lines that had no record (with `dry_run`, the lines a run would scan).
+    pub lines: Vec<String>,
+    pub recorded: Vec<String>,
+    /// Recorded as untrusted: the file times cannot be trusted, so the line always counts as active.
+    pub untrusted: Vec<String>,
+    /// Line -> why it still has no record (busy, pending, closed, or the scan failed).
+    pub unrecorded: BTreeMap<String, String>,
 }
 
 /// Result of [`Repo::sweep_orphan_run_state`]. Paths are relative to the project dir.
