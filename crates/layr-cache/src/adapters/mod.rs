@@ -283,6 +283,9 @@ pub trait CacheAdapter: Send + Sync {
     /// Some adapters verify dependencies in the destination checkout after mount.
     fn needs_workspace(&self) -> bool { false }
 
+    /// Return true if an external build tool currently holds an active lock in `cache_dir`.
+    fn is_build_active(&self, _cache_dir: &Path) -> bool { false }
+
     /// Validate and (where needed) relocate build metadata in `ctx.cache_dir`.
     /// Returning `Err` signals `CacheManager` to fall back cleanly to a cold cache directory.
     fn relocate(&self, ctx: &RelocateContext) -> Result<RelocateReport>;

@@ -157,6 +157,13 @@ fn land_promotes_cargo_and_sdk_caches_and_next_fork_is_100pct_fresh() -> Result<
     assert_eq!(fs::read_to_string(feat2.join(".sdk/version"))?, "v2\n");
     let feat2_fresh = run_cargo_build(&feat2)?;
     assert!(!feat2_fresh.contains("Compiling"), "next fork after land must be 100% Fresh:\n{feat2_fresh}");
+
+    // `layr cache save` succeeds on promoted + adopted caches (proving `meta.platform` and
+    // v3 origin evidence are populated cleanly instead of skipping with `changed`).
+    let save_cargo: Value = fx.layr(&feat2, ["cache", "save", "cargo", "--json"]).json()?;
+    assert!(save_cargo["skipped"].as_array().is_none_or(Vec::is_empty), "cargo save after promote+adopt must succeed: {save_cargo}");
+    let save_sdk: Value = fx.layr(&feat2, ["cache", "save", "sdk", "--json"]).json()?;
+    assert!(save_sdk["skipped"].as_array().is_none_or(Vec::is_empty), "sdk save after promote+adopt must succeed: {save_sdk}");
     Ok(())
 }
 
@@ -248,8 +255,26 @@ fn cache_gc_reachable_preserves_open_lines_and_keeps_max_gb_compat() -> Result<(
         Ok(())
     })?;
 
-    // Dry-run sees C0 unreachable while keeping C1 (open-feat), C2 (main parent), and C3 (main HEAD).
+    // Dry-run sees C0 unreachable while keeping C1 (open-feat), C2 (main parent), and C3 (main HEAD),
+    // and creates ZERO files or directories on disk.
+    let project_dir = fx.sb.home().join("projects").join(&fx.project);
+    let snap_dir = |root: &Path| -> std::collections::BTreeSet<std::path::PathBuf> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&d) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                if let Ok(rel) = p.strip_prefix(root) { out.insert(rel.to_path_buf()); }
+                if e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()) { stack.push(p); }
+            }
+        }
+        out
+    };
+    let before_dry = snap_dir(&project_dir);
     let dry: Value = fx.layr(&fx.main, ["cache", "gc", "--dry-run", "--json"]).json()?;
+    let after_dry = snap_dir(&project_dir);
+    assert_eq!(before_dry, after_dry, "layr cache gc --dry-run must create zero files on disk");
     assert_eq!(dry["mode"].as_str(), Some("reachable"), "{dry}");
     assert_eq!(dry["dry_run"].as_bool(), Some(true), "{dry}");
     assert_eq!(dry["kept_cache_entries"].as_u64(), Some(3), "{dry}");

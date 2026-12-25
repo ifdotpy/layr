@@ -696,10 +696,12 @@ fn remove_dir_safe_inner(
     if keep_dbs && dir_has_direct_project_db(path) { return Ok(false); }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mode = meta.permissions().mode();
-        if mode & 0o700 != 0o700 {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
+        if mode & 0o700 != 0o700
+            && let Ok(dir_f) = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(path)
+        {
+            let _ = dir_f.set_permissions(fs::Permissions::from_mode(mode | 0o700));
         }
     }
     let Ok(rd) = fs::read_dir(path) else { return if keep_dbs { Ok(false) } else { Err(anyhow::anyhow!("read_dir {}", path.display())) }; };

@@ -120,7 +120,7 @@ fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool, keep_times:
             if keep_times
                 && let Err(err) = restore_cloned_dir_times(src, dst)
             {
-                let _ = fs::remove_dir_all(dst);
+                remove_dir_tree_best_effort(dst);
                 return Err(err);
             }
             crate::cost::inc(crate::cost::Cost::ReflinkDirs);
@@ -170,10 +170,40 @@ fn restore_cloned_dir_times(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+fn remove_dir_tree_best_effort(dst: &Path) {
+    if fs::remove_dir_all(dst).is_ok() { return; }
+    let mut stack = vec![dst.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(m) = fs::symlink_metadata(&d) else { continue };
+        if m.file_type().is_symlink() { continue; }
+        #[cfg(unix)]
+        if m.is_dir() {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mode = m.permissions().mode();
+            if mode & 0o700 != 0o700
+                && let Ok(f) = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(&d)
+            {
+                let _ = f.set_permissions(fs::Permissions::from_mode(mode | 0o700));
+            }
+            if let Ok(rd) = fs::read_dir(&d) { stack.extend(rd.flatten().map(|e| e.path())); }
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = m.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(&d, perms);
+            }
+            if m.is_dir() && let Ok(rd) = fs::read_dir(&d) { stack.extend(rd.flatten().map(|e| e.path())); }
+        }
+    }
+    let _ = fs::remove_dir_all(dst);
+}
+
 fn create_tree<T>(dst: &Path, fill: impl FnOnce() -> Result<T>) -> Result<T> {
     fs::create_dir(dst)?;
     let result = fill();
-    if result.is_err() { let _ = fs::remove_dir_all(dst); }
+    if result.is_err() { remove_dir_tree_best_effort(dst); }
     result
 }
 

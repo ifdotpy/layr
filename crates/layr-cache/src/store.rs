@@ -85,7 +85,7 @@ pub fn verify_unbumpable_dir(
 /// older than the graph's oldest comparison point binds none of its outputs, so its obligation is
 /// dropped; one of unknown time stays. Returns the report, the effective baseline, the old root and
 /// the record now saved.
-fn relocate_dir(
+pub(crate) fn relocate_dir(
     dir: &Path, origin: Option<CacheOriginMeta>, workspace_root: &Path, cache_rel_path: &str, adapter_name: &str, entry_baseline_mtime: i64,
 ) -> Result<(RelocateReport, i64, Option<PathBuf>, CacheOriginMeta)> {
     if let Some(meta) = &origin { meta.check_path(Path::new(cache_rel_path))?; }
@@ -1779,6 +1779,44 @@ pub(crate) fn try_lock_unpacked_exclusive(repo: &Repo, tree_hex: &str) -> Result
     lock_unpacked(repo, tree_hex, true)
 }
 
+/// Non-creating probe of an existing `_unpacked/<tree>.lock` file. Never creates directories or
+/// lock files. With `shared_only = true` (`--dry-run`), takes only a non-blocking shared lock so
+/// concurrent builds/saves are never disrupted; with `shared_only = false`, tests exclusive lock
+/// to detect active shared restore leases. Returns `true` when the lock is currently held.
+pub(crate) fn probe_unpacked_lock_noncreating(repo: &Repo, tree_hex: &str, shared_only: bool) -> Result<bool> {
+    let Some(caches) = repo.validated_caches_root() else { return Ok(false); };
+    let unpacked_root = caches.join("_unpacked");
+    if !fs::symlink_metadata(&unpacked_root).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+        return Ok(false);
+    }
+    let path = unpacked_root.join(format!("{tree_hex}.lock"));
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+        Ok(m) if !m.is_file() => return Ok(true),
+        Ok(_) => {}
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    if !shared_only { opts.write(true); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match opts.open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let locked = if shared_only {
+        matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock))
+    } else {
+        matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
+    };
+    Ok(locked)
+}
+
 fn unpacked_lock_path(repo: &Repo, tree_hex: &str) -> PathBuf {
     repo.project_dir.join("caches/_unpacked").join(format!("{tree_hex}.lock"))
 }
@@ -1815,17 +1853,25 @@ fn same_file(file: &fs::File, path: &Path) -> bool {
 /// false when in use. The reference check and the move aside run in one write transaction, which
 /// excludes every publisher, so a row saved meanwhile keeps its directory.
 pub(crate) fn remove_unpacked_if_unused(repo: &Repo, tree_hex: &str) -> Result<bool> {
-    let unpacked_root = repo.project_dir.join("caches/_unpacked");
+    let Some(caches) = repo.validated_caches_root() else { return Ok(false); };
+    let unpacked_root = caches.join("_unpacked");
+    if !fs::symlink_metadata(&unpacked_root).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+        return Ok(true);
+    }
     // Sweep any leftover `.tmp-evict-*` directories from prior failed removals.
     if let Ok(rd) = fs::read_dir(&unpacked_root) {
         for e in rd.flatten() {
-            if e.file_name().to_str().is_some_and(|n| n.starts_with(".tmp-evict-")) {
+            if e.file_name().to_str().is_some_and(|n| n.starts_with(".tmp-evict-"))
+                && e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir())
+            {
                 let _ = remove_path_any(&e.path());
             }
         }
     }
     let dir = unpacked_root.join(tree_hex);
-    if !dir.is_dir() { return Ok(true); }
+    if !fs::symlink_metadata(&dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+        return Ok(true);
+    }
     let Some(lock) = try_lock_unpacked_exclusive(repo, tree_hex)? else { return Ok(false) };
     let aside = tmp_sibling(&dir, "evict")?;
     let moved = repo.db.write(|tx| {
@@ -2141,30 +2187,54 @@ pub(crate) fn remove_path_any(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() && !m.file_type().is_symlink() => match fs::remove_dir_all(path) {
             Ok(()) => Ok(()),
-            #[cfg(unix)]
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                make_dirs_writable(path);
+                make_tree_removable(path);
                 Ok(fs::remove_dir_all(path)?)
             }
             Err(e) => Err(e.into()),
         },
-        Ok(_) => Ok(fs::remove_file(path)?),
+        Ok(_) => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            #[cfg(not(unix))]
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if let Ok(m) = fs::symlink_metadata(path) {
+                    let mut perms = m.permissions();
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(path, perms);
+                }
+                Ok(fs::remove_file(path)?)
+            }
+            Err(e) => Err(e.into()),
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }
 }
 
-#[cfg(unix)]
-fn make_dirs_writable(root: &Path) {
-    use std::os::unix::fs::PermissionsExt;
+fn make_tree_removable(root: &Path) {
     let mut stack = vec![root.to_path_buf()];
     while let Some(d) = stack.pop() {
-        if let Ok(m) = fs::symlink_metadata(&d) && !m.file_type().is_symlink() && m.is_dir() {
+        let Ok(m) = fs::symlink_metadata(&d) else { continue };
+        if m.file_type().is_symlink() { continue; }
+        #[cfg(unix)]
+        if m.is_dir() {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             let mode = m.permissions().mode();
-            if mode & 0o700 != 0o700 {
-                let _ = fs::set_permissions(&d, fs::Permissions::from_mode(mode | 0o700));
+            if mode & 0o700 != 0o700
+                && let Ok(f) = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(&d)
+            {
+                let _ = f.set_permissions(fs::Permissions::from_mode(mode | 0o700));
             }
             if let Ok(rd) = fs::read_dir(&d) { stack.extend(rd.flatten().map(|e| e.path())); }
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = m.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(&d, perms);
+            }
+            if m.is_dir() && let Ok(rd) = fs::read_dir(&d) { stack.extend(rd.flatten().map(|e| e.path())); }
         }
     }
 }
@@ -2256,7 +2326,7 @@ fn no_history() -> crate::adapters::MtimeUnavailable {
 ///
 /// Mandatory times (L, P) are written and read back while the graph can still roll back; optional
 /// lowering (P, U) runs in `finish`, which then records each graph's evidence once.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct RestoreBatch {
     head: Option<String>,
     /// An explicit warm must report a failed restore to the caller.
