@@ -102,6 +102,7 @@ fn close_after_land_uses_status_ignore_rules() -> anyhow::Result<()> {
         let _host = Host::start(layr_cmd(&home, &main), &home)?;
         exercise("fuse")?;
     }
+    crate::support::wait_for_trash_reapers(&home);
     fs::remove_dir_all(&home)?;
     Ok(())
 }
@@ -1082,11 +1083,12 @@ fn run_work_slot_keeps_inherited_changes_newer(backend: layr_testkit::Backend) {
     assert!(check.stderr.contains("work_slots_saved=1"), "{}", check.stderr);
     assert_eq!(daemon, check.stderr.contains("[layr run/fuse3]"), "{}", check.stderr);
     // Each later slot cycle still holds both outputs, the inherited one with A's bytes, and keeps
-    // src/lib.rs newer than it.
+    // src/lib.rs newer than it. `find -newer` compares nanoseconds; the `test -nt` of the macOS
+    // /bin/sh (bash 3.2) compares whole seconds and fails when the run takes under a second.
     for cycle in 0..2 {
         let next = sb.layr(crate::support::layr_bin(), Some(&main), [
             "run", "--work", "--", "sh", "-c",
-            "test -f target/debug/check && test -f target/debug/out && test src/lib.rs -nt target/debug/out && cat target/debug/out",
+            "test -f target/debug/check && test -f target/debug/out && test -n \"$(find src/lib.rs -newer target/debug/out)\" && cat target/debug/out",
         ]).run().unwrap();
         assert!(next.success, "cycle {cycle}: the slot must be warm and keep src/lib.rs newer than out: {}", next.stderr);
         assert_eq!(next.stdout, "pub fn v() -> i32 { 1 }\n", "cycle {cycle}: {}", next.stderr);
@@ -1124,7 +1126,7 @@ fn run_work_slot_warms_repeats_without_touching_source_cache() -> anyhow::Result
     // clean untouched `Cargo.toml` strictly older than `dep.rlib` (not falsely marked dirty on cold start!).
     let r2 = fx.layr(&fx.main, [
         "run", "--work", "--", "sh", "-c",
-        "test -f target/debug/dep.rlib && test target/debug/dep.rlib -nt Cargo.toml && cat target/debug/dep.rlib",
+        "test -f target/debug/dep.rlib && test -n \"$(find target/debug/dep.rlib -newer Cargo.toml)\" && cat target/debug/dep.rlib",
     ]).ok()?;
     assert!(r2.stdout.contains("dep"), "expected warmed run-work slot artifact, got: {}", r2.stdout);
 
@@ -1134,7 +1136,7 @@ fn run_work_slot_warms_repeats_without_touching_source_cache() -> anyhow::Result
     for _ in 0..2 {
         let r3 = fx.layr(&fx.main, [
             "run", "--work", "--", "sh", "-c",
-            "test -f src/lib.rs && test -f target/debug/dep.rlib && test src/lib.rs -nt target/debug/dep.rlib",
+            "test -f src/lib.rs && test -f target/debug/dep.rlib && test -n \"$(find src/lib.rs -newer target/debug/dep.rlib)\"",
         ]).run()?;
         assert!(r3.success, "reverted previously-dirty file must stay newer than cached output: {}", r3.stderr);
         fs::write(fx.main.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n")?;

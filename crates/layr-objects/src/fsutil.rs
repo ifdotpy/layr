@@ -347,11 +347,14 @@ pub fn http1_exchange<S: std::io::Read + std::io::Write>(
         "{method} {path_and_query} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
     );
-    stream.write_all(head.as_bytes())?;
-    if !payload.is_empty() { stream.write_all(payload)?; }
-    stream.flush()?;
+    let sent = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(payload)).and_then(|()| stream.flush());
+    // A server may answer and close before it reads the body, like the node daemon's draining 503.
+    // Its answer stays readable and carries the reason; the write error stands only without one.
+    let broke = match sent { Ok(()) => None, Err(e) if matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset) => Some(e), Err(e) => return Err(e) };
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw)?;
+    let read = stream.read_to_end(&mut raw);
+    if let Some(e) = broke && (read.is_err() || !raw.windows(4).any(|w| w == b"\r\n\r\n")) { return Err(e); }
+    read?;
     let pos = raw.windows(4).position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed HTTP response"))?;
     let hdr = String::from_utf8_lossy(&raw[..pos]);
@@ -373,6 +376,32 @@ pub fn http1_exchange<S: std::io::Read + std::io::Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server that answers from the headers and closes without reading the body breaks the
+    /// client's body write; the client still returns the server's answer.
+    #[cfg(unix)]
+    #[test]
+    fn http1_exchange_returns_an_answer_sent_before_the_body_was_read() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                server.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            let body = br#"{"error":"node daemon is draining"}"#;
+            write!(server, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            server.write_all(body).unwrap();
+        });
+        // Larger than any socket buffer, so the write is still running when the server closes.
+        let payload = vec![b'x'; 16 << 20];
+        let (code, body) = http1_exchange(&mut client, "POST", "/v1/mount", None, &payload, true).unwrap();
+        server.join().unwrap();
+        assert_eq!((code, body.as_slice()), (503, br#"{"error":"node daemon is draining"}"#.as_slice()));
+    }
 
     /// A key stands for content only once it is settled, and only where the kernel keeps `ctime`.
     #[test]
