@@ -141,6 +141,64 @@ fn live_fork_checks_both_sides_before_publication() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn set_dir_mtime(dir: &Path, secs: u64) -> anyhow::Result<()> {
+    Ok(fs::File::open(dir)?.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))?)
+}
+
+/// On APFS an older directory mtime also moves its birth time back. The fork
+/// must still recognize its own workspace root when the source root is old or
+/// a step before publication lowers the new root's mtime.
+#[test]
+fn fork_keeps_root_identity_when_root_mtime_moves_back() -> anyhow::Result<()> {
+    let home = std::env::temp_dir().join(format!("fork-mtime-{}", uuid::Uuid::now_v7()));
+    let repo = Repo::init(&home, "demo")?;
+    let src = repo.get_line("main")?.unwrap();
+    let root = Path::new(&src.path);
+    fs::write(root.join("dirty"), "unsaved")?;
+    set_dir_mtime(root, 1_577_836_800)?;
+    let copy = repo.line_fork("main", "old-source")?;
+    assert_eq!(fs::read(Path::new(&copy.path).join("dirty"))?, b"unsaved");
+    let src = repo.get_line("main")?.unwrap();
+    // A failed fork must still recognize and remove its own lowered root.
+    let result = repo.create_native_line("failed", None, None, true, Some(&src), |copy| -> anyhow::Result<()> {
+        set_dir_mtime(Path::new(&copy.path), 1_577_836_800)?;
+        anyhow::bail!("stop before publication")
+    });
+    assert!(result.unwrap_err().to_string().contains("stop before publication"));
+    assert!(repo.get_line("failed")?.is_none() && !repo.project_dir.join("lines/failed").exists());
+    let (lowered, ()) = repo.create_native_line("lowered", None, None, true, Some(&src), |copy| {
+        set_dir_mtime(Path::new(&copy.path), 1_577_836_800)
+    })?;
+    assert_eq!(fs::read(Path::new(&lowered.path).join("dirty"))?, b"unsaved");
+    fs::remove_dir_all(home)?;
+    Ok(())
+}
+
+/// A root swapped for an identical copy before publication must fail closed,
+/// and the cleanup must leave the replacement alone.
+#[test]
+fn fork_rejects_replaced_root_with_identical_content() -> anyhow::Result<()> {
+    let home = std::env::temp_dir().join(format!("fork-swap-{}", uuid::Uuid::now_v7()));
+    let repo = Repo::init(&home, "demo")?;
+    let src = repo.get_line("main")?.unwrap();
+    fs::write(Path::new(&src.path).join("dirty"), "unsaved")?;
+    let result = repo.create_native_line("swapped", None, None, true, Some(&src), |copy| -> anyhow::Result<()> {
+        let path = Path::new(&copy.path);
+        let moved = home.join("moved");
+        fs::rename(path, &moved)?;
+        let out = Command::new("cp").arg("-pR").arg(&moved).arg(path).output()?;
+        anyhow::ensure!(out.status.success(), "cp: {}", String::from_utf8_lossy(&out.stderr));
+        Ok(())
+    });
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("workspace directory replaced"), "{err}");
+    let swapped = repo.project_dir.join("lines/swapped");
+    assert!(repo.get_line("swapped")?.is_none());
+    assert_eq!(fs::read(swapped.join("dirty"))?, b"unsaved");
+    fs::remove_dir_all(home)?;
+    Ok(())
+}
+
 #[test]
 fn retry_preserves_interrupted_copies_and_refuses_replaced_roots() -> anyhow::Result<()> {
     let home = std::env::temp_dir().join(format!("claim-{}", uuid::Uuid::now_v7()));

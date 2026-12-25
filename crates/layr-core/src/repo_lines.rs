@@ -222,6 +222,27 @@ impl Repo {
         { None }
     }
 
+    /// Hold the reserved root open: its inode cannot be freed while the handle
+    /// lives, so a replacement cannot reuse (dev, ino). Unlike APFS birth time,
+    /// an older mtime cannot move it. A symlink or file is an occupied destination.
+    #[cfg(unix)]
+    fn pin_directory(path: &Path) -> Result<Option<(u64, u64, fs::File)>> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let dir = match fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(path) {
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => bail!("refusing to overwrite occupied destination '{}'", path.display()),
+            r => r.with_context(|| format!("cannot open workspace '{}'", path.display()))?,
+        };
+        let m = dir.metadata()?;
+        Ok(Some((m.dev(), m.ino(), dir)))
+    }
+
+    #[cfg(not(unix))]
+    fn pin_directory(_: &Path) -> Result<Option<(u64, u64, fs::File)>> { Ok(None) }
+
+    fn is_pinned(path: &Path, pin: &Option<(u64, u64, fs::File)>) -> bool {
+        pin.as_ref().is_some_and(|(dev, ino, _)| Self::directory_id(path).is_some_and(|(d, i, _)| (d, i) == (*dev, *ino)))
+    }
+
     /// Reserve a managed workspace under lock_line_creation. Keep interrupted
     /// copies intact, including any edits made after the creator was killed.
     pub fn create_line_dir(&self, name: &str) -> Result<PathBuf> {
@@ -296,7 +317,7 @@ impl Repo {
             change_id: new_change_id(), dirty_paths: Vec::new(), unlanded_paths: Vec::new(),
             storage_id: Some(Self::new_line_storage_id()), is_attached: attach.is_some(), created_at: now_unix(),
         };
-        let owned = Self::directory_id(&path);
+        let owned = Self::pin_directory(&path)?;
         if !path.symlink_metadata()?.is_dir() || fs::read_dir(&path)?.next().is_some() {
             bail!("refusing to overwrite occupied destination '{}'", path.display());
         }
@@ -329,11 +350,11 @@ impl Repo {
             if let Some(entries) = restored && !self.work_files_match(&rec, &entries)? {
                 bail!("input_changed: workspace no longer matches the recorded input");
             }
-            if Self::directory_id(&path) != owned { bail!("input_changed: workspace directory replaced"); }
+            if owned.is_some() && !Self::is_pinned(&path, &owned) { bail!("input_changed: workspace directory replaced"); }
             self.persist_new_line_op(kind, &summary, &rec)?;
             Ok((rec, prepared))
         })();
-        if result.is_err() && !existing && owned.is_some() && Self::directory_id(&path) == owned {
+        if result.is_err() && !existing && Self::is_pinned(&path, &owned) {
             let _ = fs::remove_dir_all(path);
         }
         result
