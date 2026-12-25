@@ -1980,7 +1980,7 @@ impl Repo {
                     }
                 }
             };
-            self.mirror_git_refs(dg, scopes, &refs, &[], absent, None)
+            self.db.read(|conn| self.mirror_git_refs(conn, dg, scopes, &refs, &[], absent, None))
         }) {
             eprintln!("warning: cannot reconcile shared refs in {}: {e:#}", dg.display());
         }
@@ -4370,7 +4370,7 @@ impl Repo {
         let line = conn.query_row(&format!("SELECT {} FROM lines WHERE name = ?1", Self::LINE_COLS), params![line_name], Self::line_from_row).optional()?;
         let Some(line) = line.map(|l| self.resolve_line(l)) else { return Ok(()) };
         let refs = Self::main_refs_on(conn, names)?;
-        self.sync_line_refs_with(&line, refs, names, removed, false, extra_old)
+        self.sync_line_refs_with(conn, &line, refs, names, removed, false, extra_old)
     }
 
     /// `main`-layer refs: the named ones, or all of them when `names` is empty.
@@ -4443,45 +4443,47 @@ impl Repo {
         Ok(oids)
     }
 
-    fn can_overwrite_mirror_ref(&self, name: &str, old: &str, extra_old: Option<&BTreeMap<String, String>>) -> Result<bool> {
-        if self.get_commit(old)?.is_none() { return Ok(false); }
+    fn can_overwrite_mirror_ref(&self, conn: &rusqlite::Connection, name: &str, old: &str, extra_old: Option<&BTreeMap<String, String>>) -> Result<bool> {
+        if conn.query_row("SELECT 1 FROM commits WHERE oid = ?1", params![old], |_| Ok(())).optional()?.is_none() { return Ok(false); }
         if !name.starts_with("refs/heads/") || name == MAIN_REF || extra_old.and_then(|m| m.get(name)).map(String::as_str) == Some(old) {
             return Ok(true);
         }
-        let lines = self.list_lines()?;
-        let Some(owner) = lines.iter().find(|l| Self::line_attached_ref(l) == name) else { return Ok(true); };
-        self.db.read(|conn| Ok(Self::line_written_ref_oids_tx(conn, owner, name)?.contains(old)))
+        let mut stmt = conn.prepare(&format!("SELECT {} FROM lines", Self::LINE_COLS))?;
+        let lines: Vec<LineRecord> = stmt.query_map([], Self::line_from_row)?.collect::<rusqlite::Result<_>>()?;
+        let Some(owner) = lines.into_iter().map(|l| self.resolve_line(l)).find(|l| Self::line_attached_ref(l) == name) else { return Ok(true); };
+        Ok(Self::line_written_ref_oids_tx(conn, &owner, name)?.contains(old))
     }
 
-    fn absent_head_prune_allowed(&self, name: &str, oid: &str) -> Result<bool> {
-        self.db.read(|conn| {
-            let mut stmt = conn.prepare("SELECT kind, before_json, after_json FROM op_log ORDER BY seq DESC")?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let (kind, before, after): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
-                let (Ok((b_refs, b_lines)), Ok((a_refs, a_lines))) = (Self::parse_op_snapshot(&before), Self::parse_op_snapshot(&after)) else { continue };
-                let Some(b_oid) = Self::main_ref_oid(&b_refs, name) else { continue };
-                if Self::main_ref_oid(&a_refs, name).is_some() { continue; }
-                if oid == b_oid { return Ok(true); }
-                return match b_lines.iter().find(|l| kind == "line_delete" && !a_lines.iter().any(|a| a.name == l.name) && Self::line_attached_ref(l) == name) {
-                    Some(dl) => Ok(Self::line_written_ref_oids_tx(conn, dl, name)?.contains(oid)),
-                    None => Ok(false),
-                };
-            }
-            Ok(false)
-        })
+    fn absent_head_prune_allowed(conn: &rusqlite::Connection, name: &str, oid: &str) -> Result<bool> {
+        let mut stmt = conn.prepare("SELECT kind, before_json, after_json FROM op_log ORDER BY seq DESC")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let (kind, before, after): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            let (Ok((b_refs, b_lines)), Ok((a_refs, a_lines))) = (Self::parse_op_snapshot(&before), Self::parse_op_snapshot(&after)) else { continue };
+            let Some(b_oid) = Self::main_ref_oid(&b_refs, name) else { continue };
+            if Self::main_ref_oid(&a_refs, name).is_some() { continue; }
+            if oid == b_oid { return Ok(true); }
+            return match b_lines.iter().find(|l| kind == "line_delete" && !a_lines.iter().any(|a| a.name == l.name) && Self::line_attached_ref(l) == name) {
+                Some(dl) => Ok(Self::line_written_ref_oids_tx(conn, dl, name)?.contains(oid)),
+                None => Ok(false),
+            };
+        }
+        Ok(false)
     }
 
     fn sync_line_refs_unlocked(
         &self, line: &LineRecord, names: &[&str], removed: &[(String, HashSet<String>)],
         allow_unborn_head: bool, extra_old: Option<&BTreeMap<String, String>>,
     ) -> Result<()> {
-        let refs = self.db.read(|conn| Self::main_refs_on(conn, names))?;
-        self.sync_line_refs_with(line, refs, names, removed, allow_unborn_head, extra_old)
+        self.db.read(|conn| {
+            let refs = Self::main_refs_on(conn, names)?;
+            self.sync_line_refs_with(conn, line, refs, names, removed, allow_unborn_head, extra_old)
+        })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sync_line_refs_with(
-        &self, line: &LineRecord, mut refs: Vec<RefRecord>, names: &[&str], removed: &[(String, HashSet<String>)],
+        &self, conn: &rusqlite::Connection, line: &LineRecord, mut refs: Vec<RefRecord>, names: &[&str], removed: &[(String, HashSet<String>)],
         allow_unborn_head: bool, extra_old: Option<&BTreeMap<String, String>>,
     ) -> Result<()> {
         let line_name = line.name.as_str();
@@ -4503,7 +4505,6 @@ impl Repo {
             bail!("not a Layr Git mirror");
         }
 
-        crate::git_refs::ensure_files_backend(&dg)?;
         let head = crate::git_refs::read_head_target(&dg)?.unwrap_or_default();
         let own_ref = Self::line_attached_ref(line);
         let wt_heads = Self::linked_worktree_heads(&dg)?;
@@ -4538,13 +4539,14 @@ impl Repo {
                 && !refs.iter().any(|r| r.name == *name)
         }).cloned().collect();
         refs.retain(|r| owned(&r.name));
-        self.mirror_git_refs(&dg, names, &refs, &prune, None, extra_old)
+        self.mirror_git_refs(conn, &dg, names, &refs, &prune, None, extra_old)
     }
 
     /// One in-process read per mirror, including packed refs. An old tip outside
     /// Layr's history belongs to native Git. CAS protects concurrent updates.
+    #[allow(clippy::too_many_arguments)]
     fn mirror_git_refs(
-        &self, dg: &Path, scopes: &[&str], refs: &[RefRecord], prune: &[(String, HashSet<String>)],
+        &self, conn: &rusqlite::Connection, dg: &Path, scopes: &[&str], refs: &[RefRecord], prune: &[(String, HashSet<String>)],
         prune_absent_heads: Option<(&str, Option<&str>, &HashSet<&str>, &HashSet<String>)>,
         extra_old: Option<&BTreeMap<String, String>>,
     ) -> Result<()> {
@@ -4556,7 +4558,7 @@ impl Repo {
         if let Some((own_ref, head_ref, live, wt_heads)) = prune_absent_heads {
             for (&name, &cur) in &current {
                 if name.starts_with("refs/heads/") && !live.contains(name) && name != own_ref
-                    && head_ref != Some(name) && !wt_heads.contains(name) && self.absent_head_prune_allowed(name, cur)?
+                    && head_ref != Some(name) && !wt_heads.contains(name) && Self::absent_head_prune_allowed(conn, name, cur)?
                 {
                     edits.push((name, None, cur));
                 }
@@ -4571,7 +4573,7 @@ impl Repo {
         for r in refs {
             let old = current.get(r.name.as_str()).copied().unwrap_or("");
             if old == r.target_oid || crate::git::validate_strict_git_ref_name(&r.name).is_err() { continue; }
-            if !old.is_empty() && !self.can_overwrite_mirror_ref(&r.name, old, extra_old)? {
+            if !old.is_empty() && !self.can_overwrite_mirror_ref(conn, &r.name, old, extra_old)? {
                 eprintln!("warning: preserving independent Git ref {} in {}", r.name, dg.display());
             } else {
                 edits.push((r.name.as_str(), Some(r.target_oid.as_str()), old));

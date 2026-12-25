@@ -24,7 +24,7 @@ const PACKED_LOCK_TIMEOUT: Duration = Duration::from_millis(1000);
 
 /// Fail closed unless `dg` stores refs in Git's `files` backend.
 pub(crate) fn ensure_files_backend(dg: &Path) -> Result<()> {
-    let storage = config_value(dg, "core", "refstorage").or_else(|| config_value(dg, "extensions", "refstorage"));
+    let storage = config_value(dg, "extensions", "refstorage");
     if storage.as_deref().is_some_and(|v| !v.eq_ignore_ascii_case("files")) || dg.join("reftable").exists() {
         bail!("unsupported Git ref storage in {} (Layr mirrors need the files backend)", dg.display());
     }

@@ -704,10 +704,10 @@ impl GitSpawnLog {
     }
 }
 
-/// Git processes spawned by `close` and by `land` in a project with `siblings` extra lines,
-/// each of which mirrors the closed line's branch and `main`.
+/// Git processes spawned and SQLite connections opened by `close` and by `land` in a project
+/// with `siblings` extra lines, each of which mirrors the closed line's branch and `main`.
 #[cfg(unix)]
-fn close_and_land_git_spawns(label: &str, siblings: usize) -> (usize, usize) {
+fn close_and_land_fanout_cost(label: &str, siblings: usize) -> [(usize, u64); 2] {
     let fx = RepoFixture::init(label, "demo");
     fs::write(fx.main.join("a.txt"), "a\n").unwrap();
     fx.layr(&fx.main, ["snap", "-m", "base"]).ok().unwrap();
@@ -725,26 +725,27 @@ fn close_and_land_git_spawns(label: &str, siblings: usize) -> (usize, usize) {
 
     let log = GitSpawnLog::install(&fx);
     let before = log.count();
-    fx.layr(&fx.main, ["close", "--force", "gone"]).ok().unwrap();
-    let close = log.count() - before;
+    let (_, close_cost) = fx.layr(&fx.main, ["close", "--force", "gone"]).measure().unwrap();
+    let close = (log.count() - before, close_cost.get(layr_testkit::Cost::DbOpens));
     assert!(names.iter().all(|n| git_ref(n, "refs/heads/gone").is_none()), "close must prune refs/heads/gone in every sibling");
 
     fs::write(fx.line("feat").join("b.txt"), "b\n").unwrap();
     fx.layr(&fx.line("feat"), ["snap", "-m", "feat"]).ok().unwrap();
     let before = log.count();
-    fx.layr(&fx.line("feat"), ["land"]).ok().unwrap();
-    let land = log.count() - before;
+    let (_, land_cost) = fx.layr(&fx.line("feat"), ["land"]).measure().unwrap();
+    let land = (log.count() - before, land_cost.get(layr_testkit::Cost::DbOpens));
     let main_tip = git_ref("main", "refs/heads/main").unwrap();
     assert!(names.iter().all(|n| git_ref(n, "refs/heads/main").as_deref() == Some(main_tip.as_str())), "land must move refs/heads/main in every sibling");
-    (close, land)
+    [close, land]
 }
 
-/// `close` and `land` start the same number of Git processes with 2 or 24 sibling lines:
-/// the ref fan-out into sibling `.git/` mirrors runs in process, not one `git` per line.
+/// `close` and `land` start the same number of Git processes and open SQLite the same number
+/// of times with 2 or 24 sibling lines: the ref fan-out into sibling `.git/` mirrors runs in
+/// process on one connection, not one `git` and one database open per line.
 #[test]
 #[cfg(unix)]
 fn close_and_land_spawn_constant_git_processes_across_line_count() {
-    let small = close_and_land_git_spawns("git-spawn-few", 2);
-    let large = close_and_land_git_spawns("git-spawn-many", 24);
-    assert_eq!(small, large, "(close, land) Git spawns must not grow with sibling lines: 2 lines {small:?}, 24 lines {large:?}");
+    let small = close_and_land_fanout_cost("git-spawn-few", 2);
+    let large = close_and_land_fanout_cost("git-spawn-many", 24);
+    assert_eq!(small, large, "[close, land] (Git spawns, DbOpens) must not grow with sibling lines: 2 lines {small:?}, 24 lines {large:?}");
 }
