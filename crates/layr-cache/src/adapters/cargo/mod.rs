@@ -3,14 +3,17 @@
 mod bin_dep;
 #[cfg(test)]
 mod cargo_tests;
+mod env_dep;
 mod watch;
 
 use bin_dep::{cargo_binary_dep_hits, relocate_cargo_binary_dep};
+use env_dep::{relocate_dep_info_file, relocation_pairs, replace_pairs, DepRelocate};
 use watch::{collect_cargo_unit_roots, fingerprint_json_hits, WatchCtx};
 
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -131,9 +134,7 @@ impl CacheAdapter for CargoAdapter {
             bail!("cargo cache dir does not exist: {}", ctx.cache_dir.display());
         }
 
-        let old_prefix = ctx.old_root.as_deref().map(normalize_prefix);
-        let new_prefix = normalize_prefix(&ctx.new_root);
-        let old_rewrite = old_prefix.as_deref().filter(|old| !old.is_empty() && *old != new_prefix);
+        let pairs = relocation_pairs(ctx.old_root.as_deref(), &ctx.new_root);
 
         let mut work: Vec<(PathBuf, CargoFileKind)> = Vec::new();
         collect_cargo_metadata_files(&ctx.cache_dir, CargoDirState::Root, &mut work)?;
@@ -146,6 +147,7 @@ impl CacheAdapter for CargoAdapter {
         let all_oldest = std::sync::atomic::AtomicI64::new(init_cap);
         let has_comparison = std::sync::atomic::AtomicBool::new(false);
         let broken = std::sync::Mutex::new(Vec::new());
+        let stale_env_deps = std::sync::Mutex::new(Vec::new());
         // Cargo 1.101 hard-links `<profile>/*.trim-paths.json` and `build/<pkg>/<hash>/out/*.trim-paths.json`
         // to the same inode; serialize sidecar stat/rewrite/set_mtime to avoid truncating races.
         let trim_paths_lock = std::sync::Mutex::new(());
@@ -164,36 +166,41 @@ impl CacheAdapter for CargoAdapter {
             }
             match kind {
                 CargoFileKind::DepInfo => {
-                    match relocate_dep_info_file(path, old_rewrite, &new_prefix)? {
-                        Ok(true) => { rewritten.fetch_add(1, Ordering::Relaxed); }
-                        Ok(false) => {}
+                    match relocate_dep_info_file(path, &pairs)? {
+                        Ok(DepRelocate::Unchanged) => {}
+                        Ok(DepRelocate::Rewritten) => { rewritten.fetch_add(1, Ordering::Relaxed); }
+                        Ok(DepRelocate::StaleEnvDep { rewritten: rw }) => {
+                            if rw { rewritten.fetch_add(1, Ordering::Relaxed); }
+                            stale_env_deps.lock().unwrap_or_else(|e| e.into_inner()).push(path.clone());
+                        }
                         Err(problem) => broken.lock().unwrap_or_else(|e| e.into_inner()).push((path.clone(), *kind, problem)),
                     }
                 }
                 CargoFileKind::FingerprintJson => {
-                    if relocate_fingerprint_json(path, old_rewrite, &new_prefix)? {
+                    if relocate_fingerprint_json(path, &pairs)? {
                         rewritten.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 CargoFileKind::TrimPathsJson => {
-                    if relocate_trim_paths_json(path, old_rewrite, &new_prefix)? {
+                    if relocate_trim_paths_json(path, &pairs)? {
                         rewritten.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 CargoFileKind::RootOutput => {
-                    if relocate_plain_path_file(path, old_rewrite, &new_prefix)? {
+                    if relocate_plain_path_file(path, &pairs)? {
                         rewritten.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 CargoFileKind::StaleBuildCache => {
-                    let removed = old_rewrite.is_some_and(|old| {
-                        fs::read_to_string(path).ok().is_some_and(|t| t.contains(old) && fs::remove_file(path).is_ok())
-                    });
+                    let removed = !pairs.is_empty()
+                        && fs::read_to_string(path).ok().is_some_and(|t| {
+                            pairs.iter().any(|(old, _)| t.contains(old.as_str())) && fs::remove_file(path).is_ok()
+                        });
                     if removed { rewritten.fetch_add(1, Ordering::Relaxed); }
                 }
                 CargoFileKind::Timestamp => {
-                    if let Some(old) = old_rewrite && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("dep-")) {
-                        match relocate_cargo_binary_dep(path, old, &new_prefix)? {
+                    if !pairs.is_empty() && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("dep-")) {
+                        match relocate_cargo_binary_dep(path, &pairs)? {
                             Ok(true) => { rewritten.fetch_add(1, Ordering::Relaxed); }
                             Ok(false) => {}
                             Err(problem) => broken.lock().unwrap_or_else(|e| e.into_inner()).push((path.clone(), *kind, problem)),
@@ -208,7 +215,9 @@ impl CacheAdapter for CargoAdapter {
         let mut warnings = Vec::new();
         let mut broken = broken.into_inner().unwrap_or_else(|e| e.into_inner());
         broken.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
-        let fp_map = (!broken.is_empty()).then(|| index_classic_fingerprints(&work));
+        let mut stale_env_deps = stale_env_deps.into_inner().unwrap_or_else(|e| e.into_inner());
+        stale_env_deps.sort();
+        let fp_map = (!broken.is_empty() || !stale_env_deps.is_empty()).then(|| index_classic_fingerprints(&work));
         let mut invalidated = HashSet::new();
         let mut corrupt_details = Vec::new();
         for (path, kind, problem) in broken {
@@ -234,8 +243,38 @@ impl CacheAdapter for CargoAdapter {
             warnings.push(format!("invalidated {} units (corrupted Cargo dep-info, e.g. {first})", invalidated.len()));
         }
 
+        let mut env_invalidated = 0usize;
+        for path in stale_env_deps {
+            let units = cargo_unit_fingerprints(&ctx.cache_dir, &path, fp_map.as_ref().unwrap());
+            if units.is_empty() && is_unit_dep_info_path(&path) {
+                let file = path.strip_prefix(&ctx.cache_dir).unwrap_or(&path).display().to_string();
+                let unmappable_unit_dep = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str())
+                    == Some("deps")
+                    && path.file_stem().and_then(|s| s.to_str()).and_then(split_cargo_unit_hash).is_none();
+                if unmappable_unit_dep {
+                    bail!("cannot map Cargo unit dep-info {file} with compile-time env-dep referencing old root");
+                }
+                if !unit_already_invalidated(&path, &invalidated) {
+                    warnings.push(format!("left {file} unmapped: compile-time env-dep referencing old root (no matching fingerprint dir)"));
+                }
+                continue;
+            }
+            for unit in units {
+                if !invalidated.contains(&unit) && unit.is_dir() {
+                    let _ = remove_cargo_unit(&ctx.cache_dir, &unit, &mut invalidated)?;
+                    env_invalidated += 1;
+                }
+            }
+        }
+
         let mut notes = Vec::new();
-        if let Some(old) = old_rewrite { notes.push(format!("relocated cargo metadata {old} -> {new_prefix}")); }
+        if let Some((old, new)) = pairs.last() {
+            notes.push(format!("relocated cargo metadata {old} -> {new}"));
+        }
+        if env_invalidated > 0 {
+            let noun = if env_invalidated == 1 { "unit" } else { "units" };
+            notes.push(format!("invalidated {env_invalidated} {noun} with compile-time env-dep referencing old root"));
+        }
         let baseline = if has_comparison.load(Ordering::Relaxed) { oldest.into_inner() } else { all_oldest.into_inner() };
         notes.push(format!("sources at or before {baseline}"));
         Ok(RelocateReport {
@@ -482,8 +521,8 @@ pub(super) fn collect_cargo_metadata_files(
     Ok(())
 }
 
-pub(super) fn index_classic_fingerprints(work: &[(PathBuf, CargoFileKind)]) -> HashMap<(PathBuf, String), Option<PathBuf>> {
-    let mut map: HashMap<(PathBuf, String), Option<PathBuf>> = HashMap::new();
+pub(super) fn index_classic_fingerprints(work: &[(PathBuf, CargoFileKind)]) -> HashMap<(PathBuf, String), Vec<PathBuf>> {
+    let mut map: HashMap<(PathBuf, String), Vec<PathBuf>> = HashMap::new();
     for (path, kind) in work {
         if *kind == CargoFileKind::Entry
             && let Some(parent) = path.parent()
@@ -491,23 +530,45 @@ pub(super) fn index_classic_fingerprints(work: &[(PathBuf, CargoFileKind)]) -> H
             && let Some(profile) = parent.parent()
             && let Some((_, h)) = path.file_name().and_then(|n| n.to_str()).and_then(split_cargo_unit_hash)
         {
-            map.entry((profile.to_path_buf(), h.to_owned()))
-                .and_modify(|cur| { if cur.as_deref() != Some(path.as_path()) { *cur = None; } })
-                .or_insert(Some(path.clone()));
+            let entry = map.entry((profile.to_path_buf(), h.to_owned())).or_default();
+            if !entry.contains(path) { entry.push(path.clone()); }
         }
     }
     map
 }
 
+fn is_unit_dep_info_path(path: &Path) -> bool {
+    let Some(parent) = path.parent() else { return false };
+    let Some(parent_name) = parent.file_name().and_then(|n| n.to_str()) else { return false };
+    if matches!(parent_name, "out" | "deps") { return true; }
+    if parent_name == "examples" {
+        return path.file_stem().and_then(|s| s.to_str()).and_then(split_cargo_unit_hash).is_some();
+    }
+    parent.parent().and_then(|g| g.file_name()).is_some_and(|n| n == "build") && is_classic_unit(parent)
+}
+
+fn unit_already_invalidated(path: &Path, invalidated: &HashSet<PathBuf>) -> bool {
+    let Some(parent) = path.parent() else { return false };
+    let Some(parent_name) = parent.file_name().and_then(|n| n.to_str()) else { return false };
+    if parent_name == "out" {
+        return parent.parent().is_some_and(|p| invalidated.contains(&p.join("fingerprint")));
+    }
+    let Some(grandparent) = parent.parent() else { return false };
+    if grandparent.file_name().is_some_and(|n| n == "build") && is_classic_unit(parent) {
+        return grandparent.parent().is_some_and(|p| invalidated.contains(&p.join(".fingerprint").join(parent_name)));
+    }
+    false
+}
+
 /// The single fingerprint directory of a 1-to-1 unit dep-info file (`out/*.d`,
 /// `build/<pkg>-<hash>/*.d`, `deps/*-<hash>.d`, `examples/*-<hash>.d`), excluding aggregate
-/// profile `.d` files (`<profile>/lib<crate>.d`).
+/// profile `.d` files (`<profile>/lib<crate>.d`). Colliding classic hashes return `None`.
 pub(super) fn unit_dep_fingerprint_dir_with_map(
-    cache_dir: &Path, path: &Path, fp_by_profile_hash: &HashMap<(PathBuf, String), Option<PathBuf>>,
+    cache_dir: &Path, path: &Path, fp_by_profile_hash: &HashMap<(PathBuf, String), Vec<PathBuf>>,
 ) -> Option<PathBuf> {
     let parent = path.parent()?;
     let parent_name = parent.file_name()?.to_str()?;
-    // Cargo 1.100: build/<pkg>/<hash>/out/<crate>-<hash>.d
+    // Cargo 1.100+: build/<pkg>/<hash>/out/<crate>-<hash>.d
     if parent_name == "out" {
         return parent.parent().map(|p| p.join("fingerprint")).filter(|p| p.is_dir() && p.starts_with(cache_dir));
     }
@@ -516,11 +577,13 @@ pub(super) fn unit_dep_fingerprint_dir_with_map(
     if grandparent.file_name().is_some_and(|n| n == "build") && is_classic_unit(parent) {
         return grandparent.parent().map(|p| p.join(".fingerprint").join(parent_name)).filter(|p| p.is_dir() && p.starts_with(cache_dir));
     }
-    // Classic: deps/<crate>-<hash>.d and examples/<name>-<hash>.d.
+    // Classic: deps/<crate>-<hash>.d and examples/<name>-<hash>.d (unique 1-to-1 match only).
     if matches!(parent_name, "deps" | "examples")
         && let Some((_, hash)) = path.file_stem().and_then(|s| s.to_str()).and_then(split_cargo_unit_hash)
     {
-        return fp_by_profile_hash.get(&(grandparent.to_path_buf(), hash.to_owned())).and_then(Clone::clone)
+        return fp_by_profile_hash.get(&(grandparent.to_path_buf(), hash.to_owned()))
+            .filter(|v| v.len() == 1)
+            .and_then(|v| v.first().cloned())
             .filter(|u| u.starts_with(cache_dir));
     }
     None
@@ -529,10 +592,21 @@ pub(super) fn unit_dep_fingerprint_dir_with_map(
 /// The fingerprint directory(ies) of the Cargo unit(s) that wrote the dep-info file `path`.
 /// Removing them makes Cargo rebuild those units (and their dependents) and nothing else.
 fn cargo_unit_fingerprints(
-    cache_dir: &Path, path: &Path, fp_by_profile_hash: &HashMap<(PathBuf, String), Option<PathBuf>>,
+    cache_dir: &Path, path: &Path, fp_by_profile_hash: &HashMap<(PathBuf, String), Vec<PathBuf>>,
 ) -> Vec<PathBuf> {
     if let Some(unit) = unit_dep_fingerprint_dir_with_map(cache_dir, path, fp_by_profile_hash) { return vec![unit]; }
     let Some(parent) = path.parent() else { return Vec::new() };
+    // Classic deps/examples hash collision: invalidate every colliding `.fingerprint/*-<hash>` dir.
+    if let Some(parent_name) = parent.file_name().and_then(|n| n.to_str())
+        && matches!(parent_name, "deps" | "examples")
+        && let Some(grandparent) = parent.parent()
+        && let Some((_, hash)) = path.file_stem().and_then(|s| s.to_str()).and_then(split_cargo_unit_hash)
+    {
+        return fp_by_profile_hash.get(&(grandparent.to_path_buf(), hash.to_owned()))
+            .map(|v| v.iter().filter(|u| u.starts_with(cache_dir)).cloned().collect())
+            .unwrap_or_default();
+    }
+    if is_unit_dep_info_path(path) { return Vec::new(); }
     // Aggregate profile dep-info `<profile>/lib<crate>.d` or `<profile>/<bin>.d`: map to matching units.
     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
         let mut found = package_fingerprint_dirs_in(cache_dir, parent, &stem.replace('-', "_"));
@@ -544,60 +618,52 @@ fn cargo_unit_fingerprints(
     Vec::new()
 }
 
-fn read_with_mtime(path: &Path) -> Result<(Vec<u8>, SystemTime)> {
+pub(super) fn read_with_mtime(path: &Path) -> Result<(Vec<u8>, SystemTime)> {
     let orig_mtime = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?.modified()?;
     let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     Ok((bytes, orig_mtime))
 }
 
 /// Rewrite `path` in place and give it back its time, so Cargo compares it as before.
-fn write_relocated(path: &Path, bytes: &[u8], orig_mtime: SystemTime) -> Result<bool> {
+pub(super) fn write_relocated(path: &Path, bytes: &[u8], orig_mtime: SystemTime) -> Result<bool> {
     fs::write(path, bytes).with_context(|| format!("write {}", path.display()))?;
     layr_objects::fsutil::set_mtime(&fs::File::open(path)?, orig_mtime).with_context(|| format!("set mtime of {}", path.display()))?;
     Ok(true)
 }
 
-fn relocate_plain_path_file(path: &Path, old_prefix: Option<&str>, new_prefix: &str) -> Result<bool> {
+fn relocate_plain_path_file(path: &Path, pairs: &[(String, String)]) -> Result<bool> {
     let (bytes, orig_mtime) = read_with_mtime(path)?;
-    let (Ok(text), Some(old)) = (std::str::from_utf8(&bytes), old_prefix) else { return Ok(false) };
-    if !text.contains(old) { return Ok(false); }
-    write_relocated(path, text.replace(old, new_prefix).as_bytes(), orig_mtime)
-}
-
-fn relocate_dep_info_file(path: &Path, old_prefix: Option<&str>, new_prefix: &str) -> Result<Result<bool, String>> {
-    let (bytes, orig_mtime) = read_with_mtime(path)?;
-    if bytes.contains(&0) { return Ok(Err("corrupted Cargo dep-info (NUL byte)".into())); }
-    let Ok(text) = std::str::from_utf8(&bytes) else { return Ok(Err("corrupted Cargo dep-info (invalid UTF-8)".into())); };
-    if text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).is_some_and(|l| !l.contains(':')) {
-        return Ok(Err("corrupted Cargo dep-info (missing ':' separator)".into()));
-    }
-    let Some(old) = old_prefix else { return Ok(Ok(false)); };
-    let (old_esc, new_esc) = (old.replace(' ', "\\ "), new_prefix.replace(' ', "\\ "));
-    let updated = if old_esc != old { text.replace(&old_esc, &new_esc) } else { text.to_owned() }.replace(old, new_prefix);
-    if updated == text { return Ok(Ok(false)); }
-    Ok(Ok(write_relocated(path, updated.as_bytes(), orig_mtime)?))
+    let Ok(text) = std::str::from_utf8(&bytes) else { return Ok(false) };
+    let updated = replace_pairs(text, pairs);
+    if updated.as_ref() == text { return Ok(false); }
+    write_relocated(path, updated.as_bytes(), orig_mtime)
 }
 
 fn relocate_json_file(
-    path: &Path, old_prefix: Option<&str>, new_prefix: &str, label: &str,
-    rewrite: impl FnOnce(&mut Value, &str, &str) -> bool,
+    path: &Path, pairs: &[(String, String)], label: &str,
+    rewrite: impl FnOnce(&mut Value, &[(String, String)]) -> bool,
 ) -> Result<bool> {
     let (bytes, orig_mtime) = read_with_mtime(path)?;
     let mut val: Value = serde_json::from_slice(&bytes).with_context(|| format!("corrupted Cargo {label} JSON in {}", path.display()))?;
-    let Some(old) = old_prefix else { return Ok(false); };
-    if !rewrite(&mut val, old, new_prefix) { return Ok(false); }
+    if pairs.is_empty() || !rewrite(&mut val, pairs) { return Ok(false); }
     write_relocated(path, &serde_json::to_vec(&val)?, orig_mtime)
 }
 
-fn relocate_fingerprint_json(path: &Path, old_prefix: Option<&str>, new_prefix: &str) -> Result<bool> {
-    relocate_json_file(path, old_prefix, new_prefix, "fingerprint", rewrite_json_strings)
+fn relocate_fingerprint_json(path: &Path, pairs: &[(String, String)]) -> Result<bool> {
+    relocate_json_file(path, pairs, "fingerprint", rewrite_json_strings)
 }
 
-fn rewrite_json_strings(val: &mut Value, old: &str, new: &str) -> bool {
+fn rewrite_json_strings(val: &mut Value, pairs: &[(String, String)]) -> bool {
     match val {
-        Value::String(s) if s.contains(old) => { *s = s.replace(old, new); true }
-        Value::Array(items) => items.iter_mut().fold(false, |acc, v| acc | rewrite_json_strings(v, old, new)),
-        Value::Object(map) => map.values_mut().fold(false, |acc, v| acc | rewrite_json_strings(v, old, new)),
+        Value::String(s) => match replace_pairs(s, pairs) {
+            Cow::Owned(next) => { *s = next; true }
+            Cow::Borrowed(_) => false,
+        },
+        Value::Array(items) => items.iter_mut().fold(false, |acc, v| acc | rewrite_json_strings(v, pairs)),
+        Value::Object(map) => map.iter_mut().fold(false, |acc, (k, v)| {
+            // Preserve recorded compile-time / build-script env values so Cargo detects changes natively.
+            if matches!(k.as_str(), "RerunIfEnvChanged" | "env") { acc } else { acc | rewrite_json_strings(v, pairs) }
+        }),
         _ => false,
     }
 }
@@ -605,20 +671,21 @@ fn rewrite_json_strings(val: &mut Value, old: &str, new: &str) -> bool {
 /// Rewrite a path only when it equals `old` or is a path-component descendant (`old/...`),
 /// preserving sibling paths sharing a string prefix (e.g. `../main-other`).
 fn rewrite_path_prefix(s: &mut String, old: &str, new: &str) -> bool {
+    if old.is_empty() { return false; }
     let Some(rest) = s.strip_prefix(old) else { return false };
     if !rest.is_empty() && !rest.starts_with('/') && !(cfg!(windows) && rest.starts_with('\\')) { return false; }
     *s = format!("{new}{rest}");
     true
 }
 
-fn relocate_trim_paths_json(path: &Path, old_prefix: Option<&str>, new_prefix: &str) -> Result<bool> {
-    relocate_json_file(path, old_prefix, new_prefix, "trim-paths", |val, old, new| {
+fn relocate_trim_paths_json(path: &Path, pairs: &[(String, String)]) -> Result<bool> {
+    relocate_json_file(path, pairs, "trim-paths", |val, pairs| {
         let mut changed = val.get_mut("workspace_root")
             .and_then(|v| match v { Value::String(s) => Some(s), _ => None })
-            .is_some_and(|ws| rewrite_path_prefix(ws, old, new));
+            .is_some_and(|ws| pairs.iter().any(|(old, new)| rewrite_path_prefix(ws, old, new)));
         for item in val.get_mut("remaps").and_then(Value::as_array_mut).into_iter().flatten() {
             if let Some(Value::String(to)) = item.get_mut("to") {
-                changed |= rewrite_path_prefix(to, old, new);
+                changed |= pairs.iter().any(|(old, new)| rewrite_path_prefix(to, old, new));
             }
         }
         changed

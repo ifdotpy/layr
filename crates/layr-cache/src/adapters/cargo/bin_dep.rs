@@ -79,9 +79,9 @@ pub(super) fn parse_cargo_binary_dep(data: &[u8]) -> Option<BinDepEntries> {
     (at == data.len()).then_some(out)
 }
 
-pub(super) fn relocate_cargo_binary_dep(path: &Path, old: &str, new: &str) -> Result<Result<bool, String>> {
+pub(super) fn relocate_cargo_binary_dep(path: &Path, pairs: &[(String, String)]) -> Result<Result<bool, String>> {
     let (data, orig_mtime) = read_with_mtime(path)?;
-    if !data.windows(old.len()).any(|w| w == old.as_bytes()) {
+    if !pairs.iter().any(|(old, _)| !old.is_empty() && data.windows(old.len()).any(|w| w == old.as_bytes())) {
         return Ok(Ok(false));
     }
     let Some(entries) = parse_cargo_binary_dep(&data) else {
@@ -89,11 +89,17 @@ pub(super) fn relocate_cargo_binary_dep(path: &Path, old: &str, new: &str) -> Re
     };
     let mut out = Vec::with_capacity(data.len());
     let (mut cursor, mut changed) = (0usize, false);
+    // Only rewrite BinDepKind::Absolute file paths; the trailing env-dep table stays untouched
+    // so Cargo natively compares recorded compile-time env values against the live environment.
     for (kind, range) in entries {
         if kind == BinDepKind::Absolute
             && let Ok(s) = std::str::from_utf8(&data[range.clone()])
-            && let Some(rest) = s.strip_prefix(old)
-            && (rest.is_empty() || rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\')))
+            && let Some((new, rest)) = pairs.iter().find_map(|(old, new)| {
+                if old.is_empty() { return None; }
+                let rest = s.strip_prefix(old.as_str())?;
+                (rest.is_empty() || rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\')))
+                    .then_some((new.as_str(), rest))
+            })
         {
             let replaced = format!("{new}{rest}");
             out.extend_from_slice(&data[cursor..range.start - U32_LEN]);

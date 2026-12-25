@@ -1536,10 +1536,14 @@ fn real_cargo_1101_trim_paths_and_build_profile_relocate_fresh() {
         assert_eq!(rep.diagnostic, None, "{name}: unexpected diagnostic");
         let forked_root = forked_target.parent().unwrap();
         let old_prefix = project.prefix();
+        let old_canon = fs::canonicalize(&project.main).unwrap_or_else(|_| project.main.clone()).display().to_string();
         let new_prefix = forked_root.display().to_string();
+        let new_canon = fs::canonicalize(forked_root).unwrap_or_else(|_| forked_root.to_path_buf()).display().to_string();
+        let sib_canon = fs::canonicalize(&sib_dir).unwrap_or_else(|_| sib_dir.clone()).display().to_string();
 
         // Parse each Cargo 1.101 `*.trim-paths.json` sidecar: workspace paths must move to
-        // `new_prefix`, while the external `../main-other` sibling remap must remain intact.
+        // `new_prefix` (or its canonical path on macOS), while the external `../main-other`
+        // sibling remap must remain intact.
         let mut trim_sidecars = 0usize;
         let mut stack = vec![forked_target.clone()];
         while let Some(d) = stack.pop() {
@@ -1551,16 +1555,21 @@ fn real_cargo_1101_trim_paths_and_build_profile_relocate_fresh() {
                     trim_sidecars += 1;
                     let val: serde_json::Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
                     if let Some(ws) = val.get("workspace_root").and_then(serde_json::Value::as_str) {
-                        assert_eq!(ws, new_prefix, "{name}: workspace_root not relocated in {}", p.display());
+                        assert!(
+                            ws == new_prefix || ws == new_canon,
+                            "{name}: workspace_root not relocated in {}: got '{ws}', expected '{new_prefix}' or '{new_canon}'",
+                            p.display()
+                        );
                     }
                     let mut saw_sibling = false;
                     for item in val.get("remaps").and_then(serde_json::Value::as_array).into_iter().flatten() {
                         if let Some(to) = item.get("to").and_then(serde_json::Value::as_str) {
                             assert!(
-                                !to.starts_with(&format!("{old_prefix}/")) && to != old_prefix,
+                                !to.starts_with(&format!("{old_prefix}/")) && to != old_prefix
+                                    && !to.starts_with(&format!("{old_canon}/")) && to != old_canon,
                                 "{name}: stale workspace remap '{to}' in {}", p.display()
                             );
-                            if to == sib_path_str { saw_sibling = true; }
+                            if to == sib_path_str || to == sib_canon { saw_sibling = true; }
                         }
                     }
                     assert!(saw_sibling, "{name}: sibling remap '{sib_path_str}' corrupted in {}: {val}", p.display());
@@ -1571,12 +1580,26 @@ fn real_cargo_1101_trim_paths_and_build_profile_relocate_fresh() {
             assert!(trim_sidecars > 0, "{name}: expected at least one *.trim-paths.json sidecar");
         }
 
+        // `other` and `build.rs` have no compile-time env-dep referencing old_root and must stay
+        // 100% Fresh; `app` captures `old_root` via `env!("EXTRA")` so relocation invalidates only
+        // `app` and Cargo recompiles it against the relocated `build.rs` output without re-running `build.rs`.
         let build_out = run_pinned(forked_root, &["build", "--offline", "-v"]);
         assert!(build_out.status.success(), "{name} build failed: {}", String::from_utf8_lossy(&build_out.stderr));
         let stderr = String::from_utf8_lossy(&build_out.stderr);
         assert!(
-            !stderr.lines().any(|l| l.trim_start().starts_with("Compiling ")),
-            "{name} expected 100% Fresh after relocation, got:\n{stderr}"
+            !stderr.lines().any(|l| {
+                let t = l.trim_start();
+                (t.starts_with("Compiling ") && !t.starts_with("Compiling app "))
+                    || t.contains("build-script-build")
+            }),
+            "{name} expected `other` and `build.rs` 100% Fresh after relocation, got:\n{stderr}"
+        );
+        let build_out2 = run_pinned(forked_root, &["build", "--offline", "-v"]);
+        assert!(build_out2.status.success(), "{name} 2nd build failed: {}", String::from_utf8_lossy(&build_out2.stderr));
+        let stderr2 = String::from_utf8_lossy(&build_out2.stderr);
+        assert!(
+            !stderr2.lines().any(|l| l.trim_start().starts_with("Compiling ")),
+            "{name} expected 100% Fresh on repeat build, got:\n{stderr2}"
         );
 
         // Editing both input.txt and main.rs must read destination input.txt ("v2 sib new"), proving
@@ -1745,4 +1768,402 @@ fn real_cargo_verify_unbumpable_and_input_floor_symmetry() {
     assert!(warm.is_empty(), "unrelated file must not invalidate any unit in clean workspace: {warm:?}");
     let hit = CargoAdapter.verify_unbumpable(&rctx, &["crates/a/src/msg.txt".into()], &[]).unwrap();
     assert!(!hit.is_empty(), "tracked include_str! file must invalidate its unit: {hit:?}");
+}
+
+#[test]
+fn relocate_preserves_env_dep_values_and_invalidates_only_affected_units() {
+    use super::{CacheAdapter, CargoAdapter, RelocateContext};
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+    let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-envdep-unit-{}", rand::random::<u64>())));
+    let old_ws = root.0.join("runs/run-1");
+    let new_ws = root.0.join("runs/run-2");
+    let cache = root.0.join("target");
+    fs::create_dir_all(&new_ws).unwrap();
+    let old_s = old_ws.display().to_string();
+    let new_s = new_ws.display().to_string();
+
+    // Helper: Cargo binary dep-info v1 with file entries AND trailing env-dep entries.
+    let encode_bin_dep = |files: &[(u8, &str)], envs: &[(&str, Option<&str>)]| -> Vec<u8> {
+        let push_str = |v: &mut Vec<u8>, s: &str| {
+            v.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            v.extend_from_slice(s.as_bytes());
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(b"\xff\x01");
+        out.extend_from_slice(&(files.len() as u32).to_le_bytes());
+        for (kind, path) in files {
+            out.push(*kind);
+            push_str(&mut out, path);
+            out.push(0);
+        }
+        out.extend_from_slice(&(envs.len() as u32).to_le_bytes());
+        for (k, v) in envs {
+            push_str(&mut out, k);
+            match v {
+                Some(val) => { out.push(1); push_str(&mut out, val); }
+                None => out.push(0),
+            }
+        }
+        out
+    };
+
+    // 1. Unit with CARGO_BIN_EXE_* and custom env!() in `.d` (Cargo 1.100+ layout).
+    let bin_unit = cache.join(format!("debug/build/it_bin/{H1}"));
+    fs::create_dir_all(bin_unit.join("fingerprint")).unwrap();
+    fs::create_dir_all(bin_unit.join("out")).unwrap();
+    let bin_d = bin_unit.join(format!("out/it_bin-{H1}.d"));
+    fs::write(&bin_d, format!(
+        "{old_s}/target/debug/build/it_bin/{H1}/out/it_bin-{H1}: it_bin/tests/it.rs\n\
+         \n\
+         # env-dep:CARGO_BIN_EXE_mybin={old_s}/target/debug/mybin\n\
+         # env-dep:MY_CUSTOM_ENV={old_s}/custom/data\n"
+    )).unwrap();
+    fs::write(bin_unit.join("fingerprint/test-integration-test-it.json"), b"{}").unwrap();
+
+    // 2. Pure sibling unit with a path-boundary near-miss (`run-10` must NOT match `run-1`).
+    let pure_unit = cache.join(format!("debug/build/pure/{H2}"));
+    fs::create_dir_all(pure_unit.join("fingerprint")).unwrap();
+    fs::create_dir_all(pure_unit.join("out")).unwrap();
+    let pure_d = pure_unit.join(format!("out/pure-{H2}.d"));
+    let near_miss = format!("{old_s}0/other");
+    fs::write(&pure_d, format!(
+        "{old_s}/target/debug/build/pure/{H2}/out/libpure-{H2}.rlib: pure/src/lib.rs\n\
+         \n\
+         # env-dep:OTHER_DIR={near_miss}\n"
+    )).unwrap();
+    fs::write(pure_unit.join("fingerprint/lib-pure.json"), b"{}").unwrap();
+
+    // 3. `OUT_DIR` include-only crate (like serde_core) stays Fresh; runtime-only `OUT_DIR` invalidates.
+    let ser_h = "1111222233334444";
+    let ser_unit = cache.join(format!("debug/build/ser/{ser_h}"));
+    fs::create_dir_all(ser_unit.join("fingerprint")).unwrap();
+    fs::create_dir_all(ser_unit.join("out")).unwrap();
+    let ser_out_dir = format!("{old_s}/target/debug/build/ser/aaaa111122223333/out");
+    let ser_d = ser_unit.join(format!("out/ser-{ser_h}.d"));
+    fs::write(&ser_d, format!(
+        "{old_s}/target/debug/build/ser/{ser_h}/out/libser-{ser_h}.rlib: ser/src/lib.rs {ser_out_dir}/private.rs\n\
+         \n\
+         # env-dep:OUT_DIR={ser_out_dir}\n"
+    )).unwrap();
+    fs::write(ser_unit.join("fingerprint/lib-ser.json"), b"{}").unwrap();
+
+    let rt_h = "5555666677778888";
+    let rt_unit = cache.join(format!("debug/build/rt_out/{rt_h}"));
+    fs::create_dir_all(rt_unit.join("fingerprint")).unwrap();
+    fs::create_dir_all(rt_unit.join("out")).unwrap();
+    let rt_d = rt_unit.join(format!("out/rt_out-{rt_h}.d"));
+    fs::write(&rt_d, format!(
+        "{old_s}/target/debug/build/rt_out/{rt_h}/out/librt_out-{rt_h}.rlib: rt_out/src/lib.rs\n\
+         \n\
+         # env-dep:OUT_DIR={old_s}/target/debug/build/rt_out/bbbb111122223333/out\n"
+    )).unwrap();
+    fs::write(rt_unit.join("fingerprint/lib-rt_out.json"), b"{}").unwrap();
+
+    // 4. Classic layout `.d` with CARGO_MANIFEST_DIR env-dep invalidates its `.fingerprint/<pkg>-<hash>` unit.
+    let classic_h = "aaaa111122223333";
+    let classic_fp = cache.join(format!("debug/.fingerprint/classic_env-{classic_h}"));
+    fs::create_dir_all(&classic_fp).unwrap();
+    fs::create_dir_all(cache.join("debug/deps")).unwrap();
+    fs::write(classic_fp.join("lib-classic_env.json"), b"{}").unwrap();
+    fs::write(cache.join(format!("debug/deps/classic_env-{classic_h}.d")), format!(
+        "{old_s}/target/debug/deps/libclassic_env-{classic_h}.rlib: classic_env/src/lib.rs\n\
+         \n\
+         # env-dep:CARGO_MANIFEST_DIR={old_s}/classic_env\n"
+    )).unwrap();
+
+    // 5. Binary `dep-*` with BOTH an absolute file path AND `CARGO_BIN_EXE_*` / custom env values,
+    // plus fingerprint JSON with BOTH `RerunIfChanged` and `RerunIfEnvChanged`.
+    let dep_fp = cache.join("debug/.fingerprint/envbin-9999000011112222");
+    fs::create_dir_all(&dep_fp).unwrap();
+    let bin_dep_path = dep_fp.join("dep-lib-envbin");
+    let abs_file = format!("{old_s}/src/generated.rs");
+    let bin_exe_val = format!("{old_s}/target/debug/app");
+    let custom_val = format!("{old_s}/custom/file");
+    fs::write(&bin_dep_path, encode_bin_dep(
+        &[(1, &abs_file), (0, "src/lib.rs")],
+        &[("CARGO_BIN_EXE_app", Some(&bin_exe_val)), ("MY_CUSTOM_ENV", Some(&custom_val))],
+    )).unwrap();
+    let json_path = dep_fp.join("run-build-script-build.json");
+    fs::write(&json_path, format!(
+        r#"{{"local":[{{"RerunIfChanged":{{"output":"out","paths":["{old_s}/watched"]}}}},{{"RerunIfEnvChanged":{{"var":"MY_BS_ENV","val":"{old_s}/bs_val"}}}}]}}"#
+    )).unwrap();
+
+    let ctx = RelocateContext {
+        old_root: Some(old_ws),
+        new_root: new_ws,
+        cache_dir: cache.clone(),
+        cache_rel_path: "target".into(),
+        baseline_mtime: 100,
+        origin: None,
+    };
+    let rep = CargoAdapter.relocate(&ctx).unwrap();
+    assert!(rep.warnings.is_empty(), "unexpected warnings: {:?}", rep.warnings);
+
+    // 1. `.d` `# env-dep:` lines must NOT be rewritten; only affected units invalidated.
+    let bin_d_after = fs::read_to_string(&bin_d).unwrap();
+    assert!(bin_d_after.contains(&format!("{new_s}/target/debug/build/it_bin/{H1}/out/it_bin-{H1}:")), "{bin_d_after}");
+    assert!(bin_d_after.contains(&format!("# env-dep:CARGO_BIN_EXE_mybin={old_s}/target/debug/mybin")), "{bin_d_after}");
+    assert!(bin_d_after.contains(&format!("# env-dep:MY_CUSTOM_ENV={old_s}/custom/data")), "{bin_d_after}");
+    assert!(!bin_unit.join("fingerprint").exists(), "unit with CARGO_BIN_EXE_* env-dep must be invalidated");
+
+    // 2. Pure sibling unit stays Fresh.
+    assert!(pure_unit.join("fingerprint/lib-pure.json").is_file(), "pure sibling unit must stay Fresh");
+
+    // 3. Include-only OUT_DIR stays Fresh (with `# env-dep:OUT_DIR` un-rewritten); runtime-only OUT_DIR invalidates.
+    assert!(ser_unit.join("fingerprint/lib-ser.json").is_file(), "include-only OUT_DIR unit must stay Fresh");
+    let ser_d_after = fs::read_to_string(&ser_d).unwrap();
+    assert!(ser_d_after.contains(&format!("# env-dep:OUT_DIR={ser_out_dir}")), "{ser_d_after}");
+    assert!(!rt_unit.join("fingerprint").exists(), "runtime-only OUT_DIR unit must be invalidated");
+
+    // 4. Classic layout `.fingerprint/<pkg>-<hash>` unit with CARGO_MANIFEST_DIR env-dep is invalidated.
+    assert!(!classic_fp.exists(), "classic layout unit with CARGO_MANIFEST_DIR env-dep must be invalidated");
+
+    // 5. Binary `dep-*` rewrites absolute file path ONLY and preserves env-dep entries byte-for-byte.
+    let dep_after = fs::read(&bin_dep_path).unwrap();
+    let expected_bin_dep = encode_bin_dep(
+        &[(1, &format!("{new_s}/src/generated.rs")), (0, "src/lib.rs")],
+        &[("CARGO_BIN_EXE_app", Some(&bin_exe_val)), ("MY_CUSTOM_ENV", Some(&custom_val))],
+    );
+    assert_eq!(dep_after, expected_bin_dep, "binary dep-* env-dep values must never be rewritten to new_root");
+
+    // 6. Fingerprint JSON rewrites RerunIfChanged path ONLY and preserves RerunIfEnvChanged.val.
+    let json_after: serde_json::Value = serde_json::from_str(&fs::read_to_string(&json_path).unwrap()).unwrap();
+    assert_eq!(json_after["local"][0]["RerunIfChanged"]["paths"][0], format!("{new_s}/watched"));
+    assert_eq!(json_after["local"][1]["RerunIfEnvChanged"]["val"], format!("{old_s}/bs_val"));
+}
+
+#[test]
+fn real_relocate_recompiles_env_dep_after_origin_deleted_and_keeps_pure_fresh() {
+    let project = Project::new("env-dep-e2e");
+    project.write("Cargo.toml", b"[workspace]\nresolver = \"2\"\nmembers = [\"crate_pure\", \"crate_env\"]\n");
+    project.write("crate_pure/Cargo.toml", b"[package]\nname = \"crate_pure\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    project.write("crate_pure/src/lib.rs", b"pub fn answer() -> i32 { 42 }\n#[test] fn pure_ok() { assert_eq!(answer(), 42); }\n");
+    project.write("crate_env/Cargo.toml", b"[package]\nname = \"crate_env\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncrate_pure = { path = \"../crate_pure\" }\n");
+    project.write("crate_env/fixture.txt", b"INITIAL\n");
+    project.write("crate_env/src/lib.rs", br#"
+#[test]
+fn reads_manifest_dir_fixture() {
+    let dir = env!("CARGO_MANIFEST_DIR");
+    let text = std::fs::read_to_string(std::path::Path::new(dir).join("fixture.txt"))
+        .unwrap_or_else(|e| panic!("failed reading {dir}/fixture.txt: {e}"));
+    println!("FIXTURE_DIR={dir} FIXTURE_TEXT={}", text.trim());
+    assert_eq!(crate_pure::answer(), 42);
+}
+"#);
+    let commit = project.commit("workspace");
+
+    // 1. Fork ephemeral dir A, build and run `cargo test`, save cache via `layr-cache`.
+    let dir_a = PathBuf::from(project.repo.line_new("run-a", Some(&commit), None).unwrap().path);
+    fs::write(dir_a.join("crate_env/fixture.txt"), "FROM_DIR_A\n").unwrap();
+    let run_a = Command::new("cargo")
+        .args(["test", "--offline", "--workspace", "--", "--nocapture"])
+        .env("CARGO_TARGET_DIR", dir_a.join("target"))
+        .env("CARGO_INCREMENTAL", "0")
+        .env("RUSTC_WRAPPER", "")
+        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
+        .current_dir(&dir_a)
+        .output()
+        .unwrap();
+    assert!(run_a.status.success(), "dir A cargo test failed: {}", String::from_utf8_lossy(&run_a.stderr));
+    assert!(String::from_utf8_lossy(&run_a.stdout).contains("FIXTURE_TEXT=FROM_DIR_A"));
+
+    let platform = PlatformKey::for_adapter("cargo");
+    CacheManager::save_seed(&project.repo, &commit, "target", &dir_a.join("target"), "cargo", &platform).unwrap();
+
+    // 2. Delete dir A completely (simulating ephemeral `layr run` directory teardown).
+    fs::remove_dir_all(&dir_a).unwrap();
+    assert!(!dir_a.exists(), "dir A must be deleted before restoring into dir B");
+
+    // 3. Restore and relocate cache into dir B with its own `fixture.txt`.
+    let dir_b = PathBuf::from(project.repo.line_new("run-b", Some(&commit), None).unwrap().path);
+    fs::write(dir_b.join("crate_env/fixture.txt"), "FROM_DIR_B\n").unwrap();
+    let decl = workspace_cache(None);
+    let rep = CacheManager::materialize_into_line_with_platform(&project.repo, "run-b", "target", &decl, &commit, &platform)
+        .unwrap();
+    assert!(rep.warm_hit && !rep.cold_fallback, "expected warm cache hit in dir B: {:?}", rep.diagnostic);
+
+    // 4. Verify `crate_pure` stays Fresh while `crate_env` recompiles.
+    let build_b = Command::new("cargo")
+        .args(["test", "--offline", "--workspace", "--no-run", "--message-format=json"])
+        .env("CARGO_TARGET_DIR", dir_b.join("target"))
+        .env("CARGO_INCREMENTAL", "0")
+        .env("RUSTC_WRAPPER", "")
+        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
+        .current_dir(&dir_b)
+        .output()
+        .unwrap();
+    assert!(build_b.status.success(), "dir B cargo test --no-run failed: {}", String::from_utf8_lossy(&build_b.stderr));
+    let mut pure_artifacts = Vec::new();
+    let mut env_recompiled = false;
+    for line in String::from_utf8_lossy(&build_b.stdout).lines() {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        if v["reason"] == "compiler-artifact" {
+            let name = v["target"]["name"].as_str().unwrap_or("");
+            let fresh = v["fresh"].as_bool().unwrap_or(false);
+            if name == "crate_pure" {
+                pure_artifacts.push(fresh);
+            } else if name == "crate_env" && !fresh {
+                env_recompiled = true;
+            }
+        }
+    }
+    assert!(!pure_artifacts.is_empty(), "expected compiler-artifact entries for crate_pure");
+    assert!(pure_artifacts.iter().all(|&f| f), "crate_pure must stay Fresh (not recompiled): {pure_artifacts:?}");
+    assert!(env_recompiled, "crate_env must recompile after relocating away from deleted dir A");
+
+    // 5. Run `cargo test` in dir B: must pass, read dir B's fixture, and not reference deleted dir A.
+    let run_b = Command::new("cargo")
+        .args(["test", "--offline", "--workspace", "--", "--nocapture"])
+        .env("CARGO_TARGET_DIR", dir_b.join("target"))
+        .env("CARGO_INCREMENTAL", "0")
+        .env("RUSTC_WRAPPER", "")
+        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
+        .current_dir(&dir_b)
+        .output()
+        .unwrap();
+    let stdout_b = String::from_utf8_lossy(&run_b.stdout);
+    let stderr_b = String::from_utf8_lossy(&run_b.stderr);
+    assert!(run_b.status.success(), "dir B cargo test failed:\nstdout:\n{stdout_b}\nstderr:\n{stderr_b}");
+    assert!(stdout_b.contains("FIXTURE_TEXT=FROM_DIR_B"), "expected dir B fixture content, got:\n{stdout_b}");
+    let dir_a_str = dir_a.display().to_string();
+    assert!(!stdout_b.contains(&dir_a_str), "dir B test output must not reference deleted dir A:\n{stdout_b}");
+}
+
+#[test]
+fn relocate_env_dep_review_edge_cases() {
+    use super::{CacheAdapter, CargoAdapter, RelocateContext};
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+    let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-envdep-edges-{}", rand::random::<u64>())));
+    let old_ws = root.0.join("old_nospace");
+    let new_ws = root.0.join("new with space");
+    let cache = root.0.join("target");
+    fs::create_dir_all(&new_ws).unwrap();
+    let old_s = old_ws.display().to_string();
+    let new_esc = new_ws.display().to_string().replace(' ', "\\ ");
+
+    // 1. Multi-line `# env-dep:` with escaped `\n` before old_root + bracketed value.
+    let ml_unit = cache.join(format!("debug/build/ml/{H1}"));
+    fs::create_dir_all(ml_unit.join("fingerprint")).unwrap();
+    fs::create_dir_all(ml_unit.join("out")).unwrap();
+    let ml_d = ml_unit.join(format!("out/ml-{H1}.d"));
+    fs::write(&ml_d, format!(
+        "{old_s}/target/debug/build/ml/{H1}/out/libml-{H1}.rlib: {old_s}/ml/src/lib.rs\n\
+         \n\
+         # env-dep:MULTILINE_ENV=header\\n{old_s}/line2\n"
+    )).unwrap();
+    fs::write(ml_unit.join("fingerprint/lib-ml.json"), b"{}").unwrap();
+
+    let br_unit = cache.join(format!("debug/build/br/{H2}"));
+    fs::create_dir_all(br_unit.join("fingerprint")).unwrap();
+    fs::create_dir_all(br_unit.join("out")).unwrap();
+    fs::write(br_unit.join(format!("out/br-{H2}.d")), format!(
+        "{old_s}/target/debug/build/br/{H2}/out/libbr-{H2}.rlib: {old_s}/br/src/lib.rs\n\
+         \n\
+         # env-dep:JSON_ENV={{\"p\":[{old_s}]}}\n"
+    )).unwrap();
+    fs::write(br_unit.join("fingerprint/lib-br.json"), b"{}").unwrap();
+
+    // 2. Classic Cargo hash collision: two `.fingerprint/*-<hash>` dirs share one hash.
+    let col_h = "cccc111122223333";
+    let col_a = cache.join(format!("debug/.fingerprint/alpha-{col_h}"));
+    let col_b = cache.join(format!("debug/.fingerprint/beta-{col_h}"));
+    fs::create_dir_all(&col_a).unwrap();
+    fs::create_dir_all(&col_b).unwrap();
+    fs::create_dir_all(cache.join("debug/deps")).unwrap();
+    fs::write(col_a.join("lib-alpha.json"), b"{}").unwrap();
+    fs::write(col_b.join("lib-beta.json"), b"{}").unwrap();
+    fs::write(cache.join(format!("debug/deps/alpha-{col_h}.d")), format!(
+        "{old_s}/target/debug/deps/libalpha-{col_h}.rlib: alpha/src/lib.rs\n\
+         \n\
+         # env-dep:CARGO_MANIFEST_DIR={old_s}/alpha\n"
+    )).unwrap();
+
+    // 3. Pure unit relocated from no-space old_root into space-containing new_root:
+    // non-comment `.d` paths must be Makefile-escaped (`\ `).
+    let sp_h = "dddd111122223333";
+    let sp_unit = cache.join(format!("debug/build/sp/{sp_h}"));
+    fs::create_dir_all(sp_unit.join("fingerprint")).unwrap();
+    fs::create_dir_all(sp_unit.join("out")).unwrap();
+    let sp_d = sp_unit.join(format!("out/sp-{sp_h}.d"));
+    fs::write(&sp_d, format!(
+        "{old_s}/target/debug/build/sp/{sp_h}/out/libsp-{sp_h}.rlib: {old_s}/sp/src/lib.rs\n"
+    )).unwrap();
+    fs::write(sp_unit.join("fingerprint/lib-sp.json"), b"{}").unwrap();
+
+    let ctx = RelocateContext {
+        old_root: Some(old_ws.clone()),
+        new_root: new_ws.clone(),
+        cache_dir: cache.clone(),
+        cache_rel_path: "target".into(),
+        baseline_mtime: 100,
+        origin: None,
+    };
+    let rep = CargoAdapter.relocate(&ctx).unwrap();
+    assert!(rep.warnings.is_empty(), "unexpected warnings: {:?}", rep.warnings);
+    assert!(!ml_unit.join("fingerprint").exists(), "multiline env-dep after escaped \\n must invalidate");
+    assert!(!br_unit.join("fingerprint").exists(), "bracketed env-dep must invalidate");
+    assert!(!col_a.exists() && !col_b.exists(), "all colliding classic .fingerprint/*-<hash> dirs must be invalidated");
+    assert!(sp_unit.join("fingerprint/lib-sp.json").is_file(), "pure unit must stay Fresh");
+    let sp_d_after = fs::read_to_string(&sp_d).unwrap();
+    assert!(sp_d_after.contains(&format!("{new_esc}/sp/src/lib.rs")), "new_root spaces must be Makefile-escaped: {sp_d_after}");
+    let ml_d_after = fs::read_to_string(&ml_d).unwrap();
+    assert!(ml_d_after.contains(&format!("# env-dep:MULTILINE_ENV=header\\n{old_s}/line2")), "{ml_d_after}");
+
+    // 4. Uplifted `target/debug/examples/demo.d` (no hash suffix) with stale env-dep must not
+    // fail relocate or emit an unmapped warning, while its companion hashed unit `.d` invalidates
+    // the owning fingerprint dir cleanly.
+    let ex_cache = root.0.join("target_examples");
+    let ex_fp = ex_cache.join(format!("debug/.fingerprint/demo-{H1}"));
+    fs::create_dir_all(&ex_fp).unwrap();
+    fs::create_dir_all(ex_cache.join("debug/examples")).unwrap();
+    fs::write(ex_fp.join("example-demo.json"), b"{}").unwrap();
+    fs::write(ex_cache.join("debug/examples/demo.d"), format!(
+        "{old_s}/target/debug/examples/demo: examples/demo.rs\n\
+         \n\
+         # env-dep:CARGO_MANIFEST_DIR={old_s}/demo\n"
+    )).unwrap();
+    fs::write(ex_cache.join(format!("debug/examples/demo-{H1}.d")), format!(
+        "{old_s}/target/debug/examples/demo-{H1}: examples/demo.rs\n\
+         \n\
+         # env-dep:CARGO_MANIFEST_DIR={old_s}/demo\n"
+    )).unwrap();
+    let ex_rep = CargoAdapter.relocate(&RelocateContext {
+        old_root: Some(old_ws.clone()),
+        new_root: new_ws.clone(),
+        cache_dir: ex_cache,
+        cache_rel_path: "target".into(),
+        baseline_mtime: 100,
+        origin: None,
+    }).unwrap();
+    assert!(ex_rep.warnings.is_empty(), "uplifted examples/demo.d must not warn: {:?}", ex_rep.warnings);
+    assert!(!ex_fp.exists(), "companion hashed examples/demo-<hash>.d must invalidate owning fingerprint dir");
+
+    // 5. Unmappable 1-to-1 unit `.d` (no `-<16hex>` suffix in `deps/`) with stale env-dep fails closed.
+    let bad_cache = root.0.join("target_unmapped");
+    fs::create_dir_all(bad_cache.join("debug/deps")).unwrap();
+    fs::write(bad_cache.join("debug/deps/unhashed.d"), format!(
+        "{old_s}/target/debug/deps/unhashed.rlib: src/lib.rs\n\
+         \n\
+         # env-dep:CARGO_MANIFEST_DIR={old_s}/pkg\n"
+    )).unwrap();
+    let bad_ctx = RelocateContext {
+        old_root: Some(old_ws),
+        new_root: new_ws,
+        cache_dir: bad_cache,
+        cache_rel_path: "target".into(),
+        baseline_mtime: 100,
+        origin: None,
+    };
+    let err = CargoAdapter.relocate(&bad_ctx).expect_err("unmappable 1-to-1 unit .d with stale env-dep must fail closed");
+    assert!(format!("{err:#}").contains("cannot map Cargo unit dep-info"), "{err:#}");
+
+    // 6. Windows verbatim prefix and drive-letter ASCII case normalization + empty needle safety.
+    assert!(!super::env_dep::env_val_references_root("/old/root/foo", ""));
+    assert_eq!(super::env_dep::norm_win_for_match(r"\\?\C:\Old\Root\pkg"), "c:/Old/Root/pkg");
+    assert_eq!(super::env_dep::norm_win_for_match(r"\\?\UNC\srv\share\old"), "//srv/share/old");
 }
