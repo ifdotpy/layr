@@ -3,7 +3,7 @@
 //! Used identically by the CLI (`layr show <rev>:<path>`, `layr blame --rev`, `layr status <path>`)
 //! and the in-process MCP server (`layr_show`, `layr_blame`, `layr_status`, `layr_why`).
 
-use crate::layer::LayerRouter;
+use crate::layer::{LayerRouter, MAIN_LAYER};
 use crate::model::{CommitRecord, LineRecord};
 use crate::repo_merge::{GitTreeLeaf, WorkspaceProbe};
 use crate::repo::Repo;
@@ -494,10 +494,15 @@ impl Repo {
     /// Missing names and parent steps are normal misses. Ambiguous names,
     /// malformed input and storage errors are never translated into misses.
     pub fn resolve_single_rev(&self, line: Option<&str>, layer: &str, rev: &str) -> Result<Option<String>> {
+        self.resolve_rev_in(line, line.unwrap_or(MAIN_LAYER), layer, rev)
+    }
+
+    /// Like `resolve_single_rev`; a `refs/remotes/*` match must agree with that ref in `git_line`'s `.git`.
+    pub fn resolve_rev_in(&self, line: Option<&str>, git_line: &str, layer: &str, rev: &str) -> Result<Option<String>> {
         let rev = rev.trim();
         if rev.is_empty() { bail!("revision is empty"); }
         if let Some((base, steps)) = split_parent_suffix(rev) {
-            let Some(mut oid) = self.resolve_single_rev(line, layer, base)? else { return Ok(None) };
+            let Some(mut oid) = self.resolve_rev_in(line, git_line, layer, base)? else { return Ok(None) };
             for step in steps {
                 let Some(c) = self.get_commit(&oid)? else { return Ok(None) };
                 let Some(parent) = c.parents.get(step) else { return Ok(None) };
@@ -518,7 +523,7 @@ impl Repo {
                               format!("refs/keep/{rev}"), format!("refs/layers/{layer}/heads/{rev}"),
                               format!("refs/remotes/{rev}")] {
                 if let Some(oid) = refs.query_row([layer, &candidate], |r| r.get::<_, String>(0)).optional()? {
-                    if candidate.starts_with("refs/remotes/") { remote_ref = Some((candidate, oid.clone())); }
+                    if layer == MAIN_LAYER && candidate.starts_with("refs/remotes/") { remote_ref = Some((candidate, oid.clone())); }
                     return Ok(Some(oid));
                 }
             }
@@ -537,27 +542,19 @@ impl Repo {
             }
             Ok(first)
         })?;
-        if let Some((name, oid)) = remote_ref {
-            self.check_remote_ref_matches_native_git(line.unwrap_or("main"), rev, &name, &oid)?;
-        }
+        if let Some((name, oid)) = remote_ref { self.check_native_remote_ref(git_line, rev, &name, &oid)?; }
         Ok(resolved)
     }
 
-    /// Layr records `refs/remotes/<remote>/<branch>` only on `layr fetch`/`layr pull`, while a
-    /// native `git fetch` in the line moves the same ref in its `.git`. When the two disagree,
-    /// either answer could be the one the user means, so refuse instead of picking one silently.
-    fn check_remote_ref_matches_native_git(&self, line_name: &str, rev: &str, ref_name: &str, layr_oid: &str) -> Result<()> {
+    /// A native `git fetch` moves only the line's `refs/remotes/*`: refuse to pick a side when they disagree.
+    fn check_native_remote_ref(&self, line_name: &str, rev: &str, name: &str, layr_oid: &str) -> Result<()> {
         let Some(line) = self.get_line(line_name)? else { return Ok(()) };
-        for dg in self.line_git_dirs(&line) {
-            if !dg.is_dir() { continue; }
-            let Some(native) = crate::git::resolve_git_ref_oid(&dg, ref_name) else { continue };
-            if native != layr_oid {
-                let remote = ref_name.strip_prefix("refs/remotes/").and_then(|r| r.split('/').next()).unwrap_or("<remote>");
-                bail!(
-                    "'{rev}' is ambiguous: Layr records {ref_name} at {} (last `layr fetch {remote}`), but Git in line '{line_name}' has it at {} (native `git fetch`); run `layr fetch {remote}` to update Layr's copy, or pass the commit hash",
-                    crate::short_oid(layr_oid), crate::short_oid(&native),
-                );
-            }
+        for native in self.line_git_dirs(&line).iter().filter_map(|dg| crate::git::resolve_git_ref_oid(dg, name)) {
+            if native == layr_oid { continue; }
+            let (l, n) = (crate::short_oid(layr_oid), crate::short_oid(&native));
+            let remote = self.line_git_remotes()?.into_keys().find(|r| name == format!("refs/remotes/{r}/main"));
+            let fetch = remote.map_or_else(String::new, |r| format!("run `layr pull {r} --fetch-only` to import Git's tip; if Git still has {n} after that, the branch was rewritten upstream, so "));
+            bail!("'{rev}' is ambiguous: Layr has {name} at {l}, but Git in line '{line_name}' has it at {n}; {fetch}drop Git's copy with `git update-ref -d {name}` in that line, or pass {l} to use Layr's copy");
         }
         Ok(())
     }

@@ -1063,7 +1063,7 @@ impl Repo {
             Self::mutable_ref_target(tx, layer, name)?;
             Self::upsert_ref_tx(tx, layer, name, target_oid, immutable, now)
         })?;
-        if layer == "main" && name == MAIN_REF { self.sync_main_mirrors(); }
+        if layer == crate::layer::MAIN_LAYER { self.mirror_moved_main_refs(&[name]); }
         Ok(())
     }
 
@@ -4322,6 +4322,12 @@ impl Repo {
     /// re-reads the current database value under its own lock, even on a retry.
     pub fn sync_main_mirrors(&self) {
         self.mirror_refs_in_lines(&[MAIN_REF], &[]);
+    }
+
+    /// Mirror moved main-layer refs that every line's `.git` shows: `main` and `refs/remotes/*`.
+    pub fn mirror_moved_main_refs<S: AsRef<str>>(&self, names: &[S]) {
+        let names: Vec<&str> = names.iter().map(AsRef::as_ref).filter(|n| *n == MAIN_REF || n.starts_with("refs/remotes/")).collect();
+        if !names.is_empty() { self.mirror_refs_in_lines(&names, &[]); }
     }
 
     /// Prune a closed line's mirrored branch ref from surviving workspaces.

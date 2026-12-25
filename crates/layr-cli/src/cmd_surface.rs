@@ -298,6 +298,7 @@ pub fn cmd_fork(ctx: &CliCtx, opts: ForkOptions) -> Result<()> {
     }
 
     let repo = ctx.open_repo()?;
+    ctx.check_rev_in_active_line(&repo, opts.from.as_deref())?;
     let verb = if opts.from_line.is_some() { "Forked" } else { "Created" };
     opts.create(&repo)?.emit(ctx, &repo, verb)
 }

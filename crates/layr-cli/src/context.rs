@@ -135,6 +135,12 @@ impl CliCtx {
         self.line.clone().unwrap_or_else(|| "main".to_string())
     }
 
+    /// Refuse `rev` if it names a `refs/remotes/*` ref that the active line's `.git` disagrees on.
+    pub fn check_rev_in_active_line(&self, repo: &Repo, rev: Option<&str>) -> Result<()> {
+        let Some(rev) = rev.filter(|r| !r.starts_with("run:") && !r.starts_with("crash:")) else { return Ok(()) };
+        repo.resolve_rev_in(None, &self.active_line(), layr_core::MAIN_LAYER, rev).map(drop)
+    }
+
     pub fn open_line(&self) -> Result<(Repo, String, layr_core::LineRecord)> {
         let repo = self.open_repo()?;
         let name = self.active_line();

@@ -767,6 +767,7 @@ pub(crate) fn execute_land(
         bail!("preview cannot queue, snapshot, rebase or close a line");
     }
     let (repo, line) = (ctx.open_repo()?, ctx.active_line());
+    ctx.check_rev_in_active_line(&repo, expect.as_deref())?;
     let merge_dest_line = if queue {
         line.clone()
     } else {
@@ -1050,17 +1051,16 @@ fn stop_rebase_on_conflicts(repo: &layr_core::Repo, line: &str, flag: Option<boo
 pub fn cmd_rebase(ctx: &CliCtx, onto: String, stop_on_conflicts: Option<bool>) -> Result<()> {
     let (repo, line) = (ctx.open_repo()?, ctx.active_line());
     let stop = stop_rebase_on_conflicts(&repo, &line, stop_on_conflicts)?;
-    let res = repo.rebase_with(&line, &onto, stop).map_err(|e| emit_conflict_stop(ctx, e))?;
+    let onto_oid = repo.resolve_single_rev(Some(&line), "main", &onto)?.ok_or_else(|| anyhow!("cannot resolve '{onto}'"))?;
+    let res = repo.rebase_with(&line, &onto_oid, stop).map_err(|e| emit_conflict_stop(ctx, e))?;
     if ctx.json { return emit_unstopped_json(ctx, &res); }
+    if res.base_oid.is_none() { // only when the line already contains `onto`
+        println!("Already up to date: line '{line}' already contains {onto} ({}); head stays at {}", short_oid(&onto_oid), short_oid(&res.commit_oid));
+        return Ok(());
+    }
     print_union_merged(&res.union_merged);
     for oid in &res.dropped_commits { println!("dropped {}: its change is already in {onto}", short_oid(oid)); }
     print_conflicts_kept("committed", &res.conflicted_paths, res.has_conflicts);
-    // `rebase_with` returns no base only when the line already contains `onto` and nothing moved.
-    if res.base_oid.is_none() {
-        let target = repo.resolve_single_rev(Some(&line), "main", &onto)?.map(|o| short_oid(&o)).unwrap_or_default();
-        println!("Already up to date: line '{line}' already contains {onto} ({target}); head stays at {}", short_oid(&res.commit_oid));
-        return Ok(());
-    }
     if res.has_conflicts { println!("Rebased onto {onto} -> {} with conflicts in: {}", short_oid(&res.commit_oid), res.conflicted_paths.join(", ")); }
     else { println!("Rebased cleanly -> {}", short_oid(&res.commit_oid)); }
     Ok(())
@@ -1316,6 +1316,7 @@ pub(crate) fn create_line_with_policy(repo: &Repo, mounts: &[String], args: Line
 
 pub fn cmd_line_new(ctx: &CliCtx, args: LineNewArgs, mounts: &[String]) -> Result<()> {
     let repo = ctx.open_repo()?;
+    ctx.check_rev_in_active_line(&repo, args.from.as_deref())?;
     create_line_with_policy(&repo, mounts, args)?.emit(ctx, &repo, "Created")
 }
 

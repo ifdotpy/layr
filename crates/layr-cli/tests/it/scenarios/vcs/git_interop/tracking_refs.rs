@@ -210,10 +210,7 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
     repo.set_ref("main", name, &old, true)?;
     let blocked = run_layr(&home, Some(&main), &["fetch", "origin"]);
     assert!(!blocked.status.success() && String::from_utf8_lossy(&blocked.stderr).contains("immutable"));
-    assert_eq!(repo.get_ref("main", name)?.unwrap().target_oid, old);
-    // Layr and the line's Git now disagree on the tracking ref: resolving it must refuse.
-    let ambiguous = run_layr(&home, Some(&main), &["rev-parse", name]);
-    assert!(!ambiguous.status.success() && String::from_utf8_lossy(&ambiguous.stderr).contains("is ambiguous"));
+    assert_eq!(cli(&["rev-parse", name]), old);
     fs::remove_dir_all(root)?;
     Ok(())
 }
@@ -276,53 +273,76 @@ fn rebase_onto_remote_ref_refuses_native_fetch_drift_and_reports_no_op() -> anyh
     let home = root.join("home");
     let repo = layr_core::Repo::init(&home, "app")?;
     let main = repo.project_dir.join("lines/main");
-    let bare = root.join("origin.git");
-    let other = root.join("other");
+    let (bare, other) = (root.join("origin.git"), root.join("other"));
     let git = |dir: &Path, args: &[&str]| {
         assert_ok(&Command::new("git").current_dir(dir).args(args).output().unwrap(), args[0]).trim().to_owned()
     };
+    let refused = |cwd: &Path, args: &[&str]| String::from_utf8_lossy(&layr_err(&home, Some(cwd), args).stderr).into_owned();
     git(&root, &["init", "--bare", "-b", "main", bare.to_str().unwrap()]);
     layr_ok(&home, Some(&main), &["trust", "remote", "add", "origin", bare.to_str().unwrap(), "--local"]);
     fs::write(main.join("base.txt"), "base\n")?;
     layr_ok(&home, Some(&main), &["snap", "-m", "base"]);
     layr_ok(&home, Some(&main), &["push", "origin"]);
     let base = git(&main, &["rev-parse", "HEAD"]);
-
     layr_ok(&home, Some(&main), &["fork", "work"]);
     let work = repo.project_dir.join("lines/work");
     fs::write(work.join("work.txt"), "work\n")?;
     layr_ok(&home, Some(&work), &["snap", "-m", "work"]);
     let work_head = git(&work, &["rev-parse", "HEAD"]);
+    layr_ok(&home, Some(&work), &["push", "origin", "--branch", "topic"]);
 
-    // Someone else advances origin/main outside this project.
+    // Someone else advances main and topic outside this project; the line fetches them natively.
     git(&root, &["clone", "-q", bare.to_str().unwrap(), other.to_str().unwrap()]);
-    fs::write(other.join("upstream.txt"), "upstream\n")?;
-    git(&other, &["add", "upstream.txt"]);
-    git(&other, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "upstream"]);
-    git(&other, &["push", "-q", "origin", "main"]);
-    let upstream = git(&other, &["rev-parse", "HEAD"]);
-
-    // Native fetch in the line: Git sees the new tip, Layr still records the old one.
+    let upstream_commit = |file: &str, push: &[&str]| {
+        fs::write(other.join(file), file).unwrap();
+        git(&other, &["add", file]);
+        git(&other, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", file]);
+        git(&other, &[&["push", "-q"][..], push].concat());
+        git(&other, &["rev-parse", "HEAD"])
+    };
+    let c1 = upstream_commit("upstream.txt", &["origin", "main"]);
+    git(&other, &["fetch", "-q", "origin", "topic"]);
+    git(&other, &["checkout", "-q", "-b", "topic", "FETCH_HEAD"]);
+    upstream_commit("topic.txt", &["origin", "topic"]);
+    git(&other, &["checkout", "-q", "main"]);
     git(&work, &["fetch", "-q", "origin"]);
-    assert_eq!(git(&work, &["rev-parse", "refs/remotes/origin/main"]), upstream);
     assert_eq!(repo.get_ref("main", "refs/remotes/origin/main")?.unwrap().target_oid, base, "Layr copy stays at the last layr fetch");
-    let err = layr_err(&home, Some(&work), &["git", "rebase", "origin/main"]);
-    let stderr = String::from_utf8_lossy(&err.stderr);
-    assert!(stderr.contains("'origin/main' is ambiguous") && stderr.contains(&base[..10]) && stderr.contains(&upstream[..10])
-        && stderr.contains("layr fetch origin"), "{stderr}");
+    let err = refused(&work, &["git", "rebase", "origin/main"]);
+    assert!(err.contains("'origin/main' is ambiguous") && err.contains(&base[..10]) && err.contains(&c1[..10])
+        && err.contains("layr pull origin --fetch-only"), "{err}");
     assert_eq!(git(&work, &["rev-parse", "HEAD"]), work_head, "a refused rebase must not move the line");
+    // Commands that resolve an explicit base or `--expect` use the active line's Git too.
+    assert!(refused(&work, &["fork", "child", "--from", "origin/main"]).contains("is ambiguous"));
+    assert!(refused(&work, &["push", "origin", "--expect", "origin/main"]).contains("is ambiguous"));
+    // Layr fetches only main from Git, so a drifted topic branch is not told to fetch.
+    let topic = refused(&work, &["git", "rebase", "origin/topic"]);
+    assert!(topic.contains("git update-ref -d refs/remotes/origin/topic") && !topic.contains("--fetch-only"), "{topic}");
+    // Layr's own hash, named in the error, works without a fetch.
+    let out = layr_ok(&home, Some(&work), &["git", "rebase", &base[..10]]);
+    assert!(out.contains(&format!("Already up to date: line 'work' already contains {}", &base[..10])), "{out}");
+    assert_eq!(git(&work, &["rev-parse", "HEAD"]), work_head);
+    // A layer other than main never compares against Git's refs/remotes.
+    repo.set_ref("private", "refs/remotes/origin/main", &base, false)?;
+    assert_eq!(repo.resolve_single_rev(Some("work"), "private", "origin/main")?.as_deref(), Some(base.as_str()));
 
-    // After `layr fetch` both agree and the rebase replays the line's commit.
-    layr_ok(&home, Some(&work), &["fetch", "origin"]);
+    // Upstream rewrites main after the native fetch: `layr pull --fetch-only` keeps Git's
+    // native-only commit, so the error repeats until Git's copy is dropped.
+    git(&other, &["reset", "-q", "--hard", &base]);
+    let c2 = upstream_commit("rewritten.txt", &["--force", "origin", "main"]);
+    layr_ok(&home, Some(&work), &["pull", "origin", "--fetch-only"]);
+    let err = refused(&work, &["git", "rebase", "origin/main"]);
+    assert!(err.contains(&c2[..10]) && err.contains(&c1[..10]) && err.contains("git update-ref -d refs/remotes/origin/main"), "{err}");
+    git(&work, &["update-ref", "-d", "refs/remotes/origin/main"]);
     let out = layr_ok(&home, Some(&work), &["git", "rebase", "origin/main"]);
     assert!(out.contains("Rebased cleanly"), "{out}");
     let rebased = git(&work, &["rev-parse", "HEAD"]);
-    assert_eq!(git(&work, &["rev-parse", "HEAD~1"]), upstream);
-    assert!(work.join("upstream.txt").is_file() && work.join("work.txt").is_file());
+    assert_eq!(git(&work, &["rev-parse", "HEAD~1"]), c2);
+    assert!(work.join("rewritten.txt").is_file() && work.join("work.txt").is_file());
 
     // Nothing left to replay: say so and keep the head.
     let out = layr_ok(&home, Some(&work), &["git", "rebase", "origin/main"]);
-    assert!(out.contains("Already up to date: line 'work' already contains origin/main") && out.contains(&upstream[..10]), "{out}");
+    assert!(out.contains("Already up to date: line 'work' already contains origin/main") && out.contains(&c2[..10]), "{out}");
     assert_eq!(git(&work, &["rev-parse", "HEAD"]), rebased);
+    fs::remove_dir_all(root)?;
     Ok(())
 }

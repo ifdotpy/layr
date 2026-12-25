@@ -566,6 +566,7 @@ pub fn cmd_push(
 ) -> Result<()> {
     if tags_only && expect.is_some() { bail!("--expect cannot be combined with --tags"); }
     let repo = ctx.open_repo()?;
+    ctx.check_rev_in_active_line(&repo, expect.as_deref())?;
     let git_layers = repo.sync_declared_layers_from_config(None)?;
     let git_layer_names: std::collections::HashSet<String> =
         git_layers.iter().filter(|l| l.remote_url.is_some()).map(|l| l.name.clone()).collect();
