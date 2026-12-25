@@ -431,8 +431,15 @@ Other merge drivers and other attributes are not supported.
 FUSE lines. Ignored untracked files, including an ignored `.env`, are discarded
 with the line. Unsaved tracked and private changes still prevent closing.
 
-In a LayrFS line, `.git` is a symlink to `<project>/git/<storage-key>.git` so
-Git state stays isolated per line and outside the FUSE overlay. Scripts that
+Each new project registers its lines under `common.git/worktrees/<storage-id>`.
+Git sees the HEAD, index and reflog of each line even while it is archived or
+offline. Layr locks each registration to protect it from `git worktree prune`.
+Branches, remote refs and stashes are shared. Cache exclusions and fsmonitor
+settings belong to each worktree. A native checkout uses a `.git` file.
+LayrFS exposes a managed symlink to the registration. Older projects keep
+standalone mirrors, with LayrFS links to `<project>/git/<storage-key>.git`.
+
+Scripts that
 resolve the checkout root should use `git rev-parse --show-toplevel` rather
 than taking the parent of `git rev-parse --git-common-dir`.
 

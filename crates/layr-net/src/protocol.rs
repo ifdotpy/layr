@@ -882,7 +882,7 @@ pub(crate) fn apply_project_meta_checked(
 
     // 2. Apply all metadata in a single fast millisecond transaction.
     let mut resp = ProjectPushResponse::default();
-    let res: Result<bool> = repo.db.write(|tx| {
+    let res: Result<Vec<String>> = repo.db.write(|tx| {
         // Atomic CAS precondition for `layr push --expect` checked inside the write transaction.
         if let Some(ref exp_main) = req.expected_main_oid {
             let cur_main: Option<String> = tx
@@ -981,7 +981,7 @@ pub(crate) fn apply_project_meta_checked(
         // Refs: every write goes through `Repo::apply_synced_ref_tx` (fast-forward rules, #497),
         // full protection gates on peer push, and one `sync` op_log entry for what moved.
         let before_refs = Repo::synced_refs_before_tx(tx)?;
-        let mut moved: Vec<(String, Option<String>, String)> = Vec::new();
+        let (mut moved, mut main_moved) = (Vec::<(String, Option<String>, String)>::new(), Vec::new());
         for r in &req.refs {
             layr_core::git::validate_git_ref_name(&r.name)?;
             let gate = |existing: Option<&str>| -> Result<()> {
@@ -1006,6 +1006,7 @@ pub(crate) fn apply_project_meta_checked(
                 SyncRefOutcome::Unchanged => resp.accepted_refs += 1,
                 SyncRefOutcome::Applied { old } => {
                     resp.accepted_refs += 1;
+                    if r.layer == layr_core::MAIN_LAYER { main_moved.push(r.name.clone()); }
                     moved.push((r.name.clone(), old, r.target_oid.clone()));
                 }
                 SyncRefOutcome::Skipped => resp.skipped_refs += 1,
@@ -1013,7 +1014,6 @@ pub(crate) fn apply_project_meta_checked(
             }
         }
         Repo::record_synced_refs_tx(tx, source, &before_refs, &moved)?;
-        let main_moved = moved.iter().any(|(name, _, _)| name == "refs/heads/main");
 
         for ce in &req.cache_entries {
             let tree_id = layr_objects::ObjectId::from_hex(&ce.tree_id).map_err(|e| anyhow::anyhow!("invalid cache tree_id: {e}"))?;
@@ -1041,9 +1041,7 @@ pub(crate) fn apply_project_meta_checked(
         else if msg.contains("push lease mismatch") { HttpError { status: StatusCode::CONFLICT, message: msg } }
         else { HttpError::internal(e) }
     })?;
-    if main_moved {
-        repo.sync_main_mirrors();
-    }
+    repo.mirror_moved_main_refs(&main_moved);
     Ok(resp)
 }
 

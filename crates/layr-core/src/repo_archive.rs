@@ -285,7 +285,7 @@ impl Repo {
         if meta.file_type().is_symlink() || !meta.is_dir() { bail!("workspace {} is not a plain folder", managed.display()); }
         if self.read_pending_workspace_json(&line.name)?.is_some() { bail!("an interrupted workspace update is pending; run `layr status` in it first"); }
         if self.has_legacy_fskit_view(line)? { bail!("it has a legacy FSKit view"); }
-        Self::own_git_mirror_on_parent_fs(managed)?;
+        self.own_git_mirror_on_parent_fs(line, managed)?;
         if let Some(m) = mount_points()?.into_iter().find(|m| m.starts_with(managed)) { bail!("a file system is mounted at {}", m.display()); }
         let cwd = std::env::current_dir().context("cannot read the current folder")?;
         if fs::canonicalize(&cwd).unwrap_or(cwd).starts_with(managed) { bail!("this command runs inside it"); }
@@ -296,16 +296,36 @@ impl Repo {
         Ok(())
     }
 
-    /// The folder holds its own plain Git mirror (a `.git` folder with a plain `HEAD` file, no
-    /// `commondir`, no linked worktrees) and sits on the same file system as its parent. GC marks
-    /// objects through that `.git`, so a folder that fails this must not be treated as the line's
-    /// workspace.
-    fn own_git_mirror_on_parent_fs(dir: &Path) -> Result<()> {
-        let dg = dir.join(".git");
+    /// Require this line's locked registration or its own standalone legacy
+    /// mirror. An unrelated linked checkout must never be moved with the line.
+    fn own_git_mirror_on_parent_fs(&self, line: &LineRecord, dir: &Path) -> Result<()> {
+        let dg = self.checked_git_dir(line, dir)?;
         let gm = fs::symlink_metadata(&dg).with_context(|| format!("{} is missing", dg.display()))?;
-        if gm.file_type().is_symlink() || !gm.is_dir() || dg.join("commondir").try_exists()? { bail!("{} is not a plain Layr Git mirror", dg.display()); }
+        if gm.file_type().is_symlink() || !gm.is_dir() || (!self.shared_git() && dg.join("commondir").try_exists()?) { bail!("{} is not a plain Layr Git mirror", dg.display()); }
         let head = dg.join("HEAD");
         if !fs::symlink_metadata(&head).is_ok_and(|m| m.is_file()) { bail!("{} is not a plain file", head.display()); }
+        if self.shared_git() {
+            let root = dir.canonicalize()?;
+            let entries = fs::read_dir(self.common_git().join("worktrees"))?;
+            crate::git_store::visit_worktrees(entries, Some(&dg), |other| {
+                let back = other.join("gitdir");
+                if !back.symlink_metadata()?.is_file() { bail!("invalid linked worktree {}", back.display()); }
+                let location = other.join(fs::read_to_string(back)?.trim());
+                // An offline checkout can lack even the parent of .git. Resolve its nearest existing ancestor.
+                let mut inside = location.starts_with(dir) || location.starts_with(&root);
+                if !inside {
+                    for path in location.ancestors() {
+                        match path.canonicalize() {
+                            Ok(p) => { inside = p.starts_with(&root); break; }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                }
+                if inside { bail!("it has linked Git worktrees in {}", other.display()); }
+                Ok(())
+            })?;
+        }
         match fs::read_dir(dg.join("worktrees")) {
             Ok(mut rd) => if rd.next().is_some() { bail!("it has linked Git worktrees in {}", dg.join("worktrees").display()); },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -397,6 +417,13 @@ impl Repo {
             let e = anyhow!(e).context(format!("move {} to {}", managed.display(), target.display()));
             return Err(match undo { Ok(()) => e, Err(u) => e.context(format!("also failed to restore the line row: {u:#}")) });
         }
+        if let Err(e) = self.relink_worktree(&line, &target) {
+            fs::rename(&target, &managed).with_context(|| format!("{e:#}; also failed to move {} back", target.display()))?;
+            self.db.write(|tx| Self::reinsert_archived_row_tx(tx, name, None))
+                .with_context(|| format!("{e:#}; also failed to restore line {name}"))?;
+            self.relink_worktree(&line, &managed).with_context(|| format!("{e:#}; also failed to restore Git link"))?;
+            return Err(e);
+        }
         drop(barrier);
         drop(moves);
         self.get_archived_line(name)?.context("archived row vanished")
@@ -470,20 +497,20 @@ impl Repo {
         barrier.lock_shared()?;
         let moved = match (src, in_archive, in_lines) {
             (Some(src), true, false) => {
-                Self::own_git_mirror_on_parent_fs(&src).with_context(|| format!("{} is not the archived workspace", src.display()))?;
+                self.own_git_mirror_on_parent_fs(&a.record, &src).with_context(|| format!("{} is not the archived workspace", src.display()))?;
                 fs::rename(&src, &managed).with_context(|| format!("move {} back to {}", src.display(), managed.display()))?;
                 Some(src)
             }
             // A crash after the DB update left the folder in place.
             (_, false, true) => {
-                Self::own_git_mirror_on_parent_fs(&managed).with_context(|| format!("{} is not the archived workspace", managed.display()))?;
+                self.own_git_mirror_on_parent_fs(&a.record, &managed).with_context(|| format!("{} is not the archived workspace", managed.display()))?;
                 None
             }
             (_, true, true) => bail!("both {} and {} exist; move one away first", a.archive_dir.display(), managed.display()),
             _ => bail!("workspace of archived line '{name}' is missing ({})", a.archive_dir.display()),
         };
-        if let Err(e) = self.db.write(|tx| Self::reinsert_archived_row_tx(tx, name, Some(&stored_path))) {
-            if let Some(src) = moved && let Err(m) = fs::rename(&managed, &src) {
+        if let Err(e) = self.relink_worktree(&a.record, &managed).and_then(|_| self.db.write(|tx| Self::reinsert_archived_row_tx(tx, name, Some(&stored_path)))) {
+            if let Some(src) = moved && let Err(m) = fs::rename(&managed, &src).map_err(anyhow::Error::from).and_then(|_| self.relink_worktree(&a.record, &src)) {
                 return Err(e.context(format!("also failed to move {} back to {}: {m}", managed.display(), src.display())));
             }
             return Err(e);
@@ -493,6 +520,7 @@ impl Repo {
         let line = self.get_line(name)?.context("restored row vanished")?;
         let dg = self.line_git_dir(&line);
         if !self.sync_git_alternates_if_stale(&dg) { eprintln!("warning: restored line '{name}', but its Git alternates could not be refreshed"); }
+        if self.shared_git() { self.sync_line_cache_excludes(&line); return Ok(line); }
         self.sync_git_dir_remotes(&dg);
         self.finish_line_creation(&line);
         if let Err(e) = self.sync_line_refs_unlocked(&line, &[], &[], false, None) {

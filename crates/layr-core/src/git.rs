@@ -1,10 +1,8 @@
 //! Canonical Git interoperability for `Layer("main")` (ADR-0003, ADR-0005).
 //!
-//! Because `Layer("main")` stores canonical Git SHA-1 blobs, trees, and commits in
-//! `~/.layr/objects/git/`, a Line's native `.git/` directory needs only `HEAD`, `refs/`,
-//! `config` (`core.splitIndex`, `core.checkStat=minimal`), and `objects/info/alternates`
-//! pointing at `~/.layr/objects/git` (loose objects plus bulk-import packs in `pack/`), with no
-//! per-line object copies and no private-layer leakage.
+//! New projects share refs in common.git and keep one registered HEAD and
+//! index per line. Legacy projects use standalone mirrors. Both read main
+//! objects from the canonical pool through objects/info/alternates.
 
 use anyhow::{anyhow, bail, Context, Result};
 use layr_objects::{GitObjKind, GitOid, ObjectPool};
@@ -17,6 +15,7 @@ use std::process::{Command, Stdio};
 
 pub(crate) fn clean_git_cmd() -> Command {
     let mut cmd = Command::new("git");
+    cmd.args(["-c", "core.fsmonitor=false"]);
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("GIT_") { cmd.env_remove(k); }
     }
@@ -71,6 +70,8 @@ pub(crate) fn resolve_git_head_checked(dot_git_dir: &Path) -> Result<Option<Stri
     }
     if let Some(target) = raw.trim().strip_prefix("ref:") {
         let target = target.trim();
+        let common = dot_git_dir.join("../..");
+        let dot_git_dir = if dot_git_dir.join("commondir").exists() { &common } else { dot_git_dir };
         let in_packed = match fs::read_to_string(dot_git_dir.join("packed-refs")) {
             Ok(p) => p.lines().any(|l| l.split_whitespace().nth(1) == Some(target)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -84,6 +85,9 @@ pub(crate) fn resolve_git_head_checked(dot_git_dir: &Path) -> Result<Option<Stri
 }
 
 pub(crate) fn is_expected_detached_branch(dot_git_dir: &Path, branch_ref: &str) -> bool {
+    if dot_git_dir.join("commondir").exists() {
+        return fs::read_to_string(dot_git_dir.join("layr-detached")).is_ok_and(|s| s == branch_ref);
+    }
     validate_strict_git_ref_name(branch_ref).is_err()
         || dot_git_dir.join(branch_ref).symlink_metadata().is_ok_and(|m| m.is_dir())
 }
@@ -235,6 +239,73 @@ pub(crate) fn sync_line_dot_git_cas(
         fs::write(&cfg_path, cfg)?;
     }
 
+    let branch_ref = format!("refs/heads/{branch_name}");
+    validate_git_ref_name(&branch_ref)?;
+    // Write refs for `Layer("main")` ONLY, deferring `branch_ref` until after `.git/index`
+    // sync succeeds so a failed `read-tree --reset` never advances `branch_ref` and a same-OID
+    // retry always re-runs index synchronization.
+    // Keep an existing file/directory layout. On a fresh mirror prefer topic/nested
+    // over topic if the Layr database contains both.
+    for (ref_name, oid) in all_main_refs.iter().rev() {
+        if (head_oid.is_some() && ref_name == &branch_ref) || ref_name.starts_with("refs/stash/") || validate_strict_git_ref_name(ref_name).is_err() { continue; }
+        write_ref(dot_git_dir, ref_name, &oid.to_string(), true)?;
+    }
+    // Remove any obsolete v2.6.4 Layr-materialized `.git/refs/stash/*` mirrors (never following
+    // symlinks and never touching a native `.git/refs/stash` file) so native `git stash` works
+    // cleanly after upgrade.
+    let stash_dir = dot_git_dir.join("refs/stash");
+    if fs::symlink_metadata(&stash_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+        let mut stack = vec![stash_dir.clone()];
+        let mut dirs = vec![stash_dir];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else { continue; };
+            for e in rd.flatten() {
+                let p = e.path();
+                let Ok(md) = fs::symlink_metadata(&p) else { continue; };
+                if md.file_type().is_symlink() { continue; }
+                if md.is_dir() { dirs.push(p.clone()); stack.push(p); continue; }
+                let _ = fs::remove_file(&p);
+            }
+        }
+        for d in dirs.into_iter().rev() { let _ = fs::remove_dir(&d); }
+    }
+    if let Ok(raw) = fs::read_to_string(dot_git_dir.join("packed-refs"))
+        && raw.contains(" refs/stash/")
+    {
+        for line in raw.lines() {
+            if let Some((oid, rname)) = line.split_once(' ') && rname.starts_with("refs/stash/") {
+                let _ = clean_git_cmd().arg("--git-dir").arg(dot_git_dir).args(["update-ref", "--no-deref", "-d", rname, oid]).output();
+            }
+        }
+    }
+
+    sync_index(line_dir, dot_git_dir, branch_name, head_oid, expected_old_head, None, true)?;
+    // If dot_git_dir is outside line_dir (e.g. native cache root for LayrFS mount),
+    // expose it inside line_dir via a managed symlink.
+    let line_dot_git = line_dir.join(".git");
+    if dot_git_dir != line_dot_git && line_dir != dot_git_dir {
+        if line_dot_git.symlink_metadata().is_ok() {
+            let meta = fs::symlink_metadata(&line_dot_git)?;
+            if meta.file_type().is_symlink() {
+                let cur = fs::read_link(&line_dot_git)?;
+                if cur != dot_git_dir {
+                    let _ = fs::remove_file(&line_dot_git);
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(dot_git_dir, &line_dot_git)?;
+                }
+            }
+        } else {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(dot_git_dir, &line_dot_git)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn sync_index(
+    line_dir: &Path, dot_git_dir: &Path, branch_name: &str, head_oid: Option<&GitOid>,
+    expected_old_head: Option<Option<&str>>, common: Option<&Path>, publish: bool,
+) -> Result<()> {
     // Track the last OID for which BOTH `git read-tree --reset` AND `git update-index --refresh`
     // completed cleanly. Checking this marker (in addition to `refs/heads/<branch>` and `.git/index`)
     // guarantees that even if `.git/index` was missing and `read-tree` created it before `refresh`
@@ -277,7 +348,7 @@ pub(crate) fn sync_line_dot_git_cas(
             (None, None) => Some(None),
             (None, Some(po)) if po == oid_hex => Some(Some(po.to_string())),
             (Some(_), None) if !had_head_file && prev_synced_oid.is_none() => Some(None),
-            (Some(exp), Some(po)) if po == exp || po == oid_hex || prev_synced_oid.as_deref() == Some(po) => Some(Some(po.to_string())),
+            (Some(exp), Some(po)) if po == exp || po == oid_hex || (common.is_none() && prev_synced_oid.as_deref() == Some(po)) => Some(Some(po.to_string())),
             _ => None,
         };
         let Some(old) = cas_target else {
@@ -285,44 +356,6 @@ pub(crate) fn sync_line_dot_git_cas(
                 dot_git_dir.display(), exp_opt, prev_now);
         };
         validated_cas_old = Some(old);
-    }
-
-    // Write refs for `Layer("main")` ONLY, deferring `branch_ref` until after `.git/index`
-    // sync succeeds so a failed `read-tree --reset` never advances `branch_ref` and a same-OID
-    // retry always re-runs index synchronization.
-    // Keep an existing file/directory layout. On a fresh mirror prefer topic/nested
-    // over topic if the Layr database contains both.
-    for (ref_name, oid) in all_main_refs.iter().rev() {
-        if (head_oid.is_some() && ref_name == &branch_ref) || ref_name.starts_with("refs/stash/") || validate_strict_git_ref_name(ref_name).is_err() { continue; }
-        write_ref(dot_git_dir, ref_name, &oid.to_string(), true)?;
-    }
-    // Remove any obsolete v2.6.4 Layr-materialized `.git/refs/stash/*` mirrors (never following
-    // symlinks and never touching a native `.git/refs/stash` file) so native `git stash` works
-    // cleanly after upgrade.
-    let stash_dir = dot_git_dir.join("refs/stash");
-    if fs::symlink_metadata(&stash_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
-        let mut stack = vec![stash_dir.clone()];
-        let mut dirs = vec![stash_dir];
-        while let Some(dir) = stack.pop() {
-            let Ok(rd) = fs::read_dir(&dir) else { continue; };
-            for e in rd.flatten() {
-                let p = e.path();
-                let Ok(md) = fs::symlink_metadata(&p) else { continue; };
-                if md.file_type().is_symlink() { continue; }
-                if md.is_dir() { dirs.push(p.clone()); stack.push(p); continue; }
-                let _ = fs::remove_file(&p);
-            }
-        }
-        for d in dirs.into_iter().rev() { let _ = fs::remove_dir(&d); }
-    }
-    if let Ok(raw) = fs::read_to_string(dot_git_dir.join("packed-refs"))
-        && raw.contains(" refs/stash/")
-    {
-        for line in raw.lines() {
-            if let Some((oid, rname)) = line.split_once(' ') && rname.starts_with("refs/stash/") {
-                let _ = clean_git_cmd().arg("--git-dir").arg(dot_git_dir).args(["update-ref", "--no-deref", "-d", rname, oid]).output();
-            }
-        }
     }
 
     // A Git ref cannot be both a branch and a namespace (e.g. topic and
@@ -342,7 +375,7 @@ pub(crate) fn sync_line_dot_git_cas(
         struct TempHead<'a>(&'a Path, bool);
         impl Drop for TempHead<'_> { fn drop(&mut self) { if self.1 { let _ = fs::remove_file(self.0); } } }
         let mut temp_head = TempHead(&head_path, false);
-        if !detached || !had_head_file {
+        if common.is_none() && (!detached || !had_head_file) {
             fs::write(&head_path, format!("ref: {branch_ref}\n"))?;
             temp_head.1 = fresh_mirror;
         }
@@ -427,39 +460,29 @@ pub(crate) fn sync_line_dot_git_cas(
         }
         // Write ref/HEAD (using Git's own ref lock + expected-old-OID CAS) before the sync marker
         // so concurrent readers never see (DB=new, marker=new, HEAD=old) and native commits win.
-        if !fresh_mirror {
-            update_branch_ref_cas(dot_git_dir, target_ref, &oid_hex, cas_old)?;
+        if !fresh_mirror && publish {
+            if let Some(dir) = common.filter(|_| !detached) {
+                if cas_old != Some(&oid_hex) {
+                    update_refs(dir, [(target_ref, Some(oid_hex.as_str()), cas_old.unwrap_or(""))].into_iter())?;
+                }
+            } else { update_branch_ref_cas(dot_git_dir, target_ref, &oid_hex, cas_old)?; }
         }
         if needs_index_sync {
-            fs::write(&synced_marker, format!("{oid_hex}\n"))?;
+            layr_objects::fsutil::write_file_atomic(&synced_marker, format!("{oid_hex}\n").as_bytes(), "index-synced", None, false)?;
         }
     } else {
+        if let Some(dir) = common {
+            if let Some(Some(old)) = expected_old_head {
+                update_refs(dir, [(branch_ref.as_str(), None, old)].into_iter())?;
+            } else if prev_oid.is_some() { bail!("refusing to overwrite native Git branch {branch_ref}"); }
+        } else { fs::write(head_path, format!("ref: {branch_ref}\n"))?; }
         if prev_oid.is_some() || prev_synced_oid.is_some() {
-            let _ = fs::remove_file(dot_git_dir.join("index"));
-            let _ = fs::remove_file(&synced_marker);
+            for file in [dot_git_dir.join("index"), synced_marker] {
+                if file.try_exists()? { fs::remove_file(file)?; }
+            }
         }
-        fs::write(head_path, format!("ref: {branch_ref}\n"))?;
     }
 
-    // If dot_git_dir is outside line_dir (e.g. native cache root for LayrFS mount),
-    // expose it inside line_dir via a managed symlink.
-    let line_dot_git = line_dir.join(".git");
-    if dot_git_dir != line_dot_git && line_dir != dot_git_dir {
-        if line_dot_git.symlink_metadata().is_ok() {
-            let meta = fs::symlink_metadata(&line_dot_git)?;
-            if meta.file_type().is_symlink() {
-                let cur = fs::read_link(&line_dot_git)?;
-                if cur != dot_git_dir {
-                    let _ = fs::remove_file(&line_dot_git);
-                    #[cfg(unix)]
-                    std::os::unix::fs::symlink(dot_git_dir, &line_dot_git)?;
-                }
-            }
-        } else {
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(dot_git_dir, &line_dot_git)?;
-        }
-    }
     Ok(())
 }
 
@@ -1035,6 +1058,89 @@ fn make_temp_git_bridge() -> Result<PathBuf> {
 /// Use Git's ref locks and compare with the observed value, including packed
 /// refs. A zero old OID requires absence. A zero new OID removes the ref.
 pub(crate) fn update_mirrors<'a>(dg: &Path, edits: impl Iterator<Item = (&'a str, Option<&'a str>, &'a str)>) {
+    if let Err(e) = update_refs_inner(dg, edits, false, None) { eprintln!("warning: cannot update refs in {}: {e:#}", dg.display()); }
+}
+
+pub(crate) fn update_refs<'a>(dg: &Path, edits: impl Iterator<Item = (&'a str, Option<&'a str>, &'a str)>) -> Result<()> {
+    update_refs_inner(dg, edits, true, None)
+}
+
+/// Git rejects updating HEAD and its referent through the same checkout.
+/// Address the linked HEAD explicitly from the common repository instead.
+pub(crate) fn detach_and_delete(dg: &Path, id: &str, branch: &str, old: &str) -> Result<()> {
+    let head = format!("worktrees/{id}/HEAD");
+    validate_git_ref_name(&head)?;
+    let oid = GitOid::from_hex(old)?;
+    update_refs_inner(dg, [(branch, None, old)].into_iter(), true, Some(format!("update {head} {oid} {oid}\n")))
+}
+
+pub(crate) fn detach_head(dir: &Path, branch: &str, tip: &str, old: Option<&str>) -> Result<()> {
+    if old.is_some() { return update_branch_ref_cas(dir, "HEAD", tip, old); }
+    replace_symbolic_head(dir, branch, &GitOid::from_hex(tip)?.to_string())
+}
+
+pub(crate) fn replace_symbolic_head(dir: &Path, branch: &str, value: &str) -> Result<()> {
+    // Git rejects a zero-OID CAS against a dangling symref. Hold its actual
+    // HEAD lock and compare the symbolic target before replacing it.
+    let lock = dir.join("HEAD.lock");
+    let head = dir.join("HEAD");
+    let mut file = fs::File::create_new(&lock)?;
+    let result = (|| -> Result<()> {
+        if fs::read_to_string(&head)?.trim().strip_prefix("ref:").map(str::trim) != Some(branch) {
+            bail!("Git HEAD moved before detaching {branch}");
+        }
+        writeln!(file, "{value}")?;
+        drop(file);
+        fs::rename(&lock, head)?;
+        Ok(())
+    })();
+    if result.is_err() { let _ = fs::remove_file(lock); }
+    result
+}
+
+pub(crate) fn reattach_head(dir: &Path, id: &str, branch: &str, oid: Option<&str>) -> Result<()> {
+    validate_strict_git_ref_name(branch)?;
+    let common = dir.parent().and_then(Path::parent).context("missing common Git directory")?;
+    for (base, name) in [(common, branch), (dir, "HEAD")] {
+        for path in [name, &format!("logs/{name}")] {
+            crate::Repo::ensure_no_symlink_ancestors(base, path)?;
+            if base.join(path).symlink_metadata().is_ok_and(|m| !m.is_file()) { bail!("invalid Git path {path}"); }
+        }
+    }
+    let expected = match oid {
+        Some(oid) => GitOid::from_hex(oid)?.to_string(),
+        None => format!("ref: refs/layr/unborn/{id}"),
+    };
+    let verify = || -> Result<()> {
+        if fs::read_to_string(dir.join("HEAD"))?.trim() != expected { bail!("Git HEAD moved before reattach"); }
+        Ok(())
+    };
+    verify()?;
+    if let Some(old) = oid {
+        update_refs(common, [(branch, Some(old), "")].into_iter())?;
+    } else if resolve_git_head_checked(dir)?.is_some() || resolve_git_ref_oid(common, branch).is_some() {
+        bail!("cannot restore unborn branch {branch}");
+    }
+    let result = verify().and_then(|_| set_symbolic_head(dir, branch));
+    if let Err(e) = result {
+        if let Some(old) = oid {
+            update_refs(common, [(branch, None, old)].into_iter())
+                .with_context(|| format!("{e:#}; also failed to roll back {branch}"))?;
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub(crate) fn set_symbolic_head(dir: &Path, target: &str) -> Result<()> {
+    let out = clean_git_in(dir).args(["-c", "core.hooksPath=/dev/null", "symbolic-ref", "HEAD", target]).output()?;
+    if !out.status.success() { bail!("cannot set HEAD to {target}: {}", String::from_utf8_lossy(&out.stderr)); }
+    Ok(())
+}
+
+fn update_refs_inner<'a>(
+    dg: &Path, edits: impl Iterator<Item = (&'a str, Option<&'a str>, &'a str)>, atomic: bool, head_edit: Option<String>,
+) -> Result<()> {
     fn command(dg: &Path, name: &str, new: Option<&str>, old: &str) -> Result<String> {
         validate_strict_git_ref_name(name)?;
         for path in [name, &format!("logs/{name}")] {
@@ -1047,7 +1153,7 @@ pub(crate) fn update_mirrors<'a>(dg: &Path, edits: impl Iterator<Item = (&'a str
         Ok(format!("update {name} {new} {old}\n"))
     }
 
-    fn apply(dg: &Path, commands: &[String]) -> Result<()> {
+    fn apply(dg: &Path, commands: &[String], atomic: bool) -> Result<()> {
         if commands.is_empty() { return Ok(()); }
         let mut git = clean_git_cmd().current_dir(dg)
             .args(["--git-dir", ".", "-c", "core.hooksPath=/dev/null", "update-ref", "--no-deref", "--stdin"])
@@ -1056,14 +1162,19 @@ pub(crate) fn update_mirrors<'a>(dg: &Path, edits: impl Iterator<Item = (&'a str
         let out = git.wait_with_output()?;
         if sent.is_ok() && out.status.success() { return Ok(()); }
         // One contended or conflicting ref must not prevent unrelated updates.
-        if commands.len() == 1 { bail!("{}", String::from_utf8_lossy(&out.stderr).trim()); }
+        if atomic || commands.len() == 1 { bail!("git update-ref failed: {}", String::from_utf8_lossy(&out.stderr).trim()); }
         let (left, right) = commands.split_at(commands.len() / 2);
-        apply(dg, left).and(apply(dg, right))
+        apply(dg, left, false).and(apply(dg, right, false))
     }
 
+    if atomic {
+        let mut commands = edits.map(|(n, new, old)| command(dg, n, new, old)).collect::<Result<Vec<_>>>()?;
+        commands.extend(head_edit);
+        return apply(dg, &commands, true);
+    }
     let commands: Vec<_> = edits.filter_map(|(name, new, old)| command(dg, name, new, old)
         .inspect_err(|e| eprintln!("warning: cannot mirror {name} in {}: {e:#}", dg.display())).ok()).collect();
-    if let Err(e) = apply(dg, &commands) { eprintln!("warning: cannot update refs in {}: {e:#}", dg.display()); }
+    apply(dg, &commands, false)
 }
 
 struct TempDirGuard(PathBuf);

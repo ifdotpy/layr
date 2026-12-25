@@ -109,7 +109,12 @@ fn land_respects_exact_write_policy() -> Result<()> {
     host.ok(&["ref", "set", "refs/heads/topic/nested", "@"])?;
     host.ok(&["fork", "topic", "--allow-write", "saved"])?;
     host.ok(&["fork", "edit", "--allow-write", "saved"])?;
-    let branch = |path: &str| fs::read_to_string(lines.join(path));
+    let branch = |path: &str| -> std::io::Result<String> {
+        let (line, file) = path.split_once("/.git/").unwrap();
+        let dg = layr_core::resolve_line_git_dir(&lines.join(line)).unwrap();
+        let dir = if file.starts_with("refs/") { dg.join("../..") } else { dg };
+        fs::read_to_string(dir.join(file))
+    };
     let before = branch("edit/.git/refs/heads/edit")?;
     assert_eq!(fs::read_to_string(lines.join("edit/.git/HEAD"))?, "ref: refs/heads/edit\n");
     fs::write(lines.join("main/saved"), "updated")?;

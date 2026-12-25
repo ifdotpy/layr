@@ -512,14 +512,17 @@ fn pick_remote(repo: &Repo, remote_opt: Option<String>) -> Result<String> {
         .ok_or_else(|| anyhow!("no remotes configured; pass a remote name or run `layr trust remote add`"))
 }
 
-fn check_line_record_synced(repo: &Repo, line: layr_core::LineRecord) -> Result<Option<layr_core::LineRecord>> {
-    if let Err(e) = repo.check_line_git_head_synced(&line) {
+pub(crate) fn check_line_record_synced(repo: &Repo, line: layr_core::LineRecord) -> Result<Option<layr_core::LineRecord>> {
+    if line.pending_workspace_op {
+        repo.repair_pending_workspace(&line.name)?;
+    } else if let Err(e) = repo.check_line_git_head_synced(&line) {
         if !repo.repair_pending_workspace(&line.name).map_err(|r| anyhow!("{e:#} (repair failed: {r:#})"))? { return Err(e); }
-        let Some(reloaded) = repo.get_line(&line.name)? else { return Ok(None); };
-        repo.check_line_git_head_synced(&reloaded)?;
-        return Ok(Some(reloaded));
+    } else {
+        return Ok(Some(line));
     }
-    Ok(Some(line))
+    let Some(reloaded) = repo.get_line(&line.name)? else { return Ok(None); };
+    repo.check_line_git_head_synced(&reloaded)?;
+    Ok(Some(reloaded))
 }
 
 fn check_line_head_synced(repo: &Repo, line_name: &str) -> Result<Option<layr_core::LineRecord>> {
@@ -566,6 +569,7 @@ pub fn cmd_push(
 ) -> Result<()> {
     if tags_only && expect.is_some() { bail!("--expect cannot be combined with --tags"); }
     let repo = ctx.open_repo()?;
+    ctx.check_rev_in_active_line(&repo, expect.as_deref())?;
     let git_layers = repo.sync_declared_layers_from_config(None)?;
     let git_layer_names: std::collections::HashSet<String> =
         git_layers.iter().filter(|l| l.remote_url.is_some()).map(|l| l.name.clone()).collect();
@@ -704,21 +708,10 @@ pub fn cmd_pull(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> R
             repo.check_line_git_head_synced(&line)?;
             let can_advance = is_lazy || repo.workspace_changes_unlocked(&line)?.values().all(Vec::is_empty);
             if can_advance {
-                let expected_old = (!is_lazy).then(|| line.layer_heads.get("main").cloned()).flatten();
                 let old_heads = if is_lazy { std::collections::BTreeMap::new() } else { line.layer_heads.clone() };
                 for (lname, oid) in updates { line.layer_heads.insert(lname, oid); }
                 if is_lazy { line.layer_heads.retain(|l, o| repo.is_layer_head_readable(l, o)); }
-                repo.sync_line_workspace_from_trees(&line, &old_heads)?;
-                repo.db.write(|tx| {
-                    tx.execute(
-                        "UPDATE lines SET layer_heads_json = ?1, mount_kind = CASE WHEN mount_kind = 'lazy' THEN 'native' ELSE mount_kind END, dirty_paths_json = '[]' WHERE name = ?2",
-                        rusqlite::params![serde_json::to_string(&line.layer_heads)?, line_name],
-                    )?;
-                    Ok(())
-                })?;
-                if line.layer_heads.get("main") != old_heads.get("main") {
-                    repo.refresh_line_git_cas_unlocked(&line_name, Some(expected_old.as_deref()))?;
-                }
+                repo.advance_clean_line_unlocked(&line, &old_heads, true)?;
             } else if !ctx.json {
                 eprintln!("Note: line '{line_name}' has uncommitted changes; fetched refs updated without advancing working copy.");
             }
@@ -1276,9 +1269,8 @@ mod tests {
         let repo = Repo::open(&home, "demo").unwrap();
         let line_before = repo.get_line("main").unwrap().unwrap();
         let ws = PathBuf::from(&line_before.path);
-        std::fs::create_dir_all(repo.project_dir.join("git")).unwrap();
-        let managed_git = repo.validated_project_subdir("git").unwrap().join(format!("{}.git", line_before.storage_key()));
-        std::fs::rename(ws.join(".git"), &managed_git).unwrap();
+        let managed_git = repo.line_git_dir(&line_before);
+        std::fs::remove_file(ws.join(".git")).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&managed_git, ws.join(".git")).unwrap();
         repo.db.write(|tx| {

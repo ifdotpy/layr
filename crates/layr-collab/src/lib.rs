@@ -909,7 +909,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(repo.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid, c2[0].oid);
-        assert_eq!(fs::read_to_string(Path::new(&feat.path).join(".git/refs/heads/main")).unwrap().trim(), c2[0].oid);
+        assert_eq!(fs::read_to_string(layr_core::resolve_line_git_dir(Path::new(&feat.path)).unwrap().join("../../refs/heads/main")).unwrap().trim(), c2[0].oid);
         assert_eq!(get_change(&repo, &ch.id).unwrap().unwrap().status, ChangeStatus::Merged);
         let has_cache: i64 = repo
             .db

@@ -430,6 +430,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                         .collect();
                     return Ok(serde_json::to_string(&lines)?);
                 };
+                req_ctx.check_rev_in_active_line(&repo, a.from.as_deref())?;
                 let created = a.create(&repo)?;
                 let line = created.line;
                 let mut summary = json!({

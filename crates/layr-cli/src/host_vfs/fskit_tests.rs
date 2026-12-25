@@ -88,6 +88,8 @@ fn crashed_linux_host_does_not_prevent_forced_close() -> Result<()> {
     line.storage_id = Some(Repo::new_line_storage_id());
     line.mount_kind = "fuse".into();
     fs::create_dir(&line.path)?;
+    line.attached_ref = Some("refs/heads/offline".into());
+    repo.prepare_fuse_git(&line)?;
     repo.register_fuse_line(&line)?;
     fs::write(repo.home.join("host.json"), serde_json::json!({
         "pid": 1, "listen_addr": "127.0.0.1:0", "control_addr": "127.0.0.1:0",

@@ -220,10 +220,12 @@ External contributors and `--no-private` agents still `layr pull` and build clea
 
 #### Git remotes in a line folder
 
-Each line folder has a `.git` folder for Git tools. Its `config` names the project's Git remotes, so `git remote -v` shows them and tools that group folders by the `origin` URL see one project on every machine:
+New projects keep branches, tags and remotes in one `common.git` repository. Each line is a locked Git worktree with its own HEAD and index. Native Git tools follow the line's `.git` file. Older projects keep their separate `.git` directories.
+
+Run `git remote -v` in any line to see the project's Git remotes. Tools that group folders by the `origin` URL see one project on every machine.
 
 ```sh
-# A project remote with a Git URL goes into the .git/config of every line, at once
+# A project remote with a Git URL is visible in every line
 layr trust remote add --local origin git@github.com:org/my-app.git
 
 # Or set only the origin URL, also for a project that moves between machines through a peer or Layr Cloud

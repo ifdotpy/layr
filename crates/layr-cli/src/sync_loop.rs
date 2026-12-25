@@ -297,6 +297,19 @@ fn auto_snap_eligible_layers(repo: &Repo) -> Result<()> {
     Ok(())
 }
 
+// A drifted `main` fails the cycle; any other drifted line only holds its own ref back.
+fn held_lines(repo: &Repo, checks_main: bool) -> Result<BTreeMap<String, String>> {
+    let mut held = BTreeMap::new();
+    for l in if checks_main { repo.list_lines()? } else { Vec::new() } {
+        let name = l.name.clone();
+        if let Err(e) = crate::cmd_net::check_line_record_synced(repo, l) {
+            if name == layr_core::MAIN_LAYER { return Err(e); }
+            held.insert(name, format!("{e:#}"));
+        }
+    }
+    Ok(held)
+}
+
 /// Perform bidirectional continuous sync for one project + one `peer://` remote:
 /// - Pulls new commits/layers first (treating remote 404 "project not found" as empty remote),
 ///   never rewinding ahead local refs and fast-forwarding ONLY clean local lines.
@@ -310,19 +323,7 @@ fn sync_project_with_continuous_remote(repo: &Repo, remote_name: &str, state: &m
         let a = layr_net::compute_allowed_layers(&p, None);
         a.contains("*") || a.contains(layr_core::MAIN_LAYER)
     });
-    // A drifted `main` fails the cycle; any other drifted line only holds its own ref back.
-    let held_lines = || -> Result<BTreeMap<String, String>> {
-        let mut held = BTreeMap::new();
-        for l in if checks_main { repo.list_lines()? } else { Vec::new() } {
-            match repo.check_line_git_head_synced(&l) {
-                Err(e) if l.name == layr_core::MAIN_LAYER => return Err(e),
-                Err(e) => { held.insert(l.name, format!("{e:#}")); }
-                Ok(()) => {}
-            }
-        }
-        Ok(held)
-    };
-    held_lines()?;
+    held_lines(repo, checks_main)?;
     let full = state.last_full.is_none_or(|t| t.elapsed() >= Duration::from_secs(FULL_EXCHANGE_SECS));
     let mut ex = Exchange::default();
     let mut remote_missing_project = false;
@@ -354,7 +355,7 @@ fn sync_project_with_continuous_remote(repo: &Repo, remote_name: &str, state: &m
     let has_local_refs = !repo.list_refs(None, None).unwrap_or_default().is_empty();
     if has_local_refs || !remote_missing_project {
         // Lines drift or recover during the pull: decide after it, and digest exactly what is pushed.
-        let held_why = held_lines()?;
+        let held_why = held_lines(repo, checks_main)?;
         let held: BTreeSet<String> = held_why.keys().cloned().collect();
         // A digest error only costs the skip: push as before.
         let digest = push_snapshot_digest(repo, remote_name, &held).ok();
@@ -385,6 +386,7 @@ fn fast_forward_clean_lines(repo: &Repo) -> Result<()> {
     let (lines, layers, unlocked) = (repo.list_lines()?, repo.list_layers()?, repo.layer_keys().unwrap_or_default());
     for line in lines {
         let (line_path, is_lazy) = (Path::new(&line.path), line.mount_kind == "lazy");
+        if line.pending_workspace_op && repo.repair_pending_workspace(&line.name).is_err() { continue; }
         let mut new_heads = line.layer_heads.clone();
         let mut try_ff = |layer: &str, ref_name: &str, check_readable: bool| -> Result<()> {
             let Some(r) = repo.get_ref(layer, ref_name)? else { return Ok(()); };
@@ -418,17 +420,7 @@ fn fast_forward_clean_lines(repo: &Repo) -> Result<()> {
                 continue;
             }
             let old_heads = std::mem::replace(&mut cur.layer_heads, new_heads);
-            if !is_lazy && line_path.is_dir() { repo.sync_line_workspace_from_trees(&cur, &old_heads)?; }
-            repo.db.write(|tx| {
-                tx.execute(
-                    "UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]' WHERE name = ?2",
-                    rusqlite::params![serde_json::to_string(&cur.layer_heads)?, cur.name],
-                )?;
-                Ok(())
-            })?;
-            if !is_lazy && line_path.is_dir() && cur.layer_heads.get("main") != old_heads.get("main") {
-                let _ = repo.refresh_line_git_cas_unlocked(&cur.name, Some(old_heads.get("main").map(String::as_str)));
-            }
+            repo.advance_clean_line_unlocked(&cur, &old_heads, !is_lazy && line_path.is_dir())?;
         }
     }
 
@@ -451,6 +443,45 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn fast_forward_retries_git_without_another_remote_move() -> Result<()> {
+        retry_fast_forward(false)
+    }
+
+    #[test]
+    fn continuous_sync_recovers_main_after_transient_lock() -> Result<()> {
+        retry_fast_forward(true)
+    }
+
+    fn retry_fast_forward(check_held: bool) -> Result<()> {
+        let home = tmp_home("ff-index");
+        let repo = Repo::init(&home, "demo")?;
+        let main = repo.project_dir.join("lines/main");
+        fs::write(main.join("file"), "base")?;
+        repo.commit("main", CommitOptions { message: "base".into(), ..Default::default() })?;
+        let sibling = repo.line_new("other", None, None)?;
+        fs::write(Path::new(&sibling.path).join("file"), "next")?;
+        let tip = repo.commit("other", CommitOptions { message: "next".into(), ..Default::default() })?[0].oid.clone();
+        repo.set_ref("main", "refs/heads/main", &tip, false)?;
+        let lock = layr_core::resolve_line_git_dir(&main)?.join("index.lock");
+        fs::write(&lock, "busy")?;
+        assert!(fast_forward_clean_lines(&repo).is_err());
+        assert!(repo.has_pending_workspace_op("main")?);
+        if check_held { assert!(held_lines(&repo, true).is_err()); }
+        fs::remove_file(lock)?;
+        fs::write(main.join("file"), "later")?;
+        if check_held {
+            assert!(held_lines(&repo, true)?.is_empty());
+            assert!(!repo.has_pending_workspace_op("main")?);
+        }
+        fast_forward_clean_lines(&repo)?;
+        assert!(!repo.has_pending_workspace_op("main")?);
+        repo.check_line_git_head_synced(&repo.get_line("main")?.unwrap())?;
+        assert_eq!(fs::read_to_string(main.join("file"))?, "later");
+        fs::remove_dir_all(home)?;
+        Ok(())
     }
 
     #[test]
@@ -513,6 +544,7 @@ mod tests {
                 rusqlite::params![serde_json::to_string(&line_b.layer_heads)?])?;
             Ok(())
         }).unwrap();
+        repo_b.refresh_line_git("main").unwrap();
         commit(&repo_b, Path::new(&line_b.path), "b.txt", "from B");
         let (_, _, pulled, _, _) = cycle();
         assert_eq!(pulled, 1);
@@ -674,6 +706,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        repo_b.refresh_line_git("main").unwrap();
         let main_b_dir = PathBuf::from(&updated_b_line.path);
         fs::write(main_b_dir.join("FROM_B.txt"), "hello from peer B\n").unwrap();
         repo_b
@@ -733,6 +766,10 @@ mod tests {
 
         let repo_a = Repo::init(&home_a, "demo").unwrap();
         let main_a = PathBuf::from(repo_a.get_line("main").unwrap().unwrap().path);
+        // A sentinel unique to one sibling only exists in legacy projects.
+        fs::remove_file(main_a.join(".git")).unwrap();
+        fs::remove_dir_all(repo_a.common_git()).unwrap();
+        repo_a.refresh_line_git("main").unwrap();
         fs::write(main_a.join("README.md"), "v1\n").unwrap();
         repo_a.commit("main", CommitOptions { message: "v1".into(), ..Default::default() }).unwrap();
         let mut rcfg = repo_a.load_repo_config().unwrap();

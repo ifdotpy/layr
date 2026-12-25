@@ -215,11 +215,11 @@ pub fn reflink_workspace(src: &Path, dst: &Path, caches: &Path, workspace: Optio
 
 /// Return the source links replaced by isolated cache copies, relative to the workspace root.
 pub fn reflink_workspace_with_links(src: &Path, dst: &Path, caches: &Path, workspace: Option<(&Path, &Path)>) -> Result<Vec<(PathBuf, PathBuf)>> {
-    create_tree(dst, || populate_workspace(src, dst, caches, workspace))
+    create_tree(dst, || populate_workspace(src, dst, caches, workspace, false))
 }
 
 /// Fill an empty directory already reserved by the caller.
-pub fn populate_workspace(src: &Path, dst: &Path, caches: &Path, workspace: Option<(&Path, &Path)>) -> Result<Vec<(PathBuf, PathBuf)>> {
+pub fn populate_workspace(src: &Path, dst: &Path, caches: &Path, workspace: Option<(&Path, &Path)>, skip_git: bool) -> Result<Vec<(PathBuf, PathBuf)>> {
     let src = std::path::absolute(src)?;
     let dst = std::path::absolute(dst)?;
     let caches = std::path::absolute(caches)?;
@@ -227,7 +227,7 @@ pub fn populate_workspace(src: &Path, dst: &Path, caches: &Path, workspace: Opti
     if caches.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
         bail!("unsafe project cache root {}", caches.display());
     }
-    let mut plan = CopyPlan { caches: Some((caches, canonical)), keep_times: true, exact_times: false, skip_root_mtime: true, ..Default::default() };
+    let mut plan = CopyPlan { skip_git, caches: Some((caches, canonical)), keep_times: true, exact_times: false, skip_root_mtime: true, ..Default::default() };
     if let Some((from, to)) = workspace {
         plan.roots.push(CopyRoot::new(from, to)?);
     }
@@ -251,6 +251,7 @@ struct CopyPlan {
     exact_times: bool,
     /// Do not lower the caller-reserved workspace root's mtime (preserves APFS birth time).
     skip_root_mtime: bool,
+    skip_git: bool,
 }
 
 /// Resolve trusted roots once. Link targets may use either spelling, but
@@ -284,6 +285,7 @@ impl CopyPlan {
     fn collect(&mut self, src: &Path, dst: &Path) -> Result<()> {
         for entry in fs::read_dir(src)? {
             let entry = entry?;
+            if self.skip_git && self.roots.last().is_some_and(|r| src == r.raw) && entry.file_name().eq_ignore_ascii_case(".git") { continue; }
             let sp = entry.path();
             let dp = dst.join(entry.file_name());
             let kind = entry.file_type()?;

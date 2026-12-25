@@ -33,7 +33,7 @@ fn work_tree_freezes_disk_without_moving_heads_or_index_and_pins_objects() -> an
     git(&["add", "data"]);
     fs::create_dir(dir.join("module"))?;
     git(&["update-index", "--add", "--cacheinfo", &format!("160000,{base},module")]);
-    let index = fs::read(dir.join(".git/index"))?;
+    let index = fs::read(layr_core::resolve_line_git_dir(dir)?.join("index"))?;
     fs::write(dir.join("data"), "work")?;
     fs::write(dir.join("ignored"), "irrelevant")?;
     fs::remove_file(dir.join("delete"))?;
@@ -52,7 +52,7 @@ fn work_tree_freezes_disk_without_moving_heads_or_index_and_pins_objects() -> an
     assert_eq!(repo.op_log(1)?[0].op_id, before);
     assert_eq!(git(&["rev-parse", "HEAD"]), base);
     assert_eq!(git(&["show", ":data"]), "staged");
-    assert_eq!(fs::read(dir.join(".git/index"))?, index);
+    assert_eq!(fs::read(layr_core::resolve_line_git_dir(dir)?.join("index"))?, index);
     assert_eq!(repo.get_ref("main", "refs/heads/main")?.unwrap().target_oid, base);
     assert!(repo.capture_work_tree("main", "wrong-base").is_err());
 

@@ -86,7 +86,7 @@ impl StatFence {
     }
 }
 
-/// The `ctime` clock of the workspace filesystem, read on `.git/layr-clock`. `None` unless `.git`
+/// Read the filesystem clock on a single-link regular gitfile, or on `.git/layr-clock` if `.git`
 /// is a real directory and `layr-clock` a regular file, both on the workspace device. Both are
 /// opened without following links, `layr-clock` only for reading, and created (exclusively) only
 /// when missing, so a planted link, FIFO or swapped `.git` is never written through.
@@ -96,28 +96,32 @@ pub(crate) fn clock_marker(root: &Path, dev: i64, advance: bool) -> Option<(i64,
         use std::os::fd::{AsRawFd, FromRawFd};
         use std::os::unix::fs::OpenOptionsExt;
         let dir = fs::OpenOptions::new().read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(root.join(".git")).ok()?;
-        if dir.metadata().ok()?.dev() as i64 != dev { return None; }
-        let name = c"layr-clock";
-        // SAFETY: `dir` is an open directory descriptor and `name` is NUL-terminated.
-        let open_ro = || unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
-        let mut fd = open_ro();
-        if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
-            let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-            // SAFETY: as above; the mode is passed as the variadic `c_uint` that `openat` expects.
-            let created = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, 0o644 as libc::c_uint) };
-            if created >= 0 {
-                // SAFETY: `created` is a descriptor this call owns.
-                unsafe { libc::close(created) };
-            } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
-                return None;
+        let meta = dir.metadata().ok()?;
+        let file = if meta.is_file() && meta.nlink() == 1 { dir } else {
+            if !meta.is_dir() { return None; }
+            if meta.dev() as i64 != dev { return None; }
+            let name = c"layr-clock";
+            // SAFETY: `dir` is an open directory descriptor and `name` is NUL-terminated.
+            let open_ro = || unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+            let mut fd = open_ro();
+            if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+                let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+                // SAFETY: as above; the mode is passed as the variadic `c_uint` that `openat` expects.
+                let created = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, 0o644 as libc::c_uint) };
+                if created >= 0 {
+                    // SAFETY: `created` is a descriptor this call owns.
+                    unsafe { libc::close(created) };
+                } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+                    return None;
+                }
+                fd = open_ro();
             }
-            fd = open_ro();
-        }
-        if fd < 0 { return None; }
-        // SAFETY: `fd` is a fresh descriptor that nothing else owns.
-        let file = unsafe { fs::File::from_raw_fd(fd) };
+            if fd < 0 { return None; }
+            // SAFETY: `fd` is a fresh descriptor that nothing else owns.
+            unsafe { fs::File::from_raw_fd(fd) }
+        };
         let fm = file.metadata().ok()?;
         if !fm.is_file() || fm.dev() as i64 != dev { return None; }
         let read = || layr_objects::fsutil::ctime_marker(&file)
@@ -272,6 +276,20 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(d.join("ws/.git")).unwrap();
         d
+    }
+
+    #[test]
+    fn gitfile_clock_requires_single_link() {
+        let d = tmp("gitfile");
+        let root = d.join("ws");
+        let git = root.join(".git");
+        fs::remove_dir(&git).unwrap();
+        fs::write(&git, "gitdir: ../registration\n").unwrap();
+        let dev = git.metadata().unwrap().dev() as i64;
+        assert!(clock_marker(&root, dev, false).is_some());
+        fs::hard_link(&git, d.join("alias")).unwrap();
+        assert!(clock_marker(&root, dev, false).is_none());
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

@@ -56,6 +56,7 @@ fn git_ref_and_tag_lifecycle() {
 fn live_fuse_line_on_main_warns_with_age_and_detach_hint() {
     let sb = sandbox("fuse-main-warn");
     sb.layr(layr_bin(), None, ["init", "demo"]).ok().unwrap();
+    crate::support::legacy_mirrors(&layr_core::Repo::open(sb.home(), "demo").unwrap());
     let main = sb.home().join("projects/demo/lines/main");
     fs::write(main.join("a.txt"), "base\n").unwrap();
     sb.layr(layr_bin(), Some(&main), ["snap", "-m", "base"]).ok().unwrap();

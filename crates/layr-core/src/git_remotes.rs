@@ -179,6 +179,56 @@ pub fn sync_git_config_remotes(dot_git_dir: &Path, remotes: &BTreeMap<String, St
 const EXCLUDE_START: &str = "# layr-managed-caches-start";
 const EXCLUDE_END: &str = "# layr-managed-caches-end";
 
+const INHERITED_START: &str = "# layr-inherited-excludes-start";
+const INHERITED_END: &str = "# layr-inherited-excludes-end";
+
+/// Query the common repository so our own override can never feed back into itself.
+fn inherited_excludes(dg: &Path, path: &Path) -> Result<Vec<u8>> {
+    let common = dg.join(fs::read_to_string(dg.join("commondir"))?.trim()).canonicalize()?;
+    let output = crate::git::clean_git_in(&common).args(["config", "--path", "--get", "core.excludesFile"]).output()?;
+    let source = match output.status.code() {
+        Some(0) => Some(std::path::PathBuf::from(std::str::from_utf8(&output.stdout)?.trim_end())),
+        Some(1) => std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
+            .or_else(|| {
+                let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
+                #[cfg(windows)]
+                let home = home.or_else(|| std::env::var_os("USERPROFILE"));
+                home.map(|v| Path::new(&v).join(".config"))
+            }).map(|p| p.join("git/ignore")),
+        _ => bail!("cannot read core.excludesFile: {}", String::from_utf8_lossy(&output.stderr)),
+    };
+    let Some(mut src) = source.filter(|s| !s.as_os_str().is_empty()) else { return Ok(Vec::new()); };
+    if src.is_relative() {
+        let back = fs::read_to_string(dg.join("gitdir"))?;
+        let root = dg.join(back.trim());
+        src = root.parent().ok_or_else(|| anyhow::anyhow!("invalid worktree backlink"))?.join(src);
+    }
+    if !src.try_exists()? || src.canonicalize().ok().is_some_and(|p| Some(p) == path.canonicalize().ok()) { return Ok(Vec::new()); }
+    if !src.is_file() { bail!("invalid core.excludesFile {}", src.display()); }
+    let rules = fs::read(src)?;
+    let mut block = format!("{INHERITED_START}\n").into_bytes();
+    block.extend_from_slice(&rules);
+    if !block.ends_with(b"\n") { block.push(b'\n'); }
+    writeln!(block, "{INHERITED_END}")?;
+    Ok(block)
+}
+
+fn configure_excludes(dg: &Path, path: &Path, enable: bool) -> Result<()> {
+    // Avoid spawning Git on every snap of a line without a cache override.
+    let key = b"excludesfile";
+    if !enable && !read_non_symlink(&dg.join("config.worktree"), "worktree config")?
+        .is_some_and(|cfg| cfg.windows(key.len()).any(|w| w.eq_ignore_ascii_case(key))) { return Ok(()); }
+    let mut cmd = crate::git::clean_git_in(dg);
+    cmd.args(["config", "--worktree"]);
+    if enable { cmd.arg("core.excludesFile").arg(path); }
+    else { cmd.args(["--fixed-value", "--unset-all", "core.excludesFile"]).arg(path); }
+    let out = cmd.output()?;
+    if !out.status.success() && (enable || out.status.code() != Some(5)) {
+        bail!("cannot update worktree excludes: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    Ok(())
+}
+
 /// Maintain a managed block in `<dot_git_dir>/info/exclude` for literal workspace cache paths
 /// (directory-only `.gitignore` rules like `/target/` do not ignore managed symlinks).
 pub fn sync_git_info_exclude<S: AsRef<str>>(dot_git_dir: &Path, paths: &[S]) -> Result<()> {
@@ -188,33 +238,45 @@ pub fn sync_git_info_exclude<S: AsRef<str>>(dot_git_dir: &Path, paths: &[S]) -> 
     let info = dot_git_dir.join("info");
     if fs::symlink_metadata(&info).is_ok_and(|m| m.file_type().is_symlink()) { bail!("refusing to write through symlinked Git info dir '{}'", info.display()); }
     let path = info.join("exclude");
+    let linked = dot_git_dir.join("commondir").try_exists()?;
     let (cur, existed) = match read_non_symlink(&path, "Git exclude")? {
         Some(b) => (b, true),
-        None if paths.is_empty() => return Ok(()),
         None => (Vec::new(), false),
     };
-    let (mut user, mut in_block) = (Vec::with_capacity(cur.len()), false);
+    let mut user = Vec::with_capacity(cur.len());
+    let mut end = None;
     for line in cur.split_inclusive(|&b| b == b'\n') {
         let trimmed = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n")).unwrap_or(line);
-        if trimmed == EXCLUDE_START.as_bytes() { in_block = true; continue; }
-        if in_block { if trimmed == EXCLUDE_END.as_bytes() { in_block = false; } continue; }
-        user.extend_from_slice(line);
+        if let Some(marker) = end {
+            if trimmed == marker { end = None; }
+        } else if trimmed == EXCLUDE_START.as_bytes() { end = Some(EXCLUDE_END.as_bytes()); }
+        else if linked && trimmed == INHERITED_START.as_bytes() { end = Some(INHERITED_END.as_bytes()); }
+        else { user.extend_from_slice(line); }
     }
-    if in_block { bail!("unterminated '{EXCLUDE_START}' block in {}", path.display()); }
+    if end.is_some() { bail!("unterminated exclude block in {}", path.display()); }
     let entries: std::collections::BTreeSet<String> = paths.iter().filter_map(|raw| {
         let p = raw.as_ref().trim_matches('/').trim_start_matches("./").trim_matches('/');
-        (!p.is_empty() && !p.contains(['\n', '\r'])).then(|| format!("/{}\n", p.replace('\\', "\\\\").replace('*', "\\*").replace('?', "\\?").replace('[', "\\[").replace(' ', "\\ ")))
+        (!p.is_empty() && p != "." && !p.contains(['\n', '\r'])).then(|| format!("/{}\n", p.replace('\\', "\\\\").replace('*', "\\*").replace('?', "\\?").replace('[', "\\[").replace(' ', "\\ ")))
     }).collect();
+    let enable = !entries.is_empty() || user.iter().any(|b| !b.is_ascii_whitespace());
+    if linked && enable {
+        let mut rules = inherited_excludes(dot_git_dir, &path)?;
+        rules.append(&mut user);
+        user = rules;
+    }
     if !entries.is_empty() {
         if !user.is_empty() && !user.ends_with(b"\n") { user.push(b'\n'); }
         user.extend_from_slice(EXCLUDE_START.as_bytes()); user.push(b'\n');
         for e in entries { user.extend_from_slice(e.as_bytes()); }
         user.extend_from_slice(EXCLUDE_END.as_bytes()); user.push(b'\n');
     }
-    if user == cur { return Ok(()); }
-    fs::create_dir_all(&info)?;
-    let tmp = info.join(format!(".exclude.{}.tmp", uuid::Uuid::now_v7().simple()));
-    write_atomic_replacing(&tmp, &path, &user, existed, false, None)
+    if user != cur {
+        fs::create_dir_all(&info)?;
+        let tmp = info.join(format!(".exclude.{}.tmp", uuid::Uuid::now_v7().simple()));
+        write_atomic_replacing(&tmp, &path, &user, existed, false, None)?;
+    }
+    if linked { configure_excludes(dot_git_dir, &path, enable)?; }
+    Ok(())
 }
 
 #[cfg(test)]

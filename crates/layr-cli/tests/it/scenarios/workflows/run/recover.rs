@@ -34,7 +34,7 @@ fn recover_retained_work_by_id() -> anyhow::Result<()> {
     fs::write(root.join("module/nested"), "untracked")?;
     assert!(Command::new("git").current_dir(&root)
         .args(["update-index", "--add", "--cacheinfo", &format!("160000,{head},module")]).status()?.success());
-    let index = fs::read(root.join(".git/index"))?;
+    let index = fs::read(layr_core::resolve_line_git_dir(&root)?.join("index"))?;
     // Live forks reset the index. Refuse to silently lose a staged submodule.
     assert!(repo.line_fork("main", "live").unwrap_err().to_string().contains("staged submodules"));
     assert!(repo.get_line("live")?.is_none());
@@ -89,7 +89,7 @@ fn recover_retained_work_by_id() -> anyhow::Result<()> {
     }
     assert_eq!(repo.get_line("main")?.unwrap().layer_heads["main"], head);
     assert_eq!(fs::read(root.join("input"))?, b"later");
-    assert_eq!(fs::read(root.join(".git/index"))?, index);
+    assert_eq!(fs::read(layr_core::resolve_line_git_dir(&root)?.join("index"))?, index);
 
     assert!(!cli(&["fork", "filtered", "--from", &from, "--no-private"]).output()?.status.success());
     repo.db.write(|tx| {
