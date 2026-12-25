@@ -837,9 +837,17 @@ enum CacheCmd {
     /// Remove state left by finished runs
     Sweep(SweepArgs),
     Clean,
+    /// Garbage-collect unreachable caches (reachability/ownership mode by default; pass `--max-gb` for legacy LRU cap)
     Gc {
-        #[arg(long, default_value_t = 20)]
-        max_gb: u64,
+        /// Optional size cap in GiB (enables legacy LRU eviction instead of reachability GC)
+        #[arg(long)]
+        max_gb: Option<u64>,
+        /// Explicitly select reachability/ownership GC (default when `--max-gb` is omitted)
+        #[arg(long, conflicts_with = "max_gb")]
+        reachable: bool,
+        /// Show what would be removed without deleting anything
+        #[arg(long)]
+        dry_run: bool,
     },
     Cc {
         #[arg(last = true)]
@@ -1569,7 +1577,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             CacheCmd::Stats => cmd_collab::cmd_cache_stats(&ctx)?,
             CacheCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(&ctx, s.name, s.dry_run, s.grace_secs, s.trash_only)?,
             CacheCmd::Clean => cmd_collab::cmd_cache_clean(&ctx)?,
-            CacheCmd::Gc { max_gb } => cmd_collab::cmd_cache_gc(&ctx, max_gb)?,
+            CacheCmd::Gc { max_gb, reachable: _, dry_run } => cmd_collab::cmd_cache_gc(&ctx, max_gb, dry_run)?,
             CacheCmd::Cc { args } => return cmd_collab::cmd_cache_cc(&ctx, args),
             CacheCmd::SeedCc(args) => cmd_cache_seed::cmd_cache_seed_cc(&ctx, args)?,
             CacheCmd::Retest { test_name, inputs, command } => return cmd_collab::cmd_cache_retest(&ctx, test_name, inputs, command),

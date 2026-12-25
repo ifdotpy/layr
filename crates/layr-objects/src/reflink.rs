@@ -197,7 +197,7 @@ pub fn populate_workspace(src: &Path, dst: &Path, caches: &Path, workspace: Opti
     if caches.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
         bail!("unsafe project cache root {}", caches.display());
     }
-    let mut plan = CopyPlan { caches: Some((caches, canonical)), keep_times: true, exact_times: false, ..Default::default() };
+    let mut plan = CopyPlan { caches: Some((caches, canonical)), keep_times: true, exact_times: false, skip_root_mtime: true, ..Default::default() };
     if let Some((from, to)) = workspace {
         plan.roots.push(CopyRoot::new(from, to)?);
     }
@@ -219,6 +219,8 @@ struct CopyPlan {
     keep_times: bool,
     /// Fail when the filesystem does not retain exact nanosecond times (for mtime build caches).
     exact_times: bool,
+    /// Do not lower the caller-reserved workspace root's mtime (preserves APFS birth time).
+    skip_root_mtime: bool,
 }
 
 /// Resolve trusted roots once. Link targets may use either spelling, but
@@ -241,7 +243,7 @@ impl CopyPlan {
         let exact = self.exact_times;
         self.files.par_iter().try_for_each(|(sp, dp)| reflink_file_mode(sp, dp, exact))?;
         for (dir, meta) in &self.dirs {
-            if self.keep_times {
+            if self.keep_times && (!self.skip_root_mtime || dir != dst) {
                 apply_file_mtime(&fs::File::open(dir)?, dir, meta.modified()?, exact)?;
             }
             let _ = fs::set_permissions(dir, meta.permissions());
