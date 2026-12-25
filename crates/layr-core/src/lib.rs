@@ -2,6 +2,8 @@ pub mod config;
 pub mod conflict;
 pub mod db;
 pub mod git;
+mod git_store;
+pub use git_store::resolve_line_git_dir;
 pub mod git_remotes;
 pub mod history;
 pub mod layer;
@@ -58,6 +60,14 @@ mod tests {
 
     fn snap_msg(repo: &Repo, line: &str, msg: &str) -> Vec<CommitRecord> {
         repo.commit(line, CommitOptions { message: msg.into(), ..Default::default() }).unwrap()
+    }
+
+    fn init_legacy(home: &Path, project: &str) -> Repo {
+        let repo = Repo::init(home, project).unwrap();
+        fs::remove_file(repo.project_dir.join("lines/main/.git")).unwrap();
+        fs::remove_dir_all(repo.common_git()).unwrap();
+        repo.refresh_line_git("main").unwrap();
+        repo
     }
 
     fn seed_legacy_project(home: &Path, pdir: &Path, seed: &str, pname: &str, payload: &str) -> String {
@@ -190,6 +200,7 @@ mod tests {
         line.is_attached = true;
         line.mount_kind = "fuse".into();
         line.attached_ref = None;
+        repo.prepare_fuse_git(&line)?;
         repo.register_fuse_line(&line)?;
         // Both the deletion and the preceding commit captured a volume path.
         fs::write(main.join("input"), "updated")?;
@@ -365,7 +376,7 @@ mod tests {
         repo.refresh_line_git("main").unwrap();
 
         let main_dir = std::path::PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
-        let alts = fs::read_to_string(main_dir.join(".git/objects/info/alternates")).unwrap();
+        let alts = fs::read_to_string(repo.common_git().join("objects/info/alternates")).unwrap();
         let alt_lines: Vec<&str> = alts.lines().collect();
         assert_eq!(alt_lines.len(), 2);
         assert_eq!(alt_lines[0], repo.pool.git_objects_dir().to_string_lossy());
@@ -548,6 +559,7 @@ mod tests {
             )?;
             Ok(())
         }).unwrap();
+        repo.refresh_line_git("dev").unwrap();
         // Merge M2 into dev -> creates merge commit F2 with parents [F1, M2]
         let f2 = repo.merge("dev", &m2.oid).unwrap();
         assert!(!f2.has_conflicts);
@@ -579,6 +591,7 @@ mod tests {
             )?;
             Ok(())
         }).unwrap();
+        repo.refresh_line_git("dev").unwrap();
         // Advance main to M3
         fs::write(main_dir.join("c.txt"), "m3\n").unwrap();
         let m3 = snap_msg(&repo, "main", "M3")[0].clone();
@@ -768,7 +781,7 @@ mod tests {
         repo.clear_workspace_sync_pending("main", &restore_line.layer_heads)
             .unwrap();
         repo.refresh_line_git("main").unwrap();
-        fs::write(main_dir.join(".git/index.lock"), "locked").unwrap();
+        fs::write(resolve_line_git_dir(&main_dir).unwrap().join("index.lock"), "locked").unwrap();
         fs::write(main_dir.join("a.txt"), "v2-retry\n").unwrap();
         let commit_err = repo
             .commit("main", CommitOptions { message: "v2 blocked".into(), ..Default::default() })
@@ -777,7 +790,7 @@ mod tests {
         // Remove the lock and retry `refresh_line_git("main")` on the SAME new OID:
         // because neither `refs/heads/main` nor `layr-index-synced` was written before
         // `read-tree` + `update-index` succeeded, the retry MUST re-run index sync!
-        fs::remove_file(main_dir.join(".git/index.lock")).unwrap();
+        fs::remove_file(resolve_line_git_dir(&main_dir).unwrap().join("index.lock")).unwrap();
         repo.refresh_line_git("main").unwrap();
         let head_after = Command::new("git")
             .current_dir(&main_dir)
@@ -834,7 +847,7 @@ mod tests {
             .unwrap()
             .success());
 
-        let repo = Repo::init(&home, "demo").unwrap();
+        let repo = init_legacy(&home, "demo");
         let main_dir = std::path::PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
         fs::write(main_dir.join("a.txt"), "base\n").unwrap();
         let base_c = snap_msg(&repo, "main", "base")[0]
@@ -965,7 +978,7 @@ mod tests {
 
         // 4. Won CAS followed by failed `.git` refresh leaves durable pending marker, and the
         //    next `status("main")` automatically repairs the workspace + `.git` and clears it!
-        fs::write(main_dir.join(".git/index.lock"), "locked").unwrap();
+        fs::write(resolve_line_git_dir(&main_dir).unwrap().join("index.lock"), "locked").unwrap();
         let prep = repo
             .prepare_merge_candidate_with_expect("main", &feat_c.oid, Some(&base_c.oid))
             .unwrap();
@@ -974,7 +987,7 @@ mod tests {
             .expect_err("finish_prepared_merge must fail when .git/index.lock blocks refresh");
         assert!(merge_err.to_string().contains("read-tree"));
         // DB CAS won (head is now feat_c.oid), remove lock and invoke `status` -> auto-repairs!
-        fs::remove_file(main_dir.join(".git/index.lock")).unwrap();
+        fs::remove_file(resolve_line_git_dir(&main_dir).unwrap().join("index.lock")).unwrap();
         let st = repo.status("main").unwrap();
         assert_eq!(st.layer_heads.get("main").map(String::as_str), Some(feat_c.oid.as_str()));
         assert!(st.changes_by_layer.values().all(|v| v.is_empty()));
@@ -1357,7 +1370,7 @@ url = "git://example.com/repo.git"
     #[test]
     fn release_gate_r1_core_invariants_hold() {
         let home = tmp_home("r1-core-invariants");
-        let repo = Repo::init(&home, "demo").unwrap();
+        let repo = init_legacy(&home, "demo");
         let main_dir = std::path::PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
 
         // 1. line_fork validates dest name and refuses occupied destination
@@ -2218,7 +2231,7 @@ url = "git://example.com/repo.git"
         //  (b) sync_declared_layers_from_config refuses visibility change on existing private layer
         //  (c) path-limited snap rejects unrelated `git add -N` intent-to-add
         let r18_home = tmp_home("r18-core");
-        let r18 = Repo::init(&r18_home, "r18").unwrap();
+        let r18 = init_legacy(&r18_home, "r18");
         let r18_main = std::path::PathBuf::from(&r18.get_line(MAIN_LAYER).unwrap().unwrap().path);
         r18.create_private_layer("priv", vec!["secret/**".into()]).unwrap();
         fs::write(
@@ -2944,6 +2957,7 @@ url = "git://example.com/repo.git"
             Ok(())
         }).unwrap();
         r34_bad.set_ref(MAIN_LAYER, "refs/heads/main", &bad_hex, false).unwrap();
+        r34_bad.refresh_line_git(MAIN_LAYER).unwrap();
         assert!(r34_bad.status(MAIN_LAYER).is_ok(), "status must work with malformed committed layr.toml");
         fs::write(r34_bm.join("layr.toml"), "[checks.unit]\ncommand = \"true\"\n").unwrap();
         r34_bad.commit(MAIN_LAYER, CommitOptions { message: "fix toml".into(), ..Default::default() }).expect("commit must be able to repair malformed committed layr.toml");
@@ -2957,7 +2971,7 @@ url = "git://example.com/repo.git"
         fs::remove_file(r34_m.join("layr.toml")).unwrap();
         assert!(r34.commit(MAIN_LAYER, CommitOptions { message: "masked rm".into(), ..Default::default() }).is_err(), "project-local paths must not mask deleting tracked encrypted layr.toml");
         // (3) Sibling's encrypted declaration wins over main's same-name `git` layer in read-only routing!
-        let r35_col = Repo::init(&r18_home, "r35-vis-col").unwrap();
+        let r35_col = init_legacy(&r18_home, "r35-vis-col");
         let r35_cm = std::path::PathBuf::from(r35_col.get_line(MAIN_LAYER).unwrap().unwrap().path);
         fs::write(r35_cm.join("a.txt"), "1\n").unwrap();
         r35_col.commit(MAIN_LAYER, CommitOptions { message: "init".into(), ..Default::default() }).unwrap();
@@ -3273,13 +3287,15 @@ url = "git://example.com/repo.git"
         {
             let victim = r34_ext_root.join("alt-victim44.txt");
             fs::write(&victim, "KEEP_ME").unwrap();
-            let alt_p = r42_mm2.join(".git/objects/info/alternates");
-            let _ = fs::remove_file(&alt_p);
+            let alt_p = h42_b.join("projects/mvproj/common.git/objects/info/alternates");
+            let original = fs::read(&alt_p).unwrap();
+            fs::remove_file(&alt_p).unwrap();
             std::os::unix::fs::symlink(&victim, &alt_p).unwrap();
             fs::write(r42_mm2.join("m44b.txt"), "b\n").unwrap();
             assert!(r42_m2.commit(MAIN_LAYER, CommitOptions { message: "sym alt".into(), ..Default::default() }).is_err(), "snap must refuse symlinked alternates");
             assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP_ME", "symlinked alternates target must never be overwritten");
-            let _ = fs::remove_file(&alt_p);
+            fs::remove_file(&alt_p).unwrap();
+            fs::write(&alt_p, original).unwrap();
         }
         // (3) Restoring a closed `--attach` line fails closed when external dir is missing OR contains a linked `.git` file!
         let wt44 = r34_ext_root.join("wt44");
@@ -3294,7 +3310,7 @@ url = "git://example.com/repo.git"
         // Round 45 regressions:
         // (1) Ref-name validation rejects path traversal and non-`refs/` names; symlinked parent dirs refused.
         let r45_home = tmp_home("r45-core");
-        let r45 = Repo::init(&r45_home, "p45").unwrap();
+        let r45 = init_legacy(&r45_home, "p45");
         let r45_m = std::path::PathBuf::from(r45.get_line(MAIN_LAYER).unwrap().unwrap().path);
         fs::write(r45_m.join("a.txt"), "v1\n").unwrap();
         let c45_1 = r45.commit(MAIN_LAYER, CommitOptions { message: "v1".into(), ..Default::default() }).unwrap();
@@ -3309,7 +3325,7 @@ url = "git://example.com/repo.git"
         fs::write(r46_m.join("first.txt"), "one\n").unwrap();
         r46.commit(MAIN_LAYER, CommitOptions { message: "first".into(), ..Default::default() }).unwrap();
         r46.undo().unwrap();
-        assert!(!r46_m.join(".git/index").exists(), "undoing first snap back to unborn HEAD must remove stale .git/index");
+        assert!(!resolve_line_git_dir(&r46_m).unwrap().join("index").exists(), "undoing first snap back to unborn HEAD must remove stale .git/index");
         fs::write(r46_m.join("v2.txt"), "two\n").unwrap();
         let c46 = r46.commit(MAIN_LAYER, CommitOptions { message: "v2".into(), ..Default::default() }).unwrap();
         let fix_l = r46.line_new("fix:login", None, None).expect("v2.6.4-style line name 'fix:login' must work");
@@ -3428,7 +3444,7 @@ url = "git://example.com/repo.git"
         let main_dir = std::path::PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
         fs::write(main_dir.join("a.txt"), "a\n").unwrap();
         snap_msg(&repo, "main", "a");
-        let cfg_path = main_dir.join(".git/config");
+        let cfg_path = repo.common_git().join("config");
         // The line was made with no remote: its config is the older `[core]`-only file.
         assert!(!fs::read_to_string(&cfg_path).unwrap().contains("[remote"));
         assert_eq!(git(&main_dir, &["remote", "-v"]).1, "");
@@ -3460,17 +3476,15 @@ url = "git://example.com/repo.git"
         let sid = Repo::new_line_storage_id();
         let mount = home.join("fuse-mount");
         fs::create_dir_all(&mount).unwrap();
-        let native_git = repo.project_dir.join("git").join(format!("{sid}.git"));
-        fs::create_dir_all(&native_git).unwrap();
-        let head = repo.get_line("main").unwrap().unwrap().layer_heads.get(MAIN_LAYER).cloned();
-        repo.sync_workspace_git(&native_git, &native_git, MAIN_LAYER, head.as_deref()).unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&native_git, mount.join(".git")).unwrap();
         let mut fuse = repo.get_line("main").unwrap().unwrap();
         fuse.name = "live".into();
         fuse.path = mount.to_string_lossy().into_owned();
         fuse.mount_kind = "fuse".into();
         fuse.storage_id = Some(sid);
+        fuse.attached_ref = Some("refs/heads/live".into());
+        let native_git = repo.prepare_fuse_git(&fuse).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&native_git, mount.join(".git")).unwrap();
         repo.register_fuse_line(&fuse).unwrap();
         assert_eq!(repo.line_git_dir(&fuse), native_git);
         assert!(git(&mount, &["remote", "-v"]).1.contains("git@github.com:org/app.git (fetch)"));
@@ -3991,7 +4005,7 @@ url = "git://example.com/repo.git"
         // `remove_dir_all` on a symlink removes only the link, so dropping `alias` never touches `real`.
         let alias = TempDir(real.with_file_name(format!("{}-alias", real.file_name().unwrap().to_string_lossy())));
         std::os::unix::fs::symlink(&*real, &*alias).unwrap();
-        let repo = Repo::init(&alias, "demo").unwrap();
+        let repo = init_legacy(&alias, "demo");
         repo.line_new("live", None, None).unwrap();
         repo.db.write(|tx| { tx.execute("UPDATE lines SET mount_kind = 'fuse', is_attached = 1 WHERE name = 'live'", [])?; Ok(()) }).unwrap();
         let line = repo.get_line("live").unwrap().unwrap();

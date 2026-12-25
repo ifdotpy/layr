@@ -1,0 +1,309 @@
+//! Shared refs, local indexes and durable native Git roots.
+// # ci: macos overlayfs
+use crate::support::{assert_ok, layr_bin, layr_err, layr_ok, legacy_mirrors, sandbox, Sandbox};
+use layr_core::{Repo, resolve_line_git_dir};
+use std::{fs, path::{Path, PathBuf}, process::Command};
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let output = Command::new("git").current_dir(root)
+        .args(["-c", "user.name=Test", "-c", "user.email=t@example.com"]).args(args).output().unwrap();
+    assert_ok(&output, &args.join(" ")).trim().to_owned()
+}
+
+fn setup(label: &str, legacy: bool) -> (Sandbox, Repo, PathBuf) {
+    let sb = sandbox(label);
+    let repo = Repo::init(sb.home(), "app").unwrap();
+    if legacy { legacy_mirrors(&repo); }
+    let main = repo.project_dir.join("lines/main");
+    fs::write(main.join("seed"), "base").unwrap();
+    layr_ok(sb.home(), Some(&main), &["snap", "-m", "base"]);
+    (sb, repo, main)
+}
+
+#[test]
+fn registered_roots_survive_gc_archive_and_restore() -> anyhow::Result<()> {
+    let (sb, repo, main) = setup("registered", false);
+    let run = |args: &[&str]| layr_ok(sb.home(), Some(&main), args);
+    run(&["fork", "work"]);
+    let work = main.with_file_name("work");
+    let common = repo.common_git();
+    let dg = resolve_line_git_dir(&work)?;
+    assert_eq!(dg, common.canonicalize()?.join("worktrees").join(repo.get_line("work")?.unwrap().storage_key()));
+    assert_eq!(fs::read_to_string(dg.join("commondir"))?.trim(), "../..");
+    assert_eq!(git(&common, &["rev-parse", "--is-bare-repository"]), "true");
+    for root in [&main, &work] {
+        assert!(root.join(".git").is_file());
+        assert_eq!(git(root, &["rev-parse", "--is-bare-repository"]), "false");
+        assert!(git(root, &["status", "--porcelain"]).is_empty());
+        assert_eq!(git(root, &["config", "--worktree", "core.fsmonitor"]), "false");
+    }
+    let config = fs::read_to_string(common.join("config"))?;
+    assert!(!config.contains("bare = true") && !config.contains("fsmonitor"));
+    git(&work, &["checkout", "--detach"]);
+    git(&work, &["commit", "--allow-empty", "-m", "detached"]);
+    let detached = git(&work, &["rev-parse", "HEAD"]);
+    fs::write(work.join("native"), "only in Git")?;
+    git(&work, &["add", "native"]);
+    let staged = git(&work, &["rev-parse", ":native"]);
+    let pool_blob = repo.pool.put_git_object(layr_objects::GitObjKind::Blob, b"only in pool index")?;
+    let garbage = repo.pool.put_git_object(layr_objects::GitObjKind::Blob, b"garbage")?;
+    git(&work, &["update-index", "--add", "--cacheinfo", &format!("100644,{pool_blob},pooled")]);
+    let status = git(&work, &["status", "--porcelain"]);
+    let check = |dir: &Path| -> anyhow::Result<()> {
+        assert!(dg.join("locked").is_file());
+        assert_eq!(Path::new(fs::read_to_string(dg.join("gitdir"))?.trim()).canonicalize()?, dir.join(".git").canonicalize()?);
+        assert_eq!(git(dir, &["rev-parse", "HEAD"]), detached);
+        assert_eq!(git(dir, &["cat-file", "-t", &detached]), "commit");
+        assert_eq!(git(dir, &["cat-file", "-t", &staged]), "blob");
+        assert!(repo.pool.has_git(&pool_blob));
+        assert_eq!(git(dir, &["status", "--porcelain"]), status);
+        Ok(())
+    };
+    run(&["sys", "archive", "work"]);
+    let archive = repo.get_archived_line("work")?.unwrap().archive_dir;
+    check(&archive)?;
+    git(&common, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&common, &["gc", "--prune=now"]);
+    git(&common, &["fsck", "--full"]);
+    run(&["sys", "gc", "--grace-secs", "0"]);
+    assert!(!repo.pool.has_git(&garbage), "GC must actually sweep unrelated objects");
+    check(&archive)?;
+    run(&["sys", "restore", "work"]);
+    check(&work)?;
+    let gone = work.with_file_name("offline");
+    fs::rename(&work, &gone)?;
+    git(&common, &["worktree", "prune", "--expire=now"]);
+    assert!(dg.join("locked").is_file());
+    fs::rename(&gone, &work)?;
+    check(&work)
+}
+
+#[test]
+fn drift_and_foreign_gitfiles_block_land_and_snap() -> anyhow::Result<()> {
+    let (sb, repo, main) = setup("gitfile-drift", false);
+    let feat = PathBuf::from(repo.line_new("feat", None, None)?.path);
+    fs::write(feat.join("feature"), "feature")?;
+    layr_ok(sb.home(), Some(&feat), &["snap", "-m", "work"]);
+    let base = git(&main, &["rev-parse", "HEAD"]);
+    let refuse = |reason: &str| {
+        for (dir, args) in [(&feat, &["land"][..]), (&main, &["snap", "-m", "attempt"][..])] {
+            let err = layr_err(sb.home(), Some(dir), args);
+            assert!(String::from_utf8_lossy(&err.stderr).contains(reason), "{err:?}");
+        }
+        assert_eq!(repo.get_line("main").unwrap().unwrap().layer_heads["main"], base);
+        assert!(!main.join("feature").exists());
+    };
+    git(&main, &["commit", "--allow-empty", "-m", "native"]);
+    let native = git(&main, &["rev-parse", "HEAD"]);
+    refuse("native Git HEAD");
+    assert_eq!(git(&main, &["rev-parse", "HEAD"]), native);
+    git(&main, &["reset", "--soft", &base]);
+    git(&main, &["checkout", "--detach"]);
+    refuse("native Git HEAD");
+    git(&main, &["switch", "main"]);
+    fs::write(main.join(".git"), fs::read(feat.join(".git"))?)?;
+    refuse("modified .git link");
+    Ok(())
+}
+
+#[test]
+fn close_is_local_and_respects_checkout_ownership_and_ref_locks() -> anyhow::Result<()> {
+    let (sb, repo, main) = setup("close-local", false);
+    let c = PathBuf::from(repo.line_new("close-me", None, None)?.path);
+    let r = PathBuf::from(repo.line_new("other", None, None)?.path);
+    fs::write(main.join("seed"), "stash me")?;
+    git(&main, &["stash"]);
+    git(&r, &["commit", "--allow-empty", "-m", "only in R"]);
+    let other = git(&r, &["rev-parse", "HEAD"]);
+    let branch = "refs/heads/close-me";
+    let tip = git(&c, &["rev-parse", "HEAD"]);
+    let lock = repo.common_git().join(format!("{branch}.lock"));
+    let close = ["close", "close-me"];
+    fs::write(&lock, "busy")?;
+    let err = layr_err(sb.home(), Some(&main), &close);
+    assert!(String::from_utf8_lossy(&err.stderr).contains("lock"), "{err:?}");
+    assert!(repo.get_line("close-me")?.is_some());
+    assert_eq!(git(&c, &["rev-parse", branch]), tip);
+    fs::remove_file(lock)?;
+    git(&r, &["symbolic-ref", "HEAD", branch]);
+    layr_err(sb.home(), Some(&main), &close);
+    assert_eq!(git(&c, &["rev-parse", branch]), tip);
+    git(&r, &["symbolic-ref", "HEAD", "refs/heads/other"]);
+    layr_ok(sb.home(), Some(&main), &close);
+    assert!(!c.exists());
+    assert!(!Command::new("git").current_dir(&main).args(["show-ref","--verify","--quiet",branch]).status()?.success());
+    assert_eq!(git(&r, &["rev-parse", "HEAD"]), other);
+    assert!(git(&main, &["stash", "list"]).contains("stash@{0}"));
+    layr_err(sb.home(), Some(&main), &["close", "other"]);
+    assert!(repo.get_line("other")?.is_some());
+    Ok(())
+}
+
+#[test]
+fn branch_names_and_cache_rules_do_not_alias() -> anyhow::Result<()> {
+    let (_sb, repo, main) = setup("collisions", false);
+    let a = PathBuf::from(repo.line_new("a", None, None)?.path);
+    let b = PathBuf::from(repo.line_new("b", None, None)?.path);
+    git(&main, &["branch", "Clash/child"]);
+    for name in ["clash", "Clash", "A"] {
+        assert!(repo.line_new(name, None, None).is_err());
+        assert!(repo.get_line(name)?.is_none());
+    }
+    let rules = repo.project_dir.join("user-ignore");
+    fs::write(&rules, "*.user\n")?;
+    git(&main, &["config", "core.excludesFile", rules.to_str().unwrap()]);
+    let dg = resolve_line_git_dir(&a)?;
+    layr_core::git_remotes::sync_git_info_exclude(&dg, &["target"])?;
+    for dir in [&a, &b] {
+        fs::create_dir(dir.join("target"))?;
+        fs::write(dir.join("target/real"), "real")?;
+        fs::write(dir.join("hidden.user"), "hidden")?;
+    }
+    assert!(git(&a, &["status", "--porcelain", "-uall"]).is_empty());
+    assert_eq!(git(&b, &["status", "--porcelain", "-uall"]), "?? target/real");
+    assert_eq!(fs::read_to_string(rules)?, "*.user\n");
+    Ok(())
+}
+
+#[test]
+fn legacy_project_keeps_standalone_mirrors() -> anyhow::Result<()> {
+    let (sb, repo, main) = setup("legacy", true);
+    let work = main.with_file_name("work");
+    layr_ok(sb.home(), Some(&main), &["fork", "work"]);
+    assert!(work.join(".git").is_dir());
+    fs::write(work.join("seed"), "legacy")?;
+    for args in [&["snap","-m","legacy"][..], &["land"], &["status"]] { layr_ok(sb.home(), Some(&work), args); }
+    layr_ok(sb.home(), Some(&main), &["close","work"]);
+    layr_ok(sb.home(), Some(&main), &["sys","gc","--grace-secs","0"]);
+    assert_eq!(fs::read_to_string(main.join("seed"))?, "legacy");
+    assert!(main.join(".git").is_dir() && !repo.common_git().exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn git_process_count_is_independent_of_siblings() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let (sb, repo, main) = setup("git-processes", false);
+    let bin = sb.dir().join("git-wrapper");
+    fs::create_dir(&bin)?;
+    let wrapper = bin.join("git");
+    fs::write(&wrapper, "#!/bin/sh\necho git >> \"$CALLS\"\nPATH=$ORIGINAL_PATH exec git \"$@\"\n")?;
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))?;
+    let calls = bin.join("calls");
+    let original = std::env::var("PATH")?;
+    let run = |root: &Path, args: &[&str]| {
+        fs::write(&calls, "").unwrap();
+        let out = Command::new(layr_bin()).current_dir(root).env("LAYR_HOME", sb.home())
+            .env("CALLS", &calls).env("ORIGINAL_PATH", &original).env("PATH", format!("{}:{original}", bin.display()))
+            .args(args).output().unwrap();
+        assert_ok(&out, args[0]);
+        fs::read_to_string(&calls).unwrap().lines().count()
+    };
+    let measure = |name: &str| -> anyhow::Result<_> {
+        let f = run(&main, &["fork", name]);
+        fs::write(main.join("seed"), name)?;
+        let s = run(&main, &["snap","-m",name]);
+        let dir = main.with_file_name(name);
+        fs::write(dir.join(name), "feature")?;
+        run(&dir, &["snap","-m","feature"]);
+        let l = run(&dir, &["land"]);
+        let c = run(&main, &["close", name]);
+        Ok([f,s,l,c])
+    };
+    let small = measure("small")?;
+    for i in 0..32 { repo.line_new(&format!("sibling{i}"), None, None)?; }
+    let large = measure("large")?;
+    assert!(small.iter().all(|n| *n > 0));
+    assert_eq!(small, large);
+    Ok(())
+}
+
+#[test]
+fn closing_attached_worktree_detaches_only_on_success() -> anyhow::Result<()> {
+    let (sb, repo, main) = setup("external", false);
+    let ext = sb.dir().join("outside");
+    repo.line_new("ext", None, Some(&ext))?;
+    let dg = resolve_line_git_dir(&ext)?;
+    let tip = git(&ext, &["rev-parse", "HEAD"]);
+    let lock = repo.common_git().join("refs/heads/ext.lock");
+    fs::write(&lock, "busy")?;
+    assert!(repo.line_delete("ext", false).is_err());
+    assert_eq!(git(&ext, &["symbolic-ref", "HEAD"]), "refs/heads/ext");
+    assert!(repo.get_line("ext")?.is_some());
+    fs::remove_file(lock)?;
+    repo.line_delete("ext", false)?;
+    assert_eq!(git(&ext, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
+    assert_eq!(git(&ext, &["rev-parse", "HEAD"]), tip);
+    assert!(git(&ext, &["status", "--porcelain"]).is_empty());
+    assert!(git(&main, &["branch", "--list", "ext"]).is_empty());
+    assert!(dg.join("locked").is_file());
+    repo.undo()?;
+    assert_eq!(git(&ext, &["symbolic-ref", "HEAD"]), "refs/heads/ext");
+    assert_eq!(git(&ext, &["rev-parse", "HEAD"]), tip);
+    repo.undo()?;
+    assert_eq!(git(&ext, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
+    repo.line_new("ext", None, None)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn offline_volume_keeps_registered_git_and_monitor() -> anyhow::Result<()> {
+    let (sb, repo, main) = setup("offline-volume", false);
+    let mut line = repo.get_line("main")?.unwrap();
+    let root = sb.dir().join("volume");
+    fs::create_dir(&root)?;
+    line.path = root.display().to_string();
+    line.mount_kind = "fuse".to_owned();
+    line.is_attached = true;
+    line.name = "volume".to_owned();
+    line.attached_ref = Some("refs/heads/volume".to_owned());
+    line.storage_id = Some(Repo::new_line_storage_id());
+    let dg = repo.prepare_fuse_git(&line)?;
+    std::os::unix::fs::symlink(&dg, root.join(".git"))?;
+    repo.register_fuse_line(&line)?;
+    assert!(!repo.vfs_offline(&line));
+    assert_eq!(git(&root, &["config", "--worktree", "core.fsmonitor"]), "layr git fsmonitor");
+    assert_eq!(git(&main, &["config", "--worktree", "core.fsmonitor"]), "false");
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), line.layer_heads["main"]);
+    fs::remove_file(root.join(".git"))?;
+    assert!(repo.vfs_offline(&line));
+    git(&main, &["worktree", "prune", "--expire=now"]);
+    assert!(dg.join("locked").is_file());
+    repo.check_line_git_head_synced(&line)?;
+    Ok(())
+}
+
+#[test]
+fn locked_snap_retries_and_locked_land_recovers_without_losing_staged_content() -> anyhow::Result<()> {
+    let (sb, repo, main) = setup("snap-lock", false);
+    let lock = repo.common_git().join("refs/heads/main.lock");
+    let base = git(&main, &["rev-parse", "HEAD"]);
+    fs::write(main.join("seed"), "updated")?;
+    fs::write(&lock, "busy")?;
+    layr_err(sb.home(), Some(&main), &["snap", "-m", "locked"]);
+    assert_eq!(repo.get_line("main")?.unwrap().layer_heads["main"], base);
+    assert_eq!(git(&main, &["rev-parse", "HEAD"]), base);
+    assert_eq!(git(&main, &["show", ":seed"]), "base");
+    fs::remove_file(&lock)?;
+    layr_ok(sb.home(), Some(&main), &["snap", "-m", "retry"]);
+    let work = PathBuf::from(repo.line_new("work", None, None)?.path);
+    fs::write(work.join("feature"), "new")?;
+    layr_ok(sb.home(), Some(&work), &["snap", "-m", "feature"]);
+    fs::write(main.join("seed"), "index only")?;
+    git(&main, &["add", "seed"]);
+    fs::write(main.join("seed"), "updated")?;
+    layr_err(sb.home(), Some(&work), &["land"]);
+    assert_eq!(git(&main, &["show", ":seed"]), "index only");
+    assert!(!main.join("feature").exists());
+    git(&main, &["restore", "--staged", "seed"]);
+    fs::write(&lock, "busy")?;
+    layr_err(sb.home(), Some(&work), &["land"]);
+    fs::remove_file(&lock)?;
+    layr_ok(sb.home(), Some(&main), &["status"]);
+    assert_eq!(fs::read_to_string(main.join("feature"))?, "new");
+    assert_eq!(git(&main, &["rev-parse", "HEAD"]), repo.get_line("main")?.unwrap().layer_heads["main"]);
+    assert!(git(&main, &["status", "--porcelain"]).is_empty());
+    Ok(())
+}

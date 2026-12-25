@@ -195,6 +195,29 @@ mod tests {
         );
     }
 
+    /// A synced `refs/remotes/*` move reaches every line's `.git`, so resolving it later is not refused as drift.
+    #[test]
+    fn synced_remote_tracking_ref_is_mirrored_into_line_git() {
+        let home = init_named_home("sync-remote-ref", "studio-1");
+        let repo = Repo::init(&home, "demo").unwrap();
+        let main = repo.project_dir.join("lines/main");
+        std::fs::write(main.join("a.txt"), "1").unwrap();
+        let c1 = commit_layer(&repo, "main", "one", None)[0].oid.clone();
+        std::fs::write(main.join("a.txt"), "2").unwrap();
+        let c2 = commit_layer(&repo, "main", "two", None)[0].oid.clone();
+        let name = "refs/remotes/studio/main";
+        let push = |oid: &str| protocol::ProjectPushRequest {
+            refs: vec![layr_core::RefRecord { layer: "main".into(), name: name.into(), target_oid: oid.into(), immutable: false, updated_at: 1 }],
+            ..Default::default()
+        };
+        for oid in [&c1, &c2] {
+            protocol::apply_project_meta_checked(&repo, &push(oid), None, "test").unwrap();
+            let out = std::process::Command::new("git").current_dir(&main).args(["rev-parse", name]).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), oid.as_str());
+            assert_eq!(repo.resolve_single_rev(Some("main"), "main", "studio/main").unwrap().as_deref(), Some(oid.as_str()));
+        }
+    }
+
     #[test]
     fn peer_registry_crud_and_ed25519_sig_verification() {
         let home = init_named_home("peer-crud", "studio-1");

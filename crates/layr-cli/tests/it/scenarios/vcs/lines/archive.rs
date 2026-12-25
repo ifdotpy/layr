@@ -124,7 +124,7 @@ fn archive_and_restore_are_byte_identical_and_gc_keeps_archived_history() {
     std::process::Command::new("git").current_dir(&dirty).args(["add", "untracked.txt"]).status().unwrap();
 
     let before_ws = snapshot(&dirty, true);
-    let before_index = fs::read(dirty.join(".git/index")).unwrap();
+    let before_index = fs::read(layr_core::resolve_line_git_dir(&dirty).unwrap().join("index")).unwrap();
     let before_status = status_files(&fx, &dirty);
     let before_clean = snapshot(&clean, true);
     assert!(before_status.to_string().contains("untracked.txt"), "{before_status}");
@@ -148,7 +148,7 @@ fn archive_and_restore_are_byte_identical_and_gc_keeps_archived_history() {
     fx.layr(&fx.main, ["sys", "restore", "dirty", "clean"]).ok().unwrap();
     assert_eq!(snapshot(&dirty, true), before_ws, "dirty workspace must be byte-identical after restore");
     assert_eq!(snapshot(&clean, true), before_clean, "clean workspace must be byte-identical after restore");
-    assert_eq!(fs::read(dirty.join(".git/index")).unwrap(), before_index, ".git/index must survive");
+    assert_eq!(fs::read(layr_core::resolve_line_git_dir(&dirty).unwrap().join("index")).unwrap(), before_index, ".git/index must survive");
     assert_eq!(status_files(&fx, &dirty), before_status);
     assert_eq!(rev(&fx, &dirty), dirty_head);
     assert!(git_has(&dirty, &dirty_head), "archived head must survive GC");
@@ -318,7 +318,7 @@ fn archive_refuses_lines_it_cannot_move_safely() {
     fs::create_dir_all(fx.sb.home().join("projects/app/vfs-state").join(&sid)).unwrap();
     assert!(err_text(&fx, &fx.main, &["sys", "archive", "fskit"]).contains("legacy FSKit view"));
 
-    fs::create_dir_all(fx.line("wt").join(".git/worktrees/other")).unwrap();
+    fs::create_dir_all(layr_core::resolve_line_git_dir(&fx.line("wt")).unwrap().join("worktrees/other")).unwrap();
     assert!(err_text(&fx, &fx.main, &["sys", "archive", "wt"]).contains("linked Git worktrees"));
 
     assert!(err_text(&fx, &fx.line("cwd"), &["--line", "main", "sys", "archive", "cwd"]).contains("runs inside it"));
@@ -421,7 +421,7 @@ fn restore_refuses_a_stray_folder_and_a_tampered_archive() {
     fs::rename(&parked, &archived.archive_dir).unwrap();
 
     // The archived folder itself must hold a .git with a plain HEAD file.
-    let head = archived.archive_dir.join(".git/HEAD");
+    let head = layr_core::resolve_line_git_dir(&archived.archive_dir).unwrap().join("HEAD");
     let head_bytes = fs::read(&head).unwrap();
     fs::remove_file(&head).unwrap();
     assert!(err_text(&fx, &fx.main, &["sys", "restore", "feat"]).contains("is not the archived workspace"));

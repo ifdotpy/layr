@@ -156,6 +156,7 @@ pub fn cmd_bisect(ctx: &CliCtx, good: String, bad: String, on_peer: Option<Strin
 pub fn cmd_change_open(ctx: &CliCtx, rev: String, target_ref: String, title: String, body: String, expect: Option<String>) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
+    ctx.check_rev_in_active_line(&repo, expect.as_deref())?;
     let oid = repo.resolve_single_rev(Some(&line), "main", &rev)?.ok_or_else(|| anyhow!("cannot resolve '{rev}'"))?;
     let ch = open_change_with_expect(&repo, &oid, &target_ref, expect.as_deref(), &title, &body)?;
     ctx.emit_or(&ch, || println!("Opened change {} ({}) -> {}: {}", ch.id, short_oid(&ch.head_oid), ch.target_ref, ch.title))
@@ -196,6 +197,7 @@ pub fn cmd_change_close(ctx: &CliCtx, id: String) -> Result<()> {
 
 pub fn cmd_queue_add(ctx: &CliCtx, change_id: String, expect: Option<String>) -> Result<()> {
     let repo = ctx.open_repo()?;
+    ctx.check_rev_in_active_line(&repo, expect.as_deref())?;
     let ch = queue_change_with_expect(&repo, &change_id, expect.as_deref())?;
     ctx.emit_or(&ch, || println!("Queued change {} -> {}", ch.id, ch.target_ref))
 }

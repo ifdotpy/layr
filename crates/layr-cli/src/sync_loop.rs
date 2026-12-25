@@ -427,7 +427,7 @@ fn fast_forward_clean_lines(repo: &Repo) -> Result<()> {
                 Ok(())
             })?;
             if !is_lazy && line_path.is_dir() && cur.layer_heads.get("main") != old_heads.get("main") {
-                let _ = repo.refresh_line_git_cas_unlocked(&cur.name, Some(old_heads.get("main").map(String::as_str)));
+                repo.refresh_line_git_cas_unlocked(&cur.name, Some(old_heads.get("main").map(String::as_str)))?;
             }
         }
     }
@@ -513,6 +513,7 @@ mod tests {
                 rusqlite::params![serde_json::to_string(&line_b.layer_heads)?])?;
             Ok(())
         }).unwrap();
+        repo_b.refresh_line_git("main").unwrap();
         commit(&repo_b, Path::new(&line_b.path), "b.txt", "from B");
         let (_, _, pulled, _, _) = cycle();
         assert_eq!(pulled, 1);
@@ -674,6 +675,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        repo_b.refresh_line_git("main").unwrap();
         let main_b_dir = PathBuf::from(&updated_b_line.path);
         fs::write(main_b_dir.join("FROM_B.txt"), "hello from peer B\n").unwrap();
         repo_b
@@ -733,6 +735,10 @@ mod tests {
 
         let repo_a = Repo::init(&home_a, "demo").unwrap();
         let main_a = PathBuf::from(repo_a.get_line("main").unwrap().unwrap().path);
+        // A sentinel unique to one sibling only exists in legacy projects.
+        fs::remove_file(main_a.join(".git")).unwrap();
+        fs::remove_dir_all(repo_a.common_git()).unwrap();
+        repo_a.refresh_line_git("main").unwrap();
         fs::write(main_a.join("README.md"), "v1\n").unwrap();
         repo_a.commit("main", CommitOptions { message: "v1".into(), ..Default::default() }).unwrap();
         let mut rcfg = repo_a.load_repo_config().unwrap();

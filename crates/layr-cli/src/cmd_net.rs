@@ -566,6 +566,7 @@ pub fn cmd_push(
 ) -> Result<()> {
     if tags_only && expect.is_some() { bail!("--expect cannot be combined with --tags"); }
     let repo = ctx.open_repo()?;
+    ctx.check_rev_in_active_line(&repo, expect.as_deref())?;
     let git_layers = repo.sync_declared_layers_from_config(None)?;
     let git_layer_names: std::collections::HashSet<String> =
         git_layers.iter().filter(|l| l.remote_url.is_some()).map(|l| l.name.clone()).collect();
@@ -1276,9 +1277,8 @@ mod tests {
         let repo = Repo::open(&home, "demo").unwrap();
         let line_before = repo.get_line("main").unwrap().unwrap();
         let ws = PathBuf::from(&line_before.path);
-        std::fs::create_dir_all(repo.project_dir.join("git")).unwrap();
-        let managed_git = repo.validated_project_subdir("git").unwrap().join(format!("{}.git", line_before.storage_key()));
-        std::fs::rename(ws.join(".git"), &managed_git).unwrap();
+        let managed_git = repo.line_git_dir(&line_before);
+        std::fs::remove_file(ws.join(".git")).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&managed_git, ws.join(".git")).unwrap();
         repo.db.write(|tx| {

@@ -135,6 +135,12 @@ impl CliCtx {
         self.line.clone().unwrap_or_else(|| "main".to_string())
     }
 
+    /// Refuse `rev` if it names a `refs/remotes/*` ref that the active line's `.git` disagrees on.
+    pub fn check_rev_in_active_line(&self, repo: &Repo, rev: Option<&str>) -> Result<()> {
+        let Some(rev) = rev.filter(|r| !r.starts_with("run:") && !r.starts_with("crash:")) else { return Ok(()) };
+        repo.resolve_rev_in(None, &self.active_line(), layr_core::MAIN_LAYER, rev).map(drop)
+    }
+
     pub fn open_line(&self) -> Result<(Repo, String, layr_core::LineRecord)> {
         let repo = self.open_repo()?;
         let name = self.active_line();
@@ -338,7 +344,7 @@ mod tests {
         assert_eq!(git_link_project(&home, &work), None);
         assert_eq!(detect_from_cwd(&home, &work.join("src")), want);
         // A `.git` link into project `b` (as on a LayrFS line) names `b`.
-        fs::remove_dir_all(work.join(".git")).unwrap();
+        fs::remove_file(work.join(".git")).unwrap();
         std::os::unix::fs::symlink(home.join("projects/b/git/att.git"), work.join(".git")).unwrap();
         assert_eq!(git_link_project(&home, &work.join("src")).as_deref(), Some("b"));
         assert_eq!(detect_from_cwd(&home, &work.join("src")), want);

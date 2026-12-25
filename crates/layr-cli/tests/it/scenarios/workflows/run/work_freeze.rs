@@ -132,7 +132,7 @@ fn work_run_validates_build_against_the_frozen_inputs() {
     assert_ok(&run(&check), "same lockfile");
     let status = run(&["run", "--work", "--", "sh", "-c", "touch out1; git status --porcelain"]);
     assert_eq!(assert_ok(&status, "clean cache links"), "?? out1\n");
-    assert!(!root.join(".git/info/exclude").exists());
+    assert!(!layr_core::resolve_line_git_dir(&root).unwrap().join("info/exclude").exists());
     fs::write(lock, "lockfileVersion: '9.1'\n").unwrap();
     assert_eq!(run(&check).status.code(), Some(1));
     fs::write(config, "[checks.ok]\ncommand='false'\n").unwrap();

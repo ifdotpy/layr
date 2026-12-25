@@ -179,6 +179,33 @@ pub fn sync_git_config_remotes(dot_git_dir: &Path, remotes: &BTreeMap<String, St
 const EXCLUDE_START: &str = "# layr-managed-caches-start";
 const EXCLUDE_END: &str = "# layr-managed-caches-end";
 
+/// Git has a single effective excludesFile. Seed the worktree file from
+/// that file (including the XDG default) before adding Layr's cache block.
+/// Leave the inherited setting alone until there is an actual cache link.
+fn worktree_excludes(dg: &Path, path: &Path) -> Result<()> {
+    let output = crate::git::clean_git_in(dg).args(["config", "--path", "--get", "core.excludesFile"]).output()?;
+    let source = match output.status.code() {
+        Some(0) => Some(std::path::PathBuf::from(std::str::from_utf8(&output.stdout)?.trim_end())),
+        Some(1) => std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|v| Path::new(&v).join(".config"))).map(|p| p.join("git/ignore")),
+        _ => bail!("cannot read core.excludesFile: {}", String::from_utf8_lossy(&output.stderr)),
+    };
+    if let Some(src) = source {
+        if src == path || src.canonicalize().ok().is_some_and(|p| Some(p) == path.canonicalize().ok()) { return Ok(()); }
+        if src.try_exists()? {
+            if !src.is_file() { bail!("invalid core.excludesFile {}", src.display()); }
+            let mut rules = fs::read(src)?;
+            if !rules.ends_with(b"\n") { rules.push(b'\n'); }
+            rules.extend(read_non_symlink(path, "Git exclude")?.unwrap_or_default());
+            fs::create_dir_all(path.parent().unwrap())?;
+            layr_objects::fsutil::write_file_atomic(path, &rules, "exclude", None, false)?;
+        }
+    }
+    let out = crate::git::clean_git_in(dg).args(["config", "--worktree", "core.excludesFile"]).arg(path).output()?;
+    if !out.status.success() { bail!("cannot set worktree excludes: {}", String::from_utf8_lossy(&out.stderr)); }
+    Ok(())
+}
+
 /// Maintain a managed block in `<dot_git_dir>/info/exclude` for literal workspace cache paths
 /// (directory-only `.gitignore` rules like `/target/` do not ignore managed symlinks).
 pub fn sync_git_info_exclude<S: AsRef<str>>(dot_git_dir: &Path, paths: &[S]) -> Result<()> {
@@ -188,6 +215,7 @@ pub fn sync_git_info_exclude<S: AsRef<str>>(dot_git_dir: &Path, paths: &[S]) -> 
     let info = dot_git_dir.join("info");
     if fs::symlink_metadata(&info).is_ok_and(|m| m.file_type().is_symlink()) { bail!("refusing to write through symlinked Git info dir '{}'", info.display()); }
     let path = info.join("exclude");
+    if !paths.is_empty() && dot_git_dir.join("commondir").try_exists()? { worktree_excludes(dot_git_dir, &path)?; }
     let (cur, existed) = match read_non_symlink(&path, "Git exclude")? {
         Some(b) => (b, true),
         None if paths.is_empty() => return Ok(()),

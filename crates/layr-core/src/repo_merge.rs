@@ -245,7 +245,7 @@ impl WorkspaceProbe {
                 return Ok(leaf.is_some());
             }
             if self.gitlinks.is_none() {
-                self.gitlinks = Some(repo.read_synced_staged_gitlinks(root, line.layer_heads.get(layer).map(String::as_str))?.unwrap_or_default());
+                self.gitlinks = Some(repo.read_synced_staged_gitlinks(line, line.layer_heads.get(layer).map(String::as_str))?.unwrap_or_default());
             }
             let dirty = self.gitlinks.as_ref().and_then(|m| m.get(rel)).is_some_and(|id| Some(id) != leaf.map(|l| &l.oid));
             if dirty { self.note_meta(root, &meta); }
@@ -725,7 +725,7 @@ impl Repo {
         let router = LayerRouter::from_layers(layers)?;
         // The same index read supplies the gitlink OIDs and the directories
         // to skip. Files inside a populated submodule belong to that repository.
-        let mut links = self.read_synced_staged_gitlinks(root, line.layer_heads.get("main").map(String::as_str))?.unwrap_or_default();
+        let mut links = self.read_synced_staged_gitlinks(line, line.layer_heads.get("main").map(String::as_str))?.unwrap_or_default();
         links.retain(|p, _| root.join(p).symlink_metadata().is_ok_and(|m| m.is_dir()));
         let mut skip_dirs: HashSet<_> = links.keys().cloned().collect();
         let mut tracked_main_or_dir = HashSet::new();
@@ -828,7 +828,7 @@ impl Repo {
         if !root.is_absolute() { bail!("line '{}' has an ambiguous relative workspace path '{}'; recreate or re-attach with an absolute path", line.name, line.path); }
         if !root.is_dir() { bail!("workspace directory '{}' for line '{}' does not exist", root.display(), line.name); }
         if self.vfs_offline(line) { bail!("line '{}' is an offline LayrFS line; start `layr host` first", line.name); }
-        self.sync_git_alternates_if_stale(&root.join(".git"));
+        self.sync_git_alternates_if_stale(&self.line_git_dir(line));
 
         let fence = StatFence::read(root, false);
         if persist && fence.is_none() { self.drop_untrusted_stat_cache(&line.name); }

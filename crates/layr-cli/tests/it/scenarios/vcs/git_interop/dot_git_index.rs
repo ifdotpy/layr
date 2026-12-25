@@ -91,7 +91,7 @@ fn e2e_git_index_sync_fails_closed_on_git_error() {
     layr_ok(&home, Some(&main_dir), &["commit", "-m", "v1"]);
 
     // Place a `.git/index.lock` file so `git read-tree --reset` MUST fail on commit.
-    fs::write(main_dir.join(".git/index.lock"), "locked").unwrap();
+    fs::write(layr_core::resolve_line_git_dir(&main_dir).unwrap().join("index.lock"), "locked").unwrap();
     fs::write(main_dir.join("a.txt"), "v2\n").unwrap();
     let out = run_layr(&home, Some(&main_dir), &["commit", "-m", "v2 while locked"]);
     assert!(
@@ -103,7 +103,7 @@ fn e2e_git_index_sync_fails_closed_on_git_error() {
         stderr.contains("read-tree") || stderr.contains("index.lock"),
         "expected read-tree/index.lock failure detail, got: {stderr}"
     );
-    let _ = fs::remove_file(main_dir.join(".git/index.lock"));
+    let _ = fs::remove_file(layr_core::resolve_line_git_dir(&main_dir).unwrap().join("index.lock"));
 
     // Running `layr run` with PATH lacking `git` must ALSO fail closed instead of silently skipping `.git/index`.
     let out_run = Command::new(layr_bin())
@@ -125,6 +125,7 @@ fn e2e_git_index_sync_fails_closed_on_git_error() {
 fn e2e_native_git_head_drift_blocks_run_and_land_with_warning() {
     let home = tmp_dir("git-head-drift");
     layr_ok(&home, None, &["init", "app"]);
+    crate::support::legacy_mirrors(&layr_core::Repo::open(&home, "app").unwrap());
     let main_dir = home.join("projects/app/lines/main");
     fs::write(main_dir.join("a.txt"), "v1\n").unwrap();
     layr_ok(&home, Some(&main_dir), &["snap", "-m", "v1"]);
@@ -656,9 +657,9 @@ fn managed_cache_symlinks_excluded_and_snap_lists_files() {
         String::from_utf8_lossy(&out.stdout).to_string()
     };
     assert!(git_status_ok(&feat_dir).is_empty(), "managed cache symlink must not appear untracked");
-    let excl = fs::read_to_string(feat_dir.join(".git/info/exclude")).unwrap();
+    let excl = fs::read_to_string(layr_core::resolve_line_git_dir(&feat_dir).unwrap().join("info/exclude")).unwrap();
     assert!(excl.contains("/target\n"), "exclude={excl}");
-    fs::write(feat_dir.join(".git/info/exclude"), format!("*.local\n{excl}")).unwrap();
+    fs::write(layr_core::resolve_line_git_dir(&feat_dir).unwrap().join("info/exclude"), format!("*.local\n{excl}")).unwrap();
 
     #[cfg(unix)]
     {
@@ -678,7 +679,7 @@ fn managed_cache_symlinks_excluded_and_snap_lists_files() {
         let alias_feat = alias_home.join("projects/app/lines/feat");
         fs::write(alias_feat.join("keep.txt"), "v3\n").unwrap();
         layr_ok(&alias_home, Some(&alias_feat), &["snap", "-m", "via alias home"]);
-        let excl_after = fs::read_to_string(feat_dir.join(".git/info/exclude")).unwrap();
+        let excl_after = fs::read_to_string(layr_core::resolve_line_git_dir(&feat_dir).unwrap().join("info/exclude")).unwrap();
         assert!(excl_after.contains("*.local\n") && excl_after.contains("/target\n"), "excl_after={excl_after}");
         // `layr cache clean` through the aliased LAYR_HOME must unlink `target` and remove its exclusion.
         layr_ok(&alias_home, Some(&alias_feat), &["cache", "clean"]);
@@ -696,7 +697,7 @@ fn managed_cache_symlinks_excluded_and_snap_lists_files() {
         let foreign_git = tmp_dir("foreign-git-dir");
         fs::create_dir_all(foreign_git.join("info")).unwrap();
         fs::write(foreign_git.join("info/exclude"), "foreign-only\n").unwrap();
-        fs::remove_dir_all(feat_dir.join(".git")).unwrap();
+        fs::remove_file(feat_dir.join(".git")).unwrap();
         std::os::unix::fs::symlink(&foreign_git, feat_dir.join(".git")).unwrap();
         let _ = run_layr(&home, Some(&feat_dir), &["cache", "warm"]);
         assert_eq!(fs::read_to_string(foreign_git.join("info/exclude")).unwrap(), "foreign-only\n");
@@ -734,6 +735,7 @@ fn managed_cache_symlinks_excluded_and_snap_lists_files() {
 fn closed_line_prunes_mirrored_branch_refs_and_preserves_native_git() {
     let home = tmp_dir("closed-line-ref-prune");
     layr_ok(&home, None, &["init", "repo"]);
+    crate::support::legacy_mirrors(&layr_core::Repo::open(&home, "repo").unwrap());
     let main_dir = home.join("projects/repo/lines/main");
     fs::write(main_dir.join("base.txt"), "base\n").unwrap();
     layr_ok(&home, Some(&main_dir), &["snap", "-m", "base"]);

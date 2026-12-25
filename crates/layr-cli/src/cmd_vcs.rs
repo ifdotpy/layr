@@ -788,6 +788,7 @@ pub(crate) fn execute_land(
         bail!("preview cannot queue, snapshot, rebase or close a line");
     }
     let (repo, line) = (ctx.open_repo()?, ctx.active_line());
+    ctx.check_rev_in_active_line(&repo, expect.as_deref())?;
     let merge_dest_line = if queue {
         line.clone()
     } else {
@@ -1071,8 +1072,13 @@ fn stop_rebase_on_conflicts(repo: &layr_core::Repo, line: &str, flag: Option<boo
 pub fn cmd_rebase(ctx: &CliCtx, onto: String, stop_on_conflicts: Option<bool>) -> Result<()> {
     let (repo, line) = (ctx.open_repo()?, ctx.active_line());
     let stop = stop_rebase_on_conflicts(&repo, &line, stop_on_conflicts)?;
-    let res = repo.rebase_with(&line, &onto, stop).map_err(|e| emit_conflict_stop(ctx, e))?;
+    let onto_oid = repo.resolve_single_rev(Some(&line), "main", &onto)?.ok_or_else(|| anyhow!("cannot resolve '{onto}'"))?;
+    let res = repo.rebase_with(&line, &onto_oid, stop).map_err(|e| emit_conflict_stop(ctx, e))?;
     if ctx.json { return emit_unstopped_json(ctx, &res); }
+    if res.base_oid.is_none() { // only when the line already contains `onto`
+        println!("Already up to date: line '{line}' already contains {onto} ({}); head stays at {}", short_oid(&onto_oid), short_oid(&res.commit_oid));
+        return Ok(());
+    }
     print_union_merged(&res.union_merged);
     for oid in &res.dropped_commits { println!("dropped {}: its change is already in {onto}", short_oid(oid)); }
     print_conflicts_kept("committed", &res.conflicted_paths, res.has_conflicts);
@@ -1331,6 +1337,7 @@ pub(crate) fn create_line_with_policy(repo: &Repo, mounts: &[String], args: Line
 
 pub fn cmd_line_new(ctx: &CliCtx, args: LineNewArgs, mounts: &[String]) -> Result<()> {
     let repo = ctx.open_repo()?;
+    ctx.check_rev_in_active_line(&repo, args.from.as_deref())?;
     create_line_with_policy(&repo, mounts, args)?.emit(ctx, &repo, "Created")
 }
 
@@ -1536,17 +1543,17 @@ fn create_live_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, Str
         }
     };
     let state = ensure_project_subdir_safe(repo, "vfs-state")?.join(&sid);
-    let git = ensure_project_subdir_safe(repo, "git")?.join(format!("{sid}.git"));
+    if !repo.shared_git() { ensure_project_subdir_safe(repo, "git")?; }
     owned.create_fresh(&state)?;
-    owned.create_fresh(&git)?;
     let line = layr_core::LineRecord {
-        name, path: mount.to_string_lossy().into_owned(), mount_kind: "fuse".into(),
-        layer_heads, active_epoch: 0, attached_ref: None, change_id: layr_core::new_change_id(),
+        name: name.clone(), path: mount.to_string_lossy().into_owned(), mount_kind: "fuse".into(),
+        layer_heads, active_epoch: 0, attached_ref: repo.shared_git().then(|| format!("refs/heads/{name}")), change_id: layr_core::new_change_id(),
         dirty_paths: Vec::new(), unlanded_paths: Vec::new(), storage_id: Some(sid), is_attached: volume.is_some(), created_at: now_unix(),
         write_activity: Default::default(), write_activity_gen: 0, pending_workspace_op: false,
     };
     let head = line.layer_heads.get("main").map(String::as_str);
-    repo.sync_workspace_git(&git, &git, &line.name, head)?;
+    let git = repo.prepare_fuse_git(&line)?;
+    owned.0.push(git.clone());
     let cache_existed = repo.project_dir.join("caches").join(&line.name).symlink_metadata().is_ok();
     let mut warm = layr_cache::store::prepare_fuse_caches(repo, &line.name, &mount, head, now_unix(), mounts, source)?;
     let mut managed_links = std::mem::take(&mut warm.managed_links);

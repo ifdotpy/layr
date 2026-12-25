@@ -126,6 +126,7 @@ fn dead_host_force_close_detaches_enotconn_mount_and_core_guard_blocks_raw_delet
 fn land_close_preserves_merge_success_on_close_failure_and_close_expect_tip_guards() -> Result<()> {
     let home = TmpHome::new("land-close-tip");
     let repo = layr_core::Repo::init(&home, "demo")?;
+    crate::support::legacy_mirrors(&repo);
     let main = repo.project_dir.join("lines/main");
     fs::write(main.join("f.txt"), "v1\n")?;
     run_ok(&home, &main, &["snap", "-m", "v1"]);
@@ -172,6 +173,7 @@ fn land_close_preserves_merge_success_on_close_failure_and_close_expect_tip_guar
 fn legacy_null_storage_id_fuse_line_reports_clear_error_and_retires_dirs_on_force() -> Result<()> {
     let home = TmpHome::new("legacy-null-sid");
     let repo = layr_core::Repo::init(&home, "demo")?;
+    crate::support::legacy_mirrors(&repo);
     let main = repo.project_dir.join("lines/main");
     fs::write(main.join("a.txt"), "base\n")?;
     run_ok(&home, &main, &["snap", "-m", "base"]);

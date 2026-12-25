@@ -213,3 +213,13 @@ impl Drop for Host {
         }
     }
 }
+
+/// Only for fresh, unborn fixtures exercising pre-common.git mirror behavior.
+pub fn legacy_mirrors(repo: &layr_core::Repo) {
+    let line = repo.get_line("main").unwrap().unwrap();
+    assert!(line.layer_heads.is_empty());
+    assert_eq!(repo.list_lines().unwrap().len(), 1);
+    std::fs::remove_file(std::path::Path::new(&line.path).join(".git")).unwrap();
+    std::fs::remove_dir_all(repo.common_git()).unwrap();
+    repo.refresh_line_git("main").unwrap();
+}
