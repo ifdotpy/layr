@@ -592,18 +592,9 @@ fn run_local(
     };
 
     // Directory-only ignore rules miss symlinks. Scope literal exclusions to this run's Git dir.
-    if !materialized_caches.is_empty() {
-        let info = run_root.join(".git/info");
-        fs::create_dir_all(&info)?;
-        let mut rules = String::new();
-        for (_, decl, _, _) in &materialized_caches {
-            if decl.path.contains(['\n', '\r']) { continue; }
-            let path = decl.path.replace('\\', "\\\\")
-                .replace('*', "\\*").replace('?', "\\?").replace('[', "\\[").replace(' ', "\\ ");
-            rules.push_str(&format!("/{path}\n"));
-        }
-        std::io::Write::write_all(&mut fs::File::create_new(info.join("exclude"))?, rules.as_bytes())?;
-    }
+    let run_git_dir = if host.is_some() { repo.project_dir.join("git").join(format!("{run_id}.git")) } else { run_root.join(".git") };
+    let cache_paths: Vec<&str> = materialized_caches.iter().map(|(_, d, _, _)| d.path.as_str()).collect();
+    layr_core::git_remotes::sync_git_info_exclude(&run_git_dir, &cache_paths)?;
 
     let may_publish = spec.save_caches && (publish || (spec.preview.is_some() && gate.is_some()));
     let slot_scan = slots.is_some() && !spec.keep_workspace

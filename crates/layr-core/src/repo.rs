@@ -1435,9 +1435,17 @@ impl Repo {
         Ok(combined)
     }
 
+    /// True when `link` is a symlink whose immediate target lies strictly inside `dir`
+    /// (matching both verbatim paths and symlink-aliased `LAYR_HOME` prefixes without following
+    /// chained user symlinks like `app -> target/app`).
+    pub fn is_symlink_into_dir(link: &Path, dir: &Path) -> bool {
+        let Ok(t) = fs::read_link(link) else { return false; };
+        (t.starts_with(dir) && t != dir)
+            || (t.is_absolute() && fs::canonicalize(dir).is_ok_and(|c| t.ancestors().skip(1).any(|a| fs::canonicalize(a).is_ok_and(|a| a == c))))
+    }
+
     pub(crate) fn is_managed_cache_symlink(&self, p: &Path) -> bool {
-        fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
-            && fs::read_link(p).is_ok_and(|t| t.starts_with(self.project_dir.join("caches")))
+        Self::is_symlink_into_dir(p, &self.project_dir.join("caches"))
     }
 
     /// Pre-flight check: fail if transitioning from `old_heads` to `new_heads` would overwrite
@@ -1990,52 +1998,57 @@ impl Repo {
                 map.insert(r.name, oid);
             }
         }
-        let head = match head_oid {
-            Some(s) => Some(GitOid::from_hex(s).with_context(|| format!("invalid main head OID '{s}' for '{branch}'"))?),
-            None => None,
-        };
-        let packs_dir = self.git_packs_dir();
-        let extra_alts = if packs_dir.is_dir() { vec![packs_dir] } else { Vec::new() };
+        let head = head_oid.map(|s| GitOid::from_hex(s).with_context(|| format!("invalid main head OID '{s}' for '{branch}'"))).transpose()?;
+        let extra_alts: Vec<_> = [self.git_packs_dir()].into_iter().filter(|p| p.is_dir()).collect();
         crate::git::sync_line_dot_git_cas(worktree, git_dir, &self.pool, branch, head.as_ref(), &map, &extra_alts, expected_old_head)?;
         let own_ref = format!("refs/heads/{branch}");
         self.sync_shared_refs(git_dir, existing.then_some((own_ref.as_str(), false)));
         self.sync_git_dir_remotes(git_dir);
+        self.sync_git_dir_cache_excludes(worktree, git_dir);
         Ok(())
     }
 
     /// The git remotes for line `.git/config` files: each project-local remote with a Git URL
-    /// (`layr trust remote add --local`), and `origin` from `git.origin` when it is set. Global
-    /// remotes are left out: they are the same for every project.
+    /// (`layr trust remote add --local`), and `origin` from `git.origin` when it is set.
     pub fn line_git_remotes(&self) -> Result<BTreeMap<String, String>> {
         let cfg = self.load_project_local_config()?;
-        let mut remotes: BTreeMap<String, String> = cfg
-            .remotes
-            .into_iter()
+        let mut remotes: BTreeMap<String, String> = cfg.remotes.into_iter()
             .filter(|(_, r)| crate::git_remotes::is_git_remote_url(&r.url))
-            .map(|(name, r)| (name, r.url.trim().to_string()))
-            .collect();
-        if let Some(url) = cfg.git.origin.filter(|u| crate::git_remotes::origin_setting_ok(u)) {
-            remotes.insert("origin".to_string(), url);
-        }
+            .map(|(name, r)| (name, r.url.trim().to_string())).collect();
+        if let Some(url) = cfg.git.origin.filter(|u| crate::git_remotes::origin_setting_ok(u)) { remotes.insert("origin".into(), url); }
         Ok(remotes)
     }
 
-    /// Bring the `remote` sections of `<git_dir>/config` in line with `line_git_remotes`. A failure
-    /// leaves the file as it was and only warns: the remotes are a convenience for git tools.
     fn sync_git_dir_remotes(&self, git_dir: &Path) {
-        let r = self.line_git_remotes().and_then(|remotes| crate::git_remotes::sync_git_config_remotes(git_dir, &remotes));
-        if let Err(e) = r {
+        if let Err(e) = self.line_git_remotes().and_then(|r| crate::git_remotes::sync_git_config_remotes(git_dir, &r)) {
             eprintln!("warning: git remotes in {} not updated: {e:#}", git_dir.join("config").display());
         }
     }
 
+    fn sync_git_dir_cache_excludes(&self, worktree: &Path, git_dir: &Path) {
+        if worktree == git_dir { return; }
+        let real_git = fs::symlink_metadata(git_dir).ok().filter(|m| m.file_type().is_symlink())
+            .and_then(|_| fs::canonicalize(git_dir).ok().zip(fs::canonicalize(self.project_dir.join("git")).ok()))
+            .and_then(|(g, r)| (g.parent() == Some(r.as_path())).then_some(g)).unwrap_or_else(|| git_dir.to_path_buf());
+        let r = self.load_effective_config(Some(worktree)).and_then(|cfg| {
+            let linked: Vec<String> = cfg.caches.values().filter(|d| {
+                let rel = d.path.trim_end_matches('/');
+                Self::validate_workspace_rel_path(worktree, rel).is_ok() && self.is_managed_cache_symlink(&worktree.join(rel))
+            }).map(|d| d.path.clone()).collect();
+            crate::git_remotes::sync_git_info_exclude(&real_git, &linked)
+        });
+        if let Err(e) = r { eprintln!("warning: git exclude in {} not updated: {e:#}", real_git.join("info/exclude").display()); }
+    }
+
+    /// Update `<line_git_dir>/info/exclude` for managed cache symlinks present in `line`.
+    pub fn sync_line_cache_excludes(&self, line: &LineRecord) {
+        let root = Path::new(&line.path);
+        if self.is_valid_line_git_dir(line, &root.join(".git")) { self.sync_git_dir_cache_excludes(root, &self.line_git_dir(line)); }
+    }
+
     /// The `.git` folder of a line: the native cache folder of a live FUSE line, else `<line>/.git`.
     pub fn line_git_dir(&self, line: &LineRecord) -> PathBuf {
-        if line.mount_kind == "fuse" {
-            self.project_dir.join("git").join(format!("{}.git", line.storage_key()))
-        } else {
-            Path::new(&line.path).join(".git")
-        }
+        if line.mount_kind == "fuse" { self.project_dir.join("git").join(format!("{}.git", line.storage_key())) } else { Path::new(&line.path).join(".git") }
     }
 
     /// Rewrite the `remote` sections of every line's `.git/config` from `line_git_remotes`, without
@@ -2045,9 +2058,7 @@ impl Repo {
         let mut changed = Vec::new();
         for line in self.list_lines()? {
             let git_dir = self.line_git_dir(&line);
-            if !git_dir.is_dir() {
-                continue;
-            }
+            if !git_dir.is_dir() { continue; }
             match crate::git_remotes::sync_git_config_remotes(&git_dir, &remotes) {
                 Ok(true) => changed.push(line.name),
                 Ok(false) => {}

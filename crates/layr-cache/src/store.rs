@@ -1377,6 +1377,7 @@ impl CacheManager {
         let line_caches_dir = repo.project_dir.join("caches").join(line_name);
         if let Some(line) = repo.get_line(line_name)? && Path::new(&line.path).is_dir() {
             unlink_managed_symlinks_in(Path::new(&line.path), &line_caches_dir, 0, &mut report.removed_symlinks)?;
+            repo.sync_line_cache_excludes(&line);
         }
         if line_caches_dir.is_dir() {
             report.freed_bytes += dir_disk_usage(&line_caches_dir);
@@ -2163,7 +2164,7 @@ fn unlink_managed_symlinks_in(dir: &Path, line_caches_dir: &Path, depth: usize, 
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else { continue };
         if meta.file_type().is_symlink() {
-            if fs::read_link(&path).is_ok_and(|t| t.starts_with(line_caches_dir)) && fs::remove_file(&path).is_ok() { *removed += 1; }
+            if Repo::is_symlink_into_dir(&path, line_caches_dir) && fs::remove_file(&path).is_ok() { *removed += 1; }
         } else if meta.is_dir() {
             unlink_managed_symlinks_in(&path, line_caches_dir, depth + 1, removed)?;
         }
