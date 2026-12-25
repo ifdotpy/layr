@@ -585,6 +585,8 @@ pub fn cmd_push(
     };
 
     let mut checked = std::collections::BTreeSet::<String>::new();
+    // A drifted line other than `main` and the active line only holds its own ref back.
+    let mut held = std::collections::BTreeSet::<String>::new();
     let active = ctx.active_line();
     let main_layer = [layr_core::MAIN_LAYER.to_string()];
     let mut warn_active = false;
@@ -600,7 +602,12 @@ pub fn cmd_push(
             let allowed = layr_net::compute_allowed_layers(&policy, req);
             if allowed.contains("*") || allowed.contains(layr_core::MAIN_LAYER) {
                 for line in repo.list_lines()? {
-                    if checked.insert(line.name.clone()) { check_line_record_synced(&repo, line)?; }
+                    if !checked.insert(line.name.clone()) { continue; }
+                    let (name, strict) = (line.name.clone(), line.name == layr_core::MAIN_LAYER || line.name == active);
+                    match check_line_record_synced(&repo, line) {
+                        Err(e) if !strict => { eprintln!("warning: not pushing line '{name}': {e:#}"); held.insert(name); }
+                        other => { other?; }
+                    }
                 }
             }
         }
@@ -615,9 +622,9 @@ pub fn cmd_push(
     let mut reports = Vec::with_capacity(target_remotes.len());
     for rname in &target_remotes {
         let mut report = if tags_only {
-            sync_push_tags(&repo, rname)?
+            sync_push_tags(&repo, rname, &held)?
         } else {
-            sync_push_with_options(&repo, rname, (!layers.is_empty()).then_some(layers.as_slice()), cache_opt, expect.as_deref(), keep_cache_entries)?
+            sync_push_with_options(&repo, rname, (!layers.is_empty()).then_some(layers.as_slice()), cache_opt, expect.as_deref(), keep_cache_entries, &held)?
         };
         if !tags_only && layers.is_empty() && !git_layer_names.is_empty() {
             let gl_rep = sync_push_git_layers(&repo, None, "main")?;

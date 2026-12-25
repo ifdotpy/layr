@@ -421,7 +421,7 @@ pub fn cmd_cache_publish(ctx: &CliCtx, args: CachePublishArgs) -> Result<()> {
         let mut last_err = None;
         for attempt in 1..=max_attempts {
             let _ = wait_peer_healthy(&ctx.home, peer_url, args.peer_wait_secs);
-            match sync_push_with_options(&repo, "peer", None, Some(true), None, None) {
+            match sync_push_with_options(&repo, "peer", None, Some(true), None, None, &Default::default()) {
                 Ok(_) => { pushed = true; last_err = None; break; }
                 Err(e) => {
                     last_err = Some(e);
