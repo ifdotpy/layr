@@ -22,7 +22,7 @@ pub use pack::{
 };
 pub use pool::{
     decode_and_verify_blob_frame, ChunkManifest, DecodedBlobFrame, EntryKind, GcReport,
-    GcSweepPlan, ObjectPool, PackedImport, ReadThroughFetcher, Tree, TreeEntry,
+    GcSweepPlan, KeptGitPack, ObjectPool, PackedImport, ReadThroughFetcher, Tree, TreeEntry,
 };
 pub use reflink::{reflink_dir, reflink_dir_no_replace, reflink_file};
 

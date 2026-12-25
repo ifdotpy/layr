@@ -47,6 +47,13 @@ impl Repo {
         let pool = ObjectPool::open(home.join("objects"))?;
         let barrier = Self::snapshot_barrier(home)?;
         barrier.lock()?;
+        Self::mark_projects_locked(home, &pool, grace, pinned_blobs, pinned_git)
+    }
+
+    fn mark_projects_locked(
+        home: &Path, pool: &ObjectPool, grace: Option<Duration>,
+        pinned_blobs: &HashSet<ObjectId>, pinned_git: &HashSet<GitOid>,
+    ) -> Result<(HashSet<ObjectId>, HashSet<GitOid>, bool, bool)> {
         let mut live_blobs: HashSet<ObjectId> = pinned_blobs.clone();
         let mut live_git: HashSet<GitOid> = pinned_git.clone();
 
@@ -69,7 +76,7 @@ impl Repo {
                 Err(_) => { complete_blob_mark = false; complete_git_mark = false; }
             }
         }
-        complete_blob_mark &= collect_debug_snapshot_blobs(&home.join("debug_snapshots"), &pool, &mut live_blobs);
+        complete_blob_mark &= collect_debug_snapshot_blobs(&home.join("debug_snapshots"), pool, &mut live_blobs);
         Ok((live_blobs, live_git, complete_blob_mark, complete_git_mark))
     }
 
@@ -99,9 +106,7 @@ impl Repo {
     ) -> Result<GcReport> {
         let home = home.as_ref();
         let pool = ObjectPool::open(home.join("objects"))?;
-        let (live_blobs, live_git, complete_blob_mark, complete_git_mark) =
-            Self::collect_all_projects_live_objects(home, Some(grace), pinned_blobs, pinned_git)?;
-        pool.sweep_unreferenced_opts(&live_blobs, &live_git, grace, complete_blob_mark, complete_git_mark)
+        pool.sweep_with_mark(grace, || Self::mark_projects_locked(home, &pool, Some(grace), pinned_blobs, pinned_git))
     }
 
     /// Prune `cache_entries` rows older than `grace` (and not pinned) whose backing `tree_id`
@@ -410,6 +415,9 @@ impl Repo {
             Err(_) => { complete_blob_mark = false; BTreeMap::new() }
         };
         self.db.read(|conn| {
+            // A newer Layr may keep roots this version does not read (for example archived lines).
+            let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            if version > crate::db::CURRENT_SCHEMA_VERSION { complete_blob_mark = false; complete_git_mark = false; }
             let mut roots: Vec<(String, String)> = Vec::new();
             let mut git_layers: HashSet<String> = HashSet::from([crate::layer::MAIN_LAYER.to_string()]);
             let mut ql = conn.prepare("SELECT name, visibility FROM layers")?;
@@ -1188,4 +1196,260 @@ fn gc_preserves_noncanonical_dir_mode_and_duplicate_tree_commit() {
     assert!(ok, "noncanonical 040755 dir mode must be traversed");
     assert!(live.contains(&sub_tree) && live.contains(&blob), "descendant blob under 040755 dir must be marked live");
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// A Git repository of `files` committed files with `tag` in each body.
+#[cfg(test)]
+fn import_pack_source(dir: &Path, tag: &str, files: usize) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    let git = |args: &[&str]| {
+        let out = crate::git::clean_git_cmd().current_dir(dir).args(args)
+            .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@example.com").output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q", "-b", "main"]);
+    for i in 0..files { fs::write(dir.join(format!("f{i}.txt")), format!("{tag} {i}\n")).unwrap(); }
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", tag]);
+    dir.join(".git")
+}
+
+#[cfg(test)]
+fn import_pack_names(home: &Path) -> BTreeSet<String> {
+    fs::read_dir(home.join("objects/git/pack")).map(|rd| rd.flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".idx").map(str::to_owned)).collect()).unwrap_or_default()
+}
+
+#[cfg(test)]
+fn check_small_git_import(symlink_pack: bool, import: impl FnOnce(&Path, &ObjectPool, GitOid) -> Vec<GitOid>) {
+    let base = std::env::temp_dir().join(format!("gc-small-import-{}", uuid::Uuid::now_v7()));
+    let src = import_pack_source(&base.join("src"), "small", 1);
+    let pool = ObjectPool::open(base.join("objects")).unwrap();
+    let tip = GitOid::from_hex(&crate::git::resolve_git_head_checked(&src).unwrap().unwrap()).unwrap();
+    pool.import_git_objects_packed(&src.join("objects"), &[tip], &|_, _| false).unwrap();
+    let name = import_pack_names(&base).pop_first().unwrap();
+    let pack = pool.git_objects_dir().join("pack").join(name).with_extension("pack");
+    let grace = Duration::from_secs(3600);
+    let files = [pack.with_extension("idx"), pack.clone()];
+    for path in &files {
+        fs::File::options().write(true).open(path).unwrap().set_modified(std::time::SystemTime::now() - grace * 2).unwrap();
+    }
+    #[cfg(unix)]
+    if symlink_pack {
+        let target = base.join("outside.pack");
+        fs::rename(&pack, &target).unwrap();
+        std::os::unix::fs::symlink(target, &pack).unwrap();
+    }
+    assert!(pool.has_git(&tip) && !pool.git_path(&tip).exists());
+    let imported = import(&src, &pool, tip);
+    assert_eq!(imported.iter().filter(|&&oid| oid == tip).count(), usize::from(symlink_pack));
+    assert_eq!(pool.git_path(&tip).is_file(), symlink_pack);
+    for path in files {
+        assert_eq!(fs::metadata(path).unwrap().modified().unwrap().elapsed().unwrap() >= grace, symlink_pack);
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn small_git_import_freshens_old_pack() {
+    check_small_git_import(false, |src, pool, tip| crate::git::import_git_dir_objects(src, pool, &tip).unwrap().imported);
+}
+
+#[test]
+fn batch_git_import_freshens_old_pack() {
+    check_small_git_import(false, |src, pool, tip| crate::git::import_git_objects_batch(src, pool, &[tip, tip]).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn small_git_import_copies_from_source_when_pack_is_symlinked() {
+    check_small_git_import(true, |src, pool, tip| crate::git::import_git_dir_objects(src, pool, &tip).unwrap().imported);
+}
+
+#[cfg(unix)]
+#[test]
+fn batch_git_import_copies_from_source_when_pack_is_symlinked() {
+    check_small_git_import(true, |src, pool, tip| crate::git::import_git_objects_batch(src, pool, &[tip, tip]).unwrap());
+}
+
+/// Both a new pack and a fully deduplicated import must stay pinned until ref publication.
+#[test]
+fn gc_cannot_mark_while_an_import_result_is_held() {
+    let base = std::env::temp_dir().join(format!("gc-import-pin-{}", uuid::Uuid::now_v7()));
+    let home = base.join("home");
+    let src = import_pack_source(&base.join("src"), "a", 150);
+    let pool = ObjectPool::open(home.join("objects")).unwrap();
+    let head = crate::git::clean_git_cmd().arg("--git-dir").arg(&src).args(["rev-parse", "HEAD"]).output().unwrap();
+    assert!(head.status.success());
+    let tip = GitOid::from_hex(String::from_utf8(head.stdout).unwrap().trim()).unwrap();
+    for reused in [false, true] {
+        let import = crate::git::import_git_dir_objects(&src, &pool, &tip).unwrap();
+        assert_eq!(import.imported.is_empty(), reused);
+        assert_eq!(import_pack_names(&home).len(), 1);
+        let barrier = Repo::snapshot_barrier(&home).unwrap();
+        assert!(matches!(barrier.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        drop(import);
+        barrier.try_lock().unwrap();
+    }
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// GC removes the import pack of a deleted project and keeps a pack that another project still
+/// reaches, even when that project's own import found every object already packed.
+#[test]
+fn gc_removes_unreachable_import_packs_only() {
+    let base = std::env::temp_dir().join(format!("gc-import-packs-{}", uuid::Uuid::now_v7()));
+    let home = base.join("home");
+    let (src_a, src_b) = (import_pack_source(&base.join("a"), "a", 150), import_pack_source(&base.join("b"), "b", 150));
+    let tip_a = {
+        let pa = Repo::init(&home, "pa").unwrap();
+        pa.import_from_git_dir(&src_a, "HEAD").unwrap()
+    };
+    let pack_a = import_pack_names(&home);
+    assert_eq!(pack_a.len(), 1, "the first import must write one pack");
+    Repo::init(&home, "pb").unwrap().import_from_git_dir(&src_b, "HEAD").unwrap();
+    Repo::init(&home, "pc").unwrap().import_from_git_dir(&src_a, "HEAD").unwrap();
+    let all = import_pack_names(&home);
+    assert_eq!(all.len(), 2, "pc's import reuses pa's pack; pb adds one");
+
+    // Nothing is unreachable yet.
+    let rep = Repo::gc_all_projects(&home, Duration::ZERO).unwrap();
+    assert_eq!((rep.git_packs_removed, rep.git_packs_kept.len()), (0, 0), "{rep:?}");
+    assert_eq!(import_pack_names(&home), all);
+
+    // Delete pa and pb: pb's pack goes, pa's pack stays because pc reaches every object in it.
+    fs::remove_dir_all(home.join("projects/pa")).unwrap();
+    fs::remove_dir_all(home.join("projects/pb")).unwrap();
+    let rep = Repo::gc_all_projects(&home, Duration::ZERO).unwrap();
+    assert_eq!(rep.git_packs_removed, 1, "{rep:?}");
+    assert!(rep.git_packs_kept.is_empty(), "{rep:?}");
+    assert_eq!(import_pack_names(&home), pack_a);
+    let leftover: Vec<_> = fs::read_dir(home.join("objects/git/pack")).unwrap().flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !pack_a.iter().any(|p| n.starts_with(p.as_str()))).collect();
+    assert!(leftover.is_empty(), "files of the removed pack remain: {leftover:?}");
+    let pc = Repo::open(&home, "pc").unwrap();
+    assert_eq!(pc.pool.get_git_object(&tip_a).unwrap().0, GitObjKind::Commit);
+    let line = pc.get_line("main").unwrap().unwrap();
+    let fsck = crate::git::clean_git_cmd().current_dir(&line.path).args(["fsck", "--connectivity-only"]).output().unwrap();
+    assert!(fsck.status.success(), "pc's line must stay complete: {}", String::from_utf8_lossy(&fsck.stderr));
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// GC keeps an import pack it cannot prove dead: incomplete reachability, a young pack, a
+/// `.keep` file, an index that does not open, or a pack without an index.
+#[test]
+fn gc_keeps_import_packs_it_cannot_prove_dead() {
+    let base = std::env::temp_dir().join(format!("gc-import-packs-keep-{}", uuid::Uuid::now_v7()));
+    let home = base.join("home");
+    let src = import_pack_source(&base.join("a"), "a", 150);
+    Repo::init(&home, "pa").unwrap().import_from_git_dir(&src, "HEAD").unwrap();
+    let names = import_pack_names(&home);
+    let name = names.first().unwrap().clone();
+    let pack_dir = home.join("objects/git/pack");
+    fs::remove_dir_all(home.join("projects/pa")).unwrap();
+
+    // A project whose database cannot be read makes Git reachability incomplete.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Repo::init(&home, "broken").unwrap();
+        let db = home.join("projects/broken/meta.sqlite");
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o000)).unwrap();
+        let rep = Repo::gc_all_projects(&home, Duration::ZERO).unwrap();
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(rep.git_packs_removed, 0, "{rep:?}");
+        assert_eq!(import_pack_names(&home), names);
+        fs::remove_dir_all(home.join("projects/broken")).unwrap();
+    }
+
+    // Newer than the grace period.
+    let rep = Repo::gc_all_projects(&home, Duration::from_secs(3600)).unwrap();
+    assert_eq!(rep.git_packs_removed, 0, "{rep:?}");
+
+    // A `.keep` file.
+    let keep = pack_dir.join(format!("{name}.keep"));
+    fs::write(&keep, b"").unwrap();
+    let rep = Repo::gc_all_projects(&home, Duration::ZERO).unwrap();
+    assert_eq!(rep.git_packs_removed, 0, "{rep:?}");
+    assert!(rep.git_packs_kept.iter().any(|k| k.name == name && k.reason.contains(".keep")), "{rep:?}");
+    fs::remove_file(&keep).unwrap();
+
+    // An index that does not open.
+    let idx = pack_dir.join(format!("{name}.idx"));
+    let idx_bytes = fs::read(&idx).unwrap();
+    fs::write(&idx, &idx_bytes[..idx_bytes.len() / 2]).unwrap();
+    let rep = Repo::gc_all_projects(&home, Duration::ZERO).unwrap();
+    assert_eq!(rep.git_packs_removed, 0, "{rep:?}");
+    assert!(rep.git_packs_kept.iter().any(|k| k.name == name), "{rep:?}");
+    assert!(pack_dir.join(format!("{name}.pack")).is_file());
+
+    // A pack without an index.
+    fs::remove_file(&idx).unwrap();
+    let rep = Repo::gc_all_projects(&home, Duration::ZERO).unwrap();
+    assert!(rep.git_packs_kept.iter().any(|k| k.name == name && k.reason.contains("no .idx")), "{rep:?}");
+    assert!(pack_dir.join(format!("{name}.pack")).is_file());
+
+    // With the index back and nothing else in the way, the pack goes.
+    fs::write(&idx, &idx_bytes).unwrap();
+    let rep = Repo::gc_all_projects(&home, Duration::ZERO).unwrap();
+    assert_eq!(rep.git_packs_removed, 1, "{rep:?}");
+    assert!(import_pack_names(&home).is_empty() && !pack_dir.join(format!("{name}.pack")).exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// A damaged index entry must not turn a live object into a dead pack. Here the pack holds
+/// exactly one live object (a blob another project committed after the import), and one byte of
+/// that object's ID in the index is flipped. GC must report the checksum failure.
+#[test]
+fn gc_keeps_import_pack_whose_index_entry_for_a_live_object_is_damaged() {
+    let base = std::env::temp_dir().join(format!("gc-import-packs-idx-{}", uuid::Uuid::now_v7()));
+    let home = base.join("home");
+    let src = import_pack_source(&base.join("a"), "a", 150);
+    Repo::init(&home, "pa").unwrap().import_from_git_dir(&src, "HEAD").unwrap();
+    let pc = Repo::init(&home, "pc").unwrap();
+    let line = pc.get_line("main").unwrap().unwrap();
+    fs::write(Path::new(&line.path).join("x.txt"), "a 7\n").unwrap();
+    pc.commit("main", crate::CommitOptions { message: "reuse one packed blob".into(), ..Default::default() }).unwrap();
+    let blob = layr_objects::git_hash(GitObjKind::Blob, b"a 7\n");
+    assert!(!pc.pool.git_path(&blob).try_exists().unwrap(), "commit should reuse the pack without a loose copy");
+    assert!(pc.pool.has_git(&blob), "the blob must still be in the import pack");
+    fs::remove_dir_all(home.join("projects/pa")).unwrap();
+    // No native `.git` (an offline line): only the database walk marks the blob live, so the
+    // pack's own index decides. A native `git rev-list` would fail on the damage and stop GC.
+    fs::remove_dir_all(Path::new(&line.path).join(".git")).unwrap();
+    let rep = Repo::gc_all_projects(&home, Duration::ZERO).unwrap();
+    assert_eq!(rep.git_packs_removed, 0, "pc still needs one object of the pack: {rep:?}");
+
+    let name = import_pack_names(&home).into_iter().next().unwrap();
+    let idx = home.join(format!("objects/git/pack/{name}.idx"));
+    let mut bytes = fs::read(&idx).unwrap();
+    let header = 8 + 256 * 4;
+    let count = u32::from_be_bytes(bytes[header - 4..header].try_into().unwrap()) as usize;
+    let at = (0..count).map(|i| header + i * 20).find(|&at| bytes[at..at + 20] == blob.0).unwrap();
+    bytes[at + 19] ^= 0x01;
+    fs::write(&idx, &bytes).unwrap();
+    let rep = Repo::gc_all_projects(&home, Duration::ZERO).unwrap();
+    assert_eq!(rep.git_packs_removed, 0, "a damaged index must keep the pack: {rep:?}");
+    assert!(rep.git_packs_kept.iter().any(|k| k.name == name && k.reason.contains("checksum")), "{rep:?}");
+    assert!(home.join(format!("objects/git/pack/{name}.pack")).is_file());
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// A project database from a newer Layr may hold roots this version cannot read, so GC keeps packs.
+#[test]
+fn gc_keeps_import_packs_when_a_project_database_is_newer() {
+    let base = std::env::temp_dir().join(format!("gc-import-packs-newer-{}", uuid::Uuid::now_v7()));
+    let home = base.join("home");
+    let src = import_pack_source(&base.join("a"), "a", 150);
+    Repo::init(&home, "pa").unwrap().import_from_git_dir(&src, "HEAD").unwrap();
+    Repo::init(&home, "pz").unwrap();
+    fs::remove_dir_all(home.join("projects/pa")).unwrap();
+    let conn = rusqlite::Connection::open(home.join("projects/pz/meta.sqlite")).unwrap();
+    conn.pragma_update(None, "user_version", crate::db::CURRENT_SCHEMA_VERSION + 1).unwrap();
+    drop(conn);
+    let rep = Repo::gc_all_projects(&home, Duration::ZERO).unwrap();
+    assert_eq!(rep.git_packs_removed, 0, "{rep:?}");
+    assert_eq!(import_pack_names(&home).len(), 1);
+    let _ = fs::remove_dir_all(&base);
 }

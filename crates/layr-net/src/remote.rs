@@ -1724,9 +1724,7 @@ fn pull_missing_objects_parallel(
     let snap = snap.clone();
 
     block_on_net(async move {
-        let mut pulled_blobs = 0usize;
-        let mut pulled_git = 0usize;
-        let mut skipped = 0usize;
+        let (mut pulled_blobs, mut pulled_git, mut skipped) = (0usize, 0usize, 0usize);
 
         let mut git_layers: HashSet<String> = snap
             .layers
@@ -1746,10 +1744,11 @@ fn pull_missing_objects_parallel(
             }
         }
         while !git_wave.is_empty() {
-            let (mut missing, mut present) = (Vec::new(), Vec::new());
-            for oid in git_wave.drain(..) {
-                if pool.has_git(&oid) { skipped += 1; present.push(oid); } else { missing.push(oid); }
-            }
+            let (wave, p) = (std::mem::take(&mut git_wave), pool.clone());
+            let (missing, mut present): (Vec<_>, Vec<_>) = tokio::task::spawn_blocking(move || {
+                p.missing_git_for_transfer(&wave).map(|m| wave.into_iter().partition(|o| m.contains(o)))
+            }).await.context("check local Git objects")??;
+            skipped += present.len();
             let fetched = fetch_git_wave(&pool, &backend, missing, concurrency).await?;
             pulled_git += fetched.len();
             present.extend(fetched);

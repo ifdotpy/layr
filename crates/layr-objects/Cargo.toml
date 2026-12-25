@@ -21,3 +21,6 @@ sha1.workspace = true
 sha2.workspace = true
 x25519-dalek.workspace = true
 zstd-safe.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true

@@ -4643,17 +4643,19 @@ impl Repo {
     fn fetch_git_layer_inner(&self, layer_name: &str, remote_name: Option<&str>, remote_url: &str, branch: &str) -> Result<(GitOid, usize, usize)> {
         let short_branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
         let remote_ref = if branch.starts_with("refs/") { branch.to_string() } else { format!("refs/heads/{short_branch}") };
+        // The import pin travels with the result and drops only after the ref is recorded.
         let fetch = || {
             let (tip, import) = git_fetch_public(&self.pool, remote_url, &remote_ref)?;
             let indexed = self.index_git_history_scanned(layer_name, &[tip], true, &import.clean_blobs)?;
-            Ok((tip, (tip, import.imported.len(), indexed)))
+            Ok((tip, ((tip, import.imported.len(), indexed), import.pin)))
         };
         if layer_name == "main" && let Some(remote) = remote_name {
-            return self.exchange_git_branch(remote, short_branch, Some(&remote_ref), |_| fetch());
+            return self.exchange_git_branch(remote, short_branch, Some(&remote_ref), |_| fetch()).map(|(stats, _pin)| stats);
         }
-        let (tip, stats) = fetch()?;
+        let (tip, (stats, pin)) = fetch()?;
         let local = if layer_name == "main" { remote_ref } else { format!("refs/layers/{layer_name}/heads/{short_branch}") };
         self.record_git_ref(layer_name, &local, &tip.to_hex(), true)?;
+        drop(pin);
         if layer_name == "main" && local == MAIN_REF { self.sync_main_mirrors(); }
         Ok(stats)
     }
@@ -4728,6 +4730,7 @@ impl Repo {
         let import = import_git_dir_objects(git_dir, &self.pool, &tip)?;
         self.index_git_history_scanned("main", &[tip], true, &import.clean_blobs)?;
         self.set_ref("main", "refs/heads/main", &tip.to_hex(), false)?;
+        drop(import);
         let local_origin = |extra: &[&str]| {
             let out = crate::git::clean_git_cmd().arg("--git-dir").arg(git_dir)
                 .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "")
@@ -4791,6 +4794,7 @@ impl Repo {
         self.index_git_history_scanned(name, &[tip], true, &import.clean_blobs)?;
         let tip_hex = tip.to_hex();
         self.set_ref(name, &format!("refs/layers/{name}/heads/main"), &tip_hex, false)?;
+        drop(import);
         Ok((layer, tip_hex))
     }
 
