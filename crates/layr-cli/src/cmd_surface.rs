@@ -558,9 +558,11 @@ impl UnifiedRunOptions {
                 || self.freeze_on_fail || self.no_net || self.no_private {
                 bail!("run ID cannot be combined with a new command");
             }
-        } else if ctl.wait || ctl.cancel || ctl.cursor.is_some() || ctl.artifact.is_some() {
-            bail!("missing run ID (use wait/cancel/cursor/artifact only with id; foreground runs wait automatically)");
+        } else if ctl.wait || ctl.timeout.is_some() || ctl.cancel || ctl.cursor.is_some() || ctl.artifact.is_some() {
+            bail!("missing run ID (use wait/timeout/cancel/cursor/artifact only with id; foreground runs wait automatically)");
         }
+        ctl.wait_limit()?;
+        if ctl.cancel && ctl.timeout.is_some() { bail!("--cancel always waits for cleanup; drop --timeout"); }
         layr_run::resolve_lease_mode(self.exclusive, self.slots, self.no_lease)?;
         if self.work && (self.rev.is_some() || self.on_peer.is_some() || self.save_caches || self.bisect.is_some()) {
             bail!("--work requires a local line without a revision, --on, --bisect or --save-caches");
@@ -682,9 +684,10 @@ pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32>
     }
 
     let emit = ctx.json || opts.control.bg || opts.control.id.is_some() || opts.control.experiment();
-    let propagate = opts.control.wait || opts.control.id.is_none();
+    let propagate = opts.control.wait_limit()?.is_some() || opts.control.id.is_none();
     let reply = crate::jobs::dispatch(ctx, opts)?;
     if emit { ctx.emit_json(&reply)?; }
+    if reply["timed_out"] == true { return Ok(crate::jobs::TIMEOUT_EXIT); }
     let failed = matches!(reply["state"].as_str(), Some("lost" | "cancelled" | "error"));
     Ok(if propagate { reply["exit_code"].as_i64().unwrap_or(i64::from(failed)) as i32 } else { 0 })
 }

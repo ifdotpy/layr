@@ -14,6 +14,8 @@
 - For tests and build-cache adapters, follow the directory-hierarchy SSOT documented in
   `crates/layr-cli/tests/it/README.md` and `SUPPORTED_ADAPTERS.md` (run with `cargo nextest`
   and verify `bash tools/checks/v2-guards.sh`).
+- To wait for a background run, use `layr run --id ID --timeout SECS` (exit 124 on timeout, then
+  repeat). Do not poll `layr` with `sleep` loops. See "Background runs" in `docs/workspace.md`.
 - Write everything in this repository in English.
 - Pull requests merge by squash. Give each pull request a Conventional Commit title:
   `<type>(<scope>): <Summary>`, with a type from `feat`, `fix`, `perf`, `revert`, `docs`, `test`,

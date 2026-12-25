@@ -194,7 +194,7 @@ enum Cmd {
     // =========================================================================
     /// Run checks or commands (`--check`, `--memo`, `--sandbox`, `--exclusive`)
     #[command(override_help = r#"Usage: layr run [REV | --work] [--check NAME | -- COMMAND...]
-       layr run --id ID [--wait | --cancel] [--cursor BYTE | --artifact PATH]
+       layr run --id ID [--wait | --timeout S | --cancel] [--cursor BYTE | --artifact PATH]
 
 Compare working files (defaults to HEAD)
   --compare REV    Show new and existing diagnostics
@@ -202,6 +202,7 @@ Compare working files (defaults to HEAD)
 
 Jobs
   --bg             Return a pinned run ID
+  --id ID --timeout S  Block until done; exit 124 on timeout
   --id ID --compare ID   Compare two recorded runs
   --bisect GOOD..BAD     Locate a failing revision
 

@@ -323,7 +323,7 @@ expression: "list[\"result\"]"
       "name": "layr_log"
     },
     {
-      "description": "Check edits with work. bg returns id. Read by id and cursor. compare REV/id. minimize substr. bisect GOOD..BAD.",
+      "description": "Check edits with work. bg returns id. Read by id and cursor; id+wait blocks until done (timeout secs caps it, then timed_out). compare REV/id. minimize substr. bisect GOOD..BAD.",
       "inputSchema": {
         "properties": {
           "artifact": {
@@ -385,6 +385,9 @@ expression: "list[\"result\"]"
           },
           "slots": {
             "type": "integer"
+          },
+          "timeout": {
+            "type": "number"
           },
           "wait": {
             "type": "boolean"

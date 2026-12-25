@@ -5,7 +5,9 @@ use layr_objects::ObjectId;
 use serde_json::{json, Value};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
+use std::time::Duration;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -182,13 +184,61 @@ impl Job {
         Ok(())
     }
 
-    /// If retention fails, keep the command outcome beside its log until GC.
+    /// If retention fails, keep the command outcome beside its log until GC. Readers may open it
+    /// while the worker still holds its lock, so it appears complete or not at all.
     pub fn fallback(&self, value: &Value) -> Result<()> {
-        serde_json::to_writer(File::create_new(self.path.with_extension("result"))?, value)?;
-        Ok(())
+        let (tmp, bytes) = (self.path.with_extension("result.tmp"), serde_json::to_vec(value)?);
+        let mut file = File::create_new(&tmp)?;
+        let publish = file.write_all(&bytes).and_then(|()| fs::rename(&tmp, self.path.with_extension("result")));
+        if publish.is_err() { let _ = fs::remove_file(&tmp); }
+        Ok(publish?)
     }
 
-    pub fn inspect(repo: &Repo, id: &str, wait: bool, cancel: bool, cursor: Option<u64>, artifact: Option<&str>) -> Result<Value> {
+    /// Wait for the worker to release its lock, at most `limit`, then take a shared lock on `log`.
+    /// The kernel wakes a waiter on release, so completion is seen without polling. A timed wait
+    /// shares one waiter thread and descriptor per live log in this process, so repeated
+    /// timeouts (for example in `layr mcp serve`) never add threads or descriptors.
+    fn lock_within(log: &File, limit: Option<Duration>) -> Result<bool> {
+        type Waiter = (Mutex<bool>, Condvar);
+        static WAITERS: LazyLock<Mutex<HashMap<(u64, u64), Arc<Waiter>>>> = LazyLock::new(Default::default);
+        let Some(limit) = limit else { retry_eintr(|| log.lock_shared())?; return Ok(true) };
+        if limit.is_zero() { return Ok(false); }
+        let meta = log.metadata()?;
+        let key = (std::os::unix::fs::MetadataExt::dev(&meta), std::os::unix::fs::MetadataExt::ino(&meta));
+        let waiter = {
+            let mut waiters = WAITERS.lock().unwrap();
+            if let Some(w) = waiters.get(&key) { w.clone() } else {
+                let (probe, w) = (log.try_clone()?, Arc::new((Mutex::new(false), Condvar::new())));
+                let shared = w.clone();
+                std::thread::Builder::new().name("layr-run-wait".into()).spawn(move || {
+                    // An error ends the wait too; the caller's own try_lock_shared decides the outcome.
+                    let _ = retry_eintr(|| probe.lock_shared());
+                    // Forget the key while `probe` still pins the inode, so a new log that reuses
+                    // the inode number never joins this finished wait.
+                    {
+                        let mut waiters = WAITERS.lock().unwrap();
+                        if waiters.get(&key).is_some_and(|w| Arc::ptr_eq(w, &shared)) { waiters.remove(&key); }
+                    }
+                    drop(probe);
+                    *shared.0.lock().unwrap() = true;
+                    shared.1.notify_all();
+                })?;
+                waiters.insert(key, w.clone());
+                w
+            }
+        };
+        let done = waiter.1.wait_timeout_while(waiter.0.lock().unwrap(), limit, |done| !*done).unwrap().0;
+        if !*done { return Ok(false); }
+        match log.try_lock_shared() {
+            Ok(()) => Ok(true),
+            Err(fs::TryLockError::WouldBlock) => Ok(false),
+            Err(fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    /// `None` reads the current state. `Some(None)` waits until the run ends. `Some(Some(limit))`
+    /// waits at most `limit`; only a still-live run is then marked `timed_out`.
+    pub fn inspect(repo: &Repo, id: &str, wait: Option<Option<Duration>>, cancel: bool, cursor: Option<u64>, artifact: Option<&str>) -> Result<Value> {
         let path = Self::path(repo, id)?;
         let mut options = File::options();
         options.read(true);
@@ -200,7 +250,7 @@ impl Job {
             Err(e) => return Err(e.into()),
         };
         let request = path.with_extension("cancel");
-        let mut state = "lost";
+        let (mut state, mut live) = ("lost", false);
         if let Some(f) = &log {
             if !f.metadata()?.is_file() { bail!("invalid run log"); }
             match f.try_lock_shared() {
@@ -208,8 +258,15 @@ impl Job {
                     if cancel && let Err(e) = File::create_new(&request) && e.kind() != std::io::ErrorKind::AlreadyExists {
                         return Err(e.into());
                     }
-                    if wait || cancel { f.lock_shared()?; }
-                    else { state = if repo.project_dir.join("runs").join(id).exists() { "running" } else { "queued" }; }
+                    // Cancellation always waits for cleanup.
+                    let done = match if cancel { Some(None) } else { wait } {
+                        Some(limit) => Self::lock_within(f, limit)?,
+                        None => false,
+                    };
+                    if !done {
+                        live = true;
+                        state = if repo.project_dir.join("runs").join(id).exists() { "running" } else { "queued" };
+                    }
                 }
                 Err(fs::TryLockError::Error(e)) => return Err(e.into()),
                 Ok(()) => {}
@@ -218,16 +275,22 @@ impl Job {
         let saved: Option<(String, String)> = repo.db.query_opt(
             "SELECT report, object_id FROM run_logs WHERE run_id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))
         )?;
+        // The worker commits its report before it releases the lock, so a saved or fallback
+        // report is terminal even while the lock is still held.
+        let mut timed_out = false;
         let mut value = if let Some((report, _)) = &saved {
             serde_json::from_str(report)?
-        } else if state == "lost" && let Ok(f) = options.open(path.with_extension("result")) {
+        } else if let Ok(f) = options.open(path.with_extension("result")) {
             serde_json::from_reader(f)?
         } else if log.is_some() {
+            timed_out = live && wait.is_some();
             json!({"state":state})
         } else { bail!("unknown or expired run {id}"); };
         value["id"] = json!(id);
+        if timed_out { value["timed_out"] = json!(true); }
         if cancel { let _ = fs::remove_file(request); }
-        if let Some(pos) = cursor.or(artifact.map(|_| 0)) {
+        // A live run has no artifacts yet; report it rather than fail the lookup.
+        if let Some(pos) = cursor.or(artifact.map(|_| 0)) && !(timed_out && artifact.is_some()) {
             const LIMIT: usize = 16384;
             let mut chunk = Vec::new();
             if let Some(name) = artifact {
@@ -249,6 +312,15 @@ impl Job {
     }
 }
 
+fn retry_eintr(mut lock: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    loop {
+        match lock() {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
 impl Drop for Job {
     fn drop(&mut self) {
         if !self.path.with_extension("result").exists() { let _ = fs::remove_file(&self.path); }
@@ -259,6 +331,25 @@ impl Drop for Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_result_appears_whole_or_not_at_all() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("fallback-{}", uuid::Uuid::now_v7()));
+        let repo = Repo::init(&home, "test")?;
+        let job = Job::new(&repo, None)?;
+        let (result, tmp) = (job.path.with_extension("result"), job.path.with_extension("result.tmp"));
+        // A failed publish leaves neither a partial result nor its staging file.
+        fs::create_dir(&result)?;
+        assert!(job.fallback(&json!({"exit_code":7})).is_err());
+        assert!(!tmp.exists() && result.is_dir());
+        fs::remove_dir(&result)?;
+        job.fallback(&json!({"exit_code":7}))?;
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(&result)?)?["exit_code"], 7);
+        assert!(!tmp.exists());
+        drop(job);
+        fs::remove_dir_all(home)?;
+        Ok(())
+    }
 
     #[test]
     fn unavailable_recording_never_closes_or_stalls_the_command_pipe() -> Result<()> {

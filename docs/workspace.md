@@ -533,9 +533,33 @@ Use `layr run --bg --work --check test` to get an ID after input capture.
 A detached local worker shares the regular FIFO lease. Read a page with
 `layr run --id ID --cursor 0` and pass the returned byte cursor back for
 the next page. Pages carry UTF-8 `log` or raw `bytes` for binary fragments.
-Use `--wait` to return the command's exit code, or `--cancel` to stop the
-queued attempt or its running process group. The MCP `layr_run` fields
-have the same names without dashes. A lost worker reports `lost` until GC
+Use `--cancel` to stop the queued attempt or its running process group.
+
+To wait for a background run, block on it instead of polling with `sleep`:
+
+```sh
+id=$(layr --json run --bg --work --check test | jq -r .id)
+layr run --id "$id" --timeout 300
+```
+
+`--wait` blocks until the run ends. `--timeout SECS` does the same but
+gives up after `SECS`. Both return within milliseconds of completion,
+because the waiter sleeps on the worker's file lock and the kernel wakes
+it on release. Both print the final JSON report, including for a run that
+had already finished. The exit status is:
+
+| Exit | Meaning |
+|---|---|
+| `0` | The run passed. |
+| command's code | The run failed with this code (`state` is `failed`). |
+| `1` | The run was `lost`, `cancelled` or hit an `error`. |
+| `124` | `--timeout` expired. The run continues; `timed_out` is `true` and `state` is `queued` or `running`. |
+
+A command can also exit with `124`, so read `timed_out` when that matters.
+`--cancel` always waits for cleanup, so it rejects `--timeout`.
+Pick a timeout below your tool-call limit and repeat the call after `124`.
+The `--bg` reply lists this call in `next`. The MCP `layr_run` fields
+have the same names without dashes (`timeout` is a number of seconds). A lost worker reports `lost` until GC
 removes its unlocked spool. The last 32 completed local attempts share the log retention window,
 including foreground, MCP and preview checks.
 
