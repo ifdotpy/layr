@@ -223,6 +223,13 @@ fn refuses_ref_collisions_and_duplicate_checkout() -> anyhow::Result<()> {
     git(&work, &["branch", "Clash/child"]);
     refused(&repo, &main, &["collision", "Clash/child", "clash"]);
     git(&work, &["branch", "-D", "Clash/child"]);
+    // A detached line with a same-level case-variant branch must still fail closed.
+    git(&work, &["checkout", "--detach"]);
+    git(&work, &["branch", "-D", "work"]);
+    git(&work, &["branch", "Work"]);
+    refused(&repo, &main, &["collision", "refs/heads/Work", "refs/heads/work"]);
+    git(&work, &["branch", "-D", "Work"]);
+    git(&work, &["branch", "work"]);
     git(&work, &["symbolic-ref", "HEAD", "refs/heads/main"]);
     refused(&repo, &main, &["both check out refs/heads/main"]);
     Ok(())

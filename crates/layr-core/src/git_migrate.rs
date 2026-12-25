@@ -359,6 +359,11 @@ fn collision_check<'a>(names: impl Iterator<Item = &'a String>) -> Result<()> {
     Ok(())
 }
 
+fn namespace_conflict(a: &str, b: &str) -> bool {
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
+}
+
 impl Inventory {
     fn read(home: &Path, root: &Path, snapshot: Snapshot, db: &Connection, apply: bool) -> Result<Self> {
         let stores = [home.join("objects/git"), root.join("git-packs")];
@@ -419,10 +424,6 @@ impl Inventory {
             remotes: BTreeMap::new(),
         };
         let mirror_refs: BTreeSet<String> = inv.mirrors.iter().flat_map(|m| m.refs.keys()).filter(|n| !private(n)).cloned().collect();
-        let ref_collides = |a: &str, b: &str| {
-            let (a, b) = (a.to_lowercase(), b.to_lowercase());
-            a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
-        };
         let mut names = mirror_refs.clone();
         for (name, sql) in &inv.recorded {
             if private(name) || names.contains(name) { continue; }
@@ -433,7 +434,7 @@ impl Inventory {
                 !m.head.starts_with("ref: ") && Repo::line_attached_ref(&m.line) == *name
             });
             if let Some(owner) = detached_owner
-                && mirror_refs.iter().any(|r| ref_collides(name, r))
+                && mirror_refs.iter().any(|r| namespace_conflict(name, r))
                 && (owner.head == *sql || inv.ancestor(sql, &owner.head)?)
             {
                 continue;
@@ -717,12 +718,8 @@ impl Mirror {
             }
         }
         let branch = Repo::line_attached_ref(&self.line);
-        let branch_lc = branch.to_lowercase();
         let ref_conflict = !self.head.starts_with("ref: ")
-            && plan_refs.keys().chain(self.refs.keys()).any(|r| {
-                let r = r.to_lowercase();
-                r.starts_with(&format!("{branch_lc}/")) || branch_lc.starts_with(&format!("{r}/"))
-            });
+            && plan_refs.keys().chain(self.refs.keys()).any(|r| namespace_conflict(&branch, r));
         if git::is_expected_detached_branch(&self.dir, &branch) || ref_conflict {
             fs::write(wt.join("layr-detached"), branch)?;
         }
