@@ -2,6 +2,7 @@ pub mod config;
 pub mod conflict;
 pub mod db;
 pub mod git;
+pub(crate) mod git_refs;
 pub mod git_remotes;
 pub mod history;
 pub mod layer;

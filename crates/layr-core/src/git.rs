@@ -954,8 +954,10 @@ fn make_temp_git_bridge(pool: &ObjectPool) -> Result<PathBuf> {
 
 /// Use Git's ref locks and compare with the observed value, including packed
 /// refs. A zero old OID requires absence. A zero new OID removes the ref.
+/// Apply mirror edits `(name, new, old)` in process, each its own compare-and-swap, so one
+/// contended or conflicting ref never blocks unrelated updates. No Git process is spawned.
 pub(crate) fn update_mirrors<'a>(dg: &Path, edits: impl Iterator<Item = (&'a str, Option<&'a str>, &'a str)>) {
-    fn command(dg: &Path, name: &str, new: Option<&str>, old: &str) -> Result<String> {
+    fn apply(dg: &Path, name: &str, new: Option<&str>, old: &str) -> Result<()> {
         validate_strict_git_ref_name(name)?;
         for path in [name, &format!("logs/{name}")] {
             crate::Repo::ensure_no_symlink_ancestors(dg, path)?;
@@ -963,27 +965,17 @@ pub(crate) fn update_mirrors<'a>(dg: &Path, edits: impl Iterator<Item = (&'a str
         }
         if fs::read_to_string(dg.join(name)).is_ok_and(|v| v.starts_with("ref:")) { bail!("symbolic ref {name}"); }
         let old = if old.is_empty() && new.is_some() { GitOid::ZERO } else { GitOid::from_hex(old)? };
-        let new = new.map(GitOid::from_hex).transpose()?.unwrap_or(GitOid::ZERO);
-        Ok(format!("update {name} {new} {old}\n"))
+        let new = new.map(GitOid::from_hex).transpose()?;
+        crate::git_refs::cas_update(dg, name, new, old)
     }
 
-    fn apply(dg: &Path, commands: &[String]) -> Result<()> {
-        if commands.is_empty() { return Ok(()); }
-        let mut git = clean_git_cmd().current_dir(dg)
-            .args(["--git-dir", ".", "-c", "core.hooksPath=/dev/null", "update-ref", "--no-deref", "--stdin"])
-            .stdin(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-        let sent = git.stdin.take().unwrap().write_all(commands.concat().as_bytes());
-        let out = git.wait_with_output()?;
-        if sent.is_ok() && out.status.success() { return Ok(()); }
-        // One contended or conflicting ref must not prevent unrelated updates.
-        if commands.len() == 1 { bail!("{}", String::from_utf8_lossy(&out.stderr).trim()); }
-        let (left, right) = commands.split_at(commands.len() / 2);
-        apply(dg, left).and(apply(dg, right))
+    if let Err(e) = crate::git_refs::ensure_files_backend(dg) {
+        eprintln!("warning: cannot update refs in {}: {e:#}", dg.display());
+        return;
     }
-
-    let commands: Vec<_> = edits.filter_map(|(name, new, old)| command(dg, name, new, old)
-        .inspect_err(|e| eprintln!("warning: cannot mirror {name} in {}: {e:#}", dg.display())).ok()).collect();
-    if let Err(e) = apply(dg, &commands) { eprintln!("warning: cannot update refs in {}: {e:#}", dg.display()); }
+    for (name, new, old) in edits {
+        if let Err(e) = apply(dg, name, new, old) { eprintln!("warning: cannot mirror {name} in {}: {e:#}", dg.display()); }
+    }
 }
 
 struct TempDirGuard(PathBuf);

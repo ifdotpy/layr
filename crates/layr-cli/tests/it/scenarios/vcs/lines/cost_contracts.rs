@@ -681,3 +681,70 @@ fn every_public_cli_command_executes_a_real_cost_contract() {
         missing.join("\n  - ")
     );
 }
+
+/// Count every `git` process `layr` starts through a logging `git` shim at the front of `PATH`.
+#[cfg(unix)]
+struct GitSpawnLog(PathBuf);
+
+#[cfg(unix)]
+impl GitSpawnLog {
+    fn install(fx: &RepoFixture) -> Self {
+        let real = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|d| d.join("git"))
+            .find(|p| p.is_file() && !p.starts_with(fx.sb.bin_dir()))
+            .expect("git on PATH");
+        let log = fx.sb.dir().join("git-spawns.log");
+        let q = |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+        fx.sb.shim_script("git", &format!("#!/bin/sh\necho \"$*\" >> {}\nexec {} \"$@\"\n", q(&log), q(&real))).unwrap();
+        Self(log)
+    }
+
+    fn count(&self) -> usize {
+        fs::read_to_string(&self.0).map_or(0, |s| s.lines().count())
+    }
+}
+
+/// Git processes spawned by `close` and by `land` in a project with `siblings` extra lines,
+/// each of which mirrors the closed line's branch and `main`.
+#[cfg(unix)]
+fn close_and_land_git_spawns(label: &str, siblings: usize) -> (usize, usize) {
+    let fx = RepoFixture::init(label, "demo");
+    fs::write(fx.main.join("a.txt"), "a\n").unwrap();
+    fx.layr(&fx.main, ["snap", "-m", "base"]).ok().unwrap();
+    fx.layr(&fx.main, ["fork", "gone"]).ok().unwrap();
+    fx.layr(&fx.main, ["fork", "feat"]).ok().unwrap();
+    let names: Vec<String> = (0..siblings).map(|i| format!("s{i}")).collect();
+    for name in &names {
+        fx.layr(&fx.main, ["line", "new", name]).ok().unwrap();
+    }
+    let git_ref = |line: &str, r: &str| {
+        let out = fx.sb.cmd("git", Some(&fx.line(line)), ["rev-parse", "--verify", "-q", r]).run().unwrap();
+        out.success.then(|| out.stdout.trim().to_owned())
+    };
+    assert!(names.iter().all(|n| git_ref(n, "refs/heads/gone").is_some()), "every sibling must mirror refs/heads/gone");
+
+    let log = GitSpawnLog::install(&fx);
+    let before = log.count();
+    fx.layr(&fx.main, ["close", "--force", "gone"]).ok().unwrap();
+    let close = log.count() - before;
+    assert!(names.iter().all(|n| git_ref(n, "refs/heads/gone").is_none()), "close must prune refs/heads/gone in every sibling");
+
+    fs::write(fx.line("feat").join("b.txt"), "b\n").unwrap();
+    fx.layr(&fx.line("feat"), ["snap", "-m", "feat"]).ok().unwrap();
+    let before = log.count();
+    fx.layr(&fx.line("feat"), ["land"]).ok().unwrap();
+    let land = log.count() - before;
+    let main_tip = git_ref("main", "refs/heads/main").unwrap();
+    assert!(names.iter().all(|n| git_ref(n, "refs/heads/main").as_deref() == Some(main_tip.as_str())), "land must move refs/heads/main in every sibling");
+    (close, land)
+}
+
+/// `close` and `land` start the same number of Git processes with 2 or 24 sibling lines:
+/// the ref fan-out into sibling `.git/` mirrors runs in process, not one `git` per line.
+#[test]
+#[cfg(unix)]
+fn close_and_land_spawn_constant_git_processes_across_line_count() {
+    let small = close_and_land_git_spawns("git-spawn-few", 2);
+    let large = close_and_land_git_spawns("git-spawn-many", 24);
+    assert_eq!(small, large, "(close, land) Git spawns must not grow with sibling lines: 2 lines {small:?}, 24 lines {large:?}");
+}

@@ -4332,15 +4332,23 @@ impl Repo {
         }
     }
 
+    /// One SQLite connection and no Git process for the whole fan-out: the per-line cost is
+    /// a lock, two indexed reads and the ref files themselves.
     fn mirror_refs_in_lines(&self, names: &[&str], removed: &[(String, HashSet<String>)]) {
-        let lines = match self.list_lines() {
-            Ok(lines) => lines,
+        let listed = self.db.connect().and_then(|conn| {
+            let mut stmt = conn.prepare("SELECT name FROM lines ORDER BY CASE WHEN name='main' THEN 0 ELSE 1 END, name")?;
+            let names: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            drop(stmt);
+            Ok((conn, names))
+        });
+        let (conn, lines) = match listed {
+            Ok(v) => v,
             Err(e) => { eprintln!("warning: {names:?} saved but cannot list Git mirrors: {e:#}"); return; }
         };
-        for l in lines {
-            if names == [MAIN_REF] && l.name == "main" { continue; }
-            if let Err(e) = self.sync_line_refs(&l.name, names, removed, None) {
-                eprintln!("warning: {names:?} not updated in line '{}': {e:#}", l.name);
+        for line_name in lines {
+            if names == [MAIN_REF] && line_name == "main" { continue; }
+            if let Err(e) = self.sync_line_refs_on(&conn, &line_name, names, removed, None) {
+                eprintln!("warning: {names:?} not updated in line '{line_name}': {e:#}");
             }
         }
     }
@@ -4348,9 +4356,34 @@ impl Repo {
     /// Update selected refs, or reconcile all public refs after undo. Neither
     /// operation may reset the index, run a sibling's Git hooks, or require a mount.
     fn sync_line_refs(&self, line_name: &str, names: &[&str], removed: &[(String, HashSet<String>)], extra_old: Option<&BTreeMap<String, String>>) -> Result<()> {
+        self.sync_line_refs_on(&self.db.connect()?, line_name, names, removed, extra_old)
+    }
+
+    /// Re-read the line and the refs under the line's lock, even on a shared connection:
+    /// each autocommit read sees the latest committed value, so a slower writer never
+    /// regresses a mirror that a newer writer already updated.
+    fn sync_line_refs_on(
+        &self, conn: &rusqlite::Connection, line_name: &str, names: &[&str], removed: &[(String, HashSet<String>)],
+        extra_old: Option<&BTreeMap<String, String>>,
+    ) -> Result<()> {
         let _lock = self.lock_line_workspace(line_name)?;
-        let Some(line) = self.get_line(line_name)? else { return Ok(()) };
-        self.sync_line_refs_unlocked(&line, names, removed, false, extra_old)
+        let line = conn.query_row(&format!("SELECT {} FROM lines WHERE name = ?1", Self::LINE_COLS), params![line_name], Self::line_from_row).optional()?;
+        let Some(line) = line.map(|l| self.resolve_line(l)) else { return Ok(()) };
+        let refs = Self::main_refs_on(conn, names)?;
+        self.sync_line_refs_with(&line, refs, names, removed, false, extra_old)
+    }
+
+    /// `main`-layer refs: the named ones, or all of them when `names` is empty.
+    fn main_refs_on(conn: &rusqlite::Connection, names: &[&str]) -> Result<Vec<RefRecord>> {
+        let sql = "SELECT layer, name, target_oid, immutable, updated_at FROM refs WHERE layer = 'main'";
+        if names.is_empty() {
+            let mut stmt = conn.prepare(&format!("{sql} ORDER BY name"))?;
+            return Ok(stmt.query_map([], Self::ref_from_row)?.collect::<rusqlite::Result<_>>()?);
+        }
+        let mut stmt = conn.prepare(&format!("{sql} AND name = ?1"))?;
+        let mut out = Vec::new();
+        for name in names { out.extend(stmt.query_row(params![name], Self::ref_from_row).optional()?); }
+        Ok(out)
     }
 
     fn linked_worktree_heads(dg: &Path) -> Result<HashSet<String>> {
@@ -4443,6 +4476,14 @@ impl Repo {
         &self, line: &LineRecord, names: &[&str], removed: &[(String, HashSet<String>)],
         allow_unborn_head: bool, extra_old: Option<&BTreeMap<String, String>>,
     ) -> Result<()> {
+        let refs = self.db.read(|conn| Self::main_refs_on(conn, names))?;
+        self.sync_line_refs_with(line, refs, names, removed, allow_unborn_head, extra_old)
+    }
+
+    fn sync_line_refs_with(
+        &self, line: &LineRecord, mut refs: Vec<RefRecord>, names: &[&str], removed: &[(String, HashSet<String>)],
+        allow_unborn_head: bool, extra_old: Option<&BTreeMap<String, String>>,
+    ) -> Result<()> {
         let line_name = line.name.as_str();
         Self::validate_line_name(line_name)?;
         let dg = self.line_git_dir(line);
@@ -4462,20 +4503,12 @@ impl Repo {
             bail!("not a Layr Git mirror");
         }
 
-        let head = crate::git::clean_git_cmd().current_dir(&dg).args(["--git-dir", ".", "symbolic-ref", "-q", "HEAD"]).output()?;
-        if !matches!(head.status.code(), Some(0 | 1)) { bail!("cannot read Git HEAD"); }
-        let head = String::from_utf8_lossy(&head.stdout);
+        crate::git_refs::ensure_files_backend(&dg)?;
+        let head = crate::git_refs::read_head_target(&dg)?.unwrap_or_default();
         let own_ref = Self::line_attached_ref(line);
         let wt_heads = Self::linked_worktree_heads(&dg)?;
         let owned = |name: &str| Self::mirrorable_ref(name) && own_ref != name
             && head.trim() != name && !wt_heads.contains(name) && crate::git::validate_strict_git_ref_name(name).is_ok();
-        let mut refs = if names.is_empty() {
-            self.list_refs(Some("main"), None)?
-        } else {
-            let mut selected = Vec::new();
-            for name in names { selected.extend(self.get_ref("main", name)?); }
-            selected
-        };
         if head.trim() == MAIN_REF && line.name != "main" && line.mount_kind == "fuse"
             && refs.iter().any(|r| r.name == MAIN_REF && Some(&r.target_oid) != line.layer_heads.get("main")) {
             let age = crate::model::format_age(now_unix() - line.created_at);
@@ -4494,9 +4527,9 @@ impl Repo {
         }
         for (name, _) in removed {
             if refs.iter().any(|r| r.name == *name) || !Self::mirrorable_ref(name) { continue; }
-            if wt_heads.contains(name) && crate::git::resolve_git_ref_oid(&dg, name).is_some() {
+            if wt_heads.contains(name) && crate::git_refs::resolve_ref(&dg, name)?.is_some() {
                 eprintln!("warning: preserving Git ref {name} in {} (checked out in a linked worktree)", dg.display());
-            } else if head.trim() == name && name != &own_ref && crate::git::resolve_git_ref_oid(&dg, name).is_some() {
+            } else if head.trim() == name && name != &own_ref && crate::git_refs::resolve_ref(&dg, name)?.is_some() {
                 eprintln!("warning: preserving Git ref {name} in {} (checked out in HEAD)", dg.display());
             }
         }
@@ -4508,7 +4541,7 @@ impl Repo {
         self.mirror_git_refs(&dg, names, &refs, &prune, None, extra_old)
     }
 
-    /// One Git read per mirror, including packed refs. An old tip outside
+    /// One in-process read per mirror, including packed refs. An old tip outside
     /// Layr's history belongs to native Git. CAS protects concurrent updates.
     fn mirror_git_refs(
         &self, dg: &Path, scopes: &[&str], refs: &[RefRecord], prune: &[(String, HashSet<String>)],
@@ -4516,10 +4549,9 @@ impl Repo {
         extra_old: Option<&BTreeMap<String, String>>,
     ) -> Result<()> {
         if refs.is_empty() && prune.is_empty() && prune_absent_heads.is_none() { return Ok(()); }
-        let mut args = vec!["for-each-ref", "--format=%(refname) %(objectname)"];
-        args.extend_from_slice(scopes);
-        let raw = Self::run_git_stdout("--git-dir", dg, &args)?;
-        let current: BTreeMap<_, _> = raw.lines().filter_map(|s| s.split_once(' ')).collect();
+        crate::git_refs::ensure_files_backend(dg)?;
+        let owned = crate::git_refs::read_refs(dg, scopes)?;
+        let current: BTreeMap<&str, &str> = owned.iter().map(|(n, o)| (n.as_str(), o.as_str())).collect();
         let mut edits = Vec::new();
         if let Some((own_ref, head_ref, live, wt_heads)) = prune_absent_heads {
             for (&name, &cur) in &current {
