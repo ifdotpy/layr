@@ -5,6 +5,8 @@ pub mod git;
 pub mod git_remotes;
 pub mod history;
 pub mod layer;
+mod line_lock;
+pub use line_lock::LineLock;
 pub mod model;
 pub mod proc_paths;
 pub mod repo;

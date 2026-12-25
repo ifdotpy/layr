@@ -33,6 +33,7 @@
 | `cost_contracts` | `sys_gc_db_opens_stay_constant_across_history_depth` | `sys gc` opens the SQLite DB a bounded constant number of times independent of commit history |
 | `cost_contracts` | `undo_land_and_warm_run_work_obey_cost_contracts` | `undo`, `land` (`--preview` and `--rebase --close`), and warm `run --work` obey bounded cost contracts. |
 | `lifecycle` | `native_line_fork_and_close_enforce_dirty_guard_and_cleanup` | `fork` and legacy `line fork` inherit exact head & content; `close` and legacy `line delete` |
+| `parallel_lines` | `parallel_lines_never_wait_for_a_busy_sibling` | Snaps on many lines, and `land`, `push` and `close` ref fan-out, finish while a sibling line stays locked; its refs catch up on release. |
 | `path_snap` | `e2e_p2_path_snap_private_layer_rebase_and_readonly_gate_inspect` | e2e p2 path snap private layer rebase and readonly gate inspect |
 <!-- tests:end -->
 

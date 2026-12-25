@@ -42,6 +42,8 @@ Each project owns an independent SQLite database in Write-Ahead Logging (`WAL`) 
 
 **Millisecond-Transaction Invariant:** Every SQLite transaction is strictly bounded to pure metadata reads or writes (target duration: `< 10 ms`). No command may ever hold a database lock while scanning a directory tree, hashing files, compiling code, or performing network I/O. Long operations prepare immutable objects into `~/.layr/objects/` lock-free and commit their metadata pointers in a single short compare-and-swap transaction.
 
+**Per-line workspace locks:** Writes to one line's working tree and `.git/` happen under that line's own advisory file lock (`projects/<project>/locks/line-<hash>.lock`). There is no project-wide lock, so commands on different lines run in parallel. A command that changes refs every line mirrors (`push`, `fetch`, `land`, `close`, a snap on `main`) does not wait for a busy sibling. It queues the update under `locks/line-<hash>.refs/`, and the lock holder applies the queue before it releases the lock. The next holder applies a queue that a crashed holder left. A queued request names refs, not values, so the holder writes the current SQLite values. Large cache writes, such as the stat cache, are split into short transactions.
+
 ### 3. Daemonless CLI + Minimal OS Host (`layr-host`)
 
 - **Daemonless by default:** All ordinary CLI commands (`status`, `diff`, `log`, `commit`, `rebase`, `merge`, `push`, `pull`, `cache`, `queue`, `undo`) operate directly against `meta.sqlite` (WAL + `busy_timeout`) and `~/.layr/objects/`. No central RPC daemon is required.

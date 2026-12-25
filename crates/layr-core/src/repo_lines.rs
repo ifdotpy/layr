@@ -191,7 +191,7 @@ impl Repo {
     }
 
     /// Serialize creation and source changes in the same order as multi-line operations.
-    pub fn lock_line_creation(&self, name: &str, source: Option<&LineRecord>) -> Result<Vec<fs::File>> {
+    pub fn lock_line_creation(&self, name: &str, source: Option<&LineRecord>) -> Result<Vec<crate::LineLock<'_>>> {
         let mut names = vec![name];
         if let Some(src) = source { names.push(&src.name); }
         names.sort_unstable();

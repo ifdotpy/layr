@@ -1860,13 +1860,13 @@ impl Repo {
     /// Acquire an exclusive advisory lock for workspace + `.git` synchronization on `line_name`
     /// using Rust std `File::lock()` (prevents concurrent `status` repair from racing an active
     /// `land`/`rebase` on `.git/index.lock`).
-    fn open_lock_file(lock_path: &Path) -> Result<fs::File> {
+    pub(crate) fn open_lock_file(lock_path: &Path) -> Result<fs::File> {
         if let Some(par) = lock_path.parent() { fs::create_dir_all(par)?; }
         fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(lock_path)
             .with_context(|| format!("open lock {}", lock_path.display()))
     }
 
-    fn lock_file_path(lock_path: &Path, label: &str) -> Result<fs::File> {
+    pub(crate) fn lock_file_path(lock_path: &Path, label: &str) -> Result<fs::File> {
         let file = Self::open_lock_file(lock_path)?;
         file.lock().with_context(|| format!("lock {label}"))?;
         Ok(file)
@@ -1874,17 +1874,6 @@ impl Repo {
 
     pub(crate) fn line_workspace_lock_path(&self, line_name: &str) -> PathBuf {
         self.project_dir.join("locks").join(format!("line-{}.lock", ObjectId::hash_bytes(line_name.as_bytes()).to_hex()))
-    }
-
-    pub fn lock_line_workspace(&self, line_name: &str) -> Result<fs::File> {
-        Self::lock_file_path(&self.line_workspace_lock_path(line_name), &format!("line workspace '{line_name}'"))
-    }
-
-    /// During host startup a concurrent CLI can itself be waiting for the host.
-    pub fn try_lock_line_workspace(&self, line_name: &str) -> Result<fs::File> {
-        let file = Self::open_lock_file(&self.line_workspace_lock_path(line_name))?;
-        file.try_lock().with_context(|| format!("line workspace '{line_name}' is busy"))?;
-        Ok(file)
     }
 
     pub(crate) fn lock_home_attach(&self) -> Result<fs::File> {
@@ -1900,6 +1889,7 @@ impl Repo {
     }
 
     pub fn repair_pending_workspace(&self, line_name: &str) -> Result<bool> {
+        self.apply_queued_refs_if_idle(line_name);
         if self.read_pending_workspace_json(line_name)?.is_none() {
             return Ok(false);
         }
@@ -3272,7 +3262,7 @@ impl Repo {
         line: &LineRecord,
         old_heads: &BTreeMap<String, String>,
         new_heads: &BTreeMap<String, String>,
-        ws_lock: fs::File,
+        ws_lock: crate::LineLock<'_>,
         ref_name: &str,
     ) -> Result<()> {
         self.sync_line_workspace_from_trees(line, old_heads)?;
@@ -4339,7 +4329,7 @@ impl Repo {
         };
         for l in lines {
             if names == [MAIN_REF] && l.name == "main" { continue; }
-            if let Err(e) = self.sync_line_refs(&l.name, names, removed, None) {
+            if let Err(e) = self.mirror_line_refs_or_queue(&l.name, names, removed) {
                 eprintln!("warning: {names:?} not updated in line '{}': {e:#}", l.name);
             }
         }
@@ -4439,7 +4429,7 @@ impl Repo {
         })
     }
 
-    fn sync_line_refs_unlocked(
+    pub(crate) fn sync_line_refs_unlocked(
         &self, line: &LineRecord, names: &[&str], removed: &[(String, HashSet<String>)],
         allow_unborn_head: bool, extra_old: Option<&BTreeMap<String, String>>,
     ) -> Result<()> {
