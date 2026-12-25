@@ -665,6 +665,7 @@ impl ProjectDb {
     /// connection, so a large write never holds the writer lock for long. Earlier chunks stay
     /// committed when one fails.
     pub fn write_chunked(&self, total: usize, per_tx: usize, mut f: impl FnMut(&Transaction<'_>, std::ops::Range<usize>) -> Result<()>) -> Result<()> {
+        if total == 0 { return Ok(()); }
         let mut conn = self.connect()?;
         for start in (0..total).step_by(per_tx.max(1)) {
             layr_objects::cost::inc(layr_objects::cost::Cost::SqlWriteTxns);

@@ -31,8 +31,13 @@ struct MirrorRequest {
 }
 
 impl<'a> LineLock<'a> {
+    /// Take ownership of a locked file. Dropping it applies the queue once.
+    fn new(repo: &'a Repo, line: &str, file: fs::File) -> Self {
+        Self { file: Some(file), repo, line: line.to_owned(), attempted: HashSet::new() }
+    }
+
     fn held(repo: &'a Repo, line: &str, file: fs::File) -> Self {
-        let mut lock = Self { file: Some(file), repo, line: line.to_owned(), attempted: HashSet::new() };
+        let mut lock = Self::new(repo, line, file);
         // A previous holder can have exited without applying the queue.
         lock.drain();
         lock
@@ -49,9 +54,12 @@ impl<'a> LineLock<'a> {
 impl Drop for LineLock<'_> {
     fn drop(&mut self) {
         let Some(mut file) = self.file.take() else { return };
-        if std::thread::panicking() { return; }
+        // Unlock explicitly: a child forked by another thread can share this descriptor, and
+        // closing ours alone would keep the lock held until that child execs.
+        if std::thread::panicking() { return drop(file.unlock()); }
         loop {
             let synced = self.drain();
+            let _ = file.unlock();
             drop(file);
             // A request queued after the drain found this lock busy. Its writer saw the lock
             // held, so it relies on this check after unlocking. Another holder takes over if
@@ -95,7 +103,7 @@ impl Repo {
     pub(crate) fn apply_queued_refs_if_idle(&self, line_name: &str) {
         if !self.new_ref_requests(line_name, &HashSet::new()) { return; }
         match self.try_line_lock_file(line_name) {
-            Ok(Some(file)) => drop(LineLock::held(self, line_name, file)),
+            Ok(Some(file)) => drop(LineLock::new(self, line_name, file)),
             Ok(None) => {}
             Err(e) => eprintln!("warning: queued Git refs not updated in line '{line_name}': {e:#}"),
         }
@@ -110,12 +118,14 @@ impl Repo {
         if let Some(file) = self.try_line_lock_file(line_name)? {
             let _lock = LineLock::held(self, line_name, file);
             let Some(line) = self.get_line(line_name)? else { return Ok(()) };
-            return self.sync_line_refs_unlocked(&line, names, removed, false, None);
+            // A removed ref can be re-created before this update runs: its old target may be replaced.
+            let old: BTreeMap<_, _> = removed.iter().cloned().collect();
+            return self.sync_line_refs_unlocked(&line, names, removed, false, Some(&old));
         }
         self.queue_ref_request(line_name, names, removed)?;
         // The holder can release between the first try and the queue write. Then nobody
         // else will apply the request, so take the lock now and apply it.
-        if let Some(file) = self.try_line_lock_file(line_name)? { drop(LineLock::held(self, line_name, file)); }
+        if let Some(file) = self.try_line_lock_file(line_name)? { drop(LineLock::new(self, line_name, file)); }
         Ok(())
     }
 
@@ -241,6 +251,7 @@ mod tests {
         let next = snap(&f.repo, "main", "a.txt", "next");
         assert_eq!(queued(&f.repo, "busy"), 1);
         assert_eq!(git_ref(&f.repo, "busy", "refs/heads/main").unwrap(), base);
+        raw.unlock().unwrap();
         drop(raw); // The holder exits without applying the queue.
         assert_eq!(queued(&f.repo, "busy"), 1);
         drop(f.repo.lock_line_workspace("busy").unwrap());
@@ -259,6 +270,7 @@ mod tests {
             rx.recv_timeout(std::time::Duration::from_secs(30)).expect("status waited for the busy line");
         });
         assert_eq!(queued(&f.repo, "busy"), 1);
+        raw.unlock().unwrap();
         drop(raw);
         f.repo.repair_pending_workspace("busy").unwrap();
         assert_eq!(queued(&f.repo, "busy"), 0);
@@ -272,6 +284,7 @@ mod tests {
         let next = snap(&f.repo, "main", "a.txt", "next");
         let bad = f.repo.ref_queue_dir("busy").join("00000000000000000000000000000000.json");
         fs::write(&bad, b"{not json").unwrap();
+        raw.unlock().unwrap();
         drop(raw);
         // A line whose Git mirror cannot be synced keeps every request, the corrupt one too.
         let git = Path::new(&f.repo.get_line("busy").unwrap().unwrap().path).join(".git");
@@ -289,11 +302,11 @@ mod tests {
     #[test]
     fn requests_for_a_closed_line_are_discarded() {
         let (f, _) = setup();
-        let raw = hold(&f.repo, "busy");
-        snap(&f.repo, "main", "a.txt", "next");
-        assert_eq!(queued(&f.repo, "busy"), 1);
-        drop(raw);
         f.repo.line_delete("busy", false).unwrap();
+        // An older Layr can close a line without applying its queue.
+        f.repo.queue_ref_request("busy", &["refs/heads/main"], &[]).unwrap();
+        assert_eq!(queued(&f.repo, "busy"), 1);
+        drop(f.repo.lock_line_workspace("busy").unwrap());
         assert_eq!(queued(&f.repo, "busy"), 0);
     }
 
@@ -308,10 +321,26 @@ mod tests {
         let raw = hold(&f.repo, "busy");
         f.repo.line_delete("doomed", false).unwrap();
         f.repo.line_fork("main", "doomed").unwrap();
+        raw.unlock().unwrap();
         drop(raw);
         drop(f.repo.lock_line_workspace("busy").unwrap());
         assert_eq!(git_ref(&f.repo, "busy", "refs/heads/doomed").unwrap(), base);
         assert_eq!(queued(&f.repo, "busy"), 0);
+    }
+
+    #[test]
+    fn a_ref_recreated_before_the_close_reaches_an_idle_line_gets_the_new_target() {
+        let f = fx();
+        let base = snap(&f.repo, "main", "a.txt", "base");
+        f.repo.line_fork("main", "doomed").unwrap();
+        let old = snap(&f.repo, "doomed", "b.txt", "doomed work");
+        f.repo.line_fork("main", "idle").unwrap();
+        assert_eq!(git_ref(&f.repo, "idle", "refs/heads/doomed").unwrap(), old);
+        // The close commits, and the name is reused before its fan-out runs.
+        let pruned = f.repo.line_delete_returning_ref("doomed", false).unwrap();
+        f.repo.line_fork("main", "doomed").unwrap();
+        f.repo.prune_closed_line_ref(pruned);
+        assert_eq!(git_ref(&f.repo, "idle", "refs/heads/doomed").unwrap(), base);
     }
 
     #[test]
@@ -320,6 +349,7 @@ mod tests {
         let raw = hold(&f.repo, "busy");
         let next = snap(&f.repo, "main", "a.txt", "next");
         f.repo.queue_ref_request("busy", &["refs/heads/main"], &[]).unwrap();
+        raw.unlock().unwrap();
         drop(raw);
         drop(f.repo.lock_line_workspace("busy").unwrap());
         f.repo.queue_ref_request("busy", &["refs/heads/main"], &[]).unwrap();

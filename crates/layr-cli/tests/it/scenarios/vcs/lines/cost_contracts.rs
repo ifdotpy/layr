@@ -690,9 +690,14 @@ fn first_status_stores_the_stat_cache_in_500_row_transactions() {
         return;
     }
     wait_past_racy_ctime_window(created_sec);
+    // A slow seed can let `snap` cache some rows. Start the first status from an empty cache.
+    let db = rusqlite::Connection::open(fx.sb.home().join("projects/demo/meta.sqlite")).unwrap();
+    db.execute("DELETE FROM stat_cache", []).unwrap();
+    drop(db);
     // 1200 rows in one transaction would hold the project's only SQLite writer lock for all of them.
     let (_, first) = fx.layr(&fx.main, ["status", "--json"]).measure().unwrap();
     assert_cost!(first, { FilesHashed == 1200, SqlWriteTxns == 3 });
+    // A clean status opens no write connection for the stat cache.
     let (_, second) = fx.layr(&fx.main, ["status", "--json"]).measure().unwrap();
-    assert_cost!(second, { StatCacheHits == 1200, FilesHashed == 0, SqlWriteTxns == 0 });
+    assert_cost!(second, { StatCacheHits == 1200, FilesHashed == 0, SqlWriteTxns == 0, DbOpens <= 22 });
 }
