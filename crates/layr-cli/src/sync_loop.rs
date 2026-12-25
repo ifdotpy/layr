@@ -297,6 +297,19 @@ fn auto_snap_eligible_layers(repo: &Repo) -> Result<()> {
     Ok(())
 }
 
+// A drifted `main` fails the cycle; any other drifted line only holds its own ref back.
+fn held_lines(repo: &Repo, checks_main: bool) -> Result<BTreeMap<String, String>> {
+    let mut held = BTreeMap::new();
+    for l in if checks_main { repo.list_lines()? } else { Vec::new() } {
+        let name = l.name.clone();
+        if let Err(e) = crate::cmd_net::check_line_record_synced(repo, l) {
+            if name == layr_core::MAIN_LAYER { return Err(e); }
+            held.insert(name, format!("{e:#}"));
+        }
+    }
+    Ok(held)
+}
+
 /// Perform bidirectional continuous sync for one project + one `peer://` remote:
 /// - Pulls new commits/layers first (treating remote 404 "project not found" as empty remote),
 ///   never rewinding ahead local refs and fast-forwarding ONLY clean local lines.
@@ -310,19 +323,7 @@ fn sync_project_with_continuous_remote(repo: &Repo, remote_name: &str, state: &m
         let a = layr_net::compute_allowed_layers(&p, None);
         a.contains("*") || a.contains(layr_core::MAIN_LAYER)
     });
-    // A drifted `main` fails the cycle; any other drifted line only holds its own ref back.
-    let held_lines = || -> Result<BTreeMap<String, String>> {
-        let mut held = BTreeMap::new();
-        for l in if checks_main { repo.list_lines()? } else { Vec::new() } {
-            match repo.check_line_git_head_synced(&l) {
-                Err(e) if l.name == layr_core::MAIN_LAYER => return Err(e),
-                Err(e) => { held.insert(l.name, format!("{e:#}")); }
-                Ok(()) => {}
-            }
-        }
-        Ok(held)
-    };
-    held_lines()?;
+    held_lines(repo, checks_main)?;
     let full = state.last_full.is_none_or(|t| t.elapsed() >= Duration::from_secs(FULL_EXCHANGE_SECS));
     let mut ex = Exchange::default();
     let mut remote_missing_project = false;
@@ -354,7 +355,7 @@ fn sync_project_with_continuous_remote(repo: &Repo, remote_name: &str, state: &m
     let has_local_refs = !repo.list_refs(None, None).unwrap_or_default().is_empty();
     if has_local_refs || !remote_missing_project {
         // Lines drift or recover during the pull: decide after it, and digest exactly what is pushed.
-        let held_why = held_lines()?;
+        let held_why = held_lines(repo, checks_main)?;
         let held: BTreeSet<String> = held_why.keys().cloned().collect();
         // A digest error only costs the skip: push as before.
         let digest = push_snapshot_digest(repo, remote_name, &held).ok();
@@ -446,6 +447,15 @@ mod tests {
 
     #[test]
     fn fast_forward_retries_git_without_another_remote_move() -> Result<()> {
+        retry_fast_forward(false)
+    }
+
+    #[test]
+    fn continuous_sync_recovers_main_after_transient_lock() -> Result<()> {
+        retry_fast_forward(true)
+    }
+
+    fn retry_fast_forward(check_held: bool) -> Result<()> {
         let home = tmp_home("ff-index");
         let repo = Repo::init(&home, "demo")?;
         let main = repo.project_dir.join("lines/main");
@@ -459,8 +469,13 @@ mod tests {
         fs::write(&lock, "busy")?;
         assert!(fast_forward_clean_lines(&repo).is_err());
         assert!(repo.has_pending_workspace_op("main")?);
+        if check_held { assert!(held_lines(&repo, true).is_err()); }
         fs::remove_file(lock)?;
         fs::write(main.join("file"), "later")?;
+        if check_held {
+            assert!(held_lines(&repo, true)?.is_empty());
+            assert!(!repo.has_pending_workspace_op("main")?);
+        }
         fast_forward_clean_lines(&repo)?;
         assert!(!repo.has_pending_workspace_op("main")?);
         repo.check_line_git_head_synced(&repo.get_line("main")?.unwrap())?;

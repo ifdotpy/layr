@@ -3400,6 +3400,7 @@ impl Repo {
         &self, line: &LineRecord, old_heads: &BTreeMap<String, String>, new_oid: &str, op_kind: &str, op_summary: &str,
     ) -> Result<()> {
         let _ws_lock = self.lock_line_workspace(&line.name)?;
+        self.repair_pending_workspace_unlocked(&line.name)?;
         let mut orig = line.clone();
         orig.layer_heads = old_heads.clone();
         self.check_line_git_head_synced(&orig)?;
@@ -4320,6 +4321,10 @@ impl Repo {
         for l in &pre_lines {
             let prev_opt = current_heads_by_line.get(&l.name);
             if prev_opt.is_none_or(|p| p != &l.layer_heads) {
+                // A failed snap already put the new tree on disk. Finish Git before undo uses it as the base.
+                if self.db.query_opt("SELECT 1 FROM lines WHERE name = ?1 AND pending_git_only", [&l.name], |_| Ok(()))?.is_some() {
+                    self.repair_pending_workspace_unlocked(&l.name)?;
+                }
                 let lp = Path::new(&l.path);
                 if !lp.is_absolute() { bail!("refusing undo: line '{}' has ambiguous relative path '{}'", l.name, l.path); }
                 if !l.is_attached && fs::symlink_metadata(lp).is_ok_and(|m| m.file_type().is_symlink()) { bail!("refusing undo into symlinked line path '{}'", lp.display()); }

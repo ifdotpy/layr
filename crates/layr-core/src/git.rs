@@ -1076,6 +1076,10 @@ pub(crate) fn detach_and_delete(dg: &Path, id: &str, branch: &str, old: &str) ->
 
 pub(crate) fn detach_head(dir: &Path, branch: &str, tip: &str, old: Option<&str>) -> Result<()> {
     if old.is_some() { return update_branch_ref_cas(dir, "HEAD", tip, old); }
+    replace_symbolic_head(dir, branch, &GitOid::from_hex(tip)?.to_string())
+}
+
+pub(crate) fn replace_symbolic_head(dir: &Path, branch: &str, value: &str) -> Result<()> {
     // Git rejects a zero-OID CAS against a dangling symref. Hold its actual
     // HEAD lock and compare the symbolic target before replacing it.
     let lock = dir.join("HEAD.lock");
@@ -1085,7 +1089,7 @@ pub(crate) fn detach_head(dir: &Path, branch: &str, tip: &str, old: Option<&str>
         if fs::read_to_string(&head)?.trim().strip_prefix("ref:").map(str::trim) != Some(branch) {
             bail!("Git HEAD moved before detaching {branch}");
         }
-        writeln!(file, "{}", GitOid::from_hex(tip)?)?;
+        writeln!(file, "{value}")?;
         drop(file);
         fs::rename(&lock, head)?;
         Ok(())

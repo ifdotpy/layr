@@ -512,14 +512,17 @@ fn pick_remote(repo: &Repo, remote_opt: Option<String>) -> Result<String> {
         .ok_or_else(|| anyhow!("no remotes configured; pass a remote name or run `layr trust remote add`"))
 }
 
-fn check_line_record_synced(repo: &Repo, line: layr_core::LineRecord) -> Result<Option<layr_core::LineRecord>> {
-    if let Err(e) = repo.check_line_git_head_synced(&line) {
+pub(crate) fn check_line_record_synced(repo: &Repo, line: layr_core::LineRecord) -> Result<Option<layr_core::LineRecord>> {
+    if line.pending_workspace_op {
+        repo.repair_pending_workspace(&line.name)?;
+    } else if let Err(e) = repo.check_line_git_head_synced(&line) {
         if !repo.repair_pending_workspace(&line.name).map_err(|r| anyhow!("{e:#} (repair failed: {r:#})"))? { return Err(e); }
-        let Some(reloaded) = repo.get_line(&line.name)? else { return Ok(None); };
-        repo.check_line_git_head_synced(&reloaded)?;
-        return Ok(Some(reloaded));
+    } else {
+        return Ok(Some(line));
     }
-    Ok(Some(line))
+    let Some(reloaded) = repo.get_line(&line.name)? else { return Ok(None); };
+    repo.check_line_git_head_synced(&reloaded)?;
+    Ok(Some(reloaded))
 }
 
 fn check_line_head_synced(repo: &Repo, line_name: &str) -> Result<Option<layr_core::LineRecord>> {

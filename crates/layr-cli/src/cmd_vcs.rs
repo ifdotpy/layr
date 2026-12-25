@@ -831,7 +831,7 @@ pub(crate) fn execute_land(
         }
     }
     let rev_expr = rev.as_deref().unwrap_or("@");
-    if !extra.preview { repo.repair_pending_workspace(rev.as_deref().unwrap_or(&line))?; }
+    if !extra.preview { repo.repair_pending_workspace(Repo::rev_line_name(Some(&line), rev_expr))?; }
     if queue {
         let check_queue_range = |target_ref_name: &str, head_oid: &str| -> Result<()> {
             let target_oid = repo.get_ref("main", target_ref_name)?.map(|r| r.target_oid);
@@ -1607,7 +1607,10 @@ fn create_live_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, Str
         }
     })();
     if let Err(e) = result {
-        if !host_try_unmount_line(&repo.home, &repo.project, &line.name).unwrap_or(false) { owned.disarm(); }
+        if !host_try_unmount_line(&repo.home, &repo.project, &line.name).unwrap_or(false) {
+            owned.disarm();
+            repo.abandon_fuse_git(&line).with_context(|| format!("{e:#}; could not release {}", git.display()))?;
+        }
         return Err(e);
     }
     owned.disarm();

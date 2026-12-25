@@ -469,3 +469,114 @@ fn gc_marks_private_worktree_refs() -> anyhow::Result<()> {
     assert!(!repo.pool.has_git(&garbage));
     Ok(())
 }
+
+fn interrupted_snap(sb: &Sandbox, repo: &Repo, dir: &Path, lock: &Path) -> anyhow::Result<()> {
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    let before = git(dir, &["rev-parse", "HEAD"]);
+    fs::write(dir.join("seed"), "snapped")?;
+    fs::write(lock, "busy")?;
+    let err = layr_err(sb.home(), Some(dir), &["snap", "-m", "locked"]);
+    fs::remove_file(lock)?;
+    assert!(repo.has_pending_workspace_op(name)?, "{err:?}");
+    assert_ne!(repo.get_line(name)?.unwrap().layer_heads["main"], before);
+    assert_eq!(git(dir, &["rev-parse", "HEAD"]), before);
+    Ok(())
+}
+
+fn undo_interrupted_snap(packed: bool) -> anyhow::Result<()> {
+    let (sb, repo, main) = setup("undo-locked", false);
+    let base = git(&main, &["rev-parse", "HEAD"]);
+    let packed_lock = repo.common_git().join("packed-refs.lock");
+    let lock = if packed {
+        git(&main, &["pack-refs", "--all"]);
+        // Some Git versions write a loose ref without taking packed-refs.lock.
+        // Lock the common HEAD too so publication always fails after read-tree.
+        fs::write(&packed_lock, "busy")?;
+        repo.common_git().join("HEAD.lock")
+    } else { resolve_line_git_dir(&main)?.join("index.lock") };
+    interrupted_snap(&sb, &repo, &main, &lock)?;
+    if packed { fs::remove_file(packed_lock)?; }
+    assert_eq!(git(&main, &["show", ":seed"]), if packed { "snapped" } else { "base" });
+    layr_ok(sb.home(), Some(&main), &["undo"]);
+    assert_eq!(fs::read_to_string(main.join("seed"))?, "base");
+    assert_eq!(git(&main, &["rev-parse", "HEAD"]), base);
+    assert_eq!(repo.get_line("main")?.unwrap().layer_heads["main"], base);
+    assert_eq!(git(&main, &["show", ":seed"]), "base");
+    assert!(!repo.has_pending_workspace_op("main")?);
+    Ok(())
+}
+
+#[test]
+fn undo_after_index_lock_restores_disk_and_git() -> anyhow::Result<()> {
+    undo_interrupted_snap(false)
+}
+
+#[test]
+fn undo_after_packed_refs_lock_restores_disk_and_git() -> anyhow::Result<()> {
+    undo_interrupted_snap(true)
+}
+
+fn pending_work() -> anyhow::Result<(Sandbox, Repo, PathBuf, PathBuf)> {
+    let (sb, repo, main) = setup("pending-work", false);
+    let work = PathBuf::from(repo.line_new("work", None, None)?.path);
+    fs::write(main.join("upstream"), "main")?;
+    layr_ok(sb.home(), Some(&main), &["snap", "-m", "upstream"]);
+    interrupted_snap(&sb, &repo, &work, &resolve_line_git_dir(&work)?.join("index.lock"))?;
+    Ok((sb, repo, main, work))
+}
+
+fn land_pending(rev: &str) -> anyhow::Result<()> {
+    let (sb, repo, main, work) = pending_work()?;
+    layr_ok(sb.home(), Some(&work), &["land", rev, "--target", "main"]);
+    assert!(!repo.has_pending_workspace_op("work")?);
+    assert_eq!(git(&work, &["show", "HEAD:seed"]), "snapped");
+    assert_eq!(git(&main, &["show", "HEAD:seed"]), "snapped");
+    Ok(())
+}
+
+#[test]
+fn land_at_repairs_pending_source() -> anyhow::Result<()> {
+    land_pending("@")
+}
+
+#[test]
+fn land_full_ref_repairs_pending_source() -> anyhow::Result<()> {
+    land_pending("refs/heads/work")
+}
+
+#[test]
+fn rebase_repairs_pending_work() -> anyhow::Result<()> {
+    let (sb, repo, _, work) = pending_work()?;
+    layr_ok(sb.home(), Some(&work), &["git", "rebase", "main"]);
+    assert!(!repo.has_pending_workspace_op("work")?);
+    assert_eq!(git(&work, &["show", "HEAD:upstream"]), "main");
+    assert_eq!(git(&work, &["show", "HEAD:seed"]), "snapped");
+    Ok(())
+}
+
+#[test]
+fn revert_repairs_pending_work() -> anyhow::Result<()> {
+    let (sb, repo, _, work) = pending_work()?;
+    layr_ok(sb.home(), Some(&work), &["git", "revert", "@"]);
+    assert!(!repo.has_pending_workspace_op("work")?);
+    assert_eq!(git(&work, &["show", "HEAD:seed"]), "base");
+    assert_eq!(fs::read_to_string(work.join("seed"))?, "base");
+    Ok(())
+}
+
+#[test]
+fn close_repairs_pending_work() -> anyhow::Result<()> {
+    let (sb, repo, main, _) = pending_work()?;
+    layr_ok(sb.home(), Some(&main), &["close", "work"]);
+    assert!(repo.get_line("work")?.is_none());
+    repo.line_new("work", None, None)?;
+    Ok(())
+}
+
+#[test]
+fn filtered_cache_paths_leave_worktree_excludes_disabled() -> anyhow::Result<()> {
+    let (_sb, _, main) = setup("filtered-excludes", false);
+    layr_core::git_remotes::sync_git_info_exclude(&resolve_line_git_dir(&main)?, &["", "./", "bad\nrule"])?;
+    assert!(!git(&main, &["config", "--worktree", "--list"]).contains("core.excludesfile="));
+    Ok(())
+}

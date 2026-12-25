@@ -306,16 +306,25 @@ impl Repo {
         if !fs::symlink_metadata(&head).is_ok_and(|m| m.is_file()) { bail!("{} is not a plain file", head.display()); }
         if self.shared_git() {
             let root = dir.canonicalize()?;
-            for entry in fs::read_dir(self.common_git().join("worktrees"))? {
-                let entry = entry?;
-                if !entry.file_type()?.is_dir() || entry.path() == dg { continue; }
-                let back = entry.path().join("gitdir");
+            let entries = fs::read_dir(self.common_git().join("worktrees"))?;
+            crate::git_store::visit_worktrees(entries, Some(&dg), |other| {
+                let back = other.join("gitdir");
                 if !back.symlink_metadata()?.is_file() { bail!("invalid linked worktree {}", back.display()); }
-                let location = entry.path().join(fs::read_to_string(back)?.trim());
-                if location.starts_with(dir) || location.canonicalize().is_ok_and(|p| p.starts_with(&root)) {
-                    bail!("it has linked Git worktrees in {}", entry.path().display());
+                let location = other.join(fs::read_to_string(back)?.trim());
+                // An offline checkout can lack even the parent of .git. Resolve its nearest existing ancestor.
+                let mut inside = location.starts_with(dir) || location.starts_with(&root);
+                if !inside {
+                    for path in location.ancestors() {
+                        match path.canonicalize() {
+                            Ok(p) => { inside = p.starts_with(&root); break; }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
                 }
-            }
+                if inside { bail!("it has linked Git worktrees in {}", other.display()); }
+                Ok(())
+            })?;
         }
         match fs::read_dir(dg.join("worktrees")) {
             Ok(mut rd) => if rd.next().is_some() { bail!("it has linked Git worktrees in {}", dg.join("worktrees").display()); },

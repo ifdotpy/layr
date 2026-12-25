@@ -629,18 +629,22 @@ impl Repo {
             || !t.parent().and_then(|p| p.canonicalize().ok()).zip(expected.parent().and_then(|p| p.canonicalize().ok())).is_some_and(|(a, b)| a == b)
     }
 
-    /// If `rev` targets a line (including parent-suffix expressions like `@~1`, `feat ^`, or
-    /// `refs/heads/<line>`), verify its native Git `HEAD` has not drifted from Layr's `main` head.
-    pub fn check_rev_git_head_synced(&self, line_context: Option<&str>, rev: &str) -> Result<()> {
+    pub fn rev_line_name<'a>(line_context: Option<&'a str>, rev: &'a str) -> &'a str {
         let mut base = rev.trim();
         while let Some((b, _)) = crate::history::split_parent_suffix(base) {
             base = b.trim();
         }
-        let target = if matches!(base, "@" | "HEAD" | "head") {
+        if matches!(base, "@" | "HEAD" | "head") {
             line_context.unwrap_or(crate::layer::MAIN_LAYER)
         } else {
             base.strip_prefix("refs/heads/").unwrap_or(base)
-        };
+        }
+    }
+
+    /// If `rev` targets a line (including parent-suffix expressions like `@~1`, `feat ^`, or
+    /// `refs/heads/<line>`), verify its native Git `HEAD` has not drifted from Layr's `main` head.
+    pub fn check_rev_git_head_synced(&self, line_context: Option<&str>, rev: &str) -> Result<()> {
+        let target = Self::rev_line_name(line_context, rev);
         if let Some(lr) = self.get_line(target)? {
             self.check_line_git_head_synced(&lr)?;
         }
@@ -750,6 +754,7 @@ impl Repo {
 
     pub fn check_line_clean_for_delete_unlocked(&self, name: &str) -> Result<()> {
         if name == crate::layer::MAIN_LAYER { bail!("cannot delete primary line 'main'"); }
+        self.repair_pending_workspace_unlocked(name)?;
         let line = self.get_line(name)?.ok_or_else(|| anyhow!("line '{name}' not found"))?;
         let (changes, _) = self.status_fast_native(&line)?;
         if changes.values().any(|v| !v.is_empty()) {

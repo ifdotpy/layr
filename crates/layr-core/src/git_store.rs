@@ -209,6 +209,22 @@ impl Repo {
         Ok(dir)
     }
 
+    /// A failed mount may still use the backing files. Release only its unpublished branch.
+    pub fn abandon_fuse_git(&self, line: &LineRecord) -> Result<()> {
+        if !self.shared_git() { return Ok(()); }
+        let dir = self.registration_path(line)?;
+        plain_dir(&dir)?;
+        let branch = Self::line_attached_ref(line);
+        let head = dir.join("HEAD");
+        if !head.symlink_metadata()?.is_file() { bail!("invalid worktree HEAD"); }
+        if parse_worktree_head(&fs::read_to_string(head)?)?.is_none() { return Ok(()); }
+        if let Some(tip) = line.layer_heads.get("main") {
+            git::detach_head(&dir, &branch, tip, None)
+        } else {
+            git::replace_symbolic_head(&dir, &branch, &format!("ref: refs/layr/unborn/{}", line.storage_key()))
+        }
+    }
+
     /// Publish only once preparation, copy verification and SQLite constraints
     /// have succeeded. A failed fork must never claim a branch on a retry.
     pub(crate) fn publish_new_branch(&self, line: &LineRecord) -> Result<bool> {
@@ -338,22 +354,33 @@ fn worktree_heads(common: &Path, owner: Option<&Path>) -> Result<Vec<(PathBuf, S
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(heads),
         Err(e) => return Err(e.into()),
     };
+    visit_worktrees(entries, owner, |dir| {
+        let path = dir.join("HEAD");
+        if !path.symlink_metadata()?.is_file() { bail!("invalid worktree registration"); }
+        if let Some(head) = parse_worktree_head(&fs::read_to_string(path)?)? {
+            heads.push((dir.to_owned(), head.to_owned()));
+        }
+        Ok(())
+    })?;
+    Ok(heads)
+}
+
+/// Closing a sibling can remove its registration between read_dir and any file read.
+pub(crate) fn visit_worktrees(entries: fs::ReadDir, owner: Option<&Path>, mut inspect: impl FnMut(&Path) -> Result<()>) -> Result<()> {
     for entry in entries {
         let dir = entry?.path();
         if Some(dir.as_path()) == owner { continue; }
-        let read = || -> Result<Option<String>> {
+        let mut read = || -> Result<()> {
             let meta = dir.symlink_metadata()?;
-            if meta.is_file() && dir.ends_with(".DS_Store") { return Ok(None); }
-            if !meta.is_dir() || !dir.join("HEAD").symlink_metadata()?.is_file() { bail!("invalid worktree registration"); }
-            Ok(parse_worktree_head(&fs::read_to_string(dir.join("HEAD"))?)?.map(str::to_owned))
+            if meta.is_file() && dir.ends_with(".DS_Store") { return Ok(()); }
+            if !meta.is_dir() { bail!("invalid worktree registration"); }
+            inspect(&dir)
         };
-        match read() {
-            Ok(Some(head)) => heads.push((dir, head)),
-            Ok(None) => {}
-            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                && !dir.try_exists()? => continue,
-            Err(e) => return Err(e.context(format!("inspect worktree {}", dir.display()))),
+        if let Err(e) = read() {
+            if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                && !dir.try_exists()? { continue; }
+            return Err(e.context(format!("inspect worktree {}", dir.display())));
         }
     }
-    Ok(heads)
+    Ok(())
 }

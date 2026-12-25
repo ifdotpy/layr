@@ -254,16 +254,16 @@ pub fn sync_git_info_exclude<S: AsRef<str>>(dot_git_dir: &Path, paths: &[S]) -> 
         else { user.extend_from_slice(line); }
     }
     if end.is_some() { bail!("unterminated exclude block in {}", path.display()); }
-    let enable = !paths.is_empty() || user.iter().any(|b| !b.is_ascii_whitespace());
+    let entries: std::collections::BTreeSet<String> = paths.iter().filter_map(|raw| {
+        let p = raw.as_ref().trim_matches('/').trim_start_matches("./").trim_matches('/');
+        (!p.is_empty() && p != "." && !p.contains(['\n', '\r'])).then(|| format!("/{}\n", p.replace('\\', "\\\\").replace('*', "\\*").replace('?', "\\?").replace('[', "\\[").replace(' ', "\\ ")))
+    }).collect();
+    let enable = !entries.is_empty() || user.iter().any(|b| !b.is_ascii_whitespace());
     if linked && enable {
         let mut rules = inherited_excludes(dot_git_dir, &path)?;
         rules.append(&mut user);
         user = rules;
     }
-    let entries: std::collections::BTreeSet<String> = paths.iter().filter_map(|raw| {
-        let p = raw.as_ref().trim_matches('/').trim_start_matches("./").trim_matches('/');
-        (!p.is_empty() && !p.contains(['\n', '\r'])).then(|| format!("/{}\n", p.replace('\\', "\\\\").replace('*', "\\*").replace('?', "\\?").replace('[', "\\[").replace(' ', "\\ ")))
-    }).collect();
     if !entries.is_empty() {
         if !user.is_empty() && !user.ends_with(b"\n") { user.push(b'\n'); }
         user.extend_from_slice(EXCLUDE_START.as_bytes()); user.push(b'\n');

@@ -59,6 +59,109 @@ mod tests {
     }
 
     #[test]
+    fn worktree_scan_ignores_only_vanished_registrations() -> anyhow::Result<()> {
+        let home = tmp_home("scan-close");
+        let dir = home.join("closing");
+        fs::create_dir(&dir)?;
+        let scan = |close: bool| crate::git_store::visit_worktrees(fs::read_dir(&home)?, None, |path| {
+            if close { fs::remove_dir(path)?; }
+            fs::read_to_string(path.join("gitdir"))?;
+            Ok(())
+        });
+        assert!(scan(false).is_err());
+        scan(true)?;
+        assert!(!dir.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_live_registration_releases_branch_without_removing_git() -> anyhow::Result<()> {
+        let home = tmp_home("failed-live");
+        let repo = Repo::init(&home, "demo")?;
+        for name in ["empty", "work"] {
+            if name == "work" {
+                fs::write(repo.project_dir.join("lines/main/file"), "base")?;
+                snap_msg(&repo, "main", "base");
+            }
+            let mut line = repo.get_line("main")?.unwrap();
+            line.name = name.into();
+            line.path = home.join(name).display().to_string();
+            line.mount_kind = "fuse".into();
+            line.storage_id = Some(Repo::new_line_storage_id());
+            let branch = format!("refs/heads/{name}");
+            line.attached_ref = Some(branch.clone());
+            let dir = repo.prepare_fuse_git(&line)?;
+            assert!(repo.check_branch_owner(&branch, None).is_err());
+            repo.abandon_fuse_git(&line)?;
+            assert!(dir.join("locked").is_file());
+            if let Some(tip) = line.layer_heads.get("main") {
+                assert_eq!(fs::read_to_string(dir.join("HEAD"))?.trim(), tip);
+            }
+            repo.check_branch_owner(&branch, None)?;
+            repo.line_new(name, None, None)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn head_transition_repairs_interrupted_snap_under_lock() -> anyhow::Result<()> {
+        let home = tmp_home("head-transition");
+        let repo = Repo::init(&home, "demo")?;
+        let main = repo.project_dir.join("lines/main");
+        fs::write(main.join("seed"), "base")?;
+        snap_msg(&repo, "main", "base");
+        let lock = resolve_line_git_dir(&main)?.join("index.lock");
+        fs::write(&lock, "busy")?;
+        fs::write(main.join("seed"), "snapped")?;
+        assert!(repo.commit("main", CommitOptions { message: "snap".into(), ..Default::default() }).is_err());
+        fs::remove_file(lock)?;
+        assert!(repo.has_pending_workspace_op("main")?);
+        let mut line = repo.get_line("main")?.unwrap();
+        let old = line.layer_heads.clone();
+        let parent = repo.get_commit(&old["main"])?.unwrap().parents[0].clone();
+        line.layer_heads.insert("main".into(), parent.clone());
+        repo.apply_line_main_head_with_op(&line, &old, &parent, "rebase", "move head")?;
+        assert!(!repo.has_pending_workspace_op("main")?);
+        assert_eq!(fs::read_to_string(main.join("seed"))?, "base");
+        repo.check_line_git_head_synced(&repo.get_line("main")?.unwrap())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_rejects_symlink_registration_but_accepts_finder_metadata() -> anyhow::Result<()> {
+        let home = tmp_home("archive-registration");
+        let repo = Repo::init(&home, "demo")?;
+        repo.line_new("work", None, None)?;
+        let registrations = repo.common_git().join("worktrees");
+        fs::write(registrations.join(".DS_Store"), "metadata")?;
+        let link = registrations.join("foreign");
+        std::os::unix::fs::symlink(&home, &link)?;
+        let error = repo.line_archive("work", None, None).unwrap_err();
+        assert!(error.to_string().contains("invalid worktree registration"), "{error:#}");
+        fs::remove_file(link)?;
+        repo.line_archive("work", None, None)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_rejects_absent_gitfile_under_aliased_workspace() -> anyhow::Result<()> {
+        let home = tmp_home("archive-alias");
+        let repo = Repo::init(&home, "demo")?;
+        let work = repo.line_new("work", None, None)?;
+        let alias = home.join("alias");
+        std::os::unix::fs::symlink(&work.path, &alias)?;
+        let dir = repo.common_git().join("worktrees/foreign");
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("HEAD"), "ref: refs/heads/foreign\n")?;
+        fs::write(dir.join("gitdir"), format!("{}/absent/.git\n", alias.display()))?;
+        let error = repo.line_archive("work", None, None).unwrap_err();
+        assert!(error.to_string().contains("linked Git worktrees"), "{error:#}");
+        assert!(repo.get_line("work")?.is_some());
+        Ok(())
+    }
+
+    #[test]
     fn worktree_ownership_handles_finder_files_and_compact_symrefs() -> anyhow::Result<()> {
         let home = tmp_home("compact-ref");
         let repo = Repo::init(&home, "demo")?;
