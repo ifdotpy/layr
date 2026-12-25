@@ -57,23 +57,40 @@ fn non_main_layers_match(a: &LineRecord, b: &LineRecord) -> bool {
 }
 
 /// Resolve a relative symlink inside `root` without leaving `root`. Walks every path component
-/// (including chained intermediate directory symlinks) up to 32 symlink expansions and rejects
-/// absolute links, parent escapes, and cycles.
+/// in POSIX kernel order (without lexical `..` folding before symlink expansion) up to 32 symlink
+/// expansions and rejects absolute links, parent escapes, cycles, and unreadable metadata.
 fn verify_symlink_contained(root: &Path, rel_link: &Path) -> Result<()> {
-    let mut pending: VecDeque<std::ffi::OsString> = rel_link
+    enum Step {
+        Normal(std::ffi::OsString),
+        Parent,
+    }
+    let mut pending: VecDeque<Step> = rel_link
         .components()
         .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_os_string()),
+            Component::Normal(s) => Some(Step::Normal(s.to_os_string())),
             _ => None,
         })
         .collect();
     let mut resolved: Vec<std::ffi::OsString> = Vec::new();
     let mut hops = 0usize;
-    while let Some(seg) = pending.pop_front() {
+    while let Some(step) = pending.pop_front() {
+        let seg = match step {
+            Step::Parent => {
+                if resolved.pop().is_none() {
+                    bail!("unsafe symlink escaping cache root: {}", rel_link.display());
+                }
+                continue;
+            }
+            Step::Normal(s) => s,
+        };
         resolved.push(seg);
         let mut cur_rel = PathBuf::new();
         for part in &resolved { cur_rel.push(part); }
-        let Ok(m) = fs::symlink_metadata(root.join(&cur_rel)) else { continue };
+        let m = match fs::symlink_metadata(root.join(&cur_rel)) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("symlink_metadata {}", cur_rel.display())),
+        };
         if !m.file_type().is_symlink() { continue; }
         hops += 1;
         if hops > 32 {
@@ -85,16 +102,12 @@ fn verify_symlink_contained(root: &Path, rel_link: &Path) -> Result<()> {
             bail!("unsafe absolute symlink in cache: {} -> {}", cur_rel.display(), target.display());
         }
         resolved.pop();
-        let mut expanded: Vec<std::ffi::OsString> = Vec::new();
+        let mut expanded: Vec<Step> = Vec::new();
         for comp in target.components() {
             match comp {
                 Component::CurDir => {}
-                Component::ParentDir => {
-                    if expanded.pop().is_none() && resolved.pop().is_none() {
-                        bail!("unsafe symlink escaping cache root: {} -> {}", cur_rel.display(), target.display());
-                    }
-                }
-                Component::Normal(s) => expanded.push(s.to_os_string()),
+                Component::ParentDir => expanded.push(Step::Parent),
+                Component::Normal(s) => expanded.push(Step::Normal(s.to_os_string())),
                 Component::RootDir | Component::Prefix(_) => {
                     bail!("unsafe absolute symlink in cache: {} -> {}", cur_rel.display(), target.display());
                 }
@@ -243,7 +256,7 @@ fn transfer_live_cache(
         if !unmarked && !meta.adapter.is_empty() && adapter_for_name(&meta.adapter).name() != handler.name() {
             bail!("adapter_mismatch: donor cache adapter '{}' does not match '{}'", meta.adapter, decl.adapter);
         }
-        if !unmarked && uses_mtime && (meta.version != ORIGIN_VERSION || (meta.commit().is_some() && meta.obligations.is_none())) {
+        if !unmarked && uses_mtime && (meta.version != ORIGIN_VERSION || meta.obligations.is_none()) {
             bail!("degraded: donor cache has unknown build history");
         }
         if handler.evidence() == Evidence::Install {

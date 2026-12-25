@@ -113,6 +113,7 @@ fn noop_adapter_donor_adoption_preserves_readonly_mtimes_and_isolates() {
     assert!(repo.sweep_trash() > 0, "trash sweep must clean 0555 subdirs");
 }
 
+#[cfg(unix)]
 #[test]
 fn promote_landed_caches_promotes_cleanly_and_fails_closed_on_corrupt_source() {
     let home = tmp_dir("promote-land");
@@ -434,6 +435,23 @@ fn symlink_escape_rejected_and_internal_relative_symlink_allowed() {
             .is_none(),
         "chained symlink escaping cache root must be rejected"
     );
+    fs::remove_file(sdk.join("indirect")).unwrap();
+    fs::remove_file(sdk.join("b/c")).unwrap();
+    fs::remove_file(sdk.join("a")).unwrap();
+    fs::remove_dir(sdk.join("b")).unwrap();
+
+    // 4b. POSIX symlink-then-`..` escape (`a/b/c/up -> ../../..` + `a/b/c/escape -> up/../outside`)
+    // must be rejected (must not lexically collapse `up/..` before expanding `up`).
+    fs::create_dir_all(sdk.join("a/b/c")).unwrap();
+    symlink("../../..", sdk.join("a/b/c/up")).unwrap();
+    symlink("up/../outside", sdk.join("a/b/c/escape")).unwrap();
+    let mut batch4b = RestoreBatch::for_snapshot(&child_rel);
+    assert!(
+        CacheManager::adopt_from_donor_lines(&repo, &child_rel, Some("main"), "sdk", &decl, false, false, &mut batch4b)
+            .unwrap()
+            .is_none(),
+        "POSIX symlink-then-parent escape (`up/../outside`) must be rejected"
+    );
 
     // 5. Symlink entry under `caches/_unpacked/` must NEVER be followed or deleted by `gc_unreachable`.
     let outside_dir = home.join("outside-unpacked-target");
@@ -622,6 +640,7 @@ fn gc_unreachable_dry_run_creates_zero_files_on_disk() {
     assert_eq!(rep.removed_orphan_work_slots, 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn cache_save_succeeds_after_adopting_unmarked_cache() {
     let home = tmp_dir("save-after-adopt");

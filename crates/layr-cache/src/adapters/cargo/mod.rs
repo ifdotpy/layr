@@ -127,8 +127,12 @@ impl CacheAdapter for CargoAdapter {
 
     fn is_build_active(&self, cache_dir: &Path) -> bool {
         let lock_path = cache_dir.join(".cargo-lock");
-        let Ok(meta) = fs::symlink_metadata(&lock_path) else { return false };
-        if !meta.is_file() { return false; }
+        match fs::symlink_metadata(&lock_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+            Ok(meta) if !meta.is_file() => return true,
+            Ok(_) => {}
+        }
         let mut opts = fs::OpenOptions::new();
         opts.read(true).write(true);
         #[cfg(unix)]
@@ -137,8 +141,9 @@ impl CacheAdapter for CargoAdapter {
             opts.custom_flags(libc::O_NOFOLLOW);
         }
         match opts.open(&lock_path) {
-            Ok(f) => matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock)),
-            Err(_) => false,
+            Ok(f) => f.try_lock().is_err(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
         }
     }
 
