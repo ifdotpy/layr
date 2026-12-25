@@ -415,7 +415,7 @@ pub(super) fn collect_cargo_unit_roots(
     wctx: &WatchCtx<'_>,
     cache_dir: &Path,
     work: &[(PathBuf, CargoFileKind)],
-    fp_by_profile_hash: &HashMap<(PathBuf, String), Option<PathBuf>>,
+    fp_by_profile_hash: &HashMap<(PathBuf, String), Vec<PathBuf>>,
 ) -> HashMap<PathBuf, PkgRoot> {
     let Some(canon_root) = wctx.canon_root else { return HashMap::new() };
     let ws_base = wctx.ws_rel.map_or_else(|| wctx.root.to_path_buf(), |w| wctx.root.join(w));
