@@ -3940,5 +3940,10 @@ url = "git://example.com/repo.git"
         assert!(!repo.vfs_offline(&line), "missing mirror must still count as online");
         std::os::unix::fs::symlink(&moved, &mirror).unwrap();
         assert!(repo.vfs_offline(&line), "mirror that is a symlink must be offline");
+        // `file_name()`/`parent()` ignore a trailing `/` or `/.`, but lstat on that spelling follows the final symlink.
+        for suffix in ["/", "/."] {
+            relink(Path::new(&format!("{}{suffix}", mirror.display())));
+            assert!(repo.vfs_offline(&line), "symlinked mirror linked as `{suffix}` must be offline");
+        }
     }
 }

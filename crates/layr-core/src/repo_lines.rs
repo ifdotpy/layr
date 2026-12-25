@@ -475,7 +475,7 @@ impl Repo {
         // so compare the link's directory by identity. The name must be this line's mirror, and the mirror must not
         // be a symlink (refresh writes through it); a missing mirror still counts as online.
         let Ok(t) = fs::read_link(root.join(".git")).map(|t| root.join(t)) else { return true; };
-        t.file_name().is_none_or(|n| *n != *format!("{}.git", line.storage_key())) || fs::symlink_metadata(&t).is_ok_and(|m| m.file_type().is_symlink())
+        t.file_name().is_none_or(|n| *n != *format!("{}.git", line.storage_key()) || fs::symlink_metadata(git.join(n)).is_ok_and(|m| m.file_type().is_symlink()))
             || t.parent().and_then(|p| fs::canonicalize(p).ok()).as_ref() != Some(&git)
     }
 
