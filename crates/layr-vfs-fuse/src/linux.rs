@@ -1697,7 +1697,17 @@ mod tests {
 
     /// Check whether `/dev/fuse` is accessible and `fusermount3`/`fusermount` (or root mount)
     /// is available in this test environment.
+    /// A strict test profile that requires the FUSE backend (`--profile ci-fuse`) fails here
+    /// instead of skipping the test.
     fn fuse_mount_available() -> bool {
+        let available = fuse_mount_probe();
+        if !available && layr_testkit::TestConfig::current().requires_backend(layr_testkit::Backend::Fuse) {
+            panic!("backend 'fuse' is required by strict test configuration but /dev/fuse or fusermount3 is unavailable");
+        }
+        available
+    }
+
+    fn fuse_mount_probe() -> bool {
         if !crate::fuse_direct_io_mmap_available() { return false; }
         if OpenOptions::new()
             .read(true)

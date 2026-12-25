@@ -1,13 +1,11 @@
 use std::fs;
-use std::path::Path;
 use std::process::Command;
 use crate::support::{assert_ok, layr_bin, layr_ok, run_layr, tmp_dir};
 
 #[cfg(target_os = "linux")]
 #[test]
 fn cli_live_host_fuse3_mount_checkpoint_fork_overlap_fsmonitor_and_run() {
-    if !Path::new("/dev/fuse").exists() {
-        eprintln!("skipping live FUSE3 CLI test: /dev/fuse missing");
+    if !layr_testkit::Backend::Fuse.require_or_skip() {
         return;
     }
 

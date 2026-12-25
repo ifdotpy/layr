@@ -1475,6 +1475,7 @@ dependencies = [
  "anyhow",
  "fuser",
  "layr-objects",
+ "layr-testkit",
  "layr-vfs-core",
  "libc",
  "rand",

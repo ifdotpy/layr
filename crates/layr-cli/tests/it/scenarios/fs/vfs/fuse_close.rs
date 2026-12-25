@@ -80,9 +80,7 @@ impl Drop for TmpHome {
 #[test]
 #[cfg(target_os = "linux")]
 fn dead_host_force_close_detaches_enotconn_mount_and_core_guard_blocks_raw_delete() -> Result<()> {
-    if !Path::new("/dev/fuse").exists()
-        || !Command::new("fusermount3").arg("-V").output().is_ok_and(|o| o.status.success())
-    {
+    if !layr_testkit::Backend::Fuse.require_or_skip() {
         return Ok(());
     }
     let home = TmpHome::new("dead-host");
