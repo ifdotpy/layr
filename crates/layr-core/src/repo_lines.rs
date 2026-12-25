@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 
 impl Repo {
     pub(crate) const LINE_COLS: &'static str =
-        "name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, storage_id, is_attached, created_at";
+        "name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, storage_id, is_attached, created_at, write_activity_at,
+         write_activity_gen, pending_from_heads_json IS NOT NULL";
 
     pub(crate) fn line_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LineRecord> {
         Ok(LineRecord {
@@ -27,7 +28,47 @@ impl Repo {
             dirty_paths: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
             unlanded_paths: Vec::new(),
             storage_id: r.get(8)?, is_attached: r.get::<_, i64>(9)? != 0, created_at: r.get(10)?,
+            write_activity: WriteActivity::from_db(r.get(11)?), write_activity_gen: r.get(12)?, pending_workspace_op: r.get(13)?,
         })
+    }
+
+    /// The write activity of `dirty`, a native line's uncommitted paths against its heads: their
+    /// newest write time (`0` for none), or untrusted.
+    pub(crate) fn dirty_write_activity<'a>(root: &Path, dirty: impl IntoIterator<Item = &'a String>) -> WriteActivity {
+        let mut probe = crate::repo_merge::WorkspaceProbe::default();
+        for rel in dirty {
+            // A symlinked parent would lead the stat out of the workspace, to an unrelated time.
+            if Self::ensure_no_symlink_ancestors(root, rel).is_err() { probe.uncertain_dirty = true; continue; }
+            let full = root.join(rel);
+            match full.symlink_metadata() {
+                Ok(m) => probe.note_meta(root, &m),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => probe.note_closest_ancestor(root, &full),
+                Err(_) => probe.uncertain_dirty = true,
+            }
+        }
+        if probe.uncertain_dirty { WriteActivity::Untrusted } else { WriteActivity::Recorded(probe.latest_dirty_mtime) }
+    }
+
+    /// Store a scan's `at` only if the line still has the generation, heads and record the scan
+    /// started from, so a slow scan never replaces a newer record or hides a layr write that came
+    /// after it, and no workspace operation is half done.
+    pub(crate) fn record_write_activity_tx(tx: &rusqlite::Transaction<'_>, line: &LineRecord, at: WriteActivity) -> Result<()> {
+        tx.execute("UPDATE lines SET write_activity_at = ?1, write_activity_gen = write_activity_gen + 1 WHERE name = ?2
+                    AND write_activity_gen = ?3 AND layer_heads_json = ?4 AND write_activity_at IS ?5 AND pending_from_heads_json IS NULL",
+            params![at.to_db(), line.name, line.write_activity_gen, serde_json::to_string(&line.layer_heads)?, line.write_activity.to_db()])?;
+        Ok(())
+    }
+
+    /// Record that layr itself writes uncommitted files into native `line` (stash pop, rollback): call
+    /// it before the first write and again after the last. An untrusted or unrecorded line stays so
+    /// (only its own scan can trust its other files), and a newer record is kept. The generation
+    /// always grows, so a scan that started before this call cannot record its result.
+    pub fn note_workspace_write_tx(tx: &rusqlite::Transaction<'_>, line: &str) -> Result<()> {
+        tx.execute("UPDATE lines SET write_activity_at = CASE WHEN write_activity_at IS NULL OR write_activity_at < 0
+                    THEN write_activity_at ELSE MAX(write_activity_at, ?1) END, write_activity_gen = write_activity_gen + 1
+                    WHERE name = ?2 AND mount_kind = 'native'",
+            params![now_unix(), line])?;
+        Ok(())
     }
 
     pub fn new_line_storage_id() -> String { format!("-{}", uuid::Uuid::now_v7().simple()) }
@@ -313,11 +354,15 @@ impl Repo {
             }
             (path, existing)
         } else { (self.create_line_dir(name)?, false) };
-        let rec = LineRecord {
+        let mut rec = LineRecord {
             name: name.into(), path: path.to_string_lossy().into_owned(), mount_kind: "native".into(),
             layer_heads: heads, active_epoch: source.map_or(0, |s| s.active_epoch), attached_ref: Some(format!("refs/heads/{name}")),
             change_id: new_change_id(), dirty_paths: Vec::new(), unlanded_paths: Vec::new(),
             storage_id: Some(Self::new_line_storage_id()), is_attached: attach.is_some(), created_at: now_unix(),
+            // A new line from a commit is clean. A fork copies uncommitted files that no scan has
+            // checked (`sys sweep` records it). A run input sets it from its scan below.
+            write_activity: if source.is_none() && work.is_none() { WriteActivity::Recorded(0) } else { WriteActivity::Unrecorded },
+            write_activity_gen: 0, pending_workspace_op: false,
         };
         let owned = Self::pin_directory(&path)?;
         if !path.symlink_metadata()?.is_dir() || fs::read_dir(&path)?.next().is_some() {
@@ -352,8 +397,9 @@ impl Repo {
                 }
                 seeds = Some(found);
             }
-            if let Some(entries) = restored && !self.work_files_match(&rec, &entries)? {
-                bail!("input_changed: workspace no longer matches the recorded input");
+            if let Some(entries) = restored {
+                let scan = self.work_files_match(&rec, &entries)?.context("input_changed: workspace no longer matches the recorded input")?;
+                rec.write_activity = Self::dirty_write_activity(Path::new(&rec.path), &scan.dirty);
             }
             if owned.is_some() && !Self::is_pinned(&path, &owned) { bail!("input_changed: workspace directory replaced"); }
             self.persist_new_line_op(kind, &summary, &rec)?;

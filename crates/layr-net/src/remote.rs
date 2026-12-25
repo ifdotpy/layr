@@ -538,7 +538,7 @@ pub fn sync_pull_git_layers(
                     let mut cur: BTreeMap<String, String> = serde_json::from_str(&cur_json).unwrap_or_default();
                     for (lname, oid) in &applied { cur.insert(lname.clone(), oid.clone()); }
                     tx.execute(
-                        "UPDATE lines SET layer_heads_json = ?1, pending_from_heads_json = COALESCE(pending_from_heads_json, ?2) WHERE name = ?3",
+                        "UPDATE lines SET layer_heads_json = ?1, pending_from_heads_json = COALESCE(pending_from_heads_json, ?2), write_activity_gen = write_activity_gen + 1 WHERE name = ?3",
                         rusqlite::params![serde_json::to_string(&cur)?, cur_json, line.name],
                     )?;
                     Ok(cur)

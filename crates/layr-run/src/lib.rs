@@ -509,6 +509,7 @@ fn run_local(
         storage_id: None,
         is_attached: false,
         created_at: now_unix(),
+        write_activity: Default::default(), write_activity_gen: 0, pending_workspace_op: false,
     };
     let mut effective_sandbox = spec.sandbox.clone();
     #[cfg(unix)]

@@ -110,12 +110,44 @@ pub struct LineRecord {
     #[serde(default)]
     pub is_attached: bool,
     pub created_at: i64,
+    /// What is known about recent writes to the uncommitted files. Internal evidence read with the
+    /// row, not part of the JSON output (nor of op log snapshots).
+    #[serde(skip)]
+    pub write_activity: WriteActivity,
+    /// Grows on every change that can make a running scan's `write_activity` stale. A scan records
+    /// its result only if the line still has the generation the scan started from.
+    #[serde(skip)]
+    pub write_activity_gen: i64,
+    /// A workspace operation moved the heads and has not finished syncing the files yet.
+    #[serde(skip)]
+    pub pending_workspace_op: bool,
 }
 
 impl LineRecord {
     pub fn storage_key(&self) -> &str {
         self.storage_id.as_deref().unwrap_or(&self.name)
     }
+}
+
+/// [`LineRecord::write_activity`]: the evidence sibling `status` uses to fold a line as inactive
+/// without scanning it. Only `Recorded` can make a line stale; the other two keep it visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WriteActivity {
+    /// Nothing recorded it yet (an upgraded or forked line). `layr sys sweep` scans it once.
+    #[default]
+    Unrecorded,
+    /// The file times cannot be trusted (no trusted ctime, a nested mount, a stat error, a symlinked
+    /// parent). A rescan cannot do better, so `layr sys sweep` does not retry it.
+    Untrusted,
+    /// Newest write time (mtime/ctime, Unix seconds) of the uncommitted files when a scan of the
+    /// line or a layr write into it recorded it; `0` when it had none.
+    Recorded(i64),
+}
+
+impl WriteActivity {
+    /// The stored `lines.write_activity_at`: `NULL` is unrecorded, a negative value untrusted.
+    pub fn from_db(at: Option<i64>) -> Self { at.map_or(Self::Unrecorded, |at| if at < 0 { Self::Untrusted } else { Self::Recorded(at) }) }
+    pub fn to_db(self) -> Option<i64> { match self { Self::Unrecorded => None, Self::Untrusted => Some(-1), Self::Recorded(at) => Some(at.max(0)) } }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

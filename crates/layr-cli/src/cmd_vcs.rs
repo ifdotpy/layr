@@ -250,6 +250,9 @@ pub fn cmd_status(ctx: &CliCtx, paths: Vec<String>, all_overlaps: bool) -> Resul
             let suffix = if more > 0 { format!(", +{more} more") } else { String::new() };
             println!("  ({} inactive >7d: {}{suffix} — pass --all-overlaps)", st.stale_overlap_lines.len(), preview.join(", "));
         }
+        if !st.unrecorded_overlap_lines.is_empty() {
+            println!("  ({} with no recorded activity, maybe inactive — run `layr sys sweep` once to record it)", st.unrecorded_overlap_lines.len());
+        }
     }
     if !st.uncovered_lines.is_empty() { println!("Incomplete working-file coverage: {}", st.uncovered_lines.join(", ")); }
     if !st.next.is_empty() { println!("Next:    {}", st.next.join("  |  ")); }
@@ -1537,6 +1540,7 @@ fn create_live_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, Str
         name, path: mount.to_string_lossy().into_owned(), mount_kind: "fuse".into(),
         layer_heads, active_epoch: 0, attached_ref: None, change_id: layr_core::new_change_id(),
         dirty_paths: Vec::new(), unlanded_paths: Vec::new(), storage_id: Some(sid), is_attached: volume.is_some(), created_at: now_unix(),
+        write_activity: Default::default(), write_activity_gen: 0, pending_workspace_op: false,
     };
     let head = line.layer_heads.get("main").map(String::as_str);
     repo.sync_workspace_git(&git, &git, &line.name, head)?;
@@ -1784,6 +1788,7 @@ pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, repo: &Repo, epoch: Opti
     if let Some(ref cf) = cur_f { for rel in cf.keys() { if !base_f.contains_key(rel) { removable.insert(root.join(rel)); } } }
     for rel in base_f.keys() { ensure_no_dir_collision(&root.join(rel), &removable)?; }
     check_overlay_collisions(&src_dir, &root, is_new_fmt, &removable)?;
+    repo.db.write(|tx| layr_core::Repo::note_workspace_write_tx(tx, &line_name))?; // A failed write still leaves the line active.
     for p in &added_paths { if p.symlink_metadata().is_ok() { let _ = fs::remove_file(p); prune_empty_ancestors(&root, p); } }
     let mut base_line = line.clone();
     if let Some(cur_f) = cur_f {
@@ -1796,7 +1801,10 @@ pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, repo: &Repo, epoch: Opti
     repo.materialize_line_layers(&base_line)?;
     for rel in &meta.deleted_paths { let p = root.join(rel); let _ = fs::remove_file(&p); prune_empty_ancestors(&root, &p); }
     copy_overlay_dir(&src_dir, &root, is_new_fmt)?;
-    set_line_active_epoch(repo, &line_name, u64::from(target))?;
+    repo.db.write(|tx| {
+        tx.execute("UPDATE lines SET active_epoch = ?1 WHERE name = ?2", rusqlite::params![i64::from(target), line_name])?;
+        layr_core::Repo::note_workspace_write_tx(tx, &line_name)
+    })?;
     Ok(serde_json::json!({ "line": line_name, "epoch": target }))
 }
 

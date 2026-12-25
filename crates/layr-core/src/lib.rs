@@ -31,7 +31,7 @@ pub use history::{normalize_repo_path, RawFileAtRev};
 pub use layer::{unlock_peer_layers, LayerRouter, MAIN_LAYER};
 pub use model::*;
 pub use repo::{short_oid, CloneProjectGuard, FlatFile, PreparedMerge, Repo};
-pub use repo_gc::{dir_contains_project_db, discover_project_dirs, RunStateRemoved, RunStateSkip, RunStateSweep};
+pub use repo_gc::{dir_contains_project_db, discover_project_dirs, ActivityBackfill, RunStateRemoved, RunStateSkip, RunStateSweep};
 pub use revset::{eval_revset, RevsetContext};
 
 #[cfg(test)]
@@ -3990,5 +3990,73 @@ url = "git://example.com/repo.git"
             relink(Path::new(&format!("{}{suffix}", mirror.display())));
             assert!(repo.vfs_offline(&line), "symlinked mirror linked as `{suffix}` must be offline");
         }
+    }
+
+    /// A scan records write activity only under the generation it started from. A layr write
+    /// (`note_workspace_write_tx`), a `stash pop` or a `commit` plus `undo` after the scan started
+    /// makes its result stale, even when the line ends on the same heads and the same record.
+    #[test]
+    fn a_stale_write_activity_scan_loses_to_a_newer_generation() {
+        let home = tmp_home("activity-gen");
+        let repo = Repo::init(&home, "demo").unwrap();
+        let main = std::path::PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        fs::write(main.join("a.txt"), "one\n").unwrap();
+        let base = snap_msg(&repo, "main", "base")[0].oid.clone();
+        let at = |line: &str| repo.db.read(|c| Ok(c.query_row(
+            "SELECT write_activity_at FROM lines WHERE name = ?1", [line], |r| r.get::<_, Option<i64>>(0))?)).unwrap();
+        let record = |line: &str, rec: &LineRecord| repo.db.write(|tx| Repo::record_write_activity_tx(tx, rec, WriteActivity::Recorded(0))).map(|()| at(line)).unwrap();
+        let cases: [(&str, &dyn Fn(&str, &Path)); 3] = [
+            ("note", &|l, _| repo.db.write(|tx| Repo::note_workspace_write_tx(tx, l)).unwrap()),
+            ("stash pop", &|l, _| { repo.stash_pop(l, None).unwrap(); }),
+            ("commit + undo", &|l, dir| {
+                fs::write(dir.join("a.txt"), "three\n").unwrap();
+                snap_msg(&repo, l, "three");
+                repo.undo().unwrap();
+            }),
+        ];
+        for (i, (case, op)) in cases.into_iter().enumerate() {
+            let name = format!("gen-{i}");
+            let dir = std::path::PathBuf::from(repo.line_new(&name, Some(&base), None).unwrap().path);
+            if case == "stash pop" {
+                fs::write(dir.join("a.txt"), "two\n").unwrap();
+                repo.stash_push(&name, None).unwrap();
+            }
+            // An upgraded line: nothing recorded. A scan of its clean files would record `0`.
+            repo.db.write(|tx| { tx.execute("UPDATE lines SET write_activity_at = NULL WHERE name = ?1", [&name])?; Ok(()) }).unwrap();
+            let stale = repo.get_line(&name).unwrap().unwrap();
+            op(&name, &dir);
+            let fresh = repo.get_line(&name).unwrap().unwrap();
+            assert_eq!((fresh.layer_heads == stale.layer_heads, fresh.write_activity), (true, WriteActivity::Unrecorded), "{case}");
+            assert_eq!(record(&name, &stale), None, "{case}: a scan from before must not record");
+            assert_eq!(record(&name, &fresh), Some(0), "{case}: a scan from after records");
+        }
+    }
+
+    /// `stash pop` marks the line active before its first write, so a write that fails halfway
+    /// never leaves fresh files behind a stale `0`.
+    #[cfg(unix)]
+    #[test]
+    fn a_stash_pop_that_fails_mid_write_still_marks_the_line_active() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tmp_home("activity-partial");
+        let repo = Repo::init(&home, "demo").unwrap();
+        let main = std::path::PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        fs::create_dir_all(main.join("ro")).unwrap();
+        fs::write(main.join("a.txt"), "one\n").unwrap();
+        fs::write(main.join("ro/b.txt"), "one\n").unwrap();
+        let base = snap_msg(&repo, "main", "base")[0].oid.clone();
+        let dir = std::path::PathBuf::from(repo.line_new("partial", Some(&base), None).unwrap().path);
+        fs::write(dir.join("a.txt"), "two\n").unwrap();
+        fs::write(dir.join("ro/b.txt"), "two\n").unwrap();
+        repo.stash_push("partial", None).unwrap();
+        assert_eq!(repo.get_line("partial").unwrap().unwrap().write_activity, WriteActivity::Recorded(0));
+        let start = now_unix();
+        fs::set_permissions(dir.join("ro"), fs::Permissions::from_mode(0o555)).unwrap();
+        let popped = repo.stash_pop("partial", None);
+        fs::set_permissions(dir.join("ro"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(popped.is_err(), "the write into the read-only folder must fail");
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "two\n", "the first file was written");
+        let activity = repo.get_line("partial").unwrap().unwrap().write_activity;
+        assert!(matches!(activity, WriteActivity::Recorded(at) if at >= start), "{activity:?}");
     }
 }

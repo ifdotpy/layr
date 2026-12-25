@@ -335,8 +335,8 @@ impl Repo {
             let (cid, sid, now) = (new_change_id(), Self::new_line_storage_id(), now_unix());
             self.db.write(|tx| {
                 tx.execute(
-                    "INSERT OR IGNORE INTO lines(name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, storage_id, is_attached, created_at)
-                     VALUES('main', ?1, 'native', '{}', 0, 'refs/heads/main', ?2, '[]', ?3, 0, ?4)",
+                    "INSERT OR IGNORE INTO lines(name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, storage_id, is_attached, created_at, write_activity_at)
+                     VALUES('main', ?1, 'native', '{}', 0, 'refs/heads/main', ?2, '[]', ?3, 0, ?4, 0)",
                     params![line_dir.to_string_lossy().to_string(), cid, sid, now],
                 )?;
                 Ok(())
@@ -1765,10 +1765,11 @@ impl Repo {
         let managed = self.is_managed_line_parts(&l.name, &l.path, l.storage_id.as_deref(), l.is_attached);
         let stored_path = if managed { self.project_dir.join("lines").join(&l.name).to_string_lossy().to_string() } else { l.path.clone() };
         tx.execute(
-            "INSERT INTO lines(name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, pending_from_heads_json, storage_id, is_attached, created_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO lines(name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, pending_from_heads_json, storage_id, is_attached, created_at, write_activity_at, write_activity_gen)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![l.name, stored_path, l.mount_kind, serde_json::to_string(&l.layer_heads)?, l.active_epoch as i64,
-                    l.attached_ref, l.change_id, serde_json::to_string(&l.dirty_paths)?, pending, l.storage_id, i32::from(!managed), l.created_at],
+                    l.attached_ref, l.change_id, serde_json::to_string(&l.dirty_paths)?, pending, l.storage_id, i32::from(!managed), l.created_at,
+                    l.write_activity.to_db(), l.write_activity_gen],
         )?;
         Ok(())
     }
@@ -1846,7 +1847,7 @@ impl Repo {
         let heads_json = serde_json::to_string(reconciled_heads)?;
         self.db.write(|tx| {
             tx.execute(
-                "UPDATE lines SET pending_from_heads_json = NULL
+                "UPDATE lines SET pending_from_heads_json = NULL, write_activity_gen = write_activity_gen + 1
                  WHERE name = ?1 AND layer_heads_json = ?2",
                 params![line_name, heads_json],
             )?;
@@ -2136,7 +2137,7 @@ impl Repo {
         let git_head_warning = self.check_line_git_head_synced(&line).err().map(|e| format!("{e:#}"));
         let mut status = StatusReport {
             line: line.name, layer_heads: line.layer_heads, changes_by_layer,
-            overlaps: BTreeMap::new(), unlanded_overlaps: BTreeMap::new(), stale_overlap_lines: Vec::new(), uncovered_lines: Vec::new(),
+            overlaps: BTreeMap::new(), unlanded_overlaps: BTreeMap::new(), stale_overlap_lines: Vec::new(), unrecorded_overlap_lines: Vec::new(), uncovered_lines: Vec::new(),
             unlanded_paths: Vec::new(), base_ahead: 0, ahead_commits: Vec::new(), head_has_conflicts: false,
             base_behind: 0, latest_checkpoint: None, checks_at_head: Vec::new(), next: Vec::new(), git_head_warning,
         };
@@ -2263,12 +2264,14 @@ impl Repo {
         Ok(scan)
     }
 
-    pub(crate) fn work_files_match(&self, line: &LineRecord, entries: &BTreeMap<String, GitTreeLeaf>) -> Result<bool> {
-        Ok(self.work_scan(line)?.git["main"].iter().map(|(p, (v, _))| (p, v)).eq(entries.iter()))
+    /// The workspace scan when the workspace holds exactly `entries`.
+    pub(crate) fn work_files_match(&self, line: &LineRecord, entries: &BTreeMap<String, GitTreeLeaf>) -> Result<Option<WorkspaceScan>> {
+        let scan = self.work_scan(line)?;
+        Ok(scan.git["main"].iter().map(|(p, (v, _))| (p, v)).eq(entries.iter()).then_some(scan))
     }
 
     fn matches_entries(&self, line: &LineRecord, entries: &BTreeMap<String, GitTreeLeaf>) -> Result<bool> {
-        Ok(self.work_files_match(line, entries)?
+        Ok(self.work_files_match(line, entries)?.is_some()
             && self.get_line(&line.name)?.is_some_and(|l| l.layer_heads == line.layer_heads))
     }
 
@@ -2460,6 +2463,10 @@ impl Repo {
             bail!("refusing to commit: '{}' has symlinked Git alternates", line.path);
         }
         let snapping_main = dirty_layers.iter().any(|l| l == crate::layer::MAIN_LAYER);
+        // What stays uncommitted after this commit sets the line's write activity (`0` when none).
+        let committed = |l: &String, p: &str| dirty_layers.contains(l) && path_matches(p);
+        let remaining = changes.iter().flat_map(|(l, items)| items.iter().filter(move |it| !committed(l, &it.path))).map(|it| &it.path);
+        let activity = (line.mount_kind == "native").then(|| Self::dirty_write_activity(Path::new(&line.path), remaining));
         if snapping_main {
             self.ensure_no_index_only_content(Path::new(&line.path), orig_heads.get(crate::layer::MAIN_LAYER).map(String::as_str), path_filter.is_some(), &path_matches)?;
         }
@@ -2595,13 +2602,14 @@ impl Repo {
         let summary_msg = created.first().map_or(opts.message.as_str(), |c| c.message.lines().next().unwrap_or(""));
         self.write_op("commit", &format!("commit on {line_name}: {summary_msg}"), |tx| {
             let changed = tx.execute(
-                "UPDATE lines SET layer_heads_json = ?1, change_id = ?2, dirty_paths_json = '[]'
-                 WHERE name = ?3 AND layer_heads_json = ?4",
+                "UPDATE lines SET layer_heads_json = ?1, change_id = ?2, dirty_paths_json = '[]', write_activity_at = ?5,
+                 write_activity_gen = write_activity_gen + 1 WHERE name = ?3 AND layer_heads_json = ?4",
                 params![
                     serde_json::to_string(&line.layer_heads)?,
                     line.change_id,
                     line_name,
-                    orig_heads_json
+                    orig_heads_json,
+                    activity.and_then(WriteActivity::to_db)
                 ],
             )?;
             if changed != 1 { bail!("line '{line_name}' changed concurrently during commit; retry"); }
@@ -3319,7 +3327,7 @@ impl Repo {
                 Self::verify_ref_can_advance_tx(tx, "main", &ref_name, expected_main, &line.name)?;
             }
             cur_heads.insert("main".into(), new_oid.to_string());
-            tx.execute("UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]', pending_from_heads_json = ?2 WHERE name = ?3",
+            tx.execute("UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]', pending_from_heads_json = ?2, write_activity_gen = write_activity_gen + 1 WHERE name = ?3",
                 params![serde_json::to_string(&cur_heads)?, old_heads_json, line.name])?;
             Self::upsert_ref_tx(tx, "main", &ref_name, new_oid, false, now)?;
             Ok(cur_heads)
@@ -3356,7 +3364,7 @@ impl Repo {
                 cache.record_tx(tx, new_oid, now, now)?;
             }
             cur_heads.insert("main".into(), new_oid.to_string());
-            tx.execute("UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]', pending_from_heads_json = ?2 WHERE name = ?3",
+            tx.execute("UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]', pending_from_heads_json = ?2, write_activity_gen = write_activity_gen + 1 WHERE name = ?3",
                 params![serde_json::to_string(&cur_heads)?, cur_heads_json, line.name])?;
             if let (Some(summary), Some(before_json)) = (op_summary, before) {
                 let after_json = Self::snapshot_state_json_tx(tx)?;
@@ -3390,8 +3398,8 @@ impl Repo {
         let (now, line_ref) = (now_unix(), Self::line_attached_ref(&l2));
         self.write_op("stash_push", &format!("stash push {line_name}"), |tx| {
             let changed = tx.execute(
-                "UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]', pending_from_heads_json = ?2
-                 WHERE name = ?3 AND layer_heads_json = ?4",
+                "UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]', pending_from_heads_json = ?2,
+                 write_activity_gen = write_activity_gen + 1 WHERE name = ?3 AND layer_heads_json = ?4",
                 params![serde_json::to_string(&l2.layer_heads)?, stashed_heads_json, line_name, stashed_heads_json],
             )?;
             if changed != 1 { bail!("line '{line_name}' changed concurrently during stash_push"); }
@@ -3411,6 +3419,7 @@ impl Repo {
     /// With `stop_on_conflicts`, new conflicts return [`crate::ConflictStop`]: no file is
     /// written and the stash is kept.
     pub fn stash_pop_with(&self, line_name: &str, stash_ref: Option<&str>, stop_on_conflicts: bool) -> Result<MergeResult> {
+        let _ws_lock = self.lock_line_workspace(line_name)?;
         let line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
         let line_prefix = format!("refs/stash/{line_name}/");
         let stashes = match stash_ref {
@@ -3550,7 +3559,8 @@ impl Repo {
         }
 
         // Apply the merged stash diff directly into the working tree without creating a commit
-        // or moving the line head.
+        // or moving the line head. A failed write still leaves the line active.
+        self.db.write(|tx| Self::note_workspace_write_tx(tx, line_name))?;
         // Phase 1: remove deleted paths FIRST (handles case-only renames on case-insensitive APFS
         // and directory-to-file swaps cleanly).
         for rel in &stash_changed {
@@ -3571,12 +3581,15 @@ impl Repo {
         // appending a misleading `ref_delete` op_log entry (undo cannot revert uncommitted disk edits).
         if conflicted.is_empty() {
             self.db.write(|tx| {
+                Self::note_workspace_write_tx(tx, line_name)?;
                 let before = Self::snapshot_state_json_tx(tx)?;
                 tx.execute("DELETE FROM refs WHERE layer = 'main' AND name = ?1", params![chosen.name])?;
                 let after = Self::snapshot_state_json_tx(tx)?;
                 Self::record_op_tx(tx, "stash_pop", &format!("stash pop {line_name}"), &before, &after)
             })?;
-            let _ = self.refresh_line_git(line_name);
+            let _ = self.refresh_line_git_unlocked(line_name);
+        } else {
+            self.db.write(|tx| Self::note_workspace_write_tx(tx, line_name))?;
         }
 
         Ok(MergeResult {
@@ -4261,7 +4274,7 @@ impl Repo {
             if cur_line_heads != expected_line_heads || cur_line_heads != current_heads_by_line { bail!("refused undo: lines diverged since op '{op_id}' (another line update occurred)"); }
             let existing_pending: BTreeMap<String, String> = tx.prepare("SELECT name, pending_from_heads_json FROM lines WHERE pending_from_heads_json IS NOT NULL")?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<_>>()?;
             if before_json != pre_before_json { bail!("refused undo: snapshot changed during workspace checks"); }
-            let lines = pre_lines;
+            let mut lines = pre_lines;
             let cur_main_refs: BTreeMap<&str, &str> = cur_map.iter().filter(|((l, _), _)| l == crate::layer::MAIN_LAYER).map(|((_, n), o)| (n.as_str(), o.as_str())).collect();
             let restored_main_refs: BTreeMap<&str, &str> = refs.iter().filter(|r| r.layer == crate::layer::MAIN_LAYER).map(|r| (r.name.as_str(), r.target_oid.as_str())).collect();
             let main_refs_changed = cur_main_refs != restored_main_refs;
@@ -4277,10 +4290,19 @@ impl Repo {
             }
             tx.execute("DELETE FROM refs", [])?;
             for r in &refs { tx.execute("INSERT INTO refs(layer, name, target_oid, immutable, updated_at) VALUES(?1, ?2, ?3, ?4, ?5)", params![r.layer, r.name, r.target_oid, i32::from(r.immutable), r.updated_at])?; }
+            // The op log does not keep write activity: carry it over for native lines whose files undo
+            // leaves alone. A line undo rewrites or restores has none until a scan records it, and a
+            // newer generation, so no scan from before the undo records into it.
+            let activity: BTreeMap<String, (String, Option<i64>, i64)> = tx.prepare("SELECT name, mount_kind, write_activity_at, write_activity_gen FROM lines")?
+                .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?.collect::<rusqlite::Result<_>>()?;
             tx.execute("DELETE FROM lines", [])?;
             let mut sync_from: BTreeMap<String, Option<BTreeMap<String, String>>> = BTreeMap::new();
-            for l in &lines {
+            for l in &mut lines {
                 let changed = current_heads_by_line.get(&l.name).is_none_or(|p| p != &l.layer_heads);
+                let (kind, at, prev_gen) = activity.get(&l.name).map_or(("", None, 0), |(k, at, g)| (k.as_str(), *at, *g));
+                let kept = !changed && kind == "native" && l.mount_kind == "native";
+                l.write_activity = WriteActivity::from_db(at.filter(|_| kept));
+                l.write_activity_gen = prev_gen + i64::from(!kept);
                 let pending = if changed {
                     if let Some(prev_pj) = existing_pending.get(&l.name) { sync_from.insert(l.name.clone(), serde_json::from_str(prev_pj).ok()); Some(prev_pj.clone()) }
                     else { let prev = current_heads_by_line.get(&l.name).cloned(); sync_from.insert(l.name.clone(), prev.clone()); prev.as_ref().map(serde_json::to_string).transpose()? }

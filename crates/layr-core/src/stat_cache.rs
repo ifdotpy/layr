@@ -205,20 +205,31 @@ impl Repo {
         Ok(())
     }
 
-    /// Store the stats a scan settled and drop rows for paths it no longer saw. A failure only
-    /// costs a later rehash, so it is reported and not returned.
-    pub(crate) fn write_stat_cache(&self, line_name: &str, stale_paths: &[String], updates: &[(String, StatEntry)]) {
-        if stale_paths.is_empty() && updates.is_empty() { return; }
-        if let Err(e) = self.db.write(|tx| {
-            let mut del = tx.prepare_cached("DELETE FROM stat_cache WHERE line_name = ?1 AND path = ?2")?;
-            for p in stale_paths { del.execute(params![line_name, p])?; }
-            Self::insert_stat_entries_tx(tx, line_name, updates, true)
-        }) {
+    /// Store the stats a scan settled, drop stale rows, and optionally record write activity in one
+    /// write transaction. A stat-cache-only failure is warned and ignored; a lost activity record
+    /// fails closed so an active line is never hidden.
+    pub(crate) fn write_scan_state(
+        &self, line: &crate::model::LineRecord, write_stats: bool, stale_paths: &[String], updates: &[(String, StatEntry)],
+        activity: Option<crate::model::WriteActivity>,
+    ) -> Result<()> {
+        let do_stats = write_stats && (!stale_paths.is_empty() || !updates.is_empty());
+        if !do_stats && activity.is_none() { return Ok(()); }
+        let written = self.db.write(|tx| {
+            if do_stats {
+                let mut del = tx.prepare_cached("DELETE FROM stat_cache WHERE line_name = ?1 AND path = ?2")?;
+                for p in stale_paths { del.execute(params![line.name, p])?; }
+                Self::insert_stat_entries_tx(tx, &line.name, updates, true)?;
+            }
+            activity.map_or(Ok(()), |at| Self::record_write_activity_tx(tx, line, at))
+        });
+        if activity.is_some() { return written; }
+        if let Err(e) = written {
             eprintln!(
-                "warning: cannot update the stat cache of line '{line_name}' ({} new entries, {} stale paths), so the next scan may hash these files again: {e:#}",
-                updates.len(), stale_paths.len()
+                "warning: cannot update the stat cache of line '{}' ({} new entries, {} stale paths), so the next scan may hash these files again: {e:#}",
+                line.name, updates.len(), stale_paths.len()
             );
         }
+        Ok(())
     }
 
     /// Store stats from a fork's verification hash for `line_name`. Rows already there come from a
