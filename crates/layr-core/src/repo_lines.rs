@@ -471,7 +471,13 @@ impl Repo {
         let root = Path::new(&line.path);
         if line.is_attached {
             let Some(git) = self.validated_project_subdir("git") else { return true; };
-            fs::read_link(root.join(".git")).ok() != Some(git.join(format!("{}.git", line.storage_key())))
+            // Layr writes the link from the uncanonicalized project dir (`/var/...` on macOS, any
+            // symlinked LAYR_HOME), so compare the link's directory by identity, not by spelling.
+            // The file name must still be this line's mirror; the mirror itself may be missing.
+            let Ok(target) = fs::read_link(root.join(".git")) else { return true; };
+            let target = root.join(target);
+            let named = target.file_name().is_some_and(|n| *n == *format!("{}.git", line.storage_key()));
+            !(named && target.parent().and_then(|p| fs::canonicalize(p).ok()).is_some_and(|p| p == git))
         } else {
             root.parent().is_none_or(|p| same_fs_dev(p, root))
         }

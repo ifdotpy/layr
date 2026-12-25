@@ -3895,4 +3895,39 @@ url = "git://example.com/repo.git"
         assert!(!repo.db.prune_oldest_cache_entry_keeping_one().unwrap());
         let _ = fs::remove_dir_all(&home);
     }
+
+    /// Layr writes a live line's `.git` link from the uncanonicalized project dir. A LAYR_HOME
+    /// reached through a symlink (macOS `/var` -> `/private/var`) must still count as online,
+    /// while a link to another mirror name or another directory stays offline.
+    #[test]
+    #[cfg(unix)]
+    fn vfs_offline_accepts_managed_git_link_through_symlinked_home() {
+        let real = tmp_home("vfs-offline-real");
+        let alias = real.with_file_name(format!("{}-alias", real.file_name().unwrap().to_string_lossy()));
+        std::os::unix::fs::symlink(&*real, &alias).unwrap();
+        let repo = Repo::init(&alias, "demo").unwrap();
+        repo.line_new("live", None, None).unwrap();
+        repo.db.write(|tx| { tx.execute("UPDATE lines SET mount_kind = 'fuse', is_attached = 1 WHERE name = 'live'", [])?; Ok(()) }).unwrap();
+        let line = repo.get_line("live").unwrap().unwrap();
+        let root = Path::new(&line.path);
+        let mirror = repo.project_dir.join("git").join(format!("{}.git", line.storage_key()));
+        assert!(mirror.starts_with(&alias), "project dir must keep the symlinked spelling: {}", mirror.display());
+        fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+        fs::rename(root.join(".git"), &mirror).unwrap();
+        let relink = |target: &Path| {
+            let _ = fs::remove_file(root.join(".git"));
+            std::os::unix::fs::symlink(target, root.join(".git")).unwrap();
+        };
+        relink(&mirror);
+        assert!(!repo.vfs_offline(&line), "link written through the symlinked home must be online");
+        relink(&fs::canonicalize(&mirror).unwrap());
+        assert!(!repo.vfs_offline(&line), "canonical link must be online");
+        relink(&mirror.with_file_name("other.git"));
+        assert!(repo.vfs_offline(&line), "link to another mirror name must be offline");
+        let foreign = real.join("foreign/git");
+        fs::create_dir_all(&foreign).unwrap();
+        relink(&foreign.join(format!("{}.git", line.storage_key())));
+        assert!(repo.vfs_offline(&line), "link to a directory outside the project must be offline");
+        let _ = fs::remove_file(&alias);
+    }
 }
