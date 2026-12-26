@@ -137,13 +137,17 @@ if info=$(launchctl print "gui/$uid/ws.layr.daemon" 2>/dev/null); then
         ' || true)
         [ -n "$daemon_home" ] || daemon_home=$(/usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:LAYR_HOME" "$plist" 2>/dev/null || true)
         [ -n "$daemon_home" ] || daemon_home="$home/.layr"
-        host_out=$(launchctl asuser "$uid" sudo -u "$user" /usr/local/bin/layr --home "$daemon_home" host status 2>/dev/null || true)
-        case "$host_out" in
-            *"layr-host: RUNNING pid=${daemon_pid} "*"mounted=[]"*)
-                case "$host_out" in *"draining pid="*) safe_to_restart=0 ;; esac
-                ;;
-            *) safe_to_restart=0 ;;
-        esac
+        host_json=$(launchctl asuser "$uid" sudo -u "$user" /usr/local/bin/layr --home "$daemon_home" host status --json 2>/dev/null || true)
+        state_pid=$(printf '%s' "$host_json" | /usr/bin/plutil -extract state.pid raw -o - - 2>/dev/null || true)
+        live_pid=$(printf '%s' "$host_json" | /usr/bin/plutil -extract live.pid raw -o - - 2>/dev/null || true)
+        mounted_json=$(printf '%s' "$host_json" | /usr/bin/plutil -extract live.mounted_lines json -o - - 2>/dev/null || true)
+        has_pred=0
+        if printf '%s' "$host_json" | /usr/bin/plutil -extract state.predecessor raw -o - - >/dev/null 2>&1; then
+            has_pred=1
+        fi
+        if [ -z "$daemon_pid" ] || [ "$state_pid" != "$daemon_pid" ] || [ "$live_pid" != "$daemon_pid" ] || [ "$mounted_json" != "[]" ] || [ "$has_pred" -ne 0 ]; then
+            safe_to_restart=0
+        fi
         if [ "$safe_to_restart" -eq 0 ]; then
             echo "layr: ws.layr.daemon (pid ${daemon_pid:-unknown}) has active mounts or uncertain state; skipping restart" >&2
         fi

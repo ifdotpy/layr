@@ -465,7 +465,7 @@ pub(super) fn exec_in_place(exe: &Path) -> Result<()> {
             let quoted_target = shell_quote(&format!("gui/{uid}/{label}"));
             let plist_hint = std::env::var("HOME")
                 .map(|h| shell_quote(&format!("{h}/Library/LaunchAgents/{label}.plist")))
-                .unwrap_or_else(|_| shell_quote(&format!("~/Library/LaunchAgents/{label}.plist")));
+                .unwrap_or_else(|_| format!("~/{}", shell_quote(&format!("Library/LaunchAgents/{label}.plist"))));
             eprintln!(
                 "[layr host] launchd job '{label}' reports stale LWCR; if launchd fails to respawn later, run: launchctl bootout {quoted_target} && launchctl bootstrap gui/{uid} {plist_hint}"
             );
