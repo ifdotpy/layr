@@ -70,7 +70,7 @@ fi
 cp "$LAYR_BIN" $OUT/root/usr/local/bin/layr
 strip -S $OUT/root/usr/local/bin/layr
 if [ -z "$UNSIGNED" ]; then
-    codesign --force --options runtime --timestamp --sign "$APP_ID" $OUT/root/usr/local/bin/layr
+    codesign --force --options runtime --timestamp --identifier layr --sign "$APP_ID" $OUT/root/usr/local/bin/layr
 fi
 ln -s layr $OUT/root/usr/local/bin/layr-cc
 
@@ -111,8 +111,29 @@ uid=$(id -u "$user")
 # older one to this version (user-layr.sh), then restart the daemon on the new layr.
 home=$(/usr/bin/dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | awk '{ print $2 }')
 [ -z "$home" ] || /bin/sh "$(dirname "$0")/user-layr.sh" "$user" "$home" /usr/local/bin/layr || true
-if launchctl print "gui/$uid/ws.layr.daemon" >/dev/null 2>&1; then
-    launchctl kickstart -k "gui/$uid/ws.layr.daemon" || true
+if info=$(launchctl print "gui/$uid/ws.layr.daemon" 2>/dev/null); then
+    plist="$home/Library/LaunchAgents/ws.layr.daemon.plist"
+    needs_reload=0
+    case "$info" in
+        *"needs LWCR update"*|*"job state = spawn failed"*|*"last exit code = 78"*) needs_reload=1 ;;
+    esac
+    if [ "$needs_reload" -eq 0 ]; then
+        if ! launchctl kickstart -kp "gui/$uid/ws.layr.daemon" >/dev/null 2>&1; then
+            needs_reload=1
+        else
+            post=$(launchctl print "gui/$uid/ws.layr.daemon" 2>/dev/null || true)
+            case "$post" in
+                *"needs LWCR update"*|*"job state = spawn failed"*|*"last exit code = 78"*) needs_reload=1 ;;
+            esac
+        fi
+    fi
+    if [ "$needs_reload" -eq 1 ] && [ -n "$home" ] && [ -f "$plist" ]; then
+        launchctl bootout "gui/$uid/ws.layr.daemon" >/dev/null 2>&1 || true
+        for _ in 1 2 3 4 5; do
+            sleep 1
+            launchctl bootstrap "gui/$uid" "$plist" >/dev/null 2>&1 && break
+        done
+    fi
 fi
 launchctl asuser "$uid" sudo -u "$user" /usr/bin/open -g /Applications/Layr.app || true
 exit 0

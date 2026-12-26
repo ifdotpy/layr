@@ -287,9 +287,16 @@ pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<
         _ => remote_ver != current,
     };
     if !needs_update {
+        let reloaded = if !check_only && !quiet && target.is_none() {
+            std::env::current_exe().ok().map(|exe| crate::cmd_net::lifecycle::heal_macos_launch_agents_after_update(&ctx.home, &exe)).unwrap_or_default()
+        } else { Vec::new() };
         if !quiet {
-            ctx.emit_or(&serde_json::json!({"updated": false, "current": current, "latest": list.version, "platform": platform}),
-                || println!("layr {current} is already up to date (latest: {})", list.version))?;
+            let mut payload = serde_json::json!({"updated": false, "current": current, "latest": list.version, "platform": platform});
+            if !reloaded.is_empty() { payload["reloaded_launch_agents"] = serde_json::json!(reloaded); }
+            ctx.emit_or(&payload, || {
+                println!("layr {current} is already up to date (latest: {})", list.version);
+                if !reloaded.is_empty() { println!("Reloaded launchd agent(s): {}", reloaded.join(", ")); }
+            })?;
         }
         return Ok(None);
     }
@@ -308,6 +315,7 @@ pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<
     let got_sha = sha256_hex(&archive_bytes);
     if !got_sha.eq_ignore_ascii_case(&asset.sha256) { bail!("SHA-256 mismatch for {}: expected {}, got {got_sha}", asset.name, asset.sha256); }
     let bin_bytes = extract_tar_gz_member(&archive_bytes, "layr")?;
+    let custom_target = target.is_some();
     let exe_path = match target { Some(p) => p, None => std::env::current_exe().context("locating current layr executable")? };
     let exe_dir = exe_path.parent().ok_or_else(|| anyhow!("executable path has no parent: {}", exe_path.display()))?;
     fs::create_dir_all(exe_dir)?;
@@ -333,8 +341,15 @@ pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<
         eprintln!("[layr host] updated layr {current} -> {} at {} (verified SHA-256 {})", list.version, exe_path.display(), &asset.sha256[..12]);
         return Ok(Some(exe_path));
     }
-    ctx.emit_or(&serde_json::json!({"updated": true, "previous": current, "version": list.version, "platform": platform, "path": exe_path.display().to_string(), "sha256": asset.sha256}),
-        || println!("Updated layr {current} -> {} at {} (verified SHA-256 {}){changes}", list.version, exe_path.display(), &asset.sha256[..12]))?;
+    let reloaded = if !custom_target {
+        crate::cmd_net::lifecycle::heal_macos_launch_agents_after_update(&ctx.home, &exe_path)
+    } else { Vec::new() };
+    let mut payload = serde_json::json!({"updated": true, "previous": current, "version": list.version, "platform": platform, "path": exe_path.display().to_string(), "sha256": asset.sha256});
+    if !reloaded.is_empty() { payload["reloaded_launch_agents"] = serde_json::json!(reloaded); }
+    ctx.emit_or(&payload, || {
+        println!("Updated layr {current} -> {} at {} (verified SHA-256 {}){changes}", list.version, exe_path.display(), &asset.sha256[..12]);
+        if !reloaded.is_empty() { println!("Reloaded launchd agent(s): {}", reloaded.join(", ")); }
+    })?;
     Ok(Some(exe_path))
 }
 
