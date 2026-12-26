@@ -391,15 +391,18 @@ pub fn set_change_status(repo: &Repo, id: &str, status: ChangeStatus, new_head: 
     })
 }
 
+fn next_change_ts_tx(tx: &rusqlite::Transaction<'_>, change: &ChangeRecord, now: i64) -> (i64, i64) {
+    let (cur_upd, cur_eff): (i64, i64) = tx.query_row(
+        "SELECT updated_at, CASE WHEN updated_ms > 0 THEN updated_ms WHEN status = 'closed' THEN updated_at * 1000 + 999 ELSE updated_at * 1000 END FROM changes WHERE id = ?1",
+        params![change.id], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap_or((change.updated_at, change.updated_at.saturating_mul(1000)));
+    (now.max(cur_upd), now_unix_ms(now).max(cur_eff.saturating_add(1)))
+}
+
 pub fn reopen_if_queued(repo: &Repo, change: &ChangeRecord) -> Result<bool> {
     let now = now_unix();
-    let now_ms = now_unix_ms(now);
     repo.db.write(|tx| {
-        let (cur_upd, cur_eff): (i64, i64) = tx.query_row(
-            "SELECT updated_at, CASE WHEN updated_ms > 0 THEN updated_ms WHEN status = 'closed' THEN updated_at * 1000 + 999 ELSE updated_at * 1000 END FROM changes WHERE id = ?1",
-            params![change.id], |r| Ok((r.get(0)?, r.get(1)?)),
-        ).unwrap_or((change.updated_at, change.updated_at.saturating_mul(1000)));
-        let (next_ts, next_ms) = (now.max(cur_upd), now_ms.max(cur_eff.saturating_add(1)));
+        let (next_ts, next_ms) = next_change_ts_tx(tx, change, now);
         let n = tx.execute(
             "UPDATE changes SET status = 'open', updated_at = ?1, updated_ms = ?2
              WHERE id = ?3 AND status = 'queued' AND head_oid = ?4
@@ -736,12 +739,7 @@ pub fn atomic_merge_with_warm_cache_cas(
         for wc in warm_caches {
             wc.record_tx(tx, &merged_commit.oid, now, now)?;
         }
-        let (cur_upd, cur_eff): (i64, i64) = tx.query_row(
-            "SELECT updated_at, CASE WHEN updated_ms > 0 THEN updated_ms WHEN status = 'closed' THEN updated_at * 1000 + 999 ELSE updated_at * 1000 END FROM changes WHERE id = ?1",
-            params![change.id], |r| Ok((r.get(0)?, r.get(1)?)),
-        ).unwrap_or((change.updated_at, change.updated_at.saturating_mul(1000)));
-        let next_merged_ts = now.max(cur_upd);
-        let next_merged_ms = now_unix_ms(now).max(cur_eff.saturating_add(1));
+        let (next_merged_ts, next_merged_ms) = next_change_ts_tx(tx, change, now);
         let updated = tx.execute(
             "UPDATE changes
              SET status = 'merged',

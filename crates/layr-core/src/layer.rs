@@ -578,9 +578,7 @@ impl Repo {
             let main_ref_oid: Option<String> = conn.query_row("SELECT target_oid FROM refs WHERE layer = 'main' AND name = 'refs/heads/main'", [], |r| r.get(0)).optional()?;
             let mut old_anc = std::collections::HashSet::new();
             for seed in [old_main_head, main_ref_oid.as_deref()].into_iter().flatten() {
-                if old_anc.insert(seed.to_string()) {
-                    Repo::find_ancestor(conn, seed, usize::MAX, |oid| { old_anc.insert(oid.to_string()); Ok(None::<()>) })?;
-                }
+                if !old_anc.contains(seed) { old_anc.extend(Repo::ancestors_of_conn(conn, seed)?); }
             }
             let (mut seen, mut seen_trees, mut q) = (std::collections::HashSet::new(), std::collections::HashSet::new(), std::collections::VecDeque::from([candidate_main_oid.to_string()]));
             while let Some(cur) = q.pop_front() {

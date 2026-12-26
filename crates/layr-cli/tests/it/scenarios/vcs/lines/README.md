@@ -39,6 +39,7 @@
 | `cost_contracts` | `new_checkpoint_snap_and_status_path_obey_cost_contracts` | `new`, checkpoint `snap` (no `-m`), and `status <path>` obey bounded zero-leak cost contracts. |
 | `cost_contracts` | `noop_snap_and_amend_obey_cost_contracts_and_golden` | Clean no-op `snap` writes zero objects/txns, and `snap --amend` after 1 edit hashes O(1) files. |
 | `cost_contracts` | `push_and_pull_incremental_scale_as_o_1_db_opens` | Incremental `push` and no-op `pull` against a local bare Git remote scale in O(1) DB opens. |
+| `cost_contracts` | `same_heads_checkpoint_rollback_preserves_rerouted_files_and_private_perms` | Same-head checkpoint rollback must survive dirty `layr.toml` re-routing, preserve private |
 | `cost_contracts` | `single_file_snap_scales_as_o_dirty_not_o_tree` | Single-file `snap` hashes O(1) files and runs O(1) write transactions as tree size doubles (100 -> 200). |
 | `cost_contracts` | `stat_cache_detects_immediate_changes_that_keep_size_and_mtime` | A cached stat never hides a change made right after the scan that cached it: an edit in the |
 | `cost_contracts` | `status_radar_fork_and_snap_db_opens_are_constant` | `status`, the overlap radar, `fork` and `snap` open SQLite a fixed number of times: one |

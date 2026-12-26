@@ -17,7 +17,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use layr_core::{now_unix, CacheDecl, LineRecord, Repo};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -60,32 +60,17 @@ fn non_main_layers_match(a: &LineRecord, b: &LineRecord) -> bool {
 /// in POSIX kernel order (without lexical `..` folding before symlink expansion) up to 32 symlink
 /// expansions and rejects absolute links, parent escapes, cycles, and unreadable metadata.
 fn verify_symlink_contained(root: &Path, rel_link: &Path) -> Result<()> {
-    enum Step {
-        Normal(std::ffi::OsString),
-        Parent,
-    }
-    let mut pending: VecDeque<Step> = rel_link
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(Step::Normal(s.to_os_string())),
-            _ => None,
-        })
-        .collect();
-    let mut resolved: Vec<std::ffi::OsString> = Vec::new();
-    let mut hops = 0usize;
+    enum Step { Normal(std::ffi::OsString), Parent }
+    let mut pending: VecDeque<Step> = rel_link.components().filter_map(|c| match c {
+        Component::Normal(s) => Some(Step::Normal(s.to_os_string())), _ => None,
+    }).collect();
+    let (mut resolved, mut hops) = (Vec::<std::ffi::OsString>::new(), 0usize);
     while let Some(step) = pending.pop_front() {
-        let seg = match step {
-            Step::Parent => {
-                if resolved.pop().is_none() {
-                    bail!("unsafe symlink escaping cache root: {}", rel_link.display());
-                }
-                continue;
-            }
-            Step::Normal(s) => s,
-        };
-        resolved.push(seg);
-        let mut cur_rel = PathBuf::new();
-        for part in &resolved { cur_rel.push(part); }
+        match step {
+            Step::Parent => if resolved.pop().is_none() { bail!("unsafe symlink escaping cache root: {}", rel_link.display()); } else { continue; },
+            Step::Normal(s) => resolved.push(s),
+        }
+        let cur_rel: PathBuf = resolved.iter().collect();
         let m = match fs::symlink_metadata(root.join(&cur_rel)) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -93,52 +78,33 @@ fn verify_symlink_contained(root: &Path, rel_link: &Path) -> Result<()> {
         };
         if !m.file_type().is_symlink() { continue; }
         hops += 1;
-        if hops > 32 {
-            bail!("unsafe cyclic symlink in cache: {}", rel_link.display());
-        }
-        let target = fs::read_link(root.join(&cur_rel))
-            .with_context(|| format!("read_link {}", cur_rel.display()))?;
-        if target.is_absolute() {
-            bail!("unsafe absolute symlink in cache: {} -> {}", cur_rel.display(), target.display());
-        }
+        if hops > 32 { bail!("unsafe cyclic symlink in cache: {}", rel_link.display()); }
+        let target = fs::read_link(root.join(&cur_rel)).with_context(|| format!("read_link {}", cur_rel.display()))?;
+        if target.is_absolute() { bail!("unsafe absolute symlink in cache: {} -> {}", cur_rel.display(), target.display()); }
         resolved.pop();
-        let mut expanded: Vec<Step> = Vec::new();
+        let mut expanded = Vec::new();
         for comp in target.components() {
             match comp {
                 Component::CurDir => {}
                 Component::ParentDir => expanded.push(Step::Parent),
                 Component::Normal(s) => expanded.push(Step::Normal(s.to_os_string())),
-                Component::RootDir | Component::Prefix(_) => {
-                    bail!("unsafe absolute symlink in cache: {} -> {}", cur_rel.display(), target.display());
-                }
+                Component::RootDir | Component::Prefix(_) => bail!("unsafe absolute symlink in cache: {} -> {}", cur_rel.display(), target.display()),
             }
         }
-        for s in expanded.into_iter().rev() {
-            pending.push_front(s);
-        }
+        for s in expanded.into_iter().rev() { pending.push_front(s); }
     }
     Ok(())
 }
 
-/// Reject any symlink under `root` that points outside `root` (directly or via chained links),
-/// while allowing relative symlinks whose targets stay strictly inside `root`.
 pub(crate) fn verify_dir_symlinks_contained(root: &Path) -> Result<()> {
     let mut stack = vec![PathBuf::new()];
     while let Some(rel_dir) = stack.pop() {
         let abs = if rel_dir.as_os_str().is_empty() { root.to_path_buf() } else { root.join(&rel_dir) };
         for entry in fs::read_dir(&abs).with_context(|| format!("read {}", abs.display()))? {
             let entry = entry?;
-            let child_rel = if rel_dir.as_os_str().is_empty() {
-                PathBuf::from(entry.file_name())
-            } else {
-                rel_dir.join(entry.file_name())
-            };
+            let child_rel = if rel_dir.as_os_str().is_empty() { PathBuf::from(entry.file_name()) } else { rel_dir.join(entry.file_name()) };
             let ft = entry.file_type()?;
-            if ft.is_symlink() {
-                verify_symlink_contained(root, &child_rel)?;
-            } else if ft.is_dir() {
-                stack.push(child_rel);
-            }
+            if ft.is_symlink() { verify_symlink_contained(root, &child_rel)?; } else if ft.is_dir() { stack.push(child_rel); }
         }
     }
     Ok(())
@@ -161,34 +127,20 @@ fn input_strictly_older_than(root: &Path, rel: &str, bound: Stamp) -> bool {
 /// Verify whether a clean donor graph previously stamped at `old_commit` genuinely rebuilt every
 /// changed/added path in `old_commit..donor_head` with zero deletions and zero pending obligations.
 fn can_advance_source_commit(
-    repo: &Repo,
-    donor_root: &Path,
-    old_commit: &str,
-    donor_head: &str,
-    floor: &InputFloor,
-    settled_at: Option<Stamp>,
+    repo: &Repo, donor_root: &Path, old_commit: &str, donor_head: &str, floor: &InputFloor, settled_at: Option<Stamp>,
 ) -> Result<bool> {
-    if old_commit == donor_head || !repo.is_ancestor(old_commit, donor_head)? {
+    if old_commit == donor_head || !repo.is_ancestor(old_commit, donor_head)? { return Ok(false); }
+    let Some(changed) = repo.changed_paths_between(old_commit, donor_head)? else { return Ok(false); };
+    let (listing_new, listing_old) = (History::Layr(repo).listing(donor_head)?, History::Layr(repo).listing(old_commit)?);
+    if !capture_obligations(donor_root, &listing_new, floor, settled_at, None, false, MAX_OBLIGATIONS).is_ok_and(|c| c.is_empty()) {
         return Ok(false);
     }
-    let Some(changed) = repo.changed_paths_between(old_commit, donor_head)? else { return Ok(false); };
-    let listing_new = History::Layr(repo).listing(donor_head)?;
-    let listing_old = History::Layr(repo).listing(old_commit)?;
-    let Ok(captured) = capture_obligations(donor_root, &listing_new, floor, settled_at, None, false, MAX_OBLIGATIONS) else {
-        return Ok(false);
-    };
-    if !captured.is_empty() { return Ok(false); }
     for p in &changed {
-        // Any deleted path (such as a removed `build.rs`) keeps `old_commit` so root-dir / membership
-        // invalidation runs soundly in the destination.
         if !listing_new.contains_key(p) { return Ok(false); }
-        let added = !listing_old.contains_key(p);
         match floor.for_file(p) {
-            Some(bound) => {
-                if !input_strictly_older_than(donor_root, p, bound) { return Ok(false); }
-            }
-            None if added => return Ok(false),
-            None => {}
+            Some(bound) if !input_strictly_older_than(donor_root, p, bound) => return Ok(false),
+            None if !listing_old.contains_key(p) => return Ok(false),
+            _ => {}
         }
     }
     Ok(true)
@@ -424,15 +376,22 @@ fn transfer_live_cache(
     Ok(rep)
 }
 
-/// BFS commit distances from `start` over `commits.parents_json` (distance 0 = `start`).
-fn ancestor_distances(repo: &Repo, start: &str, limit: usize) -> Result<HashMap<String, usize>> {
+/// BFS commit distances from `start` over `commits.parents_json` (distance 0 = `start`),
+/// stopping as soon as every OID in `targets` has been reached.
+fn ancestor_distances(repo: &Repo, start: &str, targets: &HashSet<&str>, limit: usize) -> Result<HashMap<String, usize>> {
     repo.db.read(|conn| {
         let mut parents = conn.prepare_cached("SELECT parents_json FROM commits WHERE oid = ?1")?;
         let mut dists = HashMap::new();
+        let mut remaining = targets.len();
         let mut queue = VecDeque::from([(start.to_owned(), 0usize)]);
         while let Some((oid, d)) = queue.pop_front() {
             if dists.len() >= limit || dists.contains_key(&oid) { continue; }
+            let hit = targets.contains(oid.as_str());
             dists.insert(oid.clone(), d);
+            if hit {
+                remaining -= 1;
+                if remaining == 0 { break; }
+            }
             if let Some(raw) = parents.query_row([&oid], |r| r.get::<_, String>(0)).optional()?
                 && let Ok(ps) = serde_json::from_str::<Vec<String>>(&raw)
             {
@@ -443,32 +402,35 @@ fn ancestor_distances(repo: &Repo, start: &str, limit: usize) -> Result<HashMap<
     })
 }
 
-fn candidate_donor_lines(repo: &Repo, dst: &LineRecord, from_hint: Option<&str>, allow_ancestors: bool) -> Result<Vec<(String, usize)>> {
+fn candidate_donor_lines(
+    repo: &Repo, dst: &LineRecord, from_hint: Option<&str>, cache_name: &str, decl: &CacheDecl, allow_ancestors: bool,
+) -> Result<Vec<(String, usize)>> {
     let Some(dst_head) = dst.layer_heads.get("main").map(String::as_str) else { return Ok(Vec::new()); };
     let hint_name = from_hint.map(|r| r.strip_prefix("refs/heads/").unwrap_or(r));
-    let dists = if allow_ancestors {
-        ancestor_distances(repo, dst_head, 8192)?
-    } else {
-        HashMap::from([(dst_head.to_owned(), 0usize)])
-    };
-    let mut ranked: Vec<(usize, u8, String)> = Vec::new();
-    for line in repo.list_lines()? {
+    // Filter to lines that actually have a non-empty cache directory before walking commit ancestry.
+    let eligible: Vec<(String, String)> = repo.list_lines()?.into_iter().filter_map(|line| {
         if line.name == dst.name || line.mount_kind == "lazy" || !Path::new(&line.path).is_dir()
             || repo.vfs_offline(&line) || !non_main_layers_match(&line, dst)
         {
-            continue;
+            return None;
         }
-        let Some(h) = line.layer_heads.get("main").map(String::as_str) else { continue };
-        let Some(&dist) = dists.get(h) else { continue };
-        let tier = if hint_name == Some(line.name.as_str()) {
-            0u8
-        } else if line.name == layr_core::MAIN_LAYER {
-            1u8
-        } else {
-            2u8
-        };
-        ranked.push((dist, tier, line.name));
-    }
+        let h = line.layer_heads.get("main")?.clone();
+        if !allow_ancestors && h != dst_head { return None; }
+        let dir = CacheManager::declared_dir(repo, Path::new(&line.path), Some(&line.name), cache_name, decl).ok()?;
+        (dir.is_dir() && !graph_is_empty(&dir).unwrap_or(true)).then_some((line.name, h))
+    }).collect();
+    if eligible.is_empty() { return Ok(Vec::new()); }
+    let need_ancestors: HashSet<&str> = eligible.iter().map(|(_, h)| h.as_str()).filter(|&h| h != dst_head).collect();
+    let dists = if allow_ancestors && !need_ancestors.is_empty() {
+        ancestor_distances(repo, dst_head, &need_ancestors, 8192)?
+    } else {
+        HashMap::from([(dst_head.to_owned(), 0usize)])
+    };
+    let mut ranked: Vec<(usize, u8, String)> = eligible.into_iter().filter_map(|(name, h)| {
+        let dist = if h == dst_head { 0 } else { *dists.get(&h)? };
+        let tier = if hint_name == Some(name.as_str()) { 0u8 } else if name == layr_core::MAIN_LAYER { 1u8 } else { 2u8 };
+        Some((dist, tier, name))
+    }).collect();
     ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
     Ok(ranked.into_iter().map(|(d, _, n)| (n, d)).collect())
 }
@@ -518,7 +480,7 @@ impl CacheManager {
         batch: &mut RestoreBatch,
     ) -> Result<Option<MaterializeReport>> {
         let Some(dst_head) = dst.layer_heads.get("main").map(String::as_str) else { return Ok(None); };
-        for (donor_name, _) in candidate_donor_lines(repo, dst, from_hint, allow_ancestors)? {
+        for (donor_name, _) in candidate_donor_lines(repo, dst, from_hint, cache_name, decl, allow_ancestors)? {
             let Ok(_donor_lock) = repo.try_lock_line_workspace(&donor_name) else { continue };
             // Re-read donor under its workspace lock and skip lines with pending workspace ops.
             let Ok(Some(donor)) = repo.get_line(&donor_name) else { continue };
@@ -582,11 +544,16 @@ impl CacheManager {
         {
             return Ok(report);
         }
+        let config = repo.load_effective_config(Some(dst_root))?;
+        if config.caches.is_empty() { return Ok(report); }
+        let any_src_cache = config.caches.iter().any(|(cname, decl)| {
+            Self::declared_dir(repo, src_root, Some(&src.name), cname, decl)
+                .is_ok_and(|d| d.is_dir() && !graph_is_empty(&d).unwrap_or(true))
+        });
+        if !any_src_cache { return Ok(report); }
         if !repo.workspace_changes_unlocked(&dst)?.is_empty() {
             return Ok(report);
         }
-        let config = repo.load_effective_config(Some(dst_root))?;
-        if config.caches.is_empty() { return Ok(report); }
 
         let mut batch = RestoreBatch::for_workspace(&dst);
         for (cname, decl) in restore_order(config.caches) {

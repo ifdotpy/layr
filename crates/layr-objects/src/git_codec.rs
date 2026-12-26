@@ -35,16 +35,21 @@ impl GitObjKind {
     }
 }
 
+/// Compute raw SHA-1 digest of `data`.
+pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    Sha1::digest(data).into()
+}
+
 /// Compute canonical Git SHA-1 object ID (`"<kind> <len>\0<body>"`).
 pub fn git_hash(kind: GitObjKind, body: &[u8]) -> GitOid {
+    let mut hdr = [0u8; 32];
+    let mut cur = std::io::Cursor::new(&mut hdr[..]);
+    let _ = write!(cur, "{} {}\0", kind.as_str(), body.len());
+    let n = cur.position() as usize;
     let mut hasher = Sha1::new();
-    let header = format!("{} {}\0", kind.as_str(), body.len());
-    hasher.update(header.as_bytes());
+    hasher.update(&hdr[..n]);
     hasher.update(body);
-    let digest = hasher.finalize();
-    let mut out = [0u8; 20];
-    out.copy_from_slice(&digest);
-    GitOid(out)
+    GitOid(hasher.finalize().into())
 }
 
 /// Encode a canonical loose Git object (zlib-compressed `"<kind> <len>\0<body>"`).

@@ -1819,31 +1819,69 @@ pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, repo: &Repo, epoch: Opti
         bail!("checkpoint epoch {target} data directory is missing: {}", src_dir.display());
     }
     let target_heads = meta.base_heads.as_ref().unwrap_or(&line.layer_heads);
-    // Pre-flight target and current head trees BEFORE deleting any local files so a missing
-    // object never leaves the workspace partially wiped.
-    let base_f = repo.collect_heads_files(target_heads)?;
-    let cur_f = if target_heads != &line.layer_heads { Some(repo.collect_heads_files(&line.layer_heads)?) } else { None };
     let root = PathBuf::from(&line.path);
-    let mut removable: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    let added_paths: Vec<PathBuf> = repo.workspace_changes_unlocked(&line)?.into_values().flatten()
-        .filter(|e| e.kind == FileChangeKind::Added).map(|e| root.join(e.path)).collect();
-    removable.extend(added_paths.iter().cloned());
-    removable.extend(meta.deleted_paths.iter().map(|rel| root.join(rel)));
-    if let Some(ref cf) = cur_f { for rel in cf.keys() { if !base_f.contains_key(rel) { removable.insert(root.join(rel)); } } }
-    for rel in base_f.keys() { ensure_no_dir_collision(&root.join(rel), &removable)?; }
-    check_overlay_collisions(&src_dir, &root, is_new_fmt, &removable)?;
-    repo.db.write(|tx| layr_core::Repo::note_workspace_write_tx(tx, &line_name))?; // A failed write still leaves the line active.
-    for p in &added_paths { if p.symlink_metadata().is_ok() { let _ = fs::remove_file(p); prune_empty_ancestors(&root, p); } }
-    let mut base_line = line.clone();
-    if let Some(cur_f) = cur_f {
-        for rel in cur_f.keys().filter(|r| !base_f.contains_key(*r)) {
-            let p = root.join(rel);
-            if p.symlink_metadata().is_ok() { let _ = fs::remove_file(&p); prune_empty_ancestors(&root, &p); }
+    let changes = repo.workspace_changes_unlocked(&line)?;
+    let mut added_paths = Vec::new();
+    let mut dirty_tracked: Vec<(String, String)> = Vec::new();
+    for (layer, entries) in changes {
+        for entry in entries {
+            if entry.kind == FileChangeKind::Added { added_paths.push(root.join(entry.path)); }
+            else { dirty_tracked.push((layer.clone(), entry.path)); }
         }
-        base_line.layer_heads = target_heads.clone();
     }
-    repo.materialize_line_layers(&base_line)?;
-    for rel in &meta.deleted_paths { let p = root.join(rel); let _ = fs::remove_file(&p); prune_empty_ancestors(&root, &p); }
+    let same_heads = target_heads == &line.layer_heads;
+    let deleted_set: std::collections::HashSet<&str> = meta.deleted_paths.iter().map(String::as_str).collect();
+    let mut removable: std::collections::HashSet<PathBuf> = added_paths.iter().cloned().chain(meta.deleted_paths.iter().map(|r| root.join(r))).collect();
+    let mut restore_files: BTreeMap<String, layr_core::FlatFile> = BTreeMap::new();
+    let mut restore_gitlinks: Vec<String> = Vec::new();
+    let full_restore = if same_heads {
+        let mut head_commits: BTreeMap<&str, layr_core::CommitRecord> = BTreeMap::new();
+        for (l, oid) in target_heads {
+            head_commits.insert(l.as_str(), repo.get_commit(oid)?.ok_or_else(|| anyhow!("missing commit {oid} for layer '{l}'"))?);
+        }
+        let mut priv_cache: BTreeMap<String, BTreeMap<String, layr_core::FlatFile>> = BTreeMap::new();
+        for (layer, rel) in &dirty_tracked {
+            if deleted_set.contains(rel.as_str()) { continue; }
+            let c = head_commits.get(layer.as_str()).ok_or_else(|| anyhow!("missing head commit for layer '{layer}'"))?;
+            if layer == layr_core::MAIN_LAYER || repo.layer_uses_git_objects(layer) || c.tree_id.len() == 40 {
+                let Some((oid, mode)) = repo.resolve_git_path_oid(&c.tree_id, rel)? else {
+                    bail!("tracked path '{rel}' missing from commit {}", c.oid);
+                };
+                if mode == 0o160000 { restore_gitlinks.push(rel.clone()); continue; }
+                let (layr_objects::GitObjKind::Blob, bytes) = repo.pool.get_git_object(&oid)? else {
+                    bail!("expected Git blob for '{rel}' in commit {}", c.oid);
+                };
+                ensure_no_dir_collision(&root.join(rel), &removable)?;
+                restore_files.insert(rel.clone(), layr_core::FlatFile { mode: mode & 0o777, bytes, symlink: mode == 0o120000, mtime: 0 });
+            } else {
+                if !priv_cache.contains_key(layer) { priv_cache.insert(layer.clone(), repo.read_commit_files(c)?); }
+                let flat = priv_cache[layer].get(rel).ok_or_else(|| anyhow!("tracked path '{rel}' missing from private commit {}", c.oid))?.clone();
+                ensure_no_dir_collision(&root.join(rel), &removable)?;
+                restore_files.insert(rel.clone(), flat);
+            }
+        }
+        None
+    } else {
+        let (base_f, cur_f) = (repo.collect_heads_files(target_heads)?, repo.collect_heads_files(&line.layer_heads)?);
+        let removed_old: Vec<PathBuf> = cur_f.keys().filter(|r| !base_f.contains_key(*r)).map(|r| root.join(r)).collect();
+        removable.extend(removed_old.iter().cloned());
+        for rel in base_f.keys() { ensure_no_dir_collision(&root.join(rel), &removable)?; }
+        Some(removed_old)
+    };
+    check_overlay_collisions(&src_dir, &root, is_new_fmt, &removable)?;
+    repo.db.write(|tx| layr_core::Repo::note_workspace_write_tx(tx, &line_name))?;
+    let remove_p = |p: &Path| { if p.symlink_metadata().is_ok() { let _ = fs::remove_file(p); prune_empty_ancestors(&root, p); } };
+    for p in &added_paths { remove_p(p); }
+    if let Some(removed_old) = full_restore {
+        for p in &removed_old { remove_p(p); }
+        let mut base_line = line.clone();
+        base_line.layer_heads = target_heads.clone();
+        repo.materialize_line_layers(&base_line)?;
+    } else {
+        for (rel, flat) in &restore_files { layr_core::Repo::validate_workspace_rel_path(&root, rel)?; repo.write_flat_file(&line, rel, flat)?; }
+        for rel in &restore_gitlinks { layr_core::Repo::validate_workspace_rel_path(&root, rel)?; fs::create_dir_all(root.join(rel))?; }
+    }
+    for rel in &meta.deleted_paths { remove_p(&root.join(rel)); }
     copy_overlay_dir(&src_dir, &root, is_new_fmt)?;
     repo.db.write(|tx| {
         tx.execute("UPDATE lines SET active_epoch = ?1 WHERE name = ?2", rusqlite::params![i64::from(target), line_name])?;

@@ -325,22 +325,19 @@ CREATE TABLE IF NOT EXISTS layer_pins (
     pinned_at INTEGER NOT NULL,
     PRIMARY KEY(layer, path_glob)
 );
-
-CREATE TABLE IF NOT EXISTS stat_cache (
-    line_name TEXT NOT NULL,
-    path TEXT NOT NULL,
-    dev INTEGER NOT NULL,
-    ino INTEGER NOT NULL,
-    size INTEGER NOT NULL,
-    mtime_sec INTEGER NOT NULL,
-    mtime_nsec INTEGER NOT NULL,
-    ctime_sec INTEGER NOT NULL,
-    ctime_nsec INTEGER NOT NULL,
-    mode INTEGER NOT NULL,
-    git_oid TEXT NOT NULL,
-    PRIMARY KEY(line_name, path)
-);
 "#;
+
+const STAT_CACHE_DDL: &str = "CREATE TABLE IF NOT EXISTS stat_cache (
+    line_name TEXT NOT NULL, path TEXT NOT NULL, dev INTEGER NOT NULL, ino INTEGER NOT NULL,
+    size INTEGER NOT NULL, mtime_sec INTEGER NOT NULL, mtime_nsec INTEGER NOT NULL,
+    ctime_sec INTEGER NOT NULL, ctime_nsec INTEGER NOT NULL, mode INTEGER NOT NULL,
+    git_oid TEXT NOT NULL, PRIMARY KEY(line_name, path)
+)";
+
+const CACHE_BUCKET_RANK_FROM: &str = "SELECT rowid, last_used_at, created_at,
+    ROW_NUMBER() OVER (PARTITION BY cache_name, os, arch,
+        CASE WHEN toolchain LIKE 'v3/%' THEN substr(toolchain, 4) ELSE toolchain END
+        ORDER BY created_at DESC, last_used_at DESC, rowid DESC) AS rn FROM cache_entries";
 
 pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 23;
 
@@ -539,49 +536,19 @@ impl ProjectDb {
         &self.path
     }
 
-    /// Prune older `cache_entries` rows beyond the newest `keep_entries` per
-    /// `(cache_name, os, arch, toolchain)` bucket.
     pub fn prune_cache_entries_keep(&self, keep_entries: usize) -> Result<usize> {
-        if keep_entries == 0 {
-            return Ok(0);
-        }
-        self.write(|tx| {
-            let deleted = tx.execute(
-                "DELETE FROM cache_entries
-                 WHERE rowid IN (
-                     SELECT rowid FROM (
-                         SELECT rowid,
-                                ROW_NUMBER() OVER (
-                                    PARTITION BY cache_name, os, arch,
-                                        CASE WHEN toolchain LIKE 'v3/%' THEN substr(toolchain, 4) ELSE toolchain END
-                                    ORDER BY created_at DESC, last_used_at DESC, rowid DESC
-                                ) AS rn
-                         FROM cache_entries
-                     )
-                     WHERE rn > ?1
-                 )",
-                rusqlite::params![keep_entries as i64],
-            )?;
-            Ok(deleted)
-        })
+        if keep_entries == 0 { return Ok(0); }
+        let sql = format!("DELETE FROM cache_entries WHERE rowid IN (SELECT rowid FROM ({CACHE_BUCKET_RANK_FROM}) WHERE rn > ?1)");
+        self.write(|tx| Ok(tx.execute(&sql, rusqlite::params![keep_entries as i64])?))
     }
 
-    /// Prune least-recently-used `action_cache` rows until total retained bytes <= `max_bytes`.
     pub fn prune_action_cache_to_bytes(&self, max_bytes: u64) -> Result<usize> {
         self.write(|tx| {
-            let mut stmt = tx.prepare(
-                "SELECT key, bytes FROM action_cache ORDER BY last_used_at ASC, created_at ASC, rowid ASC",
-            )?;
-            let rows: Vec<(String, u64)> = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64)))?
-                .collect::<std::result::Result<_, _>>()?;
-            drop(stmt);
-            let mut total: u64 = rows.iter().map(|(_, b)| *b).sum();
-            let mut deleted = 0usize;
+            let rows: Vec<(String, u64)> = tx.prepare("SELECT key, bytes FROM action_cache ORDER BY last_used_at ASC, created_at ASC, rowid ASC")?
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64)))?.collect::<std::result::Result<_, _>>()?;
+            let (mut total, mut deleted) = (rows.iter().map(|(_, b)| *b).sum::<u64>(), 0usize);
             for (key, bytes) in rows {
-                if total <= max_bytes {
-                    break;
-                }
+                if total <= max_bytes { break; }
                 deleted += tx.execute("DELETE FROM action_cache WHERE key = ?1", rusqlite::params![key])?;
                 total = total.saturating_sub(bytes);
             }
@@ -589,29 +556,10 @@ impl ProjectDb {
         })
     }
 
-    /// Delete the single oldest `cache_entries` row whose bucket still has more than 1 entry,
-    /// returning `true` if a row was removed. Always preserves the newest entry in every bucket.
     pub fn prune_oldest_cache_entry_keeping_one(&self) -> Result<bool> {
+        let sql = format!("SELECT rowid FROM ({CACHE_BUCKET_RANK_FROM}) WHERE rn > 1 ORDER BY last_used_at ASC, created_at ASC, rowid ASC LIMIT 1");
         self.write(|tx| {
-            let victim: Option<i64> = tx
-                .query_row(
-                    "SELECT rowid FROM (
-                         SELECT rowid, last_used_at, created_at,
-                                ROW_NUMBER() OVER (
-                                    PARTITION BY cache_name, os, arch,
-                                        CASE WHEN toolchain LIKE 'v3/%' THEN substr(toolchain, 4) ELSE toolchain END
-                                    ORDER BY created_at DESC, last_used_at DESC, rowid DESC
-                                ) AS rn
-                         FROM cache_entries
-                     )
-                     WHERE rn > 1
-                     ORDER BY last_used_at ASC, created_at ASC, rowid ASC
-                     LIMIT 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .ok();
-            let Some(rowid) = victim else { return Ok(false); };
+            let Some(rowid): Option<i64> = tx.query_row(&sql, [], |r| r.get(0)).ok() else { return Ok(false); };
             Ok(tx.execute("DELETE FROM cache_entries WHERE rowid = ?1", rusqlite::params![rowid])? > 0)
         })
     }
@@ -660,6 +608,7 @@ impl ProjectDb {
         let conn = self.connect()?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(STAT_CACHE_DDL)?;
         drop(conn);
         // Non-destructive forward migration for existing meta.sqlite databases (ADR-0009),
         // serialized inside an IMMEDIATE write transaction so concurrent first opens never race.
@@ -734,23 +683,7 @@ impl ProjectDb {
             }
             if !has_col("stat_cache", "ctime_sec")? {
                 tx.execute("DROP TABLE IF EXISTS stat_cache", [])?;
-                tx.execute(
-                    "CREATE TABLE stat_cache (
-                        line_name TEXT NOT NULL,
-                        path TEXT NOT NULL,
-                        dev INTEGER NOT NULL,
-                        ino INTEGER NOT NULL,
-                        size INTEGER NOT NULL,
-                        mtime_sec INTEGER NOT NULL,
-                        mtime_nsec INTEGER NOT NULL,
-                        ctime_sec INTEGER NOT NULL,
-                        ctime_nsec INTEGER NOT NULL,
-                        mode INTEGER NOT NULL,
-                        git_oid TEXT NOT NULL,
-                        PRIMARY KEY(line_name, path)
-                    )",
-                    [],
-                )?;
+                tx.execute(STAT_CACHE_DDL, [])?;
             }
             if !has_col("cache_entries", "format")? {
                 tx.execute("ALTER TABLE cache_entries ADD COLUMN format TEXT NOT NULL DEFAULT 'tree'", [])?;

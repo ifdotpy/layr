@@ -45,7 +45,58 @@ pub(crate) fn clean_git_in(dot_git_dir: &Path) -> Command {
     cmd
 }
 
+/// Fast pure-Rust resolution for `HEAD` and plain `refs/...` in loose files and `packed-refs`,
+/// avoiding spawning `git rev-parse` on every hot-path check. Returns `None` if unborn, exotic
+/// (reftable, per-worktree ref, unreadable file), or zero OID so callers fall back to Git.
+fn resolve_loose_or_packed_ref(dot_git_dir: &Path, ref_name: &str) -> Option<String> {
+    let common_buf;
+    let common = match fs::read_to_string(dot_git_dir.join("commondir")) {
+        Ok(raw) => {
+            let rel = raw.trim();
+            if rel.is_empty() { return None; }
+            let p = Path::new(rel);
+            common_buf = if p.is_absolute() { p.to_path_buf() } else { dot_git_dir.join(p) };
+            common_buf.as_path()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => dot_git_dir,
+        Err(_) => return None,
+    };
+    if common.join("reftable").exists() { return None; }
+    let mut cur = ref_name.to_owned();
+    for _ in 0..8 {
+        if cur != "HEAD" {
+            if validate_strict_git_ref_name(&cur).is_err()
+                || cur.starts_with("refs/worktree/") || cur.starts_with("refs/bisect/") || cur.starts_with("refs/rewritten/")
+            { return None; }
+        }
+        let path = if cur == "HEAD" { dot_git_dir } else { common }.join(&cur);
+        match fs::read_to_string(&path) {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                if let Some(target) = trimmed.strip_prefix("ref:") { cur = target.trim().to_owned(); continue; }
+                return (trimmed.len() == 40).then(|| GitOid::from_hex(trimmed).ok()).flatten()
+                    .filter(|o| *o != GitOid::ZERO).map(|o| o.to_hex());
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory | std::io::ErrorKind::IsADirectory) => {}
+            Err(_) => return None,
+        }
+        if cur == "HEAD" { return None; }
+        let packed = fs::read_to_string(common.join("packed-refs")).ok()?;
+        for line in packed.lines() {
+            if line.starts_with('#') || line.starts_with('^') { continue; }
+            if let Some((oid, name)) = line.split_once(' ') && name == cur && oid.len() == 40
+                && let Ok(parsed) = GitOid::from_hex(oid) && parsed != GitOid::ZERO
+            { return Some(parsed.to_hex()); }
+        }
+        return None;
+    }
+    None
+}
+
 pub(crate) fn resolve_git_ref_oid(dot_git_dir: &Path, ref_name: &str) -> Option<String> {
+    if let Some(oid) = resolve_loose_or_packed_ref(dot_git_dir, ref_name) {
+        return Some(oid);
+    }
     let out = clean_git_in(dot_git_dir).args(["rev-parse", "--verify", "-q", ref_name]).output().ok()?;
     if !out.status.success() { return None; }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -321,15 +372,16 @@ pub(crate) fn sync_index(
     if !had_head_file && (prev_synced_oid.is_some() || index_exists || prev_synced_res.is_err()) {
         bail!("refusing to overwrite Git state in {} while HEAD is missing", dot_git_dir.display());
     }
+    let detached = head_oid.is_some() && is_expected_detached_branch(dot_git_dir, &branch_ref);
+    let target_ref = if detached { "HEAD" } else { &branch_ref };
+    let mut prev_oid = resolve_git_ref_oid(dot_git_dir, target_ref);
     let mut validated_cas_old: Option<Option<String>> = None;
     if let Some(oid) = head_oid && let Some(exp_opt) = expected_old_head {
-        let detached_now = is_expected_detached_branch(dot_git_dir, &branch_ref);
-        let target_ref = if detached_now { "HEAD" } else { &branch_ref };
-        let mut prev_now = resolve_git_ref_oid(dot_git_dir, target_ref);
+        let mut prev_now = prev_oid.clone();
         if had_head_file {
             let cur_head = fs::read_to_string(&head_path).with_context(|| format!("read {}", head_path.display()))?;
             let trimmed = cur_head.trim();
-            let valid_head = if detached_now {
+            let valid_head = if detached {
                 if GitOid::from_hex(trimmed).is_ok() {
                     if prev_now.is_none() { prev_now = Some(trimmed.to_string()); }
                     prev_now.as_deref() == Some(trimmed)
@@ -343,6 +395,7 @@ pub(crate) fn sync_index(
                 bail!("refusing to overwrite unexpected Git HEAD ({trimmed}) in {}", dot_git_dir.display());
             }
         }
+        prev_oid = prev_now.clone();
         let oid_hex = oid.to_string();
         let cas_target = match (exp_opt, prev_now.as_deref()) {
             (None, None) => Some(None),
@@ -360,8 +413,6 @@ pub(crate) fn sync_index(
 
     // A Git ref cannot be both a branch and a namespace (e.g. topic and
     // topic/nested). Keep the line's commit as detached HEAD in that case.
-    let detached = head_oid.is_some() && is_expected_detached_branch(dot_git_dir, &branch_ref);
-    let prev_oid = resolve_git_ref_oid(dot_git_dir, if detached { "HEAD" } else { &branch_ref });
     if let Some(oid) = head_oid {
         let oid_hex = oid.to_string();
         let cas_old = match &validated_cas_old {
@@ -497,73 +548,37 @@ pub fn git_ls_remote_oid(
     git_ls_remote_oid_in_bridge(&tmp, remote_url, remote_ref)
 }
 
-fn git_ls_remote_oid_in_bridge(
-    git_dir: &Path,
-    remote_url: &str,
-    remote_ref: &str,
-) -> Result<Option<GitOid>> {
-    let out = git_in(git_dir)
-        .args(["ls-remote", "--refs", remote_url, remote_ref])
-        .output()
-        .context("spawn git ls-remote")?;
-    if !out.status.success() {
-        bail!("git ls-remote {remote_url} {remote_ref} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
+fn git_ls_remote_oid_in_bridge(git_dir: &Path, remote_url: &str, remote_ref: &str) -> Result<Option<GitOid>> {
+    let out = git_in(git_dir).args(["ls-remote", "--refs", remote_url, remote_ref]).output().context("spawn git ls-remote")?;
+    if !out.status.success() { bail!("git ls-remote {remote_url} {remote_ref} failed: {}", String::from_utf8_lossy(&out.stderr).trim()); }
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let mut parts = line.split_whitespace();
-        if let (Some(oid_hex), Some(rname)) = (parts.next(), parts.next()) && rname == remote_ref {
-            return Ok(Some(GitOid::from_hex(oid_hex)?));
-        }
+        if let (Some(oid_hex), Some(rname)) = (parts.next(), parts.next()) && rname == remote_ref { return Ok(Some(GitOid::from_hex(oid_hex)?)); }
     }
     Ok(None)
 }
 
-/// Push `Layer("main")` canonical Git commits to any Git remote (local bare repo, SSH, HTTPS/GitHub)
-/// using a tiny temporary bare git staging dir whose `alternates` points ONLY at `pool.git_objects_dir()`.
-/// Private layers are physically absent from `pool.git_objects_dir()`, guaranteeing zero leakage.
-pub fn git_push_public(
-    pool: &ObjectPool,
-    remote_url: &str,
-    local_oid: &GitOid,
-    remote_ref: &str,
-) -> Result<()> {
+pub fn git_push_public(pool: &ObjectPool, remote_url: &str, local_oid: &GitOid, remote_ref: &str) -> Result<()> {
     git_push_public_outcome(pool, remote_url, local_oid, remote_ref).map(drop)
 }
 
-/// Push a public ref (tag or branch) without running a commit-count walk, returning actual
-/// transferred pack objects parsed from `git push --progress`.
-pub fn git_push_public_outcome(
-    pool: &ObjectPool,
-    remote_url: &str,
-    local_oid: &GitOid,
-    remote_ref: &str,
-) -> Result<GitPushOutcome> {
+pub fn git_push_public_outcome(pool: &ObjectPool, remote_url: &str, local_oid: &GitOid, remote_ref: &str) -> Result<GitPushOutcome> {
     push_ref(pool, remote_url, local_oid, remote_ref, PushMode::FastForward(None), None, None)
 }
 
-/// Outcome of pushing a ref to a Git remote, parsed from `git push --porcelain --progress`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitPushOutcome {
-    /// Remote ref already pointed at `local_oid` (0 new commits pushed).
     UpToDate,
-    /// Remote ref was created or updated with commit count and actual transferred pack objects.
     Updated { pushed_commits: usize, pushed_objects: usize },
 }
 
-pub fn git_push_public_with_lease(
-    pool: &ObjectPool, url: &str, oid: &GitOid, name: &str, expected: Option<&GitOid>,
-) -> Result<()> {
+pub fn git_push_public_with_lease(pool: &ObjectPool, url: &str, oid: &GitOid, name: &str, expected: Option<&GitOid>) -> Result<()> {
     push_ref(pool, url, oid, name, PushMode::FastForward(expected), None, None).map(drop)
 }
 
-pub enum PushMode<'a> {
-    FastForward(Option<&'a GitOid>),
-    Replace(Option<&'a GitOid>),
-}
+pub enum PushMode<'a> { FastForward(Option<&'a GitOid>), Replace(Option<&'a GitOid>) }
 
-pub fn push_tracked(
-    pool: &ObjectPool, url: &str, oid: &GitOid, name: &str, mode: PushMode<'_>, lock: &fs::File,
-) -> Result<GitPushOutcome> {
+pub fn push_tracked(pool: &ObjectPool, url: &str, oid: &GitOid, name: &str, mode: PushMode<'_>, lock: &fs::File) -> Result<GitPushOutcome> {
     push_ref(pool, url, oid, name, mode, Some(lock), None)
 }
 

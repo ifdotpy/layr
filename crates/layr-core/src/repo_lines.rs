@@ -14,6 +14,61 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Return `true` only when `idx_path` (and any referenced split-index base) is a valid SHA-1
+/// Git index v2/v3/v4 containing zero gitlink (`0o160000`) entries. On any doubt, returns `false`
+/// so callers fall back to `git ls-files -s -z`.
+fn git_index_definitely_has_no_gitlinks(dg: &Path, idx_path: &Path) -> bool {
+    fn check(dg: &Path, path: &Path, allow_split: bool) -> bool {
+        let Ok(data) = fs::read(path) else { return false; };
+        if data.len() < 32 || &data[..4] != b"DIRC" { return false; }
+        let body_end = data.len() - 20;
+        if layr_objects::sha1_digest(&data[..body_end]) != data[body_end..] { return false; }
+        let ver = u32::from_be_bytes(data[4..8].try_into().unwrap());
+        let count = u32::from_be_bytes(data[8..12].try_into().unwrap()) as usize;
+        if !(2..=4).contains(&ver) { return false; }
+        let mut pos = 12usize;
+        for _ in 0..count {
+            let start = pos;
+            if pos + 62 > body_end { return false; }
+            let mode = u32::from_be_bytes(data[pos + 24..pos + 28].try_into().unwrap());
+            // Reject gitlinks (0o160000) and sparse-directory entries (0o040000, which can hide gitlinks).
+            if matches!(mode & 0o170000, 0o160000 | 0o040000) { return false; }
+            let flags = u16::from_be_bytes(data[pos + 60..pos + 62].try_into().unwrap());
+            pos += if ver >= 3 && (flags & 0x4000) != 0 { 64 } else { 62 };
+            if pos > body_end { return false; }
+            if ver == 4 {
+                while pos < body_end && (data[pos] & 0x80) != 0 { pos += 1; }
+                pos += 1;
+                let Some(rel) = memchr::memchr(0, &data[pos.min(body_end)..body_end]) else { return false; };
+                pos += rel + 1;
+            } else {
+                let Some(rel) = memchr::memchr(0, &data[pos..body_end]) else { return false; };
+                pos = start + ((pos + rel - start + 8) & !7);
+            }
+            if pos > body_end { return false; }
+        }
+        while pos + 8 <= body_end {
+            let sig = &data[pos..pos + 4];
+            let elen = u32::from_be_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let payload_start = pos + 8;
+            let Some(next) = payload_start.checked_add(elen).filter(|&e| e <= body_end) else { return false; };
+            if sig == b"link" {
+                if !allow_split || elen < 20 { return false; }
+                let oid = &data[payload_start..payload_start + 20];
+                if oid.iter().any(|&b| b != 0) && !check(dg, &dg.join(format!("sharedindex.{}", hex::encode(oid))), false) {
+                    return false;
+                }
+            } else if !sig[0].is_ascii_uppercase() {
+                // Unknown mandatory/lowercase extension (e.g. `sdir` sparse-index): fall back to Git.
+                return false;
+            }
+            pos = next;
+        }
+        pos == body_end
+    }
+    check(dg, idx_path, true)
+}
+
 impl Repo {
     pub(crate) const LINE_COLS: &'static str =
         "name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, storage_id, is_attached, created_at, write_activity_at,
@@ -199,15 +254,20 @@ impl Repo {
         Ok(canon)
     }
 
-    pub(crate) fn persist_new_line_op(&self, kind: &str, summary: &str, rec: &LineRecord) -> Result<()> {
-        self.persist_line(rec, Some((kind, summary)))
+    pub(crate) fn persist_line(&self, rec: &LineRecord, op: Option<(&str, &str)>) -> Result<()> {
+        self.persist_line_with_seeds(rec, op, &[])
     }
 
-    pub(crate) fn persist_line(&self, rec: &LineRecord, op: Option<(&str, &str)>) -> Result<()> {
+    pub(crate) fn persist_line_with_seeds(
+        &self, rec: &LineRecord, op: Option<(&str, &str)>, seeds: &[(String, crate::stat_cache::StatEntry)],
+    ) -> Result<()> {
         let mut published = false;
         let insert = |tx: &rusqlite::Transaction<'_>| {
             Self::clear_stat_cache_tx(tx, &rec.name)?;
             self.insert_line_row(tx, rec, None)?;
+            if !seeds.is_empty() {
+                Self::best_effort_stat_cache_tx(tx, &rec.name, |c| Self::insert_stat_entries_tx(c, &rec.name, seeds, false));
+            }
             if let Some(oid) = rec.layer_heads.get(crate::layer::MAIN_LAYER) {
                 Self::upsert_ref_tx(tx, crate::layer::MAIN_LAYER, &format!("refs/heads/{}", rec.name), oid, false, rec.created_at)?;
             }
@@ -406,7 +466,7 @@ impl Repo {
             let restored = work.as_ref().map(|w| self.apply_work_entries(&rec, w)).transpose()?;
             let prepared = prepare(&rec)?;
             // External editors do not take our locks. Verify the copy before publishing it.
-            let mut seeds = None;
+            let mut seeds = Vec::new();
             if let Some((src, mut before, links)) = original {
                 if self.fork_files(src, &[])? != before { bail!("input_changed: source changed while forking"); }
                 let mut isolated = Vec::new();
@@ -421,16 +481,14 @@ impl Repo {
                 if copied != before {
                     bail!("input_changed: copied files or staged submodules differ from source");
                 }
-                seeds = Some(found);
+                seeds = found;
             }
             if let Some(entries) = restored {
                 let scan = self.work_files_match(&rec, &entries)?.context("input_changed: workspace no longer matches the recorded input")?;
                 rec.write_activity = Self::dirty_write_activity(Path::new(&rec.path), &scan.dirty);
             }
             if owned.is_some() && !Self::is_pinned(&path, &owned) { bail!("input_changed: workspace directory replaced"); }
-            self.persist_new_line_op(kind, &summary, &rec)?;
-            // The copy was hashed above to verify it, so the first scan of the new line can reuse it.
-            if let Some(seeds) = &seeds { self.seed_stat_cache(&rec.name, seeds); }
+            self.persist_line_with_seeds(&rec, Some((kind, &summary)), &seeds)?;
             Ok((rec, prepared))
         })();
         if result.is_err() {
@@ -546,7 +604,8 @@ impl Repo {
 
     pub(crate) fn read_synced_staged_gitlinks(&self, line: &LineRecord, head_oid: Option<&str>) -> Result<Option<BTreeMap<String, GitOid>>> {
         let dg = self.checked_git_dir(line, Path::new(&line.path))?;
-        if !dg.is_dir() || !dg.join("index").is_file() { return Ok(None); }
+        let idx_path = dg.join("index");
+        if !dg.is_dir() || !idx_path.is_file() { return Ok(None); }
         let synced = match crate::git::read_synced_index_head_checked(&dg)? {
             Some(m) => Some(m.as_str()) == head_oid,
             None => crate::git::resolve_git_head_checked(&dg)?.as_deref() == head_oid,
@@ -556,6 +615,11 @@ impl Repo {
         // repository can be staged directly with git add or git update-index.
         if !dg.join("HEAD").is_file() {
             bail!("missing .git/HEAD in {} while .git/index exists; restore .git/HEAD or inspect .git", dg.display());
+        }
+        // Fast path: verify the binary Git index SHA-1 and parse entries (including any split-index
+        // base) to confirm zero gitlinks/sparse-dirs — skip spawning `git ls-files` when absent.
+        if git_index_definitely_has_no_gitlinks(&dg, &idx_path) {
+            return Ok(Some(BTreeMap::new()));
         }
         let out = crate::git::clean_git_cmd().arg("--git-dir").arg(&dg).args(["ls-files", "-s", "-z"]).output()?;
         if !out.status.success() { bail!("cannot read Git index: {}", String::from_utf8_lossy(&out.stderr).trim()); }
@@ -759,14 +823,15 @@ impl Repo {
         if name == crate::layer::MAIN_LAYER { bail!("cannot delete primary line 'main'"); }
         self.repair_pending_workspace_unlocked(name)?;
         let line = self.get_line(name)?.ok_or_else(|| anyhow!("line '{name}' not found"))?;
-        let (changes, _) = self.status_fast_native(&line)?;
-        if changes.values().any(|v| !v.is_empty()) {
+        let layers = self.effective_layers_for_line(Path::new(&line.path))?;
+        let scan = self.scan_workspace(&line, &layers, None, None, false, false)?;
+        if scan.changes.values().any(|v| !v.is_empty()) {
             bail!("line '{name}' has uncommitted changes; commit or pass --force");
         }
         let root = Path::new(&line.path);
         let gl_leaf = crate::repo_merge::GitTreeLeaf { mode: 0o160000, oid: GitOid::ZERO };
-        for gl in self.main_gitlink_dirs(&line)? {
-            if !Self::disk_matches_tree_leaf(&root.join(&gl), &gl_leaf) {
+        for (gl, leaf) in scan.base.values().flat_map(|m| m.iter()) {
+            if leaf.is_gitlink() && !Self::disk_matches_tree_leaf(&root.join(gl), &gl_leaf) {
                 bail!("line '{name}' has local files in submodule '{gl}'; remove them or pass --force");
             }
         }
@@ -945,5 +1010,50 @@ impl Repo {
             let _ = std::io::Write::write_all(&mut f, sid.as_bytes());
         }
     }
+}
 
+#[cfg(test)]
+mod index_fast_path_tests {
+    use super::*;
+
+    fn build_v2_index(entries: &[(u32, &str)], exts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"DIRC");
+        buf.extend_from_slice(&2u32.to_be_bytes());
+        buf.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        for &(mode, path) in entries {
+            let start = buf.len();
+            buf.extend_from_slice(&[0u8; 24]);
+            buf.extend_from_slice(&mode.to_be_bytes());
+            buf.extend_from_slice(&[0u8; 32]);
+            buf.extend_from_slice(&(path.len().min(0xfff) as u16).to_be_bytes());
+            buf.extend_from_slice(path.as_bytes());
+            let pad = ((buf.len() - start + 8) & !7) - (buf.len() - start);
+            buf.extend(std::iter::repeat_n(0u8, pad));
+        }
+        for &(sig, payload) in exts {
+            buf.extend_from_slice(sig);
+            buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            buf.extend_from_slice(payload);
+        }
+        let sum = layr_objects::sha1_digest(&buf);
+        buf.extend_from_slice(&sum);
+        buf
+    }
+
+    #[test]
+    fn rejects_gitlinks_sparse_dirs_and_lowercase_extensions() {
+        let dg = std::env::temp_dir().join(format!("layr2-idx-test-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
+        fs::create_dir_all(&dg).unwrap();
+        let idx = dg.join("index");
+        fs::write(&idx, build_v2_index(&[(0o100644, "a.txt")], &[(b"TREE", b"")])).unwrap();
+        assert!(git_index_definitely_has_no_gitlinks(&dg, &idx));
+        fs::write(&idx, build_v2_index(&[(0o160000, "sub")], &[])).unwrap();
+        assert!(!git_index_definitely_has_no_gitlinks(&dg, &idx));
+        fs::write(&idx, build_v2_index(&[(0o040000, "sparse/")], &[])).unwrap();
+        assert!(!git_index_definitely_has_no_gitlinks(&dg, &idx));
+        fs::write(&idx, build_v2_index(&[(0o100644, "a.txt")], &[(b"sdir", b"")])).unwrap();
+        assert!(!git_index_definitely_has_no_gitlinks(&dg, &idx));
+        let _ = fs::remove_dir_all(&dg);
+    }
 }

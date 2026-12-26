@@ -591,7 +591,7 @@ impl Repo {
         })
     }
 
-    pub(crate) fn resolve_git_path_oid(&self, root: &str, path: &str) -> Result<GitStep> {
+    pub fn resolve_git_path_oid(&self, root: &str, path: &str) -> Result<GitStep> {
         self.resolve_git_path_cached(root, path, &mut HashMap::new())
     }
 }
@@ -896,28 +896,48 @@ impl Repo {
         };
         check_deadline()?;
         let norm = normalize_repo_path(rel_path)?;
-        // Walk one SQLite snapshot. Blame never needs to load or decrypt commit messages.
+        // Stream the first-parent chain in one recursive CTE over a single SQLite snapshot.
+        // Blame never needs to load or decrypt commit messages.
         struct Step { oid: String, layer: String, parent: Option<String>, tree_id: String, author: String }
         let conn = self.db.connect()?;
         conn.execute_batch("BEGIN")?;
-        let mut stmt = conn.prepare(
-            "SELECT layer, json_extract(parents_json, '$[0]'), tree_id, author FROM commits WHERE oid = ?1"
+        let mut chain_stmt = conn.prepare(
+            "WITH RECURSIVE chain(oid, layer, parent, tree_id, author, bad) AS (
+                SELECT oid, layer, json_extract(parents_json, '$[0]'), tree_id, author,
+                       (json_type(parents_json)!='array' OR (json_type(parents_json,'$[0]') IS NOT NULL AND json_type(parents_json,'$[0]')!='text'))
+                FROM commits WHERE oid = ?1
+                UNION ALL
+                SELECT c.oid, c.layer, json_extract(c.parents_json, '$[0]'), c.tree_id, c.author,
+                       (json_type(c.parents_json)!='array' OR (json_type(c.parents_json,'$[0]') IS NOT NULL AND json_type(c.parents_json,'$[0]')!='text'))
+                FROM chain ch JOIN commits c ON c.oid = ch.parent AND ch.bad = 0
+             ) SELECT oid, layer, parent, tree_id, author, bad FROM chain"
         )?;
-        let mut load = |id: &str, parent_layer: Option<&str>| -> Result<Step> {
-            let indexed = stmt.query_row([id], |r| Ok(Step {
-                oid: id.to_owned(), layer: r.get(0)?, parent: r.get(1)?, tree_id: r.get(2)?, author: r.get(3)?,
-            })).optional()?;
-            if let Some(c) = indexed { return Ok(c); }
+        let mut point_stmt = conn.prepare(
+            "SELECT layer, parents_json, tree_id, author FROM commits WHERE oid = ?1"
+        )?;
+        let mut chain_rows = chain_stmt.query([oid])?;
+        let mut chain_live = true;
+        let mut next_step = |expected_oid: &str, parent_layer: Option<&str>| -> Result<Step> {
+            if chain_live {
+                if let Some(r) = chain_rows.next()? {
+                    if r.get::<_, i64>(5)? != 0 { bail!("malformed parents_json on commit {expected_oid}"); }
+                    return Ok(Step { oid: r.get(0)?, layer: r.get(1)?, parent: r.get(2)?, tree_id: r.get(3)?, author: r.get(4)? });
+                }
+                chain_live = false;
+            } else if let Some((l, pj, tid, au)) = point_stmt.query_row([expected_oid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))).optional()? {
+                let ps: Vec<String> = serde_json::from_str(&pj).with_context(|| format!("malformed parents_json on commit {expected_oid}"))?;
+                return Ok(Step { oid: expected_oid.into(), layer: l, parent: ps.into_iter().next(), tree_id: tid, author: au });
+            }
             // Only follow a parent of the selected history. A caller-supplied start
             // must belong to this project, even when the shared pool contains its OID.
             let Some(layer) = parent_layer.filter(|l| self.layer_uses_git_objects(l)) else {
-                bail!("commit {id} is not in the local index");
+                bail!("commit {expected_oid} is not in the local index");
             };
-            let c = self.pool.get_git_commit(&GitOid::from_hex(id)?)?;
-            Ok(Step { oid: id.into(), layer: layer.into(), tree_id: c.tree.to_hex(),
+            let c = self.pool.get_git_commit(&GitOid::from_hex(expected_oid)?)?;
+            Ok(Step { oid: expected_oid.into(), layer: layer.into(), tree_id: c.tree.to_hex(),
                 parent: c.parents.first().map(GitOid::to_hex), author: format!("{} <{}>", c.author_name, c.author_email) })
         };
-        let mut current = load(oid, None)?;
+        let mut current = next_step(oid, None)?;
         let layer = current.layer.clone();
         let mut tree_cache = HashMap::new();
         let mut last_blob = None;
@@ -968,7 +988,7 @@ impl Repo {
                 truncated_reason = Some(format!("cycle detected at commit {parent_oid}"));
                 break;
             }
-            let parent = match load(parent_oid, Some(&current.layer)) {
+            let parent = match next_step(parent_oid, Some(&current.layer)) {
                 Ok(c) => c,
                 Err(e) => {
                     truncated_reason = Some(format!("parent commit {parent_oid}: {e:#}"));

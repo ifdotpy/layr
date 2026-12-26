@@ -591,17 +591,21 @@ pub(crate) fn warm_line_mode(
         layr_core::Repo::validate_workspace_rel_path(root, &decl.path)?;
         let path = root.join(&decl.path);
         let has_head = line.layer_heads.contains_key("main");
+        let mut cached_platform = None;
         if source.is_none() && fresh_checkout && selected && has_head {
             let head = &line.layer_heads["main"];
-            let platform = layr_cache::PlatformKey::for_workspace(&decl.adapter, root);
-            if !CacheManager::has_exact_cache(repo, head, &name, &decl.path, &platform)? {
-                let has_store_ancestor = CacheManager::find_warm_cache(repo, head, &name, &platform)?.is_some()
-                    || (name != decl.path && CacheManager::find_warm_cache(repo, head, &decl.path, &platform)?.is_some());
-                let adopted = if has_store_ancestor {
-                    CacheManager::adopt_from_donor_lines(repo, line, from_hint, &name, &decl, false, true, &mut batch)?
-                } else {
-                    CacheManager::adopt_from_donor_lines(repo, line, from_hint, &name, &decl, true, false, &mut batch)?
-                };
+            let (exact, has_store_ancestor) = if CacheManager::has_any_cache_rows(repo, &name, &decl.path)? {
+                let p = layr_cache::PlatformKey::for_workspace(&decl.adapter, root);
+                let ex = CacheManager::has_exact_cache(repo, head, &name, &decl.path, &p)?;
+                let anc = !ex && (CacheManager::find_warm_cache(repo, head, &name, &p)?.is_some()
+                    || (name != decl.path && CacheManager::find_warm_cache(repo, head, &decl.path, &p)?.is_some()));
+                cached_platform = Some(p);
+                (ex, anc)
+            } else {
+                (false, false)
+            };
+            if !exact {
+                let adopted = CacheManager::adopt_from_donor_lines(repo, line, from_hint, &name, &decl, !has_store_ancestor, has_store_ancestor, &mut batch)?;
                 if let Some(mut rep) = adopted {
                     batch.include(&decl, &mut rep)?;
                     outcomes.insert(name, cache_outcome(&rep));
@@ -609,13 +613,12 @@ pub(crate) fn warm_line_mode(
                 }
             }
         }
-        let restore = (selected && has_head).then_some(|batch: &mut _| CacheManager::restore_for_batch(repo, line, &name, &decl, &[], batch));
+        let restore = (selected && has_head).then_some(|batch: &mut _| {
+            CacheManager::restore_for_batch_with_platform(repo, line, &name, &decl, cached_platform.as_ref(), &[], batch)
+        });
         let live = source.map(|from| (path.as_path(), Path::new(&from.path)));
         match CacheManager::adopt_or_restore(repo, &line.name, &name, &decl, live, root, &mut batch, restore)? {
-            Some(mut rep) => {
-                batch.include(&decl, &mut rep)?;
-                outcomes.insert(name, cache_outcome(&rep));
-            }
+            Some(mut rep) => { batch.include(&decl, &mut rep)?; outcomes.insert(name, cache_outcome(&rep)); }
             None if selected => { outcomes.insert(name, "cold: no commit".into()); }
             None if source.is_none() => match CacheManager::declared_dir(repo, root, Some(&line.name), &name, &decl) {
                 Ok(dir) => batch.preserve(Some(&decl.adapter), &dir, None),

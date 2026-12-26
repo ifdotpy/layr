@@ -59,9 +59,6 @@ impl StatEntry {
     }
 }
 
-/// Settled stats of files a fork has hashed, ready for the new line's stat cache.
-pub(crate) struct StatSeeds(pub(crate) Vec<(String, StatEntry)>);
-
 /// The cutoff for using and storing stats in one workspace scan. A change after the scan starts
 /// gets a `ctime` at or after `before`, so a stat with an older `ctime` cannot hide it.
 #[derive(Clone, Copy, Debug)]
@@ -194,7 +191,7 @@ impl Repo {
         Ok((file.mode, oid, keep_bytes.then_some(file.bytes), update(&oid, len)))
     }
 
-    fn insert_stat_entries_tx(tx: &rusqlite::Transaction<'_>, line_name: &str, entries: &[(String, StatEntry)], replace: bool) -> Result<()> {
+    pub(crate) fn insert_stat_entries_tx(tx: &rusqlite::Connection, line_name: &str, entries: &[(String, StatEntry)], replace: bool) -> Result<()> {
         if entries.is_empty() { return Ok(()); }
         let mut stmt = tx.prepare_cached(if replace {
             "INSERT OR REPLACE INTO stat_cache(line_name, path, dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, mode, git_oid)
@@ -209,6 +206,31 @@ impl Repo {
         Ok(())
     }
 
+    pub(crate) fn apply_stat_cache_tx(
+        tx: &rusqlite::Connection, line_name: &str, stale_paths: &[String], updates: &[(String, StatEntry)],
+    ) -> Result<()> {
+        if !stale_paths.is_empty() {
+            let mut del = tx.prepare_cached("DELETE FROM stat_cache WHERE line_name = ?1 AND path = ?2")?;
+            for p in stale_paths { del.execute(params![line_name, p])?; }
+        }
+        Self::insert_stat_entries_tx(tx, line_name, updates, true)
+    }
+
+    /// Run an optional stat-cache update inside a SQLite savepoint so a cache error warns without
+    /// rolling back the enclosing authoritative transaction.
+    pub(crate) fn best_effort_stat_cache_tx(
+        tx: &rusqlite::Connection, line_name: &str, f: impl FnOnce(&rusqlite::Connection) -> Result<()>,
+    ) {
+        if tx.execute_batch("SAVEPOINT layr_stat_cache").is_err() { return; }
+        match f(tx) {
+            Ok(()) => { let _ = tx.execute_batch("RELEASE SAVEPOINT layr_stat_cache"); }
+            Err(e) => {
+                let _ = tx.execute_batch("ROLLBACK TO SAVEPOINT layr_stat_cache; RELEASE SAVEPOINT layr_stat_cache");
+                eprintln!("warning: cannot update the stat cache of line '{line_name}': {e:#}");
+            }
+        }
+    }
+
     /// Store the stats a scan settled, drop stale rows, and optionally record write activity in one
     /// write transaction. A stat-cache-only failure is warned and ignored; a lost activity record
     /// fails closed so an active line is never hidden.
@@ -219,11 +241,7 @@ impl Repo {
         let do_stats = write_stats && (!stale_paths.is_empty() || !updates.is_empty());
         if !do_stats && activity.is_none() { return Ok(()); }
         let written = self.db.write(|tx| {
-            if do_stats {
-                let mut del = tx.prepare_cached("DELETE FROM stat_cache WHERE line_name = ?1 AND path = ?2")?;
-                for p in stale_paths { del.execute(params![line.name, p])?; }
-                Self::insert_stat_entries_tx(tx, &line.name, updates, true)?;
-            }
+            if do_stats { Self::apply_stat_cache_tx(tx, &line.name, stale_paths, updates)?; }
             activity.map_or(Ok(()), |at| Self::record_write_activity_tx(tx, line, at))
         });
         if activity.is_some() { return written; }
@@ -234,15 +252,6 @@ impl Repo {
             );
         }
         Ok(())
-    }
-
-    /// Store stats from a fork's verification hash for `line_name`. Rows already there come from a
-    /// later scan and win.
-    pub(crate) fn seed_stat_cache(&self, line_name: &str, seeds: &StatSeeds) {
-        if seeds.0.is_empty() { return; }
-        if let Err(e) = self.db.write(|tx| Self::insert_stat_entries_tx(tx, line_name, &seeds.0, false)) {
-            eprintln!("warning: cannot seed the stat cache of line '{line_name}', so the next scan hashes {} files: {e:#}", seeds.0.len());
-        }
     }
 
     /// A scan of a workspace whose `ctime` is not trusted (a FUSE mount, LayrFS or foreign) drops

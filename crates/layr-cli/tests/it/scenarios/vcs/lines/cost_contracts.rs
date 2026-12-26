@@ -50,16 +50,17 @@ fn clean_status_reads_zero_file_contents_after_stat_cache_warm() {
     // First status populates stat_cache.
     fx.layr(&fx.main, ["status", "--json"]).ok().unwrap();
 
-    // Second status must hit stat_cache for every file with 0 content hashes and 0 writes.
+    // Second status must hit stat_cache for every file with 0 content hashes, 0 writes, and 1 tree walk.
     let (_out, cost) = fx.layr(&fx.main, ["status", "--json"]).measure().unwrap();
     assert_cost!(cost, {
         FilesStat == 200,
         StatCacheHits == 200,
         FilesHashed == 0,
         BytesHashed == 0,
+        ObjectReads <= 25,
         ObjectsWritten == 0,
         SqlWriteTxns == 0,
-        SqlStatements <= 120,
+        SqlStatements <= 45,
     });
 }
 
@@ -148,12 +149,13 @@ fn single_file_snap_scales_as_o_dirty_not_o_tree() {
     let cost_100 = fx100.layr(&fx100.main, ["snap", "-m", "edit one"]).measure().unwrap().1;
     let cost_200 = fx200.layr(&fx200.main, ["snap", "-m", "edit one"]).measure().unwrap().1;
 
-    assert_cost!(cost_100, { FilesHashed == 1, ObjectsWritten >= 1, ObjectsWritten <= 4 });
-    assert_cost!(cost_200, { FilesHashed == 1, ObjectsWritten >= 1, ObjectsWritten <= 4 });
+    assert_cost!(cost_100, { FilesHashed == 1, ObjectsWritten >= 1, ObjectsWritten <= 4, ObjectsDeduped == 0, SqlWriteTxns == 2, ObjectReads <= 24 });
+    assert_cost!(cost_200, { FilesHashed == 1, ObjectsWritten >= 1, ObjectsWritten <= 4, ObjectsDeduped == 0, SqlWriteTxns == 2, ObjectReads <= 36 });
     assert_scaling!(cost_100, cost_200, {
         FilesHashed: Scaling::Const,
         SqlWriteTxns: Scaling::Const,
         ObjectsWritten: Scaling::Const,
+        ObjectsDeduped: Scaling::Const,
     });
 }
 
@@ -184,7 +186,7 @@ fn noop_snap_and_amend_obey_cost_contracts_and_golden() {
         .layr(&fx.main, ["snap", "--amend", "-m", "amended"])
         .measure()
         .unwrap();
-    assert_cost!(amend_cost, { FilesHashed == 1, ObjectsWritten >= 1, ObjectsWritten <= 4 });
+    assert_cost!(amend_cost, { FilesHashed == 1, ObjectsWritten >= 1, ObjectsWritten <= 4, ObjectsDeduped == 0, SqlWriteTxns == 2 });
     // Compare stable structural counters via golden `.cost.json` (strip SQL statement/open counts
     // that depend on minor SQLite/PRAGMA differences).
     let mut stable = CostSnapshot::default();
@@ -216,29 +218,31 @@ fn fork_and_close_scale_as_o_1_db_work_with_zero_hashing() {
     let (_, fork100) = fx100.layr(&fx100.main, ["fork", "feat", "--json"]).measure().unwrap();
     let (_, fork200) = fx200.layr(&fx200.main, ["fork", "feat", "--json"]).measure().unwrap();
     let forked_sec = unix_now_secs();
-    assert_cost!(fork100, { FilesHashed == 0, ObjectsWritten == 0, ObjectReads <= 150 });
-    assert_cost!(fork200, { FilesHashed == 0, ObjectsWritten == 0, ObjectReads <= 270 });
+    assert_cost!(fork100, { FilesHashed == 0, ObjectsWritten == 0, ObjectReads <= 125, SqlWriteTxns <= 1, SqlStatements <= 60 });
+    assert_cost!(fork200, { FilesHashed == 0, ObjectsWritten == 0, ObjectReads <= 240, SqlWriteTxns <= 1, SqlStatements <= 60 });
     assert_scaling!(fork100, fork200, {
         FilesHashed: Scaling::Const,
         ObjectsWritten: Scaling::Const,
         ObjectReads: Scaling::Linear { slack: 30 },
         SqlWriteTxns: Scaling::Const,
+        SqlStatements: Scaling::Const,
     });
 
-    // Warm the new line's stat_cache once, then close must do zero hashing and O(N) stat calls.
+    // Warm the new line's stat_cache once, then close must do zero hashing, 1 write txn, and 1 tree walk.
     wait_past_racy_ctime_window(forked_sec);
     fx100.layr(&fx100.line("feat"), ["status", "--json"]).ok().unwrap();
     fx200.layr(&fx200.line("feat"), ["status", "--json"]).ok().unwrap();
 
     let (_, close100) = fx100.layr(&fx100.main, ["close", "feat", "--json"]).measure().unwrap();
     let (_, close200) = fx200.layr(&fx200.main, ["close", "feat", "--json"]).measure().unwrap();
-    assert_cost!(close100, { FilesHashed == 0, ObjectsWritten == 0, FilesStat <= 105 });
-    assert_cost!(close200, { FilesHashed == 0, ObjectsWritten == 0, FilesStat <= 205 });
+    assert_cost!(close100, { FilesHashed == 0, ObjectsWritten == 0, FilesStat <= 105, ObjectReads <= 15, SqlWriteTxns <= 1, SqlStatements <= 60 });
+    assert_cost!(close200, { FilesHashed == 0, ObjectsWritten == 0, FilesStat <= 205, ObjectReads <= 25, SqlWriteTxns <= 1, SqlStatements <= 60 });
     assert_scaling!(close100, close200, {
         FilesHashed: Scaling::Const,
         ObjectsWritten: Scaling::Const,
         FilesStat: Scaling::Linear { slack: 10 },
         SqlWriteTxns: Scaling::Const,
+        SqlStatements: Scaling::Const,
     });
 }
 
@@ -359,13 +363,15 @@ fn clean_merge_scales_as_o_changed_not_o_tree() {
         assert_ne!(oid, pre, "merge({tag}) must advance HEAD past {pre}");
     }
 
-    assert_cost!(m100, { FilesHashed == 0, ObjectsWritten == 2, ObjectReads <= 180 });
-    assert_cost!(m200, { FilesHashed == 0, ObjectsWritten == 2, ObjectReads <= 340 });
+    assert_cost!(m100, { FilesHashed == 0, ObjectsWritten == 2, ObjectsDeduped <= 2, ObjectReads <= 95, SqlWriteTxns <= 3, SqlStatements <= 150 });
+    assert_cost!(m200, { FilesHashed == 0, ObjectsWritten == 2, ObjectsDeduped <= 2, ObjectReads <= 175, SqlWriteTxns <= 3, SqlStatements <= 150 });
     assert_scaling!(m100, m200, {
         FilesHashed: Scaling::Const,
         ObjectsWritten: Scaling::Const,
-        ObjectReads: Scaling::Linear { slack: 40 },
+        ObjectsDeduped: Scaling::Const,
+        ObjectReads: Scaling::Linear { slack: 20 },
         SqlWriteTxns: Scaling::Const,
+        SqlStatements: Scaling::Const,
     });
 }
 
@@ -454,7 +460,7 @@ fn log_why_and_git_commands_scale_as_o_1_db_opens() {
     let (_, w20) = fx20.layr(&fx20.main, ["why", "counter.txt", "--json"]).measure().unwrap();
     let (_, w40) = fx40.layr(&fx40.main, ["why", "counter.txt", "--json"]).measure().unwrap();
     assert_cost!(w20, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 24 });
-    assert_scaling!(w20, w40, { DbOpens: Scaling::Const, FilesHashed: Scaling::Const });
+    assert_scaling!(w20, w40, { DbOpens: Scaling::Const, FilesHashed: Scaling::Const, SqlStatements: Scaling::Const });
 
     let (_, sh20) = fx20.layr(&fx20.main, ["git", "show", "@", "--json"]).measure().unwrap();
     let (_, sh40) = fx40.layr(&fx40.main, ["git", "show", "@", "--json"]).measure().unwrap();
@@ -464,7 +470,7 @@ fn log_why_and_git_commands_scale_as_o_1_db_opens() {
     let (_, bl20) = fx20.layr(&fx20.main, ["git", "blame", "counter.txt", "--json"]).measure().unwrap();
     let (_, bl40) = fx40.layr(&fx40.main, ["git", "blame", "counter.txt", "--json"]).measure().unwrap();
     assert_cost!(bl20, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 24 });
-    assert_scaling!(bl20, bl40, { DbOpens: Scaling::Const, FilesHashed: Scaling::Const });
+    assert_scaling!(bl20, bl40, { DbOpens: Scaling::Const, FilesHashed: Scaling::Const, SqlStatements: Scaling::Const });
 
     // Diverged feature line `status --json` (after merging main) scales in O(1) DB opens and SQL statements
     // as commit history depth doubles (20 -> 40).
@@ -515,7 +521,28 @@ fn undo_land_and_warm_run_work_obey_cost_contracts() {
     let (_, u_log) = fx.layr(&fx.main, ["undo", "--log", "--json"]).measure().unwrap();
     assert_cost!(u_log, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 10 });
     let (_, u_do) = fx.layr(&fx.main, ["undo", "--json"]).measure().unwrap();
-    assert_cost!(u_do, { ObjectsWritten == 0, DbOpens <= 30 });
+    assert_cost!(u_do, { ObjectsWritten == 0, ObjectReads <= 10, DbOpens <= 30 });
+
+    // Same-head checkpoint rollback restores only dirty tracked paths (O(dirty) object reads, not O(tree)).
+    let (cp100, s100) = setup_seeded_repo("cost-cp-100", 100);
+    let (cp200, s200) = setup_seeded_repo("cost-cp-200", 200);
+    if has_trusted_ctime(&cp100) {
+        wait_past_racy_ctime_window(s100.max(s200));
+        for fx in [&cp100, &cp200] {
+            fx.layr(&fx.main, ["status", "--json"]).ok().unwrap();
+            fs::write(fx.main.join("pkg_00/f_000.rs"), "pub const CP: usize = 1;\n").unwrap();
+            fx.layr(&fx.main, ["snap", "--checkpoint"]).ok().unwrap();
+            fs::write(fx.main.join("pkg_00/f_000.rs"), "pub const CP: usize = 2;\n").unwrap();
+        }
+        let (_, rb100) = cp100.layr(&cp100.main, ["undo", "--checkpoint", "1", "--json"]).measure().unwrap();
+        let (_, rb200) = cp200.layr(&cp200.main, ["undo", "--checkpoint", "1", "--json"]).measure().unwrap();
+        assert_eq!(fs::read_to_string(cp100.main.join("pkg_00/f_000.rs")).unwrap(), "pub const CP: usize = 1;\n");
+        assert_eq!(fs::read_to_string(cp200.main.join("pkg_00/f_000.rs")).unwrap(), "pub const CP: usize = 1;\n");
+        // Only the 1 dirty file's blob + tree walk (11 / 21 trees), never all 100 / 200 blobs!
+        assert_cost!(rb100, { ObjectsWritten == 0, ObjectReads <= 20, FilesHashed <= 1 });
+        assert_cost!(rb200, { ObjectsWritten == 0, ObjectReads <= 30, FilesHashed <= 1 });
+        assert_scaling!(rb100, rb200, { FilesHashed: Scaling::Const, ObjectsWritten: Scaling::Const });
+    }
 
     fx.layr(&fx.main, ["fork", "topic"]).ok().unwrap();
     let topic = fx.line("topic");
@@ -834,4 +861,38 @@ fn stat_cache_detects_immediate_changes_that_keep_size_and_mtime() {
     for rel in ["pkg_00/f_001.rs", "pkg_00/f_002.rs", "pkg_00/f_003.rs"] {
         assert!(out.contains(rel), "status must still report {rel}:\n{out}");
     }
+}
+
+/// Same-head checkpoint rollback must survive dirty `layr.toml` re-routing, preserve private
+/// `0600` file permissions, and recreate deleted gitlink directories without failing.
+#[test]
+fn same_heads_checkpoint_rollback_preserves_rerouted_files_and_private_perms() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    let fx = RepoFixture::init("cp-rb-safety", "demo");
+    fs::create_dir_all(fx.main.join("src")).unwrap();
+    fs::write(fx.main.join("src/a.txt"), "main-content\n").unwrap();
+    fx.layr(&fx.main, ["snap", "-m", "init"]).ok().unwrap();
+    fx.layr(&fx.main, ["layer", "create", "sec", "--visibility", "private", "--paths", "secrets/**"]).ok().unwrap();
+    fx.layr(&fx.main, ["snap", "-m", "add sec layer"]).ok().unwrap();
+    fs::create_dir_all(fx.main.join("secrets")).unwrap();
+    let sec_file = fx.main.join("secrets/key.txt");
+    fs::write(&sec_file, "top-secret\n").unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&sec_file, fs::Permissions::from_mode(0o600)).unwrap();
+    fx.layr(&fx.main, ["snap", "--layer", "sec", "-m", "commit secret"]).ok().unwrap();
+
+    // Take checkpoint 1, then mutate both `layr.toml` (rerouting `src/**` into a new private layer)
+    // and the committed secret file, then roll back to checkpoint 1.
+    fx.layr(&fx.main, ["snap", "--checkpoint"]).ok().unwrap();
+    let mut cfg = fs::read_to_string(fx.main.join("layr.toml")).unwrap();
+    cfg.push_str("\n[layers.rerouted]\nvisibility = \"private\"\npaths = [\"src/**\"]\n");
+    fs::write(fx.main.join("layr.toml"), cfg).unwrap();
+    fs::remove_file(&sec_file).unwrap();
+
+    fx.layr(&fx.main, ["undo", "--checkpoint", "1"]).ok().unwrap();
+    assert_eq!(fs::read_to_string(fx.main.join("src/a.txt")).unwrap(), "main-content\n", "rerouted tracked file must be restored");
+    assert_eq!(fs::read_to_string(&sec_file).unwrap(), "top-secret\n", "deleted private file must be restored");
+    #[cfg(unix)]
+    assert_eq!(fs::metadata(&sec_file).unwrap().permissions().mode() & 0o777, 0o600, "private file mode 0600 must be preserved");
 }

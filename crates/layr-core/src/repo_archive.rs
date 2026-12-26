@@ -259,7 +259,7 @@ impl Repo {
         }
         let root = Path::new(&line.path);
         let layers = self.effective_layers_for_line(root)?;
-        let scan = self.scan_workspace(line, &layers, None, None, false)?;
+        let scan = self.scan_workspace(line, &layers, None, None, false, false)?;
         let dirty = scan.dirty.len();
         Ok(match Self::dirty_write_activity(root, &scan.dirty) {
             WriteActivity::Recorded(t) => LineActivity { at: at.max(t), dirty, uncertain: false },

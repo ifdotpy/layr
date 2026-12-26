@@ -199,6 +199,8 @@ impl ObjectPool {
         self.git_packs.reload();
     }
 
+    pub fn reload_git_packs_if_changed(&self) { self.git_packs.reload_if_changed(); }
+
     pub fn compact_loose_raw_blobs(
         &self,
         live_blobs: &HashSet<ObjectId>,
@@ -704,23 +706,12 @@ impl ObjectPool {
 
     pub fn get_git_raw(&self, oid: &GitOid) -> Result<Vec<u8>> {
         let path = self.git_path(oid);
-        if !is_valid_existing_file(&path, MIN_GIT_OBJECT_LEN) {
-            if let Some((kind, body)) = self.git_packs.read(oid)? {
-                crate::cost::inc(crate::cost::Cost::ObjectReads);
-                return Ok(encode_loose_git(kind, &body)?.1);
-            }
-            if let Some(f) = &self.fetcher
-                && let Some(bytes) = f.fetch_git(oid)? {
-                    self.put_git_raw(oid, &bytes)?;
-                    return Ok(bytes);
-                }
-            if path.is_file() {
-                bail!("corrupt truncated git object {oid}");
-            }
-            bail!("missing git object {oid}");
+        if let Ok(bytes) = fs::read(&path) && bytes.len() as u64 >= MIN_GIT_OBJECT_LEN {
+            crate::cost::inc(crate::cost::Cost::ObjectReads);
+            return Ok(bytes);
         }
-        crate::cost::inc(crate::cost::Cost::ObjectReads);
-        Ok(fs::read(&path)?)
+        let (kind, body) = self.get_git_object_inner(oid, false)?;
+        Ok(encode_loose_git(kind, &body)?.1)
     }
 
     pub fn get_git_commit(&self, oid: &GitOid) -> Result<crate::GitCommitData> {
@@ -729,16 +720,33 @@ impl ObjectPool {
         crate::decode_git_commit(&raw).with_context(|| format!("decode Git commit {oid}"))
     }
 
-    pub fn get_git_object(&self, oid: &GitOid) -> Result<(GitObjKind, Vec<u8>)> {
-        if !is_valid_existing_file(&self.git_path(oid), MIN_GIT_OBJECT_LEN) && let Some(packed) = self.git_packs.read(oid)? {
-            crate::cost::inc(crate::cost::Cost::ObjectReads);
-            return Ok(packed);
+    pub fn get_git_object(&self, oid: &GitOid) -> Result<(GitObjKind, Vec<u8>)> { self.get_git_object_inner(oid, false) }
+
+    /// Read a Git object after `reload_git_packs_if_changed()` under the GC barrier (skips per-read pack path stat).
+    pub fn get_git_object_pinned(&self, oid: &GitOid) -> Result<(GitObjKind, Vec<u8>)> { self.get_git_object_inner(oid, true) }
+
+    fn get_git_object_inner(&self, oid: &GitOid, pinned: bool) -> Result<(GitObjKind, Vec<u8>)> {
+        let mut pack_err = None;
+        match self.git_packs.read_if_loaded(oid, pinned) {
+            Ok(Some(packed)) => { crate::cost::inc(crate::cost::Cost::ObjectReads); return Ok(packed); }
+            Ok(None) => {}
+            Err(e) => pack_err = Some(e),
         }
-        let raw = self.get_git_raw(oid)?;
+        let path = self.git_path(oid);
+        let raw = match fs::read(&path) {
+            Ok(bytes) if bytes.len() as u64 >= MIN_GIT_OBJECT_LEN => { crate::cost::inc(crate::cost::Cost::ObjectReads); bytes }
+            other => {
+                let truncated = other.is_ok();
+                if let Err(ref e) = other && e.kind() != std::io::ErrorKind::NotFound { return Err(other.unwrap_err().into()); }
+                if let Some(err) = pack_err { return Err(err); }
+                if let Some(packed) = self.git_packs.read(oid)? { crate::cost::inc(crate::cost::Cost::ObjectReads); return Ok(packed); }
+                if let Some(f) = &self.fetcher && let Some(bytes) = f.fetch_git(oid)? { self.put_git_raw(oid, &bytes)?; bytes }
+                else if truncated { bail!("corrupt truncated git object {oid}"); }
+                else { bail!("missing git object {oid}"); }
+            }
+        };
         let (kind, actual, body) = decode_loose_git(&raw)?;
-        if actual != *oid {
-            bail!("git object integrity failure for {oid}");
-        }
+        if actual != *oid { bail!("git object integrity failure for {oid}"); }
         Ok((kind, body))
     }
 

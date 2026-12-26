@@ -820,6 +820,15 @@ impl CacheManager {
         })
     }
 
+    /// Fast existence check for any stored cache rows under `cache_name` or `decl_path`,
+    /// avoiding toolchain version subprocess probes when no central caches exist yet.
+    pub fn has_any_cache_rows(repo: &Repo, cache_name: &str, decl_path: &str) -> Result<bool> {
+        repo.db.read(|conn| Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cache_entries WHERE cache_name IN (?1, ?2))",
+            params![cache_name, decl_path], |r| r.get(0),
+        )?))
+    }
+
     /// Return true if `cache_entries` has an exact entry for `commit_oid` (matching `cache_name` or `decl_path`).
     pub fn has_exact_cache(
         repo: &Repo,
@@ -938,11 +947,20 @@ impl CacheManager {
     /// inputs only after every declaration has been considered.
     pub fn restore_for_batch(repo: &Repo, line: &LineRecord, name: &str, decl: &CacheDecl,
         staged: &[CacheEntryRecord], batch: &mut RestoreBatch) -> Result<MaterializeReport> {
+        Self::restore_for_batch_with_platform(repo, line, name, decl, None, staged, batch)
+    }
+
+    pub fn restore_for_batch_with_platform(repo: &Repo, line: &LineRecord, name: &str, decl: &CacheDecl,
+        platform: Option<&PlatformKey>, staged: &[CacheEntryRecord], batch: &mut RestoreBatch) -> Result<MaterializeReport> {
         let head = line.layer_heads.get("main").ok_or_else(|| anyhow!("line '{}' has no main commit", line.name))?;
         let root = Path::new(&line.path);
         fs::create_dir_all(root)?;
-        let platform = PlatformKey::for_workspace(&decl.adapter, root);
-        Self::restore_into_workspace(repo, &line.name, root, name, decl, head, &platform, direct_unpack_enabled(), true, staged, batch)
+        let owned;
+        let platform = match platform {
+            Some(p) => p,
+            None => { owned = PlatformKey::for_workspace(&decl.adapter, root); &owned }
+        };
+        Self::restore_into_workspace(repo, &line.name, root, name, decl, head, platform, direct_unpack_enabled(), true, staged, batch)
     }
 
     /// Attach the live copy a fork made at `live.0` from the line at `live.1` if the adapter

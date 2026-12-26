@@ -13,7 +13,7 @@
 use crate::git_codec::{git_hash, GitObjKind};
 use crate::id::GitOid;
 use anyhow::{anyhow, bail, Context, Result};
-use flate2::{bufread::ZlibDecoder, write::ZlibEncoder, Compression, Crc};
+use flate2::{write::ZlibEncoder, Compression, Crc, Decompress, FlushDecompress, Status};
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -172,7 +172,7 @@ impl GitPack {
             bail!("Git pack index {} has {idx_len} bytes, which does not fit {count} objects", idx_path.display());
         }
         let mut idx = Vec::with_capacity(MAX_PREALLOC.min(idx_len as usize));
-        idx_file.take(idx_len + 1).read_to_end(&mut idx).with_context(|| format!("read {}", idx_path.display()))?;
+        (&idx_file).take(idx_len + 1).read_to_end(&mut idx).with_context(|| format!("read {}", idx_path.display()))?;
         if idx.len() as u64 != idx_len || idx[..4] != IDX_MAGIC || be32(&idx, 4) != 2 {
             bail!("unsupported Git pack index {}", idx_path.display());
         }
@@ -194,7 +194,9 @@ impl GitPack {
             let off = idx_offset(&idx, count, i).ok_or_else(|| anyhow!("corrupt large offset in {}", idx_path.display()))?;
             if off < PACK_HEADER || off >= pack_len - 20 { bail!("offset {off} outside the pack in {}", idx_path.display()); }
         }
-        Ok(Self { idx_path: idx_path.to_path_buf(), pack_path, file, idx, count, pack_len, limit, cache: Mutex::default() })
+        Ok(Self {
+            idx_path: idx_path.to_path_buf(), pack_path, file, idx, count, pack_len, limit, cache: Mutex::default(),
+        })
     }
 
     pub fn path(&self) -> &Path { &self.pack_path }
@@ -258,14 +260,28 @@ impl GitPack {
         cache.insert(at, Arc::new(CachedBase(kind, body.to_vec())));
     }
 
-    /// Read one entry with a single small read for the header, delta base and the start of the
-    /// zlib stream: `(base, inflated data)`.
+    /// True while both `.idx` and `.pack` still exist at their pool paths (matching dev/ino on Unix
+    /// so unlinked, renamed, or externally hard-linked packs are never trusted after pack GC).
+    fn is_at_path(&self) -> bool {
+        if !self.idx_path.is_file() { return false; }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (Ok(fm), Ok(pm)) = (self.file.metadata(), fs::metadata(&self.pack_path)) else { return false; };
+            pm.is_file() && fm.dev() == pm.dev() && fm.ino() == pm.ino()
+        }
+        #[cfg(not(unix))]
+        { self.pack_path.is_file() }
+    }
+
+    /// Read one entry from the pack, using a thread-local zlib decompressor and stack header buffer.
     fn read_entry(&self, at: u64, limit: usize) -> Result<(EntryBase, Vec<u8>)> {
         let end = self.pack_len - 20;
         if at < PACK_HEADER || at >= end { bail!("Git pack entry offset {at} outside {}", self.pack_path.display()); }
         let corrupt = || anyhow!("corrupt entry header at {at} in {}", self.pack_path.display());
-        let mut head = vec![0u8; (end - at).min(ENTRY_HEAD_BYTES as u64) as usize];
-        read_at(&self.file, at, &mut head)?;
+        let mut head = [0u8; ENTRY_HEAD_BYTES];
+        let head = &mut head[..(end - at).min(ENTRY_HEAD_BYTES as u64) as usize];
+        read_at(&self.file, at, head)?;
         let code = (head[0] >> 4) & 7;
         let mut size = (head[0] & 0x0f) as u64;
         let (mut used, mut shift) = (1, 4);
@@ -296,14 +312,7 @@ impl GitPack {
         };
         too_large(|| format!("pack entry at {at} in {}", self.pack_path.display()), size, limit.min(self.limit))?;
         let size = usize::try_from(size)?;
-        let rest = PackSlice { file: &self.file, pos: at + head.len() as u64, end };
-        let src = std::io::Cursor::new(&head[used..]).chain(rest);
-        let cap = (size / 2 + 256).clamp(4 << 10, 256 << 10);
-        let mut out = Vec::with_capacity(size.min(MAX_PREALLOC));
-        let mut dec = ZlibDecoder::new(BufReader::with_capacity(cap, src));
-        (&mut dec).take((size as u64).saturating_add(1)).read_to_end(&mut out)
-            .with_context(|| format!("inflate entry at {at} in {}", self.pack_path.display()))?;
-        if out.len() != size { bail!("Git pack entry at {at} has the wrong size in {}", self.pack_path.display()); }
+        let out = inflate_pack_entry(&self.file, at, end, head, used, size, &self.pack_path)?;
         Ok((base, out))
     }
 }
@@ -369,26 +378,48 @@ fn read_packed_limited(pack: &Arc<GitPack>, offset: u64, locate: LocateBase<'_>,
     Ok((kind, body))
 }
 
-struct PackSlice<'a> {
-    file: &'a File,
-    pos: u64,
-    end: u64,
-}
-
-impl Read for PackSlice<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = usize::try_from(self.end.saturating_sub(self.pos)).map_or(buf.len(), |left| left.min(buf.len()));
-        if n == 0 { return Ok(0); }
-        let got = pread(self.file, &mut buf[..n], self.pos)?;
-        self.pos += got as u64;
-        Ok(got)
-    }
+fn inflate_pack_entry(file: &File, at: u64, end: u64, head: &[u8], used: usize, size: usize, pack_path: &Path) -> Result<Vec<u8>> {
+    thread_local! { static INFLATE: std::cell::RefCell<Decompress> = std::cell::RefCell::new(Decompress::new(true)); }
+    INFLATE.with(|cell| {
+        let mut dec = cell.borrow_mut();
+        dec.reset(true);
+        let (mut out, mut pos, mut chunk, mut inp, mut in_off) = (Vec::with_capacity(size.min(MAX_PREALLOC)), at + head.len() as u64, [0u8; 8192], &head[used..], 0usize);
+        loop {
+            if in_off == inp.len() && pos < end {
+                let want = (end - pos).min(chunk.len() as u64) as usize;
+                let n = pread(file, &mut chunk[..want], pos)?;
+                if n == 0 { bail!("unexpected end of Git pack {}", pack_path.display()); }
+                pos += n as u64;
+                inp = &chunk[..n];
+                in_off = 0;
+            }
+            if out.len() == out.capacity() { out.reserve(size.saturating_sub(out.len()).min(MAX_PREALLOC).max(64)); }
+            let (before_in, before_out) = (dec.total_in(), dec.total_out());
+            let status = dec.decompress_vec(&inp[in_off..], &mut out, FlushDecompress::None)
+                .with_context(|| format!("inflate entry at {at} in {}", pack_path.display()))?;
+            in_off += (dec.total_in() - before_in) as usize;
+            if out.len() > size { bail!("Git pack entry at {at} has the wrong size in {}", pack_path.display()); }
+            match status {
+                Status::StreamEnd => break,
+                Status::Ok | Status::BufError if dec.total_in() == before_in && dec.total_out() == before_out && in_off == inp.len() && pos >= end =>
+                    bail!("inflate entry at {at} in {}: unexpected EOF", pack_path.display()),
+                Status::Ok | Status::BufError => {}
+            }
+        }
+        if out.len() != size { bail!("Git pack entry at {at} has the wrong size in {}", pack_path.display()); }
+        Ok(out)
+    })
 }
 
 #[cfg(unix)]
 fn pread(file: &File, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
     use std::os::unix::fs::FileExt;
-    file.read_at(buf, at)
+    loop {
+        match file.read_at(buf, at) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            res => return res,
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -538,7 +569,8 @@ impl GitPackSet {
     }
 
     fn unchanged(&self, st: &PackSetState) -> bool {
-        st.loaded && st.failed.is_empty() && self.scan().is_ok_and(|(mtime, names)| st.dir_mtime == mtime && st.idx_names == names)
+        st.loaded && st.failed.is_empty() && st.packs.iter().all(|p| p.is_at_path())
+            && self.scan().is_ok_and(|(mtime, names)| st.dir_mtime == mtime && st.idx_names == names)
     }
 
     /// Avoid re-reading and verifying every index for each batch of a transfer.
@@ -548,17 +580,13 @@ impl GitPackSet {
     }
 
     /// Find `oid`, checking the directory for added packs on a miss. A hit in a pack whose index
-    /// is gone (pack GC) reloads the set first, so an existence check never trusts a deleted pack.
+    /// or data file was unlinked (pack GC) reloads the set first, so we never trust a deleted pack.
     pub(crate) fn lookup(&self, oid: &GitOid) -> Result<Option<(Arc<GitPack>, u64)>> {
         {
             let st = self.state.read().unwrap_or_else(|e| e.into_inner());
             if st.loaded {
                 if let Some(hit) = Self::find_in(&st, oid) {
-                    if hit.0.idx_path.is_file() && hit.0.pack_path.is_file()
-                        && fs::metadata(&self.dir).and_then(|m| m.modified()).is_ok_and(|t| Some(t) == st.dir_mtime)
-                    {
-                        return Ok(Some(hit));
-                    }
+                    if hit.0.is_at_path() { return Ok(Some(hit)); }
                 } else if self.unchanged(&st) {
                     return Ok(None);
                 }
@@ -570,6 +598,31 @@ impl GitPackSet {
             Some(hit) => Ok(Some(hit)),
             None => Self::miss(&st, oid),
         }
+    }
+
+    fn read_verified(&self, oid: &GitOid, pack: &Arc<GitPack>, offset: u64, pinned: bool) -> Result<GitObject> {
+        let locate = |base: &GitOid| Ok(if pinned {
+            match Self::find_in(&self.state.read().unwrap_or_else(|e| e.into_inner()), base) {
+                Some(h) => Some(h),
+                None => self.lookup(base)?,
+            }
+        } else { self.lookup(base)? }.map(|(p, o)| Located::Packed(p, o)));
+        let (kind, body) = read_packed(pack, offset, &locate).with_context(|| format!("read Git object {oid}"))?;
+        if git_hash(kind, &body) != *oid { bail!("git object integrity failure for {oid} in {}", pack.pack_path.display()); }
+        Ok((kind, body))
+    }
+
+    pub(crate) fn read_if_loaded(&self, oid: &GitOid, pinned: bool) -> Result<Option<GitObject>> {
+        let hit = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if !st.loaded { return Ok(None); }
+            match Self::find_in(&st, oid) {
+                Some(h) if pinned || h.0.is_at_path() => Some(h),
+                Some(_) => { drop(st); self.reload(); Self::find_in(&self.state.read().unwrap_or_else(|e| e.into_inner()), oid) }
+                None => None,
+            }
+        };
+        hit.map(|(pack, offset)| self.read_verified(oid, &pack, offset, pinned)).transpose()
     }
 
     /// Whether a pack holds `oid`. Fails when no readable pack holds it and a pack is unreadable.
@@ -587,11 +640,7 @@ impl GitPackSet {
 
     /// Read and verify `oid`. `Ok(None)` only when no pack holds it and every pack opened.
     pub fn read(&self, oid: &GitOid) -> Result<Option<GitObject>> {
-        let Some((pack, offset)) = self.lookup(oid)? else { return Ok(None) };
-        let locate = |base: &GitOid| Ok(self.lookup(base)?.map(|(p, o)| Located::Packed(p, o)));
-        let (kind, body) = read_packed(&pack, offset, &locate).with_context(|| format!("read Git object {oid}"))?;
-        if git_hash(kind, &body) != *oid { bail!("git object integrity failure for {oid} in {}", pack.pack_path.display()); }
-        Ok(Some((kind, body)))
+        self.lookup(oid)?.map(|(pack, offset)| self.read_verified(oid, &pack, offset, false)).transpose()
     }
 }
 

@@ -76,64 +76,36 @@ impl Repo {
         home: &Path, pool: &ObjectPool, grace: Option<Duration>,
         pinned_blobs: &HashSet<ObjectId>, pinned_git: &HashSet<GitOid>,
     ) -> Result<(HashSet<ObjectId>, HashSet<GitOid>, bool, bool, Vec<Repo>)> {
-        let mut live_blobs: HashSet<ObjectId> = pinned_blobs.clone();
-        let mut live_git: HashSet<GitOid> = pinned_git.clone();
-
+        // Refresh the shared pack index once under the exclusive GC barrier to avoid per-project reloads.
+        pool.reload_git_packs_if_changed();
+        let (mut live_blobs, mut live_git, mut visited_trees) = (pinned_blobs.clone(), pinned_git.clone(), HashSet::new());
         let (project_dirs, discovered_ok) = discover_project_dirs(&home.join("projects"));
-        let (mut complete_blob_mark, mut complete_git_mark) = (discovered_ok, discovered_ok);
-        let mut repos_to_sweep = Vec::new();
+        let (mut b_all, mut g_all, mut repos_to_sweep) = (discovered_ok, discovered_ok, Vec::new());
         for pdir in project_dirs {
             let pname = pdir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            match Self::open_dir(home, pdir, pname) {
-                Ok(r) => {
-                    // A newer schema may hold roots this binary cannot read: mark nothing as
-                    // complete and touch nothing in that project.
-                    if r.db.skip_for_sweep("GC") {
-                        complete_blob_mark = false;
-                        complete_git_mark = false;
-                        continue;
-                    }
-                    match r.collect_live_objects(&mut live_blobs, &mut live_git) {
-                        Ok((b_ok, g_ok)) => {
-                            if !b_ok { complete_blob_mark = false; }
-                            if !g_ok { complete_git_mark = false; }
-                        }
-                        Err(_) => { complete_blob_mark = false; complete_git_mark = false; }
-                    }
-                    if grace.is_some() { repos_to_sweep.push(r); }
-                }
-                Err(_) => { complete_blob_mark = false; complete_git_mark = false; }
+            let Ok(r) = Self::open_dir(home, pdir, pname) else { b_all = false; g_all = false; continue; };
+            if r.db.skip_for_sweep("GC") { b_all = false; g_all = false; continue; }
+            match r.collect_live_objects_visited(pool, true, &mut live_blobs, &mut live_git, &mut visited_trees) {
+                Ok((b_ok, g_ok)) => { b_all &= b_ok; g_all &= g_ok; }
+                Err(_) => { b_all = false; g_all = false; }
             }
+            if grace.is_some() { repos_to_sweep.push(r); }
         }
-        if !collect_debug_snapshot_blobs(&home.join("debug_snapshots"), pool, &mut live_blobs) {
-            complete_blob_mark = false;
-        }
-        Ok((live_blobs, live_git, complete_blob_mark, complete_git_mark, repos_to_sweep))
+        b_all &= collect_debug_snapshot_blobs(&home.join("debug_snapshots"), pool, &mut live_blobs);
+        Ok((live_blobs, live_git, b_all, g_all, repos_to_sweep))
     }
 
-    /// Non-destructive cross-project GC planner: marks live objects across all projects and
-    /// scans the pool without unlinking files yet, allowing `PeerServer` to keep serving
-    /// concurrent HTTP handlers during marking and scanning.
     pub fn plan_gc_all_projects_with_pins(
-        home: impl AsRef<Path>,
-        grace: Duration,
-        pinned_blobs: &HashSet<ObjectId>,
-        pinned_git: &HashSet<GitOid>,
+        home: impl AsRef<Path>, grace: Duration, pinned_blobs: &HashSet<ObjectId>, pinned_git: &HashSet<GitOid>,
     ) -> Result<GcSweepPlan> {
         let home = home.as_ref();
         let pool = ObjectPool::open(home.join("objects"))?;
-        let (live_blobs, live_git, complete_blob_mark, complete_git_mark, cutoff) =
-            Self::collect_all_projects_live_objects(home, Some(grace), pinned_blobs, pinned_git)?;
-        pool.plan_sweep_unreferenced_at(&live_blobs, &live_git, cutoff, grace, complete_blob_mark, complete_git_mark)
+        let (b, g, b_ok, g_ok, cutoff) = Self::collect_all_projects_live_objects(home, Some(grace), pinned_blobs, pinned_git)?;
+        pool.plan_sweep_unreferenced_at(&b, &g, cutoff, grace, b_ok, g_ok)
     }
 
-    /// Fail-closed cross-project garbage collection that additionally treats `pinned_blobs`
-    /// and `pinned_git` as live roots (e.g. objects verified or uploaded by in-flight peer pushes).
     pub fn gc_all_projects_with_pins(
-        home: impl AsRef<Path>,
-        grace: Duration,
-        pinned_blobs: &HashSet<ObjectId>,
-        pinned_git: &HashSet<GitOid>,
+        home: impl AsRef<Path>, grace: Duration, pinned_blobs: &HashSet<ObjectId>, pinned_git: &HashSet<GitOid>,
     ) -> Result<GcReport> {
         let home = home.as_ref();
         let pool = ObjectPool::open(home.join("objects"))?;
@@ -143,27 +115,16 @@ impl Repo {
             repos_to_sweep = repos;
             Ok((b, g, b_ok, g_ok))
         })?;
-        for r in repos_to_sweep {
-            r.sweep_orphan_run_dirs(grace);
-            let _ = r.sweep_trash();
-        }
+        for r in repos_to_sweep { r.sweep_orphan_run_dirs(grace); let _ = r.sweep_trash(); }
         Ok(rep)
     }
 
-    /// Prune `cache_entries` rows older than `grace` (and not pinned) whose backing `tree_id`
-    /// or referenced blobs/chunks are missing from `<home>/objects`. Prevents a single corrupt
-    /// entry from stalling fail-closed background GC indefinitely.
-    pub fn prune_corrupt_cache_entries(
-        home: impl AsRef<Path>,
-        grace: Duration,
-        pinned_blobs: &HashSet<ObjectId>,
-    ) -> Result<usize> {
+    pub fn prune_corrupt_cache_entries(home: impl AsRef<Path>, grace: Duration, pinned_blobs: &HashSet<ObjectId>) -> Result<usize> {
         let home = home.as_ref();
         let pool = ObjectPool::open(home.join("objects"))?;
         let cutoff = crate::now_unix().saturating_sub(grace.as_secs().min(i64::MAX as u64) as i64);
-        let (project_dirs, _) = discover_project_dirs(&home.join("projects"));
         let mut pruned = 0usize;
-        for pdir in project_dirs {
+        for pdir in discover_project_dirs(&home.join("projects")).0 {
             let db_path = pdir.join("meta.sqlite");
             if !db_path.is_file() { continue; }
             let pname = pdir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -171,36 +132,23 @@ impl Repo {
             if db.skip_for_sweep("corrupt cache prune") { continue; }
             let rows: Vec<(i64, String, String, String)> = db.read(|conn| {
                 let mut stmt = conn.prepare("SELECT rowid, commit_oid, cache_name, tree_id FROM cache_entries WHERE created_at <= ?1")?;
-                let out = stmt
-                    .query_map(rusqlite::params![cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                Ok(out)
+                Ok(stmt.query_map(rusqlite::params![cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<std::result::Result<Vec<_>, _>>()?)
             }).unwrap_or_default();
-            let mut bad_rowids = Vec::new();
-            for (rowid, commit_oid, cache_name, tree_hex) in rows {
-                let Ok(tid) = ObjectId::from_hex(&tree_hex) else {
-                    bad_rowids.push((rowid, commit_oid, cache_name));
-                    continue;
-                };
-                if pinned_blobs.contains(&tid) { continue; }
-                let mut seen = HashSet::new();
-                if !cache_tree_objects_complete(&pool, &tid, &mut seen) {
-                    bad_rowids.push((rowid, commit_oid, cache_name));
-                }
-            }
-            if bad_rowids.is_empty() { continue; }
-            let deleted = db.write(|tx| {
+            let bad: Vec<_> = rows.into_iter().filter(|(_, _, _, hex)| match ObjectId::from_hex(hex) {
+                Ok(tid) => !pinned_blobs.contains(&tid) && !cache_tree_objects_complete(&pool, &tid, &mut HashSet::new()),
+                Err(_) => true,
+            }).collect();
+            if bad.is_empty() { continue; }
+            pruned += db.write(|tx| {
                 let mut n = 0usize;
-                for (rowid, commit_oid, cache_name) in &bad_rowids {
-                    let removed = tx.execute("DELETE FROM cache_entries WHERE rowid = ?1", rusqlite::params![rowid])?;
-                    if removed != 0 {
+                for (rowid, commit_oid, cache_name, _) in &bad {
+                    if tx.execute("DELETE FROM cache_entries WHERE rowid = ?1", rusqlite::params![rowid])? != 0 {
                         eprintln!("Background GC: pruned corrupt cache entry {pname}/{cache_name}@{} (missing objects)", crate::short_oid(commit_oid));
-                        n += removed;
+                        n += 1;
                     }
                 }
                 Ok(n)
             })?;
-            pruned += deleted;
         }
         Ok(pruned)
     }
@@ -404,6 +352,17 @@ impl Repo {
         live_blobs: &mut HashSet<ObjectId>,
         live_git: &mut HashSet<GitOid>,
     ) -> Result<(bool, bool)> {
+        self.collect_live_objects_visited(&self.pool, false, live_blobs, live_git, &mut HashSet::new())
+    }
+
+    fn collect_live_objects_visited(
+        &self,
+        pool: &ObjectPool,
+        pinned: bool,
+        live_blobs: &mut HashSet<ObjectId>,
+        live_git: &mut HashSet<GitOid>,
+        visited_trees: &mut HashSet<GitOid>,
+    ) -> Result<(bool, bool)> {
         // A schema newer than this binary may hold roots it cannot read (archived lines were one).
         if self.db.schema_is_newer_than_binary()? { return Ok((false, false)); }
         let (mut complete_blob_mark, mut complete_git_mark) = (true, true);
@@ -542,7 +501,7 @@ impl Repo {
                     }
                 }
             }
-            if !collect_git_tree_oids_parallel(&self.pool, &git_root_trees, live_git) {
+            if !collect_git_tree_oids_parallel(pool, pinned, &git_root_trees, live_git, visited_trees) {
                 complete_git_mark = false;
             }
             let mut q5 = conn.prepare("SELECT tree_id FROM cache_entries")?;
@@ -1073,20 +1032,26 @@ fn mark_native_git_roots(
     complete
 }
 
-fn collect_git_tree_oids_parallel(pool: &ObjectPool, roots: &HashSet<GitOid>, out: &mut HashSet<GitOid>) -> bool {
+fn collect_git_tree_oids_parallel(
+    pool: &ObjectPool,
+    pinned: bool,
+    roots: &HashSet<GitOid>,
+    out: &mut HashSet<GitOid>,
+    visited_trees: &mut HashSet<GitOid>,
+) -> bool {
     use rayon::prelude::*;
-    let mut visited_trees: HashSet<GitOid> = roots.clone();
     out.extend(roots);
-    let mut frontier: Vec<GitOid> = roots.iter().copied().collect();
+    let mut frontier: Vec<GitOid> = roots.iter().copied().filter(|id| visited_trees.insert(*id)).collect();
     let mut batch = Vec::new();
     let mut complete = true;
-    while let Some(&_) = frontier.first() {
+    while !frontier.is_empty() {
         batch.clear();
         std::mem::swap(&mut batch, &mut frontier);
         let results: Vec<(bool, Vec<GitOid>, Vec<GitOid>)> = batch
             .par_iter()
             .map(|oid| {
-                let Ok((GitObjKind::Tree, raw)) = pool.get_git_object(oid) else {
+                let res = if pinned { pool.get_git_object_pinned(oid) } else { pool.get_git_object(oid) };
+                let Ok((GitObjKind::Tree, raw)) = res else {
                     return (false, Vec::new(), Vec::new());
                 };
                 let (mut subdirs, mut blobs) = (Vec::new(), Vec::new());
@@ -1224,15 +1189,15 @@ fn gc_preserves_noncanonical_dir_mode_and_duplicate_tree_commit() {
     let mut live = HashSet::new();
     // Pre-insert `sub_tree` in `live` as if previously encountered as a leaf — separate visited_trees must still walk it!
     live.insert(sub_tree);
-    let ok = collect_git_tree_oids_parallel(&pool, &HashSet::from([root_tree]), &mut live);
+    let ok = collect_git_tree_oids_parallel(&pool, false, &HashSet::from([root_tree]), &mut live, &mut HashSet::new());
     assert!(ok, "noncanonical 040755 dir mode must be traversed");
     assert!(live.contains(&sub_tree) && live.contains(&blob), "descendant blob under 040755 dir must be marked live");
     // Empty roots terminate immediately and return complete=true; missing tree fails closed.
     let mut empty_live = HashSet::new();
-    assert!(collect_git_tree_oids_parallel(&pool, &HashSet::new(), &mut empty_live));
+    assert!(collect_git_tree_oids_parallel(&pool, false, &HashSet::new(), &mut empty_live, &mut HashSet::new()));
     assert!(empty_live.is_empty());
     let missing_tree = GitOid([0xEE; 20]);
-    assert!(!collect_git_tree_oids_parallel(&pool, &HashSet::from([missing_tree]), &mut empty_live));
+    assert!(!collect_git_tree_oids_parallel(&pool, false, &HashSet::from([missing_tree]), &mut empty_live, &mut HashSet::new()));
     let _ = fs::remove_dir_all(&dir);
 }
 
