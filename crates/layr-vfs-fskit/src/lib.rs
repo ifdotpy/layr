@@ -34,7 +34,7 @@ pub const LAYR_VFS_RUNS_DIR_INO: u64 = RUNS_DIR_INO;
 pub const LAYR_VFS_MAX_NAME_LEN: usize = 256;
 /// Bumped on every incompatible change to this C ABI. Must equal `LAYR_VFS_ABI_VERSION` in
 /// `layr_vfs_fskit.h`; the Swift shim refuses to mount when `layr_vfs_abi_version` differs.
-pub const LAYR_VFS_ABI_VERSION: u32 = 2;
+pub const LAYR_VFS_ABI_VERSION: u32 = 3;
 
 pub const LAYR_VFS_SETATTR_MODE: u32 = 1 << 0;
 pub const LAYR_VFS_SETATTR_SIZE: u32 = 1 << 1;
@@ -504,15 +504,35 @@ pub unsafe extern "C" fn layr_vfs_readdir_v2(
     handle: *mut LayrProjectVfsHandle, dir_ino: u64, cookie: u64,
     out_entries: *mut LayrVfsDirEntry, max_entries: usize, out_count: *mut usize, out_eof: *mut u8,
 ) -> c_int { unsafe {
+    layr_vfs_readdir_v3(handle, dir_ino, cookie, out_entries, std::ptr::null_mut(), max_entries, out_count, out_eof)
+}}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn layr_vfs_readdir_v3(
+    handle: *mut LayrProjectVfsHandle, dir_ino: u64, cookie: u64,
+    out_entries: *mut LayrVfsDirEntry, out_attrs: *mut LayrVfsAttr, max_entries: usize, out_count: *mut usize, out_eof: *mut u8,
+) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
         if out_entries.is_null() || out_count.is_null() || out_eof.is_null() || max_entries == 0 { return Err(-libc::EINVAL); }
-        let page = h.project.readdir(dir_ino, cookie, max_entries).ffi()?;
-        let out_slice = std::slice::from_raw_parts_mut(out_entries, max_entries);
-        let count = page.entries.len().min(max_entries);
-        for (dst, entry) in out_slice.iter_mut().zip(page.entries.iter().take(count)) { *dst = dir_entry_to_c(entry)?; }
-        *out_count = count;
-        *out_eof = u8::from(page.eof && count == page.entries.len());
+        if out_attrs.is_null() {
+            let page = h.project.readdir(dir_ino, cookie, max_entries).ffi()?;
+            let count = page.entries.len().min(max_entries);
+            for (idx, entry) in page.entries.iter().take(count).enumerate() {
+                out_entries.add(idx).write(dir_entry_to_c(entry)?);
+            }
+            *out_count = count;
+            *out_eof = u8::from(page.eof && count == page.entries.len());
+        } else {
+            let (page, attrs) = h.project.readdir_with_attrs(dir_ino, cookie, max_entries).ffi()?;
+            let count = page.entries.len().min(max_entries);
+            for (idx, (entry, attr)) in page.entries.iter().zip(attrs.into_iter()).take(count).enumerate() {
+                out_entries.add(idx).write(dir_entry_to_c(entry)?);
+                out_attrs.add(idx).write(attr.map(LayrVfsAttr::from).unwrap_or_default());
+            }
+            *out_count = count;
+            *out_eof = u8::from(page.eof && count == page.entries.len());
+        }
         Ok(())
     })
 }}
@@ -521,13 +541,24 @@ pub unsafe extern "C" fn layr_vfs_readdir_v2(
 pub unsafe extern "C" fn layr_vfs_read(
     handle: *mut LayrProjectVfsHandle, ino: u64, offset: u64, buf: *mut u8, len: usize, out_read: *mut usize,
 ) -> c_int { unsafe {
+    layr_vfs_read_v2(handle, ino, offset, buf, len, out_read, std::ptr::null_mut())
+}}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn layr_vfs_read_v2(
+    handle: *mut LayrProjectVfsHandle, ino: u64, offset: u64, buf: *mut u8, len: usize, out_read: *mut usize, out_attr: *mut LayrVfsAttr,
+) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
         if out_read.is_null() || (len > 0 && buf.is_null()) { return Err(-libc::EINVAL); }
-        let data = h.project.read(ino, offset, len.min(u32::MAX as usize) as u32).ffi()?;
-        let n = data.len().min(len);
-        if n > 0 { std::ptr::copy_nonoverlapping(data.as_ptr(), buf, n); }
+        let dst = if len == 0 {
+            &mut []
+        } else {
+            std::slice::from_raw_parts_mut(buf.cast::<std::mem::MaybeUninit<u8>>(), len)
+        };
+        let (n, attr) = h.project.read_into(ino, offset, dst).ffi()?;
         *out_read = n;
+        write_opt_attr(out_attr, attr);
         Ok(())
     })
 }}
@@ -536,11 +567,20 @@ pub unsafe extern "C" fn layr_vfs_read(
 pub unsafe extern "C" fn layr_vfs_write(
     handle: *mut LayrProjectVfsHandle, ino: u64, offset: u64, buf: *const u8, len: usize, out_written: *mut usize,
 ) -> c_int { unsafe {
+    layr_vfs_write_v2(handle, ino, offset, buf, len, out_written, std::ptr::null_mut())
+}}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn layr_vfs_write_v2(
+    handle: *mut LayrProjectVfsHandle, ino: u64, offset: u64, buf: *const u8, len: usize, out_written: *mut usize, out_attr: *mut LayrVfsAttr,
+) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
         if out_written.is_null() || (len > 0 && buf.is_null()) { return Err(-libc::EINVAL); }
         let slice = if len == 0 { &[] } else { std::slice::from_raw_parts(buf, len) };
-        *out_written = h.project.write(ino, offset, slice).ffi()?;
+        let (written, attr) = h.project.write_with_attr(ino, offset, slice).ffi()?;
+        *out_written = written;
+        write_opt_attr(out_attr, attr);
         Ok(())
     })
 }}
@@ -549,9 +589,19 @@ pub unsafe extern "C" fn layr_vfs_write(
 pub unsafe extern "C" fn layr_vfs_create(
     handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize, mode: u32, out_attr: *mut LayrVfsAttr,
 ) -> c_int { unsafe {
+    layr_vfs_create_v2(handle, parent_ino, name, name_len, mode, out_attr, std::ptr::null_mut())
+}}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn layr_vfs_create_v2(
+    handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize, mode: u32,
+    out_attr: *mut LayrVfsAttr, out_dir_attr: *mut LayrVfsAttr,
+) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
-        write_opt_attr(out_attr, h.project.create(parent_ino, bytes_to_str(name, name_len)?, mode).ffi()?);
+        let (attr, dir) = h.project.create_with_parent(parent_ino, bytes_to_str(name, name_len)?, mode).ffi()?;
+        write_opt_attr(out_attr, attr);
+        write_opt_attr(out_dir_attr, dir);
         Ok(())
     })
 }}
@@ -560,21 +610,59 @@ pub unsafe extern "C" fn layr_vfs_create(
 pub unsafe extern "C" fn layr_vfs_mkdir(
     handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize, mode: u32, out_attr: *mut LayrVfsAttr,
 ) -> c_int { unsafe {
+    layr_vfs_mkdir_v2(handle, parent_ino, name, name_len, mode, out_attr, std::ptr::null_mut())
+}}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn layr_vfs_mkdir_v2(
+    handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize, mode: u32,
+    out_attr: *mut LayrVfsAttr, out_dir_attr: *mut LayrVfsAttr,
+) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
-        write_opt_attr(out_attr, h.project.mkdir(parent_ino, bytes_to_str(name, name_len)?, mode).ffi()?);
+        let (attr, dir) = h.project.mkdir_with_parent(parent_ino, bytes_to_str(name, name_len)?, mode).ffi()?;
+        write_opt_attr(out_attr, attr);
+        write_opt_attr(out_dir_attr, dir);
         Ok(())
     })
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_unlink(handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize) -> c_int { unsafe {
-    ffi_guard(|| borrow_handle(handle)?.project.unlink(parent_ino, bytes_to_str(name, name_len)?).ffi())
+    layr_vfs_unlink_v2(handle, parent_ino, name, name_len, std::ptr::null_mut(), std::ptr::null_mut())
+}}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn layr_vfs_unlink_v2(
+    handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize,
+    out_removed_attr: *mut LayrVfsAttr, out_dir_attr: *mut LayrVfsAttr,
+) -> c_int { unsafe {
+    ffi_guard(|| {
+        let h = borrow_handle(handle)?;
+        let (removed, dir) = h.project.unlink_with_attrs(parent_ino, bytes_to_str(name, name_len)?).ffi()?;
+        write_opt_attr(out_removed_attr, removed);
+        write_opt_attr(out_dir_attr, dir);
+        Ok(())
+    })
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_rmdir(handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize) -> c_int { unsafe {
-    ffi_guard(|| borrow_handle(handle)?.project.rmdir(parent_ino, bytes_to_str(name, name_len)?).ffi())
+    layr_vfs_rmdir_v2(handle, parent_ino, name, name_len, std::ptr::null_mut(), std::ptr::null_mut())
+}}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn layr_vfs_rmdir_v2(
+    handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize,
+    out_removed_attr: *mut LayrVfsAttr, out_dir_attr: *mut LayrVfsAttr,
+) -> c_int { unsafe {
+    ffi_guard(|| {
+        let h = borrow_handle(handle)?;
+        let (removed, dir) = h.project.rmdir_with_attrs(parent_ino, bytes_to_str(name, name_len)?).ffi()?;
+        write_opt_attr(out_removed_attr, removed);
+        write_opt_attr(out_dir_attr, dir);
+        Ok(())
+    })
 }}
 
 #[unsafe(no_mangle)]
@@ -602,9 +690,19 @@ pub unsafe extern "C" fn layr_vfs_symlink(
     handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize,
     target: *const c_char, target_len: usize, out_attr: *mut LayrVfsAttr,
 ) -> c_int { unsafe {
+    layr_vfs_symlink_v2(handle, parent_ino, name, name_len, target, target_len, out_attr, std::ptr::null_mut())
+}}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn layr_vfs_symlink_v2(
+    handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize,
+    target: *const c_char, target_len: usize, out_attr: *mut LayrVfsAttr, out_dir_attr: *mut LayrVfsAttr,
+) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
-        write_opt_attr(out_attr, h.project.symlink(parent_ino, bytes_to_str(name, name_len)?, bytes_to_str(target, target_len)?).ffi()?);
+        let (attr, dir) = h.project.symlink_with_parent(parent_ino, bytes_to_str(name, name_len)?, bytes_to_str(target, target_len)?).ffi()?;
+        write_opt_attr(out_attr, attr);
+        write_opt_attr(out_dir_attr, dir);
         Ok(())
     })
 }}
@@ -1940,7 +2038,8 @@ mod tests {
             let (st, who) =
                 unix_http_request(&sock_path, "GET", "/_host/who-else?path=app.txt", None);
             assert_eq!(st, 200, "who-else failed: {who}");
-            assert_eq!(who["tracks_writable_opens"], true);
+            assert_eq!(who["write_dirty_tracking"], true);
+            assert_eq!(who["tracks_writable_opens"], false);
             assert_eq!(who["dirty_lines"], serde_json::json!(["feat", "main"]));
             let (st_bad, _) = unix_http_request(&sock_path, "GET", "/_host/overlaps", None);
             assert_eq!(st_bad, 400);
@@ -2055,6 +2154,89 @@ mod tests {
             assert!(!sock_path.exists(), "socket file must be removed on close");
         }
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn c_abi_v3_bundled_attrs_and_uninit_readdir_v3_roundtrip() {
+        use std::mem::MaybeUninit;
+        assert_eq!(layr_vfs_abi_version(), 3);
+        let root = std::env::temp_dir().join(format!(
+            "layr2-fskit-v3-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let objects_dir = root.join("objects");
+        let proj_dir = root.join("proj");
+        let line_dir = proj_dir.join("lines/main");
+        std::fs::create_dir_all(&line_dir).unwrap();
+        let _pool = ObjectPool::open(&objects_dir).unwrap();
+
+        unsafe {
+            let h = layr_vfs_project_open(cpath(&objects_dir).as_ptr(), cpath(&proj_dir).as_ptr(), 1_700_000_000);
+            assert!(!h.is_null());
+            assert_eq!(layr_vfs_add_line(h, c"main".as_ptr(), cpath(&line_dir).as_ptr(), c"[]".as_ptr(), 1_700_000_000), 0);
+
+            let mut main_root = LayrVfsAttr::default();
+            assert_eq!(layr_vfs_lookup(h, LAYR_VFS_LINES_DIR_INO, c"main".as_ptr(), 4, &mut main_root), 0);
+
+            // create_v2 + write_v2 + read_v2
+            let (mut file_attr, mut dir_attr) = (LayrVfsAttr::default(), LayrVfsAttr::default());
+            assert_eq!(layr_vfs_create_v2(h, main_root.ino, c"f.txt".as_ptr(), 5, 0o644, &mut file_attr, &mut dir_attr), 0);
+            assert_eq!(dir_attr.ino, main_root.ino);
+            let mut written = 0usize;
+            let mut after_write = LayrVfsAttr::default();
+            assert_eq!(layr_vfs_write_v2(h, file_attr.ino, 0, b"hello v3".as_ptr(), 8, &mut written, &mut after_write), 0);
+            assert_eq!((written, after_write.size), (8, 8));
+            let mut buf = [MaybeUninit::<u8>::uninit(); 32];
+            let mut read_n = 0usize;
+            let mut after_read = LayrVfsAttr::default();
+            assert_eq!(layr_vfs_read_v2(h, file_attr.ino, 0, buf.as_mut_ptr().cast(), buf.len(), &mut read_n, &mut after_read), 0);
+            let read_slice = std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), read_n);
+            assert_eq!((read_slice, after_read.size), (&b"hello v3"[..], 8));
+
+            // mkdir_v2 + symlink_v2
+            let (mut sub_attr, mut sub_parent) = (LayrVfsAttr::default(), LayrVfsAttr::default());
+            assert_eq!(layr_vfs_mkdir_v2(h, main_root.ino, c"sub".as_ptr(), 3, 0o755, &mut sub_attr, &mut sub_parent), 0);
+            assert_eq!((sub_attr.file_type, sub_parent.ino), (LAYR_VFS_TYPE_DIRECTORY, main_root.ino));
+            let (mut link_attr, mut link_parent) = (LayrVfsAttr::default(), LayrVfsAttr::default());
+            assert_eq!(layr_vfs_symlink_v2(h, main_root.ino, c"lnk".as_ptr(), 3, c"f.txt".as_ptr(), 5, &mut link_attr, &mut link_parent), 0);
+            assert_eq!((link_attr.file_type, link_parent.ino), (LAYR_VFS_TYPE_SYMLINK, main_root.ino));
+
+            // readdir_v3 writing into uninitialized buffers (matches Swift withUnsafeTemporaryAllocation)
+            let mut entries = [MaybeUninit::<LayrVfsDirEntry>::uninit(); 16];
+            let mut attrs = [MaybeUninit::<LayrVfsAttr>::uninit(); 16];
+            let (mut count, mut eof) = (0usize, 0u8);
+            assert_eq!(
+                layr_vfs_readdir_v3(
+                    h, main_root.ino, 0,
+                    entries.as_mut_ptr().cast(), attrs.as_mut_ptr().cast(),
+                    entries.len(), &mut count, &mut eof
+                ),
+                0
+            );
+            assert_eq!((count, eof), (3, 1));
+            let mut found = std::collections::BTreeMap::new();
+            for i in 0..count {
+                let e = entries[i].assume_init();
+                let a = attrs[i].assume_init();
+                let name = std::str::from_utf8(std::slice::from_raw_parts(e.name.as_ptr().cast(), e.name_len as usize)).unwrap().to_owned();
+                assert_eq!(a.ino, e.ino);
+                found.insert(name, (e.file_type, a.size));
+            }
+            assert_eq!(found.get("f.txt"), Some(&(LAYR_VFS_TYPE_REGULAR, 8)));
+            assert_eq!(found.get("sub").map(|v| v.0), Some(LAYR_VFS_TYPE_DIRECTORY));
+            assert_eq!(found.get("lnk").map(|v| v.0), Some(LAYR_VFS_TYPE_SYMLINK));
+
+            // unlink_v2 + rmdir_v2
+            let (mut rm_attr, mut rm_dir) = (LayrVfsAttr::default(), LayrVfsAttr::default());
+            assert_eq!(layr_vfs_unlink_v2(h, main_root.ino, c"f.txt".as_ptr(), 5, &mut rm_attr, &mut rm_dir), 0);
+            assert_eq!((rm_attr.ino, rm_attr.nlink, rm_dir.ino), (file_attr.ino, 0, main_root.ino));
+            assert_eq!(layr_vfs_rmdir_v2(h, main_root.ino, c"sub".as_ptr(), 3, &mut rm_attr, &mut rm_dir), 0);
+            assert_eq!((rm_attr.ino, rm_attr.nlink, rm_dir.ino), (sub_attr.ino, 0, main_root.ino));
+
+            layr_vfs_project_close(h);
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

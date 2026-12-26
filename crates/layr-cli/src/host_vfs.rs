@@ -154,10 +154,14 @@ pub struct FsMonitorResponse {
     /// The root tree of each lower layer that `dirty_paths` differ from. Older hosts omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lower: Option<BTreeMap<String, String>>,
-    /// The host lists every file open for writing in `paths` and `dirty_paths`, so a write
-    /// through a shared mapping is never missed. Older hosts omit it: their lists are incomplete.
+    /// The host lists every file open for writing in `paths` and `dirty_paths`, so an unflushed
+    /// write through a shared mapping is never missed. Older hosts omit it.
     #[serde(default)]
     pub tracks_writable_opens: bool,
+    /// The host tracks every completed/flushed write, create, truncate, rename, and unlink without
+    /// intercepting `open(O_RDONLY)`/`close()` (fast macOS FSKit mode). Pre-2.20.5 hosts set neither.
+    #[serde(default)]
+    pub write_dirty_tracking: bool,
 }
 
 /// Why a live line reads every file when its host's lists cannot be trusted.
@@ -167,8 +171,12 @@ const UPDATE_HOST: &str = "update Layr.app and remount the project";
 const UPDATE_HOST: &str = "update layr and restart `layr host`";
 
 impl FsMonitorResponse {
+    pub fn has_live_dirty_tracking(&self) -> bool {
+        self.tracks_writable_opens || self.write_dirty_tracking
+    }
+
     pub fn require_writable_open_tracking(&self) -> Result<()> {
-        if !self.tracks_writable_opens {
+        if !self.has_live_dirty_tracking() {
             bail!("the LayrFS host does not track files open for writing; {UPDATE_HOST}");
         }
         Ok(())
@@ -185,15 +193,18 @@ impl FsMonitorResponse {
 
     /// The token and the paths changed since the asked token, when the host's list is complete.
     pub fn git_changes(self) -> Option<(String, Vec<String>)> {
-        self.tracks_writable_opens.then_some((self.token, self.paths))
+        self.has_live_dirty_tracking().then_some((self.token, self.paths))
     }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WhoElseHostResponse {
-    /// Without this guarantee a clean answer can miss a shared mapping.
+    /// Host lists open writable files in dirty candidates.
     #[serde(default)]
     pub tracks_writable_opens: bool,
+    /// Host tracks every flushed write and metadata mutation without open/close hooks.
+    #[serde(default)]
+    pub write_dirty_tracking: bool,
     /// Mounted lines of this project covered by the live VFS host.
     pub covered_lines: Vec<String>,
     /// Subset of `covered_lines` that touched the queried path: candidates, not confirmed changes.
@@ -201,6 +212,12 @@ pub struct WhoElseHostResponse {
     /// Lower tree IDs per covered line so callers verify the mounted view matches line heads.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lower_by_line: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl WhoElseHostResponse {
+    fn has_live_dirty_tracking(&self) -> bool {
+        self.tracks_writable_opens || self.write_dirty_tracking
+    }
 }
 
 fn hub_key(project: &str, line_name: &str) -> String {
@@ -520,7 +537,7 @@ async fn handle_control_req(
             let lines = state.hub.list_mounted().into_iter()
                 .filter_map(|k| k.strip_prefix(&prefix).map(ToOwned::to_owned).zip(state.hub.get_line(&k)));
             let (covered_lines, dirty_lines, lower_by_line) = collect_line_who_else(lines, &rel_path);
-            json_resp(StatusCode::OK, &WhoElseHostResponse { covered_lines, dirty_lines, lower_by_line, tracks_writable_opens: true })
+            json_resp(StatusCode::OK, &WhoElseHostResponse { covered_lines, dirty_lines, lower_by_line, tracks_writable_opens: true, write_dirty_tracking: true })
         }
         (Method::GET, "/_host/fsmonitor") => {
             let params = parse_query(&query);
@@ -532,7 +549,7 @@ async fn handle_control_req(
             match state.hub.fsmonitor_query_v2(&key, token) {
                 Ok((new_tok, paths)) => {
                     let (lower, dirty_paths) = state.hub.get_line(&key).map(|v| v.dirty_against_lower()).unzip();
-                    json_resp(StatusCode::OK, &FsMonitorResponse { token: new_tok, paths, dirty_paths, lower, tracks_writable_opens: true })
+                    json_resp(StatusCode::OK, &FsMonitorResponse { token: new_tok, paths, dirty_paths, lower, tracks_writable_opens: true, write_dirty_tracking: true })
                 }
                 Err(e) => err_resp(StatusCode::NOT_FOUND, e),
             }
@@ -710,7 +727,7 @@ fn unix_http_raw(sock: &Path, method: &str, path_and_query: &str, payload: &[u8]
     } else {
         let info: serde_json::Value = serde_json::from_slice(&fs::read(sock.with_extension("ctl")).ok()?).ok()?;
         let mut s = TcpStream::connect(info.get("addr")?.as_str()?).ok()?;
-        let _ = (s.set_read_timeout(to), s.set_write_timeout(to));
+        let _ = (s.set_nodelay(true), s.set_read_timeout(to), s.set_write_timeout(to));
         layr_objects::fsutil::http1_exchange(&mut s, method, path_and_query, info.get("token")?.as_str(), payload, true).ok()
     }
 }
@@ -1177,14 +1194,14 @@ fn host_try_who_else_raw(home: &Path, project: &str, rel_path: &str) -> Option<W
             let mut out: WhoElseHostResponse = host_get_json(&st, &url)?;
             if let Some(old) = st.predecessor
                 && let Some(previous) = host_get_json::<WhoElseHostResponse>(&old, &url)
-                && previous.tracks_writable_opens {
+                && previous.has_live_dirty_tracking() {
                 out.covered_lines.extend(previous.covered_lines);
                 out.dirty_lines.extend(previous.dirty_lines);
                 out.lower_by_line.extend(previous.lower_by_line);
             }
             Some(out)
         })
-        .filter(|out| out.tracks_writable_opens)
+        .filter(|out| out.has_live_dirty_tracking())
 }
 
 /// A crashed extension may leave a socket behind. Only fall back to the
@@ -1220,14 +1237,16 @@ struct LiveDirtyResponse {
     lines: BTreeMap<String, LiveDirty>,
     #[serde(default)]
     tracks_writable_opens: bool,
+    #[serde(default)]
+    write_dirty_tracking: bool,
 }
 
 /// The lower trees and dirty paths of every line the project's FSKit volume serves, in one
-/// request. `None` when the project has no FSKit volume, or its extension predates the route or
-/// does not list files open for writing.
+/// request. `None` when the project has no FSKit volume, or its extension predates live dirty
+/// tracking.
 pub fn fskit_live_dirty_all(home: &Path, project: &str) -> Option<BTreeMap<String, LiveDirty>> {
     fskit_try_json::<(), LiveDirtyResponse>(home, project, "GET", "/_host/live-dirty", None)
-        .filter(|r| r.tracks_writable_opens).map(|r| r.lines)
+        .filter(|r| r.tracks_writable_opens || r.write_dirty_tracking).map(|r| r.lines)
 }
 
 pub fn host_try_fsmonitor(home: &Path, project: &str, line_name: &str, token: &str) -> Option<FsMonitorResponse> {

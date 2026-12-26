@@ -22,10 +22,11 @@ extern "C" {
 #define LAYR_VFS_FIRST_ENTRY_COOKIE 16ull
 
 /*
- * C ABI version. Bumped on every incompatible change (2: stateless readdir_v2, xattrs,
- * set_open_for_write). Check layr_vfs_abi_version() == LAYR_VFS_ABI_VERSION before use.
+ * C ABI version. Bumped on every incompatible change (3: zero-copy read_v2/write_v2,
+ * batch readdir_v3, bundled parent-dir attrs on create/mkdir/symlink/unlink/rmdir).
+ * Check layr_vfs_abi_version() == LAYR_VFS_ABI_VERSION before use.
  */
-#define LAYR_VFS_ABI_VERSION 2u
+#define LAYR_VFS_ABI_VERSION 3u
 uint32_t layr_vfs_abi_version(void);
 
 /* Maximum UTF-8 filename buffer size in LayrVfsDirEntry (255 bytes + NUL). */
@@ -204,6 +205,17 @@ int layr_vfs_readdir_v2(
     size_t *out_count,
     uint8_t *out_eof);
 
+/* Like layr_vfs_readdir_v2, also populating out_attrs[0..*out_count] when out_attrs != NULL. */
+int layr_vfs_readdir_v3(
+    LayrProjectVfsHandle *handle,
+    uint64_t dir_ino,
+    uint64_t cookie,
+    LayrVfsDirEntry *out_entries,
+    LayrVfsAttr *out_attrs,
+    size_t max_entries,
+    size_t *out_count,
+    uint8_t *out_eof);
+
 /*
  * Extended attributes. They are metadata kept in memory for the life of the mount: not
  * committed, not journaled, and they do not mark a file dirty. get/list return -ERANGE with
@@ -224,6 +236,16 @@ int layr_vfs_read(
     size_t len,
     size_t *out_read);
 
+/* Zero-copy read directly into buf, also filling out_attr (if non-NULL) in the same call. */
+int layr_vfs_read_v2(
+    LayrProjectVfsHandle *handle,
+    uint64_t ino,
+    uint64_t offset,
+    uint8_t *buf,
+    size_t len,
+    size_t *out_read,
+    LayrVfsAttr *out_attr);
+
 int layr_vfs_write(
     LayrProjectVfsHandle *handle,
     uint64_t ino,
@@ -231,6 +253,16 @@ int layr_vfs_write(
     const uint8_t *buf,
     size_t len,
     size_t *out_written);
+
+/* Write data and fill out_attr (if non-NULL) in the same call. */
+int layr_vfs_write_v2(
+    LayrProjectVfsHandle *handle,
+    uint64_t ino,
+    uint64_t offset,
+    const uint8_t *buf,
+    size_t len,
+    size_t *out_written,
+    LayrVfsAttr *out_attr);
 
 int layr_vfs_create(
     LayrProjectVfsHandle *handle,
@@ -240,6 +272,15 @@ int layr_vfs_create(
     uint32_t mode,
     LayrVfsAttr *out_attr);
 
+int layr_vfs_create_v2(
+    LayrProjectVfsHandle *handle,
+    uint64_t parent_ino,
+    const char *name,
+    size_t name_len,
+    uint32_t mode,
+    LayrVfsAttr *out_attr,
+    LayrVfsAttr *out_dir_attr);
+
 int layr_vfs_mkdir(
     LayrProjectVfsHandle *handle,
     uint64_t parent_ino,
@@ -248,17 +289,42 @@ int layr_vfs_mkdir(
     uint32_t mode,
     LayrVfsAttr *out_attr);
 
+int layr_vfs_mkdir_v2(
+    LayrProjectVfsHandle *handle,
+    uint64_t parent_ino,
+    const char *name,
+    size_t name_len,
+    uint32_t mode,
+    LayrVfsAttr *out_attr,
+    LayrVfsAttr *out_dir_attr);
+
 int layr_vfs_unlink(
     LayrProjectVfsHandle *handle,
     uint64_t parent_ino,
     const char *name,
     size_t name_len);
 
+int layr_vfs_unlink_v2(
+    LayrProjectVfsHandle *handle,
+    uint64_t parent_ino,
+    const char *name,
+    size_t name_len,
+    LayrVfsAttr *out_removed_attr,
+    LayrVfsAttr *out_dir_attr);
+
 int layr_vfs_rmdir(
     LayrProjectVfsHandle *handle,
     uint64_t parent_ino,
     const char *name,
     size_t name_len);
+
+int layr_vfs_rmdir_v2(
+    LayrProjectVfsHandle *handle,
+    uint64_t parent_ino,
+    const char *name,
+    size_t name_len,
+    LayrVfsAttr *out_removed_attr,
+    LayrVfsAttr *out_dir_attr);
 
 int layr_vfs_rename(
     LayrProjectVfsHandle *handle,
@@ -278,6 +344,16 @@ int layr_vfs_symlink(
     const char *target,
     size_t target_len,
     LayrVfsAttr *out_attr);
+
+int layr_vfs_symlink_v2(
+    LayrProjectVfsHandle *handle,
+    uint64_t parent_ino,
+    const char *name,
+    size_t name_len,
+    const char *target,
+    size_t target_len,
+    LayrVfsAttr *out_attr,
+    LayrVfsAttr *out_dir_attr);
 
 int layr_vfs_readlink(
     LayrProjectVfsHandle *handle,

@@ -125,16 +125,23 @@ fn register_unmounted_line(repo: &Repo, name: &str) -> Result<layr_core::LineRec
 fn who_else_requires_writable_open_tracking_for_coverage() -> Result<()> {
     let (repo, _, _) = setup()?;
     let line = register_unmounted_line(&repo, "live")?;
-    let mut body = serde_json::json!({
+    let body = serde_json::json!({
         "covered_lines": ["live"], "dirty_lines": [], "lower_by_line": {"live": repo.line_head_trees(&line)?},
     });
-    for tracks in [None, Some(false), Some(true)] {
-        if let Some(value) = tracks { body["tracks_writable_opens"] = value.into(); }
-        let server = control_reply(&repo, "GET /_host/who-else?path=a ", body.clone())?;
+    for (tracks, write_dirty, expect_ok) in [
+        (None, None, false),
+        (Some(false), None, false),
+        (Some(false), Some(true), true),
+        (Some(true), None, true),
+    ] {
+        let mut req_body = body.clone();
+        if let Some(value) = tracks { req_body["tracks_writable_opens"] = value.into(); }
+        if let Some(value) = write_dirty { req_body["write_dirty_tracking"] = value.into(); }
+        let server = control_reply(&repo, "GET /_host/who-else?path=a ", req_body)?;
         let live = host_try_who_else_verified(&repo, "a");
         server.join().unwrap();
         let report = repo.who_else("main", "a", live.as_ref())?;
-        if tracks == Some(true) {
+        if expect_ok {
             assert_eq!(live.unwrap().get("live"), Some(&false));
             assert!(report.uncovered_lines.is_empty());
         } else {

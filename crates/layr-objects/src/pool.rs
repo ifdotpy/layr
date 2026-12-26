@@ -768,6 +768,77 @@ impl ObjectPool {
 
     pub fn get_git_object(&self, oid: &GitOid) -> Result<(GitObjKind, Vec<u8>)> { self.get_git_object_inner(oid, false) }
 
+    /// Return the uncompressed byte length of a Git object without inflating the full payload.
+    pub fn git_object_size(&self, oid: &GitOid) -> Result<u64> {
+        let mut pack_err = None;
+        match self.git_packs.size_if_loaded(oid) {
+            Ok(Some(sz)) => return Ok(sz),
+            Ok(None) => {}
+            Err(e) => pack_err = Some(e),
+        }
+        let path = self.git_path(oid);
+        match fs::File::open(&path) {
+            Ok(mut f) => {
+                use std::io::Read;
+                let mut zbuf = [0u8; 128];
+                let n = f.read(&mut zbuf)?;
+                if n >= MIN_GIT_OBJECT_LEN as usize {
+                    let mut dec = flate2::Decompress::new(true);
+                    let mut hdr = [0u8; 64];
+                    if dec.decompress(&zbuf[..n], &mut hdr, flate2::FlushDecompress::None).is_ok()
+                        && let Some(nul) = hdr[..dec.total_out() as usize].iter().position(|&b| b == 0)
+                        && let Ok(s) = std::str::from_utf8(&hdr[..nul])
+                        && let Some((kind_str, len_str)) = s.split_once(' ')
+                        && GitObjKind::from_str(kind_str).is_ok()
+                        && !len_str.is_empty()
+                        && !(len_str.len() > 1 && len_str.starts_with('0'))
+                        && len_str.bytes().all(|b| b.is_ascii_digit())
+                        && let Ok(sz) = len_str.parse::<u64>()
+                    {
+                        return Ok(sz);
+                    }
+                }
+                Ok(self.get_git_object(oid)?.1.len() as u64)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if pack_err.is_none() && let Ok(Some(sz)) = self.git_packs.size(oid) { return Ok(sz); }
+                Ok(self.get_git_object(oid)?.1.len() as u64)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Resolve uncompressed sizes for a batch of Git objects in parallel (header-only where possible).
+    pub fn git_object_sizes_batch(&self, oids: &[GitOid]) -> Vec<(GitOid, u64)> {
+        use rayon::prelude::*;
+        oids.par_iter()
+            .filter_map(|&oid| self.git_object_size(&oid).ok().map(|sz| (oid, sz)))
+            .collect()
+    }
+
+    /// Non-blocking background read-ahead of immutable Git blobs across Rayon workers.
+    /// Worker panics are caught so background read-ahead can never abort the host process.
+    pub fn spawn_git_blob_prefetch(
+        &self,
+        oids: Vec<GitOid>,
+        on_loaded: impl Fn(GitOid, Vec<u8>) + Send + Sync + 'static,
+    ) {
+        use rayon::prelude::*;
+        if oids.is_empty() { return; }
+        let pool = self.clone();
+        rayon::spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                oids.into_par_iter().for_each(|oid| {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if let Ok((GitObjKind::Blob, body)) = pool.get_git_object(&oid) {
+                            on_loaded(oid, body);
+                        }
+                    }));
+                });
+            }));
+        });
+    }
+
     /// Read a Git object after `reload_git_packs_if_changed()` under the GC barrier (skips per-read pack path stat).
     pub fn get_git_object_pinned(&self, oid: &GitOid) -> Result<(GitObjKind, Vec<u8>)> { self.get_git_object_inner(oid, true) }
 

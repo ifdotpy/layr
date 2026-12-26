@@ -210,7 +210,7 @@ fn accept_loop(
                     spawn_conn(s, None, &state, &in_flight);
                 }),
                 ControlListener::Tcp { listener: tl, token } => tl.accept().map(|(s, _)| {
-                    let _ = (s.set_nonblocking(false), s.set_read_timeout(Some(IO_TIMEOUT)), s.set_write_timeout(Some(IO_TIMEOUT)));
+                    let _ = (s.set_nodelay(true), s.set_nonblocking(false), s.set_read_timeout(Some(IO_TIMEOUT)), s.set_write_timeout(Some(IO_TIMEOUT)));
                     spawn_conn(s, Some(token.clone()), &state, &in_flight);
                 }),
             };
@@ -393,14 +393,16 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, HttpResponse
 }
 
 fn write_http_response<W: Write>(writer: &mut W, resp: &HttpResponse) -> std::io::Result<()> {
-    write!(
-        writer,
+    let head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         resp.status,
         status_reason(resp.status),
         resp.body.len()
-    )?;
-    writer.write_all(&resp.body)?;
+    );
+    let mut out = Vec::with_capacity(head.len() + resp.body.len());
+    out.extend_from_slice(head.as_bytes());
+    out.extend_from_slice(&resp.body);
+    writer.write_all(&out)?;
     writer.flush()
 }
 
@@ -554,7 +556,8 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
                 "mounted_runs": state.project.list_runs(),
                 "partial_switch_base": true,
                 "persistent_line_policy": true,
-                "tracks_writable_opens": true,
+                "tracks_writable_opens": false,
+                "write_dirty_tracking": true,
             }),
         ),
         ("POST", "/_host/add-line") => {
@@ -650,7 +653,8 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
             let lines = state.project.list_lines().into_iter().filter_map(|l| state.project.line(&l).map(|v| (l, v)));
             let (covered_lines, dirty_lines, lower_by_line) = collect_line_who_else(lines, &rel_path);
             HttpResponse::json(200, &serde_json::json!({
-                "tracks_writable_opens": true,
+                "tracks_writable_opens": false,
+                "write_dirty_tracking": true,
                 "covered_lines": covered_lines, "dirty_lines": dirty_lines, "lower_by_line": lower_by_line,
             }))
         }
@@ -664,7 +668,7 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
                     (l, serde_json::json!({ "lower": lower, "dirty_paths": dirty_paths }))
                 })
                 .collect();
-            HttpResponse::json(200, &serde_json::json!({ "lines": lines, "tracks_writable_opens": true }))
+            HttpResponse::json(200, &serde_json::json!({ "lines": lines, "tracks_writable_opens": false, "write_dirty_tracking": true }))
         }
         ("GET", "/_host/fsmonitor") => {
             let params = parse_query_form(&req.query);
@@ -677,7 +681,8 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
             let (new_tok, paths) = vfs.fsmonitor_query_v2(token);
             let (lower, dirty_paths) = vfs.dirty_against_lower();
             HttpResponse::json(200, &serde_json::json!({
-                "token": new_tok, "paths": paths, "dirty_paths": dirty_paths, "lower": lower, "tracks_writable_opens": true,
+                "token": new_tok, "paths": paths, "dirty_paths": dirty_paths, "lower": lower,
+                "tracks_writable_opens": false, "write_dirty_tracking": true,
             }))
         }
         _ => HttpResponse::error(404, format!("unknown control route {} {}", req.method, req.path)),

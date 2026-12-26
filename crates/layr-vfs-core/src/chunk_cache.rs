@@ -169,8 +169,8 @@ impl<K: Eq + Hash + Clone, V> StampedLru<K, V> {
     }
 }
 
-/// Default memory budget for [`ChunkCache`] (64 MiB).
-pub const DEFAULT_CHUNK_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// Default memory budget for [`ChunkCache`] (128 MiB).
+pub const DEFAULT_CHUNK_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
 /// Cache key identifying an immutable lower-layer blob in [`ChunkCache`].
 ///
@@ -258,6 +258,8 @@ impl ChunkCache {
     #[inline]
     pub fn max_bytes(&self) -> usize { self.max_bytes }
     #[inline]
+    pub fn is_enabled(&self) -> bool { self.max_bytes > 0 }
+    #[inline]
     pub fn hits(&self) -> u64 { self.hits.load(Ordering::Relaxed) }
     #[inline]
     pub fn misses(&self) -> u64 { self.misses.load(Ordering::Relaxed) }
@@ -267,6 +269,10 @@ impl ChunkCache {
     pub fn bytes_used(&self) -> usize { self.bytes_used.load(Ordering::Relaxed) }
 
     /// Look up `key` in the cache, promoting it to MRU on hit.
+    pub fn contains_key(&self, key: &ChunkCacheKey) -> bool {
+        self.inner.lock().unwrap().lru.contains_key(key)
+    }
+
     pub fn get(&self, key: &ChunkCacheKey) -> Option<Arc<Vec<u8>>> {
         if self.max_bytes == 0 {
             self.misses.fetch_add(1, Ordering::Relaxed);

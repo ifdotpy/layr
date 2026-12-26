@@ -20,8 +20,8 @@
 | `daemon_lifecycle` | `restart_racing_predecessor_exit_preserves_both_generations` | restart racing predecessor exit preserves both generations |
 | `daemon_lifecycle` | `restart_verifies_ownership_and_reports_the_running_version` | restart verifies ownership and reports the running version |
 | `daemon_lifecycle` | `stop_refuses_stale_pid_and_exiting_host_preserves_a_replacement_record` | stop refuses stale pid and exiting host preserves a replacement record |
+| `fskit_live` | `fskit_flushed_mapped_writes_reach_git_status_and_snap` | fskit flushed mapped writes reach git status and snap |
 | `fskit_live` | `fskit_live_lines_list_everything_and_status_reads_only_dirty_files` | fskit live lines list everything and status reads only dirty files |
-| `fskit_live` | `fskit_mapped_writes_reach_git_status_and_snap` | fskit mapped writes reach git status and snap |
 | `fskit_live` | `fskit_open_close_cost` | fskit open close cost |
 | `fsmonitor_offline` | `a_host_without_writable_open_tracking_is_not_trusted` | A host that does not list files open for writing (an older extension) may miss a write |
 | `fsmonitor_offline` | `offline_fsmonitor_token_makes_git_recheck_after_the_host_returns` | offline fsmonitor token makes git recheck after the host returns |

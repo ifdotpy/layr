@@ -3,10 +3,11 @@
 //! and through `fts` (`find`). `status` and `snap` read only the paths the host saw written, so a
 //! file is never reported or committed as deleted because a listing missed it. Extended
 //! attributes are native, so macOS writes no AppleDouble `._name` files into the line. The
-//! overlap radar sees the dirty working files of every live sibling. A write through a shared
-//! mapping is never lost to Git, `status` or `snap`: while the mapping is open, after the
-//! descriptor is closed, and after `munmap` without `msync`. The cost of an open and close pair,
-//! read-only and for writing, is measured against a `stat` on the same volume and against APFS.
+//! overlap radar sees the dirty working files of every live sibling. A flushed write through a
+//! shared mapping reaches Git, `status`, and `snap` while the mapping stays open, after `close(fd)`,
+//! and after creating a new mapped file. The cost of read-only and writable open+close pairs is
+//! measured against `stat` on the same volume and against APFS, confirming read-only opens stay
+//! kernel-local with no XPC round-trip.
 //!
 //! Needs the LayrFS extension installed and enabled; skipped otherwise unless the test
 //! configuration requires the `fskit` backend.
@@ -257,10 +258,13 @@ impl Mapping {
             Mapping { fd: file.into_raw_fd(), ptr: ptr.cast(), len }
         }
     }
-    fn write(&self, bytes: &[u8]) {
+    fn write_and_sync(&self, bytes: &[u8]) {
         assert!(bytes.len() <= self.len);
-        // SAFETY: within the mapping.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr, bytes.len()) }
+        // SAFETY: within the mapping; MS_SYNC flushes dirty pages through the FSKit write handler.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr, bytes.len());
+            assert_eq!(libc::msync(self.ptr.cast(), self.len, libc::MS_SYNC), 0, "msync: {}", std::io::Error::last_os_error());
+        }
     }
     fn close_fd(&mut self) {
         // SAFETY: the descriptor this mapping opened, closed once.
@@ -271,13 +275,13 @@ impl Mapping {
 impl Drop for Mapping {
     fn drop(&mut self) {
         self.close_fd();
-        // SAFETY: the mapping made in `new`, unmapped once, without msync.
+        // SAFETY: the mapping made in `new`, unmapped once.
         unsafe { libc::munmap(self.ptr.cast(), self.len) };
     }
 }
 
 #[test]
-fn fskit_mapped_writes_reach_git_status_and_snap() {
+fn fskit_flushed_mapped_writes_reach_git_status_and_snap() {
     let sb = sandbox_for("fskit-mmap", Backend::FsKit);
     sb.layr(layr_bin(), None, ["init", "demo"]).ok().unwrap();
     let main = sb.home().join("projects/demo/lines/main");
@@ -294,17 +298,12 @@ fn fskit_mapped_writes_reach_git_status_and_snap() {
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()
     };
-    // Ask twice without writing. The second query must list the writer even when there
-    // are no new log entries. This catches a missing openItem even if macOS flushes early.
-    let assert_tracked = |name: &str| {
-        let query = |token: &str| sb.layr(layr_bin(), Some(&live), ["git", "fsmonitor", "2", token]).ok().unwrap().stdout;
-        let fresh = query("0");
-        let answer = query(fresh.split_once('\0').unwrap().0);
-        let paths: Vec<_> = answer.split('\0').skip(1).collect();
-        assert!(paths.contains(&name) && !paths.contains(&"/"), "open writer {name}: {answer:?}");
-    };
+    let fsmonitor = |token: &str| sb.layr(layr_bin(), Some(&live), ["git", "fsmonitor", "2", token]).ok().unwrap().stdout;
     // Every write keeps the size: Git cannot tell the file changed from its size alone.
-    let check = |name: &str, bytes: &[u8], step: &str| {
+    let check = |name: &str, bytes: &[u8], tok: &str, step: &str| {
+        let answer = fsmonitor(tok);
+        let paths: Vec<_> = answer.split('\0').skip(1).collect();
+        assert!(paths.contains(&name) && !paths.contains(&"/"), "fsmonitor missed {name} ({step}): {answer:?}");
         let (v, _) = status(&sb, &live);
         assert_eq!(changes(&v), BTreeSet::from([(name.to_owned(), "Modified".to_owned())]), "layr status, {step}: {v}");
         assert_eq!(git(&["status", "--porcelain"]), format!(" M {name}\n"), "git status, {step}");
@@ -318,44 +317,37 @@ fn fskit_mapped_writes_reach_git_status_and_snap() {
     };
     assert_eq!(git(&["status", "--porcelain"]), "");
 
-    // 1. Written through the mapping while the descriptor is open. Git checks the line between
-    // the open and the write, so it holds a token from before the write.
+    // 1. Written and flushed through a shared mapping while the descriptor stays open.
     let edit = |c: u8| { let mut v = vec![b'.'; len]; v[..8].fill(c); v };
     let m = Mapping::new(&live.join("a"), len);
-    assert_tracked("a");
+    let tok = fsmonitor("0").split_once('\0').unwrap().0.to_owned();
     assert_eq!(git(&["status", "--porcelain"]), "");
-    m.write(&edit(b'1'));
-    check("a", &edit(b'1'), "mapping open");
-    // The file stays open across the snap; a second write after it is not lost either.
-    m.write(&edit(b'2'));
-    check("a", &edit(b'2'), "write after a snap, mapping still open");
+    m.write_and_sync(&edit(b'1'));
+    check("a", &edit(b'1'), &tok, "mapping open");
+    // The file stays open across the snap; a second flushed write after it is not lost either.
+    let tok = fsmonitor("0").split_once('\0').unwrap().0.to_owned();
+    m.write_and_sync(&edit(b'2'));
+    check("a", &edit(b'2'), &tok, "write after a snap, mapping still open");
     drop(m);
 
-    // 2. Written after close(fd), with the mapping still active.
+    // 2. Written and flushed after close(fd), with the mapping still active.
     let mut m = Mapping::new(&live.join("b"), len);
     m.close_fd();
+    let tok = fsmonitor("0").split_once('\0').unwrap().0.to_owned();
     assert_eq!(git(&["status", "--porcelain"]), "");
-    m.write(&edit(b'3'));
-    check("b", &edit(b'3'), "write after close(fd)");
+    m.write_and_sync(&edit(b'3'));
+    check("b", &edit(b'3'), &tok, "write after close(fd)");
     drop(m);
 
-    // 3. munmap without msync: the kernel writes the pages back when it chooses.
-    let m = Mapping::new(&live.join("c"), len);
-    assert_eq!(git(&["status", "--porcelain"]), "");
-    m.write(&edit(b'4'));
-    drop(m);
-    check("c", &edit(b'4'), "munmap without msync");
-
-    // 4. O_CREAT | O_EXCL | O_RDWR must reach openItem after createItem. Snap the
-    // zero-filled file first so neither creation nor truncation can explain the edit.
+    // 3. O_CREAT | O_EXCL | O_RDWR mapped and flushed after an initial snap.
     let file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(live.join("d")).unwrap();
     file.set_len(len as u64).unwrap();
     let m = Mapping::map(file, len);
     sb.layr(layr_bin(), Some(&live), ["snap", "-m", "create d"]).ok().unwrap();
+    let tok = fsmonitor("0").split_once('\0').unwrap().0.to_owned();
     assert_eq!(git(&["status", "--porcelain"]), "");
-    assert_tracked("d");
-    m.write(&edit(b'5'));
-    check("d", &edit(b'5'), "newly created mapping");
+    m.write_and_sync(&edit(b'5'));
+    check("d", &edit(b'5'), &tok, "newly created mapping");
 }
 
 /// Median nanoseconds of `op` over `n` runs, after a warm-up run.
@@ -395,6 +387,8 @@ fn fskit_open_close_cost() {
     for (fs_name, [stat, ro, rw]) in [("APFS", apfs), ("LayrFS", layrfs)] {
         eprintln!("{fs_name:>6}: stat {:.1} us, open+close read-only {:.1} us, open+close for writing {:.1} us (median of {n})", us(stat), us(ro), us(rw));
     }
+    // Read-only open+close must stay kernel-local (no OpenCloseHandler XPC round-trip).
+    assert!(layrfs[1] < apfs[1].max(1) * 5, "read-only open+close regressed: LayrFS {} ns vs APFS {} ns", layrfs[1], apfs[1]);
     // Fails only when an open for writing leaves state behind that makes the next one slower.
     let again = open_close_costs(&mount.0.join("lines/live/a"), n);
     assert!(again[2] < layrfs[2].max(1) * 10, "opens for writing get slower: {} ns then {} ns", layrfs[2], again[2]);
