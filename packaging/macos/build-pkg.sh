@@ -70,7 +70,7 @@ fi
 cp "$LAYR_BIN" $OUT/root/usr/local/bin/layr
 strip -S $OUT/root/usr/local/bin/layr
 if [ -z "$UNSIGNED" ]; then
-    codesign --force --options runtime --timestamp --sign "$APP_ID" $OUT/root/usr/local/bin/layr
+    codesign --force --options runtime --timestamp --identifier layr --sign "$APP_ID" $OUT/root/usr/local/bin/layr
 fi
 ln -s layr $OUT/root/usr/local/bin/layr-cc
 
@@ -111,8 +111,93 @@ uid=$(id -u "$user")
 # older one to this version (user-layr.sh), then restart the daemon on the new layr.
 home=$(/usr/bin/dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | awk '{ print $2 }')
 [ -z "$home" ] || /bin/sh "$(dirname "$0")/user-layr.sh" "$user" "$home" /usr/local/bin/layr || true
-if launchctl print "gui/$uid/ws.layr.daemon" >/dev/null 2>&1; then
-    launchctl kickstart -k "gui/$uid/ws.layr.daemon" || true
+if info=$(launchctl print "gui/$uid/ws.layr.daemon" 2>/dev/null); then
+    plist="$home/Library/LaunchAgents/ws.layr.daemon.plist"
+    needs_lwcr_reload() {
+        case "$1" in
+            *"needs LWCR update"*) return 0 ;;
+            *"job state = spawn failed"*)
+                case "$1" in *"last exit code = 78"*) return 0 ;; esac
+                ;;
+        esac
+        return 1
+    }
+    daemon_running=0
+    case "$info" in
+        *"	state = running"*|*"	job state = running"*) daemon_running=1 ;;
+    esac
+    safe_to_restart=1
+    if [ "$daemon_running" -eq 1 ]; then
+        daemon_pid=$(printf '%s\n' "$info" | awk '$1 == "pid" && $2 == "=" { print $3; exit }')
+        daemon_home=$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments" "$plist" 2>/dev/null | awk '
+            next_arg { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 != "") { print; exit }; next_arg=0; next }
+            { line=$0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", line) }
+            line == "--home" { next_arg=1; next }
+            index(line, "--home=") == 1 { val=substr(line, 8); if (val != "") { print val; exit } }
+        ' || true)
+        [ -n "$daemon_home" ] || daemon_home=$(/usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:LAYR_HOME" "$plist" 2>/dev/null || true)
+        [ -n "$daemon_home" ] || daemon_home="$home/.layr"
+        safe_to_restart=0
+        status_tmp=$(mktemp /tmp/layr-host-status.XXXXXX 2>/dev/null || true)
+        if [ -n "$status_tmp" ]; then
+            if launchctl asuser "$uid" sudo -u "$user" /usr/local/bin/layr --home "$daemon_home" host status --json >"$status_tmp" 2>/dev/null; then
+                safe_to_restart=$(/usr/bin/osascript -l JavaScript -e '
+                    ObjC.import("Foundation");
+                    function run(argv) {
+                        if (!/^[1-9][0-9]*$/.test(argv[0] || "")) return "0";
+                        var pid = Number(argv[0]);
+                        var data = $.NSData.dataWithContentsOfFile(argv[1]);
+                        if (!data || data.length === 0) return "0";
+                        var ns = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
+                        if (!ns || ns.isNil()) return "0";
+                        var text = ObjC.unwrap(ns);
+                        if (text.indexOf("\0") !== -1) return "0";
+                        var d = JSON.parse(text);
+                        if (!d || typeof d !== "object") return "0";
+                        if (!d.state || d.state.pid !== pid || d.state.predecessor != null) return "0";
+                        if (!d.live || d.live.pid !== pid || !Array.isArray(d.live.mounted_lines) || d.live.mounted_lines.length !== 0) return "0";
+                        return "1";
+                    }
+                ' "$daemon_pid" "$status_tmp" 2>/dev/null || echo 0)
+            fi
+            rm -f "$status_tmp"
+        fi
+        [ "$safe_to_restart" = "1" ] || safe_to_restart=0
+        if [ "$safe_to_restart" -eq 0 ]; then
+            echo "layr: ws.layr.daemon (pid ${daemon_pid:-unknown}) has active mounts or uncertain state; skipping restart" >&2
+        fi
+    fi
+    if [ "$safe_to_restart" -eq 1 ]; then
+        needs_reload=0
+        if needs_lwcr_reload "$info"; then
+            needs_reload=1
+        elif ! launchctl kickstart -kp "gui/$uid/ws.layr.daemon" >/dev/null 2>&1; then
+            needs_reload=1
+        else
+            post=$(launchctl print "gui/$uid/ws.layr.daemon" 2>/dev/null || true)
+            needs_lwcr_reload "$post" && needs_reload=1
+        fi
+        if [ "$needs_reload" -eq 1 ]; then
+            reloaded=0
+            if [ -n "$home" ] && [ -f "$plist" ]; then
+                launchctl bootout "gui/$uid/ws.layr.daemon" >/dev/null 2>&1 || true
+                for _ in 1 2 3 4 5; do
+                    sleep 1
+                    if launchctl bootstrap "gui/$uid" "$plist" >/dev/null 2>&1; then
+                        sleep 1
+                        post=$(launchctl print "gui/$uid/ws.layr.daemon" 2>/dev/null || true)
+                        if [ -n "$post" ] && ! needs_lwcr_reload "$post"; then
+                            reloaded=1
+                        fi
+                        break
+                    fi
+                done
+            fi
+            if [ "$reloaded" -eq 0 ]; then
+                echo "layr: failed to reload ws.layr.daemon; run: launchctl bootout gui/$uid/ws.layr.daemon && launchctl bootstrap gui/$uid '$plist'" >&2
+            fi
+        fi
+    fi
 fi
 launchctl asuser "$uid" sudo -u "$user" /usr/bin/open -g /Applications/Layr.app || true
 exit 0
