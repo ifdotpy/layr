@@ -137,21 +137,31 @@ if info=$(launchctl print "gui/$uid/ws.layr.daemon" 2>/dev/null); then
         ' || true)
         [ -n "$daemon_home" ] || daemon_home=$(/usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:LAYR_HOME" "$plist" 2>/dev/null || true)
         [ -n "$daemon_home" ] || daemon_home="$home/.layr"
-        host_json=$(launchctl asuser "$uid" sudo -u "$user" /usr/local/bin/layr --home "$daemon_home" host status --json 2>/dev/null || true)
-        safe_to_restart=$(printf '%s' "$host_json" | /usr/bin/osascript -l JavaScript -e '
-            ObjC.import("Foundation");
-            function run(argv) {
-                if (!/^[1-9][0-9]*$/.test(argv[0] || "")) return "0";
-                var pid = Number(argv[0]);
-                var data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
-                var text = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding));
-                var d = JSON.parse(text);
-                if (!d || typeof d !== "object") return "0";
-                if (!d.state || d.state.pid !== pid || d.state.predecessor != null) return "0";
-                if (!d.live || d.live.pid !== pid || !Array.isArray(d.live.mounted_lines) || d.live.mounted_lines.length !== 0) return "0";
-                return "1";
-            }
-        ' "$daemon_pid" 2>/dev/null || echo 0)
+        safe_to_restart=0
+        status_tmp=$(mktemp /tmp/layr-host-status.XXXXXX 2>/dev/null || true)
+        if [ -n "$status_tmp" ]; then
+            if launchctl asuser "$uid" sudo -u "$user" /usr/local/bin/layr --home "$daemon_home" host status --json >"$status_tmp" 2>/dev/null; then
+                safe_to_restart=$(/usr/bin/osascript -l JavaScript -e '
+                    ObjC.import("Foundation");
+                    function run(argv) {
+                        if (!/^[1-9][0-9]*$/.test(argv[0] || "")) return "0";
+                        var pid = Number(argv[0]);
+                        var data = $.NSData.dataWithContentsOfFile(argv[1]);
+                        if (!data || data.length === 0) return "0";
+                        var ns = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
+                        if (!ns || ns.isNil()) return "0";
+                        var text = ObjC.unwrap(ns);
+                        if (text.indexOf("\0") !== -1) return "0";
+                        var d = JSON.parse(text);
+                        if (!d || typeof d !== "object") return "0";
+                        if (!d.state || d.state.pid !== pid || d.state.predecessor != null) return "0";
+                        if (!d.live || d.live.pid !== pid || !Array.isArray(d.live.mounted_lines) || d.live.mounted_lines.length !== 0) return "0";
+                        return "1";
+                    }
+                ' "$daemon_pid" "$status_tmp" 2>/dev/null || echo 0)
+            fi
+            rm -f "$status_tmp"
+        fi
         [ "$safe_to_restart" = "1" ] || safe_to_restart=0
         if [ "$safe_to_restart" -eq 0 ]; then
             echo "layr: ws.layr.daemon (pid ${daemon_pid:-unknown}) has active mounts or uncertain state; skipping restart" >&2
