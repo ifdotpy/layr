@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="https://github.com/ifdotpy/layr/blob/main/LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
-  <a href="https://github.com/ifdotpy/layr/releases/tag/v2.6.2"><img alt="Version: v2.6.2" src="https://img.shields.io/badge/version-v2.6.2-brightgreen"></a>
+  <a href="https://github.com/ifdotpy/layr/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/ifdotpy/layr?color=brightgreen"></a>
   <img alt="Platforms: Linux and macOS" src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS-lightgrey">
   <img alt="Compatible with Git and OCI" src="https://img.shields.io/badge/compatible-Git%20%7C%20OCI%20v1.1%20%7C%20MCP-orange">
 </p>
@@ -56,7 +56,7 @@ The installer places `layr` alongside `layr-cc` on your `PATH`. Keep binaries up
 
 ```sh
 git clone https://github.com/ifdotpy/layr.git
-cd layr/v2 && cargo build --release -p layr-cli
+cd layr && cargo build --release -p layr-cli
 ```
 
 - **Linux (`x86_64` / `arm64`):** `LayrFS` over FUSE3 + `io_uring`; `ublk` (`io_uring`) or NBD for EROFS/ext4 on CI nodes. Works unprivileged out of the box (`user_allow_other` in `/etc/fuse.conf` for multi-user mounts).
@@ -101,7 +101,7 @@ Reaching millisecond, isolated multi-gigabyte state (build trees, dependencies, 
 | **Nydus (Dragonfly)** + OCI registry | Sub-second EROFS | Yes | Image-focused, no per-job freeze/GC |
 | **Network FS / Snapshots** (`FSx`, `EFS`, `JuiceFS`, `EBS FSR`) | Seconds / slow | Partial | High idle cost or small-file latency |
 | **Managed CoW CI SaaS** (`Namespace`, `Depot`, `Blacksmith`) | Fast CoW | Managed | Minute markup, leaves your VPC |
-| **Layr v2.6** (`PeerServer` + `layr-node` + `LayrFS`) | **`6 ms` / `350–500 ms`** | **Yes** | Self-hosted; keeps existing tools, `$0` S3 API |
+| **Layr v2** (`PeerServer` + `layr-node` + `LayrFS`) | **`6 ms` / `350–500 ms`** | **Yes** | Self-hosted; keeps existing tools, `$0` S3 API |
 
 ---
 
@@ -112,7 +112,7 @@ Instead of six disconnected tools, Layr models the engineering lifecycle with fo
 - **`layr fork`** — materialize any immutable state into an instant CoW workspace (branches, dirty lines, warm `--mount` caches, cross-pod `--from-state`, or `crash:<id>`).
 - **`layr snap`** — freeze mutable state into CAS (`HEAD` commits, 1 ms `--checkpoint`, or `--artifact` as `tree`, `erofs`, `ext4`, `crash`, or `--push-oci`).
 - **`layr run`** — execute and sign computation (`--check`, VFS-native `--memo` with `ENOENT` tracking, `--on <peer>`, `--sandbox`, `--bisect`, `--freeze-on-fail`).
-- **`layr land` / `pull` / `push`** — integrate and sync with directional safety (CAS `land --expect`, `--speculative` queue, read-only `pull`, zero-leak `push` to `git://`, `peer://`, `s3://`, `oci://`).
+- **`layr land` / `pull` / `push`** — integrate and sync with directional safety (CAS `land --expect`, `--speculative` queue, read-only `pull`, zero-leak `push` to `git://`, `peer://`, `s3://`).
 
 ```mermaid
 flowchart TB
@@ -354,7 +354,7 @@ Stop maintaining hundreds of lines of ad-hoc cache shell scripts. Use the offici
 **GitHub Actions** ([`integrations/github-action/`](integrations/github-action/README.md)):
 
 ```yaml
-- uses: ifdotpy/layr/integrations/github-action@v2.15.1
+- uses: ifdotpy/layr/integrations/github-action@v2.22.0
   with:
     project: my-app
     # Prefer in-cluster same-AZ peer:// to avoid per-request object-store PUT/GET fees.
@@ -381,30 +381,31 @@ Scrape ready-to-use Prometheus metrics from `PeerServer` (`:7420/metrics`) and `
 
 ---
 
-## Unified CLI Surface (v2.6)
+## Unified CLI Surface
 
-16 focused core verbs plus the `git` bridge and `mcp` server:
+Focused core verbs plus the `git` bridge and `mcp` server:
 
 | Group | Command | Purpose |
 |---|---|---|
 | **Workspaces & State** | `layr new` | Create a project or lazily open a remote (`peer://`, `git://`, `s3://`) |
 | | `layr fork` | Open an instant CoW workspace (code + layers + warm caches, `--from-state`, or `crash:<id>`) |
 | | `layr close` | Close and remove a local workspace (or unmount a node pod with `--pod-id`) |
-| | `layr snap` | Snapshot code (`HEAD`), 1 ms `--checkpoint`, or binary `--artifact` (`tree`, `erofs`, `ext4`, `crash`, `--push-oci`) |
+| | `layr snap` | Snapshot code (`-m`), 1 ms `--checkpoint`, or binary `--artifact` (`tree`, `erofs`, `ext4`, `crash`, `--push-oci`) |
 | | `layr status` | Working copy status, stacked layers, and live `O(dirty)` overlap radar |
 | | `layr diff` | Unified diff of working copy or between revisions |
 | | `layr log` | Commit history with revsets (`@`, `main..@`, `conflicts()`, `author(x)`) |
+| | `layr why` | Line/file provenance, review verdicts, check attestations, and rejection reasons |
 | | `layr undo` | Atomically undo operations (`--log`), or roll back `--checkpoint <epoch>` |
-| **Compute** | `layr run` | Run checks/commands (`--check`, `--memo`, `--on <peer>`, `--freeze-on-fail`, `--bisect`, `--sandbox`) |
+| **Compute** | `layr run` | Run checks/commands (`--check`, `--memo`, `--on <peer>`, `--freeze-on-fail`, `--bisect`, `--sandbox`, `--timeout`) |
 | **Stacked Layers** | `layr layer` | Manage `public`, Git-backed (`--visibility git`), and E2EE `private` layers |
 | **Delivery & Review** | `layr review` | Signed changes & verdicts (`open`, `ls`, `show`, `approve`, `request-changes`, `comment`, `attach`) |
 | | `layr land` | Land into a target branch with `--expect` CAS, `--queue`, `--speculative`, and `--peers` |
 | | `layr release` | Attach signed artifacts to a tag or publish directly to Layr Cloud (`--public-url`) |
 | **Network** | `layr pull` | Read-only sync inward from `peer://`, `s3://`, or `git://` (never writes outward) |
-| | `layr push` | Explicit publish outward (`git://` zero-leak + `--expect`, `peer://`, `s3://`, `oci://`) |
+| | `layr push` | Explicit publish outward (`git://` zero-leak + `--expect`, `peer://`, `s3://`) |
 | **Trust & Operations** | `layr trust` | Peer identity & mesh (`id`, `invite`, `pair`, `join`, `peers`, `grant`, `revoke`, `gate`, `remote`) |
 | | `layr daemon` | Unified background daemon (`start --role local\|peer\|node`, `stop`, `status`) |
-| | `layr sys` | Maintenance & diagnostics (`gc`, `sweep`, `stats`, `doctor`, `config`, `update`, `version`, `watch`) |
+| | `layr sys` | Maintenance & diagnostics (`gc`, `sweep`, `archive`, `restore`, `migrate-git`, `stats`, `doctor`, `config`, `update`, `version`, `watch`) |
 | | `layr git` | Git compatibility bridge & plumbing (`fsmonitor`, `rev-parse`, `show`, `blame`, `ref`, `tag`, `stash`, `rebase`, `cherry-pick`, `revert`) |
 | | `layr mcp` | Native Model Context Protocol stdio JSON-RPC 2.0 server (`layr mcp serve`) |
 
