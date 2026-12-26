@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.22.1](https://github.com/ifdotpy/layr/compare/v2.22.0...v2.22.1) (2026-12-26)
+
+
+### Performance
+
+* **core:** optimize hot VCS/GC paths, deduplicate core ops, and tighten cost contracts ([efcfe35](https://github.com/ifdotpy/layr/commit/efcfe358d9316da59b294d03436704d6e8e8c3bc))
+
 ## [2.22.0](https://github.com/ifdotpy/layr/compare/v2.21.0...v2.22.0) (2026-12-26)
 
 
