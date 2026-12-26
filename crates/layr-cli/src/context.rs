@@ -104,6 +104,13 @@ impl CliCtx {
                 .is_some_and(|ls| ls.iter().any(|(_, p)| !Path::new(p).is_absolute()));
             if !has_rel { return Ok(names[0].clone()); }
         }
+        // A missing WAL index can hide a project from read-only discovery.
+        // Surface its diagnostic without inferring membership from the path.
+        if let Some(name) = project_folder_holding(&self.home, &canon_cwd)
+            && self.home.join("projects").join(&name).join("meta.sqlite-wal").is_file()
+        {
+            Repo::open_project_db_readonly(&self.home, &name)?;
+        }
         Err(anyhow!(
             "cannot detect Layr project from current directory {}; pass --project <name> or cd into a line folder",
             self.cwd.display()

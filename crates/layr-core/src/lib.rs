@@ -2,6 +2,7 @@ pub mod config;
 pub mod conflict;
 pub mod db;
 pub mod git;
+pub mod git_migrate;
 mod git_store;
 pub use git_store::resolve_line_git_dir;
 pub mod git_remotes;

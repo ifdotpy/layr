@@ -154,7 +154,7 @@ impl Repo {
 
     /// Decode an archived row. Fails closed on any missing or mistyped column, because GC roots
     /// come from it: empty heads would let GC sweep the line's commits.
-    fn decode_archived(&self, name: String, row_json: &str, archive_rel: &str, archived_at: i64, last_activity: i64, dirty_paths: i64) -> Result<ArchivedLine> {
+    fn decode_archived(project_dir: &Path, name: String, row_json: &str, archive_rel: &str, archived_at: i64, last_activity: i64, dirty_paths: i64) -> Result<ArchivedLine> {
         (|| -> Result<ArchivedLine> {
             let row: Row = serde_json::from_str(row_json).context("row_json is not a JSON object")?;
             Self::validate_line_name(&name)?;
@@ -170,7 +170,7 @@ impl Repo {
             let ok_rel = comps.next() == Some(Component::Normal(ARCHIVE_DIR.as_ref()))
                 && matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none();
             if !ok_rel { bail!("archive_dir '{archive_rel}' is not {ARCHIVE_DIR}/<one folder>"); }
-            let archive_dir = self.project_dir.join(rel);
+            let archive_dir = project_dir.join(rel);
             // The activity fields are internal and skipped by LineRecord's JSON decoder.
             let at = match row.get("write_activity_at") {
                 Some(serde_json::Value::Null) => None,
@@ -200,14 +200,18 @@ impl Repo {
     }
 
     pub(crate) fn list_archived_lines_conn(&self, conn: &rusqlite::Connection) -> Result<Vec<ArchivedLine>> {
+        Self::read_archive(&self.project_dir, conn)
+    }
+
+    pub(crate) fn read_archive(project_dir: &Path, conn: &rusqlite::Connection) -> Result<Vec<ArchivedLine>> {
         let mut stmt = conn.prepare(&format!("SELECT {} FROM archived_lines ORDER BY name", Self::ARCHIVED_COLS))?;
         let rows: Vec<_> = stmt.query_map([], Self::archived_from_row)?.collect::<rusqlite::Result<_>>()?;
-        rows.into_iter().map(|(n, j, d, at, act, dp)| self.decode_archived(n, &j, &d, at, act, dp)).collect()
+        rows.into_iter().map(|(n, j, d, at, act, dp)| Self::decode_archived(project_dir, n, &j, &d, at, act, dp)).collect()
     }
 
     pub fn get_archived_line(&self, name: &str) -> Result<Option<ArchivedLine>> {
         let row = self.db.query_opt(&format!("SELECT {} FROM archived_lines WHERE name = ?1", Self::ARCHIVED_COLS), params![name], Self::archived_from_row)?;
-        row.map(|(n, j, d, at, act, dp)| self.decode_archived(n, &j, &d, at, act, dp)).transpose()
+        row.map(|(n, j, d, at, act, dp)| Self::decode_archived(&self.project_dir, n, &j, &d, at, act, dp)).transpose()
     }
 
     /// Active lines plus archived lines. Use it where a line must keep its history, storage or

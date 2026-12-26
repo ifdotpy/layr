@@ -1032,9 +1032,39 @@ fn pool_object_stats(home: &Path) -> ((u64, u64), (u64, u64)) {
     )
 }
 
+#[derive(clap::Args, Debug)]
+pub struct MigrateGit {
+    /// Switch all active and archived lines after verification. Stop native Git writers first.
+    #[arg(long)]
+    apply: bool,
+    /// Retain the original .git directories after successful verification
+    #[arg(long, requires = "apply")]
+    keep_backup: bool,
+}
+
+pub fn cmd_migrate_git(ctx: &CliCtx, args: MigrateGit) -> Result<()> {
+    let report = Repo::migrate_git(&ctx.home, &ctx.require_project()?, args.apply, args.keep_backup)?;
+    ctx.emit_or(&report, || {
+        if report.state == "shared" { println!("Already using shared common.git"); return; }
+        let title = if args.apply { "Verified migration" } else { "Migration plan" };
+        println!("{title}: {} lines ({} archived), {} refs, {} native-only objects",
+            report.lines, report.archived, report.refs.len(), report.native_objects);
+        for (name, oid) in &report.refs { println!("  {name} {oid}"); }
+        for (name, id) in &report.storage_ids { println!("  {name} worktree id {id}"); }
+        if let Some(path) = &report.backup { println!("Backup: {}", path.display()); }
+        if !args.apply { println!("Stop native Git writers, then run layr sys migrate-git --apply to switch to common.git"); }
+    })
+}
+
 pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
     let cfg = GlobalConfig::load_or_init(&ctx.home)?;
     let projects = Repo::list_projects(&ctx.home)?;
+    let mut stores = std::collections::BTreeMap::new();
+    for project in &projects {
+        let store = Repo::git_layout(&ctx.home, project).map(str::to_owned)
+            .unwrap_or_else(|e| format!("incomplete Git migration or invalid layout: {e:#}"));
+        stores.insert(project, store);
+    }
     let ((blob_count, blob_bytes), (git_count, git_bytes)) = pool_object_stats(&ctx.home);
     let git_ver = std::process::Command::new("git").arg("--version").output().ok()
         .and_then(|o| String::from_utf8(o.stdout).ok()).map(|s| s.trim().to_string()).unwrap_or_else(|| "missing".into());
@@ -1052,12 +1082,13 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
     };
     ctx.emit_or(&serde_json::json!({
         "home": ctx.home, "peer_id": cfg.peer.id, "peer_name": cfg.peer.name,
-        "projects": projects, "remotes": cfg.remotes.len(), "git": git_ver, "vfs": vfs_info,
+        "projects": projects, "git_stores": stores, "remotes": cfg.remotes.len(), "git": git_ver, "vfs": vfs_info,
         "objects_blobs": blob_count, "objects_git": git_count, "objects_bytes": blob_bytes + git_bytes,
     }), || {
         println!("Layr v2 Doctor\n  Home:       {}\n  Peer:       {} ({})\n  Git:        {git_ver}\n  VFS:        {vfs_info}\n  Projects:   {} ({:?})\n  Remotes:    {}\n  ObjectPool: {blob_count} blobs + {git_count} git objects ({:.2} MiB)",
             ctx.home.display(), cfg.peer.name, cfg.peer.id, projects.len(), projects, cfg.remotes.len(),
             mib(blob_bytes + git_bytes));
+        for (project, store) in &stores { println!("  Git store:  {project}: {store}"); }
     })
 }
 

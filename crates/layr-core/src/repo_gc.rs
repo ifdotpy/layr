@@ -741,6 +741,23 @@ pub(crate) fn dir_has_direct_project_db(dir: &Path) -> bool {
         && !matches!(crate::db::ProjectDb::probe_layr_project_db(&db), Some(false))
 }
 
+pub(crate) fn remove_git_tree(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use anyhow::Context;
+        let dev = path.parent().and_then(path_dev).context("missing Git tree parent")?;
+        let mounts = read_active_mount_points().context("cannot read mounts for Git cleanup")?;
+        remove_dir_same_dev(path, dev, &mounts)
+    }
+    #[cfg(not(unix))]
+    {
+        if !remove_dir_safe_inner(path, None, &HashSet::new(), false, None)? {
+            bail!("cannot remove Git tree {}", path.display());
+        }
+        Ok(())
+    }
+}
+
 /// Single-pass bottom-up safe remover. Returns `Ok(true)` if removed, `Ok(false)` if preserved or cancelled.
 fn remove_dir_safe_inner(
     path: &Path,
@@ -761,6 +778,12 @@ fn remove_dir_safe_inner(
     }
     #[cfg(not(unix))]
     let _ = (expected_dev, mounts);
+    #[cfg(windows)]
+    if !keep_dbs && !meta.is_symlink() && meta.permissions().readonly() {
+        let mut permissions = meta.permissions();
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions)?;
+    }
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return match fs::remove_file(path) {
             Ok(()) => Ok(true),

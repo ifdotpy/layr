@@ -439,6 +439,16 @@ settings belong to each worktree. A native checkout uses a `.git` file.
 LayrFS exposes a managed symlink to the registration. Older projects keep
 standalone mirrors, with LayrFS links to `<project>/git/<storage-key>.git`.
 
+Use `layr sys doctor` to see which store each project uses. In a legacy
+project, `layr sys migrate-git` prints a read-only plan. Add `--json` for
+the ref targets and counts. Resolve pending workspace operations, conflicting
+refs and independent stash stacks first. All lines must use native storage.
+Stop native Git writers, then run `layr sys migrate-git --apply`. Layr
+checks the new store before and after switching active and archived lines.
+A failed switch restores the original directories. Add `--keep-backup`
+to keep those directories after verification. The backup contains Git
+metadata only and still depends on the Layr object pool.
+
 Scripts that
 resolve the checkout root should use `git rev-parse --show-toplevel` rather
 than taking the parent of `git rev-parse --git-common-dir`.
