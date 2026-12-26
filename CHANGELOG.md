@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.22.5](https://github.com/ifdotpy/layr/compare/v2.22.4...v2.22.5) (2026-12-26)
+
+
+### Bug Fixes
+
+* **macos:** reload launchd agents on stale LWCR after CLI update ([#583](https://github.com/ifdotpy/layr/issues/583)) ([b320b6a](https://github.com/ifdotpy/layr/commit/b320b6ace9248de4111ae71a0ed08086cc676d50))
+
 ## [2.22.4](https://github.com/ifdotpy/layr/compare/v2.22.3...v2.22.4) (2026-12-26)
 
 
