@@ -30,13 +30,16 @@ pub use project_vfs::{
     decode_global_ino, encode_global_ino, ProjectVfs, LINES_DIR_INO, PROJECT_ROOT_INO,
     RUNS_DIR_INO,
 };
-pub use readdir::{DirEntry, ReaddirCache, ReaddirPage, DEFAULT_READDIR_CACHE_CAPACITY};
+pub use readdir::{
+    DirEntry, ReaddirCache, ReaddirPage, DEFAULT_READDIR_CACHE_CAPACITY, FIRST_ENTRY_COOKIE, MAX_VALID_COOKIE,
+    READDIR_VERIFIER,
+};
 pub use tree_cache::{LowerTreeRef, TreeCache, TreeCacheStats, TreeKey};
 pub use types::{
     FileAttr, FileType, InvalidationTarget, LayerSource, LayerSpec, SetAttr, StatFs, VfsError,
-    VfsResult, WritePolicy, ROOT_INO,
+    VfsResult, WritePolicy, XattrPolicy, ROOT_INO,
 };
-pub use vfs::{LineConfig, LineVfs};
+pub use vfs::{LineConfig, LineVfs, XATTR_MAX_NAME_LEN, XATTR_MAX_PER_INODE, XATTR_MAX_VALUE_LEN};
 
 #[cfg(test)]
 mod tests {
@@ -45,7 +48,7 @@ mod tests {
         encode_git_tree, EntryKind, GitObjKind, GitOid, GitTreeEntry, LayerKey, ObjectId,
         ObjectPool, ReadThroughFetcher, Tree, TreeEntry,
     };
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -209,16 +212,17 @@ mod tests {
         let src = line1.lookup(ROOT_INO, "src").unwrap();
         assert_eq!(src.kind, FileType::Directory);
         assert_eq!(src.nlink, 1);
-        let page = line1.readdir(src.ino, 0, 0, 64).unwrap();
-        let names: Vec<String> = page.entries.iter().map(|e| e.name.clone()).collect();
-        assert_eq!(names, vec!["lib.rs", "secret.rs"]);
+        let page = line1.readdir(src.ino, 0, 64).unwrap();
+        // Entries come in cookie (name-hash) order; compare the set.
+        let names: BTreeSet<String> = page.entries.iter().map(|e| e.name.clone()).collect();
+        assert_eq!(names, BTreeSet::from(["lib.rs".to_owned(), "secret.rs".to_owned()]));
 
         let misses_after_line1 = tree_cache.stats().tree_misses;
 
         // Second line shares the EXACT same Arc<TreeCache> -> ZERO extra tree decode misses!
         let line2 = open_vfs( "line-2", dir.join("line2"), pool.clone(), tree_cache.clone(), layers, 1_700_000_000);
         let src2 = line2.lookup(ROOT_INO, "src").unwrap();
-        let _ = line2.readdir(src2.ino, 0, 0, 64).unwrap();
+        let _ = line2.readdir(src2.ino, 0, 64).unwrap();
         assert_eq!(tree_cache.stats().tree_misses, misses_after_line1);
         assert!(tree_cache.stats().tree_hits > 0);
 
@@ -295,10 +299,8 @@ mod tests {
         // unlink EVERY returned entry BEFORE requesting the next page!
         let mut deleted = HashSet::new();
         let mut cookie = 0u64;
-        let mut verifier = 0u64;
         loop {
-            let page = vfs.readdir(bulk.ino, cookie, verifier, 17).unwrap();
-            verifier = page.verifier;
+            let page = vfs.readdir(bulk.ino, cookie, 17).unwrap();
             for entry in &page.entries {
                 vfs.unlink(bulk.ino, &entry.name).unwrap();
                 assert!(deleted.insert(entry.name.clone()), "duplicate entry!");
@@ -666,9 +668,9 @@ mod tests {
             .unwrap();
 
         // Traverse through the SINGLE ProjectVfs volume: `/` -> `lines` -> `a`, `b` and `runs` -> `r1`
-        let root_page = proj.readdir(PROJECT_ROOT_INO, 0, 0, 32).unwrap();
-        let root_names: Vec<String> = root_page.entries.iter().map(|e| e.name.clone()).collect();
-        assert_eq!(root_names, vec!["lines", "runs"]);
+        let root_page = proj.readdir(PROJECT_ROOT_INO, 0, 32).unwrap();
+        let root_names: BTreeSet<String> = root_page.entries.iter().map(|e| e.name.clone()).collect();
+        assert_eq!(root_names, BTreeSet::from(["lines".to_owned(), "runs".to_owned()]));
 
         let lines_dir = proj.lookup(PROJECT_ROOT_INO, "lines").unwrap();
         let runs_dir = proj.lookup(PROJECT_ROOT_INO, "runs").unwrap();
@@ -807,7 +809,7 @@ mod tests {
         let vfs = open_vfs( "stream-line", dir.join("state"), local_pool, tree_cache, vec![LayerSpec::git("main", main_root, 1_700_000_000)], 1_700_000_000);
 
         // Listing root triggers transparent tree fetch AND directory-level prefetch for missing blobs!
-        let page = vfs.readdir(ROOT_INO, 0, 0, 32).unwrap();
+        let page = vfs.readdir(ROOT_INO, 0, 32).unwrap();
         assert!(page.entries.len() >= 4);
         assert!(
             !spy.prefetched_git.lock().unwrap().is_empty(),
@@ -821,6 +823,56 @@ mod tests {
             b"hello from canonical main\n"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xattrs_are_metadata_not_content() {
+        let dir = tmp_dir("xattrs");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let readme = gblob(&pool, b"base\n");
+        let root = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "README.md".into(), oid: readme }])).unwrap();
+        let vfs = open_vfs("xattr-line", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::git("main", root, 1_700_000_000)], 1_700_000_000);
+        let f = vfs.lookup(ROOT_INO, "README.md").unwrap();
+        let before = vfs.getattr(f.ino).unwrap();
+
+        assert_eq!(vfs.getxattr(f.ino, "com.apple.provenance"), Err(VfsError::NoXattr));
+        vfs.setxattr(f.ino, "com.apple.provenance", Some(b"\x01\x02"), XattrPolicy::Set).unwrap();
+        assert_eq!(vfs.getxattr(f.ino, "com.apple.provenance").unwrap(), b"\x01\x02");
+        assert_eq!(vfs.listxattr(f.ino).unwrap(), vec!["com.apple.provenance".to_owned()]);
+        assert_eq!(vfs.setxattr(f.ino, "com.apple.provenance", Some(b"x"), XattrPolicy::Create), Err(VfsError::AlreadyExists));
+        assert_eq!(vfs.setxattr(f.ino, "user.missing", Some(b"x"), XattrPolicy::Replace), Err(VfsError::NoXattr));
+        assert!(vfs.setxattr(f.ino, "user.big", Some(&vec![0u8; XATTR_MAX_VALUE_LEN + 1]), XattrPolicy::Set).is_err());
+
+        // A lower file with an attribute is still its head entry: no copy-up, no dirty path, same times.
+        assert!(vfs.dirty_paths().is_empty(), "{:?}", vfs.dirty_paths());
+        assert_eq!(vfs.getattr(f.ino).unwrap(), before);
+        assert_eq!(vfs.read(f.ino, 0, 64).unwrap(), b"base\n");
+
+        vfs.setxattr(f.ino, "com.apple.provenance", None, XattrPolicy::Delete).unwrap();
+        assert!(vfs.listxattr(f.ino).unwrap().is_empty());
+        assert_eq!(vfs.setxattr(f.ino, "com.apple.provenance", None, XattrPolicy::Delete), Err(VfsError::NoXattr));
+
+        // A removed file takes its attributes along.
+        let n = vfs.create(ROOT_INO, "new.txt", 0o644).unwrap();
+        vfs.setxattr(n.ino, "user.k", Some(b"v"), XattrPolicy::Set).unwrap();
+        vfs.unlink(ROOT_INO, "new.txt").unwrap();
+        let again = vfs.create(ROOT_INO, "new.txt", 0o644).unwrap();
+        assert!(vfs.listxattr(again.ino).unwrap().is_empty());
+
+        // Names are listed NUL-separated: a NUL inside one is refused.
+        assert!(matches!(vfs.setxattr(f.ino, "user.a\0b", Some(b"v"), XattrPolicy::Set), Err(VfsError::InvalidInput(_))));
+        // Attributes obey the line's write policy.
+        vfs.set_write_policy(WritePolicy { read_only: true, ..Default::default() });
+        assert_eq!(vfs.setxattr(f.ino, "user.k", Some(b"v"), XattrPolicy::Set), Err(VfsError::ReadOnly));
+        vfs.set_write_policy(WritePolicy::default());
+        // A rollback frees every inode and changes every generation: no attribute stays behind.
+        let epoch = vfs.checkpoint("before").unwrap();
+        vfs.setxattr(f.ino, "user.k", Some(b"v"), XattrPolicy::Set).unwrap();
+        vfs.setxattr(ROOT_INO, "user.root", Some(b"v"), XattrPolicy::Set).unwrap();
+        assert_eq!(vfs.xattr_items(), 3);
+        vfs.rollback(epoch).unwrap();
+        assert_eq!(vfs.xattr_items(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1162,9 +1214,9 @@ mod tests {
         assert!(vfs.access_recorder().is_active());
 
         // Shared activity routed through ProjectVfs: readdir root & `src`, read `src/lib.rs`, ENOENT in `src/`.
-        let _ = proj.readdir(line_root_ino, 0, 0, 32).unwrap();
+        let _ = proj.readdir(line_root_ino, 0, 32).unwrap();
         let src = proj.lookup(line_root_ino, "src").unwrap();
-        let _ = proj.readdir(src.ino, 0, 0, 32).unwrap();
+        let _ = proj.readdir(src.ino, 0, 32).unwrap();
         let lib = proj.lookup(src.ino, "lib.rs").unwrap();
         assert_eq!(
             proj.read(lib.ino, 0, 64).unwrap(),
@@ -1296,6 +1348,270 @@ mod tests {
         }
         assert_eq!(registry.dirty_seq(), prev_seq);
 
+        vfs.unmount();
+    }
+
+    /// A base switch names every path it shows differently, so an older Git fsmonitor token
+    /// stays answerable: Git keeps trusting the entries the switch did not touch.
+    #[test]
+    fn switch_base_reports_changed_paths_instead_of_voiding_tokens() {
+        let dir = tmp_dir("switch-base-fsmonitor");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tree = |entries: &[(u32, &str, GitOid)]| pool.put_git_object(GitObjKind::Tree, &encode_git_tree(
+            &entries.iter().map(|(mode, name, oid)| GitTreeEntry { mode: *mode, name: (*name).into(), oid: *oid }).collect::<Vec<_>>())).unwrap();
+        let (x, y, z, z2, w, top) = (gblob(&pool, b"x\n"), gblob(&pool, b"y\n"), gblob(&pool, b"z\n"), gblob(&pool, b"z2\n"), gblob(&pool, b"w\n"), gblob(&pool, b"top\n"));
+        let x2 = gblob(&pool, b"x edited\n");
+        let a_old = tree(&[(0o100644, "x", x), (0o100644, "y", y)]);
+        let a_new = tree(&[(0o100644, "x", x2), (0o100644, "y", y)]);
+        let (b_old, b_new, c) = (tree(&[(0o100644, "z", z)]), tree(&[(0o100644, "z", z2)]), tree(&[(0o100644, "w", w)]));
+        let root_old = tree(&[(0o040000, "a", a_old), (0o040000, "b", b_old), (0o100644, "top", top)]);
+        let root_new = tree(&[(0o040000, "a", a_new), (0o040000, "b", b_new), (0o040000, "c", c)]);
+        let vfs = open_vfs("fsmn", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::git("main", root_old, 1_700_000_000)], 1_700_000_000);
+        let before = vfs.fsmonitor_query_v2("0").0;
+        let a = vfs.lookup(ROOT_INO, "a").unwrap().ino;
+        let xi = vfs.lookup(a, "x").unwrap().ino;
+        vfs.write(xi, 0, b"x edited\n").unwrap();
+        let edited = vfs.fsmonitor_query_v2("0").0;
+        // A snap of `a/x` that also brings a sibling's changes to `b/z`, `c/w` and `top`.
+        vfs.switch_base_clearing_paths(vec![LayerSpec::git("main", root_new, 1_700_000_100)], Some(1_700_000_100), false, &["a/x".into()]).unwrap();
+        let moved: BTreeSet<String> = ["a/x", "b/z", "c", "c/w", "top"].map(String::from).into();
+        for (token, label) in [(&before, "before the edit"), (&edited, "after the edit")] {
+            let paths: BTreeSet<String> = vfs.fsmonitor_query_v2(token).1.into_iter().collect();
+            assert!(!paths.contains("/"), "a token from {label} lost its answer: {paths:?}");
+            assert!(paths.is_superset(&moved), "a token from {label} missed a change: {paths:?}");
+            assert!(!paths.contains("a/y"), "an untouched file was reported: {paths:?}");
+        }
+        vfs.unmount();
+    }
+
+    #[test]
+    fn a_file_open_for_writing_is_in_every_change_answer() {
+        let dir = tmp_dir("open-for-write");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let a = gblob(&pool, b"a\n");
+        let root = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "a".into(), oid: a }])).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let vfs = Arc::new(open_vfs("w", dir.join("state"), pool, tc.clone(), vec![LayerSpec::git("main", root, 1_700_000_000)], 1_700_000_000));
+        let proj = ProjectVfs::new("p", tc);
+        let line_root = proj.add_line("w", vfs.clone()).unwrap();
+        let file = proj.lookup(line_root, "a").unwrap().ino;
+        let (_, local) = decode_global_ino(file);
+        let token = vfs.fsmonitor_query_v2("0").0;
+        // A shared writable mapping writes pages the volume sees only when the kernel flushes them.
+        proj.set_open_for_write(file, true).unwrap();
+        assert_eq!(vfs.open_dirty_paths().unwrap(), vec!["a".to_string()]);
+        // Git checks the file, saves the new token, and the process writes through the mapping
+        // afterwards: every later answer still lists the file while it is open.
+        let (after_open, paths) = vfs.fsmonitor_query_v2(&token);
+        assert_eq!(paths, vec!["a".to_string()]);
+        let (later, paths) = vfs.fsmonitor_query_v2(&after_open);
+        assert_eq!(paths, vec!["a".to_string()], "an open file dropped out of the answer");
+        // Opening again is no new writable open; one close ends it.
+        proj.set_open_for_write(file, true).unwrap();
+        assert_eq!(vfs.slab_inode_writable_opens(local), 1);
+        proj.set_open_for_write(file, false).unwrap();
+        assert_eq!(vfs.slab_inode_writable_opens(local), 0);
+        // The close is a change too: a write just before it may reach the volume later.
+        let (after_close, paths) = vfs.fsmonitor_query_v2(&later);
+        assert_eq!(paths, vec!["a".to_string()]);
+        assert!(vfs.fsmonitor_query_v2(&after_close).1.is_empty());
+        proj.set_open_for_write(file, false).unwrap();
+        assert_eq!(vfs.slab_inode_writable_opens(local), 0, "a second close released another open");
+        assert_eq!(proj.set_open_for_write(LINES_DIR_INO, true), Err(VfsError::IsDir));
+        assert_eq!(proj.set_open_for_write(999, true), Err(VfsError::NotFound));
+        // Opening for writing obeys the write policy, as a write does.
+        vfs.set_write_policy(WritePolicy { read_only: true, ..Default::default() });
+        assert_eq!(proj.set_open_for_write(file, true), Err(VfsError::ReadOnly));
+        assert_eq!(vfs.slab_inode_writable_opens(local), 0);
+        vfs.unmount();
+    }
+
+    #[test]
+    fn who_else_and_registry_include_writers_without_recorded_edits() {
+        let dir = tmp_dir("writer-overlap");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let vfs = open_vfs("w", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![], 42);
+        let ino = vfs.create(ROOT_INO, "a", 0o644).unwrap().ino;
+        vfs.set_open_for_write(ino, true).unwrap();
+        vfs.clear_recorded_dirty_paths();
+        let registry = Arc::new(OverlapRegistry::new());
+        vfs.attach_overlap_registry(registry.clone());
+        assert!(vfs.who_else_snapshot("/a").unwrap().1);
+        assert!(vfs.who_else_snapshot("a/child").unwrap().1);
+        assert!(!vfs.who_else_snapshot("ab").unwrap().1);
+        assert_eq!(registry.dirty_paths_for("w"), ["a"]);
+        vfs.unmount();
+    }
+
+    #[test]
+    fn unreadable_open_writer_aborts_switch_before_baseline_moves() {
+        let dir = tmp_dir("writer-preflight");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let a = gblob(&pool, b"a");
+        let blob = pool.git_path(&a);
+        let tree = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "a".into(), oid: a }])).unwrap();
+        let vfs = open_vfs("w", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::git("main", tree, 42)], 42);
+        let ino = vfs.lookup(ROOT_INO, "a").unwrap().ino;
+        vfs.set_open_for_write(ino, true).unwrap();
+        vfs.clear_recorded_dirty_paths();
+        std::fs::remove_file(blob).unwrap();
+        assert!(vfs.switch_base(vec![], Some(43), false).is_err());
+        assert_eq!(vfs.baseline_mtime(), 42);
+        assert_eq!(vfs.lookup(ROOT_INO, "a").unwrap().ino, ino);
+        vfs.unmount();
+    }
+
+    #[test]
+    fn closing_writer_is_visible_before_and_after_the_close_event() {
+        let dir = tmp_dir("writer-close");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let vfs = Arc::new(open_vfs("w", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![], 42));
+        let registry = Arc::new(OverlapRegistry::new());
+        vfs.attach_overlap_registry(registry.clone());
+        let ino = vfs.create(ROOT_INO, "a", 0o644).unwrap().ino;
+        vfs.mark_ino_dirty_for_open(ino);
+        let token = vfs.fsmonitor_query_v2("0").0;
+        let clock = vfs.fsmonitor_since(0).0;
+        // The registry notifies after the dirty set changes but before the close reaches the log.
+        // Query on a separate thread at exactly that point, without sleeps or a nested epoch lock.
+        let weak = Arc::downgrade(&vfs);
+        let (tx, rx) = std::sync::mpsc::channel();
+        registry.set_dirty_listener(Some(Arc::new(move |_, _, _| {
+            let vfs = weak.upgrade().unwrap();
+            let token = token.clone();
+            let answers = std::thread::spawn(move || {
+                (vfs.fsmonitor_query_v2(&token), vfs.fsmonitor_since(clock))
+            }).join().unwrap();
+            tx.send(answers).unwrap();
+        })));
+        vfs.release_writable_open(ino);
+        registry.set_dirty_listener(None);
+        let ((token, paths), (now, numeric)) = rx.try_recv().unwrap();
+        assert_eq!(now, clock);
+        assert_eq!(paths, ["a"]);
+        assert_eq!(numeric, ["a"]);
+        assert_eq!(vfs.fsmonitor_query_v2(&token).1, ["a"]);
+        assert_eq!(vfs.fsmonitor_since(now).1, ["a"]);
+        vfs.unmount();
+    }
+
+    #[test]
+    fn repeated_writable_open_rechecks_policy_and_detach() {
+        let dir = tmp_dir("reopen");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let vfs = open_vfs("w", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![], 42);
+        let ino = vfs.create(ROOT_INO, "a", 0o644).unwrap().ino;
+        vfs.set_open_for_write(ino, true).unwrap();
+        vfs.set_write_policy(WritePolicy { read_only: true, ..Default::default() });
+        assert_eq!(vfs.set_open_for_write(ino, true), Err(VfsError::ReadOnly));
+        vfs.set_write_policy(WritePolicy::default());
+        let token = vfs.fsmonitor_query_v2("0").0;
+        vfs.freeze_for_detach(Some(&token)).unwrap();
+        assert_eq!(vfs.set_open_for_write(ino, true), Err(VfsError::ReadOnly));
+        assert_eq!(vfs.slab_inode_writable_opens(ino), 1);
+        vfs.set_open_for_write(ino, false).unwrap();
+        assert_eq!(vfs.slab_inode_writable_opens(ino), 0);
+        vfs.unfreeze_detach();
+        vfs.unmount();
+    }
+
+    #[test]
+    fn reset_does_not_transfer_a_writer_to_a_reused_inode() {
+        let dir = tmp_dir("writer-reset");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let root = build_sample_git_main(&pool);
+        let layers = vec![LayerSpec::git("main", root, 42)];
+        let vfs = open_vfs("w", dir.join("state"), pool, Arc::new(TreeCache::new()), layers.clone(), 42);
+        let ino = vfs.create(ROOT_INO, "a", 0o644).unwrap().ino;
+        vfs.set_open_for_write(ino, true).unwrap();
+        vfs.forget(ino, 1);
+        vfs.switch_base(layers, None, true).unwrap();
+        let reused = vfs.lookup(ROOT_INO, "README.md").unwrap().ino;
+        assert_eq!(reused, ino);
+        assert!(vfs.dirty_paths().is_empty());
+        vfs.set_open_for_write(reused, true).unwrap();
+        assert_eq!(vfs.slab_inode_writable_opens(reused), 1);
+        vfs.unmount();
+    }
+
+    #[test]
+    fn concurrent_opens_and_closes_keep_one_writable_open_per_item() {
+        let dir = tmp_dir("open-for-write-race");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let a = gblob(&pool, b"a\n");
+        let root = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "a".into(), oid: a }])).unwrap();
+        let vfs = Arc::new(open_vfs("race", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::git("main", root, 1_700_000_000)], 1_700_000_000));
+        let ino = vfs.lookup(ROOT_INO, "a").unwrap().ino;
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let vfs = &vfs;
+                s.spawn(move || for i in 0..200 { vfs.set_open_for_write(ino, (i + t) % 2 == 0).unwrap(); });
+            }
+        });
+        vfs.set_open_for_write(ino, true).unwrap();
+        assert_eq!(vfs.slab_inode_writable_opens(ino), 1);
+        vfs.set_open_for_write(ino, false).unwrap();
+        assert_eq!(vfs.slab_inode_writable_opens(ino), 0);
+        vfs.unmount();
+    }
+
+    #[test]
+    fn a_file_open_for_writing_stays_dirty_when_its_directory_is_renamed_and_snapped() {
+        let dir = tmp_dir("open-rename-snap");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let a = gblob(&pool, b"a\n");
+        let sub = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "a".into(), oid: a }])).unwrap();
+        let tree = |name: &str| pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o040000, name: name.into(), oid: sub }])).unwrap();
+        let (old_root, new_root) = (tree("dir1"), tree("dir2"));
+        let vfs = open_vfs("open-rename", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::git("main", old_root, 1_700_000_000)], 1_700_000_000);
+        let d1 = vfs.lookup(ROOT_INO, "dir1").unwrap().ino;
+        let file = vfs.lookup(d1, "a").unwrap().ino;
+        vfs.set_open_for_write(file, true).unwrap();
+        vfs.rename(ROOT_INO, "dir1", ROOT_INO, "dir2").unwrap();
+        // A snap commits `dir2/a` with the same bytes: the open file must stay attached and dirty.
+        vfs.switch_base_clearing_paths(vec![LayerSpec::git("main", new_root, 1_700_000_100)], None, false, &["dir1/a".into(), "dir2/a".into(), "dir1".into(), "dir2".into()]).unwrap();
+        let d2 = vfs.lookup(ROOT_INO, "dir2").unwrap().ino;
+        assert_eq!(vfs.lookup(d2, "a").unwrap().ino, file);
+        assert!(vfs.dirty_paths_raw().contains("dir2/a"), "{:?}", vfs.dirty_paths_raw());
+        vfs.unmount();
+    }
+
+    #[test]
+    fn removing_a_managed_link_changes_the_directory_listing() {
+        let dir = tmp_dir("managed-link-readdir");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let a = gblob(&pool, b"a\n");
+        let root = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "a".into(), oid: a }])).unwrap();
+        let vfs = open_vfs("links", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::git("main", root, 1_700_000_000)], 1_700_000_000);
+        vfs.set_managed_link("lnk", "/tmp").unwrap();
+        let first = vfs.readdir(ROOT_INO, 0, 0).unwrap();
+        assert!(first.entries.iter().any(|e| e.name == "lnk"));
+        vfs.remove_managed_link("lnk").unwrap();
+        // Resuming from the start cookie of the old listing reads the current one.
+        let again = vfs.readdir(ROOT_INO, FIRST_ENTRY_COOKIE, 0).unwrap();
+        assert!(!again.entries.iter().any(|e| e.name == "lnk"), "a removed link is still listed");
+        vfs.unmount();
+    }
+
+    #[test]
+    fn switch_base_with_an_unreadable_tree_changes_nothing() {
+        let dir = tmp_dir("switch-base-unreadable");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let top = gblob(&pool, b"top\n");
+        let root_old = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "top".into(), oid: top }])).unwrap();
+        // The new base names a directory whose tree is not in the pool.
+        let missing = GitOid([7u8; 20]);
+        let root_new = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o040000, name: "gone".into(), oid: missing },
+            GitTreeEntry { mode: 0o100644, name: "top".into(), oid: top },
+        ])).unwrap();
+        let vfs = open_vfs("unreadable", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::git("main", root_old, 1_700_000_000)], 1_700_000_000);
+        let token = vfs.fsmonitor_query_v2("0").0;
+        let baseline = vfs.baseline_mtime();
+        assert!(vfs.switch_base_clearing_paths(vec![LayerSpec::git("main", root_new, 1_700_000_100)], Some(1_700_000_100), false, &[]).is_err());
+        assert_eq!(vfs.baseline_mtime(), baseline, "the baseline moved");
+        assert_eq!(vfs.lookup(ROOT_INO, "gone"), Err(VfsError::NotFound), "the new base was applied");
+        assert_eq!(vfs.fsmonitor_query_v2(&token), (token.clone(), Vec::new()), "the change log moved");
         vfs.unmount();
     }
 

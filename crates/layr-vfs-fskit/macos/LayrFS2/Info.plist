@@ -54,7 +54,7 @@
 		<key>FSRequiresSecurityScopedPathURLResources</key>
 		<false/>
 		<key>FSShortName</key>
-		<string>layrfs2</string>
+		<string>layrfs</string>
 		<key>FSSupportsBlockResources</key>
 		<false/>
 		<key>FSSupportsGenericURLResources</key>

@@ -15,10 +15,9 @@ mod control;
 use layr_objects::{GitOid, LayerKey, ObjectId, ObjectPool};
 use layr_vfs_core::{
     DirEntry, FileAttr, FileType, LayerSpec, LineConfig, LineVfs, ProjectVfs, SetAttr, StatFs,
-    TreeCache, VfsError, LINES_DIR_INO, PROJECT_ROOT_INO, RUNS_DIR_INO,
+    TreeCache, VfsError, XattrPolicy, LINES_DIR_INO, PROJECT_ROOT_INO, RUNS_DIR_INO,
 };
 use libc::{c_char, c_int};
-use std::collections::{HashMap, VecDeque};
 use std::ffi::CStr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -33,6 +32,9 @@ pub const LAYR_VFS_LINES_DIR_INO: u64 = LINES_DIR_INO;
 pub const LAYR_VFS_RUNS_DIR_INO: u64 = RUNS_DIR_INO;
 
 pub const LAYR_VFS_MAX_NAME_LEN: usize = 256;
+/// Bumped on every incompatible change to this C ABI. Must equal `LAYR_VFS_ABI_VERSION` in
+/// `layr_vfs_fskit.h`; the Swift shim refuses to mount when `layr_vfs_abi_version` differs.
+pub const LAYR_VFS_ABI_VERSION: u32 = 2;
 
 pub const LAYR_VFS_SETATTR_MODE: u32 = 1 << 0;
 pub const LAYR_VFS_SETATTR_SIZE: u32 = 1 << 1;
@@ -41,12 +43,12 @@ pub const LAYR_VFS_SETATTR_ATIME: u32 = 1 << 3;
 
 pub const LAYR_VFS_RENAME_NOREPLACE: u32 = 1 << 0;
 
-/// Maximum valid directory cursor cookie (matches `layr-vfs-core::readdir`).
-const MAX_VALID_COOKIE: u64 = 1u64 << 48;
-
-/// Bounded LRU capacity for EOF tail pages (allows FSKit partial-packer retry and
-/// final EOF-confirmation calls after `ReaddirCache` evicts an EOF cursor).
-const EOF_TAIL_CACHE_CAPACITY: usize = 128;
+pub const LAYR_VFS_XATTR_SET: u32 = 0;
+pub const LAYR_VFS_XATTR_CREATE: u32 = 1;
+pub const LAYR_VFS_XATTR_REPLACE: u32 = 2;
+pub const LAYR_VFS_XATTR_DELETE: u32 = 3;
+/// `LAYR_VFS_XATTR_MAX_VALUE_LEN` in the header.
+const _: () = assert!(layr_vfs_core::XATTR_MAX_VALUE_LEN == 65536);
 
 /// C-compatible file attributes (`include/layr_vfs_fskit.h::LayrVfsAttr`).
 #[repr(C)]
@@ -147,77 +149,16 @@ impl LayrVfsSetAttr {
     }
 }
 
-struct EofTailSlot {
-    start_cookie: u64,
-    end_cookie: u64,
-    entries: Vec<DirEntry>,
-    stamp: u64,
-}
-
-/// Small bounded cache retaining the final page of an `eof == true` readdir response
-/// keyed by `(dir_ino, verifier)` so FSKit's partial-packer retries and EOF-confirmation
-/// probe succeed without re-enumerating the directory or spuriously returning `-ESTALE`.
-struct EofTailCache {
-    map: HashMap<(u64, u64), EofTailSlot>,
-    order: VecDeque<((u64, u64), u64)>,
-    next_stamp: u64,
-}
-
-impl EofTailCache {
-    fn new() -> Self {
-        Self { map: HashMap::new(), order: VecDeque::new(), next_stamp: 1 }
-    }
-
-    fn clear(&mut self) {
-        self.map.clear();
-        self.order.clear();
-    }
-
-    fn insert(&mut self, dir_ino: u64, verifier: u64, start_cookie: u64, entries: Vec<DirEntry>) {
-        let end_cookie = entries.last().map_or(start_cookie, |e| e.cookie);
-        let stamp = self.next_stamp;
-        self.next_stamp = self.next_stamp.wrapping_add(1).max(1);
-        let key = (dir_ino, verifier);
-        self.map.insert(key, EofTailSlot { start_cookie, end_cookie, entries, stamp });
-        self.order.push_back((key, stamp));
-        while self.map.len() > EOF_TAIL_CACHE_CAPACITY {
-            let Some((cand_key, cand_stamp)) = self.order.pop_front() else { break };
-            if self.map.get(&cand_key).is_some_and(|s| s.stamp == cand_stamp) {
-                self.map.remove(&cand_key);
-            }
-        }
-    }
-
-    fn read_tail(&mut self, dir_ino: u64, cookie: u64, verifier: u64, max_entries: usize) -> Result<(Vec<DirEntry>, bool), VfsError> {
-        if cookie > MAX_VALID_COOKIE { return Err(VfsError::InvalidCookie); }
-        let key = (dir_ino, verifier);
-        let slot = self.map.get(&key).ok_or(VfsError::InvalidVerifier)?;
-        if cookie < slot.start_cookie || cookie > slot.end_cookie { return Err(VfsError::InvalidCookie); }
-        let offset = (cookie - slot.start_cookie) as usize;
-        if cookie == slot.end_cookie || offset >= slot.entries.len() {
-            self.map.remove(&key);
-            return Ok((Vec::new(), true));
-        }
-        let end = offset.saturating_add(max_entries).min(slot.entries.len());
-        Ok((slot.entries[offset..end].to_vec(), end >= slot.entries.len()))
-    }
-}
-
 pub(crate) struct ProjectState {
     pub(crate) project: ProjectVfs,
     pub(crate) pool: ObjectPool,
     pub(crate) project_dir: PathBuf,
     pub(crate) default_baseline_mtime: i64,
-    pub(crate) eof_tails: Mutex<EofTailCache>,
 }
 
 impl ProjectState {
     pub(crate) fn effective_baseline(&self, baseline_mtime: i64) -> i64 {
         if baseline_mtime == 0 { self.default_baseline_mtime } else { baseline_mtime }
-    }
-
-    pub(crate) fn clear_eof_tails(&self) {
-        if let Ok(mut g) = self.eof_tails.lock() { g.clear(); }
     }
 }
 
@@ -238,7 +179,7 @@ impl LayrProjectVfsHandle {
         let project = ProjectVfs::new(project_name, Arc::new(TreeCache::new()));
         let state = Arc::new(ProjectState {
             project, pool, project_dir: project_dir.to_path_buf(),
-            default_baseline_mtime: baseline_mtime, eof_tails: Mutex::new(EofTailCache::new()),
+            default_baseline_mtime: baseline_mtime,
         });
         Ok(Self { state, control: Mutex::new(None) })
     }
@@ -288,11 +229,7 @@ fn file_type_to_c(kind: FileType) -> u32 {
 
 #[inline]
 fn err_to_neg_errno(err: &VfsError) -> c_int {
-    let code = match err {
-        VfsError::InvalidVerifier => libc::ESTALE,
-        _ => err.to_errno(),
-    };
-    -code.abs().max(1)
+    -err.to_errno().abs().max(1)
 }
 
 #[inline]
@@ -424,6 +361,10 @@ fn dir_entry_to_c(entry: &DirEntry) -> Result<LayrVfsDirEntry, c_int> {
 // Exported C ABI Functions
 // =============================================================================
 
+/// The C ABI version this library implements (see [`LAYR_VFS_ABI_VERSION`]).
+#[unsafe(no_mangle)]
+pub extern "C" fn layr_vfs_abi_version() -> u32 { LAYR_VFS_ABI_VERSION }
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_project_open(
     objects_root: *const c_char, project_dir: *const c_char, baseline_mtime: i64,
@@ -487,7 +428,6 @@ pub unsafe extern "C" fn layr_vfs_remove_line(handle: *mut LayrProjectVfsHandle,
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
         let removed = h.project.remove_line(cstr_to_str(name)?).ffi()?;
-        h.clear_eof_tails();
         removed.map(|_| ()).ok_or(-libc::ENOENT)
     })
 }}
@@ -523,7 +463,6 @@ pub unsafe extern "C" fn layr_vfs_remove_run(handle: *mut LayrProjectVfsHandle, 
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
         let removed = h.project.remove_run(cstr_to_str(run_id)?).ffi()?;
-        h.clear_eof_tails();
         removed.map(|_| ()).ok_or(-libc::ENOENT)
     })
 }}
@@ -561,36 +500,19 @@ pub unsafe extern "C" fn layr_vfs_setattr(
 }}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn layr_vfs_readdir(
-    handle: *mut LayrProjectVfsHandle, dir_ino: u64, cookie: u64, verifier: u64,
-    out_verifier: *mut u64, out_entries: *mut LayrVfsDirEntry, max_entries: usize,
-    out_count: *mut usize, out_eof: *mut u8,
+pub unsafe extern "C" fn layr_vfs_readdir_v2(
+    handle: *mut LayrProjectVfsHandle, dir_ino: u64, cookie: u64,
+    out_entries: *mut LayrVfsDirEntry, max_entries: usize, out_count: *mut usize, out_eof: *mut u8,
 ) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
-        if out_verifier.is_null() || out_entries.is_null() || out_count.is_null() || out_eof.is_null()
-            || max_entries == 0 || cookie > MAX_VALID_COOKIE
-        { return Err(-libc::EINVAL); }
-        let (res_verifier, entries, eof) = match h.project.readdir(dir_ino, cookie, verifier, max_entries) {
-            Ok(page) => {
-                if page.eof && !page.entries.is_empty() && let Ok(mut tails) = h.eof_tails.lock() {
-                    tails.insert(dir_ino, page.verifier, cookie, page.entries.clone());
-                }
-                (page.verifier, page.entries, page.eof)
-            }
-            Err(VfsError::InvalidVerifier) if cookie > 0 && verifier != 0 => {
-                let mut tails = h.eof_tails.lock().map_err(|_| -libc::EIO)?;
-                let (e, f) = tails.read_tail(dir_ino, cookie, verifier, max_entries).ffi()?;
-                (verifier, e, f)
-            }
-            Err(e) => return Err(err_to_neg_errno(&e)),
-        };
+        if out_entries.is_null() || out_count.is_null() || out_eof.is_null() || max_entries == 0 { return Err(-libc::EINVAL); }
+        let page = h.project.readdir(dir_ino, cookie, max_entries).ffi()?;
         let out_slice = std::slice::from_raw_parts_mut(out_entries, max_entries);
-        let count = entries.len().min(max_entries);
-        for (dst, entry) in out_slice.iter_mut().zip(entries.iter().take(count)) { *dst = dir_entry_to_c(entry)?; }
-        *out_verifier = res_verifier;
+        let count = page.entries.len().min(max_entries);
+        for (dst, entry) in out_slice.iter_mut().zip(page.entries.iter().take(count)) { *dst = dir_entry_to_c(entry)?; }
         *out_count = count;
-        *out_eof = u8::from(eof);
+        *out_eof = u8::from(page.eof && count == page.entries.len());
         Ok(())
     })
 }}
@@ -704,6 +626,66 @@ pub unsafe extern "C" fn layr_vfs_readlink(
     })
 }}
 
+/// Copy `bytes` to `buf`; `-ERANGE` with `*out_len` set when it does not fit.
+unsafe fn copy_out(bytes: &[u8], buf: *mut u8, buf_len: usize, out_len: *mut usize) -> Result<(), c_int> { unsafe {
+    *out_len = bytes.len();
+    if bytes.len() > buf_len { return Err(-libc::ERANGE); }
+    if !bytes.is_empty() { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len()); }
+    Ok(())
+}}
+
+/// Value of extended attribute `name`. `buf_len == 0` asks only for the size.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn layr_vfs_getxattr(
+    handle: *mut LayrProjectVfsHandle, ino: u64, name: *const c_char, name_len: usize, buf: *mut u8, buf_len: usize, out_len: *mut usize,
+) -> c_int { unsafe {
+    ffi_guard(|| {
+        let h = borrow_handle(handle)?;
+        if out_len.is_null() || (buf_len > 0 && buf.is_null()) { return Err(-libc::EINVAL); }
+        let value = h.project.getxattr(ino, bytes_to_str(name, name_len)?).ffi()?;
+        copy_out(&value, buf, buf_len, out_len)
+    })
+}}
+
+/// Names of the extended attributes of `ino`, each followed by a NUL byte.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn layr_vfs_listxattr(
+    handle: *mut LayrProjectVfsHandle, ino: u64, buf: *mut u8, buf_len: usize, out_len: *mut usize,
+) -> c_int { unsafe {
+    ffi_guard(|| {
+        let h = borrow_handle(handle)?;
+        if out_len.is_null() || (buf_len > 0 && buf.is_null()) { return Err(-libc::EINVAL); }
+        let mut packed = Vec::new();
+        for n in h.project.listxattr(ino).ffi()? { packed.extend_from_slice(n.as_bytes()); packed.push(0); }
+        copy_out(&packed, buf, buf_len, out_len)
+    })
+}}
+
+/// Set (policy 0 always, 1 create, 2 replace) or delete (policy 3) extended attribute `name`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn layr_vfs_setxattr(
+    handle: *mut LayrProjectVfsHandle, ino: u64, name: *const c_char, name_len: usize, value: *const u8, value_len: usize, policy: u32,
+) -> c_int { unsafe {
+    ffi_guard(|| {
+        let h = borrow_handle(handle)?;
+        let policy = match policy {
+            LAYR_VFS_XATTR_SET => XattrPolicy::Set,
+            LAYR_VFS_XATTR_CREATE => XattrPolicy::Create,
+            LAYR_VFS_XATTR_REPLACE => XattrPolicy::Replace,
+            LAYR_VFS_XATTR_DELETE => XattrPolicy::Delete,
+            _ => return Err(-libc::EINVAL),
+        };
+        if value_len > 0 && value.is_null() { return Err(-libc::EINVAL); }
+        let value = (policy != XattrPolicy::Delete).then(|| if value_len == 0 { &[][..] } else { std::slice::from_raw_parts(value, value_len) });
+        h.project.setxattr(ino, bytes_to_str(name, name_len)?, value, policy).ffi()
+    })
+}}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn layr_vfs_set_open_for_write(handle: *mut LayrProjectVfsHandle, ino: u64, open: u8) -> c_int { unsafe {
+    ffi_guard(|| borrow_handle(handle)?.project.set_open_for_write(ino, open != 0).ffi())
+}}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_reclaim(handle: *mut LayrProjectVfsHandle, ino: u64, nlookup: u64) -> c_int { unsafe {
     ffi_guard(|| { borrow_handle(handle)?.project.forget(ino, nlookup); Ok(()) })
@@ -749,7 +731,6 @@ pub unsafe extern "C" fn layr_vfs_rollback(handle: *mut LayrProjectVfsHandle, li
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
         h.project.line(cstr_to_str(line_name)?).ok_or(-libc::ENOENT)?.rollback(epoch).ffi()?;
-        h.clear_eof_tails();
         Ok(())
     })
 }}
@@ -1185,28 +1166,14 @@ mod tests {
 
             let mut deleted = HashSet::new();
             let mut cookie = 0u64;
-            let mut verifier = 0u64;
             let mut page_buf = [LayrVfsDirEntry::default(); 13];
             loop {
-                let mut out_ver = 0u64;
                 let mut count = 0usize;
                 let mut eof = 0u8;
                 assert_eq!(
-                    layr_vfs_readdir(
-                        handle,
-                        bulk_attr.ino,
-                        cookie,
-                        verifier,
-                        &mut out_ver,
-                        page_buf.as_mut_ptr(),
-                        page_buf.len(),
-                        &mut count,
-                        &mut eof
-                    ),
+                    layr_vfs_readdir_v2(handle, bulk_attr.ino, cookie, page_buf.as_mut_ptr(), page_buf.len(), &mut count, &mut eof),
                     0
                 );
-                assert_ne!(out_ver, 0);
-                verifier = out_ver;
                 for entry in &page_buf[..count] {
                     let n = entry_name(entry);
                     assert!(deleted.insert(n.clone()), "duplicate dir entry {n}");
@@ -1223,21 +1190,10 @@ mod tests {
                 }
                 if eof != 0 {
                     // FSKit EOF-confirmation probe at final cookie must succeed with count == 0, eof == 1.
-                    let mut confirm_ver = 0u64;
                     let mut confirm_count = 99usize;
                     let mut confirm_eof = 0u8;
                     assert_eq!(
-                        layr_vfs_readdir(
-                            handle,
-                            bulk_attr.ino,
-                            cookie,
-                            verifier,
-                            &mut confirm_ver,
-                            page_buf.as_mut_ptr(),
-                            page_buf.len(),
-                            &mut confirm_count,
-                            &mut confirm_eof
-                        ),
+                        layr_vfs_readdir_v2(handle, bulk_attr.ino, cookie, page_buf.as_mut_ptr(), page_buf.len(), &mut confirm_count, &mut confirm_eof),
                         0
                     );
                     assert_eq!(confirm_count, 0);
@@ -1247,38 +1203,15 @@ mod tests {
             }
             assert_eq!(deleted.len(), 120);
 
-            // Stale verifier returns -ESTALE, overflow cookie returns -EINVAL.
-            let mut dummy_ver = 0u64;
+            // Cookies this library never produces (reserved for `.`/`..`, or overflowed) return -EINVAL.
             let mut dummy_cnt = 0usize;
             let mut dummy_eof = 0u8;
-            assert_eq!(
-                layr_vfs_readdir(
-                    handle,
-                    bulk_attr.ino,
-                    5,
-                    999_999,
-                    &mut dummy_ver,
-                    page_buf.as_mut_ptr(),
-                    page_buf.len(),
-                    &mut dummy_cnt,
-                    &mut dummy_eof
-                ),
-                -libc::ESTALE
-            );
-            assert_eq!(
-                layr_vfs_readdir(
-                    handle,
-                    bulk_attr.ino,
-                    u64::MAX,
-                    verifier,
-                    &mut dummy_ver,
-                    page_buf.as_mut_ptr(),
-                    page_buf.len(),
-                    &mut dummy_cnt,
-                    &mut dummy_eof
-                ),
-                -libc::EINVAL
-            );
+            for bad in [5, u64::MAX] {
+                assert_eq!(
+                    layr_vfs_readdir_v2(handle, bulk_attr.ino, bad, page_buf.as_mut_ptr(), page_buf.len(), &mut dummy_cnt, &mut dummy_eof),
+                    -libc::EINVAL
+                );
+            }
 
             // Now rmdir("bulk") must succeed cleanly (zero skipped entries!).
             assert_eq!(
@@ -1472,6 +1405,82 @@ mod tests {
     }
 
     #[test]
+    fn c_abi_xattrs_open_for_write_and_version() {
+        let root = tmp_dir("xattr-abi");
+        let project_dir = root.join("proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        assert_eq!(layr_vfs_abi_version(), LAYR_VFS_ABI_VERSION);
+        unsafe {
+            let h = layr_vfs_project_open(cpath(&root.join("objects")).as_ptr(), cpath(&project_dir).as_ptr(), 1_700_000_000);
+            assert!(!h.is_null());
+            assert_eq!(layr_vfs_add_line(h, cstr("dev").as_ptr(), cpath(&root.join("dev")).as_ptr(), std::ptr::null(), 0), 0);
+            let mut line = LayrVfsAttr::default();
+            assert_eq!(layr_vfs_lookup(h, LAYR_VFS_LINES_DIR_INO, b"dev".as_ptr() as *const c_char, 3, &mut line), 0);
+            let mut file = LayrVfsAttr::default();
+            assert_eq!(layr_vfs_create(h, line.ino, b"f".as_ptr() as *const c_char, 1, 0o644, &mut file), 0);
+            let (f, name) = (file.ino, b"user.k");
+            let nm = name.as_ptr() as *const c_char;
+            let set = |v: &[u8], policy: u32| layr_vfs_setxattr(h, f, nm, name.len(), v.as_ptr(), v.len(), policy);
+            let mut len = 0usize;
+            let mut buf = [0u8; 16];
+            let no_attr = -VfsError::NoXattr.to_errno();
+
+            // Missing attribute; bad arguments.
+            assert_eq!(layr_vfs_getxattr(h, f, nm, name.len(), std::ptr::null_mut(), 0, &mut len), no_attr);
+            assert_eq!(layr_vfs_getxattr(h, f, nm, name.len(), std::ptr::null_mut(), 0, std::ptr::null_mut()), -libc::EINVAL);
+            assert_eq!(layr_vfs_getxattr(h, f, nm, name.len(), std::ptr::null_mut(), 4, &mut len), -libc::EINVAL);
+            assert_eq!(layr_vfs_listxattr(h, f, std::ptr::null_mut(), 4, &mut len), -libc::EINVAL);
+            assert_eq!(layr_vfs_setxattr(h, f, nm, name.len(), std::ptr::null(), 3, 0), -libc::EINVAL);
+            assert_eq!(set(b"v", 9), -libc::EINVAL);
+            assert_eq!(layr_vfs_setxattr(h, f, b"a\0b".as_ptr() as *const c_char, 3, b"v".as_ptr(), 1, 0), -libc::EINVAL);
+
+            // The four policies.
+            assert_eq!(set(b"v", LAYR_VFS_XATTR_REPLACE), no_attr);
+            assert_eq!(set(b"v", LAYR_VFS_XATTR_DELETE), no_attr);
+            assert_eq!(set(b"first", LAYR_VFS_XATTR_CREATE), 0);
+            assert_eq!(set(b"v", LAYR_VFS_XATTR_CREATE), -libc::EEXIST);
+            assert_eq!(set(b"second", LAYR_VFS_XATTR_REPLACE), 0);
+            assert_eq!(set(b"third!", LAYR_VFS_XATTR_SET), 0);
+
+            // Size query, a short buffer, then the value.
+            assert_eq!(layr_vfs_getxattr(h, f, nm, name.len(), std::ptr::null_mut(), 0, &mut len), -libc::ERANGE);
+            assert_eq!(len, 6);
+            assert_eq!(layr_vfs_getxattr(h, f, nm, name.len(), buf.as_mut_ptr(), 2, &mut len), -libc::ERANGE);
+            assert_eq!(layr_vfs_getxattr(h, f, nm, name.len(), buf.as_mut_ptr(), buf.len(), &mut len), 0);
+            assert_eq!(&buf[..len], b"third!");
+            assert_eq!(layr_vfs_listxattr(h, f, std::ptr::null_mut(), 0, &mut len), -libc::ERANGE);
+            assert_eq!(layr_vfs_listxattr(h, f, buf.as_mut_ptr(), buf.len(), &mut len), 0);
+            assert_eq!(&buf[..len], b"user.k\0");
+            assert_eq!(set(&[], LAYR_VFS_XATTR_DELETE), 0);
+            assert_eq!(layr_vfs_listxattr(h, f, std::ptr::null_mut(), 0, &mut len), 0);
+            assert_eq!(len, 0);
+
+            // Synthetic directories have no attributes; unknown items are not found.
+            assert_eq!(layr_vfs_getxattr(h, LAYR_VFS_LINES_DIR_INO, nm, name.len(), std::ptr::null_mut(), 0, &mut len), no_attr);
+            assert_eq!(layr_vfs_listxattr(h, 99, std::ptr::null_mut(), 0, &mut len), -libc::ENOENT);
+
+            // Opening for write is idempotent and refused on directories.
+            assert_eq!(layr_vfs_set_open_for_write(h, f, 1), 0);
+            assert_eq!(layr_vfs_set_open_for_write(h, f, 1), 0);
+            assert_eq!(layr_vfs_set_open_for_write(h, f, 0), 0);
+            assert_eq!(layr_vfs_set_open_for_write(h, f, 0), 0);
+            assert_eq!(layr_vfs_set_open_for_write(h, line.ino, 1), -libc::EISDIR);
+            assert_eq!(layr_vfs_set_open_for_write(std::ptr::null_mut(), f, 1), -libc::EINVAL);
+
+            // readdir_v2: cookies resume after the last entry returned.
+            let mut ents = [LayrVfsDirEntry::default(); 1];
+            let (mut count, mut eof) = (0usize, 0u8);
+            assert_eq!(layr_vfs_readdir_v2(h, line.ino, 0, ents.as_mut_ptr(), 1, &mut count, &mut eof), 0);
+            assert_eq!((count, entry_name(&ents[0])), (1, "f".to_string()));
+            let after = ents[0].cookie;
+            assert_eq!(layr_vfs_readdir_v2(h, line.ino, after, ents.as_mut_ptr(), 1, &mut count, &mut eof), 0);
+            assert_eq!((count, eof), (0, 1));
+            assert_eq!(layr_vfs_readdir_v2(h, line.ino, 0, ents.as_mut_ptr(), 0, &mut count, &mut eof), -libc::EINVAL);
+            layr_vfs_project_close(h);
+        }
+    }
+
+    #[test]
     fn c_abi_eof_tail_retry_readlink_erange_and_error_contracts() {
         let root = tmp_dir("edges");
         let objects_dir = root.join("objects");
@@ -1547,48 +1556,20 @@ mod tests {
                 );
             }
             let mut buf = [LayrVfsDirEntry::default(); 64];
-            let mut ver = 0u64;
             let mut cnt = 0usize;
             let mut eof = 0u8;
-            assert_eq!(
-                layr_vfs_readdir(
-                    handle,
-                    dev_root.ino,
-                    0,
-                    0,
-                    &mut ver,
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                    &mut cnt,
-                    &mut eof
-                ),
-                0
-            );
+            assert_eq!(layr_vfs_readdir_v2(handle, dev_root.ino, 0, buf.as_mut_ptr(), buf.len(), &mut cnt, &mut eof), 0);
             assert_eq!(cnt, 10);
             assert_eq!(eof, 1);
+            let first: Vec<String> = buf[..cnt].iter().map(entry_name).collect();
 
-            // Simulate FSKit packer filling after 4 entries: resume at cookie=4 with same verifier!
-            let mut ver2 = 0u64;
+            // Simulate FSKit packer filling after 4 entries: resume at the 4th entry's cookie.
             let mut cnt2 = 0usize;
             let mut eof2 = 0u8;
-            assert_eq!(
-                layr_vfs_readdir(
-                    handle,
-                    dev_root.ino,
-                    4,
-                    ver,
-                    &mut ver2,
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                    &mut cnt2,
-                    &mut eof2
-                ),
-                0
-            );
-            assert_eq!(ver2, ver);
+            assert_eq!(layr_vfs_readdir_v2(handle, dev_root.ino, buf[3].cookie, buf.as_mut_ptr(), buf.len(), &mut cnt2, &mut eof2), 0);
             assert_eq!(cnt2, 6);
             assert_eq!(eof2, 1);
-            assert_eq!(entry_name(&buf[0]), "f04.txt");
+            assert_eq!(entry_name(&buf[0]), first[4]);
 
             // Symlink readlink buffer too small -> -ERANGE with exact required length.
             let mut sym = LayrVfsAttr::default();
@@ -1959,12 +1940,21 @@ mod tests {
             let (st, who) =
                 unix_http_request(&sock_path, "GET", "/_host/who-else?path=app.txt", None);
             assert_eq!(st, 200, "who-else failed: {who}");
+            assert_eq!(who["tracks_writable_opens"], true);
             assert_eq!(who["dirty_lines"], serde_json::json!(["feat", "main"]));
             let (st_bad, _) = unix_http_request(&sock_path, "GET", "/_host/overlaps", None);
             assert_eq!(st_bad, 400);
             let (st_ov, ov) = unix_http_request(&sock_path, "GET", "/_host/overlaps?line=main", None);
             assert_eq!(st_ov, 200, "overlaps failed: {ov}");
             assert_eq!(ov["overlaps"]["app.txt"], serde_json::json!(["feat"]));
+            // Every line's lower trees and dirty paths in one reply, for the overlap radar.
+            let (st, live) = unix_http_request(&sock_path, "GET", "/_host/live-dirty", None);
+            assert_eq!(st, 200, "live-dirty failed: {live}");
+            for line in ["main", "feat"] {
+                let one = &live["lines"][line];
+                assert!(one["dirty_paths"].as_array().unwrap().iter().any(|p| p == "app.txt"), "{line}: {live}");
+                assert!(one["lower"].as_object().is_some_and(|l| !l.is_empty()), "{line}: {live}");
+            }
 
             // 4. GET /_host/fsmonitor (initial + incremental after creating a new file).
             let (st, fsm1) = unix_http_request(

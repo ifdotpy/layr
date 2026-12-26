@@ -1689,6 +1689,7 @@ fn main() -> ExitCode {
     if let Some(code) = maybe_dispatch_layr_cc() {
         return code;
     }
+    if let Ok(exe) = env::current_exe() { layr_core::git::set_layr_exe(exe); }
     let argv = normalize_legacy_argv(env::args().collect());
     refuse_git_commit(&argv);
     let matches = Cli::command().get_matches_from(&argv);
@@ -1754,7 +1755,6 @@ mod surface_tests {
         ("daemon restart", "Daemon restart lifecycle covered via daemon_lifecycle.rs"),
         ("daemon start", "Daemon start lifecycle covered via daemon_lifecycle.rs"),
         ("daemon stop", "Daemon stop lifecycle covered via daemon_lifecycle.rs"),
-        ("git fsmonitor", "Git fsmonitor v2 protocol helper invoked by git daemon"),
         ("layer grant", "Multi-peer encrypted layer grant covered by layr-core/layr-net tests"),
         ("sys update", "Self-updater fetches GitHub releases over the network"),
         ("sys watch", "Long-running file watcher daemon"),

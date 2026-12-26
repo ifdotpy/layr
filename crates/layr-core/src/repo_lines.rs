@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 /// Return `true` only when `idx_path` (and any referenced split-index base) is a valid SHA-1
 /// Git index v2/v3/v4 containing zero gitlink (`0o160000`) entries. On any doubt, returns `false`
-/// so callers fall back to `git ls-files -s -z`.
+/// so the full reader or Git can resolve the staged gitlinks.
 fn git_index_definitely_has_no_gitlinks(dg: &Path, idx_path: &Path) -> bool {
     fn check(dg: &Path, path: &Path, allow_split: bool) -> bool {
         let Ok(data) = fs::read(path) else { return false; };
@@ -621,23 +621,29 @@ impl Repo {
         if git_index_definitely_has_no_gitlinks(&dg, &idx_path) {
             return Ok(Some(BTreeMap::new()));
         }
-        let out = crate::git::clean_git_cmd().arg("--git-dir").arg(&dg).args(["ls-files", "-s", "-z"]).output()?;
-        if !out.status.success() { bail!("cannot read Git index: {}", String::from_utf8_lossy(&out.stderr).trim()); }
+        let links = match crate::git_index::read_gitlinks(&dg)? {
+            Some(links) => links,
+            // A format the direct reader does not handle: Git reads it.
+            None => {
+                let out = crate::git::clean_git_cmd().arg("--git-dir").arg(&dg).args(["ls-files", "-s", "-z"]).output()?;
+                if !out.status.success() { bail!("cannot read Git index: {}", String::from_utf8_lossy(&out.stderr).trim()); }
+                String::from_utf8_lossy(&out.stdout).split('\0').filter_map(|row| row.strip_prefix("160000 ")).filter_map(|l| {
+                    let (meta, path) = l.split_once('\t')?;
+                    let mut parts = meta.split_whitespace();
+                    let oid = GitOid::from_hex(parts.next()?).ok()?;
+                    Some((path.to_owned(), oid, parts.next().unwrap_or("0").parse().unwrap_or(u8::MAX)))
+                }).collect()
+            }
+        };
         let mut map = BTreeMap::new();
-        let data = String::from_utf8_lossy(&out.stdout);
-        let mut links = data.split('\0').filter_map(|row| row.strip_prefix("160000 ")).peekable();
-        if links.peek().is_none() { return Ok(Some(map)); }
+        if links.is_empty() { return Ok(Some(map)); }
         let router = LayerRouter::from_layers(&self.list_layers()?)?;
-        for l in links {
-            let Some((meta, path)) = l.split_once('\t') else { continue; };
-            let mut parts = meta.split_whitespace();
-            let Some(oid_s) = parts.next() else { continue; };
-            let stage = parts.next().unwrap_or("0");
-            if stage != "0" {
+        for (path, o, stage) in links {
+            let path = path.as_str();
+            if stage != 0 {
                 bail!("unmerged submodule gitlink '{path}' in .git/index (stage {stage}); resolve with git before snapping");
             }
-            if let Ok(o) = GitOid::from_hex(oid_s)
-                && router.layer_for_path(path) == crate::layer::MAIN_LAYER
+            if router.layer_for_path(path) == crate::layer::MAIN_LAYER
                 && router.layer_for_path(&format!("{path}/x")) == crate::layer::MAIN_LAYER
             {
                 map.insert(path.to_string(), o);
@@ -1052,8 +1058,10 @@ mod index_fast_path_tests {
         assert!(!git_index_definitely_has_no_gitlinks(&dg, &idx));
         fs::write(&idx, build_v2_index(&[(0o040000, "sparse/")], &[])).unwrap();
         assert!(!git_index_definitely_has_no_gitlinks(&dg, &idx));
+        assert!(crate::git_index::read_gitlinks(&dg).unwrap().is_none());
         fs::write(&idx, build_v2_index(&[(0o100644, "a.txt")], &[(b"sdir", b"")])).unwrap();
         assert!(!git_index_definitely_has_no_gitlinks(&dg, &idx));
+        assert!(crate::git_index::read_gitlinks(&dg).unwrap().is_none());
         let _ = fs::remove_dir_all(&dg);
     }
 }

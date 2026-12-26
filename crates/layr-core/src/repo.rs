@@ -2063,10 +2063,10 @@ impl Repo {
     /// Populate/sync a Git control directory (`.git` or `<name>.git`) from the shared object pool
     /// and packs alternates. Shared by native lines, live FUSE lines, and ephemeral run workspaces.
     pub fn sync_workspace_git(&self, worktree: &Path, git_dir: &Path, branch: &str, head_oid: Option<&str>) -> Result<()> {
-        self.sync_workspace_git_cas(worktree, git_dir, branch, head_oid, None)
+        self.sync_workspace_git_cas(worktree, git_dir, branch, head_oid, None, None)
     }
 
-    fn sync_workspace_git_cas(&self, worktree: &Path, git_dir: &Path, branch: &str, head_oid: Option<&str>, expected_old_head: Option<Option<&str>>) -> Result<()> {
+    fn sync_workspace_git_cas(&self, worktree: &Path, git_dir: &Path, branch: &str, head_oid: Option<&str>, expected_old_head: Option<Option<&str>>, fsmonitor: Option<&str>) -> Result<()> {
         let existing = git_dir.join("HEAD").exists();
         let mut map = BTreeMap::new();
         if !existing {
@@ -2078,7 +2078,7 @@ impl Repo {
         }
         let head = head_oid.map(|s| GitOid::from_hex(s).with_context(|| format!("invalid main head OID '{s}' for '{branch}'"))).transpose()?;
         let extra_alts: Vec<_> = [self.git_packs_dir()].into_iter().filter(|p| p.is_dir()).collect();
-        crate::git::sync_line_dot_git_cas(worktree, git_dir, &self.pool, branch, head.as_ref(), &map, &extra_alts, expected_old_head)?;
+        crate::git::sync_line_dot_git_cas(worktree, git_dir, &self.pool, branch, head.as_ref(), &map, &extra_alts, expected_old_head, fsmonitor)?;
         let own_ref = format!("refs/heads/{branch}");
         self.sync_shared_refs(git_dir, existing.then_some((own_ref.as_str(), false)));
         self.sync_git_dir_remotes(git_dir);
@@ -2155,9 +2155,12 @@ impl Repo {
         let line_dir = Path::new(&line.path);
         if !line_dir.is_dir() || self.vfs_offline(line) { return Ok(()); }
         if self.shared_git() { return self.sync_worktree(line, expected_old, true); }
+        let hook = (line.mount_kind == "fuse")
+            .then(|| crate::git::current_live_fsmonitor_hook(&self.home, &self.project, &line.name))
+            .flatten();
         self.sync_workspace_git_cas(
             line_dir, &line_dir.join(".git"), &line.name,
-            line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str), expected_old,
+            line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str), expected_old, hook.as_deref(),
         )
     }
 
@@ -2197,7 +2200,10 @@ impl Repo {
     ) -> Result<StatusReport> {
         self.repair_pending_workspace(line_name)?;
         let line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
-        let own = own.filter(|o| line.mount_kind == "fuse" && self.line_head_trees(&line).is_ok_and(|h| h == o.trees)).map(|o| o.dirty);
+        let (own, full_scan_reason) = match self.live_dirty_set(&line, own) {
+            Ok(dirty) => (dirty, None),
+            Err(reason) => (None, Some(reason.to_owned())),
+        };
         let scan = self.scan_layers_against(&line, &self.effective_layers_for_line(Path::new(&line.path))?, None, own.as_ref())?;
         let (changes_by_layer, all_dirty) = (scan.changes, scan.dirty);
 
@@ -2215,6 +2221,7 @@ impl Repo {
             overlaps: BTreeMap::new(), unlanded_overlaps: BTreeMap::new(), stale_overlap_lines: Vec::new(), unrecorded_overlap_lines: Vec::new(), uncovered_lines: Vec::new(),
             unlanded_paths: Vec::new(), base_ahead: 0, ahead_commits: Vec::new(), head_has_conflicts: false,
             base_behind: 0, latest_checkpoint: None, checks_at_head: Vec::new(), next: Vec::new(), git_head_warning,
+            full_scan_reason,
         };
         self.fill_line_status(&mut status, all_overlaps, live)?;
         Ok(status)
@@ -2478,6 +2485,18 @@ impl Repo {
         Ok(commits)
     }
 
+    /// The dirty set to read for `line`: `Ok(None)` for a native line (read every file),
+    /// `Ok(Some(paths))` for a live line whose host lower trees are its heads, and `Err(reason)`
+    /// for a live line that must read every file because the host's set does not apply.
+    pub fn live_dirty_set(&self, line: &LineRecord, live: Option<LiveLower>) -> std::result::Result<Option<HashSet<String>>, &'static str> {
+        if line.mount_kind != "fuse" { return Ok(None); }
+        match live {
+            None => Err("no live dirty set from the LayrFS host"),
+            Some(l) if self.line_head_trees(line).is_ok_and(|h| h == l.trees) => Ok(Some(l.dirty)),
+            Some(_) => Err("the line's head moved without its LayrFS host (its lower trees differ)"),
+        }
+    }
+
     pub fn commit_unlocked(&self, line_name: &str, opts: CommitOptions) -> Result<Vec<CommitRecord>> {
         if opts.message.trim().is_empty() && (!opts.amend || !opts.message.is_empty()) {
             bail!("commit message cannot be empty (pass -m <message>)");
@@ -2489,7 +2508,14 @@ impl Repo {
         }
         if self.shared_git() { self.check_line_git_head_synced(&line)?; }
         let eff_layers = self.effective_layers_for_line(Path::new(&line.path))?;
-        let mut scan = self.scan_workspace(&line, &eff_layers, None, None, false, true)?;
+        let live = match self.live_dirty_set(&line, opts.live.clone()) {
+            Ok(dirty) => dirty,
+            Err(reason) => {
+                if opts.live.is_some() && let Some(notice) = opts.full_scan_notice { notice(reason); }
+                None
+            }
+        };
+        let mut scan = self.scan_workspace(&line, &eff_layers, None, live.as_ref(), false, true)?;
         let changes = &scan.changes;
         let orig_heads = line.layer_heads.clone();
         let orig_heads_json = serde_json::to_string(&orig_heads)?;

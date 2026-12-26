@@ -57,7 +57,14 @@ fn cli_full_workflow_layers_checkpoints_overlap_and_queue() {
 
     let fsm = layr_ok(&home, Some(&a1_dir), &["fsmonitor", "2", "0"]);
     let parts: Vec<&str> = fsm.split('\0').collect();
-    assert!(parts.len() >= 2 && parts.contains(&"app.txt"), "fsmonitor output: {parts:?}");
+    // No host watches this native line: Git gets the offline token and `/`, checks every file and
+    // so sees the edit through the hook.
+    assert_eq!(parts, ["layr:offline", "/", ""], "fsmonitor output: {parts:?}");
+    let hook = format!("'{}' --home '{}' --project demo --line agent-1 git fsmonitor", layr_bin().display(), home.display());
+    let git_st = Command::new("git").current_dir(&a1_dir)
+        .args(["--no-optional-locks", "-c", &format!("core.fsmonitor={hook}"), "-c", "core.fsmonitorHookVersion=2", "status", "--porcelain"])
+        .output().unwrap();
+    assert!(git_st.status.success() && String::from_utf8_lossy(&git_st.stdout).contains(" M app.txt"), "{git_st:?}");
     // Restore clean `main/app.txt` before landing `agent-1`'s change to `app.txt` via queue.
     fs::write(main_dir.join("app.txt"), "hello v2\n").unwrap();
 

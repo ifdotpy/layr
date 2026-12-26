@@ -107,6 +107,14 @@ impl<K: Eq + Hash + Clone, V> StampedLru<K, V> {
         removed
     }
 
+    /// Remove every entry whose key matches `pred`, returning the removed values.
+    pub fn remove_where(&mut self, mut pred: impl FnMut(&K) -> bool) -> Vec<V> {
+        let keys: Vec<K> = self.map.keys().filter(|k| pred(k)).cloned().collect();
+        let removed = keys.iter().filter_map(|k| self.map.remove(k).map(|(v, _)| v)).collect();
+        self.compact_if_needed();
+        removed
+    }
+
     /// Pop the oldest still-live `(key, stamp)` entry from the queue without removing it from `map`.
     pub fn pop_oldest_live(&mut self) -> Option<(K, u64)> {
         while let Some((k, s)) = self.order.pop_front() {

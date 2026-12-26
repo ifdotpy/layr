@@ -1,10 +1,12 @@
 pub mod config;
 pub mod conflict;
 pub mod db;
+mod flat_tree;
 pub mod git;
 pub mod git_migrate;
 mod git_store;
 pub use git_store::resolve_line_git_dir;
+mod git_index;
 pub mod git_remotes;
 pub mod history;
 pub mod layer;
@@ -16,6 +18,7 @@ mod repo_gc;
 mod repo_lines;
 mod repo_merge;
 mod stat_cache;
+mod workspace_walk;
 pub mod revset;
 pub mod run_delta;
 

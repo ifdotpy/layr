@@ -39,6 +39,89 @@ fn rev_parse_oid(git_dir: &Path, spec: &str, label: &str) -> Result<GitOid> {
 
 pub(crate) const INDEX_SYNCED_MARKER: &str = "layr-index-synced";
 
+pub const FSMONITOR_OFFLINE_NOTICE: &str = "layr: the LayrFS host did not answer or does not track files open for writing; Git checks every file";
+
+static LAYR_EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_layr_exe(exe: PathBuf) { let _ = LAYR_EXE.set(exe); }
+
+pub fn live_fsmonitor_hook(exe: &Path, home: &Path, project: &str, line: &str) -> Result<String> {
+    let sh = |w: &str| format!("'{}'", w.replace('\'', "'\\''"));
+    Ok(format!("{} --home {} --project {} --line {} git fsmonitor",
+        sh(exe.to_str().context("layr binary path is not UTF-8")?),
+        sh(home.to_str().context("Layr home path is not UTF-8")?),
+        sh(project), sh(line)))
+}
+
+pub(crate) fn current_live_fsmonitor_hook(home: &Path, project: &str, line: &str) -> Option<String> {
+    LAYR_EXE.get().and_then(|exe| live_fsmonitor_hook(exe, home, project, line).ok())
+}
+
+/// Configure only the new live line. Git uses the local config for standalone mirrors
+/// and config.worktree when extensions.worktreeConfig is enabled.
+pub fn configure_live_monitor(git_dir: &Path, hook: &str) -> Result<()> {
+    for (key, value) in [("core.fsmonitor", hook), ("core.fsmonitorHookVersion", "2"), ("core.untrackedCache", "true")] {
+        let out = clean_git_in(git_dir).args(["config", "--worktree", key, value]).output()?;
+        if !out.status.success() { bail!("cannot set {key}: {}", String::from_utf8_lossy(&out.stderr).trim()); }
+    }
+    Ok(())
+}
+
+/// Mark every `.git/index` entry valid for Git's fsmonitor (`core.fsmonitor` must be set), except
+/// the entries at or under a path `written` returns. Use it only when the working tree equals
+/// the index, as on a new LayrFS line whose files are its head tree: Git then checks just the
+/// paths the hook reports, instead of every file. `written` runs after the marking and must list
+/// each path written since the volume began serving the line, so a write that came before the
+/// hook's token is never trusted.
+///
+/// Returns `Ok(None)` when the entries are marked, and `Ok(Some(reason))` when they are not: the
+/// marking failed, or `written` failed and every mark was taken back. Git then checks every file
+/// once. `Err` means a mark could not be taken back, so the index may trust a changed file.
+pub fn mark_index_fsmonitor_valid(worktree: &Path, git_dir: &Path, hook: &str, written: impl FnOnce() -> Result<Vec<String>>) -> Result<Option<String>> {
+    let run = |args: &[&str], stdin: &[u8]| -> Result<Vec<u8>> {
+        // Only priming may run the hook we just built. Never enable an arbitrary configured hook.
+        let mut child = clean_git_cmd().args(["-c", "core.fsmonitorHookVersion=2"]).arg("-c").arg(format!("core.fsmonitor={hook}"))
+            .current_dir(worktree).arg("--git-dir").arg(git_dir).arg("--work-tree").arg(worktree)
+            .args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+            .with_context(|| format!("spawn git {}", args.join(" ")))?;
+        // Feed stdin from another thread: Git may fill its stderr pipe before reading all input.
+        let mut input = child.stdin.take().context("git stdin")?;
+        let out = std::thread::scope(|sc| {
+            let writer = sc.spawn(move || input.write_all(stdin));
+            let out = child.wait_with_output();
+            (writer.join(), out)
+        });
+        let (written, out) = (out.0, out.1?);
+        // Git's own error explains a write that failed because Git stopped reading.
+        if out.status.success() { written.map_err(|_| anyhow::anyhow!("git stdin writer panicked"))?.context("write git stdin")?; }
+        if !out.status.success() { bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()); }
+        Ok(out.stdout)
+    };
+    let unmark = |paths: &[u8]| run(&["update-index", "-z", "--no-fsmonitor-valid", "--stdin"], paths).map(drop);
+    let entries = match run(&["ls-files", "-z"], b"") {
+        Ok(e) => e,
+        Err(e) => return Ok(Some(format!("{e:#}"))),
+    };
+    // `update-index` writes the index whole or not at all, so a failure here leaves no mark.
+    if let Err(e) = run(&["update-index", "-z", "--fsmonitor-valid", "--stdin"], &entries) { return Ok(Some(format!("{e:#}"))); }
+    let written = match written() {
+        Ok(w) => w,
+        Err(e) => {
+            unmark(&entries).with_context(|| format!("{e:#}; taking back the fsmonitor marks also failed"))?;
+            return Ok(Some(format!("{e:#}")));
+        }
+    };
+    let stale: Vec<&[u8]> = entries.split(|&b| b == 0).filter(|p| !p.is_empty()).filter(|p| written.iter().any(|w| {
+        let w = w.trim_matches('/').as_bytes();
+        w.is_empty() || p.starts_with(w) && (p.len() == w.len() || p[w.len()] == b'/')
+    })).collect();
+    if !stale.is_empty() && let Err(e) = unmark(&stale.join(&0u8)) {
+        unmark(&entries).with_context(|| format!("{e:#}; taking back the fsmonitor marks also failed"))?;
+        return Ok(Some(format!("{e:#}")));
+    }
+    Ok(None)
+}
+
 pub(crate) fn clean_git_in(dot_git_dir: &Path) -> Command {
     let mut cmd = clean_git_cmd();
     cmd.current_dir(dot_git_dir).arg("--no-replace-objects").arg("--git-dir").arg(dot_git_dir);
@@ -255,13 +338,13 @@ pub(crate) fn sync_line_dot_git_with_alternates(
     line_dir: &Path, dot_git_dir: &Path, pool: &ObjectPool, branch_name: &str,
     head_oid: Option<&GitOid>, all_main_refs: &BTreeMap<String, GitOid>, extra_alternates: &[PathBuf],
 ) -> Result<()> {
-    sync_line_dot_git_cas(line_dir, dot_git_dir, pool, branch_name, head_oid, all_main_refs, extra_alternates, None)
+    sync_line_dot_git_cas(line_dir, dot_git_dir, pool, branch_name, head_oid, all_main_refs, extra_alternates, None, None)
 }
 
 pub(crate) fn sync_line_dot_git_cas(
     line_dir: &Path, dot_git_dir: &Path, pool: &ObjectPool, branch_name: &str,
     head_oid: Option<&GitOid>, all_main_refs: &BTreeMap<String, GitOid>, extra_alternates: &[PathBuf],
-    expected_old_head: Option<Option<&str>>,
+    expected_old_head: Option<Option<&str>>, fsmonitor: Option<&str>,
 ) -> Result<()> {
     fs::create_dir_all(dot_git_dir.join("objects/info"))?;
     fs::create_dir_all(dot_git_dir.join("refs/heads"))?;
@@ -330,7 +413,7 @@ pub(crate) fn sync_line_dot_git_cas(
         }
     }
 
-    sync_index(line_dir, dot_git_dir, branch_name, head_oid, expected_old_head, None, true)?;
+    sync_index(line_dir, dot_git_dir, branch_name, head_oid, expected_old_head, None, true, fsmonitor)?;
     // If dot_git_dir is outside line_dir (e.g. native cache root for LayrFS mount),
     // expose it inside line_dir via a managed symlink.
     let line_dot_git = line_dir.join(".git");
@@ -355,7 +438,7 @@ pub(crate) fn sync_line_dot_git_cas(
 
 pub(crate) fn sync_index(
     line_dir: &Path, dot_git_dir: &Path, branch_name: &str, head_oid: Option<&GitOid>,
-    expected_old_head: Option<Option<&str>>, common: Option<&Path>, publish: bool,
+    expected_old_head: Option<Option<&str>>, common: Option<&Path>, publish: bool, fsmonitor: Option<&str>,
 ) -> Result<()> {
     // Track the last OID for which BOTH `git read-tree --reset` AND `git update-index --refresh`
     // completed cleanly. Checking this marker (in addition to `refs/heads/<branch>` and `.git/index`)
@@ -458,15 +541,23 @@ pub(crate) fn sync_index(
                 || prev_synced_oid.as_deref() != Some(oid_hex.as_str())
                 || !index_exists);
         if needs_index_sync {
+            let hook = fsmonitor.filter(|_| line_dir != dot_git_dir);
             if !skip_read_tree {
-                let rt_out = clean_git_in(dot_git_dir).args(["read-tree", "--reset", &oid_hex]).output()
+                let mut rt = clean_git_in(dot_git_dir);
+                if let Some(h) = hook {
+                    rt.current_dir(if line_dir.is_dir() { line_dir } else { dot_git_dir })
+                        .args(["-c", "core.fsmonitorHookVersion=2"]).arg("-c").arg(format!("core.fsmonitor={h}")).arg("--work-tree").arg(line_dir);
+                }
+                let rt_out = rt.args(["read-tree", "--reset", &oid_hex]).output()
                     .with_context(|| format!("spawn git read-tree --reset {oid_hex} in {}", dot_git_dir.display()))?;
                 if !rt_out.status.success() {
                     bail!("git read-tree --reset {oid_hex} failed in {} (exit {:?}): {}", dot_git_dir.display(), rt_out.status.code(), String::from_utf8_lossy(&rt_out.stderr).trim());
                 }
             }
             if line_dir != dot_git_dir {
-                let ui_out = clean_git_cmd().current_dir(if line_dir.is_dir() { line_dir } else { dot_git_dir })
+                let mut ui = clean_git_cmd();
+                if let Some(h) = hook { ui.args(["-c", "core.fsmonitorHookVersion=2"]).arg("-c").arg(format!("core.fsmonitor={h}")); }
+                let ui_out = ui.current_dir(if line_dir.is_dir() { line_dir } else { dot_git_dir })
                     .arg("--no-replace-objects")
                     .arg("--git-dir")
                     .arg(dot_git_dir)
@@ -482,8 +573,9 @@ pub(crate) fn sync_index(
                     })?;
                 // `git update-index --refresh` exits 0 when clean. When tracked files in the
                 // working tree have legitimate uncommitted edits, it exits 1 with empty stderr
-                // and emits `<path>: needs update` lines on stdout. Any other exit code,
-                // non-empty stderr, or unrecognized stdout indicates a real Git error.
+                // (or only Layr's own fsmonitor offline notice when our hook ran) and emits
+                // `<path>: needs update` lines on stdout. Any other exit code, unexpected stderr,
+                // or unrecognized stdout indicates a real Git error.
                 let code = ui_out.status.code();
                 let stdout = String::from_utf8_lossy(&ui_out.stdout);
                 let stderr = String::from_utf8_lossy(&ui_out.stderr);
@@ -492,8 +584,13 @@ pub(crate) fn sync_index(
                     .map(str::trim)
                     .filter(|l| !l.is_empty())
                     .collect();
+                let stderr_ok = stderr
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .all(|l| hook.is_some() && l == FSMONITOR_OFFLINE_NOTICE);
                 let only_dirty_tracked = code == Some(1)
-                    && stderr.trim().is_empty()
+                    && stderr_ok
                     && !non_empty_stdout.is_empty()
                     && non_empty_stdout
                         .iter()
@@ -1210,5 +1307,135 @@ mod pack_progress_tests {
         assert_eq!(parse_git_pack_total("remote: Total 99 (delta 1), reused 0 (delta 0)\n"), None);
         assert_eq!(parse_git_pack_total("Everything up-to-date\n"), None);
         assert_eq!(parse_git_pack_total("Total 5 (delta 1)\n"), None);
+    }
+}
+
+#[cfg(test)]
+mod fsmonitor_valid_tests {
+    use super::mark_index_fsmonitor_valid;
+    use std::path::Path;
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").current_dir(dir).args(args).env("GIT_CONFIG_NOSYSTEM", "1").env("HOME", dir)
+            .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
+            .output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// Every entry becomes fsmonitor-valid except the ones at or under a reported write.
+    #[test]
+    fn marks_entries_valid_except_written_paths() {
+        let dir = std::env::temp_dir().join(format!("layr-fsmn-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        for f in ["a", "b", "src/c", "src/d"] { std::fs::write(dir.join(f), f).unwrap(); }
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "x"]);
+        let hook = dir.join(".git/hook.sh");
+        std::fs::write(&hook, "#!/bin/sh\nprintf 'tok\\0'\n").unwrap();
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let hook = hook.to_str().unwrap();
+        super::configure_live_monitor(&dir.join(".git"), hook).unwrap();
+        assert_eq!(mark_index_fsmonitor_valid(&dir, &dir.join(".git"), hook, || Ok(vec!["b".into(), "src/".into()])).unwrap(), None);
+        // `ls-files -f` prints a lower-case tag for an fsmonitor-valid entry.
+        assert_eq!(git(&dir, &["ls-files", "-f"]), "h a\nH b\nH src/c\nH src/d\n");
+
+        // Without the list of writes every mark is taken back: Git checks every file.
+        let why = mark_index_fsmonitor_valid(&dir, &dir.join(".git"), hook, || anyhow::bail!("host gone")).unwrap();
+        assert!(why.is_some_and(|w| w.contains("host gone")));
+        assert_eq!(git(&dir, &["ls-files", "-f"]), "H a\nH b\nH src/c\nH src/d\n");
+
+        // When the marks cannot be taken back either, the caller gets an error, not a warning.
+        let lock = dir.join(".git/index.lock");
+        let err = mark_index_fsmonitor_valid(&dir, &dir.join(".git"), hook, || { std::fs::write(&lock, "")?; anyhow::bail!("host gone") }).unwrap_err();
+        assert!(format!("{err:#}").contains("taking back the fsmonitor marks also failed"), "{err:#}");
+        std::fs::remove_file(&lock).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `sync_index` on a live worktree keeps `FSMN` and zero-stat `h` entries using only the
+    /// explicit Layr hook, while `None` keeps `-c core.fsmonitor=false` for native lines.
+    #[cfg(unix)]
+    #[test]
+    fn sync_index_preserves_fsmonitor_valid_with_explicit_hook() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("layr-sync-fsmn-{}", uuid::Uuid::now_v7().simple()));
+        let (src, common, wt) = (base.join("src"), base.join("common.git"), base.join("wt"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        git(&src, &["init", "-q"]);
+        std::fs::write(src.join("a.txt"), "a1\n").unwrap();
+        std::fs::write(src.join("b.txt"), "b1\n").unwrap();
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-qm", "c1"]);
+        let c1 = layr_objects::GitOid::from_hex(git(&src, &["rev-parse", "HEAD"]).trim()).unwrap();
+        std::fs::write(src.join("a.txt"), "a2\n").unwrap();
+        git(&src, &["add", "a.txt"]);
+        git(&src, &["commit", "-qm", "c2"]);
+        let c2 = layr_objects::GitOid::from_hex(git(&src, &["rev-parse", "HEAD"]).trim()).unwrap();
+
+        git(&base, &["init", "--bare", "-q", common.to_str().unwrap()]);
+        git(&common, &["config", "extensions.worktreeConfig", "true"]);
+        git(&common, &["config", "--unset", "core.bare"]);
+        std::fs::write(common.join("config.worktree"), "[core]\n\tbare = true\n").unwrap();
+        git(&src, &["push", "-q", common.to_str().unwrap(), &format!("{c2}:refs/heads/live")]);
+
+        let wdir = common.join("worktrees/s1");
+        std::fs::create_dir_all(&wdir).unwrap();
+        std::fs::write(wdir.join("commondir"), "../..\n").unwrap();
+        std::fs::write(wdir.join("gitdir"), format!("{}\n", wt.join(".git").display())).unwrap();
+        std::fs::write(wdir.join("HEAD"), "ref: refs/heads/live\n").unwrap();
+        std::fs::write(wdir.join("locked"), "test\n").unwrap();
+        std::os::unix::fs::symlink(&wdir, wt.join(".git")).unwrap();
+        std::fs::write(wt.join("a.txt"), "a1\n").unwrap();
+        std::fs::write(wt.join("b.txt"), "b1\n").unwrap();
+        git(&common, &["update-ref", "refs/heads/live", &c1.to_hex()]);
+
+        let hook = base.join("hook.sh");
+        std::fs::write(&hook, "#!/bin/sh\nprintf 'tok\\0'\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let hook_str = format!("'{}'", hook.to_str().unwrap());
+        super::configure_live_monitor(&wdir, &hook_str).unwrap();
+        // Prime index with zero stat + fsmonitor-valid on every entry.
+        super::sync_index(&wdir, &wdir, "live", Some(&c1), None, Some(&common), true, None).unwrap();
+        assert_eq!(mark_index_fsmonitor_valid(&wt, &wdir, &hook_str, || Ok(vec![])).unwrap(), None);
+
+        // Poison worktree config with a hostile monitor; sync_index must ignore it in both modes.
+        git(&wdir, &["config", "--worktree", "core.fsmonitor", "exit 1"]);
+        std::fs::write(wt.join("a.txt"), "a2\n").unwrap();
+        std::fs::set_permissions(wt.join("b.txt"), std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        super::sync_index(&wt, &wdir, "live", Some(&c2), Some(Some(&c1.to_hex())), Some(&common), true, Some(&hook_str)).unwrap();
+        // Restore trusted config only for inspecting ls-files.
+        git(&wdir, &["config", "--worktree", "core.fsmonitor", &hook_str]);
+        let flags = git(&wt, &["ls-files", "-f"]);
+        assert_eq!(flags, "H a.txt\nh b.txt\n");
+        let debug = git(&wt, &["ls-files", "--debug", "b.txt"]);
+        assert!(debug.contains("ctime: 0:0") && debug.contains("size: 0"), "untouched file was stat/read: {debug}");
+
+        // Native mode (`fsmonitor = None`) ignores hostile config.worktree too.
+        std::fs::set_permissions(wt.join("b.txt"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        git(&wdir, &["config", "--worktree", "core.fsmonitor", "exit 1"]);
+        std::fs::write(wt.join("a.txt"), "a1\n").unwrap();
+        super::sync_index(&wt, &wdir, "live", Some(&c1), Some(Some(&c2.to_hex())), Some(&common), true, None).unwrap();
+
+        // Dirty tracked file + offline hook notice on stderr must succeed, while unexpected stderr fails closed.
+        let offline = base.join("offline.sh");
+        std::fs::write(&offline, format!("#!/bin/sh\necho '{}' >&2\nprintf 'layr:offline\\0/\\0'\n", super::FSMONITOR_OFFLINE_NOTICE)).unwrap();
+        std::fs::set_permissions(&offline, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let offline_str = format!("'{}'", offline.to_str().unwrap());
+        std::fs::write(wt.join("a.txt"), "a2\n").unwrap();
+        std::fs::write(wt.join("b.txt"), "dirty-b\n").unwrap();
+        super::sync_index(&wt, &wdir, "live", Some(&c2), Some(Some(&c1.to_hex())), Some(&common), true, Some(&offline_str)).unwrap();
+
+        let noisy = base.join("noisy.sh");
+        std::fs::write(&noisy, "#!/bin/sh\necho 'unexpected hook failure' >&2\nprintf 'layr:offline\\0/\\0'\n").unwrap();
+        std::fs::set_permissions(&noisy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let noisy_str = format!("'{}'", noisy.to_str().unwrap());
+        std::fs::write(wt.join("a.txt"), "a1\n").unwrap();
+        assert!(super::sync_index(&wt, &wdir, "live", Some(&c1), Some(Some(&c2.to_hex())), Some(&common), true, Some(&noisy_str)).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

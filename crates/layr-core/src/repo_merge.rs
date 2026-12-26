@@ -8,6 +8,7 @@ use crate::model::{
 };
 use crate::repo::{parse_author_name_email, FlatFile, Repo};
 use crate::stat_cache::{trusted_device, StatEntry, StatFence};
+use crate::workspace_walk::{ensure_listing_complete, is_apple_double, walk_workspace_dir, walk_workspace_paths, WorkspaceFilter};
 use anyhow::{anyhow, bail, Context, Result};
 use layr_objects::{
     encode_git_tree, git_hash, GitObjKind, GitOid, GitTreeEntry, ObjectPool,
@@ -87,73 +88,6 @@ impl FlatFile {
         let bytes = if symlink { fs::read_link(path)?.into_os_string().into_encoded_bytes() } else { fs::read(path)? };
         Ok(Self { mode: Self::mode(meta), bytes, symlink, mtime })
     }
-}
-
-pub(crate) struct WorkspaceFilter {
-    cache_paths: HashSet<String>,
-    skip_dirs: HashSet<String>,
-    tracked_main_or_dir: HashSet<String>,
-    gi: Option<ignore::gitignore::Gitignore>,
-}
-
-impl WorkspaceFilter {
-    pub(crate) fn load(repo: &Repo, root: &Path, skip_dirs: HashSet<String>, tracked_main_or_dir: HashSet<String>) -> Self {
-        // A sibling's working copy cannot define this line's caches. Keep
-        // project exclusions available while a tracked config is being repaired.
-        let config = repo.load_effective_config(Some(root)).or_else(|_| repo.load_project_local_config()).unwrap_or_default();
-        let cache_paths = config.caches.into_values().map(|c| c.path).collect();
-        let mut gi_builder = ignore::gitignore::GitignoreBuilder::new(root);
-        let gi_path = root.join(".gitignore");
-        if gi_path.is_file() { let _ = gi_builder.add(&gi_path); }
-        Self { cache_paths, skip_dirs, tracked_main_or_dir, gi: gi_builder.build().ok() }
-    }
-
-    fn ignored(&self, path: &Path, is_dir: bool) -> bool {
-        self.gi.as_ref().is_some_and(|g| g.matched_path_or_any_parents(path, is_dir).is_ignore())
-    }
-
-    /// The layer of the workspace entry `rel`, or `None` when the walk leaves it out: Git or Layr
-    /// data, a cache, a skipped or nested repository directory, or an ignored untracked main-layer path.
-    fn owner(&self, router: &LayerRouter, path: &Path, rel: &str, meta: &fs::Metadata) -> Option<String> {
-        let is_dir = meta.is_dir();
-        if path.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".git") || n == ".layr-cache") { return None; }
-        if self.cache_paths.contains(rel) || (is_dir && self.skip_dirs.contains(rel)) { return None; }
-        if is_dir && !self.tracked_main_or_dir.contains(rel) && path.join(".git").symlink_metadata().is_ok() { return None; }
-        let owner = router.layer_for_path(rel).to_string();
-        // Match Git semantics: `.gitignore` ignores only UNTRACKED main-layer paths, never tracked
-        // files (in any layer) or directories that could contain files routed to an upper layer!
-        let upper_dir = is_dir && router.could_match_dir(rel);
-        (owner != crate::layer::MAIN_LAYER || upper_dir || self.tracked_main_or_dir.contains(rel) || !self.ignored(path, is_dir)).then_some(owner)
-    }
-}
-
-type Visit<'a> = dyn FnMut(String, String, &Path, &fs::Metadata) -> Result<()> + 'a;
-
-fn walk_workspace_dir(root: &Path, dir: &Path, filter: &WorkspaceFilter, router: &LayerRouter, visit: &mut Visit) -> Result<()> {
-    for entry in fs::read_dir(dir)? { walk_workspace_entry(root, &entry?.path(), filter, router, visit)?; }
-    Ok(())
-}
-
-/// Visit the workspace file or link at `path`, or every one the walk reaches below the directory.
-fn walk_workspace_entry(root: &Path, path: &Path, filter: &WorkspaceFilter, router: &LayerRouter, visit: &mut Visit) -> Result<()> {
-    let (rel, meta) = (path.strip_prefix(root)?.to_string_lossy().replace('\\', "/"), fs::symlink_metadata(path)?);
-    let Some(owner) = filter.owner(router, path, &rel, &meta) else { return Ok(()) };
-    if meta.is_dir() { return walk_workspace_dir(root, path, filter, router, visit); }
-    if meta.file_type().is_symlink() || meta.is_file() { visit(rel, owner, path, &meta)?; }
-    Ok(())
-}
-
-/// Walk only the workspace entries at or below `paths`, as the full walk reaches them: one that is
-/// gone, or below a directory the walk would not enter, is left out.
-fn walk_workspace_paths(root: &Path, paths: &HashSet<String>, filter: &WorkspaceFilter, router: &LayerRouter, visit: &mut Visit) -> Result<()> {
-    let above = |p: &str| std::iter::successors(p.rsplit_once('/').map(|(d, _)| d.to_owned()), |d| d.rsplit_once('/').map(|(d, _)| d.to_owned()));
-    let found = |rel: &str| fs::symlink_metadata(root.join(rel)).map(Some)
-        .or_else(|e| if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) { Ok(None) } else { Err(e) });
-    for rel in paths.iter().filter(|p| !above(p).any(|d| paths.contains(&d))) {
-        let entered = above(rel).try_fold(true, |ok, d| anyhow::Ok(ok && found(&d)?.is_some_and(|m| m.is_dir() && filter.owner(router, &root.join(&d), &d, &m).is_some())))?;
-        if entered && found(rel)?.is_some() { walk_workspace_entry(root, &root.join(rel), filter, router, visit)?; }
-    }
-    Ok(())
 }
 
 fn classify_layer_changes<B, C>(
@@ -267,7 +201,8 @@ impl WorkspaceProbe {
                     || (root.join(p).join(".git").symlink_metadata().is_ok() && !tracked_dir(s.as_ref()))
             });
             let dirty = (meta.is_file() || meta.is_symlink()) && !excluded && !filter.cache_paths.contains(rel)
-                && (layer != "main" || !filter.ignored(&path, false));
+                && (layer != "main" || !filter.ignored(&path, false))
+                && !is_apple_double(&path, &meta);
             if dirty { self.note_meta(root, &meta); }
             return Ok(dirty);
         };
@@ -312,9 +247,11 @@ impl Repo {
             }
             Ok(())
         }
-        let mut out = BTreeMap::new();
-        walk(&self.pool, tree_oid, &mut String::new(), &mut out)?;
-        Ok(out)
+        crate::flat_tree::cached(&self.project_dir, tree_oid, || {
+            let mut out = BTreeMap::new();
+            walk(&self.pool, tree_oid, &mut String::new(), &mut out)?;
+            Ok(out)
+        })
     }
 
     pub(crate) fn read_commit_git_entries(&self, commit_oid: &str) -> Result<BTreeMap<String, GitTreeLeaf>> {
@@ -797,12 +734,14 @@ impl Repo {
         links.retain(|p, _| root.join(p).symlink_metadata().is_ok_and(|m| m.is_dir()));
         let mut skip_dirs: HashSet<_> = links.keys().cloned().collect();
         let mut tracked_main_or_dir = HashSet::new();
+        let mut tracked_files = HashSet::new();
         let mut mark_tracked = |p: String| {
             let mut cur = p.as_str();
             while let Some((dir, _)) = cur.rsplit_once('/') {
                 if !tracked_main_or_dir.insert(dir.to_string()) { break; }
                 cur = dir;
             }
+            tracked_files.insert(p.clone());
             tracked_main_or_dir.insert(p);
         };
         for (lname, oid) in &line.layer_heads {
@@ -826,7 +765,22 @@ impl Repo {
         let mut filter = WorkspaceFilter::load(self, root, skip_dirs, tracked_main_or_dir);
         filter.cache_paths.extend(isolated.iter().cloned());
         let only = only.filter(|_| !filter.cache_paths.iter().any(|c| filter.tracked_main_or_dir.contains(c)));
-        if let Some(paths) = only { walk_workspace_paths(root, paths, &filter, &router, &mut visit)? } else { walk_workspace_dir(root, root, &filter, &router, &mut visit)? }
+        // Every listed name, tracked or not: a tracked `Foo.txt` listed as `foo.txt` after a
+        // case-only rename is the same file, not a gap in the listing.
+        let mut visited = HashSet::new();
+        let mut record = |rel: String, owner: String, path: &Path, meta: &fs::Metadata| {
+            visited.insert(rel.clone());
+            visit(rel, owner, path, meta)
+        };
+        if let Some(paths) = only { walk_workspace_paths(root, paths, &filter, &router, &mut record)? } else { walk_workspace_dir(root, root, &filter, &router, &mut record)? }
+        fn above(p: &str) -> impl Iterator<Item = &str> {
+            std::iter::successors(p.rsplit_once('/').map(|(d, _)| d), |d| d.rsplit_once('/').map(|(d, _)| d))
+        }
+        let unseen: HashSet<String> = tracked_files.iter()
+            .filter(|p| !visited.contains(*p) && !filter.skip_dirs.contains(*p))
+            .filter(|p| only.is_none_or(|o| o.contains(*p) || above(p).any(|d| o.contains(d))))
+            .cloned().collect();
+        ensure_listing_complete(root, &unseen, &visited, &filter, &router)?;
         Ok((links, only.is_some()))
     }
 

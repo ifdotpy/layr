@@ -195,7 +195,10 @@ impl Repo {
         let work = if fresh && line.mount_kind == "fuse" { &dir } else { root };
         let synced = git::read_synced_index_head_checked(&dir)?;
         let old = if fresh { Some(None) } else { Some(expected.unwrap_or(synced.as_deref())) };
-        git::sync_index(work, &dir, &line.name, oid.as_ref(), old, Some(&self.common_git()), publish)?;
+        let hook = (line.mount_kind == "fuse")
+            .then(|| git::current_live_fsmonitor_hook(&self.home, &self.project, &line.name))
+            .flatten();
+        git::sync_index(work, &dir, &line.name, oid.as_ref(), old, Some(&self.common_git()), publish, hook.as_deref())?;
         self.sync_git_dir_remotes(&self.common_git());
         if work != dir { self.sync_git_dir_cache_excludes(root, &dir); }
         Ok(())

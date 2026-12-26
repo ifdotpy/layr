@@ -154,10 +154,46 @@ pub struct FsMonitorResponse {
     /// The root tree of each lower layer that `dirty_paths` differ from. Older hosts omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lower: Option<BTreeMap<String, String>>,
+    /// The host lists every file open for writing in `paths` and `dirty_paths`, so a write
+    /// through a shared mapping is never missed. Older hosts omit it: their lists are incomplete.
+    #[serde(default)]
+    pub tracks_writable_opens: bool,
+}
+
+/// Why a live line reads every file when its host's lists cannot be trusted.
+#[cfg(target_os = "macos")]
+const UPDATE_HOST: &str = "update Layr.app and remount the project";
+#[cfg(not(target_os = "macos"))]
+const UPDATE_HOST: &str = "update layr and restart `layr host`";
+
+impl FsMonitorResponse {
+    pub fn require_writable_open_tracking(&self) -> Result<()> {
+        if !self.tracks_writable_opens {
+            bail!("the LayrFS host does not track files open for writing; {UPDATE_HOST}");
+        }
+        Ok(())
+    }
+
+    /// The host's lower trees and dirty paths, or why they do not say what changed.
+    pub fn live_lower(self) -> std::result::Result<(BTreeMap<String, String>, Vec<String>), String> {
+        self.require_writable_open_tracking().map_err(|e| e.to_string())?;
+        match (self.lower, self.dirty_paths) {
+            (Some(lower), Some(dirty)) => Ok((lower, dirty)),
+            _ => Err(format!("the LayrFS host reports no lower trees; {UPDATE_HOST}")),
+        }
+    }
+
+    /// The token and the paths changed since the asked token, when the host's list is complete.
+    pub fn git_changes(self) -> Option<(String, Vec<String>)> {
+        self.tracks_writable_opens.then_some((self.token, self.paths))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WhoElseHostResponse {
+    /// Without this guarantee a clean answer can miss a shared mapping.
+    #[serde(default)]
+    pub tracks_writable_opens: bool,
     /// Mounted lines of this project covered by the live VFS host.
     pub covered_lines: Vec<String>,
     /// Subset of `covered_lines` that touched the queried path: candidates, not confirmed changes.
@@ -484,7 +520,7 @@ async fn handle_control_req(
             let lines = state.hub.list_mounted().into_iter()
                 .filter_map(|k| k.strip_prefix(&prefix).map(ToOwned::to_owned).zip(state.hub.get_line(&k)));
             let (covered_lines, dirty_lines, lower_by_line) = collect_line_who_else(lines, &rel_path);
-            json_resp(StatusCode::OK, &WhoElseHostResponse { covered_lines, dirty_lines, lower_by_line })
+            json_resp(StatusCode::OK, &WhoElseHostResponse { covered_lines, dirty_lines, lower_by_line, tracks_writable_opens: true })
         }
         (Method::GET, "/_host/fsmonitor") => {
             let params = parse_query(&query);
@@ -496,7 +532,7 @@ async fn handle_control_req(
             match state.hub.fsmonitor_query_v2(&key, token) {
                 Ok((new_tok, paths)) => {
                     let (lower, dirty_paths) = state.hub.get_line(&key).map(|v| v.dirty_against_lower()).unzip();
-                    json_resp(StatusCode::OK, &FsMonitorResponse { token: new_tok, paths, dirty_paths, lower })
+                    json_resp(StatusCode::OK, &FsMonitorResponse { token: new_tok, paths, dirty_paths, lower, tracks_writable_opens: true })
                 }
                 Err(e) => err_resp(StatusCode::NOT_FOUND, e),
             }
@@ -1138,13 +1174,15 @@ fn host_try_who_else_raw(home: &Path, project: &str, rel_path: &str) -> Option<W
             let url = format!("/_host/who-else?project={}&path={ep}", percent_encode(project));
             let mut out: WhoElseHostResponse = host_get_json(&st, &url)?;
             if let Some(old) = st.predecessor
-                && let Some(previous) = host_get_json::<WhoElseHostResponse>(&old, &url) {
+                && let Some(previous) = host_get_json::<WhoElseHostResponse>(&old, &url)
+                && previous.tracks_writable_opens {
                 out.covered_lines.extend(previous.covered_lines);
                 out.dirty_lines.extend(previous.dirty_lines);
                 out.lower_by_line.extend(previous.lower_by_line);
             }
             Some(out)
         })
+        .filter(|out| out.tracks_writable_opens)
 }
 
 /// A crashed extension may leave a socket behind. Only fall back to the
@@ -1169,6 +1207,27 @@ pub fn fskit_monitor(repo: &Repo, line: &str) -> Result<Option<FsMonitorResponse
     Ok(None)
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct LiveDirty {
+    pub lower: BTreeMap<String, String>,
+    pub dirty_paths: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct LiveDirtyResponse {
+    lines: BTreeMap<String, LiveDirty>,
+    #[serde(default)]
+    tracks_writable_opens: bool,
+}
+
+/// The lower trees and dirty paths of every line the project's FSKit volume serves, in one
+/// request. `None` when the project has no FSKit volume, or its extension predates the route or
+/// does not list files open for writing.
+pub fn fskit_live_dirty_all(home: &Path, project: &str) -> Option<BTreeMap<String, LiveDirty>> {
+    fskit_try_json::<(), LiveDirtyResponse>(home, project, "GET", "/_host/live-dirty", None)
+        .filter(|r| r.tracks_writable_opens).map(|r| r.lines)
+}
+
 pub fn host_try_fsmonitor(home: &Path, project: &str, line_name: &str, token: &str) -> Option<FsMonitorResponse> {
     let (ep, el, et) = (percent_encode(project), percent_encode(line_name), percent_encode(token));
     fskit_try_json::<(), _>(home, project, "GET", &format!("/_host/fsmonitor?line={el}&token={et}"), None)
@@ -1176,7 +1235,8 @@ pub fn host_try_fsmonitor(home: &Path, project: &str, line_name: &str, token: &s
 }
 
 /// Write/update `<home>/projects/<project>/layrfs2-project.json` consumed by `LayrFS2Shim.swift`
-/// on macOS 27 when mounting the single per-project FSKit volume (`mount -F -t layrfs2`).
+/// on macOS 27 when mounting the single per-project FSKit volume (`mount -F -t layrfs <project_dir> <mnt>`;
+/// `layrfs` is the extension's `FSShortName`, and `mount` lists the volume with that type).
 #[cfg(any(target_os = "macos", test))]
 pub fn ensure_fskit_manifest(repo: &Repo) -> Result<()> {
     let (path, _lock) = lock_fskit_manifest(&repo.home, &repo.project)?;

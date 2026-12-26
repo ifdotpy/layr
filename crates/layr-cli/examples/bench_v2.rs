@@ -86,10 +86,8 @@ fn walk_project_vfs(pvfs: &ProjectVfs, line_root_ino: u64) -> (usize, usize) {
     let mut stack = vec![line_root_ino];
     while let Some(dino) = stack.pop() {
         let mut cookie = 0u64;
-        let mut ver = 0u64;
         loop {
-            let page = pvfs.readdir(dino, cookie, ver, 128).unwrap();
-            ver = page.verifier;
+            let page = pvfs.readdir(dino, cookie, 128).unwrap();
             for e in &page.entries {
                 let attr = pvfs.lookup(dino, &e.name).unwrap();
                 let _ = pvfs.getattr(attr.ino).unwrap();
