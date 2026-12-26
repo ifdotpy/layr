@@ -304,17 +304,36 @@ pub(crate) fn launchd_job_is_running(print_output: &str) -> bool {
         .any(|line| matches!(line.trim(), "state = running" | "job state = running"))
 }
 
+/// Extract the active `pid` from `launchctl print` output, if present.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn launchd_job_pid(print_output: &str) -> Option<u32> {
+    print_output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("pid = ")?.trim().parse::<u32>().ok())
+}
+
+/// POSIX single-quote escaping for shell commands printed in recovery hints.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 /// Extract `(Label, executable)` from JSON produced by `plutil -convert json -o - <plist>`.
+/// Per `launchd.plist(5)`, `Program` takes precedence over `ProgramArguments[0]`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn launch_agent_program(plist_json: &serde_json::Value) -> Option<(String, PathBuf)> {
     let label = plist_json.get("Label")?.as_str()?.trim();
     if label.is_empty() { return None; }
     let program = plist_json
-        .get("ProgramArguments")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
+        .get("Program")
         .and_then(|v| v.as_str())
-        .or_else(|| plist_json.get("Program").and_then(|v| v.as_str()))?
+        .or_else(|| {
+            plist_json
+                .get("ProgramArguments")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|v| v.as_str())
+        })?
         .trim();
     (!program.is_empty()).then(|| (label.to_owned(), PathBuf::from(program)))
 }
@@ -360,10 +379,19 @@ fn launchctl_print(uid: u32, label: &str) -> Option<String> {
 fn launchctl_reload(uid: u32, label: &str, plist: &Path) -> bool {
     let _ = Command::new("/bin/launchctl").args(["bootout", &format!("gui/{uid}/{label}")]).status();
     let domain = format!("gui/{uid}");
+    let mut bootstrapped = false;
     for _ in 0..5 {
         std::thread::sleep(Duration::from_millis(250));
         if Command::new("/bin/launchctl").arg("bootstrap").arg(&domain).arg(plist).status().is_ok_and(|s| s.success()) {
-            return true;
+            bootstrapped = true;
+            break;
+        }
+    }
+    if !bootstrapped { return false; }
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(250));
+        if let Some(post) = launchctl_print(uid, label) {
+            return !launchd_needs_lwcr_reload(&post);
         }
     }
     false
@@ -389,13 +417,20 @@ pub(crate) fn heal_macos_launch_agents_after_update(default_home: &Path, exe_pat
         if self_label.as_deref() == Some(label.as_str()) || !same_executable(&program, exe_path) { continue; }
         let Some(info) = launchctl_print(uid, &label) else { continue; };
         if !launchd_needs_lwcr_reload(&info) { continue; }
+        let quoted_target = shell_quote(&format!("gui/{uid}/{label}"));
+        let quoted_plist = shell_quote(&plist.display().to_string());
         if launchd_job_is_running(&info) {
             let agent_home = launch_agent_home(&json).unwrap_or_else(|| default_home.to_path_buf());
-            let idle = load_host_state(&agent_home).and_then(|st| health_at(&st)).is_some_and(|h| h.mounted_lines.is_empty());
+            let idle = launchd_job_pid(&info).is_some_and(|pid| {
+                load_host_state(&agent_home).is_some_and(|st| {
+                    st.pid == pid
+                        && st.predecessor.is_none()
+                        && health_at(&st).is_some_and(|h| h.pid == pid && h.mounted_lines.is_empty())
+                })
+            });
             if !idle {
                 eprintln!(
-                    "layr: launchd agent '{label}' needs LWCR reload once active mounts close: launchctl bootout gui/{uid}/{label} && launchctl bootstrap gui/{uid} {}",
-                    plist.display()
+                    "layr: launchd agent '{label}' needs LWCR reload once active mounts close: launchctl bootout {quoted_target} && launchctl bootstrap gui/{uid} {quoted_plist}"
                 );
                 continue;
             }
@@ -404,8 +439,7 @@ pub(crate) fn heal_macos_launch_agents_after_update(default_home: &Path, exe_pat
             reloaded.push(label);
         } else {
             eprintln!(
-                "layr: failed to reload launchd agent '{label}'; run: launchctl bootout gui/{uid}/{label} && launchctl bootstrap gui/{uid} {}",
-                plist.display()
+                "layr: failed to reload launchd agent '{label}'; run: launchctl bootout {quoted_target} && launchctl bootstrap gui/{uid} {quoted_plist}"
             );
         }
     }
@@ -428,8 +462,12 @@ pub(super) fn exec_in_place(exe: &Path) -> Result<()> {
         // SAFETY: `geteuid` has no preconditions and always succeeds.
         let uid = unsafe { libc::geteuid() };
         if let Some(info) = launchctl_print(uid, &label) && launchd_needs_lwcr_reload(&info) {
+            let quoted_target = shell_quote(&format!("gui/{uid}/{label}"));
+            let plist_hint = std::env::var("HOME")
+                .map(|h| shell_quote(&format!("{h}/Library/LaunchAgents/{label}.plist")))
+                .unwrap_or_else(|_| shell_quote(&format!("~/Library/LaunchAgents/{label}.plist")));
             eprintln!(
-                "[layr host] launchd job '{label}' reports stale LWCR; if launchd fails to respawn later, run: launchctl bootout gui/{uid}/{label} && launchctl bootstrap gui/{uid} ~/Library/LaunchAgents/{label}.plist"
+                "[layr host] launchd job '{label}' reports stale LWCR; if launchd fails to respawn later, run: launchctl bootout {quoted_target} && launchctl bootstrap gui/{uid} {plist_hint}"
             );
         }
     }
@@ -445,7 +483,10 @@ pub(super) fn exec_in_place(exe: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{launch_agent_home, launch_agent_program, launchd_job_is_running, launchd_needs_lwcr_reload, restart_args};
+    use super::{
+        launch_agent_home, launch_agent_program, launchd_job_is_running, launchd_job_pid,
+        launchd_needs_lwcr_reload, restart_args, shell_quote,
+    };
     use std::ffi::OsString;
     use std::path::PathBuf;
 
@@ -478,6 +519,7 @@ mod tests {
 ";
         assert!(launchd_needs_lwcr_reload(failed));
         assert!(!launchd_job_is_running(failed));
+        assert_eq!(launchd_job_pid(failed), None);
 
         let ex_config_only = "\
 \tstate = spawn scheduled
@@ -495,6 +537,7 @@ mod tests {
 ";
         assert!(!launchd_needs_lwcr_reload(healthy));
         assert!(launchd_job_is_running(healthy));
+        assert_eq!(launchd_job_pid(healthy), Some(7897));
 
         let other_exit = "\
 \tstate = not running
@@ -518,6 +561,16 @@ mod tests {
         );
         assert_eq!(launch_agent_home(&plist), Some(PathBuf::from("/Users/igor/.layr")));
 
+        let both = serde_json::json!({
+            "Label": "ws.layr.both",
+            "Program": "/usr/local/bin/layr",
+            "ProgramArguments": ["layr-argv0", "--home", "/srv/layr-arg"]
+        });
+        assert_eq!(
+            launch_agent_program(&both),
+            Some(("ws.layr.both".into(), PathBuf::from("/usr/local/bin/layr")))
+        );
+
         let env_only = serde_json::json!({
             "Label": "ws.layr.env",
             "Program": "/usr/local/bin/layr",
@@ -535,5 +588,6 @@ mod tests {
         });
         assert_eq!(launch_agent_home(&eq_flag), Some(PathBuf::from("/tmp/custom")));
         assert_eq!(launch_agent_program(&serde_json::json!({"Label": ""})), None);
+        assert_eq!(shell_quote("/Users/a b/c'd.plist"), "'/Users/a b/c'\\''d.plist'");
     }
 }

@@ -113,26 +113,71 @@ home=$(/usr/bin/dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | awk '
 [ -z "$home" ] || /bin/sh "$(dirname "$0")/user-layr.sh" "$user" "$home" /usr/local/bin/layr || true
 if info=$(launchctl print "gui/$uid/ws.layr.daemon" 2>/dev/null); then
     plist="$home/Library/LaunchAgents/ws.layr.daemon.plist"
-    needs_reload=0
+    needs_lwcr_reload() {
+        case "$1" in
+            *"needs LWCR update"*) return 0 ;;
+            *"job state = spawn failed"*)
+                case "$1" in *"last exit code = 78"*) return 0 ;; esac
+                ;;
+        esac
+        return 1
+    }
+    daemon_running=0
     case "$info" in
-        *"needs LWCR update"*|*"job state = spawn failed"*|*"last exit code = 78"*) needs_reload=1 ;;
+        *"	state = running"*|*"	job state = running"*) daemon_running=1 ;;
     esac
-    if [ "$needs_reload" -eq 0 ]; then
-        if ! launchctl kickstart -kp "gui/$uid/ws.layr.daemon" >/dev/null 2>&1; then
+    safe_to_restart=1
+    if [ "$daemon_running" -eq 1 ]; then
+        daemon_pid=$(printf '%s\n' "$info" | awk '$1 == "pid" && $2 == "=" { print $3; exit }')
+        daemon_home=$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments" "$plist" 2>/dev/null | awk '
+            next_arg { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 != "") { print; exit }; next_arg=0; next }
+            { line=$0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", line) }
+            line == "--home" { next_arg=1; next }
+            index(line, "--home=") == 1 { val=substr(line, 8); if (val != "") { print val; exit } }
+        ' || true)
+        [ -n "$daemon_home" ] || daemon_home=$(/usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:LAYR_HOME" "$plist" 2>/dev/null || true)
+        [ -n "$daemon_home" ] || daemon_home="$home/.layr"
+        host_out=$(launchctl asuser "$uid" sudo -u "$user" /usr/local/bin/layr --home "$daemon_home" host status 2>/dev/null || true)
+        case "$host_out" in
+            *"layr-host: RUNNING pid=${daemon_pid} "*"mounted=[]"*)
+                case "$host_out" in *"draining pid="*) safe_to_restart=0 ;; esac
+                ;;
+            *) safe_to_restart=0 ;;
+        esac
+        if [ "$safe_to_restart" -eq 0 ]; then
+            echo "layr: ws.layr.daemon (pid ${daemon_pid:-unknown}) has active mounts or uncertain state; skipping restart" >&2
+        fi
+    fi
+    if [ "$safe_to_restart" -eq 1 ]; then
+        needs_reload=0
+        if needs_lwcr_reload "$info"; then
+            needs_reload=1
+        elif ! launchctl kickstart -kp "gui/$uid/ws.layr.daemon" >/dev/null 2>&1; then
             needs_reload=1
         else
             post=$(launchctl print "gui/$uid/ws.layr.daemon" 2>/dev/null || true)
-            case "$post" in
-                *"needs LWCR update"*|*"job state = spawn failed"*|*"last exit code = 78"*) needs_reload=1 ;;
-            esac
+            needs_lwcr_reload "$post" && needs_reload=1
         fi
-    fi
-    if [ "$needs_reload" -eq 1 ] && [ -n "$home" ] && [ -f "$plist" ]; then
-        launchctl bootout "gui/$uid/ws.layr.daemon" >/dev/null 2>&1 || true
-        for _ in 1 2 3 4 5; do
-            sleep 1
-            launchctl bootstrap "gui/$uid" "$plist" >/dev/null 2>&1 && break
-        done
+        if [ "$needs_reload" -eq 1 ]; then
+            reloaded=0
+            if [ -n "$home" ] && [ -f "$plist" ]; then
+                launchctl bootout "gui/$uid/ws.layr.daemon" >/dev/null 2>&1 || true
+                for _ in 1 2 3 4 5; do
+                    sleep 1
+                    if launchctl bootstrap "gui/$uid" "$plist" >/dev/null 2>&1; then
+                        sleep 1
+                        post=$(launchctl print "gui/$uid/ws.layr.daemon" 2>/dev/null || true)
+                        if [ -n "$post" ] && ! needs_lwcr_reload "$post"; then
+                            reloaded=1
+                        fi
+                        break
+                    fi
+                done
+            fi
+            if [ "$reloaded" -eq 0 ]; then
+                echo "layr: failed to reload ws.layr.daemon; run: launchctl bootout gui/$uid/ws.layr.daemon && launchctl bootstrap gui/$uid '$plist'" >&2
+            fi
+        fi
     fi
 fi
 launchctl asuser "$uid" sudo -u "$user" /usr/bin/open -g /Applications/Layr.app || true
