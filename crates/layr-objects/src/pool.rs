@@ -801,7 +801,7 @@ impl ObjectPool {
                 Ok(self.get_git_object(oid)?.1.len() as u64)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if pack_err.is_none() && let Some(sz) = self.git_packs.size(oid)? { return Ok(sz); }
+                if pack_err.is_none() && let Ok(Some(sz)) = self.git_packs.size(oid) { return Ok(sz); }
                 Ok(self.get_git_object(oid)?.1.len() as u64)
             }
             Err(e) => Err(e.into()),

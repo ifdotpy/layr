@@ -318,12 +318,12 @@ impl TreeCache {
                     kind.as_str()
                 )));
             }
-            let sz = body.len() as u64;
-            if self.git_blob_sizes.read().unwrap().get(oid).copied() != Some(sz) {
-                self.git_blob_sizes.write().unwrap().insert(*oid, sz);
-            }
             Ok(body)
         })?;
+        let sz = arc.len() as u64;
+        if self.git_blob_sizes.read().unwrap().get(oid).copied() != Some(sz) {
+            self.git_blob_sizes.write().unwrap().insert(*oid, sz);
+        }
         Ok(arc)
     }
 
@@ -472,6 +472,38 @@ mod cost_contract_tests {
         assert_eq!((written, after.size), (2, 5));
         assert_eq!(vfs.read(attr.ino, 0, 16).unwrap(), b"help!");
         assert_eq!(cache.git_blob_sizes.read().unwrap().get(&blob_oid), Some(&5));
+
+        // 3. Prefetched chunk-cache hit also repairs a poisoned git_blob_sizes entry.
+        let blob2 = pool.put_git_object(GitObjKind::Blob, b"prefetched").unwrap();
+        cache.chunk_cache.insert(ChunkCacheKey::Git(blob2), Arc::new(b"prefetched".to_vec()));
+        cache.git_blob_sizes.write().unwrap().insert(blob2, 2);
+        let got = cache.read_git_blob_cached(&pool, &blob2).unwrap();
+        assert_eq!(got.as_slice(), b"prefetched");
+        assert_eq!(cache.git_blob_sizes.read().unwrap().get(&blob2), Some(&10));
+
+        // 4. Concurrent lower read with poisoned size racing copy-up + extend never shrinks upper size.
+        for round in 0..32u8 {
+            let b_data = format!("base-{round:02}");
+            let b_oid = pool.put_git_object(GitObjKind::Blob, b_data.as_bytes()).unwrap();
+            let t_raw = encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "r.txt".into(), oid: b_oid }]);
+            let t_oid = pool.put_git_object(GitObjKind::Tree, &t_raw).unwrap();
+            let c2 = Arc::new(TreeCache::new());
+            c2.git_blob_sizes.write().unwrap().insert(b_oid, 2);
+            let ldir = dir.join(format!("race-{round}"));
+            std::fs::create_dir_all(&ldir).unwrap();
+            let v = Arc::new(LineVfs::open(LineConfig::new(
+                "main", &ldir, pool.clone(), c2,
+                vec![LayerSpec::git("main", t_oid, 1_700_000_000)], 1_700_000_000,
+            )).unwrap());
+            let a = v.lookup(ROOT_INO, "r.txt").unwrap();
+            let vr = v.clone();
+            let reader = std::thread::spawn(move || { let _ = vr.read(a.ino, 0, 32); });
+            v.write_with_attr(a.ino, 5, b"-extended").unwrap();
+            reader.join().unwrap();
+            assert_eq!(v.getattr(a.ino).unwrap().size, 14);
+            v.write_with_attr(a.ino, 14, b"!").unwrap();
+            assert_eq!(v.read(a.ino, 0, 32).unwrap(), b"base--extended!");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

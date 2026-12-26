@@ -344,7 +344,15 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
                 let targetIno = isDot ? dir.ino : dir.parentIno
                 let attr = try withHandle { h in try fetchAttr(h, ino: targetIno) }
                 tableLock.lock()
-                let found = isDot ? dir : (items[targetIno] ?? rootItem)
+                let found: LayrFS2Item
+                if isDot {
+                    found = dir
+                } else if let existing = items[targetIno] {
+                    found = existing
+                } else {
+                    tableLock.unlock()
+                    throw fs_errorForPOSIXError(ESTALE)
+                }
                 let res = FSLookupItemResult(foundItem: found, itemName: name, itemAttributes: toAttributes(attr, parentIno: found.parentIno))
                 reply(res, nil)
                 tableLock.unlock()

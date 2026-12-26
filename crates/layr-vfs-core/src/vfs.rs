@@ -735,8 +735,11 @@ impl LineVfs {
         }
         let bytes = self.read_lower_blob(lower_ref.as_ref())?;
         let verified_len = bytes.len() as u64;
-        if !node.in_upper.load(Ordering::Acquire) && node.size.load(Ordering::Acquire) != verified_len {
-            node.size.store(verified_len, Ordering::Release);
+        if node.size.load(Ordering::Acquire) != verified_len && !node.in_upper.load(Ordering::Acquire) {
+            let _st = node.state.lock().unwrap();
+            if !node.in_upper.load(Ordering::Acquire) {
+                node.size.store(verified_len, Ordering::Release);
+            }
         }
         let attr = node.attr(self.uid, self.gid, &self.mtime_policy);
         let Ok(start) = usize::try_from(offset) else { return Ok((0, attr)); };
