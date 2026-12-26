@@ -168,8 +168,8 @@ if [ "$PACKAGE_APP" = "1" ]; then
         echo "error: unexpected extension CFBundleIdentifier: $APPEX_BID (expected dev.layr.fshost2.fs)" >&2
         exit 1
     fi
-    if [ "$SHORT_NAME" != "layrfs2" ]; then
-        echo "error: unexpected FSShortName: $SHORT_NAME (expected layrfs2)" >&2
+    if [ "$SHORT_NAME" != "layrfs" ]; then
+        echo "error: unexpected FSShortName: $SHORT_NAME (expected layrfs)" >&2
         exit 1
     fi
     if [ "$FS_NAME" != "LayrFS2" ]; then

@@ -16,7 +16,8 @@ pub enum VfsError {
     NotEmpty,
     InvalidInput(String),
     InvalidCookie,
-    InvalidVerifier,
+    /// The extended attribute does not exist (`ENOATTR`).
+    NoXattr,
     PermissionDenied,
     ReadOnly,
     CrossDevice,
@@ -37,7 +38,13 @@ impl VfsError {
             Self::NotDir => libc::ENOTDIR,
             Self::IsDir => libc::EISDIR,
             Self::NotEmpty => libc::ENOTEMPTY,
-            Self::InvalidInput(_) | Self::InvalidCookie | Self::InvalidVerifier => libc::EINVAL,
+            Self::InvalidInput(_) | Self::InvalidCookie => libc::EINVAL,
+            #[cfg(target_os = "linux")]
+            Self::NoXattr => libc::ENODATA,
+            #[cfg(all(unix, not(target_os = "linux")))]
+            Self::NoXattr => libc::ENOATTR,
+            #[cfg(not(unix))]
+            Self::NoXattr => libc::ENODATA,
             Self::PermissionDenied => libc::EACCES,
             Self::ReadOnly => libc::EROFS,
             Self::CrossDevice => libc::EXDEV,
@@ -58,7 +65,7 @@ impl fmt::Display for VfsError {
             Self::NotEmpty => f.write_str("directory not empty"),
             Self::InvalidInput(msg) => write!(f, "invalid argument: {msg}"),
             Self::InvalidCookie => f.write_str("invalid directory cookie"),
-            Self::InvalidVerifier => f.write_str("invalid directory verifier"),
+            Self::NoXattr => f.write_str("attribute not found"),
             Self::PermissionDenied => f.write_str("permission denied"),
             Self::ReadOnly => f.write_str("read-only filesystem"),
             Self::CrossDevice => f.write_str("cross-device link"),
@@ -506,4 +513,13 @@ pub fn current_uid_gid() -> (u32, u32) {
 #[cfg(not(unix))]
 pub fn current_uid_gid() -> (u32, u32) {
     (0, 0)
+}
+
+/// How `setxattr` treats an existing attribute (the FSKit `SetXattrPolicy` / `XATTR_*` flags).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XattrPolicy {
+    Set,
+    Create,
+    Replace,
+    Delete,
 }

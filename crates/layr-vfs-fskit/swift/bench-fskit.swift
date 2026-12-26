@@ -182,15 +182,12 @@ func vfsReadAllEntries(_ h: OpaquePointer, dirIno: UInt64, batchSize: Int = 128)
     var result: [LayrVfsDirEntry] = []
     var buf = [LayrVfsDirEntry](repeating: LayrVfsDirEntry(), count: batchSize)
     var cookie: UInt64 = 0
-    var verifier: UInt64 = 0
 
     while true {
-        var outVer: UInt64 = 0
         var outCount = 0
         var outEof: UInt8 = 0
-        let rc = layr_vfs_readdir(h, dirIno, cookie, verifier, &outVer, &buf, batchSize, &outCount, &outEof)
-        expectRC(rc, "layr_vfs_readdir(dirIno=\(dirIno), cookie=\(cookie))")
-        verifier = outVer
+        let rc = layr_vfs_readdir_v2(h, dirIno, cookie, &buf, batchSize, &outCount, &outEof)
+        expectRC(rc, "layr_vfs_readdir_v2(dirIno=\(dirIno), cookie=\(cookie))")
         for i in 0..<outCount {
             result.append(buf[i])
             cookie = buf[i].cookie

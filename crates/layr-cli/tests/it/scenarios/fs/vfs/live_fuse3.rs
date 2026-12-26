@@ -1,8 +1,9 @@
+#![cfg(target_os = "linux")]
+
 use std::fs;
 use std::process::Command;
 use crate::support::{assert_ok, layr_bin, layr_ok, run_layr, tmp_dir};
 
-#[cfg(target_os = "linux")]
 #[test]
 fn cli_live_host_fuse3_mount_checkpoint_fork_overlap_fsmonitor_and_run() {
     if !layr_testkit::Backend::Fuse.require_or_skip() {
@@ -91,8 +92,16 @@ fn cli_live_host_fuse3_mount_checkpoint_fork_overlap_fsmonitor_and_run() {
     fs::write(dir_b.join("src.txt"), "conflict-edit-in-live-b\n").unwrap();
     let st_a = layr_ok(&home, Some(&dir_a), &["status"]);
     assert!(st_a.contains("live-b"), "overlap radar must detect live-b: {st_a}");
-    let fsm_a = layr_ok(&home, Some(&dir_a), &["fsmonitor", "2", "0"]);
-    assert!(fsm_a.contains("src.txt"), "fsmonitor must report src.txt: {fsm_a:?}");
+    let fsm = |token: &str| layr_ok(&home, Some(&dir_a), &["fsmonitor", "2", token]);
+    // A token the host did not issue gets `/`: Git checks every file.
+    let fresh = fsm("0");
+    let (position, rest) = fresh.split_once('\0').unwrap();
+    assert_eq!(rest, "/\0", "a token outside the host's generation must get `/`: {fresh:?}");
+    // From the host's own position, only the paths written since: the same bytes again count.
+    fs::write(dir_a.join("src.txt"), "edited-in-live-fuse3\n").unwrap();
+    let fsm_a = fsm(position);
+    let paths: Vec<&str> = fsm_a.split('\0').skip(1).collect();
+    assert!(paths.contains(&"src.txt") && !paths.contains(&"/"), "fsmonitor must report src.txt: {fsm_a:?}");
 
     // 6. Instant CoW FUSE3 fork preserves dirty upper edits!
     fs::write(dir_a.join("target/live.o"), "parent build").unwrap();

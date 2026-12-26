@@ -681,12 +681,18 @@ impl ObjectPool {
 
     /// Store a canonical Git object (`Layer("main")` ONLY) in `objects/git/<xx>/<sha1>`.
     pub fn put_git_object(&self, kind: GitObjKind, body: &[u8]) -> Result<GitOid> {
-        let (oid, compressed) = encode_loose_git(kind, body)?;
+        // Hash first: an object already stored needs no compression.
+        let oid = crate::git_codec::git_hash(kind, body);
         if self.freshen_packed_git(&oid)? {
             crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
             return Ok(oid);
         }
         let path = self.git_path(&oid);
+        if is_valid_existing_file(&path, MIN_GIT_OBJECT_LEN) && touch_mtime(&path) {
+            crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
+            return Ok(oid);
+        }
+        let (_, compressed) = encode_loose_git(kind, body)?;
         self.atomic_write(&path, &compressed, false, MIN_GIT_OBJECT_LEN)?;
         Ok(oid)
     }

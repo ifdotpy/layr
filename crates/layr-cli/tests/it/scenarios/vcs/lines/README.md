@@ -15,6 +15,7 @@
 |---|---|---|
 | `amend_guard` | `amend_refuses_to_rewrite_held_history` | #496: `--amend` (also as `layr commit --amend`) refuses with exit 2 when the head is |
 | `amend_guard` | `amend_without_message_preserves_multiline_body_and_trailers` | `snap --amend` without `-m` preserves full multiline messages, trailers, and Change-IDs across paths, deleted dirs, and layers. |
+| `apple_double` | `snap_skips_apple_double_sidecars_but_commits_files_named_like_them` | snap skips apple double sidecars but commits files named like them |
 | `archive` | `archive_and_restore_are_byte_identical_and_gc_keeps_archived_history` | Archive and restore a clean line and a dirty line (modified, untracked, ignored, staged, |
 | `archive` | `archive_policy_is_dry_run_by_default_and_fails_closed` | The policy archives an aged line from `sys sweep`, keeps a line whose only recent change is a |
 | `archive` | `archive_refuses_lines_it_cannot_move_safely` | Archive refuses `main`, attached folders, pending updates, legacy FSKit views, linked Git |
@@ -24,6 +25,7 @@
 | `archive` | `sweepers_leave_a_project_from_a_newer_layr_alone` | A project database written by a newer Layr may hold roots this binary cannot read. Every |
 | `archive` | `tracked_layr_toml_cannot_set_the_archive_policy` | `[lines]` is project-local: a tracked layr.toml cannot set it, even with no local file. |
 | `archive` | `undo_is_refused_while_archived_and_works_after_restore` | `undo` refuses while the line it would bring back is archived and works again after restore. |
+| `case_rename` | `case_only_rename_is_reported_and_committed` | case only rename is reported and committed |
 | `cost_contracts` | `clean_merge_scales_as_o_changed_not_o_tree` | Clean 3-way `merge` scales in O(changed) objects and transactions, independent of tree size |
 | `cost_contracts` | `clean_status_reads_zero_file_contents_after_stat_cache_warm` | Clean `status` on a warmed workspace reads zero file contents and writes zero objects or txns. |
 | `cost_contracts` | `diff_working_and_rev_scale_as_o_changed_not_o_tree` | Clean `diff`, 1-file dirty `diff`, and revision `diff @^..@` scale as O(dirty/changed), not O(tree). |

@@ -18,6 +18,16 @@ extern "C" {
 #define LAYR_VFS_LINES_DIR_INO    2ull
 #define LAYR_VFS_RUNS_DIR_INO     3ull
 
+/* Smallest cookie of a directory entry; 1 to 15 are free for adapter entries (`.` = 1, `..` = 2). */
+#define LAYR_VFS_FIRST_ENTRY_COOKIE 16ull
+
+/*
+ * C ABI version. Bumped on every incompatible change (2: stateless readdir_v2, xattrs,
+ * set_open_for_write). Check layr_vfs_abi_version() == LAYR_VFS_ABI_VERSION before use.
+ */
+#define LAYR_VFS_ABI_VERSION 2u
+uint32_t layr_vfs_abi_version(void);
+
 /* Maximum UTF-8 filename buffer size in LayrVfsDirEntry (255 bytes + NUL). */
 #define LAYR_VFS_MAX_NAME_LEN 256u
 
@@ -26,6 +36,14 @@ extern "C" {
 #define LAYR_VFS_SETATTR_SIZE  (1u << 1)
 #define LAYR_VFS_SETATTR_MTIME (1u << 2)
 #define LAYR_VFS_SETATTR_ATIME (1u << 3)
+
+/* Policies for layr_vfs_setxattr (the values of FSKit's FSSetXattrPolicy). */
+#define LAYR_VFS_XATTR_SET     0u
+#define LAYR_VFS_XATTR_CREATE  1u
+#define LAYR_VFS_XATTR_REPLACE 2u
+#define LAYR_VFS_XATTR_DELETE  3u
+/* Largest extended attribute value (layr-vfs-core XATTR_MAX_VALUE_LEN). */
+#define LAYR_VFS_XATTR_MAX_VALUE_LEN 65536u
 
 /* Optional flags for layr_vfs_rename. */
 #define LAYR_VFS_RENAME_NOREPLACE (1u << 0)
@@ -52,7 +70,7 @@ typedef struct LayrVfsAttr {
     int64_t  atime_sec;
 } LayrVfsAttr;
 
-/* Single directory entry returned by layr_vfs_readdir. */
+/* Single directory entry returned by layr_vfs_readdir_v2. */
 typedef struct LayrVfsDirEntry {
     uint64_t ino;
     uint64_t cookie;      /* Next cursor position immediately after this entry */
@@ -170,22 +188,33 @@ int layr_vfs_setattr(
     LayrVfsAttr *out_attr);
 
 /*
- * Stable paginated directory enumeration.
+ * Paginated directory enumeration with stateless cookies.
  *
- * Pass cookie = 0, verifier = 0 to start a new enumeration snapshot. On continuation
- * calls pass the previous entry's cookie and the returned `out_verifier`.
- * Returns -ESTALE if the verifier is stale/evicted and -EINVAL if the cookie is invalid.
+ * Pass cookie = 0 to start, then the cookie of the last entry you used. Any cookie that a
+ * previous call returned resumes from the current listing: no cursor state, no verifier.
+ * Entry cookies are >= LAYR_VFS_FIRST_ENTRY_COOKIE, so smaller values are free for `.` and `..`.
+ * Returns -EINVAL for a cookie this library never produced.
  */
-int layr_vfs_readdir(
+int layr_vfs_readdir_v2(
     LayrProjectVfsHandle *handle,
     uint64_t dir_ino,
     uint64_t cookie,
-    uint64_t verifier,
-    uint64_t *out_verifier,
     LayrVfsDirEntry *out_entries,
     size_t max_entries,
     size_t *out_count,
     uint8_t *out_eof);
+
+/*
+ * Extended attributes. They are metadata kept in memory for the life of the mount: not
+ * committed, not journaled, and they do not mark a file dirty. get/list return -ERANGE with
+ * *out_len set when buf is too small (pass buf_len = 0 to ask for the size); a missing
+ * attribute is -ENOATTR. list returns the names, each followed by a NUL byte.
+ */
+int layr_vfs_getxattr(LayrProjectVfsHandle *handle, uint64_t ino, const char *name, size_t name_len,
+                      uint8_t *buf, size_t buf_len, size_t *out_len);
+int layr_vfs_listxattr(LayrProjectVfsHandle *handle, uint64_t ino, uint8_t *buf, size_t buf_len, size_t *out_len);
+int layr_vfs_setxattr(LayrProjectVfsHandle *handle, uint64_t ino, const char *name, size_t name_len,
+                      const uint8_t *value, size_t value_len, uint32_t policy);
 
 int layr_vfs_read(
     LayrProjectVfsHandle *handle,
@@ -256,6 +285,16 @@ int layr_vfs_readlink(
     char *buf,
     size_t buf_len,
     size_t *out_len);
+
+/*
+ * Writable opens. FSKit reports open modes per item: call with open = 1 when an item gains
+ * write access and open = 0 when it loses it (calls that do not change the state do nothing,
+ * so a close may always pass 0 when write access is gone). While an item is open for writing
+ * its path is in every change answer, so a write through a shared mapping that the kernel has
+ * not flushed yet is never missed by status, snap or Git. Opening obeys the line's write
+ * policy: -EROFS on a read-only path, -EISDIR on a directory.
+ */
+int layr_vfs_set_open_for_write(LayrProjectVfsHandle *handle, uint64_t ino, uint8_t open);
 
 int layr_vfs_reclaim(
     LayrProjectVfsHandle *handle,

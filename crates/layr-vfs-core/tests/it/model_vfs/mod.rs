@@ -62,7 +62,7 @@ fn open_vfs(pool: &ObjectPool, state_dir: &Path) -> LineVfs {
 
 fn read_all_files(vfs: &LineVfs) -> BTreeMap<String, Vec<u8>> {
     let mut actual = BTreeMap::new();
-    let page = vfs.readdir(ROOT_INO, 0, 0, 1024).expect("readdir root");
+    let page = vfs.readdir(ROOT_INO, 0, 1024).expect("readdir root");
     for e in page.entries {
         if e.name == "." || e.name == ".." {
             continue;

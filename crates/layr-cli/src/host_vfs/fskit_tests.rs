@@ -58,6 +58,106 @@ fn setup() -> Result<(Repo, CliCtx, MountLineRequest)> {
     Ok((repo, ctx, req))
 }
 
+fn reply_json(mut stream: impl std::io::Read + std::io::Write, route: &str, body: serde_json::Value) {
+    use std::io::{BufRead, BufReader};
+    let mut lines = BufReader::new(&mut stream).lines().map(|line| line.unwrap());
+    assert!(lines.next().unwrap().starts_with(route));
+    for line in lines { if line.is_empty() { break; } }
+    let body = body.to_string();
+    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+}
+
+fn control_reply(repo: &Repo, route: &'static str, body: serde_json::Value) -> Result<std::thread::JoinHandle<()>> {
+    let sock = fskit_sock_path(&repo.home, &repo.project);
+    let listener = std::os::unix::net::UnixListener::bind(&sock)?;
+    Ok(std::thread::spawn(move || {
+        reply_json(listener.accept().unwrap().0, route, body);
+        fs::remove_file(sock).unwrap();
+    }))
+}
+
+#[test]
+fn who_else_ignores_only_untrusted_predecessors() -> Result<()> {
+    let (repo, _, _) = setup()?;
+    let host = |name: &'static str, tracks: bool| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let state = serde_json::json!({
+            "pid": std::process::id(), "listen_addr": addr, "control_addr": addr,
+            "vfs_backend": "linux-fuse3", "uring_available": false, "started_at": 0,
+        });
+        let server = std::thread::spawn(move || {
+            reply_json(listener.accept().unwrap().0, "GET /_host/who-else?project=p&path=a ", serde_json::json!({
+                "covered_lines": [name], "dirty_lines": [name], "tracks_writable_opens": tracks,
+            }));
+        });
+        (state, server)
+    };
+    for tracks in [false, true] {
+        let (mut current, server) = host("new", true);
+        let (old, predecessor) = host("old", tracks);
+        current["predecessor"] = old;
+        fs::write(repo.home.join("host.json"), current.to_string())?;
+        let live = host_try_who_else(&repo.home, "p", "a").unwrap();
+        server.join().unwrap();
+        predecessor.join().unwrap();
+        assert_eq!(live.get("new"), Some(&true));
+        assert_eq!(live.get("old"), tracks.then_some(&true));
+    }
+    fs::remove_dir_all(&repo.home)?;
+    Ok(())
+}
+
+fn register_unmounted_line(repo: &Repo, name: &str) -> Result<layr_core::LineRecord> {
+    let mut line = repo.get_line("old")?.unwrap();
+    line.name = name.into();
+    line.path = repo.project_dir.join("lines").join(name).display().to_string();
+    line.storage_id = Some(Repo::new_line_storage_id());
+    line.mount_kind = "fuse".into();
+    line.attached_ref = Some(format!("refs/heads/{name}"));
+    fs::create_dir(&line.path)?;
+    repo.prepare_fuse_git(&line)?;
+    repo.register_fuse_line(&line)?;
+    Ok(line)
+}
+
+#[test]
+fn who_else_requires_writable_open_tracking_for_coverage() -> Result<()> {
+    let (repo, _, _) = setup()?;
+    let line = register_unmounted_line(&repo, "live")?;
+    let mut body = serde_json::json!({
+        "covered_lines": ["live"], "dirty_lines": [], "lower_by_line": {"live": repo.line_head_trees(&line)?},
+    });
+    for tracks in [None, Some(false), Some(true)] {
+        if let Some(value) = tracks { body["tracks_writable_opens"] = value.into(); }
+        let server = control_reply(&repo, "GET /_host/who-else?path=a ", body.clone())?;
+        let live = host_try_who_else_verified(&repo, "a");
+        server.join().unwrap();
+        let report = repo.who_else("main", "a", live.as_ref())?;
+        if tracks == Some(true) {
+            assert_eq!(live.unwrap().get("live"), Some(&false));
+            assert!(report.uncovered_lines.is_empty());
+        } else {
+            assert!(live.is_none(), "{live:?}");
+            assert_eq!(report.uncovered_lines, ["live"]);
+        }
+    }
+    fs::remove_dir_all(&repo.home)?;
+    Ok(())
+}
+
+#[test]
+fn legacy_native_checkpoint_requires_writable_open_tracking() -> Result<()> {
+    let (repo, ctx, req) = setup()?;
+    write_macos_fskit_manifest(&repo.home, &req, || Ok(()))?;
+    let server = control_reply(&repo, "GET /_host/fsmonitor?", serde_json::json!({"token":"layr:1:1", "paths":[], "dirty_paths":[]}))?;
+    let result = cmd_vcs::execute_checkpoint_save(&ctx, None);
+    server.join().unwrap();
+    assert!(result.unwrap_err().to_string().contains("does not track files open for writing"));
+    fs::remove_dir_all(&repo.home)?;
+    Ok(())
+}
+
 #[test]
 fn stale_project_control_does_not_block_independent_native_lines() -> Result<()> {
     let (repo, ctx, req) = setup()?;
@@ -82,15 +182,7 @@ fn stale_project_control_does_not_block_independent_native_lines() -> Result<()>
 #[test]
 fn crashed_linux_host_does_not_prevent_forced_close() -> Result<()> {
     let (repo, ctx, _) = setup()?;
-    let mut line = repo.get_line("old")?.unwrap();
-    line.name = "offline".into();
-    line.path = repo.project_dir.join("lines/offline").display().to_string();
-    line.storage_id = Some(Repo::new_line_storage_id());
-    line.mount_kind = "fuse".into();
-    fs::create_dir(&line.path)?;
-    line.attached_ref = Some("refs/heads/offline".into());
-    repo.prepare_fuse_git(&line)?;
-    repo.register_fuse_line(&line)?;
+    register_unmounted_line(&repo, "offline")?;
     fs::write(repo.home.join("host.json"), serde_json::json!({
         "pid": 1, "listen_addr": "127.0.0.1:0", "control_addr": "127.0.0.1:0",
         "vfs_backend": "linux-fuse3", "uring_available": false, "started_at": 0,

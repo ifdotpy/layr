@@ -269,7 +269,7 @@ impl FsMonitorLog {
         tick
     }
 
-    #[cfg(test)]
+    /// Record mutations to many paths at one clock tick.
     pub fn record_changes<I, S>(&self, paths: I) -> u64
     where
         I: IntoIterator<Item = S>,
@@ -334,7 +334,8 @@ impl FsMonitorLog {
     }
 
     /// Git `fsmonitor--daemon` / hook v2 string token wrapper (`"layr:<gen>:<clock>"`).
-    /// `"0"` asks for every recorded path. Legacy `"layr:<clock>"` tokens, tokens from another mount
+    /// `"0"` asks for every recorded path, without `/`: only layr itself sends it (`layr git
+    /// fsmonitor` gives Git `/` for any token that is not a position of this generation). Legacy `"layr:<clock>"` tokens, tokens from another mount
     /// generation and tokens older than a reset also get Git's trivial response `/` (everything may
     /// have changed), so a restarted or reset mount never answers for an interval it lost.
     pub fn fsmonitor_query_v2(&self, token: &str) -> (String, Vec<String>) {

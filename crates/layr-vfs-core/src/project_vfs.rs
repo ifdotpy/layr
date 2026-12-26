@@ -13,7 +13,7 @@ use crate::overlap::OverlapRegistry;
 use crate::readdir::{DirEntry, ReaddirCache, ReaddirPage, DEFAULT_READDIR_CACHE_CAPACITY};
 use crate::tree_cache::TreeCache;
 use crate::types::{
-    current_uid_gid, FileAttr, FileType, SetAttr, StatFs, VfsError, VfsResult, ROOT_INO,
+    current_uid_gid, FileAttr, FileType, SetAttr, StatFs, VfsError, VfsResult, XattrPolicy, ROOT_INO,
 };
 use crate::vfs::LineVfs;
 use std::collections::{BTreeMap, HashMap};
@@ -48,6 +48,8 @@ struct ProjectMounts {
     lines: BTreeMap<String, MountedChild>,
     runs: BTreeMap<String, MountedChild>,
     by_mount_id: HashMap<u32, Arc<LineVfs>>,
+    /// Bumped on every add or remove; keys the cached listings of `lines/` and `runs/`.
+    version: u64,
 }
 
 /// Single virtual volume per project exposing `lines/*` and `runs/*`.
@@ -86,6 +88,7 @@ impl ProjectVfs {
                 lines: BTreeMap::new(),
                 runs: BTreeMap::new(),
                 by_mount_id: HashMap::new(),
+                version: 0,
             }),
             next_mount_id: AtomicU32::new(1),
             readdir_cache: ReaddirCache::new(DEFAULT_READDIR_CACHE_CAPACITY),
@@ -130,6 +133,7 @@ impl ProjectVfs {
         vfs.attach_overlap_registry(self.overlap_registry.clone());
         g.by_mount_id.insert(mount_id, vfs.clone());
         g.lines.insert(name, MountedChild { mount_id, vfs });
+        g.version += 1;
         Ok(encode_global_ino(mount_id, ROOT_INO))
     }
 
@@ -150,6 +154,7 @@ impl ProjectVfs {
         }
         let removed = if let Some(child) = g.lines.remove(name) {
             g.by_mount_id.remove(&child.mount_id);
+            g.version += 1;
             child.vfs.mark_closed_and_unmount();
             Some(child.vfs)
         } else {
@@ -186,6 +191,7 @@ impl ProjectVfs {
         }
         g.by_mount_id.insert(mount_id, vfs.clone());
         g.runs.insert(id, MountedChild { mount_id, vfs });
+        g.version += 1;
         Ok(encode_global_ino(mount_id, ROOT_INO))
     }
 
@@ -194,6 +200,7 @@ impl ProjectVfs {
         let mut g = self.mounts.write().unwrap();
         let removed = if let Some(child) = g.runs.remove(id) {
             g.by_mount_id.remove(&child.mount_id);
+            g.version += 1;
             child.vfs.mark_closed_and_unmount();
             Some(child.vfs)
         } else {
@@ -251,6 +258,7 @@ impl ProjectVfs {
             let mut g = self.mounts.write().unwrap();
             g.lines.clear();
             g.runs.clear();
+            g.version += 1;
             g.by_mount_id.drain().map(|(_, v)| v).collect()
         };
         self.readdir_cache.clear();
@@ -330,19 +338,12 @@ impl ProjectVfs {
         self.route_attr(ino, VfsError::ReadOnly, |vfs, l| vfs.setattr(l, attr))
     }
 
-    pub fn readdir(
-        &self,
-        dir_ino: u64,
-        cookie: u64,
-        verifier: u64,
-        max_entries: usize,
-    ) -> VfsResult<ReaddirPage> {
+    pub fn readdir(&self, dir_ino: u64, cookie: u64, max_entries: usize) -> VfsResult<ReaddirPage> {
         let (mount_id, local_dir) = decode_global_ino(dir_ino);
         if mount_id == 0 {
-            if cookie > 0 {
-                return self.readdir_cache.continue_read(local_dir, cookie, verifier, max_entries);
-            }
-            let entries = match local_dir {
+            // The synthetic directories change only when a line or run is added or removed.
+            let version = self.mounts.read().unwrap().version;
+            return self.readdir_cache.page((local_dir, 0, version), cookie, max_entries, || Ok(match local_dir {
                 PROJECT_ROOT_INO => vec![
                     DirEntry { ino: LINES_DIR_INO, kind: FileType::Directory, name: "lines".into(), cookie: 0 },
                     DirEntry { ino: RUNS_DIR_INO, kind: FileType::Directory, name: "runs".into(), cookie: 0 },
@@ -350,11 +351,10 @@ impl ProjectVfs {
                 LINES_DIR_INO => Self::readdir_mounted_children(&self.mounts.read().unwrap().lines),
                 RUNS_DIR_INO => Self::readdir_mounted_children(&self.mounts.read().unwrap().runs),
                 _ => return Err(VfsError::NotFound),
-            };
-            return self.readdir_cache.start(local_dir, entries, max_entries);
+            }));
         }
 
-        let mut page = self.get_mount(mount_id)?.readdir(local_dir, cookie, verifier, max_entries)?;
+        let mut page = self.get_mount(mount_id)?.readdir(local_dir, cookie, max_entries)?;
         for entry in &mut page.entries {
             entry.ino = encode_global_ino(mount_id, entry.ino);
         }
@@ -409,6 +409,39 @@ impl ProjectVfs {
     pub fn readlink(&self, ino: u64) -> VfsResult<String> {
         let (_, local_ino, vfs) = self.route_mount(ino, VfsError::InvalidInput("not a symlink".into()))?;
         vfs.readlink(local_ino)
+    }
+
+    /// The error for an attribute call on a synthetic directory, or `NotFound` for an inode that
+    /// is not one.
+    fn synthetic_dir(ino: u64, err: VfsError) -> VfsError {
+        if matches!(ino, PROJECT_ROOT_INO | LINES_DIR_INO | RUNS_DIR_INO) { err } else { VfsError::NotFound }
+    }
+
+    pub fn getxattr(&self, ino: u64, name: &str) -> VfsResult<Vec<u8>> {
+        let (_, local_ino, vfs) = self.route_mount(ino, Self::synthetic_dir(ino, VfsError::NoXattr))?;
+        vfs.getxattr(local_ino, name)
+    }
+
+    /// The synthetic project directories have no attributes and accept none.
+    pub fn listxattr(&self, ino: u64) -> VfsResult<Vec<String>> {
+        match self.route_mount(ino, Self::synthetic_dir(ino, VfsError::NoXattr)) {
+            Ok((_, local_ino, vfs)) => vfs.listxattr(local_ino),
+            Err(VfsError::NoXattr) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn setxattr(&self, ino: u64, name: &str, value: Option<&[u8]>, policy: XattrPolicy) -> VfsResult<()> {
+        let (_, local_ino, vfs) = self.route_mount(ino, Self::synthetic_dir(ino, VfsError::ReadOnly))?;
+        vfs.setxattr(local_ino, name, value, policy)
+    }
+
+    /// Whether an FSKit item holds `ino` open for writing (see [`LineVfs::set_open_for_write`]).
+    /// While it does, the file is in every change answer, so a write through a shared mapping
+    /// that has not reached `write` yet is never missed by `status`, `snap` or Git.
+    pub fn set_open_for_write(&self, ino: u64, open: bool) -> VfsResult<()> {
+        let (_, local_ino, vfs) = self.route_mount(ino, Self::synthetic_dir(ino, VfsError::IsDir))?;
+        vfs.set_open_for_write(local_ino, open)
     }
 
     pub fn forget(&self, ino: u64, nlookup: u64) {

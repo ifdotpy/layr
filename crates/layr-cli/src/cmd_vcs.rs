@@ -72,15 +72,27 @@ pub fn query_status(ctx: &CliCtx) -> Result<(String, layr_api::StatusReport)> {
 pub fn query_status_opts(ctx: &CliCtx, all_overlaps: bool) -> Result<(String, layr_api::StatusReport)> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
-    let own = repo.get_line(&line)?.filter(|l| l.mount_kind == "fuse").and_then(|_| host_try_fsmonitor(&ctx.home, &repo.project, &line, "0"))
-        .and_then(|fm| Some(layr_core::LiveLower { trees: fm.lower?, dirty: fm.dirty_paths?.into_iter().collect() }));
+    let is_live = repo.get_line(&line)?.is_some_and(|l| l.mount_kind == "fuse");
+    let (own, own_gap) = if !is_live { (None, None) } else {
+        match host_try_fsmonitor(&ctx.home, &repo.project, &line, "0").map(|fm| fm.live_lower()) {
+            None => (None, Some("the LayrFS host did not answer for this line".to_owned())),
+            Some(Ok((trees, dirty))) => (Some(layr_core::LiveLower { trees, dirty: dirty.into_iter().collect() }), None),
+            Some(Err(reason)) => (None, Some(reason)),
+        }
+    };
+    // One request for every live sibling on an FSKit volume; a FUSE host answers per line. Sent
+    // only when the radar asks: a clean line has no path to check.
+    let all_live = std::cell::OnceCell::new();
     let mut st = repo.status_with_options(&line, all_overlaps, |name| {
         let lr = repo.get_line(name).ok().flatten()?;
-        let fm = host_try_fsmonitor(&ctx.home, &repo.project, name, "0")?;
-        let lower = fm.lower.as_ref()?;
-        if repo.line_head_trees(&lr).ok().as_ref() != Some(lower) { return None; }
-        Some(fm.dirty_paths?.into_iter().collect())
+        let (lower, dirty) = match all_live.get_or_init(|| crate::host_vfs::fskit_live_dirty_all(&ctx.home, &repo.project)) {
+            Some(all) => { let d = all.get(name)?; (d.lower.clone(), d.dirty_paths.clone()) }
+            None => host_try_fsmonitor(&ctx.home, &repo.project, name, "0")?.live_lower().ok()?,
+        };
+        if repo.line_head_trees(&lr).ok().as_ref() != Some(&lower) { return None; }
+        Some(dirty.into_iter().collect())
     }, own)?;
+    if let (Some(reason), Some(gap)) = (st.full_scan_reason.as_mut(), own_gap) { *reason = gap; }
 
     if let Some(lr) = repo.get_line(&line)? {
         if lr.mount_kind == "native" { check_native_view(&repo, &lr)?; }
@@ -262,6 +274,7 @@ pub fn cmd_status(ctx: &CliCtx, paths: Vec<String>, all_overlaps: bool) -> Resul
         }
     }
     if !st.uncovered_lines.is_empty() { println!("Incomplete working-file coverage: {}", st.uncovered_lines.join(", ")); }
+    if let Some(reason) = &st.full_scan_reason { eprintln!("layr: read every file of this live line: {reason}"); }
     if !st.next.is_empty() { println!("Next:    {}", st.next.join("  |  ")); }
     Ok(())
 }
@@ -389,10 +402,19 @@ fn execute_commit_with_prev(
     let pre_line = repo.get_line(line)?;
     let prev_heads = pre_line.as_ref().map(|l| l.layer_heads.clone()).unwrap_or_default();
     let is_fuse = pre_line.as_ref().is_some_and(|l| l.mount_kind == "fuse");
-    if is_fuse && host_try_fsmonitor(&ctx.home, &repo.project, line, "0").is_none() {
-        bail!("line '{line}' is an offline LayrFS line; start `layr host` before snapping");
+    let mut opts = opts;
+    if is_fuse {
+        let Some(fm) = host_try_fsmonitor(&ctx.home, &repo.project, line, "0") else {
+            bail!("line '{line}' is an offline LayrFS line; start `layr host` before snapping");
+        };
+        match fm.live_lower() {
+            Ok((trees, dirty)) => opts.live = Some(layr_core::LiveLower { trees, dirty: dirty.into_iter().collect() }),
+            Err(reason) => eprintln!("layr: read every file of this live line: {reason}"),
+        }
     }
     if let Some(lr) = &pre_line && !is_fuse { check_native_view(repo, lr)?; }
+    // Say why every file is read, as `status` does, instead of falling back without a word.
+    opts.full_scan_notice = Some(|reason| eprintln!("layr: read every file of this live line: {reason}"));
     let commits = repo.commit_unlocked(line, opts)?;
     if is_fuse
         && let Ok(Some(updated_line)) = repo.get_line(line) {
@@ -1379,6 +1401,7 @@ fn check_native_view(repo: &Repo, line: &layr_core::LineRecord) -> Result<Option
         check_offline_state(repo, line)?;
         return Ok(None);
     };
+    fm.require_writable_open_tracking()?;
     if !fm.dirty_paths.unwrap_or(fm.paths).is_empty() {
         bail!("line '{}' has unsaved FSKit edits, copy them out of the volume first", line.name);
     }
@@ -1522,6 +1545,16 @@ pub fn cmd_line_delete(
     Ok(())
 }
 
+/// Git in a live line asks the LayrFS host what changed (`layr git fsmonitor`, ADR-0005 § 6)
+/// instead of stating every file, and keeps an untracked cache so it rereads only the directories
+/// the host reports.
+fn configure_live_git_fsmonitor(repo: &Repo, git_dir: &Path, line: &str) -> Result<String> {
+    let exe = std::env::current_exe().context("locate the layr binary for core.fsmonitor")?;
+    let hook = layr_core::git::live_fsmonitor_hook(&exe, &repo.home, &repo.project, line)?;
+    layr_core::git::configure_live_monitor(git_dir, &hook)?;
+    Ok(hook)
+}
+
 fn create_live_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, String>,
     source: Option<&layr_core::LineRecord>, mounts: &[String], write_policy: layr_vfs_core::WritePolicy,
     volume: Option<PathBuf>,
@@ -1549,6 +1582,7 @@ fn create_live_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, Str
     let head = line.layer_heads.get("main").map(String::as_str);
     let git = repo.prepare_fuse_git(&line)?;
     owned.0.push(git.clone());
+    let hook = configure_live_git_fsmonitor(repo, &git, &line.name)?;
     let cache_existed = repo.project_dir.join("caches").join(&line.name).symlink_metadata().is_ok();
     let mut warm = layr_cache::store::prepare_fuse_caches(repo, &line.name, &mount, head, now_unix(), mounts, source)?;
     let mut managed_links = std::mem::take(&mut warm.managed_links);
@@ -1606,6 +1640,17 @@ fn create_live_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, Str
         return Err(e);
     }
     owned.disarm();
+    // The new line's files are its head tree, which the index holds: Git may trust every entry
+    // until the host reports a write. Without this the first `git status` reads every file.
+    let written = || host_try_fsmonitor(&repo.home, &repo.project, &line.name, "0").and_then(|r| r.git_changes()).map(|(_, p)| p)
+        .context("the LayrFS host did not list the line's writes, or does not track files open for writing");
+    match layr_core::git::mark_index_fsmonitor_valid(Path::new(&line.path), &git, &hook, written) {
+        Ok(None) => {}
+        Ok(Some(why)) => eprintln!("warning: Git will check every file of '{}' once: {why}", line.name),
+        Err(e) => bail!("line '{}' was created, but its Git index may trust changed files: {e:#}\n\
+            fix it with: git -C '{}' ls-files -z | git -C '{}' update-index -z --no-fsmonitor-valid --stdin",
+            line.name, line.path, line.path),
+    }
     let mut caches = warm.reports.iter().map(|r| (r.cache_name.clone(), crate::cmd_collab::cache_outcome(r))).collect();
     crate::cmd_collab::report_missing(&mut caches, mounts);
     Ok(CreatedLine { line, caches })
@@ -2169,32 +2214,42 @@ pub fn cmd_watch(ctx: &CliCtx, once: bool, interval_ms: u64) -> Result<()> {
     Ok(())
 }
 
+/// The token `layr git fsmonitor` gives Git when the host does not answer. It is not a change log
+/// position, so the next query always gets Git's `/` (check every file).
+const OFFLINE_FSMONITOR_TOKEN: &str = "layr:offline";
+
 /// Git `core.fsmonitor` v2 protocol hook (`ADR-0005`):
 /// prints `<new_token>\0<changed_path_1>\0<changed_path_2>\0` to stdout.
 pub fn cmd_fsmonitor(ctx: &CliCtx, _version: u32, token: String) -> Result<()> {
+    if ctx.json { bail!("`git fsmonitor` answers in Git's hook protocol and has no JSON output"); }
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
-    let (new_token, paths) = if let Some(live) = host_try_fsmonitor(&ctx.home, &repo.project, &line, &token) {
-        // On generation mismatch (remount/restart), emit Git's `/` full-invalidation marker.
-        let req_gen = token.trim().strip_prefix("layr:").and_then(|r| r.split_once(':')).map(|(g, _)| g);
-        let cur_gen = live.token.strip_prefix("layr:").and_then(|r| r.split_once(':')).map(|(g, _)| g);
-        let paths = if !token.trim().is_empty() && token.trim() != "0" && req_gen != cur_gen {
-            vec!["/".into()]
-        } else {
-            live.paths
-        };
-        (live.token, paths)
-    } else {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        let changes = repo.workspace_changes(&line)?;
-        (now.as_nanos().to_string(), changes.into_values().flatten().map(|e| e.path).collect())
-    };
+    let live = host_try_fsmonitor(&ctx.home, &repo.project, &line, &token).and_then(|r| r.git_changes());
+    if live.is_none() {
+        eprintln!("{}", layr_core::git::FSMONITOR_OFFLINE_NOTICE);
+    }
+    let (new_token, paths) = git_fsmonitor_answer(&token, live);
     crate::output(|out| {
         write!(out, "{new_token}\0")?;
         for p in paths { write!(out, "{p}\0")?; }
         out.flush()
     });
     Ok(())
+}
+
+/// What Git gets for its `token`, given the host's answer `(new_token, paths)`.
+///
+/// The host lists changes only for a position of its current generation. Any other token Git
+/// holds (empty, `"0"`, the offline token, an older generation, a legacy form) gets `/`, so Git
+/// checks every file and never trusts a clean result from an interval the host did not see.
+/// Without a host answer nothing says what changed: Git gets `/` and the offline token.
+fn git_fsmonitor_answer(token: &str, live: Option<(String, Vec<String>)>) -> (String, Vec<String>) {
+    let Some((new_token, paths)) = live else { return (OFFLINE_FSMONITOR_TOKEN.into(), vec!["/".into()]) };
+    let generation = |t: &str| layr_vfs_core::overlap::fsmonitor_position(t.trim()).map(|(g, _)| g);
+    match (generation(token), generation(&new_token)) {
+        (Some(asked), Some(now)) if asked == now => (new_token, paths),
+        _ => (new_token, vec!["/".into()]),
+    }
 }
 
 /// Resolve a revset (`@`, `main`, commit prefix, etc.) to its canonical commit OID.
@@ -2493,5 +2548,25 @@ mod from_git_scan_tests {
         assert!(gitignored.contains(&"interview/".into()) && gitignored.contains(&".env".into()), "{gitignored:?}");
         assert!(!gitignored.iter().any(|p| p.starts_with("target") || p.contains(".DS_Store")), "{gitignored:?}");
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod git_fsmonitor_answer_tests {
+    use super::{git_fsmonitor_answer, OFFLINE_FSMONITOR_TOKEN};
+
+    fn host(paths: &[&str]) -> Option<(String, Vec<String>)> { Some(("layr:7:9".into(), paths.iter().map(|p| p.to_string()).collect())) }
+
+    #[test]
+    fn only_a_position_of_the_current_generation_trusts_the_host_list() {
+        assert_eq!(git_fsmonitor_answer("layr:7:3", host(&["a"])), ("layr:7:9".into(), vec!["a".into()]));
+        for stale in ["", "0", OFFLINE_FSMONITOR_TOKEN, "layr:6:3", "layr:3", "builtin:fake"] {
+            assert_eq!(git_fsmonitor_answer(stale, host(&["a"])).1, vec!["/".to_string()], "{stale:?}");
+        }
+    }
+
+    #[test]
+    fn no_host_answer_gives_the_offline_token_and_a_full_check() {
+        assert_eq!(git_fsmonitor_answer("layr:7:3", None), (OFFLINE_FSMONITOR_TOKEN.into(), vec!["/".into()]));
     }
 }

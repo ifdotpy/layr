@@ -114,6 +114,10 @@ pub struct StatusReport {
     /// Warning when native Git `HEAD` in this line drifted from Layr's recorded `main` head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_head_warning: Option<String>,
+    /// Why `status` of a live LayrFS line read every file instead of the host's dirty set.
+    /// The result is still exact; only its cost grew with the tree size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_scan_reason: Option<String>,
 }
 
 // =============================================================================
@@ -459,6 +463,7 @@ mod tests {
             checks_at_head: Vec::new(),
             next: Vec::new(),
             git_head_warning: None,
+            full_scan_reason: None,
         };
         let v = serde_json::to_value(&rep).unwrap();
         assert_eq!(v["line"], "main");

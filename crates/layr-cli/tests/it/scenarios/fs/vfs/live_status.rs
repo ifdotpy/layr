@@ -73,19 +73,27 @@ fn status_reads_only_written_paths(backend: Backend) {
     // edit, new, moved/a, moved/b, untracked, keep.sh, link and src/f0: not the 200 others.
     assert_cost!(cost, { FilesHashed == 8, FilesStat == 8 });
 
-    // The line's head moves without the host: its dirty paths no longer say what differs.
+    // The line's head moves without the host: its dirty paths no longer say what differs. The
+    // line's ref moves with it, as any head move does, so a snap may advance it.
     fs::write(main.join("src/f1"), "changed").unwrap();
     sb.layr(layr_bin(), Some(&main), ["snap", "-m", "next"]).ok().unwrap();
     let next = repo.get_line("main").unwrap().unwrap().layer_heads;
     repo.db.write(|tx| {
         tx.execute("UPDATE lines SET layer_heads_json = ?1 WHERE name = 'live'", [serde_json::to_string(&next)?])?;
+        let moved = tx.execute("UPDATE refs SET target_oid = ?1 WHERE layer = 'main' AND name = 'refs/heads/live'", [&next["main"]])?;
+        assert_eq!(moved, 1, "the line's ref");
         Ok(())
     }).unwrap();
+    // Publish the new HEAD and index in the shared store without resetting the host's lower tree.
+    repo.refresh_line_git("live").unwrap();
     let (changes, cost) = status(&sb, &live);
     let mut expected = written;
     expected.insert(("fresh_dir/nested/x.txt".into(), "Added".into()));
     expected.insert(("src/f1".into(), "Modified".into()));
     assert_eq!(changes, expected);
     assert_cost!(cost, { FilesHashed >= 208, FilesStat >= 208 });
+    // `snap` reads every file too, and says why instead of falling back without a word.
+    let out = sb.layr(layr_bin(), Some(&live), ["snap", "-m", "after the head moved"]).ok().unwrap();
+    assert!(out.stderr.contains("read every file of this live line: the line's head moved without its LayrFS host"), "{}", out.stderr);
 }
 layr_testkit::backends!(live_status_reads_written_paths, [fuse], status_reads_only_written_paths);

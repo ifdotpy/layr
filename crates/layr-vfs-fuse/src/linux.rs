@@ -433,7 +433,7 @@ impl LayrFuseFs {
             }
             idx
         };
-        let page = self.vfs.readdir(dir_ino, 0, 0, 0).map_err(vfs_err_to_errno)?;
+        let page = self.vfs.readdir(dir_ino, 0, 0).map_err(vfs_err_to_errno)?;
         let snapshot = DirSnapshot { parent_ino: self.resolve_parent_ino(dir_ino), entries: Arc::new(page.entries) };
         Ok(Some((self.dir_cursors.alloc_id(), start_idx, snapshot, false)))
     }

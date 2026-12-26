@@ -554,6 +554,7 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
                 "mounted_runs": state.project.list_runs(),
                 "partial_switch_base": true,
                 "persistent_line_policy": true,
+                "tracks_writable_opens": true,
             }),
         ),
         ("POST", "/_host/add-line") => {
@@ -564,7 +565,6 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
             let r = body_json!(RemoveLineRequest);
             match state.project.remove_line_if_unchanged(&r.line_name, r.expected_token.as_deref()) {
                 Ok(Some(_)) => {
-                    state.clear_eof_tails();
                     HttpResponse::json(200, &serde_json::json!({ "ok": true, "token_checked": r.expected_token.is_some() }))
                 }
                 Ok(None) => HttpResponse::error(404, format!("line '{}' not mounted", r.line_name)),
@@ -598,7 +598,7 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
         ("POST", "/_host/remove-run") => {
             let r = body_json!(RemoveRunRequest);
             match state.project.remove_run(&r.run_name) {
-                Ok(Some(_)) => { state.clear_eof_tails(); HttpResponse::json(200, &serde_json::json!({ "ok": true })) }
+                Ok(Some(_)) => HttpResponse::json(200, &serde_json::json!({ "ok": true })),
                 Ok(None) => HttpResponse::error(404, format!("run '{}' not mounted", r.run_name)),
                 Err(e) => HttpResponse::from_vfs_error(e),
             }
@@ -617,7 +617,7 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
                 return HttpResponse::error(400, "no checkpoints saved on live mount");
             };
             match vfs.rollback(target) {
-                Ok(()) => { state.clear_eof_tails(); HttpResponse::json(200, &serde_json::json!({ "epoch": target })) }
+                Ok(()) => HttpResponse::json(200, &serde_json::json!({ "epoch": target })),
                 Err(e) => HttpResponse::from_vfs_error(e),
             }
         }
@@ -630,7 +630,7 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
                 Err(resp) => return resp,
             };
             match vfs.switch_base_clearing_paths(layers, r.baseline_mtime, r.reset_upper, &r.clear_paths) {
-                Ok(_) => { state.clear_eof_tails(); HttpResponse::json(200, &serde_json::json!({ "ok": true })) }
+                Ok(_) => HttpResponse::json(200, &serde_json::json!({ "ok": true })),
                 Err(e) => HttpResponse::from_vfs_error(e),
             }
         }
@@ -650,8 +650,21 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
             let lines = state.project.list_lines().into_iter().filter_map(|l| state.project.line(&l).map(|v| (l, v)));
             let (covered_lines, dirty_lines, lower_by_line) = collect_line_who_else(lines, &rel_path);
             HttpResponse::json(200, &serde_json::json!({
+                "tracks_writable_opens": true,
                 "covered_lines": covered_lines, "dirty_lines": dirty_lines, "lower_by_line": lower_by_line,
             }))
+        }
+        ("GET", "/_host/live-dirty") => {
+            // Every mounted line's lower trees and dirty paths in one reply: the overlap radar of
+            // a project with many live lines costs one request, not one per line.
+            let lines: serde_json::Map<String, serde_json::Value> = state.project.list_lines().into_iter()
+                .filter_map(|l| state.project.line(&l).map(|v| (l, v)))
+                .map(|(l, v)| {
+                    let (lower, dirty_paths) = v.dirty_against_lower();
+                    (l, serde_json::json!({ "lower": lower, "dirty_paths": dirty_paths }))
+                })
+                .collect();
+            HttpResponse::json(200, &serde_json::json!({ "lines": lines, "tracks_writable_opens": true }))
         }
         ("GET", "/_host/fsmonitor") => {
             let params = parse_query_form(&req.query);
@@ -663,7 +676,9 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
             let vfs = mounted_line!(&line);
             let (new_tok, paths) = vfs.fsmonitor_query_v2(token);
             let (lower, dirty_paths) = vfs.dirty_against_lower();
-            HttpResponse::json(200, &serde_json::json!({ "token": new_tok, "paths": paths, "dirty_paths": dirty_paths, "lower": lower }))
+            HttpResponse::json(200, &serde_json::json!({
+                "token": new_tok, "paths": paths, "dirty_paths": dirty_paths, "lower": lower, "tracks_writable_opens": true,
+            }))
         }
         _ => HttpResponse::error(404, format!("unknown control route {} {}", req.method, req.path)),
     }
