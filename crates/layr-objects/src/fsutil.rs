@@ -26,6 +26,22 @@ pub fn lstat_opt(path: &Path) -> std::io::Result<Option<Metadata>> {
     opt_io(std::fs::symlink_metadata(path))
 }
 
+/// Open `path` without following symlinks (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix),
+/// optionally writable or requiring a directory (`O_DIRECTORY`).
+pub fn open_nofollow(path: &Path, write: bool, dir: bool) -> std::io::Result<File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    if write { opts.write(true); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | if dir { libc::O_DIRECTORY } else { 0 });
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    opts.open(path)
+}
+
 #[cfg(target_os = "linux")]
 fn statfs_trusted_ctime(st: &libc::statfs) -> bool {
     matches!(st.f_type as i64, EXT_SUPER_MAGIC | BTRFS_SUPER_MAGIC | XFS_SUPER_MAGIC | ZFS_SUPER_MAGIC)
@@ -239,6 +255,51 @@ impl FileStatKey {
     /// file's content: its `ctime` is strictly older than the marker, so any later write changes it.
     pub fn before(&self, marker: &FileStatKey) -> bool {
         self.dev == marker.dev && self.ctime_secs > 0 && (self.ctime_secs, self.ctime_nanos) < (marker.ctime_secs, marker.ctime_nanos)
+    }
+}
+
+/// Prefix-cached `O_NOFOLLOW` directory cursor for sorted relative paths: eliminates redundant
+/// per-file ancestor `statx` syscalls while pinning each parent directory inode against symlink swaps.
+#[cfg(unix)]
+pub struct DirCursor {
+    root: std::fs::File,
+    stack: Vec<(std::ffi::OsString, std::fs::File)>,
+}
+
+#[cfg(unix)]
+impl DirCursor {
+    pub fn open(root: &Path) -> Option<Self> {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(root.as_os_str().as_bytes()).ok()?;
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        (fd >= 0).then(|| Self { root: unsafe { std::fs::File::from_raw_fd(fd) }, stack: Vec::new() })
+    }
+
+    pub fn open_file(&mut self, rel: &str) -> Option<std::fs::File> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        let mut comps = Vec::new();
+        for c in Path::new(rel).components() {
+            match c {
+                std::path::Component::Normal(s) => comps.push(s),
+                _ => return None,
+            }
+        }
+        let name = comps.pop()?;
+        let common = self.stack.iter().zip(comps.iter()).take_while(|((a, _), b)| a.as_os_str() == **b).count();
+        self.stack.truncate(common);
+        for comp in &comps[common..] {
+            let parent_fd = self.stack.last().map_or(self.root.as_raw_fd(), |(_, f)| f.as_raw_fd());
+            let c = std::ffi::CString::new(comp.as_bytes()).ok()?;
+            let fd = unsafe { libc::openat(parent_fd, c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+            if fd < 0 { return None; }
+            self.stack.push((comp.to_os_string(), unsafe { std::fs::File::from_raw_fd(fd) }));
+        }
+        let parent_fd = self.stack.last().map_or(self.root.as_raw_fd(), |(_, f)| f.as_raw_fd());
+        let c = std::ffi::CString::new(name.as_bytes()).ok()?;
+        let fd = unsafe { libc::openat(parent_fd, c.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd) })
     }
 }
 

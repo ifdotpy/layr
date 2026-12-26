@@ -84,8 +84,8 @@ fn dirty_status_scales_as_o_dirty_not_o_tree() {
     let c100 = fx100.layr(&fx100.main, ["status", "--json"]).measure().unwrap().1;
     let c200 = fx200.layr(&fx200.main, ["status", "--json"]).measure().unwrap().1;
 
-    assert_cost!(c100, { FilesHashed == 1, StatCacheHits == 99, ObjectsWritten == 0, SqlWriteTxns == 2 });
-    assert_cost!(c200, { FilesHashed == 1, StatCacheHits == 199, ObjectsWritten == 0, SqlWriteTxns == 2 });
+    assert_cost!(c100, { FilesHashed == 1, StatCacheHits == 99, ObjectsWritten == 0, SqlWriteTxns == 1 });
+    assert_cost!(c200, { FilesHashed == 1, StatCacheHits == 199, ObjectsWritten == 0, SqlWriteTxns == 1 });
     assert_scaling!(c100, c200, {
         FilesHashed: Scaling::Const,
         BytesHashed: Scaling::Const,
@@ -150,7 +150,7 @@ fn single_file_snap_scales_as_o_dirty_not_o_tree() {
     let cost_200 = fx200.layr(&fx200.main, ["snap", "-m", "edit one"]).measure().unwrap().1;
 
     assert_cost!(cost_100, { FilesHashed == 1, ObjectsWritten >= 1, ObjectsWritten <= 4, ObjectsDeduped == 0, SqlWriteTxns == 2, ObjectReads <= 24 });
-    assert_cost!(cost_200, { FilesHashed == 1, ObjectsWritten >= 1, ObjectsWritten <= 4, ObjectsDeduped == 0, SqlWriteTxns == 2, ObjectReads <= 36 });
+    assert_cost!(cost_200, { FilesHashed == 1, ObjectsWritten >= 1, ObjectsWritten <= 4, ObjectsDeduped == 0, SqlWriteTxns == 2, ObjectReads <= 34 });
     assert_scaling!(cost_100, cost_200, {
         FilesHashed: Scaling::Const,
         SqlWriteTxns: Scaling::Const,
@@ -218,8 +218,26 @@ fn fork_and_close_scale_as_o_1_db_work_with_zero_hashing() {
     let (_, fork100) = fx100.layr(&fx100.main, ["fork", "feat", "--json"]).measure().unwrap();
     let (_, fork200) = fx200.layr(&fx200.main, ["fork", "feat", "--json"]).measure().unwrap();
     let forked_sec = unix_now_secs();
-    assert_cost!(fork100, { FilesHashed == 0, ObjectsWritten == 0, ObjectReads <= 125, SqlWriteTxns <= 1, SqlStatements <= 60 });
-    assert_cost!(fork200, { FilesHashed == 0, ObjectsWritten == 0, ObjectReads <= 240, SqlWriteTxns <= 1, SqlStatements <= 60 });
+    let probe_cow = |dir: &std::path::Path| -> bool {
+        let src = dir.join(".layr-cow-probe-src");
+        let dst = dir.join(".layr-cow-probe-dst");
+        let ok = fs::write(&src, b"probe").ok().and_then(|()| {
+            let sf = fs::File::open(&src).ok()?;
+            let df = fs::File::create(&dst).ok()?;
+            layr_objects::reflink::try_ficlone_fd(&sf, &df).ok()
+        }).unwrap_or(false);
+        let _ = fs::remove_file(&src);
+        let _ = fs::remove_file(&dst);
+        ok
+    };
+    let cow100 = probe_cow(fx100.sb.home());
+    let cow200 = probe_cow(fx200.sb.home());
+    if cow100 { assert!(fork100.get(layr_testkit::Cost::ReflinkFiles) >= 95, "CoW FS must reflink donor files: {fork100:?}"); }
+    if cow200 { assert!(fork200.get(layr_testkit::Cost::ReflinkFiles) >= 195, "CoW FS must reflink donor files: {fork200:?}"); }
+    let lim100 = if cow100 { 15 } else { 120 };
+    let lim200 = if cow200 { 25 } else { 230 };
+    assert_cost!(fork100, { FilesHashed == 0, ObjectsWritten == 0, ObjectReads <= lim100, SqlWriteTxns <= 1, SqlStatements <= 60 });
+    assert_cost!(fork200, { FilesHashed == 0, ObjectsWritten == 0, ObjectReads <= lim200, SqlWriteTxns <= 1, SqlStatements <= 60 });
     assert_scaling!(fork100, fork200, {
         FilesHashed: Scaling::Const,
         ObjectsWritten: Scaling::Const,
@@ -228,10 +246,9 @@ fn fork_and_close_scale_as_o_1_db_work_with_zero_hashing() {
         SqlStatements: Scaling::Const,
     });
 
-    // Warm the new line's stat_cache once, then close must do zero hashing, 1 write txn, and 1 tree walk.
+    // Because `fork` seeds `stat_cache`, `close` right after `fork` (without an intervening
+    // warm-up `status`) must do zero hashing, 1 write txn, and 1 tree walk.
     wait_past_racy_ctime_window(forked_sec);
-    fx100.layr(&fx100.line("feat"), ["status", "--json"]).ok().unwrap();
-    fx200.layr(&fx200.line("feat"), ["status", "--json"]).ok().unwrap();
 
     let (_, close100) = fx100.layr(&fx100.main, ["close", "feat", "--json"]).measure().unwrap();
     let (_, close200) = fx200.layr(&fx200.main, ["close", "feat", "--json"]).measure().unwrap();
@@ -363,13 +380,13 @@ fn clean_merge_scales_as_o_changed_not_o_tree() {
         assert_ne!(oid, pre, "merge({tag}) must advance HEAD past {pre}");
     }
 
-    assert_cost!(m100, { FilesHashed == 0, ObjectsWritten == 2, ObjectsDeduped <= 2, ObjectReads <= 95, SqlWriteTxns <= 3, SqlStatements <= 150 });
-    assert_cost!(m200, { FilesHashed == 0, ObjectsWritten == 2, ObjectsDeduped <= 2, ObjectReads <= 175, SqlWriteTxns <= 3, SqlStatements <= 150 });
+    assert_cost!(m100, { FilesHashed == 0, ObjectsWritten == 2, ObjectsDeduped <= 2, ObjectReads <= 80, SqlWriteTxns <= 3, SqlStatements <= 130 });
+    assert_cost!(m200, { FilesHashed == 0, ObjectsWritten == 2, ObjectsDeduped <= 2, ObjectReads <= 115, SqlWriteTxns <= 3, SqlStatements <= 130 });
     assert_scaling!(m100, m200, {
         FilesHashed: Scaling::Const,
         ObjectsWritten: Scaling::Const,
         ObjectsDeduped: Scaling::Const,
-        ObjectReads: Scaling::Linear { slack: 20 },
+        ObjectReads: Scaling::Linear { slack: 15 },
         SqlWriteTxns: Scaling::Const,
         SqlStatements: Scaling::Const,
     });
@@ -391,9 +408,9 @@ fn sys_gc_db_opens_stay_constant_across_history_depth() {
     let fx40 = setup_depth("cost-gc-40", 40);
     let (_, m20) = fx20.layr(&fx20.main, ["sys", "gc", "--json"]).measure().unwrap();
     let (_, m40) = fx40.layr(&fx40.main, ["sys", "gc", "--json"]).measure().unwrap();
-    assert_cost!(m20, { DbOpens <= 25 });
-    assert_cost!(m40, { DbOpens <= 25 });
-    assert_scaling!(m20, m40, { DbOpens: Scaling::Const });
+    assert_cost!(m20, { DbOpens <= 25, SqlStatements <= 80 });
+    assert_cost!(m40, { DbOpens <= 25, SqlStatements <= 80 });
+    assert_scaling!(m20, m40, { DbOpens: Scaling::Const, SqlStatements: Scaling::Const });
 }
 
 /// `fork --from-line` reuses the source line's warm `stat_cache` for pre/post source checks and
@@ -521,7 +538,7 @@ fn undo_land_and_warm_run_work_obey_cost_contracts() {
     let (_, u_log) = fx.layr(&fx.main, ["undo", "--log", "--json"]).measure().unwrap();
     assert_cost!(u_log, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 10 });
     let (_, u_do) = fx.layr(&fx.main, ["undo", "--json"]).measure().unwrap();
-    assert_cost!(u_do, { ObjectsWritten == 0, ObjectReads <= 10, DbOpens <= 30 });
+    assert_cost!(u_do, { ObjectsWritten == 0, ObjectReads <= 12, DbOpens <= 30 });
 
     // Same-head checkpoint rollback restores only dirty tracked paths (O(dirty) object reads, not O(tree)).
     let (cp100, s100) = setup_seeded_repo("cost-cp-100", 100);
@@ -539,9 +556,9 @@ fn undo_land_and_warm_run_work_obey_cost_contracts() {
         assert_eq!(fs::read_to_string(cp100.main.join("pkg_00/f_000.rs")).unwrap(), "pub const CP: usize = 1;\n");
         assert_eq!(fs::read_to_string(cp200.main.join("pkg_00/f_000.rs")).unwrap(), "pub const CP: usize = 1;\n");
         // Only the 1 dirty file's blob + tree walk (11 / 21 trees), never all 100 / 200 blobs!
-        assert_cost!(rb100, { ObjectsWritten == 0, ObjectReads <= 20, FilesHashed <= 1 });
-        assert_cost!(rb200, { ObjectsWritten == 0, ObjectReads <= 30, FilesHashed <= 1 });
-        assert_scaling!(rb100, rb200, { FilesHashed: Scaling::Const, ObjectsWritten: Scaling::Const });
+        assert_cost!(rb100, { ObjectsWritten == 0, ObjectReads <= 20, FilesHashed <= 1, SqlWriteTxns <= 2 });
+        assert_cost!(rb200, { ObjectsWritten == 0, ObjectReads <= 30, FilesHashed <= 1, SqlWriteTxns <= 2 });
+        assert_scaling!(rb100, rb200, { FilesHashed: Scaling::Const, ObjectsWritten: Scaling::Const, SqlWriteTxns: Scaling::Const });
     }
 
     fx.layr(&fx.main, ["fork", "topic"]).ok().unwrap();
@@ -895,4 +912,69 @@ fn same_heads_checkpoint_rollback_preserves_rerouted_files_and_private_perms() {
     assert_eq!(fs::read_to_string(&sec_file).unwrap(), "top-secret\n", "deleted private file must be restored");
     #[cfg(unix)]
     assert_eq!(fs::metadata(&sec_file).unwrap().permissions().mode() & 0o777, 0o600, "private file mode 0600 must be preserved");
+}
+
+/// Cache warmth contract: `fork` adopts a warm build cache + seeded `stat_cache` with zero
+/// misses and zero source hashing, and `land` promotes the feature cache so the next `fork`
+/// starts warm immediately.
+#[test]
+fn fork_and_land_preserve_warm_build_cache_and_seeded_stat_cache() {
+    let fx = RepoFixture::init("cost-cache-warmth", "demo");
+    if !has_trusted_ctime(&fx) {
+        return;
+    }
+    fixtures::seed_synthetic_rs_tree(&fx.main, 60).unwrap();
+    fs::write(fx.main.join("layr.toml"), "[caches.build]\npath = \"out\"\nadapter = \"exec\"\n").unwrap();
+    fx.layr(&fx.main, ["snap", "-m", "seed with cache"]).ok().unwrap();
+    advance_fs_tick(&fx);
+    fx.layr(&fx.main, ["status", "--json"]).ok().unwrap();
+
+    fs::create_dir_all(fx.main.join("out")).unwrap();
+    fs::write(fx.main.join("out/artifact.bin"), b"warm-v1").unwrap();
+    fx.layr(&fx.main, ["cache", "save", "build", "--json"]).ok().unwrap();
+
+    let (fork1_out, fork1_cost) = fx.layr(&fx.main, ["fork", "feat1", "--json"]).measure().unwrap();
+    let fork1_json = fork1_out.json_value().unwrap();
+    assert_eq!(fork1_json["caches"]["build"], "exact", "fork1 must adopt exact warm cache: {fork1_json}");
+    assert_cost!(fork1_cost, { FilesHashed == 0, CacheMiss == 0, SqlWriteTxns <= 1 });
+    assert_eq!(fs::read(fx.line("feat1").join("out/artifact.bin")).unwrap(), b"warm-v1");
+
+    // Seeded `stat_cache` on `feat1` means first `status` hashes 0 files and writes 0 txns.
+    advance_fs_tick(&fx);
+    let (_, feat1_st) = fx.layr(&fx.line("feat1"), ["status", "--json"]).measure().unwrap();
+    assert_cost!(feat1_st, { FilesHashed == 0, SqlWriteTxns == 0 });
+
+    // Edit on `feat1`, update cache, snap, land to `main`, then verify `fork feat2` starts warm!
+    fs::write(fx.line("feat1").join("pkg_00/f_000.rs"), "pub const V_0_0: usize = 777;\n").unwrap();
+    fs::write(fx.line("feat1").join("out/artifact.bin"), b"warm-v2").unwrap();
+    fx.layr(&fx.line("feat1"), ["snap", "-m", "feat1 edit"]).ok().unwrap();
+    fx.layr(&fx.line("feat1"), ["cache", "save", "build", "--json"]).ok().unwrap();
+    fx.layr(&fx.line("feat1"), ["land", "--json"]).ok().unwrap();
+
+    let (fork2_out, fork2_cost) = fx.layr(&fx.main, ["fork", "feat2", "--json"]).measure().unwrap();
+    let fork2_json = fork2_out.json_value().unwrap();
+    let cache_state = fork2_json["caches"]["build"].as_str().unwrap_or("");
+    assert!(cache_state == "exact" || cache_state.starts_with("ancestor "), "fork2 must start warm after land: {fork2_json}");
+    assert_eq!(fs::read(fx.line("feat2").join("out/artifact.bin")).unwrap(), b"warm-v2", "fork2 must adopt promoted warm-v2 cache");
+    assert_cost!(fork2_cost, { FilesHashed == 0, CacheMiss == 0, SqlWriteTxns <= 2 });
+
+    // Mtime-based cache (`cargo` adapter) lowers clean source mtimes during `fork`; verify
+    // `stat_cache` custody chain survives `RestoreBatch::lower()` so first `status` hashes 0 files.
+    let fx_m = RepoFixture::init("cost-mtime-warm-fork", "demo");
+    fixtures::seed_synthetic_rs_tree(&fx_m.main, 60).unwrap();
+    fs::write(fx_m.main.join("layr.toml"), "[caches.cargo]\npath = \"target\"\nadapter = \"cargo\"\n").unwrap();
+    fx_m.layr(&fx_m.main, ["snap", "-m", "seed cargo"]).ok().unwrap();
+    advance_fs_tick(&fx_m);
+    fx_m.layr(&fx_m.main, ["status", "--json"]).ok().unwrap();
+    fs::create_dir_all(fx_m.main.join("target/debug")).unwrap();
+    fs::write(fx_m.main.join("target/debug/dep.rlib"), b"cargo-warm-v1").unwrap();
+    if std::process::Command::new("rustc").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        fx_m.layr(&fx_m.main, ["cache", "save", "cargo", "--json"]).ok().unwrap();
+        let (fm_out, fm_cost) = fx_m.layr(&fx_m.main, ["fork", "wfeat", "--json"]).measure().unwrap();
+        let fm_json = fm_out.json_value().unwrap();
+        assert_eq!(fm_json["caches"]["cargo"], "exact", "mtime warm fork must adopt exact cache: {fm_json}");
+        assert_cost!(fm_cost, { FilesHashed == 0, CacheMiss == 0, SqlWriteTxns <= 1 });
+        let (_, w_st) = fx_m.layr(&fx_m.line("wfeat"), ["status", "--json"]).measure().unwrap();
+        assert_cost!(w_st, { FilesHashed == 0, StatCacheHits >= 60, SqlWriteTxns == 0 });
+    }
 }

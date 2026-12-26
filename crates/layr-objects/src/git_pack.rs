@@ -20,7 +20,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
@@ -123,7 +123,7 @@ pub struct GitPack {
     count: usize,
     pack_len: u64,
     limit: usize,
-    cache: Mutex<DeltaCache>,
+    cache: [RwLock<DeltaCache>; 16],
 }
 
 impl std::fmt::Debug for GitPack {
@@ -195,7 +195,8 @@ impl GitPack {
             if off < PACK_HEADER || off >= pack_len - 20 { bail!("offset {off} outside the pack in {}", idx_path.display()); }
         }
         Ok(Self {
-            idx_path: idx_path.to_path_buf(), pack_path, file, idx, count, pack_len, limit, cache: Mutex::default(),
+            idx_path: idx_path.to_path_buf(), pack_path, file, idx, count, pack_len, limit,
+            cache: std::array::from_fn(|_| RwLock::default()),
         })
     }
 
@@ -238,8 +239,10 @@ impl GitPack {
         self.position(oid).map(|i| idx_offset(&self.idx, self.count, i).unwrap_or(u64::MAX))
     }
 
+    fn shard_idx(at: u64) -> usize { ((at >> 4) as usize) & 15 }
+
     fn cached(&self, at: u64) -> Option<Arc<CachedBase>> {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&at).cloned()
+        self.cache[Self::shard_idx(at)].read().unwrap_or_else(|e| e.into_inner()).get(&at).cloned()
     }
 
     /// Keep a resolved base. All packs share [`DELTA_CACHE_BYTES`]: when it is full this pack
@@ -248,14 +251,22 @@ impl GitPack {
     fn remember(&self, at: u64, kind: GitObjKind, body: &[u8]) {
         let n = body.len().max(128);
         if n > DELTA_CACHE_BYTES / 8 { return; }
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = Self::shard_idx(at);
+        let mut cache = self.cache[idx].write().unwrap_or_else(|e| e.into_inner());
         if cache.contains_key(&at) { return; }
         let reserve = || DELTA_CACHE_TOTAL.try_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
             (total + n <= DELTA_CACHE_BYTES).then_some(total + n)
         }).is_ok();
         if !reserve() {
             *cache = DeltaCache::default();
-            if !reserve() { return; }
+            if !reserve() {
+                drop(cache);
+                for (i, sh) in self.cache.iter().enumerate() {
+                    if i != idx { *sh.write().unwrap_or_else(|e| e.into_inner()) = DeltaCache::default(); }
+                }
+                cache = self.cache[idx].write().unwrap_or_else(|e| e.into_inner());
+                if cache.contains_key(&at) || !reserve() { return; }
+            }
         }
         cache.insert(at, Arc::new(CachedBase(kind, body.to_vec())));
     }
@@ -499,10 +510,19 @@ struct PackSetState {
     failed: Vec<String>,
 }
 
+static NEXT_PACK_SET_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Per-thread pin depth keyed by unique `GitPackSet::id` so an unpinned thread can never
+    /// borrow another thread's GC barrier and reused heap addresses can never inherit a stale pin.
+    static THREAD_PINS: std::cell::RefCell<Vec<(u64, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// All packs in one `pack/` directory, loaded on first use and reloaded when the directory
 /// time or its list of `.idx` files changes. A pack that fails to open is never skipped
 /// silently: a read that misses every readable pack fails while any pack is unreadable.
 pub struct GitPackSet {
+    id: u64,
     dir: PathBuf,
     state: RwLock<PackSetState>,
     /// One reload at a time, so an older listing never replaces a newer one.
@@ -510,7 +530,34 @@ pub struct GitPackSet {
 }
 
 impl GitPackSet {
-    pub fn new(dir: PathBuf) -> Self { Self { dir, state: RwLock::default(), reloading: Mutex::new(()) } }
+    pub fn new(dir: PathBuf) -> Self {
+        Self { id: NEXT_PACK_SET_ID.fetch_add(1, Ordering::Relaxed), dir, state: RwLock::default(), reloading: Mutex::new(()) }
+    }
+
+    pub(crate) fn pin_enter(&self) {
+        let key = self.id;
+        let first = THREAD_PINS.with(|pins| {
+            let mut pins = pins.borrow_mut();
+            if let Some((_, n)) = pins.iter_mut().find(|(k, _)| *k == key) { *n += 1; false }
+            else { pins.push((key, 1)); true }
+        });
+        if first { self.reload_if_changed(); }
+    }
+
+    pub(crate) fn pin_exit(&self) {
+        let key = self.id;
+        THREAD_PINS.with(|pins| {
+            let mut pins = pins.borrow_mut();
+            if let Some(pos) = pins.iter().position(|(k, _)| *k == key) {
+                if pins[pos].1 > 1 { pins[pos].1 -= 1; } else { pins.swap_remove(pos); }
+            }
+        });
+    }
+
+    fn is_pinned(&self) -> bool {
+        let key = self.id;
+        THREAD_PINS.with(|pins| pins.borrow().iter().any(|(k, n)| *k == key && *n > 0))
+    }
 
     pub fn dir(&self) -> &Path { &self.dir }
 
@@ -601,18 +648,26 @@ impl GitPackSet {
     }
 
     fn read_verified(&self, oid: &GitOid, pack: &Arc<GitPack>, offset: u64, pinned: bool) -> Result<GitObject> {
-        let locate = |base: &GitOid| Ok(if pinned {
-            match Self::find_in(&self.state.read().unwrap_or_else(|e| e.into_inner()), base) {
-                Some(h) => Some(h),
-                None => self.lookup(base)?,
-            }
-        } else { self.lookup(base)? }.map(|(p, o)| Located::Packed(p, o)));
+        let locate = |base: &GitOid| {
+            let found = if pinned {
+                // Drop the read guard before calling `lookup` (which may take a write lock to reload).
+                let hit = { Self::find_in(&self.state.read().unwrap_or_else(|e| e.into_inner()), base) };
+                match hit {
+                    Some(h) => Some(h),
+                    None => self.lookup(base)?,
+                }
+            } else {
+                self.lookup(base)?
+            };
+            Ok(found.map(|(p, o)| Located::Packed(p, o)))
+        };
         let (kind, body) = read_packed(pack, offset, &locate).with_context(|| format!("read Git object {oid}"))?;
         if git_hash(kind, &body) != *oid { bail!("git object integrity failure for {oid} in {}", pack.pack_path.display()); }
         Ok((kind, body))
     }
 
     pub(crate) fn read_if_loaded(&self, oid: &GitOid, pinned: bool) -> Result<Option<GitObject>> {
+        let pinned = pinned || self.is_pinned();
         let hit = {
             let st = self.state.read().unwrap_or_else(|e| e.into_inner());
             if !st.loaded { return Ok(None); }
@@ -1551,7 +1606,7 @@ mod tests {
             a.remember(at, GitObjKind::Blob, &base);
             b.remember(at, GitObjKind::Blob, &base);
         }
-        let held = |p: &GitPack| p.cache.lock().unwrap().values().map(|base| base.1.len()).sum::<usize>();
+        let held = |p: &GitPack| p.cache.iter().map(|s| s.read().unwrap().values().map(|base| base.1.len()).sum::<usize>()).sum::<usize>();
         let total = held(&a) + held(&b);
         assert!((1..=DELTA_CACHE_BYTES).contains(&total), "{total} bytes cached");
         drop((a, b));
@@ -1561,7 +1616,7 @@ mod tests {
         let first = small.cached(0).unwrap();
         small.remember(0, GitObjKind::Blob, b"");
         assert!(Arc::ptr_eq(&first, &small.cached(0).unwrap()));
-        assert_eq!(small.cache.lock().unwrap().len(), 1);
+        assert_eq!(small.cache.iter().map(|s| s.read().unwrap().len()).sum::<usize>(), 1);
         let _ = fs::remove_dir_all(dir);
     }
 

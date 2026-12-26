@@ -247,47 +247,28 @@ fn sweep_orphan_work_slots(
             continue;
         }
         let Some(listed) = list_locks(&store.path()) else { continue };
-        if dry_run {
-            let busy = listed.iter().any(|p| {
-                if !fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) { return true; }
-                let mut opts = fs::OpenOptions::new();
-                opts.read(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.custom_flags(libc::O_NOFOLLOW);
-                }
-                match layr_objects::fsutil::opt_io(opts.open(p)) {
-                    Ok(Some(f)) => !f.metadata().is_ok_and(|m| m.is_file()) || f.try_lock_shared().is_err(),
-                    Ok(None) => false,
-                    Err(_) => true,
-                }
+        let try_open_lock = |p: &Path, write: bool| -> std::io::Result<Option<fs::File>> {
+            match fs::symlink_metadata(p) {
+                Ok(m) if !m.is_file() => return Err(std::io::Error::other("non-regular lock")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+                Ok(_) => {}
+            }
+            layr_objects::fsutil::opt_io(layr_objects::fsutil::open_nofollow(p, write, false))
+        };
+        let held = if dry_run {
+            let busy = listed.iter().any(|p| match try_open_lock(p, false) {
+                Ok(Some(f)) => !f.metadata().is_ok_and(|m| m.is_file()) || f.try_lock_shared().is_err(),
+                Ok(None) => false,
+                Err(_) => true,
             });
-            if busy || list_locks(&store.path()).as_ref() != Some(&listed) {
-                in_use_skipped.push(format!("{}/{key}", layr_core::WORK_SLOTS_DIR));
-                continue;
-            }
-            if repo.list_lines_with_archived()?.iter().any(|l| l.storage_key() == key || l.name == key) {
-                continue;
-            }
-            removed += 1;
-            freed += dir_disk_usage(&store.path());
-            continue;
-        }
-        let held: Option<Vec<_>> = listed
-            .iter()
-            .map(|p| {
-                if !fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) { return None; }
-                let mut opts = fs::OpenOptions::new();
-                opts.read(true).write(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.custom_flags(libc::O_NOFOLLOW);
-                }
-                opts.open(p).ok().filter(|f| f.metadata().is_ok_and(|m| m.is_file()) && f.try_lock().is_ok())
-            })
-            .collect();
+            if busy { None } else { Some(Vec::new()) }
+        } else {
+            listed.iter().map(|p| {
+                try_open_lock(p, true).ok().flatten()
+                    .filter(|f| f.metadata().is_ok_and(|m| m.is_file()) && f.try_lock().is_ok())
+            }).collect()
+        };
         if held.is_none() || list_locks(&store.path()).as_ref() != Some(&listed) {
             in_use_skipped.push(format!("{}/{key}", layr_core::WORK_SLOTS_DIR));
             continue;
@@ -295,9 +276,12 @@ fn sweep_orphan_work_slots(
         if repo.list_lines_with_archived()?.iter().any(|l| l.storage_key() == key || l.name == key) {
             continue;
         }
+        if dry_run {
+            removed += 1;
+            freed += dir_disk_usage(&store.path());
+            continue;
+        }
         let bytes = if count_bytes { dir_disk_usage(&store.path()) } else { 0 };
-        // Release open `.lock` file handles on Windows before removing the directory so
-        // `remove_dir_all` does not fail with `ERROR_SHARING_VIOLATION`.
         #[cfg(not(unix))]
         drop(held);
         if remove_path_any(&store.path()).is_ok() {

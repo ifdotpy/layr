@@ -743,16 +743,27 @@ impl ProjectDb {
 
     /// Execute a short IMMEDIATE write transaction (millisecond-transaction invariant).
     pub fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        self.write_inner(f, true)
+    }
+
+    /// Execute a write transaction for rebuildable cache rows without forcing an immediate
+    /// `wal_checkpoint(PASSIVE)` (avoids extra fsyncs on read-path `stat_cache` updates).
+    pub(crate) fn write_cache<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        self.write_inner(f, false)
+    }
+
+    fn write_inner<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>, checkpoint: bool) -> Result<T> {
         layr_objects::cost::inc(layr_objects::cost::Cost::SqlWriteTxns);
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let out = f(&tx)?;
             tx.commit()?;
             // Closing the last connection used to fold the WAL into `meta.sqlite` after every
-            // write. The shared connection stays open, so fold it here: then the main file alone
-            // holds every committed write once no reader pins the WAL. The commit is already
-            // durable in the WAL, so a checkpoint that cannot finish is not a failed write.
-            let _ = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
+            // write. The shared connection stays open, so fold it here for authoritative writes:
+            // then the main file alone holds every committed write once no reader pins the WAL.
+            if checkpoint {
+                let _ = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
+            }
             Ok(out)
         })
     }

@@ -372,35 +372,31 @@ impl NodeImageEngine {
         Some(existing)
     }
 
+    fn record_ro_lease(&self, key: &str, holder_id: Option<&str>) {
+        if let Some(h) = holder_id {
+            self.ro_leases.lock().unwrap().entry(key.to_owned()).or_default().insert(h.to_owned());
+        }
+    }
+
+    fn try_hit_ro_mount(&self, key: &str, holder_id: Option<&str>) -> Option<(Arc<SharedRoMount>, bool, usize)> {
+        let existing = self.touch_ro_mount(key)?;
+        self.record_ro_lease(key, holder_id);
+        Some((existing, true, 0))
+    }
+
     pub(crate) fn ensure_shared_ro_erofs(
-        &self,
-        tree_id: ObjectId,
-        peer_url: Option<&str>,
-        s3_url: Option<&str>,
-        project: Option<&str>,
-        cache_name: Option<&str>,
-        holder_id: Option<&str>,
+        &self, tree_id: ObjectId, peer_url: Option<&str>, s3_url: Option<&str>,
+        project: Option<&str>, cache_name: Option<&str>, holder_id: Option<&str>,
     ) -> Result<(Arc<SharedRoMount>, bool, usize)> {
         let key = tree_id.to_hex();
-        if let Some(existing) = self.touch_ro_mount(&key) {
-            if let Some(h) = holder_id {
-                self.ro_leases.lock().unwrap().entry(key).or_default().insert(h.to_string());
-            }
-            return Ok((existing, true, 0));
-        }
+        if let Some(hit) = self.try_hit_ro_mount(&key, holder_id) { return Ok(hit); }
 
         let _guard = self.ro_mount_lock.lock().unwrap();
-        if let Some(existing) = self.touch_ro_mount(&key) {
-            if let Some(h) = holder_id {
-                self.ro_leases.lock().unwrap().entry(key).or_default().insert(h.to_string());
-            }
-            return Ok((existing, true, 0));
-        }
+        if let Some(hit) = self.try_hit_ro_mount(&key, holder_id) { return Ok(hit); }
 
         self.evict_idle_ro_mounts(self.max_idle_ro_mounts);
 
-        let (manifest, dev, prefetched) =
-            self.load_block_device(tree_id, peer_url, s3_url, project, cache_name)?;
+        let (manifest, dev, prefetched) = self.load_block_device(tree_id, peer_url, s3_url, project, cache_name)?;
         if manifest.kind != BlockImageKind::Erofs {
             bail!("expected EROFS image for shared RO mount, got {:?}", manifest.kind);
         }
@@ -412,19 +408,12 @@ impl NodeImageEngine {
         let _ = dev.prefetch_hot_chunks();
 
         let shared = Arc::new(SharedRoMount {
-            mount_point,
-            manifest,
-            device: dev,
+            mount_point, manifest, device: dev,
             last_used_seq: AtomicU64::new(self.ro_use_seq.fetch_add(1, Ordering::Relaxed)),
             _block_dev: block_dev,
         });
-        let entry = {
-            let mut map = self.ro_mounts.lock().unwrap();
-            map.entry(key.clone()).or_insert_with(|| shared.clone()).clone()
-        };
-        if let Some(h) = holder_id {
-            self.ro_leases.lock().unwrap().entry(key).or_default().insert(h.to_string());
-        }
+        let entry = self.ro_mounts.lock().unwrap().entry(key.clone()).or_insert_with(|| shared.clone()).clone();
+        self.record_ro_lease(&key, holder_id);
         self.pin_tree_on_peer(peer_url, tree_id);
         Ok((entry, false, prefetched))
     }

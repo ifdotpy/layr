@@ -32,6 +32,7 @@
 | `cost_contracts` | `dirty_status_scales_as_o_dirty_not_o_tree` | Dirty `status` with 1 modified file hashes O(1) files as tree size doubles (100 -> 200). |
 | `cost_contracts` | `every_public_cli_command_executes_a_real_cost_contract` | Every visible public top-level CLI command executes a real, non-vacuous runtime cost contract. |
 | `cost_contracts` | `fork_and_close_scale_as_o_1_db_work_with_zero_hashing` | `fork` and `close` do zero content hashing on a warmed workspace, O(1) SQL write transactions, |
+| `cost_contracts` | `fork_and_land_preserve_warm_build_cache_and_seeded_stat_cache` | Cache warmth contract: `fork` adopts a warm build cache + seeded `stat_cache` with zero |
 | `cost_contracts` | `fork_from_line_reuses_warm_stat_cache` | `fork --from-line` reuses the source line's warm `stat_cache` for pre/post source checks and |
 | `cost_contracts` | `fork_seeds_the_new_line_stat_cache` | `fork --from-line` hashes the copy to verify it and seeds the new line's stat cache with those |
 | `cost_contracts` | `layer_review_release_trust_daemon_and_sys_obey_cost_contracts` | `layer`, `review`, `release`, `trust`, `daemon`, and `sys` commands obey zero-write read and bounded write budgets. |

@@ -237,10 +237,8 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
             let (home, notify, gc_coord, pstate, pool) = (
                 ctx.home.clone(), stop_notify.clone(), server.gc_coordinator(), server.policy_state(), server.object_pool(),
             );
-            let interval = Duration::from_secs(flags.gc_interval_secs.max(3600));
             let has_timer = flags.gc_interval_secs > 0;
             let timer_interval = Duration::from_secs(if has_timer { flags.gc_interval_secs } else { u64::MAX / 2 });
-            let _ = interval;
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -800,19 +798,8 @@ pub fn cmd_host_start(
     let restart_exe: Option<PathBuf> = rt.block_on(async {
         let vfs_state = Arc::new(VfsHostState::new(ctx.home.clone()));
         let (control_addr, control_shutdown) = bind_host_control_server(vfs_state.clone()).await?;
-        #[cfg(unix)]
-        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         // One signal subscription spans publication, handoff and active service.
-        // A signal received during promotion must still reach the new owner.
-        let shutdown = async {
-            #[cfg(unix)]
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = sigterm.recv() => {}
-            }
-            #[cfg(not(unix))]
-            let _ = tokio::signal::ctrl_c().await;
-        };
+        let shutdown = async { let _ = wait_for_shutdown_signal().await; };
         tokio::pin!(shutdown);
         let mut state_file = HostStateFile {
             predecessor: lease.previous.take(),

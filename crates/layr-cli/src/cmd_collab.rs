@@ -112,13 +112,7 @@ pub fn print_run(repo: &Repo, res: &layr_run::RunResult, state_id: Option<&str>)
     }
 }
 
-pub fn execute_bisect(
-    ctx: &CliCtx,
-    good: &str,
-    bad: &str,
-    on_peer: Option<String>,
-    command: Vec<String>,
-) -> Result<layr_run::BisectResult> {
+pub fn execute_bisect(ctx: &CliCtx, good: &str, bad: &str, on_peer: Option<String>, command: Vec<String>) -> Result<layr_run::BisectResult> {
     let repo = ctx.open_repo()?;
     if command.is_empty() { bail!("bisect requires a test command after `--`"); }
     let line = ctx.active_line();
@@ -128,15 +122,8 @@ pub fn execute_bisect(
     bisect(&repo, &resolve(good)?, &resolve(bad)?, command, on_peer)
 }
 
-pub fn execute_bisect_range(
-    ctx: &CliCtx,
-    range: &str,
-    on_peer: Option<String>,
-    command: Vec<String>,
-) -> Result<layr_run::BisectResult> {
-    let (good, bad) = range
-        .split_once("..")
-        .ok_or_else(|| anyhow!("--bisect expects `<good>..<bad>`, got '{range}'"))?;
+pub fn execute_bisect_range(ctx: &CliCtx, range: &str, on_peer: Option<String>, command: Vec<String>) -> Result<layr_run::BisectResult> {
+    let (good, bad) = range.split_once("..").ok_or_else(|| anyhow!("--bisect expects `<good>..<bad>`, got '{range}'"))?;
     execute_bisect(ctx, good, bad, on_peer, command)
 }
 
@@ -505,11 +492,7 @@ pub fn cmd_cache_fetch_warm(ctx: &CliCtx, args: FetchWarmArgs) -> Result<()> {
 
     let cfg = layr_core::GlobalConfig::load_or_init(&ctx.home)?;
     let (remote_url, auth_token) = if remote.contains("://") {
-        let tok = cfg
-            .remotes
-            .values()
-            .find(|r| r.url == remote)
-            .and_then(|r| r.auth_token.clone())
+        let tok = cfg.remotes.values().find(|r| r.url == remote).and_then(|r| r.auth_token.clone())
             .or_else(|| std::env::var("LAYR_AUTH_TOKEN").ok().filter(|s| !s.is_empty()));
         (remote, tok)
     } else if let Some(policy) = cfg.remotes.get(&remote) {
@@ -517,35 +500,14 @@ pub fn cmd_cache_fetch_warm(ctx: &CliCtx, args: FetchWarmArgs) -> Result<()> {
     } else {
         bail!("remote '{remote}' is neither a URL nor a configured global remote");
     };
-
     let rep = layr_net::stream_fetch_and_warm_cache(
-        &ctx.home,
-        &project,
-        &remote_url,
-        auth_token,
-        &workspace,
-        &cname,
-        &eff_path,
-        &eff_adapter,
-        fallback_latest,
+        &ctx.home, &project, &remote_url, auth_token, &workspace, &cname, &eff_path, &eff_adapter, fallback_latest,
     )?;
-
     ctx.emit_or(&rep, || {
-        println!(
-            "Cache '{cname}': warm_hit={} exact={} cold_fallback={} native={} blobs={} bytes={} fetch_ms={} reloc_ms={} total_ms={}",
-            rep.warm_hit,
-            rep.exact_hit,
-            rep.cold_fallback,
-            rep.cache_dir.display(),
-            rep.blobs_fetched,
-            rep.bytes_written,
-            rep.fetch_and_unpack_ms,
-            rep.relocate_ms,
-            rep.total_ms,
-        );
-        if let Some(ref diag) = rep.diagnostic {
-            eprintln!("warning: {diag}");
-        }
+        println!("Cache '{cname}': warm_hit={} exact={} cold_fallback={} native={} blobs={} bytes={} fetch_ms={} reloc_ms={} total_ms={}",
+            rep.warm_hit, rep.exact_hit, rep.cold_fallback, rep.cache_dir.display(),
+            rep.blobs_fetched, rep.bytes_written, rep.fetch_and_unpack_ms, rep.relocate_ms, rep.total_ms);
+        if let Some(ref diag) = rep.diagnostic { eprintln!("warning: {diag}"); }
     })
 }
 
@@ -570,12 +532,14 @@ pub(crate) fn warm_line(
     repo: &layr_core::Repo, line: &layr_core::LineRecord, names: &[String], source: Option<&layr_core::LineRecord>,
     explicit: bool,
 ) -> Result<CacheOutcomes> {
-    warm_line_mode(repo, line, names, source, explicit, false, None)
+    warm_line_mode(repo, line, names, source, explicit, false, None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn warm_line_mode(
     repo: &layr_core::Repo, line: &layr_core::LineRecord, names: &[String], source: Option<&layr_core::LineRecord>,
     explicit: bool, fresh_checkout: bool, from_hint: Option<&str>,
+    lowered_out: Option<&mut std::collections::HashMap<String, (layr_objects::fsutil::FileStatKey, layr_objects::fsutil::FileStatKey, u32)>>,
 ) -> Result<CacheOutcomes> {
     let root = Path::new(&line.path);
     let config = repo.load_effective_config(Some(root))?;
@@ -592,6 +556,7 @@ pub(crate) fn warm_line_mode(
         let path = root.join(&decl.path);
         let has_head = line.layer_heads.contains_key("main");
         let mut cached_platform = None;
+        let mut store_empty = false;
         if source.is_none() && fresh_checkout && selected && has_head {
             let head = &line.layer_heads["main"];
             let (exact, has_store_ancestor) = if CacheManager::has_any_cache_rows(repo, &name, &decl.path)? {
@@ -602,6 +567,7 @@ pub(crate) fn warm_line_mode(
                 cached_platform = Some(p);
                 (ex, anc)
             } else {
+                store_empty = true;
                 (false, false)
             };
             if !exact {
@@ -611,6 +577,12 @@ pub(crate) fn warm_line_mode(
                     outcomes.insert(name, cache_outcome(&rep));
                     continue;
                 }
+            }
+            if store_empty && !explicit && layr_cache::adapter_evidence(&decl.adapter) == layr_cache::Evidence::None
+                && CacheManager::prepare_cold_managed_dir(repo, &line.name, root, &name, &decl)?
+            {
+                outcomes.insert(name, "cold: no entry".into());
+                continue;
             }
         }
         let restore = (selected && has_head).then_some(|batch: &mut _| {
@@ -628,6 +600,7 @@ pub(crate) fn warm_line_mode(
         }
     }
     batch.finish(root, &mut [])?;
+    if let Some(out) = lowered_out { out.extend(batch.lowered_stats); }
     repo.sync_line_cache_excludes(line);
     Ok(outcomes)
 }

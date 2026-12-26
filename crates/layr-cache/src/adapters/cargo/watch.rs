@@ -485,6 +485,10 @@ pub(super) fn collect_cargo_unit_roots(
     }
 
     let mut inv: Option<RepoInventory> = None;
+    let mut is_unique_pkg = |pkg: &str, canon_r: &Path| {
+        let inv = inv.get_or_insert_with(|| RepoInventory::scan(canon_root, &ws_base, wctx, cache_dir));
+        inv.clean && !inv.ambiguous.contains(pkg) && inv.pkgs.get(pkg).is_some_and(|rs| rs.len() == 1 && rs[0] == canon_r)
+    };
     let mut manifest_names: HashMap<PathBuf, Result<Option<String>, ()>> = HashMap::new();
     let mut anc_manifests: HashMap<PathBuf, Result<Option<(PathBuf, bool, String)>, ()>> = HashMap::new();
     let mut unit_roots: HashMap<PathBuf, PkgRoot> = HashMap::new();
@@ -564,12 +568,7 @@ pub(super) fn collect_cargo_unit_roots(
                     }
                 }
                 if ok && let Some((canon_r, sym_pfx)) = agreed {
-                    if canon_r.starts_with(canon_root) {
-                        let inv = inv.get_or_insert_with(|| RepoInventory::scan(canon_root, &ws_base, wctx, cache_dir));
-                        if !inv.clean || inv.ambiguous.contains(pkg) || inv.pkgs.get(pkg).is_none_or(|rs| rs.len() != 1 || rs[0] != canon_r) {
-                            continue;
-                        }
-                    }
+                    if canon_r.starts_with(canon_root) && !is_unique_pkg(pkg, &canon_r) { continue; }
                     unit_roots.insert(unit_dir.clone(), pkg_root_from_canon(canon_r, sym_pfx, canon_root));
                 }
             }
@@ -660,12 +659,7 @@ pub(super) fn collect_cargo_unit_roots(
         }
         if cands.len() != 1 { continue; }
         let (canon_r, (is_abs, sym_pfx, _)) = cands.into_iter().next().unwrap();
-        if !is_abs {
-            let inv = inv.get_or_insert_with(|| RepoInventory::scan(canon_root, &ws_base, wctx, cache_dir));
-            if !inv.clean || inv.ambiguous.contains(pkg) || inv.pkgs.get(pkg).is_none_or(|rs| rs.len() != 1 || rs[0] != canon_r) {
-                continue;
-            }
-        }
+        if !is_abs && !is_unique_pkg(pkg, &canon_r) { continue; }
         unit_roots.insert(unit_dir.clone(), pkg_root_from_canon(canon_r, sym_pfx, canon_root));
     }
 

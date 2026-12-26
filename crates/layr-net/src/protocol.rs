@@ -834,17 +834,13 @@ pub(crate) fn apply_project_meta_opts(
         let vis = layer_vis.get(&c.layer).cloned().unwrap_or_else(|| {
             if c.layer == layr_core::MAIN_LAYER { LayerVisibility::Public } else { LayerVisibility::Private }
         });
-        if c.layer == layr_core::MAIN_LAYER {
-            if c.on_base.is_some() { return Err(HttpError::bad_request("zero-leak violation: public layer 'main' commit must not set on_base")); }
-            if GitOid::from_hex(&c.oid).is_err() || GitOid::from_hex(&c.tree_id).is_err() {
-                return Err(HttpError::bad_request(format!("public layer 'main' commit '{}' must use canonical 40-char Git SHA-1 OIDs", c.oid)));
+        if c.layer == layr_core::MAIN_LAYER || vis == LayerVisibility::Git {
+            if c.layer == layr_core::MAIN_LAYER && c.on_base.is_some() {
+                return Err(HttpError::bad_request("zero-leak violation: public layer 'main' commit must not set on_base"));
             }
-        } else if vis == LayerVisibility::Git {
             if GitOid::from_hex(&c.oid).is_err() || GitOid::from_hex(&c.tree_id).is_err() {
-                return Err(HttpError::bad_request(format!("git layer '{}' commit '{}' must use canonical 40-char Git SHA-1 OIDs", c.layer, c.oid)));
-            }
-            if c.on_base.as_deref().is_some_and(|b| GitOid::from_hex(b).is_err()) {
-                return Err(HttpError::bad_request(format!("invalid on_base GitOid on git layer commit '{}'", c.oid)));
+                let kind = if c.layer == layr_core::MAIN_LAYER { "public" } else { "git" };
+                return Err(HttpError::bad_request(format!("{kind} layer '{}' commit '{}' must use canonical 40-char Git SHA-1 OIDs", c.layer, c.oid)));
             }
         } else {
             if ObjectId::from_hex(&c.oid).is_err() || ObjectId::from_hex(&c.tree_id).is_err() {
@@ -853,9 +849,9 @@ pub(crate) fn apply_project_meta_opts(
             if msg_blob.len() < 5 || &msg_blob[..5] != b"LYRE1" {
                 return Err(HttpError::bad_request(format!("zero-leak violation: private layer '{}' commit '{}' message_blob is not AEAD encrypted (missing LYRE1 header)", c.layer, c.oid)));
             }
-            if c.on_base.as_deref().is_some_and(|b| GitOid::from_hex(b).is_err()) {
-                return Err(HttpError::bad_request(format!("invalid on_base GitOid on private commit '{}'", c.oid)));
-            }
+        }
+        if c.on_base.as_deref().is_some_and(|b| GitOid::from_hex(b).is_err()) {
+            return Err(HttpError::bad_request(format!("invalid on_base GitOid on layer '{}' commit '{}'", c.layer, c.oid)));
         }
         incoming_commits.insert(c.oid.clone(), (c, msg_blob, raw_git));
     }
@@ -1300,34 +1296,18 @@ async fn dispatch_request(
     // 1. GET /v2/health
     if method == Method::GET && path == "/v2/health" {
         let cfg = GlobalConfig::load_or_init(&state.home).map_err(HttpError::internal)?;
-        return Ok(json_response(
-            StatusCode::OK,
-            &HealthResponse {
-                peer_id: cfg.peer.id,
-                name: cfg.peer.name,
-                pub_sign: cfg.peer.sign_public_b64,
-                pub_box: cfg.peer.box_public_b64,
-                version: "2".to_string(),
-                push_expect_cas: true,
-            },
-        ));
+        return Ok(json_response(StatusCode::OK, &HealthResponse {
+            peer_id: cfg.peer.id, name: cfg.peer.name, pub_sign: cfg.peer.sign_public_b64,
+            pub_box: cfg.peer.box_public_b64, version: "2".into(), push_expect_cas: true,
+        }));
     }
-
-    // 1b. GET /metrics (Prometheus text exposition format 0.0.4, unauthenticated)
     if method == Method::GET && path == "/metrics" {
         let body = render_prometheus_metrics(&state).await;
-        return Ok(Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", PROMETHEUS_CONTENT_TYPE)
-            .body(Full::new(Bytes::from(body)))
-            .expect("build metrics response"));
+        return Ok(Response::builder().status(StatusCode::OK).header("content-type", PROMETHEUS_CONTENT_TYPE)
+            .body(Full::new(Bytes::from(body))).expect("build metrics response"));
     }
-
-    // 2. POST /v2/pair
     if method == Method::POST && path == "/v2/pair" {
-        let Some(ps) = &state.pair_state else {
-            return Err(HttpError::forbidden("pairing is not enabled on this server"));
-        };
+        let Some(ps) = &state.pair_state else { return Err(HttpError::forbidden("pairing is not enabled on this server")); };
         let pair_req: PairRequest = parse_body_json(&body_bytes, "PairRequest")?;
         let resp = handle_pair_request(&state.home, ps, pair_req).map_err(|e| {
             let msg = e.to_string();
@@ -1609,25 +1589,18 @@ pub struct PeerClient {
 }
 
 fn resolve_bearer_token(explicit: Option<&str>) -> Option<String> {
-    let read_token_value = |raw: &str| -> Option<String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return None;
+    let read_val = |raw: &str| -> Option<String> {
+        let t = raw.trim();
+        if t.is_empty() { return None; }
+        if let Some(p) = t.strip_prefix("file:").or_else(|| t.strip_prefix('@')) {
+            let tok = std::fs::read_to_string(p.trim()).ok()?.trim().to_string();
+            return (!tok.is_empty()).then_some(tok);
         }
-        if let Some(path) = trimmed
-            .strip_prefix("file:")
-            .or_else(|| trimmed.strip_prefix('@'))
-        {
-            let content = std::fs::read_to_string(path.trim()).ok()?;
-            let tok = content.trim().to_string();
-            return if tok.is_empty() { None } else { Some(tok) };
-        }
-        Some(trimmed.to_string())
+        Some(t.to_string())
     };
-
-    if let Some(tok) = explicit.and_then(read_token_value) { return Some(tok); }
-    if let Ok(val) = std::env::var("LAYR_GATEWAY_TOKEN") && let Some(tok) = read_token_value(&val) { return Some(tok); }
-    std::env::var("LAYR_GATEWAY_TOKEN_FILE").ok().and_then(|p| read_token_value(&format!("file:{}", p.trim())))
+    explicit.and_then(read_val)
+        .or_else(|| std::env::var("LAYR_GATEWAY_TOKEN").ok().and_then(|v| read_val(&v)))
+        .or_else(|| std::env::var("LAYR_GATEWAY_TOKEN_FILE").ok().and_then(|p| read_val(&format!("file:{}", p.trim()))))
 }
 
 impl std::fmt::Debug for PeerClient {

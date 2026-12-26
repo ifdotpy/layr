@@ -44,6 +44,27 @@ fn apply_file_mtime(file: &fs::File, dst: &Path, time: std::time::SystemTime, ex
     }
 }
 
+/// Clone extents from open `src` fd into open `dst` fd via Linux `FICLONE`.
+/// Returns `Ok(true)` on success, or `Ok(false)` when unsupported on this filesystem.
+pub fn try_ficlone_fd(src: &fs::File, dst: &fs::File) -> std::io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        const FICLONE: libc::c_ulong = 0x4004_9409;
+        // SAFETY: FICLONE ioctl takes source fd by value on two open regular-file descriptors.
+        if unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) } == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EXDEV | libc::EINVAL | libc::ENOSYS | libc::EROFS | libc::EPERM | libc::EACCES | libc::ETXTBSY)) {
+            return Ok(false);
+        }
+        Err(err)
+    }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = (src, dst); Ok(false) }
+}
+
 fn reflink_file_mode(src: &Path, dst: &Path, exact: bool) -> Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
@@ -59,22 +80,16 @@ fn reflink_file_mode(src: &Path, dst: &Path, exact: bool) -> Result<()> {
     }
 
     #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        const FICLONE: libc::c_ulong = 0x4004_9409;
-        if let (Ok(s), Ok(d)) = (fs::File::open(src), fs::File::create(dst)) {
-            // SAFETY: FICLONE ioctl takes source fd by value.
-            let rc = unsafe { libc::ioctl(d.as_raw_fd(), FICLONE as _, s.as_raw_fd()) };
-            if rc == 0 {
-                let meta = s.metadata()?;
-                apply_file_mtime(&d, dst, meta.modified()?, exact)?;
-                let _ = fs::set_permissions(dst, meta.permissions());
-                crate::cost::inc(crate::cost::Cost::ReflinkFiles);
-                return Ok(());
-            }
-            drop(d);
-            let _ = fs::remove_file(dst);
+    if let (Ok(s), Ok(d)) = (fs::File::open(src), fs::File::create(dst)) {
+        if matches!(try_ficlone_fd(&s, &d), Ok(true)) {
+            let meta = s.metadata()?;
+            apply_file_mtime(&d, dst, meta.modified()?, exact)?;
+            let _ = fs::set_permissions(dst, meta.permissions());
+            crate::cost::inc(crate::cost::Cost::ReflinkFiles);
+            return Ok(());
         }
+        drop(d);
+        let _ = fs::remove_file(dst);
     }
 
     let src_meta = fs::metadata(src)?;
@@ -155,12 +170,8 @@ fn restore_cloned_dir_times(src: &Path, dst: &Path) -> Result<()> {
     let mut dirs = Vec::new();
     walk(src, dst, &mut dirs)?;
     dirs.push((dst.to_path_buf(), fs::metadata(src)?.modified()?));
-    use std::os::unix::fs::OpenOptionsExt;
     for (dir, time) in dirs {
-        let f = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-            .open(&dir)
+        let f = crate::fsutil::open_nofollow(&dir, false, true)
             .with_context(|| format!("open cloned dir {}", dir.display()))?;
         if !f.metadata()?.is_dir() {
             bail!("expected cloned directory at {}", dir.display());
@@ -170,18 +181,17 @@ fn restore_cloned_dir_times(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn remove_dir_tree_best_effort(dst: &Path) {
-    if fs::remove_dir_all(dst).is_ok() { return; }
-    let mut stack = vec![dst.to_path_buf()];
+pub fn make_tree_removable(root: &Path) {
+    let mut stack = vec![root.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(m) = fs::symlink_metadata(&d) else { continue };
         if m.file_type().is_symlink() { continue; }
         #[cfg(unix)]
         if m.is_dir() {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            use std::os::unix::fs::PermissionsExt;
             let mode = m.permissions().mode();
             if mode & 0o700 != 0o700
-                && let Ok(f) = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(&d)
+                && let Ok(f) = crate::fsutil::open_nofollow(&d, false, true)
             {
                 let _ = f.set_permissions(fs::Permissions::from_mode(mode | 0o700));
             }
@@ -197,6 +207,11 @@ fn remove_dir_tree_best_effort(dst: &Path) {
             if m.is_dir() && let Ok(rd) = fs::read_dir(&d) { stack.extend(rd.flatten().map(|e| e.path())); }
         }
     }
+}
+
+fn remove_dir_tree_best_effort(dst: &Path) {
+    if fs::remove_dir_all(dst).is_ok() { return; }
+    make_tree_removable(dst);
     let _ = fs::remove_dir_all(dst);
 }
 

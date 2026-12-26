@@ -27,13 +27,14 @@ const FILE_BUDGETS: &[(&str, usize)] = &[
     ("crates/layr-cache/src/adapters/exec/mod.rs", 80),
     ("crates/layr-cli/src/cc_daemon.rs", 540),
     ("crates/layr-cli/src/cmd_vcs.rs", 2590),
-    ("crates/layr-cli/src/main.rs", 1940),
+    ("crates/layr-cli/src/main.rs", 1600),
     ("crates/layr-cli/src/mcp.rs", 695),
-    ("crates/layr-core/src/repo.rs", 5390),
-    ("crates/layr-core/src/repo_merge.rs", 1050),
-    ("crates/layr-net/src/protocol.rs", 1890),
-    ("crates/layr-net/src/remote.rs", 2550),
-    ("crates/layr-node/src/erofs.rs", 1235),
+    ("crates/layr-core/src/git_index.rs", 640),
+    ("crates/layr-core/src/repo.rs", 5190),
+    ("crates/layr-core/src/repo_merge.rs", 1030),
+    ("crates/layr-net/src/protocol.rs", 1850),
+    ("crates/layr-net/src/remote.rs", 2330),
+    ("crates/layr-node/src/erofs.rs", 1050),
 ];
 
 const TOTAL_PROD_LOC_BUDGET: usize = 78_035;

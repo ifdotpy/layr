@@ -1342,9 +1342,9 @@ pub(crate) fn create_line_with_policy(repo: &Repo, mounts: &[String], args: Line
     }
     if has_write_policy { bail!("write policy requires a live LayrFS host (Linux FUSE3 or a mounted macOS FSKit project)"); }
     let fresh_checkout = attach_path.is_none() && !replay;
-    let (line, mut caches) = repo.create_native_line(&name, from.as_deref(), attach_path.as_deref(), !no_private, None, |line| {
+    let (line, mut caches) = repo.create_native_line_prepared(&name, from.as_deref(), attach_path.as_deref(), !no_private, None, |line, lowered| {
         let cache_existed = repo.project_dir.join("caches").join(&line.name).symlink_metadata().is_ok();
-        let outcomes = crate::cmd_collab::warm_line_mode(repo, line, mounts, None, false, fresh_checkout, from.as_deref())?;
+        let outcomes = crate::cmd_collab::warm_line_mode(repo, line, mounts, None, false, fresh_checkout, from.as_deref(), Some(lowered))?;
         if !cache_existed { repo.mark_line_cache_owner(line); }
         Ok(outcomes)
     })?;
@@ -1865,7 +1865,7 @@ pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, repo: &Repo, epoch: Opti
     }
     let target_heads = meta.base_heads.as_ref().unwrap_or(&line.layer_heads);
     let root = PathBuf::from(&line.path);
-    let changes = repo.workspace_changes_unlocked(&line)?;
+    let (changes, pre_activity) = repo.workspace_changes_readonly(&line)?;
     let mut added_paths = Vec::new();
     let mut dirty_tracked: Vec<(String, String)> = Vec::new();
     for (layer, entries) in changes {
@@ -1914,7 +1914,10 @@ pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, repo: &Repo, epoch: Opti
         Some(removed_old)
     };
     check_overlay_collisions(&src_dir, &root, is_new_fmt, &removable)?;
-    repo.db.write(|tx| layr_core::Repo::note_workspace_write_tx(tx, &line_name))?;
+    repo.db.write(|tx| {
+        if let Some(act) = pre_activity { layr_core::Repo::record_write_activity_tx(tx, &line, act)?; }
+        layr_core::Repo::note_workspace_write_tx(tx, &line_name)
+    })?;
     let remove_p = |p: &Path| { if p.symlink_metadata().is_ok() { let _ = fs::remove_file(p); prune_empty_ancestors(&root, p); } };
     for p in &added_paths { remove_p(p); }
     if let Some(removed_old) = full_restore {
@@ -2461,46 +2464,51 @@ pub(crate) fn print_archive_plan(plan: &ArchivePlan) {
     if !plan.archived.is_empty() { println!("Restore a line with `layr sys restore <name>`."); }
 }
 
+fn run_batch_names<T, F>(names: &[String], mut f: F) -> (Vec<T>, Vec<(String, String)>)
+where
+    F: FnMut(&str) -> Result<T>,
+{
+    let (mut done, mut failed) = (Vec::new(), Vec::new());
+    for name in names {
+        match f(name) {
+            Ok(v) => done.push(v),
+            Err(e) => failed.push((name.clone(), format!("{e:#}"))),
+        }
+    }
+    (done, failed)
+}
+
 /// `layr sys archive`: archive named lines; without names, show (or `--apply`) the inactivity policy.
 pub fn cmd_archive(ctx: &CliCtx, names: Vec<String>, inactive_days: Option<u32>, apply: bool, list: bool) -> Result<()> {
     let repo = ctx.open_repo()?;
     if list {
         let archived = repo.list_archived_lines()?;
-        if ctx.json { return ctx.emit_json(&archived); }
-        if archived.is_empty() { println!("No archived lines."); }
-        let now = now_unix();
-        for a in &archived {
-            println!("{:<24} archived {} ago, last activity {} ago, {} changed files kept  {}",
-                a.name, layr_core::format_age(now - a.archived_at), layr_core::format_age(now - a.last_activity), a.dirty_paths, a.archive_dir.display());
-        }
-        return Ok(());
+        return ctx.emit_or(&archived, || {
+            if archived.is_empty() { println!("No archived lines."); }
+            let now = now_unix();
+            for a in &archived {
+                println!("{:<24} archived {} ago, last activity {} ago, {} changed files kept  {}",
+                    a.name, layr_core::format_age(now - a.archived_at), layr_core::format_age(now - a.last_activity), a.dirty_paths, a.archive_dir.display());
+            }
+        });
     }
     if !names.is_empty() {
-        let (mut done, mut failed) = (Vec::new(), Vec::new());
-        for name in &names {
-            match repo.line_archive(name, ctx.line.as_deref(), None) {
-                Ok(a) => done.push(a),
-                Err(e) => failed.push((name.clone(), format!("{e:#}"))),
-            }
-        }
-        if ctx.json {
-            ctx.emit_json(&serde_json::json!({ "archived": done, "failed": failed }))?;
-        } else {
+        let (done, failed) = run_batch_names(&names, |n| repo.line_archive(n, ctx.line.as_deref(), None));
+        ctx.emit_or(&serde_json::json!({ "archived": done, "failed": failed }), || {
             for a in &done {
                 let kept = if a.dirty_paths > 0 { format!(" ({} changed files kept)", a.dirty_paths) } else { String::new() };
                 println!("Archived line '{}'{kept} -> {}", a.name, a.archive_dir.display());
             }
             if !done.is_empty() { println!("Restore with `layr sys restore <name>`."); }
-        }
+        })?;
         if !failed.is_empty() { bail!("{}", failure_summary("archived", &failed, names.len())); }
         return Ok(());
     }
-    let days = match inactive_days.or(repo.load_project_local_config()?.lines.archive_after_days.filter(|d| *d > 0)) {
-        Some(d) => d,
-        None => bail!("pass line names, or --inactive-days <N>, or set `layr sys config set lines.archive_after_days <N>`"),
+    let Some(days) = inactive_days.or(repo.load_project_local_config()?.lines.archive_after_days.filter(|d| *d > 0)) else {
+        bail!("pass line names, or --inactive-days <N>, or set `layr sys config set lines.archive_after_days <N>`");
     };
     let plan = run_archive_policy(ctx, &repo, days, apply)?;
-    if ctx.json { ctx.emit_json(&plan)?; } else { print_archive_plan(&plan); }
+    ctx.emit_or(&plan, || print_archive_plan(&plan))?;
     if !plan.failed.is_empty() { bail!("{}", failure_summary("archived", &plan.failed, plan.failed.len() + plan.archived.len())); }
     Ok(())
 }
@@ -2508,18 +2516,10 @@ pub fn cmd_archive(ctx: &CliCtx, names: Vec<String>, inactive_days: Option<u32>,
 /// `layr sys restore <name>...`: bring archived lines back exactly as they were archived.
 pub fn cmd_restore(ctx: &CliCtx, names: Vec<String>) -> Result<()> {
     let repo = ctx.open_repo()?;
-    let (mut done, mut failed) = (Vec::new(), Vec::new());
-    for name in &names {
-        match repo.line_restore(name) {
-            Ok(l) => done.push(l),
-            Err(e) => failed.push((name.clone(), format!("{e:#}"))),
-        }
-    }
-    if ctx.json {
-        ctx.emit_json(&serde_json::json!({ "restored": done, "failed": failed }))?;
-    } else {
+    let (done, failed) = run_batch_names(&names, |n| repo.line_restore(n));
+    ctx.emit_or(&serde_json::json!({ "restored": done, "failed": failed }), || {
         for l in &done { println!("Restored line '{}' at {}", l.name, l.path); }
-    }
+    })?;
     if !failed.is_empty() { bail!("{}", failure_summary("restored", &failed, names.len())); }
     Ok(())
 }

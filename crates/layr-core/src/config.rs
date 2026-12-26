@@ -539,8 +539,10 @@ impl RepoConfig {
 }
 
 /// Global Git `user.name` and `user.email`, each the last value set as `git config --get`
-/// reports it, with empty values left out.
+/// reports it, with empty values left out. Uses a pure-Rust fast path and falls back to `git`
+/// on `[include]`/`[includeIf]`, non-UTF-8 files, or backslash escapes.
 fn git_global_identity() -> BTreeMap<String, String> {
+    if let Some(fast) = try_git_global_identity_fast() { return fast; }
     let out = std::process::Command::new("git")
         .args(["config", "--global", "-z", "--get-regexp", r"^user\.(name|email)$"])
         .stdin(std::process::Stdio::null())
@@ -561,6 +563,25 @@ fn git_global_identity() -> BTreeMap<String, String> {
         if value.is_empty() { found.remove(key); } else { found.insert(key.to_owned(), value.to_owned()); }
     }
     found
+}
+
+fn try_git_global_identity_fast() -> Option<BTreeMap<String, String>> {
+    let Some(path) = crate::git_remotes::git_global_config_file() else { return Some(BTreeMap::new()); };
+    let mut found = BTreeMap::new();
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(found),
+        Err(_) => return None,
+    };
+    let ok = crate::git_remotes::scan_simple_git_config(&raw, |sec, k, raw_v| {
+        if sec != "user" || (k != "name" && k != "email") { return true; }
+        let fk = format!("user.{k}");
+        let Some(raw_v) = raw_v else { found.remove(&fk); return true; };
+        let Some(v) = crate::git_remotes::strip_git_cfg_val(raw_v) else { return false; };
+        if v.is_empty() { found.remove(&fk); } else { found.insert(fk, v); }
+        true
+    });
+    ok.then_some(found)
 }
 
 fn hostname_fallback() -> String {

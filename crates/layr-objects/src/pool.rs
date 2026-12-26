@@ -177,6 +177,19 @@ pub struct ObjectPool {
     fetcher: Option<Arc<dyn ReadThroughFetcher>>,
 }
 
+/// Holds a shared GC barrier and decrements the per-thread pin count before releasing the lock.
+/// `!Send` (cannot migrate to another thread where `THREAD_PINS` would leak) yet `Sync` (can be
+/// borrowed across scoped Rayon parallel reads that finish before the guard drops).
+pub struct GitPackPinGuard {
+    packs: Arc<GitPackSet>,
+    _lock: fs::File,
+    _not_send: std::marker::PhantomData<std::sync::MutexGuard<'static, ()>>,
+}
+
+impl Drop for GitPackPinGuard {
+    fn drop(&mut self) { self.packs.pin_exit(); }
+}
+
 impl std::fmt::Debug for ObjectPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ObjectPool").field("root", &self.root).finish()
@@ -222,6 +235,33 @@ impl ObjectPool {
         let f = self.snapshot_barrier()?;
         f.lock_shared()?;
         Ok(f)
+    }
+
+    /// Pin loaded Git packs under a read-only shared GC barrier so batch reads skip per-object
+    /// pack path stats. Never creates `.snapshot.lock` on read-only pools (`Ok(None)` if absent,
+    /// unreadable, unsupported, or busy when `!blocking`).
+    pub fn pin_git_packs(&self, blocking: bool) -> Result<Option<GitPackPinGuard>> {
+        use std::io::ErrorKind;
+        let file = match fs::File::open(self.root.join(".snapshot.lock")) {
+            Ok(f) => f,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::Unsupported) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if blocking {
+            if let Err(e) = file.lock_shared() {
+                if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::Unsupported) { return Ok(None); }
+                return Err(e.into());
+            }
+        } else {
+            match file.try_lock_shared() {
+                Ok(()) => {}
+                Err(fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(fs::TryLockError::Error(e)) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::Unsupported) => return Ok(None),
+                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+        self.git_packs.pin_enter();
+        Ok(Some(GitPackPinGuard { packs: Arc::clone(&self.git_packs), _lock: file, _not_send: std::marker::PhantomData }))
     }
 
     /// Sample the filesystem's own mtime clock via a fresh 0-byte file in `objects/tmp/`.

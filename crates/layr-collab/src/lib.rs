@@ -319,52 +319,27 @@ pub(crate) const CHANGE_COLS: &str = "id, change_id, target_ref, head_oid, sourc
 pub(crate) fn change_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChangeRecord> {
     let st: String = r.get(8)?;
     Ok(ChangeRecord {
-        id: r.get(0)?,
-        change_id: r.get(1)?,
-        target_ref: r.get(2)?,
-        head_oid: r.get(3)?,
-        source_head_oid: r.get(4)?,
-        expected_target_oid: r.get(5)?,
-        title: r.get(6)?,
-        description: r.get(7)?,
-        status: ChangeStatus::from_str(&st),
-        author_peer: r.get(9)?,
-        queue_seq: r.get(10)?,
-        created_at: r.get(11)?,
-        updated_at: r.get(12)?,
+        id: r.get(0)?, change_id: r.get(1)?, target_ref: r.get(2)?, head_oid: r.get(3)?,
+        source_head_oid: r.get(4)?, expected_target_oid: r.get(5)?, title: r.get(6)?,
+        description: r.get(7)?, status: ChangeStatus::from_str(&st), author_peer: r.get(9)?,
+        queue_seq: r.get(10)?, created_at: r.get(11)?, updated_at: r.get(12)?,
     })
 }
 
 pub fn get_change(repo: &Repo, id: &str) -> Result<Option<ChangeRecord>> {
-    repo.db.query_opt(
-        &format!("SELECT {CHANGE_COLS} FROM changes WHERE id = ?1 OR change_id = ?1 LIMIT 1"),
-        params![id],
-        change_from_row,
-    )
+    repo.db.query_opt(&format!("SELECT {CHANGE_COLS} FROM changes WHERE id = ?1 OR change_id = ?1 LIMIT 1"), params![id], change_from_row)
 }
 
 pub fn list_changes(repo: &Repo, status_filter: Option<ChangeStatus>) -> Result<Vec<ChangeRecord>> {
     let order = if status_filter == Some(ChangeStatus::Queued) {
         "CASE WHEN COALESCE(queued_at, updated_at, created_at) < 1000000000000 THEN COALESCE(queued_at, updated_at, created_at) * 1000 ELSE COALESCE(queued_at, updated_at, created_at) END ASC, created_at ASC, id ASC"
-    } else {
-        "created_at ASC"
-    };
-    let all = repo.db.query_vec(
-        &format!("SELECT {CHANGE_COLS} FROM changes ORDER BY {order}"),
-        [],
-        change_from_row,
-    )?;
-    Ok(match status_filter {
-        Some(sf) => all.into_iter().filter(|rec| rec.status == sf).collect(),
-        None => all,
-    })
+    } else { "created_at ASC" };
+    let all = repo.db.query_vec(&format!("SELECT {CHANGE_COLS} FROM changes ORDER BY {order}"), [], change_from_row)?;
+    Ok(match status_filter { Some(sf) => all.into_iter().filter(|rec| rec.status == sf).collect(), None => all })
 }
 
 fn now_unix_ms(fallback_s: i64) -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(fallback_s.saturating_mul(1000))
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(fallback_s.saturating_mul(1000), |d| d.as_millis() as i64)
 }
 
 pub fn set_change_status(repo: &Repo, id: &str, status: ChangeStatus, new_head: Option<&str>) -> Result<()> {
@@ -489,35 +464,19 @@ pub fn add_review(repo: &Repo, change_id: &str, verdict: &str, body: &str) -> Re
 }
 
 pub fn add_note(
-    repo: &Repo,
-    target_kind: &str,
-    target_id: &str,
-    tag: &str,
-    body: &str,
-    paths: &[String],
+    repo: &Repo, target_kind: &str, target_id: &str, tag: &str, body: &str, paths: &[String],
 ) -> Result<AttachmentRecord> {
     if !matches!(tag, "decision" | "rejected" | "note") {
         bail!("invalid note tag '{tag}' (expected decision | rejected | note)");
     }
     let trimmed = body.trim();
-    if trimmed.is_empty() {
-        bail!("note body cannot be empty");
-    }
-    let mut norm_paths: Vec<String> = paths
-        .iter()
-        .map(|p| {
-            let s = p.replace('\\', "/");
-            s.trim_start_matches("./").trim_start_matches('/').to_string()
-        })
-        .filter(|p| !p.is_empty())
-        .collect();
+    if trimmed.is_empty() { bail!("note body cannot be empty"); }
+    let mut norm_paths: Vec<String> = paths.iter()
+        .map(|p| p.replace('\\', "/").trim_start_matches("./").trim_start_matches('/').to_string())
+        .filter(|p| !p.is_empty()).collect();
     norm_paths.sort();
     norm_paths.dedup();
-    attach_with_blobs(
-        repo,
-        target_kind,
-        target_id,
-        AttachmentKind::Note,
+    attach_with_blobs(repo, target_kind, target_id, AttachmentKind::Note,
         serde_json::json!({
             "tag": tag,
             "body": trimmed,

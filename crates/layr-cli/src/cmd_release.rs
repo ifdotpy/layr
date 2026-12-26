@@ -43,51 +43,25 @@ pub fn parse_project_release_base(url: &str) -> Result<(String, String)> {
 
 fn read_optional_bearer_token(token_file: Option<&Path>) -> Result<Option<String>> {
     if let Some(p) = token_file {
-        let tok = fs::read_to_string(p)
-            .with_context(|| format!("reading token file {}", p.display()))?
-            .trim()
-            .to_string();
-        if tok.is_empty() {
-            bail!("token file {} is empty", p.display());
-        }
+        let tok = fs::read_to_string(p).with_context(|| format!("reading token file {}", p.display()))?.trim().to_string();
+        if tok.is_empty() { bail!("token file {} is empty", p.display()); }
         return Ok(Some(tok));
     }
-    if let Ok(p) = std::env::var("LAYR_GATEWAY_TOKEN_FILE")
-        && !p.trim().is_empty()
-        && let Ok(raw) = fs::read_to_string(p.trim())
-        && !raw.trim().is_empty()
-    {
-        return Ok(Some(raw.trim().to_string()));
-    }
-    if let Ok(tok) = std::env::var("LAYR_GATEWAY_TOKEN")
-        && !tok.trim().is_empty()
-    {
-        return Ok(Some(tok.trim().to_string()));
-    }
-    Ok(None)
+    let from_env_file = std::env::var("LAYR_GATEWAY_TOKEN_FILE").ok()
+        .filter(|p| !p.trim().is_empty())
+        .and_then(|p| fs::read_to_string(p.trim()).ok())
+        .map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    Ok(from_env_file.or_else(|| std::env::var("LAYR_GATEWAY_TOKEN").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())))
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
-}
+fn sha256_hex(bytes: &[u8]) -> String { hex::encode(Sha256::digest(bytes)) }
 
 fn parse_semver(tag: &str) -> Option<(u64, u64, u64, bool, String)> {
     let rest = tag.strip_prefix('v').unwrap_or(tag);
-    let (core, pre) = match rest.split_once('-') {
-        Some((c, p)) => (c, Some(p.to_string())),
-        None => (rest, None),
-    };
+    let (core, pre) = rest.split_once('-').map_or((rest, None), |(c, p)| (c, Some(p.to_string())));
     let mut parts = core.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    // Finals (is_final = true) sort above pre-releases (is_final = false).
-    Some((major, minor, patch, pre.is_none(), pre.unwrap_or_default()))
+    let (major, minor, patch) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    parts.next().is_none().then(|| (major, minor, patch, pre.is_none(), pre.unwrap_or_default()))
 }
 
 pub fn host_platform_slug() -> Result<&'static str> {
@@ -102,91 +76,54 @@ pub fn host_platform_slug() -> Result<&'static str> {
 /// Extract a single file matching `suffix` (e.g. `"/layr"` or `"layr"`) from a `.tar.gz` archive
 /// using pure Rust + `flate2` (zero external `tar` dependency).
 pub fn extract_tar_gz_member(tar_gz: &[u8], member_basename: &str) -> Result<Vec<u8>> {
-    let mut dec = GzDecoder::new(tar_gz);
     let mut tar = Vec::new();
-    dec.read_to_end(&mut tar)
-        .context("decompressing release tar.gz")?;
-
-    let mut pos = 0usize;
-    let mut pax_path: Option<String> = None;
-    let mut gnu_longname: Option<String> = None;
+    GzDecoder::new(tar_gz).read_to_end(&mut tar).context("decompressing release tar.gz")?;
+    let (mut pos, mut pax_path, mut gnu_longname) = (0usize, None, None);
 
     while pos + 512 <= tar.len() {
         let hdr = &tar[pos..pos + 512];
         pos += 512;
-        if hdr.iter().all(|&b| b == 0) {
-            break;
-        }
+        if hdr.iter().all(|&b| b == 0) { break; }
         let typeflag = hdr[156];
-        let size_field = std::str::from_utf8(&hdr[124..136])
-            .unwrap_or("")
-            .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
-        let size = if size_field.is_empty() {
-            0usize
-        } else {
-            usize::from_str_radix(size_field, 8)
-                .with_context(|| format!("invalid octal tar size '{size_field}'"))?
+        let size_field = std::str::from_utf8(&hdr[124..136]).unwrap_or("").trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+        let size = if size_field.is_empty() { 0 } else {
+            usize::from_str_radix(size_field, 8).with_context(|| format!("invalid octal tar size '{size_field}'"))?
         };
-        let data_end = pos
-            .checked_add(size)
-            .ok_or_else(|| anyhow!("tar entry size overflow"))?;
-        if data_end > tar.len() {
-            bail!("truncated tar archive");
-        }
+        let data_end = pos.checked_add(size).ok_or_else(|| anyhow!("tar entry size overflow"))?;
+        if data_end > tar.len() { bail!("truncated tar archive"); }
         let data = &tar[pos..data_end];
-        let padded = (size + 511) & !511;
-        pos = pos
-            .checked_add(padded)
-            .ok_or_else(|| anyhow!("tar entry offset overflow"))?;
+        pos = pos.checked_add((size + 511) & !511).ok_or_else(|| anyhow!("tar entry offset overflow"))?;
 
         if typeflag == b'x' {
-            // PAX extended header: `<len> <key>=<value>\n`
             if let Ok(text) = std::str::from_utf8(data) {
                 for line in text.lines() {
-                    if let Some((_, kv)) = line.split_once(' ')
-                        && let Some(p) = kv.strip_prefix("path=") {
-                            pax_path = Some(p.to_string());
-                        }
+                    if let Some((_, kv)) = line.split_once(' ') && let Some(p) = kv.strip_prefix("path=") {
+                        pax_path = Some(p.to_string());
+                    }
                 }
             }
             continue;
         }
         if typeflag == b'L' {
-            let name = String::from_utf8_lossy(data)
-                .trim_end_matches('\0')
-                .to_string();
-            gnu_longname = Some(name);
+            gnu_longname = Some(String::from_utf8_lossy(data).trim_end_matches('\0').to_string());
             continue;
         }
-
         let name = if let Some(p) = pax_path.take() {
-            gnu_longname = None;
-            p
+            gnu_longname = None; p
         } else if let Some(p) = gnu_longname.take() {
             p
         } else {
-            let raw_name = std::str::from_utf8(&hdr[0..100])
-                .unwrap_or("")
-                .trim_end_matches('\0');
-            let prefix = std::str::from_utf8(&hdr[345..500])
-                .unwrap_or("")
-                .trim_end_matches('\0');
-            if prefix.is_empty() {
-                raw_name.to_string()
-            } else {
-                format!("{prefix}/{raw_name}")
-            }
+            let raw_name = std::str::from_utf8(&hdr[0..100]).unwrap_or("").trim_end_matches('\0');
+            let prefix = std::str::from_utf8(&hdr[345..500]).unwrap_or("").trim_end_matches('\0');
+            if prefix.is_empty() { raw_name.to_string() } else { format!("{prefix}/{raw_name}") }
         };
-
-        let is_regular = typeflag == 0 || typeflag == b'0';
-        if is_regular {
+        if matches!(typeflag, 0 | b'0') {
             let norm = name.trim_start_matches("./");
             if norm == member_basename || norm.ends_with(&format!("/{member_basename}")) {
                 return Ok(data.to_vec());
             }
         }
     }
-
     bail!("release archive did not contain regular file '{member_basename}'")
 }
 
@@ -200,207 +137,99 @@ struct ReleasePublisher {
 }
 
 impl ReleasePublisher {
-    async fn upload(
-        &self,
-        name: &str,
-        bytes: Vec<u8>,
-        use_v2: bool,
-        allow_v1_fallback: bool,
-    ) -> Result<bool> {
+    async fn upload(&self, name: &str, bytes: Vec<u8>, use_v2: bool, allow_v1_fallback: bool) -> Result<bool> {
         let v2_path = format!("/v2/p/{}/release/{}/{name}", self.project, self.tag);
-        let v2_url = format!("{}{v2_path}", self.origin);
-        let v1_url = format!(
-            "{}/v1/p/{}/objects/public/release/{}/{name}",
-            self.origin, self.project, self.tag
+        let (v2_url, v1_url) = (
+            format!("{}{v2_path}", self.origin),
+            format!("{}/v1/p/{}/objects/public/release/{}/{name}", self.origin, self.project, self.tag),
         );
         if use_v2 {
-            let mut req = self
-                .client
-                .put(&v2_url)
-                .header("Content-Type", "application/octet-stream")
-                .header("Content-Length", bytes.len().to_string());
-            if let Some(tok) = self.token.as_deref() {
-                req = req.header("Authorization", format!("Bearer {tok}"));
+            let mut req = self.client.put(&v2_url)
+                .header("Content-Type", "application/octet-stream").header("Content-Length", bytes.len().to_string());
+            if let Some(tok) = self.token.as_deref() { req = req.header("Authorization", format!("Bearer {tok}")); }
+            if let Some(p) = self.peer.as_ref() && let Ok(auth) = sign_request(p, "PUT", &v2_path, &bytes) {
+                req = req.header(HEADER_PEER, auth.peer_id).header(HEADER_TS, auth.ts).header(HEADER_SIG, auth.sig);
             }
-            if let Some(p) = self.peer.as_ref()
-                && let Ok(auth) = sign_request(p, "PUT", &v2_path, &bytes)
-            {
-                req = req
-                    .header(HEADER_PEER, auth.peer_id)
-                    .header(HEADER_TS, auth.ts)
-                    .header(HEADER_SIG, auth.sig);
-            }
-            let resp = req
-                .body(bytes.clone())
-                .send()
-                .await
-                .with_context(|| format!("PUT {v2_url}"))?;
+            let resp = req.body(bytes.clone()).send().await.with_context(|| format!("PUT {v2_url}"))?;
             let code = resp.status().as_u16();
-            if matches!(code, 200 | 201 | 204 | 409 | 412) {
-                return Ok(true);
-            }
+            if matches!(code, 200 | 201 | 204 | 409 | 412) { return Ok(true); }
             if !allow_v1_fallback || (code != 404 && code != 405) {
-                let body = resp.text().await.unwrap_or_default();
-                bail!("PUT {v2_url} failed (HTTP {code}): {body}");
+                bail!("PUT {v2_url} failed (HTTP {code}): {}", resp.text().await.unwrap_or_default());
             }
         }
         let Some(tok) = self.token.as_deref() else {
-            bail!(
-                "gateway does not expose /v2/p/{}/release/* and no Bearer token was provided for v1 fallback",
-                self.project
-            );
+            bail!("gateway does not expose /v2/p/{}/release/* and no Bearer token was provided for v1 fallback", self.project);
         };
-        let resp = self
-            .client
-            .put(&v1_url)
+        let resp = self.client.put(&v1_url)
             .header("Authorization", format!("Bearer {tok}"))
             .header("Content-Type", "application/octet-stream")
             .header("Content-Length", bytes.len().to_string())
             .header("If-None-Match", "*")
-            .body(bytes)
-            .send()
-            .await
-            .with_context(|| format!("PUT {v1_url}"))?;
+            .body(bytes).send().await.with_context(|| format!("PUT {v1_url}"))?;
         let code = resp.status().as_u16();
-        if matches!(code, 200 | 201 | 204 | 409 | 412) {
-            return Ok(false);
-        }
-        let body = resp.text().await.unwrap_or_default();
-        bail!("PUT {v1_url} failed (HTTP {code}): {body}");
+        if matches!(code, 200 | 201 | 204 | 409 | 412) { return Ok(false); }
+        bail!("PUT {v1_url} failed (HTTP {code}): {}", resp.text().await.unwrap_or_default())
     }
 }
 
 /// Publish public release files directly to Layr Cloud over parallel HTTP/2 without layr-v1 or `.age`.
 pub fn cmd_release_publish(
-    ctx: &CliCtx,
-    tag: String,
-    public_url: String,
-    token_file: Option<PathBuf>,
-    state: Option<String>,
-    append: bool,
-    files: Vec<PathBuf>,
+    ctx: &CliCtx, tag: String, public_url: String, token_file: Option<PathBuf>,
+    state: Option<String>, append: bool, files: Vec<PathBuf>,
 ) -> Result<()> {
-    if !tag.starts_with('v') {
-        bail!("release tag must start with 'v' (e.g. v2.0.7), got '{tag}'");
-    }
-    if files.is_empty() {
-        bail!("at least one release file is required");
-    }
+    if !tag.starts_with('v') { bail!("release tag must start with 'v' (e.g. v2.0.7), got '{tag}'"); }
+    if files.is_empty() { bail!("at least one release file is required"); }
     let (origin, project) = parse_project_release_base(&public_url)?;
     let token = read_optional_bearer_token(token_file.as_deref())?;
-    let local_peer: Option<LocalPeerConfig> = GlobalConfig::load_or_init(&ctx.home)
-        .ok()
-        .map(|cfg| cfg.peer);
+    let local_peer = GlobalConfig::load_or_init(&ctx.home).ok().map(|cfg| cfg.peer);
     if token.is_none() && local_peer.is_none() {
         bail!("neither Bearer write token nor local Ed25519 peer identity is available");
     }
 
-    let mut prepared: Vec<(String, Vec<u8>, PublicReleaseFile)> = Vec::with_capacity(files.len());
-    for path in &files {
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| anyhow!("invalid file name: {}", path.display()))?
-            .to_string();
+    let prepared: Vec<_> = files.iter().map(|path| -> Result<_> {
+        let name = path.file_name().and_then(|s| s.to_str()).ok_or_else(|| anyhow!("invalid file name: {}", path.display()))?.to_string();
         let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        let entry = PublicReleaseFile {
-            name: name.clone(),
-            size: bytes.len() as u64,
-            sha256: sha256_hex(&bytes),
-        };
-        prepared.push((name, bytes, entry));
-    }
+        let entry = PublicReleaseFile { name: name.clone(), size: bytes.len() as u64, sha256: sha256_hex(&bytes) };
+        Ok((name, bytes, entry))
+    }).collect::<Result<_>>()?;
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    let origin_c = origin.clone();
-    let project_c = project.clone();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let (origin_c, project_c) = (origin.clone(), project.clone());
     let list_result: PublicReleaseList = rt.block_on(async move {
-        let client = layr_net::build_http_client_with_timeouts(
-            std::time::Duration::from_secs(120),
-            None,
-        )?;
-        let pub_ctx = Arc::new(ReleasePublisher {
-            client,
-            origin: origin_c,
-            project: project_c,
-            tag,
-            token,
-            peer: local_peer,
-        });
-
-        // Upload the first file first so v2/v1 endpoint detection is deterministic, then upload the rest in parallel.
+        let client = layr_net::build_http_client_with_timeouts(std::time::Duration::from_secs(120), None)?;
+        let pub_ctx = Arc::new(ReleasePublisher { client, origin: origin_c, project: project_c, tag, token, peer: local_peer });
         let mut iter = prepared.into_iter();
         let first = iter.next().expect("non-empty files");
-        let rest: Vec<_> = iter.collect();
-
-        let mut entries_map: BTreeMap<String, PublicReleaseFile> = BTreeMap::new();
+        let mut entries_map = BTreeMap::new();
         let use_v2 = pub_ctx.upload(&first.0, first.1, true, true).await?;
         entries_map.insert(first.2.name.clone(), first.2);
 
-        let mut handles = Vec::with_capacity(rest.len());
-        for (name, bytes, entry) in rest {
+        let mut handles = Vec::new();
+        for (name, bytes, entry) in iter {
             entries_map.insert(entry.name.clone(), entry);
             let p = Arc::clone(&pub_ctx);
-            handles.push(tokio::spawn(async move {
-                p.upload(&name, bytes, use_v2, false).await
-            }));
+            handles.push(tokio::spawn(async move { p.upload(&name, bytes, use_v2, false).await }));
         }
-        for h in handles {
-            h.await.context("upload task panicked")??;
-        }
+        for h in handles { h.await.context("upload task panicked")??; }
 
         let mut merged_state = state;
         if append {
-            let list_get_url = format!(
-                "{}/p/{}/release/{}",
-                pub_ctx.origin, pub_ctx.project, pub_ctx.tag
-            );
-            if let Ok(r) = pub_ctx
-                .client
-                .get(&list_get_url)
-                .header("Accept", "application/json")
-                .header("Cache-Control", "no-cache")
-                .send()
-                .await
-                && r.status().is_success()
-                && let Ok(existing) = r.json::<PublicReleaseList>().await
+            let list_get_url = format!("{}/p/{}/release/{}", pub_ctx.origin, pub_ctx.project, pub_ctx.tag);
+            if let Ok(r) = pub_ctx.client.get(&list_get_url).header("Accept", "application/json").header("Cache-Control", "no-cache").send().await
+                && r.status().is_success() && let Ok(existing) = r.json::<PublicReleaseList>().await
             {
-                if merged_state.is_none() {
-                    merged_state = existing.state;
-                }
-                for f in existing.files {
-                    entries_map.entry(f.name.clone()).or_insert(f);
-                }
+                if merged_state.is_none() { merged_state = existing.state; }
+                for f in existing.files { entries_map.entry(f.name.clone()).or_insert(f); }
             }
         }
-
-        let list = PublicReleaseList {
-            version: pub_ctx.tag.clone(),
-            state: merged_state,
-            files: entries_map.into_values().collect(),
-        };
-        let list_bytes = serde_json::to_vec(&list)?;
-        pub_ctx.upload("files.json", list_bytes, use_v2, false).await?;
-
-        Ok::<PublicReleaseList, anyhow::Error>(list)
+        let list = PublicReleaseList { version: pub_ctx.tag.clone(), state: merged_state, files: entries_map.into_values().collect() };
+        pub_ctx.upload("files.json", serde_json::to_vec(&list)?, use_v2, false).await?;
+        Ok::<_, anyhow::Error>(list)
     })?;
 
     ctx.emit_or(
-        &serde_json::json!({
-            "version": list_result.version,
-            "url": format!("{origin}/p/{project}/release/{}", list_result.version),
-            "files": list_result.files.len(),
-        }),
-        || {
-            println!(
-                "Published {} ({} files) to {origin}/p/{project}/release/{}",
-                list_result.version,
-                list_result.files.len(),
-                list_result.version
-            );
-        },
+        &serde_json::json!({ "version": list_result.version, "url": format!("{origin}/p/{project}/release/{}", list_result.version), "files": list_result.files.len() }),
+        || println!("Published {} ({} files) to {origin}/p/{project}/release/{}", list_result.version, list_result.files.len(), list_result.version),
     )
 }
 

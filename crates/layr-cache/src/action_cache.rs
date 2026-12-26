@@ -420,26 +420,17 @@ impl ActionCache {
 
     /// Detailed variant with optional peer read-through / write-through remote.
     pub fn exec_compiler_detailed_with_remote(
-        pool: &ObjectPool,
-        db: &ProjectDb,
-        args: &[String],
-        remote: Option<&dyn ActionCacheRemote>,
+        pool: &ObjectPool, db: &ProjectDb, args: &[String], remote: Option<&dyn ActionCacheRemote>,
     ) -> Result<ActionExecOutcome> {
-        if args.is_empty() {
-            bail!("empty compiler invocation");
-        }
-        let compiler = &args[0];
-        let compiler_args = &args[1..];
+        if args.is_empty() { bail!("empty compiler invocation"); }
+        let (compiler, compiler_args) = (&args[0], &args[1..]);
         let ctx = ActionExecCtx::from_current_process();
 
         match Self::lookup_in_ctx(pool, db, args, &ctx, remote)? {
-            ActionLookupOutcome::Hit { key, object_id } => {
-                Ok(ActionExecOutcome::Hit { key, object_id })
-            }
+            ActionLookupOutcome::Hit { key, object_id } => Ok(ActionExecOutcome::Hit { key, object_id }),
             ActionLookupOutcome::Passthrough { reason } => {
                 explain_passthrough(&reason);
-                let code = run_passthrough(compiler, compiler_args)?;
-                Ok(ActionExecOutcome::Passthrough { exit_code: code })
+                Ok(ActionExecOutcome::Passthrough { exit_code: run_passthrough(compiler, compiler_args)? })
             }
             ActionLookupOutcome::Miss(prepared) => {
                 let exit_code = run_passthrough(compiler, compiler_args)?;
@@ -450,9 +441,7 @@ impl ActionCache {
                 let Ok(Some((key, object_id, payload))) = Self::store_prepared(pool, db, &prepared) else {
                     return Ok(ActionExecOutcome::Miss { key: prepared.action_key, object_id: ObjectId::ZERO, exit_code });
                 };
-                if let Some(rem) = remote {
-                    Self::record_remote_errors(db, &rem.put_action(&key, &object_id, &payload));
-                }
+                if let Some(rem) = remote { Self::record_remote_errors(db, &rem.put_action(&key, &object_id, &payload)); }
                 Ok(ActionExecOutcome::Miss { key, object_id, exit_code })
             }
         }
@@ -1456,38 +1445,25 @@ fn lookup_or_fetch_artifact(
         ActionCache::record_remote_errors(db, &res.errors);
         return Ok(None);
     };
-    let obj_bytes = match decode_artifact(&raw) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            res.errors.count += 1;
-            res.errors.last_error = Some("corrupt remote artifact".into());
-            ActionCache::record_remote_errors(db, &res.errors);
-            return Ok(None);
-        }
+    let fail = |errors: &mut RemoteActionErrors, msg: &str| {
+        errors.count += 1;
+        errors.last_error = Some(msg.into());
+        ActionCache::record_remote_errors(db, errors);
+    };
+    let Ok(obj_bytes) = decode_artifact(&raw) else {
+        fail(&mut res.errors, "corrupt remote artifact");
+        return Ok(None);
     };
     match pool.put_blob(&raw) {
         Ok(stored) if stored == oid => {}
-        Ok(_) => {
-            res.errors.count += 1;
-            res.errors.last_error = Some("remote artifact object id mismatch".into());
-            ActionCache::record_remote_errors(db, &res.errors);
-            return Ok(None);
-        }
-        Err(err) => {
-            ActionCache::record_remote_errors(db, &res.errors);
-            return Err(err);
-        }
+        Ok(_) => { fail(&mut res.errors, "remote artifact object id mismatch"); return Ok(None); }
+        Err(err) => { ActionCache::record_remote_errors(db, &res.errors); return Err(err); }
     }
     if let Err(err) = restore(obj_bytes).and_then(|()| upsert_action_row(db, key, &oid, raw.len() as i64)) {
         ActionCache::record_remote_errors(db, &res.errors);
         return Err(err);
     }
-    let remote_counter = if direct_key.is_some() {
-        CounterKind::DirectRemoteHit(&res.errors)
-    } else {
-        CounterKind::RemoteHit(&res.errors)
-    };
-    let _ = bump_counter(db, remote_counter);
+    let _ = bump_counter(db, if direct_key.is_some() { CounterKind::DirectRemoteHit(&res.errors) } else { CounterKind::RemoteHit(&res.errors) });
     Ok(Some(oid))
 }
 
