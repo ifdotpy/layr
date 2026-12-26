@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.22.2](https://github.com/ifdotpy/layr/compare/v2.22.1...v2.22.2) (2026-12-26)
+
+
+### Bug Fixes
+
+* **core,cache:** fix nested Cargo globs, symlink undo, layer reroute isolation, and zero-grace gc sweep race ([#578](https://github.com/ifdotpy/layr/issues/578)) ([72da82f](https://github.com/ifdotpy/layr/commit/72da82f2ad2f1819faec233b3d4592d73cd665ab))
+* **vfs:** List every LayrFS entry and read only dirty files on live lines ([#561](https://github.com/ifdotpy/layr/issues/561)) ([8b8bc88](https://github.com/ifdotpy/layr/commit/8b8bc88053a175716091a746ce332253720504e7))
+
+
+### Performance
+
+* **core,gc,cache:** pure-rust git index, donor cow fork, pinned pack reads, and zero-macro dedup ([#577](https://github.com/ifdotpy/layr/issues/577)) ([99136b9](https://github.com/ifdotpy/layr/commit/99136b9d8157c9d58d3e5305267726487a96d823))
+
 ## [2.22.1](https://github.com/ifdotpy/layr/compare/v2.22.0...v2.22.1) (2026-12-26)
 
 
