@@ -498,29 +498,7 @@ impl LineVfs {
         Ok(node.attr(self.uid, self.gid, &self.mtime_policy))
     }
 
-    /// 4b. `readdir_with_attrs`: like `readdir`, also filling each entry's `FileAttr` under the same lock.
-    pub fn readdir_with_attrs(&self, dir_ino: u64, cookie: u64, max_entries: usize) -> VfsResult<(ReaddirPage, Vec<Option<FileAttr>>)> {
-        let _eg = self.epoch_lock.read().unwrap();
-        self.ensure_open()?;
-        let dir_node = self.slab.get(dir_ino).ok_or(VfsError::NotFound)?;
-        if dir_node.kind != FileType::Directory { return Err(VfsError::NotDir); }
-        if self.access_recorder.is_active() && let Some(rel_path) = self.slab.path_of(dir_ino) {
-            self.access_recorder.record_readdir(&rel_path);
-        }
-        let version = dir_node.state.lock().unwrap().dir.as_ref().map_or(0, |d| d.version);
-        let key = (dir_ino, dir_node.generation.load(Ordering::Acquire), version);
-        let page = self.readdir_cache.page(key, cookie, max_entries, || self.list_dir(dir_ino, &dir_node))?;
-        let attrs = page.entries.iter()
-            .map(|entry| self.slab.get(entry.ino).map(|node| node.attr(self.uid, self.gid, &self.mtime_policy)))
-            .collect();
-        Ok((page, attrs))
-    }
-
-    /// 4. `readdir`: up to `max_entries` (0 = all) entries after `cookie` (see `readdir.rs`).
-    ///
-    /// An entry that stays in the directory during a multi-page enumeration is returned once.
-    pub fn readdir(&self, dir_ino: u64, cookie: u64, max_entries: usize) -> VfsResult<ReaddirPage> {
-        let _eg = self.epoch_lock.read().unwrap();
+    fn readdir_page(&self, dir_ino: u64, cookie: u64, max_entries: usize) -> VfsResult<ReaddirPage> {
         self.ensure_open()?;
         let dir_node = self.slab.get(dir_ino).ok_or(VfsError::NotFound)?;
         if dir_node.kind != FileType::Directory { return Err(VfsError::NotDir); }
@@ -531,6 +509,30 @@ impl LineVfs {
         let version = dir_node.state.lock().unwrap().dir.as_ref().map_or(0, |d| d.version);
         let key = (dir_ino, dir_node.generation.load(Ordering::Acquire), version);
         self.readdir_cache.page(key, cookie, max_entries, || self.list_dir(dir_ino, &dir_node))
+    }
+
+    /// 4b. `readdir_with_attrs`: like `readdir`, holding the namespace read lock across listing and
+    /// attribute collection so a concurrent unlink/create cannot reuse an inode slot in between.
+    pub fn readdir_with_attrs(&self, dir_ino: u64, cookie: u64, max_entries: usize) -> VfsResult<(ReaddirPage, Vec<Option<FileAttr>>)> {
+        let _eg = self.epoch_lock.read().unwrap();
+        let _ns = self.namespace_lock.read().unwrap();
+        let page = self.readdir_page(dir_ino, cookie, max_entries)?;
+        let attrs = page.entries.iter()
+            .map(|entry| {
+                self.slab.get(entry.ino)
+                    .filter(|n| n.parent_ino.load(Ordering::Acquire) == dir_ino && n.kind == entry.kind)
+                    .map(|n| n.attr(self.uid, self.gid, &self.mtime_policy))
+            })
+            .collect();
+        Ok((page, attrs))
+    }
+
+    /// 4. `readdir`: up to `max_entries` (0 = all) entries after `cookie` (see `readdir.rs`).
+    ///
+    /// An entry that stays in the directory during a multi-page enumeration is returned once.
+    pub fn readdir(&self, dir_ino: u64, cookie: u64, max_entries: usize) -> VfsResult<ReaddirPage> {
+        let _eg = self.epoch_lock.read().unwrap();
+        self.readdir_page(dir_ino, cookie, max_entries)
     }
 
     /// Every entry of directory `dir_ino` now: upper children merged with the lower trees.
@@ -668,14 +670,16 @@ impl LineVfs {
             require_regular(&node, "read")?;
             return Ok(Vec::new());
         }
-        let mut buf = vec![0u8; size as usize];
-        let (n, _) = self.read_into(ino, offset, &mut buf)?;
-        buf.truncate(n);
+        let cap = size as usize;
+        let mut buf = Vec::with_capacity(cap);
+        let (n, _) = self.read_into(ino, offset, &mut buf.spare_capacity_mut()[..cap])?;
+        // SAFETY: `read_into` initialized the first `n` bytes of `buf`'s spare capacity.
+        unsafe { buf.set_len(n); }
         Ok(buf)
     }
 
-    /// 5b. `read_into`: zero-copy read directly into `dst`, returning `(bytes_read, FileAttr)`.
-    pub fn read_into(&self, ino: u64, offset: u64, dst: &mut [u8]) -> VfsResult<(usize, FileAttr)> {
+    /// 5b. `read_into`: zero-copy read directly into possibly uninitialized `dst`, returning `(bytes_read, FileAttr)`.
+    pub fn read_into(&self, ino: u64, offset: u64, dst: &mut [std::mem::MaybeUninit<u8>]) -> VfsResult<(usize, FileAttr)> {
         let _eg = self.epoch_lock.read().unwrap();
         self.ensure_open()?;
         let node = self.slab.get(ino).ok_or(VfsError::NotFound)?;
@@ -730,11 +734,16 @@ impl LineVfs {
             }
         }
         let bytes = self.read_lower_blob(lower_ref.as_ref())?;
+        let verified_len = bytes.len() as u64;
+        if !node.in_upper.load(Ordering::Acquire) && node.size.load(Ordering::Acquire) != verified_len {
+            node.size.store(verified_len, Ordering::Release);
+        }
         let attr = node.attr(self.uid, self.gid, &self.mtime_policy);
         let Ok(start) = usize::try_from(offset) else { return Ok((0, attr)); };
         if start >= bytes.len() { return Ok((0, attr)); }
         let n = dst.len().min(bytes.len() - start);
-        dst[..n].copy_from_slice(&bytes[start..start + n]);
+        // SAFETY: `bytes[start..start + n]` is valid for `n` initialized bytes and non-overlapping with `dst`.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr().add(start), dst.as_mut_ptr().cast(), n); }
         Ok((n, attr))
     }
 
@@ -2186,21 +2195,26 @@ impl LineVfs {
             let st = node.state.lock().unwrap();
             (node.in_upper.load(Ordering::Acquire), st.upper_rel_path.clone(), st.lower_ref.clone())
         };
-        let (new_epoch, new_rel, new_abs) = if is_upper {
+        let ((new_epoch, new_rel, new_abs), copied_size) = if is_upper {
             let old = old_rel.as_deref().ok_or_else(|| VfsError::Io("upper file missing path".into()))?;
-            self.epochs.read().unwrap().cow_clone_to_active(old)?
+            (self.epochs.read().unwrap().cow_clone_to_active(old)?, None)
         } else {
             let bytes = self.read_lower_blob(lower_ref.as_ref())?;
             let (ep, rel, abs) = self.epochs.read().unwrap().alloc_upper_rel_path()?;
             let mut f = File::create(&abs)?;
             ensure_owner_rw_file(&abs)?;
             f.write_all(&bytes)?;
-            (ep, rel, abs)
+            ((ep, rel, abs), Some(bytes.len() as u64))
         };
         let mut st = node.state.lock().unwrap();
         if node.in_upper.load(Ordering::Acquire) && st.upper_epoch == Some(active_epoch) && let Some(ref w) = st.upper_rel_path {
             let _ = fs::remove_file(&new_abs);
             return Ok((w.clone(), active_epoch, self.epochs.read().unwrap().resolve_upper_path(w)));
+        }
+        // Sync verified lower length before exposing the upper file so copy-up write/truncate
+        // can never trim verified content against a stale or damaged header size.
+        if let Some(sz) = copied_size {
+            node.size.store(sz, Ordering::Release);
         }
         // Update upper backing path first, then drop cached FDs + bump inval_gen under lock
         // so concurrent readers cannot re-insert the old frozen backing descriptor.

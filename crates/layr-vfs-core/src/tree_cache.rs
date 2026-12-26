@@ -13,9 +13,12 @@ use layr_objects::{
     decode_git_tree, EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool,
     ReadThroughFetcher, Tree, TreeEntry,
 };
-use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+const MAX_PREFETCH_IN_FLIGHT: usize = 4;
+const MAX_PREFETCH_PENDING: usize = 512;
 
 /// Reference to an immutable read-only lower tree in a layer.
 #[derive(Clone, Debug)]
@@ -75,6 +78,9 @@ pub struct TreeCache {
     chunk_cache: Arc<ChunkCache>,
     /// Optional read-through fetcher for proactive directory-level prefetching.
     prefetcher: Option<Arc<dyn ReadThroughFetcher>>,
+    /// Global admission bound and deduplication for background local Git blob prefetch.
+    prefetch_in_flight: Arc<AtomicUsize>,
+    prefetch_pending: Arc<Mutex<HashSet<GitOid>>>,
     tree_hits: AtomicU64,
     tree_misses: AtomicU64,
 }
@@ -100,6 +106,8 @@ impl TreeCache {
             git_blob_sizes: RwLock::new(HashMap::new()),
             chunk_cache: Arc::new(ChunkCache::new(DEFAULT_CHUNK_CACHE_BYTES)),
             prefetcher: None,
+            prefetch_in_flight: Arc::new(AtomicUsize::new(0)),
+            prefetch_pending: Arc::new(Mutex::new(HashSet::new())),
             tree_hits: AtomicU64::new(0),
             tree_misses: AtomicU64::new(0),
         }
@@ -250,15 +258,52 @@ impl TreeCache {
     }
 
     /// Non-blocking sibling blob read-ahead into `ChunkCache` when a directory sees its first cold read.
+    /// Globally bounded (`MAX_PREFETCH_IN_FLIGHT` batches, `MAX_PREFETCH_PENDING` OIDs) and deduplicated.
     pub fn prefetch_local_git_blobs(&self, pool: &ObjectPool, oids: Vec<GitOid>) {
-        let missing: Vec<GitOid> = oids
-            .into_iter()
-            .filter(|oid| !self.chunk_cache.contains_key(&ChunkCacheKey::Git(*oid)))
-            .take(64)
-            .collect();
-        if missing.is_empty() { return; }
+        if !self.chunk_cache.is_enabled() { return; }
+        let mut cur = self.prefetch_in_flight.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_PREFETCH_IN_FLIGHT { return; }
+            match self.prefetch_in_flight.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        let missing: Vec<GitOid> = {
+            let mut pending = self.prefetch_pending.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for oid in oids {
+                if out.len() >= 64 || pending.len() >= MAX_PREFETCH_PENDING { break; }
+                if !self.chunk_cache.contains_key(&ChunkCacheKey::Git(oid)) && pending.insert(oid) {
+                    out.push(oid);
+                }
+            }
+            out
+        };
+        if missing.is_empty() {
+            self.prefetch_in_flight.fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+        struct PrefetchGuard {
+            in_flight: Arc<AtomicUsize>,
+            pending: Arc<Mutex<HashSet<GitOid>>>,
+            oids: Vec<GitOid>,
+        }
+        impl Drop for PrefetchGuard {
+            fn drop(&mut self) {
+                let mut g = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                for oid in &self.oids { g.remove(oid); }
+                self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let guard = PrefetchGuard {
+            in_flight: self.prefetch_in_flight.clone(),
+            pending: self.prefetch_pending.clone(),
+            oids: missing.clone(),
+        };
         let cache = self.chunk_cache.clone();
         pool.spawn_git_blob_prefetch(missing, move |oid, body| {
+            let _keep = &guard;
             cache.insert(ChunkCacheKey::Git(oid), Arc::new(body));
         });
     }
@@ -274,8 +319,8 @@ impl TreeCache {
                 )));
             }
             let sz = body.len() as u64;
-            if !self.git_blob_sizes.read().unwrap().contains_key(oid) {
-                self.git_blob_sizes.write().unwrap().entry(*oid).or_insert(sz);
+            if self.git_blob_sizes.read().unwrap().get(oid).copied() != Some(sz) {
+                self.git_blob_sizes.write().unwrap().insert(*oid, sz);
             }
             Ok(body)
         })?;
@@ -387,6 +432,46 @@ mod cost_contract_tests {
         let after = cost::snapshot();
         assert!(after.get(Cost::TreeCacheMisses) >= before.get(Cost::TreeCacheMisses) + 1);
         assert!(after.get(Cost::TreeCacheHits) >= before.get(Cost::TreeCacheHits) + 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabled_chunk_cache_skips_background_prefetch_and_copy_up_uses_verified_size() {
+        use crate::{LayerSpec, LineConfig, LineVfs, ROOT_INO};
+        let dir = std::env::temp_dir().join(format!(
+            "layr-tree-cache-verify-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let obj_dir = dir.join("objects");
+        let line_dir = dir.join("line");
+        std::fs::create_dir_all(&line_dir).unwrap();
+        let pool = ObjectPool::open(&obj_dir).unwrap();
+        let blob_oid = pool.put_git_object(GitObjKind::Blob, b"hello").unwrap();
+        let tree_raw = encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "a.txt".into(), oid: blob_oid }]);
+        let tree_oid = pool.put_git_object(GitObjKind::Tree, &tree_raw).unwrap();
+
+        // 1. Disabled ChunkCache skips background prefetch immediately.
+        let disabled = TreeCache::new().with_chunk_cache_bytes(0);
+        disabled.prefetch_local_git_blobs(&pool, vec![blob_oid]);
+        assert_eq!(disabled.prefetch_in_flight.load(Ordering::Acquire), 0);
+        assert!(disabled.prefetch_pending.lock().unwrap().is_empty());
+
+        // 2. Poison cached git_blob_sizes with a bogus smaller size (2 bytes vs verified 5 bytes),
+        //    then copy-up via write at offset 3: verified bytes 0..3 must NOT be truncated!
+        let cache = Arc::new(TreeCache::new());
+        cache.git_blob_sizes.write().unwrap().insert(blob_oid, 2);
+        let cfg = LineConfig::new(
+            "main", &line_dir, pool.clone(), cache.clone(),
+            vec![LayerSpec::git("main", tree_oid, 1_700_000_000)], 1_700_000_000,
+        );
+        let vfs = LineVfs::open(cfg).unwrap();
+        let attr = vfs.lookup(ROOT_INO, "a.txt").unwrap();
+        assert_eq!(attr.size, 2);
+        let (written, after) = vfs.write_with_attr(attr.ino, 3, b"p!").unwrap();
+        assert_eq!((written, after.size), (2, 5));
+        assert_eq!(vfs.read(attr.ino, 0, 16).unwrap(), b"help!");
+        assert_eq!(cache.git_blob_sizes.read().unwrap().get(&blob_oid), Some(&5));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -218,15 +218,6 @@ impl ProjectVfs {
             .map(|m| m.vfs.clone())
     }
 
-    pub fn line_with_mount_id(&self, name: &str) -> Option<(u32, Arc<LineVfs>)> {
-        self.mounts
-            .read()
-            .unwrap()
-            .lines
-            .get(name)
-            .map(|m| (m.mount_id, m.vfs.clone()))
-    }
-
     pub fn run(&self, id: &str) -> Option<Arc<LineVfs>> {
         self.mounts
             .read()
@@ -298,6 +289,19 @@ impl ProjectVfs {
         let mut attr = op(&vfs, local_ino)?;
         attr.ino = encode_global_ino(mount_id, attr.ino);
         Ok(attr)
+    }
+
+    fn route_attr_pair(
+        &self,
+        global_ino: u64,
+        root_err: VfsError,
+        op: impl FnOnce(&LineVfs, u64) -> VfsResult<(FileAttr, FileAttr)>,
+    ) -> VfsResult<(FileAttr, FileAttr)> {
+        let (mount_id, local_ino, vfs) = self.route_mount(global_ino, root_err)?;
+        let (mut a, mut b) = op(&vfs, local_ino)?;
+        a.ino = encode_global_ino(mount_id, a.ino);
+        b.ino = encode_global_ino(mount_id, b.ino);
+        Ok((a, b))
     }
 
     fn lookup_mounted_root(map: &BTreeMap<String, MountedChild>, name: &str) -> VfsResult<FileAttr> {
@@ -392,7 +396,7 @@ impl ProjectVfs {
         vfs.read(local_ino, offset, size)
     }
 
-    pub fn read_into(&self, ino: u64, offset: u64, dst: &mut [u8]) -> VfsResult<(usize, FileAttr)> {
+    pub fn read_into(&self, ino: u64, offset: u64, dst: &mut [std::mem::MaybeUninit<u8>]) -> VfsResult<(usize, FileAttr)> {
         let (mount_id, local_ino, vfs) = self.route_mount(ino, VfsError::IsDir)?;
         let (n, mut attr) = vfs.read_into(local_ino, offset, dst)?;
         attr.ino = encode_global_ino(mount_id, attr.ino);
@@ -416,11 +420,7 @@ impl ProjectVfs {
     }
 
     pub fn create_with_parent(&self, parent: u64, name: &str, mode: u32) -> VfsResult<(FileAttr, FileAttr)> {
-        let (mount_id, local_p, vfs) = self.route_mount(parent, VfsError::ReadOnly)?;
-        let (mut child, mut dir) = vfs.create_with_parent(local_p, name, mode)?;
-        child.ino = encode_global_ino(mount_id, child.ino);
-        dir.ino = encode_global_ino(mount_id, dir.ino);
-        Ok((child, dir))
+        self.route_attr_pair(parent, VfsError::ReadOnly, |vfs, p| vfs.create_with_parent(p, name, mode))
     }
 
     pub fn mkdir(&self, parent: u64, name: &str, mode: u32) -> VfsResult<FileAttr> {
@@ -428,11 +428,7 @@ impl ProjectVfs {
     }
 
     pub fn mkdir_with_parent(&self, parent: u64, name: &str, mode: u32) -> VfsResult<(FileAttr, FileAttr)> {
-        let (mount_id, local_p, vfs) = self.route_mount(parent, VfsError::ReadOnly)?;
-        let (mut child, mut dir) = vfs.mkdir_with_parent(local_p, name, mode)?;
-        child.ino = encode_global_ino(mount_id, child.ino);
-        dir.ino = encode_global_ino(mount_id, dir.ino);
-        Ok((child, dir))
+        self.route_attr_pair(parent, VfsError::ReadOnly, |vfs, p| vfs.mkdir_with_parent(p, name, mode))
     }
 
     pub fn unlink(&self, parent: u64, name: &str) -> VfsResult<()> {
@@ -441,11 +437,7 @@ impl ProjectVfs {
     }
 
     pub fn unlink_with_attrs(&self, parent: u64, name: &str) -> VfsResult<(FileAttr, FileAttr)> {
-        let (mount_id, local_p, vfs) = self.route_mount(parent, VfsError::ReadOnly)?;
-        let (mut child, mut dir) = vfs.unlink_with_attrs(local_p, name)?;
-        child.ino = encode_global_ino(mount_id, child.ino);
-        dir.ino = encode_global_ino(mount_id, dir.ino);
-        Ok((child, dir))
+        self.route_attr_pair(parent, VfsError::ReadOnly, |vfs, p| vfs.unlink_with_attrs(p, name))
     }
 
     pub fn rmdir(&self, parent: u64, name: &str) -> VfsResult<()> {
@@ -454,11 +446,7 @@ impl ProjectVfs {
     }
 
     pub fn rmdir_with_attrs(&self, parent: u64, name: &str) -> VfsResult<(FileAttr, FileAttr)> {
-        let (mount_id, local_p, vfs) = self.route_mount(parent, VfsError::ReadOnly)?;
-        let (mut child, mut dir) = vfs.rmdir_with_attrs(local_p, name)?;
-        child.ino = encode_global_ino(mount_id, child.ino);
-        dir.ino = encode_global_ino(mount_id, dir.ino);
-        Ok((child, dir))
+        self.route_attr_pair(parent, VfsError::ReadOnly, |vfs, p| vfs.rmdir_with_attrs(p, name))
     }
 
     pub fn rename(&self, old_parent: u64, old_name: &str, new_parent: u64, new_name: &str) -> VfsResult<()> {
@@ -479,11 +467,7 @@ impl ProjectVfs {
     }
 
     pub fn symlink_with_parent(&self, parent: u64, name: &str, target: &str) -> VfsResult<(FileAttr, FileAttr)> {
-        let (mount_id, local_p, vfs) = self.route_mount(parent, VfsError::ReadOnly)?;
-        let (mut child, mut dir) = vfs.symlink_with_parent(local_p, name, target)?;
-        child.ino = encode_global_ino(mount_id, child.ino);
-        dir.ino = encode_global_ino(mount_id, dir.ino);
-        Ok((child, dir))
+        self.route_attr_pair(parent, VfsError::ReadOnly, |vfs, p| vfs.symlink_with_parent(p, name, target))
     }
 
     pub fn readlink(&self, ino: u64) -> VfsResult<String> {

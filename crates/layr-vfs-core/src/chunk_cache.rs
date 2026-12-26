@@ -258,6 +258,8 @@ impl ChunkCache {
     #[inline]
     pub fn max_bytes(&self) -> usize { self.max_bytes }
     #[inline]
+    pub fn is_enabled(&self) -> bool { self.max_bytes > 0 }
+    #[inline]
     pub fn hits(&self) -> u64 { self.hits.load(Ordering::Relaxed) }
     #[inline]
     pub fn misses(&self) -> u64 { self.misses.load(Ordering::Relaxed) }

@@ -551,7 +551,11 @@ pub unsafe extern "C" fn layr_vfs_read_v2(
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
         if out_read.is_null() || (len > 0 && buf.is_null()) { return Err(-libc::EINVAL); }
-        let dst = if len == 0 { &mut [] } else { std::slice::from_raw_parts_mut(buf, len) };
+        let dst = if len == 0 {
+            &mut []
+        } else {
+            std::slice::from_raw_parts_mut(buf.cast::<std::mem::MaybeUninit<u8>>(), len)
+        };
         let (n, attr) = h.project.read_into(ino, offset, dst).ffi()?;
         *out_read = n;
         write_opt_attr(out_attr, attr);
@@ -2184,11 +2188,12 @@ mod tests {
             let mut after_write = LayrVfsAttr::default();
             assert_eq!(layr_vfs_write_v2(h, file_attr.ino, 0, b"hello v3".as_ptr(), 8, &mut written, &mut after_write), 0);
             assert_eq!((written, after_write.size), (8, 8));
-            let mut buf = [0u8; 32];
+            let mut buf = [MaybeUninit::<u8>::uninit(); 32];
             let mut read_n = 0usize;
             let mut after_read = LayrVfsAttr::default();
-            assert_eq!(layr_vfs_read_v2(h, file_attr.ino, 0, buf.as_mut_ptr(), buf.len(), &mut read_n, &mut after_read), 0);
-            assert_eq!((&buf[..read_n], after_read.size), (&b"hello v3"[..], 8));
+            assert_eq!(layr_vfs_read_v2(h, file_attr.ino, 0, buf.as_mut_ptr().cast(), buf.len(), &mut read_n, &mut after_read), 0);
+            let read_slice = std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), read_n);
+            assert_eq!((read_slice, after_read.size), (&b"hello v3"[..], 8));
 
             // mkdir_v2 + symlink_v2
             let (mut sub_attr, mut sub_parent) = (LayrVfsAttr::default(), LayrVfsAttr::default());

@@ -801,8 +801,7 @@ impl ObjectPool {
                 Ok(self.get_git_object(oid)?.1.len() as u64)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(err) = pack_err { return Err(err); }
-                if let Some(sz) = self.git_packs.size(oid)? { return Ok(sz); }
+                if pack_err.is_none() && let Some(sz) = self.git_packs.size(oid)? { return Ok(sz); }
                 Ok(self.get_git_object(oid)?.1.len() as u64)
             }
             Err(e) => Err(e.into()),
@@ -818,6 +817,7 @@ impl ObjectPool {
     }
 
     /// Non-blocking background read-ahead of immutable Git blobs across Rayon workers.
+    /// Worker panics are caught so background read-ahead can never abort the host process.
     pub fn spawn_git_blob_prefetch(
         &self,
         oids: Vec<GitOid>,
@@ -827,11 +827,15 @@ impl ObjectPool {
         if oids.is_empty() { return; }
         let pool = self.clone();
         rayon::spawn(move || {
-            oids.into_par_iter().for_each(|oid| {
-                if let Ok((GitObjKind::Blob, body)) = pool.get_git_object(&oid) {
-                    on_loaded(oid, body);
-                }
-            });
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                oids.into_par_iter().for_each(|oid| {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if let Ok((GitObjKind::Blob, body)) = pool.get_git_object(&oid) {
+                            on_loaded(oid, body);
+                        }
+                    }));
+                });
+            }));
         });
     }
 

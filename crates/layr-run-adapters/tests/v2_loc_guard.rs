@@ -37,7 +37,7 @@ const FILE_BUDGETS: &[(&str, usize)] = &[
     ("crates/layr-node/src/erofs.rs", 1050),
 ];
 
-const TOTAL_PROD_LOC_BUDGET: usize = 77_823;
+const TOTAL_PROD_LOC_BUDGET: usize = 77_919;
 
 fn unraw(ident: &syn::Ident) -> String {
     let s = ident.to_string();

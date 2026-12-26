@@ -325,16 +325,51 @@ impl GitPack {
 
     /// Return the uncompressed object size at `at` without inflating whole entries or resolving delta bases.
     pub(crate) fn entry_size(&self, at: u64) -> Result<u64> {
+        let end = self.pack_len - 20;
         let mut head = [0u8; 128];
         let (base, size, used, len) = self.parse_entry_header(at, &mut head)?;
+        too_large(|| format!("pack entry at {at} in {}", self.pack_path.display()), size, self.limit)?;
         if matches!(base, EntryBase::Whole(_)) { return Ok(size); }
         let mut dec = Decompress::new(true);
         let mut prefix = [0u8; 32];
-        let _ = dec.decompress(&head[used..len], &mut prefix, FlushDecompress::None)?;
-        let mut pos = 0;
-        let out = &prefix[..dec.total_out() as usize];
-        let _ = delta_size(out, &mut pos)?;
-        Ok(delta_size(out, &mut pos)? as u64)
+        let mut in_off = at + used as u64;
+        let mut chunk = [0u8; 512];
+        let mut avail = len - used;
+        chunk[..avail].copy_from_slice(&head[used..len]);
+        let mut fed = 0usize;
+        const MAX_HEADER_IN: usize = 4096;
+        loop {
+            let before_in = dec.total_in();
+            let before_out = dec.total_out() as usize;
+            let status = dec.decompress(&chunk[..avail], &mut prefix[before_out..], FlushDecompress::None)?;
+            let out_len = dec.total_out() as usize;
+            let mut pos = 0;
+            if delta_size(&prefix[..out_len], &mut pos).is_ok()
+                && let Ok(dst) = delta_size(&prefix[..out_len], &mut pos)
+            {
+                too_large(|| format!("delta target at {at} in {}", self.pack_path.display()), dst as u64, self.limit)?;
+                return Ok(dst as u64);
+            }
+            if out_len == prefix.len() || matches!(status, Status::StreamEnd) {
+                bail!("corrupt Git delta size header at {at} in {}", self.pack_path.display());
+            }
+            let consumed = (dec.total_in() - before_in) as usize;
+            in_off += consumed as u64;
+            fed += consumed;
+            if fed >= MAX_HEADER_IN || in_off >= end {
+                bail!("Git delta header exceeded bounded prefix at {at} in {}", self.pack_path.display());
+            }
+            let rem = avail - consumed;
+            chunk.copy_within(consumed..avail, 0);
+            let next_file_off = in_off + rem as u64;
+            let file_left = end.saturating_sub(next_file_off) as usize;
+            let want = (chunk.len() - rem).min(file_left).min(MAX_HEADER_IN - fed);
+            if want == 0 {
+                bail!("truncated Git delta header at {at} in {}", self.pack_path.display());
+            }
+            read_at(&self.file, next_file_off, &mut chunk[rem..rem + want])?;
+            avail = rem + want;
+        }
     }
 
     /// Read one entry from the pack, using a thread-local zlib decompressor and stack header buffer.
@@ -1802,6 +1837,37 @@ mod tests {
                 assert_eq!(sz, body.len() as u64, "ref-delta size mismatch for {oid}");
             }
         }
-        for d in [src, home, ref_src] { let _ = fs::remove_dir_all(d); }
+
+        // 4. Streaming delta header > 128 compressed bytes before emitting first output byte
+        //    (empty stored deflate blocks prefix a valid REF_DELTA stream) + over-limit refusal.
+        let stream_dir = tmp_dir("delta-stream");
+        let base_oid = git_hash(GitObjKind::Blob, b"abc");
+        let delta_payload = [3u8, 5, 5, b'h', b'e', b'l', b'l', b'o'];
+        // Build a valid zlib stream with 32 empty non-final stored blocks (5 bytes each = 160 bytes)
+        // before the final stored block carrying `delta_payload`.
+        let mut z = vec![0x78u8, 0x01];
+        for _ in 0..32 { z.extend_from_slice(&[0x00, 0x00, 0x00, 0xff, 0xff]); }
+        z.push(0x01); // final stored block
+        let dlen = delta_payload.len() as u16;
+        z.extend_from_slice(&dlen.to_le_bytes());
+        z.extend_from_slice(&(!dlen).to_le_bytes());
+        z.extend_from_slice(&delta_payload);
+        // Adler-32 of delta_payload
+        let (mut s1, mut s2) = (1u32, 0u32);
+        for &b in &delta_payload { s1 = (s1 + b as u32) % 65521; s2 = (s2 + s1) % 65521; }
+        z.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+        let mut delta_entry = entry_header(OBJ_REF_DELTA, delta_payload.len() as u64);
+        delta_entry.extend_from_slice(&base_oid.0);
+        delta_entry.extend_from_slice(&z);
+        let target_oid = git_hash(GitObjKind::Blob, b"hello");
+        let huge_oid = GitOid([0xee; 20]);
+        let mut huge_entry = entry_header(OBJ_BLOB, MAX_PACKED_OBJECT as u64 + 1);
+        huge_entry.extend_from_slice(&zlib(b"x"));
+        raw_pack(&stream_dir, &[(target_oid, delta_entry), (huge_oid, huge_entry)]);
+        let stream_set = GitPackSet::new(stream_dir.join("pack"));
+        assert_eq!(stream_set.size(&target_oid).unwrap(), Some(5));
+        assert!(stream_set.size(&huge_oid).is_err(), "over-limit pack entry size must be refused");
+
+        for d in [src, home, ref_src, stream_dir] { let _ = fs::remove_dir_all(d); }
     }
 }

@@ -202,17 +202,24 @@ impl Drop for FdCache {
     }
 }
 
-/// Positional read (`pread`) directly into `dst` without allocating an intermediate buffer.
+/// Positional read (`pread`) directly into uninitialized `dst` without zero-filling or extra copies.
 #[cfg(unix)]
-pub fn pread_into(file: &File, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
-    use std::os::unix::fs::FileExt;
+pub fn pread_into(file: &File, offset: u64, dst: &mut [std::mem::MaybeUninit<u8>]) -> VfsResult<usize> {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
     let mut total = 0usize;
     while total < dst.len() {
-        let n = file.read_at(&mut dst[total..], offset.saturating_add(total as u64))?;
-        if n == 0 {
-            break;
+        let off = libc::off_t::try_from(offset.saturating_add(total as u64))
+            .map_err(|_| VfsError::InvalidInput("read offset overflow".into()))?;
+        // SAFETY: `dst` points to `dst.len() - total` writable bytes starting at `total`.
+        let n = unsafe { libc::pread(fd, dst.as_mut_ptr().add(total).cast(), dst.len() - total, off) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted { continue; }
+            return Err(err.into());
         }
-        total += n;
+        if n == 0 { break; }
+        total += n as usize;
     }
     Ok(total)
 }
@@ -220,9 +227,10 @@ pub fn pread_into(file: &File, offset: u64, dst: &mut [u8]) -> VfsResult<usize> 
 /// Positional read (`pread`) on a cached `File` without mutating file cursor.
 #[cfg(unix)]
 pub fn pread_exact_or_eof(file: &File, offset: u64, size: usize) -> VfsResult<Vec<u8>> {
-    let mut buf = vec![0u8; size];
-    let total = pread_into(file, offset, &mut buf)?;
-    buf.truncate(total);
+    let mut buf = Vec::with_capacity(size);
+    let total = pread_into(file, offset, &mut buf.spare_capacity_mut()[..size])?;
+    // SAFETY: `pread_into` initialized the first `total` bytes of `buf`'s spare capacity.
+    unsafe { buf.set_len(total); }
     Ok(buf)
 }
 
