@@ -275,10 +275,10 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                     let repo = req_ctx.open_repo()?;
                     let line = req_ctx.active_line();
                     if let Some(norm) = cmd_vcs::resolve_cli_repo_path(&req_ctx, &repo, &line, &path)? {
-                        return Ok(serde_json::to_string(&cmd_vcs::query_who_else(&req_ctx, &norm)?)?);
+                        return Ok(serde_json::to_string(&cmd_vcs::query_who_else(&repo, &line, &norm)?)?);
                     }
                 }
-                Ok(serde_json::to_string(&cmd_vcs::query_status_opts(&req_ctx, a.all_overlaps)?.1)?)
+                Ok(serde_json::to_string(&cmd_vcs::query_status(&req_ctx, a.all_overlaps)?.1)?)
             }
             "layr_why" | "layr_blame" => {
                 let a: WhyArgs = de_args(args)?;
@@ -352,7 +352,6 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                     "api_major": layr_api::API_MAJOR, "release": layr_api::RELEASE,
                     "caches": CacheManager::stats(&repo)?,
                     "action_cache": ActionCache::stats(&repo.db)?,
-                    "rustc_cache": crate::cmd_collab::rustc_cache_compat_stats(),
                 }))?)
             }
             "layr_review" => {
@@ -412,11 +411,11 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
             "layr_fork" => {
                 let a: cmd_surface::ForkOptions = de_args(args)?;
                 a.validate()?;
+                if a.pod_id.is_some() || a.restores_crash() {
+                    anyhow::bail!("layr_fork creates local workspaces only; run `layr fork --pod-id` or `layr fork --from crash:<id>` in a shell");
+                }
                 let repo = req_ctx.open_repo()?;
-                if a.name.is_none() {
-                    if a.from.is_some() || !a.mount.is_empty() || a.read_only || a.no_private {
-                        anyhow::bail!("fork options require a workspace name");
-                    }
+                if a.lists() {
                     let lines: Vec<Value> = repo
                         .line_summaries()?
                         .into_iter()
@@ -430,7 +429,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                         }))
                         .collect();
                     return Ok(serde_json::to_string(&lines)?);
-                };
+                }
                 req_ctx.check_rev_in_active_line(&repo, a.from.as_deref())?;
                 let created = a.create(&repo)?;
                 let line = created.line;
@@ -447,7 +446,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                 let line = req_ctx.active_line();
                 if let Some(artifact) = non_empty(a.artifact) {
                     if a.amend { anyhow::bail!("cannot combine `amend` with `artifact`"); }
-                    let line_rec = repo.get_line(&line)?.ok_or_else(|| anyhow!("line '{line}' not found"))?;
+                    let line_rec = repo.require_line(&line)?;
                     let head = line_rec.layer_heads.get("main").ok_or_else(|| anyhow!("line '{line}' has no commits"))?;
                     let cfg = repo.load_effective_config(Some(std::path::Path::new(&line_rec.path)))?;
                     let decl = cfg.caches.get(&artifact).ok_or_else(|| anyhow!("cache '{artifact}' not declared in layr.toml"))?;
@@ -510,26 +509,10 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                 if a.log {
                     return Ok(serde_json::to_string(&repo.op_log(50)?)?);
                 }
-                let expected_op = match a.expected_op_id {
-                    None => {
-                        let active = req_ctx.active_line();
-                        let Some((op_id, summary, sole_owner)) = repo.latest_op_sole_owner_line()? else {
-                            anyhow::bail!("nothing to undo (op_log is empty)");
-                        };
-                        match sole_owner {
-                            Some(owner) if owner == active => Some(op_id),
-                            Some(owner) => anyhow::bail!(
-                                "refusing unguarded undo from line '{active}': latest op '{op_id}' ({summary}) belongs to line '{owner}'; pass expected_op_id to confirm"
-                            ),
-                            None => anyhow::bail!(
-                                "refusing unguarded undo from line '{active}': latest op '{op_id}' ({summary}) affects multiple lines or shared refs; pass expected_op_id to confirm"
-                            ),
-                        }
-                    }
-                    Some(s) if s.trim().is_empty() => anyhow::bail!("parameter `expected_op_id` cannot be empty"),
-                    Some(s) => Some(s),
-                };
-                let (undone, _) = cmd_vcs::undo_with_fuse_sync(&req_ctx, &repo, expected_op.as_deref(), reason.as_deref())?;
+                if a.expected_op_id.as_deref().is_some_and(|s| s.trim().is_empty()) {
+                    anyhow::bail!("parameter `expected_op_id` cannot be empty");
+                }
+                let (undone, _) = cmd_vcs::undo_with_fuse_sync(&req_ctx, &repo, a.expected_op_id.as_deref(), reason.as_deref())?;
                 Ok(serde_json::to_string(&undone)?)
             }
             "layr_run" => {

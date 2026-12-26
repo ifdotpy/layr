@@ -116,21 +116,13 @@ impl CacheOriginMeta {
 
     pub fn load(cache_dir: &Path) -> Result<Option<Self>> {
         let p = cache_dir.join(CACHE_META_FILE);
-        match p.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-            Ok(m) if !m.is_file() => bail!("unsafe cache metadata {}", p.display()),
-            Ok(_) => {}
-        }
+        let Some(found) = layr_objects::fsutil::lstat_opt(&p)? else { return Ok(None) };
+        if !found.is_file() { bail!("unsafe cache metadata {}", p.display()); }
         let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
         let meta: Self =
             serde_json::from_str(&raw).with_context(|| format!("parse {}", p.display()))?;
-        if let Some(ob) = &meta.obligations {
-            for (k, &s) in ob {
-                if s != (0, 0) && stamp_to_system_time(s).is_none() {
-                    bail!("invalid obligation timestamp for '{k}' in {}", p.display());
-                }
-            }
+        if let Some((k, _)) = meta.obligations.iter().flatten().find(|(_, s)| **s != (0, 0) && stamp_to_system_time(**s).is_none()) {
+            bail!("invalid obligation timestamp for '{k}' in {}", p.display());
         }
         if let Some(s) = meta.settled_at && stamp_to_system_time(s).is_none() {
             bail!("invalid settled_at timestamp in {}", p.display());

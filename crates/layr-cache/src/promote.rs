@@ -56,6 +56,20 @@ fn non_main_layers_match(a: &LineRecord, b: &LineRecord) -> bool {
     )
 }
 
+/// Whether `donor` is a materialized line with the same stacked layers as `dst`.
+fn can_donate(repo: &Repo, donor: &LineRecord, dst: &LineRecord) -> bool {
+    donor.mount_kind != "lazy" && Path::new(&donor.path).is_dir() && !repo.vfs_offline(donor) && non_main_layers_match(donor, dst)
+}
+
+/// Whether `dir` is a cache directory with build outputs. An unreadable one counts as empty.
+fn has_graph(dir: &Path) -> bool {
+    dir.is_dir() && !graph_is_empty(dir).unwrap_or(true)
+}
+
+fn recorded_commit(dir: &Path) -> Option<String> {
+    CacheOriginMeta::load(dir).ok().flatten().and_then(|m| m.commit().map(str::to_owned))
+}
+
 /// Resolve a relative symlink inside `root` without leaving `root`. Walks every path component
 /// in POSIX kernel order (without lexical `..` folding before symlink expansion) up to 32 symlink
 /// expansions and rejects absolute links, parent escapes, cycles, and unreadable metadata.
@@ -219,12 +233,12 @@ fn transfer_live_cache(
             }
             let staged_install = installed_at(&alias, donor_root, Path::new(&decl.path), &staging)
                 .context("unverified: the cloned install does not match its lockfile")?;
-            if !unmarked && meta.install_identity.as_deref() != Some(staged_install.v3_id.as_str()) {
+            if !unmarked && meta.install_identity.as_deref() != Some(staged_install.inputs.v3_id.as_str()) {
                 bail!("unverified: the install does not match its saved lockfile hash");
             }
             meta.version = ORIGIN_VERSION;
-            meta.install_identity = Some(staged_install.v3_id);
-            meta.lockfile_hash = Some(staged_install.legacy_id);
+            meta.install_identity = Some(staged_install.inputs.v3_id);
+            meta.lockfile_hash = Some(staged_install.inputs.legacy_id);
         }
         if let Some(saved) = &meta.platform {
             if !platform.known() || saved.raw() != platform.raw() {
@@ -409,15 +423,11 @@ fn candidate_donor_lines(
     let hint_name = from_hint.map(|r| r.strip_prefix("refs/heads/").unwrap_or(r));
     // Filter to lines that actually have a non-empty cache directory before walking commit ancestry.
     let eligible: Vec<(String, String)> = repo.list_lines()?.into_iter().filter_map(|line| {
-        if line.name == dst.name || line.mount_kind == "lazy" || !Path::new(&line.path).is_dir()
-            || repo.vfs_offline(&line) || !non_main_layers_match(&line, dst)
-        {
-            return None;
-        }
+        if line.name == dst.name || !can_donate(repo, &line, dst) { return None; }
         let h = line.layer_heads.get("main")?.clone();
         if !allow_ancestors && h != dst_head { return None; }
         let dir = CacheManager::declared_dir(repo, Path::new(&line.path), Some(&line.name), cache_name, decl).ok()?;
-        (dir.is_dir() && !graph_is_empty(&dir).unwrap_or(true)).then_some((line.name, h))
+        has_graph(&dir).then_some((line.name, h))
     }).collect();
     if eligible.is_empty() { return Ok(Vec::new()); }
     let need_ancestors: HashSet<&str> = eligible.iter().map(|(_, h)| h.as_str()).filter(|&h| h != dst_head).collect();
@@ -443,9 +453,7 @@ fn should_promote_cache(
     landed_src_oid: &str,
     merged_oid: &str,
 ) -> Result<bool> {
-    let Some(dst_dir) = dst_existing.filter(|d| d.is_dir() && !graph_is_empty(d).unwrap_or(true)) else {
-        return Ok(true);
-    };
+    let Some(dst_dir) = dst_existing.filter(|d| has_graph(d)) else { return Ok(true) };
     let handler = adapter_for_name(&decl.adapter);
     if handler.evidence() == Evidence::Install {
         let alias = decl.adapter.to_ascii_lowercase();
@@ -454,12 +462,11 @@ fn should_promote_cache(
         }
     }
     let linear = merged_oid == landed_src_oid;
-    if linear && handler.evidence() == Evidence::History {
-        let src_c = CacheOriginMeta::load(src_dir).ok().flatten().and_then(|m| m.commit().map(str::to_owned));
-        let dst_c = CacheOriginMeta::load(dst_dir).ok().flatten().and_then(|m| m.commit().map(str::to_owned));
-        if src_c.as_deref() == Some(landed_src_oid) && dst_c.as_deref() != Some(merged_oid) {
-            return Ok(true);
-        }
+    if linear && handler.evidence() == Evidence::History
+        && recorded_commit(src_dir).as_deref() == Some(landed_src_oid)
+        && recorded_commit(dst_dir).as_deref() != Some(merged_oid)
+    {
+        return Ok(true);
     }
     Ok(newest_cache_stamp(src_dir)? > newest_cache_stamp(dst_dir)?)
 }
@@ -484,23 +491,15 @@ impl CacheManager {
             let Ok(_donor_lock) = repo.try_lock_line_workspace(&donor_name) else { continue };
             // Re-read donor under its workspace lock and skip lines with pending workspace ops.
             let Ok(Some(donor)) = repo.get_line(&donor_name) else { continue };
-            if donor.mount_kind == "lazy" || !Path::new(&donor.path).is_dir() || repo.vfs_offline(&donor)
-                || repo.has_pending_workspace_op(&donor.name).unwrap_or(true)
-                || !non_main_layers_match(&donor, dst)
-            {
-                continue;
-            }
+            if !can_donate(repo, &donor, dst) || repo.has_pending_workspace_op(&donor.name).unwrap_or(true) { continue; }
             let Some(h) = donor.layer_heads.get("main").map(String::as_str) else { continue };
             if h != dst_head && (!allow_ancestors || !repo.is_ancestor(h, dst_head).unwrap_or(false)) {
                 continue;
             }
             let donor_root = Path::new(&donor.path);
             let Ok(donor_dir) = Self::declared_dir(repo, donor_root, Some(&donor.name), cache_name, decl) else { continue };
-            if !donor_dir.is_dir() || graph_is_empty(&donor_dir).unwrap_or(true) { continue; }
-            if require_exact_commit {
-                let recorded = CacheOriginMeta::load(&donor_dir).ok().flatten().and_then(|m| m.commit().map(str::to_owned));
-                if recorded.as_deref() != Some(dst_head) { continue; }
-            }
+            if !has_graph(&donor_dir) { continue; }
+            if require_exact_commit && recorded_commit(&donor_dir).as_deref() != Some(dst_head) { continue; }
             if let Ok(rep) = transfer_live_cache(repo, &donor, dst, cache_name, decl, &donor_dir, "donor", batch) {
                 return Ok(Some(rep));
             }
@@ -546,11 +545,10 @@ impl CacheManager {
         }
         let config = repo.load_effective_config(Some(dst_root))?;
         if config.caches.is_empty() { return Ok(report); }
-        let any_src_cache = config.caches.iter().any(|(cname, decl)| {
-            Self::declared_dir(repo, src_root, Some(&src.name), cname, decl)
-                .is_ok_and(|d| d.is_dir() && !graph_is_empty(&d).unwrap_or(true))
-        });
-        if !any_src_cache { return Ok(report); }
+        let src_cache = |cname: &str, decl: &CacheDecl| {
+            Self::declared_dir(repo, src_root, Some(&src.name), cname, decl).ok().filter(|d| has_graph(d))
+        };
+        if !config.caches.iter().any(|(cname, decl)| src_cache(cname, decl).is_some()) { return Ok(report); }
         if !repo.workspace_changes_unlocked(&dst)?.is_empty() {
             return Ok(report);
         }
@@ -562,10 +560,7 @@ impl CacheManager {
                 Some(d) => batch.preserve(Some(&decl.adapter), d, None),
                 None => batch.preserve(None, &dst_root.join(&decl.path), None),
             };
-            let src_dir = match Self::declared_dir(repo, src_root, Some(&src.name), &cname, &decl) {
-                Ok(d) if d.is_dir() && !graph_is_empty(&d).unwrap_or(true) => d,
-                _ => { preserve_dst(&mut batch); continue; }
-            };
+            let Some(src_dir) = src_cache(&cname, &decl) else { preserve_dst(&mut batch); continue };
             if !should_promote_cache(&decl, &src_dir, dst_root, dst_existing.as_deref(), landed_src_oid, merged_oid)? {
                 preserve_dst(&mut batch);
                 report.skipped.insert(cname, "target cache is already up to date".into());

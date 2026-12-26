@@ -83,12 +83,14 @@ impl Repo {
         let (mut b_all, mut g_all, mut repos_to_sweep) = (discovered_ok, discovered_ok, Vec::new());
         for pdir in project_dirs {
             let pname = pdir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let Ok(r) = Self::open_dir(home, pdir, pname) else { b_all = false; g_all = false; continue; };
-            if r.db.skip_for_sweep("GC") { b_all = false; g_all = false; continue; }
-            match r.collect_live_objects_visited(pool, true, &mut live_blobs, &mut live_git, &mut visited_trees) {
-                Ok((b_ok, g_ok)) => { b_all &= b_ok; g_all &= g_ok; }
-                Err(_) => { b_all = false; g_all = false; }
-            }
+            let Some(r) = Self::open_dir(home, pdir, pname).ok().filter(|r| !r.db.skip_for_sweep("GC")) else {
+                (b_all, g_all) = (false, false);
+                continue;
+            };
+            let (b_ok, g_ok) = r.collect_live_objects_visited(pool, true, &mut live_blobs, &mut live_git, &mut visited_trees)
+                .unwrap_or((false, false));
+            b_all &= b_ok;
+            g_all &= g_ok;
             if grace.is_some() { repos_to_sweep.push(r); }
         }
         b_all &= collect_debug_snapshot_blobs(&home.join("debug_snapshots"), pool, &mut live_blobs);
@@ -158,10 +160,9 @@ impl Repo {
     /// Linux `/proc/self/mountinfo` bind mount), or runs whose `.<run_id>.lock` is held.
     pub fn sweep_orphan_run_dirs(&self, grace: Duration) {
         let Some(canon_runs) = self.validated_project_subdir("runs") else { return };
-        let Ok(runs_meta) = fs::symlink_metadata(&canon_runs) else { return };
         let Some(mount_points) = read_active_mount_points() else { return; };
         #[cfg(unix)]
-        let runs_dev = { use std::os::unix::fs::MetadataExt; runs_meta.dev() };
+        let Some(runs_dev) = path_dev(&canon_runs) else { return };
         let now = SystemTime::now();
         let Ok(rd) = fs::read_dir(&canon_runs) else { return };
         for entry in rd.flatten() {
@@ -171,10 +172,7 @@ impl Repo {
                 if let Ok(meta) = fs::symlink_metadata(entry.path()) && meta.is_file()
                     && older_than_grace(&meta, now, grace)
                     && let Ok(f) = fs::File::open(entry.path()) && f.try_lock().is_ok() {
-                    let _ = fs::remove_file(entry.path());
-                    let _ = fs::remove_file(entry.path().with_extension("cancel"));
-                    let _ = fs::remove_file(entry.path().with_extension("result"));
-                    let _ = fs::remove_file(entry.path().with_extension("result.tmp"));
+                    for ext in ["log", "cancel", "result", "result.tmp"] { let _ = fs::remove_file(entry.path().with_extension(ext)); }
                 }
                 continue;
             }
@@ -345,9 +343,8 @@ impl Repo {
         removed
     }
 
-    /// Collect all live blob and Git OIDs reachable from refs, lines, open/queued changes,
-    /// checkpoints, native Git dirs, and retained `op_log` entries. Returns `(blobs_complete, git_complete)`.
-    pub fn collect_live_objects(
+    #[cfg(test)]
+    pub(crate) fn collect_live_objects(
         &self,
         live_blobs: &mut HashSet<ObjectId>,
         live_git: &mut HashSet<GitOid>,
@@ -355,6 +352,8 @@ impl Repo {
         self.collect_live_objects_visited(&self.pool, false, live_blobs, live_git, &mut HashSet::new())
     }
 
+    /// Collect all live blob and Git OIDs reachable from refs, lines, open/queued changes,
+    /// checkpoints, native Git dirs, and retained `op_log` entries. Returns `(blobs_complete, git_complete)`.
     fn collect_live_objects_visited(
         &self,
         pool: &ObjectPool,
@@ -376,18 +375,19 @@ impl Repo {
             if version > crate::db::CURRENT_SCHEMA_VERSION { complete_blob_mark = false; complete_git_mark = false; }
             let mut roots: Vec<(String, String)> = Vec::new();
             let mut git_layers: HashSet<String> = HashSet::from([crate::layer::MAIN_LAYER.to_string()]);
-            let mut ql = conn.prepare("SELECT name, visibility FROM layers")?;
-            for row in ql.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-                let (name, vis) = row?;
+            each_row(conn, "SELECT name, visibility FROM layers", |r| {
+                let (name, vis): (String, String) = r.try_into()?;
                 if crate::LayerVisibility::from_str(&vis).is_git_backed() { git_layers.insert(name); }
-            }
-            let mut q1 = conn.prepare("SELECT layer, target_oid FROM refs")?;
-            for row in q1.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? { roots.push(row?); }
+                Ok(())
+            })?;
+            each_row(conn, "SELECT layer, target_oid FROM refs", |r| {
+                roots.push(r.try_into()?);
+                Ok(())
+            })?;
             let mut line_paths: Vec<PathBuf> = Vec::new();
             let mut archived_paths: Vec<Vec<PathBuf>> = Vec::new();
-            let mut q2 = conn.prepare("SELECT name, path, storage_id, is_attached, layer_heads_json, pending_from_heads_json FROM lines")?;
-            for row in q2.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)? != 0, r.get::<_, String>(4)?, r.get::<_, Option<String>>(5)?)))? {
-                let (name, p, sid, is_att, h, pending) = row?;
+            each_row(conn, "SELECT name, path, storage_id, is_attached, layer_heads_json, pending_from_heads_json FROM lines", |r| {
+                let (name, p, sid, is_att, h, pending): (String, String, Option<String>, bool, String, Option<String>) = r.try_into()?;
                 line_paths.push(if self.is_managed_line_parts(&name, &p, sid.as_deref(), is_att) { self.project_dir.join("lines").join(&name) } else { PathBuf::from(p) });
                 for raw in [Some(h), pending].into_iter().flatten() {
                     match serde_json::from_str::<BTreeMap<String, String>>(&raw) {
@@ -395,9 +395,10 @@ impl Repo {
                         Err(_) => { complete_blob_mark = false; complete_git_mark = false; }
                     }
                 }
-            }
+                Ok(())
+            })?;
             // Archived lines keep their heads, pending heads and Git dirs (index, reflog) as roots.
-            match self.list_archived_lines_conn(conn) {
+            match Self::read_archive(&self.project_dir, conn) {
                 Ok(archived) => for a in archived {
                     archived_paths.push(self.archived_workspace_candidates(&a));
                     roots.extend(a.record.layer_heads);
@@ -405,16 +406,13 @@ impl Repo {
                 },
                 Err(_) => { complete_blob_mark = false; complete_git_mark = false; }
             }
-            let mut q3 = conn.prepare("SELECT head_oid, source_head_oid FROM changes WHERE status IN ('open', 'queued')")?;
-            for row in q3.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))? {
-                let (h, s) = row?;
-                if !h.is_empty() { roots.push((crate::layer::MAIN_LAYER.into(), h)); }
-                if let Some(s) = s.filter(|s| !s.is_empty()) { roots.push((crate::layer::MAIN_LAYER.into(), s)); }
-            }
-            let mut q4 = conn.prepare("SELECT before_json, after_json FROM op_log")?;
-            for row in q4.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-                let (b, a) = row?;
-                for snap_s in [b, a] {
+            each_row(conn, "SELECT head_oid, source_head_oid FROM changes WHERE status IN ('open', 'queued')", |r| {
+                let (h, s): (String, Option<String>) = r.try_into()?;
+                roots.extend([Some(h), s].into_iter().flatten().filter(|s| !s.is_empty()).map(|s| (crate::layer::MAIN_LAYER.into(), s)));
+                Ok(())
+            })?;
+            each_row(conn, "SELECT before_json, after_json FROM op_log", |r| {
+                for snap_s in [r.get::<_, String>(0)?, r.get::<_, String>(1)?] {
                     match Self::parse_op_snapshot(&snap_s) {
                         Ok((rs, ls)) => {
                             roots.extend(rs.into_iter().map(|r| (r.layer, r.target_oid)));
@@ -423,7 +421,8 @@ impl Repo {
                         Err(_) => { complete_blob_mark = false; complete_git_mark = false; }
                     }
                 }
-            }
+                Ok(())
+            })?;
             if !collect_checkpoint_roots(&self.project_dir.join("checkpoints"), &mut roots) {
                 complete_git_mark = false;
                 complete_blob_mark = false;
@@ -434,10 +433,9 @@ impl Repo {
                 roots.extend(heads);
                 Ok(())
             };
-            let mut retained = conn.prepare("SELECT work_input FROM run_logs WHERE work_input IS NOT NULL")?;
-            for input in retained.query_map([], |r| r.get::<_, String>(0))? {
-                mark_input(serde_json::from_str(&input?)?)?;
-            }
+            each_row(conn, "SELECT work_input FROM run_logs WHERE work_input IS NOT NULL", |r| {
+                mark_input(serde_json::from_str(&r.get::<_, String>(0)?)?)
+            })?;
             let mut visited_cache_trees = HashSet::new();
             if let Some(runs) = self.validated_project_subdir("runs") {
                 for entry in fs::read_dir(runs)? {
@@ -462,15 +460,11 @@ impl Repo {
                     }
                 }
             }
-            let commits_map: std::collections::HashMap<String, (String, String)> = {
-                let mut q = conn.prepare("SELECT oid, tree_id, parents_json FROM commits")?;
-                let mut map = std::collections::HashMap::new();
-                for r in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
-                    let (oid, tid, pj) = r?;
-                    map.insert(oid, (tid, pj));
-                }
-                map
-            };
+            let mut commits_map: std::collections::HashMap<String, (String, String)> = std::collections::HashMap::new();
+            each_row(conn, "SELECT oid, tree_id, parents_json FROM commits", |r| {
+                commits_map.insert(r.get(0)?, (r.get(1)?, r.get(2)?));
+                Ok(())
+            })?;
             let mut visited = HashSet::new();
             let mut visited_git_commits: HashSet<GitOid> = HashSet::new();
             while let Some((layer, oid)) = roots.pop() {
@@ -509,28 +503,26 @@ impl Repo {
             if !collect_git_tree_oids_parallel(pool, pinned, &git_root_trees, live_git, visited_trees) {
                 complete_git_mark = false;
             }
-            let mut q5 = conn.prepare("SELECT tree_id FROM cache_entries")?;
-            for r in q5.query_map([], |r| r.get::<_, String>(0))? {
-                if let Ok(tid) = ObjectId::from_hex(&r?) && self.pool.has_blob(&tid)
+            each_row(conn, "SELECT tree_id FROM cache_entries", |r| {
+                if let Ok(tid) = ObjectId::from_hex(&r.get::<_, String>(0)?) && self.pool.has_blob(&tid)
                     && !collect_cache_tree_oids(&self.pool, &tid, live_blobs, &mut visited_cache_trees)
                 {
                     complete_blob_mark = false;
                 }
-            }
-            let mut q6 = conn.prepare("SELECT object_id FROM action_cache UNION ALL SELECT object_id FROM run_logs
-                UNION ALL SELECT value FROM run_logs, json_each(report, '$.artifacts')")?;
-            for r in q6.query_map([], |r| r.get::<_, String>(0))? {
-                if let Ok(oid) = ObjectId::from_hex(&r?) && self.pool.has_blob(&oid) {
-                    live_blobs.insert(oid);
-                }
-            }
-            let mut q7 = conn.prepare("SELECT blobs_json FROM attachments")?;
-            for r in q7.query_map([], |r| r.get::<_, String>(0))? {
-                match serde_json::from_str::<Vec<String>>(&r?) {
+                Ok(())
+            })?;
+            each_row(conn, "SELECT object_id FROM action_cache UNION ALL SELECT object_id FROM run_logs
+                UNION ALL SELECT value FROM run_logs, json_each(report, '$.artifacts')", |r| {
+                live_blobs.extend(ObjectId::from_hex(&r.get::<_, String>(0)?).ok().filter(|oid| self.pool.has_blob(oid)));
+                Ok(())
+            })?;
+            each_row(conn, "SELECT blobs_json FROM attachments", |r| {
+                match serde_json::from_str::<Vec<String>>(&r.get::<_, String>(0)?) {
                     Ok(list) => live_blobs.extend(list.iter().filter_map(|s| ObjectId::from_hex(s).ok())),
                     Err(_) => complete_blob_mark = false,
                 }
-            }
+                Ok(())
+            })?;
             complete_git_mark &= mark_native_git_roots(
                 &self.project_dir, &line_paths, &archived_paths, live_git, complete_git_mark, &visited_git_commits,
             );
@@ -538,6 +530,14 @@ impl Repo {
         })?;
         Ok((complete_blob_mark, complete_git_mark))
     }
+}
+
+/// Run `on_row` on each row of `sql` as it is read. The first failure stops the query.
+fn each_row(conn: &rusqlite::Connection, sql: &str, mut on_row: impl FnMut(&rusqlite::Row<'_>) -> Result<()>) -> Result<()> {
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? { on_row(row)?; }
+    Ok(())
 }
 
 /// Result of [`Repo::backfill_write_activity`]: native lines with no recorded write activity.
@@ -634,17 +634,11 @@ pub(crate) fn move_to_trash(project_dir: &Path, target: &Path, kind: &str) -> bo
 /// or cross-device / mounted roots while preserving nested Layr project DBs.
 pub(crate) fn remove_dir_safe_preserving_dbs(target: &Path) -> bool {
     let Some(mounts) = read_active_mount_points() else { return false; };
-    #[cfg(unix)]
-    let expected_dev = {
-        let Some(parent) = target.parent() else { return false; };
-        let Some(dev) = path_dev(parent) else { return false; };
-        Some(dev)
-    };
-    #[cfg(not(unix))]
-    let expected_dev = None;
-    remove_dir_safe_inner(target, expected_dev, &mounts, None)
+    let expected_dev = target.parent().and_then(path_dev);
+    (expected_dev.is_some() || cfg!(not(unix))) && remove_dir_safe_inner(target, expected_dev, &mounts, None)
 }
 
+/// The filesystem of `p` itself. Always `None` where there are no device numbers.
 fn path_dev(p: &Path) -> Option<u64> {
     #[cfg(unix)]
     { use std::os::unix::fs::MetadataExt; fs::symlink_metadata(p).ok().map(|m| m.dev()) }
@@ -677,14 +671,8 @@ fn sweep_trash_dir(
     // Only parse /proc/self/mountinfo when there are actual trash directories to sweep.
     let Some(mounts) = read_active_mount_points() else { return 0; };
     if mounts.contains(trash) { return 0; }
-    #[cfg(unix)]
-    let expected_dev = {
-        let Some(dev) = path_dev(project_dir) else { return 0; };
-        if path_dev(trash) != Some(dev) { return 0; }
-        Some(dev)
-    };
-    #[cfg(not(unix))]
-    let expected_dev = { let _ = project_dir; None };
+    let expected_dev = path_dev(project_dir);
+    if path_dev(trash) != expected_dev || (cfg!(unix) && expected_dev.is_none()) { return 0; }
     let mut removed = 0;
     for p in entries {
         if stop.is_some_and(|s| s.load(Ordering::Relaxed)) { break; }
@@ -934,15 +922,29 @@ fn walk_dir_files_checked(dir: &Path, mut on_file: impl FnMut(&fs::DirEntry) -> 
     true
 }
 
+/// The registrations in `<common>/worktrees`. `None` if any entry is neither a plain directory nor
+/// the `.DS_Store` file that macOS adds.
+fn registered_worktrees(common: &Path) -> Option<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    for entry in fs::read_dir(common.join("worktrees")).ok()? {
+        let entry = entry.ok()?;
+        let (path, kind) = (entry.path(), entry.file_type().ok()?);
+        if path.ends_with(".DS_Store") && kind.is_file() { continue; }
+        if !kind.is_dir() { return None; }
+        dirs.push(path);
+    }
+    Some(dirs)
+}
+
 /// Return `false` if `dir` (e.g. `.git/logs` or `.git/refs`) contains any symlink or unreadable
 /// entry — native `git rev-list --reflog` silently skips symlinked reflog directories.
 fn git_metadata_dir_safe(dir: &Path) -> bool { walk_dir_files_checked(dir, |_| true) }
 
 fn valid_registration(dir: &Path) -> bool {
     for name in ["HEAD", "commondir", "gitdir", "index"] {
-        match dir.join(name).symlink_metadata() {
-            Ok(m) if m.is_file() => {}
-            Err(e) if name == "index" && e.kind() == std::io::ErrorKind::NotFound => {}
+        match lstat_opt(&dir.join(name)) {
+            Ok(Some(m)) if m.is_file() => {}
+            Ok(None) if name == "index" => {}
             _ => return false,
         }
     }
@@ -958,26 +960,22 @@ fn valid_registration(dir: &Path) -> bool {
 fn native_git_roots_already_marked(
     dg: &Path, is_common: bool, live_git: &HashSet<GitOid>, visited_git_commits: &HashSet<GitOid>,
 ) -> bool {
+    let visited = |hex: &str| GitOid::from_hex(hex).is_ok_and(|o| visited_git_commits.contains(&o));
     let logs_ok = |d: &Path| walk_dir_files_checked(d, |e| {
         if e.file_name().to_str().is_none_or(|n| n.ends_with(".lock")) { return false; }
         let Ok(raw) = fs::read_to_string(e.path()) else { return false; };
         raw.lines().filter(|l| !l.trim().is_empty()).all(|line| {
             let mut toks = line.split_whitespace();
             let (Some(old_s), Some(new_s)) = (toks.next(), toks.next()) else { return false; };
-            [old_s, new_s].into_iter().all(|s| {
-                GitOid::from_hex(s).is_ok_and(|o| o == GitOid::ZERO || visited_git_commits.contains(&o))
-            })
+            [old_s, new_s].into_iter().all(|s| visited(s) || GitOid::from_hex(s).is_ok_and(|o| o == GitOid::ZERO))
         })
     });
     let head_ok = |d: &Path| {
-        fs::read_to_string(d.join("HEAD")).is_ok_and(|raw| {
-            let t = raw.trim();
-            t.starts_with("ref: refs/") || GitOid::from_hex(t).is_ok_and(|o| visited_git_commits.contains(&o))
-        })
+        fs::read_to_string(d.join("HEAD")).is_ok_and(|raw| raw.trim().starts_with("ref: refs/") || visited(raw.trim()))
     };
-    let index_ok = |d: &Path| match d.join("index").symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Ok(m) if m.is_file() => crate::git_index::read_git_index(d)
+    let index_ok = |d: &Path| match lstat_opt(&d.join("index")) {
+        Ok(None) => true,
+        Ok(Some(m)) if m.is_file() => crate::git_index::read_git_index(d)
             .is_some_and(|dec| !dec.has_obj_ext && dec.entries.iter().all(|e| e.is_gitlink() || live_git.contains(&e.oid))),
         _ => false,
     };
@@ -992,35 +990,21 @@ fn native_git_roots_already_marked(
     }
     let refs_ok = walk_dir_files_checked(&dg.join("refs"), |e| {
         e.file_name().to_str().is_some_and(|n| !n.ends_with(".lock"))
-            && fs::read_to_string(e.path()).is_ok_and(|raw| GitOid::from_hex(raw.trim()).is_ok_and(|o| visited_git_commits.contains(&o)))
+            && fs::read_to_string(e.path()).is_ok_and(|raw| visited(raw.trim()))
     });
     if !refs_ok { return false; }
     // Check `packed-refs` if present (reject peeled `^` tags so annotated tags fall back to Git).
     let packed = dg.join("packed-refs");
-    match packed.symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Ok(m) if m.is_file() => {
-            let Ok(raw) = fs::read_to_string(&packed) else { return false; };
-            for line in raw.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-                if line.starts_with('^') || !line.split_whitespace().next().is_some_and(|t| GitOid::from_hex(t).is_ok_and(|o| visited_git_commits.contains(&o))) {
-                    return false;
-                }
-            }
-        }
-        _ => return false,
-    }
-    if is_common {
-        let Ok(rd) = fs::read_dir(dg.join("worktrees")) else { return false; };
-        for e in rd {
-            let Ok(e) = e else { return false; };
-            let p = e.path();
-            if p.ends_with(".DS_Store") && e.file_type().is_ok_and(|t| t.is_file()) { continue; }
-            if !e.file_type().is_ok_and(|t| t.is_dir()) || !logs_ok(&p.join("logs")) || !head_ok(&p) || !index_ok(&p) {
-                return false;
-            }
-        }
-    }
-    true
+    let packed_ok = match lstat_opt(&packed) {
+        Ok(None) => true,
+        Ok(Some(m)) if m.is_file() => fs::read_to_string(&packed).is_ok_and(|raw| {
+            raw.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .all(|line| !line.starts_with('^') && line.split_whitespace().next().is_some_and(visited))
+        }),
+        _ => false,
+    };
+    packed_ok && (!is_common || registered_worktrees(dg)
+        .is_some_and(|dirs| dirs.iter().all(|p| logs_ok(&p.join("logs")) && head_ok(p) && index_ok(p))))
 }
 
 /// `archived_paths` holds, per archived line, the folders that may hold its workspace. Every
@@ -1045,17 +1029,12 @@ fn mark_native_git_roots(
     // roots even then, and while archive/restore is between its two locations.
     let common = project_dir.join("common.git");
     let registrations = common.join("worktrees").canonicalize().ok();
-    if !matches!(common.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+    if !matches!(lstat_opt(&common), Ok(None)) {
         if !common.symlink_metadata().is_ok_and(|m| m.is_dir()) || !common.join("worktrees").symlink_metadata().is_ok_and(|m| m.is_dir()) { return false; }
+        let Some(worktrees) = registered_worktrees(&common) else { return false; };
+        if !worktrees.iter().all(|dir| valid_registration(dir)) { return false; }
         git_dirs.push(common.clone());
-        let Ok(entries) = fs::read_dir(common.join("worktrees")) else { return false; };
-        for entry in entries {
-            let Ok(entry) = entry else { return false; };
-            let dir = entry.path();
-            if dir.ends_with(".DS_Store") && entry.file_type().is_ok_and(|t| t.is_file()) { continue; }
-            if !entry.file_type().is_ok_and(|t| t.is_dir()) || !valid_registration(&dir) { return false; }
-            git_dirs.push(dir);
-        }
+        git_dirs.extend(worktrees);
     }
     let proj_git = project_dir.join("git");
     match opt_io(fs::read_dir(&proj_git)) {

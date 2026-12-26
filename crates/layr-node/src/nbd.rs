@@ -52,7 +52,7 @@ pub fn serve_nbd_stream(stream: UnixStream, backend: Arc<dyn BlockBackend>) -> R
         let offset = u64::from_be_bytes(hdr[16..24].try_into()?);
         let length = u32::from_be_bytes(hdr[24..28].try_into()?) as usize;
 
-        match cmd_type {
+        let err_code = match cmd_type {
             NBD_CMD_DISC => break,
             NBD_CMD_READ => {
                 // Dispatch reads concurrently on Tokio's high-concurrency blocking pool (up to 512
@@ -62,16 +62,9 @@ pub fn serve_nbd_stream(stream: UnixStream, backend: Arc<dyn BlockBackend>) -> R
                 let w = writer.clone();
                 let task = move || {
                     let mut data = vec![0u8; length];
-                    let err_code: u32 = match b.read_at(offset, &mut data) {
-                        Ok(()) => 0,
-                        Err(_) => libc::EIO as u32,
-                    };
-                    let mut reply = [0u8; 16];
-                    reply[0..4].copy_from_slice(&NBD_REPLY_MAGIC.to_be_bytes());
-                    reply[4..8].copy_from_slice(&err_code.to_be_bytes());
-                    reply[8..16].copy_from_slice(&handle.to_be_bytes());
+                    let err_code = nbd_errno(b.read_at(offset, &mut data));
                     let mut guard = w.lock().unwrap();
-                    let _ = guard.write_all(&reply);
+                    let _ = guard.write_all(&reply_header(handle, err_code));
                     if err_code == 0 {
                         let _ = guard.write_all(&data);
                     }
@@ -81,48 +74,32 @@ pub fn serve_nbd_stream(stream: UnixStream, backend: Arc<dyn BlockBackend>) -> R
                 } else {
                     rayon::spawn(task);
                 }
+                continue;
             }
             NBD_CMD_WRITE => {
                 let mut payload = vec![0u8; length];
-                reader
-                    .read_exact(&mut payload)
-                    .context("read NBD write payload")?;
-                let err_code: u32 = if backend.read_only() {
-                    libc::EROFS as u32
-                } else {
-                    match backend.write_at(offset, &payload) {
-                        Ok(()) => 0,
-                        Err(_) => libc::EIO as u32,
-                    }
-                };
-                send_simple_reply(&writer, handle, err_code)?;
+                reader.read_exact(&mut payload).context("read NBD write payload")?;
+                if backend.read_only() { libc::EROFS as u32 } else { nbd_errno(backend.write_at(offset, &payload)) }
             }
-            NBD_CMD_FLUSH => {
-                let err_code: u32 = match backend.flush() {
-                    Ok(()) => 0,
-                    Err(_) => libc::EIO as u32,
-                };
-                send_simple_reply(&writer, handle, err_code)?;
-            }
-            NBD_CMD_TRIM => {
-                send_simple_reply(&writer, handle, 0)?;
-            }
-            _ => {
-                send_simple_reply(&writer, handle, libc::EINVAL as u32)?;
-            }
-        }
+            NBD_CMD_FLUSH => nbd_errno(backend.flush()),
+            NBD_CMD_TRIM => 0,
+            _ => libc::EINVAL as u32,
+        };
+        writer.lock().unwrap().write_all(&reply_header(handle, err_code))?;
     }
     Ok(())
 }
 
-fn send_simple_reply(writer: &Arc<Mutex<UnixStream>>, handle: u64, error: u32) -> Result<()> {
+fn nbd_errno(res: Result<()>) -> u32 {
+    if res.is_ok() { 0 } else { libc::EIO as u32 }
+}
+
+fn reply_header(handle: u64, error: u32) -> [u8; 16] {
     let mut reply = [0u8; 16];
     reply[0..4].copy_from_slice(&NBD_REPLY_MAGIC.to_be_bytes());
     reply[4..8].copy_from_slice(&error.to_be_bytes());
     reply[8..16].copy_from_slice(&handle.to_be_bytes());
-    let mut guard = writer.lock().unwrap();
-    guard.write_all(&reply)?;
-    Ok(())
+    reply
 }
 
 /// Active kernel `/dev/nbdN` attachment; detaches cleanly on `detach()` or `Drop`.
@@ -155,7 +132,6 @@ mod linux_nbd {
     use std::fs::{self, OpenOptions};
     use std::os::unix::io::AsRawFd;
     use std::process::Command;
-    use std::sync::OnceLock;
 
     const NBD_SET_SOCK: libc::c_ulong = 0xab00;
     const NBD_SET_BLKSIZE: libc::c_ulong = 0xab01;
@@ -167,7 +143,14 @@ mod linux_nbd {
     const NBD_SET_TIMEOUT: libc::c_ulong = 0xab09;
     const NBD_SET_FLAGS: libc::c_ulong = 0xab0a;
 
-    static ALLOC_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    static ALLOC_LOCK: Mutex<()> = Mutex::new(());
+
+    fn nbd_ioctl(fd: i32, request: libc::c_ulong, arg: u64, name: &str) -> Result<()> {
+        if unsafe { libc::ioctl(fd, request as _, arg as libc::c_ulong) } < 0 {
+            bail!("{name} failed: {}", std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
 
     pub fn ensure_nbd_module() -> Result<()> {
         if !Path::new("/dev/nbd0").exists() {
@@ -184,7 +167,7 @@ mod linux_nbd {
 
     pub fn attach_nbd(backend: Arc<dyn BlockBackend>) -> Result<AttachedNbd> {
         ensure_nbd_module()?;
-        let _guard = ALLOC_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+        let _guard = ALLOC_LOCK.lock().unwrap();
 
         let total_bytes = backend.total_bytes();
         let blksize: u64 = 4096;
@@ -213,27 +196,14 @@ mod linux_nbd {
         let raw_nbd = nbd_fd.as_raw_fd();
         let raw_sock = kernel_sock.as_raw_fd();
 
-        unsafe {
-            let _ = libc::ioctl(raw_nbd, NBD_CLEAR_QUE as _, 0);
-            let _ = libc::ioctl(raw_nbd, NBD_CLEAR_SOCK as _, 0);
-            if libc::ioctl(raw_nbd, NBD_SET_BLKSIZE as _, blksize as libc::c_ulong) < 0 {
-                bail!("NBD_SET_BLKSIZE failed: {}", std::io::Error::last_os_error());
-            }
-            if libc::ioctl(raw_nbd, NBD_SET_SIZE_BLOCKS as _, blocks as libc::c_ulong) < 0 {
-                bail!("NBD_SET_SIZE_BLOCKS failed: {}", std::io::Error::last_os_error());
-            }
-            let flags = NBD_FLAG_HAS_FLAGS
-                | if backend.read_only() {
-                    NBD_FLAG_READ_ONLY
-                } else {
-                    NBD_FLAG_SEND_FLUSH
-                };
-            let _ = libc::ioctl(raw_nbd, NBD_SET_FLAGS as _, flags as libc::c_ulong);
-            let _ = libc::ioctl(raw_nbd, NBD_SET_TIMEOUT as _, 120 as libc::c_ulong);
-            if libc::ioctl(raw_nbd, NBD_SET_SOCK as _, raw_sock as libc::c_ulong) < 0 {
-                bail!("NBD_SET_SOCK failed: {}", std::io::Error::last_os_error());
-            }
-        }
+        let access_flag = if backend.read_only() { NBD_FLAG_READ_ONLY } else { NBD_FLAG_SEND_FLUSH };
+        let _ = nbd_ioctl(raw_nbd, NBD_CLEAR_QUE, 0, "NBD_CLEAR_QUE");
+        let _ = nbd_ioctl(raw_nbd, NBD_CLEAR_SOCK, 0, "NBD_CLEAR_SOCK");
+        nbd_ioctl(raw_nbd, NBD_SET_BLKSIZE, blksize, "NBD_SET_BLKSIZE")?;
+        nbd_ioctl(raw_nbd, NBD_SET_SIZE_BLOCKS, blocks, "NBD_SET_SIZE_BLOCKS")?;
+        let _ = nbd_ioctl(raw_nbd, NBD_SET_FLAGS, NBD_FLAG_HAS_FLAGS | access_flag, "NBD_SET_FLAGS");
+        let _ = nbd_ioctl(raw_nbd, NBD_SET_TIMEOUT, 120, "NBD_SET_TIMEOUT");
+        nbd_ioctl(raw_nbd, NBD_SET_SOCK, raw_sock as u64, "NBD_SET_SOCK")?;
 
         let server_thread = thread::Builder::new()
             .name(format!("layr-nbd-srv-{}", dev_path.display()))
@@ -246,10 +216,8 @@ mod linux_nbd {
             .name(format!("layr-nbd-io-{}", dev_path.display()))
             .spawn(move || {
                 let _keep_sock = kernel_sock;
-                unsafe {
-                    let _ = libc::ioctl(do_it_fd.as_raw_fd(), NBD_DO_IT as _, 0);
-                    let _ = libc::ioctl(do_it_fd.as_raw_fd(), NBD_CLEAR_QUE as _, 0);
-                    let _ = libc::ioctl(do_it_fd.as_raw_fd(), NBD_CLEAR_SOCK as _, 0);
+                for (req, name) in [(NBD_DO_IT, "NBD_DO_IT"), (NBD_CLEAR_QUE, "NBD_CLEAR_QUE"), (NBD_CLEAR_SOCK, "NBD_CLEAR_SOCK")] {
+                    let _ = nbd_ioctl(do_it_fd.as_raw_fd(), req, 0, name);
                 }
             })?;
 
@@ -283,13 +251,8 @@ mod linux_nbd {
 
     impl AttachedNbd {
         pub fn detach(&mut self) {
-            unsafe {
-                let _ = libc::ioctl(self.nbd_fd.as_raw_fd(), NBD_DISCONNECT as _, 0);
-            }
-            if let Some(t) = self.do_it_thread.take() {
-                let _ = t.join();
-            }
-            if let Some(t) = self.server_thread.take() {
+            let _ = nbd_ioctl(self.nbd_fd.as_raw_fd(), NBD_DISCONNECT, 0, "NBD_DISCONNECT");
+            for t in [self.do_it_thread.take(), self.server_thread.take()].into_iter().flatten() {
                 let _ = t.join();
             }
         }

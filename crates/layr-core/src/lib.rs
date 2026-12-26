@@ -1306,51 +1306,6 @@ mod tests {
     }
 
     #[test]
-    fn layer_pins_exact_prefix_and_glob_matching() {
-        let home = tmp_home("layer-pins");
-        let repo = Repo::init(&home, "pinned").unwrap();
-        repo.create_asset_layer("assets", vec!["assets/**".into()], None).unwrap();
-        repo.create_private_layer("private", vec!["secrets/**".into()]).unwrap();
-
-        let p1 = repo.pin_layer_path("assets", "assets/hero.glb").unwrap();
-        assert_eq!(p1.layer, "assets");
-        assert_eq!(p1.path_glob, "assets/hero.glb");
-
-        repo.pin_layer_path("assets", "assets/models/").unwrap();
-        repo.pin_layer_path("assets", "assets/**/*.psd").unwrap();
-        repo.pin_layer_path("private", "secrets/prod.env").unwrap();
-
-        let asset_pins = repo.list_layer_pins(Some("assets")).unwrap();
-        assert_eq!(asset_pins.len(), 3);
-        let all_pins = repo.list_layer_pins(None).unwrap();
-        assert_eq!(all_pins.len(), 4);
-
-        // Exact match
-        assert!(repo.is_path_pinned("assets", "assets/hero.glb").unwrap());
-        assert!(repo.is_path_pinned("assets", "./assets/hero.glb").unwrap());
-        assert!(!repo.is_path_pinned("assets", "assets/villain.glb").unwrap());
-
-        // Directory prefix match (`assets/models` matches `assets/models/...` but NOT `assets/models_v2/...`)
-        assert!(repo.is_path_pinned("assets", "assets/models/tree.glb").unwrap());
-        assert!(repo.is_path_pinned("assets", "assets/models/nested/rock.glb").unwrap());
-        assert!(!repo.is_path_pinned("assets", "assets/models_v2/tree.glb").unwrap());
-
-        // Glob match
-        assert!(repo.is_path_pinned("assets", "assets/ui/icons/logo.psd").unwrap());
-        assert!(!repo.is_path_pinned("assets", "assets/ui/icons/logo.png").unwrap());
-
-        // Layer isolation
-        assert!(!repo.is_path_pinned("private", "assets/hero.glb").unwrap());
-        assert!(repo.is_path_pinned("private", "secrets/prod.env").unwrap());
-
-        // Unpin
-        assert!(repo.unpin_layer_path("assets", "assets/models/").unwrap());
-        assert!(!repo.unpin_layer_path("assets", "assets/models/").unwrap());
-        assert!(!repo.is_path_pinned("assets", "assets/models/tree.glb").unwrap());
-
-    }
-
-    #[test]
     fn sync_mode_and_layer_decl_config_round_trip_and_backwards_compat() {
         let dir = tmp_home("cfg-compat");
 
@@ -2560,7 +2515,7 @@ url = "git://example.com/repo.git"
             let _ = fs::remove_dir_all(r18_home.join("projects/race-moved"));
         }
 
-        // (2) Legacy top-level `.dotfiles` can still be opened & discovered; nested legacy `org/app`
+        // (2) Legacy top-level `.dotfiles` can still be opened; nested legacy `org/app`
         //     is rejected on `Repo::open` (Contract A1) while GC still preserves its commits!
         let leg_home = tmp_home("r22-legacy");
         let dot_dir = leg_home.join("projects/.dotfiles");
@@ -2569,8 +2524,8 @@ url = "git://example.com/repo.git"
         for (pdir, pname) in [(&dot_dir, ".dotfiles"), (&org_dir, "org"), (&app_dir, "org/app")] {
             seed_legacy_project(&leg_home, pdir, "seed", pname, &format!("payload-{pname}\n"));
         }
-        let (disc_dot, disc_l) = Repo::discover(&leg_home, &dot_dir.join("lines/main")).unwrap();
-        assert_eq!((disc_dot.project.as_str(), disc_l.as_str()), (".dotfiles", MAIN_LAYER));
+        assert_eq!(Repo::list_projects(&leg_home).unwrap(), [".dotfiles", "org"]);
+        assert!(Repo::open(&leg_home, ".dotfiles").unwrap().get_line(MAIN_LAYER).unwrap().is_some());
         assert!(Repo::open(&leg_home, "org/app").is_err(), "nested `/` project must be refused on Repo::open");
         let app_head = Repo::open_dir(&leg_home, app_dir.clone(), "org/app".into()).unwrap().get_line(MAIN_LAYER).unwrap().unwrap().layer_heads[MAIN_LAYER].clone();
         Repo::gc_all_projects(&leg_home, std::time::Duration::ZERO).unwrap();
@@ -2713,10 +2668,10 @@ url = "git://example.com/repo.git"
             assert!(org_repo.pool.get_git_object(&layr_objects::GitOid::from_hex(head).unwrap()).is_ok(), "{pname} head must survive GC");
         }
         // Contract A1: GC & `--attach` protect legacy nested projects on disk, while `Repo::open` and
-        // `Repo::discover` enforce flat top-level projects `<home>/projects/<name>` with clear guidance.
+        // `Repo::list_projects` accept only flat top-level projects `<home>/projects/<name>`.
         assert!(org_repo.line_new("landing", None, Some(&leg24_home.join("projects/org/lines/team"))).is_err(), "--attach must refuse non-empty directory");
         assert!(Repo::open(&leg24_home, "org/lines/team").is_err(), "nested `/` project names must be refused on open");
-        assert!(Repo::discover(&leg24_home, &leg24_home.join("projects/org/lines/team/lines/main")).is_err(), "nested legacy dir must not be auto-discovered as a separate project");
+        assert_eq!(Repo::list_projects(&leg24_home).unwrap(), ["org"], "nested legacy dir must not be listed as a separate project");
         // Deleting line `app` in `org` must NOT delete a legacy nested project at `org/caches/app`!
         org_repo.line_new("app", None, None).unwrap();
         org_repo.line_delete("app", false).unwrap();
@@ -2741,8 +2696,8 @@ url = "git://example.com/repo.git"
         assert_eq!(e_ig.get("dep_ign").map(|e| e.mode), Some(0o100644), "ignored gitlink replaced by file must be committed as 100644");
 
         // Round 25 regressions:
-        // (1) `Repo::discover` inside a workspace subdir with an unrelated app `data/meta.sqlite`
-        //     NEVER mutates `data/meta.sqlite` and still resolves the real Layr project!
+        // (1) Probing an unrelated app `meta.sqlite` in a workspace subdir (as project discovery
+        //     does) NEVER mutates it.
         let app_db_dir = r18.project_dir.join("lines/main/app_data");
         fs::create_dir_all(&app_db_dir).unwrap();
         let app_db = app_db_dir.join("meta.sqlite");
@@ -2750,9 +2705,7 @@ url = "git://example.com/repo.git"
             let conn = rusqlite::Connection::open(&app_db).unwrap();
             conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)", []).unwrap();
         }
-        let (d_repo, d_line) = Repo::discover(&r18_home, &app_db_dir).unwrap();
-        assert_eq!(d_repo.project, r18.project);
-        assert_eq!(d_line, MAIN_LAYER);
+        assert!(!ProjectDb::is_layr_project_db(&app_db));
         {
             let conn = rusqlite::Connection::open(&app_db).unwrap();
             let uv: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
@@ -2807,8 +2760,6 @@ url = "git://example.com/repo.git"
             conn.execute_batch("PRAGMA user_version=1; CREATE TABLE layers(id INT); CREATE TABLE lines(id INT); CREATE TABLE commits(id INT, layer TEXT, change_id INT);").unwrap();
         }
         assert_eq!(ProjectDb::probe_layr_project_db(&col_db), Some(false));
-        let (d_col, _) = Repo::discover(&r18_home, &col_dir).unwrap();
-        assert_eq!(d_col.project, r18.project);
         assert!(!col_dir.join("meta.sqlite-wal").exists(), "discovery must not spawn -wal on unrelated app DB");
         {
             let conn = rusqlite::Connection::open(&col_db).unwrap();
@@ -3232,17 +3183,8 @@ url = "git://example.com/repo.git"
         r34_bad.line_new("claim37", None, Some(&r37_ext)).unwrap();
         assert!(r35_col.undo().is_err(), "undo must refuse restoring external line path claimed by another project");
         // Round 38 regressions:
-        // (1) Planted `lines/main/meta.sqlite` (even with `path='.'`) never hijacks `Repo::discover`,
-        //     and `create_private_layer` rejects `/` in layer names!
+        // (1) `create_private_layer` rejects `/` in layer names!
         assert!(r35_col.create_private_layer("p1/sec", vec![".env*".into()]).is_err(), "layer names containing `/` must be refused");
-        let planted_db = r35_cm.join("meta.sqlite");
-        fs::copy(r34_bad.project_dir.join("meta.sqlite"), &planted_db).unwrap();
-        let pdb_conn = ProjectDb::open_existing(&planted_db).unwrap();
-        pdb_conn.write(|tx| { tx.execute("UPDATE lines SET path = '.'", [])?; Ok(()) }).unwrap();
-        let (disc_repo, disc_line) = Repo::discover(&r18_home, &r35_cm).unwrap();
-        assert_eq!(disc_repo.project, "r35-vis-col", "planted workspace meta.sqlite must never hijack Repo::discover");
-        assert_eq!(disc_line, MAIN_LAYER);
-        let _ = fs::remove_file(&planted_db);
         // (2) Native Git notes (`refs/notes/`) block `line_delete` without `--force`!
         let r38_nl = r35_col.line_new("notes38", None, None).unwrap();
         let notes_out = Command::new("git").current_dir(&r38_nl.path)
@@ -3275,8 +3217,6 @@ url = "git://example.com/repo.git"
             fs::rename(&linked_orig, &ext_proj_store).unwrap();
             std::os::unix::fs::symlink(&ext_proj_store, &linked_orig).unwrap();
             assert_eq!(Repo::list_projects(&linked_home).unwrap(), vec!["linked".to_string()], "symlinked top-level project must be listed");
-            let (dr, dl) = Repo::discover(&linked_home, &linked_orig.join("lines/main")).unwrap();
-            assert_eq!((dr.project.as_str(), dl.as_str()), ("linked", MAIN_LAYER));
             // Round 40: symlinked top-level project supports close+refork, GC completeness, and --attach isolation!
             let lr = Repo::open(&linked_home, "linked").unwrap();
             lr.line_new("feat40", None, None).unwrap();
@@ -4320,7 +4260,7 @@ url = "git://example.com/repo.git"
     }
 
     #[test]
-    fn layer_create_rejects_dir_pattern_pin_rejects_unknown_and_fetch_only_keeps_main() {
+    fn layer_create_rejects_dir_pattern_and_fetch_only_keeps_main() {
         let home = tmp_home("stress-p2-p4");
         let repo = Repo::init(&home, "demo").unwrap();
         let main_dir = std::path::PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
@@ -4334,10 +4274,6 @@ url = "git://example.com/repo.git"
         let err2 = repo.create_private_layer("sec2", vec!["secrets".into()]).unwrap_err().to_string();
         assert!(err2.contains("secrets/**"), "expected secrets/** hint: {err2}");
         repo.create_private_layer("sec", vec!["secrets/**".into()]).unwrap();
-
-        // K12: pin/unpin on unknown layer must fail.
-        assert!(repo.pin_layer_path("ghost", "secrets/a").is_err());
-        assert!(repo.unpin_layer_path("ghost", "secrets/a").is_err());
 
         // K10 + K1: fetch-only must not move refs/heads/main; pull must reject commits touching private paths.
         let bare = tmp_home("stress-p2-bare");

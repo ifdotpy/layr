@@ -58,9 +58,8 @@ pub struct ReaddirPage {
 /// skipped. A shared 58-bit hash needs about 2^29 names in one directory by chance.
 fn name_hash(name: &str) -> u64 {
     let digest = blake3::hash(name.as_bytes());
-    let mut b = [0u8; 8];
-    b.copy_from_slice(&digest.as_bytes()[..8]);
-    u64::from_be_bytes(b) >> (64 - HASH_BITS)
+    let head = digest.as_bytes().first_chunk().expect("a digest has 32 bytes");
+    u64::from_be_bytes(*head) >> (64 - HASH_BITS)
 }
 
 /// Order `entries` by name hash and give each one its cookie. Fails with `Io` only if more than

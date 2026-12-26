@@ -3,7 +3,7 @@
 //!
 //! One FSKit volume per project exposes `/lines/*` and `/runs/*` through a single
 //! `ProjectVfs` instance sharing one `Arc<TreeCache>`, one `ObjectPool`, and one
-//! `OverlapRegistry` across all lines and runs.
+//! dirty-event `OverlapRegistry` across all lines and runs.
 //!
 //! All exported `extern "C"` functions:
 //! - Return `0` on success or a negative POSIX `-errno` on failure (except
@@ -15,10 +15,11 @@ mod control;
 use layr_objects::{GitOid, LayerKey, ObjectId, ObjectPool};
 use layr_vfs_core::{
     DirEntry, FileAttr, FileType, LayerSpec, LineConfig, LineVfs, ProjectVfs, SetAttr, StatFs,
-    TreeCache, VfsError, XattrPolicy, LINES_DIR_INO, PROJECT_ROOT_INO, RUNS_DIR_INO,
+    TreeCache, VfsError, VfsResult, WritePolicy, XattrPolicy, LINES_DIR_INO, PROJECT_ROOT_INO, RUNS_DIR_INO,
 };
 use libc::{c_char, c_int};
 use std::ffi::CStr;
+use std::mem::MaybeUninit;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -151,14 +152,26 @@ impl LayrVfsSetAttr {
 
 pub(crate) struct ProjectState {
     pub(crate) project: ProjectVfs,
-    pub(crate) pool: ObjectPool,
-    pub(crate) project_dir: PathBuf,
-    pub(crate) default_baseline_mtime: i64,
+    pool: ObjectPool,
+    project_dir: PathBuf,
+    default_baseline_mtime: i64,
 }
 
 impl ProjectState {
     pub(crate) fn effective_baseline(&self, baseline_mtime: i64) -> i64 {
         if baseline_mtime == 0 { self.default_baseline_mtime } else { baseline_mtime }
+    }
+
+    /// Open the line or run `name` stored in `dir`, without mounting it in the project yet.
+    pub(crate) fn open_vfs(
+        &self, name: &str, dir: &str, layers: Vec<LayerSpec>, baseline_mtime: i64, policy: WritePolicy,
+    ) -> VfsResult<Arc<LineVfs>> {
+        let cfg = LineConfig::new(name, dir, self.pool.clone(), self.project.tree_cache(), layers, baseline_mtime);
+        LineVfs::open(cfg.with_write_policy(policy)).map(Arc::new)
+    }
+
+    fn mounted_line(&self, name: &str) -> VfsResult<Arc<LineVfs>> {
+        self.project.line(name).ok_or(VfsError::NotFound)
     }
 }
 
@@ -173,7 +186,7 @@ impl Drop for LayrProjectVfsHandle {
 }
 
 impl LayrProjectVfsHandle {
-    fn open(objects_root: &Path, project_dir: &Path, baseline_mtime: i64) -> Result<Self, VfsError> {
+    fn open(objects_root: &Path, project_dir: &Path, baseline_mtime: i64) -> VfsResult<Self> {
         let pool = ObjectPool::open(objects_root)?;
         let project_name = project_dir.file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("project").to_string();
         let project = ProjectVfs::new(project_name, Arc::new(TreeCache::new()));
@@ -184,38 +197,31 @@ impl LayrProjectVfsHandle {
         Ok(Self { state, control: Mutex::new(None) })
     }
 
-    fn start_control(&self, sock_path: Option<&Path>) -> Result<(), c_int> {
-        let target = sock_path.map_or_else(|| self.state.project_dir.join("layrfs2.sock"), Path::to_path_buf);
-        let mut guard = self.control.lock().map_err(|_| -libc::EIO)?;
-        if let Some(prev) = guard.take() { prev.stop(); }
+    /// Serve control requests on `sock_path`, or on `<project>/layrfs2.sock` when it is empty.
+    fn start_control(&self, sock_path: &str) -> Result<(), Errno> {
+        let target = if sock_path.is_empty() { self.state.project_dir.join("layrfs2.sock") } else { PathBuf::from(sock_path) };
+        let mut guard = self.control.lock().map_err(|_| Errno(libc::EIO))?;
+        drop(guard.take());
         *guard = Some(control::ControlServer::start(self.state.clone(), target)?);
         Ok(())
     }
 
     fn stop_control(&self) {
-        if let Ok(mut guard) = self.control.lock() && let Some(prev) = guard.take() { prev.stop(); }
+        if let Ok(mut guard) = self.control.lock() { drop(guard.take()); }
     }
 }
 
-trait VfsResExt<T> {
-    fn ffi(self) -> Result<T, c_int>;
+/// A positive POSIX errno. The C ABI returns it negated.
+pub(crate) struct Errno(pub(crate) c_int);
+
+const EINVAL: Errno = Errno(libc::EINVAL);
+
+impl From<VfsError> for Errno {
+    fn from(err: VfsError) -> Self { Self(err.to_errno()) }
 }
 
-impl<T> VfsResExt<T> for Result<T, VfsError> {
-    #[inline]
-    fn ffi(self) -> Result<T, c_int> { self.map_err(|e| err_to_neg_errno(&e)) }
-}
-
-#[inline]
-unsafe fn write_opt_attr(out: *mut LayrVfsAttr, attr: FileAttr) {
-    if !out.is_null() { unsafe { *out = LayrVfsAttr::from(attr); } }
-}
-
-#[inline]
-unsafe fn write_req_attr(out: *mut LayrVfsAttr, attr: FileAttr) -> Result<(), c_int> {
-    if out.is_null() { return Err(-libc::EINVAL); }
-    unsafe { *out = LayrVfsAttr::from(attr); }
-    Ok(())
+impl From<std::io::Error> for Errno {
+    fn from(err: std::io::Error) -> Self { Self(err.raw_os_error().unwrap_or(libc::EIO)) }
 }
 
 #[inline]
@@ -227,133 +233,113 @@ fn file_type_to_c(kind: FileType) -> u32 {
     }
 }
 
+/// Run `f` on the handle: `0` on success, `-errno` on failure, `-EINVAL` for a NULL handle, and
+/// `-EIO` if `f` panics.
 #[inline]
-fn err_to_neg_errno(err: &VfsError) -> c_int {
-    -err.to_errno().abs().max(1)
-}
-
-#[inline]
-fn ffi_guard<F>(f: F) -> c_int
-where
-    F: FnOnce() -> Result<(), c_int>,
-{
-    match catch_unwind(AssertUnwindSafe(f)) {
+unsafe fn with_handle(
+    handle: *mut LayrProjectVfsHandle, f: impl FnOnce(&LayrProjectVfsHandle) -> Result<(), Errno>,
+) -> c_int {
+    match catch_unwind(AssertUnwindSafe(|| f(unsafe { handle.as_ref() }.ok_or(EINVAL)?))) {
         Ok(Ok(())) => 0,
-        Ok(Err(neg_errno)) => {
-            if neg_errno < 0 {
-                neg_errno
-            } else if neg_errno > 0 {
-                -neg_errno
-            } else {
-                -libc::EIO
-            }
-        }
-        Err(_) => -libc::EIO,
+        Ok(Err(Errno(errno))) => -errno,
+        Err(_panic) => -libc::EIO,
     }
 }
 
-/// Borrow the handle's shared `ProjectState` safely; returns `-EINVAL` if NULL.
-unsafe fn borrow_handle<'a>(handle: *mut LayrProjectVfsHandle) -> Result<&'a ProjectState, c_int> { unsafe {
-    handle.as_ref().map(|h| &*h.state).ok_or(-libc::EINVAL)
-}}
+/// [`with_handle`] for the calls that need only the project state.
+#[inline]
+unsafe fn with_state(handle: *mut LayrProjectVfsHandle, f: impl FnOnce(&ProjectState) -> Result<(), Errno>) -> c_int {
+    unsafe { with_handle(handle, |h| f(&h.state)) }
+}
 
-/// Parse a NUL-terminated C string as UTF-8; returns `-EINVAL` if NULL or invalid UTF-8.
-unsafe fn cstr_to_str<'a>(ptr: *const c_char) -> Result<&'a str, c_int> { unsafe {
-    if ptr.is_null() {
-        return Err(-libc::EINVAL);
-    }
-    CStr::from_ptr(ptr).to_str().map_err(|_| -libc::EINVAL)
-}}
+/// Borrow a caller's `(ptr, len)` buffer; `EINVAL` if `ptr` is NULL and `len > 0`.
+#[inline]
+unsafe fn raw_bytes<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8], Errno> {
+    if len == 0 { return Ok(&[]); }
+    if ptr.is_null() { return Err(EINVAL); }
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
 
-/// Parse a `(ptr, len)` UTF-8 slice; returns `-EINVAL` if `ptr` is NULL (for `len > 0`) or invalid UTF-8.
-unsafe fn bytes_to_str<'a>(ptr: *const c_char, len: usize) -> Result<&'a str, c_int> { unsafe {
-    if len == 0 {
-        return Ok("");
-    }
-    if ptr.is_null() {
-        return Err(-libc::EINVAL);
-    }
-    let bytes = std::slice::from_raw_parts(ptr as *const u8, len);
-    std::str::from_utf8(bytes).map_err(|_| -libc::EINVAL)
+/// Parse a `(ptr, len)` UTF-8 slice; `EINVAL` if `ptr` is NULL (for `len > 0`) or invalid UTF-8.
+unsafe fn bytes_to_str<'a>(ptr: *const c_char, len: usize) -> Result<&'a str, Errno> {
+    std::str::from_utf8(unsafe { raw_bytes(ptr.cast(), len) }?).map_err(|_| EINVAL)
+}
+
+/// Parse a NUL-terminated C string as UTF-8; `EINVAL` if NULL or invalid UTF-8.
+unsafe fn cstr_to_str<'a>(ptr: *const c_char) -> Result<&'a str, Errno> {
+    if ptr.is_null() { return Err(EINVAL); }
+    unsafe { CStr::from_ptr(ptr) }.to_str().map_err(|_| EINVAL)
+}
+
+/// Like [`cstr_to_str`] for an optional argument: NULL is `""`.
+unsafe fn opt_cstr_to_str<'a>(ptr: *const c_char) -> Result<&'a str, Errno> {
+    if ptr.is_null() { Ok("") } else { unsafe { cstr_to_str(ptr) } }
+}
+
+/// Write `attr` to `out` unless the caller passed NULL.
+#[inline]
+unsafe fn write_attr(out: *mut LayrVfsAttr, attr: FileAttr) -> Result<(), Errno> {
+    if !out.is_null() { unsafe { *out = attr.into(); } }
+    Ok(())
+}
+
+/// [`write_attr`] for an entry and its parent directory.
+unsafe fn write_attrs(out: [*mut LayrVfsAttr; 2], attrs: (FileAttr, FileAttr)) -> Result<(), Errno> {
+    unsafe { write_attr(out[0], attrs.0)?; write_attr(out[1], attrs.1) }
+}
+
+/// Copy what `fetch` returns to `buf`; `ERANGE` with `*out_len` set when it does not fit. A NULL output
+/// is `EINVAL` before `fetch` runs.
+unsafe fn copy_out<B: AsRef<[u8]>>(
+    buf: *mut u8, buf_len: usize, out_len: *mut usize, fetch: impl FnOnce() -> Result<B, Errno>,
+) -> Result<(), Errno> { unsafe {
+    if out_len.is_null() || (buf_len > 0 && buf.is_null()) { return Err(EINVAL); }
+    let data = fetch()?;
+    let bytes = data.as_ref();
+    *out_len = bytes.len();
+    if bytes.len() > buf_len { return Err(Errno(libc::ERANGE)); }
+    if !bytes.is_empty() { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len()); }
+    Ok(())
 }}
 
 /// Parse `layers_json` into a `Vec<LayerSpec>`.
-pub(crate) fn parse_layers_json(json_str: &str, default_mtime: i64) -> Result<Vec<LayerSpec>, c_int> {
-    let trimmed = json_str.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|_| -libc::EINVAL)?;
-    parse_layers_value(&val, default_mtime)
+pub(crate) fn parse_layers_json(json_str: &str, default_mtime: i64) -> Result<Vec<LayerSpec>, Errno> {
+    let json = json_str.trim();
+    if json.is_empty() { return Ok(Vec::new()); }
+    parse_layers_value(&serde_json::from_str(json).map_err(|_| EINVAL)?, default_mtime)
 }
 
-pub(crate) fn parse_layers_value(
-    val: &serde_json::Value,
-    default_mtime: i64,
-) -> Result<Vec<LayerSpec>, c_int> {
-    let arr = val.as_array().ok_or(-libc::EINVAL)?;
-    let mut specs = Vec::with_capacity(arr.len());
-    for item in arr {
-        let obj = item.as_object().ok_or(-libc::EINVAL)?;
-        let kind = obj
-            .get("kind")
-            .and_then(|v| v.as_str())
-            .ok_or(-libc::EINVAL)?;
-        let name = obj
-            .get("name")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .ok_or(-libc::EINVAL)?;
-        let root_tree_hex = obj
-            .get("root_tree")
-            .and_then(|v| v.as_str())
-            .ok_or(-libc::EINVAL)?;
+pub(crate) fn parse_layers_value(val: &serde_json::Value, default_mtime: i64) -> Result<Vec<LayerSpec>, Errno> {
+    val.as_array().ok_or(EINVAL)?.iter().map(|layer| parse_layer(layer, default_mtime)).collect()
+}
 
-        match kind {
-            "git" => {
-                let oid = GitOid::from_hex(root_tree_hex).map_err(|_| -libc::EINVAL)?;
-                let mtime = obj
-                    .get("default_mtime")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(default_mtime);
-                specs.push(LayerSpec::git(name, oid, mtime));
-            }
-            "layr" | "plain" => {
-                let id = ObjectId::from_hex(root_tree_hex).map_err(|_| -libc::EINVAL)?;
-                specs.push(LayerSpec::layr(name, id));
-            }
-            "encrypted" | "private" => {
-                let id = ObjectId::from_hex(root_tree_hex).map_err(|_| -libc::EINVAL)?;
-                let key_b64 = obj
-                    .get("key_base64")
-                    .or_else(|| obj.get("key"))
-                    .and_then(|v| v.as_str())
-                    .ok_or(-libc::EINVAL)?;
-                let key = LayerKey::from_base64(key_b64).map_err(|_| -libc::EINVAL)?;
-                specs.push(LayerSpec::encrypted(name, id, key));
-            }
-            _ => return Err(-libc::EINVAL),
+fn parse_layer(layer: &serde_json::Value, default_mtime: i64) -> Result<LayerSpec, Errno> {
+    let text = |field: &str| layer.get(field).and_then(|v| v.as_str()).ok_or(EINVAL);
+    let object_id = |hex: &str| ObjectId::from_hex(hex).map_err(|_| EINVAL);
+    let (kind, name, root_tree) = (text("kind")?, text("name")?, text("root_tree")?);
+    if name.is_empty() { return Err(EINVAL); }
+    Ok(match kind {
+        "git" => {
+            let mtime = layer.get("default_mtime").and_then(|v| v.as_i64()).unwrap_or(default_mtime);
+            LayerSpec::git(name, GitOid::from_hex(root_tree).map_err(|_| EINVAL)?, mtime)
         }
-    }
-    Ok(specs)
+        "layr" | "plain" => LayerSpec::layr(name, object_id(root_tree)?),
+        "encrypted" | "private" => {
+            let key = text(if layer.get("key_base64").is_some() { "key_base64" } else { "key" })?;
+            LayerSpec::encrypted(name, object_id(root_tree)?, LayerKey::from_base64(key).map_err(|_| EINVAL)?)
+        }
+        _ => return Err(EINVAL),
+    })
 }
 
-fn dir_entry_to_c(entry: &DirEntry) -> Result<LayrVfsDirEntry, c_int> {
+fn dir_entry_to_c(entry: &DirEntry) -> Result<LayrVfsDirEntry, Errno> {
     let bytes = entry.name.as_bytes();
-    if bytes.len() >= LAYR_VFS_MAX_NAME_LEN {
-        return Err(-libc::ENAMETOOLONG);
-    }
+    if bytes.len() >= LAYR_VFS_MAX_NAME_LEN { return Err(Errno(libc::ENAMETOOLONG)); }
     let mut out = LayrVfsDirEntry {
-        ino: entry.ino,
-        cookie: entry.cookie,
-        file_type: file_type_to_c(entry.kind),
-        name_len: bytes.len() as u32,
-        name: [0; LAYR_VFS_MAX_NAME_LEN],
+        ino: entry.ino, cookie: entry.cookie, file_type: file_type_to_c(entry.kind), name_len: bytes.len() as u32,
+        ..Default::default()
     };
-    for (dst, &b) in out.name.iter_mut().zip(bytes.iter()) {
-        *dst = b as c_char;
-    }
-    out.name[bytes.len()] = 0;
+    for (dst, &b) in out.name.iter_mut().zip(bytes) { *dst = b as c_char; }
     Ok(out)
 }
 
@@ -384,16 +370,12 @@ pub unsafe extern "C" fn layr_vfs_project_close(handle: *mut LayrProjectVfsHandl
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_project_start_control(handle: *mut LayrProjectVfsHandle, sock_path: *const c_char) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = handle.as_ref().ok_or(-libc::EINVAL)?;
-        let path_opt = (!sock_path.is_null()).then(|| cstr_to_str(sock_path)).transpose()?.filter(|s| !s.is_empty()).map(Path::new);
-        h.start_control(path_opt)
-    })
+    with_handle(handle, |h| h.start_control(opt_cstr_to_str(sock_path)?))
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_project_stop_control(handle: *mut LayrProjectVfsHandle) -> c_int { unsafe {
-    ffi_guard(|| { handle.as_ref().ok_or(-libc::EINVAL)?.stop_control(); Ok(()) })
+    with_handle(handle, |h| { h.stop_control(); Ok(()) })
 }}
 
 #[unsafe(no_mangle)]
@@ -401,45 +383,41 @@ pub unsafe extern "C" fn layr_vfs_add_line(
     handle: *mut LayrProjectVfsHandle, name: *const c_char, line_dir: *const c_char,
     layers_json: *const c_char, baseline_mtime: i64,
 ) -> c_int { unsafe {
-    ffi_guard(|| {
-        let (h, line_name, dir_str) = (borrow_handle(handle)?, cstr_to_str(name)?, cstr_to_str(line_dir)?);
-        if dir_str.is_empty() { return Err(-libc::EINVAL); }
+    with_state(handle, |h| {
+        let (line_name, dir) = (cstr_to_str(name)?, cstr_to_str(line_dir)?);
+        if dir.is_empty() { return Err(EINVAL); }
         let bm = h.effective_baseline(baseline_mtime);
         // Swift passes layersJSON through unchanged. A restricted line uses an
         // object so older extensions reject it instead of mounting it writable.
-        let json = if layers_json.is_null() { "" } else { cstr_to_str(layers_json)? };
+        let json = opt_cstr_to_str(layers_json)?;
         let (layers, policy) = if json.trim_start().starts_with('{') {
             #[derive(serde::Deserialize)]
-            struct RestrictedLine { layers: serde_json::Value, write_policy: layr_vfs_core::WritePolicy }
-            let line: RestrictedLine = serde_json::from_str(json).map_err(|_| -libc::EINVAL)?;
-            if line.write_policy.is_unrestricted() { return Err(-libc::EINVAL); }
+            struct RestrictedLine { layers: serde_json::Value, write_policy: WritePolicy }
+            let line: RestrictedLine = serde_json::from_str(json).map_err(|_| EINVAL)?;
+            if line.write_policy.is_unrestricted() { return Err(EINVAL); }
             (parse_layers_value(&line.layers, bm)?, line.write_policy)
         } else {
-            (parse_layers_json(json, bm)?, Default::default())
+            (parse_layers_json(json, bm)?, WritePolicy::default())
         };
-        let cfg = LineConfig::new(line_name, Path::new(dir_str), h.pool.clone(), h.project.tree_cache(), layers, bm)
-            .with_write_policy(policy);
-        h.project.add_line(line_name, Arc::new(LineVfs::open(cfg).ffi()?)).ffi().map(|_| ())
+        h.project.add_line(line_name, h.open_vfs(line_name, dir, layers, bm, policy)?)?;
+        Ok(())
     })
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_remove_line(handle: *mut LayrProjectVfsHandle, name: *const c_char) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        let removed = h.project.remove_line(cstr_to_str(name)?).ffi()?;
-        removed.map(|_| ()).ok_or(-libc::ENOENT)
-    })
+    with_state(handle, |h| h.project.remove_line(cstr_to_str(name)?)?.map(drop).ok_or(Errno(libc::ENOENT)))
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_fork_line(
     handle: *mut LayrProjectVfsHandle, src_name: *const c_char, dst_name: *const c_char, dst_dir: *const c_char,
 ) -> c_int { unsafe {
-    ffi_guard(|| {
-        let (h, src, dst, dir) = (borrow_handle(handle)?, cstr_to_str(src_name)?, cstr_to_str(dst_name)?, cstr_to_str(dst_dir)?);
-        if dir.is_empty() { return Err(-libc::EINVAL); }
-        h.project.fork_line(src, dst, Path::new(dir)).ffi().map(|_| ())
+    with_state(handle, |h| {
+        let (src, dst, dir) = (cstr_to_str(src_name)?, cstr_to_str(dst_name)?, cstr_to_str(dst_dir)?);
+        if dir.is_empty() { return Err(EINVAL); }
+        h.project.fork_line(src, dst, Path::new(dir))?;
+        Ok(())
     })
 }}
 
@@ -448,42 +426,37 @@ pub unsafe extern "C" fn layr_vfs_add_run(
     handle: *mut LayrProjectVfsHandle, run_id: *const c_char, run_dir: *const c_char,
     layers_json: *const c_char, baseline_mtime: i64,
 ) -> c_int { unsafe {
-    ffi_guard(|| {
-        let (h, id, dir_str) = (borrow_handle(handle)?, cstr_to_str(run_id)?, cstr_to_str(run_dir)?);
-        if dir_str.is_empty() { return Err(-libc::EINVAL); }
+    with_state(handle, |h| {
+        let (id, dir) = (cstr_to_str(run_id)?, cstr_to_str(run_dir)?);
+        if dir.is_empty() { return Err(EINVAL); }
         let bm = h.effective_baseline(baseline_mtime);
-        let layers = if layers_json.is_null() { Vec::new() } else { parse_layers_json(cstr_to_str(layers_json)?, bm)? };
-        let cfg = LineConfig::new(id, Path::new(dir_str), h.pool.clone(), h.project.tree_cache(), layers, bm);
-        h.project.add_run(id, Arc::new(LineVfs::open(cfg).ffi()?)).ffi().map(|_| ())
+        let layers = parse_layers_json(opt_cstr_to_str(layers_json)?, bm)?;
+        h.project.add_run(id, h.open_vfs(id, dir, layers, bm, WritePolicy::default())?)?;
+        Ok(())
     })
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_remove_run(handle: *mut LayrProjectVfsHandle, run_id: *const c_char) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        let removed = h.project.remove_run(cstr_to_str(run_id)?).ffi()?;
-        removed.map(|_| ()).ok_or(-libc::ENOENT)
-    })
+    with_state(handle, |h| h.project.remove_run(cstr_to_str(run_id)?)?.map(drop).ok_or(Errno(libc::ENOENT)))
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_lookup(
     handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize, out_attr: *mut LayrVfsAttr,
 ) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        if out_attr.is_null() { return Err(-libc::EINVAL); }
-        write_req_attr(out_attr, h.project.lookup(parent_ino, bytes_to_str(name, name_len)?).ffi()?)
+    with_state(handle, |h| {
+        // Checked first: a lookup the caller cannot see would leak its lookup reference.
+        if out_attr.is_null() { return Err(EINVAL); }
+        write_attr(out_attr, h.project.lookup(parent_ino, bytes_to_str(name, name_len)?)?)
     })
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_getattr(handle: *mut LayrProjectVfsHandle, ino: u64, out_attr: *mut LayrVfsAttr) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        if out_attr.is_null() { return Err(-libc::EINVAL); }
-        write_req_attr(out_attr, h.project.getattr(ino).ffi()?)
+    with_state(handle, |h| {
+        if out_attr.is_null() { return Err(EINVAL); }
+        write_attr(out_attr, h.project.getattr(ino)?)
     })
 }}
 
@@ -491,12 +464,7 @@ pub unsafe extern "C" fn layr_vfs_getattr(handle: *mut LayrProjectVfsHandle, ino
 pub unsafe extern "C" fn layr_vfs_setattr(
     handle: *mut LayrProjectVfsHandle, ino: u64, set_attr: *const LayrVfsSetAttr, out_attr: *mut LayrVfsAttr,
 ) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        let req = set_attr.as_ref().ok_or(-libc::EINVAL)?;
-        write_opt_attr(out_attr, h.project.setattr(ino, req.to_core()).ffi()?);
-        Ok(())
-    })
+    with_state(handle, |h| write_attr(out_attr, h.project.setattr(ino, set_attr.as_ref().ok_or(EINVAL)?.to_core())?))
 }}
 
 #[unsafe(no_mangle)]
@@ -507,32 +475,26 @@ pub unsafe extern "C" fn layr_vfs_readdir_v2(
     layr_vfs_readdir_v3(handle, dir_ino, cookie, out_entries, std::ptr::null_mut(), max_entries, out_count, out_eof)
 }}
 
+/// Writes only the first `*out_count` entries (and attributes), so the buffers may be uninitialized.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_readdir_v3(
     handle: *mut LayrProjectVfsHandle, dir_ino: u64, cookie: u64,
     out_entries: *mut LayrVfsDirEntry, out_attrs: *mut LayrVfsAttr, max_entries: usize, out_count: *mut usize, out_eof: *mut u8,
 ) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        if out_entries.is_null() || out_count.is_null() || out_eof.is_null() || max_entries == 0 { return Err(-libc::EINVAL); }
-        if out_attrs.is_null() {
-            let page = h.project.readdir(dir_ino, cookie, max_entries).ffi()?;
-            let count = page.entries.len().min(max_entries);
-            for (idx, entry) in page.entries.iter().take(count).enumerate() {
-                out_entries.add(idx).write(dir_entry_to_c(entry)?);
-            }
-            *out_count = count;
-            *out_eof = u8::from(page.eof && count == page.entries.len());
+    with_state(handle, |h| {
+        if out_entries.is_null() || out_count.is_null() || out_eof.is_null() || max_entries == 0 { return Err(EINVAL); }
+        let (page, attrs) = if out_attrs.is_null() {
+            (h.project.readdir(dir_ino, cookie, max_entries)?, Vec::new())
         } else {
-            let (page, attrs) = h.project.readdir_with_attrs(dir_ino, cookie, max_entries).ffi()?;
-            let count = page.entries.len().min(max_entries);
-            for (idx, (entry, attr)) in page.entries.iter().zip(attrs.into_iter()).take(count).enumerate() {
-                out_entries.add(idx).write(dir_entry_to_c(entry)?);
-                out_attrs.add(idx).write(attr.map(LayrVfsAttr::from).unwrap_or_default());
-            }
-            *out_count = count;
-            *out_eof = u8::from(page.eof && count == page.entries.len());
+            h.project.readdir_with_attrs(dir_ino, cookie, max_entries)?
+        };
+        let count = page.entries.len().min(max_entries);
+        for (idx, entry) in page.entries.iter().take(count).enumerate() { out_entries.add(idx).write(dir_entry_to_c(entry)?); }
+        for (idx, attr) in attrs.into_iter().take(count).enumerate() {
+            out_attrs.add(idx).write(attr.map(LayrVfsAttr::from).unwrap_or_default());
         }
+        *out_count = count;
+        *out_eof = u8::from(page.eof && count == page.entries.len());
         Ok(())
     })
 }}
@@ -548,18 +510,12 @@ pub unsafe extern "C" fn layr_vfs_read(
 pub unsafe extern "C" fn layr_vfs_read_v2(
     handle: *mut LayrProjectVfsHandle, ino: u64, offset: u64, buf: *mut u8, len: usize, out_read: *mut usize, out_attr: *mut LayrVfsAttr,
 ) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        if out_read.is_null() || (len > 0 && buf.is_null()) { return Err(-libc::EINVAL); }
-        let dst = if len == 0 {
-            &mut []
-        } else {
-            std::slice::from_raw_parts_mut(buf.cast::<std::mem::MaybeUninit<u8>>(), len)
-        };
-        let (n, attr) = h.project.read_into(ino, offset, dst).ffi()?;
+    with_state(handle, |h| {
+        if out_read.is_null() || (len > 0 && buf.is_null()) { return Err(EINVAL); }
+        let dst = if len == 0 { &mut [] } else { std::slice::from_raw_parts_mut(buf.cast::<MaybeUninit<u8>>(), len) };
+        let (n, attr) = h.project.read_into(ino, offset, dst)?;
         *out_read = n;
-        write_opt_attr(out_attr, attr);
-        Ok(())
+        write_attr(out_attr, attr)
     })
 }}
 
@@ -574,14 +530,11 @@ pub unsafe extern "C" fn layr_vfs_write(
 pub unsafe extern "C" fn layr_vfs_write_v2(
     handle: *mut LayrProjectVfsHandle, ino: u64, offset: u64, buf: *const u8, len: usize, out_written: *mut usize, out_attr: *mut LayrVfsAttr,
 ) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        if out_written.is_null() || (len > 0 && buf.is_null()) { return Err(-libc::EINVAL); }
-        let slice = if len == 0 { &[] } else { std::slice::from_raw_parts(buf, len) };
-        let (written, attr) = h.project.write_with_attr(ino, offset, slice).ffi()?;
+    with_state(handle, |h| {
+        if out_written.is_null() { return Err(EINVAL); }
+        let (written, attr) = h.project.write_with_attr(ino, offset, raw_bytes(buf, len)?)?;
         *out_written = written;
-        write_opt_attr(out_attr, attr);
-        Ok(())
+        write_attr(out_attr, attr)
     })
 }}
 
@@ -597,12 +550,8 @@ pub unsafe extern "C" fn layr_vfs_create_v2(
     handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize, mode: u32,
     out_attr: *mut LayrVfsAttr, out_dir_attr: *mut LayrVfsAttr,
 ) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        let (attr, dir) = h.project.create_with_parent(parent_ino, bytes_to_str(name, name_len)?, mode).ffi()?;
-        write_opt_attr(out_attr, attr);
-        write_opt_attr(out_dir_attr, dir);
-        Ok(())
+    with_state(handle, |h| {
+        write_attrs([out_attr, out_dir_attr], h.project.create_with_parent(parent_ino, bytes_to_str(name, name_len)?, mode)?)
     })
 }}
 
@@ -618,12 +567,8 @@ pub unsafe extern "C" fn layr_vfs_mkdir_v2(
     handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize, mode: u32,
     out_attr: *mut LayrVfsAttr, out_dir_attr: *mut LayrVfsAttr,
 ) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        let (attr, dir) = h.project.mkdir_with_parent(parent_ino, bytes_to_str(name, name_len)?, mode).ffi()?;
-        write_opt_attr(out_attr, attr);
-        write_opt_attr(out_dir_attr, dir);
-        Ok(())
+    with_state(handle, |h| {
+        write_attrs([out_attr, out_dir_attr], h.project.mkdir_with_parent(parent_ino, bytes_to_str(name, name_len)?, mode)?)
     })
 }}
 
@@ -637,12 +582,8 @@ pub unsafe extern "C" fn layr_vfs_unlink_v2(
     handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize,
     out_removed_attr: *mut LayrVfsAttr, out_dir_attr: *mut LayrVfsAttr,
 ) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        let (removed, dir) = h.project.unlink_with_attrs(parent_ino, bytes_to_str(name, name_len)?).ffi()?;
-        write_opt_attr(out_removed_attr, removed);
-        write_opt_attr(out_dir_attr, dir);
-        Ok(())
+    with_state(handle, |h| {
+        write_attrs([out_removed_attr, out_dir_attr], h.project.unlink_with_attrs(parent_ino, bytes_to_str(name, name_len)?)?)
     })
 }}
 
@@ -656,12 +597,8 @@ pub unsafe extern "C" fn layr_vfs_rmdir_v2(
     handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize,
     out_removed_attr: *mut LayrVfsAttr, out_dir_attr: *mut LayrVfsAttr,
 ) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        let (removed, dir) = h.project.rmdir_with_attrs(parent_ino, bytes_to_str(name, name_len)?).ffi()?;
-        write_opt_attr(out_removed_attr, removed);
-        write_opt_attr(out_dir_attr, dir);
-        Ok(())
+    with_state(handle, |h| {
+        write_attrs([out_removed_attr, out_dir_attr], h.project.rmdir_with_attrs(parent_ino, bytes_to_str(name, name_len)?)?)
     })
 }}
 
@@ -670,18 +607,17 @@ pub unsafe extern "C" fn layr_vfs_rename(
     handle: *mut LayrProjectVfsHandle, old_parent: u64, old_name: *const c_char, old_len: usize,
     new_parent: u64, new_name: *const c_char, new_len: usize, flags: u32,
 ) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        if flags & !LAYR_VFS_RENAME_NOREPLACE != 0 { return Err(-libc::ENOTSUP); }
+    with_state(handle, |h| {
+        if flags & !LAYR_VFS_RENAME_NOREPLACE != 0 { return Err(Errno(libc::ENOTSUP)); }
         let (old_str, new_str) = (bytes_to_str(old_name, old_len)?, bytes_to_str(new_name, new_len)?);
         if flags & LAYR_VFS_RENAME_NOREPLACE != 0 {
             match h.project.lookup(new_parent, new_str) {
-                Ok(existing) => { h.project.forget(existing.ino, 1); return Err(-libc::EEXIST); }
+                Ok(existing) => { h.project.forget(existing.ino, 1); return Err(Errno(libc::EEXIST)); }
                 Err(VfsError::NotFound) => {}
-                Err(e) => return Err(err_to_neg_errno(&e)),
+                Err(e) => return Err(e.into()),
             }
         }
-        h.project.rename(old_parent, old_str, new_parent, new_str).ffi()
+        Ok(h.project.rename(old_parent, old_str, new_parent, new_str)?)
     })
 }}
 
@@ -698,38 +634,22 @@ pub unsafe extern "C" fn layr_vfs_symlink_v2(
     handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize,
     target: *const c_char, target_len: usize, out_attr: *mut LayrVfsAttr, out_dir_attr: *mut LayrVfsAttr,
 ) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        let (attr, dir) = h.project.symlink_with_parent(parent_ino, bytes_to_str(name, name_len)?, bytes_to_str(target, target_len)?).ffi()?;
-        write_opt_attr(out_attr, attr);
-        write_opt_attr(out_dir_attr, dir);
-        Ok(())
+    with_state(handle, |h| {
+        let (name, target) = (bytes_to_str(name, name_len)?, bytes_to_str(target, target_len)?);
+        write_attrs([out_attr, out_dir_attr], h.project.symlink_with_parent(parent_ino, name, target)?)
     })
 }}
 
+/// Target of symlink `ino`, followed by a NUL byte if the buffer has room for one.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_readlink(
     handle: *mut LayrProjectVfsHandle, ino: u64, buf: *mut c_char, buf_len: usize, out_len: *mut usize,
 ) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        if out_len.is_null() || (buf_len > 0 && buf.is_null()) { return Err(-libc::EINVAL); }
-        let target = h.project.readlink(ino).ffi()?;
-        let bytes = target.as_bytes();
-        *out_len = bytes.len();
-        if bytes.len() > buf_len { return Err(-libc::ERANGE); }
-        if !bytes.is_empty() { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len()); }
-        if bytes.len() < buf_len { *buf.add(bytes.len()) = 0; }
+    with_state(handle, |h| {
+        copy_out(buf.cast(), buf_len, out_len, || Ok(h.project.readlink(ino)?))?;
+        if *out_len < buf_len { *buf.add(*out_len) = 0; }
         Ok(())
     })
-}}
-
-/// Copy `bytes` to `buf`; `-ERANGE` with `*out_len` set when it does not fit.
-unsafe fn copy_out(bytes: &[u8], buf: *mut u8, buf_len: usize, out_len: *mut usize) -> Result<(), c_int> { unsafe {
-    *out_len = bytes.len();
-    if bytes.len() > buf_len { return Err(-libc::ERANGE); }
-    if !bytes.is_empty() { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len()); }
-    Ok(())
 }}
 
 /// Value of extended attribute `name`. `buf_len == 0` asks only for the size.
@@ -737,11 +657,8 @@ unsafe fn copy_out(bytes: &[u8], buf: *mut u8, buf_len: usize, out_len: *mut usi
 pub unsafe extern "C" fn layr_vfs_getxattr(
     handle: *mut LayrProjectVfsHandle, ino: u64, name: *const c_char, name_len: usize, buf: *mut u8, buf_len: usize, out_len: *mut usize,
 ) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        if out_len.is_null() || (buf_len > 0 && buf.is_null()) { return Err(-libc::EINVAL); }
-        let value = h.project.getxattr(ino, bytes_to_str(name, name_len)?).ffi()?;
-        copy_out(&value, buf, buf_len, out_len)
+    with_state(handle, |h| {
+        copy_out(buf, buf_len, out_len, || Ok(h.project.getxattr(ino, bytes_to_str(name, name_len)?)?))
     })
 }}
 
@@ -750,12 +667,12 @@ pub unsafe extern "C" fn layr_vfs_getxattr(
 pub unsafe extern "C" fn layr_vfs_listxattr(
     handle: *mut LayrProjectVfsHandle, ino: u64, buf: *mut u8, buf_len: usize, out_len: *mut usize,
 ) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        if out_len.is_null() || (buf_len > 0 && buf.is_null()) { return Err(-libc::EINVAL); }
-        let mut packed = Vec::new();
-        for n in h.project.listxattr(ino).ffi()? { packed.extend_from_slice(n.as_bytes()); packed.push(0); }
-        copy_out(&packed, buf, buf_len, out_len)
+    with_state(handle, |h| {
+        copy_out(buf, buf_len, out_len, || {
+            let mut packed = Vec::new();
+            for n in h.project.listxattr(ino)? { packed.extend_from_slice(n.as_bytes()); packed.push(0); }
+            Ok(packed)
+        })
     })
 }}
 
@@ -764,37 +681,35 @@ pub unsafe extern "C" fn layr_vfs_listxattr(
 pub unsafe extern "C" fn layr_vfs_setxattr(
     handle: *mut LayrProjectVfsHandle, ino: u64, name: *const c_char, name_len: usize, value: *const u8, value_len: usize, policy: u32,
 ) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
+    with_state(handle, |h| {
         let policy = match policy {
             LAYR_VFS_XATTR_SET => XattrPolicy::Set,
             LAYR_VFS_XATTR_CREATE => XattrPolicy::Create,
             LAYR_VFS_XATTR_REPLACE => XattrPolicy::Replace,
             LAYR_VFS_XATTR_DELETE => XattrPolicy::Delete,
-            _ => return Err(-libc::EINVAL),
+            _ => return Err(EINVAL),
         };
-        if value_len > 0 && value.is_null() { return Err(-libc::EINVAL); }
-        let value = (policy != XattrPolicy::Delete).then(|| if value_len == 0 { &[][..] } else { std::slice::from_raw_parts(value, value_len) });
-        h.project.setxattr(ino, bytes_to_str(name, name_len)?, value, policy).ffi()
+        let value = raw_bytes(value, value_len)?;
+        let value = (policy != XattrPolicy::Delete).then_some(value);
+        Ok(h.project.setxattr(ino, bytes_to_str(name, name_len)?, value, policy)?)
     })
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_set_open_for_write(handle: *mut LayrProjectVfsHandle, ino: u64, open: u8) -> c_int { unsafe {
-    ffi_guard(|| borrow_handle(handle)?.project.set_open_for_write(ino, open != 0).ffi())
+    with_state(handle, |h| Ok(h.project.set_open_for_write(ino, open != 0)?))
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_reclaim(handle: *mut LayrProjectVfsHandle, ino: u64, nlookup: u64) -> c_int { unsafe {
-    ffi_guard(|| { borrow_handle(handle)?.project.forget(ino, nlookup); Ok(()) })
+    with_state(handle, |h| { h.project.forget(ino, nlookup); Ok(()) })
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_statfs(handle: *mut LayrProjectVfsHandle, out_statfs: *mut LayrVfsStatFs) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        if out_statfs.is_null() { return Err(-libc::EINVAL); }
-        *out_statfs = LayrVfsStatFs::from(h.project.statfs().ffi()?);
+    with_state(handle, |h| {
+        if out_statfs.is_null() { return Err(EINVAL); }
+        *out_statfs = h.project.statfs()?.into();
         Ok(())
     })
 }}
@@ -803,11 +718,10 @@ pub unsafe extern "C" fn layr_vfs_statfs(handle: *mut LayrProjectVfsHandle, out_
 pub unsafe extern "C" fn layr_vfs_set_managed_link(
     handle: *mut LayrProjectVfsHandle, line_name: *const c_char, rel_path: *const c_char, target: *const c_char,
 ) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        let (ln, rp, tgt) = (cstr_to_str(line_name)?, cstr_to_str(rel_path)?, cstr_to_str(target)?);
-        let vfs = h.project.line(ln).ok_or(-libc::ENOENT)?;
-        vfs.set_managed_link(rp, tgt).ffi().map(|_| ())
+    with_state(handle, |h| {
+        let (line, rel, target) = (cstr_to_str(line_name)?, cstr_to_str(rel_path)?, cstr_to_str(target)?);
+        h.mounted_line(line)?.set_managed_link(rel, target)?;
+        Ok(())
     })
 }}
 
@@ -815,10 +729,9 @@ pub unsafe extern "C" fn layr_vfs_set_managed_link(
 pub unsafe extern "C" fn layr_vfs_checkpoint(
     handle: *mut LayrProjectVfsHandle, line_name: *const c_char, label: *const c_char, out_epoch: *mut u64,
 ) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        let lbl = if label.is_null() { "" } else { cstr_to_str(label)? };
-        let epoch = h.project.line(cstr_to_str(line_name)?).ok_or(-libc::ENOENT)?.checkpoint(lbl).ffi()?;
+    with_state(handle, |h| {
+        let label = opt_cstr_to_str(label)?;
+        let epoch = h.mounted_line(cstr_to_str(line_name)?)?.checkpoint(label)?;
         if !out_epoch.is_null() { *out_epoch = epoch; }
         Ok(())
     })
@@ -826,11 +739,7 @@ pub unsafe extern "C" fn layr_vfs_checkpoint(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_rollback(handle: *mut LayrProjectVfsHandle, line_name: *const c_char, epoch: u64) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        h.project.line(cstr_to_str(line_name)?).ok_or(-libc::ENOENT)?.rollback(epoch).ffi()?;
-        Ok(())
-    })
+    with_state(handle, |h| Ok(h.mounted_line(cstr_to_str(line_name)?)?.rollback(epoch)?))
 }}
 
 // =============================================================================

@@ -58,10 +58,7 @@ pub(crate) fn bound_by_ninja_log(
         ) else {
             bail!(bad("malformed record"));
         };
-        if out.is_empty() || hash.is_empty() {
-            bail!(bad("malformed record"));
-        }
-        let Some(entry_time) = UNIX_EPOCH.checked_add(at) else {
+        let Some(entry_time) = UNIX_EPOCH.checked_add(at).filter(|_| !out.is_empty() && !hash.is_empty()) else {
             bail!(bad("malformed record"));
         };
         let is_future = if sec_trunc { at.as_secs() > w_dur.as_secs() } else { entry_time > written };
@@ -72,18 +69,14 @@ pub(crate) fn bound_by_ninja_log(
             latest_by_out.insert(out, at);
             if at > max_at { max_at = at; }
             let st = (at.as_secs() as i64, if sec_trunc { 0 } else { at.subsec_nanos() });
-            *baseline = Some(baseline.map_or(st, |cur| cur.min(st)));
+            crate::inputs::lower_to(baseline, st);
         }
     }
     if sec_trunc {
         // Check sub-second ambiguity across all `.ninja_log` files in the restored tree.
         for at in latest_by_out.values() {
-            if let Some(&prev_ns) = legacy_secs.get(&at.as_secs()) {
-                if prev_ns != at.subsec_nanos() {
-                    bail!(bad("ambiguous sub-second output ordering in legacy Ninja log"));
-                }
-            } else {
-                legacy_secs.insert(at.as_secs(), at.subsec_nanos());
+            if *legacy_secs.entry(at.as_secs()).or_insert(at.subsec_nanos()) != at.subsec_nanos() {
+                bail!(bad("ambiguous sub-second output ordering in legacy Ninja log"));
             }
         }
         if upgrade_log_mtime

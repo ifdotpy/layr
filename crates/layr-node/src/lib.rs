@@ -38,7 +38,7 @@ pub use debug::{
 };
 pub use erofs::{
     build_erofs_tree_to_pool, build_erofs_tree_to_pool_filtered, build_raw_ext4_tree_to_pool,
-    extract_erofs_bytes, verify_erofs_bytes, BlockImageKind, BlockImageManifest, ErofsBuildReport,
+    extract_erofs_bytes, BlockImageKind, BlockImageManifest, ErofsBuildReport,
     DEFAULT_CACHE_CHUNK_SIZE, DEFAULT_IMAGE_CHUNK_SIZE, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_EXT4,
     IMAGE_ENTRY_MANIFEST,
 };
@@ -47,9 +47,7 @@ pub use image::{
     ANNO_LAYR_PEER, ANNO_LAYR_PROJECT, ANNO_LAYR_S3, ANNO_LAYR_TOTAL_BYTES, ANNO_LAYR_TREE_ID,
 };
 pub use memo::{
-    run_memoized, run_memoized_from_external_trace, run_memoized_with_vfs_trace,
-    verify_attestation_against_workspace, ExternalVfsTrace, MemoManifest, MemoRunOutcome,
-    MemoRunReport, MemoRunSpec, VfsAttestation, VfsAttestationBody,
+    run_memoized, run_memoized_with_vfs_trace, verify_attestation_against_workspace, ExternalVfsTrace, MemoRunReport, MemoRunSpec, VfsAttestation, VfsAttestationBody,
 };
 pub use nbd::{attach_nbd, ensure_nbd_module, serve_nbd_stream, AttachedNbd, NbdServer};
 pub use snapshotter::{
@@ -66,6 +64,7 @@ pub use ublk::{
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::erofs::verify_erofs_bytes;
     use layr_objects::{ObjectPool, Tree};
     use std::fs;
     use std::io::{Read, Write};
@@ -995,7 +994,7 @@ mod tests {
         assert_eq!(r4.stdout, "run=2 input=v1 override=true\n");
 
         // 5. Re-running with `override.toml` intact HITs the newly recorded attestation!
-        let r5 = run_memoized_from_external_trace(&home, &spec, &provider).unwrap();
+        let r5 = run_memoized_with_vfs_trace(&home, &spec, Some(&provider)).unwrap();
         assert!(r5.hit);
         assert_eq!(r5.stdout, r4.stdout);
         assert_eq!(invocations.load(Ordering::SeqCst), 2);

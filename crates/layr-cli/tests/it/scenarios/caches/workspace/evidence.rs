@@ -476,35 +476,11 @@ fn a_mount_by_name_needs_a_daemon_that_attaches_only_raw_images() {
     fs::remove_file(socket).unwrap();
 }
 
-/// Backward-compatibility smoke check: `layr-rustc` passthrough, `layr cache retest` (from a
-/// subdirectory, emitting `hash`), `layr cache sweep <name>`, and `layr cache stats --json`
-/// (all 7 `rustc_cache` counters) preserve 2.15.1 interfaces.
+/// `layr-cc` keeps raw argument bytes, and `layr cache sweep <name> --json` still accepts a name.
 #[test]
-fn deprecated_cli_shims_and_json_shapes_stay_compatible() {
-    let p = Project::new("compat-shims", Backend::Plain, "");
-    fs::create_dir_all(p.main.join("sub")).unwrap();
-    fs::write(p.main.join("root-marker"), "ok").unwrap();
+fn layr_cc_keeps_raw_arguments_and_cache_sweep_accepts_a_name() {
+    let p = Project::new("cc-raw-args", Backend::Plain, "");
     p.ok(&["snap", "-m", "A"]);
-    // `layr-rustc` multicall passthrough executes its compiler argument transparently.
-    let rustc_link = p.sb.home().join("layr-rustc");
-    std::os::unix::fs::symlink(layr_bin(), &rustc_link).unwrap();
-    let out = p.sb.cmd(&rustc_link, Some(&p.main), ["sh", "-c", "echo rustc-pass-ok"]).run().unwrap();
-    assert!(out.success && out.stdout.trim() == "rustc-pass-ok", "{}\n{}", out.stdout, out.stderr);
-    // `layr cache retest` from a subdirectory runs in the selected line root, hashes directories
-    // recursively (64-hex), and fails when the requested project does not exist.
-    let rt = p.sb.layr(layr_bin(), Some(&p.main.join("sub")), ["--json", "cache", "retest", "t1", "--input", ".", "--", "sh", "-c", "test -f root-marker && echo rt-ok"]).run().unwrap();
-    assert!(rt.success, "{}\n{}", rt.stdout, rt.stderr);
-    let rtj: serde_json::Value = serde_json::from_str(&rt.stdout).unwrap();
-    assert_eq!((rtj["test_name"].as_str(), rtj["cached_pass"].as_bool(), rtj["exit_code"].as_i64()), (Some("t1"), Some(false), Some(0)));
-    let h1 = rtj["hash"].as_str().unwrap().to_owned();
-    assert_eq!(h1.len(), 64, "{rtj}");
-    fs::write(p.main.join("sub/changed"), "v2").unwrap();
-    let rt2 = p.sb.layr(layr_bin(), Some(&p.main.join("sub")), ["--json", "cache", "retest", "t1", "--input", ".", "--", "true"]).run().unwrap();
-    assert!(rt2.success);
-    let h2 = serde_json::from_str::<serde_json::Value>(&rt2.stdout).unwrap()["hash"].as_str().unwrap().to_owned();
-    assert_ne!(h1, h2, "editing a file under a hashed directory must change retest hash");
-    let bad_proj = p.sb.layr(layr_bin(), Some(&p.main), ["-p", "no-such-proj", "--json", "cache", "retest", "t1", "--", "true"]).run().unwrap();
-    assert!(!bad_proj.success, "missing project must fail instead of falling back to cwd");
     // `layr-cc` passes non-UTF-8 Unix arguments to the compiler byte for byte, without lossy
     // replacement. The compiler prints its argument, so the test needs no file with such a name:
     // APFS refuses names that are not valid UTF-8 (EILSEQ).
@@ -521,12 +497,6 @@ fn deprecated_cli_shims_and_json_shapes_stay_compatible() {
     // `layr cache sweep <name> --json` accepts positional name and emits `caches: []`.
     let sw: serde_json::Value = serde_json::from_str(&p.ok(&["--json", "cache", "sweep", "cargo"])).unwrap();
     assert_eq!(sw["caches"], serde_json::json!([]));
-    // `layr cache stats --json` preserves all 7 `rustc_cache` counters and `caches.retest_cache_count`.
-    let st: serde_json::Value = serde_json::from_str(&p.ok(&["--json", "cache", "stats"])).unwrap();
-    for k in ["hits", "misses", "passthroughs", "stored_entries", "stored_bytes", "remote_hits", "remote_errors"] {
-        assert_eq!(st["rustc_cache"][k], 0, "missing rustc_cache.{k}: {st}");
-    }
-    assert_eq!(st["caches"]["retest_cache_count"], 0);
 }
 
 /// The install each manager makes from its lockfile.

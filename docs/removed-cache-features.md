@@ -1,20 +1,23 @@
-# Deprecated cache features and compatibility changes
+# Removed cache features and compatibility changes
 
-This release deprecates three v2 features (`layr-rustc`, `layr cache retest`, and Cargo sweep) while keeping CLI commands, JSON fields, and GitHub Action inputs backward compatible via thin shims. Intentional behavior changes (by-name `node-erofs` mounts, CLI/daemon skew, and Linux `< 6.6` live FUSE lines) are listed below.
+`layr-rustc`, `layr cache retest`, and Cargo sweep were deprecated first and kept as thin shims. Those shims are now removed, together with their JSON fields and GitHub Action inputs. Other intentional behavior changes (by-name `node-erofs` mounts, CLI/daemon skew, and Linux `< 6.6` live FUSE lines) are listed below.
 
 ## `layr-rustc`
 
-`layr-rustc` / `layr2-rustc` now runs as a transparent passthrough to `rustc` (no compiler caching); `layr-cc` for C/C++ is unchanged. Workflows using `enable-rustc: "true"` in the Layr GitHub Action continue to work with a deprecation warning. Prefer build-cache sharing via `layr cache` and `layr run`.
+The `layr-rustc` / `layr2-rustc` passthrough is removed, and so is the `enable-rustc` input of the Layr GitHub Action. A `layr` binary started under one of these names no longer runs `rustc`.
+
+- **Migration:** unset `RUSTC_WRAPPER=layr-rustc`, delete any `layr-rustc` symlink, and drop `enable-rustc` from workflows. A workflow that pins an older Action revision with `enable-rustc: "true"` and installs the latest Layr fails until you do. The passthrough cached nothing, so builds do not get slower.
+- Share build caches with `layr cache` and `layr run`. `layr-cc` for C/C++ is unchanged.
 
 ## `layr cache retest`
 
-The hidden `layr cache retest` subcommand is deprecated and runs the command uncached in the selected line root with a warning pointing to `layr run --memo <name> -- <command>`, preserving the 64-hex recursive input `hash` field for existing consumers.
+The hidden `layr cache retest` subcommand is removed. Use `layr run --memo <name> -- <command>`.
 
 ## Cargo sweep
 
 Layr no longer prunes Cargo `target` folders before a save.
 
-- `layr cache save --sweep` and the Action's `sweep` input remain accepted as deprecated no-ops (printing a warning on stderr when not under `--json`); `--sweep` has been removed from `layr snap`.
+- `layr cache save --sweep` and the Action's `sweep` input are removed. Delete the flag: `layr cache save` now rejects it.
 - `layr cache sweep [name]` and `layr sys sweep [name]` accept the optional `[name]` argument as a deprecated no-op and sweep orphan run state project-wide.
 
 ## EROFS build images and by-name mounts (intentional behavior change)
@@ -39,6 +42,6 @@ Layr no longer prunes Cargo `target` folders before a save.
 
 ## JSON output
 
-- `layr cache stats --json`, `layr sys stats --json`, and MCP `layr_sys_stats` preserve `rustc_cache` (all 7 zeroed counters including `remote_hits` and `remote_errors`) and `caches.retest_cache_count: 0`.
+- `layr cache stats --json`, `layr sys stats --json`, and MCP `layr_sys_stats` no longer emit `rustc_cache` or `caches.retest_cache_count`. Both were always zero.
 - `layr cache sweep --json` preserves `caches: []` alongside `run_state`.
 - `layr cache save --json` keeps `saved[]` restricted to published entries (non-null `bytes`/`tree`) and reports skipped caches in an additive top-level `skipped[]` array.

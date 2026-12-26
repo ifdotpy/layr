@@ -184,7 +184,7 @@ impl Repo {
         if tail.is_empty() {
             let meta = cur.symlink_metadata()?;
             if meta.file_type().is_symlink() || !meta.is_dir() { bail!("refusing to attach onto non-directory '{}'", abs_norm.display()); }
-            if fs::read_dir(cur)?.next().is_some() { bail!("refusing to attach onto non-empty directory '{}'; --attach requires an empty or nonexistent directory", abs_norm.display()); }
+            if fs::read_dir(cur)?.next().is_some() { bail!("refusing to attach onto non-empty directory '{}'; --attach requires an empty or nonexistent directory (to import an existing Git checkout, use `layr new --from-git <dir>`)", abs_norm.display()); }
         } else if !cur.is_dir() {
             bail!("refusing to attach under non-directory '{}'", cur.display());
         }
@@ -541,7 +541,15 @@ impl Repo {
             if self.get_archived_line(&line.name)?.is_some() { bail!("refused undo: archived line '{}' diverged", line.name); }
             return Ok(());
         }
-        for dg in self.line_git_dirs(line)? {
+        let dirs = self.line_git_dirs(line)?;
+        self.check_no_staged_git_index_edits_in(line, &dirs, head_oid, include_stash, require_synced, allow_target, known_head_tree)
+    }
+
+    fn check_no_staged_git_index_edits_in(
+        &self, line: &LineRecord, dirs: &[PathBuf], head_oid: Option<&str>, include_stash: bool, require_synced: bool,
+        allow_target: Option<&str>, known_head_tree: Option<&BTreeMap<String, crate::repo_merge::GitTreeLeaf>>,
+    ) -> Result<()> {
+        for dg in dirs {
             if !dg.is_dir() { continue; }
             self.sync_git_alternates_if_stale(&dg);
             if include_stash && !self.shared_git() && crate::git::clean_git_in(&dg).args(["rev-parse", "--verify", "-q", "refs/stash"]).output().is_ok_and(|o| o.status.success()) {
@@ -728,8 +736,12 @@ impl Repo {
     /// Verify native Git `HEAD` in `line` has not drifted from Layr's recorded `main` head
     /// (for example via native `git commit`, `git merge`, `git reset`, or `git checkout`).
     pub fn check_line_git_head_synced(&self, line: &LineRecord) -> Result<()> {
+        self.check_line_git_head_synced_in(line, &self.line_git_dirs(line)?)
+    }
+
+    fn check_line_git_head_synced_in(&self, line: &LineRecord, dirs: &[PathBuf]) -> Result<()> {
         let layr_head = line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str);
-        for dg in self.line_git_dirs(line)? {
+        for dg in dirs {
             match fs::metadata(&dg) {
                 Ok(m) if m.is_dir() => {}
                 Ok(_) => continue,
@@ -790,6 +802,16 @@ impl Repo {
         Ok(())
     }
 
+    /// Check the shared Git worktree registration's index and HEAD when the workspace folder is gone.
+    pub(crate) fn check_missing_line_git_clean(&self, line: &LineRecord) -> Result<()> {
+        if !self.shared_git() { return Ok(()); }
+        let dirs = vec![self.registration_path(line)?];
+        self.check_no_staged_git_index_edits_in(
+            line, &dirs, line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str), false, false, None, None,
+        )?;
+        self.check_line_git_head_synced_in(line, &dirs)
+    }
+
     /// Verify native Git state (staged index, stash, native-only refs, drifted HEAD, and
     /// managed `.git` link integrity) for `line` without rescanning working-tree files.
     pub fn check_line_git_clean_unlocked(&self, line: &LineRecord) -> Result<()> {
@@ -835,7 +857,7 @@ impl Repo {
     pub fn check_line_clean_for_delete_unlocked(&self, name: &str) -> Result<()> {
         if name == crate::layer::MAIN_LAYER { bail!("cannot delete primary line 'main'"); }
         self.repair_pending_workspace_unlocked(name)?;
-        let line = self.get_line(name)?.ok_or_else(|| anyhow!("line '{name}' not found"))?;
+        let line = self.require_line(name)?;
         let layers = self.effective_layers_for_line(Path::new(&line.path))?;
         let scan = self.scan_workspace(&line, &layers, None, None, false, false)?;
         if scan.changes.values().any(|v| !v.is_empty()) {
@@ -882,7 +904,7 @@ impl Repo {
     /// The caller has already checked the workspace or explicitly requested force.
     pub fn delete_checked_line(&self, name: &str, force: bool) -> Result<Option<(String, HashSet<String>)>> {
         if name == crate::layer::MAIN_LAYER { bail!("cannot delete primary line 'main'"); }
-        let line = self.get_line(name)?.ok_or_else(|| anyhow!("line '{name}' not found"))?;
+        let line = self.require_line(name)?;
         if !force && !Path::new(&line.path).is_absolute() { bail!("line '{name}' has an ambiguous relative path '{}'; pass --force to remove metadata", line.path); }
         let managed_opt = self.validated_project_subdir("lines").map(|d| (d.clone(), d.join(name)));
         if let Some((ref lines_dir, ref managed)) = managed_opt {
@@ -910,24 +932,19 @@ impl Repo {
         }
         let line_ref = format!("refs/heads/{name}");
         let deleted_oids: Option<HashSet<String>> = self.with_worktree_rollback(|changes| self.write_op("line_delete", &format!("delete line {name}"), |tx| {
-            let explicit = line_ref != "refs/heads/main" && (line.attached_ref.as_deref() == Some(line_ref.as_str()) || (self.shared_git() && line.attached_ref.is_none()));
-            let implicit_head = if line_ref != "refs/heads/main" && line.attached_ref.is_none() {
-                line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str)
-            } else { None };
+            let explicit = line.attached_ref.as_deref() == Some(line_ref.as_str()) || (self.shared_git() && line.attached_ref.is_none());
+            let implicit_head = line.layer_heads.get(crate::layer::MAIN_LAYER).filter(|_| line.attached_ref.is_none());
             let written = if !self.shared_git() && (explicit || implicit_head.is_some()) {
                 Self::line_written_ref_oids_tx(tx, &line, &line_ref)?
             } else { HashSet::new() };
             tx.execute("DELETE FROM lines WHERE name = ?1", params![name])?;
             Self::clear_stat_cache_tx(tx, name)?;
-            let oid: Option<String> = if explicit {
+            // An implicit branch goes only while it still points at the head this line wrote.
+            let required_target = implicit_head.filter(|h| !explicit && written.contains(*h));
+            let oid: Option<String> = if explicit || required_target.is_some() {
                 tx.query_row(
-                    "DELETE FROM refs WHERE layer = 'main' AND name = ?1 AND immutable = 0 AND NOT EXISTS (SELECT 1 FROM lines WHERE attached_ref = ?1) AND NOT EXISTS (SELECT 1 FROM archived_lines WHERE json_extract(row_json, '$.attached_ref') = ?1) RETURNING target_oid",
-                    params![line_ref], |r| r.get(0),
-                ).optional()?
-            } else if let Some(head_oid) = implicit_head && written.contains(head_oid) {
-                tx.query_row(
-                    "DELETE FROM refs WHERE layer = 'main' AND name = ?1 AND target_oid = ?2 AND immutable = 0 AND NOT EXISTS (SELECT 1 FROM lines WHERE attached_ref = ?1) AND NOT EXISTS (SELECT 1 FROM archived_lines WHERE json_extract(row_json, '$.attached_ref') = ?1) RETURNING target_oid",
-                    params![line_ref, head_oid], |r| r.get(0),
+                    "DELETE FROM refs WHERE layer = 'main' AND name = ?1 AND (?2 IS NULL OR target_oid = ?2) AND immutable = 0 AND NOT EXISTS (SELECT 1 FROM lines WHERE attached_ref = ?1) AND NOT EXISTS (SELECT 1 FROM archived_lines WHERE json_extract(row_json, '$.attached_ref') = ?1) RETURNING target_oid",
+                    params![line_ref, required_target], |r| r.get(0),
                 ).optional()?
             } else { None };
             tx.execute("DELETE FROM refs WHERE layer != 'main' AND name = ('refs/layers/' || layer || '/heads/' || ?1) AND immutable = 0", params![name])?;
@@ -974,9 +991,15 @@ impl Repo {
                 }
             }
         }
-        // Retire the closed line's materialized native caches (`<project_dir>/caches/<name>`):
-        // modern isolated caches carry `.layr-owner == storage_id` and need only a fast declared-link
-        // check before O(1) rename; legacy unmarked caches keep the full deep symlink scan.
+        self.retire_line_cache(&line, &retire);
+        Ok(deleted_oids.map(|oids| (line_ref, oids)))
+    }
+
+    /// Retire a removed line's materialized native caches (`<project_dir>/caches/<name>`):
+    /// modern isolated caches carry `.layr-owner == storage_id` and need only a fast declared-link
+    /// check before O(1) rename; legacy unmarked caches keep the full deep symlink scan.
+    pub(crate) fn retire_line_cache(&self, line: &LineRecord, retire: impl Fn(&Path, &str)) {
+        let name = line.name.as_str();
         let mut name_components = Path::new(name).components();
         if name != "_unpacked" && !name.starts_with('.')
             && matches!(name_components.next(), Some(std::path::Component::Normal(_)))
@@ -1006,7 +1029,6 @@ impl Repo {
                 }
             }
         }
-        Ok(deleted_oids.map(|oids| (line_ref, oids)))
     }
 
     /// Exclusively stamp a freshly created `<project_dir>/caches/<line>/.layr-owner` with this

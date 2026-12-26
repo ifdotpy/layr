@@ -45,9 +45,6 @@ inputs:
   enable-cc:
     description: Install layr-cc symlink and export CC/CXX wrappers.
     default: "false"
-  enable-rustc:
-    description: Deprecated passthrough compatibility flag (installs layr-rustc passthrough symlink).
-    default: "false"
   node-socket:
     description: Path to the local layr-node daemon Unix socket.
     default: /run/layr/api.sock
@@ -60,9 +57,6 @@ inputs:
   keep-cache-entries:
     description: Number of cache entries retained on S3 during save (mode=save).
     default: "1"
-  sweep:
-    description: Deprecated no-op kept for existing workflows (mode=save). Layr no longer prunes Cargo caches before a save.
-    default: "false"
   command:
     description: Failing command label for mode=debug-freeze.
     default: ""
@@ -109,7 +103,6 @@ runs:
         INPUT_LAYR_HOME: ${{ inputs.layr-home }}
         INPUT_PEER_CONFIG: ${{ inputs.peer-config }}
         INPUT_ENABLE_CC: ${{ inputs.enable-cc }}
-        INPUT_ENABLE_RUSTC: ${{ inputs.enable-rustc }}
       run: |
         set -euo pipefail
         LAYR_HOME_DIR="${INPUT_LAYR_HOME:-${LAYR_HOME:-${RUNNER_TEMP:-$HOME}/layr-home}}"
@@ -129,11 +122,10 @@ runs:
             LAYR_BIN="${PRE}"
             RESOLVED_TAG="v$(printf '%s' "${VER_OUT}" | awk '{print $2}')"
             echo "layr: reusing preinstalled ${LAYR_BIN} (${VER_OUT})"
-            if [ "${INPUT_ENABLE_CC}" = "true" ] || [ "${INPUT_ENABLE_RUSTC}" = "true" ]; then
+            if [ "${INPUT_ENABLE_CC}" = "true" ]; then
               CC_DIR="${RUNNER_TEMP:-$HOME}/layr-cc-bin"
               mkdir -p "${CC_DIR}"
-              if [ "${INPUT_ENABLE_CC}" = "true" ]; then ln -sf "${PRE}" "${CC_DIR}/layr-cc"; fi
-              if [ "${INPUT_ENABLE_RUSTC}" = "true" ]; then ln -sf "${PRE}" "${CC_DIR}/layr-rustc"; fi
+              ln -sf "${PRE}" "${CC_DIR}/layr-cc"
               echo "${CC_DIR}" >> "${GITHUB_PATH}"
             fi
           fi
@@ -164,19 +156,14 @@ runs:
           tar -xzf "${TMP}/${ASSET}" -C "${TMP}/extract"
           install -m 0755 "$(find "${TMP}/extract" -type f -name layr | head -n1)" "${BIN_DIR}/layr"
           ln -sf layr "${BIN_DIR}/layr-cc"
-          ln -sf layr "${BIN_DIR}/layr-rustc"
           echo "${BIN_DIR}" >> "${GITHUB_PATH}"
           LAYR_BIN="${BIN_DIR}/layr"
         fi
 
-        if [ "${INPUT_ENABLE_RUSTC}" = "true" ]; then
-          echo "::warning::enable-rustc is deprecated; layr-rustc runs as a transparent passthrough." >&2
-        fi
         {
           echo "LAYR_HOME=${LAYR_HOME_DIR}"
           echo "LAYR_PROJECT=${INPUT_PROJECT}"
           if [ "${INPUT_ENABLE_CC}" = "true" ]; then echo "CC=layr-cc ${CC:-cc}"; echo "CXX=layr-cc ${CXX:-c++}"; fi
-          if [ "${INPUT_ENABLE_RUSTC}" = "true" ]; then echo "RUSTC_WRAPPER=layr-rustc"; fi
         } >> "${GITHUB_ENV}"
         printf 'version=%s\nlayr-bin=%s\n' "${RESOLVED_TAG}" "${LAYR_BIN}" >> "${GITHUB_OUTPUT}"
 

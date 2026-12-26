@@ -39,17 +39,19 @@ use fuser::{
     ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, Session, SessionACL,
     TimeOrNow, WriteFlags,
 };
+use layr_objects::fsutil::time_parts;
 use layr_objects::mountinfo::{self, MountRow};
 use layr_vfs_core::{
     wall_clock_now, DirEntry, FileAttr, FileType, InvalidationTarget, LayerSpec, LineVfs,
-    OverlapRegistry, SetAttr, StampedLru, TreeCache, VfsError, ROOT_INO,
+    OverlapRegistry, SetAttr, StampedLru, TreeCache, VfsError, VfsResult, ROOT_INO,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
-use std::os::unix::fs::FileExt;
+use std::ops::Range;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -69,6 +71,9 @@ const DIR_CURSOR_CACHE_CAPACITY: usize = 1024;
 /// Sentinel FUSE directory offset indicating EOF (strictly positive `i64`).
 const EOF_OFFSET: u64 = i64::MAX as u64;
 
+/// Valid directory cursor ids: `0` marks a fresh enumeration and `0x7FFF_FFFF` is part of [`EOF_OFFSET`].
+const CURSOR_IDS: Range<u32> = 1..0x7FFF_FFFF;
+
 thread_local! {
     /// Reusable per-worker read buffer to avoid allocating `vec![0u8; 1MiB]` per FUSE `read()`.
     static READ_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -80,14 +85,11 @@ pub fn fuse_direct_io_mmap_available() -> bool {
     layr_objects::fsutil::linux_kernel_at_least(6, 6)
 }
 
-fn fuse_uring_available_flag() -> bool {
-    fs::read_to_string("/sys/module/fuse/parameters/enable_uring")
-        .is_ok_and(|s| matches!(s.trim(), "Y" | "1"))
-}
-
 /// Check whether Linux FUSE-over-`io_uring` is enabled in the kernel and `io_uring_setup(2)` is permitted.
 pub fn fuse_uring_available() -> bool {
-    if !fuse_uring_available_flag() { return false; }
+    let enabled = fs::read_to_string("/sys/module/fuse/parameters/enable_uring")
+        .is_ok_and(|s| matches!(s.trim(), "Y" | "1"));
+    if !enabled { return false; }
     let mut params = [0u64; 15];
     // SAFETY: valid zeroed 120-byte `io_uring_params` struct passed to `io_uring_setup`.
     let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, 2u32, params.as_mut_ptr()) } as i32;
@@ -126,31 +128,23 @@ fn is_permission_denied(err: &io::Error) -> bool {
 
 #[inline]
 fn encode_dir_offset(cursor_id: u32, next_idx: u32) -> u64 {
-    debug_assert!(cursor_id != 0 && cursor_id < 0x7FFF_FFFF);
-    ((u64::from(cursor_id) & 0x7FFF_FFFF) << 32) | u64::from(next_idx)
+    debug_assert!(CURSOR_IDS.contains(&cursor_id));
+    (u64::from(cursor_id) << 32) | u64::from(next_idx)
 }
 
+/// Split a directory offset into its cursor id and entry index. `None` for `0`, [`EOF_OFFSET`]
+/// and any offset that [`encode_dir_offset`] cannot produce.
 #[inline]
 fn decode_dir_offset(offset: u64) -> Option<(u32, usize)> {
-    if offset == 0 || offset == EOF_OFFSET || (offset >> 63) != 0 {
-        return None;
-    }
-    let cursor_id = ((offset >> 32) & 0x7FFF_FFFF) as u32;
-    let idx = (offset & 0xFFFF_FFFF) as usize;
-    if cursor_id == 0 || cursor_id >= 0x7FFF_FFFF {
-        None
-    } else {
-        Some((cursor_id, idx))
-    }
+    let cursor_id = (offset >> 32) as u32;
+    CURSOR_IDS.contains(&cursor_id).then_some((cursor_id, offset as u32 as usize))
 }
 
+/// `mode` without suid, and without sgid if the group may execute the file.
 #[inline]
 fn clear_suid_sgid(mode: u32) -> u32 {
-    let mut m = mode & !0o4000;
-    if m & 0o0010 != 0 {
-        m &= !0o2000;
-    }
-    m
+    let sgid = if mode & 0o0010 != 0 { 0o2000 } else { 0 };
+    mode & !(0o4000 | sgid)
 }
 
 #[inline]
@@ -167,26 +161,35 @@ fn vfs_err_to_errno(err: VfsError) -> Errno {
     Errno::from_i32(err.to_errno())
 }
 
+/// Names and symlink targets are UTF-8 in a line; any other name is `EINVAL`.
 #[inline]
-fn os_str_to_str(name: &OsStr) -> std::result::Result<&str, Errno> {
-    name.to_str().ok_or(Errno::EINVAL)
+fn utf8(name: &OsStr) -> VfsResult<&str> {
+    name.to_str().ok_or_else(|| VfsError::InvalidInput("name is not UTF-8".into()))
 }
 
 fn unix_to_system_time(secs: i64, nsec: u32) -> SystemTime {
-    let nsec = nsec.min(999_999_999);
-    if secs >= 0 {
-        UNIX_EPOCH + Duration::new(secs as u64, nsec)
-    } else {
-        let abs_secs = secs.unsigned_abs();
-        let base = UNIX_EPOCH
-            .checked_sub(Duration::from_secs(abs_secs))
-            .unwrap_or(UNIX_EPOCH);
-        base + Duration::from_nanos(u64::from(nsec))
-    }
+    let whole = Duration::from_secs(secs.unsigned_abs());
+    let base = if secs >= 0 { UNIX_EPOCH + whole } else { UNIX_EPOCH.checked_sub(whole).unwrap_or(UNIX_EPOCH) };
+    base + Duration::from_nanos(nsec.min(999_999_999).into())
 }
 
-fn system_time_to_unix(t: SystemTime) -> (i64, u32) {
-    layr_objects::fsutil::time_parts(t)
+/// Device of the filesystem visible at `path` (a final symlink is not followed).
+fn device_of(path: &Path) -> io::Result<u64> {
+    fs::symlink_metadata(path).map(|meta| meta.dev())
+}
+
+/// Fill `buf` from `offset`; a short count means end of file.
+fn read_full_at(file: &fs::File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        match file.read_at(&mut buf[total..], offset.saturating_add(total as u64)) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
 }
 
 #[derive(Clone, Debug)]
@@ -201,30 +204,44 @@ struct DirCursorKey {
     cursor_id: u32,
 }
 
+/// One `readdir`/`readdirplus` request resolved to a snapshot and the first entry to send.
+struct DirPage {
+    key: DirCursorKey,
+    start: usize,
+    snapshot: DirSnapshot,
+    from_cache: bool,
+}
+
+impl DirPage {
+    /// Entry count including `.` and `..`.
+    fn len(&self) -> usize {
+        self.snapshot.entries.len().saturating_add(2)
+    }
+
+    /// Offset the kernel passes back to continue after entry `idx`.
+    fn offset_after(&self, idx: usize) -> u64 {
+        if idx + 1 >= self.len() { EOF_OFFSET } else { encode_dir_offset(self.key.cursor_id, (idx + 1) as u32) }
+    }
+}
+
 /// Bounded LRU store of immutable directory enumeration snapshots keyed by `(dir_ino, cursor_id)`.
 ///
 /// Guarantees that multi-page `readdir`/`readdirplus` enumerations remain stable across
 /// concurrent `unlink` / `rm -rf` even with `opendir` disabled (`fh == 0`).
 struct DirCursorCache {
-    capacity: usize,
     next_id: AtomicU32,
     inner: Mutex<StampedLru<DirCursorKey, DirSnapshot>>,
 }
 
 impl DirCursorCache {
-    fn new(capacity: usize) -> Self {
-        let capacity = capacity.max(16);
-        Self {
-            capacity,
-            next_id: AtomicU32::new(1),
-            inner: Mutex::new(StampedLru::with_capacity(capacity.min(64))),
-        }
+    fn new() -> Self {
+        Self { next_id: AtomicU32::new(1), inner: Mutex::new(StampedLru::with_capacity(64)) }
     }
 
     fn alloc_id(&self) -> u32 {
         loop {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed) & 0x7FFF_FFFF;
-            if id != 0 && id < 0x7FFF_FFFF {
+            if CURSOR_IDS.contains(&id) {
                 return id;
             }
         }
@@ -238,7 +255,7 @@ impl DirCursorCache {
         let evicted = {
             let mut g = self.inner.lock().unwrap();
             let old = g.insert(key, snapshot);
-            (old, g.evict_to_len(self.capacity))
+            (old, g.evict_to_len(DIR_CURSOR_CACHE_CAPACITY))
         };
         drop(evicted);
     }
@@ -258,46 +275,26 @@ impl DirCursorCache {
 /// [`Arc<LineVfs>`].
 pub struct LayrFuseFs {
     vfs: Arc<LineVfs>,
-    cfg: FuseMountConfig,
+    uid: u32,
+    gid: u32,
     attr_ttl: Duration,
     use_uring_requested: bool,
     negotiated_no_opendir: AtomicBool,
-    negotiated_uring: AtomicBool,
     dir_cursors: DirCursorCache,
-}
-
-impl std::fmt::Debug for LayrFuseFs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LayrFuseFs")
-            .field("line_name", &self.vfs.line_name())
-            .field("mount_point", &self.cfg.mount_point)
-            .field(
-                "no_opendir",
-                &self.negotiated_no_opendir.load(Ordering::Relaxed),
-            )
-            .field("uring", &self.negotiated_uring.load(Ordering::Relaxed))
-            .finish()
-    }
 }
 
 impl LayrFuseFs {
     /// Construct a new [`LayrFuseFs`] adapter over `vfs`.
-    fn new(vfs: Arc<LineVfs>, cfg: FuseMountConfig, use_uring_requested: bool) -> Self {
-        let attr_ttl = Duration::from_secs(cfg.attr_ttl_secs);
+    fn new(vfs: Arc<LineVfs>, cfg: &FuseMountConfig, use_uring_requested: bool) -> Self {
         Self {
             vfs,
-            cfg,
-            attr_ttl,
+            uid: cfg.uid,
+            gid: cfg.gid,
+            attr_ttl: Duration::from_secs(cfg.attr_ttl_secs),
             use_uring_requested,
             negotiated_no_opendir: AtomicBool::new(false),
-            negotiated_uring: AtomicBool::new(false),
-            dir_cursors: DirCursorCache::new(DIR_CURSOR_CACHE_CAPACITY),
+            dir_cursors: DirCursorCache::new(),
         }
-    }
-
-    /// Return the underlying [`LineVfs`].
-    pub fn vfs(&self) -> &Arc<LineVfs> {
-        &self.vfs
     }
 
     /// Writable handles use `FOPEN_DIRECT_IO` (with `FUSE_DIRECT_IO_ALLOW_MMAP` negotiated at init)
@@ -308,6 +305,21 @@ impl LayrFuseFs {
         } else {
             FopenFlags::FOPEN_KEEP_CACHE
         }
+    }
+
+    /// Open `ino` with `open_flags`: the handle is `1` for a writable open, which the core tracks
+    /// until `release`.
+    fn open_handle(&self, ino: u64, open_flags: i32) -> (FileHandle, FopenFlags) {
+        let writable = open_flags & libc::O_ACCMODE != libc::O_RDONLY;
+        if writable { self.vfs.mark_ino_dirty_for_open(ino); }
+        (FileHandle(u64::from(writable)), Self::file_open_flags(open_flags))
+    }
+
+    /// Mode that strips the suid/sgid bits of regular file `ino`, or `None` if it has none to strip.
+    fn mode_without_suid_sgid(&self, ino: u64) -> Option<u32> {
+        let cur = self.vfs.getattr(ino).ok().filter(|attr| attr.kind == FileType::Regular)?;
+        let cleared = clear_suid_sgid(cur.mode);
+        (cleared != cur.mode).then_some(cleared)
     }
 
     /// Convert a `layr-vfs-core` [`FileAttr`] into a `fuser::FileAttr` guaranteeing
@@ -325,8 +337,8 @@ impl LayrFuseFs {
             kind: to_fuse_file_type(attr.kind),
             perm: (attr.mode & 0o7777) as u16,
             nlink: attr.nlink,
-            uid: self.cfg.uid,
-            gid: self.cfg.gid,
+            uid: self.uid,
+            gid: self.gid,
             rdev: 0,
             blksize: 4096,
             flags: 0,
@@ -334,79 +346,50 @@ impl LayrFuseFs {
         }
     }
 
-    /// Resolve the current parent inode of `dir_ino` without retaining any lookup references.
-    fn resolve_parent_ino(&self, dir_ino: u64) -> u64 {
-        if dir_ino == ROOT_INO {
-            return ROOT_INO;
-        }
-        let Some(rel) = self.vfs.path_of(dir_ino) else {
-            return ROOT_INO;
-        };
-        let Some((parent_path, _)) = rel.rsplit_once('/') else {
-            return ROOT_INO;
-        };
-        let mut cur = ROOT_INO;
-        for comp in parent_path.split('/') {
-            if comp.is_empty() {
-                continue;
-            }
-            match self.vfs.lookup(cur, comp) {
-                Ok(attr) => {
-                    let next = attr.ino;
-                    self.vfs.forget(next, 1);
-                    cur = next;
-                }
-                Err(_) => return ROOT_INO,
-            }
-        }
-        cur
-    }
-
     /// Load or resume a stable immutable directory snapshot for `(dir_ino, offset)`.
     ///
     /// Returns `Ok(None)` when `offset == EOF_OFFSET` (caller should reply empty immediately).
-    fn load_dir_snapshot(
-        &self, dir_ino: u64, offset: u64,
-    ) -> std::result::Result<Option<(u32, usize, DirSnapshot, bool)>, Errno> {
+    fn load_dir_page(&self, dir_ino: u64, offset: u64) -> Result<Option<DirPage>, Errno> {
         if offset == EOF_OFFSET { return Ok(None); }
-        let start_idx = if offset == 0 {
-            0
-        } else {
+        let mut start = 0;
+        if offset != 0 {
             let (cursor_id, idx) = decode_dir_offset(offset).ok_or(Errno::EINVAL)?;
-            if let Some(snapshot) = self.dir_cursors.get(DirCursorKey { dir_ino, cursor_id }) {
-                return Ok(Some((cursor_id, idx, snapshot, true)));
+            let key = DirCursorKey { dir_ino, cursor_id };
+            if let Some(snapshot) = self.dir_cursors.get(key) {
+                return Ok(Some(DirPage { key, start: idx, snapshot, from_cache: true }));
             }
-            idx
-        };
-        let page = self.vfs.readdir(dir_ino, 0, 0).map_err(vfs_err_to_errno)?;
-        let snapshot = DirSnapshot { parent_ino: self.resolve_parent_ino(dir_ino), entries: Arc::new(page.entries) };
-        Ok(Some((self.dir_cursors.alloc_id(), start_idx, snapshot, false)))
+            start = idx;
+        }
+        let entries = Arc::new(self.vfs.readdir(dir_ino, 0, 0).map_err(vfs_err_to_errno)?.entries);
+        let snapshot = DirSnapshot { parent_ino: self.vfs.parent_of(dir_ino).unwrap_or(ROOT_INO), entries };
+        let key = DirCursorKey { dir_ino, cursor_id: self.dir_cursors.alloc_id() };
+        Ok(Some(DirPage { key, start, snapshot, from_cache: false }))
     }
 
-    fn finish_dir_cursor(&self, dir_ino: u64, cursor_id: u32, finished: bool, from_cache: bool, snapshot: DirSnapshot) {
-        let key = DirCursorKey { dir_ino, cursor_id };
-        if finished {
-            if from_cache { self.dir_cursors.remove(key); }
-        } else if !from_cache {
-            self.dir_cursors.insert(key, snapshot);
+    /// Keep the snapshot of an unfinished enumeration, and drop it once every entry was sent.
+    fn finish_dir_page(&self, page: DirPage, finished: bool) {
+        match (finished, page.from_cache) {
+            (true, true) => self.dir_cursors.remove(page.key),
+            (false, false) => self.dir_cursors.insert(page.key, page.snapshot),
+            _ => {}
         }
     }
 
-    fn send_entry(&self, res: Result<layr_vfs_core::FileAttr, VfsError>, reply: ReplyEntry) {
+    fn send_entry(&self, res: VfsResult<FileAttr>, reply: ReplyEntry) {
         match res {
             Ok(attr) => reply.entry(&self.attr_ttl, &self.to_fuse_attr(&attr), Generation(attr.generation)),
             Err(e) => reply.error(vfs_err_to_errno(e)),
         }
     }
 
-    fn send_attr(&self, res: Result<layr_vfs_core::FileAttr, VfsError>, reply: ReplyAttr) {
+    fn send_attr(&self, res: VfsResult<FileAttr>, reply: ReplyAttr) {
         match res {
             Ok(attr) => reply.attr(&self.attr_ttl, &self.to_fuse_attr(&attr)),
             Err(e) => reply.error(vfs_err_to_errno(e)),
         }
     }
 
-    fn send_empty(res: Result<(), VfsError>, reply: ReplyEmpty) {
+    fn send_empty(res: VfsResult<()>, reply: ReplyEmpty) {
         match res {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(vfs_err_to_errno(e)),
@@ -446,7 +429,6 @@ impl Filesystem for LayrFuseFs {
         // Explicitly NEVER request FUSE_PASSTHROUGH (ADR-0005).
         if self.use_uring_requested && caps.contains(InitFlags::FUSE_OVER_IO_URING) {
             let _ = config.add_capabilities(InitFlags::FUSE_OVER_IO_URING);
-            self.negotiated_uring.store(true, Ordering::Release);
         } else if self.use_uring_requested {
             // Kernel did not advertise FUSE_OVER_IO_URING -> fall back cleanly to `/dev/fuse`.
             fuser::set_uring(0);
@@ -460,10 +442,7 @@ impl Filesystem for LayrFuseFs {
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        match os_str_to_str(name) {
-            Ok(s) => self.send_entry(self.vfs.lookup(parent.0, s), reply),
-            Err(e) => reply.error(e),
-        }
+        self.send_entry(utf8(name).and_then(|name| self.vfs.lookup(parent.0, name)), reply);
     }
 
     /// Forward the EXACT `nlookup: u64` count directly to `LineVfs::forget`
@@ -494,23 +473,18 @@ impl Filesystem for LayrFuseFs {
         _flags: Option<BsdFileFlags>,
         reply: ReplyAttr,
     ) {
-        let mut set = SetAttr::default();
-
-        if let Some(m) = mode {
-            set.mode = Some(m & 0o7777);
-        } else if (size.is_some() || uid.is_some() || gid.is_some())
-            && let Ok(cur) = self.vfs.getattr(ino.0)
-            && cur.kind == FileType::Regular
-        {
-            // `FUSE_HANDLE_KILLPRIV_V2` / `FATTR_KILL_SUIDGID`: clear suid/sgid bits on
-            // regular-file truncate (`FATTR_SIZE`) or ownership change when mode wasn't specified.
-            let cleared = clear_suid_sgid(cur.mode);
-            if cleared != cur.mode { set.mode = Some(cleared); }
+        let mut set = SetAttr { mode: mode.map(|m| m & 0o7777), size, ..Default::default() };
+        // `FUSE_HANDLE_KILLPRIV_V2` / `FATTR_KILL_SUIDGID`: a truncate or ownership change that
+        // names no mode clears the suid/sgid bits.
+        if mode.is_none() && (size.is_some() || uid.is_some() || gid.is_some()) {
+            set.mode = self.mode_without_suid_sgid(ino.0);
         }
-        set.size = size;
-        let to_unix = |t: TimeOrNow| match t { TimeOrNow::SpecificTime(st) => system_time_to_unix(st), TimeOrNow::Now => wall_clock_now() };
-        if let Some(mt) = mtime { let (s, ns) = to_unix(mt); set.mtime = Some(s); set.mtime_nsec = Some(ns); }
-        if let Some(at) = atime { set.atime = Some(to_unix(at).0); }
+        let to_unix = |t: TimeOrNow| match t {
+            TimeOrNow::SpecificTime(st) => time_parts(st),
+            TimeOrNow::Now => wall_clock_now(),
+        };
+        (set.mtime, set.mtime_nsec) = mtime.map(to_unix).unzip();
+        set.atime = atime.map(|at| to_unix(at).0);
         self.send_attr(self.vfs.setattr(ino.0, set), reply);
     }
 
@@ -524,38 +498,24 @@ impl Filesystem for LayrFuseFs {
     fn mknod(&self, _req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, _rdev: u32, reply: ReplyEntry) {
         let ftype = mode & libc::S_IFMT;
         if ftype != 0 && ftype != libc::S_IFREG { reply.error(Errno::EPERM); return; }
-        match os_str_to_str(name) {
-            Ok(s) => self.send_entry(self.vfs.create(parent.0, s, mode & 0o7777), reply),
-            Err(e) => reply.error(e),
-        }
+        self.send_entry(utf8(name).and_then(|name| self.vfs.create(parent.0, name, mode & 0o7777)), reply);
     }
 
     fn mkdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, reply: ReplyEntry) {
-        match os_str_to_str(name) {
-            Ok(s) => self.send_entry(self.vfs.mkdir(parent.0, s, mode & 0o7777), reply),
-            Err(e) => reply.error(e),
-        }
+        self.send_entry(utf8(name).and_then(|name| self.vfs.mkdir(parent.0, name, mode & 0o7777)), reply);
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        match os_str_to_str(name) {
-            Ok(s) => Self::send_empty(self.vfs.unlink(parent.0, s), reply),
-            Err(e) => reply.error(e),
-        }
+        Self::send_empty(utf8(name).and_then(|name| self.vfs.unlink(parent.0, name)), reply);
     }
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        match os_str_to_str(name) {
-            Ok(s) => Self::send_empty(self.vfs.rmdir(parent.0, s), reply),
-            Err(e) => reply.error(e),
-        }
+        Self::send_empty(utf8(name).and_then(|name| self.vfs.rmdir(parent.0, name)), reply);
     }
 
     fn symlink(&self, _req: &Request, parent: INodeNo, link_name: &OsStr, target: &Path, reply: ReplyEntry) {
-        match (os_str_to_str(link_name), os_str_to_str(target.as_os_str())) {
-            (Ok(name), Ok(target_str)) => self.send_entry(self.vfs.symlink(parent.0, name, target_str), reply),
-            (Err(e), _) | (_, Err(e)) => reply.error(e),
-        }
+        let create = || self.vfs.symlink(parent.0, utf8(link_name)?, utf8(target.as_os_str())?);
+        self.send_entry(create(), reply);
     }
 
     fn rename(
@@ -566,24 +526,22 @@ impl Filesystem for LayrFuseFs {
             reply.error(Errno::EINVAL);
             return;
         }
-        let (old_name, new_name) = match (os_str_to_str(name), os_str_to_str(newname)) {
-            (Ok(o), Ok(n)) => (o, n),
-            (Err(e), _) | (_, Err(e)) => { reply.error(e); return; }
+        let rename = || {
+            let (name, newname) = (utf8(name)?, utf8(newname)?);
+            if flags.contains(RenameFlags::RENAME_NOREPLACE)
+                && let Ok(existing) = self.vfs.lookup(newparent.0, newname)
+            {
+                self.vfs.forget(existing.ino, 1);
+                return Err(VfsError::AlreadyExists);
+            }
+            self.vfs.rename(parent.0, name, newparent.0, newname)
         };
-        if flags.contains(RenameFlags::RENAME_NOREPLACE)
-            && let Ok(existing) = self.vfs.lookup(newparent.0, new_name)
-        {
-            self.vfs.forget(existing.ino, 1);
-            reply.error(Errno::EEXIST);
-            return;
-        }
-        Self::send_empty(self.vfs.rename(parent.0, old_name, newparent.0, new_name), reply);
+        Self::send_empty(rename(), reply);
     }
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
-        let writable = (flags.0 & libc::O_ACCMODE) != libc::O_RDONLY;
-        if writable { self.vfs.mark_ino_dirty_for_open(ino.0); }
-        reply.opened(FileHandle(u64::from(writable)), Self::file_open_flags(flags.0));
+        let (fh, open_flags) = self.open_handle(ino.0, flags.0);
+        reply.opened(fh, open_flags);
     }
 
     fn read(
@@ -612,31 +570,13 @@ impl Filesystem for LayrFuseFs {
                 if let Some((p, file_size)) = self.vfs.upper_file_for_ino(ino.0) && p == upper_abs {
                     // Bytes past the recorded size belong to no write (`LineVfs::read` clamps too).
                     let want = (size as u64).min(file_size.saturating_sub(offset)) as usize;
-                    READ_BUF.with(|cell| {
-                        let mut buf = cell.borrow_mut();
+                    READ_BUF.with_borrow_mut(|buf| {
                         if buf.len() < want {
                             buf.resize(want, 0);
                         }
-                        let mut total = 0usize;
-                        loop {
-                            if total >= want {
-                                reply.data(&buf[..total]);
-                                break;
-                            }
-                            match file
-                                .read_at(&mut buf[total..want], offset.saturating_add(total as u64))
-                            {
-                                Ok(0) => {
-                                    reply.data(&buf[..total]);
-                                    break;
-                                }
-                                Ok(n) => total += n,
-                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                                Err(e) => {
-                                    reply.error(Errno::from(e));
-                                    break;
-                                }
-                            }
+                        match read_full_at(&file, &mut buf[..want], offset) {
+                            Ok(n) => reply.data(&buf[..n]),
+                            Err(e) => reply.error(Errno::from(e)),
                         }
                         if buf.capacity() > MAX_RETAINED_READ_BUF {
                             buf.clear();
@@ -667,13 +607,9 @@ impl Filesystem for LayrFuseFs {
         reply: ReplyWrite,
     ) {
         if write_flags.contains(WriteFlags::FUSE_WRITE_KILL_SUIDGID)
-            && let Ok(cur) = self.vfs.getattr(ino.0)
-            && cur.kind == FileType::Regular
+            && let Some(mode) = self.mode_without_suid_sgid(ino.0)
         {
-            let cleared = clear_suid_sgid(cur.mode);
-            if cleared != cur.mode {
-                let _ = self.vfs.setattr(ino.0, SetAttr { mode: Some(cleared), ..Default::default() });
-            }
+            let _ = self.vfs.setattr(ino.0, SetAttr { mode: Some(mode), ..Default::default() });
         }
 
         match self.vfs.write(ino.0, offset, data) {
@@ -707,27 +643,23 @@ impl Filesystem for LayrFuseFs {
     }
 
     fn readdir(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
-        let dir_ino = ino.0;
-        let (cursor_id, start_idx, snapshot, from_cache) = match self.load_dir_snapshot(dir_ino, offset) {
-            Ok(Some(v)) => v,
-            Ok(None) => { reply.ok(); return; }
-            Err(e) => { reply.error(e); return; }
+        let page = match self.load_dir_page(ino.0, offset) {
+            Ok(Some(page)) => page,
+            Ok(None) => return reply.ok(),
+            Err(e) => return reply.error(e),
         };
-        let total_len = 2usize.saturating_add(snapshot.entries.len());
-        let mut finished = true;
-        for idx in start_idx..total_len {
-            let next_off = if idx + 1 >= total_len { EOF_OFFSET } else { encode_dir_offset(cursor_id, (idx + 1) as u32) };
-            let full = match idx {
-                0 => reply.add(INodeNo(dir_ino), next_off, FuseFileType::Directory, "."),
-                1 => reply.add(INodeNo(snapshot.parent_ino), next_off, FuseFileType::Directory, ".."),
+        let finished = (page.start..page.len()).all(|idx| {
+            let (entry_ino, kind, name) = match idx {
+                0 => (ino.0, FileType::Directory, "."),
+                1 => (page.snapshot.parent_ino, FileType::Directory, ".."),
                 _ => {
-                    let entry = &snapshot.entries[idx - 2];
-                    reply.add(INodeNo(entry.ino), next_off, to_fuse_file_type(entry.kind), &entry.name)
+                    let entry = &page.snapshot.entries[idx - 2];
+                    (entry.ino, entry.kind, entry.name.as_str())
                 }
             };
-            if full { finished = false; break; }
-        }
-        self.finish_dir_cursor(dir_ino, cursor_id, finished, from_cache, snapshot);
+            !reply.add(INodeNo(entry_ino), page.offset_after(idx), to_fuse_file_type(kind), name)
+        });
+        self.finish_dir_page(page, finished);
         reply.ok();
     }
 
@@ -740,29 +672,27 @@ impl Filesystem for LayrFuseFs {
         mut reply: ReplyDirectoryPlus,
     ) {
         let dir_ino = ino.0;
-        let (cursor_id, start_idx, snapshot, from_cache) = match self.load_dir_snapshot(dir_ino, offset) {
-            Ok(Some(v)) => v,
-            Ok(None) => { reply.ok(); return; }
-            Err(e) => { reply.error(e); return; }
+        let page = match self.load_dir_page(dir_ino, offset) {
+            Ok(Some(page)) => page,
+            Ok(None) => return reply.ok(),
+            Err(e) => return reply.error(e),
         };
 
-        let total_len = 2usize.saturating_add(snapshot.entries.len());
         let mut finished = true;
         let mut added_any = false;
-
-        for idx in start_idx..total_len {
-            let next_off = if idx + 1 >= total_len { EOF_OFFSET } else { encode_dir_offset(cursor_id, (idx + 1) as u32) };
-            let (name, res, is_lookup): (&str, Result<layr_vfs_core::FileAttr, VfsError>, bool) = match idx {
+        for idx in page.start..page.len() {
+            let (name, res, is_lookup): (&str, VfsResult<FileAttr>, bool) = match idx {
                 0 => (".", self.vfs.getattr(dir_ino), false),
-                1 => ("..", self.vfs.getattr(snapshot.parent_ino).or_else(|_| self.vfs.getattr(dir_ino)), false),
+                1 => ("..", self.vfs.getattr(page.snapshot.parent_ino).or_else(|_| self.vfs.getattr(dir_ino)), false),
                 _ => {
-                    let entry = &snapshot.entries[idx - 2];
+                    let entry = &page.snapshot.entries[idx - 2];
                     (&entry.name, self.vfs.lookup(dir_ino, &entry.name), true)
                 }
             };
             match res {
                 Ok(attr) => {
                     let fuse_attr = self.to_fuse_attr(&attr);
+                    let next_off = page.offset_after(idx);
                     if reply.add(INodeNo(attr.ino), next_off, name, &self.attr_ttl, &fuse_attr, Generation(attr.generation)) {
                         if is_lookup { self.vfs.forget(attr.ino, 1); }
                         finished = false;
@@ -779,11 +709,10 @@ impl Filesystem for LayrFuseFs {
             }
         }
 
-        self.finish_dir_cursor(dir_ino, cursor_id, finished, from_cache, snapshot);
+        self.finish_dir_page(page, finished);
         reply.ok();
     }
 
-    fn releasedir(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _flags: OpenFlags, reply: ReplyEmpty) { reply.ok(); }
     fn fsyncdir(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _datasync: bool, reply: ReplyEmpty) { Self::send_empty(self.vfs.sync_journal(), reply); }
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
         match self.vfs.statfs() {
@@ -798,12 +727,10 @@ impl Filesystem for LayrFuseFs {
     fn access(&self, _req: &Request, _ino: INodeNo, _mask: AccessFlags, reply: ReplyEmpty) { reply.error(Errno::ENOSYS); }
 
     fn create(&self, _req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, flags: i32, reply: ReplyCreate) {
-        let name = match os_str_to_str(name) { Ok(s) => s, Err(e) => { reply.error(e); return; } };
-        match self.vfs.create(parent.0, name, mode & 0o7777) {
+        match utf8(name).and_then(|name| self.vfs.create(parent.0, name, mode & 0o7777)) {
             Ok(attr) => {
-                let writable = (flags & libc::O_ACCMODE) != libc::O_RDONLY;
-                if writable { self.vfs.mark_ino_dirty_for_open(attr.ino); }
-                reply.created(&self.attr_ttl, &self.to_fuse_attr(&attr), Generation(attr.generation), FileHandle(u64::from(writable)), Self::file_open_flags(flags));
+                let (fh, open_flags) = self.open_handle(attr.ino, flags);
+                reply.created(&self.attr_ttl, &self.to_fuse_attr(&attr), Generation(attr.generation), fh, open_flags);
             }
             Err(e) => reply.error(vfs_err_to_errno(e)),
         }
@@ -823,6 +750,7 @@ struct MountedLine {
 ///
 /// Shares ONE [`Arc<TreeCache>`] and ONE [`Arc<OverlapRegistry>`] across all mounted
 /// lines, and guarantees transactional token-checked detach without blocking on busy CWDs.
+#[derive(Default)]
 pub struct FuseHub {
     tree_cache: Arc<TreeCache>,
     overlap_registry: Arc<OverlapRegistry>,
@@ -841,12 +769,6 @@ impl std::fmt::Debug for FuseHub {
     }
 }
 
-impl Default for FuseHub {
-    fn default() -> Self {
-        Self::with_defaults()
-    }
-}
-
 impl FuseHub {
     /// Create a [`FuseHub`] backed by a shared [`TreeCache`] and [`OverlapRegistry`].
     pub fn new(tree_cache: Arc<TreeCache>, overlap_registry: Arc<OverlapRegistry>) -> Self {
@@ -861,7 +783,7 @@ impl FuseHub {
 
     /// Create a [`FuseHub`] with fresh shared [`TreeCache`] and [`OverlapRegistry`] instances.
     pub fn with_defaults() -> Self {
-        Self::new(Arc::new(TreeCache::new()), Arc::new(OverlapRegistry::new()))
+        Self::default()
     }
 
     /// Process-wide shared immutable [`TreeCache`].
@@ -869,7 +791,7 @@ impl FuseHub {
         &self.tree_cache
     }
 
-    /// Process-wide shared `O(dirty)` [`OverlapRegistry`].
+    /// Process-wide shared dirty-event [`OverlapRegistry`].
     pub fn overlap_registry(&self) -> &Arc<OverlapRegistry> {
         &self.overlap_registry
     }
@@ -890,21 +812,6 @@ impl FuseHub {
             return Err(anyhow!("mount_point must not be empty"));
         }
 
-        // Guard against duplicate line mounts.
-        {
-            let g = self.mounted.read().unwrap();
-            if g.contains_key(&name) {
-                return Err(anyhow!("line '{name}' is already mounted"));
-            }
-        }
-
-        fs::create_dir_all(&cfg.mount_point).with_context(|| {
-            format!(
-                "failed to create mount point directory {}",
-                cfg.mount_point.display()
-            )
-        })?;
-
         let try_allow_other = cfg.allow_other || fuse_allow_other_enabled();
 
         // Serialize duplicate check + global `fuser::set_uring` + session handshake + mount
@@ -913,12 +820,12 @@ impl FuseHub {
         if self.mounted.read().unwrap().contains_key(&name) {
             return Err(anyhow!("line '{name}' is already mounted"));
         }
+        fs::create_dir_all(&cfg.mount_point)
+            .with_context(|| format!("failed to create mount point directory {}", cfg.mount_point.display()))?;
         let want_uring = cfg.use_uring && fuse_uring_available();
         let make_session = |allow_other: bool| {
             fuser::set_uring(if want_uring { URING_PAYLOAD_SIZE } else { 0 });
-            let mut mcfg = cfg.clone();
-            mcfg.allow_other = allow_other;
-            Session::new(LayrFuseFs::new(vfs.clone(), mcfg, want_uring), &cfg.mount_point, &build_fuser_config(&name, allow_other))
+            Session::new(LayrFuseFs::new(vfs.clone(), &cfg, want_uring), &cfg.mount_point, &build_fuser_config(&name, allow_other))
         };
         let session = match make_session(try_allow_other) {
             Ok(session) => session,
@@ -953,20 +860,13 @@ impl FuseHub {
         }
 
         let mount_point = fs::canonicalize(&cfg.mount_point).unwrap_or(cfg.mount_point);
-        let mount_dev = {
-            use std::os::unix::fs::MetadataExt;
-            fs::symlink_metadata(&mount_point).map(|m| m.dev()).unwrap_or(0)
-        };
+        let mount_dev = device_of(&mount_point).unwrap_or(0);
         // Open fusectl abort fd while this session still holds `/dev/fuse` open, then verify
         // `(mount_dev, layr:<name>)` in mountinfo so `abort_fd` is bound to this kernel `fuse_conn`.
-        let abort_fd = if mount_dev != 0 { open_fusectl_abort(mount_dev) } else { None };
+        let abort_fd = open_fusectl_abort(mount_dev);
         let verified = mount_dev != 0
-            && mountinfo::read()
-                .is_ok_and(|rows| family_state(&rows, mount_dev, &name) == MountOwnership::Owned)
-            && {
-                use std::os::unix::fs::MetadataExt;
-                fs::symlink_metadata(&mount_point).is_ok_and(|m| m.dev() == mount_dev)
-            };
+            && mountinfo::read().is_ok_and(|rows| family_state(&rows, mount_dev, &name) == MountOwnership::Owned)
+            && device_of(&mount_point).is_ok_and(|dev| dev == mount_dev);
         if !verified {
             drop(abort_fd);
             // Permanently close VFS so an unverified session can never stay writable outside the hub.
@@ -979,7 +879,7 @@ impl FuseHub {
             ));
         }
         // Attach the hub's shared OverlapRegistry only after verification succeeds (under `mount_lock`)
-        // so a failed or losing concurrent mount can never overwrite or unregister a live line.
+        // so a failed or losing concurrent mount never sends dirty events.
         vfs.attach_overlap_registry(self.overlap_registry.clone());
         self.mounted.write().unwrap().insert(
             name,
@@ -1113,10 +1013,7 @@ impl FuseHub {
     ///
     /// Returns the number of invalidated targets.
     pub fn rollback_line(&self, name: &str, epoch: u64) -> Result<usize> {
-        let (vfs, notifier) = self.get_line_with_notifier(name)?;
-        let targets = vfs.rollback_with_invalidations(epoch)?;
-        invalidate_kernel_caches(&notifier, &targets)?;
-        Ok(targets.len())
+        self.invalidate_after(name, |vfs| vfs.rollback_with_invalidations(epoch))
     }
 
     /// Switch the underlying read-only lower `LayerSpec` stack of mounted line `name` and
@@ -1131,34 +1028,30 @@ impl FuseHub {
         reset_upper: bool,
         clear_paths: &[String],
     ) -> Result<usize> {
-        let (vfs, notifier) = self.get_line_with_notifier(name)?;
-        let targets = vfs.switch_base_clearing_paths(layers, baseline_mtime, reset_upper, clear_paths)?;
+        self.invalidate_after(name, |vfs| vfs.switch_base_clearing_paths(layers, baseline_mtime, reset_upper, clear_paths))
+    }
+
+    /// Run `op` on mounted line `name`, purge the kernel caches of the targets it returns, and
+    /// return their count.
+    fn invalidate_after(&self, name: &str, op: impl FnOnce(&LineVfs) -> VfsResult<Vec<InvalidationTarget>>) -> Result<usize> {
+        let (vfs, notifier) = self
+            .mounted
+            .read()
+            .unwrap()
+            .get(name)
+            .map(|m| (m.vfs.clone(), m.notifier.clone()))
+            .ok_or_else(|| anyhow!("line '{name}' is not mounted"))?;
+        let targets = op(&vfs)?;
         invalidate_kernel_caches(&notifier, &targets)?;
         Ok(targets.len())
     }
-
-    fn get_line_with_notifier(&self, name: &str) -> Result<(Arc<LineVfs>, Notifier)> {
-        let g = self.mounted.read().unwrap();
-        let mounted = g
-            .get(name)
-            .ok_or_else(|| anyhow!("line '{name}' is not mounted"))?;
-        Ok((mounted.vfs.clone(), mounted.notifier.clone()))
-    }
 }
 
+/// A connection that is already gone holds no cache to invalidate (`fuser` ignores `ENOENT` itself).
 fn ignore_inval_err(res: io::Result<()>) -> io::Result<()> {
     match res {
-        Ok(()) => Ok(()),
-        Err(e)
-            if e.kind() == io::ErrorKind::NotFound
-                || matches!(
-                    e.raw_os_error(),
-                    Some(libc::ENOENT) | Some(libc::ENOTCONN) | Some(libc::ENODEV)
-                ) =>
-        {
-            Ok(())
-        }
-        Err(e) => Err(e),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTCONN | libc::ENODEV)) => Ok(()),
+        res => res,
     }
 }
 
@@ -1352,12 +1245,7 @@ fn is_enotconn(path: &Path) -> bool {
 }
 
 fn verify_target_visible(target: &Path, dev: u64, dead: bool) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    if dead {
-        is_enotconn(target)
-    } else {
-        fs::symlink_metadata(target).is_ok_and(|m| m.dev() == dev)
-    }
+    if dead { is_enotconn(target) } else { device_of(target).is_ok_and(|d| d == dev) }
 }
 
 /// Lazily detach every mount of live LayrFS connection `(dev, layr:<key>)` — bind/propagated
@@ -1631,7 +1519,7 @@ mod tests {
         assert_eq!(clear_suid_sgid(0o0644), 0o0644);
 
         let t = unix_to_system_time(1_700_000_000, 123_456_789);
-        assert_eq!(system_time_to_unix(t), (1_700_000_000, 123_456_789));
+        assert_eq!(time_parts(t), (1_700_000_000, 123_456_789));
     }
 
     #[test]
@@ -1859,9 +1747,17 @@ mod tests {
         // Unmodified sibling still has mtime <= baseline.
         assert!(fs::metadata(mnt_a.join(".env.secret")).unwrap().mtime() <= baseline);
 
-        // Editing README.md in line-b triggers shared O(dirty) OverlapRegistry radar!
+        // Editing README.md in line-b notifies the shared OverlapRegistry listener, and the
+        // O(dirty) radar names both lines.
+        let (tx, rx) = std::sync::mpsc::channel();
+        hub.overlap_registry().set_dirty_listener(Some(Arc::new(move |line, path, _| {
+            let _ = tx.send((line.to_owned(), path.to_owned()));
+        })));
         fs::write(mnt_b.join("README.md"), b"modified in line-b\n").unwrap();
-        assert_eq!(hub.overlap_registry().lines_for_path("README.md", None), vec!["line-a", "line-b"]);
+        hub.overlap_registry().set_dirty_listener(None);
+        assert!(rx.try_iter().any(|event| event == ("line-b".to_owned(), "README.md".to_owned())));
+        let lines = ["line-a", "line-b"].map(|name| (name.to_owned(), hub.get_line(name).unwrap()));
+        assert_eq!(layr_vfs_core::overlap::collect_line_who_else(lines, "README.md").1, ["line-a", "line-b"]);
 
         // fsmonitor_since tracks dirty changes in O(dirty).
         let (_tok1, changed) = hub.fsmonitor_since("line-a", tok0).unwrap();
@@ -2388,8 +2284,8 @@ mod tests {
         );
         assert!(matches!(vfs.lookup(ROOT_INO, "README.md"), Err(VfsError::Stale)));
 
-        // Mount a replacement under the same name, mark a dirty file, then drop the old `Arc<LineVfs>`:
-        // dropping the old VFS must NOT unregister the replacement from `OverlapRegistry`!
+        // Mount a replacement under the same name, then drop the old `Arc<LineVfs>`: the
+        // replacement must still notify the `OverlapRegistry` listener.
         let cfg2 = LineConfig::new(
             "busy-line",
             dir.join("state/busy2"),
@@ -2400,12 +2296,14 @@ mod tests {
         );
         let vfs2 = Arc::new(LineVfs::open(cfg2).unwrap());
         hub.mount_line("busy-line", vfs2, FuseMountConfig::new(&mnt)).unwrap();
-        fs::write(mnt.join("new.txt"), b"replacement\n").unwrap();
         drop(vfs);
-        assert_eq!(
-            hub.overlap_registry().lines_for_path("new.txt", None),
-            vec!["busy-line".to_string()]
-        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        hub.overlap_registry().set_dirty_listener(Some(Arc::new(move |line, path, _| {
+            let _ = tx.send((line.to_owned(), path.to_owned()));
+        })));
+        fs::write(mnt.join("new.txt"), b"replacement\n").unwrap();
+        hub.overlap_registry().set_dirty_listener(None);
+        assert!(rx.try_iter().any(|event| event == ("busy-line".to_owned(), "new.txt".to_owned())));
         hub.unmount_line("busy-line").unwrap();
 
         let _ = holder.kill();

@@ -10,7 +10,6 @@ name = "layr_vfs_fskit"
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
-anyhow.workspace = true
 layr-objects.workspace = true
 layr-vfs-core.workspace = true
 libc.workspace = true

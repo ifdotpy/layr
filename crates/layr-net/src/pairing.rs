@@ -7,6 +7,8 @@
 
 use crate::peer::{decode_box_public, derive_peer_id, register_peer_in_home};
 use crate::protocol::{block_on_net, build_http_client};
+use crate::remote::{cloud_base_url, peer_base_url};
+use crate::util::project_db_path;
 use anyhow::{bail, Context, Result};
 use layr_core::{
     now_unix, CacheSyncPolicy, GlobalConfig, LayerVisibility, PeerRecord, RemotePolicyConfig, Repo,
@@ -29,14 +31,8 @@ pub fn caps_for_role(role: &str) -> Result<Vec<String>> {
     match role.trim().to_ascii_lowercase().as_str() {
         "reader" => Ok(vec!["read".to_string()]),
         "contributor" => Ok(vec!["read".to_string(), "write".to_string()]),
-        "admin" => Ok(vec![
-            "read".to_string(),
-            "write".to_string(),
-            "run".to_string(),
-        ]),
-        other => bail!(
-            "unknown pairing role '{other}' (expected 'reader', 'contributor', or 'admin')"
-        ),
+        "admin" => Ok(vec!["read".to_string(), "write".to_string(), "run".to_string()]),
+        other => bail!("unknown pairing role '{other}' (expected 'reader', 'contributor', or 'admin')"),
     }
 }
 
@@ -170,6 +166,7 @@ impl PeerPairState {
     }
 
     /// Returns `true` if this single-use code has already been consumed.
+    #[cfg(test)]
     pub fn is_consumed(&self) -> bool {
         self.inner.lock().expect("pair state poisoned").consumed_by.is_some()
     }
@@ -306,7 +303,7 @@ pub fn handle_pair_request(
     // 4. Target projects on server + peer registration.
     let target_projects: Vec<String> = if let Some(p) = grant.project.as_deref() {
         vec![p.to_string()]
-    } else if let Some(p) = req.project.as_deref() && home.join("projects").join(p).join("meta.sqlite").is_file() {
+    } else if let Some(p) = req.project.as_deref() && project_db_path(home, p).is_file() {
         vec![p.to_string()]
     } else {
         Repo::list_projects(home).unwrap_or_default()
@@ -347,19 +344,9 @@ pub fn handle_pair_request(
 pub(crate) fn normalize_pair_addr(addr: &str) -> (String, String) {
     let trimmed = addr.trim().trim_end_matches('/');
     if let Some(rest) = trimmed.strip_prefix("peer://") {
-        let http_url = if rest.starts_with("http://") || rest.starts_with("https://") {
-            rest.to_string()
-        } else {
-            format!("http://{rest}")
-        };
-        (http_url, format!("peer://{}", rest.trim_start_matches("http://")))
+        (peer_base_url(rest), format!("peer://{}", rest.trim_start_matches("http://")))
     } else if let Some(rest) = trimmed.strip_prefix("layr://") {
-        let http_url = if rest.starts_with("127.0.0.1") || rest.starts_with("localhost") {
-            format!("http://{rest}")
-        } else {
-            format!("https://{rest}")
-        };
-        (http_url, format!("layr://{rest}"))
+        (cloud_base_url(rest), format!("layr://{rest}"))
     } else if let Some(rest) = trimmed.strip_prefix("http://") {
         (trimmed.to_string(), format!("peer://{rest}"))
     } else if trimmed.starts_with("https://") {
@@ -381,20 +368,9 @@ pub fn pair_with_peer(
     code: &str,
     requested_layers: Vec<String>,
 ) -> Result<PairOutcome> {
-    let home = home.as_ref().to_path_buf();
-    let project_owned = project_opt.map(str::to_string);
-    let addr_owned = addr.to_string();
-    let code_owned = code.to_string();
-    block_on_net(async move {
-        pair_with_peer_async(
-            &home,
-            project_owned.as_deref(),
-            &addr_owned,
-            &code_owned,
-            requested_layers,
-        )
-        .await
-    })
+    let (home, project) = (home.as_ref().to_path_buf(), project_opt.map(str::to_string));
+    let (addr, code) = (addr.to_string(), code.to_string());
+    block_on_net(async move { pair_with_peer_async(&home, project.as_deref(), &addr, &code, requested_layers).await })
 }
 
 /// Async version of `pair_with_peer` for async callers and tests.
@@ -456,16 +432,8 @@ pub async fn pair_with_peer_async(
 
         let target_proj = project_opt.unwrap_or(&gl.project);
         if !target_proj.is_empty() {
-            let repo = if home
-                .join("projects")
-                .join(target_proj)
-                .join("meta.sqlite")
-                .is_file()
-            {
-                Repo::open(home, target_proj)?
-            } else {
-                Repo::init(home, target_proj)?
-            };
+            let exists = project_db_path(home, target_proj).is_file();
+            let repo = if exists { Repo::open(home, target_proj)? } else { Repo::init(home, target_proj)? };
             upsert_wrapped_layer(&repo, gl)?;
         }
         layers_allowed.insert(gl.layer_name.clone());

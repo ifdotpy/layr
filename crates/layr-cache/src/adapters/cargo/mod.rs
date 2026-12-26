@@ -8,7 +8,7 @@ mod watch;
 
 use bin_dep::{cargo_binary_dep_hits, relocate_cargo_binary_dep};
 use env_dep::{relocate_dep_info_file, relocation_pairs, replace_pairs, DepRelocate};
-use watch::{collect_cargo_unit_roots, fingerprint_json_hits, WatchCtx};
+use watch::{collect_cargo_unit_roots, fingerprint_json_hits, DirHits, WatchCtx};
 
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
@@ -126,18 +126,7 @@ impl CacheAdapter for CargoAdapter {
     fn needs_workspace(&self) -> bool { true }
 
     fn is_build_active(&self, cache_dir: &Path) -> bool {
-        let lock_path = cache_dir.join(".cargo-lock");
-        match layr_objects::fsutil::lstat_opt(&lock_path) {
-            Ok(None) => return false,
-            Ok(Some(meta)) if !meta.is_file() => return true,
-            Err(_) => return true,
-            Ok(Some(_)) => {}
-        }
-        match layr_objects::fsutil::opt_io(layr_objects::fsutil::open_nofollow(&lock_path, true, false)) {
-            Ok(Some(f)) => !f.metadata().is_ok_and(|m| m.is_file()) || f.try_lock().is_err(),
-            Ok(None) => false,
-            Err(_) => true,
-        }
+        crate::cache_common::open_lock_file(&cache_dir.join(".cargo-lock"), true).map_or(true, |lock| lock.is_some_and(|f| f.try_lock().is_err()))
     }
 
     fn name(&self) -> &'static str {
@@ -179,51 +168,35 @@ impl CacheAdapter for CargoAdapter {
                 oldest.fetch_min(secs, Ordering::Relaxed);
                 has_comparison.store(true, Ordering::Relaxed);
             }
-            match kind {
-                CargoFileKind::DepInfo => {
-                    match relocate_dep_info_file(path, &pairs)? {
-                        Ok(DepRelocate::Unchanged) => {}
-                        Ok(DepRelocate::Rewritten) => { rewritten.fetch_add(1, Ordering::Relaxed); }
-                        Ok(DepRelocate::StaleEnvDep { rewritten: rw }) => {
-                            if rw { rewritten.fetch_add(1, Ordering::Relaxed); }
-                            stale_env_deps.lock().unwrap_or_else(|e| e.into_inner()).push(path.clone());
-                        }
-                        Err(problem) => broken.lock().unwrap_or_else(|e| e.into_inner()).push((path.clone(), *kind, problem)),
+            let corrupt = |problem: String| {
+                broken.lock().unwrap_or_else(|e| e.into_inner()).push((path.clone(), *kind, problem));
+                false
+            };
+            let changed = match kind {
+                CargoFileKind::DepInfo => match relocate_dep_info_file(path, &pairs)? {
+                    Ok(DepRelocate::Unchanged) => false,
+                    Ok(DepRelocate::Rewritten) => true,
+                    Ok(DepRelocate::StaleEnvDep { rewritten }) => {
+                        stale_env_deps.lock().unwrap_or_else(|e| e.into_inner()).push(path.clone());
+                        rewritten
                     }
-                }
-                CargoFileKind::FingerprintJson => {
-                    if relocate_fingerprint_json(path, &pairs)? {
-                        rewritten.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                CargoFileKind::TrimPathsJson => {
-                    if relocate_trim_paths_json(path, &pairs)? {
-                        rewritten.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                CargoFileKind::RootOutput => {
-                    if relocate_plain_path_file(path, &pairs)? {
-                        rewritten.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
+                    Err(problem) => corrupt(problem),
+                },
+                CargoFileKind::FingerprintJson => relocate_fingerprint_json(path, &pairs)?,
+                CargoFileKind::TrimPathsJson => relocate_trim_paths_json(path, &pairs)?,
+                CargoFileKind::RootOutput => relocate_plain_path_file(path, &pairs)?,
                 CargoFileKind::StaleBuildCache => {
-                    let removed = !pairs.is_empty()
+                    !pairs.is_empty()
                         && fs::read_to_string(path).ok().is_some_and(|t| {
                             pairs.iter().any(|(old, _)| t.contains(old.as_str())) && fs::remove_file(path).is_ok()
-                        });
-                    if removed { rewritten.fetch_add(1, Ordering::Relaxed); }
+                        })
                 }
-                CargoFileKind::Timestamp => {
-                    if !pairs.is_empty() && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("dep-")) {
-                        match relocate_cargo_binary_dep(path, &pairs)? {
-                            Ok(true) => { rewritten.fetch_add(1, Ordering::Relaxed); }
-                            Ok(false) => {}
-                            Err(problem) => broken.lock().unwrap_or_else(|e| e.into_inner()).push((path.clone(), *kind, problem)),
-                        }
-                    }
+                CargoFileKind::Timestamp if !pairs.is_empty() && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("dep-")) => {
+                    relocate_cargo_binary_dep(path, &pairs)?.unwrap_or_else(corrupt)
                 }
-                CargoFileKind::Artifact | CargoFileKind::Entry | CargoFileKind::Ignored => {}
-            }
+                CargoFileKind::Timestamp | CargoFileKind::Artifact | CargoFileKind::Entry | CargoFileKind::Ignored => false,
+            };
+            if changed { rewritten.fetch_add(1, Ordering::Relaxed); }
             Ok(())
         })?;
 
@@ -235,8 +208,9 @@ impl CacheAdapter for CargoAdapter {
         let fp_map = (!broken.is_empty() || !stale_env_deps.is_empty()).then(|| index_classic_fingerprints(&work));
         let mut invalidated = HashSet::new();
         let mut corrupt_details = Vec::new();
+        let shown = |path: &Path| path.strip_prefix(&ctx.cache_dir).unwrap_or(path).display().to_string();
         for (path, kind, problem) in broken {
-            let file = path.strip_prefix(&ctx.cache_dir).unwrap_or(&path).display().to_string();
+            let file = shown(&path);
             let units = if kind == CargoFileKind::Timestamp {
                 path.parent().filter(|p| p.starts_with(&ctx.cache_dir)).map(|p| vec![p.to_path_buf()]).unwrap_or_default()
             } else {
@@ -262,14 +236,11 @@ impl CacheAdapter for CargoAdapter {
         for path in stale_env_deps {
             let units = cargo_unit_fingerprints(&ctx.cache_dir, &path, fp_map.as_ref().unwrap());
             if units.is_empty() && is_unit_dep_info_path(&path) {
-                let file = path.strip_prefix(&ctx.cache_dir).unwrap_or(&path).display().to_string();
-                let unmappable_unit_dep = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str())
-                    == Some("deps")
-                    && path.file_stem().and_then(|s| s.to_str()).and_then(split_cargo_unit_hash).is_none();
-                if unmappable_unit_dep {
+                let file = shown(&path);
+                if path.parent().and_then(Path::file_name).is_some_and(|n| n == "deps") && file_unit_hash(&path).is_none() {
                     bail!("cannot map Cargo unit dep-info {file} with compile-time env-dep referencing old root");
                 }
-                if !unit_already_invalidated(&path, &invalidated) {
+                if !unit_fingerprint_dir(&path).is_some_and(|unit| invalidated.contains(&unit)) {
                     warnings.push(format!("left {file} unmapped: compile-time env-dep referencing old root (no matching fingerprint dir)"));
                 }
                 continue;
@@ -325,51 +296,47 @@ impl CacheAdapter for CargoAdapter {
         );
         let fp_by_profile_hash = index_classic_fingerprints(&work);
         let unit_roots = collect_cargo_unit_roots(&wctx, &ctx.cache_dir, &work, &fp_by_profile_hash);
-        let mut dir_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
+        let mut dir_cache = DirHits::new();
         let mut checked_deps = 0usize;
         let mut hits: Vec<(Vec<PathBuf>, String, String, bool)> = Vec::new();
         for (path, kind) in &work {
             let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let unit_pkg = unit_pkg_and_hash_from_fingerprint(path).map(|(p, _)| p);
             let unit_root = path.parent().and_then(|d| unit_roots.get(d));
-            match kind {
+            // A build script's own unit, with the compiled units of its package: updated `cargo:rustc-env`
+            // and cfg outputs must be rebuilt on the very first build.
+            let own_units = |build_script: bool| {
+                let mut units: Vec<PathBuf> = path.parent().into_iter().map(Path::to_path_buf).collect();
+                if build_script && let Some((pkg, _)) = unit_pkg_and_hash_from_fingerprint(path) {
+                    units.extend(package_fingerprint_dirs(&ctx.cache_dir, path, &pkg));
+                }
+                units
+            };
+            // The units to invalidate, the input, and whether the dep-info also names a bumped link's target.
+            let hit = match kind {
                 CargoFileKind::DepInfo => {
                     checked_deps += 1;
                     let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-                    if !unbumpable.is_empty() && let Some(u) = dep_info_hits(&text, &ctx.new_root, &new_prefix, old_prefix.as_deref(), ws_rel.as_deref(), unbumpable) {
-                        hits.push((cargo_unit_fingerprints(&ctx.cache_dir, path, &fp_by_profile_hash), path.display().to_string(), u.to_owned(), false));
-                    } else if !bumped_links.is_empty() && let Some(u) = dep_info_hits(&text, &ctx.new_root, &new_prefix, old_prefix.as_deref(), ws_rel.as_deref(), bumped_links) {
-                        let target_in_dep = target_already_in_dep(&ctx.new_root, u, &text, &new_prefix, old_prefix.as_deref(), ws_rel.as_deref());
-                        hits.push((cargo_unit_fingerprints(&ctx.cache_dir, path, &fp_by_profile_hash), path.display().to_string(), u.to_owned(), target_in_dep));
-                    }
+                    let hit = match dep_info_hits(&text, &wctx, unbumpable) {
+                        Some(u) => Some((u, false)),
+                        None => dep_info_hits(&text, &wctx, bumped_links).map(|u| (u, target_already_in_dep(&text, &wctx, u))),
+                    };
+                    hit.map(|(u, target_in_dep)| (cargo_unit_fingerprints(&ctx.cache_dir, path, &fp_by_profile_hash), u.to_owned(), target_in_dep))
                 }
                 CargoFileKind::FingerprintJson => {
                     let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
                     let val: Value = serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
                     let is_run_bs = fname.starts_with("run-build-script-");
-                    if let Some(u) = fingerprint_json_hits(&val, &wctx, unit_root, is_run_bs, &mut dir_cache) {
-                        let mut units = path.parent().map(|p| vec![p.to_path_buf()]).unwrap_or_default();
-                        // Invalidating a build-script run unit must also invalidate its package's compiled units
-                        // so updated `cargo:rustc-env` / cfg outputs are rebuilt on the very first build.
-                        if is_run_bs && let Some(pkg) = unit_pkg.as_deref() {
-                            units.extend(package_fingerprint_dirs(&ctx.cache_dir, path, pkg));
-                        }
-                        hits.push((units, path.display().to_string(), u, false));
-                    }
+                    fingerprint_json_hits(&val, &wctx, unit_root, is_run_bs, &mut dir_cache).map(|u| (own_units(is_run_bs), u, false))
                 }
                 CargoFileKind::Timestamp if fname.starts_with("dep-") => {
                     checked_deps += 1;
                     let data = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-                    if let Some(u) = cargo_binary_dep_hits(&data, &wctx, unit_root, &mut dir_cache).unwrap_or_else(|_| Some(all_links[0].clone())) {
-                        let mut units = path.parent().map(|p| vec![p.to_path_buf()]).unwrap_or_default();
-                        if fname.starts_with("dep-build-script-") && let Some(pkg) = unit_pkg.as_deref() {
-                            units.extend(package_fingerprint_dirs(&ctx.cache_dir, path, pkg));
-                        }
-                        hits.push((units, path.display().to_string(), u, false));
-                    }
+                    cargo_binary_dep_hits(&data, &wctx, unit_root, &mut dir_cache).unwrap_or_else(|_| Some(all_links[0].clone()))
+                        .map(|u| (own_units(fname.starts_with("dep-build-script-")), u, false))
                 }
-                _ => {}
-            }
+                _ => None,
+            };
+            if let Some((units, input, target_in_dep)) = hit { hits.push((units, path.display().to_string(), input, target_in_dep)); }
         }
         if checked_deps == 0 && !unbumpable.is_empty() {
             bail!(MtimeUnavailable(format!("cannot verify unbumpable input '{}' without Cargo dep-info", unbumpable[0])));
@@ -498,6 +465,9 @@ pub(super) fn split_cargo_unit_hash(name: &str) -> Option<(&str, &str)> {
     (!prefix.is_empty() && is_cargo_unit_hash(hash)).then_some((prefix, hash))
 }
 
+/// The unit hash in the name of a file such as `deps/<crate>-<hash>.d`.
+fn file_unit_hash(path: &Path) -> Option<&str> { split_cargo_unit_hash(path.file_stem()?.to_str()?).map(|(_, hash)| hash) }
+
 fn is_classic_unit(dir: &Path) -> bool {
     dir.file_name().and_then(|n| n.to_str()).and_then(split_cargo_unit_hash).is_some()
 }
@@ -556,23 +526,29 @@ fn is_unit_dep_info_path(path: &Path) -> bool {
     let Some(parent) = path.parent() else { return false };
     let Some(parent_name) = parent.file_name().and_then(|n| n.to_str()) else { return false };
     if matches!(parent_name, "out" | "deps") { return true; }
-    if parent_name == "examples" {
-        return path.file_stem().and_then(|s| s.to_str()).and_then(split_cargo_unit_hash).is_some();
-    }
+    if parent_name == "examples" { return file_unit_hash(path).is_some(); }
     parent.parent().and_then(|g| g.file_name()).is_some_and(|n| n == "build") && is_classic_unit(parent)
 }
 
-fn unit_already_invalidated(path: &Path, invalidated: &HashSet<PathBuf>) -> bool {
-    let Some(parent) = path.parent() else { return false };
-    let Some(parent_name) = parent.file_name().and_then(|n| n.to_str()) else { return false };
-    if parent_name == "out" {
-        return parent.parent().is_some_and(|p| invalidated.contains(&p.join("fingerprint")));
-    }
-    let Some(grandparent) = parent.parent() else { return false };
-    if grandparent.file_name().is_some_and(|n| n == "build") && is_classic_unit(parent) {
-        return grandparent.parent().is_some_and(|p| invalidated.contains(&p.join(".fingerprint").join(parent_name)));
-    }
-    false
+/// The fingerprint directory that the place of the dep-info file `path` names, whether it exists or not.
+fn unit_fingerprint_dir(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let parent_name = parent.file_name()?.to_str()?;
+    let grandparent = parent.parent()?;
+    // Cargo 1.100+: build/<pkg>/<hash>/out/<crate>-<hash>.d
+    if parent_name == "out" { return Some(grandparent.join("fingerprint")); }
+    // Classic: build/<pkg>-<hash>/<script>-<hash>.d shares its unit name with .fingerprint/.
+    if grandparent.file_name()? != "build" || !is_classic_unit(parent) { return None; }
+    Some(grandparent.parent()?.join(".fingerprint").join(parent_name))
+}
+
+/// Every classic fingerprint directory with the hash in `deps/<crate>-<hash>.d` or
+/// `examples/<name>-<hash>.d`; `None` for any other path.
+fn units_by_hash<'m>(path: &Path, fp_by_profile_hash: &'m HashMap<(PathBuf, String), Vec<PathBuf>>) -> Option<&'m [PathBuf]> {
+    let parent = path.parent()?;
+    if !matches!(parent.file_name()?.to_str()?, "deps" | "examples") { return None; }
+    let key = (parent.parent()?.to_path_buf(), file_unit_hash(path)?.to_owned());
+    Some(fp_by_profile_hash.get(&key).map_or(&[], Vec::as_slice))
 }
 
 /// The single fingerprint directory of a 1-to-1 unit dep-info file (`out/*.d`,
@@ -581,27 +557,11 @@ fn unit_already_invalidated(path: &Path, invalidated: &HashSet<PathBuf>) -> bool
 pub(super) fn unit_dep_fingerprint_dir_with_map(
     cache_dir: &Path, path: &Path, fp_by_profile_hash: &HashMap<(PathBuf, String), Vec<PathBuf>>,
 ) -> Option<PathBuf> {
-    let parent = path.parent()?;
-    let parent_name = parent.file_name()?.to_str()?;
-    // Cargo 1.100+: build/<pkg>/<hash>/out/<crate>-<hash>.d
-    if parent_name == "out" {
-        return parent.parent().map(|p| p.join("fingerprint")).filter(|p| p.is_dir() && p.starts_with(cache_dir));
+    if let Some(unit) = unit_fingerprint_dir(path) { return Some(unit).filter(|p| p.is_dir() && p.starts_with(cache_dir)); }
+    match units_by_hash(path, fp_by_profile_hash)? {
+        [unit] if unit.starts_with(cache_dir) => Some(unit.clone()),
+        _ => None,
     }
-    let grandparent = parent.parent()?;
-    // Classic: build/<pkg>-<hash>/<script>-<hash>.d shares its unit name with .fingerprint/.
-    if grandparent.file_name().is_some_and(|n| n == "build") && is_classic_unit(parent) {
-        return grandparent.parent().map(|p| p.join(".fingerprint").join(parent_name)).filter(|p| p.is_dir() && p.starts_with(cache_dir));
-    }
-    // Classic: deps/<crate>-<hash>.d and examples/<name>-<hash>.d (unique 1-to-1 match only).
-    if matches!(parent_name, "deps" | "examples")
-        && let Some((_, hash)) = path.file_stem().and_then(|s| s.to_str()).and_then(split_cargo_unit_hash)
-    {
-        return fp_by_profile_hash.get(&(grandparent.to_path_buf(), hash.to_owned()))
-            .filter(|v| v.len() == 1)
-            .and_then(|v| v.first().cloned())
-            .filter(|u| u.starts_with(cache_dir));
-    }
-    None
 }
 
 /// The fingerprint directory(ies) of the Cargo unit(s) that wrote the dep-info file `path`.
@@ -610,27 +570,14 @@ fn cargo_unit_fingerprints(
     cache_dir: &Path, path: &Path, fp_by_profile_hash: &HashMap<(PathBuf, String), Vec<PathBuf>>,
 ) -> Vec<PathBuf> {
     if let Some(unit) = unit_dep_fingerprint_dir_with_map(cache_dir, path, fp_by_profile_hash) { return vec![unit]; }
-    let Some(parent) = path.parent() else { return Vec::new() };
     // Classic deps/examples hash collision: invalidate every colliding `.fingerprint/*-<hash>` dir.
-    if let Some(parent_name) = parent.file_name().and_then(|n| n.to_str())
-        && matches!(parent_name, "deps" | "examples")
-        && let Some(grandparent) = parent.parent()
-        && let Some((_, hash)) = path.file_stem().and_then(|s| s.to_str()).and_then(split_cargo_unit_hash)
-    {
-        return fp_by_profile_hash.get(&(grandparent.to_path_buf(), hash.to_owned()))
-            .map(|v| v.iter().filter(|u| u.starts_with(cache_dir)).cloned().collect())
-            .unwrap_or_default();
+    if let Some(units) = units_by_hash(path, fp_by_profile_hash) {
+        return units.iter().filter(|u| u.starts_with(cache_dir)).cloned().collect();
     }
     if is_unit_dep_info_path(path) { return Vec::new(); }
     // Aggregate profile dep-info `<profile>/lib<crate>.d` or `<profile>/<bin>.d`: map to matching units.
-    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-        let mut found = package_fingerprint_dirs_in(cache_dir, parent, &stem.replace('-', "_"));
-        if let Some(stripped) = stem.strip_prefix("lib") {
-            found.extend(package_fingerprint_dirs_in(cache_dir, parent, &stripped.replace('-', "_")));
-        }
-        return found;
-    }
-    Vec::new()
+    let (Some(parent), Some(stem)) = (path.parent(), path.file_stem().and_then(|s| s.to_str())) else { return Vec::new() };
+    [Some(stem), stem.strip_prefix("lib")].into_iter().flatten().flat_map(|pkg| package_fingerprint_dirs_in(cache_dir, parent, pkg)).collect()
 }
 
 pub(super) fn read_with_mtime(path: &Path) -> Result<(Vec<u8>, SystemTime)> {
@@ -719,20 +666,21 @@ pub(super) fn cargo_workspace_rel(root: &Path, cache_rel_path: &str) -> Option<S
     None
 }
 
-fn dep_info_hits<'a>(text: &str, root: &Path, new_prefix: &str, old_prefix: Option<&str>, ws_rel: Option<&str>, unbumpable: &'a [String]) -> Option<&'a str> {
+fn dep_info_hits<'a>(text: &str, wctx: &WatchCtx<'_>, unbumpable: &'a [String]) -> Option<&'a str> {
+    if unbumpable.is_empty() { return None; }
     let mut matched = None;
     for_each_makefile_prereq(text, false, false, |tok| {
-        matched = dep_matches_unbumpable(tok, root, new_prefix, old_prefix, ws_rel, unbumpable, false);
+        matched = dep_matches_unbumpable(tok, wctx.root, wctx.new_prefix, wctx.old_prefix, wctx.ws_rel, unbumpable, false);
         matched.is_some()
     });
     matched
 }
 
-fn target_already_in_dep(root: &Path, link_rel: &str, text: &str, new_prefix: &str, old_prefix: Option<&str>, ws_rel: Option<&str>) -> bool {
-    let Ok(raw) = fs::read_link(root.join(link_rel)) else { return false; };
+fn target_already_in_dep(text: &str, wctx: &WatchCtx<'_>, link_rel: &str) -> bool {
+    let Ok(raw) = fs::read_link(wctx.root.join(link_rel)) else { return false; };
     let base = Path::new(link_rel).parent().unwrap_or(Path::new("")).join(raw);
     let Some(rel) = layr_objects::fsutil::normalize_rel_path(&base, true) else { return false; };
-    dep_info_hits(text, root, new_prefix, old_prefix, ws_rel, &[rel]).is_some()
+    dep_info_hits(text, wctx, &[rel]).is_some()
 }
 
 pub(super) fn unit_pkg_and_hash_from_fingerprint(path: &Path) -> Option<(String, String)> {
@@ -763,25 +711,14 @@ fn package_fingerprint_dirs_in(cache_dir: &Path, profile: &Path, pkg: &str) -> V
     let norm = |s: &str| s.replace('-', "_");
     let want = norm(pkg);
     let mut found = Vec::new();
-    if let Ok(rd) = fs::read_dir(profile.join("build")) {
-        for entry in rd.flatten() {
-            if norm(&entry.file_name().to_string_lossy()) == want && let Ok(hashes) = fs::read_dir(entry.path()) {
-                for h in hashes.flatten() {
-                    let fp = h.path().join("fingerprint");
-                    if fp.is_dir() && fp.starts_with(cache_dir) { found.push(fp); }
-                }
-            }
-        }
+    let entries = |dir: PathBuf| fs::read_dir(dir).into_iter().flatten().flatten();
+    for entry in entries(profile.join("build")) {
+        if norm(&entry.file_name().to_string_lossy()) == want { found.extend(entries(entry.path()).map(|h| h.path().join("fingerprint"))); }
     }
-    if let Ok(rd) = fs::read_dir(profile.join(".fingerprint")) {
-        for entry in rd.flatten() {
-            if let Some((p, _)) = split_cargo_unit_hash(&entry.file_name().to_string_lossy()) && norm(p) == want && entry.path().is_dir() && entry.path().starts_with(cache_dir) {
-                found.push(entry.path());
-            }
-        }
+    for entry in entries(profile.join(".fingerprint")) {
+        if split_cargo_unit_hash(&entry.file_name().to_string_lossy()).is_some_and(|(p, _)| norm(p) == want) { found.push(entry.path()); }
     }
+    found.retain(|dir| dir.is_dir() && dir.starts_with(cache_dir));
     found
 }
-
-// Cargo binary dep-info helpers live in `bin_dep.rs`; package-root & watch helpers live in `watch.rs`.
 

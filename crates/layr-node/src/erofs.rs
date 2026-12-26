@@ -15,10 +15,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-
-#[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 pub const EROFS_SUPER_MAGIC_V1: u32 = 0xE0F5_E1E2;
 pub const EROFS_SUPER_OFFSET: usize = 1024;
@@ -132,14 +130,7 @@ impl FsNode {
         }
     }
 
-    fn blocks_needed(&self) -> u32 {
-        let sz = self.size();
-        if sz == 0 {
-            0
-        } else {
-            sz.div_ceil(EROFS_BLOCK_SIZE as u64) as u32
-        }
-    }
+    fn blocks_needed(&self) -> u32 { self.size().div_ceil(EROFS_BLOCK_SIZE as u64) as u32 }
 }
 
 /// Compile `dir` into an uncompressed EROFS v1 image streamed into fixed-size content-addressed
@@ -289,8 +280,7 @@ pub(crate) fn build_mapped_tree(
         }
     }
     if !inode_buf.is_empty() {
-        let pad = (EROFS_BLOCK_SIZE - (inode_buf.len() % EROFS_BLOCK_SIZE)) % EROFS_BLOCK_SIZE;
-        inode_buf.resize(inode_buf.len() + pad, 0);
+        inode_buf.resize(inode_buf.len().next_multiple_of(EROFS_BLOCK_SIZE), 0);
         chunker.write_aligned(&inode_buf)?;
     }
 
@@ -303,14 +293,11 @@ pub(crate) fn build_mapped_tree(
     let mut copy_buf = vec![0u8; chunk_size];
     for &(_tier, idx) in &data_indices {
         match &nodes[idx].payload {
-            NodePayload::Dir { .. } => {}
             NodePayload::Symlink { target } if !target.is_empty() => {
                 let mut padded = target.clone();
-                let pad = (EROFS_BLOCK_SIZE - (padded.len() % EROFS_BLOCK_SIZE)) % EROFS_BLOCK_SIZE;
-                padded.resize(padded.len() + pad, 0);
+                padded.resize(padded.len().next_multiple_of(EROFS_BLOCK_SIZE), 0);
                 chunker.write_aligned(&padded)?;
             }
-            NodePayload::Symlink { .. } => {}
             NodePayload::File { src_path, size } if *size > 0 => {
                 let mut f = File::open(src_path).with_context(|| format!("open {} for EROFS stream", src_path.display()))?;
                 let mut remaining = *size;
@@ -318,12 +305,12 @@ pub(crate) fn build_mapped_tree(
                     let to_read = (remaining as usize).min(copy_buf.len());
                     read_exact_or_zero(&mut f, &mut copy_buf[..to_read])?;
                     remaining -= to_read as u64;
-                    let pad = (EROFS_BLOCK_SIZE - (to_read % EROFS_BLOCK_SIZE)) % EROFS_BLOCK_SIZE;
-                    copy_buf[to_read..to_read + pad].fill(0);
-                    chunker.write_aligned(&copy_buf[..to_read + pad])?;
+                    let padded_len = to_read.next_multiple_of(EROFS_BLOCK_SIZE);
+                    copy_buf[to_read..padded_len].fill(0);
+                    chunker.write_aligned(&copy_buf[..padded_len])?;
                 }
             }
-            NodePayload::File { .. } => {}
+            _ => {}
         }
     }
 
@@ -425,25 +412,7 @@ fn file_hotness_tier(
 }
 
 fn is_mtime_at_or_before(meta: &fs::Metadata, cutoff_secs: i64) -> bool {
-    #[cfg(unix)]
-    {
-        let secs = meta.mtime();
-        let nsec = meta.mtime_nsec();
-        secs < cutoff_secs || (secs == cutoff_secs && nsec == 0)
-    }
-    #[cfg(not(unix))]
-    {
-        match meta.modified() {
-            Ok(modified) => match modified.duration_since(std::time::UNIX_EPOCH) {
-                Ok(dur) => {
-                    let secs = dur.as_secs() as i64;
-                    secs < cutoff_secs || (secs == cutoff_secs && dur.subsec_nanos() == 0)
-                }
-                Err(_) => cutoff_secs >= 0,
-            },
-            Err(_) => false,
-        }
-    }
+    (meta.mtime(), meta.mtime_nsec()) <= (cutoff_secs, 0)
 }
 
 impl FsNode {
@@ -482,10 +451,7 @@ fn walk_dir_recursive(
         }
         let Ok(meta) = fs::symlink_metadata(&path) else { continue; };
         let ft = meta.file_type();
-        #[cfg(unix)]
         let perm = (meta.permissions().mode() & 0o7777) as u16;
-        #[cfg(not(unix))]
-        let perm = if ft.is_dir() { 0o755 } else { 0o644 };
 
         let idx = nodes.len();
         if ft.is_symlink() {
@@ -519,75 +485,54 @@ fn encode_erofs_dir_blocks(entries: &[(&[u8], u64, u8)]) -> Result<(Vec<Vec<u8>>
     let mut cur_entries: Vec<(&[u8], u64, u8)> = Vec::new();
     let mut cur_names_len: usize = 0;
 
-    let flush_block = |items: &[(&[u8], u64, u8)]| -> (Vec<u8>, usize) {
+    let encode_block = |items: &[(&[u8], u64, u8)]| -> (Vec<u8>, usize) {
         let mut blk = vec![0u8; EROFS_BLOCK_SIZE];
-        let header_bytes = items.len() * EROFS_DIRENT_SIZE;
-        let mut name_off = header_bytes;
-        for (i, (name, nid, ftype)) in items.iter().enumerate() {
-            let off = i * EROFS_DIRENT_SIZE;
+        let mut name_off = items.len() * EROFS_DIRENT_SIZE;
+        for (dirent, (name, nid, ftype)) in items.iter().enumerate() {
+            let off = dirent * EROFS_DIRENT_SIZE;
             blk[off..off + 8].copy_from_slice(&nid.to_le_bytes());
             blk[off + 8..off + 10].copy_from_slice(&(name_off as u16).to_le_bytes());
             blk[off + 10] = *ftype;
-            blk[off + 11] = 0;
             blk[name_off..name_off + name.len()].copy_from_slice(name);
             name_off += name.len();
         }
         (blk, name_off)
     };
 
-    let mut last_used = 0usize;
     for &(name, nid, ftype) in entries {
         if EROFS_DIRENT_SIZE + name.len() > EROFS_BLOCK_SIZE {
             bail!("filename too long for EROFS block: {}", String::from_utf8_lossy(name));
         }
         let next_total = (cur_entries.len() + 1) * EROFS_DIRENT_SIZE + cur_names_len + name.len();
         if next_total > EROFS_BLOCK_SIZE && !cur_entries.is_empty() {
-            let (blk, _) = flush_block(&cur_entries);
-            blocks.push(blk);
+            blocks.push(encode_block(&cur_entries).0);
             cur_entries.clear();
             cur_names_len = 0;
         }
         cur_entries.push((name, nid, ftype));
         cur_names_len += name.len();
     }
-    if !cur_entries.is_empty() {
-        let (blk, used) = flush_block(&cur_entries);
-        last_used = used;
-        blocks.push(blk);
-    }
-
-    let dir_size = if blocks.is_empty() {
-        0
-    } else {
-        ((blocks.len() - 1) as u64) * (EROFS_BLOCK_SIZE as u64) + (last_used as u64)
-    };
+    if cur_entries.is_empty() { return Ok((blocks, 0)); }
+    let (last_block, last_used) = encode_block(&cur_entries);
+    let dir_size = (blocks.len() * EROFS_BLOCK_SIZE + last_used) as u64;
+    blocks.push(last_block);
     Ok((blocks, dir_size))
 }
 
-fn encode_superblock(
-    out: &mut [u8],
-    inos: u64,
-    build_time: u64,
-    blocks: u32,
-    meta_blkaddr: u32,
-) {
+fn encode_superblock(out: &mut [u8], inos: u64, build_time: u64, blocks: u32, meta_blkaddr: u32) {
+    // Every field not written below is zero: checksum, feature_compat, sb_extslots, root_nid,
+    // build_time_nsec, xattr_blkaddr and feature_incompat.
     out.fill(0);
     out[0..4].copy_from_slice(&EROFS_SUPER_MAGIC_V1.to_le_bytes());
-    // checksum = 0, feature_compat = 0
     out[12] = EROFS_BLKSZ_BITS;
-    out[13] = 0; // sb_extslots
-    out[14..16].copy_from_slice(&0u16.to_le_bytes()); // root_nid = 0
     out[16..24].copy_from_slice(&inos.to_le_bytes());
     out[24..32].copy_from_slice(&build_time.to_le_bytes());
-    out[32..36].copy_from_slice(&0u32.to_le_bytes()); // build_time_nsec
     out[36..40].copy_from_slice(&blocks.to_le_bytes());
     out[40..44].copy_from_slice(&meta_blkaddr.to_le_bytes());
-    out[44..48].copy_from_slice(&0u32.to_le_bytes()); // xattr_blkaddr
     let uuid = blake3::hash(&[inos.to_le_bytes(), build_time.to_le_bytes()].concat());
     out[48..64].copy_from_slice(&uuid.as_bytes()[..16]);
     let vol = b"layr-erofs";
     out[64..64 + vol.len()].copy_from_slice(vol);
-    // feature_incompat = 0
 }
 
 fn encode_inode(node: &FsNode, baseline_mtime: u64, out: &mut Vec<u8>) {
@@ -595,37 +540,25 @@ fn encode_inode(node: &FsNode, baseline_mtime: u64, out: &mut Vec<u8>) {
         NodePayload::Dir { subdir_count, .. } => 2 + subdir_count,
         _ => 1,
     };
-    if !node.extended {
-        let mut buf = [0u8; 32];
-        // i_format = 0 (compact version 0, FLAT_PLAIN layout 0)
-        buf[0..2].copy_from_slice(&0u16.to_le_bytes());
-        buf[2..4].copy_from_slice(&0u16.to_le_bytes()); // i_xattr_icount
-        buf[4..6].copy_from_slice(&node.mode.to_le_bytes());
-        buf[6..8].copy_from_slice(&(nlink.min(u16::MAX as u32) as u16).to_le_bytes());
-        buf[8..12].copy_from_slice(&(node.size() as u32).to_le_bytes());
-        buf[12..16].copy_from_slice(&0u32.to_le_bytes());
-        buf[16..20].copy_from_slice(&node.data_blkaddr.to_le_bytes());
-        buf[20..24].copy_from_slice(&node.ino.to_le_bytes());
-        buf[24..26].copy_from_slice(&(node.uid as u16).to_le_bytes());
-        buf[26..28].copy_from_slice(&(node.gid as u16).to_le_bytes());
-        buf[28..32].copy_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&buf);
-    } else {
-        let mut buf = [0u8; 64];
-        // i_format = 1 (extended version 1, FLAT_PLAIN layout 0)
-        buf[0..2].copy_from_slice(&1u16.to_le_bytes());
-        buf[2..4].copy_from_slice(&0u16.to_le_bytes());
-        buf[4..6].copy_from_slice(&node.mode.to_le_bytes());
-        buf[6..8].copy_from_slice(&0u16.to_le_bytes());
+    // Fields shared by both layouts; i_xattr_icount and the FLAT_PLAIN layout bits of i_format stay zero.
+    let mut buf = [0u8; 64];
+    buf[4..6].copy_from_slice(&node.mode.to_le_bytes());
+    buf[16..20].copy_from_slice(&node.data_blkaddr.to_le_bytes());
+    buf[20..24].copy_from_slice(&node.ino.to_le_bytes());
+    if node.extended {
+        buf[0..2].copy_from_slice(&1u16.to_le_bytes()); // i_format = extended version 1
         buf[8..16].copy_from_slice(&node.size().to_le_bytes());
-        buf[16..20].copy_from_slice(&node.data_blkaddr.to_le_bytes());
-        buf[20..24].copy_from_slice(&node.ino.to_le_bytes());
         buf[24..28].copy_from_slice(&node.uid.to_le_bytes());
         buf[28..32].copy_from_slice(&node.gid.to_le_bytes());
         buf[32..40].copy_from_slice(&baseline_mtime.to_le_bytes());
-        buf[40..44].copy_from_slice(&0u32.to_le_bytes());
         buf[44..48].copy_from_slice(&nlink.to_le_bytes());
         out.extend_from_slice(&buf);
+    } else {
+        buf[6..8].copy_from_slice(&(nlink.min(u16::MAX as u32) as u16).to_le_bytes());
+        buf[8..12].copy_from_slice(&(node.size() as u32).to_le_bytes());
+        buf[24..26].copy_from_slice(&(node.uid as u16).to_le_bytes());
+        buf[26..28].copy_from_slice(&(node.gid as u16).to_le_bytes());
+        out.extend_from_slice(&buf[..32]);
     }
 }
 
@@ -672,11 +605,7 @@ impl<'a> ParallelChunkWriter<'a> {
             self.pending_buf.extend_from_slice(&data[..take]);
             data = &data[take..];
             if self.pending_buf.len() == self.chunk_size {
-                let full = std::mem::replace(
-                    &mut self.pending_buf,
-                    Vec::with_capacity(self.chunk_size),
-                );
-                self.batch.push(full);
+                self.batch.push(std::mem::replace(&mut self.pending_buf, Vec::with_capacity(self.chunk_size)));
                 if self.batch.len() >= 64 {
                     self.flush_batch()?;
                 }
@@ -743,104 +672,49 @@ impl<'a> ErofsReader<'a> {
         Ok(&self.img[off..end])
     }
 
-    fn for_each_dirent(
-        &self,
-        size: u64,
-        blk: u32,
-        strict: bool,
-        mut f: impl FnMut(&[u8], u64) -> Result<bool>,
-    ) -> Result<()> {
-        if size == 0 {
-            return Ok(());
-        }
-        if blk == EROFS_NULL_ADDR {
-            if strict {
-                bail!("EROFS directory has null block address for non-empty size {size}");
-            }
-            return Ok(());
-        }
-        let nblks = usize::try_from(size.div_ceil(EROFS_BLOCK_SIZE as u64))
-            .map_err(|_| anyhow!("EROFS directory block count overflow"))?;
-        if strict {
-            let dir_end = (blk as usize)
-                .checked_add(nblks)
-                .and_then(|x| x.checked_mul(EROFS_BLOCK_SIZE))
-                .ok_or_else(|| anyhow!("EROFS directory extent overflow"))?;
-            let min_end = (blk as usize)
-                .checked_mul(EROFS_BLOCK_SIZE)
-                .and_then(|base| base.checked_add(usize::try_from(size).ok()?))
-                .ok_or_else(|| anyhow!("EROFS directory size overflow"))?;
-            if min_end > self.img.len() || dir_end > self.img.len() + EROFS_BLOCK_SIZE {
-                bail!(
-                    "EROFS directory extent ({min_end} bytes) exceeds image size {}",
-                    self.img.len()
-                );
-            }
-        }
-        for b in 0..nblks {
-            let Some(boff) = (blk as usize).checked_add(b).and_then(|x| x.checked_mul(EROFS_BLOCK_SIZE)) else {
-                if strict {
-                    bail!("EROFS directory block offset overflow");
-                }
+    /// Inode `nid`, or an error naming it when it lies outside the image.
+    fn inode(&self, nid: u64) -> Result<(u16, u64, u32)> {
+        self.read_inode(nid).ok_or_else(|| anyhow!("inode {nid} out of bounds"))
+    }
+
+    /// Visit `(name, nid)` of every dirent until `f` returns `false`. `strict` rejects a malformed
+    /// directory; otherwise a truncated or damaged one yields the entries that are still readable.
+    fn for_each_dirent(&self, size: u64, blk: u32, strict: bool, mut f: impl FnMut(&[u8], u64) -> Result<bool>) -> Result<()> {
+        if strict { self.checked_slice(blk, size)?; }
+        if blk == EROFS_NULL_ADDR { return Ok(()); }
+        let mut boff = (blk as usize).checked_mul(EROFS_BLOCK_SIZE);
+        let mut remaining = size;
+        while remaining > 0 {
+            let maxsize = remaining.min(EROFS_BLOCK_SIZE as u64) as usize;
+            let range = boff.and_then(|start| Some(start..start.checked_add(maxsize)?));
+            let Some(bslice) = range.clone().and_then(|r| self.img.get(r)).filter(|b| b.len() >= EROFS_DIRENT_SIZE) else {
+                if strict { bail!("truncated EROFS directory block at {range:?} (image size {})", self.img.len()); }
                 break;
             };
-            let maxsize = if b + 1 == nblks {
-                let rem = (size as usize) % EROFS_BLOCK_SIZE;
-                if rem == 0 { EROFS_BLOCK_SIZE } else { rem }
-            } else {
-                EROFS_BLOCK_SIZE
-            };
-            if boff >= self.img.len() || boff + maxsize > self.img.len() || maxsize < EROFS_DIRENT_SIZE {
-                if strict {
-                    bail!("EROFS directory block {b} at {boff}..{} exceeds image size {}", boff + maxsize, self.img.len());
-                }
-                break;
+            // The first name offset doubles as the size of the dirent table.
+            let table_len = u16::from_le_bytes([bslice[8], bslice[9]]) as usize;
+            if strict && (table_len < EROFS_DIRENT_SIZE || table_len > maxsize || !table_len.is_multiple_of(EROFS_DIRENT_SIZE)) {
+                bail!("malformed EROFS directory block nameoff0={table_len} (maxsize={maxsize})");
             }
-            let bslice = &self.img[boff..boff + maxsize];
-            let nameoff0 = u16::from_le_bytes([bslice[8], bslice[9]]) as usize;
-            if strict && (nameoff0 < EROFS_DIRENT_SIZE || nameoff0 > maxsize || !nameoff0.is_multiple_of(EROFS_DIRENT_SIZE)) {
-                bail!("malformed EROFS directory block nameoff0={nameoff0} (maxsize={maxsize})");
-            }
-            let count = nameoff0 / EROFS_DIRENT_SIZE;
-            for i in 0..count {
-                let eoff = i * EROFS_DIRENT_SIZE;
-                if eoff + EROFS_DIRENT_SIZE > maxsize {
-                    if strict {
-                        bail!("malformed EROFS dirent {i} past block end");
-                    }
-                    break;
-                }
-                let enid = u64::from_le_bytes(bslice[eoff..eoff + 8].try_into().unwrap());
-                let noff = u16::from_le_bytes([bslice[eoff + 8], bslice[eoff + 9]]) as usize;
-                let nend = if i + 1 < count {
-                    let next = (i + 1) * EROFS_DIRENT_SIZE;
-                    if next + 10 > maxsize {
-                        if strict {
-                            bail!("malformed EROFS dirent table at index {i}");
-                        }
-                        maxsize
-                    } else {
-                        u16::from_le_bytes([bslice[next + 8], bslice[next + 9]]) as usize
-                    }
-                } else {
-                    maxsize
+            let count = table_len / EROFS_DIRENT_SIZE;
+            for (i, dirent) in bslice.as_chunks::<EROFS_DIRENT_SIZE>().0.iter().take(count).enumerate() {
+                let enid = u64::from_le_bytes(dirent[..8].try_into()?);
+                let noff = u16::from_le_bytes([dirent[8], dirent[9]]) as usize;
+                let next_noff = (i + 1) * EROFS_DIRENT_SIZE + 8;
+                let nend = match bslice.get(next_noff..next_noff + 2) {
+                    Some(b) if i + 1 < count => u16::from_le_bytes([b[0], b[1]]) as usize,
+                    _ => maxsize,
                 };
                 if noff >= nend || nend > maxsize {
-                    if strict {
-                        bail!("malformed EROFS dirent name slice {noff}..{nend} (maxsize={maxsize})");
-                    }
+                    if strict { bail!("malformed EROFS dirent name slice {noff}..{nend} (maxsize={maxsize})"); }
                     continue;
                 }
                 let raw_name = &bslice[noff..nend];
-                let trimmed = raw_name
-                    .iter()
-                    .position(|&c| c == 0)
-                    .map(|p| &raw_name[..p])
-                    .unwrap_or(raw_name);
-                if !f(trimmed, enid)? {
-                    return Ok(());
-                }
+                let name_len = raw_name.iter().position(|&c| c == 0).unwrap_or(raw_name.len());
+                if !f(&raw_name[..name_len], enid)? { return Ok(()); }
             }
+            boff = boff.and_then(|start| start.checked_add(EROFS_BLOCK_SIZE));
+            remaining -= maxsize as u64;
         }
         Ok(())
     }
@@ -857,31 +731,24 @@ fn validate_erofs_entry_name(name: &str) -> Result<()> {
     }
 }
 
-/// Pure-Rust EROFS v1 verifier & reader for unit tests and diagnostics: reads files and listings
-/// directly from any byte slice / block reader without needing root or `mount(2)`.
-pub fn verify_erofs_bytes(img: &[u8], rel_path: &str) -> Result<Vec<u8>> {
+/// Read one file from an EROFS v1 image, with strict checks and without a mount.
+#[cfg(test)]
+pub(crate) fn verify_erofs_bytes(img: &[u8], rel_path: &str) -> Result<Vec<u8>> {
     let r = ErofsReader::parse(img, true)?;
     let mut cur_nid = r.root_nid;
     for part in rel_path.split('/').filter(|p| !p.is_empty()) {
-        let (mode, size, blk) = r
-            .read_inode(cur_nid)
-            .ok_or_else(|| anyhow!("inode {cur_nid} out of bounds"))?;
+        let (mode, size, blk) = r.inode(cur_nid)?;
         if (mode & 0o170000) != S_IFDIR {
             bail!("not a directory while traversing '{part}'");
         }
         let mut found = None;
         r.for_each_dirent(size, blk, true, |name, enid| {
-            if name == part.as_bytes() {
-                found = Some(enid);
-                return Ok(false);
-            }
-            Ok(true)
+            if name == part.as_bytes() { found = Some(enid); }
+            Ok(found.is_none())
         })?;
         cur_nid = found.ok_or_else(|| anyhow!("path component '{part}' not found in EROFS"))?;
     }
-    let (_mode, size, blk) = r
-        .read_inode(cur_nid)
-        .ok_or_else(|| anyhow!("inode {cur_nid} out of bounds"))?;
+    let (_mode, size, blk) = r.inode(cur_nid)?;
     Ok(r.checked_slice(blk, size)?.to_vec())
 }
 
@@ -890,14 +757,9 @@ pub fn verify_erofs_bytes(img: &[u8], rel_path: &str) -> Result<Vec<u8>> {
 pub fn extract_erofs_bytes(img: &[u8], dst: &Path) -> Result<u64> {
     let r = ErofsReader::parse(img, false)?;
     fn walk_extract(r: &ErofsReader<'_>, nid: u64, out_dir: &Path, extracted: &mut u64) -> Result<()> {
-        if let Ok(meta) = fs::symlink_metadata(out_dir)
-            && meta.file_type().is_symlink() {
-                bail!("refusing to extract EROFS through symlink directory {}", out_dir.display());
-            }
+        if out_dir.is_symlink() { bail!("refusing to extract EROFS through symlink directory {}", out_dir.display()); }
         fs::create_dir_all(out_dir)?;
-        let (mode, size, blk) = r
-            .read_inode(nid)
-            .ok_or_else(|| anyhow!("inode {nid} out of bounds"))?;
+        let (mode, size, blk) = r.inode(nid)?;
         if (mode & 0o170000) != S_IFDIR {
             return Ok(());
         }
@@ -908,34 +770,20 @@ pub fn extract_erofs_bytes(img: &[u8], dst: &Path) -> Result<u64> {
             }
             validate_erofs_entry_name(name.as_ref())?;
             let child_path = out_dir.join(name.as_ref());
-            let (cmode, csize, cblk) = r
-                .read_inode(enid)
-                .ok_or_else(|| anyhow!("inode {enid} out of bounds"))?;
+            let (cmode, csize, cblk) = r.inode(enid)?;
             match cmode & 0o170000 {
                 S_IFDIR => walk_extract(r, enid, &child_path, extracted)?,
                 S_IFLNK => {
-                    let target_bytes = r.checked_slice(cblk, csize)?;
-                    let target = String::from_utf8_lossy(target_bytes);
+                    let target = String::from_utf8_lossy(r.checked_slice(cblk, csize)?);
                     let _ = fs::remove_file(&child_path);
-                    #[cfg(unix)]
-                    std::os::unix::fs::symlink(target.as_ref(), &child_path)?;
+                    symlink(target.as_ref(), &child_path)?;
                     *extracted += 1;
                 }
                 _ => {
                     let data = r.checked_slice(cblk, csize)?;
-                    if let Ok(meta) = fs::symlink_metadata(&child_path)
-                        && meta.file_type().is_symlink() {
-                            fs::remove_file(&child_path)?;
-                        }
+                    if child_path.is_symlink() { fs::remove_file(&child_path)?; }
                     fs::write(&child_path, data)?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(
-                            &child_path,
-                            fs::Permissions::from_mode((cmode & 0o7777) as u32),
-                        );
-                    }
+                    let _ = fs::set_permissions(&child_path, fs::Permissions::from_mode((cmode & 0o7777) as u32));
                     *extracted += 1;
                 }
             }

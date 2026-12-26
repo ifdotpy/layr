@@ -20,24 +20,24 @@ const TEST_ONLY_CRATES: &[&str] = &["layr-testkit"];
 
 const FILE_BUDGETS: &[(&str, usize)] = &[
     ("crates/layr-cache/src/adapters/mod.rs", 380),
-    ("crates/layr-cache/src/adapters/registry.rs", 500),
-    ("crates/layr-cache/src/adapters/cargo/mod.rs", 900),
+    ("crates/layr-cache/src/adapters/registry.rs", 340),
+    ("crates/layr-cache/src/adapters/cargo/mod.rs", 760),
     ("crates/layr-cache/src/adapters/node/mod.rs", 215),
     ("crates/layr-cache/src/adapters/ninja/mod.rs", 255),
     ("crates/layr-cache/src/adapters/exec/mod.rs", 80),
     ("crates/layr-cli/src/cc_daemon.rs", 540),
-    ("crates/layr-cli/src/cmd_vcs.rs", 2590),
-    ("crates/layr-cli/src/main.rs", 1600),
-    ("crates/layr-cli/src/mcp.rs", 695),
+    ("crates/layr-cli/src/cmd_vcs.rs", 2530),
+    ("crates/layr-cli/src/main.rs", 1500),
+    ("crates/layr-cli/src/mcp.rs", 685),
     ("crates/layr-core/src/git_index.rs", 665),
-    ("crates/layr-core/src/repo.rs", 5210),
+    ("crates/layr-core/src/repo.rs", 5180),
     ("crates/layr-core/src/repo_merge.rs", 1030),
     ("crates/layr-net/src/protocol.rs", 1850),
-    ("crates/layr-net/src/remote.rs", 2330),
-    ("crates/layr-node/src/erofs.rs", 1050),
+    ("crates/layr-net/src/remote.rs", 2060),
+    ("crates/layr-node/src/erofs.rs", 880),
 ];
 
-const TOTAL_PROD_LOC_BUDGET: usize = 77_922;
+const TOTAL_PROD_LOC_BUDGET: usize = 73_580;
 
 fn unraw(ident: &syn::Ident) -> String {
     let s = ident.to_string();

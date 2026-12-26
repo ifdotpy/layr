@@ -323,10 +323,6 @@ impl LocalPeerConfig {
         Ok(SigningKey::from_bytes(&layr_objects::decode_b64_array(&self.sign_secret_b64, "sign secret")?))
     }
 
-    pub fn verifying_key(&self) -> Result<VerifyingKey> {
-        Ok(VerifyingKey::from_bytes(&layr_objects::decode_b64_array(&self.sign_public_b64, "sign public")?)?)
-    }
-
     pub fn box_secret_bytes(&self) -> Result<[u8; 32]> {
         layr_objects::decode_b64_array(&self.box_secret_b64, "box secret")
     }
@@ -568,11 +564,7 @@ fn git_global_identity() -> BTreeMap<String, String> {
 fn try_git_global_identity_fast() -> Option<BTreeMap<String, String>> {
     let Some(path) = crate::git_remotes::git_global_config_file() else { return Some(BTreeMap::new()); };
     let mut found = BTreeMap::new();
-    let raw = match fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(found),
-        Err(_) => return None,
-    };
+    let Some(raw) = layr_objects::fsutil::opt_io(fs::read_to_string(&path)).ok()? else { return Some(found) };
     let ok = crate::git_remotes::scan_simple_git_config(&raw, |sec, k, raw_v| {
         if sec != "user" || (k != "name" && k != "email") { return true; }
         let fk = format!("user.{k}");

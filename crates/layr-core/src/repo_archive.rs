@@ -17,6 +17,7 @@
 use crate::model::*;
 use crate::repo::{same_fs_dev, Repo};
 use anyhow::{anyhow, bail, Context, Result};
+use layr_objects::fsutil::{lstat_opt, opt_io};
 use rusqlite::{params, OptionalExtension};
 use std::collections::BTreeMap;
 use std::fs;
@@ -76,6 +77,8 @@ fn json_to_value(v: &serde_json::Value) -> Result<rusqlite::types::Value> {
 }
 
 type Row = serde_json::Map<String, serde_json::Value>;
+/// The columns of [`Repo::ARCHIVED_COLS`].
+type ArchivedRow = (String, String, String, i64, i64, i64);
 
 /// A required TEXT column.
 fn req_str(row: &Row, col: &str) -> Result<String> {
@@ -154,9 +157,9 @@ impl Repo {
 
     /// Decode an archived row. Fails closed on any missing or mistyped column, because GC roots
     /// come from it: empty heads would let GC sweep the line's commits.
-    fn decode_archived(project_dir: &Path, name: String, row_json: &str, archive_rel: &str, archived_at: i64, last_activity: i64, dirty_paths: i64) -> Result<ArchivedLine> {
+    fn decode_archived(project_dir: &Path, (name, row_json, archive_rel, archived_at, last_activity, dirty_paths): ArchivedRow) -> Result<ArchivedLine> {
         (|| -> Result<ArchivedLine> {
-            let row: Row = serde_json::from_str(row_json).context("row_json is not a JSON object")?;
+            let row: Row = serde_json::from_str(&row_json).context("row_json is not a JSON object")?;
             Self::validate_line_name(&name)?;
             if req_str(&row, "name")? != name { bail!("row name does not match"); }
             let layer_heads: BTreeMap<String, String> = serde_json::from_str(&req_str(&row, "layer_heads_json")?).context("layer_heads_json")?;
@@ -165,7 +168,7 @@ impl Repo {
             let dirty: Vec<String> = serde_json::from_str(&req_str(&row, "dirty_paths_json")?).context("dirty_paths_json")?;
             let storage_id = opt_str(&row, "storage_id")?;
             if storage_id.as_deref().is_some_and(|s| !single_component(s)) { bail!("storage_id is not one path component"); }
-            let rel = Path::new(archive_rel);
+            let rel = Path::new(&archive_rel);
             let mut comps = rel.components();
             let ok_rel = comps.next() == Some(Component::Normal(ARCHIVE_DIR.as_ref()))
                 && matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none();
@@ -190,28 +193,20 @@ impl Repo {
 
     const ARCHIVED_COLS: &'static str = "name, row_json, archive_dir, archived_at, last_activity, dirty_paths";
 
-    fn archived_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, String, String, i64, i64, i64)> {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
-    }
-
     /// All archived lines, sorted by name. Fails closed on a corrupt row.
     pub fn list_archived_lines(&self) -> Result<Vec<ArchivedLine>> {
-        self.db.read(|conn| self.list_archived_lines_conn(conn))
-    }
-
-    pub(crate) fn list_archived_lines_conn(&self, conn: &rusqlite::Connection) -> Result<Vec<ArchivedLine>> {
-        Self::read_archive(&self.project_dir, conn)
+        self.db.read(|conn| Self::read_archive(&self.project_dir, conn))
     }
 
     pub(crate) fn read_archive(project_dir: &Path, conn: &rusqlite::Connection) -> Result<Vec<ArchivedLine>> {
         let mut stmt = conn.prepare(&format!("SELECT {} FROM archived_lines ORDER BY name", Self::ARCHIVED_COLS))?;
-        let rows: Vec<_> = stmt.query_map([], Self::archived_from_row)?.collect::<rusqlite::Result<_>>()?;
-        rows.into_iter().map(|(n, j, d, at, act, dp)| Self::decode_archived(project_dir, n, &j, &d, at, act, dp)).collect()
+        let rows: Vec<ArchivedRow> = stmt.query_map([], |r| r.try_into())?.collect::<rusqlite::Result<_>>()?;
+        rows.into_iter().map(|row| Self::decode_archived(project_dir, row)).collect()
     }
 
     pub fn get_archived_line(&self, name: &str) -> Result<Option<ArchivedLine>> {
-        let row = self.db.query_opt(&format!("SELECT {} FROM archived_lines WHERE name = ?1", Self::ARCHIVED_COLS), params![name], Self::archived_from_row)?;
-        row.map(|(n, j, d, at, act, dp)| Self::decode_archived(&self.project_dir, n, &j, &d, at, act, dp)).transpose()
+        let row = self.db.query_opt(&format!("SELECT {} FROM archived_lines WHERE name = ?1", Self::ARCHIVED_COLS), params![name], |r| r.try_into())?;
+        row.map(|row| Self::decode_archived(&self.project_dir, row)).transpose()
     }
 
     /// Active lines plus archived lines. Use it where a line must keep its history, storage or
@@ -225,7 +220,7 @@ impl Repo {
     /// Active and archived lines from one DB snapshot: a concurrent archive or restore moves a
     /// line between the two tables, and two separate reads could miss it in both.
     pub(crate) fn lines_and_archived(&self) -> Result<(Vec<LineRecord>, Vec<ArchivedLine>)> {
-        self.db.read_snapshot(|conn| Ok((self.list_lines_conn(conn)?, self.list_archived_lines_conn(conn)?)))
+        self.db.read_snapshot(|conn| Ok((self.list_lines_conn(conn)?, Self::read_archive(&self.project_dir, conn)?)))
     }
 
     /// Folders that may hold an archived line's workspace: the archive folder, and the managed
@@ -330,10 +325,9 @@ impl Repo {
                 Ok(())
             })?;
         }
-        match fs::read_dir(dg.join("worktrees")) {
-            Ok(mut rd) => if rd.next().is_some() { bail!("it has linked Git worktrees in {}", dg.join("worktrees").display()); },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(anyhow!(e).context("cannot read .git/worktrees")),
+        let linked = dg.join("worktrees");
+        if opt_io(fs::read_dir(&linked)).context("cannot read .git/worktrees")?.is_some_and(|mut rd| rd.next().is_some()) {
+            bail!("it has linked Git worktrees in {}", linked.display());
         }
         let parent = dir.parent().context("bad workspace path")?;
         if !same_fs_dev(parent, dir) { bail!("workspace {} is a mount point", dir.display()); }
@@ -479,17 +473,13 @@ impl Repo {
         // the crash branch below would otherwise adopt a stray folder as the line.
         let src = match self.validated_project_subdir(ARCHIVE_DIR) {
             Some(root) => Some(root.join(leaf)),
-            None => match fs::symlink_metadata(self.project_dir.join(ARCHIVE_DIR)) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                _ => bail!("{} is not a plain project folder", self.project_dir.join(ARCHIVE_DIR).display()),
-            },
+            None if matches!(lstat_opt(&self.project_dir.join(ARCHIVE_DIR)), Ok(None)) => None,
+            None => bail!("{} is not a plain project folder", self.project_dir.join(ARCHIVE_DIR).display()),
         };
         let plain_dir = |p: &Path| -> Result<bool> {
-            match fs::symlink_metadata(p) {
-                Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Ok(true),
-                Ok(_) => bail!("{} is not a plain folder", p.display()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(anyhow!(e).context(format!("cannot read {}", p.display()))),
+            match lstat_opt(p).with_context(|| format!("cannot read {}", p.display()))? {
+                Some(m) if !m.is_dir() => bail!("{} is not a plain folder", p.display()),
+                found => Ok(found.is_some()),
             }
         };
         let in_archive = src.as_deref().map(plain_dir).transpose()?.unwrap_or(false);

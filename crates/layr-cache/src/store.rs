@@ -3,13 +3,14 @@
 
 use crate::adapters::{
     adapter_for_name, adapter_known_non_mtime, clamp_baseline_mtime, dir_disk_usage, legacy_rows_enabled,
-    node::{installed, installed_at, is_legacy_lockfile, legacy_lockfile_sidecar, InstallChecks, NO_LOCKFILE_SENTINEL},
+    node::{installed, installed_at, is_legacy_lockfile, legacy_lockfile_sidecar, InstallChecks, StagedInstall, NO_LOCKFILE_SENTINEL},
     raw_toolchain, stamp_to_system_time, CacheOriginMeta, RelocateContext, RelocateReport, Stamp,
     CACHE_META_FILE, ORIGIN_VERSION,
 };
-use crate::inputs::{capture_obligations, stamp_of};
+use crate::inputs::{capture_obligations, lower_to, stamp_of};
 use anyhow::{anyhow, bail, Context, Result};
 use layr_core::{db::WarmCacheAttach, now_unix, CacheDecl, LineRecord, Repo};
+use layr_objects::fsutil::FileStatKey;
 use layr_objects::{git_hash, reflink_dir, EntryKind, GitObjKind, GitOid, ObjectId, Tree, TreeEntry};
 use rayon::prelude::*;
 use rusqlite::{params, OptionalExtension};
@@ -117,6 +118,10 @@ pub(crate) const MAX_WARNING_SUMMARY_BYTES: usize = 512;
 use crate::action_cache::truncate_diagnostic;
 const MAX_WARNING_SUMMARY_ITEMS: usize = 4;
 const WARNING_SUFFIX_RESERVE_BYTES: usize = 32;
+
+fn join_diagnostics(first: Option<String>, second: Option<String>) -> Option<String> {
+    first.into_iter().chain(second).reduce(|a, b| format!("{a}; {b}"))
+}
 
 pub(crate) fn summarize_warnings(warnings: &[String]) -> Option<String> {
     if warnings.is_empty() { return None; }
@@ -298,7 +303,7 @@ impl FuseWarmCaches {
         self.finish_mount(repo, &line.name, Path::new(&line.path), line.layer_heads.get("main").map(String::as_str), None)
     }
 
-    pub fn finish_mount(&mut self, repo: &Repo, owner: &str, root: &Path, head: Option<&str>, mut slots: Option<&mut WorkSlots>) -> Result<()> {
+    pub fn finish_mount(&mut self, repo: &Repo, owner: &str, root: &Path, head: Option<&str>, slots: Option<&mut WorkSlots>) -> Result<()> {
         // A fork carries its source line's timestamps. Only a fresh mount
         // guarantees the lower files all have the requested timestamp.
         self.batch.lower = (!self.fork).then_some(self.baseline_mtime);
@@ -320,22 +325,11 @@ impl FuseWarmCaches {
             }
             // A mounted path cannot reflink from the host's unpacked store.
             let direct = adapter.in_workspace() || direct_unpack_enabled();
-            let slot = slots.as_deref_mut();
+            let slot = slots.as_deref();
             let restore = head.filter(|_| live.is_none_or(|src| src.restore)).map(|cid| move |batch: &mut RestoreBatch| {
-                let mut slot_diag = None;
-                if let Some(slots) = slot {
-                    match CacheManager::restore_work_slot(repo, slots, owner, name, decl, cid, root, batch)? {
-                        Ok(Some(rep)) => return Ok(rep),
-                        Ok(None) => {}
-                        Err(diag) => slot_diag = Some(diag),
-                    }
-                }
-                let mut rep = CacheManager::restore_into_workspace(repo, owner, root, name, decl, cid,
-                    &PlatformKey::for_workspace(&decl.adapter, root), direct, false, &[], batch)?;
-                if let Some(d) = slot_diag {
-                    rep.diagnostic = Some(rep.diagnostic.map_or(d.clone(), |old| format!("{d}; {old}")));
-                }
-                Ok(rep)
+                CacheManager::restore_slot_or(repo, slot, owner, name, decl, cid, root, batch, |batch| CacheManager::restore_into_workspace(
+                    repo, owner, root, name, decl, cid, &PlatformKey::for_workspace(&decl.adapter, root), direct, false, &[], batch,
+                ))
             });
             let live = live.map(|src| (dir.as_path(), src.root.as_path()));
             let Some(mut rep) = CacheManager::adopt_or_restore(repo, owner, name, decl, live, root, &mut self.batch, restore)? else { continue };
@@ -375,7 +369,7 @@ impl CacheEntryRecord {
 }
 
 /// Result of materializing a declared cache into a `Line`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MaterializeReport {
     pub line_name: String,
     pub cache_name: String,
@@ -440,14 +434,12 @@ pub struct CacheStats {
     pub cache_entry_bytes: u64,
     pub action_cache_count: usize,
     pub action_cache_bytes: u64,
-    pub retest_cache_count: usize,
     pub total_bytes: u64,
     pub unpacked_dir_count: usize,
     pub line_cache_dir_count: usize,
     pub entries: Vec<CacheEntryRecord>,
 }
 
-/// What the save gate decided: publish, with the install identity it checked and the pending
 /// What a save gate decides: publish with optional `(v3_id, legacy_id)` install identity and
 /// pending input obligations, or skip.
 enum Admission {
@@ -489,12 +481,8 @@ pub(crate) fn comparison_floor_stamp(dir: &Path, skip: &[&str]) -> Result<Option
             if own.is_dir() { stack.push(path); continue; }
             let is_link = own.is_symlink();
             let is_file = own.is_file();
-            if let Ok(t) = own.modified() {
-                floor = Some(floor.map_or(stamp_of(t), |cur| cur.min(stamp_of(t))));
-            }
-            if is_link && let Ok(t) = path.metadata().and_then(|m| m.modified()) {
-                floor = Some(floor.map_or(stamp_of(t), |cur| cur.min(stamp_of(t))));
-            }
+            if let Ok(t) = own.modified() { lower_to(&mut floor, stamp_of(t)); }
+            if is_link && let Ok(t) = path.metadata().and_then(|m| m.modified()) { lower_to(&mut floor, stamp_of(t)); }
             if path.file_name().is_some_and(|n| n == ".ninja_log") {
                 if !is_file { bail!("unsafe build metadata {}", path.display()); }
                 crate::adapters::ninja::bound_by_ninja_log(&path, &mut floor, false, false, &mut std::collections::HashMap::new())?;
@@ -596,12 +584,7 @@ pub(crate) fn validate_cache_dir(repo: &Repo, dir: &Path) -> Result<()> {
 
 impl MaterializeReport {
     pub(crate) fn empty(scope: &str, name: &str, native_dir: PathBuf, symlink_path: PathBuf) -> Self {
-        Self {
-            line_name: scope.to_owned(), cache_name: name.to_owned(), native_dir, symlink_path,
-            warm_hit: false, exact_hit: false, inherited_from: None, cold_fallback: false,
-            preserved: false, tree_id: None, baseline_mtime: None, relocate_report: None, diagnostic: None, origin: None, platform: None,
-            read_only: false, replayed_obligations: 0,
-        }
+        Self { line_name: scope.to_owned(), cache_name: name.to_owned(), native_dir, symlink_path, ..Self::default() }
     }
 }
 
@@ -622,18 +605,6 @@ pub fn cache_native_dir(
 }
 
 impl CacheManager {
-    /// Ingest `src_dir` as a content-addressed cache tree in `repo.pool` and record the entry in
-    /// `meta.sqlite` `cache_entries`. `origin` is the caller's evidence for its outputs.
-    pub fn save_cache(
-        repo: &Repo, commit_oid: &str, cache_name: &str, src_dir: &Path, adapter: &str, platform: &PlatformKey,
-        origin: Option<&CacheOriginMeta>,
-    ) -> Result<SaveOutcome> {
-        let _barrier = repo.pool.lock_gc_shared()?;
-        let out = Self::stage_cache(repo, commit_oid, cache_name, src_dir, adapter, platform, None, None, origin, None, &mut InstallChecks::default())?;
-        if let SaveOutcome::Published(rec) = &out { Self::record_entry(repo, rec)?; }
-        Ok(out)
-    }
-
     /// True when `target` is a real `layr-node-daemon` overlay mount directory — either
     /// `<mount_root>/pods/<pod_id>` (the daemon's runtime layout, e.g. `/mnt/layr-run/mounts/pods/<id>`)
     /// or `<pod_dir>/merged` with sibling `upper/` and `work/` directories.
@@ -990,19 +961,33 @@ impl CacheManager {
         }
         let Some(restore) = restore else { return Ok(None) };
         let mut rep = restore(batch)?;
-        rep.diagnostic = note
-            .into_iter()
-            .chain(rep.diagnostic)
-            .reduce(|a, b| format!("{a}; {b}"))
-            .map(|s| truncate_diagnostic(&s, MAX_WARNING_SUMMARY_BYTES));
+        rep.diagnostic = join_diagnostics(note, rep.diagnostic).map(|s| truncate_diagnostic(&s, MAX_WARNING_SUMMARY_BYTES));
         Ok(Some(rep))
+    }
+
+    /// Restore the `run --work` slot that `slots` holds for this input, else run `restore`. The
+    /// diagnostic says why a slot that exists could not be used.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_slot_or(
+        repo: &Repo, slots: Option<&WorkSlots>, owner: &str, name: &str, decl: &CacheDecl, commit_oid: &str, run_root: &Path,
+        batch: &mut RestoreBatch, restore: impl FnOnce(&mut RestoreBatch) -> Result<MaterializeReport>,
+    ) -> Result<MaterializeReport> {
+        let slot = slots.map(|slots| Self::restore_work_slot(repo, slots, owner, name, decl, commit_oid, run_root, batch)).transpose()?;
+        let failed = match slot {
+            Some(Ok(Some(rep))) => return Ok(rep),
+            Some(Err(diag)) => Some(diag),
+            _ => None,
+        };
+        let mut rep = restore(batch)?;
+        rep.diagnostic = join_diagnostics(failed, rep.diagnostic);
+        Ok(rep)
     }
 
     /// Restore an isolated per-line `run --work` build cache slot into `owner`'s managed
     /// backing directory (linked at `run_root/<decl.path>`), preserving full source
     /// line isolation and marking the slot's accumulated dirty paths fresh in `batch`.
     #[allow(clippy::too_many_arguments)]
-    pub fn restore_work_slot(
+    fn restore_work_slot(
         repo: &Repo, slots: &WorkSlots, owner: &str, name: &str,
         decl: &CacheDecl, commit_oid: &str, run_root: &Path, batch: &mut RestoreBatch,
     ) -> Result<std::result::Result<Option<MaterializeReport>, String>> {
@@ -1578,8 +1563,6 @@ pub(crate) fn tmp_sibling(dir: &Path, tag: &str) -> Result<PathBuf> {
     Ok(parent.join(format!(".tmp-{tag}-{leaf}-{}-{nanos}", std::process::id())))
 }
 
-/// Unpack and relocate `entry` in a staging sibling of `native_dir`, then swap it in.
-/// On any error the staging copy is removed and `native_dir` is left as it was.
 /// Mark an entry as used when a restore starts, so eviction treats it as recent.
 fn touch_entry(repo: &Repo, entry: &CacheEntryRecord) -> Result<()> {
     let now = now_unix();
@@ -1594,6 +1577,8 @@ fn touch_entry(repo: &Repo, entry: &CacheEntryRecord) -> Result<()> {
     })
 }
 
+/// Unpack and relocate `entry` in a staging sibling of `native_dir`, then swap it in.
+/// On any error the staging copy is removed and `native_dir` is left as it was.
 #[allow(clippy::too_many_arguments)]
 fn stage_warm_entry(
     repo: &Repo, entry: &CacheEntryRecord, native_dir: &Path, workspace_root: &Path,
@@ -1667,9 +1652,9 @@ fn check_row(dir: &Path, workspace_root: &Path, history: History<'_>, commit: &s
         if evidence == Evidence::Install {
             let saved = meta.as_ref().and_then(|m| m.lockfile_hash.clone())
                 .or_else(|| legacy_lockfile_sidecar(dir));
-            let staged = installed_at(&decl.adapter.to_ascii_lowercase(), workspace_root, Path::new(&decl.path), dir)
+            let StagedInstall { inputs: staged, self_verified } = installed_at(&decl.adapter.to_ascii_lowercase(), workspace_root, Path::new(&decl.path), dir)
                 .ok_or_else(|| anyhow!("row_mismatch: legacy install does not match workspace lockfile"))?;
-            if saved.is_none() && !staged.self_verified {
+            if saved.is_none() && !self_verified {
                 bail!("row_mismatch: legacy install missing recorded lockfile hash");
             }
             if let Some(saved) = saved.as_deref() {
@@ -1797,23 +1782,22 @@ pub(crate) fn try_lock_unpacked_exclusive(repo: &Repo, tree_hex: &str) -> Result
 pub(crate) fn probe_unpacked_lock_noncreating(repo: &Repo, tree_hex: &str, shared_only: bool) -> Result<bool> {
     let Some(caches) = repo.validated_caches_root() else { return Ok(false); };
     let unpacked_root = caches.join("_unpacked");
-    if !fs::symlink_metadata(&unpacked_root).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
-        return Ok(false);
-    }
-    let path = unpacked_root.join(format!("{tree_hex}.lock"));
-    match layr_objects::fsutil::lstat_opt(&path)? {
-        None => return Ok(false),
-        Some(m) if !m.is_file() => return Ok(true),
-        Some(_) => {}
-    }
-    let Some(file) = layr_objects::fsutil::opt_io(layr_objects::fsutil::open_nofollow(&path, !shared_only, false))? else { return Ok(false); };
-    if !file.metadata().is_ok_and(|m| m.is_file()) { return Ok(true); }
-    let locked = if shared_only {
-        matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock))
-    } else {
-        matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
+    if !is_real_dir(&unpacked_root) { return Ok(false); }
+    let file = match crate::cache_common::open_lock_file(&unpacked_root.join(format!("{tree_hex}.lock")), !shared_only) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => return Ok(true),
+        Err(e) => return Err(e.into()),
     };
-    Ok(locked)
+    let locked = if shared_only { file.try_lock_shared() } else { file.try_lock() };
+    Ok(matches!(locked, Err(fs::TryLockError::WouldBlock)))
+}
+
+/// A directory itself, not a symlink to one.
+pub(crate) fn is_real_dir(path: &Path) -> bool { path.symlink_metadata().is_ok_and(|m| m.is_dir()) }
+
+fn tree_has_row(tx: &rusqlite::Transaction<'_>, tree_hex: &str) -> rusqlite::Result<bool> {
+    tx.query_row("SELECT EXISTS(SELECT 1 FROM cache_entries WHERE tree_id = ?1)", params![tree_hex], |r| r.get(0))
 }
 
 fn unpacked_lock_path(repo: &Repo, tree_hex: &str) -> PathBuf {
@@ -1844,7 +1828,7 @@ fn lock_unpacked(repo: &Repo, tree_hex: &str, exclusive: bool) -> Result<Option<
 
 fn same_file(file: &fs::File, path: &Path) -> bool {
     let (Ok(a), Ok(b)) = (file.metadata(), fs::metadata(path)) else { return false };
-    let (ka, kb) = (layr_objects::fsutil::FileStatKey::of(&a), layr_objects::fsutil::FileStatKey::of(&b));
+    let (ka, kb) = (FileStatKey::of(&a), FileStatKey::of(&b));
     (ka.dev != 0 || ka.ino != 0) && ka.dev == kb.dev && ka.ino == kb.ino
 }
 
@@ -1854,27 +1838,19 @@ fn same_file(file: &fs::File, path: &Path) -> bool {
 pub(crate) fn remove_unpacked_if_unused(repo: &Repo, tree_hex: &str) -> Result<bool> {
     let Some(caches) = repo.validated_caches_root() else { return Ok(false); };
     let unpacked_root = caches.join("_unpacked");
-    if !fs::symlink_metadata(&unpacked_root).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
-        return Ok(true);
-    }
+    if !is_real_dir(&unpacked_root) { return Ok(true); }
     // Sweep any leftover `.tmp-evict-*` directories from prior failed removals.
-    if let Ok(rd) = fs::read_dir(&unpacked_root) {
-        for e in rd.flatten() {
-            if e.file_name().to_str().is_some_and(|n| n.starts_with(".tmp-evict-"))
-                && e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir())
-            {
-                let _ = remove_path_any(&e.path());
-            }
+    for e in fs::read_dir(&unpacked_root).into_iter().flatten().flatten() {
+        if e.file_name().to_str().is_some_and(|n| n.starts_with(".tmp-evict-")) && is_real_dir(&e.path()) {
+            let _ = remove_path_any(&e.path());
         }
     }
     let dir = unpacked_root.join(tree_hex);
-    if !fs::symlink_metadata(&dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
-        return Ok(true);
-    }
+    if !is_real_dir(&dir) { return Ok(true); }
     let Some(lock) = try_lock_unpacked_exclusive(repo, tree_hex)? else { return Ok(false) };
     let aside = tmp_sibling(&dir, "evict")?;
     let moved = repo.db.write(|tx| {
-        let used: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM cache_entries WHERE tree_id = ?1)", params![tree_hex], |r| r.get(0))?;
+        let used = tree_has_row(tx, tree_hex)?;
         if !used { fs::rename(&dir, &aside).with_context(|| format!("move aside {}", dir.display()))?; }
         Ok(!used)
     })?;
@@ -1954,13 +1930,9 @@ impl CacheManager {
                     arch: r.arch.clone(), toolchain: r.toolchain.clone(), bytes: r.bytes, reason,
                 });
             }
-            trees.into_iter().filter_map(|t| {
-                match tx.query_row("SELECT EXISTS(SELECT 1 FROM cache_entries WHERE tree_id = ?1)", params![t], |r| r.get::<_, bool>(0)) {
-                    Ok(false) => Some(Ok(t)),
-                    Ok(true) => None,
-                    Err(e) => Some(Err(e.into())),
-                }
-            }).collect::<Result<Vec<_>>>()
+            let mut unused = Vec::new();
+            for t in trees { if !tree_has_row(tx, &t)? { unused.push(t); } }
+            Ok(unused)
         })?;
         for t in trees {
             if !remove_unpacked_if_unused(repo, &t)? { out.in_use_skipped.push(format!("_unpacked/{t}")); }
@@ -2298,7 +2270,7 @@ pub struct RestoreBatch {
     /// Paths changed between each restored graph's commit and HEAD.
     diffs: BTreeMap<String, HashSet<String>>,
     /// Clean committed files, their mtime, and optional `FileStatKey` pin (in Git mode), from the one scan of the checkout.
-    clean: Option<Vec<(String, SystemTime, Option<layr_objects::fsutil::FileStatKey>)>>,
+    clean: Option<Vec<CleanFile>>,
     /// Clean committed subdirectories (sorted ascending so `.rev()` is deepest-first) and their mtimes.
     clean_dirs: Option<Vec<(String, SystemTime)>>,
     /// The time of every file of a freshly mounted lower layer.
@@ -2328,7 +2300,7 @@ pub struct RestoreBatch {
     /// Evidence `finish` installs in each restored or cold graph.
     stamps: Vec<(PathBuf, CacheOriginMeta)>,
     /// `(before_key, after_key, mode)` for clean files whose mtime `lower()` changed on a pinned fd.
-    pub lowered_stats: std::collections::HashMap<String, (layr_objects::fsutil::FileStatKey, layr_objects::fsutil::FileStatKey, u32)>,
+    pub lowered_stats: std::collections::HashMap<String, (FileStatKey, FileStatKey, u32)>,
 }
 
 impl RestoreBatch {
@@ -2400,39 +2372,27 @@ impl RestoreBatch {
         let mut replayed = Vec::new();
         for (p, time) in owed_times {
             if uncertain.contains(p) { continue; }
-            if let Some(prev) = self.bumped.get(p) {
-                if prev.is_none() {
-                    uncertain.insert(p.clone());
-                } else {
-                    let at = self.replay.entry(p.clone()).or_insert(time);
-                    *at = (*at).max(time);
-                    replayed.push(p.as_str());
-                }
-                continue;
-            }
-            match set_regular_file_mtime(&root_dir, Path::new(p), time, None, None) {
-                Ok(SetMtime::Updated(_)) => {
-                    let at = self.replay.entry(p.clone()).or_insert(time);
-                    *at = (*at).max(time);
-                    replayed.push(p.as_str());
-                }
-                Ok(_) => { uncertain.insert(p.clone()); }
-                Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => { uncertain.insert(p.clone()); }
-                Err(e) => return Err(e).with_context(|| format!("cannot replay the time of '{p}'")),
+            let timed = match self.bumped.get(p) {
+                Some(prev) => prev.is_some(),
+                None => match set_regular_file_mtime(&root_dir, Path::new(p), time, None, None) {
+                    Ok(set) => matches!(set, SetMtime::Updated(_)),
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => false,
+                    Err(e) => return Err(e).with_context(|| format!("cannot replay the time of '{p}'")),
+                },
+            };
+            if timed {
+                raise_time(&mut self.replay, p, time);
+                replayed.push(p.as_str());
+            } else {
+                uncertain.insert(p.clone());
             }
         }
         // Each directory above a replayed input gets the latest P below it, never one of another subtree.
         let mut dir_max: BTreeMap<String, SystemTime> = BTreeMap::new();
         for p in replayed {
-            for d in ancestors(p) {
-                let at = dir_max.entry(d.to_owned()).or_insert(self.replay[p]);
-                *at = (*at).max(self.replay[p]);
-            }
+            for d in ancestors(p) { raise_time(&mut dir_max, d, self.replay[p]); }
         }
-        for (d, &t) in &dir_max {
-            let at = self.dir_replay.entry(d.clone()).or_insert(t);
-            *at = (*at).max(t);
-        }
+        for (d, &t) in &dir_max { raise_time(&mut self.dir_replay, d, t); }
         bump_dirs(&root_dir, dir_max)?;
         // L, with every input fixed so far: each graph's adapter checks the links among them.
         let mut relevant: HashSet<String> = uncertain.iter().chain(&diff).chain(self.bumped.keys()).cloned().collect();
@@ -2622,7 +2582,7 @@ impl RestoreBatch {
         let Ok(root_dir) = RootDir::open(root) else { return Ok(()) };
         let live = |time: SystemTime| self.live_floor.is_some_and(|ts| time >= UNIX_EPOCH + Duration::from_secs(ts.max(0) as u64));
         let sparse: Vec<(String, SystemTime, Option<layr_objects::fsutil::FileStatKey>)>;
-        let candidates: &[(String, SystemTime, Option<layr_objects::fsutil::FileStatKey>)] = match &self.clean {
+        let candidates: &[CleanFile] = match &self.clean {
             Some(clean) => clean,
             None => {
                 let mut seen: BTreeMap<&str, SystemTime> = BTreeMap::new();
@@ -2791,6 +2751,11 @@ pub fn sync_workspace_source_mtimes_from_git(
     batch.lower(root)
 }
 
+/// Record `time` for `path` unless it already has a later one.
+fn raise_time(times: &mut BTreeMap<String, SystemTime>, path: &str, time: SystemTime) {
+    times.entry(path.to_owned()).and_modify(|at| *at = (*at).max(time)).or_insert(time);
+}
+
 fn ancestors(rel: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(Some(rel), |p| (!p.is_empty()).then(|| p.rfind('/').map_or("", |i| &p[..i]))).skip(1)
 }
@@ -2810,73 +2775,49 @@ fn membership_dirs(old: &Listing, new: &Listing, paths: &HashSet<String>) -> BTr
     dirs
 }
 
+type CleanFile = (String, SystemTime, Option<FileStatKey>);
+
 /// Stat committed entries not already marked changed/dirty. In mutable Git checkouts
 /// (`verify_blobs`), verify both regular-file content (pinning `FileStatKey` to defeat TOCTOU
 /// replacements before lowering) and tracked symlink targets against `oid` so `--assume-unchanged`
 /// edits or retargeted symlinks never lower stale inputs.
-fn classify_sources(
-    root: &Path,
-    listing: &Listing,
-    verify_blobs: bool,
-    changed: &mut HashSet<String>,
-) -> (Vec<(String, SystemTime, Option<layr_objects::fsutil::FileStatKey>)>, Vec<(String, SystemTime)>) {
+fn classify_sources(root: &Path, listing: &Listing, verify_blobs: bool, changed: &mut HashSet<String>) -> (Vec<CleanFile>, Vec<(String, SystemTime)>) {
+    // `None`: changed or unreadable. `Some(None)`: a link, which has no time to lower.
+    let check = |rel: &str, oid: GitOid, is_link: bool| -> Option<Option<CleanFile>> {
+        if !verify_blobs && is_link { return Some(None); }
+        let path = root.join(rel);
+        layr_objects::cost::inc(layr_objects::cost::Cost::FilesStat);
+        Repo::validate_workspace_rel_path(root, rel).ok()?;
+        let meta = path.symlink_metadata().ok()?;
+        if is_link { return (meta.is_symlink() && !crate::inputs::differs_from_head(&path, oid, true)).then_some(None); }
+        if !meta.is_file() { return None; }
+        if !verify_blobs { return Some(Some((rel.to_owned(), meta.modified().ok()?, None))); }
+        // Pin stat key from the same O_NOFOLLOW fd whose bytes match `oid` to close TOCTOU.
+        let mut f = layr_objects::fsutil::open_nofollow(&path, false, false).ok()?;
+        let before = f.metadata().ok().filter(fs::Metadata::is_file)?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut f, &mut bytes).ok()?;
+        if git_hash(GitObjKind::Blob, &bytes) != oid { return None; }
+        let after = f.metadata().ok()?;
+        let pin = FileStatKey::of(&after);
+        if pin != FileStatKey::of(&before) { return None; }
+        Some(Some((rel.to_owned(), after.modified().ok()?, Some(pin))))
+    };
     let entries: Vec<(&String, &(GitOid, bool))> = listing.iter().filter(|(rel, _)| !changed.contains(*rel)).collect();
-    let results: Vec<Result<Option<(String, SystemTime, Option<layr_objects::fsutil::FileStatKey>)>, String>> = entries.par_iter()
-        .map(|&(rel, &(oid, is_link))| {
-            if !verify_blobs && is_link { return Ok(None); }
-            let path = root.join(rel);
-            layr_objects::cost::inc(layr_objects::cost::Cost::FilesStat);
-            if Repo::validate_workspace_rel_path(root, rel).is_err() { return Err(rel.clone()); }
-            let Ok(meta) = path.symlink_metadata() else { return Err(rel.clone()); };
-            if is_link {
-                return if meta.is_symlink() && !crate::inputs::differs_from_head(&path, oid, true) {
-                    Ok(None)
-                } else {
-                    Err(rel.clone())
-                };
-            }
-            if !meta.is_file() { return Err(rel.clone()); }
-            if !verify_blobs {
-                return meta.modified().map(|t| Some((rel.clone(), t, None))).map_err(|_| rel.clone());
-            }
-            // Pin stat key from the same O_NOFOLLOW fd whose bytes match `oid` to close TOCTOU.
-            let Ok(mut f) = layr_objects::fsutil::open_nofollow(&path, false, false) else { return Err(rel.clone()); };
-            let Ok(fmeta) = f.metadata() else { return Err(rel.clone()); };
-            if !fmeta.is_file() { return Err(rel.clone()); }
-            let mut bytes = Vec::new();
-            if std::io::Read::read_to_end(&mut f, &mut bytes).is_err() || git_hash(GitObjKind::Blob, &bytes) != oid {
-                return Err(rel.clone());
-            }
-            let Ok(after) = f.metadata() else { return Err(rel.clone()); };
-            let pin = layr_objects::fsutil::FileStatKey::of(&after);
-            if pin != layr_objects::fsutil::FileStatKey::of(&fmeta) { return Err(rel.clone()); }
-            after.modified().map(|t| Some((rel.clone(), t, Some(pin)))).map_err(|_| rel.clone())
-        })
-        .collect();
+    let results: Vec<_> = entries.par_iter().map(|&(rel, &(oid, is_link))| (rel, check(rel, oid, is_link))).collect();
     let mut clean = Vec::new();
-    for res in results {
+    for (rel, res) in results {
         match res {
-            Ok(Some(item)) => clean.push(item),
-            Ok(None) => {}
-            Err(rel) => { changed.insert(rel); }
+            Some(item) => clean.extend(item),
+            None => { changed.insert(rel.clone()); }
         }
     }
-    let mut dirs = BTreeSet::new();
-    for rel in listing.keys() {
-        for d in ancestors(rel) {
-            if !d.is_empty() { dirs.insert(d); }
-        }
-    }
-    let mut clean_dirs = Vec::with_capacity(dirs.len());
-    for d in dirs {
-        if Repo::validate_workspace_rel_path(root, d).is_ok()
-            && let Ok(m) = root.join(d).symlink_metadata()
-            && m.is_dir()
-            && let Ok(mt) = m.modified()
-        {
-            clean_dirs.push((d.to_owned(), mt));
-        }
-    }
+    let dirs: BTreeSet<&str> = listing.keys().flat_map(|rel| ancestors(rel)).filter(|d| !d.is_empty()).collect();
+    let clean_dirs = dirs.into_iter().filter_map(|d| {
+        Repo::validate_workspace_rel_path(root, d).ok()?;
+        let meta = root.join(d).symlink_metadata().ok().filter(fs::Metadata::is_dir)?;
+        Some((d.to_owned(), meta.modified().ok()?))
+    }).collect();
     (clean, clean_dirs)
 }
 
@@ -2984,7 +2925,7 @@ fn bump_dirs(root_dir: &RootDir, dirs: BTreeMap<String, SystemTime>) -> Result<(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SetMtime {
-    Updated(Option<(layr_objects::fsutil::FileStatKey, layr_objects::fsutil::FileStatKey, u32)>),
+    Updated(Option<(FileStatKey, FileStatKey, u32)>),
     Skipped,
     Symlink,
 }
@@ -3144,7 +3085,7 @@ fn open_regular_nofollow(root: &RootDir, rel: &Path) -> std::io::Result<OpenRegu
 /// cannot escape the workspace and read-only (`0444`) files work. Callers (`bump_changed`) resolve
 /// symlinks explicitly.
 fn set_regular_file_mtime(
-    root: &RootDir, rel: &Path, target: SystemTime, expected: Option<SystemTime>, pin: Option<&layr_objects::fsutil::FileStatKey>,
+    root: &RootDir, rel: &Path, target: SystemTime, expected: Option<SystemTime>, pin: Option<&FileStatKey>,
 ) -> std::io::Result<SetMtime> {
     let file = match open_regular_nofollow(root, rel)? {
         OpenRegular::File(f) => f,
@@ -3153,7 +3094,7 @@ fn set_regular_file_mtime(
     };
     let meta = file.metadata()?;
     if !meta.is_file() { return Ok(SetMtime::Skipped); }
-    if let Some(pin) = pin && layr_objects::fsutil::FileStatKey::of(&meta) != *pin { return Ok(SetMtime::Skipped); }
+    if let Some(pin) = pin && FileStatKey::of(&meta) != *pin { return Ok(SetMtime::Skipped); }
     let current = meta.modified()?;
     let Some(expected) = expected else {
         if current >= target { return Ok(SetMtime::Updated(None)); }
@@ -3170,13 +3111,18 @@ fn set_regular_file_mtime(
         let mode = { use std::os::unix::fs::PermissionsExt; after.permissions().mode() & 0o777 };
         #[cfg(not(unix))]
         let mode = 0o644;
-        return Ok(SetMtime::Updated(Some((layr_objects::fsutil::FileStatKey::of(&meta), layr_objects::fsutil::FileStatKey::of(&after), mode))));
+        return Ok(SetMtime::Updated(Some((FileStatKey::of(&meta), FileStatKey::of(&after), mode))));
     }
+    put_back_mtime(&file, expected)?;
+    Ok(SetMtime::Skipped)
+}
+
+fn put_back_mtime(file: &fs::File, expected: SystemTime) -> std::io::Result<()> {
     file.set_modified(expected)?;
     if file.metadata()?.modified()? != expected {
         return Err(std::io::Error::other("filesystem did not keep the modification time it had"));
     }
-    Ok(SetMtime::Skipped)
+    Ok(())
 }
 
 /// Optionally lower a clean subdirectory's mtime without following symlinks when it still holds
@@ -3193,15 +3139,23 @@ fn set_dir_mtime(root: &RootDir, rel: &Path, target: SystemTime, expected: Syste
         return Ok(());
     }
     if dir.metadata()?.modified()? == target { return Ok(()); }
-    dir.set_modified(expected)?;
-    if dir.metadata()?.modified()? != expected {
-        return Err(std::io::Error::other("filesystem did not keep the directory modification time it had"));
-    }
-    Ok(())
+    put_back_mtime(&dir, expected)
 }
 
 #[cfg(test)]
 impl CacheManager {
+    /// Stage `src_dir` through the save gate and record the entry it publishes. `origin` is the
+    /// caller's evidence for its outputs.
+    pub(crate) fn save_cache(
+        repo: &Repo, commit_oid: &str, cache_name: &str, src_dir: &Path, adapter: &str, platform: &PlatformKey,
+        origin: Option<&CacheOriginMeta>,
+    ) -> Result<SaveOutcome> {
+        let _barrier = repo.pool.lock_gc_shared()?;
+        let out = Self::stage_cache(repo, commit_oid, cache_name, src_dir, adapter, platform, None, None, origin, None, &mut InstallChecks::default())?;
+        if let SaveOutcome::Published(rec) = &out { Self::record_entry(repo, rec)?; }
+        Ok(out)
+    }
+
     /// Save `src_dir` as a clean build of `commit_oid`, past the gate.
     pub(crate) fn save_seed(
         repo: &Repo, commit_oid: &str, cache_name: &str, src_dir: &Path, adapter: &str, platform: &PlatformKey,

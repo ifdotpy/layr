@@ -3,12 +3,11 @@
 
 use super::{
     clang, compute_action_key, compute_direct_key, compiler_version_fingerprint,
-    contains_time_macro, encode_artifact, has_include_probe, is_supported_cc_binary,
+    contains_time_macro, encode_artifact, has_include_probe, is_supported_cc_binary, load_valid_manifest,
     parse_cacheable_compile, parse_makefile_deps, run_preprocessor, store_direct_manifest,
-    ActionExecCtx, DirectManifest, ParsedCompile, PreparedCompileMiss,
+    ActionExecCtx, ParsedCompile, PreparedCompileMiss,
 };
 use crate::cache_common::{lookup_action_oid, resolve_under, upsert_action_row};
-use crate::digest_cache::hash_file_blake3_cached;
 use anyhow::{bail, Context, Result};
 use layr_core::ProjectDb;
 use layr_objects::ObjectPool;
@@ -255,17 +254,17 @@ fn fast_starts_with_cc(cmd: &str) -> bool {
 fn classify_entry(entry: &CompDbEntry, canon_dirs: &HashMap<&str, PathBuf>) -> Option<WorkItem> {
     let dir = canon_dirs.get(entry.directory.as_str())?;
     let missing_out = entry.output.as_deref().is_some_and(|out| !resolve_under(dir, Path::new(out)).is_file());
-    if let Some(args) = &entry.arguments && !args.is_empty() {
-        let stripped = strip_compiler_wrappers(args);
-        if stripped.is_empty() || !is_supported_cc_binary(&stripped[0]) || !stripped[1..].iter().any(|a| a == "-c") {
-            return None;
-        }
-        return Some(if missing_out {
+    let compile_item = |argv: &[String]| {
+        let argv = strip_compiler_wrappers(argv);
+        let (compiler, args) = argv.split_first()?;
+        if !is_supported_cc_binary(compiler) || !args.iter().any(|a| a == "-c") { return None; }
+        Some(if missing_out {
             WorkItem::MissingOutput
         } else {
-            WorkItem::Compile { dir: dir.clone(), out: entry.output.clone(), argv: stripped.to_vec() }
-        });
-    }
+            WorkItem::Compile { dir: dir.clone(), out: entry.output.clone(), argv: argv.to_vec() }
+        })
+    };
+    if let Some(args) = &entry.arguments && !args.is_empty() { return compile_item(args); }
     let cmd = entry.command.as_deref()?.trim();
     if cmd.is_empty() || !cmd.contains("-c") || !fast_starts_with_cc(cmd) {
         return None;
@@ -274,16 +273,7 @@ fn classify_entry(entry: &CompDbEntry, canon_dirs: &HashMap<&str, PathBuf>) -> O
     if missing_out && !cmd.starts_with(['"', '\'']) && cmd.split_ascii_whitespace().any(|t| t == "-c") {
         return Some(WorkItem::MissingOutput);
     }
-    let raw_argv = split_shell_command(cmd)?;
-    let stripped = strip_compiler_wrappers(&raw_argv);
-    if stripped.is_empty() || !is_supported_cc_binary(&stripped[0]) || !stripped[1..].iter().any(|a| a == "-c") {
-        return None;
-    }
-    Some(if missing_out {
-        WorkItem::MissingOutput
-    } else {
-        WorkItem::Compile { dir: dir.clone(), out: entry.output.clone(), argv: stripped.to_vec() }
-    })
+    compile_item(&split_shell_command(cmd)?)
 }
 
 /// Seed `layr-cc` action cache (`cc:` + `dm:`) from compilation database entries without recompiling.
@@ -377,20 +367,12 @@ fn check_object_fresh(cwd: &Path, parsed: &ParsedCompile, ninja_deps: &HashMap<P
     Some(obj_mtime)
 }
 
-fn direct_manifest_valid_and_cached(pool: &ObjectPool, db: &ProjectDb, parsed: &ParsedCompile, direct_key: &str) -> bool {
-    let Ok(Some(oid)) = lookup_action_oid(db, direct_key) else { return false };
-    let Ok(raw) = pool.get_blob(&oid) else { return false };
-    let Ok(manifest) = serde_json::from_slice::<DirectManifest>(&raw) else { return false };
-    if clang::frameworks(&parsed.canonical_args)
-        && !manifest.framework_search.as_deref().is_some_and(clang::Search::unchanged)
-    {
-        return false;
-    }
-    if manifest.shadow_probes.iter().any(|p| !matches!(Path::new(p).try_exists(), Ok(false))) { return false; }
-    if !manifest.headers.iter().all(|(hp, want)| hash_file_blake3_cached(Path::new(hp)).is_ok_and(|got| got == *want)) {
-        return false;
-    }
-    lookup_action_oid(db, &manifest.action_key).ok().flatten().is_some_and(|oid| pool.has_blob(&oid))
+fn artifact_cached(pool: &ObjectPool, db: &ProjectDb, action_key: &str) -> bool {
+    lookup_action_oid(db, action_key).ok().flatten().is_some_and(|oid| pool.has_blob(&oid))
+}
+
+fn direct_manifest_valid_and_cached(pool: &ObjectPool, db: &ProjectDb, canonical_args: &[String], direct_key: &str) -> bool {
+    load_valid_manifest(pool, db, canonical_args, direct_key).ok().flatten().is_some_and(|m| artifact_cached(pool, db, &m.action_key))
 }
 
 fn memoized_compiler_version(
@@ -405,13 +387,11 @@ fn memoized_compiler_version(
 }
 
 fn extract_output_arg(args: &[String]) -> Option<&str> {
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "-o" { return args.get(i + 1).map(String::as_str); }
-        if let Some(rest) = args[i].strip_prefix("-o").filter(|r| !r.is_empty()) { return Some(rest); }
-        i += 1;
+    let i = args.iter().position(|a| a.starts_with("-o"))?;
+    match &args[i][2..] {
+        "" => args.get(i + 1).map(String::as_str),
+        joined => Some(joined),
     }
-    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -441,10 +421,10 @@ fn seed_one(
     };
     let version = format!("{compiler}\0{ver}");
     let frameworks = clang::frameworks(&parsed.canonical_args);
-    let direct = parsed.direct_allowed && parsed.response_files.is_empty() && (!frameworks || clang::supported(&parsed.canonical_args));
+    let direct = parsed.allows_direct_mode();
     let source_hash = blake3::hash(&raw_source);
     let direct_key = compute_direct_key(&version, &parsed, &source_hash, &ctx);
-    if direct && direct_manifest_valid_and_cached(pool, db, &parsed, &direct_key) {
+    if direct && direct_manifest_valid_and_cached(pool, db, &parsed.canonical_args, &direct_key) {
         return EntryOutcome::AlreadyCached;
     }
 
@@ -456,33 +436,23 @@ fn seed_one(
     let Some(action_key) = compute_action_key(&version, &parsed, &pp, &source_hash, &ctx) else {
         return EntryOutcome::SkippedPassthrough("dependency list unreadable".into());
     };
-    let framework_search = if eligible && frameworks {
-        clang::trace(cwd, &parsed.input_file, &pp.dependencies, &pp.stdout, &pp.stderr, env.get("SDKROOT").map(String::as_str)).map(Box::new)
-    } else { None };
-    let deps = (eligible && (!frameworks || framework_search.is_some())).then_some(pp.dependencies);
-    let cc_already = lookup_action_oid(db, &action_key).ok().flatten().is_some_and(|oid| pool.has_blob(&oid));
-    let dm_needed = deps.is_some() && !direct_manifest_valid_and_cached(pool, db, &parsed, &direct_key);
+    let prepared = PreparedCompileMiss::new(parsed, pp, &ctx, action_key, direct_key, eligible);
+    let cc_already = artifact_cached(pool, db, &prepared.action_key);
+    let dm_needed = prepared.dep_paths.is_some()
+        && !direct_manifest_valid_and_cached(pool, db, &prepared.canonical_args, &prepared.direct_key);
     if cc_already && !dm_needed { return EntryOutcome::AlreadyCached; }
 
     if !cc_already {
-        let abs_output = resolve_under(cwd, &parsed.output_file);
+        let abs_output = resolve_under(cwd, &prepared.output_file);
         let Ok(obj_bytes) = fs::read(&abs_output) else { return EntryOutcome::SkippedStale };
         if fs::metadata(&abs_output).and_then(|m| m.modified()).ok() != Some(obj_mtime) { return EntryOutcome::SkippedStale; }
         let payload = encode_artifact(&obj_bytes);
         let Ok(oid) = pool.put_blob(&payload) else { return EntryOutcome::SkippedPassthrough("failed to store object blob".into()); };
-        if upsert_action_row(db, &action_key, &oid, payload.len() as i64).is_err() {
+        if upsert_action_row(db, &prepared.action_key, &oid, payload.len() as i64).is_err() {
             return EntryOutcome::SkippedPassthrough("failed to record action cache row".into());
         }
     }
-    if dm_needed {
-        let prepared = PreparedCompileMiss {
-            response_files: parsed.response_files, action_key, direct_key, cwd: cwd.to_path_buf(),
-            input_file: parsed.input_file, output_file: parsed.output_file, canonical_args: parsed.canonical_args,
-            dep_paths: deps, framework_search, depfile: parsed.dep_file.as_ref().map(|_| pp.depfile),
-            plugin_inputs: Vec::new(),
-        };
-        let _ = store_direct_manifest(pool, db, &prepared);
-    }
+    if dm_needed { let _ = store_direct_manifest(pool, db, &prepared); }
     EntryOutcome::Seeded
 }
 

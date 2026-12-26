@@ -45,13 +45,7 @@ impl CacheAdapter for NoopAdapter {
     }
 
     fn relocate(&self, ctx: &RelocateContext) -> Result<RelocateReport> {
-        Ok(RelocateReport {
-            rewritten_files: 0,
-            checked_files: 0,
-            baseline_mtime: Some(ctx.baseline_mtime),
-            notes: Vec::new(),
-            warnings: Vec::new(),
-        })
+        Ok(RelocateReport { baseline_mtime: Some(ctx.baseline_mtime), ..Default::default() })
     }
 }
 

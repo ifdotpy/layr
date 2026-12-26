@@ -1,5 +1,6 @@
 use crate::crypto::LayerKey;
-use crate::fsutil::{ctime_marker, has_trusted_ctime, FileStatKey, StatAt};
+use crate::cost::{self, Cost};
+use crate::fsutil::{ctime_marker, has_trusted_ctime, time_parts, FileStatKey, StatAt};
 use crate::git_codec::{decode_loose_git, encode_loose_git, GitObjKind};
 use crate::git_pack::{encode_pack_entry, GitPackSet, GitPackWriter, ObjectTooLarge, PackWrite, SourceGitObjects, MAX_PACKED_OBJECT};
 use crate::id::{GitOid, ObjectId};
@@ -23,7 +24,7 @@ const CHUNK_THRESHOLD: usize = 1024 * 1024;
 const CHUNK_SIZE: usize = 1024 * 1024;
 const ZSTD_LEVEL: i32 = 3;
 /// Minimum byte length of a valid blob frame (`4-byte magic + 8-byte u64 len + >=4-byte zstd magic`).
-const MIN_BLOB_FRAME_LEN: u64 = 16;
+pub(crate) const MIN_BLOB_FRAME_LEN: u64 = 16;
 /// Minimum byte length of a valid zlib-compressed loose Git object (2-byte header + payload + 4-byte adler32).
 const MIN_GIT_OBJECT_LEN: u64 = 8;
 /// `stat_index/*.tsv`: `dev ino size mtime mtime_ns ctime ctime_ns oid path` per trusted file.
@@ -37,13 +38,24 @@ fn is_valid_existing_file(path: &Path, min_len: u64) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() >= min_len)
 }
 
+/// Whether the file at `path` is valid and its mtime was refreshed (`UTIME_NOW`), so concurrent GC
+/// cannot collect it when it is reused without rewriting.
+fn touch_existing_file(path: &Path, min_len: u64) -> bool {
+    is_valid_existing_file(path, min_len) && touch_mtime(path)
+}
+
+/// Count a write that an already stored copy replaced.
+fn deduped(reused: bool) -> bool {
+    if reused { cost::inc(Cost::ObjectsDeduped); }
+    reused
+}
+
 /// Optional read-through callback for transparently fetching missing objects from
 /// LAN peers or S3/cloud remotes (ADR-0005, ADR-0008).
 pub trait ReadThroughFetcher: Send + Sync {
     fn fetch_blob(&self, id: &ObjectId) -> Result<Option<Vec<u8>>>;
     fn fetch_git(&self, oid: &GitOid) -> Result<Option<Vec<u8>>>;
     fn prefetch_blobs(&self, _ids: &[ObjectId]) {}
-    fn prefetch_git(&self, _oids: &[GitOid]) {}
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -247,18 +259,16 @@ impl ObjectPool {
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::Unsupported) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        if blocking {
-            if let Err(e) = file.lock_shared() {
-                if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::Unsupported) { return Ok(None); }
-                return Err(e.into());
-            }
-        } else {
+        let locked = if blocking { file.lock_shared() } else {
             match file.try_lock_shared() {
-                Ok(()) => {}
+                Ok(()) => Ok(()),
                 Err(fs::TryLockError::WouldBlock) => return Ok(None),
-                Err(fs::TryLockError::Error(e)) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::Unsupported) => return Ok(None),
-                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+                Err(fs::TryLockError::Error(e)) => Err(e),
             }
+        };
+        match locked {
+            Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::Unsupported) => return Ok(None),
+            res => res?,
         }
         self.git_packs.pin_enter();
         Ok(Some(GitPackPinGuard { packs: Arc::clone(&self.git_packs), _lock: file, _not_send: std::marker::PhantomData }))
@@ -268,7 +278,7 @@ impl ObjectPool {
     /// When `grace` is zero, waits at most one coarse filesystem timer tick so pre-mark objects are `< cutoff`.
     pub fn fs_clock_cutoff(&self, grace: Duration) -> Result<SystemTime> {
         let sample = || -> Result<SystemTime> {
-            let p = self.root.join("tmp").join(format!("gc-clock-{}-{}", std::process::id(), rand::random::<u32>()));
+            let p = self.tmp_path("gc-clock");
             let mtime = fs::File::create(&p)?.metadata()?.modified()?;
             let _ = fs::remove_file(&p);
             Ok(mtime)
@@ -363,8 +373,7 @@ impl ObjectPool {
                 pack.find(oid).is_some() && *fresh.get_or_init(|| crate::git_pack::freshen_pack(pack.path()).is_ok())
             });
             if packed { return false; }
-            let p = self.git_path(oid);
-            !(is_valid_existing_file(&p, MIN_GIT_OBJECT_LEN) && touch_mtime(&p))
+            !touch_existing_file(&self.git_path(oid), MIN_GIT_OBJECT_LEN)
         }
     }
 
@@ -450,7 +459,7 @@ impl ObjectPool {
                 match item {
                     Fetched::Packed(entry, keep) => {
                         writer.append(*oid, &entry)?;
-                        crate::cost::add(crate::cost::Cost::ObjectBytesWritten, entry.len() as u64);
+                        cost::add(Cost::ObjectBytesWritten, entry.len() as u64);
                         if keep { out.kept.push(*oid); }
                     }
                     Fetched::Absent => out.absent.push(*oid),
@@ -462,8 +471,8 @@ impl ObjectPool {
         out.packed = oids.len() - out.absent.len() - out.large.len();
         if out.packed == 0 { return Ok(out); }
         if let PackWrite::Written(_) = writer.finish(self.git_packs.dir())? {
-            crate::cost::inc(crate::cost::Cost::GitPacksWritten);
-            crate::cost::add(crate::cost::Cost::GitObjectsPacked, out.packed as u64);
+            cost::inc(Cost::GitPacksWritten);
+            cost::add(Cost::GitObjectsPacked, out.packed as u64);
         }
         self.git_packs.reload();
         Ok(out)
@@ -472,36 +481,31 @@ impl ObjectPool {
     /// Check whether `id` exists locally and refresh its mtime (`UTIME_NOW`) so concurrent GC
     /// cannot collect it when reused without rewriting. Returns `false` if missing or untouchable.
     pub fn touch_blob_if_present(&self, id: &ObjectId) -> bool {
-        let p = self.blob_path(id);
         self.packs.touch_pack_if_contains(id)
-            || (is_valid_existing_file(&p, MIN_BLOB_FRAME_LEN) && touch_mtime(&p))
+            || touch_existing_file(&self.blob_path(id), MIN_BLOB_FRAME_LEN)
             || (self.packs.refresh_if_changed() && self.packs.touch_pack_if_contains(id))
     }
 
-    /// Check whether `oid` exists locally and refresh its mtime (`UTIME_NOW`) so concurrent GC
-    /// cannot collect it when reused without rewriting.
-    pub fn touch_git_if_present(&self, oid: &GitOid) -> bool {
-        let p = self.git_path(oid);
-        is_valid_existing_file(&p, MIN_GIT_OBJECT_LEN) && touch_mtime(&p)
+    /// Whether a new write of blob `id` can reuse the stored copy: a pack (never for a private
+    /// blob) or the loose file at `path`.
+    fn reuse_blob(&self, id: &ObjectId, path: &Path, private: bool) -> bool {
+        deduped((!private && self.packs.touch_pack_if_contains(id)) || touch_existing_file(path, MIN_BLOB_FRAME_LEN))
+    }
+
+    /// A unique path in `objects/tmp/`.
+    fn tmp_path(&self, tag: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        self.root.join("tmp").join(format!("{tag}-{}-{nanos}-{}", std::process::id(), rand::random::<u32>()))
     }
 
     /// Lock-free atomic write (temp file + rename, optional mode 0600 for private blobs).
     /// Only deduplicates when the existing file is valid AND its mtime was successfully refreshed.
     fn atomic_write(&self, dst: &Path, bytes: &[u8], private: bool, min_len: u64) -> Result<()> {
-        if is_valid_existing_file(dst, min_len) && touch_mtime(dst) {
-            crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
-            return Ok(());
-        }
+        if deduped(touch_existing_file(dst, min_len)) { return Ok(()); }
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp_name = format!(
-            "tmp-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos(),
-            rand::random::<u32>()
-        );
-        let tmp = self.root.join("tmp").join(tmp_name);
+        let tmp = self.tmp_path("tmp");
         {
             let mut f = fs::File::create(&tmp)?;
             #[cfg(unix)]
@@ -514,22 +518,13 @@ impl ObjectPool {
             // `core.fsyncObjectFiles = false` and avoiding ~4ms/object APFS/NVMe barrier stalls).
         }
         // On concurrent identical content-addressed writes, rename is atomic on POSIX.
-        match fs::rename(&tmp, dst) {
-            Ok(()) => {
-                crate::cost::inc(crate::cost::Cost::ObjectsWritten);
-                crate::cost::add(crate::cost::Cost::ObjectBytesWritten, bytes.len() as u64);
-                Ok(())
-            }
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                if is_valid_existing_file(dst, min_len) && touch_mtime(dst) {
-                    crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
-                    Ok(())
-                } else {
-                    Err(e.into())
-                }
-            }
+        if let Err(e) = fs::rename(&tmp, dst) {
+            let _ = fs::remove_file(&tmp);
+            return if deduped(touch_existing_file(dst, min_len)) { Ok(()) } else { Err(e.into()) };
         }
+        cost::inc(Cost::ObjectsWritten);
+        cost::add(Cost::ObjectBytesWritten, bytes.len() as u64);
+        Ok(())
     }
 
     /// Store raw bytes in `~/.layr/objects/blobs/` (zstd-compressed; chunked if > 1 MiB).
@@ -585,9 +580,7 @@ impl ObjectPool {
     /// Store a `CHK1` `ChunkManifest` referencing pre-stored chunk `ObjectId`s.
     /// Automatically participates in `collect_blob_closure`, peer sync, S3 push, and GC.
     pub fn put_chunked_manifest(&self, total_len: u64, chunks: Vec<ObjectId>) -> Result<ObjectId> {
-        let manifest = ChunkManifest { total_len, chunks };
-        let mbytes = serde_json::to_vec(&manifest)?;
-        self.put_raw_frame(b"CHK1", &mbytes, false)
+        self.put_raw_frame(b"CHK1", &serde_json::to_vec(&ChunkManifest { total_len, chunks })?, false)
     }
 
     /// Decode a `CHK1` `ChunkManifest` directly without reassembling all chunks into memory.
@@ -601,14 +594,8 @@ impl ObjectPool {
 
     fn put_blob_inner(&self, data: &[u8], private: bool) -> Result<ObjectId> {
         if !private && data.len() > CHUNK_THRESHOLD {
-            let mut chunks = Vec::new();
-            for chunk in data.chunks(CHUNK_SIZE) {
-                let cid = self.put_raw_frame(b"RAW1", chunk, false)?;
-                chunks.push(cid);
-            }
-            let manifest = ChunkManifest { total_len: data.len() as u64, chunks };
-            let mbytes = serde_json::to_vec(&manifest)?;
-            return self.put_raw_frame(b"CHK1", &mbytes, false);
+            let chunks = data.chunks(CHUNK_SIZE).map(|chunk| self.put_raw_chunk(chunk)).collect::<Result<_>>()?;
+            return self.put_chunked_manifest(data.len() as u64, chunks);
         }
         self.put_raw_frame(b"RAW1", data, private)
     }
@@ -616,12 +603,7 @@ impl ObjectPool {
     fn put_raw_frame(&self, magic: &[u8; 4], payload: &[u8], private: bool) -> Result<ObjectId> {
         let id = ObjectId::hash_tagged(magic, payload);
         let path = self.blob_path(&id);
-        if (!private && self.packs.touch_pack_if_contains(&id))
-            || (is_valid_existing_file(&path, MIN_BLOB_FRAME_LEN) && touch_mtime(&path))
-        {
-            crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
-            return Ok(id);
-        }
+        if self.reuse_blob(&id, &path, private) { return Ok(id); }
         let compressed = zstd_compress(payload)?;
         let mut frame = Vec::with_capacity(4 + 8 + compressed.len());
         frame.extend_from_slice(magic);
@@ -633,21 +615,16 @@ impl ObjectPool {
 
     /// Read raw encoded frame bytes (for zero-knowledge peer/S3 replication).
     pub fn get_blob_raw_frame(&self, id: &ObjectId) -> Result<Vec<u8>> {
-        if let Some(res) = self.packs.read_frame(id) {
-            crate::cost::inc(crate::cost::Cost::ObjectReads);
-            return res;
+        let loose = || {
+            let path = self.blob_path(id);
+            is_valid_existing_file(&path, MIN_BLOB_FRAME_LEN).then(|| Ok(fs::read(&path)?))
+        };
+        let new_pack = || self.packs.refresh_if_changed().then(|| self.packs.read_frame(id)).flatten();
+        if let Some(frame) = self.packs.read_frame(id).or_else(loose).or_else(new_pack) {
+            cost::inc(Cost::ObjectReads);
+            return frame;
         }
         let path = self.blob_path(id);
-        if is_valid_existing_file(&path, MIN_BLOB_FRAME_LEN) {
-            crate::cost::inc(crate::cost::Cost::ObjectReads);
-            return Ok(fs::read(&path)?);
-        }
-        if self.packs.refresh_if_changed()
-            && let Some(res) = self.packs.read_frame(id)
-        {
-            crate::cost::inc(crate::cost::Cost::ObjectReads);
-            return res;
-        }
         if let Some(f) = &self.fetcher
             && let Some(bytes) = f.fetch_blob(id)? {
                 self.atomic_write(&path, &bytes, false, MIN_BLOB_FRAME_LEN)?;
@@ -662,12 +639,7 @@ impl ObjectPool {
     /// Store an already-encoded frame received from a remote peer/S3 (verifying hash!).
     pub fn put_blob_raw_frame(&self, expected_id: &ObjectId, frame: &[u8], private: bool) -> Result<()> {
         let dst = self.blob_path(expected_id);
-        if (!private && self.packs.touch_pack_if_contains(expected_id))
-            || (is_valid_existing_file(&dst, MIN_BLOB_FRAME_LEN) && touch_mtime(&dst))
-        {
-            crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
-            return Ok(());
-        }
+        if self.reuse_blob(expected_id, &dst, private) { return Ok(()); }
         decode_and_verify_blob_frame(expected_id, frame)?;
         self.atomic_write(&dst, frame, private, MIN_BLOB_FRAME_LEN)
     }
@@ -723,15 +695,8 @@ impl ObjectPool {
     pub fn put_git_object(&self, kind: GitObjKind, body: &[u8]) -> Result<GitOid> {
         // Hash first: an object already stored needs no compression.
         let oid = crate::git_codec::git_hash(kind, body);
-        if self.freshen_packed_git(&oid)? {
-            crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
-            return Ok(oid);
-        }
         let path = self.git_path(&oid);
-        if is_valid_existing_file(&path, MIN_GIT_OBJECT_LEN) && touch_mtime(&path) {
-            crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
-            return Ok(oid);
-        }
+        if deduped(self.freshen_packed_git(&oid)? || touch_existing_file(&path, MIN_GIT_OBJECT_LEN)) { return Ok(oid); }
         let (_, compressed) = encode_loose_git(kind, body)?;
         self.atomic_write(&path, &compressed, false, MIN_GIT_OBJECT_LEN)?;
         Ok(oid)
@@ -743,17 +708,14 @@ impl ObjectPool {
         if actual != *expected_oid {
             bail!("git object SHA-1 mismatch: expected {expected_oid}, got {actual}");
         }
-        if self.freshen_packed_git(expected_oid)? {
-            crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
-            return Ok(());
-        }
+        if deduped(self.freshen_packed_git(expected_oid)?) { return Ok(()); }
         self.atomic_write(&self.git_path(expected_oid), compressed, false, MIN_GIT_OBJECT_LEN)
     }
 
     pub fn get_git_raw(&self, oid: &GitOid) -> Result<Vec<u8>> {
         let path = self.git_path(oid);
         if let Ok(bytes) = fs::read(&path) && bytes.len() as u64 >= MIN_GIT_OBJECT_LEN {
-            crate::cost::inc(crate::cost::Cost::ObjectReads);
+            cost::inc(Cost::ObjectReads);
             return Ok(bytes);
         }
         let (kind, body) = self.get_git_object_inner(oid, false)?;
@@ -845,18 +807,18 @@ impl ObjectPool {
     fn get_git_object_inner(&self, oid: &GitOid, pinned: bool) -> Result<(GitObjKind, Vec<u8>)> {
         let mut pack_err = None;
         match self.git_packs.read_if_loaded(oid, pinned) {
-            Ok(Some(packed)) => { crate::cost::inc(crate::cost::Cost::ObjectReads); return Ok(packed); }
+            Ok(Some(packed)) => { cost::inc(Cost::ObjectReads); return Ok(packed); }
             Ok(None) => {}
             Err(e) => pack_err = Some(e),
         }
         let path = self.git_path(oid);
         let raw = match fs::read(&path) {
-            Ok(bytes) if bytes.len() as u64 >= MIN_GIT_OBJECT_LEN => { crate::cost::inc(crate::cost::Cost::ObjectReads); bytes }
+            Ok(bytes) if bytes.len() as u64 >= MIN_GIT_OBJECT_LEN => { cost::inc(Cost::ObjectReads); bytes }
             other => {
                 let truncated = other.is_ok();
                 if let Err(ref e) = other && e.kind() != std::io::ErrorKind::NotFound { return Err(other.unwrap_err().into()); }
                 if let Some(err) = pack_err { return Err(err); }
-                if let Some(packed) = self.git_packs.read(oid)? { crate::cost::inc(crate::cost::Cost::ObjectReads); return Ok(packed); }
+                if let Some(packed) = self.git_packs.read(oid)? { cost::inc(Cost::ObjectReads); return Ok(packed); }
                 if let Some(f) = &self.fetcher && let Some(bytes) = f.fetch_git(oid)? { self.put_git_raw(oid, &bytes)?; bytes }
                 else if truncated { bail!("corrupt truncated git object {oid}"); }
                 else { bail!("missing git object {oid}"); }
@@ -897,6 +859,14 @@ impl ObjectPool {
     /// before the call. A write through a mapping keeps both times, so the index would return the
     /// old blob. Filesystems that never advance times for such writes (tmpfs) get no reuse.
     pub fn ingest_cache(&self, dir: &Path, metadata_name: &str, oldest_output: bool) -> Result<(ObjectId, u64, Option<i64>)> {
+        /// A cache tree entry; `time` is `None` when the filesystem gave none.
+        fn cache_entry(
+            name: String, kind: EntryKind, mode: u32, size: u64, time: Option<(i64, u32)>, object_id: Option<ObjectId>, symlink_target: Option<String>,
+        ) -> TreeEntry {
+            let (mtime, mtime_nsec) = time.unwrap_or_default();
+            TreeEntry { name, kind, mode, size, mtime, mtime_nsec, epoch_mtime: time == Some((0, 0)), git_oid: None, object_id, symlink_target }
+        }
+
         struct PendingFile {
             path: PathBuf,
             rel_path: String,
@@ -996,7 +966,7 @@ impl ObjectPool {
                 // Only the root sidecar is metadata. A nested file of that name is an output.
                 if rel_prefix.is_empty() && ename == metadata_name { continue; }
                 // Exact and signed: a time before 1970 is kept, and fails a restore that needs it.
-                let emtime_opt = meta.modified().ok().map(crate::fsutil::time_parts);
+                let emtime_opt = meta.modified().ok().map(time_parts);
                 node.newest = node.newest.max(emtime_opt.map(|t| t.0));
                 #[cfg(unix)]
                 let emode = meta.permissions().mode() & 0o7777;
@@ -1005,12 +975,7 @@ impl ObjectPool {
                 let rel = if rel_prefix.is_empty() { ename.clone() } else { format!("{rel_prefix}/{ename}") };
                 if meta.file_type().is_symlink() {
                     let target = fs::read_link(&path)?.to_string_lossy().to_string();
-                    let (secs, nsec) = emtime_opt.unwrap_or_default();
-                    node.symlinks.push(TreeEntry {
-                        name: ename, kind: EntryKind::Symlink, mode: 0o120000, size: target.len() as u64,
-                        mtime: secs, mtime_nsec: nsec, epoch_mtime: emtime_opt == Some((0, 0)),
-                        git_oid: None, object_id: None, symlink_target: Some(target),
-                    });
+                    node.symlinks.push(cache_entry(ename, EntryKind::Symlink, 0o120000, target.len() as u64, emtime_opt, None, Some(target)));
                 } else if meta.is_dir() {
                     let child = scan_dir(&path, &rel, ename, emode | 0o040000, emtime_opt, all_files, metadata_name, trust)?;
                     node.newest = node.newest.max(child.newest);
@@ -1029,10 +994,7 @@ impl ObjectPool {
         let idx_path = stat_index_path(&self.root, dir);
         let prev_stats = load_stat_index(&idx_path);
         // Taken before any stat, so a trusted key is outside the racy window when it is read.
-        let now = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let now = time_parts(SystemTime::now()).0;
         // Without a marker, a settled key on the directory's own device, if its filesystem keeps
         // `ctime` across commands. overlayfs keeps it only for one mount, so it gets no rows.
         let opened = fs::File::open(dir).ok();
@@ -1091,26 +1053,17 @@ impl ObjectPool {
                 let (pf, &(oid, len)) = (&all_files[idx], &file_results[idx]);
                 total_bytes += len;
                 let kind = if pf.mode & 0o111 != 0 { EntryKind::Executable } else { EntryKind::File };
-                tree.entries.insert(pf.name.clone(), TreeEntry {
-                    name: pf.name.clone(), kind, mode: pf.mode, size: len,
-                    mtime: pf.stat.mtime_secs, mtime_nsec: pf.stat.mtime_nanos,
-                    epoch_mtime: (pf.stat.mtime_secs, pf.stat.mtime_nanos) == (0, 0),
-                    git_oid: None, object_id: Some(oid), symlink_target: None,
-                });
+                let time = Some((pf.stat.mtime_secs, pf.stat.mtime_nanos));
+                tree.entries.insert(pf.name.clone(), cache_entry(pf.name.clone(), kind, pf.mode, len, time, Some(oid), None));
             }
             let sub_results: Vec<_> = node.subdirs.par_iter()
                 .map(|sub| -> Result<_> {
                     let (sub_id, sub_bytes) = build_tree(pool, sub, all_files, file_results)?;
-                    Ok((sub.name.clone(), sub.mode, sub.mtime, sub_id, sub_bytes))
+                    Ok((cache_entry(sub.name.clone(), EntryKind::Dir, sub.mode, 0, sub.mtime, Some(sub_id), None), sub_bytes))
                 }).collect::<Result<_>>()?;
-            for (sname, smode, smtime_opt, sub_id, sub_bytes) in sub_results {
-                let (secs, nsec) = smtime_opt.unwrap_or_default();
+            for (entry, sub_bytes) in sub_results {
                 total_bytes += sub_bytes;
-                tree.entries.insert(sname.clone(), TreeEntry {
-                    name: sname, kind: EntryKind::Dir, mode: smode, size: 0,
-                    mtime: secs, mtime_nsec: nsec, epoch_mtime: smtime_opt == Some((0, 0)),
-                    git_oid: None, object_id: Some(sub_id), symlink_target: None,
-                });
+                tree.entries.insert(entry.name.clone(), entry);
             }
             Ok((pool.put_blob(&tree.encode()?)?, total_bytes))
         }
@@ -1185,7 +1138,8 @@ impl ObjectPool {
     }
 
     /// Lock-free mark-and-sweep GC removing unreferenced blobs/git objects older than `grace`.
-    pub fn sweep_unreferenced(&self, live_blobs: &HashSet<ObjectId>, live_git: &HashSet<GitOid>, grace: Duration) -> Result<GcReport> {
+    #[cfg(test)]
+    pub(crate) fn sweep_unreferenced(&self, live_blobs: &HashSet<ObjectId>, live_git: &HashSet<GitOid>, grace: Duration) -> Result<GcReport> {
         let cutoff = self.fs_clock_cutoff(grace).unwrap_or_else(|_| SystemTime::now());
         self.sweep_unreferenced_at(live_blobs, live_git, cutoff, grace, true, true)
     }
@@ -1202,10 +1156,7 @@ impl ObjectPool {
         let mut buf = Vec::with_capacity(RAW_LEAF_INDEX_MAGIC.len() + ids.len() * 32);
         buf.extend_from_slice(RAW_LEAF_INDEX_MAGIC);
         for id in ids { buf.extend_from_slice(&id.0); }
-        let tmp = self.root.join("tmp").join(format!(
-            "rawidx-{}-{}-{}", std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos(), rand::random::<u32>(),
-        ));
+        let tmp = self.tmp_path("rawidx");
         if fs::write(&tmp, &buf).is_ok() && fs::rename(&tmp, self.root.join(RAW_LEAF_INDEX_NAME)).is_err() {
             let _ = fs::remove_file(&tmp);
         }
@@ -1422,32 +1373,35 @@ impl ObjectPool {
             }
         }
         let now = SystemTime::now();
-        for (name, group) in groups {
-            let PackGroup { bytes, mut files, poison } = group;
-            if let Some(reason) = poison { plan.kept_bytes += bytes; keep(&mut plan, &name, reason); continue; }
-            let youngest = files.iter().map(|f| now.duration_since(f.3).unwrap_or_default()).min().unwrap_or_default();
-            if youngest < grace { plan.kept_bytes += bytes; continue; }
-            if let Some((ext, ..)) = files.iter().find(|f| !matches!(f.0.as_str(), "pack" | "idx" | "rev" | "bitmap" | "mtimes")) {
-                plan.kept_bytes += bytes;
-                keep(&mut plan, &name, format!("has a .{ext} file"));
-                continue;
+        for (name, PackGroup { bytes, mut files, poison }) in groups {
+            // The object count of a dead pack, or why the pack stays (`None`: too young, or in use).
+            let verdict = (|| {
+                if let Some(reason) = poison { return Err(Some(reason)); }
+                let youngest = files.iter().map(|f| now.duration_since(f.3).unwrap_or_default()).min().unwrap_or_default();
+                if youngest < grace { return Err(None); }
+                if let Some((ext, ..)) = files.iter().find(|f| !matches!(f.0.as_str(), "pack" | "idx" | "rev" | "bitmap" | "mtimes")) {
+                    return Err(Some(format!("has a .{ext} file")));
+                }
+                let file = |ext: &str| {
+                    let missing = || Some(format!("no .{ext}: an unfinished write or files Layr did not create"));
+                    files.iter().find(|f| f.0 == ext).map(|f| &f.1).ok_or_else(missing)
+                };
+                let (idx_path, _) = (file("idx")?, file("pack")?);
+                let pack = crate::git_pack::GitPack::open(idx_path).map_err(|e| Some(format!("{e:#}")))?;
+                plan.scanned_objects += pack.len() as u64;
+                if pack.oids().any(|oid| live_git.contains(&oid)) { Err(None) } else { Ok(pack.len() as u64) }
+            })();
+            match verdict {
+                Ok(objects) => {
+                    // Remove the index first, so Git and Layr stop looking into the pack before its data goes.
+                    files.sort_by_key(|f| match f.0.as_str() { "idx" => 0, "pack" => 2, _ => 1 });
+                    plan.dead.push(DeadGitPack { name, files: files.into_iter().map(|(_, p, l, t)| (p, l, t)).collect(), objects });
+                }
+                Err(reason) => {
+                    plan.kept_bytes += bytes;
+                    if let Some(reason) = reason { keep(&mut plan, &name, reason); }
+                }
             }
-            let file = |ext: &str| files.iter().find(|f| f.0 == ext).map(|f| f.1.clone());
-            let (Some(idx_path), Some(_)) = (file("idx"), file("pack")) else {
-                plan.kept_bytes += bytes;
-                let missing = if file("idx").is_none() { "idx" } else { "pack" };
-                keep(&mut plan, &name, format!("no .{missing}: an unfinished write or files Layr did not create"));
-                continue;
-            };
-            let pack = match crate::git_pack::GitPack::open(&idx_path) {
-                Ok(p) => p,
-                Err(e) => { plan.kept_bytes += bytes; keep(&mut plan, &name, format!("{e:#}")); continue; }
-            };
-            plan.scanned_objects += pack.len() as u64;
-            if pack.oids().any(|oid| live_git.contains(&oid)) { plan.kept_bytes += bytes; continue; }
-            // Remove the index first, so Git and Layr stop looking into the pack before its data goes.
-            files.sort_by_key(|f| match f.0.as_str() { "idx" => 0, "pack" => 2, _ => 1 });
-            plan.dead.push(DeadGitPack { name, files: files.into_iter().map(|(_, p, l, t)| (p, l, t)).collect(), objects: pack.len() as u64 });
         }
         plan
     }
@@ -1550,50 +1504,27 @@ impl ObjectPool {
     }
 
     pub fn subdir_stats_readonly(root: &Path, sub: &str) -> (u64, u64) {
-        fn walk(dir: &Path) -> (u64, u64) {
-            let Ok(rd) = fs::read_dir(dir) else { return (0, 0) };
-            let (mut c, mut sz) = (0u64, 0u64);
-            for f in rd.flatten() {
-                let Ok(m) = fs::symlink_metadata(f.path()) else { continue };
-                if m.file_type().is_symlink() { continue; }
-                if m.is_dir() {
-                    let (dc, dsz) = walk(&f.path());
-                    c += dc;
-                    sz += dsz;
-                } else if m.is_file() {
-                    c += 1;
-                    sz += m.len();
-                }
+        fn children(dir: &Path) -> impl Iterator<Item = PathBuf> {
+            fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())
+        }
+        fn sum(a: (u64, u64), b: (u64, u64)) -> (u64, u64) { (a.0 + b.0, a.1 + b.1) }
+        fn walk(path: &Path) -> (u64, u64) {
+            match fs::symlink_metadata(path) {
+                Ok(m) if m.is_file() => (1, m.len()),
+                Ok(m) if m.is_dir() => children(path).map(|p| walk(&p)).fold((0, 0), sum),
+                _ => (0, 0),
             }
-            (c, sz)
         }
         let dir = root.join(sub);
-        if !fs::symlink_metadata(&dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
-            return (0, 0);
-        }
-        let Ok(rd) = fs::read_dir(&dir) else { return (0, 0) };
-        let entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        entries
-            .par_iter()
-            .map(|p| {
-                let Ok(m) = fs::symlink_metadata(p) else { return (0u64, 0u64) };
-                if m.file_type().is_symlink() { (0, 0) }
-                else if m.is_dir() { walk(p) }
-                else if m.is_file() { (1, m.len()) }
-                else { (0, 0) }
-            })
-            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
-    }
-
-    pub fn subdir_stats(&self, sub: &str) -> (u64, u64) {
-        Self::subdir_stats_readonly(&self.root, sub)
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) { return (0, 0); }
+        children(&dir).collect::<Vec<_>>().par_iter().map(|p| walk(p)).reduce(|| (0, 0), sum)
     }
 
     pub fn disk_stats(&self) -> Result<(u64, u64)> {
         self.packs.refresh_if_changed();
         let (pc, pb) = self.packs.stats();
-        let (bc, bb) = self.subdir_stats("blobs");
-        let (gc, gb) = self.subdir_stats("git");
+        let (bc, bb) = Self::subdir_stats_readonly(&self.root, "blobs");
+        let (gc, gb) = Self::subdir_stats_readonly(&self.root, "git");
         Ok((pc + bc + gc, pb + bb + gb))
     }
 }

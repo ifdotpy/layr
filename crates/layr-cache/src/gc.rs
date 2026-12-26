@@ -1,8 +1,9 @@
 //! Ownership and reachability-based build cache GC (no arbitrary size cap required).
 
 use crate::adapters::{dir_disk_usage, raw_toolchain, ORIGIN_VERSION};
+use crate::cache_common::open_lock_file;
 use crate::store::{
-    cache_entry_from_row, delete_cache_key_tx, probe_unpacked_lock_noncreating, remove_path_any,
+    cache_entry_from_row, delete_cache_key_tx, is_real_dir, probe_unpacked_lock_noncreating, remove_path_any,
     remove_unpacked_if_unused, CacheEntryRecord, CacheManager, ENTRY_COLUMNS,
     EVICT_PROTECT_RECENT_SECS,
 };
@@ -12,7 +13,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 /// Result of running ownership/reachability-based cache GC (`CacheManager::gc_unreachable`).
@@ -46,16 +47,11 @@ fn entry_key(r: &CacheEntryRecord) -> EntryKey {
 }
 
 struct DbReachPlan {
-    active_lines: usize,
-    root_commits: usize,
+    /// The counts the database alone can answer.
+    report: ReachableGcReport,
     active_storage_keys: HashSet<String>,
-    kept_entries: usize,
-    kept_bytes: u64,
     evicted: Vec<CacheEntryRecord>,
     remaining_tree_ids: HashSet<String>,
-    leased_only_trees: HashSet<String>,
-    action_cache_entries: usize,
-    action_cache_bytes: u64,
 }
 
 fn plan_reachable_entries(
@@ -167,59 +163,41 @@ fn plan_reachable_entries(
         }
     }
 
-    let mut leased_only_trees = HashSet::new();
-    for (k, tree_hex) in leased_candidates {
-        if kept_keys.insert(k) {
-            leased_only_trees.insert(tree_hex);
-        }
-    }
+    // Trees that only a lease keeps.
+    let leased_only: BTreeSet<String> =
+        leased_candidates.into_iter().filter_map(|(key, tree)| kept_keys.insert(key).then_some(tree)).collect();
 
-    let (mut kept_entries, mut kept_bytes) = (0usize, 0u64);
+    let mut report = ReachableGcReport {
+        active_lines,
+        root_commits: root_commits.len(),
+        action_cache_entries: ac_count.max(0) as usize,
+        action_cache_bytes: ac_bytes.max(0) as u64,
+        in_use_skipped: leased_only.iter().map(|tree| format!("_unpacked/{tree}")).collect(),
+        ..Default::default()
+    };
     let mut evicted = Vec::new();
     let mut remaining_tree_ids = HashSet::new();
     for r in rows {
         if kept_keys.contains(&entry_key(&r)) {
-            kept_entries += 1;
-            kept_bytes += r.bytes;
+            report.kept_cache_entries += 1;
+            report.kept_cache_bytes += r.bytes;
             remaining_tree_ids.insert(r.tree_id.to_hex());
         } else {
+            report.evicted_cache_entries += 1;
+            report.evicted_cache_bytes += r.bytes;
             evicted.push(r);
         }
     }
-
-    Ok(DbReachPlan {
-        active_lines,
-        root_commits: root_commits.len(),
-        active_storage_keys,
-        kept_entries,
-        kept_bytes,
-        evicted,
-        remaining_tree_ids,
-        leased_only_trees,
-        action_cache_entries: ac_count.max(0) as usize,
-        action_cache_bytes: ac_bytes.max(0) as u64,
-    })
+    Ok(DbReachPlan { report, active_storage_keys, evicted, remaining_tree_ids })
 }
 
-fn validated_unpacked_root(repo: &Repo) -> Option<std::path::PathBuf> {
-    let caches = repo.validated_caches_root()?;
-    let root = caches.join("_unpacked");
-    fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir()).then_some(root)
-}
-
-fn probe_leased_unpacked_trees(repo: &Repo, dry_run: bool) -> Result<HashSet<String>> {
-    let mut leased = HashSet::new();
-    let Some(unpacked_root) = validated_unpacked_root(repo) else { return Ok(leased); };
-    for e in fs::read_dir(&unpacked_root).into_iter().flatten().flatten() {
-        let fname = e.file_name().to_string_lossy().into_owned();
-        if !fname.starts_with(".tmp-")
-            && e.file_type().is_ok_and(|ft| ft.is_dir())
-            && probe_unpacked_lock_noncreating(repo, &fname, dry_run)?
-        {
-            leased.insert(fname);
-        }
-    }
-    Ok(leased)
+/// Finished trees in `_unpacked`, as `(tree id, path)`. Symlinks and `.tmp-` staging are left out.
+fn unpacked_trees(repo: &Repo) -> impl Iterator<Item = (String, PathBuf)> {
+    let root = repo.validated_caches_root().map(|caches| caches.join("_unpacked")).filter(|root| is_real_dir(root));
+    root.and_then(|root| fs::read_dir(root).ok()).into_iter().flatten().flatten()
+        .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .filter(|(tree, _)| !tree.starts_with(".tmp-"))
 }
 
 fn sweep_orphan_work_slots(
@@ -231,9 +209,7 @@ fn sweep_orphan_work_slots(
 ) -> Result<(usize, u64)> {
     let Some(caches) = repo.validated_caches_root() else { return Ok((0, 0)); };
     let slots_root = caches.join(layr_core::WORK_SLOTS_DIR);
-    if !fs::symlink_metadata(&slots_root).is_ok_and(|m| m.is_dir()) {
-        return Ok((0, 0));
-    }
+    if !is_real_dir(&slots_root) { return Ok((0, 0)); }
     let list_locks = |dir: &Path| {
         fs::read_dir(dir)
             .and_then(|rd| rd.map(|e| e.map(|e| e.path())).collect::<std::io::Result<BTreeSet<_>>>())
@@ -247,27 +223,11 @@ fn sweep_orphan_work_slots(
             continue;
         }
         let Some(listed) = list_locks(&store.path()) else { continue };
-        let try_open_lock = |p: &Path, write: bool| -> std::io::Result<Option<fs::File>> {
-            match fs::symlink_metadata(p) {
-                Ok(m) if !m.is_file() => return Err(std::io::Error::other("non-regular lock")),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(e),
-                Ok(_) => {}
-            }
-            layr_objects::fsutil::opt_io(layr_objects::fsutil::open_nofollow(p, write, false))
-        };
-        let held = if dry_run {
-            let busy = listed.iter().any(|p| match try_open_lock(p, false) {
-                Ok(Some(f)) => !f.metadata().is_ok_and(|m| m.is_file()) || f.try_lock_shared().is_err(),
-                Ok(None) => false,
-                Err(_) => true,
-            });
-            if busy { None } else { Some(Vec::new()) }
+        let held: Option<Vec<fs::File>> = if dry_run {
+            let free = |p: &PathBuf| open_lock_file(p, false).is_ok_and(|f| f.is_none_or(|f| f.try_lock_shared().is_ok()));
+            listed.iter().all(free).then(Vec::new)
         } else {
-            listed.iter().map(|p| {
-                try_open_lock(p, true).ok().flatten()
-                    .filter(|f| f.metadata().is_ok_and(|m| m.is_file()) && f.try_lock().is_ok())
-            }).collect()
+            listed.iter().map(|p| open_lock_file(p, true).ok().flatten().filter(|f| f.try_lock().is_ok())).collect()
         };
         if held.is_none() || list_locks(&store.path()).as_ref() != Some(&listed) {
             in_use_skipped.push(format!("{}/{key}", layr_core::WORK_SLOTS_DIR));
@@ -276,15 +236,10 @@ fn sweep_orphan_work_slots(
         if repo.list_lines_with_archived()?.iter().any(|l| l.storage_key() == key || l.name == key) {
             continue;
         }
-        if dry_run {
-            removed += 1;
-            freed += dir_disk_usage(&store.path());
-            continue;
-        }
         let bytes = if count_bytes { dir_disk_usage(&store.path()) } else { 0 };
         #[cfg(not(unix))]
         drop(held);
-        if remove_path_any(&store.path()).is_ok() {
+        if dry_run || remove_path_any(&store.path()).is_ok() {
             removed += 1;
             freed += bytes;
         }
@@ -319,7 +274,10 @@ impl CacheManager {
 
     pub fn gc_unreachable_with_grace(repo: &Repo, dry_run: bool, grace: Duration) -> Result<ReachableGcReport> {
         repo.db.ensure_schema_not_newer("cache GC")?;
-        let leased_trees = probe_leased_unpacked_trees(repo, dry_run)?;
+        let mut leased_trees = HashSet::new();
+        for (tree, _) in unpacked_trees(repo) {
+            if probe_unpacked_lock_noncreating(repo, &tree, dry_run)? { leased_trees.insert(tree); }
+        }
         let recent_cutoff = (!grace.is_zero())
             .then(|| now_unix().saturating_sub(grace.as_secs().min(i64::MAX as u64) as i64));
 
@@ -335,79 +293,29 @@ impl CacheManager {
             })?
         };
 
-        let evicted_cache_entries = plan.evicted.len();
-        let evicted_cache_bytes: u64 = plan.evicted.iter().map(|c| c.bytes).sum();
-        let mut in_use_skipped: Vec<String> = Vec::new();
-        for tree in &leased_trees {
-            if !plan.remaining_tree_ids.contains(tree) { continue; }
-            if plan.leased_only_trees.contains(tree) {
-                in_use_skipped.push(format!("_unpacked/{tree}"));
+        let mut report = ReachableGcReport { mode: "reachable".into(), dry_run, ..plan.report };
+        for (tree, path) in unpacked_trees(repo) {
+            if plan.remaining_tree_ids.contains(&tree) { continue; }
+            let bytes = dir_disk_usage(&path);
+            match if dry_run { Ok(!leased_trees.contains(&tree)) } else { remove_unpacked_if_unused(repo, &tree) } {
+                Ok(true) => {
+                    report.cleaned_unpacked_dirs += 1;
+                    report.cleaned_unpacked_bytes += bytes;
+                }
+                Ok(false) => report.in_use_skipped.push(format!("_unpacked/{tree}")),
+                Err(_) => {}
             }
         }
-
-        let (mut cleaned_unpacked_dirs, mut cleaned_unpacked_bytes) = (0usize, 0u64);
-        if let Some(unpacked_root) = validated_unpacked_root(repo) {
-            for e in fs::read_dir(&unpacked_root).into_iter().flatten().flatten() {
-                let fname = e.file_name().to_string_lossy().into_owned();
-                if fname.starts_with(".tmp-")
-                    || plan.remaining_tree_ids.contains(&fname)
-                    || !e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir())
-                {
-                    continue;
-                }
-                let bytes = dir_disk_usage(&e.path());
-                if dry_run {
-                    if leased_trees.contains(&fname) {
-                        in_use_skipped.push(format!("_unpacked/{fname}"));
-                    } else {
-                        cleaned_unpacked_dirs += 1;
-                        cleaned_unpacked_bytes += bytes;
-                    }
-                } else {
-                    match remove_unpacked_if_unused(repo, &fname) {
-                        Ok(true) => {
-                            cleaned_unpacked_dirs += 1;
-                            cleaned_unpacked_bytes += bytes;
-                        }
-                        Ok(false) => in_use_skipped.push(format!("_unpacked/{fname}")),
-                        Err(_) => {}
-                    }
-                }
-            }
-        }
-
-        let (removed_orphan_line_dirs, removed_orphan_line_bytes) =
-            sweep_orphan_line_cache_dirs(repo, grace, dry_run, &mut in_use_skipped)?;
-
-        let (removed_orphan_work_slots, removed_orphan_work_slot_bytes) =
-            sweep_orphan_work_slots(repo, &plan.active_storage_keys, dry_run, true, &mut in_use_skipped)?;
-
+        (report.removed_orphan_line_dirs, report.removed_orphan_line_bytes) =
+            sweep_orphan_line_cache_dirs(repo, grace, dry_run, &mut report.in_use_skipped)?;
+        (report.removed_orphan_work_slots, report.removed_orphan_work_slot_bytes) =
+            sweep_orphan_work_slots(repo, &plan.active_storage_keys, dry_run, true, &mut report.in_use_skipped)?;
         // Immediate disk bytes reclaimed right now (without double-counting `evicted_cache_bytes`,
         // which reports unreferenced pool bytes eligible for `layr sys gc`).
-        let freed_bytes = cleaned_unpacked_bytes
-            .saturating_add(removed_orphan_line_bytes)
-            .saturating_add(removed_orphan_work_slot_bytes);
-
-        Ok(ReachableGcReport {
-            mode: "reachable".into(),
-            dry_run,
-            active_lines: plan.active_lines,
-            root_commits: plan.root_commits,
-            kept_cache_entries: plan.kept_entries,
-            kept_cache_bytes: plan.kept_bytes,
-            evicted_cache_entries,
-            evicted_cache_bytes,
-            cleaned_unpacked_dirs,
-            cleaned_unpacked_bytes,
-            removed_orphan_line_dirs,
-            removed_orphan_line_bytes,
-            removed_orphan_work_slots,
-            removed_orphan_work_slot_bytes,
-            action_cache_entries: plan.action_cache_entries,
-            action_cache_bytes: plan.action_cache_bytes,
-            freed_bytes,
-            in_use_skipped,
-        })
+        report.freed_bytes = report.cleaned_unpacked_bytes
+            .saturating_add(report.removed_orphan_line_bytes)
+            .saturating_add(report.removed_orphan_work_slot_bytes);
+        Ok(report)
     }
 }
 
@@ -435,22 +343,18 @@ pub(crate) fn sweep_orphan_line_cache_dirs(
         if canon_target.parent() != Some(canon_caches.as_path()) || layr_core::dir_contains_project_db(&canon_target) {
             continue;
         }
-        if dry_run {
-            removed_dirs += 1;
-            freed_bytes += dir_disk_usage(&canon_target);
-            continue;
-        }
         // Serialize against concurrent `layr fork` / `layr line new` using only the line lock file
         // (preserving canonical lock order `line lock -> archive-move.lock` without taking `snapshot_barrier`).
-        let Ok(_line_lock) = repo.try_lock_line_file(&name) else {
-            in_use_skipped.push(format!("caches/{name}"));
-            continue;
+        let _line_lock = if dry_run { None } else {
+            let Ok(lock) = repo.try_lock_line_file(&name) else {
+                in_use_skipped.push(format!("caches/{name}"));
+                continue;
+            };
+            if repo.get_line(&name)?.is_some() || repo.referenced_cache_scopes(false)?.contains(&name) { continue; }
+            Some(lock)
         };
-        if repo.get_line(&name)?.is_some() || repo.referenced_cache_scopes(false)?.contains(&name) {
-            continue;
-        }
         let bytes = dir_disk_usage(&canon_target);
-        if remove_path_any(&canon_target).is_ok() {
+        if dry_run || remove_path_any(&canon_target).is_ok() {
             removed_dirs += 1;
             freed_bytes += bytes;
         }

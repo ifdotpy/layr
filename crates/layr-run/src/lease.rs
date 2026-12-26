@@ -36,6 +36,7 @@ impl Default for LeaseMode {
 #[cfg(unix)]
 mod imp {
     use super::{LeaseMode, LEASE_TICKET_ENV, RUN_SLOTS_ENV};
+    use crate::job::retry_eintr;
     use anyhow::{anyhow, bail, Context, Result};
     use std::fs::{self, File, OpenOptions};
     use std::io::Write;
@@ -51,32 +52,16 @@ mod imp {
         owner_pid: u32,
     }
 
-    fn retry_eintr(mut f: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
-        loop {
-            match f() {
-                Ok(()) => return Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
     impl FlockGuard {
         fn lock_exclusive(path: &Path) -> Result<Self> {
             let file = open_rw_0600(path)?;
             retry_eintr(|| file.lock())?;
-            Ok(Self {
-                file,
-                owner_pid: std::process::id(),
-            })
+            Ok(Self { file, owner_pid: std::process::id() })
         }
 
         fn lock_shared(file: File) -> Result<Self> {
             retry_eintr(|| file.lock_shared())?;
-            Ok(Self {
-                file,
-                owner_pid: std::process::id(),
-            })
+            Ok(Self { file, owner_pid: std::process::id() })
         }
     }
 
@@ -102,12 +87,8 @@ mod imp {
         Ok(f)
     }
 
-    fn is_valid_ticket_name(name: &str) -> bool {
-        !name.is_empty()
-            && !name.contains('/')
-            && !name.contains('\\')
-            && !name.contains("..")
-            && (name.starts_with("active-") || name.starts_with("wait-"))
+    fn is_active_ticket_name(name: &str) -> bool {
+        name.starts_with("active-") && !name.contains(['/', '\\']) && !name.contains("..")
     }
 
     fn ticket_is_exclusive(name: &str) -> bool {
@@ -120,37 +101,18 @@ mod imp {
     }
 
     fn read_slots_from_file(path: &Path) -> Option<usize> {
-        let raw = fs::read_to_string(path).ok()?;
-        for line in raw.lines() {
-            if let Some(rest) = line.strip_prefix("slots=")
-                && let Ok(n) = rest.trim().parse::<usize>()
-                    && n > 0 {
-                        return Some(n);
-                    }
-        }
-        None
+        fs::read_to_string(path).ok()?.lines()
+            .find_map(|line| line.strip_prefix("slots=")?.trim().parse().ok().filter(|n| *n > 0))
     }
 
     fn resolve_requested_slots(explicit: Option<usize>) -> Result<Option<usize>> {
-        if let Some(n) = explicit {
-            if n == 0 {
-                bail!("--slots must be >= 1 (got 0)");
-            }
-            return Ok(Some(n));
-        }
-        if let Ok(raw) = std::env::var(RUN_SLOTS_ENV) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                let n: usize = trimmed
-                    .parse()
-                    .map_err(|_| anyhow!("invalid {RUN_SLOTS_ENV}='{trimmed}' (expected integer >= 1)"))?;
-                if n == 0 {
-                    bail!("{RUN_SLOTS_ENV} must be >= 1 (got 0)");
-                }
-                return Ok(Some(n));
-            }
-        }
-        Ok(None)
+        if explicit == Some(0) { bail!("--slots must be >= 1 (got 0)"); }
+        let env = std::env::var(RUN_SLOTS_ENV).unwrap_or_default();
+        let raw = env.trim();
+        if explicit.is_some() || raw.is_empty() { return Ok(explicit); }
+        let n: usize = raw.parse().map_err(|_| anyhow!("invalid {RUN_SLOTS_ENV}='{raw}' (expected integer >= 1)"))?;
+        if n == 0 { bail!("{RUN_SLOTS_ENV} must be >= 1 (got 0)"); }
+        Ok(Some(n))
     }
 
     /// Return true (and remove `path`) if no live process holds `LOCK_SH` on it.
@@ -203,37 +165,21 @@ mod imp {
 
     impl MachineLease {
         pub fn acquire(home: &Path, mode: LeaseMode) -> Result<Self> {
-            Self::acquire_with_inherited(
-                home,
-                mode,
-                std::env::var(LEASE_TICKET_ENV).ok().as_deref(),
-            )
+            Self::acquire_for(home, mode, std::env::var(LEASE_TICKET_ENV).ok().as_deref(), None)
         }
 
-        pub fn acquire_with_inherited(
-            home: &Path,
-            mode: LeaseMode,
-            inherited_ticket: Option<&str>,
-        ) -> Result<Self> {
+        #[cfg(test)]
+        pub(crate) fn acquire_with_inherited(home: &Path, mode: LeaseMode, inherited_ticket: Option<&str>) -> Result<Self> {
             Self::acquire_for(home, mode, inherited_ticket, None)
         }
 
         pub fn acquire_for(home: &Path, mode: LeaseMode, inherited_ticket: Option<&str>, job: Option<&crate::Job>) -> Result<Self> {
             let lease_dir = home.join("leases");
             let mutex_path = lease_dir.join("mutex.lock");
-            if matches!(mode, LeaseMode::Disabled) {
-                return Ok(Self {
-                    lease_dir,
-                    mutex_path,
-                    ticket_name: None,
-                    ticket_guard: None,
-                });
-            }
-
-            let requested_slots = match mode {
-                LeaseMode::Shared { slots } => resolve_requested_slots(slots)?,
-                LeaseMode::Exclusive => None,
-                LeaseMode::Disabled => unreachable!(),
+            let (kind_char, requested_slots) = match mode {
+                LeaseMode::Shared { slots } => ("s", resolve_requested_slots(slots)?),
+                LeaseMode::Exclusive => ("x", None),
+                LeaseMode::Disabled => return Ok(Self { lease_dir, mutex_path, ticket_name: None, ticket_guard: None }),
             };
 
             fs::create_dir_all(&lease_dir)?;
@@ -241,7 +187,7 @@ mod imp {
 
             // 1. Check nested re-entrancy via inherited ticket name.
             if let Some(raw_tid) = inherited_ticket.map(str::trim).filter(|s| !s.is_empty())
-                && raw_tid.starts_with("active-") && is_valid_ticket_name(raw_tid) {
+                && is_active_ticket_name(raw_tid) {
                     let _mtx = FlockGuard::lock_exclusive(&mutex_path)?;
                     let ticket_path = lease_dir.join(raw_tid);
                     if ticket_path.is_file() && !reap_if_dead(&ticket_path) {
@@ -262,11 +208,6 @@ mod imp {
                 }
 
             // 2. Enqueue a monotonically ordered waiting ticket under the coordinator mutex.
-            let kind_char = match mode {
-                LeaseMode::Exclusive => "x",
-                LeaseMode::Shared { .. } => "s",
-                LeaseMode::Disabled => unreachable!(),
-            };
             let nonce = uuid::Uuid::now_v7().simple().to_string();
             let (wait_name, active_name, ticket_guard) = {
                 let _mtx = FlockGuard::lock_exclusive(&mutex_path)?;
@@ -291,7 +232,7 @@ mod imp {
             // 3. Strictly FIFO promotion loop.
             loop {
                 if let Some(job) = job { job.check()?; }
-                let promoted = {
+                {
                     let _mtx = FlockGuard::lock_exclusive(&mutex_path)?;
                     let (active, waiting, _) = reap_dead_tickets(&lease_dir)?;
 
@@ -314,16 +255,9 @@ mod imp {
 
                     let is_oldest_waiter = waiting.first().map(String::as_str) == Some(wait_name.as_str());
                     let has_active_exclusive = active.iter().any(|a| ticket_is_exclusive(a));
-                    let can_promote = is_oldest_waiter
-                        && match mode {
-                            LeaseMode::Exclusive => active.is_empty(),
-                            LeaseMode::Shared { .. } => {
-                                !has_active_exclusive && active.len() < capacity
-                            }
-                            LeaseMode::Disabled => true,
-                        };
+                    let has_room = if matches!(mode, LeaseMode::Exclusive) { active.is_empty() } else { !has_active_exclusive && active.len() < capacity };
 
-                    if can_promote {
+                    if is_oldest_waiter && has_room {
                         let wait_path = lease_dir.join(&wait_name);
                         let active_path = lease_dir.join(&active_name);
                         if let Some(ref mut g) = lease.ticket_guard {
@@ -336,15 +270,9 @@ mod imp {
                             let _ = g.file.flush();
                         }
                         fs::rename(&wait_path, &active_path)?;
-                        lease.ticket_name = Some(active_name.clone());
-                        true
-                    } else {
-                        false
+                        lease.ticket_name = Some(active_name);
+                        return Ok(lease);
                     }
-                };
-
-                if promoted {
-                    return Ok(lease);
                 }
                 thread::sleep(POLL_INTERVAL);
             }
@@ -382,18 +310,9 @@ mod imp {
 
     impl MachineLease {
         pub(crate) fn capacity(&self) -> Option<usize> { None }
-        pub fn acquire_for(home: &Path, mode: LeaseMode, inherited: Option<&str>, _: Option<&crate::Job>) -> Result<Self> {
-            Self::acquire_with_inherited(home, mode, inherited)
-        }
-        pub fn acquire(_home: &Path, mode: LeaseMode) -> Result<Self> {
-            Self::acquire_with_inherited(_home, mode, None)
-        }
+        pub fn acquire(home: &Path, mode: LeaseMode) -> Result<Self> { Self::acquire_for(home, mode, None, None) }
 
-        pub fn acquire_with_inherited(
-            _home: &Path,
-            mode: LeaseMode,
-            _inherited_ticket: Option<&str>,
-        ) -> Result<Self> {
+        pub fn acquire_for(_home: &Path, mode: LeaseMode, _inherited: Option<&str>, _job: Option<&crate::Job>) -> Result<Self> {
             if matches!(mode, LeaseMode::Disabled) {
                 return Ok(Self);
             }

@@ -234,39 +234,20 @@ fn build_linux_landlock_command(
     let rw_access: u64 = handled_fs;
 
     // Collect pre-canonicalized CStrings for `pre_exec` (async-signal-safe: zero allocations inside closure!)
-    let mut rw_cpaths: Vec<CString> = Vec::new();
-    let push_path = |vec: &mut Vec<CString>, p: &Path| {
-        if let Ok(c) = fs::canonicalize(p)
-            && let Ok(cs) = CString::new(c.as_os_str().as_bytes()) {
-                vec.push(cs);
-            }
-    };
-
-    push_path(&mut rw_cpaths, workspace_dir);
-    for p in &policy.extra_rw_paths {
-        push_path(&mut rw_cpaths, p);
+    fn canonical_cpaths<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Vec<CString> {
+        paths.into_iter().filter_map(|p| CString::new(fs::canonicalize(p).ok()?.as_os_str().as_bytes()).ok()).collect()
     }
+    let rw_cpaths = canonical_cpaths(std::iter::once(workspace_dir).chain(policy.extra_rw_paths.iter().map(PathBuf::as_path)));
 
     // Allow read-only runtime system dirs + any extra_ro_paths (strictly excluding $HOME secrets & sibling lines!)
-    let mut ro_cpaths: Vec<CString> = Vec::new();
-    for sys in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/proc"] {
-        push_path(&mut ro_cpaths, Path::new(sys));
-    }
-    for p in &policy.extra_ro_paths {
-        push_path(&mut ro_cpaths, p);
-    }
+    let system_dirs = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/proc"].map(Path::new);
+    let ro_cpaths = canonical_cpaths(system_dirs.into_iter().chain(policy.extra_ro_paths.iter().map(PathBuf::as_path)));
 
-    let mut dev_ro_files: Vec<CString> = Vec::new();
-    for dev in ["/dev/urandom", "/dev/random", "/dev/zero"] {
-        push_path(&mut dev_ro_files, Path::new(dev));
-    }
+    let dev_ro_files = canonical_cpaths(["/dev/urandom", "/dev/random", "/dev/zero"].map(Path::new));
     let dev_ro_access = ACCESS_READ_FILE & handled_fs;
 
     // Also allow read/write on `/dev/null` so shell redirections work cleanly
-    let mut dev_rw_files: Vec<CString> = Vec::new();
-    for dev in ["/dev/null", "/dev/tty"] {
-        push_path(&mut dev_rw_files, Path::new(dev));
-    }
+    let dev_rw_files = canonical_cpaths(["/dev/null", "/dev/tty"].map(Path::new));
     let dev_file_access = (ACCESS_READ_FILE | ACCESS_WRITE_FILE | ACCESS_TRUNCATE) & handled_fs;
 
     let mut cmd = Command::new(program);
@@ -319,18 +300,11 @@ fn build_linux_landlock_command(
             add_paths(&dev_ro_files, dev_ro_access, false);
             add_paths(&dev_rw_files, dev_file_access, false);
 
-            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-                let err = std::io::Error::last_os_error();
-                libc::close(ruleset_fd);
-                return Err(err);
-            }
-            if libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0u32) != 0 {
-                let err = std::io::Error::last_os_error();
-                libc::close(ruleset_fd);
-                return Err(err);
-            }
+            let restricted = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+                && libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0u32) == 0;
+            let err = std::io::Error::last_os_error();
             libc::close(ruleset_fd);
-            Ok(())
+            if restricted { Ok(()) } else { Err(err) }
         });
     }
 

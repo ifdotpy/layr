@@ -294,13 +294,6 @@ pub struct PeerRecord {
     pub added_at: i64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct LayerPinRecord {
-    pub layer: String,
-    pub path_glob: String,
-    pub pinned_at: i64,
-}
-
 pub const STALE_OVERLAP_SECS: i64 = 7 * 86_400;
 
 /// Private `run --work` build slots under `<project>/caches/`, one directory per line instance.

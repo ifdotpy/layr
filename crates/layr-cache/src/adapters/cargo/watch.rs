@@ -36,7 +36,7 @@ use crate::cache_common::{
     norm_os_path, norm_slashes, push_path_components, resolve_no_symlink, trace_symlink_queue,
     walk_symlink_queue, MAX_DIR_WALK_BUDGET, MAX_DIR_WALK_DEPTH,
 };
-use crate::inputs::{stamp_of, InputFloor};
+use crate::inputs::{lower_to, stamp_of, InputFloor};
 
 use super::bin_dep::{parse_cargo_binary_dep, BinDepKind};
 use super::{
@@ -136,6 +136,9 @@ impl<'a> WatchCtx<'a> {
         self.sibling_ws_caches.iter().any(|c| p == c)
     }
 
+    /// The hit reported when a path cannot be proved safe.
+    fn unproved(&self) -> Option<String> { Some(self.unbumpable[0].clone()) }
+
     fn in_managed_cache(&self, p: &Path) -> bool {
         self.is_managed_cache(p) || self.canon_cache.is_some_and(|c| p.starts_with(c))
     }
@@ -157,9 +160,13 @@ fn lex_norm_str(s: &str) -> String {
     if abs { format!("/{}", parts.join("/")) } else { parts.join("/") }
 }
 
-fn toml_pkg_name(val: &toml::Value) -> Option<&str> {
-    val.get("package").or_else(|| val.get("project"))?.get("name")?.as_str()
+fn toml_pkg_field<'v>(val: &'v toml::Value, field: &str) -> Option<&'v toml::Value> {
+    val.get("package").or_else(|| val.get("project"))?.get(field)
 }
+
+fn toml_pkg_name(val: &toml::Value) -> Option<&str> { toml_pkg_field(val, "name")?.as_str() }
+
+fn has_parent_component(path: &Path) -> bool { path.components().any(|c| matches!(c, Component::ParentDir)) }
 
 fn read_regular_toml(path: &Path) -> Result<Option<toml::Value>, ()> {
     match fs::symlink_metadata(path) {
@@ -172,9 +179,7 @@ fn read_regular_toml(path: &Path) -> Result<Option<toml::Value>, ()> {
 /// Resolve an absolute external package root without crossing any symlink below its longest
 /// common prefix with `repo_root`. Returns `(canonical_dir, has_prefix_symlink)`.
 fn resolve_external_no_symlink(cand: &Path, repo_root: &Path) -> Option<(PathBuf, bool)> {
-    if !cand.is_absolute() || cand.components().any(|c| matches!(c, Component::ParentDir)) {
-        return None;
-    }
+    if !cand.is_absolute() || has_parent_component(cand) { return None; }
     let mut lcp = PathBuf::new();
     for (a, b) in repo_root.components().zip(cand.components()) {
         if a == b { lcp.push(a.as_os_str()); } else { break; }
@@ -532,7 +537,7 @@ pub(super) fn collect_cargo_unit_roots(
         if !read_any { continue; }
         let dep_toks = &dep_toks;
         let clean_rels: Vec<String> = pkg_rels.iter()
-            .filter(|r| !r.is_empty() && !Path::new(r).is_absolute() && !Path::new(r).components().any(|c| matches!(c, Component::ParentDir)))
+            .filter(|r| !r.is_empty() && !Path::new(r).is_absolute() && !has_parent_component(Path::new(r)))
             .map(|r| norm_slashes(r).into_owned())
             .collect();
         // Non-path crates (crates.io registry, git, vendored) write an empty `dep-*` file;
@@ -545,7 +550,7 @@ pub(super) fn collect_cargo_unit_roots(
                 for tok in dep_toks {
                     let norm = norm_slashes(tok);
                     let tp = Path::new(norm.as_ref());
-                    if !is_abs_dep_path(tok) || tp.components().any(|c| matches!(c, Component::ParentDir)) {
+                    if !is_abs_dep_path(tok) || has_parent_component(tp) {
                         ok = false; break;
                     }
                     let mut cur = tp.parent();
@@ -714,26 +719,23 @@ pub(super) fn collect_cargo_unit_roots(
 fn walk_dir_entries<T>(
     dir: &Path,
     wctx: &WatchCtx<'_>,
-    visited: &mut HashSet<PathBuf>,
-    budget: &mut usize,
+    walk: &mut Walk,
     on_error: impl Fn() -> T,
-    mut on_symlink: impl FnMut(&Path, &std::ffi::OsStr, &mut HashSet<PathBuf>, &mut usize, &mut Vec<PathBuf>) -> Option<T>,
+    mut on_symlink: impl FnMut(&Path, &std::ffi::OsStr, &mut Walk, &mut Vec<PathBuf>) -> Option<T>,
 ) -> Option<T> {
-    if !visited.insert(dir.to_path_buf()) { return None; }
+    if !walk.visited.insert(dir.to_path_buf()) { return None; }
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(rd) = fs::read_dir(&d) else { return Some(on_error()); };
         for entry in rd {
-            *budget += 1;
-            let (Ok(entry), true) = (entry, *budget <= MAX_DIR_WALK_BUDGET) else { return Some(on_error()); };
+            walk.budget += 1;
+            let (Ok(entry), true) = (entry, walk.budget <= MAX_DIR_WALK_BUDGET) else { return Some(on_error()); };
             let Ok(ft) = entry.file_type() else { return Some(on_error()); };
             let p = entry.path();
             if wctx.is_managed_cache(&p) { continue; }
             if ft.is_symlink() {
-                if let Some(hit) = on_symlink(&d, &entry.file_name(), visited, budget, &mut stack) {
-                    return Some(hit);
-                }
-            } else if ft.is_dir() && visited.insert(p.clone()) {
+                if let Some(hit) = on_symlink(&d, &entry.file_name(), walk, &mut stack) { return Some(hit); }
+            } else if ft.is_dir() && walk.visited.insert(p.clone()) {
                 stack.push(p);
             }
         }
@@ -741,97 +743,87 @@ fn walk_dir_entries<T>(
     None
 }
 
-pub(super) struct WalkState<'a> {
-    pub dir_cache: &'a mut HashMap<PathBuf, Option<String>>,
-    pub visited: HashSet<PathBuf>,
-    pub budget: usize,
+/// The directories one walk has seen and the entries it has read.
+#[derive(Default)]
+pub(super) struct Walk {
+    visited: HashSet<PathBuf>,
+    budget: usize,
 }
 
+/// Hits by directory, kept across the walks of one check.
+pub(super) type DirHits = HashMap<PathBuf, Option<String>>;
+
 pub(super) fn trace_path_to_workspace(
-    base: &Path, rel: &Path, wctx: &WatchCtx<'_>, state: &mut WalkState<'_>, depth: usize, fail_on_escape: bool,
+    base: &Path, rel: &Path, wctx: &WatchCtx<'_>, dir_cache: &mut DirHits, walk: &mut Walk, depth: usize, fail_on_escape: bool,
 ) -> Option<String> {
     let mut queue = VecDeque::new();
     push_path_components(rel, &mut PathBuf::new(), &mut queue, false);
-    trace_with_dirs(base, queue, wctx, state, depth, fail_on_escape)
+    trace_with_dirs(base, queue, wctx, dir_cache, walk, depth, fail_on_escape)
 }
 
 fn trace_with_dirs(
-    base: &Path, queue: VecDeque<std::ffi::OsString>, wctx: &WatchCtx<'_>, state: &mut WalkState<'_>,
+    base: &Path, queue: VecDeque<std::ffi::OsString>, wctx: &WatchCtx<'_>, dir_cache: &mut DirHits, walk: &mut Walk,
     depth: usize, fail_on_escape: bool,
 ) -> Option<String> {
-    if depth > MAX_DIR_WALK_DEPTH { return Some(wctx.unbumpable[0].clone()); }
-    let Some(canon_root) = wctx.canon_root else { return Some(wctx.unbumpable[0].clone()) };
+    if depth > MAX_DIR_WALK_DEPTH { return wctx.unproved(); }
+    let Some(canon_root) = wctx.canon_root else { return wctx.unproved() };
     trace_symlink_queue(base, queue, canon_root, wctx.unbumpable, fail_on_escape, &|p| wctx.is_managed_cache(p), &mut |dir| {
-        dir_symlinks_hit(dir, wctx, state, depth)
+        dir_symlinks_hit(dir, wctx, dir_cache, walk, depth)
     })
 }
 
-fn dir_symlinks_hit(dir: &Path, wctx: &WatchCtx<'_>, state: &mut WalkState<'_>, depth: usize) -> Option<String> {
-    if depth == 0 && let Some(cached) = state.dir_cache.get(dir) { return cached.clone(); }
-    let mut visited = std::mem::take(&mut state.visited);
-    let mut budget = state.budget;
-    let dir_cache = &mut *state.dir_cache;
-    let hit = walk_dir_entries(
-        dir, wctx, &mut visited, &mut budget,
-        || wctx.unbumpable[0].clone(),
-        |d, name, vis, bgt, _| {
-            let mut sub = WalkState { dir_cache, visited: std::mem::take(vis), budget: *bgt };
-            let r = trace_path_to_workspace(d, Path::new(name), wctx, &mut sub, depth + 1, false);
-            *vis = sub.visited;
-            *bgt = sub.budget;
-            r
-        },
-    );
-    state.visited = visited;
-    state.budget = budget;
-    if depth == 0 { state.dir_cache.insert(dir.to_path_buf(), hit.clone()); }
+fn dir_symlinks_hit(dir: &Path, wctx: &WatchCtx<'_>, dir_cache: &mut DirHits, walk: &mut Walk, depth: usize) -> Option<String> {
+    if depth == 0 && let Some(cached) = dir_cache.get(dir) { return cached.clone(); }
+    let hit = walk_dir_entries(dir, wctx, walk, || wctx.unbumpable[0].clone(), |d, name, walk, _| {
+        trace_path_to_workspace(d, Path::new(name), wctx, dir_cache, walk, depth + 1, false)
+    });
+    if depth == 0 { dir_cache.insert(dir.to_path_buf(), hit.clone()); }
     hit
 }
 
-pub(super) fn root_rel_hits(root: &PkgRoot, rel: &str, wctx: &WatchCtx<'_>, dir_cache: &mut HashMap<PathBuf, Option<String>>) -> Option<String> {
-    let Some(canon_root) = wctx.canon_root else { return Some(wctx.unbumpable[0].clone()) };
+pub(super) fn root_rel_hits(root: &PkgRoot, rel: &str, wctx: &WatchCtx<'_>, dir_cache: &mut DirHits) -> Option<String> {
+    let Some(canon_root) = wctx.canon_root else { return wctx.unproved() };
     let q = if rel.is_empty() { "." } else { rel };
-    let has_parent = Path::new(q).components().any(|c| matches!(c, Component::ParentDir));
+    let has_parent = has_parent_component(Path::new(q));
     if let PkgRoot::Workspace(b) = root
         && let Some(u) = dep_matches_unbumpable(q, wctx.root, wctx.new_prefix, wctx.old_prefix, Some(b), wctx.unbumpable, false)
     {
         return Some(u.to_owned());
     }
     let (base, blocked) = root.base_and_escape(canon_root, has_parent, wctx.root_is_symlinked);
-    if matches!(root, PkgRoot::External { .. }) && blocked { return Some(wctx.unbumpable[0].clone()); }
+    if matches!(root, PkgRoot::External { .. }) && blocked { return wctx.unproved(); }
     let fail_on_escape = matches!(root, PkgRoot::Workspace(_)) && wctx.root_is_symlinked;
-    let mut state = WalkState { dir_cache, visited: HashSet::new(), budget: 0 };
-    trace_path_to_workspace(&base, Path::new(q), wctx, &mut state, 0, fail_on_escape)
+    trace_path_to_workspace(&base, Path::new(q), wctx, dir_cache, &mut Walk::default(), 0, fail_on_escape)
 }
 
-pub(super) fn trace_abs_hit(p: &str, wctx: &WatchCtx<'_>, dir_cache: &mut HashMap<PathBuf, Option<String>>) -> Option<String> {
-    let Some(canon_root) = wctx.canon_root else { return Some(wctx.unbumpable[0].clone()) };
+pub(super) fn trace_abs_hit(p: &str, wctx: &WatchCtx<'_>, dir_cache: &mut DirHits) -> Option<String> {
+    let Some(canon_root) = wctx.canon_root else { return wctx.unproved() };
     let norm = norm_slashes(p);
-    let mut state = WalkState { dir_cache, visited: HashSet::new(), budget: 0 };
+    let mut walk = Walk::default();
     if let Some(r) = wctx.strip_ws_prefix(&norm) {
-        return trace_path_to_workspace(canon_root, Path::new(r), wctx, &mut state, 0, wctx.root_is_symlinked);
+        return trace_path_to_workspace(canon_root, Path::new(r), wctx, dir_cache, &mut walk, 0, wctx.root_is_symlinked);
     }
     let (mut base, mut q) = (PathBuf::new(), VecDeque::new());
     push_path_components(Path::new(p), &mut base, &mut q, true);
-    if base.as_os_str().is_empty() { return Some(wctx.unbumpable[0].clone()); }
-    trace_with_dirs(&base, q, wctx, &mut state, 0, false)
+    if base.as_os_str().is_empty() { return wctx.unproved(); }
+    trace_with_dirs(&base, q, wctx, dir_cache, &mut walk, 0, false)
 }
 
 pub(super) fn fingerprint_json_hits(
-    val: &Value, wctx: &WatchCtx<'_>, unit_root: Option<&PkgRoot>, is_run_bs: bool, dir_cache: &mut HashMap<PathBuf, Option<String>>,
+    val: &Value, wctx: &WatchCtx<'_>, unit_root: Option<&PkgRoot>, is_run_bs: bool, dir_cache: &mut DirHits,
 ) -> Option<String> {
     for item in val.get("local")?.as_array()? {
         // Non-path (vendored/registry) build scripts without `rerun-if-*` emit version-only
         // `Precalculated` strings on `run-build-script-*`, so run units always check the pkg dir.
         if item.get("Precalculated").and_then(Value::as_str).is_some_and(|s| is_run_bs || s.contains("s (")) {
-            let Some(r) = unit_root else { return Some(wctx.unbumpable[0].clone()); };
+            let Some(r) = unit_root else { return wctx.unproved(); };
             if let Some(u) = root_rel_hits(r, ".", wctx, dir_cache) { return Some(u); }
             continue;
         }
         let Some(paths) = item.get("RerunIfChanged").and_then(|r| r.get("paths")).and_then(Value::as_array) else { continue };
         for p in paths.iter().filter_map(Value::as_str) {
             if !Path::new(p).is_absolute() {
-                let Some(r) = unit_root else { return Some(wctx.unbumpable[0].clone()); };
+                let Some(r) = unit_root else { return wctx.unproved(); };
                 if let Some(u) = root_rel_hits(r, p, wctx, dir_cache) { return Some(u); }
                 continue;
             }
@@ -845,89 +837,117 @@ pub(super) fn fingerprint_json_hits(
 fn entry_stamp(path: &Path) -> Option<Stamp> {
     let own = fs::symlink_metadata(path).ok()?;
     let mut s = own.modified().ok().map(stamp_of);
-    if own.is_symlink() && let Ok(t) = path.metadata().and_then(|m| m.modified()) {
-        s = Some(s.map_or(stamp_of(t), |cur| cur.min(stamp_of(t))));
-    }
+    if own.is_symlink() && let Ok(t) = path.metadata().and_then(|m| m.modified()) { lower_to(&mut s, stamp_of(t)); }
     s
 }
 
-/// True if `dir` (or any symlink inside it) reaches a workspace path outside `allowed_ws`,
-/// is unreadable/dangling, or overflows `MAX_DIR_WALK_BUDGET`.
-fn dir_escapes_scope(
-    dir: &Path, allowed_ws: Option<&Path>, canon_root: &Path, wctx: &WatchCtx<'_>,
-    cache: &mut HashMap<(PathBuf, Option<PathBuf>), bool>,
-) -> bool {
-    let key = (dir.to_path_buf(), allowed_ws.map(Path::to_path_buf));
-    if let Some(&hit) = cache.get(&key) { return hit; }
-    let (mut visited, mut budget) = (HashSet::new(), 0usize);
-    let escaped = walk_dir_entries(
-        dir, wctx, &mut visited, &mut budget,
-        || true,
-        |d, name, vis, _, stack| {
+/// Records the inputs of each unit into one floor. A path that cannot be proved goes to `min_global`.
+struct FloorRecorder<'a> {
+    canon_root: &'a Path,
+    wctx: &'a WatchCtx<'a>,
+    escapes: HashMap<(PathBuf, Option<PathBuf>), bool>,
+    floor: InputFloor,
+}
+
+impl FloorRecorder<'_> {
+    /// True if `dir` (or any symlink inside it) reaches a workspace path outside `allowed_ws`,
+    /// is unreadable/dangling, or overflows `MAX_DIR_WALK_BUDGET`.
+    fn dir_escapes_scope(&mut self, dir: &Path, allowed_ws: Option<&Path>) -> bool {
+        let key = (dir.to_path_buf(), allowed_ws.map(Path::to_path_buf));
+        if let Some(&hit) = self.escapes.get(&key) { return hit; }
+        let escaped = walk_dir_entries(dir, self.wctx, &mut Walk::default(), || true, |d, name, walk, stack| {
             let Ok(c) = fs::canonicalize(d.join(name)) else { return Some(true); };
-            if c.starts_with(canon_root) && !allowed_ws.is_some_and(|a| c.starts_with(a)) {
-                return Some(true);
-            }
-            if c.is_dir() && vis.insert(c.clone()) { stack.push(c); }
+            if c.starts_with(self.canon_root) && !allowed_ws.is_some_and(|a| c.starts_with(a)) { return Some(true); }
+            if c.is_dir() && walk.visited.insert(c.clone()) { stack.push(c); }
             None
-        },
-    ).unwrap_or(false);
-    cache.insert(key, escaped);
-    escaped
-}
-
-fn record_resolved_path(
-    canon: &Path, ts: Stamp, allow_dir: bool, canon_root: &Path, wctx: &WatchCtx<'_>,
-    dir_cache: &mut HashMap<(PathBuf, Option<PathBuf>), bool>, floor: &mut InputFloor,
-) {
-    let Ok(meta) = fs::symlink_metadata(canon) else { floor.min_global(ts); return; };
-    if let Ok(rel) = canon.strip_prefix(canon_root) {
-        let ws_rel = norm_os_path(rel);
-        if meta.is_dir() {
-            if ws_rel.is_empty() || dir_escapes_scope(canon, Some(canon), canon_root, wctx, dir_cache) { floor.min_global(ts); }
-            else { floor.min_subtree(ws_rel, ts); }
-        } else {
-            floor.min_file(ws_rel.clone(), ts);
-            if allow_dir { floor.min_subtree(ws_rel, ts); }
-        }
-    } else if meta.is_dir() && dir_escapes_scope(canon, None, canon_root, wctx, dir_cache) {
-        floor.min_global(ts);
+        }).unwrap_or(false);
+        self.escapes.insert(key, escaped);
+        escaped
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn record_root_rel(
-    root: &PkgRoot, rel: &str, ts: Stamp, allow_dir: bool, fail_on_missing: bool, canon_root: &Path, wctx: &WatchCtx<'_>,
-    dir_cache: &mut HashMap<(PathBuf, Option<PathBuf>), bool>, floor: &mut InputFloor,
-) {
-    let q = if rel.is_empty() { "." } else { rel };
-    let has_parent = Path::new(q).components().any(|c| matches!(c, Component::ParentDir));
-    let (base, blocked) = root.base_and_escape(canon_root, has_parent, wctx.root_is_symlinked);
-    if blocked { floor.min_global(ts); return; }
-    match resolve_no_symlink(&base, q) {
-        Ok(Some(c)) => record_resolved_path(&c, ts, allow_dir, canon_root, wctx, dir_cache, floor),
-        Ok(None) if fail_on_missing => floor.min_global(ts),
-        Ok(None) => {
-            let norm = norm_slashes(q).into_owned();
-            match root {
-                PkgRoot::Workspace(b) => {
-                    let lex = lex_norm_str(&if b.is_empty() { norm } else { format!("{b}/{norm}") });
-                    if lex != ".." && !lex.starts_with("../") {
-                        if lex.is_empty() { floor.min_global(ts); }
-                        else {
-                            floor.min_file(lex.clone(), ts);
-                            if allow_dir { floor.min_subtree(lex, ts); }
-                        }
+    fn file(&mut self, ws_rel: String, ts: Stamp, allow_dir: bool) {
+        if allow_dir { self.floor.min_subtree(ws_rel.clone(), ts); }
+        self.floor.min_file(ws_rel, ts);
+    }
+
+    fn resolved(&mut self, canon: &Path, ts: Stamp, allow_dir: bool) {
+        let Ok(meta) = fs::symlink_metadata(canon) else { self.floor.min_global(ts); return; };
+        if let Ok(rel) = canon.strip_prefix(self.canon_root) {
+            let ws_rel = norm_os_path(rel);
+            if !meta.is_dir() { self.file(ws_rel, ts, allow_dir); }
+            else if ws_rel.is_empty() || self.dir_escapes_scope(canon, Some(canon)) { self.floor.min_global(ts); }
+            else { self.floor.min_subtree(ws_rel, ts); }
+        } else if meta.is_dir() && self.dir_escapes_scope(canon, None) {
+            self.floor.min_global(ts);
+        }
+    }
+
+    fn root_rel(&mut self, root: &PkgRoot, rel: &str, ts: Stamp, allow_dir: bool, fail_on_missing: bool) {
+        let q = if rel.is_empty() { "." } else { rel };
+        let has_parent = has_parent_component(Path::new(q));
+        let (base, blocked) = root.base_and_escape(self.canon_root, has_parent, self.wctx.root_is_symlinked);
+        if blocked { self.floor.min_global(ts); return; }
+        match resolve_no_symlink(&base, q) {
+            Ok(Some(c)) => self.resolved(&c, ts, allow_dir),
+            Ok(None) if fail_on_missing => self.floor.min_global(ts),
+            Ok(None) => {
+                let norm = norm_slashes(q).into_owned();
+                match root {
+                    PkgRoot::Workspace(b) => {
+                        let lex = lex_norm_str(&if b.is_empty() { norm } else { format!("{b}/{norm}") });
+                        if lex.is_empty() { self.floor.min_global(ts); }
+                        else if lex != ".." && !lex.starts_with("../") { self.file(lex, ts, allow_dir); }
                     }
+                    PkgRoot::External { dir, .. } if has_parent => {
+                        let lex = lex_norm_str(&format!("{}/{norm}", norm_os_path(dir)));
+                        if Path::new(&lex).starts_with(self.canon_root) { self.floor.min_global(ts); }
+                    }
+                    PkgRoot::External { .. } => {}
                 }
-                PkgRoot::External { dir, .. } if has_parent => {
-                    let lex = lex_norm_str(&format!("{}/{norm}", norm_os_path(dir)));
-                    if Path::new(&lex).starts_with(canon_root) { floor.min_global(ts); }
-                }
-                PkgRoot::External { .. } => {}
+            }
+            Err(()) => self.floor.min_global(ts),
+        }
+    }
+
+    fn abs(&mut self, p: &str, ts: Stamp, allow_dir: bool) {
+        let norm = norm_slashes(p);
+        let path = Path::new(norm.as_ref());
+        if let Some(ws_sub) = self.wctx.strip_ws_prefix(&norm) {
+            self.root_rel(&PkgRoot::Workspace(String::new()), ws_sub, ts, allow_dir, false);
+        } else if let Some((c, _)) = resolve_external_no_symlink(path, self.wctx.root) {
+            self.resolved(&c, ts, allow_dir);
+        } else {
+            match check_external_abs_outside_ws(path, self.canon_root) {
+                Some(Some(c)) => self.resolved(&c, ts, allow_dir),
+                Some(None) => {}
+                None => self.floor.min_global(ts),
             }
         }
-        Err(()) => floor.min_global(ts),
+    }
+
+    /// Check a `BinDepKind::Target` path relative to `canon_cache`. If any component is a symlink or
+    /// escapes `canon_cache`, record its resolved target (or fail closed to `min_global`).
+    fn target_rel(&mut self, canon_cache: Option<&Path>, p: &str, ts: Stamp) {
+        let Some(canon_cache) = canon_cache else { self.floor.min_global(ts); return; };
+        let norm = norm_slashes(p);
+        let path = Path::new(norm.as_ref());
+        if path.is_absolute() || is_abs_dep_path(p) { self.abs(p, ts, false); return; }
+        let has_parent = has_parent_component(path);
+        match resolve_no_symlink(canon_cache, &norm) {
+            Ok(Some(c)) if c.starts_with(canon_cache) && !has_parent => {}
+            Ok(Some(c)) if !has_parent || self.wctx.canon_ws_cache.as_deref() == Some(canon_cache) => self.resolved(&c, ts, false),
+            Ok(None) if !has_parent => {}
+            Ok(_) => self.floor.min_global(ts),
+            Err(()) => {
+                let mut q = VecDeque::new();
+                push_path_components(path, &mut PathBuf::new(), &mut q, false);
+                let reject = |c: &Path, is_link: bool| is_link && !self.wctx.in_managed_cache(c) && c.starts_with(self.canon_root);
+                match trace_path_hops(canon_cache.to_path_buf(), q, false, reject) {
+                    Some(Some(c)) => self.resolved(&c, ts, false),
+                    _ => self.floor.min_global(ts),
+                }
+            }
+        }
     }
 }
 
@@ -962,58 +982,6 @@ fn check_external_abs_outside_ws(p: &Path, canon_root: &Path) -> Option<Option<P
     }
 }
 
-fn record_abs_path(
-    p: &str, ts: Stamp, allow_dir: bool, canon_root: &Path, wctx: &WatchCtx<'_>,
-    dir_cache: &mut HashMap<(PathBuf, Option<PathBuf>), bool>, floor: &mut InputFloor,
-) {
-    let norm = norm_slashes(p);
-    if let Some(ws_sub) = wctx.strip_ws_prefix(&norm) {
-        record_root_rel(&PkgRoot::Workspace(String::new()), ws_sub, ts, allow_dir, false, canon_root, wctx, dir_cache, floor);
-    } else if let Some((c, _)) = resolve_external_no_symlink(Path::new(norm.as_ref()), wctx.root) {
-        record_resolved_path(&c, ts, allow_dir, canon_root, wctx, dir_cache, floor);
-    } else {
-        match check_external_abs_outside_ws(Path::new(norm.as_ref()), canon_root) {
-            Some(Some(c)) => record_resolved_path(&c, ts, allow_dir, canon_root, wctx, dir_cache, floor),
-            Some(None) => {}
-            None => floor.min_global(ts),
-        }
-    }
-}
-
-/// Check a `BinDepKind::Target` path relative to `canon_cache`. If any component is a symlink or
-/// escapes `canon_cache`, record its resolved target (or fail closed to `min_global`).
-#[allow(clippy::too_many_arguments)]
-fn record_target_rel(
-    canon_cache: Option<&Path>, p: &str, ts: Stamp, canon_root: &Path, wctx: &WatchCtx<'_>,
-    dir_cache: &mut HashMap<(PathBuf, Option<PathBuf>), bool>, floor: &mut InputFloor,
-) {
-    let Some(canon_cache) = canon_cache else { floor.min_global(ts); return; };
-    let norm = norm_slashes(p);
-    if Path::new(norm.as_ref()).is_absolute() || is_abs_dep_path(p) {
-        record_abs_path(p, ts, false, canon_root, wctx, dir_cache, floor);
-        return;
-    }
-    let has_parent = Path::new(norm.as_ref()).components().any(|c| matches!(c, Component::ParentDir));
-    match resolve_no_symlink(canon_cache, &norm) {
-        Ok(Some(c)) if c.starts_with(canon_cache) && !has_parent => {}
-        Ok(Some(c)) if !has_parent || wctx.canon_ws_cache.as_deref() == Some(canon_cache) => {
-            record_resolved_path(&c, ts, false, canon_root, wctx, dir_cache, floor);
-        }
-        Ok(Some(_)) => floor.min_global(ts),
-        Ok(None) if !has_parent => {}
-        Ok(None) => floor.min_global(ts),
-        Err(()) => {
-            let mut q = VecDeque::new();
-            push_path_components(Path::new(norm.as_ref()), &mut PathBuf::new(), &mut q, false);
-            let reject = |c: &Path, is_link: bool| is_link && !wctx.in_managed_cache(c) && c.starts_with(canon_root);
-            match trace_path_hops(canon_cache.to_path_buf(), q, false, reject) {
-                Some(Some(c)) => record_resolved_path(&c, ts, false, canon_root, wctx, dir_cache, floor),
-                _ => floor.min_global(ts),
-            }
-        }
-    }
-}
-
 /// Compute a per-input comparison floor for a Cargo target directory so unchanged external crates,
 /// lock files, `OUT_DIR`, and earlier-built crates do not taint recently edited and cleanly
 /// rebuilt workspace crates. Any unproved, corrupt, or symlink-escaping unit fails closed into
@@ -1026,14 +994,10 @@ pub(super) fn cargo_input_floor(
     let (mut min_all, mut unit_invoked, mut has_units) = (None::<Stamp>, HashMap::<PathBuf, Stamp>::new(), false);
     for (path, kind) in &work {
         if matches!(kind, CargoFileKind::Ignored | CargoFileKind::StaleBuildCache) { continue; }
-        if *kind == CargoFileKind::Entry {
-            if fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) && let Some(s) = entry_stamp(path) {
-                min_all = Some(min_all.map_or(s, |cur| cur.min(s)));
-            }
-            continue;
-        }
+        if *kind == CargoFileKind::Entry && !fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) { continue; }
         if let Some(s) = entry_stamp(path) {
-            min_all = Some(min_all.map_or(s, |cur| cur.min(s)));
+            lower_to(&mut min_all, s);
+            if *kind == CargoFileKind::Entry { continue; }
             let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if fname == "invoked.timestamp" && let Some(parent) = path.parent() {
                 unit_invoked.entry(parent.to_path_buf()).and_modify(|c| *c = (*c).min(s)).or_insert(s);
@@ -1055,9 +1019,10 @@ pub(super) fn cargo_input_floor(
         let rel = wctx.ws_rel.unwrap_or("");
         resolve_no_symlink(&canon_root, rel).ok().flatten()
             .filter(|d| read_regular_toml(&d.join("Cargo.toml")).ok().flatten().is_some_and(|v| v.get("workspace").is_some_and(toml::Value::is_table)))
-            .map(|_| rel.to_owned())
+            .map(|_| PkgRoot::Workspace(rel.to_owned()))
     };
-    let (mut floor, mut parsed_deps, mut dir_cache) = (InputFloor::empty(min_all), HashSet::new(), HashMap::new());
+    let mut rec = FloorRecorder { canon_root: &canon_root, wctx: &wctx, escapes: HashMap::new(), floor: InputFloor::empty(min_all) };
+    let mut parsed_deps = HashSet::new();
     let base_ts = |path: &Path| {
         let own = entry_stamp(path).unwrap_or(min_all);
         path.parent().and_then(|d| unit_invoked.get(d).copied()).map_or(own, |i| own.min(i))
@@ -1066,38 +1031,25 @@ pub(super) fn cargo_input_floor(
     for (path, kind) in &work {
         if *kind != CargoFileKind::Timestamp || !path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("dep-")) { continue; }
         let ts = base_ts(path);
-        let Ok(raw) = fs::read(path) else { floor.min_global(ts); continue; };
-        let Some(entries) = parse_cargo_binary_dep(&raw) else { floor.min_global(ts); continue; };
+        let Ok(raw) = fs::read(path) else { rec.floor.min_global(ts); continue; };
+        let Some(entries) = parse_cargo_binary_dep(&raw) else { rec.floor.min_global(ts); continue; };
         parsed_deps.insert(path.clone());
         let unit_root = path.parent().and_then(|d| unit_roots.get(d));
         for (k, r) in entries {
-            let Ok(p) = std::str::from_utf8(&raw[r]) else { floor.min_global(ts); break; };
-            if k == BinDepKind::Target {
-                record_target_rel(canon_cache.as_deref(), p, ts, &canon_root, &wctx, &mut dir_cache, &mut floor);
-            } else if Path::new(p).is_absolute() || k == BinDepKind::Absolute {
-                record_abs_path(p, ts, false, &canon_root, &wctx, &mut dir_cache, &mut floor);
-            } else if k == BinDepKind::Workspace {
-                if let Some(ws) = proven_ws_root.as_deref() {
-                    record_root_rel(&PkgRoot::Workspace(ws.to_owned()), p, ts, false, true, &canon_root, &wctx, &mut dir_cache, &mut floor);
-                } else {
-                    floor.min_global(ts);
-                    break;
-                }
-            } else if let Some(ur) = unit_root {
-                record_root_rel(ur, p, ts, false, false, &canon_root, &wctx, &mut dir_cache, &mut floor);
-            } else {
-                floor.min_global(ts);
-                break;
-            }
+            let Ok(p) = std::str::from_utf8(&raw[r]) else { rec.floor.min_global(ts); break; };
+            let in_ws = k == BinDepKind::Workspace;
+            if k == BinDepKind::Target { rec.target_rel(canon_cache.as_deref(), p, ts); }
+            else if Path::new(p).is_absolute() || k == BinDepKind::Absolute { rec.abs(p, ts, false); }
+            else if let Some(base) = if in_ws { proven_ws_root.as_ref() } else { unit_root } { rec.root_rel(base, p, ts, false, in_ws); }
+            else { rec.floor.min_global(ts); break; }
         }
     }
 
     for (path, kind) in &work {
         if *kind != CargoFileKind::FingerprintJson { continue; }
         let ts = base_ts(path);
-        let Ok(raw) = fs::read_to_string(path) else { floor.min_global(ts); continue; };
-        let Ok(val) = serde_json::from_str::<Value>(&raw) else { floor.min_global(ts); continue; };
-        let Some(local) = val.get("local").and_then(Value::as_array) else { floor.min_global(ts); continue; };
+        let val = fs::read_to_string(path).ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        let Some(local) = val.as_ref().and_then(|v| v.get("local")?.as_array()) else { rec.floor.min_global(ts); continue; };
         let unit_root = path.parent().and_then(|d| unit_roots.get(d));
         let is_run_bs = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("run-build-script-"));
         for item in local {
@@ -1106,36 +1058,36 @@ pub(super) fn cargo_input_floor(
                     let dp = if Path::new(s).is_absolute() { PathBuf::from(s) } else { cache_dir.join(s) };
                     parsed_deps.contains(&dp) || path.parent().and_then(|d| Path::new(s).file_name().map(|f| d.join(f))).is_some_and(|p| parsed_deps.contains(&p))
                 });
-                if !dep_ok { floor.min_global(ts); }
+                if !dep_ok { rec.floor.min_global(ts); }
             } else if item.get("RerunIfEnvChanged").is_some() {
                 continue;
             } else if let Some(pre) = item.get("Precalculated") {
-                let Some(s) = pre.as_str() else { floor.min_global(ts); continue; };
+                let Some(s) = pre.as_str() else { rec.floor.min_global(ts); continue; };
                 if !is_run_bs && !s.contains("s (") { continue; }
                 match unit_root {
-                    Some(PkgRoot::Workspace(b)) if !b.is_empty() && !dir_escapes_scope(&canon_root.join(b), Some(&canon_root.join(b)), &canon_root, &wctx, &mut dir_cache) => {
-                        floor.min_subtree(b.clone(), ts);
+                    Some(PkgRoot::Workspace(b)) if !b.is_empty() && !rec.dir_escapes_scope(&canon_root.join(b), Some(&canon_root.join(b))) => {
+                        rec.floor.min_subtree(b.clone(), ts);
                     }
-                    Some(PkgRoot::External { dir, .. }) if !dir_escapes_scope(dir, None, &canon_root, &wctx, &mut dir_cache) => {}
-                    _ => floor.min_global(ts),
+                    Some(PkgRoot::External { dir, .. }) if !rec.dir_escapes_scope(dir, None) => {}
+                    _ => rec.floor.min_global(ts),
                 }
             } else if let Some(ric) = item.get("RerunIfChanged") {
                 let rts = if let Some(out_s) = ric.get("output").and_then(Value::as_str) {
                     let out_p = if Path::new(out_s).is_absolute() { PathBuf::from(out_s) } else { cache_dir.join(out_s) };
-                    let Some(ot) = entry_stamp(&out_p) else { floor.min_global(ts); continue; };
+                    let Some(ot) = entry_stamp(&out_p) else { rec.floor.min_global(ts); continue; };
                     out_p.parent().and_then(|p| entry_stamp(&p.join("invoked.timestamp"))).map_or(ts.min(ot), |it| ts.min(ot).min(it))
                 } else { ts.min(min_all) };
-                let Some(paths) = ric.get("paths").and_then(Value::as_array) else { floor.min_global(rts); continue; };
+                let Some(paths) = ric.get("paths").and_then(Value::as_array) else { rec.floor.min_global(rts); continue; };
                 for pv in paths {
-                    let Some(p) = pv.as_str() else { floor.min_global(rts); break; };
-                    if Path::new(p).is_absolute() || is_abs_dep_path(p) { record_abs_path(p, rts, true, &canon_root, &wctx, &mut dir_cache, &mut floor); }
-                    else if let Some(ur) = unit_root { record_root_rel(ur, p, rts, true, false, &canon_root, &wctx, &mut dir_cache, &mut floor); }
-                    else { floor.min_global(rts); break; }
+                    let Some(p) = pv.as_str() else { rec.floor.min_global(rts); break; };
+                    if Path::new(p).is_absolute() || is_abs_dep_path(p) { rec.abs(p, rts, true); }
+                    else if let Some(ur) = unit_root { rec.root_rel(ur, p, rts, true, false); }
+                    else { rec.floor.min_global(rts); break; }
                 }
             } else {
-                floor.min_global(ts);
+                rec.floor.min_global(ts);
             }
         }
     }
-    Ok(Some(floor))
+    Ok(Some(rec.floor))
 }

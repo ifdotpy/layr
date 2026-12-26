@@ -169,12 +169,12 @@ fn legacy_native_checkpoint_requires_writable_open_tracking() -> Result<()> {
 fn stale_project_control_does_not_block_independent_native_lines() -> Result<()> {
     let (repo, ctx, req) = setup()?;
     fs::write(repo.project_dir.join("layrfs2.ctl"), b"stale")?;
-    cmd_vcs::query_status(&ctx)?;
+    cmd_vcs::query_status(&ctx, false)?;
     cmd_vcs::execute_checkpoint_save(&ctx, None)?;
     cmd_vcs::fork_line(&repo, "copy".into(), "old".into(), &[])?;
     cmd_vcs::close_line_checked(&ctx, &repo, "copy", false)?;
     write_macos_fskit_manifest(&repo.home, &req, || Ok(()))?;
-    cmd_vcs::query_status(&ctx)?;
+    cmd_vcs::query_status(&ctx, false)?;
     let files = Path::new(&req.state_dir).join("epochs/0/files");
     fs::create_dir_all(&files)?;
     fs::write(files.join("edited"), b"keep")?;

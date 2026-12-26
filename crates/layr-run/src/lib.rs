@@ -14,7 +14,7 @@ use layr_cache::{CacheEntryRecord, CacheManager, PlatformKey, SaveOutcome, Skipp
 use layr_collab::{
     atomic_merge_with_warm_cache_cas, attach_with_blobs, check_merge_gate, check_non_check_gate,
     list_attachments, list_changes, reopen_if_queued, verify_attachment, AttachmentKind,
-    ChangeStatus, QueueDrainOutcome, WarmCacheAttach,
+    AttachmentRecord, ChangeStatus, QueueDrainOutcome, WarmCacheAttach,
 };
 use layr_core::{now_unix, CheckDecl, LineRecord, Repo};
 use layr_net::{
@@ -52,7 +52,7 @@ pub struct RunSpec {
     pub isolate_work_cache: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RunResult {
     #[serde(default)]
     pub run: Option<layr_api::RunInfo>,
@@ -192,6 +192,11 @@ pub fn try_reuse_unchanged_check(
 ) -> Result<Option<RunResult>> {
     if decl.inputs.is_empty() { return Ok(None); }
     let glob_set = compile_input_globs(&decl.inputs)?;
+    fn field<'a>(att: &'a AttachmentRecord, name: &str) -> Option<&'a str> { att.payload.get(name)?.as_str() }
+    let failed = |att: &AttachmentRecord| att.payload.get("exit_code").and_then(|v| v.as_i64()) != Some(0);
+    let executed = |att: &AttachmentRecord| field(att, "check") == Some(check_name)
+        && att.payload.get("reused_from_commit").is_none()
+        && verify_attachment(repo, att).unwrap_or(false);
 
     let mut cur = Some(commit_oid.to_string());
     let (mut seen, mut steps) = (std::collections::HashSet::new(), 0usize);
@@ -199,23 +204,13 @@ pub fn try_reuse_unchanged_check(
         if !seen.insert(cand_oid.clone()) || steps >= 100 { break; }
         steps += 1;
         let atts = list_attachments(repo, Some("commit"), Some(&cand_oid), Some(AttachmentKind::Check))?;
-        let verified_exec: Vec<_> = atts.iter().filter(|att| {
-            att.payload.get("check").and_then(|v| v.as_str()) == Some(check_name)
-                && att.payload.get("reused_from_commit").is_none()
-                && verify_attachment(repo, att).unwrap_or(false)
-        }).collect();
+        let verified_exec: Vec<_> = atts.iter().filter(|att| executed(att)).collect();
         let latest_match = verified_exec.iter().enumerate().rev()
-            .find(|(_, att)| att.payload.get("check_fingerprint").and_then(|v| v.as_str()) == Some(expected_fp));
-        let any_failure = |min_ts: Option<(i64, usize)>| {
-            verified_exec.iter().enumerate().any(|(idx, att)| {
-                att.payload.get("exit_code").and_then(|v| v.as_i64()) != Some(0)
-                    && min_ts.is_none_or(|(ts, m_idx)| att.created_at >= ts || idx > m_idx)
-            })
-        };
+            .find(|(_, att)| field(att, "check_fingerprint") == Some(expected_fp));
+        let any_failure = |min_ts: Option<(i64, usize)>| verified_exec.iter().enumerate()
+            .any(|(idx, att)| failed(att) && min_ts.is_none_or(|(ts, m_idx)| att.created_at >= ts || idx > m_idx));
         if let Some((match_idx, anc_att)) = latest_match {
-            if anc_att.payload.get("exit_code").and_then(|v| v.as_i64()) != Some(0) || any_failure(Some((anc_att.created_at, match_idx))) {
-                break;
-            }
+            if failed(anc_att) || any_failure(Some((anc_att.created_at, match_idx))) { break; }
             let changed_paths = repo.changed_paths_between(&cand_oid, commit_oid)?
                 .ok_or_else(|| anyhow!("unable to diff '{cand_oid}'..'{commit_oid}'"))?;
             if !changed_paths.iter().any(|p| glob_set.is_match(p)) {
@@ -226,12 +221,8 @@ pub fn try_reuse_unchanged_check(
                         if !bfs_seen.insert(oid.clone()) { continue; }
                         budget += 1;
                         if budget > 100 { return Ok(None); }
-                        if oid != commit_oid && list_attachments(repo, Some("commit"), Some(&oid), Some(AttachmentKind::Check))?.iter().any(|att| {
-                            att.payload.get("check").and_then(|v| v.as_str()) == Some(check_name)
-                                && att.payload.get("reused_from_commit").is_none()
-                                && att.payload.get("exit_code").and_then(|v| v.as_i64()) != Some(0)
-                                && verify_attachment(repo, att).unwrap_or(false)
-                        }) { return Ok(None); }
+                        if oid != commit_oid && list_attachments(repo, Some("commit"), Some(&oid), Some(AttachmentKind::Check))?
+                            .iter().any(|att| failed(att) && executed(att)) { return Ok(None); }
                         let Some(c) = repo.get_commit(&oid)? else { return Ok(None); };
                         for p in c.parents { if !bfs_seen.contains(&p) { q.push_back(p); } }
                     }
@@ -242,9 +233,9 @@ pub fn try_reuse_unchanged_check(
                     "reused_from_commit": cand_oid, "reused_attachment_id": anc_att.id, "exact_tree_reuse": changed_paths.is_empty(),
                 }), Vec::new())?;
                 return Ok(Some(RunResult {
-                    run: None, commit_oid: commit_oid.to_string(), exit_code: 0, stdout: String::new(), stderr: String::new(),
-                    duration_ms: 0, runner_peer: repo.global_cfg.peer.id.clone(), workspace_path: None,
-                    check_attachment_id: Some(new_att.id), saved_caches: Vec::new(), skipped_caches: Vec::new(), work_slots_saved: 0, skipped_unchanged: true, reused_from_commit: Some(cand_oid),
+                    commit_oid: commit_oid.to_string(), runner_peer: repo.global_cfg.peer.id.clone(),
+                    check_attachment_id: Some(new_att.id), skipped_unchanged: true, reused_from_commit: Some(cand_oid),
+                    ..Default::default()
                 }));
             }
             break;
@@ -570,17 +561,8 @@ fn run_local(
         let mut batch = layr_cache::store::RestoreBatch::for_snapshot(&ephemeral_line);
         for (name, decl) in layr_cache::restore_order(config.caches) {
             let staged = gate.as_ref().map_or(&[][..], |g| g.entries.as_slice());
-            let mut slot_diag = None;
-            let mut report = match slots.as_mut().map(|s| CacheManager::restore_work_slot(repo, s, &ephemeral_line.name, &name, &decl, commit_oid, &run_root, &mut batch)).transpose()? {
-                Some(Ok(Some(r))) => r,
-                other => {
-                    if let Some(Err(diag)) = other { slot_diag = Some(diag); }
-                    CacheManager::restore_for_batch(repo, &ephemeral_line, &name, &decl, staged, &mut batch)?
-                }
-            };
-            if let Some(d) = slot_diag {
-                report.diagnostic = Some(report.diagnostic.map_or(d.clone(), |old| format!("{d}; {old}")));
-            }
+            let mut report = CacheManager::restore_slot_or(repo, slots.as_ref(), &ephemeral_line.name, &name, &decl, commit_oid, &run_root, &mut batch,
+                |batch| CacheManager::restore_for_batch(repo, &ephemeral_line, &name, &decl, staged, batch))?;
             batch.include(&decl, &mut report)?;
             warn_restore(&report);
             decls.push((name, decl));
@@ -729,14 +711,14 @@ fn run_local(
             Some(job) => job.store(repo),
             None => Some(repo.pool.put_blob(combined_log(&stdout, &stderr).as_bytes())?),
         };
-    let mut payload = serde_json::json!({
-        "check": check_name, "exit_code": exit_code, "duration_ms": duration_ms,
-        "command": spec.command, "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
-    });
-    if host.is_some() { payload["vfs"] = "linux-fuse3".into(); }
-    if let Some(fp) = &fp { payload["check_fingerprint"] = serde_json::Value::String(fp.strict.clone()); }
-    if explicit_cmd_override { payload["explicit_override"] = serde_json::Value::Bool(true); }
-    check_attachment_id = Some(attach_with_blobs(repo, "commit", commit_oid, AttachmentKind::Check, payload, log_blob.into_iter().collect())?.id);
+        let mut payload = serde_json::json!({
+            "check": check_name, "exit_code": exit_code, "duration_ms": duration_ms,
+            "command": spec.command, "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
+        });
+        if host.is_some() { payload["vfs"] = "linux-fuse3".into(); }
+        if let Some(fp) = &fp { payload["check_fingerprint"] = fp.strict.as_str().into(); }
+        if explicit_cmd_override { payload["explicit_override"] = true.into(); }
+        check_attachment_id = Some(attach_with_blobs(repo, "commit", commit_oid, AttachmentKind::Check, payload, log_blob.into_iter().collect())?.id);
     }
 
     if let Some((job, decl)) = outputs
@@ -750,9 +732,9 @@ fn run_local(
     } else { None };
 
     let mut result = finish(RunResult {
-        run: None, commit_oid: commit_oid.to_string(), exit_code, stdout, stderr, duration_ms,
+        commit_oid: commit_oid.to_string(), exit_code, stdout, stderr, duration_ms,
         runner_peer: repo.global_cfg.peer.id.clone(), workspace_path, check_attachment_id, saved_caches, skipped_caches, work_slots_saved,
-        skipped_unchanged: false, reused_from_commit: None,
+        ..Default::default()
     }, fp)?;
     if cache_failed && let Some(info) = &mut result.run { info.cache_save_skipped = true; }
     Ok(result)
@@ -810,20 +792,16 @@ fn run_on_remote_peer(repo: &Repo, commit_oid: &str, remote_name: &str, spec: &R
     });
 
     Ok(RunResult {
-        run: None,
         commit_oid: commit_oid.to_string(),
         exit_code: resp.exit_code,
         stdout: resp.stdout,
         stderr: resp.stderr,
         duration_ms: resp.duration_ms,
         runner_peer: resp.runner_peer_id,
-        workspace_path: None,
         check_attachment_id,
         saved_caches,
         skipped_caches: resp.skipped_caches,
-        work_slots_saved: 0,
-        skipped_unchanged: false,
-        reused_from_commit: None,
+        ..Default::default()
     })
 }
 
@@ -836,47 +814,32 @@ pub fn build_remote_run_handler(home: PathBuf) -> RemoteRunHandler {
         let mut clean_env = req.env.clone();
         clean_env.remove(LEASE_TICKET_ENV);
         let spec = RunSpec {
-            job: None, work: false, preview: None,
             rev: req.commit_oid.clone(),
-            line_context: None,
-            trusted_config_ref: None,
             command: req.command.clone(),
             check_name: req.check_name.clone(),
-            on_peer: None,
             save_caches: req.save_caches,
-            keep_workspace: false,
             env: clean_env,
-            sandbox: SandboxPolicy::default(),
-            lease: LeaseMode::default(),
-            isolate_work_cache: false,
+            ..Default::default()
         };
         let res = run_local(&repo, &req.commit_oid, &spec, None, false, None, None, None)?;
-        let check_attachment = if let Some(ref att_id) = res.check_attachment_id {
-            repo.db.read(|conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at
-                     FROM attachments WHERE id = ?1",
-                )?;
-                let mut rows = stmt.query(params![att_id])?;
-                if let Some(r) = rows.next()? {
-                    let bs: String = r.get(7)?;
-                    Ok(Some(layr_net::AttachmentRecord {
-                        id: r.get(0)?,
-                        target_kind: r.get(1)?,
-                        target_id: r.get(2)?,
-                        kind: r.get(3)?,
-                        author_peer: r.get(4)?,
-                        signature: r.get(5)?,
-                        payload_json: r.get(6)?,
-                        blobs: serde_json::from_str(&bs).unwrap_or_default(),
-                        created_at: r.get(8)?,
-                    }))
-                } else {
-                    Ok(None)
-                }
-            })?
-        } else {
-            None
+        let check_attachment = match &res.check_attachment_id {
+            None => None,
+            Some(id) => repo.db.query_opt(
+                "SELECT id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at
+                 FROM attachments WHERE id = ?1",
+                params![id],
+                |r| Ok(layr_net::AttachmentRecord {
+                    id: r.get(0)?,
+                    target_kind: r.get(1)?,
+                    target_id: r.get(2)?,
+                    kind: r.get(3)?,
+                    author_peer: r.get(4)?,
+                    signature: r.get(5)?,
+                    payload_json: r.get(6)?,
+                    blobs: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
+                    created_at: r.get(8)?,
+                }),
+            )?,
         };
         let updated_caches = res
             .saved_caches
@@ -925,13 +888,9 @@ pub fn bisect(
     command: Vec<String>,
     on_peer: Option<String>,
 ) -> Result<BisectResult> {
-    let good_oid = repo
-        .resolve_single_rev(None, "main", good_rev)?
-        .ok_or_else(|| anyhow!("cannot resolve good rev '{good_rev}'"))?;
-    let bad_oid = repo
-        .resolve_single_rev(None, "main", bad_rev)?
-        .ok_or_else(|| anyhow!("cannot resolve bad rev '{bad_rev}'"))?;
-
+    let resolve = |what: &str, rev: &str| repo.resolve_single_rev(None, "main", rev)?
+        .ok_or_else(|| anyhow!("cannot resolve {what} rev '{rev}'"));
+    let (good_oid, bad_oid) = (resolve("good", good_rev)?, resolve("bad", bad_rev)?);
     if good_oid == bad_oid { bail!("bisect needs distinct good and bad revisions"); }
 
     // Collect first-parent chain from good..bad (oldest -> newest)
@@ -1214,18 +1173,15 @@ fn drain_queue(repo: &Repo, options: Option<SpeculativeQueueOptions>) -> Result<
                 let name = format!("{prefix}-{}", uuid::Uuid::now_v7().simple());
                 let line = QueueTempLineGuard::create(repo, name, &ch.head_oid)?;
                 let action = if speculative { "speculative rebase" } else { "rebase" };
+                let conflict_free = |bases: &[&str], head: &str| match repo.first_conflicted_in_range(bases, head) {
+                    Ok(None) => Ok(()),
+                    Ok(Some(bad)) => Err(format!("conflicted commit {} in landed range", layr_core::short_oid(&bad))),
+                    Err(e) => Err(format!("conflict-range check failed: {e}")),
+                };
                 let result = match &base {
-                    None => match repo.first_conflicted_in_range(&[], &ch.head_oid) {
-                        Ok(None) => Ok((ch.head_oid.clone(), Vec::new())),
-                        Ok(Some(bad)) => Err(format!("conflicted commit {} in landed range", layr_core::short_oid(&bad))),
-                        Err(e) => Err(format!("conflict-range check failed: {e}")),
-                    },
+                    None => conflict_free(&[], &ch.head_oid).map(|()| (ch.head_oid.clone(), Vec::new())),
                     Some(oid) => match repo.rebase(&line.name, oid) {
-                        Ok(rb) if !rb.has_conflicts => match repo.first_conflicted_in_range(&[oid.as_str()], &rb.commit_oid) {
-                            Ok(None) => Ok((rb.commit_oid, rb.union_merged)),
-                            Ok(Some(bad)) => Err(format!("conflicted commit {} in landed range", layr_core::short_oid(&bad))),
-                            Err(e) => Err(format!("conflict-range check failed: {e}")),
-                        },
+                        Ok(rb) if !rb.has_conflicts => conflict_free(&[oid.as_str()], &rb.commit_oid).map(|()| (rb.commit_oid, rb.union_merged)),
                         Ok(rb) => Err(format!("{action} conflict in {:?}", rb.conflicted_paths)),
                         Err(e) => Err(format!("{action} failed: {e}")),
                     },

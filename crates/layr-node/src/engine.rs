@@ -125,9 +125,7 @@ impl NodeImageEngine {
         fs::create_dir_all(&data_root)?;
         fs::create_dir_all(&mount_root)?;
         let pool = ObjectPool::open(data_root.join("objects"))?;
-        let shared_lru = Arc::new(Mutex::new(ChunkLru::with_max_bytes(
-            mem_cache_mb.saturating_mul(1024 * 1024),
-        )));
+        let shared_lru = Arc::new(Mutex::new(ChunkLru::with_max_bytes(mem_cache_mb.saturating_mul(1024 * 1024))));
         Ok(Self {
             data_root,
             mount_root,
@@ -228,44 +226,21 @@ impl NodeImageEngine {
         if let Ok(raw) = self.pool.get_blob(&tree_id)
             && let Ok(tree) = Tree::decode(&raw)
         {
-            for te in tree.entries.values() {
-                if let Some(oid) = te.object_id {
-                    ids.push(oid);
-                }
-            }
+            ids.extend(tree.entries.values().filter_map(|te| te.object_id));
         }
         let _ = self.rt.block_on(client.has_objects(&ids, &[]));
     }
 
     pub(crate) fn ensure_blob_local(&self, id: ObjectId, fetcher: &RemoteChunkFetcher) -> Result<()> {
-        if self.pool.has_blob(&id) {
-            return Ok(());
-        }
-        let frames = fetcher.fetch_batch_with_tier(&self.rt, &[id])?;
-        let (frame, tier) = frames
-            .get(&id)
-            .ok_or_else(|| anyhow!("blob {id} not found on peer or S3"))?;
-        let _ = decode_and_verify_blob_frame(&id, frame)?;
-        self.pool.put_blob_raw_frame(&id, frame, false)?;
-        self.stats.record_remote_hit(*tier, frame.len() as u64);
-        Ok(())
+        self.ensure_blobs_batch_local(&[id], fetcher)
     }
 
-    pub(crate) fn ensure_blobs_batch_local(
-        &self,
-        ids: &[ObjectId],
-        fetcher: &RemoteChunkFetcher,
-    ) -> Result<()> {
+    pub(crate) fn ensure_blobs_batch_local(&self, ids: &[ObjectId], fetcher: &RemoteChunkFetcher) -> Result<()> {
         let missing: Vec<ObjectId> = ids.iter().copied().filter(|id| !self.pool.has_blob(id)).collect();
-        if missing.is_empty() {
-            return Ok(());
-        }
         for batch in missing.chunks(64) {
             let frames = fetcher.fetch_batch_with_tier(&self.rt, batch)?;
             for id in batch {
-                let (frame, tier) = frames
-                    .get(id)
-                    .ok_or_else(|| anyhow!("blob {id} not found on peer or S3"))?;
+                let (frame, tier) = frames.get(id).ok_or_else(|| anyhow!("blob {id} not found on peer or S3"))?;
                 let _ = decode_and_verify_blob_frame(id, frame)?;
                 self.pool.put_blob_raw_frame(id, frame, false)?;
                 self.stats.record_remote_hit(*tier, frame.len() as u64);
@@ -275,8 +250,7 @@ impl NodeImageEngine {
     }
 
     pub(crate) fn ensure_tree_closure_local(&self, tree_id: ObjectId, fetcher: &RemoteChunkFetcher) -> Result<()> {
-        self.ensure_blob_local(tree_id, fetcher)?;
-        let tree = Tree::decode(&self.pool.get_blob(&tree_id)?)?;
+        let tree = self.load_tree(tree_id, fetcher)?;
         let mut needed_blobs = Vec::new();
         for entry in tree.entries.values() {
             match entry.kind {
@@ -301,48 +275,49 @@ impl NodeImageEngine {
         self.ensure_blobs_batch_local(&needed_chunks, fetcher)
     }
 
-    pub(crate) fn load_block_device(
-        &self,
-        tree_id: ObjectId,
-        peer_url: Option<&str>,
-        s3_url: Option<&str>,
-        project: Option<&str>,
-        cache_name: Option<&str>,
-    ) -> Result<(BlockImageManifest, Arc<ChunkedBlockDevice>, usize)> {
-        let fetcher = RemoteChunkFetcher::from_urls(&self.layr_home, peer_url, s3_url)?;
-        self.ensure_blob_local(tree_id, &fetcher)?;
-        let tree = Tree::decode(&self.pool.get_blob(&tree_id)?)?;
-        let meta_entry = tree
-            .entries
-            .get(IMAGE_ENTRY_MANIFEST)
-            .and_then(|e| e.object_id)
-            .ok_or_else(|| anyhow!("tree {tree_id} missing {IMAGE_ENTRY_MANIFEST}"))?;
-        self.ensure_blob_local(meta_entry, &fetcher)?;
-        let manifest: BlockImageManifest = serde_json::from_slice(&self.pool.get_blob(&meta_entry)?)?;
-
-        let img_entry_name = match manifest.kind {
+    /// Load the manifest and the ordered chunk ids of the block image published as `tree`, fetching
+    /// whichever of their blobs are missing locally.
+    pub(crate) fn load_image_chunks(
+        &self, tree_id: ObjectId, tree: &Tree, fetcher: &RemoteChunkFetcher,
+    ) -> Result<(BlockImageManifest, Vec<ObjectId>)> {
+        let fetch_entry = |name: &str| -> Result<ObjectId> {
+            let oid = tree.entries.get(name).and_then(|e| e.object_id).ok_or_else(|| anyhow!("tree {tree_id} missing {name}"))?;
+            self.ensure_blob_local(oid, fetcher)?;
+            Ok(oid)
+        };
+        let manifest: BlockImageManifest = serde_json::from_slice(&self.pool.get_blob(&fetch_entry(IMAGE_ENTRY_MANIFEST)?)?)?;
+        let image_entry = match manifest.kind {
             BlockImageKind::Erofs => IMAGE_ENTRY_EROFS,
             BlockImageKind::Ext4 => IMAGE_ENTRY_EXT4,
         };
-        let img_oid = tree
-            .entries
-            .get(img_entry_name)
-            .and_then(|e| e.object_id)
-            .ok_or_else(|| anyhow!("tree {tree_id} missing {img_entry_name}"))?;
-        self.ensure_blob_local(img_oid, &fetcher)?;
-        let chunk_manifest = self.pool.get_chunk_manifest(&img_oid)?;
+        let chunks = self.pool.get_chunk_manifest(&fetch_entry(image_entry)?)?.chunks;
+        Ok((manifest, chunks))
+    }
 
+    /// Fetch and decode the tree object `tree_id`.
+    pub(crate) fn load_tree(&self, tree_id: ObjectId, fetcher: &RemoteChunkFetcher) -> Result<Tree> {
+        self.ensure_blob_local(tree_id, fetcher)?;
+        Tree::decode(&self.pool.get_blob(&tree_id)?)
+    }
+
+    /// Block device over `chunks` that shares this node's pool, RAM cache and counters.
+    pub(crate) fn open_chunked_device(
+        &self, manifest: BlockImageManifest, chunks: Vec<ObjectId>, fetcher: RemoteChunkFetcher,
+    ) -> ChunkedBlockDevice {
+        ChunkedBlockDevice::new_with_shared_lru(
+            manifest, chunks, self.pool.clone(), fetcher, self.rt.clone(), self.shared_lru.clone(), self.stats.clone(),
+        )
+    }
+
+    pub(crate) fn load_block_device(
+        &self, tree_id: ObjectId, peer_url: Option<&str>, s3_url: Option<&str>, project: Option<&str>, cache_name: Option<&str>,
+    ) -> Result<(BlockImageManifest, Arc<ChunkedBlockDevice>, usize)> {
+        let fetcher = RemoteChunkFetcher::from_urls(&self.layr_home, peer_url, s3_url)?;
+        let tree = self.load_tree(tree_id, &fetcher)?;
+        let (manifest, chunks) = self.load_image_chunks(tree_id, &tree, &fetcher)?;
         let dev = Arc::new(
-            ChunkedBlockDevice::new_with_shared_lru(
-                manifest.clone(),
-                chunk_manifest.chunks,
-                self.pool.clone(),
-                fetcher,
-                self.rt.clone(),
-                self.shared_lru.clone(),
-                self.stats.clone(),
-            )
-            .with_hotset_peer_and_cache(tree_id.to_hex(), self.data_root.clone(), project, cache_name),
+            self.open_chunked_device(manifest.clone(), chunks, fetcher)
+                .with_hotset_peer_and_cache(tree_id.to_hex(), self.data_root.clone(), project, cache_name),
         );
         let prefetched = dev.prefetch_metadata()?;
         if manifest.kind == BlockImageKind::Erofs {
@@ -425,12 +400,7 @@ impl NodeImageEngine {
         let peer_url = req.remote_url.as_deref().or(self.default_peer_url.as_deref());
         let s3_url = req.s3_url.as_deref().or(self.default_s3_prefix.as_deref());
         let (ro, hit, prefetched) = self.ensure_shared_ro_erofs(
-            tree_id,
-            peer_url,
-            s3_url,
-            Some(&req.project),
-            req.cache_name.as_deref(),
-            Some(&req.holder_id),
+            tree_id, peer_url, s3_url, Some(&req.project), req.cache_name.as_deref(), Some(&req.holder_id),
         )?;
         Ok(RoLeaseResponse {
             ok: true,
@@ -447,24 +417,19 @@ impl NodeImageEngine {
     /// RO mounts above `MAX_IDLE_RO_MOUNTS`.
     pub fn release_ro_lease(&self, holder_id: &str, tree_id: Option<&str>) -> bool {
         let mut removed = false;
-        {
-            let mut leases = self.ro_leases.lock().unwrap();
-            if let Some(tid) = tree_id {
-                if let Some(set) = leases.get_mut(tid) {
-                    removed = set.remove(holder_id);
-                    if set.is_empty() {
-                        leases.remove(tid);
-                    }
-                }
-            } else {
-                leases.retain(|_, set| {
-                    if set.remove(holder_id) {
-                        removed = true;
-                    }
-                    !set.is_empty()
-                });
+        let mut leases = self.ro_leases.lock().unwrap();
+        if let Some(wanted) = tree_id {
+            if let Some(holders) = leases.get_mut(wanted) {
+                removed = holders.remove(holder_id);
+                if holders.is_empty() { leases.remove(wanted); }
             }
+        } else {
+            leases.retain(|_, holders| {
+                removed |= holders.remove(holder_id);
+                !holders.is_empty()
+            });
         }
+        drop(leases);
         if removed {
             self.evict_idle_ro_mounts(self.max_idle_ro_mounts);
         }

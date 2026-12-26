@@ -74,40 +74,25 @@ fn parse_dev(raw: &[u8]) -> Option<u64> {
     }
 }
 
-/// Parse `/proc/self/mountinfo` bytes in kernel order (last row at a path is topmost).
-pub fn parse(raw: &[u8]) -> Vec<MountRow> {
-    let mut rows = Vec::new();
-    for line in raw.split(|&b| b == b'\n') {
-        if line.is_empty() { continue; }
-        let Some(sep) = line.windows(3).position(|w| w == b" - ") else { continue; };
-        let (left, right) = (&line[..sep], &line[sep + 3..]);
-        let mut lcols = left.split(|&b| b == b' ').filter(|c| !c.is_empty());
-        let (Some(id_b), Some(parent_b), Some(dev_b), Some(_root), Some(mp_b)) =
-            (lcols.next(), lcols.next(), lcols.next(), lcols.next(), lcols.next())
-        else {
-            continue;
-        };
-        let (Ok(mount_id), Ok(parent_id)) = (
-            std::str::from_utf8(id_b).ok().and_then(|s| s.parse().ok()).ok_or(()),
-            std::str::from_utf8(parent_b).ok().and_then(|s| s.parse().ok()).ok_or(()),
-        ) else {
-            continue;
-        };
-        let Some(dev) = parse_dev(dev_b) else { continue; };
-        let mut rcols = right.split(|&b| b == b' ').filter(|c| !c.is_empty());
-        let (Some(fstype_b), Some(source_b)) = (rcols.next(), rcols.next()) else { continue; };
-        let Ok(fstype) = std::str::from_utf8(fstype_b) else { continue; };
-        rows.push(MountRow {
-            mount_id,
-            parent_id,
-            dev,
-            mount_point: bytes_to_path(unescape_octal(mp_b)),
-            fstype: fstype.to_owned(),
-            source: String::from_utf8_lossy(&unescape_octal(source_b)).into_owned(),
-        });
-    }
-    rows
+fn parse_row(line: &[u8]) -> Option<MountRow> {
+    let sep = line.windows(3).position(|w| w == b" - ")?;
+    let mut left = line[..sep].split(|&b| b == b' ').filter(|c| !c.is_empty());
+    let mut right = line[sep + 3..].split(|&b| b == b' ').filter(|c| !c.is_empty());
+    let number = |col: &[u8]| std::str::from_utf8(col).ok()?.parse().ok();
+    let (mount_id, parent_id, dev) = (number(left.next()?)?, number(left.next()?)?, parse_dev(left.next()?)?);
+    let (_root, mp) = (left.next()?, left.next()?);
+    Some(MountRow {
+        mount_id,
+        parent_id,
+        dev,
+        mount_point: bytes_to_path(unescape_octal(mp)),
+        fstype: std::str::from_utf8(right.next()?).ok()?.to_owned(),
+        source: String::from_utf8_lossy(&unescape_octal(right.next()?)).into_owned(),
+    })
 }
+
+/// Parse `/proc/self/mountinfo` bytes in kernel order (last row at a path is topmost).
+pub fn parse(raw: &[u8]) -> Vec<MountRow> { raw.split(|&b| b == b'\n').filter_map(parse_row).collect() }
 
 /// Read and parse `/proc/self/mountinfo` on Linux; returns an empty list on other OSes.
 pub fn read() -> std::io::Result<Vec<MountRow>> {

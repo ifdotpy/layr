@@ -11,7 +11,7 @@
 //!   active epoch, leaving the frozen checkpoint 100% immutable.
 //! - `rollback(epoch)` discards later epochs and restores the `O(dirty)` metadata
 //!   snapshot in `< 1 ms` — recovering even after `rm -rf`.
-//! - `fork_epochs_to(dst)` clones `<state_dir>/epochs` via `reflink_dir` (`clonefile`
+//! - `clone_for_fork(dst)` clones `<state_dir>/epochs` via `reflink_dir` (`clonefile`
 //!   on macOS APFS / `FICLONE` on Linux) in `< 1 ms` CoW.
 
 use crate::inode::LowerRef;
@@ -65,13 +65,12 @@ pub enum SnapshotEntryKind {
         whiteouts: HashSet<String>,
         lower_ref: Option<LowerRef>,
     },
+    /// A user symlink in the upper layer. Managed links belong to the mount, not to a checkpoint.
     Symlink {
         target: String,
         mode: u32,
         mtime: i64,
         mtime_nsec: u32,
-        in_upper: bool,
-        is_managed_link: bool,
     },
 }
 
@@ -141,9 +140,7 @@ impl EpochManager {
     /// Observe an existing upper file path (e.g. `e_0/files/u_42`) during journal replay
     /// so future allocations never reuse an existing `u_<seq>` or `e_<id>`.
     pub fn observe_replayed_upper(&mut self, epoch: u64, rel_path: &str) {
-        if epoch >= self.next_epoch_id {
-            self.next_epoch_id = epoch.saturating_add(1);
-        }
+        self.next_epoch_id = self.next_epoch_id.max(epoch.saturating_add(1));
         if let Some(seq_str) = rel_path.rsplit('/').next().and_then(|s| s.strip_prefix("u_"))
             && let Ok(seq) = seq_str.parse::<u64>() {
                 self.next_file_seq
@@ -192,8 +189,8 @@ impl EpochManager {
 
     /// Replace an existing frozen checkpoint snapshot (e.g. after one-time relocation copy-up).
     pub fn replace_frozen_snapshot(&mut self, epoch_id: u64, snap: OverlaySnapshot) {
-        if self.snapshots.contains_key(&epoch_id) {
-            self.snapshots.insert(epoch_id, snap);
+        if let Some(frozen) = self.snapshots.get_mut(&epoch_id) {
+            *frozen = snap;
         }
     }
 
@@ -210,11 +207,8 @@ impl EpochManager {
 
     fn activate_epoch(&mut self, new_active: u64) -> VfsResult<()> {
         self.active_epoch = new_active;
-        if new_active >= self.next_epoch_id {
-            self.next_epoch_id = new_active.saturating_add(1);
-        }
-        self.ensure_epoch_dir(new_active)?;
-        Ok(())
+        self.next_epoch_id = self.next_epoch_id.max(new_active.saturating_add(1));
+        self.ensure_epoch_dir(new_active)
     }
 
     fn take_target_and_prune_stale(&mut self, target_epoch: u64, remove_dirs: bool) -> VfsResult<OverlaySnapshot> {
@@ -244,8 +238,7 @@ impl EpochManager {
     pub fn push_checkpoint(&mut self, snapshot: OverlaySnapshot) -> VfsResult<u64> {
         let frozen_id = self.active_epoch;
         self.freeze_snapshot(frozen_id, snapshot);
-        let new_active = self.next_epoch_id;
-        self.activate_epoch(new_active)?;
+        self.activate_epoch(self.next_epoch_id)?;
         Ok(frozen_id)
     }
 
@@ -264,15 +257,13 @@ impl EpochManager {
     /// Roll back to `target_epoch`, discarding snapshots newer than `target_epoch` and
     /// opening a fresh writable epoch on top (while keeping `target_epoch` frozen so it
     /// can be rolled back to again!).
-    pub fn rollback(&mut self, target_epoch: u64) -> VfsResult<(OverlaySnapshot, u64)> {
-        let snap = self.take_target_and_prune_stale(target_epoch, true)?;
+    pub fn rollback(&mut self, target_epoch: u64) -> VfsResult<()> {
+        self.take_target_and_prune_stale(target_epoch, true)?;
         let old_active = self.active_epoch;
         if old_active > target_epoch && !self.frozen_epochs.contains(&old_active) {
             let _ = fs::remove_dir_all(self.epochs_dir.join(format!("e_{old_active}")));
         }
-        let new_active = self.next_epoch_id;
-        self.activate_epoch(new_active)?;
-        Ok((snap, new_active))
+        self.activate_epoch(self.next_epoch_id)
     }
 
     /// Ensure `active_epoch` is at least `epoch` (used after journal replay when a rolled-back
@@ -312,13 +303,6 @@ impl EpochManager {
         out
     }
 
-    /// Clone all epochs CoW to `dst_state_dir/epochs` (`< 1 ms` via APFS `clonefile` / Linux `FICLONE`).
-    pub fn fork_epochs_to(&self, dst_state_dir: &Path) -> VfsResult<()> {
-        let dst_epochs = dst_state_dir.join("epochs");
-        reflink_dir(&self.epochs_dir, &dst_epochs, false)?;
-        Ok(())
-    }
-
     /// Expire all rollback checkpoint snapshots on a live base switch without deleting
     /// upper files that may still be referenced by active overlay inodes or open handles.
     pub fn expire_checkpoints(&mut self) {
@@ -338,23 +322,19 @@ impl EpochManager {
         self.frozen_epochs.clear();
         // Keep epoch IDs and `next_file_seq` strictly monotonic so late kernel `FORGET` of a
         // detached pre-reset inode can never collide with or unlink a post-reset upper file.
-        let fresh = self.next_epoch_id;
-        self.next_epoch_id = fresh.saturating_add(1);
-        self.active_epoch = fresh;
-        self.ensure_epoch_dir(fresh)?;
+        self.activate_epoch(self.next_epoch_id)?;
         Ok(obsolete)
     }
 
-    pub fn ensure_epoch_dir(&self, epoch_id: u64) -> VfsResult<PathBuf> {
-        let dir = self.epochs_dir.join(format!("e_{epoch_id}")).join("files");
-        ensure_owner_dir(&dir)?;
-        Ok(dir)
+    pub fn ensure_epoch_dir(&self, epoch_id: u64) -> VfsResult<()> {
+        ensure_owner_dir(&self.epochs_dir.join(format!("e_{epoch_id}/files")))
     }
 
-    /// Clone in-memory epoch snapshots and counters for `fork_state`.
+    /// Clone all epochs CoW to `dst_state_dir/epochs` (`< 1 ms` via APFS `clonefile` / Linux
+    /// `FICLONE`), with the in-memory snapshots and counters, for `fork_state`.
     pub fn clone_for_fork(&self, dst_state_dir: &Path) -> VfsResult<Self> {
-        self.fork_epochs_to(dst_state_dir)?;
         let dst_epochs = dst_state_dir.join("epochs");
+        reflink_dir(&self.epochs_dir, &dst_epochs, false)?;
         let forked = Self {
             epochs_dir: dst_epochs,
             active_epoch: self.active_epoch,

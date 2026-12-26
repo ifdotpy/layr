@@ -39,12 +39,10 @@ impl VfsError {
             Self::IsDir => libc::EISDIR,
             Self::NotEmpty => libc::ENOTEMPTY,
             Self::InvalidInput(_) | Self::InvalidCookie => libc::EINVAL,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", not(unix)))]
             Self::NoXattr => libc::ENODATA,
             #[cfg(all(unix, not(target_os = "linux")))]
             Self::NoXattr => libc::ENOATTR,
-            #[cfg(not(unix))]
-            Self::NoXattr => libc::ENODATA,
             Self::PermissionDenied => libc::EACCES,
             Self::ReadOnly => libc::EROFS,
             Self::CrossDevice => libc::EXDEV,
@@ -245,7 +243,7 @@ impl LayerSpec {
 }
 
 /// Target entry/inode returned by [`crate::LineVfs::rollback_with_invalidations`] and
-/// [`crate::LineVfs::switch_base_with_invalidations`] so kernel VFS adapters (e.g. Linux
+/// [`crate::LineVfs::switch_base_clearing_paths`] so kernel VFS adapters (e.g. Linux
 /// FUSE `Notifier`) can immediately purge cached dentries and pagecache.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InvalidationTarget {
@@ -282,7 +280,17 @@ impl WritePolicy {
 
     /// Compile this policy into an immutable fast-path matcher for repeated VFS checks.
     pub(crate) fn compile(&self) -> CompiledWritePolicy {
-        CompiledWritePolicy::from_policy(self.clone())
+        let glob_set = |patterns: &[String]| (!patterns.is_empty()).then(|| build_glob_set(patterns));
+        CompiledWritePolicy {
+            policy: self.clone(),
+            allow_set: glob_set(&self.allow_write),
+            deny_set: glob_set(&self.deny_write),
+            allow_segments: self
+                .allow_write
+                .iter()
+                .map(|p| strip_leading_root(p).split('/').filter(|s| !s.is_empty()).map(str::to_string).collect())
+                .collect(),
+        }
     }
 
     /// Check whether writing/modifying/creating/removing `rel_path` is permitted.
@@ -307,38 +315,12 @@ pub(crate) struct CompiledWritePolicy {
     policy: WritePolicy,
     allow_set: Option<GlobSet>,
     deny_set: Option<GlobSet>,
-    /// Normalized non-empty path segments for each `allow_write` pattern, used to allow
+    /// Normalized path segments for each `allow_write` pattern, used to allow
     /// creating intermediate parent directories (`mkdir`) leading to an allowed glob.
     allow_segments: Vec<Vec<String>>,
 }
 
 impl CompiledWritePolicy {
-    pub(crate) fn from_policy(policy: WritePolicy) -> Self {
-        let allow_set = if policy.allow_write.is_empty() {
-            None
-        } else {
-            Some(build_glob_set(&policy.allow_write))
-        };
-        let deny_set = if policy.deny_write.is_empty() {
-            None
-        } else {
-            Some(build_glob_set(&policy.deny_write))
-        };
-        let allow_segments = policy
-            .allow_write
-            .iter()
-            .map(|p| normalize_glob_pattern(p))
-            .filter(|p| !p.is_empty())
-            .map(|p| p.split('/').filter(|s| !s.is_empty()).map(str::to_string).collect())
-            .collect();
-        Self {
-            policy,
-            allow_set,
-            deny_set,
-            allow_segments,
-        }
-    }
-
     pub(crate) fn policy(&self) -> &WritePolicy {
         &self.policy
     }
@@ -352,14 +334,8 @@ impl CompiledWritePolicy {
             return false;
         }
         let norm = normalize_policy_path(rel_path);
-        if let Some(ref deny) = self.deny_set
-            && deny.is_match(norm) {
-                return false;
-            }
-        if let Some(ref allow) = self.allow_set {
-            return allow.is_match(norm);
-        }
-        true
+        !self.deny_set.as_ref().is_some_and(|deny| deny.is_match(norm))
+            && self.allow_set.as_ref().is_none_or(|allow| allow.is_match(norm))
     }
 
     pub(crate) fn is_mkdir_allowed(&self, rel_path: &str) -> bool {
@@ -367,129 +343,62 @@ impl CompiledWritePolicy {
             return false;
         }
         let norm = normalize_policy_path(rel_path);
-        if let Some(ref deny) = self.deny_set
-            && (deny.is_match(norm) || (!norm.is_empty() && deny.is_match(format!("{norm}/")))) {
-                return false;
-            }
-        let Some(ref allow) = self.allow_set else {
-            return true;
-        };
-        if allow.is_match(norm) || (!norm.is_empty() && allow.is_match(format!("{norm}/"))) {
-            return true;
-        }
-        is_intermediate_dir_for_any(norm, &self.allow_segments)
+        let matches_dir = |set: &GlobSet| set.is_match(norm) || (!norm.is_empty() && set.is_match(format!("{norm}/")));
+        !self.deny_set.as_ref().is_some_and(matches_dir)
+            && self.allow_set.as_ref().is_none_or(|allow| matches_dir(allow) || is_intermediate_dir_for_any(norm, &self.allow_segments))
     }
+}
+
+/// Trim whitespace and every leading `/` or `./`.
+fn strip_leading_root(path: &str) -> &str {
+    let mut s = path.trim();
+    while let Some(rest) = s.strip_prefix("./").or_else(|| s.strip_prefix('/')) {
+        s = rest;
+    }
+    s
 }
 
 fn normalize_policy_path(path: &str) -> &str {
-    let mut s = path.trim();
-    loop {
-        if let Some(rest) = s.strip_prefix("./") {
-            s = rest;
-        } else if let Some(rest) = s.strip_prefix('/') {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    s.trim_end_matches('/')
-}
-
-fn normalize_glob_pattern(pat: &str) -> String {
-    let mut s = pat.trim();
-    loop {
-        if let Some(rest) = s.strip_prefix("./") {
-            s = rest;
-        } else if let Some(rest) = s.strip_prefix('/') {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    s.to_string()
+    strip_leading_root(path).trim_end_matches('/')
 }
 
 fn build_glob_set(patterns: &[String]) -> GlobSet {
     let mut builder = GlobSetBuilder::new();
-    for raw in patterns {
-        let pat = normalize_glob_pattern(raw);
-        if pat.is_empty() {
-            continue;
-        }
-        if let Ok(glob) = GlobBuilder::new(&pat).literal_separator(true).build() {
+    let mut add = |pat: &str| {
+        if let Ok(glob) = GlobBuilder::new(pat).literal_separator(true).build() {
             builder.add(glob);
         }
+    };
+    for pat in patterns.iter().map(|p| strip_leading_root(p)).filter(|p| !p.is_empty()) {
+        add(pat);
         // If a pattern ends with `/**` (e.g. `crates/foo/**`), also match the directory
         // prefix itself (`crates/foo`) and if it ends with `/` (e.g. `crates/foo/`), match
         // everything beneath it (`crates/foo/**`).
         if let Some(prefix) = pat.strip_suffix("/**") {
-            if !prefix.is_empty()
-                && let Ok(glob) = GlobBuilder::new(prefix).literal_separator(true).build() {
-                    builder.add(glob);
-                }
-        } else if let Some(prefix) = pat.strip_suffix('/')
-            && !prefix.is_empty() {
-                if let Ok(glob) = GlobBuilder::new(prefix).literal_separator(true).build() {
-                    builder.add(glob);
-                }
-                if let Ok(glob) = GlobBuilder::new(&format!("{prefix}/**"))
-                    .literal_separator(true)
-                    .build()
-                {
-                    builder.add(glob);
-                }
-            }
+            add(prefix);
+        } else if let Some(prefix) = pat.strip_suffix('/') {
+            add(prefix);
+            add(&format!("{prefix}/**"));
+        }
     }
     builder.build().unwrap_or_else(|_| GlobSet::empty())
 }
 
+/// Whether `dir_path` can lead to a path that one of `patterns` matches.
 fn is_intermediate_dir_for_any(dir_path: &str, patterns: &[Vec<String>]) -> bool {
-    if dir_path.is_empty() {
-        return false;
-    }
     let dir_parts: Vec<&str> = dir_path.split('/').filter(|s| !s.is_empty()).collect();
-    if dir_parts.is_empty() {
-        return false;
-    }
-    for pat_parts in patterns {
-        if pat_parts.is_empty() {
-            continue;
-        }
-        if dir_parts.len() > pat_parts.len() {
-            // Only possible if an earlier segment is `**`.
-            let mut matched = false;
-            for (idx, pseg) in pat_parts.iter().enumerate() {
+    !dir_parts.is_empty()
+        && patterns.iter().any(|pat_parts| {
+            for (dseg, pseg) in dir_parts.iter().zip(pat_parts) {
                 if pseg == "**" {
-                    matched = true;
-                    break;
+                    return true;
                 }
-                if !segment_matches(pseg, dir_parts[idx]) {
-                    break;
+                if !segment_matches(pseg, dseg) {
+                    return false;
                 }
             }
-            if matched {
-                return true;
-            }
-            continue;
-        }
-
-        let mut ok = true;
-        let mut saw_globstar = false;
-        for (dseg, pseg) in dir_parts.iter().zip(pat_parts.iter()) {
-            if pseg == "**" {
-                saw_globstar = true;
-                break;
-            }
-            if !segment_matches(pseg, dseg) {
-                ok = false;
-                break;
-            }
-        }
-        if ok && (saw_globstar || dir_parts.len() < pat_parts.len()) {
-            return true;
-        }
-    }
-    false
+            dir_parts.len() < pat_parts.len()
+        })
 }
 
 fn segment_matches(pattern_seg: &str, dir_seg: &str) -> bool {
@@ -499,8 +408,7 @@ fn segment_matches(pattern_seg: &str, dir_seg: &str) -> bool {
     GlobBuilder::new(pattern_seg)
         .literal_separator(true)
         .build()
-        .map(|g| g.compile_matcher().is_match(dir_seg))
-        .unwrap_or(false)
+        .is_ok_and(|g| g.compile_matcher().is_match(dir_seg))
 }
 
 /// Current process effective UID/GID (never spoofed from `.git/index`).

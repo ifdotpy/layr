@@ -37,6 +37,52 @@ use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
 
 const MAIN_REF: &str = "refs/heads/main";
 
+/// What an op log entry stores of the project before and after the op.
+#[derive(serde::Deserialize)]
+struct OpSnapshot<L = LineRecord> {
+    refs: Vec<RefRecord>,
+    lines: Vec<L>,
+    #[serde(default)]
+    layer_paths: BTreeMap<String, Vec<String>>,
+}
+
+/// A logged line whose `is_attached` may be absent: older versions did not store it.
+#[derive(serde::Deserialize)]
+struct LoggedLine {
+    #[serde(flatten)]
+    line: LineRecord,
+    is_attached: Option<bool>,
+}
+
+impl OpSnapshot {
+    /// The one line that the op changed, if it changed nothing else: every moved ref is that line's
+    /// branch, its head in another layer or a stash that the line itself pushed or popped (the op
+    /// `summary` names it). Layer routing and ref immutability belong to no line.
+    fn sole_changed_line<'a>(&'a self, after: &'a Self, kind: &str, summary: &str) -> Option<&'a str> {
+        let refs = |s: &'a Self| -> BTreeMap<_, _> {
+            s.refs.iter().map(|r| ((r.layer.as_str(), r.name.as_str()), (r.target_oid.as_str(), r.immutable))).collect()
+        };
+        let lines = |s: &'a Self| -> BTreeMap<_, _> {
+            s.lines.iter().map(|l| (l.name.as_str(), (&l.layer_heads, l.attached_ref.as_deref(), l.path.as_str(), l.mount_kind.as_str()))).collect()
+        };
+        let (old_refs, new_refs, old_lines, new_lines) = (refs(self), refs(after), lines(self), lines(after));
+        let moved: BTreeSet<_> = old_refs.keys().chain(new_refs.keys()).copied().filter(|k| old_refs.get(k) != new_refs.get(k)).collect();
+        let stash_line = |layer: &str, name: &'a str| {
+            let line = name.strip_prefix("refs/stash/")?.split_once('/')?.0;
+            (layer == crate::layer::MAIN_LAYER && matches!(kind, "stash_push" | "stash_pop") && summary == format!("{} {line}", kind.replace('_', " "))).then_some(line)
+        };
+        let mut changed: BTreeSet<_> = old_lines.keys().chain(new_lines.keys()).copied().filter(|k| old_lines.get(k) != new_lines.get(k)).collect();
+        changed.extend(moved.iter().filter_map(|(layer, name)| stash_line(layer, name)));
+        let line = changed.pop_first()?;
+        let own = |layer, name| stash_line(layer, name) == Some(line)
+            || [&old_lines, &new_lines].iter().filter_map(|ls| ls.get(line)).any(|l| Repo::line_layer_ref(line, l.1, layer) == name);
+        let immutable = |refs: &BTreeMap<_, (&str, bool)>, key| refs.get(key).is_some_and(|r| r.1);
+        let only_own = changed.is_empty() && self.layer_paths == after.layer_paths
+            && moved.iter().all(|r| own(r.0, r.1) && immutable(&old_refs, r) == immutable(&new_refs, r));
+        only_own.then_some(line)
+    }
+}
+
 /// A single materialized file entry (path relative to line root).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlatFile {
@@ -417,30 +463,6 @@ impl Repo {
         Ok(Self { home: home.to_path_buf(), project, project_dir, pool, db, global_cfg })
     }
 
-    /// Locate `(home, project, line_name)` strictly across flat top-level projects `<home>/projects/<name>`
-    /// (supporting top-level symlinked project directories while never treating workspace files as projects).
-    pub fn discover(home: impl AsRef<Path>, cwd: &Path) -> Result<(Self, String)> {
-        let home = Self::abs_home_path(home.as_ref())?;
-        let projects_dir = home.join("projects");
-        let canon_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-        let mut best: Option<(usize, Self, String)> = None;
-        for pname in Self::list_projects(&home)? {
-            if let Ok(repo) = Self::open_dir(&home, projects_dir.join(&pname), pname) {
-                for line in repo.list_lines().unwrap_or_default() {
-                    let raw = Path::new(&line.path);
-                    if !raw.is_absolute() { continue; }
-                    let lp = fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
-                    if (canon_cwd == lp || canon_cwd.starts_with(&lp))
-                        && best.as_ref().is_none_or(|(bl, _, _)| lp.as_os_str().len() > *bl)
-                    {
-                        best = Some((lp.as_os_str().len(), repo.clone(), line.name));
-                    }
-                }
-            }
-        }
-        best.map(|(_, r, l)| (r, l)).ok_or_else(|| anyhow!("not inside a Layr v2 line (cwd={})", cwd.display()))
-    }
-
     pub fn list_projects(home: impl AsRef<Path>) -> Result<Vec<String>> {
         let dir = home.as_ref().join("projects");
         let mut out = Vec::new();
@@ -765,50 +787,6 @@ impl Repo {
     }
 
     pub fn layer_keys(&self) -> Result<BTreeMap<String, LayerKey>> { unlock_peer_layers(&self.list_layers()?, &self.global_cfg.peer) }
-
-    // -------------------------------------------------------------------------
-    // Layer Pins (Per-layer path / prefix / glob pinning)
-    // -------------------------------------------------------------------------
-
-    pub fn pin_layer_path(&self, layer: &str, path_glob: &str) -> Result<LayerPinRecord> {
-        let (layer_trimmed, norm_glob) = (layer.trim(), normalize_pin_glob(path_glob));
-        if layer_trimmed.is_empty() { bail!("layer name cannot be empty"); }
-        if norm_glob.is_empty() { bail!("pin path_glob cannot be empty"); }
-        if self.get_layer(layer_trimmed)?.is_none() { bail!("layer '{layer_trimmed}' not found"); }
-        globset::Glob::new(&norm_glob).with_context(|| format!("invalid pin glob '{norm_glob}'"))?;
-        let now = now_unix();
-        self.db.write(|tx| {
-            tx.execute("INSERT INTO layer_pins(layer, path_glob, pinned_at) VALUES(?1, ?2, ?3) ON CONFLICT(layer, path_glob) DO UPDATE SET pinned_at = excluded.pinned_at", params![layer_trimmed, norm_glob, now])?;
-            Ok(())
-        })?;
-        Ok(LayerPinRecord { layer: layer_trimmed.to_string(), path_glob: norm_glob, pinned_at: now })
-    }
-
-    pub fn unpin_layer_path(&self, layer: &str, path_glob: &str) -> Result<bool> {
-        let layer_trimmed = layer.trim();
-        if self.get_layer(layer_trimmed)?.is_none() { bail!("layer '{layer_trimmed}' not found"); }
-        let norm_glob = normalize_pin_glob(path_glob);
-        Ok(self.db.write(|tx| Ok(tx.execute("DELETE FROM layer_pins WHERE layer = ?1 AND (path_glob = ?2 OR path_glob = ?3)", params![layer_trimmed, norm_glob, path_glob])?))? > 0)
-    }
-
-    pub fn list_layer_pins(&self, layer: Option<&str>) -> Result<Vec<LayerPinRecord>> {
-        let map_row = |r: &rusqlite::Row<'_>| Ok(LayerPinRecord { layer: r.get(0)?, path_glob: r.get(1)?, pinned_at: r.get(2)? });
-        match layer {
-            Some(l) => self.db.query_vec("SELECT layer, path_glob, pinned_at FROM layer_pins WHERE layer = ?1 ORDER BY path_glob", params![l], map_row),
-            None => self.db.query_vec("SELECT layer, path_glob, pinned_at FROM layer_pins ORDER BY layer, path_glob", [], map_row),
-        }
-    }
-
-    pub fn is_path_pinned(&self, layer: &str, rel_path: &str) -> Result<bool> {
-        let norm_path = normalize_pin_glob(rel_path);
-        if norm_path.is_empty() { return Ok(false); }
-        Ok(self.list_layer_pins(Some(layer))?.iter().any(|pin| {
-            let pat = normalize_pin_glob(&pin.path_glob);
-            !pat.is_empty() && (norm_path == pat
-                || norm_path.strip_prefix(&pat).is_some_and(|rest| rest.starts_with('/'))
-                || globset::Glob::new(&pat).is_ok_and(|g| g.compile_matcher().is_match(&norm_path)))
-        }))
-    }
 
     // -------------------------------------------------------------------------
     // Trees & Commits (Canonical Git on `main`, Encrypted DAG on `private`)
@@ -1630,7 +1608,7 @@ impl Repo {
             .eq(b.iter().filter(|(k, _)| k.as_str() != crate::layer::MAIN_LAYER))
     }
 
-    pub(crate) fn require_line(&self, name: &str) -> Result<LineRecord> {
+    pub fn require_line(&self, name: &str) -> Result<LineRecord> {
         self.get_line(name)?.ok_or_else(|| anyhow!("line '{name}' not found"))
     }
 
@@ -1961,7 +1939,7 @@ impl Repo {
     /// Local changes only, for callers that don't need a comparison with sibling lines.
     pub fn workspace_changes(&self, line_name: &str) -> Result<BTreeMap<String, Vec<FileStatus>>> {
         self.repair_pending_workspace(line_name)?;
-        let line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+        let line = self.require_line(line_name)?;
         self.workspace_changes_unlocked(&line)
     }
 
@@ -2334,7 +2312,7 @@ impl Repo {
         &self, line_name: &str, all_overlaps: bool, live: impl Fn(&str) -> Option<HashSet<String>>, own: Option<LiveLower>,
     ) -> Result<StatusReport> {
         self.repair_pending_workspace(line_name)?;
-        let line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+        let line = self.require_line(line_name)?;
         let (own, full_scan_reason) = match self.live_dirty_set(&line, own) {
             Ok(dirty) => (dirty, None),
             Err(reason) => (None, Some(reason.to_owned())),
@@ -2404,7 +2382,7 @@ impl Repo {
             }
             return Ok(());
         }
-        let line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+        let line = self.require_line(line_name)?;
         let root = Path::new(&line.path);
         if base.is_some() && line.mount_kind == "lazy" { bail!("cannot diff against an unavailable workspace"); }
         let scan = self.scan_layers_against(&line, &self.effective_layers_for_line(root)?, base.as_ref(), None)?;
@@ -2634,7 +2612,7 @@ impl Repo {
             bail!("commit message cannot be empty (pass -m <message>)");
         }
         self.repair_pending_workspace_unlocked(line_name)?;
-        let mut line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+        let mut line = self.require_line(line_name)?;
         if line.mount_kind == "lazy" {
             bail!("line '{}' is a lazy (unmaterialized) clone; run `layr pull` to hydrate before snapping", line.name);
         }
@@ -3136,7 +3114,7 @@ impl Repo {
         self.ensure_line_clean_for_tree_op(line_name, "merging")?;
         let _gc_barrier = self.pool.lock_gc_shared()?;
 
-        let theirs_oid = self.resolve_single_rev(Some(line_name), "main", source_rev)?.ok_or_else(|| anyhow!("cannot resolve '{source_rev}'"))?;
+        let theirs_oid = self.resolve_exact_rev(Some(line_name), "main", source_rev)?;
         let ours_oid = line.layer_heads.get("main").cloned().ok_or_else(|| anyhow!("line '{line_name}' has no commits yet"))?;
         let ref_name = Self::line_attached_ref(&line);
         let base_ref_oid = self.get_ref("main", &ref_name)?.map(|r| r.target_oid);
@@ -3286,12 +3264,11 @@ impl Repo {
     /// Like `rebase`. With `stop_on_conflicts`, a step whose merge conflicts fails the
     /// rebase and names the files. The line head and its files do not change.
     pub fn rebase_with(&self, line_name: &str, onto_rev: &str, stop_on_conflicts: bool) -> Result<MergeResult> {
-        let mut line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+        let mut line = self.require_line(line_name)?;
         self.ensure_line_clean_for_tree_op(line_name, "rebasing")?;
         let ws_lock = self.lock_line_workspace(line_name)?;
 
-        let onto_oid = self.resolve_single_rev(Some(line_name), "main", onto_rev)?
-            .ok_or_else(|| anyhow!("cannot resolve '{onto_rev}'"))?;
+        let onto_oid = self.resolve_exact_rev(Some(line_name), "main", onto_rev)?;
         let head_oid = line.layer_heads.get("main").cloned().ok_or_else(|| anyhow!("line '{line_name}' has no commits"))?;
 
         // If `onto_oid` is already an ancestor of `head_oid`, nothing to replay (preserves exact history & author!).
@@ -3344,7 +3321,7 @@ impl Repo {
 
         let (mut new_tip, mut last_conflicts, mut all_auto, mut all_union, mut dropped) =
             (onto_oid, Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let onto_c = self.get_commit(&new_tip)?.ok_or_else(|| anyhow!("commit '{new_tip}' not found"))?;
+        let onto_c = self.require_commit(&new_tip)?;
         let mut onto_tree_oid = GitOid::from_hex(&onto_c.tree_id)?;
         let mut onto_entries = self.read_git_tree_entries(&onto_tree_oid)?;
         let mut onto_has_conflicts = onto_c.has_conflicts;
@@ -3455,10 +3432,8 @@ impl Repo {
 
     /// With `stop_on_conflicts`, new conflicts return [`crate::ConflictStop`] and change nothing.
     pub fn cherry_pick_with(&self, line_name: &str, rev: &str, stop_on_conflicts: bool) -> Result<MergeResult> {
-        let pick_oid = self
-            .resolve_single_rev(Some(line_name), "main", rev)?
-            .ok_or_else(|| anyhow!("cannot resolve '{rev}'"))?;
-        let pick_c = self.get_commit(&pick_oid)?.ok_or_else(|| anyhow!("commit not found"))?;
+        let pick_oid = self.resolve_exact_rev(Some(line_name), "main", rev)?;
+        let pick_c = self.require_commit(&pick_oid)?;
         let parent_entries = self.read_first_parent_git_entries(&pick_c)?;
         let pick_entries = self.read_git_tree_entries(&GitOid::from_hex(&pick_c.tree_id)?)?;
         self.apply_three_way_main_op(
@@ -3468,15 +3443,10 @@ impl Repo {
         )
     }
 
-    pub fn revert(&self, line_name: &str, rev: &str) -> Result<MergeResult> {
-        self.revert_with(line_name, rev, false)
-    }
-
     /// With `stop_on_conflicts`, new conflicts return [`crate::ConflictStop`] and change nothing.
     pub fn revert_with(&self, line_name: &str, rev: &str, stop_on_conflicts: bool) -> Result<MergeResult> {
-        let rev_oid = self.resolve_single_rev(Some(line_name), "main", rev)?
-            .ok_or_else(|| anyhow!("cannot resolve '{rev}'"))?;
-        let rev_c = self.get_commit(&rev_oid)?.ok_or_else(|| anyhow!("commit not found"))?;
+        let rev_oid = self.resolve_exact_rev(Some(line_name), "main", rev)?;
+        let rev_c = self.require_commit(&rev_oid)?;
         let parent_c = rev_c.parents.first().map(|p| self.get_commit(p)).transpose()?.flatten();
         let parent_entries = self.read_opt_commit_entries(parent_c.as_ref())?;
         let rev_entries = self.read_git_tree_entries(&GitOid::from_hex(&rev_c.tree_id)?)?;
@@ -3627,7 +3597,7 @@ impl Repo {
 
     pub fn stash_push(&self, line_name: &str, message: Option<&str>) -> Result<String> {
         let _ws_lock = self.lock_line_workspace(line_name)?;
-        let line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+        let line = self.require_line(line_name)?;
         if !line.layer_heads.contains_key("main") {
             bail!("cannot stash on line '{line_name}' before the first commit");
         }
@@ -3635,7 +3605,7 @@ impl Repo {
         let stash_oid = created[0].oid.clone();
         let prev = created[0].parents.first().cloned().ok_or_else(|| anyhow!("cannot stash root commit on line '{line_name}'"))?;
         let stash_ref = format!("refs/stash/{line_name}/{}", uuid::Uuid::now_v7().simple());
-        let mut l2 = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+        let mut l2 = self.require_line(line_name)?;
         if l2.layer_heads.get("main").map(String::as_str) != Some(stash_oid.as_str()) {
             bail!("line '{line_name}' advanced concurrently during stash_push; stash commit kept at {}", short_oid(&stash_oid));
         }
@@ -3663,9 +3633,8 @@ impl Repo {
         self.stash_pop_with(line_name, stash_ref, false)
     }
 
-    /// With `stop_on_conflicts`, new conflicts return [`crate::ConflictStop`]: no file is
-    /// Like `stash_pop`. With `stop_on_conflicts`, a conflicting pop fails before disk is
-    /// written and the stash is kept.
+    /// Like `stash_pop`. With `stop_on_conflicts`, new conflicts return [`crate::ConflictStop`]
+    /// before any file is written, and the stash is kept.
     pub fn stash_pop_with(&self, line_name: &str, stash_ref: Option<&str>, stop_on_conflicts: bool) -> Result<MergeResult> {
         let _ws_lock = self.lock_line_workspace(line_name)?;
         let line = self.require_line(line_name)?;
@@ -3746,12 +3715,9 @@ impl Repo {
             }
         }
         if conflicted.is_empty() {
-            self.db.write(|tx| {
-                Self::note_workspace_write_tx(tx, line_name)?;
-                let before = Self::snapshot_state_json_tx(tx)?;
+            self.write_op("stash_pop", &format!("stash pop {line_name}"), |tx| {
                 tx.execute("DELETE FROM refs WHERE layer = 'main' AND name = ?1", params![chosen.name])?;
-                let after = Self::snapshot_state_json_tx(tx)?;
-                Self::record_op_tx(tx, "stash_pop", &format!("stash pop {line_name}"), &before, &after)
+                Self::note_workspace_write_tx(tx, line_name)
             })?;
             let _ = self.refresh_line_git_unlocked(line_name);
         } else {
@@ -4062,18 +4028,6 @@ impl Repo {
         self.log_first_parent_filtered(&start, layer, limit, None, None, None, None, &[], None)
     }
 
-    pub fn blame(&self, line_name: &str, rel_path: &str) -> Result<Vec<(String, String, usize, String)>> {
-        let norm = crate::history::normalize_repo_path(rel_path)?;
-        let layer = self.resolve_layer_for_path(&norm, None)?;
-        let head_oid = self.resolve_exact_rev(Some(line_name), &layer, "@")?;
-        let res = self.blame_at(&head_oid, &norm, None)?;
-        Ok(res
-            .rows
-            .into_iter()
-            .map(|r| (short_oid(&r.oid), r.author, r.line, r.text))
-            .collect())
-    }
-
     // -------------------------------------------------------------------------
     // Operation Log & Atomic Undo (ADR-0004)
     // -------------------------------------------------------------------------
@@ -4209,58 +4163,30 @@ impl Repo {
     /// Atomically undo the latest operation from `op_log` (restoring refs + lines + workspaces).
     pub fn undo(&self) -> Result<OpLogEntry> { self.undo_expected(None) }
 
+    pub fn undo_expected(&self, expected_op_id: Option<&str>) -> Result<OpLogEntry> { self.undo_expected_for_line(None, expected_op_id) }
+
     fn read_latest_op_row(conn: &rusqlite::Connection) -> Result<Option<(i64, String, String, String, String, String, i64)>> {
         Ok(conn.query_row("SELECT seq, op_id, kind, summary, before_json, after_json, created_at FROM op_log ORDER BY seq DESC LIMIT 1", [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))).optional()?)
     }
 
     pub(crate) fn parse_op_snapshot(json_s: &str) -> Result<(Vec<RefRecord>, Vec<LineRecord>)> {
-        let v: serde_json::Value = serde_json::from_str(json_s)?;
-        Ok((serde_json::from_value(v["refs"].clone())?, serde_json::from_value(v["lines"].clone())?))
+        let snap: OpSnapshot = serde_json::from_str(json_s)?;
+        Ok((snap.refs, snap.lines))
     }
 
-    /// Inspect latest `op_log` entry and return its sole owner line when no other lines/refs changed.
-    pub fn latest_op_sole_owner_line(&self) -> Result<Option<(String, String, Option<String>)>> {
-        let Some((_, op_id, _, summary, before_s, after_s, _)) = self.db.read(Self::read_latest_op_row)? else { return Ok(None); };
-        let (Ok((b_refs, b_lines)), Ok((a_refs, a_lines))) = (Self::parse_op_snapshot(&before_s), Self::parse_op_snapshot(&after_s))
-        else { return Ok(Some((op_id, summary, None))); };
-        let b_lmap: BTreeMap<&str, &LineRecord> = b_lines.iter().map(|l| (l.name.as_str(), l)).collect();
-        let a_lmap: BTreeMap<&str, &LineRecord> = a_lines.iter().map(|l| (l.name.as_str(), l)).collect();
-        let changed_lines: BTreeSet<&str> = b_lmap.keys().chain(a_lmap.keys()).copied()
-            .filter(|n| !matches!((b_lmap.get(n), a_lmap.get(n)), (Some(x), Some(y))
-                if x.layer_heads == y.layer_heads && x.attached_ref == y.attached_ref && x.path == y.path && x.mount_kind == y.mount_kind))
-            .collect();
-        if changed_lines.len() != 1 { return Ok(Some((op_id, summary, None))); }
-        let sole = *changed_lines.iter().next().unwrap();
-        let allowed_refs: HashSet<String> = [
-            b_lmap.get(sole).and_then(|l| l.attached_ref.clone()),
-            a_lmap.get(sole).and_then(|l| l.attached_ref.clone()),
-            Some(format!("refs/heads/{sole}")),
-        ].into_iter().flatten().collect();
-
-        let b_rmap: BTreeMap<(&str, &str), &str> = b_refs.iter().map(|r| ((r.layer.as_str(), r.name.as_str()), r.target_oid.as_str())).collect();
-        let a_rmap: BTreeMap<(&str, &str), &str> = a_refs.iter().map(|r| ((r.layer.as_str(), r.name.as_str()), r.target_oid.as_str())).collect();
-        let all_owned = b_rmap.keys().chain(a_rmap.keys()).all(|&(layer, rname)| {
-            b_rmap.get(&(layer, rname)) == a_rmap.get(&(layer, rname))
-                || allowed_refs.contains(rname)
-                || (layer != "main" && rname == format!("refs/layers/{layer}/heads/{sole}"))
-        });
-        Ok(Some((op_id, summary, all_owned.then(|| sole.to_string()))))
-    }
-
-    fn parse_op_snapshot_for(&self, json_s: &str) -> Result<(Vec<RefRecord>, Vec<LineRecord>)> {
-        let v: serde_json::Value = serde_json::from_str(json_s)?;
-        let (refs, mut lines): (Vec<RefRecord>, Vec<LineRecord>) = (serde_json::from_value(v["refs"].clone())?, serde_json::from_value(v["lines"].clone())?);
-        if let Some(arr) = v["lines"].as_array() {
-            for (l, obj) in lines.iter_mut().zip(arr) {
-                if obj.get("is_attached").is_none() && l.storage_id.is_some() {
-                    let managed = self.project_dir.join("lines").join(&l.name);
-                    let same_c = fs::canonicalize(&l.path).ok().zip(fs::canonicalize(&managed).ok()).is_some_and(|(a, b)| a == b);
-                    if Path::new(&l.path) != managed && Path::new(&l.path) != Path::new("lines").join(&l.name) && !same_c { l.is_attached = true; }
-                }
-            }
-        }
-        Ok((refs, lines))
+    fn parse_op_snapshot_for(&self, json_s: &str) -> Result<OpSnapshot> {
+        let OpSnapshot { refs, lines, layer_paths } = serde_json::from_str::<OpSnapshot<LoggedLine>>(json_s)?;
+        let lines = lines.into_iter().map(|LoggedLine { line: mut l, is_attached }| {
+            l.is_attached = is_attached.unwrap_or_else(|| l.storage_id.is_some() && {
+                // Not stored: a line outside its managed folder was attached.
+                let managed = self.project_dir.join("lines").join(&l.name);
+                let same_c = fs::canonicalize(&l.path).ok().zip(fs::canonicalize(&managed).ok()).is_some_and(|(a, b)| a == b);
+                Path::new(&l.path) != managed && Path::new(&l.path) != Path::new("lines").join(&l.name) && !same_c
+            });
+            l
+        }).collect();
+        Ok(OpSnapshot { refs, lines, layer_paths })
     }
 
     pub(crate) fn is_valid_line_git_dir(&self, line: &LineRecord, dg: &Path) -> bool {
@@ -4272,7 +4198,31 @@ impl Repo {
         fs::canonicalize(dg).ok().zip(fs::canonicalize(&exp).ok()).is_some_and(|(a, b)| a == b)
     }
 
-    pub fn undo_expected(&self, expected_op_id: Option<&str>) -> Result<OpLogEntry> {
+    /// Move what a line that undo removed owns to the trash, as [`Self::delete_checked_line`] does.
+    fn retire_undone_line(&self, line: &LineRecord) {
+        let retire = |dir: &Path, kind: &str| {
+            if !crate::repo_gc::move_to_trash(&self.project_dir, dir, kind) && !crate::repo_gc::remove_dir_safe_preserving_dbs(dir) {
+                eprintln!("warning: undid the creation of line '{}', but left {kind} '{}' in place", line.name, dir.display());
+            }
+        };
+        let sub = |name: &str, entry: &str| Some(self.validated_project_subdir(name)?.join(entry));
+        for (kind, dir) in [
+            ("line", sub("lines", &line.name).filter(|_| !line.is_attached)),
+            ("git", self.registration_path(line).ok().filter(|_| !line.is_attached && self.shared_git())),
+            ("checkpoints", sub("checkpoints", line.storage_key()).filter(|d| !crate::repo_gc::dir_contains_project_db(d))),
+        ] {
+            if let Some(dir) = dir.filter(|d| d.symlink_metadata().is_ok_and(|m| m.is_dir()) && d.parent().is_some_and(|p| same_fs_dev(p, d))) {
+                retire(&dir, kind);
+            }
+        }
+        self.retire_line_cache(line, retire);
+    }
+
+    /// [`Self::undo_expected`] for a user who works in `active_line`. Without an expected op id it
+    /// undoes only an op that changed that line alone and created no line. With one it also removes
+    /// a created line, if its files are clean or gone. Without a line neither rule applies, and the
+    /// folder of a created line stays.
+    pub fn undo_expected_for_line(&self, active_line: Option<&str>, expected_op_id: Option<&str>) -> Result<OpLogEntry> {
         let cur_lines_vec = self.list_lines()?;
         let current_heads_by_line: BTreeMap<String, BTreeMap<String, String>> = cur_lines_vec.iter().map(|l| (l.name.clone(), l.layer_heads.clone())).collect();
         let current_mount_kinds: BTreeMap<String, String> = cur_lines_vec.iter().map(|l| (l.name.clone(), l.mount_kind.clone())).collect();
@@ -4284,10 +4234,26 @@ impl Repo {
         if let Some(exp) = expected_op_id && pre_op_id != exp {
             bail!("refused undo: latest op_id is '{pre_op_id}' ({pre_summary}), expected '{exp}' (a newer operation occurred; run `layr undo --log` to inspect)");
         }
-        let (refs, raw_lines) = self.parse_op_snapshot_for(&pre_before_json)?;
+        let before = self.parse_op_snapshot_for(&pre_before_json)?;
+        let after = self.parse_op_snapshot_for(&pre_after_json)
+            .with_context(|| format!("refused undo: corrupt op_log after_json for op '{pre_op_id}'"))?;
+        // Compare the two snapshots: a line that came back from the archive since is not from this op.
+        let has = |s: &OpSnapshot, name: &str| s.lines.iter().any(|l| l.name == name);
+        let created: Vec<_> = cur_lines_vec.iter().filter(|l| has(&after, &l.name) && !has(&before, &l.name)).collect();
+        if let Some(active) = active_line && expected_op_id.is_none() {
+            if let Some(l) = created.first() {
+                bail!("refused undo: the latest op '{pre_op_id}' created line '{0}'; use `layr close {0}`, or `layr undo --op {pre_op_id}` (MCP: expected_op_id) if it has no edits", l.name);
+            }
+            let owner = before.sole_changed_line(&after, &pre_kind, &pre_summary);
+            if owner != Some(active) {
+                let scope = owner.map_or("changed several lines or shared state".to_owned(), |o| format!("belongs to line '{o}'"));
+                bail!("refused undo from line '{active}': the latest op '{pre_op_id}' ({pre_summary}) {scope}; \
+                    check `layr undo --log`, then confirm with `layr undo --op {pre_op_id}` (MCP: expected_op_id)");
+            }
+        }
         // A closed live workspace comes back as a local directory. Its
         // former FSKit path belongs to the volume, including on later undos.
-        let mut pre_lines: Vec<LineRecord> = raw_lines.into_iter().map(|mut l| {
+        let mut pre_lines: Vec<LineRecord> = before.lines.into_iter().map(|mut l| {
             let current = current_mount_kinds.get(&l.name);
             if l.mount_kind == "fuse" && current.is_none_or(|kind| kind != "fuse") {
                 l.is_attached = false;
@@ -4304,11 +4270,24 @@ impl Repo {
         // Sort alphabetically by line name so multi-line workspace locks follow the same canonical
         // order as `lock_line_creation` and `atomic_merge_with_warm_cache_cas`.
         pre_lines.sort_by(|a, b| a.name.cmp(&b.name));
-        let removed: Vec<_> = cur_lines_vec.iter().filter(|l| !pre_lines.iter().any(|p| l.name == p.name)).collect();
         let names: BTreeSet<_> = pre_lines.iter().filter(|l| current_heads_by_line.get(&l.name) != Some(&l.layer_heads))
-            .chain(removed.iter().copied()).map(|l| &l.name).collect();
+            .chain(created.iter().copied()).map(|l| &l.name).collect();
         let ws_locks = names.into_iter().map(|n| self.lock_line_workspace(n)).collect::<Result<Vec<_>>>()?;
         let gate = self.lock_git_migration_shared()?;
+        for &l in &created {
+            let refuse = |why: String| anyhow!("refused undo: the latest op '{pre_op_id}' created line '{0}': {why}; use `layr close {0}`", l.name);
+            // Only `layr close` can unmount a live view and check its edits.
+            if active_line.is_some() && (l.mount_kind != "native" || self.has_legacy_fskit_view(l)?) { return Err(refuse("it is a live LayrFS line".into())); }
+            // A missing folder has no working files, but its shared Git worktree registration may still hold staged edits or commits.
+            if layr_objects::fsutil::lstat_opt(Path::new(&l.path)).map_err(|e| refuse(format!("cannot read {}: {e}", l.path)))?.is_none() {
+                if active_line.is_some() || self.shared_git() {
+                    self.check_missing_line_git_clean(l).map_err(|e| refuse(format!("{e:#}")))?;
+                }
+                continue;
+            }
+            if active_line.is_some() { self.check_line_clean_for_delete_unlocked(&l.name).map_err(|e| refuse(format!("{e:#}")))?; }
+            if self.shared_git() { self.check_line_git_head_synced(l)?; }
+        }
         let post_undo_router = self.preflight_undo_layer_paths(&cur_lines_vec, &pre_lines, &pre_before_json, &pre_after_json)?;
         let empty_heads = BTreeMap::new();
         for l in &pre_lines {
@@ -4359,31 +4338,24 @@ impl Repo {
             }
         }
 
-        if self.shared_git() {
-            for l in &removed { self.check_line_git_head_synced(l)?; }
-        }
         let (entry, lines, sync_from_by_line, main_refs_changed, removed_main_refs, undone_owned) = self.with_worktree_rollback(|changes| self.db.write(|tx| {
             let (seq, op_id, kind, summary, before_json, after_json, created_at) = Self::read_latest_op_row(tx)?.ok_or_else(|| anyhow!("nothing to undo (op_log is empty)"))?;
             let must_match = expected_op_id.unwrap_or(&pre_op_id);
             if op_id != must_match { bail!("refused undo: latest op_id is '{op_id}' ({summary}), expected '{must_match}' (another operation ran concurrently; retry or check `layr undo --log`)"); }
-            let (expected_refs, expected_lines) = Self::parse_op_snapshot(&after_json).with_context(|| format!("refused undo: corrupt op_log after_json for op '{op_id}'"))?;
-            let expected_map: BTreeMap<(String, String), String> = expected_refs.into_iter().map(|r| ((r.layer, r.name), r.target_oid)).collect();
+            if before_json != pre_before_json || after_json != pre_after_json { bail!("refused undo: snapshot changed during workspace checks"); }
+            let expected_map: BTreeMap<(String, String), String> = after.refs.into_iter().map(|r| ((r.layer, r.name), r.target_oid)).collect();
             let cur_map: BTreeMap<(String, String), String> = tx.prepare("SELECT layer, name, target_oid FROM refs")?.query_map([], |r| Ok(((r.get::<_, String>(0)?, r.get::<_, String>(1)?), r.get::<_, String>(2)?)))?.collect::<rusqlite::Result<_>>()?;
             if cur_map != expected_map { bail!("refused undo: refs diverged since op '{op_id}' (another ref update occurred)"); }
-            let expected_line_heads: BTreeMap<String, BTreeMap<String, String>> = expected_lines.iter().map(|l| (l.name.clone(), l.layer_heads.clone())).collect();
+            let expected_line_heads: BTreeMap<String, BTreeMap<String, String>> = after.lines.iter().map(|l| (l.name.clone(), l.layer_heads.clone())).collect();
             let cur_line_heads: BTreeMap<String, BTreeMap<String, String>> = tx.prepare("SELECT name, layer_heads_json FROM lines")?.query_map([], |r| Ok((r.get::<_, String>(0)?, serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default())))?.collect::<rusqlite::Result<_>>()?;
             if cur_line_heads != expected_line_heads || cur_line_heads != current_heads_by_line { bail!("refused undo: lines diverged since op '{op_id}' (another line update occurred)"); }
-            let git_only: HashSet<String> = tx.prepare("SELECT name FROM lines WHERE pending_git_only")?
-                .query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-            let existing_pending: BTreeMap<String, String> = tx.prepare("SELECT name, pending_from_heads_json FROM lines WHERE pending_from_heads_json IS NOT NULL")?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<_>>()?;
-            if before_json != pre_before_json { bail!("refused undo: snapshot changed during workspace checks"); }
             let mut lines = pre_lines;
             let cur_main_refs: BTreeMap<&str, &str> = cur_map.iter().filter(|((l, _), _)| l == crate::layer::MAIN_LAYER).map(|((_, n), o)| (n.as_str(), o.as_str())).collect();
-            let restored_main_refs: BTreeMap<&str, &str> = refs.iter().filter(|r| r.layer == crate::layer::MAIN_LAYER).map(|r| (r.name.as_str(), r.target_oid.as_str())).collect();
+            let restored_main_refs: BTreeMap<&str, &str> = before.refs.iter().filter(|r| r.layer == crate::layer::MAIN_LAYER).map(|r| (r.name.as_str(), r.target_oid.as_str())).collect();
             let main_refs_changed = cur_main_refs != restored_main_refs;
             let removed_main_refs: Vec<(String, String)> = cur_main_refs.iter().filter(|(k, _)| !restored_main_refs.contains_key(*k)).map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
             let mut undone_owned = BTreeMap::new();
-            for l in &expected_lines {
+            for l in &after.lines {
                 let own = Self::line_attached_ref(l);
                 if let Some(&cur_oid) = cur_main_refs.get(own.as_str()) && restored_main_refs.get(own.as_str()) != Some(&cur_oid)
                     && Self::line_written_ref_oids_tx(tx, l, &own)?.contains(cur_oid)
@@ -4392,31 +4364,30 @@ impl Repo {
                 }
             }
             tx.execute("DELETE FROM refs", [])?;
-            for r in &refs { tx.execute("INSERT INTO refs(layer, name, target_oid, immutable, updated_at) VALUES(?1, ?2, ?3, ?4, ?5)", params![r.layer, r.name, r.target_oid, i32::from(r.immutable), r.updated_at])?; }
-            // The op log does not keep write activity: carry it over for native lines whose files undo
-            // leaves alone. A line undo rewrites or restores has none until a scan records it, and a
-            // newer generation, so no scan from before the undo records into it.
-            let activity: BTreeMap<String, (String, Option<i64>, i64)> = tx.prepare("SELECT name, mount_kind, write_activity_at, write_activity_gen FROM lines")?
-                .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?.collect::<rusqlite::Result<_>>()?;
-            tx.execute("DELETE FROM lines", [])?;
+            for r in &before.refs { tx.execute("INSERT INTO refs(layer, name, target_oid, immutable, updated_at) VALUES(?1, ?2, ?3, ?4, ?5)", params![r.layer, r.name, r.target_oid, i32::from(r.immutable), r.updated_at])?; }
+            for l in &created {
+                tx.execute("DELETE FROM lines WHERE name = ?1", [&l.name])?;
+                Self::clear_stat_cache_tx(tx, &l.name)?;
+            }
             let mut sync_from: BTreeMap<String, Option<BTreeMap<String, String>>> = BTreeMap::new();
             for l in &mut lines {
-                let changed = current_heads_by_line.get(&l.name).is_none_or(|p| p != &l.layer_heads);
-                let (kind, at, prev_gen) = activity.get(&l.name).map_or(("", None, 0), |(k, at, g)| (k.as_str(), *at, *g));
-                let kept = !changed && kind == "native" && l.mount_kind == "native";
-                l.write_activity = WriteActivity::from_db(at.filter(|_| kept));
-                l.write_activity_gen = prev_gen + i64::from(!kept);
-                let pending = if changed {
-                    if let Some(prev_pj) = existing_pending.get(&l.name) { sync_from.insert(l.name.clone(), serde_json::from_str(prev_pj).ok()); Some(prev_pj.clone()) }
-                    else { let prev = current_heads_by_line.get(&l.name).cloned(); sync_from.insert(l.name.clone(), prev.clone()); prev.as_ref().map(serde_json::to_string).transpose()? }
-                } else { existing_pending.get(&l.name).cloned() };
+                let prev = current_heads_by_line.get(&l.name);
+                // Ops move heads. A line with the same heads keeps its row: the epoch, storage id, activity
+                // and pending work there can be newer than the op.
+                if prev == Some(&l.layer_heads) { continue; }
+                let old_row = tx.query_row("DELETE FROM lines WHERE name = ?1 RETURNING write_activity_gen, pending_from_heads_json", [&l.name], |r| Ok((r.get(0)?, r.get(1)?)));
+                let (activity_gen, pending): (i64, Option<String>) = old_row.optional()?.unwrap_or_default();
+                // Undo writes this line's files. They have no recorded activity until a scan, and the
+                // newer generation keeps out a scan from before the undo.
+                l.write_activity_gen = activity_gen + 1;
+                sync_from.insert(l.name.clone(), match &pending { Some(pj) => serde_json::from_str(pj).ok(), None => prev.cloned() });
+                let pending = match pending { None => prev.map(serde_json::to_string).transpose()?, some => some };
                 self.insert_line_row(tx, l, pending.as_deref())?;
-                if !changed && git_only.contains(&l.name) { tx.execute("UPDATE lines SET pending_git_only = 1 WHERE name = ?1", [&l.name])?; }
             }
             self.restore_undo_layer_paths_tx(tx, &op_id, &before_json, &after_json)?;
             tx.execute("DELETE FROM op_log WHERE seq = ?1", params![seq])?;
             if self.shared_git() {
-                for &l in &removed {
+                for &l in &created {
                     self.release_worktree(l, l.layer_heads.get("main").map(String::as_str), false)?;
                     changes.push(crate::git_store::WorktreeUndo::Reattach(l.clone()));
                 }
@@ -4429,6 +4400,7 @@ impl Repo {
             }
             Ok((OpLogEntry { seq, op_id, kind, summary, created_at }, lines, sync_from, main_refs_changed, removed_main_refs, undone_owned))
         }))?;
+        if active_line.is_some() { for l in &created { self.retire_undone_line(l); } }
 
         let removed_sets: Vec<(String, HashSet<String>)> = removed_main_refs.into_iter().map(|(n, o)| (n, HashSet::from([o]))).collect();
         let mut unchanged_refs = Vec::new();
@@ -5067,7 +5039,7 @@ impl Repo {
         for e in fs::read_dir(dir)? {
             let p = e?.path();
             let m = fs::symlink_metadata(&p)?;
-            if m.is_dir() && !m.file_type().is_symlink() {
+            if m.is_dir() {
                 Self::remove_empty_dir_tree(&p)?;
             } else {
                 bail!("directory '{}' is not empty (contains '{}')", dir.display(), p.display());
@@ -5194,13 +5166,6 @@ fn extract_layr_base_trailer(message: &str) -> Option<String> {
         let candidate = line.trim().strip_prefix("Layr-Base:")?.trim();
         GitOid::from_hex(candidate).ok().map(|_| candidate.to_string())
     })
-}
-
-fn normalize_pin_glob(raw: &str) -> String {
-    let mut s = raw.trim().replace('\\', "/");
-    while let Some(rest) = s.strip_prefix("./").or_else(|| s.strip_prefix('/')) { s = rest.to_string(); }
-    while s.ends_with('/') { s.pop(); }
-    s
 }
 
 pub fn short_oid(s: &str) -> String { s.chars().take(10).collect() }

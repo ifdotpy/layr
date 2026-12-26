@@ -923,7 +923,7 @@ fi
         last_remote_error: Some(huge),
         ..PersistedCounters::default()
     }).unwrap()).unwrap();
-    bump_counter(&checkout.repo.db, CounterKind::Hit).unwrap();
+    bump_counter(&checkout.repo.db, CounterKind::Hit { direct: false, remote: None }).unwrap();
     let raw_after = fs::read_to_string(&stats_path).unwrap();
     assert!(raw_after.len() < 1024, "oversized last_remote_error must be truncated on write, got {} bytes", raw_after.len());
     let persisted: PersistedCounters = serde_json::from_str(&raw_after).unwrap();

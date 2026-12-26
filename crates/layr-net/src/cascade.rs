@@ -1,32 +1,33 @@
 //! Priority-ordered read-through object cascade (`local NVMe -> LAN peers -> local S3 -> cloud`)
 //! implementing `layr_objects::ReadThroughFetcher` (ADR-0005, ADR-0008).
 
-use crate::protocol::{net_runtime, validate_raw_blob_frame, PeerClient};
-use crate::remote::{effective_remotes, RemoteTransport, S3Store};
+use crate::protocol::{block_on_net, net_runtime, PeerClient};
+use crate::remote::{effective_remotes, fetch_items_concurrent, ObjectBackend, RemoteTransport, WireId};
+use crate::util::run_blocking;
 use anyhow::Result;
 use layr_cache::action_cache::{truncate_diagnostic, MAX_REMOTE_ERROR_BYTES};
 use layr_cache::{ActionCacheRemote, RemoteActionErrors, RemoteActionGet};
 use layr_core::{CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo};
 use layr_objects::{GitOid, ObjectId, ObjectPool, ReadThroughFetcher};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const MAX_PREFETCH_CACHE_ENTRIES: usize = 256;
-const PEER_OFFLINE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(10);
+/// Concurrent object downloads from one peer during a prefetch.
+const PREFETCH_PEER_PARALLEL: usize = 8;
+const PEER_OFFLINE_BACKOFF: Duration = Duration::from_secs(10);
 
-#[derive(Clone, Debug)]
-enum CascadeBackend {
-    Peer(PeerClient),
-    S3(S3Store),
-}
+/// Blobs fetched ahead of use, when there is no local pool to put them in.
+type PrefetchCache = Arc<Mutex<HashMap<ObjectId, Vec<u8>>>>;
 
 #[derive(Clone, Debug)]
 struct CascadeRemote {
     name: String,
     priority: u32,
-    backend: CascadeBackend,
+    backend: ObjectBackend,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -41,13 +42,13 @@ pub struct CascadeStats {
 ///
 /// Plug directly into `ObjectPool::open(...).with_fetcher(Arc::new(cascade))` so missing chunks,
 /// blobs, cache trees, and Git objects resolve seamlessly from the nearest available peer/S3/cloud.
+#[derive(Default)]
 pub struct ReadThroughCascade {
     remotes: Arc<Vec<CascadeRemote>>,
     objects_dir: Option<PathBuf>,
-    prefetch_blobs_cache: Arc<Mutex<HashMap<ObjectId, Vec<u8>>>>,
-    prefetch_git_cache: Arc<Mutex<HashMap<GitOid, Vec<u8>>>>,
+    prefetch_blobs_cache: PrefetchCache,
     inflight_blobs: Arc<Mutex<HashSet<ObjectId>>>,
-    offline_until: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    offline_until: Mutex<HashMap<String, Instant>>,
     blob_hits: AtomicU64,
     git_hits: AtomicU64,
     prefetch_hits: AtomicU64,
@@ -66,6 +67,7 @@ impl std::fmt::Debug for ReadThroughCascade {
 impl ReadThroughCascade {
     /// Build a cascade from `~/.layr/config.toml`, writing prefetched objects directly into
     /// `home/objects` when fetched in the background.
+    #[cfg(test)]
     pub fn from_home(home: impl AsRef<Path>) -> Result<Self> {
         let home = home.as_ref();
         let cfg = GlobalConfig::load_or_init(home)?;
@@ -74,14 +76,10 @@ impl ReadThroughCascade {
 
     /// Build a cascade from merged global + project `layr.toml` remotes for `repo`.
     pub fn from_repo(repo: &Repo) -> Result<Self> {
-        let (cfg, merged) = effective_remotes(repo);
-        let merged_cfg = GlobalConfig {
-            peer: cfg.peer,
-            remotes: merged.into_iter().filter(|(_, p)| serves_project(p, &repo.project)).collect(),
-            defaults: cfg.defaults,
-            author: cfg.author,
-        };
-        Self::from_config(&merged_cfg, Some(repo.home.join("objects")))
+        let (mut cfg, mut remotes) = effective_remotes(repo);
+        remotes.retain(|_, p| serves_project(p, &repo.project));
+        cfg.remotes = remotes;
+        Self::from_config(&cfg, Some(repo.home.join("objects")))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -90,53 +88,13 @@ impl ReadThroughCascade {
 
     /// Build a cascade from an explicit `GlobalConfig` and optional local `objects_dir`.
     pub fn from_config(cfg: &GlobalConfig, objects_dir: Option<PathBuf>) -> Result<Self> {
-        let mut entries: Vec<(&String, &RemotePolicyConfig)> = cfg.remotes.iter().collect();
-        entries.sort_by(|(na, pa), (nb, pb)| pa.priority.cmp(&pb.priority).then_with(|| na.cmp(nb)));
-
-        let mut remotes = Vec::new();
-        for (name, policy) in entries {
-            let Ok(transport) = RemoteTransport::parse(&policy.url) else {
-                continue;
-            };
-            match transport {
-                RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
-                    if let Ok(client) = PeerClient::new(base_url, cfg.peer.clone()).map(|c| c.with_bearer_token(policy.auth_token.clone())) {
-                        remotes.push(CascadeRemote {
-                            name: name.clone(),
-                            priority: policy.priority,
-                            backend: CascadeBackend::Peer(client),
-                        });
-                    }
-                }
-                RemoteTransport::S3 { .. } => {
-                    if let Ok(store) =
-                        S3Store::from_transport(&transport, policy.auth_token.clone())
-                    {
-                        remotes.push(CascadeRemote {
-                            name: name.clone(),
-                            priority: policy.priority,
-                            backend: CascadeBackend::S3(store),
-                        });
-                    }
-                }
-                RemoteTransport::Git { .. } => {
-                    // Canonical Git remotes do not serve arbitrary random-access loose objects.
-                }
-            }
-        }
-
-        Ok(Self {
-            remotes: Arc::new(remotes),
-            objects_dir,
-            prefetch_blobs_cache: Arc::new(Mutex::new(HashMap::new())),
-            prefetch_git_cache: Arc::new(Mutex::new(HashMap::new())),
-            inflight_blobs: Arc::new(Mutex::new(HashSet::new())),
-            offline_until: Arc::new(Mutex::new(HashMap::new())),
-            blob_hits: AtomicU64::new(0),
-            git_hits: AtomicU64::new(0),
-            prefetch_hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-        })
+        let remotes = by_priority(cfg.remotes.clone()).into_iter().filter_map(|(name, policy)| {
+            let transport = RemoteTransport::parse(&policy.url).ok()?;
+            // `connect` refuses canonical Git remotes: they do not serve random-access loose objects.
+            let backend = ObjectBackend::connect(&transport, cfg.peer.clone(), policy.auth_token).ok()?;
+            Some(CascadeRemote { name, priority: policy.priority, backend })
+        }).collect();
+        Ok(Self { remotes: Arc::new(remotes), objects_dir, ..Self::default() })
     }
 
     /// Return the configured remotes in cascade resolution order `(name, priority)`.
@@ -156,51 +114,25 @@ impl ReadThroughCascade {
         }
     }
     fn is_remote_backed_off(&self, name: &str) -> bool {
-        self.offline_until
-            .lock()
-            .ok()
-            .and_then(|g| g.get(name).copied())
-            .is_some_and(|until| std::time::Instant::now() < until)
+        self.offline_until.lock().ok().and_then(|g| g.get(name).copied()).is_some_and(|until| Instant::now() < until)
     }
 
     fn mark_remote_backoff(&self, name: &str) {
         if let Ok(mut guard) = self.offline_until.lock() {
-            guard.insert(name.to_string(), std::time::Instant::now() + PEER_OFFLINE_BACKOFF);
+            guard.insert(name.to_string(), Instant::now() + PEER_OFFLINE_BACKOFF);
         }
     }
 
-    fn fetch_through<K: Eq + std::hash::Hash>(
-        &self,
-        key: &K,
-        prefetch_cache: &Mutex<HashMap<K, Vec<u8>>>,
-        hit_counter: &AtomicU64,
-        peer_get: impl Fn(&PeerClient) -> Result<Option<Vec<u8>>>,
-        s3_get: impl Fn(&S3Store) -> Result<Option<Vec<u8>>>,
-        validate: impl Fn(&[u8]) -> bool,
-    ) -> Result<Option<Vec<u8>>> {
-        if let Some(bytes) = prefetch_cache.lock().ok().and_then(|mut g| g.remove(key)) {
-            self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
-            hit_counter.fetch_add(1, Ordering::Relaxed);
-            return Ok(Some(bytes));
-        }
-
-        for remote in self.remotes.iter() {
-            if self.is_remote_backed_off(&remote.name) {
-                continue;
-            }
-            let fetched = match &remote.backend {
-                CascadeBackend::Peer(client) => match peer_get(client) {
-                    Ok(opt) => opt,
-                    Err(_) => {
-                        self.mark_remote_backoff(&remote.name);
-                        None
-                    }
-                },
-                CascadeBackend::S3(store) => s3_get(store).ok().flatten(),
-            };
-            if let Some(bytes) = fetched && validate(&bytes) {
-                hit_counter.fetch_add(1, Ordering::Relaxed);
-                return Ok(Some(bytes));
+    fn fetch_through(&self, key: impl WireId, hits: &AtomicU64) -> Result<Option<Vec<u8>>> {
+        for remote in self.remotes.iter().filter(|r| !self.is_remote_backed_off(&r.name)) {
+            let backend = remote.backend.clone();
+            match block_on_net(async move { backend.get(key.wire()).await }) {
+                Ok(Some(bytes)) if key.wire().check_frame(&bytes).is_ok() => {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Some(bytes));
+                }
+                Err(_) if matches!(remote.backend, ObjectBackend::Peer(_)) => self.mark_remote_backoff(&remote.name),
+                _ => {}
             }
         }
 
@@ -209,37 +141,62 @@ impl ReadThroughCascade {
     }
 }
 
-fn cache_prefetched<K: Eq + std::hash::Hash>(
-    cache: &Mutex<HashMap<K, Vec<u8>>>,
-    key: K,
-    bytes: Vec<u8>,
-) {
-    if let Ok(mut g) = cache.lock() && g.len() < MAX_PREFETCH_CACHE_ENTRIES {
-        g.insert(key, bytes);
+/// Download `wanted` from the nearest remotes that hold them.
+async fn prefetch(remotes: &[CascadeRemote], pool: Option<ObjectPool>, cache: PrefetchCache, mut wanted: Vec<ObjectId>) {
+    for remote in remotes {
+        if wanted.is_empty() { break; }
+        let (backend, pool, cache) = (remote.backend.clone(), pool.clone(), cache.clone());
+        let kept: Result<Vec<ObjectId>> = match &remote.backend {
+            ObjectBackend::Peer(client) => {
+                let Ok(has) = client.has_objects(&wanted, &[]).await else { continue };
+                let held: HashSet<ObjectId> = has.have_blobs.iter().filter_map(|hex| ObjectId::from_hex(hex).ok()).collect();
+                let offered = wanted.iter().copied().filter(|id| held.contains(id)).collect();
+                // Each object is stored as soon as it arrives.
+                fetch_items_concurrent(offered, PREFETCH_PEER_PARALLEL, move |id: ObjectId| {
+                    let (backend, pool, cache) = (backend.clone(), pool.clone(), cache.clone());
+                    async move {
+                        let Some(frame) = backend.get(id.wire()).await.ok().flatten() else { return Ok(None) };
+                        run_blocking("store prefetched object", move || Ok(keep_prefetched(pool.as_ref(), &cache, id, frame).then_some(id))).await
+                    }
+                }).await
+            }
+            // S3 has no batched presence check, so one blocking task asks for each blob in turn.
+            ObjectBackend::S3(_) => {
+                let ids = wanted.clone();
+                run_blocking("prefetch from S3", move || Ok(ids.into_iter().filter(|&id| {
+                    net_runtime().block_on(backend.get(id.wire())).ok().flatten()
+                        .is_some_and(|frame| keep_prefetched(pool.as_ref(), &cache, id, frame))
+                }).collect())).await
+            }
+        };
+        let done: HashSet<ObjectId> = kept.unwrap_or_default().into_iter().collect();
+        wanted.retain(|id| !done.contains(id));
     }
+}
+
+/// Put a prefetched blob into the pool, or into the bounded `cache` without one. `false` for a malformed frame.
+fn keep_prefetched(pool: Option<&ObjectPool>, cache: &PrefetchCache, id: ObjectId, frame: Vec<u8>) -> bool {
+    if id.wire().check_frame(&frame).is_err() { return false; }
+    if let Some(pool) = pool {
+        let _ = id.wire().store(pool, &frame);
+    } else if let Ok(mut g) = cache.lock() && g.len() < MAX_PREFETCH_CACHE_ENTRIES {
+        g.insert(id, frame);
+    }
+    true
 }
 
 impl ReadThroughFetcher for ReadThroughCascade {
     fn fetch_blob(&self, id: &ObjectId) -> Result<Option<Vec<u8>>> {
-        self.fetch_through(
-            id,
-            &self.prefetch_blobs_cache,
-            &self.blob_hits,
-            |c| c.get_blob_blocking(id),
-            |s| s.get_blob(id),
-            |b| validate_raw_blob_frame(b).is_ok(),
-        )
+        if let Some(bytes) = self.prefetch_blobs_cache.lock().ok().and_then(|mut g| g.remove(id)) {
+            self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
+            self.blob_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(Some(bytes));
+        }
+        self.fetch_through(*id, &self.blob_hits)
     }
 
     fn fetch_git(&self, oid: &GitOid) -> Result<Option<Vec<u8>>> {
-        self.fetch_through(
-            oid,
-            &self.prefetch_git_cache,
-            &self.git_hits,
-            |c| c.get_git_blocking(oid),
-            |s| s.get_git(oid),
-            |_| true,
-        )
+        self.fetch_through(*oid, &self.git_hits)
     }
 
     /// Batched background prefetch of missing chunks/blobs across priority-ordered remotes.
@@ -251,78 +208,12 @@ impl ReadThroughFetcher for ReadThroughCascade {
             ids.iter().copied().filter(|id| !cache.as_ref().is_some_and(|c| c.contains_key(id)) && inflight.insert(*id)).collect()
         };
         if to_fetch.is_empty() { return; }
-
-        let (remotes, cache, inflight, objects_dir) = (
-            self.remotes.clone(), self.prefetch_blobs_cache.clone(), self.inflight_blobs.clone(), self.objects_dir.clone(),
-        );
+        let (remotes, objects_dir) = (self.remotes.clone(), self.objects_dir.clone());
+        let (cache, inflight) = (self.prefetch_blobs_cache.clone(), self.inflight_blobs.clone());
         net_runtime().spawn(async move {
-            let mut remaining = to_fetch.clone();
             let pool = objects_dir.as_deref().and_then(|d| ObjectPool::open(d).ok());
-            let store_blob = |pool: &Option<ObjectPool>, cache: &Mutex<HashMap<ObjectId, Vec<u8>>>, id: ObjectId, frame: Vec<u8>| -> bool {
-                if validate_raw_blob_frame(&frame).is_err() { return false; }
-                if let Some(p) = pool { let _ = p.put_blob_raw_frame(&id, &frame, false); } else { cache_prefetched(cache, id, frame); }
-                true
-            };
-            for remote in remotes.iter() {
-                if remaining.is_empty() { break; }
-                let mut done = HashSet::new();
-                match &remote.backend {
-                    CascadeBackend::Peer(client) => {
-                        let Ok(has) = client.has_objects(&remaining, &[]).await else { continue };
-                        let avail: Vec<ObjectId> = has.have_blobs.into_iter().filter_map(|h| ObjectId::from_hex(&h).ok()).collect();
-                        for batch in avail.chunks(8) {
-                            let handles: Vec<_> = batch.iter().map(|&id| {
-                                let c = client.clone();
-                                tokio::spawn(async move { (id, c.get_blob(&id).await.ok().flatten()) })
-                            }).collect();
-                            for h in handles {
-                                if let Ok((id, Some(frame))) = h.await && store_blob(&pool, &cache, id, frame) { done.insert(id); }
-                            }
-                        }
-                    }
-                    CascadeBackend::S3(store) => {
-                        let (store, batch, pool_c, cache_c) = (store.clone(), remaining.clone(), pool.clone(), cache.clone());
-                        done = tokio::task::spawn_blocking(move || {
-                            batch.into_iter().filter(|&id| {
-                                store.get_blob(&id).ok().flatten().is_some_and(|frame| {
-                                    validate_raw_blob_frame(&frame).is_ok() && {
-                                        if let Some(ref p) = pool_c { let _ = p.put_blob_raw_frame(&id, &frame, false); }
-                                        else { cache_prefetched(&cache_c, id, frame); }
-                                        true
-                                    }
-                                })
-                            }).collect()
-                        }).await.unwrap_or_default();
-                    }
-                }
-                remaining.retain(|id| !done.contains(id));
-            }
+            prefetch(&remotes, pool, cache, to_fetch.clone()).await;
             if let Ok(mut g) = inflight.lock() { for id in to_fetch { g.remove(&id); } }
-        });
-    }
-
-    fn prefetch_git(&self, oids: &[GitOid]) {
-        if oids.is_empty() || self.remotes.is_empty() { return; }
-        let (mut remaining, remotes, cache, objects_dir) = (
-            oids.to_vec(), self.remotes.clone(), self.prefetch_git_cache.clone(), self.objects_dir.clone(),
-        );
-        net_runtime().spawn(async move {
-            let pool = objects_dir.as_deref().and_then(|d| ObjectPool::open(d).ok());
-            for remote in remotes.iter() {
-                if remaining.is_empty() { break; }
-                if let CascadeBackend::Peer(client) = &remote.backend
-                    && let Ok(has) = client.has_objects(&[], &remaining).await
-                {
-                    let mut done = HashSet::new();
-                    for oid in has.have_git.into_iter().filter_map(|h| GitOid::from_hex(&h).ok()) {
-                        if let Ok(Some(raw)) = client.get_git(&oid).await {
-                            done.insert(oid);
-                            if let Some(ref p) = pool { let _ = p.put_git_raw(&oid, &raw); } else { cache_prefetched(&cache, oid, raw); }
-                        }
-                    }
-                    remaining.retain(|id| !done.contains(id));
-                }
-            }
         });
     }
 }
@@ -331,7 +222,7 @@ impl ReadThroughFetcher for ReadThroughCascade {
 // PeerActionCache: fail-open read/write-through for `layr-cc` over Layr peers
 // =============================================================================
 
-const ACTION_PEER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+const ACTION_PEER_TIMEOUT: Duration = Duration::from_secs(6);
 const ACTION_PEER_BACKOFF_SECS: u64 = 15;
 
 #[derive(Clone, Debug)]
@@ -351,6 +242,13 @@ pub struct PeerActionCache {
     project: String,
     peers: Vec<ActionPeerEndpoint>,
     last_degraded: Arc<Mutex<Option<String>>>,
+}
+
+/// Remotes by ascending `priority`, then by name.
+fn by_priority(remotes: BTreeMap<String, RemotePolicyConfig>) -> Vec<(String, RemotePolicyConfig)> {
+    let mut entries: Vec<_> = remotes.into_iter().collect();
+    entries.sort_by_key(|(_, policy)| policy.priority);
+    entries
 }
 
 /// A remote URL scoped to another Layr Cloud project (or malformed as one) never serves `project`.
@@ -376,38 +274,16 @@ impl PeerActionCache {
     /// (used by long-lived `layr` daemons where `local_only` is passed per-request by each client).
     pub fn from_repo_ignoring_env(repo: &Repo) -> Result<Option<Self>> {
         let (cfg, merged) = effective_remotes(repo);
-        let mut entries: Vec<(String, RemotePolicyConfig)> = merged
-            .into_iter()
-            .filter(|(_, p)| p.caches != CacheSyncPolicy::Never && serves_project(p, &repo.project))
-            .collect();
-        entries.sort_by(|(na, pa), (nb, pb)| pa.priority.cmp(&pb.priority).then_with(|| na.cmp(nb)));
-
         let backoff_dir = repo.home.join("peer_backoff");
-        let mut peers = Vec::new();
-        for (name, policy) in entries {
-            let Ok(transport) = RemoteTransport::parse(&policy.url) else {
-                continue;
-            };
-            match transport {
-                RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
-                    if let Ok(client) = PeerClient::new_with_timeout(
-                        base_url.clone(),
-                        cfg.peer.clone(),
-                        ACTION_PEER_TIMEOUT,
-                    )
-                    .map(|c| c.with_bearer_token(policy.auth_token.clone()))
-                    {
-                        let tag = hex::encode(&blake3::hash(base_url.as_bytes()).as_bytes()[..8]);
-                        peers.push(ActionPeerEndpoint {
-                            name,
-                            client,
-                            backoff_file: backoff_dir.join(format!("action-{tag}.ts")),
-                        });
-                    }
-                }
-                RemoteTransport::S3 { .. } | RemoteTransport::Git { .. } => {}
-            }
-        }
+        let peers: Vec<ActionPeerEndpoint> = by_priority(merged).into_iter()
+            .filter(|(_, p)| p.caches != CacheSyncPolicy::Never && serves_project(p, &repo.project))
+            .filter_map(|(name, policy)| {
+                let (RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url }) = RemoteTransport::parse(&policy.url).ok()? else { return None };
+                let tag = hex::encode(&blake3::hash(base_url.as_bytes()).as_bytes()[..8]);
+                let client = PeerClient::new_with_timeout(base_url, cfg.peer.clone(), ACTION_PEER_TIMEOUT).ok()?.with_bearer_token(policy.auth_token);
+                Some(ActionPeerEndpoint { name, client, backoff_file: backoff_dir.join(format!("action-{tag}.ts")) })
+            })
+            .collect();
         if peers.is_empty() {
             return Ok(None);
         }
@@ -418,7 +294,8 @@ impl PeerActionCache {
         }))
     }
 
-    /// Return the most recent degraded-mode diagnostic emitted by this instance (for diagnostics/tests).
+    /// Return the most recent degraded-mode diagnostic emitted by this instance.
+    #[cfg(test)]
     pub fn last_degraded_notice(&self) -> Option<String> {
         self.last_degraded.lock().ok().and_then(|g| g.clone())
     }
@@ -455,45 +332,82 @@ impl PeerActionCache {
         reason
     }
 
-    fn clear_backoff(path: &Path) {
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
+    /// Call `request` on each reachable peer until one returns a value. A failure starts that peer's backoff.
+    fn try_peers<T>(&self, op: &str, mut request: impl FnMut(&PeerClient) -> Result<Option<T>>) -> (Option<T>, RemoteActionErrors) {
+        let mut errors = RemoteActionErrors::default();
+        for ep in &self.peers {
+            if Self::is_in_backoff(&ep.backoff_file) { continue; }
+            match request(&ep.client) {
+                Ok(value) => {
+                    if ep.backoff_file.exists() { let _ = std::fs::remove_file(&ep.backoff_file); }
+                    if value.is_some() { return (value, errors); }
+                }
+                Err(err) => {
+                    errors.count += 1;
+                    errors.last_error = Some(self.mark_backoff(ep, op, &err));
+                }
+            }
         }
+        (None, errors)
     }
 }
 
 impl ActionCacheRemote for PeerActionCache {
     fn get_action(&self, key: &str) -> RemoteActionGet {
-        let mut errors = RemoteActionErrors::default();
-        for ep in &self.peers {
-            if Self::is_in_backoff(&ep.backoff_file) { continue; }
-            match ep.client.get_action_blocking(&self.project, key) {
-                Ok(Some((oid, bytes))) => {
-                    Self::clear_backoff(&ep.backoff_file);
-                    return RemoteActionGet { hit: Some((oid, bytes)), errors };
-                }
-                Ok(None) => { Self::clear_backoff(&ep.backoff_file); }
-                Err(err) => {
-                    errors.count += 1;
-                    errors.last_error = Some(self.mark_backoff(ep, "get", &err));
-                }
-            }
-        }
-        RemoteActionGet { hit: None, errors }
+        let (hit, errors) = self.try_peers("get", |peer| peer.get_action_blocking(&self.project, key));
+        RemoteActionGet { hit, errors }
     }
 
     fn put_action(&self, key: &str, object_id: &ObjectId, payload: &[u8]) -> RemoteActionErrors {
-        let mut errors = RemoteActionErrors::default();
-        for ep in &self.peers {
-            if Self::is_in_backoff(&ep.backoff_file) { continue; }
-            match ep.client.put_action_blocking(&self.project, key, object_id, payload) {
-                Ok(()) => Self::clear_backoff(&ep.backoff_file),
-                Err(err) => {
-                    errors.count += 1;
-                    errors.last_error = Some(self.mark_backoff(ep, "put", &err));
-                }
+        self.try_peers("put", |peer| peer.put_action_blocking(&self.project, key, object_id, payload).map(|()| None::<()>)).1
+    }
+}
+
+#[cfg(test)]
+mod prefetch_tests {
+    use super::*;
+    use crate::remote::mock_peer;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prefetched_objects_are_stored_before_the_slowest_download_ends() {
+        let dir = std::env::temp_dir().join(format!("layr-prefetch-{}", rand::random::<u64>()));
+        let (remote, local) = (ObjectPool::open(dir.join("remote")).unwrap(), ObjectPool::open(dir.join("local")).unwrap());
+        let ids: Vec<ObjectId> = (0..4).map(|n| remote.put_blob(format!("prefetch-{n}").as_bytes()).unwrap()).collect();
+        let (slow, fast) = (ids[0], ids[1..].to_vec());
+        let have: Vec<String> = ids.iter().map(|id| id.to_hex().to_uppercase()).collect();
+        let has = serde_json::json!({ "have_blobs": have, "missing_blobs": [], "have_git": [], "missing_git": [] }).to_string();
+        let pool = local.clone();
+        let client = mock_peer(move |request, _| {
+            let Some(hex) = request.strip_prefix("GET /v2/objects/blob/") else { return (200, has.clone().into_bytes()) };
+            let id = ObjectId::from_hex(hex).unwrap();
+            // The slow object is served only once every other one is in the local pool.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while id == slow && !fast.iter().all(|f| pool.has_blob(f)) {
+                if Instant::now() > deadline { return (500, Vec::new()); }
+                std::thread::sleep(Duration::from_millis(5));
             }
-        }
-        errors
+            (200, remote.get_blob_raw_frame(&id).unwrap())
+        });
+        let remotes = [CascadeRemote { name: "peer".into(), priority: 1, backend: ObjectBackend::Peer(client) }];
+        prefetch(&remotes, Some(local.clone()), PrefetchCache::default(), ids.clone()).await;
+        assert!(ids.iter().all(|id| local.has_blob(id)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn s3_prefetch_stores_the_blobs_that_the_bucket_holds() {
+        let dir = std::env::temp_dir().join(format!("layr-prefetch-s3-{}", rand::random::<u64>()));
+        let (remote, local) = (ObjectPool::open(dir.join("remote")).unwrap(), ObjectPool::open(dir.join("local")).unwrap());
+        let id = remote.put_blob(b"in the bucket").unwrap();
+        let bucket = dir.join("bucket");
+        let object = bucket.join("objects/blobs").join(id.bucket()).join(id.to_hex());
+        std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+        std::fs::write(object, remote.get_blob_raw_frame(&id).unwrap()).unwrap();
+        let transport = RemoteTransport::parse(&format!("s3+file://{}", bucket.display())).unwrap();
+        let backend = ObjectBackend::connect(&transport, layr_core::LocalPeerConfig::generate("t"), None).unwrap();
+        let absent = ObjectId([1; 32]);
+        prefetch(&[CascadeRemote { name: "s3".into(), priority: 1, backend }], Some(local.clone()), PrefetchCache::default(), vec![absent, id]).await;
+        assert!(local.has_blob(&id) && !local.has_blob(&absent));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

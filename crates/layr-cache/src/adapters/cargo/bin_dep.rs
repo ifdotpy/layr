@@ -1,7 +1,7 @@
 //! Cargo binary dep-info (`dep-*` in `.fingerprint/` / `build/*/fingerprint/`) codec and relocation.
 
 use anyhow::Result;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::cache_common::{dep_matches_unbumpable, is_abs_dep_bytes};
 
@@ -120,7 +120,7 @@ pub(super) fn cargo_binary_dep_hits(
     data: &[u8],
     wctx: &super::watch::WatchCtx<'_>,
     unit_root: Option<&super::watch::PkgRoot>,
-    dir_cache: &mut std::collections::HashMap<PathBuf, Option<String>>,
+    dir_cache: &mut super::watch::DirHits,
 ) -> Result<Option<String>> {
     let Some(entries) = parse_cargo_binary_dep(data) else {
         return Ok(Some(wctx.unbumpable[0].clone()));

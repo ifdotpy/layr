@@ -8,9 +8,10 @@ use layr_core::{
     now_unix, verify_peer_signature, GlobalConfig, LocalPeerConfig, PeerRecord, ProjectDb, Repo,
 };
 use layr_objects::{decode_b64_array, wrap_layer_key, LayerKey};
+use crate::util::project_db_path;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -131,21 +132,19 @@ pub fn remove_peer(db: &ProjectDb, peer_id: &str) -> Result<bool> {
     Ok(n > 0)
 }
 
-fn for_each_project_db(home: &Path, mut f: impl FnMut(&str, ProjectDb) -> Result<()>) -> Result<()> {
+fn for_each_project_db(home: &Path, mut f: impl FnMut(ProjectDb) -> Result<()>) -> Result<()> {
     for proj in Repo::list_projects(home)? {
-        let db_path = home.join("projects").join(&proj).join("meta.sqlite");
-        if db_path.is_file() {
-            f(&proj, ProjectDb::open_existing(db_path)?)?;
-        }
+        let db_path = project_db_path(home, &proj);
+        if db_path.is_file() { f(ProjectDb::open_existing(db_path)?)?; }
     }
     Ok(())
 }
 
-fn propagate_if_home_peers_db(db: &ProjectDb, mut f: impl FnMut(ProjectDb) -> Result<()>) -> Result<()> {
+fn propagate_if_home_peers_db(db: &ProjectDb, f: impl FnMut(ProjectDb) -> Result<()>) -> Result<()> {
     if db.path().file_name() == Some(OsStr::new("peers.sqlite"))
         && let Some(home) = db.path().parent()
     {
-        for_each_project_db(home, |_, pdb| f(pdb))?;
+        for_each_project_db(home, f)?;
     }
     Ok(())
 }
@@ -227,18 +226,13 @@ pub struct LayerKeyRotationReport {
 /// Load authoritative trusted peers: `<home>/peers.sqlite` is the sole authority whenever it
 /// exists (preventing stale project DB backups from resurrecting revoked peers); falls back to
 /// `repo.db` only when no home registry exists.
-pub fn load_merged_peers(repo: &Repo) -> std::collections::BTreeMap<String, PeerRecord> {
-    let mut map = std::collections::BTreeMap::new();
-    if repo.home.join("peers.sqlite").is_file() {
-        if let Ok(hdb) = open_home_peers_db(&repo.home) && let Ok(ps) = list_peers(&hdb) {
-            for p in ps { map.insert(p.peer_id.clone(), p); }
-        }
-        return map;
-    }
-    if let Ok(ps) = list_peers(&repo.db) {
-        for p in ps { map.insert(p.peer_id.clone(), p); }
-    }
-    map
+pub fn load_merged_peers(repo: &Repo) -> BTreeMap<String, PeerRecord> {
+    let peers = if repo.home.join("peers.sqlite").is_file() {
+        open_home_peers_db(&repo.home).and_then(|db| list_peers(&db))
+    } else {
+        list_peers(&repo.db)
+    };
+    peers.unwrap_or_default().into_iter().map(|p| (p.peer_id.clone(), p)).collect()
 }
 
 /// Rotate the active 32-byte symmetric key for an encrypted layer.
@@ -326,14 +320,11 @@ pub fn register_peer_in_home(
 
     match project_opt {
         Some(project) => {
-            let db_path = home.join("projects").join(project).join("meta.sqlite");
-            if db_path.is_file() {
-                let pdb = ProjectDb::open(&db_path)?;
-                register_peer(&pdb, peer)?;
-            }
+            let db_path = project_db_path(home, project);
+            if db_path.is_file() { register_peer(&ProjectDb::open(&db_path)?, peer)?; }
         }
         None => {
-            let _ = for_each_project_db(home, |_, pdb| { let _ = register_peer(&pdb, peer); Ok(()) });
+            let _ = for_each_project_db(home, |pdb| { let _ = register_peer(&pdb, peer); Ok(()) });
         }
     }
     Ok(())
@@ -355,28 +346,15 @@ pub fn find_peer_in_home(home: &Path, project_opt: Option<&str>, peer_id: &str) 
     if home_db_path.is_file() {
         return get_peer(&ProjectDb::open(&home_db_path)?, peer_id);
     }
-    fn merge(found: &mut Option<PeerRecord>, rec: PeerRecord) {
-        match found {
-            None => *found = Some(rec),
-            Some(ex) => {
-                let mut set: BTreeSet<String> = ex.caps.iter().cloned().collect();
-                set.extend(rec.caps);
-                ex.caps = set.into_iter().collect();
-            }
-        }
-    }
-    let mut found: Option<PeerRecord> = None;
-    if let Some(proj) = project_opt {
-        let db_path = home.join("projects").join(proj).join("meta.sqlite");
-        if db_path.is_file() && let Ok(pdb) = ProjectDb::open_existing(&db_path) && let Ok(Some(p)) = get_peer(&pdb, peer_id) { merge(&mut found, p); }
-    }
-    if found.is_none() {
-        for proj in Repo::list_projects(home).unwrap_or_default() {
-            let db_path = home.join("projects").join(&proj).join("meta.sqlite");
-            if db_path.is_file() && let Ok(pdb) = ProjectDb::open_existing(&db_path) && let Ok(Some(p)) = get_peer(&pdb, peer_id) { merge(&mut found, p); }
-        }
-    }
-    Ok(found)
+    let in_project = |project: &str| -> Option<PeerRecord> {
+        let db_path = project_db_path(home, project);
+        db_path.is_file().then(|| ProjectDb::open_existing(&db_path).and_then(|db| get_peer(&db, peer_id)).ok().flatten()).flatten()
+    };
+    if let Some(found) = project_opt.and_then(in_project) { return Ok(Some(found)); }
+    Ok(Repo::list_projects(home).unwrap_or_default().iter().filter_map(|p| in_project(p)).reduce(|mut merged, rec| {
+        merged.caps = merged.caps.into_iter().chain(rec.caps).collect::<BTreeSet<_>>().into_iter().collect();
+        merged
+    }))
 }
 
 /// Ed25519 request authentication headers attached to every peer HTTP request.

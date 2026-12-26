@@ -2,7 +2,7 @@ use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
-    ChaCha20Poly1305, Nonce,
+    ChaCha20Poly1305,
 };
 use rand::{rngs::SysRng, TryRng};
 use serde::{Deserialize, Serialize};
@@ -25,12 +25,26 @@ pub fn decode_b64_array<const N: usize>(s: &str, what: &str) -> Result<[u8; N]> 
     raw.try_into().map_err(|v: Vec<u8>| anyhow!("invalid {what} length: {} (expected {N})", v.len()))
 }
 
+fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut bytes = [0u8; N];
+    SysRng.try_fill_bytes(&mut bytes).expect("OS CSPRNG");
+    bytes
+}
+
+/// ChaCha20-Poly1305 encryption of `msg` bound to `aad`, under a fresh random nonce.
+fn seal(key: &[u8; 32], aad: &str, msg: &[u8]) -> Option<([u8; 12], Vec<u8>)> {
+    let nonce = random_bytes();
+    let ct = ChaCha20Poly1305::new(key.into()).encrypt((&nonce).into(), Payload { msg, aad: aad.as_bytes() }).ok()?;
+    Some((nonce, ct))
+}
+
+/// Reverse [`seal`]. `None` for a wrong key, nonce or `aad`, or for tampered data.
+fn unseal(key: &[u8; 32], nonce: &[u8; 12], aad: &str, msg: &[u8]) -> Option<Vec<u8>> {
+    ChaCha20Poly1305::new(key.into()).decrypt(nonce.into(), Payload { msg, aad: aad.as_bytes() }).ok()
+}
+
 impl LayerKey {
-    pub fn generate() -> Self {
-        let mut bytes = [0u8; 32];
-        SysRng.try_fill_bytes(&mut bytes).expect("OS CSPRNG");
-        Self(bytes)
-    }
+    pub fn generate() -> Self { Self(random_bytes()) }
 
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
@@ -53,14 +67,8 @@ impl LayerKey {
     /// AEAD encrypt plaintext bound to `(layer_name, object_kind)` via AAD.
     /// Output format: `b"LYRE1" (5) || nonce (12) || ciphertext_with_tag`.
     pub fn encrypt(&self, layer_name: &str, object_kind: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
-        let cipher = ChaCha20Poly1305::new((&self.0).into());
-        let mut nonce_bytes = [0u8; 12];
-        SysRng.try_fill_bytes(&mut nonce_bytes).expect("OS CSPRNG");
-        let nonce: &Nonce = (&nonce_bytes).into();
-        let aad = format!("layr:v2:{layer_name}:{object_kind}");
-        let ct = cipher
-            .encrypt(nonce, Payload { msg: plaintext, aad: aad.as_bytes() })
-            .map_err(|_| anyhow!("AEAD encryption failed"))?;
+        let (nonce_bytes, ct) = seal(&self.0, &format!("layr:v2:{layer_name}:{object_kind}"), plaintext)
+            .ok_or_else(|| anyhow!("AEAD encryption failed"))?;
         let mut out = Vec::with_capacity(5 + 12 + ct.len());
         out.extend_from_slice(b"LYRE1");
         out.extend_from_slice(&nonce_bytes);
@@ -76,11 +84,8 @@ impl LayerKey {
         else {
             bail!("invalid encrypted layer object header");
         };
-        let aad = format!("layr:v2:{layer_name}:{object_kind}");
-        let cipher = ChaCha20Poly1305::new((&self.0).into());
-        cipher
-            .decrypt(nonce_arr.into(), Payload { msg: ct, aad: aad.as_bytes() })
-            .map_err(|_| anyhow!("AEAD decryption failed for layer '{layer_name}' (wrong key or tampered data)"))
+        unseal(&self.0, nonce_arr, &format!("layr:v2:{layer_name}:{object_kind}"), ct)
+            .ok_or_else(|| anyhow!("AEAD decryption failed for layer '{layer_name}' (wrong key or tampered data)"))
     }
 }
 
@@ -136,24 +141,14 @@ pub fn wrap_layer_key(
     peer_id: &str,
     peer_x25519_pub: &[u8; 32],
 ) -> Result<WrappedLayerKey> {
-    let mut eph_bytes = [0u8; 32];
-    SysRng.try_fill_bytes(&mut eph_bytes).expect("OS CSPRNG");
-    let eph_secret = X25519Secret::from(eph_bytes);
+    let eph_secret = X25519Secret::from(random_bytes::<32>());
     let eph_pub = X25519Public::from(&eph_secret);
     let peer_pub = X25519Public::from(*peer_x25519_pub);
     let shared = eph_secret.diffie_hellman(&peer_pub);
     let kek = derive_wrap_key(shared.as_bytes(), layer_name, peer_id);
 
-    let mut nonce_bytes = [0u8; 12];
-    SysRng.try_fill_bytes(&mut nonce_bytes).expect("OS CSPRNG");
-    let cipher = ChaCha20Poly1305::new((&kek).into());
-    let aad = format!("layr:v2:wrap:{layer_name}:{peer_id}");
-    let ct = cipher
-        .encrypt(
-            (&nonce_bytes).into(),
-            Payload { msg: &layer_key.0, aad: aad.as_bytes() },
-        )
-        .map_err(|_| anyhow!("layer key wrap failed"))?;
+    let (nonce_bytes, ct) = seal(&kek, &format!("layr:v2:wrap:{layer_name}:{peer_id}"), &layer_key.0)
+        .ok_or_else(|| anyhow!("layer key wrap failed"))?;
     Ok(WrappedLayerKey {
         peer_id: peer_id.to_string(),
         ephemeral_pub: B64.encode(eph_pub.as_bytes()),
@@ -178,14 +173,8 @@ pub fn unwrap_layer_key(
     let shared = secret.diffie_hellman(&X25519Public::from(eph_arr));
     let kek = derive_wrap_key(shared.as_bytes(), layer_name, &wrapped.peer_id);
 
-    let cipher = ChaCha20Poly1305::new((&kek).into());
-    let aad = format!("layr:v2:wrap:{layer_name}:{}", wrapped.peer_id);
-    let pt = cipher
-        .decrypt(
-            (&nonce_arr).into(),
-            Payload { msg: &ct_raw, aad: aad.as_bytes() },
-        )
-        .map_err(|_| anyhow!("failed to unwrap layer key for '{layer_name}'"))?;
+    let pt = unseal(&kek, &nonce_arr, &format!("layr:v2:wrap:{layer_name}:{}", wrapped.peer_id), &ct_raw)
+        .ok_or_else(|| anyhow!("failed to unwrap layer key for '{layer_name}'"))?;
     let key_bytes: [u8; 32] = pt
         .try_into()
         .map_err(|v: Vec<u8>| anyhow!("unwrapped key has invalid length {}", v.len()))?;
