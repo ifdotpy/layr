@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.22.3](https://github.com/ifdotpy/layr/compare/v2.22.2...v2.22.3) (2026-12-26)
+
+
+### Performance
+
+* **layrfs:** fast-only macOS FSKit shim, C ABI v3, and zero-inflate Git pack sizes ([#579](https://github.com/ifdotpy/layr/issues/579)) ([0c8ab1f](https://github.com/ifdotpy/layr/commit/0c8ab1f0138fc865bb13c2839cc5fa66ce88e689))
+
 ## [2.22.2](https://github.com/ifdotpy/layr/compare/v2.22.1...v2.22.2) (2026-12-26)
 
 
