@@ -418,11 +418,11 @@ pub fn read_project_meta_snapshot(
     include_caches: bool,
 ) -> Result<ProjectMetaSnapshot> {
     let all_layers = repo.list_layers()?;
-    let git_layer_names: HashSet<String> = all_layers.iter().filter(|l| l.visibility == LayerVisibility::Git).map(|l| l.name.clone()).collect();
+    let wildcard_layers: HashSet<String> = all_layers.iter().filter(|l| l.visibility != LayerVisibility::Git).map(|l| l.name.clone()).collect();
     let layer_ok = |layer: &str| -> bool {
         match allowed_layers {
             None => true,
-            Some(s) => s.contains(layer) || (s.contains("*") && !git_layer_names.contains(layer)),
+            Some(s) => s.contains(layer) || (s.contains("*") && (layer == layr_core::MAIN_LAYER || wildcard_layers.contains(layer))),
         }
     };
     let layers: Vec<LayerRecord> = all_layers.into_iter().filter(|l| layer_ok(&l.name)).collect();
@@ -969,7 +969,7 @@ pub(crate) fn apply_project_meta_opts(
                     let has_obj = GitOid::from_hex(&r.target_oid).is_ok_and(|g| repo.pool.has_git(&g));
                     let is_lazy: bool = tx.query_row("SELECT mount_kind = 'lazy' FROM lines WHERE name = 'main'", [], |row| row.get(0)).optional()?.unwrap_or(false);
                     if has_obj || (!allow_unhydrated && !is_lazy && tx.query_row("SELECT EXISTS(SELECT 1 FROM layers WHERE visibility IN ('private', 'asset'))", [], |row| row.get::<_, i64>(0)).unwrap_or(0) != 0) {
-                        repo.verify_main_commit_routing_safe_conn(tx, existing, &r.target_oid)?;
+                        repo.verify_main_commit_routing_and_sync_tx(tx, existing, &r.target_oid, true, false)?;
                     }
                 }
                 let prot_row: Option<(String, i64)> = tx.query_row("SELECT checks_json, require_approval FROM protections WHERE ref_name = ?1", params![&r.name], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;

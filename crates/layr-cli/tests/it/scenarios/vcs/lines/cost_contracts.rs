@@ -60,7 +60,8 @@ fn clean_status_reads_zero_file_contents_after_stat_cache_warm() {
         ObjectReads <= 25,
         ObjectsWritten == 0,
         SqlWriteTxns == 0,
-        SqlStatements <= 45,
+        DbOpens <= 6,
+        SqlStatements <= 36,
     });
 }
 
@@ -124,7 +125,7 @@ fn measure_places_cost_out_before_double_dash_and_rejects_non_layr_cmd() {
     fs::create_dir_all(fx.main.join("trust")).unwrap();
     layr_testkit::cost::begin_cost_audit();
     let (_, c_cwd) = fx.layr(&fx.main, ["-C", "trust", "status", "--json"]).measure().unwrap();
-    assert_cost!(c_cwd, { DbOpens <= 24 });
+    assert_cost!(c_cwd, { DbOpens <= 6 });
     let audited = layr_testkit::cost::finish_cost_audit();
     assert!(audited.contains("status"), "expected clap-resolved `status` in {audited:?}");
     assert!(!audited.contains("trust"), "`-C trust` directory argument must never credit `trust`: {audited:?}");
@@ -236,8 +237,8 @@ fn fork_and_close_scale_as_o_1_db_work_with_zero_hashing() {
     if cow200 { assert!(fork200.get(layr_testkit::Cost::ReflinkFiles) >= 195, "CoW FS must reflink donor files: {fork200:?}"); }
     let lim100 = if cow100 { 15 } else { 120 };
     let lim200 = if cow200 { 25 } else { 230 };
-    assert_cost!(fork100, { FilesHashed == 0, ObjectsWritten == 0, ObjectReads <= lim100, SqlWriteTxns <= 1, SqlStatements <= 60 });
-    assert_cost!(fork200, { FilesHashed == 0, ObjectsWritten == 0, ObjectReads <= lim200, SqlWriteTxns <= 1, SqlStatements <= 60 });
+    assert_cost!(fork100, { FilesHashed == 0, ObjectsWritten == 0, ObjectReads <= lim100, DbOpens <= 6, SqlWriteTxns <= 1, SqlStatements <= 52 });
+    assert_cost!(fork200, { FilesHashed == 0, ObjectsWritten == 0, ObjectReads <= lim200, DbOpens <= 6, SqlWriteTxns <= 1, SqlStatements <= 52 });
     assert_scaling!(fork100, fork200, {
         FilesHashed: Scaling::Const,
         ObjectsWritten: Scaling::Const,
@@ -252,8 +253,8 @@ fn fork_and_close_scale_as_o_1_db_work_with_zero_hashing() {
 
     let (_, close100) = fx100.layr(&fx100.main, ["close", "feat", "--json"]).measure().unwrap();
     let (_, close200) = fx200.layr(&fx200.main, ["close", "feat", "--json"]).measure().unwrap();
-    assert_cost!(close100, { FilesHashed == 0, ObjectsWritten == 0, FilesStat <= 105, ObjectReads <= 15, SqlWriteTxns <= 1, SqlStatements <= 60 });
-    assert_cost!(close200, { FilesHashed == 0, ObjectsWritten == 0, FilesStat <= 205, ObjectReads <= 25, SqlWriteTxns <= 1, SqlStatements <= 60 });
+    assert_cost!(close100, { FilesHashed == 0, ObjectsWritten == 0, FilesStat <= 105, ObjectReads <= 15, DbOpens <= 6, SqlWriteTxns <= 1, SqlStatements <= 46 });
+    assert_cost!(close200, { FilesHashed == 0, ObjectsWritten == 0, FilesStat <= 205, ObjectReads <= 25, DbOpens <= 6, SqlWriteTxns <= 1, SqlStatements <= 46 });
     assert_scaling!(close100, close200, {
         FilesHashed: Scaling::Const,
         ObjectsWritten: Scaling::Const,
@@ -380,8 +381,8 @@ fn clean_merge_scales_as_o_changed_not_o_tree() {
         assert_ne!(oid, pre, "merge({tag}) must advance HEAD past {pre}");
     }
 
-    assert_cost!(m100, { FilesHashed == 0, ObjectsWritten == 2, ObjectsDeduped <= 2, ObjectReads <= 80, SqlWriteTxns <= 3, SqlStatements <= 130 });
-    assert_cost!(m200, { FilesHashed == 0, ObjectsWritten == 2, ObjectsDeduped <= 2, ObjectReads <= 115, SqlWriteTxns <= 3, SqlStatements <= 130 });
+    assert_cost!(m100, { FilesHashed == 0, ObjectsWritten == 2, ObjectsDeduped <= 2, ObjectReads <= 65, DbOpens <= 6, SqlWriteTxns <= 3, SqlStatements <= 122 });
+    assert_cost!(m200, { FilesHashed == 0, ObjectsWritten == 2, ObjectsDeduped <= 2, ObjectReads <= 95, DbOpens <= 6, SqlWriteTxns <= 3, SqlStatements <= 122 });
     assert_scaling!(m100, m200, {
         FilesHashed: Scaling::Const,
         ObjectsWritten: Scaling::Const,
@@ -408,8 +409,8 @@ fn sys_gc_db_opens_stay_constant_across_history_depth() {
     let fx40 = setup_depth("cost-gc-40", 40);
     let (_, m20) = fx20.layr(&fx20.main, ["sys", "gc", "--json"]).measure().unwrap();
     let (_, m40) = fx40.layr(&fx40.main, ["sys", "gc", "--json"]).measure().unwrap();
-    assert_cost!(m20, { DbOpens <= 25, SqlStatements <= 80 });
-    assert_cost!(m40, { DbOpens <= 25, SqlStatements <= 80 });
+    assert_cost!(m20, { DbOpens <= 10, SqlStatements <= 70 });
+    assert_cost!(m40, { DbOpens <= 10, SqlStatements <= 70 });
     assert_scaling!(m20, m40, { DbOpens: Scaling::Const, SqlStatements: Scaling::Const });
 }
 
@@ -442,15 +443,15 @@ fn setup_commit_depth(label: &str, commits: usize) -> RepoFixture {
 fn new_checkpoint_snap_and_status_path_obey_cost_contracts() {
     let sb = crate::support::sandbox("cost-new-init");
     let (_, c_new) = sb.layr(crate::support::layr_bin(), None, ["new", "proj", "--json"]).measure().unwrap();
-    assert_cost!(c_new, { FilesHashed == 0, ObjectsWritten == 0, DbOpens <= 12 });
+    assert_cost!(c_new, { FilesHashed == 0, ObjectsWritten == 0, DbOpens <= 4 });
 
     let main = sb.home().join("projects/proj/lines/main");
     fs::write(main.join("a.txt"), "hello\n").unwrap();
     let (_, c_cp) = sb.layr(crate::support::layr_bin(), Some(&main), ["snap", "--checkpoint", "--json"]).measure().unwrap();
-    assert_cost!(c_cp, { FilesHashed == 1, ObjectsWritten == 0, SqlWriteTxns <= 2 });
+    assert_cost!(c_cp, { FilesHashed == 1, ObjectsWritten == 0, DbOpens <= 5, SqlWriteTxns <= 2 });
 
     let (_, c_path) = sb.layr(crate::support::layr_bin(), Some(&main), ["status", "a.txt", "--json"]).measure().unwrap();
-    assert_cost!(c_path, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 18 });
+    assert_cost!(c_path, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 6 });
 }
 
 /// `log` (default, `--path`, `-S`), `why`, and `git` (`show`, `blame`, `stash`, `revert`, `cherry-pick`) scale in O(1) DB opens.
@@ -461,32 +462,32 @@ fn log_why_and_git_commands_scale_as_o_1_db_opens() {
 
     let (_, log20) = fx20.layr(&fx20.main, ["log", "-n", "10", "--json"]).measure().unwrap();
     let (_, log40) = fx40.layr(&fx40.main, ["log", "-n", "10", "--json"]).measure().unwrap();
-    assert_cost!(log20, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 12 });
+    assert_cost!(log20, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 5 });
     assert_scaling!(log20, log40, { DbOpens: Scaling::Const, FilesHashed: Scaling::Const });
 
     let (_, p20) = fx20.layr(&fx20.main, ["log", "--path", "counter.txt", "-n", "10", "--json"]).measure().unwrap();
     let (_, p40) = fx40.layr(&fx40.main, ["log", "--path", "counter.txt", "-n", "10", "--json"]).measure().unwrap();
-    assert_cost!(p20, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 12 });
+    assert_cost!(p20, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 5 });
     assert_scaling!(p20, p40, { DbOpens: Scaling::Const, FilesHashed: Scaling::Const });
 
     let (_, s20) = fx20.layr(&fx20.main, ["log", "-S", "needle_marker", "-n", "10", "--json"]).measure().unwrap();
     let (_, s40) = fx40.layr(&fx40.main, ["log", "-S", "needle_marker", "-n", "10", "--json"]).measure().unwrap();
-    assert_cost!(s20, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 12 });
+    assert_cost!(s20, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 5 });
     assert_scaling!(s20, s40, { DbOpens: Scaling::Const, FilesHashed: Scaling::Const });
 
     let (_, w20) = fx20.layr(&fx20.main, ["why", "counter.txt", "--json"]).measure().unwrap();
     let (_, w40) = fx40.layr(&fx40.main, ["why", "counter.txt", "--json"]).measure().unwrap();
-    assert_cost!(w20, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 24 });
+    assert_cost!(w20, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 7 });
     assert_scaling!(w20, w40, { DbOpens: Scaling::Const, FilesHashed: Scaling::Const, SqlStatements: Scaling::Const });
 
     let (_, sh20) = fx20.layr(&fx20.main, ["git", "show", "@", "--json"]).measure().unwrap();
     let (_, sh40) = fx40.layr(&fx40.main, ["git", "show", "@", "--json"]).measure().unwrap();
-    assert_cost!(sh20, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 16 });
+    assert_cost!(sh20, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 5 });
     assert_scaling!(sh20, sh40, { DbOpens: Scaling::Const, FilesHashed: Scaling::Const });
 
     let (_, bl20) = fx20.layr(&fx20.main, ["git", "blame", "counter.txt", "--json"]).measure().unwrap();
     let (_, bl40) = fx40.layr(&fx40.main, ["git", "blame", "counter.txt", "--json"]).measure().unwrap();
-    assert_cost!(bl20, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 24 });
+    assert_cost!(bl20, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 6 });
     assert_scaling!(bl20, bl40, { DbOpens: Scaling::Const, FilesHashed: Scaling::Const, SqlStatements: Scaling::Const });
 
     // Diverged feature line `status --json` (after merging main) scales in O(1) DB opens and SQL statements
@@ -508,8 +509,8 @@ fn log_why_and_git_commands_scale_as_o_1_db_opens() {
     let (st_out40, st40) = fx40.layr(&fx40.line("feat"), ["status", "--json"]).measure().unwrap();
     assert_eq!(st_out20.json_value().unwrap()["base_ahead"], 2);
     assert_eq!(st_out40.json_value().unwrap()["base_ahead"], 2);
-    assert_cost!(st20, { ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 28 });
-    assert_cost!(st40, { ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 28 });
+    assert_cost!(st20, { ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 6 });
+    assert_cost!(st40, { ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 6 });
     assert_scaling!(st20, st40, {
         DbOpens: Scaling::Const,
         SqlStatements: Scaling::Const,
@@ -520,14 +521,14 @@ fn log_why_and_git_commands_scale_as_o_1_db_opens() {
     // Mutating git bridge operations keep bounded DB opens and O(1) object writes.
     fs::write(fx20.main.join("counter.txt"), "stashed\n").unwrap();
     let (_, st_push) = fx20.layr(&fx20.main, ["git", "stash", "push", "--json"]).measure().unwrap();
-    assert_cost!(st_push, { DbOpens <= 64, ObjectsWritten <= 6 });
+    assert_cost!(st_push, { DbOpens <= 6, ObjectsWritten <= 6 });
     let (_, st_pop) = fx20.layr(&fx20.main, ["git", "stash", "pop", "--json"]).measure().unwrap();
-    assert_cost!(st_pop, { DbOpens <= 64 });
+    assert_cost!(st_pop, { DbOpens <= 6 });
     fs::write(fx20.main.join("counter.txt"), "v19\n").unwrap();
     let (_, rev_c) = fx20.layr(&fx20.main, ["git", "revert", "@", "--json"]).measure().unwrap();
-    assert_cost!(rev_c, { DbOpens <= 64, ObjectsWritten <= 6 });
+    assert_cost!(rev_c, { DbOpens <= 6, ObjectsWritten <= 6 });
     let (_, cp_c) = fx20.layr(&fx20.main, ["git", "cherry-pick", "@^", "--json"]).measure().unwrap();
-    assert_cost!(cp_c, { DbOpens <= 64, ObjectsWritten <= 6 });
+    assert_cost!(cp_c, { DbOpens <= 6, ObjectsWritten <= 6 });
 }
 
 /// `undo`, `land` (`--preview` and `--rebase --close`), and warm `run --work` obey bounded cost contracts.
@@ -536,9 +537,9 @@ fn undo_land_and_warm_run_work_obey_cost_contracts() {
     let fx = setup_commit_depth("cost-undo-land-run", 5);
 
     let (_, u_log) = fx.layr(&fx.main, ["undo", "--log", "--json"]).measure().unwrap();
-    assert_cost!(u_log, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 10 });
+    assert_cost!(u_log, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 5 });
     let (_, u_do) = fx.layr(&fx.main, ["undo", "--json"]).measure().unwrap();
-    assert_cost!(u_do, { ObjectsWritten == 0, ObjectReads <= 12, DbOpens <= 30 });
+    assert_cost!(u_do, { ObjectsWritten == 0, ObjectReads <= 12, DbOpens <= 6 });
 
     // Same-head checkpoint rollback restores only dirty tracked paths (O(dirty) object reads, not O(tree)).
     let (cp100, s100) = setup_seeded_repo("cost-cp-100", 100);
@@ -571,9 +572,9 @@ fn undo_land_and_warm_run_work_obey_cost_contracts() {
     for line in [&topic, &fx.main] { fx.layr(line, ["status", "--json"]).ok().unwrap(); }
 
     let (_, l_prev) = fx.layr(&topic, ["land", "--preview", "--json"]).measure().unwrap();
-    assert_cost!(l_prev, { ObjectsWritten <= 4, SqlWriteTxns <= 2, DbOpens <= 64 });
+    assert_cost!(l_prev, { ObjectsWritten <= 4, SqlWriteTxns <= 2, DbOpens <= 6 });
     let (_, l_do) = fx.layr(&topic, ["land", "--rebase", "--close", "--json"]).measure().unwrap();
-    assert_cost!(l_do, { ObjectsWritten <= 10, SqlWriteTxns <= 12, DbOpens <= 160 });
+    assert_cost!(l_do, { ObjectsWritten <= 10, SqlWriteTxns <= 9, DbOpens <= 8 });
 
     // Declare a real Cargo cache adapter so `run --work` exercises cold populate + warm slot reuse.
     fs::write(fx.main.join("layr.toml"), "[caches.cargo]\npath = \"target\"\nadapter = \"cargo\"\n").unwrap();
@@ -586,7 +587,7 @@ fn undo_land_and_warm_run_work_obey_cost_contracts() {
         )
         .measure()
         .unwrap();
-    assert_cost!(run_cold, { ObjectsWritten <= 1, ObjectBytesWritten <= 128, BytesHashed <= 1024, DbOpens <= 64 });
+    assert_cost!(run_cold, { ObjectsWritten <= 1, ObjectBytesWritten <= 128, BytesHashed <= 1024, DbOpens <= 16 });
     // A native work slot is reused only where the run's writes can be watched (not on tmpfs).
     if !layr_objects::fsutil::path_has_trusted_ctime(&fx.main) {
         let (cold_out, run_second) = fx
@@ -594,7 +595,7 @@ fn undo_land_and_warm_run_work_obey_cost_contracts() {
             .measure()
             .unwrap();
         assert_eq!(cold_out.stdout.trim(), "cold", "without ctime scope, work slot must stay cold");
-        assert_cost!(run_second, { ObjectsWritten <= 1, ObjectBytesWritten <= 128, BytesHashed <= 1024, DbOpens <= 64 });
+        assert_cost!(run_second, { ObjectsWritten <= 1, ObjectBytesWritten <= 128, BytesHashed <= 1024, DbOpens <= 16 });
         return;
     }
     let (warm_out, run_warm) = fx
@@ -602,7 +603,7 @@ fn undo_land_and_warm_run_work_obey_cost_contracts() {
         .measure()
         .unwrap();
     assert_eq!(warm_out.stdout.trim(), "4099", "warm run --work must reuse 4099-byte target/debug/dep.rlib from work slot");
-    assert_cost!(run_warm, { ObjectsWritten <= 1, ObjectBytesWritten <= 128, BytesHashed <= 1024, CopyFallbackFiles <= 4, CacheMiss == 0, DbOpens <= 64 });
+    assert_cost!(run_warm, { ObjectsWritten <= 1, ObjectBytesWritten <= 128, BytesHashed <= 1024, CopyFallbackFiles <= 4, CacheMiss == 0, DbOpens <= 16 });
 }
 
 /// `layer`, `review`, `release`, `trust`, `daemon`, and `sys` commands obey zero-write read and bounded write budgets.
@@ -611,43 +612,43 @@ fn layer_review_release_trust_daemon_and_sys_obey_cost_contracts() {
     let fx = setup_commit_depth("cost-collab-sys", 3);
 
     let (_, l_list) = fx.layr(&fx.main, ["layer", "list", "--json"]).measure().unwrap();
-    assert_cost!(l_list, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 10 });
+    assert_cost!(l_list, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 5 });
     let (_, l_create) = fx.layr(&fx.main, ["layer", "create", "secret", "--visibility", "private", "--json"]).measure().unwrap();
-    assert_cost!(l_create, { FilesHashed <= 2, ObjectsWritten == 0, DbOpens <= 24 });
+    assert_cost!(l_create, { FilesHashed <= 2, ObjectsWritten == 0, DbOpens <= 8 });
 
     let (open_out, r_open) = fx.layr(&fx.main, ["review", "open", "--title", "demo", "--json"]).measure().unwrap();
-    assert_cost!(r_open, { FilesHashed == 0, DbOpens <= 20 });
+    assert_cost!(r_open, { FilesHashed == 0, DbOpens <= 8 });
     let ch_id = open_out.json_value().unwrap()["id"].as_str().expect("change id").to_string();
     let (_, r_cmt) = fx.layr(&fx.main, ["review", "comment", &ch_id, "--body", "lgtm", "--json"]).measure().unwrap();
-    assert_cost!(r_cmt, { FilesHashed == 0, DbOpens <= 20 });
+    assert_cost!(r_cmt, { FilesHashed == 0, DbOpens <= 8 });
     let (_, r_list) = fx.layr(&fx.main, ["review", "list", "--json"]).measure().unwrap();
-    assert_cost!(r_list, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 12 });
+    assert_cost!(r_list, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 5 });
 
     let art = fx.sb.dir().join("dist.bin");
     fs::write(&art, b"release-bytes").unwrap();
     let (_, rel_c) = fx.layr(&fx.main, ["release", "v0.1.0", art.to_str().unwrap(), "--json"]).measure().unwrap();
-    assert_cost!(rel_c, { FilesHashed == 0, DbOpens <= 24 });
+    assert_cost!(rel_c, { FilesHashed == 0, DbOpens <= 10 });
 
     let (_, t_id) = fx.layr(&fx.main, ["trust", "id", "--json"]).measure().unwrap();
-    assert_cost!(t_id, { DbOpens <= 6, FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0 });
+    assert_cost!(t_id, { DbOpens <= 2, FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0 });
     let (_, t_rem) = fx.layr(&fx.main, ["trust", "remote", "list", "--json"]).measure().unwrap();
-    assert_cost!(t_rem, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 16 });
+    assert_cost!(t_rem, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 5 });
     let (_, t_gate) = fx.layr(&fx.main, ["trust", "gate", "--json"]).measure().unwrap();
-    assert_cost!(t_gate, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 16 });
+    assert_cost!(t_gate, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 5 });
 
     let (_, d_st) = fx.layr(&fx.main, ["daemon", "status", "--json"]).measure_any().unwrap();
-    assert_cost!(d_st, { DbOpens <= 6, FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0 });
+    assert_cost!(d_st, { DbOpens <= 3, FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0 });
 
     let (_, s_ver) = fx.layr(&fx.main, ["sys", "version", "--json"]).measure().unwrap();
-    assert_cost!(s_ver, { DbOpens <= 6, FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0 });
+    assert_cost!(s_ver, { DbOpens <= 3, FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0 });
     let (_, s_stats) = fx.layr(&fx.main, ["sys", "stats", "--json"]).measure().unwrap();
-    assert_cost!(s_stats, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 24 });
+    assert_cost!(s_stats, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 6 });
     let (_, s_sweep) = fx.layr(&fx.main, ["sys", "sweep", "--dry-run", "--json"]).measure().unwrap();
-    assert_cost!(s_sweep, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 24 });
+    assert_cost!(s_sweep, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 6 });
     let (_, s_gc_st) = fx.layr(&fx.main, ["sys", "gc", "--stats", "--json"]).measure().unwrap();
-    assert_cost!(s_gc_st, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 24 });
+    assert_cost!(s_gc_st, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 4 });
     let (_, s_doc) = fx.layr(&fx.main, ["sys", "doctor", "--json"]).measure().unwrap();
-    assert_cost!(s_doc, { ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 40 });
+    assert_cost!(s_doc, { ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 8 });
 }
 
 /// Incremental `push` and no-op `pull` against a local bare Git remote scale in O(1) DB opens.
@@ -669,12 +670,12 @@ fn push_and_pull_incremental_scale_as_o_1_db_opens() {
 
     let (_, push20) = fx20.layr(&fx20.main, ["push", "origin", "--json"]).measure().unwrap();
     let (_, push40) = fx40.layr(&fx40.main, ["push", "origin", "--json"]).measure().unwrap();
-    assert_cost!(push20, { FilesHashed == 0, ObjectsWritten == 0, DbOpens <= 26 });
+    assert_cost!(push20, { FilesHashed == 0, ObjectsWritten == 0, DbOpens <= 6 });
     assert_scaling!(push20, push40, { DbOpens: Scaling::Const, FilesHashed: Scaling::Const });
 
     let (_, pull20) = fx20.layr(&fx20.main, ["pull", "origin", "--json"]).measure().unwrap();
     let (_, pull40) = fx40.layr(&fx40.main, ["pull", "origin", "--json"]).measure().unwrap();
-    assert_cost!(pull20, { FilesHashed == 0, ObjectsWritten == 0, DbOpens <= 26 });
+    assert_cost!(pull20, { FilesHashed == 0, ObjectsWritten == 0, DbOpens <= 8 });
     assert_scaling!(pull20, pull40, { DbOpens: Scaling::Const, FilesHashed: Scaling::Const });
 }
 
@@ -710,7 +711,7 @@ fn mcp_serve_readonly_session_obeys_zero_write_cost_contract() {
         assert!(resp.get("result").is_some(), "expected JSON-RPC result, got: {resp}");
         assert!(resp.get("error").is_none(), "unexpected JSON-RPC error: {resp}");
     }
-    assert_cost!(cost, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 50 });
+    assert_cost!(cost, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 16 });
 }
 
 /// Every visible public top-level CLI command executes a real, non-vacuous runtime cost contract.
@@ -741,18 +742,18 @@ fn every_public_cli_command_executes_a_real_cost_contract() {
     // never skips on filesystems without trusted ctime.
     let fx = setup_commit_depth("cost-matrix-fast", 4);
     let (_, c_fork) = fx.layr(&fx.main, ["fork", "mfeat", "--json"]).measure().unwrap();
-    assert_cost!(c_fork, { ObjectsWritten == 0, DbOpens <= 32 });
+    assert_cost!(c_fork, { ObjectsWritten == 0, DbOpens <= 6 });
     let (_, c_diff) = fx.layr(&fx.main, ["diff", "@^..@", "--stat"]).measure().unwrap();
-    assert_cost!(c_diff, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 16 });
+    assert_cost!(c_diff, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 5 });
     let (_, c_close) = fx.layr(&fx.main, ["close", "mfeat", "--json"]).measure().unwrap();
-    assert_cost!(c_close, { ObjectsWritten == 0, DbOpens <= 32 });
+    assert_cost!(c_close, { ObjectsWritten == 0, DbOpens <= 6 });
     let mcp_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"audit\",\"version\":\"1\"}}}\n\
                    {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"layr_log\",\"arguments\":{\"limit\":2}}}\n";
     let (mcp_out, c_mcp) = fx.layr(&fx.main, ["mcp", "serve"]).stdin(mcp_req).measure().unwrap();
     assert_eq!(mcp_out.stdout.lines().filter(|l| !l.trim().is_empty()).count(), 2);
-    assert_cost!(c_mcp, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 50 });
+    assert_cost!(c_mcp, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 10 });
     let (_, c_cache) = fx.layr(&fx.main, ["cache", "status", "--json"]).measure().unwrap();
-    assert_cost!(c_cache, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 16 });
+    assert_cost!(c_cache, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 5 });
 
     let verified = layr_testkit::cost::finish_cost_audit();
     let missing: Vec<String> = expected.difference(&verified).cloned().collect();
@@ -936,7 +937,7 @@ fn fork_and_land_preserve_warm_build_cache_and_seeded_stat_cache() {
     let (fork1_out, fork1_cost) = fx.layr(&fx.main, ["fork", "feat1", "--json"]).measure().unwrap();
     let fork1_json = fork1_out.json_value().unwrap();
     assert_eq!(fork1_json["caches"]["build"], "exact", "fork1 must adopt exact warm cache: {fork1_json}");
-    assert_cost!(fork1_cost, { FilesHashed == 0, CacheMiss == 0, SqlWriteTxns <= 1 });
+    assert_cost!(fork1_cost, { FilesHashed == 0, CacheMiss == 0, DbOpens <= 6, SqlWriteTxns <= 2 });
     assert_eq!(fs::read(fx.line("feat1").join("out/artifact.bin")).unwrap(), b"warm-v1");
 
     // Seeded `stat_cache` on `feat1` means first `status` hashes 0 files and writes 0 txns.
@@ -956,7 +957,7 @@ fn fork_and_land_preserve_warm_build_cache_and_seeded_stat_cache() {
     let cache_state = fork2_json["caches"]["build"].as_str().unwrap_or("");
     assert!(cache_state == "exact" || cache_state.starts_with("ancestor "), "fork2 must start warm after land: {fork2_json}");
     assert_eq!(fs::read(fx.line("feat2").join("out/artifact.bin")).unwrap(), b"warm-v2", "fork2 must adopt promoted warm-v2 cache");
-    assert_cost!(fork2_cost, { FilesHashed == 0, CacheMiss == 0, SqlWriteTxns <= 2 });
+    assert_cost!(fork2_cost, { FilesHashed == 0, CacheMiss == 0, DbOpens <= 6, SqlWriteTxns <= 2 });
 
     // Mtime-based cache (`cargo` adapter) lowers clean source mtimes during `fork`; verify
     // `stat_cache` custody chain survives `RestoreBatch::lower()` so first `status` hashes 0 files.
@@ -973,8 +974,156 @@ fn fork_and_land_preserve_warm_build_cache_and_seeded_stat_cache() {
         let (fm_out, fm_cost) = fx_m.layr(&fx_m.main, ["fork", "wfeat", "--json"]).measure().unwrap();
         let fm_json = fm_out.json_value().unwrap();
         assert_eq!(fm_json["caches"]["cargo"], "exact", "mtime warm fork must adopt exact cache: {fm_json}");
-        assert_cost!(fm_cost, { FilesHashed == 0, CacheMiss == 0, SqlWriteTxns <= 1 });
+        assert_cost!(fm_cost, { FilesHashed == 0, CacheMiss == 0, DbOpens <= 6, SqlWriteTxns <= 2 });
         let (_, w_st) = fx_m.layr(&fx_m.line("wfeat"), ["status", "--json"]).measure().unwrap();
         assert_cost!(w_st, { FilesHashed == 0, StatCacheHits >= 60, SqlWriteTxns == 0 });
     }
+}
+
+/// Directory-to-symlink swap followed by `undo` restores the tracked directory cleanly even when
+/// the symlink target contains a same-named file, while keeping untracked symlink ancestors refused.
+#[cfg(unix)]
+#[test]
+fn directory_to_symlink_swap_undo_obeys_cost_contract() {
+    use std::os::unix::fs::symlink;
+    let fx = RepoFixture::init("cost-dir-symlink-undo", "demo");
+    fs::create_dir_all(fx.main.join(".vscode/sub")).unwrap();
+    fs::create_dir_all(fx.main.join(".zed")).unwrap();
+    fs::write(fx.main.join(".vscode/extensions.json"), "{\"rec\":[\"a\"]}\n").unwrap();
+    fs::write(fx.main.join(".vscode/sub/nested.json"), "{\"n\":1}\n").unwrap();
+    fs::write(fx.main.join(".zed/extensions.json"), "{\"rec\":[\"z\"]}\n").unwrap();
+    fs::write(fx.main.join(".zed/sub"), "obstructing regular file in target\n").unwrap();
+    fx.layr(&fx.main, ["snap", "-m", "init dirs"]).ok().unwrap();
+
+    fs::remove_dir_all(fx.main.join(".vscode")).unwrap();
+    symlink(".zed", fx.main.join(".vscode")).unwrap();
+    fx.layr(&fx.main, ["snap", "-m", "swap vscode dir to symlink"]).ok().unwrap();
+    assert!(fx.main.join(".vscode").symlink_metadata().unwrap().file_type().is_symlink());
+
+    let (_, u_cost) = fx.layr(&fx.main, ["undo", "--json"]).measure().unwrap();
+    assert_cost!(u_cost, { ObjectsWritten == 0, DbOpens <= 6 });
+    let md = fx.main.join(".vscode").symlink_metadata().unwrap();
+    assert!(md.is_dir() && !md.file_type().is_symlink(), ".vscode must be restored as a real directory");
+    assert_eq!(fs::read_to_string(fx.main.join(".vscode/extensions.json")).unwrap(), "{\"rec\":[\"a\"]}\n");
+    assert_eq!(fs::read_to_string(fx.main.join(".vscode/sub/nested.json")).unwrap(), "{\"n\":1}\n");
+    assert_eq!(fs::read_to_string(fx.main.join(".zed/extensions.json")).unwrap(), "{\"rec\":[\"z\"]}\n");
+    assert_eq!(fs::read_to_string(fx.main.join(".zed/sub")).unwrap(), "obstructing regular file in target\n");
+    assert!(fx.layr(&fx.main, ["status", "--json"]).ok().unwrap().json_value().unwrap()["changes_by_layer"].as_object().unwrap().is_empty());
+    assert!(fx.sb.cmd("git", Some(&fx.main), ["status", "--porcelain"]).ok().unwrap().stdout.trim().is_empty());
+
+    // Untracked symlinked ancestor must still be refused by undo.
+    fs::remove_dir_all(fx.main.join(".vscode")).unwrap();
+    fx.layr(&fx.main, ["snap", "-m", "delete vscode"]).ok().unwrap();
+    symlink(".zed", fx.main.join(".vscode")).unwrap();
+    let refused = fx.layr(&fx.main, ["undo"]).run().unwrap();
+    assert!(!refused.success, "undo through untracked symlink ancestor must be refused");
+}
+
+/// Widening an encrypted layer in `layr.toml` on a feature line isolates sibling lines until
+/// landed on `main`, and `undo` restores both feature and landed `layers.paths_json` cleanly.
+#[test]
+fn feature_line_layer_reroute_isolates_siblings_and_undo_restores_layers() {
+    let fx = RepoFixture::init("cost-reroute-isolation", "demo");
+    if !has_trusted_ctime(&fx) {
+        return;
+    }
+    fs::create_dir_all(fx.main.join("docs/diagrams")).unwrap();
+    fs::write(fx.main.join("docs/diagrams/arch.mmd"), "graph TD; A-->B;\n").unwrap();
+    fx.layr(&fx.main, ["snap", "-m", "init docs"]).ok().unwrap();
+    fx.layr(&fx.main, ["layer", "create", "secrets", "--visibility", "private", "--paths", "secrets/**"]).ok().unwrap();
+    fx.layr(&fx.main, ["snap", "-m", "add secrets layer"]).ok().unwrap();
+
+    fx.layr(&fx.main, ["fork", "other"]).ok().unwrap();
+    fx.layr(&fx.main, ["fork", "rr"]).ok().unwrap();
+    advance_fs_tick(&fx);
+    fx.layr(&fx.line("other"), ["status", "--json"]).ok().unwrap();
+
+    // Partial encrypted snap relying on uncommitted widening on a feature line must be refused.
+    let rr = fx.line("rr");
+    fs::write(rr.join("layr.toml"), "[layers.secrets]\nvisibility = \"private\"\npaths = [\"secrets/**\", \"docs/diagrams/**\"]\n").unwrap();
+    let partial = fx.layr(&rr, ["snap", "--layer", "secrets", "-m", "partial reroute"]).run().unwrap();
+    assert!(!partial.success, "partial encrypted snap relying on uncommitted layr.toml widening must be refused");
+
+    // Full `--allow-mixed` snap on `rr` succeeds and keeps sibling `other` and `main` 100% clean.
+    fx.layr(&rr, ["snap", "--allow-mixed", "-m", "reroute diagrams on rr"]).ok().unwrap();
+    let (other_st, other_cost) = fx.layr(&fx.line("other"), ["status", "--json"]).measure().unwrap();
+    assert!(other_st.json_value().unwrap()["changes_by_layer"].as_object().unwrap().is_empty(), "sibling line polluted: {}", other_st.stdout);
+    assert_cost!(other_cost, { FilesHashed == 0, SqlWriteTxns == 0, DbOpens <= 6 });
+    assert!(fx.layr(&fx.main, ["status", "--json"]).ok().unwrap().json_value().unwrap()["changes_by_layer"].as_object().unwrap().is_empty());
+
+    // Undo on `rr` restores `rr` cleanly; all lines stay clean.
+    fx.layr(&rr, ["undo", "--json"]).ok().unwrap();
+    for dir in [&rr, &fx.line("other"), &fx.main] {
+        assert!(fx.layr(dir, ["status", "--json"]).ok().unwrap().json_value().unwrap()["changes_by_layer"].as_object().unwrap().is_empty(), "dirty after rr undo: {}", dir.display());
+    }
+
+    // Re-apply widening on `rr`, land onto `main` (syncs global `layers.paths_json`), then verify
+    // zero-leak undo guard refuses when a sibling holds an uncommitted secret under `docs/diagrams/`.
+    fs::write(rr.join("layr.toml"), "[layers.secrets]\nvisibility = \"private\"\npaths = [\"secrets/**\", \"docs/diagrams/**\"]\n").unwrap();
+    fx.layr(&rr, ["snap", "--allow-mixed", "-m", "reroute for land"]).ok().unwrap();
+    fx.layr(&rr, ["land", "--json"]).ok().unwrap();
+    let leak_file = fx.line("other").join("docs/diagrams/uncommitted-secret.mmd");
+    fs::write(&leak_file, "SECRET\n").unwrap();
+    let refused_undo = fx.layr(&fx.main, ["undo"]).run().unwrap();
+    assert!(!refused_undo.success, "undo narrowing encrypted layer with uncommitted sibling secret must be refused");
+    fs::remove_file(&leak_file).unwrap();
+
+    // Once the uncommitted secret is removed, undo succeeds and restores `layers.paths_json`.
+    fx.layr(&fx.main, ["undo", "--json"]).ok().unwrap();
+    for dir in [&fx.line("other"), &fx.main] {
+        assert!(fx.layr(dir, ["status", "--json"]).ok().unwrap().json_value().unwrap()["changes_by_layer"].as_object().unwrap().is_empty(), "dirty after land undo: {}", dir.display());
+    }
+}
+
+/// Multi-level Cargo workspace globs (`members = ["crates/*/*"]`) keep per-unit input floors so
+/// temp+rename edits (`sed -i`), rebuild, `cache save`, `land`, and post-land `fork` compile 0 units.
+#[test]
+fn nested_cargo_workspace_glob_cache_promotion_rebuilds_zero_units() {
+    let fx = RepoFixture::init("cost-cargo-nested-glob", "demo");
+    if !has_trusted_ctime(&fx)
+        || !std::process::Command::new("cargo").arg("--version").output().is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    fs::create_dir_all(fx.main.join("crates/domain/core_a/src")).unwrap();
+    fs::create_dir_all(fx.main.join("crates/app/bin_b/src")).unwrap();
+    fs::write(fx.main.join("layr.toml"), "[caches.cargo]\npath = \"target\"\nadapter = \"cargo\"\n").unwrap();
+    fs::write(fx.main.join("Cargo.toml"), "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*/*\"]\n").unwrap();
+    fs::write(fx.main.join("crates/domain/core_a/Cargo.toml"), "[package]\nname = \"core_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    fs::write(fx.main.join("crates/domain/core_a/src/lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+    fs::write(fx.main.join("crates/app/bin_b/Cargo.toml"), "[package]\nname = \"bin_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncore_a = { path = \"../../domain/core_a\" }\n").unwrap();
+    fs::write(fx.main.join("crates/app/bin_b/src/main.rs"), "fn main() { println!(\"{}\", core_a::v()); }\n").unwrap();
+    fx.sb.cmd("cargo", Some(&fx.main), ["generate-lockfile", "--offline"]).ok().unwrap();
+    fx.layr(&fx.main, ["snap", "-m", "init nested cargo workspace"]).ok().unwrap();
+
+    fx.sb.cmd("cargo", Some(&fx.main), ["check", "--offline", "--workspace"]).ok().unwrap();
+    fx.layr(&fx.main, ["cache", "save", "cargo", "--json"]).ok().unwrap();
+
+    // Fork feature line, edit via temp+rename (`sed -i` pattern), rebuild, snap, save cache, land.
+    let (f1_out, f1_cost) = fx.layr(&fx.main, ["fork", "f1", "--json"]).measure().unwrap();
+    assert_eq!(f1_out.json_value().unwrap()["caches"]["cargo"], "exact");
+    assert_cost!(f1_cost, { FilesHashed == 0, CacheMiss == 0, DbOpens <= 6, SqlWriteTxns <= 2 });
+    let f1 = fx.line("f1");
+    let lib_rs = f1.join("crates/domain/core_a/src/lib.rs");
+    let tmp = f1.join("crates/domain/core_a/src/.lib.rs.tmp");
+    fs::write(&tmp, "pub fn v() -> u32 { 2 }\n").unwrap();
+    fs::rename(&tmp, &lib_rs).unwrap();
+    fx.sb.cmd("cargo", Some(&f1), ["check", "--offline", "--workspace"]).ok().unwrap();
+    fx.layr(&f1, ["snap", "-m", "bump core_a"]).ok().unwrap();
+    fx.layr(&f1, ["cache", "save", "cargo", "--json"]).ok().unwrap();
+    fx.layr(&f1, ["land", "--close", "--json"]).ok().unwrap();
+
+    // Post-land fork must adopt the exact promoted cache and rebuild 0 Cargo units!
+    let (post_out, post_cost) = fx.layr(&fx.main, ["fork", "post", "--json"]).measure().unwrap();
+    assert_eq!(post_out.json_value().unwrap()["caches"]["cargo"], "exact");
+    assert_cost!(post_cost, { FilesHashed == 0, CacheMiss == 0, DbOpens <= 6, SqlWriteTxns <= 2 });
+    let post = fx.line("post");
+    let check = fx.sb.cmd("cargo", Some(&post), ["check", "-v", "--offline", "--workspace"]).ok().unwrap();
+    let rebuilt: Vec<&str> = check.stderr.lines().filter(|l| {
+        let t = l.trim_start();
+        t.starts_with("Compiling ") || t.starts_with("Checking ")
+    }).collect();
+    assert!(rebuilt.is_empty(), "post-land fork must rebuild 0 units, got: {rebuilt:?}\nstderr:\n{}", check.stderr);
+    let (_, st_cost) = fx.layr(&post, ["status", "--json"]).measure().unwrap();
+    assert_cost!(st_cost, { FilesHashed == 0, SqlWriteTxns == 0, DbOpens <= 6 });
 }

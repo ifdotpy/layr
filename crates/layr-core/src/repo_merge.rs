@@ -571,14 +571,15 @@ impl Repo {
     }
 
     fn diff_and_check_main_transition(
-        &self, line: &LineRecord, old_oid: Option<&str>, new_oid: Option<&str>,
+        &self, line: &LineRecord, old_oid: Option<&str>, new_oid: Option<&str>, router_override: Option<&LayerRouter>,
     ) -> Result<Vec<(String, Option<GitTreeLeaf>, Option<GitTreeLeaf>)>> {
         let tree_of = |oid: Option<&str>| oid.map(|o| {
             let c = self.get_commit(o)?.ok_or_else(|| anyhow!("commit '{o}' not found"))?;
             GitOid::from_hex(&c.tree_id)
         }).transpose();
         let (old_tree, new_tree) = (tree_of(old_oid)?, tree_of(new_oid)?);
-        let router = self.list_layers().ok().and_then(|ls| LayerRouter::from_layers(&ls).ok());
+        let owned_router = if router_override.is_none() { self.list_layers().ok().and_then(|ls| LayerRouter::from_layers(&ls).ok()) } else { None };
+        let router = router_override.or(owned_router.as_ref());
         let root = Path::new(&line.path);
         if old_oid != new_oid {
             let pending = self.read_pending_workspace_json(&line.name)?.and(new_oid);
@@ -601,7 +602,10 @@ impl Repo {
             let of = ol.as_ref()?;
             nl.as_ref().is_none_or(|nf| !of.is_gitlink() && nf.is_gitlink()).then(|| (rel.clone(), of.clone()))
         }).collect();
-        let deleted_paths: BTreeSet<&str> = deleted_map.keys().map(String::as_str).collect();
+        let deleted_paths: BTreeSet<&str> = deleted_map.keys()
+            .filter(|k| !self.is_managed_cache_symlink(&root.join(k)))
+            .map(String::as_str)
+            .collect();
         for rel in &deleted_paths { Self::ensure_ancestors_traversable(root, rel, &deleted_paths)?; }
         for (rel, ol, nl) in &diff {
             let dst = root.join(rel);
@@ -612,6 +616,7 @@ impl Repo {
             if self.is_managed_cache_symlink(&dst) { continue; }
             match (ol, nl) {
                 (None, Some(nf)) => {
+                    if Self::has_deleted_ancestor(rel, &deleted_paths) { continue; }
                     let Ok(md) = dst.symlink_metadata() else { continue };
                     if Self::disk_matches_tree_leaf(&dst, nf)
                         || (md.is_dir() && !md.file_type().is_symlink() && Self::dir_entries_all_in(root, &dst, &deleted_paths)?)
@@ -633,7 +638,11 @@ impl Repo {
     }
 
     pub(crate) fn check_main_entries_transition_safe(&self, line: &LineRecord, old_oid: Option<&str>, new_oid: Option<&str>) -> Result<()> {
-        self.diff_and_check_main_transition(line, old_oid, new_oid).map(|_| ())
+        self.diff_and_check_main_transition(line, old_oid, new_oid, None).map(|_| ())
+    }
+
+    pub(crate) fn check_main_entries_transition_safe_with_router(&self, line: &LineRecord, old_oid: Option<&str>, new_oid: Option<&str>, router: Option<&LayerRouter>) -> Result<()> {
+        self.diff_and_check_main_transition(line, old_oid, new_oid, router).map(|_| ())
     }
 
     /// Apply a pre-validated list of `(rel, old, new)` Git leaf transitions: deletions first, then writes.
@@ -664,7 +673,7 @@ impl Repo {
 
     pub(crate) fn sync_main_entries_fast(&self, line: &LineRecord, old_oid: Option<&str>, new_oid: Option<&str>) -> Result<()> {
         fs::create_dir_all(&line.path)?;
-        let owned = self.diff_and_check_main_transition(line, old_oid, new_oid)?;
+        let owned = self.diff_and_check_main_transition(line, old_oid, new_oid, None)?;
         let refs: Vec<_> = owned.iter().map(|(r, o, n)| (r.as_str(), o.as_ref(), n.as_ref())).collect();
         self.apply_git_diff(line, &refs)
     }

@@ -376,48 +376,8 @@ impl CacheManager {
             }
         }
 
-        let (mut removed_orphan_line_dirs, mut removed_orphan_line_bytes) = (0usize, 0u64);
-        if let Some(canon_caches) = repo.validated_caches_root() {
-            let referenced = repo.referenced_cache_scopes(dry_run)?;
-            let now = SystemTime::now();
-            for entry in fs::read_dir(&canon_caches).into_iter().flatten().flatten() {
-                let path = entry.path();
-                let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-                if !meta.is_dir() { continue; }
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name == "_unpacked" || name.starts_with('.') || name.starts_with("run-") || referenced.contains(&name) {
-                    continue;
-                }
-                if !grace.is_zero()
-                    && !meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= grace)
-                {
-                    continue;
-                }
-                let Ok(canon_target) = fs::canonicalize(&path) else { continue };
-                if canon_target.parent() != Some(canon_caches.as_path()) || layr_core::dir_contains_project_db(&canon_target) {
-                    continue;
-                }
-                if dry_run {
-                    removed_orphan_line_dirs += 1;
-                    removed_orphan_line_bytes += dir_disk_usage(&canon_target);
-                    continue;
-                }
-                // Serialize against concurrent `layr fork --attach` by acquiring the line's
-                // workspace lock non-blockingly and re-checking DB reachability under that lock.
-                let Ok(_line_lock) = repo.try_lock_line_workspace(&name) else {
-                    in_use_skipped.push(format!("caches/{name}"));
-                    continue;
-                };
-                if repo.get_line(&name)?.is_some() || repo.referenced_cache_scopes(false)?.contains(&name) {
-                    continue;
-                }
-                let bytes = dir_disk_usage(&canon_target);
-                if remove_path_any(&canon_target).is_ok() {
-                    removed_orphan_line_dirs += 1;
-                    removed_orphan_line_bytes += bytes;
-                }
-            }
-        }
+        let (removed_orphan_line_dirs, removed_orphan_line_bytes) =
+            sweep_orphan_line_cache_dirs(repo, grace, dry_run, &mut in_use_skipped)?;
 
         let (removed_orphan_work_slots, removed_orphan_work_slot_bytes) =
             sweep_orphan_work_slots(repo, &plan.active_storage_keys, dry_run, true, &mut in_use_skipped)?;
@@ -449,4 +409,51 @@ impl CacheManager {
             in_use_skipped,
         })
     }
+}
+
+pub(crate) fn sweep_orphan_line_cache_dirs(
+    repo: &Repo, grace: Duration, dry_run: bool, in_use_skipped: &mut Vec<String>,
+) -> Result<(usize, u64)> {
+    let (mut removed_dirs, mut freed_bytes) = (0usize, 0u64);
+    let Some(canon_caches) = repo.validated_caches_root() else { return Ok((0, 0)); };
+    let referenced = repo.referenced_cache_scopes(dry_run)?;
+    let now = SystemTime::now();
+    for entry in fs::read_dir(&canon_caches).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if !meta.is_dir() { continue; }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "_unpacked" || name.starts_with('.') || name.starts_with("run-") || referenced.contains(&name) {
+            continue;
+        }
+        if !grace.is_zero()
+            && !meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= grace)
+        {
+            continue;
+        }
+        let Ok(canon_target) = fs::canonicalize(&path) else { continue };
+        if canon_target.parent() != Some(canon_caches.as_path()) || layr_core::dir_contains_project_db(&canon_target) {
+            continue;
+        }
+        if dry_run {
+            removed_dirs += 1;
+            freed_bytes += dir_disk_usage(&canon_target);
+            continue;
+        }
+        // Serialize against concurrent `layr fork` / `layr line new` using only the line lock file
+        // (preserving canonical lock order `line lock -> archive-move.lock` without taking `snapshot_barrier`).
+        let Ok(_line_lock) = repo.try_lock_line_file(&name) else {
+            in_use_skipped.push(format!("caches/{name}"));
+            continue;
+        };
+        if repo.get_line(&name)?.is_some() || repo.referenced_cache_scopes(false)?.contains(&name) {
+            continue;
+        }
+        let bytes = dir_disk_usage(&canon_target);
+        if remove_path_any(&canon_target).is_ok() {
+            removed_dirs += 1;
+            freed_bytes += bytes;
+        }
+    }
+    Ok((removed_dirs, freed_bytes))
 }

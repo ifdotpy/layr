@@ -1059,7 +1059,7 @@ mod index_fast_path_tests {
         let dg = std::env::temp_dir().join(format!("layr2-idx-test-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
         fs::create_dir_all(&dg).unwrap();
         let idx = dg.join("index");
-        let no_gitlinks = || crate::git_index::read_git_index(&dg).is_some_and(|d| !d.has_gitlinks && !d.has_unmerged);
+        let no_gitlinks = || crate::git_index::read_git_index(&dg).is_some_and(|d| !d.entries.iter().any(|e| e.is_gitlink()) && !d.has_unmerged);
         fs::write(&idx, build_v2_index(&[(0o100644, "a.txt")], &[(b"TREE", b"")])).unwrap();
         assert!(no_gitlinks());
         fs::write(&idx, build_v2_index(&[(0o160000, "sub")], &[])).unwrap();

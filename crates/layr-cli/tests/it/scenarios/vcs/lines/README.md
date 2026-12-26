@@ -29,8 +29,10 @@
 | `cost_contracts` | `clean_merge_scales_as_o_changed_not_o_tree` | Clean 3-way `merge` scales in O(changed) objects and transactions, independent of tree size |
 | `cost_contracts` | `clean_status_reads_zero_file_contents_after_stat_cache_warm` | Clean `status` on a warmed workspace reads zero file contents and writes zero objects or txns. |
 | `cost_contracts` | `diff_working_and_rev_scale_as_o_changed_not_o_tree` | Clean `diff`, 1-file dirty `diff`, and revision `diff @^..@` scale as O(dirty/changed), not O(tree). |
+| `cost_contracts` | `directory_to_symlink_swap_undo_obeys_cost_contract` | Directory-to-symlink swap followed by `undo` restores the tracked directory cleanly even when |
 | `cost_contracts` | `dirty_status_scales_as_o_dirty_not_o_tree` | Dirty `status` with 1 modified file hashes O(1) files as tree size doubles (100 -> 200). |
 | `cost_contracts` | `every_public_cli_command_executes_a_real_cost_contract` | Every visible public top-level CLI command executes a real, non-vacuous runtime cost contract. |
+| `cost_contracts` | `feature_line_layer_reroute_isolates_siblings_and_undo_restores_layers` | Widening an encrypted layer in `layr.toml` on a feature line isolates sibling lines until |
 | `cost_contracts` | `fork_and_close_scale_as_o_1_db_work_with_zero_hashing` | `fork` and `close` do zero content hashing on a warmed workspace, O(1) SQL write transactions, |
 | `cost_contracts` | `fork_and_land_preserve_warm_build_cache_and_seeded_stat_cache` | Cache warmth contract: `fork` adopts a warm build cache + seeded `stat_cache` with zero |
 | `cost_contracts` | `fork_from_line_reuses_warm_stat_cache` | `fork --from-line` reuses the source line's warm `stat_cache` for pre/post source checks and |
@@ -39,6 +41,7 @@
 | `cost_contracts` | `log_why_and_git_commands_scale_as_o_1_db_opens` | `log` (default, `--path`, `-S`), `why`, and `git` (`show`, `blame`, `stash`, `revert`, `cherry-pick`) scale in O(1) DB opens. |
 | `cost_contracts` | `mcp_serve_readonly_session_obeys_zero_write_cost_contract` | `mcp serve` read-only JSON-RPC session executes with zero hashing, zero object writes, and zero SQL write txns. |
 | `cost_contracts` | `measure_places_cost_out_before_double_dash_and_rejects_non_layr_cmd` | `--cost-out` is injected before subcommands and `--` so child arguments never swallow it, |
+| `cost_contracts` | `nested_cargo_workspace_glob_cache_promotion_rebuilds_zero_units` | Multi-level Cargo workspace globs (`members = ["crates/*/*"]`) keep per-unit input floors so |
 | `cost_contracts` | `new_checkpoint_snap_and_status_path_obey_cost_contracts` | `new`, checkpoint `snap` (no `-m`), and `status <path>` obey bounded zero-leak cost contracts. |
 | `cost_contracts` | `noop_snap_and_amend_obey_cost_contracts_and_golden` | Clean no-op `snap` writes zero objects/txns, and `snap --amend` after 1 edit hashes O(1) files. |
 | `cost_contracts` | `push_and_pull_incremental_scale_as_o_1_db_opens` | Incremental `push` and no-op `pull` against a local bare Git remote scale in O(1) DB opens. |

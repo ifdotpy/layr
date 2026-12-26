@@ -163,42 +163,27 @@ fn fuse_is_usable() -> bool {
     })
 }
 
-#[cfg(target_os = "linux")]
-fn dir_is_btrfs(dir: &Path) -> bool {
-    let Ok(cpath) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else {
-        return false;
-    };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn statfs_dir(dir: &Path) -> Option<libc::statfs> {
+    let cpath = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
     let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: `cpath` is NUL-terminated and `stat` is valid writable memory.
-    if unsafe { libc::statfs(cpath.as_ptr(), &mut stat) } != 0 {
-        return false;
-    }
-    stat.f_type as i64 == layr_objects::fsutil::BTRFS_SUPER_MAGIC
+    (unsafe { libc::statfs(cpath.as_ptr(), &mut stat) } == 0).then_some(stat)
 }
 
-#[cfg(not(target_os = "linux"))]
-fn dir_is_btrfs(_dir: &Path) -> bool {
-    false
+#[cfg(target_os = "linux")]
+fn dir_is_btrfs(dir: &Path) -> bool {
+    statfs_dir(dir).is_some_and(|s| s.f_type as i64 == layr_objects::fsutil::BTRFS_SUPER_MAGIC)
 }
+#[cfg(not(target_os = "linux"))]
+fn dir_is_btrfs(_dir: &Path) -> bool { false }
 
 #[cfg(target_os = "macos")]
 fn dir_is_apfs(dir: &Path) -> bool {
-    let Ok(cpath) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else {
-        return false;
-    };
-    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `cpath` is NUL-terminated and `stat` is valid writable memory.
-    if unsafe { libc::statfs(cpath.as_ptr(), &mut stat) } != 0 {
-        return false;
-    }
-    let name = unsafe { std::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr()) };
-    name.to_str() == Ok("apfs")
+    statfs_dir(dir).is_some_and(|s| unsafe { std::ffi::CStr::from_ptr(s.f_fstypename.as_ptr()) }.to_str() == Ok("apfs"))
 }
-
 #[cfg(not(target_os = "macos"))]
-fn dir_is_apfs(_dir: &Path) -> bool {
-    false
-}
+fn dir_is_apfs(_dir: &Path) -> bool { false }
 
 /// Map a lowercase backend token to `Backend`.
 #[macro_export]

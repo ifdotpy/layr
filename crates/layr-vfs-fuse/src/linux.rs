@@ -1378,32 +1378,24 @@ fn target_row_matches(rows: &[MountRow], target_id: u64, target: &Path, dev: u64
 }
 
 fn detach_layr_mounts_inner(point: &Path, dev: u64, key: &str, dead: bool) -> Result<()> {
+    let check_owned = |rows: &[MountRow], ctx: &str| -> Result<bool> {
+        match family_state(rows, dev, key) {
+            MountOwnership::Detached => Ok(false),
+            MountOwnership::Ambiguous => Err(anyhow!("refusing to detach {}: mount ownership {ctx}", point.display())),
+            MountOwnership::Owned => Ok(true),
+        }
+    };
     let initial = mountinfo::read().context("read /proc/self/mountinfo")?;
     let max_passes = initial.iter().filter(|r| r.is_layr(dev, key)).count().saturating_add(2);
     let mut rows = initial;
     for _ in 0..max_passes {
-        match family_state(&rows, dev, key) {
-            MountOwnership::Detached => return Ok(()),
-            MountOwnership::Ambiguous => {
-                return Err(anyhow!(
-                    "refusing to detach {}: mount ownership is ambiguous or overmounted",
-                    point.display()
-                ));
-            }
-            MountOwnership::Owned => {}
-        }
+        if !check_owned(&rows, "is ambiguous or overmounted")? { return Ok(()); }
         // Detach bind/propagated aliases first so the primary mount remains live if an alias fails.
-        let chosen = rows
-            .iter()
-            .rfind(|r| r.is_layr(dev, key) && r.mount_point != point)
-            .or_else(|| rows.iter().rfind(|r| r.is_layr(dev, key)))
-            .unwrap();
+        let chosen = rows.iter().rfind(|r| r.is_layr(dev, key) && r.mount_point != point)
+            .or_else(|| rows.iter().rfind(|r| r.is_layr(dev, key))).unwrap();
         let (target_id, target) = (chosen.mount_id, chosen.mount_point.clone());
         if !verify_target_visible(&target, dev, dead) {
-            return Err(anyhow!(
-                "refusing to detach {}: visible mount identity did not match",
-                target.display()
-            ));
+            return Err(anyhow!("refusing to detach {}: visible mount identity did not match", target.display()));
         }
         let mut last_err = String::new();
         let flags = rustix::mount::UnmountFlags::DETACH | rustix::mount::UnmountFlags::NOFOLLOW;
@@ -1412,24 +1404,10 @@ fn detach_layr_mounts_inner(point: &Path, dev: u64, key: &str, dead: bool) -> Re
             // Re-verify mountinfo ownership and visible identity immediately before EACH helper.
             for bin in ["fusermount3", "fusermount"] {
                 rows = mountinfo::read().context("re-read /proc/self/mountinfo")?;
-                match family_state(&rows, dev, key) {
-                    MountOwnership::Detached => return Ok(()),
-                    MountOwnership::Ambiguous => {
-                        return Err(anyhow!(
-                            "refusing to detach {}: mount ownership became ambiguous before fallback",
-                            target.display()
-                        ));
-                    }
-                    MountOwnership::Owned => {}
-                }
-                if !target_row_matches(&rows, target_id, &target, dev, key) {
-                    break;
-                }
+                if !check_owned(&rows, "became ambiguous before fallback")? { return Ok(()); }
+                if !target_row_matches(&rows, target_id, &target, dev, key) { break; }
                 if !verify_target_visible(&target, dev, dead) {
-                    return Err(anyhow!(
-                        "refusing to detach {}: visible mount identity changed before fallback",
-                        target.display()
-                    ));
+                    return Err(anyhow!("refusing to detach {}: visible mount identity changed before fallback", target.display()));
                 }
                 match run_cmd_bounded(bin, &args, Duration::from_secs(3)) {
                     Ok(()) => break,
@@ -1442,9 +1420,7 @@ fn detach_layr_mounts_inner(point: &Path, dev: u64, key: &str, dead: bool) -> Re
             }
         }
         rows = mountinfo::read().context("re-read /proc/self/mountinfo")?;
-        if family_state(&rows, dev, key) == MountOwnership::Detached {
-            return Ok(());
-        }
+        if family_state(&rows, dev, key) == MountOwnership::Detached { return Ok(()); }
         if target_row_matches(&rows, target_id, &target, dev, key) {
             if last_err.is_empty() {
                 last_err = "detach succeeded but mount remained active".to_string();
