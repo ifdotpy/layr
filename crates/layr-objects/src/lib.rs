@@ -9,7 +9,7 @@ pub mod pack;
 pub mod pool;
 pub mod reflink;
 
-pub use crypto::{unwrap_layer_key, wrap_layer_key, LayerKey, WrappedLayerKey};
+pub use crypto::{decode_b64_array, unwrap_layer_key, wrap_layer_key, LayerKey, WrappedLayerKey};
 pub use git_codec::{
     decode_git_commit, decode_git_tree, decode_loose_git, encode_git_commit, encode_git_tree,
     encode_loose_git, find_git_tree_entry, git_hash, git_tree_entries, hash_git_blob_file,
@@ -468,6 +468,53 @@ mod tests {
         let rep2 = pool.sweep_unreferenced(&HashSet::new(), &HashSet::new(), Duration::ZERO).unwrap();
         assert!(rep2.deleted_objects >= 1);
         assert!(!pool.has_blob(&b1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_keeps_objects_written_or_deduped_after_mark_cutoff() {
+        let dir = std::env::temp_dir().join(format!("layr-gc-cutoff-{}-{}", std::process::id(), rand::random::<u32>()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pool = ObjectPool::open(&dir).unwrap();
+
+        let old_blob = pool.put_blob(b"old-blob-to-reuse-0001").unwrap();
+        let old_git = pool.put_git_object(GitObjKind::Blob, b"old-git-to-reuse-0001").unwrap();
+        let dead_blob = pool.put_blob(b"truly-dead-blob-0002").unwrap();
+        let packed_blob = pool.put_blob(b"packed-blob-reused-after-mark-0003").unwrap();
+        let p2 = pool.put_blob(b"packed-blob-extra-padding-0004").unwrap();
+        pool.compact_loose_raw_blobs(&HashSet::from([packed_blob, p2]), 1024 * 1024, 2).unwrap();
+
+        // Take mark cutoff BEFORE re-referencing old_blob, old_git, and packed_blob.
+        let cutoff = pool.fs_clock_cutoff(Duration::ZERO).unwrap();
+        let plan = pool.plan_sweep_unreferenced_at(&HashSet::new(), &HashSet::new(), cutoff, Duration::ZERO, true, true).unwrap();
+        assert!(plan.dead_blobs.iter().any(|(id, _, _)| id == &old_blob));
+        assert!(plan.dead_blobs.iter().any(|(id, _, _)| id == &dead_blob));
+        assert!(plan.dead_git.iter().any(|(id, _, _)| id == &old_git));
+
+        // Dedupe re-writes after mark cutoff must refresh mtime (>= cutoff) on loose AND packed objects.
+        assert_eq!(pool.put_blob(b"old-blob-to-reuse-0001").unwrap(), old_blob);
+        assert_eq!(pool.put_git_object(GitObjKind::Blob, b"old-git-to-reuse-0001").unwrap(), old_git);
+        assert_eq!(pool.put_blob(b"packed-blob-reused-after-mark-0003").unwrap(), packed_blob);
+
+        // Execute unlink directly against the ORIGINAL pre-reuse plan (simulating concurrent post-plan reuse).
+        let threshold = cutoff.checked_sub(Duration::ZERO);
+        let (d1, _, _) = pool.unlink_dead_batched(plan.dead_blobs, threshold, &HashSet::new()).unwrap();
+        let (d2, _, _) = pool.unlink_dead_batched(plan.dead_git, threshold, &HashSet::new()).unwrap();
+        assert_eq!((d1, d2), (1, 0), "only untouched dead_blob should be unlinked");
+        let (_, pack_cands) = pool.plan_gc_packs_at(&HashSet::new(), cutoff, Duration::ZERO);
+        assert!(pack_cands.is_empty(), "touched pack must not be planned as stale");
+
+        assert!(pool.has_blob(&old_blob), "reused loose blob must survive post-mark unlink");
+        assert!(pool.has_git(&old_git), "reused git object must survive post-mark unlink");
+        assert!(pool.has_blob(&packed_blob), "reused packed blob must survive pack GC");
+        assert!(!pool.has_blob(&dead_blob), "untouched dead blob must be removed");
+
+        // Stale pack index: if another process removes a packfile, put_blob must reload & write a loose blob.
+        let pool_stale = ObjectPool::open(&dir).unwrap();
+        assert!(pool_stale.has_blob(&packed_blob));
+        for e in std::fs::read_dir(dir.join("packs")).unwrap().flatten() { let _ = std::fs::remove_file(e.path()); }
+        assert_eq!(pool_stale.put_blob(b"packed-blob-reused-after-mark-0003").unwrap(), packed_blob);
+        assert!(ObjectPool::open(&dir).unwrap().has_blob(&packed_blob), "stale pack dedupe must fall back to loose write");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

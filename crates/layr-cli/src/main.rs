@@ -125,7 +125,7 @@ enum Cmd {
         #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET, hide_short_help = true, help_heading = "Advanced")]
         socket: PathBuf,
     },
-    /// Commit code (`-m`), save 1ms checkpoint (no msg), or snapshot `--artifact`
+    /// Commit code (`-m`), save 1ms checkpoint (`--checkpoint`), or snapshot `--artifact`
     #[command(visible_alias = "commit")]
     Snap(cmd_surface::SnapOptions),
     /// Workspace status & overlaps (pass `<paths...>` for sibling radar + path notes)
@@ -270,7 +270,7 @@ Global
         #[arg(long)]
         fetch_only: bool,
     },
-    /// Push to remote (`git://` zero-leak, `peer://`, `s3://`, `oci://`)
+    /// Push to remote (`git://` zero-leak, `peer://`, `s3://`; or `oci://... --from <dir>`)
     Push(cmd_surface::PushOptions),
 
     // =========================================================================
@@ -416,8 +416,6 @@ Global
 #[derive(clap::Args, Debug)]
 struct CommentArgs {
     target_id: String,
-    #[arg(long, default_value = "change")]
-    target_kind: String,
     #[arg(long)]
     body: String,
 }
@@ -425,8 +423,6 @@ struct CommentArgs {
 #[derive(clap::Args, Debug)]
 struct AttachArgs {
     target_id: String,
-    #[arg(long, default_value = "change")]
-    target_kind: String,
     #[arg(long)]
     file: PathBuf,
     #[arg(long, default_value = "")]
@@ -470,7 +466,7 @@ enum ReviewCmd {
         #[arg(long, default_value = "")]
         body: String,
     },
-    /// Attach a signed comment to a change or commit
+    /// Attach a signed comment to a change
     Comment(CommentArgs),
     /// Attach a signed file/screenshot blob to a change or commit
     Attach(AttachArgs),
@@ -1336,10 +1332,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             let name = name.ok_or_else(|| anyhow::anyhow!("specify a workspace name: `layr close <name>`"))?;
             cmd_vcs::cmd_line_delete(&ctx, name, force, reason.as_deref(), expect_tip.as_deref())?;
         }
-        Cmd::Snap(opts) => {
-            warn_deprecated_sweep(&ctx, opts.sweep);
-            cmd_surface::cmd_snap(&ctx, opts)?
-        }
+        Cmd::Snap(opts) => cmd_surface::cmd_snap(&ctx, opts)?,
         Cmd::Status { all_overlaps, paths } => cmd_vcs::cmd_status(&ctx, paths, all_overlaps)?,
         Cmd::Diff(opts) => {
             let body = opts.render(&ctx, false)?;
@@ -1416,8 +1409,8 @@ fn run_cli(cli: Cli) -> Result<i32> {
             Some(ReviewCmd::RequestChanges { change_id, body }) => {
                 cmd_collab::cmd_review(&ctx, change_id, "request-changes".into(), body)?
             }
-            Some(ReviewCmd::Comment(a)) => cmd_collab::cmd_comment(&ctx, a.target_kind, a.target_id, a.body)?,
-            Some(ReviewCmd::Attach(a)) => cmd_collab::cmd_screenshot(&ctx, a.target_kind, a.target_id, a.file, a.caption)?,
+            Some(ReviewCmd::Comment(a)) => cmd_collab::cmd_comment(&ctx, a.target_id, a.body)?,
+            Some(ReviewCmd::Attach(a)) => cmd_collab::cmd_screenshot(&ctx, a.target_id, a.file, a.caption)?,
             None => {
                 let cid = change_id.ok_or_else(|| {
                     anyhow::anyhow!("specify a subcommand (`layr review open|ls|approve|comment|attach`)")
@@ -1622,8 +1615,8 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 peers,
             } => cmd_collab::cmd_queue_run(&ctx, speculative, max_parallel, peers)?,
         },
-        Cmd::Comment(a) => cmd_collab::cmd_comment(&ctx, a.target_kind, a.target_id, a.body)?,
-        Cmd::Screenshot(a) => cmd_collab::cmd_screenshot(&ctx, a.target_kind, a.target_id, a.file, a.caption)?,
+        Cmd::Comment(a) => cmd_collab::cmd_comment(&ctx, a.target_id, a.body)?,
+        Cmd::Screenshot(a) => cmd_collab::cmd_screenshot(&ctx, a.target_id, a.file, a.caption)?,
         Cmd::Node { sub } => match sub {
             NodeCmd::Serve(n) => cmd_node::cmd_node_serve(&ctx, n)?,
             NodeCmd::Mount(m) => cmd_node::cmd_node_mount(&ctx, m)?,

@@ -19,21 +19,12 @@ pub const CONFLICT_END: &str = ">>>>>>> theirs";
 
 /// Detect whether file content (UTF-8 or binary) still carries unresolved Layr/Git conflict markers.
 pub fn contains_conflict_markers(bytes: &[u8]) -> bool {
-    let (mut has_start, mut has_mid, mut has_end) = (false, false, false);
-    for raw_line in bytes.split(|&b| b == b'\n') {
-        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        if line.starts_with(b"<<<<<<< ") {
-            has_start = true;
-        } else if line == b"=======" {
-            has_mid = true;
-        } else if line.starts_with(b">>>>>>> ") {
-            has_end = true;
-        }
-        if has_start && has_mid && has_end {
-            return true;
-        }
-    }
-    false
+    let any_line = |pred: fn(&[u8]) -> bool| {
+        bytes.split(|&b| b == b'\n').any(|raw| pred(raw.strip_suffix(b"\r").unwrap_or(raw)))
+    };
+    any_line(|l| l.starts_with(b"<<<<<<< "))
+        && any_line(|l| l == b"=======")
+        && any_line(|l| l.starts_with(b">>>>>>> "))
 }
 
 /// Three-way merge of UTF-8 text (or binary fallback). Never aborts: unresolved
@@ -89,97 +80,65 @@ fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8], union: bool) -> (MergeOut
     let ours_hunks = line_edits(&base_lines, &ours_lines);
     let theirs_hunks = line_edits(&base_lines, &theirs_lines);
 
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<&str> = Vec::new();
     let mut has_conflicts = false;
     let mut base_pos = 0usize;
-    let mut oi = 0usize;
-    let mut ti = 0usize;
 
-    let emit_hunk = |h: &Hunk, base_pos: &mut usize, out: &mut Vec<String>| {
-        emit_range(&base_lines, *base_pos, h.base_start, out);
-        out.extend(h.replacement.iter().cloned());
-        *base_pos = h.base_end;
-    };
-
-    while oi < ours_hunks.len() || ti < theirs_hunks.len() {
-        let next_o = ours_hunks.get(oi);
-        let next_t = theirs_hunks.get(ti);
-
-        match (next_o, next_t) {
-            (Some(oh), Some(th)) => {
-                // Non-overlapping: ours strictly before theirs
-                if oh.base_end <= th.base_start && !(oh.base_start == oh.base_end && oh.base_start == th.base_start) {
-                    emit_hunk(oh, &mut base_pos, &mut out);
-                    oi += 1;
-                } else if th.base_end <= oh.base_start && !(th.base_start == th.base_end && th.base_start == oh.base_start) {
-                    emit_hunk(th, &mut base_pos, &mut out);
-                    ti += 1;
-                } else if oh == th {
-                    emit_hunk(oh, &mut base_pos, &mut out);
-                    oi += 1;
-                    ti += 1;
+    let (mut ours_rem, mut theirs_rem) = (ours_hunks.as_slice(), theirs_hunks.as_slice());
+    while let (Some((oh, o_tail)), Some((th, t_tail))) = (ours_rem.split_first(), theirs_rem.split_first()) {
+        if oh == th {
+            emit_hunk(&base_lines, oh, &mut base_pos, &mut out);
+            (ours_rem, theirs_rem) = (o_tail, t_tail);
+        } else if oh.precedes(th) {
+            emit_hunk(&base_lines, oh, &mut base_pos, &mut out);
+            ours_rem = o_tail;
+        } else if th.precedes(oh) {
+            emit_hunk(&base_lines, th, &mut base_pos, &mut out);
+            theirs_rem = t_tail;
+        } else {
+            let span_start = oh.base_start.min(th.base_start);
+            let mut span_end = oh.base_end.max(th.base_end);
+            let (mut o_span, mut t_span) = (vec![oh], vec![th]);
+            (ours_rem, theirs_rem) = (o_tail, t_tail);
+            loop {
+                if let Some(h) = pop_touching(&mut ours_rem, span_end) {
+                    span_end = span_end.max(h.base_end);
+                    o_span.push(h);
+                } else if let Some(h) = pop_touching(&mut theirs_rem, span_end) {
+                    span_end = span_end.max(h.base_end);
+                    t_span.push(h);
                 } else {
-                    // Overlapping conflict span: coalesce all overlapping hunks
-                    let span_start = oh.base_start.min(th.base_start);
-                    let mut span_end = oh.base_end.max(th.base_end);
-                    let o_start_idx = oi;
-                    let t_start_idx = ti;
-                    oi += 1;
-                    ti += 1;
-                    loop {
-                        let mut grew = false;
-                        while oi < ours_hunks.len() && ours_hunks[oi].base_start <= span_end {
-                            span_end = span_end.max(ours_hunks[oi].base_end);
-                            oi += 1;
-                            grew = true;
-                        }
-                        while ti < theirs_hunks.len() && theirs_hunks[ti].base_start <= span_end {
-                            span_end = span_end.max(theirs_hunks[ti].base_end);
-                            ti += 1;
-                            grew = true;
-                        }
-                        if !grew {
-                            break;
-                        }
-                    }
-
-                    emit_range(&base_lines, base_pos, span_start, &mut out);
-                    let ours_span = apply_hunks_in_span(&base_lines, span_start, span_end, &ours_hunks[o_start_idx..oi]);
-                    let theirs_span = apply_hunks_in_span(&base_lines, span_start, span_end, &theirs_hunks[t_start_idx..ti]);
-                    if ours_span == theirs_span {
-                        out.extend(ours_span);
-                    } else if union && span_start == span_end {
-                        union_regions += 1;
-                        out.extend(ours_span);
-                        out.extend(theirs_span);
-                    } else {
-                        has_conflicts = true;
-                        out.push(CONFLICT_START.to_string());
-                        out.extend(ours_span);
-                        out.push(CONFLICT_BASE.to_string());
-                        for l in &base_lines[span_start..span_end] {
-                            out.push((*l).to_string());
-                        }
-                        out.push(CONFLICT_MID.to_string());
-                        out.extend(theirs_span);
-                        out.push(CONFLICT_END.to_string());
-                    }
-                    base_pos = span_end;
+                    break;
                 }
             }
-            (Some(oh), None) => {
-                emit_hunk(oh, &mut base_pos, &mut out);
-                oi += 1;
+
+            out.extend_from_slice(&base_lines[base_pos..span_start]);
+            let ours_span = apply_hunks_in_span(&base_lines, span_start, span_end, &o_span);
+            let theirs_span = apply_hunks_in_span(&base_lines, span_start, span_end, &t_span);
+            if ours_span == theirs_span {
+                out.extend(ours_span);
+            } else if union && span_start == span_end {
+                union_regions += 1;
+                out.extend(ours_span);
+                out.extend(theirs_span);
+            } else {
+                has_conflicts = true;
+                out.push(CONFLICT_START);
+                out.extend(ours_span);
+                out.push(CONFLICT_BASE);
+                out.extend_from_slice(&base_lines[span_start..span_end]);
+                out.push(CONFLICT_MID);
+                out.extend(theirs_span);
+                out.push(CONFLICT_END);
             }
-            (None, Some(th)) => {
-                emit_hunk(th, &mut base_pos, &mut out);
-                ti += 1;
-            }
-            (None, None) => break,
+            base_pos = span_end;
         }
     }
+    for h in ours_rem.iter().chain(theirs_rem) {
+        emit_hunk(&base_lines, h, &mut base_pos, &mut out);
+    }
 
-    emit_range(&base_lines, base_pos, base_lines.len(), &mut out);
+    out.extend_from_slice(&base_lines[base_pos..]);
     let mut joined = out.join("\n");
     if !joined.is_empty() && (o_str.ends_with('\n') || t_str.ends_with('\n')) {
         joined.push('\n');
@@ -195,7 +154,6 @@ pub fn extract_conflict_hunks(path: &str, bytes: &[u8]) -> Vec<ConflictHunk> {
     };
     let lines: Vec<&str> = text.lines().collect();
     let mut hunks = Vec::new();
-    let mut i = 0usize;
     let cap_line = |s: &str| -> String {
         if s.len() <= 400 {
             s.to_string()
@@ -203,125 +161,104 @@ pub fn extract_conflict_hunks(path: &str, bytes: &[u8]) -> Vec<ConflictHunk> {
             format!("{}…", &s[..s.floor_char_boundary(400)])
         }
     };
-    while i < lines.len() {
-        if lines[i].starts_with("<<<<<<< ") {
-            let start_idx = i;
-            let before_start = start_idx.saturating_sub(2);
-            let before: Vec<String> = lines[before_start..start_idx]
+    let mut iter = lines.iter().copied().enumerate();
+    while let Some((start_idx, line)) = iter.next() {
+        if !line.starts_with("<<<<<<< ") {
+            continue;
+        }
+        let before: Vec<String> = lines[start_idx.saturating_sub(2)..start_idx]
+            .iter()
+            .map(|s| cap_line(s))
+            .collect();
+        let (mut ours, mut base, mut theirs) = (Vec::new(), Vec::new(), Vec::new());
+        enum Section { Ours, Base, Theirs }
+        let mut sec = Section::Ours;
+        let mut end_idx = None;
+        for (idx, l) in iter.by_ref() {
+            if l.starts_with("||||||| ") {
+                sec = Section::Base;
+            } else if l == "=======" {
+                sec = Section::Theirs;
+            } else if l.starts_with(">>>>>>> ") {
+                end_idx = Some(idx);
+                break;
+            } else {
+                match sec {
+                    Section::Ours => ours.push(cap_line(l)),
+                    Section::Base => base.push(cap_line(l)),
+                    Section::Theirs => theirs.push(cap_line(l)),
+                }
+            }
+        }
+        if let Some(end_idx) = end_idx {
+            let after: Vec<String> = lines[end_idx + 1..]
                 .iter()
+                .take(2)
+                .take_while(|l| !l.starts_with("<<<<<<< "))
                 .map(|s| cap_line(s))
                 .collect();
-            i += 1;
-            let mut ours = Vec::new();
-            let mut base = Vec::new();
-            let mut theirs = Vec::new();
-            enum Section {
-                Ours,
-                Base,
-                Theirs,
-            }
-            let mut sec = Section::Ours;
-            let mut closed = false;
-            while i < lines.len() {
-                let l = lines[i];
-                if l.starts_with("||||||| ") {
-                    sec = Section::Base;
-                } else if l == "=======" {
-                    sec = Section::Theirs;
-                } else if l.starts_with(">>>>>>> ") {
-                    i += 1;
-                    closed = true;
-                    break;
-                } else {
-                    match sec {
-                        Section::Ours => ours.push(cap_line(l)),
-                        Section::Base => base.push(cap_line(l)),
-                        Section::Theirs => theirs.push(cap_line(l)),
-                    }
-                }
-                i += 1;
-            }
-            if closed {
-                let after_end = (i + 2).min(lines.len());
-                let after: Vec<String> = lines[i..after_end]
-                    .iter()
-                    .take_while(|l| !l.starts_with("<<<<<<< "))
-                    .map(|s| cap_line(s))
-                    .collect();
-                hunks.push(ConflictHunk {
-                    path: path.to_string(),
-                    line: start_idx + 1,
-                    before,
-                    ours,
-                    base,
-                    theirs,
-                    after,
-                });
-            }
-        } else {
-            i += 1;
+            hunks.push(ConflictHunk {
+                path: path.to_string(),
+                line: start_idx + 1,
+                before,
+                ours,
+                base,
+                theirs,
+                after,
+            });
         }
     }
     hunks
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Hunk {
+struct Hunk<'s, 'l> {
     base_start: usize,
     base_end: usize,
-    replacement: Vec<String>,
+    replacement: &'s [&'l str],
 }
 
-fn line_edits(base: &[&str], side: &[&str]) -> Vec<Hunk> {
+impl Hunk<'_, '_> {
+    fn precedes(&self, other: &Hunk<'_, '_>) -> bool {
+        self.base_start < other.base_start && self.base_end <= other.base_start
+    }
+}
+
+fn emit_hunk<'l>(base: &[&'l str], h: &Hunk<'_, 'l>, base_pos: &mut usize, out: &mut Vec<&'l str>) {
+    out.extend_from_slice(&base[*base_pos..h.base_start]);
+    out.extend_from_slice(h.replacement);
+    *base_pos = h.base_end;
+}
+
+fn pop_touching<'a, 's, 'l>(side: &mut &'a [Hunk<'s, 'l>], end: usize) -> Option<&'a Hunk<'s, 'l>> {
+    let (h, rest) = side.split_first()?;
+    if h.base_start > end {
+        return None;
+    }
+    *side = rest;
+    Some(h)
+}
+
+fn line_edits<'s, 'l>(base: &[&str], side: &'s [&'l str]) -> Vec<Hunk<'s, 'l>> {
     let diff = TextDiff::from_slices(base, side);
-    let mut hunks = Vec::new();
-    for op in diff.ops() {
-        use similar::DiffOp;
-        match *op {
-            DiffOp::Equal { .. } => {}
-            DiffOp::Delete { old_index, old_len, .. } => {
-                hunks.push(Hunk {
-                    base_start: old_index,
-                    base_end: old_index + old_len,
-                    replacement: Vec::new(),
-                });
-            }
-            DiffOp::Insert { old_index, new_index, new_len } => {
-                hunks.push(Hunk {
-                    base_start: old_index,
-                    base_end: old_index,
-                    replacement: side[new_index..new_index + new_len].iter().map(|s| (*s).to_string()).collect(),
-                });
-            }
-            DiffOp::Replace { old_index, old_len, new_index, new_len } => {
-                hunks.push(Hunk {
-                    base_start: old_index,
-                    base_end: old_index + old_len,
-                    replacement: side[new_index..new_index + new_len].iter().map(|s| (*s).to_string()).collect(),
-                });
-            }
-        }
-    }
-    hunks
+    diff.ops()
+        .iter()
+        .filter(|op| op.tag() != similar::DiffTag::Equal)
+        .map(|op| {
+            let old = op.old_range();
+            let new = op.new_range();
+            Hunk { base_start: old.start, base_end: old.end, replacement: &side[new] }
+        })
+        .collect()
 }
 
-fn emit_range(base: &[&str], from: usize, to: usize, out: &mut Vec<String>) {
-    if from < to {
-        for l in &base[from..to] {
-            out.push((*l).to_string());
-        }
-    }
-}
-
-fn apply_hunks_in_span(base: &[&str], start: usize, end: usize, hunks: &[Hunk]) -> Vec<String> {
+fn apply_hunks_in_span<'l>(base: &[&'l str], start: usize, end: usize, hunks: &[&Hunk<'_, 'l>]) -> Vec<&'l str> {
     let mut out = Vec::new();
     let mut cur = start;
     for h in hunks {
-        emit_range(base, cur, h.base_start, &mut out);
-        out.extend(h.replacement.iter().cloned());
-        cur = h.base_end;
+        emit_hunk(base, h, &mut cur, &mut out);
     }
-    emit_range(base, cur, end, &mut out);
+    out.extend_from_slice(&base[cur..end]);
     out
 }
 
@@ -390,24 +327,26 @@ impl Diff {
         }
         let (mut adds, mut dels) = (0, 0);
         let mut binary = false;
-        if !same_bytes && let (Ok(x), Ok(y)) = (std::str::from_utf8(&a), std::str::from_utf8(&b))
-            && !x.contains('\0') && !y.contains('\0')
-        {
-            let script = TextDiff::from_lines(x, y);
-            if !self.skip_stat {
-                for op in script.ops().iter().filter(|op| op.tag() != similar::DiffTag::Equal) {
-                    adds += op.new_range().len();
-                    dels += op.old_range().len();
+        if !same_bytes {
+            if let (Ok(x), Ok(y)) = (std::str::from_utf8(&a), std::str::from_utf8(&b))
+                && !x.contains('\0') && !y.contains('\0')
+            {
+                let script = TextDiff::from_lines(x, y);
+                if !self.skip_stat {
+                    for op in script.ops().iter().filter(|op| op.tag() != similar::DiffTag::Equal) {
+                        adds += op.new_range().len();
+                        dels += op.old_range().len();
+                    }
                 }
-            }
-            if !self.summary || !self.skip_ranges {
-                for hunk in script.unified_diff().iter_hunks() {
-                    emit(&hunk.header(), &hunk, false);
+                if !self.summary || !self.skip_ranges {
+                    for hunk in script.unified_diff().iter_hunks() {
+                        emit(&hunk.header(), &hunk, false);
+                    }
                 }
+            } else {
+                binary = true;
+                emit(&":bin", &format_args!("Binary files a/{name} and b/{name} differ\n"), true);
             }
-        } else if !same_bytes {
-            binary = true;
-            emit(&":bin", &format_args!("Binary files a/{name} and b/{name} differ\n"), true);
         }
         if !self.skip_ranges { self.ranges.push('\n'); }
         if !self.skip_stat {
@@ -439,7 +378,9 @@ mod tests {
         let stats = render(Diff::new(true, None).summaries(true, false));
         let compact = render(Diff::new(true, None).summaries(false, true));
         let first = render(Diff::new(false, Some(1)).summaries(false, false));
+        let sel_stat = render(Diff::new(false, Some(1)).summaries(true, false));
         assert_eq!(stats.stat, full.stat);
+        assert_eq!(sel_stat.stat, full.stat);
         assert!(stats.patch.is_empty() && stats.ranges.is_empty());
         assert_eq!(compact.ranges, full.ranges);
         assert!(compact.patch.is_empty() && compact.stat.is_empty());
@@ -593,5 +534,73 @@ mod tests {
         let mac_ours = b"single! {\n    fn a() {}\n}\n";
         let mac_theirs = b"single! {\n    fn b() {}\n}\n";
         assert!(merge_3way_for_path(Some("src/mac.rs"), mac_base, mac_ours, mac_theirs).has_conflicts);
+    }
+
+    #[test]
+    fn conflict_markers_hunk_extraction_merge_edges_and_diff_golden() {
+        // Incomplete marker sets must return false; full CRLF marker set returns true.
+        assert!(!contains_conflict_markers(b"<<<<<<< ours\n=======\n"));
+        assert!(!contains_conflict_markers(b"<<<<<<< ours\n>>>>>>> theirs\n"));
+        assert!(!contains_conflict_markers(b"=======\n>>>>>>> theirs\n"));
+        assert!(contains_conflict_markers(b"<<<<<<< ours\r\nfoo\r\n=======\r\nbar\r\n>>>>>>> theirs\r\n"));
+
+        // Merge edges: both-side disjoint edits in both orders, chained overlap, identical edits, empty output.
+        let m1 = merge_3way(b"1\n2\n3\n4\n", b"1a\n2\n3\n4\n", b"1\n2\n3\n4b\n");
+        assert!(!m1.has_conflicts && m1.content == b"1a\n2\n3\n4b\n");
+        let m2 = merge_3way(b"1\n2\n3\n4\n", b"1\n2\n3\n4b\n", b"1a\n2\n3\n4\n");
+        assert!(!m2.has_conflicts && m2.content == b"1a\n2\n3\n4b\n");
+        let m_empty = merge_3way(b"a\nb\n", b"b\n", b"a\n");
+        assert!(!m_empty.has_conflicts && m_empty.content.is_empty());
+        let m_chain = merge_3way(
+            b"a\nb\nc\nd\ne\n",
+            b"A1\nA2\nc\nD1\ne\n",
+            b"a\nB1\nB2\nd\nE1\n",
+        );
+        assert!(m_chain.has_conflicts);
+        let chain_hunks = extract_conflict_hunks("chain.txt", &m_chain.content);
+        assert_eq!(chain_hunks.len(), 1);
+        assert_eq!(chain_hunks[0].base, vec!["a", "b", "c", "d", "e"]);
+
+        // Hunk extraction golden: leading context, 2 adjacent conflicts, >400-byte multibyte cap, unclosed tail.
+        let long_utf8 = format!("{}é{}", "x".repeat(399), "y".repeat(20));
+        let doc = format!(
+            "ctx0\nctx1\nctx2\n\
+             <<<<<<< ours\n{long_utf8}\n||||||| base\nb1\n=======\nt1\n>>>>>>> theirs\n\
+             <<<<<<< ours\no2\n=======\nt2\n>>>>>>> theirs\n\
+             after1\nafter2\nafter3\n\
+             <<<<<<< unclosed\ndangling\n"
+        );
+        let hunks = extract_conflict_hunks("f.txt", doc.as_bytes());
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(hunks[0].line, 4);
+        assert_eq!(hunks[0].before, vec!["ctx1", "ctx2"]);
+        assert!(hunks[0].ours[0].ends_with('…') && hunks[0].ours[0].len() <= 403);
+        assert_eq!(hunks[0].base, vec!["b1"]);
+        assert_eq!(hunks[0].theirs, vec!["t1"]);
+        assert!(hunks[0].after.is_empty(), "adjacent conflict stops trailing context");
+        assert_eq!(hunks[1].line, 11);
+        assert_eq!(hunks[1].ours, vec!["o2"]);
+        assert_eq!(hunks[1].theirs, vec!["t2"]);
+        assert_eq!(hunks[1].after, vec!["after1", "after2"]);
+        assert!(extract_conflict_hunks("bin", b"\xff\xfe").is_empty());
+
+        // Exact Diff::file golden covering unchanged skip, text edit, mode-only, mode+edit, binary, and control-char path.
+        let mut d = Diff::default();
+        d.file("same.txt", Some((b"x\n".to_vec(), 0o100644)), Some((b"x\n".to_vec(), 0o100644)));
+        d.file("edit.txt", Some((b"a\nb\n".to_vec(), 0o100644)), Some((b"a\nc\nd\n".to_vec(), 0o100644)));
+        d.file("chmod.sh", Some((b"#!/bin/sh\n".to_vec(), 0o100644)), Some((b"#!/bin/sh\n".to_vec(), 0o100755)));
+        d.file("both.sh", Some((b"old\n".to_vec(), 0o100644)), Some((b"new\n".to_vec(), 0o100755)));
+        d.file("img.bin", Some((b"\x00\x01".to_vec(), 0o100644)), Some((b"\x00\x02".to_vec(), 0o100644)));
+        d.file("bad\tname", None, Some((b"hi\n".to_vec(), 0o100644)));
+        assert_eq!(d.files, 5);
+        assert_eq!(d.stat, "edit.txt | +2 -1\nchmod.sh | +0 -0\nboth.sh | +1 -1\nimg.bin | Bin\n\"bad\\tname\" | +1 -0\n");
+        assert!(d.ranges.contains("chmod.sh 2:mode\n"), "{}", d.ranges);
+        assert!(d.ranges.contains("both.sh 3:mode 4@@ -1 +1 @@\n"), "{}", d.ranges);
+        assert!(d.ranges.contains("img.bin 5:bin\n"), "{}", d.ranges);
+        assert!(d.patch.contains("# mode 100644 -> 100755\n"));
+        assert!(d.patch.contains("Binary files a/img.bin and b/img.bin differ\n"));
+        assert!(d.patch.contains("--- a/\"bad\\tname\"\n+++ b/\"bad\\tname\"\n"));
+        assert_eq!(d.id().len(), 16);
+        assert!(unified_diff("u.txt", b"old\n", b"new\n").contains("-old\n+new\n"));
     }
 }

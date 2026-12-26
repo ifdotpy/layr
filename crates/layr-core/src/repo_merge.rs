@@ -520,6 +520,7 @@ impl Repo {
     ) -> Result<MergeResult> {
         let mut line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
         self.ensure_line_clean_for_tree_op(line_name, op_verb)?;
+        let ws_lock = self.lock_line_workspace(line_name)?;
         let head_oid = line.layer_heads.get("main").cloned().ok_or_else(|| anyhow!("line '{line_name}' has no commits"))?;
         let head_c = self.get_commit(&head_oid)?.ok_or_else(|| anyhow!("commit '{head_oid}' not found"))?;
         let old_heads = line.layer_heads.clone();
@@ -555,7 +556,7 @@ impl Repo {
         self.set_commit_conflict_paths(&rec.oid, &conflicted)?;
         if let Some(ref_name) = &line.attached_ref { self.ensure_ref_admits_commit(ref_name, &rec.oid)?; }
         line.layer_heads.insert("main".to_string(), rec.oid.clone());
-        self.apply_line_main_head_with_op(&line, &old_heads, &rec.oid, op_kind, op_summary)?;
+        self.apply_line_main_head_with_op(&line, &old_heads, &rec.oid, op_kind, op_summary, ws_lock)?;
         Ok(MergeResult {
             commit_oid: rec.oid, base_oid: Some(head_oid), has_conflicts,
             conflicted_paths: conflicted, conflict_hunks, auto_resolved_paths, union_merged, dropped_commits: Vec::new(),

@@ -204,9 +204,7 @@ fn plan_reachable_entries(
 fn validated_unpacked_root(repo: &Repo) -> Option<std::path::PathBuf> {
     let caches = repo.validated_caches_root()?;
     let root = caches.join("_unpacked");
-    fs::symlink_metadata(&root)
-        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-        .then_some(root)
+    fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir()).then_some(root)
 }
 
 fn probe_leased_unpacked_trees(repo: &Repo, dry_run: bool) -> Result<HashSet<String>> {
@@ -215,7 +213,7 @@ fn probe_leased_unpacked_trees(repo: &Repo, dry_run: bool) -> Result<HashSet<Str
     for e in fs::read_dir(&unpacked_root).into_iter().flatten().flatten() {
         let fname = e.file_name().to_string_lossy().into_owned();
         if !fname.starts_with(".tmp-")
-            && e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir())
+            && e.file_type().is_ok_and(|ft| ft.is_dir())
             && probe_unpacked_lock_noncreating(repo, &fname, dry_run)?
         {
             leased.insert(fname);
@@ -228,11 +226,12 @@ fn sweep_orphan_work_slots(
     repo: &Repo,
     active_storage_keys: &HashSet<String>,
     dry_run: bool,
+    count_bytes: bool,
     in_use_skipped: &mut Vec<String>,
 ) -> Result<(usize, u64)> {
     let Some(caches) = repo.validated_caches_root() else { return Ok((0, 0)); };
     let slots_root = caches.join(layr_core::WORK_SLOTS_DIR);
-    if !fs::symlink_metadata(&slots_root).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+    if !fs::symlink_metadata(&slots_root).is_ok_and(|m| m.is_dir()) {
         return Ok((0, 0));
     }
     let list_locks = |dir: &Path| {
@@ -244,7 +243,7 @@ fn sweep_orphan_work_slots(
     let (mut removed, mut freed) = (0usize, 0u64);
     for store in fs::read_dir(&slots_root).into_iter().flatten().flatten() {
         let key = store.file_name().to_string_lossy().into_owned();
-        if active_storage_keys.contains(&key) || !store.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()) {
+        if active_storage_keys.contains(&key) || !store.file_type().is_ok_and(|ft| ft.is_dir()) {
             continue;
         }
         let Some(listed) = list_locks(&store.path()) else { continue };
@@ -258,9 +257,9 @@ fn sweep_orphan_work_slots(
                     use std::os::unix::fs::OpenOptionsExt;
                     opts.custom_flags(libc::O_NOFOLLOW);
                 }
-                match opts.open(p) {
-                    Ok(f) => !f.metadata().is_ok_and(|m| m.is_file()) || f.try_lock_shared().is_err(),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                match layr_objects::fsutil::opt_io(opts.open(p)) {
+                    Ok(Some(f)) => !f.metadata().is_ok_and(|m| m.is_file()) || f.try_lock_shared().is_err(),
+                    Ok(None) => false,
                     Err(_) => true,
                 }
             });
@@ -296,7 +295,7 @@ fn sweep_orphan_work_slots(
         if repo.list_lines_with_archived()?.iter().any(|l| l.storage_key() == key || l.name == key) {
             continue;
         }
-        let bytes = dir_disk_usage(&store.path());
+        let bytes = if count_bytes { dir_disk_usage(&store.path()) } else { 0 };
         // Release open `.lock` file handles on Windows before removing the directory so
         // `remove_dir_all` does not fail with `ERROR_SHARING_VIOLATION`.
         #[cfg(not(unix))]
@@ -312,6 +311,17 @@ fn sweep_orphan_work_slots(
 }
 
 impl CacheManager {
+    /// Prune `.work-slots/<storage_key>` directories belonging to closed/deleted lines.
+    pub fn sweep_orphan_work_slots(repo: &Repo, dry_run: bool) -> Result<usize> {
+        let active: HashSet<String> = repo
+            .list_lines_with_archived()?
+            .into_iter()
+            .flat_map(|l| [l.storage_key().to_owned(), l.name])
+            .collect();
+        let mut skipped = Vec::new();
+        Ok(sweep_orphan_work_slots(repo, &active, dry_run, false, &mut skipped)?.0)
+    }
+
     /// Ownership and reachability-based cache GC.
     ///
     /// Keeps every cache reachable from any active line, `main`'s immediate parent commit (1-step
@@ -389,7 +399,7 @@ impl CacheManager {
             for entry in fs::read_dir(&canon_caches).into_iter().flatten().flatten() {
                 let path = entry.path();
                 let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-                if meta.file_type().is_symlink() || !meta.is_dir() { continue; }
+                if !meta.is_dir() { continue; }
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if name == "_unpacked" || name.starts_with('.') || name.starts_with("run-") || referenced.contains(&name) {
                     continue;
@@ -426,7 +436,7 @@ impl CacheManager {
         }
 
         let (removed_orphan_work_slots, removed_orphan_work_slot_bytes) =
-            sweep_orphan_work_slots(repo, &plan.active_storage_keys, dry_run, &mut in_use_skipped)?;
+            sweep_orphan_work_slots(repo, &plan.active_storage_keys, dry_run, true, &mut in_use_skipped)?;
 
         // Immediate disk bytes reclaimed right now (without double-counting `evicted_cache_bytes`,
         // which reports unreferenced pool bytes eligible for `layr sys gc`).

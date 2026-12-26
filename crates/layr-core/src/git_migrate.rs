@@ -105,8 +105,7 @@ impl Repo {
         let gate = repo.git_migration_gate()?;
         gate.lock()?;
         let _moves = repo.lock_archive_moves()?;
-        let barrier = Self::snapshot_barrier(home)?;
-        barrier.lock_shared()?;
+        let _barrier = repo.pool.lock_gc_shared()?;
         let inventory = repo.db.read_snapshot(|db| {
             let locked = Snapshot::read(root, db)?;
             ensure!(locked.names() == names, "active lines changed, rerun migration");

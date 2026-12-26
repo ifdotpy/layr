@@ -8,7 +8,7 @@
 //!   `save`, `goto`, `reset`, `switch_base`, compaction, and daemon restarts.
 //! - Atomic `temp + sync_data + rename` compaction.
 
-use crate::types::{VfsError, VfsResult};
+use crate::types::{VfsError, VfsResult as Result};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -129,6 +129,7 @@ pub enum JournalOp {
 }
 
 /// Append-only binary journal tracking write offset purely in memory.
+#[derive(Debug)]
 pub struct MetadataJournal {
     path: PathBuf,
     file: File,
@@ -140,20 +141,10 @@ pub struct MetadataJournal {
     torn: bool,
 }
 
-impl std::fmt::Debug for MetadataJournal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MetadataJournal")
-            .field("path", &self.path)
-            .field("offset", &self.offset)
-            .field("record_count", &self.record_count)
-            .finish()
-    }
-}
-
 impl MetadataJournal {
     /// Open or create `path`, replay all valid CRC32-verified frames, and position
     /// the write handle at the exact end of the last valid frame.
-    pub fn open_and_replay(path: impl AsRef<Path>) -> VfsResult<(Self, Vec<JournalOp>)> {
+    pub fn open_and_replay(path: impl AsRef<Path>) -> Result<(Self, Vec<JournalOp>)> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -165,14 +156,12 @@ impl MetadataJournal {
         if path.is_file() {
             let mut raw = Vec::new();
             File::open(&path)?.read_to_end(&mut raw)?;
-            if raw.len() >= JOURNAL_MAGIC.len() && &raw[..8] == JOURNAL_MAGIC {
-                let (decoded, end_pos) = decode_frames(&raw[8..]);
+            if let Some(body) = raw.strip_prefix(JOURNAL_MAGIC) {
+                let (decoded, end_pos) = decode_frames(body);
                 ops = decoded;
-                valid_end = 8u64.saturating_add(end_pos as u64);
-            } else if raw.is_empty() {
-                valid_end = 0;
+                valid_end = (JOURNAL_MAGIC.len() as u64).saturating_add(end_pos as u64);
             } else {
-                // Corrupt header: reset cleanly rather than panicking.
+                // Empty or corrupt header: reset cleanly rather than panicking.
                 valid_end = 0;
             }
         } else {
@@ -214,7 +203,7 @@ impl MetadataJournal {
 
     /// Recovery needs at least one valid record. Inspect only the first frame,
     /// without replaying or repairing the live journal.
-    pub fn has_records(path: &Path) -> VfsResult<bool> {
+    pub fn has_records(path: &Path) -> Result<bool> {
         let mut file = File::open(path)?;
         let mut header = [0; 16];
         file.read_exact(&mut header)?;
@@ -227,25 +216,25 @@ impl MetadataJournal {
 
     /// Read and decode all CRC-valid frames from an existing `journal.bin` WITHOUT modifying or
     /// truncating the file (fail-closed on I/O errors or corrupt headers).
-    pub fn read_ops(path: &Path) -> VfsResult<Vec<JournalOp>> {
+    pub fn read_ops(path: &Path) -> Result<Vec<JournalOp>> {
         Self::read_existing(path, false)
     }
 
     /// A valid prefix is sufficient for replay, but cannot prove that
     /// deleting an offline workspace is safe.
-    pub fn read_complete_ops(path: &Path) -> VfsResult<Vec<JournalOp>> {
+    pub fn read_complete_ops(path: &Path) -> Result<Vec<JournalOp>> {
         Self::read_existing(path, true)
     }
 
-    fn read_existing(path: &Path, require_complete: bool) -> VfsResult<Vec<JournalOp>> {
+    fn read_existing(path: &Path, require_complete: bool) -> Result<Vec<JournalOp>> {
         let mut raw = Vec::new();
         File::open(path)?.read_to_end(&mut raw)?;
         if raw.is_empty() { return Ok(Vec::new()); }
-        if raw.len() < JOURNAL_MAGIC.len() || &raw[..8] != JOURNAL_MAGIC {
+        let Some(body) = raw.strip_prefix(JOURNAL_MAGIC) else {
             return Err(VfsError::Io(format!("corrupt journal header in {}", path.display())));
-        }
-        let (ops, valid) = decode_frames(&raw[8..]);
-        if require_complete && valid != raw.len() - 8 {
+        };
+        let (ops, valid) = decode_frames(body);
+        if require_complete && valid != body.len() {
             return Err(VfsError::Io(format!("incomplete journal in {}", path.display())));
         }
         Ok(ops)
@@ -257,7 +246,7 @@ impl MetadataJournal {
     }
 
     /// Append one `JournalOp` in `O(1)` without calling `fstat`. Fails closed while torn.
-    pub fn append(&mut self, op: &JournalOp) -> VfsResult<u64> {
+    pub fn append(&mut self, op: &JournalOp) -> Result<u64> {
         if self.torn {
             return Err(VfsError::Io(format!("journal {} ends in a torn frame (remount the line to compact and recover)", self.path.display())));
         }
@@ -272,7 +261,7 @@ impl MetadataJournal {
         Ok(self.offset)
     }
 
-    pub fn sync(&mut self) -> VfsResult<()> {
+    pub fn sync(&mut self) -> Result<()> {
         self.file.flush()?;
         self.file.sync_data()?;
         Ok(())
@@ -291,7 +280,7 @@ impl MetadataJournal {
     }
 
     /// Atomic `temp + sync_data + rename` journal compaction.
-    pub fn compact(&mut self, ops: &[JournalOp]) -> VfsResult<()> {
+    pub fn compact(&mut self, ops: &[JournalOp]) -> Result<()> {
         let parent = self
             .path
             .parent()
@@ -305,7 +294,7 @@ impl MetadataJournal {
 
         let mut total_bytes = JOURNAL_MAGIC.len() as u64;
         let mut tmp = OpenOptions::new().create_new(true).read(true).write(true).open(&tmp_path)?;
-        let res = (|| -> VfsResult<()> {
+        let res = (|| -> Result<()> {
             tmp.write_all(JOURNAL_MAGIC)?;
             for op in ops {
                 let payload = encode_op(op);
@@ -554,9 +543,26 @@ mod tests {
         assert_eq!(replayed, ops);
         assert_eq!(MetadataJournal::read_complete_ops(&path).unwrap(), ops);
 
-        // Compact down to just ManagedLink + Truncate
+        // Bad header fails closed in read_ops; read-only fd failure marks torn and compact recovers.
+        let corrupt = dir.join("corrupt.bin");
+        fs::write(&corrupt, b"BAD").unwrap();
+        assert!(MetadataJournal::read_ops(&corrupt).is_err());
+
+        #[cfg(target_os = "linux")]
+        {
+            j.file = File::open("/dev/null").unwrap();
+            assert!(j.sync().is_err(), "sync_data on /dev/null must propagate EINVAL");
+        }
+        j.file = File::open(&path).unwrap();
+        assert!(!j.is_torn());
+        assert!(j.append(&ops[0]).is_err());
+        assert!(j.is_torn());
+        assert!(j.append(&ops[0]).is_err());
+
+        // Compact down to just ManagedLink + Truncate and clear torn flag.
         let compacted = vec![ops[0].clone(), ops[4].clone()];
         j.compact(&compacted).unwrap();
+        assert!(!j.is_torn());
         drop(j);
 
         let (_j2, replayed2) = MetadataJournal::open_and_replay(&path).unwrap();

@@ -1,5 +1,6 @@
 ---
 source: crates/layr-cli/tests/it/scenarios/surface/cli/json_contracts.rs
+assertion_line: 130
 expression: dirty_val
 ---
 {
@@ -34,8 +35,8 @@ expression: dirty_val
   },
   "line": "main",
   "next": [
-    "layr snap --layer main \"<message>\"",
-    "layr snap --layer private \"<message>\""
+    "layr snap --layer main -m \"<message>\"",
+    "layr snap --layer private -m \"<message>\""
   ],
   "overlaps": {
     "keep.txt": [

@@ -34,8 +34,7 @@ impl Job {
         let id = format!("run-{}", uuid::Uuid::now_v7().simple());
         fs::create_dir_all(repo.project_dir.join("runs"))?;
         let path = Self::path(repo, &id)?;
-        let barrier = Repo::snapshot_barrier(&repo.home)?;
-        barrier.lock_shared()?;
+        let _barrier = repo.pool.lock_gc_shared()?;
         let owner = File::create_new(&path)?;
         owner.lock()?;
         Ok(Self { id, path, _owner: owner, stored: OnceLock::new(), transient: false, notify, relay: None, work: OnceLock::new(),
@@ -151,8 +150,7 @@ impl Job {
     /// Hold GC off only from the first output write until publication of the report.
     pub(crate) fn collect(&self, repo: &Repo, root: &std::path::Path, decl: &layr_core::CheckDecl, slots: Option<usize>) -> Result<()> {
         if decl.artifacts.is_empty() && decl.metrics.is_none() { return Ok(()); }
-        let barrier = Repo::snapshot_barrier(&repo.home)?;
-        barrier.lock_shared()?;
+        let barrier = repo.pool.lock_gc_shared()?;
         let router = layr_core::LayerRouter::from_layers(&repo.list_layers()?)?;
         let mut out = json!({"slots":slots});
         for path in decl.artifacts.iter().chain(&decl.metrics) {
@@ -285,7 +283,7 @@ impl Job {
         } else if log.is_some() {
             timed_out = live && wait.is_some();
             json!({"state":state})
-        } else { bail!("unknown or expired run {id}"); };
+        } else { bail!("unknown or expired run {id} (only the 32 most recent runs are retained)"); };
         value["id"] = json!(id);
         if timed_out { value["timed_out"] = json!(true); }
         if cancel { let _ = fs::remove_file(request); }

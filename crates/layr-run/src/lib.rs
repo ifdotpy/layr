@@ -683,8 +683,7 @@ fn run_local(
     if will_save_caches {
         let protected = gate.is_some();
         let save = || -> Result<()> {
-            let barrier = Repo::snapshot_barrier(&repo.home)?;
-            barrier.lock_shared()?;
+            let _barrier = repo.pool.lock_gc_shared()?;
             let (mut entries, mut checks, mut failed) = (Vec::new(), layr_cache::InstallChecks::default(), None);
             for (name, decl, _, origin) in &materialized_caches {
                 // Save what the declared path holds now: the command may have replaced the managed
@@ -725,8 +724,7 @@ fn run_local(
     // Record signed `Attachment(kind="check")` if this was a named check
     let mut check_attachment_id = None;
     if publish && let Some(ref check_name) = spec.check_name {
-        let barrier = Repo::snapshot_barrier(&repo.home)?;
-        barrier.lock_shared()?;
+        let _barrier = repo.pool.lock_gc_shared()?;
         let log_blob = match job {
             Some(job) => job.store(repo),
             None => Some(repo.pool.put_blob(combined_log(&stdout, &stderr).as_bytes())?),

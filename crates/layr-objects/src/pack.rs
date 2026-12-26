@@ -162,6 +162,22 @@ impl PackStore {
         self.state.read().unwrap_or_else(|e| e.into_inner()).index.contains_key(id)
     }
 
+    /// Refresh the backing `.pack` file's mtime when `id` is already packed, so concurrent GC
+    /// sees the pack as freshly referenced. Reloads and returns `false` if the pack vanished.
+    pub fn touch_pack_if_contains(&self, id: &ObjectId) -> bool {
+        let path = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            st.index.get(id).map(|loc| self.root.join(format!("{}.pack", st.packs[loc.pack_idx].name)))
+        };
+        let Some(p) = path else { return false };
+        if crate::pool::touch_mtime(&p) {
+            true
+        } else {
+            self.reload();
+            false
+        }
+    }
+
     pub fn stats(&self) -> (u64, u64) {
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         (st.index.len() as u64, st.total_bytes)
@@ -320,9 +336,9 @@ impl PackStore {
 
     /// Read-only phase of packfile GC: scans loaded packs without mutating disk and returns
     /// base counters for untouched packs plus drop/repack candidates for lock-coordinated commit.
-    pub fn plan_gc_packs(&self, live_blobs: &HashSet<ObjectId>, grace: Duration) -> (PackGcReport, Vec<PackGcCandidate>) {
+    pub fn plan_gc_packs_at(&self, live_blobs: &HashSet<ObjectId>, cutoff: SystemTime, grace: Duration) -> (PackGcReport, Vec<PackGcCandidate>) {
         self.refresh_if_changed();
-        let now = SystemTime::now();
+        let threshold = cutoff.checked_sub(grace);
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         let mut by_pack: Vec<Vec<(ObjectId, u64, u32)>> = vec![Vec::new(); st.packs.len()];
         for (&id, &loc) in &st.index {
@@ -331,7 +347,10 @@ impl PackStore {
         let mut report = PackGcReport::default();
         let mut candidates = Vec::new();
         for (i, p) in st.packs.iter().enumerate() {
-            let old_enough = now.duration_since(p.mtime).unwrap_or_default() >= grace;
+            let mtime = fs::metadata(self.root.join(format!("{}.pack", p.name)))
+                .and_then(|m| m.modified())
+                .unwrap_or(p.mtime);
+            let old_enough = threshold.is_some_and(|t| mtime < t);
             let (mut surviving, mut dead_ids, mut dead_b) = (Vec::new(), Vec::new(), 0u64);
             for (id, off, len) in by_pack[i].drain(..) {
                 if live_blobs.contains(&id) {
@@ -375,29 +394,31 @@ impl PackStore {
         Ok(self.write_pack(&items).is_ok())
     }
 
-    /// Unlink `{name}.idx` and `{name}.pack` from disk. Call `reload()` after batch removals.
-    pub fn remove_pack_files(&self, name: &str) {
+    /// Unlink `{name}.{idx,pack}` ONLY if its `.pack` mtime is still `< threshold` under the
+    /// exclusive GC barrier. Shared by CLI GC and `PeerServer` coordinator GC.
+    pub fn remove_pack_if_stale(&self, name: &str, threshold: Option<SystemTime>, barrier_path: &Path) -> Result<bool> {
+        let barrier = fs::OpenOptions::new().create(true).read(true).append(true).open(barrier_path)?;
+        barrier.lock()?;
+        let stale = threshold.is_some_and(|t| {
+            fs::metadata(self.root.join(format!("{name}.pack"))).and_then(|m| m.modified()).is_ok_and(|m| m < t)
+        });
+        if !stale { return Ok(false); }
         let _ = fs::remove_file(self.root.join(format!("{name}.idx")));
         let _ = fs::remove_file(self.root.join(format!("{name}.pack")));
+        Ok(true)
     }
 
-    /// Reclaim dead space inside packfiles: drops 100%-dead packs older than `grace` in O(1),
-    /// and repacks packs with >50% dead bytes into fresh immutable packs before removing old ones.
-    pub fn gc_packs(&self, live_blobs: &HashSet<ObjectId>, grace: Duration) -> Result<PackGcReport> {
-        let (mut report, candidates) = self.plan_gc_packs(live_blobs, grace);
+    /// Reclaim dead space inside packfiles: drops 100%-dead packs strictly older than `cutoff - grace`,
+    /// repacking >50%-dead packs into fresh immutable packs before removing old ones under `barrier_path`.
+    pub fn gc_packs_at(&self, live_blobs: &HashSet<ObjectId>, cutoff: SystemTime, grace: Duration, barrier_path: &Path) -> Result<PackGcReport> {
+        let (mut report, candidates) = self.plan_gc_packs_at(live_blobs, cutoff, grace);
+        let threshold = cutoff.checked_sub(grace);
         let mut changed = false;
         for cand in candidates {
-            if self.write_repack_candidate(&cand)? {
-                self.remove_pack_files(&cand.name);
+            if self.write_repack_candidate(&cand)? && self.remove_pack_if_stale(&cand.name, threshold, barrier_path)? {
                 report.deleted_objects += cand.dead_ids.len() as u64;
-                if cand.surviving.is_empty() {
-                    report.freed_bytes += cand.size_bytes;
-                    report.packs_removed += 1;
-                } else {
-                    report.freed_bytes += cand.size_bytes.saturating_sub(cand.live_bytes);
-                    report.kept_bytes += cand.live_bytes;
-                    report.packs_repacked += 1;
-                }
+                if cand.surviving.is_empty() { report.freed_bytes += cand.size_bytes; report.packs_removed += 1; }
+                else { report.freed_bytes += cand.size_bytes.saturating_sub(cand.live_bytes); report.kept_bytes += cand.live_bytes; report.packs_repacked += 1; }
                 changed = true;
             } else {
                 report.kept_bytes += cand.size_bytes;

@@ -14,7 +14,7 @@ The hidden `layr cache retest` subcommand is deprecated and runs the command unc
 
 Layr no longer prunes Cargo `target` folders before a save.
 
-- `layr cache save --sweep`, `layr snap --artifact … --sweep`, and the Action's `sweep` input remain accepted as deprecated no-ops (printing a warning on stderr when not under `--json`).
+- `layr cache save --sweep` and the Action's `sweep` input remain accepted as deprecated no-ops (printing a warning on stderr when not under `--json`); `--sweep` has been removed from `layr snap`.
 - `layr cache sweep [name]` and `layr sys sweep [name]` accept the optional `[name]` argument as a deprecated no-op and sweep orphan run state project-wide.
 
 ## EROFS build images and by-name mounts (intentional behavior change)
@@ -27,7 +27,7 @@ Layr no longer prunes Cargo `target` folders before a save.
 ## Linux `< 6.6` live FUSE lines (intentional behavior change)
 
 - Writable Linux FUSE3 lines now strictly require kernel `FUSE_DIRECT_IO_ALLOW_MMAP` (Linux 6.6+) so rejected writes and shared mappings cannot observe stale page-cache bytes. On kernels older than 6.6, the host starts in `materialized` mode instead of mounting FUSE.
-- **Migration on Linux `< 6.6`:** commit (`layr snap`) or close live FUSE lines before upgrading Layr. If any live FUSE line from 2.15.x remains unmounted after upgrade, `layr host` recovery reports it explicitly in `recovery_errors` with its state directory (`vfs-state/<storage_key>` and `epochs/` upper files) so you can upgrade the kernel, temporarily downgrade Layr to commit the work, or inspect the upper files before closing the line.
+- **Migration on Linux `< 6.6`:** commit (`layr snap -m "<message>"`) or close live FUSE lines before upgrading Layr. If any live FUSE line from 2.15.x remains unmounted after upgrade, `layr host` recovery reports it explicitly in `recovery_errors` with its state directory (`vfs-state/<storage_key>` and `epochs/` upper files) so you can upgrade the kernel, temporarily downgrade Layr to commit the work, or inspect the upper files before closing the line.
 
 ## Legacy 2.15.x cache rows
 

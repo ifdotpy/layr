@@ -31,13 +31,18 @@ impl ChangeStatus {
         }
     }
 
-    pub fn from_str(s: &str) -> Self {
+    pub fn parse_strict(s: &str) -> Result<Self> {
         match s {
-            "queued" => Self::Queued,
-            "merged" => Self::Merged,
-            "closed" => Self::Closed,
-            _ => Self::Open,
+            "open" => Ok(Self::Open),
+            "queued" => Ok(Self::Queued),
+            "merged" => Ok(Self::Merged),
+            "closed" => Ok(Self::Closed),
+            other => bail!("invalid change status '{other}' (expected open, queued, merged, or closed)"),
         }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        Self::parse_strict(s).unwrap_or(Self::Open)
     }
 }
 
@@ -138,11 +143,11 @@ pub fn attach(
     payload: serde_json::Value,
     blob_paths: &[&Path],
 ) -> Result<AttachmentRecord> {
+    let _gc_barrier = repo.pool.lock_gc_shared()?;
     let mut blobs = Vec::new();
     for p in blob_paths {
         let bytes = std::fs::read(p).with_context(|| format!("read attachment file {}", p.display()))?;
-        let id = repo.pool.put_blob(&bytes)?;
-        blobs.push(id);
+        blobs.push(repo.pool.put_blob(&bytes)?);
     }
     attach_with_blobs(repo, target_kind, target_id, kind, payload, blobs)
 }
@@ -370,6 +375,9 @@ pub fn set_change_status(repo: &Repo, id: &str, status: ChangeStatus, new_head: 
             "SELECT COALESCE(MAX(CASE WHEN status != 'merged' THEN updated_at END), 0), COALESCE(MAX(CASE WHEN status = 'merged' THEN NULL WHEN updated_ms > 0 THEN updated_ms WHEN status = 'closed' THEN updated_at * 1000 + 999 ELSE updated_at * 1000 END), 0), COALESCE(SUM(CASE WHEN status = 'merged' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN status != 'merged' THEN 1 ELSE 0 END), 0) FROM changes WHERE id = ?1 OR change_id = ?1",
             params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         ).unwrap_or((0, 0, 0, 0));
+        if merged_n == 0 && active_n == 0 {
+            bail!("change '{id}' not found");
+        }
         if status != ChangeStatus::Merged && merged_n > 0 && active_n == 0 {
             bail!("change '{id}' is already merged");
         }
@@ -457,49 +465,24 @@ pub fn queue_change_with_expect(
 // Ergonomic Domain Helpers over `Attachment` (Review, Comment, Release, Screenshot)
 // -----------------------------------------------------------------------------
 
-pub fn add_comment(
-    repo: &Repo,
-    change_id: &str,
-    body: &str,
-    file: Option<&str>,
-    line: Option<u32>,
-) -> Result<AttachmentRecord> {
-    attach_with_blobs(
-        repo,
-        "change",
-        change_id,
-        AttachmentKind::Review,
-        serde_json::json!({
-            "action": "comment",
-            "body": body,
-            "file": file,
-            "line": line,
-        }),
-        Vec::new(),
-    )
-}
-
-pub fn add_review(repo: &Repo, change_id: &str, verdict: &str, body: &str) -> Result<AttachmentRecord> {
+fn write_review_attachment(repo: &Repo, change_id: &str, verdict: &str, body: &str) -> Result<AttachmentRecord> {
     if !matches!(verdict, "approve" | "request-changes" | "comment") {
         bail!("invalid review verdict '{verdict}' (expected approve | request-changes | comment)");
     }
-    let ch = get_change(repo, change_id)?;
-    let target_id = ch.as_ref().map(|c| c.id.as_str()).unwrap_or(change_id);
-    let mut payload = serde_json::json!({
-        "action": verdict,
-        "body": body,
-    });
-    if let Some(ref c) = ch {
-        payload["reviewed_head_oid"] = serde_json::Value::String(c.head_oid.clone());
+    let ch = get_change(repo, change_id)?.ok_or_else(|| anyhow!("change '{change_id}' not found"))?;
+    let mut payload = serde_json::json!({ "action": verdict, "body": body });
+    if verdict != "comment" {
+        payload["reviewed_head_oid"] = serde_json::Value::String(ch.head_oid);
     }
-    attach_with_blobs(
-        repo,
-        "change",
-        target_id,
-        AttachmentKind::Review,
-        payload,
-        Vec::new(),
-    )
+    attach_with_blobs(repo, "change", &ch.id, AttachmentKind::Review, payload, Vec::new())
+}
+
+pub fn add_comment(repo: &Repo, change_id: &str, body: &str) -> Result<AttachmentRecord> {
+    write_review_attachment(repo, change_id, "comment", body)
+}
+
+pub fn add_review(repo: &Repo, change_id: &str, verdict: &str, body: &str) -> Result<AttachmentRecord> {
+    write_review_attachment(repo, change_id, verdict, body)
 }
 
 pub fn add_note(
@@ -542,6 +525,7 @@ pub fn add_note(
 }
 
 pub fn attach_release_files(repo: &Repo, tag_ref: &str, files: &[&Path]) -> Result<AttachmentRecord> {
+    let _gc_barrier = repo.pool.lock_gc_shared()?;
     let mut file_meta = Vec::new();
     let mut blobs = Vec::new();
     for p in files {
@@ -584,35 +568,11 @@ pub fn attach_screenshot(repo: &Repo, target_kind: &str, target_id: &str, image_
 /// Evaluate non-check protection requirements (e.g. `require_approval`) before running expensive
 /// merge-queue checks so unapproved changes don't burn compute on every drain.
 pub fn check_non_check_gate(repo: &Repo, target_ref: &str, change_id: Option<&str>) -> Result<Vec<String>> {
-    let Some(prot) = repo.get_protection(target_ref)? else {
-        return Ok(Vec::new());
-    };
-    if !prot.require_approval {
-        return Ok(Vec::new());
-    }
-    let approved = if let Some(cid) = change_id {
-        let ch = get_change(repo, cid)?;
-        let mut reviews = match ch {
-            Some(ref c) => {
-                let mut r = list_attachments(repo, Some("change"), Some(&c.id), Some(AttachmentKind::Review))?;
-                if c.change_id != c.id {
-                    r.extend(list_attachments(repo, Some("change"), Some(&c.change_id), Some(AttachmentKind::Review))?);
-                }
-                r
-            }
-            None => list_attachments(repo, Some("change"), Some(cid), Some(AttachmentKind::Review))?,
-        };
-        reviews.retain(|a| verify_attachment(repo, a).unwrap_or(false));
-        reviews.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
-        Repo::evaluate_review_verdicts(
-            reviews.iter().map(|a| {
-                let mismatch = ch.as_ref().is_some_and(|c| a.target_id != c.id);
-                (a.author_peer.as_str(), a.created_at, &a.payload, mismatch)
-            }),
-            ch.as_ref().map(|c| c.head_oid.as_str()),
-        )
-    } else {
-        false
+    let Some(prot) = repo.get_protection(target_ref)? else { return Ok(Vec::new()); };
+    if !prot.require_approval { return Ok(Vec::new()); }
+    let approved = match change_id.and_then(|cid| get_change(repo, cid).transpose()).transpose()? {
+        Some(ch) => repo.has_commit_approval(&ch.head_oid)?,
+        None => false,
     };
     Ok(if approved { Vec::new() } else { vec!["review:approve".to_string()] })
 }
@@ -722,7 +682,7 @@ pub fn atomic_merge_with_warm_cache_cas(
             repo.repair_pending_workspace_unlocked(&line.name)?;
             let live = repo.get_line(&line.name)?.unwrap_or_else(|| line.clone());
             repo.check_line_git_head_synced(&live)?;
-            repo.verify_main_commit_routing_safe(&live, live.layer_heads.get(layr_core::MAIN_LAYER).map(String::as_str), &merged_commit.oid)?;
+            repo.verify_main_commit_routing_safe(live.layer_heads.get(layr_core::MAIN_LAYER).map(String::as_str), &merged_commit.oid)?;
             let old_heads = live.layer_heads.clone();
             let mut new_line = live;
             new_line.layer_heads.insert(layr_core::MAIN_LAYER.to_string(), merged_commit.oid.clone());
@@ -730,9 +690,9 @@ pub fn atomic_merge_with_warm_cache_cas(
             attached_updates.push((new_line, old_heads));
         }
     }
-    if attached_updates.is_empty() && let Some(main_line) = repo.get_line(layr_core::MAIN_LAYER)? {
+    if attached_updates.is_empty() && repo.get_line(layr_core::MAIN_LAYER)?.is_some() {
         let cur_target = repo.get_ref(layr_core::MAIN_LAYER, &change.target_ref)?.map(|r| r.target_oid);
-        repo.verify_main_commit_routing_safe(&main_line, expected_old.flatten().or(cur_target.as_deref()), &merged_commit.oid)?;
+        repo.verify_main_commit_routing_safe(expected_old.flatten().or(cur_target.as_deref()), &merged_commit.oid)?;
     }
 
     // Atomically commit `refs`, `cache_entries`, `changes`, `lines.layer_heads_json`, AND
@@ -1271,6 +1231,13 @@ mod tests {
             err.contains("does-not-exist-shot.png"),
             "missing attachment error must name file path, got: {err}"
         );
+
+        // Unknown change IDs and invalid statuses must be rejected strictly (K3, K4).
+        assert!(add_review(&repo, "ch-does-not-exist", "approve", "ok").is_err());
+        assert!(add_comment(&repo, "ch-does-not-exist", "hi").is_err());
+        assert!(set_change_status(&repo, "ch-does-not-exist", ChangeStatus::Closed, None).is_err());
+        assert!(ChangeStatus::parse_strict("bogus").is_err());
+        assert_eq!(ChangeStatus::parse_strict("queued").unwrap(), ChangeStatus::Queued);
 
         let _ = fs::remove_dir_all(&home);
     }

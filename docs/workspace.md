@@ -171,7 +171,7 @@ path = "out/Default"
 adapter = "gn"
 ```
 
-A timestamp-based build belongs to one commit. Before saving, run `layr snap`
+A timestamp-based build belongs to one commit. Before saving, run `layr snap -m "<message>"`
 and rebuild if you changed the sources. Manual saves require a clean line
 or Git checkout, including untracked files outside ignored and cache paths.
 Pass the Git root to `--workspace` and declare the output relative to that

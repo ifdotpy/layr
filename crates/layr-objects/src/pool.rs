@@ -208,20 +208,47 @@ impl ObjectPool {
         self.packs.compact_loose_raw_blobs(&self.root.join("blobs"), live_blobs, budget_bytes, min_count)
     }
 
-    pub fn gc_packs(&self, live_blobs: &HashSet<ObjectId>, grace: Duration) -> Result<PackGcReport> {
-        self.packs.gc_packs(live_blobs, grace)
+    pub fn plan_gc_packs_at(&self, live_blobs: &HashSet<ObjectId>, cutoff: SystemTime, grace: Duration) -> (PackGcReport, Vec<PackGcCandidate>) {
+        self.packs.plan_gc_packs_at(live_blobs, cutoff, grace)
     }
 
-    pub fn plan_gc_packs(&self, live_blobs: &HashSet<ObjectId>, grace: Duration) -> (PackGcReport, Vec<PackGcCandidate>) {
-        self.packs.plan_gc_packs(live_blobs, grace)
+    pub fn snapshot_barrier(&self) -> Result<fs::File> {
+        Ok(fs::OpenOptions::new().create(true).read(true).append(true).open(self.root.join(".snapshot.lock"))?)
+    }
+
+    pub fn lock_gc_shared(&self) -> Result<fs::File> {
+        let f = self.snapshot_barrier()?;
+        f.lock_shared()?;
+        Ok(f)
+    }
+
+    /// Sample the filesystem's own mtime clock via a fresh 0-byte file in `objects/tmp/`.
+    /// When `grace` is zero, waits at most one coarse filesystem timer tick so pre-mark objects are `< cutoff`.
+    pub fn fs_clock_cutoff(&self, grace: Duration) -> Result<SystemTime> {
+        let sample = || -> Result<SystemTime> {
+            let p = self.root.join("tmp").join(format!("gc-clock-{}-{}", std::process::id(), rand::random::<u32>()));
+            let mtime = fs::File::create(&p)?.metadata()?.modified()?;
+            let _ = fs::remove_file(&p);
+            Ok(mtime)
+        };
+        let t0 = sample()?;
+        if grace.is_zero() {
+            let deadline = std::time::Instant::now() + Duration::from_millis(25);
+            while std::time::Instant::now() < deadline {
+                let t1 = sample()?;
+                if t1 > t0 { return Ok(t1); }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(t0)
     }
 
     pub fn write_repack_candidate(&self, cand: &PackGcCandidate) -> Result<bool> {
         self.packs.write_repack_candidate(cand)
     }
 
-    pub fn remove_pack_files(&self, name: &str) {
-        self.packs.remove_pack_files(name);
+    pub fn remove_pack_if_stale(&self, name: &str, threshold: Option<SystemTime>) -> Result<bool> {
+        self.packs.remove_pack_if_stale(name, threshold, &self.root.join(".snapshot.lock"))
     }
 
     pub fn with_fetcher(mut self, fetcher: Arc<dyn ReadThroughFetcher>) -> Self {
@@ -293,23 +320,16 @@ impl ObjectPool {
             let packed = packs.iter().any(|(pack, fresh)| {
                 pack.find(oid).is_some() && *fresh.get_or_init(|| crate::git_pack::freshen_pack(pack.path()).is_ok())
             });
-            !packed && !is_valid_existing_file(&self.git_path(oid), MIN_GIT_OBJECT_LEN)
+            if packed { return false; }
+            let p = self.git_path(oid);
+            !(is_valid_existing_file(&p, MIN_GIT_OBJECT_LEN) && touch_mtime(&p))
         }
     }
 
     /// A shared hold on the GC snapshot barrier (`objects/.snapshot.lock`). GC marks and removes
     /// Git packs under the exclusive lock, so neither happens between an import's first
     /// [`Self::missing_git`] and the ref that makes its objects reachable.
-    pub fn import_pin(&self) -> Result<fs::File> {
-        let f = self.snapshot_barrier_file()?;
-        f.lock_shared().context("lock the snapshot barrier")?;
-        Ok(f)
-    }
-
-    fn snapshot_barrier_file(&self) -> Result<fs::File> {
-        let path = self.root.join(".snapshot.lock");
-        fs::OpenOptions::new().create(true).read(true).append(true).open(&path).with_context(|| format!("open {}", path.display()))
-    }
+    pub fn import_pin(&self) -> Result<fs::File> { self.lock_gc_shared() }
 
     /// Whether any copy of `oid` exists, even a damaged loose file that `has_git` rejects. Fails
     /// when it is in no readable pack and a pack could not be opened.
@@ -407,12 +427,26 @@ impl ObjectPool {
         Ok(out)
     }
 
+    /// Check whether `id` exists locally and refresh its mtime (`UTIME_NOW`) so concurrent GC
+    /// cannot collect it when reused without rewriting. Returns `false` if missing or untouchable.
+    pub fn touch_blob_if_present(&self, id: &ObjectId) -> bool {
+        let p = self.blob_path(id);
+        self.packs.touch_pack_if_contains(id)
+            || (is_valid_existing_file(&p, MIN_BLOB_FRAME_LEN) && touch_mtime(&p))
+            || (self.packs.refresh_if_changed() && self.packs.touch_pack_if_contains(id))
+    }
+
+    /// Check whether `oid` exists locally and refresh its mtime (`UTIME_NOW`) so concurrent GC
+    /// cannot collect it when reused without rewriting.
+    pub fn touch_git_if_present(&self, oid: &GitOid) -> bool {
+        let p = self.git_path(oid);
+        is_valid_existing_file(&p, MIN_GIT_OBJECT_LEN) && touch_mtime(&p)
+    }
+
     /// Lock-free atomic write (temp file + rename, optional mode 0600 for private blobs).
-    /// Treats truncated / zero-byte pre-existing files (smaller than `min_len`, e.g. left
-    /// behind by a crash or read-only filesystem remount) as absent so deduplication never
-    /// silently reuses a damaged loose object.
+    /// Only deduplicates when the existing file is valid AND its mtime was successfully refreshed.
     fn atomic_write(&self, dst: &Path, bytes: &[u8], private: bool, min_len: u64) -> Result<()> {
-        if is_valid_existing_file(dst, min_len) {
+        if is_valid_existing_file(dst, min_len) && touch_mtime(dst) {
             crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
             return Ok(());
         }
@@ -446,7 +480,7 @@ impl ObjectPool {
             }
             Err(e) => {
                 let _ = fs::remove_file(&tmp);
-                if is_valid_existing_file(dst, min_len) {
+                if is_valid_existing_file(dst, min_len) && touch_mtime(dst) {
                     crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
                     Ok(())
                 } else {
@@ -540,7 +574,9 @@ impl ObjectPool {
     fn put_raw_frame(&self, magic: &[u8; 4], payload: &[u8], private: bool) -> Result<ObjectId> {
         let id = ObjectId::hash_tagged(magic, payload);
         let path = self.blob_path(&id);
-        if (!private && self.packs.contains(&id)) || is_valid_existing_file(&path, MIN_BLOB_FRAME_LEN) {
+        if (!private && self.packs.touch_pack_if_contains(&id))
+            || (is_valid_existing_file(&path, MIN_BLOB_FRAME_LEN) && touch_mtime(&path))
+        {
             crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
             return Ok(id);
         }
@@ -584,7 +620,9 @@ impl ObjectPool {
     /// Store an already-encoded frame received from a remote peer/S3 (verifying hash!).
     pub fn put_blob_raw_frame(&self, expected_id: &ObjectId, frame: &[u8], private: bool) -> Result<()> {
         let dst = self.blob_path(expected_id);
-        if (!private && self.packs.contains(expected_id)) || is_valid_existing_file(&dst, MIN_BLOB_FRAME_LEN) {
+        if (!private && self.packs.touch_pack_if_contains(expected_id))
+            || (is_valid_existing_file(&dst, MIN_BLOB_FRAME_LEN) && touch_mtime(&dst))
+        {
             crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
             return Ok(());
         }
@@ -902,7 +940,7 @@ impl ObjectPool {
                 if pf.trusted
                     && let Some((key, oid)) = prev_stats.get(&pf.rel_path)
                     && *key == pf.stat
-                    && self.has_blob(oid)
+                    && self.touch_blob_if_present(oid)
                 {
                     return Ok(Some((*oid, pf.stat.size)));
                 }
@@ -1022,13 +1060,9 @@ impl ObjectPool {
     }
 
     /// Lock-free mark-and-sweep GC removing unreferenced blobs/git objects older than `grace`.
-    pub fn sweep_unreferenced(
-        &self,
-        live_blobs: &HashSet<ObjectId>,
-        live_git: &HashSet<GitOid>,
-        grace: Duration,
-    ) -> Result<GcReport> {
-        self.sweep_unreferenced_opts(live_blobs, live_git, grace, true, true)
+    pub fn sweep_unreferenced(&self, live_blobs: &HashSet<ObjectId>, live_git: &HashSet<GitOid>, grace: Duration) -> Result<GcReport> {
+        let cutoff = self.fs_clock_cutoff(grace).unwrap_or_else(|_| SystemTime::now());
+        self.sweep_unreferenced_at(live_blobs, live_git, cutoff, grace, true, true)
     }
 
     /// Load the cached set of verified `RAW1` leaf blob IDs (`objects/.gc-raw-index`).
@@ -1116,13 +1150,12 @@ impl ObjectPool {
         subdir: &str,
         require_prefix2: bool,
         min_valid_len: u64,
-        grace: Duration,
+        threshold: Option<SystemTime>,
         parse_key: &(dyn Fn(&str, &str) -> Option<K> + Sync),
         is_live: &(dyn Fn(&K) -> bool + Sync),
     ) -> Option<(u64, u64, Vec<K>, Vec<(K, PathBuf, u64)>)> {
-        let now = SystemTime::now();
         let dir = self.root.join(subdir);
-        if !fs::symlink_metadata(&dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) { return None; }
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) { return None; }
         let mut buckets = Vec::new();
         for entry in fs::read_dir(&dir).ok()? {
             let b = entry.ok()?;
@@ -1138,15 +1171,15 @@ impl ObjectPool {
             for f in files.flatten() {
                 let path = f.path();
                 let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-                if meta.file_type().is_symlink() || !meta.is_file() { continue; }
+                if !meta.is_file() { continue; }
                 let fname = f.file_name().to_string_lossy().into_owned();
                 let Some(key) = parse_key(&prefix, &fname) else { continue };
                 let len = meta.len();
                 if min_valid_len > 0 && len >= min_valid_len { valid.push(key); }
                 sc += 1;
                 if is_live(&key) { kp += len; continue; }
-                let age = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).unwrap_or_default();
-                if age >= grace { dead.push((key, path, len)); } else { kp += len; }
+                let old_enough = threshold.is_some_and(|t| meta.modified().ok().is_some_and(|m| m < t));
+                if old_enough { dead.push((key, path, len)); } else { kp += len; }
             }
             (sc, kp, valid, dead)
         }).collect();
@@ -1157,23 +1190,20 @@ impl ObjectPool {
         Some((sc, kp, valid, dead))
     }
 
-    /// Non-destructive mark-and-scan GC planner: identifies dead blobs/git objects older than
-    /// `grace` without unlinking them, so `PeerServer` can scan completely lock-free.
-    pub fn plan_sweep_unreferenced_opts(
-        &self,
-        live_blobs: &HashSet<ObjectId>,
-        live_git: &HashSet<GitOid>,
-        grace: Duration,
-        sweep_blobs: bool,
-        sweep_git: bool,
+    /// Non-destructive mark-and-scan GC planner: identifies dead blobs/git objects strictly older
+    /// than `cutoff - grace` without unlinking them, so `PeerServer` can scan lock-free.
+    pub fn plan_sweep_unreferenced_at(
+        &self, live_blobs: &HashSet<ObjectId>, live_git: &HashSet<GitOid>,
+        cutoff: SystemTime, grace: Duration, sweep_blobs: bool, sweep_git: bool,
     ) -> Result<GcSweepPlan> {
-        let mut plan = GcSweepPlan::default();
+        let threshold = cutoff.checked_sub(grace);
+        let mut plan = GcSweepPlan { cutoff, ..Default::default() };
         if sweep_blobs {
             self.packs.refresh_if_changed();
             let (known_raw, packed_raw) = (self.load_raw_leaf_index(), self.packs.all_ids());
             if let Some((expanded, newly_raw)) = self.expand_live_blobs_with_index(live_blobs, &known_raw, &packed_raw)
                 && let Some((sc, kp, valid_vec, dead_blobs)) = self.scan_bucket_dir(
-                    "blobs", false, MIN_BLOB_FRAME_LEN, grace,
+                    "blobs", false, MIN_BLOB_FRAME_LEN, threshold,
                     &|_, name| ObjectId::from_hex(name).ok(),
                     &|id| expanded.contains(id) && !packed_raw.contains(id),
                 )
@@ -1196,7 +1226,7 @@ impl ObjectPool {
         }
         if sweep_git
             && let Some((sc, kp, _, dead_git)) = self.scan_bucket_dir(
-                "git", true, 0, grace,
+                "git", true, 0, threshold,
                 &|pfx, name| {
                     if pfx.len() != 2 || name.len() != 38 { return None; }
                     let mut hex_buf = [0u8; 40];
@@ -1330,13 +1360,13 @@ impl ObjectPool {
         self.git_packs.reload();
     }
 
-    /// Hold the exclusive barrier from the first root through pack deletion. With zero grace,
-    /// even a pack published between marking and planning would otherwise look dead.
+    /// Hold the exclusive barrier from the first root through Git-pack deletion and cutoff capture.
+    /// Loose objects and blob packs are then swept with batched exclusive re-checks against `cutoff`.
     pub fn sweep_with_mark(
         &self, grace: Duration,
         mark: impl FnOnce() -> Result<(HashSet<ObjectId>, HashSet<GitOid>, bool, bool)>,
     ) -> Result<GcReport> {
-        let barrier = self.snapshot_barrier_file()?;
+        let barrier = self.snapshot_barrier()?;
         barrier.lock().context("lock the snapshot barrier")?;
         let (blobs, git, sweep_blobs, sweep_git) = mark()?;
         let mut rep = GcReport::default();
@@ -1347,39 +1377,49 @@ impl ObjectPool {
             rep.git_packs_kept = packs.kept;
             self.remove_git_packs(packs.dead, &mut rep);
         }
+        let cutoff = self.fs_clock_cutoff(grace)?;
         drop(barrier);
-        self.sweep_loose_and_blob_packs(&blobs, &git, grace, sweep_blobs, sweep_git, rep)
+        let loose = self.sweep_unreferenced_at(&blobs, &git, cutoff, grace, sweep_blobs, sweep_git)?;
+        rep.scanned_objects += loose.scanned_objects;
+        rep.deleted_objects += loose.deleted_objects;
+        rep.freed_bytes += loose.freed_bytes;
+        rep.kept_bytes += loose.kept_bytes;
+        Ok(rep)
     }
 
-    /// Sweep loose objects and blob packs from a prior mark. Git packs require a mark under
-    /// the same barrier as deletion, via [`Self::sweep_with_mark`].
-    pub fn sweep_unreferenced_opts(
-        &self,
-        live_blobs: &HashSet<ObjectId>,
-        live_git: &HashSet<GitOid>,
-        grace: Duration,
-        sweep_blobs: bool,
-        sweep_git: bool,
-    ) -> Result<GcReport> {
-        self.sweep_loose_and_blob_packs(live_blobs, live_git, grace, sweep_blobs, sweep_git, GcReport::default())
-    }
-
-    fn sweep_loose_and_blob_packs(
-        &self, live_blobs: &HashSet<ObjectId>, live_git: &HashSet<GitOid>, grace: Duration,
-        sweep_blobs: bool, sweep_git: bool, mut rep: GcReport,
-    ) -> Result<GcReport> {
-        let plan = self.plan_sweep_unreferenced_opts(live_blobs, live_git, grace, sweep_blobs, sweep_git)?;
-        rep.scanned_objects += plan.scanned_objects;
-        rep.kept_bytes += plan.kept_bytes;
-        for path_len in plan.dead_blobs.into_iter().map(|(_, p, l)| (p, l)).chain(plan.dead_git.into_iter().map(|(_, p, l)| (p, l))) {
-            if fs::remove_file(&path_len.0).is_ok() { rep.deleted_objects += 1; rep.freed_bytes += path_len.1; } else { rep.kept_bytes += path_len.1; }
+    /// Unlink candidate dead objects in batches under brief exclusive `snapshot_barrier` locks,
+    /// re-checking each file's `mtime < threshold` so no post-mark object is ever deleted.
+    pub fn unlink_dead_batched<K: Eq + std::hash::Hash>(
+        &self, dead: Vec<(K, PathBuf, u64)>, threshold: Option<SystemTime>, skip: &HashSet<K>,
+    ) -> Result<(u64, u64, u64)> {
+        let (mut del, mut freed, mut kept) = (0u64, 0u64, 0u64);
+        let mut iter = dead.into_iter().peekable();
+        while iter.peek().is_some() {
+            let barrier = self.snapshot_barrier()?;
+            barrier.lock()?;
+            for (id, path, len) in iter.by_ref().take(256) {
+                let stale = !skip.contains(&id)
+                    && threshold.is_some_and(|t| fs::symlink_metadata(&path).ok().and_then(|m| m.modified().ok()).is_some_and(|m| m < t));
+                if stale && fs::remove_file(&path).is_ok() { del += 1; freed += len; } else { kept += len; }
+            }
         }
+        Ok((del, freed, kept))
+    }
+
+    pub fn sweep_unreferenced_at(
+        &self, live_blobs: &HashSet<ObjectId>, live_git: &HashSet<GitOid>,
+        cutoff: SystemTime, grace: Duration, sweep_blobs: bool, sweep_git: bool,
+    ) -> Result<GcReport> {
+        let plan = self.plan_sweep_unreferenced_at(live_blobs, live_git, cutoff, grace, sweep_blobs, sweep_git)?;
+        let threshold = cutoff.checked_sub(grace);
+        let mut rep = GcReport { scanned_objects: plan.scanned_objects, kept_bytes: plan.kept_bytes, ..Default::default() };
+        let (d1, f1, k1) = self.unlink_dead_batched(plan.dead_blobs, threshold, &HashSet::new())?;
+        let (d2, f2, k2) = self.unlink_dead_batched(plan.dead_git, threshold, &HashSet::new())?;
+        rep.deleted_objects += d1 + d2; rep.freed_bytes += f1 + f2; rep.kept_bytes += k1 + k2;
         if let Some(ref live) = plan.expanded_live_blobs {
-            let pgc = self.packs.gc_packs(live, grace)?;
-            rep.scanned_objects += pgc.scanned_objects;
-            rep.deleted_objects += pgc.deleted_objects;
-            rep.freed_bytes += pgc.freed_bytes;
-            rep.kept_bytes += pgc.kept_bytes;
+            let pgc = self.packs.gc_packs_at(live, cutoff, grace, &self.root.join(".snapshot.lock"))?;
+            rep.scanned_objects += pgc.scanned_objects; rep.deleted_objects += pgc.deleted_objects;
+            rep.freed_bytes += pgc.freed_bytes; rep.kept_bytes += pgc.kept_bytes;
         }
         Ok(rep)
     }
@@ -1433,13 +1473,33 @@ impl ObjectPool {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct GcSweepPlan {
     pub scanned_objects: u64,
     pub kept_bytes: u64,
     pub dead_blobs: Vec<(ObjectId, PathBuf, u64)>,
     pub dead_git: Vec<(GitOid, PathBuf, u64)>,
     pub expanded_live_blobs: Option<HashSet<ObjectId>>,
+    pub cutoff: SystemTime,
+}
+
+impl Default for GcSweepPlan {
+    fn default() -> Self {
+        Self { scanned_objects: 0, kept_bytes: 0, dead_blobs: Vec::new(), dead_git: Vec::new(), expanded_live_blobs: None, cutoff: UNIX_EPOCH }
+    }
+}
+
+pub(crate) fn touch_mtime(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(cpath) = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())) else { return false; };
+        // SAFETY: cpath is NUL-terminated; null timespec stamps filesystem's UTIME_NOW even on 0444 owner files.
+        unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), std::ptr::null(), libc::AT_SYMLINK_NOFOLLOW) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::OpenOptions::new().write(true).open(path).and_then(|f| f.set_modified(SystemTime::now())).is_ok()
+    }
 }
 
 /// `pack-<hash>.*` files of one pack; `poison` keeps the pack.
@@ -1651,7 +1711,7 @@ mod git_pack_gc_tests {
     fn zero_grace_pack_gc_and_imports_exclude_each_other() {
         let (base, pool, _, pack) = pool_with_old_pack();
         let pin = pool.import_pin().unwrap();
-        let barrier = pool.snapshot_barrier_file().unwrap();
+        let barrier = pool.snapshot_barrier().unwrap();
         assert!(matches!(barrier.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
         drop(pin);
         let rep = pool.sweep_with_mark(Duration::ZERO, || {

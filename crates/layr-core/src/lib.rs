@@ -34,7 +34,7 @@ pub use git::{
 pub use history::{normalize_repo_path, RawFileAtRev};
 pub use layer::{unlock_peer_layers, LayerRouter, MAIN_LAYER};
 pub use model::*;
-pub use repo::{short_oid, CloneProjectGuard, FlatFile, PreparedMerge, Repo};
+pub use repo::{short_oid, CloneProjectGuard, FlatFile, LineWorkspaceGuard, PreparedMerge, Repo};
 pub use repo_archive::{ArchiveCandidate, ArchivedLine, ARCHIVE_DIR};
 pub use repo_gc::{dir_contains_project_db, discover_project_dirs, ActivityBackfill, RunStateRemoved, RunStateSkip, RunStateSweep};
 pub use revset::{eval_revset, RevsetContext};
@@ -121,7 +121,8 @@ mod tests {
         let old = line.layer_heads.clone();
         let parent = repo.get_commit(&old["main"])?.unwrap().parents[0].clone();
         line.layer_heads.insert("main".into(), parent.clone());
-        repo.apply_line_main_head_with_op(&line, &old, &parent, "rebase", "move head")?;
+        let ws = repo.lock_line_workspace("main")?;
+        repo.apply_line_main_head_with_op(&line, &old, &parent, "rebase", "move head", ws)?;
         assert!(!repo.has_pending_workspace_op("main")?);
         assert_eq!(fs::read_to_string(main.join("seed"))?, "base");
         repo.check_line_git_head_synced(&repo.get_line("main")?.unwrap())
@@ -1303,6 +1304,7 @@ mod tests {
         let home = tmp_home("layer-pins");
         let repo = Repo::init(&home, "pinned").unwrap();
         repo.create_asset_layer("assets", vec!["assets/**".into()], None).unwrap();
+        repo.create_private_layer("private", vec!["secrets/**".into()]).unwrap();
 
         let p1 = repo.pin_layer_path("assets", "assets/hero.glb").unwrap();
         assert_eq!(p1.layer, "assets");
@@ -3055,7 +3057,7 @@ url = "git://example.com/repo.git"
         fs::remove_file(r32_main.join("layr.toml")).unwrap();
         let r32_mrec = r32.get_line(MAIN_LAYER).unwrap().unwrap();
         let r32_hist_head = r32.get_line("hist").unwrap().unwrap().layer_heads[MAIN_LAYER].clone();
-        let rm_cfg_merge_err = r32.verify_main_commit_routing_safe(&r32_mrec, r32_mrec.layer_heads.get(MAIN_LAYER).map(String::as_str), &r32_hist_head).unwrap_err().to_string();
+        let rm_cfg_merge_err = r32.verify_main_commit_routing_safe(r32_mrec.layer_heads.get(MAIN_LAYER).map(String::as_str), &r32_hist_head).unwrap_err().to_string();
         assert!(rm_cfg_merge_err.contains("owned by encrypted layer 'reports'"), "expected routing refusal with deleted working layr.toml, got: {rm_cfg_merge_err}");
         // Deleting `layr.toml` locally on `r33` keeps `reports/x` out of `main` AND refuses committing `main`!
         fs::create_dir_all(r33_main.join("reports")).unwrap();
@@ -3208,8 +3210,7 @@ url = "git://example.com/repo.git"
         fs::write(r36_rm.join("layr.toml"), "[layers.reports]\nvisibility=\"private\"\npaths=[\"drafts/**\"]\n").unwrap();
         let c1 = r36_rev.commit(MAIN_LAYER, CommitOptions { message: "add reports".into(), ..Default::default() }).unwrap().remove(0);
         fs::write(r36_rev.project_dir.join("layr.toml"), "[layers.reports]\nvisibility=\"private\"\npaths=[\"drafts/**\"]\n").unwrap();
-        let mline = r36_rev.get_line(MAIN_LAYER).unwrap().unwrap();
-        assert!(r36_rev.verify_main_commit_routing_safe(&mline, Some(&c1.oid), &c0.oid).is_err(), "project-local layr.toml must not mask tracked encrypted removal on revert/land");
+        assert!(r36_rev.verify_main_commit_routing_safe(Some(&c1.oid), &c0.oid).is_err(), "project-local layr.toml must not mask tracked encrypted removal on revert/land");
         // Round 37 regressions:
         // (1) Forbid `--attach` inside `$LAYR_HOME` (e.g. another project's `caches/` dir)!
         let cross_cache = r35_col.project_dir.join("caches/task");
@@ -3713,17 +3714,26 @@ url = "git://example.com/repo.git"
         assert!(young.removed.is_empty());
 
         let dry = repo.sweep_orphan_run_state(std::time::Duration::ZERO, true).unwrap();
+        assert!(dry.dry_run);
         let mut listed = paths(&dry.removed);
         listed.sort();
         assert_eq!(listed, gone);
         assert_eq!(dry.freed_bytes, 5);
         assert!(pd.join("caches/run-gone/target/a.o").is_file(), "dry run removes nothing");
 
+        // A live line named `run-named` and an invalid `run-` name must not be swept.
+        repo.line_new("run-named", None, None).unwrap();
+        fs::create_dir_all(pd.join("caches/run-named")).unwrap();
+        fs::create_dir_all(pd.join("caches/run-")).unwrap();
+
         let rep = repo.sweep_orphan_run_state(std::time::Duration::ZERO, false).unwrap();
+        assert!(!rep.dry_run);
         let mut removed = paths(&rep.removed);
         removed.sort();
         assert_eq!(removed, gone);
         for p in gone { assert!(!pd.join(p).exists(), "{p} must be removed"); }
+        assert!(pd.join("caches/run-named").is_dir(), "line using run-named must be skipped");
+        assert!(pd.join("caches/run-").is_dir(), "bare run- without id must be ignored");
         assert!(pd.join("caches/run-live/target").is_dir(), "a run that still exists is kept");
         let reason = |p: &str| rep.skipped.iter().find(|s| s.path == p).map(|s| s.reason.clone()).unwrap_or_default();
         assert!(reason("caches/run-locked").contains("run lock"), "{:?}", rep.skipped);
@@ -3849,18 +3859,21 @@ url = "git://example.com/repo.git"
         }).unwrap();
         assert!(leaked.is_none(), "branch-local private file hash leaked into stat_cache: {leaked:?}");
 
-        // 3. Symlinked `layr.toml` handling: valid symlinks must be honored in both strict and
-        // non-strict modes, while dangling symlinks (in either workspace OR project dir, even when
-        // the other file is a regular file) must fail closed in strict mode.
+        // 3. Worktree `layr.toml` must stay inside the line root (reject escaping & dangling symlinks
+        // while keeping in-tree relative symlinks working for repos that commit symlinked `layr.toml`).
         #[cfg(unix)]
         {
             let shared_toml = home.join("shared-layr.toml");
             fs::write(&shared_toml, "[layers.sympriv]\nvisibility = \"private\"\npaths = [\".symsecret\"]\n").unwrap();
             std::os::unix::fs::symlink(&shared_toml, topic_dir.join("layr.toml")).unwrap();
-            let strict_layers = repo.effective_layers_for_record(&topic).expect("valid symlinked workspace layr.toml must succeed in strict mode");
-            assert!(strict_layers.iter().any(|l| l.name == "sympriv"), "strict mode missed symlinked workspace layer");
-            let non_strict_layers = repo.effective_layers_for_line(topic_dir).expect("valid symlinked workspace layr.toml must succeed in non-strict mode");
-            assert!(non_strict_layers.iter().any(|l| l.name == "sympriv"), "non-strict mode missed symlinked workspace layer");
+            assert!(
+                repo.effective_layers_for_record(&topic).is_err(),
+                "symlinked worktree layr.toml must fail closed in strict mode"
+            );
+            assert!(
+                crate::RepoConfig::load(topic_dir).is_err(),
+                "RepoConfig::load must refuse symlinked worktree layr.toml"
+            );
             let _ = fs::remove_file(topic_dir.join("layr.toml"));
 
             // Valid regular workspace layr.toml + dangling project layr.toml must STILL fail closed in strict mode!
@@ -4229,7 +4242,6 @@ url = "git://example.com/repo.git"
             assert!(repo.vfs_offline(&line), "symlinked mirror linked as `{suffix}` must be offline");
         }
     }
-
     /// A scan records write activity only under the generation it started from. A layr write
     /// (`note_workspace_write_tx`), a `stash pop` or a `commit` plus `undo` after the scan started
     /// makes its result stale, even when the line ends on the same heads and the same record.
@@ -4296,5 +4308,69 @@ url = "git://example.com/repo.git"
         assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "two\n", "the first file was written");
         let activity = repo.get_line("partial").unwrap().unwrap().write_activity;
         assert!(matches!(activity, WriteActivity::Recorded(at) if at >= start), "{activity:?}");
+    }
+
+    #[test]
+    fn layer_create_rejects_dir_pattern_pin_rejects_unknown_and_fetch_only_keeps_main() {
+        let home = tmp_home("stress-p2-p4");
+        let repo = Repo::init(&home, "demo").unwrap();
+        let main_dir = std::path::PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        fs::create_dir_all(main_dir.join("secrets")).unwrap();
+        fs::write(main_dir.join("README.md"), "base\n").unwrap();
+        snap_msg(&repo, "main", "base");
+
+        // N1: trailing slash or existing directory name without glob chars must fail with `/**` hint.
+        let err1 = repo.create_private_layer("sec1", vec!["secrets/".into()]).unwrap_err().to_string();
+        assert!(err1.contains("secrets/**"), "expected secrets/** hint: {err1}");
+        let err2 = repo.create_private_layer("sec2", vec!["secrets".into()]).unwrap_err().to_string();
+        assert!(err2.contains("secrets/**"), "expected secrets/** hint: {err2}");
+        repo.create_private_layer("sec", vec!["secrets/**".into()]).unwrap();
+
+        // K12: pin/unpin on unknown layer must fail.
+        assert!(repo.pin_layer_path("ghost", "secrets/a").is_err());
+        assert!(repo.unpin_layer_path("ghost", "secrets/a").is_err());
+
+        // K10 + K1: fetch-only must not move refs/heads/main; pull must reject commits touching private paths.
+        let bare = tmp_home("stress-p2-bare");
+        assert!(crate::git::clean_git_cmd().args(["init", "--bare", "-b", "main"]).arg(&bare).status().unwrap().success());
+        let url = format!("file://{}", bare.display());
+        let base_oid = repo.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid;
+        repo.push_to_git_remote_with_lease(&url, "main", None).unwrap();
+
+        let ext = tmp_home("stress-p2-ext");
+        assert!(crate::git::clean_git_cmd().args(["clone", &url]).arg(&ext).status().unwrap().success());
+        for args in [vec!["config", "user.name", "T"], vec!["config", "user.email", "t@t"]] {
+            assert!(crate::git::clean_git_cmd().current_dir(&ext).args(args).status().unwrap().success());
+        }
+        fs::write(ext.join("README.md"), "clean upstream\n").unwrap();
+        assert!(crate::git::clean_git_cmd().current_dir(&ext).args(["commit", "-am", "clean"]).status().unwrap().success());
+        assert!(crate::git::clean_git_cmd().current_dir(&ext).args(["push", "origin", "main"]).status().unwrap().success());
+        let clean_tip = String::from_utf8(crate::git::clean_git_cmd().current_dir(&ext).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap().trim().to_string();
+
+        repo.fetch_only_from_git_remote_stats("origin", &url, "main").unwrap();
+        assert_eq!(repo.get_ref("main", "refs/remotes/origin/main").unwrap().unwrap().target_oid, clean_tip);
+        assert_eq!(repo.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid, base_oid, "fetch-only moved local main");
+
+        // Now push a poisoned commit touching `secrets/evil.txt` and ensure pull rejects advancing main (K1).
+        fs::create_dir_all(ext.join("secrets")).unwrap();
+        fs::write(ext.join("secrets/evil.txt"), "leak\n").unwrap();
+        assert!(crate::git::clean_git_cmd().current_dir(&ext).args(["add", "secrets/evil.txt"]).status().unwrap().success());
+        assert!(crate::git::clean_git_cmd().current_dir(&ext).args(["commit", "-m", "poison"]).status().unwrap().success());
+        assert!(crate::git::clean_git_cmd().current_dir(&ext).args(["push", "origin", "main"]).status().unwrap().success());
+
+        let pull_err = repo.fetch_from_git_remote_stats(Some("origin"), &url, "main").unwrap_err().to_string();
+        assert!(pull_err.contains("secrets/evil.txt") || pull_err.contains("encrypted layer"), "pull must reject private path: {pull_err}");
+        assert_eq!(repo.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid, base_oid);
+
+        // Pulling from a remote that is BEHIND local main (e.g. local main committed a private layer
+        // in layr.toml not yet pushed) must be a clean no-op, NOT a K1 error!
+        let bare2 = tmp_home("stress-p2-bare-behind");
+        assert!(crate::git::clean_git_cmd().args(["init", "--bare", "-b", "main"]).arg(&bare2).status().unwrap().success());
+        let url2 = format!("file://{}", bare2.display());
+        repo.push_to_git_remote_with_lease(&url2, "main", None).unwrap();
+        snap_msg(&repo, "main", "commit layr.toml with sec locally");
+        let ahead_oid = repo.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid;
+        repo.fetch_from_git_remote_stats(Some("origin"), &url2, "main").unwrap();
+        assert_eq!(repo.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid, ahead_oid);
     }
 }

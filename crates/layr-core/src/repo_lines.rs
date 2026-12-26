@@ -254,16 +254,15 @@ impl Repo {
     }
 
     /// Serialize creation and source changes in the same order as multi-line operations.
-    pub fn lock_line_creation(&self, name: &str, source: Option<&LineRecord>) -> Result<Vec<fs::File>> {
+    pub fn lock_line_creation(&self, name: &str, source: Option<&LineRecord>) -> Result<(Vec<crate::repo::LineWorkspaceGuard>, fs::File)> {
         let mut names = vec![name];
         if let Some(src) = source { names.push(&src.name); }
         names.sort_unstable();
         names.dedup();
-        let mut locks = names.into_iter().map(|n| self.lock_line_workspace(n)).collect::<Result<Vec<_>>>()?;
+        let locks = names.into_iter().map(|n| self.lock_line_workspace(n)).collect::<Result<Vec<_>>>()?;
         // A new name is absent from the migration's workspace lock set.
         let gate = self.git_migration_gate()?;
         gate.lock_shared()?;
-        locks.push(gate);
         if self.get_line(name)?.is_some() { bail!("line '{name}' already exists"); }
         if self.get_archived_line(name)?.is_some() { bail!("line '{name}' is archived; restore it with `layr sys restore {name}`"); }
         if let Some(src) = source {
@@ -275,7 +274,7 @@ impl Repo {
                 bail!("input_changed: source line moved");
             }
         }
-        Ok(locks)
+        Ok((locks, gate))
     }
 
     fn directory_id(path: &Path) -> Option<(u64, u64, Option<std::time::SystemTime>)> {

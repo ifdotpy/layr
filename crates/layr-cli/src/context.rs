@@ -34,6 +34,20 @@ impl CliCtx {
         Self::resolve_at(home_flag, project_flag, line_flag, json, cwd)
     }
 
+    fn discover_from_cwd(&mut self) {
+        if (self.project.is_none() || self.line.is_none())
+            && let Some((project, line)) = detect_from_cwd(&self.home, &self.cwd)
+            && self.project.as_ref().is_none_or(|p| *p == project)
+        {
+            self.project = Some(project);
+            if self.line.is_none() { self.line = line; }
+        }
+        if self.project.is_none() && let Some((project, line)) = detect_from_marker(&self.cwd) {
+            self.project = Some(project);
+            if self.line.is_none() { self.line = line; }
+        }
+    }
+
     pub fn resolve_at(
         home_flag: Option<PathBuf>,
         project_flag: Option<String>,
@@ -42,17 +56,7 @@ impl CliCtx {
         cwd: PathBuf,
     ) -> Result<Self> {
         let mut ctx = Self::explicit(home_flag, project_flag, line_flag, json, cwd)?;
-        if (ctx.project.is_none() || ctx.line.is_none())
-            && let Some((project, line)) = detect_from_cwd(&ctx.home, &ctx.cwd)
-            && ctx.project.as_ref().is_none_or(|p| *p == project)
-        {
-            ctx.project = Some(project);
-            ctx.line = ctx.line.or(line);
-        }
-        if ctx.project.is_none() && let Some((project, line)) = detect_from_marker(&ctx.cwd) {
-            ctx.project = Some(project);
-            ctx.line = ctx.line.or(line);
-        }
+        ctx.discover_from_cwd();
         Ok(ctx)
     }
 
@@ -67,24 +71,18 @@ impl CliCtx {
     /// Resolve a request-scoped context for an optional `cwd` override (used by `layr mcp serve`).
     /// Relative paths resolve against `self.cwd`; non-directory paths fail fast.
     pub fn for_cwd(&self, cwd_override: Option<&str>, json: bool) -> Result<Self> {
-        let target_cwd = match cwd_override {
-            Some(raw) if !raw.trim().is_empty() => {
-                let p = PathBuf::from(raw);
-                let resolved = if p.is_absolute() { p } else { self.cwd.join(p) };
-                if !resolved.is_dir() {
-                    bail!("requested cwd '{}' is not an existing directory", resolved.display());
-                }
-                resolved
+        if let Some(raw) = cwd_override.filter(|s| !s.trim().is_empty()) {
+            let p = PathBuf::from(raw);
+            let resolved = if p.is_absolute() { p } else { self.cwd.join(p) };
+            if !resolved.is_dir() {
+                bail!("requested cwd '{}' is not an existing directory", resolved.display());
             }
-            _ => self.cwd.clone(),
-        };
-        Self::resolve_at(
-            Some(self.home.clone()),
-            self.explicit_project.clone(),
-            self.explicit_line.clone(),
-            json,
-            target_cwd,
-        )
+            // Explicit `cwd` must discover project & line solely from `resolved`, never from server `-l` or `LAYR_PROJECT`/`LAYR_LINE`.
+            let mut ctx = Self { home: self.home.clone(), explicit_project: None, explicit_line: None, project: None, line: None, json, cwd: resolved };
+            ctx.discover_from_cwd();
+            return Ok(ctx);
+        }
+        Self::resolve_at(Some(self.home.clone()), self.explicit_project.clone(), self.explicit_line.clone(), json, self.cwd.clone())
     }
 
     pub fn require_project(&self) -> Result<String> {

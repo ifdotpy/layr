@@ -42,7 +42,7 @@ pub use protocol::{
 };
 pub use remote::{
     compute_allowed_layers, effective_remotes, lazy_clone_project, prune_meta_snapshot_caches, resolve_remote_policy,
-    push_snapshot_digest, stream_fetch_and_warm_cache, sync_pull, sync_pull_if_changed,
+    push_snapshot_digest, stream_fetch_and_warm_cache, sync_fetch, sync_pull, sync_pull_if_changed,
     sync_pull_git_layers, sync_push, PullOutcome,
     sync_push_git_layers, sync_push_git_layers_with_expect, sync_push_layers, sync_push_tags,
     sync_push_with_expect, sync_push_with_options, GitLayerSyncReport, LazyCloneReport, RemoteTransport, S3Store,
@@ -229,8 +229,35 @@ mod tests {
 
         let peer_b_home = init_named_home("peer-crud-b", "studio-2");
         let cfg_b = GlobalConfig::load_or_init(&peer_b_home).unwrap();
-        let rec_b = PeerRecord {  peer_id: cfg_b.peer.id.clone(), name: cfg_b.peer.name.clone(), pub_sign: cfg_b.peer.sign_public_b64.clone(), pub_box: cfg_b.peer.box_public_b64.clone(), caps: vec!["read".into()], added_at: now_unix() };
+        let rec_b = PeerRecord { peer_id: cfg_b.peer.id.clone(), name: cfg_b.peer.name.clone(), pub_sign: cfg_b.peer.sign_public_b64.clone(), pub_box: cfg_b.peer.box_public_b64.clone(), caps: vec!["read".into()], added_at: 12_345 };
+        // Invalid PeerRecords must be rejected without writing to the DB.
+        let mut bad_id = rec_b.clone();
+        bad_id.peer_id = "deadbeefdeadbeefdeadbeef".into();
+        let mut bad_sign = rec_b.clone();
+        bad_sign.pub_sign = "not-base64!!!".into();
+        let mut bad_box = rec_b.clone();
+        bad_box.pub_box = "AAAA".into();
+        for bad in [&bad_id, &bad_sign, &bad_box] {
+            assert!(register_peer(&repo.db, bad).is_err());
+        }
+        assert!(get_peer(&repo.db, &bad_id.peer_id).unwrap().is_none());
+        assert!(get_peer(&repo.db, &rec_b.peer_id).unwrap().is_none());
+
         register_peer(&repo.db, &rec_b).unwrap();
+        assert_eq!(get_peer(&repo.db, &cfg_b.peer.id).unwrap().unwrap().added_at, 12_345);
+
+        // Zero and negative added_at fall back to current unix time on initial insert.
+        for (idx, ts) in [(0, 0i64), (1, -1i64)] {
+            let h = init_named_home(&format!("peer-ts-{idx}"), &format!("ts-{idx}"));
+            let cfg = GlobalConfig::load_or_init(&h).unwrap();
+            let rec = PeerRecord {
+                peer_id: cfg.peer.id.clone(), name: cfg.peer.name.clone(),
+                pub_sign: cfg.peer.sign_public_b64.clone(), pub_box: cfg.peer.box_public_b64.clone(),
+                caps: vec!["read".into()], added_at: ts,
+            };
+            register_peer(&repo.db, &rec).unwrap();
+            assert!(get_peer(&repo.db, &cfg.peer.id).unwrap().unwrap().added_at > 1_000_000_000);
+        }
 
         let listed = list_peers(&repo.db).unwrap();
         assert!(listed.iter().any(|p| p.peer_id == cfg_b.peer.id));
@@ -266,6 +293,20 @@ mod tests {
         )
         .is_err());
 
+        // Signed requests outside MAX_CLOCK_SKEW_SECS (including i64::MIN) must fail freshness.
+        let now = now_unix();
+        for (ts, expect_ok) in [
+            (now - MAX_CLOCK_SKEW_SECS + 5, true),
+            (now - MAX_CLOCK_SKEW_SECS - 5, false),
+            (now + MAX_CLOCK_SKEW_SECS + 5, false),
+            (i64::MIN, false),
+        ] {
+            let ts_s = ts.to_string();
+            let msg = canonical_request_payload("POST", "/v2/objects/has", &ts_s, b"{}");
+            let sig = cfg_b.peer.sign_bytes(&msg).unwrap();
+            let res = verify_request_sig(&upgraded, "POST", "/v2/objects/has", &ts_s, b"{}", &sig);
+            assert_eq!(res.is_ok(), expect_ok, "ts={ts}: {res:?}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2216,10 +2257,17 @@ mod tests {
         let home_db = open_home_peers_db(&home_a).unwrap();
         assert!(revoke_caps(&home_db, "nonexistent-peer-id", &["write".into()]).is_err());
 
-        // Revoke `write` from peer B -> returns remaining caps without `write`.
+        // Revoke `write` from peer B -> returns remaining caps without `write` and propagates to project DB.
         let remaining = revoke_caps(&home_db, &cfg_b.peer.id, &["write".into()]).unwrap();
         assert!(remaining.contains(&"read".to_string()));
         assert!(!remaining.contains(&"write".to_string()));
+        let proj_peer = get_peer(&_repo_a.db, &cfg_b.peer.id).unwrap().unwrap();
+        assert!(!has_cap(&proj_peer, "write"), "home revoke_caps must propagate to project DB");
+
+        // Revoking on a project DB must NOT delete from home peers.sqlite.
+        assert!(revoke_peer(&_repo_a.db, &cfg_b.peer.id).unwrap());
+        assert!(get_peer(&home_db, &cfg_b.peer.id).unwrap().is_some());
+        register_peer(&_repo_a.db, &proj_peer).unwrap();
 
         // PeerServer immediately rejects write with 403 Forbidden while read still succeeds!
         let blob_id_2 = pool_b.put_blob(b"blocked-write-payload").unwrap();
@@ -2235,8 +2283,9 @@ mod tests {
         );
         client_b.has_objects(&[blob_id], &[]).await.unwrap();
 
-        // Revoke peer B completely -> returns true, then false on repeat.
+        // Revoke peer B completely -> returns true, propagates to project DB, then false on repeat.
         assert!(revoke_peer(&home_db, &cfg_b.peer.id).unwrap());
+        assert!(get_peer(&_repo_a.db, &cfg_b.peer.id).unwrap().is_none(), "home revoke_peer must propagate to project DB");
         assert!(!revoke_peer(&home_db, &cfg_b.peer.id).unwrap());
 
         // PeerServer immediately rejects ALL requests from peer B with 401 Unauthorized!

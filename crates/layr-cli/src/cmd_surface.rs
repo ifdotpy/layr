@@ -305,8 +305,6 @@ pub fn cmd_fork(ctx: &CliCtx, opts: ForkOptions) -> Result<()> {
 
 #[derive(clap::Args, Debug)]
 pub struct SnapOptions {
-    /// Message (omit for checkpoint)
-    pub message: Option<String>,
     /// Snapshot message (repeat `-m` for multiple paragraphs)
     #[arg(short = 'm', long = "message", action = clap::ArgAction::Append)]
     pub message_flag: Vec<String>,
@@ -327,9 +325,6 @@ pub struct SnapOptions {
     pub artifact: Option<String>,
     #[arg(long, default_value = "tree", hide_short_help = true, help_heading = "Advanced")]
     pub format: String,
-    /// Deprecated no-op
-    #[arg(long, hide = true)]
-    pub sweep: bool,
     #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub workspace: Option<PathBuf>,
     #[arg(long, hide_short_help = true, help_heading = "Advanced")]
@@ -368,7 +363,7 @@ pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<()> {
                         workspace: opts.workspace,
                         command: None,
                         exit_code: None,
-                        notes: opts.notes.or(opts.message).or(message_flag),
+                        notes: opts.notes.or(message_flag),
                         remote: opts.img.remote,
                     },
                 );
@@ -407,87 +402,26 @@ pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<()> {
         }
     }
 
-    // Fix positional arg ambiguity: when `-m <msg>` is passed alongside positional path(s)
-    // (`layr snap -m "msg" src/a.rs`), clap puts the first path into `opts.message`.
-    // Similarly, `layr snap --amend <path>` (without `-m`) treats an existing/dirty workspace
-    // path as a path filter and preserves HEAD's existing commit message + trailers.
-    let mut paths = opts.paths;
-    let mut pre_resolved = false;
-    let resolve_amend_path = |raw: &str| -> Result<Option<Option<String>>> {
-        if raw.is_empty() { bail!("commit message cannot be empty"); }
-        let repo = ctx.open_repo()?;
-        let line = ctx.active_line();
-        let line_rec = repo.get_line(&line)?.ok_or_else(|| anyhow!("line '{line}' not found"))?;
-        let line_root = PathBuf::from(&line_rec.path);
-        let slash = raw.replace('\\', "/");
-        let p = Path::new(&slash);
-        let explicit_path = p.is_absolute()
-            || p.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::CurDir));
-        if explicit_path {
-            return Ok(Some(cmd_vcs::resolve_cli_repo_path(ctx, &repo, &line, raw)?));
-        }
-        let st = repo.status(&line)?;
-        let dirty_match = |cand: &str| {
-            let prefix = format!("{cand}/");
-            st.changes_by_layer.values().flatten().any(|f| f.path == cand || f.path.starts_with(&prefix))
-        };
-        if let Some(norm) = cmd_vcs::resolve_cli_repo_path(ctx, &repo, &line, raw).ok().flatten()
-            && (dirty_match(&norm) || line_root.join(&norm).symlink_metadata().is_ok())
-        {
-            return Ok(Some(Some(norm)));
-        }
-        Ok(None)
-    };
-    let effective_msg = match (message_flag, opts.message) {
-        (Some(m), Some(first_path)) => {
-            paths.insert(0, first_path);
-            Some(m)
-        }
-        (Some(m), None) => Some(m),
-        (None, Some(first)) if opts.amend => {
-            if let Some(resolved_opt) = resolve_amend_path(&first)? {
-                let repo = ctx.open_repo()?;
-                let line = ctx.active_line();
-                let mut norm_paths = Vec::with_capacity(paths.len() + 1);
-                if let Some(norm) = resolved_opt { norm_paths.push(norm); }
-                for raw in paths {
-                    if raw.is_empty() { bail!("path cannot be empty"); }
-                    if let Some(p) = cmd_vcs::resolve_cli_repo_path(ctx, &repo, &line, &raw)? { norm_paths.push(p); }
-                }
-                paths = norm_paths;
-                pre_resolved = true;
-                None
-            } else {
-                Some(first)
-            }
-        }
-        (None, Some(m)) => Some(m),
-        (None, None) => None,
-    };
-    if effective_msg.as_deref().is_some_and(|m| m.lines().next().is_none_or(|l| l.trim().is_empty())) {
+    if message_flag.as_deref().is_some_and(|m| m.lines().next().is_none_or(|l| l.trim().is_empty())) {
         bail!("commit message cannot be empty");
     }
 
-    // 2. Lightweight working-copy checkpoint (`--checkpoint`, or bare `layr snap` with no message)
-    if opts.checkpoint
-        || (effective_msg.is_none()
-            && !opts.amend
-            && opts.layer.is_none()
-            && paths.is_empty())
-    {
-        return cmd_vcs::cmd_checkpoint_save(ctx, effective_msg);
+    // 2. Lightweight working-copy checkpoint (`--checkpoint`)
+    if opts.checkpoint {
+        if opts.amend || opts.layer.is_some() || opts.allow_mixed || !opts.paths.is_empty() {
+            bail!("--checkpoint cannot be combined with --amend, --layer, --allow-mixed, or path filters");
+        }
+        return cmd_vcs::cmd_checkpoint_save(ctx, message_flag);
     }
 
     // 3. Standard code snapshot (moves HEAD with layer routing + leak guard).
     // Empty message with `--amend` instructs `Repo::commit` to preserve HEAD's message & trailers.
-    let message = match effective_msg {
+    let message = match message_flag {
         Some(m) => m,
         None if opts.amend => String::new(),
-        None => bail!(
-            "provide a snapshot message: `layr snap \"fix planner\"` (or omit flags for a checkpoint)"
-        ),
+        None => bail!("pass `-m <message>` to commit, or `--checkpoint` to save a working-copy checkpoint"),
     };
-    cmd_vcs::cmd_commit(ctx, message, opts.layer, opts.amend, opts.allow_mixed, paths, pre_resolved)
+    cmd_vcs::cmd_commit(ctx, message, opts.layer, opts.amend, opts.allow_mixed, opts.paths)
 }
 
 #[derive(clap::Args, Debug, Default, serde::Serialize, serde::Deserialize)]

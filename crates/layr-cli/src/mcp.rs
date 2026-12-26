@@ -66,7 +66,7 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
             { "name": "layr_close", "description": "Drop workspace. force discards edits, reason records why.",
               "inputSchema": { "type": "object", "required": ["name"], "properties": {
                 "name": { "type": "string" }, "force": { "type": "boolean" }, "reason": { "type": "string" }, "cwd": { "type": "string" } } } },
-            { "name": "layr_snap", "description": "Commit with message (amend to rewrite tip), checkpoint without, or save artifact.",
+            { "name": "layr_snap", "description": "Commit with message (amend to rewrite tip), save checkpoint (`checkpoint: true`), or save artifact.",
               "inputSchema": { "type": "object", "properties": {
                 "message": { "type": "string" }, "layer": { "type": "string" }, "paths": { "type": "array", "items": { "type": "string" } },
                 "amend": { "type": "boolean" }, "checkpoint": { "type": "boolean" }, "artifact": { "type": "string" }, "cwd": { "type": "string" } } } },
@@ -375,7 +375,8 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                         "head_attachments": cmd_vcs::compact_attachments_json(&commit_atts),
                     }))?);
                 }
-                Ok(serde_json::to_string(&list_changes(&repo, non_empty(a.status).as_deref().map(ChangeStatus::from_str))?)?)
+                let filter = non_empty(a.status).as_deref().map(ChangeStatus::parse_strict).transpose()?;
+                Ok(serde_json::to_string(&list_changes(&repo, filter)?)?)
             }
             "layr_log" => {
                 let a: LogArgs = de_args(args)?;
@@ -478,14 +479,14 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                         }
                     }
                 }
-                if a.checkpoint || (!a.amend && message.is_none() && layer.is_none() && paths.is_empty()) {
+                if a.checkpoint {
                     if a.amend { anyhow::bail!("cannot combine `amend` with `checkpoint`"); }
                     return Ok(serde_json::to_string(&cmd_vcs::execute_checkpoint_save(&req_ctx, message)?)?);
                 }
                 let msg = match message {
                     Some(m) => m,
                     None if a.amend => String::new(),
-                    None => anyhow::bail!("missing `message` for snapshot"),
+                    None => anyhow::bail!("pass `message` to commit, or `checkpoint: true` to save a working-copy checkpoint"),
                 };
                 let commits = cmd_vcs::execute_commit_and_sync(
                     &req_ctx,

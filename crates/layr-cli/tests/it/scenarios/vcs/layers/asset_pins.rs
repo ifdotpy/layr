@@ -8,7 +8,7 @@ fn cli_v2_6_asset_layer_pins_from_git_and_continuous_remote() {
     layr_ok(&home, None, &["new", "studio"]);
     let main_dir = home.join("projects/studio/lines/main");
     fs::write(main_dir.join("README.md"), "# Studio\n").unwrap();
-    layr_ok(&home, Some(&main_dir), &["snap", "init"]);
+    layr_ok(&home, Some(&main_dir), &["snap", "-m", "init"]);
 
     // 1. Asset layer creation with --visibility asset & --max-cache-gb
     let create_asset = layr_ok(&home,

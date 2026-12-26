@@ -126,13 +126,12 @@ pub fn finish(repo: &Repo, job: &Job, execution: Result<(layr_run::RunResult, Op
         Err(e) => return Err(e),
     };
     let mut retain = || -> Result<()> {
-        let barrier;
-        if let Some((outputs, _)) = job.outputs.get() {
+        let _barrier = if let Some((outputs, _)) = job.outputs.get() {
             value.as_object_mut().unwrap().extend(outputs.as_object().unwrap().clone());
+            None
         } else {
-            barrier = Repo::snapshot_barrier(&repo.home)?;
-            barrier.lock_shared()?;
-        }
+            Some(repo.pool.lock_gc_shared()?)
+        };
         let file = job.reader()?;
         let mut oid = String::new();
         if file.metadata()?.len() > 0 && let Some(id) = job.store(repo) {

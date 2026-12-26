@@ -646,8 +646,7 @@ impl CacheManager {
         repo: &Repo, commit_oid: &str, cache_name: &str, src_dir: &Path, adapter: &str, platform: &PlatformKey,
         origin: Option<&CacheOriginMeta>,
     ) -> Result<SaveOutcome> {
-        let barrier = Repo::snapshot_barrier(&repo.home)?;
-        barrier.lock_shared()?;
+        let _barrier = repo.pool.lock_gc_shared()?;
         let out = Self::stage_cache(repo, commit_oid, cache_name, src_dir, adapter, platform, None, None, origin, None, &mut InstallChecks::default())?;
         if let SaveOutcome::Published(rec) = &out { Self::record_entry(repo, rec)?; }
         Ok(out)
@@ -717,8 +716,7 @@ impl CacheManager {
             Admission::Publish(identity, owed) => (identity, owed),
             Admission::Skip(skip) => return Ok(SaveOutcome::Skipped(skip)),
         };
-        let barrier = Repo::snapshot_barrier(&repo.home)?;
-        barrier.lock_shared()?;
+        let _barrier = repo.pool.lock_gc_shared()?;
         let (entry, mut meta) = Self::ingest(repo, head, name, dir, &decl.adapter, platform, Some(root), Some(rel), install_ids, owed)?;
         if adapter_for_name(&decl.adapter).executable(&decl.adapter).is_some() {
             // Preserve the workspace's post-lowering marker across saves so unchanged lowered
@@ -3253,8 +3251,7 @@ impl CacheManager {
             let id = crate::adapters::node::install_identity(&adapter.to_ascii_lowercase(), root, Some(&rel))?;
             Some((id.clone(), id))
         } else { None };
-        let barrier = Repo::snapshot_barrier(&repo.home)?;
-        barrier.lock_shared()?;
+        let _barrier = repo.pool.lock_gc_shared()?;
         let (rec, _) = Self::ingest(repo, commit_oid, cache_name, src_dir, adapter, platform, None, None, install_ids, BTreeMap::new())?;
         Self::record_entry(repo, &rec)?;
         Ok(rec)

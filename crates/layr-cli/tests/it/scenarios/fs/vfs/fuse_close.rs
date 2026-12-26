@@ -143,7 +143,7 @@ fn land_close_preserves_merge_success_on_close_failure_and_close_expect_tip_guar
     run_ok(&home, &main, &["close", "tip-line", "--expect-tip", &tip_oid]);
     assert!(repo.get_line("tip-line")?.is_none());
 
-    // 2. `layr land --close --json` exits 0 and reports `kept_open_reason` if close fails after landing.
+    // 2. `layr land --close --json` exits non-zero and reports `kept_open_reason` if close fails after landing.
     run_ok(&home, &main, &["fork", "stash-line"]);
     let stash_dir = repo.project_dir.join("lines/stash-line");
     fs::write(stash_dir.join("f.txt"), "v2\n")?;
@@ -156,7 +156,9 @@ fn land_close_preserves_merge_success_on_close_failure_and_close_expect_tip_guar
         .output()?;
     assert!(st.status.success(), "{st:?}");
 
-    let raw_out = run_ok(&home, &stash_dir, &["--json", "land", "--close"]);
+    let cmd_out = layr_cmd(&home, &stash_dir).args(["--json", "land", "--close"]).output()?;
+    assert!(!cmd_out.status.success(), "land --close must exit non-zero when close fails: {cmd_out:?}");
+    let raw_out = String::from_utf8_lossy(&cmd_out.stdout);
     let out: Value = serde_json::from_str(&raw_out)
         .unwrap_or_else(|e| panic!("failed to parse land --json output: {e}; raw={raw_out:?}"));
     assert_eq!(fs::read_to_string(main.join("f.txt"))?, "v2\n");

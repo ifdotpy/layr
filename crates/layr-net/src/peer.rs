@@ -3,12 +3,11 @@
 //! Pure Ed25519 + X25519 identity — zero host OS UID/SID coupling anywhere.
 
 use anyhow::{anyhow, bail, Result};
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use ed25519_dalek::VerifyingKey;
 use layr_core::{
     now_unix, verify_peer_signature, GlobalConfig, LocalPeerConfig, PeerRecord, ProjectDb, Repo,
 };
-use layr_objects::{wrap_layer_key, LayerKey};
+use layr_objects::{decode_b64_array, wrap_layer_key, LayerKey};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -25,12 +24,7 @@ pub const MAX_CLOCK_SKEW_SECS: i64 = 300;
 /// Derive the canonical 24-hex-char Peer ID from a base64 Ed25519 public key.
 /// Matches `LocalPeerConfig::generate` in `layr-core`.
 pub fn derive_peer_id(pub_sign_b64: &str) -> Result<String> {
-    let raw = B64
-        .decode(pub_sign_b64.trim())
-        .map_err(|e| anyhow!("invalid peer Ed25519 public key base64: {e}"))?;
-    let arr: [u8; 32] = raw
-        .try_into()
-        .map_err(|_| anyhow!("invalid peer Ed25519 public key length (expected 32 bytes)"))?;
+    let arr = decode_b64_array::<32>(pub_sign_b64.trim(), "peer Ed25519 public key")?;
     // Validate that the bytes represent a valid Ed25519 point.
     let _vk = VerifyingKey::from_bytes(&arr)
         .map_err(|e| anyhow!("invalid Ed25519 verifying key: {e}"))?;
@@ -39,11 +33,7 @@ pub fn derive_peer_id(pub_sign_b64: &str) -> Result<String> {
 
 /// Decode and validate a 32-byte X25519 public key from base64.
 pub fn decode_box_public(pub_box_b64: &str) -> Result<[u8; 32]> {
-    let raw = B64
-        .decode(pub_box_b64.trim())
-        .map_err(|e| anyhow!("invalid peer X25519 public key base64: {e}"))?;
-    raw.try_into()
-        .map_err(|_| anyhow!("invalid peer X25519 public key length (expected 32 bytes)"))
+    decode_b64_array(pub_box_b64.trim(), "peer X25519 public key")
 }
 
 /// Validate a `PeerRecord`'s cryptographic fields (`peer_id` matches `pub_sign`, valid `pub_box`).
@@ -258,9 +248,7 @@ pub fn load_merged_peers(repo: &Repo) -> std::collections::BTreeMap<String, Peer
 /// excluded and listed in `revoked_peers`.
 pub fn rotate_private_layer_key(repo: &Repo, layer_name: &str) -> Result<LayerKeyRotationReport> {
     let layer_name = layer_name.trim();
-    if layer_name.is_empty() || layer_name == "main" || layer_name.contains('/') || layer_name.contains('\\') || layer_name.contains("..") {
-        bail!("invalid private layer name '{layer_name}'");
-    }
+    layr_core::layer::validate_non_main_layer_name(layer_name)?;
     let layers = repo.list_layers()?;
     let layer_rec = layers.iter().find(|l| l.name == layer_name)
         .ok_or_else(|| anyhow!("private layer '{layer_name}' not found"))?;
@@ -271,7 +259,7 @@ pub fn rotate_private_layer_key(repo: &Repo, layer_name: &str) -> Result<LayerKe
     let (old_key_id, new_key) = (old_key.key_id(), LayerKey::generate());
     let new_key_id = new_key.key_id();
     let next_epoch = layer_rec.wrapped_keys.iter()
-        .filter(|w| w.signer_peer_id.is_some() && w.signature_b64.is_some())
+        .filter(|w| w.is_signed())
         .map(|w| w.key_epoch).max().unwrap_or(0).saturating_add(1);
     let (local_peer_id, my_box_pub) = (repo.global_cfg.peer.id.clone(), repo.global_cfg.peer.box_public_bytes()?);
     let sign_wk = |mut wk: layr_objects::WrappedLayerKey| -> Result<layr_objects::WrappedLayerKey> {
@@ -434,6 +422,10 @@ pub fn sign_request(
     })
 }
 
+fn is_fresh_timestamp(now: i64, ts: i64) -> bool {
+    now.abs_diff(ts) <= MAX_CLOCK_SKEW_SECS as u64
+}
+
 /// Verify an incoming HTTP request's Ed25519 signature (`X-Layr-Peer`, `X-Layr-Ts`, `X-Layr-Sig`)
 /// against a registered `PeerRecord`, checking both timestamp freshness and cryptographic validity.
 pub fn verify_request_sig(
@@ -448,9 +440,9 @@ pub fn verify_request_sig(
         .trim()
         .parse()
         .map_err(|_| anyhow!("invalid X-Layr-Ts timestamp header"))?;
-    let skew = (now_unix() - ts).abs();
-    if skew > MAX_CLOCK_SKEW_SECS {
-        bail!("request timestamp expired or skewed by {skew}s (max {MAX_CLOCK_SKEW_SECS}s)");
+    let now = now_unix();
+    if !is_fresh_timestamp(now, ts) {
+        bail!("request timestamp expired or skewed by {}s (max {MAX_CLOCK_SKEW_SECS}s)", now.abs_diff(ts));
     }
     let msg = canonical_request_payload(method, path_and_query, ts_str.trim(), body);
     let ok = verify_peer_signature(&peer.pub_sign, &msg, sig_b64.trim())?;
@@ -458,4 +450,26 @@ pub fn verify_request_sig(
         bail!("invalid Ed25519 signature for peer '{}'", peer.peer_id);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamp_freshness_boundaries_and_overflow_safety() {
+        let now = 1_750_000_000i64;
+        for (ts, expected) in [
+            (now, true),
+            (now - MAX_CLOCK_SKEW_SECS, true),
+            (now + MAX_CLOCK_SKEW_SECS, true),
+            (now - MAX_CLOCK_SKEW_SECS - 1, false),
+            (now + MAX_CLOCK_SKEW_SECS + 1, false),
+            (i64::MIN, false),
+            (i64::MIN + now, false),
+            (i64::MAX, false),
+        ] {
+            assert_eq!(is_fresh_timestamp(now, ts), expected, "ts={ts}");
+        }
+    }
 }

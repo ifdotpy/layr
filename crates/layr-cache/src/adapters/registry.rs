@@ -201,10 +201,8 @@ pub(crate) fn cache_ancestor_dirs(
 
 /// Verify that `path`, if present (not `NotFound`), resolves to a regular file inside `canon_root`.
 pub(crate) fn checked_workspace_file(canon_root: &Path, path: &Path) -> Result<Option<PathBuf>> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+    if layr_objects::fsutil::lstat_opt(path).with_context(|| format!("stat {}", path.display()))?.is_none() {
+        return Ok(None);
     }
     let canon_p = fs::canonicalize(path).with_context(|| format!("resolve lockfile {}", path.display()))?;
     if !canon_p.starts_with(canon_root) {
@@ -246,7 +244,8 @@ fn resolve_gate_targets(
                 let lock = checked_workspace_file(&cr, &path)?.context("lockfile vanished")?;
                 program = manager;
                 let dir = lock.parent().context("lockfile directory")?.to_path_buf();
-                if !dirs.contains(&dir) { dirs.insert(0, dir); }
+                dirs.insert(0, dir);
+                dirs.dedup();
             }
             None if generic => bail!("unsupported_version: adapter '{adapter_id}' cannot resolve package-manager gate without a recognized lockfile in {}", root.display()),
             None => {}
@@ -270,32 +269,29 @@ pub fn resolve_gates(
 /// Kitware `1.11.1.git.kitware.jobserver-1`, and `1.100.1-nightly`, while ignoring 4-part
 /// all-numeric tokens (e.g. IP addresses) and overflowing integers.
 pub fn extract_semver(text: &str) -> Option<Semver> {
-    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    for raw_tok in text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';')) {
+    let parse_u32 = |s: &str| s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse().ok()).flatten();
+    text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';')).find_map(|raw_tok| {
         let tok = raw_tok.trim_start_matches('v').trim_end_matches(':');
-        let core = tok.split(['-', '+']).next().unwrap_or(tok);
+        let core = tok.split(['-', '+']).next()?;
         let parts: Vec<&str> = core.split('.').collect();
         // Require MAJOR.MINOR and reject 4+ all-numeric dotted strings (e.g. IPv4 `1.2.3.4`).
-        if parts.len() < 2 || !is_digits(parts[0]) || !is_digits(parts[1])
-            || (parts.len() >= 4 && is_digits(parts[3]))
-        {
-            continue;
+        let [maj, min, rest @ ..] = parts.as_slice() else { return None };
+        if rest.get(1).is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
+            return None;
         }
-        let patch_str = parts.get(2).copied().unwrap_or("0");
-        let patch_len = patch_str.bytes().take_while(|b| b.is_ascii_digit()).count();
-        let patch_tail = &patch_str[patch_len..];
-        // Allow trailing dev marker on patch (e.g. `21.0.0git`), reject random punctuation.
-        if (parts.len() >= 3 && patch_len == 0)
-            || (!patch_tail.is_empty() && !patch_tail.bytes().all(|b| b.is_ascii_alphabetic()))
-        {
-            continue;
-        }
-        let Ok(major) = parts[0].parse::<u32>() else { continue };
-        let Ok(minor) = parts[1].parse::<u32>() else { continue };
-        let Ok(patch) = (if patch_len == 0 { Ok(0) } else { patch_str[..patch_len].parse::<u32>() }) else { continue };
-        return Some([major, minor, patch]);
-    }
-    None
+        let patch = match rest.first().copied() {
+            None => 0,
+            Some(p) => {
+                let n = p.bytes().take_while(u8::is_ascii_digit).count();
+                // Allow trailing dev marker on patch (e.g. `21.0.0git`), reject random punctuation.
+                if !p[n..].bytes().all(|b| b.is_ascii_alphabetic()) {
+                    return None;
+                }
+                p[..n].parse().ok()?
+            }
+        };
+        Some([parse_u32(maj)?, parse_u32(min)?, patch])
+    })
 }
 
 /// Check an already-observed `--version` output against the built-in version gate for
@@ -311,7 +307,9 @@ pub fn check_version_output(adapter_name: &str, op: &str, version_output: &str) 
     let trimmed = version_output.trim_start();
     let manifest = builtin_manifests().get(adapter_id);
     let has_detectors = manifest.is_some_and(|m| {
-        m.ops.iter().any(|g| g.op == op && (!g.detect_prefixes.is_empty() || !g.detect_contains.is_empty() || !g.detect_aliases.is_empty()))
+        m.ops.iter().any(|g| {
+            g.op == op && [&g.detect_prefixes, &g.detect_contains, &g.detect_aliases].into_iter().any(|v| !v.is_empty())
+        })
     });
     let gates = if let (true, Some(m)) = (has_detectors, manifest) {
         m.ops.iter().find(|g| {
@@ -682,8 +680,17 @@ mod tests {
             std::os::unix::fs::symlink(&out_guard.0, tmp_ws.join("esc")).unwrap();
             fs::write(out_guard.0.join("package-lock.json"), b"{}").unwrap();
             assert!(resolve_gates("node", "node", "relocate", Some(tmp_ws), Some(Path::new("esc/node_modules"))).is_err());
+            let canon_root = fs::canonicalize(tmp_ws).unwrap();
+            let mut esc_probed = Vec::new();
+            check_runtime_gate_with("cargo", "relocate", tmp_ws, Some(Path::new("esc/target")), |_, dir| {
+                esc_probed.push(dir.to_path_buf());
+                Some("rustc 1.95.0".to_string())
+            }).unwrap();
+            assert_eq!(esc_probed, vec![canon_root]);
             fs::remove_file(tmp_ws.join("esc")).unwrap();
         }
+        // Relative `./` prefix in cache path is ignored cleanly.
+        assert_eq!(cache_ancestor_dirs(tmp_ws, Some(Path::new("./web/node_modules"))).unwrap().len(), 2);
         // Nested subproject lockfile resolves gate AND probes tool version in the subproject dir.
         fs::write(web_dir.join("pnpm-lock.yaml"), b"lockfileVersion: '9.0'\n").unwrap();
         let canon_web = fs::canonicalize(&web_dir).unwrap();
@@ -694,10 +701,18 @@ mod tests {
         }).unwrap_err();
         assert!(err.to_string().contains("unsupported_version"), "{err:#}");
         assert_eq!(probed, vec![("pnpm".to_string(), canon_web.clone())]);
+        let mut ok_probed = Vec::new();
         check_runtime_gate_with("node", "relocate", tmp_ws, Some(web_nm), |_, dir| {
+            ok_probed.push(dir.to_path_buf());
             Some(if dir == canon_web { "12.15.0" } else { "9.15.0" }.to_string())
         }).unwrap();
+        assert_eq!(ok_probed, vec![canon_web]);
         fs::remove_file(web_dir.join("pnpm-lock.yaml")).unwrap();
+
+        // Direct check_runtime_gate fails closed on generic `node` without a lockfile.
+        assert!(check_runtime_gate("node", "relocate", tmp_ws, None).is_err());
+        assert_eq!(extract_semver("+1.2.3"), None);
+        assert_eq!(extract_semver("1.+2.3"), None);
 
         fs::write(web_dir.join("yarn.lock"), b"# yarn\n").unwrap();
         assert!(resolve_gates("node", "node", "relocate", Some(tmp_ws), Some(web_nm)).unwrap().is_empty());

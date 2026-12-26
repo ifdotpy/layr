@@ -6,7 +6,7 @@
 //! `git://` remotes strictly admit `Layer("main")` ONLY and refuse/filter private layers.
 
 use crate::protocol::{
-    apply_project_meta_checked, block_on_net, build_http_client, read_project_meta_snapshot,
+    apply_project_meta_checked, apply_project_meta_opts, block_on_net, build_http_client, read_project_meta_snapshot,
     validate_raw_blob_frame, MetaFetch, PeerClient, ProjectMetaSnapshot, ProjectPushRequest, BATCH_KIND_BLOB,
     BATCH_KIND_GIT,
 };
@@ -988,15 +988,20 @@ fn push_objects_peer(
 /// - `OnDemand`: pulls cache metadata (so `ReadThroughCascade` can fetch on demand) without
 ///   eagerly downloading cache blobs unless `include_caches_override == Some(true)`.
 /// - `Never`: skips caches completely (always enforced for `git://`).
-pub fn sync_pull(
-    repo: &Repo,
-    remote_name: &str,
-    include_caches_override: Option<bool>,
-) -> Result<SyncReport> {
-    match sync_pull_if_changed(repo, remote_name, include_caches_override, None)? {
+fn sync_pull_unconditional(repo: &Repo, remote_name: &str, include_caches_override: Option<bool>, fetch_only: bool) -> Result<SyncReport> {
+    match sync_pull_inner(repo, remote_name, include_caches_override, None, fetch_only)? {
         PullOutcome::Pulled { report, .. } => Ok(report),
         PullOutcome::NotModified => bail!("remote '{remote_name}' answered 304 to an unconditional request"),
     }
+}
+
+pub fn sync_pull(repo: &Repo, remote_name: &str, include_caches_override: Option<bool>) -> Result<SyncReport> {
+    sync_pull_unconditional(repo, remote_name, include_caches_override, false)
+}
+
+/// Fetch objects, commits, and remote tracking refs without advancing local `refs/heads/*`.
+pub fn sync_fetch(repo: &Repo, remote_name: &str, include_caches_override: Option<bool>) -> Result<SyncReport> {
+    sync_pull_unconditional(repo, remote_name, include_caches_override, true)
 }
 
 /// Result of [`sync_pull_if_changed`].
@@ -1008,45 +1013,26 @@ pub enum PullOutcome {
     Pulled { report: SyncReport, etag: Option<String> },
 }
 
-/// [`sync_pull`] that sends `etag` to a `peer://` or `layr://` remote. A peer that still
-/// has this ETag answers 304 and nothing is downloaded or applied. Other transports and
-/// older peers always pull.
-pub fn sync_pull_if_changed(
-    repo: &Repo,
-    remote_name: &str,
-    include_caches_override: Option<bool>,
-    etag: Option<&str>,
-) -> Result<PullOutcome> {
+/// [`sync_pull`] that sends `etag` to a `peer://` or `layr://` remote.
+pub fn sync_pull_if_changed(repo: &Repo, remote_name: &str, include_caches_override: Option<bool>, etag: Option<&str>) -> Result<PullOutcome> {
+    sync_pull_inner(repo, remote_name, include_caches_override, etag, false)
+}
+
+fn sync_pull_inner(repo: &Repo, remote_name: &str, include_caches_override: Option<bool>, etag: Option<&str>, fetch_only: bool) -> Result<PullOutcome> {
     let (cfg, policy) = resolve_remote_policy(repo, remote_name)?;
     let transport = RemoteTransport::parse(&policy.url)?;
     transport.ensure_serves_project(remote_name, &repo.project)?;
-
-    let fetch_cache_meta = if transport.is_git() {
-        false
-    } else {
-        match include_caches_override {
-            Some(v) => v,
-            None => policy.caches != CacheSyncPolicy::Never,
-        }
-    };
+    let fetch_cache_meta = !transport.is_git() && include_caches_override.unwrap_or(policy.caches != CacheSyncPolicy::Never);
     let eager_cache_blobs = effective_include_caches(&transport, &policy, include_caches_override);
-
     match &transport {
         RemoteTransport::Git { url } => {
-            let (_tip, transferred_git, synced_commits) = repo.fetch_from_git_remote_stats(Some(remote_name), url, "main")?;
-            let filtered: Vec<String> = policy
-                .layers
-                .iter()
-                .filter(|l| l.as_str() != "main")
-                .cloned()
-                .collect();
-            let report = SyncReport {
-                transferred_git,
-                synced_commits,
-                synced_refs: 1,
-                filtered_layers: filtered,
-                ..SyncReport::new(remote_name, "git")
+            let (_tip, transferred_git, synced_commits) = if fetch_only {
+                repo.fetch_only_from_git_remote_stats(remote_name, url, "main")?
+            } else {
+                repo.fetch_from_git_remote_stats(Some(remote_name), url, "main")?
             };
+            let filtered = policy.layers.iter().filter(|l| l.as_str() != "main").cloned().collect();
+            let report = SyncReport { transferred_git, synced_commits, synced_refs: 1, filtered_layers: filtered, ..SyncReport::new(remote_name, "git") };
             Ok(PullOutcome::Pulled { report, etag: None })
         }
         RemoteTransport::Peer { .. } | RemoteTransport::LayrCloud { .. } | RemoteTransport::S3 { .. } => {
@@ -1057,9 +1043,7 @@ pub fn sync_pull_if_changed(
                 MetaFetch::NotModified => return Ok(PullOutcome::NotModified),
                 MetaFetch::Changed { snapshot, etag } => (snapshot, etag),
             };
-            let report = apply_pulled_snapshot(
-                repo, remote_name, transport.label(), &snap, &allowed_layers, fetch_cache_meta, eager_cache_blobs, backend,
-            )?;
+            let report = apply_pulled_snapshot(repo, remote_name, transport.label(), &snap, &allowed_layers, fetch_cache_meta, eager_cache_blobs, fetch_only, backend)?;
             Ok(PullOutcome::Pulled { report, etag })
         }
     }
@@ -1132,28 +1116,17 @@ pub fn lazy_clone_project(
 
     let filtered = filter_snapshot_by_layers(&snap, &allowed_layers, true);
     let full_req = snapshot_to_push_req(filtered);
-    let applied = apply_project_meta_checked(&repo, &full_req, None, &format!("clone from {remote_name}"))
+    let applied = apply_project_meta_opts(&repo, &full_req, None, &format!("clone from {remote_name}"), true, true)
         .map_err(|e| anyhow!("apply metadata during lazy clone: {}", e.message))?;
 
     // Point `main` line heads at the fetched remote refs WITHOUT downloading or materializing blobs!
-    let main_oid = repo
-        .get_ref("main", "refs/heads/main")?
-        .map(|r| r.target_oid);
+    let main_oid = repo.get_ref("main", "refs/heads/main")?.map(|r| r.target_oid);
     let mut layer_heads = std::collections::BTreeMap::new();
-    if let Some(ref oid) = main_oid {
-        layer_heads.insert("main".to_string(), oid.clone());
-    }
+    if let Some(ref oid) = main_oid { layer_heads.insert("main".to_string(), oid.clone()); }
     let unlocked = repo.layer_keys().unwrap_or_default();
     for layer in repo.list_layers().unwrap_or_default() {
-        if layer.name == "main" {
-            continue;
-        }
-        if layer.visibility.is_encrypted() && !unlocked.contains_key(&layer.name) {
-            continue;
-        }
-        if let Ok(Some(r)) =
-            repo.get_ref(&layer.name, &format!("refs/layers/{}/heads/main", layer.name))
-        {
+        if layer.name == "main" || (layer.visibility.is_encrypted() && !unlocked.contains_key(&layer.name)) { continue; }
+        if let Ok(Some(r)) = repo.get_ref(&layer.name, &format!("refs/layers/{}/heads/main", layer.name)) {
             layer_heads.insert(layer.name, r.target_oid);
         }
     }
@@ -1238,9 +1211,20 @@ fn apply_pulled_snapshot(
     allowed_layers: &BTreeSet<String>,
     fetch_cache_meta: bool,
     eager_cache_blobs: bool,
+    fetch_only: bool,
     backend: PullBackend,
 ) -> Result<SyncReport> {
-    let filtered_snap = filter_snapshot_by_layers(snap, allowed_layers, fetch_cache_meta);
+    let mut filtered_snap = filter_snapshot_by_layers(snap, allowed_layers, fetch_cache_meta);
+    if fetch_only {
+        filtered_snap.refs.retain(|r| !r.name.starts_with("refs/remotes/"));
+        for r in &mut filtered_snap.refs {
+            if r.layer == layr_core::MAIN_LAYER && let Some(b) = r.name.strip_prefix("refs/heads/") {
+                r.name = format!("refs/remotes/{remote_name}/{b}");
+            } else if let Some(rest) = r.name.strip_prefix(&format!("refs/layers/{}/heads/", r.layer)) {
+                r.name = format!("refs/layers/{}/remotes/{remote_name}/{rest}", r.layer);
+            }
+        }
+    }
     let layer_only = ProjectPushRequest {
         layers: filtered_snap.layers.clone(),
         ..Default::default()
@@ -1248,11 +1232,13 @@ fn apply_pulled_snapshot(
     apply_project_meta_checked(repo, &layer_only, None, &format!("pull from {remote_name}"))
         .map_err(|e| anyhow!("apply layers on {transport_label} pull: {}", e.message))?;
 
+    let gc_barrier = repo.pool.lock_gc_shared()?;
     let (pulled_blobs, pulled_git, skipped) =
         pull_missing_objects_parallel(repo, &filtered_snap, eager_cache_blobs, backend)?;
 
-    let applied = apply_project_meta_checked(repo, &snapshot_to_push_req(filtered_snap), None, &format!("pull from {remote_name}"))
+    let applied = apply_project_meta_opts(repo, &snapshot_to_push_req(filtered_snap), None, &format!("pull from {remote_name}"), false, false)
         .map_err(|e| anyhow!("apply metadata on {transport_label} pull: {}", e.message))?;
+    drop(gc_barrier);
 
     Ok(SyncReport {
         transferred_blobs: pulled_blobs,
@@ -1265,24 +1251,15 @@ fn apply_pulled_snapshot(
     })
 }
 
-pub fn compute_allowed_layers(
-    policy: &RemotePolicyConfig,
-    explicit: Option<&[String]>,
-) -> BTreeSet<String> {
-    let mut allowed: BTreeSet<String> = if policy.layers.is_empty() {
-        ["main".to_string()].into_iter().collect()
-    } else {
-        policy.layers.iter().cloned().collect()
-    };
-    if let Some(req) = explicit {
-        let req_set: BTreeSet<String> = req.iter().cloned().collect();
-        if allowed.contains("*") {
-            allowed = req_set;
-        } else {
-            allowed = allowed.intersection(&req_set).cloned().collect();
+pub fn compute_allowed_layers(policy: &RemotePolicyConfig, explicit: Option<&[String]>) -> BTreeSet<String> {
+    let allowed: BTreeSet<String> = if policy.layers.is_empty() { ["main".to_string()].into_iter().collect() } else { policy.layers.iter().cloned().collect() };
+    match explicit {
+        Some(req) => {
+            let req_set: BTreeSet<String> = req.iter().cloned().collect();
+            if allowed.contains("*") { req_set } else { allowed.intersection(&req_set).cloned().collect() }
         }
+        None => allowed,
     }
-    allowed
 }
 
 fn filter_snapshot_by_layers(snap: &ProjectMetaSnapshot, allowed: &BTreeSet<String>, include_caches: bool) -> ProjectMetaSnapshot {
@@ -1683,7 +1660,7 @@ async fn drain_blob_wave(
         let mut missing = Vec::new();
         let mut ready = Vec::new();
         for (id, priv_flag) in wave.drain(..) {
-            if pool.has_blob(&id) {
+            if pool.touch_blob_if_present(&id) {
                 *skipped_cnt += 1;
                 ready.push((id, priv_flag));
             } else {
@@ -1828,7 +1805,6 @@ fn pull_missing_objects_parallel(
 pub(crate) fn prepare_push_snapshot(repo: &Repo, remote_name: &str, existing: Option<&ProjectMetaSnapshot>, snapshot: &mut ProjectMetaSnapshot) -> Result<()> {
     let Ok(my_sec) = repo.global_cfg.peer.box_secret_bytes() else { return Ok(()); };
     let (local_keys, my_id) = (repo.layer_keys().unwrap_or_default(), repo.global_cfg.peer.id.as_str());
-    let is_signed = |w: &layr_objects::WrappedLayerKey| w.signer_peer_id.is_some() && w.signature_b64.is_some();
     let existing_oids: HashSet<&str> = existing.map(|e| e.commits.iter().map(|c| c.oid.as_str()).collect()).unwrap_or_default();
     let mut omit_layers: HashSet<String> = HashSet::new();
     for l in &snapshot.layers {
@@ -1839,11 +1815,11 @@ pub(crate) fn prepare_push_snapshot(repo: &Repo, remote_name: &str, existing: Op
         let required_key = match rem_l {
             None => local_key.cloned(),
             Some(rem_l) => {
-                let rem_signed = rem_l.wrapped_keys.iter().any(is_signed);
+                let rem_signed = rem_l.wrapped_keys.iter().any(layr_objects::WrappedLayerKey::is_signed);
                 let rem_key = rem_l.wrapped_keys.iter().find(|w| w.peer_id == my_id).and_then(|wk| layr_objects::unwrap_layer_key(wk, &l.name, &my_sec).ok());
                 if rem_signed {
-                    let local_ep = l.wrapped_keys.iter().filter(|w| is_signed(w)).map(|w| w.key_epoch).max().unwrap_or(0);
-                    let rem_ep = rem_l.wrapped_keys.iter().filter(|w| is_signed(w)).map(|w| w.key_epoch).max().unwrap_or(0);
+                    let local_ep = l.wrapped_keys.iter().filter(|w| w.is_signed()).map(|w| w.key_epoch).max().unwrap_or(0);
+                    let rem_ep = rem_l.wrapped_keys.iter().filter(|w| w.is_signed()).map(|w| w.key_epoch).max().unwrap_or(0);
                     if local_ep > rem_ep {
                         local_key.cloned()
                     } else {
@@ -1855,7 +1831,7 @@ pub(crate) fn prepare_push_snapshot(repo: &Repo, remote_name: &str, existing: Op
                         }
                         active_rem
                     }
-                } else if l.wrapped_keys.iter().any(is_signed) {
+                } else if l.wrapped_keys.iter().any(layr_objects::WrappedLayerKey::is_signed) {
                     local_key.cloned()
                 } else if !rem_l.wrapped_keys.is_empty() && local_key.is_none_or(|lk| rem_key.as_ref().is_none_or(|rk| rk != lk)) {
                     if new_commits.is_empty() {
@@ -1900,9 +1876,11 @@ pub(crate) fn merge_meta_snapshots(
     // Layers
     for inc in &incoming.layers {
         if let Some(ex) = base.layers.iter_mut().find(|l| l.name == inc.name) {
-            let is_signed = |w: &layr_objects::WrappedLayerKey| w.signer_peer_id.is_some() && w.signature_b64.is_some();
-            let signed_ep = |l: &layr_core::LayerRecord| l.wrapped_keys.iter().filter(|w| is_signed(w)).map(|w| w.key_epoch).max().unwrap_or(0);
-            let (ex_has_signed, inc_has_signed) = (ex.wrapped_keys.iter().any(is_signed), inc.wrapped_keys.iter().any(is_signed));
+            let signed_ep = |l: &layr_core::LayerRecord| l.wrapped_keys.iter().filter(|w| w.is_signed()).map(|w| w.key_epoch).max().unwrap_or(0);
+            let (ex_has_signed, inc_has_signed) = (
+                ex.wrapped_keys.iter().any(layr_objects::WrappedLayerKey::is_signed),
+                inc.wrapped_keys.iter().any(layr_objects::WrappedLayerKey::is_signed),
+            );
             let (ex_epoch, inc_epoch) = (signed_ep(ex), signed_ep(inc));
             if inc_epoch > ex_epoch && inc.key_id.is_some() {
                 ex.key_id = inc.key_id.clone();
@@ -1916,10 +1894,10 @@ pub(crate) fn merge_meta_snapshots(
                 if kid_compat {
                     for wk in &inc.wrapped_keys {
                         let keep = ex.wrapped_keys.iter().find(|x| x.peer_id == wk.peer_id).is_some_and(|ew| {
-                            !is_signed(wk)
-                                || (is_signed(ew) && (ew.key_epoch > wk.key_epoch
+                            !wk.is_signed()
+                                || (ew.is_signed() && (ew.key_epoch > wk.key_epoch
                                     || (ew.key_epoch == wk.key_epoch && match (&ew.signed_paths, &wk.signed_paths) {
-                                        (Some(ep), Some(wp)) => ep.len() > wp.len() && wp.iter().all(|p| ep.contains(p)),
+                                        (Some(ep), Some(wp)) => layr_core::layer::strictly_widens_paths(ep, wp),
                                         _ => false,
                                     })))
                         });
@@ -1930,10 +1908,8 @@ pub(crate) fn merge_meta_snapshots(
                     }
                 }
                 let inc_signs_paths = (!ex_has_signed && !inc_has_signed)
-                    || (kid_compat && inc.wrapped_keys.iter().any(|w| is_signed(w) && w.signed_paths.as_deref() == Some(inc.paths.as_slice())));
-                if !inc.paths.is_empty() && (ex.paths.is_empty()
-                    || (inc_signs_paths && inc.paths.len() > ex.paths.len() && ex.paths.iter().all(|p| inc.paths.contains(p))))
-                {
+                    || (kid_compat && inc.wrapped_keys.iter().any(|w| w.is_signed() && w.signed_paths.as_deref() == Some(inc.paths.as_slice())));
+                if (ex.paths.is_empty() || inc_signs_paths) && layr_core::layer::strictly_widens_paths(&inc.paths, &ex.paths) {
                     ex.paths = inc.paths.clone();
                 }
             }

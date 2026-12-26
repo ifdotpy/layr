@@ -57,7 +57,7 @@ fn e2e_v23_unified_cli_surface_and_legacy_aliases() {
     )
     .unwrap();
     fs::write(main_dir.join("hello.txt"), "v1\n").unwrap();
-    layr_ok(&home, Some(&main_dir), &["snap", "initial v2.3 snap"]);
+    layr_ok(&home, Some(&main_dir), &["snap", "-m", "initial v2.3 snap"]);
 
     let head_before_artifact = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"])
     .trim()
@@ -86,7 +86,7 @@ fn e2e_v23_unified_cli_surface_and_legacy_aliases() {
     let cps = layr_ok(&home, Some(&a1_dir), &["undo", "--checkpoints"]);
     assert!(cps.contains("wip"), "checkpoints output: {cps}");
 
-    layr_ok(&home, Some(&a1_dir), &["snap", "add feature"]);
+    layr_ok(&home, Some(&a1_dir), &["snap", "-m", "add feature"]);
     layr_ok(&home, Some(&a1_dir), &["run", "check:ok"]);
 
     let rev_open = layr_ok(&home, Some(&a1_dir), &["review", "open", "@", "--title", "Agent 1 change"]);
@@ -275,13 +275,13 @@ fn json_flag_never_emits_non_json_across_cli_surface() {
     layr_ok(&home, Some(&main_dir), &["snap", "-m", "declare exec cache"]);
     fs::create_dir_all(main_dir.join("out")).unwrap();
     fs::write(main_dir.join("out/artifact.bin"), "ok\n").unwrap();
-    for args in [&["cache", "save", "--sweep"][..], &["snap", "--artifact", "out", "--sweep"]] {
+    for args in [&["cache", "save", "--sweep"][..]] {
         assert!(!assert_json(args, true).contains("--sweep is deprecated"), "{args:?}");
         let human = run_layr(&home, Some(&main_dir), args);
         assert!(human.status.success(), "{args:?}");
         assert_eq!(String::from_utf8_lossy(&human.stderr).matches("--sweep is deprecated").count(), 1, "{args:?}");
     }
-    for args in [&["cache", "save", "--workspace", "missing", "--sweep"][..], &["snap", "--artifact", "out", "--format", "unknown", "--sweep"]] {
+    for args in [&["cache", "save", "--workspace", "missing", "--sweep"][..], &["snap", "--artifact", "out", "--format", "unknown"]] {
         assert_json(args, false);
     }
 
@@ -337,6 +337,79 @@ fn json_flag_never_emits_non_json_across_cli_surface() {
     assert_eq!(peer_stop["stopped"], true, "host stop --json: {peer_stop}");
     assert!(peer_child.wait().unwrap().success(), "peer serve should exit cleanly on stop");
     let _ = fs::remove_dir_all(&peer_home);
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn stress_remediation_cli_contracts() {
+    let home = tmp_dir("stress-contracts");
+    layr_ok(&home, None, &["new", "app"]);
+    let main_dir = home.join("projects/app/lines/main");
+    fs::write(main_dir.join("a.txt"), "1\n").unwrap();
+    fs::write(main_dir.join("b.txt"), "1\n").unwrap();
+
+    // 1. Bare `snap` and `snap <path>` without `-m` fail; `snap -m <msg> <path>` commits ONLY that path.
+    assert!(!run_layr(&home, Some(&main_dir), &["snap"]).status.success());
+    assert!(!run_layr(&home, Some(&main_dir), &["snap", "a.txt"]).status.success());
+    layr_ok(&home, Some(&main_dir), &["snap", "-m", "only-a", "a.txt"]);
+    let st = layr_ok(&home, Some(&main_dir), &["status"]);
+    assert!(st.contains("b.txt") && !st.contains("a.txt"), "positional snap must scope to a.txt: {st}");
+    layr_ok(&home, Some(&main_dir), &["snap", "-m", "add-b"]);
+
+    // 2. `log <rev> -n 5` walks ancestors (not just 1 commit).
+    for i in 2..=4 {
+        fs::write(main_dir.join("a.txt"), format!("{i}\n")).unwrap();
+        layr_ok(&home, Some(&main_dir), &["snap", "-m", &format!("c{i}")]);
+    }
+    let log_json: serde_json::Value = serde_json::from_str(&layr_ok(&home, Some(&main_dir), &["--json", "log", "@", "-n", "5"])).unwrap();
+    assert_eq!(log_json.as_array().unwrap().len(), 5, "log @ -n 5 must walk history: {log_json}");
+
+    // 3. `land` refuses a source line with uncommitted main-layer edits.
+    layr_ok(&home, Some(&main_dir), &["fork", "dirty"]);
+    let dirty_dir = home.join("projects/app/lines/dirty");
+    fs::write(dirty_dir.join("d.txt"), "committed\n").unwrap();
+    layr_ok(&home, Some(&dirty_dir), &["snap", "-m", "commit d"]);
+    fs::write(dirty_dir.join("d.txt"), "uncommitted\n").unwrap();
+    let land_dirty = run_layr(&home, Some(&dirty_dir), &["land"]);
+    assert!(!land_dirty.status.success(), "land on dirty source line must fail");
+    assert!(String::from_utf8_lossy(&land_dirty.stderr).contains("uncommitted"));
+
+    // 4. Review strictness: unknown IDs & bogus `--status` fail; `--target-kind` is removed.
+    for args in [
+        &["review", "approve", "ch-nope"][..],
+        &["review", "comment", "ch-nope", "--body", "hi"],
+        &["review", "close", "ch-nope"],
+        &["review", "ls", "--status", "bogus"],
+        &["review", "comment", "ch-nope", "--target-kind", "path", "--body", "hi"],
+    ] {
+        assert!(!run_layr(&home, Some(&main_dir), args).status.success(), "expected failure for {args:?}");
+    }
+
+    // 5. Strict names: unknown layer pin/unpin and unknown cache warm fail.
+    for args in [
+        &["layer", "pin", "ghost", "x"][..],
+        &["layer", "unpin", "ghost", "x"],
+        &["cache", "warm", "ghost"],
+    ] {
+        assert!(!run_layr(&home, Some(&main_dir), args).status.success(), "expected failure for {args:?}");
+    }
+
+    // 6. Damaged checkpoint metadata prints warning on list and errors on rollback.
+    layr_ok(&home, Some(&main_dir), &["snap", "--checkpoint", "-m", "good"]);
+    let ckpt_dir = fs::read_dir(home.join("projects/app/checkpoints")).unwrap().next().unwrap().unwrap().path();
+    fs::write(ckpt_dir.join("e_99.meta.json"), "{broken").unwrap();
+    let list_out = run_layr(&home, Some(&main_dir), &["undo", "--checkpoints"]);
+    assert!(list_out.status.success());
+    assert!(String::from_utf8_lossy(&list_out.stderr).contains("damaged checkpoint"), "stderr={}", String::from_utf8_lossy(&list_out.stderr));
+    let rb_out = run_layr(&home, Some(&main_dir), &["undo", "--checkpoint", "99"]);
+    assert!(!rb_out.status.success());
+    assert!(String::from_utf8_lossy(&rb_out.stderr).contains("corrupt"));
+
+    // 7. `daemon status` reports stale dead PID honestly as NOT RUNNING.
+    fs::write(home.join("host.json"), r#"{"pid":999999,"listen_addr":"127.0.0.1:17999","control_addr":"","vfs_backend":"peer-only","uring_available":false,"started_at":1}"#).unwrap();
+    let st_out = layr_ok(&home, Some(&main_dir), &["daemon", "status"]);
+    assert!(st_out.contains("NOT RUNNING"), "stale peer pid must print NOT RUNNING: {st_out}");
 
     let _ = fs::remove_dir_all(&home);
 }

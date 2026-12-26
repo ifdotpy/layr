@@ -1,5 +1,6 @@
 ---
-source: crates/layr-cli/src/mcp.rs
+source: crates/layr-cli/src/mcp_tests.rs
+assertion_line: 64
 expression: "list[\"result\"]"
 ---
 {
@@ -191,7 +192,7 @@ expression: "list[\"result\"]"
       "name": "layr_close"
     },
     {
-      "description": "Commit with message (amend to rewrite tip), checkpoint without, or save artifact.",
+      "description": "Commit with message (amend to rewrite tip), save checkpoint (`checkpoint: true`), or save artifact.",
       "inputSchema": {
         "properties": {
           "amend": {

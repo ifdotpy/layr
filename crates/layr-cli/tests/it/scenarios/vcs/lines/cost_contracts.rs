@@ -345,7 +345,9 @@ fn clean_merge_scales_as_o_changed_not_o_tree() {
     wait_past_racy_ctime_window(s100.max(s200));
 
     fx100.layr(&fx100.main, ["status", "--json"]).ok().unwrap();
+    fx100.layr(&fx100.line("topic"), ["status", "--json"]).ok().unwrap();
     fx200.layr(&fx200.main, ["status", "--json"]).ok().unwrap();
+    fx200.layr(&fx200.line("topic"), ["status", "--json"]).ok().unwrap();
     let (out100, m100) = fx100.layr(&fx100.main, ["merge", "topic", "--json"]).measure().unwrap();
     let (out200, m200) = fx200.layr(&fx200.main, ["merge", "topic", "--json"]).measure().unwrap();
 
@@ -421,7 +423,7 @@ fn new_checkpoint_snap_and_status_path_obey_cost_contracts() {
 
     let main = sb.home().join("projects/proj/lines/main");
     fs::write(main.join("a.txt"), "hello\n").unwrap();
-    let (_, c_cp) = sb.layr(crate::support::layr_bin(), Some(&main), ["snap", "--json"]).measure().unwrap();
+    let (_, c_cp) = sb.layr(crate::support::layr_bin(), Some(&main), ["snap", "--checkpoint", "--json"]).measure().unwrap();
     assert_cost!(c_cp, { FilesHashed == 1, ObjectsWritten == 0, SqlWriteTxns <= 2 });
 
     let (_, c_path) = sb.layr(crate::support::layr_bin(), Some(&main), ["status", "a.txt", "--json"]).measure().unwrap();

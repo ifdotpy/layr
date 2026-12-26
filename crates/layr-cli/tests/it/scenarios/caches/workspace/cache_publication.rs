@@ -245,8 +245,11 @@ fn cache_save_distinguishes_undeclared_caches_from_missing_dirs() -> anyhow::Res
     let missing_out = run(&["cache", "save"]);
     assert!(missing_out.contains("do not exist on disk"), "{missing_out}");
     assert!(!missing_out.contains("[caches.cargo]"), "{missing_out}");
-    let unknown_out = run(&["cache", "save", "nope"]);
-    assert!(unknown_out.contains("No cache named 'nope'"), "{unknown_out}");
+    let unknown = Command::new(crate::support::layr_bin()).current_dir(&main)
+        .arg("--home").arg(&home).args(["cache", "save", "nope"]).output().unwrap();
+    assert!(!unknown.status.success(), "unknown cache name must fail: {unknown:?}");
+    let unknown_err = String::from_utf8_lossy(&unknown.stderr);
+    assert!(unknown_err.contains("no cache named 'nope'"), "{unknown_err}");
 
     fs::remove_dir_all(&home)?;
     Ok(())

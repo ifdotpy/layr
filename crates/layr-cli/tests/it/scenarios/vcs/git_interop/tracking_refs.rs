@@ -194,16 +194,21 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
     cli(&["push", "origin", "--branch", "a/sub"]);
     let after = repo.line_new("after", None, None)?;
     assert_eq!(git(Path::new(&after.path), &["rev-parse", name]), new);
-    // A single fetch publishes the new local main even when no checkout advances.
+    // `fetch` updates only the remote tracking ref; `refs/heads/main` stays untouched until `pull`.
     let upstream = git(&bare, &["-c", "user.name=Remote", "-c", "user.email=remote@example.org",
         "commit-tree", "refs/heads/main^{tree}", "-p", local, "-m", "remote"]);
     git(&bare, &["update-ref", local, &upstream]);
     cli(&["fetch", "origin"]);
-    assert_eq!(cli(&["rev-parse", local]), upstream);
-    assert_eq!(git(Path::new(&after.path), &["rev-parse", local]), upstream);
+    assert_eq!(cli(&["rev-parse", name]), upstream);
+    assert_eq!(cli(&["rev-parse", local]), new);
+    assert_eq!(git(Path::new(&after.path), &["rev-parse", name]), upstream);
+    assert_eq!(git(Path::new(&after.path), &["rev-parse", local]), new);
     assert_eq!(git(&main, &["rev-parse", "HEAD"]), new);
     assert_eq!(side_main(), native);
     assert_eq!(snapshot(), saved);
+    cli(&["pull", "origin"]);
+    assert_eq!(cli(&["rev-parse", local]), upstream);
+    assert_eq!(git(Path::new(&after.path), &["rev-parse", local]), upstream);
     repo.set_ref("main", "refs/tags/origin/main", &old, false)?;
     assert_eq!(cli(&["rev-parse", "origin/main"]), old);
     repo.set_ref("main", "refs/heads/origin/main", &new, false)?;

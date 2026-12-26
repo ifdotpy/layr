@@ -400,8 +400,7 @@ impl Repo {
         let archived_at = now_unix();
         // GC marks under the exclusive barrier: it sees the line either active in lines/ or archived in archive/.
         let moves = self.lock_archive_moves()?;
-        let barrier = Self::snapshot_barrier(&self.home)?;
-        barrier.lock_shared()?;
+        let barrier = self.pool.lock_gc_shared()?;
         self.db.write(|tx| {
             let row = Self::raw_line_row_tx(tx, name)?.context("line vanished")?;
             let heads: BTreeMap<String, String> = serde_json::from_str(&req_str(&row, "layer_heads_json")?)?;
@@ -497,8 +496,7 @@ impl Repo {
         let in_lines = plain_dir(&managed)?;
         let stored_path = self.project_dir.join("lines").join(name).to_string_lossy().into_owned();
         let moves = self.lock_archive_moves()?;
-        let barrier = Self::snapshot_barrier(&self.home)?;
-        barrier.lock_shared()?;
+        let barrier = self.pool.lock_gc_shared()?;
         let moved = match (src, in_archive, in_lines) {
             (Some(src), true, false) => {
                 self.own_git_mirror_on_parent_fs(&a.record, &src).with_context(|| format!("{} is not the archived workspace", src.display()))?;

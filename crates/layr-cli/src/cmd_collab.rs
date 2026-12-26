@@ -164,7 +164,8 @@ pub fn cmd_change_open(ctx: &CliCtx, rev: String, target_ref: String, title: Str
 
 pub fn cmd_change_list(ctx: &CliCtx, status: Option<String>) -> Result<()> {
     let repo = ctx.open_repo()?;
-    let list = list_changes(&repo, status.as_deref().map(ChangeStatus::from_str))?;
+    let filter = status.as_deref().map(ChangeStatus::parse_strict).transpose()?;
+    let list = list_changes(&repo, filter)?;
     ctx.emit_or(&list, || {
         for c in &list {
             println!("{}  [{:<6}]  {} -> {}  {}", c.id, c.status.as_str(), short_oid(&c.head_oid), c.target_ref, c.title);
@@ -233,11 +234,11 @@ pub fn cmd_review(ctx: &CliCtx, change_id: String, verdict: String, body: String
     })
 }
 
-pub fn cmd_comment(ctx: &CliCtx, _target_kind: String, target_id: String, body: String) -> Result<()> {
+pub fn cmd_comment(ctx: &CliCtx, target_id: String, body: String) -> Result<()> {
     let repo = ctx.open_repo()?;
-    let att = add_comment(&repo, &target_id, &body, None, None)?;
-    ctx.emit_or(&serde_json::json!({ "attachment_id": att.id, "target_id": target_id }), || {
-        println!("Recorded signed comment {} on {target_id}", att.id);
+    let att = add_comment(&repo, &target_id, &body)?;
+    ctx.emit_or(&serde_json::json!({ "attachment_id": att.id, "target_id": att.target_id }), || {
+        println!("Recorded signed comment {} on {}", att.id, att.target_id);
     })
 }
 
@@ -256,11 +257,20 @@ pub fn cmd_release(ctx: &CliCtx, tag: String, rev: Option<String>, files: Vec<Pa
     })
 }
 
-pub fn cmd_screenshot(ctx: &CliCtx, target_kind: String, target_id: String, file: PathBuf, caption: String) -> Result<()> {
+pub fn cmd_screenshot(ctx: &CliCtx, target_id: String, file: PathBuf, caption: String) -> Result<()> {
     let repo = ctx.open_repo()?;
-    let att = attach_screenshot(&repo, &target_kind, &target_id, &file, &caption)?;
-    ctx.emit_or(&serde_json::json!({ "attachment_id": att.id, "target_kind": target_kind, "target_id": target_id }), || {
-        println!("Attached signed screenshot {} to {target_kind}:{target_id}", att.id);
+    let (target_kind, resolved_id) = if let Some(ch) = get_change(&repo, &target_id)? {
+        ("change", ch.id)
+    } else if target_id.starts_with("refs/") && repo.get_ref(layr_core::MAIN_LAYER, &target_id)?.is_some() {
+        ("ref", target_id)
+    } else if let Some(oid) = repo.resolve_single_rev(Some(&ctx.active_line()), layr_core::MAIN_LAYER, &target_id)? {
+        ("commit", oid)
+    } else {
+        bail!("target '{target_id}' is not a known change, ref, or commit");
+    };
+    let att = attach_screenshot(&repo, target_kind, &resolved_id, &file, &caption)?;
+    ctx.emit_or(&serde_json::json!({ "attachment_id": att.id, "target_kind": target_kind, "target_id": resolved_id }), || {
+        println!("Attached signed screenshot {} to {target_kind}:{resolved_id}", att.id);
     })
 }
 
@@ -270,44 +280,36 @@ pub fn cmd_protect(ctx: &CliCtx, ref_name: Option<String>, checks: Vec<String>, 
         let full = if rn.starts_with("refs/") { rn } else { format!("refs/heads/{rn}") };
         if checks.is_empty() && !require_review && !clear {
             let (cur_checks, cur_rev) = repo.get_protection(&full)?.map(|p| (p.checks, p.require_approval)).unwrap_or_default();
-            if ctx.json { return ctx.emit_json(&serde_json::json!({ "ref_name": full, "checks": cur_checks, "require_review": cur_rev })); }
-            println!("{full:<28} checks={cur_checks:?}  require_review={cur_rev}");
-            return Ok(());
+            return ctx.emit_or(&serde_json::json!({ "ref_name": full, "checks": cur_checks, "require_review": cur_rev }), || {
+                println!("{full:<28} checks={cur_checks:?}  require_review={cur_rev}");
+            });
         }
-        let next_checks = if clear { Vec::new() } else { checks };
-        let next_review = if clear { false } else { require_review };
+        let (next_checks, next_review) = if clear { (Vec::new(), false) } else { (checks, require_review) };
         let mut rcfg = repo.load_project_local_config()?;
-        if clear { repo.unprotect_ref(&full)?; } else { repo.protect_ref(&full, next_checks.clone(), next_review)?; }
         let short_branch = full.strip_prefix("refs/heads/").unwrap_or(&full).to_string();
-        if clear { rcfg.protect.remove(&short_branch); }
-        else { rcfg.protect.insert(short_branch, layr_core::ProtectDecl { checks: next_checks.clone(), require_approval: next_review }); }
+        if clear {
+            repo.unprotect_ref(&full)?;
+            rcfg.protect.remove(&short_branch);
+        } else {
+            repo.protect_ref(&full, next_checks.clone(), next_review)?;
+            rcfg.protect.insert(short_branch, layr_core::ProtectDecl { checks: next_checks.clone(), require_approval: next_review });
+        }
         repo.save_repo_config(&rcfg)?;
-        if ctx.json { return ctx.emit_json(&serde_json::json!({ "ref_name": full, "checks": next_checks, "require_review": next_review })); }
-        println!("Protected {full} (checks={:?}, require_review={next_review})", next_checks);
-    } else {
-        let rows: Vec<(String, String, bool)> = repo.db.query_vec(
-            "SELECT ref_name, checks_json, require_approval FROM protections ORDER BY ref_name",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
-        )?;
-        if ctx.json {
-            let items: Vec<serde_json::Value> = rows
-                .into_iter()
-                .map(|(r, c, rev)| {
-                    serde_json::json!({
-                        "ref_name": r,
-                        "checks": serde_json::from_str::<Vec<String>>(&c).unwrap_or_default(),
-                        "require_review": rev,
-                    })
-                })
-                .collect();
-            return ctx.emit_json(&items);
-        }
-        for (r, c, rev) in rows {
-            println!("{r:<28} checks={c}  require_review={rev}");
-        }
+        return ctx.emit_or(&serde_json::json!({ "ref_name": full, "checks": next_checks, "require_review": next_review }), || {
+            println!("Protected {full} (checks={next_checks:?}, require_review={next_review})");
+        });
     }
-    Ok(())
+    let rows: Vec<(String, String, bool)> = repo.db.query_vec(
+        "SELECT ref_name, checks_json, require_approval FROM protections ORDER BY ref_name",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
+    )?;
+    let items: Vec<serde_json::Value> = rows.iter().map(|(r, c, rev)| serde_json::json!({
+        "ref_name": r, "checks": serde_json::from_str::<Vec<String>>(c).unwrap_or_default(), "require_review": rev,
+    })).collect();
+    ctx.emit_or(&items, || {
+        for (r, c, rev) in &rows { println!("{r:<28} checks={c}  require_review={rev}"); }
+    })
 }
 
 /// A build restored for HEAD may backdate its inputs. Check the source
@@ -325,7 +327,7 @@ pub(crate) fn check_cache_source(
         if !dirty.is_empty() {
             let sample = dirty.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
             let extra = if dirty.len() > 3 { format!(", +{} more", dirty.len() - 3) } else { String::new() };
-            bail!("cannot save a build for HEAD with unsaved changes ({sample}{extra}); run `layr snap`, then rebuild and save");
+            bail!("cannot save a build for HEAD with unsaved changes ({sample}{extra}); run `layr snap -m \"<message>\"`, then rebuild and save");
         }
     } else {
         // A saved build is addressed by the checkout's HEAD, even when
@@ -378,6 +380,9 @@ pub fn cmd_cache_save(
     if rcfg.caches.is_empty() && external {
         let decl = layr_cache::adapters::workspace_cache(name.as_deref());
         rcfg.caches.insert(decl.path.clone(), decl);
+    }
+    if let Some(n) = &name && !rcfg.caches.contains_key(n) {
+        bail!("no cache named '{n}' declared in layr.toml");
     }
 
     let scope = (!external).then(|| ctx.active_line());
@@ -449,8 +454,6 @@ pub fn cmd_cache_save(
         if saved == 0 {
             if rcfg.caches.is_empty() {
                 println!("No [caches.*] entries declared in layr.toml (.layrattributes `regenerable` only excludes paths from snapshots).\nAdd e.g.:\n  [caches.cargo]\n  path = \"target\"\n  adapter = \"cargo\"");
-            } else if let Some(n) = &name && !rcfg.caches.contains_key(n) {
-                println!("No cache named '{n}' declared in layr.toml.");
             } else {
                 println!("Declared cache directories do not exist on disk in '{}'.", root.display());
             }
@@ -640,8 +643,11 @@ pub(crate) fn print_caches(outcomes: &CacheOutcomes) {
 
 pub fn cmd_cache_warm(ctx: &CliCtx, name: Option<String>) -> Result<()> {
     let (repo, _, line) = ctx.open_line()?;
-    let mut outcomes = warm_line(&repo, &line, name.as_slice(), None, true)?;
-    report_missing(&mut outcomes, name.as_slice());
+    if let Some(n) = &name && n != "all" {
+        let cfg = repo.load_effective_config(Some(Path::new(&line.path)))?;
+        if !cfg.caches.contains_key(n) { bail!("no cache named '{n}' declared in layr.toml"); }
+    }
+    let outcomes = warm_line(&repo, &line, name.as_slice(), None, true)?;
     ctx.emit_or(&outcomes, || print_caches(&outcomes))
 }
 
@@ -715,6 +721,7 @@ pub fn cmd_cache_sweep(ctx: &CliCtx, name: Option<String>, dry_run: bool, grace_
         Some(days) => Some(crate::cmd_vcs::run_archive_policy(ctx, &repo, days, !dry_run)?),
         None => None,
     };
+    if !dry_run { CacheManager::sweep_orphan_work_slots(&repo, false)?; }
     if ctx.json {
         let mut out = serde_json::json!({ "run_state": runs, "caches": [] });
         if let Some(a) = &activity { out["line_activity"] = serde_json::to_value(a)?; }

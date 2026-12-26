@@ -11,7 +11,7 @@ use layr_core::{CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo, SyncMod
 use layr_net::{
     caps_for_role, find_peer_in_home, grant_caps, has_layer_cap_for_project, lazy_clone_project,
     list_peers, open_home_peers_db, pair_with_peer, resolve_remote_policy, revoke_caps,
-    revoke_peer, rotate_private_layer_key, sync_pull, sync_pull_git_layers, sync_push_git_layers,
+    revoke_peer, rotate_private_layer_key, sync_fetch, sync_pull, sync_pull_git_layers, sync_push_git_layers,
     sync_push_git_layers_with_expect, sync_push_tags, sync_push_with_options, PeerPairState,
     PeerServer, RemoteTransport,
 };
@@ -406,17 +406,13 @@ pub fn cmd_trust_revoke(ctx: &CliCtx, peer_id: String, caps: Vec<String>, all: b
 }
 
 pub fn cmd_layer_rotate(ctx: &CliCtx, layer: String) -> Result<()> {
-    let repo = ctx.open_repo()?;
-    let rep = rotate_private_layer_key(&repo, &layer)?;
-    if ctx.json { return ctx.emit_json(&rep); }
-    println!(
-        "Rotated E2EE key for layer '{}': {} -> {} (authorized_peers={}, history={})",
-        rep.layer, rep.old_key_id, rep.new_key_id, rep.authorized_peers.len(), rep.history_path.display()
-    );
-    if !rep.revoked_peers.is_empty() {
-        eprintln!("note: excluded peer(s) lacking 'layer:{}' capability: {:?} (restore with `layr layer grant {} <peer>`)", rep.layer, rep.revoked_peers, rep.layer);
-    }
-    Ok(())
+    let rep = rotate_private_layer_key(&ctx.open_repo()?, &layer)?;
+    ctx.emit_or(&rep, || {
+        println!("Rotated E2EE key for layer '{}': {} -> {} (authorized_peers={}, history={})", rep.layer, rep.old_key_id, rep.new_key_id, rep.authorized_peers.len(), rep.history_path.display());
+        if !rep.revoked_peers.is_empty() {
+            eprintln!("note: excluded peer(s) lacking 'layer:{}' capability: {:?} (restore with `layr layer grant {} <peer>`)", rep.layer, rep.revoked_peers, rep.layer);
+        }
+    })
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -575,10 +571,10 @@ pub fn cmd_push(
         git_layers.iter().filter(|l| l.remote_url.is_some()).map(|l| l.name.clone()).collect();
     if !tags_only && !all_remotes && remote.is_none() && !layers.is_empty() && layers.iter().all(|l| git_layer_names.contains(l)) {
         let gl_rep = sync_push_git_layers_with_expect(&repo, Some(&layers), layr_core::MAIN_LAYER, expect.as_deref())?;
-        if ctx.json { return ctx.emit_json(&gl_rep); }
-        for (lname, oid) in &gl_rep.synced { println!("Pushed git layer '{lname}' -> {}", layr_core::short_oid(oid)); }
-        for lname in &gl_rep.skipped_empty { println!("Skipped git layer '{lname}' (no local commits)"); }
-        return Ok(());
+        return ctx.emit_or(&gl_rep, || {
+            for (lname, oid) in &gl_rep.synced { println!("Pushed git layer '{lname}' -> {}", layr_core::short_oid(oid)); }
+            for lname in &gl_rep.skipped_empty { println!("Skipped git layer '{lname}' (no local commits)"); }
+        });
     }
     let target_remotes: Vec<String> = if all_remotes {
         let names: Vec<String> = layr_net::effective_remotes(&repo).1.into_keys().collect();
@@ -648,7 +644,7 @@ pub fn cmd_push(
 pub fn cmd_fetch(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> Result<()> {
     let repo = ctx.open_repo()?;
     let rname = pick_remote(&repo, remote)?;
-    let report = sync_pull(&repo, &rname, include_caches.then_some(true))?;
+    let report = sync_fetch(&repo, &rname, include_caches.then_some(true))?;
     ctx.emit_or(&report, || println!("Fetched from '{rname}': {}", sync_counts(&report)))
 }
 
@@ -709,7 +705,13 @@ pub fn cmd_pull(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> R
             let can_advance = is_lazy || repo.workspace_changes_unlocked(&line)?.values().all(Vec::is_empty);
             if can_advance {
                 let old_heads = if is_lazy { std::collections::BTreeMap::new() } else { line.layer_heads.clone() };
-                for (lname, oid) in updates { line.layer_heads.insert(lname, oid); }
+                let old_main = old_heads.get(layr_core::MAIN_LAYER).map(String::as_str);
+                for (lname, oid) in updates {
+                    if lname == layr_core::MAIN_LAYER && old_main != Some(oid.as_str()) {
+                        repo.verify_main_commit_routing_safe(old_main, &oid)?;
+                    }
+                    line.layer_heads.insert(lname, oid);
+                }
                 if is_lazy { line.layer_heads.retain(|l, o| repo.is_layer_head_readable(l, o)); }
                 repo.advance_clean_line_unlocked(&line, &old_heads, true)?;
             } else if !ctx.json {
@@ -993,10 +995,16 @@ pub fn cmd_host_status(ctx: &CliCtx) -> Result<()> {
             "layr-host: RUNNING pid={} version={} peer=http://{} control=http://{} vfs={} uring={} mounted={:?}{sync_suffix}",
             h.pid, h.version.as_deref().unwrap_or("unknown"), st.listen_addr, st.control_addr, h.vfs_backend, h.uring_available, h.mounted_lines
         );
+    } else if running {
+        println!(
+            "layr-host: RUNNING pid={} version={} peer=http://{} vfs={}",
+            st.pid, st.version.as_deref().unwrap_or("unknown"), st.listen_addr, st.vfs_backend
+        );
     } else {
         println!(
-            "layr-host: pid={} version={} peer=http://{} control=http://{} (control unreachable)",
-            st.pid, st.version.as_deref().unwrap_or("unknown"), st.listen_addr, st.control_addr
+            "layr-host: NOT RUNNING (stale pid={} version={} peer=http://{} control={})",
+            st.pid, st.version.as_deref().unwrap_or("unknown"), st.listen_addr,
+            if st.control_addr.is_empty() { "(none)" } else { &st.control_addr }
         );
     }
     if let Some(old) = draining {
@@ -1122,6 +1130,7 @@ pub fn cmd_gc(ctx: &CliCtx, stats_only: bool, grace_secs: u64, max_cache_gb: Opt
             }
         }
         let runs = repo.sweep_orphan_run_state(grace, false)?;
+        CacheManager::sweep_orphan_work_slots(&repo, false)?;
         if !ctx.json && (!runs.removed.is_empty() || !runs.skipped.is_empty()) {
             println!("Run state [{proj}]:");
             crate::cmd_collab::print_run_state_sweep(&runs);

@@ -1,4 +1,4 @@
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::{rngs::SysRng, TryRng};
@@ -320,25 +320,19 @@ impl LocalPeerConfig {
     }
 
     pub fn signing_key(&self) -> Result<SigningKey> {
-        let raw = B64.decode(&self.sign_secret_b64)?;
-        let arr: [u8; 32] = raw.try_into().map_err(|_| anyhow!("bad sign secret len"))?;
-        Ok(SigningKey::from_bytes(&arr))
+        Ok(SigningKey::from_bytes(&layr_objects::decode_b64_array(&self.sign_secret_b64, "sign secret")?))
     }
 
     pub fn verifying_key(&self) -> Result<VerifyingKey> {
-        let raw = B64.decode(&self.sign_public_b64)?;
-        let arr: [u8; 32] = raw.try_into().map_err(|_| anyhow!("bad sign public len"))?;
-        Ok(VerifyingKey::from_bytes(&arr)?)
+        Ok(VerifyingKey::from_bytes(&layr_objects::decode_b64_array(&self.sign_public_b64, "sign public")?)?)
     }
 
     pub fn box_secret_bytes(&self) -> Result<[u8; 32]> {
-        let raw = B64.decode(&self.box_secret_b64)?;
-        raw.try_into().map_err(|_| anyhow!("bad box secret len"))
+        layr_objects::decode_b64_array(&self.box_secret_b64, "box secret")
     }
 
     pub fn box_public_bytes(&self) -> Result<[u8; 32]> {
-        let raw = B64.decode(&self.box_public_b64)?;
-        raw.try_into().map_err(|_| anyhow!("bad box public len"))
+        layr_objects::decode_b64_array(&self.box_public_b64, "box public")
     }
 
     pub fn sign_bytes(&self, msg: &[u8]) -> Result<String> {
@@ -349,12 +343,8 @@ impl LocalPeerConfig {
 }
 
 pub fn verify_peer_signature(pub_sign_b64: &str, msg: &[u8], sig_b64: &str) -> Result<bool> {
-    let pk_raw = B64.decode(pub_sign_b64)?;
-    let pk_arr: [u8; 32] = pk_raw.try_into().map_err(|_| anyhow!("bad pubkey len"))?;
-    let vk = VerifyingKey::from_bytes(&pk_arr)?;
-    let sig_raw = B64.decode(sig_b64)?;
-    let sig_arr: [u8; 64] = sig_raw.try_into().map_err(|_| anyhow!("bad sig len"))?;
-    let sig = Signature::from_bytes(&sig_arr);
+    let vk = VerifyingKey::from_bytes(&layr_objects::decode_b64_array(pub_sign_b64, "pubkey")?)?;
+    let sig = Signature::from_bytes(&layr_objects::decode_b64_array(sig_b64, "sig")?);
     Ok(vk.verify(msg, &sig).is_ok())
 }
 
@@ -461,13 +451,27 @@ impl RepoConfig {
         Ok(cfg)
     }
 
-    pub fn load(line_root: &Path) -> Result<Self> {
+    fn resolve_layr_toml(line_root: &Path) -> Result<Option<PathBuf>> {
         let path = line_root.join("layr.toml");
-        if !path.is_file() {
-            return Ok(Self::default());
+        let Some(meta) = layr_objects::fsutil::lstat_opt(&path)? else { return Ok(None); };
+        if meta.file_type().is_symlink() {
+            let root = fs::canonicalize(line_root)?;
+            let resolved = fs::canonicalize(&path).with_context(|| format!("resolve symlink {}", path.display()))?;
+            if !resolved.starts_with(&root) || !resolved.is_file() {
+                bail!("refusing to load symlink {} outside {}", path.display(), line_root.display());
+            }
+            Ok(Some(resolved))
+        } else if meta.is_file() {
+            Ok(Some(path))
+        } else {
+            bail!("refusing to load non-regular {}", path.display());
         }
-        let text = fs::read_to_string(&path)?;
-        Self::parse(&text).with_context(|| format!("parse {}", path.display()))
+    }
+
+    pub fn load(line_root: &Path) -> Result<Self> {
+        let Some(target) = Self::resolve_layr_toml(line_root)? else { return Ok(Self::default()); };
+        let text = fs::read_to_string(&target)?;
+        Self::parse(&text).with_context(|| format!("parse {}", line_root.join("layr.toml").display()))
     }
 
     /// Parse a project-local `layr.toml`, which may set limits for tracked caches.
@@ -528,8 +532,8 @@ impl RepoConfig {
     }
 
     pub fn save(&self, line_root: &Path) -> Result<()> {
-        let text = toml::to_string_pretty(&self.to_table()?)?;
-        fs::write(line_root.join("layr.toml"), text)?;
+        let target = Self::resolve_layr_toml(line_root)?.unwrap_or_else(|| line_root.join("layr.toml"));
+        fs::write(target, toml::to_string_pretty(&self.to_table()?)?)?;
         Ok(())
     }
 }

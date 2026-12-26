@@ -159,8 +159,7 @@ impl<'r> RunDelta<'r> {
     /// Replace the contents of selected regular files while retaining the frozen file modes.
     pub fn input_with(&self, selected: &[String], contents: &BTreeMap<String, Vec<u8>>) -> Result<WorkTree> {
         let mut edits: BTreeMap<_, _> = selected.iter().map(|p| (p, self.after.get(p).cloned())).collect();
-        let barrier = Repo::snapshot_barrier(&self.repo.home)?;
-        barrier.lock_shared()?;
+        let _barrier = self.repo.pool.lock_gc_shared()?;
         for (path, bytes) in contents {
             if !self.can_edit(path) || path == "layr.toml" {
                 bail!("invalid partial edit for '{path}'");

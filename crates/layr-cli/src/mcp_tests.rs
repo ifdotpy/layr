@@ -413,6 +413,25 @@ fn mcp_in_process_tools_serve_show_blame_who_else_why_and_review() {
     let head_undone = repo.get_line("main").unwrap().unwrap().layer_heads["main"].clone();
     assert_eq!(head_undone, head_before, "layr_undo did not restore head_before");
 
+    // 11. Bare layr_snap (no message, no checkpoint, no artifact) returns an explicit error,
+    //     and explicit `cwd` overrides server `-l` line (N2).
+    let bare_snap = mcp_call(24, json!({ "name": "layr_snap", "arguments": { "cwd": main_dir.to_string_lossy() } }));
+    assert_eq!(bare_snap["result"]["isError"], true);
+    assert!(bare_snap["result"]["content"][0]["text"].as_str().unwrap().contains("checkpoint"));
+
+    let tmp_outside = std::env::temp_dir().join(format!("layr-mcp-outside-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&tmp_outside).unwrap();
+    let pinned_ctx = CliCtx::resolve_at(Some(home.clone()), Some("demo".into()), Some("main".into()), false, main_dir.clone()).unwrap();
+    std::fs::write(main_dir.join("dirty.txt"), "must not commit via outside cwd\n").unwrap();
+    let outside_snap_raw = handle_mcp_line(
+        &pinned_ctx,
+        &json!({ "jsonrpc": "2.0", "id": 25, "method": "tools/call", "params": { "name": "layr_snap", "arguments": { "cwd": tmp_outside.to_string_lossy(), "message": "oops" } } }).to_string(),
+    ).unwrap();
+    let outside_snap: Value = serde_json::from_str(&outside_snap_raw).unwrap();
+    assert_eq!(outside_snap["result"]["isError"], true, "outside cwd must not inherit server -l line: {outside_snap}");
+    assert_eq!(repo.get_line("main").unwrap().unwrap().layer_heads["main"], head_before);
+    let _ = std::fs::remove_dir_all(&tmp_outside);
+
     let _ = std::fs::remove_dir_all(&home);
 }
 

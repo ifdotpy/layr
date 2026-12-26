@@ -128,6 +128,7 @@ pub struct PreparedMerge {
     pub auto_resolved_paths: Vec<String>,
     pub union_merged: Vec<UnionMerge>,
     pub op_summary: String,
+    pub(crate) _pin: Option<std::sync::Arc<RunPin>>,
 }
 
 pub(crate) fn parse_author_name_email(author: &str, fallback_name: &str, fallback_email: &str) -> (String, String) {
@@ -229,6 +230,11 @@ impl Drop for CloneProjectGuard {
             }
         }
     }
+}
+
+pub struct LineWorkspaceGuard {
+    _line: fs::File,
+    _barrier: fs::File,
 }
 
 #[derive(Clone)]
@@ -512,8 +518,8 @@ impl Repo {
             None => self.get_line("main")?.map(|l| PathBuf::from(l.path)),
         };
         let mut cfg = match base_dir {
-            Some(ref lp) if lp.join("layr.toml").is_file() => RepoConfig::load(lp)?,
-            _ => RepoConfig::default(),
+            Some(ref lp) => RepoConfig::load(lp)?,
+            None => RepoConfig::default(),
         };
         self.merge_project_local_config(&mut cfg)?;
         Ok(cfg)
@@ -578,7 +584,7 @@ impl Repo {
     // Layers (ADR-0003, ADR-0009)
     // -------------------------------------------------------------------------
 
-    fn layer_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LayerRecord> {
+    pub(crate) fn layer_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LayerRecord> {
         let vis: String = r.get(1)?;
         let wrapped_s: String = r.get(3)?;
         let paths_s: String = r.get(4)?;
@@ -639,8 +645,17 @@ impl Repo {
     ) -> Result<LayerRecord> {
         let vis_str = visibility.as_str();
         let mut patterns = patterns;
-        if name == crate::layer::MAIN_LAYER || name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
-            bail!("invalid {vis_str} layer name '{name}'");
+        crate::layer::validate_non_main_layer_name(name)?;
+        let line_roots: Vec<PathBuf> = self.list_lines()?.into_iter().map(|l| PathBuf::from(l.path)).collect();
+        for pat in &patterns {
+            if pat.starts_with('/') || Path::new(pat).components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                bail!("layer pattern '{pat}' must be a relative path without '..'");
+            }
+            let trimmed = pat.trim_start_matches("./").trim_end_matches('/');
+            if pat.ends_with('/') || (!trimmed.is_empty() && !pat.contains(['*', '?', '[', '{']) && line_roots.iter().any(|r| r.join(trimmed).is_dir())) {
+                let hint = if trimmed.is_empty() { "**" } else { trimmed };
+                bail!("layer pattern '{pat}' matches a directory, not files inside it; use '{hint}/**'");
+            }
         }
         // Single routing guard validates against authoritative committed layers (never mutable working-tree layr.toml).
         let db_layers = self.list_layers()?;
@@ -684,9 +699,9 @@ impl Repo {
         let main_cfg_backup: Option<(PathBuf, Option<Vec<u8>>)> = if let Some(main_line) = self.get_line(crate::layer::MAIN_LAYER)? {
             let lp = PathBuf::from(&main_line.path);
             if lp.is_dir() {
+                let mut rcfg = RepoConfig::load(&lp)?;
                 let cfg_path = lp.join("layr.toml");
-                let prev = cfg_path.is_file().then(|| fs::read(&cfg_path)).transpose()?;
-                let mut rcfg = if prev.is_some() { RepoConfig::load(&lp)? } else { RepoConfig::default() };
+                let prev = layr_objects::fsutil::lstat_opt(&cfg_path)?.is_some().then(|| fs::read(&cfg_path)).transpose()?;
                 rcfg.layers.insert(name.to_string(), LayerDecl {
                     visibility: vis_str.to_string(), paths: patterns, paths_set: true, remote: remote_url, max_cache_gb, auto_snap: false,
                 });
@@ -751,6 +766,7 @@ impl Repo {
         let (layer_trimmed, norm_glob) = (layer.trim(), normalize_pin_glob(path_glob));
         if layer_trimmed.is_empty() { bail!("layer name cannot be empty"); }
         if norm_glob.is_empty() { bail!("pin path_glob cannot be empty"); }
+        if self.get_layer(layer_trimmed)?.is_none() { bail!("layer '{layer_trimmed}' not found"); }
         globset::Glob::new(&norm_glob).with_context(|| format!("invalid pin glob '{norm_glob}'"))?;
         let now = now_unix();
         self.db.write(|tx| {
@@ -766,6 +782,7 @@ impl Repo {
 
     pub fn unpin_layer_path(&self, layer: &str, path_glob: &str) -> Result<bool> {
         let layer_trimmed = layer.trim();
+        if self.get_layer(layer_trimmed)?.is_none() { bail!("layer '{layer_trimmed}' not found"); }
         let norm_glob = normalize_pin_glob(path_glob);
         let removed = self.db.write(|tx| {
             let n = tx.execute(
@@ -1400,18 +1417,12 @@ impl Repo {
         self.db.read(|conn| Self::missing_required_checks_conn(conn, &prot.checks, &trusted_cfg, commit_oid))
     }
 
-    fn has_commit_approval(&self, commit_oid: &str) -> Result<bool> {
+    pub fn has_commit_approval(&self, commit_oid: &str) -> Result<bool> {
         self.db.read(|conn| Self::has_commit_approval_conn(conn, commit_oid))
     }
 
     pub fn validated_project_subdir(&self, sub: &str) -> Option<PathBuf> {
-        let canon_proj = fs::canonicalize(&self.project_dir).ok()?;
-        if !canon_proj.is_dir() { return None; }
-        let dir = canon_proj.join(sub);
-        let dmeta = fs::symlink_metadata(&dir).ok()?;
-        if dmeta.file_type().is_symlink() || !dmeta.is_dir() { return None; }
-        let canon_dir = fs::canonicalize(&dir).ok()?;
-        (canon_dir.parent() == Some(canon_proj.as_path())).then_some(canon_dir)
+        crate::repo_gc::validated_subdir_under(&self.project_dir, sub).map(|(_, dir)| dir)
     }
 
     pub fn validated_caches_root(&self) -> Option<PathBuf> { self.validated_project_subdir("caches") }
@@ -1958,15 +1969,19 @@ impl Repo {
         Ok(Some(file))
     }
 
-    pub fn lock_line_workspace(&self, line_name: &str) -> Result<fs::File> {
-        Self::lock_file_path(&self.line_workspace_lock_path(line_name), &format!("line workspace '{line_name}'"))
+    pub fn lock_line_workspace(&self, line_name: &str) -> Result<LineWorkspaceGuard> {
+        let _line = Self::lock_file_path(&self.line_workspace_lock_path(line_name), &format!("line workspace '{line_name}'"))?;
+        let _barrier = self.pool.lock_gc_shared()?;
+        Ok(LineWorkspaceGuard { _line, _barrier })
     }
 
     /// During host startup a concurrent CLI can itself be waiting for the host.
-    pub fn try_lock_line_workspace(&self, line_name: &str) -> Result<fs::File> {
-        let file = Self::open_lock_file(&self.line_workspace_lock_path(line_name))?;
-        file.try_lock().with_context(|| format!("line workspace '{line_name}' is busy"))?;
-        Ok(file)
+    pub fn try_lock_line_workspace(&self, line_name: &str) -> Result<LineWorkspaceGuard> {
+        let _line = Self::open_lock_file(&self.line_workspace_lock_path(line_name))?;
+        _line.try_lock().with_context(|| format!("line workspace '{line_name}' is busy"))?;
+        let _barrier = self.pool.snapshot_barrier()?;
+        _barrier.try_lock_shared().with_context(|| format!("GC barrier is busy for line '{line_name}'"))?;
+        Ok(LineWorkspaceGuard { _line, _barrier })
     }
 
     pub(crate) fn lock_home_attach(&self) -> Result<fs::File> {
@@ -2382,8 +2397,6 @@ impl Repo {
         let line = self.get_line(name)?.context("unknown workspace")?;
         if line.layer_heads.get("main").map(String::as_str) != Some(base_oid) { bail!("input_changed: base moved"); }
         let mut observed = self.work_scan(&line)?;
-        let barrier = Self::snapshot_barrier(&self.home)?;
-        barrier.lock_shared()?;
         let entries = self.snapshot_entries(&line, &observed, "main", |_| true)?;
         let dirty_paths = std::mem::take(&mut observed.dirty);
         drop(observed);
@@ -2399,8 +2412,7 @@ impl Repo {
 
     /// Keep a detached revision reachable while a local check is queued or running.
     pub fn pin_run_input(&self, tree_id: String, heads: BTreeMap<String, String>) -> Result<WorkTree> {
-        let barrier = Self::snapshot_barrier(&self.home)?;
-        barrier.lock_shared()?;
+        let _barrier = self.pool.lock_gc_shared()?;
         self.pin_tree(tree_id, heads, Vec::new())
     }
 
@@ -2427,8 +2439,7 @@ impl Repo {
 
     /// A report can be evicted during a fork. Pin its tree under the GC barrier before copying.
     pub(crate) fn retained_work_input(&self, id: &str) -> Result<WorkTree> {
-        let barrier = Self::snapshot_barrier(&self.home)?;
-        barrier.lock_shared()?;
+        let barrier = self.pool.lock_gc_shared()?;
         let input: String = self.db.query_opt(
             "SELECT work_input FROM run_logs WHERE run_id=?1 AND work_input IS NOT NULL", [id], |r| r.get(0)
         )?.context("input_expired: no retained work input for this run")?;
@@ -2944,6 +2955,7 @@ impl Repo {
     ) -> Result<PreparedMerge> {
         let line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
         self.ensure_line_clean_for_tree_op(line_name, "merging")?;
+        let _gc_barrier = self.pool.lock_gc_shared()?;
 
         let theirs_oid = self
             .resolve_single_rev(Some(line_name), "main", source_rev)?
@@ -3003,6 +3015,7 @@ impl Repo {
                 auto_resolved_paths: Vec::new(),
                 union_merged: Vec::new(),
                 op_summary: format!("ff-merge {source_rev} into {line_name}"),
+                _pin: None,
             });
         }
 
@@ -3020,10 +3033,12 @@ impl Repo {
         self.set_commit_conflict_paths(&commit.oid, &conflicted)?;
         self.check_main_entries_transition_safe(&line, Some(&ours_oid), Some(&commit.oid))?;
 
+        let pin = self.pin_run_roots("tree", &(&commit.tree_id, &BTreeMap::from([(crate::MAIN_LAYER.to_string(), commit.oid.clone())])))?;
         Ok(PreparedMerge {
             line_name: line_name.to_string(), source_rev: source_rev.to_string(), target_ref: line.attached_ref.clone(),
             base_oid: ours_oid, base_ref_oid, expected_target_oid, old_heads, candidate_oid: commit.oid, is_fast_forward: false,
             has_conflicts: !conflicted.is_empty() || commit.has_conflicts, conflicted_paths: conflicted, conflict_hunks, auto_resolved_paths, union_merged, op_summary: msg,
+            _pin: Some(std::sync::Arc::new(pin)),
         })
     }
 
@@ -3083,7 +3098,7 @@ impl Repo {
         let _ws_lock = self.lock_line_workspace(&prep.line_name)?;
         self.check_line_git_head_synced(&line)?;
         line.layer_heads.insert("main".to_string(), prep.candidate_oid.clone());
-        self.verify_main_commit_routing_safe(&line, Some(expected_old), &prep.candidate_oid)?;
+        self.verify_main_commit_routing_safe(Some(expected_old), &prep.candidate_oid)?;
         self.check_tree_transition_safe(&line, &prep.old_heads, &line.layer_heads)?;
         let updated_heads = self.update_line_main_head_cas(
             &line,
@@ -3124,6 +3139,7 @@ impl Repo {
     pub fn rebase_with(&self, line_name: &str, onto_rev: &str, stop_on_conflicts: bool) -> Result<MergeResult> {
         let mut line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
         self.ensure_line_clean_for_tree_op(line_name, "rebasing")?;
+        let ws_lock = self.lock_line_workspace(line_name)?;
 
         let onto_oid = self
             .resolve_single_rev(Some(line_name), "main", onto_rev)?
@@ -3304,7 +3320,7 @@ impl Repo {
             self.ensure_ref_admits_commit(ref_name, &new_tip)?;
         }
         line.layer_heads.insert("main".to_string(), new_tip.clone());
-        self.apply_line_main_head_with_op(&line, &old_heads, &new_tip, "rebase", &format!("rebase {line_name} onto {onto_rev}"))?;
+        self.apply_line_main_head_with_op(&line, &old_heads, &new_tip, "rebase", &format!("rebase {line_name} onto {onto_rev}"), ws_lock)?;
         Ok(MergeResult {
             commit_oid: new_tip,
             base_oid: Some(head_oid),
@@ -3391,7 +3407,7 @@ impl Repo {
         line: &LineRecord,
         old_heads: &BTreeMap<String, String>,
         new_heads: &BTreeMap<String, String>,
-        ws_lock: fs::File,
+        ws_lock: LineWorkspaceGuard,
         ref_name: &str,
     ) -> Result<()> {
         self.sync_line_workspace_from_trees(line, old_heads)?;
@@ -3414,14 +3430,13 @@ impl Repo {
     }
 
     pub(crate) fn apply_line_main_head_with_op(
-        &self, line: &LineRecord, old_heads: &BTreeMap<String, String>, new_oid: &str, op_kind: &str, op_summary: &str,
+        &self, line: &LineRecord, old_heads: &BTreeMap<String, String>, new_oid: &str, op_kind: &str, op_summary: &str, ws_lock: LineWorkspaceGuard,
     ) -> Result<()> {
-        let _ws_lock = self.lock_line_workspace(&line.name)?;
         self.repair_pending_workspace_unlocked(&line.name)?;
         let mut orig = line.clone();
         orig.layer_heads = old_heads.clone();
         self.check_line_git_head_synced(&orig)?;
-        self.verify_main_commit_routing_safe(line, old_heads.get(crate::MAIN_LAYER).map(String::as_str), new_oid)?;
+        self.verify_main_commit_routing_safe(old_heads.get(crate::MAIN_LAYER).map(String::as_str), new_oid)?;
         self.check_tree_transition_safe(line, old_heads, &line.layer_heads)?;
         let (now, ref_name) = (now_unix(), Self::line_attached_ref(line));
         let old_heads_json = serde_json::to_string(old_heads)?;
@@ -3444,7 +3459,7 @@ impl Repo {
             Self::upsert_ref_tx(tx, "main", &ref_name, new_oid, false, now)?;
             Ok(cur_heads)
         })?;
-        self.finish_workspace_head_sync(line, old_heads, &cur_heads, _ws_lock, &ref_name)
+        self.finish_workspace_head_sync(line, old_heads, &cur_heads, ws_lock, &ref_name)
     }
 
     pub(crate) fn update_line_main_head_cas(
@@ -4752,7 +4767,7 @@ impl Repo {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
-    fn fetch_git_layer_inner(&self, layer_name: &str, remote_name: Option<&str>, remote_url: &str, branch: &str) -> Result<(GitOid, usize, usize)> {
+    fn fetch_git_layer_inner(&self, layer_name: &str, remote_name: Option<&str>, remote_url: &str, branch: &str, advance_local: bool) -> Result<(GitOid, usize, usize)> {
         let short_branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
         let remote_ref = if branch.starts_with("refs/") { branch.to_string() } else { format!("refs/heads/{short_branch}") };
         // The import pin travels with the result and drops only after the ref is recorded.
@@ -4762,23 +4777,31 @@ impl Repo {
             Ok((tip, (tip, import.imported.len(), indexed), import.pin))
         };
         if layer_name == "main" && let Some(remote) = remote_name {
-            return self.exchange_git_branch(remote, short_branch, Some(&remote_ref), |_| fetch());
+            return self.exchange_git_branch(remote, short_branch, advance_local.then_some(remote_ref.as_str()), |_| fetch());
         }
         let gate = self.lock_git_migration_shared()?;
         let (tip, stats, pin) = fetch()?;
-        let local = if layer_name == "main" { remote_ref } else { format!("refs/layers/{layer_name}/heads/{short_branch}") };
-        self.record_git_ref(layer_name, &local, &tip.to_hex(), true)?;
-        drop(pin);
-        drop(gate);
-        if layer_name == "main" && local == MAIN_REF { self.sync_main_mirrors(); }
+        if advance_local {
+            let local = if layer_name == "main" { remote_ref } else { format!("refs/layers/{layer_name}/heads/{short_branch}") };
+            self.record_git_ref(layer_name, &local, &tip.to_hex(), true)?;
+            drop(pin);
+            drop(gate);
+            if layer_name == "main" && local == MAIN_REF { self.sync_main_mirrors(); }
+        } else {
+            drop(pin);
+            drop(gate);
+        }
         Ok(stats)
     }
 
     fn record_git_ref(&self, layer: &str, name: &str, oid: &str, ff_only: bool) -> Result<()> {
         self.db.write(|tx| {
             let current = Self::mutable_ref_target(tx, layer, name)?;
-            if let Some(old) = current && (old == oid || (ff_only && !Self::is_ancestor_conn(tx, &old, oid)?)) {
+            if let Some(ref old) = current && (old == oid || (ff_only && !Self::is_ancestor_conn(tx, old, oid)?)) {
                 return Ok(());
+            }
+            if layer == crate::MAIN_LAYER && name == MAIN_REF {
+                self.verify_main_commit_routing_safe_conn(tx, current.as_deref(), oid)?;
             }
             let before = Self::snapshot_state_json_tx(tx)?;
             Self::upsert_ref_tx(tx, layer, name, oid, false, now_unix())?;
@@ -4802,13 +4825,13 @@ impl Repo {
         let id = ObjectId::hash_bytes(name.as_bytes()).to_hex();
         let lock = Self::lock_file_path(&self.project_dir.join(format!("locks/tracking-{id}")), &name)?;
         let (oid, result, pin) = exchange(&lock)?;
+        let hex = oid.to_hex();
         if crate::git::validate_git_ref_name(&name).is_ok() {
-            self.record_git_ref("main", &name, &oid.to_hex(), false)
+            self.record_git_ref("main", &name, &hex, false)
                 .with_context(|| format!("Git confirmed {name} at {oid}, but local tracking failed"))?;
         }
-        // Fetch may advance the local branch, while push only records the server tip.
-        // Reconcile both from SQLite in one Git transaction even on a no-op.
-        let local = fetch_ref.map_or(Ok(()), |r| self.record_git_ref("main", r, &oid.to_hex(), true));
+        // Fetch may advance the local branch, while push/fetch-only only records the server tip.
+        let local = fetch_ref.map_or(Ok(()), |r| self.record_git_ref("main", r, &hex, true));
         drop(pin);
         drop(lock);
         drop(gate);
@@ -4827,7 +4850,12 @@ impl Repo {
 
     /// Fetch `branch` from a Git remote, returning `(tip, imported_git_objects, indexed_commits)`.
     pub fn fetch_from_git_remote_stats(&self, remote_name: Option<&str>, remote_url: &str, branch: &str) -> Result<(GitOid, usize, usize)> {
-        self.fetch_git_layer_inner("main", remote_name, remote_url, branch)
+        self.fetch_git_layer_inner("main", remote_name, remote_url, branch, true)
+    }
+
+    /// Fetch `branch` from a Git remote into `refs/remotes/<remote>/<branch>` without moving local `refs/heads/*`.
+    pub fn fetch_only_from_git_remote_stats(&self, remote_name: &str, remote_url: &str, branch: &str) -> Result<(GitOid, usize, usize)> {
+        self.fetch_git_layer_inner("main", Some(remote_name), remote_url, branch, false)
     }
 
     pub fn import_from_git_dir(&self, git_dir: &Path, ref_name: &str) -> Result<GitOid> {
@@ -4901,7 +4929,7 @@ impl Repo {
     /// Import an existing local Git repository (`git_dir`, either a working tree or bare `.git`
     /// directory) as a `visibility = "git"` stacked access layer (ADR-0009).
     pub fn import_git_layer(&self, name: &str, patterns: Vec<String>, git_dir: &Path, remote_url: Option<String>) -> Result<(LayerRecord, String)> {
-        if name == "main" || name.is_empty() { bail!("invalid git layer name '{name}'"); }
+        crate::layer::validate_non_main_layer_name(name)?;
         if !git_dir.exists() { bail!("git repository path does not exist: {}", git_dir.display()); }
         let resolved_git_dir = PathBuf::from(Self::run_git_stdout("-C", git_dir, &["rev-parse", "--absolute-git-dir"])?.trim());
         let tip = GitOid::from_hex(&Self::run_git_stdout("--git-dir", &resolved_git_dir, &["rev-parse", "--verify", "HEAD"])?)?;
@@ -4935,7 +4963,7 @@ impl Repo {
         Ok(oid)
     }
 
-    pub fn fetch_layer_from_git_remote(&self, layer_name: &str, remote_url: &str, branch: &str) -> Result<GitOid> { self.fetch_git_layer_inner(layer_name, None, remote_url, branch).map(|(tip, _, _)| tip) }
+    pub fn fetch_layer_from_git_remote(&self, layer_name: &str, remote_url: &str, branch: &str) -> Result<GitOid> { self.fetch_git_layer_inner(layer_name, None, remote_url, branch, true).map(|(tip, _, _)| tip) }
 
     pub fn index_git_commits(&self, oids: &[GitOid]) -> Result<usize> { self.index_git_commits_for_layer(crate::layer::MAIN_LAYER, oids) }
 

@@ -12,6 +12,20 @@ pub const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
 pub const XFS_SUPER_MAGIC: i64 = 0x5846_5342;
 pub const ZFS_SUPER_MAGIC: i64 = 0x2FC1_2FC1;
 
+/// Map `ErrorKind::NotFound` to `Ok(None)`, preserving all other I/O errors (fail-closed).
+pub fn opt_io<T>(res: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match res {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// `symlink_metadata` returning `Ok(None)` when absent and propagating all other I/O errors.
+pub fn lstat_opt(path: &Path) -> std::io::Result<Option<Metadata>> {
+    opt_io(std::fs::symlink_metadata(path))
+}
+
 #[cfg(target_os = "linux")]
 fn statfs_trusted_ctime(st: &libc::statfs) -> bool {
     matches!(st.f_type as i64, EXT_SUPER_MAGIC | BTRFS_SUPER_MAGIC | XFS_SUPER_MAGIC | ZFS_SUPER_MAGIC)
@@ -537,5 +551,31 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "stray temp files left after failed rename: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opt_io_and_lstat_opt_distinguish_not_found_from_other_errors() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(opt_io(Ok::<_, Error>(7)).unwrap(), Some(7));
+        assert_eq!(opt_io::<i32>(Err(Error::new(ErrorKind::NotFound, "missing"))).unwrap(), None);
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::NotADirectory] {
+            let err = opt_io::<i32>(Err(Error::new(kind, "io"))).unwrap_err();
+            assert_eq!(err.kind(), kind);
+        }
+        let dir = std::env::temp_dir().join(format!("layr-fsutil-lstat-{}", rand::random::<u64>()));
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        let _guard = Guard(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("f");
+        std::fs::write(&file, b"ok").unwrap();
+        assert!(lstat_opt(&file).unwrap().is_some_and(|m| m.is_file()));
+        assert!(lstat_opt(&dir.join("absent")).unwrap().is_none());
+        #[cfg(unix)]
+        {
+            let dangling = dir.join("dangling");
+            std::os::unix::fs::symlink(dir.join("missing"), &dangling).unwrap();
+            assert!(lstat_opt(&dangling).unwrap().is_some_and(|m| m.file_type().is_symlink()));
+        }
     }
 }
