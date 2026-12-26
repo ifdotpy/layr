@@ -148,10 +148,10 @@ impl Job {
     }
 
     /// Hold GC off only from the first output write until publication of the report.
-    pub(crate) fn collect(&self, repo: &Repo, root: &std::path::Path, decl: &layr_core::CheckDecl, slots: Option<usize>) -> Result<()> {
+    pub(crate) fn collect(&self, repo: &Repo, root: &std::path::Path, commit_oid: Option<&str>, decl: &layr_core::CheckDecl, slots: Option<usize>) -> Result<()> {
         if decl.artifacts.is_empty() && decl.metrics.is_none() { return Ok(()); }
         let barrier = repo.pool.lock_gc_shared()?;
-        let router = layr_core::LayerRouter::from_layers(&repo.list_layers()?)?;
+        let router = layr_core::LayerRouter::from_layers(&repo.effective_layers_with_head(root, commit_oid, false)?)?;
         let mut out = json!({"slots":slots});
         for path in decl.artifacts.iter().chain(&decl.metrics) {
             let capture = || -> Result<Value> {

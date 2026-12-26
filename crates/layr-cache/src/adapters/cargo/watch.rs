@@ -235,10 +235,11 @@ impl RepoInventory {
         let mut inv = Self { pkgs: HashMap::new(), ambiguous: HashSet::new(), clean: true };
         let mut manifests: Vec<(PathBuf, Option<String>, bool)> = Vec::new();
         let (mut in_repo_link_targets, mut ext_link_targets) = (HashSet::new(), HashSet::new());
-        let mut glob_anchors: Vec<PathBuf> = Vec::new();
+        let mut glob_anchors: Vec<(PathBuf, bool)> = Vec::new();
+        let (mut skipped_dirs, mut dir_links): (Vec<PathBuf>, Vec<PathBuf>) = (Vec::new(), Vec::new());
         let (mut ext_queue, mut ext_seen) = (VecDeque::new(), HashSet::new());
 
-        let inspect_refs = |dir: &Path, v: &toml::Value, in_repo: bool, ext_q: &mut VecDeque<PathBuf>, globs: &mut Vec<PathBuf>, clean: &mut bool| -> bool {
+        let inspect_refs = |dir: &Path, v: &toml::Value, in_repo: bool, ext_q: &mut VecDeque<PathBuf>, globs: &mut Vec<(PathBuf, bool)>, clean: &mut bool| -> bool {
             let mut refs = Vec::new();
             collect_toml_path_strings(v, &mut refs);
             if let Some(pw) = v.get("package").or_else(|| v.get("project")).and_then(|p| p.get("workspace")) {
@@ -255,12 +256,15 @@ impl RepoInventory {
                 for item in arr {
                     let Some(pat) = item.as_str() else { *clean = false; return true; };
                     if let Some((pfx, tail)) = pat.split_once(['*', '?', '[', ']', '\\']) {
-                        if !in_repo || is_abs_dep_path(pat) || pat.contains('\\') || tail.contains('/') || pat.contains("**") {
+                        if !in_repo || is_abs_dep_path(pat) || pat.contains('\\')
+                            || pat.split('/').any(|s| s == ".." || (s.starts_with('.') && s.contains(['*', '?', '['])))
+                        {
                             *clean = false;
                             return true;
                         }
+                        let deep = tail.contains('/') || pat.contains("**");
                         match resolve_no_symlink(dir, pfx.rsplit_once('/').map_or("", |(d, _)| d)) {
-                            Ok(Some(c)) if c.starts_with(canon_root) && !in_skipped_repo_dir(&c, canon_root, wctx) => globs.push(c),
+                            Ok(Some(c)) if c.starts_with(canon_root) && !in_skipped_repo_dir(&c, canon_root, wctx) => globs.push((c, deep)),
                             Ok(None) => {}
                             _ => { *clean = false; return true; }
                         }
@@ -296,9 +300,13 @@ impl RepoInventory {
                 let Ok(entry) = entry else { inv.clean = false; break 'walk; };
                 let name = entry.file_name();
                 let Ok(ft) = entry.file_type() else { inv.clean = false; break 'walk; };
-                if (name == ".git" || name == "node_modules") && ft.is_dir() { continue; }
                 let p = entry.path();
-                if p == cache_dir || p == wctx.ws_cache || wctx.is_managed_cache(&p) || wctx.is_sibling_cache(&p) { continue; }
+                if ((name == ".git" || name == "node_modules") && ft.is_dir())
+                    || p == cache_dir || p == wctx.ws_cache || wctx.is_managed_cache(&p) || wctx.is_sibling_cache(&p)
+                {
+                    skipped_dirs.push(p);
+                    continue;
+                }
                 if name == "Cargo.toml" {
                     if !ft.is_file() { inv.clean = false; break 'walk; }
                     match read_regular_toml(&p) {
@@ -312,11 +320,14 @@ impl RepoInventory {
                     }
                 } else if ft.is_dir() {
                     stack.push(p);
-                } else if ft.is_symlink() && let Ok(canon_d) = fs::canonicalize(&p) && canon_d.is_dir() && !wctx.in_managed_cache(&canon_d) {
-                    if canon_d.starts_with(canon_root) && !in_skipped_repo_dir(&canon_d, canon_root, wctx) {
-                        in_repo_link_targets.insert(canon_d);
-                    } else {
-                        ext_link_targets.insert(canon_d);
+                } else if ft.is_symlink() && let Ok(canon_d) = fs::canonicalize(&p) && canon_d.is_dir() {
+                    dir_links.push(p);
+                    if !wctx.in_managed_cache(&canon_d) {
+                        if canon_d.starts_with(canon_root) && !in_skipped_repo_dir(&canon_d, canon_root, wctx) {
+                            in_repo_link_targets.insert(canon_d);
+                        } else {
+                            ext_link_targets.insert(canon_d);
+                        }
                     }
                 }
             }
@@ -324,7 +335,14 @@ impl RepoInventory {
         if inv.clean && !ext_link_targets.is_empty() && ext_dir_has_manifest_or_overflow(&ext_link_targets, &mut budget) {
             inv.clean = false;
         }
-        if inv.clean && glob_anchors.iter().any(|a| a.join("node_modules/Cargo.toml").exists() || a.join(".git/Cargo.toml").exists()) {
+        if inv.clean && glob_anchors.iter().any(|(a, deep)| {
+            if *deep {
+                skipped_dirs.iter().chain(&dir_links).any(|p| p.starts_with(a))
+            } else {
+                skipped_dirs.iter().any(|sd| sd.parent() == Some(a.as_path())
+                    && !matches!(sd.join("Cargo.toml").symlink_metadata(), Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)))
+            }
+        }) {
             inv.clean = false;
         }
         if inv.clean && !in_repo_link_targets.is_empty() {

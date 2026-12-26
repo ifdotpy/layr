@@ -82,28 +82,14 @@ impl LayerRouter {
 }
 
 /// Unwrap all encrypted layer keys (`private` and `asset`) authorized for the local peer.
-pub fn unlock_peer_layers(
-    layers: &[LayerRecord],
-    local_peer: &LocalPeerConfig,
-) -> Result<BTreeMap<String, LayerKey>> {
+pub fn unlock_peer_layers(layers: &[LayerRecord], local_peer: &LocalPeerConfig) -> Result<BTreeMap<String, LayerKey>> {
     let my_sec = local_peer.box_secret_bytes()?;
     let mut keys = BTreeMap::new();
-    for layer in layers {
-        if !layer.visibility.is_encrypted() {
-            continue;
-        }
-        if let Some(wrapped) = layer.wrapped_keys.iter().find(|w| w.peer_id == local_peer.id) {
-            let key = unwrap_layer_key(wrapped, &layer.name, &my_sec)
-                .map_err(|e| anyhow!("unlock layer '{}': {e}", layer.name))?;
-            if wrapped.signer_peer_id.is_some()
-                && let Some(ref expected_kid) = layer.key_id
-                && key.key_id() != *expected_kid
-            {
-                // Skip a mismatched signed layer without breaking unrelated healthy layers.
-                continue;
-            }
-            keys.insert(layer.name.clone(), key);
-        }
+    for layer in layers.iter().filter(|l| l.visibility.is_encrypted()) {
+        let Some(wrapped) = layer.wrapped_keys.iter().find(|w| w.peer_id == local_peer.id) else { continue; };
+        let key = unwrap_layer_key(wrapped, &layer.name, &my_sec).map_err(|e| anyhow!("unlock layer '{}': {e}", layer.name))?;
+        if wrapped.signer_peer_id.is_some() && layer.key_id.as_ref().is_some_and(|kid| key.key_id() != *kid) { continue; }
+        keys.insert(layer.name.clone(), key);
     }
     Ok(keys)
 }
@@ -121,14 +107,10 @@ impl Repo {
     /// Wrap and sign the active encrypted layer key for `peer_id` (preserving current `key_epoch`).
     pub fn grant_layer_to_peer(&self, layer_name: &str, peer_id: &str, peer_box_pub: &[u8; 32]) -> Result<()> {
         let layers = self.list_layers()?;
-        let mut layer = layers.iter().find(|l| l.name == layer_name).cloned()
-            .ok_or_else(|| anyhow!("layer '{layer_name}' not found"))?;
-        if !layer.visibility.is_encrypted() {
-            bail!("layer '{layer_name}' is not encrypted and does not need a key grant");
-        }
+        let mut layer = layers.iter().find(|l| l.name == layer_name).cloned().ok_or_else(|| anyhow!("layer '{layer_name}' not found"))?;
+        if !layer.visibility.is_encrypted() { bail!("layer '{layer_name}' is not encrypted and does not need a key grant"); }
         let keys = unlock_peer_layers(&layers, &self.global_cfg.peer)?;
-        let key = keys.get(layer_name)
-            .ok_or_else(|| anyhow!("local peer does not hold key for layer '{layer_name}'"))?;
+        let key = keys.get(layer_name).ok_or_else(|| anyhow!("local peer does not hold key for layer '{layer_name}'"))?;
         let mut wrapped = wrap_layer_key(key, layer_name, peer_id, peer_box_pub)?;
         wrapped.key_epoch = layer.wrapped_keys.iter().map(|w| w.key_epoch).max().unwrap_or(0);
         // Always sign over the actual active key's ID and heal stale v2.6.4 `layers.key_id`.
@@ -137,10 +119,7 @@ impl Repo {
         layer.wrapped_keys.retain(|w| w.peer_id != peer_id);
         layer.wrapped_keys.push(wrapped);
         self.db.write(|tx| {
-            tx.execute(
-                "UPDATE layers SET key_id = ?1, wrapped_keys_json = ?2 WHERE name = ?3",
-                params![kid, serde_json::to_string(&layer.wrapped_keys)?, layer_name],
-            )?;
+            tx.execute("UPDATE layers SET key_id = ?1, wrapped_keys_json = ?2 WHERE name = ?3", params![kid, serde_json::to_string(&layer.wrapped_keys)?, layer_name])?;
             Ok(())
         })
     }
@@ -149,7 +128,7 @@ impl Repo {
     /// change locally via `layr.toml` so S3/peer sync signatures stay valid across path updates.
     pub(crate) fn resign_local_wrapped_keys_tx(
         &self,
-        tx: &rusqlite::Transaction<'_>,
+        tx: &rusqlite::Connection,
         layer_name: &str,
         new_paths: &[String],
     ) -> Result<()> {
@@ -197,51 +176,34 @@ impl Repo {
             Vec::new()
         };
         let key_b64 = key.to_base64();
-        if !history.iter().any(|k| k == &key_b64) {
-            history.push(key_b64);
-        }
+        if !history.iter().any(|k| k == &key_b64) { history.push(key_b64); }
         layr_objects::fsutil::write_file_atomic(&history_path, &serde_json::to_vec_pretty(&history)?, "keyhist", Some(0o600), false)?;
         Ok((history_path, history.len()))
     }
 
     /// Load archived historical keys for `layer_name` from `<project>/keys/<layer>.history.json` (newest first).
     pub fn layer_key_history(&self, layer_name: &str) -> Vec<LayerKey> {
-        if validate_non_main_layer_name(layer_name).is_err() {
-            return Vec::new();
-        }
-        let path = self.project_dir.join("keys").join(format!("{layer_name}.history.json"));
-        let Ok(raw) = fs::read_to_string(&path) else { return Vec::new(); };
-        let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) else { return Vec::new(); };
-        list.into_iter().rev().filter_map(|s| LayerKey::from_base64(&s).ok()).collect()
+        if validate_non_main_layer_name(layer_name).is_err() { return Vec::new(); }
+        let Ok(raw) = fs::read_to_string(self.project_dir.join("keys").join(format!("{layer_name}.history.json"))) else { return Vec::new(); };
+        serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default().into_iter().rev().filter_map(|s| LayerKey::from_base64(&s).ok()).collect()
     }
 
     /// Return all decryption keys per encrypted layer: active key first, then archived history keys newest-first.
     pub fn all_layer_keys(&self) -> Result<BTreeMap<String, Vec<LayerKey>>> {
         let active = self.layer_keys()?;
-        let mut out: BTreeMap<String, Vec<LayerKey>> = BTreeMap::new();
-        for layer in self.list_layers()? {
-            if !layer.visibility.is_encrypted() { continue; }
+        let mut out = BTreeMap::new();
+        for layer in self.list_layers()?.into_iter().filter(|l| l.visibility.is_encrypted()) {
             let ak = active.get(&layer.name);
-            let ks: Vec<LayerKey> = ak.cloned().into_iter()
-                .chain(self.layer_key_history(&layer.name).into_iter().filter(|k| ak != Some(k)))
-                .collect();
+            let ks: Vec<LayerKey> = ak.cloned().into_iter().chain(self.layer_key_history(&layer.name).into_iter().filter(|k| ak != Some(k))).collect();
             if !ks.is_empty() { out.insert(layer.name, ks); }
         }
         Ok(out)
     }
 
     /// Decrypt an encrypted pool object trying `active_key` first, then lazily falling back to archived history keys.
-    pub fn get_private_object_any_key(
-        &self,
-        layer_name: &str,
-        kind: &str,
-        oid: &ObjectId,
-        active_key: Option<&LayerKey>,
-    ) -> Result<Vec<u8>> {
+    pub fn get_private_object_any_key(&self, layer_name: &str, kind: &str, oid: &ObjectId, active_key: Option<&LayerKey>) -> Result<Vec<u8>> {
         let mut last_err = None;
-        let history = std::iter::once_with(|| self.layer_key_history(layer_name))
-            .flatten()
-            .filter(|k| active_key != Some(k));
+        let history = std::iter::once_with(|| self.layer_key_history(layer_name)).flatten().filter(|k| active_key != Some(k));
         for key in active_key.into_iter().cloned().chain(history) {
             match self.pool.get_private_object(&key, layer_name, kind, oid) {
                 Ok(b) => return Ok(b),
@@ -338,15 +300,10 @@ impl Repo {
             }) { continue; }
             if let Some(ex) = layers.iter_mut().find(|l| l.name == *name) {
                 match (ex.visibility.is_encrypted(), vis.is_encrypted()) {
-                    (true, true) => {
-                        for p in &decl.paths { if !ex.paths.contains(p) { ex.paths.push(p.clone()); } }
-                    }
-                    (false, true) => {
-                        *ex = LayerRecord { name: name.clone(), visibility: vis, key_id: None, wrapped_keys: Vec::new(), paths: decl.paths.clone(), remote_url: None, created_at: 0 };
-                    }
-                    (true, false) => {}
-                    (false, false) if ex.visibility == vis => { ex.paths = decl.paths.clone(); }
-                    (false, false) => {}
+                    (true, true) => { for p in &decl.paths { if !ex.paths.contains(p) { ex.paths.push(p.clone()); } } }
+                    (false, true) => *ex = LayerRecord { name: name.clone(), visibility: vis, key_id: None, wrapped_keys: Vec::new(), paths: decl.paths.clone(), remote_url: None, created_at: 0 },
+                    (false, false) if ex.visibility == vis => ex.paths = decl.paths.clone(),
+                    _ => {}
                 }
             } else {
                 layers.push(LayerRecord { name: name.clone(), visibility: vis, key_id: None, wrapped_keys: Vec::new(), paths: decl.paths.clone(), remote_url: None, created_at: 0 });
@@ -457,8 +414,7 @@ impl Repo {
     }
 
     pub(crate) fn committed_layers_at_mode_conn(&self, conn: &rusqlite::Connection, commit_oid: Option<&str>, tolerate_parse_err: bool) -> Result<Vec<LayerRecord>> {
-        let mut stmt = conn.prepare("SELECT name, visibility, key_id, wrapped_keys_json, paths_json, remote_url, created_at FROM layers ORDER BY CASE WHEN name='main' THEN 0 ELSE 1 END, name")?;
-        let db_layers: Vec<LayerRecord> = stmt.query_map([], crate::Repo::layer_from_row)?.collect::<rusqlite::Result<_>>()?;
+        let db_layers = Self::list_layers_conn(conn)?;
         let oid = match commit_oid {
             Some(o) => Some(o.to_string()),
             None => conn.query_row("SELECT target_oid FROM refs WHERE layer = 'main' AND name = 'refs/heads/main'", [], |r| r.get::<_, String>(0)).optional()?,
@@ -529,7 +485,7 @@ impl Repo {
     /// Read-only effective layers for a line workspace: starts from authoritative committed layers
     /// (`main` HEAD unioned with this line's committed HEAD) and overlays `root/layr.toml` +
     /// `<project_dir>/layr.toml` so locally deleting or shrinking `layr.toml` never drops encrypted routing.
-    pub(crate) fn effective_layers_for_line(&self, root: &Path) -> Result<Vec<LayerRecord>> {
+    pub fn effective_layers_for_line(&self, root: &Path) -> Result<Vec<LayerRecord>> {
         let head = self.line_head_for_root(root)?;
         self.effective_layers_with_head(root, head.as_deref(), false)
     }
@@ -541,7 +497,7 @@ impl Repo {
         self.effective_layers_with_head(Path::new(&line.path), line.layer_heads.get(MAIN_LAYER).map(String::as_str), true)
     }
 
-    fn effective_layers_with_head(&self, root: &Path, line_head: Option<&str>, strict_cfg: bool) -> Result<Vec<LayerRecord>> {
+    pub fn effective_layers_with_head(&self, root: &Path, line_head: Option<&str>, strict_cfg: bool) -> Result<Vec<LayerRecord>> {
         let mut base = self.committed_layers_at_mode(None, !strict_cfg)?;
         if let Some(lh) = line_head {
             Self::union_encrypted_layers(&mut base, self.committed_layers_at_mode(Some(lh), !strict_cfg)?);
@@ -571,6 +527,21 @@ impl Repo {
     }
 
     pub fn verify_main_commit_routing_safe_conn(&self, conn: &rusqlite::Connection, old_main_head: Option<&str>, candidate_main_oid: &str) -> Result<()> {
+        self.verify_main_commit_routing_inner(conn, old_main_head, candidate_main_oid, false, false).map(|_| ())
+    }
+
+    pub fn verify_main_commit_routing_and_sync_tx(&self, tx: &rusqlite::Connection, old_main_head: Option<&str>, candidate_main_oid: &str, sync_global: bool, insert_new_git: bool) -> Result<()> {
+        let ops = self.verify_main_commit_routing_inner(tx, old_main_head, candidate_main_oid, sync_global, insert_new_git)?;
+        self.apply_prepared_layer_sync_tx(tx, &ops)
+    }
+
+    pub(crate) fn verify_main_commit_routing_with_sync_ops(&self, old_main_head: Option<&str>, candidate_main_oid: &str, sync_global: bool) -> Result<Vec<LayerSyncOp>> {
+        self.db.read(|conn| self.verify_main_commit_routing_inner(conn, old_main_head, candidate_main_oid, sync_global, sync_global))
+    }
+
+    fn verify_main_commit_routing_inner(
+        &self, conn: &rusqlite::Connection, old_main_head: Option<&str>, candidate_main_oid: &str, sync_global: bool, insert_new_git: bool,
+    ) -> Result<Vec<LayerSyncOp>> {
         let old_layers = self.committed_layers_at_mode_conn(conn, old_main_head, true)?;
         let old_router = LayerRouter::from_layers(&old_layers)?;
         let enc_names: std::collections::HashSet<&str> = old_layers.iter().filter(|l| l.visibility.is_encrypted()).map(|l| l.name.as_str()).collect();
@@ -598,16 +569,30 @@ impl Repo {
         }
         let new_layers = self.committed_layers_at_mode_conn(conn, Some(candidate_main_oid), false)?;
         let old_tracked = old_main_head.map(|oid| self.load_committed_tracked_config_opt(conn, oid, true)).transpose()?.flatten();
-        if let Some(ref oc) = old_tracked
-            && let Some(nc) = self.load_committed_tracked_config_opt(conn, candidate_main_oid, false)?
-        {
-            Self::verify_tracked_encrypted_declarations_preserved(oc, &nc, &old_layers)?;
+        let new_tracked = self.load_committed_tracked_config_opt(conn, candidate_main_oid, false)?;
+        if let (Some(oc), Some(nc)) = (&old_tracked, &new_tracked) {
+            Self::verify_tracked_encrypted_declarations_preserved(oc, nc, &old_layers)?;
         }
         fn routing_key(l: &LayerRecord) -> (&str, &LayerVisibility, &[String]) { (&l.name, &l.visibility, &l.paths) }
-        if !new_layers.iter().map(routing_key).eq(old_layers.iter().map(routing_key)) {
+        let changed = !new_layers.iter().map(routing_key).eq(old_layers.iter().map(routing_key));
+        if changed {
             self.verify_layer_routing_preserved(&old_layers, &new_layers)?;
         }
-        Ok(())
+        if !sync_global || (!changed && new_layers.len() <= 1) { return Ok(Vec::new()); }
+        let (db_layers, local_cfg) = (Self::list_layers_conn(conn)?, self.load_project_local_config()?);
+        Ok(new_layers.into_iter().filter(|nl| nl.name != MAIN_LAYER).filter_map(|nl| {
+            let db_l = db_layers.iter().find(|l| l.name == nl.name);
+            if nl.visibility == LayerVisibility::Git {
+                let local_remote = local_cfg.layers.get(&nl.name).and_then(|d| d.remote.clone());
+                let should_sync = match db_l {
+                    Some(d) => d.paths != nl.paths || (local_remote.is_some() && d.remote_url != local_remote),
+                    None => insert_new_git,
+                };
+                should_sync.then(|| LayerSyncOp::UpsertGit { name: nl.name, paths: nl.paths, insert_remote: local_remote.clone(), local_remote })
+            } else if nl.visibility.is_encrypted() && db_l.is_some_and(|d| !nl.paths.iter().all(|p| d.paths.contains(p))) {
+                Some(LayerSyncOp::UpdateEncryptedPaths { name: nl.name, vis: nl.visibility, paths: nl.paths })
+            } else { None }
+        }).collect())
     }
 
     /// Validate `layr.toml` layer declarations without mutating SQLite; apply the returned ops
@@ -673,7 +658,7 @@ impl Repo {
         Ok(ops)
     }
 
-    pub(crate) fn apply_prepared_layer_sync_tx(&self, tx: &rusqlite::Transaction<'_>, ops: &[LayerSyncOp]) -> Result<()> {
+    pub(crate) fn apply_prepared_layer_sync_tx(&self, tx: &rusqlite::Connection, ops: &[LayerSyncOp]) -> Result<()> {
         if ops.is_empty() { return Ok(()); }
         let now = now_unix();
         for op in ops {
@@ -689,11 +674,107 @@ impl Repo {
                     )?;
                 }
                 LayerSyncOp::UpdateEncryptedPaths { name, vis, paths } => {
-                    if tx.execute("UPDATE layers SET paths_json = ?1 WHERE name = ?2 AND visibility = ?3", params![serde_json::to_string(paths)?, name, vis.as_str()])? > 0 {
-                        self.resign_local_wrapped_keys_tx(tx, name, paths)?;
+                    let Some(cur_json): Option<String> = tx.query_row(
+                        "SELECT paths_json FROM layers WHERE name = ?1 AND visibility = ?2",
+                        params![name, vis.as_str()], |r| r.get(0),
+                    ).optional()? else { continue; };
+                    let mut merged: Vec<String> = serde_json::from_str(&cur_json).unwrap_or_default();
+                    let orig_len = merged.len();
+                    for p in paths { if !merged.contains(p) { merged.push(p.clone()); } }
+                    if merged.len() > orig_len {
+                        tx.execute("UPDATE layers SET paths_json = ?1 WHERE name = ?2 AND visibility = ?3", params![serde_json::to_string(&merged)?, name, vis.as_str()])?;
+                        self.resign_local_wrapped_keys_tx(tx, name, &merged)?;
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn parse_op_layer_paths(s: &str) -> BTreeMap<String, Vec<String>> {
+        serde_json::from_str::<serde_json::Value>(s).ok()
+            .and_then(|v| serde_json::from_value(v.get("layer_paths")?.clone()).ok()).unwrap_or_default()
+    }
+
+    /// Pre-flight check for `undo`: refuse if any active line holds uncommitted files (not
+    /// byte-identical to its restored public head) that would leave an encrypted layer under either
+    /// restored global `layers.paths_json` or a restored line's committed `layr.toml`, and return
+    /// the post-undo global `LayerRouter` when `layers.paths_json` changes.
+    pub(crate) fn preflight_undo_layer_paths(
+        &self, cur_lines: &[crate::model::LineRecord], pre_lines: &[crate::model::LineRecord],
+        before_json: &str, after_json: &str,
+    ) -> Result<Option<LayerRouter>> {
+        let check_line = |l: &crate::model::LineRecord, shrunk: &std::collections::HashSet<String>, router: &LayerRouter| -> Result<()> {
+            let (changes, _) = self.workspace_changes_readonly(l)?;
+            let mut target_main = None;
+            for (lname, files) in changes.into_iter().filter(|(n, _)| shrunk.contains(n)) {
+                for f in files.into_iter().filter(|f| f.kind != crate::model::FileChangeKind::Deleted && router.layer_for_path(&f.path) != lname) {
+                    let entries = match &target_main {
+                        Some(m) => m,
+                        None => {
+                            let oid = pre_lines.iter().find(|p| p.name == l.name).unwrap_or(l).layer_heads.get(MAIN_LAYER).map(String::as_str);
+                            target_main.insert(oid.map(|o| self.read_commit_git_entries(o)).transpose()?.unwrap_or_default())
+                        }
+                    };
+                    if !entries.get(&f.path).is_some_and(|leaf| Self::disk_matches_tree_leaf(&Path::new(&l.path).join(&f.path), leaf)) {
+                        bail!("refused undo: uncommitted file '{}' in line '{}' would leave encrypted layer '{lname}'; commit, stash, or remove it first", f.path, l.name);
+                    }
+                }
+            }
+            Ok(())
+        };
+        let (before_lp, after_lp) = (Self::parse_op_layer_paths(before_json), Self::parse_op_layer_paths(after_json));
+        let mut post_router = None;
+        if before_lp != after_lp {
+            let mut post_layers: Vec<LayerRecord> = self.list_layers()?.into_iter()
+                .filter(|l| !(l.visibility == LayerVisibility::Git && after_lp.contains_key(&l.name) && !before_lp.contains_key(&l.name)))
+                .collect();
+            let mut shrunk_enc = std::collections::HashSet::new();
+            for l in &mut post_layers {
+                if let Some(old_p) = before_lp.get(&l.name) && after_lp.get(&l.name) != Some(old_p) {
+                    if l.visibility.is_encrypted() && !l.paths.iter().all(|p| old_p.contains(p)) { shrunk_enc.insert(l.name.clone()); }
+                    l.paths = old_p.clone();
+                }
+            }
+            let r = LayerRouter::from_layers(&post_layers)?;
+            if !shrunk_enc.is_empty() { for l in cur_lines { check_line(l, &shrunk_enc, &r)?; } }
+            post_router = Some(r);
+        }
+        // Also guard per-line committed `layr.toml` encrypted narrowing on feature lines.
+        for l in cur_lines {
+            let cur_m = l.layer_heads.get(MAIN_LAYER).map(String::as_str);
+            let pre_m = pre_lines.iter().find(|p| p.name == l.name).and_then(|p| p.layer_heads.get(MAIN_LAYER).map(String::as_str));
+            if cur_m == pre_m { continue; }
+            let cur_ls = self.committed_layers_at_mode(cur_m, true)?;
+            if !cur_ls.iter().any(|x| x.visibility.is_encrypted()) { continue; }
+            let pre_ls = self.committed_layers_at_mode(pre_m, true)?;
+            let shrunk: std::collections::HashSet<String> = cur_ls.iter().filter(|c| c.visibility.is_encrypted()
+                && !pre_ls.iter().find(|p| p.name == c.name).is_some_and(|p| c.paths.iter().all(|x| p.paths.contains(x))))
+                .map(|c| c.name.clone()).collect();
+            if !shrunk.is_empty() { check_line(l, &shrunk, &LayerRouter::from_layers(&pre_ls)?)?; }
+        }
+        Ok(post_router)
+    }
+
+    pub(crate) fn restore_undo_layer_paths_tx(&self, tx: &rusqlite::Connection, op_id: &str, before_json: &str, after_json: &str) -> Result<()> {
+        let (before_lp, after_lp) = (Self::parse_op_layer_paths(before_json), Self::parse_op_layer_paths(after_json));
+        if before_lp == after_lp { return Ok(()); }
+        let read_cur = |lname: &str| -> Result<Option<(String, Vec<String>)>> {
+            Ok(tx.query_row("SELECT visibility, paths_json FROM layers WHERE name = ?1", params![lname], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .optional()?.map(|(v, pj)| (v, serde_json::from_str(&pj).unwrap_or_default())))
+        };
+        for (lname, old_p) in &before_lp {
+            let Some(exp_after) = after_lp.get(lname).filter(|e| *e != old_p) else { continue; };
+            let Some((vis, cur_p)) = read_cur(lname)? else { bail!("refused undo: layer '{lname}' disappeared since op '{op_id}'"); };
+            if &cur_p != exp_after { bail!("refused undo: layer '{lname}' routing diverged since op '{op_id}'"); }
+            tx.execute("UPDATE layers SET paths_json = ?1 WHERE name = ?2", params![serde_json::to_string(old_p)?, lname])?;
+            if matches!(vis.as_str(), "private" | "asset") { self.resign_local_wrapped_keys_tx(tx, lname, old_p)?; }
+        }
+        for (lname, exp_after) in after_lp.iter().filter(|(n, _)| !before_lp.contains_key(*n)) {
+            let Some((vis, cur_p)) = read_cur(lname)? else { continue; };
+            if vis != "git" { continue; }
+            if &cur_p != exp_after { bail!("refused undo: layer '{lname}' diverged since op '{op_id}'"); }
+            tx.execute("DELETE FROM layers WHERE name = ?1 AND visibility = 'git'", params![lname])?;
         }
         Ok(())
     }

@@ -1991,6 +1991,23 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
 
         }
 
+        // Concurrent `layr fork` holds the line's workspace lock while staging its cache before
+        // persisting the line in SQLite; zero-grace `clean_orphaned_cache_dirs` must skip it.
+        {
+            let inflight = repo.project_dir.join("caches/in-flight/target/dep.rlib");
+            write_file_all(&inflight, b"staging-warm-cache");
+            let lock = repo.lock_line_workspace("in-flight").unwrap();
+            let rep_busy =
+                CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
+            assert_eq!(rep_busy.removed_dirs, 0, "locked in-flight line cache must not be swept");
+            assert!(inflight.is_file(), "in-flight cache file must remain intact while locked");
+            drop(lock);
+            let rep_free =
+                CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
+            assert_eq!(rep_free.removed_dirs, 1, "unlocked orphan dir must be swept once lock is released");
+            assert!(!inflight.exists());
+        }
+
     }
 
     #[cfg(unix)]

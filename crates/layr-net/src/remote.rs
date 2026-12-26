@@ -440,33 +440,20 @@ pub fn sync_push_git_layers_with_expect(
     };
     let git_layers = repo.sync_declared_layers_from_config(None)?;
     let mut report = GitLayerSyncReport::default();
-
+    let short_branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
     for layer in git_layers {
         if explicit_layers.is_some_and(|ls| !ls.contains(&layer.name)) { continue; }
         let Some(ref remote_url) = layer.remote_url else { continue; };
-        let short_branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
-        let has_local_ref = repo
-            .get_ref(&layer.name, &format!("refs/layers/{}/heads/{short_branch}", layer.name))?
-            .is_some()
-            || repo
-                .get_ref(&layer.name, &format!("refs/layers/{}/heads/main", layer.name))?
-                .is_some();
+        let has_local_ref = repo.get_ref(&layer.name, &format!("refs/layers/{}/heads/{short_branch}", layer.name))?.is_some()
+            || repo.get_ref(&layer.name, &format!("refs/layers/{}/heads/main", layer.name))?.is_some();
         if !has_local_ref {
-            if expected_git_oid.is_some() {
-                bail!("cannot satisfy --expect for git layer '{}': no local commits", layer.name);
-            }
+            if expected_git_oid.is_some() { bail!("cannot satisfy --expect for git layer '{}': no local commits", layer.name); }
             report.skipped_empty.push(layer.name);
             continue;
         }
-        let oid = repo.push_layer_to_git_remote_with_lease(
-            &layer.name,
-            remote_url,
-            short_branch,
-            expected_git_oid.as_ref(),
-        )?;
+        let oid = repo.push_layer_to_git_remote_with_lease(&layer.name, remote_url, short_branch, expected_git_oid.as_ref())?;
         report.synced.push((layer.name, oid.to_hex()));
     }
-
     Ok(report)
 }
 
@@ -478,14 +465,10 @@ pub fn sync_push_git_layers_with_expect(
 /// denied/repo not found) is cleanly skipped and reported in `skipped_unauthorized` without
 /// failing the sync.
 pub fn sync_pull_git_layers(
-    repo: &Repo,
-    line_name: &str,
-    explicit_layers: Option<&[String]>,
-    branch: &str,
-    graceful_partial: bool,
+    repo: &Repo, line_name: &str, explicit_layers: Option<&[String]>, branch: &str, graceful_partial: bool,
 ) -> Result<GitLayerSyncReport> {
-    let line_opt = repo.get_line(line_name)?;
-    let line_path_buf = line_opt.as_ref().map(|l| PathBuf::from(&l.path));
+    let line_path_buf = (line_name == layr_core::MAIN_LAYER)
+        .then(|| repo.get_line(line_name)).transpose()?.flatten().map(|l| PathBuf::from(&l.path));
     let git_layers = repo.sync_declared_layers_with_remote_trust(line_path_buf.as_deref(), graceful_partial)?;
     let short_branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
     let mut report = GitLayerSyncReport::default();
@@ -497,13 +480,9 @@ pub fn sync_pull_git_layers(
             Ok(tip) => report.synced.push((layer.name, tip.to_hex())),
             Err(e) => {
                 let msg = e.to_string();
-                if is_empty_git_remote_ref_error(&msg) {
-                    report.skipped_empty.push(layer.name);
-                } else if graceful_partial {
-                    report.skipped_unauthorized.push((layer.name, msg));
-                } else {
-                    return Err(e);
-                }
+                if is_empty_git_remote_ref_error(&msg) { report.skipped_empty.push(layer.name); }
+                else if graceful_partial { report.skipped_unauthorized.push((layer.name, msg)); }
+                else { return Err(e); }
             }
         }
     }
@@ -1242,8 +1221,8 @@ pub fn compute_allowed_layers(policy: &RemotePolicyConfig, explicit: Option<&[St
 
 fn filter_snapshot_by_layers(snap: &ProjectMetaSnapshot, allowed: &BTreeSet<String>, include_caches: bool) -> ProjectMetaSnapshot {
     let allow_all = allowed.contains("*");
-    let git_layer_names: HashSet<&str> = snap.layers.iter().filter(|l| l.visibility == layr_core::LayerVisibility::Git).map(|l| l.name.as_str()).collect();
-    let ok = |l: &str| allowed.contains(l) || (allow_all && !git_layer_names.contains(l));
+    let wildcard_layers: HashSet<&str> = snap.layers.iter().filter(|l| l.visibility != layr_core::LayerVisibility::Git).map(|l| l.name.as_str()).collect();
+    let ok = |l: &str| allowed.contains(l) || (allow_all && (l == layr_core::MAIN_LAYER || wildcard_layers.contains(l)));
     let mut filtered = ProjectMetaSnapshot {
         project: snap.project.clone(),
         layers: snap.layers.iter().filter(|l| ok(&l.name)).cloned().collect(),

@@ -673,6 +673,9 @@ pub fn atomic_merge_with_warm_cache_cas(
             bail!("ref '{}' in layer 'main' is immutable", change.target_ref);
         }
         let cur_oid = cur_row.map(|(o, _)| o);
+        if change.target_ref == "refs/heads/main" {
+            repo.verify_main_commit_routing_and_sync_tx(tx, cur_oid.as_deref(), &merged_commit.oid, true, true)?;
+        }
         match expected_old {
             Some(Some(exp)) => {
                 if cur_oid.as_deref() != Some(exp) {

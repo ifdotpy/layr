@@ -7,7 +7,6 @@ mod git_index;
 pub mod git_migrate;
 mod git_store;
 pub use git_store::resolve_line_git_dir;
-mod git_index;
 pub mod git_remotes;
 pub mod history;
 pub mod layer;
@@ -912,6 +911,7 @@ mod tests {
                     Some(&base_c.oid),
                     &c1.oid,
                     None,
+                    &[],
                 )
             });
             let h2 = s.spawn(|| {
@@ -923,6 +923,7 @@ mod tests {
                     Some(&base_c.oid),
                     &c2.oid,
                     None,
+                    &[],
                 )
             });
             (h1.join().unwrap(), h2.join().unwrap())
@@ -965,6 +966,7 @@ mod tests {
             Some(winner_oid),
             &base_c.oid,
             None,
+            &[],
         )
         .unwrap();
         repo.clear_workspace_sync_pending("main", &restore_line.layer_heads)

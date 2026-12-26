@@ -48,37 +48,28 @@ pub(crate) fn delete_cache_key_tx(
     )
 }
 
+fn mk_relocate_ctx(dir: &Path, workspace_root: &Path, cache_rel_path: &str, old_root: Option<PathBuf>, baseline_mtime: i64, origin: Option<CacheOriginMeta>) -> RelocateContext {
+    RelocateContext { old_root, new_root: workspace_root.to_path_buf(), cache_dir: dir.to_path_buf(), cache_rel_path: cache_rel_path.to_string(), baseline_mtime, origin }
+}
+
 pub fn verify_unbumpable_dir(
     dir: &Path, workspace_root: &Path, cache_rel_path: &str, adapter_name: Option<&str>,
     baseline_mtime: i64, old_root: Option<&Path>, unbumpable: &[String], bumped_links: &[String],
 ) -> Result<Vec<String>> {
     if unbumpable.is_empty() && bumped_links.is_empty() { return Ok(Vec::new()); }
-    // Only a caller that does not know the adapter (a mounted image) needs the record.
     let origin = if adapter_name.is_some() { None } else { CacheOriginMeta::load(dir)? };
     let Some(name) = adapter_name.or_else(|| origin.as_ref().map(|m| m.adapter.as_str()).filter(|s| !s.is_empty())) else {
         if unbumpable.is_empty() { return Ok(Vec::new()); }
-        bail!(crate::adapters::MtimeUnavailable(format!(
-            "cannot verify unbumpable input '{}' without cache adapter metadata", unbumpable[0]
-        )));
+        bail!(crate::adapters::MtimeUnavailable(format!("cannot verify unbumpable input '{}' without cache adapter metadata", unbumpable[0])));
     };
     let key = name.to_ascii_lowercase();
     if crate::adapters::registry::resolve_alias(&key).is_none() && !matches!(key.as_str(), "generic" | "custom" | "noop") {
         if unbumpable.is_empty() { return Ok(Vec::new()); }
-        bail!(crate::adapters::MtimeUnavailable(format!(
-            "cannot verify unbumpable input '{}' for unknown cache adapter '{name}'", unbumpable[0]
-        )));
+        bail!(crate::adapters::MtimeUnavailable(format!("cannot verify unbumpable input '{}' for unknown cache adapter '{name}'", unbumpable[0])));
     }
     crate::adapters::registry::check_runtime_gate(name, "relocate", workspace_root, Some(Path::new(cache_rel_path)))?;
-    let rctx = RelocateContext {
-        old_root: old_root.map(Path::to_path_buf)
-            .or_else(|| origin.as_ref().and_then(|o| o.origin_root.as_deref()).map(PathBuf::from)),
-        new_root: workspace_root.to_path_buf(),
-        cache_dir: dir.to_path_buf(),
-        cache_rel_path: cache_rel_path.to_string(),
-        baseline_mtime,
-        origin: None,
-    };
-    adapter_for_name(name).verify_unbumpable(&rctx, unbumpable, bumped_links)
+    let old = old_root.map(Path::to_path_buf).or_else(|| origin.as_ref().and_then(|o| o.origin_root.as_deref()).map(PathBuf::from));
+    adapter_for_name(name).verify_unbumpable(&mk_relocate_ctx(dir, workspace_root, cache_rel_path, old, baseline_mtime, None), unbumpable, bumped_links)
 }
 
 /// Relocate `dir`, whose record the caller read as `origin`, and record the new root. An input
@@ -90,21 +81,12 @@ pub(crate) fn relocate_dir(
 ) -> Result<(RelocateReport, i64, Option<PathBuf>, CacheOriginMeta)> {
     if let Some(meta) = &origin { meta.check_path(Path::new(cache_rel_path))?; }
     let old_root = origin.as_ref().and_then(|o| o.origin_root.as_deref()).map(PathBuf::from);
-    let rctx = RelocateContext {
-        old_root: old_root.clone(),
-        new_root: workspace_root.to_path_buf(),
-        cache_dir: dir.to_path_buf(),
-        cache_rel_path: cache_rel_path.to_string(),
-        baseline_mtime: origin.as_ref().map_or(entry_baseline_mtime, |o| o.baseline_mtime),
-        origin: origin.clone(),
-    };
+    let rctx = mk_relocate_ctx(dir, workspace_root, cache_rel_path, old_root.clone(), origin.as_ref().map_or(entry_baseline_mtime, |o| o.baseline_mtime), origin.clone());
     crate::adapters::registry::check_runtime_gate(adapter_name, "relocate", workspace_root, Some(Path::new(cache_rel_path)))?;
     let rep = adapter_for_name(adapter_name).relocate(&rctx)?;
     let eff_baseline = rep.baseline_mtime.unwrap_or_else(|| clamp_baseline_mtime(entry_baseline_mtime));
     let mut meta = origin.unwrap_or_default();
-    meta.origin_root = Some(workspace_root.to_string_lossy().to_string());
-    meta.adapter = adapter_name.to_string();
-    meta.baseline_mtime = eff_baseline;
+    (meta.origin_root, meta.adapter, meta.baseline_mtime) = (Some(workspace_root.to_string_lossy().to_string()), adapter_name.to_string(), eff_baseline);
     if let Some(owed) = &mut meta.obligations { owed.retain(|_, s| *s == (0, 0) || s.0 >= eff_baseline); }
     if let Err(err) = meta.save(dir) {
         let ro_noop = adapter_evidence(adapter_name) == Evidence::None
@@ -1463,26 +1445,9 @@ impl CacheManager {
     /// `layr run` operations are never disturbed.
     pub fn clean_orphaned_cache_dirs(repo: &Repo, grace: Duration) -> Result<CleanReport> {
         repo.db.ensure_schema_not_newer("the orphaned cache sweep")?;
-        let mut report = CleanReport::default();
-        let Some(canon_caches) = repo.validated_caches_root() else { return Ok(report); };
-        let referenced = repo.referenced_cache_scopes(false)?;
-        let now = SystemTime::now();
-        for entry in fs::read_dir(&canon_caches).into_iter().flatten().flatten() {
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else { continue; };
-            if meta.file_type().is_symlink() || !meta.is_dir() { continue; }
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name == "_unpacked" || name.starts_with('.') || name.starts_with("run-") || referenced.contains(&name) { continue; }
-            if !grace.is_zero() && !meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= grace) { continue; }
-            let Ok(canon_target) = fs::canonicalize(&path) else { continue; };
-            if canon_target.parent() != Some(canon_caches.as_path()) || layr_core::dir_contains_project_db(&canon_target) { continue; }
-            let bytes = dir_disk_usage(&canon_target);
-            if remove_path_any(&canon_target).is_ok() {
-                report.removed_dirs += 1;
-                report.freed_bytes += bytes;
-            }
-        }
-        Ok(report)
+        let mut skipped = Vec::new();
+        let (removed_dirs, freed_bytes) = crate::gc::sweep_orphan_line_cache_dirs(repo, grace, false, &mut skipped)?;
+        Ok(CleanReport { removed_dirs, removed_symlinks: 0, freed_bytes })
     }
 
     pub fn stats(repo: &Repo) -> Result<CacheStats> { Self::stats_at(&repo.project_dir, &repo.db) }
@@ -2054,41 +2019,25 @@ fn attach_origin_meta_to_tree(
 
 fn infer_origin_root(repo: &Repo, src_dir: &Path, real_src: &Path) -> Result<Option<String>> {
     // 1. Prefer matching an active line path (works even when `src_dir` is `<line>/target` symlink)
-    let abs_src = if src_dir.is_absolute() {
-        src_dir.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(src_dir)
-    };
+    let abs_src = if src_dir.is_absolute() { src_dir.to_path_buf() } else { std::env::current_dir()?.join(src_dir) };
     if let Ok(lines) = repo.list_lines() {
         for line in lines {
             let lp = PathBuf::from(&line.path);
             let canon_lp = fs::canonicalize(&lp).unwrap_or_else(|_| lp.clone());
-            if abs_src.starts_with(&lp) || abs_src.starts_with(&canon_lp) {
-                return Ok(Some(line.path));
-            }
-            // Also check if `real_src` is `<project_dir>/caches/<line_name>/...`
             let line_cache_root = repo.project_dir.join("caches").join(&line.name);
-            let canon_cache_root =
-                fs::canonicalize(&line_cache_root).unwrap_or(line_cache_root);
-            if real_src.starts_with(&canon_cache_root) {
+            let canon_cache_root = fs::canonicalize(&line_cache_root).unwrap_or(line_cache_root);
+            if abs_src.starts_with(&lp) || abs_src.starts_with(&canon_lp) || real_src.starts_with(&canon_cache_root) {
                 return Ok(Some(line.path));
             }
         }
     }
-
     // 2. Preserve existing sidecar metadata if present
-    if let Ok(Some(existing)) = CacheOriginMeta::load(real_src)
-        && existing.origin_root.is_some() {
-            return Ok(existing.origin_root);
-        }
-
+    if let Ok(Some(existing)) = CacheOriginMeta::load(real_src) && existing.origin_root.is_some() {
+        return Ok(existing.origin_root);
+    }
     // Never treat an unrecognized managed backing directory under `<project>/caches` as a workspace.
     let caches_root = repo.project_dir.join("caches");
-    let canon_caches = fs::canonicalize(&caches_root).unwrap_or(caches_root);
-    if real_src.starts_with(&canon_caches) {
-        return Ok(None);
-    }
-
+    if real_src.starts_with(fs::canonicalize(&caches_root).unwrap_or(caches_root)) { return Ok(None); }
     // 3. Fallback to parent directory of `src_dir`
     Ok(abs_src.parent().map(|p| p.to_string_lossy().to_string()))
 }

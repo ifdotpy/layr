@@ -766,7 +766,7 @@ impl Repo {
         for p in &commit.parents {
             parents.push(self.get_commit(p)?.ok_or_else(|| anyhow!("missing parent commit '{p}'"))?);
         }
-        if self.layer_uses_git_objects(&commit.layer) {
+        if commit.tree_id.len() == 40 || self.layer_uses_git_objects(&commit.layer) {
             let ptrees: Vec<String> = parents.iter().map(|p| p.tree_id.clone()).collect();
             return self.git_commit_matches_pickaxe(&commit.tree_id, &ptrees, nb, norm_paths, &mut HashMap::new(), &mut HashMap::new());
         }
@@ -799,7 +799,7 @@ impl Repo {
         rel_path: &str,
     ) -> Result<Option<(Vec<u8>, u32)>> {
         let norm = normalize_repo_path(rel_path)?;
-        if self.layer_uses_git_objects(&commit.layer) {
+        if commit.tree_id.len() == 40 || self.layer_uses_git_objects(&commit.layer) {
             let Some((blob_oid, mode)) = self.resolve_git_entry_in_commit(commit, &norm)? else {
                 return Ok(None);
             };

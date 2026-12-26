@@ -740,7 +740,7 @@ fn run_local(
     }
 
     if let Some((job, decl)) = outputs
-        && let Err(e) = job.collect(repo, &run_root, decl, lease.capacity()) {
+        && let Err(e) = job.collect(repo, &run_root, Some(commit_oid), decl, lease.capacity()) {
         eprintln!("warning: cannot collect run outputs: {e:#}");
     }
     let workspace_path = if spec.keep_workspace {

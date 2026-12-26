@@ -2167,3 +2167,54 @@ fn relocate_env_dep_review_edge_cases() {
     assert_eq!(super::env_dep::norm_win_for_match(r"\\?\C:\Old\Root\pkg"), "c:/Old/Root/pkg");
     assert_eq!(super::env_dep::norm_win_for_match(r"\\?\UNC\srv\share\old"), "//srv/share/old");
 }
+
+#[test]
+fn nested_workspace_member_globs_preserve_per_unit_floor() {
+    use super::{CacheAdapter, CargoAdapter};
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+    let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-nested-glob-{}", rand::random::<u64>())));
+    let ws = root.0.join("ws");
+    let target = ws.join("target");
+    fs::create_dir_all(ws.join("crates/domain/a/src")).unwrap();
+    fs::create_dir_all(ws.join("crates/app/b/src")).unwrap();
+    fs::write(ws.join("Cargo.toml"), "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*/*\"]\n").unwrap();
+    fs::write(ws.join("crates/domain/a/Cargo.toml"), "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    fs::write(ws.join("crates/domain/a/src/lib.rs"), "pub fn val() -> u32 { 1 }\n").unwrap();
+    fs::write(ws.join("crates/app/b/Cargo.toml"), "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\na = { path = \"../../domain/a\" }\n").unwrap();
+    fs::write(ws.join("crates/app/b/src/lib.rs"), "pub fn use_a() -> u32 { a::val() }\n").unwrap();
+
+    let out = std::process::Command::new("cargo")
+        .current_dir(&ws)
+        .env("CARGO_TARGET_DIR", &target)
+        .args(["check", "--offline", "--workspace"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "cargo check failed: {}", String::from_utf8_lossy(&out.stderr));
+    let floor = CargoAdapter.input_floor(&target, Some(&ws), "target").unwrap().expect("cargo floor");
+    assert!(floor.global.is_none(), "multi-level glob members must avoid global floor fallback: {floor:?}");
+    assert!(floor.files.contains_key("crates/domain/a/src/lib.rs"), "expected crates/domain/a/src/lib.rs in floor.files: {floor:?}");
+    assert!(floor.files.contains_key("crates/app/b/src/lib.rs"), "expected crates/app/b/src/lib.rs in floor.files: {floor:?}");
+
+    // Fail-closed: a skipped directory (`node_modules`) under a multi-level glob anchor must fall back to global floor.
+    fs::create_dir_all(ws.join("crates/node_modules/hidden")).unwrap();
+    let floor_skipped = CargoAdapter.input_floor(&target, Some(&ws), "target").unwrap().expect("cargo floor");
+    assert!(floor_skipped.global.is_some(), "skipped dir under multi-level glob anchor must fail closed to global floor: {floor_skipped:?}");
+    fs::remove_dir_all(ws.join("crates/node_modules")).unwrap();
+
+    // Fail-closed: a directory symlink under a multi-level glob anchor (e.g. crates/link -> ../vendor) must fail closed.
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(root.0.join("vendor/node_modules")).unwrap();
+        fs::write(root.0.join("vendor/node_modules/Cargo.toml"), "[package]\nname = \"a\"\nversion = \"0.1.0\"\n").unwrap();
+        std::os::unix::fs::symlink(root.0.join("vendor"), ws.join("crates/link")).unwrap();
+        let floor_link = CargoAdapter.input_floor(&target, Some(&ws), "target").unwrap().expect("cargo floor");
+        assert!(floor_link.global.is_some(), "dir symlink under multi-level glob anchor must fail closed: {floor_link:?}");
+        fs::remove_file(ws.join("crates/link")).unwrap();
+    }
+
+    // Fail-closed: dot-wildcard component (`.*/*`) can match `..` and must fail closed.
+    fs::write(ws.join("Cargo.toml"), "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*/*\", \".*/*\"]\n").unwrap();
+    let floor_dot = CargoAdapter.input_floor(&target, Some(&ws), "target").unwrap().expect("cargo floor");
+    assert!(floor_dot.global.is_some(), "dot-wildcard member glob must fail closed: {floor_dot:?}");
+}

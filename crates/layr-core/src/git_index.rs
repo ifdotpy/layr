@@ -79,8 +79,7 @@ impl IndexEntry {
 pub(crate) struct DecodedIndex {
     pub(crate) entries: Vec<IndexEntry>, pub(crate) index_sha1: [u8; 20], pub(crate) mtime_sec: u32,
     pub(crate) has_unmerged: bool, pub(crate) has_intent_to_add: bool,
-    pub(crate) has_sticky_flags: bool, pub(crate) has_gitlinks: bool,
-    pub(crate) has_obj_ext: bool,
+    pub(crate) has_sticky_flags: bool, pub(crate) has_obj_ext: bool,
     pub(crate) shared_base: Option<(GitOid, Vec<IndexEntry>)>,
 }
 impl DecodedIndex {
@@ -323,9 +322,8 @@ fn read_git_index_inner(dot_git_dir: &Path, allow_skip_hash: bool) -> Result<Opt
     let has_unmerged = merged.iter().any(|e| e.stage() != 0);
     let has_intent_to_add = merged.iter().any(IndexEntry::is_intent_to_add);
     let has_sticky_flags = overlay_sticky || base_sticky || merged.iter().any(IndexEntry::has_sticky_flag);
-    let has_gitlinks = merged.iter().any(IndexEntry::is_gitlink);
     let has_obj_ext = top_obj_ext || base_obj_ext;
-    Ok(Some(DecodedIndex { entries: merged, index_sha1, mtime_sec, has_unmerged, has_intent_to_add, has_sticky_flags, has_gitlinks, has_obj_ext, shared_base }))
+    Ok(Some(DecodedIndex { entries: merged, index_sha1, mtime_sec, has_unmerged, has_intent_to_add, has_sticky_flags, has_obj_ext, shared_base }))
 }
 
 /// Read and validate `<dot_git_dir>/index` (resolving and authenticating any split-index base).
@@ -339,8 +337,9 @@ pub(crate) fn read_git_index(dot_git_dir: &Path) -> Option<DecodedIndex> {
 pub(crate) fn read_gitlinks(dot_git: &Path) -> Result<Option<Vec<(String, GitOid, u8)>>> {
     let Some(dec) = read_git_index_inner(dot_git, true)? else { return Ok(None); };
     dec.entries.into_iter().filter(IndexEntry::is_gitlink).map(|e| {
+        let stage = e.stage() as u8;
         let path = String::from_utf8(e.path).context("non-UTF-8 gitlink path in Git index")?;
-        Ok((path, e.oid, e.stage() as u8))
+        Ok((path, e.oid, stage))
     }).collect::<Result<_>>().map(Some)
 }
 
