@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.22.4](https://github.com/ifdotpy/layr/compare/v2.22.3...v2.22.4) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cli:** guard undo, compact status radar, clarify UX, and cut 4406 prod LOC ([#581](https://github.com/ifdotpy/layr/issues/581)) ([2b3ab50](https://github.com/ifdotpy/layr/commit/2b3ab50e875a244880832fb1a6cb311da82ee272))
+
 ## [2.22.3](https://github.com/ifdotpy/layr/compare/v2.22.2...v2.22.3) (2026-12-26)
 
 
