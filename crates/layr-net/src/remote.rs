@@ -834,38 +834,22 @@ fn push_objects_peer(
 
         if candidates.len() >= 4 {
             async fn load_candidate_chunk(
-                pool: ObjectPool,
-                items: Vec<PushCandidate>,
+                pool: ObjectPool, items: Vec<PushCandidate>,
             ) -> Result<(Vec<Vec<(u8, String, Vec<u8>)>>, Vec<ObjectId>, Vec<GitOid>)> {
-                tokio::task::spawn_blocking(move || -> Result<_> {
+                run_blocking("load_candidate_chunk", move || {
                     let loaded: Vec<Result<Option<std::result::Result<(u8, String, Vec<u8>), PushCandidate>>>> =
-                        items
-                            .into_par_iter()
-                            .map(|cand| match cand {
-                                PushCandidate::Blob(id) => {
-                                    if !pool.has_blob(&id) {
-                                        return Ok(None);
-                                    }
-                                    let frame = pool.get_blob_raw_frame(&id)?;
-                                    Ok(Some(if frame.len() <= BATCH_PUT_SINGLE_ITEM_LIMIT {
-                                        Ok((BATCH_KIND_BLOB, id.to_hex(), frame))
-                                    } else {
-                                        Err(cand)
-                                    }))
-                                }
-                                PushCandidate::Git(oid) => {
-                                    if !pool.has_git(&oid) {
-                                        return Ok(None);
-                                    }
-                                    let raw = pool.get_git_raw(&oid)?;
-                                    Ok(Some(if raw.len() <= BATCH_PUT_SINGLE_ITEM_LIMIT {
-                                        Ok((BATCH_KIND_GIT, oid.to_hex(), raw))
-                                    } else {
-                                        Err(cand)
-                                    }))
-                                }
-                            })
-                            .collect();
+                        items.into_par_iter().map(|cand| match cand {
+                            PushCandidate::Blob(id) if !pool.has_blob(&id) => Ok(None),
+                            PushCandidate::Blob(id) => {
+                                let frame = pool.get_blob_raw_frame(&id)?;
+                                Ok(Some(if frame.len() <= BATCH_PUT_SINGLE_ITEM_LIMIT { Ok((BATCH_KIND_BLOB, id.to_hex(), frame)) } else { Err(cand) }))
+                            }
+                            PushCandidate::Git(oid) if !pool.has_git(&oid) => Ok(None),
+                            PushCandidate::Git(oid) => {
+                                let raw = pool.get_git_raw(&oid)?;
+                                Ok(Some(if raw.len() <= BATCH_PUT_SINGLE_ITEM_LIMIT { Ok((BATCH_KIND_GIT, oid.to_hex(), raw)) } else { Err(cand) }))
+                            }
+                        }).collect();
                     let (mut sub_chunks, mut cur, mut cur_bytes) = (Vec::new(), Vec::new(), 0usize);
                     let (mut fb_blobs, mut fb_git) = (Vec::new(), Vec::new());
                     for entry in loaded {
@@ -873,9 +857,7 @@ fn push_objects_peer(
                         match res {
                             Ok(item) => {
                                 let est = 6 + item.1.len() + item.2.len();
-                                if !cur.is_empty()
-                                    && (cur.len() >= BATCH_PUT_MAX_ITEMS || cur_bytes + est > BATCH_PUT_MAX_BYTES)
-                                {
+                                if !cur.is_empty() && (cur.len() >= BATCH_PUT_MAX_ITEMS || cur_bytes + est > BATCH_PUT_MAX_BYTES) {
                                     sub_chunks.push(std::mem::take(&mut cur));
                                     cur_bytes = 0;
                                 }
@@ -886,13 +868,9 @@ fn push_objects_peer(
                             Err(PushCandidate::Git(oid)) => fb_git.push(oid),
                         }
                     }
-                    if !cur.is_empty() {
-                        sub_chunks.push(cur);
-                    }
+                    if !cur.is_empty() { sub_chunks.push(cur); }
                     Ok((sub_chunks, fb_blobs, fb_git))
-                })
-                .await
-                .map_err(|e| anyhow!("load_candidate_chunk panicked: {e}"))?
+                }).await
             }
 
             let mut iter = candidates.chunks(BATCH_PUT_MAX_ITEMS).map(|c| c.to_vec());
@@ -1423,35 +1401,21 @@ impl PullBackend {
     }
 }
 
+async fn run_blocking<T: Send + 'static>(label: &str, f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| anyhow!("{label} panicked: {e}"))?
+}
+
 async fn persist_git_batch(
-    pool: ObjectPool,
-    chunk: Vec<GitOid>,
-    frames: Vec<(u8, String, Vec<u8>)>,
+    pool: ObjectPool, chunk: Vec<GitOid>, frames: Vec<(u8, String, Vec<u8>)>,
 ) -> Result<(Vec<GitOid>, Vec<GitOid>)> {
-    tokio::task::spawn_blocking(move || -> Result<_> {
-        let parsed: Vec<(GitOid, Vec<u8>)> = frames
-            .into_iter()
-            .filter_map(|(kind, id_hex, raw)| {
-                if kind == BATCH_KIND_GIT {
-                    GitOid::from_hex(&id_hex).ok().map(|oid| (oid, raw))
-                } else {
-                    None
-                }
-            })
+    run_blocking("persist_git_batch", move || {
+        let parsed: Vec<(GitOid, Vec<u8>)> = frames.into_iter()
+            .filter_map(|(k, hex, raw)| (k == BATCH_KIND_GIT).then(|| GitOid::from_hex(&hex).ok().map(|o| (o, raw))).flatten())
             .collect();
-        parsed
-            .par_iter()
-            .try_for_each(|(oid, raw)| pool.put_git_raw(oid, raw))?;
+        parsed.par_iter().try_for_each(|(oid, raw)| pool.put_git_raw(oid, raw))?;
         let got_set: HashSet<GitOid> = parsed.iter().map(|(oid, _)| *oid).collect();
-        let fetched: Vec<GitOid> = parsed.into_iter().map(|(oid, _)| oid).collect();
-        let still_missing: Vec<GitOid> = chunk
-            .into_iter()
-            .filter(|oid| !got_set.contains(oid))
-            .collect();
-        Ok((fetched, still_missing))
-    })
-    .await
-    .map_err(|e| anyhow!("persist_git_batch panicked: {e}"))?
+        Ok((parsed.into_iter().map(|(o, _)| o).collect(), chunk.into_iter().filter(|o| !got_set.contains(o)).collect()))
+    }).await
 }
 
 async fn peer_batch_chunks<T, R, F, Fut>(
@@ -1565,72 +1529,60 @@ async fn fetch_git_wave(
 }
 
 async fn persist_blob_batch(
-    pool: ObjectPool,
-    chunk: Vec<(ObjectId, bool)>,
-    frames: Vec<(u8, String, Vec<u8>)>,
+    pool: ObjectPool, chunk: Vec<(ObjectId, bool)>, frames: Vec<(u8, String, Vec<u8>)>,
 ) -> Result<(Vec<(ObjectId, bool)>, Vec<(ObjectId, bool)>)> {
-    tokio::task::spawn_blocking(move || -> Result<_> {
+    run_blocking("persist_blob_batch", move || {
         let priv_map: HashMap<ObjectId, bool> = chunk.iter().copied().collect();
-        let parsed: Vec<(ObjectId, bool, Vec<u8>)> = frames
-            .into_iter()
-            .filter_map(|(kind, id_hex, frame)| {
-                if kind == BATCH_KIND_BLOB {
-                    ObjectId::from_hex(&id_hex).ok().map(|id| {
-                        let is_private = priv_map.get(&id).copied().unwrap_or(false);
-                        (id, is_private, frame)
-                    })
-                } else {
-                    None
-                }
-            })
+        let parsed: Vec<(ObjectId, bool, Vec<u8>)> = frames.into_iter()
+            .filter_map(|(k, hex, frame)| (k == BATCH_KIND_BLOB).then(|| ObjectId::from_hex(&hex).ok().map(|id| (id, priv_map.get(&id).copied().unwrap_or(false), frame))).flatten())
             .collect();
         parsed.par_iter().try_for_each(|(id, is_private, frame)| {
             validate_raw_blob_frame(frame)?;
             pool.put_blob_raw_frame(id, frame, *is_private)
         })?;
         let got_set: HashSet<ObjectId> = parsed.iter().map(|(id, _, _)| *id).collect();
-        let fetched: Vec<(ObjectId, bool)> =
-            parsed.into_iter().map(|(id, is_private, _)| (id, is_private)).collect();
-        let still_missing: Vec<(ObjectId, bool)> = chunk
-            .into_iter()
-            .filter(|(id, _)| !got_set.contains(id))
-            .collect();
-        Ok((fetched, still_missing))
-    })
-    .await
-    .map_err(|e| anyhow!("persist_blob_batch panicked: {e}"))?
+        Ok((parsed.into_iter().map(|(id, p, _)| (id, p)).collect(), chunk.into_iter().filter(|(id, _)| !got_set.contains(id)).collect()))
+    }).await
+}
+
+async fn peer_batch_blob_rounds<T, R, F, Fut>(
+    backend: &PullBackend, remaining: &mut Vec<T>, concurrency: usize, to_hex: fn(&T) -> String,
+    handle: F, mut on_batch: impl FnMut(R, &mut Vec<T>),
+) -> Result<()>
+where
+    T: Clone + Send + 'static,
+    R: Send + 'static,
+    F: Fn(Vec<T>, Vec<(u8, String, Vec<u8>)>) -> Fut + Clone + Send + 'static,
+    Fut: std::future::Future<Output = Result<R>> + Send + 'static,
+{
+    let PullBackend::Peer(client) = backend else { return Ok(()); };
+    let batch_conc = batch_sync_concurrency(concurrency);
+    for chunk_size in [256usize, 64usize] {
+        if remaining.len() < 4 { break; }
+        let Some(batches) = peer_batch_chunks(client, remaining, chunk_size, batch_conc, false, to_hex, handle.clone()).await? else { break; };
+        let mut next = Vec::new();
+        for b in batches { on_batch(b, &mut next); }
+        *remaining = next;
+    }
+    Ok(())
 }
 
 async fn fetch_blob_wave(
-    pool: &ObjectPool,
-    backend: &PullBackend,
-    missing: Vec<(ObjectId, bool)>,
-    concurrency: usize,
+    pool: &ObjectPool, backend: &PullBackend, missing: Vec<(ObjectId, bool)>, concurrency: usize,
 ) -> Result<Vec<(ObjectId, bool)>> {
     if missing.is_empty() { return Ok(Vec::new()); }
     let (mut fetched, mut remaining) = (Vec::new(), missing);
-    if let PullBackend::Peer(client) = backend && remaining.len() >= 4 {
-        let batch_conc = batch_sync_concurrency(concurrency);
-        for chunk_size in [256usize, 64usize] {
-            if remaining.len() < 4 { break; }
-            let Some(batches) = peer_batch_chunks(
-                client, &remaining, chunk_size, batch_conc, false, |(id, _)| id.to_hex(),
-                { let p = pool.clone(); move |chunk, frames| persist_blob_batch(p.clone(), chunk, frames) },
-            ).await? else { break; };
-            remaining.clear();
-            for (f, m) in batches { fetched.extend(f); remaining.extend(m); }
-        }
-    }
+    let p = pool.clone();
+    peer_batch_blob_rounds(backend, &mut remaining, concurrency, |(id, _)| id.to_hex(),
+        move |chunk, frames| persist_blob_batch(p.clone(), chunk, frames),
+        |(f, m), next| { fetched.extend(f); next.extend(m); }).await?;
     if !remaining.is_empty() {
         let (b, p) = (backend.clone(), pool.clone());
         fetched.extend(fetch_items_concurrent(remaining, concurrency, move |(id, is_private)| {
             let (b, p) = (b.clone(), p.clone());
             async move {
                 if let Some(frame) = b.get_blob(id).await? {
-                    tokio::task::spawn_blocking(move || -> Result<()> {
-                        validate_raw_blob_frame(&frame)?;
-                        p.put_blob_raw_frame(&id, &frame, is_private)
-                    }).await.map_err(|e| anyhow!("put_blob_raw_frame panicked: {e}"))??;
+                    run_blocking("put_blob_raw_frame", move || { validate_raw_blob_frame(&frame)?; p.put_blob_raw_frame(&id, &frame, is_private) }).await?;
                     return Ok(Some((id, is_private)));
                 }
                 Ok(None)
@@ -2100,35 +2052,26 @@ fn decode_and_write_streamed_blob(
     }
 }
 
-async fn fetch_raw_blob_frames(
-    backend: &PullBackend,
-    ids: Vec<ObjectId>,
-    concurrency: usize,
-) -> Result<HashMap<ObjectId, Vec<u8>>> {
+async fn fetch_raw_blob_frames(backend: &PullBackend, ids: Vec<ObjectId>, concurrency: usize) -> Result<HashMap<ObjectId, Vec<u8>>> {
     let mut out: HashMap<ObjectId, Vec<u8>> = HashMap::with_capacity(ids.len());
-    if ids.is_empty() {
-        return Ok(out);
-    }
+    if ids.is_empty() { return Ok(out); }
     let mut remaining = ids;
-
-    if let PullBackend::Peer(client) = backend && remaining.len() >= 4 {
-        let batch_conc = batch_sync_concurrency(concurrency);
-        for chunk_size in [256usize, 64usize] {
-            if remaining.len() < 4 { break; }
-            let Some(batches) = peer_batch_chunks(
-                client, &remaining, chunk_size, batch_conc, false, ObjectId::to_hex,
-                |_, frames| async move { Ok(frames) },
-            ).await? else { break; };
-            for (kind, id_hex, frame) in batches.into_iter().flatten() {
+    peer_batch_blob_rounds(backend, &mut remaining, concurrency, ObjectId::to_hex,
+        |chunk, frames| async move {
+            let mut valid = Vec::with_capacity(frames.len());
+            for (kind, id_hex, frame) in frames {
                 if kind == BATCH_KIND_BLOB && let Ok(id) = ObjectId::from_hex(&id_hex) {
                     validate_raw_blob_frame(&frame)?;
-                    out.insert(id, frame);
+                    valid.push((id, frame));
                 }
             }
-            remaining.retain(|id| !out.contains_key(id));
-        }
-    }
-
+            Ok((chunk, valid))
+        },
+        |(chunk, valid), next| {
+            let mut got = HashSet::with_capacity(valid.len());
+            for (id, frame) in valid { got.insert(id); out.insert(id, frame); }
+            next.extend(chunk.into_iter().filter(|id| !got.contains(id)));
+        }).await?;
     if !remaining.is_empty() {
         let b = backend.clone();
         for (id, frame_opt) in run_concurrent(remaining, concurrency, move |id| {
@@ -2145,41 +2088,20 @@ async fn fetch_raw_blob_frames(
 }
 
 async fn stream_write_blob_batch(
-    frames: Vec<(u8, String, Vec<u8>)>,
-    dest_map: Arc<HashMap<ObjectId, Vec<StreamFileDest>>>,
-    bytes_written: Arc<AtomicU64>,
-    blobs_fetched: Arc<AtomicUsize>,
+    chunk: Vec<ObjectId>, frames: Vec<(u8, String, Vec<u8>)>, dest_map: Arc<HashMap<ObjectId, Vec<StreamFileDest>>>,
+    bytes_written: Arc<AtomicU64>, blobs_fetched: Arc<AtomicUsize>,
 ) -> Result<(Vec<ObjectId>, Vec<(ObjectId, ChunkManifest)>)> {
-    tokio::task::spawn_blocking(move || -> Result<_> {
-        let parsed: Vec<(ObjectId, Vec<u8>)> = frames
-            .into_iter()
-            .filter_map(|(kind, id_hex, frame)| {
-                if kind == BATCH_KIND_BLOB {
-                    ObjectId::from_hex(&id_hex).ok().map(|id| (id, frame))
-                } else {
-                    None
-                }
-            })
+    run_blocking("stream_write_blob_batch", move || {
+        let parsed: Vec<(ObjectId, Vec<u8>)> = frames.into_iter()
+            .filter_map(|(k, hex, f)| (k == BATCH_KIND_BLOB).then(|| ObjectId::from_hex(&hex).ok().map(|id| (id, f))).flatten())
             .collect();
-
-        let results: Vec<Result<(ObjectId, Option<ChunkManifest>)>> = parsed
-            .into_par_iter()
+        let results: Vec<(ObjectId, Option<ChunkManifest>)> = parsed.into_par_iter()
             .map(|(id, frame)| Ok((id, decode_and_write_streamed_blob(id, &frame, &dest_map, &bytes_written, &blobs_fetched)?)))
-            .collect();
-
-        let mut got = Vec::with_capacity(results.len());
-        let mut chunked = Vec::new();
-        for res in results {
-            let (id, man_opt) = res?;
-            got.push(id);
-            if let Some(man) = man_opt {
-                chunked.push((id, man));
-            }
-        }
-        Ok((got, chunked))
-    })
-    .await
-    .map_err(|e| anyhow!("stream_write_blob_batch panicked: {e}"))?
+            .collect::<Result<_>>()?;
+        let got: HashSet<ObjectId> = results.iter().map(|(id, _)| *id).collect();
+        let chunked = results.into_iter().filter_map(|(id, m)| m.map(|man| (id, man))).collect();
+        Ok((chunk.into_iter().filter(|id| !got.contains(id)).collect(), chunked))
+    }).await
 }
 
 fn dedup_object_ids(ids: impl IntoIterator<Item = ObjectId>) -> Vec<ObjectId> {
@@ -2203,55 +2125,24 @@ fn decode_raw_chunk(cid: &ObjectId, frame: &[u8], owner: &ObjectId) -> Result<Ve
 /// and synchronizes workspace source mtimes directly against Git.
 #[allow(clippy::too_many_arguments)]
 pub fn stream_fetch_and_warm_cache(
-    home: &Path,
-    project: &str,
-    remote_url: &str,
-    auth_token: Option<String>,
-    workspace: &Path,
-    cache_name: &str,
-    cache_path: &str,
-    adapter_name: &str,
-    fallback_latest: bool,
+    home: &Path, project: &str, remote_url: &str, auth_token: Option<String>,
+    workspace: &Path, cache_name: &str, cache_path: &str, adapter_name: &str, fallback_latest: bool,
 ) -> Result<StreamWarmReport> {
     let t_total = Instant::now();
-    let workspace = fs::canonicalize(workspace)
-        .with_context(|| format!("canonicalize workspace {}", workspace.display()))?;
-    if cache_path.contains('\\') {
-        bail!("invalid cache path '{cache_path}': backslashes are not allowed");
-    }
+    let workspace = fs::canonicalize(workspace).with_context(|| format!("canonicalize workspace {}", workspace.display()))?;
+    if cache_path.contains('\\') { bail!("invalid cache path '{cache_path}': backslashes are not allowed"); }
     Repo::validate_workspace_rel_path(&workspace, cache_path)?;
     let norm_path = layr_core::normalize_repo_path(cache_path.trim_end_matches('/'))?;
-    if norm_path.is_empty() || norm_path == "." {
-        bail!("invalid cache path '{cache_path}'");
-    }
+    if norm_path.is_empty() || norm_path == "." { bail!("invalid cache path '{cache_path}'"); }
     let target_dir = workspace.join(&norm_path);
 
-    // 1. Resolve Git HEAD + ordered ancestors directly from the existing checkout (~15ms).
-    let rev_out = Command::new("git")
-        .arg("-C")
-        .arg(&workspace)
-        .args(["rev-list", "--max-count=512", "HEAD"])
-        .output()
-        .context("git rev-list HEAD")?;
+    let rev_out = Command::new("git").arg("-C").arg(&workspace).args(["rev-list", "--max-count=512", "HEAD"]).output().context("git rev-list HEAD")?;
     if !rev_out.status.success() {
-        bail!(
-            "git rev-list HEAD failed in {}: {}",
-            workspace.display(),
-            String::from_utf8_lossy(&rev_out.stderr).trim()
-        );
+        bail!("git rev-list HEAD failed in {}: {}", workspace.display(), String::from_utf8_lossy(&rev_out.stderr).trim());
     }
-    let ancestors: Vec<String> = String::from_utf8_lossy(&rev_out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-    let head_oid = ancestors
-        .first()
-        .cloned()
-        .ok_or_else(|| anyhow!("git rev-list HEAD returned no commits"))?;
+    let ancestors: Vec<String> = String::from_utf8_lossy(&rev_out.stdout).lines().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned).collect();
+    let head_oid = ancestors.first().cloned().ok_or_else(|| anyhow!("git rev-list HEAD returned no commits"))?;
 
-    // 2. Fetch remote metadata (`include_caches = true`).
     let cfg = GlobalConfig::load_or_init(home)?;
     let transport = RemoteTransport::parse(remote_url)?;
     transport.ensure_serves_project(remote_url, project)?;
@@ -2266,234 +2157,121 @@ pub fn stream_fetch_and_warm_cache(
         },
     };
 
-    // 3. Match nearest warm cache entry for current (os, arch, toolchain), accepting both
-    // clean unprefixed rows and `v<N>/` rows carrying obligations.
     let platform = PlatformKey::for_workspace(adapter_name, &workspace);
     if !platform.known() { bail!("toolchain_unavailable: cannot verify adapter '{adapter_name}'"); }
     let ver_tc = platform.versioned_toolchain();
     let mut by_commit: HashMap<&str, &crate::protocol::CacheEntryRecord> = HashMap::new();
     for ce in &snap.cache_entries {
         if (ce.cache_name == cache_name || ce.cache_name == cache_path)
-            && ce.os == platform.os
-            && ce.arch == platform.arch
+            && ce.os == platform.os && ce.arch == platform.arch
             && (ce.toolchain == platform.toolchain || ce.toolchain == ver_tc)
+            && by_commit.get(ce.commit_oid.as_str()).is_none_or(|prev| {
+                (prev.created_at, prev.toolchain == platform.toolchain) < (ce.created_at, ce.toolchain == platform.toolchain)
+            })
         {
-            match by_commit.get(ce.commit_oid.as_str()) {
-                Some(prev) if (prev.created_at, prev.toolchain == platform.toolchain) >= (ce.created_at, ce.toolchain == platform.toolchain) => {}
-                _ => {
-                    by_commit.insert(ce.commit_oid.as_str(), ce);
-                }
-            }
+            by_commit.insert(ce.commit_oid.as_str(), ce);
         }
     }
-    let matched = ancestors
-        .iter()
-        .find_map(|oid| by_commit.get(oid.as_str()).copied())
-        .or_else(|| {
-            if fallback_latest {
-                by_commit.values().copied().max_by_key(|ce| ce.created_at)
-            } else {
-                None
-            }
-        });
-
-    let Some(entry) = matched else {
+    let Some(entry) = ancestors.iter().find_map(|oid| by_commit.get(oid.as_str()).copied())
+        .or_else(|| fallback_latest.then(|| by_commit.values().copied().max_by_key(|ce| ce.created_at)).flatten())
+    else {
         return Ok(StreamWarmReport::cold(target_dir, transport_label, t_total.elapsed().as_millis() as u64));
     };
 
-    let root_tree_id = ObjectId::from_hex(&entry.tree_id)?;
-    let exact_hit = entry.commit_oid == head_oid;
-    let inherited_from = Some(entry.commit_oid.clone());
-
-    // 4. Stage directly next to `<workspace>/<cache_path>` for atomic rename on completion.
-    let parent = target_dir
-        .parent()
-        .ok_or_else(|| anyhow!("cache path has no parent: {}", target_dir.display()))?;
+    let (root_tree_id, exact_hit, inherited_from) = (ObjectId::from_hex(&entry.tree_id)?, entry.commit_oid == head_oid, Some(entry.commit_oid.clone()));
+    let parent = target_dir.parent().ok_or_else(|| anyhow!("cache path has no parent: {}", target_dir.display()))?;
     fs::create_dir_all(parent)?;
-    let tmp_dir = parent.join(format!(
-        ".tmp-layr-stream-{}-{}-{}",
-        root_tree_id.short(),
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
+    let tmp_dir = parent.join(format!(".tmp-layr-stream-{}-{}-{}", root_tree_id.short(), std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()));
     fs::create_dir_all(&tmp_dir)?;
 
-    let concurrency = sync_concurrency();
-    let t_fetch = Instant::now();
-    let bytes_written = Arc::new(AtomicU64::new(0));
-    let blobs_fetched = Arc::new(AtomicUsize::new(0));
-
+    let (concurrency, t_fetch, bytes_written, blobs_fetched) = (sync_concurrency(), Instant::now(), Arc::new(AtomicU64::new(0)), Arc::new(AtomicUsize::new(0)));
     let stream_res: Result<()> = block_on_net({
-        let backend = backend.clone();
-        let tmp_dir = tmp_dir.clone();
-        let bytes_written = bytes_written.clone();
-        let blobs_fetched = blobs_fetched.clone();
+        let (backend, tmp_dir, bytes_written, blobs_fetched) = (backend.clone(), tmp_dir.clone(), bytes_written.clone(), blobs_fetched.clone());
         async move {
-            // 4a. BFS walk cache directory Tree blobs in parallel waves.
-            let mut pending_dirs: Vec<(ObjectId, PathBuf)> = vec![(root_tree_id, tmp_dir.clone())];
+            let mut pending_dirs = vec![(root_tree_id, tmp_dir.clone())];
             let mut dirs_to_create: Vec<(PathBuf, Option<SystemTime>)> = Vec::new();
             let mut symlinks: Vec<(PathBuf, String, Option<SystemTime>)> = Vec::new();
             let mut file_dests: HashMap<ObjectId, Vec<StreamFileDest>> = HashMap::new();
-
             while !pending_dirs.is_empty() {
                 let wave = std::mem::take(&mut pending_dirs);
-                let unique_ids = dedup_object_ids(wave.iter().map(|(id, _)| *id));
-                let frames = fetch_raw_blob_frames(&backend, unique_ids, concurrency).await?;
+                let frames = fetch_raw_blob_frames(&backend, dedup_object_ids(wave.iter().map(|(id, _)| *id)), concurrency).await?;
                 blobs_fetched.fetch_add(frames.len(), Ordering::Relaxed);
-
                 for (tid, dir_path) in wave {
-                    let frame = frames
-                        .get(&tid)
-                        .ok_or_else(|| anyhow!("missing cache tree blob {tid} on remote"))?;
+                    let frame = frames.get(&tid).ok_or_else(|| anyhow!("missing cache tree blob {tid} on remote"))?;
                     let tree_bytes = match decode_and_verify_blob_frame(&tid, frame)? {
                         DecodedBlobFrame::Raw(b) => b,
                         DecodedBlobFrame::Chunked(manifest) => {
-                            let chunk_frames = fetch_raw_blob_frames(
-                                &backend,
-                                manifest.chunks.clone(),
-                                concurrency,
-                            )
-                            .await?;
+                            let chunk_frames = fetch_raw_blob_frames(&backend, manifest.chunks.clone(), concurrency).await?;
                             let mut assembled = Vec::with_capacity(manifest.total_len as usize);
                             for cid in &manifest.chunks {
-                                let cf = chunk_frames
-                                    .get(cid)
-                                    .ok_or_else(|| anyhow!("missing tree chunk {cid}"))?;
+                                let cf = chunk_frames.get(cid).ok_or_else(|| anyhow!("missing tree chunk {cid}"))?;
                                 assembled.extend_from_slice(&decode_raw_chunk(cid, cf, &tid)?);
                             }
                             assembled
                         }
                     };
-                    let tree = Tree::decode(&tree_bytes)?;
-                    for te in tree.entries.values() {
+                    for te in Tree::decode(&tree_bytes)?.entries.values() {
                         let p = dir_path.join(&te.name);
                         match te.kind {
-                            EntryKind::Dir => {
-                                if let Some(sub) = te.object_id {
-                                    dirs_to_create.push((p.clone(), te.modified()?));
-                                    pending_dirs.push((sub, p));
-                                }
-                            }
-                            EntryKind::Symlink => {
-                                if let Some(target) = &te.symlink_target {
-                                    symlinks.push((p, target.clone(), te.modified()?));
-                                }
-                            }
-                            EntryKind::File | EntryKind::Executable | EntryKind::Conflict => {
-                                if let Some(oid) = te.object_id {
-                                    file_dests.entry(oid).or_default().push(StreamFileDest {
-                                        path: p,
-                                        mode: te.mode,
-                                        mtime: te.modified()?,
-                                    });
-                                }
-                            }
+                            EntryKind::Dir => if let Some(sub) = te.object_id { dirs_to_create.push((p.clone(), te.modified()?)); pending_dirs.push((sub, p)); },
+                            EntryKind::Symlink => if let Some(target) = &te.symlink_target { symlinks.push((p, target.clone(), te.modified()?)); },
+                            EntryKind::File | EntryKind::Executable | EntryKind::Conflict => if let Some(oid) = te.object_id {
+                                file_dests.entry(oid).or_default().push(StreamFileDest { path: p, mode: te.mode, mtime: te.modified()? });
+                            },
                         }
                     }
                 }
             }
-
-            // 4b. Create all directories and symlinks inside staging dir.
-            for (d, _) in &dirs_to_create {
-                fs::create_dir_all(d)?;
-            }
+            for (d, _) in &dirs_to_create { fs::create_dir_all(d)?; }
             for (link_path, link_target, time) in &symlinks {
-                if link_path.symlink_metadata().is_ok() {
-                    let _ = fs::remove_file(link_path);
-                }
+                if link_path.symlink_metadata().is_ok() { let _ = fs::remove_file(link_path); }
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(link_target, link_path)?;
-                if let Some(time) = time {
-                    layr_objects::fsutil::set_link_mtime(link_path, *time).with_context(|| format!("set mtime of {}", link_path.display()))?;
-                }
+                if let Some(time) = time { layr_objects::fsutil::set_link_mtime(link_path, *time).with_context(|| format!("set mtime of {}", link_path.display()))?; }
             }
-
-            // 4c. Stream all unique file blobs in parallel waves directly to disk (ZERO pool write!).
-            let mut remaining_ids: Vec<ObjectId> = file_dests.keys().copied().collect();
-            let dest_map = Arc::new(file_dests);
-            let mut chunked_files: Vec<(ObjectId, ChunkManifest)> = Vec::new();
-
-            if let PullBackend::Peer(client) = &backend && remaining_ids.len() >= 4 {
-                let batch_conc = batch_sync_concurrency(concurrency);
-                for chunk_size in [256usize, 64usize] {
-                    if remaining_ids.len() < 4 { break; }
-                    let Some(batches) = peer_batch_chunks(
-                        client, &remaining_ids, chunk_size, batch_conc, false, ObjectId::to_hex,
-                        {
-                            let (dm, bw, bf) = (dest_map.clone(), bytes_written.clone(), blobs_fetched.clone());
-                            move |_, frames| stream_write_blob_batch(frames, dm.clone(), bw.clone(), bf.clone())
-                        },
-                    ).await? else { break; };
-                    let mut got_set: HashSet<ObjectId> = HashSet::with_capacity(remaining_ids.len());
-                    for (g, ch) in batches { got_set.extend(g); chunked_files.extend(ch); }
-                    remaining_ids.retain(|id| !got_set.contains(id));
-                }
-            }
-
-            // Individual fallback for oversized Peer blobs or S3 transport.
+            let (mut remaining_ids, dest_map, mut chunked_files): (Vec<ObjectId>, _, Vec<(ObjectId, ChunkManifest)>) = (file_dests.keys().copied().collect(), Arc::new(file_dests), Vec::new());
+            let (dm, bw, bf) = (dest_map.clone(), bytes_written.clone(), blobs_fetched.clone());
+            peer_batch_blob_rounds(&backend, &mut remaining_ids, concurrency, ObjectId::to_hex,
+                move |chunk, frames| stream_write_blob_batch(chunk, frames, dm.clone(), bw.clone(), bf.clone()),
+                |(missing, ch), next| { next.extend(missing); chunked_files.extend(ch); }).await?;
             if !remaining_ids.is_empty() {
                 let (b, dm, bw, bf) = (backend.clone(), dest_map.clone(), bytes_written.clone(), blobs_fetched.clone());
                 chunked_files.extend(fetch_items_concurrent(remaining_ids, concurrency, move |id| {
                     let (b, dm, bw, bf) = (b.clone(), dm.clone(), bw.clone(), bf.clone());
                     async move {
                         let frame = b.get_blob(id).await?.ok_or_else(|| anyhow!("missing cache file blob {id} on remote"))?;
-                        tokio::task::spawn_blocking(move || {
-                            Ok(decode_and_write_streamed_blob(id, &frame, &dm, &bw, &bf)?.map(|m| (id, m)))
-                        }).await.map_err(|e| anyhow!("stream individual blob panicked: {e}"))?
+                        run_blocking("stream individual blob", move || Ok(decode_and_write_streamed_blob(id, &frame, &dm, &bw, &bf)?.map(|m| (id, m)))).await
                     }
                 }).await?);
             }
-
-            // 4d. Stream-assemble any >4 MiB chunked files (fetch chunks in parallel, write sequentially).
             for (file_oid, manifest) in chunked_files {
-                let unique_chunks = dedup_object_ids(manifest.chunks.iter().copied());
-                let chunk_frames =
-                    fetch_raw_blob_frames(&backend, unique_chunks, concurrency).await?;
+                let chunk_frames = fetch_raw_blob_frames(&backend, dedup_object_ids(manifest.chunks.iter().copied()), concurrency).await?;
                 blobs_fetched.fetch_add(chunk_frames.len(), Ordering::Relaxed);
-                let dm = dest_map.clone();
-                let bw = bytes_written.clone();
-                tokio::task::spawn_blocking(move || -> Result<()> {
-                    let pairs: Vec<(ObjectId, Vec<u8>)> = chunk_frames.into_iter().collect();
-                    let decoded_chunks: HashMap<ObjectId, Vec<u8>> = pairs
-                        .into_par_iter()
-                        .map(|(cid, frame)| Ok((cid, decode_raw_chunk(&cid, &frame, &file_oid)?)))
-                        .collect::<Result<HashMap<_, _>>>()?;
-                    if let Some(dests) = dm.get(&file_oid) {
-                        for dest in dests {
-                            let mut f = fs::File::create(&dest.path)
-                                .with_context(|| format!("create {}", dest.path.display()))?;
-                            for cid in &manifest.chunks {
-                                let part = decoded_chunks.get(cid).ok_or_else(|| {
-                                    anyhow!("missing chunk {cid} for file {file_oid}")
-                                })?;
-                                f.write_all(part)?;
-                                bw.fetch_add(part.len() as u64, Ordering::Relaxed);
-                            }
-                            apply_stream_file_meta(&f, dest)?;
+                let (dm, bw) = (dest_map.clone(), bytes_written.clone());
+                run_blocking("assemble chunked file", move || {
+                    let pairs: Vec<_> = chunk_frames.into_iter().collect();
+                    let decoded: HashMap<ObjectId, Vec<u8>> = pairs.into_par_iter()
+                        .map(|(cid, frame)| Ok((cid, decode_raw_chunk(&cid, &frame, &file_oid)?))).collect::<Result<_>>()?;
+                    for dest in dm.get(&file_oid).into_iter().flatten() {
+                        let mut f = fs::File::create(&dest.path).with_context(|| format!("create {}", dest.path.display()))?;
+                        for cid in &manifest.chunks {
+                            let part = decoded.get(cid).ok_or_else(|| anyhow!("missing chunk {cid} for file {file_oid}"))?;
+                            f.write_all(part)?;
+                            bw.fetch_add(part.len() as u64, Ordering::Relaxed);
                         }
+                        apply_stream_file_meta(&f, dest)?;
                     }
                     Ok(())
-                })
-                .await
-                .map_err(|e| anyhow!("assemble chunked file panicked: {e}"))??;
+                }).await?;
             }
-            // 4e. Directory times, deepest first, once nothing is written into them any more.
             for (d, time) in dirs_to_create.iter().rev() {
-                if let Some(time) = time {
-                    layr_objects::fsutil::set_mtime(&fs::File::open(d)?, *time).with_context(|| format!("set mtime of {}", d.display()))?;
-                }
+                if let Some(time) = time { layr_objects::fsutil::set_mtime(&fs::File::open(d)?, *time).with_context(|| format!("set mtime of {}", d.display()))?; }
             }
             Ok(())
         }
     });
 
-    if let Err(err) = stream_res {
-        let _ = fs::remove_dir_all(&tmp_dir);
-        return Err(err);
-    }
+    if let Err(err) = stream_res { let _ = fs::remove_dir_all(&tmp_dir); return Err(err); }
     let fetch_and_unpack_ms = t_fetch.elapsed().as_millis() as u64;
 
     let t_reloc = Instant::now();
@@ -2502,24 +2280,13 @@ pub fn stream_fetch_and_warm_cache(
         &PlatformKey::exact(&entry.os, &entry.arch, &entry.toolchain), entry.baseline_mtime, &entry.commit_oid, &head_oid,
     ) {
         Ok(diag) => (true, exact_hit, false, diag),
-        Err(err) => {
-            let _ = fs::remove_dir_all(&tmp_dir);
-            (false, false, true, Some(format!("cache restore failed: {err:#}")))
-        }
+        Err(err) => { let _ = fs::remove_dir_all(&tmp_dir); (false, false, true, Some(format!("cache restore failed: {err:#}"))) }
     };
     Ok(StreamWarmReport {
-        warm_hit,
-        exact_hit,
-        cold_fallback,
-        inherited_from,
-        cache_dir: target_dir,
-        blobs_fetched: blobs_fetched.load(Ordering::Relaxed),
-        bytes_written: bytes_written.load(Ordering::Relaxed),
-        fetch_and_unpack_ms,
-        relocate_ms: t_reloc.elapsed().as_millis() as u64,
-        total_ms: t_total.elapsed().as_millis() as u64,
-        transport: transport_label,
-        diagnostic,
+        warm_hit, exact_hit, cold_fallback, inherited_from, cache_dir: target_dir,
+        blobs_fetched: blobs_fetched.load(Ordering::Relaxed), bytes_written: bytes_written.load(Ordering::Relaxed),
+        fetch_and_unpack_ms, relocate_ms: t_reloc.elapsed().as_millis() as u64,
+        total_ms: t_total.elapsed().as_millis() as u64, transport: transport_label, diagnostic,
     })
 }
 

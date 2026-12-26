@@ -256,28 +256,15 @@ impl SnapshotterState {
         Ok(())
     }
 
-    fn stat(&self, key: &str) -> Option<SnapshotRecord> {
-        self.store.lock().unwrap().records.get(key).cloned()
-    }
+    fn stat(&self, key: &str) -> Option<SnapshotRecord> { self.store.lock().unwrap().records.get(key).cloned() }
 
     fn mounts(&self, key: &str) -> Result<Vec<PbMount>> {
         let store = self.store.lock().unwrap();
-        let rec = store
-            .records
-            .get(key)
-            .ok_or_else(|| anyhow!("snapshot '{key}' not found"))?;
+        let rec = store.records.get(key).ok_or_else(|| anyhow!("snapshot '{key}' not found"))?;
         Ok(self.build_mounts(&store, rec))
     }
 
-    fn list(&self) -> Vec<SnapshotRecord> {
-        self.store
-            .lock()
-            .unwrap()
-            .records
-            .values()
-            .cloned()
-            .collect()
-    }
+    fn list(&self) -> Vec<SnapshotRecord> { self.store.lock().unwrap().records.values().cloned().collect() }
 }
 
 /// Start the `containerd` v2 proxy snapshotter gRPC server over Unix domain socket.
@@ -287,118 +274,69 @@ pub async fn run_snapshotter_server(cfg: SnapshotterConfig) -> Result<()> {
 
 /// Start the `containerd` snapshotter sharing an in-process `NodeImageEngine` when provided.
 pub async fn run_snapshotter_server_with_engine(
-    cfg: SnapshotterConfig,
-    engine: Option<Arc<NodeImageEngine>>,
+    cfg: SnapshotterConfig, engine: Option<Arc<NodeImageEngine>>,
 ) -> Result<()> {
-    if let Some(parent) = cfg.socket_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if cfg.socket_path.exists() {
-        let _ = fs::remove_file(&cfg.socket_path);
-    }
+    if let Some(parent) = cfg.socket_path.parent() { fs::create_dir_all(parent)?; }
+    if cfg.socket_path.exists() { let _ = fs::remove_file(&cfg.socket_path); }
     let state = Arc::new(SnapshotterState::load(cfg.clone(), engine)?);
     let listener = UnixListener::bind(&cfg.socket_path)
         .with_context(|| format!("bind snapshotter socket {}", cfg.socket_path.display()))?;
-    eprintln!(
-        "Layr v2 containerd Snapshotter listening on unix://{} (root={})",
-        cfg.socket_path.display(),
-        cfg.root_dir.display(),
-    );
-
+    eprintln!("Layr v2 containerd Snapshotter listening on unix://{} (root={})", cfg.socket_path.display(), cfg.root_dir.display());
     loop {
         let (stream, _) = listener.accept().await?;
         let st = state.clone();
         tokio::spawn(async move {
-            let io = TokioIo::new(stream);
             let svc = service_fn(move |req| handle_grpc(req, st.clone()));
-            let _ = http2::Builder::new(TokioExecutor::new())
-                .serve_connection(io, svc)
-                .await;
+            let _ = http2::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(stream), svc).await;
         });
     }
 }
 
+fn grpc_res<T>(res: Result<T>, err_code: u32, enc: impl FnOnce(T) -> Vec<u8>) -> (u32, String, Vec<u8>) {
+    match res { Ok(v) => (0, String::new(), enc(v)), Err(e) => (err_code, format!("{e:#}"), Vec::new()) }
+}
+
 async fn handle_grpc(
-    req: Request<Incoming>,
-    state: Arc<SnapshotterState>,
+    req: Request<Incoming>, state: Arc<SnapshotterState>,
 ) -> std::result::Result<Response<Full<Bytes>>, hyper::Error> {
     let path = req.uri().path().to_string();
     let body = req.into_body().collect().await?.to_bytes();
     let msg = strip_grpc_frame(&body);
+    let method = path.strip_prefix("/containerd.services.snapshots.v1.Snapshots/").unwrap_or("");
 
-    let (grpc_status, grpc_msg, resp_proto): (u32, String, Vec<u8>) = match path.as_str() {
-        "/containerd.services.snapshots.v1.Snapshots/Prepare"
-        | "/containerd.services.snapshots.v1.Snapshots/View" => {
-            let kind = if path.ends_with("/Prepare") { 2 } else { 1 };
-            let (key, parent, labels) = decode_key_pair_labels_req(msg);
-            let st = state.clone();
-            match tokio::task::spawn_blocking(move || st.prepare_or_view(key, parent, labels, kind)).await {
-                Ok(Ok(mounts)) => (0, String::new(), encode_mounts_resp(&mounts)),
-                Ok(Err(e)) => (13, format!("{e:#}"), Vec::new()),
-                Err(e) => (13, format!("panic: {e}"), Vec::new()),
-            }
+    let (grpc_status, grpc_msg, resp_proto) = match method {
+        "Prepare" | "View" => {
+            let (kind, (key, parent, labels), st) = (if method == "Prepare" { 2 } else { 1 }, decode_key_pair_labels_req(msg), state.clone());
+            let r = tokio::task::spawn_blocking(move || st.prepare_or_view(key, parent, labels, kind))
+                .await.map_err(|e| anyhow!("panic: {e}")).and_then(|r| r);
+            grpc_res(r, 13, |m| encode_mounts_resp(&m))
         }
-        "/containerd.services.snapshots.v1.Snapshots/Mounts" => {
-            let key = decode_single_key_req(msg);
-            match state.mounts(&key) {
-                Ok(mounts) => (0, String::new(), encode_mounts_resp(&mounts)),
-                Err(e) => (5, format!("{e:#}"), Vec::new()),
-            }
-        }
-        "/containerd.services.snapshots.v1.Snapshots/Commit" => {
+        "Mounts" => grpc_res(state.mounts(&decode_single_key_req(msg)), 5, |m| encode_mounts_resp(&m)),
+        "Commit" => {
             let (name, key, labels) = decode_key_pair_labels_req(msg);
-            match state.commit(name, key, labels) {
-                Ok(()) => (0, String::new(), Vec::new()),
-                Err(e) => (13, format!("{e:#}"), Vec::new()),
-            }
+            grpc_res(state.commit(name, key, labels), 13, |()| Vec::new())
         }
-        "/containerd.services.snapshots.v1.Snapshots/Remove" => {
+        "Remove" => grpc_res(state.remove(&decode_single_key_req(msg)), 13, |()| Vec::new()),
+        "Stat" => {
             let key = decode_single_key_req(msg);
-            match state.remove(&key) {
-                Ok(()) => (0, String::new(), Vec::new()),
-                Err(e) => (13, format!("{e:#}"), Vec::new()),
-            }
+            grpc_res(state.stat(&key).ok_or_else(|| anyhow!("snapshot {key} not found")), 5, |r| encode_stat_resp(&r))
         }
-        "/containerd.services.snapshots.v1.Snapshots/Stat" => {
+        "Usage" => {
             let key = decode_single_key_req(msg);
-            match state.stat(&key) {
-                Some(rec) => (0, String::new(), encode_stat_resp(&rec)),
-                None => (5, format!("snapshot {key} not found"), Vec::new()),
-            }
+            grpc_res(state.stat(&key).ok_or_else(|| anyhow!("snapshot {key} not found")), 5, |_| encode_usage_resp(4096, 1))
         }
-        "/containerd.services.snapshots.v1.Snapshots/Usage" => {
-            let key = decode_single_key_req(msg);
-            if state.stat(&key).is_some() {
-                (0, String::new(), encode_usage_resp(4096, 1))
-            } else {
-                (5, format!("snapshot {key} not found"), Vec::new())
-            }
-        }
-        "/containerd.services.snapshots.v1.Snapshots/List" => {
-            let recs = state.list();
-            (0, String::new(), encode_list_resp(&recs))
-        }
-        "/containerd.services.snapshots.v1.Snapshots/Cleanup" => (0, String::new(), Vec::new()),
-        "/containerd.services.snapshots.v1.Snapshots/Update" => {
-            let key = decode_single_key_req(msg);
-            match state.stat(&key) {
-                Some(rec) => (0, String::new(), encode_stat_resp(&rec)),
-                None => (0, String::new(), Vec::new()),
-            }
-        }
+        "List" => (0, String::new(), encode_list_resp(&state.list())),
+        "Cleanup" => (0, String::new(), Vec::new()),
+        "Update" => (0, String::new(), state.stat(&decode_single_key_req(msg)).map(|r| encode_stat_resp(&r)).unwrap_or_default()),
         _ => (12, format!("unimplemented method {path}"), Vec::new()),
     };
 
-    let framed = wrap_grpc_frame(&resp_proto);
-    let mut builder = Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "application/grpc")
-        .header("grpc-status", grpc_status.to_string());
-    if !grpc_msg.is_empty()
-        && let Ok(hv) = HeaderValue::from_str(&grpc_msg.replace(['\r', '\n'], " ")) {
-            builder = builder.header("grpc-message", hv);
-        }
-    Ok(builder.body(Full::new(Bytes::from(framed))).unwrap())
+    let mut builder = Response::builder().status(StatusCode::OK)
+        .header("content-type", "application/grpc").header("grpc-status", grpc_status.to_string());
+    if !grpc_msg.is_empty() && let Ok(hv) = HeaderValue::from_str(&grpc_msg.replace(['\r', '\n'], " ")) {
+        builder = builder.header("grpc-message", hv);
+    }
+    Ok(builder.body(Full::new(Bytes::from(wrap_grpc_frame(&resp_proto)))).unwrap())
 }
 
 // =============================================================================

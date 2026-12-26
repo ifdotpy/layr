@@ -992,28 +992,30 @@ fn host_post_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(st: &HostStat
     resp.status().is_success().then(|| resp.json().ok()).flatten()
 }
 
-pub fn host_try_checkpoint(home: &Path, project: &str, line_name: &str, label: &str) -> Option<u64> {
-    if let Some(out) = fskit_try_json::<_, CheckpointResponse>(
-        home, project, "POST", "/_host/checkpoint",
-        Some(&serde_json::json!({ "line_name": line_name, "label": label })),
-    ) {
+fn fskit_or_host_epoch<Req: Serialize>(
+    home: &Path, project: &str, line_name: &str, path: &str,
+    fskit_body: &serde_json::Value, host_body: &Req,
+) -> Option<u64> {
+    if let Some(out) = fskit_try_json::<_, CheckpointResponse>(home, project, "POST", path, Some(fskit_body)) {
         return Some(out.epoch);
     }
-    host_post_json::<_, CheckpointResponse>(&line_owner(home, project, line_name)?, "/_host/checkpoint", &CheckpointRequest {
-        project: project.to_string(), line_name: line_name.to_string(), label: label.to_string(),
-    }).map(|o| o.epoch)
+    host_post_json::<_, CheckpointResponse>(&line_owner(home, project, line_name)?, path, host_body).map(|o| o.epoch)
+}
+
+pub fn host_try_checkpoint(home: &Path, project: &str, line_name: &str, label: &str) -> Option<u64> {
+    fskit_or_host_epoch(
+        home, project, line_name, "/_host/checkpoint",
+        &serde_json::json!({ "line_name": line_name, "label": label }),
+        &CheckpointRequest { project: project.into(), line_name: line_name.into(), label: label.into() },
+    )
 }
 
 pub fn host_try_rollback(home: &Path, project: &str, line_name: &str, epoch: Option<u64>) -> Option<u64> {
-    if let Some(out) = fskit_try_json::<_, CheckpointResponse>(
-        home, project, "POST", "/_host/rollback",
-        Some(&serde_json::json!({ "line_name": line_name, "epoch": epoch })),
-    ) {
-        return Some(out.epoch);
-    }
-    host_post_json::<_, CheckpointResponse>(&line_owner(home, project, line_name)?, "/_host/rollback", &RollbackRequest {
-        project: project.to_string(), line_name: line_name.to_string(), epoch,
-    }).map(|o| o.epoch)
+    fskit_or_host_epoch(
+        home, project, line_name, "/_host/rollback",
+        &serde_json::json!({ "line_name": line_name, "epoch": epoch }),
+        &RollbackRequest { project: project.into(), line_name: line_name.into(), epoch },
+    )
 }
 
 pub fn host_try_fork(home: &Path, req: &ForkLineRequest) -> Result<bool> {

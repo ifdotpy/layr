@@ -28,20 +28,28 @@ impl StatEntry {
         }))
     }
 
-    pub(crate) fn from_meta(meta: &fs::Metadata, git_oid: String) -> Self {
-        let k = layr_objects::fsutil::FileStatKey::of(meta);
-        #[cfg(unix)]
-        let mode = (meta.permissions().mode() & 0o777) as i64;
-        #[cfg(not(unix))]
-        let mode = 0o644;
+    pub(crate) fn from_key(k: layr_objects::fsutil::FileStatKey, mode: u32, git_oid: String) -> Self {
         Self {
             dev: k.dev as i64, ino: k.ino as i64, size: k.size as i64,
             mtime_sec: k.mtime_secs, mtime_nsec: k.mtime_nanos as i64,
-            ctime_sec: k.ctime_secs, ctime_nsec: k.ctime_nanos, mode, git_oid,
+            ctime_sec: k.ctime_secs, ctime_nsec: k.ctime_nanos, mode: (mode & 0o777) as i64, git_oid,
         }
     }
 
+    pub(crate) fn from_meta(meta: &fs::Metadata, git_oid: String) -> Self {
+        #[cfg(unix)]
+        let mode = meta.permissions().mode() & 0o777;
+        #[cfg(not(unix))]
+        let mode = 0o644;
+        Self::from_key(layr_objects::fsutil::FileStatKey::of(meta), mode, git_oid)
+    }
+
     pub(crate) fn mode(&self) -> u32 { self.mode as u32 }
+
+    pub(crate) fn same_inode_identity(&self, cur: &Self) -> bool {
+        self.dev == cur.dev && self.ino == cur.ino && self.size == cur.size
+            && ((self.mode & 0o111) != 0) == ((cur.mode & 0o111) != 0)
+    }
 
     /// Whether every later change to the file gets a different `ctime`. A stat is cached, and a
     /// cached one is used, only when this holds for the current stat.
@@ -193,15 +201,34 @@ impl Repo {
 
     pub(crate) fn insert_stat_entries_tx(tx: &rusqlite::Connection, line_name: &str, entries: &[(String, StatEntry)], replace: bool) -> Result<()> {
         if entries.is_empty() { return Ok(()); }
-        let mut stmt = tx.prepare_cached(if replace {
-            "INSERT OR REPLACE INTO stat_cache(line_name, path, dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, mode, git_oid)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
-        } else {
-            "INSERT OR IGNORE INTO stat_cache(line_name, path, dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, mode, git_oid)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
-        })?;
-        for (p, e) in entries {
-            stmt.execute(params![line_name, p, e.dev, e.ino, e.size, e.mtime_sec, e.mtime_nsec, e.ctime_sec, e.ctime_nsec, e.mode, e.git_oid])?;
+        let verb = if replace { "INSERT OR REPLACE" } else { "INSERT OR IGNORE" };
+        // Multi-row VALUES batches (500 rows × 10 per-row params + ?1 line_name = 5,001 params,
+        // well under SQLite's 32,766 limit) keep bulk seeding / cold scans at O(1) SQL statements.
+        for chunk in entries.chunks(500) {
+            let mut sql = format!(
+                "{verb} INTO stat_cache(line_name, path, dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, mode, git_oid) VALUES "
+            );
+            for i in 0..chunk.len() {
+                if i > 0 { sql.push(','); }
+                sql.push_str("(?1,?,?,?,?,?,?,?,?,?,?)");
+            }
+            let mut stmt = tx.prepare(&sql)?;
+            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(1 + chunk.len() * 10);
+            values.push(line_name.to_owned().into());
+            // `?1` binds `line_name`; subsequent `?` placeholders auto-increment from 2..=1+10*N.
+            for (p, e) in chunk {
+                values.push(p.clone().into());
+                values.push(e.dev.into());
+                values.push(e.ino.into());
+                values.push(e.size.into());
+                values.push(e.mtime_sec.into());
+                values.push(e.mtime_nsec.into());
+                values.push(e.ctime_sec.into());
+                values.push(e.ctime_nsec.into());
+                values.push(e.mode.into());
+                values.push(e.git_oid.clone().into());
+            }
+            stmt.execute(rusqlite::params_from_iter(values))?;
         }
         Ok(())
     }
@@ -231,20 +258,26 @@ impl Repo {
         }
     }
 
-    /// Store the stats a scan settled, drop stale rows, and optionally record write activity in one
-    /// write transaction. A stat-cache-only failure is warned and ignored; a lost activity record
-    /// fails closed so an active line is never hidden.
+    /// Store the stats a scan settled, drop stale rows, and optionally record write activity
+    /// and cached `dirty_paths_json` in one write transaction. A stat-cache-only failure is warned
+    /// and ignored; a lost activity record fails closed so an active line is never hidden.
     pub(crate) fn write_scan_state(
         &self, line: &crate::model::LineRecord, write_stats: bool, stale_paths: &[String], updates: &[(String, StatEntry)],
-        activity: Option<crate::model::WriteActivity>,
+        activity: Option<crate::model::WriteActivity>, dirty_paths: Option<&[String]>,
     ) -> Result<()> {
         let do_stats = write_stats && (!stale_paths.is_empty() || !updates.is_empty());
-        if !do_stats && activity.is_none() { return Ok(()); }
-        let written = self.db.write(|tx| {
+        if !do_stats && activity.is_none() && dirty_paths.is_none() { return Ok(()); }
+        let authoritative = activity.is_some() || dirty_paths.is_some();
+        let body = |tx: &rusqlite::Transaction<'_>| {
             if do_stats { Self::apply_stat_cache_tx(tx, &line.name, stale_paths, updates)?; }
+            if let Some(dirty) = dirty_paths {
+                tx.execute("UPDATE lines SET dirty_paths_json = ?1 WHERE name = ?2 AND layer_heads_json = ?3",
+                    params![serde_json::to_string(dirty)?, line.name, serde_json::to_string(&line.layer_heads)?])?;
+            }
             activity.map_or(Ok(()), |at| Self::record_write_activity_tx(tx, line, at))
-        });
-        if activity.is_some() { return written; }
+        };
+        let written = if authoritative { self.db.write(body) } else { self.db.write_cache(body) };
+        if authoritative { return written; }
         if let Err(e) = written {
             eprintln!(
                 "warning: cannot update the stat cache of line '{}' ({} new entries, {} stale paths), so the next scan may hash these files again: {e:#}",

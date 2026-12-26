@@ -238,15 +238,7 @@ impl Job {
     /// waits at most `limit`; only a still-live run is then marked `timed_out`.
     pub fn inspect(repo: &Repo, id: &str, wait: Option<Option<Duration>>, cancel: bool, cursor: Option<u64>, artifact: Option<&str>) -> Result<Value> {
         let path = Self::path(repo, id)?;
-        let mut options = File::options();
-        options.read(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        let mut log = match options.open(&path) {
-            Ok(f) => Some(f),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
+        let mut log = layr_objects::fsutil::opt_io(layr_objects::fsutil::open_nofollow(&path, false, false))?;
         let request = path.with_extension("cancel");
         let (mut state, mut live) = ("lost", false);
         if let Some(f) = &log {
@@ -278,7 +270,7 @@ impl Job {
         let mut timed_out = false;
         let mut value = if let Some((report, _)) = &saved {
             serde_json::from_str(report)?
-        } else if let Ok(f) = options.open(path.with_extension("result")) {
+        } else if let Ok(f) = layr_objects::fsutil::open_nofollow(&path.with_extension("result"), false, false) {
             serde_json::from_reader(f)?
         } else if log.is_some() {
             timed_out = live && wait.is_some();

@@ -869,43 +869,14 @@ impl ChunkedBlockDevice {
         // Async coalescing HTTP/2 batch-get actor
         let (fetch_tx, fetch_rx) = mpsc::unbounded_channel::<FetchReq>();
         {
-            let actor_chunks = chunks.clone();
-            let actor_pool = pool.clone();
-            let actor_fetcher = fetcher.clone();
-            let actor_lru = lru.clone();
-            let actor_inflight = inflight.clone();
-            let actor_stats = stats.clone();
-            let actor_nvme = nvme_tx.clone();
-            let actor_rt = rt.clone();
-            rt.spawn(async move {
-                run_coalescing_fetcher(
-                    fetch_rx,
-                    actor_chunks,
-                    actor_pool,
-                    actor_fetcher,
-                    actor_lru,
-                    actor_inflight,
-                    actor_stats,
-                    actor_nvme,
-                    actor_rt,
-                )
-                .await;
-            });
+            let (c, p, f, l, inf, s, nv, r) = (
+                chunks.clone(), pool.clone(), fetcher.clone(), lru.clone(),
+                inflight.clone(), stats.clone(), nvme_tx.clone(), rt.clone(),
+            );
+            rt.spawn(async move { run_coalescing_fetcher(fetch_rx, c, p, f, l, inf, s, nv, r).await; });
         }
 
-        Self {
-            manifest,
-            chunks,
-            pool,
-            fetcher,
-            rt,
-            lru,
-            inflight,
-            fetch_tx,
-            nvme_tx,
-            hotset: None,
-            stats,
-        }
+        Self { manifest, chunks, pool, fetcher, rt, lru, inflight, fetch_tx, nvme_tx, hotset: None, stats }
     }
 
     /// Attach a self-learning hot-set recorder (`<data_root>/hotsets/<tree_id_hex>.bin`) with an
@@ -1394,119 +1365,66 @@ async fn run_coalescing_fetcher(
             }
         }
 
-        let Ok(permit) = sem.clone().acquire_owned().await else {
-            break;
-        };
+        let Ok(permit) = sem.clone().acquire_owned().await else { break; };
         spawn_remote_batch(&rt, permit, batch_ids, &fetcher, &lru, &inflight, &stats, &nvme_tx);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_remote_batch(
-    rt: &tokio::runtime::Handle,
-    permit: tokio::sync::OwnedSemaphorePermit,
-    batch_ids: Vec<ObjectId>,
-    fetcher: &RemoteChunkFetcher,
-    lru: &Arc<Mutex<ChunkLru>>,
-    inflight: &InflightMap,
-    stats: &Arc<ChunkStats>,
-    nvme_tx: &mpsc::Sender<(ObjectId, Vec<u8>)>,
+    rt: &tokio::runtime::Handle, permit: tokio::sync::OwnedSemaphorePermit, batch_ids: Vec<ObjectId>,
+    fetcher: &RemoteChunkFetcher, lru: &Arc<Mutex<ChunkLru>>, inflight: &InflightMap,
+    stats: &Arc<ChunkStats>, nvme_tx: &mpsc::Sender<(ObjectId, Vec<u8>)>,
 ) {
-    let (f, l, inf, st, nv) = (
-        fetcher.clone(),
-        lru.clone(),
-        inflight.clone(),
-        stats.clone(),
-        nvme_tx.clone(),
-    );
-    rt.spawn(async move {
-        let _permit = permit;
-        execute_remote_batch(batch_ids, f, l, inf, st, nv).await;
-    });
+    let (f, l, inf, st, nv) = (fetcher.clone(), lru.clone(), inflight.clone(), stats.clone(), nvme_tx.clone());
+    rt.spawn(async move { let _permit = permit; execute_remote_batch(batch_ids, f, l, inf, st, nv).await; });
 }
 
 async fn execute_remote_batch(
-    batch_ids: Vec<ObjectId>,
-    fetcher: RemoteChunkFetcher,
-    lru: Arc<Mutex<ChunkLru>>,
-    inflight: InflightMap,
-    stats: Arc<ChunkStats>,
-    nvme_tx: mpsc::Sender<(ObjectId, Vec<u8>)>,
+    batch_ids: Vec<ObjectId>, fetcher: RemoteChunkFetcher, lru: Arc<Mutex<ChunkLru>>,
+    inflight: InflightMap, stats: Arc<ChunkStats>, nvme_tx: mpsc::Sender<(ObjectId, Vec<u8>)>,
 ) {
     stats.remote_rpcs.fetch_add(1, Ordering::Relaxed);
-    let fetch_res = fetcher.fetch_batch_with_tier_async(&batch_ids).await;
-    let decoded_map: Result<HashMap<ObjectId, (Arc<Vec<u8>>, Vec<u8>, FetchTier)>> = match fetch_res {
+    let decoded_map: Result<HashMap<ObjectId, (Arc<Vec<u8>>, Vec<u8>, FetchTier)>> = match fetcher.fetch_batch_with_tier_async(&batch_ids).await {
         Ok(frames) => {
-            let frame_vec: Vec<(ObjectId, Vec<u8>, FetchTier)> = frames
-                .into_iter()
-                .map(|(oid, (frame, tier))| (oid, frame, tier))
-                .collect();
+            let frame_vec: Vec<_> = frames.into_iter().map(|(oid, (frame, tier))| (oid, frame, tier)).collect();
             tokio::task::spawn_blocking(move || {
-                let decoded: Vec<Option<(ObjectId, Arc<Vec<u8>>, Vec<u8>, FetchTier)>> = frame_vec
-                    .into_par_iter()
-                    .map(|(oid, frame, tier)| {
-                        if let Ok(DecodedBlobFrame::Raw(payload)) =
-                            decode_and_verify_blob_frame(&oid, &frame)
-                        {
-                            Some((oid, Arc::new(payload), frame, tier))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                let mut map = HashMap::with_capacity(decoded.len());
-                for item in decoded.into_iter().flatten() {
-                    map.insert(item.0, (item.1, item.2, item.3));
-                }
-                Ok(map)
-            })
-            .await
-            .unwrap_or_else(|e| Err(anyhow!("decode worker panicked: {e}")))
+                Ok(frame_vec.into_par_iter().filter_map(|(oid, frame, tier)| {
+                    match decode_and_verify_blob_frame(&oid, &frame) {
+                        Ok(DecodedBlobFrame::Raw(payload)) => Some((oid, (Arc::new(payload), frame, tier))),
+                        _ => None,
+                    }
+                }).collect())
+            }).await.unwrap_or_else(|e| Err(anyhow!("decode worker panicked: {e}")))
         }
         Err(e) => Err(e),
     };
-
-    match decoded_map {
-        Ok(mut map) => {
-            // 1. Insert all decoded chunks into RAM LRU and notify all waiters IMMEDIATELY!
-            {
-                let mut lru_g = lru.lock().unwrap();
-                for (&oid, (arc, frame, tier)) in &map {
-                    stats.record_remote_hit(*tier, frame.len() as u64);
-                    lru_g.insert(oid, arc.clone());
-                }
-            }
-
-            let mut to_persist: Vec<(ObjectId, Vec<u8>)> = Vec::with_capacity(map.len());
-            for id in batch_ids {
-                let waiters = inflight.lock().unwrap().remove(&id).unwrap_or_default();
-                if let Some((arc, frame, _tier)) = map.remove(&id) {
-                    for tx in waiters {
-                        let _ = tx.send(Ok(arc.clone()));
-                    }
-                    to_persist.push((id, frame));
-                } else {
-                    for tx in waiters {
-                        let _ = tx.send(Err(anyhow!("chunk {id} missing on all remotes")));
-                    }
-                }
-            }
-
-            // 2. Persist raw frames to NVMe asynchronously (never blocks NBD replies!)
-            for item in to_persist {
-                let _ = nvme_tx.try_send(item);
+    let notify_err = |msg: String| {
+        for id in &batch_ids {
+            for tx in inflight.lock().unwrap().remove(id).unwrap_or_default() {
+                let _ = tx.send(Err(anyhow!("remote chunk fetch failed for {id}: {msg}")));
             }
         }
-        Err(e) => {
-            let msg = format!("{e:#}");
-            for id in batch_ids {
-                let waiters = inflight.lock().unwrap().remove(&id).unwrap_or_default();
-                for tx in waiters {
-                    let _ = tx.send(Err(anyhow!("remote chunk fetch failed for {id}: {msg}")));
-                }
-            }
+    };
+    let mut map = match decoded_map { Ok(m) => m, Err(e) => return notify_err(format!("{e:#}")) };
+    {
+        let mut lru_g = lru.lock().unwrap();
+        for (&oid, (arc, frame, tier)) in &map {
+            stats.record_remote_hit(*tier, frame.len() as u64);
+            lru_g.insert(oid, arc.clone());
         }
     }
+    let mut to_persist = Vec::with_capacity(map.len());
+    for id in batch_ids {
+        let waiters = inflight.lock().unwrap().remove(&id).unwrap_or_default();
+        if let Some((arc, frame, _)) = map.remove(&id) {
+            for tx in waiters { let _ = tx.send(Ok(arc.clone())); }
+            to_persist.push((id, frame));
+        } else {
+            for tx in waiters { let _ = tx.send(Err(anyhow!("chunk {id} missing on all remotes"))); }
+        }
+    }
+    for item in to_persist { let _ = nvme_tx.try_send(item); }
 }
 
 impl BlockBackend for ChunkedBlockDevice {

@@ -761,7 +761,7 @@ impl Repo {
                 }
             }
             if Path::new(&line.path).is_dir() {
-                let (changes_by_layer, _) = self.status_fast_native_with_layers(&line, existing_layers)?;
+                let changes_by_layer = self.scan_layers(&line, existing_layers)?.changes;
                 for (lname, items) in &changes_by_layer {
                     if lname == MAIN_LAYER { continue; }
                     for it in items {

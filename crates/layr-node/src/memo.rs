@@ -300,239 +300,124 @@ pub fn run_memoized_with_vfs_trace(
         created_at: now_unix(),
     };
 
-    let canonical = serde_json::to_vec(&body)?;
-    let signature = cfg.peer.sign_bytes(&canonical)?;
     let att = VfsAttestation {
-        body,
-        signer_peer_id: cfg.peer.id.clone(),
-        signer_pub_b64: cfg.peer.sign_public_b64.clone(),
-        signature,
+        signature: cfg.peer.sign_bytes(&serde_json::to_vec(&body)?)?,
+        body, signer_peer_id: cfg.peer.id.clone(), signer_pub_b64: cfg.peer.sign_public_b64.clone(),
     };
     let att_bytes = serde_json::to_vec(&att)?;
     let att_oid = ObjectId::hash_tagged(b"RAW1", &att_bytes);
     let att_id = att_oid.to_hex();
-
     if att.body.exit_code == 0 || spec.cache_failures {
-        let _ = store_attestation(
-            &local_store_dir,
-            peer_client.as_deref(),
-            &spec.project,
-            &action_seed,
-            &att_oid,
-            &att_bytes,
-        );
+        let _ = store_attestation(&local_store_dir, peer_client.as_deref(), &spec.project, &action_seed, &att_oid, &att_bytes);
     }
 
     Ok(MemoRunReport {
-        hit: false,
-        attestation_verified: true,
-        signer_peer_id: att.signer_peer_id,
-        trace_backend: traced.backend,
-        action_seed,
-        attestation_id: att_id,
-        exit_code: att.body.exit_code,
-        elapsed_ms: t0.elapsed().as_millis() as u64,
-        original_duration_ms: exec_ms,
-        read_file_count: att.body.read_files.len(),
-        negative_path_count: att.body.negative_paths.len(),
-        dir_count: att.body.dir_entries.len(),
-        miss_reason: last_miss_reason.or_else(|| Some("cold cache".to_string())),
-        stdout: traced.stdout,
-        stderr: traced.stderr,
+        hit: false, attestation_verified: true, signer_peer_id: att.signer_peer_id,
+        trace_backend: traced.backend, action_seed, attestation_id: att_id,
+        exit_code: att.body.exit_code, elapsed_ms: t0.elapsed().as_millis() as u64,
+        original_duration_ms: exec_ms, read_file_count: att.body.read_files.len(),
+        negative_path_count: att.body.negative_paths.len(), dir_count: att.body.dir_entries.len(),
+        miss_reason: last_miss_reason.or_else(|| Some("cold cache".into())),
+        stdout: traced.stdout, stderr: traced.stderr,
     })
 }
 
-pub fn verify_attestation_against_workspace(
-    workspace: &Path,
-    att: &VfsAttestation,
-) -> std::result::Result<(), String> {
-    // 1. Cryptographic Ed25519 attestation verification
+pub fn verify_attestation_against_workspace(workspace: &Path, att: &VfsAttestation) -> std::result::Result<(), String> {
     let canonical = serde_json::to_vec(&att.body).map_err(|e| format!("serialize body: {e}"))?;
-    let sig_ok = verify_peer_signature(&att.signer_pub_b64, &canonical, &att.signature)
-        .map_err(|e| format!("signature error: {e}"))?;
-    if !sig_ok {
-        return Err("Ed25519 signature verification FAILED".to_string());
+    if !verify_peer_signature(&att.signer_pub_b64, &canonical, &att.signature).map_err(|e| format!("signature error: {e}"))? {
+        return Err("Ed25519 signature verification FAILED".into());
     }
-
-    // 2. Verify every negative lookup (`ENOENT`) is STILL absent!
     for neg in &att.body.negative_paths {
-        let full = workspace.join(neg);
-        if fs::symlink_metadata(&full).is_ok() {
-            return Err(format!("ENOENT path now exists: {neg}"));
-        }
+        if fs::symlink_metadata(workspace.join(neg)).is_ok() { return Err(format!("ENOENT path now exists: {neg}")); }
     }
+    let reads: Vec<_> = att.body.read_files.iter().collect();
+    if let Some(reason) = reads.par_iter().find_map_any(|(rel, expected)| match hash_path_content(&workspace.join(rel)) {
+        Ok(actual) if actual == **expected => None,
+        Ok(_) => Some(format!("modified read input: {rel}")),
+        Err(_) => Some(format!("missing read input: {rel}")),
+    }) { return Err(reason); }
 
-    // 3. Verify every traced read file still exists and matches exact BLAKE3 content hash!
-    let reads: Vec<(&String, &String)> = att.body.read_files.iter().collect();
-    let mismatch = reads.par_iter().find_map_any(|(rel, expected_hash)| {
-        let full = workspace.join(rel);
-        match hash_path_content(&full) {
-            Ok(actual) if actual == **expected_hash => None,
-            Ok(_) => Some(format!("modified read input: {rel}")),
-            Err(_) => Some(format!("missing read input: {rel}")),
-        }
-    });
-    if let Some(reason) = mismatch {
-        return Err(reason);
-    }
-
-    // 4. Verify every traced directory listing still has the exact same set of entries!
-    let dirs: Vec<(&String, &String)> = att.body.dir_entries.iter().collect();
-    let dir_mismatch = dirs.par_iter().find_map_any(|(rel, expected_hash)| {
-        let full = if rel.is_empty() {
-            workspace.to_path_buf()
-        } else {
-            workspace.join(rel)
-        };
+    let dirs: Vec<_> = att.body.dir_entries.iter().collect();
+    if let Some(reason) = dirs.par_iter().find_map_any(|(rel, expected)| {
+        let full = if rel.is_empty() { workspace.to_path_buf() } else { workspace.join(rel) };
+        let label = if rel.is_empty() { "." } else { rel.as_str() };
         match hash_dir_listing(&full) {
-            Ok(actual) if actual == **expected_hash => None,
-            Ok(_) => Some(format!("directory entries changed: {}", if rel.is_empty() { "." } else { rel })),
-            Err(_) => Some(format!("directory missing: {}", if rel.is_empty() { "." } else { rel })),
+            Ok(actual) if actual == **expected => None,
+            Ok(_) => Some(format!("directory entries changed: {label}")),
+            Err(_) => Some(format!("directory missing: {label}")),
         }
-    });
-    if let Some(reason) = dir_mismatch {
-        return Err(reason);
-    }
-
+    }) { return Err(reason); }
     Ok(())
 }
 
-fn compute_action_seed(
-    project: &str,
-    name: &str,
-    command: &[String],
-    env: &BTreeMap<String, String>,
-    arch: &str,
-    os: &str,
-) -> String {
+fn compute_action_seed(project: &str, name: &str, command: &[String], env: &BTreeMap<String, String>, arch: &str, os: &str) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"layr-memo-v1\0");
-    h.update(project.as_bytes());
-    h.update(b"\0");
-    h.update(name.as_bytes());
-    h.update(b"\0");
-    h.update(arch.as_bytes());
-    h.update(b"\0");
-    h.update(os.as_bytes());
-    h.update(b"\0");
-    for arg in command {
-        h.update(arg.as_bytes());
-        h.update(b"\0");
-    }
+    for s in [project, name, arch, os] { h.update(s.as_bytes()); h.update(b"\0"); }
+    for arg in command { h.update(arg.as_bytes()); h.update(b"\0"); }
     h.update(b"\xff");
-    for (k, v) in env {
-        h.update(k.as_bytes());
-        h.update(b"=");
-        h.update(v.as_bytes());
-        h.update(b"\0");
-    }
+    for (k, v) in env { h.update(k.as_bytes()); h.update(b"="); h.update(v.as_bytes()); h.update(b"\0"); }
     h.finalize().to_hex().to_string()
 }
 
 fn hash_path_content(path: &Path) -> Result<String> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
-        let target = fs::read_link(path)?;
         let mut h = blake3::Hasher::new();
         h.update(b"symlink\0");
-        h.update(target.to_string_lossy().as_bytes());
+        h.update(fs::read_link(path)?.to_string_lossy().as_bytes());
         return Ok(h.finalize().to_hex().to_string());
     }
-    if meta.is_file() {
-        let bytes = fs::read(path)?;
-        return Ok(blake3::hash(&bytes).to_hex().to_string());
-    }
+    if meta.is_file() { return Ok(blake3::hash(&fs::read(path)?).to_hex().to_string()); }
     bail!("not a file or symlink: {}", path.display())
 }
 
 fn hash_dir_listing(dir: &Path) -> Result<String> {
-    let mut names: Vec<String> = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        names.push(entry.file_name().to_string_lossy().to_string());
-    }
+    let mut names: Vec<String> = fs::read_dir(dir)?.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect::<Result<_>>()?;
     names.sort();
     let mut h = blake3::Hasher::new();
     h.update(b"dir-v1\0");
-    for n in &names {
-        h.update(n.as_bytes());
-        h.update(b"\0");
-    }
+    for n in &names { h.update(n.as_bytes()); h.update(b"\0"); }
     Ok(h.finalize().to_hex().to_string())
 }
 
 fn truncate_output(s: &str) -> String {
-    if s.len() <= MAX_STORED_OUTPUT_BYTES {
-        return s.to_string();
-    }
-    let end = s.floor_char_boundary(MAX_STORED_OUTPUT_BYTES);
-    format!("{}\n...[truncated]", &s[..end])
+    if s.len() <= MAX_STORED_OUTPUT_BYTES { s.to_owned() }
+    else { format!("{}\n...[truncated]", &s[..s.floor_char_boundary(MAX_STORED_OUTPUT_BYTES)]) }
 }
 
-fn load_candidate_attestations(
-    local_dir: &Path,
-    peer: Option<&PeerClient>,
-    project: &str,
-    action_seed: &str,
-) -> Vec<(String, VfsAttestation)> {
+fn load_candidate_attestations(local_dir: &Path, peer: Option<&PeerClient>, project: &str, action_seed: &str) -> Vec<(String, VfsAttestation)> {
     let mut ids: Vec<String> = Vec::new();
     let mut merge_idx = |bytes: &[u8]| {
         if let Ok(rec) = serde_json::from_slice::<MemoIndexRecord>(bytes) {
-            for id in rec.attestation_ids {
-                if !ids.contains(&id) { ids.push(id); }
-            }
+            for id in rec.attestation_ids { if !ids.contains(&id) { ids.push(id); } }
         }
     };
     if let Ok(bytes) = fs::read(local_dir.join(format!("idx-{action_seed}.json"))) { merge_idx(&bytes); }
-    if let Some(p) = peer && let Ok(Some((_, bytes))) = p.get_action_blocking(project, &format!("memo-idx:{action_seed}")) {
-        merge_idx(&bytes);
-    }
-
-    let mut out = Vec::new();
-    for id in ids.into_iter().take(MAX_ATTESTATIONS_PER_SEED) {
+    if let Some(p) = peer && let Ok(Some((_, bytes))) = p.get_action_blocking(project, &format!("memo-idx:{action_seed}")) { merge_idx(&bytes); }
+    ids.into_iter().filter(|id| ObjectId::from_hex(id).is_ok()).take(MAX_ATTESTATIONS_PER_SEED).filter_map(|id| {
         let att_path = local_dir.join(format!("att-{id}.json"));
         let bytes = fs::read(&att_path).ok().or_else(|| {
-            peer?.get_action_blocking(project, &format!("memo-att:{id}")).ok()?.map(|(_, b)| {
-                let _ = fs::write(&att_path, &b);
-                b
-            })
-        });
-        if let Some(b) = bytes && let Ok(att) = serde_json::from_slice::<VfsAttestation>(&b) {
-            out.push((id, att));
-        }
-    }
-    out
+            peer?.get_action_blocking(project, &format!("memo-att:{id}")).ok()?.map(|(_, b)| { let _ = fs::write(&att_path, &b); b })
+        })?;
+        serde_json::from_slice::<VfsAttestation>(&bytes).ok().map(|att| (id, att))
+    }).collect()
 }
 
-fn store_attestation(
-    local_dir: &Path,
-    peer: Option<&PeerClient>,
-    project: &str,
-    action_seed: &str,
-    att_oid: &ObjectId,
-    att_bytes: &[u8],
-) -> Result<()> {
+fn store_attestation(local_dir: &Path, peer: Option<&PeerClient>, project: &str, action_seed: &str, att_oid: &ObjectId, att_bytes: &[u8]) -> Result<()> {
     let att_id = att_oid.to_hex();
     fs::write(local_dir.join(format!("att-{att_id}.json")), att_bytes)?;
-
     let idx_path = local_dir.join(format!("idx-{action_seed}.json"));
-    let mut idx = fs::read(&idx_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<MemoIndexRecord>(&b).ok())
-        .unwrap_or_default();
+    let mut idx = fs::read(&idx_path).ok().and_then(|b| serde_json::from_slice::<MemoIndexRecord>(&b).ok()).unwrap_or_default();
     idx.attestation_ids.retain(|x| x != &att_id);
     idx.attestation_ids.insert(0, att_id.clone());
     idx.attestation_ids.truncate(MAX_ATTESTATIONS_PER_SEED);
     let idx_bytes = serde_json::to_vec(&idx)?;
     fs::write(&idx_path, &idx_bytes)?;
-
     if let Some(p) = peer {
-        let att_key = format!("memo-att:{att_id}");
-        let _ = p.put_action_blocking(project, &att_key, att_oid, att_bytes);
-
-        let idx_key = format!("memo-idx:{action_seed}");
+        let _ = p.put_action_blocking(project, &format!("memo-att:{att_id}"), att_oid, att_bytes);
         let idx_oid = ObjectId::hash_tagged(b"RAW1", &idx_bytes);
-        let _ = p.put_action_blocking(project, &idx_key, &idx_oid, &idx_bytes);
+        let _ = p.put_action_blocking(project, &format!("memo-idx:{action_seed}"), &idx_oid, &idx_bytes);
     }
     Ok(())
 }
@@ -542,10 +427,8 @@ fn normalize_rel_path(raw: &str) -> Option<String> {
     for comp in Path::new(raw).components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                parts.pop();
-            }
-            Component::Normal(s) => parts.push(s.to_string_lossy().to_string()),
+            Component::ParentDir => { parts.pop(); }
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
             Component::RootDir | Component::Prefix(_) => return None,
         }
     }
@@ -1012,18 +895,8 @@ mod linux_tracer {
             libc::close(out_pipe[1]);
             libc::close(err_pipe[1]);
         }
-        let out_handle = std::thread::spawn(move || {
-            let mut f = unsafe { fs::File::from_raw_fd(out_pipe[0]) };
-            let mut buf = Vec::new();
-            let _ = f.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).to_string()
-        });
-        let err_handle = std::thread::spawn(move || {
-            let mut f = unsafe { fs::File::from_raw_fd(err_pipe[0]) };
-            let mut buf = Vec::new();
-            let _ = f.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).to_string()
-        });
+        let out_handle = drain_pipe_fd(out_pipe[0]);
+        let err_handle = drain_pipe_fd(err_pipe[0]);
 
         // Wait for initial SIGSTOP from root child.
         let mut status: libc::c_int = 0;
@@ -1114,6 +987,15 @@ mod linux_tracer {
             bail!("child seccomp/ptrace setup failed (code {})", res.exit_code);
         }
         Ok(res)
+    }
+
+    fn drain_pipe_fd(fd: i32) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let mut f = unsafe { fs::File::from_raw_fd(fd) };
+            let mut buf = Vec::new();
+            let _ = f.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).to_string()
+        })
     }
 
     fn inspect_seccomp_syscall(

@@ -358,15 +358,24 @@ impl PeerClient {
     }
 }
 
+fn admin_json<T: Serialize>(v: &T) -> std::result::Result<Vec<u8>, (http::StatusCode, String)> {
+    serde_json::to_vec(v).map_err(|e| (http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+async fn run_admin_gc(
+    home: &Path, pool: &ObjectPool, gc: &Arc<GcCoordinator>, policy_state: &Arc<StorePolicyState>,
+) -> std::result::Result<AdminGcResponse, (http::StatusCode, String)> {
+    let rep = policy_state.policy.run_gc_cycle_with_pool(home.to_path_buf(), Some(pool), gc).await
+        .map_err(|e| (http::StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    pool.reload_packs();
+    policy_state.record_gc(&rep);
+    Ok(rep)
+}
+
 /// Dispatch authenticated `/v2/admin/{status|gc|prune}` requests on `PeerServer`.
 pub(crate) async fn handle_admin_endpoint(
-    method: &http::Method,
-    subpath: &str,
-    body: &[u8],
-    home: &Path,
-    pool: &ObjectPool,
-    gc: &Arc<GcCoordinator>,
-    policy_state: &Arc<StorePolicyState>,
+    method: &http::Method, subpath: &str, body: &[u8], home: &Path, pool: &ObjectPool,
+    gc: &Arc<GcCoordinator>, policy_state: &Arc<StorePolicyState>,
 ) -> std::result::Result<Vec<u8>, (http::StatusCode, String)> {
     match (method, subpath) {
         (&http::Method::GET, "status") => {
@@ -375,15 +384,9 @@ pub(crate) async fn handle_admin_endpoint(
                 .await
                 .map_err(|e| (http::StatusCode::INTERNAL_SERVER_ERROR, format!("admin status panicked: {e}")))?
                 .map_err(|e| (http::StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-            serde_json::to_vec(&rep).map_err(|e| (http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+            admin_json(&rep)
         }
-        (&http::Method::POST, "gc") => {
-            let rep = policy_state.policy.run_gc_cycle_with_pool(home.to_path_buf(), Some(pool), gc).await
-                .map_err(|e| (http::StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-            pool.reload_packs();
-            policy_state.record_gc(&rep);
-            serde_json::to_vec(&rep).map_err(|e| (http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
-        }
+        (&http::Method::POST, "gc") => admin_json(&run_admin_gc(home, pool, gc, policy_state).await?),
         (&http::Method::POST, "prune") => {
             let req: AdminPruneRequest = serde_json::from_slice(body)
                 .map_err(|e| (http::StatusCode::BAD_REQUEST, format!("invalid AdminPruneRequest JSON: {e}")))?;
@@ -395,20 +398,10 @@ pub(crate) async fn handle_admin_endpoint(
                 .map_err(|e| (http::StatusCode::INTERNAL_SERVER_ERROR, format!("admin prune panicked: {e}")))?
                 .map_err(|e| {
                     let msg = format!("{e:#}");
-                    let code = if msg.contains("not found") { http::StatusCode::NOT_FOUND } else { http::StatusCode::BAD_REQUEST };
-                    (code, msg)
+                    (if msg.contains("not found") { http::StatusCode::NOT_FOUND } else { http::StatusCode::BAD_REQUEST }, msg)
                 })?;
-            let gc_rep = if req.run_gc {
-                let rep = policy_state.policy.run_gc_cycle_with_pool(home.to_path_buf(), Some(pool), gc).await
-                    .map_err(|e| (http::StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-                pool.reload_packs();
-                policy_state.record_gc(&rep);
-                Some(rep)
-            } else {
-                None
-            };
-            serde_json::to_vec(&AdminPruneResponse { project: req.project, pruned_entries, project_deleted: req.delete_project, gc: gc_rep })
-                .map_err(|e| (http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+            let gc_rep = if req.run_gc { Some(run_admin_gc(home, pool, gc, policy_state).await?) } else { None };
+            admin_json(&AdminPruneResponse { project: req.project, pruned_entries, project_deleted: req.delete_project, gc: gc_rep })
         }
         _ => Err((http::StatusCode::NOT_FOUND, format!("unknown admin endpoint: {method} /v2/admin/{subpath}"))),
     }

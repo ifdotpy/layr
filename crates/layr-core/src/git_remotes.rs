@@ -182,26 +182,153 @@ const EXCLUDE_END: &str = "# layr-managed-caches-end";
 const INHERITED_START: &str = "# layr-inherited-excludes-start";
 const INHERITED_END: &str = "# layr-inherited-excludes-end";
 
+/// Default global Git config paths (ignoring `GIT_CONFIG_*`, matching `clean_git_in`).
+pub(crate) fn git_default_global_config_paths() -> Vec<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").filter(|s| !s.is_empty());
+    #[cfg(windows)]
+    let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()));
+    let Some(home) = home else { return Vec::new(); };
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(&home).join(".config"));
+    vec![xdg.join("git/config"), std::path::PathBuf::from(home).join(".gitconfig")]
+}
+
+/// Single global Git config file matching `git config --global` precedence:
+/// `GIT_CONFIG_GLOBAL` if set (empty disables), else `~/.gitconfig` if it exists, else XDG `git/config`.
+pub(crate) fn git_global_config_file() -> Option<std::path::PathBuf> {
+    if let Some(g) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+        return (!g.is_empty()).then(|| std::path::PathBuf::from(g));
+    }
+    let paths = git_default_global_config_paths();
+    paths.iter().rev().find(|p| p.exists()).cloned()
+}
+
+/// Parse a simple Git INI value without backslash escapes; returns `None` on escapes or unclosed quotes.
+pub(crate) fn strip_git_cfg_val(raw: &str) -> Option<String> {
+    if raw.contains('\\') { return None; }
+    let (mut out, mut in_q, mut end_non_ws) = (String::new(), false, 0usize);
+    for ch in raw.trim_start().chars() {
+        if ch == '"' { in_q = !in_q; end_non_ws = out.len(); continue; }
+        if !in_q && (ch == '#' || ch == ';') { break; }
+        out.push(ch);
+        if in_q || !ch.is_ascii_whitespace() { end_non_ws = out.len(); }
+    }
+    if in_q { return None; }
+    out.truncate(end_non_ws);
+    Some(out)
+}
+
+/// Scan a Git INI config file without BOM, `[include]`/`[includeIf]`, inline section syntax, or
+/// line continuations. Invokes `f(section_lower, key_lower, opt_raw_value)` for each entry; returns
+/// `false` on anything complex so callers safely fall back to native `git`.
+pub(crate) fn scan_simple_git_config(raw: &str, mut f: impl FnMut(&str, &str, Option<&str>) -> bool) -> bool {
+    if raw.starts_with('\u{feff}') { return false; }
+    let mut sec = String::new();
+    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with(['#', ';'])) {
+        if line.ends_with('\\') { return false; }
+        if let Some(rest) = line.strip_prefix('[') {
+            let Some(inner) = rest.strip_suffix(']') else { return false; };
+            sec = inner.trim().to_ascii_lowercase();
+            let head = sec.split(|c: char| c.is_ascii_whitespace() || c == '"' || c == '.').next().unwrap_or("");
+            if matches!(head, "include" | "includeif") { return false; }
+            continue;
+        }
+        let (k, v) = match line.split_once('=') { Some((k, v)) => (k, Some(v)), None => (line, None) };
+        if !f(&sec, &k.trim().to_ascii_lowercase(), v) { return false; }
+    }
+    true
+}
+
+/// Scan `/etc/gitconfig` (Linux), default global configs, `common/config`, and `dg/config.worktree`
+/// in Git precedence order (ignoring `GIT_CONFIG_*`, matching `clean_git_in`). Returns `false` on
+/// read errors, includes, or callback rejection.
+fn scan_effective_git_configs(dg: &Path, mut f: impl FnMut(&str, &str, Option<&str>) -> bool) -> bool {
+    let mut paths = Vec::with_capacity(6);
+    #[cfg(target_os = "linux")]
+    paths.push(std::path::PathBuf::from("/etc/gitconfig"));
+    paths.extend(git_default_global_config_paths());
+    let common = crate::git_index::common_git_dir(dg);
+    paths.push(common.join("config"));
+    if common != dg { paths.push(dg.join("config.worktree")); }
+    for p in paths {
+        let raw = match fs::read_to_string(&p) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        };
+        if !scan_simple_git_config(&raw, &mut f) { return false; }
+    }
+    true
+}
+
+/// Inspect effective Git configs (matching `clean_git_in`, which strips `GIT_*`) for settings
+/// disabling split-index, customizing expiry, or enabling filters/CRLF/includes
+/// (`split_enabled`, `has_transform`, `custom_expire`). Fails closed on I/O or parse errors.
+pub(crate) fn inspect_git_index_config(dg: &Path) -> (bool, bool, bool) {
+    let (mut split_enabled, mut has_transform, mut custom_expire) = (true, false, false);
+    let ok = scan_effective_git_configs(dg, |sec, k, raw_v| {
+        if sec.split(|c: char| c.is_ascii_whitespace() || c == '"' || c == '.').next() == Some("filter") {
+            has_transform = true;
+            return true;
+        }
+        let v_opt = match raw_v {
+            Some(rv) => match strip_git_cfg_val(rv) { Some(s) => Some(s.to_ascii_lowercase()), None => return false },
+            None => None,
+        };
+        match (sec, k, v_opt.as_deref()) {
+            ("core", "splitindex", Some(v)) => split_enabled = !matches!(v, "false" | "0" | "no" | "off"),
+            ("core", "splitindex", None) => split_enabled = true,
+            ("splitindex", "maxpercentchange", Some("0")) => split_enabled = false,
+            ("splitindex", "sharedindexexpire", _) => custom_expire = true,
+            ("core", "attributesfile" | "autocrlf" | "eol", None) => has_transform = true,
+            ("core", "attributesfile", Some(v)) if !v.is_empty() => has_transform = true,
+            ("core", "autocrlf" | "eol", Some(v)) if !matches!(v, "false" | "0" | "no" | "off" | "native") => has_transform = true,
+            _ => {}
+        }
+        true
+    });
+    if !ok { has_transform = true; }
+    (split_enabled, has_transform, custom_expire)
+}
+
+/// Pure-Rust check matching `clean_git_in` (which strips `GIT_*`) whether Git config declares any
+/// `core.excludesFile` other than `managed_path`. Returns `false` to fall back to native `git`.
+fn no_external_excludes_configured(dg: &Path, managed_path: &Path) -> bool {
+    if !cfg!(target_os = "linux") { return false; }
+    let Some(managed_s) = managed_path.to_str() else { return false; };
+    let managed_canon = managed_path.canonicalize().ok();
+    scan_effective_git_configs(dg, |sec, k, raw_v| {
+        if sec != "core" || k != "excludesfile" { return true; }
+        let Some(val) = raw_v.and_then(strip_git_cfg_val) else { return false; };
+        val == managed_s || (Path::new(&val).is_absolute() && managed_canon.is_some() && Path::new(&val).canonicalize().ok() == managed_canon)
+    })
+}
+
 /// Keep the user's last setting (including a migrated per-line setting)
 /// underneath the managed worktree override. Never inherit our own output.
 pub(crate) fn inherited_excludes(dg: &Path, path: &Path) -> Result<Vec<u8>> {
-    let output = crate::git::clean_git_in(dg).args(["config", "-z", "--path", "--get-all", "core.excludesFile"]).output()?;
-    if !matches!(output.status.code(), Some(0 | 1)) {
-        bail!("cannot read core.excludesFile: {}", String::from_utf8_lossy(&output.stderr));
-    }
-    let managed = path.canonicalize().ok();
-    let source = std::str::from_utf8(&output.stdout)?.split_terminator('\0').rev()
-        .map(std::path::PathBuf::from).find(|src| {
-            src != path && !(src.is_absolute() && managed.is_some() && src.canonicalize().ok() == managed)
-        }).or_else(|| {
-            std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
-            .or_else(|| {
-                let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
-                #[cfg(windows)]
-                let home = home.or_else(|| std::env::var_os("USERPROFILE"));
-                home.map(|v| Path::new(&v).join(".config"))
-            }).map(|p| p.join("git/ignore"))
-        });
+    let default_ignore = || {
+        std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
+        .or_else(|| {
+            let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
+            #[cfg(windows)]
+            let home = home.or_else(|| std::env::var_os("USERPROFILE"));
+            home.map(|v| Path::new(&v).join(".config"))
+        }).map(|p| p.join("git/ignore"))
+    };
+    let source = if no_external_excludes_configured(dg, path) {
+        default_ignore()
+    } else {
+        let output = crate::git::clean_git_in(dg).args(["config", "-z", "--path", "--get-all", "core.excludesFile"]).output()?;
+        if !matches!(output.status.code(), Some(0 | 1)) {
+            bail!("cannot read core.excludesFile: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        let managed = path.canonicalize().ok();
+        std::str::from_utf8(&output.stdout)?.split_terminator('\0').rev()
+            .map(std::path::PathBuf::from).find(|src| {
+                src != path && !(src.is_absolute() && managed.is_some() && src.canonicalize().ok() == managed)
+            }).or_else(default_ignore)
+    };
     let Some(mut src) = source.filter(|s| !s.as_os_str().is_empty()) else { return Ok(Vec::new()); };
     if src.is_relative() {
         let back = fs::read_to_string(dg.join("gitdir"))?;
@@ -219,10 +346,25 @@ pub(crate) fn inherited_excludes(dg: &Path, path: &Path) -> Result<Vec<u8>> {
 }
 
 fn configure_excludes(dg: &Path, path: &Path, enable: bool) -> Result<()> {
-    // Avoid spawning Git on every snap of a line without a cache override.
+    // Avoid spawning Git when `config.worktree` already matches the desired `core.excludesFile` state.
+    let wt_cfg = read_non_symlink(&dg.join("config.worktree"), "worktree config")?;
     let key = b"excludesfile";
-    if !enable && !read_non_symlink(&dg.join("config.worktree"), "worktree config")?
-        .is_some_and(|cfg| cfg.windows(key.len()).any(|w| w.eq_ignore_ascii_case(key))) { return Ok(()); }
+    if !enable && !wt_cfg.as_ref().is_some_and(|cfg| cfg.windows(key.len()).any(|w| w.eq_ignore_ascii_case(key))) {
+        return Ok(());
+    }
+    if enable && let Some(raw_bytes) = wt_cfg.as_deref()
+        && let Ok(raw) = std::str::from_utf8(raw_bytes)
+        && let Some(want) = path.to_str()
+    {
+        let mut hits = 0usize;
+        let ok = scan_simple_git_config(raw, |sec, k, v| {
+            if sec != "core" || k != "excludesfile" { return true; }
+            if v.and_then(strip_git_cfg_val).as_deref() != Some(want) { return false; }
+            hits += 1;
+            true
+        });
+        if ok && hits == 1 { return Ok(()); }
+    }
     let mut cmd = crate::git::clean_git_in(dg);
     cmd.args(["config", "--worktree"]);
     if enable { cmd.args(["--fixed-value", "--replace-all", "core.excludesFile"]).arg(path).arg(path); }

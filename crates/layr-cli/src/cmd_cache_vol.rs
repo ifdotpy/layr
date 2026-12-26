@@ -112,21 +112,13 @@ fn hash_file_blake3(path: &Path) -> Result<String> {
 
 fn dir_or_file_size(path: &Path) -> Result<u64> {
     let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
-    if meta.is_file() {
-        return Ok(meta.len());
-    }
-    let mut total = 0u64;
-    let mut stack = vec![path.to_path_buf()];
+    if meta.is_file() { return Ok(meta.len()); }
+    let (mut total, mut stack) = (0u64, vec![path.to_path_buf()]);
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        for entry in rd.flatten() {
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
             let p = entry.path();
             let Ok(m) = fs::symlink_metadata(&p) else { continue };
-            if m.is_dir() {
-                stack.push(p);
-            } else if m.is_file() {
-                total = total.saturating_add(m.len());
-            }
+            if m.is_dir() { stack.push(p); } else if m.is_file() { total = total.saturating_add(m.len()); }
         }
     }
     Ok(total)
@@ -134,64 +126,41 @@ fn dir_or_file_size(path: &Path) -> Result<u64> {
 
 fn peer_is_healthy(home: &Path, peer_url: &str) -> bool {
     let Ok(client) = resolve_peer_client_url(home, peer_url) else { return false };
-    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-        Ok(rt) => rt,
-        Err(_) => return false,
-    };
-    rt.block_on(async {
-        tokio::time::timeout(Duration::from_secs(3), client.health()).await.ok().and_then(Result::ok).is_some()
-    })
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return false };
+    rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), client.health()).await.ok().and_then(Result::ok).is_some() })
 }
 
 fn wait_peer_healthy(home: &Path, peer_url: &str, timeout_secs: u64) -> Result<()> {
-    if timeout_secs == 0 {
-        return Ok(());
-    }
+    if timeout_secs == 0 { return Ok(()); }
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     while !peer_is_healthy(home, peer_url) {
-        if Instant::now() >= deadline {
-            bail!("peer {peer_url} did not become healthy within {timeout_secs}s");
-        }
+        if Instant::now() >= deadline { bail!("peer {peer_url} did not become healthy within {timeout_secs}s"); }
         std::thread::sleep(Duration::from_secs(2));
     }
     Ok(())
 }
 
 fn git_ancestors(workspace: &Path) -> (Vec<String>, Option<String>) {
-    let Ok(out) = Command::new("git").arg("-C").arg(workspace).args(["rev-list", "--max-count=512", "HEAD"]).output() else {
-        return (Vec::new(), None);
-    };
-    if !out.status.success() {
-        return (Vec::new(), None);
-    }
-    let ancestors: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .lines().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned).collect();
+    let Ok(out) = Command::new("git").arg("-C").arg(workspace).args(["rev-list", "--max-count=512", "HEAD"]).output() else { return (Vec::new(), None); };
+    if !out.status.success() { return (Vec::new(), None); }
+    let ancestors: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned).collect();
     let head = ancestors.first().cloned();
     (ancestors, head)
 }
 
 fn attach_symlink(src: &Path, dst: &Path) -> Result<()> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    if let Some(parent) = dst.parent() { fs::create_dir_all(parent)?; }
     if let Ok(meta) = fs::symlink_metadata(dst) {
-        if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
-            fs::remove_dir_all(dst)?;
-        } else {
-            fs::remove_file(dst)?;
-        }
+        if meta.file_type().is_dir() && !meta.file_type().is_symlink() { fs::remove_dir_all(dst)?; } else { fs::remove_file(dst)?; }
     }
     #[cfg(unix)]
-    std::os::unix::fs::symlink(src, dst)?;
+    { std::os::unix::fs::symlink(src, dst)?; Ok(()) }
     #[cfg(not(unix))]
-    bail!("symlinking {} -> {} is only supported on Unix", dst.display(), src.display());
-    Ok(())
+    bail!("symlinking {} -> {} is only supported on Unix", dst.display(), src.display())
 }
 
 fn resolve_project(ctx: &CliCtx, workspace: Option<&Path>, fallback: &str) -> String {
-    ctx.project
-        .clone()
-        .or_else(|| workspace.and_then(|w| w.file_name()).and_then(|s| s.to_str()).map(ToOwned::to_owned))
+    ctx.project.clone().or_else(|| workspace.and_then(|w| w.file_name()).and_then(|s| s.to_str()).map(ToOwned::to_owned))
         .unwrap_or_else(|| fallback.to_string())
 }
 
@@ -228,20 +197,10 @@ pub fn cmd_cache_mount(ctx: &CliCtx, args: CacheMountArgs) -> Result<()> {
     let project = resolve_project(ctx, canon_ws.as_deref(), &args.name);
 
     let req = MountRequest {
-        project,
-        pod_id: args.pod_id.clone(),
-        tree_id: args.tree_id.clone(),
-        cache_name: Some(args.name.clone()),
-        ancestors,
-        extra_lower_trees: args.extra_lower.clone(),
-        from_state: args.from_state.clone(),
-        remote_url: args.peer.clone(),
-        s3_url: args.s3.clone(),
-        mode: args.mode.clone(),
-        toolchain: args.toolchain.clone(),
-        key,
-        exact_key: args.exact_key,
-        ..MountRequest::default()
+        project, pod_id: args.pod_id.clone(), tree_id: args.tree_id.clone(), cache_name: Some(args.name.clone()),
+        ancestors, extra_lower_trees: args.extra_lower.clone(), from_state: args.from_state.clone(),
+        remote_url: args.peer.clone(), s3_url: args.s3.clone(), mode: args.mode.clone(),
+        toolchain: args.toolchain.clone(), key, exact_key: args.exact_key, ..MountRequest::default()
     };
 
     let rep = match node_mount(&args.socket, &req) {
@@ -389,17 +348,9 @@ pub fn cmd_cache_publish(ctx: &CliCtx, args: CachePublishArgs) -> Result<()> {
 
     let now = now_unix();
     let entry = layr_cache::CacheEntryRecord {
-        commit_oid: commit_oid.clone(),
-        cache_name: args.name.clone(),
-        os: plat.os,
-        arch: plat.arch,
-        toolchain: plat.toolchain,
-        format: fmt.clone(),
-        tree_id,
-        baseline_mtime: baseline,
-        bytes: total_bytes,
-        created_at: now,
-        last_used_at: now,
+        commit_oid: commit_oid.clone(), cache_name: args.name.clone(), os: plat.os, arch: plat.arch,
+        toolchain: plat.toolchain, format: fmt.clone(), tree_id, baseline_mtime: baseline,
+        bytes: total_bytes, created_at: now, last_used_at: now,
     };
     CacheManager::record_entry(&repo, &entry)?;
 
@@ -407,13 +358,8 @@ pub fn cmd_cache_publish(ctx: &CliCtx, args: CachePublishArgs) -> Result<()> {
     if let Some(ref peer_url) = args.peer {
         let mut rcfg = repo.load_repo_config()?;
         rcfg.remotes.insert("peer".to_string(), RemotePolicyConfig {
-            url: peer_url.clone(),
-            priority: 10,
-            sync: SyncMode::Manual,
-            layers: vec!["main".to_string()],
-            caches: CacheSyncPolicy::Auto,
-            peer_id: None,
-            auth_token: None,
+            url: peer_url.clone(), priority: 10, sync: SyncMode::Manual, layers: vec!["main".to_string()],
+            caches: CacheSyncPolicy::Auto, peer_id: None, auth_token: None,
         });
         repo.save_repo_config(&rcfg)?;
 
@@ -425,10 +371,7 @@ pub fn cmd_cache_publish(ctx: &CliCtx, args: CachePublishArgs) -> Result<()> {
                 Ok(_) => { pushed = true; last_err = None; break; }
                 Err(e) => {
                     last_err = Some(e);
-                    if attempt < max_attempts {
-                        let backoff = (attempt as u64 * 5).min(30);
-                        std::thread::sleep(Duration::from_secs(backoff));
-                    }
+                    if attempt < max_attempts { std::thread::sleep(Duration::from_secs((attempt as u64 * 5).min(30))); }
                 }
             }
         }

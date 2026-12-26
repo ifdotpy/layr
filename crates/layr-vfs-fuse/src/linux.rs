@@ -80,86 +80,42 @@ pub fn fuse_direct_io_mmap_available() -> bool {
     layr_objects::fsutil::linux_kernel_at_least(6, 6)
 }
 
-/// Check whether Linux FUSE-over-`io_uring` is enabled in the kernel
-/// (`/sys/module/fuse/parameters/enable_uring == "Y"`) and `io_uring_setup(2)` is permitted
-/// in the current process/container.
-pub fn fuse_uring_available() -> bool {
-    let enabled = fs::read_to_string("/sys/module/fuse/parameters/enable_uring")
-        .map(|s| {
-            let trimmed = s.trim();
-            trimmed == "Y" || trimmed == "1"
-        })
-        .unwrap_or(false);
-    if !enabled {
-        return false;
-    }
+fn fuse_uring_available_flag() -> bool {
+    fs::read_to_string("/sys/module/fuse/parameters/enable_uring")
+        .is_ok_and(|s| matches!(s.trim(), "Y" | "1"))
+}
 
-    // Probe `io_uring_setup(2)` so seccomp/restricted containers fall back cleanly to `/dev/fuse`
-    // BEFORE negotiating `FUSE_OVER_IO_URING` in `FUSE_INIT`.
-    // `struct io_uring_params` is 120 bytes (15 x u64, 8-byte aligned).
+/// Check whether Linux FUSE-over-`io_uring` is enabled in the kernel and `io_uring_setup(2)` is permitted.
+pub fn fuse_uring_available() -> bool {
+    if !fuse_uring_available_flag() { return false; }
     let mut params = [0u64; 15];
     // SAFETY: valid zeroed 120-byte `io_uring_params` struct passed to `io_uring_setup`.
     let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, 2u32, params.as_mut_ptr()) } as i32;
-    if fd >= 0 {
-        // SAFETY: `fd` is a freshly created valid io_uring descriptor owned by this probe.
-        unsafe {
-            libc::close(fd);
-        }
-        true
-    } else {
-        false
-    }
+    if fd >= 0 { unsafe { libc::close(fd); } true } else { false }
 }
 
 /// Determine whether FUSE3 mounts should attempt `allow_other` + `default_permissions`.
-///
-/// Precedence:
-/// 1. `LAYR_FUSE_ALLOW_OTHER`: `"0"`/`"false"` -> `false`, `"1"`/`"true"` -> `true`.
-/// 2. Running as root (`geteuid() == 0`) -> `true`.
-/// 3. `/etc/fuse.conf` containing an uncommented `user_allow_other` directive -> `true`.
 fn fuse_allow_other_enabled() -> bool {
     if let Ok(val) = std::env::var("LAYR_FUSE_ALLOW_OTHER") {
-        let trimmed = val.trim();
-        if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
-            return false;
-        }
-        if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
-            return true;
-        }
+        let t = val.trim();
+        if t == "0" || t.eq_ignore_ascii_case("false") { return false; }
+        if t == "1" || t.eq_ignore_ascii_case("true") { return true; }
     }
-    // SAFETY: `geteuid` is a thread-safe POSIX syscall taking no pointer arguments.
-    if unsafe { libc::geteuid() == 0 } {
-        return true;
-    }
-    fs::read_to_string("/etc/fuse.conf")
-        .map(|content| parse_fuse_conf_allow_other(&content))
-        .unwrap_or(false)
+    if unsafe { libc::geteuid() == 0 } { return true; }
+    fs::read_to_string("/etc/fuse.conf").is_ok_and(|c| parse_fuse_conf_allow_other(&c))
 }
 
 fn build_fuser_config(name: &str, allow_other: bool) -> FuserConfig {
     let mut fuser_cfg = FuserConfig::default();
-    fuser_cfg.acl = if allow_other {
-        SessionACL::All
-    } else {
-        SessionACL::Owner
-    };
-    let n_threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 8))
-        .unwrap_or(2);
-    fuser_cfg.n_threads = Some(n_threads);
+    fuser_cfg.acl = if allow_other { SessionACL::All } else { SessionACL::Owner };
+    fuser_cfg.n_threads = Some(std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8)));
     fuser_cfg.clone_fd = true;
-    let mut mount_options = vec![
+    fuser_cfg.mount_options = vec![
         MountOption::FSName(format!("layr:{name}")),
         MountOption::Subtype("layrfs".to_string()),
-        MountOption::RW,
-        MountOption::NoDev,
-        MountOption::NoSuid,
-        MountOption::NoAtime,
+        MountOption::RW, MountOption::NoDev, MountOption::NoSuid, MountOption::NoAtime,
     ];
-    if allow_other {
-        mount_options.push(MountOption::DefaultPermissions);
-    }
-    fuser_cfg.mount_options = mount_options;
+    if allow_other { fuser_cfg.mount_options.push(MountOption::DefaultPermissions); }
     fuser_cfg
 }
 
@@ -230,18 +186,7 @@ fn unix_to_system_time(secs: i64, nsec: u32) -> SystemTime {
 }
 
 fn system_time_to_unix(t: SystemTime) -> (i64, u32) {
-    match t.duration_since(UNIX_EPOCH) {
-        Ok(d) => (d.as_secs().min(i64::MAX as u64) as i64, d.subsec_nanos()),
-        Err(e) => {
-            let d = e.duration();
-            let secs = d.as_secs().min(i64::MAX as u64) as i64;
-            if d.subsec_nanos() == 0 {
-                (-secs, 0)
-            } else {
-                (-secs - 1, 1_000_000_000 - d.subsec_nanos())
-            }
-        }
-    }
+    layr_objects::fsutil::time_parts(t)
 }
 
 #[derive(Clone, Debug)]
@@ -737,44 +682,18 @@ impl Filesystem for LayrFuseFs {
         }
     }
 
-    fn flush(
-        &self,
-        _req: &Request,
-        _ino: INodeNo,
-        _fh: FileHandle,
-        _lock_owner: LockOwner,
-        reply: ReplyEmpty,
-    ) {
+    fn flush(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _lock_owner: LockOwner, reply: ReplyEmpty) {
         // Returning ENOSYS instructs Linux FUSE to set `fc->no_flush = 1` and return 0 on close(2).
         reply.error(Errno::ENOSYS);
     }
 
-    fn release(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        fh: FileHandle,
-        _flags: OpenFlags,
-        _lock_owner: Option<LockOwner>,
-        _flush: bool,
-        reply: ReplyEmpty,
-    ) {
+    fn release(&self, _req: &Request, ino: INodeNo, fh: FileHandle, _flags: OpenFlags, _lock_owner: Option<LockOwner>, _flush: bool, reply: ReplyEmpty) {
         if fh.0 == 1 { self.vfs.release_writable_open(ino.0); }
         reply.ok();
     }
 
-    fn fsync(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        _fh: FileHandle,
-        datasync: bool,
-        reply: ReplyEmpty,
-    ) {
-        match self.vfs.sync_inode(ino.0, datasync) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(vfs_err_to_errno(e)),
-        }
+    fn fsync(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, datasync: bool, reply: ReplyEmpty) {
+        Self::send_empty(self.vfs.sync_inode(ino.0, datasync), reply);
     }
 
     /// Returns `ENOSYS` when `FUSE_NO_OPENDIR_SUPPORT` was negotiated so the kernel
@@ -783,70 +702,31 @@ impl Filesystem for LayrFuseFs {
         if self.negotiated_no_opendir.load(Ordering::Acquire) {
             reply.error(Errno::ENOSYS);
         } else {
-            reply.opened(
-                FileHandle(0),
-                FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE,
-            );
+            reply.opened(FileHandle(0), FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE);
         }
     }
 
-    fn readdir(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        _fh: FileHandle,
-        offset: u64,
-        mut reply: ReplyDirectory,
-    ) {
+    fn readdir(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
         let dir_ino = ino.0;
-        let (cursor_id, start_idx, snapshot, from_cache) =
-            match self.load_dir_snapshot(dir_ino, offset) {
-                Ok(Some(v)) => v,
-                Ok(None) => {
-                    reply.ok();
-                    return;
-                }
-                Err(e) => {
-                    reply.error(e);
-                    return;
-                }
-            };
-
+        let (cursor_id, start_idx, snapshot, from_cache) = match self.load_dir_snapshot(dir_ino, offset) {
+            Ok(Some(v)) => v,
+            Ok(None) => { reply.ok(); return; }
+            Err(e) => { reply.error(e); return; }
+        };
         let total_len = 2usize.saturating_add(snapshot.entries.len());
         let mut finished = true;
-
         for idx in start_idx..total_len {
-            let next_off = if idx + 1 >= total_len {
-                EOF_OFFSET
-            } else {
-                encode_dir_offset(cursor_id, (idx + 1) as u32)
-            };
-
+            let next_off = if idx + 1 >= total_len { EOF_OFFSET } else { encode_dir_offset(cursor_id, (idx + 1) as u32) };
             let full = match idx {
                 0 => reply.add(INodeNo(dir_ino), next_off, FuseFileType::Directory, "."),
-                1 => reply.add(
-                    INodeNo(snapshot.parent_ino),
-                    next_off,
-                    FuseFileType::Directory,
-                    "..",
-                ),
+                1 => reply.add(INodeNo(snapshot.parent_ino), next_off, FuseFileType::Directory, ".."),
                 _ => {
                     let entry = &snapshot.entries[idx - 2];
-                    reply.add(
-                        INodeNo(entry.ino),
-                        next_off,
-                        to_fuse_file_type(entry.kind),
-                        &entry.name,
-                    )
+                    reply.add(INodeNo(entry.ino), next_off, to_fuse_file_type(entry.kind), &entry.name)
                 }
             };
-
-            if full {
-                finished = false;
-                break;
-            }
+            if full { finished = false; break; }
         }
-
         self.finish_dir_cursor(dir_ino, cursor_id, finished, from_cache, snapshot);
         reply.ok();
     }
@@ -903,106 +783,27 @@ impl Filesystem for LayrFuseFs {
         reply.ok();
     }
 
-    fn releasedir(
-        &self,
-        _req: &Request,
-        _ino: INodeNo,
-        _fh: FileHandle,
-        _flags: OpenFlags,
-        reply: ReplyEmpty,
-    ) {
-        reply.ok();
-    }
-
-    fn fsyncdir(
-        &self,
-        _req: &Request,
-        _ino: INodeNo,
-        _fh: FileHandle,
-        _datasync: bool,
-        reply: ReplyEmpty,
-    ) {
-        match self.vfs.sync_journal() {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(vfs_err_to_errno(e)),
-        }
-    }
-
+    fn releasedir(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _flags: OpenFlags, reply: ReplyEmpty) { reply.ok(); }
+    fn fsyncdir(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _datasync: bool, reply: ReplyEmpty) { Self::send_empty(self.vfs.sync_journal(), reply); }
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
         match self.vfs.statfs() {
-            Ok(st) => reply.statfs(
-                st.blocks, st.bfree, st.bavail, st.files, st.ffree, st.bsize, st.namelen, st.frsize,
-            ),
+            Ok(st) => reply.statfs(st.blocks, st.bfree, st.bavail, st.files, st.ffree, st.bsize, st.namelen, st.frsize),
             Err(e) => reply.error(vfs_err_to_errno(e)),
         }
     }
+    fn setxattr(&self, _req: &Request, _ino: INodeNo, _name: &OsStr, _value: &[u8], _flags: i32, _position: u32, reply: ReplyEmpty) { reply.error(Errno::ENOSYS); }
+    fn getxattr(&self, _req: &Request, _ino: INodeNo, _name: &OsStr, _size: u32, reply: ReplyXattr) { reply.error(Errno::ENOSYS); }
+    fn listxattr(&self, _req: &Request, _ino: INodeNo, _size: u32, reply: ReplyXattr) { reply.error(Errno::ENOSYS); }
+    fn removexattr(&self, _req: &Request, _ino: INodeNo, _name: &OsStr, reply: ReplyEmpty) { reply.error(Errno::ENOSYS); }
+    fn access(&self, _req: &Request, _ino: INodeNo, _mask: AccessFlags, reply: ReplyEmpty) { reply.error(Errno::ENOSYS); }
 
-    fn setxattr(
-        &self,
-        _req: &Request,
-        _ino: INodeNo,
-        _name: &OsStr,
-        _value: &[u8],
-        _flags: i32,
-        _position: u32,
-        reply: ReplyEmpty,
-    ) {
-        reply.error(Errno::ENOSYS);
-    }
-
-    fn getxattr(
-        &self,
-        _req: &Request,
-        _ino: INodeNo,
-        _name: &OsStr,
-        _size: u32,
-        reply: ReplyXattr,
-    ) {
-        // Returning ENOSYS cleanly disables repeated kernel xattr lookups (e.g. security.capability).
-        reply.error(Errno::ENOSYS);
-    }
-
-    fn listxattr(&self, _req: &Request, _ino: INodeNo, _size: u32, reply: ReplyXattr) {
-        reply.error(Errno::ENOSYS);
-    }
-
-    fn removexattr(&self, _req: &Request, _ino: INodeNo, _name: &OsStr, reply: ReplyEmpty) {
-        reply.error(Errno::ENOSYS);
-    }
-
-    fn access(&self, _req: &Request, _ino: INodeNo, _mask: AccessFlags, reply: ReplyEmpty) {
-        reply.error(Errno::ENOSYS);
-    }
-
-    fn create(
-        &self,
-        _req: &Request,
-        parent: INodeNo,
-        name: &OsStr,
-        mode: u32,
-        _umask: u32,
-        flags: i32,
-        reply: ReplyCreate,
-    ) {
-        let name = match os_str_to_str(name) {
-            Ok(s) => s,
-            Err(e) => {
-                reply.error(e);
-                return;
-            }
-        };
+    fn create(&self, _req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, flags: i32, reply: ReplyCreate) {
+        let name = match os_str_to_str(name) { Ok(s) => s, Err(e) => { reply.error(e); return; } };
         match self.vfs.create(parent.0, name, mode & 0o7777) {
             Ok(attr) => {
                 let writable = (flags & libc::O_ACCMODE) != libc::O_RDONLY;
                 if writable { self.vfs.mark_ino_dirty_for_open(attr.ino); }
-                let fuse_attr = self.to_fuse_attr(&attr);
-                reply.created(
-                    &self.attr_ttl,
-                    &fuse_attr,
-                    Generation(attr.generation),
-                    FileHandle(u64::from(writable)),
-                    Self::file_open_flags(flags),
-                );
+                reply.created(&self.attr_ttl, &self.to_fuse_attr(&attr), Generation(attr.generation), FileHandle(u64::from(writable)), Self::file_open_flags(flags));
             }
             Err(e) => reply.error(vfs_err_to_errno(e)),
         }
@@ -1113,36 +914,21 @@ impl FuseHub {
             return Err(anyhow!("line '{name}' is already mounted"));
         }
         let want_uring = cfg.use_uring && fuse_uring_available();
-        fuser::set_uring(if want_uring { URING_PAYLOAD_SIZE } else { 0 });
-
-        let mut mount_cfg = cfg.clone();
-        mount_cfg.allow_other = try_allow_other;
-        let fuser_cfg = build_fuser_config(&name, try_allow_other);
-        let fs_adapter = LayrFuseFs::new(vfs.clone(), mount_cfg, want_uring);
-        let session = match Session::new(fs_adapter, &cfg.mount_point, &fuser_cfg) {
+        let make_session = |allow_other: bool| {
+            fuser::set_uring(if want_uring { URING_PAYLOAD_SIZE } else { 0 });
+            let mut mcfg = cfg.clone();
+            mcfg.allow_other = allow_other;
+            Session::new(LayrFuseFs::new(vfs.clone(), mcfg, want_uring), &cfg.mount_point, &build_fuser_config(&name, allow_other))
+        };
+        let session = match make_session(try_allow_other) {
             Ok(session) => session,
             Err(err) if try_allow_other && is_permission_denied(&err) => {
-                // Graceful fallback for unprivileged hosts without `user_allow_other`:
-                // retry cleanly without `allow_other` / `default_permissions`.
-                fuser::set_uring(if want_uring { URING_PAYLOAD_SIZE } else { 0 });
-                let mut fallback_cfg = cfg.clone();
-                fallback_cfg.allow_other = false;
-                let fallback_fuser_cfg = build_fuser_config(&name, false);
-                let fallback_adapter = LayrFuseFs::new(vfs.clone(), fallback_cfg, want_uring);
-                Session::new(fallback_adapter, &cfg.mount_point, &fallback_fuser_cfg)
-                    .with_context(|| {
-                        format!(
-                            "failed to mount FUSE line '{name}' at {} (fallback without allow_other after: {err})",
-                            cfg.mount_point.display()
-                        )
-                    })?
+                // Graceful fallback for unprivileged hosts without `user_allow_other`.
+                make_session(false).with_context(|| format!(
+                    "failed to mount FUSE line '{name}' at {} (fallback without allow_other after: {err})", cfg.mount_point.display()
+                ))?
             }
-            Err(err) => {
-                return Err(anyhow::Error::from(err).context(format!(
-                    "failed to mount FUSE line '{name}' at {}",
-                    cfg.mount_point.display()
-                )));
-            }
+            Err(err) => return Err(anyhow::Error::from(err).context(format!("failed to mount FUSE line '{name}' at {}", cfg.mount_point.display()))),
         };
         let notifier = session.notifier();
         let mut bg = session.spawn().with_context(|| {

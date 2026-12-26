@@ -95,14 +95,7 @@ fn dev_and_ctime(m: &Metadata) -> Option<(u64, Stamp)> {
 }
 
 fn read_regular_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut f = opts.open(path)?;
+    let mut f = layr_objects::fsutil::open_nofollow(path, false, false)?;
     if !f.metadata()?.is_file() { return Err(std::io::Error::from(ErrorKind::InvalidInput)); }
     let mut buf = Vec::new();
     f.read_to_end(&mut buf)?;

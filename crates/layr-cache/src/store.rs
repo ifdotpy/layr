@@ -950,6 +950,34 @@ impl CacheManager {
         Self::restore_for_batch_with_platform(repo, line, name, decl, None, staged, batch)
     }
 
+    /// Prepare an empty cold cache directory (and managed symlink when out-of-workspace) for a
+    /// fresh checkout when the store has zero rows for a non-history adapter, avoiding a toolchain
+    /// probe. Returns `Ok(false)` if either destination or native cache dir already exists so the
+    /// caller falls through to normal preservation and toolchain checks.
+    pub fn prepare_cold_managed_dir(
+        repo: &Repo, scope: &str, root: &Path, name: &str, decl: &CacheDecl,
+    ) -> Result<bool> {
+        let physical = adapter_for_name(&decl.adapter).in_workspace();
+        Repo::validate_workspace_rel_path(root, &decl.path)?;
+        let work_path = root.join(&decl.path);
+        let native_dir = if physical {
+            Self::declared_dir(repo, root, Some(scope), name, decl)?
+        } else {
+            let dir = cache_native_dir(&repo.project_dir, scope, name, &decl.path);
+            validate_cache_dir(repo, &dir)?;
+            dir
+        };
+        if !matches!(work_path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            || !matches!(native_dir.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(false);
+        }
+        layr_objects::cost::inc(layr_objects::cost::Cost::CacheMiss);
+        fs::create_dir_all(&native_dir)?;
+        if !physical { install_managed_symlink(&native_dir, &work_path)?; }
+        Ok(true)
+    }
+
     pub fn restore_for_batch_with_platform(repo: &Repo, line: &LineRecord, name: &str, decl: &CacheDecl,
         platform: Option<&PlatformKey>, staged: &[CacheEntryRecord], batch: &mut RestoreBatch) -> Result<MaterializeReport> {
         let head = line.layer_heads.get("main").ok_or_else(|| anyhow!("line '{}' has no main commit", line.name))?;
@@ -1740,7 +1768,7 @@ pub fn install_git_cache(
         meta.save(&dst)?;
         Ok(Some((batch, meta)))
     })?;
-    if let Some((batch, mut meta)) = committed {
+    if let Some((mut batch, mut meta)) = committed {
         if let Err(err) = batch.lower(root) {
             return Ok(Some(format!("cache installed, but source lowering failed: {err:#}")));
         }
@@ -1808,25 +1836,13 @@ pub(crate) fn probe_unpacked_lock_noncreating(repo: &Repo, tree_hex: &str, share
         return Ok(false);
     }
     let path = unpacked_root.join(format!("{tree_hex}.lock"));
-    match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.into()),
-        Ok(m) if !m.is_file() => return Ok(true),
-        Ok(_) => {}
+    match layr_objects::fsutil::lstat_opt(&path)? {
+        None => return Ok(false),
+        Some(m) if !m.is_file() => return Ok(true),
+        Some(_) => {}
     }
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    if !shared_only { opts.write(true); }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = match opts.open(&path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.into()),
-    };
+    let Some(file) = layr_objects::fsutil::opt_io(layr_objects::fsutil::open_nofollow(&path, !shared_only, false))? else { return Ok(false); };
+    if !file.metadata().is_ok_and(|m| m.is_file()) { return Ok(true); }
     let locked = if shared_only {
         matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock))
     } else {
@@ -2229,33 +2245,7 @@ pub(crate) fn remove_path_any(path: &Path) -> Result<()> {
     }
 }
 
-fn make_tree_removable(root: &Path) {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(m) = fs::symlink_metadata(&d) else { continue };
-        if m.file_type().is_symlink() { continue; }
-        #[cfg(unix)]
-        if m.is_dir() {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mode = m.permissions().mode();
-            if mode & 0o700 != 0o700
-                && let Ok(f) = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(&d)
-            {
-                let _ = f.set_permissions(fs::Permissions::from_mode(mode | 0o700));
-            }
-            if let Ok(rd) = fs::read_dir(&d) { stack.extend(rd.flatten().map(|e| e.path())); }
-        }
-        #[cfg(not(unix))]
-        {
-            let mut perms = m.permissions();
-            if perms.readonly() {
-                perms.set_readonly(false);
-                let _ = fs::set_permissions(&d, perms);
-            }
-            if m.is_dir() && let Ok(rd) = fs::read_dir(&d) { stack.extend(rd.flatten().map(|e| e.path())); }
-        }
-    }
-}
+use layr_objects::reflink::make_tree_removable;
 
 /// Rename a staged link over the old link atomically. Move a physical directory aside
 /// only after staging succeeds, and restore it if publication fails.
@@ -2388,6 +2378,8 @@ pub struct RestoreBatch {
     bumped_links: HashSet<String>,
     /// Evidence `finish` installs in each restored or cold graph.
     stamps: Vec<(PathBuf, CacheOriginMeta)>,
+    /// `(before_key, after_key, mode)` for clean files whose mtime `lower()` changed on a pinned fd.
+    pub lowered_stats: std::collections::HashMap<String, (layr_objects::fsutil::FileStatKey, layr_objects::fsutil::FileStatKey, u32)>,
 }
 
 impl RestoreBatch {
@@ -2470,7 +2462,7 @@ impl RestoreBatch {
                 continue;
             }
             match set_regular_file_mtime(&root_dir, Path::new(p), time, None, None) {
-                Ok(SetMtime::Updated) => {
+                Ok(SetMtime::Updated(_)) => {
                     let at = self.replay.entry(p.clone()).or_insert(time);
                     *at = (*at).max(time);
                     replayed.push(p.as_str());
@@ -2584,8 +2576,8 @@ impl RestoreBatch {
             for p in &ambiguous {
                 self.replay.remove(p);
                 self.fixed.insert(p.clone());
-                let bumped = set_regular_file_mtime(&root_dir, Path::new(p), fresh, None, None)
-                    .with_context(|| format!("cannot bump ambiguous input '{p}'"))? == SetMtime::Updated;
+                let bumped = matches!(set_regular_file_mtime(&root_dir, Path::new(p), fresh, None, None)
+                    .with_context(|| format!("cannot bump ambiguous input '{p}'"))?, SetMtime::Updated(_));
                 self.bumped.insert(p.clone(), bumped.then_some(fresh));
                 for d in ancestors(p) { dirs.insert(d.to_owned(), fresh); }
             }
@@ -2676,7 +2668,7 @@ impl RestoreBatch {
     /// outputs of each graph whose commit has the same file, and newer than the outputs of each
     /// graph whose commit has another. When no time meets both, or a live graph may need the input
     /// newer, it keeps its time.
-    fn lower(&self, root: &Path) -> Result<()> {
+    fn lower(&mut self, root: &Path) -> Result<()> {
         if self.restored.is_empty() { return Ok(()); }
         let Ok(root_dir) = RootDir::open(root) else { return Ok(()) };
         let live = |time: SystemTime| self.live_floor.is_some_and(|ts| time >= UNIX_EPOCH + Duration::from_secs(ts.max(0) as u64));
@@ -2693,6 +2685,7 @@ impl RestoreBatch {
                 &sparse
             }
         };
+        let lowered_rec = std::sync::Mutex::new(Vec::new());
         candidates.par_iter().filter(|(rel, _, _)| !self.fixed.contains(rel)).try_for_each(|(rel, orig_time, pin)| -> Result<()> {
             let p_time = self.replay.get(rel).copied();
             let Some(target) = self.lower_target(rel, p_time, |c| self.diffs.get(c).is_none_or(|d| d.contains(rel))) else { return Ok(()) };
@@ -2701,9 +2694,14 @@ impl RestoreBatch {
                 self.lower.map_or(*orig_time, |ts| UNIX_EPOCH + Duration::from_secs(ts.max(0) as u64))
             } else { *orig_time };
             if live(pre_time) || target >= expected || Repo::validate_workspace_rel_path(root, rel).is_err() { return Ok(()); }
-            set_regular_file_mtime(&root_dir, Path::new(rel), target, Some(expected), pin.as_ref()).with_context(|| format!("cannot keep the time of '{rel}'"))?;
+            if let SetMtime::Updated(Some(pair)) = set_regular_file_mtime(&root_dir, Path::new(rel), target, Some(expected), pin.as_ref())
+                .with_context(|| format!("cannot keep the time of '{rel}'"))?
+            {
+                lowered_rec.lock().unwrap().push((rel.clone(), pair));
+            }
             Ok(())
         })?;
+        self.lowered_stats.extend(lowered_rec.into_inner().unwrap());
         // Lower clean tracked subdirectories deepest-first (never workspace root `""`, so APFS
         // directory birth times used by `Repo::directory_id` remain intact).
         if let Some(clean_dirs) = &self.clean_dirs {
@@ -2840,7 +2838,7 @@ pub fn sync_workspace_source_mtimes_from_git(
 ) -> Result<()> {
     if !root.is_dir() { return Ok(()); }
     let _lock = lock_git_cache(root)?;
-    let batch = plan_git_workspace_mtimes(root, cache, displaced, warm, head, baseline, owed, verify)?;
+    let mut batch = plan_git_workspace_mtimes(root, cache, displaced, warm, head, baseline, owed, verify)?;
     batch.lower(root)
 }
 
@@ -2893,14 +2891,7 @@ fn classify_sources(
                 return meta.modified().map(|t| Some((rel.clone(), t, None))).map_err(|_| rel.clone());
             }
             // Pin stat key from the same O_NOFOLLOW fd whose bytes match `oid` to close TOCTOU.
-            let mut opts = fs::OpenOptions::new();
-            opts.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.custom_flags(libc::O_NOFOLLOW);
-            }
-            let Ok(mut f) = opts.open(&path) else { return Err(rel.clone()); };
+            let Ok(mut f) = layr_objects::fsutil::open_nofollow(&path, false, false) else { return Err(rel.clone()); };
             let Ok(fmeta) = f.metadata() else { return Err(rel.clone()); };
             if !fmeta.is_file() { return Err(rel.clone()); }
             let mut bytes = Vec::new();
@@ -2999,7 +2990,7 @@ fn bump_changed(
             return Ok(());
         }
         match set_regular_file_mtime(root_dir, Path::new(rel), time, None, None) {
-            Ok(SetMtime::Updated | SetMtime::Skipped) => Ok(()),
+            Ok(SetMtime::Updated(_) | SetMtime::Skipped) => Ok(()),
             Ok(SetMtime::Symlink) => { links.lock().unwrap().push(rel.as_str()); Ok(()) }
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => { unbumpable.lock().unwrap().insert(rel.clone()); Ok(()) }
             Err(e) => Err(e).with_context(|| format!("cannot mark changed input '{rel}' newer than cached outputs")),
@@ -3013,7 +3004,7 @@ fn bump_changed(
             .filter(|t| is_source(t) && Repo::validate_workspace_rel_path(root, t).is_ok());
         let res = target.as_ref().map(|t| set_regular_file_mtime(root_dir, Path::new(t), time, None, None));
         match (target, res) {
-            (Some(t), Some(Ok(SetMtime::Updated))) => { bumped_links.insert(rel.to_owned()); targets.push(t); }
+            (Some(t), Some(Ok(SetMtime::Updated(_)))) => { bumped_links.insert(rel.to_owned()); targets.push(t); }
             (Some(t), Some(Err(e))) if e.kind() != std::io::ErrorKind::InvalidInput => {
                 return Err(e).with_context(|| format!("cannot mark '{t}' newer than cached outputs"));
             }
@@ -3042,9 +3033,9 @@ fn bump_dirs(root_dir: &RootDir, dirs: BTreeMap<String, SystemTime>) -> Result<(
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum SetMtime {
-    Updated,
+    Updated(Option<(layr_objects::fsutil::FileStatKey, layr_objects::fsutil::FileStatKey, u32)>),
     Skipped,
     Symlink,
 }
@@ -3216,15 +3207,22 @@ fn set_regular_file_mtime(
     if let Some(pin) = pin && layr_objects::fsutil::FileStatKey::of(&meta) != *pin { return Ok(SetMtime::Skipped); }
     let current = meta.modified()?;
     let Some(expected) = expected else {
-        if current >= target { return Ok(SetMtime::Updated); }
+        if current >= target { return Ok(SetMtime::Updated(None)); }
         file.set_modified(target)?;
         if file.metadata()?.modified()? < target {
             return Err(std::io::Error::other("filesystem did not retain the required modification time"));
         }
-        return Ok(SetMtime::Updated);
+        return Ok(SetMtime::Updated(None));
     };
     if current != expected || target >= expected || file.set_modified(target).is_err() { return Ok(SetMtime::Skipped); }
-    if file.metadata()?.modified()? == target { return Ok(SetMtime::Updated); }
+    let after = file.metadata()?;
+    if after.modified()? == target {
+        #[cfg(unix)]
+        let mode = { use std::os::unix::fs::PermissionsExt; after.permissions().mode() & 0o777 };
+        #[cfg(not(unix))]
+        let mode = 0o644;
+        return Ok(SetMtime::Updated(Some((layr_objects::fsutil::FileStatKey::of(&meta), layr_objects::fsutil::FileStatKey::of(&after), mode))));
+    }
     file.set_modified(expected)?;
     if file.metadata()?.modified()? != expected {
         return Err(std::io::Error::other("filesystem did not keep the modification time it had"));

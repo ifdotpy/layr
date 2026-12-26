@@ -3,6 +3,7 @@ pub mod conflict;
 pub mod db;
 mod flat_tree;
 pub mod git;
+mod git_index;
 pub mod git_migrate;
 mod git_store;
 pub use git_store::resolve_line_git_dir;
@@ -3796,7 +3797,10 @@ url = "git://example.com/repo.git"
         }).unwrap();
         assert_eq!(rows("feat"), 1);
         let feat = repo.line_new_with_options("feat", None, None, true).unwrap();
-        assert_eq!(rows("feat"), 0, "creating a line must drop rows of an earlier line with its name");
+        let stale: i64 = repo.db.read(|c| Ok(c.query_row(
+            "SELECT count(*) FROM stat_cache WHERE line_name = 'feat' AND git_oid = 'deadbeef'", [], |r| r.get(0),
+        )?)).unwrap();
+        assert_eq!(stale, 0, "creating a line must drop rows of an earlier line with its name");
 
         // Closing the line drops the rows its scans stored.
         if let Some(dev) = crate::stat_cache::trusted_device(Path::new(&feat.path)) {

@@ -146,68 +146,40 @@ pub fn debug_freeze_with_managed(
     });
 
     let body = DebugSnapshotBody {
-        schema: 1,
-        project: spec.project.clone(),
-        pod_id: spec.pod_id.clone(),
-        command: spec.command.clone(),
-        exit_code: spec.exit_code,
-        git_head,
-        notes: spec.notes.clone(),
-        overlay_tree_id: overlay_tree_id.clone(),
-        capture_tree_id: capture_tree_id.clone(),
-        total_bytes,
-        file_count,
-        created_at: now_unix(),
+        schema: 1, project: spec.project.clone(), pod_id: spec.pod_id.clone(), command: spec.command.clone(),
+        exit_code: spec.exit_code, git_head, notes: spec.notes.clone(),
+        overlay_tree_id: overlay_tree_id.clone(), capture_tree_id: capture_tree_id.clone(),
+        total_bytes, file_count, created_at: now_unix(),
     };
-
-    let canonical = serde_json::to_vec(&body)?;
-    let signature = cfg.peer.sign_bytes(&canonical)?;
+    let signature = cfg.peer.sign_bytes(&serde_json::to_vec(&body)?)?;
     let manifest = DebugSnapshotManifest {
-        body,
-        signer_peer_id: cfg.peer.id.clone(),
-        signer_pub_b64: cfg.peer.sign_public_b64.clone(),
-        signature,
+        body, signer_peer_id: cfg.peer.id.clone(), signer_pub_b64: cfg.peer.sign_public_b64.clone(), signature,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
     let state_oid = pool.put_blob(&manifest_bytes)?;
     let state_id = state_oid.to_hex();
 
-    // Also persist locally and in `layr-cache-0` action cache for 1-command lookup by `state_id`.
     let local_dir = layr_home.join("debug_snapshots");
     fs::create_dir_all(&local_dir)?;
     fs::write(local_dir.join(format!("{state_id}.json")), &manifest_bytes)?;
-
     if let Some(ref remote_url) = spec.remote_url
-        && let Some(client) = crate::block_store::peer_client_from_cfg(&cfg, remote_url, Some(std::time::Duration::from_secs(30))).ok().flatten() {
-            let key = format!("debug-snap:{state_id}");
-            let _ = client.put_action_blocking(&spec.project, &key, &state_oid, &manifest_bytes);
-        }
+        && let Some(client) = crate::block_store::peer_client_from_cfg(&cfg, remote_url, Some(std::time::Duration::from_secs(30))).ok().flatten()
+    {
+        let _ = client.put_action_blocking(&spec.project, &format!("debug-snap:{state_id}"), &state_oid, &manifest_bytes);
+    }
 
-    Ok(DebugFreezeReport {
-        state_id,
-        overlay_tree_id,
-        capture_tree_id,
-        total_bytes,
-        file_count,
-        elapsed_ms: t0.elapsed().as_millis() as u64,
-    })
+    Ok(DebugFreezeReport { state_id, overlay_tree_id, capture_tree_id, total_bytes, file_count, elapsed_ms: t0.elapsed().as_millis() as u64 })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn debug_restore(
-    layr_home: &Path,
-    pool: &ObjectPool,
-    project: &str,
-    state_id: &str,
-    out_dir: &Path,
-    remote_url: Option<&str>,
-    node_socket: Option<&Path>,
-    use_mount: bool,
+    layr_home: &Path, pool: &ObjectPool, project: &str, state_id: &str, out_dir: &Path,
+    remote_url: Option<&str>, node_socket: Option<&Path>, use_mount: bool,
 ) -> Result<DebugRestoreReport> {
     let t0 = Instant::now();
     let cfg = GlobalConfig::load_or_init(layr_home)?;
     let client = remote_url.and_then(|u| crate::block_store::peer_client_from_cfg(&cfg, u, Some(std::time::Duration::from_secs(30))).ok().flatten());
 
-    // 1. Load DebugSnapshotManifest from local cache, local pool, or remote peer.
     let local_file = layr_home.join("debug_snapshots").join(format!("{state_id}.json"));
     let manifest_bytes = if local_file.is_file() {
         fs::read(&local_file)?
@@ -215,11 +187,8 @@ pub fn debug_restore(
         if pool.has_blob(&oid) {
             pool.get_blob(&oid)?
         } else if let Some(ref c) = client {
-            let key = format!("debug-snap:{state_id}");
-            let (_, bytes) = c
-                .get_action_blocking(project, &key)?
-                .ok_or_else(|| anyhow!("debug snapshot '{state_id}' not found on remote peer"))?;
-            bytes
+            c.get_action_blocking(project, &format!("debug-snap:{state_id}"))?
+                .ok_or_else(|| anyhow!("debug snapshot '{state_id}' not found on remote peer"))?.1
         } else {
             bail!("debug snapshot '{state_id}' not found locally and no --remote specified");
         }
@@ -227,92 +196,45 @@ pub fn debug_restore(
         bail!("invalid state_id '{state_id}'");
     };
 
-    let manifest: DebugSnapshotManifest = serde_json::from_slice(&manifest_bytes)
-        .context("decode DebugSnapshotManifest JSON")?;
-
-    // 2. Verify Ed25519 signature!
-    let canonical = serde_json::to_vec(&manifest.body)?;
-    let sig_ok = verify_peer_signature(&manifest.signer_pub_b64, &canonical, &manifest.signature)?;
-    if !sig_ok {
+    let manifest: DebugSnapshotManifest = serde_json::from_slice(&manifest_bytes).context("decode DebugSnapshotManifest JSON")?;
+    if !verify_peer_signature(&manifest.signer_pub_b64, &serde_json::to_vec(&manifest.body)?, &manifest.signature)? {
         bail!("Ed25519 signature verification FAILED for debug snapshot {state_id}");
     }
 
     fs::create_dir_all(out_dir)?;
-    fs::write(
-        out_dir.join("DEBUG_META.json"),
-        serde_json::to_vec_pretty(&manifest)?,
-    )?;
+    fs::write(out_dir.join("DEBUG_META.json"), serde_json::to_vec_pretty(&manifest)?)?;
 
-    let mut mounted_path: Option<String> = None;
-    let mut extracted_files: u64 = 0;
-
-    let tree_hex = manifest
-        .body
-        .overlay_tree_id
-        .as_deref()
-        .or(manifest.body.capture_tree_id.as_deref());
-
-    if let Some(tree_hex) = tree_hex {
-        if use_mount
-            && let Some(sock) = node_socket
-                && sock.exists() {
-                    let mrep = node_mount(
-                        sock,
-                        &MountRequest {
-                            project: project.to_string(),
-                            pod_id: format!("debug-{}", &state_id[..12.min(state_id.len())]),
-                            tree_id: Some(tree_hex.to_string()),
-                            remote_url: remote_url.map(ToOwned::to_owned),
-                            mode: "overlay".to_string(),
-                            ..MountRequest::default()
-                        },
-                    )?;
-                    let link = out_dir.join("state");
-                    let _ = fs::remove_file(&link);
-                    #[cfg(unix)]
-                    std::os::unix::fs::symlink(&mrep.merged_path, &link)?;
-                    mounted_path = Some(mrep.merged_path);
-                }
+    let (mut mounted_path, mut extracted_files) = (None, 0u64);
+    if let Some(tree_hex) = manifest.body.overlay_tree_id.as_deref().or(manifest.body.capture_tree_id.as_deref()) {
+        if use_mount && let Some(sock) = node_socket && sock.exists() {
+            let mrep = node_mount(sock, &MountRequest {
+                project: project.into(), pod_id: format!("debug-{}", &state_id[..12.min(state_id.len())]),
+                tree_id: Some(tree_hex.into()), remote_url: remote_url.map(ToOwned::to_owned),
+                mode: "overlay".into(), ..MountRequest::default()
+            })?;
+            let link = out_dir.join("state");
+            let _ = fs::remove_file(&link);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&mrep.merged_path, &link)?;
+            mounted_path = Some(mrep.merged_path);
+        }
 
         if mounted_path.is_none() {
             let tree_oid = ObjectId::from_hex(tree_hex)?;
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?;
-            let fetcher = match client.clone() {
-                Some(c) => RemoteChunkFetcher::Peer(c),
-                None => RemoteChunkFetcher::None,
-            };
-
-            let tree_bytes = fetch_blob_with_peer(pool, &tree_oid, client.as_deref(), &rt)?;
-            let tree = Tree::decode(&tree_bytes)?;
-            let img_oid = tree
-                .entries
-                .get(IMAGE_ENTRY_EROFS)
-                .and_then(|e| e.object_id)
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            let fetcher = client.clone().map_or(RemoteChunkFetcher::None, RemoteChunkFetcher::Peer);
+            let tree = Tree::decode(&fetch_blob_with_peer(pool, &tree_oid, client.as_deref(), &rt)?)?;
+            let img_oid = tree.entries.get(IMAGE_ENTRY_EROFS).and_then(|e| e.object_id)
                 .ok_or_else(|| anyhow!("snapshot tree {tree_hex} missing {IMAGE_ENTRY_EROFS}"))?;
-            let man_oid = tree
-                .entries
-                .get(IMAGE_ENTRY_MANIFEST)
-                .and_then(|e| e.object_id)
+            let man_oid = tree.entries.get(IMAGE_ENTRY_MANIFEST).and_then(|e| e.object_id)
                 .ok_or_else(|| anyhow!("snapshot tree {tree_hex} missing {IMAGE_ENTRY_MANIFEST}"))?;
-
-            let man_bytes = fetch_blob_with_peer(pool, &man_oid, client.as_deref(), &rt)?;
-            let img_manifest: BlockImageManifest = serde_json::from_slice(&man_bytes)?;
+            let img_manifest: BlockImageManifest = serde_json::from_slice(&fetch_blob_with_peer(pool, &man_oid, client.as_deref(), &rt)?)?;
             if !pool.has_blob(&img_oid) {
                 let raw = fetch_raw_frame_with_peer(pool, &img_oid, client.as_deref(), &rt)?;
                 pool.put_blob_raw_frame(&img_oid, &raw, false)?;
             }
             let cm = pool.get_chunk_manifest(&img_oid)?;
-            let dev = Arc::new(ChunkedBlockDevice::new(
-                img_manifest.clone(),
-                cm.chunks,
-                pool.clone(),
-                fetcher,
-                rt.handle().clone(),
-                64,
-                Arc::new(ChunkStats::default()),
-            ));
+            let dev = Arc::new(ChunkedBlockDevice::new(img_manifest.clone(), cm.chunks, pool.clone(), fetcher, rt.handle().clone(), 64, Arc::new(ChunkStats::default())));
             let mut full = vec![0u8; img_manifest.total_bytes as usize];
             dev.read_at(0, &mut full)?;
             extracted_files = extract_erofs_bytes(&full, &out_dir.join("state"))?;
@@ -320,13 +242,8 @@ pub fn debug_restore(
     }
 
     Ok(DebugRestoreReport {
-        state_id: state_id.to_string(),
-        out_dir: out_dir.display().to_string(),
-        signature_verified: true,
-        mounted_path,
-        extracted_files,
-        elapsed_ms: t0.elapsed().as_millis() as u64,
-        metadata: manifest.body,
+        state_id: state_id.into(), out_dir: out_dir.display().to_string(), signature_verified: true,
+        mounted_path, extracted_files, elapsed_ms: t0.elapsed().as_millis() as u64, metadata: manifest.body,
     })
 }
 

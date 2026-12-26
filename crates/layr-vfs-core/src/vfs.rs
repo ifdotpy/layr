@@ -1157,15 +1157,18 @@ impl LineVfs {
         self.managed_links.read().unwrap().clone()
     }
 
+    fn lower_root_trees(&self) -> BTreeMap<String, String> {
+        self.layers.read().unwrap().iter().map(|l| (l.name.clone(), match &l.source {
+            LayerSource::GitTree { root_tree, .. } => root_tree.to_hex(),
+            LayerSource::LayrTree { root_tree } | LayerSource::EncryptedTree { root_tree, .. } => root_tree.to_hex(),
+        })).collect()
+    }
+
     /// Atomically sample open state, lower root trees, and whether `rel_path` (or any ancestor
     /// prefix) is dirty on this VFS under `epoch_lock`, returning `None` if closed/freezing.
     pub fn who_else_snapshot(&self, rel_path: &str) -> Option<(BTreeMap<String, String>, bool)> {
         let _eg = self.epoch_lock.read().unwrap();
         if self.lifecycle.load(Ordering::Acquire) != LIFECYCLE_OPEN { return None; }
-        let lower = self.layers.read().unwrap().iter().map(|l| (l.name.clone(), match &l.source {
-            LayerSource::GitTree { root_tree, .. } => root_tree.to_hex(),
-            LayerSource::LayrTree { root_tree } | LayerSource::EncryptedTree { root_tree, .. } => root_tree.to_hex(),
-        })).collect();
         let dirty = {
             let open = self.open_writer_paths();
             let d = self.dirty_paths.read().unwrap();
@@ -1176,18 +1179,14 @@ impl LineVfs {
                 cur = parent;
             }
         };
-        Some((lower, dirty))
+        Some((self.lower_root_trees(), dirty))
     }
 
     /// The root tree of each lower layer, by name, and every path that differs from them, read
     /// together: a base switch replaces both at once.
     pub fn dirty_against_lower(&self) -> (BTreeMap<String, String>, Vec<String>) {
         let _eg = self.epoch_lock.read().unwrap();
-        let lower = self.layers.read().unwrap().iter().map(|l| (l.name.clone(), match &l.source {
-            LayerSource::GitTree { root_tree, .. } => root_tree.to_hex(),
-            LayerSource::LayrTree { root_tree } | LayerSource::EncryptedTree { root_tree, .. } => root_tree.to_hex(),
-        })).collect();
-        (lower, self.dirty_paths())
+        (self.lower_root_trees(), self.dirty_paths())
     }
 
     /// Return the exact sorted list of dirty relative paths in `O(dirty)`.

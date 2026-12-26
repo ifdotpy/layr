@@ -16,11 +16,7 @@ pub fn resolve_line_git_dir(root: &Path) -> Result<PathBuf> {
     } else {
         if !meta.is_file() || meta.len() > 8192 { bail!("invalid gitfile {}", path.display()); }
         use std::io::Read;
-        let mut opts = fs::OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        let file = opts.open(&path)?;
+        let file = layr_objects::fsutil::open_nofollow(&path, false, false)?;
         if !file.metadata()?.is_file() { bail!("invalid gitfile {}", path.display()); }
         let mut raw = String::new();
         file.take(8193).read_to_string(&mut raw)?;
@@ -140,14 +136,22 @@ impl Repo {
         Ok(worktree_heads(dg, None)?.into_iter().map(|(_, head)| head).collect())
     }
 
+    fn list_branch_refs(&self, common: &Path) -> Result<Vec<String>> {
+        if let Some(refs) = git::list_loose_and_packed_refs(common, "refs/heads") {
+            return Ok(refs);
+        }
+        let raw = Self::run_git_stdout("--git-dir", common, &["for-each-ref", "--format=%(refname)", "refs/heads"])?;
+        Ok(raw.lines().map(str::to_owned).collect())
+    }
+
     fn register_worktree(&self, line: &LineRecord, dir: &Path) -> Result<()> {
         let root = Path::new(&line.path);
         let branch = Self::line_attached_ref(line);
         self.check_branch_owner(&branch, None)?;
         let common = self.common_git();
-        let refs = Self::run_git_stdout("--git-dir", &common, &["for-each-ref", "--format=%(refname)", "refs/heads"])?;
+        let refs = self.list_branch_refs(&common)?;
         let mut detached = git::validate_strict_git_ref_name(&branch).is_err();
-        for other in refs.lines().filter(|r| collides(&branch, r)) {
+        for other in refs.iter().filter(|r| collides(&branch, r)) {
             if other.starts_with(&format!("{branch}/")) && self.get_ref("main", other)?.is_some() {
                 detached = true;
             } else { bail!("Git branch {branch} conflicts with existing {other}"); }
@@ -182,6 +186,14 @@ impl Repo {
     }
 
     pub(crate) fn sync_worktree(&self, line: &LineRecord, expected: Option<Option<&str>>, publish: bool) -> Result<()> {
+        self.sync_worktree_with_hints(line, expected, publish, None, None)
+    }
+
+    pub(crate) fn sync_worktree_with_hints(
+        &self, line: &LineRecord, expected: Option<Option<&str>>, publish: bool,
+        stat_hint: Option<&std::collections::HashMap<String, crate::stat_cache::StatEntry>>,
+        tree_hint: Option<&std::collections::BTreeMap<String, crate::repo_merge::GitTreeLeaf>>,
+    ) -> Result<()> {
         let dir = self.registration_path(line)?;
         let root = Path::new(&line.path);
         let fresh = !dir.try_exists()?;
@@ -198,7 +210,10 @@ impl Repo {
         let hook = (line.mount_kind == "fuse")
             .then(|| git::current_live_fsmonitor_hook(&self.home, &self.project, &line.name))
             .flatten();
-        git::sync_index(work, &dir, &line.name, oid.as_ref(), old, Some(&self.common_git()), publish, hook.as_deref())?;
+        let tree_of = |h: &str| self.get_commit(h).ok().flatten().and_then(|c| GitOid::from_hex(&c.tree_id).ok());
+        let verified_prev = old.flatten().and_then(|o| crate::git_index::verified_index_for(&dir, o).map(|(s, strict)| (o, tree_of(o), s, strict)));
+        let new_tree = line.layer_heads.get("main").and_then(|h| tree_of(h));
+        git::sync_index(work, &dir, &line.name, oid.as_ref(), old, Some(&self.common_git()), publish, hook.as_deref(), Some(&self.pool), verified_prev, new_tree, stat_hint, tree_hint)?;
         self.sync_git_dir_remotes(&self.common_git());
         if work != dir { self.sync_git_dir_cache_excludes(root, &dir); }
         Ok(())
@@ -289,7 +304,7 @@ impl Repo {
             if attached { return git::detach_and_delete(&self.common_git(), line.storage_key(), &name, old); }
             git::update_refs(&self.common_git(), [(name.as_str(), None, old)].into_iter())?;
         } else if attached {
-            if git::resolve_git_head_checked(&dir)?.is_some() { bail!("Git branch {name} has a native commit"); }
+            if git::resolve_git_head_checked(&dir, Some(&self.pool), Some(&self.db))?.is_some() { bail!("Git branch {name} has a native commit"); }
             git::set_symbolic_head(&dir, &format!("refs/layr/unborn/{}", line.storage_key()))?;
         }
         Ok(())

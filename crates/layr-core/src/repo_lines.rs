@@ -14,61 +14,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Return `true` only when `idx_path` (and any referenced split-index base) is a valid SHA-1
-/// Git index v2/v3/v4 containing zero gitlink (`0o160000`) entries. On any doubt, returns `false`
-/// so the full reader or Git can resolve the staged gitlinks.
-fn git_index_definitely_has_no_gitlinks(dg: &Path, idx_path: &Path) -> bool {
-    fn check(dg: &Path, path: &Path, allow_split: bool) -> bool {
-        let Ok(data) = fs::read(path) else { return false; };
-        if data.len() < 32 || &data[..4] != b"DIRC" { return false; }
-        let body_end = data.len() - 20;
-        if layr_objects::sha1_digest(&data[..body_end]) != data[body_end..] { return false; }
-        let ver = u32::from_be_bytes(data[4..8].try_into().unwrap());
-        let count = u32::from_be_bytes(data[8..12].try_into().unwrap()) as usize;
-        if !(2..=4).contains(&ver) { return false; }
-        let mut pos = 12usize;
-        for _ in 0..count {
-            let start = pos;
-            if pos + 62 > body_end { return false; }
-            let mode = u32::from_be_bytes(data[pos + 24..pos + 28].try_into().unwrap());
-            // Reject gitlinks (0o160000) and sparse-directory entries (0o040000, which can hide gitlinks).
-            if matches!(mode & 0o170000, 0o160000 | 0o040000) { return false; }
-            let flags = u16::from_be_bytes(data[pos + 60..pos + 62].try_into().unwrap());
-            pos += if ver >= 3 && (flags & 0x4000) != 0 { 64 } else { 62 };
-            if pos > body_end { return false; }
-            if ver == 4 {
-                while pos < body_end && (data[pos] & 0x80) != 0 { pos += 1; }
-                pos += 1;
-                let Some(rel) = memchr::memchr(0, &data[pos.min(body_end)..body_end]) else { return false; };
-                pos += rel + 1;
-            } else {
-                let Some(rel) = memchr::memchr(0, &data[pos..body_end]) else { return false; };
-                pos = start + ((pos + rel - start + 8) & !7);
-            }
-            if pos > body_end { return false; }
-        }
-        while pos + 8 <= body_end {
-            let sig = &data[pos..pos + 4];
-            let elen = u32::from_be_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
-            let payload_start = pos + 8;
-            let Some(next) = payload_start.checked_add(elen).filter(|&e| e <= body_end) else { return false; };
-            if sig == b"link" {
-                if !allow_split || elen < 20 { return false; }
-                let oid = &data[payload_start..payload_start + 20];
-                if oid.iter().any(|&b| b != 0) && !check(dg, &dg.join(format!("sharedindex.{}", hex::encode(oid))), false) {
-                    return false;
-                }
-            } else if !sig[0].is_ascii_uppercase() {
-                // Unknown mandatory/lowercase extension (e.g. `sdir` sparse-index): fall back to Git.
-                return false;
-            }
-            pos = next;
-        }
-        pos == body_end
-    }
-    check(dg, idx_path, true)
-}
-
 impl Repo {
     pub(crate) const LINE_COLS: &'static str =
         "name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, storage_id, is_attached, created_at, write_activity_at,
@@ -107,7 +52,7 @@ impl Repo {
     /// Store a scan's `at` only if the line still has the generation, heads and record the scan
     /// started from, so a slow scan never replaces a newer record or hides a layr write that came
     /// after it, and no workspace operation is half done.
-    pub(crate) fn record_write_activity_tx(tx: &rusqlite::Transaction<'_>, line: &LineRecord, at: WriteActivity) -> Result<()> {
+    pub fn record_write_activity_tx(tx: &rusqlite::Transaction<'_>, line: &LineRecord, at: WriteActivity) -> Result<()> {
         tx.execute("UPDATE lines SET write_activity_at = ?1, write_activity_gen = write_activity_gen + 1 WHERE name = ?2
                     AND write_activity_gen = ?3 AND layer_heads_json = ?4 AND write_activity_at IS ?5 AND pending_from_heads_json IS NULL",
             params![at.to_db(), line.name, line.write_activity_gen, serde_json::to_string(&line.layer_heads)?, line.write_activity.to_db()])?;
@@ -354,8 +299,8 @@ impl Repo {
     /// an older mtime cannot move it. A symlink or file is an occupied destination.
     #[cfg(unix)]
     fn pin_directory(path: &Path) -> Result<Option<(u64, u64, fs::File)>> {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        let dir = match fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(path) {
+        use std::os::unix::fs::MetadataExt;
+        let dir = match layr_objects::fsutil::open_nofollow(path, false, true) {
             Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => bail!("refusing to overwrite occupied destination '{}'", path.display()),
             r => r.with_context(|| format!("cannot open workspace '{}'", path.display()))?,
         };
@@ -410,6 +355,16 @@ impl Repo {
     pub fn create_native_line<T>(&self, name: &str, rev: Option<&str>, attach: Option<&Path>,
         include_private: bool, source: Option<&LineRecord>, prepare: impl FnOnce(&LineRecord) -> Result<T>,
     ) -> Result<(LineRecord, T)> {
+        self.create_native_line_prepared(name, rev, attach, include_private, source, |rec, _| prepare(rec))
+    }
+
+    /// Like [`Self::create_native_line`], additionally accepting a map of `(before_key, after_key, mode)`
+    /// for files whose mtime `prepare` lowered on a pinned fd so settled `stat_cache` seeds stay valid.
+    pub fn create_native_line_prepared<T>(
+        &self, name: &str, rev: Option<&str>, attach: Option<&Path>, include_private: bool,
+        source: Option<&LineRecord>,
+        prepare: impl FnOnce(&LineRecord, &mut std::collections::HashMap<String, (layr_objects::fsutil::FileStatKey, layr_objects::fsutil::FileStatKey, u32)>) -> Result<T>,
+    ) -> Result<(LineRecord, T)> {
         Self::validate_line_name(name)?;
         let _attach_lock = attach.map(|_| self.lock_home_attach()).transpose()?;
         let _locks = self.lock_line_creation(name, source)?;
@@ -455,16 +410,24 @@ impl Repo {
             bail!("refusing to overwrite occupied destination '{}'", path.display());
         }
         let result = (|| {
-            let (kind, summary, original) = if let Some((src, files)) = original {
+            let (kind, summary, original, raw_seeds, main_tree) = if let Some((src, files)) = original {
                 let links = layr_objects::reflink::populate_workspace(Path::new(&src.path), &path, &self.project_dir.join("caches"), None, self.shared_git())?;
-                ("line_fork", format!("fork {} -> {name}", src.name), Some((src, files, links)))
+                ("line_fork", format!("fork {} -> {name}", src.name), Some((src, files, links)), Vec::new(), None)
             } else {
-                self.populate_line(&rec, true)?;
-                ("line_new", format!("create line {name}"), None)
+                let (raw_seeds, main_tree) = self.populate_line(&rec, true)?;
+                ("line_new", format!("create line {name}"), None, raw_seeds, main_tree)
             };
-            self.refresh_line_git_for_record(&rec)?;
+            let seed_map: std::collections::HashMap<String, crate::stat_cache::StatEntry> =
+                raw_seeds.iter().cloned().collect();
+            self.refresh_line_git_for_record_with_hints(&rec, (!seed_map.is_empty()).then_some(&seed_map), main_tree.as_ref())?;
+            // Advance the fs clock before `prepare` so any edit made during `prepare` gets a
+            // newer ctime and fails the post-prepare metadata check below.
+            let pre_prepare_fence = (original.is_none() && work.is_none() && !raw_seeds.is_empty())
+                .then(|| crate::stat_cache::StatFence::read(&path, true))
+                .flatten();
             let restored = work.as_ref().map(|w| self.apply_work_entries(&rec, w)).transpose()?;
-            let prepared = prepare(&rec)?;
+            let mut lowered = std::collections::HashMap::new();
+            let prepared = prepare(&rec, &mut lowered)?;
             // External editors do not take our locks. Verify the copy before publishing it.
             let mut seeds = Vec::new();
             if let Some((src, mut before, links)) = original {
@@ -482,6 +445,22 @@ impl Repo {
                     bail!("input_changed: copied files or staged submodules differ from source");
                 }
                 seeds = found;
+            } else if restored.is_none() && !existing && let Some(pre_fence) = pre_prepare_fence {
+                let post_fence = (!lowered.is_empty()).then(|| crate::stat_cache::StatFence::read(&path, true)).flatten();
+                seeds = raw_seeds.into_iter().filter_map(|(rel, e)| {
+                    if !e.settled(&pre_fence) { return None; }
+                    let candidate = if let Some((before_k, after_k, mode)) = lowered.get(&rel) {
+                        let pf = post_fence?;
+                        let before_e = crate::stat_cache::StatEntry::from_key(before_k.clone(), *mode, String::new());
+                        if !e.matches(&before_e) { return None; }
+                        let updated = crate::stat_cache::StatEntry::from_key(after_k.clone(), *mode, e.git_oid.clone());
+                        if !e.same_inode_identity(&updated) || !updated.settled(&pf) { return None; }
+                        updated
+                    } else { e };
+                    fs::symlink_metadata(path.join(&rel)).ok()
+                        .filter(|m| m.is_file() && candidate.matches(&crate::stat_cache::StatEntry::from_meta(m, String::new())))
+                        .map(|_| (rel, candidate))
+                }).collect();
             }
             if let Some(entries) = restored {
                 let scan = self.work_files_match(&rec, &entries)?.context("input_changed: workspace no longer matches the recorded input")?;
@@ -550,6 +529,13 @@ impl Repo {
     pub(crate) fn check_no_staged_git_index_edits(
         &self, line: &LineRecord, head_oid: Option<&str>, include_stash: bool, require_synced: bool, allow_target: Option<&str>,
     ) -> Result<()> {
+        self.check_no_staged_git_index_edits_with_tree(line, head_oid, include_stash, require_synced, allow_target, None)
+    }
+
+    pub(crate) fn check_no_staged_git_index_edits_with_tree(
+        &self, line: &LineRecord, head_oid: Option<&str>, include_stash: bool, require_synced: bool, allow_target: Option<&str>,
+        known_head_tree: Option<&BTreeMap<String, crate::repo_merge::GitTreeLeaf>>,
+    ) -> Result<()> {
         // Undo of a closed line checks the destination before recreating it.
         if self.shared_git() && !Path::new(&line.path).try_exists()? && self.get_line(&line.name)?.is_none() {
             if self.get_archived_line(&line.name)?.is_some() { bail!("refused undo: archived line '{}' diverged", line.name); }
@@ -572,7 +558,7 @@ impl Repo {
             if !dg.join("index").symlink_metadata().is_ok() { continue; }
             let compare_oid = if require_synced {
                 let synced = crate::git::read_synced_index_head_checked(&dg)?;
-                let git_head = crate::git::resolve_git_head_checked(&dg)?;
+                let git_head = crate::git::resolve_git_head_checked(&dg, Some(&self.pool), Some(&self.db))?;
                 if allow_target.is_some() && git_head.as_deref() == allow_target { allow_target.map(str::to_string) }
                 else if synced.as_deref() == head_oid || git_head.as_deref() == head_oid { head_oid.map(str::to_string) }
                 else if synced.is_some() && synced == git_head { synced }
@@ -580,10 +566,25 @@ impl Repo {
             } else {
                 head_oid.map(str::to_string)
             };
-            if let Some(target) = allow_target
-                && crate::git::clean_git_in(&dg).args(["diff-index", "--cached", "--quiet", target]).status().is_ok_and(|s| s.code() == Some(0))
-            {
+            let decoded = crate::git_index::read_git_index(&dg);
+            let matches_oid = |d: &crate::git_index::DecodedIndex, oid: &str| -> bool {
+                if d.is_clean_verified(&dg, oid) { return true; }
+                let ok = if Some(oid) == head_oid && let Some(tree) = known_head_tree {
+                    crate::git_index::index_matches_tree(d, tree)
+                } else {
+                    self.read_commit_git_entries(oid).is_ok_and(|t| crate::git_index::index_matches_tree(d, &t))
+                };
+                if ok { crate::git_index::note_verified_index(&dg, d.index_sha1, oid); }
+                ok
+            };
+            if let Some(head) = compare_oid.as_deref() && decoded.as_ref().is_some_and(|d| matches_oid(d, head)) {
                 continue;
+            }
+            if let Some(target) = allow_target {
+                if decoded.as_ref().is_some_and(|d| matches_oid(d, target)) { continue; }
+                if crate::git::clean_git_in(&dg).args(["diff-index", "--cached", "--quiet", target]).status().is_ok_and(|s| s.code() == Some(0)) {
+                    continue;
+                }
             }
             if let Some(head) = compare_oid.as_deref() {
                 match crate::git::clean_git_in(&dg).args(["diff-index", "--cached", "--quiet", head]).status() {
@@ -592,6 +593,9 @@ impl Repo {
                     _ => bail!("cannot verify staged native Git index for line '{}'; fix .git/index or pass --force", line.name),
                 }
             } else {
+                if decoded.as_ref().is_some_and(|d| d.entries.is_empty()) {
+                    continue;
+                }
                 match crate::git::clean_git_in(&dg).args(["ls-files", "--cached"]).output() {
                     Ok(o) if o.status.success() && o.stdout.is_empty() => {}
                     Ok(o) if o.status.success() => bail!("line '{}' has staged native Git changes in .git/index; commit, unstage, or pass --force", line.name),
@@ -608,7 +612,7 @@ impl Repo {
         if !dg.is_dir() || !idx_path.is_file() { return Ok(None); }
         let synced = match crate::git::read_synced_index_head_checked(&dg)? {
             Some(m) => Some(m.as_str()) == head_oid,
-            None => crate::git::resolve_git_head_checked(&dg)?.as_deref() == head_oid,
+            None => crate::git::resolve_git_head_checked(&dg, Some(&self.pool), Some(&self.db))?.as_deref() == head_oid,
         };
         if !synced { return Ok(None); }
         // Index entries are authoritative even without .gitmodules. A nested
@@ -616,11 +620,8 @@ impl Repo {
         if !dg.join("HEAD").is_file() {
             bail!("missing .git/HEAD in {} while .git/index exists; restore .git/HEAD or inspect .git", dg.display());
         }
-        // Fast path: verify the binary Git index SHA-1 and parse entries (including any split-index
-        // base) to confirm zero gitlinks/sparse-dirs — skip spawning `git ls-files` when absent.
-        if git_index_definitely_has_no_gitlinks(&dg, &idx_path) {
-            return Ok(Some(BTreeMap::new()));
-        }
+        // Fast path: decode binary Git index directly (handles v2-v4 and split-index) without
+        // spawning `git ls-files`, falling back to Git only for unsupported formats (e.g. sparse).
         let links = match crate::git_index::read_gitlinks(&dg)? {
             Some(links) => links,
             // A format the direct reader does not handle: Git reads it.
@@ -754,7 +755,7 @@ impl Repo {
                 bail!("line '{}' ({}) has native Git HEAD '{trimmed}' instead of {expected}; inspect `git status` and {fix}", line.name, line.path);
             }
             self.check_branch_owner(&branch_ref, Some(&dg))?;
-            let git_head = crate::git::resolve_git_head_checked(&dg)?;
+            let git_head = crate::git::resolve_git_head_checked(&dg, Some(&self.pool), Some(&self.db))?;
             if git_head.as_deref() == layr_head {
                 if let Some(ref sh) = synced_head && Some(sh.as_str()) != layr_head {
                     bail!(
@@ -792,6 +793,12 @@ impl Repo {
     /// Verify native Git state (staged index, stash, native-only refs, drifted HEAD, and
     /// managed `.git` link integrity) for `line` without rescanning working-tree files.
     pub fn check_line_git_clean_unlocked(&self, line: &LineRecord) -> Result<()> {
+        self.check_line_git_clean_with_tree(line, None)
+    }
+
+    fn check_line_git_clean_with_tree(
+        &self, line: &LineRecord, main_tree: Option<&BTreeMap<String, crate::repo_merge::GitTreeLeaf>>,
+    ) -> Result<()> {
         let name = &line.name;
         let root_git = Path::new(&line.path).join(".git");
         if let Ok(meta) = fs::symlink_metadata(&root_git) {
@@ -802,7 +809,7 @@ impl Repo {
                 bail!("line '{name}' has a modified .git link; restore it or pass --force");
             }
         }
-        self.check_no_staged_git_index_edits(line, line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str), true, false, None)?;
+        self.check_no_staged_git_index_edits_with_tree(line, line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str), true, false, None, main_tree)?;
         if self.shared_git() { return self.check_line_git_head_synced(line).map_err(|e| anyhow!("{e}; or pass --force")); }
         for dg in self.line_git_dirs(line)? {
             if !dg.is_dir() { continue; }
@@ -855,7 +862,7 @@ impl Repo {
                 }
             }
         }
-        self.check_line_git_clean_unlocked(&line)
+        self.check_line_git_clean_with_tree(&line, scan.base.get(crate::layer::MAIN_LAYER))
     }
 
     /// Delete line `name`, retiring owned directories via O(1) rename into `<project_dir>/.layr-trash/`
@@ -1052,15 +1059,16 @@ mod index_fast_path_tests {
         let dg = std::env::temp_dir().join(format!("layr2-idx-test-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
         fs::create_dir_all(&dg).unwrap();
         let idx = dg.join("index");
+        let no_gitlinks = || crate::git_index::read_git_index(&dg).is_some_and(|d| !d.has_gitlinks && !d.has_unmerged);
         fs::write(&idx, build_v2_index(&[(0o100644, "a.txt")], &[(b"TREE", b"")])).unwrap();
-        assert!(git_index_definitely_has_no_gitlinks(&dg, &idx));
+        assert!(no_gitlinks());
         fs::write(&idx, build_v2_index(&[(0o160000, "sub")], &[])).unwrap();
-        assert!(!git_index_definitely_has_no_gitlinks(&dg, &idx));
+        assert!(!no_gitlinks());
         fs::write(&idx, build_v2_index(&[(0o040000, "sparse/")], &[])).unwrap();
-        assert!(!git_index_definitely_has_no_gitlinks(&dg, &idx));
+        assert!(!no_gitlinks());
         assert!(crate::git_index::read_gitlinks(&dg).unwrap().is_none());
         fs::write(&idx, build_v2_index(&[(0o100644, "a.txt")], &[(b"sdir", b"")])).unwrap();
-        assert!(!git_index_definitely_has_no_gitlinks(&dg, &idx));
+        assert!(!no_gitlinks());
         assert!(crate::git_index::read_gitlinks(&dg).unwrap().is_none());
         let _ = fs::remove_dir_all(&dg);
     }

@@ -888,43 +888,31 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
+    let spawn_conn = |stream, st: Arc<DaemonState>| {
+        tokio::spawn(async move {
+            let svc = service_fn(move |req| handle_http(req, st.clone()));
+            let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
+        });
+    };
+
     loop {
         if let Some(deadline) = drain_deadline {
-            if state.active_mounts() == 0 || Instant::now() >= deadline {
-                break;
-            }
+            if state.active_mounts() == 0 || Instant::now() >= deadline { break; }
             tokio::select! {
-                accept_res = listener.accept() => {
-                    if let Ok((stream, _)) = accept_res {
-                        let st = state.clone();
-                        tokio::spawn(async move {
-                            let svc = service_fn(move |req| handle_http(req, st.clone()));
-                            let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
-                        });
-                    }
-                }
+                accept_res = listener.accept() => if let Ok((stream, _)) = accept_res { spawn_conn(stream, state.clone()); },
                 _ = tokio::time::sleep(Duration::from_millis(200)) => {}
             }
             continue;
         }
         tokio::select! {
-            accept_res = listener.accept() => {
-                let (stream, _) = accept_res?;
-                let st = state.clone();
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req| handle_http(req, st.clone()));
-                    let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
-                });
-            }
+            accept_res = listener.accept() => spawn_conn(accept_res?.0, state.clone()),
             _ = &mut shutdown => {
                 state.begin_drain();
                 let active = state.active_mounts();
                 if active > 0 && cfg.drain_timeout_secs > 0 {
                     eprintln!("Layr NodeDaemon draining {active} active mount(s) for up to {}s...", cfg.drain_timeout_secs);
                     drain_deadline = Some(Instant::now() + Duration::from_secs(cfg.drain_timeout_secs));
-                } else {
-                    break;
-                }
+                } else { break; }
             }
         }
     }
@@ -940,6 +928,22 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
     Ok(())
 }
 
+fn json_resp<T: Serialize>(code: StatusCode, val: &T) -> Result<(StatusCode, &'static str, Vec<u8>)> {
+    Ok((code, "application/json", serde_json::to_vec(val)?))
+}
+
+fn json_err(code: StatusCode, msg: &str) -> Result<(StatusCode, &'static str, Vec<u8>)> {
+    json_resp(code, &serde_json::json!({ "error": msg }))
+}
+
+async fn read_json_body<T: serde::de::DeserializeOwned>(req: Request<Incoming>) -> Result<T> {
+    Ok(serde_json::from_slice(&req.into_body().collect().await?.to_bytes())?)
+}
+
+async fn run_blocking<T: Send + 'static>(label: &str, f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| anyhow!("{label} task panicked: {e}"))?
+}
+
 async fn handle_http_inner(
     req: Request<Incoming>,
     state: Arc<DaemonState>,
@@ -950,66 +954,44 @@ async fn handle_http_inner(
     match (method, path.as_str()) {
         (Method::GET, "/v1/health") | (Method::GET, "/health") => {
             let h = state.handle_health();
-            let code = if h.draining { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
-            Ok((code, "application/json", serde_json::to_vec(&h)?))
+            json_resp(if h.draining { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK }, &h)
         }
         (Method::GET, "/metrics") => Ok((StatusCode::OK, PROMETHEUS_CONTENT_TYPE, state.render_prometheus_metrics().into_bytes())),
-        (Method::GET, "/v1/leases") => Ok((StatusCode::OK, "application/json", serde_json::to_vec(&state.list_leases())?)),
-        (Method::POST, "/v1/lease-info") => {
-            let body = req.into_body().collect().await?.to_bytes();
-            let q: LeaseQueryRequest = serde_json::from_slice(&body)?;
-            match state.find_lease(&q) {
-                Some(info) => Ok((StatusCode::OK, "application/json", serde_json::to_vec(&info)?)),
-                None => Ok((StatusCode::NOT_FOUND, "application/json", serde_json::to_vec(&serde_json::json!({ "error": "lease not found" }))?)),
-            }
-        }
+        (Method::GET, "/v1/leases") => json_resp(StatusCode::OK, &state.list_leases()),
+        (Method::POST, "/v1/lease-info") => match state.find_lease(&read_json_body::<LeaseQueryRequest>(req).await?) {
+            Some(info) => json_resp(StatusCode::OK, &info),
+            None => json_err(StatusCode::NOT_FOUND, "lease not found"),
+        },
         (Method::POST, "/v1/ro-acquire") => {
-            if state.is_draining() {
-                return Ok((StatusCode::SERVICE_UNAVAILABLE, "application/json", serde_json::to_vec(&serde_json::json!({ "error": "node daemon is draining" }))?));
-            }
-            let body = req.into_body().collect().await?.to_bytes();
-            let rreq: RoLeaseRequest = serde_json::from_slice(&body)?;
+            if state.is_draining() { return json_err(StatusCode::SERVICE_UNAVAILABLE, "node daemon is draining"); }
+            let rreq: RoLeaseRequest = read_json_body(req).await?;
             let eng = state.engine().clone();
-            let rep = tokio::task::spawn_blocking(move || eng.acquire_ro_lease(&rreq))
-                .await.map_err(|e| anyhow!("ro-acquire task panicked: {e}"))??;
-            Ok((StatusCode::OK, "application/json", serde_json::to_vec(&rep)?))
+            json_resp(StatusCode::OK, &run_blocking("ro-acquire", move || eng.acquire_ro_lease(&rreq)).await?)
         }
         (Method::POST, "/v1/ro-release") => {
-            let body = req.into_body().collect().await?.to_bytes();
-            let rreq: RoReleaseRequest = serde_json::from_slice(&body)?;
+            let rreq: RoReleaseRequest = read_json_body(req).await?;
             let eng = state.engine().clone();
-            let released = tokio::task::spawn_blocking(move || eng.release_ro_lease(&rreq.holder_id, rreq.tree_id.as_deref()))
-                .await.map_err(|e| anyhow!("ro-release task panicked: {e}"))?;
-            Ok((StatusCode::OK, "application/json", serde_json::to_vec(&serde_json::json!({ "ok": true, "released": released }))?))
+            let released = run_blocking("ro-release", move || Ok(eng.release_ro_lease(&rreq.holder_id, rreq.tree_id.as_deref()))).await?;
+            json_resp(StatusCode::OK, &serde_json::json!({ "ok": true, "released": released }))
         }
         (Method::POST, "/v1/mount") => {
-            if state.is_draining() {
-                return Ok((StatusCode::SERVICE_UNAVAILABLE, "application/json", serde_json::to_vec(&serde_json::json!({ "error": "node daemon is draining" }))?));
-            }
-            let body = req.into_body().collect().await?.to_bytes();
-            let mreq: MountRequest = serde_json::from_slice(&body)?;
+            if state.is_draining() { return json_err(StatusCode::SERVICE_UNAVAILABLE, "node daemon is draining"); }
+            let mreq: MountRequest = read_json_body(req).await?;
             let st = state.clone();
-            let mrep = tokio::task::spawn_blocking(move || st.handle_mount(mreq))
-                .await.map_err(|e| anyhow!("mount task panicked: {e}"))??;
-            Ok((StatusCode::OK, "application/json", serde_json::to_vec(&mrep)?))
+            json_resp(StatusCode::OK, &run_blocking("mount", move || st.handle_mount(mreq)).await?)
         }
         (Method::POST, "/v1/unmount") => {
-            let body = req.into_body().collect().await?.to_bytes();
-            let ureq: UnmountRequest = serde_json::from_slice(&body)?;
+            let ureq: UnmountRequest = read_json_body(req).await?;
             let st = state.clone();
-            let removed = tokio::task::spawn_blocking(move || st.handle_unmount(&ureq.pod_id))
-                .await.map_err(|e| anyhow!("unmount task panicked: {e}"))??;
-            Ok((StatusCode::OK, "application/json", serde_json::to_vec(&serde_json::json!({ "ok": true, "unmounted": removed }))?))
+            let removed = run_blocking("unmount", move || st.handle_unmount(&ureq.pod_id)).await?;
+            json_resp(StatusCode::OK, &serde_json::json!({ "ok": true, "unmounted": removed }))
         }
         (Method::POST, "/v1/freeze") => {
-            let body = req.into_body().collect().await?.to_bytes();
-            let freq: FreezeRequest = serde_json::from_slice(&body)?;
+            let freq: FreezeRequest = read_json_body(req).await?;
             let st = state.clone();
-            let frep = tokio::task::spawn_blocking(move || st.handle_freeze(freq))
-                .await.map_err(|e| anyhow!("freeze task panicked: {e}"))??;
-            Ok((StatusCode::OK, "application/json", serde_json::to_vec(&frep)?))
+            json_resp(StatusCode::OK, &run_blocking("freeze", move || st.handle_freeze(freq)).await?)
         }
-        _ => Ok((StatusCode::NOT_FOUND, "application/json", serde_json::to_vec(&serde_json::json!({ "error": "not found" }))?)),
+        _ => json_err(StatusCode::NOT_FOUND, "not found"),
     }
 }
 

@@ -462,36 +462,41 @@ impl Repo {
                     }
                 }
             }
-            let mut q_commit = conn.prepare("SELECT tree_id, parents_json FROM commits WHERE oid = ?1")?;
+            let commits_map: std::collections::HashMap<String, (String, String)> = {
+                let mut q = conn.prepare("SELECT oid, tree_id, parents_json FROM commits")?;
+                let mut map = std::collections::HashMap::new();
+                for r in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
+                    let (oid, tid, pj) = r?;
+                    map.insert(oid, (tid, pj));
+                }
+                map
+            };
             let mut visited = HashSet::new();
+            let mut visited_git_commits: HashSet<GitOid> = HashSet::new();
             while let Some((layer, oid)) = roots.pop() {
                 if !visited.insert((layer.clone(), oid.clone())) { continue; }
                 let is_git = git_layers.contains(&layer) || oid.len() == 40;
-                let row: Option<(String, String)> = match q_commit.query_row([&oid], |r| Ok((r.get(0)?, r.get(1)?))) {
-                    Ok(r) => Some(r),
-                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
-                    Err(e) => return Err(e.into()),
-                };
-                let Some((tree_id, parents_s)) = row else {
+                let Some((tree_id, parents_s)) = commits_map.get(&oid) else {
                     if is_git { complete_git_mark = false; } else { complete_blob_mark = false; }
                     continue;
                 };
-                match serde_json::from_str::<Vec<String>>(&parents_s) {
-                    Ok(parents) => for p in parents { roots.push((layer.clone(), p)); },
-                    Err(_) => { complete_git_mark = false; complete_blob_mark = false; }
-                }
+                let parents_ok = match serde_json::from_str::<Vec<String>>(parents_s) {
+                    Ok(parents) => { for p in parents { roots.push((layer.clone(), p)); } true }
+                    Err(_) => { complete_git_mark = false; complete_blob_mark = false; false }
+                };
                 if is_git {
-                    match (GitOid::from_hex(&oid), GitOid::from_hex(&tree_id)) {
+                    match (GitOid::from_hex(&oid), GitOid::from_hex(tree_id)) {
                         (Ok(go), Ok(gt)) => {
                             live_git.insert(go);
                             git_root_trees.insert(gt);
+                            if parents_ok { visited_git_commits.insert(go); }
                         }
                         (Ok(go), Err(_)) => { live_git.insert(go); complete_git_mark = false; }
                         _ => complete_git_mark = false,
                     }
                 } else {
                     if let Ok(po) = ObjectId::from_hex(&oid) { live_blobs.insert(po); }
-                    if let Ok(pt) = ObjectId::from_hex(&tree_id) {
+                    if let Ok(pt) = ObjectId::from_hex(tree_id) {
                         live_blobs.insert(pt);
                         let ok = self.get_private_object_any_key(&layer, "tree", &pt, keys.get(&layer)).ok()
                             .and_then(|raw| Tree::decode(&raw).ok())
@@ -526,7 +531,9 @@ impl Repo {
                     Err(_) => complete_blob_mark = false,
                 }
             }
-            complete_git_mark &= mark_native_git_roots(&self.project_dir, &line_paths, &archived_paths, live_git);
+            complete_git_mark &= mark_native_git_roots(
+                &self.project_dir, &line_paths, &archived_paths, live_git, complete_git_mark, &visited_git_commits,
+            );
             Ok(())
         })?;
         Ok((complete_blob_mark, complete_git_mark))
@@ -743,10 +750,10 @@ fn remove_dir_safe_inner(
     if dir_has_direct_project_db(path) { return false; }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
         let mode = meta.permissions().mode();
         if mode & 0o700 != 0o700
-            && let Ok(dir_f) = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(path)
+            && let Ok(dir_f) = layr_objects::fsutil::open_nofollow(path, false, true)
             && dir_f.set_permissions(fs::Permissions::from_mode(mode | 0o700)).is_ok()
             && dir_has_direct_project_db(path)
         {
@@ -787,6 +794,8 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
     let mut out = Vec::new();
     let mut complete = true;
     let mut visited = HashSet::new();
+    #[cfg(unix)]
+    let mut visited_ino: HashSet<(u64, u64)> = HashSet::new();
     let mut stack: Vec<(PathBuf, bool, bool)> = vec![(root.to_path_buf(), false, true)];
     while let Some((dir, inside_project, is_root)) = stack.pop() {
         let rd = match opt_io(fs::read_dir(&dir)) {
@@ -805,7 +814,14 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
                     && fs::symlink_metadata(canon.join("meta.sqlite")).is_ok_and(|sm| sm.is_file())
                     && crate::db::ProjectDb::probe_layr_project_db(&canon.join("meta.sqlite")) == Some(true)
                 {
-                    if visited.insert(canon.clone()) {
+                    #[cfg(unix)]
+                    let new_ino = fs::metadata(&canon).ok().map(|cm| {
+                        use std::os::unix::fs::MetadataExt;
+                        visited_ino.insert((cm.dev(), cm.ino()))
+                    }).unwrap_or(true);
+                    #[cfg(not(unix))]
+                    let new_ino = true;
+                    if visited.insert(canon.clone()) && new_ino {
                         out.push(canon.clone());
                         stack.push((canon, true, false));
                     }
@@ -819,6 +835,16 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
                 continue;
             }
             if !ft.is_dir() { continue; }
+            #[cfg(unix)]
+            if let Ok(m) = e.metadata() {
+                use std::os::unix::fs::MetadataExt;
+                if !visited_ino.insert((m.dev(), m.ino())) {
+                    // Confirm canonical path on inode collision so filesystems with non-unique
+                    // inodes never silently skip a distinct project during GC.
+                    if fs::canonicalize(&p).ok().is_none_or(|c| !visited.insert(c)) { continue; }
+                }
+            }
+            #[cfg(not(unix))]
             if let Ok(canon) = fs::canonicalize(&p) && !visited.insert(canon) { continue; }
             let db_path = p.join("meta.sqlite");
             let is_proj = match lstat_opt(&db_path) {
@@ -887,9 +913,9 @@ fn collect_checkpoint_roots(ckpt_dir: &Path, roots: &mut Vec<(String, String)>) 
     complete
 }
 
-/// Return `false` if `dir` (e.g. `.git/logs` or `.git/refs`) contains any symlink or unreadable
-/// entry — native `git rev-list --reflog` silently skips symlinked reflog directories.
-fn git_metadata_dir_safe(dir: &Path) -> bool {
+/// Recursively walk `dir` without following symlinks, calling `on_file` for every regular file.
+/// Returns `true` if `dir` does not exist or every entry is a directory or passes `on_file`.
+fn walk_dir_files_checked(dir: &Path, mut on_file: impl FnMut(&fs::DirEntry) -> bool) -> bool {
     match lstat_opt(dir) {
         Ok(None) => return true,
         Ok(Some(m)) if m.is_dir() => {}
@@ -897,16 +923,20 @@ fn git_metadata_dir_safe(dir: &Path) -> bool {
     }
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&cur) else { return false };
+        let Ok(rd) = fs::read_dir(&cur) else { return false; };
         for entry in rd {
-            let Ok(e) = entry else { return false };
-            let Ok(ft) = e.file_type() else { return false };
+            let Ok(e) = entry else { return false; };
+            let Ok(ft) = e.file_type() else { return false; };
             if ft.is_dir() { stack.push(e.path()); }
-            else if !ft.is_file() { return false; }
+            else if !ft.is_file() || !on_file(&e) { return false; }
         }
     }
     true
 }
+
+/// Return `false` if `dir` (e.g. `.git/logs` or `.git/refs`) contains any symlink or unreadable
+/// entry — native `git rev-list --reflog` silently skips symlinked reflog directories.
+fn git_metadata_dir_safe(dir: &Path) -> bool { walk_dir_files_checked(dir, |_| true) }
 
 fn valid_registration(dir: &Path) -> bool {
     for name in ["HEAD", "commondir", "gitdir", "index"] {
@@ -921,6 +951,78 @@ fn valid_registration(dir: &Path) -> bool {
         && fs::read_to_string(dir.join("gitdir")).is_ok_and(|s| !s.trim().is_empty())
 }
 
+/// Pure-Rust proof that every ref, reflog, HEAD, and index object `git rev-list --objects --all
+/// --indexed-objects --reflog` would emit for `dg` is already in `live_git` (whose full commit &
+/// tree closures were already marked when `db_git_complete` is true). Fails closed (returns `false`)
+/// on reflogs, reftables, annotated tags, unknown commits, staged non-live blobs, or parse errors.
+fn native_git_roots_already_marked(
+    dg: &Path, is_common: bool, live_git: &HashSet<GitOid>, visited_git_commits: &HashSet<GitOid>,
+) -> bool {
+    let logs_ok = |d: &Path| walk_dir_files_checked(d, |e| {
+        if e.file_name().to_str().is_none_or(|n| n.ends_with(".lock")) { return false; }
+        let Ok(raw) = fs::read_to_string(e.path()) else { return false; };
+        raw.lines().filter(|l| !l.trim().is_empty()).all(|line| {
+            let mut toks = line.split_whitespace();
+            let (Some(old_s), Some(new_s)) = (toks.next(), toks.next()) else { return false; };
+            [old_s, new_s].into_iter().all(|s| {
+                GitOid::from_hex(s).is_ok_and(|o| o == GitOid::ZERO || visited_git_commits.contains(&o))
+            })
+        })
+    });
+    let head_ok = |d: &Path| {
+        fs::read_to_string(d.join("HEAD")).is_ok_and(|raw| {
+            let t = raw.trim();
+            t.starts_with("ref: refs/") || GitOid::from_hex(t).is_ok_and(|o| visited_git_commits.contains(&o))
+        })
+    };
+    let index_ok = |d: &Path| match d.join("index").symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(m) if m.is_file() => crate::git_index::read_git_index(d)
+            .is_some_and(|dec| !dec.has_obj_ext && dec.entries.iter().all(|e| e.is_gitlink() || live_git.contains(&e.oid))),
+        _ => false,
+    };
+    if dg.join("reftable").symlink_metadata().is_ok()
+        || dg.join("info/grafts").symlink_metadata().is_ok()
+        || (!is_common && (dg.join("worktrees").symlink_metadata().is_ok() || dg.join("commondir").symlink_metadata().is_ok()))
+        || !logs_ok(&dg.join("logs"))
+        || !head_ok(dg)
+        || !index_ok(dg)
+    {
+        return false;
+    }
+    let refs_ok = walk_dir_files_checked(&dg.join("refs"), |e| {
+        e.file_name().to_str().is_some_and(|n| !n.ends_with(".lock"))
+            && fs::read_to_string(e.path()).is_ok_and(|raw| GitOid::from_hex(raw.trim()).is_ok_and(|o| visited_git_commits.contains(&o)))
+    });
+    if !refs_ok { return false; }
+    // Check `packed-refs` if present (reject peeled `^` tags so annotated tags fall back to Git).
+    let packed = dg.join("packed-refs");
+    match packed.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(m) if m.is_file() => {
+            let Ok(raw) = fs::read_to_string(&packed) else { return false; };
+            for line in raw.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+                if line.starts_with('^') || !line.split_whitespace().next().is_some_and(|t| GitOid::from_hex(t).is_ok_and(|o| visited_git_commits.contains(&o))) {
+                    return false;
+                }
+            }
+        }
+        _ => return false,
+    }
+    if is_common {
+        let Ok(rd) = fs::read_dir(dg.join("worktrees")) else { return false; };
+        for e in rd {
+            let Ok(e) = e else { return false; };
+            let p = e.path();
+            if p.ends_with(".DS_Store") && e.file_type().is_ok_and(|t| t.is_file()) { continue; }
+            if !e.file_type().is_ok_and(|t| t.is_dir()) || !logs_ok(&p.join("logs")) || !head_ok(&p) || !index_ok(&p) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// `archived_paths` holds, per archived line, the folders that may hold its workspace. Every
 /// candidate `.git` that exists is marked. The mark is incomplete when none exists or one has no
 /// `HEAD`, so the line's index and reflog objects are never swept on a guess.
@@ -929,6 +1031,8 @@ fn mark_native_git_roots(
     line_paths: &[PathBuf],
     archived_paths: &[Vec<PathBuf>],
     live_git: &mut HashSet<GitOid>,
+    db_git_complete: bool,
+    visited_git_commits: &HashSet<GitOid>,
 ) -> bool {
     let mut complete = true;
     let mut git_dirs: Vec<PathBuf> = line_paths.iter().map(|lp| lp.join(".git")).collect();
@@ -985,6 +1089,7 @@ fn mark_native_git_roots(
             Ok(Some(_)) | Err(_) => { complete = false; continue; }
         };
         let canon = fs::canonicalize(&dg).unwrap_or_else(|_| dg.clone());
+        let is_common = common.canonicalize().ok().as_ref() == Some(&canon);
         let registered = registrations.as_ref().is_some_and(|root| canon.parent() == Some(root));
         if !seen.insert(canon) { continue; }
         if !git_metadata_dir_safe(&dg.join("logs")) || !git_metadata_dir_safe(&dg.join("refs")) {
@@ -1018,6 +1123,9 @@ fn mark_native_git_roots(
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => return false,
             }
+        }
+        if db_git_complete && native_git_roots_already_marked(&dg, is_common, live_git, visited_git_commits) {
+            continue;
         }
         match crate::git::clean_git_cmd().arg("--no-replace-objects").arg("--git-dir").arg(&dg).args(&args).output() {
             Ok(out) if out.status.success() && out.stderr.is_empty() => {
@@ -1229,7 +1337,7 @@ fn check_small_git_import(symlink_pack: bool, import: impl FnOnce(&Path, &Object
     let base = std::env::temp_dir().join(format!("gc-small-import-{}", uuid::Uuid::now_v7()));
     let src = import_pack_source(&base.join("src"), "small", 1);
     let pool = ObjectPool::open(base.join("objects")).unwrap();
-    let tip = GitOid::from_hex(&crate::git::resolve_git_head_checked(&src).unwrap().unwrap()).unwrap();
+    let tip = GitOid::from_hex(&crate::git::resolve_git_head_checked(&src, None, None).unwrap().unwrap()).unwrap();
     pool.import_git_objects_packed(&src.join("objects"), &[tip], &|_, _| false).unwrap();
     let name = import_pack_names(&base).pop_first().unwrap();
     let pack = pool.git_objects_dir().join("pack").join(name).with_extension("pack");
@@ -1468,7 +1576,7 @@ fn gc_rejects_broken_registrations_and_foreign_symlinks() -> Result<()> {
     fs::write(main.join("seed"), "base")?;
     repo.commit("main", crate::CommitOptions { message: "base".into(), ..Default::default() })?;
     let dg = crate::resolve_line_git_dir(&main)?;
-    let complete = || mark_native_git_roots(&repo.project_dir, std::slice::from_ref(&main), &[], &mut HashSet::new());
+    let complete = || mark_native_git_roots(&repo.project_dir, std::slice::from_ref(&main), &[], &mut HashSet::new(), false, &HashSet::new());
     assert!(complete());
     let mut accepted = Vec::new();
     for file in ["gitdir", "commondir", "HEAD", "index"] {
@@ -1782,15 +1890,15 @@ fn gc_root_matrix_and_fail_closed_invariants() {
     let wt = ng_proj.join("wt");
     fs::create_dir_all(&wt).unwrap();
     fs::write(wt.join(".git"), "gitdir: ../git/mirror.git\n").unwrap();
-    assert!(mark_native_git_roots(&ng_proj, &[], &[], &mut HashSet::new()));
+    assert!(mark_native_git_roots(&ng_proj, &[], &[], &mut HashSet::new(), false, &HashSet::new()));
     // Detached HEAD OID triggers explicit HEAD arg; broken/missing target fails closed.
     fs::write(bare_git.join("HEAD"), format!("{}\n", chg_commit.to_hex())).unwrap();
-    assert!(!mark_native_git_roots(&ng_proj, &[], &[], &mut HashSet::new()));
+    assert!(!mark_native_git_roots(&ng_proj, &[], &[], &mut HashSet::new(), false, &HashSet::new()));
     fs::write(wt.join(".git"), "gitdir: ../git/nonexistent.git\n").unwrap();
-    assert!(!mark_native_git_roots(&ng_proj, std::slice::from_ref(&wt), &[], &mut HashSet::new()));
+    assert!(!mark_native_git_roots(&ng_proj, std::slice::from_ref(&wt), &[], &mut HashSet::new(), false, &HashSet::new()));
     fs::remove_file(bare_git.join("HEAD")).unwrap();
     fs::create_dir_all(bare_git.join("refs")).unwrap();
-    assert!(!mark_native_git_roots(&ng_proj, &[], &[], &mut HashSet::new()));
+    assert!(!mark_native_git_roots(&ng_proj, &[], &[], &mut HashSet::new(), false, &HashSet::new()));
 
     // Corrupt checkpoint (invalid JSON or array base_heads) -> both stores fail closed!
     for bad_ckpt in [b"{corrupt".as_slice(), b"{\"base_heads\":[]}".as_slice(), b"[null]".as_slice()] {
@@ -1869,4 +1977,63 @@ fn snap_survives_concurrent_zero_grace_gc() {
         }
     }
     let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn native_git_roots_fast_path_respects_extensions_worktrees_and_reflogs() {
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = crate::git::clean_git_cmd().current_dir(cwd).args(args).output().unwrap();
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let root = std::env::temp_dir().join(format!("layr-gc-fast-{}", uuid::Uuid::now_v7()));
+    let _ = fs::remove_dir_all(&root);
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-q", "-b", "main"]);
+    run_git(&repo_dir, &["config", "user.name", "t"]);
+    run_git(&repo_dir, &["config", "user.email", "t@t"]);
+    fs::write(repo_dir.join("a.txt"), "base\n").unwrap();
+    run_git(&repo_dir, &["add", "a.txt"]);
+    run_git(&repo_dir, &["commit", "-q", "-m", "base"]);
+    let head = GitOid::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD"]).trim()).unwrap();
+    let blob_a = GitOid::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD:a.txt"]).trim()).unwrap();
+    let tree_base = GitOid::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD^{tree}"]).trim()).unwrap();
+    let dg = repo_dir.join(".git");
+    let visited = HashSet::from([head]);
+    let mut live = HashSet::from([head, tree_base, blob_a]);
+
+    // 1. Native git commit writes `TREE` cache-tree extension -> fast path MUST fall back.
+    assert!(!native_git_roots_already_marked(&dg, false, &live, &visited), "TREE ext must fall back");
+
+    // 2. Pure-Rust Layr index (no TREE/REUC) -> fast path succeeds with 0 git spawns.
+    let mut tree_map = BTreeMap::new();
+    tree_map.insert("a.txt".into(), crate::repo_merge::GitTreeLeaf::from_git_mode(0o100644, blob_a));
+    fs::remove_file(dg.join("index")).unwrap();
+    assert!(crate::git_index::write_git_index(&dg, &repo_dir, &tree_map, None).unwrap());
+    assert!(native_git_roots_already_marked(&dg, false, &live, &visited), "clean Layr index must hit fast path");
+
+    // 3. `git mv` + `git write-tree` creates a new cached tree in `TREE` ext -> fallback marks it.
+    run_git(&repo_dir, &["mv", "a.txt", "b.txt"]);
+    let new_tree = GitOid::from_hex(run_git(&repo_dir, &["write-tree"]).trim()).unwrap();
+    assert!(!native_git_roots_already_marked(&dg, false, &live, &visited), "new TREE ext must fall back");
+    assert!(mark_native_git_roots(&root, &[repo_dir.clone()], &[], &mut live, true, &visited));
+    assert!(live.contains(&new_tree), "GC fallback must mark TREE extension oid {new_tree}");
+    run_git(&repo_dir, &["mv", "b.txt", "a.txt"]);
+    fs::remove_file(dg.join("index")).unwrap();
+    assert!(crate::git_index::write_git_index(&dg, &repo_dir, &tree_map, None).unwrap());
+    assert!(native_git_roots_already_marked(&dg, false, &live, &visited));
+
+    // 4. Standalone `worktrees/` on non-common `.git` -> fallback marks linked worktree objects.
+    let wt_dir = root.join("wt");
+    run_git(&repo_dir, &["worktree", "add", "-q", "--detach", wt_dir.to_str().unwrap(), "HEAD"]);
+    fs::write(wt_dir.join("only_in_wt.txt"), "wt-only-secret\n").unwrap();
+    run_git(&wt_dir, &["add", "only_in_wt.txt"]);
+    let wt_blob = GitOid::from_hex(run_git(&wt_dir, &["hash-object", "only_in_wt.txt"]).trim()).unwrap();
+    assert!(!live.contains(&wt_blob));
+    assert!(!native_git_roots_already_marked(&dg, false, &live, &visited), "standalone worktree must fall back");
+    assert!(mark_native_git_roots(&root, &[repo_dir.clone()], &[], &mut live, true, &visited));
+    assert!(live.contains(&wt_blob), "GC fallback must mark linked worktree staged blob");
+
+    let _ = fs::remove_dir_all(&root);
 }
