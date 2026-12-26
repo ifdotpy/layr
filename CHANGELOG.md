@@ -1,5 +1,34 @@
 # Changelog
 
+## [2.22.0](https://github.com/ifdotpy/layr/compare/v2.21.0...v2.22.0) (2026-12-26)
+
+
+### Features
+
+* **gc:** remove Git import packs that no project or line reaches ([#565](https://github.com/ifdotpy/layr/issues/565)) ([5631258](https://github.com/ifdotpy/layr/commit/56312586e105397f9a19b33650489aa30313371c))
+* **git:** add reversible layr sys migrate-git for legacy per-line mirrors ([#574](https://github.com/ifdotpy/layr/issues/574)) ([fe0f41a](https://github.com/ifdotpy/layr/commit/fe0f41a51bb7c7a5038e5f464f33fe2868862dfc))
+* **git:** share one project common.git ref store across locked line worktrees ([#573](https://github.com/ifdotpy/layr/issues/573)) ([934b561](https://github.com/ifdotpy/layr/commit/934b561c418e8d78921ed87214043f859a036b51))
+* **lines:** Archive idle lines out of line walks and restore them byte for byte ([#557](https://github.com/ifdotpy/layr/issues/557)) ([bef7034](https://github.com/ifdotpy/layr/commit/bef7034cfbbb37e44956109e0a273ec0f55e97a3))
+* **run:** add --timeout to wait for background runs without polling ([#554](https://github.com/ifdotpy/layr/issues/554)) ([8f8180e](https://github.com/ifdotpy/layr/commit/8f8180eb83137ce73abcef35d469d677b564b3ae))
+
+
+### Bug Fixes
+
+* **core:** eliminate GC races, enforce routing on pull, and simplify CLI/Tier-2 paths ([08498d0](https://github.com/ifdotpy/layr/commit/08498d01b81e82d96889715c340e08d77c25af2f))
+* **fork:** pin the workspace root by handle instead of APFS birth time ([#558](https://github.com/ifdotpy/layr/issues/558)) ([f11c3bb](https://github.com/ifdotpy/layr/commit/f11c3bb1be18ccf582d23e53bec0efb2d14c27a3))
+* Make main green on macOS and keep the node daemon's draining answer ([#569](https://github.com/ifdotpy/layr/issues/569)) ([9cc4e1a](https://github.com/ifdotpy/layr/commit/9cc4e1a34d4c6f8bda870981cbdb91fce3321456))
+* **objects:** read early HTTP/1.1 response after NotConnected on macOS ([#572](https://github.com/ifdotpy/layr/issues/572)) ([21ce101](https://github.com/ifdotpy/layr/commit/21ce10103f555749400629c4ad51cbd30002ae7d))
+* **remote:** refuse Cloud remotes scoped to another project; a drifted line holds back only its own ref ([#567](https://github.com/ifdotpy/layr/issues/567)) ([d9c855a](https://github.com/ifdotpy/layr/commit/d9c855a1c497b1792096f4f61cad6867d5b5a8a3))
+* **vfs:** treat a live line's .git link through a symlinked LAYR_HOME as online ([#566](https://github.com/ifdotpy/layr/issues/566)) ([7f3f7d4](https://github.com/ifdotpy/layr/commit/7f3f7d44fdb2115fe0dc45838eb0474aedc39175))
+
+
+### Performance
+
+* **core:** Open the project database once per command and find the line without opening every project ([#570](https://github.com/ifdotpy/layr/issues/570)) ([bde25b8](https://github.com/ifdotpy/layr/commit/bde25b8352d07677feba162778a0e921d5b5e80f))
+* **git:** import --from-git history as one verified pack instead of loose objects ([#562](https://github.com/ifdotpy/layr/issues/562)) ([ac7cb88](https://github.com/ifdotpy/layr/commit/ac7cb8896044d69805a9bcbb58f02f90526a3765))
+* **status:** cache fresh files on the filesystem clock and seed forks ([#555](https://github.com/ifdotpy/layr/issues/555)) ([4198613](https://github.com/ifdotpy/layr/commit/419861342570e5b1201ca23a51f03c803e2e12a2))
+* **status:** decide stale sibling overlaps from recorded write activity ([#556](https://github.com/ifdotpy/layr/issues/556)) ([df7765c](https://github.com/ifdotpy/layr/commit/df7765ca3747fd9bc0b18b87c6d5959f9f458bc6))
+
 ## [2.21.0](https://github.com/ifdotpy/layr/compare/v2.20.2...v2.21.0) (2026-12-25)
 
 
