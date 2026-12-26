@@ -285,13 +285,12 @@ impl GitPack {
         { self.pack_path.is_file() }
     }
 
-    /// Read one entry from the pack, using a thread-local zlib decompressor and stack header buffer.
-    fn read_entry(&self, at: u64, limit: usize) -> Result<(EntryBase, Vec<u8>)> {
+    fn parse_entry_header(&self, at: u64, head: &mut [u8]) -> Result<(EntryBase, u64, usize, usize)> {
         let end = self.pack_len - 20;
         if at < PACK_HEADER || at >= end { bail!("Git pack entry offset {at} outside {}", self.pack_path.display()); }
         let corrupt = || anyhow!("corrupt entry header at {at} in {}", self.pack_path.display());
-        let mut head = [0u8; ENTRY_HEAD_BYTES];
-        let head = &mut head[..(end - at).min(ENTRY_HEAD_BYTES as u64) as usize];
+        let len = (end - at).min(head.len() as u64) as usize;
+        let head = &mut head[..len];
         read_at(&self.file, at, head)?;
         let code = (head[0] >> 4) & 7;
         let mut size = (head[0] & 0x0f) as u64;
@@ -321,9 +320,31 @@ impl GitPack {
             }
             c => EntryBase::Whole(code_kind(c).ok_or_else(|| anyhow!("unknown Git pack entry type {c} at {at} in {}", self.pack_path.display()))?),
         };
+        Ok((base, size, used, len))
+    }
+
+    /// Return the uncompressed object size at `at` without inflating whole entries or resolving delta bases.
+    pub(crate) fn entry_size(&self, at: u64) -> Result<u64> {
+        let mut head = [0u8; 128];
+        let (base, size, used, len) = self.parse_entry_header(at, &mut head)?;
+        if matches!(base, EntryBase::Whole(_)) { return Ok(size); }
+        let mut dec = Decompress::new(true);
+        let mut prefix = [0u8; 32];
+        let _ = dec.decompress(&head[used..len], &mut prefix, FlushDecompress::None)?;
+        let mut pos = 0;
+        let out = &prefix[..dec.total_out() as usize];
+        let _ = delta_size(out, &mut pos)?;
+        Ok(delta_size(out, &mut pos)? as u64)
+    }
+
+    /// Read one entry from the pack, using a thread-local zlib decompressor and stack header buffer.
+    fn read_entry(&self, at: u64, limit: usize) -> Result<(EntryBase, Vec<u8>)> {
+        let end = self.pack_len - 20;
+        let mut head = [0u8; ENTRY_HEAD_BYTES];
+        let (base, size, used, len) = self.parse_entry_header(at, &mut head)?;
         too_large(|| format!("pack entry at {at} in {}", self.pack_path.display()), size, limit.min(self.limit))?;
         let size = usize::try_from(size)?;
-        let out = inflate_pack_entry(&self.file, at, end, head, used, size, &self.pack_path)?;
+        let out = inflate_pack_entry(&self.file, at, end, &head[..len], used, size, &self.pack_path)?;
         Ok((base, out))
     }
 }
@@ -696,6 +717,25 @@ impl GitPackSet {
     /// Read and verify `oid`. `Ok(None)` only when no pack holds it and every pack opened.
     pub fn read(&self, oid: &GitOid) -> Result<Option<GitObject>> {
         self.lookup(oid)?.map(|(pack, offset)| self.read_verified(oid, &pack, offset, false)).transpose()
+    }
+
+    /// Return the uncompressed size of `oid` from already-loaded packs without inflating whole objects.
+    pub(crate) fn size_if_loaded(&self, oid: &GitOid) -> Result<Option<u64>> {
+        let hit = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if !st.loaded { return Ok(None); }
+            match Self::find_in(&st, oid) {
+                Some(h) if h.0.is_at_path() => Some(h),
+                Some(_) => { drop(st); self.reload(); Self::find_in(&self.state.read().unwrap_or_else(|e| e.into_inner()), oid) }
+                None => None,
+            }
+        };
+        hit.map(|(pack, offset)| pack.entry_size(offset)).transpose()
+    }
+
+    /// Return the uncompressed size of `oid` across packs without inflating whole objects.
+    pub fn size(&self, oid: &GitOid) -> Result<Option<u64>> {
+        self.lookup(oid)?.map(|(pack, offset)| pack.entry_size(offset)).transpose()
     }
 }
 
@@ -1710,5 +1750,58 @@ mod tests {
         assert!(normal.peak_bytes <= crate::pool::PACK_IMPORT_BUFFER);
         assert_eq!(only_file(&home.join("git/pack"), "pack").file_name(), only_file(&parallel.join("git/pack"), "pack").file_name());
         for d in [src, home, tiny, parallel] { let _ = fs::remove_dir_all(d); }
+    }
+
+    #[test]
+    fn git_object_size_reads_loose_whole_and_delta_packs_and_batch() {
+        let src = deltified_repo(&["gc", "-q", "--aggressive"]);
+        let oids = reachable(&src);
+        // 1. Direct GitPackSet::size on Git's own deltified pack (covers OFS_DELTA + whole).
+        let pack_set = GitPackSet::new(src.join(".git/objects/pack"));
+        let source = SourceGitObjects::open(&src.join(".git/objects"), MAX_PACKED_OBJECT).unwrap();
+        let mut checked_packed = 0usize;
+        for oid in &oids {
+            let (_, body) = source.read(oid).unwrap().unwrap();
+            if let Some(sz) = pack_set.size(oid).unwrap() {
+                assert_eq!(sz, body.len() as u64, "pack_set.size mismatch for {oid}");
+                checked_packed += 1;
+            }
+        }
+        assert!(checked_packed > 10);
+
+        // 2. ObjectPool::git_object_size and git_object_sizes_batch across packed + loose + missing.
+        let home = tmp_dir("size-pool");
+        let pool = ObjectPool::open(&home).unwrap();
+        pool.import_git_objects_packed(&src.join(".git/objects"), &oids, &|_, _| false).unwrap();
+        let loose_body = b"loose object payload for header-only size check\n";
+        let loose_oid = pool.put_git_object(GitObjKind::Blob, loose_body).unwrap();
+        let missing_oid = GitOid([0xab; 20]);
+
+        assert_eq!(pool.git_object_size(&loose_oid).unwrap(), loose_body.len() as u64);
+        assert!(pool.git_object_size(&missing_oid).is_err());
+
+        let mut query = oids.clone();
+        query.push(loose_oid);
+        query.push(missing_oid);
+        let batch: std::collections::HashMap<_, _> = pool.git_object_sizes_batch(&query).into_iter().collect();
+        assert_eq!(batch.get(&loose_oid), Some(&(loose_body.len() as u64)));
+        assert!(!batch.contains_key(&missing_oid));
+        for oid in &oids {
+            let (_, body) = source.read(oid).unwrap().unwrap();
+            assert_eq!(pool.git_object_size(oid).unwrap(), body.len() as u64);
+            assert_eq!(batch.get(oid), Some(&(body.len() as u64)));
+        }
+
+        // 3. REF_DELTA pack size check.
+        let ref_src = deltified_repo(&["-c", "repack.useDeltaBaseOffset=false", "repack", "-adfq"]);
+        let ref_set = GitPackSet::new(ref_src.join(".git/objects/pack"));
+        let ref_source = SourceGitObjects::open(&ref_src.join(".git/objects"), MAX_PACKED_OBJECT).unwrap();
+        for oid in reachable(&ref_src) {
+            if let Some(sz) = ref_set.size(&oid).unwrap() {
+                let (_, body) = ref_source.read(&oid).unwrap().unwrap();
+                assert_eq!(sz, body.len() as u64, "ref-delta size mismatch for {oid}");
+            }
+        }
+        for d in [src, home, ref_src] { let _ = fs::remove_dir_all(d); }
     }
 }

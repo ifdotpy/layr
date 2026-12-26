@@ -228,10 +228,39 @@ impl TreeCache {
         if let Some(&sz) = self.git_blob_sizes.read().unwrap().get(oid) {
             return Ok(sz);
         }
-        let (_kind, body) = pool.get_git_object(oid)?;
-        let sz = body.len() as u64;
+        let sz = pool.git_object_size(oid)?;
         self.git_blob_sizes.write().unwrap().insert(*oid, sz);
         Ok(sz)
+    }
+
+    /// Warm `git_blob_sizes` in parallel for uncached OIDs in a directory listing.
+    pub fn warm_git_blob_sizes(&self, pool: &ObjectPool, oids: &[GitOid]) {
+        if oids.len() < 8 { return; }
+        let missing: Vec<GitOid> = {
+            let sizes = self.git_blob_sizes.read().unwrap();
+            oids.iter().copied().filter(|oid| !sizes.contains_key(oid)).collect()
+        };
+        if missing.len() < 8 { return; }
+        let resolved = pool.git_object_sizes_batch(&missing);
+        if resolved.is_empty() { return; }
+        let mut sizes = self.git_blob_sizes.write().unwrap();
+        for (oid, sz) in resolved {
+            sizes.entry(oid).or_insert(sz);
+        }
+    }
+
+    /// Non-blocking sibling blob read-ahead into `ChunkCache` when a directory sees its first cold read.
+    pub fn prefetch_local_git_blobs(&self, pool: &ObjectPool, oids: Vec<GitOid>) {
+        let missing: Vec<GitOid> = oids
+            .into_iter()
+            .filter(|oid| !self.chunk_cache.contains_key(&ChunkCacheKey::Git(*oid)))
+            .take(64)
+            .collect();
+        if missing.is_empty() { return; }
+        let cache = self.chunk_cache.clone();
+        pool.spawn_git_blob_prefetch(missing, move |oid, body| {
+            cache.insert(ChunkCacheKey::Git(oid), Arc::new(body));
+        });
     }
 
     /// Read a canonical Git blob via [`ChunkCache`] (zero-copy `Arc<Vec<u8>>` on hit).
@@ -245,8 +274,9 @@ impl TreeCache {
                 )));
             }
             let sz = body.len() as u64;
-            let mut sizes = self.git_blob_sizes.write().unwrap();
-            sizes.entry(*oid).or_insert(sz);
+            if !self.git_blob_sizes.read().unwrap().contains_key(oid) {
+                self.git_blob_sizes.write().unwrap().entry(*oid).or_insert(sz);
+            }
             Ok(body)
         })?;
         Ok(arc)

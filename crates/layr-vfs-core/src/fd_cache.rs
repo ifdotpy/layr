@@ -106,6 +106,12 @@ impl FdCache {
         self.get_or_open_read_checked(ino, path, self.inval_gen())
     }
 
+    /// Pre-seed a newly created upper file descriptor (`O_RDWR`) so the immediate follow-up `write()`
+    /// skips a redundant `open(2)` syscall on the backing filesystem.
+    pub fn seed_write_fd(&self, ino: u64, file: Arc<File>) {
+        self.insert_checked(FdKey { ino, mode: FdMode::ReadWrite }, file, None);
+    }
+
     /// Obtain a cached read-write FD (`O_RDWR`, never `O_WRONLY`), opening `path` on miss.
     pub fn get_or_open_write(&self, ino: u64, path: &Path) -> VfsResult<Arc<File>> {
         if let Some(f) = self.inner.lock().unwrap().touch(&FdKey { ino, mode: FdMode::ReadWrite }).cloned() {
@@ -196,19 +202,26 @@ impl Drop for FdCache {
     }
 }
 
-/// Positional read (`pread`) on a cached `File` without mutating file cursor.
+/// Positional read (`pread`) directly into `dst` without allocating an intermediate buffer.
 #[cfg(unix)]
-pub fn pread_exact_or_eof(file: &File, offset: u64, size: usize) -> VfsResult<Vec<u8>> {
+pub fn pread_into(file: &File, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
     use std::os::unix::fs::FileExt;
-    let mut buf = vec![0u8; size];
     let mut total = 0usize;
-    while total < size {
-        let n = file.read_at(&mut buf[total..], offset.saturating_add(total as u64))?;
+    while total < dst.len() {
+        let n = file.read_at(&mut dst[total..], offset.saturating_add(total as u64))?;
         if n == 0 {
             break;
         }
         total += n;
     }
+    Ok(total)
+}
+
+/// Positional read (`pread`) on a cached `File` without mutating file cursor.
+#[cfg(unix)]
+pub fn pread_exact_or_eof(file: &File, offset: u64, size: usize) -> VfsResult<Vec<u8>> {
+    let mut buf = vec![0u8; size];
+    let total = pread_into(file, offset, &mut buf)?;
     buf.truncate(total);
     Ok(buf)
 }

@@ -422,7 +422,16 @@ pub fn http1_exchange<S: std::io::Read + std::io::Write>(
         "{method} {path_and_query} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
     );
-    let sent = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(payload)).and_then(|()| stream.flush());
+    let sent = if payload.is_empty() {
+        stream.write_all(head.as_bytes()).and_then(|()| stream.flush())
+    } else if payload.len() <= 64 * 1024 {
+        let mut combined = Vec::with_capacity(head.len() + payload.len());
+        combined.extend_from_slice(head.as_bytes());
+        combined.extend_from_slice(payload);
+        stream.write_all(&combined).and_then(|()| stream.flush())
+    } else {
+        stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(payload)).and_then(|()| stream.flush())
+    };
     // A server may answer and close before it reads the body, like the node daemon's draining 503.
     // Its answer stays readable and carries the reason; the write error stands only without one.
     let broke = match sent { Ok(()) => None, Err(e) if matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::NotConnected) => Some(e), Err(e) => return Err(e) };

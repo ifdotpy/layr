@@ -114,6 +114,8 @@ pub struct Inode {
     pub parent_ino: AtomicU64,
     /// Active writable FUSE open descriptors (`open`/`create` with write access until `release`).
     pub writable_opens: AtomicU32,
+    /// True once local sibling blob read-ahead has been scheduled for this directory.
+    pub siblings_prefetched: AtomicBool,
     /// Serializes per-inode upper-file writes/truncates with journal persistence and rollback.
     pub write_lock: Mutex<()>,
     pub state: Mutex<InodeState>,
@@ -286,6 +288,7 @@ impl InodeSlab {
             nlink: AtomicU32::new(1),
             parent_ino: AtomicU64::new(ROOT_INO),
             writable_opens: AtomicU32::new(0),
+            siblings_prefetched: AtomicBool::new(false),
             write_lock: Mutex::new(()),
             state: Mutex::new(InodeState {
                 name: String::new(),
@@ -390,6 +393,7 @@ impl InodeSlab {
             nlink: AtomicU32::new(1),
             parent_ino: AtomicU64::new(init.parent_ino),
             writable_opens: AtomicU32::new(0),
+            siblings_prefetched: AtomicBool::new(false),
             write_lock: Mutex::new(()),
             state: Mutex::new(InodeState {
                 name: init.name,

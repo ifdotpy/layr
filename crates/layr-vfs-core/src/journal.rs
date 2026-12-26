@@ -139,6 +139,8 @@ pub struct MetadataJournal {
     /// An append failed and its torn frame could not be cut off. Replay stops at that frame and
     /// would drop every frame after it, so appends fail until a compaction rewrites the file.
     torn: bool,
+    /// Reusable frame encoding buffer so `append()` does zero heap allocations on steady state.
+    scratch: Vec<u8>,
 }
 
 impl MetadataJournal {
@@ -196,6 +198,7 @@ impl MetadataJournal {
                 offset,
                 record_count,
                 torn: false,
+                scratch: Vec::with_capacity(256),
             },
             ops,
         ))
@@ -245,18 +248,25 @@ impl MetadataJournal {
         self.torn
     }
 
-    /// Append one `JournalOp` in `O(1)` without calling `fstat`. Fails closed while torn.
+    /// Append one `JournalOp` in `O(1)` without calling `fstat` or heap allocating. Fails closed while torn.
     pub fn append(&mut self, op: &JournalOp) -> Result<u64> {
         if self.torn {
             return Err(VfsError::Io(format!("journal {} ends in a torn frame (remount the line to compact and recover)", self.path.display())));
         }
-        let frame = wrap_frame(&encode_op(op));
-        if let Err(e) = self.file.write_all(&frame) {
+        self.scratch.clear();
+        self.scratch.resize(8, 0);
+        encode_op_into(op, &mut self.scratch);
+        let payload = &self.scratch[8..];
+        let len = payload.len() as u32;
+        let crc = crc32fast::hash(payload);
+        self.scratch[0..4].copy_from_slice(&len.to_le_bytes());
+        self.scratch[4..8].copy_from_slice(&crc.to_le_bytes());
+        if let Err(e) = self.file.write_all(&self.scratch) {
             // A frame can be written in part (`EFBIG`, `ENOSPC`): cut it off, so later frames replay.
             self.torn = self.file.set_len(self.offset).and_then(|()| self.file.seek(SeekFrom::Start(self.offset))).is_err();
             return Err(e.into());
         }
-        self.offset = self.offset.saturating_add(frame.len() as u64);
+        self.offset = self.offset.saturating_add(self.scratch.len() as u64);
         self.record_count = self.record_count.saturating_add(1);
         Ok(self.offset)
     }
@@ -421,15 +431,19 @@ impl JournalField for String {
 /// ends early and decodes them as zero or `false`, and older readers ignore the extra bytes.
 macro_rules! journal_op_codec {
     ($( $tag:ident => $variant:ident { $( $field:ident ),* $(; $( $late:ident ),+ )? } ),* $(,)?) => {
-        fn encode_op(op: &JournalOp) -> Vec<u8> {
-            let mut out = Vec::with_capacity(64);
+        fn encode_op_into(op: &JournalOp, out: &mut Vec<u8>) {
             match op {
                 $( JournalOp::$variant { $( $field, )* $( $( $late, )+ )? } => {
                     out.push($tag);
-                    $( $field.encode_to(&mut out); )*
-                    $( $( $late.encode_to(&mut out); )+ )?
+                    $( $field.encode_to(out); )*
+                    $( $( $late.encode_to(out); )+ )?
                 } )*
             }
+        }
+
+        fn encode_op(op: &JournalOp) -> Vec<u8> {
+            let mut out = Vec::with_capacity(64);
+            encode_op_into(op, &mut out);
             out
         }
 

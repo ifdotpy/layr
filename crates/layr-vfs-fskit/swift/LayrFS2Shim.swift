@@ -1,15 +1,18 @@
-// LayrFS2Shim.swift — Thin macOS 27 FSKit adapter over Rust `layr-vfs-fskit` C ABI.
+// LayrFS2Shim.swift - High-performance macOS FSKit v3 adapter over Rust `layr-vfs-fskit` C ABI.
 //
 // Single FSKit volume per project exposing `/lines/*` and `/runs/*` via `ProjectVfs`:
-// - Zero global Stats locks, zero MemIndex tables, zero keepRemoved FD leaks.
-// - All VFS semantics, CoW epochs, TreeCache, FdCache, and nlookup refcounting live in Rust.
-// - Stateless UInt64 directory cookies: any cookie resumes the current listing, no verifier.
+// - Omits `OpenCloseHandler`, `DataCacheHandler`, and `AccessCheckHandler` so macOS FSKit
+//   keeps `open(O_RDONLY)` and `close()` inside the kernel without XPC round-trips.
+// - Zero-copy `layr_vfs_read_v2`, bundled-attr `layr_vfs_write_v2`, batch `layr_vfs_readdir_v3`,
+//   and single-FFI `create_v2`/`mkdir_v2`/`symlink_v2`/`unlink_v2`/`rmdir_v2`.
+// - Race-free `FSItem.tryReclaim` and per-item atomic `parentIno` (no global lock on hot paths).
 
 import CryptoKit
 import Darwin
 import Foundation
 import FSKit
 import OSLog
+import os
 
 private let layrfs2Log = Logger(subsystem: "dev.layr.fshost.fs", category: "layrfs2")
 
@@ -26,18 +29,25 @@ private struct LayrFS2ProjectConfig: Decodable {
 final class LayrFS2Item: FSItem, @unchecked Sendable {
     let ino: UInt64
     let fileType: FSItem.ItemType
-    var parentIno: UInt64
+    private let parentLock: OSAllocatedUnfairLock<UInt64>
     var lookupRefs: UInt64
 
     init(ino: UInt64, parentIno: UInt64, fileType: FSItem.ItemType, lookupRefs: UInt64) {
-        self.ino = ino; self.parentIno = parentIno; self.fileType = fileType; self.lookupRefs = lookupRefs
+        self.ino = ino
+        self.parentLock = OSAllocatedUnfairLock(initialState: parentIno)
+        self.fileType = fileType
+        self.lookupRefs = lookupRefs
         super.init()
+    }
+
+    var parentIno: UInt64 {
+        get { parentLock.withLock { $0 } }
+        set { parentLock.withLock { $0 = newValue } }
     }
 }
 
 final class LayrFS2FileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, @unchecked Sendable {
-    private var volumes: [String: LayrFS2Volume] = [:]
-    private let volumesLock = NSLock()
+    private let volumesLock = OSAllocatedUnfairLock<[String: LayrFS2Volume]>(initialState: [:])
 
     private static func stableUUID(for path: String) -> UUID {
         let d = Array(Insecure.MD5.hash(data: Data(path.utf8)))
@@ -61,7 +71,7 @@ final class LayrFS2FileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, @
         let readOnly = !r.isWritable || options.taskOptions.contains("--rdonly") || options.taskOptions.contains("-r")
         do {
             let vol = try LayrFS2Volume(resource: r, readOnly: readOnly, volumeID: Self.stableUUID(for: r.url.path))
-            volumesLock.lock(); volumes[r.url.path] = vol; volumesLock.unlock()
+            volumesLock.withLock { $0[r.url.path] = vol }
             containerStatus = .ready
             reply(vol, nil)
         } catch {
@@ -72,7 +82,7 @@ final class LayrFS2FileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, @
     func unloadResource(resource: FSResource, options: FSTaskOptions,
                         replyHandler reply: @escaping @Sendable ((any Error)?) -> Void) {
         if let r = resource as? FSPathURLResource {
-            volumesLock.lock(); let vol = volumes.removeValue(forKey: r.url.path); volumesLock.unlock()
+            let vol = volumesLock.withLock { $0.removeValue(forKey: r.url.path) }
             vol?.closeHandle()
         }
         reply(nil)
@@ -82,13 +92,12 @@ final class LayrFS2FileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, @
 }
 
 final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperations,
-    FSVolume.ReadWriteHandler, FSVolume.XattrHandler, FSVolume.OpenCloseHandler, @unchecked Sendable
+    FSVolume.ReadWriteHandler, FSVolume.XattrHandler, @unchecked Sendable
 {
     private let resource: FSPathURLResource
     private let readOnly: Bool
-    private let handleLock = NSLock()
-    private var handle: OpaquePointer?
-    private let tableLock = NSLock()
+    private let handleLock = OSAllocatedUnfairLock<UInt>(initialState: 0)
+    private let tableLock = OSAllocatedUnfairLock<Void>(initialState: ())
     private var items: [UInt64: LayrFS2Item] = [:]
     private let rootItem: LayrFS2Item
 
@@ -131,33 +140,42 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
                 layr_vfs_project_close(h); throw fs_errorForPOSIXError(-rc)
             }
         }
+
+        self.rootItem = LayrFS2Item(ino: LAYR_VFS_PROJECT_ROOT_INO, parentIno: LAYR_VFS_PROJECT_ROOT_INO, fileType: .directory, lookupRefs: 0)
+        let name = resource.url.lastPathComponent.isEmpty ? "layrfs" : resource.url.lastPathComponent
+        super.init(volumeID: FSVolume.Identifier(uuid: volumeID), volumeName: FSFileName(string: name))
+        let hBits = UInt(bitPattern: h)
+        self.handleLock.withLock { $0 = hBits }
+        self.tableLock.lock(); self.items[LAYR_VFS_PROJECT_ROOT_INO] = self.rootItem; self.tableLock.unlock()
+
         let sockPath = resource.url.appendingPathComponent("layrfs2.sock").path
         let ctrlRC = layr_vfs_project_start_control(h, sockPath)
         if ctrlRC < 0 {
             layrfs2Log.error("layr_vfs_project_start_control failed sock=\(sockPath, privacy: .public) rc=\(ctrlRC)")
-            layr_vfs_project_close(h); throw fs_errorForPOSIXError(-ctrlRC)
+            self.handleLock.withLock { $0 = 0 }
+            layr_vfs_project_close(h)
+            throw fs_errorForPOSIXError(-ctrlRC)
         }
-
-        self.handle = h
-        self.rootItem = LayrFS2Item(ino: LAYR_VFS_PROJECT_ROOT_INO, parentIno: LAYR_VFS_PROJECT_ROOT_INO, fileType: .directory, lookupRefs: 0)
-        self.items[LAYR_VFS_PROJECT_ROOT_INO] = self.rootItem
-        let name = resource.url.lastPathComponent.isEmpty ? "layrfs" : resource.url.lastPathComponent
-        super.init(volumeID: FSVolume.Identifier(uuid: volumeID), volumeName: FSFileName(string: name))
     }
 
     deinit { closeHandle() }
 
     func closeHandle() {
-        handleLock.lock(); let h = handle; handle = nil; handleLock.unlock()
-        if let h {
+        let bits = handleLock.withLock { ptr -> UInt in
+            let old = ptr; ptr = 0; return old
+        }
+        if let h = OpaquePointer(bitPattern: bits) {
             _ = layr_vfs_project_stop_control(h)
             layr_vfs_project_close(h)
         }
-        tableLock.lock(); items.removeAll(); tableLock.unlock()
+        tableLock.lock()
+        items.removeAll()
+        tableLock.unlock()
     }
 
     // MARK: - Helpers
 
+    @inline(__always)
     private func respond<R>(_ reply: @escaping @Sendable (R?, (any Error)?) -> Void, _ body: () throws -> R?) {
         do {
             guard let res = try body() else { throw fs_errorForPOSIXError(EIO) }
@@ -167,25 +185,51 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
         }
     }
 
+    @inline(__always)
     private func requireHandle() throws -> OpaquePointer {
-        handleLock.lock(); defer { handleLock.unlock() }
-        guard let h = handle else { throw fs_errorForPOSIXError(ESTALE) }
+        let bits = handleLock.withLock { $0 }
+        guard let h = OpaquePointer(bitPattern: bits) else { throw fs_errorForPOSIXError(ESTALE) }
         return h
     }
 
+    @inline(__always)
     private func requireWritable() throws { if readOnly { throw fs_errorForPOSIXError(EROFS) } }
+
+    @inline(__always)
     private func castItem(_ item: FSItem) throws -> LayrFS2Item {
         guard let it = item as? LayrFS2Item else { throw fs_errorForPOSIXError(EINVAL) }
         return it
     }
-    private func validateName(_ name: FSFileName) throws -> String {
-        guard let s = name.string, !s.isEmpty, !s.contains("/") else { throw fs_errorForPOSIXError(EILSEQ) }
-        return s
+
+    @inline(__always)
+    private func withValidatedNameBytes<R>(_ name: FSFileName, _ body: (UnsafePointer<CChar>?, Int) throws -> R) throws -> R {
+        let data = name.data
+        guard !data.isEmpty else { throw fs_errorForPOSIXError(EILSEQ) }
+        return try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { throw fs_errorForPOSIXError(EILSEQ) }
+            if memchr(base, Int32(0x2f), raw.count) != nil { throw fs_errorForPOSIXError(EILSEQ) }
+            return try body(base.assumingMemoryBound(to: CChar.self), raw.count)
+        }
     }
+
+    @inline(__always)
+    private func withXattrNameBytes<R>(_ name: FSFileName, _ body: (UnsafePointer<CChar>?, Int) throws -> R) throws -> R {
+        let data = name.data
+        guard !data.isEmpty else { throw fs_errorForPOSIXError(EINVAL) }
+        return try data.withUnsafeBytes { raw in
+            try body(raw.baseAddress?.assumingMemoryBound(to: CChar.self), raw.count)
+        }
+    }
+
+    @inline(__always)
     private func checkRC(_ rc: Int32) throws { if rc < 0 { throw fs_errorForPOSIXError(-rc) } }
+
+    @inline(__always)
     private func fsID(_ ino: UInt64) -> FSItem.Identifier {
         ino == LAYR_VFS_PROJECT_ROOT_INO ? .rootDirectory : (FSItem.Identifier(rawValue: ino) ?? .invalid)
     }
+
+    @inline(__always)
     private func itemType(_ t: UInt32) -> FSItem.ItemType {
         switch t {
         case LAYR_VFS_TYPE_REGULAR: return .file
@@ -194,6 +238,8 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
         default: return .unknown
         }
     }
+
+    @inline(__always)
     private func toAttributes(_ c: LayrVfsAttr, parentIno: UInt64) -> FSItem.Attributes {
         let a = FSItem.Attributes()
         a.type = itemType(c.file_type); a.mode = c.posix_mode; a.uid = c.uid; a.gid = c.gid
@@ -208,24 +254,21 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
         a.accessTime = timespec(tv_sec: Int(c.atime_sec), tv_nsec: 0)
         return a
     }
+
     private func fetchAttr(_ h: OpaquePointer, ino: UInt64) throws -> LayrVfsAttr {
         var out = LayrVfsAttr(); try checkRC(layr_vfs_getattr(h, ino, &out)); return out
     }
+
     private func internItem(attr: LayrVfsAttr, parentIno: UInt64, addRef: UInt64) -> LayrFS2Item {
         tableLock.lock(); defer { tableLock.unlock() }
         if let existing = items[attr.ino] {
-            existing.parentIno = parentIno; existing.lookupRefs &+= addRef; return existing
+            existing.parentIno = parentIno
+            existing.lookupRefs &+= addRef
+            return existing
         }
         let item = LayrFS2Item(ino: attr.ino, parentIno: parentIno, fileType: itemType(attr.file_type), lookupRefs: addRef)
         items[attr.ino] = item
         return item
-    }
-    private func parentInoOf(_ it: LayrFS2Item) -> UInt64 {
-        tableLock.lock(); defer { tableLock.unlock() }; return it.parentIno
-    }
-    private func withNameBytes<R>(_ s: String, _ body: (UnsafePointer<CChar>?, Int) throws -> R) rethrows -> R {
-        let utf8 = Array(s.utf8)
-        return try utf8.withUnsafeBytes { raw in try body(raw.bindMemory(to: CChar.self).baseAddress, raw.count) }
     }
 
     // MARK: - PathConfOperations & Volume Lifecycle
@@ -280,18 +323,20 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
     func lookupItem(named name: FSFileName, in directory: FSItem, context: FSContext,
                     replyHandler reply: @escaping @Sendable (FSLookupItemResult?, (any Error)?) -> Void) {
         respond(reply) {
-            let h = try requireHandle(); let dir = try castItem(directory); let n = try validateName(name)
-            if n == "." || n == ".." {
-                let targetIno = (n == ".") ? dir.ino : parentInoOf(dir)
+            let h = try requireHandle(); let dir = try castItem(directory)
+            let data = name.data
+            if (data.count == 1 && data[0] == 0x2e) || (data.count == 2 && data[0] == 0x2e && data[1] == 0x2e) {
+                let isDot = data.count == 1
+                let targetIno = isDot ? dir.ino : dir.parentIno
                 let attr = try fetchAttr(h, ino: targetIno)
                 let found: LayrFS2Item
-                if n == "." { found = dir } else {
+                if isDot { found = dir } else {
                     tableLock.lock(); found = items[targetIno] ?? rootItem; tableLock.unlock()
                 }
-                return FSLookupItemResult(foundItem: found, itemName: name, itemAttributes: toAttributes(attr, parentIno: parentInoOf(found)))
+                return FSLookupItemResult(foundItem: found, itemName: name, itemAttributes: toAttributes(attr, parentIno: found.parentIno))
             }
             var attr = LayrVfsAttr()
-            try withNameBytes(n) { ptr, len in try checkRC(layr_vfs_lookup(h, dir.ino, ptr, len, &attr)) }
+            try withValidatedNameBytes(name) { ptr, len in try checkRC(layr_vfs_lookup(h, dir.ino, ptr, len, &attr)) }
             let found = internItem(attr: attr, parentIno: dir.ino, addRef: 1)
             return FSLookupItemResult(foundItem: found, itemName: name, itemAttributes: toAttributes(attr, parentIno: dir.ino))
         }
@@ -299,12 +344,17 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
 
     func reclaimItem(_ item: FSItem, replyHandler reply: @escaping @Sendable ((any Error)?) -> Void) {
         guard let it = item as? LayrFS2Item, it.ino != LAYR_VFS_PROJECT_ROOT_INO else { reply(nil); return }
+        var refs: UInt64 = 0
         tableLock.lock()
-        let refs = it.lookupRefs; it.lookupRefs = 0
-        if items[it.ino] === it { items.removeValue(forKey: it.ino) }
+        let reclaimed = it.tryReclaim {
+            refs = it.lookupRefs
+            it.lookupRefs = 0
+            if self.items[it.ino] === it { self.items.removeValue(forKey: it.ino) }
+        }
         tableLock.unlock()
-        // An item is reclaimed only after its last close, so no writable open is left here.
-        if refs > 0, let h = try? requireHandle() { _ = layr_vfs_reclaim(h, it.ino, refs) }
+        if reclaimed, refs > 0, let h = try? requireHandle() {
+            _ = layr_vfs_reclaim(h, it.ino, refs)
+        }
         reply(nil)
     }
 
@@ -312,7 +362,7 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
                        replyHandler reply: @escaping @Sendable (FSGetAttributesResult?, (any Error)?) -> Void) {
         respond(reply) {
             let h = try requireHandle(); let it = try castItem(item)
-            return FSGetAttributesResult(attributes: toAttributes(try fetchAttr(h, ino: it.ino), parentIno: parentInoOf(it)))
+            return FSGetAttributesResult(attributes: toAttributes(try fetchAttr(h, ino: it.ino), parentIno: it.parentIno))
         }
     }
 
@@ -332,7 +382,7 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
             var out = LayrVfsAttr()
             try checkRC(layr_vfs_setattr(h, it.ino, &req, &out))
             newAttributes.consumedAttributes = consumed
-            return FSSetAttributesResult(attributes: toAttributes(out, parentIno: parentInoOf(it)), freeSpace: .noUpdate)
+            return FSSetAttributesResult(attributes: toAttributes(out, parentIno: it.parentIno), freeSpace: .noUpdate)
         }
     }
 
@@ -340,23 +390,23 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
                     attributes newAttributes: FSItem.SetAttributesRequest, context: FSContext,
                     replyHandler reply: @escaping @Sendable (FSCreateItemResult?, (any Error)?) -> Void) {
         respond(reply) {
-            try requireWritable(); let h = try requireHandle(); let dir = try castItem(directory); let n = try validateName(name)
+            try requireWritable(); let h = try requireHandle(); let dir = try castItem(directory)
             let mode: UInt32 = newAttributes.isValid(.mode) ? (newAttributes.mode & 0o7777) : (type == .directory ? 0o755 : 0o644)
             var attr = LayrVfsAttr()
-            try withNameBytes(n) { ptr, len in
+            var dirAttr = LayrVfsAttr()
+            try withValidatedNameBytes(name) { ptr, len in
                 switch type {
-                case .file: try checkRC(layr_vfs_create(h, dir.ino, ptr, len, mode, &attr))
-                case .directory: try checkRC(layr_vfs_mkdir(h, dir.ino, ptr, len, mode, &attr))
+                case .file: try checkRC(layr_vfs_create_v2(h, dir.ino, ptr, len, mode, &attr, &dirAttr))
+                case .directory: try checkRC(layr_vfs_mkdir_v2(h, dir.ino, ptr, len, mode, &attr, &dirAttr))
                 default: throw fs_errorForPOSIXError(ENOTSUP)
                 }
             }
             newAttributes.consumedAttributes = newAttributes.isValid(.mode) ? [.mode] : []
             let created = internItem(attr: attr, parentIno: dir.ino, addRef: 1)
-            let dirAttr = try fetchAttr(h, ino: dir.ino)
             return FSCreateItemResult(
                 newItem: created, newItemName: name,
                 newItemAttributes: toAttributes(attr, parentIno: dir.ino),
-                directoryAttributes: toAttributes(dirAttr, parentIno: parentInoOf(dir)), freeSpace: .noUpdate
+                directoryAttributes: toAttributes(dirAttr, parentIno: dir.parentIno), freeSpace: .noUpdate
             )
         }
     }
@@ -365,18 +415,19 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
                             linkContents contents: FSFileName, context: FSContext,
                             replyHandler reply: @escaping @Sendable (FSCreateSymlinkResult?, (any Error)?) -> Void) {
         respond(reply) {
-            try requireWritable(); let h = try requireHandle(); let dir = try castItem(directory); let n = try validateName(name)
-            guard let target = contents.string else { throw fs_errorForPOSIXError(EILSEQ) }
+            try requireWritable(); let h = try requireHandle(); let dir = try castItem(directory)
             var attr = LayrVfsAttr()
-            try withNameBytes(n) { nPtr, nLen in
-                try withNameBytes(target) { tPtr, tLen in try checkRC(layr_vfs_symlink(h, dir.ino, nPtr, nLen, tPtr, tLen, &attr)) }
+            var dirAttr = LayrVfsAttr()
+            try withValidatedNameBytes(name) { nPtr, nLen in
+                try contents.data.withUnsafeBytes { tRaw in
+                    try checkRC(layr_vfs_symlink_v2(h, dir.ino, nPtr, nLen, tRaw.baseAddress?.assumingMemoryBound(to: CChar.self), tRaw.count, &attr, &dirAttr))
+                }
             }
             let created = internItem(attr: attr, parentIno: dir.ino, addRef: 1)
-            let dirAttr = try fetchAttr(h, ino: dir.ino)
             return FSCreateSymlinkResult(
                 newItem: created, newItemName: name,
                 newItemAttributes: toAttributes(attr, parentIno: dir.ino),
-                directoryAttributes: toAttributes(dirAttr, parentIno: parentInoOf(dir)), freeSpace: .noUpdate
+                directoryAttributes: toAttributes(dirAttr, parentIno: dir.parentIno), freeSpace: .noUpdate
             )
         }
     }
@@ -393,11 +444,12 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
             try requireWritable(); let h = try requireHandle()
             let it = try castItem(item); let src = try castItem(sourceDirectory); let dst = try castItem(destinationDirectory)
             let overPre = try overItem.map { try castItem($0) }.flatMap { try? fetchAttr(h, ino: $0.ino) }
-            let sn = try validateName(sourceName); let dn = try validateName(destinationName)
-            try withNameBytes(sn) { sPtr, sLen in
-                try withNameBytes(dn) { dPtr, dLen in try checkRC(layr_vfs_rename(h, src.ino, sPtr, sLen, dst.ino, dPtr, dLen, 0)) }
+            try withValidatedNameBytes(sourceName) { sPtr, sLen in
+                try withValidatedNameBytes(destinationName) { dPtr, dLen in
+                    try checkRC(layr_vfs_rename(h, src.ino, sPtr, sLen, dst.ino, dPtr, dLen, 0))
+                }
             }
-            tableLock.lock(); it.parentIno = dst.ino; tableLock.unlock()
+            it.parentIno = dst.ino
             let movedAttr = try fetchAttr(h, ino: it.ino)
             let srcAttr = try fetchAttr(h, ino: src.ino)
             let dstAttr = src === dst ? srcAttr : try fetchAttr(h, ino: dst.ino)
@@ -405,8 +457,8 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
             if var op = overPre { op.nlink = 0; overAttrs = toAttributes(op, parentIno: dst.ino) }
             return FSRenameItemResult(
                 newName: destinationName, renamedItemAttributes: toAttributes(movedAttr, parentIno: dst.ino),
-                sourceDirectoryAttributes: toAttributes(srcAttr, parentIno: parentInoOf(src)),
-                destinationDirectoryAttributes: toAttributes(dstAttr, parentIno: parentInoOf(dst)),
+                sourceDirectoryAttributes: toAttributes(srcAttr, parentIno: src.parentIno),
+                destinationDirectoryAttributes: toAttributes(dstAttr, parentIno: dst.parentIno),
                 overItemAttributes: overAttrs, freeSpace: .noUpdate
             )
         }
@@ -416,15 +468,18 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
                     replyHandler reply: @escaping @Sendable (FSRemoveItemResult?, (any Error)?) -> Void) {
         respond(reply) {
             try requireWritable(); let h = try requireHandle()
-            let it = try castItem(item); let dir = try castItem(directory); let n = try validateName(name)
-            var preAttr = try fetchAttr(h, ino: it.ino)
-            try withNameBytes(n) { ptr, len in
-                try checkRC(it.fileType == .directory ? layr_vfs_rmdir(h, dir.ino, ptr, len) : layr_vfs_unlink(h, dir.ino, ptr, len))
+            let it = try castItem(item); let dir = try castItem(directory)
+            var removedAttr = LayrVfsAttr()
+            var dirAttr = LayrVfsAttr()
+            try withValidatedNameBytes(name) { ptr, len in
+                let rc = it.fileType == .directory
+                    ? layr_vfs_rmdir_v2(h, dir.ino, ptr, len, &removedAttr, &dirAttr)
+                    : layr_vfs_unlink_v2(h, dir.ino, ptr, len, &removedAttr, &dirAttr)
+                try checkRC(rc)
             }
-            preAttr.nlink = 0
             return FSRemoveItemResult(
-                itemAttributes: toAttributes(preAttr, parentIno: dir.ino),
-                directoryAttributes: toAttributes(try fetchAttr(h, ino: dir.ino), parentIno: parentInoOf(dir)),
+                itemAttributes: toAttributes(removedAttr, parentIno: dir.ino),
+                directoryAttributes: toAttributes(dirAttr, parentIno: dir.parentIno),
                 freeSpace: .noUpdate
             )
         }
@@ -442,7 +497,7 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
             }
             try checkRC(rc)
             let data = buf.prefix(outLen).withUnsafeBytes { Data($0) }
-            return FSReadSymlinkResult(contents: FSFileName(data: data), symlinkAttributes: toAttributes(try fetchAttr(h, ino: it.ino), parentIno: parentInoOf(it)))
+            return FSReadSymlinkResult(contents: FSFileName(data: data), symlinkAttributes: toAttributes(try fetchAttr(h, ino: it.ino), parentIno: it.parentIno))
         }
     }
 
@@ -456,7 +511,6 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
             let h = try requireHandle(); let dir = try castItem(directory); let withAttrs = attrReq != nil
             var rustCookie: UInt64 = cookie.rawValue
             if !withAttrs {
-                // `.` takes cookie 1 and `..` cookie 2; entry cookies start at LAYR_VFS_FIRST_ENTRY_COOKIE.
                 if rustCookie == 0 {
                     if !packer.packEntry(name: FSFileName(string: "."), itemType: .directory, itemID: fsID(dir.ino), nextCookie: FSDirectoryCookie(1), attributes: nil) {
                         return FSEnumerateDirectoryResult(verifier: 1)
@@ -464,47 +518,47 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
                     rustCookie = 1
                 }
                 if rustCookie == 1 {
-                    if !packer.packEntry(name: FSFileName(string: ".."), itemType: .directory, itemID: fsID(parentInoOf(dir)), nextCookie: FSDirectoryCookie(2), attributes: nil) {
+                    if !packer.packEntry(name: FSFileName(string: ".."), itemType: .directory, itemID: fsID(dir.parentIno), nextCookie: FSDirectoryCookie(2), attributes: nil) {
                         return FSEnumerateDirectoryResult(verifier: 1)
                     }
                     rustCookie = 2
                 }
                 if rustCookie == 2 { rustCookie = 0 }
             }
-            var entries = [LayrVfsDirEntry](repeating: LayrVfsDirEntry(), count: 64)
-            while true {
-                var outCount = 0; var outEof: UInt8 = 0
-                let rc = layr_vfs_readdir_v2(h, dir.ino, rustCookie, &entries, entries.count, &outCount, &outEof)
-                if rc == -EINVAL { throw FSError(.invalidDirectoryCookie) }
-                try checkRC(rc)
-                var packedAll = true
-                for idx in 0..<outCount {
-                    var e = entries[idx]
-                    let nameData = withUnsafeBytes(of: &e.name) { Data($0.prefix(Int(e.name_len))) }
-                    let attrs = withAttrs ? (try? toAttributes(fetchAttr(h, ino: e.ino), parentIno: dir.ino)) : nil
-                    if !packer.packEntry(name: FSFileName(data: nameData), itemType: itemType(e.file_type), itemID: fsID(e.ino),
-                                         nextCookie: FSDirectoryCookie(e.cookie), attributes: attrs) {
-                        packedAll = false; break
+            return try withUnsafeTemporaryAllocation(of: LayrVfsDirEntry.self, capacity: 64) { entries in
+                try withUnsafeTemporaryAllocation(of: LayrVfsAttr.self, capacity: withAttrs ? 64 : 0) { attrBuf in
+                    let attrPtr = withAttrs ? attrBuf.baseAddress : nil
+                    while true {
+                        var outCount = 0; var outEof: UInt8 = 0
+                        let rc = layr_vfs_readdir_v3(h, dir.ino, rustCookie, entries.baseAddress, attrPtr, entries.count, &outCount, &outEof)
+                        if rc == -EINVAL { throw FSError(.invalidDirectoryCookie) }
+                        try checkRC(rc)
+                        var packedAll = true
+                        for idx in 0..<outCount {
+                            var e = entries[idx]
+                            let nameData = withUnsafeBytes(of: &e.name) { Data($0.prefix(Int(e.name_len))) }
+                            let attrs = (withAttrs && attrBuf[idx].ino != 0) ? toAttributes(attrBuf[idx], parentIno: dir.ino) : nil
+                            if !packer.packEntry(name: FSFileName(data: nameData), itemType: itemType(e.file_type), itemID: fsID(e.ino),
+                                                 nextCookie: FSDirectoryCookie(e.cookie), attributes: attrs) {
+                                packedAll = false; break
+                            }
+                            rustCookie = e.cookie
+                        }
+                        if !packedAll || outEof != 0 || outCount == 0 { break }
                     }
-                    rustCookie = e.cookie
+                    return FSEnumerateDirectoryResult(verifier: 1)
                 }
-                if !packedAll || outEof != 0 || outCount == 0 { break }
             }
-            return FSEnumerateDirectoryResult(verifier: 1)
         }
     }
 
     // MARK: - XattrHandler
-    //
-    // Native xattr support keeps the kernel from writing AppleDouble `._name` files into lines
-    // (it does that on volumes whose setxattr fails). Values live in the Rust core for the life
-    // of the mount; they are metadata, never content.
 
     func getXattr(named name: FSFileName, of item: FSItem, context: FSContext,
                   replyHandler reply: @escaping @Sendable (FSGetXattrResult?, (any Error)?) -> Void) {
         respond(reply) {
-            let h = try requireHandle(); let it = try castItem(item); let n = try xattrName(name)
-            let value = try sizedRead { buf, len, need in withNameBytes(n) { p, l in layr_vfs_getxattr(h, it.ino, p, l, buf, len, &need) } }
+            let h = try requireHandle(); let it = try castItem(item)
+            let value = try sizedRead { buf, len, need in try withXattrNameBytes(name) { p, l in layr_vfs_getxattr(h, it.ino, p, l, buf, len, &need) } }
             guard let r = FSGetXattrResult(xattrValue: Data(value)) else { throw fs_errorForPOSIXError(EIO) }
             return r
         }
@@ -513,7 +567,7 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
     func setXattr(named name: FSFileName, to value: Data?, on item: FSItem, policy: FSVolume.SetXattrPolicy,
                   context: FSContext, replyHandler reply: @escaping @Sendable (FSSetXattrResult?, (any Error)?) -> Void) {
         respond(reply) {
-            try requireWritable(); let h = try requireHandle(); let it = try castItem(item); let n = try xattrName(name)
+            try requireWritable(); let h = try requireHandle(); let it = try castItem(item)
             let code: UInt32
             switch policy {
             case .alwaysSet: code = LAYR_VFS_XATTR_SET
@@ -523,9 +577,14 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
             @unknown default: throw fs_errorForPOSIXError(EINVAL)
             }
             if code != LAYR_VFS_XATTR_DELETE && value == nil { throw fs_errorForPOSIXError(EINVAL) }
-            let bytes = [UInt8](value ?? Data())
-            try withNameBytes(n) { p, l in
-                try checkRC(bytes.withUnsafeBufferPointer { layr_vfs_setxattr(h, it.ino, p, l, $0.baseAddress, $0.count, code) })
+            try withXattrNameBytes(name) { p, l in
+                if let val = value {
+                    try val.withUnsafeBytes { raw in
+                        try checkRC(layr_vfs_setxattr(h, it.ino, p, l, raw.baseAddress?.assumingMemoryBound(to: UInt8.self), raw.count, code))
+                    }
+                } else {
+                    try checkRC(layr_vfs_setxattr(h, it.ino, p, l, nil, 0, code))
+                }
             }
             guard let r = FSSetXattrResult(freeSpace: .noUpdate) else { throw fs_errorForPOSIXError(EIO) }
             return r
@@ -543,59 +602,16 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
         }
     }
 
-    /// Call `fill(buf, len, &need)` with a buffer of the size it last asked for, until the value
-    /// fits. A value can grow between the size query and the read: `-ERANGE` then asks again.
-    private func sizedRead(_ fill: (UnsafeMutablePointer<UInt8>?, Int, inout Int) -> Int32) throws -> [UInt8] {
+    private func sizedRead(_ fill: (UnsafeMutablePointer<UInt8>?, Int, inout Int) throws -> Int32) throws -> [UInt8] {
         var need = 0
         var buf: [UInt8] = []
         for _ in 0..<8 {
-            let rc = buf.withUnsafeMutableBufferPointer { fill($0.baseAddress, $0.count, &need) }
+            let rc = try buf.withUnsafeMutableBufferPointer { try fill($0.baseAddress, $0.count, &need) }
             if rc == 0 && need <= buf.count { return Array(buf.prefix(need)) }
             if rc != 0 && rc != -ERANGE { try checkRC(rc) }
             buf = [UInt8](repeating: 0, count: need)
         }
         throw fs_errorForPOSIXError(ERANGE)
-    }
-
-    private func xattrName(_ name: FSFileName) throws -> String {
-        guard let s = name.string, !s.isEmpty else { throw fs_errorForPOSIXError(EINVAL) }
-        return s
-    }
-
-    // MARK: - OpenCloseHandler
-    //
-    // A file open for writing stays in the line's dirty set until write access ends, so a write
-    // through a shared mapping that the kernel has not flushed yet still shows in `status` and
-    // `snap`. FSKit gives the modes being opened, and on close the modes that stay open.
-
-    var isOpenCloseInhibited: Bool { false }
-
-    func openItem(_ item: FSItem, modes: FSVolume.OpenModes, context: FSContext,
-                  replyHandler reply: @escaping @Sendable ((any Error)?) -> Void) {
-        do {
-            let it = try castItem(item)
-            if modes.contains(.write) && it.fileType == .file {
-                try requireWritable()
-                // Idempotent and serialized in Rust; it also checks the line's write policy.
-                try checkRC(layr_vfs_set_open_for_write(try requireHandle(), it.ino, 1))
-            }
-            reply(nil)
-        } catch {
-            reply(error)
-        }
-    }
-
-    func closeItem(_ item: FSItem, modes: FSVolume.OpenModes, context: FSContext,
-                   replyHandler reply: @escaping @Sendable ((any Error)?) -> Void) {
-        do {
-            let it = try castItem(item)
-            if !modes.contains(.write) && it.fileType == .file {
-                try checkRC(layr_vfs_set_open_for_write(try requireHandle(), it.ino, 0))
-            }
-            reply(nil)
-        } catch {
-            reply(error)
-        }
     }
 
     // MARK: - ReadWriteHandler
@@ -604,11 +620,12 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
               replyHandler reply: @escaping @Sendable (FSReadFileResult?, (any Error)?) -> Void) {
         respond(reply) {
             guard offset >= 0, length >= 0 else { throw fs_errorForPOSIXError(EINVAL) }
-            let h = try requireHandle(); let it = try castItem(item); var bytesRead = 0
+            let h = try requireHandle(); let it = try castItem(item)
+            var bytesRead = 0; var attr = LayrVfsAttr()
             try buffer.withUnsafeMutableBytes { raw in
-                try checkRC(layr_vfs_read(h, it.ino, UInt64(offset), raw.baseAddress?.assumingMemoryBound(to: UInt8.self), min(length, raw.count), &bytesRead))
+                try checkRC(layr_vfs_read_v2(h, it.ino, UInt64(offset), raw.baseAddress?.assumingMemoryBound(to: UInt8.self), min(length, raw.count), &bytesRead, &attr))
             }
-            return FSReadFileResult(bytesRead: bytesRead, itemAttributes: toAttributes(try fetchAttr(h, ino: it.ino), parentIno: parentInoOf(it)))
+            return FSReadFileResult(bytesRead: bytesRead, itemAttributes: toAttributes(attr, parentIno: it.parentIno))
         }
     }
 
@@ -616,11 +633,12 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
                replyHandler reply: @escaping @Sendable (FSWriteFileResult?, (any Error)?) -> Void) {
         respond(reply) {
             try requireWritable(); guard offset >= 0 else { throw fs_errorForPOSIXError(EINVAL) }
-            let h = try requireHandle(); let it = try castItem(item); var written = 0
+            let h = try requireHandle(); let it = try castItem(item)
+            var written = 0; var attr = LayrVfsAttr()
             try contents.withUnsafeBytes { raw in
-                try checkRC(layr_vfs_write(h, it.ino, UInt64(offset), raw.baseAddress?.assumingMemoryBound(to: UInt8.self), raw.count, &written))
+                try checkRC(layr_vfs_write_v2(h, it.ino, UInt64(offset), raw.baseAddress?.assumingMemoryBound(to: UInt8.self), raw.count, &written, &attr))
             }
-            return FSWriteFileResult(bytesWritten: written, itemAttributes: toAttributes(try fetchAttr(h, ino: it.ino), parentIno: parentInoOf(it)), freeSpace: .noUpdate)
+            return FSWriteFileResult(bytesWritten: written, itemAttributes: toAttributes(attr, parentIno: it.parentIno), freeSpace: .noUpdate)
         }
     }
 }

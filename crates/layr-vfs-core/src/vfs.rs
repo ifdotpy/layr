@@ -16,7 +16,7 @@ use crate::epoch::{
     SnapshotEntry, SnapshotEntryKind,
 };
 use crate::fd_cache::{
-    pread_exact_or_eof, pwrite, FdCache, DEFAULT_FD_CACHE_CAPACITY,
+    pread_into, pwrite, FdCache, DEFAULT_FD_CACHE_CAPACITY,
 };
 use crate::inode::{DirState, Inode, InodeInit, InodeSlab, LowerDirBinding, LowerRef};
 use crate::journal::{JournalOp, MetadataJournal};
@@ -28,7 +28,7 @@ use crate::types::{
     current_uid_gid, CompiledWritePolicy, FileAttr, FileType, InvalidationTarget, LayerSource,
     LayerSpec, SetAttr, StatFs, VfsError, VfsResult, WritePolicy, XattrPolicy, ROOT_INO,
 };
-use layr_objects::{EntryKind, ObjectPool, TreeEntry};
+use layr_objects::{EntryKind, GitOid, ObjectPool, TreeEntry};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -367,7 +367,11 @@ impl LineVfs {
                 FileType::Directory => return Err(VfsError::IsDir),
                 _ => return Err(VfsError::InvalidInput("not a regular file".into())),
             }
-            self.check_inode_write_allowed(self.slab.path_of(ino).as_deref())?;
+            if self.has_write_policy.load(Ordering::Acquire) {
+                self.check_inode_write_allowed(self.slab.path_of(ino).as_deref())?;
+            } else {
+                self.ensure_writable()?;
+            }
             if held.insert(ino) { self.add_open_writer(ino); }
         } else if held.remove(&ino) {
             self.remove_open_writer(ino);
@@ -494,6 +498,24 @@ impl LineVfs {
         Ok(node.attr(self.uid, self.gid, &self.mtime_policy))
     }
 
+    /// 4b. `readdir_with_attrs`: like `readdir`, also filling each entry's `FileAttr` under the same lock.
+    pub fn readdir_with_attrs(&self, dir_ino: u64, cookie: u64, max_entries: usize) -> VfsResult<(ReaddirPage, Vec<Option<FileAttr>>)> {
+        let _eg = self.epoch_lock.read().unwrap();
+        self.ensure_open()?;
+        let dir_node = self.slab.get(dir_ino).ok_or(VfsError::NotFound)?;
+        if dir_node.kind != FileType::Directory { return Err(VfsError::NotDir); }
+        if self.access_recorder.is_active() && let Some(rel_path) = self.slab.path_of(dir_ino) {
+            self.access_recorder.record_readdir(&rel_path);
+        }
+        let version = dir_node.state.lock().unwrap().dir.as_ref().map_or(0, |d| d.version);
+        let key = (dir_ino, dir_node.generation.load(Ordering::Acquire), version);
+        let page = self.readdir_cache.page(key, cookie, max_entries, || self.list_dir(dir_ino, &dir_node))?;
+        let attrs = page.entries.iter()
+            .map(|entry| self.slab.get(entry.ino).map(|node| node.attr(self.uid, self.gid, &self.mtime_policy)))
+            .collect();
+        Ok((page, attrs))
+    }
+
     /// 4. `readdir`: up to `max_entries` (0 = all) entries after `cookie` (see `readdir.rs`).
     ///
     /// An entry that stays in the directory during a multi-page enumeration is returned once.
@@ -523,10 +545,24 @@ impl LineVfs {
         // Load lower trees OUTSIDE directory mutex and trigger directory-level prefetch!
         if !opaque && !lower_dirs.is_empty() {
             let mut missing_names: HashSet<String> = HashSet::new();
+            let mut missing_git_oids: Vec<GitOid> = Vec::new();
             for binding in &lower_dirs {
                 let tree = self.tree_cache.get_tree(&self.pool, &binding.tree_ref)?;
                 self.tree_cache.prefetch_directory(&self.pool, &tree);
-                missing_names.extend(tree.entries.keys().filter(|n| !whiteouts.contains(*n) && !existing_names.contains(*n)).cloned());
+                let is_git = matches!(binding.tree_ref, LowerTreeRef::Git(_));
+                for (n, entry) in &tree.entries {
+                    if !whiteouts.contains(n) && !existing_names.contains(n) {
+                        if missing_names.insert(n.clone()) && is_git && entry.size == 0
+                            && let Some(oid) = entry.git_oid
+                            && entry.kind != EntryKind::Dir
+                        {
+                            missing_git_oids.push(oid);
+                        }
+                    }
+                }
+            }
+            if missing_git_oids.len() >= 8 {
+                self.tree_cache.warm_git_blob_sizes(&self.pool, &missing_git_oids);
             }
             // Lazily materialize missing lower entries for this directory only (nlookup = 0).
             for name in missing_names {
@@ -625,6 +661,21 @@ impl LineVfs {
     ///
     /// Executes zero-lock on `InodeSlab` and never holds per-inode mutex across disk I/O.
     pub fn read(&self, ino: u64, offset: u64, size: u32) -> VfsResult<Vec<u8>> {
+        if size == 0 {
+            let _eg = self.epoch_lock.read().unwrap();
+            self.ensure_open()?;
+            let node = self.slab.get(ino).ok_or(VfsError::NotFound)?;
+            require_regular(&node, "read")?;
+            return Ok(Vec::new());
+        }
+        let mut buf = vec![0u8; size as usize];
+        let (n, _) = self.read_into(ino, offset, &mut buf)?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+
+    /// 5b. `read_into`: zero-copy read directly into `dst`, returning `(bytes_read, FileAttr)`.
+    pub fn read_into(&self, ino: u64, offset: u64, dst: &mut [u8]) -> VfsResult<(usize, FileAttr)> {
         let _eg = self.epoch_lock.read().unwrap();
         self.ensure_open()?;
         let node = self.slab.get(ino).ok_or(VfsError::NotFound)?;
@@ -632,13 +683,15 @@ impl LineVfs {
         if self.access_recorder.is_active() && let Some(rel_path) = self.slab.path_of(ino) {
             self.access_recorder.record_read(&rel_path);
         }
-        if size == 0 { return Ok(Vec::new()); }
+        if dst.is_empty() {
+            return Ok((0, node.attr(self.uid, self.gid, &self.mtime_policy)));
+        }
 
         // Fast path: upper file served via bounded LRU FdCache (pread outside locks).
         if node.in_upper.load(Ordering::Acquire) {
             let file_size = node.size.load(Ordering::Acquire);
-            let want = (size as u64).min(file_size.saturating_sub(offset)) as usize;
-            if want == 0 { return Ok(Vec::new()); }
+            let want = dst.len().min(file_size.saturating_sub(offset) as usize);
+            if want == 0 { return Ok((0, node.attr(self.uid, self.gid, &self.mtime_policy))); }
             let read_gen = self.fd_cache.inval_gen();
             let upper_abs = {
                 let st = node.state.lock().unwrap();
@@ -646,26 +699,60 @@ impl LineVfs {
                 self.epochs.read().unwrap().resolve_upper_path(rel)
             };
             let file = self.fd_cache.get_or_open_read_checked(ino, &upper_abs, read_gen)?;
-            return pread_exact_or_eof(&file, offset, want);
+            let n = pread_into(&file, offset, &mut dst[..want])?;
+            return Ok((n, node.attr(self.uid, self.gid, &self.mtime_policy)));
         }
 
         // Lower read-only blob path (hits process-wide LRU ChunkCache on repeated reads).
         let lower_ref = node.state.lock().unwrap().lower_ref.clone();
+        if let Some(LowerRef::GitBlob(cur_oid)) = &lower_ref {
+            let parent_ino = node.parent_ino.load(Ordering::Acquire);
+            if let Some(parent) = self.slab.get(parent_ino)
+                && !parent.siblings_prefetched.load(Ordering::Relaxed)
+                && !parent.siblings_prefetched.swap(true, Ordering::AcqRel)
+            {
+                let child_inos: Vec<u64> = parent.state.lock().unwrap().dir.as_ref()
+                    .map(|d| d.children.values().copied().take(64).collect())
+                    .unwrap_or_default();
+                let sibling_oids: Vec<GitOid> = child_inos.into_iter().filter_map(|cino| {
+                    let c = self.slab.get(cino)?;
+                    if c.kind != FileType::Regular || c.in_upper.load(Ordering::Relaxed) || c.size.load(Ordering::Relaxed) > 128 * 1024 {
+                        return None;
+                    }
+                    match c.state.lock().unwrap().lower_ref {
+                        Some(LowerRef::GitBlob(oid)) if oid != *cur_oid => Some(oid),
+                        _ => None,
+                    }
+                }).collect();
+                if !sibling_oids.is_empty() {
+                    self.tree_cache.prefetch_local_git_blobs(&self.pool, sibling_oids);
+                }
+            }
+        }
         let bytes = self.read_lower_blob(lower_ref.as_ref())?;
-        let Ok(start) = usize::try_from(offset) else { return Ok(Vec::new()); };
-        if start >= bytes.len() { return Ok(Vec::new()); }
-        Ok(bytes[start..start.saturating_add(size as usize).min(bytes.len())].to_vec())
+        let attr = node.attr(self.uid, self.gid, &self.mtime_policy);
+        let Ok(start) = usize::try_from(offset) else { return Ok((0, attr)); };
+        if start >= bytes.len() { return Ok((0, attr)); }
+        let n = dst.len().min(bytes.len() - start);
+        dst[..n].copy_from_slice(&bytes[start..start + n]);
+        Ok((n, attr))
     }
 
     /// 6. `write`: copy-up on demand (or CoW-clone from frozen epoch) and `pwrite` at `offset`.
     ///
     /// Executes per-inode locking only (parallel writes to different files never contend!).
     pub fn write(&self, ino: u64, offset: u64, data: &[u8]) -> VfsResult<usize> {
+        self.write_with_attr(ino, offset, data).map(|(n, _)| n)
+    }
+
+    /// 6b. `write_with_attr`: like `write`, returning the updated `FileAttr` in the same call.
+    pub fn write_with_attr(&self, ino: u64, offset: u64, data: &[u8]) -> VfsResult<(usize, FileAttr)> {
         let _eg = self.epoch_lock.read().unwrap();
         let _ns = self.namespace_lock.read().unwrap();
         let node = self.slab.get(ino).ok_or(VfsError::NotFound)?;
         require_regular(&node, "write to")?;
-        self.check_inode_write_allowed(self.slab.path_of(ino).as_deref())?;
+        let rel_path = self.slab.path_of(ino);
+        self.check_inode_write_allowed(rel_path.as_deref())?;
 
         let _wg = node.write_lock.lock().unwrap();
         let (upper_rel, upper_epoch, upper_abs) = self.ensure_writable_upper(&node)?;
@@ -674,7 +761,6 @@ impl LineVfs {
         if offset > old_size { trim_unrecorded(&file, old_size)?; }
         // Record locally in `dirty_paths` before writing so a partial/failed write is tracked
         // without firing fsmonitor or OverlapRegistry before bytes are visible.
-        let rel_path = self.slab.path_of(ino);
         if let Some(rel) = &rel_path { self.record_dirty_local(rel); }
         node.touch();
         let written = pwrite(&file, offset, data)?;
@@ -707,7 +793,7 @@ impl LineVfs {
         node.touch();
         // Completion notification after bytes and metadata are visible (advances fsmonitor token).
         if let Some(rel) = &rel_path { self.mark_dirty_path(rel); }
-        Ok(written)
+        Ok((written, node.attr(self.uid, self.gid, &self.mtime_policy)))
     }
 
     /// Create `name` in `parent`. As in `detach_child`, the parent lock orders the record of each
@@ -717,8 +803,8 @@ impl LineVfs {
         parent: u64,
         name: &str,
         is_dir: bool,
-        init: impl FnOnce() -> VfsResult<(InodeInit, Option<PathBuf>, Box<dyn FnOnce(String, (i64, u32)) -> JournalOp>)>,
-    ) -> VfsResult<FileAttr> {
+        init: impl FnOnce() -> VfsResult<(InodeInit, Option<(PathBuf, Option<File>)>, Box<dyn FnOnce(String, (i64, u32)) -> JournalOp>)>,
+    ) -> VfsResult<(FileAttr, FileAttr)> {
         validate_name(name)?;
         let _eg = self.epoch_lock.read().unwrap();
         let _ns = self.namespace_lock.write().unwrap();
@@ -747,33 +833,62 @@ impl LineVfs {
             Ok(())
         })();
         if let Err(e) = added {
-            if let Some(p) = cleanup_file { let _ = fs::remove_file(p); }
+            if let Some((p, open_file)) = cleanup_file {
+                drop(open_file);
+                let _ = fs::remove_file(p);
+            }
             self.slab.free(child.ino);
             return Err(e);
         }
+        if let Some((_, Some(file))) = cleanup_file {
+            self.fd_cache.seed_write_fd(child.ino, Arc::new(file));
+        }
         child.touch();
-        Ok(child.attr(self.uid, self.gid, &self.mtime_policy))
+        Ok((
+            child.attr(self.uid, self.gid, &self.mtime_policy),
+            parent_node.attr(self.uid, self.gid, &self.mtime_policy),
+        ))
     }
 
     /// 7. `create`: create a new regular file in `parent` (`nlookup = 1`).
     pub fn create(&self, parent: u64, name: &str, mode: u32) -> VfsResult<FileAttr> {
+        self.create_with_parent(parent, name, mode).map(|(c, _)| c)
+    }
+
+    pub fn create_with_parent(&self, parent: u64, name: &str, mode: u32) -> VfsResult<(FileAttr, FileAttr)> {
         let perm = if mode & 0o7777 != 0 { mode & 0o7777 } else { 0o644 };
         self.create_child_entry(parent, name, false, || {
             let (epoch, upper_rel, upper_abs) = self.epochs.read().unwrap().alloc_upper_rel_path()?;
-            File::create(&upper_abs)?;
-            ensure_owner_rw_file(&upper_abs)?;
+            #[cfg(unix)]
+            let file = {
+                use std::os::unix::fs::OpenOptionsExt;
+                match OpenOptions::new().create_new(true).read(true).write(true).mode(0o600).open(&upper_abs) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        ensure_owner_rw_file(&upper_abs)?;
+                        OpenOptions::new().create(true).read(true).write(true).truncate(true).open(&upper_abs)?
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            #[cfg(not(unix))]
+            let file = OpenOptions::new().create(true).read(true).write(true).truncate(true).open(&upper_abs)?;
             let init = InodeInit {
                 in_upper: true, initial_nlookup: 1,
                 upper_rel_path: Some(upper_rel.clone()), upper_epoch: Some(epoch),
                 ..InodeInit::new(FileType::Regular, parent, name.to_string(), perm, 0)
             };
-            Ok((init, Some(upper_abs), Box::new(move |path, (mtime, mtime_nsec)| JournalOp::Create { path, upper_file: upper_rel, epoch, mode: perm, mtime, mtime_nsec })))
+            Ok((init, Some((upper_abs, Some(file))), Box::new(move |path, (mtime, mtime_nsec)| JournalOp::Create { path, upper_file: upper_rel, epoch, mode: perm, mtime, mtime_nsec })))
         })
     }
 
     /// 8. `mkdir`: create a new directory in `parent` (`nlookup = 1`).
     /// Invariant A: `mkdir` always creates an empty, opaque upper directory.
     pub fn mkdir(&self, parent: u64, name: &str, mode: u32) -> VfsResult<FileAttr> {
+        self.mkdir_with_parent(parent, name, mode).map(|(c, _)| c)
+    }
+
+    pub fn mkdir_with_parent(&self, parent: u64, name: &str, mode: u32) -> VfsResult<(FileAttr, FileAttr)> {
         let perm = if mode & 0o7777 != 0 { mode & 0o7777 } else { 0o755 };
         self.create_child_entry(parent, name, true, || {
             let init = InodeInit {
@@ -797,7 +912,7 @@ impl LineVfs {
         if node.lookup_count() == 0 { self.reclaim_inode(node); }
     }
 
-    fn detach_child(&self, parent: u64, name: &str, expect_dir: bool) -> VfsResult<()> {
+    fn detach_child(&self, parent: u64, name: &str, expect_dir: bool) -> VfsResult<(FileAttr, FileAttr)> {
         validate_name(name)?;
         let _eg = self.epoch_lock.read().unwrap();
         let _ns = self.namespace_lock.write().unwrap();
@@ -811,6 +926,7 @@ impl LineVfs {
         } else if child.kind == FileType::Directory {
             return Err(VfsError::IsDir);
         }
+        let mut child_attr = child.attr(self.uid, self.gid, &self.mtime_policy);
         let rel_path = self.slab.path_of(child.ino);
         let is_managed = !expect_dir && child.state.lock().unwrap().is_managed_link;
         let shadows_lower = self.has_lower_entry(&parent_node, name)?;
@@ -841,16 +957,25 @@ impl LineVfs {
         self.detach_inode(&child, parent);
         if is_managed && let Some(p) = &rel_path { self.forget_managed_link(p); }
         if !dirty { self.fsmonitor.bump_clock(); }
-        Ok(())
+        child_attr.nlink = 0;
+        Ok((child_attr, parent_node.attr(self.uid, self.gid, &self.mtime_policy)))
     }
 
     /// 9. `unlink`: detach a non-directory entry from `parent`.
     pub fn unlink(&self, parent: u64, name: &str) -> VfsResult<()> {
+        self.detach_child(parent, name, false).map(|_| ())
+    }
+
+    pub fn unlink_with_attrs(&self, parent: u64, name: &str) -> VfsResult<(FileAttr, FileAttr)> {
         self.detach_child(parent, name, false)
     }
 
     /// 10. `rmdir`: remove an empty directory (checking BOTH upper children and unmasked lower entries).
     pub fn rmdir(&self, parent: u64, name: &str) -> VfsResult<()> {
+        self.detach_child(parent, name, true).map(|_| ())
+    }
+
+    pub fn rmdir_with_attrs(&self, parent: u64, name: &str) -> VfsResult<(FileAttr, FileAttr)> {
         self.detach_child(parent, name, true)
     }
 
@@ -990,6 +1115,10 @@ impl LineVfs {
 
     /// 12. `symlink`: create a user symlink in `parent` (`nlookup = 1`).
     pub fn symlink(&self, parent: u64, name: &str, target: &str) -> VfsResult<FileAttr> {
+        self.symlink_with_parent(parent, name, target).map(|(c, _)| c)
+    }
+
+    pub fn symlink_with_parent(&self, parent: u64, name: &str, target: &str) -> VfsResult<(FileAttr, FileAttr)> {
         let target = target.to_string();
         self.create_child_entry(parent, name, false, || {
             let init = InodeInit {
