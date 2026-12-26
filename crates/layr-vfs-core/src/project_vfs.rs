@@ -7,7 +7,6 @@
 //! - O(1) lock-free 64-bit global inode bit-packing:
 //!   `global_ino = ((mount_id as u64) << 40) | (local_ino & ((1 << 40) - 1))`.
 
-use crate::access_log::VfsAccessTrace;
 use crate::mtime::wall_clock_now;
 use crate::overlap::OverlapRegistry;
 use crate::readdir::{DirEntry, ReaddirCache, ReaddirPage, DEFAULT_READDIR_CACHE_CAPACITY};
@@ -15,7 +14,8 @@ use crate::tree_cache::TreeCache;
 use crate::types::{
     current_uid_gid, FileAttr, FileType, SetAttr, StatFs, VfsError, VfsResult, XattrPolicy, ROOT_INO,
 };
-use crate::vfs::LineVfs;
+use crate::vfs::{validate_name, LineVfs};
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -44,12 +44,26 @@ struct MountedChild {
     vfs: Arc<LineVfs>,
 }
 
+type MountedChildren = BTreeMap<String, MountedChild>;
+
+#[derive(Default)]
 struct ProjectMounts {
-    lines: BTreeMap<String, MountedChild>,
-    runs: BTreeMap<String, MountedChild>,
+    lines: MountedChildren,
+    runs: MountedChildren,
     by_mount_id: HashMap<u32, Arc<LineVfs>>,
     /// Bumped on every add or remove; keys the cached listings of `lines/` and `runs/`.
     version: u64,
+}
+
+impl ProjectMounts {
+    /// Detach `name` from the directory that `dir` selects and close its cached FDs.
+    fn detach(&mut self, dir: fn(&mut Self) -> &mut MountedChildren, name: &str) -> Option<Arc<LineVfs>> {
+        let child = dir(self).remove(name)?;
+        self.by_mount_id.remove(&child.mount_id);
+        self.version += 1;
+        child.vfs.mark_closed_and_unmount();
+        Some(child.vfs)
+    }
 }
 
 /// Single virtual volume per project exposing `lines/*` and `runs/*`.
@@ -84,12 +98,7 @@ impl ProjectVfs {
             project_name: project_name.into(),
             tree_cache,
             overlap_registry: Arc::new(OverlapRegistry::new()),
-            mounts: RwLock::new(ProjectMounts {
-                lines: BTreeMap::new(),
-                runs: BTreeMap::new(),
-                by_mount_id: HashMap::new(),
-                version: 0,
-            }),
+            mounts: RwLock::default(),
             next_mount_id: AtomicU32::new(1),
             readdir_cache: ReaddirCache::new(DEFAULT_READDIR_CACHE_CAPACITY),
             uid,
@@ -118,26 +127,37 @@ impl ProjectVfs {
         Ok(id)
     }
 
-    /// Dynamically attach a `LineVfs` under `/lines/<name>` in `< 1 ms`.
-    /// Returns the global root inode number of the mounted line.
-    pub fn add_line(&self, name: impl Into<String>, vfs: Arc<LineVfs>) -> VfsResult<u64> {
-        let name = name.into();
-        validate_mount_name(&name)?;
+    /// Attach `vfs` as `name` in the directory that `dir` selects, running `on_attach` once the
+    /// name is known to be free. Returns the global root inode number of the mount.
+    fn attach(
+        &self,
+        dir: fn(&mut ProjectMounts) -> &mut MountedChildren,
+        name: String,
+        vfs: Arc<LineVfs>,
+        on_attach: impl FnOnce(&str),
+    ) -> VfsResult<u64> {
+        validate_name("mount", &name)?;
         let mount_id = self.alloc_mount_id()?;
-
         let mut g = self.mounts.write().unwrap();
-        if g.lines.contains_key(&name) {
-            return Err(VfsError::AlreadyExists);
-        }
-        vfs.set_line_name(name.clone());
-        vfs.attach_overlap_registry(self.overlap_registry.clone());
-        g.by_mount_id.insert(mount_id, vfs.clone());
-        g.lines.insert(name, MountedChild { mount_id, vfs });
+        let Entry::Vacant(slot) = dir(&mut g).entry(name) else { return Err(VfsError::AlreadyExists) };
+        on_attach(slot.key());
+        slot.insert(MountedChild { mount_id, vfs: vfs.clone() });
+        g.by_mount_id.insert(mount_id, vfs);
         g.version += 1;
         Ok(encode_global_ino(mount_id, ROOT_INO))
     }
 
-    /// Dynamically detach `/lines/<name>`, closing cached FDs and unregistering overlap tracking.
+    /// Dynamically attach a `LineVfs` under `/lines/<name>` in `< 1 ms`.
+    /// Returns the global root inode number of the mounted line.
+    pub fn add_line(&self, name: impl Into<String>, vfs: Arc<LineVfs>) -> VfsResult<u64> {
+        let line = vfs.clone();
+        self.attach(|m| &mut m.lines, name.into(), vfs, |name| {
+            line.set_line_name(name.to_owned());
+            line.attach_overlap_registry(self.overlap_registry.clone());
+        })
+    }
+
+    /// Dynamically detach `/lines/<name>`, closing its cached FDs.
     pub fn remove_line(&self, name: &str) -> VfsResult<Option<Arc<LineVfs>>> {
         self.remove_line_if_unchanged(name, None)
     }
@@ -152,15 +172,7 @@ impl ProjectVfs {
                 return Err(VfsError::Stale);
             }
         }
-        let removed = if let Some(child) = g.lines.remove(name) {
-            g.by_mount_id.remove(&child.mount_id);
-            g.version += 1;
-            child.vfs.mark_closed_and_unmount();
-            Some(child.vfs)
-        } else {
-            None
-        };
-        Ok(removed)
+        Ok(g.detach(|m| &mut m.lines, name))
     }
 
     /// `< 1 ms` CoW fork of live line `/lines/<src_name>` into `/lines/<dst_name>`.
@@ -171,7 +183,7 @@ impl ProjectVfs {
         dst_state_dir: impl AsRef<Path>,
     ) -> VfsResult<Arc<LineVfs>> {
         let dst_name = dst_name.into();
-        validate_mount_name(&dst_name)?;
+        validate_name("mount", &dst_name)?;
         let src_vfs = self.line(src_name).ok_or(VfsError::NotFound)?;
         let forked = Arc::new(src_vfs.fork_state(dst_state_dir, &dst_name)?);
         self.add_line(dst_name, forked.clone())?;
@@ -181,50 +193,20 @@ impl ProjectVfs {
     /// Dynamically attach an ephemeral run under `/runs/<id>` in `< 1 ms`.
     /// Returns the global root inode number of the mounted run.
     pub fn add_run(&self, id: impl Into<String>, vfs: Arc<LineVfs>) -> VfsResult<u64> {
-        let id = id.into();
-        validate_mount_name(&id)?;
-        let mount_id = self.alloc_mount_id()?;
-
-        let mut g = self.mounts.write().unwrap();
-        if g.runs.contains_key(&id) {
-            return Err(VfsError::AlreadyExists);
-        }
-        g.by_mount_id.insert(mount_id, vfs.clone());
-        g.runs.insert(id, MountedChild { mount_id, vfs });
-        g.version += 1;
-        Ok(encode_global_ino(mount_id, ROOT_INO))
+        self.attach(|m| &mut m.runs, id.into(), vfs, |_| {})
     }
 
     /// Dynamically detach `/runs/<id>` and close its cached FDs.
     pub fn remove_run(&self, id: &str) -> VfsResult<Option<Arc<LineVfs>>> {
-        let mut g = self.mounts.write().unwrap();
-        let removed = if let Some(child) = g.runs.remove(id) {
-            g.by_mount_id.remove(&child.mount_id);
-            g.version += 1;
-            child.vfs.mark_closed_and_unmount();
-            Some(child.vfs)
-        } else {
-            None
-        };
-        Ok(removed)
+        Ok(self.mounts.write().unwrap().detach(|m| &mut m.runs, id))
     }
 
     pub fn line(&self, name: &str) -> Option<Arc<LineVfs>> {
-        self.mounts
-            .read()
-            .unwrap()
-            .lines
-            .get(name)
-            .map(|m| m.vfs.clone())
+        self.mounts.read().unwrap().lines.get(name).map(|m| m.vfs.clone())
     }
 
     pub fn run(&self, id: &str) -> Option<Arc<LineVfs>> {
-        self.mounts
-            .read()
-            .unwrap()
-            .runs
-            .get(id)
-            .map(|m| m.vfs.clone())
+        self.mounts.read().unwrap().runs.get(id).map(|m| m.vfs.clone())
     }
 
     pub fn list_lines(&self) -> Vec<String> {
@@ -239,17 +221,6 @@ impl ProjectVfs {
     pub fn fsmonitor_since(&self, line_name: &str, token: u64) -> VfsResult<(u64, Vec<String>)> {
         let vfs = self.line(line_name).ok_or(VfsError::NotFound)?;
         Ok(vfs.fsmonitor_since(token))
-    }
-
-    /// Start a VFS-native access recording session on `/lines/<line>`.
-    pub fn begin_line_access_recording(&self, line: &str) -> Option<u64> {
-        self.line(line).map(|vfs| vfs.begin_access_recording())
-    }
-
-    /// End a VFS-native access recording session on `/lines/<line>` and return its captured trace.
-    pub fn end_line_access_recording(&self, line: &str, session_id: u64) -> Option<VfsAccessTrace> {
-        self.line(line)
-            .and_then(|vfs| vfs.end_access_recording(session_id))
     }
 
     /// Unmount all lines and runs cleanly (zero FD leaks).
@@ -304,14 +275,14 @@ impl ProjectVfs {
         Ok((a, b))
     }
 
-    fn lookup_mounted_root(map: &BTreeMap<String, MountedChild>, name: &str) -> VfsResult<FileAttr> {
+    fn lookup_mounted_root(map: &MountedChildren, name: &str) -> VfsResult<FileAttr> {
         let child = map.get(name).ok_or(VfsError::NotFound)?;
         let mut attr = child.vfs.getattr(ROOT_INO)?;
         attr.ino = encode_global_ino(child.mount_id, attr.ino);
         Ok(attr)
     }
 
-    fn readdir_mounted_children(map: &BTreeMap<String, MountedChild>) -> Vec<DirEntry> {
+    fn readdir_mounted_children(map: &MountedChildren) -> Vec<DirEntry> {
         map.iter()
             .map(|(name, m)| DirEntry {
                 ino: encode_global_ino(m.mount_id, ROOT_INO),
@@ -458,8 +429,7 @@ impl ProjectVfs {
         if old_mid != new_mid {
             return Err(VfsError::CrossDevice);
         }
-        let (_, _, vfs) = self.route_mount(old_parent, VfsError::ReadOnly)?;
-        vfs.rename(old_local, old_name, new_local, new_name)
+        self.get_mount(old_mid)?.rename(old_local, old_name, new_local, new_name)
     }
 
     pub fn symlink(&self, parent: u64, name: &str, target: &str) -> VfsResult<FileAttr> {
@@ -515,25 +485,12 @@ impl ProjectVfs {
     }
 
     pub fn statfs(&self) -> VfsResult<StatFs> {
-        let first = {
-            let g = self.mounts.read().unwrap();
-            g.by_mount_id.values().next().cloned()
-        };
-        if let Some(vfs) = first {
-            vfs.statfs()
-        } else {
-            Ok(StatFs::default())
-        }
+        let first = self.mounts.read().unwrap().by_mount_id.values().next().cloned();
+        first.map_or_else(|| Ok(StatFs::default()), |vfs| vfs.statfs())
     }
 
     fn get_mount(&self, mount_id: u32) -> VfsResult<Arc<LineVfs>> {
-        self.mounts
-            .read()
-            .unwrap()
-            .by_mount_id
-            .get(&mount_id)
-            .cloned()
-            .ok_or(VfsError::Stale)
+        self.mounts.read().unwrap().by_mount_id.get(&mount_id).cloned().ok_or(VfsError::Stale)
     }
 
     fn synthetic_dir_attr(&self, ino: u64) -> FileAttr {
@@ -560,11 +517,4 @@ impl Drop for ProjectVfs {
     fn drop(&mut self) {
         self.unmount_all();
     }
-}
-
-fn validate_mount_name(name: &str) -> VfsResult<()> {
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
-        return Err(VfsError::InvalidInput(format!("invalid mount name '{name}'")));
-    }
-    Ok(())
 }

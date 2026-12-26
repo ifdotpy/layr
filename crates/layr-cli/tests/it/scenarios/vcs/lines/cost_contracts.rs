@@ -1064,12 +1064,17 @@ fn feature_line_layer_reroute_isolates_siblings_and_undo_restores_layers() {
     fx.layr(&rr, ["land", "--json"]).ok().unwrap();
     let leak_file = fx.line("other").join("docs/diagrams/uncommitted-secret.mmd");
     fs::write(&leak_file, "SECRET\n").unwrap();
-    let refused_undo = fx.layr(&fx.main, ["undo"]).run().unwrap();
-    assert!(!refused_undo.success, "undo narrowing encrypted layer with uncommitted sibling secret must be refused");
+    // The land changed the layer routing of every line, so its undo needs the op id.
+    let log = fx.layr(&fx.main, ["undo", "--log", "-n", "1", "--json"]).ok().unwrap().json_value().unwrap();
+    let land_op = log[0]["op_id"].as_str().unwrap();
+    let unconfirmed = fx.layr(&fx.main, ["undo"]).fails().unwrap().stderr;
+    assert!(unconfirmed.contains("shared state") && unconfirmed.contains(land_op), "{unconfirmed}");
+    let refused_undo = fx.layr(&fx.main, ["undo", "--op", land_op]).fails().unwrap().stderr;
+    assert!(refused_undo.contains("uncommitted-secret.mmd"), "undo narrowing encrypted layer with uncommitted sibling secret must be refused: {refused_undo}");
     fs::remove_file(&leak_file).unwrap();
 
     // Once the uncommitted secret is removed, undo succeeds and restores `layers.paths_json`.
-    fx.layr(&fx.main, ["undo", "--json"]).ok().unwrap();
+    fx.layr(&fx.main, ["undo", "--op", land_op, "--json"]).ok().unwrap();
     for dir in [&fx.line("other"), &fx.main] {
         assert!(fx.layr(dir, ["status", "--json"]).ok().unwrap().json_value().unwrap()["changes_by_layer"].as_object().unwrap().is_empty(), "dirty after land undo: {}", dir.display());
     }

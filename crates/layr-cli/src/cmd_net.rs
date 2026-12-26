@@ -205,12 +205,7 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
         let pair_code = pair_state.as_ref().map(|ps| ps.code().to_string());
         let join_cmd = pair_code.as_deref().map(|c| format!("layr trust join http://{addr} {c}{layer_flags}"));
         if owns_host_files {
-            save_host_state(&ctx.home, &HostStateFile {
-                predecessor: None, version: Some(env!("CARGO_PKG_VERSION").to_owned()), autoupdate_interval_secs: None,
-                recovery_errors: Default::default(), pid: std::process::id(), listen_addr: addr.to_string(),
-                control_addr: String::new(), vfs_backend: "peer-only".to_string(),
-                uring_available: layr_vfs_fuse::fuse_uring_available(), started_at: layr_core::now_unix(),
-            })?;
+            save_host_state(&ctx.home, &HostStateFile::for_this_process(addr.to_string(), String::new(), "peer-only".to_string()))?;
         }
         ctx.emit_or(&serde_json::json!({
             "listen_addr": addr.to_string(), "peer_name": cfg.peer.name, "peer_id": cfg.peer.id,
@@ -339,7 +334,7 @@ pub fn cmd_peer_join(ctx: &CliCtx, addr: String, code: String, layers: Vec<Strin
 pub fn cmd_peer_list(ctx: &CliCtx) -> Result<()> {
     let peers = if ctx.home.join("peers.sqlite").is_file() { list_peers(&open_home_peers_db(&ctx.home)?)? } else { Vec::new() };
     ctx.emit_or(&peers, || {
-        if peers.is_empty() { println!("(no paired peers yet — use `layr peer serve --pair` + `layr peer join`)"); return; }
+        if peers.is_empty() { println!("(no paired peers yet — run `layr trust pair` here and `layr trust join` on the other machine)"); return; }
         for p in &peers { println!("{:<18} {:<24} caps={:?}", p.name, p.peer_id, p.caps); }
     })
 }
@@ -794,6 +789,7 @@ pub fn cmd_host_start(
         || std::env::var("LAYR_AUTOUPDATE")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+    let autoupdate_interval_secs = autoupdate_interval_secs.max(60);
     let rt = tokio::runtime::Runtime::new()?;
     let restart_exe: Option<PathBuf> = rt.block_on(async {
         let vfs_state = Arc::new(VfsHostState::new(ctx.home.clone()));
@@ -803,15 +799,8 @@ pub fn cmd_host_start(
         tokio::pin!(shutdown);
         let mut state_file = HostStateFile {
             predecessor: lease.previous.take(),
-            version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-            autoupdate_interval_secs: enable_autoupdate.then_some(autoupdate_interval_secs.max(60)),
-            recovery_errors: Default::default(),
-            pid: std::process::id(),
-            listen_addr: listen.clone(),
-            control_addr: control_addr.to_string(),
-            vfs_backend: vfs_state.vfs_backend.clone(),
-            uring_available: layr_vfs_fuse::fuse_uring_available(),
-            started_at: layr_core::now_unix(),
+            autoupdate_interval_secs: enable_autoupdate.then_some(autoupdate_interval_secs),
+            ..HostStateFile::for_this_process(listen.clone(), control_addr.to_string(), vfs_state.vfs_backend.clone())
         };
         if let Some(old) = &state_file.predecessor {
             // Publish only after the control listener is live. Existing mounts
@@ -878,11 +867,10 @@ pub fn cmd_host_start(
         lease.activated();
 
         let (autoupdate_task, mut autoupdate_rx) = if enable_autoupdate {
-            let interval_s = autoupdate_interval_secs.max(60);
             let (home_c, hub_c) = (ctx.home.clone(), vfs_state.hub.clone());
             let (tx, rx) = tokio::sync::oneshot::channel::<PathBuf>();
             let task = tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_secs(interval_s));
+                let mut ticker = tokio::time::interval(Duration::from_secs(autoupdate_interval_secs));
                 loop {
                     ticker.tick().await;
                     let h = home_c.clone();
@@ -915,7 +903,7 @@ pub fn cmd_host_start(
             println!("  control: http://{control_addr}");
             if let Some((ref sock, _)) = cc_uds { println!("  cc:      {}", sock.display()); }
             println!("  vfs:     {} (uring={})", vfs_state.vfs_backend, state_file.uring_available);
-            if enable_autoupdate { println!("  update:  enabled (every {}s from https://cloud.layr.ws/p/layr)", autoupdate_interval_secs.max(60)); }
+            if enable_autoupdate { println!("  update:  enabled (every {autoupdate_interval_secs}s from https://cloud.layr.ws/p/layr)"); }
         })?;
 
         enum HostStop { Shutdown, Retire(#[allow(dead_code)] fs::File), Restart(PathBuf) }
@@ -1157,7 +1145,7 @@ mod tests {
         assert!(!obj_root.exists());
 
         // 1. End-to-end CLI entrypoint (`run_cli`) for `sys gc --stats` and `sys doctor`
-        // must not trigger Repo::discover / ObjectPool::open or create `<home>/objects`.
+        // must not trigger project discovery / ObjectPool::open or create `<home>/objects`.
         let cli_gc = crate::Cli::try_parse_from([
             "layr", "--home", home.to_str().unwrap(), "-p", "demo", "sys", "gc", "--stats",
         ]).unwrap();

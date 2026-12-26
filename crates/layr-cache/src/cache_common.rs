@@ -35,6 +35,17 @@ pub(crate) fn is_not_found_or_not_dir(e: &std::io::Error) -> bool {
     matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
 }
 
+/// Open an existing lock file without creating it or following a link. `Ok(None)`: there is none.
+/// `InvalidInput`: something other than a regular file is there.
+pub(crate) fn open_lock_file(path: &Path, write: bool) -> std::io::Result<Option<fs::File>> {
+    let regular = |m: fs::Metadata| m.is_file().then_some(()).ok_or(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    let Some(meta) = layr_objects::fsutil::lstat_opt(path)? else { return Ok(None) };
+    regular(meta)?;
+    let file = layr_objects::fsutil::opt_io(layr_objects::fsutil::open_nofollow(path, write, false))?;
+    if let Some(file) = &file { regular(file.metadata()?)?; }
+    Ok(file)
+}
+
 /// Resolve `p` against canonical `base` without crossing any symlink.
 /// Returns `Ok(None)` if a component does not exist, `Err(())` on any symlink or I/O error.
 pub(crate) fn resolve_no_symlink(base: &Path, p: &str) -> std::result::Result<Option<PathBuf>, ()> {
@@ -310,7 +321,8 @@ pub(crate) fn dep_matches_unbumpable<'a>(
     let old_p = old_prefix.map(|o| o.trim_end_matches('/'));
     let s = norm_raw.trim_end_matches('/');
     if s.is_empty() { return None; }
-    if s == root_p || old_p == Some(s) { return unbumpable.first().map(String::as_str); }
+    let first = || unbumpable.first().map(String::as_str);
+    if s == root_p || old_p == Some(s) { return first(); }
     let rel = s.strip_prefix(root_p).and_then(|r| r.strip_prefix('/'))
         .or_else(|| old_p.and_then(|o| s.strip_prefix(o)).and_then(|r| r.strip_prefix('/')));
     if rel.is_none() && is_abs_dep_path(raw) { return None; }
@@ -320,7 +332,7 @@ pub(crate) fn dep_matches_unbumpable<'a>(
         (None, _) => s.to_owned(),
     };
     if let Some(hit) = symlink_chain_hits(root, &joined, unbumpable) {
-        return unbumpable.iter().find(|u| **u == hit).map(String::as_str).or_else(|| unbumpable.first().map(String::as_str));
+        return unbumpable.iter().find(|u| **u == hit).map(String::as_str).or_else(first);
     }
     let mut parts: Vec<&str> = Vec::new();
     let mut had_leading_parent = false;
@@ -331,9 +343,8 @@ pub(crate) fn dep_matches_unbumpable<'a>(
             other => parts.push(other),
         }
     }
-    if parts.is_empty() { return unbumpable.first().map(String::as_str); }
-    let norm = parts.join("/");
-    path_overlaps_unbumpable(&norm, unbumpable, allow_suffix || had_leading_parent)
+    if parts.is_empty() { return first(); }
+    path_overlaps_unbumpable(&parts.join("/"), unbumpable, allow_suffix || had_leading_parent)
 }
 
 pub(crate) fn lookup_action_oid(db: &ProjectDb, key: &str) -> Result<Option<ObjectId>> {
@@ -442,13 +453,8 @@ pub(crate) fn touch_action_keys(db: &ProjectDb, keys: &[&str]) {
 }
 
 pub(crate) fn is_native_executable_binary(path: &Path) -> bool {
-    let Ok(mut f) = fs::File::open(path) else {
-        return false;
-    };
     let mut magic = [0u8; 4];
-    if f.read_exact(&mut magic).is_err() {
-        return false;
-    }
+    if fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_err() { return false; }
     matches!(
         &magic,
         b"\x7fELF"

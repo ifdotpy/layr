@@ -10,7 +10,7 @@
 
 use crate::types::{VfsError, VfsResult as Result};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const JOURNAL_MAGIC: &[u8; 8] = b"LYRJ0002";
@@ -152,23 +152,15 @@ impl MetadataJournal {
             fs::create_dir_all(parent)?;
         }
 
-        let mut ops = Vec::new();
-        let valid_end: u64;
-
-        if path.is_file() {
-            let mut raw = Vec::new();
-            File::open(&path)?.read_to_end(&mut raw)?;
-            if let Some(body) = raw.strip_prefix(JOURNAL_MAGIC) {
-                let (decoded, end_pos) = decode_frames(body);
-                ops = decoded;
-                valid_end = (JOURNAL_MAGIC.len() as u64).saturating_add(end_pos as u64);
-            } else {
-                // Empty or corrupt header: reset cleanly rather than panicking.
-                valid_end = 0;
-            }
-        } else {
-            valid_end = 0;
-        }
+        let raw = match fs::read(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+            read => read?,
+        };
+        // An empty file or a corrupt header resets cleanly rather than panicking.
+        let (ops, mut offset) = raw.strip_prefix(JOURNAL_MAGIC).map_or((Vec::new(), 0), |body| {
+            let (ops, valid) = decode_frames(body);
+            (ops, (JOURNAL_MAGIC.len() + valid) as u64)
+        });
 
         let mut file = OpenOptions::new()
             .create(true)
@@ -177,31 +169,18 @@ impl MetadataJournal {
             .write(true)
             .open(&path)?;
 
-        let offset = if valid_end == 0 {
-            file.set_len(0)?;
-            file.seek(SeekFrom::Start(0))?;
+        // Truncate any torn crash tail beyond the last CRC-valid frame.
+        file.set_len(offset)?;
+        file.seek(SeekFrom::Start(offset))?;
+        if offset == 0 {
             file.write_all(JOURNAL_MAGIC)?;
             file.flush()?;
-            JOURNAL_MAGIC.len() as u64
-        } else {
-            // Truncate any torn crash tail beyond the last CRC-valid frame.
-            file.set_len(valid_end)?;
-            file.seek(SeekFrom::Start(valid_end))?;
-            valid_end
-        };
+            offset = JOURNAL_MAGIC.len() as u64;
+        }
 
         let record_count = ops.len() as u64;
-        Ok((
-            Self {
-                path,
-                file,
-                offset,
-                record_count,
-                torn: false,
-                scratch: Vec::with_capacity(256),
-            },
-            ops,
-        ))
+        let scratch = Vec::with_capacity(256);
+        Ok((Self { path, file, offset, record_count, torn: false, scratch }, ops))
     }
 
     /// Recovery needs at least one valid record. Inspect only the first frame,
@@ -217,27 +196,17 @@ impl MetadataJournal {
         Ok(!decode_frames(&frame).0.is_empty())
     }
 
-    /// Read and decode all CRC-valid frames from an existing `journal.bin` WITHOUT modifying or
-    /// truncating the file (fail-closed on I/O errors or corrupt headers).
-    pub fn read_ops(path: &Path) -> Result<Vec<JournalOp>> {
-        Self::read_existing(path, false)
-    }
-
-    /// A valid prefix is sufficient for replay, but cannot prove that
-    /// deleting an offline workspace is safe.
+    /// Read and decode every frame of an existing `journal.bin` WITHOUT modifying the file. A valid
+    /// prefix is sufficient for replay, but cannot prove that deleting an offline workspace is safe,
+    /// so a torn tail is an error here, like an I/O error or a corrupt header.
     pub fn read_complete_ops(path: &Path) -> Result<Vec<JournalOp>> {
-        Self::read_existing(path, true)
-    }
-
-    fn read_existing(path: &Path, require_complete: bool) -> Result<Vec<JournalOp>> {
-        let mut raw = Vec::new();
-        File::open(path)?.read_to_end(&mut raw)?;
+        let raw = fs::read(path)?;
         if raw.is_empty() { return Ok(Vec::new()); }
         let Some(body) = raw.strip_prefix(JOURNAL_MAGIC) else {
             return Err(VfsError::Io(format!("corrupt journal header in {}", path.display())));
         };
         let (ops, valid) = decode_frames(body);
-        if require_complete && valid != body.len() {
+        if valid != body.len() {
             return Err(VfsError::Io(format!("incomplete journal in {}", path.display())));
         }
         Ok(ops)
@@ -277,10 +246,6 @@ impl MetadataJournal {
         Ok(())
     }
 
-    pub fn byte_offset(&self) -> u64 {
-        self.offset
-    }
-
     pub fn record_count(&self) -> u64 {
         self.record_count
     }
@@ -291,24 +256,15 @@ impl MetadataJournal {
 
     /// Atomic `temp + sync_data + rename` journal compaction.
     pub fn compact(&mut self, ops: &[JournalOp]) -> Result<()> {
-        let parent = self
-            .path
-            .parent()
-            .ok_or_else(|| VfsError::Io("journal path has no parent".into()))?;
-        let tmp_name = format!(
-            ".journal.tmp.{}.{}",
-            std::process::id(),
-            rand::random::<u32>()
-        );
-        let tmp_path = parent.join(tmp_name);
+        let parent = self.path.parent().ok_or_else(|| VfsError::Io("journal path has no parent".into()))?;
+        let tmp_path = parent.join(format!(".journal.tmp.{}.{}", std::process::id(), rand::random::<u32>()));
 
         let mut total_bytes = JOURNAL_MAGIC.len() as u64;
         let mut tmp = OpenOptions::new().create_new(true).read(true).write(true).open(&tmp_path)?;
         let res = (|| -> Result<()> {
             tmp.write_all(JOURNAL_MAGIC)?;
             for op in ops {
-                let payload = encode_op(op);
-                let frame = wrap_frame(&payload);
+                let frame = wrap_frame(&encode_op(op));
                 tmp.write_all(&frame)?;
                 total_bytes = total_bytes.saturating_add(frame.len() as u64);
             }
@@ -342,88 +298,61 @@ fn wrap_frame(payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Decode the valid frames at the start of `buf`, and the length of that prefix.
 fn decode_frames(buf: &[u8]) -> (Vec<JournalOp>, usize) {
     let mut ops = Vec::new();
-    let mut pos = 0usize;
-    while pos.saturating_add(8) <= buf.len() {
-        let len = u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
-        let expected_crc =
-            u32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]);
-        let payload_start = pos + 8;
-        let payload_end = match payload_start.checked_add(len) {
-            Some(end) if end <= buf.len() => end,
-            _ => break, // Torn crash frame at tail
-        };
-        let payload = &buf[payload_start..payload_end];
-        if crc32fast::hash(payload) != expected_crc {
-            break; // Checksum mismatch at torn tail
-        }
-        match decode_op(payload) {
-            Some(op) => {
-                ops.push(op);
-                pos = payload_end;
-            }
-            None => break,
-        }
+    let mut rest = buf;
+    let mut valid = 0;
+    while let Some(op) = decode_frame(&mut rest) {
+        ops.push(op);
+        valid = buf.len() - rest.len();
     }
-    (ops, pos)
+    (ops, valid)
 }
 
-struct Cursor<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+/// The next frame, or `None` at the end, on a torn crash frame, a checksum mismatch or an unknown record.
+fn decode_frame(c: &mut &[u8]) -> Option<JournalOp> {
+    let len = u32::decode_from(c)?;
+    let expected_crc = u32::decode_from(c)?;
+    let payload = c.split_off(..len as usize)?;
+    if crc32fast::hash(payload) != expected_crc {
+        return None;
     }
-
-    fn is_empty(&self) -> bool {
-        self.pos >= self.buf.len()
-    }
-
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let end = self.pos.checked_add(n)?;
-        if end > self.buf.len() {
-            return None;
-        }
-        let slice = &self.buf[self.pos..end];
-        self.pos = end;
-        Some(slice)
-    }
+    decode_op(payload)
 }
 
 trait JournalField: Sized {
     fn encode_to(&self, out: &mut Vec<u8>);
-    fn decode_from(c: &mut Cursor<'_>) -> Option<Self>;
+    fn decode_from(c: &mut &[u8]) -> Option<Self>;
 }
 
 impl JournalField for bool {
     fn encode_to(&self, out: &mut Vec<u8>) { out.push(u8::from(*self)); }
-    fn decode_from(c: &mut Cursor<'_>) -> Option<Self> { Some(c.take(1)?[0] != 0) }
+    fn decode_from(c: &mut &[u8]) -> Option<Self> { Some(*c.split_off_first()? != 0) }
 }
-impl JournalField for u32 {
-    fn encode_to(&self, out: &mut Vec<u8>) { out.extend_from_slice(&self.to_le_bytes()); }
-    fn decode_from(c: &mut Cursor<'_>) -> Option<Self> { Some(u32::from_le_bytes(c.take(4)?.try_into().ok()?)) }
+macro_rules! le_int_field {
+    ($( $int:ty ),*) => { $(
+        impl JournalField for $int {
+            fn encode_to(&self, out: &mut Vec<u8>) { out.extend_from_slice(&self.to_le_bytes()); }
+            fn decode_from(c: &mut &[u8]) -> Option<Self> {
+                let (bytes, rest) = c.split_first_chunk()?;
+                *c = rest;
+                Some(<$int>::from_le_bytes(*bytes))
+            }
+        }
+    )* };
 }
-impl JournalField for u64 {
-    fn encode_to(&self, out: &mut Vec<u8>) { out.extend_from_slice(&self.to_le_bytes()); }
-    fn decode_from(c: &mut Cursor<'_>) -> Option<Self> { Some(u64::from_le_bytes(c.take(8)?.try_into().ok()?)) }
-}
-impl JournalField for i64 {
-    fn encode_to(&self, out: &mut Vec<u8>) { out.extend_from_slice(&self.to_le_bytes()); }
-    fn decode_from(c: &mut Cursor<'_>) -> Option<Self> { Some(i64::from_le_bytes(c.take(8)?.try_into().ok()?)) }
-}
+le_int_field!(u32, u64, i64);
+
 impl JournalField for String {
     fn encode_to(&self, out: &mut Vec<u8>) {
         let bytes = self.as_bytes();
         (bytes.len() as u32).encode_to(out);
         out.extend_from_slice(bytes);
     }
-    fn decode_from(c: &mut Cursor<'_>) -> Option<Self> {
+    fn decode_from(c: &mut &[u8]) -> Option<Self> {
         let len = u32::decode_from(c)? as usize;
-        std::str::from_utf8(c.take(len)?).ok().map(ToOwned::to_owned)
+        std::str::from_utf8(c.split_off(..len)?).ok().map(ToOwned::to_owned)
     }
 }
 
@@ -447,10 +376,8 @@ macro_rules! journal_op_codec {
             out
         }
 
-        fn decode_op(payload: &[u8]) -> Option<JournalOp> {
-            let mut c = Cursor::new(payload);
-            let tag = c.take(1)?[0];
-            match tag {
+        fn decode_op(mut c: &[u8]) -> Option<JournalOp> {
+            match *c.split_off_first()? {
                 $( $tag => Some(JournalOp::$variant {
                     $( $field: JournalField::decode_from(&mut c)?, )*
                     $( $( $late: if c.is_empty() { Default::default() } else { JournalField::decode_from(&mut c)? }, )+ )?
@@ -538,7 +465,7 @@ mod tests {
             }
             j.sync().unwrap();
             assert_eq!(j.record_count(), ops.len() as u64);
-            assert!(j.byte_offset() > 8);
+            assert!(j.offset > 8);
         }
 
         // Simulate a torn crash write at the tail
@@ -551,16 +478,15 @@ mod tests {
         let bad = dir.join("bad.bin");
         fs::write(&bad, [JOURNAL_MAGIC.as_slice(), &[0u8; 8]].concat()).unwrap();
         assert!(!MetadataJournal::has_records(&bad).unwrap());
-        assert_eq!(MetadataJournal::read_ops(&path).unwrap(), ops);
         assert!(MetadataJournal::read_complete_ops(&path).is_err());
         let (mut j, replayed) = MetadataJournal::open_and_replay(&path).unwrap();
         assert_eq!(replayed, ops);
         assert_eq!(MetadataJournal::read_complete_ops(&path).unwrap(), ops);
 
-        // Bad header fails closed in read_ops; read-only fd failure marks torn and compact recovers.
+        // Bad header fails closed in read_complete_ops; read-only fd failure marks torn and compact recovers.
         let corrupt = dir.join("corrupt.bin");
         fs::write(&corrupt, b"BAD").unwrap();
-        assert!(MetadataJournal::read_ops(&corrupt).is_err());
+        assert!(MetadataJournal::read_complete_ops(&corrupt).is_err());
 
         #[cfg(target_os = "linux")]
         {

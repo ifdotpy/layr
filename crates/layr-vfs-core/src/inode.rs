@@ -63,6 +63,12 @@ pub struct DirState {
     pub version: u64,
 }
 
+impl DirState {
+    pub(crate) fn child_pairs(&self) -> Vec<(String, u64)> {
+        self.children.iter().map(|(name, &ino)| (name.clone(), ino)).collect()
+    }
+}
+
 /// Per-inode structured state protected by its own fine-grained `Mutex`.
 #[derive(Debug)]
 pub struct InodeState {
@@ -188,19 +194,9 @@ impl Inode {
     /// Saturating decrement of `nlookup`; returns the new count.
     #[inline]
     pub fn dec_lookup(&self, delta: u64) -> u64 {
-        let mut cur = self.nlookup.load(Ordering::Acquire);
-        loop {
-            let next = cur.saturating_sub(delta);
-            match self.nlookup.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return next,
-                Err(actual) => cur = actual,
-            }
-        }
+        self.nlookup
+            .update(Ordering::AcqRel, Ordering::Acquire, |n| n.saturating_sub(delta))
+            .saturating_sub(delta)
     }
 
     #[inline]
@@ -238,6 +234,38 @@ impl InodeInit {
             symlink_target: None, is_managed_link: false, opaque: false,
         }
     }
+
+    fn into_inode(self, ino: u64, generation: u64, ctime_ns: u64) -> Arc<Inode> {
+        Arc::new(Inode {
+            ino,
+            generation: AtomicU64::new(generation),
+            kind: self.kind,
+            nlookup: AtomicU64::new(self.initial_nlookup),
+            size: AtomicU64::new(self.size),
+            mtime: Mutex::new((self.mtime, self.mtime_nsec)),
+            ctime_ns: AtomicU64::new(ctime_ns),
+            has_explicit_mtime: AtomicBool::new(self.has_explicit_mtime),
+            mode: AtomicU32::new(self.mode & 0o7777),
+            in_upper: AtomicBool::new(self.in_upper),
+            nlink: AtomicU32::new(1),
+            parent_ino: AtomicU64::new(self.parent_ino),
+            writable_opens: AtomicU32::new(0),
+            siblings_prefetched: AtomicBool::new(false),
+            write_lock: Mutex::new(()),
+            state: Mutex::new(InodeState {
+                name: self.name,
+                attached: true,
+                detached_parent_ino: 0,
+                lower_ref: self.lower_ref,
+                upper_rel_path: self.upper_rel_path,
+                upper_epoch: self.upper_epoch,
+                symlink_target: self.symlink_target,
+                is_managed_link: self.is_managed_link,
+                dir: (self.kind == FileType::Directory)
+                    .then(|| DirState { opaque: self.opaque, version: 1, ..DirState::default() }),
+            }),
+        })
+    }
 }
 
 struct Slot {
@@ -274,48 +302,15 @@ impl std::fmt::Debug for InodeSlab {
 
 impl InodeSlab {
     pub fn new_with_root(root_lower_dirs: Vec<LowerDirBinding>, root_mtime: i64) -> Self {
-        let root = Arc::new(Inode {
-            ino: ROOT_INO,
-            generation: AtomicU64::new(1),
-            kind: FileType::Directory,
-            nlookup: AtomicU64::new(1),
-            size: AtomicU64::new(0),
-            mtime: Mutex::new((root_mtime, 0)),
-            ctime_ns: AtomicU64::new(wall_clock_ns()),
-            has_explicit_mtime: AtomicBool::new(false),
-            mode: AtomicU32::new(0o755),
-            in_upper: AtomicBool::new(false),
-            nlink: AtomicU32::new(1),
-            parent_ino: AtomicU64::new(ROOT_INO),
-            writable_opens: AtomicU32::new(0),
-            siblings_prefetched: AtomicBool::new(false),
-            write_lock: Mutex::new(()),
-            state: Mutex::new(InodeState {
-                name: String::new(),
-                attached: true,
-                detached_parent_ino: 0,
-                lower_ref: Some(LowerRef::Dirs(root_lower_dirs)),
-                upper_rel_path: None,
-                upper_epoch: None,
-                symlink_target: None,
-                is_managed_link: false,
-                dir: Some(DirState::default()),
-            }),
-        });
-
+        let mut init = InodeInit::new(FileType::Directory, ROOT_INO, String::new(), 0o755, root_mtime);
+        init.initial_nlookup = 1;
+        init.lower_ref = Some(LowerRef::Dirs(root_lower_dirs));
+        let root = init.into_inode(ROOT_INO, 1, wall_clock_ns());
         Self {
             inner: RwLock::new(SlabInner {
                 slots: vec![
-                    Slot {
-                        generation: 0,
-                        min_ctime_ns: 0,
-                        node: None,
-                    },
-                    Slot {
-                        generation: 1,
-                        min_ctime_ns: 0,
-                        node: Some(root),
-                    },
+                    Slot { generation: 0, min_ctime_ns: 0, node: None },
+                    Slot { generation: 1, min_ctime_ns: 0, node: Some(root) },
                 ],
                 free_list: Vec::new(),
                 upper_free_list: Vec::new(),
@@ -360,54 +355,11 @@ impl InodeSlab {
         } else {
             let idx = g.slots.len();
             let generation = min_gen.max(1);
-            g.slots.push(Slot {
-                generation,
-                min_ctime_ns: 0,
-                node: None,
-            });
+            g.slots.push(Slot { generation, min_ctime_ns: 0, node: None });
             (idx, generation, if init.in_upper { wall_clock_ns() } else { base_ctime })
         };
 
-        let dir = if init.kind == FileType::Directory {
-            Some(DirState {
-                children: BTreeMap::new(),
-                whiteouts: HashSet::new(),
-                opaque: init.opaque,
-                version: 1,
-            })
-        } else {
-            None
-        };
-
-        let node = Arc::new(Inode {
-            ino: idx as u64,
-            generation: AtomicU64::new(generation),
-            kind: init.kind,
-            nlookup: AtomicU64::new(init.initial_nlookup),
-            size: AtomicU64::new(init.size),
-            mtime: Mutex::new((init.mtime, init.mtime_nsec)),
-            ctime_ns: AtomicU64::new(ctime_ns),
-            has_explicit_mtime: AtomicBool::new(init.has_explicit_mtime),
-            mode: AtomicU32::new(init.mode & 0o7777),
-            in_upper: AtomicBool::new(init.in_upper),
-            nlink: AtomicU32::new(1),
-            parent_ino: AtomicU64::new(init.parent_ino),
-            writable_opens: AtomicU32::new(0),
-            siblings_prefetched: AtomicBool::new(false),
-            write_lock: Mutex::new(()),
-            state: Mutex::new(InodeState {
-                name: init.name,
-                attached: true,
-                detached_parent_ino: 0,
-                lower_ref: init.lower_ref,
-                upper_rel_path: init.upper_rel_path,
-                upper_epoch: init.upper_epoch,
-                symlink_target: init.symlink_target,
-                is_managed_link: init.is_managed_link,
-                dir,
-            }),
-        });
-
+        let node = init.into_inode(idx as u64, generation, ctime_ns);
         g.slots[idx].node = Some(node.clone());
         g.live_count = g.live_count.saturating_add(1);
         node
@@ -456,65 +408,17 @@ impl InodeSlab {
         }
     }
 
-    /// Full ancestor-walk attachment check (fixes the `parent != 0` orphan bug!).
-    ///
-    /// Returns `true` iff `ino` and EVERY ancestor up to `ROOT_INO` is live and attached.
-    pub fn is_attached(&self, ino: u64) -> bool {
-        if ino == ROOT_INO {
-            return true;
-        }
-        if ino == 0 {
-            return false;
-        }
-        let mut cur = ino;
-        for _ in 0..MAX_ANCESTOR_DEPTH {
-            let Some(node) = self.get(cur) else {
-                return false;
-            };
-            let attached = node.state.lock().unwrap().attached;
-            if !attached {
-                return false;
-            }
-            if cur == ROOT_INO {
-                return true;
-            }
-            let parent = node.parent_ino.load(Ordering::Acquire);
-            if parent == 0 || parent == cur {
-                return false;
-            }
-            cur = parent;
-        }
-        false
-    }
-
-    /// Resolve the full canonical relative path (`"a/b/c"`, or `""` for root) by walking
-    /// every ancestor to `ROOT_INO`. Returns `None` if `ino` or any ancestor is detached.
-    pub fn path_of(&self, ino: u64) -> Option<String> {
-        if ino == ROOT_INO {
-            return Some(String::new());
-        }
-        if ino == 0 {
-            return None;
-        }
-        let mut parts: Vec<String> = Vec::new();
+    /// Visit `ino` and every ancestor up to `ROOT_INO`. `None` if `visit` stops the walk, or if it
+    /// meets a freed or detached inode before the root.
+    #[inline]
+    fn walk_to_root(&self, ino: u64, mut visit: impl FnMut(&Inode) -> Option<()>) -> Option<()> {
         let mut cur = ino;
         for _ in 0..MAX_ANCESTOR_DEPTH {
             let node = self.get(cur)?;
-            let (attached, name) = {
-                let st = node.state.lock().unwrap();
-                (st.attached, st.name.clone())
-            };
-            if !attached {
-                return None;
-            }
+            visit(&node)?;
             if cur == ROOT_INO {
-                parts.reverse();
-                return Some(parts.join("/"));
+                return Some(());
             }
-            if name.is_empty() {
-                return None;
-            }
-            parts.push(name);
             let parent = node.parent_ino.load(Ordering::Acquire);
             if parent == 0 || parent == cur {
                 return None;
@@ -524,6 +428,41 @@ impl InodeSlab {
         None
     }
 
+    /// Full ancestor-walk attachment check (fixes the `parent != 0` orphan bug!).
+    ///
+    /// Returns `true` iff `ino` and EVERY ancestor up to `ROOT_INO` is live and attached.
+    pub fn is_attached(&self, ino: u64) -> bool {
+        ino == ROOT_INO || self.walk_to_root(ino, |node| node.state.lock().unwrap().attached.then_some(())).is_some()
+    }
+
+    /// Inode of the directory that holds `ino`, or `None` if `ino` is detached. Root is its own parent.
+    pub fn parent_of(&self, ino: u64) -> Option<u64> {
+        if ino == ROOT_INO { return Some(ROOT_INO); }
+        let parent = self.get(ino)?.parent_ino.load(Ordering::Acquire);
+        self.is_attached(ino).then_some(parent)
+    }
+
+    /// Resolve the full canonical relative path (`"a/b/c"`, or `""` for root) by walking
+    /// every ancestor to `ROOT_INO`. Returns `None` if `ino` or any ancestor is detached.
+    pub fn path_of(&self, ino: u64) -> Option<String> {
+        if ino == ROOT_INO {
+            return Some(String::new());
+        }
+        let mut parts: Vec<String> = Vec::with_capacity(8);
+        self.walk_to_root(ino, |node| {
+            let st = node.state.lock().unwrap();
+            if node.ino != ROOT_INO {
+                if st.name.is_empty() {
+                    return None;
+                }
+                parts.push(st.name.clone());
+            }
+            st.attached.then_some(())
+        })?;
+        parts.reverse();
+        Some(parts.join("/"))
+    }
+
     /// Check whether `potential_ancestor` is an ancestor of (or equal to) `ino`.
     pub fn is_ancestor(&self, potential_ancestor: u64, ino: u64) -> bool {
         let mut cur = ino;
@@ -531,17 +470,13 @@ impl InodeSlab {
             if cur == potential_ancestor {
                 return true;
             }
-            if cur == ROOT_INO || cur == 0 {
+            if cur == ROOT_INO {
                 return false;
             }
-            let Some(node) = self.get(cur) else {
-                return false;
-            };
-            let parent = node.parent_ino.load(Ordering::Acquire);
-            if parent == 0 || parent == cur {
-                return false;
+            match self.get(cur).map(|node| node.parent_ino.load(Ordering::Acquire)) {
+                Some(parent) if parent != 0 && parent != cur => cur = parent,
+                _ => return false,
             }
-            cur = parent;
         }
         false
     }
@@ -559,36 +494,27 @@ impl InodeSlab {
                 continue;
             };
             let prev_parent = node.parent_ino.load(Ordering::Acquire);
-            let children: Vec<u64> = {
+            let children = {
                 let mut st = node.state.lock().unwrap();
                 st.attached = false;
                 if prev_parent != 0 {
                     st.detached_parent_ino = prev_parent;
                 }
-                if let Some(dir) = st.dir.as_mut() {
-                    std::mem::take(&mut dir.children).into_values().collect()
-                } else {
-                    Vec::new()
-                }
+                st.dir.as_mut().map(|dir| std::mem::take(&mut dir.children)).unwrap_or_default()
             };
             node.parent_ino.store(0, Ordering::Release);
             if node.kind != FileType::Directory {
                 node.nlink.store(0, Ordering::Release);
             }
             detached.push(node);
-            stack.extend(children);
+            stack.extend(children.into_values());
         }
         detached
     }
 
     /// Collect all non-root live inodes currently in the slab.
     pub fn all_non_root_inodes(&self) -> Vec<Arc<Inode>> {
-        let g = self.inner.read().unwrap();
-        g.slots
-            .iter()
-            .skip(2)
-            .filter_map(|s| s.node.clone())
-            .collect()
+        self.inner.read().unwrap().slots.iter().skip(2).filter_map(|s| s.node.clone()).collect()
     }
 }
 

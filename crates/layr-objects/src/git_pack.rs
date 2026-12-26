@@ -10,6 +10,7 @@
 //! [`DELTA_CACHE_BYTES`] budget, and delta chains are resolved iteratively with a depth limit and
 //! a cycle check.
 
+use crate::fsutil::opt_io;
 use crate::git_codec::{git_hash, GitObjKind};
 use crate::id::GitOid;
 use anyhow::{anyhow, bail, Context, Result};
@@ -21,7 +22,7 @@ use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::SystemTime;
 
 const IDX_MAGIC: [u8; 4] = [0xff, b't', b'O', b'c'];
@@ -100,6 +101,9 @@ pub enum Located {
     Whole(GitObject),
 }
 
+/// A pack that holds an object, and the object's offset in it.
+type PackHit = (Arc<GitPack>, u64);
+
 /// Finds a REF_DELTA base that is not in the pack being read.
 pub type LocateBase<'a> = &'a dyn Fn(&GitOid) -> Result<Option<Located>>;
 
@@ -131,6 +135,16 @@ impl std::fmt::Debug for GitPack {
         f.debug_struct("GitPack").field("pack", &self.pack_path).field("count", &self.count).finish()
     }
 }
+
+/// The entries whose object ID starts with `first`, from the fanout table.
+fn idx_bucket(idx: &[u8], first: u8) -> std::ops::Range<usize> {
+    let end = |i: usize| be32(idx, 8 + i * 4) as usize;
+    let first = first as usize;
+    (if first == 0 { 0 } else { end(first - 1) })..end(first)
+}
+
+/// The object ID of entry `i`.
+fn idx_oid(idx: &[u8], i: usize) -> &[u8] { &idx[IDX_HEADER + i * 20..IDX_HEADER + i * 20 + 20] }
 
 /// The pack offset of entry `i`. Large offsets are read only from the 64-bit table, which ends
 /// 40 bytes before the end of the index (the pack and index checksums).
@@ -185,12 +199,10 @@ impl GitPack {
         if tail[..] != idx[idx.len() - 40..idx.len() - 20] {
             bail!("Git pack {} checksum does not match its index", pack_path.display());
         }
-        let oid_at = |i: usize| &idx[IDX_HEADER + i * 20..IDX_HEADER + i * 20 + 20];
         for i in 0..count {
-            let first = oid_at(i)[0] as usize;
-            let lo = if first == 0 { 0 } else { fan(first - 1) };
-            if i < lo || i >= fan(first) { bail!("corrupt fanout in {}", idx_path.display()); }
-            if i > 0 && oid_at(i - 1) >= oid_at(i) { bail!("unsorted object IDs in {}", idx_path.display()); }
+            let oid = idx_oid(&idx, i);
+            if !idx_bucket(&idx, oid[0]).contains(&i) { bail!("corrupt fanout in {}", idx_path.display()); }
+            if i > 0 && idx_oid(&idx, i - 1) >= oid { bail!("unsorted object IDs in {}", idx_path.display()); }
             let off = idx_offset(&idx, count, i).ok_or_else(|| anyhow!("corrupt large offset in {}", idx_path.display()))?;
             if off < PACK_HEADER || off >= pack_len - 20 { bail!("offset {off} outside the pack in {}", idx_path.display()); }
         }
@@ -209,22 +221,14 @@ impl GitPack {
 
     /// Every object ID the index lists, in index order.
     pub fn oids(&self) -> impl Iterator<Item = GitOid> + '_ {
-        (0..self.count).map(|i| GitOid(self.oid_at(i).try_into().expect("index entries are 20 bytes")))
-    }
-
-    fn oid_at(&self, i: usize) -> &[u8] {
-        let at = IDX_HEADER + i * 20;
-        &self.idx[at..at + 20]
+        (0..self.count).map(|i| GitOid(idx_oid(&self.idx, i).try_into().expect("index entries are 20 bytes")))
     }
 
     fn position(&self, oid: &GitOid) -> Option<usize> {
-        let first = oid.0[0] as usize;
-        let lo = if first == 0 { 0 } else { be32(&self.idx, 8 + (first - 1) * 4) as usize };
-        let hi = be32(&self.idx, 8 + first * 4) as usize;
-        let mut slice = lo..hi;
+        let mut slice = idx_bucket(&self.idx, oid.0[0]);
         while slice.start < slice.end {
             let mid = (slice.start + slice.end) / 2;
-            match self.oid_at(mid).cmp(&oid.0[..]) {
+            match idx_oid(&self.idx, mid).cmp(&oid.0[..]) {
                 std::cmp::Ordering::Equal => return Some(mid),
                 std::cmp::Ordering::Less => slice.start = mid + 1,
                 std::cmp::Ordering::Greater => slice.end = mid,
@@ -394,11 +398,7 @@ enum EntryBase {
 /// REF_DELTA base is looked up in the entry's own pack first, then through `locate`. The whole
 /// chain, across packs, is limited to [`MAX_DELTA_CHAIN`] entries and may not visit an entry
 /// twice. The caller verifies the object ID.
-pub fn read_packed(pack: &Arc<GitPack>, offset: u64, locate: LocateBase<'_>) -> Result<GitObject> {
-    read_packed_limited(pack, offset, locate, pack.limit)
-}
-
-fn read_packed_limited(pack: &Arc<GitPack>, offset: u64, locate: LocateBase<'_>, limit: usize) -> Result<GitObject> {
+fn read_packed(pack: &Arc<GitPack>, offset: u64, locate: LocateBase<'_>, limit: usize) -> Result<GitObject> {
     let mut deltas: Vec<(Arc<GitPack>, u64, Vec<u8>)> = Vec::new();
     let mut seen: HashSet<(usize, u64)> = HashSet::new();
     let (mut cur, mut at, mut buffered) = (pack.clone(), offset, 0u64);
@@ -443,6 +443,31 @@ fn read_packed_limited(pack: &Arc<GitPack>, offset: u64, locate: LocateBase<'_>,
         if i + 1 < last { entry_pack.remember(entry_at, kind, &body); }
     }
     Ok((kind, body))
+}
+
+/// Read `oid` at `hit` and verify that its content has that ID.
+fn read_verified(oid: &GitOid, hit: &PackHit, locate: LocateBase<'_>, limit: usize) -> Result<GitObject> {
+    let (pack, offset) = hit;
+    let (kind, body) = read_packed(pack, *offset, locate, limit).with_context(|| format!("read Git object {oid}"))?;
+    if git_hash(kind, &body) != *oid { bail!("git object integrity failure for {oid} in {}", pack.pack_path.display()); }
+    Ok((kind, body))
+}
+
+/// The first of `packs` that holds `oid`.
+fn find_in<'a>(packs: impl IntoIterator<Item = &'a Arc<GitPack>>, oid: &GitOid) -> Option<PackHit> {
+    packs.into_iter().find_map(|p| p.find(oid).map(|at| (p.clone(), at)))
+}
+
+/// The sorted `.idx` file names in `dir`. A missing directory has none; any other error fails closed.
+fn idx_names(dir: &Path) -> Result<Vec<OsString>> {
+    let list = || format!("list {}", dir.display());
+    let mut names = Vec::new();
+    for entry in opt_io(fs::read_dir(dir)).with_context(list)?.into_iter().flatten() {
+        let name = entry.with_context(list)?.file_name();
+        if Path::new(&name).extension().is_some_and(|x| x == "idx") { names.push(name); }
+    }
+    names.sort();
+    Ok(names)
 }
 
 fn inflate_pack_entry(file: &File, at: u64, end: u64, head: &[u8], used: usize, size: usize, pack_path: &Path) -> Result<Vec<u8>> {
@@ -621,23 +646,8 @@ impl GitPackSet {
     /// arrives during the listing changes one of the two on the next check.
     /// A missing directory has no packs; any other error fails closed.
     fn scan(&self) -> Result<(Option<SystemTime>, Vec<OsString>)> {
-        let missing = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
-        let dir_mtime = match fs::metadata(&self.dir) {
-            Ok(m) => Some(m.modified()?),
-            Err(e) if missing(&e) => None,
-            Err(e) => return Err(e).with_context(|| format!("stat {}", self.dir.display())),
-        };
-        let mut names = Vec::new();
-        match fs::read_dir(&self.dir) {
-            Ok(rd) => for e in rd {
-                let name = e.with_context(|| format!("list {}", self.dir.display()))?.file_name();
-                if Path::new(&name).extension().is_some_and(|x| x == "idx") { names.push(name); }
-            },
-            Err(e) if missing(&e) => {}
-            Err(e) => return Err(e).with_context(|| format!("list {}", self.dir.display())),
-        }
-        names.sort();
-        Ok((dir_mtime, names))
+        let meta = opt_io(fs::metadata(&self.dir)).with_context(|| format!("stat {}", self.dir.display()))?;
+        Ok((meta.map(|m| m.modified()).transpose()?, idx_names(&self.dir)?))
     }
 
     /// Open every pack again. An index removed meanwhile (pack GC) is skipped; one that still
@@ -662,14 +672,7 @@ impl GitPackSet {
         *self.state.write().unwrap_or_else(|e| e.into_inner()) = PackSetState { loaded: true, dir_mtime, idx_names, packs, failed };
     }
 
-    fn find_in(st: &PackSetState, oid: &GitOid) -> Option<(Arc<GitPack>, u64)> {
-        st.packs.iter().find_map(|p| p.find(oid).map(|o| (p.clone(), o)))
-    }
-
-    fn miss(st: &PackSetState, oid: &GitOid) -> Result<Option<(Arc<GitPack>, u64)>> {
-        if st.failed.is_empty() { return Ok(None); }
-        bail!("Git object {oid} is not in a readable pack, and some packs could not be opened: {}", st.failed.join("; "))
-    }
+    fn state(&self) -> RwLockReadGuard<'_, PackSetState> { self.state.read().unwrap_or_else(|e| e.into_inner()) }
 
     fn unchanged(&self, st: &PackSetState) -> bool {
         st.loaded && st.failed.is_empty() && st.packs.iter().all(|p| p.is_at_path())
@@ -678,17 +681,16 @@ impl GitPackSet {
 
     /// Avoid re-reading and verifying every index for each batch of a transfer.
     pub(crate) fn reload_if_changed(&self) {
-        if self.unchanged(&self.state.read().unwrap_or_else(|e| e.into_inner())) { return; }
-        self.reload();
+        if !self.unchanged(&self.state()) { self.reload(); }
     }
 
     /// Find `oid`, checking the directory for added packs on a miss. A hit in a pack whose index
     /// or data file was unlinked (pack GC) reloads the set first, so we never trust a deleted pack.
-    pub(crate) fn lookup(&self, oid: &GitOid) -> Result<Option<(Arc<GitPack>, u64)>> {
+    pub(crate) fn lookup(&self, oid: &GitOid) -> Result<Option<PackHit>> {
         {
-            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let st = self.state();
             if st.loaded {
-                if let Some(hit) = Self::find_in(&st, oid) {
+                if let Some(hit) = find_in(&st.packs, oid) {
                     if hit.0.is_at_path() { return Ok(Some(hit)); }
                 } else if self.unchanged(&st) {
                     return Ok(None);
@@ -696,76 +698,54 @@ impl GitPackSet {
             }
         }
         self.reload();
-        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-        match Self::find_in(&st, oid) {
-            Some(hit) => Ok(Some(hit)),
-            None => Self::miss(&st, oid),
+        let st = self.state();
+        let hit = find_in(&st.packs, oid);
+        if hit.is_none() && !st.failed.is_empty() {
+            bail!("Git object {oid} is not in a readable pack, and some packs could not be opened: {}", st.failed.join("; "));
         }
+        Ok(hit)
     }
 
-    fn read_verified(&self, oid: &GitOid, pack: &Arc<GitPack>, offset: u64, pinned: bool) -> Result<GitObject> {
+    fn read_hit(&self, oid: &GitOid, hit: &PackHit, pinned: bool) -> Result<GitObject> {
         let locate = |base: &GitOid| {
-            let found = if pinned {
-                // Drop the read guard before calling `lookup` (which may take a write lock to reload).
-                let hit = { Self::find_in(&self.state.read().unwrap_or_else(|e| e.into_inner()), base) };
-                match hit {
-                    Some(h) => Some(h),
-                    None => self.lookup(base)?,
-                }
-            } else {
-                self.lookup(base)?
-            };
+            // The read guard drops here: `lookup` may take the write lock to reload.
+            let loaded = pinned.then(|| find_in(&self.state().packs, base)).flatten();
+            let found = if loaded.is_some() { loaded } else { self.lookup(base)? };
             Ok(found.map(|(p, o)| Located::Packed(p, o)))
         };
-        let (kind, body) = read_packed(pack, offset, &locate).with_context(|| format!("read Git object {oid}"))?;
-        if git_hash(kind, &body) != *oid { bail!("git object integrity failure for {oid} in {}", pack.pack_path.display()); }
-        Ok((kind, body))
+        read_verified(oid, hit, &locate, hit.0.limit)
+    }
+
+    /// Find `oid` in the packs loaded now. Unless `pinned`, a hit in an unlinked pack reloads the set first.
+    fn find_loaded(&self, oid: &GitOid, pinned: bool) -> Option<PackHit> {
+        let st = self.state();
+        if !st.loaded { return None; }
+        let hit = find_in(&st.packs, oid)?;
+        if pinned || hit.0.is_at_path() { return Some(hit); }
+        drop(st);
+        self.reload();
+        find_in(&self.state().packs, oid)
     }
 
     pub(crate) fn read_if_loaded(&self, oid: &GitOid, pinned: bool) -> Result<Option<GitObject>> {
         let pinned = pinned || self.is_pinned();
-        let hit = {
-            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-            if !st.loaded { return Ok(None); }
-            match Self::find_in(&st, oid) {
-                Some(h) if pinned || h.0.is_at_path() => Some(h),
-                Some(_) => { drop(st); self.reload(); Self::find_in(&self.state.read().unwrap_or_else(|e| e.into_inner()), oid) }
-                None => None,
-            }
-        };
-        hit.map(|(pack, offset)| self.read_verified(oid, &pack, offset, pinned)).transpose()
+        self.find_loaded(oid, pinned).map(|hit| self.read_hit(oid, &hit, pinned)).transpose()
     }
 
     /// Whether a pack holds `oid`. Fails when no readable pack holds it and a pack is unreadable.
     pub fn contains(&self, oid: &GitOid) -> Result<bool> { Ok(self.lookup(oid)?.is_some()) }
 
     /// A snapshot for one import. The caller holds the shared GC barrier.
-    pub(crate) fn loaded_packs(&self) -> Vec<Arc<GitPack>> {
-        self.state.read().unwrap_or_else(|e| e.into_inner()).packs.clone()
-    }
-
-    /// Look up `oid` in the readable packs loaded now, without checking the directory for new packs.
-    pub fn contains_loaded(&self, oid: &GitOid) -> bool {
-        Self::find_in(&self.state.read().unwrap_or_else(|e| e.into_inner()), oid).is_some()
-    }
+    pub(crate) fn loaded_packs(&self) -> Vec<Arc<GitPack>> { self.state().packs.clone() }
 
     /// Read and verify `oid`. `Ok(None)` only when no pack holds it and every pack opened.
     pub fn read(&self, oid: &GitOid) -> Result<Option<GitObject>> {
-        self.lookup(oid)?.map(|(pack, offset)| self.read_verified(oid, &pack, offset, false)).transpose()
+        self.lookup(oid)?.map(|hit| self.read_hit(oid, &hit, false)).transpose()
     }
 
     /// Return the uncompressed size of `oid` from already-loaded packs without inflating whole objects.
     pub(crate) fn size_if_loaded(&self, oid: &GitOid) -> Result<Option<u64>> {
-        let hit = {
-            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-            if !st.loaded { return Ok(None); }
-            match Self::find_in(&st, oid) {
-                Some(h) if h.0.is_at_path() => Some(h),
-                Some(_) => { drop(st); self.reload(); Self::find_in(&self.state.read().unwrap_or_else(|e| e.into_inner()), oid) }
-                None => None,
-            }
-        };
-        hit.map(|(pack, offset)| pack.entry_size(offset)).transpose()
+        self.find_loaded(oid, false).map(|(pack, offset)| pack.entry_size(offset)).transpose()
     }
 
     /// Return the uncompressed size of `oid` across packs without inflating whole objects.
@@ -930,25 +910,22 @@ impl GitPackWriter {
         }
         let name = format!("pack-{}", hex::encode(sum));
         let (pack, index) = (pack_dir.join(format!("{name}.pack")), pack_dir.join(format!("{name}.idx")));
-        let reused = |path: PathBuf| -> Result<PackWrite> {
-            freshen_pack(&path)?;
-            Ok(PackWrite::Existing(path))
+        let reused = || -> Result<PackWrite> {
+            freshen_pack(&pack)?;
+            Ok(PackWrite::Existing(pack.clone()))
         };
         // Same content gives the same name. Keep an existing pair only when it is complete;
         // otherwise replace it with the pack just written.
-        if complete_pair(&pack, &index, &sum) { return reused(pack); }
+        if complete_pair(&pack, &index, &sum) { return reused(); }
         // Another import may publish the same pair at any moment, so a failed rename accepts a
         // complete pair. The final `.pack` is never removed: without its `.idx` it is never read.
-        if let Err(e) = fs::rename(&self.tmp_pack, &pack) {
-            if complete_pair(&pack, &index, &sum) { return reused(pack); }
-            return Err(e).with_context(|| format!("move {} into place", pack.display()));
+        for (tmp, dst) in [(&self.tmp_pack, &pack), (&tmp_idx, &index)] {
+            if let Err(e) = fs::rename(tmp, dst) {
+                if complete_pair(&pack, &index, &sum) { return reused(); }
+                return Err(e).with_context(|| format!("move {} into place", dst.display()));
+            }
+            sync_dir(pack_dir)?;
         }
-        sync_dir(pack_dir)?;
-        if let Err(e) = fs::rename(&tmp_idx, &index) {
-            if complete_pair(&pack, &index, &sum) { return reused(pack); }
-            return Err(e).with_context(|| format!("move {} into place", index.display()));
-        }
-        sync_dir(pack_dir)?;
         self.temp.paths.clear();
         Ok(PackWrite::Written(pack))
     }
@@ -1028,43 +1005,28 @@ impl SourceGitObjects {
     /// skips it. An alternates file over 1 MiB is refused. The per-read `limit` applies to
     /// each body, each delta target and the sum of buffered delta instructions.
     pub fn open(objects_dir: &Path, limit: usize) -> Result<Self> {
-        let missing = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
         let mut dirs = Vec::new();
         let mut queue = VecDeque::from([(objects_dir.to_path_buf(), 0)]);
         let mut seen = HashSet::new();
         while let Some((dir, depth)) = queue.pop_front() {
             let canon = match fs::canonicalize(&dir) {
                 Ok(canon) => canon,
-                Err(e) if depth > 0 && missing(&e) => continue,
+                Err(e) if depth > 0 && e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e).with_context(|| format!("open Git objects directory {}", dir.display())),
             };
             if !seen.insert(canon.clone()) { continue; }
+            let pack_dir = canon.join("pack");
             let mut packs = Vec::new();
-            match fs::read_dir(canon.join("pack")) {
-                Ok(rd) => {
-                    let mut idx = Vec::new();
-                    for e in rd {
-                        let path = e.with_context(|| format!("list {}", canon.join("pack").display()))?.path();
-                        if path.extension().is_some_and(|x| x == "idx") { idx.push(path); }
-                    }
-                    idx.sort();
-                    for p in idx { packs.push(Arc::new(GitPack::open_limited(&p, limit).context("open source Git pack")?)); }
-                }
-                Err(e) if missing(&e) => {}
-                Err(e) => return Err(e).with_context(|| format!("list {}", canon.join("pack").display())),
+            for name in idx_names(&pack_dir)? {
+                packs.push(Arc::new(GitPack::open_limited(&pack_dir.join(name), limit).context("open source Git pack")?));
             }
-            let alts = match File::open(canon.join("info/alternates")) {
-                Ok(file) => {
-                    let mut text = String::new();
-                    file.take(MAX_PREALLOC as u64 + 1).read_to_string(&mut text)
-                        .with_context(|| format!("read {}", canon.join("info/alternates").display()))?;
-                    if text.len() > MAX_PREALLOC { bail!("oversized Git alternates file in {}", canon.display()); }
-                    Some(text)
-                }
-                Err(e) if missing(&e) => None,
-                Err(e) => return Err(e).with_context(|| format!("read {}", canon.join("info/alternates").display())),
-            };
-            if depth < 5 && let Some(alts) = alts {
+            let (alts_path, mut alts) = (canon.join("info/alternates"), String::new());
+            let read_alts = || format!("read {}", alts_path.display());
+            if let Some(file) = opt_io(File::open(&alts_path)).with_context(read_alts)? {
+                file.take(MAX_PREALLOC as u64 + 1).read_to_string(&mut alts).with_context(read_alts)?;
+                if alts.len() > MAX_PREALLOC { bail!("oversized Git alternates file in {}", canon.display()); }
+            }
+            if depth < 5 {
                 for line in alts.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
                     let p = Path::new(line);
                     queue.push_back((if p.is_absolute() { p.to_path_buf() } else { canon.join(p) }, depth + 1));
@@ -1075,19 +1037,13 @@ impl SourceGitObjects {
         Ok(Self { dirs, limit })
     }
 
-    fn find(&self, oid: &GitOid) -> Option<(Arc<GitPack>, u64)> {
-        self.dirs.iter().flat_map(|(_, packs)| packs).find_map(|p| p.find(oid).map(|o| (p.clone(), o)))
-    }
+    fn find(&self, oid: &GitOid) -> Option<PackHit> { find_in(self.dirs.iter().flat_map(|(_, packs)| packs), oid) }
 
     fn read_loose(&self, oid: &GitOid, limit: usize) -> Result<Option<GitObject>> {
         let hex = oid.to_hex();
         for (dir, _) in &self.dirs {
             let path = dir.join(&hex[..2]).join(&hex[2..]);
-            let file = match File::open(&path) {
-                Ok(f) => f,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
-            };
+            let Some(file) = opt_io(File::open(&path)).with_context(|| format!("read {}", path.display()))? else { continue };
             // The header names the size: refuse an oversized object before inflating its body, and
             // never inflate past the size it names.
             let bad = || anyhow!("malformed loose Git object {}", path.display());
@@ -1118,16 +1074,14 @@ impl SourceGitObjects {
 
     pub(crate) fn read_limited(&self, oid: &GitOid, limit: usize) -> Result<Option<GitObject>> {
         let limit = limit.min(self.limit);
-        let Some((pack, off)) = self.find(oid) else { return self.read_loose(oid, limit) };
+        let Some(hit) = self.find(oid) else { return self.read_loose(oid, limit) };
         let locate = |base: &GitOid| -> Result<Option<Located>> {
             Ok(match self.find(base) {
                 Some((p, o)) => Some(Located::Packed(p, o)),
                 None => self.read_loose(base, limit)?.map(Located::Whole),
             })
         };
-        let (kind, body) = read_packed_limited(&pack, off, &locate, limit).with_context(|| format!("read Git object {oid}"))?;
-        if git_hash(kind, &body) != *oid { bail!("git object integrity failure for {oid} in {}", pack.pack_path.display()); }
-        Ok(Some((kind, body)))
+        read_verified(oid, &hit, &locate, limit).map(Some)
     }
 }
 
@@ -1530,7 +1484,7 @@ mod tests {
         // The sum of buffered deltas counts against the limit too.
         let pack = Arc::new(GitPack::open_limited(&only_file(&dir.join("pack"), "idx"), 350).unwrap());
         let none = |_: &GitOid| -> Result<Option<Located>> { Ok(None) };
-        assert!(is_too_large(&read_packed(&pack, pack.find(&r2).unwrap(), &none).unwrap_err()));
+        assert!(is_too_large(&read_packed(&pack, pack.find(&r2).unwrap(), &none, pack.limit).unwrap_err()));
         // A delta target over the limit is refused before any output exists.
         assert!(is_too_large(&apply_delta(b"abc", &[3, 0x80, 0x80, 0x80, 0x40, 1, b'x'], 1 << 20).unwrap_err()));
         // An index far larger than its pack allows is refused from its size, without reading it.

@@ -13,8 +13,8 @@ use crate::engine::{
     MAX_IDLE_RO_MOUNTS,
 };
 use crate::erofs::{
-    build_erofs_tree_to_pool_filtered, extract_erofs_bytes, BlockImageKind, BlockImageManifest,
-    DEFAULT_IMAGE_CHUNK_SIZE, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_MANIFEST,
+    build_erofs_tree_to_pool_filtered, extract_erofs_bytes, BlockImageKind, DEFAULT_IMAGE_CHUNK_SIZE,
+    IMAGE_ENTRY_EROFS, IMAGE_ENTRY_MANIFEST,
 };
 use crate::ublk::{resolve_block_backend, BlockBackendMode};
 use anyhow::{anyhow, bail, Context, Result};
@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::Command;
@@ -305,6 +306,10 @@ pub fn is_mountable_image_entry(
     }
 }
 
+fn is_erofs_image_tree(tree: &Tree) -> bool {
+    [IMAGE_ENTRY_MANIFEST, IMAGE_ENTRY_EROFS].iter().all(|name| tree.entries.get(*name).is_some_and(|e| e.object_id.is_some()))
+}
+
 struct PodMount {
     info: MountLeaseInfo,
     merged_path: PathBuf,
@@ -449,40 +454,16 @@ impl DaemonState {
         bail!("failed to fetch project metadata for '{project}' from peer or S3")
     }
 
-    fn materialize_tree_to_dir(
-        &self,
-        tree_id: ObjectId,
-        fetcher: &RemoteChunkFetcher,
-        dst: &Path,
-    ) -> Result<()> {
-        self.engine.ensure_blob_local(tree_id, fetcher)?;
-        let tree = Tree::decode(&self.engine.pool.get_blob(&tree_id)?)?;
-
-        if let (Some(meta_oid), Some(img_oid)) = (
-            tree.entries.get(IMAGE_ENTRY_MANIFEST).and_then(|e| e.object_id),
-            tree.entries.get(IMAGE_ENTRY_EROFS).and_then(|e| e.object_id),
-        ) {
-            self.engine.ensure_blob_local(meta_oid, fetcher)?;
-            let manifest: BlockImageManifest =
-                serde_json::from_slice(&self.engine.pool.get_blob(&meta_oid)?)?;
+    fn materialize_tree_to_dir(&self, tree_id: ObjectId, fetcher: &RemoteChunkFetcher, dst: &Path) -> Result<()> {
+        let tree = self.engine.load_tree(tree_id, fetcher)?;
+        if is_erofs_image_tree(&tree) {
+            let (manifest, chunks) = self.engine.load_image_chunks(tree_id, &tree, fetcher)?;
             if manifest.kind != BlockImageKind::Erofs {
                 bail!("from_state tree {tree_id} has unsupported block image kind {:?}", manifest.kind);
             }
-            self.engine.ensure_blob_local(img_oid, fetcher)?;
-            let cm = self.engine.pool.get_chunk_manifest(&img_oid)?;
-            self.engine.ensure_blobs_batch_local(&cm.chunks, fetcher)?;
-
-            let dev = ChunkedBlockDevice::new_with_shared_lru(
-                manifest.clone(),
-                cm.chunks,
-                self.engine.pool.clone(),
-                fetcher.clone(),
-                self.engine.rt.clone(),
-                self.engine.shared_lru.clone(),
-                self.engine.stats.clone(),
-            );
+            self.engine.ensure_blobs_batch_local(&chunks, fetcher)?;
             let mut img_bytes = vec![0u8; manifest.total_bytes as usize];
-            dev.read_at(0, &mut img_bytes)?;
+            self.engine.open_chunked_device(manifest, chunks, fetcher.clone()).read_at(0, &mut img_bytes)?;
             fs::create_dir_all(dst)?;
             extract_erofs_bytes(&img_bytes, dst)?;
             return Ok(());
@@ -501,12 +482,7 @@ impl DaemonState {
         Ok(clean)
     }
 
-    fn resolve_from_state_target(
-        &self,
-        state_id: &str,
-        peer_url: Option<&str>,
-        s3_url: Option<&str>,
-    ) -> Result<(String, ObjectId, RemoteChunkFetcher)> {
+    fn resolve_from_state_target(&self, state_id: &str, peer_url: Option<&str>, s3_url: Option<&str>) -> Result<(String, ObjectId, RemoteChunkFetcher)> {
         let clean_id = Self::clean_state_id(state_id)?;
         let state_oid = ObjectId::from_hex(clean_id)
             .with_context(|| format!("invalid from_state ObjectId '{clean_id}'"))?;
@@ -525,12 +501,7 @@ impl DaemonState {
         Ok((clean_id.to_string(), target_tree_id, fetcher))
     }
 
-    pub fn resolve_from_state_dir(
-        &self,
-        state_id: &str,
-        peer_url: Option<&str>,
-        s3_url: Option<&str>,
-    ) -> Result<PathBuf> {
+    pub fn resolve_from_state_dir(&self, state_id: &str, peer_url: Option<&str>, s3_url: Option<&str>) -> Result<PathBuf> {
         let clean_id = Self::clean_state_id(state_id)?;
         let states_root = self.cfg.data_root.join("states");
         let state_dir = states_root.join(clean_id);
@@ -555,16 +526,10 @@ impl DaemonState {
         Ok(state_dir)
     }
 
-    pub fn resolve_from_state_erofs_tree_id(
-        &self,
-        state_id: &str,
-        peer_url: Option<&str>,
-        s3_url: Option<&str>,
-    ) -> Result<Option<ObjectId>> {
+    pub fn resolve_from_state_erofs_tree_id(&self, state_id: &str, peer_url: Option<&str>, s3_url: Option<&str>) -> Result<Option<ObjectId>> {
         let (_, target_tree_id, fetcher) = self.resolve_from_state_target(state_id, peer_url, s3_url)?;
-        self.engine.ensure_blob_local(target_tree_id, &fetcher)?;
-        let tree = Tree::decode(&self.engine.pool.get_blob(&target_tree_id)?)?;
-        Ok((tree.entries.contains_key(IMAGE_ENTRY_MANIFEST) && tree.entries.contains_key(IMAGE_ENTRY_EROFS)).then_some(target_tree_id))
+        let tree = self.engine.load_tree(target_tree_id, &fetcher)?;
+        Ok(is_erofs_image_tree(&tree).then_some(target_tree_id))
     }
 
     fn handle_mount(&self, req: MountRequest) -> Result<MountResponse> {
@@ -730,11 +695,9 @@ impl DaemonState {
         let t0 = Instant::now();
         let (upper, devices, ro_keys) = {
             let guard = self.pod_mounts.lock().unwrap();
-            let pm = guard.get(&req.pod_id)
-                .ok_or_else(|| anyhow!("no overlayfs upperdir mounted for pod '{}'", req.pod_id))?;
-            let upper = pm.upper_path.clone()
-                .ok_or_else(|| anyhow!("no overlayfs upperdir mounted for pod '{}'", req.pod_id))?;
-            (upper, pm.devices.clone(), pm.ro_keys.clone())
+            guard.get(&req.pod_id)
+                .and_then(|pm| Some((pm.upper_path.clone()?, pm.devices.clone(), pm.ro_keys.clone())))
+                .ok_or_else(|| anyhow!("no overlayfs upperdir mounted for pod '{}'", req.pod_id))?
         };
         let base_mtime_cutoff = {
             let guard = self.engine.ro_mounts.lock().unwrap();
@@ -835,15 +798,14 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
 
     let state = Arc::new(DaemonState::new(cfg.clone(), tokio::runtime::Handle::current())?);
 
-    let metrics_task = if let Some(ref addr) = cfg.metrics_listen {
+    let mut background_tasks = Vec::new();
+    if let Some(ref addr) = cfg.metrics_listen {
         let (bound, handle) = spawn_metrics_server(addr, state.clone()).await?;
         eprintln!("Layr v2 NodeDaemon metrics listening on http://{bound}/metrics");
-        Some(handle)
-    } else {
-        None
-    };
+        background_tasks.push(handle);
+    }
 
-    let snapshotter_task = if let Some(ref snap_sock) = cfg.snapshotter_socket {
+    if let Some(ref snap_sock) = cfg.snapshotter_socket {
         let snap_cfg = crate::snapshotter::SnapshotterConfig {
             socket_path: snap_sock.clone(),
             root_dir: cfg.snapshotter_root.clone().unwrap_or_else(|| cfg.data_root.join("snapshotter")),
@@ -851,17 +813,15 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
             default_peer: cfg.peer_url.clone(),
         };
         let eng = state.engine().clone();
-        Some(tokio::spawn(async move {
+        background_tasks.push(tokio::spawn(async move {
             if let Err(e) = crate::snapshotter::run_snapshotter_server_with_engine(snap_cfg, Some(eng)).await {
                 eprintln!("Layr in-process snapshotter exited with error: {e:#}");
             }
-        }))
-    } else {
-        None
-    };
+        }));
+    }
 
     let disk_stats_state = state.clone();
-    let disk_stats_task = tokio::spawn(async move {
+    background_tasks.push(tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -869,15 +829,11 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
             let st = disk_stats_state.clone();
             let _ = tokio::task::spawn_blocking(move || st.refresh_nvme_pool_bytes()).await;
         }
-    });
+    }));
 
     let listener = UnixListener::bind(&cfg.socket_path)
         .with_context(|| format!("bind Unix socket {}", cfg.socket_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&cfg.socket_path, fs::Permissions::from_mode(0o666));
-    }
+    let _ = fs::set_permissions(&cfg.socket_path, fs::Permissions::from_mode(0o666));
 
     eprintln!(
         "Layr v2 NodeDaemon listening on unix://{} (nvme={}, mounts={}, drain={}s)",
@@ -918,9 +874,7 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
     }
 
     eprintln!("Layr NodeDaemon shutting down cleanly...");
-    if let Some(handle) = metrics_task { handle.abort(); }
-    if let Some(handle) = snapshotter_task { handle.abort(); }
-    disk_stats_task.abort();
+    for task in background_tasks { task.abort(); }
     let pod_ids: Vec<String> = state.pod_mounts.lock().unwrap().keys().cloned().collect();
     for pid in pod_ids { let _ = state.handle_unmount(&pid); }
     state.engine.shutdown_ro_mounts();
@@ -928,11 +882,14 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
     Ok(())
 }
 
-fn json_resp<T: Serialize>(code: StatusCode, val: &T) -> Result<(StatusCode, &'static str, Vec<u8>)> {
+/// Status, content type and body of a reply.
+type HttpReply = (StatusCode, &'static str, Vec<u8>);
+
+fn json_resp<T: Serialize>(code: StatusCode, val: &T) -> Result<HttpReply> {
     Ok((code, "application/json", serde_json::to_vec(val)?))
 }
 
-fn json_err(code: StatusCode, msg: &str) -> Result<(StatusCode, &'static str, Vec<u8>)> {
+fn json_err(code: StatusCode, msg: &str) -> Result<HttpReply> {
     json_resp(code, &serde_json::json!({ "error": msg }))
 }
 
@@ -944,19 +901,23 @@ async fn run_blocking<T: Send + 'static>(label: &str, f: impl FnOnce() -> Result
     tokio::task::spawn_blocking(f).await.map_err(|e| anyhow!("{label} task panicked: {e}"))?
 }
 
-async fn handle_http_inner(
-    req: Request<Incoming>,
-    state: Arc<DaemonState>,
-) -> Result<(StatusCode, &'static str, Vec<u8>)> {
+/// `GET /health` and `GET /metrics`, the only routes of the TCP listener; anything else is a 404.
+fn observability_reply(method: &Method, path: &str, state: &DaemonState) -> Result<HttpReply> {
+    match (method, path) {
+        (&Method::GET, "/v1/health" | "/health") => {
+            let h = state.handle_health();
+            json_resp(if h.draining { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK }, &h)
+        }
+        (&Method::GET, "/metrics") => Ok((StatusCode::OK, PROMETHEUS_CONTENT_TYPE, state.render_prometheus_metrics().into_bytes())),
+        _ => json_err(StatusCode::NOT_FOUND, "not found"),
+    }
+}
+
+async fn handle_http_inner(req: Request<Incoming>, state: Arc<DaemonState>) -> Result<HttpReply> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
 
     match (method, path.as_str()) {
-        (Method::GET, "/v1/health") | (Method::GET, "/health") => {
-            let h = state.handle_health();
-            json_resp(if h.draining { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK }, &h)
-        }
-        (Method::GET, "/metrics") => Ok((StatusCode::OK, PROMETHEUS_CONTENT_TYPE, state.render_prometheus_metrics().into_bytes())),
         (Method::GET, "/v1/leases") => json_resp(StatusCode::OK, &state.list_leases()),
         (Method::POST, "/v1/lease-info") => match state.find_lease(&read_json_body::<LeaseQueryRequest>(req).await?) {
             Some(info) => json_resp(StatusCode::OK, &info),
@@ -991,43 +952,29 @@ async fn handle_http_inner(
             let st = state.clone();
             json_resp(StatusCode::OK, &run_blocking("freeze", move || st.handle_freeze(freq)).await?)
         }
-        _ => json_err(StatusCode::NOT_FOUND, "not found"),
+        (method, path) => observability_reply(&method, path, &state),
     }
 }
 
-fn build_http_resp(code: StatusCode, content_type: &'static str, body: Vec<u8>) -> Response<Full<Bytes>> {
+fn build_http_resp(reply: Result<HttpReply>) -> Response<Full<Bytes>> {
+    let (code, content_type, body) = reply.unwrap_or_else(|err| (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "application/json",
+        serde_json::json!({ "error": format!("{err:#}") }).to_string().into_bytes(),
+    ));
     Response::builder().status(code).header("content-type", content_type).body(Full::new(Bytes::from(body))).unwrap()
 }
 
 pub(crate) async fn handle_http(
-    req: Request<Incoming>,
-    state: Arc<DaemonState>,
+    req: Request<Incoming>, state: Arc<DaemonState>,
 ) -> std::result::Result<Response<Full<Bytes>>, hyper::Error> {
-    let (code, ct, body) = match handle_http_inner(req, state).await {
-        Ok(ok) => ok,
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "application/json",
-            serde_json::to_vec(&serde_json::json!({ "error": format!("{err:#}") })).unwrap_or_default(),
-        ),
-    };
-    Ok(build_http_resp(code, ct, body))
+    Ok(build_http_resp(handle_http_inner(req, state).await))
 }
 
 async fn handle_metrics_http(
-    req: Request<Incoming>,
-    state: Arc<DaemonState>,
+    req: Request<Incoming>, state: Arc<DaemonState>,
 ) -> std::result::Result<Response<Full<Bytes>>, hyper::Error> {
-    let (code, ct, body) = match (req.method().clone(), req.uri().path()) {
-        (Method::GET, "/metrics") => (StatusCode::OK, PROMETHEUS_CONTENT_TYPE, state.render_prometheus_metrics().into_bytes()),
-        (Method::GET, "/health") | (Method::GET, "/v1/health") => {
-            let h = state.handle_health();
-            let status = if h.draining { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
-            (status, "application/json", serde_json::to_vec(&h).unwrap_or_default())
-        }
-        _ => (StatusCode::NOT_FOUND, "application/json", serde_json::to_vec(&serde_json::json!({ "error": "not found" })).unwrap_or_default()),
-    };
-    Ok(build_http_resp(code, ct, body))
+    Ok(build_http_resp(observability_reply(req.method(), req.uri().path(), &state)))
 }
 
 pub(crate) fn prune_old_state_dirs(states_root: &Path, max_keep: usize) {
@@ -1050,26 +997,16 @@ pub(crate) fn prune_old_state_dirs(states_root: &Path, max_keep: usize) {
     }
 }
 
-fn chown_path(path: &Path, uid: u32, gid: u32) {
-    #[cfg(unix)]
-    if let Ok(cpath) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) {
-        unsafe { let _ = libc::chown(cpath.as_ptr(), uid, gid); }
-    }
-    #[cfg(not(unix))]
-    let _ = (path, uid, gid);
-}
+fn chown_path(path: &Path, uid: u32, gid: u32) { let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid)); }
 
 async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = sigterm.recv() => {}
-            }
-            return;
-        }
+    use tokio::signal::unix::{signal, SignalKind};
+    let Ok(mut sigterm) = signal(SignalKind::terminate()) else {
+        let _ = tokio::signal::ctrl_c().await;
+        return;
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = sigterm.recv() => {}
     }
-    let _ = tokio::signal::ctrl_c().await;
 }

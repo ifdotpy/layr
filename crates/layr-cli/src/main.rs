@@ -88,9 +88,9 @@ enum Cmd {
     // =========================================================================
     // 1. State & Workspaces (primary v2.3 surface)
     // =========================================================================
-    /// Create project or open remote (`peer://`, `git://`, `s3://`)
+    /// Create project or open remote (`peer://`, Git, `s3://`)
     New {
-        /// Project name or remote URL (`peer://`, `git://`, `s3://`)
+        /// Project name or remote URL (`peer://`, Git, `s3://`)
         src: Option<String>,
         /// Local project name when opening a remote URL
         name: Option<String>,
@@ -105,7 +105,7 @@ enum Cmd {
         #[arg(long, default_value_t = 10)]
         priority: u32,
     },
-    /// Create or list workspaces (shortcuts: `ls`, `lines`)
+    /// Create a workspace (list with `layr ls`)
     #[command(after_help = "Use the run.id from a local work check to try an edit on the same input.\n  layr fork trial --from run:<id>")]
     Fork(cmd_surface::ForkOptions),
     /// Remove a workspace (pass `--reason` to record rejected approach for `why`)
@@ -209,10 +209,10 @@ Jobs
 Execution
   --sandbox  --no-net  --no-private  --keep  --save-caches  --freeze-on-fail
   --exclusive  --slots N  --no-lease  --on PEER  --remote NAME  --socket PATH
-  --memo KEY  --env-key KEY  --exclude PATH  --input PATH  --cache-failures  --no-cache
+  --memo KEY  --workspace DIR  --env-key KEY  --exclude PATH  --input PATH  --cache-failures  --no-cache
 
 Global
-  -p, --project NAME  -l, --line NAME  --home DIR  --workspace DIR  --json  -h, --help"#)]
+  -p, --project NAME  -l, --line NAME  --home DIR  --json  -h, --help"#)]
     Run(cmd_surface::UnifiedRunOptions),
 
     // =========================================================================
@@ -262,7 +262,7 @@ Global
     // =========================================================================
     // 5. Network (strict directional boundary: pull in / push out)
     // =========================================================================
-    /// Pull from remote (`peer://`, `s3://`, `git://`)
+    /// Pull from remote (`peer://`, `s3://`, Git)
     Pull {
         remote: Option<String>,
         #[arg(long)]
@@ -270,7 +270,7 @@ Global
         #[arg(long)]
         fetch_only: bool,
     },
-    /// Push to remote (`git://` zero-leak, `peer://`, `s3://`; or `oci://... --from <dir>`)
+    /// Push to remote (Git zero-leak, `peer://`, `s3://`; or `oci://... --from <dir>`)
     Push(cmd_surface::PushOptions),
 
     // =========================================================================
@@ -357,10 +357,6 @@ Global
         #[command(subcommand)]
         sub: QueueCmd,
     },
-    #[command(hide = true)]
-    Comment(CommentArgs),
-    #[command(hide = true)]
-    Screenshot(AttachArgs),
     #[command(hide = true)]
     Peer {
         #[command(subcommand)]
@@ -801,12 +797,6 @@ enum LayerCmd {
     Grant { layer: String, peer_id: String },
     /// Rotate and sign the active E2EE key for a private/asset layer for all authorized peers
     Rotate { layer: String },
-    /// Pin a path or glob in a layer so it stays hydrated locally
-    Pin { layer: String, path_glob: String },
-    /// Unpin a previously pinned path or glob in a layer
-    Unpin { layer: String, path_glob: String },
-    /// List pinned paths/globs (optionally filtered to a single layer)
-    Pins { layer: Option<String> },
 }
 
 #[derive(Subcommand, Debug)]
@@ -833,9 +823,6 @@ enum CacheCmd {
     /// writable shared mapping of a file in the cache: a write through one keeps the file's times.
     Save {
         name: Option<String>,
-        /// Deprecated no-op
-        #[arg(long, hide = true)]
-        sweep: bool,
         #[arg(long)]
         workspace: Option<PathBuf>,
         #[arg(long)]
@@ -873,15 +860,6 @@ enum CacheCmd {
     },
     /// Seed `layr-cc` action cache from a warm Ninja/GN out-dir or compile_commands.json
     SeedCc(cmd_cache_seed::CacheSeedCcArgs),
-    /// Deprecated: runs the command uncached (use `layr run --memo`)
-    #[command(hide = true)]
-    Retest {
-        test_name: String,
-        #[arg(long = "input")]
-        inputs: Vec<PathBuf>,
-        #[arg(last = true)]
-        command: Vec<String>,
-    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -984,20 +962,7 @@ enum DebugCmd {
 
 #[derive(Subcommand, Debug)]
 enum PeerCmd {
-    Id,
     Serve(cmd_net::PeerServeOptions),
-    Join {
-        addr: String,
-        code: String,
-        #[arg(long = "layer", value_delimiter = ',')]
-        layers: Vec<String>,
-    },
-    List,
-    Grant {
-        peer_id: String,
-        #[arg(value_delimiter = ',')]
-        caps: Vec<String>,
-    },
     /// Inspect remote peer pool, policy, and per-project cache usage
     Status {
         #[arg(long, alias = "remote")]
@@ -1061,6 +1026,13 @@ enum ConfigCmd {
     List,
 }
 
+/// Run `argv` unchanged and pass its exit code on; `launch_failure` when it cannot start.
+fn passthrough<A: AsRef<std::ffi::OsStr>>(argv: &[A], launch_failure: u8) -> ExitCode {
+    let Some((program, args)) = argv.split_first() else { return ExitCode::from(launch_failure) };
+    ExitCode::from(std::process::Command::new(program).args(args).status()
+        .map_or(launch_failure, |s| s.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1)))
+}
+
 fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
     let mut args = env::args_os();
     let argv0 = args.next()?;
@@ -1068,41 +1040,13 @@ fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    if bin_name == "layr-rustc" || bin_name == "layr2-rustc" {
-        let rustc_args: Vec<std::ffi::OsString> = args.collect();
-        match rustc_args.first().and_then(|s| s.to_str()) {
-            Some("--version" | "-V") if rustc_args.len() == 1 => {
-                println!("{bin_name} {} (deprecated passthrough)", env!("CARGO_PKG_VERSION"));
-                return Some(ExitCode::SUCCESS);
-            }
-            Some("--help" | "-h") => {
-                println!("Usage: {bin_name} <rustc> [args...]\n\nDeprecated no-op passthrough; build-cache sharing uses `layr cache` and `layr run`.");
-                return Some(ExitCode::SUCCESS);
-            }
-            None if rustc_args.is_empty() => {
-                println!("Usage: {bin_name} <rustc> [args...]\n\nDeprecated no-op passthrough; build-cache sharing uses `layr cache` and `layr run`.");
-                return Some(ExitCode::from(2));
-            }
-            _ => {
-                let code = std::process::Command::new(&rustc_args[0]).args(&rustc_args[1..]).status()
-                    .map(|s| s.code().unwrap_or(1)).unwrap_or(127);
-                return Some(ExitCode::from(u8::try_from(code).unwrap_or(1)));
-            }
-        }
-    }
     if bin_name != "layr-cc" && bin_name != "layr2-cc" {
         return None;
     }
     let raw_args: Vec<std::ffi::OsString> = args.collect();
-    let passthrough_os = |argv: &[std::ffi::OsString]| -> ExitCode {
-        let code = argv.first().and_then(|prog| {
-            std::process::Command::new(prog).args(&argv[1..]).status().ok().map(|s| s.code().unwrap_or(1))
-        }).unwrap_or(1);
-        ExitCode::from(u8::try_from(code).unwrap_or(1))
-    };
     let Some(compiler_args) = raw_args.iter().map(|a| a.to_str().map(str::to_owned)).collect::<Option<Vec<String>>>() else {
         // Non-UTF-8 arguments cannot go through the text cache protocol; run unchanged without lossy mangling.
-        return Some(passthrough_os(&raw_args));
+        return Some(passthrough(&raw_args, 1));
     };
     // The first argument is the compiler, so these never hide a compile.
     match compiler_args.first().map(String::as_str) {
@@ -1146,34 +1090,14 @@ fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
         return Some(ExitCode::from(code.clamp(0, 255) as u8));
     }
 
-    let code = match project_opt
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("no project"))
-        .and_then(|p| context::CliCtx::open_repo_with_cascade(&home, p)) {
-        Ok(repo) => {
-            let remote = layr_net::PeerActionCache::from_repo(&repo).ok().flatten();
-            let remote_ref = remote
-                .as_ref()
-                .map(|r| r as &dyn layr_cache::ActionCacheRemote);
-            layr_cache::ActionCache::exec_compiler_with_remote(&repo.pool, &repo.db, &compiler_args, remote_ref)
-        }
-        Err(_) => {
-            // Outside a Layr project, run the underlying compiler transparently so builds never break!
-            if compiler_args.is_empty() {
-                1
-            } else {
-                std::process::Command::new(&compiler_args[0])
-                    .args(&compiler_args[1..])
-                    .status()
-                    .map(|s| s.code().unwrap_or(1))
-                    .unwrap_or(1)
-            }
-        }
+    let Some(repo) = project_opt.and_then(|p| CliCtx::open_repo_with_cascade(&home, &p).ok()) else {
+        // Outside a Layr project, run the underlying compiler transparently so builds never break!
+        return Some(passthrough(&compiler_args, 1));
     };
-    Some(ExitCode::from(code.clamp(0, 255) as u8))
+    Some(ExitCode::from(cmd_collab::exec_compiler(&repo, &compiler_args).clamp(0, 255) as u8))
 }
 
-/// Rewrite 1:1 legacy top-level aliases into their canonical v2.3 subcommand paths before clap parses.
+/// The index of the first argument from `i` on that is not a global flag or its value.
 fn skip_global_flags(argv: &[String], mut i: usize) -> Option<usize> {
     while i < argv.len() {
         let a = argv[i].as_str();
@@ -1221,27 +1145,32 @@ fn refuse_git_commit(argv: &[String]) {
     }
 }
 
+/// Rewrite 1:1 legacy aliases into their canonical v2.3 subcommand paths before clap parses.
 /// Keeps 100% backwards compatibility without duplicating subcommand trees in `enum Cmd`.
-fn normalize_legacy_argv(argv: Vec<String>) -> Vec<String> {
-    let Some(i) = skip_global_flags(&argv, 1) else {
+/// `help <alias>` names the same path, without the flags that an alias implies.
+fn normalize_legacy_argv(mut argv: Vec<String>) -> Vec<String> {
+    let mut help = false;
+    let mut next = |argv: &[String], from| {
+        let i = skip_global_flags(argv, from)?;
+        if argv[i] != "help" { return Some(i); }
+        help = true;
+        skip_global_flags(argv, i + 1)
+    };
+    let Some(i) = next(&argv, 1) else {
         return argv;
     };
     let sub = argv[i].as_str();
     // Normalize Git-style `layr log -5` -> `layr log -n 5` so numeric short limits work seamlessly.
     if sub == "log" {
-        let mut out = Vec::with_capacity(argv.len() + 1);
-        out.extend_from_slice(&argv[..=i]);
-        for arg in &argv[i + 1..] {
-            if let Some(digits) = arg.strip_prefix('-')
+        for j in (i + 1..argv.len()).rev() {
+            if let Some(digits) = argv[j].strip_prefix('-')
                 && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
             {
-                out.push("-n".to_string());
-                out.push(digits.to_string());
-                continue;
+                let limit = digits.to_string();
+                argv.splice(j..=j, ["-n".to_string(), limit]);
             }
-            out.push(arg.clone());
         }
-        return out;
+        return argv;
     }
     let single: Option<&[&str]> = match sub {
         "show" | "blame" | "rebase" | "stash" | "cherry-pick" | "revert" | "ref" | "tag"
@@ -1253,17 +1182,17 @@ fn normalize_legacy_argv(argv: Vec<String>) -> Vec<String> {
         "init" => Some(&["new"]),
         "fetch" => Some(&["pull", "--fetch-only"]),
         "ls" | "lines" => Some(&["fork", "--list"]),
+        "comment" => Some(&["review", "comment"]),
+        "screenshot" => Some(&["review", "attach"]),
         _ => None,
     };
-    if let Some(prefix) = single {
-        let mut out = Vec::with_capacity(argv.len() + prefix.len());
-        out.extend_from_slice(&argv[..i]);
-        out.extend(prefix.iter().map(|s| (*s).to_string()));
-        out.extend_from_slice(&argv[i + 1..]);
-        return out;
+    if let Some(path) = single {
+        let path: Vec<String> = path.iter().filter(|s| !(help && s.starts_with('-'))).map(ToString::to_string).collect();
+        argv.splice(i..=i, path);
+        return argv;
     }
-    if matches!(sub, "op" | "change") {
-        let Some(j) = skip_global_flags(&argv, i + 1) else {
+    if matches!(sub, "op" | "change" | "peer") {
+        let Some(j) = next(&argv, i + 1) else {
             return argv;
         };
         let pair: Option<&[&str]> = match (sub, argv[j].as_str()) {
@@ -1272,26 +1201,18 @@ fn normalize_legacy_argv(argv: Vec<String>) -> Vec<String> {
             ("change", "list" | "ls") => Some(&["review", "ls"]),
             ("change", "show") => Some(&["review", "show"]),
             ("change", "close") => Some(&["review", "close"]),
+            ("peer", "id") => Some(&["trust", "id"]),
+            ("peer", "join") => Some(&["trust", "join"]),
+            ("peer", "list") => Some(&["trust", "peers"]),
+            ("peer", "grant") => Some(&["trust", "grant"]),
             _ => None,
         };
-        if let Some(prefix) = pair {
-            let mut out = Vec::with_capacity(argv.len() + prefix.len());
-            out.extend_from_slice(&argv[..i]);
-            out.extend_from_slice(&argv[i + 1..j]);
-            out.extend(prefix.iter().map(|s| (*s).to_string()));
-            out.extend_from_slice(&argv[j + 1..]);
-            return out;
+        if let Some(path) = pair {
+            argv.splice(j..=j, path.iter().filter(|s| !(help && s.starts_with('-'))).map(ToString::to_string));
+            argv.remove(i);
         }
     }
     argv
-}
-
-/// Older pinned GitHub Actions still pass `--sweep`; warn before any save path runs. Under `--json`
-/// stderr carries only the error document, so the warning is skipped there.
-fn warn_deprecated_sweep(ctx: &CliCtx, sweep: bool) {
-    if sweep && !ctx.json {
-        eprintln!("warning: --sweep is deprecated and does nothing; Layr no longer prunes Cargo caches before a save");
-    }
 }
 
 fn run_cli(cli: Cli) -> Result<i32> {
@@ -1310,7 +1231,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
     let resolve = match cli.cmd {
         Cmd::Daemon { sub: DaemonCmd::Status { .. } }
         | Cmd::Host { sub: HostCmd::Status }
-        | Cmd::Sys { sub: SysCmd::Doctor } => CliCtx::explicit,
+        | Cmd::Sys { sub: SysCmd::Doctor | SysCmd::Version } => CliCtx::explicit,
         _ => CliCtx::resolve_at,
     };
     let ctx = resolve(cli.home, cli.project, cli.line, cli.json, cwd)?;
@@ -1343,9 +1264,6 @@ fn run_cli(cli: Cli) -> Result<i32> {
             LayerCmd::Create(args) => cmd_vcs::cmd_layer_create(&ctx, args)?,
             LayerCmd::Grant { layer, peer_id } => cmd_vcs::cmd_layer_grant(&ctx, layer, peer_id)?,
             LayerCmd::Rotate { layer } => cmd_net::cmd_layer_rotate(&ctx, layer)?,
-            LayerCmd::Pin { layer, path_glob } => cmd_vcs::cmd_layer_pin(&ctx, layer, path_glob)?,
-            LayerCmd::Unpin { layer, path_glob } => cmd_vcs::cmd_layer_unpin(&ctx, layer, path_glob)?,
-            LayerCmd::Pins { layer } => cmd_vcs::cmd_layer_pins(&ctx, layer)?,
         },
         Cmd::Review { sub, change_id, verdict, body } => match sub {
             Some(ReviewCmd::Open { rev, target, title, body, expect }) => cmd_collab::cmd_change_open(&ctx, rev, target, title, body, expect)?,
@@ -1453,10 +1371,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             CacheCmd::Publish(args) => cmd_cache_vol::cmd_cache_publish(&ctx, args)?,
             CacheCmd::Unmount { pod_id, socket } => cmd_node::cmd_node_unmount(&ctx, socket, pod_id)?,
             CacheCmd::Status { peer, socket } => cmd_cache_vol::cmd_cache_status(&ctx, peer, socket)?,
-            CacheCmd::Save { name, sweep, workspace, erofs, erofs_only } => {
-                warn_deprecated_sweep(&ctx, sweep);
-                cmd_collab::cmd_cache_save(&ctx, name, workspace, erofs, erofs_only)?
-            }
+            CacheCmd::Save { name, workspace, erofs, erofs_only } => cmd_collab::cmd_cache_save(&ctx, name, workspace, erofs, erofs_only)?,
             CacheCmd::SaveExt4 { name, image_path, workspace } => cmd_node::cmd_cache_save_ext4(&ctx, name, image_path, workspace)?,
             CacheCmd::Warm { name } => cmd_collab::cmd_cache_warm(&ctx, name)?,
             CacheCmd::FetchWarm(args) => cmd_collab::cmd_cache_fetch_warm(&ctx, args)?,
@@ -1466,7 +1381,6 @@ fn run_cli(cli: Cli) -> Result<i32> {
             CacheCmd::Gc { max_gb, reachable: _, dry_run } => cmd_collab::cmd_cache_gc(&ctx, max_gb, dry_run)?,
             CacheCmd::Cc { args } => return cmd_collab::cmd_cache_cc(&ctx, args),
             CacheCmd::SeedCc(args) => cmd_cache_seed::cmd_cache_seed_cc(&ctx, args)?,
-            CacheCmd::Retest { test_name, inputs, command } => return cmd_collab::cmd_cache_retest(&ctx, test_name, inputs, command),
         },
         Cmd::Bisect { good, bad, on_peer, command } => cmd_collab::cmd_bisect(&ctx, good, bad, on_peer, command)?,
         Cmd::Queue { sub } => match sub {
@@ -1474,8 +1388,6 @@ fn run_cli(cli: Cli) -> Result<i32> {
             QueueCmd::List => cmd_collab::cmd_queue_list(&ctx)?,
             QueueCmd::Run { speculative, max_parallel, peers } => cmd_collab::cmd_queue_run(&ctx, speculative, max_parallel, peers)?,
         },
-        Cmd::Comment(a) => cmd_collab::cmd_comment(&ctx, a.target_id, a.body)?,
-        Cmd::Screenshot(a) => cmd_collab::cmd_screenshot(&ctx, a.target_id, a.file, a.caption)?,
         Cmd::Node { sub } => match sub {
             NodeCmd::Serve(n) => cmd_node::cmd_node_serve(&ctx, n)?,
             NodeCmd::Mount(m) => cmd_node::cmd_node_mount(&ctx, m)?,
@@ -1493,11 +1405,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             DebugCmd::Restore { state_id, out, remote, socket, mount } => cmd_node::cmd_debug_restore(&ctx, state_id, out, remote, socket, mount)?,
         },
         Cmd::Peer { sub } => match sub {
-            PeerCmd::Id => cmd_net::cmd_peer_id(&ctx)?,
             PeerCmd::Serve(opts) => cmd_net::cmd_peer_serve(&ctx, opts)?,
-            PeerCmd::Join { addr, code, layers } => cmd_net::cmd_peer_join(&ctx, addr, code, layers)?,
-            PeerCmd::List => cmd_net::cmd_peer_list(&ctx)?,
-            PeerCmd::Grant { peer_id, caps } => cmd_net::cmd_peer_grant(&ctx, peer_id, caps)?,
             PeerCmd::Status { peer } => cmd_net::cmd_peer_admin_status(&ctx, peer)?,
             PeerCmd::Gc { peer } => cmd_net::cmd_peer_admin_gc(&ctx, peer)?,
             PeerCmd::Prune { project, peer, cache, gc, delete_project } => cmd_net::cmd_peer_admin_prune(&ctx, peer, project, cache, gc, delete_project)?,

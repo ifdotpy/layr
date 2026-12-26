@@ -17,14 +17,12 @@ Supports **Linux (`x86_64`, `aarch64`)** and **macOS (`darwin-aarch64`)** with m
 | `mount` | `""` | Comma-separated cache names to warm (`target`) or mount (raw non-evidence images). |
 | `from-state` | `""` | Optional frozen PR `state_id` for cross-pod build-once mounts. |
 | `enable-cc` | `false` | Symlink `layr-cc` and export `CC`/`CXX` wrappers. |
-| `enable-rustc` | `false` | Deprecated. Symlinks `layr-rustc` as a transparent passthrough to `rustc` with a warning. |
 | `node-socket` | `/run/layr/api.sock` | Unix socket path of the host `layr-node` daemon. |
 | `pod-id` | `${{ github.run_id }}-${{ github.job }}` | Unique pod/job identifier passed to `layr fork --pod-id`. |
-| `sweep` | `false` | Deprecated and ignored. Layr no longer prunes Cargo caches before a save. |
 
-### Notes on `enable-rustc` and node-erofs build images
+### Notes on removed inputs and node-erofs build images
 
-- `enable-rustc: "true"` remains accepted for backward compatibility: `layr-rustc` runs as a transparent passthrough to `rustc` (no compiler caching) and prints a deprecation warning. `layr-cc` for C/C++ is unchanged.
+- The deprecated `enable-rustc` and `sweep` inputs are removed. Delete them from your workflow: GitHub only warns about unknown inputs, and neither input did any caching work. `layr-cc` for C/C++ (`enable-cc`) is unchanged.
 - `mode: save` publishes build caches as content-addressed trees (`--format tree`), and `layr-node` attaches only raw (`noop`) images by cache name. When `mode: mount` targets a build cache on a runner with `layr-node`, by-name EROFS mount falls back gracefully to verified streaming warm (`fetch-warm`, setting `backend=peer` or `backend=s3`). Raw images (`cache save-ext4`) and explicit `--tree-id` mounts continue using `backend=node-erofs`. See [docs/removed-cache-features.md](../../docs/removed-cache-features.md) for details.
 
 ## Outputs

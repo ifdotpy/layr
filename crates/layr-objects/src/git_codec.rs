@@ -88,11 +88,9 @@ pub fn decode_loose_git(compressed: &[u8]) -> Result<(GitObjKind, GitOid, Vec<u8
     if actual_len != expected_len {
         bail!("git object length mismatch: header={expected_len}, actual={actual_len}");
     }
-    let digest = Sha1::digest(&raw);
-    let mut oid = [0u8; 20];
-    oid.copy_from_slice(&digest);
+    let oid = GitOid(sha1_digest(&raw));
     raw.drain(..=nul);
-    Ok((kind, GitOid(oid), raw))
+    Ok((kind, oid, raw))
 }
 
 /// Stream a regular file in 64 KiB chunks to compute its canonical Git blob SHA-1 without
@@ -115,10 +113,7 @@ pub fn hash_git_blob_file(path: &std::path::Path, expected_len: u64) -> Result<(
             hasher.update(&buf[..n]);
         }
         if !mismatch && total == len {
-            let digest = hasher.finalize();
-            let mut out = [0u8; 20];
-            out.copy_from_slice(&digest);
-            return Ok((GitOid(out), total));
+            return Ok((GitOid(hasher.finalize().into()), total));
         }
     }
     bail!("file '{}' changed size repeatedly while hashing", path.display())

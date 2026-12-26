@@ -112,24 +112,23 @@ pub fn ctime_marker(file: &File) -> Option<FileStatKey> {
     touch_atime_marker(file)
 }
 
-/// A reading of the `ctime` clock on `path`'s filesystem (works on any writable POSIX filesystem
-/// including ext4, btrfs, apfs, tmpfs, overlayfs, and LayrFS).
-pub fn fs_clock_marker(path: &Path) -> Option<(i64, u32)> {
-    let m = touch_atime_marker(&File::open(path).ok()?)?;
+fn clock_stamp(file: &File) -> Option<(i64, u32)> {
+    let m = touch_atime_marker(file)?;
     u32::try_from(m.ctime_nanos).ok().filter(|&ns| ns < 1_000_000_000).map(|ns| (m.ctime_secs, ns))
 }
+
+/// A reading of the `ctime` clock on `path`'s filesystem (works on any writable POSIX filesystem
+/// including ext4, btrfs, apfs, tmpfs, overlayfs, and LayrFS).
+pub fn fs_clock_marker(path: &Path) -> Option<(i64, u32)> { clock_stamp(&File::open(path).ok()?) }
 
 /// Wait until the filesystem `ctime` clock on `path` strictly advances past its current tick
 /// (zero sleep on multigrain kernels; 1–4 ms on coarse-jiffy kernels) so earlier writes are
 /// strictly older than the returned marker.
 pub fn advance_clock_marker(path: &Path) -> Option<(i64, u32)> {
     let file = File::open(path).ok()?;
-    let to_stamp = |m: FileStatKey| {
-        u32::try_from(m.ctime_nanos).ok().filter(|&ns| ns < 1_000_000_000).map(|ns| (m.ctime_secs, ns))
-    };
-    let start = to_stamp(touch_atime_marker(&file)?)?;
+    let start = clock_stamp(&file)?;
     for _ in 0..50 {
-        let cur = to_stamp(touch_atime_marker(&file)?)?;
+        let cur = clock_stamp(&file)?;
         if cur > start { return Some(cur); }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
@@ -262,23 +261,28 @@ impl FileStatKey {
 /// per-file ancestor `statx` syscalls while pinning each parent directory inode against symlink swaps.
 #[cfg(unix)]
 pub struct DirCursor {
-    root: std::fs::File,
-    stack: Vec<(std::ffi::OsString, std::fs::File)>,
+    root: File,
+    stack: Vec<(std::ffi::OsString, File)>,
 }
 
 #[cfg(unix)]
 impl DirCursor {
     pub fn open(root: &Path) -> Option<Self> {
-        use std::os::fd::FromRawFd;
-        use std::os::unix::ffi::OsStrExt;
-        let c = std::ffi::CString::new(root.as_os_str().as_bytes()).ok()?;
-        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-        (fd >= 0).then(|| Self { root: unsafe { std::fs::File::from_raw_fd(fd) }, stack: Vec::new() })
+        open_nofollow(root, false, true).ok().map(|root| Self { root, stack: Vec::new() })
     }
 
-    pub fn open_file(&mut self, rel: &str) -> Option<std::fs::File> {
+    /// Open `name` in the deepest open directory.
+    fn open_child(&self, name: &std::ffi::OsStr, kind: libc::c_int) -> Option<File> {
         use std::os::fd::{AsRawFd, FromRawFd};
         use std::os::unix::ffi::OsStrExt;
+        let parent = self.stack.last().map_or(&self.root, |(_, f)| f);
+        let c = std::ffi::CString::new(name.as_bytes()).ok()?;
+        // SAFETY: `parent` is open and `c` is NUL-terminated; a non-negative result is a new descriptor.
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), c.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | kind) };
+        (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })
+    }
+
+    pub fn open_file(&mut self, rel: &str) -> Option<File> {
         let mut comps = Vec::new();
         for c in Path::new(rel).components() {
             match c {
@@ -290,16 +294,10 @@ impl DirCursor {
         let common = self.stack.iter().zip(comps.iter()).take_while(|((a, _), b)| a.as_os_str() == **b).count();
         self.stack.truncate(common);
         for comp in &comps[common..] {
-            let parent_fd = self.stack.last().map_or(self.root.as_raw_fd(), |(_, f)| f.as_raw_fd());
-            let c = std::ffi::CString::new(comp.as_bytes()).ok()?;
-            let fd = unsafe { libc::openat(parent_fd, c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-            if fd < 0 { return None; }
-            self.stack.push((comp.to_os_string(), unsafe { std::fs::File::from_raw_fd(fd) }));
+            let dir = self.open_child(comp, libc::O_DIRECTORY)?;
+            self.stack.push((comp.to_os_string(), dir));
         }
-        let parent_fd = self.stack.last().map_or(self.root.as_raw_fd(), |(_, f)| f.as_raw_fd());
-        let c = std::ffi::CString::new(name.as_bytes()).ok()?;
-        let fd = unsafe { libc::openat(parent_fd, c.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
-        (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd) })
+        self.open_child(name, libc::O_NONBLOCK)
     }
 }
 
@@ -349,9 +347,7 @@ pub fn normalize_rel_path(path: &Path, allow_parent_pop: bool) -> Option<String>
         match comp {
             Component::Normal(s) => {
                 let st = s.to_str()?;
-                if st.is_empty() || st.contains('\0') {
-                    return None;
-                }
+                if st.is_empty() || st.contains('\0') { return None; }
                 parts.push(st);
             }
             Component::CurDir if allow_parent_pop => {}
@@ -396,8 +392,6 @@ fn percent_decode_with(s: &str, plus_as_space: bool) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-pub fn percent_decode(s: &str) -> String { percent_decode_with(s, false) }
-
 pub fn parse_query(query: &str) -> std::collections::BTreeMap<String, String> {
     query.split('&').filter_map(|pair| pair.split_once('='))
         .map(|(k, v)| (percent_decode_with(k, false), percent_decode_with(v, false)))
@@ -418,39 +412,36 @@ pub fn http1_exchange<S: std::io::Read + std::io::Write>(
     payload: &[u8], verify_content_length: bool,
 ) -> std::io::Result<(u16, Vec<u8>)> {
     let auth = auth_bearer.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
-    let head = format!(
+    let mut head = format!(
         "{method} {path_and_query} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
-    );
-    let sent = if payload.is_empty() {
-        stream.write_all(head.as_bytes()).and_then(|()| stream.flush())
-    } else if payload.len() <= 64 * 1024 {
-        let mut combined = Vec::with_capacity(head.len() + payload.len());
-        combined.extend_from_slice(head.as_bytes());
-        combined.extend_from_slice(payload);
-        stream.write_all(&combined).and_then(|()| stream.flush())
-    } else {
-        stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(payload)).and_then(|()| stream.flush())
-    };
+    ).into_bytes();
+    // A small payload goes out in the same write as the head, so it never waits for a second TCP segment.
+    let rest = if payload.len() <= 64 * 1024 { head.extend_from_slice(payload); &[][..] } else { payload };
     // A server may answer and close before it reads the body, like the node daemon's draining 503.
     // Its answer stays readable and carries the reason; the write error stands only without one.
-    let broke = match sent { Ok(()) => None, Err(e) if matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::NotConnected) => Some(e), Err(e) => return Err(e) };
+    let sent = match stream.write_all(&head).and_then(|()| stream.write_all(rest)).and_then(|()| stream.flush()) {
+        Err(e) if !matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::NotConnected) => return Err(e),
+        sent => sent,
+    };
     let mut raw = Vec::new();
+    // Closing with an unread body also resets the read. The answer then counts if `Content-Length` shows it is whole.
     let read = stream.read_to_end(&mut raw);
-    if let Some(e) = broke && (read.is_err() || !raw.windows(4).any(|w| w == b"\r\n\r\n")) { return Err(e); }
-    read?;
-    let pos = raw.windows(4).position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed HTTP response"))?;
+    let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        sent.and(read)?;
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed HTTP response"));
+    };
     let hdr = String::from_utf8_lossy(&raw[..pos]);
     let code: u16 = hdr.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|s| s.parse().ok())
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing HTTP status code"))?;
     let body = &raw[pos + 4..];
-    if verify_content_length {
+    if verify_content_length || read.is_err() {
         let expected: usize = hdr.lines().skip(1).find_map(|l| {
             let (k, v) = l.split_once(':')?;
             k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
         }).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing Content-Length"))?;
         if body.len() != expected {
+            read?;
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated HTTP body"));
         }
     }
@@ -515,6 +506,28 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::NotConnected);
     }
 
+    /// A server that closes with unread request bytes resets the client's read after the answer.
+    #[test]
+    fn http1_exchange_accepts_only_a_whole_answer_before_a_read_reset() {
+        struct ResetStream(std::io::Cursor<&'static [u8]>);
+        impl std::io::Read for ResetStream {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.read(buf)? { 0 => Err(std::io::ErrorKind::ConnectionReset.into()), n => Ok(n) }
+            }
+        }
+        impl std::io::Write for ResetStream {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { Ok(buf.len()) }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let exchange = |raw, verify| http1_exchange(&mut ResetStream(std::io::Cursor::new(raw)), "POST", "/x", None, b"{}", verify);
+        for verify in [true, false] {
+            assert_eq!(exchange(b"HTTP/1.1 503 Busy\r\nContent-Length: 2\r\n\r\nok", verify).unwrap(), (503, b"ok".to_vec()));
+            for partial in [&b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nok"[..], b"HTTP/1.1 200 OK\r\nContent-Le"] {
+                assert_eq!(exchange(partial, verify).unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+            }
+        }
+    }
+
     /// A key stands for content only once it is settled, and only where the kernel keeps `ctime`.
     #[test]
     fn a_stat_key_is_trusted_only_settled_on_a_ctime_filesystem() {
@@ -569,7 +582,7 @@ mod tests {
     #[test]
     fn percent_query_and_http1_exchange_roundtrip() {
         assert_eq!(percent_encode("a+b c~ü"), "a%2Bb%20c~%C3%BC");
-        assert_eq!(percent_decode("a+b%2B%20%+1%ZZ"), "a+b+ %+1%ZZ");
+        assert_eq!(percent_decode_with("a+b%2B%20%+1%ZZ", false), "a+b+ %+1%ZZ");
         let q = parse_query("k=a+b&k&p=c%2Bd");
         assert_eq!(q.get("k").map(String::as_str), Some("a+b"));
         assert_eq!(q.get("p").map(String::as_str), Some("c+d"));

@@ -9,6 +9,13 @@ pub fn mib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
 
+/// The first `max` names, then the number left out: `a, b, c, +4 more`.
+pub fn preview<S: AsRef<str>>(names: &[S], max: usize) -> String {
+    let shown: Vec<&str> = names.iter().take(max).map(AsRef::as_ref).collect();
+    let more = names.len() - shown.len();
+    if more > 0 { format!("{}, +{more} more", shown.join(", ")) } else { shown.join(", ") }
+}
+
 /// Resolved CLI context: `~/.layr` home, active project name, active line name, and cwd.
 #[derive(Clone, Debug)]
 pub struct CliCtx {
@@ -109,10 +116,8 @@ impl CliCtx {
         {
             Repo::open_project_db_readonly(&self.home, &name)?;
         }
-        Err(anyhow!(
-            "cannot detect Layr project from current directory {}; pass --project <name> or cd into a line folder",
-            self.cwd.display()
-        ))
+        let known = if names.is_empty() { String::new() } else { format!(" (available projects: {})", preview(&names, 10)) };
+        bail!("cannot detect Layr project from current directory {}; pass --project <name> or cd into a line folder{known}", self.cwd.display())
     }
 
     pub fn project_for_workspace(&self, workspace: Option<&Path>) -> Result<String> {
@@ -149,7 +154,7 @@ impl CliCtx {
     pub fn open_line(&self) -> Result<(Repo, String, layr_core::LineRecord)> {
         let repo = self.open_repo()?;
         let name = self.active_line();
-        let line = repo.get_line(&name)?.ok_or_else(|| anyhow!("line '{name}' not found"))?;
+        let line = repo.require_line(&name)?;
         Ok((repo, name, line))
     }
 
@@ -364,6 +369,30 @@ mod tests {
         assert_eq!(detect_from_cwd(&home, &link.join("src")), want);
         // A cwd inside a project folder opens only that project and still finds its lines.
         assert_eq!(detect_from_cwd(&home, &b.project_dir.join("lines/main")), Some(("b".to_owned(), Some("main".to_owned()))));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// An application's own `meta.sqlite` below a line, a project database copied into the line
+    /// root and a symlinked project folder do not change which line holds the cwd.
+    #[test]
+    fn cwd_detection_ignores_foreign_databases_and_follows_a_linked_project() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!("layr-ctx-foreign-{}-{nanos}", std::process::id()));
+        let home = base.join("home");
+        let (repo, other) = (Repo::init(&home, "demo").unwrap(), Repo::init(&home, "other").unwrap());
+        let main = repo.project_dir.join("lines/main");
+        let app = main.join("app_data");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("meta.sqlite"), b"not a Layr database").unwrap();
+        fs::copy(other.project_dir.join("meta.sqlite"), main.join("meta.sqlite")).unwrap();
+        let want = Some(("demo".to_owned(), Some("main".to_owned())));
+        assert_eq!(detect_from_cwd(&home, &app), want);
+        assert_eq!(detect_from_cwd(&home, &main), want);
+        assert_eq!(fs::read(app.join("meta.sqlite")).unwrap(), b"not a Layr database");
+        let store = base.join("store");
+        fs::rename(&repo.project_dir, &store).unwrap();
+        std::os::unix::fs::symlink(&store, &repo.project_dir).unwrap();
+        assert_eq!(detect_from_cwd(&home, &app), want);
         let _ = fs::remove_dir_all(&base);
     }
 

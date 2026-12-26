@@ -9,10 +9,6 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
-/// Canonical sorted list of adapter directories under `src/adapters/`.
-/// Verified against the real filesystem in `registry::tests` so no folder can drift.
-pub const ADAPTER_FOLDERS: &[&str] = &["cargo", "exec", "ninja", "node"];
-
 pub type Semver = [u32; 3];
 
 /// Version gate for one adapter operation:
@@ -78,58 +74,6 @@ pub struct AdapterManifest {
     #[serde(default)]
     pub format_versions: Vec<u32>,
     pub ops: Vec<VersionGate>,
-}
-
-/// Complete resolved record for one adapter directory (id derived from folder name).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResolvedAdapter {
-    pub id: String,
-    pub display: String,
-    pub aliases: Vec<String>,
-    pub canary_channel: String,
-    pub parses_formats: bool,
-    pub format_versions: Vec<u32>,
-    pub formats: Vec<String>,
-    pub ops: Vec<VersionGate>,
-}
-
-fn sorted_child_dirs(dir: &Path) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    for entry in fs::read_dir(dir).with_context(|| format!("read dir {}", dir.display()))? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() { out.push(entry.file_name().to_string_lossy().into_owned()); }
-    }
-    out.sort();
-    Ok(out)
-}
-
-/// Load a single adapter manifest from `<adapters_dir>/<id>/adapter.toml` and discover its `formats/*/`.
-pub fn load_adapter_dir(adapters_dir: &Path, id: &str) -> Result<ResolvedAdapter> {
-    let dir = adapters_dir.join(id);
-    let toml_path = dir.join("adapter.toml");
-    let raw = fs::read_to_string(&toml_path).with_context(|| format!("read {}", toml_path.display()))?;
-    let manifest: AdapterManifest =
-        toml::from_str(&raw).with_context(|| format!("parse {}", toml_path.display()))?;
-    let formats_dir = dir.join("formats");
-    let formats = if formats_dir.is_dir() { sorted_child_dirs(&formats_dir)? } else { Vec::new() };
-    Ok(ResolvedAdapter {
-        id: id.to_string(),
-        display: manifest.display,
-        aliases: manifest.aliases,
-        canary_channel: manifest.canary_channel,
-        parses_formats: manifest.parses_formats,
-        format_versions: manifest.format_versions,
-        formats,
-        ops: manifest.ops,
-    })
-}
-
-/// Discover and load all adapter folders directly from `adapters_dir` (sorted by folder name).
-pub fn load_all_from_dir(adapters_dir: &Path) -> Result<Vec<ResolvedAdapter>> {
-    sorted_child_dirs(adapters_dir)?
-        .into_iter()
-        .map(|id| load_adapter_dir(adapters_dir, &id))
-        .collect()
 }
 
 /// Built-in manifests embedded at compile time directly from each adapter's `adapter.toml`,
@@ -362,63 +306,119 @@ fn fmt_ver(v: Semver) -> String {
     format!("{}.{}.{}", v[0], v[1], v[2])
 }
 
-/// Render `SUPPORTED_ADAPTERS.md` deterministically from the sharded adapter hierarchy.
-pub fn render_supported_markdown(adapters: &[ResolvedAdapter]) -> String {
-    let mut out = String::from(concat!(
-        "<!-- GENERATED from crates/layr-cache/src/adapters/*/adapter.toml — do not edit by hand. -->\n",
-        "<!-- Update with: UPDATE_EXPECT=1 cargo test -p layr-cache adapters::registry -->\n\n",
-        "# Supported Layr Build-Cache Adapters\n\n",
-        "Directory hierarchy under `crates/layr-cache/src/adapters/<id>/` is the single source of truth.\n",
-        "Version bounds: `from` is inclusive (`>=`), `until` is exclusive (`<`), `except` lists exact denied versions.\n\n",
-        "| Adapter | Aliases | Operation | Program | From | Until | Except | L0 Format Corpus |\n",
-        "|---|---|---|---|---|---|---|---|\n",
-    ));
-    for a in adapters {
-        let aliases = a.aliases.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ");
-        let formats = if a.formats.is_empty() { "—".to_string() } else {
-            a.formats.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")
-        };
-        for op in &a.ops {
-            let until = op.until.map(fmt_ver).unwrap_or_else(|| "—".to_string());
-            let except = if op.except.is_empty() { "—".to_string() } else {
-                op.except.iter().copied().map(fmt_ver).collect::<Vec<_>>().join(", ")
-            };
-            out.push_str(&format!(
-                "| `{}` ({}) | {} | `{}` | `{}` | `{}` | {} | {} | {} |\n",
-                a.id, a.display, aliases, op.op, op.program, fmt_ver(op.from), until, except, formats,
-            ));
-        }
-    }
-    out
-}
-
-/// Render `adapters.json` (consumed by `.github/workflows/canary-v2.yml` via `jq`/`fromJSON`).
-pub fn render_adapters_json(adapters: &[ResolvedAdapter]) -> Result<String> {
-    let mut floor_semvers: BTreeMap<String, Semver> = BTreeMap::new();
-    for a in adapters {
-        for op in &a.ops {
-            floor_semvers
-                .entry(op.program.clone())
-                .and_modify(|cur| *cur = (*cur).min(op.from))
-                .or_insert(op.from);
-        }
-    }
-    let floor_tools: BTreeMap<String, String> =
-        floor_semvers.into_iter().map(|(k, v)| (k, fmt_ver(v))).collect();
-    let payload = serde_json::json!({
-        "generated_from": "crates/layr-cache/src/adapters/*/adapter.toml",
-        "floor": floor_tools,
-        "adapters": adapters,
-    });
-    Ok(format!("{}\n", serde_json::to_string_pretty(&payload)?))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::adapters::{RelocateContext, adapter_for_name};
     use std::collections::BTreeSet;
     use std::path::PathBuf;
+
+    /// Canonical sorted list of adapter directories under `src/adapters/`.
+    /// Verified against the real filesystem in `registry::tests` so no folder can drift.
+    const ADAPTER_FOLDERS: &[&str] = &["cargo", "exec", "ninja", "node"];
+
+    /// Complete resolved record for one adapter directory (id derived from folder name).
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct ResolvedAdapter {
+        id: String,
+        display: String,
+        aliases: Vec<String>,
+        canary_channel: String,
+        parses_formats: bool,
+        format_versions: Vec<u32>,
+        formats: Vec<String>,
+        ops: Vec<VersionGate>,
+    }
+
+    fn sorted_child_dirs(dir: &Path) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir).with_context(|| format!("read dir {}", dir.display()))? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() { out.push(entry.file_name().to_string_lossy().into_owned()); }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// Load a single adapter manifest from `<adapters_dir>/<id>/adapter.toml` and discover its `formats/*/`.
+    fn load_adapter_dir(adapters_dir: &Path, id: &str) -> Result<ResolvedAdapter> {
+        let dir = adapters_dir.join(id);
+        let toml_path = dir.join("adapter.toml");
+        let raw = fs::read_to_string(&toml_path).with_context(|| format!("read {}", toml_path.display()))?;
+        let manifest: AdapterManifest =
+            toml::from_str(&raw).with_context(|| format!("parse {}", toml_path.display()))?;
+        let formats_dir = dir.join("formats");
+        let formats = if formats_dir.is_dir() { sorted_child_dirs(&formats_dir)? } else { Vec::new() };
+        Ok(ResolvedAdapter {
+            id: id.to_string(),
+            display: manifest.display,
+            aliases: manifest.aliases,
+            canary_channel: manifest.canary_channel,
+            parses_formats: manifest.parses_formats,
+            format_versions: manifest.format_versions,
+            formats,
+            ops: manifest.ops,
+        })
+    }
+
+    /// Discover and load all adapter folders directly from `adapters_dir` (sorted by folder name).
+    fn load_all_from_dir(adapters_dir: &Path) -> Result<Vec<ResolvedAdapter>> {
+        sorted_child_dirs(adapters_dir)?
+            .into_iter()
+            .map(|id| load_adapter_dir(adapters_dir, &id))
+            .collect()
+    }
+
+    /// Render `SUPPORTED_ADAPTERS.md` deterministically from the sharded adapter hierarchy.
+    fn render_supported_markdown(adapters: &[ResolvedAdapter]) -> String {
+        let mut out = String::from(concat!(
+            "<!-- GENERATED from crates/layr-cache/src/adapters/*/adapter.toml — do not edit by hand. -->\n",
+            "<!-- Update with: UPDATE_EXPECT=1 cargo test -p layr-cache adapters::registry -->\n\n",
+            "# Supported Layr Build-Cache Adapters\n\n",
+            "Directory hierarchy under `crates/layr-cache/src/adapters/<id>/` is the single source of truth.\n",
+            "Version bounds: `from` is inclusive (`>=`), `until` is exclusive (`<`), `except` lists exact denied versions.\n\n",
+            "| Adapter | Aliases | Operation | Program | From | Until | Except | L0 Format Corpus |\n",
+            "|---|---|---|---|---|---|---|---|\n",
+        ));
+        for a in adapters {
+            let aliases = a.aliases.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ");
+            let formats = if a.formats.is_empty() { "—".to_string() } else {
+                a.formats.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")
+            };
+            for op in &a.ops {
+                let until = op.until.map(fmt_ver).unwrap_or_else(|| "—".to_string());
+                let except = if op.except.is_empty() { "—".to_string() } else {
+                    op.except.iter().copied().map(fmt_ver).collect::<Vec<_>>().join(", ")
+                };
+                out.push_str(&format!(
+                    "| `{}` ({}) | {} | `{}` | `{}` | `{}` | {} | {} | {} |\n",
+                    a.id, a.display, aliases, op.op, op.program, fmt_ver(op.from), until, except, formats,
+                ));
+            }
+        }
+        out
+    }
+
+    /// Render `adapters.json` (consumed by `.github/workflows/canary-v2.yml` via `jq`/`fromJSON`).
+    fn render_adapters_json(adapters: &[ResolvedAdapter]) -> Result<String> {
+        let mut floor_semvers: BTreeMap<String, Semver> = BTreeMap::new();
+        for a in adapters {
+            for op in &a.ops {
+                floor_semvers
+                    .entry(op.program.clone())
+                    .and_modify(|cur| *cur = (*cur).min(op.from))
+                    .or_insert(op.from);
+            }
+        }
+        let floor_tools: BTreeMap<String, String> =
+            floor_semvers.into_iter().map(|(k, v)| (k, fmt_ver(v))).collect();
+        let payload = serde_json::json!({
+            "generated_from": "crates/layr-cache/src/adapters/*/adapter.toml",
+            "floor": floor_tools,
+            "adapters": adapters,
+        });
+        Ok(format!("{}\n", serde_json::to_string_pretty(&payload)?))
+    }
 
     const NODE_CORPUS_LOCKFILE: &[u8] = b"lockfileVersion: '9.0'\npackages: {}\n";
 

@@ -340,6 +340,16 @@ fn run(cmd: &mut Command) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
+/// The answer of a Git query that exits with 0 for yes and 1 for no.
+fn succeeds(cmd: &mut Command, what: &str) -> Result<bool> {
+    let out = cmd.output()?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!("{what}: {}", String::from_utf8_lossy(&out.stderr)),
+    }
+}
+
 fn collision_check<'a>(names: impl Iterator<Item = &'a String>) -> Result<()> {
     let mut seen = BTreeMap::new();
     for name in names {
@@ -459,14 +469,8 @@ impl Inventory {
                 );
             }
         }
-        let mut tips = BTreeSet::new();
-        for m in &inv.mirrors {
-            for value in m.refs.values().chain([&m.head]) {
-                if !value.starts_with("ref: ") {
-                    tips.insert(GitOid::from_hex(value)?);
-                }
-            }
-        }
+        let direct = inv.mirrors.iter().flat_map(|m| m.refs.values().chain([&m.head])).filter(|v| !v.starts_with("ref: "));
+        let mut tips = direct.map(|oid| GitOid::from_hex(oid)).collect::<Result<BTreeSet<_>>>()?;
         for (name, value) in &inv.plan.refs {
             let mut resolved = value;
             let mut seen = BTreeSet::new();
@@ -509,12 +513,7 @@ impl Inventory {
         if a.starts_with("ref:") || b.starts_with("ref:") {
             return Ok(false);
         }
-        let out = self.combined_git()?.args(["merge-base", "--is-ancestor", a, b]).output()?;
-        match out.status.code() {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
-            _ => bail!("cannot establish ancestry: {}", String::from_utf8_lossy(&out.stderr)),
-        }
+        succeeds(self.combined_git()?.args(["merge-base", "--is-ancestor", a, b]), "cannot establish ancestry")
     }
 
     fn resolve(&self, name: &str, db: &Connection) -> Result<String> {
@@ -534,20 +533,19 @@ impl Inventory {
                     .join(", ")
             )
         };
+        let agreed = sources.iter().all(|(_, v)| *v == initial) && sql.is_none_or(|v| v == initial);
         if name == "refs/stash" {
             let log = Path::new("logs/refs/stash");
             ensure!(
-                sql.is_none_or(|v| v == initial)
-                    && sources.iter().all(|(m, v)| *v == initial && m.files.get(log) == first.files.get(log)),
+                agreed && sources.iter().all(|(m, _)| m.files.get(log) == first.files.get(log)),
                 "{}. Convert one stash to a branch or pop it first",
                 conflict()
             );
+        }
+        if agreed {
             return Ok(initial.clone());
         }
-        if !name.starts_with("refs/heads/") && !name.starts_with("refs/remotes/") {
-            ensure!(sources.iter().all(|(_, v)| *v == initial) && sql.is_none_or(|v| v == initial), "{}", conflict());
-            return Ok(initial.clone());
-        }
+        ensure!(name.starts_with("refs/heads/") || name.starts_with("refs/remotes/"), "{}", conflict());
         if let Some((owner, tip)) = sources.iter().find(|(m, _)| name.strip_prefix("refs/heads/") == Some(&m.line.name)) {
             let mut history = None;
             let tips: BTreeSet<_> = sources.iter().map(|(_, v)| *v).chain(sql).collect();
@@ -577,12 +575,7 @@ impl Inventory {
         }
         // Compare every distinct pair. Two independent tips remain a conflict
         // even if a third mirror holds a merge of both.
-        let mut tips = BTreeSet::new();
-        tips.extend(sources.iter().map(|(_, v)| *v));
-        tips.extend(sql);
-        if tips.len() == 1 {
-            return Ok(initial.clone());
-        }
+        let tips: BTreeSet<_> = sources.iter().map(|(_, v)| *v).chain(sql).collect();
         let mut winner = initial;
         for (i, a) in tips.iter().enumerate() {
             for b in tips.iter().take(i) {
@@ -614,11 +607,8 @@ fn write_ref(dir: &Path, name: &str, value: &str) -> Result<()> {
 
 fn needs_hooks_path(wt: &Path) -> Result<bool> {
     // git_at disables hooks on the command line, so query the real config here.
-    let out = git::clean_git_in(wt).args(["config", "--get", "core.hooksPath"]).output()?;
-    match out.status.code() {
-        Some(0) => return Ok(false),
-        Some(1) => (),
-        _ => bail!("read core.hooksPath: {}", String::from_utf8_lossy(&out.stderr)),
+    if succeeds(git::clean_git_in(wt).args(["config", "--get", "core.hooksPath"]), "read core.hooksPath")? {
+        return Ok(false);
     }
     for entry in fs::read_dir(wt.join("hooks"))? {
         let entry = entry?;
@@ -629,12 +619,14 @@ fn needs_hooks_path(wt: &Path) -> Result<bool> {
     Ok(false)
 }
 
+fn git_config(wt: &Path, config: &Path) -> Command {
+    let mut cmd = git_at(wt);
+    cmd.args(["config", "--file"]).arg(config);
+    cmd
+}
+
 fn clean_worktree_config(wt: &Path, config: &Path, remotes: &BTreeMap<String, String>) -> Result<()> {
-    let edit = || {
-        let mut cmd = git_at(wt);
-        cmd.args(["config", "--file"]).arg(config);
-        cmd
-    };
+    let edit = || git_config(wt, config);
     // Ask Git to parse quoting, key case and whitespace. Remove only generated
     // values, retaining user settings even in the same remote section.
     let raw = run(edit().args(["--null", "--list"]))?;
@@ -690,10 +682,7 @@ impl Mirror {
             let src = self.dir.join(rel);
             if rel.starts_with("objects") {
                 // Commit graphs and multi-pack indexes describe only the old store.
-                if rel.starts_with("objects/info")
-                    || rel.starts_with("objects/pack/multi-pack-index.d")
-                    || rel.starts_with("objects/pack/multi-pack-index")
-                {
+                if ["objects/info", "objects/pack/multi-pack-index", "objects/pack/multi-pack-index.d"].iter().any(|p| rel.starts_with(p)) {
                     continue;
                 }
                 let dst = stage.join(rel);
@@ -701,20 +690,14 @@ impl Mirror {
                     copy(&src, &dst)?;
                 }
             } else if rel.starts_with("logs/refs") {
-                let name = git_path(rel.strip_prefix("logs")?)?;
-                if private(&name) {
-                    copy(&src, &wt.join(rel))?;
-                } else {
-                    copy(&src, &wt.join("layr-legacy").join(rel))?;
-                }
+                let owned = private(&git_path(rel.strip_prefix("logs")?)?);
+                copy(&src, &if owned { wt.join(rel) } else { wt.join("layr-legacy").join(rel) })?;
             } else if !rel.starts_with("refs") && !matches!(rel.to_str(), Some("config" | "config.worktree" | "packed-refs")) {
                 copy(&src, &wt.join(rel))?;
             }
         }
-        for (name, value) in &self.refs {
-            if private(name) {
-                write_ref(&wt, name, value)?;
-            }
+        for (name, value) in self.refs.iter().filter(|(name, _)| private(name)) {
+            write_ref(&wt, name, value)?;
         }
         let branch = Repo::line_attached_ref(&self.line);
         let ref_conflict = !self.head.starts_with("ref: ")
@@ -741,14 +724,10 @@ impl Mirror {
                 rules.extend(fs::read(&exclude)?);
                 fs::write(exclude, rules)?;
             }
-            run(git_at(&wt).args(["config", "--file"]).arg(&config).args(["--add", "core.excludesFile"]).arg(final_path))?;
+            run(git_config(&wt, &config).args(["--add", "core.excludesFile"]).arg(final_path))?;
         }
         if wt.join("hooks").is_dir() && needs_hooks_path(&wt)? {
-            run(git_at(&wt)
-                .args(["config", "--file"])
-                .arg(&config)
-                .args(["--add", "core.hooksPath"])
-                .arg(final_dir.join("hooks")))?;
+            run(git_config(&wt, &config).args(["--add", "core.hooksPath"]).arg(final_dir.join("hooks")))?;
         }
         Ok(())
     }
@@ -827,11 +806,9 @@ impl Inventory {
             if !m.head.strip_prefix("ref: ").is_some_and(|name| !m.refs.contains_key(name)) {
                 run(git_at(&wt).args(["rev-parse", "--verify", "HEAD^{commit}"]))?;
             }
-            for (name, value) in &m.refs {
-                if private(name) {
-                    ensure!(target(&fs::read_to_string(wt.join(name))?)? == *value, "changed private ref {name}");
-                    run(git_at(&wt).args(["rev-parse", "--verify", &format!("{name}^{{object}}")]))?;
-                }
+            for (name, value) in m.refs.iter().filter(|(name, _)| private(name)) {
+                ensure!(target(&fs::read_to_string(wt.join(name))?)? == *value, "changed private ref {name}");
+                run(git_at(&wt).args(["rev-parse", "--verify", &format!("{name}^{{object}}")]))?;
             }
             let raw = run(git_at(&wt).arg("--work-tree").arg(root).args(["ls-files", "--stage", "-z"]))?;
             for entry in raw.split(|b| *b == 0).filter(|e| !e.is_empty()) {

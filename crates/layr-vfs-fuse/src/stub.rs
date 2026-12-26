@@ -22,30 +22,21 @@ pub fn fuse_uring_available() -> bool {
 }
 
 /// Non-Linux stub for [`FuseHub`].
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct FuseHub {
     tree_cache: Arc<TreeCache>,
     overlap_registry: Arc<OverlapRegistry>,
 }
 
-impl Default for FuseHub {
-    fn default() -> Self {
-        Self::with_defaults()
-    }
-}
-
 impl FuseHub {
     /// Create a hub backed by a shared [`TreeCache`] and [`OverlapRegistry`].
     pub fn new(tree_cache: Arc<TreeCache>, overlap_registry: Arc<OverlapRegistry>) -> Self {
-        Self {
-            tree_cache,
-            overlap_registry,
-        }
+        Self { tree_cache, overlap_registry }
     }
 
     /// Create a hub with fresh shared [`TreeCache`] and [`OverlapRegistry`] instances.
     pub fn with_defaults() -> Self {
-        Self::new(Arc::new(TreeCache::new()), Arc::new(OverlapRegistry::new()))
+        Self::default()
     }
 
     pub fn tree_cache(&self) -> &Arc<TreeCache> {

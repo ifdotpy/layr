@@ -490,7 +490,7 @@ fn legacy_npm_and_pnpm_verify_staged_modules_and_interop_identities() {
     fs::create_dir_all(staged_pnpm.join(".pnpm")).unwrap();
     fs::write(staged_pnpm.join(".pnpm/lock.yaml"), plock).unwrap();
     let staged_res = super::installed_at("pnpm", &ws2, Path::new("node_modules"), &staged_pnpm).unwrap();
-    let (v3_id, legacy_id) = (staged_res.v3_id, staged_res.legacy_id);
+    let (v3_id, legacy_id) = (staged_res.inputs.v3_id, staged_res.inputs.legacy_id);
     assert_ne!(v3_id, legacy_id, "v3 identity hashes package.json + lockfile while legacy hashes lockfile only");
     let legacy_meta = CacheOriginMeta { version: 0, lockfile_hash: Some(legacy_id.clone()), ..Default::default() };
     super::verify_lockfile("pnpm", &ws2, "node_modules", Some(&legacy_meta)).unwrap();

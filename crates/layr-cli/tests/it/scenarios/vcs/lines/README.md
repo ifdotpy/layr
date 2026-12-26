@@ -55,6 +55,14 @@
 | `db_concurrency` | `parallel_snap_status_and_radar_never_lock_or_lose_commits` | Parallel `snap`, `status` and radar queries on four lines: every snap lands, each line's |
 | `lifecycle` | `native_line_fork_and_close_enforce_dirty_guard_and_cleanup` | `fork` and legacy `line fork` inherit exact head & content; `close` and legacy `line delete` |
 | `path_snap` | `e2e_p2_path_snap_private_layer_rebase_and_readonly_gate_inspect` | e2e p2 path snap private layer rebase and readonly gate inspect |
+| `undo_scope` | `bare_undo_takes_only_an_op_of_the_current_line` | Bare `layr undo` and MCP `layr_undo` undo only an op of the current line; the op of another line needs its op id. A bare undo keeps its cost contract. |
+| `undo_scope` | `stash_ops_are_owned_and_shared_ops_need_an_op_id` | A stash that its own line pushed or popped belongs to that line. Tags, layer routing, a pop into another line and ops that change two lines are shared: they always need `--op`. |
+| `undo_scope` | `undo_does_not_blame_an_op_for_a_restored_line` | A line that came back from the archive after an op was not created by it. Undo reports that the lines changed since, and keeps the line. |
+| `undo_scope` | `undo_keeps_the_rows_of_other_lines` | An undo rewrites only the row of the line whose head it moves. The epoch, storage id and other state of a sibling can be newer than the op and stay. |
+| `undo_scope` | `undo_outside_a_line_needs_a_line_or_an_op_id` | Outside every line a bare undo has no line to check the op against: CLI and MCP refuse it. `-l` or `--op` settles it, and `-l` must name a line that exists. |
+| `undo_scope` | `undo_reads_op_logs_without_the_attached_flag` | An op log from a version that did not store `is_attached`: undo of a close restores a line outside its managed folder as attached, and a managed line as managed. |
+| `undo_scope` | `undo_refuses_to_drop_a_forked_line_with_edits` | Undo never removes a created line that has edits, with or without `--op`: it points to `layr close`. |
+| `undo_scope` | `undo_with_an_op_id_takes_back_a_clean_fork` | `undo --op` takes back a clean fork: its folder goes to the trash, its branch goes, and a bare undo then reaches the op before it. A bare undo of the fork is refused. |
 <!-- tests:end -->
 
 ## Code

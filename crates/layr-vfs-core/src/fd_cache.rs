@@ -80,7 +80,8 @@ impl FdCache {
     }
 
     /// Obtain a cached read-only FD (or open `path` with `O_RDONLY` on miss), inserting into the
-    /// cache only if no invalidation raced since `expected_gen` was captured.
+    /// cache only if no invalidation raced since `expected_gen` was captured. Also accepts a cached
+    /// `ReadWrite` FD if present so reads after writes don't need a second FD.
     pub fn get_or_open_read_checked(&self, ino: u64, path: &Path, expected_gen: u64) -> VfsResult<Arc<File>> {
         {
             let mut g = self.inner.lock().unwrap();
@@ -100,12 +101,6 @@ impl FdCache {
         Ok(arc)
     }
 
-    /// Obtain a cached read-only FD (or open `path` with `O_RDONLY` on miss).
-    /// Also accepts a cached `ReadWrite` FD if present so reads after writes don't need a second FD.
-    pub fn get_or_open_read(&self, ino: u64, path: &Path) -> VfsResult<Arc<File>> {
-        self.get_or_open_read_checked(ino, path, self.inval_gen())
-    }
-
     /// Pre-seed a newly created upper file descriptor (`O_RDWR`) so the immediate follow-up `write()`
     /// skips a redundant `open(2)` syscall on the backing filesystem.
     pub fn seed_write_fd(&self, ino: u64, file: Arc<File>) {
@@ -120,14 +115,7 @@ impl FdCache {
         }
 
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let file = OpenOptions::new().read(true).write(true).open(path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                VfsError::PermissionDenied
-            } else {
-                VfsError::from(e)
-            }
-        })?;
-        let arc = Arc::new(file);
+        let arc = Arc::new(OpenOptions::new().read(true).write(true).open(path)?);
         self.insert_checked(FdKey { ino, mode: FdMode::ReadWrite }, arc.clone(), None);
         Ok(arc)
     }
@@ -271,7 +259,7 @@ mod tests {
             let p = dir.join(format!("f{i}"));
             let mut f = File::create(&p).unwrap();
             writeln!(f, "hello-{i}").unwrap();
-            let fd = cache.get_or_open_read(i, &p).unwrap();
+            let fd = cache.get_or_open_read_checked(i, &p, cache.inval_gen()).unwrap();
             let data = pread_exact_or_eof(&fd, 0, 64).unwrap();
             assert_eq!(String::from_utf8(data).unwrap().trim(), format!("hello-{i}"));
         }

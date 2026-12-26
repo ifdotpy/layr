@@ -241,7 +241,6 @@ fn json_flag_never_emits_non_json_across_cli_surface() {
         &["git", "ref", "list"],
         &["git", "stash", "list"],
         &["layer", "ls"],
-        &["layer", "pins"],
         &["remote", "ls"],
         &["peer", "id"],
         &["peer", "list"],
@@ -262,6 +261,10 @@ fn json_flag_never_emits_non_json_across_cli_surface() {
         &["undo", "--op", "op-nonexistent"][..],
         &["close", "nonexistent-line"],
         &["remote", "remove", "nonexistent-remote"],
+        &["comment", "ch-nope", "--body", "hi"],
+        &["screenshot", "ch-nope", "--file", "a.txt", "--caption", "hi"],
+        &["peer", "join", "http://127.0.0.1:1", "000000", "--layer", "private"],
+        &["peer", "grant", "nonexistent-peer", "read,write"],
         // Protocol / raw-passthrough subcommands must never leak plain stdout under --json.
         &["git", "fsmonitor", "2", ""],
         &["cache", "cc", "--", "/bin/echo", "plain"],
@@ -269,19 +272,14 @@ fn json_flag_never_emits_non_json_across_cli_surface() {
         assert_json(err_cmd, false);
     }
 
-    // The deprecated `--sweep` warns once in human mode and never disturbs JSON output or errors.
+    // `cache save` keeps the JSON contract on success and on errors.
     fs::write(main_dir.join("layr.toml"), "version = 1\n[caches.out]\nadapter = \"exec\"\npath = \"out\"\n").unwrap();
     fs::write(main_dir.join(".gitignore"), "out/\n").unwrap();
     layr_ok(&home, Some(&main_dir), &["snap", "-m", "declare exec cache"]);
     fs::create_dir_all(main_dir.join("out")).unwrap();
     fs::write(main_dir.join("out/artifact.bin"), "ok\n").unwrap();
-    for args in [&["cache", "save", "--sweep"][..]] {
-        assert!(!assert_json(args, true).contains("--sweep is deprecated"), "{args:?}");
-        let human = run_layr(&home, Some(&main_dir), args);
-        assert!(human.status.success(), "{args:?}");
-        assert_eq!(String::from_utf8_lossy(&human.stderr).matches("--sweep is deprecated").count(), 1, "{args:?}");
-    }
-    for args in [&["cache", "save", "--workspace", "missing", "--sweep"][..], &["snap", "--artifact", "out", "--format", "unknown"]] {
+    assert_json(&["cache", "save"], true);
+    for args in [&["cache", "save", "--workspace", "missing"][..], &["snap", "--artifact", "out", "--format", "unknown"]] {
         assert_json(args, false);
     }
 
@@ -386,14 +384,8 @@ fn stress_remediation_cli_contracts() {
         assert!(!run_layr(&home, Some(&main_dir), args).status.success(), "expected failure for {args:?}");
     }
 
-    // 5. Strict names: unknown layer pin/unpin and unknown cache warm fail.
-    for args in [
-        &["layer", "pin", "ghost", "x"][..],
-        &["layer", "unpin", "ghost", "x"],
-        &["cache", "warm", "ghost"],
-    ] {
-        assert!(!run_layr(&home, Some(&main_dir), args).status.success(), "expected failure for {args:?}");
-    }
+    // 5. Strict names: unknown cache warm fails.
+    assert!(!run_layr(&home, Some(&main_dir), &["cache", "warm", "ghost"]).status.success());
 
     // 6. Damaged checkpoint metadata prints warning on list and errors on rollback.
     layr_ok(&home, Some(&main_dir), &["snap", "--checkpoint", "-m", "good"]);

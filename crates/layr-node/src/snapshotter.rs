@@ -89,66 +89,25 @@ impl SnapshotterState {
 
     fn build_mounts(&self, store: &SnapshotMetaStore, rec: &SnapshotRecord) -> Vec<PbMount> {
         let mut lowers: Vec<String> = Vec::new();
-        let mut cur_parent = rec.parent.clone();
-        while !cur_parent.is_empty() {
-            if let Some(p) = store.records.get(&cur_parent) {
-                if let Some(ref ro) = p.layr_ro_dir {
-                    lowers.push(ro.clone());
-                } else {
-                    lowers.push(self.snap_dir(p.id).join("fs").to_string_lossy().to_string());
-                }
-                cur_parent = p.parent.clone();
-            } else {
-                break;
-            }
-        }
-        if let Some(ref ro) = rec.layr_ro_dir {
-            lowers.insert(0, ro.clone());
+        lowers.extend(rec.layr_ro_dir.clone());
+        let mut cur_parent = &rec.parent;
+        while !cur_parent.is_empty() && let Some(p) = store.records.get(cur_parent) {
+            lowers.push(p.layr_ro_dir.clone().unwrap_or_else(|| self.snap_dir(p.id).join("fs").to_string_lossy().to_string()));
+            cur_parent = &p.parent;
         }
 
         let my_dir = self.snap_dir(rec.id);
         let fs_dir = my_dir.join("fs").to_string_lossy().to_string();
         let work_dir = my_dir.join("work").to_string_lossy().to_string();
 
-        if rec.kind == 1 {
-            // VIEW (read-only)
-            if lowers.len() == 1 {
-                return vec![PbMount {
-                    mtype: "bind".to_string(),
-                    source: lowers[0].clone(),
-                    target: String::new(),
-                    options: vec!["ro".to_string(), "rbind".to_string()],
-                }];
-            } else if !lowers.is_empty() {
-                return vec![PbMount {
-                    mtype: "overlay".to_string(),
-                    source: "overlay".to_string(),
-                    target: String::new(),
-                    options: vec![format!("lowerdir={}", lowers.join(":"))],
-                }];
-            }
-        }
-
-        if lowers.is_empty() {
-            vec![PbMount {
-                mtype: "bind".to_string(),
-                source: fs_dir,
-                target: String::new(),
-                options: vec!["rw".to_string(), "rbind".to_string()],
-            }]
-        } else {
-            vec![PbMount {
-                mtype: "overlay".to_string(),
-                source: "overlay".to_string(),
-                target: String::new(),
-                options: vec![
-                    format!("workdir={work_dir}"),
-                    format!("upperdir={fs_dir}"),
-                    format!("lowerdir={}", lowers.join(":")),
-                    "index=off".to_string(),
-                ],
-            }]
-        }
+        let is_view = rec.kind == 1; // VIEW (read-only)
+        let lowerdir = format!("lowerdir={}", lowers.join(":"));
+        vec![match lowers.as_slice() {
+            [] => PbMount::bind(fs_dir, "rw"),
+            [only] if is_view => PbMount::bind(only.clone(), "ro"),
+            _ if is_view => PbMount::overlay(vec![lowerdir]),
+            _ => PbMount::overlay(vec![format!("workdir={work_dir}"), format!("upperdir={fs_dir}"), lowerdir, "index=off".to_string()]),
+        }]
     }
 
     fn prepare_or_view(
@@ -162,22 +121,13 @@ impl SnapshotterState {
         let mut layr_ro_dir: Option<String> = None;
         let mut layr_tree_id: Option<String> = None;
         if let Some(tree_id) = labels.get(ANNO_LAYR_TREE_ID).cloned() {
-            let project = labels
-                .get(ANNO_LAYR_PROJECT)
-                .cloned()
-                .unwrap_or_else(|| "images".to_string());
-            let remote_url = labels
-                .get(ANNO_LAYR_PEER)
-                .cloned()
-                .or_else(|| self.cfg.default_peer.clone());
-            let s3_url = labels.get(ANNO_LAYR_S3).cloned();
             let ro_req = RoLeaseRequest {
                 holder_id: format!("snap:{key}"),
-                project,
+                project: labels.get(ANNO_LAYR_PROJECT).cloned().unwrap_or_else(|| "images".to_string()),
                 tree_id: tree_id.clone(),
                 cache_name: None,
-                remote_url,
-                s3_url,
+                remote_url: labels.get(ANNO_LAYR_PEER).cloned().or_else(|| self.cfg.default_peer.clone()),
+                s3_url: labels.get(ANNO_LAYR_S3).cloned(),
             };
             let rep = match &self.engine {
                 Some(eng) => eng.acquire_ro_lease(&ro_req)?,
@@ -185,10 +135,7 @@ impl SnapshotterState {
             };
             layr_ro_dir = Some(rep.mount_point);
             layr_tree_id = Some(tree_id);
-            labels.insert(
-                "containerd.io/snapshot/remote".to_string(),
-                "layr".to_string(),
-            );
+            labels.insert("containerd.io/snapshot/remote".to_string(), "layr".to_string());
         }
 
         let mut store = self.store.lock().unwrap();
@@ -222,12 +169,9 @@ impl SnapshotterState {
             .ok_or_else(|| anyhow!("active snapshot '{key}' not found"))?;
         rec.name = name.clone();
         rec.kind = 3; // COMMITTED
-        for (k, v) in labels {
-            rec.labels.insert(k, v);
-        }
+        rec.labels.extend(labels);
         store.records.insert(name, rec);
-        self.persist(&store)?;
-        Ok(())
+        self.persist(&store)
     }
 
     fn remove(&self, key: &str) -> Result<()> {
@@ -351,6 +295,15 @@ pub struct PbMount {
     pub options: Vec<String>,
 }
 
+impl PbMount {
+    fn new(mtype: &str, source: String, options: Vec<String>) -> Self {
+        Self { mtype: mtype.to_string(), source, target: String::new(), options }
+    }
+
+    fn bind(source: String, access: &str) -> Self { Self::new("bind", source, vec![access.to_string(), "rbind".to_string()]) }
+    fn overlay(options: Vec<String>) -> Self { Self::new("overlay", "overlay".to_string(), options) }
+}
+
 pub fn wrap_grpc_frame(proto: &[u8]) -> Vec<u8> {
     let mut out = BytesMut::with_capacity(5 + proto.len());
     out.put_u8(0); // uncompressed
@@ -445,13 +398,15 @@ fn decode_pb_fields(buf: &[u8]) -> Vec<(u32, Vec<u8>)> {
     out
 }
 
+fn pb_string(bytes: &[u8]) -> String { String::from_utf8_lossy(bytes).into_owned() }
+
 fn decode_map_entry(entry: &[u8]) -> Option<(String, String)> {
     let mut k = String::new();
     let mut v = String::new();
     for (f, bytes) in decode_pb_fields(entry) {
         match f {
-            1 => k = String::from_utf8_lossy(&bytes).to_string(),
-            2 => v = String::from_utf8_lossy(&bytes).to_string(),
+            1 => k = pb_string(&bytes),
+            2 => v = pb_string(&bytes),
             _ => {}
         }
     }
@@ -466,13 +421,9 @@ fn decode_key_pair_labels_req(buf: &[u8]) -> (String, String, BTreeMap<String, S
     let mut labels = BTreeMap::new();
     for (f, bytes) in decode_pb_fields(buf) {
         match f {
-            2 => first = String::from_utf8_lossy(&bytes).to_string(),
-            3 => second = String::from_utf8_lossy(&bytes).to_string(),
-            4 => {
-                if let Some((k, v)) = decode_map_entry(&bytes) {
-                    labels.insert(k, v);
-                }
-            }
+            2 => first = pb_string(&bytes),
+            3 => second = pb_string(&bytes),
+            4 => labels.extend(decode_map_entry(&bytes)),
             _ => {}
         }
     }
@@ -481,12 +432,7 @@ fn decode_key_pair_labels_req(buf: &[u8]) -> (String, String, BTreeMap<String, S
 
 /// Stat/Mounts/Remove/Usage requests all carry `key` in field 2!
 fn decode_single_key_req(buf: &[u8]) -> String {
-    for (f, bytes) in decode_pb_fields(buf) {
-        if f == 2 {
-            return String::from_utf8_lossy(&bytes).to_string();
-        }
-    }
-    String::new()
+    decode_pb_fields(buf).iter().find(|(f, _)| *f == 2).map(|(_, bytes)| pb_string(bytes)).unwrap_or_default()
 }
 
 fn encode_mount(m: &PbMount) -> Vec<u8> {
@@ -527,11 +473,8 @@ fn encode_info(rec: &SnapshotRecord) -> Vec<u8> {
     out
 }
 
-fn encode_stat_resp(rec: &SnapshotRecord) -> Vec<u8> {
-    let mut out = Vec::new();
-    write_pb_bytes(&mut out, 1, &encode_info(rec));
-    out
-}
+/// Stat (`1: info`) and List (`1: repeated info`) share identical wire layout.
+fn encode_stat_resp(rec: &SnapshotRecord) -> Vec<u8> { encode_list_resp(std::slice::from_ref(rec)) }
 
 fn encode_list_resp(recs: &[SnapshotRecord]) -> Vec<u8> {
     let mut out = Vec::new();

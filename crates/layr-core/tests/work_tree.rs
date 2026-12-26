@@ -234,23 +234,23 @@ fn retry_preserves_interrupted_copies_and_refuses_replaced_roots() -> anyhow::Re
 }
 
 #[test]
-fn discovery_waits_for_a_busy_project() -> anyhow::Result<()> {
+fn open_waits_for_a_busy_project() -> anyhow::Result<()> {
     let home = std::env::temp_dir().join(format!("busy-{}", uuid::Uuid::now_v7()));
     let repo = Repo::init(&home, "demo")?;
     // The locker stands in for another process. Drop this handle first: its
     // idle shared connection would itself block the exclusive lock.
-    let (db, path) = (repo.db.clone(), repo.project_dir.join("lines/main"));
+    let db = repo.db.clone();
     drop(repo);
     let conn = db.connect()?;
     drop(db);
     conn.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;")?;
     let probe = std::thread::spawn({
         let home = home.clone();
-        move || Repo::discover(home, &path)
+        move || Repo::open(home, "demo")?.get_line("main")
     });
     std::thread::sleep(Duration::from_millis(250));
     drop(conn);
-    assert_eq!(probe.join().unwrap()?.1, "main");
+    assert_eq!(probe.join().unwrap()?.unwrap().name, "main");
     fs::remove_dir_all(home)?;
     Ok(())
 }

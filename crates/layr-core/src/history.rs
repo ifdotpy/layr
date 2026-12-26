@@ -336,6 +336,8 @@ impl<'a> LineQuery<'a> {
 
     fn source(&mut self, line: &LineRecord, layer: &str, path: &str, live: Option<bool>,
               probe: &mut WorkspaceProbe, uncovered: &mut Vec<String>) -> Option<WhoElseSource> {
+        // A lazy clone has no working files yet, so there is nothing to check.
+        if line.mount_kind == "lazy" { return None; }
         // The live set holds touched paths, including same-byte writes and same-mode chmods, so a
         // live hit is only a candidate: compare the mounted view with the line's head. A legacy
         // FSKit volume next to a native checkout is a view this cannot read.
@@ -358,7 +360,6 @@ impl<'a> LineQuery<'a> {
 
     fn probe(&mut self, line: &LineRecord, layer: &str, path: &str, view: Option<(WhoElseSource, &mut WorkspaceProbe)>,
              incomplete: &mut bool) -> Result<Option<WhoElseSource>> {
-        if line.mount_kind == "lazy" { return Ok(None); }
         let head = line.layer_heads.get(layer);
         let current = head.map(|h| self.entry(h, path)).transpose()?.flatten();
         if let Some((source, probe)) = view {

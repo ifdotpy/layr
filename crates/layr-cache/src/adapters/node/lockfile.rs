@@ -54,22 +54,19 @@ struct Lock {
 /// The v3 identity (lockfiles + manifests + manager), legacy 2.15.x lockfile-only digest (or
 /// `"none"`), all ancestor lockfile & manifest Git blob OIDs (present or absent), and the nearest
 /// lockfile.
-struct NodeInputs {
-    v3_id: String,
-    legacy_id: String,
-    has_manifests: bool,
-    input_oids: BTreeMap<String, Option<GitOid>>,
-    nearest: Option<Lock>,
-}
-
-/// Verified install identity and ancestor lockfile/manifest OIDs for legacy compatibility checks.
-/// `self_verified` is true only when `modules_dir` itself carried and matched an exact in-tree
-/// lockfile record (`.package-lock.json`, `.pnpm/lock.yaml`, or Yarn 1 `.yarn-integrity`).
-pub(crate) struct StagedInstall {
+pub(crate) struct NodeInputs {
     pub v3_id: String,
     pub legacy_id: String,
     pub has_manifests: bool,
     pub input_oids: BTreeMap<String, Option<GitOid>>,
+    nearest: Option<Lock>,
+}
+
+/// Verified install inputs for legacy compatibility checks.
+/// `self_verified` is true only when `modules_dir` itself carried and matched an exact in-tree
+/// lockfile record (`.package-lock.json`, `.pnpm/lock.yaml`, or Yarn 1 `.yarn-integrity`).
+pub(crate) struct StagedInstall {
+    pub inputs: NodeInputs,
     pub self_verified: bool,
 }
 
@@ -150,45 +147,46 @@ pub fn installed(alias: &str, root: &Path, rel: &Path, checks: &mut InstallCheck
 /// legacy 2.15.x row that lacks `ORIGIN_VERSION` evidence). Validates packages belonging to `rel`
 /// strictly inside `modules_dir`, and refuses lockless legacy rows when manifests exist.
 pub(crate) fn installed_at(alias: &str, root: &Path, rel: &Path, modules_dir: &Path) -> Option<StagedInstall> {
-    let parsed = inputs(alias, root, Some(rel)).ok()?;
-    let Some(lock) = parsed.nearest else {
-        return (!parsed.has_manifests).then_some(StagedInstall {
-            v3_id: parsed.v3_id, legacy_id: parsed.legacy_id,
-            has_manifests: parsed.has_manifests, input_oids: parsed.input_oids,
-            self_verified: false,
-        });
+    let inputs = inputs(alias, root, Some(rel)).ok()?;
+    let Some(lock) = &inputs.nearest else {
+        return (!inputs.has_manifests).then_some(StagedInstall { inputs, self_verified: false });
     };
     let lock_dir = lock.path.parent().unwrap_or(Path::new(""));
     let cache_abs = root.join(rel);
     let under_lock = cache_abs.strip_prefix(lock_dir).ok()?;
     let cache_prefix = layr_objects::fsutil::normalize_rel_path(under_lock, false)?;
     let self_verified = lock.recorded_in(Some((&cache_prefix, modules_dir)))?;
-    Some(StagedInstall {
-        v3_id: parsed.v3_id, legacy_id: parsed.legacy_id,
-        has_manifests: parsed.has_manifests, input_oids: parsed.input_oids,
-        self_verified,
-    })
+    Some(StagedInstall { inputs, self_verified })
 }
+
+/// Why a path has no contained leaf: a parent does not exist, or the path or a parent is unsafe.
+#[derive(PartialEq)]
+enum NotContained { MissingParent, Unsafe }
 
 /// Walk intermediate components of `rel` under `base` with `symlink_metadata`, rejecting any
 /// intermediate symlink or non-directory, and return the final leaf path.
-fn resolve_contained_path(base: &Path, rel: &str) -> Option<PathBuf> {
-    if rel.contains('\0') { return None; }
+fn resolve_contained_path(base: &Path, rel: &str) -> Result<PathBuf, NotContained> {
+    if rel.contains('\0') { return Err(NotContained::Unsafe); }
     let comps: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
-    if comps.is_empty() || comps.iter().any(|&c| c == "." || c == "..") { return None; }
+    if comps.iter().any(|&c| c == "." || c == "..") { return Err(NotContained::Unsafe); }
+    let Some((leaf, parents)) = comps.split_last() else { return Err(NotContained::Unsafe) };
     let mut cur = base.to_path_buf();
-    for &c in &comps[..comps.len() - 1] {
+    for c in parents {
         cur.push(c);
-        if !fs::symlink_metadata(&cur).ok()?.is_dir() { return None; }
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.is_dir() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(NotContained::MissingParent),
+            _ => return Err(NotContained::Unsafe),
+        }
     }
-    cur.push(comps[comps.len() - 1]);
-    Some(cur)
+    cur.push(leaf);
+    Ok(cur)
 }
 
 /// Read `rel` under `base`, verifying every intermediate component is a real directory (never a
 /// symlink) and the leaf is a regular file.
 fn read_contained_file(base: &Path, rel: &str) -> Option<Vec<u8>> {
-    let cur = resolve_contained_path(base, rel)?;
+    let cur = resolve_contained_path(base, rel).ok()?;
     fs::symlink_metadata(&cur).ok().filter(|m| m.is_file()).and_then(|_| fs::read(&cur).ok())
 }
 
@@ -247,43 +245,26 @@ fn split_node_modules(path: &str) -> Option<(&str, &str)> {
         .or_else(|| path.split_once("/node_modules/"))
 }
 
+/// Where the package `path` is on disk: at `(modules_dir, rest)` in a staged cache, else below `dir`.
+fn npm_package_path(dir: &Path, staged_leaf: Option<(&Path, &str)>, path: &str) -> Result<PathBuf, NotContained> {
+    match (staged_leaf, split_node_modules(path)) {
+        (Some((modules_dir, rest)), _) => resolve_contained_path(modules_dir, rest),
+        // On FUSE lines `.../node_modules` itself may be a Layr managed symlink; check containment inside it.
+        (None, Some((prefix, rest))) => resolve_contained_path(&dir.join(prefix).join("node_modules"), rest),
+        (None, None) => resolve_contained_path(dir, path),
+    }
+}
+
 /// An optional package omitted from npm's hidden lockfile must be genuinely absent on disk (with no
 /// symlinked parent dirs) or, if present, match the lockfile's recorded version/link.
-fn npm_optional_absent_or_installed(
-    dir: &Path, staged: Option<(&str, &Path)>, lock: &Map<String, Value>, path: &str, want: &Value,
-) -> bool {
-    let leaf = match staged {
-        Some((cache_prefix, modules_dir)) => {
-            let pfx = format!("{cache_prefix}/");
-            let Some(rest) = path.strip_prefix(&pfx) else { return true };
-            Some((modules_dir, rest))
-        }
-        None => None,
-    };
-    let (base, rel) = match leaf {
-        Some((m, rest)) => (m.to_path_buf(), rest),
-        None => match split_node_modules(path) {
-            Some((prefix, rest)) => (dir.join(prefix).join("node_modules"), rest),
-            None => (dir.to_path_buf(), path),
+fn npm_optional_absent_or_installed(dir: &Path, staged_leaf: Option<(&Path, &str)>, lock: &Map<String, Value>, path: &str, want: &Value) -> bool {
+    match npm_package_path(dir, staged_leaf, path) {
+        Ok(at) => match layr_objects::fsutil::lstat_opt(&at) {
+            Ok(None) => true,
+            Ok(Some(_)) => npm_package_installed(dir, staged_leaf, lock, path, want),
+            Err(_) => false,
         },
-    };
-    if rel.contains('\0') { return false; }
-    let comps: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
-    if comps.is_empty() || comps.iter().any(|&c| c == "." || c == "..") { return false; }
-    let mut cur = base;
-    for &c in &comps[..comps.len() - 1] {
-        cur.push(c);
-        match fs::symlink_metadata(&cur) {
-            Ok(m) if m.is_dir() => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
-            _ => return false,
-        }
-    }
-    cur.push(comps[comps.len() - 1]);
-    match fs::symlink_metadata(&cur) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Ok(_) => npm_package_installed(dir, leaf, lock, path, want),
-        Err(_) => false,
+        Err(why) => why == NotContained::MissingParent,
     }
 }
 
@@ -297,20 +278,16 @@ fn npm_installed(dir: &Path, staged: Option<(&str, &Path)>, lock: &[u8], hidden:
     let (Some(lock), Some(hidden)) = (packages(&lock), packages(&hidden)) else { return false };
     let installed = |(path, _): &(&String, &Value)| split_node_modules(path).is_some();
     let same = |a: &Value, b: &Value| ["version", "resolved", "integrity", "link"].iter().all(|f| a.get(f) == b.get(f));
-    let prefix = staged.map(|(p, _)| format!("{p}/"));
-    hidden.iter().filter(installed).all(|(p, got)| {
-        if !lock.contains_key(p) { return false; }
-        match (&prefix, staged) {
-            (Some(pfx), Some((_, m))) => match p.strip_prefix(pfx.as_str()) {
-                Some(rest) => npm_package_installed(dir, Some((m, rest)), lock, p, got),
-                None => true, // Belongs to a sibling cache directory outside this staged tree.
-            },
-            _ => npm_package_installed(dir, None, lock, p, got),
-        }
-    }) && lock.iter().filter(installed).all(|(p, want)| match hidden.get(p) {
-        Some(got) => same(want, got),
-        None => want.get("optional") == Some(&true.into()) && npm_optional_absent_or_installed(dir, staged, lock, p, want),
-    })
+    // Check one package at its staged place. One that belongs to a sibling cache directory, outside the staged tree, passes.
+    let check = |p: &str, pkg: &Value, by: fn(&Path, Option<(&Path, &str)>, &Map<String, Value>, &str, &Value) -> bool| match staged {
+        None => by(dir, None, lock, p, pkg),
+        Some((prefix, m)) => p.strip_prefix(prefix).and_then(|r| r.strip_prefix('/')).is_none_or(|rest| by(dir, Some((m, rest)), lock, p, pkg)),
+    };
+    hidden.iter().filter(installed).all(|(p, got)| lock.contains_key(p) && check(p, got, npm_package_installed))
+        && lock.iter().filter(installed).all(|(p, want)| match hidden.get(p) {
+            Some(got) => same(want, got),
+            None => want.get("optional") == Some(&true.into()) && check(p, want, npm_optional_absent_or_installed),
+        })
 }
 
 /// A package at `path` below `dir` (or mapped via `(modules_dir, rest)` when verifying a staged
@@ -324,14 +301,7 @@ fn npm_package_installed(dir: &Path, staged_leaf: Option<(&Path, &str)>, lock: &
         fs::symlink_metadata(&pkg).ok().filter(|m| m.is_file()).and_then(|_| fs::read(&pkg).ok()).and_then(|b| json(&b)).map(|m| m.get("version").cloned())
     };
     let logical = dir.join(path);
-    let Some(at) = (match staged_leaf {
-        Some((m, rest)) => resolve_contained_path(m, rest),
-        None => match split_node_modules(path) {
-            // On FUSE lines `.../node_modules` itself may be a Layr managed symlink; check containment inside it.
-            Some((prefix, rest)) => resolve_contained_path(&dir.join(prefix).join("node_modules"), rest),
-            None => resolve_contained_path(dir, path),
-        },
-    }) else { return false };
+    let Ok(at) = npm_package_path(dir, staged_leaf, path) else { return false };
     if got.get("link") != Some(&true.into()) {
         return fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) && version(&at) == Some(got.get("version").cloned());
     }

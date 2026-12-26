@@ -58,7 +58,7 @@ impl Control {
 
 fn launch(ctx: &CliCtx, opts: &UnifiedRunOptions) -> Result<Value> {
     let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.arg("--home").arg(&ctx.home).arg("-p").arg(ctx.project.as_ref().context("missing project")?)
+    cmd.arg("--home").arg(&ctx.home).arg("-p").arg(ctx.require_project()?)
         .arg("-l").arg(ctx.active_line()).args(["--json", "run", "--worker"])
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(unix)]
@@ -76,10 +76,13 @@ fn launch(ctx: &CliCtx, opts: &UnifiedRunOptions) -> Result<Value> {
 }
 
 pub fn dispatch(ctx: &CliCtx, opts: UnifiedRunOptions) -> Result<Value> {
+    let repo = ctx.open_repo()?;
+    if opts.work || opts.control.experiment() {
+        crate::cmd_vcs::require_ctx_line(ctx, &repo, "--work, --compare and --minimize run the files of one line")?;
+    }
     if opts.control.experiment() { return Ok(serde_json::to_value(crate::experiment::run(ctx, opts)?)?); }
     let ctl = &opts.control;
     if let Some(id) = &ctl.id {
-        let repo = ctx.open_repo()?;
         let mut report = Job::inspect(&repo, id, ctl.wait_limit()?, ctl.cancel, ctl.cursor, ctl.artifact.as_deref())?;
         if let Some(base) = &ctl.compare && report["timed_out"] != true {
             let prior = Job::inspect(&repo, base, None, false, None, None)?;
@@ -88,7 +91,6 @@ pub fn dispatch(ctx: &CliCtx, opts: UnifiedRunOptions) -> Result<Value> {
         return Ok(report);
     }
     if ctl.bg && !opts.worker { return launch(ctx, &opts); }
-    let repo = ctx.open_repo()?;
     let mut job = Job::new(&repo, opts.worker.then_some(|v| crate::output_json(&v.to_string())))?;
     if !ctx.json {
         job.relay = Some(|stderr, bytes| {

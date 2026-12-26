@@ -68,7 +68,7 @@ cd layr && cargo build --release -p layr-cli
 # 1. Start the unified local daemon (LayrFS + PeerServer :7420 + compiler cache)
 layr daemon start --role local
 
-# 2. Import an existing Git repository or lazily open a remote (peer://, git://, s3://)
+# 2. Import an existing Git repository or lazily open a remote (peer://, Git, s3://)
 layr new my-app --from-git ~/src/my-app
 
 # 3. Fork an instant CoW workspace with warm build caches
@@ -112,7 +112,7 @@ Instead of six disconnected tools, Layr models the engineering lifecycle with fo
 - **`layr fork`** — materialize any immutable state into an instant CoW workspace (branches, dirty lines, warm `--mount` caches, cross-pod `--from-state`, or `crash:<id>`).
 - **`layr snap`** — freeze mutable state into CAS (`HEAD` commits, 1 ms `--checkpoint`, or `--artifact` as `tree`, `erofs`, `ext4`, `crash`, or `--push-oci`).
 - **`layr run`** — execute and sign computation (`--check`, VFS-native `--memo` with `ENOENT` tracking, `--on <peer>`, `--sandbox`, `--bisect`, `--freeze-on-fail`).
-- **`layr land` / `pull` / `push`** — integrate and sync with directional safety (CAS `land --expect`, `--speculative` queue, read-only `pull`, zero-leak `push` to `git://`, `peer://`, `s3://`).
+- **`layr land` / `pull` / `push`** — integrate and sync with directional safety (CAS `land --expect`, `--speculative` queue, read-only `pull`, zero-leak `push` to Git, `peer://`, `s3://`).
 
 ```mermaid
 flowchart TB
@@ -210,7 +210,7 @@ layr layer create secrets \
 layr snap --layer internal -m "Add internal billing hook"
 layr snap --layer secrets  -m "Rotate staging credentials"
 
-# Zero-leak push: origin (git://) receives ONLY canonical main Git commits
+# Zero-leak push: origin (Git) receives ONLY canonical main Git commits
 layr push origin
 layr push origin --layer internal
 layr push vault  --layer secrets
@@ -387,7 +387,7 @@ Focused core verbs plus the `git` bridge and `mcp` server:
 
 | Group | Command | Purpose |
 |---|---|---|
-| **Workspaces & State** | `layr new` | Create a project or lazily open a remote (`peer://`, `git://`, `s3://`) |
+| **Workspaces & State** | `layr new` | Create a project or lazily open a remote (`peer://`, Git, `s3://`) |
 | | `layr fork` | Open an instant CoW workspace (code + layers + warm caches, `--from-state`, or `crash:<id>`) |
 | | `layr close` | Close and remove a local workspace (or unmount a node pod with `--pod-id`) |
 | | `layr snap` | Snapshot code (`-m`), 1 ms `--checkpoint`, or binary `--artifact` (`tree`, `erofs`, `ext4`, `crash`, `--push-oci`) |
@@ -401,8 +401,8 @@ Focused core verbs plus the `git` bridge and `mcp` server:
 | **Delivery & Review** | `layr review` | Signed changes & verdicts (`open`, `ls`, `show`, `approve`, `request-changes`, `comment`, `attach`) |
 | | `layr land` | Land into a target branch with `--expect` CAS, `--queue`, `--speculative`, and `--peers` |
 | | `layr release` | Attach signed artifacts to a tag or publish directly to Layr Cloud (`--public-url`) |
-| **Network** | `layr pull` | Read-only sync inward from `peer://`, `s3://`, or `git://` (never writes outward) |
-| | `layr push` | Explicit publish outward (`git://` zero-leak + `--expect`, `peer://`, `s3://`) |
+| **Network** | `layr pull` | Read-only sync inward from `peer://`, `s3://`, or Git (never writes outward) |
+| | `layr push` | Explicit publish outward (Git zero-leak + `--expect`, `peer://`, `s3://`) |
 | **Trust & Operations** | `layr trust` | Peer identity & mesh (`id`, `invite`, `pair`, `join`, `peers`, `grant`, `revoke`, `gate`, `remote`) |
 | | `layr daemon` | Unified background daemon (`start --role local\|peer\|node`, `stop`, `status`) |
 | | `layr sys` | Maintenance & diagnostics (`gc`, `sweep`, `archive`, `restore`, `migrate-git`, `stats`, `doctor`, `config`, `update`, `version`, `watch`) |

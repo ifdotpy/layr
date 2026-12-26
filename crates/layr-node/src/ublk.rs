@@ -59,14 +59,7 @@ impl FromStr for BlockBackendMode {
 
 /// Returns `true` when Linux `ublk_drv` control device (`/dev/ublk-control`) is present.
 pub fn ublk_available() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        Path::new(UBLK_CTRL_DEV).exists()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
+    cfg!(target_os = "linux") && Path::new(UBLK_CTRL_DEV).exists()
 }
 
 /// Resolve `BlockBackendMode::Auto` to a concrete backend (`Ublk` if available, else `Nbd`).
@@ -74,46 +67,22 @@ pub fn resolve_block_backend(requested: BlockBackendMode) -> BlockBackendMode {
     resolve_block_backend_with(requested, ublk_available())
 }
 
-pub(crate) fn resolve_block_backend_with(
-    requested: BlockBackendMode,
-    has_ublk: bool,
-) -> BlockBackendMode {
+pub(crate) fn resolve_block_backend_with(requested: BlockBackendMode, has_ublk: bool) -> BlockBackendMode {
     match requested {
-        BlockBackendMode::Auto => {
-            if has_ublk {
-                BlockBackendMode::Ublk
-            } else {
-                BlockBackendMode::Nbd
-            }
-        }
-        BlockBackendMode::Ublk => BlockBackendMode::Ublk,
-        BlockBackendMode::Nbd => BlockBackendMode::Nbd,
+        BlockBackendMode::Auto if has_ublk => BlockBackendMode::Ublk,
+        BlockBackendMode::Auto => BlockBackendMode::Nbd,
+        concrete => concrete,
     }
 }
 
 /// Returns `true` if `err` indicates `ublk` is unavailable or disallowed in this kernel/container
 /// (`ENOSYS`, `EPERM`, `EACCES`, `ENOENT`, `ENODEV`) and the daemon should fall back to NBD.
 pub fn is_ublk_fallback_error(err: &anyhow::Error) -> bool {
-    for cause in err.chain() {
-        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
-            if let Some(code) = io_err.raw_os_error()
-                && matches!(
-                    code,
-                    libc::ENOSYS | libc::EPERM | libc::EACCES | libc::ENOENT | libc::ENODEV
-                ) {
-                    return true;
-                }
-            if matches!(
-                io_err.kind(),
-                std::io::ErrorKind::NotFound
-                    | std::io::ErrorKind::PermissionDenied
-                    | std::io::ErrorKind::Unsupported
-            ) {
-                return true;
-            }
-        }
-    }
-    false
+    use std::io::ErrorKind;
+    err.chain().filter_map(|cause| cause.downcast_ref::<std::io::Error>()).any(|e| {
+        matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM | libc::EACCES | libc::ENOENT | libc::ENODEV))
+            || matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::Unsupported)
+    })
 }
 
 // =============================================================================
@@ -122,12 +91,11 @@ pub fn is_ublk_fallback_error(err: &anyhow::Error) -> bool {
 
 pub const UBLK_CTRL_DEV: &str = "/dev/ublk-control";
 
-const IOC_READ: u32 = 2;
-const IOC_WRITE: u32 = 1;
-const IOC_RDWR: u32 = IOC_READ | IOC_WRITE;
+const IOC_RDWR: u32 = 3;
 
-const fn ublk_ioc(dir: u32, nr: u32, size: usize) -> u32 {
-    ((dir & 0x3) << 30) | (((size as u32) & 0x3fff) << 16) | ((b'u' as u32) << 8) | (nr & 0xff)
+/// `_IOWR('u', nr, T)`: the ioctl encoding of a `ublk` command whose payload is `T`.
+const fn ublk_iowr<T>(nr: u32) -> u32 {
+    (IOC_RDWR << 30) | (((std::mem::size_of::<T>() as u32) & 0x3fff) << 16) | ((b'u' as u32) << 8) | (nr & 0xff)
 }
 
 // Raw control command numbers (Linux 6.0+)
@@ -138,46 +106,18 @@ pub const UBLK_CMD_STOP_DEV: u32 = 0x07;
 pub const UBLK_CMD_SET_PARAMS: u32 = 0x08;
 
 // Ioctl-encoded control command opcodes (`_IOWR('u', nr, struct ublksrv_ctrl_cmd)`)
-pub const UBLK_U_CMD_ADD_DEV: u32 = ublk_ioc(
-    IOC_RDWR,
-    UBLK_CMD_ADD_DEV,
-    std::mem::size_of::<UblksrvCtrlCmd>(),
-);
-pub const UBLK_U_CMD_DEL_DEV: u32 = ublk_ioc(
-    IOC_RDWR,
-    UBLK_CMD_DEL_DEV,
-    std::mem::size_of::<UblksrvCtrlCmd>(),
-);
-pub const UBLK_U_CMD_START_DEV: u32 = ublk_ioc(
-    IOC_RDWR,
-    UBLK_CMD_START_DEV,
-    std::mem::size_of::<UblksrvCtrlCmd>(),
-);
-pub const UBLK_U_CMD_STOP_DEV: u32 = ublk_ioc(
-    IOC_RDWR,
-    UBLK_CMD_STOP_DEV,
-    std::mem::size_of::<UblksrvCtrlCmd>(),
-);
-pub const UBLK_U_CMD_SET_PARAMS: u32 = ublk_ioc(
-    IOC_RDWR,
-    UBLK_CMD_SET_PARAMS,
-    std::mem::size_of::<UblksrvCtrlCmd>(),
-);
+pub const UBLK_U_CMD_ADD_DEV: u32 = ublk_iowr::<UblksrvCtrlCmd>(UBLK_CMD_ADD_DEV);
+pub const UBLK_U_CMD_DEL_DEV: u32 = ublk_iowr::<UblksrvCtrlCmd>(UBLK_CMD_DEL_DEV);
+pub const UBLK_U_CMD_START_DEV: u32 = ublk_iowr::<UblksrvCtrlCmd>(UBLK_CMD_START_DEV);
+pub const UBLK_U_CMD_STOP_DEV: u32 = ublk_iowr::<UblksrvCtrlCmd>(UBLK_CMD_STOP_DEV);
+pub const UBLK_U_CMD_SET_PARAMS: u32 = ublk_iowr::<UblksrvCtrlCmd>(UBLK_CMD_SET_PARAMS);
 
 // IO command opcodes
 pub const UBLK_IO_FETCH_REQ: u32 = 0x20;
 pub const UBLK_IO_COMMIT_AND_FETCH_REQ: u32 = 0x21;
 
-pub const UBLK_U_IO_FETCH_REQ: u32 = ublk_ioc(
-    IOC_RDWR,
-    UBLK_IO_FETCH_REQ,
-    std::mem::size_of::<UblksrvIoCmd>(),
-);
-pub const UBLK_U_IO_COMMIT_AND_FETCH_REQ: u32 = ublk_ioc(
-    IOC_RDWR,
-    UBLK_IO_COMMIT_AND_FETCH_REQ,
-    std::mem::size_of::<UblksrvIoCmd>(),
-);
+pub const UBLK_U_IO_FETCH_REQ: u32 = ublk_iowr::<UblksrvIoCmd>(UBLK_IO_FETCH_REQ);
+pub const UBLK_U_IO_COMMIT_AND_FETCH_REQ: u32 = ublk_iowr::<UblksrvIoCmd>(UBLK_IO_COMMIT_AND_FETCH_REQ);
 
 // IO operation codes (low byte of `UblksrvIoDesc::op_flags`)
 pub const UBLK_IO_OP_READ: u8 = 0;
@@ -319,16 +259,11 @@ impl UblkParams {
     pub fn for_backend(total_bytes: u64, read_only: bool, max_io_buf_bytes: u32) -> Self {
         let dev_sectors = total_bytes.div_ceil(512).max(8);
         let max_sectors = (max_io_buf_bytes / 512).max(8);
-        let attrs = if read_only {
-            UBLK_ATTR_READ_ONLY
-        } else {
-            UBLK_ATTR_VOLATILE_CACHE
-        };
         Self {
             len: std::mem::size_of::<Self>() as u32,
             types: UBLK_PARAM_TYPE_BASIC,
             basic: UblkParamBasic {
-                attrs,
+                attrs: if read_only { UBLK_ATTR_READ_ONLY } else { UBLK_ATTR_VOLATILE_CACHE },
                 logical_bs_shift: 9,   // 512 B
                 physical_bs_shift: 12, // 4 KiB (matches EROFS/ext4)
                 io_opt_shift: 16,      // 64 KiB
@@ -346,41 +281,15 @@ impl UblkParams {
 
 /// Execute a single `ublk` IO request against `backend` using `buf` as the transfer buffer.
 /// Returns the kernel `ublk` result code (`>= 0` bytes transferred, or negative `-errno`).
-pub fn handle_ublk_io_request(
-    backend: &dyn BlockBackend,
-    desc: &UblksrvIoDesc,
-    buf: &mut [u8],
-) -> i32 {
-    let op = desc.op();
-    let offset = desc.offset_bytes();
-    let len = desc.len_bytes();
-
-    match op {
-        UBLK_IO_OP_READ => {
-            if len > buf.len() {
-                return -libc::EINVAL;
-            }
-            match backend.read_at(offset, &mut buf[..len]) {
-                Ok(()) => len as i32,
-                Err(_) => -libc::EIO,
-            }
-        }
-        UBLK_IO_OP_WRITE => {
-            if backend.read_only() {
-                return -libc::EROFS;
-            }
-            if len > buf.len() {
-                return -libc::EINVAL;
-            }
-            match backend.write_at(offset, &buf[..len]) {
-                Ok(()) => len as i32,
-                Err(_) => -libc::EIO,
-            }
-        }
-        UBLK_IO_OP_FLUSH => match backend.flush() {
-            Ok(()) => UBLK_IO_RES_OK,
-            Err(_) => -libc::EIO,
-        },
+pub fn handle_ublk_io_request(backend: &dyn BlockBackend, desc: &UblksrvIoDesc, buf: &mut [u8]) -> i32 {
+    let (offset, len) = (desc.offset_bytes(), desc.len_bytes());
+    let errno_or = |res: Result<()>, ok: i32| if res.is_ok() { ok } else { -libc::EIO };
+    match desc.op() {
+        UBLK_IO_OP_WRITE if backend.read_only() => -libc::EROFS,
+        UBLK_IO_OP_READ | UBLK_IO_OP_WRITE if len > buf.len() => -libc::EINVAL,
+        UBLK_IO_OP_READ => errno_or(backend.read_at(offset, &mut buf[..len]), len as i32),
+        UBLK_IO_OP_WRITE => errno_or(backend.write_at(offset, &buf[..len]), len as i32),
+        UBLK_IO_OP_FLUSH => errno_or(backend.flush(), UBLK_IO_RES_OK),
         UBLK_IO_OP_DISCARD | UBLK_IO_OP_WRITE_ZEROES => UBLK_IO_RES_OK,
         _ => -libc::ENOTSUP,
     }
@@ -518,119 +427,82 @@ mod linux_ublk {
         big_cqe: [u64; 2],
     }
 
+    /// Owned shared mapping of an `io_uring` or `ublkc` region, unmapped on drop.
+    struct Mapping {
+        ptr: *mut u8,
+        len: usize,
+    }
+
+    // A Mapping exclusively owns its kernel ring pages; every mutation goes through `&mut RawRing`.
+    unsafe impl Send for Mapping {}
+    unsafe impl Sync for Mapping {}
+
+    impl Mapping {
+        fn new(fd: &impl AsRawFd, len: usize, prot: libc::c_int, off: libc::off_t, what: &'static str) -> Result<Self> {
+            let ptr = unsafe {
+                libc::mmap(ptr::null_mut(), len, prot, libc::MAP_SHARED | libc::MAP_POPULATE, fd.as_raw_fd(), off)
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(std::io::Error::last_os_error()).context(what);
+            }
+            Ok(Self { ptr: ptr.cast(), len })
+        }
+
+        /// Pointer to the `T` at byte offset `off`, an offset the kernel reported for this mapping.
+        fn at<T>(&self, off: usize) -> *mut T { self.ptr.wrapping_add(off).cast() }
+    }
+
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            unsafe { libc::munmap(self.ptr.cast(), self.len); }
+        }
+    }
+
+    // Fields drop in declaration order: the mappings go before the ring descriptor closes.
     struct RawRing {
+        sqes: Mapping,
+        cq: Mapping,
+        sq: Mapping,
         fd: OwnedFd,
-        sq_ptr: *mut u8,
-        sq_len: usize,
-        cq_ptr: *mut u8,
-        cq_len: usize,
-        sqes_ptr: *mut u8,
-        sqes_len: usize,
         sq_off: IoSqringOffsets,
         cq_off: IoCqringOffsets,
         sqe_stride: usize,
         cqe_stride: usize,
     }
 
-    // RawRing owns exclusively mapped kernel ring pointers; all mutating methods require `&mut self`.
-    unsafe impl Send for RawRing {}
-    unsafe impl Sync for RawRing {}
-
     impl RawRing {
-        fn new(entries: u32, sqe128: bool, cqe32: bool) -> Result<Self> {
+        /// `big_entries` selects the 128-byte SQE / 32-byte CQE layout required by control commands.
+        fn new(entries: u32, big_entries: bool) -> Result<Self> {
+            use std::mem::size_of;
             let mut params = IoUringParams::default();
-            if sqe128 {
-                params.flags |= IORING_SETUP_SQE128;
-            }
-            if cqe32 {
-                params.flags |= IORING_SETUP_CQE32;
-            }
+            let (sqe_stride, cqe_stride) = if big_entries {
+                params.flags = IORING_SETUP_SQE128 | IORING_SETUP_CQE32;
+                (size_of::<IoUringSqe128>(), size_of::<IoUringCqe32>())
+            } else {
+                (size_of::<IoUringSqe64>(), size_of::<IoUringCqe16>())
+            };
             let fd_raw = unsafe {
-                libc::syscall(
-                    SYS_IO_URING_SETUP,
-                    entries as libc::c_uint,
-                    &mut params as *mut IoUringParams,
-                )
+                libc::syscall(SYS_IO_URING_SETUP, entries as libc::c_uint, &mut params as *mut IoUringParams)
             };
             if fd_raw < 0 {
                 return Err(std::io::Error::last_os_error()).context("io_uring_setup failed");
             }
             let fd = unsafe { OwnedFd::from_raw_fd(fd_raw as i32) };
 
-            let sqe_stride = if sqe128 {
-                std::mem::size_of::<IoUringSqe128>()
-            } else {
-                std::mem::size_of::<IoUringSqe64>()
-            };
-            let cqe_stride = if cqe32 {
-                std::mem::size_of::<IoUringCqe32>()
-            } else {
-                std::mem::size_of::<IoUringCqe16>()
-            };
-
-            let sq_len =
-                params.sq_off.array as usize + (params.sq_entries as usize) * std::mem::size_of::<u32>();
+            let sq_len = params.sq_off.array as usize + (params.sq_entries as usize) * size_of::<u32>();
             let cq_len = params.cq_off.cqes as usize + (params.cq_entries as usize) * cqe_stride;
-            let sqes_len = (params.sq_entries as usize) * sqe_stride;
-
-            let map_ring = |len: usize, off: libc::off_t| -> Result<*mut u8> {
-                let p = unsafe {
-                    libc::mmap(
-                        ptr::null_mut(),
-                        len,
-                        libc::PROT_READ | libc::PROT_WRITE,
-                        libc::MAP_SHARED | libc::MAP_POPULATE,
-                        fd.as_raw_fd(),
-                        off,
-                    )
-                };
-                if p == libc::MAP_FAILED {
-                    return Err(std::io::Error::last_os_error()).context("mmap io_uring");
-                }
-                Ok(p as *mut u8)
-            };
-
-            let sq_ptr = map_ring(sq_len, IORING_OFF_SQ_RING)?;
-            let cq_ptr = match map_ring(cq_len, IORING_OFF_CQ_RING) {
-                Ok(p) => p,
-                Err(e) => {
-                    unsafe {
-                        libc::munmap(sq_ptr as *mut libc::c_void, sq_len);
-                    }
-                    return Err(e);
-                }
-            };
-            let sqes_ptr = match map_ring(sqes_len, IORING_OFF_SQES) {
-                Ok(p) => p,
-                Err(e) => {
-                    unsafe {
-                        libc::munmap(cq_ptr as *mut libc::c_void, cq_len);
-                        libc::munmap(sq_ptr as *mut libc::c_void, sq_len);
-                    }
-                    return Err(e);
-                }
-            };
-
-            Ok(Self {
-                fd,
-                sq_ptr,
-                sq_len,
-                cq_ptr,
-                cq_len,
-                sqes_ptr,
-                sqes_len,
-                sq_off: params.sq_off,
-                cq_off: params.cq_off,
-                sqe_stride,
-                cqe_stride,
-            })
+            let map_ring = |len, off| Mapping::new(&fd, len, libc::PROT_READ | libc::PROT_WRITE, off, "mmap io_uring");
+            let sq = map_ring(sq_len, IORING_OFF_SQ_RING)?;
+            let cq = map_ring(cq_len, IORING_OFF_CQ_RING)?;
+            let sqes = map_ring((params.sq_entries as usize) * sqe_stride, IORING_OFF_SQES)?;
+            Ok(Self { sqes, cq, sq, fd, sq_off: params.sq_off, cq_off: params.cq_off, sqe_stride, cqe_stride })
         }
 
         fn push_uring_cmd(&mut self, fd: i32, cmd_op: u32, user_data: u64, cmd_bytes: &[u8]) -> Result<()> {
-            let tail_ptr = unsafe { self.sq_ptr.add(self.sq_off.tail as usize) as *const AtomicU32 };
-            let head_ptr = unsafe { self.sq_ptr.add(self.sq_off.head as usize) as *const AtomicU32 };
-            let mask = unsafe { *(self.sq_ptr.add(self.sq_off.ring_mask as usize) as *const u32) };
-            let entries = unsafe { *(self.sq_ptr.add(self.sq_off.ring_entries as usize) as *const u32) };
+            let tail_ptr = self.sq.at::<AtomicU32>(self.sq_off.tail as usize);
+            let head_ptr = self.sq.at::<AtomicU32>(self.sq_off.head as usize);
+            let mask = unsafe { *self.sq.at::<u32>(self.sq_off.ring_mask as usize) };
+            let entries = unsafe { *self.sq.at::<u32>(self.sq_off.ring_entries as usize) };
 
             let tail = unsafe { (*tail_ptr).load(Ordering::Relaxed) };
             let head = unsafe { (*head_ptr).load(Ordering::Acquire) };
@@ -638,7 +510,7 @@ mod linux_ublk {
                 bail!("io_uring submission queue full");
             }
             let idx = (tail & mask) as usize;
-            let sqe_slot = unsafe { self.sqes_ptr.add(idx * self.sqe_stride) };
+            let sqe_slot = self.sqes.at::<u8>(idx * self.sqe_stride);
             unsafe {
                 ptr::write_bytes(sqe_slot, 0, self.sqe_stride);
                 let base = &mut *(sqe_slot as *mut IoUringSqe64);
@@ -650,8 +522,7 @@ mod linux_ublk {
                 let copy_len = cmd_bytes.len().min(max_cmd);
                 ptr::copy_nonoverlapping(cmd_bytes.as_ptr(), sqe_slot.add(48), copy_len);
 
-                let array_ptr = self.sq_ptr.add(self.sq_off.array as usize) as *mut u32;
-                *array_ptr.add(idx) = idx as u32;
+                *self.sq.at::<u32>(self.sq_off.array as usize).add(idx) = idx as u32;
                 (*tail_ptr).store(tail.wrapping_add(1), Ordering::Release);
             }
             Ok(())
@@ -682,9 +553,9 @@ mod linux_ublk {
         }
 
         fn pop_cqe(&mut self) -> Option<IoUringCqe16> {
-            let head_ptr = unsafe { self.cq_ptr.add(self.cq_off.head as usize) as *const AtomicU32 };
-            let tail_ptr = unsafe { self.cq_ptr.add(self.cq_off.tail as usize) as *const AtomicU32 };
-            let mask = unsafe { *(self.cq_ptr.add(self.cq_off.ring_mask as usize) as *const u32) };
+            let head_ptr = self.cq.at::<AtomicU32>(self.cq_off.head as usize);
+            let tail_ptr = self.cq.at::<AtomicU32>(self.cq_off.tail as usize);
+            let mask = unsafe { *self.cq.at::<u32>(self.cq_off.ring_mask as usize) };
 
             let head = unsafe { (*head_ptr).load(Ordering::Relaxed) };
             let tail = unsafe { (*tail_ptr).load(Ordering::Acquire) };
@@ -692,58 +563,162 @@ mod linux_ublk {
                 return None;
             }
             let idx = (head & mask) as usize;
-            let cqe_ptr = unsafe {
-                self.cq_ptr
-                    .add(self.cq_off.cqes as usize + idx * self.cqe_stride)
-                    as *const IoUringCqe16
-            };
-            let cqe = unsafe { *cqe_ptr };
-            unsafe {
-                (*head_ptr).store(head.wrapping_add(1), Ordering::Release);
-            }
+            let cqe = unsafe { *self.cq.at::<IoUringCqe16>(self.cq_off.cqes as usize + idx * self.cqe_stride) };
+            unsafe { (*head_ptr).store(head.wrapping_add(1), Ordering::Release); }
             Some(cqe)
         }
     }
 
-    impl Drop for RawRing {
-        fn drop(&mut self) {
-            unsafe {
-                libc::munmap(self.sqes_ptr as *mut libc::c_void, self.sqes_len);
-                libc::munmap(self.cq_ptr as *mut libc::c_void, self.cq_len);
-                libc::munmap(self.sq_ptr as *mut libc::c_void, self.sq_len);
+    fn pod_bytes<T: Copy>(value: &T) -> &[u8] {
+        // The kernel command structs are padding-free `repr(C)` values, so every byte is initialized.
+        unsafe { std::slice::from_raw_parts((value as *const T).cast(), std::mem::size_of::<T>()) }
+    }
+
+    /// Command opcodes in one of the two encodings the driver accepts.
+    #[derive(Clone, Copy)]
+    struct UblkOps {
+        add: u32,
+        set_params: u32,
+        start: u32,
+        stop: u32,
+        del: u32,
+        fetch: u32,
+        commit: u32,
+    }
+
+    const IOCTL_OPS: UblkOps = UblkOps {
+        add: UBLK_U_CMD_ADD_DEV, set_params: UBLK_U_CMD_SET_PARAMS, start: UBLK_U_CMD_START_DEV, stop: UBLK_U_CMD_STOP_DEV,
+        del: UBLK_U_CMD_DEL_DEV, fetch: UBLK_U_IO_FETCH_REQ, commit: UBLK_U_IO_COMMIT_AND_FETCH_REQ,
+    };
+    /// Legacy raw opcodes of Linux 6.0-6.4 drivers without `UBLK_F_CMD_IOCTL_ENCODE`.
+    const RAW_OPS: UblkOps = UblkOps {
+        add: UBLK_CMD_ADD_DEV, set_params: UBLK_CMD_SET_PARAMS, start: UBLK_CMD_START_DEV, stop: UBLK_CMD_STOP_DEV,
+        del: UBLK_CMD_DEL_DEV, fetch: UBLK_IO_FETCH_REQ, commit: UBLK_IO_COMMIT_AND_FETCH_REQ,
+    };
+
+    /// `/dev/ublk-control` handle bound to one device id.
+    struct UblkCtrl {
+        file: File,
+        ring: RawRing,
+        ops: UblkOps,
+        dev_id: u32,
+    }
+
+    impl UblkCtrl {
+        /// Send `op` for this device; `cmd` carries only the operation-specific payload fields.
+        fn send(&mut self, op: u32, cmd: UblksrvCtrlCmd) -> Result<()> {
+            let cmd = UblksrvCtrlCmd { dev_id: self.dev_id, queue_id: u16::MAX, ..cmd };
+            self.ring.push_uring_cmd(self.file.as_raw_fd(), op, 1, pod_bytes(&cmd))?;
+            self.ring.enter(1, 1, IORING_ENTER_GETEVENTS)?;
+            let cqe = self.ring.pop_cqe().ok_or_else(|| anyhow!("missing io_uring CQE for ublk control command"))?;
+            if cqe.res < 0 {
+                return Err(std::io::Error::from_raw_os_error(-cqe.res)).with_context(|| format!("ublk control cmd {op:#x} failed"));
+            }
+            Ok(())
+        }
+
+        /// Register a device and learn its id, retrying with raw opcodes when the driver answers `EINVAL`.
+        fn add_device() -> Result<Self> {
+            let file = open_rw(UBLK_CTRL_DEV)?;
+            let mut ctrl = Self { file, ring: RawRing::new(8, true)?, ops: IOCTL_OPS, dev_id: u32::MAX };
+            let mut info = UblksrvCtrlDevInfo {
+                nr_hw_queues: 1,
+                queue_depth: DEFAULT_QUEUE_DEPTH,
+                max_io_buf_bytes: DEFAULT_MAX_IO_BUF_BYTES,
+                dev_id: u32::MAX,
+                flags: UBLK_F_URING_CMD_COMP_IN_TASK | UBLK_F_CMD_IOCTL_ENCODE,
+                ..UblksrvCtrlDevInfo::default()
+            };
+            if let Err(first_err) = ctrl.send(ctrl.ops.add, payload_cmd(&mut info)) {
+                let is_einval = first_err.chain().filter_map(|c| c.downcast_ref::<std::io::Error>())
+                    .any(|e| e.raw_os_error() == Some(libc::EINVAL));
+                if !is_einval { return Err(first_err); }
+                ctrl.ops = RAW_OPS;
+                info.flags = UBLK_F_URING_CMD_COMP_IN_TASK;
+                info.dev_id = u32::MAX;
+                ctrl.send(ctrl.ops.add, payload_cmd(&mut info))?;
+            }
+            ctrl.dev_id = info.dev_id;
+            Ok(ctrl)
+        }
+
+        fn delete_device(&mut self) { let _ = self.send(self.ops.del, UblksrvCtrlCmd::default()); }
+    }
+
+    /// Control command whose payload is the in/out kernel struct `value`.
+    fn payload_cmd<T>(value: &mut T) -> UblksrvCtrlCmd {
+        UblksrvCtrlCmd { len: std::mem::size_of::<T>() as u16, addr: value as *mut T as u64, ..UblksrvCtrlCmd::default() }
+    }
+
+    fn open_rw(path: &str) -> Result<File> {
+        OpenOptions::new().read(true).write(true).open(path).with_context(|| format!("open {path}"))
+    }
+
+    /// Queue 0 of a `ublk` device. Fields drop in declaration order: the kernel copies into `bufs`
+    /// until the ring and `/dev/ublkcN` are closed, so `bufs` must stay last.
+    struct IoQueue {
+        ring: RawRing,
+        descs: Mapping,
+        char_file: File,
+        bufs: Vec<Vec<u8>>,
+    }
+
+    impl IoQueue {
+        /// Map the descriptor ring and queue one fetch command per tag.
+        fn open(char_file: File, fetch_op: u32) -> Result<Self> {
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+            let depth = DEFAULT_QUEUE_DEPTH as usize;
+            let desc_len = (depth * std::mem::size_of::<UblksrvIoDesc>()).next_multiple_of(page_size);
+            let descs = Mapping::new(&char_file, desc_len, libc::PROT_READ, UBLKSRV_CMD_BUF_OFFSET as libc::off_t, "mmap ublkc io descriptors")?;
+            let ring = RawRing::new((depth as u32) * 2, false)?;
+            // One zeroed allocation per tag keeps the pages untouched until the first request uses them.
+            let bufs = (0..depth).map(|_| vec![0u8; DEFAULT_MAX_IO_BUF_BYTES as usize]).collect();
+            let mut queue = Self { ring, descs, char_file, bufs };
+            for tag in 0..depth {
+                queue.push(fetch_op, tag, 0)?;
+            }
+            let mut rem = depth as u32;
+            while rem > 0 {
+                let submitted = queue.ring.enter(rem, 0, 0)?;
+                if submitted == 0 { bail!("io_uring_enter made no progress submitting ublk fetch queue"); }
+                rem = rem.saturating_sub(submitted);
+            }
+            Ok(queue)
+        }
+
+        fn push(&mut self, op: u32, tag: usize, result: i32) -> Result<()> {
+            let io_cmd = UblksrvIoCmd { q_id: 0, tag: tag as u16, result, addr: self.bufs[tag].as_mut_ptr() as u64 };
+            self.ring.push_uring_cmd(self.char_file.as_raw_fd(), op, tag as u64, pod_bytes(&io_cmd))
+        }
+
+        fn serve(&mut self, backend: &dyn BlockBackend, commit_op: u32, stop: &AtomicBool) {
+            let mut to_submit: u32 = 0;
+            loop {
+                let Ok(submitted) = self.ring.enter(to_submit, 1, IORING_ENTER_GETEVENTS) else { break; };
+                if to_submit > 0 && submitted == 0 { break; }
+                to_submit = to_submit.saturating_sub(submitted);
+                let mut aborted = false;
+                while let Some(cqe) = self.ring.pop_cqe() {
+                    // Negative results include `UBLK_IO_RES_ABORT`, sent when the device stops.
+                    if cqe.res < 0 || stop.load(Ordering::Relaxed) {
+                        aborted = true;
+                        continue;
+                    }
+                    let tag = cqe.user_data as usize;
+                    if tag >= self.bufs.len() { continue; }
+                    let desc = unsafe { *self.descs.at::<UblksrvIoDesc>(0).add(tag) };
+                    let result = handle_ublk_io_request(backend, &desc, &mut self.bufs[tag]);
+                    if self.push(commit_op, tag, result).is_ok() {
+                        to_submit += 1;
+                    }
+                }
+                if aborted { break; }
             }
         }
     }
 
-    fn send_ctrl_cmd(
-        ring: &mut RawRing,
-        ctrl_fd: i32,
-        cmd_op: u32,
-        cmd: &UblksrvCtrlCmd,
-    ) -> Result<i32> {
-        let bytes = unsafe {
-            std::slice::from_raw_parts(
-                cmd as *const UblksrvCtrlCmd as *const u8,
-                std::mem::size_of::<UblksrvCtrlCmd>(),
-            )
-        };
-        ring.push_uring_cmd(ctrl_fd, cmd_op, 1, bytes)?;
-        ring.enter(1, 1, IORING_ENTER_GETEVENTS)?;
-        let cqe = ring
-            .pop_cqe()
-            .ok_or_else(|| anyhow!("missing io_uring CQE for ublk control command"))?;
-        if cqe.res < 0 {
-            return Err(std::io::Error::from_raw_os_error(-cqe.res))
-                .with_context(|| format!("ublk control cmd {cmd_op:#x} failed"));
-        }
-        Ok(cqe.res)
-    }
-
     pub(super) struct LinuxUblkInner {
-        ctrl_file: File,
-        ctrl_ring: RawRing,
-        use_ioctl_encode: bool,
-        dev_id: u32,
+        ctrl: UblkCtrl,
         stop_flag: Arc<AtomicBool>,
         io_thread: Option<JoinHandle<()>>,
     }
@@ -751,256 +726,57 @@ mod linux_ublk {
     impl LinuxUblkInner {
         pub(super) fn stop(&mut self) {
             self.stop_flag.store(true, Ordering::SeqCst);
-            let stop_op = if self.use_ioctl_encode {
-                UBLK_U_CMD_STOP_DEV
-            } else {
-                UBLK_CMD_STOP_DEV
-            };
-            let del_op = if self.use_ioctl_encode {
-                UBLK_U_CMD_DEL_DEV
-            } else {
-                UBLK_CMD_DEL_DEV
-            };
-            let cmd = UblksrvCtrlCmd {
-                dev_id: self.dev_id,
-                queue_id: u16::MAX,
-                ..UblksrvCtrlCmd::default()
-            };
-            let _ = send_ctrl_cmd(&mut self.ctrl_ring, self.ctrl_file.as_raw_fd(), stop_op, &cmd);
+            let _ = self.ctrl.send(self.ctrl.ops.stop, UblksrvCtrlCmd::default());
+            self.join_io_thread();
+            self.ctrl.delete_device();
+        }
+
+        /// Undo a failed start: deleting the device makes a running IO thread exit.
+        fn abort_start(&mut self) {
+            self.stop_flag.store(true, Ordering::SeqCst);
+            self.ctrl.delete_device();
+            self.join_io_thread();
+        }
+
+        fn join_io_thread(&mut self) {
             if let Some(t) = self.io_thread.take() {
                 let _ = t.join();
             }
-            let _ = send_ctrl_cmd(&mut self.ctrl_ring, self.ctrl_file.as_raw_fd(), del_op, &cmd);
+        }
+
+        /// Configure the device, start its IO thread and bring the block device online.
+        fn bring_up(&mut self, backend: Arc<dyn BlockBackend>) -> Result<()> {
+            let ops = self.ctrl.ops;
+            let mut params = UblkParams::for_backend(backend.total_bytes(), backend.read_only(), DEFAULT_MAX_IO_BUF_BYTES);
+            self.ctrl.send(ops.set_params, payload_cmd(&mut params))?;
+            let char_file = open_rw(&format!("/dev/ublkc{}", self.ctrl.dev_id))?;
+
+            let stop = self.stop_flag.clone();
+            let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
+            self.io_thread = Some(thread::Builder::new().name(format!("layr-ublk-q0-{}", self.ctrl.dev_id)).spawn(move || {
+                match IoQueue::open(char_file, ops.fetch) {
+                    Ok(mut queue) => {
+                        let _ = ready_tx.send(Ok(()));
+                        queue.serve(backend.as_ref(), ops.commit, &stop);
+                    }
+                    Err(e) => { let _ = ready_tx.send(Err(e)); }
+                }
+            })?);
+            ready_rx.recv().unwrap_or_else(|_| Err(anyhow!("ublk IO worker exited before queue initialization")))?;
+
+            let pid = unsafe { libc::getpid() } as u64;
+            self.ctrl.send(ops.start, UblksrvCtrlCmd { data: [pid], ..UblksrvCtrlCmd::default() })
         }
     }
 
     pub(super) fn start_linux_ublk(backend: Arc<dyn BlockBackend>) -> Result<UblkServer> {
-        let ctrl_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(UBLK_CTRL_DEV)
-            .with_context(|| format!("open {UBLK_CTRL_DEV}"))?;
-        let mut ctrl_ring = RawRing::new(8, true, true)?;
-
-        let queue_depth = DEFAULT_QUEUE_DEPTH;
-        let max_io_buf_bytes = DEFAULT_MAX_IO_BUF_BYTES;
-
-        let mut dev_info = UblksrvCtrlDevInfo {
-            nr_hw_queues: 1,
-            queue_depth,
-            max_io_buf_bytes,
-            dev_id: u32::MAX,
-            flags: UBLK_F_URING_CMD_COMP_IN_TASK | UBLK_F_CMD_IOCTL_ENCODE,
-            ..UblksrvCtrlDevInfo::default()
-        };
-
-        let mut use_ioctl_encode = true;
-        let add_cmd = UblksrvCtrlCmd {
-            dev_id: u32::MAX,
-            queue_id: u16::MAX,
-            len: std::mem::size_of::<UblksrvCtrlDevInfo>() as u16,
-            addr: &mut dev_info as *mut UblksrvCtrlDevInfo as u64,
-            ..UblksrvCtrlCmd::default()
-        };
-
-        if let Err(first_err) =
-            send_ctrl_cmd(&mut ctrl_ring, ctrl_file.as_raw_fd(), UBLK_U_CMD_ADD_DEV, &add_cmd)
-        {
-            // Retry with legacy Linux 6.0-6.4 raw opcodes if `UBLK_F_CMD_IOCTL_ENCODE` returned EINVAL.
-            let is_einval = first_err
-                .chain()
-                .filter_map(|c| c.downcast_ref::<std::io::Error>())
-                .any(|e| e.raw_os_error() == Some(libc::EINVAL));
-            if !is_einval {
-                return Err(first_err);
-            }
-            use_ioctl_encode = false;
-            dev_info.flags = UBLK_F_URING_CMD_COMP_IN_TASK;
-            dev_info.dev_id = u32::MAX;
-            send_ctrl_cmd(&mut ctrl_ring, ctrl_file.as_raw_fd(), UBLK_CMD_ADD_DEV, &add_cmd)?;
-        }
-
-        let dev_id = dev_info.dev_id;
-        let set_params_op = if use_ioctl_encode {
-            UBLK_U_CMD_SET_PARAMS
-        } else {
-            UBLK_CMD_SET_PARAMS
-        };
-        let start_op = if use_ioctl_encode {
-            UBLK_U_CMD_START_DEV
-        } else {
-            UBLK_CMD_START_DEV
-        };
-        let del_op = if use_ioctl_encode {
-            UBLK_U_CMD_DEL_DEV
-        } else {
-            UBLK_CMD_DEL_DEV
-        };
-        let fetch_op = if use_ioctl_encode {
-            UBLK_U_IO_FETCH_REQ
-        } else {
-            UBLK_IO_FETCH_REQ
-        };
-        let commit_op = if use_ioctl_encode {
-            UBLK_U_IO_COMMIT_AND_FETCH_REQ
-        } else {
-            UBLK_IO_COMMIT_AND_FETCH_REQ
-        };
-
-        let cleanup_dev = |ring: &mut RawRing, fd: i32| {
-            let cmd = UblksrvCtrlCmd {
-                dev_id,
-                queue_id: u16::MAX,
-                ..UblksrvCtrlCmd::default()
-            };
-            let _ = send_ctrl_cmd(ring, fd, del_op, &cmd);
-        };
-
-        let mut params = UblkParams::for_backend(
-            backend.total_bytes(),
-            backend.read_only(),
-            max_io_buf_bytes,
-        );
-        let set_cmd = UblksrvCtrlCmd {
-            dev_id,
-            queue_id: u16::MAX,
-            len: std::mem::size_of::<UblkParams>() as u16,
-            addr: &mut params as *mut UblkParams as u64,
-            ..UblksrvCtrlCmd::default()
-        };
-        if let Err(e) = send_ctrl_cmd(&mut ctrl_ring, ctrl_file.as_raw_fd(), set_params_op, &set_cmd) {
-            cleanup_dev(&mut ctrl_ring, ctrl_file.as_raw_fd());
+        let mut inner = LinuxUblkInner { ctrl: UblkCtrl::add_device()?, stop_flag: Arc::new(AtomicBool::new(false)), io_thread: None };
+        if let Err(e) = inner.bring_up(backend) {
+            inner.abort_start();
             return Err(e);
         }
 
-        let char_path = format!("/dev/ublkc{dev_id}");
-        let char_file = match OpenOptions::new().read(true).write(true).open(&char_path) {
-            Ok(f) => f,
-            Err(e) => {
-                cleanup_dev(&mut ctrl_ring, ctrl_file.as_raw_fd());
-                return Err(e).with_context(|| format!("open {char_path}"));
-            }
-        };
-
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_for_io = stop_flag.clone();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
-
-        let io_thread = thread::Builder::new()
-            .name(format!("layr-ublk-q0-{dev_id}"))
-            .spawn(move || {
-                let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
-                let raw_desc_bytes = (queue_depth as usize) * std::mem::size_of::<UblksrvIoDesc>();
-                let desc_map_len = raw_desc_bytes.div_ceil(page_size) * page_size;
-                let desc_ptr = unsafe {
-                    libc::mmap(
-                        ptr::null_mut(),
-                        desc_map_len,
-                        libc::PROT_READ,
-                        libc::MAP_SHARED | libc::MAP_POPULATE,
-                        char_file.as_raw_fd(),
-                        UBLKSRV_CMD_BUF_OFFSET as libc::off_t,
-                    )
-                };
-                if desc_ptr == libc::MAP_FAILED {
-                    let _ = ready_tx.send(
-                        Err(std::io::Error::last_os_error()).context("mmap ublkc io descriptors"),
-                    );
-                    return;
-                }
-
-                let mut io_ring = match RawRing::new((queue_depth as u32) * 2, false, false) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        unsafe {
-                            libc::munmap(desc_ptr, desc_map_len);
-                        }
-                        let _ = ready_tx.send(Err(e));
-                        return;
-                    }
-                };
-
-                let mut io_bufs: Vec<Vec<u8>> = (0..queue_depth)
-                    .map(|_| vec![0u8; max_io_buf_bytes as usize])
-                    .collect();
-
-                let push_cmd = |ring: &mut RawRing, op: u32, tag: usize, result: i32, buf: &[u8]| {
-                    let io_cmd = UblksrvIoCmd { q_id: 0, tag: tag as u16, result, addr: buf.as_ptr() as u64 };
-                    let cmd_bytes = unsafe {
-                        std::slice::from_raw_parts(&io_cmd as *const UblksrvIoCmd as *const u8, std::mem::size_of::<UblksrvIoCmd>())
-                    };
-                    ring.push_uring_cmd(char_file.as_raw_fd(), op, tag as u64, cmd_bytes)
-                };
-                for (tag, buf) in io_bufs.iter().enumerate() {
-                    if let Err(e) = push_cmd(&mut io_ring, fetch_op, tag, 0, buf) {
-                        unsafe { libc::munmap(desc_ptr, desc_map_len); }
-                        let _ = ready_tx.send(Err(e));
-                        return;
-                    }
-                }
-
-                if let Err(e) = io_ring.enter(queue_depth as u32, 0, 0) {
-                    unsafe { libc::munmap(desc_ptr, desc_map_len); }
-                    let _ = ready_tx.send(Err(e));
-                    return;
-                }
-                let _ = ready_tx.send(Ok(()));
-
-                let descs = desc_ptr as *const UblksrvIoDesc;
-                let mut to_submit: u32 = 0;
-
-                loop {
-                    if io_ring.enter(to_submit, 1, IORING_ENTER_GETEVENTS).is_err() { break; }
-                    to_submit = 0;
-                    let mut aborted = false;
-                    while let Some(cqe) = io_ring.pop_cqe() {
-                        if cqe.res == UBLK_IO_RES_ABORT || cqe.res < 0 || stop_for_io.load(Ordering::Relaxed) {
-                            aborted = true;
-                            continue;
-                        }
-                        let tag = cqe.user_data as usize;
-                        if tag >= io_bufs.len() { continue; }
-                        let desc = unsafe { *descs.add(tag) };
-                        let result = handle_ublk_io_request(backend.as_ref(), &desc, &mut io_bufs[tag]);
-                        if push_cmd(&mut io_ring, commit_op, tag, result, &io_bufs[tag]).is_ok() {
-                            to_submit += 1;
-                        }
-                    }
-                    if aborted { break; }
-                }
-
-                unsafe {
-                    libc::munmap(desc_ptr, desc_map_len);
-                }
-            })?;
-
-        match ready_rx.recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                cleanup_dev(&mut ctrl_ring, ctrl_file.as_raw_fd());
-                let _ = io_thread.join();
-                return Err(e);
-            }
-            Err(_) => {
-                cleanup_dev(&mut ctrl_ring, ctrl_file.as_raw_fd());
-                let _ = io_thread.join();
-                bail!("ublk IO worker exited before queue initialization");
-            }
-        }
-
-        let start_cmd = UblksrvCtrlCmd {
-            dev_id,
-            queue_id: u16::MAX,
-            data: [unsafe { libc::getpid() } as u64],
-            ..UblksrvCtrlCmd::default()
-        };
-        if let Err(e) = send_ctrl_cmd(&mut ctrl_ring, ctrl_file.as_raw_fd(), start_op, &start_cmd) {
-            stop_flag.store(true, Ordering::SeqCst);
-            cleanup_dev(&mut ctrl_ring, ctrl_file.as_raw_fd());
-            let _ = io_thread.join();
-            return Err(e);
-        }
-
+        let dev_id = inner.ctrl.dev_id;
         let dev_path = PathBuf::from(format!("/dev/ublkb{dev_id}"));
         for _ in 0..50 {
             if dev_path.exists() {
@@ -1009,19 +785,7 @@ mod linux_ublk {
             thread::sleep(Duration::from_millis(5));
         }
         let _ = fs::write(format!("/sys/block/ublkb{dev_id}/queue/read_ahead_kb"), "1024\n");
-
-        Ok(UblkServer {
-            dev_id,
-            dev_path,
-            inner: Some(LinuxUblkInner {
-                ctrl_file,
-                ctrl_ring,
-                use_ioctl_encode,
-                dev_id,
-                stop_flag,
-                io_thread: Some(io_thread),
-            }),
-        })
+        Ok(UblkServer { dev_id, dev_path, inner: Some(inner) })
     }
 
     impl UblkServer {

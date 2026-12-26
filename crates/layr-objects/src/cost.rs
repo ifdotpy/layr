@@ -76,10 +76,6 @@ pub fn enable() {
     ENABLED.store(true, Ordering::Release);
 }
 
-pub fn disable() {
-    ENABLED.store(false, Ordering::Release);
-}
-
 #[inline(always)]
 pub fn is_enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
@@ -114,14 +110,7 @@ impl CostSnapshot {
 }
 
 pub fn snapshot() -> CostSnapshot {
-    let mut map = BTreeMap::new();
-    for &c in Cost::ALL {
-        let v = COUNTERS[c as usize].load(Ordering::Relaxed);
-        if v > 0 {
-            map.insert(c, v);
-        }
-    }
-    CostSnapshot(map)
+    CostSnapshot(Cost::ALL.iter().map(|&c| (c, COUNTERS[c as usize].load(Ordering::Relaxed))).filter(|(_, n)| *n > 0).collect())
 }
 
 /// CLI cost report emitted by `--cost-out <path>`, pairing the clap-resolved

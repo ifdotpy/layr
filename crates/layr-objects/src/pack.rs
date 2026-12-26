@@ -6,6 +6,7 @@
 //! files and lock-free concurrent readers (`pread` on cached open `Arc<File>` descriptors).
 
 use crate::id::ObjectId;
+use crate::pool::MIN_BLOB_FRAME_LEN;
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -16,7 +17,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PACK_IDX_MAGIC: &[u8; 8] = b"LPK1\0\0\0\0";
 const PACK_IDX_REC_LEN: usize = 44; // 32B ObjectId + 8B u64 offset + 4B u32 len
-const MIN_BLOB_FRAME_LEN: u64 = 16;
 
 pub const PACK_TARGET_BYTES: u64 = 128 * 1024 * 1024;
 pub const DEFAULT_COMPACT_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -113,20 +113,16 @@ impl PackStore {
             if !body.len().is_multiple_of(PACK_IDX_REC_LEN) { continue; }
             let pack_len = meta.len();
             let pack_idx = packs.len();
-            let mut valid = true;
-            let (recs, _) = body.as_chunks::<PACK_IDX_REC_LEN>();
+            let recs = body.as_chunks::<PACK_IDX_REC_LEN>().0;
             let mut entries = Vec::with_capacity(recs.len());
             for rec in recs {
                 let id = ObjectId(rec[0..32].try_into().unwrap());
                 let offset = u64::from_le_bytes(rec[32..40].try_into().unwrap());
                 let len = u32::from_le_bytes(rec[40..44].try_into().unwrap());
-                if (len as u64) < MIN_BLOB_FRAME_LEN || offset.saturating_add(len as u64) > pack_len {
-                    valid = false;
-                    break;
-                }
+                if (len as u64) < MIN_BLOB_FRAME_LEN || offset.saturating_add(len as u64) > pack_len { break; }
                 entries.push((id, PackLoc { pack_idx, offset, len }));
             }
-            if !valid { continue; }
+            if entries.len() != recs.len() { continue; }
             packs.push(PackFile {
                 name: stem.to_string(),
                 file: Arc::new(file),
@@ -170,12 +166,9 @@ impl PackStore {
             st.index.get(id).map(|loc| self.root.join(format!("{}.pack", st.packs[loc.pack_idx].name)))
         };
         let Some(p) = path else { return false };
-        if crate::pool::touch_mtime(&p) {
-            true
-        } else {
-            self.reload();
-            false
-        }
+        let touched = crate::pool::touch_mtime(&p);
+        if !touched { self.reload(); }
+        touched
     }
 
     pub fn stats(&self) -> (u64, u64) {
@@ -227,14 +220,9 @@ impl PackStore {
             pf.flush()?;
         }
         fs::write(&tmp_idx, &idx_buf).context("write temp pack idx")?;
-        if let Err(e) = fs::rename(&tmp_pack, &dst_pack) {
-            let _ = fs::remove_file(&tmp_pack);
-            let _ = fs::remove_file(&tmp_idx);
-            return Err(e.into());
-        }
-        if let Err(e) = fs::rename(&tmp_idx, &dst_idx) {
-            let _ = fs::remove_file(&tmp_idx);
-            let _ = fs::remove_file(&dst_pack);
+        if let Err(e) = fs::rename(&tmp_pack, &dst_pack).and_then(|()| fs::rename(&tmp_idx, &dst_idx)) {
+            // The names are unique to this call, so nothing here belongs to another writer.
+            for path in [&tmp_pack, &tmp_idx, &dst_pack] { let _ = fs::remove_file(path); }
             return Err(e.into());
         }
         self.reload();
@@ -289,25 +277,14 @@ impl PackStore {
         let mut cur_paths: Vec<PathBuf> = Vec::new();
         let mut cur_bytes = 0u64;
 
-        let flush_pack = |items: &mut Vec<(ObjectId, Vec<u8>)>,
-                          paths: &mut Vec<PathBuf>,
-                          bytes: &mut u64,
-                          rep: &mut PackCompactReport|
-         -> Result<()> {
-            if items.is_empty() {
-                return Ok(());
-            }
+        let mut flush_pack = |items: &mut Vec<(ObjectId, Vec<u8>)>, paths: &mut Vec<PathBuf>, bytes: &mut u64| -> Result<()> {
+            if items.is_empty() { return Ok(()); }
             self.write_pack(items)?;
-            rep.packs_written += 1;
-            rep.blobs_packed += items.len() as u64;
-            rep.bytes_packed += *bytes;
-            for p in paths.drain(..) {
-                if fs::remove_file(&p).is_ok() {
-                    rep.loose_removed += 1;
-                }
-            }
+            report.packs_written += 1;
+            report.blobs_packed += items.len() as u64;
+            report.bytes_packed += std::mem::take(bytes);
+            report.loose_removed += paths.drain(..).filter(|p| fs::remove_file(p).is_ok()).count() as u64;
             items.clear();
-            *bytes = 0;
             Ok(())
         };
 
@@ -324,13 +301,13 @@ impl PackStore {
             }
             let flen = frame.len() as u64;
             if !cur_items.is_empty() && cur_bytes.saturating_add(flen) > PACK_TARGET_BYTES {
-                flush_pack(&mut cur_items, &mut cur_paths, &mut cur_bytes, &mut report)?;
+                flush_pack(&mut cur_items, &mut cur_paths, &mut cur_bytes)?;
             }
             cur_items.push((id, frame));
             cur_paths.push(path);
             cur_bytes = cur_bytes.saturating_add(flen);
         }
-        flush_pack(&mut cur_items, &mut cur_paths, &mut cur_bytes, &mut report)?;
+        flush_pack(&mut cur_items, &mut cur_paths, &mut cur_bytes)?;
         Ok(report)
     }
 

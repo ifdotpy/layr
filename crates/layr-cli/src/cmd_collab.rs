@@ -144,7 +144,7 @@ pub fn cmd_change_open(ctx: &CliCtx, rev: String, target_ref: String, title: Str
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
     ctx.check_rev_in_active_line(&repo, expect.as_deref())?;
-    let oid = repo.resolve_single_rev(Some(&line), "main", &rev)?.ok_or_else(|| anyhow!("cannot resolve '{rev}'"))?;
+    let oid = repo.resolve_exact_rev(Some(&line), "main", &rev)?;
     let ch = open_change_with_expect(&repo, &oid, &target_ref, expect.as_deref(), &title, &body)?;
     ctx.emit_or(&ch, || println!("Opened change {} ({}) -> {}: {}", ch.id, short_oid(&ch.head_oid), ch.target_ref, ch.title))
 }
@@ -170,11 +170,14 @@ pub fn cmd_change_show(ctx: &CliCtx, id: String) -> Result<()> {
             ch.id, ch.status.as_str(), ch.head_oid, ch.target_ref, ch.author_peer, ch.title,
         );
         if !ch.description.is_empty() { println!("\n{}", ch.description); }
-        if !atts.is_empty() {
-            println!("\nAttachments ({}):", atts.len());
-            for a in &atts { println!("  [{}] {} by {} -> {}", a.kind.as_str(), a.id, a.author_peer, a.payload); }
-        }
+        print_attachments(&atts);
     })
+}
+
+pub(crate) fn print_attachments(atts: &[layr_collab::AttachmentRecord]) {
+    if atts.is_empty() { return; }
+    println!("\nAttachments ({}):", atts.len());
+    for a in atts { println!("  [{}] {} by {} -> {}", a.kind.as_str(), a.id, a.author_peer, a.payload); }
 }
 
 pub fn cmd_change_close(ctx: &CliCtx, id: String) -> Result<()> {
@@ -234,7 +237,7 @@ pub fn cmd_release(ctx: &CliCtx, tag: String, rev: Option<String>, files: Vec<Pa
     let line = ctx.active_line();
     let tag_ref = if tag.starts_with("refs/tags/") { tag } else { format!("refs/tags/{tag}") };
     if let Some(r) = rev {
-        let oid = repo.resolve_single_rev(Some(&line), layr_core::MAIN_LAYER, &r)?.ok_or_else(|| anyhow!("cannot resolve '{r}'"))?;
+        let oid = repo.resolve_exact_rev(Some(&line), layr_core::MAIN_LAYER, &r)?;
         repo.set_ref(layr_core::MAIN_LAYER, &tag_ref, &oid, true)?;
     }
     let refs_paths: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
@@ -312,9 +315,7 @@ pub(crate) fn check_cache_source(
     if let Some(line) = scope {
         let dirty: Vec<String> = repo.workspace_changes(line)?.into_values().flatten().map(|c| format!("{:?}", c.path)).collect();
         if !dirty.is_empty() {
-            let sample = dirty.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
-            let extra = if dirty.len() > 3 { format!(", +{} more", dirty.len() - 3) } else { String::new() };
-            bail!("cannot save a build for HEAD with unsaved changes ({sample}{extra}); run `layr snap -m \"<message>\"`, then rebuild and save");
+            bail!("cannot save a build for HEAD with unsaved changes ({}); run `layr snap -m \"<message>\"`, then rebuild and save", crate::context::preview(&dirty, 3));
         }
     } else {
         // A saved build is addressed by the checkout's HEAD, even when
@@ -335,6 +336,18 @@ pub(crate) fn check_cache_source(
     Ok(())
 }
 
+/// The project of a Git checkout outside Layr, created on first use, and the checkout's HEAD.
+pub(crate) fn open_external_workspace(ctx: &CliCtx, root: &Path) -> Result<(Repo, String)> {
+    let project = ctx.project_for_workspace(Some(root))?;
+    let repo = Repo::open(&ctx.home, &project).or_else(|_| Repo::init(&ctx.home, &project))?;
+    let rev = Command::new("git").arg("-C").arg(root).args(["rev-parse", "HEAD"]).output()
+        .map_err(|e| anyhow!("git rev-parse HEAD in {}: {e}", root.display()))?;
+    if !rev.status.success() {
+        bail!("git rev-parse HEAD failed in {}: {}", root.display(), String::from_utf8_lossy(&rev.stderr).trim());
+    }
+    Ok((repo, String::from_utf8_lossy(&rev.stdout).trim().to_string()))
+}
+
 pub fn cmd_cache_save(
     ctx: &CliCtx,
     name: Option<String>,
@@ -345,14 +358,8 @@ pub fn cmd_cache_save(
     let external = workspace.is_some();
     let (repo, root, head) = if let Some(ws) = workspace {
         let root = fs::canonicalize(&ws).map_err(|e| anyhow!("canonicalize workspace {}: {e}", ws.display()))?;
-        let project = ctx.project_for_workspace(Some(&root))?;
-        let repo = layr_core::Repo::open(&ctx.home, &project).or_else(|_| layr_core::Repo::init(&ctx.home, &project))?;
-        let rev_out = Command::new("git").arg("-C").arg(&root).args(["rev-parse", "HEAD"]).output()
-            .map_err(|e| anyhow!("git rev-parse HEAD in {}: {e}", root.display()))?;
-        if !rev_out.status.success() {
-            bail!("git rev-parse HEAD failed in {}: {}", root.display(), String::from_utf8_lossy(&rev_out.stderr).trim());
-        }
-        (repo, root, String::from_utf8_lossy(&rev_out.stdout).trim().to_string())
+        let (repo, head) = open_external_workspace(ctx, &root)?;
+        (repo, root, head)
     } else {
         let (repo, line_name, line) = ctx.open_line()?;
         let head = line
@@ -627,20 +634,11 @@ pub fn cmd_cache_warm(ctx: &CliCtx, name: Option<String>) -> Result<()> {
     ctx.emit_or(&outcomes, || print_caches(&outcomes))
 }
 
-pub(crate) fn rustc_cache_compat_stats() -> serde_json::Value {
-    serde_json::json!({
-        "hits": 0, "misses": 0, "passthroughs": 0, "stored_entries": 0, "stored_bytes": 0,
-        "remote_hits": 0, "remote_errors": 0,
-    })
-}
-
 pub fn cmd_cache_stats(ctx: &CliCtx) -> Result<()> {
     let repo = ctx.open_repo()?;
     let (st, cc) = (CacheManager::stats(&repo)?, ActionCache::stats(&repo.db)?);
     if ctx.json {
-        return ctx.emit_json(&serde_json::json!({
-            "caches": st, "action_cache": cc, "rustc_cache": rustc_cache_compat_stats(),
-        }));
+        return ctx.emit_json(&serde_json::json!({ "caches": st, "action_cache": cc }));
     }
     println!("Build caches: {} entries, {:.2} MiB total ({} unpacked trees)",
         st.cache_entry_count, mib(st.total_bytes), st.unpacked_dir_count);
@@ -771,76 +769,11 @@ pub fn cmd_cache_cc(ctx: &CliCtx, args: Vec<String>) -> Result<i32> {
     if ctx.json { bail!("`layr cache cc` passes through raw compiler output and does not support --json"); }
     let project = ctx.require_project()?;
     if let Some(code) = crate::cc_daemon::try_exec_via_cc_daemon(&ctx.home, &project, &args) { return Ok(code); }
-    let repo = ctx.open_repo()?;
-    let remote = layr_net::PeerActionCache::from_repo(&repo).ok().flatten();
-    Ok(ActionCache::exec_compiler_with_remote(&repo.pool, &repo.db, &args, remote.as_ref().map(|r| r as &dyn layr_cache::ActionCacheRemote)))
+    Ok(exec_compiler(&ctx.open_repo()?, &args))
 }
 
-fn collect_retest_inputs(root: &Path, dir: &Path, out: &mut std::collections::BTreeSet<(String, PathBuf)>) -> Result<()> {
-    use anyhow::Context;
-    for entry in fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
-        let entry = entry?;
-        let path = entry.path();
-        let ft = entry.file_type()?;
-        if ft.is_dir() && !ft.is_symlink() {
-            collect_retest_inputs(root, &path, out)?;
-        } else {
-            let label = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-            out.insert((label, path));
-        }
-    }
-    Ok(())
-}
-
-pub fn cmd_cache_retest(ctx: &CliCtx, test_name: String, inputs: Vec<PathBuf>, command: Vec<String>) -> Result<i32> {
-    use anyhow::Context;
-    if !ctx.json { eprintln!("warning: `layr cache retest` is deprecated; use `layr run --memo` instead"); }
-    if command.is_empty() { bail!("`layr cache retest` is deprecated; pass a command after `--` or use `layr run --memo`"); }
-    let (_, _, line) = ctx.open_line()?;
-    let root = PathBuf::from(&line.path);
-    let input_paths = if inputs.is_empty() { vec![PathBuf::from(".")] } else { inputs };
-    let mut expanded = std::collections::BTreeSet::new();
-    for raw in &input_paths {
-        let full = if raw.is_absolute() { raw.clone() } else { root.join(raw) };
-        match fs::symlink_metadata(&full) {
-            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => collect_retest_inputs(&root, &full, &mut expanded)?,
-            _ => {
-                let label = raw.strip_prefix(&root).unwrap_or(raw).to_string_lossy().replace('\\', "/");
-                expanded.insert((label, full));
-            }
-        }
-    }
-    let mut final_buf = b"layr-retest-v1\0".to_vec();
-    for (label, full) in expanded {
-        let mut entry_buf = label.as_bytes().to_vec();
-        entry_buf.push(0);
-        match fs::symlink_metadata(&full) {
-            Ok(m) if m.file_type().is_symlink() => {
-                entry_buf.extend_from_slice(b"SYMLINK\0");
-                entry_buf.extend_from_slice(fs::read_link(&full)?.to_string_lossy().as_bytes());
-            }
-            Ok(m) if m.is_file() => {
-                let bytes = fs::read(&full).with_context(|| format!("read {}", full.display()))?;
-                entry_buf.extend_from_slice(b"FILE\0");
-                entry_buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-                entry_buf.extend_from_slice(&bytes);
-            }
-            Ok(_) => entry_buf.extend_from_slice(b"OTHER\0"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => entry_buf.extend_from_slice(b"MISSING\0"),
-            Err(e) => return Err(e).with_context(|| format!("stat {}", full.display())),
-        }
-        let digest = layr_objects::ObjectId::hash_bytes(&entry_buf);
-        final_buf.extend_from_slice(label.as_bytes());
-        final_buf.push(0);
-        final_buf.extend_from_slice(&digest.0);
-    }
-    let hash = layr_objects::ObjectId::hash_bytes(&final_buf).to_hex();
-    let out = Command::new(&command[0]).args(&command[1..]).current_dir(&root).output()?;
-    let code = out.status.code().unwrap_or(1);
-    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
-    ctx.emit_or(&serde_json::json!({ "test_name": test_name, "hash": hash, "cached_pass": false, "exit_code": code, "stdout": stdout, "stderr": stderr }), || {
-        if !stdout.is_empty() { print!("{stdout}"); }
-        if !stderr.is_empty() { eprint!("{stderr}"); }
-    })?;
-    Ok(code)
+/// Run a compiler through the project's action cache and its configured remote.
+pub(crate) fn exec_compiler(repo: &Repo, args: &[String]) -> i32 {
+    let remote = layr_net::PeerActionCache::from_repo(repo).ok().flatten();
+    ActionCache::exec_compiler_with_remote(&repo.pool, &repo.db, args, remote.as_ref().map(|r| r as &dyn layr_cache::ActionCacheRemote))
 }

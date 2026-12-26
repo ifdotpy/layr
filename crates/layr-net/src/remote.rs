@@ -7,10 +7,11 @@
 
 use crate::protocol::{
     apply_project_meta_checked, apply_project_meta_opts, block_on_net, build_http_client, read_project_meta_snapshot,
-    validate_raw_blob_frame, MetaFetch, PeerClient, ProjectMetaSnapshot, ProjectPushRequest, BATCH_KIND_BLOB,
-    BATCH_KIND_GIT,
+    validate_raw_blob_frame, BatchFrame, MetaFetch, PeerClient, ProjectMetaSnapshot, ProjectPushRequest,
+    BATCH_KIND_BLOB, BATCH_KIND_GIT,
 };
 use crate::s3_sigv4::SigV4S3Client;
+use crate::util::run_blocking;
 use anyhow::{anyhow, bail, Context, Result};
 use layr_cache::PlatformKey;
 use layr_core::{
@@ -19,11 +20,12 @@ use layr_core::{
 };
 use layr_objects::{
     decode_and_verify_blob_frame, decode_git_tree, ChunkManifest, DecodedBlobFrame, EntryKind,
-    GitObjKind, GitOid, ObjectId, ObjectPool, Tree,
+    GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -75,24 +77,32 @@ pub enum RemoteTransport {
     Git { url: String },
 }
 
+/// `rest` as an HTTP base URL; `scheme` applies when `rest` names none itself.
+fn http_base_url(rest: &str, scheme: &str) -> String {
+    let clean = rest.trim_end_matches('/');
+    if clean.starts_with("http://") || clean.starts_with("https://") { clean.to_string() } else { format!("{scheme}://{clean}") }
+}
+
+/// HTTP base URL behind `peer://<rest>`.
+pub(crate) fn peer_base_url(rest: &str) -> String { http_base_url(rest, "http") }
+
+/// HTTP base URL behind `layr://<rest>`: HTTPS except on this machine.
+pub(crate) fn cloud_base_url(rest: &str) -> String {
+    http_base_url(rest, if rest.starts_with("127.0.0.1") || rest.starts_with("localhost") { "http" } else { "https" })
+}
+
 impl RemoteTransport {
     pub fn parse(raw_url: &str) -> Result<Self> {
         let url = raw_url.trim();
         if url.is_empty() { bail!("remote URL must not be empty"); }
         if let Some(rest) = url.strip_prefix("peer://") {
-            let clean = rest.trim_end_matches('/');
-            let base_url = if clean.starts_with("http://") || clean.starts_with("https://") { clean.to_string() } else { format!("http://{clean}") };
-            return Ok(Self::Peer { base_url });
+            return Ok(Self::Peer { base_url: peer_base_url(rest) });
         }
         if let Some(rest) = url.strip_prefix("layr+http://") {
             return Ok(Self::LayrCloud { base_url: format!("http://{}", rest.trim_end_matches('/')) });
         }
         if let Some(rest) = url.strip_prefix("layr://") {
-            let clean = rest.trim_end_matches('/');
-            let base_url = if clean.starts_with("http://") || clean.starts_with("https://") { clean.to_string() }
-                else if clean.starts_with("127.0.0.1") || clean.starts_with("localhost") { format!("http://{clean}") }
-                else { format!("https://{clean}") };
-            return Ok(Self::LayrCloud { base_url });
+            return Ok(Self::LayrCloud { base_url: cloud_base_url(rest) });
         }
         if let Some(rest) = url.strip_prefix("s3+file://") {
             let p = PathBuf::from(rest);
@@ -228,37 +238,16 @@ pub struct S3Store {
 }
 
 impl S3Store {
-    pub fn from_transport(
-        transport: &RemoteTransport,
-        auth_token: Option<String>,
-    ) -> Result<Self> {
-        match transport {
-            RemoteTransport::S3 {
-                bucket,
-                prefix,
-                endpoint,
-                local_dir,
-            } => {
-                // Use native pure-Rust SigV4 HTTP/2 client for real AWS S3 (and SigV4-authenticated
-                // custom endpoints without bearer auth), eliminating per-object `aws` CLI forks.
-                let sigv4 = if local_dir.is_none() && (endpoint.is_none() || auth_token.is_none()) {
-                    SigV4S3Client::try_from_env(bucket, endpoint.as_deref())
-                } else {
-                    None
-                };
-                let http_client = build_http_client()?;
-                Ok(Self {
-                    bucket: bucket.clone(),
-                    prefix: prefix.clone(),
-                    endpoint: endpoint.clone(),
-                    local_dir: local_dir.clone(),
-                    auth_token,
-                    sigv4,
-                    http_client,
-                })
-            }
-            _ => bail!("expected S3 transport"),
-        }
+    pub fn from_transport(transport: &RemoteTransport, auth_token: Option<String>) -> Result<Self> {
+        let RemoteTransport::S3 { bucket, prefix, endpoint, local_dir } = transport.clone() else { bail!("expected S3 transport") };
+        // Use native pure-Rust SigV4 HTTP/2 client for real AWS S3 (and SigV4-authenticated
+        // custom endpoints without bearer auth), eliminating per-object `aws` CLI forks.
+        let sigv4 = if local_dir.is_none() && (endpoint.is_none() || auth_token.is_none()) {
+            SigV4S3Client::try_from_env(&bucket, endpoint.as_deref())
+        } else {
+            None
+        };
+        Ok(Self { bucket, prefix, endpoint, local_dir, auth_token, sigv4, http_client: build_http_client()? })
     }
 
     fn key(&self, rel: &str) -> String {
@@ -315,9 +304,9 @@ impl S3Store {
         }
         if let Some(ref sigv4) = self.sigv4 { return sigv4.head_object(&self.key(rel)).await; }
         let (bucket, key) = (self.bucket.clone(), self.key(rel));
-        tokio::task::spawn_blocking(move || {
-            Ok(Command::new("aws").args(["s3api", "head-object", "--bucket", &bucket, "--key", &key]).output().context("invoke aws s3api head-object")?.status.success())
-        }).await?
+        run_blocking("aws s3api head-object", move || {
+            Ok(run_aws(&["s3api", "head-object", "--bucket", &bucket, "--key", &key], &[])?.status.success())
+        }).await
     }
 
     pub async fn get_bytes_async(&self, rel: &str) -> Result<Option<Vec<u8>>> {
@@ -332,14 +321,10 @@ impl S3Store {
         }
         if let Some(ref sigv4) = self.sigv4 { return sigv4.get_object(&self.key(rel)).await; }
         let uri = self.s3_uri(rel);
-        tokio::task::spawn_blocking(move || {
-            let tmp = std::env::temp_dir().join(format!("layr2-s3-get-{}-{}", std::process::id(), rand::random::<u32>()));
-            let out = Command::new("aws").args(["s3", "cp", "--only-show-errors", &uri]).arg(&tmp).output().context("invoke aws s3 cp (get)")?;
-            if !out.status.success() { let _ = fs::remove_file(&tmp); return Ok(None); }
-            let bytes = fs::read(&tmp)?;
-            let _ = fs::remove_file(&tmp);
-            Ok(Some(bytes))
-        }).await?
+        run_blocking("aws s3 cp (get)", move || with_aws_tmp_file(|tmp| {
+            let out = run_aws(&["s3", "cp", "--only-show-errors"], &[uri.as_ref(), tmp.as_ref()])?;
+            Ok(if out.status.success() { Some(fs::read(tmp)?) } else { None })
+        })).await
     }
 
     pub async fn put_bytes_async(&self, rel: &str, bytes: Vec<u8>) -> Result<()> {
@@ -353,28 +338,17 @@ impl S3Store {
         }
         if let Some(ref sigv4) = self.sigv4 { return sigv4.put_object(&self.key(rel), bytes).await; }
         let uri = self.s3_uri(rel);
-        tokio::task::spawn_blocking(move || {
-            let tmp = std::env::temp_dir().join(format!("layr2-s3-put-{}-{}", std::process::id(), rand::random::<u32>()));
-            fs::write(&tmp, &bytes)?;
-            let out = Command::new("aws").args(["s3", "cp", "--only-show-errors"]).arg(&tmp).arg(&uri).output().context("invoke aws s3 cp (put)")?;
-            let _ = fs::remove_file(&tmp);
+        run_blocking("aws s3 cp (put)", move || with_aws_tmp_file(|tmp| {
+            fs::write(tmp, &bytes)?;
+            let out = run_aws(&["s3", "cp", "--only-show-errors"], &[tmp.as_ref(), uri.as_ref()])?;
             if !out.status.success() { bail!("aws s3 cp failed: {}", String::from_utf8_lossy(&out.stderr).trim()); }
             Ok(())
-        }).await?
+        })).await
     }
 
-    fn blob_key(id: &ObjectId) -> String { format!("objects/blobs/{}/{}", id.bucket(), id.to_hex()) }
-    fn git_key(oid: &GitOid) -> String { format!("objects/git/{}/{}", oid.bucket(), oid.to_hex()) }
     pub fn get_bytes(&self, rel: &str) -> Result<Option<Vec<u8>>> { let (s, r) = (self.clone(), rel.to_string()); block_on_net(async move { s.get_bytes_async(&r).await }) }
     pub fn put_bytes(&self, rel: &str, bytes: &[u8]) -> Result<()> { let (s, r, b) = (self.clone(), rel.to_string(), bytes.to_vec()); block_on_net(async move { s.put_bytes_async(&r, b).await }) }
-    pub async fn has_blob_async(&self, id: &ObjectId) -> Result<bool> { self.has_key_async(&Self::blob_key(id)).await }
-    pub async fn get_blob_async(&self, id: &ObjectId) -> Result<Option<Vec<u8>>> { self.get_bytes_async(&Self::blob_key(id)).await }
-    pub async fn put_blob_async(&self, id: &ObjectId, frame: Vec<u8>) -> Result<()> { self.put_bytes_async(&Self::blob_key(id), frame).await }
-    pub async fn has_git_async(&self, oid: &GitOid) -> Result<bool> { self.has_key_async(&Self::git_key(oid)).await }
-    pub async fn get_git_async(&self, oid: &GitOid) -> Result<Option<Vec<u8>>> { self.get_bytes_async(&Self::git_key(oid)).await }
-    pub async fn put_git_async(&self, oid: &GitOid, raw: Vec<u8>) -> Result<()> { self.put_bytes_async(&Self::git_key(oid), raw).await }
-    pub fn get_blob(&self, id: &ObjectId) -> Result<Option<Vec<u8>>> { self.get_bytes(&Self::blob_key(id)) }
-    pub fn get_git(&self, oid: &GitOid) -> Result<Option<Vec<u8>>> { self.get_bytes(&Self::git_key(oid)) }
+    pub async fn get_blob_async(&self, id: &ObjectId) -> Result<Option<Vec<u8>>> { self.get_bytes_async(&WireObject::from(*id).s3_key()).await }
 
     pub fn get_project_meta(&self, project: &str) -> Result<Option<ProjectMetaSnapshot>> {
         self.get_bytes(&format!("projects/{project}/meta.json"))?.map(|b| serde_json::from_slice(&b).map_err(Into::into)).transpose()
@@ -385,6 +359,26 @@ impl S3Store {
     }
 }
 
+/// Run the `aws` CLI, the fallback when no credentials resolve for native SigV4 requests.
+fn run_aws(args: &[&str], paths: &[&OsStr]) -> Result<std::process::Output> {
+    Command::new("aws").args(args).args(paths).output().with_context(|| format!("invoke aws {}", args[..2].join(" ")))
+}
+
+/// Call `f` with the path of a temporary file for `aws s3 cp`, and remove the file afterwards.
+fn with_aws_tmp_file<T>(f: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let tmp = std::env::temp_dir().join(format!("layr2-s3-{}-{}", std::process::id(), rand::random::<u32>()));
+    let result = f(&tmp);
+    let _ = fs::remove_file(&tmp);
+    result
+}
+
+/// Take credentials from the global remote of the same name, only when it has the same URL.
+fn inherit_credentials(policy: &mut RemotePolicyConfig, global: Option<&RemotePolicyConfig>) {
+    let Some(global) = global.filter(|g| g.url.trim_end_matches('/') == policy.url.trim_end_matches('/')) else { return };
+    if policy.auth_token.is_none() { policy.auth_token = global.auth_token.clone(); }
+    if policy.peer_id.is_none() { policy.peer_id = global.peer_id.clone(); }
+}
+
 pub fn effective_remotes(repo: &Repo) -> (GlobalConfig, BTreeMap<String, RemotePolicyConfig>) {
     let cfg = GlobalConfig::load_or_init(&repo.home).unwrap_or_else(|_| repo.global_cfg.clone());
     let mut merged = cfg.remotes.clone();
@@ -392,12 +386,7 @@ pub fn effective_remotes(repo: &Repo) -> (GlobalConfig, BTreeMap<String, RemoteP
     // URLs/sync policies, and inherit global credentials ONLY when the URL matches.
     if let Ok(local_cfg) = repo.load_project_local_config() {
         for (name, mut p) in local_cfg.remotes {
-            if let Some(gp) = cfg.remotes.get(&name)
-                && p.url.trim_end_matches('/') == gp.url.trim_end_matches('/')
-            {
-                if p.auth_token.is_none() { p.auth_token = gp.auth_token.clone(); }
-                if p.peer_id.is_none() { p.peer_id = gp.peer_id.clone(); }
-            }
+            inherit_credentials(&mut p, cfg.remotes.get(&name));
             merged.insert(name, p);
         }
     }
@@ -577,6 +566,14 @@ fn hold_line_refs(snapshot: &mut ProjectMetaSnapshot, held_lines: &BTreeSet<Stri
     snapshot.refs.retain(|r| r.layer != layr_core::MAIN_LAYER || r.name.strip_prefix("refs/heads/").is_none_or(|l| !held_lines.contains(l)));
 }
 
+/// Metadata that a push sends: the allowed layers, without held line refs and unreachable private commits.
+fn read_push_snapshot(repo: &Repo, allowed_layers: &BTreeSet<String>, include_caches: bool, held_lines: &BTreeSet<String>) -> Result<ProjectMetaSnapshot> {
+    let mut snapshot = read_project_meta_snapshot(repo, Some(allowed_layers), include_caches)?;
+    hold_line_refs(&mut snapshot, held_lines);
+    crate::protocol::prune_unreachable_encrypted_commits(&mut snapshot);
+    Ok(snapshot)
+}
+
 /// [`sync_push`] with every option. For `peer://`, `layr://` and `s3://` remotes the refs of
 /// `held_lines` are not sent (see [`hold_line_refs`]); `main` must never be held.
 pub fn sync_push_with_options(
@@ -635,11 +632,9 @@ pub fn sync_push_with_options(
         }
         RemoteTransport::Peer { .. } | RemoteTransport::LayrCloud { .. } | RemoteTransport::S3 { .. } => {
             let allowed_layers = compute_allowed_layers(&policy, explicit_layers);
-            let mut snapshot = read_project_meta_snapshot(repo, Some(&allowed_layers), include_caches)?;
-            hold_line_refs(&mut snapshot, held_lines);
-            crate::protocol::prune_unreachable_encrypted_commits(&mut snapshot);
-            let pushed_ref_oids = main_head_ref_oids(&snapshot);
-            let (pushed_blobs, pushed_git, skipped, synced_commits, synced_refs, synced_caches) = match &transport {
+            let mut snapshot = read_push_snapshot(repo, &allowed_layers, include_caches, held_lines)?;
+            let pushed_ref_oids = main_head_ref(&snapshot).map(|r| (r.name.clone(), r.target_oid.clone())).into_iter().collect();
+            let (objects, synced_commits, synced_refs, synced_caches) = match &transport {
                 RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
                     let client = Arc::new(PeerClient::new(base_url.clone(), cfg.peer)?.with_bearer_token(policy.auth_token.clone()));
                     if let Some(ref exp) = expected_resolved {
@@ -648,23 +643,21 @@ pub fn sync_push_with_options(
                             bail!("push --expect requires atomic compare-and-swap, which remote '{remote_name}' does not advertise (upgrade remote to Layr >= 2.7.0)");
                         }
                         let remote_meta = client.get_project_meta_blocking(&repo.project, Some(&[layr_core::MAIN_LAYER.to_string()]), false)?;
-                        check_expected_main_ref(remote_name, exp, Some(&remote_meta))?;
+                        check_expected_main_ref(remote_name, exp, &remote_meta)?;
                     }
                     if snapshot.layers.iter().any(|l| l.visibility.is_encrypted()) {
                         let existing = client.get_project_meta_opt_blocking(&repo.project, false)?;
                         prepare_push_snapshot(repo, remote_name, existing.as_ref(), &mut snapshot)?;
                     }
-                    let (blobs, git_oids, private_blobs) = collect_push_objects(repo, &snapshot, include_caches)?;
-                    let (pb, pg, sk) = push_objects_peer(
-                        repo.pool.clone(), client.clone(), blobs.into_iter().collect(), git_oids.into_iter().collect(), Arc::new(private_blobs),
-                    )?;
+                    let (blobs, git_oids) = collect_push_objects(repo, &snapshot, include_caches);
+                    let objects = block_on_net(push_objects_peer(repo.pool.clone(), client.clone(), blobs, git_oids))?;
                     let mut push_req = snapshot_to_push_req(snapshot);
                     push_req.expected_main_oid = expected_resolved.clone();
                     let push_resp = client.push_project_meta_blocking(&repo.project, &push_req)?;
                     if !push_resp.refused_refs.is_empty() {
                         bail!("peer '{remote_name}' refused {}; pull, rebase the line, then push again", push_resp.refused_refs.join("; "));
                     }
-                    (pb, pg, sk, push_resp.accepted_commits, push_resp.accepted_refs, push_resp.accepted_caches)
+                    (objects, push_resp.accepted_commits, push_resp.accepted_refs, push_resp.accepted_caches)
                 }
                 RemoteTransport::S3 { .. } => {
                     if expected_resolved.is_some() {
@@ -673,27 +666,8 @@ pub fn sync_push_with_options(
                     let s3 = Arc::new(S3Store::from_transport(&transport, policy.auth_token.clone())?);
                     let preflight_meta = s3.get_project_meta(&repo.project)?;
                     prepare_push_snapshot(repo, remote_name, preflight_meta.as_ref(), &mut snapshot)?;
-                    let (blobs, git_oids, _) = collect_push_objects(repo, &snapshot, include_caches)?;
-                    let items: Vec<PushCandidate> = blobs.into_iter().map(PushCandidate::Blob)
-                        .chain(git_oids.into_iter().map(PushCandidate::Git)).collect();
-                    let (pool, s3_push, conc) = (repo.pool.clone(), s3.clone(), sync_concurrency());
-                    let results = block_on_net(run_concurrent(items, conc, move |cand| {
-                        let (store, p) = (s3_push.clone(), pool.clone());
-                        async move {
-                            match cand {
-                                PushCandidate::Blob(id) => {
-                                    if store.has_blob_async(&id).await? { return Ok((0usize, 0usize, 1usize)); }
-                                    if p.has_blob(&id) { store.put_blob_async(&id, p.get_blob_raw_frame(&id)?).await?; return Ok((1, 0, 0)); }
-                                }
-                                PushCandidate::Git(oid) => {
-                                    if store.has_git_async(&oid).await? { return Ok((0, 0, 1)); }
-                                    if p.has_git(&oid) { store.put_git_async(&oid, p.get_git_raw(&oid)?).await?; return Ok((0, 1, 0)); }
-                                }
-                            }
-                            Ok((0, 0, 0))
-                        }
-                    }))?;
-                    let (pb, pg, sk) = results.into_iter().fold((0, 0, 0), |(ab, ag, as_), (b, g, s)| (ab + b, ag + g, as_ + s));
+                    let (blobs, git_oids) = collect_push_objects(repo, &snapshot, include_caches);
+                    let objects = block_on_net(push_objects_s3(repo.pool.clone(), s3.clone(), blobs, git_oids))?;
                     let existing_meta = s3.get_project_meta(&repo.project)?;
                     prepare_push_snapshot(repo, remote_name, existing_meta.as_ref(), &mut snapshot)?;
                     let mut merged = match existing_meta {
@@ -704,12 +678,12 @@ pub fn sync_push_with_options(
                         prune_meta_snapshot_caches(&mut merged, max_keep);
                     }
                     s3.put_project_meta(&repo.project, &merged)?;
-                    (pb, pg, sk, snapshot.commits.len(), snapshot.refs.len(), snapshot.cache_entries.len())
+                    (objects, snapshot.commits.len(), snapshot.refs.len(), snapshot.cache_entries.len())
                 }
                 RemoteTransport::Git { .. } => unreachable!(),
             };
             Ok(SyncReport {
-                transferred_blobs: pushed_blobs, transferred_git: pushed_git, skipped_existing_objects: skipped,
+                transferred_blobs: objects.blobs, transferred_git: objects.git, skipped_existing_objects: objects.skipped,
                 synced_commits, synced_refs, synced_caches,
                 filtered_layers: filtered_local_layers(repo, &allowed_layers)?, pushed_ref_oids,
                 ..SyncReport::new(remote_name, transport.label())
@@ -730,9 +704,7 @@ pub fn push_snapshot_digest(repo: &Repo, remote_name: &str, held_lines: &BTreeSe
     transport.ensure_serves_project(remote_name, &repo.project)?;
     let include_caches = effective_include_caches(&transport, &policy, None);
     let allowed_layers = compute_allowed_layers(&policy, None);
-    let mut snapshot = read_project_meta_snapshot(repo, Some(&allowed_layers), include_caches)?;
-    hold_line_refs(&mut snapshot, held_lines);
-    crate::protocol::prune_unreachable_encrypted_commits(&mut snapshot);
+    let snapshot = read_push_snapshot(repo, &allowed_layers, include_caches, held_lines)?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(policy.url.as_bytes());
     hasher.update(&[0, u8::from(include_caches)]);
@@ -744,198 +716,200 @@ pub fn push_snapshot_digest(repo: &Repo, remote_name: &str, held_lines: &BTreeSe
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-#[derive(Clone, Copy)]
-enum PushCandidate { Blob(ObjectId), Git(GitOid) }
+/// An object on the wire. A blob carries whether it belongs to a private layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum WireObject { Blob(ObjectId, bool), Git(GitOid) }
 
-fn push_objects_peer(
-    pool: ObjectPool,
-    push_client: Arc<PeerClient>,
-    blob_vec: Vec<ObjectId>,
-    git_vec: Vec<GitOid>,
-    private_blobs: Arc<HashSet<ObjectId>>,
-) -> Result<(usize, usize, usize)> {
+impl From<ObjectId> for WireObject { fn from(id: ObjectId) -> Self { Self::Blob(id, false) } }
+impl From<(ObjectId, bool)> for WireObject { fn from((id, private): (ObjectId, bool)) -> Self { Self::Blob(id, private) } }
+impl From<GitOid> for WireObject { fn from(oid: GitOid) -> Self { Self::Git(oid) } }
+
+/// An id that names a [`WireObject`].
+pub(crate) trait WireId: Copy + Into<WireObject> + Send + Sync + 'static {
+    fn wire(self) -> WireObject { self.into() }
+}
+impl<T: Copy + Into<WireObject> + Send + Sync + 'static> WireId for T {}
+
+impl WireObject {
+    pub(crate) fn is_blob(self) -> bool { matches!(self, Self::Blob(..)) }
+
+    /// The object that a peer names by batch `kind` and hex id; `None` for a malformed name.
+    pub(crate) fn parse(kind: u8, hex: &str) -> Option<Self> {
+        match kind {
+            BATCH_KIND_BLOB => ObjectId::from_hex(hex).ok().map(Self::from),
+            BATCH_KIND_GIT => GitOid::from_hex(hex).ok().map(Self::from),
+            _ => None,
+        }
+    }
+
+    /// The object as [`Self::parse`] returns it: a peer does not say whether a blob is private.
+    fn unmarked(self) -> Self { match self { Self::Blob(id, _) => id.into(), git => git } }
+
+    pub(crate) fn split(objects: impl IntoIterator<Item = Self>) -> (Vec<ObjectId>, Vec<GitOid>) {
+        let (mut blobs, mut git) = (Vec::new(), Vec::new());
+        for obj in objects { match obj { Self::Blob(id, _) => blobs.push(id), Self::Git(oid) => git.push(oid) } }
+        (blobs, git)
+    }
+
+    pub(crate) fn hex(self) -> String {
+        match self { Self::Blob(id, _) => id.to_hex(), Self::Git(oid) => oid.to_hex() }
+    }
+
+    fn s3_key(self) -> String {
+        match self {
+            Self::Blob(id, _) => format!("objects/blobs/{}/{}", id.bucket(), id.to_hex()),
+            Self::Git(oid) => format!("objects/git/{}/{}", oid.bucket(), oid.to_hex()),
+        }
+    }
+
+    /// Raw frame from the local pool, or `None` when the pool does not hold the object.
+    fn load(self, pool: &ObjectPool) -> Result<Option<Vec<u8>>> {
+        match self {
+            Self::Blob(id, _) => pool.has_blob(&id).then(|| pool.get_blob_raw_frame(&id)).transpose(),
+            Self::Git(oid) => pool.has_git(&oid).then(|| pool.get_git_raw(&oid)).transpose(),
+        }
+    }
+
+    /// Cheap header check of a received frame. Storing it verifies the content hash.
+    pub(crate) fn check_frame(self, frame: &[u8]) -> Result<()> {
+        if self.is_blob() { validate_raw_blob_frame(frame) } else { Ok(()) }
+    }
+
+    pub(crate) fn store(self, pool: &ObjectPool, frame: &[u8]) -> Result<()> {
+        self.check_frame(frame)?;
+        match self {
+            Self::Blob(id, private) => pool.put_blob_raw_frame(&id, frame, private),
+            Self::Git(oid) => pool.put_git_raw(&oid, frame),
+        }
+    }
+}
+
+/// Object counts of one push or pull.
+#[derive(Clone, Copy, Debug, Default)]
+struct TransferCount { blobs: usize, git: usize, skipped: usize }
+
+impl TransferCount {
+    fn new(transferred: &[WireObject], skipped: usize) -> Self {
+        let blobs = transferred.iter().filter(|obj| obj.is_blob()).count();
+        Self { blobs, git: transferred.len() - blobs, skipped }
+    }
+}
+
+/// Upload the objects that the S3 remote does not hold yet.
+async fn push_objects_s3(pool: ObjectPool, store: Arc<S3Store>, blobs: BTreeMap<ObjectId, bool>, git: BTreeSet<GitOid>) -> Result<TransferCount> {
+    let objects = blobs.into_iter().map(WireId::wire).chain(git.into_iter().map(WireId::wire)).collect();
+    let results = fetch_items_concurrent(objects, sync_concurrency(), move |obj: WireObject| {
+        let (s, p) = (store.clone(), pool.clone());
+        async move {
+            let key = obj.s3_key();
+            if s.has_key_async(&key).await? { return Ok(Some((obj, false))); }
+            let Some(frame) = obj.load(&p)? else { return Ok(None) };
+            s.put_bytes_async(&key, frame).await?;
+            Ok(Some((obj, true)))
+        }
+    }).await?;
+    let uploaded: Vec<WireObject> = results.iter().filter(|(_, uploaded)| *uploaded).map(|(obj, _)| *obj).collect();
+    Ok(TransferCount::new(&uploaded, results.len() - uploaded.len()))
+}
+
+/// Ask the peer which objects it lacks. Returns those, blobs first, and the number it already holds.
+/// Ids that were not offered or that repeat are ignored, so a peer cannot request other local objects
+/// or the same upload twice.
+async fn missing_on_peer(client: &PeerClient, blobs: &BTreeMap<ObjectId, bool>, git: &BTreeSet<GitOid>) -> Result<(Vec<WireObject>, usize)> {
+    fn window<T>(ids: &[T], start: usize) -> &[T] { &ids[start.min(ids.len())..(start + HAS_OBJECTS_BATCH_SIZE).min(ids.len())] }
+    let (blob_ids, git_ids): (Vec<ObjectId>, Vec<GitOid>) = (blobs.keys().copied().collect(), git.iter().copied().collect());
+    let (mut missing_blobs, mut missing_git, mut held) = (BTreeMap::<ObjectId, bool>::new(), BTreeSet::<GitOid>::new(), 0usize);
+    for start in (0..blob_ids.len().max(git_ids.len())).step_by(HAS_OBJECTS_BATCH_SIZE) {
+        let has = client.has_objects(window(&blob_ids, start), window(&git_ids, start)).await?;
+        held += has.have_blobs.len() + has.have_git.len();
+        for hex in &has.missing_blobs { missing_blobs.extend(blobs.get_key_value(&ObjectId::from_hex(hex)?)); }
+        for hex in &has.missing_git { missing_git.extend(git.get(&GitOid::from_hex(hex)?)); }
+    }
+    Ok((missing_blobs.into_iter().map(WireId::wire).chain(missing_git.into_iter().map(WireId::wire)).collect(), held))
+}
+
+/// The objects of one `batch-put` request and their frames.
+type PutBatch = (Vec<WireObject>, Vec<BatchFrame>);
+
+/// Load `objects` into `batch-put` requests within the item and byte limits. The second list has the
+/// objects too large for a batch. Objects missing from the local pool are dropped.
+async fn load_put_batches(pool: ObjectPool, objects: Vec<WireObject>) -> Result<(Vec<PutBatch>, Vec<WireObject>)> {
+    run_blocking("load_put_batches", move || {
+        // An oversized frame is freed on its worker thread; only the object is kept.
+        let loaded: Vec<(WireObject, Option<Vec<u8>>)> = objects.into_par_iter().filter_map(|obj| {
+            obj.load(&pool).map(|f| f.map(|f| (obj, (f.len() <= BATCH_PUT_SINGLE_ITEM_LIMIT).then_some(f)))).transpose()
+        }).collect::<Result<_>>()?;
+        let (mut batches, mut batch, mut batch_bytes, mut oversized) = (Vec::new(), PutBatch::default(), 0usize, Vec::new());
+        for (obj, frame) in loaded {
+            let Some(frame) = frame else { oversized.push(obj); continue };
+            let (kind, hex) = (if obj.is_blob() { BATCH_KIND_BLOB } else { BATCH_KIND_GIT }, obj.hex());
+            let size = 6 + hex.len() + frame.len();
+            if !batch.0.is_empty() && (batch.0.len() >= BATCH_PUT_MAX_ITEMS || batch_bytes + size > BATCH_PUT_MAX_BYTES) {
+                batches.push(std::mem::take(&mut batch));
+                batch_bytes = 0;
+            }
+            batch_bytes += size;
+            batch.0.push(obj);
+            batch.1.push((kind, hex, frame));
+        }
+        if !batch.0.is_empty() { batches.push(batch); }
+        Ok((batches, oversized))
+    }).await
+}
+
+/// Result of uploading one chunk with `batch-put`. `singles` still need an individual PUT.
+/// `batch_supported` is `None` when the chunk had nothing to send in a batch.
+struct ChunkPush { batch_supported: Option<bool>, pushed: Vec<WireObject>, singles: Vec<WireObject> }
+
+async fn push_chunk(client: Arc<PeerClient>, pool: ObjectPool, chunk: Vec<WireObject>) -> Result<ChunkPush> {
+    let (batches, singles) = load_put_batches(pool, chunk).await?;
+    let mut out = ChunkPush { batch_supported: None, pushed: Vec::new(), singles };
+    for (objects, frames) in batches {
+        let supported = out.batch_supported != Some(false) && client.batch_put(&frames).await?;
+        out.batch_supported = Some(supported);
+        if supported { out.pushed.extend(objects); } else { out.singles.extend(objects); }
+    }
+    Ok(out)
+}
+
+/// Upload the objects that the peer lacks: pipelined LBP1 batches, and individual PUTs for private or
+/// oversized blobs and for peers without `batch-put`.
+async fn push_objects_peer(pool: ObjectPool, client: Arc<PeerClient>, blobs: BTreeMap<ObjectId, bool>, git: BTreeSet<GitOid>) -> Result<TransferCount> {
     let concurrency = sync_concurrency();
-    block_on_net(async move {
-        // 1. Batched delta-check (`objects/has` in chunks of 4096)
-        let (mut missing_blobs, mut missing_git, mut skipped) = (Vec::new(), Vec::new(), 0usize);
-        let (mut bi, mut gi) = (0usize, 0usize);
-        while bi < blob_vec.len() || gi < git_vec.len() {
-            let b_end = (bi + HAS_OBJECTS_BATCH_SIZE).min(blob_vec.len());
-            let g_end = (gi + HAS_OBJECTS_BATCH_SIZE).min(git_vec.len());
-            let offered_blobs: HashSet<ObjectId> = blob_vec[bi..b_end].iter().copied().collect();
-            let offered_git: HashSet<GitOid> = git_vec[gi..g_end].iter().copied().collect();
-            let has = push_client.has_objects(&blob_vec[bi..b_end], &git_vec[gi..g_end]).await?;
-            skipped += has.have_blobs.len() + has.have_git.len();
-            for h in has.missing_blobs {
-                let id = ObjectId::from_hex(&h)?;
-                if offered_blobs.contains(&id) {
-                    missing_blobs.push(id);
-                }
-            }
-            for h in has.missing_git {
-                let oid = GitOid::from_hex(&h)?;
-                if offered_git.contains(&oid) {
-                    missing_git.push(oid);
-                }
-            }
-            (bi, gi) = (b_end, g_end);
+    let (missing, held) = missing_on_peer(&client, &blobs, &git).await?;
+    let (mut singles, batchable): (Vec<WireObject>, Vec<WireObject>) = missing.into_iter().partition(|obj| matches!(obj, WireObject::Blob(_, true)));
+    let mut pushed = Vec::new();
+    if batchable.len() < 4 {
+        singles.extend(batchable);
+    } else {
+        let mut chunks = batchable.chunks(BATCH_PUT_MAX_ITEMS).map(<[WireObject]>::to_vec).collect::<Vec<_>>().into_iter();
+        // The first chunk that sends a batch shows whether the peer has `batch-put`.
+        let (mut done, mut supported) = (Vec::new(), None);
+        while supported.is_none() && let Some(chunk) = chunks.next() {
+            let push = push_chunk(client.clone(), pool.clone(), chunk).await?;
+            supported = push.batch_supported;
+            done.push(push);
         }
-
-        // 2. Concurrent pipelined LBP1 batch upload; private/oversized blobs use individual PUTs.
-        fn count_kinds(items: &[(u8, String, Vec<u8>)]) -> (usize, usize) {
-            let b = items.iter().filter(|x| x.0 == BATCH_KIND_BLOB).count();
-            (b, items.len() - b)
-        }
-        fn push_fallback(
-            cands: impl IntoIterator<Item = PushCandidate>,
-            fb_b: &mut Vec<ObjectId>,
-            fb_g: &mut Vec<GitOid>,
-        ) {
-            for cand in cands {
-                match cand {
-                    PushCandidate::Blob(id) => fb_b.push(id),
-                    PushCandidate::Git(oid) => fb_g.push(oid),
-                }
-            }
-        }
-
-        let (mut pushed_blobs, mut pushed_git) = (0usize, 0usize);
-        let (mut fallback_blobs, mut fallback_git) = (Vec::new(), Vec::new());
-        let mut candidates = Vec::with_capacity(missing_blobs.len() + missing_git.len());
-        for id in &missing_blobs {
-            if private_blobs.contains(id) {
-                fallback_blobs.push(*id);
-            } else {
-                candidates.push(PushCandidate::Blob(*id));
-            }
-        }
-        candidates.extend(missing_git.iter().copied().map(PushCandidate::Git));
-
-        if candidates.len() >= 4 {
-            async fn load_candidate_chunk(
-                pool: ObjectPool, items: Vec<PushCandidate>,
-            ) -> Result<(Vec<Vec<(u8, String, Vec<u8>)>>, Vec<ObjectId>, Vec<GitOid>)> {
-                run_blocking("load_candidate_chunk", move || {
-                    let loaded: Vec<Result<Option<std::result::Result<(u8, String, Vec<u8>), PushCandidate>>>> =
-                        items.into_par_iter().map(|cand| match cand {
-                            PushCandidate::Blob(id) if !pool.has_blob(&id) => Ok(None),
-                            PushCandidate::Blob(id) => {
-                                let frame = pool.get_blob_raw_frame(&id)?;
-                                Ok(Some(if frame.len() <= BATCH_PUT_SINGLE_ITEM_LIMIT { Ok((BATCH_KIND_BLOB, id.to_hex(), frame)) } else { Err(cand) }))
-                            }
-                            PushCandidate::Git(oid) if !pool.has_git(&oid) => Ok(None),
-                            PushCandidate::Git(oid) => {
-                                let raw = pool.get_git_raw(&oid)?;
-                                Ok(Some(if raw.len() <= BATCH_PUT_SINGLE_ITEM_LIMIT { Ok((BATCH_KIND_GIT, oid.to_hex(), raw)) } else { Err(cand) }))
-                            }
-                        }).collect();
-                    let (mut sub_chunks, mut cur, mut cur_bytes) = (Vec::new(), Vec::new(), 0usize);
-                    let (mut fb_blobs, mut fb_git) = (Vec::new(), Vec::new());
-                    for entry in loaded {
-                        let Some(res) = entry? else { continue };
-                        match res {
-                            Ok(item) => {
-                                let est = 6 + item.1.len() + item.2.len();
-                                if !cur.is_empty() && (cur.len() >= BATCH_PUT_MAX_ITEMS || cur_bytes + est > BATCH_PUT_MAX_BYTES) {
-                                    sub_chunks.push(std::mem::take(&mut cur));
-                                    cur_bytes = 0;
-                                }
-                                cur_bytes += est;
-                                cur.push(item);
-                            }
-                            Err(PushCandidate::Blob(id)) => fb_blobs.push(id),
-                            Err(PushCandidate::Git(oid)) => fb_git.push(oid),
-                        }
-                    }
-                    if !cur.is_empty() { sub_chunks.push(cur); }
-                    Ok((sub_chunks, fb_blobs, fb_git))
-                }).await
-            }
-
-            let mut iter = candidates.chunks(BATCH_PUT_MAX_ITEMS).map(|c| c.to_vec());
-            let mut batch_supported: Option<bool> = None;
-            let mut remaining_chunks: Vec<Vec<PushCandidate>> = Vec::new();
-
-            while let Some(chunk_ids) = iter.next() {
-                let (sub_chunks, fb_b, fb_g) = load_candidate_chunk(pool.clone(), chunk_ids).await?;
-                fallback_blobs.extend(fb_b);
-                fallback_git.extend(fb_g);
-                if sub_chunks.is_empty() {
-                    continue;
-                }
-                let mut sub_iter = sub_chunks.into_iter();
-                let first_sub = sub_iter.next().unwrap();
-                if push_client.batch_put(&first_sub).await? {
-                    let (b, g) = count_kinds(&first_sub);
-                    (pushed_blobs, pushed_git) = (pushed_blobs + b, pushed_git + g);
-                    for extra_sub in sub_iter {
-                        push_client.batch_put(&extra_sub).await?;
-                        let (b, g) = count_kinds(&extra_sub);
-                        (pushed_blobs, pushed_git) = (pushed_blobs + b, pushed_git + g);
-                    }
-                    batch_supported = Some(true);
-                } else {
-                    for (kind, id_hex, _) in first_sub.into_iter().chain(sub_iter.flatten()) {
-                        if kind == BATCH_KIND_BLOB {
-                            if let Ok(id) = ObjectId::from_hex(&id_hex) {
-                                fallback_blobs.push(id);
-                            }
-                        } else if let Ok(oid) = GitOid::from_hex(&id_hex) {
-                            fallback_git.push(oid);
-                        }
-                    }
-                    batch_supported = Some(false);
-                }
-                remaining_chunks.extend(iter);
-                break;
-            }
-
-            if batch_supported == Some(true) && !remaining_chunks.is_empty() {
-                let batch_sem = Arc::new(Semaphore::new(batch_sync_concurrency(concurrency)));
-                let mut bset: JoinSet<Result<(usize, usize, Vec<ObjectId>, Vec<GitOid>)>> = JoinSet::new();
-                for chunk_ids in remaining_chunks {
-                    let (permit, c, p) = (batch_sem.clone().acquire_owned().await?, push_client.clone(), pool.clone());
-                    bset.spawn(async move {
-                        let _permit = permit;
-                        let (sub_chunks, fb_b, fb_g) = load_candidate_chunk(p, chunk_ids).await?;
-                        let (mut b, mut g) = (0usize, 0usize);
-                        for sub in sub_chunks {
-                            let (sb, sg) = count_kinds(&sub);
-                            c.batch_put(&sub).await?;
-                            (b, g) = (b + sb, g + sg);
-                        }
-                        Ok((b, g, fb_b, fb_g))
-                    });
-                }
-                while let Some(res) = bset.join_next().await {
-                    let (b, g, fb_b, fb_g) = res??;
-                    (pushed_blobs, pushed_git) = (pushed_blobs + b, pushed_git + g);
-                    fallback_blobs.extend(fb_b);
-                    fallback_git.extend(fb_g);
-                }
-            } else if batch_supported == Some(false) {
-                push_fallback(remaining_chunks.into_iter().flatten(), &mut fallback_blobs, &mut fallback_git);
-            }
+        if supported == Some(true) {
+            let (c, p) = (client.clone(), pool.clone());
+            done.extend(run_concurrent(chunks.collect(), batch_sync_concurrency(concurrency), move |chunk| push_chunk(c.clone(), p.clone(), chunk)).await?);
         } else {
-            push_fallback(candidates, &mut fallback_blobs, &mut fallback_git);
+            singles.extend(chunks.flatten());
         }
-
-        let fb_items: Vec<PushCandidate> = fallback_blobs.into_iter().filter(|id| pool.has_blob(id)).map(PushCandidate::Blob)
-            .chain(fallback_git.into_iter().filter(|oid| pool.has_git(oid)).map(PushCandidate::Git)).collect();
-        let (c, p, privs) = (push_client.clone(), pool.clone(), private_blobs.clone());
-        for (b, g) in run_concurrent(fb_items, concurrency, move |cand| {
-            let (c, p, privs) = (c.clone(), p.clone(), privs.clone());
-            async move {
-                match cand {
-                    PushCandidate::Blob(id) => { c.put_blob(&id, &p.get_blob_raw_frame(&id)?, privs.contains(&id)).await?; Ok((1usize, 0usize)) }
-                    PushCandidate::Git(oid) => { c.put_git(&oid, &p.get_git_raw(&oid)?).await?; Ok((0, 1)) }
-                }
+        for chunk in done { pushed.extend(chunk.pushed); singles.extend(chunk.singles); }
+    }
+    pushed.extend(fetch_items_concurrent(singles, concurrency, move |obj| {
+        let (c, p) = (client.clone(), pool.clone());
+        async move {
+            let Some(frame) = obj.load(&p)? else { return Ok(None) };
+            match obj {
+                WireObject::Blob(id, private) => c.put_blob(&id, &frame, private).await?,
+                WireObject::Git(oid) => c.put_git(&oid, &frame).await?,
             }
-        }).await? {
-            (pushed_blobs, pushed_git) = (pushed_blobs + b, pushed_git + g);
+            Ok(Some(obj))
         }
-        Ok((pushed_blobs, pushed_git, skipped))
-    })
+    }).await?);
+    Ok(TransferCount::new(&pushed, held))
 }
 
 /// Pull commits, refs, objects, and (per policy) warm caches from a configured remote.
@@ -995,7 +969,7 @@ fn sync_pull_inner(repo: &Repo, remote_name: &str, include_caches_override: Opti
         RemoteTransport::Peer { .. } | RemoteTransport::LayrCloud { .. } | RemoteTransport::S3 { .. } => {
             let allowed_layers = compute_allowed_layers(&policy, None);
             let layers_vec: Vec<String> = allowed_layers.iter().cloned().collect();
-            let backend = PullBackend::connect(&transport, cfg.peer, policy.auth_token.clone())?;
+            let backend = ObjectBackend::connect(&transport, cfg.peer, policy.auth_token.clone())?;
             let (snap, etag) = match backend.get_meta_if_changed(&repo.project, remote_name, Some(&layers_vec), fetch_cache_meta, etag)? {
                 MetaFetch::NotModified => return Ok(PullOutcome::NotModified),
                 MetaFetch::Changed { snapshot, etag } => (snapshot, etag),
@@ -1039,12 +1013,7 @@ pub fn lazy_clone_project(
             url: url.to_string(), priority, caches: CacheSyncPolicy::OnDemand,
             layers: vec!["*".to_string()], peer_id: None, auth_token: None, sync: SyncMode::Manual,
         };
-        if let Some(gp) = cfg.remotes.get(remote_name)
-            && gp.url.trim_end_matches('/') == url.trim_end_matches('/')
-        {
-            p.auth_token = gp.auth_token.clone();
-            p.peer_id = gp.peer_id.clone();
-        }
+        inherit_credentials(&mut p, cfg.remotes.get(remote_name));
         p
     } else {
         cfg.remotes
@@ -1058,7 +1027,7 @@ pub fn lazy_clone_project(
         bail!("--lazy zero-blob clone requires a peer://, layr://, or s3:// remote (git:// transfers packs)");
     }
     let allowed_layers = compute_allowed_layers(&policy, None);
-    let backend = PullBackend::connect(&transport, cfg.peer.clone(), policy.auth_token.clone())?;
+    let backend = ObjectBackend::connect(&transport, cfg.peer.clone(), policy.auth_token.clone())?;
     let snap = match backend.get_meta_if_changed(project, remote_name, None, true, None)? {
         MetaFetch::Changed { snapshot, .. } => *snapshot,
         MetaFetch::NotModified => unreachable!(),
@@ -1126,14 +1095,12 @@ fn snapshot_to_push_req(snap: ProjectMetaSnapshot) -> ProjectPushRequest {
     }
 }
 
-fn check_expected_main_ref(
-    remote_name: &str,
-    expected: &str,
-    remote_meta: Option<&ProjectMetaSnapshot>,
-) -> Result<()> {
-    let remote_main = remote_meta
-        .and_then(|m| m.refs.iter().find(|r| r.layer == "main" && r.name == "refs/heads/main"))
-        .map(|r| r.target_oid.as_str());
+fn main_head_ref(snap: &ProjectMetaSnapshot) -> Option<&layr_core::RefRecord> {
+    snap.refs.iter().find(|r| r.layer == "main" && r.name == "refs/heads/main")
+}
+
+fn check_expected_main_ref(remote_name: &str, expected: &str, remote_meta: &ProjectMetaSnapshot) -> Result<()> {
+    let remote_main = main_head_ref(remote_meta).map(|r| r.target_oid.as_str());
     if remote_main != Some(expected) {
         bail!(
             "push lease mismatch on '{remote_name}' refs/heads/main: expected {expected}, actual {}; remote untouched",
@@ -1141,14 +1108,6 @@ fn check_expected_main_ref(
         );
     }
     Ok(())
-}
-
-fn main_head_ref_oids(snap: &ProjectMetaSnapshot) -> BTreeMap<String, String> {
-    snap.refs
-        .iter()
-        .filter(|r| r.layer == "main" && r.name == "refs/heads/main")
-        .map(|r| (r.name.clone(), r.target_oid.clone()))
-        .collect()
 }
 
 fn filtered_local_layers(repo: &Repo, allowed_layers: &BTreeSet<String>) -> Result<Vec<String>> {
@@ -1169,7 +1128,7 @@ fn apply_pulled_snapshot(
     fetch_cache_meta: bool,
     eager_cache_blobs: bool,
     fetch_only: bool,
-    backend: PullBackend,
+    backend: ObjectBackend,
 ) -> Result<SyncReport> {
     let mut filtered_snap = filter_snapshot_by_layers(snap, allowed_layers, fetch_cache_meta);
     if fetch_only {
@@ -1190,17 +1149,16 @@ fn apply_pulled_snapshot(
         .map_err(|e| anyhow!("apply layers on {transport_label} pull: {}", e.message))?;
 
     let gc_barrier = repo.pool.lock_gc_shared()?;
-    let (pulled_blobs, pulled_git, skipped) =
-        pull_missing_objects_parallel(repo, &filtered_snap, eager_cache_blobs, backend)?;
+    let objects = pull_missing_objects_parallel(repo, &filtered_snap, eager_cache_blobs, backend)?;
 
     let applied = apply_project_meta_opts(repo, &snapshot_to_push_req(filtered_snap), None, &format!("pull from {remote_name}"), false, false)
         .map_err(|e| anyhow!("apply metadata on {transport_label} pull: {}", e.message))?;
     drop(gc_barrier);
 
     Ok(SyncReport {
-        transferred_blobs: pulled_blobs,
-        transferred_git: pulled_git,
-        skipped_existing_objects: skipped,
+        transferred_blobs: objects.blobs,
+        transferred_git: objects.git,
+        skipped_existing_objects: objects.skipped,
         synced_commits: applied.accepted_commits,
         synced_refs: applied.accepted_refs,
         synced_caches: applied.accepted_caches,
@@ -1238,74 +1196,62 @@ fn filter_snapshot_by_layers(snap: &ProjectMetaSnapshot, allowed: &BTreeSet<Stri
     filtered
 }
 
-fn collect_push_objects(repo: &Repo, snapshot: &ProjectMetaSnapshot, include_caches: bool) -> Result<(BTreeSet<ObjectId>, BTreeSet<GitOid>, HashSet<ObjectId>)> {
-    let (mut blobs, mut git_oids, mut private_blobs) = (BTreeSet::new(), BTreeSet::new(), HashSet::new());
-    let keys = repo.all_layer_keys().unwrap_or_default();
-    let mut git_layers: HashSet<String> = snapshot.layers.iter().filter(|l| l.visibility.is_git_backed()).map(|l| l.name.clone()).collect();
-    for l in repo.list_layers().unwrap_or_default() {
-        if l.visibility.is_git_backed() { git_layers.insert(l.name); }
-    }
-    git_layers.insert(layr_core::MAIN_LAYER.to_string());
-    for c in &snapshot.commits {
-        if git_layers.contains(&c.layer) || c.oid.len() == 40 {
-            if let Ok(go) = GitOid::from_hex(&c.oid) { git_oids.insert(go); }
-            if let Ok(gt) = GitOid::from_hex(&c.tree_id) { collect_git_tree_closure(&repo.pool, &gt, &mut git_oids); }
-        } else {
-            if let Ok(co) = ObjectId::from_hex(&c.oid) { expand_blob_into(&repo.pool, &co, &mut blobs, Some(&mut private_blobs)); }
-            if let Ok(to) = ObjectId::from_hex(&c.tree_id) {
-                expand_blob_into(&repo.pool, &to, &mut blobs, Some(&mut private_blobs));
-                if let Some(ks) = keys.get(&c.layer)
-                    && let Some(raw) = ks.iter().find_map(|k| repo.pool.get_private_object(k, &c.layer, "tree", &to).ok())
-                    && let Ok(tree) = Tree::decode(&raw)
-                {
-                    for e in tree.entries.values() {
-                        if let Some(bid) = e.object_id {
-                            expand_blob_into(&repo.pool, &bid, &mut blobs, Some(&mut private_blobs));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    for att in &snapshot.attachments {
-        for b in &att.blobs {
-            if let Ok(id) = ObjectId::from_hex(b) {
-                expand_blob_into(&repo.pool, &id, &mut blobs, None);
-            }
-        }
-    }
-
-    if include_caches {
-        for ce in &snapshot.cache_entries {
-            if let Ok(tid) = ObjectId::from_hex(&ce.tree_id) {
-                collect_cache_tree_closure(&repo.pool, &tid, &mut blobs);
-            }
-        }
-        for ac in &snapshot.action_cache {
-            if let Ok(oid) = ObjectId::from_hex(&ac.object_id) {
-                expand_blob_into(&repo.pool, &oid, &mut blobs, None);
-            }
-        }
-    }
-
-    Ok((blobs, git_oids, private_blobs))
+/// Whether `c` is stored as Git objects: a commit of `main` or of a `git`-backed layer.
+fn is_git_commit(c: &crate::protocol::WireCommitRecord, git_layers: &HashSet<String>) -> bool {
+    git_layers.contains(&c.layer) || c.oid.len() == 40
 }
 
-fn expand_blob_into(
-    pool: &ObjectPool,
-    id: &ObjectId,
-    out: &mut BTreeSet<ObjectId>,
-    mut priv_set: Option<&mut HashSet<ObjectId>>,
-) {
-    let mut closure = HashSet::new();
-    let _ = pool.collect_blob_closure(id, &mut closure);
-    for c in closure {
-        out.insert(c);
-        if let Some(ps) = priv_set.as_deref_mut() {
-            ps.insert(c);
+/// `main` and the `git`-backed layers of `layers`.
+fn git_backed_layers<'a>(layers: impl IntoIterator<Item = &'a layr_core::LayerRecord>) -> HashSet<String> {
+    let backed = layers.into_iter().filter(|l| l.visibility.is_git_backed()).map(|l| l.name.clone());
+    backed.chain([layr_core::MAIN_LAYER.to_string()]).collect()
+}
+
+/// File blobs of a private layer tree. Empty when no local key opens the tree.
+fn private_tree_blobs(pool: &ObjectPool, keys: &BTreeMap<String, Vec<LayerKey>>, layer: &str, tree: &ObjectId) -> Vec<ObjectId> {
+    keys.get(layer).into_iter().flatten()
+        .find_map(|k| pool.get_private_object(k, layer, "tree", tree).ok())
+        .and_then(|raw| Tree::decode(&raw).ok())
+        .map(|tree| tree.entries.values().filter_map(|e| e.object_id).collect())
+        .unwrap_or_default()
+}
+
+/// Objects that a push of `snapshot` needs: blobs with their private flag, and Git objects.
+fn collect_push_objects(repo: &Repo, snapshot: &ProjectMetaSnapshot, include_caches: bool) -> (BTreeMap<ObjectId, bool>, BTreeSet<GitOid>) {
+    let (pool, mut blobs, mut git_oids) = (&repo.pool, BTreeMap::new(), BTreeSet::new());
+    let keys = repo.all_layer_keys().unwrap_or_default();
+    let git_layers = git_backed_layers(snapshot.layers.iter().chain(&repo.list_layers().unwrap_or_default()));
+    for c in &snapshot.commits {
+        if is_git_commit(c, &git_layers) {
+            if let Ok(go) = GitOid::from_hex(&c.oid) { git_oids.insert(go); }
+            if let Ok(gt) = GitOid::from_hex(&c.tree_id) { collect_git_tree_closure(pool, &gt, &mut git_oids); }
+        } else {
+            if let Ok(co) = ObjectId::from_hex(&c.oid) { expand_blob_into(pool, &co, true, &mut blobs); }
+            if let Ok(to) = ObjectId::from_hex(&c.tree_id) {
+                expand_blob_into(pool, &to, true, &mut blobs);
+                for id in private_tree_blobs(pool, &keys, &c.layer, &to) { expand_blob_into(pool, &id, true, &mut blobs); }
+            }
         }
     }
+
+    let mut public_blobs: Vec<&String> = snapshot.attachments.iter().flat_map(|att| &att.blobs).collect();
+    if include_caches {
+        for tid in snapshot.cache_entries.iter().filter_map(|ce| ObjectId::from_hex(&ce.tree_id).ok()) {
+            collect_cache_tree_closure(pool, &tid, &mut blobs);
+        }
+        public_blobs.extend(snapshot.action_cache.iter().map(|ac| &ac.object_id));
+    }
+    for id in public_blobs.into_iter().filter_map(|hex| ObjectId::from_hex(hex).ok()) {
+        expand_blob_into(pool, &id, false, &mut blobs);
+    }
+    (blobs, git_oids)
+}
+
+/// Add `id` and the chunks it refers to. A blob that any private object uses stays private.
+fn expand_blob_into(pool: &ObjectPool, id: &ObjectId, private: bool, out: &mut BTreeMap<ObjectId, bool>) {
+    let mut closure = HashSet::new();
+    let _ = pool.collect_blob_closure(id, &mut closure);
+    for c in closure { *out.entry(c).or_default() |= private; }
 }
 
 fn collect_git_tree_closure(pool: &ObjectPool, oid: &GitOid, out: &mut BTreeSet<GitOid>) {
@@ -1319,29 +1265,30 @@ fn collect_git_tree_closure(pool: &ObjectPool, oid: &GitOid, out: &mut BTreeSet<
     }
 }
 
-fn collect_cache_tree_closure(pool: &ObjectPool, id: &ObjectId, out: &mut BTreeSet<ObjectId>) {
-    if out.contains(id) { return; }
-    expand_blob_into(pool, id, out, None);
+fn collect_cache_tree_closure(pool: &ObjectPool, id: &ObjectId, out: &mut BTreeMap<ObjectId, bool>) {
+    if out.contains_key(id) { return; }
+    expand_blob_into(pool, id, false, out);
     if let Ok(raw) = pool.get_blob(id)
         && let Ok(tree) = Tree::decode(&raw)
     {
         for e in tree.entries.values() {
             if let Some(sub) = e.object_id {
                 if e.kind == EntryKind::Dir { collect_cache_tree_closure(pool, &sub, out); }
-                else { expand_blob_into(pool, &sub, out, None); }
+                else { expand_blob_into(pool, &sub, false, out); }
             }
         }
     }
 }
 
-#[derive(Clone)]
-enum PullBackend {
+/// Where Layr objects live remotely: a Layr peer (or Layr Cloud) or an S3 bucket.
+#[derive(Clone, Debug)]
+pub(crate) enum ObjectBackend {
     Peer(Arc<PeerClient>),
     S3(Arc<S3Store>),
 }
 
-impl PullBackend {
-    fn connect(transport: &RemoteTransport, peer: layr_core::LocalPeerConfig, auth_token: Option<String>) -> Result<Self> {
+impl ObjectBackend {
+    pub(crate) fn connect(transport: &RemoteTransport, peer: layr_core::LocalPeerConfig, auth_token: Option<String>) -> Result<Self> {
         match transport {
             RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
                 Ok(Self::Peer(Arc::new(PeerClient::new(base_url.clone(), peer)?.with_bearer_token(auth_token))))
@@ -1365,72 +1312,61 @@ impl PullBackend {
         }
     }
 
-    async fn get_blob(&self, id: ObjectId) -> Result<Option<Vec<u8>>> {
-        match self {
-            PullBackend::Peer(c) => c.get_blob(&id).await,
-            PullBackend::S3(s) => s.get_blob_async(&id).await,
-        }
-    }
-
-    async fn get_git(&self, oid: GitOid) -> Result<Option<Vec<u8>>> {
-        match self {
-            PullBackend::Peer(c) => c.get_git(&oid).await,
-            PullBackend::S3(s) => s.get_git_async(&oid).await,
+    /// Download one raw frame; `None` when the remote does not hold the object.
+    pub(crate) async fn get(&self, obj: WireObject) -> Result<Option<Vec<u8>>> {
+        match (self, obj) {
+            (Self::Peer(c), WireObject::Blob(id, _)) => c.get_blob(&id).await,
+            (Self::Peer(c), WireObject::Git(oid)) => c.get_git(&oid).await,
+            (Self::S3(s), _) => s.get_bytes_async(&obj.s3_key()).await,
         }
     }
 }
 
-async fn run_blocking<T: Send + 'static>(label: &str, f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| anyhow!("{label} panicked: {e}"))?
-}
-
-async fn persist_git_batch(
-    pool: ObjectPool, chunk: Vec<GitOid>, frames: Vec<(u8, String, Vec<u8>)>,
-) -> Result<(Vec<GitOid>, Vec<GitOid>)> {
-    run_blocking("persist_git_batch", move || {
-        let parsed: Vec<(GitOid, Vec<u8>)> = frames.into_iter()
-            .filter_map(|(k, hex, raw)| (k == BATCH_KIND_GIT).then(|| GitOid::from_hex(&hex).ok().map(|o| (o, raw))).flatten())
-            .collect();
-        parsed.par_iter().try_for_each(|(oid, raw)| pool.put_git_raw(oid, raw))?;
-        let got_set: HashSet<GitOid> = parsed.iter().map(|(oid, _)| *oid).collect();
-        Ok((parsed.into_iter().map(|(o, _)| o).collect(), chunk.into_iter().filter(|o| !got_set.contains(o)).collect()))
-    }).await
-}
-
-async fn peer_batch_chunks<T, R, F, Fut>(
-    client: &Arc<PeerClient>,
-    items: &[T],
-    chunk_size: usize,
-    batch_conc: usize,
-    is_git: bool,
-    to_hex: fn(&T) -> String,
-    handle: F,
-) -> Result<Option<Vec<R>>>
+/// Request `chunk` with one `batch-get` and pass the received `(id, frame)` pairs to `handle`. Returns
+/// its result (`None` when the peer has no `batch-get`) and the ids that the reply left out or sent
+/// as the wrong kind.
+async fn batch_get_chunk<T: WireId, R, F, Fut>(client: Arc<PeerClient>, chunk: Vec<T>, handle: F) -> Result<(Option<R>, Vec<T>)>
 where
-    T: Clone + Send + 'static,
-    R: Send + 'static,
-    F: Fn(Vec<T>, Vec<(u8, String, Vec<u8>)>) -> Fut + Clone + Send + 'static,
+    F: Fn(Vec<(T, Vec<u8>)>) -> Fut,
+    Fut: std::future::Future<Output = Result<R>>,
+{
+    let (blobs, git) = WireObject::split(chunk.iter().map(|id| id.wire()));
+    let (blobs, git): (Vec<_>, Vec<_>) = (blobs.iter().map(ObjectId::to_hex).collect(), git.iter().map(GitOid::to_hex).collect());
+    let Some(frames) = client.batch_get(&blobs, &git).await? else { return Ok((None, chunk)) };
+    let mut frames: HashMap<WireObject, Vec<u8>> = frames.into_iter().filter_map(|(kind, hex, frame)| Some((WireObject::parse(kind, &hex)?, frame))).collect();
+    let (mut received, mut left_out) = (Vec::with_capacity(frames.len()), Vec::new());
+    for id in chunk {
+        match frames.remove(&id.wire().unmarked()) { Some(frame) => received.push((id, frame)), None => left_out.push(id) }
+    }
+    Ok((Some(handle(received).await?), left_out))
+}
+
+/// Download `remaining` from a peer with pipelined LBP1 `batch-get` requests. What the peer did not
+/// send stays in `remaining`: all of it for S3 and for peers without `batch-get`.
+async fn peer_batch_rounds<T: WireId, R: Send + 'static, F, Fut>(
+    backend: &ObjectBackend, remaining: &mut Vec<T>, concurrency: usize, handle: F, mut on_batch: impl FnMut(R),
+) -> Result<()>
+where
+    F: Fn(Vec<(T, Vec<u8>)>) -> Fut + Clone + Send + Sync + 'static,
     Fut: std::future::Future<Output = Result<R>> + Send + 'static,
 {
-    let mut iter = items.chunks(chunk_size).map(|c| c.to_vec()).collect::<Vec<_>>().into_iter();
-    let Some(first_chunk) = iter.next() else { return Ok(Some(Vec::new())); };
-    let first_ids: Vec<String> = first_chunk.iter().map(to_hex).collect();
-    let first_frames = if is_git { client.batch_get(&[], &first_ids).await? } else { client.batch_get(&first_ids, &[]).await? };
-    let Some(first_frames) = first_frames else { return Ok(None); };
-    let mut results = vec![handle(first_chunk, first_frames).await?];
-    let sem = Arc::new(Semaphore::new(batch_conc));
-    let mut set: JoinSet<Result<R>> = JoinSet::new();
-    for chunk in iter {
-        let (permit, c, h) = (sem.clone().acquire_owned().await?, client.clone(), handle.clone());
-        set.spawn(async move {
-            let _permit = permit;
-            let ids: Vec<String> = chunk.iter().map(to_hex).collect();
-            let frames = if is_git { c.batch_get(&[], &ids).await? } else { c.batch_get(&ids, &[]).await? };
-            h(chunk, frames.unwrap_or_default()).await
-        });
+    let ObjectBackend::Peer(client) = backend else { return Ok(()) };
+    // Replies are capped by size, so large blobs get a second round in smaller chunks.
+    let chunk_sizes: &[usize] = if remaining.first().is_some_and(|id| id.wire().is_blob()) { &[256, 64] } else { &[256] };
+    for &chunk_size in chunk_sizes {
+        if remaining.len() < 4 { break; }
+        let mut chunks = remaining.chunks(chunk_size).map(<[T]>::to_vec).collect::<Vec<_>>().into_iter();
+        // The first chunk shows whether the peer has `batch-get`.
+        let (Some(first), mut next) = batch_get_chunk(client.clone(), chunks.next().unwrap_or_default(), handle.clone()).await? else { break };
+        on_batch(first);
+        let (c, h) = (client.clone(), handle.clone());
+        for (result, left_out) in run_concurrent(chunks.collect(), batch_sync_concurrency(concurrency), move |chunk| batch_get_chunk(c.clone(), chunk, h.clone())).await? {
+            if let Some(result) = result { on_batch(result); }
+            next.extend(left_out);
+        }
+        *remaining = next;
     }
-    while let Some(res) = set.join_next().await { results.push(res??); }
-    Ok(Some(results))
+    Ok(())
 }
 
 async fn run_concurrent<T, R, F, Fut>(items: Vec<T>, concurrency: usize, f: F) -> Result<Vec<R>>
@@ -1455,7 +1391,8 @@ where
     Ok(out)
 }
 
-async fn fetch_items_concurrent<T, R, F, Fut>(items: Vec<T>, concurrency: usize, fetch_one: F) -> Result<Vec<R>>
+/// [`run_concurrent`] that keeps only the `Some` results.
+pub(crate) async fn fetch_items_concurrent<T, R, F, Fut>(items: Vec<T>, concurrency: usize, fetch_one: F) -> Result<Vec<R>>
 where
     T: Send + 'static,
     R: Send + 'static,
@@ -1465,157 +1402,80 @@ where
     Ok(run_concurrent(items, concurrency, fetch_one).await?.into_iter().flatten().collect())
 }
 
-async fn fetch_git_wave(
-    pool: &ObjectPool,
-    backend: &PullBackend,
-    missing: Vec<GitOid>,
+/// Wave-parallel download into the local pool: what was visited so far and the running totals.
+struct ObjectPull {
+    pool: ObjectPool,
+    backend: ObjectBackend,
     concurrency: usize,
-) -> Result<Vec<GitOid>> {
-    if missing.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut fetched = Vec::new();
-    let mut remaining = missing;
+    seen_blobs: HashSet<ObjectId>,
+    count: TransferCount,
+}
 
-    if let PullBackend::Peer(client) = backend
-        && remaining.len() >= 4
-        && let Some(batches) = peer_batch_chunks(
-            client, &remaining, 256, batch_sync_concurrency(concurrency), true, GitOid::to_hex,
-            { let p = pool.clone(); move |chunk, frames| persist_git_batch(p.clone(), chunk, frames) },
-        ).await?
-    {
-        let mut still_missing = Vec::new();
-        for (f, m) in batches { fetched.extend(f); still_missing.extend(m); }
-        remaining = still_missing;
-    }
-
-    if !remaining.is_empty() {
-        let (b, p) = (backend.clone(), pool.clone());
-        fetched.extend(fetch_items_concurrent(remaining, concurrency, move |oid| {
+impl ObjectPull {
+    /// Download and store `missing`: batches first, then one request per object. Returns what the remote had.
+    async fn fetch_wave<T: WireId>(&self, missing: Vec<T>) -> Result<Vec<T>> {
+        let (mut fetched, mut remaining, p) = (Vec::with_capacity(missing.len()), missing, self.pool.clone());
+        peer_batch_rounds(&self.backend, &mut remaining, self.concurrency, move |frames: Vec<(T, Vec<u8>)>| {
+            let p = p.clone();
+            run_blocking("store object batch", move || {
+                frames.par_iter().try_for_each(|(id, frame)| id.wire().store(&p, frame))?;
+                Ok(frames.into_iter().map(|(id, _)| id).collect::<Vec<T>>())
+            })
+        }, |stored| fetched.extend(stored)).await?;
+        let (b, p) = (self.backend.clone(), self.pool.clone());
+        fetched.extend(fetch_items_concurrent(remaining, self.concurrency, move |id: T| {
             let (b, p) = (b.clone(), p.clone());
             async move {
-                if let Some(raw) = b.get_git(oid).await? {
-                    tokio::task::spawn_blocking(move || p.put_git_raw(&oid, &raw))
-                        .await
-                        .map_err(|e| anyhow!("put_git_raw panicked: {e}"))??;
-                    return Ok(Some(oid));
-                }
-                Ok(None)
+                let Some(frame) = b.get(id.wire()).await? else { return Ok(None) };
+                run_blocking("store object", move || id.wire().store(&p, &frame)).await?;
+                Ok(Some(id))
             }
         }).await?);
+        Ok(fetched)
     }
-    Ok(fetched)
-}
 
-async fn persist_blob_batch(
-    pool: ObjectPool, chunk: Vec<(ObjectId, bool)>, frames: Vec<(u8, String, Vec<u8>)>,
-) -> Result<(Vec<(ObjectId, bool)>, Vec<(ObjectId, bool)>)> {
-    run_blocking("persist_blob_batch", move || {
-        let priv_map: HashMap<ObjectId, bool> = chunk.iter().copied().collect();
-        let parsed: Vec<(ObjectId, bool, Vec<u8>)> = frames.into_iter()
-            .filter_map(|(k, hex, frame)| (k == BATCH_KIND_BLOB).then(|| ObjectId::from_hex(&hex).ok().map(|id| (id, priv_map.get(&id).copied().unwrap_or(false), frame))).flatten())
-            .collect();
-        parsed.par_iter().try_for_each(|(id, is_private, frame)| {
-            validate_raw_blob_frame(frame)?;
-            pool.put_blob_raw_frame(id, frame, *is_private)
-        })?;
-        let got_set: HashSet<ObjectId> = parsed.iter().map(|(id, _, _)| *id).collect();
-        Ok((parsed.into_iter().map(|(id, p, _)| (id, p)).collect(), chunk.into_iter().filter(|(id, _)| !got_set.contains(id)).collect()))
-    }).await
-}
-
-async fn peer_batch_blob_rounds<T, R, F, Fut>(
-    backend: &PullBackend, remaining: &mut Vec<T>, concurrency: usize, to_hex: fn(&T) -> String,
-    handle: F, mut on_batch: impl FnMut(R, &mut Vec<T>),
-) -> Result<()>
-where
-    T: Clone + Send + 'static,
-    R: Send + 'static,
-    F: Fn(Vec<T>, Vec<(u8, String, Vec<u8>)>) -> Fut + Clone + Send + 'static,
-    Fut: std::future::Future<Output = Result<R>> + Send + 'static,
-{
-    let PullBackend::Peer(client) = backend else { return Ok(()); };
-    let batch_conc = batch_sync_concurrency(concurrency);
-    for chunk_size in [256usize, 64usize] {
-        if remaining.len() < 4 { break; }
-        let Some(batches) = peer_batch_chunks(client, remaining, chunk_size, batch_conc, false, to_hex, handle.clone()).await? else { break; };
-        let mut next = Vec::new();
-        for b in batches { on_batch(b, &mut next); }
-        *remaining = next;
-    }
-    Ok(())
-}
-
-async fn fetch_blob_wave(
-    pool: &ObjectPool, backend: &PullBackend, missing: Vec<(ObjectId, bool)>, concurrency: usize,
-) -> Result<Vec<(ObjectId, bool)>> {
-    if missing.is_empty() { return Ok(Vec::new()); }
-    let (mut fetched, mut remaining) = (Vec::new(), missing);
-    let p = pool.clone();
-    peer_batch_blob_rounds(backend, &mut remaining, concurrency, |(id, _)| id.to_hex(),
-        move |chunk, frames| persist_blob_batch(p.clone(), chunk, frames),
-        |(f, m), next| { fetched.extend(f); next.extend(m); }).await?;
-    if !remaining.is_empty() {
-        let (b, p) = (backend.clone(), pool.clone());
-        fetched.extend(fetch_items_concurrent(remaining, concurrency, move |(id, is_private)| {
-            let (b, p) = (b.clone(), p.clone());
-            async move {
-                if let Some(frame) = b.get_blob(id).await? {
-                    run_blocking("put_blob_raw_frame", move || { validate_raw_blob_frame(&frame)?; p.put_blob_raw_frame(&id, &frame, is_private) }).await?;
-                    return Ok(Some((id, is_private)));
-                }
-                Ok(None)
-            }
-        }).await?);
-    }
-    Ok(fetched)
-}
-
-async fn drain_blob_wave(
-    pool: &ObjectPool,
-    backend: &PullBackend,
-    concurrency: usize,
-    initial: Vec<(ObjectId, bool)>,
-    seen: &mut HashSet<ObjectId>,
-    pulled_cnt: &mut usize,
-    skipped_cnt: &mut usize,
-) -> Result<Vec<(ObjectId, bool)>> {
-    let mut wave = Vec::new();
-    let mut all_ready = Vec::new();
-    for (id, priv_flag) in initial {
-        if seen.insert(id) {
-            wave.push((id, priv_flag));
-        }
-    }
-    while !wave.is_empty() {
-        let mut missing = Vec::new();
-        let mut ready = Vec::new();
-        for (id, priv_flag) in wave.drain(..) {
-            if pool.touch_blob_if_present(&id) {
-                *skipped_cnt += 1;
-                ready.push((id, priv_flag));
-            } else {
-                missing.push((id, priv_flag));
+    /// Make `roots` local, and then the blobs that `collect_blob_closure` finds behind them.
+    async fn pull_blobs(&mut self, roots: Vec<(ObjectId, bool)>) -> Result<()> {
+        let mut wave: Vec<_> = roots.into_iter().filter(|(id, _)| self.seen_blobs.insert(*id)).collect();
+        while !wave.is_empty() {
+            let (mut ready, missing): (Vec<_>, Vec<_>) = wave.drain(..).partition(|(id, _)| self.pool.touch_blob_if_present(id));
+            self.count.skipped += ready.len();
+            let fetched = self.fetch_wave(missing).await?;
+            self.count.blobs += fetched.len();
+            ready.extend(fetched);
+            for (id, private) in ready {
+                let mut closure = HashSet::new();
+                let _ = self.pool.collect_blob_closure(&id, &mut closure);
+                wave.extend(closure.into_iter().filter(|c| self.seen_blobs.insert(*c)).map(|c| (c, private)));
             }
         }
-        let fetched = fetch_blob_wave(pool, backend, missing, concurrency).await?;
-        *pulled_cnt += fetched.len();
-        ready.extend(fetched);
+        Ok(())
+    }
 
-        let mut next = Vec::new();
-        for (cur, priv_flag) in ready {
-            all_ready.push((cur, priv_flag));
-            let mut closure = HashSet::new();
-            let _ = pool.collect_blob_closure(&cur, &mut closure);
-            for chunk in closure {
-                if seen.insert(chunk) {
-                    next.push((chunk, priv_flag));
+    /// Make the Git objects `roots` and everything their trees refer to local.
+    async fn pull_git(&mut self, roots: Vec<GitOid>) -> Result<()> {
+        let mut seen = HashSet::new();
+        let mut wave: Vec<GitOid> = roots.into_iter().filter(|o| seen.insert(*o)).collect();
+        while !wave.is_empty() {
+            let p = self.pool.clone();
+            let (missing, mut present): (Vec<_>, Vec<_>) = run_blocking("check local Git objects", move || {
+                p.missing_git_for_transfer(&wave).map(|m| wave.into_iter().partition(|o| m.contains(o)))
+            }).await?;
+            self.count.skipped += present.len();
+            let fetched = self.fetch_wave(missing).await?;
+            self.count.git += fetched.len();
+            present.extend(fetched);
+            wave = Vec::new();
+            for oid in present {
+                if let Ok((GitObjKind::Tree, raw)) = self.pool.get_git_object(&oid)
+                    && let Ok(entries) = decode_git_tree(&raw)
+                {
+                    wave.extend(entries.into_iter().map(|e| e.oid).filter(|o| seen.insert(*o)));
                 }
             }
         }
-        wave = next;
+        Ok(())
     }
-    Ok(all_ready)
 }
 
 /// Pull all missing reachable Git & BLAKE3 objects for a `ProjectMetaSnapshot` using
@@ -1624,109 +1484,49 @@ fn pull_missing_objects_parallel(
     repo: &Repo,
     snap: &ProjectMetaSnapshot,
     eager_cache_blobs: bool,
-    backend: PullBackend,
-) -> Result<(usize, usize, usize)> {
-    let concurrency = sync_concurrency();
-    let pool = repo.pool.clone();
+    backend: ObjectBackend,
+) -> Result<TransferCount> {
     let keys = repo.all_layer_keys().unwrap_or_default();
     let snap = snap.clone();
+    let mut pull = ObjectPull { pool: repo.pool.clone(), backend, concurrency: sync_concurrency(), seen_blobs: HashSet::new(), count: TransferCount::default() };
 
     block_on_net(async move {
-        let (mut pulled_blobs, mut pulled_git, mut skipped) = (0usize, 0usize, 0usize);
+        // 1. Canonical Git objects (`main` and `git`-backed layers -> trees -> blobs).
+        let git_layers = git_backed_layers(&snap.layers);
+        let (git_commits, private_commits): (Vec<_>, Vec<_>) = snap.commits.iter().partition(|c| is_git_commit(c, &git_layers));
+        pull.pull_git(git_commits.iter().flat_map(|c| [&c.oid, &c.tree_id]).filter_map(|hex| GitOid::from_hex(hex).ok()).collect()).await?;
 
-        let mut git_layers: HashSet<String> = snap
-            .layers
-            .iter()
-            .filter(|l| l.visibility.is_git_backed())
-            .map(|l| l.name.clone())
-            .collect();
-        git_layers.insert("main".to_string());
+        // 2. Private layer commits & trees, then the files of the trees that a local key opens.
+        let sealed = |hex: &str| ObjectId::from_hex(hex).ok().map(|id| (id, true));
+        pull.pull_blobs(private_commits.iter().flat_map(|c| [&c.oid, &c.tree_id]).filter_map(|hex| sealed(hex)).collect()).await?;
+        let private_files = private_commits.iter().filter_map(|c| Some((c, ObjectId::from_hex(&c.tree_id).ok()?)))
+            .flat_map(|(c, tree)| private_tree_blobs(&pull.pool, &keys, &c.layer, &tree)).map(|id| (id, true)).collect();
+        pull.pull_blobs(private_files).await?;
 
-        // 1. Wave-parallel BFS over canonical Git objects (`main` and `git`-backed layers -> trees -> blobs).
-        let (mut git_seen, mut git_wave) = (HashSet::new(), Vec::new());
-        for c in &snap.commits {
-            if git_layers.contains(&c.layer) || c.oid.len() == 40 {
-                for raw in [&c.oid, &c.tree_id] {
-                    if let Ok(o) = GitOid::from_hex(raw) && git_seen.insert(o) { git_wave.push(o); }
-                }
-            }
-        }
-        while !git_wave.is_empty() {
-            let (wave, p) = (std::mem::take(&mut git_wave), pool.clone());
-            let (missing, mut present): (Vec<_>, Vec<_>) = tokio::task::spawn_blocking(move || {
-                p.missing_git_for_transfer(&wave).map(|m| wave.into_iter().partition(|o| m.contains(o)))
-            }).await.context("check local Git objects")??;
-            skipped += present.len();
-            let fetched = fetch_git_wave(&pool, &backend, missing, concurrency).await?;
-            pulled_git += fetched.len();
-            present.extend(fetched);
-            for oid in present {
-                if let Ok((GitObjKind::Tree, raw)) = pool.get_git_object(&oid)
-                    && let Ok(entries) = decode_git_tree(&raw)
-                {
-                    git_wave.extend(entries.into_iter().map(|e| e.oid).filter(|o| git_seen.insert(*o)));
-                }
-            }
-        }
+        // 3. Attachment blobs
+        let public = |hex: &String| ObjectId::from_hex(hex).ok().map(|id| (id, false));
+        pull.pull_blobs(snap.attachments.iter().flat_map(|a| &a.blobs).filter_map(public).collect()).await?;
 
-        let mut blob_seen = HashSet::new();
-
-        // 2. Private layer commits & trees (wave-parallel)
-        let (mut priv_roots, mut priv_trees) = (Vec::new(), Vec::new());
-        for c in snap.commits.iter().filter(|c| !git_layers.contains(&c.layer) && c.oid.len() != 40) {
-            if let Ok(co) = ObjectId::from_hex(&c.oid) { priv_roots.push((co, true)); }
-            if let Ok(to) = ObjectId::from_hex(&c.tree_id) {
-                priv_roots.push((to, true));
-                priv_trees.push((c.layer.clone(), to));
-            }
-        }
-        drain_blob_wave(&pool, &backend, concurrency, priv_roots, &mut blob_seen, &mut pulled_blobs, &mut skipped).await?;
-
-        let mut priv_file_blobs = Vec::new();
-        for (layer, to) in priv_trees {
-            if let Some(ks) = keys.get(&layer)
-                && let Some(raw) = ks.iter().find_map(|k| pool.get_private_object(k, &layer, "tree", &to).ok())
-                && let Ok(tree) = Tree::decode(&raw)
-            {
-                priv_file_blobs.extend(tree.entries.values().filter_map(|e| e.object_id).map(|bid| (bid, true)));
-            }
-        }
-        drain_blob_wave(&pool, &backend, concurrency, priv_file_blobs, &mut blob_seen, &mut pulled_blobs, &mut skipped).await?;
-
-        // 3. Attachment blobs (wave-parallel)
-        let att_blobs: Vec<_> = snap.attachments.iter().flat_map(|a| &a.blobs).filter_map(|b| ObjectId::from_hex(b).ok()).map(|id| (id, false)).collect();
-        drain_blob_wave(&pool, &backend, concurrency, att_blobs, &mut blob_seen, &mut pulled_blobs, &mut skipped).await?;
-
-        // 4. Warm cache trees (wave-parallel BFS across subtrees AND all file/chunk blobs!)
+        // 4. Warm cache trees (BFS across subtrees), then all their files and 1 MiB CHK1 chunks at once.
         if eager_cache_blobs {
             let mut seen_trees = HashSet::new();
-            let mut tree_wave: Vec<_> = snap.cache_entries.iter().filter_map(|ce| ObjectId::from_hex(&ce.tree_id).ok()).filter(|tid| seen_trees.insert(*tid)).collect();
+            let mut tree_wave: Vec<_> = snap.cache_entries.iter().filter_map(|ce| public(&ce.tree_id)).filter(|(tid, _)| seen_trees.insert(*tid)).collect();
             let mut file_blobs = Vec::new();
             while !tree_wave.is_empty() {
-                let batch: Vec<_> = tree_wave.iter().map(|&t| (t, false)).collect();
-                drain_blob_wave(&pool, &backend, concurrency, batch, &mut blob_seen, &mut pulled_blobs, &mut skipped).await?;
-                let mut next_trees = Vec::new();
-                for tid in tree_wave.drain(..) {
-                    if let Ok(raw) = pool.get_blob(&tid) && let Ok(tree) = Tree::decode(&raw) {
-                        for e in tree.entries.values() {
-                            if let Some(sub) = e.object_id {
-                                if e.kind == EntryKind::Dir {
-                                    if seen_trees.insert(sub) { next_trees.push(sub); }
-                                } else {
-                                    file_blobs.push((sub, false));
-                                }
-                            }
-                        }
+                pull.pull_blobs(tree_wave.clone()).await?;
+                for (tid, _) in std::mem::take(&mut tree_wave) {
+                    let Some(tree) = pull.pool.get_blob(&tid).ok().and_then(|raw| Tree::decode(&raw).ok()) else { continue };
+                    for e in tree.entries.values() {
+                        let Some(sub) = e.object_id else { continue };
+                        if e.kind != EntryKind::Dir { file_blobs.push((sub, false)); }
+                        else if seen_trees.insert(sub) { tree_wave.push((sub, false)); }
                     }
                 }
-                tree_wave = next_trees;
             }
-            // Fetch ALL cache file blobs (and their 1 MiB CHK1 chunks) concurrently!
-            file_blobs.extend(snap.action_cache.iter().filter_map(|ac| ObjectId::from_hex(&ac.object_id).ok()).map(|oid| (oid, false)));
-            drain_blob_wave(&pool, &backend, concurrency, file_blobs, &mut blob_seen, &mut pulled_blobs, &mut skipped).await?;
+            file_blobs.extend(snap.action_cache.iter().filter_map(|ac| public(&ac.object_id)));
+            pull.pull_blobs(file_blobs).await?;
         }
-
-        Ok((pulled_blobs, pulled_git, skipped))
+        Ok(pull.count)
     })
 }
 
@@ -1987,106 +1787,61 @@ struct StreamFileDest {
     mtime: Option<SystemTime>,
 }
 
-fn apply_stream_file_meta(f: &fs::File, dest: &StreamFileDest) -> Result<()> {
+fn write_streamed_file(dest: &StreamFileDest, parts: &[&[u8]]) -> Result<()> {
+    let mut f = fs::File::create(&dest.path).with_context(|| format!("create {}", dest.path.display()))?;
+    for part in parts { f.write_all(part).with_context(|| format!("write {}", dest.path.display()))?; }
     #[cfg(unix)]
     {
         let perm = if dest.mode != 0 { dest.mode & 0o777 } else { 0o644 };
         let _ = f.set_permissions(fs::Permissions::from_mode(perm));
     }
     if let Some(time) = dest.mtime {
-        layr_objects::fsutil::set_mtime(f, time).with_context(|| format!("set mtime of {}", dest.path.display()))?;
+        layr_objects::fsutil::set_mtime(&f, time).with_context(|| format!("set mtime of {}", dest.path.display()))?;
     }
     Ok(())
 }
 
-fn write_streamed_file(dest: &StreamFileDest, bytes: &[u8]) -> Result<()> {
-    let mut f = fs::File::create(&dest.path).with_context(|| format!("create {}", dest.path.display()))?;
-    f.write_all(bytes).with_context(|| format!("write {}", dest.path.display()))?;
-    apply_stream_file_meta(&f, dest)
+/// Files of a streamed cache restore by content, and the restore's running totals.
+struct StreamSink {
+    dests: HashMap<ObjectId, Vec<StreamFileDest>>,
+    bytes_written: AtomicU64,
+    blobs_fetched: AtomicUsize,
 }
 
-fn decode_and_write_streamed_blob(
-    id: ObjectId,
-    frame: &[u8],
-    dest_map: &HashMap<ObjectId, Vec<StreamFileDest>>,
-    bytes_written: &AtomicU64,
-    blobs_fetched: &AtomicUsize,
-) -> Result<Option<ChunkManifest>> {
-    validate_raw_blob_frame(frame)?;
-    match decode_and_verify_blob_frame(&id, frame)? {
-        DecodedBlobFrame::Raw(payload) => {
-            if let Some(dests) = dest_map.get(&id) {
-                for dest in dests {
-                    write_streamed_file(dest, &payload)?;
-                    bytes_written.fetch_add(payload.len() as u64, Ordering::Relaxed);
-                }
-            }
-            blobs_fetched.fetch_add(1, Ordering::Relaxed);
-            Ok(None)
+impl StreamSink {
+    fn write_files(&self, id: &ObjectId, parts: &[&[u8]]) -> Result<()> {
+        for dest in self.dests.get(id).into_iter().flatten() {
+            write_streamed_file(dest, parts)?;
+            self.bytes_written.fetch_add(parts.iter().map(|p| p.len() as u64).sum(), Ordering::Relaxed);
         }
-        DecodedBlobFrame::Chunked(manifest) => {
-            blobs_fetched.fetch_add(1, Ordering::Relaxed);
-            Ok(Some(manifest))
-        }
+        Ok(())
+    }
+
+    /// Verify a downloaded frame and write its files. The manifest of a chunked blob is returned instead.
+    fn write_blob(&self, id: ObjectId, frame: &[u8]) -> Result<Option<(ObjectId, ChunkManifest)>> {
+        validate_raw_blob_frame(frame)?;
+        let chunked = match decode_and_verify_blob_frame(&id, frame)? {
+            DecodedBlobFrame::Raw(payload) => { self.write_files(&id, &[&payload])?; None }
+            DecodedBlobFrame::Chunked(manifest) => Some((id, manifest)),
+        };
+        self.blobs_fetched.fetch_add(1, Ordering::Relaxed);
+        Ok(chunked)
     }
 }
 
-async fn fetch_raw_blob_frames(backend: &PullBackend, ids: Vec<ObjectId>, concurrency: usize) -> Result<HashMap<ObjectId, Vec<u8>>> {
-    let mut out: HashMap<ObjectId, Vec<u8>> = HashMap::with_capacity(ids.len());
-    if ids.is_empty() { return Ok(out); }
-    let mut remaining = ids;
-    peer_batch_blob_rounds(backend, &mut remaining, concurrency, ObjectId::to_hex,
-        |chunk, frames| async move {
-            let mut valid = Vec::with_capacity(frames.len());
-            for (kind, id_hex, frame) in frames {
-                if kind == BATCH_KIND_BLOB && let Ok(id) = ObjectId::from_hex(&id_hex) {
-                    validate_raw_blob_frame(&frame)?;
-                    valid.push((id, frame));
-                }
-            }
-            Ok((chunk, valid))
-        },
-        |(chunk, valid), next| {
-            let mut got = HashSet::with_capacity(valid.len());
-            for (id, frame) in valid { got.insert(id); out.insert(id, frame); }
-            next.extend(chunk.into_iter().filter(|id| !got.contains(id)));
-        }).await?;
-    if !remaining.is_empty() {
-        let b = backend.clone();
-        for (id, frame_opt) in run_concurrent(remaining, concurrency, move |id| {
-            let b = b.clone();
-            async move { Ok((id, b.get_blob(id).await?)) }
-        }).await? {
-            if let Some(frame) = frame_opt {
-                validate_raw_blob_frame(&frame)?;
-                out.insert(id, frame);
-            }
-        }
-    }
+/// Download raw blob frames into memory. Each id is requested once; absent blobs are left out.
+async fn fetch_raw_blob_frames(backend: &ObjectBackend, ids: Vec<ObjectId>, concurrency: usize) -> Result<HashMap<ObjectId, Vec<u8>>> {
+    let mut seen = HashSet::with_capacity(ids.len());
+    let mut remaining: Vec<ObjectId> = ids.into_iter().filter(|id| seen.insert(*id)).collect();
+    let mut out: HashMap<ObjectId, Vec<u8>> = HashMap::with_capacity(remaining.len());
+    peer_batch_rounds(backend, &mut remaining, concurrency, |frames| async move { Ok(frames) }, |frames| out.extend(frames)).await?;
+    let b = backend.clone();
+    out.extend(fetch_items_concurrent(remaining, concurrency, move |id: ObjectId| {
+        let b = b.clone();
+        async move { Ok(b.get(id.wire()).await?.map(|frame| (id, frame))) }
+    }).await?);
+    out.values().try_for_each(|frame| validate_raw_blob_frame(frame))?;
     Ok(out)
-}
-
-async fn stream_write_blob_batch(
-    chunk: Vec<ObjectId>, frames: Vec<(u8, String, Vec<u8>)>, dest_map: Arc<HashMap<ObjectId, Vec<StreamFileDest>>>,
-    bytes_written: Arc<AtomicU64>, blobs_fetched: Arc<AtomicUsize>,
-) -> Result<(Vec<ObjectId>, Vec<(ObjectId, ChunkManifest)>)> {
-    run_blocking("stream_write_blob_batch", move || {
-        let parsed: Vec<(ObjectId, Vec<u8>)> = frames.into_iter()
-            .filter_map(|(k, hex, f)| (k == BATCH_KIND_BLOB).then(|| ObjectId::from_hex(&hex).ok().map(|id| (id, f))).flatten())
-            .collect();
-        let results: Vec<(ObjectId, Option<ChunkManifest>)> = parsed.into_par_iter()
-            .map(|(id, frame)| Ok((id, decode_and_write_streamed_blob(id, &frame, &dest_map, &bytes_written, &blobs_fetched)?)))
-            .collect::<Result<_>>()?;
-        let got: HashSet<ObjectId> = results.iter().map(|(id, _)| *id).collect();
-        let chunked = results.into_iter().filter_map(|(id, m)| m.map(|man| (id, man))).collect();
-        Ok((chunk.into_iter().filter(|id| !got.contains(id)).collect(), chunked))
-    }).await
-}
-
-fn dedup_object_ids(ids: impl IntoIterator<Item = ObjectId>) -> Vec<ObjectId> {
-    let iter = ids.into_iter();
-    let mut seen = HashSet::with_capacity(iter.size_hint().0);
-    iter.filter(|id| seen.insert(*id)).collect()
 }
 
 fn decode_raw_chunk(cid: &ObjectId, frame: &[u8], owner: &ObjectId) -> Result<Vec<u8>> {
@@ -2127,10 +1882,10 @@ pub fn stream_fetch_and_warm_cache(
     transport.ensure_serves_project(remote_url, project)?;
     if transport.is_git() { bail!("git:// remotes do not store build caches"); }
     let transport_label = transport.label().to_string();
-    let backend = PullBackend::connect(&transport, cfg.peer, auth_token)?;
+    let backend = ObjectBackend::connect(&transport, cfg.peer, auth_token)?;
     let snap = match &backend {
-        PullBackend::Peer(c) => c.get_project_meta_blocking(project, None, true)?,
-        PullBackend::S3(s) => match s.get_project_meta(project)? {
+        ObjectBackend::Peer(c) => c.get_project_meta_blocking(project, None, true)?,
+        ObjectBackend::S3(s) => match s.get_project_meta(project)? {
             Some(snap) => snap,
             None => return Ok(StreamWarmReport::cold(target_dir, "s3", t_total.elapsed().as_millis() as u64)),
         },
@@ -2163,18 +1918,19 @@ pub fn stream_fetch_and_warm_cache(
     let tmp_dir = parent.join(format!(".tmp-layr-stream-{}-{}-{}", root_tree_id.short(), std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()));
     fs::create_dir_all(&tmp_dir)?;
 
-    let (concurrency, t_fetch, bytes_written, blobs_fetched) = (sync_concurrency(), Instant::now(), Arc::new(AtomicU64::new(0)), Arc::new(AtomicUsize::new(0)));
-    let stream_res: Result<()> = block_on_net({
-        let (backend, tmp_dir, bytes_written, blobs_fetched) = (backend.clone(), tmp_dir.clone(), bytes_written.clone(), blobs_fetched.clone());
+    let (concurrency, t_fetch) = (sync_concurrency(), Instant::now());
+    let stream_res: Result<(usize, u64)> = block_on_net({
+        let tmp_dir = tmp_dir.clone();
         async move {
+            let mut blobs_fetched = 0usize;
             let mut pending_dirs = vec![(root_tree_id, tmp_dir.clone())];
             let mut dirs_to_create: Vec<(PathBuf, Option<SystemTime>)> = Vec::new();
             let mut symlinks: Vec<(PathBuf, String, Option<SystemTime>)> = Vec::new();
             let mut file_dests: HashMap<ObjectId, Vec<StreamFileDest>> = HashMap::new();
             while !pending_dirs.is_empty() {
                 let wave = std::mem::take(&mut pending_dirs);
-                let frames = fetch_raw_blob_frames(&backend, dedup_object_ids(wave.iter().map(|(id, _)| *id)), concurrency).await?;
-                blobs_fetched.fetch_add(frames.len(), Ordering::Relaxed);
+                let frames = fetch_raw_blob_frames(&backend, wave.iter().map(|(id, _)| *id).collect(), concurrency).await?;
+                blobs_fetched += frames.len();
                 for (tid, dir_path) in wave {
                     let frame = frames.get(&tid).ok_or_else(|| anyhow!("missing cache tree blob {tid} on remote"))?;
                     let tree_bytes = match decode_and_verify_blob_frame(&tid, frame)? {
@@ -2208,49 +1964,45 @@ pub fn stream_fetch_and_warm_cache(
                 std::os::unix::fs::symlink(link_target, link_path)?;
                 if let Some(time) = time { layr_objects::fsutil::set_link_mtime(link_path, *time).with_context(|| format!("set mtime of {}", link_path.display()))?; }
             }
-            let (mut remaining_ids, dest_map, mut chunked_files): (Vec<ObjectId>, _, Vec<(ObjectId, ChunkManifest)>) = (file_dests.keys().copied().collect(), Arc::new(file_dests), Vec::new());
-            let (dm, bw, bf) = (dest_map.clone(), bytes_written.clone(), blobs_fetched.clone());
-            peer_batch_blob_rounds(&backend, &mut remaining_ids, concurrency, ObjectId::to_hex,
-                move |chunk, frames| stream_write_blob_batch(chunk, frames, dm.clone(), bw.clone(), bf.clone()),
-                |(missing, ch), next| { next.extend(missing); chunked_files.extend(ch); }).await?;
-            if !remaining_ids.is_empty() {
-                let (b, dm, bw, bf) = (backend.clone(), dest_map.clone(), bytes_written.clone(), blobs_fetched.clone());
-                chunked_files.extend(fetch_items_concurrent(remaining_ids, concurrency, move |id| {
-                    let (b, dm, bw, bf) = (b.clone(), dm.clone(), bw.clone(), bf.clone());
-                    async move {
-                        let frame = b.get_blob(id).await?.ok_or_else(|| anyhow!("missing cache file blob {id} on remote"))?;
-                        run_blocking("stream individual blob", move || Ok(decode_and_write_streamed_blob(id, &frame, &dm, &bw, &bf)?.map(|m| (id, m)))).await
-                    }
-                }).await?);
-            }
+            let mut remaining_ids: Vec<ObjectId> = file_dests.keys().copied().collect();
+            let sink = Arc::new(StreamSink { dests: file_dests, bytes_written: AtomicU64::new(0), blobs_fetched: AtomicUsize::new(blobs_fetched) });
+            let (mut chunked_files, s) = (Vec::new(), sink.clone());
+            peer_batch_rounds(&backend, &mut remaining_ids, concurrency, move |frames: Vec<(ObjectId, Vec<u8>)>| {
+                let s = s.clone();
+                run_blocking("stream blob batch", move || {
+                    frames.into_par_iter().filter_map(|(id, frame)| s.write_blob(id, &frame).transpose()).collect::<Result<Vec<_>>>()
+                })
+            }, |chunked| chunked_files.extend(chunked)).await?;
+            let (b, s) = (backend.clone(), sink.clone());
+            chunked_files.extend(fetch_items_concurrent(remaining_ids, concurrency, move |id: ObjectId| {
+                let (b, s) = (b.clone(), s.clone());
+                async move {
+                    let frame = b.get(id.wire()).await?.ok_or_else(|| anyhow!("missing cache file blob {id} on remote"))?;
+                    run_blocking("stream individual blob", move || s.write_blob(id, &frame)).await
+                }
+            }).await?);
             for (file_oid, manifest) in chunked_files {
-                let chunk_frames = fetch_raw_blob_frames(&backend, dedup_object_ids(manifest.chunks.iter().copied()), concurrency).await?;
-                blobs_fetched.fetch_add(chunk_frames.len(), Ordering::Relaxed);
-                let (dm, bw) = (dest_map.clone(), bytes_written.clone());
+                let chunk_frames = fetch_raw_blob_frames(&backend, manifest.chunks.clone(), concurrency).await?;
+                sink.blobs_fetched.fetch_add(chunk_frames.len(), Ordering::Relaxed);
+                let s = sink.clone();
                 run_blocking("assemble chunked file", move || {
                     let pairs: Vec<_> = chunk_frames.into_iter().collect();
                     let decoded: HashMap<ObjectId, Vec<u8>> = pairs.into_par_iter()
                         .map(|(cid, frame)| Ok((cid, decode_raw_chunk(&cid, &frame, &file_oid)?))).collect::<Result<_>>()?;
-                    for dest in dm.get(&file_oid).into_iter().flatten() {
-                        let mut f = fs::File::create(&dest.path).with_context(|| format!("create {}", dest.path.display()))?;
-                        for cid in &manifest.chunks {
-                            let part = decoded.get(cid).ok_or_else(|| anyhow!("missing chunk {cid} for file {file_oid}"))?;
-                            f.write_all(part)?;
-                            bw.fetch_add(part.len() as u64, Ordering::Relaxed);
-                        }
-                        apply_stream_file_meta(&f, dest)?;
-                    }
-                    Ok(())
+                    let parts: Vec<&[u8]> = manifest.chunks.iter()
+                        .map(|cid| decoded.get(cid).map(Vec::as_slice).ok_or_else(|| anyhow!("missing chunk {cid} for file {file_oid}")))
+                        .collect::<Result<_>>()?;
+                    s.write_files(&file_oid, &parts)
                 }).await?;
             }
             for (d, time) in dirs_to_create.iter().rev() {
                 if let Some(time) = time { layr_objects::fsutil::set_mtime(&fs::File::open(d)?, *time).with_context(|| format!("set mtime of {}", d.display()))?; }
             }
-            Ok(())
+            Ok((sink.blobs_fetched.load(Ordering::Relaxed), sink.bytes_written.load(Ordering::Relaxed)))
         }
     });
 
-    if let Err(err) = stream_res { let _ = fs::remove_dir_all(&tmp_dir); return Err(err); }
+    let (blobs_fetched, bytes_written) = stream_res.inspect_err(|_| { let _ = fs::remove_dir_all(&tmp_dir); })?;
     let fetch_and_unpack_ms = t_fetch.elapsed().as_millis() as u64;
 
     let t_reloc = Instant::now();
@@ -2263,8 +2015,7 @@ pub fn stream_fetch_and_warm_cache(
     };
     Ok(StreamWarmReport {
         warm_hit, exact_hit, cold_fallback, inherited_from, cache_dir: target_dir,
-        blobs_fetched: blobs_fetched.load(Ordering::Relaxed), bytes_written: bytes_written.load(Ordering::Relaxed),
-        fetch_and_unpack_ms, relocate_ms: t_reloc.elapsed().as_millis() as u64,
+        blobs_fetched, bytes_written, fetch_and_unpack_ms, relocate_ms: t_reloc.elapsed().as_millis() as u64,
         total_ms: t_total.elapsed().as_millis() as u64, transport: transport_label, diagnostic,
     })
 }
@@ -2382,5 +2133,131 @@ mod git_url_tests {
         super::prune_meta_snapshot_caches(&mut base, 1);
         assert_eq!(base.cache_entries.len(), 1);
         assert_eq!(base.cache_entries[0].commit_oid, "c1");
+    }
+}
+
+/// A client of a throwaway HTTP/1.1 peer that answers each `"<METHOD> <path>"` and body with `respond`.
+#[cfg(test)]
+pub(crate) fn mock_peer(respond: impl Fn(&str, &[u8]) -> (u16, Vec<u8>) + Send + Sync + 'static) -> Arc<PeerClient> {
+    use std::io::{BufRead as _, BufReader, Read as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let respond = Arc::new(respond);
+    std::thread::spawn(move || for stream in listener.incoming().flatten() {
+        let respond = respond.clone();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stream);
+            let (mut request, mut len) = (String::new(), 0usize);
+            reader.read_line(&mut request).unwrap();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() { break; }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") { len = n.trim().parse().unwrap(); }
+            }
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body).unwrap();
+            let (status, reply) = respond(request.rsplit_once(' ').map_or("", |(line, _)| line), &body);
+            let mut stream = reader.into_inner();
+            let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len());
+            let _ = stream.write_all(&reply);
+        });
+    });
+    Arc::new(PeerClient::new(url, layr_core::LocalPeerConfig::generate("mock")).unwrap())
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+    use crate::protocol::encode_batch_frames;
+
+    fn scratch_pool(tag: &str) -> (PathBuf, ObjectPool) {
+        let dir = std::env::temp_dir().join(format!("layr-transfer-{tag}-{}", rand::random::<u64>()));
+        let pool = ObjectPool::open(&dir).unwrap();
+        (dir, pool)
+    }
+
+    /// The id of a blob that no pool holds; it sorts before every real hash.
+    fn absent(n: u16) -> ObjectId {
+        let mut id = [0u8; 32];
+        id[30..].copy_from_slice(&n.to_be_bytes());
+        ObjectId(id)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_oversized_blob_is_kept_as_an_id_and_does_not_probe_the_peer() {
+        let (dir, pool) = scratch_pool("oversized");
+        // Incompressible, so the stored frame is as large as the payload.
+        let mut payload = vec![0u8; BATCH_PUT_SINGLE_ITEM_LIMIT + 1];
+        blake3::Hasher::new().finalize_xof().fill(&mut payload);
+        let big = pool.put_raw_chunk(&payload).unwrap();
+        let small = pool.put_blob(b"small").unwrap();
+        let objects = vec![absent(1).wire(), big.wire(), small.wire()];
+
+        let (batches, oversized) = load_put_batches(pool.clone(), objects).await.unwrap();
+        assert_eq!(oversized, [big.wire()]);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].0, [small.wire()]);
+        assert_eq!(batches[0].1.len(), 1);
+
+        let peer = mock_peer(|request, _| panic!("unexpected request {request}"));
+        let push = push_chunk(peer, pool, vec![absent(1).wire(), big.wire()]).await.unwrap();
+        assert_eq!((push.batch_supported, push.pushed, push.singles), (None, vec![], vec![big.wire()]));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chunk_without_batches_does_not_hide_that_the_peer_lacks_batch_put() {
+        let (dir, pool) = scratch_pool("legacy");
+        let held: Vec<ObjectId> = (0..600).map(|n| pool.put_blob(format!("blob-{n}").as_bytes()).unwrap()).collect();
+        // The first chunk has only objects that the local pool lost.
+        let blobs: BTreeMap<ObjectId, bool> = (0..BATCH_PUT_MAX_ITEMS as u16).map(absent).chain(held).map(|id| (id, false)).collect();
+        let (batch_puts, puts) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (b, p) = (batch_puts.clone(), puts.clone());
+        let peer = mock_peer(move |request, body| match request {
+            "POST /v2/objects/has" => {
+                let asked: serde_json::Value = serde_json::from_slice(body).unwrap();
+                (200, serde_json::json!({ "have_blobs": [], "missing_blobs": asked["blobs"], "have_git": [], "missing_git": [] }).to_string().into_bytes())
+            }
+            "POST /v2/objects/batch-put" => { b.fetch_add(1, Ordering::Relaxed); (404, Vec::new()) }
+            _ => { p.fetch_add(1, Ordering::Relaxed); (200, b"{}".to_vec()) }
+        });
+        let count = push_objects_peer(pool, peer, blobs, BTreeSet::new()).await.unwrap();
+        assert_eq!((count.blobs, puts.load(Ordering::Relaxed)), (600, 600));
+        assert_eq!(batch_puts.load(Ordering::Relaxed), 1, "one probe answers for every later chunk");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ids_that_a_peer_repeats_across_pages_are_uploaded_once() {
+        let blobs: BTreeMap<ObjectId, bool> = (0..HAS_OBJECTS_BATCH_SIZE as u16 + 4).map(|n| (absent(n), n == 0)).collect();
+        let git = BTreeSet::from([GitOid([7; 20])]);
+        let mut echoed: Vec<String> = blobs.keys().map(ObjectId::to_hex).collect();
+        echoed.extend([absent(1).to_hex().to_uppercase(), ObjectId([9; 32]).to_hex()]);
+        let oid = GitOid([7; 20]).to_hex();
+        let reply = serde_json::json!({ "have_blobs": [], "missing_blobs": echoed, "have_git": [], "missing_git": [oid, oid] }).to_string();
+        let peer = mock_peer(move |_, _| (200, reply.clone().into_bytes()));
+        let (missing, _) = missing_on_peer(&peer, &blobs, &git).await.unwrap();
+        let offered: Vec<WireObject> = blobs.into_iter().map(WireId::wire).chain(git.into_iter().map(WireId::wire)).collect();
+        assert_eq!(missing, offered);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn batch_get_matches_typed_ids_and_leaves_out_wrong_kinds() {
+        let (upper, private, wrong_blob) = (ObjectId([0xab; 32]).wire(), WireObject::Blob(ObjectId([0xcd; 32]), true), ObjectId([0xef; 32]).wire());
+        let (git, wrong_git) = (GitOid([0xaa; 20]).wire(), GitOid([0xbb; 20]).wire());
+        let reply = encode_batch_frames(&[
+            (BATCH_KIND_BLOB, upper.hex().to_uppercase(), b"upper".to_vec()),
+            (BATCH_KIND_BLOB, private.hex(), b"private".to_vec()),
+            (BATCH_KIND_GIT, wrong_blob.hex(), b"x".to_vec()),
+            (BATCH_KIND_GIT, git.hex(), b"git".to_vec()),
+            (BATCH_KIND_BLOB, wrong_git.hex(), b"x".to_vec()),
+            (9, upper.hex(), b"unknown kind".to_vec()),
+        ]);
+        let peer = mock_peer(move |_, _| (200, reply.clone()));
+        let chunk = vec![upper, private, wrong_blob, git, wrong_git];
+        let (received, left_out) = batch_get_chunk(peer, chunk, |frames| async move { Ok(frames) }).await.unwrap();
+        assert_eq!(received.unwrap(), [(upper, b"upper".to_vec()), (private, b"private".to_vec()), (git, b"git".to_vec())]);
+        assert_eq!(left_out, [wrong_blob, wrong_git]);
     }
 }

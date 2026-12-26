@@ -42,6 +42,16 @@ pub struct HostStateFile {
     pub started_at: i64,
 }
 
+impl HostStateFile {
+    pub fn for_this_process(listen_addr: String, control_addr: String, vfs_backend: String) -> Self {
+        Self {
+            predecessor: None, version: Some(env!("CARGO_PKG_VERSION").to_owned()), autoupdate_interval_secs: None,
+            recovery_errors: Default::default(), pid: std::process::id(), listen_addr, control_addr, vfs_backend,
+            uring_available: fuse_uring_available(), started_at: layr_core::now_unix(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MountLineRequest {
     pub project: String,
@@ -667,6 +677,14 @@ fn blocking_client() -> Result<reqwest::blocking::Client> {
         .build()?)
 }
 
+fn host_post(st: &HostStateFile, path: &str) -> Result<reqwest::blocking::RequestBuilder> {
+    Ok(blocking_client()?.post(format!("http://{}{path}", st.control_addr)))
+}
+
+fn has_loopback_control(st: &HostStateFile) -> bool {
+    st.control_addr.parse::<std::net::SocketAddr>().is_ok_and(|a| a.ip().is_loopback())
+}
+
 fn line_owner(home: &Path, project: &str, line: &str) -> Option<HostStateFile> {
     let mut st = load_host_state(home)?;
     if let Some(old) = st.predecessor.take()
@@ -682,16 +700,8 @@ pub fn host_health(home: &Path) -> Option<HostHealthResponse> {
 }
 
 pub fn health_at(st: &HostStateFile) -> Option<HostHealthResponse> {
-    let addr: std::net::SocketAddr = st.control_addr.parse().ok()?;
-    if !addr.ip().is_loopback() { return None; }
-    let cli = blocking_client().ok()?;
-    let url = format!("http://{}/_host/health", st.control_addr);
-    let resp = cli.get(url).send().ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let h: HostHealthResponse = resp.json().ok()?;
-    (h.pid == st.pid).then_some(h)
+    if !has_loopback_control(st) { return None; }
+    host_get_json(st, "/_host/health").filter(|h: &HostHealthResponse| h.pid == st.pid)
 }
 
 #[cfg(unix)]
@@ -699,14 +709,16 @@ fn fskit_sock_path(home: &Path, project: &str) -> PathBuf {
     home.join("projects").join(project).join("layrfs2.sock")
 }
 
+/// The project's FSKit control socket, when its volume (or a leftover of it) left one.
 #[cfg(unix)]
-pub fn fskit_control_exists(sock: &Path) -> bool {
-    sock.exists() || sock.with_extension("ctl").exists()
+pub fn fskit_control(home: &Path, project: &str) -> Option<PathBuf> {
+    let sock = fskit_sock_path(home, project);
+    (sock.exists() || sock.with_extension("ctl").exists()).then_some(sock)
 }
 
 pub fn has_live_vfs_control(home: &Path, project: &str) -> bool {
     #[cfg(unix)]
-    if fskit_control_exists(&fskit_sock_path(home, project)) {
+    if fskit_control(home, project).is_some() {
         return true;
     }
     load_host_state(home).is_some_and(|st| st.vfs_backend.starts_with("linux-fuse3"))
@@ -740,16 +752,6 @@ fn unix_http_status_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     let (status_code, raw_body) = unix_http_raw(sock, method, path_and_query, &payload)?;
     let parsed = (200..300).contains(&status_code).then(|| serde_json::from_slice(&raw_body).ok()).flatten();
     Some((status_code, parsed))
-}
-
-#[cfg(unix)]
-fn unix_http_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
-    sock: &Path,
-    method: &str,
-    path_and_query: &str,
-    body: Option<&Req>,
-) -> Option<Resp> {
-    unix_http_status_json(sock, method, path_and_query, body).and_then(|(_, v)| v)
 }
 
 /// The daemon can run on a Mac without any mounted FSKit volume. Only use
@@ -824,9 +826,7 @@ pub fn mount_fskit(home: &Path, req: &mut MountLineRequest, source: Option<&str>
 pub fn host_try_mount_line(home: &Path, req: &MountLineRequest) -> Result<bool> {
     let Some(st) = load_host_state(home) else { return Ok(false); };
     if !st.vfs_backend.starts_with("linux-fuse3") { return Ok(false); }
-    let cli = blocking_client()?;
-    let url = format!("http://{}/_host/mount", st.control_addr);
-    let resp = cli.post(url).json(req).send()?;
+    let resp = host_post(&st, "/_host/mount")?.json(req).send()?;
     if !resp.status().is_success() {
         let body = resp.text().unwrap_or_default();
         bail!("host mount failed: {body}");
@@ -880,8 +880,7 @@ fn reconcile_timeout_health(
 pub fn host_unmount_checked(home: &Path, project: &str, line_name: &str, expected_token: Option<&str>) -> Result<Detach> {
     #[cfg(unix)]
     {
-        let sock = fskit_sock_path(home, project);
-        if fskit_control_exists(&sock) {
+        if let Some(sock) = fskit_control(home, project) {
             let body = serde_json::json!({ "line_name": line_name, "expected_token": expected_token });
             return match unix_http_status_json::<_, serde_json::Value>(&sock, "POST", "/_host/remove-line", Some(&body)) {
                 Some((code, v)) => map_detach_reply(line_name, code, v.as_ref()),
@@ -902,27 +901,17 @@ pub fn host_unmount_checked(home: &Path, project: &str, line_name: &str, expecte
     let Some(health) = health_at(&st) else {
         return Ok(Detach::Absent);
     };
+    let request = host_post(&st, "/_host/unmount")?.json(&UnmountLineRequest {
+        project: project.to_string(), line_name: line_name.to_string(), expected_token: expected_token.map(ToOwned::to_owned),
+    });
     if !health.checked_unmount {
         if expected_token.is_some() {
             bail!("running layr host does not support checked unmount; restart `layr host` or pass --force");
         }
         // Preserve legacy forced-close semantics against an older host (500 on absent line).
-        let resp = blocking_client()?.post(format!("http://{}/_host/unmount", st.control_addr))
-            .json(&UnmountLineRequest { project: project.to_string(), line_name: line_name.to_string(), expected_token: None })
-            .send();
-        return Ok(if resp.is_ok_and(|r| r.status().is_success()) { Detach::Unchecked } else { Detach::Absent });
+        return Ok(if request.send().is_ok_and(|r| r.status().is_success()) { Detach::Unchecked } else { Detach::Absent });
     }
-    let cli = blocking_client()?;
-    let url = format!("http://{}/_host/unmount", st.control_addr);
-    let resp = match cli
-        .post(url)
-        .json(&UnmountLineRequest {
-            project: project.to_string(),
-            line_name: line_name.to_string(),
-            expected_token: expected_token.map(ToOwned::to_owned),
-        })
-        .send()
-    {
+    let resp = match request.send() {
         Ok(r) => r,
         Err(e) if e.is_connect() => return Ok(Detach::Absent),
         Err(e) if e.is_timeout() => {
@@ -941,7 +930,7 @@ pub fn host_unmount_checked(home: &Path, project: &str, line_name: &str, expecte
 pub fn host_try_recover_line(home: &Path, project: &str, line_name: &str) -> Result<bool> {
     let Some(st) = load_host_state(home).filter(|s| s.vfs_backend.starts_with("linux-fuse3")) else { return Ok(false); };
     if health_at(&st).is_none() { return Ok(false); }
-    let resp = match blocking_client()?.post(format!("http://{}/_host/recover", st.control_addr))
+    let resp = match host_post(&st, "/_host/recover")?
         .json(&RecoverLineRequest { project: project.to_string(), line_name: line_name.to_string() }).send()
     {
         Ok(r) => r,
@@ -958,10 +947,8 @@ pub fn host_try_recover_line(home: &Path, project: &str, line_name: &str) -> Res
 /// Best-effort wake of the host's dedicated trash reaper; returns true when the host accepted it.
 pub fn host_notify_reap(home: &Path) -> bool {
     let Some(st) = load_host_state(home) else { return false; };
-    if st.control_addr.parse::<std::net::SocketAddr>().ok().is_none_or(|a| !a.ip().is_loopback()) { return false; }
-    blocking_client().ok()
-        .and_then(|cli| cli.post(format!("http://{}/_host/reap", st.control_addr)).send().ok())
-        .is_some_and(|resp| resp.status().is_success())
+    has_loopback_control(&st)
+        && host_post(&st, "/_host/reap").is_ok_and(|req| req.send().is_ok_and(|resp| resp.status().is_success()))
 }
 
 /// Drain `<project>/.layr-trash` asynchronously via the live host reaper, or a detached
@@ -988,11 +975,8 @@ fn fskit_try_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     home: &Path, project: &str, method: &str, path_and_query: &str, body: Option<&Req>,
 ) -> Option<Resp> {
     #[cfg(unix)]
-    {
-        let sock = fskit_sock_path(home, project);
-        if fskit_control_exists(&sock) {
-            return unix_http_json(&sock, method, path_and_query, body);
-        }
+    if let Some(sock) = fskit_control(home, project) {
+        return unix_http_status_json(&sock, method, path_and_query, body)?.1;
     }
     #[cfg(not(unix))]
     let _ = (home, project, method, path_and_query, body);
@@ -1005,7 +989,7 @@ fn host_get_json<Resp: for<'de> Deserialize<'de>>(st: &HostStateFile, path_and_q
 }
 
 fn host_post_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(st: &HostStateFile, path: &str, body: &Req) -> Option<Resp> {
-    let resp = blocking_client().ok()?.post(format!("http://{}{path}", st.control_addr)).json(body).send().ok()?;
+    let resp = host_post(st, path).ok()?.json(body).send().ok()?;
     resp.status().is_success().then(|| resp.json().ok()).flatten()
 }
 
@@ -1038,7 +1022,7 @@ pub fn host_try_rollback(home: &Path, project: &str, line_name: &str, epoch: Opt
 pub fn host_try_fork(home: &Path, req: &ForkLineRequest) -> Result<bool> {
     let Some(st) = line_owner(home, &req.project, &req.src_line) else { return Ok(false); };
     if !st.vfs_backend.starts_with("linux-fuse3") { return Ok(false); }
-    let resp = blocking_client()?.post(format!("http://{}/_host/fork", st.control_addr)).json(req).send()?;
+    let resp = host_post(&st, "/_host/fork")?.json(req).send()?;
     if !resp.status().is_success() {
         bail!("host fork failed ({}): {}", resp.status(), resp.text().unwrap_or_default());
     }
@@ -1113,8 +1097,7 @@ pub fn host_try_switch_base(
 ) -> SwitchBaseStatus {
     #[cfg(unix)]
     {
-        let sock = fskit_sock_path(home, project);
-        if fskit_control_exists(&sock) {
+        if let Some(sock) = fskit_control(home, project) {
             if !reset_upper {
                 match unix_http_status_json::<(), serde_json::Value>(&sock, "GET", "/_host/health", None) {
                     Some((200..300, Some(v))) if v.get("partial_switch_base").and_then(|b| b.as_bool()) == Some(true) => {}
@@ -1149,9 +1132,8 @@ pub fn host_try_switch_base(
             None => return SwitchBaseStatus::Failed,
         }
     }
-    let Ok(cli) = blocking_client() else { return SwitchBaseStatus::Failed; };
-    match cli.post(format!("http://{}/_host/switch-base", st.control_addr))
-        .json(&SwitchBaseRequest {
+    let Ok(req) = host_post(&st, "/_host/switch-base") else { return SwitchBaseStatus::Failed; };
+    match req.json(&SwitchBaseRequest {
             project: project.to_string(), line_name: line_name.to_string(),
             baseline_mtime, layer_heads, reset_upper, clear_paths,
         })

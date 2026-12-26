@@ -28,13 +28,25 @@ Implementation of the Layr v2 architecture ([`docs/adr/0001`–`0009`](adr/READM
 ## Working across lines
 
 - `status` checks the edited paths in sibling workspaces. It labels unsaved edits
-  `also dirty in` and committed changes still pending against main `unlanded in`.
+  `also dirty in` and committed changes still pending against main `unlanded in`,
+  grouping files that share the same sibling set in human output (`--all-overlaps`
+  expands every file and sibling name, including lines inactive >7d).
   JSON includes the latter in both `overlaps` and `unlanded_overlaps`, and lists
-  workspaces without live coverage in `uncovered_lines`. Sibling lines inactive
+  workspaces whose working files could not be checked (`Overlaps not checked`)
+  in `uncovered_lines`. A lazy clone has no working files yet, so it is not
+  listed there. Sibling lines inactive
   for more than 7 days (no commits or dirty edits in 7d) fold into a single
   summary line (`stale_overlap_lines` in JSON); pass `--all-overlaps` (or MCP
   `all_overlaps: true`) to expand them. The `last_dirty` count in `line list` is
   the last observation and can be stale.
+- Bare `layr undo` only undoes the latest project operation when it belongs
+  exclusively to the active line (its own refs and the stashes it pushed or
+  popped itself, without modifying shared layer routing or other lines). It needs
+  a line: run it in a line folder or pass `-l <line>`. To confirm a cross-line
+  or shared operation, inspect `layr undo --log` and pass `layr undo --op <id>`.
+  To remove a created line, use `layr close <name>`. `layr undo --op <id>` also
+  takes back the creation of a native line that has no edits; it refuses a line
+  with edits and a live LayrFS line.
 - `layr sys archive <line>...` parks idle lines. The workspace folder moves with
   one rename to `<project>/archive/`, so uncommitted, untracked and ignored
   files, the line's `.git` index and its commits stay as they were. Archived
@@ -542,7 +554,8 @@ cargo test --workspace
 
 `layr run` checks the selected commit. `layr run --work --check test` freezes
 tracked and new non-ignored files before queueing. It leaves the source Git
-index and HEAD untouched. Save changes to `layr.toml` and upper layers first.
+index and HEAD untouched. It runs the files of one line: outside a line folder,
+pass `-l <line>`. Save changes to `layr.toml` and upper layers first.
 Work attempts neither certify a commit nor publish its caches. A work run reuses
 the previous one's build directories only where Layr can watch its writes: on a
 native tmpfs workspace each work run starts cold. The JSON

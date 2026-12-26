@@ -169,7 +169,7 @@ pub struct ForkOptions {
     /// Copy dirty state from another line
     #[arg(long)]
     pub from_line: Option<String>,
-    /// Attach existing directory
+    /// New or empty directory
     #[arg(long)]
     pub attach: Option<PathBuf>,
     /// Warm caches (comma-separated or `all`)
@@ -192,14 +192,14 @@ pub struct ForkOptions {
     pub list: bool,
     #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub remote: Option<String>,
-    #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET, hide_short_help = true, help_heading = "Advanced")]
-    pub socket: PathBuf,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    pub socket: Option<PathBuf>,
     #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub pod_id: Option<String>,
-    #[arg(long, default_value = layr_node::client::DEFAULT_CACHE_NAME, hide_short_help = true, help_heading = "Advanced")]
-    pub cache_name: String,
-    #[arg(long, default_value = "target", hide_short_help = true, help_heading = "Advanced")]
-    pub target_path: String,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    pub cache_name: Option<String>,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    pub target_path: Option<String>,
     #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub workspace: Option<PathBuf>,
     #[arg(long, hide_short_help = true, help_heading = "Advanced")]
@@ -210,8 +210,8 @@ pub struct ForkOptions {
     pub from_state: Option<String>,
     #[arg(long = "extra-lower", hide_short_help = true, help_heading = "Advanced")]
     pub extra_lower: Vec<String>,
-    #[arg(long, default_value = "erofs-overlay", hide_short_help = true, help_heading = "Advanced")]
-    pub mode: String,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    pub mode: Option<String>,
     #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub skip_git_mtime_sync: bool,
     #[arg(long, hide_short_help = true, help_heading = "Advanced")]
@@ -223,19 +223,40 @@ impl ForkOptions {
         if [&self.name, &self.from, &self.from_line].into_iter().flatten().any(|s| s.trim().is_empty()) {
             bail!("workspace name and source must not be empty");
         }
+        let local = self.from.is_some() || self.attach.is_some() || !self.mount.is_empty() || self.no_private
+            || self.read_only || !self.allow_write.is_empty() || !self.deny_write.is_empty();
+        let node = self.from_state.is_some() || self.tree_id.is_some() || self.s3.is_some() || self.workspace.is_some()
+            || !self.extra_lower.is_empty() || self.remote.is_some() || self.socket.is_some()
+            || self.cache_name.is_some() || self.target_path.is_some() || self.mode.is_some()
+            || self.skip_git_mtime_sync || self.mount_crash;
+        if self.list && (local || node || self.from_line.is_some() || self.pod_id.is_some()) {
+            bail!("--list cannot be combined with other fork options");
+        }
+        if self.name.is_none() && self.pod_id.is_none() && !self.restores_crash() {
+            if local { bail!("fork options require a workspace name: `layr fork <name> ...`"); }
+            if node { bail!("node and crash options require --pod-id or --from crash:<id>"); }
+        }
         if self.from.as_deref().is_some_and(|s| s.starts_with("run:"))
-            && (self.list || self.pod_id.is_some() || self.from_state.is_some() || self.tree_id.is_some()
+            && (self.pod_id.is_some() || self.from_state.is_some() || self.tree_id.is_some()
                 || self.workspace.is_some() || self.s3.is_some() || self.mount_crash || !self.extra_lower.is_empty())
         {
             bail!("a retained run requires a local workspace");
         }
-        if self.from_line.is_some() && (self.name.is_none() || self.list || self.pod_id.is_some() || self.from_state.is_some()
+        if self.from_line.is_some() && (self.name.is_none() || self.pod_id.is_some() || self.from_state.is_some()
             || self.from.is_some() || self.attach.is_some() || self.no_private
             || self.read_only || !self.allow_write.is_empty() || !self.deny_write.is_empty())
         {
             bail!("--from-line requires a name and cannot be combined with another source, attach or policy");
         }
         Ok(())
+    }
+
+    /// `--from crash:<id>` restores a crash snapshot into a folder. The name is that folder, not a line.
+    pub fn restores_crash(&self) -> bool { self.from.as_deref().is_some_and(|s| s.starts_with("crash:")) }
+
+    /// Without a name or another source, `layr fork` lists the workspaces.
+    pub fn lists(&self) -> bool {
+        self.list || (self.name.is_none() && self.from.is_none() && self.pod_id.is_none())
     }
 
     pub fn create(self, repo: &layr_core::Repo) -> Result<cmd_vcs::CreatedLine> {
@@ -254,9 +275,7 @@ impl ForkOptions {
 /// `layr fork` — open an instant CoW workspace (code + layers + warm caches, or `crash:<id>`).
 pub fn cmd_fork(ctx: &CliCtx, opts: ForkOptions) -> Result<()> {
     opts.validate()?;
-    if opts.list || (opts.name.is_none() && opts.from.is_none() && opts.pod_id.is_none()) {
-        return cmd_vcs::cmd_line_list(ctx);
-    }
+    if opts.lists() { return cmd_vcs::cmd_line_list(ctx); }
 
     // 1. Restore a frozen crash snapshot: `layr fork [out_dir] --from crash:<state_id>`
     if let Some(ref from_spec) = opts.from
@@ -271,7 +290,7 @@ pub fn cmd_fork(ctx: &CliCtx, opts: ForkOptions) -> Result<()> {
                 state_id.to_string(),
                 out_dir,
                 opts.remote,
-                opts.socket,
+                opts.socket.unwrap_or_else(|| PathBuf::from(layr_node::client::DEFAULT_NODE_SOCKET)),
                 opts.mount_crash,
             );
         }
@@ -281,17 +300,17 @@ pub fn cmd_fork(ctx: &CliCtx, opts: ForkOptions) -> Result<()> {
         return cmd_node::cmd_node_mount(
             ctx,
             cmd_node::NodeMountArgs {
-                socket: opts.socket,
+                socket: opts.socket.unwrap_or_else(|| PathBuf::from(layr_node::client::DEFAULT_NODE_SOCKET)),
                 workspace: opts.workspace,
-                cache_name: opts.cache_name,
-                target_path: opts.target_path,
+                cache_name: opts.cache_name.unwrap_or_else(|| layr_node::client::DEFAULT_CACHE_NAME.into()),
+                target_path: opts.target_path.unwrap_or_else(|| "target".into()),
                 pod_id,
                 remote: opts.remote,
                 s3: opts.s3,
                 tree_id: opts.tree_id,
                 from_state: opts.from_state,
                 extra_lower: opts.extra_lower,
-                mode: opts.mode,
+                mode: opts.mode.unwrap_or_else(|| "erofs-overlay".into()),
                 skip_git_mtime_sync: opts.skip_git_mtime_sync,
             },
         );
@@ -350,10 +369,7 @@ pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<()> {
         let fmt = opts.format.to_ascii_lowercase();
         match fmt.as_str() {
             "crash" => {
-                let dir = {
-                    let p = PathBuf::from(&artifact);
-                    if p.exists() { Some(p) } else { None }
-                };
+                let dir = Some(PathBuf::from(&artifact)).filter(|p| p.exists());
                 return cmd_node::cmd_debug_freeze(
                     ctx,
                     cmd_node::DebugFreezeArgs {
@@ -817,5 +833,6 @@ pub fn print_version(ctx: &CliCtx) -> Result<()> {
     let (version, os, arch) = (env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
     ctx.emit_or(&serde_json::json!({ "version": version, "build_id": build_id, "os": os, "arch": arch }), || {
         println!("layr version {version} ({build_id} {os}-{arch})");
+        println!("Changes: {}", crate::cmd_release::changes_url(version, version));
     })
 }

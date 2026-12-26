@@ -11,6 +11,10 @@
 <!-- tests:begin -->
 | Module | Test | Description |
 |---|---|---|
+| `human_radar` | `human_radar_groups_files_and_shortens_long_lists` | Files that overlap the same lines share one row with at most three names on each side; `--all-overlaps` prints every name and `--json` keeps every path. Two files or three lines print in full. |
+| `human_radar` | `many_siblings_split_into_dirty_and_unlanded` | Twenty siblings, half with saved work: every line has exactly one relation, in the order of `--json`. |
+| `human_radar` | `many_unchecked_lines_point_to_all_overlaps` | `status` names three lines that it could not check and points to `--all-overlaps` for the rest, also without any overlap row. |
+| `human_radar` | `missing_folder_is_not_checked_and_a_lazy_line_is_skipped` | A sibling whose folder is missing is named as not checked, in `status` and `status <path>`. A lazy clone has no files yet, so it is not. |
 | `live_merge_base` | `stale_overlaps_fold_by_default_and_expand_with_all_overlaps` | Inactive (>7d) siblings fold in `status` unless `--all-overlaps` is passed; fresh edits, dir deletes, or outside-path edits a line's own scan recorded expand them. |
 | `live_merge_base` | `status_rechecks_live_paths_and_tracks_the_current_merge_base` | status rechecks live paths and tracks the current merge base |
 | `stale_siblings_cost` | `layr_writes_keep_untrusted_and_unrecorded_records` | Stash pop keeps an unrecorded line unrecorded, and checkpoint rollback keeps the untrusted record its own pre-rollback scan stored: only a trusted scan of the line can vouch for its other files. |

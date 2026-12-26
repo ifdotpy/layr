@@ -233,7 +233,18 @@ pub fn cmd_release_publish(
     )
 }
 
-/// Self-update the `layr` binary from Layr Cloud (or custom release URL) with SHA-256 verification.
+const OFFICIAL_SOURCE: &str = "https://cloud.layr.ws/p/layr";
+
+/// GitHub page with the changes from release `from` to a newer `to`, else with the notes of `to`.
+pub(crate) fn changes_url(from: &str, to: &str) -> String {
+    let (from, to) = (from.trim_start_matches('v'), to.trim_start_matches('v'));
+    let page = match (parse_semver(from), parse_semver(to)) {
+        (Some(old), Some(new)) if new > old => format!("compare/v{from}...v{to}"),
+        _ => format!("releases/tag/v{to}"),
+    };
+    format!("https://github.com/ifdotpy/layr/{page}")
+}
+
 /// Release tags are `v<semver>`. Accept `2.11.3` as well as `v2.11.3`.
 fn release_ref(version: Option<&str>) -> String {
     match version.map(str::trim) {
@@ -245,7 +256,7 @@ fn release_ref(version: Option<&str>) -> String {
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct SelfUpdateArgs {
-    #[arg(long, default_value = "https://cloud.layr.ws/p/layr")]
+    #[arg(long, default_value = OFFICIAL_SOURCE)]
     pub source: String,
     #[arg(long)]
     pub version: Option<String>,
@@ -282,9 +293,10 @@ pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<
         }
         return Ok(None);
     }
+    let changes = if base == OFFICIAL_SOURCE { format!("\nChanges: {}", changes_url(current, &list.version)) } else { String::new() };
     if check_only {
         ctx.emit_or(&serde_json::json!({"update_available": true, "current": current, "latest": list.version, "platform": platform}),
-            || println!("Update available: layr {current} -> {} ({platform})", list.version))?;
+            || println!("Update available: layr {current} -> {} ({platform}){changes}", list.version))?;
         return Ok(None);
     }
     let suffix = format!("-{platform}.tar.gz");
@@ -322,7 +334,7 @@ pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<
         return Ok(Some(exe_path));
     }
     ctx.emit_or(&serde_json::json!({"updated": true, "previous": current, "version": list.version, "platform": platform, "path": exe_path.display().to_string(), "sha256": asset.sha256}),
-        || println!("Updated layr {current} -> {} at {} (verified SHA-256 {})", list.version, exe_path.display(), &asset.sha256[..12]))?;
+        || println!("Updated layr {current} -> {} at {} (verified SHA-256 {}){changes}", list.version, exe_path.display(), &asset.sha256[..12]))?;
     Ok(Some(exe_path))
 }
 
@@ -339,6 +351,14 @@ mod tests {
         assert_eq!(release_ref(Some("v2.11.3")), "v2.11.3");
         assert_eq!(release_ref(None), "latest");
         assert_eq!(release_ref(Some("latest")), "latest");
+    }
+
+    #[test]
+    fn changes_url_compares_only_towards_a_newer_release() {
+        let page = |from, to| changes_url(from, to).strip_prefix("https://github.com/ifdotpy/layr/").unwrap().to_owned();
+        assert_eq!(page("2.22.1", "v2.22.2"), "compare/v2.22.1...v2.22.2");
+        assert_eq!(page("2.22.2", "2.22.2"), "releases/tag/v2.22.2");
+        assert_eq!(page("2.22.2", "v2.21.0"), "releases/tag/v2.21.0");
     }
 
     #[test]

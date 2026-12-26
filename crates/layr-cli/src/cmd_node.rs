@@ -2,7 +2,7 @@
 //! `PGDATA` block-CoW forks) and `layr cache save --erofs` / `save-ext4`.
 
 use crate::context::{mib, CliCtx};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use layr_cache::PlatformKey;
 use layr_core::{now_unix, short_oid, Repo};
 use layr_node::{
@@ -94,7 +94,7 @@ pub fn cmd_node_mount(ctx: &CliCtx, args: NodeMountArgs) -> Result<()> {
         let link_path = ws.join(&target_path);
         if let Some(parent) = link_path.parent() { fs::create_dir_all(parent)?; }
         if let Ok(meta) = fs::symlink_metadata(&link_path) {
-            if meta.file_type().is_dir() && !meta.file_type().is_symlink() { fs::remove_dir_all(&link_path)?; }
+            if meta.is_dir() { fs::remove_dir_all(&link_path)?; }
             else { fs::remove_file(&link_path)?; }
         }
         #[cfg(unix)]
@@ -131,6 +131,19 @@ pub fn cmd_node_status(ctx: &CliCtx, socket: PathBuf) -> Result<()> {
     })
 }
 
+fn record_image_entry(
+    repo: &Repo, commit_oid: &str, cache_name: &str, plat: PlatformKey, format: &str, baseline_mtime: i64, rep: &layr_node::ErofsBuildReport,
+) -> Result<layr_cache::CacheEntryRecord> {
+    let now = now_unix();
+    let entry = layr_cache::CacheEntryRecord {
+        commit_oid: commit_oid.to_string(), cache_name: cache_name.to_string(),
+        os: plat.os, arch: plat.arch, toolchain: plat.toolchain, format: format.to_string(),
+        tree_id: rep.tree_id, baseline_mtime, bytes: rep.manifest.total_bytes, created_at: now, last_used_at: now,
+    };
+    layr_cache::CacheManager::record_entry(repo, &entry)?;
+    Ok(entry)
+}
+
 /// Compile `dir` into an EROFS v1 chunked CAS tree and register it in `cache_entries`
 /// under `cache_name` (e.g. `target-erofs`).
 pub fn save_erofs_cache_entry(
@@ -140,15 +153,7 @@ pub fn save_erofs_cache_entry(
     let baseline = now_unix().saturating_sub(2).max(1);
     let chunk_size = chunk_size_kb.map(|k| k * 1024).unwrap_or(DEFAULT_CACHE_CHUNK_SIZE);
     let rep = build_erofs_tree_to_pool(dir, baseline, 1001, 1001, chunk_size, origin_root, &repo.pool)?;
-    let now = now_unix();
-    let entry = layr_cache::CacheEntryRecord {
-        commit_oid: commit_oid.to_string(), cache_name: cache_name.to_string(),
-        os: plat.os, arch: plat.arch, toolchain: plat.toolchain,
-        format: layr_core::db::CACHE_FORMAT_EROFS.to_string(),
-        tree_id: rep.tree_id,
-        baseline_mtime: baseline, bytes: rep.manifest.total_bytes, created_at: now, last_used_at: now,
-    };
-    layr_cache::CacheManager::record_entry(repo, &entry)?;
+    let entry = record_image_entry(repo, commit_oid, cache_name, plat, layr_core::db::CACHE_FORMAT_EROFS, baseline, &rep)?;
     if !quiet {
         println!(
             "Saved EROFS cache '{cache_name}' for {} ({} bytes, {} chunks, {} meta_chunks, tree {})",
@@ -161,21 +166,10 @@ pub fn save_erofs_cache_entry(
 /// Chunk a raw ext4 image file (e.g. warm `PGDATA` snapshot) into 64 KiB BLAKE3 CAS chunks
 /// and register it in `cache_entries` under `cache_name` (e.g. `pgdata-ext4`).
 pub fn cmd_cache_save_ext4(ctx: &CliCtx, cache_name: String, image_path: PathBuf, workspace: PathBuf) -> Result<()> {
-    let project = ctx.project_for_workspace(Some(&workspace))?;
-    let repo = Repo::open(&ctx.home, &project).or_else(|_| Repo::init(&ctx.home, &project))?;
-    let rev_out = Command::new("git").arg("-C").arg(&workspace).args(["rev-parse", "HEAD"]).output().context("git rev-parse HEAD")?;
-    if !rev_out.status.success() { bail!("git rev-parse HEAD failed in {}", workspace.display()); }
-    let commit_oid = String::from_utf8_lossy(&rev_out.stdout).trim().to_string();
+    let (repo, commit_oid) = crate::cmd_collab::open_external_workspace(ctx, &workspace)?;
     let baseline = now_unix().saturating_sub(2).max(1);
     let rep = build_raw_ext4_tree_to_pool(&image_path, baseline, DEFAULT_IMAGE_CHUNK_SIZE, &repo.pool)?;
-    let now = now_unix();
-    let plat = PlatformKey::for_adapter("noop");
-    layr_cache::CacheManager::record_entry(&repo, &layr_cache::CacheEntryRecord {
-        commit_oid: commit_oid.clone(), cache_name: cache_name.clone(), os: plat.os, arch: plat.arch,
-        toolchain: plat.toolchain, format: layr_core::db::CACHE_FORMAT_EXT4.to_string(),
-        tree_id: rep.tree_id, baseline_mtime: baseline, bytes: rep.manifest.total_bytes,
-        created_at: now, last_used_at: now,
-    })?;
+    record_image_entry(&repo, &commit_oid, &cache_name, PlatformKey::for_adapter("noop"), layr_core::db::CACHE_FORMAT_EXT4, baseline, &rep)?;
     ctx.emit_or(&serde_json::json!({ "cache": cache_name, "commit": commit_oid, "bytes": rep.manifest.total_bytes, "chunks": rep.chunk_count, "tree": rep.tree_id.to_hex() }), || {
         println!("Saved ext4 CoW image '{cache_name}' for {} ({} bytes, {} chunks, tree {})", short_oid(&commit_oid), rep.manifest.total_bytes, rep.chunk_count, short_oid(&rep.tree_id.to_hex()));
     })

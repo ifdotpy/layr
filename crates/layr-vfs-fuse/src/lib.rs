@@ -21,10 +21,7 @@ pub const DEFAULT_ATTR_TTL_SECS: u64 = 3600;
 /// (ignoring leading/trailing whitespace and `#...` comments) equals `user_allow_other`.
 pub fn parse_fuse_conf_allow_other(content: &str) -> bool {
     content.lines().any(|line| {
-        let active = match line.split_once('#') {
-            Some((before, _)) => before,
-            None => line,
-        };
+        let active = line.split_once('#').map_or(line, |(before, _comment)| before);
         active.trim() == "user_allow_other"
     })
 }
@@ -154,9 +151,12 @@ mod tests {
         assert!(hub.list_mounted().is_empty());
         assert!(hub.get_line("alpha").is_none());
 
+        let (tx, rx) = std::sync::mpsc::channel();
+        hub.overlap_registry().set_dirty_listener(Some(Arc::new(move |line, path, seq| {
+            tx.send((line.to_owned(), path.to_owned(), seq)).unwrap();
+        })));
         reg.mark_dirty("alpha", "src/lib.rs");
-        reg.mark_dirty("beta", "src/lib.rs");
-        assert_eq!(hub.overlap_registry().lines_for_path("src/lib.rs", Some("alpha")), vec!["beta"]);
+        assert_eq!(rx.try_recv().unwrap(), ("alpha".to_owned(), "src/lib.rs".to_owned(), 1));
     }
 
     #[cfg(not(target_os = "linux"))]

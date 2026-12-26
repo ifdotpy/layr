@@ -132,12 +132,14 @@ impl WarmCacheAttach {
                 winner = Some(row);
             }
         }
-        if let Some((win_tc, _, win_used)) = winner {
-            let loser = if win_tc == &self.toolchain { &sibling } else { &self.toolchain };
+        let delete = |toolchain: &str| {
             tx.execute(
                 "DELETE FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain=?5",
-                rusqlite::params![commit, self.cache_name, self.os, self.arch, loser],
-            )?;
+                rusqlite::params![commit, self.cache_name, self.os, self.arch, toolchain],
+            )
+        };
+        if let Some((win_tc, _, win_used)) = winner {
+            delete(if win_tc == &self.toolchain { &sibling } else { &self.toolchain })?;
             if max_used > *win_used {
                 tx.execute(
                     "UPDATE cache_entries SET last_used_at=?1 WHERE commit_oid=?2 AND cache_name=?3 AND os=?4 AND arch=?5 AND toolchain=?6",
@@ -146,10 +148,7 @@ impl WarmCacheAttach {
             }
             return Ok(());
         }
-        tx.execute(
-            "DELETE FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain=?5",
-            rusqlite::params![commit, self.cache_name, self.os, self.arch, sibling],
-        )?;
+        delete(&sibling)?;
         self.record_tx(tx, commit, created, max_used)
     }
 }
@@ -618,12 +617,8 @@ impl ProjectDb {
             let ver: i32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
             if ver >= CURRENT_SCHEMA_VERSION { return Ok(()); }
             let has_col = |table: &str, col_name: &str| -> Result<bool> {
-                let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
-                let found = stmt
-                    .query_map([], |r| r.get::<_, String>(1))?
-                    .filter_map(|r| r.ok())
-                    .any(|col| col == col_name);
-                Ok(found)
+                let sql = "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)";
+                Ok(tx.query_row(sql, [table, col_name], |r| r.get(0))?)
             };
             const SIMPLE_COLUMN_MIGRATIONS: &[(&str, &str, &str)] = &[
                 ("run_logs", "work_input", "ALTER TABLE run_logs ADD COLUMN work_input TEXT"),
@@ -676,10 +671,8 @@ impl ProjectDb {
                 let mut st = tx.prepare("SELECT id FROM changes WHERE status = 'queued' AND queue_seq IS NULL ORDER BY created_at ASC, id ASC")?;
                 st.query_map([], |r| r.get(0))?.filter_map(|r| r.ok()).collect()
             };
-            if !legacy_queued.is_empty() {
-                for (i, id) in legacy_queued.iter().enumerate() {
-                    tx.execute("UPDATE changes SET queue_seq = ?1 WHERE id = ?2", rusqlite::params![(i as i64) + 1, id])?;
-                }
+            for (i, id) in legacy_queued.iter().enumerate() {
+                tx.execute("UPDATE changes SET queue_seq = ?1 WHERE id = ?2", rusqlite::params![(i as i64) + 1, id])?;
             }
             if !has_col("stat_cache", "ctime_sec")? {
                 tx.execute("DROP TABLE IF EXISTS stat_cache", [])?;
@@ -734,10 +727,7 @@ impl ProjectDb {
         self.read(|conn| {
             let mut stmt = conn.prepare(sql)?;
             let mut rows = stmt.query(params)?;
-            match rows.next()? {
-                Some(r) => Ok(Some(map(r)?)),
-                None => Ok(None),
-            }
+            Ok(rows.next()?.map(map).transpose()?)
         })
     }
 

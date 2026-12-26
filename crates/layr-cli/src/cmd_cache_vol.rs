@@ -151,7 +151,7 @@ fn git_ancestors(workspace: &Path) -> (Vec<String>, Option<String>) {
 fn attach_symlink(src: &Path, dst: &Path) -> Result<()> {
     if let Some(parent) = dst.parent() { fs::create_dir_all(parent)?; }
     if let Ok(meta) = fs::symlink_metadata(dst) {
-        if meta.file_type().is_dir() && !meta.file_type().is_symlink() { fs::remove_dir_all(dst)?; } else { fs::remove_file(dst)?; }
+        if meta.is_dir() { fs::remove_dir_all(dst)?; } else { fs::remove_file(dst)?; }
     }
     #[cfg(unix)]
     { std::os::unix::fs::symlink(src, dst)?; Ok(()) }

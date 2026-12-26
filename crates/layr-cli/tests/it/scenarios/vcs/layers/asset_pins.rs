@@ -3,7 +3,7 @@ use std::process::Command;
 use crate::support::{layr_ok, run_layr, tmp_dir};
 
 #[test]
-fn cli_v2_6_asset_layer_pins_from_git_and_continuous_remote() {
+fn cli_v2_6_asset_layer_from_git_and_continuous_remote() {
     let home = tmp_dir("v2-6-cli");
     layr_ok(&home, None, &["new", "studio"]);
     let main_dir = home.join("projects/studio/lines/main");
@@ -42,19 +42,7 @@ fn cli_v2_6_asset_layer_pins_from_git_and_continuous_remote() {
     );
     assert!(!bad_cap.status.success(), "--max-cache-gb must be rejected for private layer");
 
-    // 2. Pin / pins (--json) / unpin
-    layr_ok(&home, Some(&main_dir), &["layer", "pin", "assets", "assets/hero.glb"]);
-    layr_ok(&home, Some(&main_dir), &["layer", "pin", "assets", "assets/models/"]);
-    let pins_json = layr_ok(&home, Some(&main_dir), &["--json", "layer", "pins", "assets"]);
-    let parsed_pins: serde_json::Value = serde_json::from_str(&pins_json).unwrap();
-    assert_eq!(parsed_pins.as_array().unwrap().len(), 2);
-
-    layr_ok(&home, Some(&main_dir), &["layer", "unpin", "assets", "assets/hero.glb"]);
-    let pins_after = layr_ok(&home, Some(&main_dir), &["--json", "layer", "pins"]);
-    let parsed_after: serde_json::Value = serde_json::from_str(&pins_after).unwrap();
-    assert_eq!(parsed_after.as_array().unwrap().len(), 1);
-
-    // 3. Import an existing local Git repository via `layr layer create --from-git`
+    // 2. Import an existing local Git repository via `layr layer create --from-git`
     let src_git = tmp_dir("v2-6-from-git");
     assert!(Command::new("git").args(["init", "-b", "main"]).current_dir(&src_git).status().unwrap().success());
     assert!(Command::new("git").args(["config", "user.name", "Test"]).current_dir(&src_git).status().unwrap().success());
@@ -80,7 +68,7 @@ fn cli_v2_6_asset_layer_pins_from_git_and_continuous_remote() {
         "unexpected --from-git output: {import_out}"
     );
 
-    // 4. `layr trust remote add --sync continuous` and `layr trust remote list`
+    // 3. `layr trust remote add --sync continuous` and `layr trust remote list`
     let add_remote = layr_ok(&home,
             Some(&main_dir),
             &[

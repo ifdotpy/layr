@@ -10,8 +10,7 @@
 use crate::chunk_cache::{ChunkCache, ChunkCacheKey, DEFAULT_CHUNK_CACHE_BYTES};
 use crate::types::{VfsError, VfsResult};
 use layr_objects::{
-    decode_git_tree, EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool,
-    ReadThroughFetcher, Tree, TreeEntry,
+    decode_git_tree, EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, TreeEntry,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -76,8 +75,6 @@ pub struct TreeCache {
     git_blob_sizes: RwLock<HashMap<GitOid, u64>>,
     /// Process-wide bounded LRU cache of decompressed/decrypted lower-layer blobs.
     chunk_cache: Arc<ChunkCache>,
-    /// Optional read-through fetcher for proactive directory-level prefetching.
-    prefetcher: Option<Arc<dyn ReadThroughFetcher>>,
     /// Global admission bound and deduplication for background local Git blob prefetch.
     prefetch_in_flight: Arc<AtomicUsize>,
     prefetch_pending: Arc<Mutex<HashSet<GitOid>>>,
@@ -105,7 +102,6 @@ impl TreeCache {
             trees: RwLock::new(HashMap::new()),
             git_blob_sizes: RwLock::new(HashMap::new()),
             chunk_cache: Arc::new(ChunkCache::new(DEFAULT_CHUNK_CACHE_BYTES)),
-            prefetcher: None,
             prefetch_in_flight: Arc::new(AtomicUsize::new(0)),
             prefetch_pending: Arc::new(Mutex::new(HashSet::new())),
             tree_hits: AtomicU64::new(0),
@@ -113,18 +109,14 @@ impl TreeCache {
         }
     }
 
-    pub fn with_chunk_cache_bytes(mut self, max_bytes: usize) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_chunk_cache_bytes(mut self, max_bytes: usize) -> Self {
         self.chunk_cache = Arc::new(ChunkCache::new(max_bytes));
         self
     }
 
     pub fn chunk_cache(&self) -> &Arc<ChunkCache> {
         &self.chunk_cache
-    }
-
-    pub fn with_prefetcher(mut self, fetcher: Arc<dyn ReadThroughFetcher>) -> Self {
-        self.prefetcher = Some(fetcher);
-        self
     }
 
     /// Fetch (or decode/decrypt on miss) an immutable `Arc<Tree>` shared across all lines.
@@ -195,14 +187,7 @@ impl TreeCache {
     }
 
     fn decode_git_tree_from_pool(pool: &ObjectPool, oid: &GitOid) -> VfsResult<Tree> {
-        let (kind, body) = pool.get_git_object(oid)?;
-        if kind != GitObjKind::Tree {
-            return Err(VfsError::Io(format!(
-                "expected git tree for {oid}, found {}",
-                kind.as_str()
-            )));
-        }
-        let git_entries = decode_git_tree(&body)?;
+        let git_entries = decode_git_tree(&git_object_of_kind(pool, oid, GitObjKind::Tree)?)?;
         let mut entries = BTreeMap::new();
         for ge in git_entries {
             let (entry_kind, mode) = match ge.mode {
@@ -310,16 +295,7 @@ impl TreeCache {
 
     /// Read a canonical Git blob via [`ChunkCache`] (zero-copy `Arc<Vec<u8>>` on hit).
     pub fn read_git_blob_cached(&self, pool: &ObjectPool, oid: &GitOid) -> VfsResult<Arc<Vec<u8>>> {
-        let arc = self.chunk_cache.get_or_load(ChunkCacheKey::Git(*oid), || {
-            let (kind, body) = pool.get_git_object(oid)?;
-            if kind != GitObjKind::Blob {
-                return Err(VfsError::Io(format!(
-                    "expected git blob for {oid}, found {}",
-                    kind.as_str()
-                )));
-            }
-            Ok(body)
-        })?;
+        let arc = self.chunk_cache.get_or_load(ChunkCacheKey::Git(*oid), || git_object_of_kind(pool, oid, GitObjKind::Blob))?;
         let sz = arc.len() as u64;
         if self.git_blob_sizes.read().unwrap().get(oid).copied() != Some(sz) {
             self.git_blob_sizes.write().unwrap().insert(*oid, sz);
@@ -327,9 +303,11 @@ impl TreeCache {
         Ok(arc)
     }
 
-    /// Read a canonical Git blob (transparently fetching on miss via `ObjectPool`) and record size.
-    pub fn read_git_blob(&self, pool: &ObjectPool, oid: &GitOid) -> VfsResult<Vec<u8>> {
-        Ok(self.read_git_blob_cached(pool, oid)?.as_ref().clone())
+    /// The target of a canonical Git symlink, which Git stores as a blob.
+    pub fn read_git_symlink(&self, pool: &ObjectPool, oid: &GitOid) -> VfsResult<String> {
+        let blob = self.read_git_blob_cached(pool, oid)?;
+        let target = std::str::from_utf8(&blob).map_err(|e| VfsError::Io(format!("non-utf8 git symlink target: {e}")))?;
+        Ok(target.to_owned())
     }
 
     /// Read a plain Layr blob via [`ChunkCache`] (zero-copy `Arc<Vec<u8>>` on hit).
@@ -350,38 +328,9 @@ impl TreeCache {
         layer_name: &str,
         id: &ObjectId,
     ) -> VfsResult<Arc<Vec<u8>>> {
-        let cache_key = ChunkCacheKey::encrypted(*id, layer_name, key);
-        self.chunk_cache.get_or_load(cache_key, || {
+        self.chunk_cache.get_or_load(ChunkCacheKey::encrypted(*id, layer_name, key), || {
             Ok(pool.get_private_object(key, layer_name, "blob", id)?)
         })
-    }
-
-    /// Directory-level read-through prefetch: hints missing immediate blobs/git objects
-    /// in a directory to the configured `ReadThroughFetcher` (ADR-0005).
-    pub fn prefetch_directory(&self, pool: &ObjectPool, tree: &Tree) {
-        let Some(fetcher) = self.prefetcher.as_ref() else { return; };
-
-        let mut missing_git = Vec::new();
-        let mut missing_blobs = Vec::new();
-        for entry in tree.entries.values() {
-            if matches!(entry.kind, EntryKind::Dir) {
-                continue;
-            }
-            if let Some(oid) = entry.git_oid
-                && !pool.has_git(&oid) {
-                    missing_git.push(oid);
-                }
-            if let Some(id) = entry.object_id
-                && !pool.has_blob(&id) {
-                    missing_blobs.push(id);
-                }
-        }
-        if !missing_git.is_empty() {
-            fetcher.prefetch_git(&missing_git);
-        }
-        if !missing_blobs.is_empty() {
-            fetcher.prefetch_blobs(&missing_blobs);
-        }
     }
 
     pub fn stats(&self) -> TreeCacheStats {
@@ -392,6 +341,14 @@ impl TreeCache {
             tree_misses: self.tree_misses.load(Ordering::Relaxed),
         }
     }
+}
+
+fn git_object_of_kind(pool: &ObjectPool, oid: &GitOid, want: GitObjKind) -> VfsResult<Vec<u8>> {
+    let (kind, body) = pool.get_git_object(oid)?;
+    if kind != want {
+        return Err(VfsError::Io(format!("expected git {} for {oid}, found {}", want.as_str(), kind.as_str())));
+    }
+    Ok(body)
 }
 
 #[cfg(test)]

@@ -1397,7 +1397,6 @@ dependencies = [
  "anyhow",
  "blake3",
  "globset",
- "hex",
  "layr-api",
  "layr-cache",
  "layr-collab",
@@ -1405,7 +1404,6 @@ dependencies = [
  "layr-net",
  "layr-objects",
  "libc",
- "rayon",
  "rusqlite",
  "rustix",
  "serde",
@@ -1461,7 +1459,6 @@ dependencies = [
 name = "layr-vfs-fskit"
 version = "2.22.3"
 dependencies = [
- "anyhow",
  "layr-objects",
  "layr-vfs-core",
  "libc",

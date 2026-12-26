@@ -302,7 +302,7 @@ impl Job {
     }
 }
 
-fn retry_eintr(mut lock: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+pub(crate) fn retry_eintr(mut lock: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
     loop {
         match lock() {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}

@@ -104,15 +104,7 @@ pub fn compose_and_publish_image(
     };
 
     let baseline = now_unix().saturating_sub(2).max(1);
-    let build_res = build_erofs_tree_to_pool(
-        &root_dir,
-        baseline,
-        0,
-        0,
-        DEFAULT_IMAGE_CHUNK_SIZE,
-        None,
-        pool,
-    );
+    let build_res = build_erofs_tree_to_pool(&root_dir, baseline, 0, 0, DEFAULT_IMAGE_CHUNK_SIZE, None, pool);
     if let Some(st) = temp_stage {
         let _ = fs::remove_dir_all(st);
     }
@@ -127,17 +119,9 @@ pub fn compose_and_publish_image(
         chunks_pushed = crate::block_store::push_tree_closure_to_peer(pool, client, rep.tree_id, None)?;
     }
 
-    let oci_manifest_digest = if let Some(ref oci_ref) = spec.oci_ref {
-        let digest = push_layr_oci_manifest(
-            oci_ref,
-            spec,
-            &rep.tree_id.to_hex(),
-            rep.manifest.total_bytes,
-        )?;
-        Some(digest)
-    } else {
-        None
-    };
+    let oci_manifest_digest = spec.oci_ref.as_deref()
+        .map(|oci_ref| push_layr_oci_manifest(oci_ref, spec, &rep.tree_id.to_hex(), rep.manifest.total_bytes))
+        .transpose()?;
     let push_ms = t_push.elapsed().as_millis() as u64;
 
     Ok(ImageComposeReport {
@@ -162,7 +146,6 @@ fn copy_dir_merge(src: &Path, dst: &Path) -> Result<()> {
         if ft.is_symlink() {
             let target = fs::read_link(&sp)?;
             let _ = fs::remove_file(&dp);
-            #[cfg(unix)]
             std::os::unix::fs::symlink(&target, &dp)?;
         } else if ft.is_dir() {
             fs::create_dir_all(&dp)?;
@@ -285,11 +268,7 @@ fn resolve_oci_auth_header(host: &str, explicit_token: Option<&str>) -> Result<O
             if let Ok(o) = out
                 && o.status.success() {
                     let pw = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                    if !pw.is_empty() {
-                        let encoded =
-                            base64::engine::general_purpose::STANDARD.encode(format!("AWS:{pw}"));
-                        return Ok(Some(format!("Basic {encoded}")));
-                    }
+                    if !pw.is_empty() { return Ok(Some(basic(&pw))); }
                 }
         }
     }

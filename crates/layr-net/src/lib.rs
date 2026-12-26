@@ -10,6 +10,7 @@ pub mod policy;
 pub mod protocol;
 pub mod remote;
 pub mod s3_sigv4;
+mod util;
 
 pub use cascade::{CascadeStats, PeerActionCache, ReadThroughCascade};
 pub use gc_coord::GcCoordinator;

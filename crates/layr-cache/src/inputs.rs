@@ -37,9 +37,7 @@ impl InputFloor {
         Self { min_output, global: None, subtrees: BTreeMap::new(), files: BTreeMap::new() }
     }
 
-    pub(crate) fn min_global(&mut self, stamp: Stamp) {
-        self.global = Some(self.global.map_or(stamp, |cur| cur.min(stamp)));
-    }
+    pub(crate) fn min_global(&mut self, stamp: Stamp) { lower_to(&mut self.global, stamp); }
 
     pub(crate) fn min_subtree(&mut self, dir: String, stamp: Stamp) {
         if dir.is_empty() {
@@ -53,30 +51,29 @@ impl InputFloor {
         self.files.entry(rel).and_modify(|cur| *cur = (*cur).min(stamp)).or_insert(stamp);
     }
 
-    fn min_ancestors(&self, path: &str, mut f: Option<Stamp>) -> Option<Stamp> {
+    /// The lowest of the global bound, `own` and the bound of each directory above `path`.
+    fn lowest(&self, path: &str, own: Option<&Stamp>) -> Option<Stamp> {
+        let mut floor = self.global;
+        if let Some(&s) = own { lower_to(&mut floor, s); }
         if !self.subtrees.is_empty() {
-            let mut end = 0;
-            while let Some(i) = path[end..].find('/') {
-                end += i;
-                if let Some(&s) = self.subtrees.get(&path[..end]) { f = Some(f.map_or(s, |c| c.min(s))); }
-                end += 1;
+            for dir in parent_dirs(path) {
+                if let Some(&s) = self.subtrees.get(dir) { lower_to(&mut floor, s); }
             }
         }
-        f
+        floor
     }
 
-    fn for_dir(&self, d: &str) -> Option<Stamp> {
-        let mut f = self.global;
-        if let Some(&s) = self.subtrees.get(d) { f = Some(f.map_or(s, |c| c.min(s))); }
-        self.min_ancestors(d, f)
-    }
+    fn for_dir(&self, dir: &str) -> Option<Stamp> { self.lowest(dir, self.subtrees.get(dir)) }
 
-    pub(crate) fn for_file(&self, rel: &str) -> Option<Stamp> {
-        let mut f = self.global;
-        if let Some(&s) = self.files.get(rel) { f = Some(f.map_or(s, |c| c.min(s))); }
-        self.min_ancestors(rel, f)
-    }
+    pub(crate) fn for_file(&self, rel: &str) -> Option<Stamp> { self.lowest(rel, self.files.get(rel)) }
 }
+
+pub(crate) fn lower_to(floor: &mut Option<Stamp>, stamp: Stamp) {
+    *floor = Some(floor.map_or(stamp, |cur| cur.min(stamp)));
+}
+
+/// Each directory above `rel`, outermost first, without the root.
+fn parent_dirs(rel: &str) -> impl Iterator<Item = &str> { rel.match_indices('/').map(|(i, _)| &rel[..i]) }
 
 pub(crate) fn stamp_of(time: SystemTime) -> Stamp {
     time.duration_since(UNIX_EPOCH).map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos()))
@@ -134,17 +131,14 @@ pub(crate) fn capture_obligations(
 ) -> Result<BTreeMap<String, Stamp>, SkipReason> {
     let root_meta = fs::metadata(root).ok().filter(|m| m.is_dir()).ok_or(SkipReason::Unknown)?;
     let root_dev = dev_and_ctime(&root_meta).ok_or(SkipReason::Unknown)?.0;
+    // The mtime and ctime of an input, which must be on the device of `root`.
+    let times = |m: &Metadata| -> Result<(Stamp, Stamp), SkipReason> {
+        let (_, ct) = dev_and_ctime(m).filter(|(dev, _)| *dev == root_dev).ok_or(SkipReason::Unknown)?;
+        Ok((stamp_of(m.modified().map_err(|_| SkipReason::Unknown)?), ct))
+    };
+    let backdated = |mt: Stamp, ct: Stamp| run_start.is_some_and(|s| ct >= s && ct > mt);
 
-    let mut dirs = BTreeSet::new();
-    for rel in tracked.keys() {
-        let mut end = 0;
-        while let Some(i) = rel[end..].find('/') {
-            end += i;
-            dirs.insert(&rel[..end]);
-            end += 1;
-        }
-    }
-
+    let dirs: BTreeSet<&str> = tracked.keys().flat_map(|rel| parent_dirs(rel)).collect();
     layr_objects::cost::add(layr_objects::cost::Cost::FilesStat, (tracked.len() + dirs.len()) as u64);
 
     // Check ancestor directories top-down (sorted by path so parents always precede children)
@@ -155,90 +149,58 @@ pub(crate) fn capture_obligations(
     let mut out = BTreeMap::new();
     for d in dirs {
         let parent = d.rfind('/').map(|i| &d[..i]);
-        if parent.is_some_and(|p| bad_dirs.contains(p)) {
-            bad_dirs.insert(d);
-            out.insert(d.to_owned(), (0, 0));
-            if out.len() > max { return Err(SkipReason::PendingInputs); }
-            continue;
-        }
-        match fs::symlink_metadata(root.join(d)) {
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                bad_dirs.insert(d);
-                out.insert(d.to_owned(), (0, 0));
-            }
-            Err(_) => return Err(SkipReason::Unknown),
-            Ok(m) if !m.is_dir() => {
-                bad_dirs.insert(d);
-                out.insert(d.to_owned(), (0, 0));
-            }
-            Ok(m) => {
-                let (dev, ct) = dev_and_ctime(&m).ok_or(SkipReason::Unknown)?;
-                if dev != root_dev { return Err(SkipReason::Unknown); }
-                let mt = stamp_of(m.modified().map_err(|_| SkipReason::Unknown)?);
-                let anc_ct = parent.and_then(|p| dir_max_ct.get(p).copied()).map_or(ct, |p| p.max(ct));
-                dir_max_ct.insert(d, anc_ct);
-                let is_backdated = parent.is_some_and(|p| backdated_dirs.contains(p))
-                    || run_start.is_some_and(|s| ct >= s && ct > mt);
-                if is_backdated { backdated_dirs.insert(d); }
-                if let Some(df) = floor.for_dir(d) {
-                    let ctime_floor = settled_at.map_or(df, |s| df.max(s));
-                    if is_backdated || anc_ct >= ctime_floor {
-                        out.insert(d.to_owned(), (0, 0));
-                    } else if mt >= df {
-                        out.insert(d.to_owned(), if mt > df { mt } else { (0, 0) });
-                    }
+        let meta = if parent.is_some_and(|p| bad_dirs.contains(p)) { None } else { lstat_input(&root.join(d))?.filter(Metadata::is_dir) };
+        if let Some(m) = meta {
+            let (mt, ct) = times(&m)?;
+            let anc_ct = parent.and_then(|p| dir_max_ct.get(p).copied()).map_or(ct, |p| p.max(ct));
+            dir_max_ct.insert(d, anc_ct);
+            let is_backdated = parent.is_some_and(|p| backdated_dirs.contains(p)) || backdated(mt, ct);
+            if is_backdated { backdated_dirs.insert(d); }
+            if let Some(df) = floor.for_dir(d) {
+                let ctime_floor = settled_at.map_or(df, |s| df.max(s));
+                if is_backdated || anc_ct >= ctime_floor {
+                    out.insert(d.to_owned(), (0, 0));
+                } else if mt >= df {
+                    out.insert(d.to_owned(), if mt > df { mt } else { (0, 0) });
                 }
             }
+        } else {
+            bad_dirs.insert(d);
+            out.insert(d.to_owned(), (0, 0));
         }
         if out.len() > max { return Err(SkipReason::PendingInputs); }
     }
 
-    let files: Vec<(&String, &(GitOid, bool))> = tracked.iter().collect();
-    let file_hits: Result<Vec<Option<(String, Stamp)>>, SkipReason> = files.par_iter().map(|&(rel, &(oid, is_link))| {
+    let owed = |rel: &str, oid: GitOid, is_link: bool| -> Result<Option<Stamp>, SkipReason> {
+        const UNKNOWN_TIME: Option<Stamp> = Some((0, 0));
         let parent = rel.rfind('/').map(|i| &rel[..i]);
-        if parent.is_some_and(|p| bad_dirs.contains(p)) {
-            return Ok(Some(((*rel).clone(), (0, 0))));
-        }
-        let p = root.join(rel);
-        match fs::symlink_metadata(&p) {
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(Some(((*rel).clone(), (0, 0)))),
-            Err(_) => Err(SkipReason::Unknown),
-            Ok(m) => {
-                if m.is_symlink() != is_link || (!is_link && !m.is_file()) {
-                    return Ok(Some(((*rel).clone(), (0, 0))));
-                }
-                let (dev, ct) = dev_and_ctime(&m).ok_or(SkipReason::Unknown)?;
-                if dev != root_dev { return Err(SkipReason::Unknown); }
-                let mt = stamp_of(m.modified().map_err(|_| SkipReason::Unknown)?);
-                let t_max = mt.max(ct);
-                if (verify_blobs || run_start.is_some_and(|s| t_max >= s)) && differs_from_head(&p, oid, is_link) {
-                    return Ok(Some(((*rel).clone(), (0, 0))));
-                }
-                let Some(ff) = floor.for_file(rel) else { return Ok(None); };
-                let ctime_floor = settled_at.map_or(ff, |s| ff.max(s));
-                let anc_tainted = parent.is_some_and(|d| {
-                    backdated_dirs.contains(d) || dir_max_ct.get(d).is_some_and(|&act| act >= ctime_floor)
-                });
-                if anc_tainted {
-                    return Ok(Some(((*rel).clone(), (0, 0))));
-                }
-                let touched_after = ct >= ctime_floor || run_start.is_some_and(|s| ct >= s && ct > mt);
-                if mt > ff && (!touched_after || ct <= mt) {
-                    Ok(Some(((*rel).clone(), mt)))
-                } else if mt >= ff || touched_after {
-                    Ok(Some(((*rel).clone(), (0, 0))))
-                } else {
-                    Ok(None)
-                }
-            }
-        }
-    }).collect();
-
-    for (k, v) in file_hits?.into_iter().flatten() {
-        out.insert(k, v);
+        if parent.is_some_and(|p| bad_dirs.contains(p)) { return Ok(UNKNOWN_TIME); }
+        let path = root.join(rel);
+        let Some(m) = lstat_input(&path)?.filter(|m| if is_link { m.is_symlink() } else { m.is_file() }) else { return Ok(UNKNOWN_TIME) };
+        let (mt, ct) = times(&m)?;
+        if (verify_blobs || run_start.is_some_and(|s| mt.max(ct) >= s)) && differs_from_head(&path, oid, is_link) { return Ok(UNKNOWN_TIME); }
+        let Some(ff) = floor.for_file(rel) else { return Ok(None); };
+        let ctime_floor = settled_at.map_or(ff, |s| ff.max(s));
+        if parent.is_some_and(|d| backdated_dirs.contains(d) || dir_max_ct.get(d).is_some_and(|&act| act >= ctime_floor)) { return Ok(UNKNOWN_TIME); }
+        let touched_after = ct >= ctime_floor || backdated(mt, ct);
+        Ok(if mt > ff && (!touched_after || ct <= mt) { Some(mt) } else if mt >= ff || touched_after { UNKNOWN_TIME } else { None })
+    };
+    let files: Vec<(&String, &(GitOid, bool))> = tracked.iter().collect();
+    let hits = files.par_iter().map(|&(rel, &(oid, is_link))| Ok(owed(rel, oid, is_link)?.map(|stamp| (rel, stamp)))).collect::<Result<Vec<_>, SkipReason>>()?;
+    for (rel, stamp) in hits.into_iter().flatten() {
+        out.insert(rel.clone(), stamp);
         if out.len() > max { return Err(SkipReason::PendingInputs); }
     }
     Ok(out)
+}
+
+/// The metadata of a tracked input itself; `None` when it is gone.
+fn lstat_input(path: &Path) -> Result<Option<Metadata>, SkipReason> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if crate::cache_common::is_not_found_or_not_dir(&e) => Ok(None),
+        Err(_) => Err(SkipReason::Unknown),
+    }
 }
 
 #[cfg(test)]
