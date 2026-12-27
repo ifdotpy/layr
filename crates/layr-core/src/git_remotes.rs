@@ -182,15 +182,36 @@ const EXCLUDE_END: &str = "# layr-managed-caches-end";
 const INHERITED_START: &str = "# layr-inherited-excludes-start";
 const INHERITED_END: &str = "# layr-inherited-excludes-end";
 
+fn git_default_xdg_config_dir() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").filter(|s| !s.is_empty());
+    #[cfg(windows)]
+    let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()));
+    let home = home?;
+    Some(
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(&home).join(".config")),
+    )
+}
+
 /// Default global Git config paths (ignoring `GIT_CONFIG_*`, matching `clean_git_in`).
 pub(crate) fn git_default_global_config_paths() -> Vec<std::path::PathBuf> {
     let home = std::env::var_os("HOME").filter(|s| !s.is_empty());
     #[cfg(windows)]
     let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()));
     let Some(home) = home else { return Vec::new(); };
-    let xdg = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(&home).join(".config"));
+    let Some(xdg) = git_default_xdg_config_dir() else { return Vec::new(); };
     vec![xdg.join("git/config"), std::path::PathBuf::from(home).join(".gitconfig")]
+}
+
+fn has_default_global_attributes() -> bool {
+    let Some(path) = git_default_xdg_config_dir().map(|d| d.join("git/attributes")) else { return false; };
+    match fs::read_to_string(&path) {
+        Ok(s) => s.lines().any(|l| { let t = l.trim(); !t.is_empty() && !t.starts_with('#') }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
 }
 
 /// Single global Git config file matching `git config --global` precedence:
@@ -262,13 +283,21 @@ fn scan_effective_git_configs(dg: &Path, mut f: impl FnMut(&str, &str, Option<&s
 }
 
 /// Inspect effective Git configs (matching `clean_git_in`, which strips `GIT_*`) for settings
-/// disabling split-index, customizing expiry, or enabling filters/CRLF/includes
+/// disabling split-index, customizing expiry, or enabling attributes/CRLF/includes
 /// (`split_enabled`, `has_transform`, `custom_expire`). Fails closed on I/O or parse errors.
+///
+/// Note: `[filter "<driver>"]` sections alone are inert in Git unless matched by an attributes
+/// file (`.gitattributes`, `info/attributes`, `core.attributesFile`, or default XDG
+/// `git/attributes`), so they do not disable pure-Rust index writes on repos without attributes.
 pub(crate) fn inspect_git_index_config(dg: &Path) -> (bool, bool, bool) {
-    let (mut split_enabled, mut has_transform, mut custom_expire) = (true, false, false);
+    let (mut split_enabled, mut custom_expire) = (true, false);
+    let (mut attrs_active, mut autocrlf_active, mut eol_active) = (None, false, false);
     let ok = scan_effective_git_configs(dg, |sec, k, raw_v| {
-        if sec.split(|c: char| c.is_ascii_whitespace() || c == '"' || c == '.').next() == Some("filter") {
-            has_transform = true;
+        if !matches!(
+            (sec, k),
+            ("core", "splitindex" | "attributesfile" | "autocrlf" | "eol")
+                | ("splitindex", "maxpercentchange" | "sharedindexexpire")
+        ) {
             return true;
         }
         let v_opt = match raw_v {
@@ -280,14 +309,20 @@ pub(crate) fn inspect_git_index_config(dg: &Path) -> (bool, bool, bool) {
             ("core", "splitindex", None) => split_enabled = true,
             ("splitindex", "maxpercentchange", Some("0")) => split_enabled = false,
             ("splitindex", "sharedindexexpire", _) => custom_expire = true,
-            ("core", "attributesfile" | "autocrlf" | "eol", None) => has_transform = true,
-            ("core", "attributesfile", Some(v)) if !v.is_empty() => has_transform = true,
-            ("core", "autocrlf" | "eol", Some(v)) if !matches!(v, "false" | "0" | "no" | "off" | "native") => has_transform = true,
+            ("core", "attributesfile", None) => attrs_active = Some(true),
+            ("core", "attributesfile", Some(v)) => attrs_active = Some(!v.is_empty()),
+            ("core", "autocrlf", None) => autocrlf_active = true,
+            ("core", "autocrlf", Some(v)) => autocrlf_active = !matches!(v, "false" | "0" | "no" | "off"),
+            ("core", "eol", None) => eol_active = true,
+            ("core", "eol", Some(v)) => eol_active = !matches!(v, "false" | "0" | "no" | "off" | "native"),
             _ => {}
         }
         true
     });
-    if !ok { has_transform = true; }
+    let has_transform = !ok
+        || autocrlf_active
+        || eol_active
+        || attrs_active.unwrap_or_else(has_default_global_attributes);
     (split_enabled, has_transform, custom_expire)
 }
 
@@ -552,6 +587,31 @@ mod tests {
             assert!(sync_git_info_exclude(&dot_git, &["target"]).is_err());
             assert_eq!(fs::read_to_string(&foreign).unwrap(), "keep\n");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_git_index_config_ignores_inert_filter_and_unrelated_escapes() {
+        let dir = std::env::temp_dir().join(format!("layr-git-cfg-{}", uuid::Uuid::now_v7().simple()));
+        let dg = dir.join(".git");
+        fs::create_dir_all(&dg).unwrap();
+        // Inert `[filter "lfs"]` and escaped quotes in `[alias]` must NOT set `has_transform`.
+        fs::write(
+            dg.join("config"),
+            "[core]\n\tsplitIndex = true\n\tattributesFile =\n[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n\tsmudge = git-lfs smudge -- %f\n\trequired = true\n[alias]\n\tl = !echo \\\"ok\\\"\n",
+        )
+        .unwrap();
+        let (split, has_transform, custom_expire) = inspect_git_index_config(&dg);
+        assert!(split && !has_transform && !custom_expire);
+
+        // Explicit `core.attributesFile` or `core.autocrlf = input` MUST set `has_transform`.
+        fs::write(dg.join("config"), "[core]\n\tattributesFile = /tmp/attrs\n").unwrap();
+        assert!(inspect_git_index_config(&dg).1);
+        fs::write(dg.join("config"), "[core]\n\tattributesFile =\n\tautocrlf = input\n").unwrap();
+        assert!(inspect_git_index_config(&dg).1);
+        // Backslash escape in an inspected key MUST fail closed.
+        fs::write(dg.join("config"), "[core]\n\tattributesFile = C:\\\\attrs\n").unwrap();
+        assert!(inspect_git_index_config(&dg).1);
         let _ = fs::remove_dir_all(&dir);
     }
 }
