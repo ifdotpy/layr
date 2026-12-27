@@ -183,32 +183,38 @@ const INHERITED_START: &str = "# layr-inherited-excludes-start";
 const INHERITED_END: &str = "# layr-inherited-excludes-end";
 
 fn git_default_xdg_config_dir() -> Option<std::path::PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+        return Some(std::path::PathBuf::from(xdg));
+    }
     let home = std::env::var_os("HOME").filter(|s| !s.is_empty());
     #[cfg(windows)]
     let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()));
-    let home = home?;
-    Some(
-        std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(&home).join(".config")),
-    )
+    home.map(|h| std::path::PathBuf::from(h).join(".config"))
 }
 
 /// Default global Git config paths (ignoring `GIT_CONFIG_*`, matching `clean_git_in`).
 pub(crate) fn git_default_global_config_paths() -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::with_capacity(2);
+    if let Some(xdg) = git_default_xdg_config_dir() {
+        paths.push(xdg.join("git/config"));
+    }
     let home = std::env::var_os("HOME").filter(|s| !s.is_empty());
     #[cfg(windows)]
     let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()));
-    let Some(home) = home else { return Vec::new(); };
-    let Some(xdg) = git_default_xdg_config_dir() else { return Vec::new(); };
-    vec![xdg.join("git/config"), std::path::PathBuf::from(home).join(".gitconfig")]
+    if let Some(h) = home {
+        paths.push(std::path::PathBuf::from(h).join(".gitconfig"));
+    }
+    paths
 }
 
-fn has_default_global_attributes() -> bool {
-    let Some(path) = git_default_xdg_config_dir().map(|d| d.join("git/attributes")) else { return false; };
-    match fs::read_to_string(&path) {
-        Ok(s) => s.lines().any(|l| { let t = l.trim(); !t.is_empty() && !t.starts_with('#') }),
+/// Byte-level check for active rules in a Git attributes file. Fails closed on read errors
+/// (other than `NotFound`) and handles non-UTF-8 comments/entries without dropping rules.
+pub(crate) fn attributes_file_has_rules(path: &Path) -> bool {
+    match fs::read(path) {
+        Ok(bytes) => bytes.split(|&b| b == b'\n').any(|line| {
+            let trimmed = line.trim_ascii();
+            !trimmed.is_empty() && !trimmed.starts_with(b"#")
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(_) => true,
     }
@@ -260,19 +266,9 @@ pub(crate) fn scan_simple_git_config(raw: &str, mut f: impl FnMut(&str, &str, Op
     true
 }
 
-/// Scan `/etc/gitconfig` (Linux), default global configs, `common/config`, and `dg/config.worktree`
-/// in Git precedence order (ignoring `GIT_CONFIG_*`, matching `clean_git_in`). Returns `false` on
-/// read errors, includes, or callback rejection.
-fn scan_effective_git_configs(dg: &Path, mut f: impl FnMut(&str, &str, Option<&str>) -> bool) -> bool {
-    let mut paths = Vec::with_capacity(6);
-    #[cfg(target_os = "linux")]
-    paths.push(std::path::PathBuf::from("/etc/gitconfig"));
-    paths.extend(git_default_global_config_paths());
-    let common = crate::git_index::common_git_dir(dg);
-    paths.push(common.join("config"));
-    if common != dg { paths.push(dg.join("config.worktree")); }
+fn scan_git_config_paths(paths: &[std::path::PathBuf], mut f: impl FnMut(&str, &str, Option<&str>) -> bool) -> bool {
     for p in paths {
-        let raw = match fs::read_to_string(&p) {
+        let raw = match fs::read_to_string(p) {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return false,
@@ -282,17 +278,26 @@ fn scan_effective_git_configs(dg: &Path, mut f: impl FnMut(&str, &str, Option<&s
     true
 }
 
-/// Inspect effective Git configs (matching `clean_git_in`, which strips `GIT_*`) for settings
-/// disabling split-index, customizing expiry, or enabling attributes/CRLF/includes
-/// (`split_enabled`, `has_transform`, `custom_expire`). Fails closed on I/O or parse errors.
-///
-/// Note: `[filter "<driver>"]` sections alone are inert in Git unless matched by an attributes
-/// file (`.gitattributes`, `info/attributes`, `core.attributesFile`, or default XDG
-/// `git/attributes`), so they do not disable pure-Rust index writes on repos without attributes.
-pub(crate) fn inspect_git_index_config(dg: &Path) -> (bool, bool, bool) {
+/// Scan `/etc/gitconfig` (Linux), default global configs, `common/config`, and `dg/config.worktree`
+/// in Git precedence order (ignoring `GIT_CONFIG_*`, matching `clean_git_in`). Returns `false` on
+/// read errors, includes, or callback rejection.
+fn scan_effective_git_configs(dg: &Path, f: impl FnMut(&str, &str, Option<&str>) -> bool) -> bool {
+    let mut paths = Vec::with_capacity(6);
+    #[cfg(target_os = "linux")]
+    paths.push(std::path::PathBuf::from("/etc/gitconfig"));
+    paths.extend(git_default_global_config_paths());
+    let common = crate::git_index::common_git_dir(dg);
+    paths.push(common.join("config"));
+    paths.push(dg.join("config.worktree"));
+    scan_git_config_paths(&paths, f)
+}
+
+fn inspect_git_index_config_with(
+    config_paths: &[std::path::PathBuf], default_global_attrs: Option<&Path>, system_attrs: Option<&Path>,
+) -> (bool, bool, bool) {
     let (mut split_enabled, mut custom_expire) = (true, false);
     let (mut attrs_active, mut autocrlf_active, mut eol_active) = (None, false, false);
-    let ok = scan_effective_git_configs(dg, |sec, k, raw_v| {
+    let ok = scan_git_config_paths(config_paths, |sec, k, raw_v| {
         if !matches!(
             (sec, k),
             ("core", "splitindex" | "attributesfile" | "autocrlf" | "eol")
@@ -305,25 +310,51 @@ pub(crate) fn inspect_git_index_config(dg: &Path) -> (bool, bool, bool) {
             None => None,
         };
         match (sec, k, v_opt.as_deref()) {
-            ("core", "splitindex", Some(v)) => split_enabled = !matches!(v, "false" | "0" | "no" | "off"),
-            ("core", "splitindex", None) => split_enabled = true,
+            ("core", "splitindex", Some("false" | "0" | "no" | "off")) => split_enabled = false,
+            ("core", "splitindex", Some("true" | "1" | "yes" | "on") | None) => split_enabled = true,
+            ("core", "splitindex", _) => return false,
             ("splitindex", "maxpercentchange", Some("0")) => split_enabled = false,
             ("splitindex", "sharedindexexpire", _) => custom_expire = true,
             ("core", "attributesfile", None) => attrs_active = Some(true),
             ("core", "attributesfile", Some(v)) => attrs_active = Some(!v.is_empty()),
-            ("core", "autocrlf", None) => autocrlf_active = true,
-            ("core", "autocrlf", Some(v)) => autocrlf_active = !matches!(v, "false" | "0" | "no" | "off"),
-            ("core", "eol", None) => eol_active = true,
-            ("core", "eol", Some(v)) => eol_active = !matches!(v, "false" | "0" | "no" | "off" | "native"),
+            ("core", "autocrlf", Some("false" | "0" | "no" | "off")) => autocrlf_active = false,
+            ("core", "autocrlf", Some("true" | "1" | "yes" | "on" | "input") | None) => autocrlf_active = true,
+            ("core", "autocrlf", _) => return false,
+            ("core", "eol", Some("native")) => eol_active = false,
+            ("core", "eol", Some("lf" | "crlf")) => eol_active = true,
+            ("core", "eol", _) => return false,
             _ => {}
         }
         true
     });
-    let has_transform = !ok
-        || autocrlf_active
-        || eol_active
-        || attrs_active.unwrap_or_else(has_default_global_attributes);
+    let has_sys_attrs = system_attrs.is_some_and(attributes_file_has_rules);
+    let has_global_attrs = attrs_active.unwrap_or_else(|| default_global_attrs.is_some_and(attributes_file_has_rules));
+    let has_transform = !ok || autocrlf_active || eol_active || has_sys_attrs || has_global_attrs;
     (split_enabled, has_transform, custom_expire)
+}
+
+/// Inspect effective Git configs (matching `clean_git_in`, which strips `GIT_*`) for settings
+/// disabling split-index, customizing expiry, or enabling attributes/CRLF/includes
+/// (`split_enabled`, `has_transform`, `custom_expire`). Fails closed on I/O or parse errors.
+///
+/// Note: `[filter "<driver>"]` sections alone are inert in Git unless matched by an attributes
+/// file (`.gitattributes`, `info/attributes`, `core.attributesFile`, default XDG `git/attributes`,
+/// or system `/etc/gitattributes`), so they do not disable pure-Rust index writes on repos without
+/// attributes.
+pub(crate) fn inspect_git_index_config(dg: &Path) -> (bool, bool, bool) {
+    let mut paths = Vec::with_capacity(6);
+    #[cfg(target_os = "linux")]
+    paths.push(std::path::PathBuf::from("/etc/gitconfig"));
+    paths.extend(git_default_global_config_paths());
+    let common = crate::git_index::common_git_dir(dg);
+    paths.push(common.join("config"));
+    paths.push(dg.join("config.worktree"));
+    let default_global_attrs = git_default_xdg_config_dir().map(|d| d.join("git/attributes"));
+    #[cfg(unix)]
+    let system_attrs = Some(Path::new("/etc/gitattributes"));
+    #[cfg(not(unix))]
+    let system_attrs: Option<&Path> = None;
+    inspect_git_index_config_with(&paths, default_global_attrs.as_deref(), system_attrs)
 }
 
 /// Pure-Rust check matching `clean_git_in` (which strips `GIT_*`) whether Git config declares any
@@ -595,23 +626,49 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("layr-git-cfg-{}", uuid::Uuid::now_v7().simple()));
         let dg = dir.join(".git");
         fs::create_dir_all(&dg).unwrap();
-        // Inert `[filter "lfs"]` and escaped quotes in `[alias]` must NOT set `has_transform`.
+        let cfg = dg.join("config");
+        let wt_cfg = dg.join("config.worktree");
+        let xdg_attrs = dir.join("xdg-attributes");
+        let sys_attrs = dir.join("sys-attributes");
+        let cfgs = vec![cfg.clone(), wt_cfg.clone()];
+
+        // Isolated from host gitconfig: inert `[filter "lfs"]` and escaped `[alias]` allow fast path.
         fs::write(
-            dg.join("config"),
-            "[core]\n\tsplitIndex = true\n\tattributesFile =\n[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n\tsmudge = git-lfs smudge -- %f\n\trequired = true\n[alias]\n\tl = !echo \\\"ok\\\"\n",
+            &cfg,
+            "[core]\n\tsplitIndex = true\n[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n\tsmudge = git-lfs smudge -- %f\n\trequired = true\n[alias]\n\tl = !echo \\\"ok\\\"\n",
         )
         .unwrap();
-        let (split, has_transform, custom_expire) = inspect_git_index_config(&dg);
+        let (split, has_transform, custom_expire) =
+            inspect_git_index_config_with(&cfgs, Some(&xdg_attrs), Some(&sys_attrs));
         assert!(split && !has_transform && !custom_expire);
 
-        // Explicit `core.attributesFile` or `core.autocrlf = input` MUST set `has_transform`.
-        fs::write(dg.join("config"), "[core]\n\tattributesFile = /tmp/attrs\n").unwrap();
-        assert!(inspect_git_index_config(&dg).1);
-        fs::write(dg.join("config"), "[core]\n\tattributesFile =\n\tautocrlf = input\n").unwrap();
-        assert!(inspect_git_index_config(&dg).1);
-        // Backslash escape in an inspected key MUST fail closed.
-        fs::write(dg.join("config"), "[core]\n\tattributesFile = C:\\\\attrs\n").unwrap();
-        assert!(inspect_git_index_config(&dg).1);
+        // XDG attributes with non-UTF-8 comment + active rule triggers transform; empty core.attributesFile overrides it.
+        fs::write(&xdg_attrs, b"# \xff comment\n*.bin filter=lfs\n").unwrap();
+        assert!(inspect_git_index_config_with(&cfgs, Some(&xdg_attrs), Some(&sys_attrs)).1);
+        fs::write(&cfg, "[core]\n\tattributesFile =\n").unwrap();
+        assert!(!inspect_git_index_config_with(&cfgs, Some(&xdg_attrs), Some(&sys_attrs)).1);
+
+        // System attributes always trigger transform even when core.attributesFile is empty.
+        fs::write(&sys_attrs, b"*.dat filter=lfs\n").unwrap();
+        assert!(inspect_git_index_config_with(&cfgs, Some(&xdg_attrs), Some(&sys_attrs)).1);
+        fs::remove_file(&sys_attrs).unwrap();
+
+        // Main worktree config.worktree overrides take effect.
+        fs::write(&wt_cfg, "[core]\n\tattributesFile = /tmp/wt-attrs\n").unwrap();
+        assert!(inspect_git_index_config_with(&cfgs, Some(&xdg_attrs), Some(&sys_attrs)).1);
+        fs::remove_file(&wt_cfg).unwrap();
+
+        // Valid autocrlf override clears earlier valid value, but invalid value stays fail-closed.
+        fs::write(&cfg, "[core]\n\tattributesFile =\n\tautocrlf = input\n").unwrap();
+        assert!(inspect_git_index_config_with(&cfgs, Some(&xdg_attrs), Some(&sys_attrs)).1);
+        fs::write(&cfg, "[core]\n\tattributesFile =\n\tautocrlf = input\n\tautocrlf = false\n").unwrap();
+        assert!(!inspect_git_index_config_with(&cfgs, Some(&xdg_attrs), Some(&sys_attrs)).1);
+        fs::write(&cfg, "[core]\n\tattributesFile =\n\tautocrlf = bogus\n\tautocrlf = false\n").unwrap();
+        assert!(inspect_git_index_config_with(&cfgs, Some(&xdg_attrs), Some(&sys_attrs)).1);
+
+        // Backslash escape in an inspected key fails closed.
+        fs::write(&cfg, "[core]\n\tattributesFile = C:\\\\attrs\n").unwrap();
+        assert!(inspect_git_index_config_with(&cfgs, Some(&xdg_attrs), Some(&sys_attrs)).1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -446,8 +446,7 @@ pub(crate) fn common_git_dir(dot_git_dir: &Path) -> PathBuf {
 
 fn can_write_index(dot_git_dir: &Path, work_tree: &Path) -> bool {
     let common = common_git_dir(dot_git_dir);
-    let has_info_attrs = fs::read_to_string(common.join("info/attributes"))
-        .is_ok_and(|s| s.lines().any(|l| { let t = l.trim(); !t.is_empty() && !t.starts_with('#') }));
+    let has_info_attrs = crate::git_remotes::attributes_file_has_rules(&common.join("info/attributes"));
     !crate::git_remotes::inspect_git_index_config(dot_git_dir).1 && !has_info_attrs
         && !dot_git_dir.join("index").symlink_metadata().is_ok_and(|m| m.file_type().is_symlink())
         && dot_git_dir.join("index.lock").symlink_metadata().is_err()
