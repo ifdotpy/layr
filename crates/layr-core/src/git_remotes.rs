@@ -283,14 +283,10 @@ fn scan_effective_git_configs_with(
     mut f: impl FnMut(&str, &str, Option<&str>) -> bool,
 ) -> bool {
     if !scan_git_config_paths(base_configs, &mut f) { return false; }
-    let (mut wt_enabled, mut fmt_v1) = (false, false);
+    let mut wt_enabled = false;
     let common_slice = [common_config.to_path_buf()];
     let ok = scan_git_config_paths(&common_slice, |sec, k, raw_v| {
-        if (sec, k) == ("core", "repositoryformatversion") {
-            let Some(v) = raw_v.and_then(strip_git_cfg_val) else { return false; };
-            let Ok(ver) = v.parse::<u32>() else { return false; };
-            fmt_v1 = ver >= 1;
-        } else if (sec, k) == ("extensions", "worktreeconfig") {
+        if (sec, k) == ("extensions", "worktreeconfig") {
             let v_opt = match raw_v {
                 Some(rv) => match strip_git_cfg_val(rv) { Some(s) => Some(s.to_ascii_lowercase()), None => return false },
                 None => None,
@@ -304,7 +300,7 @@ fn scan_effective_git_configs_with(
         f(sec, k, raw_v)
     });
     if !ok { return false; }
-    if fmt_v1 && wt_enabled {
+    if wt_enabled {
         let wt_slice = [wt_config.to_path_buf()];
         return scan_git_config_paths(&wt_slice, &mut f);
     }
@@ -686,11 +682,15 @@ mod tests {
         fs::remove_file(&sys_attrs).unwrap();
 
         // Stale config.worktree is ignored when extensions.worktreeConfig is disabled,
-        // and honored when extensions.worktreeConfig = true.
+        // and honored when extensions.worktreeConfig = true (including repositoryformatversion = 0).
         fs::write(&cfg, "[core]\n\tattributesFile =\n\tautocrlf = input\n").unwrap();
         fs::write(&wt_cfg, "[core]\n\tautocrlf = false\n").unwrap();
         assert!(check().1, "disabled worktreeConfig must not let stale config.worktree cancel autocrlf");
+        fs::write(&cfg, "[core]\n\trepositoryformatversion = 0\n\tattributesFile =\n[extensions]\n\tworktreeConfig = true\n").unwrap();
+        fs::write(&wt_cfg, "[core]\n\tautocrlf = input\n").unwrap();
+        assert!(check().1, "format 0 repo with worktreeConfig = true must honor config.worktree autocrlf=input");
         fs::write(&cfg, "[core]\n\trepositoryformatversion = 1\n\tattributesFile =\n\tautocrlf = input\n[extensions]\n\tworktreeConfig = true\n").unwrap();
+        fs::write(&wt_cfg, "[core]\n\tautocrlf = false\n").unwrap();
         assert!(!check().1, "enabled worktreeConfig applies config.worktree autocrlf=false");
         fs::write(&wt_cfg, "[core]\n\tattributesFile = /tmp/wt-attrs\n").unwrap();
         assert!(check().1, "enabled worktreeConfig applies config.worktree attributesFile");
