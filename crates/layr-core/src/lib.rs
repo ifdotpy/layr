@@ -41,7 +41,7 @@ pub use model::*;
 pub use repo::{short_oid, CloneProjectGuard, FlatFile, LineWorkspaceGuard, PreparedMerge, Repo};
 pub use repo_archive::{ArchiveCandidate, ArchivedLine, ARCHIVE_DIR};
 pub use repo_gc::{dir_contains_project_db, discover_project_dirs, ActivityBackfill, RunStateRemoved, RunStateSkip, RunStateSweep};
-pub use repo_lines::{NativeOnlyRef, NativeRefImportReport};
+pub use repo_lines::{shell_quote_arg, NativeOnlyRef, NativeRefImportReport};
 pub use revset::{eval_revset, RevsetContext};
 
 #[cfg(test)]

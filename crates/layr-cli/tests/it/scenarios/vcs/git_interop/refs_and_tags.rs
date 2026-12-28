@@ -183,6 +183,8 @@ fn native_ref_list_and_import_unblocks_close() {
     let imp = sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "w"]).ok().unwrap();
     assert!(imp.stdout.contains("Imported 4 ref(s)"), "stdout: {}", imp.stdout);
     assert!(imp.stdout.contains("without `--branch` publishes every recorded tag"), "stdout: {}", imp.stdout);
+    assert!(!imp.stdout.contains("refs/tags/<name>"), "multi-tag notice must use a real ref name: {}", imp.stdout);
+    assert!(imp.stdout.contains("layr git ref delete refs/tags/archive/"), "stdout: {}", imp.stdout);
     assert_eq!(
         serde_json::from_str::<Vec<serde_json::Value>>(
             &sb.layr(layr_bin(), Some(&main), ["git", "ref", "native", "w", "--json"]).ok().unwrap().stdout
@@ -313,19 +315,30 @@ fn native_ref_shared_worktree_readonly_and_symlink_guards() {
     let close_err = sb.layr(layr_bin(), Some(&main), ["close", "wt"]).run().unwrap();
     assert!(!close_err.success && close_err.stderr.contains("refs/worktree/keep"), "stderr: {}", close_err.stderr);
 
-    // 2. Listing and `--dry-run` create no new lock files.
-    let locks_dir = sb.home().join("projects/demo/locks");
-    let before_locks: std::collections::BTreeSet<_> = fs::read_dir(&locks_dir)
-        .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
-        .unwrap_or_default();
+    // 2. Listing and `--dry-run` perform zero writes across the entire project directory.
+    let proj_dir = sb.home().join("projects/demo");
+    let snap_tree = |root: &std::path::Path| -> std::collections::BTreeMap<std::path::PathBuf, (u64, Option<std::time::SystemTime>)> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            if let Ok(rd) = fs::read_dir(&d) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if let Ok(m) = fs::symlink_metadata(&p) {
+                        out.insert(p.clone(), (m.len(), m.modified().ok()));
+                        if m.is_dir() { stack.push(p); }
+                    }
+                }
+            }
+        }
+        out
+    };
+    let before = snap_tree(&proj_dir);
     let listed = sb.layr(layr_bin(), Some(&main), ["git", "ref", "native", "--json"]).ok().unwrap();
     assert!(listed.stdout.contains("refs/worktree/keep"), "stdout: {}", listed.stdout);
     let dry = sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "wt", "--dry-run"]).ok().unwrap();
     assert!(dry.stdout.contains("Would import refs/worktree/keep"), "stdout: {}", dry.stdout);
-    let after_locks: std::collections::BTreeSet<_> = fs::read_dir(&locks_dir)
-        .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
-        .unwrap_or_default();
-    assert_eq!(before_locks, after_locks, "read-only list and dry-run must not create lock files");
+    assert_eq!(before, snap_tree(&proj_dir), "read-only list and dry-run must not write or touch files");
 
     // 3. Importing `refs/worktree/keep` unblocks closing the shared worktree.
     sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "wt", "refs/worktree/keep"]).ok().unwrap();
@@ -352,5 +365,12 @@ fn native_ref_shared_worktree_readonly_and_symlink_guards() {
         std::os::unix::fs::symlink(ext.join(".git"), evil.join(".git")).unwrap();
         let err = sb2.layr(layr_bin(), Some(&m2), ["git", "ref", "import", "--line", "evil"]).run().unwrap();
         assert!(!err.success && err.stderr.contains("not a plain directory"), "stderr: {}", err.stderr);
+
+        // 5. Foreign second entry in `objects/info/alternates` is rejected fail-closed.
+        let alt = m2.join(".git/objects/info/alternates");
+        let orig = fs::read_to_string(&alt).unwrap();
+        fs::write(&alt, format!("{orig}{}\n", ext.join(".git/objects").display())).unwrap();
+        let alt_err = sb2.layr(layr_bin(), Some(&m2), ["git", "ref", "native", "main"]).run().unwrap();
+        assert!(!alt_err.success && alt_err.stderr.contains("not a valid Layr Git mirror"), "stderr: {}", alt_err.stderr);
     }
 }

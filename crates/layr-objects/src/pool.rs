@@ -229,7 +229,7 @@ impl ObjectPool {
 
     /// Follow a chain of `GitObjKind::Tag` objects starting at `start`, returning all visited tag
     /// OIDs and the final non-tag `(oid, kind)` (or `Ok(None)` if `allow_missing` and an object
-    /// is absent from the pool). Fails closed on tag cycles, decode errors, and unreadable objects.
+    /// is absent from a local-only pool). Fails closed on cycles, decode errors, and read/fetch errors.
     pub fn peel_git_tag_chain(
         &self, start: &GitOid, pinned: bool, allow_missing: bool,
     ) -> Result<Option<(Vec<GitOid>, GitOid, GitObjKind)>> {
@@ -238,6 +238,9 @@ impl ObjectPool {
         let mut seen = HashSet::new();
         loop {
             if !seen.insert(cur) { bail!("Git tag cycle detected at {cur}"); }
+            if allow_missing && self.fetcher.is_none() && !self.git_object_exists(&cur)? {
+                return Ok(None);
+            }
             let res = if pinned { self.get_git_object_pinned(&cur) } else { self.get_git_object(&cur) };
             match res {
                 Ok((GitObjKind::Tag, raw)) => {
@@ -247,7 +250,6 @@ impl ObjectPool {
                     cur = next;
                 }
                 Ok((kind, _)) => return Ok(Some((tags, cur, kind))),
-                Err(_) if allow_missing && !self.git_object_exists(&cur)? => return Ok(None),
                 Err(e) => return Err(e).with_context(|| format!("read Git object {cur} while peeling tag chain")),
             }
         }

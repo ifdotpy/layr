@@ -1081,11 +1081,9 @@ pub fn cmd_ref_import(ctx: &CliCtx, refs: Vec<String>, immutable: bool, dry_run:
             if immutable {
                 println!("Note: `layr push <git-remote>` without `--branch` publishes every recorded tag under refs/tags/* (use `--branch` to push only a branch).");
             } else {
-                let del = match report.imported_tags.as_slice() {
-                    [one] => one.as_str(),
-                    _ => "refs/tags/<name>",
-                };
-                println!("Note: `layr push <git-remote>` without `--branch` publishes every recorded tag under refs/tags/* (use `--branch` to push only a branch, or `layr git ref delete {del}` to remove).");
+                let quoted = layr_core::shell_quote_arg(&report.imported_tags[0]);
+                let extra = if report.imported_tags.len() > 1 { " (repeat for any other unwanted tag)" } else { "" };
+                println!("Note: `layr push <git-remote>` without `--branch` publishes every recorded tag under refs/tags/* (use `--branch` to push only a branch, or `layr git ref delete {quoted}` to remove{extra}).");
             }
         }
     })

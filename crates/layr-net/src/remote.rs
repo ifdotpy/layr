@@ -1235,17 +1235,13 @@ fn collect_push_objects(repo: &Repo, snapshot: &ProjectMetaSnapshot, include_cac
         }
     }
     for r in &snapshot.refs {
-        if git_layers.contains(&r.layer) && let Ok(go) = GitOid::from_hex(&r.target_oid) && !commit_oids.contains(&go)
-            && let Some((tags, target, kind)) = pool.peel_git_tag_chain(&go, false, true)?
-        {
+        if git_layers.contains(&r.layer) && let Ok(go) = GitOid::from_hex(&r.target_oid) && !commit_oids.contains(&go) {
+            let (tags, target, kind) = pool.peel_git_tag_chain(&go, false, false)?.ok_or_else(|| anyhow!("missing Git object {go} referenced by {}", r.name))?;
             git_oids.extend(tags);
             match kind {
                 GitObjKind::Tree => collect_git_tree_closure(pool, &target, &mut git_oids),
                 GitObjKind::Blob => { git_oids.insert(target); }
-                GitObjKind::Commit => {
-                    git_oids.insert(target);
-                    if let Ok((GitObjKind::Commit, raw)) = pool.get_git_object(&target) && let Ok(gc) = layr_objects::decode_git_commit(&raw) { collect_git_tree_closure(pool, &gc.tree, &mut git_oids); }
-                }
+                GitObjKind::Commit => { git_oids.insert(target); collect_git_tree_closure(pool, &layr_objects::decode_git_commit(&pool.get_git_object(&target)?.1)?.tree, &mut git_oids); }
                 GitObjKind::Tag => {}
             }
         }
@@ -1472,7 +1468,7 @@ impl ObjectPull {
     /// Make the Git objects `roots` and everything their trees/tags refer to local.
     /// Objects in `required` (such as annotated tag objects and their targets) fail closed if absent.
     async fn pull_git(&mut self, roots: Vec<GitOid>, mut required: HashSet<GitOid>) -> Result<()> {
-        let mut seen = HashSet::new();
+        let (mut seen, mut present_ok) = (HashSet::new(), HashSet::new());
         let mut wave: Vec<GitOid> = roots.into_iter().filter(|o| seen.insert(*o)).collect();
         while !wave.is_empty() {
             let p = self.pool.clone();
@@ -1480,27 +1476,21 @@ impl ObjectPull {
                 p.missing_git_for_transfer(&wave).map(|m| wave.into_iter().partition(|o| m.contains(o)))
             }).await?;
             self.count.skipped += present.len();
-            let fetched = self.fetch_wave(missing.clone()).await?;
-            let fetched_set: HashSet<GitOid> = fetched.iter().copied().collect();
-            if let Some(lost) = missing.iter().find(|o| required.contains(o) && !fetched_set.contains(o)) {
-                bail!("remote did not provide required Git object {lost}");
-            }
+            let fetched = self.fetch_wave(missing).await?;
             self.count.git += fetched.len();
             present.extend(fetched);
             wave = Vec::new();
             for oid in present {
                 match self.pool.get_git_object(&oid) {
-                    Ok((GitObjKind::Tree, raw)) => if let Ok(entries) = decode_git_tree(&raw) { wave.extend(entries.into_iter().map(|e| e.oid).filter(|o| seen.insert(*o))); },
-                    Ok((GitObjKind::Tag, raw)) => {
-                        let (target, _) = layr_objects::decode_git_tag(&raw).with_context(|| format!("decode pulled Git tag {oid}"))?;
-                        required.insert(target);
-                        if seen.insert(target) { wave.push(target); }
-                    }
+                    Ok((GitObjKind::Tree, raw)) => { present_ok.insert(oid); if let Ok(entries) = decode_git_tree(&raw) { wave.extend(entries.into_iter().map(|e| e.oid).filter(|o| seen.insert(*o))); } }
+                    Ok((GitObjKind::Tag, raw)) => { present_ok.insert(oid); let (target, _) = layr_objects::decode_git_tag(&raw).with_context(|| format!("decode pulled Git tag {oid}"))?; required.insert(target); if seen.insert(target) { wave.push(target); } }
+                    Ok(_) => { present_ok.insert(oid); }
                     Err(e) if required.contains(&oid) => return Err(e).with_context(|| format!("read required Git object {oid}")),
-                    _ => {}
+                    Err(_) => {}
                 }
             }
         }
+        if let Some(lost) = required.iter().find(|o| !present_ok.contains(o)) { bail!("remote did not provide required Git object {lost}"); }
         Ok(())
     }
 }
@@ -1772,18 +1762,21 @@ fn prune_meta_snapshot_caches_with_pool(meta: &mut ProjectMetaSnapshot, max_keep
         entries.truncate(max_keep);
         kept_entries.extend(entries);
     }
-    let mut keep_oids: HashSet<String> = meta.refs.iter().map(|r| r.target_oid.clone()).collect();
-    if let Some(pool) = pool {
-        for r in &meta.refs {
-            if let Ok(go) = GitOid::from_hex(&r.target_oid) && let Ok(Some((_, target, _))) = pool.peel_git_tag_chain(&go, false, true) {
-                keep_oids.insert(target.to_hex());
-            }
+    let (mut keep_oids, known_commits): (HashSet<String>, HashSet<&str>) = (
+        meta.refs.iter().map(|r| r.target_oid.clone()).chain(kept_entries.iter().map(|ce| ce.commit_oid.clone())).collect(),
+        meta.commits.iter().map(|c| c.oid.as_str()).collect(),
+    );
+    let mut uncertain = false;
+    for r in meta.refs.iter().filter(|r| !known_commits.contains(r.target_oid.as_str())) {
+        match pool.and_then(|p| GitOid::from_hex(&r.target_oid).ok().and_then(|go| p.peel_git_tag_chain(&go, false, false).ok().flatten())) {
+            Some((_, target, _)) => { keep_oids.insert(target.to_hex()); }
+            None if pool.is_some() => uncertain = true,
+            None => {}
         }
     }
-    for ce in &kept_entries { keep_oids.insert(ce.commit_oid.clone()); }
     let enc_layers: HashSet<String> = meta.layers.iter().filter(|l| l.visibility.is_encrypted()).map(|l| l.name.clone()).collect();
     meta.cache_entries = kept_entries;
-    meta.commits.retain(|c| keep_oids.contains(&c.oid) || enc_layers.contains(&c.layer));
+    if !uncertain { meta.commits.retain(|c| keep_oids.contains(&c.oid) || enc_layers.contains(&c.layer)); }
 }
 
 // =============================================================================

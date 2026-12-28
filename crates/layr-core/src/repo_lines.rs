@@ -45,16 +45,66 @@ struct ScannedNativeRef {
     info: NativeOnlyRef,
 }
 
+#[derive(Clone, Debug)]
+struct RawGitRef {
+    name: String,
+    kind: String,
+    oid: String,
+    peeled_kind: String,
+    peeled_oid: String,
+    symref: Option<String>,
+}
+
 fn is_private_worktree_ref(name: &str) -> bool {
     ["refs/worktree/", "refs/bisect/", "refs/rewritten/"].iter().any(|p| name.starts_with(p))
 }
 
-pub(crate) fn shell_quote_arg(s: &str) -> String {
+pub fn shell_quote_arg(s: &str) -> String {
     if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b':' | b'@')) {
         s.to_owned()
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
     }
+}
+
+/// Validate every entry in `objects/info/alternates` against the project's Layr object pool and
+/// `git-packs` directory. When `allow_repair` is true, rebinds missing relocated Layr paths.
+fn validate_or_repair_git_alternates(
+    project_dir: &Path, pool_git_dir: &Path, shared: bool, dg: &Path, allow_repair: bool,
+) -> bool {
+    let common = project_dir.join("common.git");
+    let target = if shared { &common } else { dg };
+    if !target.symlink_metadata().is_ok_and(|m| m.is_dir()) { return false; }
+    let alt = target.join("objects/info/alternates");
+    if Repo::ensure_no_symlink_ancestors(target, "objects/info/alternates").is_err()
+        || !alt.symlink_metadata().is_ok_and(|m| m.is_file()) { return false; }
+    let Ok(raw) = fs::read_to_string(&alt) else { return false };
+    let lines: Vec<&str> = raw.lines().filter(|s| !s.is_empty()).collect();
+    if lines.is_empty() { return false; }
+    let packs = project_dir.join("git-packs");
+    let matches_path = |p: &Path, target: &Path| {
+        p == target || (p.is_absolute() && p.canonicalize().ok().zip(target.canonicalize().ok()).is_some_and(|(a, b)| a == b))
+    };
+    let mut needs_rebind = false;
+    let mut has_pool = false;
+    let mut has_packs = false;
+    for line in &lines {
+        let p = Path::new(line);
+        if !p.is_absolute() { return false; }
+        if matches_path(p, pool_git_dir) { has_pool = true; }
+        else if matches_path(p, &packs) { has_packs = true; }
+        else if matches!(p.try_exists(), Ok(false)) && p.ends_with("objects/git") { has_pool = true; needs_rebind = true; }
+        else if matches!(p.try_exists(), Ok(false)) && p.ends_with("git-packs") { needs_rebind = true; }
+        else { return false; }
+    }
+    if !has_pool { return false; }
+    if !allow_repair { return true; }
+    if needs_rebind || (packs.is_dir() && !has_packs) {
+        let mut body = format!("{}\n", pool_git_dir.display());
+        if packs.is_dir() { body.push_str(&format!("{}\n", packs.display())); }
+        return crate::git::write_alternates_atomic(&alt, &body).is_ok();
+    }
+    true
 }
 
 impl Repo {
@@ -544,29 +594,7 @@ impl Repo {
     /// Identify our object pool by directory, including aliases such as
     /// /tmp and /private/tmp. Only repair a missing Layr pool after a move.
     pub(crate) fn sync_git_alternates_if_stale(&self, dg: &Path) -> bool {
-        let common = self.common_git();
-        let dg = if self.shared_git() {
-            if !common.symlink_metadata().is_ok_and(|m| m.is_dir()) { return false; }
-            &common
-        } else { dg };
-        let alt = dg.join("objects/info/alternates");
-        if Self::ensure_no_symlink_ancestors(dg, "objects/info/alternates").is_err()
-            || !alt.symlink_metadata().is_ok_and(|m| m.is_file()) { return false; }
-        let Ok(raw) = fs::read_to_string(&alt) else { return false };
-        let Some(first) = raw.lines().map(Path::new).next() else { return false };
-        let pool = self.pool.git_objects_dir();
-        if first == pool || (first.is_absolute() && first.canonicalize().ok().zip(pool.canonicalize().ok()).is_some_and(|(a,b)| a == b)) {
-            let packs = self.git_packs_dir();
-            if packs.is_dir() && !raw.lines().any(|s| Path::new(s) == packs) {
-                return crate::git::write_alternates_atomic(&alt, &format!("{}\n{}\n", raw.trim_end(), packs.display())).is_ok();
-            }
-            return true;
-        }
-        if !first.is_absolute() { return false; }
-        if !first.ends_with("objects/git") || !matches!(first.try_exists(), Ok(false)) { return false; }
-        let mut body = format!("{}\n", pool.display());
-        if self.git_packs_dir().is_dir() { body.push_str(&format!("{}\n", self.git_packs_dir().display())); }
-        crate::git::write_alternates_atomic(&alt, &body).is_ok()
+        validate_or_repair_git_alternates(&self.project_dir, &self.pool.git_objects_dir(), self.shared_git(), dg, true)
     }
 
     pub(crate) fn check_no_staged_git_index_edits(
@@ -1041,12 +1069,16 @@ impl Repo {
             self.index_git_history_scanned(crate::layer::MAIN_LAYER, &commit_tips, true, &clean_blobs)?
         };
 
-        // Re-verify native refs still match what we scanned (guard against concurrent native Git writes).
-        let after_scan = self.scan_line_native_only_refs(&line, false, false)?;
-        let after_map: HashMap<&str, &str> = after_scan.iter().map(|r| (r.info.name.as_str(), r.info.oid.as_str())).collect();
-        for item in &chosen {
-            if after_map.get(item.info.name.as_str()).copied() != Some(item.info.oid.as_str()) {
-                bail!("native Git ref '{}' in line '{line_name}' changed during import; retry", item.info.name);
+        // Re-verify raw Git refs (exact OID and direct, non-symbolic status) still match our scan.
+        for (dg, _) in &by_dir {
+            let raw_now: HashMap<String, (String, Option<String>)> = Self::read_raw_git_refs(dg, line_name)?
+                .into_iter()
+                .map(|r| (r.name, (r.oid, r.symref)))
+                .collect();
+            for item in chosen.iter().filter(|c| &c.git_dir == dg) {
+                if raw_now.get(&item.info.name) != Some(&(item.info.oid.clone(), None)) {
+                    bail!("native Git ref '{}' in line '{line_name}' changed during import; retry", item.info.name);
+                }
             }
         }
 
@@ -1174,57 +1206,13 @@ impl Repo {
         Ok(chosen)
     }
 
-    fn check_git_alternates_readonly(project_dir: &Path, pool_git_dir: &Path, shared: bool, dg: &Path) -> bool {
-        let common = project_dir.join("common.git");
-        let dg = if shared {
-            if !common.symlink_metadata().is_ok_and(|m| m.is_dir()) { return false; }
-            &common
-        } else { dg };
-        let alt = dg.join("objects/info/alternates");
-        if Self::ensure_no_symlink_ancestors(dg, "objects/info/alternates").is_err()
-            || !alt.symlink_metadata().is_ok_and(|m| m.is_file()) { return false; }
-        let Ok(raw) = fs::read_to_string(&alt) else { return false };
-        let Some(first) = raw.lines().map(Path::new).next() else { return false };
-        if first == pool_git_dir
-            || (first.is_absolute() && first.canonicalize().ok().zip(pool_git_dir.canonicalize().ok()).is_some_and(|(a, b)| a == b))
-        {
-            return true;
-        }
-        first.is_absolute() && first.ends_with("objects/git") && matches!(first.try_exists(), Ok(false))
-    }
-
     fn validated_line_git_dirs_for_scan(
         project_dir: &Path, pool_git_dir: &Path, shared: bool, line: &LineRecord,
         archived: bool, allow_repair_alternates: bool,
     ) -> Result<Vec<PathBuf>> {
         let name = &line.name;
         Self::validate_line_name(name)?;
-        let check_alt = |dg: &Path| -> bool {
-            if !allow_repair_alternates {
-                return Self::check_git_alternates_readonly(project_dir, pool_git_dir, shared, dg);
-            }
-            let common = project_dir.join("common.git");
-            let target = if shared { &common } else { dg };
-            if !target.symlink_metadata().is_ok_and(|m| m.is_dir()) { return false; }
-            let alt = target.join("objects/info/alternates");
-            if Self::ensure_no_symlink_ancestors(target, "objects/info/alternates").is_err()
-                || !alt.symlink_metadata().is_ok_and(|m| m.is_file()) { return false; }
-            let Ok(raw) = fs::read_to_string(&alt) else { return false };
-            let Some(first) = raw.lines().map(Path::new).next() else { return false };
-            let packs = project_dir.join("git-packs");
-            if first == pool_git_dir
-                || (first.is_absolute() && first.canonicalize().ok().zip(pool_git_dir.canonicalize().ok()).is_some_and(|(a, b)| a == b))
-            {
-                if packs.is_dir() && !raw.lines().any(|s| Path::new(s) == packs) {
-                    return crate::git::write_alternates_atomic(&alt, &format!("{}\n{}\n", raw.trim_end(), packs.display())).is_ok();
-                }
-                return true;
-            }
-            if !first.is_absolute() || !first.ends_with("objects/git") || !matches!(first.try_exists(), Ok(false)) { return false; }
-            let mut body = format!("{}\n", pool_git_dir.display());
-            if packs.is_dir() { body.push_str(&format!("{}\n", packs.display())); }
-            crate::git::write_alternates_atomic(&alt, &body).is_ok()
-        };
+        let check_alt = |dg: &Path| validate_or_repair_git_alternates(project_dir, pool_git_dir, shared, dg, allow_repair_alternates);
         if shared {
             let common = project_dir.join("common.git");
             let id = Self::registration_id(line)?;
@@ -1304,6 +1292,41 @@ impl Repo {
         })
     }
 
+    fn read_raw_git_refs(dg: &Path, line_name: &str) -> Result<Vec<RawGitRef>> {
+        let out_cmd = crate::git::clean_git_cmd().current_dir(dg).arg("--git-dir").arg(dg)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args(["for-each-ref", "--format=%(refname)%09%(objecttype)%09%(objectname)%09%(*objecttype)%09%(*objectname)%09%(symref)", "refs/"])
+            .output()?;
+        if !out_cmd.status.success() { bail!("failed to inspect native Git refs in line '{line_name}'"); }
+        let mut rows = Vec::new();
+        for raw_row in out_cmd.stdout.split(|&b| b == b'\n') {
+            let raw_row = raw_row.strip_suffix(b"\r").unwrap_or(raw_row);
+            if raw_row.is_empty() { continue; }
+            let cols: Vec<&[u8]> = raw_row.split(|&b| b == b'\t').collect();
+            if cols.len() < 6 { bail!("malformed git for-each-ref output in line '{line_name}'"); }
+            let rname = std::str::from_utf8(cols[0]).map_err(|_| {
+                anyhow!("line '{line_name}' contains non-UTF-8 Git ref name '{}'; rename or delete it with native git", String::from_utf8_lossy(cols[0]))
+            })?;
+            let obj_type = std::str::from_utf8(cols[1]).with_context(|| format!("non-UTF-8 objecttype for ref '{rname}'"))?;
+            let actual_oid = std::str::from_utf8(cols[2]).with_context(|| format!("non-UTF-8 objectname for ref '{rname}'"))?;
+            let peeled_type_raw = std::str::from_utf8(cols[3]).with_context(|| format!("non-UTF-8 peeled type for ref '{rname}'"))?;
+            let peeled_oid_raw = std::str::from_utf8(cols[4]).with_context(|| format!("non-UTF-8 peeled oid for ref '{rname}'"))?;
+            let symref_raw = std::str::from_utf8(cols[5]).map_err(|_| {
+                anyhow!("line '{line_name}' symbolic ref '{rname}' has non-UTF-8 target")
+            })?;
+            rows.push(RawGitRef {
+                name: rname.to_owned(),
+                kind: obj_type.to_owned(),
+                oid: actual_oid.to_owned(),
+                peeled_kind: if peeled_type_raw.is_empty() { obj_type.to_owned() } else { peeled_type_raw.to_owned() },
+                peeled_oid: if peeled_oid_raw.is_empty() { actual_oid.to_owned() } else { peeled_oid_raw.to_owned() },
+                symref: (!symref_raw.is_empty()).then(|| symref_raw.to_owned()),
+            });
+        }
+        Ok(rows)
+    }
+
     fn scan_line_native_only_refs_conn(
         project_dir: &Path, pool: &layr_objects::ObjectPool, conn: &rusqlite::Connection,
         shared: bool, line: &LineRecord, archived: bool, allow_repair_alternates: bool,
@@ -1317,60 +1340,40 @@ impl Repo {
         let mut commit_stmt = conn.prepare_cached("SELECT 1 FROM commits WHERE oid = ?1")?;
         let mut ref_stmt = conn.prepare_cached("SELECT target_oid, immutable FROM refs WHERE layer = ?1 AND name = ?2")?;
         for dg in dirs {
-            let out_cmd = crate::git::clean_git_cmd().current_dir(&dg).arg("--git-dir").arg(&dg)
-                .args(["for-each-ref", "--format=%(refname)%09%(objecttype)%09%(objectname)%09%(*objecttype)%09%(*objectname)%09%(symref)", "refs/"])
-                .output()?;
-            if !out_cmd.status.success() { bail!("failed to inspect native Git refs in line '{name}'"); }
-            for raw_row in out_cmd.stdout.split(|&b| b == b'\n') {
-                let raw_row = raw_row.strip_suffix(b"\r").unwrap_or(raw_row);
-                if raw_row.is_empty() { continue; }
-                let cols: Vec<&[u8]> = raw_row.split(|&b| b == b'\t').collect();
-                if cols.len() < 6 { bail!("malformed git for-each-ref output in line '{name}'"); }
-                let rname = std::str::from_utf8(cols[0]).map_err(|_| {
-                    anyhow!("line '{name}' contains non-UTF-8 Git ref name '{}'; rename or delete it with native git", String::from_utf8_lossy(cols[0]))
-                })?;
-                let obj_type = std::str::from_utf8(cols[1]).with_context(|| format!("non-UTF-8 objecttype for ref '{rname}'"))?;
-                let actual_oid = std::str::from_utf8(cols[2]).with_context(|| format!("non-UTF-8 objectname for ref '{rname}'"))?;
-                let peeled_type_raw = std::str::from_utf8(cols[3]).with_context(|| format!("non-UTF-8 peeled type for ref '{rname}'"))?;
-                let peeled_oid_raw = std::str::from_utf8(cols[4]).with_context(|| format!("non-UTF-8 peeled oid for ref '{rname}'"))?;
-                let symref_raw = std::str::from_utf8(cols[5]).map_err(|_| {
-                    anyhow!("line '{name}' symbolic ref '{rname}' has non-UTF-8 target")
-                })?;
-                if rname.starts_with("refs/remotes/") || !seen.insert(rname.to_owned()) { continue; }
-                let peeled_oid = if peeled_oid_raw.is_empty() { actual_oid } else { peeled_oid_raw };
-                let peeled_kind = if peeled_type_raw.is_empty() { obj_type } else { peeled_type_raw };
-                let actual_git = GitOid::from_hex(actual_oid)?;
-                let peeled_git = GitOid::from_hex(peeled_oid)?;
-                let target_known = if peeled_kind == "commit" {
-                    commit_stmt.query_row([peeled_oid], |_| Ok(())).optional()?.is_some() && pool.has_git(&actual_git)
+            for r in Self::read_raw_git_refs(&dg, name)? {
+                if r.name.starts_with("refs/remotes/") || !seen.insert(r.name.clone()) { continue; }
+                let actual_git = GitOid::from_hex(&r.oid)?;
+                let peeled_git = GitOid::from_hex(&r.peeled_oid)?;
+                let target_known = if r.peeled_kind == "commit" {
+                    commit_stmt.query_row([&r.peeled_oid], |_| Ok(())).optional()?.is_some() && pool.has_git(&actual_git)
                 } else {
                     pool.has_git(&actual_git) && pool.has_git(&peeled_git)
                 };
                 let existing: Option<(String, i64)> = ref_stmt
-                    .query_row(params![crate::layer::MAIN_LAYER, rname], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .query_row(params![crate::layer::MAIN_LAYER, &r.name], |row| Ok((row.get(0)?, row.get(1)?)))
                     .optional()?;
-                let ref_mismatch = existing.as_ref().is_none_or(|(oid, _)| oid != actual_oid);
+                let ref_mismatch = existing.as_ref().is_none_or(|(oid, _)| oid != &r.oid);
                 if !target_known || ref_mismatch {
-                    let reason = if let Some((ref old, imm)) = existing && old != actual_oid {
+                    let reason = if let Some((ref old, imm)) = existing && old != &r.oid {
                         format!("Layr ref points to {}{}", short_oid(old), if imm != 0 { " [immutable]" } else { "" })
-                    } else if !target_known && peeled_kind == "commit" {
+                    } else if !target_known && r.peeled_kind == "commit" {
                         "target commit not in Layr".into()
-                    } else if obj_type == "tag" {
+                    } else if r.kind == "tag" {
                         "annotated tag not recorded in Layr".into()
                     } else {
                         "not recorded in Layr".into()
                     };
                     out.push(ScannedNativeRef {
                         git_dir: dg.clone(),
-                        symref: (!symref_raw.is_empty()).then(|| symref_raw.to_owned()),
+                        symref: r.symref,
                         info: NativeOnlyRef {
                             line: name.clone(),
                             archived,
-                            name: rname.to_owned(),
-                            oid: actual_oid.to_owned(),
-                            kind: obj_type.to_owned(),
-                            peeled_oid: peeled_oid.to_owned(),
-                            peeled_kind: peeled_kind.to_owned(),
+                            name: r.name,
+                            oid: r.oid,
+                            kind: r.kind,
+                            peeled_oid: r.peeled_oid,
+                            peeled_kind: r.peeled_kind,
                             reason,
                         },
                     });
