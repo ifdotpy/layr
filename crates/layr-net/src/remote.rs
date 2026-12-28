@@ -649,7 +649,7 @@ pub fn sync_push_with_options(
                         let existing = client.get_project_meta_opt_blocking(&repo.project, false)?;
                         prepare_push_snapshot(repo, remote_name, existing.as_ref(), &mut snapshot)?;
                     }
-                    let (blobs, git_oids) = collect_push_objects(repo, &snapshot, include_caches);
+                    let (blobs, git_oids) = collect_push_objects(repo, &snapshot, include_caches)?;
                     let objects = block_on_net(push_objects_peer(repo.pool.clone(), client.clone(), blobs, git_oids))?;
                     let mut push_req = snapshot_to_push_req(snapshot);
                     push_req.expected_main_oid = expected_resolved.clone();
@@ -666,7 +666,7 @@ pub fn sync_push_with_options(
                     let s3 = Arc::new(S3Store::from_transport(&transport, policy.auth_token.clone())?);
                     let preflight_meta = s3.get_project_meta(&repo.project)?;
                     prepare_push_snapshot(repo, remote_name, preflight_meta.as_ref(), &mut snapshot)?;
-                    let (blobs, git_oids) = collect_push_objects(repo, &snapshot, include_caches);
+                    let (blobs, git_oids) = collect_push_objects(repo, &snapshot, include_caches)?;
                     let objects = block_on_net(push_objects_s3(repo.pool.clone(), s3.clone(), blobs, git_oids))?;
                     let existing_meta = s3.get_project_meta(&repo.project)?;
                     prepare_push_snapshot(repo, remote_name, existing_meta.as_ref(), &mut snapshot)?;
@@ -675,7 +675,7 @@ pub fn sync_push_with_options(
                         None => snapshot.clone(),
                     };
                     if let Some(max_keep) = keep_cache_entries.filter(|&k| k > 0) {
-                        prune_meta_snapshot_caches(&mut merged, max_keep);
+                        prune_meta_snapshot_caches_with_pool(&mut merged, max_keep, Some(&repo.pool));
                     }
                     s3.put_project_meta(&repo.project, &merged)?;
                     (objects, snapshot.commits.len(), snapshot.refs.len(), snapshot.cache_entries.len())
@@ -1217,13 +1217,14 @@ fn private_tree_blobs(pool: &ObjectPool, keys: &BTreeMap<String, Vec<LayerKey>>,
 }
 
 /// Objects that a push of `snapshot` needs: blobs with their private flag, and Git objects.
-fn collect_push_objects(repo: &Repo, snapshot: &ProjectMetaSnapshot, include_caches: bool) -> (BTreeMap<ObjectId, bool>, BTreeSet<GitOid>) {
+fn collect_push_objects(repo: &Repo, snapshot: &ProjectMetaSnapshot, include_caches: bool) -> Result<(BTreeMap<ObjectId, bool>, BTreeSet<GitOid>)> {
     let (pool, mut blobs, mut git_oids) = (&repo.pool, BTreeMap::new(), BTreeSet::new());
     let keys = repo.all_layer_keys().unwrap_or_default();
     let git_layers = git_backed_layers(snapshot.layers.iter().chain(&repo.list_layers().unwrap_or_default()));
+    let mut commit_oids = HashSet::new();
     for c in &snapshot.commits {
         if is_git_commit(c, &git_layers) {
-            if let Ok(go) = GitOid::from_hex(&c.oid) { git_oids.insert(go); }
+            if let Ok(go) = GitOid::from_hex(&c.oid) { commit_oids.insert(go); git_oids.insert(go); }
             if let Ok(gt) = GitOid::from_hex(&c.tree_id) { collect_git_tree_closure(pool, &gt, &mut git_oids); }
         } else {
             if let Ok(co) = ObjectId::from_hex(&c.oid) { expand_blob_into(pool, &co, true, &mut blobs); }
@@ -1234,22 +1235,18 @@ fn collect_push_objects(repo: &Repo, snapshot: &ProjectMetaSnapshot, include_cac
         }
     }
     for r in &snapshot.refs {
-        if git_layers.contains(&r.layer) && let Ok(mut cur) = GitOid::from_hex(&r.target_oid) {
-            for _ in 0..16 {
-                match pool.get_git_object(&cur) {
-                    Ok((GitObjKind::Tag, raw)) => {
-                        git_oids.insert(cur);
-                        match layr_objects::decode_git_tag(&raw) {
-                            Ok((next, GitObjKind::Tag)) => cur = next,
-                            Ok((next, GitObjKind::Tree)) => { collect_git_tree_closure(pool, &next, &mut git_oids); break; }
-                            Ok((next, GitObjKind::Blob)) => { git_oids.insert(next); break; }
-                            _ => break,
-                        }
-                    }
-                    Ok((GitObjKind::Tree, _)) => { collect_git_tree_closure(pool, &cur, &mut git_oids); break; }
-                    Ok((GitObjKind::Blob, _)) => { git_oids.insert(cur); break; }
-                    _ => break,
+        if git_layers.contains(&r.layer) && let Ok(go) = GitOid::from_hex(&r.target_oid) && !commit_oids.contains(&go)
+            && let Some((tags, target, kind)) = pool.peel_git_tag_chain(&go, false, true)?
+        {
+            git_oids.extend(tags);
+            match kind {
+                GitObjKind::Tree => collect_git_tree_closure(pool, &target, &mut git_oids),
+                GitObjKind::Blob => { git_oids.insert(target); }
+                GitObjKind::Commit => {
+                    git_oids.insert(target);
+                    if let Ok((GitObjKind::Commit, raw)) = pool.get_git_object(&target) && let Ok(gc) = layr_objects::decode_git_commit(&raw) { collect_git_tree_closure(pool, &gc.tree, &mut git_oids); }
                 }
+                GitObjKind::Tag => {}
             }
         }
     }
@@ -1264,7 +1261,7 @@ fn collect_push_objects(repo: &Repo, snapshot: &ProjectMetaSnapshot, include_cac
     for id in public_blobs.into_iter().filter_map(|hex| ObjectId::from_hex(hex).ok()) {
         expand_blob_into(pool, &id, false, &mut blobs);
     }
-    (blobs, git_oids)
+    Ok((blobs, git_oids))
 }
 
 /// Add `id` and the chunks it refers to. A blob that any private object uses stays private.
@@ -1472,8 +1469,9 @@ impl ObjectPull {
         Ok(())
     }
 
-    /// Make the Git objects `roots` and everything their trees refer to local.
-    async fn pull_git(&mut self, roots: Vec<GitOid>) -> Result<()> {
+    /// Make the Git objects `roots` and everything their trees/tags refer to local.
+    /// Objects in `required` (such as annotated tag objects and their targets) fail closed if absent.
+    async fn pull_git(&mut self, roots: Vec<GitOid>, mut required: HashSet<GitOid>) -> Result<()> {
         let mut seen = HashSet::new();
         let mut wave: Vec<GitOid> = roots.into_iter().filter(|o| seen.insert(*o)).collect();
         while !wave.is_empty() {
@@ -1482,22 +1480,23 @@ impl ObjectPull {
                 p.missing_git_for_transfer(&wave).map(|m| wave.into_iter().partition(|o| m.contains(o)))
             }).await?;
             self.count.skipped += present.len();
-            let fetched = self.fetch_wave(missing).await?;
+            let fetched = self.fetch_wave(missing.clone()).await?;
+            let fetched_set: HashSet<GitOid> = fetched.iter().copied().collect();
+            if let Some(lost) = missing.iter().find(|o| required.contains(o) && !fetched_set.contains(o)) {
+                bail!("remote did not provide required Git object {lost}");
+            }
             self.count.git += fetched.len();
             present.extend(fetched);
             wave = Vec::new();
             for oid in present {
                 match self.pool.get_git_object(&oid) {
-                    Ok((GitObjKind::Tree, raw)) => {
-                        if let Ok(entries) = decode_git_tree(&raw) {
-                            wave.extend(entries.into_iter().map(|e| e.oid).filter(|o| seen.insert(*o)));
-                        }
-                    }
+                    Ok((GitObjKind::Tree, raw)) => if let Ok(entries) = decode_git_tree(&raw) { wave.extend(entries.into_iter().map(|e| e.oid).filter(|o| seen.insert(*o))); },
                     Ok((GitObjKind::Tag, raw)) => {
-                        if let Ok((target, _)) = layr_objects::decode_git_tag(&raw) && seen.insert(target) {
-                            wave.push(target);
-                        }
+                        let (target, _) = layr_objects::decode_git_tag(&raw).with_context(|| format!("decode pulled Git tag {oid}"))?;
+                        required.insert(target);
+                        if seen.insert(target) { wave.push(target); }
                     }
+                    Err(e) if required.contains(&oid) => return Err(e).with_context(|| format!("read required Git object {oid}")),
                     _ => {}
                 }
             }
@@ -1522,9 +1521,16 @@ fn pull_missing_objects_parallel(
         // 1. Canonical Git objects (`main` and `git`-backed layers -> trees -> blobs).
         let git_layers = git_backed_layers(&snap.layers);
         let (git_commits, private_commits): (Vec<_>, Vec<_>) = snap.commits.iter().partition(|c| is_git_commit(c, &git_layers));
+        let commit_set: HashSet<GitOid> = git_commits.iter().filter_map(|c| GitOid::from_hex(&c.oid).ok()).collect();
         let mut git_roots: Vec<GitOid> = git_commits.iter().flat_map(|c| [&c.oid, &c.tree_id]).filter_map(|hex| GitOid::from_hex(hex).ok()).collect();
-        git_roots.extend(snap.refs.iter().filter(|r| git_layers.contains(&r.layer)).filter_map(|r| GitOid::from_hex(&r.target_oid).ok()));
-        pull.pull_git(git_roots).await?;
+        let mut required_git = HashSet::new();
+        for r in snap.refs.iter().filter(|r| git_layers.contains(&r.layer)) {
+            if let Ok(go) = GitOid::from_hex(&r.target_oid) {
+                git_roots.push(go);
+                if !commit_set.contains(&go) { required_git.insert(go); }
+            }
+        }
+        pull.pull_git(git_roots, required_git).await?;
 
         // 2. Private layer commits & trees, then the files of the trees that a local key opens.
         let sealed = |hex: &str| ObjectId::from_hex(hex).ok().map(|id| (id, true));
@@ -1750,34 +1756,31 @@ pub(crate) fn merge_meta_snapshots(
 /// Trim `meta.cache_entries` to at most `max_keep` newest entries per `(cache_name, os, arch,
 /// toolchain)` and drop commits that are no longer referenced by any ref or retained cache entry.
 pub fn prune_meta_snapshot_caches(meta: &mut ProjectMetaSnapshot, max_keep: usize) {
-    if max_keep == 0 {
-        return;
-    }
-    let mut groups: BTreeMap<(String, String, String, String), Vec<crate::protocol::CacheEntryRecord>> =
-        BTreeMap::new();
+    prune_meta_snapshot_caches_with_pool(meta, max_keep, None);
+}
+
+fn prune_meta_snapshot_caches_with_pool(meta: &mut ProjectMetaSnapshot, max_keep: usize, pool: Option<&ObjectPool>) {
+    if max_keep == 0 { return; }
+    let mut groups: BTreeMap<(String, String, String, String), Vec<crate::protocol::CacheEntryRecord>> = BTreeMap::new();
     for ce in meta.cache_entries.drain(..) {
-        let key = (
-            ce.cache_name.clone(),
-            ce.os.clone(),
-            ce.arch.clone(),
-            layr_cache::raw_toolchain(&ce.toolchain).to_owned(),
-        );
+        let key = (ce.cache_name.clone(), ce.os.clone(), ce.arch.clone(), layr_cache::raw_toolchain(&ce.toolchain).to_owned());
         groups.entry(key).or_default().push(ce);
     }
     let mut kept_entries = Vec::new();
     for (_key, mut entries) in groups {
-        entries.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
-                .then_with(|| b.commit_oid.cmp(&a.commit_oid))
-        });
+        entries.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.commit_oid.cmp(&a.commit_oid)));
         entries.truncate(max_keep);
         kept_entries.extend(entries);
     }
     let mut keep_oids: HashSet<String> = meta.refs.iter().map(|r| r.target_oid.clone()).collect();
-    for ce in &kept_entries {
-        keep_oids.insert(ce.commit_oid.clone());
+    if let Some(pool) = pool {
+        for r in &meta.refs {
+            if let Ok(go) = GitOid::from_hex(&r.target_oid) && let Ok(Some((_, target, _))) = pool.peel_git_tag_chain(&go, false, true) {
+                keep_oids.insert(target.to_hex());
+            }
+        }
     }
+    for ce in &kept_entries { keep_oids.insert(ce.commit_oid.clone()); }
     let enc_layers: HashSet<String> = meta.layers.iter().filter(|l| l.visibility.is_encrypted()).map(|l| l.name.clone()).collect();
     meta.cache_entries = kept_entries;
     meta.commits.retain(|c| keep_oids.contains(&c.oid) || enc_layers.contains(&c.layer));

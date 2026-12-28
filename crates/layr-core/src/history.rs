@@ -546,24 +546,20 @@ impl Repo {
         })?;
         if let Some((name, oid)) = remote_ref { self.check_native_remote_ref(git_line, rev, &name, &oid)?; }
         match resolved {
-            Some(oid) if !is_known_commit && self.layer_uses_git_objects(layer) => Ok(Some(self.peel_git_tag_oid(&oid)?)),
+            Some(oid) if !is_known_commit && self.layer_uses_git_objects(layer) => Ok(Some(self.peel_git_tag_oid(&oid, true)?)),
             other => Ok(other),
         }
     }
 
-    /// Follow up to 16 `GitObjKind::Tag` objects to the underlying non-tag Git object OID.
-    /// Returns `oid` unchanged if it is not a Git tag object in the local pool.
-    pub(crate) fn peel_git_tag_oid(&self, oid: &str) -> Result<String> {
-        let Ok(mut cur) = GitOid::from_hex(oid) else { return Ok(oid.to_owned()); };
-        for _ in 0..16 {
-            let Ok((GitObjKind::Tag, raw)) = self.pool.get_git_object(&cur) else {
-                return Ok(cur.to_hex());
-            };
-            let (next, _) = layr_objects::decode_git_tag(&raw)
-                .with_context(|| format!("decode Git tag {cur}"))?;
-            cur = next;
-        }
-        bail!("Git tag chain starting at {} exceeds maximum depth", crate::short_oid(oid));
+    /// Peel any chain of `GitObjKind::Tag` objects to the underlying non-tag Git object OID.
+    /// Propagates storage and decode errors; returns `oid` unchanged when `allow_missing` is set
+    /// and the object is absent from the local pool (e.g. an unhydrated lazy clone).
+    pub(crate) fn peel_git_tag_oid(&self, oid: &str, allow_missing: bool) -> Result<String> {
+        let Ok(start) = GitOid::from_hex(oid) else { return Ok(oid.to_owned()); };
+        Ok(match self.pool.peel_git_tag_chain(&start, false, allow_missing)? {
+            Some((_, target, _)) => target.to_hex(),
+            None => oid.to_owned(),
+        })
     }
 
     /// A native `git fetch` moves only the line's `refs/remotes/*`: refuse to pick a side when they disagree.

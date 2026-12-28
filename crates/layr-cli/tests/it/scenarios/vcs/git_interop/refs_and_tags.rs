@@ -95,9 +95,7 @@ fn live_fuse_line_on_main_warns_with_age_and_detach_hint() {
     assert!(landed2.stderr.contains("remount and detach HEAD") && !landed2.stderr.contains("git -C"), "{}", landed2.stderr);
 }
 
-/// Issue #505: list and import native-only Git refs (lightweight tags, annotated tags, nested tags,
-/// blob tags, unknown commit history) so `layr close` succeeds, amend/GC respect annotated tags,
-/// and `layr push` can publish imported tags with an explicit notice on import.
+/// List and import native-only Git refs (tags, nested tags, blob tags, unknown history) so `layr close` succeeds.
 #[test]
 fn native_ref_list_and_import_unblocks_close() {
     let sb = sandbox("native-ref-import");
@@ -174,9 +172,10 @@ fn native_ref_list_and_import_unblocks_close() {
     let still = sb.layr(layr_bin(), Some(&main), ["git", "ref", "native", "w", "--json"]).ok().unwrap();
     assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&still.stdout).unwrap().len(), 5);
 
-    // 6. Selective import imports only the requested ref.
+    // 6. Selective import imports only the requested ref and prints the exact full ref deletion hint.
     let one = sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "w", "refs/tags/archive/ann-known"]).ok().unwrap();
     assert!(one.stdout.contains("without `--branch` publishes every recorded tag"), "stdout: {}", one.stdout);
+    assert!(one.stdout.contains("layr git ref delete refs/tags/archive/ann-known"), "stdout: {}", one.stdout);
     let rem = sb.layr(layr_bin(), Some(&main), ["git", "ref", "native", "w", "--json"]).ok().unwrap();
     assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&rem.stdout).unwrap().len(), 4);
 
@@ -257,4 +256,101 @@ fn native_ref_list_and_import_unblocks_close() {
     sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "main", "refs/tags/archive/hold-v2"]).ok().unwrap();
     let amend = sb.layr(layr_bin(), Some(&main), ["snap", "--amend", "-m", "rewrite tagged"]).run().unwrap();
     assert!(!amend.success && amend.stderr.contains("refs/tags/archive/hold-v2"), "amend stderr: {}", amend.stderr);
+
+    // 14. Custom ref pointing to a known commit (`refs/keep/archive`) is listed and importable,
+    //     and `--immutable` omits deletion advice.
+    git(&main, &["update-ref", "refs/keep/archive", &v2_oid]);
+    let listed_keep = sb.layr(layr_bin(), Some(&main), ["git", "ref", "native", "--json"]).ok().unwrap();
+    assert!(listed_keep.stdout.contains("refs/keep/archive"), "stdout: {}", listed_keep.stdout);
+    sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "main", "refs/keep/archive"]).ok().unwrap();
+    assert_eq!(repo.get_ref("main", "refs/keep/archive").unwrap().unwrap().target_oid, v2_oid);
+    git(&main, &["tag", "archive/imm-tag", &v2_oid]);
+    let imm_out = sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "main", "--immutable", "refs/tags/archive/imm-tag"]).ok().unwrap();
+    assert!(imm_out.stdout.contains("without `--branch` publishes every recorded tag"), "stdout: {}", imm_out.stdout);
+    assert!(!imm_out.stdout.contains("layr git ref delete"), "immutable import must not suggest delete: {}", imm_out.stdout);
+
+    // 15. A 17-deep nested tag chain imports and peels cleanly.
+    let mut cur_oid = v2_oid.clone();
+    for i in 1..=17 {
+        let tname = format!("archive/deep-{i}");
+        git(&main, &["tag", "-a", &tname, "-m", &format!("layer {i}"), &cur_oid]);
+        cur_oid = git(&main, &["rev-parse", &format!("refs/tags/{tname}")]);
+    }
+    sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "main", "refs/tags/archive/deep-17"]).ok().unwrap();
+    assert_eq!(
+        sb.layr(layr_bin(), Some(&main), ["git", "rev-parse", "archive/deep-17"]).ok().unwrap().stdout.trim(),
+        v2_oid
+    );
+}
+
+/// Shared-git worktree-private refs block `layr close`, listing/dry-run write zero files, and symlinked `.git` is refused.
+#[test]
+fn native_ref_shared_worktree_readonly_and_symlink_guards() {
+    let sb = sandbox("native-ref-guards");
+    sb.layr(layr_bin(), None, ["init", "demo"]).ok().unwrap();
+    let main = sb.home().join("projects/demo/lines/main");
+    fs::write(main.join("a.txt"), "v1\n").unwrap();
+    sb.layr(layr_bin(), Some(&main), ["snap", "-m", "base"]).ok().unwrap();
+    sb.layr(layr_bin(), Some(&main), ["fork", "wt"]).ok().unwrap();
+    let wt = sb.home().join("projects/demo/lines/wt");
+
+    let git = |dir: &std::path::Path, args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "")
+            .args(["-c", "user.name=T", "-c", "user.email=t@e"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // 1. Worktree-private ref (`refs/worktree/keep`) in a shared-git worktree blocks close until imported.
+    let head = git(&wt, &["rev-parse", "HEAD"]);
+    git(&wt, &["update-ref", "refs/worktree/keep", &head]);
+    let close_err = sb.layr(layr_bin(), Some(&main), ["close", "wt"]).run().unwrap();
+    assert!(!close_err.success && close_err.stderr.contains("refs/worktree/keep"), "stderr: {}", close_err.stderr);
+
+    // 2. Listing and `--dry-run` create no new lock files.
+    let locks_dir = sb.home().join("projects/demo/locks");
+    let before_locks: std::collections::BTreeSet<_> = fs::read_dir(&locks_dir)
+        .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
+        .unwrap_or_default();
+    let listed = sb.layr(layr_bin(), Some(&main), ["git", "ref", "native", "--json"]).ok().unwrap();
+    assert!(listed.stdout.contains("refs/worktree/keep"), "stdout: {}", listed.stdout);
+    let dry = sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "wt", "--dry-run"]).ok().unwrap();
+    assert!(dry.stdout.contains("Would import refs/worktree/keep"), "stdout: {}", dry.stdout);
+    let after_locks: std::collections::BTreeSet<_> = fs::read_dir(&locks_dir)
+        .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
+        .unwrap_or_default();
+    assert_eq!(before_locks, after_locks, "read-only list and dry-run must not create lock files");
+
+    // 3. Importing `refs/worktree/keep` unblocks closing the shared worktree.
+    sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "wt", "refs/worktree/keep"]).ok().unwrap();
+    sb.layr(layr_bin(), Some(&main), ["close", "wt"]).ok().unwrap();
+
+    // 4. Legacy mirror replaced by a symlink to an unrelated Git repo is rejected fail-closed.
+    #[cfg(unix)]
+    {
+        let sb2 = sandbox("native-ref-symlink");
+        sb2.layr(layr_bin(), None, ["init", "demo"]).ok().unwrap();
+        crate::support::legacy_mirrors(&layr_core::Repo::open(sb2.home(), "demo").unwrap());
+        let m2 = sb2.home().join("projects/demo/lines/main");
+        fs::write(m2.join("a.txt"), "v1\n").unwrap();
+        sb2.layr(layr_bin(), Some(&m2), ["snap", "-m", "base"]).ok().unwrap();
+        sb2.layr(layr_bin(), Some(&m2), ["fork", "evil"]).ok().unwrap();
+        let evil = sb2.home().join("projects/demo/lines/evil");
+        let ext = sb2.home().join("external-repo");
+        fs::create_dir_all(&ext).unwrap();
+        git(&ext, &["init", "-q"]);
+        fs::write(ext.join("s.txt"), "secret\n").unwrap();
+        git(&ext, &["add", "s.txt"]);
+        git(&ext, &["commit", "-qm", "secret"]);
+        fs::remove_dir_all(evil.join(".git")).unwrap();
+        std::os::unix::fs::symlink(ext.join(".git"), evil.join(".git")).unwrap();
+        let err = sb2.layr(layr_bin(), Some(&m2), ["git", "ref", "import", "--line", "evil"]).run().unwrap();
+        assert!(!err.success && err.stderr.contains("not a plain directory"), "stderr: {}", err.stderr);
+    }
 }

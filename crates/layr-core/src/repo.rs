@@ -4061,7 +4061,7 @@ impl Repo {
                 || r.name.starts_with("refs/tags/") || r.name.contains("/heads/");
             if held && r.name != own_ref && !is_own_remote_copy(&r.name) {
                 let target = if is_git && self.get_commit(&r.target_oid)?.is_none() {
-                    self.peel_git_tag_oid(&r.target_oid)?
+                    self.peel_git_tag_oid(&r.target_oid, false)?
                 } else {
                     r.target_oid
                 };
@@ -4606,16 +4606,11 @@ impl Repo {
         if head.trim() == MAIN_REF && line.name != "main" && line.mount_kind == "fuse"
             && refs.iter().any(|r| r.name == MAIN_REF && Some(&r.target_oid) != line.layer_heads.get("main")) {
             let age = crate::model::format_age(now_unix() - line.created_at);
-            let sq = |s: &str| if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b':' | b'@')) {
-                s.to_owned()
-            } else {
-                format!("'{}'", s.replace('\'', "'\\''"))
-            };
-            let qname = sq(line_name);
+            let qname = crate::repo_lines::shell_quote_arg(line_name);
             let hint = if self.vfs_offline(line) {
                 format!("run `layr close {qname}` or remount and detach HEAD")
             } else {
-                format!("run `layr close {qname}` or `git -C {} checkout --detach`", sq(&line.path))
+                format!("run `layr close {qname}` or `git -C {} checkout --detach`", crate::repo_lines::shell_quote_arg(&line.path))
             };
             eprintln!("warning: main is checked out in live line '{line_name}' ({age} old), preserving HEAD — {hint}");
         }

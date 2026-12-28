@@ -472,22 +472,17 @@ impl Repo {
                 let is_git = git_layers.contains(&layer) || oid.len() == 40;
                 let Some((tree_id, parents_s)) = commits_map.get(&oid) else {
                     if is_git {
-                        let res = GitOid::from_hex(&oid).ok().map(|go| {
-                            (go, if pinned { pool.get_git_object_pinned(&go) } else { pool.get_git_object(&go) })
-                        });
-                        match res {
-                            Some((go, Ok((GitObjKind::Tag, raw)))) => {
-                                live_git.insert(go);
-                                match layr_objects::decode_git_tag(&raw) {
-                                    Ok((target, GitObjKind::Commit | GitObjKind::Tag)) => roots.push((layer.clone(), target.to_hex())),
-                                    Ok((target, GitObjKind::Tree)) => { live_git.insert(target); git_root_trees.insert(target); }
-                                    Ok((target, GitObjKind::Blob)) => { live_git.insert(target); }
-                                    Err(_) => complete_git_mark = false,
+                        match GitOid::from_hex(&oid).ok().and_then(|go| pool.peel_git_tag_chain(&go, pinned, false).ok().flatten()) {
+                            Some((tags, target, kind)) => {
+                                live_git.extend(tags);
+                                match kind {
+                                    GitObjKind::Commit => roots.push((layer.clone(), target.to_hex())),
+                                    GitObjKind::Tree => { live_git.insert(target); git_root_trees.insert(target); }
+                                    GitObjKind::Blob => { live_git.insert(target); }
+                                    GitObjKind::Tag => complete_git_mark = false,
                                 }
                             }
-                            Some((go, Ok((GitObjKind::Tree, _)))) => { live_git.insert(go); git_root_trees.insert(go); }
-                            Some((go, Ok((GitObjKind::Blob, _)))) => { live_git.insert(go); }
-                            _ => complete_git_mark = false,
+                            None => complete_git_mark = false,
                         }
                     } else {
                         complete_blob_mark = false;

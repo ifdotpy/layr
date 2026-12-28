@@ -83,9 +83,13 @@ impl PackStore {
     pub fn open(root: PathBuf, tmp_dir: PathBuf) -> Result<Self> {
         fs::create_dir_all(&root)?;
         fs::create_dir_all(&tmp_dir)?;
+        Ok(Self::open_readonly(root, tmp_dir))
+    }
+
+    pub fn open_readonly(root: PathBuf, tmp_dir: PathBuf) -> Self {
         let store = Self { root, tmp_dir, state: RwLock::new(PackState::default()) };
         store.reload();
-        Ok(store)
+        store
     }
 
     pub fn reload(&self) {
