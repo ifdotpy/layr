@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
 
-const MAIN_REF: &str = "refs/heads/main";
+pub(crate) const MAIN_REF: &str = "refs/heads/main";
 
 /// What an op log entry stores of the project before and after the op.
 #[derive(serde::Deserialize)]
@@ -4055,10 +4055,18 @@ impl Repo {
             })
         };
         let mut tips: Vec<(String, String)> = Vec::new();
+        let is_git = self.layer_uses_git_objects(layer);
         for r in self.list_refs(Some(layer), None)? {
             let held = r.name.starts_with("refs/heads/") || r.name.starts_with("refs/remotes/")
                 || r.name.starts_with("refs/tags/") || r.name.contains("/heads/");
-            if held && r.name != own_ref && !is_own_remote_copy(&r.name) { tips.push((format!("ref {}", r.name), r.target_oid)); }
+            if held && r.name != own_ref && !is_own_remote_copy(&r.name) {
+                let target = if is_git && self.get_commit(&r.target_oid)?.is_none() {
+                    self.peel_git_tag_oid(&r.target_oid)?
+                } else {
+                    r.target_oid
+                };
+                tips.push((format!("ref {}", r.name), target));
+            }
         }
         for l in self.list_lines_with_archived()? {
             if l.name == line.name { continue; }
@@ -4937,7 +4945,7 @@ impl Repo {
     }
 
     /// `clean_blobs` were checked for conflict markers during import and are not read again.
-    fn index_git_history_scanned(&self, layer_name: &str, roots: &[GitOid], follow_parents: bool, clean_blobs: &HashSet<GitOid>) -> Result<usize> {
+    pub(crate) fn index_git_history_scanned(&self, layer_name: &str, roots: &[GitOid], follow_parents: bool, clean_blobs: &HashSet<GitOid>) -> Result<usize> {
         let mut conn = self.db.connect()?;
         let read = conn.transaction()?;
         let mut lookup = read.prepare("SELECT parents_json, tree_id, conflict_paths_json FROM commits WHERE oid = ?1")?;

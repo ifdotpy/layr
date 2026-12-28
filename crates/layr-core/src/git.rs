@@ -869,10 +869,21 @@ pub fn import_git_dir_objects(
     pool: &ObjectPool,
     tip: &GitOid,
 ) -> Result<GitImport> {
-    let rev_list = git_in(git_dir)
-        .args(["rev-list", "--objects", &tip.to_hex()])
-        .output()
-        .context("git rev-list --objects")?;
+    import_git_dir_objects_multi(git_dir, pool, &[*tip])
+}
+
+/// Import reachable canonical Git objects (commits, tags, trees, blobs) starting from `tips`
+/// from any existing `.git` directory into `pool` in one deduplicated pass.
+pub fn import_git_dir_objects_multi(
+    git_dir: &Path,
+    pool: &ObjectPool,
+    tips: &[GitOid],
+) -> Result<GitImport> {
+    if tips.is_empty() { return Ok(GitImport::default()); }
+    let mut cmd = git_in(git_dir);
+    cmd.args(["rev-list", "--objects"]);
+    for tip in tips { cmd.arg(tip.to_hex()); }
+    let rev_list = cmd.output().context("git rev-list --objects")?;
     if !rev_list.status.success() {
         bail!("git rev-list failed: {}", String::from_utf8_lossy(&rev_list.stderr));
     }

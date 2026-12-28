@@ -286,6 +286,36 @@ pub fn decode_git_commit(raw: &[u8]) -> Result<GitCommitData> {
     })
 }
 
+/// Decode the target object OID and kind of a canonical Git annotated tag object.
+pub fn decode_git_tag(raw: &[u8]) -> Result<(GitOid, GitObjKind)> {
+    let head = raw.windows(2).position(|w| w == b"\n\n").map_or(raw, |i| &raw[..i]);
+    let (mut object, mut kind) = (None, None);
+    for line in head.split(|&b| b == b'\n') {
+        if let Some(id) = line.strip_prefix(b"object ") {
+            if object.is_some() { bail!("malformed git tag: duplicate object header"); }
+            object = Some(GitOid::from_hex(std::str::from_utf8(id)?)?);
+        } else if let Some(ty) = line.strip_prefix(b"type ") {
+            if kind.is_some() { bail!("malformed git tag: duplicate type header"); }
+            kind = Some(GitObjKind::from_str(std::str::from_utf8(ty)?)?);
+        }
+    }
+    Ok((
+        object.ok_or_else(|| anyhow!("git tag missing object header"))?,
+        kind.ok_or_else(|| anyhow!("git tag missing type header"))?,
+    ))
+}
+
+#[test]
+fn git_tag_decode_parses_headers_and_rejects_malformed() {
+    let raw = b"object 1111111111111111111111111111111111111111\ntype commit\ntag v1.0\ntagger T <t@e> 1 +0000\n\nrelease\n";
+    assert_eq!(decode_git_tag(raw).unwrap(), (GitOid([0x11; 20]), GitObjKind::Commit));
+    let nested = b"object 2222222222222222222222222222222222222222\ntype tag\ntag outer\n";
+    assert_eq!(decode_git_tag(nested).unwrap(), (GitOid([0x22; 20]), GitObjKind::Tag));
+    assert!(decode_git_tag(b"type commit\n\nhi\n").is_err());
+    assert!(decode_git_tag(b"object 1111111111111111111111111111111111111111\n\nhi\n").is_err());
+    assert!(decode_git_tag(b"object 1111111111111111111111111111111111111111\ntype bogus\n\n").is_err());
+}
+
 #[test]
 fn git_commit_keeps_graph_strict_and_text_fallible() {
     let raw = b"tree 1111111111111111111111111111111111111111\n\

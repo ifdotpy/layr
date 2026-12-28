@@ -11,9 +11,9 @@ pub mod reflink;
 
 pub use crypto::{decode_b64_array, unwrap_layer_key, wrap_layer_key, LayerKey, WrappedLayerKey};
 pub use git_codec::{
-    decode_git_commit, decode_git_tree, decode_loose_git, encode_git_commit, encode_git_tree,
-    encode_loose_git, find_git_tree_entry, git_hash, git_tree_entries, hash_git_blob_file,
-    sha1_digest, GitCommitData, GitObjKind, GitTreeEntry,
+    decode_git_commit, decode_git_tag, decode_git_tree, decode_loose_git, encode_git_commit,
+    encode_git_tree, encode_loose_git, find_git_tree_entry, git_hash, git_tree_entries,
+    hash_git_blob_file, sha1_digest, GitCommitData, GitObjKind, GitTreeEntry,
 };
 pub use id::{GitOid, ObjectId};
 pub use pack::{

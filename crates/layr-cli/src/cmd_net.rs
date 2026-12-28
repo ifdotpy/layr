@@ -1039,6 +1039,46 @@ pub fn cmd_migrate_git(ctx: &CliCtx, args: MigrateGit) -> Result<()> {
     })
 }
 
+pub fn cmd_ref_native(ctx: &CliCtx, line_name: Option<String>) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let target = line_name.or_else(|| ctx.explicit_line.clone());
+    let refs = repo.list_native_only_refs(target.as_deref())?;
+    ctx.emit_or(&refs, || {
+        if refs.is_empty() { println!("No native-only Git refs found."); return; }
+        for r in &refs {
+            let peeled = if r.oid != r.peeled_oid { format!(" -> {} {}", r.peeled_kind, layr_core::short_oid(&r.peeled_oid)) } else { String::new() };
+            println!("{:<18} {:<32} {:<6} {}{}  ({})", r.line, r.name, r.kind, layr_core::short_oid(&r.oid), peeled, r.reason);
+        }
+    })
+}
+
+pub fn cmd_ref_import(ctx: &CliCtx, refs: Vec<String>, immutable: bool, dry_run: bool) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let line = ctx.active_line();
+    let report = repo.import_native_refs(&line, &refs, immutable, dry_run)?;
+    let publishes_tags_on_git_push = !report.imported_tags.is_empty();
+    let payload = serde_json::json!({
+        "line": report.line, "dry_run": report.dry_run, "imported_refs": report.imported_refs,
+        "imported_git_objects": report.imported_git_objects, "indexed_commits": report.indexed_commits,
+        "imported_tags": report.imported_tags, "publishes_tags_on_git_push": publishes_tags_on_git_push,
+    });
+    ctx.emit_or(&payload, || {
+        if report.imported_refs.is_empty() { println!("No native-only Git refs to import in line '{}'.", report.line); return; }
+        let verb = if report.dry_run { "Would import" } else { "Imported" };
+        for r in &report.imported_refs {
+            let peeled = if r.oid != r.peeled_oid { format!(" ({} -> {} {})", r.kind, r.peeled_kind, layr_core::short_oid(&r.peeled_oid)) } else { format!(" ({})", r.kind) };
+            println!("{verb} {} -> {}{peeled}", r.name, layr_core::short_oid(&r.oid));
+        }
+        if !report.dry_run {
+            println!("Imported {} ref(s), {} git object(s), {} commit(s) from line '{}'.",
+                report.imported_refs.len(), report.imported_git_objects, report.indexed_commits, report.line);
+        }
+        if publishes_tags_on_git_push {
+            println!("Note: `layr push <git-remote>` without `--branch` publishes every recorded tag under refs/tags/* (use `--branch` to push only a branch, or `layr git ref delete <tag>` to remove).");
+        }
+    })
+}
+
 pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
     let cfg = GlobalConfig::load_or_init(&ctx.home)?;
     let projects = Repo::list_projects(&ctx.home)?;

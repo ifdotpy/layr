@@ -1233,6 +1233,26 @@ fn collect_push_objects(repo: &Repo, snapshot: &ProjectMetaSnapshot, include_cac
             }
         }
     }
+    for r in &snapshot.refs {
+        if git_layers.contains(&r.layer) && let Ok(mut cur) = GitOid::from_hex(&r.target_oid) {
+            for _ in 0..16 {
+                match pool.get_git_object(&cur) {
+                    Ok((GitObjKind::Tag, raw)) => {
+                        git_oids.insert(cur);
+                        match layr_objects::decode_git_tag(&raw) {
+                            Ok((next, GitObjKind::Tag)) => cur = next,
+                            Ok((next, GitObjKind::Tree)) => { collect_git_tree_closure(pool, &next, &mut git_oids); break; }
+                            Ok((next, GitObjKind::Blob)) => { git_oids.insert(next); break; }
+                            _ => break,
+                        }
+                    }
+                    Ok((GitObjKind::Tree, _)) => { collect_git_tree_closure(pool, &cur, &mut git_oids); break; }
+                    Ok((GitObjKind::Blob, _)) => { git_oids.insert(cur); break; }
+                    _ => break,
+                }
+            }
+        }
+    }
 
     let mut public_blobs: Vec<&String> = snapshot.attachments.iter().flat_map(|att| &att.blobs).collect();
     if include_caches {
@@ -1467,10 +1487,18 @@ impl ObjectPull {
             present.extend(fetched);
             wave = Vec::new();
             for oid in present {
-                if let Ok((GitObjKind::Tree, raw)) = self.pool.get_git_object(&oid)
-                    && let Ok(entries) = decode_git_tree(&raw)
-                {
-                    wave.extend(entries.into_iter().map(|e| e.oid).filter(|o| seen.insert(*o)));
+                match self.pool.get_git_object(&oid) {
+                    Ok((GitObjKind::Tree, raw)) => {
+                        if let Ok(entries) = decode_git_tree(&raw) {
+                            wave.extend(entries.into_iter().map(|e| e.oid).filter(|o| seen.insert(*o)));
+                        }
+                    }
+                    Ok((GitObjKind::Tag, raw)) => {
+                        if let Ok((target, _)) = layr_objects::decode_git_tag(&raw) && seen.insert(target) {
+                            wave.push(target);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1494,7 +1522,9 @@ fn pull_missing_objects_parallel(
         // 1. Canonical Git objects (`main` and `git`-backed layers -> trees -> blobs).
         let git_layers = git_backed_layers(&snap.layers);
         let (git_commits, private_commits): (Vec<_>, Vec<_>) = snap.commits.iter().partition(|c| is_git_commit(c, &git_layers));
-        pull.pull_git(git_commits.iter().flat_map(|c| [&c.oid, &c.tree_id]).filter_map(|hex| GitOid::from_hex(hex).ok()).collect()).await?;
+        let mut git_roots: Vec<GitOid> = git_commits.iter().flat_map(|c| [&c.oid, &c.tree_id]).filter_map(|hex| GitOid::from_hex(hex).ok()).collect();
+        git_roots.extend(snap.refs.iter().filter(|r| git_layers.contains(&r.layer)).filter_map(|r| GitOid::from_hex(&r.target_oid).ok()));
+        pull.pull_git(git_roots).await?;
 
         // 2. Private layer commits & trees, then the files of the trees that a local key opens.
         let sealed = |hex: &str| ObjectId::from_hex(hex).ok().map(|id| (id, true));

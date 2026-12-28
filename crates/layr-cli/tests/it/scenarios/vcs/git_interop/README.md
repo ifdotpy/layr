@@ -50,6 +50,7 @@
 | `push_and_config` | `e2e_line_git_config_shows_project_remotes_and_git_origin` | e2e line git config shows project remotes and git origin |
 | `refs_and_tags` | `git_ref_and_tag_lifecycle` | Create, list, and delete mutable refs while verifying tags remain immutable. |
 | `refs_and_tags` | `live_fuse_line_on_main_warns_with_age_and_detach_hint` | Landing `main` while an older FUSE line has `main` checked out preserves HEAD and warns with age plus detach/remount hints. |
+| `refs_and_tags` | `native_ref_list_and_import_unblocks_close` | Issue #505: list and import native-only Git refs (lightweight tags, annotated tags, nested tags, |
 | `shared_store` | `branch_names_and_cache_rules_do_not_alias` | branch names and cache rules do not alias |
 | `shared_store` | `close_is_local_and_respects_checkout_ownership_and_ref_locks` | close is local and respects checkout ownership and ref locks |
 | `shared_store` | `close_repairs_pending_work` | close repairs pending work |

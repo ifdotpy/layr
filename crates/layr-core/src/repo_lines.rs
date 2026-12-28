@@ -14,6 +14,40 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// A Git ref present in a line's `.git` mirror that is missing from or differs from Layr.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct NativeOnlyRef {
+    pub line: String,
+    pub name: String,
+    pub oid: String,
+    pub kind: String,
+    pub peeled_oid: String,
+    pub peeled_kind: String,
+    pub reason: String,
+}
+
+/// Summary of importing native-only Git refs from one line into Layr.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct NativeRefImportReport {
+    pub line: String,
+    pub dry_run: bool,
+    pub imported_refs: Vec<NativeOnlyRef>,
+    pub imported_git_objects: usize,
+    pub indexed_commits: usize,
+    pub imported_tags: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ScannedNativeRef {
+    git_dir: PathBuf,
+    symref: Option<String>,
+    info: NativeOnlyRef,
+}
+
+fn is_private_worktree_ref(name: &str) -> bool {
+    ["refs/worktree/", "refs/bisect/", "refs/rewritten/"].iter().any(|p| name.starts_with(p))
+}
+
 impl Repo {
     pub(crate) const LINE_COLS: &'static str =
         "name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, storage_id, is_attached, created_at, write_activity_at,
@@ -833,25 +867,250 @@ impl Repo {
         }
         self.check_no_staged_git_index_edits_with_tree(line, line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str), true, false, None, main_tree)?;
         if self.shared_git() { return self.check_line_git_head_synced(line).map_err(|e| anyhow!("{e}; or pass --force")); }
-        for dg in self.line_git_dirs(line)? {
-            if !dg.is_dir() { continue; }
-            let out = crate::git::clean_git_cmd().current_dir(&dg).arg("--git-dir").arg(&dg)
-                .args(["for-each-ref", "--format=%(refname) %(*objectname) %(objectname)", "refs/"]).output()?;
-            if !out.status.success() { bail!("failed to inspect native Git refs in line '{name}'"); }
-            for row in String::from_utf8_lossy(&out.stdout).lines() {
-                let parts: Vec<&str> = row.split_whitespace().collect();
-                if let Some(&rname) = parts.first() && let Some(&peeled_oid) = parts.get(1) {
-                    if rname.starts_with("refs/remotes/") { continue; }
-                    let actual_oid = parts.last().copied().unwrap_or(peeled_oid);
-                    let ref_mismatch = (rname.starts_with("refs/tags/") || actual_oid != peeled_oid)
-                        && self.get_ref(crate::layer::MAIN_LAYER, rname)?.is_none_or(|r| r.target_oid != actual_oid);
-                    if self.get_commit(peeled_oid)?.is_none() || ref_mismatch {
-                        bail!("line '{name}' has native-only Git ref '{rname}' ({}); import it or pass --force", short_oid(actual_oid));
+        let native = self.scan_line_native_only_refs(line)?;
+        if !native.is_empty() {
+            let shown: Vec<String> = native.iter().take(5)
+                .map(|r| format!("'{}' ({})", r.info.name, short_oid(&r.info.oid)))
+                .collect();
+            let extra = if native.len() > 5 { format!(", ... (+{} more)", native.len() - 5) } else { String::new() };
+            if native.len() == 1 {
+                bail!(
+                    "line '{name}' has native-only Git ref {}; run `layr git ref import --line {name}` (or `layr git ref native`) or pass --force",
+                    shown[0]
+                );
+            }
+            bail!(
+                "line '{name}' has {} native-only Git refs ({}{extra}); run `layr git ref import --line {name}` (or `layr git ref native --line {name}`) or pass --force",
+                native.len(), shown.join(", ")
+            );
+        }
+        self.check_line_git_head_synced(line).map_err(|e| anyhow!("{e}; or pass --force"))
+    }
+
+    /// Read-only list of native-only Git refs in one line or across all active lines of the project.
+    pub fn list_native_only_refs(&self, line_name: Option<&str>) -> Result<Vec<NativeOnlyRef>> {
+        let lines = match line_name {
+            Some(name) => vec![self.require_line(name)?],
+            None => self.list_lines()?,
+        };
+        let mut out = Vec::new();
+        let mut seen_shared = HashSet::new();
+        for line in &lines {
+            for item in self.scan_line_native_only_refs(line)? {
+                if self.shared_git() && line_name.is_none()
+                    && !is_private_worktree_ref(&item.info.name)
+                    && !seen_shared.insert(item.info.name.clone())
+                {
+                    continue;
+                }
+                out.push(item.info);
+            }
+        }
+        out.sort_by(|a, b| a.line.cmp(&b.line).then_with(|| a.name.cmp(&b.name)));
+        Ok(out)
+    }
+
+    /// Import native-only Git refs (objects, commits with history, and annotated tag objects)
+    /// from `line_name`'s `.git` directory into Layr's object pool and `refs` table.
+    pub fn import_native_refs(
+        &self, line_name: &str, selected: &[String], immutable: bool, dry_run: bool,
+    ) -> Result<NativeRefImportReport> {
+        let _ws_lock = self.lock_line_workspace(line_name)?;
+        let _gate = if dry_run { None } else { Some(self.lock_git_migration_shared()?) };
+        let line = self.require_line(line_name)?;
+        let native = self.scan_line_native_only_refs(&line)?;
+        let active_lines: HashSet<String> = self.list_lines()?.into_iter().map(|l| l.name).collect();
+
+        let chosen: Vec<ScannedNativeRef> = if selected.is_empty() {
+            native
+        } else {
+            let mut picked = Vec::new();
+            let mut picked_names = HashSet::new();
+            for req in selected {
+                let matches: Vec<&ScannedNativeRef> = native.iter().filter(|r| {
+                    r.info.name == *req
+                        || (!req.starts_with("refs/")
+                            && (r.info.name == format!("refs/tags/{req}") || r.info.name == format!("refs/heads/{req}")))
+                }).collect();
+                match matches.as_slice() {
+                    [] => bail!("native-only Git ref '{req}' not found in line '{line_name}'"),
+                    [one] => {
+                        if picked_names.insert(one.info.name.clone()) { picked.push((*one).clone()); }
+                    }
+                    many => {
+                        let names: Vec<&str> = many.iter().map(|r| r.info.name.as_str()).collect();
+                        bail!("ref name '{req}' is ambiguous in line '{line_name}' (matches {}); pass the full refs/... name", names.join(", "));
                     }
                 }
             }
+            picked
+        };
+
+        for item in &chosen {
+            let rname = &item.info.name;
+            crate::git::validate_strict_git_ref_name(rname)?;
+            if let Some(ref sym) = item.symref {
+                bail!("cannot import symbolic Git ref '{rname}' (points to '{sym}') in line '{line_name}'");
+            }
+            if rname == crate::repo::MAIN_REF
+                || rname.strip_prefix("refs/heads/").is_some_and(|l| active_lines.contains(l))
+            {
+                bail!("cannot import active line branch '{rname}' from line '{line_name}'; run `layr snap -m ...` or move the native commit to another branch first");
+            }
+            if self.get_protection(rname)?.is_some() {
+                bail!("cannot import protected ref '{rname}' from line '{line_name}'");
+            }
+            if let Some(existing) = self.get_ref(crate::layer::MAIN_LAYER, rname)?
+                && existing.target_oid != item.info.oid
+            {
+                bail!(
+                    "ref '{rname}' already exists in Layr at {}{}; refusing to overwrite with {}",
+                    short_oid(&existing.target_oid),
+                    if existing.immutable { " [immutable]" } else { "" },
+                    short_oid(&item.info.oid),
+                );
+            }
         }
-        self.check_line_git_head_synced(line).map_err(|e| anyhow!("{e}; or pass --force"))
+
+        let imported_tags: Vec<String> = chosen.iter()
+            .filter(|r| r.info.name.starts_with("refs/tags/"))
+            .map(|r| r.info.name.clone())
+            .collect();
+        if dry_run || chosen.is_empty() {
+            return Ok(NativeRefImportReport {
+                line: line_name.to_owned(),
+                dry_run,
+                imported_refs: chosen.into_iter().map(|r| r.info).collect(),
+                imported_git_objects: 0,
+                indexed_commits: 0,
+                imported_tags,
+            });
+        }
+
+        let mut by_dir: BTreeMap<PathBuf, Vec<GitOid>> = BTreeMap::new();
+        let mut commit_tips = Vec::new();
+        let mut commit_seen = HashSet::new();
+        for item in &chosen {
+            let oid = GitOid::from_hex(&item.info.oid)?;
+            by_dir.entry(item.git_dir.clone()).or_default().push(oid);
+            if item.info.peeled_kind == "commit" {
+                let peeled = GitOid::from_hex(&item.info.peeled_oid)?;
+                if commit_seen.insert(peeled) { commit_tips.push(peeled); }
+            }
+        }
+
+        // Keep import pins alive until the SQLite refs transaction commits.
+        let mut imports = Vec::with_capacity(by_dir.len());
+        let mut clean_blobs = HashSet::new();
+        let mut imported_git_objects = 0usize;
+        for (dg, tips) in &by_dir {
+            self.sync_git_alternates_if_stale(dg);
+            let imp = crate::git::import_git_dir_objects_multi(dg, &self.pool, tips)?;
+            imported_git_objects += imp.imported.len();
+            clean_blobs.extend(imp.clean_blobs.iter().copied());
+            imports.push(imp);
+        }
+        let indexed_commits = if commit_tips.is_empty() {
+            0
+        } else {
+            self.index_git_history_scanned(crate::layer::MAIN_LAYER, &commit_tips, true, &clean_blobs)?
+        };
+
+        let now = now_unix();
+        let summary = format!("import {} native ref(s) from line '{line_name}'", chosen.len());
+        self.write_op("ref_import", &summary, |tx| {
+            for item in &chosen {
+                let cur: Option<(String, i64)> = tx.query_row(
+                    "SELECT target_oid, immutable FROM refs WHERE layer = ?1 AND name = ?2",
+                    params![crate::layer::MAIN_LAYER, &item.info.name],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                ).optional()?;
+                if let Some((old, imm)) = cur {
+                    if old != item.info.oid {
+                        bail!(
+                            "ref '{}' already exists in Layr at {}{}; refusing to overwrite with {}",
+                            item.info.name, short_oid(&old), if imm != 0 { " [immutable]" } else { "" }, short_oid(&item.info.oid),
+                        );
+                    }
+                    if imm != 0 || !immutable { continue; }
+                }
+                Self::upsert_ref_tx(tx, crate::layer::MAIN_LAYER, &item.info.name, &item.info.oid, immutable, now)?;
+            }
+            Ok(())
+        })?;
+        drop(imports);
+        drop(_gate);
+        drop(_ws_lock);
+        let imported_names: Vec<&str> = chosen.iter().map(|r| r.info.name.as_str()).collect();
+        self.mirror_moved_main_refs(&imported_names);
+        Ok(NativeRefImportReport {
+            line: line_name.to_owned(),
+            dry_run: false,
+            imported_refs: chosen.into_iter().map(|r| r.info).collect(),
+            imported_git_objects,
+            indexed_commits,
+            imported_tags,
+        })
+    }
+
+    fn scan_line_native_only_refs(&self, line: &LineRecord) -> Result<Vec<ScannedNativeRef>> {
+        let name = &line.name;
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for dg in self.line_git_dirs(line)? {
+            if !dg.is_dir() { continue; }
+            self.sync_git_alternates_if_stale(&dg);
+            let out_cmd = crate::git::clean_git_cmd().current_dir(&dg).arg("--git-dir").arg(&dg)
+                .args(["for-each-ref", "--format=%(refname)%09%(objecttype)%09%(objectname)%09%(*objecttype)%09%(*objectname)%09%(symref)", "refs/"])
+                .output()?;
+            if !out_cmd.status.success() { bail!("failed to inspect native Git refs in line '{name}'"); }
+            for row in String::from_utf8_lossy(&out_cmd.stdout).lines() {
+                if row.is_empty() { continue; }
+                let cols: Vec<&str> = row.split('\t').collect();
+                if cols.len() < 6 { bail!("malformed git for-each-ref output in line '{name}'"); }
+                let (rname, obj_type, actual_oid, peeled_type_raw, peeled_oid_raw, symref_raw) =
+                    (cols[0], cols[1], cols[2], cols[3], cols[4], cols[5]);
+                if rname.starts_with("refs/remotes/") || !seen.insert(rname.to_owned()) { continue; }
+                let peeled_oid = if peeled_oid_raw.is_empty() { actual_oid } else { peeled_oid_raw };
+                let peeled_kind = if peeled_type_raw.is_empty() { obj_type } else { peeled_type_raw };
+                let actual_git = GitOid::from_hex(actual_oid)?;
+                let peeled_git = GitOid::from_hex(peeled_oid)?;
+                let target_known = if peeled_kind == "commit" {
+                    self.get_commit(peeled_oid)?.is_some() && self.pool.has_git(&actual_git)
+                } else {
+                    self.pool.has_git(&actual_git) && self.pool.has_git(&peeled_git)
+                };
+                let existing = self.get_ref(crate::layer::MAIN_LAYER, rname)?;
+                let needs_ref_record = rname.starts_with("refs/tags/") || actual_oid != peeled_oid || peeled_kind != "commit";
+                let ref_mismatch = needs_ref_record && existing.as_ref().is_none_or(|r| r.target_oid != actual_oid);
+                if !target_known || ref_mismatch {
+                    let reason = if let Some(ref ex) = existing && ex.target_oid != actual_oid {
+                        format!("Layr ref points to {}{}", short_oid(&ex.target_oid), if ex.immutable { " [immutable]" } else { "" })
+                    } else if !target_known && peeled_kind == "commit" {
+                        "target commit not in Layr".into()
+                    } else if obj_type == "tag" {
+                        "annotated tag not recorded in Layr".into()
+                    } else {
+                        "not recorded in Layr".into()
+                    };
+                    out.push(ScannedNativeRef {
+                        git_dir: dg.clone(),
+                        symref: (!symref_raw.is_empty()).then(|| symref_raw.to_owned()),
+                        info: NativeOnlyRef {
+                            line: name.clone(),
+                            name: rname.to_owned(),
+                            oid: actual_oid.to_owned(),
+                            kind: obj_type.to_owned(),
+                            peeled_oid: peeled_oid.to_owned(),
+                            peeled_kind: peeled_kind.to_owned(),
+                            reason,
+                        },
+                    });
+                }
+            }
+        }
+        out.sort_by(|a, b| a.info.name.cmp(&b.info.name));
+        Ok(out)
     }
 
     pub fn check_line_clean_for_delete_unlocked(&self, name: &str) -> Result<()> {

@@ -784,6 +784,22 @@ enum RefCmd {
         #[arg(long, default_value = "main")]
         layer: String,
     },
+    /// List native-only Git refs across the project or one line
+    Native {
+        /// Optional line name (defaults to all lines unless --line is passed)
+        line_name: Option<String>,
+    },
+    /// Import native-only Git refs (objects, commit history, and annotated tags) from a line into Layr
+    Import {
+        /// Specific ref names to import (default: all native-only refs of the line)
+        refs: Vec<String>,
+        /// Mark imported refs as immutable
+        #[arg(long)]
+        immutable: bool,
+        /// Preview what would be imported without writing to Layr
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1337,6 +1353,8 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 RefCmd::Set { name, rev, layer, immutable } => cmd_vcs::cmd_ref_set(&ctx, name, rev, layer, immutable)?,
                 RefCmd::List { layer, prefix } => cmd_vcs::cmd_ref_list(&ctx, layer, prefix)?,
                 RefCmd::Delete { name, layer } => cmd_vcs::cmd_ref_delete(&ctx, name, layer)?,
+                RefCmd::Native { line_name } => cmd_net::cmd_ref_native(&ctx, line_name)?,
+                RefCmd::Import { refs, immutable, dry_run } => cmd_net::cmd_ref_import(&ctx, refs, immutable, dry_run)?,
             },
             GitBridgeCmd::Tag { name, rev } => cmd_vcs::cmd_tag(&ctx, name, rev)?,
             GitBridgeCmd::Stash { sub } => match sub {
