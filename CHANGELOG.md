@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.22.6](https://github.com/ifdotpy/layr/compare/v2.22.5...v2.22.6) (2026-12-27)
+
+
+### Bug Fixes
+
+* **core:** do not disable pure-Rust index writes on inert filter config ([#585](https://github.com/ifdotpy/layr/issues/585)) ([0354510](https://github.com/ifdotpy/layr/commit/03545100effdadf9c92bf39b423bb1c0359eb207))
+
 ## [2.22.5](https://github.com/ifdotpy/layr/compare/v2.22.4...v2.22.5) (2026-12-26)
 
 
