@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.23.0](https://github.com/ifdotpy/layr/compare/v2.22.6...v2.23.0) (2026-12-28)
+
+
+### Features
+
+* **git:** list and import native-only Git refs and annotated tags ([#505](https://github.com/ifdotpy/layr/issues/505)) ([#587](https://github.com/ifdotpy/layr/issues/587)) ([431e89e](https://github.com/ifdotpy/layr/commit/431e89e336e01f8a03959d8c3844698a96c222bd))
+
 ## [2.22.6](https://github.com/ifdotpy/layr/compare/v2.22.5...v2.22.6) (2026-12-27)
 
 
