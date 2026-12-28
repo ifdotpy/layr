@@ -1069,12 +1069,11 @@ impl Repo {
             self.index_git_history_scanned(crate::layer::MAIN_LAYER, &commit_tips, true, &clean_blobs)?
         };
 
-        // Re-verify raw Git refs (exact OID and direct, non-symbolic status) still match our scan.
-        for (dg, _) in &by_dir {
-            let raw_now: HashMap<String, (String, Option<String>)> = Self::read_raw_git_refs(dg, line_name)?
-                .into_iter()
-                .map(|r| (r.name, (r.oid, r.symref)))
-                .collect();
+        // Revalidate Git dirs (no repair) and raw refs (exact OID + non-symbolic) before committing.
+        let valid_dirs = Self::validated_line_git_dirs_for_scan(&self.project_dir, &self.pool.git_objects_dir(), self.shared_git(), &line, false, false)?;
+        for dg in by_dir.keys() {
+            if !valid_dirs.contains(dg) { bail!("Git directory '{}' for line '{line_name}' changed during import; retry", dg.display()); }
+            let raw_now: HashMap<String, (String, Option<String>)> = Self::read_raw_git_refs(dg, line_name)?.into_iter().map(|r| (r.name, (r.oid, r.symref))).collect();
             for item in chosen.iter().filter(|c| &c.git_dir == dg) {
                 if raw_now.get(&item.info.name) != Some(&(item.info.oid.clone(), None)) {
                     bail!("native Git ref '{}' in line '{line_name}' changed during import; retry", item.info.name);

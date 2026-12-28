@@ -1770,8 +1770,7 @@ fn prune_meta_snapshot_caches_with_pool(meta: &mut ProjectMetaSnapshot, max_keep
     for r in meta.refs.iter().filter(|r| !known_commits.contains(r.target_oid.as_str())) {
         match pool.and_then(|p| GitOid::from_hex(&r.target_oid).ok().and_then(|go| p.peel_git_tag_chain(&go, false, false).ok().flatten())) {
             Some((_, target, _)) => { keep_oids.insert(target.to_hex()); }
-            None if pool.is_some() => uncertain = true,
-            None => {}
+            None => uncertain = true,
         }
     }
     let enc_layers: HashSet<String> = meta.layers.iter().filter(|l| l.visibility.is_encrypted()).map(|l| l.name.clone()).collect();
