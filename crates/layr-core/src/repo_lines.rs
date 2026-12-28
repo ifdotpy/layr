@@ -1336,6 +1336,7 @@ impl Repo {
         let dirs = Self::validated_line_git_dirs_for_scan(
             project_dir, &pool.git_objects_dir(), shared, line, archived, allow_repair_alternates,
         )?;
+        let own_ref = Self::line_attached_ref(line);
         let mut commit_stmt = conn.prepare_cached("SELECT 1 FROM commits WHERE oid = ?1")?;
         let mut ref_stmt = conn.prepare_cached("SELECT target_oid, immutable FROM refs WHERE layer = ?1 AND name = ?2")?;
         for dg in dirs {
@@ -1343,38 +1344,16 @@ impl Repo {
                 if r.name.starts_with("refs/remotes/") || !seen.insert(r.name.clone()) { continue; }
                 let actual_git = GitOid::from_hex(&r.oid)?;
                 let peeled_git = GitOid::from_hex(&r.peeled_oid)?;
-                let target_known = if r.peeled_kind == "commit" {
-                    commit_stmt.query_row([&r.peeled_oid], |_| Ok(())).optional()?.is_some() && pool.has_git(&actual_git)
-                } else {
-                    pool.has_git(&actual_git) && pool.has_git(&peeled_git)
-                };
-                let existing: Option<(String, i64)> = ref_stmt
-                    .query_row(params![crate::layer::MAIN_LAYER, &r.name], |row| Ok((row.get(0)?, row.get(1)?)))
-                    .optional()?;
+                let target_known = if r.peeled_kind == "commit" { commit_stmt.query_row([&r.peeled_oid], |_| Ok(())).optional()?.is_some() && pool.has_git(&actual_git) } else { pool.has_git(&actual_git) && pool.has_git(&peeled_git) };
+                let existing: Option<(String, i64)> = ref_stmt.query_row(params![crate::layer::MAIN_LAYER, &r.name], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+                // A sibling's lagging Layr branch mirror at an already-known commit is not native-only state.
+                if target_known && existing.is_some() && r.name.starts_with("refs/heads/") && r.name != own_ref && r.oid == r.peeled_oid && r.peeled_kind == "commit" { continue; }
                 let ref_mismatch = existing.as_ref().is_none_or(|(oid, _)| oid != &r.oid);
                 if !target_known || ref_mismatch {
-                    let reason = if let Some((ref old, imm)) = existing && old != &r.oid {
-                        format!("Layr ref points to {}{}", short_oid(old), if imm != 0 { " [immutable]" } else { "" })
-                    } else if !target_known && r.peeled_kind == "commit" {
-                        "target commit not in Layr".into()
-                    } else if r.kind == "tag" {
-                        "annotated tag not recorded in Layr".into()
-                    } else {
-                        "not recorded in Layr".into()
-                    };
+                    let reason = if let Some((ref old, imm)) = existing && old != &r.oid { format!("Layr ref points to {}{}", short_oid(old), if imm != 0 { " [immutable]" } else { "" }) } else if !target_known && r.peeled_kind == "commit" { "target commit not in Layr".into() } else if r.kind == "tag" { "annotated tag not recorded in Layr".into() } else { "not recorded in Layr".into() };
                     out.push(ScannedNativeRef {
-                        git_dir: dg.clone(),
-                        symref: r.symref,
-                        info: NativeOnlyRef {
-                            line: name.clone(),
-                            archived,
-                            name: r.name,
-                            oid: r.oid,
-                            kind: r.kind,
-                            peeled_oid: r.peeled_oid,
-                            peeled_kind: r.peeled_kind,
-                            reason,
-                        },
+                        git_dir: dg.clone(), symref: r.symref,
+                        info: NativeOnlyRef { line: name.clone(), archived, name: r.name, oid: r.oid, kind: r.kind, peeled_oid: r.peeled_oid, peeled_kind: r.peeled_kind, reason },
                     });
                 }
             }
