@@ -3680,4 +3680,33 @@ mod tests {
         assert_eq!(srv_pool.get_blob(&b_race).unwrap(), b"packed-race-blob-222222222222222222222222222222");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_sync_transfers_annotated_tag_objects_end_to_end() {
+        let srv = init_named_home("ann-tag-srv", "srv");
+        let cli_a = init_named_home("ann-tag-a", "a");
+        let cli_b = init_named_home("ann-tag-b", "b");
+        let repo_a = Repo::init(&cli_a, "demo").unwrap();
+        let main_a = PathBuf::from(repo_a.get_line("main").unwrap().unwrap().path);
+        fs::write(main_a.join("f.txt"), "hello\n").unwrap();
+        let c = repo_a.commit("main", CommitOptions { message: "base".into(), ..Default::default() }).unwrap();
+        let c_oid = layr_objects::GitOid::from_hex(&c[0].oid).unwrap();
+        let tag_body = format!("object {c_oid}\ntype commit\ntag v1.0\ntagger T <t@e> 1 +0000\n\nrelease\n");
+        let tag_oid = repo_a.pool.put_git_object(GitObjKind::Tag, tag_body.as_bytes()).unwrap();
+        repo_a.set_ref("main", "refs/tags/v1.0", &tag_oid.to_hex(), false).unwrap();
+
+        let srv_repo = Repo::init(&srv, "demo").unwrap();
+        let (server, _) = bind_and_pair(&srv, &cli_a, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        sync_push(&repo_a, "srv", Some(false)).unwrap();
+        assert_eq!(srv_repo.pool.get_git_object(&tag_oid).unwrap().0, GitObjKind::Tag);
+
+        let (server2, _) = bind_and_pair(&srv, &cli_b, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        let repo_b = Repo::init(&cli_b, "demo").unwrap();
+        sync_pull(&repo_b, "srv", Some(false)).unwrap();
+        assert_eq!(repo_b.get_ref("main", "refs/tags/v1.0").unwrap().unwrap().target_oid, tag_oid.to_hex());
+        assert_eq!(repo_b.pool.get_git_object(&tag_oid).unwrap().0, GitObjKind::Tag);
+        assert_eq!(repo_b.resolve_exact_rev(None, "main", "v1.0").unwrap(), c[0].oid);
+        server2.shutdown();
+        server.shutdown();
+    }
 }

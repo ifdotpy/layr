@@ -32,7 +32,8 @@ pub use conflict::{
 pub use db::ProjectDb;
 pub use git::{
     git_fetch_public, git_ls_remote_oid, git_push_public, git_push_public_with_lease,
-    import_git_dir_objects, import_git_objects_batch, GitImport, GitPushOutcome,
+    import_git_dir_objects, import_git_dir_objects_multi, import_git_objects_batch, GitImport,
+    GitPushOutcome,
 };
 pub use history::{normalize_repo_path, RawFileAtRev};
 pub use layer::{unlock_peer_layers, LayerRouter, MAIN_LAYER};
@@ -40,6 +41,7 @@ pub use model::*;
 pub use repo::{short_oid, CloneProjectGuard, FlatFile, LineWorkspaceGuard, PreparedMerge, Repo};
 pub use repo_archive::{ArchiveCandidate, ArchivedLine, ARCHIVE_DIR};
 pub use repo_gc::{dir_contains_project_db, discover_project_dirs, ActivityBackfill, RunStateRemoved, RunStateSkip, RunStateSweep};
+pub use repo_lines::{shell_quote_arg, NativeOnlyRef, NativeRefImportReport};
 pub use revset::{eval_revset, RevsetContext};
 
 #[cfg(test)]

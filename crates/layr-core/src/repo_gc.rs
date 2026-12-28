@@ -471,7 +471,26 @@ impl Repo {
                 if !visited.insert((layer.clone(), oid.clone())) { continue; }
                 let is_git = git_layers.contains(&layer) || oid.len() == 40;
                 let Some((tree_id, parents_s)) = commits_map.get(&oid) else {
-                    if is_git { complete_git_mark = false; } else { complete_blob_mark = false; }
+                    if is_git {
+                        match GitOid::from_hex(&oid).ok().and_then(|go| pool.peel_git_tag_chain(&go, pinned, false).ok().flatten()) {
+                            Some((tags, target, GitObjKind::Commit)) if !tags.is_empty() => {
+                                live_git.extend(tags);
+                                roots.push((layer.clone(), target.to_hex()));
+                            }
+                            Some((tags, target, GitObjKind::Tree)) => {
+                                live_git.extend(tags);
+                                live_git.insert(target);
+                                git_root_trees.insert(target);
+                            }
+                            Some((tags, target, GitObjKind::Blob)) => {
+                                live_git.extend(tags);
+                                live_git.insert(target);
+                            }
+                            _ => complete_git_mark = false,
+                        }
+                    } else {
+                        complete_blob_mark = false;
+                    }
                     continue;
                 };
                 let parents_ok = match serde_json::from_str::<Vec<String>>(parents_s) {
@@ -2015,4 +2034,41 @@ fn native_git_roots_fast_path_respects_extensions_worktrees_and_reflogs() {
     assert!(live.contains(&wt_blob), "GC fallback must mark linked worktree staged blob");
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn gc_marks_annotated_tags_and_fails_closed_on_unindexed_commits() {
+    let home = std::env::temp_dir().join(format!("layr-gc-tag-mark-{}", uuid::Uuid::now_v7()));
+    let _ = fs::remove_dir_all(&home);
+    let repo = Repo::init(&home, "demo").unwrap();
+    let main = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+    fs::write(main.join("a.txt"), "v1\n").unwrap();
+    let c = repo.commit("main", crate::CommitOptions { message: "base".into(), ..Default::default() }).unwrap();
+    let c_oid = GitOid::from_hex(&c[0].oid).unwrap();
+
+    // 1. Annotated tag pointing to an indexed commit marks the tag and commit with complete_git_mark = true.
+    let tag_raw = format!("object {c_oid}\ntype commit\ntag v1\ntagger T <t@e> 1 +0000\n\nrel\n");
+    let tag_oid = repo.pool.put_git_object(GitObjKind::Tag, tag_raw.as_bytes()).unwrap();
+    repo.set_ref("main", "refs/tags/v1", &tag_oid.to_hex(), false).unwrap();
+    let (mut live_b, mut live_g) = (HashSet::new(), HashSet::new());
+    let (_, git_complete) = repo.collect_live_objects(&mut live_b, &mut live_g).unwrap();
+    assert!(git_complete, "indexed annotated tag must keep complete_git_mark = true");
+    assert!(live_g.contains(&tag_oid) && live_g.contains(&c_oid));
+
+    // 2. An unindexed commit referenced by a ref MUST fail closed (`complete_git_mark = false`) and never be swept.
+    let unindexed_blob = repo.pool.put_git_object(GitObjKind::Blob, b"unindexed-only\n").unwrap();
+    let unindexed_tree = repo.pool.put_git_object(
+        GitObjKind::Tree,
+        &layr_objects::encode_git_tree(&[layr_objects::GitTreeEntry { mode: 0o100644, name: "u.txt".into(), oid: unindexed_blob }]),
+    ).unwrap();
+    let unindexed_commit = repo.pool.put_git_object(
+        GitObjKind::Commit,
+        format!("tree {unindexed_tree}\nauthor T <t@e> 1 +0000\ncommitter T <t@e> 1 +0000\n\nunindexed\n").as_bytes(),
+    ).unwrap();
+    repo.set_ref("main", "refs/heads/unindexed-only", &unindexed_commit.to_hex(), false).unwrap();
+    let (mut live_b2, mut live_g2) = (HashSet::new(), HashSet::new());
+    let (_, git_complete2) = repo.collect_live_objects(&mut live_b2, &mut live_g2).unwrap();
+    assert!(!git_complete2, "unindexed commit in refs must set complete_git_mark = false");
+
+    let _ = fs::remove_dir_all(&home);
 }

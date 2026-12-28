@@ -518,21 +518,22 @@ impl Repo {
         if current || head.is_some() { return Ok(head); }
 
         let mut remote_ref: Option<(String, String)> = None;
-        let resolved = self.db.read(|conn| {
+        let (resolved, is_known_commit) = self.db.read(|conn| {
             let mut refs = conn.prepare("SELECT target_oid FROM refs WHERE layer=?1 AND name=?2")?;
             for candidate in [rev.to_owned(), format!("refs/heads/{rev}"), format!("refs/tags/{rev}"),
                               format!("refs/keep/{rev}"), format!("refs/layers/{layer}/heads/{rev}"),
                               format!("refs/remotes/{rev}")] {
                 if let Some(oid) = refs.query_row([layer, &candidate], |r| r.get::<_, String>(0)).optional()? {
                     if layer == MAIN_LAYER && candidate.starts_with("refs/remotes/") { remote_ref = Some((candidate, oid.clone())); }
-                    return Ok(Some(oid));
+                    let in_commits: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM commits WHERE oid=?1)", [&oid], |r| r.get(0))?;
+                    return Ok((Some(oid), in_commits));
                 }
             }
             let exact = conn.query_row(
                 "SELECT oid FROM commits WHERE layer=?1 AND (oid=?2 OR change_id=?2) ORDER BY timestamp DESC LIMIT 1",
                 [layer, rev], |r| r.get(0),
             ).optional()?;
-            if exact.is_some() || rev.len() < 4 || !rev.bytes().all(|c| c.is_ascii_hexdigit()) { return Ok(exact); }
+            if exact.is_some() || rev.len() < 4 || !rev.bytes().all(|c| c.is_ascii_hexdigit()) { return Ok((exact, true)); }
 
             let mut stmt = conn.prepare("SELECT oid FROM commits WHERE layer=?1 AND oid GLOB ?2 LIMIT 2")?;
             let mut rows = stmt.query_map(params![layer, format!("{}*", rev.to_ascii_lowercase())], |r| r.get::<_, String>(0))?;
@@ -541,10 +542,24 @@ impl Repo {
                 bail!("revision prefix '{rev}' is ambiguous in layer '{layer}' (matches {} and {})",
                     crate::short_oid(a), crate::short_oid(&b));
             }
-            Ok(first)
+            Ok((first, true))
         })?;
         if let Some((name, oid)) = remote_ref { self.check_native_remote_ref(git_line, rev, &name, &oid)?; }
-        Ok(resolved)
+        match resolved {
+            Some(oid) if !is_known_commit && self.layer_uses_git_objects(layer) => Ok(Some(self.peel_git_tag_oid(&oid, true)?)),
+            other => Ok(other),
+        }
+    }
+
+    /// Peel any chain of `GitObjKind::Tag` objects to the underlying non-tag Git object OID.
+    /// Propagates storage and decode errors; returns `oid` unchanged when `allow_missing` is set
+    /// and the object is absent from the local pool (e.g. an unhydrated lazy clone).
+    pub(crate) fn peel_git_tag_oid(&self, oid: &str, allow_missing: bool) -> Result<String> {
+        let Ok(start) = GitOid::from_hex(oid) else { return Ok(oid.to_owned()); };
+        Ok(match self.pool.peel_git_tag_chain(&start, false, allow_missing)? {
+            Some((_, target, _)) => target.to_hex(),
+            None => oid.to_owned(),
+        })
     }
 
     /// A native `git fetch` moves only the line's `refs/remotes/*`: refuse to pick a side when they disagree.
