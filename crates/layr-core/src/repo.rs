@@ -4497,7 +4497,7 @@ impl Repo {
         self.sync_line_refs_unlocked(&line, names, removed, false, extra_old)
     }
 
-    fn main_ref_oid<'a>(rs: &'a [RefRecord], name: &str) -> Option<&'a str> {
+    pub(crate) fn main_ref_oid<'a>(rs: &'a [RefRecord], name: &str) -> Option<&'a str> {
         rs.iter().find(|r| r.layer == crate::layer::MAIN_LAYER && r.name == name).map(|r| r.target_oid.as_str())
     }
 

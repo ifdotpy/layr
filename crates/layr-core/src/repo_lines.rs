@@ -1346,8 +1346,7 @@ impl Repo {
                 let peeled_git = GitOid::from_hex(&r.peeled_oid)?;
                 let target_known = if r.peeled_kind == "commit" { commit_stmt.query_row([&r.peeled_oid], |_| Ok(())).optional()?.is_some() && pool.has_git(&actual_git) } else { pool.has_git(&actual_git) && pool.has_git(&peeled_git) };
                 let existing: Option<(String, i64)> = ref_stmt.query_row(params![crate::layer::MAIN_LAYER, &r.name], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
-                // A sibling's lagging Layr branch mirror at an already-known commit is not native-only state.
-                if target_known && existing.is_some() && r.name.starts_with("refs/heads/") && r.name != own_ref && r.oid == r.peeled_oid && r.peeled_kind == "commit" { continue; }
+                if target_known && existing.as_ref().is_some_and(|(o, _)| o != &r.oid) && r.name.starts_with("refs/heads/") && r.name != own_ref && r.oid == r.peeled_oid && r.peeled_kind == "commit" && Self::is_lagging_layr_branch_mirror(conn, project_dir, &r.name, &r.oid)? { continue; }
                 let ref_mismatch = existing.as_ref().is_none_or(|(oid, _)| oid != &r.oid);
                 if !target_known || ref_mismatch {
                     let reason = if let Some((ref old, imm)) = existing && old != &r.oid { format!("Layr ref points to {}{}", short_oid(old), if imm != 0 { " [immutable]" } else { "" }) } else if !target_known && r.peeled_kind == "commit" { "target commit not in Layr".into() } else if r.kind == "tag" { "annotated tag not recorded in Layr".into() } else { "not recorded in Layr".into() };
@@ -1360,6 +1359,26 @@ impl Repo {
         }
         out.sort_by(|a, b| a.info.name.cmp(&b.info.name));
         Ok(out)
+    }
+
+    /// True only when Layr itself previously published `oid` on branch `name` (either `refs/heads/main`
+    /// in `op_log` or the owning line's recorded writes), distinguishing lagging mirrors from manual Git moves.
+    fn is_lagging_layr_branch_mirror(conn: &rusqlite::Connection, project_dir: &Path, name: &str, oid: &str) -> Result<bool> {
+        if name == crate::repo::MAIN_REF {
+            let mut stmt = conn.prepare_cached("SELECT before_json, after_json FROM op_log ORDER BY seq DESC")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                for raw in [row.get::<_, String>(0)?, row.get::<_, String>(1)?] {
+                    if Self::parse_op_snapshot(&raw).ok().is_some_and(|(rs, _)| Self::main_ref_oid(&rs, name) == Some(oid)) { return Ok(true); }
+                }
+            }
+            return Ok(false);
+        }
+        let mut stmt = conn.prepare_cached(&format!("SELECT {} FROM lines", Self::LINE_COLS))?;
+        let active = stmt.query_map([], Self::line_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let archived = Self::read_archive(project_dir, conn)?;
+        active.iter().chain(archived.iter().map(|a| &a.record)).find(|l| Self::line_attached_ref(l) == name)
+            .map_or(Ok(false), |owner| Ok(Self::line_written_ref_oids_tx(conn, owner, name)?.contains(oid)))
     }
 
     pub fn check_line_clean_for_delete_unlocked(&self, name: &str) -> Result<()> {

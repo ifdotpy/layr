@@ -372,5 +372,19 @@ fn native_ref_shared_worktree_readonly_and_symlink_guards() {
         fs::write(&alt, format!("{orig}{}\n", ext.join(".git/objects").display())).unwrap();
         let alt_err = sb2.layr(layr_bin(), Some(&m2), ["git", "ref", "native", "main"]).run().unwrap();
         assert!(!alt_err.success && alt_err.stderr.contains("not a valid Layr Git mirror"), "stderr: {}", alt_err.stderr);
+        fs::write(&alt, &orig).unwrap();
+
+        // 6. Manually moving a sibling branch ref to an unrelated known commit still blocks close.
+        sb2.layr(layr_bin(), Some(&m2), ["fork", "sib"]).ok().unwrap();
+        sb2.layr(layr_bin(), Some(&m2), ["fork", "other"]).ok().unwrap();
+        let other = sb2.home().join("projects/demo/lines/other");
+        fs::write(other.join("o.txt"), "o\n").unwrap();
+        sb2.layr(layr_bin(), Some(&other), ["snap", "-m", "other commit"]).ok().unwrap();
+        let other_oid = sb2.layr(layr_bin(), Some(&other), ["git", "rev-parse", "@"]).ok().unwrap().stdout.trim().to_string();
+        sb2.layr(layr_bin(), Some(&m2), ["fork", "victim"]).ok().unwrap();
+        let victim = sb2.home().join("projects/demo/lines/victim");
+        git(&victim, &["update-ref", "refs/heads/sib", &other_oid]);
+        let manual_err = sb2.layr(layr_bin(), Some(&m2), ["close", "victim"]).run().unwrap();
+        assert!(!manual_err.success && manual_err.stderr.contains("refs/heads/sib"), "stderr: {}", manual_err.stderr);
     }
 }
