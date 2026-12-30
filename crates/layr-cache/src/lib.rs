@@ -2111,7 +2111,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         let d = decl("node_modules", "pnpm");
         let child = PathBuf::from(repo.line_new("child", Some(&c1), None).unwrap().path);
         let rep = CacheManager::materialize_into_line(&repo, "child", &d, &c1).unwrap();
-        if crate::adapters::registry::check_runtime_gate("pnpm", "relocate", &child, Some(Path::new("node_modules"))).is_ok() {
+        if PlatformKey::for_adapter("pnpm").known() {
             assert!(rep.warm_hit, "{:?}", rep.diagnostic);
             assert_eq!(fs::read_link(rep.native_dir.join("demo")).unwrap(), child.join("packages/demo"));
             assert_eq!(
@@ -2130,21 +2130,13 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             assert!(!rep.warm_hit && rep.cold_fallback);
             assert!(rep.diagnostic.as_deref().unwrap().contains("broken relative link"));
         } else {
-            // Host lacks pnpm >= floor (e.g. regular CI) or node itself: store must stay
-            // cold (`unsupported_version` when node is present, `toolchain_unavailable` when
-            // node is absent), while NodeAdapter::relocate itself still relocates symlinks.
+            // Host lacks node itself: store stays cold (`toolchain_unavailable`), while
+            // NodeAdapter::relocate itself still relocates symlinks.
             let diag = rep.diagnostic.as_deref().unwrap_or("");
-            if PlatformKey::for_adapter("pnpm").known() {
-                assert!(
-                    !rep.warm_hit && rep.cold_fallback && diag.contains("unsupported_version"),
-                    "expected unsupported_version cold fallback without pnpm, got: {rep:?}"
-                );
-            } else {
-                assert!(
-                    !rep.warm_hit && !rep.cold_fallback && diag.contains("toolchain_unavailable"),
-                    "expected toolchain_unavailable without node, got: {rep:?}"
-                );
-            }
+            assert!(
+                !rep.warm_hit && !rep.cold_fallback && diag.contains("toolchain_unavailable"),
+                "expected toolchain_unavailable without node, got: {rep:?}"
+            );
             let direct = home.join("direct-nm");
             layr_objects::reflink_dir_no_replace(&nm, &direct).unwrap();
             let ctx = RelocateContext {
