@@ -80,13 +80,13 @@ impl Repo {
         if pdir.join("common.git.migrating").symlink_metadata().is_ok()
             || pdir.join("common.git.staging").symlink_metadata().is_ok()
         {
-            return "incomplete Git migration (common.git.migrating present; finish with `layr sys migrate-git --apply` in layr v2.23.x)";
+            return "incomplete Git migration (common.git.migrating present; finish with layr v2.23.0: `layr sys update --version v2.23.0 --target /tmp/layr-2.23.0 && /tmp/layr-2.23.0 sys migrate-git --apply && rm /tmp/layr-2.23.0`)";
         }
         if !Self::has_valid_common_git_dir(&pdir) {
             if pdir.join("common.git").symlink_metadata().is_ok() {
-                return "incomplete common.git store (missing HEAD or worktrees; repair with `layr sys migrate-git --apply` in layr v2.23.x)";
+                return "incomplete common.git store (missing HEAD or worktrees; repair with layr v2.23.0: `layr sys update --version v2.23.0 --target /tmp/layr-2.23.0 && /tmp/layr-2.23.0 sys migrate-git --apply && rm /tmp/layr-2.23.0`)";
             }
-            return "retired per-line .git mirrors (run `layr sys migrate-git --apply` with layr v2.23.x first)";
+            return "retired per-line .git mirrors (migrate with layr v2.23.0: `layr sys update --version v2.23.0 --target /tmp/layr-2.23.0 && /tmp/layr-2.23.0 sys migrate-git --apply && rm /tmp/layr-2.23.0`)";
         }
         let is_file = |p: PathBuf| p.symlink_metadata().is_ok_and(|m| m.is_file());
         for e in fs::read_dir(pdir.join("common.git/worktrees")).ok().into_iter().flatten().flatten() {
@@ -101,7 +101,7 @@ impl Repo {
                 continue;
             };
             if m.is_dir() {
-                return "mixed common.git + standalone per-line .git dir (run `layr sys migrate-git --apply` with layr v2.23.x)";
+                return "mixed common.git + standalone per-line .git dir (migrate with layr v2.23.0: `layr sys update --version v2.23.0 --target /tmp/layr-2.23.0 && /tmp/layr-2.23.0 sys migrate-git --apply && rm /tmp/layr-2.23.0`)";
             }
             let raw = if m.is_file() {
                 fs::read_to_string(&dot_git)
@@ -124,8 +124,9 @@ impl Repo {
     pub(crate) fn require_common_git_dir(project_dir: &Path, project: &str) -> Result<()> {
         if !Self::has_valid_common_git_dir(project_dir) {
             bail!(
-                "project '{project}' still uses legacy per-line .git mirrors or an incomplete common.git store (retired in this release); \
-                 run `layr sys migrate-git --apply` with layr v2.23.x first, then retry"
+                "project '{project}' still uses legacy per-line .git mirrors or an incomplete common.git store (retired in v2.23.1); \
+                 migrate once with layr v2.23.0: \
+                 `layr sys update --version v2.23.0 --target /tmp/layr-2.23.0 && /tmp/layr-2.23.0 sys migrate-git --apply && rm /tmp/layr-2.23.0`"
             );
         }
         Ok(())

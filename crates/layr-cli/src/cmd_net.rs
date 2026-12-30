@@ -1423,7 +1423,7 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
         if let Some(ver) = layr_core::ProjectDb::open_probe_schema_version(&db_path) {
             if ver < layr_core::db::CURRENT_SCHEMA_VERSION {
                 warnings.push(format!(
-                    "project '{project}': legacy SQLite schema v{ver} (< v{}); open once with layr v2.23.x before upgrading",
+                    "project '{project}': legacy SQLite schema v{ver} (< v{}); open once with layr v2.23.0 before upgrading",
                     layr_core::db::CURRENT_SCHEMA_VERSION
                 ));
             } else if ver > layr_core::db::CURRENT_SCHEMA_VERSION {

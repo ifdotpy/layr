@@ -22,8 +22,10 @@ fn retired_per_line_git_layout_fails_closed_with_migration_guidance() {
         let out = sb.layr(layr_bin(), Some(&main), &args).run().unwrap();
         assert!(!out.success, "`layr {args:?}` must refuse retired legacy layout");
         assert!(
-            out.stderr.contains("layr sys migrate-git --apply") && out.stderr.contains("v2.23"),
-            "expected migration instruction in stderr for `layr {args:?}`, got: {}",
+            out.stderr.contains("layr sys update --version v2.23.0 --target /tmp/layr-2.23.0")
+                && out.stderr.contains("sys migrate-git --apply")
+                && !out.stderr.contains("v2.23.x"),
+            "expected exact v2.23.0 migration instruction in stderr for `layr {args:?}`, got: {}",
             out.stderr
         );
     }
@@ -31,7 +33,7 @@ fn retired_per_line_git_layout_fails_closed_with_migration_guidance() {
     // 2. `layr sys doctor` succeeds read-only and surfaces the warning clearly.
     let doc = sb.layr(layr_bin(), None, ["sys", "doctor"]).ok().unwrap();
     assert!(
-        doc.stdout.contains("retired per-line .git mirrors") && doc.stdout.contains("layr sys migrate-git --apply"),
+        doc.stdout.contains("retired per-line .git mirrors") && doc.stdout.contains("v2.23.0") && !doc.stdout.contains("v2.23.x"),
         "expected doctor warning for legacy layout, got:\n{}",
         doc.stdout
     );
