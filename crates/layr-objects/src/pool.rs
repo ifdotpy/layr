@@ -563,7 +563,6 @@ impl ObjectPool {
         Ok(())
     }
 
-    /// Store raw bytes in `~/.layr/objects/blobs/` (zstd-compressed; chunked if > 1 MiB).
     /// Compute the exact content-addressed `ObjectId` that `put_blob(data)` produces without writing to disk.
     pub fn blob_object_id(data: &[u8]) -> Result<ObjectId> {
         if data.len() > CHUNK_THRESHOLD {
@@ -573,6 +572,7 @@ impl ObjectPool {
         Ok(ObjectId::hash_tagged(b"RAW1", data))
     }
 
+    /// Store raw bytes in `~/.layr/objects/blobs/` (zstd-compressed; chunked if > 1 MiB).
     pub fn put_blob(&self, data: &[u8]) -> Result<ObjectId> {
         self.put_blob_inner(data, false)
     }

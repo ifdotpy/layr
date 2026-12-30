@@ -51,6 +51,7 @@ impl FuseHub {
         Err(anyhow!(UNSUPPORTED_MSG))
     }
 
+    #[cfg(test)]
     pub fn unmount_line(&self, _name: &str) -> Result<()> {
         Err(anyhow!(UNSUPPORTED_MSG))
     }

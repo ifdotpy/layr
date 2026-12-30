@@ -4,7 +4,7 @@
 use super::{
     clang, compute_action_key, compute_direct_key, compiler_version_fingerprint,
     contains_time_macro, effective_action_cache_budget, encode_artifact, enforce_action_cache_budget,
-    has_include_probe, is_supported_cc_binary, load_valid_manifest, parse_cacheable_compile,
+    has_include_probe, is_supported_cc_binary, keep_within_cap, load_valid_manifest, parse_cacheable_compile,
     parse_makefile_deps, run_preprocessor, store_direct_manifest, ActionExecCtx,
     ACTION_CACHE_MAX_BYTES_ENV, ParsedCompile, PreparedCompileMiss,
 };
@@ -446,22 +446,28 @@ fn seed_one(
     if cc_already && !dm_needed { return EntryOutcome::AlreadyCached; }
 
     let cap = effective_action_cache_budget(db, cwd, ctx.action_cache_max_bytes);
-    if !cc_already {
+    let obj_len = if !cc_already {
         let abs_output = resolve_under(cwd, &prepared.output_file);
         let Ok(obj_bytes) = fs::read(&abs_output) else { return EntryOutcome::SkippedStale };
         if fs::metadata(&abs_output).and_then(|m| m.modified()).ok() != Some(obj_mtime) { return EntryOutcome::SkippedStale; }
         let payload = encode_artifact(&obj_bytes);
-        if cap.is_some_and(|c| payload.len() as u64 > c) {
+        let len = payload.len() as u64;
+        if cap.is_some_and(|c| len > c) {
             enforce_action_cache_budget(db, cwd, ctx.action_cache_max_bytes, &[]);
             return EntryOutcome::SkippedPassthrough("artifact exceeds action cache budget".into());
         }
         let Ok(oid) = pool.put_blob(&payload) else { return EntryOutcome::SkippedPassthrough("failed to store object blob".into()); };
-        if upsert_action_row(db, &prepared.action_key, &oid, payload.len() as i64).is_err() {
+        if upsert_action_row(db, &prepared.action_key, &oid, len as i64).is_err() {
             return EntryOutcome::SkippedPassthrough("failed to record action cache row".into());
         }
-    }
-    if dm_needed { let _ = store_direct_manifest(pool, db, &prepared); }
-    enforce_action_cache_budget(db, cwd, ctx.action_cache_max_bytes, &[&prepared.action_key, &prepared.direct_key]);
+        len
+    } else {
+        db.query_opt("SELECT bytes FROM action_cache WHERE key = ?1", rusqlite::params![&prepared.action_key], |r| r.get::<_, i64>(0))
+            .ok().flatten().unwrap_or(0).max(0) as u64
+    };
+    let dm_len = if dm_needed { store_direct_manifest(pool, db, &prepared, cap).unwrap_or(0) } else { 0 };
+    let keep = keep_within_cap(cap, &[(&prepared.action_key, obj_len), (&prepared.direct_key, dm_len)]);
+    enforce_action_cache_budget(db, cwd, ctx.action_cache_max_bytes, &keep);
     EntryOutcome::Seeded
 }
 

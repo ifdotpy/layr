@@ -233,6 +233,7 @@ struct ActionPeerEndpoint {
     name: String,
     client: PeerClient,
     read_backoff: PathBuf,
+    read_proj_backoff: PathBuf,
     write_backoff: PathBuf,
 }
 
@@ -287,6 +288,7 @@ impl PeerActionCache {
                     name,
                     client,
                     read_backoff: backoff_dir.join(format!("action-r-{tag}.ts")),
+                    read_proj_backoff: backoff_dir.join(format!("action-r-{tag}-{proj_tag}.ts")),
                     write_backoff: backoff_dir.join(format!("action-w-{tag}-{proj_tag}.ts")),
                 })
             })
@@ -317,17 +319,28 @@ impl PeerActionCache {
         self.last_degraded.lock().ok().and_then(|mut g| g.take())
     }
 
-    fn backoff_lock() -> &'static Mutex<()> {
+    fn with_backoff_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
         static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
+        let _mem = LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+        let _file = path.parent().and_then(|dir| {
+            let _ = std::fs::create_dir_all(dir);
+            let f = std::fs::OpenOptions::new().create(true).read(true).append(true)
+                .open(dir.join("action-backoff.lock")).ok()?;
+            let _ = f.lock();
+            Some(f)
+        });
+        f()
     }
 
-    fn read_backoff_state(path: &Path) -> (i64, u32) {
-        let Ok(raw) = std::fs::read_to_string(path) else { return (0, 0) };
+    fn parse_backoff(raw: &str) -> (i64, u32) {
         let mut it = raw.split_whitespace();
         let until = it.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
         let strikes = it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(u32::from(until > 0));
         (until, strikes)
+    }
+
+    fn read_backoff_state(path: &Path) -> (i64, u32) {
+        std::fs::read_to_string(path).map_or((0, 0), |raw| Self::parse_backoff(&raw))
     }
 
     fn is_in_backoff(path: &Path) -> bool {
@@ -345,28 +358,29 @@ impl PeerActionCache {
 
     fn record_backoff(path: &Path, base: u64, max: u64) -> (bool, u64) {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let _guard = Self::backoff_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let now = layr_core::now_unix();
-        let (prev_until, prev_strikes) = Self::read_backoff_state(path);
-        if now < prev_until {
-            return (true, (prev_until - now) as u64);
-        }
-        let strikes = prev_strikes.saturating_add(1);
-        let secs = base.saturating_mul(1u64 << (strikes - 1).min(4)).min(max);
-        if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let pid = std::process::id();
-        let state = format!("{} {strikes} {pid}-{seq}", now + secs as i64);
-        let tmp = path.with_extension(format!("tmp.{pid}.{seq}"));
-        if std::fs::write(&tmp, &state).is_ok() {
-            if std::fs::rename(&tmp, path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
+        Self::with_backoff_lock(path, || {
+            let now = layr_core::now_unix();
+            let (prev_until, prev_strikes) = Self::read_backoff_state(path);
+            if now < prev_until {
+                return (true, (prev_until - now) as u64);
+            }
+            let strikes = prev_strikes.saturating_add(1);
+            let secs = base.saturating_mul(1u64 << (strikes - 1).min(4)).min(max);
+            if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let pid = std::process::id();
+            let state = format!("{} {strikes} {pid}-{seq}", now + secs as i64);
+            let tmp = path.with_extension(format!("tmp.{pid}.{seq}"));
+            if std::fs::write(&tmp, &state).is_ok() {
+                if std::fs::rename(&tmp, path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                    let _ = std::fs::write(path, &state);
+                }
+            } else {
                 let _ = std::fs::write(path, &state);
             }
-        } else {
-            let _ = std::fs::write(path, &state);
-        }
-        (false, secs)
+            (false, secs)
+        })
     }
 
     fn mark_backoff(&self, ep: &ActionPeerEndpoint, op: &str, err: &anyhow::Error) -> String {
@@ -381,7 +395,11 @@ impl PeerActionCache {
             };
             Self::record_backoff(&ep.write_backoff, base, max)
         } else {
-            let res = Self::record_backoff(&ep.read_backoff, ACTION_PEER_BACKOFF_SECS, ACTION_PEER_MAX_BACKOFF_SECS);
+            // Scope HTTP status failures (e.g., 500 on a legacy/broken project) to this project so
+            // healthy sibling projects on the same peer keep reading; reserve endpoint-wide backoff
+            // for transport errors.
+            let target = if compact.starts_with("failed (") { &ep.read_proj_backoff } else { &ep.read_backoff };
+            let res = Self::record_backoff(target, ACTION_PEER_BACKOFF_SECS, ACTION_PEER_MAX_BACKOFF_SECS);
             let _ = Self::record_backoff(&ep.write_backoff, ACTION_PEER_BACKOFF_SECS, ACTION_PEER_MAX_BACKOFF_SECS);
             res
         };
@@ -402,24 +420,30 @@ impl PeerActionCache {
     fn try_peers<T>(&self, op: &str, mut request: impl FnMut(&PeerClient) -> Result<Option<T>>) -> (Option<T>, RemoteActionErrors) {
         let mut errors = RemoteActionErrors::default();
         for ep in &self.peers {
-            let backoff_file = if op == "put" { &ep.write_backoff } else { &ep.read_backoff };
-            let observed = {
-                let _guard = Self::backoff_lock().lock().unwrap_or_else(|e| e.into_inner());
-                let raw = std::fs::read_to_string(backoff_file).ok();
-                if let Some(ref s) = raw
-                    && s.split_whitespace().next().and_then(|v| v.parse::<i64>().ok()).is_some_and(|u| layr_core::now_unix() < u)
-                {
-                    continue;
+            let files: &[&Path] = if op == "put" { &[&ep.write_backoff] } else { &[&ep.read_backoff, &ep.read_proj_backoff] };
+            let observed: Option<Vec<(&Path, Option<String>)>> = Self::with_backoff_lock(files[0], || {
+                let now = layr_core::now_unix();
+                let mut seen = Vec::with_capacity(files.len());
+                for &f in files {
+                    let raw = std::fs::read_to_string(f).ok();
+                    if raw.as_deref().is_some_and(|s| now < Self::parse_backoff(s).0) { return None; }
+                    seen.push((f, raw));
                 }
-                raw
-            };
+                Some(seen)
+            });
+            let Some(observed) = observed else { continue; };
             match request(&ep.client) {
                 Ok(value) => {
-                    if let Some(prev) = observed {
-                        let _guard = Self::backoff_lock().lock().unwrap_or_else(|e| e.into_inner());
-                        if std::fs::read_to_string(backoff_file).ok().as_deref() == Some(prev.as_str()) {
-                            let _ = std::fs::remove_file(backoff_file);
-                        }
+                    if observed.iter().any(|(_, r)| r.is_some()) {
+                        Self::with_backoff_lock(files[0], || {
+                            for (f, prev) in &observed {
+                                if let Some(prev_s) = prev
+                                    && std::fs::read_to_string(f).ok().as_deref() == Some(prev_s.as_str())
+                                {
+                                    let _ = std::fs::remove_file(f);
+                                }
+                            }
+                        });
                     }
                     if value.is_some() { return (value, errors); }
                 }

@@ -406,3 +406,63 @@ pub fn resolve_peer_client_url(home: &Path, raw: &str) -> Result<PeerClient> {
     };
     PeerClient::new(http_url, cfg.peer)
 }
+
+#[cfg(test)]
+mod legacy_skip_tests {
+    use super::prune_home_cache_entries;
+    use layr_core::{ProjectDb, Repo};
+
+    #[test]
+    fn legacy_v22_project_between_healthy_ones_is_skipped_by_prune_and_revoke() {
+        let dir = std::env::temp_dir().join(format!("layr-net-legacy-skip-{}", rand::random::<u64>()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = Repo::init(&dir, "a-healthy").unwrap();
+        let b = Repo::init(&dir, "b-legacy-v22").unwrap();
+        let c = Repo::init(&dir, "c-healthy").unwrap();
+        let peer_id = "peer-deadbeef-legacy-skip";
+        let home_peers = ProjectDb::open(dir.join("peers.sqlite")).unwrap();
+        home_peers.write(|tx| {
+            tx.execute(
+                "INSERT INTO peers(peer_id, name, pub_sign, pub_box, caps_json, added_at)
+                 VALUES (?1, 'p', '00', '00', '[\"read\",\"write\"]', 1)",
+                [peer_id],
+            )?;
+            Ok(())
+        }).unwrap();
+        for repo in [&a, &c] {
+            repo.db.write(|tx| {
+                tx.execute(
+                    "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at, format)
+                     VALUES ('c1','build','linux','x86_64','tc','aa',1,100,1,1,'tree'),
+                            ('c2','build','linux','x86_64','tc','bb',2,100,2,2,'tree')",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO peers(peer_id, name, pub_sign, pub_box, caps_json, added_at)
+                     VALUES (?1, 'p', '00', '00', '[\"read\",\"write\"]', 1)",
+                    [peer_id],
+                )?;
+                Ok(())
+            }).unwrap();
+        }
+        // Downgrade middle project b to legacy v22 cleanly.
+        let b_db = b.db.path().to_path_buf();
+        b.db.write(|tx| Ok(tx.pragma_update(None, "user_version", 22)?)).unwrap();
+        drop(b);
+        let b_bytes_before = std::fs::read(&b_db).unwrap();
+
+        let pruned = prune_home_cache_entries(&dir, 1).unwrap();
+        assert_eq!(pruned, 2, "must prune 1 entry from BOTH a-healthy and c-healthy");
+
+        assert!(crate::peer::revoke_peer(&home_peers, peer_id).unwrap());
+        for repo in [&a, &c] {
+            let rem_caches: i64 = repo.db.read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM cache_entries", [], |r| r.get(0))?)).unwrap();
+            let rem_peers: i64 = repo.db.read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM peers WHERE peer_id = ?1", [peer_id], |r| r.get(0))?)).unwrap();
+            assert_eq!(rem_caches, 1, "healthy project {} must be pruned", repo.project);
+            assert_eq!(rem_peers, 0, "healthy project {} must have peer revoked", repo.project);
+        }
+        assert_eq!(std::fs::read(&b_db).unwrap(), b_bytes_before, "legacy v22 DB must remain untouched");
+        assert!(ProjectDb::open_existing(&b_db).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

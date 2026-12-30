@@ -107,26 +107,27 @@ pub(super) const XCLANG: &[(Shape, &[&str])] = &[
 
 /// Soundness-hazard flags that `[action_cache] allow_flags` may never admit (extra outputs,
 /// sidecar files, unkeyed inputs, config/plugin indirection, host-dependent tuning,
-/// non-deterministic stderr, or non-object modes).
-const DENY_ALLOW_PREFIXES: &[&str] = &[
-    "-o", "-M", "-x", "-B", "-Wa,", "-Wl,", "-Wp,", "-Xclang", "-mllvm", "-specs", "-fuse-ld",
-    "--config", "--coverage", "-fplugin", "-fpass-plugin", "-fdump-", "-save-temps", "-save-stats",
-    "-fsyntax-only", "-emit-ast", "-emit-llvm", "-fembed-bitcode", "-ftime-trace", "-ftime-report",
-    "-fproc-stat-report", "-fsave-optimization-record", "-foptimization-record-", "-fstack-usage",
-    "-fcallgraph-info", "-fopt-info", "-aux-info", "-dumpbase", "-dumpdir", "-gsplit-dwarf",
-    "-fthinlto-index", "-fthinlto-link-bitcode", "-flto-jobs", "-fprofile-generate",
-    "-fprofile-instr-generate", "-fcs-profile-generate", "-fmemory-profile", "-fprofile-list",
-    "-fprofile-use", "-fprofile-instr-use", "-fprofile-sample-use", "-fprofile-remapping-file",
-    "-fcoverage-mapping", "-ftest-coverage", "-fprofile-arcs", "-fmodules", "-fmodule-map-file",
-    "-fmodule-file", "-fmodule-output", "-fprebuilt-module-path", "-fmodules-cache-path",
-    "-fimplicit-module-maps", "-fbuild-session-file", "-fdepscan", "-fdepfile-entry",
-    "-ivfsoverlay", "-fsanitize-coverage-allowlist", "-fsanitize-coverage-ignorelist",
-    "-fsanitize-blacklist", "-fsanitize-ignorelist", "-fsanitize-system-ignorelist",
-    "-fxray-always-instrument", "-fxray-never-instrument", "-fxray-attr-list", "-print-",
+/// non-deterministic stderr, or non-object modes). Matched after stripping `-` or `--` so
+/// both single-dash and double-dash GCC/Clang spellings (e.g. `-specs`/`--specs`,
+/// `-coverage`/`--coverage`/`--cover`, `-save-temps`/`--save-temps=obj`) are rejected.
+const DENY_ALLOW_NORM_PREFIXES: &[&str] = &[
+    "specs", "cover", "config", "save-temps", "save-stats", "fuse-ld", "sysroot", "isysroot",
+    "include", "imacros", "iquote", "isystem", "idirafter", "iprefix", "iwithprefix",
+    "fplugin", "fpass-plugin", "fdump-", "fsyntax-only", "emit-ast", "emit-llvm",
+    "fembed-bitcode", "ftime-trace", "ftime-report", "fproc-stat-report",
+    "fsave-optimization-record", "foptimization-record-", "fstack-usage", "fcallgraph-info",
+    "fopt-info", "aux-info", "dumpbase", "dumpdir", "gsplit-dwarf", "fthinlto-index",
+    "fthinlto-link-bitcode", "flto-jobs", "fprofile-", "fcs-profile-", "fmemory-profile",
+    "fcoverage-", "ftest-coverage", "fmodules", "fmodule-", "fprebuilt-module-path",
+    "fimplicit-module-maps", "fbuild-session-file", "fdepscan", "fdepfile-entry",
+    "ivfsoverlay", "fsanitize-coverage-", "fsanitize-blacklist", "fsanitize-ignorelist",
+    "fsanitize-system-ignorelist", "fxray-always-instrument", "fxray-never-instrument",
+    "fxray-attr-list", "print-", "Wa,", "Wl,", "Wp,", "Xclang", "mllvm",
 ];
-const DENY_ALLOW_EXACT: &[&str] = &[
-    "-c", "-E", "-S", "-P", "-H", "-dM", "-dD", "-dN", "-dI", "-dU",
-    "-march=native", "-mtune=native", "-mcpu=native",
+const DENY_ALLOW_RAW_PREFIXES: &[&str] = &["-o", "-M", "-x", "-B", "-I", "-L", "--output"];
+const DENY_ALLOW_NORM_EXACT: &[&str] = &[
+    "c", "E", "S", "P", "H", "dM", "dD", "dN", "dI", "dU", "o", "M", "MM", "MD", "MMD", "MF",
+    "MT", "MQ", "MJ", "x", "B", "I", "L", "march=native", "mtune=native", "mcpu=native",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,11 +164,12 @@ pub(super) fn check_user_allowed(arg: &str, allow_flags: &[String]) -> AllowVerd
     if !allow_flags.iter().any(|f| f == arg) {
         return AllowVerdict::NotListed;
     }
-    if arg.starts_with('-')
-        && arg.len() >= 2
+    let norm = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')).unwrap_or("");
+    if !norm.is_empty()
         && !arg.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-        && !DENY_ALLOW_EXACT.contains(&arg)
-        && !DENY_ALLOW_PREFIXES.iter().any(|p| arg.starts_with(p))
+        && !DENY_ALLOW_NORM_EXACT.contains(&norm)
+        && !DENY_ALLOW_RAW_PREFIXES.iter().any(|p| arg.starts_with(p))
+        && !DENY_ALLOW_NORM_PREFIXES.iter().any(|p| norm.starts_with(p))
     {
         AllowVerdict::Admitted
     } else {

@@ -897,13 +897,8 @@ pub(crate) fn execute_land(
     let (mut final_res, mut landed_src_oid, mut rebase_union) = (None, String::new(), Vec::new());
     for attempt in 0..max_attempts {
         if let Some(ref rb_line) = rebase_source_line {
-            let cur_src = repo.get_line(rb_line)?.and_then(|l| l.layer_heads.get("main").cloned());
-            if cur_src.as_deref() != Some(pinned_src_oid.as_str()) {
-                bail!("source line '{rb_line}' changed concurrently during land retry (expected {}, actual {}); aborting without landing new commits",
-                    short_oid(&pinned_src_oid), cur_src.as_deref().map(short_oid).unwrap_or_else(|| "<none>".into()));
-            }
             let stop = stop_rebase_on_conflicts(&repo, rb_line, None)?;
-            let rb = repo.rebase_with(rb_line, &merge_dest_line, stop)?;
+            let rb = repo.rebase_checked(rb_line, &merge_dest_line, Some(&pinned_src_oid), stop)?;
             rebase_union = rb.union_merged.clone();
             if rb.has_conflicts {
                 let detail = if rb.conflicted_paths.is_empty() {
@@ -918,7 +913,7 @@ pub(crate) fn execute_land(
         let merge_src_rev = pinned_src_oid.clone();
         check_source_clean(rev_expr, &merge_src_rev, extra.preview || (rev.is_none() && attempt == 0))?;
         landed_src_oid = merge_src_rev.clone();
-        let prep = match repo.prepare_merge_candidate_with_expect(&merge_dest_line, &merge_src_rev, resolved_expect.as_deref()) {
+        let prep = match repo.prepare_merge_candidate_pinned(&merge_dest_line, &merge_src_rev, resolved_expect.as_deref()) {
             Ok(p) => p,
             Err(e) if attempt + 1 < max_attempts && e.is::<layr_core::repo::MergeTargetChanged>() => continue,
             Err(e) => return Err(e),

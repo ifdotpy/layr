@@ -78,10 +78,15 @@ impl CacheAdapter for NodeAdapter {
                 } else {
                     let rel_dir = link.parent().and_then(|p| p.strip_prefix(&ctx.cache_dir).ok());
                     let logical = lexical_join(&logical_root.join(rel_dir.unwrap_or(Path::new(""))), &target);
-                    if !logical.starts_with(&ctx.new_root) {
+                    if logical.starts_with(&ctx.new_root) {
+                        (!logical.starts_with(&logical_root)).then_some(logical)
+                    } else if let Some(old) = old_root.as_deref()
+                        && let Ok(rest) = lexical_join(link.parent().unwrap_or(&ctx.cache_dir), &target).strip_prefix(old)
+                    {
+                        Some(ctx.new_root.join(rest))
+                    } else {
                         bail!("broken relative link {} escapes workspace", link.display());
                     }
-                    (!logical.starts_with(&logical_root)).then_some(logical)
                 };
                 let Some(new_target) = new_target else { return Ok(None) };
                 fs::remove_file(link)?;

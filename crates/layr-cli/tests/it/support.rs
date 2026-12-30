@@ -171,6 +171,22 @@ pub fn init_cost_origin(sb: &Sandbox, main: &Path) -> PathBuf {
     bare
 }
 
+/// Seed a trusted peer record in `sb`'s home + `"demo"` project so `trust revoke` mutates real rows.
+#[allow(dead_code)]
+pub fn seed_cost_peer(sb: &Sandbox, peer_id: &str) {
+    for db_path in [sb.home().join("peers.sqlite"), sb.home().join("projects/demo/meta.sqlite")] {
+        let db = layr_core::ProjectDb::open(&db_path).unwrap();
+        db.write(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO peers(peer_id, name, pub_sign, pub_box, caps_json, added_at)
+                 VALUES (?1, 'cost-peer', '00', '00', '[\"read\",\"write\"]', 1)",
+                [peer_id],
+            )?;
+            Ok(())
+        }).unwrap();
+    }
+}
+
 /// A `layr host` started for a test. On drop it stops the host and lazily
 /// unmounts any LayrFS mount still left under its home, so a failed or
 /// killed test never leaves an `ENOTCONN` mount behind.

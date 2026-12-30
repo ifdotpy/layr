@@ -509,7 +509,25 @@ fn costs_hierarchy_has_one_strict_contract_per_leaf_and_no_orphans() {
             errors.push(format!("missing mod.rs in {}", dir.display()));
             return;
         }
-        let declared = declared_child_mods(&mod_rs, errors);
+        let mod_src = fs::read_to_string(&mod_rs)
+            .unwrap_or_else(|e| panic!("read {}: {e}", mod_rs.display()));
+        let mod_ast = syn::parse_file(&mod_src)
+            .unwrap_or_else(|e| panic!("syn parse {}: {e}", mod_rs.display()));
+        if !mod_ast.attrs.is_empty() {
+            errors.push(format!("{}: attributes forbidden on costs/ mod.rs", mod_rs.display()));
+        }
+        let mut declared = BTreeSet::new();
+        for item in &mod_ast.items {
+            match item {
+                Item::Mod(m) if m.content.is_none() && m.attrs.is_empty() => {
+                    let s = m.ident.to_string();
+                    declared.insert(s.strip_prefix("r#").unwrap_or(&s).to_string());
+                }
+                _ => {
+                    errors.push(format!("{}: costs/**/mod.rs may contain ONLY plain `mod <name>;` declarations", mod_rs.display()));
+                }
+            }
+        }
         let mut on_disk = BTreeSet::new();
         for entry in fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
@@ -533,13 +551,24 @@ fn costs_hierarchy_has_one_strict_contract_per_leaf_and_no_orphans() {
                 let src = fs::read_to_string(&path).unwrap();
                 let parsed = syn::parse_file(&src)
                     .unwrap_or_else(|e| panic!("syn parse {}: {e}", path.display()));
-                if parsed.attrs.iter().any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr")) {
-                    errors.push(format!("{}: file-level #[cfg] forbidden in costs/", path.display()));
+                if !parsed.attrs.is_empty() {
+                    errors.push(format!("{}: file-level attributes forbidden in costs/", path.display()));
+                }
+                fn use_tree_allowed(tree: &syn::UseTree) -> bool {
+                    match tree {
+                        syn::UseTree::Path(p) if p.ident == "layr_testkit" => true,
+                        syn::UseTree::Path(p) if p.ident == "crate" => matches!(&*p.tree, syn::UseTree::Path(s) if s.ident == "support"),
+                        _ => false,
+                    }
                 }
                 let mut contract_tests = 0usize;
                 for item in &parsed.items {
                     match item {
-                        Item::Use(_) => {}
+                        Item::Use(u) => {
+                            if !u.attrs.is_empty() || !use_tree_allowed(&u.tree) {
+                                errors.push(format!("{}: costs/ files may only `use crate::support::...` or `use layr_testkit::...` with no attributes", path.display()));
+                            }
+                        }
                         Item::Fn(f) => {
                             if f.sig.ident != "contract" {
                                 errors.push(format!("{}: only `#[test] fn contract()` is allowed in costs/, found `{}`", path.display(), f.sig.ident));
@@ -549,11 +578,10 @@ fn costs_hierarchy_has_one_strict_contract_per_leaf_and_no_orphans() {
                                 errors.push(format!("{}: fn contract must carry ONLY `#[test]` (no #[should_panic]/#[ignore]/#[cfg])", path.display()));
                             }
                             let is_direct_contract_call = match f.block.stmts.as_slice() {
-                                [syn::Stmt::Expr(Expr::Call(call), _)] => match &*call.func {
-                                    Expr::Path(ExprPath { path: p, .. }) => {
+                                [syn::Stmt::Expr(Expr::Call(call), _)] if call.attrs.is_empty() => match &*call.func {
+                                    Expr::Path(ExprPath { path: p, attrs, .. }) if attrs.is_empty() => {
                                         let segs: Vec<String> = p.segments.iter().map(|s| s.ident.to_string()).collect();
                                         segs == ["cost", "contract"]
-                                            || segs == ["crate", "cost", "contract"]
                                             || segs == ["layr_testkit", "cost", "contract"]
                                     }
                                     _ => false,
@@ -561,7 +589,7 @@ fn costs_hierarchy_has_one_strict_contract_per_leaf_and_no_orphans() {
                                 _ => false,
                             };
                             if !is_direct_contract_call {
-                                errors.push(format!("{}: fn contract body must be a single top-level `cost::contract(...)` call", path.display()));
+                                errors.push(format!("{}: fn contract body must be a single unconditional `cost::contract(...)` call", path.display()));
                             }
                             contract_tests += 1;
                         }
@@ -588,14 +616,10 @@ fn costs_hierarchy_has_one_strict_contract_per_leaf_and_no_orphans() {
     let it_main = manifest_dir().join("tests/it/main.rs");
     let it_main_ast = syn::parse_file(&fs::read_to_string(&it_main).unwrap()).unwrap();
     let has_plain_mod_costs = it_main_ast.items.iter().any(|item| match item {
-        Item::Mod(m) => {
-            m.ident == "costs"
-                && m.content.is_none()
-                && !m.attrs.iter().any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
-        }
+        Item::Mod(m) => m.ident == "costs" && m.content.is_none() && m.attrs.is_empty(),
         _ => false,
     });
-    assert!(has_plain_mod_costs, "tests/it/main.rs must contain an unconditional `mod costs;`");
+    assert!(has_plain_mod_costs, "tests/it/main.rs must contain an attribute-free `mod costs;`");
 
     let root = manifest_dir().join("tests/it/costs");
     let mut errors = Vec::new();

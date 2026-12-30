@@ -256,21 +256,6 @@ CREATE TABLE IF NOT EXISTS action_cache (
     created_at INTEGER NOT NULL,
     last_used_at INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_action_cache_lru ON action_cache(last_used_at, created_at);
-CREATE TABLE IF NOT EXISTS action_cache_meta (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    total_bytes INTEGER NOT NULL
-);
-INSERT OR IGNORE INTO action_cache_meta(id, total_bytes) VALUES(1, 0);
-CREATE TRIGGER IF NOT EXISTS trg_action_cache_ins AFTER INSERT ON action_cache BEGIN
-    UPDATE action_cache_meta SET total_bytes = MAX(0, total_bytes + MAX(NEW.bytes, 0)) WHERE id = 1;
-END;
-CREATE TRIGGER IF NOT EXISTS trg_action_cache_upd AFTER UPDATE OF bytes ON action_cache BEGIN
-    UPDATE action_cache_meta SET total_bytes = MAX(0, total_bytes - MAX(OLD.bytes, 0) + MAX(NEW.bytes, 0)) WHERE id = 1;
-END;
-CREATE TRIGGER IF NOT EXISTS trg_action_cache_del AFTER DELETE ON action_cache BEGIN
-    UPDATE action_cache_meta SET total_bytes = MAX(0, total_bytes - MAX(OLD.bytes, 0)) WHERE id = 1;
-END;
 
 CREATE TABLE IF NOT EXISTS changes (
     id TEXT PRIMARY KEY,
@@ -366,93 +351,100 @@ pub fn insert_attachment_ignore_tx(
     )?)
 }
 
+const ACTION_CACHE_ACCOUNTING_DDL: &str = "
+CREATE INDEX IF NOT EXISTS idx_action_cache_lru ON action_cache(last_used_at, created_at);
+CREATE TABLE IF NOT EXISTS action_cache_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    total_bytes INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS trg_action_cache_ins AFTER INSERT ON action_cache BEGIN
+    UPDATE action_cache_meta SET total_bytes = MAX(0, total_bytes + MAX(NEW.bytes, 0)) WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_action_cache_upd AFTER UPDATE OF bytes ON action_cache BEGIN
+    UPDATE action_cache_meta SET total_bytes = MAX(0, total_bytes - MAX(OLD.bytes, 0) + MAX(NEW.bytes, 0)) WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_action_cache_del AFTER DELETE ON action_cache BEGIN
+    UPDATE action_cache_meta SET total_bytes = MAX(0, total_bytes - MAX(OLD.bytes, 0)) WHERE id = 1;
+END;
+";
+
+/// Typed error returned when an existing SQLite database uses a retired pre-v23 schema.
+#[derive(Debug)]
+pub struct LegacySchemaError(String);
+
+impl std::fmt::Display for LegacySchemaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+impl std::error::Error for LegacySchemaError {}
+
+fn wal_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push("-wal");
+    PathBuf::from(os)
+}
+
+fn ro_uri(path: &Path, mode: &str) -> String {
+    let enc = path.to_string_lossy().replace('%', "%25").replace('?', "%3F").replace('#', "%23");
+    if mode.is_empty() { format!("file:{enc}?mode=ro") } else { format!("file:{enc}?mode=ro&{mode}") }
+}
+
 impl ProjectDb {
     pub fn is_legacy_schema_err(err: &anyhow::Error) -> bool {
-        err.to_string().contains("uses legacy schema version")
+        err.downcast_ref::<LegacySchemaError>().is_some()
     }
 
     pub(crate) fn legacy_schema_err(path: &Path, ver: i32) -> anyhow::Error {
-        if path.file_name().and_then(|s| s.to_str()) == Some("meta.sqlite")
+        let tail = if path.file_name().and_then(|s| s.to_str()) == Some("meta.sqlite")
             && let Some(pdir) = path.parent()
         {
             if !crate::Repo::has_valid_common_git_dir(pdir) {
-                return anyhow::anyhow!(
-                    "database {} uses legacy schema version {ver} (< {CURRENT_SCHEMA_VERSION}) and legacy per-line .git mirrors; \
-                     open this project once with layr v2.23.x and run `layr sys migrate-git --apply` before upgrading",
-                    path.display(),
-                );
+                " and legacy per-line .git mirrors; open this project once with layr v2.23.x and run `layr sys migrate-git --apply` before upgrading"
+            } else {
+                "; open this project once with layr v2.23.x to migrate before upgrading"
             }
-            return anyhow::anyhow!(
-                "database {} uses legacy schema version {ver} (< {CURRENT_SCHEMA_VERSION}); \
-                 open this project once with layr v2.23.x to migrate before upgrading",
-                path.display(),
-            );
-        }
-        anyhow::anyhow!(
-            "database {} uses legacy schema version {ver} (< {CURRENT_SCHEMA_VERSION}); \
-             run layr v2.23.x once to migrate before upgrading",
+        } else {
+            "; run layr v2.23.x once to migrate before upgrading"
+        };
+        LegacySchemaError(format!(
+            "database {} uses legacy schema version {ver} (< {CURRENT_SCHEMA_VERSION}){tail}",
             path.display(),
-        )
+        )).into()
     }
 
-    /// Inspect `PRAGMA user_version` without opening read-write or checkpointing any WAL sidecar.
+    /// Inspect `PRAGMA user_version` without opening read-write or creating/checkpointing WAL sidecars.
     pub fn open_probe_schema_version(path: &Path) -> Option<i32> {
         let conn = Self::open_ro_wal_aware(path).ok()?;
         conn.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0)).ok()
     }
 
-    fn open_ro_wal_aware(path: &Path) -> Result<Connection> {
-        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let mut conn = match Connection::open_with_flags(path, flags) {
-            Ok(c) => c,
-            Err(e) => {
-                if let Some(c) = Self::probe_connection(path, false, false) { return Ok(c); }
-                return Err(e).with_context(|| format!("open sqlite read-only {}", path.display()));
+    /// Open an existing database strictly read-only without creating `-wal`/`-shm` sidecars when
+    /// no non-empty WAL is present, and without checkpointing or mutating an existing WAL.
+    pub(crate) fn open_ro_wal_aware(path: &Path) -> Result<Connection> {
+        let has_wal = wal_path_for(path).symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
+        let mut conn = if !has_wal {
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            Connection::open_with_flags(ro_uri(path, "immutable=1"), flags)
+                .with_context(|| format!("open sqlite read-only {}", path.display()))?
+        } else {
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            match Connection::open_with_flags(path, flags) {
+                Ok(c) => c,
+                Err(e) => {
+                    if let Some(c) = Self::probe_connection(path, false, false) { return Ok(c); }
+                    return Err(e).with_context(|| format!("open sqlite read-only {}", path.display()));
+                }
             }
         };
         configure_conn(&mut conn, BUSY_TIMEOUT, false)?;
         Ok(conn)
     }
 
-    /// Check an existing database's schema version read-only so rejected legacy databases
-    /// (including those with an uncheckpointed WAL) are never mutated or checkpointed.
-    /// Fast-paths healthy `>= CURRENT_SCHEMA_VERSION` DBs by reading SQLite's fixed 4-byte
-    /// big-endian `user_version` header at offset 60 (schemas never downgrade), avoiding an
-    /// extra SQLite open on the hot path.
-    fn check_existing_schema_ro(path: &Path) -> Result<Option<i32>> {
-        if !path.is_file() { return Ok(None); }
-        if let Ok(mut f) = std::fs::File::open(path) {
-            use std::io::Read;
-            let mut hdr = [0u8; 64];
-            if f.read_exact(&mut hdr).is_ok() && &hdr[..16] == b"SQLite format 3\0" {
-                let hdr_ver = i32::from_be_bytes([hdr[60], hdr[61], hdr[62], hdr[63]]);
-                if hdr_ver >= CURRENT_SCHEMA_VERSION {
-                    return Ok(Some(hdr_ver));
-                }
-            }
-        }
-        let conn = Self::open_ro_wal_aware(path)?;
-        conn.execute_batch("BEGIN DEFERRED")?;
-        let res = (|| -> Result<(i32, bool)> {
-            let ver: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            let has_tables: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%')",
-                [], |r| r.get(0),
-            )?;
-            Ok((ver, has_tables))
-        })();
-        let _ = conn.execute_batch("ROLLBACK");
-        let (ver, has_tables) = res.with_context(|| format!("read schema version of {}", path.display()))?;
-        if ver < CURRENT_SCHEMA_VERSION && (ver > 0 || has_tables) {
-            return Err(Self::legacy_schema_err(path, ver));
-        }
-        Ok(Some(ver))
-    }
-
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        if let Some(ver) = Self::check_existing_schema_ro(&path)? && ver >= CURRENT_SCHEMA_VERSION {
-            return Ok(Self::with_path(path));
+        if path.is_file() {
+            return Self::open_existing(&path);
         }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -534,16 +526,13 @@ impl ProjectDb {
         // explicit project open. Discovery and dry runs must leave no files.
         // Only after SQLite has checked the lock and failed to open -shm
         // may we read a checkpointed database with an empty WAL directly.
-        let mode = match path.with_file_name("meta.sqlite-wal").symlink_metadata() {
+        let mode = match wal_path_for(path).symlink_metadata() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => "immutable=1",
             Ok(m) if after_cantopen && m.is_file() && m.len() == 0 => "immutable=1",
             Ok(m) if recover && m.is_file() && m.len() > 0 => "",
             _ => "readonly_shm=1",
         };
-        let uri = format!(
-            "file:{}?mode=ro&{mode}",
-            path.to_string_lossy().replace('%', "%25").replace('?', "%3F").replace('#', "%23")
-        );
+        let uri = ro_uri(path, mode);
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
             | rusqlite::OpenFlags::SQLITE_OPEN_URI
             | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -561,24 +550,47 @@ impl ProjectDb {
 
     /// Open an already-existing SQLite database without `SQLITE_OPEN_CREATE` so concurrent
     /// clone-abort cleanup cannot be raced by an opener recreating `meta.sqlite`.
+    /// Disables close-time WAL checkpointing before reading `user_version` so rejected legacy
+    /// databases (including those with an uncheckpointed WAL) are never mutated or checkpointed,
+    /// while healthy v23 databases pay zero extra SQLite opens or queries.
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
+        use rusqlite::config::DbConfig;
         let path = path.as_ref().to_path_buf();
-        Self::check_existing_schema_ro(&path)?;
+        if let Ok(m) = std::fs::metadata(&path) && m.len() > 0 && m.len() < 512 {
+            anyhow::bail!("corrupt or truncated sqlite database {}", path.display());
+        }
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let before = file_identity(&path);
         let mut conn = Connection::open_with_flags(&path, flags)
             .with_context(|| format!("open existing sqlite {}", path.display()))?;
+        let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
         let file = before.filter(|b| file_identity(&path) == Some(*b)); // no replace raced the open
         configure_conn(&mut conn, BUSY_TIMEOUT, true)?;
         let ver: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))
             .with_context(|| format!("read schema version of {}", path.display()))?;
-        let db = Self::with_path(path);
+        let db = Self::with_path(path.clone());
         if ver < CURRENT_SCHEMA_VERSION {
+            let has_tables: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%')",
+                [], |r| r.get(0),
+            ).with_context(|| format!("read schema tables of {}", path.display()))?;
+            if ver > 0 || has_tables {
+                let has_wal = wal_path_for(&path).symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
+                if !has_wal {
+                    // Clean up any empty temporary -wal/-shm sidecars created by opening a clean WAL DB.
+                    let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false);
+                }
+                return Err(Self::legacy_schema_err(&path, ver));
+            }
+            let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false);
             drop(conn);
             db.init_schema()?;
-        } else if let Some(file) = file {
-            // Keep the connection that checked the schema as this handle's shared connection.
-            *db.shared.lock().unwrap_or_else(|e| e.into_inner()) = Some(SharedConn { conn, file });
+        } else {
+            let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false);
+            if let Some(file) = file {
+                // Keep the connection that checked the schema as this handle's shared connection.
+                *db.shared.lock().unwrap_or_else(|e| e.into_inner()) = Some(SharedConn { conn, file });
+            }
         }
         Ok(db)
     }
@@ -650,21 +662,12 @@ impl ProjectDb {
     }
 
     fn ensure_action_cache_accounting_tx(tx: &Transaction<'_>) -> Result<u64> {
-        tx.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_action_cache_lru ON action_cache(last_used_at, created_at);
-             CREATE TABLE IF NOT EXISTS action_cache_meta (id INTEGER PRIMARY KEY CHECK (id = 1), total_bytes INTEGER NOT NULL);
-             INSERT OR IGNORE INTO action_cache_meta(id, total_bytes)
-                 SELECT 1, COALESCE(SUM(MAX(bytes, 0)), 0) FROM action_cache;
-             CREATE TRIGGER IF NOT EXISTS trg_action_cache_ins AFTER INSERT ON action_cache BEGIN
-                 UPDATE action_cache_meta SET total_bytes = MAX(0, total_bytes + MAX(NEW.bytes, 0)) WHERE id = 1;
-             END;
-             CREATE TRIGGER IF NOT EXISTS trg_action_cache_upd AFTER UPDATE OF bytes ON action_cache BEGIN
-                 UPDATE action_cache_meta SET total_bytes = MAX(0, total_bytes - MAX(OLD.bytes, 0) + MAX(NEW.bytes, 0)) WHERE id = 1;
-             END;
-             CREATE TRIGGER IF NOT EXISTS trg_action_cache_del AFTER DELETE ON action_cache BEGIN
-                 UPDATE action_cache_meta SET total_bytes = MAX(0, total_bytes - MAX(OLD.bytes, 0)) WHERE id = 1;
-             END;",
-        )?;
+        if let Ok(total) = tx.query_row("SELECT total_bytes FROM action_cache_meta WHERE id = 1", [], |r| r.get::<_, i64>(0)) {
+            return Ok(total.max(0) as u64);
+        }
+        tx.execute_batch(ACTION_CACHE_ACCOUNTING_DDL)?;
+        let sum: i64 = tx.query_row("SELECT COALESCE(SUM(MAX(bytes, 0)), 0) FROM action_cache", [], |r| r.get(0))?;
+        tx.execute("INSERT OR IGNORE INTO action_cache_meta(id, total_bytes) VALUES (1, ?1)", [sum])?;
         Ok(tx.query_row("SELECT total_bytes FROM action_cache_meta WHERE id = 1", [], |r| r.get::<_, i64>(0))?.max(0) as u64)
     }
 
@@ -761,11 +764,12 @@ impl ProjectDb {
 
     fn init_schema(&self) -> Result<()> {
         *self.shared.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        if let Some(ver) = Self::check_existing_schema_ro(&self.path)? && ver >= CURRENT_SCHEMA_VERSION {
-            return Ok(());
-        }
         let conn = self.connect()?;
-        let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        let mode: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
+            .with_context(|| format!("enable WAL journal_mode on {}", self.path.display()))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            anyhow::bail!("failed to enable SQLite WAL journal_mode on {} (got '{mode}')", self.path.display());
+        }
         drop(conn);
         // Serialize fresh schema creation and check both user_version and sqlite_master inside
         // one IMMEDIATE write transaction so concurrent first opens never race.
@@ -780,6 +784,8 @@ impl ProjectDb {
                 return Err(Self::legacy_schema_err(&self.path, ver));
             }
             tx.execute_batch(SCHEMA)?;
+            tx.execute_batch(ACTION_CACHE_ACCOUNTING_DDL)?;
+            tx.execute("INSERT OR IGNORE INTO action_cache_meta(id, total_bytes) VALUES (1, 0)", [])?;
             tx.execute_batch(STAT_CACHE_DDL)?;
             tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
             Ok(())
@@ -988,11 +994,58 @@ mod tests {
                 .expect_err("pre-v23 schema must fail closed");
             let msg = format!("{err:#}");
             assert!(msg.contains("legacy schema version") && msg.contains("v2.23.x"), "{msg}");
+            assert!(ProjectDb::is_legacy_schema_err(&err), "must be typed LegacySchemaError");
+            assert!(!dir.join("meta.sqlite-wal").exists() && !dir.join("meta.sqlite-shm").exists(), "clean legacy rejection must not create WAL/SHM sidecars");
             let got: i32 = Connection::open(&path).unwrap()
                 .pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
             assert_eq!(got, ver, "failed open must not mutate user_version");
             let _ = std::fs::remove_dir_all(&dir);
         }
+        // Truncated 64-byte header claiming v23 must be rejected.
+        let tdir = std::env::temp_dir().join(format!("layr-db-trunc-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&tdir).unwrap();
+        let mut trunc = [0u8; 64];
+        trunc[..16].copy_from_slice(b"SQLite format 3\0");
+        trunc[60..64].copy_from_slice(&(CURRENT_SCHEMA_VERSION as u32).to_be_bytes());
+        let tpath = tdir.join("meta.sqlite");
+        std::fs::write(&tpath, trunc).unwrap();
+        assert!(ProjectDb::open(&tpath).is_err(), "truncated v23 header must fail");
+        let _ = std::fs::remove_dir_all(&tdir);
+        // Clean WAL-mode v22 DB (with no -wal/-shm sidecars) must remain sidecar-free and untouched on rejection.
+        let wdir = std::env::temp_dir().join(format!("layr-db-clean-wal-v22-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&wdir).unwrap();
+        let wpath = wdir.join("meta.sqlite");
+        {
+            let c = Connection::open(&wpath).unwrap();
+            c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE layers(name TEXT PRIMARY KEY); PRAGMA user_version=22;").unwrap();
+        }
+        let w_before = std::fs::read(&wpath).unwrap();
+        assert!(!wdir.join("meta.sqlite-wal").exists() && !wdir.join("meta.sqlite-shm").exists());
+        assert!(ProjectDb::open(&wpath).is_err());
+        assert!(ProjectDb::open_existing(&wpath).is_err());
+        assert_eq!(std::fs::read(&wpath).unwrap(), w_before, "clean WAL v22 DB bytes changed");
+        assert!(!wdir.join("meta.sqlite-wal").exists() && !wdir.join("meta.sqlite-shm").exists(), "clean WAL v22 rejection left sidecars");
+        let _ = std::fs::remove_dir_all(&wdir);
+        // Main-file v23 + uncheckpointed WAL downgrading to v22 must be rejected without checkpointing.
+        let ddir = std::env::temp_dir().join(format!("layr-db-wal-downgrade-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&ddir).unwrap();
+        let dpath = ddir.join("meta.sqlite");
+        let dwal = ddir.join("meta.sqlite-wal");
+        {
+            let c = Connection::open(&dpath).unwrap();
+            c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE layers(name TEXT PRIMARY KEY); PRAGMA user_version=23; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+            let _r = Connection::open_with_flags(&dpath, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            _r.execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM layers;").unwrap();
+            c.execute_batch("PRAGMA user_version=22;").unwrap();
+            drop(c);
+            let db_b = std::fs::read(&dpath).unwrap();
+            let wal_b = std::fs::read(&dwal).unwrap();
+            assert!(ProjectDb::open(&dpath).is_err(), "main-v23 + WAL-v22 must fail open()");
+            assert!(ProjectDb::open_existing(&dpath).is_err(), "main-v23 + WAL-v22 must fail open_existing()");
+            assert_eq!(std::fs::read(&dpath).unwrap(), db_b);
+            assert_eq!(std::fs::read(&dwal).unwrap(), wal_b);
+        }
+        let _ = std::fs::remove_dir_all(&ddir);
         // Uncheckpointed WAL on a v22 DB must remain byte-for-byte untouched on rejection.
         let dir = std::env::temp_dir().join(format!("layr-db-legacy-wal-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir).unwrap();

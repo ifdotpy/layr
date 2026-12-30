@@ -565,20 +565,18 @@ impl Repo {
     /// A native `git fetch` moves only the line's `refs/remotes/*`: refuse to pick a side when they disagree.
     fn check_native_remote_ref(&self, line_name: &str, rev: &str, name: &str, layr_oid: &str) -> Result<()> {
         let Some(line) = self.get_line(line_name)? else { return Ok(()) };
-        for dg in self.line_git_dirs(&line)? {
-            if !dg.try_exists()? { continue; }
-            let out = crate::git::clean_git_in(&dg).args(["rev-parse", "--verify", "-q", name]).output()?;
-            if out.status.code() == Some(1) && out.stderr.is_empty() { continue; }
-            if !out.status.success() { bail!("cannot resolve Git ref {name}: {}", String::from_utf8_lossy(&out.stderr)); }
-            let native = std::str::from_utf8(&out.stdout)?.trim();
-            GitOid::from_hex(native)?;
-            if native == layr_oid { continue; }
-            let (l, n) = (layr_oid, native);
-            let remote = self.line_git_remotes()?.into_keys().find(|r| name == format!("refs/remotes/{r}/main"));
-            let fetch = remote.map_or_else(String::new, |r| format!("run `layr pull {r} --fetch-only` to import Git's tip; if Git still has {n} after that, the branch was rewritten upstream, so "));
-            bail!("'{rev}' is ambiguous: Layr has {name} at {l}, but Git in line '{line_name}' has it at {n}; {fetch}drop Git's copy with `git update-ref -d {name}` in that line, or pass {l} to use Layr's copy");
-        }
-        Ok(())
+        let dg = self.checked_git_dir(&line, Path::new(&line.path))?;
+        if !dg.try_exists()? { return Ok(()); }
+        let out = crate::git::clean_git_in(&dg).args(["rev-parse", "--verify", "-q", name]).output()?;
+        if out.status.code() == Some(1) && out.stderr.is_empty() { return Ok(()); }
+        if !out.status.success() { bail!("cannot resolve Git ref {name}: {}", String::from_utf8_lossy(&out.stderr)); }
+        let native = std::str::from_utf8(&out.stdout)?.trim();
+        GitOid::from_hex(native)?;
+        if native == layr_oid { return Ok(()); }
+        let (l, n) = (layr_oid, native);
+        let remote = self.line_git_remotes()?.into_keys().find(|r| name == format!("refs/remotes/{r}/main"));
+        let fetch = remote.map_or_else(String::new, |r| format!("run `layr pull {r} --fetch-only` to import Git's tip; if Git still has {n} after that, the branch was rewritten upstream, so "));
+        bail!("'{rev}' is ambiguous: Layr has {name} at {l}, but Git in line '{line_name}' has it at {n}; {fetch}drop Git's copy with `git update-ref -d {name}` in that line, or pass {l} to use Layr's copy");
     }
 
     /// Determine which layer owns `rel_path` (explicit override if provided, otherwise router).

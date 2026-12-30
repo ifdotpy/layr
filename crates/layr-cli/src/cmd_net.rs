@@ -1079,7 +1079,19 @@ fn home_disk_space(_home: &Path) -> Option<(u64, u64)> { None }
 
 pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
     let cfg = GlobalConfig::load_or_init(&ctx.home)?;
-    let projects = Repo::list_projects(&ctx.home)?;
+    let mut project_set: std::collections::BTreeSet<String> = Repo::list_projects(&ctx.home)?.into_iter().collect();
+    if let Ok(rd) = std::fs::read_dir(ctx.home.join("projects")) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.join("meta.sqlite").symlink_metadata().is_ok()
+                || p.join("common.git").symlink_metadata().is_ok()
+                || p.join("common.git.migrating").symlink_metadata().is_ok()
+            {
+                project_set.insert(e.file_name().to_string_lossy().to_string());
+            }
+        }
+    }
+    let projects: Vec<String> = project_set.into_iter().collect();
     let mut stores = std::collections::BTreeMap::new();
     let mut warnings = Vec::new();
     for project in &projects {
@@ -1097,6 +1109,8 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
                 warnings.push(format!("project '{project}': newer SQLite schema v{ver} (> v{}); upgrade layr before running sweep/GC",
                     layr_core::db::CURRENT_SCHEMA_VERSION));
             }
+        } else if db_path.symlink_metadata().is_ok() {
+            warnings.push(format!("project '{project}': unreadable meta.sqlite ({}) — blocks pool GC and overlap checks", db_path.display()));
         }
         let stats_path = ctx.home.join("projects").join(project).join("action_cache_stats.json");
         if let Ok(raw) = std::fs::read_to_string(&stats_path)

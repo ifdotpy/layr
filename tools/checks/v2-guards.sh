@@ -13,9 +13,15 @@ import pathlib, re, sys
 def yaml_files(root):
     return sorted(p for p in pathlib.Path(root).rglob("*") if p.is_file() and p.suffix in {".yml", ".yaml"})
 
-def parse_id(path):
-    m = re.search(r"(?m)^id:\s*([^\s#]+)", path.read_text())
-    return m.group(1).strip("'\"") if m else None
+def parse_ids(path):
+    docs = re.split(r"(?m)^---\s*$", path.read_text())
+    ids = []
+    for doc in docs:
+        if not doc.strip():
+            continue
+        m = re.search(r"(?m)^id:\s*([^\s#]+)", doc)
+        ids.append(m.group(1).strip("'\"") if m else None)
+    return ids
 
 def has_nonempty_invalid(path):
     lines = path.read_text().splitlines()
@@ -32,15 +38,15 @@ def has_nonempty_invalid(path):
 
 rule_ids, test_ids, bad_tests = set(), set(), []
 for p in yaml_files("tools/ast-grep"):
-    rid = parse_id(p)
-    if not rid:
-        sys.exit(f"ast-grep rule missing top-level id: {p}")
-    rule_ids.add(rid)
+    rids = parse_ids(p)
+    if not rids or any(r is None for r in rids):
+        sys.exit(f"ast-grep rule document missing top-level id: {p}")
+    rule_ids.update(rids)
 for p in yaml_files("tools/ast-grep-tests"):
-    tid = parse_id(p)
-    if not tid:
-        sys.exit(f"ast-grep test missing top-level id: {p}")
-    test_ids.add(tid)
+    tids = parse_ids(p)
+    if not tids or any(t is None for t in tids):
+        sys.exit(f"ast-grep test document missing top-level id: {p}")
+    test_ids.update(tids)
     if not has_nonempty_invalid(p):
         bad_tests.append(str(p))
 if rule_ids != test_ids:

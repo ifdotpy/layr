@@ -348,9 +348,17 @@ impl ActionCache {
         };
         let dep_file = parsed.dep_file.clone();
         let prepared = PreparedCompileMiss::new(parsed, pp, ctx, key.clone(), direct_key, eligible);
+        let cap = effective_action_cache_budget(db, &ctx.cwd, ctx.action_cache_max_bytes);
         let restore = |obj_bytes: &[u8], store_local: bool| -> Result<()> {
             restore_cc_outputs(&ctx.cwd, dep_file.as_deref(), prepared.depfile.as_deref(), &prepared.output_file, obj_bytes)?;
-            if store_local { let _ = store_direct_manifest(pool, db, &prepared); }
+            if store_local {
+                let mlen = store_direct_manifest(pool, db, &prepared, cap).unwrap_or(0);
+                if mlen > 0 {
+                    let obj_len = encode_artifact(obj_bytes).len() as u64;
+                    let keep = keep_within_cap(cap, &[(&prepared.action_key, obj_len), (&prepared.direct_key, mlen)]);
+                    enforce_action_cache_budget(db, &ctx.cwd, ctx.action_cache_max_bytes, &keep);
+                }
+            }
             Ok(())
         };
 
@@ -391,12 +399,9 @@ impl ActionCache {
         }
         let oid = pool.put_blob(&payload)?;
         upsert_action_row(db, &prepared.action_key, &oid, stored_len as i64)?;
-        let manifest_len = store_direct_manifest(pool, db, prepared).unwrap_or(0);
-        if cap.is_some_and(|c| stored_len.saturating_add(manifest_len) > c) {
-            enforce_action_cache_budget(db, &prepared.cwd, prepared.action_cache_max_bytes, &[&prepared.action_key]);
-        } else {
-            enforce_action_cache_budget(db, &prepared.cwd, prepared.action_cache_max_bytes, &[&prepared.action_key, &prepared.direct_key]);
-        }
+        let manifest_len = store_direct_manifest(pool, db, prepared, cap).unwrap_or(0);
+        let keep = keep_within_cap(cap, &[(&prepared.action_key, stored_len), (&prepared.direct_key, manifest_len)]);
+        enforce_action_cache_budget(db, &prepared.cwd, prepared.action_cache_max_bytes, &keep);
         Ok(Some((prepared.action_key.clone(), oid, payload)))
     }
 
@@ -470,6 +475,18 @@ pub(super) fn effective_action_cache_budget(db: &ProjectDb, cwd: &Path, override
         .and_then(|p| layr_core::RepoConfig::load_action_cache(p, cwd).max_mb)
         .unwrap_or(DEFAULT_ACTION_CACHE_MAX_MB);
     (mb > 0).then(|| mb.saturating_mul(1024 * 1024))
+}
+
+pub(super) fn keep_within_cap<'a>(cap: Option<u64>, items: &[(&'a str, u64)]) -> Vec<&'a str> {
+    let mut keep = Vec::new();
+    let mut used = 0u64;
+    for &(key, bytes) in items {
+        if bytes == 0 { continue; }
+        if let Some(c) = cap && used.saturating_add(bytes) > c { continue; }
+        used = used.saturating_add(bytes);
+        keep.push(key);
+    }
+    keep
 }
 
 pub(super) fn enforce_action_cache_budget(db: &ProjectDb, cwd: &Path, override_bytes: Option<u64>, keep: &[&str]) {
@@ -1149,7 +1166,7 @@ fn parse_makefile_deps(text: &str) -> Vec<String> {
     deps
 }
 
-fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedCompileMiss) -> Result<u64> {
+fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedCompileMiss, cap: Option<u64>) -> Result<u64> {
     let Some(dep_paths) = &prepared.dep_paths else { return Ok(0) };
     let cwd = &prepared.cwd;
     let abs_input = resolve_under(cwd, &prepared.input_file);
@@ -1209,6 +1226,9 @@ fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedC
         depfile: prepared.depfile.clone(),
     };
     let bytes = serde_json::to_vec(&manifest)?;
+    if cap.is_some_and(|c| bytes.len() as u64 > c) {
+        return Ok(0);
+    }
     let oid = pool.put_blob(&bytes)?;
     upsert_action_row(db, &prepared.direct_key, &oid, bytes.len() as i64)?;
     Ok(bytes.len() as u64)
@@ -1316,8 +1336,10 @@ fn lookup_or_fetch_artifact(
         return Err(err);
     }
     if fits_local {
-        let mut keep = vec![key];
-        if let Some(dk) = direct_key { keep.push(dk); }
+        let dm_bytes = direct_key.and_then(|dk| db.query_opt("SELECT bytes FROM action_cache WHERE key = ?1", rusqlite::params![dk], |r| r.get::<_, i64>(0)).ok().flatten()).unwrap_or(0).max(0) as u64;
+        let mut items = vec![(key, raw.len() as u64)];
+        if let Some(dk) = direct_key { items.push((dk, dm_bytes)); }
+        let keep = keep_within_cap(cap, &items);
         enforce_action_cache_budget(db, &ctx.cwd, ctx.action_cache_max_bytes, &keep);
     } else {
         enforce_action_cache_budget(db, &ctx.cwd, ctx.action_cache_max_bytes, &[]);

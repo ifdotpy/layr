@@ -369,7 +369,7 @@ fn main() {
             assert!(m1_untouched <= baseline_mtime);
             println!("8d. LIVE Linux FUSE3 POSIX stat mtime invariant: PASS (dirty={m0_after} > baseline={baseline_mtime} >= clean={m1_untouched})");
 
-            hub.unmount_line("bench-fuse").unwrap();
+            hub.unmount_line_checked("bench-fuse", None).unwrap();
         }
     }
 

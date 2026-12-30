@@ -80,6 +80,9 @@ impl Repo {
         pool.reload_git_packs_if_changed();
         let (mut live_blobs, mut live_git, mut visited_trees) = (pinned_blobs.clone(), pinned_git.clone(), HashSet::new());
         let (project_dirs, discovered_ok) = discover_project_dirs(&home.join("projects"));
+        if !discovered_ok {
+            eprintln!("warning: GC could not inspect all project directories under {} (pool sweep paused for safety)", home.join("projects").display());
+        }
         let (mut b_all, mut g_all, mut repos_to_sweep) = (discovered_ok, discovered_ok, Vec::new());
         for pdir in project_dirs {
             let pname = pdir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();

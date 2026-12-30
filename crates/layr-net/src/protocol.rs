@@ -1512,11 +1512,13 @@ async fn dispatch_request(
                     repo.db.ensure_writable().map_err(HttpError::storage)?;
                     let _gc_guard = state.gc.read_owned().await;
                     let _gc_barrier = state.pool.lock_gc_shared().map_err(HttpError::storage)?;
-                    let stored_oid = state.pool.put_blob(&body_bytes).map_err(HttpError::storage)?;
-                    state.gc.pin_objects(&[stored_oid], &[]);
                     let now = layr_core::now_unix();
-                    let row = ActionCacheRecord { key: key.to_string(), object_id: stored_oid.to_hex(), bytes: body_bytes.len() as u64, created_at: now, last_used_at: now };
-                    repo.db.write(|tx| upsert_action_cache(tx, &row)).map_err(HttpError::storage)?;
+                    let row = ActionCacheRecord { key: key.to_string(), object_id: computed_oid.to_hex(), bytes: body_bytes.len() as u64, created_at: now, last_used_at: now };
+                    let stored_oid = repo.db.write(|tx| {
+                        upsert_action_cache(tx, &row)?;
+                        state.pool.put_blob(&body_bytes)
+                    }).map_err(HttpError::storage)?;
+                    state.gc.pin_objects(&[stored_oid], &[]);
                     state.metrics.record_stored(1, body_bytes.len() as u64);
                     state.gc.note_metadata_commit();
                     return Ok(json_response(StatusCode::OK, &serde_json::json!({ "stored": true, "key": key, "object_id": stored_oid.to_hex() })));

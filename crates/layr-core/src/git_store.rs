@@ -56,8 +56,10 @@ impl Repo {
     /// `layr sys doctor` label. Open refuses the retired layout, see [`Self::require_common_git`].
     pub fn git_layout(home: &Path, project: &str) -> &'static str {
         let pdir = home.join("projects").join(project);
-        if pdir.join("common.git.staging").symlink_metadata().is_ok() {
-            return "incomplete Git migration (common.git.staging present; finish with `layr sys migrate-git --apply` in layr v2.23.x)";
+        if pdir.join("common.git.migrating").symlink_metadata().is_ok()
+            || pdir.join("common.git.staging").symlink_metadata().is_ok()
+        {
+            return "incomplete Git migration (common.git.migrating present; finish with `layr sys migrate-git --apply` in layr v2.23.x)";
         }
         if !Self::has_valid_common_git_dir(&pdir) {
             if pdir.join("common.git").symlink_metadata().is_ok() {
@@ -65,10 +67,21 @@ impl Repo {
             }
             return "retired per-line .git mirrors (run `layr sys migrate-git --apply` with layr v2.23.x first)";
         }
-        let has_standalone = fs::read_dir(pdir.join("lines")).ok().into_iter().flatten().flatten()
-            .any(|e| e.path().join(".git").symlink_metadata().is_ok_and(|m| m.is_dir()));
-        if has_standalone {
-            return "mixed common.git + standalone per-line .git dir (run `layr sys migrate-git --apply` with layr v2.23.x)";
+        for e in fs::read_dir(pdir.join("lines")).ok().into_iter().flatten().flatten() {
+            let dot_git = e.path().join(".git");
+            if let Ok(m) = dot_git.symlink_metadata() {
+                if m.is_dir() {
+                    return "mixed common.git + standalone per-line .git dir (run `layr sys migrate-git --apply` with layr v2.23.x)";
+                }
+                if m.is_file() {
+                    let target = fs::read_to_string(&dot_git).ok()
+                        .and_then(|s| s.lines().next()?.strip_prefix("gitdir:").map(|t| t.trim().to_string()))
+                        .map(|t| { let tp = PathBuf::from(t); if tp.is_absolute() { tp } else { e.path().join(tp) } });
+                    if !target.is_some_and(|t| t.symlink_metadata().is_ok_and(|tm| tm.is_dir()) && t.join("HEAD").symlink_metadata().is_ok_and(|hm| hm.is_file())) {
+                        return "incomplete common.git worktree registration (missing registration dir or HEAD)";
+                    }
+                }
+            }
         }
         "shared common.git"
     }
@@ -383,6 +396,53 @@ impl Repo {
         let refs: Vec<_> = refs.into_iter().filter(|r| allowed(&r.name)).collect();
         let prune: Vec<_> = removed.iter().filter(|(n,_)| allowed(n)).cloned().collect();
         self.mirror_git_refs(&dg, names, &refs, &prune)
+    }
+
+    fn can_overwrite_mirror_ref(&self, name: &str, old: &str) -> Result<bool> {
+        if self.get_commit(old)?.is_none() { return Ok(false); }
+        if !name.starts_with("refs/heads/") || name == crate::repo::MAIN_REF { return Ok(true); }
+        let lines = self.list_lines_with_archived()?;
+        let Some(owner) = lines.iter().find(|l| Self::line_attached_ref(l) == name) else { return Ok(true); };
+        self.db.read(|conn| Ok(Self::line_written_ref_oids_tx(conn, owner, name)?.contains(old)))
+    }
+
+    /// One Git read per store, including packed refs. An old tip outside
+    /// Layr's history belongs to native Git. CAS protects concurrent updates.
+    pub(crate) fn mirror_git_refs(
+        &self, dg: &Path, scopes: &[&str], refs: &[crate::model::RefRecord], prune: &[(String, HashSet<String>)],
+    ) -> Result<()> {
+        if refs.is_empty() && prune.is_empty() { return Ok(()); }
+        let mut args = vec!["for-each-ref", "--format=%(refname) %(objectname)"];
+        if dg != self.common_git() { args.extend_from_slice(scopes); }
+        let raw = Self::run_git_stdout("--git-dir", dg, &args)?;
+        let current: std::collections::BTreeMap<_, _> = raw.lines().filter_map(|s| s.split_once(' ')).collect();
+        let mut edits = Vec::new();
+        for (name, allowed) in prune {
+            if let Some(&cur) = current.get(name.as_str()) {
+                if allowed.contains(cur) { edits.push((name.as_str(), None, cur)); }
+                else { eprintln!("warning: preserving independent Git ref {name} in {}", dg.display()); }
+            }
+        }
+        for r in refs {
+            let old = current.get(r.name.as_str()).copied().unwrap_or("");
+            if old == r.target_oid || git::validate_strict_git_ref_name(&r.name).is_err() { continue; }
+            if !old.is_empty() && !self.can_overwrite_mirror_ref(&r.name, old)? {
+                eprintln!("warning: preserving independent Git ref {} in {}", r.name, dg.display());
+            } else {
+                edits.push((r.name.as_str(), Some(r.target_oid.as_str()), old));
+            }
+        }
+        if dg == self.common_git() {
+            let mut names: HashSet<_> = current.keys().copied().collect();
+            for &(name, new, _) in &edits {
+                if new.is_some() && names.insert(name) && let Some(other) = names.iter().find(|&&n| n != name && collides(name, n)) {
+                    bail!("Git ref {name} conflicts with {other}");
+                }
+            }
+            return git::update_refs(dg, edits.into_iter());
+        }
+        if !edits.is_empty() { git::update_mirrors(dg, edits.into_iter()); }
+        Ok(())
     }
 }
 

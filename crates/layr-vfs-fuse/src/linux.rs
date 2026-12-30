@@ -891,6 +891,7 @@ impl FuseHub {
     }
 
     /// Cleanly detach line `name` without a token guard.
+    #[cfg(test)]
     pub fn unmount_line(&self, name: &str) -> Result<()> {
         match self.unmount_line_checked(name, None)? {
             crate::UnmountStatus::Detached { .. } => Ok(()),
