@@ -236,7 +236,7 @@ pub(super) fn stop(home: &Path, st: &HostStateFile) -> Result<()> {
 
 pub fn restart(ctx: &CliCtx) -> Result<()> {
     let st = verified_host(&ctx.home)?;
-    let mut command = Command::new(env::current_exe()?);
+    let mut command = layr_objects::fsutil::user_exec_cmd(env::current_exe()?);
     command
         .current_dir(&ctx.home)
         .arg("--home")
@@ -361,18 +361,25 @@ fn same_executable(a: &Path, b: &Path) -> bool {
 
 #[cfg(target_os = "macos")]
 fn launchctl_print(uid: u32, label: &str) -> Option<String> {
-    let out = Command::new("/bin/launchctl").args(["print", &format!("gui/{uid}/{label}")]).output().ok()?;
+    let out =
+        layr_objects::fsutil::local_tool_cmd("/bin/launchctl").args(["print", &format!("gui/{uid}/{label}")]).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(target_os = "macos")]
 fn launchctl_reload(uid: u32, label: &str, plist: &Path) -> bool {
-    let _ = Command::new("/bin/launchctl").args(["bootout", &format!("gui/{uid}/{label}")]).status();
+    let _ = layr_objects::fsutil::local_tool_cmd("/bin/launchctl").args(["bootout", &format!("gui/{uid}/{label}")]).status();
     let domain = format!("gui/{uid}");
     let mut bootstrapped = false;
     for _ in 0..5 {
         thread::sleep(Duration::from_millis(250));
-        if Command::new("/bin/launchctl").arg("bootstrap").arg(&domain).arg(plist).status().is_ok_and(|s| s.success()) {
+        if layr_objects::fsutil::local_tool_cmd("/bin/launchctl")
+            .arg("bootstrap")
+            .arg(&domain)
+            .arg(plist)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
             bootstrapped = true;
             break;
         }
@@ -408,7 +415,9 @@ pub(crate) fn heal_macos_launch_agents_after_update(default_home: &Path, exe_pat
         if plist.extension().and_then(|e| e.to_str()) != Some("plist") {
             continue;
         }
-        let Ok(out) = Command::new("/usr/bin/plutil").args(["-convert", "json", "-o", "-"]).arg(&plist).output() else {
+        let Ok(out) =
+            layr_objects::fsutil::local_tool_cmd("/usr/bin/plutil").args(["-convert", "json", "-o", "-"]).arg(&plist).output()
+        else {
             continue;
         };
         if !out.status.success() {
@@ -488,7 +497,7 @@ pub(super) fn exec_in_place(exe: &Path) -> Result<()> {
     {
         use std::os::unix::process::CommandExt;
         let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
-        Err(Command::new(exe).args(restart_args(&raw_args)).exec())
+        Err(layr_objects::fsutil::user_exec_cmd(exe).args(restart_args(&raw_args)).exec())
             .with_context(|| format!("re-execing updated layr binary {}", exe.display()))
     }
     #[cfg(not(unix))]

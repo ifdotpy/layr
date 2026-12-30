@@ -392,6 +392,15 @@ impl MockHttp {
     pub fn start(
         handler: impl Fn(&str, &str, &[u8]) -> (u16, Vec<(&'static str, String)>, Vec<u8>) + Send + Sync + 'static,
     ) -> Self {
+        Self::start_headers(move |m, p, _h, b| {
+            let (st, hdrs, out) = handler(m, p, b);
+            (st, hdrs.into_iter().map(|(k, v)| (k.to_string(), v)).collect(), out)
+        })
+    }
+
+    pub fn start_headers(
+        handler: impl Fn(&str, &str, &[(String, String)], &[u8]) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + Sync + 'static,
+    ) -> Self {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -412,20 +421,25 @@ impl MockHttp {
                     let mut parts = first.split_whitespace();
                     let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
                     let mut len = 0usize;
+                    let mut req_hdrs = Vec::new();
                     loop {
                         let mut line = String::new();
                         if r.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
                             break;
                         }
-                        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                            len = n.trim().parse().unwrap_or(0);
+                        if let Some((k, v)) = line.split_once(':') {
+                            let (kl, vt) = (k.trim().to_ascii_lowercase(), v.trim().to_string());
+                            if kl == "content-length" {
+                                len = vt.parse().unwrap_or(0);
+                            }
+                            req_hdrs.push((kl, vt));
                         }
                     }
                     let mut body = vec![0u8; len];
                     if len > 0 && r.read_exact(&mut body).is_err() {
                         return;
                     }
-                    let (status, hdrs, reply) = h(method, path, &body);
+                    let (status, hdrs, reply) = h(method, path, &req_hdrs, &body);
                     let mut s = r.into_inner();
                     let _ = write!(s, "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n", reply.len());
                     for (k, v) in hdrs {
@@ -477,27 +491,92 @@ pub fn start_mock_s3() -> MockHttp {
     })
 }
 
-/// Minimal OCI v1.1 registry mock supporting `HEAD /blobs`, `POST /blobs/uploads/`, `PUT` blob/manifest.
+/// Minimal OCI v1.1 registry mock supporting stateful `HEAD /blobs` (404 before upload, 200 after),
+/// `POST /blobs/uploads/`, and `PUT` blob/manifest.
 #[allow(dead_code)]
 pub fn start_mock_oci() -> MockHttp {
-    MockHttp::start(|method, path, _| match method {
-        "HEAD" => (404, vec![], vec![]),
-        "POST" if path.contains("/blobs/uploads") => (202, vec![("Location", format!("{path}u1"))], vec![]),
-        "PUT" => (201, vec![], vec![]),
-        _ => (404, vec![], vec![]),
+    let blobs: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>> = Default::default();
+    MockHttp::start(move |method, path, _| {
+        let mut set = blobs.lock().unwrap();
+        match method {
+            "HEAD" => {
+                let dig = path.rsplit('/').next().unwrap_or("");
+                if set.contains(dig) { (200, vec![], vec![]) } else { (404, vec![], vec![]) }
+            }
+            "POST" if path.contains("/blobs/uploads") => (202, vec![("Location", format!("{path}u1"))], vec![]),
+            "PUT" => {
+                if let Some((_, q)) = path.split_once("digest=") {
+                    set.insert(q.split('&').next().unwrap_or("").to_string());
+                }
+                (201, vec![], vec![])
+            }
+            _ => (404, vec![], vec![]),
+        }
     })
 }
 
-/// Minimal static file HTTP server serving a bare Git repo for dumb-HTTP `git fetch`.
+/// Smart HTTP Git server backed by `git http-backend`, supporting `ls-remote`, `fetch`, and `push`.
 #[allow(dead_code)]
 pub fn start_mock_git_http(bare: PathBuf) -> MockHttp {
-    MockHttp::start(move |_method, path, _| {
-        let clean = path.split('?').next().unwrap_or(path);
-        let rel = clean.trim_start_matches('/').trim_start_matches("repo.git/");
-        match std::fs::read(bare.join(rel)) {
-            Ok(bytes) => (200, vec![("Content-Type", "application/octet-stream".into())], bytes),
-            Err(_) => (404, vec![], vec![]),
+    use std::io::Write;
+    let _ =
+        std::process::Command::new("git").args(["--git-dir"]).arg(&bare).args(["config", "http.receivepack", "true"]).status();
+    let root = bare.parent().unwrap().to_path_buf();
+    let repo_name = bare.file_name().unwrap().to_string_lossy().into_owned();
+    let exec_dir = std::process::Command::new("git")
+        .arg("--exec-path")
+        .output()
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+        .expect("git --exec-path");
+    let backend = exec_dir.join(if cfg!(windows) { "git-http-backend.exe" } else { "git-http-backend" });
+    MockHttp::start_headers(move |method, path, req_hdrs, body| {
+        let (path_only, query) = path.split_once('?').unwrap_or((path, ""));
+        let mapped = if let Some(rest) = path_only.strip_prefix("/repo.git") {
+            format!("/{repo_name}{rest}")
+        } else {
+            path_only.to_string()
+        };
+        let ct = req_hdrs.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).unwrap_or("");
+        let mut cmd = std::process::Command::new(&backend);
+        cmd.env("GIT_PROJECT_ROOT", &root)
+            .env("GIT_HTTP_EXPORT_ALL", "1")
+            .env("PATH_INFO", &mapped)
+            .env("QUERY_STRING", query)
+            .env("REQUEST_METHOD", method)
+            .env("CONTENT_TYPE", ct)
+            .env("CONTENT_LENGTH", body.len().to_string())
+            .env("REMOTE_USER", "test")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(_) => return (500, vec![], vec![]),
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(body);
         }
+        let Ok(out) = child.wait_with_output() else { return (500, vec![], vec![]) };
+        let sep = out
+            .stdout
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|p| (p, 4))
+            .or_else(|| out.stdout.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2)));
+        let Some((pos, skip)) = sep else { return (500, vec![], vec![]) };
+        let mut status = 200u16;
+        let mut hdrs = Vec::new();
+        for line in String::from_utf8_lossy(&out.stdout[..pos]).lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                let (kt, vt) = (k.trim(), v.trim());
+                if kt.eq_ignore_ascii_case("status") {
+                    status = vt.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(200);
+                } else {
+                    hdrs.push((kt.to_string(), vt.to_string()));
+                }
+            }
+        }
+        (status, hdrs, out.stdout[pos + skip..].to_vec())
     })
 }
 
@@ -509,7 +588,7 @@ pub fn start_mock_release_server(fake_tar_gz: Vec<u8>) -> MockHttp {
     let slug = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => "linux-x86_64",
         ("linux", "aarch64") => "linux-aarch64",
-        ("macos", "aarch64") => "macos-arm64",
+        ("macos", "aarch64") => "macos-aarch64",
         ("macos", "x86_64") => "macos-x86_64",
         _ => "linux-x86_64",
     };

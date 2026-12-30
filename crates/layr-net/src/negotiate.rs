@@ -28,33 +28,40 @@ pub(crate) fn csv_param<'a>(q: &'a BTreeMap<String, String>, k: &str) -> impl It
 
 /// Filter outgoing push commits to those transitively reachable from published roots (excluding
 /// abandoned/amended/undone local commits while keeping `GET /meta` complete). Encrypted layers
-/// stay rooted solely at same-layer refs; non-encrypted layers also root at peeled tags, changes,
-/// and pushed cache entries.
-pub(crate) fn prune_unreachable_push_commits(repo: &Repo, snap: &mut ProjectMetaSnapshot) {
+/// stay rooted solely at same-layer refs (plus explicit `extra_roots` for remote runs);
+/// non-encrypted layers also root at peeled tags, changes, and pushed cache entries.
+pub(crate) fn prune_unreachable_push_commits(repo: &Repo, snap: &mut ProjectMetaSnapshot, extra_roots: &[String]) {
     let enc: HashSet<&str> = snap.layers.iter().filter(|l| l.visibility.is_encrypted()).map(|l| l.name.as_str()).collect();
     let mut roots: HashMap<&str, HashSet<String>> = HashMap::new();
     for r in &snap.refs {
-        let s = roots.entry(r.layer.as_str()).or_default();
-        s.insert(r.target_oid.clone());
+        let layer_roots = roots.entry(r.layer.as_str()).or_default();
+        layer_roots.insert(r.target_oid.clone());
         if !enc.contains(r.layer.as_str())
             && let Ok(go) = GitOid::from_hex(&r.target_oid)
             && let Ok(Some((_, tgt, layr_objects::GitObjKind::Commit))) = repo.pool.peel_git_tag_chain(&go, false, false)
         {
-            s.insert(tgt.to_hex());
+            layer_roots.insert(tgt.to_hex());
         }
     }
-    let mr = roots.entry(layr_core::MAIN_LAYER).or_default();
+    let commit_layer: HashMap<&str, &str> = snap.commits.iter().map(|c| (c.oid.as_str(), c.layer.as_str())).collect();
+    for oid in extra_roots {
+        let layer = commit_layer.get(oid.as_str()).copied().unwrap_or(layr_core::MAIN_LAYER);
+        roots.entry(layer).or_default().insert(oid.clone());
+    }
+    let main_roots = roots.entry(layr_core::MAIN_LAYER).or_default();
     for ch in &snap.changes {
-        mr.extend(
+        main_roots.extend(
             [Some(&ch.head_oid), ch.source_head_oid.as_ref(), ch.expected_target_oid.as_ref()].into_iter().flatten().cloned(),
         );
     }
-    mr.extend(snap.cache_entries.iter().map(|ce| ce.commit_oid.clone()));
+    main_roots.extend(snap.cache_entries.iter().map(|ce| ce.commit_oid.clone()));
     let mut keep = HashSet::new();
-    for (lay, rs) in &roots {
+    for (layer, layer_roots) in &roots {
         let map: HashMap<_, _> =
-            snap.commits.iter().filter(|c| c.layer == *lay).map(|c| (c.oid.as_str(), c.parents.as_slice())).collect();
-        keep.extend(walk_ancestry(&map, rs.iter().map(String::as_str)).into_iter().map(|o| ((*lay).to_owned(), o.to_owned())));
+            snap.commits.iter().filter(|c| c.layer == *layer).map(|c| (c.oid.as_str(), c.parents.as_slice())).collect();
+        keep.extend(
+            walk_ancestry(&map, layer_roots.iter().map(String::as_str)).into_iter().map(|o| ((*layer).to_owned(), o.to_owned())),
+        );
     }
     snap.commits.retain(|c| keep.contains(&(c.layer.clone(), c.oid.clone())));
 }
@@ -173,19 +180,30 @@ fn load_commit_graph(repo: &Repo) -> Result<(Vec<(String, String, Vec<String>, i
 }
 
 pub fn build_have_oids(repo: &Repo, allowed: &BTreeSet<String>) -> Result<Vec<String>> {
+    if is_lazy_repo(repo) {
+        return Ok(Vec::new());
+    }
+    let unlocked = repo.layer_keys().unwrap_or_default();
+    let locked_layers: HashSet<String> = repo
+        .list_layers()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|l| l.visibility.is_encrypted() && !unlocked.contains_key(&l.name))
+        .map(|l| l.name)
+        .collect();
     let (all, (commits, refs)) = (allowed.contains("*"), load_commit_graph(repo)?);
     let mut by_oid = HashMap::with_capacity(commits.len());
-    for (o, l, ps, ts) in &commits {
-        if all || allowed.contains(l) {
-            by_oid.insert(o.as_str(), (ps.first().map(String::as_str), *ts));
+    for (oid, layer, parents, ts) in &commits {
+        if (all || allowed.contains(layer)) && !locked_layers.contains(layer) {
+            by_oid.insert(oid.as_str(), (parents.first().map(String::as_str), *ts));
         }
     }
     let mut heads: Vec<_> = refs
         .iter()
-        .filter_map(|(name, o)| {
-            let &(_, ts) = by_oid.get(o.as_str())?;
+        .filter_map(|(name, oid)| {
+            let &(_, ts) = by_oid.get(oid.as_str())?;
             let prio = u8::from(name != "refs/heads/main") + u8::from(name.starts_with("refs/remotes/"));
-            Some((prio, std::cmp::Reverse(ts), o.as_str()))
+            Some((prio, std::cmp::Reverse(ts), oid.as_str()))
         })
         .collect();
     heads.sort_unstable();
@@ -196,19 +214,19 @@ pub fn build_have_oids(repo: &Repo, allowed: &BTreeSet<String>) -> Result<Vec<St
         }
     }
     for &(_, _, head) in &heads {
-        let (mut cur, mut d, mut next) = (by_oid.get(head).and_then(|&(p, _)| p), 1usize, 1usize);
-        while let Some(o) = cur
+        let (mut cur, mut depth, mut next) = (by_oid.get(head).and_then(|&(p, _)| p), 1usize, 1usize);
+        while let Some(oid) = cur.filter(|o| by_oid.contains_key(o))
             && out.len() < MAX_HAVE_OIDS
         {
-            if d == next {
-                if !seen.insert(o) {
+            if depth == next {
+                if !seen.insert(oid) {
                     break;
                 }
-                out.push(o.into());
+                out.push(oid.into());
                 next *= 2;
             }
-            cur = by_oid.get(o).and_then(|&(p, _)| p);
-            d += 1;
+            cur = by_oid.get(oid).and_then(|&(p, _)| p);
+            depth += 1;
         }
     }
     Ok(out)

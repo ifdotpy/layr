@@ -114,9 +114,8 @@ fn check_dir_depth_and_orphans(dir: &Path, depth: usize, errors: &mut Vec<String
             check_dir_depth_and_orphans(&path, depth + 1, errors);
         } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
             let src = fs::read_to_string(&path).unwrap();
-            if let Ok(parsed) = syn::parse_file(&src)
-                && parsed.attrs.iter().any(is_permanently_disabled_cfg)
-            {
+            let parsed = syn::parse_file(&src).unwrap_or_else(|e| panic!("syn parse {}: {e}", path.display()));
+            if parsed.attrs.iter().any(is_permanently_disabled_cfg) {
                 errors.push(format!("{}: permanently-disabled `#![cfg(any())]` on scenario file is forbidden", path.display()));
             }
             let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
@@ -134,18 +133,25 @@ fn check_dir_depth_and_orphans(dir: &Path, depth: usize, errors: &mut Vec<String
 
 #[test]
 fn closed_pillar_list_depth_cap_and_no_orphan_scenario_files() {
-    // Also guard the top-level `tests/it/` directory so no 7th pillar can bypass `scenarios/`.
+    // Derive allowed top-level `tests/it/` entries directly from `tests/it/main.rs` `mod` lines
+    // (+ `main.rs` and `README.md`) so no undeclared directory/file can bypass hygiene.
     let it_dir = manifest_dir().join("tests/it");
-    let mut top_entries = Vec::new();
-    for entry in fs::read_dir(&it_dir).unwrap() {
-        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-        top_entries.push(name);
+    let it_main_ast = syn::parse_file(&fs::read_to_string(it_dir.join("main.rs")).unwrap()).unwrap();
+    let mut expected_entries: BTreeSet<String> = ["README.md".into(), "main.rs".into()].into_iter().collect();
+    for item in &it_main_ast.items {
+        if let Item::Mod(m) = item
+            && m.content.is_none()
+        {
+            let name = m.ident.to_string();
+            let disk = if it_dir.join(&name).is_dir() { name } else { format!("{name}.rs") };
+            expected_entries.insert(disk);
+        }
     }
-    top_entries.sort();
+    let top_entries: BTreeSet<String> =
+        fs::read_dir(&it_dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     assert_eq!(
-        top_entries,
-        vec!["README.md", "costs", "costs_net", "main.rs", "meta", "scenarios", "support.rs"],
-        "tests/it/ must only contain README.md, costs/, costs_net/, main.rs, meta/, scenarios/, support.rs"
+        top_entries, expected_entries,
+        "tests/it/ entries must match `mod` declarations in tests/it/main.rs (+ main.rs, README.md)"
     );
 
     let root = scenarios_root();
@@ -442,12 +448,11 @@ fn every_cost_counter_is_instrumented_in_production_code() {
             continue;
         }
         let src = fs::read_to_string(&path).unwrap();
-        if let Ok(parsed) = syn::parse_file(&src) {
-            if has_test_attr(&parsed.attrs) {
-                continue;
-            }
-            collector.visit_file(&parsed);
+        let parsed = syn::parse_file(&src).unwrap_or_else(|e| panic!("syn parse {}: {e}", path.display()));
+        if has_test_attr(&parsed.attrs) {
+            continue;
         }
+        collector.visit_file(&parsed);
     }
 
     let missing: Vec<String> =
@@ -620,116 +625,9 @@ fn costs_hierarchy_has_one_strict_contract_per_leaf_and_no_orphans() {
 
 #[test]
 fn every_network_op_has_strict_costs_net_contract_and_no_orphans() {
-    struct NetOpCollector {
-        ops: BTreeSet<String>,
-        errors: Vec<String>,
-        file: String,
-    }
-    impl<'ast> Visit<'ast> for NetOpCollector {
-        skip_test_visit!(
-            visit_item_mod => ItemMod,
-            visit_item_fn => ItemFn,
-            visit_item_impl => ItemImpl,
-            visit_impl_item_fn => ImplItemFn,
-            visit_item_trait => ItemTrait,
-            visit_trait_item_fn => TraitItemFn,
-            visit_item_const => ItemConst,
-            visit_item_static => ItemStatic,
-        );
-        fn visit_use_rename(&mut self, node: &'ast syn::UseRename) {
-            if node.ident == "NetOp" {
-                self.errors.push(format!("{}: aliasing `NetOp` via `as` is forbidden", self.file));
-            }
-            visit::visit_use_rename(self, node);
-        }
-        fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
-            let is_test = match node {
-                syn::Stmt::Local(l) => has_test_attr(&l.attrs),
-                syn::Stmt::Expr(e, _) => expr_has_test_attr(e),
-                syn::Stmt::Macro(m) => has_test_attr(&m.attrs),
-                syn::Stmt::Item(_) => false,
-            };
-            if !is_test {
-                visit::visit_stmt(self, node);
-            }
-        }
-        fn visit_expr(&mut self, node: &'ast Expr) {
-            if !expr_has_test_attr(node) {
-                visit::visit_expr(self, node);
-            }
-        }
-        fn visit_expr_path(&mut self, node: &'ast ExprPath) {
-            let segs: Vec<String> = node.path.segments.iter().map(|s| s.ident.to_string()).collect();
-            if segs.len() >= 2 && segs[segs.len() - 2] == "NetOp" && segs[segs.len() - 1] == "new" {
-                self.errors.push(format!("{}: NetOp::new must be called directly with a string literal", self.file));
-            }
-            visit::visit_expr_path(self, node);
-        }
-        fn visit_expr_call(&mut self, node: &'ast ExprCall) {
-            if has_test_attr(&node.attrs) {
-                return;
-            }
-            if let Expr::Path(ExprPath { path, .. }) = &*node.func {
-                let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
-                if segs.len() >= 2 && segs[segs.len() - 2] == "NetOp" && segs[segs.len() - 1] == "new" {
-                    match node.args.first() {
-                        Some(Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. })) => {
-                            let val = s.value();
-                            let valid = val.split('/').count() == 2
-                                && val.split('/').all(|seg| {
-                                    !seg.is_empty()
-                                        && seg.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-                                });
-                            if valid {
-                                self.ops.insert(val);
-                            } else {
-                                self.errors
-                                    .push(format!("{}: invalid NetOp literal `{val}` (must be `<group>/<op>`)", self.file));
-                            }
-                        }
-                        _ => self.errors.push(format!("{}: NetOp::new(...) must take a plain string literal", self.file)),
-                    }
-                    // Visit args only (skip `node.func` so `visit_expr_path` does not flag direct calls).
-                    for arg in &node.args {
-                        self.visit_expr(arg);
-                    }
-                    return;
-                }
-            }
-            visit::visit_expr_call(self, node);
-        }
-    }
-
-    let mut prod_files = Vec::new();
-    for entry in fs::read_dir(v2_crates_root()).unwrap() {
-        let entry = entry.unwrap();
-        if entry.file_name() == "layr-testkit" {
-            continue;
-        }
-        let src_dir = entry.path().join("src");
-        if src_dir.is_dir() {
-            collect_rs_files(&src_dir, &mut prod_files);
-        }
-    }
-    let mut collector = NetOpCollector { ops: BTreeSet::new(), errors: Vec::new(), file: String::new() };
-    for path in prod_files {
-        if path.ends_with("layr-objects/src/cost.rs")
-            || path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with("_tests.rs"))
-        {
-            continue;
-        }
-        let src = fs::read_to_string(&path).unwrap();
-        if let Ok(parsed) = syn::parse_file(&src) {
-            if has_test_attr(&parsed.attrs) {
-                continue;
-            }
-            collector.file = path.display().to_string();
-            collector.visit_file(&parsed);
-        }
-    }
-    assert!(collector.errors.is_empty(), "NetOp::new AST errors:\n  - {}", collector.errors.join("\n  - "));
-    assert!(!collector.ops.is_empty(), "expected production NetOp::new(...) sites");
-
+    // 1. Compile-time SSOT: `layr_objects::cost::net_op::ALL` is generated by `layr-objects/build.rs`
+    //    directly from `tests/it/costs_net/<group>/<op>.rs`, and `NetOp::from_ssot` is private so
+    //    production code cannot compile an uncontracted network op. Verify `costs_net/` matches 1:1.
     let it_main = manifest_dir().join("tests/it/main.rs");
     let it_main_ast = syn::parse_file(&fs::read_to_string(&it_main).unwrap()).unwrap();
     let has_mod = it_main_ast
@@ -743,12 +641,101 @@ fn every_network_op_has_strict_costs_net_contract_and_no_orphans() {
     check_contract_dir(&root, &root, 0, "costs_net", "net_contract", &mut errors, &mut covered);
     assert!(errors.is_empty(), "costs_net/ hierarchy hygiene check failed:\n  - {}", errors.join("\n  - "));
 
-    let missing: Vec<_> = collector.ops.difference(&covered).collect();
-    let stale: Vec<_> = covered.difference(&collector.ops).collect();
-    assert!(
-        missing.is_empty() && stale.is_empty(),
-        "costs_net/ must match production NetOp::new(...) 1:1 with zero exemptions.\nMissing: {missing:#?}\nStale: {stale:#?}"
-    );
+    let generated: BTreeSet<String> = layr_objects::cost::net_op::ALL.iter().map(|op| op.as_str().to_string()).collect();
+    assert_eq!(generated, covered, "build.rs generated net_op::ALL drifted from tests/it/costs_net/");
+
+    // 2. Verify every generated `net_op::<group>::<OP>` is actually referenced in production code
+    //    (no stale contracts), and enforce the audited gateway boundary for `disallowed_methods`.
+    struct ProdNetAuditor {
+        known: BTreeSet<String>,
+        used: BTreeSet<String>,
+        errors: Vec<String>,
+        file: String,
+        allow_gateway_expect: bool,
+    }
+    impl<'ast> Visit<'ast> for ProdNetAuditor {
+        skip_test_visit!(
+            visit_item_mod => ItemMod,
+            visit_item_fn => ItemFn,
+            visit_item_impl => ItemImpl,
+            visit_impl_item_fn => ImplItemFn,
+            visit_item_trait => ItemTrait,
+            visit_trait_item_fn => TraitItemFn,
+            visit_item_const => ItemConst,
+            visit_item_static => ItemStatic,
+        );
+        fn visit_attribute(&mut self, attr: &'ast Attribute) {
+            if let syn::Meta::List(ml) = &attr.meta {
+                let body = ml.tokens.to_string();
+                if body.contains("disallowed_methods") {
+                    let is_crate_test_attr = attr.path().is_ident("cfg_attr") && body.starts_with("test");
+                    let is_gateway_expect = self.allow_gateway_expect && attr.path().is_ident("expect");
+                    if !is_crate_test_attr && !is_gateway_expect {
+                        self.errors.push(format!(
+                            "{}: `clippy::disallowed_methods` may only be `#[expect(...)]` in audited gateway modules",
+                            self.file
+                        ));
+                    }
+                }
+            }
+            visit::visit_attribute(self, attr);
+        }
+        fn visit_expr_path(&mut self, node: &'ast ExprPath) {
+            let segs: Vec<String> = node.path.segments.iter().map(|s| s.ident.to_string()).collect();
+            if segs.len() >= 2 {
+                let tag = format!("{}/{}", segs[segs.len() - 2], segs[segs.len() - 1].to_ascii_lowercase());
+                if self.known.contains(&tag) {
+                    self.used.insert(tag);
+                }
+            }
+            visit::visit_expr_path(self, node);
+        }
+    }
+
+    const GATEWAY_FILES: &[&str] = &[
+        "crates/layr-net/src/http_client.rs",
+        "crates/layr-core/src/git.rs",
+        "crates/layr-net/src/remote.rs",
+        "crates/layr-objects/src/fsutil.rs",
+    ];
+    let mut prod_files = Vec::new();
+    for entry in fs::read_dir(v2_crates_root()).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() == "layr-testkit" {
+            continue;
+        }
+        let src_dir = entry.path().join("src");
+        if src_dir.is_dir() {
+            collect_rs_files(&src_dir, &mut prod_files);
+        }
+    }
+    let mut auditor = ProdNetAuditor {
+        known: generated.clone(),
+        used: BTreeSet::new(),
+        errors: Vec::new(),
+        file: String::new(),
+        allow_gateway_expect: false,
+    };
+    for path in prod_files {
+        let norm = path.to_string_lossy().replace('\\', "/");
+        if norm.ends_with("layr-objects/src/cost.rs") {
+            continue;
+        }
+        let src = fs::read_to_string(&path).unwrap();
+        if src.contains(concat!("ast-grep-", "ignore")) {
+            auditor.errors.push(format!("{norm}: ast-grep ignore directive is forbidden"));
+        }
+        let parsed = syn::parse_file(&src).unwrap_or_else(|e| panic!("syn parse {}: {e}", path.display()));
+        if has_test_attr(&parsed.attrs) {
+            continue;
+        }
+        auditor.file = norm.clone();
+        auditor.allow_gateway_expect = GATEWAY_FILES.iter().any(|g| norm.ends_with(g));
+        auditor.visit_file(&parsed);
+    }
+    assert!(auditor.errors.is_empty(), "network gateway hygiene errors:\n  - {}", auditor.errors.join("\n  - "));
+    let stale: Vec<_> = generated.difference(&auditor.used).collect();
+    assert!(stale.is_empty(), "stale costs_net/ contract files with no production net_op reference: {stale:#?}");
 }
 
 #[test]
@@ -810,9 +797,8 @@ fn every_cost_counter_is_asserted_in_tests() {
     let mut collector = CostAssertionCollector { seen: BTreeSet::new(), all_names };
     for path in files {
         let src = fs::read_to_string(&path).unwrap();
-        if let Ok(parsed) = syn::parse_file(&src) {
-            collector.visit_file(&parsed);
-        }
+        let parsed = syn::parse_file(&src).unwrap_or_else(|e| panic!("syn parse {}: {e}", path.display()));
+        collector.visit_file(&parsed);
     }
     let missing: Vec<String> = Cost::ALL
         .iter()

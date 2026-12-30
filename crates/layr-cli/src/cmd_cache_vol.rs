@@ -19,7 +19,6 @@ use layr_objects::ObjectId;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -171,7 +170,8 @@ fn wait_peer_healthy(home: &Path, peer_url: &str, timeout_secs: u64) -> Result<(
 }
 
 pub(crate) fn git_ancestors(workspace: &Path) -> (Vec<String>, Option<String>) {
-    let Ok(out) = Command::new("git").arg("-C").arg(workspace).args(["rev-list", "--max-count=512", "HEAD"]).output() else {
+    let Ok(out) = layr_core::git::clean_git_cmd().arg("-C").arg(workspace).args(["rev-list", "--max-count=512", "HEAD"]).output()
+    else {
         return Default::default();
     };
     if !out.status.success() {

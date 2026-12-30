@@ -482,7 +482,10 @@ pub fn add_note(
     }
     let mut norm_paths: Vec<String> = paths
         .iter()
-        .map(|p| p.replace('\\', "/").trim_start_matches("./").trim_start_matches('/').to_string())
+        .map(|p| {
+            let s = if cfg!(windows) { p.replace('\\', "/") } else { p.clone() };
+            s.trim_start_matches("./").trim_start_matches('/').to_string()
+        })
         .filter(|p| !p.is_empty())
         .collect();
     norm_paths.sort();

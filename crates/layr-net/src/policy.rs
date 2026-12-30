@@ -7,7 +7,7 @@ use crate::util::{project_db_path, run_blocking};
 use anyhow::{Context, Result, anyhow, bail};
 use http::{Method, StatusCode};
 use layr_core::{ProjectDb, Repo};
-use layr_objects::{ObjectPool, cost::NetOp};
+use layr_objects::ObjectPool;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -364,7 +364,7 @@ fn prune_oldest_home_cache_entry_keeping_one(home: &Path) -> Result<bool> {
 
 impl PeerClient {
     pub async fn admin_status(&self) -> Result<AdminStatusResponse> {
-        self.send_signed(NetOp::new("peer/admin_status"), Method::GET, "/v2/admin/status", Vec::new(), None)
+        self.send_signed(layr_objects::cost::net_op::peer::ADMIN_STATUS, Method::GET, "/v2/admin/status", Vec::new(), None)
             .await?
             .ensure_ok("GET /v2/admin/status")
             .await?
@@ -373,10 +373,17 @@ impl PeerClient {
             .context("decode AdminStatusResponse")
     }
     pub async fn admin_gc(&self) -> Result<AdminGcResponse> {
-        self.post_signed_json(NetOp::new("peer/admin_gc"), "/v2/admin/gc", &serde_json::json!({}), "decode AdminGcResponse").await
+        self.post_signed_json(
+            layr_objects::cost::net_op::peer::ADMIN_GC,
+            "/v2/admin/gc",
+            &serde_json::json!({}),
+            "decode AdminGcResponse",
+        )
+        .await
     }
     pub async fn admin_prune(&self, req: &AdminPruneRequest) -> Result<AdminPruneResponse> {
-        self.post_signed_json(NetOp::new("peer/admin_prune"), "/v2/admin/prune", req, "decode AdminPruneResponse").await
+        self.post_signed_json(layr_objects::cost::net_op::peer::ADMIN_PRUNE, "/v2/admin/prune", req, "decode AdminPruneResponse")
+            .await
     }
     pub fn admin_status_blocking(&self) -> Result<AdminStatusResponse> {
         self.run_blocking(|me| async move { me.admin_status().await })

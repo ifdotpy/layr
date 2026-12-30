@@ -168,8 +168,9 @@ pub fn build_erofs_tree_to_pool_filtered(
 }
 
 fn validate_chunk_size(chunk_size: usize) -> Result<()> {
-    if chunk_size == 0 || !chunk_size.is_multiple_of(EROFS_BLOCK_SIZE) {
-        bail!("chunk_size must be a positive multiple of 4096, got {chunk_size}");
+    let max = layr_objects::MAX_BLOB_FRAME_RAW_LEN as usize;
+    if chunk_size == 0 || !chunk_size.is_multiple_of(EROFS_BLOCK_SIZE) || chunk_size > max {
+        bail!("chunk_size must be a positive multiple of 4096 and <= {max}, got {chunk_size}");
     }
     Ok(())
 }

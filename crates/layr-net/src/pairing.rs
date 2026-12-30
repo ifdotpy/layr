@@ -12,7 +12,6 @@ use crate::remote::{cloud_base_url, peer_base_url};
 use crate::util::project_db_path;
 use anyhow::{Context, Result, bail};
 use layr_core::{CacheSyncPolicy, GlobalConfig, LayerVisibility, PeerRecord, RemotePolicyConfig, Repo, SyncMode, now_unix};
-use layr_objects::cost::NetOp;
 use layr_objects::{WrappedLayerKey, unwrap_layer_key};
 use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
@@ -388,7 +387,7 @@ pub async fn pair_with_peer_async(
     let client = MeteredHttpClient::default_client()?;
     let body = serde_json::to_vec(&req_body)?;
     let resp = client
-        .send(NetOp::new("peer/pair"), http::Method::POST, &url, &[("content-type", "application/json")], body)
+        .send(layr_objects::cost::net_op::peer::PAIR, http::Method::POST, &url, &[("content-type", "application/json")], body)
         .await
         .with_context(|| format!("POST {url}"))?;
     let status = resp.status();

@@ -81,18 +81,13 @@ pub struct AdapterManifest {
 pub fn builtin_manifests() -> &'static BTreeMap<&'static str, AdapterManifest> {
     static CACHE: OnceLock<BTreeMap<&'static str, AdapterManifest>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        [
-            ("cargo", include_str!("cargo/adapter.toml")),
-            ("exec", include_str!("exec/adapter.toml")),
-            ("ninja", include_str!("ninja/adapter.toml")),
-            ("node", include_str!("node/adapter.toml")),
-        ]
-        .into_iter()
-        .map(|(id, src)| {
-            let m = toml::from_str(src).unwrap_or_else(|e| panic!("invalid embedded adapters/{id}/adapter.toml: {e}"));
-            (id, m)
-        })
-        .collect()
+        super::BUILTIN_MANIFEST_SOURCES
+            .iter()
+            .map(|&(id, src)| {
+                let m = toml::from_str(src).unwrap_or_else(|e| panic!("invalid embedded adapters/{id}/adapter.toml: {e}"));
+                (id, m)
+            })
+            .collect()
     })
 }
 

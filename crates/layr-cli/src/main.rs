@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 // A downstream reader (e.g. head) may close stdout while a command still has
 // cleanup to do. Stop writing, finish the command, then report real I/O errors.
 // Protocol streams (MCP, host sockets) keep their own error handling.
@@ -986,7 +987,7 @@ fn exit_code(code: i32) -> ExitCode {
 fn passthrough<A: AsRef<std::ffi::OsStr>>(argv: &[A], launch_failure: u8) -> ExitCode {
     let Some((program, args)) = argv.split_first() else { return ExitCode::from(launch_failure) };
     ExitCode::from(
-        std::process::Command::new(program)
+        layr_objects::fsutil::user_exec_cmd(program)
             .args(args)
             .status()
             .map_or(launch_failure, |s| s.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1)),
@@ -1573,6 +1574,11 @@ mod surface_tests {
     /// Collect EVERY executable leaf path in `Cli::command()`, including hidden commands,
     /// plus executable non-leaf commands (like bare `layr review <id>`).
     fn collect_all_cli_leaves(cmd: &clap::Command, prefix: &[String], out: &mut BTreeSet<String>) {
+        assert!(
+            !cmd.is_allow_external_subcommands_set(),
+            "external_subcommand on `{}` would bypass CLI cost contracts",
+            if prefix.is_empty() { cmd.get_name().to_string() } else { prefix.join(" ") }
+        );
         for sub in cmd.get_subcommands() {
             if sub.get_name() == "help" {
                 continue;

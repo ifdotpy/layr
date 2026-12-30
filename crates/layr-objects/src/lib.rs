@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 pub mod cdc;
 pub mod cost;
 pub mod crypto;
@@ -572,6 +573,86 @@ mod tests {
         let root_frame = pool.get_blob_raw_frame(&chunked_id).unwrap();
         assert!(matches!(decode_and_verify_blob_frame(&chunked_id, &root_frame).unwrap(), DecodedBlobFrame::Chunked(_)));
         assert_eq!(pool.get_private_object(&key, "p", "blob", &chunked_id).unwrap().len(), big.len());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn materialize_streams_over_256_chunks_rejects_bad_manifest_and_tightens_private_mode() {
+        let d = std::env::temp_dir().join(format!("layr-obj-rv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let pool = ObjectPool::open(d.join("pool")).unwrap();
+        // 1. Forged chunk manifest must fail materialize_cache_tree too, not just get_blob.
+        let one = pool.put_raw_chunk(b"x").unwrap();
+        let bad = pool.put_chunked_manifest(50_000_000, vec![one]).unwrap();
+        let mut bad_tree = Tree::default();
+        bad_tree.entries.insert(
+            "bad.bin".into(),
+            TreeEntry {
+                name: "bad.bin".into(),
+                kind: EntryKind::File,
+                mode: 0o644,
+                size: 50_000_000,
+                mtime: 1,
+                mtime_nsec: 0,
+                epoch_mtime: false,
+                git_oid: None,
+                object_id: Some(bad),
+                symlink_target: None,
+            },
+        );
+        let bad_tid = pool.put_blob(&bad_tree.encode().unwrap()).unwrap();
+        assert!(pool.checkout_cache_tree(&bad_tid, &d.join("bad_out")).is_err());
+
+        // 2. Excessively nested CHK1 manifests (> 8 levels) must be rejected by get_blob.
+        let mut deep = one;
+        for _ in 0..10 {
+            deep = pool.put_chunked_manifest(1, vec![deep]).unwrap();
+        }
+        assert!(pool.get_blob(&deep).is_err());
+
+        // 3. Single manifest with 300 chunks streams in waves <= 256 per load_frames call.
+        let chunks: Vec<ObjectId> = (0..300u32).map(|i| pool.put_raw_chunk(&i.to_le_bytes()).unwrap()).collect();
+        let lens = vec![4u32; 300];
+        let big_id = pool.put_chunked_manifest_with_lens(1200, chunks, lens).unwrap();
+        let mut tree = Tree::default();
+        tree.entries.insert(
+            "big.bin".into(),
+            TreeEntry {
+                name: "big.bin".into(),
+                kind: EntryKind::File,
+                mode: 0o644,
+                size: 1200,
+                mtime: 1,
+                mtime_nsec: 0,
+                epoch_mtime: false,
+                git_oid: None,
+                object_id: Some(big_id),
+                symlink_target: None,
+            },
+        );
+        let tid = pool.put_blob(&tree.encode().unwrap()).unwrap();
+        let mut max_wave = 0usize;
+        let written = materialize_cache_tree(&tid, &d.join("stream_out"), |ids| {
+            max_wave = max_wave.max(ids.len());
+            ids.iter().map(|&id| Ok((id, pool.get_blob_raw_frame(&id)?))).collect()
+        })
+        .unwrap();
+        assert_eq!(written, 1200);
+        assert!(max_wave <= 256, "single manifest must stream in <=256-chunk waves, saw {max_wave}");
+        assert_eq!(std::fs::read(d.join("stream_out/big.bin")).unwrap().len(), 1200);
+
+        // 4. Private write reusing an existing public mode-0644 loose file must tighten mode to 0600.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let shared_bytes = b"shared-payload-0600-check";
+            let pub_id = pool.put_blob(shared_bytes).unwrap();
+            let p = pool.blob_path(&pub_id);
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let priv_id = pool.put_encrypted_blob(shared_bytes).unwrap();
+            assert_eq!(pub_id, priv_id);
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }

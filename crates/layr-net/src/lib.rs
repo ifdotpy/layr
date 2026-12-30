@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 //! `layr-net`: Cryptographic `Peer` identity, 1-command LAN pairing, HTTP/1.1+HTTP/2 peer
 //! protocol (including `--on <peer>` remote run), unified `Remote` mesh (`peer://`, `layr://`,
 //! `s3://`, `git://`), and priority-ordered `ReadThroughCascade` (ADR-0007, ADR-0008).
@@ -37,14 +38,16 @@ pub use policy::{
 };
 pub use protocol::{
     ActionCacheRecord, AttachmentRecord, CacheEntryRecord, ChangeRecord, HealthResponse, MAX_NETWORK_FRAME_RAW_LEN, MetaFetch,
-    ObjectsHasRequest, ObjectsHasResponse, PeerClient, PeerServer, ProjectMetaSnapshot, ProjectPushRequest, ProjectPushResponse,
-    RemoteRunHandler, RemoteRunRequest, RemoteRunResponse, WireCommitRecord, read_project_meta_snapshot, validate_raw_blob_frame,
+    ObjectsHasRequest, ObjectsHasResponse, PROMETHEUS_CONTENT_TYPE, PeerClient, PeerServer, ProjectMetaSnapshot,
+    ProjectPushRequest, ProjectPushResponse, RemoteRunHandler, RemoteRunRequest, RemoteRunResponse, WireCommitRecord,
+    read_project_meta_snapshot, validate_raw_blob_frame,
 };
 pub use remote::{
     GitLayerSyncReport, LazyCloneReport, PullOutcome, RemoteTransport, S3Store, SyncReport, compute_allowed_layers,
     effective_remotes, lazy_clone_project, prune_meta_snapshot_caches, push_snapshot_digest, resolve_remote_policy, run_aws,
     sync_fetch, sync_pull, sync_pull_git_layers, sync_pull_if_changed, sync_push, sync_push_git_layers,
-    sync_push_git_layers_with_expect, sync_push_layers, sync_push_tags, sync_push_with_expect, sync_push_with_options,
+    sync_push_git_layers_with_expect, sync_push_layers, sync_push_tags, sync_push_with_expect, sync_push_with_extra_roots,
+    sync_push_with_options,
 };
 pub use transfer::push_tree_closure_to_peer;
 
@@ -3562,7 +3565,7 @@ mod tests {
             .unwrap();
         rotate_private_layer_key(&repo_r36, "private").unwrap();
         let mut snap_after_rot = read_project_meta_snapshot(&repo_r36, None, false).unwrap();
-        negotiate::prune_unreachable_push_commits(&repo_r36, &mut snap_after_rot);
+        negotiate::prune_unreachable_push_commits(&repo_r36, &mut snap_after_rot, &[]);
         let err_owner = remote::prepare_push_snapshot(&repo_r36, "s3", None, &mut snap_after_rot).unwrap_err().to_string();
         assert!(
             err_owner.contains("retired/stale key"),
@@ -3580,7 +3583,7 @@ mod tests {
             snap_amended.commits.iter().filter(|c| c.layer == "private").count() >= 2,
             "GET /meta snapshot must remain complete for servers"
         );
-        negotiate::prune_unreachable_push_commits(&repo_r36, &mut snap_amended);
+        negotiate::prune_unreachable_push_commits(&repo_r36, &mut snap_amended, &[]);
         assert_eq!(
             snap_amended.commits.iter().filter(|c| c.layer == "private").count(),
             1,
@@ -5188,7 +5191,14 @@ mod tests {
             ..Default::default()
         };
         tokio::task::spawn_blocking(move || {
-            transfer::pull_missing_objects_parallel(&repo, &snap, false, transfer::ObjectBackend::Peer(peer), false)
+            transfer::pull_missing_objects_parallel(
+                &repo,
+                &snap,
+                false,
+                transfer::ObjectBackend::Peer(peer),
+                false,
+                &std::collections::HashSet::new(),
+            )
         })
         .await
         .unwrap()
@@ -5279,7 +5289,14 @@ mod tests {
             };
             let pool = repo.pool.clone();
             let pulled = tokio::task::spawn_blocking(move || {
-                transfer::pull_missing_objects_parallel(&repo, &snap, false, transfer::ObjectBackend::Peer(peer), false)
+                transfer::pull_missing_objects_parallel(
+                    &repo,
+                    &snap,
+                    false,
+                    transfer::ObjectBackend::Peer(peer),
+                    false,
+                    &std::collections::HashSet::new(),
+                )
             })
             .await
             .unwrap()
@@ -5400,5 +5417,282 @@ mod tests {
         .await
         .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn review_line(repo: &Repo) -> PathBuf {
+        PathBuf::from(repo.get_line("main").unwrap().unwrap().path)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fetch_only_after_pull_and_diverged_pull_update_tracking_ref() {
+        let (srv, b) = (init_named_home("rv1s", "srv"), init_named_home("rv1b", "b"));
+        let repo_s = Repo::init(&srv, "demo").unwrap();
+        fs::write(review_line(&repo_s).join("f.txt"), "1\n").unwrap();
+        commit_layer(&repo_s, "main", "c1", None);
+        let (s, _) = bind_and_pair(&srv, &b, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        let repo_b = Repo::init(&b, "demo").unwrap();
+        sync_pull(&repo_b, "srv", Some(false)).unwrap();
+        fs::write(review_line(&repo_s).join("f.txt"), "2\n").unwrap();
+        let c2 = commit_layer(&repo_s, "main", "c2", None)[0].oid.clone();
+        // Normal pull, then immediate fetch-only against unchanged metadata must populate refs/remotes/srv/main.
+        sync_pull(&repo_b, "srv", Some(false)).unwrap();
+        sync_fetch(&repo_b, "srv", Some(false)).unwrap();
+        assert_eq!(repo_b.get_ref("main", "refs/remotes/srv/main").unwrap().map(|r| r.target_oid), Some(c2));
+        // Diverged local main + server advance: pull skips main, immediate fetch-only updates tracking ref.
+        fs::write(review_line(&repo_b).join("b.txt"), "b\n").unwrap();
+        let _ = repo_b.commit("main", CommitOptions { message: "local".into(), ..Default::default() });
+        fs::write(review_line(&repo_s).join("f.txt"), "3\n").unwrap();
+        let c3 = commit_layer(&repo_s, "main", "c3", None)[0].oid.clone();
+        sync_pull(&repo_b, "srv", Some(false)).unwrap();
+        sync_fetch(&repo_b, "srv", Some(false)).unwrap();
+        assert_eq!(repo_b.get_ref("main", "refs/remotes/srv/main").unwrap().map(|r| r.target_oid), Some(c3));
+        s.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn layer_grant_after_first_pull_hydrates_old_private_blobs() {
+        let (srv, b) = (init_named_home("rv2s", "srv"), init_named_home("rv2b", "b"));
+        let repo_s = Repo::init(&srv, "demo").unwrap();
+        repo_s.create_private_layer("private", vec![".env*".into()]).unwrap();
+        let m = review_line(&repo_s);
+        fs::write(m.join("f.txt"), "1\n").unwrap();
+        fs::write(m.join(".env"), "SECRET=1\n").unwrap();
+        commit_layer(&repo_s, "main", "pub", Some("main"));
+        let sec = commit_layer(&repo_s, "main", "sec", Some("private"))[0].oid.clone();
+        let (s, _) = bind_and_pair(&srv, &b, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        let mut cfg = GlobalConfig::load_or_init(&b).unwrap();
+        cfg.remotes.get_mut("srv").unwrap().layers = vec!["*".into()];
+        cfg.save(&b).unwrap();
+        let hdb = open_home_peers_db(&srv).unwrap();
+        grant_caps(&hdb, &cfg.peer.id, &["layer:*".into()]).unwrap();
+        let repo_b = Repo::init(&b, "demo").unwrap();
+        sync_pull(&repo_b, "srv", Some(false)).unwrap();
+        repo_s.grant_layer_to_peer("private", &cfg.peer.id, &cfg.peer.box_public_bytes().unwrap()).unwrap();
+        sync_pull(&repo_b, "srv", Some(false)).unwrap();
+        let c = repo_b.get_commit(&sec).unwrap().expect("commit row");
+        let files = repo_b.read_commit_files(&c).expect("private files must hydrate after grant");
+        s.shutdown();
+        assert_eq!(files[".env"].bytes, b"SECRET=1\n");
+    }
+
+    #[test]
+    fn lazy_clone_from_s3_with_private_layer_can_push_and_s3_412_preserves_advanced_branch() {
+        let (a, b) = (init_named_home("rv3a", "a"), init_named_home("rv3b", "b"));
+        let repo_a = Repo::init(&a, "demo").unwrap();
+        repo_a.create_private_layer("private", vec![".env*".into()]).unwrap();
+        let m = review_line(&repo_a);
+        fs::write(m.join("f.txt"), "1\n").unwrap();
+        fs::write(m.join(".env"), "SECRET=1\n").unwrap();
+        let c1 = commit_layer(&repo_a, "main", "pub", Some("main"))[0].oid.clone();
+        commit_layer(&repo_a, "main", "sec", Some("private"));
+        let bcfg = GlobalConfig::load_or_init(&b).unwrap();
+        repo_a.grant_layer_to_peer("private", &bcfg.peer.id, &bcfg.peer.box_public_bytes().unwrap()).unwrap();
+        let s3_dir = tmp_dir("rv3-s3");
+        let pol = |url: String| RemotePolicyConfig {
+            url,
+            priority: 10,
+            caches: CacheSyncPolicy::OnDemand,
+            layers: vec!["*".into()],
+            peer_id: None,
+            auth_token: None,
+            sync: SyncMode::Manual,
+        };
+        let url = format!("s3+file://{}", s3_dir.display());
+        let mut cfg_a = repo_a.load_project_local_config().unwrap();
+        cfg_a.remotes.insert("s3".into(), pol(url.clone()));
+        cfg_a.save(&repo_a.project_dir).unwrap();
+        sync_push(&repo_a, "s3", None).unwrap();
+        lazy_clone_project(&b, "demo", "s3", Some(&url), 10).unwrap();
+        let mut repo_b = Repo::open(&b, "demo").unwrap();
+        repo_b.pool = repo_b.pool.clone().with_fetcher(Arc::new(ReadThroughCascade::from_repo(&repo_b).unwrap()));
+        sync_push(&repo_b, "s3", None).expect("push from lazy S3 clone with private layer");
+        // Writer A advances `main` to c2 and pushes; Writer B (still at c1) creates a branch and pushes:
+        // ancestry-aware merge must keep A's c2 on `main` and add B's branch without rewinding `main`.
+        fs::write(m.join("f.txt"), "2\n").unwrap();
+        let c2 = commit_layer(&repo_a, "main", "pub2", Some("main"))[0].oid.clone();
+        sync_push(&repo_a, "s3", None).unwrap();
+        repo_b.set_ref("main", "refs/heads/side-b", &c1, false).unwrap();
+        sync_push(&repo_b, "s3", None).unwrap();
+        let s3 = S3Store::from_transport(&RemoteTransport::parse(&url).unwrap(), None).unwrap();
+        let meta = s3.get_project_meta("demo").unwrap().unwrap();
+        let main_ref = meta.refs.iter().find(|r| r.layer == "main" && r.name == "refs/heads/main").unwrap();
+        let side_ref = meta.refs.iter().find(|r| r.layer == "main" && r.name == "refs/heads/side-b").unwrap();
+        assert_eq!(main_ref.target_oid, c2, "S3 merge must never rewind concurrently advanced main");
+        assert_eq!(side_ref.target_oid, c1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn orphan_attachment_pruned_layer_expect_tag_repeat_and_zstd_run_work() {
+        let (srv, a) = (init_named_home("rv4s", "srv"), init_named_home("rv4a", "a"));
+        let repo_a = Repo::init(&a, "demo").unwrap();
+        repo_a.create_private_layer("private", vec![".env*".into()]).unwrap();
+        fs::write(review_line(&repo_a).join("f.txt"), "1\n").unwrap();
+        let c1 = commit_layer(&repo_a, "main", "c1", Some("main"))[0].oid.clone();
+        let peer = repo_a.global_cfg.peer.clone();
+        let orphan_blob = repo_a.pool.put_blob(b"orphan log").unwrap().to_hex();
+        let payload = serde_json::json!({"state":"approve"});
+        let msg = Repo::canonical_attachment_sign_bytes(
+            "commit",
+            &c1,
+            "approval",
+            &peer.id,
+            &payload,
+            std::slice::from_ref(&orphan_blob),
+            1000,
+        )
+        .unwrap();
+        let sig = peer.sign_bytes(&msg).unwrap();
+        repo_a
+            .db
+            .write(|tx| {
+                layr_core::db::insert_attachment_ignore_tx(
+                    tx,
+                    "att-orphan",
+                    "commit",
+                    &c1,
+                    "approval",
+                    &peer.id,
+                    &sig,
+                    &payload.to_string(),
+                    &serde_json::to_string(std::slice::from_ref(&orphan_blob)).unwrap(),
+                    1000,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        // Amend c1 away so att-orphan targets a pruned commit; add private commit + annotated tag.
+        fs::write(review_line(&repo_a).join("f.txt"), "2\n").unwrap();
+        let c2 = repo_a.commit("main", CommitOptions { message: "c2-amend".into(), amend: true, ..Default::default() }).unwrap()
+            [0]
+        .oid
+        .clone();
+        fs::write(review_line(&repo_a).join(".env"), "K=V\n").unwrap();
+        commit_layer(&repo_a, "main", "priv", Some("private"));
+        let tag_oid = repo_a
+            .pool
+            .put_git_object(
+                GitObjKind::Tag,
+                format!("object {c2}\ntype commit\ntag v1\ntagger A <a@b> 1 +0000\n\nrel\n").as_bytes(),
+            )
+            .unwrap();
+        repo_a.set_ref("main", "refs/tags/v1", &tag_oid.to_hex(), true).unwrap();
+
+        let handler: RemoteRunHandler = Arc::new(|_req| {
+            Ok(RemoteRunResponse {
+                runner_peer_id: "srv".into(),
+                exit_code: 0,
+                duration_ms: 1,
+                stdout: "ok".into(),
+                stderr: String::new(),
+                check_attachment: None,
+                updated_caches: Vec::new(),
+                skipped_caches: Vec::new(),
+            })
+        });
+        let st = Arc::new(PeerPairState::generate(600, vec!["*".into()], Some("demo".into())));
+        let code = st.code().to_string();
+        let server = PeerServer::bind(srv.to_path_buf(), "127.0.0.1:0", Some(st), Some(handler)).await.unwrap();
+        let url = format!("http://{}", server.local_addr());
+        let pair = pair_with_peer(&a, Some("demo"), &url, &code, vec!["*".into()]).unwrap();
+        let rname = pair.remote_name;
+        let mut acfg = GlobalConfig::load_or_init(&a).unwrap();
+        acfg.remotes.get_mut(&rname).unwrap().layers = vec!["*".into()];
+        acfg.save(&a).unwrap();
+        let hdb = open_home_peers_db(&srv).unwrap();
+        grant_caps(&hdb, &acfg.peer.id, &["layer:*".into()]).unwrap();
+
+        let r1 = sync_push(&repo_a, &rname, Some(false)).unwrap();
+        assert!(r1.transferred_git >= 1);
+        let srv_repo = Repo::open(&srv, "demo").unwrap();
+        let att_cnt: i64 = srv_repo.db.read(|c| Ok(c.query_row("SELECT count(*) FROM attachments", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(att_cnt, 0, "attachment on pruned commit must not be sent");
+        assert!(!srv_repo.pool.has_blob(&layr_objects::ObjectId::from_hex(&orphan_blob).unwrap()));
+
+        // Repeat push with annotated tag uploads 0 Git objects.
+        let r2 = sync_push(&repo_a, &rname, Some(false)).unwrap();
+        assert_eq!(r2.transferred_git, 0, "repeat push with annotated tag must upload 0 git objects: {r2:?}");
+
+        // Layer-restricted --expect push (`--layer private --expect <main>`) must match remote main.
+        fs::write(review_line(&repo_a).join(".env"), "K=V2\n").unwrap();
+        commit_layer(&repo_a, "main", "priv2", Some("private"));
+        let r3 = sync_push_with_options(
+            &repo_a,
+            &rname,
+            Some(&["private".into()]),
+            Some(false),
+            Some(&c2),
+            None,
+            &std::collections::BTreeSet::new(),
+        )
+        .expect("layer-restricted --expect push must query main");
+        assert!(r3.transferred_blobs >= 1);
+
+        // Large (>256B) v2.2 zstd-compressed /run and /admin/prune requests must succeed without 400 downgrade.
+        let client = PeerClient::new(url, repo_a.global_cfg.peer.clone()).unwrap();
+        let _ = client.health().await.unwrap();
+        let mut big_env = BTreeMap::new();
+        big_env.insert("PAD".into(), "A".repeat(512));
+        let run_resp = client
+            .remote_run(
+                "demo",
+                &RemoteRunRequest {
+                    project: "demo".into(),
+                    commit_oid: c2,
+                    layers: BTreeMap::new(),
+                    command: vec!["true".into()],
+                    check_name: None,
+                    env: big_env,
+                    save_caches: false,
+                    requester_peer_id: None,
+                },
+            )
+            .await
+            .expect("zstd-compressed /run must succeed");
+        assert_eq!(run_resp.exit_code, 0);
+        let prune_resp = client
+            .admin_prune(&AdminPruneRequest {
+                project: "demo".into(),
+                cache_name: Some("x".repeat(400)),
+                delete_project: false,
+                run_gc: false,
+            })
+            .await
+            .expect("zstd-compressed /admin/prune must succeed");
+        assert_eq!(prune_resp.pruned_entries, 0);
+        server.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn metered_http_client_counts_every_redirect_hop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        layr_objects::cost::enable();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let hits_bg = hits.clone();
+        tokio::spawn(async move {
+            for hop in 0..4u64 {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                hits_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let reply = if hop < 3 {
+                    format!("HTTP/1.1 302 Found\r\nLocation: /step/{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", hop + 1)
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string()
+                };
+                let _ = s.write_all(reply.as_bytes()).await;
+            }
+        });
+        let before = layr_objects::cost::snapshot().get(layr_objects::cost::Cost::NetRequests);
+        let client = MeteredHttpClient::default_client().unwrap();
+        let resp = client
+            .send(layr_objects::cost::net_op::peer::HEALTH, http::Method::GET, &format!("http://{addr}/step/0"), &[], Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(resp.text().await.unwrap(), "ok");
+        let after = layr_objects::cost::snapshot().get(layr_objects::cost::Cost::NetRequests);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 4);
+        assert!(after - before >= 4, "every redirect hop must increment NetRequests (delta={})", after - before);
     }
 }

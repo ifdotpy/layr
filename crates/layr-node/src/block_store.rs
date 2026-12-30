@@ -130,12 +130,53 @@ impl RemoteChunkFetcher {
 pub type TieredFrames = HashMap<ObjectId, (Vec<u8>, FetchTier)>;
 
 async fn fetch_peer_frames(peer: &PeerClient, ids: &[ObjectId]) -> Result<TieredFrames> {
-    let batch = peer.batch_get(ids, &[]).await?.map(|(f, _)| f).unwrap_or_default();
-    Ok(batch
-        .into_iter()
-        .filter(|(kind, _, _)| *kind == layr_net::protocol::BATCH_KIND_BLOB)
-        .filter_map(|(_, id_hex, frame)| Some((ObjectId::from_hex(&id_hex).ok()?, (frame, FetchTier::Peer))))
-        .collect())
+    let mut out = HashMap::with_capacity(ids.len());
+    let mut rem: Vec<ObjectId> = {
+        let mut seen = HashSet::with_capacity(ids.len());
+        ids.iter().copied().filter(|id| seen.insert(*id)).collect()
+    };
+    let mut csz = rem.len().clamp(2, 512);
+    while rem.len() >= 2 {
+        let before = rem.len();
+        let mut next = Vec::new();
+        let mut ok_all = true;
+        for chunk in rem.chunks(csz) {
+            let Some((frames, absent)) = peer.batch_get(chunk, &[]).await? else {
+                ok_all = false;
+                next.extend_from_slice(chunk);
+                continue;
+            };
+            layr_objects::cost::add(layr_objects::cost::Cost::NetObjectsReceived, frames.len() as u64);
+            let mut got = HashSet::with_capacity(frames.len());
+            for (kind, id_hex, frame) in frames {
+                if kind == layr_net::protocol::BATCH_KIND_BLOB
+                    && let Ok(id) = ObjectId::from_hex(&id_hex)
+                {
+                    got.insert(id_hex);
+                    out.insert(id, (frame, FetchTier::Peer));
+                }
+            }
+            for &id in chunk {
+                let hex = id.to_hex();
+                if !got.contains(&hex) && !absent.contains(&hex) {
+                    next.push(id);
+                }
+            }
+        }
+        let per_reply = (before - next.len()) / before.div_ceil(csz);
+        rem = next;
+        if !ok_all || per_reply < 2 {
+            break;
+        }
+        csz = per_reply.min(csz);
+    }
+    for id in rem {
+        if let Some(frame) = peer.get_blob(&id).await? {
+            layr_objects::cost::inc(layr_objects::cost::Cost::NetObjectsReceived);
+            out.insert(id, (frame, FetchTier::Peer));
+        }
+    }
+    Ok(out)
 }
 
 async fn fetch_s3_frames(s3: &S3Store, ids: &[ObjectId]) -> TieredFrames {
@@ -205,10 +246,10 @@ impl ChunkLru {
     }
 
     fn insert(&mut self, id: ObjectId, data: Arc<Vec<u8>>) {
-        if self.map.contains_key(&id) {
+        let added = data.len();
+        if self.map.contains_key(&id) || added > self.cap_bytes {
             return;
         }
-        let added = data.len();
         while self.total_bytes.saturating_add(added) > self.cap_bytes
             && let Some((evicted, stamp)) = self.order.pop_front()
         {
@@ -1413,5 +1454,10 @@ mod push_closure_tests {
             assert!(l.get(&id).is_some());
         }
         assert!(l.order.len() < 1024, "expected bounded order queue, got {}", l.order.len());
+        // Oversized entry (> cap_bytes) must be skipped without evicting existing entries.
+        let huge = ObjectId::hash_tagged(b"RAW1", b"huge");
+        l.insert(huge, Arc::new(vec![0u8; (64 << 20) + 1]));
+        assert!(l.contains(&id), "oversized entry must not evict live cache entries");
+        assert!(!l.contains(&huge), "oversized entry must not be admitted");
     }
 }

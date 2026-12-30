@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 //! Unified `layr-core` property & stateful model integration binary.
 
 use std::fs;

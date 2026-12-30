@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command, Stdio};
+use std::process::{self, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -772,18 +772,16 @@ pub fn has_live_vfs_control(home: &Path, project: &str) -> bool {
 /// live macOS FSKit `LayrFS2Volume` instances without remounting!
 #[cfg(unix)]
 fn unix_http_raw(sock: &Path, method: &str, path_and_query: &str, payload: &[u8]) -> Option<(u16, Vec<u8>)> {
-    use std::net::TcpStream;
     use std::os::unix::net::UnixStream;
-    let to = Some(Duration::from_secs(5));
+    let timeout = Duration::from_secs(5);
     if sock.exists() {
         let mut s = UnixStream::connect(sock).ok()?;
-        let _ = (s.set_read_timeout(to), s.set_write_timeout(to));
+        let _ = (s.set_read_timeout(Some(timeout)), s.set_write_timeout(Some(timeout)));
         http1_exchange(&mut s, method, path_and_query, None, payload, true).ok()
     } else {
         let info: Value = from_slice(&fs::read(sock.with_extension("ctl")).ok()?).ok()?;
-        let mut s = TcpStream::connect(info["addr"].as_str()?).ok()?;
-        let _ = (s.set_nodelay(true), s.set_read_timeout(to), s.set_write_timeout(to));
-        http1_exchange(&mut s, method, path_and_query, info["token"].as_str(), payload, true).ok()
+        let client = layr_net::http_client::LocalLoopbackClient::new(timeout, timeout).ok()?;
+        client.exchange_raw(method, info["addr"].as_str()?, path_and_query, info["token"].as_str(), payload, true).ok()
     }
 }
 
@@ -1037,7 +1035,7 @@ pub fn trigger_trash_reap(home: &Path) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let mut cmd = Command::new(exe);
+    let mut cmd = layr_objects::fsutil::user_exec_cmd(exe);
     cmd.arg("--home")
         .arg(home)
         .args(["sys", "sweep", "--trash-only"])

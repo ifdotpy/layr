@@ -736,10 +736,22 @@ mod linux_ublk {
             self.ring.push_uring_cmd(self.char_file.as_raw_fd(), op, tag as u64, pod_bytes(&io_cmd))
         }
 
+        fn submit_all(&mut self, to_submit: &mut u32) -> bool {
+            while *to_submit > 0 {
+                match self.ring.enter(*to_submit, 0, 0) {
+                    Ok(0) | Err(_) => return false,
+                    Ok(n) => *to_submit = to_submit.saturating_sub(n),
+                }
+            }
+            true
+        }
+
         fn serve(&mut self, backend: &dyn BlockBackend, commit_op: u32, stop: &AtomicBool) {
             use std::collections::VecDeque;
             use std::sync::{Condvar, Mutex};
-            let (mut to_submit, mut inflight, mut efd_val) = (0u32, 0usize, 0u64);
+            let (mut to_submit, mut worker_inflight) = (0u32, 0usize);
+            // Heap-allocated so its address remains stable for any in-flight io_uring read.
+            let mut efd_val = Box::new(0u64);
             let efd_raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
             let efd = (efd_raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(efd_raw) });
             let (work, done) = (
@@ -791,10 +803,12 @@ mod linux_ublk {
                         });
                     }
                 }
+                let mut efd_armed = false;
                 if let Some(rfd) = efd_fd
-                    && self.ring.push_read(rfd, (&mut efd_val as *mut u64).cast(), 8, EVENTFD_TAG).is_ok()
+                    && self.ring.push_read(rfd, (&mut *efd_val as *mut u64).cast(), 8, EVENTFD_TAG).is_ok()
                 {
                     to_submit += 1;
+                    efd_armed = true;
                 }
                 let drain_done = |s: &mut Self, inf: &mut usize, sub: &mut u32, wait: bool| {
                     let mut g = lock(&done.0);
@@ -819,13 +833,21 @@ mod linux_ublk {
                     let mut aborted = false;
                     while let Some(cqe) = self.ring.pop_cqe() {
                         if cqe.user_data == EVENTFD_TAG {
-                            drain_done(self, &mut inflight, &mut to_submit, false);
+                            efd_armed = false;
+                            drain_done(self, &mut worker_inflight, &mut to_submit, false);
                             if let Some(rfd) = efd_fd
-                                && cqe.res >= 0
-                                && (inflight > 0 || !stop.load(Ordering::Relaxed))
-                                && self.ring.push_read(rfd, (&mut efd_val as *mut u64).cast(), 8, EVENTFD_TAG).is_ok()
+                                && (cqe.res >= 0 || cqe.res == -libc::EINTR)
+                                && (worker_inflight > 0 || !stop.load(Ordering::Relaxed))
+                                && self.ring.push_read(rfd, (&mut *efd_val as *mut u64).cast(), 8, EVENTFD_TAG).is_ok()
                             {
                                 to_submit += 1;
+                                efd_armed = true;
+                            } else if worker_inflight > 0 {
+                                // Notification failed while worker reads are in flight: drain synchronously
+                                // rather than waiting forever for an eventfd CQE that cannot arrive.
+                                while worker_inflight > 0 {
+                                    drain_done(self, &mut worker_inflight, &mut to_submit, true);
+                                }
                             }
                             continue;
                         }
@@ -838,14 +860,14 @@ mod linux_ublk {
                             continue;
                         }
                         let desc = unsafe { *self.descs.at::<UblksrvIoDesc>(0).add(tag) };
-                        if efd_fd.is_some() && desc.op() == UBLK_IO_OP_READ {
+                        if efd_armed && desc.op() == UBLK_IO_OP_READ {
                             lock(&work.0).0.push_back((tag, desc, self.bufs[tag].as_mut_ptr() as usize, self.bufs[tag].len()));
                             work.1.notify_one();
-                            inflight += 1;
+                            worker_inflight += 1;
                             continue;
                         }
-                        while inflight > 0 {
-                            drain_done(self, &mut inflight, &mut to_submit, true);
+                        while worker_inflight > 0 {
+                            drain_done(self, &mut worker_inflight, &mut to_submit, true);
                         }
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             handle_ublk_io_request(backend, &desc, &mut self.bufs[tag])
@@ -856,13 +878,14 @@ mod linux_ublk {
                         }
                     }
                     if aborted {
-                        while inflight > 0 {
-                            drain_done(self, &mut inflight, &mut to_submit, true);
-                            if to_submit > 0 {
-                                let _ = self.ring.enter(to_submit, 0, 0);
-                                to_submit = 0;
+                        while worker_inflight > 0 {
+                            drain_done(self, &mut worker_inflight, &mut to_submit, true);
+                            if !self.submit_all(&mut to_submit) {
+                                break;
                             }
                         }
+                        // Flush any commits already queued before `aborted` (even if worker_inflight == 0).
+                        let _ = self.submit_all(&mut to_submit);
                         break;
                     }
                 }
@@ -1012,12 +1035,13 @@ mod linux_ublk {
             let (tx, rx) = mpsc::channel();
             thread::spawn(move || {
                 let stop = AtomicBool::new(false);
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     q.serve(&PanicBackend(panic_on_read), UBLK_U_IO_COMMIT_AND_FETCH_REQ, &stop)
                 }));
-                let _ = tx.send(());
+                let _ = tx.send(res.is_ok());
             });
-            assert!(rx.recv_timeout(Duration::from_secs(8)).is_ok(), "queue thread must not wedge on backend panic");
+            let ok = rx.recv_timeout(Duration::from_secs(8)).expect("queue thread must not wedge on backend panic");
+            assert!(ok, "serve() must catch backend panics internally instead of unwinding");
         }
 
         #[test]

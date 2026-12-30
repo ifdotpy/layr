@@ -27,7 +27,7 @@ Evolve the existing HTTP protocol in place as **Layr v2.2** — zero new HTTP en
 ### 2. Incremental Metadata & History Negotiation (`have` / `common` + Sidecar Cursor)
 
 - `GET /v2/projects/{project}/meta` accepts up to 96 exponentially sampled `have=<oid,...>` commit OIDs, computes a canonical `ETag` (invariant to `cache_entries.last_used_at` and `common`), returns `304 Not Modified` on match, and otherwise trims `common` + ancestors from `commits` while returning `common`.
-- Clients persist a local sidecar `SyncCursor` keyed by `(remote, url)` and hashed over `(url, caches_mode, allowed_layers, unlocked layer key IDs, sorted local refs)`. Any local mutation or scope change invalidates the cursor automatically; lazy repos never use cursors.
+- Clients persist a local sidecar `SyncCursor` keyed by `(remote, url)` and hashed over `(url, caches_mode, allowed_layers, unlocked layer key IDs, sorted local refs, sorted local cache_entries)`. Any local mutation or scope change invalidates the cursor automatically; lazy repos never use cursors.
 - `POST /v2/projects/{project}/push` verifies external parents of delta commits are reachable on the server (`409 Conflict` triggers an automatic one-shot full-push retry).
 
 ### 3. Binary ID Lists (`LID1`), Bitmasks, `LBP1` Kind-3 & Bounded HTTP `zstd`

@@ -5,7 +5,7 @@ use layr_core::Repo;
 use layr_run::Job;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -57,7 +57,7 @@ impl Control {
 }
 
 fn launch(ctx: &CliCtx, opts: &UnifiedRunOptions) -> Result<Value> {
-    let mut cmd = Command::new(std::env::current_exe()?);
+    let mut cmd = layr_objects::fsutil::user_exec_cmd(std::env::current_exe()?);
     cmd.arg("--home")
         .arg(&ctx.home)
         .arg("-p")

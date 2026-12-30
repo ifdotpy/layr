@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 pub mod config;
 pub mod conflict;
 pub mod db;

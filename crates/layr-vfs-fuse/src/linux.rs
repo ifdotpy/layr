@@ -1220,8 +1220,8 @@ fn reap_child_bounded(mut child: std::process::Child) {
 }
 
 fn run_cmd_bounded(bin: &str, args: &[&OsStr], timeout: Duration) -> Result<(), String> {
-    use std::process::{Command, Stdio};
-    let mut child = Command::new(bin)
+    use std::process::Stdio;
+    let mut child = layr_objects::fsutil::local_tool_cmd(bin)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

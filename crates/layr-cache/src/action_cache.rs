@@ -1079,7 +1079,7 @@ fn preprocess(
     mode: &str,
     trace: bool,
 ) -> Option<(std::process::Output, String)> {
-    let mut cmd = Command::new(compiler);
+    let mut cmd = layr_objects::fsutil::user_exec_cmd(compiler);
     cmd.current_dir(&ctx.cwd).arg("-E");
     ActionExecCtx::apply_env(&mut cmd, &ctx.env);
     if trace {
@@ -1514,7 +1514,7 @@ fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
 // (File BLAKE3 stat-cached hashing lives in `crate::digest_cache`.)
 
 fn probe_compiler_version_live(compiler: &str, cwd: &Path, env: &BTreeMap<String, String>) -> Option<String> {
-    let mut cmd = Command::new(compiler);
+    let mut cmd = layr_objects::fsutil::user_exec_cmd(compiler);
     cmd.current_dir(cwd).arg("--version");
     ActionExecCtx::apply_env(&mut cmd, env);
     let out = cmd.output().ok()?;

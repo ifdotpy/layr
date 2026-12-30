@@ -1,4 +1,5 @@
 #![cfg(unix)]
+#![allow(clippy::disallowed_methods)]
 // # ci: macos overlayfs
 use layr_core::{CommitOptions, Repo};
 use layr_objects::{GitObjKind, GitOid, git_hash};

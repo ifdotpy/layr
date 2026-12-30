@@ -23,7 +23,7 @@ Architectural rationale and rejected alternatives are recorded in [ADR-0008](adr
   - If `x-layr-proto` starts with `2.` and is not `2.0`, the client enables v2.2 features (`LID1`, `LBP1` Kind 3, request/response `zstd`, `LBP1` action bundles).
   - If `x-layr-proto` is absent or `2.0`, the client restricts requests to v2.0 formats (JSON `/has` and `/batch-get`, Kind-1/2 `LBP1`, uncompressed requests, raw action PUTs).
 - **Backward Compatibility & Automatic Downgrade:**
-  - Every v2.2 request degrades cleanly against a v2.0 server: if a v2.2-formatted request (`LID1`, `Content-Encoding: zstd`, Kind-3 `LBP1`, or `LBP1` action PUT) receives `400 Bad Request` or `415 Unsupported Media Type`, the client pins that `PeerClient` instance to v2.0 and immediately retries using the v2.0 encoding.
+  - Every v2.2 request degrades cleanly against a v2.0 server: if a v2.2-formatted request (`LID1`, `Content-Encoding: zstd`, Kind-3 `LBP1`, or `LBP1` action PUT) receives `400 Bad Request` or `415 Unsupported Media Type`, the client pins that `PeerClient` instance to v2.0 and immediately retries using the v2.0 encoding (for `batch-put`, falling back to single-object `PUT`s for the remainder of that push).
   - A v2.2 server accepts every valid v2.0 request unchanged (JSON `/objects/has` and `/objects/batch-get`, Kind-1/2 `/objects/batch-put`, raw `/action/{key}`, `/meta` without `have` or `Accept-Encoding: zstd`).
 
 ---
@@ -37,8 +37,8 @@ All endpoints except `GET /v2/health`, `GET /metrics`, and `POST /v2/pair` requi
 | Header | Description |
 | --- | --- |
 | `x-layr-peer` | Sender's cryptographic peer ID |
-| `x-layr-ts` | Unix timestamp in seconds (skew-checked) |
-| `x-layr-sig` | Base64 Ed25519 signature over `METHOD\nPATH_AND_QUERY\nTS\nBLAKE3_HEX(WIRE_BODY)` |
+| `x-layr-ts` | Unix timestamp in seconds (trimmed; skew-checked within `MAX_CLOCK_SKEW_SECS = 300`) |
+| `x-layr-sig` | Base64 Ed25519 signature over `layr:v2:req\nMETHOD\nPATH_AND_QUERY\nTS\nBLAKE3_HEX(WIRE_BODY)` (uppercase `METHOD`, trimmed `TS`) |
 | `authorization` | Optional `Bearer <token>` (for `layr-cloud` gateways) |
 
 **Wire-body signing rule:** The signature covers the exact bytes transmitted on the HTTP wire (i.e., compressed bytes when `Content-Encoding: zstd` is present), so authentication succeeds or fails **before** decompression or parsing.
@@ -127,11 +127,13 @@ Item[i]: kind (u8) | id_len (u8) | id_ascii (id_len B) | data_len (u32 BE) | dat
 
 | Endpoint | Request `Content-Encoding: zstd` | Response `Content-Encoding: zstd` |
 | --- | --- | --- |
-| `GET /v2/projects/{p}/meta` | n/a | Yes (if client sends `Accept-Encoding: zstd` and compressed < raw) |
-| `POST /v2/projects/{p}/push` | Yes (v2.2, `>= 256 B` and gainful) | Optional |
-| `POST /v2/objects/has` | JSON only (`LID1` is already compact) | JSON only (bitmask is already compact) |
-| `POST /v2/objects/batch-get` | No (`LID1` is binary IDs) | **Only when response contains Kind-3 Git frames** (never double-compresses Kind-1/2) |
-| `POST /v2/objects/batch-put` | **Only when request contains Kind-3 Git frames** | No |
+| `GET /v2/projects/{p}/meta` | n/a | Yes (if client sends `Accept-Encoding: zstd`, raw `>= 256 B`, and compressed < raw) |
+| `POST /v2/projects/{p}/push` | Yes (v2.2, `>= 256 B` and gainful) | No (uncompressed JSON response) |
+| `POST /v2/projects/{p}/run` | Yes (v2.2, `>= 256 B` and gainful) | No (uncompressed JSON response) |
+| `POST /v2/admin/{gc,prune}` | Yes (v2.2, `>= 256 B` and gainful) | No (uncompressed JSON response) |
+| `POST /v2/objects/has` | Accepted on JSON and `LID1` (clients send uncompressed `LID1`) | JSON only (`>= 256 B`; bitmask is already compact) |
+| `POST /v2/objects/batch-get` | Accepted on JSON and `LID1` (`LID1` is binary IDs) | **Only when response contains Kind-3 Git frames** (never double-compresses Kind-1/2) |
+| `POST /v2/objects/batch-put` | **Only when request contains Kind-3 Git frames** (Kind-1 blobs partitioned into separate uncompressed batches) | No |
 | `GET/PUT /v2/projects/{p}/action/{k}` | No (`LBP1` holds pre-compressed `RAW1`/`CHK1` frames) | No |
 
 ---
@@ -151,8 +153,8 @@ Item[i]: kind (u8) | id_len (u8) | id_ascii (id_len B) | data_len (u32 BE) | dat
 Query parameters:
 - `layers=<csv>` — requested layer names (or `*`), intersected with the authenticated peer's `layer:<name>` capabilities.
 - `include_caches=0|1` — whether to include `cache_entries`.
-- `have=<csv>` — up to **96** commit OIDs held locally by the client, selected via exponential skip-list sampling (`depth = 0, 1, 2, 4, 8, ...`) across ref-reachable local commit heads sorted by descending timestamp.
-- `since_ts=<i64>` — legacy v2.0 compatibility filter (applied only when `have` is absent).
+- `have=<csv>` — up to **96** commit OIDs held locally by the client (omitting locked encrypted layers and lazy repos): Pass 1 emits distinct ref tips prioritized by `refs/heads/main`, other local refs, then `refs/remotes/*` (descending timestamp); Pass 2 walks first-parent chains with exponential skip-list sampling (`depth = 1, 2, 4, 8, ...`) strictly within known local commits.
+- `since_ts=<i64>` — legacy v2.0 compatibility filter across commits, caches, changes, and attachments (applied only when `have` is absent; ETag reflects the filtered representation).
 
 Behavior:
 1. Server computes the **canonical ETag** `ETag: "m-<32-hex-blake3>"` over the full authorized snapshot with `common = []`, `cache_entries[*].last_used_at = 0`, and `cache_entries` sorted deterministically by `(commit_oid, cache_name, os, arch, toolchain, tree_id, created_at)` so read-only cache hits never churn the ETag.
@@ -162,18 +164,18 @@ Behavior:
 
 #### Client Sidecar Sync Cursor
 
-Clients persist `<project_dir>/sync_cursors/<16-hex-hash(remote\0url)>.json`:
+Clients persist `<project_dir>/sync_cursors/<16-hex-blake3(remote\0url)>.json`:
 
 ```json
 { "etag": "\"m-...\"", "state_hash": "<32-hex>", "full_at": 1767091200, "fetch_only": false }
 ```
 
-`state_hash` hashes `(remote_url, caches_mode, allowed_layers, sorted unlocked layer key_ids, sorted local refs, sorted local cache_entries)` and invalidates automatically if an eager cache entry's tree is absent from the local pool. Switching between `pull` and `pull --fetch-only` preserves `have` negotiation (avoiding redundant full-metadata downloads), while omitting `If-None-Match` when transitioning from `fetch_only: true` to a full `pull` so local `refs/heads/*` still fast-forward. Any local ref change (commit, undo, rebase), cache prune/GC, cache-mode switch (`on-demand` -> `--caches`), layer-filter change, or newly unlocked layer key automatically invalidates the cursor and triggers a full sync. Cursors are saved only after a complete pull (zero missing objects), lazy repos never store/use a cursor, and cursors force a full reconciliation at least every 24 hours (`CURSOR_FULL_SYNC_SECS = 86400`).
+`state_hash` hashes `(remote_url, caches_mode, allowed_layers, sorted unlocked layer key_ids, sorted local refs, sorted local cache_entries)` and invalidates automatically if an eager cache entry's tree is absent from the local pool. Switching between `pull` and `pull --fetch-only` preserves `have` negotiation (avoiding redundant full-metadata downloads), while sending `If-None-Match` only when the saved cursor's `fetch_only` mode matches the current command so neither local `refs/heads/*` fast-forwards nor `refs/remotes/<remote>/*` tracking-ref updates are ever skipped by a `304`. Any local ref change (commit, undo, rebase), cache prune/GC, cache-mode switch (`on-demand` -> `--caches`), layer-filter change, or newly unlocked layer key automatically invalidates the cursor and triggers hydration of newly unlocked layer commits. Cursors are saved only after a complete pull (zero missing objects), lazy repos never store/use a cursor, and cursors force a full reconciliation at least every 24 hours (`CURSOR_FULL_SYNC_SECS = 86400`).
 
 #### `POST /v2/projects/{project}/push`
 
 - Accepts `ProjectPushRequest` (optionally `Content-Encoding: zstd`, optional `delta: true` flag when trimmed against `common`).
-- **Delta push parent check:** When `delta == true`, before applying metadata the server verifies that every commit parent referenced by `req.commits` not included in `req.commits` itself is reachable from the server's refs and present in the server's object pool. If a concurrent ref deletion + GC removed that parent, the server returns **`409 Conflict`**; the client automatically retries once with a full push (`common = []`, `delta = false`). Full pushes and v2.0 clients (`delta = false`) are never blocked by shallow/external parents.
+- **Delta push parent check:** When `delta == true`, before applying metadata the server verifies that every commit parent referenced by `req.commits` and every non-tag `req.refs` target not included in `req.commits` itself is reachable from the server's refs and present in the server's object pool. If a concurrent ref deletion + GC removed that parent, the server returns **`409 Conflict`**; the client automatically retries once with a full push (`common = []`, `delta = false`). Full pushes and v2.0 clients (`delta = false`) are never blocked by shallow/external parents.
 - **Atomic `--expect` CAS:** When `expected_main_oid` is set, `refs/heads/main` is checked inside the SQLite write transaction (`409 Conflict` on mismatch).
 - Enforces layer visibility immutability, signed key-rotation proofs, zero-leak `LYRE1` checks, fast-forward/refusal rules, and protected-ref check/approval gates.
 
@@ -227,7 +229,7 @@ Clients persist `<project_dir>/sync_cursors/<16-hex-hash(remote\0url)>.json`:
 
 ### 5.4 Zero-Knowledge S3 Conditional Metadata Merge (`s3://`)
 
-S3 object uploads are content-addressed and idempotent. To prevent lost updates when concurrent peers push metadata (`projects/{project}/meta.json`), `sync_push` reads the remote `ETag` and writes merged metadata conditionally using `If-Match: <etag>` (or `If-None-Match: *` when creating), retrying the read-merge-write loop up to 4 times on `412 Precondition Failed` or `409 Conflict` (supported across both native SigV4 and custom HTTP S3 endpoints; unconditional uploads always fail closed on `409`/`412`).
+S3 object uploads are content-addressed and idempotent. To prevent lost updates when concurrent peers push metadata (`projects/{project}/meta.json`), `sync_push` requires an `ETag` validator for existing metadata (failing closed if absent) and writes ancestry-aware merged metadata (never rewinding a concurrently advanced remote branch) conditionally using `If-Match: <etag>` (or `If-None-Match: *` when creating), retrying up to 4 times on `412 Precondition Failed` or `409 Conflict` across native SigV4, custom HTTP S3, AWS CLI (`s3api put-object`), and locked `s3+file://` local directories; unconditional uploads always fail closed on `409`/`412`.
 
 ### 5.5 Incremental Canonical Git Fetches (`git://`)
 
@@ -246,9 +248,10 @@ All protocol operations increment deterministic counters in `layr_objects::cost:
 
 | Counter | Measures |
 | --- | --- |
-| `NetRequests` | HTTP requests sent by `PeerClient` |
+| `NetRequests` | Network requests across all `MeteredHttpClient` transports (Peer, S3, OCI, Release — including redirect hops) and audited network subprocesses (`git`, `aws`) |
 | `NetBytesSent` | Request path+query and wire body bytes sent |
-| `NetBytesReceived` | Wire response body bytes received (pre-decompression) |
+| `NetBytesReceived` | Wire response body bytes received (pre-decompression, including drained acks) |
+| `NetObjectsSent` | Objects uploaded via batch or single-object transfers |
 | `NetObjectsReceived` | Objects received via batch or single-object fetches |
 | `ObjectBytesHashed` | Bytes hashed via BLAKE3 / Git SHA-1 |
 | `ObjectBytesTranscoded` | Bytes compressed or decompressed via zstd / Git pack encoding |
@@ -259,8 +262,8 @@ All protocol operations increment deterministic counters in `layr_objects::cost:
 | Operation | Wire Bytes | HTTP Requests | Local Object Reads |
 | --- | --- | --- | --- |
 | Idle peer pull (`304`) | `O(1)` (`0` body) | `1` | `0` |
-| Incremental `k`-commit pull | `O(changed paths)` (zstd) | `O(1 + ceil(objs/1024))` | `O(changed trees)` |
+| Incremental `k`-commit pull | `O(changed paths)` (zstd) | `O(1 + D + ceil(objs/1024))` (`D` = tree depth) | `O(changed trees)` |
 | Small 1-line peer push (`<= 64` objs) | `O(changed paths)` (zstd) | `2–3` | `O(changed trees)` |
-| On-demand cache fork (cold) | `O(unique cache chunks)` | `O(ceil(objs/512))` | `O(unique cache objs)` |
+| On-demand cache fork (cold) | `O(unique cache chunks)` | `O(D + ceil(roots/2048) + ceil(chunks/256))` | `O(unique cache objs)` |
 | Action cache hit (`layr-cc`) | `O(compressed artifact)` | `1` | `1` (server raw frame) |
 | Incremental `git://` pull | `O(Git pack delta)` | `1` Git negotiation | `O(new objects)` |

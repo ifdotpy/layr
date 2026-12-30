@@ -171,14 +171,14 @@ impl ReadThroughCascade {
     }
 
     fn release_inflight(&self, owned: &[(ObjectId, Arc<InflightSlot>)], res: &HashMap<ObjectId, Vec<u8>>) {
-        {
-            let mut g = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            for (id, _) in owned {
-                g.remove(id);
-            }
+        // Notify existing waiters before removing the slot so overlapping callers cannot
+        // claim the same object and trigger a duplicate fetch during handoff.
+        for (id, slot) in owned {
+            slot.finish(res.get(id).cloned());
         }
-        for (id, s) in owned {
-            s.finish(res.get(id).cloned());
+        let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, _) in owned {
+            guard.remove(id);
         }
     }
 }

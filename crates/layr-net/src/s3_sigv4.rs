@@ -12,7 +12,8 @@ use crate::http_client::{MeteredHttpClient, MeteredResponse};
 use anyhow::{Result, bail};
 use http::{Method, StatusCode};
 use jiff::Timestamp;
-use layr_objects::cost::NetOp;
+use layr_objects::cost::{NetOp, net_op};
+use layr_objects::fsutil::sha256_hex;
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -37,7 +38,7 @@ impl SigV4S3Client {
     /// Attempt to construct a native SigV4 S3 client using ambient AWS credentials.
     /// Returns `None` if no AWS credentials can be resolved (callers fall back to `aws` CLI).
     pub fn try_from_env(bucket: &str, custom_endpoint: Option<&str>) -> Option<Self> {
-        let creds = resolve_aws_credentials()?;
+        let creds = resolve_aws_credentials(custom_endpoint)?;
         let endpoint = custom_endpoint
             .map(str::to_string)
             .or_else(|| std::env::var("AWS_ENDPOINT_URL_S3").ok())
@@ -149,23 +150,28 @@ impl SigV4S3Client {
     }
 
     pub async fn head_object(&self, key: &str) -> Result<bool> {
-        let resp = self.send_signed(NetOp::new("s3/head"), Method::HEAD, key, Vec::new(), &[]).await?;
-        if resp.status() == StatusCode::NOT_FOUND {
+        let resp = self.send_signed(net_op::s3::HEAD, Method::HEAD, key, Vec::new(), &[]).await?;
+        let status = resp.status();
+        resp.drain_body().await;
+        if status == StatusCode::NOT_FOUND {
             return Ok(false);
         }
-        if resp.status().is_success() {
+        if status.is_success() {
             return Ok(true);
         }
-        bail!("S3 HEAD s3://{}/{} failed ({})", self.bucket, key, resp.status());
+        bail!("S3 HEAD s3://{}/{} failed ({status})", self.bucket, key);
     }
 
     pub async fn get_object_with_etag(&self, key: &str) -> Result<Option<(Vec<u8>, Option<String>)>> {
-        let resp = self.send_signed(NetOp::new("s3/get"), Method::GET, key, Vec::new(), &[]).await?;
+        let resp = self.send_signed(net_op::s3::GET, Method::GET, key, Vec::new(), &[]).await?;
         if resp.status() == StatusCode::NOT_FOUND {
+            resp.drain_body().await;
             return Ok(None);
         }
         if !resp.status().is_success() {
-            bail!("S3 GET s3://{}/{} failed ({})", self.bucket, key, resp.status());
+            let status = resp.status();
+            resp.drain_body().await;
+            bail!("S3 GET s3://{}/{} failed ({status})", self.bucket, key);
         }
         let etag = resp.header("etag").map(str::to_string);
         Ok(Some((resp.bytes().await?, etag)))
@@ -178,8 +184,9 @@ impl SigV4S3Client {
             Some(e) => &[("if-match", e)][..],
             None => &[],
         };
-        let resp = self.send_signed(NetOp::new("s3/put"), Method::PUT, key, bytes, extra).await?;
+        let resp = self.send_signed(net_op::s3::PUT, Method::PUT, key, bytes, extra).await?;
         if cond.is_some() && matches!(resp.status(), StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT) {
+            resp.drain_body().await;
             return Ok(false);
         }
         if !resp.status().is_success() {
@@ -191,16 +198,22 @@ impl SigV4S3Client {
                 resp.text().await.unwrap_or_default().chars().take(200).collect::<String>()
             );
         }
+        resp.drain_body().await;
         Ok(true)
     }
 }
 
-fn resolve_aws_credentials() -> Option<AwsCredentials> {
+fn resolve_aws_credentials(custom_endpoint: Option<&str>) -> Option<AwsCredentials> {
     let env = |k| std::env::var(k).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     if let (Some(access_key_id), Some(secret_access_key)) = (env("AWS_ACCESS_KEY_ID"), env("AWS_SECRET_ACCESS_KEY")) {
         return Some(AwsCredentials { access_key_id, secret_access_key, session_token: env("AWS_SESSION_TOKEN") });
     }
-    let out = crate::remote::run_aws(&["configure", "export-credentials", "--format", "env-no-export"], &[]).ok()?;
+    // Custom HTTP S3 endpoints without explicit AWS env/profile use bearer or unauthenticated HTTP;
+    // avoid probing `aws configure export-credentials` (and ambient IMDS) on loopback/custom servers.
+    if custom_endpoint.is_some() && env("AWS_PROFILE").is_none() {
+        return None;
+    }
+    let out = crate::remote::run_aws_local(&["configure", "export-credentials", "--format", "env-no-export"], &[]).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -225,15 +238,11 @@ fn resolve_aws_region() -> String {
         .into_iter()
         .find_map(|k| std::env::var(k).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
         .or_else(|| {
-            let o = crate::remote::run_aws(&["configure", "get", "region"], &[]).ok().filter(|o| o.status.success())?;
+            let o = crate::remote::run_aws_local(&["configure", "get", "region"], &[]).ok().filter(|o| o.status.success())?;
             let r = String::from_utf8_lossy(&o.stdout).trim().to_string();
             (!r.is_empty()).then_some(r)
         })
         .unwrap_or_else(|| "us-east-1".into())
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    hex::encode(Sha256::digest(data))
 }
 
 /// Pure-Rust RFC 2104 HMAC-SHA256 using `sha2::Sha256` (zero extra crate dependencies).

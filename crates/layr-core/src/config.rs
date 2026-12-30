@@ -568,7 +568,7 @@ fn git_global_identity() -> BTreeMap<String, String> {
     if let Some(fast) = try_git_global_identity_fast() {
         return fast;
     }
-    let out = std::process::Command::new("git")
+    let out = crate::git::clean_git_cmd()
         .args(["config", "--global", "-z", "--get-regexp", r"^user\.(name|email)$"])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

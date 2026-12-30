@@ -46,7 +46,6 @@ mod imp {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
@@ -273,7 +272,7 @@ mod imp {
         if args.is_empty() {
             return 1;
         }
-        Command::new(&args[0]).args(&args[1..]).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
+        layr_objects::fsutil::user_exec_cmd(&args[0]).args(&args[1..]).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
     }
 
     /// Connect to the local compiler socket only after verifying the socket is owned by the current
@@ -398,7 +397,6 @@ mod tests {
     use layr_cache::ActionCache;
     use layr_core::Repo;
     use std::fs;
-    use std::process::Command;
 
     #[test]
     fn cc_socket_includes_the_layr_release() {
@@ -423,7 +421,7 @@ mod tests {
     fn cc_daemon_uds_roundtrip_miss_store_and_direct_hit() {
         let Some(real_cc) = ["clang", "cc", "gcc"]
             .into_iter()
-            .find(|c| Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false))
+            .find(|c| std::process::Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false))
         else {
             return;
         };

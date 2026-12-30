@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 //! `layr-node`: Cluster node runtime for:
 //! - Phase 1: Instant `<100ms` CoW mounts (`EROFS + NBD + overlayfs`, writable 64 KiB block-CoW
 //!   `ext4` for `PGDATA`, and 32-byte `freeze` handoff)

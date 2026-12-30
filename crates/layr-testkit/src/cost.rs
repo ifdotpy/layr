@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::ops::Deref;
 use std::path::Path;
@@ -30,12 +30,16 @@ mod sealed {
 pub struct MeasuredCost {
     snap: CostSnapshot,
     net_ops: BTreeSet<String>,
+    net_op_counts: BTreeMap<String, u64>,
     audit_id: Option<u64>,
 }
 
 impl MeasuredCost {
     pub fn net_ops(&self) -> &BTreeSet<String> {
         &self.net_ops
+    }
+    pub fn net_op_count(&self, op: &str) -> u64 {
+        self.net_op_counts.get(op).copied().unwrap_or(0)
     }
 }
 
@@ -268,7 +272,13 @@ pub fn contract(f: impl FnOnce(&crate::Sandbox)) {
     );
 }
 
-pub(crate) fn record_measured(snap: CostSnapshot, net_ops: BTreeSet<String>, top_cmd: &str, eligible: bool) -> MeasuredCost {
+pub(crate) fn record_measured(
+    snap: CostSnapshot,
+    net_ops: BTreeSet<String>,
+    net_op_counts: BTreeMap<String, u64>,
+    top_cmd: &str,
+    eligible: bool,
+) -> MeasuredCost {
     let audit_id = if eligible && snap.get(Cost::CliInvocations) >= 1 && !top_cmd.is_empty() {
         COST_AUDIT.with(|a| {
             let mut s = a.borrow_mut();
@@ -282,7 +292,7 @@ pub(crate) fn record_measured(snap: CostSnapshot, net_ops: BTreeSet<String>, top
     } else {
         None
     };
-    MeasuredCost { snap, net_ops, audit_id }
+    MeasuredCost { snap, net_ops, net_op_counts, audit_id }
 }
 
 /// Validate all cost bounds (panicking on violation) and, when at least one bound is
@@ -295,7 +305,7 @@ pub fn check_and_record_cost<T: CostAssertionArg>(arg: &T, checks: &[(Cost, Cost
     for &(cost, op, want) in checks {
         if op.is_non_vacuous(cost, want) {
             has_real_bound = true;
-            if cost == Cost::NetRequests {
+            if cost == Cost::NetRequests && matches!(op, CostOp::Eq | CostOp::Le | CostOp::Lt) {
                 has_net_req = true;
             }
             if matches!(cost, Cost::NetBytesSent | Cost::NetBytesReceived | Cost::NetObjectsSent | Cost::NetObjectsReceived) {
@@ -555,9 +565,9 @@ mod tests {
         let zero_const: u64 = 0;
 
         begin_cost_audit();
-        let m_trust = record_measured(CostSnapshot(raw_map.clone()), BTreeSet::new(), "trust", true);
-        let m_sys = record_measured(CostSnapshot(raw_map.clone()), BTreeSet::new(), "sys", true);
-        let m_trust2 = record_measured(CostSnapshot(raw_map.clone()), BTreeSet::new(), "trust", true);
+        let m_trust = record_measured(CostSnapshot(raw_map.clone()), BTreeSet::new(), BTreeMap::new(), "trust", true);
+        let m_sys = record_measured(CostSnapshot(raw_map.clone()), BTreeSet::new(), BTreeMap::new(), "sys", true);
+        let m_trust2 = record_measured(CostSnapshot(raw_map.clone()), BTreeSet::new(), BTreeMap::new(), "trust", true);
 
         // 1. Default and fabricated-identical CostSnapshots have no audit ID -> NOT credited
         let fake = CostSnapshot::default();
@@ -578,8 +588,8 @@ mod tests {
 
         // 4. Unique measurement identity: identical counters for `trust` and `sys` credit ONLY `trust` when asserting `m_trust`!
         begin_cost_audit();
-        let m_trust = record_measured(CostSnapshot(raw_map.clone()), BTreeSet::new(), "trust", true);
-        let _m_sys_identical = record_measured(CostSnapshot(raw_map.clone()), BTreeSet::new(), "sys", true);
+        let m_trust = record_measured(CostSnapshot(raw_map.clone()), BTreeSet::new(), BTreeMap::new(), "trust", true);
+        let _m_sys_identical = record_measured(CostSnapshot(raw_map.clone()), BTreeSet::new(), BTreeMap::new(), "sys", true);
         assert_cost!(m_trust, { DbOpens <= 10 });
         let verified = finish_cost_audit();
         assert!(verified.contains("trust"));
@@ -589,15 +599,26 @@ mod tests {
         let foreign_map = raw_map.clone();
         let foreign = std::thread::spawn(move || {
             begin_cost_audit();
-            let m = record_measured(CostSnapshot(foreign_map), BTreeSet::new(), "why", true);
+            let m = record_measured(CostSnapshot(foreign_map), BTreeSet::new(), BTreeMap::new(), "why", true);
             let _ = finish_cost_audit();
             m
         })
         .join()
         .unwrap();
         begin_cost_audit();
-        let _local = record_measured(CostSnapshot(raw_map), BTreeSet::new(), "trust", true);
+        let _local = record_measured(CostSnapshot(raw_map), BTreeSet::new(), BTreeMap::new(), "trust", true);
         assert_cost!(foreign, { DbOpens <= 10 });
         assert!(finish_cost_audit().is_empty(), "cross-thread MeasuredCost must never collide with local audit IDs");
+
+        // 6. Net contract requires an upper bound (==, <=, <) on NetRequests; >= 1 alone must not credit.
+        let mut net_map = BTreeMap::new();
+        net_map.insert(Cost::CliInvocations, 1);
+        net_map.insert(Cost::NetRequests, 2);
+        net_map.insert(Cost::NetBytesSent, 64);
+        let ops: BTreeSet<String> = ["git/fetch".to_string()].into_iter().collect();
+        begin_cost_audit();
+        let m_net = record_measured(CostSnapshot(net_map), ops, BTreeMap::new(), "pull", true);
+        assert_cost!(m_net, { NetRequests >= 1, NetBytesSent >= 1 });
+        assert!(finish_net_cost_audit().is_empty(), "unbounded NetRequests >= 1 must not satisfy net_contract");
     }
 }

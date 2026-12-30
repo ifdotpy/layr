@@ -1637,7 +1637,7 @@ fn collect_cache_tree_oids(
 }
 
 fn cache_tree_objects_complete(pool: &ObjectPool, id: &ObjectId, seen: &mut HashSet<ObjectId>) -> bool {
-    walk_cache_tree(pool, id, seen, true, &mut |sub, is_dir, seen| is_dir || pool.collect_blob_closure(sub, seen).is_ok())
+    walk_cache_tree(pool, id, seen, true, &mut |sub, is_dir, seen| is_dir || pool.verify_blob_closure(sub, seen).is_ok())
 }
 
 fn collect_debug_snapshot_blobs(dir: &Path, pool: &ObjectPool, live_blobs: &mut HashSet<ObjectId>) -> bool {

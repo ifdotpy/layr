@@ -49,10 +49,15 @@ impl WireObject {
             Self::Git(o) => format!("objects/git/{}/{}", o.bucket(), o.to_hex()),
         }
     }
+    pub(crate) fn is_git(self) -> bool {
+        matches!(self, Self::Git(..))
+    }
     fn load(self, pool: &ObjectPool, git_raw: bool) -> Result<Option<(u8, Vec<u8>)>> {
         match self {
             Self::Blob(id, _) => pool.has_blob(&id).then(|| Ok((BATCH_KIND_BLOB, pool.get_blob_raw_frame(&id)?))).transpose(),
-            Self::Git(o) if !pool.has_git(&o) => Ok(None),
+            Self::Git(o) if !pool.has_git(&o) => {
+                bail!("cannot push incomplete repository: missing local Git object {o}")
+            }
             Self::Git(o) if git_raw => pool.get_git_object(&o).map(|(k, b)| Some((BATCH_KIND_GIT_RAW, encode_git_raw(k, &b)))),
             Self::Git(o) => pool.get_git_raw(&o).map(|r| Some((BATCH_KIND_GIT, r))),
         }
@@ -207,7 +212,7 @@ pub(crate) fn read_batch_get_frames(pool: &ObjectPool, req_b: &[ObjectId], req_g
         false
     };
     let (mut bb, mut gb, mut capped) = (0, 0, false);
-    for ch in req_b.chunks(32) {
+    for ch in req_b.chunks(16) {
         if fill(
             ch.par_iter()
                 .map(|&id| (id.to_hex(), BATCH_KIND_BLOB, pool.get_blob_raw_frame(&id).ok().map(|f| (BATCH_KIND_BLOB, f))))
@@ -220,7 +225,7 @@ pub(crate) fn read_batch_get_frames(pool: &ObjectPool, req_b: &[ObjectId], req_g
         }
     }
     let gcap = if lid1 { MAX_BATCH_GET_GIT_RAW_BYTES } else { MAX_BATCH_GET_BYTES };
-    for ch in if capped { &[][..] } else { req_g }.chunks(64) {
+    for ch in if capped { &[][..] } else { req_g }.chunks(16) {
         let v = ch
             .par_iter()
             .map(|&o| {
@@ -432,8 +437,12 @@ fn diff_git_tree_local(
 }
 
 fn expand_blob(pool: &ObjectPool, id: &ObjectId, priv_: bool, strict: bool, out: &mut BTreeMap<ObjectId, bool>) -> Result<()> {
-    if !strict && !pool.has_blob(id) {
-        return Ok(());
+    if !pool.has_blob(id) {
+        if !strict {
+            return Ok(());
+        }
+        // Lazy repos with a ReadThroughCascade hydrate private blobs on demand before closure walk.
+        let _ = pool.ensure_blobs(&[*id]);
     }
     let mut cl = HashSet::new();
     let res = pool.collect_blob_closure(id, &mut cl);
@@ -630,28 +639,31 @@ async fn load_put_batches(
     git_raw: bool,
 ) -> Result<(Vec<(Vec<WireObject>, Vec<BatchFrame>)>, Vec<WireObject>)> {
     run_blocking("load_put_batches", move || {
-        let loaded: Vec<_> = objects
-            .into_par_iter()
-            .filter_map(|obj| {
-                obj.load(&pool, git_raw)
-                    .map(|opt| opt.map(|(k, f)| (obj, (f.len() <= BATCH_PUT_SINGLE_ITEM_LIMIT).then_some((k, f)))))
-                    .transpose()
-            })
-            .collect::<Result<_>>()?;
+        // Load in small sub-waves so large binary objects never inflate RAM past ~BATCH_PUT_MAX_BYTES.
         let (mut batches, mut objs, mut frames, mut bytes, mut over) = (Vec::new(), Vec::new(), Vec::new(), 0, Vec::new());
-        for (obj, item) in loaded {
-            let Some((k, f)) = item else {
-                over.push(obj);
-                continue;
-            };
-            let sz = 70 + f.len();
-            if !objs.is_empty() && (objs.len() >= BATCH_PUT_MAX_ITEMS || bytes + sz > BATCH_PUT_MAX_BYTES) {
-                batches.push((std::mem::take(&mut objs), std::mem::take(&mut frames)));
-                bytes = 0;
+        for wave in objects.chunks(16) {
+            let loaded: Vec<_> = wave
+                .par_iter()
+                .filter_map(|&obj| {
+                    obj.load(&pool, git_raw)
+                        .map(|opt| opt.map(|(k, f)| (obj, (f.len() <= BATCH_PUT_SINGLE_ITEM_LIMIT).then_some((k, f)))))
+                        .transpose()
+                })
+                .collect::<Result<_>>()?;
+            for (obj, item) in loaded {
+                let Some((k, f)) = item else {
+                    over.push(obj);
+                    continue;
+                };
+                let sz = 70 + f.len();
+                if !objs.is_empty() && (objs.len() >= BATCH_PUT_MAX_ITEMS || bytes + sz > BATCH_PUT_MAX_BYTES) {
+                    batches.push((std::mem::take(&mut objs), std::mem::take(&mut frames)));
+                    bytes = 0;
+                }
+                bytes += sz;
+                objs.push(obj);
+                frames.push((k, obj.hex(), f));
             }
-            bytes += sz;
-            objs.push(obj);
-            frames.push((k, obj.hex(), f));
         }
         if !objs.is_empty() {
             batches.push((objs, frames));
@@ -713,10 +725,19 @@ pub(crate) async fn push_objects_peer(
     let (missing, held) = if skip { (wire_list(b, g), 0) } else { missing_on_peer(&c, &b, &g).await? };
     let (mut singles, batchable): (Vec<_>, Vec<_>) = missing.into_iter().partition(|o| matches!(o, WireObject::Blob(_, true)));
     let (git_raw, mut pushed) = (c.is_v22(), Vec::new());
-    if batchable.len() < 2 {
-        singles.extend(batchable);
-    } else {
-        let mut chunks = batchable.chunks(BATCH_PUT_MAX_ITEMS).map(<[WireObject]>::to_vec).collect::<Vec<_>>().into_iter();
+    // Partition Kind-1 pre-compressed blobs from Kind-3 raw Git objects so Kind-1 blobs are
+    // never double-compressed inside a zstd-compressed Kind-3 batch.
+    let (batch_blobs, batch_git): (Vec<_>, Vec<_>) = batchable.into_iter().partition(|o| !o.is_git());
+    let mut chunk_groups = Vec::new();
+    for group in [batch_blobs, batch_git] {
+        if group.len() < 2 {
+            singles.extend(group);
+        } else {
+            chunk_groups.extend(group.chunks(BATCH_PUT_MAX_ITEMS).map(<[WireObject]>::to_vec));
+        }
+    }
+    if !chunk_groups.is_empty() {
+        let mut chunks = chunk_groups.into_iter();
         let (mut done, mut sup) = (Vec::new(), None);
         while sup.is_none()
             && let Some(ch) = chunks.next()
@@ -944,8 +965,23 @@ pub(crate) fn pull_missing_objects_parallel(
     eager: bool,
     backend: ObjectBackend,
     hydrated: bool,
+    newly_unlocked_layers: &HashSet<String>,
 ) -> Result<TransferCount> {
     let keys = repo.all_layer_keys().unwrap_or_default();
+    let unlocked_local_commits: Vec<(String, String, String)> = if newly_unlocked_layers.is_empty() {
+        Vec::new()
+    } else {
+        repo.db
+            .read(|c| {
+                Ok(c.prepare("SELECT oid, layer, tree_id FROM commits WHERE length(oid) = 64")?
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, layer, _)| newly_unlocked_layers.contains(layer))
+            .collect()
+    };
     let ptrees: HashMap<String, GitOid> = if hydrated {
         repo.db
             .read(|c| {
@@ -989,6 +1025,7 @@ pub(crate) fn pull_missing_objects_parallel(
             priv_cs
                 .iter()
                 .flat_map(|c| [&c.oid, &c.tree_id])
+                .chain(unlocked_local_commits.iter().flat_map(|(o, _, t)| [o, t]))
                 .filter_map(|h| ObjectId::from_hex(h).ok())
                 .map(|id| (id, true))
                 .collect(),
@@ -997,8 +1034,10 @@ pub(crate) fn pull_missing_objects_parallel(
         pull.pull_blobs(
             priv_cs
                 .iter()
-                .filter_map(|c| Some((c, ObjectId::from_hex(&c.tree_id).ok()?)))
-                .flat_map(|(c, t)| private_tree_blobs(&pull.pool, &keys, &c.layer, &t))
+                .map(|c| (c.layer.as_str(), c.tree_id.as_str()))
+                .chain(unlocked_local_commits.iter().map(|(_, l, t)| (l.as_str(), t.as_str())))
+                .filter_map(|(l, t)| Some((l, ObjectId::from_hex(t).ok()?)))
+                .flat_map(|(l, t)| private_tree_blobs(&pull.pool, &keys, l, &t))
                 .map(|id| (id, true))
                 .collect(),
         )

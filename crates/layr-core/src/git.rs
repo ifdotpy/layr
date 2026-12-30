@@ -14,7 +14,8 @@ use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-pub(crate) fn clean_git_cmd() -> Command {
+pub fn clean_git_cmd() -> Command {
+    #[expect(clippy::disallowed_methods)]
     let mut cmd = Command::new("git");
     cmd.args(["-c", "core.fsmonitor=false"]);
     for (k, _) in std::env::vars_os() {
@@ -26,9 +27,17 @@ pub(crate) fn clean_git_cmd() -> Command {
 }
 
 fn git_in(git_dir: &Path) -> Command {
+    #[expect(clippy::disallowed_methods)]
     let mut cmd = Command::new("git");
     cmd.arg("--git-dir").arg(git_dir);
     cmd
+}
+
+fn git_net_cmd(git_dir: &Path, op: layr_objects::cost::NetOp, remote_url: &str) -> Command {
+    if is_network_git_url(remote_url) {
+        layr_objects::cost::record_net_subprocess(op, remote_url.len() as u64, 0);
+    }
+    git_in(git_dir)
 }
 
 fn rev_parse_oid(git_dir: &Path, spec: &str, label: &str) -> Result<GitOid> {
@@ -919,7 +928,10 @@ pub fn git_ls_remote_oid(_pool: &ObjectPool, remote_url: &str, remote_ref: &str)
 }
 
 fn git_ls_remote_oid_in_bridge(git_dir: &Path, remote_url: &str, remote_ref: &str) -> Result<Option<GitOid>> {
-    let out = git_in(git_dir).args(["ls-remote", "--refs", remote_url, remote_ref]).output().context("spawn git ls-remote")?;
+    let out = git_net_cmd(git_dir, layr_objects::cost::net_op::git::LS_REMOTE, remote_url)
+        .args(["ls-remote", "--refs", remote_url, remote_ref])
+        .output()
+        .context("spawn git ls-remote")?;
     if !out.status.success() {
         bail!("git ls-remote {remote_url} {remote_ref} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -1046,7 +1058,7 @@ pub(crate) fn push_ref(
     }
 
     if is_network_git_url(remote_url) {
-        layr_objects::cost::record_net_subprocess(layr_objects::cost::NetOp::new("git/remote"), remote_url.len() as u64, 0);
+        layr_objects::cost::record_net_subprocess(layr_objects::cost::net_op::git::PUSH, remote_url.len() as u64, 0);
     }
     let status = cmd
         .env("LC_ALL", "C")
@@ -1148,8 +1160,6 @@ pub fn git_fetch_public_with_have(
     let tmp = make_temp_git_bridge()?;
     let _guard = TempDirGuard(tmp.clone());
 
-    // Pin pool packs before exposing `alternates` to Git so GC cannot collect reused objects.
-    let pin = pool.import_pin()?;
     let mut seen = HashSet::new();
     let valid_tips: Vec<GitOid> = known_tips
         .iter()
@@ -1158,7 +1168,10 @@ pub fn git_fetch_public_with_have(
         .filter(|oid| pool.get_git_commit(oid).ok().is_some_and(|c| pool.has_git(&c.tree)))
         .take(64)
         .collect();
+    // Only hold the GC snapshot barrier during network I/O when alternates are actually exposed.
+    let mut pin = None;
     if !valid_tips.is_empty() {
+        pin = Some(pool.import_pin()?);
         write_alternates_atomic(&tmp.join("objects/info/alternates"), &format!("{}\n", pool.git_objects_dir().display()))?;
         let mut packed = String::from("# pack-refs with: peeled fully-peeled sorted\n");
         for (i, oid) in valid_tips.iter().enumerate() {
@@ -1167,10 +1180,7 @@ pub fn git_fetch_public_with_have(
         fs::write(tmp.join("packed-refs"), packed)?;
     }
 
-    if is_network_git_url(remote_url) {
-        layr_objects::cost::record_net_subprocess(layr_objects::cost::NetOp::new("git/remote"), remote_url.len() as u64, 0);
-    }
-    let out = git_in(&tmp)
+    let out = git_net_cmd(&tmp, layr_objects::cost::net_op::git::FETCH, remote_url)
         .args(["fetch", "--no-tags", remote_url, &format!("{remote_ref}:refs/tmp/fetched")])
         .output()
         .context("spawn git fetch")?;
@@ -1180,6 +1190,10 @@ pub fn git_fetch_public_with_have(
 
     let tip = rev_parse_oid(&tmp, "refs/tmp/fetched", "refs/tmp/fetched")?;
     let exclude = (!valid_tips.is_empty()).then_some("refs/layr-have/*");
+    let pin = match pin {
+        Some(p) => p,
+        None => pool.import_pin()?,
+    };
     let imported = import_git_dir_objects_inner(&tmp, pool, &[tip], exclude, Some(pin))?;
     Ok((tip, imported))
 }

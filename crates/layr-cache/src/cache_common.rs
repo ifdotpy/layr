@@ -16,7 +16,6 @@ use std::fs;
 use std::io::{self, ErrorKind, Read};
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
 /// Shared symlink hop bound across verification and floor tracing (inherited from floor walker).
 pub(crate) const MAX_SYMLINK_HOPS: usize = 32;
@@ -407,9 +406,11 @@ pub(crate) fn dep_matches_unbumpable<'a>(
     if unbumpable.is_empty() {
         return None;
     }
-    let win = cfg!(windows)
-        || old_prefix.is_some_and(|p| p.contains('\\'))
-        || (raw.len() >= 3 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':' && raw.as_bytes()[2] == b'\\');
+    let is_win_path = |p: &str| {
+        p.starts_with("\\\\")
+            || (p.len() >= 3 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':' && p.as_bytes()[2] == b'\\')
+    };
+    let win = cfg!(windows) || old_prefix.is_some_and(is_win_path) || is_win_path(raw);
     let norm_raw: Cow<'_, str> = if win { Cow::Owned(raw.replace('\\', "/")) } else { Cow::Borrowed(raw) };
     let root_p = root_prefix.trim_end_matches('/');
     let old_p = old_prefix.map(|o| o.trim_end_matches('/'));
@@ -533,7 +534,10 @@ impl ResponseFiles {
 }
 
 pub(crate) fn run_passthrough(compiler: &str, args: &[String]) -> Result<i32> {
-    let status = Command::new(compiler).args(args).status().with_context(|| format!("exec compiler '{compiler}'"))?;
+    let status = layr_objects::fsutil::user_exec_cmd(compiler)
+        .args(args)
+        .status()
+        .with_context(|| format!("exec compiler '{compiler}'"))?;
     Ok(status.code().unwrap_or(1))
 }
 

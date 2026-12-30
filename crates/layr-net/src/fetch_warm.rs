@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -54,7 +53,7 @@ pub fn stream_fetch_and_warm_cache(
         bail!("invalid cache path '{cache_path}'");
     }
     let target_dir = workspace.join(&norm_path);
-    let rev = Command::new("git").arg("-C").arg(&workspace).args(["rev-list", "--max-count=512", "HEAD"]).output()?;
+    let rev = layr_core::git::clean_git_cmd().arg("-C").arg(&workspace).args(["rev-list", "--max-count=512", "HEAD"]).output()?;
     if !rev.status.success() {
         bail!("git rev-list HEAD failed: {}", String::from_utf8_lossy(&rev.stderr).trim());
     }

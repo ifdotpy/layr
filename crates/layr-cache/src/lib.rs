@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 //! Layr v2 First-Class Build Caches (`layr-cache`, ADR-0006).
 //!
 //! Unifies:

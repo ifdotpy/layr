@@ -32,6 +32,15 @@ deny = [
   # Only the composition root can load run adapters. Core never imports a toolchain.
   { name = "layr-run-adapters", wrappers = ["layr-cli"] },
   { name = "layr-cache", wrappers = ["layr-cli", "layr-net", "layr-node", "layr-run"] },
+  # Single metered HTTP gateway: only layr-net may depend on reqwest; alternative HTTP clients are banned.
+  { name = "reqwest", wrappers = ["layr-net"] },
+  { name = "ureq" },
+  { name = "isahc" },
+  { name = "surf" },
+  { name = "awc" },
+  { name = "attohttpc" },
+  { name = "minreq" },
+  { name = "curl" },
 ]
 
 [sources]

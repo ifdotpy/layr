@@ -28,7 +28,6 @@ use std::env;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -696,7 +695,7 @@ pub fn cmd_push_branch(ctx: &CliCtx, remote: Option<String>, branch: &str, force
     if matches!(branch, "main" | "master") {
         bail!("--branch {branch} refused: publish the default branch with `layr land` and `layr push`");
     }
-    if !Command::new("git").args(["check-ref-format", "--branch", branch]).output()?.status.success() {
+    if !layr_core::git::clean_git_cmd().args(["check-ref-format", "--branch", branch]).output()?.status.success() {
         bail!("'{branch}' is not a valid Git branch name");
     }
     let (repo, line_name) = ctx.open_repo_line()?;
@@ -1443,7 +1442,7 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
         }
     }
     let ((blob_count, blob_bytes), (git_count, git_bytes)) = pool_object_stats(&ctx.home);
-    let git_ver = Command::new("git")
+    let git_ver = layr_core::git::clean_git_cmd()
         .arg("--version")
         .output()
         .ok()

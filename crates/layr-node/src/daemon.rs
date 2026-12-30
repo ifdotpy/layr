@@ -29,14 +29,12 @@ use std::fs;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "linux")]
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, UnixListener};
 
-pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+pub use layr_net::PROMETHEUS_CONTENT_TYPE;
 
 fn default_drain_timeout_secs() -> u64 {
     30
@@ -868,10 +866,10 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
 
     #[cfg(target_os = "linux")]
     {
-        let _ = Command::new("modprobe").arg("erofs").status();
-        let _ = Command::new("modprobe").arg("overlay").status();
+        let _ = layr_objects::fsutil::local_tool_cmd("modprobe").arg("erofs").status();
+        let _ = layr_objects::fsutil::local_tool_cmd("modprobe").arg("overlay").status();
         if matches!(cfg.block_backend, BlockBackendMode::Auto | BlockBackendMode::Ublk) {
-            let _ = Command::new("modprobe").args(["-q", "ublk_drv"]).status();
+            let _ = layr_objects::fsutil::local_tool_cmd("modprobe").args(["-q", "ublk_drv"]).status();
         }
         let _ = crate::nbd::ensure_nbd_module();
     }

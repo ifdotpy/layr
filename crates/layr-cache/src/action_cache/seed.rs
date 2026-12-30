@@ -16,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -255,7 +254,7 @@ pub fn load_compdb_from_ninja(ninja_dir: &Path, ninja_bin: Option<&Path>) -> Res
         bail!("ninja build directory does not exist: {}", ninja_dir.display());
     }
     let bin = resolve_ninja_binary(ninja_dir, ninja_bin);
-    let out = Command::new(&bin)
+    let out = layr_objects::fsutil::user_exec_cmd(&bin)
         .arg("-C")
         .arg(ninja_dir)
         .args(["-t", "compdb"])
@@ -576,6 +575,7 @@ mod tests {
     use super::*;
     use crate::ActionCache;
     use layr_core::Repo;
+    use std::process::Command;
 
     fn has_clang() -> bool {
         Command::new("clang++").arg("--version").output().is_ok_and(|o| o.status.success())

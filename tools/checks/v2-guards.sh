@@ -5,10 +5,17 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
 echo "==> 1. ast-grep rules & rule unit tests"
-ast-grep scan crates/
+ast-grep scan --no-ignore dot --no-ignore hidden --no-ignore vcs crates/
 ast-grep test --skip-snapshot-tests
 python3 - <<'PYTHON'
 import pathlib, re, sys
+
+bad_ignores = [
+    str(p) for p in sorted(pathlib.Path("crates").rglob("*.rs"))
+    if re.search(r"(//|/\*)[^\n]*ast-grep-ignore", p.read_text(errors="ignore"))
+]
+if bad_ignores:
+    sys.exit(f"ast-grep-ignore comments are forbidden under crates/: {bad_ignores}")
 
 def yaml_files(root):
     return sorted(p for p in pathlib.Path(root).rglob("*") if p.is_file() and p.suffix in {".yml", ".yaml"})

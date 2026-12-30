@@ -22,7 +22,7 @@ use layr_core::{
     CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo, SyncMode,
     git::{GitPushOutcome, PushMode, git_push_public_outcome, push_tracked},
 };
-use layr_objects::cost::{self, Cost, NetOp};
+use layr_objects::cost::{self, Cost};
 use layr_objects::{GitOid, ObjectId, ObjectPool};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -242,10 +242,6 @@ impl S3Store {
         Some(format!("{}/{}/{}", ep.trim_end_matches('/'), self.bucket, self.key(rel)))
     }
 
-    fn s3_uri(&self, rel: &str) -> String {
-        format!("s3://{}/{}", self.bucket, self.key(rel))
-    }
-
     fn http_target(&self, rel: &str) -> Option<(String, Option<String>)> {
         if self.endpoint.is_none() || (self.auth_token.is_none() && self.sigv4.is_some()) {
             return None;
@@ -273,12 +269,10 @@ impl S3Store {
         }
         if let Some((url, bearer)) = self.http_target(rel) {
             let hdrs = Self::http_headers(bearer.as_deref(), None, None);
-            return Ok(self
-                .http_client
-                .send(NetOp::new("s3/head"), Method::HEAD, &url, &hdrs, Vec::new())
-                .await?
-                .status()
-                .is_success());
+            let resp = self.http_client.send(layr_objects::cost::net_op::s3::HEAD, Method::HEAD, &url, &hdrs, Vec::new()).await?;
+            let ok = resp.status().is_success();
+            resp.drain_body().await;
+            return Ok(ok);
         }
         if let Some(ref sigv4) = self.sigv4 {
             return sigv4.head_object(&self.key(rel)).await;
@@ -290,18 +284,31 @@ impl S3Store {
         .await
     }
 
+    fn local_file_etag(bytes: &[u8]) -> String {
+        format!("\"f-{}\"", &blake3::hash(bytes).to_hex()[..32])
+    }
+
     pub async fn get_bytes_with_etag_async(&self, rel: &str) -> Result<Option<(Vec<u8>, Option<String>)>> {
         if let Some(p) = self.local_path(rel) {
-            return Ok(p.is_file().then(|| fs::read(&p).map(|b| (b, None))).transpose()?);
+            return match layr_objects::fsutil::opt_io(fs::read(&p))? {
+                Some(b) => {
+                    let etag = Self::local_file_etag(&b);
+                    Ok(Some((b, Some(etag))))
+                }
+                None => Ok(None),
+            };
         }
         if let Some((url, bearer)) = self.http_target(rel) {
             let hdrs = Self::http_headers(bearer.as_deref(), None, None);
-            let resp = self.http_client.send(NetOp::new("s3/get"), Method::GET, &url, &hdrs, Vec::new()).await?;
+            let resp = self.http_client.send(layr_objects::cost::net_op::s3::GET, Method::GET, &url, &hdrs, Vec::new()).await?;
             if resp.status() == StatusCode::NOT_FOUND {
+                resp.drain_body().await;
                 return Ok(None);
             }
             if !resp.status().is_success() {
-                bail!("S3 GET {url} failed ({})", resp.status());
+                let status = resp.status();
+                resp.drain_body().await;
+                bail!("S3 GET {url} failed ({status})");
             }
             let etag = resp.header("etag").map(str::to_string);
             return Ok(Some((resp.bytes().await?, etag)));
@@ -309,15 +316,23 @@ impl S3Store {
         if let Some(ref sigv4) = self.sigv4 {
             return sigv4.get_object_with_etag(&self.key(rel)).await;
         }
-        let uri = self.s3_uri(rel);
-        run_blocking("aws s3 cp (get)", move || {
+        let (bucket, key) = (self.bucket.clone(), self.key(rel));
+        run_blocking("aws s3api get-object", move || {
             with_aws_tmp_file(|tmp| {
-                if !run_aws(&["s3", "cp", "--only-show-errors"], &[uri.as_ref(), tmp.as_ref()])?.status.success() {
-                    return Ok(None);
+                let out = run_aws(&["s3api", "get-object", "--bucket", &bucket, "--key", &key], &[tmp.as_ref()])?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if stderr.contains("NoSuchKey") || stderr.contains("404") || stderr.contains("Not Found") {
+                        return Ok(None);
+                    }
+                    bail!("aws s3api get-object s3://{bucket}/{key} failed: {}", stderr.trim());
                 }
                 let data = fs::read(tmp)?;
                 cost::add(Cost::NetBytesReceived, data.len() as u64);
-                Ok(Some((data, None)))
+                let etag = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+                    .ok()
+                    .and_then(|v| v["ETag"].as_str().map(str::to_string));
+                Ok(Some((data, etag)))
             })
         })
         .await
@@ -329,31 +344,70 @@ impl S3Store {
 
     pub async fn put_bytes_if_match_async(&self, rel: &str, bytes: Vec<u8>, cond: Option<&str>) -> Result<bool> {
         if let Some(p) = self.local_path(rel) {
+            if let Some(expected) = cond {
+                if let Some(parent) = p.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let lock_path = p.with_extension("lock");
+                let lock_file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&lock_path)?;
+                lock_file.lock()?;
+                let existing = layr_objects::fsutil::opt_io(fs::read(&p))?;
+                let ok = match (expected, existing.as_deref()) {
+                    ("*", None) => true,
+                    ("*", Some(_)) => false,
+                    (tag, Some(cur)) => Self::local_file_etag(cur) == tag,
+                    (_, None) => false,
+                };
+                if !ok {
+                    return Ok(false);
+                }
+                layr_objects::fsutil::write_file_atomic(&p, &bytes, "s3", None, false)?;
+                drop(lock_file);
+                return Ok(true);
+            }
             layr_objects::fsutil::write_file_atomic(&p, &bytes, "s3", None, false)?;
             return Ok(true);
         }
         if let Some((url, bearer)) = self.http_target(rel) {
             let hdrs = Self::http_headers(bearer.as_deref(), Some("application/octet-stream"), cond);
-            let resp = self.http_client.send(NetOp::new("s3/put"), Method::PUT, &url, &hdrs, bytes).await?;
-            if cond.is_some() && matches!(resp.status(), StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT) {
+            let resp = self.http_client.send(layr_objects::cost::net_op::s3::PUT, Method::PUT, &url, &hdrs, bytes).await?;
+            let status = resp.status();
+            resp.drain_body().await;
+            if cond.is_some() && matches!(status, StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT) {
                 return Ok(false);
             }
-            if !resp.status().is_success() {
-                bail!("S3 PUT {url} failed ({})", resp.status());
+            if !status.is_success() {
+                bail!("S3 PUT {url} failed ({status})");
             }
             return Ok(true);
         }
         if let Some(ref sigv4) = self.sigv4 {
             return sigv4.put_object_if_match(&self.key(rel), bytes, cond).await;
         }
-        let uri = self.s3_uri(rel);
-        run_blocking("aws s3 cp (put)", move || {
+        let (bucket, key, cond_owned) = (self.bucket.clone(), self.key(rel), cond.map(str::to_string));
+        run_blocking("aws s3api put-object", move || {
             with_aws_tmp_file(|tmp| {
                 fs::write(tmp, &bytes)?;
                 cost::add(Cost::NetBytesSent, bytes.len() as u64);
-                let out = run_aws(&["s3", "cp", "--only-show-errors"], &[tmp.as_ref(), uri.as_ref()])?;
+                let mut args = vec!["s3api", "put-object", "--bucket", &bucket, "--key", &key, "--body"];
+                let tmp_s = tmp.to_string_lossy().into_owned();
+                args.push(&tmp_s);
+                if let Some(ref c) = cond_owned {
+                    if c == "*" {
+                        args.extend(["--if-none-match", "*"]);
+                    } else {
+                        args.extend(["--if-match", c.as_str()]);
+                    }
+                }
+                let out = run_aws(&args, &[])?;
                 if !out.status.success() {
-                    bail!("aws s3 cp failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if cond_owned.is_some()
+                        && (stderr.contains("PreconditionFailed") || stderr.contains("412") || stderr.contains("409"))
+                    {
+                        return Ok(false);
+                    }
+                    bail!("aws s3api put-object failed: {}", stderr.trim());
                 }
                 Ok(true)
             })
@@ -387,11 +441,17 @@ impl S3Store {
     }
 }
 
-/// Single audited entry point for invoking the `aws` CLI (S3 fallback, SigV4 creds, ECR auth).
-pub fn run_aws(args: &[&str], paths: &[&OsStr]) -> Result<std::process::Output> {
-    cost::record_net_subprocess(NetOp::new("s3/aws_cli"), 0, 0);
+/// Local `aws configure` lookup (does not contact remote S3 endpoints).
+pub(crate) fn run_aws_local(args: &[&str], paths: &[&OsStr]) -> Result<std::process::Output> {
     let label = args.get(..2).unwrap_or(args).join(" ");
+    #[expect(clippy::disallowed_methods)]
     Command::new("aws").args(args).args(paths).output().with_context(|| format!("invoke aws {label}"))
+}
+
+/// Single audited entry point for invoking remote `aws` CLI operations (S3 fallback, ECR auth).
+pub fn run_aws(args: &[&str], paths: &[&OsStr]) -> Result<std::process::Output> {
+    cost::record_net_subprocess(layr_objects::cost::net_op::s3::AWS_CLI, 0, 0);
+    run_aws_local(args, paths)
 }
 
 /// Call `f` with the path of a temporary file for `aws s3 cp`, and remove the file afterwards.
@@ -651,17 +711,32 @@ fn hold_line_refs(snapshot: &mut ProjectMetaSnapshot, held_lines: &BTreeSet<Stri
     });
 }
 
-/// Metadata that a push sends: the allowed layers, without held line refs and unreachable private commits.
+/// Metadata that a push sends: the allowed layers, without held line refs, unreachable commits,
+/// or orphan attachments whose target commits were pruned.
 fn read_push_snapshot(
     repo: &Repo,
     allowed_layers: &BTreeSet<String>,
     include_caches: bool,
     held_lines: &BTreeSet<String>,
+    extra_roots: &[String],
 ) -> Result<ProjectMetaSnapshot> {
     let mut snapshot = read_project_meta_snapshot(repo, Some(allowed_layers), include_caches)?;
     hold_line_refs(&mut snapshot, held_lines);
-    negotiate::prune_unreachable_push_commits(repo, &mut snapshot);
+    negotiate::prune_unreachable_push_commits(repo, &mut snapshot, extra_roots);
+    let keep_commits: HashSet<&str> = snapshot.commits.iter().map(|c| c.oid.as_str()).collect();
+    snapshot.attachments.retain(|a| a.target_kind != "commit" || keep_commits.contains(a.target_id.as_str()));
     Ok(snapshot)
+}
+
+/// [`sync_push`] preserving additional commit OIDs as push roots (e.g. for remote `--on <peer>`
+/// runs or speculative queue drains whose candidate commits have no live ref).
+pub fn sync_push_with_extra_roots(
+    repo: &Repo,
+    remote_name: &str,
+    include_caches_override: Option<bool>,
+    extra_roots: &[String],
+) -> Result<SyncReport> {
+    sync_push_inner(repo, remote_name, None, include_caches_override, None, None, &BTreeSet::new(), extra_roots)
 }
 
 /// [`sync_push`] with every option. For `peer://`, `layr://` and `s3://` remotes the refs of
@@ -674,6 +749,29 @@ pub fn sync_push_with_options(
     expected_target_oid: Option<&str>,
     keep_cache_entries: Option<usize>,
     held_lines: &BTreeSet<String>,
+) -> Result<SyncReport> {
+    sync_push_inner(
+        repo,
+        remote_name,
+        explicit_layers,
+        include_caches_override,
+        expected_target_oid,
+        keep_cache_entries,
+        held_lines,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_push_inner(
+    repo: &Repo,
+    remote_name: &str,
+    explicit_layers: Option<&[String]>,
+    include_caches_override: Option<bool>,
+    expected_target_oid: Option<&str>,
+    keep_cache_entries: Option<usize>,
+    held_lines: &BTreeSet<String>,
+    extra_roots: &[String],
 ) -> Result<SyncReport> {
     if held_lines.contains(layr_core::MAIN_LAYER) {
         bail!("line 'main' cannot be held back from a push");
@@ -749,7 +847,7 @@ pub fn sync_push_with_options(
         }
         RemoteTransport::Peer { .. } | RemoteTransport::LayrCloud { .. } | RemoteTransport::S3 { .. } => {
             let allowed_layers = compute_allowed_layers(&policy, explicit_layers);
-            let mut snapshot = read_push_snapshot(repo, &allowed_layers, include_caches, held_lines)?;
+            let mut snapshot = read_push_snapshot(repo, &allowed_layers, include_caches, held_lines, extra_roots)?;
             let pushed_ref_oids = main_head_ref(&snapshot).map(|r| (r.name.clone(), r.target_oid.clone())).into_iter().collect();
             let (objects, synced_commits, synced_refs, synced_caches) = match &transport {
                 RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
@@ -764,10 +862,13 @@ pub fn sync_push_with_options(
                         }
                     }
                     // Negotiate common history + protocol version (x-layr-proto: 2.2) in 1 compressed GET /meta.
-                    let layers_vec: Vec<String> = allowed_layers.iter().cloned().collect();
+                    let mut meta_layers: Vec<String> = allowed_layers.iter().cloned().collect();
+                    if expected_resolved.is_some() && !meta_layers.iter().any(|l| l == layr_core::MAIN_LAYER || l == "*") {
+                        meta_layers.push(layr_core::MAIN_LAYER.to_string());
+                    }
                     let have = negotiate::build_have_oids(repo, &allowed_layers).unwrap_or_default();
                     let existing = {
-                        let (c, p, l, h) = (client.clone(), repo.project.clone(), layers_vec, have);
+                        let (c, p, l, h) = (client.clone(), repo.project.clone(), meta_layers, have);
                         block_on_net(async move { c.get_project_meta_opt_with_have(&p, Some(&l), false, &h).await })?
                     };
                     if let Some(ref exp) = expected_resolved {
@@ -789,6 +890,15 @@ pub fn sync_push_with_options(
                         for r in &remote_meta.refs {
                             if seen.insert(r.target_oid.clone()) {
                                 common.push(r.target_oid.clone());
+                            }
+                            if let Ok(go) = GitOid::from_hex(&r.target_oid)
+                                && let Ok(Some((_, tgt, layr_objects::GitObjKind::Commit))) =
+                                    repo.pool.peel_git_tag_chain(&go, false, false)
+                            {
+                                let th = tgt.to_hex();
+                                if seen.insert(th.clone()) {
+                                    common.push(th);
+                                }
                             }
                         }
                     }
@@ -843,7 +953,13 @@ pub fn sync_push_with_options(
                     for _ in 0..4 {
                         let (existing_meta, etag) =
                             s3.get_project_meta_with_etag(&repo.project)?.map_or((None, None), |(m, e)| (Some(m), e));
-                        let cond = if existing_meta.is_none() { Some("*") } else { etag.as_deref() };
+                        let cond = match (&existing_meta, etag.as_deref()) {
+                            (None, _) => Some("*"),
+                            (Some(_), Some(tag)) => Some(tag),
+                            (Some(_), None) => {
+                                bail!("S3 metadata on '{remote_name}' returned no ETag; refusing unconditional overwrite")
+                            }
+                        };
                         let mut attempt = snapshot.clone();
                         prepare_push_snapshot(repo, remote_name, existing_meta.as_ref(), &mut attempt)?;
                         let mut merged = existing_meta.map_or(attempt.clone(), |ex| merge_meta_snapshots(ex, &attempt));
@@ -889,7 +1005,7 @@ pub fn push_snapshot_digest(repo: &Repo, remote_name: &str, held_lines: &BTreeSe
     transport.ensure_serves_project(remote_name, &repo.project)?;
     let include_caches = effective_include_caches(&transport, &policy, None);
     let allowed_layers = compute_allowed_layers(&policy, None);
-    let snapshot = read_push_snapshot(repo, &allowed_layers, include_caches, held_lines)?;
+    let snapshot = read_push_snapshot(repo, &allowed_layers, include_caches, held_lines, &[])?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(policy.url.as_bytes());
     hasher.update(&[0, u8::from(include_caches)]);
@@ -999,7 +1115,7 @@ fn sync_pull_inner(
                     .is_some_and(|s| s.state_hash == *h && now.saturating_sub(s.full_at) < negotiate::CURSOR_FULL_SYNC_SECS)
             });
             let cursor_hydrated = saved_ok && (explicit_etag.is_some() || use_saved_cursor);
-            let can_use_saved_etag = cursor_hydrated && saved.as_ref().is_some_and(|s| fetch_only || !s.fetch_only);
+            let can_use_saved_etag = cursor_hydrated && saved.as_ref().is_some_and(|s| s.fetch_only == fetch_only);
             let req_etag = explicit_etag
                 .map(str::to_string)
                 .or_else(|| can_use_saved_etag.then(|| saved.as_ref().and_then(|s| s.etag.clone())).flatten());
@@ -1040,7 +1156,8 @@ fn sync_pull_inner(
                     &negotiate::SyncCursor { etag: etag.clone(), state_hash, full_at, fetch_only },
                 );
             }
-            Ok((PullOutcome::Pulled { report: Box::new(report), etag }, label))
+            let reusable_etag = complete.then_some(etag).flatten();
+            Ok((PullOutcome::Pulled { report: Box::new(report), etag: reusable_etag }, label))
         }
     }
 }
@@ -1239,12 +1356,22 @@ fn apply_pulled_snapshot(
             }
         }
     }
+    let keys_before: BTreeMap<String, String> =
+        repo.layer_keys().unwrap_or_default().into_iter().map(|(l, k)| (l, k.key_id())).collect();
     let layer_only = ProjectPushRequest { layers: filtered_snap.layers.clone(), ..Default::default() };
     apply_project_meta_checked(repo, &layer_only, None, &format!("pull from {remote_name}"))
         .map_err(|e| anyhow!("apply layers on {transport_label} pull: {}", e.message))?;
+    let newly_unlocked: HashSet<String> = repo
+        .layer_keys()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(l, k)| keys_before.get(l).is_none_or(|prev| prev != &k.key_id()))
+        .map(|(l, _)| l)
+        .collect();
 
     let gc_barrier = repo.pool.lock_gc_shared()?;
-    let objects = pull_missing_objects_parallel(repo, &filtered_snap, eager_cache_blobs, backend, cursor_hydrated)?;
+    let objects =
+        pull_missing_objects_parallel(repo, &filtered_snap, eager_cache_blobs, backend, cursor_hydrated, &newly_unlocked)?;
 
     let applied = apply_project_meta_opts(
         repo,
@@ -1496,12 +1623,24 @@ pub(crate) fn merge_meta_snapshots(mut base: ProjectMetaSnapshot, incoming: &Pro
             base.commits.push(c.clone());
         }
     }
-    // Refs
+    // Refs: ancestry-aware merge so a stale retry never rewinds a concurrently advanced branch.
     for r in &incoming.refs {
         if let Some(ex) = base.refs.iter_mut().find(|x| x.layer == r.layer && x.name == r.name) {
-            if !ex.immutable || ex.target_oid == r.target_oid {
+            if ex.target_oid == r.target_oid || ex.immutable {
+                continue;
+            }
+            let ex_roots = HashSet::from([ex.target_oid.as_str()]);
+            let ex_anc = negotiate::commit_ancestry(&base.commits, &ex_roots);
+            if ex_anc.contains(r.target_oid.as_str()) {
+                // Remote ref already contains incoming target; keep newer remote head.
+                continue;
+            }
+            let inc_roots = HashSet::from([r.target_oid.as_str()]);
+            let inc_anc = negotiate::commit_ancestry(&base.commits, &inc_roots);
+            if inc_anc.contains(ex.target_oid.as_str()) {
                 *ex = r.clone();
             }
+            // If diverged, preserve existing remote head rather than silently overwriting another writer.
         } else {
             base.refs.push(r.clone());
         }

@@ -13,13 +13,11 @@ use http::Method;
 use layr_core::now_unix;
 use layr_net::MeteredHttpClient;
 use layr_objects::ObjectPool;
-use layr_objects::cost::NetOp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Instant;
 
 pub const ANNO_LAYR_TREE_ID: &str = "containerd.io/snapshot/layr.tree_id";
@@ -80,7 +78,7 @@ pub fn compose_and_publish_image(layr_home: &Path, pool: &ObjectPool, spec: &Ima
             if layer.is_dir() {
                 copy_dir_merge(layer, &stage)?;
             } else if layer.is_file() {
-                let status = Command::new("tar")
+                let status = layr_objects::fsutil::local_tool_cmd("tar")
                     .args(["-xf"])
                     .arg(layer)
                     .arg("-C")
@@ -243,7 +241,7 @@ fn push_layr_oci_manifest(oci_ref: &str, spec: &ImageComposeSpec, tree_id: &str,
     let manifest_url = format!("{base}/v2/{repo}/manifests/{tag}");
     let hdrs = oci_headers(Some("application/vnd.oci.image.manifest.v1+json"), auth.as_deref());
     client
-        .send_blocking(NetOp::new("oci/manifest_put"), Method::PUT, &manifest_url, &hdrs, manifest_bytes)?
+        .send_blocking(layr_objects::cost::net_op::oci::MANIFEST_PUT, Method::PUT, &manifest_url, &hdrs, manifest_bytes)?
         .ensure_ok("OCI manifest push failed")?;
     Ok(manifest_digest)
 }
@@ -259,7 +257,7 @@ fn upload_oci_blob(
     let head_url = format!("{base}/v2/{repo}/blobs/{digest}");
     let auth_hdrs = oci_headers(None, auth);
     if client
-        .send_blocking(NetOp::new("oci/blob_head"), Method::HEAD, &head_url, &auth_hdrs, Vec::new())
+        .send_blocking(layr_objects::cost::net_op::oci::BLOB_HEAD, Method::HEAD, &head_url, &auth_hdrs, Vec::new())
         .is_ok_and(|r| r.status().is_success())
     {
         return Ok(());
@@ -267,7 +265,7 @@ fn upload_oci_blob(
 
     let start_url = format!("{base}/v2/{repo}/blobs/uploads/");
     let sresp = client
-        .send_blocking(NetOp::new("oci/blob_upload"), Method::POST, &start_url, &auth_hdrs, Vec::new())?
+        .send_blocking(layr_objects::cost::net_op::oci::BLOB_UPLOAD, Method::POST, &start_url, &auth_hdrs, Vec::new())?
         .ensure_ok("OCI upload init failed")?;
     let loc = sresp.header("location").ok_or_else(|| anyhow!("OCI upload init response missing Location header"))?;
     let sep = if loc.contains('?') { '&' } else { '?' };
@@ -279,7 +277,7 @@ fn upload_oci_blob(
     };
     let put_hdrs = oci_headers(Some("application/octet-stream"), send_auth.then_some(auth).flatten());
     client
-        .send_blocking(NetOp::new("oci/blob_upload"), Method::PUT, &put_url, &put_hdrs, data.to_vec())?
+        .send_blocking(layr_objects::cost::net_op::oci::BLOB_UPLOAD, Method::PUT, &put_url, &put_hdrs, data.to_vec())?
         .ensure_ok("OCI blob PUT failed")?;
     Ok(())
 }

@@ -3,8 +3,8 @@
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::{fs, process::Command};
 
 use super::{
     C_DRIVERS, CACHE_META_FILE, CLANG_REVISION, CacheAdapter, MtimeUnavailable, RUST_REVISION, RelocateContext, RelocateReport,
@@ -240,7 +240,7 @@ fn verify_graph(
     if siso {
         let from = old.context("missing original Siso workspace")?;
         if from != root {
-            let out = Command::new("siso")
+            let out = layr_objects::fsutil::local_tool_cmd("siso")
                 .current_dir(root)
                 .args(["fs", "relocate", "-C"])
                 .arg(dir)

@@ -2795,7 +2795,7 @@ pub(crate) fn verify_donor_copy_mtimes(copy_dir: &Path, donor_dir: &Path) -> Res
 }
 
 fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git").current_dir(root).args(args).output().ok()?;
+    let out = layr_core::git::clean_git_cmd().current_dir(root).args(args).output().ok()?;
     out.status.success().then(|| String::from_utf8(out.stdout).ok()).flatten()
 }
 

@@ -38,7 +38,6 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::mem;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -3133,8 +3132,11 @@ fn set_git_origin(ctx: &CliCtx, repo: &Repo, key: &str, value: &str) -> Result<(
 /// Inspect a local Git working tree before/after `--from-git` import to surface uncommitted
 /// changes and gitignored paths that are NOT copied by Git history import.
 fn scan_git_working_tree_unimported(git_src: &Path) -> (Vec<String>, Vec<String>) {
-    let Ok(out) =
-        Command::new("git").arg("-C").arg(git_src).args(["status", "--porcelain", "--ignored=matching", "-uall"]).output()
+    let Ok(out) = layr_core::git::clean_git_cmd()
+        .arg("-C")
+        .arg(git_src)
+        .args(["status", "--porcelain", "--ignored=matching", "-uall"])
+        .output()
     else {
         return Default::default();
     };
