@@ -645,6 +645,27 @@ impl HttpError {
     pub fn forbidden(msg: impl Into<String>) -> Self { Self::new(StatusCode::FORBIDDEN, msg) }
     pub fn not_found(msg: impl Into<String>) -> Self { Self::new(StatusCode::NOT_FOUND, msg) }
     pub fn internal(err: anyhow::Error) -> Self { Self::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()) }
+    pub fn storage(err: anyhow::Error) -> Self {
+        for cause in err.chain() {
+            let mapped = if let Some(rusqlite::Error::SqliteFailure(ffi, _)) = cause.downcast_ref() {
+                match ffi.code {
+                    rusqlite::ErrorCode::ReadOnly => Some((StatusCode::SERVICE_UNAVAILABLE, "readonly_db")),
+                    rusqlite::ErrorCode::DiskFull => Some((StatusCode::INSUFFICIENT_STORAGE, "storage_full")),
+                    _ => None,
+                }
+            } else if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+                match io.kind() {
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => Some((StatusCode::SERVICE_UNAVAILABLE, "readonly_db")),
+                    std::io::ErrorKind::StorageFull => Some((StatusCode::INSUFFICIENT_STORAGE, "storage_full")),
+                    _ => None,
+                }
+            } else { None };
+            if let Some((status, code)) = mapped { return Self::new(status, format!("{code}: {err}")); }
+        }
+        let msg = err.to_string();
+        if msg.contains("readonly database") { Self::new(StatusCode::SERVICE_UNAVAILABLE, format!("readonly_db: {msg}")) }
+        else { Self::new(StatusCode::INTERNAL_SERVER_ERROR, msg) }
+    }
 }
 
 /// Insert an action cache row, or point an existing key at the new object without moving `last_used_at` back.
@@ -1330,9 +1351,9 @@ async fn dispatch_request(
     };
     let open_or_init_repo = |project: &str, peer: &PeerRecord| -> std::result::Result<Repo, HttpError> {
         if project_db_path(&state.home, project).is_file() {
-            Repo::open(&state.home, project).map_err(HttpError::internal)
+            Repo::open(&state.home, project).map_err(HttpError::storage)
         } else {
-            let r = Repo::init(&state.home, project).map_err(HttpError::internal)?;
+            let r = Repo::init(&state.home, project).map_err(HttpError::storage)?;
             let _ = register_peer(&r.db, peer);
             Ok(r)
         }
@@ -1493,18 +1514,19 @@ async fn dispatch_request(
                     let expected_oid_hex = headers.get(HEADER_OBJECT_ID).and_then(|v| v.to_str().ok())
                         .ok_or_else(|| HttpError::bad_request(format!("missing {HEADER_OBJECT_ID} header")))?;
                     let expected_oid = ObjectId::from_hex(expected_oid_hex).map_err(|e| HttpError::bad_request(format!("invalid object id: {e}")))?;
+                    let repo = open_or_init_repo(project, &peer)?;
+                    repo.db.ensure_writable().map_err(HttpError::storage)?;
                     let _gc_guard = state.gc.read_owned().await;
-                    let _gc_barrier = state.pool.lock_gc_shared().map_err(HttpError::internal)?;
-                    let stored_oid = state.pool.put_blob(&body_bytes).map_err(HttpError::internal)?;
+                    let _gc_barrier = state.pool.lock_gc_shared().map_err(HttpError::storage)?;
+                    let stored_oid = state.pool.put_blob(&body_bytes).map_err(HttpError::storage)?;
                     if stored_oid != expected_oid {
                         return Err(HttpError::bad_request(format!("action payload digest mismatch: header={expected_oid} computed={stored_oid}")));
                     }
                     state.gc.pin_objects(&[stored_oid], &[]);
                     state.metrics.record_stored(1, body_bytes.len() as u64);
-                    let repo = open_or_init_repo(project, &peer)?;
                     let now = layr_core::now_unix();
                     let row = ActionCacheRecord { key: key.to_string(), object_id: stored_oid.to_hex(), bytes: body_bytes.len() as u64, created_at: now, last_used_at: now };
-                    repo.db.write(|tx| upsert_action_cache(tx, &row)).map_err(HttpError::internal)?;
+                    repo.db.write(|tx| upsert_action_cache(tx, &row)).map_err(HttpError::storage)?;
                     state.gc.note_metadata_commit();
                     return Ok(json_response(StatusCode::OK, &serde_json::json!({ "stored": true, "key": key, "object_id": stored_oid.to_hex() })));
                 }

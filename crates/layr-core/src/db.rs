@@ -731,6 +731,23 @@ impl ProjectDb {
         })
     }
 
+    /// Probe whether the database accepts write transactions without modifying any rows.
+    /// Fails immediately with `SQLITE_READONLY` if the database file, WAL, or directory is read-only.
+    pub fn ensure_writable(&self) -> Result<()> {
+        self.with_conn(|conn| {
+            if conn.is_readonly(rusqlite::MAIN_DB)? {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
+                    Some("attempt to write a readonly database".into()),
+                ).into());
+            }
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute("DELETE FROM action_cache WHERE 0", [])?;
+            tx.rollback()?;
+            Ok(())
+        })
+    }
+
     /// Execute a short IMMEDIATE write transaction (millisecond-transaction invariant).
     pub fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         self.write_inner(f, true)
