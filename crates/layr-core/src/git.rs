@@ -400,14 +400,13 @@ pub(crate) fn sync_line_dot_git_with_alternates(
     line_dir: &Path, dot_git_dir: &Path, pool: &ObjectPool, branch_name: &str,
     head_oid: Option<&GitOid>, all_main_refs: &BTreeMap<String, GitOid>, extra_alternates: &[PathBuf],
 ) -> Result<()> {
-    sync_line_dot_git_cas(line_dir, dot_git_dir, pool, branch_name, head_oid, all_main_refs, extra_alternates, None, None, None, None)
+    sync_line_dot_git_cas(line_dir, dot_git_dir, pool, branch_name, head_oid, all_main_refs, extra_alternates, None)
 }
 
 pub(crate) fn sync_line_dot_git_cas(
     line_dir: &Path, dot_git_dir: &Path, pool: &ObjectPool, branch_name: &str,
     head_oid: Option<&GitOid>, all_main_refs: &BTreeMap<String, GitOid>, extra_alternates: &[PathBuf],
-    expected_old_head: Option<Option<&str>>, fsmonitor: Option<&str>,
-    verified_prev: Option<(&str, Option<GitOid>, [u8; 20], bool)>, new_tree_hint: Option<GitOid>,
+    new_tree_hint: Option<GitOid>,
 ) -> Result<()> {
     fs::create_dir_all(dot_git_dir.join("objects/info"))?;
     fs::create_dir_all(dot_git_dir.join("refs/heads"))?;
@@ -476,7 +475,7 @@ pub(crate) fn sync_line_dot_git_cas(
         }
     }
 
-    sync_index(line_dir, dot_git_dir, branch_name, head_oid, expected_old_head, None, true, fsmonitor, Some(pool), verified_prev, new_tree_hint, None, None)?;
+    sync_index(line_dir, dot_git_dir, branch_name, head_oid, None, None, true, None, Some(pool), None, new_tree_hint, None, None)?;
     // If dot_git_dir is outside line_dir (e.g. native cache root for LayrFS mount),
     // expose it inside line_dir via a managed symlink.
     let line_dot_git = line_dir.join(".git");

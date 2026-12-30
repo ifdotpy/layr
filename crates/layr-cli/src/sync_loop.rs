@@ -290,7 +290,7 @@ fn auto_snap_eligible_layers(repo: &Repo) -> Result<()> {
         }
         let _ws_lock = repo.lock_line_workspace("main")?;
         if repo.get_line("main")?.is_none_or(|l| repo.check_line_git_head_synced(&l).is_err()) { return Ok(()); }
-        repo.commit_unlocked("main", CommitOptions { message: "auto-snap: continuous sync".into(), layer: Some(layer_name), require_git_head_synced: true, ..Default::default() })?;
+        repo.commit_unlocked("main", CommitOptions { message: "auto-snap: continuous sync".into(), layer: Some(layer_name), ..Default::default() })?;
         drop(_ws_lock);
     }
     Ok(())

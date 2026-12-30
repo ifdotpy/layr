@@ -85,13 +85,10 @@ impl PeerServeFlags {
     }
 }
 
-#[derive(clap::Args, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct PeerServeOptions {
-    #[arg(long, default_value = "0.0.0.0:7420")]
     pub listen: String,
-    #[arg(skip)]
     pub pair_caps: Option<Vec<String>>,
-    #[command(flatten)]
     pub flags: PeerServeFlags,
 }
 

@@ -5,7 +5,7 @@ use layr_testkit::{assert_cost, cost};
 fn contract() {
     cost::contract(|sb| {
         let main = init_cost_repo(sb);
-        let (_, c) = sb.layr(layr_bin(), Some(&main), ["sys", "gc", "--stats", "--json"]).measure().unwrap();
-        assert_cost!(c, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 5 });
+        let (_, c) = sb.layr(layr_bin(), Some(&main), ["sys", "gc", "--grace-secs", "0", "--json"]).measure().unwrap();
+        assert_cost!(c, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns <= 4, DbOpens <= 10 });
     });
 }

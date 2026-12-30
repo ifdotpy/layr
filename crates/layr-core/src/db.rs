@@ -353,6 +353,18 @@ const CACHE_BUCKET_RANK_FROM: &str = "SELECT rowid, last_used_at, created_at,
         ORDER BY created_at DESC, last_used_at DESC, rowid DESC) AS rn FROM cache_entries";
 
 pub const CURRENT_SCHEMA_VERSION: i32 = 23;
+pub const ATTACHMENT_SELECT_COLS: &str =
+    "id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at";
+
+pub fn insert_attachment_ignore_tx(
+    tx: &Transaction<'_>, id: &str, target_kind: &str, target_id: &str, kind: &str,
+    author_peer: &str, signature: &str, payload_json: &str, blobs_json: &str, created_at: i64,
+) -> Result<usize> {
+    Ok(tx.execute(
+        "INSERT OR IGNORE INTO attachments(id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        rusqlite::params![id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at],
+    )?)
+}
 
 impl ProjectDb {
     pub fn is_legacy_schema_err(err: &anyhow::Error) -> bool {
@@ -404,8 +416,21 @@ impl ProjectDb {
 
     /// Check an existing database's schema version read-only so rejected legacy databases
     /// (including those with an uncheckpointed WAL) are never mutated or checkpointed.
+    /// Fast-paths healthy `>= CURRENT_SCHEMA_VERSION` DBs by reading SQLite's fixed 4-byte
+    /// big-endian `user_version` header at offset 60 (schemas never downgrade), avoiding an
+    /// extra SQLite open on the hot path.
     fn check_existing_schema_ro(path: &Path) -> Result<Option<i32>> {
         if !path.is_file() { return Ok(None); }
+        if let Ok(mut f) = std::fs::File::open(path) {
+            use std::io::Read;
+            let mut hdr = [0u8; 64];
+            if f.read_exact(&mut hdr).is_ok() && &hdr[..16] == b"SQLite format 3\0" {
+                let hdr_ver = i32::from_be_bytes([hdr[60], hdr[61], hdr[62], hdr[63]]);
+                if hdr_ver >= CURRENT_SCHEMA_VERSION {
+                    return Ok(Some(hdr_ver));
+                }
+            }
+        }
         let conn = Self::open_ro_wal_aware(path)?;
         conn.execute_batch("BEGIN DEFERRED")?;
         let res = (|| -> Result<(i32, bool)> {
@@ -968,6 +993,33 @@ mod tests {
             assert_eq!(got, ver, "failed open must not mutate user_version");
             let _ = std::fs::remove_dir_all(&dir);
         }
+        // Uncheckpointed WAL on a v22 DB must remain byte-for-byte untouched on rejection.
+        let dir = std::env::temp_dir().join(format!("layr-db-legacy-wal-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("meta.sqlite");
+        let wal = dir.join("meta.sqlite-wal");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE layers(name TEXT PRIMARY KEY);
+                 INSERT INTO layers(name) VALUES ('main');
+                 PRAGMA user_version = 22;",
+            ).unwrap();
+            let _reader = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            _reader.execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM layers;").unwrap();
+            conn.execute("INSERT INTO layers(name) VALUES ('wal-only')", []).unwrap();
+            drop(conn);
+            // Copy/keep WAL intact while reader closes without checkpointing by closing reader after check:
+            assert!(wal.is_file() && std::fs::metadata(&wal).unwrap().len() > 0, "expected non-empty WAL");
+            let db_before = std::fs::read(&path).unwrap();
+            let wal_before = std::fs::read(&wal).unwrap();
+            assert!(ProjectDb::open(&path).is_err());
+            assert!(ProjectDb::open_existing(&path).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), db_before, "rejected open mutated main DB");
+            assert_eq!(std::fs::read(&wal).unwrap(), wal_before, "rejected open checkpointed or mutated WAL");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

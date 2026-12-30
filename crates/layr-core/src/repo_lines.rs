@@ -501,8 +501,8 @@ impl Repo {
             write_activity: if source.is_none() && work.is_none() { WriteActivity::Recorded(0) } else { WriteActivity::Unrecorded },
             write_activity_gen: 0, pending_workspace_op: false,
         };
-        let registration = Some(self.registration_path(&rec)?);
-        if let Some(dir) = &registration && dir.try_exists()? { bail!("Git worktree registration already exists"); }
+        let registration = self.registration_path(&rec)?;
+        if registration.try_exists()? { bail!("Git worktree registration already exists"); }
         let owned = Self::pin_directory(&path)?;
         if !path.symlink_metadata()?.is_dir() || fs::read_dir(&path)?.next().is_some() {
             bail!("refusing to overwrite occupied destination '{}'", path.display());
@@ -570,12 +570,10 @@ impl Repo {
         })();
         if result.is_err() {
             let pinned = Self::is_pinned(&path, &owned);
-            if let Some(dir) = registration {
-                if pinned && existing && dir.canonicalize().is_ok_and(|p| crate::resolve_line_git_dir(&path).ok() == Some(p)) {
-                    let _ = fs::remove_file(path.join(".git"));
-                }
-                let _ = fs::remove_dir_all(dir);
+            if pinned && existing && registration.canonicalize().is_ok_and(|p| crate::resolve_line_git_dir(&path).ok() == Some(p)) {
+                let _ = fs::remove_file(path.join(".git"));
             }
+            let _ = fs::remove_dir_all(&registration);
             if pinned && !existing { let _ = fs::remove_dir_all(path); }
         }
         result
@@ -587,7 +585,7 @@ impl Repo {
 
     /// Identify our object pool by directory, including aliases such as
     /// /tmp and /private/tmp. Only repair a missing Layr pool after a move.
-    pub(crate) fn sync_git_alternates_if_stale(&self, _dg: &Path) -> bool {
+    pub(crate) fn sync_git_alternates_if_stale(&self) -> bool {
         validate_or_repair_git_alternates(&self.project_dir, &self.pool.git_objects_dir(), true)
     }
 
@@ -616,7 +614,7 @@ impl Repo {
     ) -> Result<()> {
         for dg in dirs {
             if !dg.is_dir() { continue; }
-            self.sync_git_alternates_if_stale(dg);
+            self.sync_git_alternates_if_stale();
             if !dg.join("HEAD").try_exists()? {
                 if crate::git::read_synced_index_head_checked(dg)?.is_some()
                     || dg.join("index").symlink_metadata().is_ok()
@@ -803,7 +801,7 @@ impl Repo {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e).with_context(|| format!("cannot inspect {}", dg.display())),
             }
-            self.sync_git_alternates_if_stale(dg);
+            self.sync_git_alternates_if_stale();
             let synced_head = crate::git::read_synced_index_head_checked(dg)?;
             if !dg.join("HEAD").try_exists()? {
                 if synced_head.is_some() || dg.join("index").symlink_metadata().is_ok() {

@@ -5,7 +5,9 @@ use layr_testkit::{assert_cost, cost};
 fn contract() {
     cost::contract(|sb| {
         let main = init_cost_repo(sb);
-        let (_, c) = sb.layr(layr_bin(), Some(&main), ["undo", "--log"]).measure().unwrap();
-        assert_cost!(c, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 5 });
+        std::fs::write(main.join("undo_me.txt"), "revert this\n").unwrap();
+        sb.layr(layr_bin(), Some(&main), ["snap", "-m", "edit to undo"]).ok().unwrap();
+        let (_, c) = sb.layr(layr_bin(), Some(&main), ["undo"]).measure().unwrap();
+        assert_cost!(c, { SqlWriteTxns <= 4, DbOpens <= 8 });
     });
 }

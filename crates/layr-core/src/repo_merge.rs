@@ -845,7 +845,7 @@ impl Repo {
         if !root.is_absolute() { bail!("line '{}' has an ambiguous relative workspace path '{}'; recreate or re-attach with an absolute path", line.name, line.path); }
         if !root.is_dir() { bail!("workspace directory '{}' for line '{}' does not exist", root.display(), line.name); }
         if self.vfs_offline(line) { bail!("line '{}' is an offline LayrFS line; start `layr host` first", line.name); }
-        self.sync_git_alternates_if_stale(&self.line_git_dir(line));
+        self.sync_git_alternates_if_stale();
 
         let fence = StatFence::read(root, false);
         if persist && fence.is_none() { self.drop_untrusted_stat_cache(&line.name); }

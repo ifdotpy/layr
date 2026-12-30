@@ -292,8 +292,7 @@ pub struct AttachmentRecord {
 }
 
 impl AttachmentRecord {
-    pub const SELECT_COLS: &'static str =
-        "id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at";
+    pub const SELECT_COLS: &'static str = layr_core::db::ATTACHMENT_SELECT_COLS;
 
     pub fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
@@ -304,10 +303,10 @@ impl AttachmentRecord {
     }
 
     pub fn insert_ignore_tx(&self, tx: &rusqlite::Transaction<'_>) -> Result<usize> {
-        Ok(tx.execute(
-            "INSERT OR IGNORE INTO attachments(id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![self.id, self.target_kind, self.target_id, self.kind, self.author_peer, self.signature, self.payload_json, serde_json::to_string(&self.blobs)?, self.created_at],
-        )?)
+        layr_core::db::insert_attachment_ignore_tx(
+            tx, &self.id, &self.target_kind, &self.target_id, &self.kind, &self.author_peer,
+            &self.signature, &self.payload_json, &serde_json::to_string(&self.blobs)?, self.created_at,
+        )
     }
 }
 

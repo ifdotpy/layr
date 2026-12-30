@@ -177,7 +177,6 @@ pub struct CommitOptions {
     pub amend: bool,
     pub allow_mixed: bool,
     pub author: Option<String>,
-    pub require_git_head_synced: bool,
     /// What the live LayrFS host of a `fuse` line reports. When its lower trees are the line's
     /// heads, only the paths it saw written are read; otherwise every file is.
     pub live: Option<LiveLower>,

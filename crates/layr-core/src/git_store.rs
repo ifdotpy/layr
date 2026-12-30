@@ -234,7 +234,7 @@ impl Repo {
         else { self.relink_worktree(line, root)?; }
         let branch = Self::line_attached_ref(line);
         self.check_branch_owner(&branch, Some(&dir))?;
-        if !self.sync_git_alternates_if_stale(&self.common_git()) { bail!("invalid Git alternates"); }
+        if !self.sync_git_alternates_if_stale() { bail!("invalid Git alternates"); }
         let oid = line.layer_heads.get("main").map(|s| GitOid::from_hex(s)).transpose()?;
         let work = if fresh && line.mount_kind == "fuse" { &dir } else { root };
         let synced = git::read_synced_index_head_checked(&dir)?;
@@ -382,7 +382,7 @@ impl Repo {
             else { names.iter().map(|n| self.get_ref("main", n)).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect() };
         let refs: Vec<_> = refs.into_iter().filter(|r| allowed(&r.name)).collect();
         let prune: Vec<_> = removed.iter().filter(|(n,_)| allowed(n)).cloned().collect();
-        self.mirror_git_refs(&dg, names, &refs, &prune, None)
+        self.mirror_git_refs(&dg, names, &refs, &prune)
     }
 }
 

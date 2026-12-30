@@ -193,7 +193,7 @@ mod tests {
         let alt = repo.common_git().join("objects/info/alternates");
         fs::write(&alt, format!("{}\n", alias.join(repo.pool.git_objects_dir().strip_prefix(&home)?).display()))?;
         fs::create_dir_all(repo.git_packs_dir())?;
-        for _ in 0..2 { assert!(repo.sync_git_alternates_if_stale(&repo.common_git())); }
+        for _ in 0..2 { assert!(repo.sync_git_alternates_if_stale()); }
         assert_eq!(fs::read_to_string(alt)?.lines().filter(|l| Path::new(l) == repo.git_packs_dir()).count(), 1);
         Ok(())
     }

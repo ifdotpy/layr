@@ -2,6 +2,7 @@ mod cc;
 mod clean;
 mod gc;
 mod save;
+mod save_ext4;
 mod seed_cc;
 mod stats;
 mod status;

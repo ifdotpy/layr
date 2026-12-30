@@ -179,20 +179,10 @@ pub fn attach_with_blobs(
         created_at,
     };
     repo.db.write(|tx| {
-        tx.execute(
-            "INSERT OR IGNORE INTO attachments(id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                rec.id,
-                rec.target_kind,
-                rec.target_id,
-                rec.kind.as_str(),
-                rec.author_peer,
-                rec.signature,
-                serde_json::to_string(&rec.payload)?,
-                serde_json::to_string(&rec.blobs)?,
-                rec.created_at
-            ],
+        layr_core::db::insert_attachment_ignore_tx(
+            tx, &rec.id, &rec.target_kind, &rec.target_id, rec.kind.as_str(),
+            &rec.author_peer, &rec.signature, &serde_json::to_string(&rec.payload)?,
+            &serde_json::to_string(&rec.blobs)?, rec.created_at,
         )?;
         Ok(())
     })?;
@@ -245,7 +235,7 @@ pub fn list_attachments(
             values.push(value);
         }
     }
-    let mut sql = "SELECT id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at FROM attachments".to_string();
+    let mut sql = format!("SELECT {} FROM attachments", layr_core::db::ATTACHMENT_SELECT_COLS);
     if !filters.is_empty() { sql.push_str(&format!(" WHERE {}", filters.join(" AND "))); }
     sql.push_str(" ORDER BY created_at ASC");
     repo.db.query_vec(&sql, rusqlite::params_from_iter(values), parse_attachment_row)

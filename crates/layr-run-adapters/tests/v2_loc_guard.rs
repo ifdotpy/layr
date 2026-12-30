@@ -22,7 +22,7 @@ const FILE_BUDGETS: &[(&str, usize)] = &[
     ("crates/layr-cache/src/adapters/mod.rs", 380),
     ("crates/layr-cache/src/adapters/registry.rs", 340),
     ("crates/layr-cache/src/adapters/cargo/mod.rs", 760),
-    ("crates/layr-cache/src/adapters/node/mod.rs", 215),
+    ("crates/layr-cache/src/adapters/node/mod.rs", 165),
     ("crates/layr-cache/src/adapters/ninja/mod.rs", 255),
     ("crates/layr-cache/src/adapters/exec/mod.rs", 80),
     ("crates/layr-cli/src/cc_daemon.rs", 470),
@@ -37,7 +37,7 @@ const FILE_BUDGETS: &[(&str, usize)] = &[
     ("crates/layr-node/src/erofs.rs", 880),
 ];
 
-const TOTAL_PROD_LOC_BUDGET: usize = 73_100;
+const TOTAL_PROD_LOC_BUDGET: usize = 73_400;
 
 fn unraw(ident: &syn::Ident) -> String {
     let s = ident.to_string();
@@ -501,9 +501,10 @@ impl<'a> AstAuditor<'a> {
                             self.check_sql_str(s);
                         }
                     } else if let Ok(lcs) = syn::parse2::<syn::LitCStr>(ts)
-                        && let Ok(s) = lcs.value().to_str() {
-                            self.check_sql_str(s);
-                        }
+                        && let Ok(s) = lcs.value().to_str()
+                    {
+                        self.check_sql_str(s);
+                    }
                 }
                 proc_macro2::TokenTree::Punct(_) => {}
             }

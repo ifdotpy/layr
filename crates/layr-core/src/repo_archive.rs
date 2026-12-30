@@ -508,8 +508,7 @@ impl Repo {
         drop(barrier);
         drop(moves);
         let line = self.get_line(name)?.context("restored row vanished")?;
-        let dg = self.line_git_dir(&line);
-        if !self.sync_git_alternates_if_stale(&dg) { eprintln!("warning: restored line '{name}', but its Git alternates could not be refreshed"); }
+        if !self.sync_git_alternates_if_stale() { eprintln!("warning: restored line '{name}', but its Git alternates could not be refreshed"); }
         self.sync_line_cache_excludes(&line);
         Ok(line)
     }

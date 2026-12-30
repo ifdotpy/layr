@@ -1150,8 +1150,26 @@ fn normalize_legacy_argv(mut argv: Vec<String>) -> Vec<String> {
         return argv;
     }
     if matches!(sub, "op" | "change" | "peer" | "host" | "node" | "line" | "checkpoint" | "queue") {
-        let Some(j) = next(&argv, i + 1) else {
+        let next_j = next(&argv, i + 1);
+        let help_req = help || argv[i + 1..].iter().any(|a| a == "-h" || a == "--help");
+        let Some(j) = next_j else {
+            if sub == "host" { argv[i] = "daemon".to_string(); }
             return argv;
+        };
+        let has_flag = |flag: &str| argv[j + 1..].iter().any(|a| a == flag || a.starts_with(&format!("{flag}=")));
+        let has_line_new_name = || {
+            let mut k = j + 1;
+            while k < argv.len() {
+                let a = argv[k].as_str();
+                if a == "--" { return k + 1 < argv.len(); }
+                if matches!(a, "--from" | "--attach" | "--allow-write" | "--deny-write" | "--home" | "-p" | "--project" | "-l" | "--line" | "-C") {
+                    k += 2;
+                    continue;
+                }
+                if !a.starts_with('-') { return true; }
+                k += 1;
+            }
+            false
         };
         let pair: Option<&[&str]> = match (sub, argv[j].as_str()) {
             ("op", "log") => Some(&["undo", "--log"]),
@@ -1165,9 +1183,10 @@ fn normalize_legacy_argv(mut argv: Vec<String>) -> Vec<String> {
             ("peer", "serve") => Some(&["daemon", "start", "--role=peer"]),
             ("node", "serve") => Some(&["daemon", "start", "--role=node"]),
             ("node", "status") => Some(&["daemon", "status", "--role=node"]),
-            ("node", "mount") => Some(&["fork"]),
-            ("node", "unmount") | ("line", "delete") => Some(&["close"]),
-            ("line", "new") => Some(&["fork"]),
+            ("node", "mount") if help_req || has_flag("--pod-id") => Some(&["fork"]),
+            ("node", "unmount") if help_req || has_flag("--pod-id") => Some(&["close"]),
+            ("line", "delete") => Some(&["close"]),
+            ("line", "new") if help_req || has_line_new_name() => Some(&["fork"]),
             ("line", "list") => Some(&["fork", "--list"]),
             ("checkpoint", "save") => Some(&["snap", "--checkpoint"]),
             ("checkpoint", "list") => Some(&["undo", "--checkpoints"]),
@@ -1446,7 +1465,8 @@ mod surface_tests {
             path.push(sub.get_name().to_string());
             let has_children = sub.get_subcommands().any(|c| c.get_name() != "help");
             if has_children {
-                if sub.is_args_conflicts_with_subcommands_set()
+                if !sub.is_subcommand_required_set()
+                    || sub.is_args_conflicts_with_subcommands_set()
                     || sub.get_positionals().next().is_some()
                 {
                     out.insert(path.join(" "));
@@ -1498,6 +1518,12 @@ mod surface_tests {
         let exempt_map = toml::from_str::<ExemptFile>(&exempt_raw)
             .unwrap_or_else(|e| panic!("parse {}: {e}", exempt_path.display()))
             .exempt;
+        const MAX_EXEMPT_LEAVES: usize = 21;
+        assert!(
+            exempt_map.len() <= MAX_EXEMPT_LEAVES,
+            "exempt.toml grew past cap ({} > {MAX_EXEMPT_LEAVES}); write real cost contracts under tests/it/costs/ instead",
+            exempt_map.len(),
+        );
         for (leaf, reason) in &exempt_map {
             assert!(!reason.trim().is_empty(), "exempt.toml entry `{leaf}` must give a non-empty reason");
         }
@@ -1539,6 +1565,44 @@ mod surface_tests {
             .map(str::to_owned)
             .collect();
         assert_eq!(listed, expected, "layr --help Commands: section drifted from Cli::command()");
+    }
+
+    #[test]
+    fn legacy_alias_safety_matrix() {
+        let parse = |args: &[&str]| {
+            let norm = normalize_legacy_argv(args.iter().map(|s| s.to_string()).collect());
+            Cli::try_parse_from(norm)
+        };
+        // Safety: missing required args MUST fail instead of mutating or listing workspaces.
+        assert!(parse(&["layr", "node", "unmount", "myline"]).is_err(), "node unmount <name> must NOT close a workspace");
+        assert!(parse(&["layr", "node", "unmount", "myline", "--force"]).is_err());
+        assert!(parse(&["layr", "node", "mount"]).is_err(), "bare node mount must NOT list workspaces");
+        assert!(parse(&["layr", "node", "mount", "foo"]).is_err(), "node mount <name> must NOT fork a workspace");
+        assert!(parse(&["layr", "line", "new"]).is_err(), "bare line new must NOT list workspaces");
+        assert!(parse(&["layr", "line", "new", "--from", "main"]).is_err(), "flag value must NOT count as line name");
+
+        // Positive: valid legacy forms still parse into their exact canonical commands.
+        assert!(matches!(parse(&["layr", "node", "unmount", "--pod-id", "p1"]).unwrap().cmd, Cmd::Close { pod_id: Some(ref p), .. } if p == "p1"));
+        assert!(matches!(parse(&["layr", "node", "mount", "--pod-id", "p1"]).unwrap().cmd, Cmd::Fork(ref o) if o.pod_id.as_deref() == Some("p1")));
+        assert!(matches!(parse(&["layr", "line", "new", "feat"]).unwrap().cmd, Cmd::Fork(ref o) if o.name.as_deref() == Some("feat")));
+        assert!(matches!(parse(&["layr", "line", "new", "--from", "main", "feat"]).unwrap().cmd, Cmd::Fork(ref o) if o.name.as_deref() == Some("feat") && o.from.as_deref() == Some("main")));
+        assert!(matches!(parse(&["layr", "line", "list"]).unwrap().cmd, Cmd::Fork(ref o) if o.list));
+        assert!(matches!(parse(&["layr", "line", "delete", "feat"]).unwrap().cmd, Cmd::Close { name: Some(ref n), .. } if n == "feat"));
+        assert!(matches!(parse(&["layr", "host", "start"]).unwrap().cmd, Cmd::Daemon { sub: DaemonCmd::Start(_) }));
+        assert!(matches!(parse(&["layr", "host", "stop"]).unwrap().cmd, Cmd::Daemon { sub: DaemonCmd::Stop }));
+        assert!(matches!(parse(&["layr", "host", "status"]).unwrap().cmd, Cmd::Daemon { sub: DaemonCmd::Status { .. } }));
+        assert!(matches!(parse(&["layr", "peer", "serve"]).unwrap().cmd, Cmd::Daemon { sub: DaemonCmd::Start(_) }));
+        assert!(matches!(parse(&["layr", "node", "serve"]).unwrap().cmd, Cmd::Daemon { sub: DaemonCmd::Start(_) }));
+        assert!(matches!(parse(&["layr", "node", "status"]).unwrap().cmd, Cmd::Daemon { sub: DaemonCmd::Status { .. } }));
+        assert!(matches!(parse(&["layr", "checkpoint", "save", "-m", "cp"]).unwrap().cmd, Cmd::Snap(ref o) if o.checkpoint));
+        assert!(matches!(parse(&["layr", "checkpoint", "list"]).unwrap().cmd, Cmd::Undo { checkpoints: true, .. }));
+        assert!(matches!(parse(&["layr", "queue", "list"]).unwrap().cmd, Cmd::Land(_)));
+        assert_eq!(normalize_legacy_argv(vec!["layr".into(), "queue".into(), "list".into()]), vec!["layr", "land", "--list-queue"]);
+        assert!(matches!(parse(&["layr", "queue", "run"]).unwrap().cmd, Cmd::Land(_)));
+        assert_eq!(normalize_legacy_argv(vec!["layr".into(), "queue".into(), "run".into()]), vec!["layr", "land", "--drain"]);
+        // Help forms for bare `host` and `help host` rewrite to `daemon`.
+        assert_eq!(normalize_legacy_argv(vec!["layr".into(), "host".into(), "--help".into()]), vec!["layr", "daemon", "--help"]);
+        assert_eq!(normalize_legacy_argv(vec!["layr".into(), "help".into(), "host".into()]), vec!["layr", "help", "daemon"]);
     }
 
     #[test]

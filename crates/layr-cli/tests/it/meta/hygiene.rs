@@ -538,35 +538,36 @@ fn costs_hierarchy_has_one_strict_contract_per_leaf_and_no_orphans() {
                 }
                 let mut contract_tests = 0usize;
                 for item in &parsed.items {
-                    if let Item::Fn(f) = item {
-                        let is_test = f.attrs.iter().any(|a| a.path().is_ident("test"));
-                        if !is_test { continue; }
-                        if f.sig.ident != "contract" {
-                            errors.push(format!("{}: #[test] function must be named `contract`, found `{}`", path.display(), f.sig.ident));
-                        }
-                        for attr in &f.attrs {
-                            if attr.path().is_ident("ignore") || attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr") {
-                                errors.push(format!("{}: #[ignore]/#[cfg] forbidden on fn contract", path.display()));
+                    match item {
+                        Item::Use(_) => {}
+                        Item::Fn(f) => {
+                            if f.sig.ident != "contract" {
+                                errors.push(format!("{}: only `#[test] fn contract()` is allowed in costs/, found `{}`", path.display(), f.sig.ident));
+                                continue;
                             }
-                        }
-                        struct CallsContract(bool);
-                        impl<'ast> Visit<'ast> for CallsContract {
-                            fn visit_expr_call(&mut self, node: &'ast ExprCall) {
-                                if let Expr::Path(ExprPath { path, .. }) = &*node.func {
-                                    let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
-                                    if segs.ends_with(&["cost".into(), "contract".into()]) {
-                                        self.0 = true;
+                            if f.attrs.len() != 1 || !f.attrs[0].path().is_ident("test") {
+                                errors.push(format!("{}: fn contract must carry ONLY `#[test]` (no #[should_panic]/#[ignore]/#[cfg])", path.display()));
+                            }
+                            let is_direct_contract_call = match f.block.stmts.as_slice() {
+                                [syn::Stmt::Expr(Expr::Call(call), _)] => match &*call.func {
+                                    Expr::Path(ExprPath { path: p, .. }) => {
+                                        let segs: Vec<String> = p.segments.iter().map(|s| s.ident.to_string()).collect();
+                                        segs == ["cost", "contract"]
+                                            || segs == ["crate", "cost", "contract"]
+                                            || segs == ["layr_testkit", "cost", "contract"]
                                     }
-                                }
-                                visit::visit_expr_call(self, node);
+                                    _ => false,
+                                },
+                                _ => false,
+                            };
+                            if !is_direct_contract_call {
+                                errors.push(format!("{}: fn contract body must be a single top-level `cost::contract(...)` call", path.display()));
                             }
+                            contract_tests += 1;
                         }
-                        let mut v = CallsContract(false);
-                        v.visit_item_fn(f);
-                        if !v.0 {
-                            errors.push(format!("{}: fn contract must call `cost::contract(...)`", path.display()));
+                        _ => {
+                            errors.push(format!("{}: only `use` and `#[test] fn contract()` items are allowed in costs/", path.display()));
                         }
-                        contract_tests += 1;
                     }
                 }
                 if contract_tests != 1 {
@@ -584,11 +585,23 @@ fn costs_hierarchy_has_one_strict_contract_per_leaf_and_no_orphans() {
         }
     }
 
+    let it_main = manifest_dir().join("tests/it/main.rs");
+    let it_main_ast = syn::parse_file(&fs::read_to_string(&it_main).unwrap()).unwrap();
+    let has_plain_mod_costs = it_main_ast.items.iter().any(|item| match item {
+        Item::Mod(m) => {
+            m.ident == "costs"
+                && m.content.is_none()
+                && !m.attrs.iter().any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
+        }
+        _ => false,
+    });
+    assert!(has_plain_mod_costs, "tests/it/main.rs must contain an unconditional `mod costs;`");
+
     let root = manifest_dir().join("tests/it/costs");
     let mut errors = Vec::new();
     let mut leaf_count = 0usize;
     check_costs_dir(&root, 0, &mut errors, &mut leaf_count);
-    assert!(leaf_count >= 50, "expected >= 50 leaf cost contracts under costs/, found {leaf_count}");
+    assert!(leaf_count >= 55, "expected >= 55 leaf cost contracts under costs/, found {leaf_count}");
     assert!(
         errors.is_empty(),
         "costs/ hierarchy hygiene check failed:\n  - {}",

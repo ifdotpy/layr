@@ -1334,20 +1334,14 @@ impl CreatedLine {
     }
 }
 
-#[derive(clap::Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct LineNewArgs {
     pub name: String,
-    #[arg(long)]
     pub from: Option<String>,
-    #[arg(long)]
     pub attach: Option<PathBuf>,
-    #[arg(long)]
     pub no_private: bool,
-    #[arg(long)]
     pub read_only: bool,
-    #[arg(long = "allow-write", value_delimiter = ',')]
     pub allow_write: Vec<String>,
-    #[arg(long = "deny-write", value_delimiter = ',')]
     pub deny_write: Vec<String>,
 }
 

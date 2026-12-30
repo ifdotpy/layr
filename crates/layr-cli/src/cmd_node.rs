@@ -17,31 +17,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[derive(clap::Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct NodeMountArgs {
-    #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET)]
     pub socket: PathBuf,
-    #[arg(long)]
     pub workspace: Option<PathBuf>,
-    #[arg(long, default_value = layr_node::client::DEFAULT_CACHE_NAME)]
     pub cache_name: String,
-    #[arg(long, default_value = "target")]
     pub target_path: String,
-    #[arg(long)]
     pub pod_id: String,
-    #[arg(long)]
     pub remote: Option<String>,
-    #[arg(long)]
     pub s3: Option<String>,
-    #[arg(long)]
     pub tree_id: Option<String>,
-    #[arg(long = "from-state")]
     pub from_state: Option<String>,
-    #[arg(long = "extra-lower")]
     pub extra_lower: Vec<String>,
-    #[arg(long, default_value = "erofs-overlay")]
     pub mode: String,
-    #[arg(long)]
     pub skip_git_mtime_sync: bool,
 }
 

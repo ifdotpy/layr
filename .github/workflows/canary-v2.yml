@@ -23,6 +23,7 @@ jobs:
       matrix: ${{ steps.emit.outputs.matrix }}
       ninja_floor: ${{ steps.emit.outputs.ninja_floor }}
       clang_floor: ${{ steps.emit.outputs.clang_floor }}
+      apple_clang_floor: ${{ steps.emit.outputs.apple_clang_floor }}
       pnpm_floor: ${{ steps.emit.outputs.pnpm_floor }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -48,10 +49,12 @@ jobs:
             }' adapters.json)"
           NINJA_FLOOR="$(jq -er '(.floor.ninja | select(type == "string" and length > 0)) // error("missing floor.ninja")' adapters.json)"
           CLANG_FLOOR="$(jq -er '(.floor.clang | select(type == "string" and length > 0)) // error("missing floor.clang")' adapters.json)"
+          APPLE_CLANG_FLOOR="$(jq -er '(.floor["apple-clang"] | select(type == "string" and length > 0)) // error("missing floor.apple-clang")' adapters.json)"
           PNPM_FLOOR="$(jq -er '(.floor.pnpm | select(type == "string" and length > 0)) // error("missing floor.pnpm")' adapters.json)"
           echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
           echo "ninja_floor=${NINJA_FLOOR}" >> "$GITHUB_OUTPUT"
           echo "clang_floor=${CLANG_FLOOR}" >> "$GITHUB_OUTPUT"
+          echo "apple_clang_floor=${APPLE_CLANG_FLOOR}" >> "$GITHUB_OUTPUT"
           echo "pnpm_floor=${PNPM_FLOOR}" >> "$GITHUB_OUTPUT"
           echo "Matrix: ${MATRIX}"
 
@@ -156,7 +159,7 @@ jobs:
       - name: Install ninja and verify Apple Clang / Ninja floors
         run: |
           brew install ninja
-          python3 - "${{ needs.plan.outputs.ninja_floor }}" <<'PY'
+          python3 - "${{ needs.plan.outputs.ninja_floor }}" "${{ needs.plan.outputs.apple_clang_floor }}" <<'PY'
           import re, subprocess, sys
           def parse_ver(out):
               tail = out.split("version ", 1)[1] if "version " in out else out
@@ -166,9 +169,10 @@ jobs:
           n_got = parse_ver(subprocess.check_output(["ninja", "--version"], text=True))
           n_min = tuple(int(x) for x in sys.argv[1].split('.'))
           c_got = parse_ver(subprocess.check_output(["clang", "--version"], text=True))
-          print(f"ninja {n_got} >= floor {n_min}; apple-clang {c_got} >= (16, 0, 0)")
+          c_min = tuple(int(x) for x in sys.argv[2].split('.'))
+          print(f"ninja {n_got} >= floor {n_min}; apple-clang {c_got} >= floor {c_min}")
           assert n_got >= n_min
-          assert c_got >= (16, 0, 0)
+          assert c_got >= c_min
           PY
       - name: Run APFS adapter & cache scenarios on macOS 15
         run: |
