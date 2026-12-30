@@ -85,13 +85,10 @@ impl PeerServeFlags {
     }
 }
 
-#[derive(clap::Args, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct PeerServeOptions {
-    #[arg(long, default_value = "0.0.0.0:7420")]
     pub listen: String,
-    #[arg(skip)]
     pub pair_caps: Option<Vec<String>>,
-    #[command(flatten)]
     pub flags: PeerServeFlags,
 }
 
@@ -143,7 +140,7 @@ fn prewarm_object_pool_page_cache(home: &Path, stop: &AtomicBool) {
             }
         }
     }
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
     let (mut warmed_files, mut warmed_bytes, mut capped) = (0usize, 0u64, false);
     let mut buf = vec![0u8; 256 * 1024];
     for (_, len, path) in files {
@@ -1015,30 +1012,6 @@ fn pool_object_stats(home: &Path) -> ((u64, u64), (u64, u64)) {
     )
 }
 
-#[derive(clap::Args, Debug)]
-pub struct MigrateGit {
-    /// Switch all active and archived lines after verification. Stop native Git writers first.
-    #[arg(long)]
-    apply: bool,
-    /// Retain the original .git directories after successful verification
-    #[arg(long, requires = "apply")]
-    keep_backup: bool,
-}
-
-pub fn cmd_migrate_git(ctx: &CliCtx, args: MigrateGit) -> Result<()> {
-    let report = Repo::migrate_git(&ctx.home, &ctx.require_project()?, args.apply, args.keep_backup)?;
-    ctx.emit_or(&report, || {
-        if report.state == "shared" { println!("Already using shared common.git"); return; }
-        let title = if args.apply { "Verified migration" } else { "Migration plan" };
-        println!("{title}: {} lines ({} archived), {} refs, {} native-only objects",
-            report.lines, report.archived, report.refs.len(), report.native_objects);
-        for (name, oid) in &report.refs { println!("  {name} {oid}"); }
-        for (name, id) in &report.storage_ids { println!("  {name} worktree id {id}"); }
-        if let Some(path) = &report.backup { println!("Backup: {}", path.display()); }
-        if !args.apply { println!("Stop native Git writers, then run layr sys migrate-git --apply to switch to common.git"); }
-    })
-}
-
 pub fn cmd_ref_native(ctx: &CliCtx, line_name: Option<String>) -> Result<()> {
     let project = ctx.require_project()?;
     let target = line_name.or_else(|| ctx.explicit_line.clone());
@@ -1089,14 +1062,74 @@ pub fn cmd_ref_import(ctx: &CliCtx, refs: Vec<String>, immutable: bool, dry_run:
     })
 }
 
+#[cfg(unix)]
+fn home_disk_space(home: &Path) -> Option<(u64, u64)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let target = home.ancestors().find(|p| p.exists())?;
+    let c = CString::new(target.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 { return None; }
+    let fr = st.f_frsize as u64;
+    Some(((st.f_bavail as u64).saturating_mul(fr), (st.f_blocks as u64).saturating_mul(fr)))
+}
+
+#[cfg(not(unix))]
+fn home_disk_space(_home: &Path) -> Option<(u64, u64)> { None }
+
 pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
     let cfg = GlobalConfig::load_or_init(&ctx.home)?;
-    let projects = Repo::list_projects(&ctx.home)?;
+    let mut project_set: std::collections::BTreeSet<String> = Repo::list_projects(&ctx.home)?.into_iter().collect();
+    if let Ok(rd) = std::fs::read_dir(ctx.home.join("projects")) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.join("meta.sqlite").symlink_metadata().is_ok()
+                || p.join("common.git").symlink_metadata().is_ok()
+                || p.join("common.git.migrating").symlink_metadata().is_ok()
+            {
+                project_set.insert(e.file_name().to_string_lossy().to_string());
+            }
+        }
+    }
+    let projects: Vec<String> = project_set.into_iter().collect();
     let mut stores = std::collections::BTreeMap::new();
+    let mut warnings = Vec::new();
     for project in &projects {
-        let store = Repo::git_layout(&ctx.home, project).map(str::to_owned)
-            .unwrap_or_else(|e| format!("incomplete Git migration or invalid layout: {e:#}"));
+        let store = Repo::git_layout(&ctx.home, project).to_owned();
+        if store != "shared common.git" {
+            warnings.push(format!("project '{project}': {store}"));
+        }
         stores.insert(project, store);
+        let db_path = ctx.home.join("projects").join(project).join("meta.sqlite");
+        if let Some(ver) = layr_core::ProjectDb::open_probe_schema_version(&db_path) {
+            if ver < layr_core::db::CURRENT_SCHEMA_VERSION {
+                warnings.push(format!("project '{project}': legacy SQLite schema v{ver} (< v{}); open once with layr v2.23.x before upgrading",
+                    layr_core::db::CURRENT_SCHEMA_VERSION));
+            } else if ver > layr_core::db::CURRENT_SCHEMA_VERSION {
+                warnings.push(format!("project '{project}': newer SQLite schema v{ver} (> v{}); upgrade layr before running sweep/GC",
+                    layr_core::db::CURRENT_SCHEMA_VERSION));
+            }
+        } else if db_path.symlink_metadata().is_ok() {
+            warnings.push(format!("project '{project}': unreadable meta.sqlite ({}) — blocks pool GC and overlap checks", db_path.display()));
+        }
+        let stats_path = ctx.home.join("projects").join(project).join("action_cache_stats.json");
+        if let Ok(raw) = std::fs::read_to_string(&stats_path)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(err) = val.get("last_remote_error").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+        {
+            let count = val.get("remote_errors").and_then(|v| v.as_u64()).unwrap_or(0);
+            warnings.push(format!("project '{project}': remote action cache errors={count} (last: {err}); clear with `layr cache stats --reset`"));
+        }
+    }
+    let disk = home_disk_space(&ctx.home);
+    if let Some((free, total)) = disk {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let low_abs = total >= 10 * GIB && free < 5 * GIB;
+        let low_pct = total > 0 && free.saturating_mul(20) < total && free < 20 * GIB;
+        if low_abs || low_pct {
+            warnings.push(format!("low disk space on {}: {:.2} GiB free of {:.2} GiB",
+                ctx.home.display(), free as f64 / (1024.0 * 1024.0 * 1024.0), total as f64 / (1024.0 * 1024.0 * 1024.0)));
+        }
     }
     let ((blob_count, blob_bytes), (git_count, git_bytes)) = pool_object_stats(&ctx.home);
     let git_ver = std::process::Command::new("git").arg("--version").output().ok()
@@ -1117,11 +1150,17 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
         "home": ctx.home, "peer_id": cfg.peer.id, "peer_name": cfg.peer.name,
         "projects": projects, "git_stores": stores, "remotes": cfg.remotes.len(), "git": git_ver, "vfs": vfs_info,
         "objects_blobs": blob_count, "objects_git": git_count, "objects_bytes": blob_bytes + git_bytes,
+        "home_free_bytes": disk.map(|(f, _)| f), "home_total_bytes": disk.map(|(_, t)| t), "warnings": warnings,
     }), || {
         println!("Layr v2 Doctor\n  Home:       {}\n  Peer:       {} ({})\n  Git:        {git_ver}\n  VFS:        {vfs_info}\n  Projects:   {} ({:?})\n  Remotes:    {}\n  ObjectPool: {blob_count} blobs + {git_count} git objects ({:.2} MiB)",
             ctx.home.display(), cfg.peer.name, cfg.peer.id, projects.len(), projects, cfg.remotes.len(),
             mib(blob_bytes + git_bytes));
+        if let Some((free, total)) = disk {
+            println!("  Disk:       {:.2} GiB free / {:.2} GiB total",
+                free as f64 / (1024.0 * 1024.0 * 1024.0), total as f64 / (1024.0 * 1024.0 * 1024.0));
+        }
         for (project, store) in &stores { println!("  Git store:  {project}: {store}"); }
+        for w in &warnings { println!("  Warning:    {w}"); }
     })
 }
 
@@ -1145,7 +1184,13 @@ pub fn cmd_gc(ctx: &CliCtx, stats_only: bool, grace_secs: u64, max_cache_gb: Opt
     }
     let grace = Duration::from_secs(grace_secs);
     for proj in Repo::list_projects(&ctx.home)? {
-        let Ok(repo) = Repo::open(&ctx.home, &proj) else { continue };
+        let repo = match Repo::open(&ctx.home, &proj) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("warning: sys gc skipped project '{proj}': {e:#}");
+                continue;
+            }
+        };
         if repo.db.skip_for_sweep("sys gc") { continue; }
         if let Some(gb) = max_cache_gb {
             let rep = CacheManager::evict_lru(&repo, 3usize, gb * 1024 * 1024 * 1024)?;
@@ -1413,5 +1458,36 @@ mod tests {
 
         server_a.shutdown();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stats_reset_clears_counters_and_doctor_warns_without_creating_pool() {
+        let home = std::env::temp_dir().join(format!(
+            "layr-stats-reset-{}-{}",
+            std::process::id(),
+            uuid::Uuid::now_v7().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let repo = Repo::init(&home, "demo").unwrap();
+        let stats_path = repo.project_dir.join("action_cache_stats.json");
+        std::fs::write(&stats_path, r#"{"hits":3,"misses":2,"remote_errors":42,"last_remote_error":"wsl (put): 503 readonly_db"}"#).unwrap();
+        drop(repo);
+        std::fs::remove_dir_all(home.join("objects")).unwrap();
+
+        let cli_doc = crate::Cli::try_parse_from([
+            "layr", "--home", home.to_str().unwrap(), "sys", "doctor",
+        ]).unwrap();
+        assert_eq!(crate::run_cli(cli_doc).unwrap(), 0);
+        assert!(!home.join("objects").exists(), "sys doctor with remote warning must remain read-only");
+
+        let cli_reset = crate::Cli::try_parse_from([
+            "layr", "--home", home.to_str().unwrap(), "-p", "demo", "cache", "stats", "--reset",
+        ]).unwrap();
+        assert_eq!(crate::run_cli(cli_reset).unwrap(), 0);
+        let after = layr_cache::ActionCache::stats(&Repo::open(&home, "demo").unwrap().db).unwrap();
+        assert_eq!((after.hits, after.misses, after.remote_errors), (0, 0, 0));
+        assert!(after.last_remote_error.is_none());
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

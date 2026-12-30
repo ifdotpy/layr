@@ -173,7 +173,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let pool = ObjectPool::open(dir.join("objects")).unwrap();
-        let hub = FuseHub::with_defaults();
+        let hub = FuseHub::default();
         let vfs = Arc::new(
             LineVfs::open(LineConfig::new(
                 "stub-line",
@@ -204,19 +204,7 @@ mod tests {
         let err = hub.unmount_line_checked("stub-line", None).unwrap_err();
         assert!(err.to_string().contains("Unsupported on this OS"), "unexpected error: {err}");
 
-        let err = hub.fsmonitor_since("stub-line", 0).unwrap_err();
-        assert!(
-            err.to_string().contains("Unsupported on this OS"),
-            "unexpected error: {err}"
-        );
-
         let err = hub.fsmonitor_query_v2("stub-line", "layr:0").unwrap_err();
-        assert!(
-            err.to_string().contains("Unsupported on this OS"),
-            "unexpected error: {err}"
-        );
-
-        let err = hub.checkpoint_line("stub-line", "cp0").unwrap_err();
         assert!(
             err.to_string().contains("Unsupported on this OS"),
             "unexpected error: {err}"

@@ -224,19 +224,24 @@ impl ReadThroughFetcher for ReadThroughCascade {
 
 const ACTION_PEER_TIMEOUT: Duration = Duration::from_secs(6);
 const ACTION_PEER_BACKOFF_SECS: u64 = 15;
+const ACTION_PEER_MAX_BACKOFF_SECS: u64 = 300;
+const ACTION_PEER_RO_BACKOFF_SECS: u64 = 120;
+const ACTION_PEER_RO_MAX_BACKOFF_SECS: u64 = 900;
 
 #[derive(Clone, Debug)]
 struct ActionPeerEndpoint {
     name: String,
     client: PeerClient,
-    backoff_file: PathBuf,
+    read_backoff: PathBuf,
+    read_proj_backoff: PathBuf,
+    write_backoff: PathBuf,
 }
 
 /// Priority-ordered Layr peer client for `layr-cc` (`ActionCacheRemote`).
 ///
-/// Uses a short cross-process offline backoff file under `<home>/peer_backoff/` so parallel
-/// `ninja`/`make` `layr-cc` invocations skip unreachable peers immediately without stalling,
-/// while emitting a visible degraded-mode diagnostic to stderr on every backoff window entry.
+/// Uses separate cross-process read and write circuit-breaker files under `<home>/peer_backoff/`
+/// so a read-only or degraded peer stays readable while writes back off exponentially without
+/// hammering the server, emitting a visible degraded-mode diagnostic on each backoff window entry.
 #[derive(Clone, Debug)]
 pub struct PeerActionCache {
     project: String,
@@ -261,10 +266,7 @@ impl PeerActionCache {
     /// Returns `Ok(None)` when `LAYR_CC_LOCAL_ONLY=1` or no cache-enabled `peer://`/`layr://`
     /// remotes are configured.
     pub fn from_repo(repo: &Repo) -> Result<Option<Self>> {
-        if std::env::var("LAYR_CC_LOCAL_ONLY")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
-        {
+        if layr_cache::env_flag("LAYR_CC_LOCAL_ONLY") {
             return Ok(None);
         }
         Self::from_repo_ignoring_env(repo)
@@ -275,13 +277,20 @@ impl PeerActionCache {
     pub fn from_repo_ignoring_env(repo: &Repo) -> Result<Option<Self>> {
         let (cfg, merged) = effective_remotes(repo);
         let backoff_dir = repo.home.join("peer_backoff");
+        let proj_tag = hex::encode(&blake3::hash(repo.project.as_bytes()).as_bytes()[..8]);
         let peers: Vec<ActionPeerEndpoint> = by_priority(merged).into_iter()
             .filter(|(_, p)| p.caches != CacheSyncPolicy::Never && serves_project(p, &repo.project))
             .filter_map(|(name, policy)| {
                 let (RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url }) = RemoteTransport::parse(&policy.url).ok()? else { return None };
                 let tag = hex::encode(&blake3::hash(base_url.as_bytes()).as_bytes()[..8]);
                 let client = PeerClient::new_with_timeout(base_url, cfg.peer.clone(), ACTION_PEER_TIMEOUT).ok()?.with_bearer_token(policy.auth_token);
-                Some(ActionPeerEndpoint { name, client, backoff_file: backoff_dir.join(format!("action-{tag}.ts")) })
+                Some(ActionPeerEndpoint {
+                    name,
+                    client,
+                    read_backoff: backoff_dir.join(format!("action-r-{tag}.ts")),
+                    read_proj_backoff: backoff_dir.join(format!("action-r-{tag}-{proj_tag}.ts")),
+                    write_backoff: backoff_dir.join(format!("action-w-{tag}-{proj_tag}.ts")),
+                })
             })
             .collect();
         if peers.is_empty() {
@@ -292,6 +301,11 @@ impl PeerActionCache {
             peers,
             last_degraded: Arc::new(Mutex::new(None)),
         }))
+    }
+
+    /// True if at least one peer's write circuit is currently closed (eligible for background PUT).
+    pub fn has_writable_peer(&self) -> bool {
+        self.peers.iter().any(|ep| !Self::is_in_backoff(&ep.write_backoff))
     }
 
     /// Return the most recent degraded-mode diagnostic emitted by this instance.
@@ -305,26 +319,96 @@ impl PeerActionCache {
         self.last_degraded.lock().ok().and_then(|mut g| g.take())
     }
 
+    fn with_backoff_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
+        static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+        let _mem = LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+        let _file = path.parent().and_then(|dir| {
+            let _ = std::fs::create_dir_all(dir);
+            let f = std::fs::OpenOptions::new().create(true).read(true).append(true)
+                .open(dir.join("action-backoff.lock")).ok()?;
+            let _ = f.lock();
+            Some(f)
+        });
+        f()
+    }
+
+    fn parse_backoff(raw: &str) -> (i64, u32) {
+        let mut it = raw.split_whitespace();
+        let until = it.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+        let strikes = it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(u32::from(until > 0));
+        (until, strikes)
+    }
+
+    fn read_backoff_state(path: &Path) -> (i64, u32) {
+        std::fs::read_to_string(path).map_or((0, 0), |raw| Self::parse_backoff(&raw))
+    }
+
     fn is_in_backoff(path: &Path) -> bool {
-        std::fs::read_to_string(path).ok().and_then(|r| r.trim().parse::<i64>().ok())
-            .is_some_and(|until| layr_core::now_unix() < until)
+        layr_core::now_unix() < Self::read_backoff_state(path).0
+    }
+
+    fn is_write_storage_err(compact: &str) -> bool {
+        compact.contains("readonly_db")
+            || compact.contains("readonly database")
+            || compact.contains("storage_full")
+            || compact.contains("(503 ")
+            || compact.contains("(403 ")
+            || compact.contains("(507 ")
+    }
+
+    fn record_backoff(path: &Path, base: u64, max: u64) -> (bool, u64) {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self::with_backoff_lock(path, || {
+            let now = layr_core::now_unix();
+            let (prev_until, prev_strikes) = Self::read_backoff_state(path);
+            if now < prev_until {
+                return (true, (prev_until - now) as u64);
+            }
+            let strikes = prev_strikes.saturating_add(1);
+            let secs = base.saturating_mul(1u64 << (strikes - 1).min(4)).min(max);
+            if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let pid = std::process::id();
+            let state = format!("{} {strikes} {pid}-{seq}", now + secs as i64);
+            let tmp = path.with_extension(format!("tmp.{pid}.{seq}"));
+            if std::fs::write(&tmp, &state).is_ok() {
+                if std::fs::rename(&tmp, path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                    let _ = std::fs::write(path, &state);
+                }
+            } else {
+                let _ = std::fs::write(path, &state);
+            }
+            (false, secs)
+        })
     }
 
     fn mark_backoff(&self, ep: &ActionPeerEndpoint, op: &str, err: &anyhow::Error) -> String {
-        let was_active = Self::is_in_backoff(&ep.backoff_file);
-        if let Some(parent) = ep.backoff_file.parent() { let _ = std::fs::create_dir_all(parent); }
-        let until_str = (layr_core::now_unix() + ACTION_PEER_BACKOFF_SECS as i64).to_string();
-        let tmp = ep.backoff_file.with_extension(format!("tmp.{}", std::process::id()));
-        if std::fs::write(&tmp, &until_str).is_ok() { let _ = std::fs::rename(&tmp, &ep.backoff_file); }
-        else { let _ = std::fs::write(&ep.backoff_file, &until_str); }
         let raw = err.to_string();
         let first = raw.lines().next().unwrap_or("unreachable").trim();
         let compact = first.find("failed (").map(|i| &first[i..]).unwrap_or(first);
+        let (was_active, backoff_secs) = if op == "put" {
+            let (base, max) = if Self::is_write_storage_err(compact) {
+                (ACTION_PEER_RO_BACKOFF_SECS, ACTION_PEER_RO_MAX_BACKOFF_SECS)
+            } else {
+                (ACTION_PEER_BACKOFF_SECS, ACTION_PEER_MAX_BACKOFF_SECS)
+            };
+            Self::record_backoff(&ep.write_backoff, base, max)
+        } else {
+            // Scope HTTP status failures (e.g., 500 on a legacy/broken project) to this project so
+            // healthy sibling projects on the same peer keep reading; reserve endpoint-wide backoff
+            // for transport errors.
+            let target = if compact.starts_with("failed (") { &ep.read_proj_backoff } else { &ep.read_backoff };
+            let res = Self::record_backoff(target, ACTION_PEER_BACKOFF_SECS, ACTION_PEER_MAX_BACKOFF_SECS);
+            let _ = Self::record_backoff(&ep.write_backoff, ACTION_PEER_BACKOFF_SECS, ACTION_PEER_MAX_BACKOFF_SECS);
+            res
+        };
         let reason = truncate_diagnostic(&format!("{} ({op}): {compact}", ep.name), MAX_REMOTE_ERROR_BYTES);
         if !was_active {
+            let note = if op == "put" { "skipping remote uploads; remote reads remain active" } else { "falling back to local cache" };
             let notice = format!(
-                "layr-cc: peer_degraded peer={} url={} op={} backoff_secs={} reason={} (falling back to local cache)",
-                ep.name, ep.client.base_url(), op, ACTION_PEER_BACKOFF_SECS, truncate_diagnostic(compact, 140),
+                "layr-cc: peer_degraded peer={} url={} op={} backoff_secs={} reason={} ({note})",
+                ep.name, ep.client.base_url(), op, backoff_secs, truncate_diagnostic(compact, 140),
             );
             eprintln!("{notice}");
             if let Ok(mut g) = self.last_degraded.lock() { *g = Some(notice); }
@@ -336,10 +420,31 @@ impl PeerActionCache {
     fn try_peers<T>(&self, op: &str, mut request: impl FnMut(&PeerClient) -> Result<Option<T>>) -> (Option<T>, RemoteActionErrors) {
         let mut errors = RemoteActionErrors::default();
         for ep in &self.peers {
-            if Self::is_in_backoff(&ep.backoff_file) { continue; }
+            let files: &[&Path] = if op == "put" { &[&ep.write_backoff] } else { &[&ep.read_backoff, &ep.read_proj_backoff] };
+            let observed: Option<Vec<(&Path, Option<String>)>> = Self::with_backoff_lock(files[0], || {
+                let now = layr_core::now_unix();
+                let mut seen = Vec::with_capacity(files.len());
+                for &f in files {
+                    let raw = std::fs::read_to_string(f).ok();
+                    if raw.as_deref().is_some_and(|s| now < Self::parse_backoff(s).0) { return None; }
+                    seen.push((f, raw));
+                }
+                Some(seen)
+            });
+            let Some(observed) = observed else { continue; };
             match request(&ep.client) {
                 Ok(value) => {
-                    if ep.backoff_file.exists() { let _ = std::fs::remove_file(&ep.backoff_file); }
+                    if observed.iter().any(|(_, r)| r.is_some()) {
+                        Self::with_backoff_lock(files[0], || {
+                            for (f, prev) in &observed {
+                                if let Some(prev_s) = prev
+                                    && std::fs::read_to_string(f).ok().as_deref() == Some(prev_s.as_str())
+                                {
+                                    let _ = std::fs::remove_file(f);
+                                }
+                            }
+                        });
+                    }
                     if value.is_some() { return (value, errors); }
                 }
                 Err(err) => {

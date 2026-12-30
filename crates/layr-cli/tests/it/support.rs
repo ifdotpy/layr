@@ -147,6 +147,46 @@ impl RepoFixture {
     }
 }
 
+/// Initialize a `"demo"` project inside `sb` with 2 commits (`@^` and `@`) and return `lines/main`.
+#[allow(dead_code)]
+pub fn init_cost_repo(sb: &Sandbox) -> PathBuf {
+    sb.layr(layr_bin(), None, ["new", "demo"]).ok().unwrap();
+    let main = sb.home().join("projects/demo/lines/main");
+    std::fs::write(main.join("a.txt"), "v1\nline2\n").unwrap();
+    sb.layr(layr_bin(), Some(&main), ["snap", "-m", "c1"]).ok().unwrap();
+    std::fs::write(main.join("a.txt"), "v2\nline2\n").unwrap();
+    std::fs::write(main.join("b.txt"), "hello\n").unwrap();
+    sb.layr(layr_bin(), Some(&main), ["snap", "-m", "c2"]).ok().unwrap();
+    main
+}
+
+/// Create a bare Git remote `"origin"` for `main`, register it, and push `main`.
+#[allow(dead_code)]
+pub fn init_cost_origin(sb: &Sandbox, main: &Path) -> PathBuf {
+    let bare = sb.dir().join("origin.git");
+    sb.cmd("git", None, ["init", "--bare", &bare.to_string_lossy()]).ok().unwrap();
+    let url = format!("file://{}", bare.display());
+    sb.layr(layr_bin(), Some(main), ["trust", "remote", "add", "origin", &url]).ok().unwrap();
+    sb.layr(layr_bin(), Some(main), ["push", "origin"]).ok().unwrap();
+    bare
+}
+
+/// Seed a trusted peer record in `sb`'s home + `"demo"` project so `trust revoke` mutates real rows.
+#[allow(dead_code)]
+pub fn seed_cost_peer(sb: &Sandbox, peer_id: &str) {
+    for db_path in [sb.home().join("peers.sqlite"), sb.home().join("projects/demo/meta.sqlite")] {
+        let db = layr_core::ProjectDb::open(&db_path).unwrap();
+        db.write(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO peers(peer_id, name, pub_sign, pub_box, caps_json, added_at)
+                 VALUES (?1, 'cost-peer', '00', '00', '[\"read\",\"write\"]', 1)",
+                [peer_id],
+            )?;
+            Ok(())
+        }).unwrap();
+    }
+}
+
 /// A `layr host` started for a test. On drop it stops the host and lazily
 /// unmounts any LayrFS mount still left under its home, so a failed or
 /// killed test never leaves an `ENOTCONN` mount behind.
@@ -212,14 +252,4 @@ impl Drop for Host {
             let _ = Command::new("fusermount3").arg("-uz").arg(&row.mount_point).status();
         }
     }
-}
-
-/// Only for fresh, unborn fixtures exercising pre-common.git mirror behavior.
-pub fn legacy_mirrors(repo: &layr_core::Repo) {
-    let line = repo.get_line("main").unwrap().unwrap();
-    assert!(line.layer_heads.is_empty());
-    assert_eq!(repo.list_lines().unwrap().len(), 1);
-    std::fs::remove_file(std::path::Path::new(&line.path).join(".git")).unwrap();
-    std::fs::remove_dir_all(repo.common_git()).unwrap();
-    repo.refresh_line_git("main").unwrap();
 }

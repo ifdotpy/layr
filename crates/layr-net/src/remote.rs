@@ -921,7 +921,7 @@ async fn push_objects_peer(pool: ObjectPool, client: Arc<PeerClient>, blobs: BTr
 /// - `Never`: skips caches completely (always enforced for `git://`).
 fn sync_pull_unconditional(repo: &Repo, remote_name: &str, include_caches_override: Option<bool>, fetch_only: bool) -> Result<SyncReport> {
     match sync_pull_inner(repo, remote_name, include_caches_override, None, fetch_only)? {
-        PullOutcome::Pulled { report, .. } => Ok(report),
+        PullOutcome::Pulled { report, .. } => Ok(*report),
         PullOutcome::NotModified => bail!("remote '{remote_name}' answered 304 to an unconditional request"),
     }
 }
@@ -941,7 +941,7 @@ pub enum PullOutcome {
     /// The peer's metadata still has the ETag that was sent. Nothing was applied.
     NotModified,
     /// The metadata was pulled and applied. `etag` is set when the peer sends one.
-    Pulled { report: SyncReport, etag: Option<String> },
+    Pulled { report: Box<SyncReport>, etag: Option<String> },
 }
 
 /// [`sync_pull`] that sends `etag` to a `peer://` or `layr://` remote.
@@ -964,7 +964,7 @@ fn sync_pull_inner(repo: &Repo, remote_name: &str, include_caches_override: Opti
             };
             let filtered = policy.layers.iter().filter(|l| l.as_str() != "main").cloned().collect();
             let report = SyncReport { transferred_git, synced_commits, synced_refs: 1, filtered_layers: filtered, ..SyncReport::new(remote_name, "git") };
-            Ok(PullOutcome::Pulled { report, etag: None })
+            Ok(PullOutcome::Pulled { report: Box::new(report), etag: None })
         }
         RemoteTransport::Peer { .. } | RemoteTransport::LayrCloud { .. } | RemoteTransport::S3 { .. } => {
             let allowed_layers = compute_allowed_layers(&policy, None);
@@ -975,7 +975,7 @@ fn sync_pull_inner(repo: &Repo, remote_name: &str, include_caches_override: Opti
                 MetaFetch::Changed { snapshot, etag } => (snapshot, etag),
             };
             let report = apply_pulled_snapshot(repo, remote_name, transport.label(), &snap, &allowed_layers, fetch_cache_meta, eager_cache_blobs, fetch_only, backend)?;
-            Ok(PullOutcome::Pulled { report, etag })
+            Ok(PullOutcome::Pulled { report: Box::new(report), etag })
         }
     }
 }
@@ -1249,8 +1249,8 @@ fn collect_push_objects(repo: &Repo, snapshot: &ProjectMetaSnapshot, include_cac
 
     let mut public_blobs: Vec<&String> = snapshot.attachments.iter().flat_map(|att| &att.blobs).collect();
     if include_caches {
-        for tid in snapshot.cache_entries.iter().filter_map(|ce| ObjectId::from_hex(&ce.tree_id).ok()) {
-            collect_cache_tree_closure(pool, &tid, &mut blobs);
+        for ce in &snapshot.cache_entries {
+            collect_cache_tree_closure(pool, &ce.tree_id, &mut blobs);
         }
         public_blobs.extend(snapshot.action_cache.iter().map(|ac| &ac.object_id));
     }
@@ -1536,7 +1536,7 @@ fn pull_missing_objects_parallel(
         // 4. Warm cache trees (BFS across subtrees), then all their files and 1 MiB CHK1 chunks at once.
         if eager_cache_blobs {
             let mut seen_trees = HashSet::new();
-            let mut tree_wave: Vec<_> = snap.cache_entries.iter().filter_map(|ce| public(&ce.tree_id)).filter(|(tid, _)| seen_trees.insert(*tid)).collect();
+            let mut tree_wave: Vec<_> = snap.cache_entries.iter().map(|ce| (ce.tree_id, false)).filter(|(tid, _)| seen_trees.insert(*tid)).collect();
             let mut file_blobs = Vec::new();
             while !tree_wave.is_empty() {
                 pull.pull_blobs(tree_wave.clone()).await?;
@@ -1937,7 +1937,7 @@ pub fn stream_fetch_and_warm_cache(
         return Ok(StreamWarmReport::cold(target_dir, transport_label, t_total.elapsed().as_millis() as u64));
     };
 
-    let (root_tree_id, exact_hit, inherited_from) = (ObjectId::from_hex(&entry.tree_id)?, entry.commit_oid == head_oid, Some(entry.commit_oid.clone()));
+    let (root_tree_id, exact_hit, inherited_from) = (entry.tree_id, entry.commit_oid == head_oid, Some(entry.commit_oid.clone()));
     let parent = target_dir.parent().ok_or_else(|| anyhow!("cache path has no parent: {}", target_dir.display()))?;
     fs::create_dir_all(parent)?;
     let tmp_dir = parent.join(format!(".tmp-layr-stream-{}-{}-{}", root_tree_id.short(), std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()));
@@ -2139,7 +2139,7 @@ mod git_url_tests {
     fn dual_key_sync_merge_and_prune_share_bucket_and_replace_older_sibling() {
         let mk = |oid: &str, tc: &str, created: i64| crate::protocol::CacheEntryRecord {
             commit_oid: oid.into(), cache_name: "target".into(), os: "linux".into(), arch: "x86_64".into(),
-            toolchain: tc.into(), format: layr_core::db::CACHE_FORMAT_TREE.into(), tree_id: format!("t-{oid}-{created}"), baseline_mtime: 100, bytes: 10,
+            toolchain: tc.into(), format: layr_core::db::CACHE_FORMAT_TREE.into(), tree_id: layr_objects::ObjectId::hash_bytes(format!("t-{oid}-{created}").as_bytes()), baseline_mtime: 100, bytes: 10,
             created_at: created, last_used_at: created,
         };
         let mut base = crate::protocol::ProjectMetaSnapshot {

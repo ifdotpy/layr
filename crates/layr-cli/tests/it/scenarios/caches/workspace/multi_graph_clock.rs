@@ -770,7 +770,7 @@ fn close_cache_owner_and_trash_safety_invariants() -> anyhow::Result<()> {
     let hidden_db = Path::new(&db_in_git.path).join(".layr-cache/.git/team");
     fs::create_dir_all(&hidden_db)?;
     fs::copy(repo.project_dir.join("meta.sqlite"), hidden_db.join("meta.sqlite"))?;
-    assert!(repo.check_line_clean_for_delete("db-in-git").is_err(), "nested DB inside .git must block close");
+    assert!(repo.line_delete("db-in-git", false).is_err(), "nested DB inside .git must block close");
     repo.line_delete("db-in-git", true)?;
 
     fs::remove_dir_all(home)?;

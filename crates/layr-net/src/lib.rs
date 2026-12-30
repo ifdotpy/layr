@@ -1634,7 +1634,7 @@ mod tests {
                     arch: "aarch64".into(),
                     toolchain: "rustc-1.90".into(),
                     format: layr_core::db::CACHE_FORMAT_TREE.into(),
-                    tree_id: "ct1".into(),
+                    tree_id: layr_objects::ObjectId::hash_bytes(b"ct1"),
                     baseline_mtime: 100,
                     bytes: 10,
                     created_at: 100,
@@ -1647,7 +1647,7 @@ mod tests {
                     arch: "aarch64".into(),
                     toolchain: "rustc-1.90".into(),
                     format: layr_core::db::CACHE_FORMAT_TREE.into(),
-                    tree_id: "ct2".into(),
+                    tree_id: layr_objects::ObjectId::hash_bytes(b"ct2"),
                     baseline_mtime: 200,
                     bytes: 20,
                     created_at: 200,
@@ -1660,7 +1660,7 @@ mod tests {
                     arch: "aarch64".into(),
                     toolchain: "rustc-1.90".into(),
                     format: layr_core::db::CACHE_FORMAT_TREE.into(),
-                    tree_id: "ct3".into(),
+                    tree_id: layr_objects::ObjectId::hash_bytes(b"ct3"),
                     baseline_mtime: 300,
                     bytes: 30,
                     created_at: 300,
@@ -1673,7 +1673,7 @@ mod tests {
                     arch: "x86_64".into(),
                     toolchain: "rustc-1.90".into(),
                     format: layr_core::db::CACHE_FORMAT_TREE.into(),
-                    tree_id: "ct4".into(),
+                    tree_id: layr_objects::ObjectId::hash_bytes(b"ct4"),
                     baseline_mtime: 100,
                     bytes: 15,
                     created_at: 100,
@@ -2080,6 +2080,148 @@ mod tests {
                 "{fail_kind}: expected bad1 (get) 500 reason, got {st_f:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_action_cache_readonly_peer_keeps_reads_and_stops_write_storm() {
+        use layr_cache::{ActionCache, ActionCacheRemote, ActionExecOutcome};
+        use std::os::unix::fs::PermissionsExt;
+
+        let cc_path = std::path::Path::new("/usr/bin/cc");
+        if !cc_path.is_file() { return; }
+        let cc = cc_path.to_string_lossy().to_string();
+
+        let home_srv = tmp_dir("ro-peer-srv");
+        let home_seed = tmp_dir("ro-peer-seed");
+        let home_cli = tmp_dir("ro-peer-cli");
+        let repo_srv = Repo::init(&home_srv, "proj").unwrap();
+        let repo_seed = Repo::init(&home_seed, "proj").unwrap();
+        let repo_cli = Repo::init(&home_cli, "proj").unwrap();
+        for r in [&repo_seed, &repo_cli] {
+            register_peer(
+                &repo_srv.db,
+                &PeerRecord {
+                    peer_id: r.global_cfg.peer.id.clone(),
+                    name: r.global_cfg.peer.name.clone(),
+                    pub_sign: r.global_cfg.peer.sign_public_b64.clone(),
+                    pub_box: r.global_cfg.peer.box_public_b64.clone(),
+                    caps: vec!["read".into(), "write".into(), "layer:*".into()],
+                    added_at: now_unix(),
+                },
+            ).unwrap();
+        }
+        let server = PeerServer::bind(&home_srv, "127.0.0.1:0", None, None).await.unwrap();
+        let peer_url = server.peer_url();
+        for home in [&home_seed, &home_cli] {
+            let mut g = GlobalConfig::load_or_init(home).unwrap();
+            g.remotes.insert("wsl".into(), RemotePolicyConfig {
+                url: peer_url.clone(), priority: 10, caches: CacheSyncPolicy::OnDemand,
+                layers: vec!["main".into()], peer_id: Some(repo_srv.global_cfg.peer.id.clone()),
+                auth_token: None, sync: SyncMode::Manual,
+            });
+            g.save(home).unwrap();
+        }
+
+        let work = tmp_dir("ro-peer-work");
+        let seeded_src = work.join("seeded.c");
+        fs::write(&seeded_src, b"int seeded(void) { return 7; }\n").unwrap();
+        let rem_seed = PeerActionCache::from_repo(&repo_seed).unwrap().unwrap();
+        let seed_args = vec![cc.clone(), "-c".into(), seeded_src.to_string_lossy().into(), "-o".into(), work.join("seed.o").to_string_lossy().into()];
+        assert!(matches!(
+            ActionCache::exec_compiler_detailed_with_remote(&repo_seed.pool, &repo_seed.db, &seed_args, Some(&rem_seed as &dyn ActionCacheRemote)).unwrap(),
+            ActionExecOutcome::Miss { exit_code: 0, .. }
+        ));
+
+        let count_blobs = |dir: &Path| -> usize {
+            fs::read_dir(dir.join("objects/blobs")).ok().into_iter().flatten().flatten()
+                .flat_map(|b| fs::read_dir(b.path()).ok().into_iter().flatten().flatten())
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                .count()
+        };
+        let blobs_before = count_blobs(&home_srv);
+
+        // Make server meta.sqlite read-only (and drop repo_srv handle so its connection isn't kept open).
+        let srv_db_path = crate::util::project_db_path(&home_srv, "proj");
+        drop(repo_srv);
+        fs::set_permissions(&srv_db_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let rem_cli = PeerActionCache::from_repo(&repo_cli).unwrap().unwrap();
+        assert!(rem_cli.has_writable_peer());
+
+        // 1. First new compile misses on GET (404), compiles locally, and PUT fails with 503 readonly_db
+        //    WITHOUT writing an orphan blob into the server's ObjectPool.
+        let src0 = work.join("miss0.c");
+        fs::write(&src0, b"int m0(void) { return 10; }\n").unwrap();
+        let args0 = vec![cc.clone(), "-c".into(), src0.to_string_lossy().into(), "-o".into(), work.join("m0.o").to_string_lossy().into()];
+        assert!(matches!(
+            ActionCache::exec_compiler_detailed_with_remote(&repo_cli.pool, &repo_cli.db, &args0, Some(&rem_cli as &dyn ActionCacheRemote)).unwrap(),
+            ActionExecOutcome::Miss { exit_code: 0, .. }
+        ));
+        assert!(!rem_cli.has_writable_peer(), "PUT 503 readonly_db must open write circuit");
+        assert_eq!(count_blobs(&home_srv), blobs_before, "server must not store orphan blobs when DB is read-only");
+        let st1 = ActionCache::stats(&repo_cli.db).unwrap();
+        assert_eq!(st1.remote_errors, 1, "expected 1 remote_error from initial PUT failure: {st1:?}");
+        let err1 = st1.last_remote_error.as_deref().unwrap_or("");
+        assert!(err1.contains("503") && err1.contains("readonly_db"), "expected 503 readonly_db, got: {err1}");
+
+        // 2. Warm GET against the read-only peer STILL hits remotely AND must NOT clear the write circuit!
+        let hit_args = vec![cc.clone(), "-c".into(), seeded_src.to_string_lossy().into(), "-o".into(), work.join("cli-seeded.o").to_string_lossy().into()];
+        assert!(matches!(
+            ActionCache::exec_compiler_detailed_with_remote(&repo_cli.pool, &repo_cli.db, &hit_args, Some(&rem_cli as &dyn ActionCacheRemote)).unwrap(),
+            ActionExecOutcome::Hit { .. }
+        ));
+        assert!(!rem_cli.has_writable_peer(), "successful GET must NEVER clear write circuit");
+
+        // 3. Five more misses do NOT storm PUT, do NOT create orphan blobs, and keep remote_errors == 1.
+        for i in 1..=5 {
+            let s = work.join(format!("miss{i}.c"));
+            fs::write(&s, format!("int m{i}(void) {{ return {i}; }}\n")).unwrap();
+            let a = vec![cc.clone(), "-c".into(), s.to_string_lossy().into(), "-o".into(), work.join(format!("m{i}.o")).to_string_lossy().into()];
+            assert!(matches!(
+                ActionCache::exec_compiler_detailed_with_remote(&repo_cli.pool, &repo_cli.db, &a, Some(&rem_cli as &dyn ActionCacheRemote)).unwrap(),
+                ActionExecOutcome::Miss { exit_code: 0, .. }
+            ));
+        }
+        let st2 = ActionCache::stats(&repo_cli.db).unwrap();
+        assert_eq!(st2.remote_hits, 1, "warm GET hit should be recorded: {st2:?}");
+        assert_eq!(st2.remote_errors, 1, "write circuit must prevent storm across subsequent misses: {st2:?}");
+        assert_eq!(count_blobs(&home_srv), blobs_before, "still zero orphan blobs on read-only server");
+
+        // 4. Expire write circuit (keeping strikes=1) -> next failed PUT backs off exponentially (240s, strikes=2).
+        let w_file = fs::read_dir(home_cli.join("peer_backoff")).unwrap()
+            .filter_map(|e| e.ok()).map(|e| e.path())
+            .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("action-w-")))
+            .expect("write backoff file");
+        assert_eq!(fs::read_to_string(&w_file).unwrap().split_whitespace().nth(1), Some("1"));
+        fs::write(&w_file, "1 1").unwrap();
+        assert!(rem_cli.has_writable_peer());
+        let src6 = work.join("miss6.c");
+        fs::write(&src6, b"int m6(void) { return 6; }\n").unwrap();
+        let args6 = vec![cc.clone(), "-c".into(), src6.to_string_lossy().into(), "-o".into(), work.join("m6.o").to_string_lossy().into()];
+        let _ = ActionCache::exec_compiler_detailed_with_remote(&repo_cli.pool, &repo_cli.db, &args6, Some(&rem_cli as &dyn ActionCacheRemote)).unwrap();
+        let raw_after = fs::read_to_string(&w_file).unwrap();
+        assert_eq!(raw_after.split_whitespace().nth(1), Some("2"), "expected exponential strike 2, got: {raw_after}");
+        let notice2 = rem_cli.last_degraded_notice().unwrap_or_default();
+        assert!(notice2.contains("backoff_secs=240"), "expected 240s backoff on strike 2, got: {notice2}");
+
+        // 5. Restore writability (including SQLite's WAL/SHM sidecars created with 0444) and expire backoff
+        //    -> PUT succeeds and closes the write circuit.
+        for suffix in ["", "-wal", "-shm"] {
+            let p = PathBuf::from(format!("{}{suffix}", srv_db_path.display()));
+            if p.exists() { fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap(); }
+        }
+        fs::write(&w_file, "1 2").unwrap();
+        let src7 = work.join("miss7.c");
+        fs::write(&src7, b"int m7(void) { return 7; }\n").unwrap();
+        let args7 = vec![cc, "-c".into(), src7.to_string_lossy().into(), "-o".into(), work.join("m7.o").to_string_lossy().into()];
+        assert!(matches!(
+            ActionCache::exec_compiler_detailed_with_remote(&repo_cli.pool, &repo_cli.db, &args7, Some(&rem_cli as &dyn ActionCacheRemote)).unwrap(),
+            ActionExecOutcome::Miss { exit_code: 0, .. }
+        ));
+        assert!(rem_cli.has_writable_peer(), "successful PUT must close write circuit");
+        assert!(!w_file.exists(), "successful PUT must remove write backoff file");
+        assert!(count_blobs(&home_srv) > blobs_before, "restored server must store the new blob");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3528,7 +3670,7 @@ mod tests {
             cache_entries: vec![CacheEntryRecord {
                 commit_oid: "c1".into(), cache_name: "target-erofs".into(),
                 os: "linux".into(), arch: "aarch64".into(), toolchain: "noop".into(),
-                format: layr_core::db::CACHE_FORMAT_EROFS.into(), tree_id: "00".repeat(32),
+                format: layr_core::db::CACHE_FORMAT_EROFS.into(), tree_id: layr_objects::ObjectId::ZERO,
                 baseline_mtime: 100, bytes: 1024, created_at: 100, last_used_at: 100,
             }],
             ..Default::default()
@@ -3543,7 +3685,7 @@ mod tests {
             cache_entries: vec![CacheEntryRecord {
                 commit_oid: "c1".into(), cache_name: "target-erofs".into(),
                 os: "linux".into(), arch: "aarch64".into(), toolchain: "rustc 1.100.0".into(),
-                format: layr_core::db::CACHE_FORMAT_EROFS.into(), tree_id: tree_blob.to_hex(),
+                format: layr_core::db::CACHE_FORMAT_EROFS.into(), tree_id: tree_blob,
                 baseline_mtime: 100, bytes: 256, created_at: 100, last_used_at: 100,
             }],
             ..Default::default()

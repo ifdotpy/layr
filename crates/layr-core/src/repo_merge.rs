@@ -482,9 +482,10 @@ impl Repo {
         base_entries: &BTreeMap<String, GitTreeLeaf>, theirs_entries: &BTreeMap<String, GitTreeLeaf>,
         theirs_conflict: Option<(&str, bool)>, commit_message: &str, author_raw: Option<&str>, stop_at: Option<&str>,
     ) -> Result<MergeResult> {
-        let mut line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
-        self.ensure_line_clean_for_tree_op(line_name, op_verb)?;
         let ws_lock = self.lock_line_workspace(line_name)?;
+        self.repair_pending_workspace_unlocked(line_name)?;
+        let mut line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+        self.ensure_line_clean_unlocked(&line, op_verb)?;
         let head_oid = line.layer_heads.get("main").cloned().ok_or_else(|| anyhow!("line '{line_name}' has no commits"))?;
         let head_c = self.get_commit(&head_oid)?.ok_or_else(|| anyhow!("commit '{head_oid}' not found"))?;
         let old_heads = line.layer_heads.clone();
@@ -583,7 +584,7 @@ impl Repo {
         let root = Path::new(&line.path);
         if old_oid != new_oid {
             let pending = self.read_pending_workspace_json(&line.name)?.and(new_oid);
-            self.check_no_staged_git_index_edits(line, old_oid, false, true, pending)?;
+            self.check_no_staged_git_index_edits(line, old_oid, true, pending)?;
         }
         let mut diff = Vec::new();
         let mut idx_diff = BTreeMap::new();
@@ -800,7 +801,8 @@ impl Repo {
         let stat_map = if fresh { HashMap::new() } else { self.load_stat_cache(&line.name, fence) };
         let mut pending = Vec::new();
         let (links, _) = self.walk_workspace(line, &layers, isolated, None, None, |rel, owner, path, meta| {
-            Ok(pending.push((rel, git_backed.contains(owner.as_str()), path.to_path_buf(), meta.clone())))
+            pending.push((rel, git_backed.contains(owner.as_str()), path.to_path_buf(), meta.clone()));
+            Ok(())
         })?;
         let hashed: Vec<(String, (u32, GitOid), Option<StatEntry>)> = pending.par_iter().map(|(rel, cacheable, path, meta)| {
             let (mode, oid, _, update) = Self::stat_hash_file(path, meta, rel, &stat_map, fence, false)?;
@@ -843,7 +845,7 @@ impl Repo {
         if !root.is_absolute() { bail!("line '{}' has an ambiguous relative workspace path '{}'; recreate or re-attach with an absolute path", line.name, line.path); }
         if !root.is_dir() { bail!("workspace directory '{}' for line '{}' does not exist", root.display(), line.name); }
         if self.vfs_offline(line) { bail!("line '{}' is an offline LayrFS line; start `layr host` first", line.name); }
-        self.sync_git_alternates_if_stale(&self.line_git_dir(line));
+        self.sync_git_alternates_if_stale();
 
         let fence = StatFence::read(root, false);
         if persist && fence.is_none() { self.drop_untrusted_stat_cache(&line.name); }
@@ -932,6 +934,58 @@ impl Repo {
             scan.stat_updates = stat_updates;
         }
         Ok(scan)
+    }
+}
+
+/// The `merge` attribute of `.gitattributes` files in one tree, as far as it selects
+/// `merge=union`. Deeper files win over shallower ones, and later lines over earlier ones.
+pub(crate) struct UnionAttrs {
+    rules: Vec<(String, ignore::gitignore::Gitignore, bool)>,
+}
+
+impl UnionAttrs {
+    pub(crate) fn load(repo: &Repo, tree: &BTreeMap<String, GitTreeLeaf>) -> Result<Self> {
+        let mut files: Vec<(&String, &GitTreeLeaf)> = tree
+            .iter()
+            .filter(|(p, leaf)| (p.as_str() == ".gitattributes" || p.ends_with("/.gitattributes")) && !leaf.is_gitlink() && !leaf.is_symlink())
+            .collect();
+        files.sort_by_key(|(p, _)| (p.matches('/').count(), p.to_string()));
+        let mut rules = Vec::new();
+        for (path, leaf) in files {
+            let dir = path.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+            let bytes = repo.read_blob_bytes(&leaf.oid)?;
+            for line in String::from_utf8_lossy(&bytes).lines() {
+                let mut words = line.split_whitespace();
+                let Some(pattern) = words.next().filter(|w| !w.starts_with('#') && !w.starts_with('"')) else { continue };
+                let mut union = None;
+                for attr in words {
+                    match attr {
+                        "merge=union" => union = Some(true),
+                        "merge" | "-merge" | "!merge" | "binary" => union = Some(false),
+                        a if a.starts_with("merge=") => union = Some(false),
+                        _ => {}
+                    }
+                }
+                let Some(union) = union else { continue };
+                let mut builder = ignore::gitignore::GitignoreBuilder::new(Path::new("/").join(&dir));
+                if builder.add_line(None, pattern).is_ok() && let Ok(matcher) = builder.build() {
+                    rules.push((dir.clone(), matcher, union));
+                }
+            }
+        }
+        Ok(Self { rules })
+    }
+
+    pub(crate) fn is_union(&self, path: &str) -> bool {
+        let abs = Path::new("/").join(path);
+        let mut union = false;
+        for (dir, matcher, value) in &self.rules {
+            let inside = dir.is_empty() || path.strip_prefix(dir.as_str()).is_some_and(|rest| rest.starts_with('/'));
+            if inside && matcher.matched(&abs, false).is_ignore() {
+                union = *value;
+            }
+        }
+        union
     }
 }
 
@@ -1056,57 +1110,5 @@ mod tests {
             assert!(repo.ancestors_of(&tip).is_err(), "malformed parents_json {bad} must fail");
         }
         let _ = fs::remove_dir_all(&home);
-    }
-}
-
-/// The `merge` attribute of `.gitattributes` files in one tree, as far as it selects
-/// `merge=union`. Deeper files win over shallower ones, and later lines over earlier ones.
-pub(crate) struct UnionAttrs {
-    rules: Vec<(String, ignore::gitignore::Gitignore, bool)>,
-}
-
-impl UnionAttrs {
-    pub(crate) fn load(repo: &Repo, tree: &BTreeMap<String, GitTreeLeaf>) -> Result<Self> {
-        let mut files: Vec<(&String, &GitTreeLeaf)> = tree
-            .iter()
-            .filter(|(p, leaf)| (p.as_str() == ".gitattributes" || p.ends_with("/.gitattributes")) && !leaf.is_gitlink() && !leaf.is_symlink())
-            .collect();
-        files.sort_by_key(|(p, _)| (p.matches('/').count(), p.to_string()));
-        let mut rules = Vec::new();
-        for (path, leaf) in files {
-            let dir = path.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
-            let bytes = repo.read_blob_bytes(&leaf.oid)?;
-            for line in String::from_utf8_lossy(&bytes).lines() {
-                let mut words = line.split_whitespace();
-                let Some(pattern) = words.next().filter(|w| !w.starts_with('#') && !w.starts_with('"')) else { continue };
-                let mut union = None;
-                for attr in words {
-                    match attr {
-                        "merge=union" => union = Some(true),
-                        "merge" | "-merge" | "!merge" | "binary" => union = Some(false),
-                        a if a.starts_with("merge=") => union = Some(false),
-                        _ => {}
-                    }
-                }
-                let Some(union) = union else { continue };
-                let mut builder = ignore::gitignore::GitignoreBuilder::new(Path::new("/").join(&dir));
-                if builder.add_line(None, pattern).is_ok() && let Ok(matcher) = builder.build() {
-                    rules.push((dir.clone(), matcher, union));
-                }
-            }
-        }
-        Ok(Self { rules })
-    }
-
-    pub(crate) fn is_union(&self, path: &str) -> bool {
-        let abs = Path::new("/").join(path);
-        let mut union = false;
-        for (dir, matcher, value) in &self.rules {
-            let inside = dir.is_empty() || path.strip_prefix(dir.as_str()).is_some_and(|rest| rest.starts_with('/'));
-            if inside && matcher.matched(&abs, false).is_ignore() {
-                union = *value;
-            }
-        }
-        union
     }
 }

@@ -959,7 +959,7 @@ mod tests {
                             work.join("pnpm-lock.yaml")
                         };
                         let mut mutated = fs::read_to_string(&lock_file).unwrap();
-                        mutated.push_str("\n");
+                        mutated.push('\n');
                         fs::write(&lock_file, mutated).unwrap();
                         let stale_err = adapter_impl.relocate(&ctx).expect_err(&format!(
                             "node formats/{case}/ MUST reject stale lockfile after workspace mutation"

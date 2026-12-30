@@ -30,3 +30,6 @@ serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 webpki-roots.workspace = true
+
+[lints]
+workspace = true

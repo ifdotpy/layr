@@ -453,7 +453,6 @@ fn execute_commit_with_prev(
             }
         }
     drop(_ws_lock);
-    if line == "main" { repo.sync_main_mirrors(); }
     Ok((commits, prev_heads))
 }
 
@@ -816,14 +815,15 @@ pub(crate) fn execute_land(
     // Verify `--expect` BEFORE auto-committing dirty changes via `-m` on direct lands so a
     // stale expect leaves the source line untouched! (Queued changes store `expect` on the change
     // for dequeue-time verification.)
-    if !queue && let Some(ref exp_rev) = expect {
+    let resolved_expect = if !queue && let Some(ref exp_rev) = expect {
         if exp_rev.trim().is_empty() { bail!("revision is empty"); }
         let exp_oid = repo.resolve_exact_rev(Some(&merge_dest_line), "main", exp_rev)?;
         let actual = repo.get_line(&merge_dest_line)?.and_then(|l| l.layer_heads.get("main").cloned());
         if actual.as_deref() != Some(exp_oid.as_str()) {
             bail!("expected target line '{merge_dest_line}' at {exp_oid}, actual {}; source untouched", actual.as_deref().unwrap_or("<missing>"));
         }
-    }
+        Some(exp_oid)
+    } else { None };
     // Check destination HEAD drift BEFORE `-m` auto-snap so a drifted target never leaves an
     // orphaned commit on the source line.
     if !queue && !extra.preview {
@@ -892,12 +892,13 @@ pub(crate) fn execute_land(
         Some(source)
     } else { None };
 
-    let max_attempts = if rebase_source_line.is_some() && expect.is_none() { 3 } else { 1 };
+    let max_attempts = if resolved_expect.is_none() && !extra.preview { 8 } else { 1 };
+    let mut pinned_src_oid = repo.resolve_exact_rev(Some(&line), "main", rev_expr)?;
     let (mut final_res, mut landed_src_oid, mut rebase_union) = (None, String::new(), Vec::new());
     for attempt in 0..max_attempts {
         if let Some(ref rb_line) = rebase_source_line {
             let stop = stop_rebase_on_conflicts(&repo, rb_line, None)?;
-            let rb = repo.rebase_with(rb_line, &merge_dest_line, stop)?;
+            let rb = repo.rebase_checked(rb_line, &merge_dest_line, Some(&pinned_src_oid), stop)?;
             rebase_union = rb.union_merged.clone();
             if rb.has_conflicts {
                 let detail = if rb.conflicted_paths.is_empty() {
@@ -907,11 +908,16 @@ pub(crate) fn execute_land(
                 };
                 bail!("{detail}");
             }
+            pinned_src_oid = rb.commit_oid;
         }
-        let merge_src_rev = repo.resolve_exact_rev(Some(&line), "main", rev_expr)?;
-        check_source_clean(rev_expr, &merge_src_rev, extra.preview || rev.is_none())?;
+        let merge_src_rev = pinned_src_oid.clone();
+        check_source_clean(rev_expr, &merge_src_rev, extra.preview || (rev.is_none() && attempt == 0))?;
         landed_src_oid = merge_src_rev.clone();
-        let prep = repo.prepare_merge_candidate_with_expect(&merge_dest_line, &merge_src_rev, expect.as_deref())?;
+        let prep = match repo.prepare_merge_candidate_pinned(&merge_dest_line, &merge_src_rev, resolved_expect.as_deref()) {
+            Ok(p) => p,
+            Err(e) if attempt + 1 < max_attempts && e.is::<layr_core::repo::MergeTargetChanged>() => continue,
+            Err(e) => return Err(e),
+        };
         let protection = prep.target_ref.as_deref().map(|r| repo.get_protection(r)).transpose()?.flatten();
         let allow_merge_conflicts = extra.allow_conflicts && merge_dest_line == line && protection.is_none();
         let range_conflict = if allow_merge_conflicts {
@@ -1323,20 +1329,14 @@ impl CreatedLine {
     }
 }
 
-#[derive(clap::Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct LineNewArgs {
     pub name: String,
-    #[arg(long)]
     pub from: Option<String>,
-    #[arg(long)]
     pub attach: Option<PathBuf>,
-    #[arg(long)]
     pub no_private: bool,
-    #[arg(long)]
     pub read_only: bool,
-    #[arg(long = "allow-write", value_delimiter = ',')]
     pub allow_write: Vec<String>,
-    #[arg(long = "deny-write", value_delimiter = ',')]
     pub deny_write: Vec<String>,
 }
 
@@ -1373,12 +1373,6 @@ pub(crate) fn create_line_with_policy(repo: &Repo, mounts: &[String], args: Line
     })?;
     crate::cmd_collab::report_missing(&mut caches, mounts);
     Ok(CreatedLine { line, caches })
-}
-
-pub fn cmd_line_new(ctx: &CliCtx, args: LineNewArgs, mounts: &[String]) -> Result<()> {
-    let repo = ctx.open_repo()?;
-    ctx.check_rev_in_active_line(&repo, args.from.as_deref())?;
-    create_line_with_policy(&repo, mounts, args)?.emit(ctx, &repo, "Created")
 }
 
 pub fn cmd_line_list(ctx: &CliCtx) -> Result<()> {
@@ -1452,15 +1446,15 @@ fn close_line_checked_at_tip(
     let mut lr = repo.require_line(name)?;
     if let Some(moved) = tip_moved(&lr) { return Ok(moved); }
     let native = lr.mount_kind != "fuse";
-    let closed = |ws_lock, pruned| {
+    let closed = |ws_lock| {
         drop(ws_lock);
-        repo.prune_closed_line_ref(pruned);
         crate::host_vfs::trigger_trash_reap(&ctx.home);
         Ok(CloseOutcome::Closed)
     };
     if native && !repo.has_legacy_fskit_view(&lr)? {
         if !force { repo.check_line_clean_for_delete_unlocked(name)?; }
-        return closed(ws_lock, repo.delete_checked_line(name, force)?);
+        repo.delete_checked_line(name, force)?;
+        return closed(ws_lock);
     }
     let refresh_token = |lr: &layr_core::LineRecord| -> Result<Option<String>> {
         if native {
@@ -1531,7 +1525,8 @@ fn close_line_checked_at_tip(
             format!("line '{name}' was detached and is now offline; restart `layr host` to remount it or pass --force")
         })?;
     }
-    closed(ws_lock, crate::host_vfs::delete_with_fskit_manifest(repo, name, force)?)
+    crate::host_vfs::delete_with_fskit_manifest(repo, name, force)?;
+    closed(ws_lock)
 }
 
 fn validate_expect_tip(exp: &str) -> Result<&str> {
@@ -1586,11 +1581,10 @@ fn create_live_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, Str
         }
     };
     let state = ensure_project_subdir_safe(repo, "vfs-state")?.join(&sid);
-    if !repo.shared_git() { ensure_project_subdir_safe(repo, "git")?; }
     owned.create_fresh(&state)?;
     let line = layr_core::LineRecord {
         name: name.clone(), path: mount.to_string_lossy().into_owned(), mount_kind: "fuse".into(),
-        layer_heads, active_epoch: 0, attached_ref: repo.shared_git().then(|| format!("refs/heads/{name}")), change_id: layr_core::new_change_id(),
+        layer_heads, active_epoch: 0, attached_ref: Some(format!("refs/heads/{name}")), change_id: layr_core::new_change_id(),
         dirty_paths: Vec::new(), unlanded_paths: Vec::new(), storage_id: Some(sid), is_attached: volume.is_some(), created_at: now_unix(),
         write_activity: Default::default(), write_activity_gen: 0, pending_workspace_op: false,
     };
@@ -1627,9 +1621,7 @@ fn create_live_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, Str
             // A lost or timed-out response may leave this state mounted. Never remove
             // backing dirs or recurse through a potentially live mountpoint.
             owned.disarm();
-            if repo.shared_git() {
-                fs::remove_dir_all(&git).with_context(|| format!("{e:#}; could not remove {}", git.display()))?;
-            }
+            fs::remove_dir_all(&git).with_context(|| format!("{e:#}; could not remove {}", git.display()))?;
             return Err(e);
         }
     };
@@ -1728,7 +1720,7 @@ fn load_cli_checkpoints_checked(dir: &Path) -> (Vec<CliCheckpointMeta>, Vec<(Str
                     damaged.push((name, format!("checkpoint epoch {} data directory is missing", m.epoch)));
                     return;
                 }
-                m.live_vfs = force_live.unwrap_or_else(|| m.live_vfs || !has_tree);
+                m.live_vfs = force_live.unwrap_or(m.live_vfs || !has_tree);
                 if seen.insert((m.live_vfs, m.epoch)) { out.push(m); }
             }
             Err(err) => damaged.push((name, err)),

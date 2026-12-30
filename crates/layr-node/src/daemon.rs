@@ -5,7 +5,7 @@
 //! Shares a single `NodeImageEngine` with the optional in-process `containerd` snapshotter.
 
 use crate::block_store::{
-    peer_client_from_url, BlockBackend, ChunkStats, ChunkedBlockDevice, CowBlockDevice,
+    peer_client_from_url, BlockBackend, ChunkedBlockDevice, CowBlockDevice,
     RemoteChunkFetcher,
 };
 use crate::engine::{
@@ -361,7 +361,6 @@ impl DaemonState {
     pub fn engine(&self) -> &Arc<NodeImageEngine> { &self.engine }
     pub fn refresh_nvme_pool_bytes(&self) { self.engine.refresh_nvme_pool_bytes(); }
     pub fn pool(&self) -> &ObjectPool { self.engine.pool() }
-    pub fn stats(&self) -> &Arc<ChunkStats> { self.engine.stats() }
     pub fn active_mounts(&self) -> usize { self.pod_mounts.lock().unwrap().len() }
     pub fn is_draining(&self) -> bool { self.draining.load(Ordering::Acquire) }
     pub fn begin_drain(&self) { self.draining.store(true, Ordering::Release); }
@@ -424,7 +423,7 @@ impl DaemonState {
         ))?;
 
         Ok((
-            ObjectId::from_hex(&matched.tree_id)?,
+            matched.tree_id,
             matched.baseline_mtime,
             Some(matched.commit_oid.clone()),
         ))

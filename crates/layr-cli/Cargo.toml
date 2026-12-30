@@ -48,3 +48,6 @@ insta.workspace = true
 layr-testkit.workspace = true
 layr-vfs-fskit = { path = "../layr-vfs-fskit" }
 syn = { version = "2", features = ["full", "visit"] }
+
+[lints]
+workspace = true

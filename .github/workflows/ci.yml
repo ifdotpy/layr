@@ -28,10 +28,55 @@ jobs:
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-deny@0.22.3
-      - name: Install ast-grep
-        run: cargo install --locked ast-grep --version 0.51.1
+      - name: Install ast-grep 0.51.4 (prebuilt, SHA-256 verified)
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL https://github.com/ast-grep/ast-grep/releases/download/0.51.4/app-x86_64-unknown-linux-gnu.zip -o /tmp/ast-grep.zip
+          echo "d45e3e09868fe7feda84a8d3ea507529c651b5a251e4a39b628a4030180b02e1  /tmp/ast-grep.zip" | sha256sum -c -
+          unzip -oq /tmp/ast-grep.zip -d "$HOME/.local/bin"
+          rm -f /tmp/ast-grep.zip
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Run v2-guards.sh
         run: bash tools/checks/v2-guards.sh
+      - name: Run cargo clippy (-D warnings)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+  v2-btrfs:
+    name: Layr Btrfs backend tests (ci-btrfs)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-nextest@0.9.154
+      - name: Read declared adapter floors from adapters.json
+        id: floors
+        run: |
+          PNPM_FLOOR="$(jq -er '(.floor.pnpm | select(type == "string" and length > 0)) // error("missing floor.pnpm")' adapters.json)"
+          echo "pnpm=${PNPM_FLOOR}" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ steps.floors.outputs.pnpm }}
+      - name: Install Btrfs tools, native build tools, and FUSE
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq btrfs-progs ninja-build clang fuse3
+      - name: Mount loopback Btrfs volume and run strict ci-btrfs suite
+        run: |
+          IMG="$(mktemp -u /tmp/layr-btrfs-XXXXXX.img)"
+          MNT="$(mktemp -d /tmp/layr-btrfs-mnt-XXXXXX)"
+          cleanup() { sudo umount "$MNT" 2>/dev/null || true; rm -rf "$MNT" "$IMG"; }
+          trap cleanup EXIT
+          truncate -s 6G "$IMG"
+          mkfs.btrfs -q "$IMG"
+          sudo mount -o loop "$IMG" "$MNT"
+          sudo chown "$(id -u):$(id -g)" "$MNT"
+          mkdir -p "$MNT/tmp"
+          TMPDIR="$(realpath "$MNT/tmp")" cargo nextest run --locked --profile ci-btrfs \
+            --target-dir "${GITHUB_WORKSPACE}/target" --workspace
   v2-test:
     name: Layr workspace tests
     timeout-minutes: 30

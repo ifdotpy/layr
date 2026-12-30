@@ -274,7 +274,7 @@ fn a_listing_change_saved_without_a_rebuild_rebuilds_on_restore() {
     if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) { return eprintln!("skipping: ninja unavailable"); }
     for case in ["deleted", "transient"] {
         let dir = Cleanup(std::env::temp_dir().join(format!("layr-ninja-listing-{case}-{}", rand::random::<u64>())));
-        let repo = layr_core::Repo::init(&dir.0.join("home"), "demo").unwrap();
+        let repo = layr_core::Repo::init(dir.0.join("home"), "demo").unwrap();
         let (root, out) = (dir.0.join("git"), dir.0.join("git/out"));
         fs::create_dir_all(&out).unwrap();
         let run = |cmd: &str| {
@@ -319,7 +319,7 @@ fn an_adopted_live_copy_carries_the_donors_writes() {
         String::from_utf8(o.stdout).unwrap().trim().to_owned()
     };
     let dir = Cleanup(std::env::temp_dir().join(format!("layr-ninja-live-{}", rand::random::<u64>())));
-    let repo = layr_core::Repo::init(&dir.0.join("home"), "demo").unwrap();
+    let repo = layr_core::Repo::init(dir.0.join("home"), "demo").unwrap();
     let root = dir.0.join("git");
     fs::create_dir_all(&root).unwrap();
     run(&root, "git init -q; echo A >input; printf '[caches.graph]\\npath = \"out\"\\nadapter = \"ninja\"\\n' >layr.toml; git add input layr.toml; git update-ref HEAD $(echo t | git -c user.name=t -c user.email=t@t commit-tree $(git write-tree))");

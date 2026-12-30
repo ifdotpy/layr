@@ -18,7 +18,7 @@ pub mod store;
 pub use action_cache::{
     ActionCache, ActionCacheRemote, ActionCacheStats, ActionExecCtx, ActionExecOutcome,
     ActionLookupOutcome, PreparedCompileMiss, RemoteActionErrors, RemoteActionGet,
-    CODEGEN_ENV_VARS, EXPLAIN_ENV, explain_passthrough,
+    CODEGEN_ENV_VARS, EXPLAIN_ENV, env_flag, explain_passthrough,
 };
 pub use action_cache::seed::{
     CompDbEntry, SeedOptions, SeedReport, load_compdb_from_file, load_compdb_from_ninja,
@@ -37,8 +37,8 @@ pub use store::{
     adapter_is_mtime_based, adapter_evidence, cache_native_dir, Evidence, work_slot_eligible, ensure_unpacked_tree,
     prepare_fuse_caches, restore_order, restore_selected,
     sync_workspace_source_mtimes_from_git,
-    verify_unbumpable_dir, CacheEntryRecord, CacheManager,
-    CacheStats, CleanReport,
+    verify_unbumpable_dir, cache_entry_from_row, CacheEntryRecord, CacheManager,
+    CacheStats, CleanReport, ENTRY_COLUMNS,
     EvictReport, EvictedEntry, FuseWarmCaches, MaterializeReport, PlatformKey, SaveEviction, SaveOutcome, SkipReason,
     SkippedSave,
     WorkSlots,
@@ -610,7 +610,50 @@ cat "$src" >> "$out"
         assert_eq!(st_zero.misses, 0);
         assert_eq!(st_zero.passthroughs, 0);
         assert!(st_zero.stored_entries >= 1);
+    }
 
+    #[test]
+    fn action_cache_budget_evicts_old_actions_without_touching_build_caches() {
+        let Some(cc) = ["/usr/bin/cc", "/usr/bin/clang", "/usr/bin/gcc"]
+            .into_iter().find(|p| std::path::Path::new(p).is_file())
+        else { return; };
+        let home = tmp_dir("ac-budget");
+        let repo = Repo::init(&home, "proj").unwrap();
+        let ws = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+
+        // Seed a build cache entry in `cache_entries` that must NEVER be evicted by action_cache cap.
+        repo.db.write(|tx| {
+            tx.execute(
+                "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at, format)
+                 VALUES('deadbeef', 'cargo', 'linux', 'x86_64', 'rustc-1', '0000000000000000000000000000000000000000000000000000000000000000', 100, 999999, 1, 1, 'tree')",
+                [],
+            )?;
+            // Seed an old 2 MiB action_cache entry and set project-local max_mb = 1.
+            tx.execute(
+                "INSERT INTO action_cache(key, object_id, bytes, created_at, last_used_at)
+                 VALUES('cc:old-huge-entry', '0000000000000000000000000000000000000000000000000000000000000000', 2097152, 1, 1)",
+                [],
+            )?;
+            Ok(())
+        }).unwrap();
+        fs::write(repo.project_dir.join("layr.toml"), "[action_cache]\nmax_mb = 1\n").unwrap();
+
+        let src = ws.join("tiny.c");
+        fs::write(&src, b"int tiny(void) { return 1; }\n").unwrap();
+        let out = ws.join("tiny.o");
+        let args = vec![cc.into(), "-c".into(), src.to_string_lossy().into(), "-o".into(), out.to_string_lossy().into()];
+        let res = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args).unwrap();
+        assert!(matches!(res, ActionExecOutcome::Miss { exit_code: 0, .. }));
+
+        // Old 2 MiB action entry must be evicted; new tiny entry + build cache must survive.
+        let old_exists: i64 = repo.db.read(|c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM action_cache WHERE key = 'cc:old-huge-entry'", [], |r| r.get(0))?)
+        }).unwrap();
+        assert_eq!(old_exists, 0, "old oversized action_cache entry should have been evicted on store");
+        let st = CacheManager::stats(&repo).unwrap();
+        assert_eq!(st.cache_entry_count, 1, "build cache entry must never be evicted by action_cache budget");
+        let cc_st = ActionCache::stats(&repo.db).unwrap();
+        assert_eq!(cc_st.stored_entries, 1, "newly stored action entry must be preserved");
     }
 
     #[cfg(unix)]

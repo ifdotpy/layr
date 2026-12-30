@@ -1,6 +1,6 @@
 //! Shared refs, local indexes and durable native Git roots.
 // # ci: macos overlayfs
-use crate::support::{assert_ok, layr_bin, layr_err, layr_ok, legacy_mirrors, sandbox, Sandbox};
+use crate::support::{assert_ok, layr_bin, layr_err, layr_ok, sandbox, Sandbox};
 use layr_core::{Repo, resolve_line_git_dir};
 use std::{fs, path::{Path, PathBuf}, process::Command};
 
@@ -11,10 +11,9 @@ pub(super) fn git(root: &Path, args: &[&str]) -> String {
     assert_ok(&output, &args.join(" ")).trim().to_owned()
 }
 
-pub(super) fn setup(label: &str, legacy: bool) -> (Sandbox, Repo, PathBuf) {
+pub(super) fn setup(label: &str, _legacy: bool) -> (Sandbox, Repo, PathBuf) {
     let sb = sandbox(label);
     let repo = Repo::init(sb.home(), "app").unwrap();
-    if legacy { legacy_mirrors(&repo); }
     let main = repo.project_dir.join("lines/main");
     fs::write(main.join("seed"), "base").unwrap();
     layr_ok(sb.home(), Some(&main), &["snap", "-m", "base"]);
@@ -164,21 +163,6 @@ fn branch_names_and_cache_rules_do_not_alias() -> anyhow::Result<()> {
     assert!(git(&a, &["status", "--porcelain", "-uall"]).is_empty());
     assert_eq!(git(&b, &["status", "--porcelain", "-uall"]), "?? target/real");
     assert_eq!(fs::read_to_string(rules)?, "*.user\n");
-    Ok(())
-}
-
-#[test]
-fn legacy_project_keeps_standalone_mirrors() -> anyhow::Result<()> {
-    let (sb, repo, main) = setup("legacy", true);
-    let work = main.with_file_name("work");
-    layr_ok(sb.home(), Some(&main), &["fork", "work"]);
-    assert!(work.join(".git").is_dir());
-    fs::write(work.join("seed"), "legacy")?;
-    for args in [&["snap","-m","legacy"][..], &["land"], &["status"]] { layr_ok(sb.home(), Some(&work), args); }
-    layr_ok(sb.home(), Some(&main), &["close","work"]);
-    layr_ok(sb.home(), Some(&main), &["sys","gc","--grace-secs","0"]);
-    assert_eq!(fs::read_to_string(main.join("seed"))?, "legacy");
-    assert!(main.join(".git").is_dir() && !repo.common_git().exists());
     Ok(())
 }
 

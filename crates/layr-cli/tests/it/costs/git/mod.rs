@@ -1,0 +1,10 @@
+mod blame;
+mod cherry_pick;
+mod fsmonitor;
+mod rebase;
+mod r#ref;
+mod rev_parse;
+mod revert;
+mod show;
+mod stash;
+mod tag;

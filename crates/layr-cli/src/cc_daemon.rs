@@ -52,12 +52,13 @@ mod imp {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
     #[cfg(not(target_os = "linux"))]
     use tokio::net::UnixListener;
-    use tokio::sync::oneshot;
+    use tokio::sync::{oneshot, Semaphore};
 
     /// Refresh cached `Repo` + `PeerActionCache` every 30s so newly added/removed remotes take
     /// effect automatically without restarting the daemon.
     const PROJECT_CACHE_TTL: Duration = Duration::from_secs(30);
     const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(120);
+    const MAX_INFLIGHT_REMOTE_PUTS: usize = 8;
 
     #[derive(Debug, Serialize, Deserialize)]
     #[serde(tag = "op", rename_all = "snake_case")]
@@ -83,7 +84,7 @@ mod imp {
             degraded: Option<String>,
         },
         Miss {
-            prepared: PreparedCompileMiss,
+            prepared: Box<PreparedCompileMiss>,
             #[serde(default, skip_serializing_if = "Option::is_none")]
             degraded: Option<String>,
         },
@@ -111,6 +112,7 @@ mod imp {
     struct CcDaemonState {
         home: PathBuf,
         projects: Mutex<HashMap<String, Arc<CachedProject>>>,
+        remote_put_slots: Arc<Semaphore>,
     }
 
     impl CcDaemonState {
@@ -118,6 +120,7 @@ mod imp {
             Self {
                 home,
                 projects: Mutex::new(HashMap::new()),
+                remote_put_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_REMOTE_PUTS)),
             }
         }
 
@@ -175,9 +178,13 @@ mod imp {
                 match ActionCache::store_prepared(&entry.repo.pool, &entry.repo.db, &prepared) {
                     Ok(Some((key, oid, payload))) => {
                         let degraded = take_degraded(local_only);
-                        if !local_only && let Some(rem) = entry.remote.clone() {
+                        if !local_only
+                            && let Some(rem) = entry.remote.clone().filter(|r| r.has_writable_peer())
+                            && let Ok(permit) = state.remote_put_slots.clone().try_acquire_owned()
+                        {
                             let entry_bg = entry.clone();
                             tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
                                 ActionCache::record_remote_errors(&entry_bg.repo.db, &rem.put_action(&key, &oid, &payload));
                             });
                         }
@@ -369,15 +376,9 @@ mod imp {
         true
     }
 
-    fn env_flag(name: &str) -> bool {
-        std::env::var(name)
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
-    }
-
     /// Zero-Tokio, zero-SQLite client fast path for `layr-cc`.
     pub fn try_exec_via_cc_daemon(home: &Path, project: &str, args: &[String]) -> Option<i32> {
-        if args.is_empty() || env_flag("LAYR_CC_NO_DAEMON") {
+        if args.is_empty() || layr_cache::env_flag("LAYR_CC_NO_DAEMON") {
             return None;
         }
         let sock = cc_socket_path(home);
@@ -386,7 +387,7 @@ mod imp {
         let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
         let mut reader = BufReader::new(stream.try_clone().ok()?);
 
-        let local_only = env_flag("LAYR_CC_LOCAL_ONLY");
+        let local_only = layr_cache::env_flag("LAYR_CC_LOCAL_ONLY");
         let lookup = CcReq::Lookup {
             project: project.to_string(),
             args: args.to_vec(),
@@ -412,7 +413,7 @@ mod imp {
             }
             CcResp::Miss { prepared, degraded } => {
                 emit_deg(degraded);
-                CcReq::Store { project: project.to_string(), prepared, local_only }
+                CcReq::Store { project: project.to_string(), prepared: *prepared, local_only }
             }
             _ => return None,
         };

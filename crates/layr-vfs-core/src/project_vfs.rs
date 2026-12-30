@@ -107,16 +107,8 @@ impl ProjectVfs {
         }
     }
 
-    pub fn project_name(&self) -> &str {
-        &self.project_name
-    }
-
     pub fn tree_cache(&self) -> Arc<TreeCache> {
         self.tree_cache.clone()
-    }
-
-    pub fn overlap_registry(&self) -> Arc<OverlapRegistry> {
-        self.overlap_registry.clone()
     }
 
     fn alloc_mount_id(&self) -> VfsResult<u32> {
@@ -362,21 +354,11 @@ impl ProjectVfs {
         Ok((page, attrs))
     }
 
-    pub fn read(&self, ino: u64, offset: u64, size: u32) -> VfsResult<Vec<u8>> {
-        let (_, local_ino, vfs) = self.route_mount(ino, VfsError::IsDir)?;
-        vfs.read(local_ino, offset, size)
-    }
-
     pub fn read_into(&self, ino: u64, offset: u64, dst: &mut [std::mem::MaybeUninit<u8>]) -> VfsResult<(usize, FileAttr)> {
         let (mount_id, local_ino, vfs) = self.route_mount(ino, VfsError::IsDir)?;
         let (n, mut attr) = vfs.read_into(local_ino, offset, dst)?;
         attr.ino = encode_global_ino(mount_id, attr.ino);
         Ok((n, attr))
-    }
-
-    pub fn write(&self, ino: u64, offset: u64, data: &[u8]) -> VfsResult<usize> {
-        let (_, local_ino, vfs) = self.route_mount(ino, VfsError::ReadOnly)?;
-        vfs.write(local_ino, offset, data)
     }
 
     pub fn write_with_attr(&self, ino: u64, offset: u64, data: &[u8]) -> VfsResult<(usize, FileAttr)> {
@@ -386,34 +368,16 @@ impl ProjectVfs {
         Ok((n, attr))
     }
 
-    pub fn create(&self, parent: u64, name: &str, mode: u32) -> VfsResult<FileAttr> {
-        self.route_attr(parent, VfsError::ReadOnly, |vfs, p| vfs.create(p, name, mode))
-    }
-
     pub fn create_with_parent(&self, parent: u64, name: &str, mode: u32) -> VfsResult<(FileAttr, FileAttr)> {
         self.route_attr_pair(parent, VfsError::ReadOnly, |vfs, p| vfs.create_with_parent(p, name, mode))
-    }
-
-    pub fn mkdir(&self, parent: u64, name: &str, mode: u32) -> VfsResult<FileAttr> {
-        self.route_attr(parent, VfsError::ReadOnly, |vfs, p| vfs.mkdir(p, name, mode))
     }
 
     pub fn mkdir_with_parent(&self, parent: u64, name: &str, mode: u32) -> VfsResult<(FileAttr, FileAttr)> {
         self.route_attr_pair(parent, VfsError::ReadOnly, |vfs, p| vfs.mkdir_with_parent(p, name, mode))
     }
 
-    pub fn unlink(&self, parent: u64, name: &str) -> VfsResult<()> {
-        let (_, local_parent, vfs) = self.route_mount(parent, VfsError::ReadOnly)?;
-        vfs.unlink(local_parent, name)
-    }
-
     pub fn unlink_with_attrs(&self, parent: u64, name: &str) -> VfsResult<(FileAttr, FileAttr)> {
         self.route_attr_pair(parent, VfsError::ReadOnly, |vfs, p| vfs.unlink_with_attrs(p, name))
-    }
-
-    pub fn rmdir(&self, parent: u64, name: &str) -> VfsResult<()> {
-        let (_, local_parent, vfs) = self.route_mount(parent, VfsError::ReadOnly)?;
-        vfs.rmdir(local_parent, name)
     }
 
     pub fn rmdir_with_attrs(&self, parent: u64, name: &str) -> VfsResult<(FileAttr, FileAttr)> {

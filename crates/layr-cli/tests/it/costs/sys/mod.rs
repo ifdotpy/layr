@@ -1,0 +1,9 @@
+mod archive;
+mod config;
+mod doctor;
+mod gc;
+mod restore;
+mod stats;
+mod sweep;
+mod version;
+mod watch;

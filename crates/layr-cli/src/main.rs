@@ -398,11 +398,6 @@ Global
         #[arg(long, default_value_t = 10)]
         priority: u32,
     },
-    #[command(hide = true)]
-    Host {
-        #[command(subcommand)]
-        sub: HostCmd,
-    },
 }
 
 // =============================================================================
@@ -612,9 +607,7 @@ enum SysCmd {
         names: Vec<String>,
     },
     /// Show build-cache and action-cache stats
-    Stats,
-    /// Plan or apply a move from per-line Git mirrors to common.git
-    MigrateGit(cmd_net::MigrateGit),
+    Stats { #[arg(long)] reset: bool },
     /// Diagnose storage, identity, Git interop, and VFS
     Doctor,
     /// Inspect or update `layr.toml` checks/settings and commit author (`user.name`, `user.email`)
@@ -734,16 +727,6 @@ enum StashCmd {
 
 #[derive(Subcommand, Debug)]
 enum LineCmd {
-    New(cmd_vcs::LineNewArgs),
-    List,
-    Delete {
-        name: String,
-        #[arg(long)]
-        force: bool,
-        /// Refuse to close unless the line's main tip matches this 40-char commit OID
-        #[arg(long = "expect-tip")]
-        expect_tip: Option<String>,
-    },
     Fork {
         dst: String,
         #[arg(long)]
@@ -753,14 +736,9 @@ enum LineCmd {
 
 #[derive(Subcommand, Debug)]
 enum CheckpointCmd {
-    Save {
-        #[arg(short = 'm', long)]
-        message: Option<String>,
-    },
     Rollback {
         epoch: Option<u32>,
     },
-    List,
 }
 
 #[derive(Subcommand, Debug)]
@@ -854,7 +832,7 @@ enum CacheCmd {
     },
     Warm { name: Option<String> },
     FetchWarm(cmd_collab::FetchWarmArgs),
-    Stats,
+    Stats { #[arg(long)] reset: bool },
     /// Remove state left by finished runs
     Sweep(SweepArgs),
     Clean,
@@ -885,27 +863,10 @@ enum QueueCmd {
         #[arg(long = "expect", alias = "expect-head")]
         expect: Option<String>,
     },
-    List,
-    Run {
-        #[arg(long)]
-        speculative: bool,
-        #[arg(long, default_value_t = 4)]
-        max_parallel: usize,
-        #[arg(long = "peers", value_delimiter = ',')]
-        peers: Vec<String>,
-    },
 }
 
 #[derive(Subcommand, Debug)]
 enum NodeCmd {
-    Serve(cmd_surface::NodeServeArgs),
-    Mount(cmd_node::NodeMountArgs),
-    Unmount {
-        #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET)]
-        socket: PathBuf,
-        #[arg(long)]
-        pod_id: String,
-    },
     Freeze {
         #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET)]
         socket: PathBuf,
@@ -915,10 +876,6 @@ enum NodeCmd {
         remote: Option<String>,
         #[arg(long)]
         push: bool,
-    },
-    Status {
-        #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET)]
-        socket: PathBuf,
     },
 }
 
@@ -978,7 +935,6 @@ enum DebugCmd {
 
 #[derive(Subcommand, Debug)]
 enum PeerCmd {
-    Serve(cmd_net::PeerServeOptions),
     /// Inspect remote peer pool, policy, and per-project cache usage
     Status {
         #[arg(long, alias = "remote")]
@@ -1015,20 +971,6 @@ enum RemoteCmd {
         #[arg(long)]
         local: bool,
     },
-}
-
-#[derive(Subcommand, Debug)]
-enum HostCmd {
-    Start {
-        #[arg(long, default_value = "0.0.0.0:7420")]
-        listen: String,
-        #[arg(long)]
-        autoupdate: bool,
-        #[arg(long, default_value_t = 86400)]
-        autoupdate_interval_secs: u64,
-    },
-    Status,
-    Stop,
 }
 
 #[derive(Subcommand, Debug)]
@@ -1207,9 +1149,27 @@ fn normalize_legacy_argv(mut argv: Vec<String>) -> Vec<String> {
         argv.splice(i..=i, path);
         return argv;
     }
-    if matches!(sub, "op" | "change" | "peer") {
-        let Some(j) = next(&argv, i + 1) else {
+    if matches!(sub, "op" | "change" | "peer" | "host" | "node" | "line" | "checkpoint" | "queue") {
+        let next_j = next(&argv, i + 1);
+        let help_req = help || argv[i + 1..].iter().any(|a| a == "-h" || a == "--help");
+        let Some(j) = next_j else {
+            if sub == "host" { argv[i] = "daemon".to_string(); }
             return argv;
+        };
+        let has_flag = |flag: &str| argv[j + 1..].iter().any(|a| a == flag || a.starts_with(&format!("{flag}=")));
+        let has_line_new_name = || {
+            let mut k = j + 1;
+            while k < argv.len() {
+                let a = argv[k].as_str();
+                if a == "--" { return k + 1 < argv.len(); }
+                if matches!(a, "--from" | "--attach" | "--allow-write" | "--deny-write" | "--home" | "-p" | "--project" | "-l" | "--line" | "-C") {
+                    k += 2;
+                    continue;
+                }
+                if !a.starts_with('-') { return true; }
+                k += 1;
+            }
+            false
         };
         let pair: Option<&[&str]> = match (sub, argv[j].as_str()) {
             ("op", "log") => Some(&["undo", "--log"]),
@@ -1217,6 +1177,21 @@ fn normalize_legacy_argv(mut argv: Vec<String>) -> Vec<String> {
             ("change", "list" | "ls") => Some(&["review", "ls"]),
             ("change", "show") => Some(&["review", "show"]),
             ("change", "close") => Some(&["review", "close"]),
+            ("host", "start") => Some(&["daemon", "start"]),
+            ("host", "stop") => Some(&["daemon", "stop"]),
+            ("host", "status") => Some(&["daemon", "status", "--role=local"]),
+            ("peer", "serve") => Some(&["daemon", "start", "--role=peer"]),
+            ("node", "serve") => Some(&["daemon", "start", "--role=node"]),
+            ("node", "status") => Some(&["daemon", "status", "--role=node"]),
+            ("node", "mount") if help_req || has_flag("--pod-id") => Some(&["fork"]),
+            ("node", "unmount") if help_req || has_flag("--pod-id") => Some(&["close"]),
+            ("line", "delete") => Some(&["close"]),
+            ("line", "new") if help_req || has_line_new_name() => Some(&["fork"]),
+            ("line", "list") => Some(&["fork", "--list"]),
+            ("checkpoint", "save") => Some(&["snap", "--checkpoint"]),
+            ("checkpoint", "list") => Some(&["undo", "--checkpoints"]),
+            ("queue", "list") => Some(&["land", "--list-queue"]),
+            ("queue", "run") => Some(&["land", "--drain"]),
             ("peer", "id") => Some(&["trust", "id"]),
             ("peer", "join") => Some(&["trust", "join"]),
             ("peer", "list") => Some(&["trust", "peers"]),
@@ -1246,7 +1221,6 @@ fn run_cli(cli: Cli) -> Result<i32> {
     } else { base };
     let resolve = match cli.cmd {
         Cmd::Daemon { sub: DaemonCmd::Status { .. } }
-        | Cmd::Host { sub: HostCmd::Status }
         | Cmd::Sys { sub: SysCmd::Doctor | SysCmd::Version } => CliCtx::explicit,
         _ => CliCtx::resolve_at,
     };
@@ -1332,8 +1306,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             SysCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(&ctx, s.name, s.dry_run, s.grace_secs, s.trash_only, true)?,
             SysCmd::Archive { names, inactive_days, apply, list } => cmd_vcs::cmd_archive(&ctx, names, inactive_days, apply, list)?,
             SysCmd::Restore { names } => cmd_vcs::cmd_restore(&ctx, names)?,
-            SysCmd::Stats => cmd_collab::cmd_cache_stats(&ctx)?,
-            SysCmd::MigrateGit(args) => cmd_net::cmd_migrate_git(&ctx, args)?,
+            SysCmd::Stats { reset } => cmd_collab::cmd_cache_stats(&ctx, reset)?,
             SysCmd::Doctor => cmd_net::cmd_doctor(&ctx)?,
             SysCmd::Config { sub } => match sub {
                 ConfigCmd::Get { key } => cmd_vcs::cmd_config_get(&ctx, key)?,
@@ -1373,17 +1346,8 @@ fn run_cli(cli: Cli) -> Result<i32> {
             &ctx, Some(rev), queue, queue.then_some(target), title, expect,
             cmd_vcs::LandExtra { allow_conflicts: true, ..Default::default() },
         ),
-        Cmd::Line { sub } => match sub {
-            LineCmd::New(args) => cmd_vcs::cmd_line_new(&ctx, args, &[])?,
-            LineCmd::List => cmd_vcs::cmd_line_list(&ctx)?,
-            LineCmd::Delete { name, force, expect_tip } => cmd_vcs::cmd_line_delete(&ctx, name, force, None, expect_tip.as_deref())?,
-            LineCmd::Fork { dst, from_line } => cmd_vcs::cmd_line_fork(&ctx, dst, from_line, &[])?,
-        },
-        Cmd::Checkpoint { sub } => match sub {
-            CheckpointCmd::Save { message } => cmd_vcs::cmd_checkpoint_save(&ctx, message)?,
-            CheckpointCmd::Rollback { epoch } => cmd_vcs::cmd_checkpoint_rollback(&ctx, epoch, None)?,
-            CheckpointCmd::List => cmd_vcs::cmd_checkpoint_list(&ctx)?,
-        },
+        Cmd::Line { sub: LineCmd::Fork { dst, from_line } } => cmd_vcs::cmd_line_fork(&ctx, dst, from_line, &[])?,
+        Cmd::Checkpoint { sub: CheckpointCmd::Rollback { epoch } } => cmd_vcs::cmd_checkpoint_rollback(&ctx, epoch, None)?,
         Cmd::Cache { sub } => match sub {
             CacheCmd::Mount(args) => cmd_cache_vol::cmd_cache_mount(&ctx, args)?,
             CacheCmd::Publish(args) => cmd_cache_vol::cmd_cache_publish(&ctx, args)?,
@@ -1393,7 +1357,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             CacheCmd::SaveExt4 { name, image_path, workspace } => cmd_node::cmd_cache_save_ext4(&ctx, name, image_path, workspace)?,
             CacheCmd::Warm { name } => cmd_collab::cmd_cache_warm(&ctx, name)?,
             CacheCmd::FetchWarm(args) => cmd_collab::cmd_cache_fetch_warm(&ctx, args)?,
-            CacheCmd::Stats => cmd_collab::cmd_cache_stats(&ctx)?,
+            CacheCmd::Stats { reset } => cmd_collab::cmd_cache_stats(&ctx, reset)?,
             CacheCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(&ctx, s.name, s.dry_run, s.grace_secs, s.trash_only, false)?,
             CacheCmd::Clean => cmd_collab::cmd_cache_clean(&ctx)?,
             CacheCmd::Gc { max_gb, reachable: _, dry_run } => cmd_collab::cmd_cache_gc(&ctx, max_gb, dry_run)?,
@@ -1401,18 +1365,8 @@ fn run_cli(cli: Cli) -> Result<i32> {
             CacheCmd::SeedCc(args) => cmd_cache_seed::cmd_cache_seed_cc(&ctx, args)?,
         },
         Cmd::Bisect { good, bad, on_peer, command } => cmd_collab::cmd_bisect(&ctx, good, bad, on_peer, command)?,
-        Cmd::Queue { sub } => match sub {
-            QueueCmd::Add { change_id, expect } => cmd_collab::cmd_queue_add(&ctx, change_id, expect)?,
-            QueueCmd::List => cmd_collab::cmd_queue_list(&ctx)?,
-            QueueCmd::Run { speculative, max_parallel, peers } => cmd_collab::cmd_queue_run(&ctx, speculative, max_parallel, peers)?,
-        },
-        Cmd::Node { sub } => match sub {
-            NodeCmd::Serve(n) => cmd_node::cmd_node_serve(&ctx, n)?,
-            NodeCmd::Mount(m) => cmd_node::cmd_node_mount(&ctx, m)?,
-            NodeCmd::Unmount { socket, pod_id } => cmd_node::cmd_node_unmount(&ctx, socket, pod_id)?,
-            NodeCmd::Freeze { socket, pod_id, remote, push } => cmd_node::cmd_node_freeze(&ctx, socket, pod_id, remote, push)?,
-            NodeCmd::Status { socket } => cmd_node::cmd_node_status(&ctx, socket)?,
-        },
+        Cmd::Queue { sub: QueueCmd::Add { change_id, expect } } => cmd_collab::cmd_queue_add(&ctx, change_id, expect)?,
+        Cmd::Node { sub: NodeCmd::Freeze { socket, pod_id, remote, push } } => cmd_node::cmd_node_freeze(&ctx, socket, pod_id, remote, push)?,
         Cmd::Image { sub: ImageCmd::Compose { layers, img } } => cmd_node::cmd_image_compose(&ctx, layers, img)?,
         Cmd::Snapshotter { sub: SnapshotterCmd::Serve { socket, root, node_socket, peer } } => cmd_node::cmd_snapshotter_serve(socket, root, node_socket, peer)?,
         Cmd::Memo { sub: MemoCmd::Run { name, options, remote, command } } => {
@@ -1423,19 +1377,22 @@ fn run_cli(cli: Cli) -> Result<i32> {
             DebugCmd::Restore { state_id, out, remote, socket, mount } => cmd_node::cmd_debug_restore(&ctx, state_id, out, remote, socket, mount)?,
         },
         Cmd::Peer { sub } => match sub {
-            PeerCmd::Serve(opts) => cmd_net::cmd_peer_serve(&ctx, opts)?,
             PeerCmd::Status { peer } => cmd_net::cmd_peer_admin_status(&ctx, peer)?,
             PeerCmd::Gc { peer } => cmd_net::cmd_peer_admin_gc(&ctx, peer)?,
             PeerCmd::Prune { project, peer, cache, gc, delete_project } => cmd_net::cmd_peer_admin_prune(&ctx, peer, project, cache, gc, delete_project)?,
         },
         Cmd::Clone { source, project, lazy, remote_name, priority } => cmd_net::cmd_clone(&ctx, source, project, lazy, remote_name, priority)?,
-        Cmd::Host { sub } => match sub {
-            HostCmd::Start { listen, autoupdate, autoupdate_interval_secs } => cmd_net::cmd_host_start(&ctx, listen, autoupdate, autoupdate_interval_secs, None)?,
-            HostCmd::Status => cmd_net::cmd_host_status(&ctx)?,
-            HostCmd::Stop => cmd_net::cmd_host_stop(&ctx)?,
-        },
     }
     Ok(0)
+}
+
+fn matched_leaf_path(mut m: &clap::ArgMatches) -> String {
+    let mut parts = Vec::new();
+    while let Some((name, sub)) = m.subcommand() {
+        parts.push(name);
+        m = sub;
+    }
+    parts.join(" ")
 }
 
 fn main() -> ExitCode {
@@ -1446,7 +1403,7 @@ fn main() -> ExitCode {
     let argv = normalize_legacy_argv(env::args().collect());
     refuse_git_commit(&argv);
     let matches = Cli::command().get_matches_from(&argv);
-    let matched_cmd = matches.subcommand_name().unwrap_or("").to_string();
+    let matched_cmd = matched_leaf_path(&matches);
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let json_mode = cli.json;
     JSON_MODE.store(json_mode, std::sync::atomic::Ordering::Relaxed);
@@ -1487,37 +1444,9 @@ fn main() -> ExitCode {
 mod surface_tests {
     use super::*;
     use clap::CommandFactory;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::path::{Path, PathBuf};
-    use syn::visit::{self, Visit};
-    use syn::{Expr, ExprArray, ExprCall, ExprLit, ExprMacro, ExprMethodCall, Lit};
-
-    /// Exact leaf CLI commands intentionally excluded from local offline `tests/it/scenarios/`
-    /// (interactive TTY, external cloud/SSH/daemon lifecycle, or self-updater).
-    /// Checked bidirectionally with EXACT leaf equality (never prefixes) so any newly added
-    /// command or newly covered command immediately fails CI.
-    const UNCOVERED_ALLOWLIST: &[(&str, &str)] = &[
-        ("cache cc", "Compiler cache helper covered via cc_daemon unit tests"),
-        ("cache fetch-warm", "Warm cache prefetch requires remote peer/S3"),
-        ("cache mount", "EROFS/ext4 volume mount requires Linux layr-node-daemon; covered by cmd_cache_vol tests"),
-        ("cache publish", "EROFS/ext4 volume publish covered by cmd_cache_vol unit tests"),
-        ("cache save-ext4", "Linux ext4 image publish requires Linux e2fsprogs"),
-        ("cache seed-cc", "Compiler action cache seeder covered via layr-cache and cmd_cache_seed unit tests"),
-        ("cache unmount", "EROFS/ext4 volume unmount requires layr-node-daemon"),
-        ("daemon restart", "Daemon restart lifecycle covered via daemon_lifecycle.rs"),
-        ("daemon start", "Daemon start lifecycle covered via daemon_lifecycle.rs"),
-        ("daemon stop", "Daemon stop lifecycle covered via daemon_lifecycle.rs"),
-        ("layer grant", "Multi-peer encrypted layer grant covered by layr-core/layr-net tests"),
-        ("sys update", "Self-updater fetches GitHub releases over the network"),
-        ("sys watch", "Long-running file watcher daemon"),
-        ("trust grant", "Multi-peer encrypted trust grant requires peer key exchange"),
-        ("trust invite", "Multi-peer invite token requires peer key exchange"),
-        ("trust join", "Multi-peer join requires peer key exchange"),
-        ("trust pair", "Multi-peer pairing requires live peer exchange"),
-        ("trust peers", "Peer listing requires paired peers"),
-        ("trust revoke", "Multi-peer revocation requires peer key exchange"),
-    ];
 
     fn manifest_dir() -> PathBuf {
         std::env::var_os("CARGO_MANIFEST_DIR")
@@ -1525,283 +1454,92 @@ mod surface_tests {
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
     }
 
-    fn collect_visible_commands(cmd: &clap::Command, prefix: &[String], out: &mut BTreeSet<String>) {
+    /// Collect EVERY executable leaf path in `Cli::command()`, including hidden commands,
+    /// plus executable non-leaf commands (like bare `layr review <id>`).
+    fn collect_all_cli_leaves(cmd: &clap::Command, prefix: &[String], out: &mut BTreeSet<String>) {
         for sub in cmd.get_subcommands() {
-            if sub.is_hide_set() || sub.get_name() == "help" {
+            if sub.get_name() == "help" {
                 continue;
             }
             let mut path = prefix.to_vec();
             path.push(sub.get_name().to_string());
-            let has_visible_children = sub
-                .get_subcommands()
-                .any(|c| !c.is_hide_set() && c.get_name() != "help");
-            if has_visible_children {
-                collect_visible_commands(sub, &path, out);
+            let has_children = sub.get_subcommands().any(|c| c.get_name() != "help");
+            if has_children {
+                if !sub.is_subcommand_required_set()
+                    || sub.is_args_conflicts_with_subcommands_set()
+                    || sub.get_positionals().next().is_some()
+                {
+                    out.insert(path.join(" "));
+                }
+                collect_all_cli_leaves(sub, &path, out);
             } else {
                 out.insert(path.join(" "));
             }
         }
     }
 
-    struct CliInvocationCollector {
-        /// Leading command paths extracted strictly from CLI invocation arg positions
-        /// (after skipping leading global flags like `--home <v>`, `--json`, `-p <v>`, `-l <v>`).
-        commands: BTreeSet<String>,
-        /// Local variable names bound to a `layr` command in the current function scope.
-        layr_vars: BTreeSet<String>,
-    }
-
-    impl CliInvocationCollector {
-        fn receiver_is_layr_cmd(&self, expr: &Expr) -> bool {
-            match expr {
-                Expr::MethodCall(mc) => {
-                    let m = mc.method.to_string();
-                    if m == "layr" {
-                        return true;
-                    }
-                    if m == "cmd" {
-                        return false;
-                    }
-                    self.receiver_is_layr_cmd(&mc.receiver)
-                }
-                Expr::Call(call) => {
-                    let is_cmd_new = matches!(&*call.func, Expr::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "new"));
-                    if is_cmd_new && let Some(first) = call.args.first() {
-                        return expr_mentions_layr_bin(first);
-                    }
-                    callee_name(&call.func)
-                        .is_some_and(|n| matches!(n.as_str(), "layr_cmd" | "layr"))
-                }
-                Expr::Path(p) => p
-                    .path
-                    .get_ident()
-                    .is_some_and(|id| self.layr_vars.contains(&id.to_string())),
-                Expr::Reference(r) => self.receiver_is_layr_cmd(&r.expr),
-                Expr::Paren(p) => self.receiver_is_layr_cmd(&p.expr),
-                Expr::Group(g) => self.receiver_is_layr_cmd(&g.expr),
-                _ => false,
-            }
-        }
-
-        fn record_argv(&mut self, argv: &[Option<String>]) {
-            // Walk leading tokens, skipping global flags that may precede the subcommand.
-            let mut idx = 0usize;
-            while idx < argv.len() {
-                match argv[idx].as_deref() {
-                    Some("--json") => idx += 1,
-                    Some("--home" | "-p" | "--project" | "-l" | "--line" | "--cost-out" | "-C" | "--cwd") => {
-                        idx += 2;
-                    }
-                    Some(s) if s.starts_with('-') => idx += 1,
-                    _ => break,
-                }
-            }
-            // Collect up to 3 consecutive non-flag literal tokens as candidate command path prefixes.
-            let mut cmd_tokens: Vec<&str> = Vec::new();
-            for item in &argv[idx..] {
-                match item.as_deref() {
-                    Some(s) if !s.is_empty() && !s.starts_with('-') => {
-                        cmd_tokens.push(s);
-                        if cmd_tokens.len() == 3 {
-                            break;
-                        }
-                    }
-                    _ => break,
-                }
-            }
-            for len in 1..=cmd_tokens.len() {
-                self.commands.insert(cmd_tokens[..len].join(" "));
-            }
-        }
-
-        fn inspect_args_expr(&mut self, expr: &Expr) {
-            match expr {
-                Expr::Reference(r) => self.inspect_args_expr(&r.expr),
-                Expr::Group(g) => self.inspect_args_expr(&g.expr),
-                Expr::Paren(p) => self.inspect_args_expr(&p.expr),
-                Expr::Array(ExprArray { elems, .. }) => {
-                    let argv: Vec<Option<String>> = elems.iter().map(lit_str).collect();
-                    self.record_argv(&argv);
-                }
-                Expr::Macro(ExprMacro { mac, .. }) if mac.path.is_ident("vec") => {
-                    use syn::parse::Parser;
-                    let parser =
-                        syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated;
-                    if let Ok(elems) = parser.parse2(mac.tokens.clone()) {
-                        let argv: Vec<Option<String>> = elems.iter().map(lit_str).collect();
-                        self.record_argv(&argv);
-                    }
-                }
-                Expr::MethodCall(mc) if mc.method == "concat" => {
-                    // Handles `[&["fork", name, ...][..], opts].concat()`
-                    if let Expr::Array(ExprArray { elems, .. }) = &*mc.receiver
-                        && let Some(first) = elems.first()
-                    {
-                        self.inspect_args_expr(first);
-                    }
-                }
-                Expr::Index(ix) => self.inspect_args_expr(&ix.expr),
-                _ => {}
-            }
-        }
-    }
-
-    fn lit_str(expr: &Expr) -> Option<String> {
-        match expr {
-            Expr::Lit(ExprLit { lit: Lit::Str(s), .. }) => Some(s.value()),
-            Expr::Reference(r) => lit_str(&r.expr),
-            Expr::Group(g) => lit_str(&g.expr),
-            _ => None,
-        }
-    }
-
-    fn callee_name(func: &Expr) -> Option<String> {
-        match func {
-            Expr::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
-            Expr::Paren(p) => callee_name(&p.expr),
-            _ => None,
-        }
-    }
-
-    fn pat_ident_name(pat: &syn::Pat) -> Option<String> {
-        match pat {
-            syn::Pat::Ident(pi) => Some(pi.ident.to_string()),
-            syn::Pat::Type(pt) => pat_ident_name(&pt.pat),
-            _ => None,
-        }
-    }
-
-    fn expr_mentions_layr_bin(expr: &Expr) -> bool {
-        match expr {
-            Expr::Call(c) => callee_name(&c.func).is_some_and(|n| n == "layr_bin"),
-            Expr::Macro(m) => {
-                m.mac.path.is_ident("layr_bin")
-                    || (m.mac.path.is_ident("env")
-                        && m.mac.tokens.to_string().contains("CARGO_BIN_EXE_layr"))
-            }
-            Expr::Path(p) => p
-                .path
-                .segments
-                .last()
-                .is_some_and(|s| matches!(s.ident.to_string().as_str(), "layr" | "bin" | "layr_bin")),
-            Expr::Reference(r) => expr_mentions_layr_bin(&r.expr),
-            Expr::Paren(p) => expr_mentions_layr_bin(&p.expr),
-            _ => false,
-        }
-    }
-
-    impl<'ast> Visit<'ast> for CliInvocationCollector {
-        fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-            let saved = std::mem::take(&mut self.layr_vars);
-            visit::visit_item_fn(self, node);
-            self.layr_vars = saved;
-        }
-
-        fn visit_local(&mut self, node: &'ast syn::Local) {
-            if let Some(init) = &node.init
-                && let Some(name) = pat_ident_name(&node.pat)
-            {
-                if self.receiver_is_layr_cmd(&init.expr) {
-                    self.layr_vars.insert(name);
-                } else {
-                    self.layr_vars.remove(&name);
-                }
-            }
-            visit::visit_local(self, node);
-        }
-
-        fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
-            let m = node.method.to_string();
-            if m == "layr" {
-                // `sb.layr(bin, cwd, ["sub", ...])` or `fx.layr(cwd, ["sub", ...])`: args come last.
-                if let Some(arg) = node.args.last() {
-                    self.inspect_args_expr(arg);
-                }
-            } else if m == "args" && self.receiver_is_layr_cmd(&node.receiver) {
-                // `Command::new(layr_bin()).args(["sub", ...])` or `sb.layr(...).args(...)`
-                if let Some(arg) = node.args.first() {
-                    self.inspect_args_expr(arg);
-                }
-            }
-            visit::visit_expr_method_call(self, node);
-        }
-
-        fn visit_expr_call(&mut self, node: &'ast ExprCall) {
-            if let Some(name) = callee_name(&node.func)
-                && matches!(
-                    name.as_str(),
-                    "run_layr" | "run_layr_in" | "run" | "cli" | "layr" | "layr_json" | "layr_ok" | "layr_err"
-                )
-            {
-                for arg in &node.args {
-                    self.inspect_args_expr(arg);
-                }
-            }
-            visit::visit_expr_call(self, node);
-        }
-    }
-
-    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    fn collect_cost_leaves(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
         let Ok(entries) = fs::read_dir(dir) else { return };
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.file_name().and_then(|n| n.to_str()) == Some("_template") {
-                continue;
-            }
+            let name = entry.file_name().to_string_lossy().into_owned();
             if p.is_dir() {
-                collect_rs_files(&p, out);
-            } else if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("rs") {
-                out.push(p);
+                collect_cost_leaves(root, &p, out);
+            } else if name != "mod.rs" && p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                let stem = rel.strip_suffix(".rs").unwrap();
+                let mut parts: Vec<String> = stem.split('/').map(|s| s.replace('_', "-")).collect();
+                if parts.last().map(String::as_str) == Some("-self") {
+                    parts.pop();
+                }
+                out.insert(parts.join(" "));
             }
         }
     }
 
     #[test]
-    fn every_public_cli_subcommand_is_covered_or_explicitly_allowlisted() {
+    fn every_cli_leaf_has_cost_contract_or_exemption() {
         let cmd = Cli::command();
-        let mut visible = BTreeSet::new();
-        collect_visible_commands(&cmd, &[], &mut visible);
-        assert!(!visible.is_empty(), "Cli::command() returned no visible subcommands");
+        let mut leaves = BTreeSet::new();
+        collect_all_cli_leaves(&cmd, &[], &mut leaves);
+        assert!(!leaves.is_empty(), "Cli::command() returned no subcommands");
 
-        let scenarios_dir = manifest_dir().join("tests/it/scenarios");
-        let mut files = Vec::new();
-        collect_rs_files(&scenarios_dir, &mut files);
-        let mut collector = CliInvocationCollector {
-            commands: BTreeSet::new(),
-            layr_vars: BTreeSet::new(),
-        };
-        for f in files {
-            let src = fs::read_to_string(&f).unwrap();
-            let parsed = syn::parse_file(&src)
-                .unwrap_or_else(|e| panic!("syn parse {}: {e}", f.display()));
-            collector.visit_file(&parsed);
+        let costs_dir = manifest_dir().join("tests/it/costs");
+        let mut covered = BTreeSet::new();
+        collect_cost_leaves(&costs_dir, &costs_dir, &mut covered);
+
+        #[derive(serde::Deserialize)]
+        struct ExemptFile {
+            exempt: BTreeMap<String, String>,
         }
-
-        let allowlist: BTreeSet<&str> = UNCOVERED_ALLOWLIST.iter().map(|&(k, _)| k).collect();
-
-        let mut uncovered = Vec::new();
-        for c in &visible {
-            if !collector.commands.contains(c) && !allowlist.contains(c.as_str()) {
-                uncovered.push(c.clone());
-            }
-        }
+        let exempt_path = costs_dir.join("exempt.toml");
+        let exempt_raw = fs::read_to_string(&exempt_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", exempt_path.display()));
+        let exempt_map = toml::from_str::<ExemptFile>(&exempt_raw)
+            .unwrap_or_else(|e| panic!("parse {}: {e}", exempt_path.display()))
+            .exempt;
+        const MAX_EXEMPT_LEAVES: usize = 21;
         assert!(
-            uncovered.is_empty(),
-            "Public CLI commands have no CLI-invocation coverage in tests/it/scenarios/ (add a test or exact leaf allowlist entry):\n  - {}",
-            uncovered.join("\n  - ")
+            exempt_map.len() <= MAX_EXEMPT_LEAVES,
+            "exempt.toml grew past cap ({} > {MAX_EXEMPT_LEAVES}); write real cost contracts under tests/it/costs/ instead",
+            exempt_map.len(),
         );
-
-        // Exact bidirectional allowlist hygiene: every entry must exist as a visible leaf
-        // command AND must not already be covered by tests/it/scenarios/.
-        let mut stale = Vec::new();
-        for &(leaf, _) in UNCOVERED_ALLOWLIST {
-            if !visible.contains(leaf) || collector.commands.contains(leaf) {
-                stale.push(leaf);
-            }
+        for (leaf, reason) in &exempt_map {
+            assert!(!reason.trim().is_empty(), "exempt.toml entry `{leaf}` must give a non-empty reason");
         }
+        let exempt: BTreeSet<String> = exempt_map.into_keys().collect();
+
+        let overlap: Vec<&String> = covered.intersection(&exempt).collect();
+        assert!(overlap.is_empty(), "leaves in BOTH tests/it/costs/ and exempt.toml: {overlap:?}");
+
+        let actual: BTreeSet<String> = covered.union(&exempt).cloned().collect();
+        let missing: Vec<&String> = leaves.difference(&actual).collect();
+        let stale: Vec<&String> = actual.difference(&leaves).collect();
         assert!(
-            stale.is_empty(),
-            "Stale or already-covered exact leaf entries in UNCOVERED_ALLOWLIST: {stale:?}"
+            missing.is_empty() && stale.is_empty(),
+            "tests/it/costs/ + exempt.toml must match Cli::command() leaves 1:1.\nMissing ({}): {missing:#?}\nStale ({}): {stale:#?}",
+            missing.len(),
+            stale.len()
         );
     }
 
@@ -1827,6 +1565,44 @@ mod surface_tests {
             .map(str::to_owned)
             .collect();
         assert_eq!(listed, expected, "layr --help Commands: section drifted from Cli::command()");
+    }
+
+    #[test]
+    fn legacy_alias_safety_matrix() {
+        let parse = |args: &[&str]| {
+            let norm = normalize_legacy_argv(args.iter().map(|s| s.to_string()).collect());
+            Cli::try_parse_from(norm)
+        };
+        // Safety: missing required args MUST fail instead of mutating or listing workspaces.
+        assert!(parse(&["layr", "node", "unmount", "myline"]).is_err(), "node unmount <name> must NOT close a workspace");
+        assert!(parse(&["layr", "node", "unmount", "myline", "--force"]).is_err());
+        assert!(parse(&["layr", "node", "mount"]).is_err(), "bare node mount must NOT list workspaces");
+        assert!(parse(&["layr", "node", "mount", "foo"]).is_err(), "node mount <name> must NOT fork a workspace");
+        assert!(parse(&["layr", "line", "new"]).is_err(), "bare line new must NOT list workspaces");
+        assert!(parse(&["layr", "line", "new", "--from", "main"]).is_err(), "flag value must NOT count as line name");
+
+        // Positive: valid legacy forms still parse into their exact canonical commands.
+        assert!(matches!(parse(&["layr", "node", "unmount", "--pod-id", "p1"]).unwrap().cmd, Cmd::Close { pod_id: Some(ref p), .. } if p == "p1"));
+        assert!(matches!(parse(&["layr", "node", "mount", "--pod-id", "p1"]).unwrap().cmd, Cmd::Fork(ref o) if o.pod_id.as_deref() == Some("p1")));
+        assert!(matches!(parse(&["layr", "line", "new", "feat"]).unwrap().cmd, Cmd::Fork(ref o) if o.name.as_deref() == Some("feat")));
+        assert!(matches!(parse(&["layr", "line", "new", "--from", "main", "feat"]).unwrap().cmd, Cmd::Fork(ref o) if o.name.as_deref() == Some("feat") && o.from.as_deref() == Some("main")));
+        assert!(matches!(parse(&["layr", "line", "list"]).unwrap().cmd, Cmd::Fork(ref o) if o.list));
+        assert!(matches!(parse(&["layr", "line", "delete", "feat"]).unwrap().cmd, Cmd::Close { name: Some(ref n), .. } if n == "feat"));
+        assert!(matches!(parse(&["layr", "host", "start"]).unwrap().cmd, Cmd::Daemon { sub: DaemonCmd::Start(_) }));
+        assert!(matches!(parse(&["layr", "host", "stop"]).unwrap().cmd, Cmd::Daemon { sub: DaemonCmd::Stop }));
+        assert!(matches!(parse(&["layr", "host", "status"]).unwrap().cmd, Cmd::Daemon { sub: DaemonCmd::Status { .. } }));
+        assert!(matches!(parse(&["layr", "peer", "serve"]).unwrap().cmd, Cmd::Daemon { sub: DaemonCmd::Start(_) }));
+        assert!(matches!(parse(&["layr", "node", "serve"]).unwrap().cmd, Cmd::Daemon { sub: DaemonCmd::Start(_) }));
+        assert!(matches!(parse(&["layr", "node", "status"]).unwrap().cmd, Cmd::Daemon { sub: DaemonCmd::Status { .. } }));
+        assert!(matches!(parse(&["layr", "checkpoint", "save", "-m", "cp"]).unwrap().cmd, Cmd::Snap(ref o) if o.checkpoint));
+        assert!(matches!(parse(&["layr", "checkpoint", "list"]).unwrap().cmd, Cmd::Undo { checkpoints: true, .. }));
+        assert!(matches!(parse(&["layr", "queue", "list"]).unwrap().cmd, Cmd::Land(_)));
+        assert_eq!(normalize_legacy_argv(vec!["layr".into(), "queue".into(), "list".into()]), vec!["layr", "land", "--list-queue"]);
+        assert!(matches!(parse(&["layr", "queue", "run"]).unwrap().cmd, Cmd::Land(_)));
+        assert_eq!(normalize_legacy_argv(vec!["layr".into(), "queue".into(), "run".into()]), vec!["layr", "land", "--drain"]);
+        // Help forms for bare `host` and `help host` rewrite to `daemon`.
+        assert_eq!(normalize_legacy_argv(vec!["layr".into(), "host".into(), "--help".into()]), vec!["layr", "daemon", "--help"]);
+        assert_eq!(normalize_legacy_argv(vec!["layr".into(), "help".into(), "host".into()]), vec!["layr", "help", "daemon"]);
     }
 
     #[test]

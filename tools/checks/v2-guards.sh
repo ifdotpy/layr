@@ -7,6 +7,57 @@ cd "$ROOT"
 echo "==> 1. ast-grep rules & rule unit tests"
 ast-grep scan crates/
 ast-grep test --skip-snapshot-tests
+python3 - <<'PYTHON'
+import pathlib, re, sys
+
+def yaml_files(root):
+    return sorted(p for p in pathlib.Path(root).rglob("*") if p.is_file() and p.suffix in {".yml", ".yaml"})
+
+def parse_ids(path):
+    docs = re.split(r"(?m)^---\s*$", path.read_text())
+    ids = []
+    for doc in docs:
+        if not doc.strip():
+            continue
+        m = re.search(r"(?m)^id:\s*([^\s#]+)", doc)
+        ids.append(m.group(1).strip("'\"") if m else None)
+    return ids
+
+def doc_has_nonempty_invalid(doc):
+    lines = doc.splitlines()
+    for i, line in enumerate(lines):
+        if re.match(r"^invalid:\s*$", line):
+            for nxt in lines[i + 1:]:
+                if not nxt.strip() or nxt.lstrip().startswith("#"):
+                    continue
+                return nxt.startswith((" ", "\t", "-")) and nxt.lstrip().startswith("-")
+            return False
+        if re.match(r"^invalid:\s*\[.+\]", line):
+            return True
+    return False
+
+rule_ids, test_ids, bad_tests = set(), set(), []
+for p in yaml_files("tools/ast-grep"):
+    rids = parse_ids(p)
+    if not rids or any(r is None for r in rids):
+        sys.exit(f"ast-grep rule document missing top-level id: {p}")
+    rule_ids.update(rids)
+for p in yaml_files("tools/ast-grep-tests"):
+    docs = [d for d in re.split(r"(?m)^---\s*$", p.read_text()) if d.strip()]
+    if not docs:
+        sys.exit(f"ast-grep test file empty: {p}")
+    for doc in docs:
+        m = re.search(r"(?m)^id:\s*([^\s#]+)", doc)
+        if not m:
+            sys.exit(f"ast-grep test document missing top-level id: {p}")
+        test_ids.add(m.group(1).strip("'\""))
+        if not doc_has_nonempty_invalid(doc):
+            bad_tests.append(str(p))
+if rule_ids != test_ids:
+    sys.exit(f"ast-grep 1:1 rule/test id mismatch: missing_tests={sorted(rule_ids - test_ids)}, orphan_tests={sorted(test_ids - rule_ids)}")
+if bad_tests:
+    sys.exit(f"ast-grep tests missing non-empty invalid cases: {bad_tests}")
+PYTHON
 
 echo "==> 2. cargo-deny dependency policy (deny.toml: advisories, bans, licenses, sources)"
 cargo deny --locked check advisories bans licenses sources

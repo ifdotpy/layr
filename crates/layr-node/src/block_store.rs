@@ -516,10 +516,6 @@ pub struct HotsetRecorder {
 }
 
 impl HotsetRecorder {
-    pub fn new(tree_id_hex: impl Into<String>, data_root: impl Into<PathBuf>) -> Self {
-        Self::with_window(tree_id_hex, data_root, HOTSET_RECORD_WINDOW)
-    }
-
     pub fn with_window(
         tree_id_hex: impl Into<String>,
         data_root: impl Into<PathBuf>,

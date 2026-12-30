@@ -1,5 +1,5 @@
-//! A project has either legacy standalone mirrors or one Git repository. The
-//! workspace is never authoritative for the location of writable Git metadata.
+//! Each project uses one shared bare Git repository (`common.git`) with linked worktrees.
+//! The workspace is never authoritative for the location of writable Git metadata.
 use crate::{git, LineRecord, Repo};
 use anyhow::{bail, Context, Result};
 use layr_objects::GitOid;
@@ -46,8 +46,62 @@ pub(crate) enum WorktreeUndo {
 impl Repo {
     pub fn common_git(&self) -> PathBuf { self.project_dir.join("common.git") }
 
-    pub fn shared_git(&self) -> bool {
-        !matches!(self.common_git().symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    pub(crate) fn has_valid_common_git_dir(project_dir: &Path) -> bool {
+        let common = project_dir.join("common.git");
+        common.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && common.join("HEAD").symlink_metadata().is_ok_and(|m| m.is_file())
+            && common.join("worktrees").symlink_metadata().is_ok_and(|m| m.is_dir())
+    }
+
+    /// `layr sys doctor` label. Open refuses the retired layout, see [`Self::require_common_git`].
+    pub fn git_layout(home: &Path, project: &str) -> &'static str {
+        let pdir = home.join("projects").join(project);
+        if pdir.join("common.git.migrating").symlink_metadata().is_ok()
+            || pdir.join("common.git.staging").symlink_metadata().is_ok()
+        {
+            return "incomplete Git migration (common.git.migrating present; finish with `layr sys migrate-git --apply` in layr v2.23.x)";
+        }
+        if !Self::has_valid_common_git_dir(&pdir) {
+            if pdir.join("common.git").symlink_metadata().is_ok() {
+                return "incomplete common.git store (missing HEAD or worktrees; repair with `layr sys migrate-git --apply` in layr v2.23.x)";
+            }
+            return "retired per-line .git mirrors (run `layr sys migrate-git --apply` with layr v2.23.x first)";
+        }
+        let is_file = |p: PathBuf| p.symlink_metadata().is_ok_and(|m| m.is_file());
+        for e in fs::read_dir(pdir.join("common.git/worktrees")).ok().into_iter().flatten().flatten() {
+            let reg = e.path();
+            if reg.symlink_metadata().is_ok_and(|m| m.is_dir()) && (!is_file(reg.join("HEAD")) || !is_file(reg.join("gitdir"))) {
+                return "incomplete common.git worktree registration (missing registration dir or HEAD)";
+            }
+        }
+        for e in fs::read_dir(pdir.join("lines")).ok().into_iter().flatten().flatten() {
+            let dot_git = e.path().join(".git");
+            let Ok(m) = dot_git.symlink_metadata() else { continue; };
+            if m.is_dir() { return "mixed common.git + standalone per-line .git dir (run `layr sys migrate-git --apply` with layr v2.23.x)"; }
+            let raw = if m.is_file() {
+                fs::read_to_string(&dot_git).ok().and_then(|s| s.lines().next()?.strip_prefix("gitdir:").map(|t| PathBuf::from(t.trim())))
+            } else if m.file_type().is_symlink() { fs::read_link(&dot_git).ok() } else { None };
+            if let Some(tp) = raw.map(|tp| if tp.is_absolute() { tp } else { e.path().join(tp) })
+                && !(tp.symlink_metadata().is_ok_and(|tm| tm.is_dir()) && is_file(tp.join("HEAD")))
+            {
+                return "incomplete common.git worktree registration (missing registration dir or HEAD)";
+            }
+        }
+        "shared common.git"
+    }
+
+    pub(crate) fn require_common_git_dir(project_dir: &Path, project: &str) -> Result<()> {
+        if !Self::has_valid_common_git_dir(project_dir) {
+            bail!(
+                "project '{project}' still uses legacy per-line .git mirrors or an incomplete common.git store (retired in this release); \
+                 run `layr sys migrate-git --apply` with layr v2.23.x first, then retry"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_common_git(&self) -> Result<()> {
+        Self::require_common_git_dir(&self.project_dir, &self.project)
     }
 
     pub(crate) fn init_common_git(&self) -> Result<()> {
@@ -67,9 +121,7 @@ impl Repo {
     }
 
     pub fn line_git_dir(&self, line: &LineRecord) -> PathBuf {
-        if self.shared_git() { self.common_git().join("worktrees").join(line.storage_key()) }
-        else if line.mount_kind == "fuse" { self.project_dir.join("git").join(format!("{}.git", line.storage_key())) }
-        else { Path::new(&line.path).join(".git") }
+        self.common_git().join("worktrees").join(line.storage_key())
     }
 
     pub(crate) fn registration_id(line: &LineRecord) -> Result<&str> {
@@ -88,29 +140,26 @@ impl Repo {
     }
 
     pub(crate) fn checked_git_dir(&self, line: &LineRecord, root: &Path) -> Result<PathBuf> {
-        if !self.shared_git() {
-            let dg = root.join(".git");
-            if dg.symlink_metadata().is_ok_and(|m| m.is_file()) { bail!("unsupported .git gitfile in {}", root.display()); }
-            return Ok(dg);
-        }
         let dir = self.registration_path(line)?;
         plain_dir(&dir)?;
-        for file in ["locked", "commondir", "gitdir", "HEAD"] {
+        for file in ["locked", "commondir", "gitdir"] {
             if !dir.join(file).symlink_metadata()?.is_file() { bail!("invalid worktree {file}"); }
         }
+        if dir.join("HEAD").symlink_metadata().is_ok_and(|m| !m.is_file()) { bail!("invalid worktree HEAD"); }
         if fs::read_to_string(dir.join("commondir"))?.trim() != "../.." { bail!("invalid Git commondir"); }
-        if line.mount_kind != "fuse" || !self.vfs_offline(line) || root.join(".git").symlink_metadata().is_ok() {
-            if root.join(".git").symlink_metadata()?.is_symlink() != (line.mount_kind == "fuse")
-                || resolve_line_git_dir(root)? != dir.canonicalize()? {
+        if (line.mount_kind != "fuse" || !self.vfs_offline(line) || root.join(".git").symlink_metadata().is_ok())
+            && (root.join(".git").symlink_metadata()?.is_symlink() != (line.mount_kind == "fuse")
+                || resolve_line_git_dir(root)? != dir.canonicalize()?) {
                 bail!("line '{}' has a modified .git link", line.name);
             }
-        }
         Ok(dir)
     }
 
     pub(crate) fn relink_worktree(&self, line: &LineRecord, root: &Path) -> Result<()> {
-        if !self.shared_git() { return Ok(()); }
         let dir = self.checked_git_dir(line, root)?;
+        if !dir.join("HEAD").symlink_metadata().is_ok_and(|m| m.is_file()) {
+            bail!("missing .git/HEAD in {}; restore .git/HEAD or inspect .git", dir.display());
+        }
         let back = dir.join("gitdir");
         let value = format!("{}\n", root.join(".git").display());
         if fs::read_to_string(&back)? != value { write(&back, &value)?; }
@@ -120,7 +169,7 @@ impl Repo {
     /// Check all registered HEADs, including user-created Git worktrees and
     /// offline mounts. Git update-ref alone ignores checkout ownership.
     pub(crate) fn check_branch_owner(&self, name: &str, owner: Option<&Path>) -> Result<()> {
-        if !self.shared_git() || !name.starts_with("refs/heads/") { return Ok(()); }
+        if !name.starts_with("refs/heads/") { return Ok(()); }
         let common = self.common_git();
         plain_dir(&common)?;
         plain_dir(&common.join("worktrees"))?;
@@ -202,7 +251,7 @@ impl Repo {
         else { self.relink_worktree(line, root)?; }
         let branch = Self::line_attached_ref(line);
         self.check_branch_owner(&branch, Some(&dir))?;
-        if !self.sync_git_alternates_if_stale(&self.common_git()) { bail!("invalid Git alternates"); }
+        if !self.sync_git_alternates_if_stale() { bail!("invalid Git alternates"); }
         let oid = line.layer_heads.get("main").map(|s| GitOid::from_hex(s)).transpose()?;
         let work = if fresh && line.mount_kind == "fuse" { &dir } else { root };
         let synced = git::read_synced_index_head_checked(&dir)?;
@@ -221,24 +270,17 @@ impl Repo {
 
     pub fn prepare_fuse_git(&self, line: &LineRecord) -> Result<PathBuf> {
         let dir = self.line_git_dir(line);
-        if self.shared_git() {
-            let path = self.registration_path(line)?;
-            if path.try_exists()? { bail!("Git worktree registration already exists"); }
-            if let Err(e) = self.sync_worktree(line, None, false) {
-                if path.try_exists()? { fs::remove_dir_all(path)?; }
-                return Err(e);
-            }
-        }
-        else {
-            fs::create_dir(&dir)?;
-            self.sync_workspace_git(&dir, &dir, &line.name, line.layer_heads.get("main").map(String::as_str))?;
+        let path = self.registration_path(line)?;
+        if path.try_exists()? { bail!("Git worktree registration already exists"); }
+        if let Err(e) = self.sync_worktree(line, None, false) {
+            if path.try_exists()? { fs::remove_dir_all(path)?; }
+            return Err(e);
         }
         Ok(dir)
     }
 
     /// A failed mount may still use the backing files. Release only its unpublished branch.
     pub fn abandon_fuse_git(&self, line: &LineRecord) -> Result<()> {
-        if !self.shared_git() { return Ok(()); }
         let dir = self.registration_path(line)?;
         plain_dir(&dir)?;
         let branch = Self::line_attached_ref(line);
@@ -255,7 +297,6 @@ impl Repo {
     /// Publish only once preparation, copy verification and SQLite constraints
     /// have succeeded. A failed fork must never claim a branch on a retry.
     pub(crate) fn publish_new_branch(&self, line: &LineRecord) -> Result<bool> {
-        if !self.shared_git() { return Ok(false); }
         let dir = self.registration_path(line)?;
         let name = Self::line_attached_ref(line);
         self.check_branch_owner(&name, Some(&dir))?;
@@ -275,6 +316,7 @@ impl Repo {
     /// Keep a detached checkout usable until retirement succeeds, including
     /// external workspaces which are never retired by Layr.
     pub(crate) fn release_worktree(&self, line: &LineRecord, oid: Option<&str>, force: bool) -> Result<()> {
+        if force && line.storage_id.is_none() { return Ok(()); }
         let dir = self.registration_path(line)?;
         let name = Self::line_attached_ref(line);
         self.check_branch_owner(&name, Some(&dir))?;
@@ -296,6 +338,9 @@ impl Repo {
                 // Leave a native branch untouched, even on an originally unborn line.
                 if attached && let Some(tip) = actual.or(oid) {
                     git::detach_head(&dir, &name, tip, actual)?;
+                }
+                if actual.is_some() {
+                    eprintln!("warning: preserving independent Git ref {name} in {}", self.common_git().display());
                 }
                 return Ok(());
             }
@@ -354,7 +399,54 @@ impl Repo {
             else { names.iter().map(|n| self.get_ref("main", n)).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect() };
         let refs: Vec<_> = refs.into_iter().filter(|r| allowed(&r.name)).collect();
         let prune: Vec<_> = removed.iter().filter(|(n,_)| allowed(n)).cloned().collect();
-        self.mirror_git_refs(&dg, names, &refs, &prune, None, None)
+        self.mirror_git_refs(&dg, names, &refs, &prune)
+    }
+
+    fn can_overwrite_mirror_ref(&self, name: &str, old: &str) -> Result<bool> {
+        if self.get_commit(old)?.is_none() { return Ok(false); }
+        if !name.starts_with("refs/heads/") || name == crate::repo::MAIN_REF { return Ok(true); }
+        let lines = self.list_lines_with_archived()?;
+        let Some(owner) = lines.iter().find(|l| Self::line_attached_ref(l) == name) else { return Ok(true); };
+        self.db.read(|conn| Ok(Self::line_written_ref_oids_tx(conn, owner, name)?.contains(old)))
+    }
+
+    /// One Git read per store, including packed refs. An old tip outside
+    /// Layr's history belongs to native Git. CAS protects concurrent updates.
+    pub(crate) fn mirror_git_refs(
+        &self, dg: &Path, scopes: &[&str], refs: &[crate::model::RefRecord], prune: &[(String, HashSet<String>)],
+    ) -> Result<()> {
+        if refs.is_empty() && prune.is_empty() { return Ok(()); }
+        let mut args = vec!["for-each-ref", "--format=%(refname) %(objectname)"];
+        if dg != self.common_git() { args.extend_from_slice(scopes); }
+        let raw = Self::run_git_stdout("--git-dir", dg, &args)?;
+        let current: std::collections::BTreeMap<_, _> = raw.lines().filter_map(|s| s.split_once(' ')).collect();
+        let mut edits = Vec::new();
+        for (name, allowed) in prune {
+            if let Some(&cur) = current.get(name.as_str()) {
+                if allowed.contains(cur) { edits.push((name.as_str(), None, cur)); }
+                else { eprintln!("warning: preserving independent Git ref {name} in {}", dg.display()); }
+            }
+        }
+        for r in refs {
+            let old = current.get(r.name.as_str()).copied().unwrap_or("");
+            if old == r.target_oid || git::validate_strict_git_ref_name(&r.name).is_err() { continue; }
+            if !old.is_empty() && !self.can_overwrite_mirror_ref(&r.name, old)? {
+                eprintln!("warning: preserving independent Git ref {} in {}", r.name, dg.display());
+            } else {
+                edits.push((r.name.as_str(), Some(r.target_oid.as_str()), old));
+            }
+        }
+        if dg == self.common_git() {
+            let mut names: HashSet<_> = current.keys().copied().collect();
+            for &(name, new, _) in &edits {
+                if new.is_some() && names.insert(name) && let Some(other) = names.iter().find(|&&n| n != name && collides(name, n)) {
+                    bail!("Git ref {name} conflicts with {other}");
+                }
+            }
+            return git::update_refs(dg, edits.into_iter());
+        }
+        if !edits.is_empty() { git::update_mirrors(dg, edits.into_iter()); }
+        Ok(())
     }
 }
 

@@ -31,7 +31,6 @@
 | `cost_contracts` | `diff_working_and_rev_scale_as_o_changed_not_o_tree` | Clean `diff`, 1-file dirty `diff`, and revision `diff @^..@` scale as O(dirty/changed), not O(tree). |
 | `cost_contracts` | `directory_to_symlink_swap_undo_obeys_cost_contract` | Directory-to-symlink swap followed by `undo` restores the tracked directory cleanly even when |
 | `cost_contracts` | `dirty_status_scales_as_o_dirty_not_o_tree` | Dirty `status` with 1 modified file hashes O(1) files as tree size doubles (100 -> 200). |
-| `cost_contracts` | `every_public_cli_command_executes_a_real_cost_contract` | Every visible public top-level CLI command executes a real, non-vacuous runtime cost contract. |
 | `cost_contracts` | `feature_line_layer_reroute_isolates_siblings_and_undo_restores_layers` | Widening an encrypted layer in `layr.toml` on a feature line isolates sibling lines until |
 | `cost_contracts` | `fork_and_close_scale_as_o_1_db_work_with_zero_hashing` | `fork` and `close` do zero content hashing on a warmed workspace, O(1) SQL write transactions, |
 | `cost_contracts` | `fork_and_land_preserve_warm_build_cache_and_seeded_stat_cache` | Cache warmth contract: `fork` adopts a warm build cache + seeded `stat_cache` with zero |

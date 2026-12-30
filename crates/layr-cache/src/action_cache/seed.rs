@@ -3,9 +3,10 @@
 
 use super::{
     clang, compute_action_key, compute_direct_key, compiler_version_fingerprint,
-    contains_time_macro, encode_artifact, has_include_probe, is_supported_cc_binary, load_valid_manifest,
-    parse_cacheable_compile, parse_makefile_deps, run_preprocessor, store_direct_manifest,
-    ActionExecCtx, ParsedCompile, PreparedCompileMiss,
+    contains_time_macro, effective_action_cache_budget, encode_artifact, enforce_action_cache_budget,
+    has_include_probe, is_supported_cc_binary, keep_within_cap, load_valid_manifest, parse_cacheable_compile,
+    parse_makefile_deps, run_preprocessor, store_direct_manifest, ActionExecCtx,
+    ACTION_CACHE_MAX_BYTES_ENV, ParsedCompile, PreparedCompileMiss,
 };
 use crate::cache_common::{lookup_action_oid, resolve_under, upsert_action_row};
 use anyhow::{bail, Context, Result};
@@ -358,10 +359,9 @@ fn check_object_fresh(cwd: &Path, parsed: &ParsedCompile, ninja_deps: &HashMap<P
         if abs_dep.is_file() {
             let deps = parse_makefile_deps(&fs::read_to_string(&abs_dep).ok()?);
             if deps.is_empty() || !all_deps_not_newer(cwd, &deps, obj_mtime) { return None; }
-        } else if let Some(entry) = ninja_deps.get(cwd).and_then(|m| m.get(&parsed.output_file)) {
-            if !entry.matches_mtime(obj_mtime) || !all_deps_not_newer(cwd, &entry.deps, obj_mtime) { return None; }
         } else {
-            return None; // `-MD`/`-MMD` without `.d` or `.ninja_deps`: fail closed.
+            let entry = ninja_deps.get(cwd).and_then(|m| m.get(&parsed.output_file))?;
+            if !entry.matches_mtime(obj_mtime) || !all_deps_not_newer(cwd, &entry.deps, obj_mtime) { return None; }
         }
     }
     Some(obj_mtime)
@@ -408,14 +408,17 @@ fn seed_one(
     }
     let parsed = match parse_cacheable_compile(db, compiler, compiler_args, cwd) {
         Ok(p) => p,
-        Err(reason) => return EntryOutcome::SkippedPassthrough(reason),
+        Err(reasons) => return EntryOutcome::SkippedPassthrough(reasons.join("; ")),
     };
     let Some(obj_mtime) = check_object_fresh(cwd, &parsed, ninja_deps) else { return EntryOutcome::SkippedStale };
     let Ok(raw_source) = fs::read(resolve_under(cwd, &parsed.input_file)) else { return EntryOutcome::SkippedStale };
     if contains_time_macro(&raw_source) {
         return EntryOutcome::SkippedPassthrough("source uses __DATE__, __TIME__ or __TIMESTAMP__".into());
     }
-    let ctx = ActionExecCtx { cwd: cwd.to_path_buf(), env: env.clone(), disable_direct: false };
+    let max_bytes = std::env::var(ACTION_CACHE_MAX_BYTES_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok());
+    let ctx = ActionExecCtx { cwd: cwd.to_path_buf(), env: env.clone(), disable_direct: false, action_cache_max_bytes: max_bytes };
     let Some(ver) = memoized_compiler_version(db, compiler, cwd, env, version_memo) else {
         return EntryOutcome::SkippedPassthrough("compiler --version failed".into());
     };
@@ -442,17 +445,29 @@ fn seed_one(
         && !direct_manifest_valid_and_cached(pool, db, &prepared.canonical_args, &prepared.direct_key);
     if cc_already && !dm_needed { return EntryOutcome::AlreadyCached; }
 
-    if !cc_already {
+    let cap = effective_action_cache_budget(db, cwd, ctx.action_cache_max_bytes);
+    let obj_len = if !cc_already {
         let abs_output = resolve_under(cwd, &prepared.output_file);
         let Ok(obj_bytes) = fs::read(&abs_output) else { return EntryOutcome::SkippedStale };
         if fs::metadata(&abs_output).and_then(|m| m.modified()).ok() != Some(obj_mtime) { return EntryOutcome::SkippedStale; }
         let payload = encode_artifact(&obj_bytes);
+        let len = payload.len() as u64;
+        if cap.is_some_and(|c| len > c) {
+            enforce_action_cache_budget(db, cwd, ctx.action_cache_max_bytes, &[]);
+            return EntryOutcome::SkippedPassthrough("artifact exceeds action cache budget".into());
+        }
         let Ok(oid) = pool.put_blob(&payload) else { return EntryOutcome::SkippedPassthrough("failed to store object blob".into()); };
-        if upsert_action_row(db, &prepared.action_key, &oid, payload.len() as i64).is_err() {
+        if upsert_action_row(db, &prepared.action_key, &oid, len as i64).is_err() {
             return EntryOutcome::SkippedPassthrough("failed to record action cache row".into());
         }
-    }
-    if dm_needed { let _ = store_direct_manifest(pool, db, &prepared); }
+        len
+    } else {
+        db.query_opt("SELECT bytes FROM action_cache WHERE key = ?1", rusqlite::params![&prepared.action_key], |r| r.get::<_, i64>(0))
+            .ok().flatten().unwrap_or(0).max(0) as u64
+    };
+    let dm_len = if dm_needed { store_direct_manifest(pool, db, &prepared, cap).unwrap_or(0) } else { 0 };
+    let keep = keep_within_cap(cap, &[(&prepared.action_key, obj_len), (&prepared.direct_key, dm_len)]);
+    enforce_action_cache_budget(db, cwd, ctx.action_cache_max_bytes, &keep);
     EntryOutcome::Seeded
 }
 
@@ -508,7 +523,7 @@ mod tests {
     fn seed_cc_migrates_sccache_layr_cc_and_ninja_deps_and_fails_closed_on_stale_objects() {
         if !has_clang() { return; }
         let root = std::env::temp_dir().join(format!("layr-seed-cc-{}", rand::random::<u64>()));
-        let repo = Repo::init(&root.join("home"), "seedproj").unwrap();
+        let repo = Repo::init(root.join("home"), "seedproj").unwrap();
         let build = root.join("out");
         fs::create_dir_all(&build).unwrap();
         fs::write(build.join("a.h"), "#define K 42\n").unwrap();

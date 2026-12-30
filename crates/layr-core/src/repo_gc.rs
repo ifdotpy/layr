@@ -80,12 +80,20 @@ impl Repo {
         pool.reload_git_packs_if_changed();
         let (mut live_blobs, mut live_git, mut visited_trees) = (pinned_blobs.clone(), pinned_git.clone(), HashSet::new());
         let (project_dirs, discovered_ok) = discover_project_dirs(&home.join("projects"));
+        if !discovered_ok {
+            eprintln!("warning: GC could not inspect all project directories under {} (pool sweep paused for safety)", home.join("projects").display());
+        }
         let (mut b_all, mut g_all, mut repos_to_sweep) = (discovered_ok, discovered_ok, Vec::new());
         for pdir in project_dirs {
             let pname = pdir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let Some(r) = Self::open_dir(home, pdir, pname).ok().filter(|r| !r.db.skip_for_sweep("GC")) else {
-                (b_all, g_all) = (false, false);
-                continue;
+            let r = match Self::open_dir(home, pdir, pname.clone()) {
+                Ok(r) if !r.db.skip_for_sweep("GC") => r,
+                Ok(_) => { (b_all, g_all) = (false, false); continue; }
+                Err(e) => {
+                    eprintln!("warning: GC skipped project '{pname}' (pool sweep paused for safety): {e:#}");
+                    (b_all, g_all) = (false, false);
+                    continue;
+                }
             };
             let (b_ok, g_ok) = r.collect_live_objects_visited(pool, true, &mut live_blobs, &mut live_git, &mut visited_trees)
                 .unwrap_or((false, false));
@@ -709,23 +717,6 @@ pub(crate) fn dir_has_direct_project_db(dir: &Path) -> bool {
     let db = dir.join("meta.sqlite");
     fs::symlink_metadata(&db).is_ok_and(|m| m.is_file())
         && !matches!(crate::db::ProjectDb::probe_layr_project_db(&db), Some(false))
-}
-
-pub(crate) fn remove_git_tree(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use anyhow::Context;
-        let dev = path.parent().and_then(path_dev).context("missing Git tree parent")?;
-        let mounts = read_active_mount_points().context("cannot read mounts for Git cleanup")?;
-        remove_dir_same_dev(path, dev, &mounts)
-    }
-    #[cfg(not(unix))]
-    {
-        if !remove_dir_safe_inner(path, None, &HashSet::new(), None) {
-            bail!("cannot remove Git tree {}", path.display());
-        }
-        Ok(())
-    }
 }
 
 /// Single-pass bottom-up safe remover. Returns `true` if removed, `false` if preserved, cancelled,
@@ -1524,10 +1515,12 @@ fn gc_keeps_import_pack_whose_index_entry_for_a_live_object_is_damaged() {
     assert!(!pc.pool.git_path(&blob).try_exists().unwrap(), "commit should reuse the pack without a loose copy");
     assert!(pc.pool.has_git(&blob), "the blob must still be in the import pack");
     fs::remove_dir_all(home.join("projects/pa")).unwrap();
-    // No native `.git` (an offline line): only the database walk marks the blob live, so the
+    // No native `.git` references (only the database walk marks the blob live), so the
     // pack's own index decides. A native `git rev-list` would fail on the damage and stop GC.
     fs::remove_file(Path::new(&line.path).join(".git")).unwrap();
-    fs::remove_dir_all(pc.common_git()).unwrap();
+    let _ = fs::remove_file(pc.common_git().join("refs/heads/main"));
+    let _ = fs::remove_dir_all(pc.common_git().join("worktrees"));
+    fs::create_dir_all(pc.common_git().join("worktrees")).unwrap();
     let rep = Repo::gc_all_projects(&home, Duration::ZERO).unwrap();
     assert_eq!(rep.git_packs_removed, 0, "pc still needs one object of the pack: {rep:?}");
 
@@ -1676,7 +1669,7 @@ fn trash_sweep_and_safe_remove_invariants() {
     fs::write(unrelated_db_dir.join("meta.sqlite"), b"not a sqlite database").unwrap();
 
     let nested_proj_dir = trash.join(format!("{}1-line", &hex32[..31]));
-    let _nested_repo = Repo::init(&nested_proj_dir.join("nested_home"), "nested").unwrap();
+    let _nested_repo = Repo::init(nested_proj_dir.join("nested_home"), "nested").unwrap();
     fs::copy(nested_proj_dir.join("nested_home/projects/nested/meta.sqlite"), nested_proj_dir.join("meta.sqlite")).unwrap();
 
     // Direct remove_dir_safe_preserving_dbs returns true on clean dir and false on nested-DB dir.
@@ -2015,7 +2008,7 @@ fn native_git_roots_fast_path_respects_extensions_worktrees_and_reflogs() {
     run_git(&repo_dir, &["mv", "a.txt", "b.txt"]);
     let new_tree = GitOid::from_hex(run_git(&repo_dir, &["write-tree"]).trim()).unwrap();
     assert!(!native_git_roots_already_marked(&dg, false, &live, &visited), "new TREE ext must fall back");
-    assert!(mark_native_git_roots(&root, &[repo_dir.clone()], &[], &mut live, true, &visited));
+    assert!(mark_native_git_roots(&root, std::slice::from_ref(&repo_dir), &[], &mut live, true, &visited));
     assert!(live.contains(&new_tree), "GC fallback must mark TREE extension oid {new_tree}");
     run_git(&repo_dir, &["mv", "b.txt", "a.txt"]);
     fs::remove_file(dg.join("index")).unwrap();
@@ -2030,7 +2023,7 @@ fn native_git_roots_fast_path_respects_extensions_worktrees_and_reflogs() {
     let wt_blob = GitOid::from_hex(run_git(&wt_dir, &["hash-object", "only_in_wt.txt"]).trim()).unwrap();
     assert!(!live.contains(&wt_blob));
     assert!(!native_git_roots_already_marked(&dg, false, &live, &visited), "standalone worktree must fall back");
-    assert!(mark_native_git_roots(&root, &[repo_dir.clone()], &[], &mut live, true, &visited));
+    assert!(mark_native_git_roots(&root, std::slice::from_ref(&repo_dir), &[], &mut live, true, &visited));
     assert!(live.contains(&wt_blob), "GC fallback must mark linked worktree staged blob");
 
     let _ = fs::remove_dir_all(&root);

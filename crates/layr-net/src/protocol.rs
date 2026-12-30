@@ -240,21 +240,7 @@ pub struct WireCommitRecord {
     pub raw_git_b64: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CacheEntryRecord {
-    pub commit_oid: String,
-    pub cache_name: String,
-    pub os: String,
-    pub arch: String,
-    pub toolchain: String,
-    #[serde(default = "layr_core::db::default_cache_format")]
-    pub format: String,
-    pub tree_id: String,
-    pub baseline_mtime: i64,
-    pub bytes: u64,
-    pub created_at: i64,
-    pub last_used_at: i64,
-}
+pub use layr_cache::CacheEntryRecord;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActionCacheRecord {
@@ -303,6 +289,25 @@ pub struct AttachmentRecord {
     #[serde(default)]
     pub blobs: Vec<String>,
     pub created_at: i64,
+}
+
+impl AttachmentRecord {
+    pub const SELECT_COLS: &'static str = layr_core::db::ATTACHMENT_SELECT_COLS;
+
+    pub fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: r.get(0)?, target_kind: r.get(1)?, target_id: r.get(2)?, kind: r.get(3)?,
+            author_peer: r.get(4)?, signature: r.get(5)?, payload_json: r.get(6)?,
+            blobs: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(), created_at: r.get(8)?,
+        })
+    }
+
+    pub fn insert_ignore_tx(&self, tx: &rusqlite::Transaction<'_>) -> Result<usize> {
+        layr_core::db::insert_attachment_ignore_tx(
+            tx, &self.id, &self.target_kind, &self.target_id, &self.kind, &self.author_peer,
+            &self.signature, &self.payload_json, &serde_json::to_string(&self.blobs)?, self.created_at,
+        )
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -476,13 +481,8 @@ pub fn read_project_meta_snapshot(
         let cache_entries = if include_caches {
             query_rows(
                 conn,
-                "SELECT commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at, format
-                 FROM cache_entries ORDER BY last_used_at DESC",
-                |r| Ok(CacheEntryRecord {
-                    commit_oid: r.get(0)?, cache_name: r.get(1)?, os: r.get(2)?, arch: r.get(3)?,
-                    toolchain: r.get(4)?, format: r.get(10)?, tree_id: r.get(5)?, baseline_mtime: r.get(6)?,
-                    bytes: r.get::<_, i64>(7)?.max(0) as u64, created_at: r.get(8)?, last_used_at: r.get(9)?,
-                }),
+                &format!("SELECT {} FROM cache_entries ORDER BY last_used_at DESC", layr_cache::ENTRY_COLUMNS),
+                layr_cache::cache_entry_from_row,
             )?
         } else {
             Vec::new()
@@ -499,13 +499,8 @@ pub fn read_project_meta_snapshot(
 
         let attachments = query_rows(
             conn,
-            "SELECT id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at
-             FROM attachments ORDER BY created_at ASC",
-            |r| Ok(AttachmentRecord {
-                id: r.get(0)?, target_kind: r.get(1)?, target_id: r.get(2)?, kind: r.get(3)?,
-                author_peer: r.get(4)?, signature: r.get(5)?, payload_json: r.get(6)?,
-                blobs: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(), created_at: r.get(8)?,
-            }),
+            &format!("SELECT {} FROM attachments ORDER BY created_at ASC", AttachmentRecord::SELECT_COLS),
+            AttachmentRecord::from_row,
         )?;
 
         Ok((commits, cache_entries, Vec::new(), changes, attachments))
@@ -645,6 +640,27 @@ impl HttpError {
     pub fn forbidden(msg: impl Into<String>) -> Self { Self::new(StatusCode::FORBIDDEN, msg) }
     pub fn not_found(msg: impl Into<String>) -> Self { Self::new(StatusCode::NOT_FOUND, msg) }
     pub fn internal(err: anyhow::Error) -> Self { Self::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()) }
+    pub fn storage(err: anyhow::Error) -> Self {
+        for cause in err.chain() {
+            let mapped = if let Some(rusqlite::Error::SqliteFailure(ffi, _)) = cause.downcast_ref() {
+                match ffi.code {
+                    rusqlite::ErrorCode::ReadOnly => Some((StatusCode::SERVICE_UNAVAILABLE, "readonly_db")),
+                    rusqlite::ErrorCode::DiskFull => Some((StatusCode::INSUFFICIENT_STORAGE, "storage_full")),
+                    _ => None,
+                }
+            } else if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+                match io.kind() {
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => Some((StatusCode::SERVICE_UNAVAILABLE, "readonly_db")),
+                    std::io::ErrorKind::StorageFull => Some((StatusCode::INSUFFICIENT_STORAGE, "storage_full")),
+                    _ => None,
+                }
+            } else { None };
+            if let Some((status, code)) = mapped { return Self::new(status, format!("{code}: {err}")); }
+        }
+        let msg = err.to_string();
+        if msg.contains("readonly database") { Self::new(StatusCode::SERVICE_UNAVAILABLE, format!("readonly_db: {msg}")) }
+        else { Self::new(StatusCode::INTERNAL_SERVER_ERROR, msg) }
+    }
 }
 
 /// Insert an action cache row, or point an existing key at the new object without moving `last_used_at` back.
@@ -967,11 +983,7 @@ pub(crate) fn apply_project_meta_opts(
             let Ok(payload_v) = serde_json::from_str::<serde_json::Value>(&att.payload_json) else { continue; };
             let author_known: bool = tx.query_row("SELECT 1 FROM peers WHERE peer_id = ?1", params![att.author_peer], |_| Ok(true)).optional()?.unwrap_or(false);
             if author_known && !Repo::verify_attachment_sig_conn(tx, &att.target_kind, &att.target_id, &att.kind, &att.author_peer, &att.signature, &payload_v, &att.blobs, att.created_at).unwrap_or(false) { continue; }
-            let changed = tx.execute(
-                "INSERT OR IGNORE INTO attachments(id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![att.id, att.target_kind, att.target_id, att.kind, att.author_peer, att.signature, att.payload_json, serde_json::to_string(&att.blobs)?, att.created_at],
-            )?;
-            if changed > 0 { resp.accepted_attachments += 1; }
+            if att.insert_ignore_tx(tx)? > 0 { resp.accepted_attachments += 1; }
         }
 
         // Refs: every write goes through `Repo::apply_synced_ref_tx` (fast-forward rules, #497),
@@ -1019,11 +1031,7 @@ pub(crate) fn apply_project_meta_opts(
         Repo::record_synced_refs_tx(tx, source, &before_refs, &moved)?;
 
         for ce in &req.cache_entries {
-            let tree_id = layr_objects::ObjectId::from_hex(&ce.tree_id).map_err(|e| anyhow::anyhow!("invalid cache tree_id: {e}"))?;
-            layr_core::db::WarmCacheAttach {
-                cache_name: ce.cache_name.clone(), os: ce.os.clone(), arch: ce.arch.clone(),
-                toolchain: ce.toolchain.clone(), format: ce.format.clone(), tree_id, baseline_mtime: ce.baseline_mtime, bytes: ce.bytes,
-            }.apply_synced_tx(tx, &ce.commit_oid, ce.created_at, ce.last_used_at)?;
+            ce.warm_root().apply_synced_tx(tx, &ce.commit_oid, ce.created_at, ce.last_used_at)?;
             resp.accepted_caches += 1;
         }
         for ac in &req.action_cache {
@@ -1330,9 +1338,9 @@ async fn dispatch_request(
     };
     let open_or_init_repo = |project: &str, peer: &PeerRecord| -> std::result::Result<Repo, HttpError> {
         if project_db_path(&state.home, project).is_file() {
-            Repo::open(&state.home, project).map_err(HttpError::internal)
+            Repo::open(&state.home, project).map_err(HttpError::storage)
         } else {
-            let r = Repo::init(&state.home, project).map_err(HttpError::internal)?;
+            let r = Repo::init(&state.home, project).map_err(HttpError::storage)?;
             let _ = register_peer(&r.db, peer);
             Ok(r)
         }
@@ -1470,7 +1478,10 @@ async fn dispatch_request(
             match method {
                 Method::GET => {
                     let _peer = auth(Some(project), "read")?;
-                    let repo = Repo::open(&state.home, project).map_err(|_| HttpError::not_found(format!("project '{project}' not found")))?;
+                    if !project_db_path(&state.home, project).is_file() {
+                        return Err(HttpError::not_found(format!("project '{project}' not found")));
+                    }
+                    let repo = Repo::open(&state.home, project).map_err(HttpError::storage)?;
                     let oid_opt = repo.db.query_opt("SELECT object_id FROM action_cache WHERE key = ?1", params![key], |r| r.get::<_, String>(0))
                         .map_err(HttpError::internal)?.and_then(|s| ObjectId::from_hex(&s).ok());
                     let Some(oid) = oid_opt else {
@@ -1493,18 +1504,22 @@ async fn dispatch_request(
                     let expected_oid_hex = headers.get(HEADER_OBJECT_ID).and_then(|v| v.to_str().ok())
                         .ok_or_else(|| HttpError::bad_request(format!("missing {HEADER_OBJECT_ID} header")))?;
                     let expected_oid = ObjectId::from_hex(expected_oid_hex).map_err(|e| HttpError::bad_request(format!("invalid object id: {e}")))?;
-                    let _gc_guard = state.gc.read_owned().await;
-                    let _gc_barrier = state.pool.lock_gc_shared().map_err(HttpError::internal)?;
-                    let stored_oid = state.pool.put_blob(&body_bytes).map_err(HttpError::internal)?;
-                    if stored_oid != expected_oid {
-                        return Err(HttpError::bad_request(format!("action payload digest mismatch: header={expected_oid} computed={stored_oid}")));
+                    let computed_oid = ObjectPool::blob_object_id(&body_bytes).map_err(HttpError::internal)?;
+                    if computed_oid != expected_oid {
+                        return Err(HttpError::bad_request(format!("action payload digest mismatch: header={expected_oid} computed={computed_oid}")));
                     }
+                    let repo = open_or_init_repo(project, &peer)?;
+                    repo.db.ensure_writable().map_err(HttpError::storage)?;
+                    let _gc_guard = state.gc.read_owned().await;
+                    let _gc_barrier = state.pool.lock_gc_shared().map_err(HttpError::storage)?;
+                    let now = layr_core::now_unix();
+                    let row = ActionCacheRecord { key: key.to_string(), object_id: computed_oid.to_hex(), bytes: body_bytes.len() as u64, created_at: now, last_used_at: now };
+                    let stored_oid = repo.db.write(|tx| {
+                        upsert_action_cache(tx, &row)?;
+                        state.pool.put_blob(&body_bytes)
+                    }).map_err(HttpError::storage)?;
                     state.gc.pin_objects(&[stored_oid], &[]);
                     state.metrics.record_stored(1, body_bytes.len() as u64);
-                    let repo = open_or_init_repo(project, &peer)?;
-                    let now = layr_core::now_unix();
-                    let row = ActionCacheRecord { key: key.to_string(), object_id: stored_oid.to_hex(), bytes: body_bytes.len() as u64, created_at: now, last_used_at: now };
-                    repo.db.write(|tx| upsert_action_cache(tx, &row)).map_err(HttpError::internal)?;
                     state.gc.note_metadata_commit();
                     return Ok(json_response(StatusCode::OK, &serde_json::json!({ "stored": true, "key": key, "object_id": stored_oid.to_hex() })));
                 }
@@ -1516,7 +1531,10 @@ async fn dispatch_request(
             match (method.clone(), action) {
                 (Method::GET, "meta") => {
                     let peer = auth(Some(project), "read")?;
-                    let repo = Repo::open(&state.home, project).map_err(|_| HttpError::not_found(format!("project '{project}' not found")))?;
+                    if !project_db_path(&state.home, project).is_file() {
+                        return Err(HttpError::not_found(format!("project '{project}' not found")));
+                    }
+                    let repo = Repo::open(&state.home, project).map_err(HttpError::storage)?;
                     let include_caches = query.get("include_caches").is_none_or(|v| v != "0" && v != "false");
                     let requested: Option<BTreeSet<String>> = query.get("layers").map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
                     let effective: BTreeSet<String> = repo.list_layers().map_err(HttpError::internal)?.into_iter().map(|l| l.name)

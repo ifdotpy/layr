@@ -485,7 +485,7 @@ fn inflate_pack_entry(file: &File, at: u64, end: u64, head: &[u8], used: usize, 
                 inp = &chunk[..n];
                 in_off = 0;
             }
-            if out.len() == out.capacity() { out.reserve(size.saturating_sub(out.len()).min(MAX_PREALLOC).max(64)); }
+            if out.len() == out.capacity() { out.reserve(size.saturating_sub(out.len()).clamp(64, MAX_PREALLOC)); }
             let (before_in, before_out) = (dec.total_in(), dec.total_out());
             let status = dec.decompress_vec(&inp[in_off..], &mut out, FlushDecompress::None)
                 .with_context(|| format!("inflate entry at {at} in {}", pack_path.display()))?;

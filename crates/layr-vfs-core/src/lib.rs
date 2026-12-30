@@ -90,12 +90,12 @@ mod tests {
     }
 
     fn build_sample_git_main(pool: &ObjectPool) -> GitOid {
-        let readme_oid = gblob(&pool, b"hello from canonical main\n");
+        let readme_oid = gblob(pool, b"hello from canonical main\n");
         let lib_oid = pool
             .put_git_object(GitObjKind::Blob, b"pub fn answer() -> i32 { 42 }\n")
             .unwrap();
-        let shared_oid = gblob(&pool, b"public config\n");
-        let link_oid = gblob(&pool, b"README.md");
+        let shared_oid = gblob(pool, b"public config\n");
+        let link_oid = gblob(pool, b"README.md");
 
         let src_tree_bytes = encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "lib.rs".into(), oid: lib_oid }]);
         let src_tree_oid = pool
@@ -684,26 +684,29 @@ mod tests {
         let (tok0, initial) = proj.fsmonitor_since("a", 0).unwrap();
         assert!(initial.is_empty());
 
+        let proj_read = |ino: u64| -> Vec<u8> {
+            let mut buf = [std::mem::MaybeUninit::uninit(); 64];
+            let (n, _) = proj.read_into(ino, 0, &mut buf).unwrap();
+            buf[..n].iter().map(|b| unsafe { b.assume_init() }).collect()
+        };
+
         // Edit `src/lib.rs` in BOTH line `a` and line `b` through ProjectVfs!
         let a_src = proj.lookup(a_root.ino, "src").unwrap();
         let a_lib = proj.lookup(a_src.ino, "lib.rs").unwrap();
-        proj.write(a_lib.ino, 0, b"// line a edit\n").unwrap();
+        proj.write_with_attr(a_lib.ino, 0, b"// line a edit\n").unwrap();
 
         let b_src = proj.lookup(b_root.ino, "src").unwrap();
         let b_lib = proj.lookup(b_src.ino, "lib.rs").unwrap();
-        proj.write(b_lib.ino, 0, b"// line b edit\n").unwrap();
+        proj.write_with_attr(b_lib.ino, 0, b"// line b edit\n").unwrap();
 
         // Also edit an unrelated file in `b`
-        let b_only = proj.create(b_root.ino, "only_b.txt", 0o644).unwrap();
-        proj.write(b_only.ino, 0, b"b").unwrap();
+        let (b_only, _) = proj.create_with_parent(b_root.ino, "only_b.txt", 0o644).unwrap();
+        proj.write_with_attr(b_only.ino, 0, b"b").unwrap();
 
         // Verify `r1` still sees unmodified main `src/lib.rs`!
         let r1_src = proj.lookup(r1_root.ino, "src").unwrap();
         let r1_lib = proj.lookup(r1_src.ino, "lib.rs").unwrap();
-        assert_eq!(
-            proj.read(r1_lib.ino, 0, 64).unwrap(),
-            b"pub fn answer() -> i32 { 42 }\n"
-        );
+        assert_eq!(proj_read(r1_lib.ino), b"pub fn answer() -> i32 { 42 }\n");
 
         // Cross-line rename must return CrossDevice (`EXDEV`)
         assert_eq!(
@@ -741,11 +744,7 @@ mod tests {
         );
         // Fork is independent: writing to `a-fork` doesn't mutate `a`!
         a_fork.write(af_lib.ino, 0, b"// fork only!\n").unwrap();
-        assert!(
-            proj.read(a_lib.ino, 0, 64)
-                .unwrap()
-                .starts_with(b"// line a edit\n")
-        );
+        assert!(proj_read(a_lib.ino).starts_with(b"// line a edit\n"));
 
         // Test switch_base (reset_upper = true) + reopen + journal replay preserves `.git` & `target`!
         line_a
@@ -1043,21 +1042,23 @@ mod tests {
         let decoded: WritePolicy = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, policy);
 
-        assert!(policy.is_write_allowed("crates/foo/src/lib.rs"));
-        assert!(!policy.is_write_allowed("crates/foo/secret.key"));
-        assert!(!policy.is_write_allowed("crates/bar/src/lib.rs"));
-        assert!(!policy.is_write_allowed("README.md"));
-        assert!(policy.is_mkdir_allowed("crates"));
-        assert!(policy.is_mkdir_allowed("crates/foo"));
-        assert!(!policy.is_mkdir_allowed("other"));
+        let compiled = policy.compile();
+        assert!(compiled.is_write_allowed("crates/foo/src/lib.rs"));
+        assert!(!compiled.is_write_allowed("crates/foo/secret.key"));
+        assert!(!compiled.is_write_allowed("crates/bar/src/lib.rs"));
+        assert!(!compiled.is_write_allowed("README.md"));
+        assert!(compiled.is_mkdir_allowed("crates"));
+        assert!(compiled.is_mkdir_allowed("crates/foo"));
+        assert!(!compiled.is_mkdir_allowed("other"));
 
         let ro_policy = WritePolicy {
             read_only: true,
             allow_write: vec!["**".into()],
             deny_write: Vec::new(),
         };
-        assert!(!ro_policy.is_write_allowed("crates/foo/src/lib.rs"));
-        assert!(!ro_policy.is_mkdir_allowed("crates"));
+        let ro_compiled = ro_policy.compile();
+        assert!(!ro_compiled.is_write_allowed("crates/foo/src/lib.rs"));
+        assert!(!ro_compiled.is_mkdir_allowed("crates"));
 
         // Enforce across all 8 mutating VFS operations on LineVfs!
         let dir = tmp_dir("write-policy");
@@ -1202,13 +1203,11 @@ mod tests {
         vfs.unlink(ROOT_INO, "final.txt").unwrap();
 
         let captured = events.lock().unwrap();
-        let expected_paths = vec![
-            "draft.txt",
+        let expected_paths = ["draft.txt",
             "draft.txt",
             "draft.txt",
             "final.txt",
-            "final.txt",
-        ];
+            "final.txt"];
         assert_eq!(captured.len(), expected_paths.len());
 
         let mut prev_seq = seq_before;
@@ -3444,7 +3443,7 @@ mod tests {
         let st3 = dir.join("state-chain-ml");
         std::fs::create_dir_all(&st3).unwrap();
         {
-            let mut j = crate::journal::MetadataJournal::open_and_replay(&st3.join("journal.bin")).unwrap().0;
+            let mut j = crate::journal::MetadataJournal::open_and_replay(st3.join("journal.bin")).unwrap().0;
             for op in [
                 crate::journal::JournalOp::ManagedLink { path: "b".into(), target: "/tmp/X".into(), mtime_ns: 0 },
                 crate::journal::JournalOp::ManagedLink { path: "c".into(), target: "/tmp/Y".into(), mtime_ns: 0 },

@@ -634,8 +634,9 @@ pub fn cmd_cache_warm(ctx: &CliCtx, name: Option<String>) -> Result<()> {
     ctx.emit_or(&outcomes, || print_caches(&outcomes))
 }
 
-pub fn cmd_cache_stats(ctx: &CliCtx) -> Result<()> {
+pub fn cmd_cache_stats(ctx: &CliCtx, reset: bool) -> Result<()> {
     let repo = ctx.open_repo()?;
+    if reset { ActionCache::zero_stats(&repo.db)?; }
     let (st, cc) = (CacheManager::stats(&repo)?, ActionCache::stats(&repo.db)?);
     if ctx.json {
         return ctx.emit_json(&serde_json::json!({ "caches": st, "action_cache": cc }));
@@ -646,7 +647,8 @@ pub fn cmd_cache_stats(ctx: &CliCtx) -> Result<()> {
         .into_iter().filter(|(_, n)| *n > 0).map(|(k, n)| format!("{k}={n}")).collect();
     let hit_detail = if hit_detail.is_empty() { String::new() } else { format!(" ({})", hit_detail.join(", ")) };
     let err_part = if cc.remote_errors > 0 { format!(", remote_errors={}", cc.remote_errors) } else { String::new() };
-    println!("Action cache (layr-cc): {} entries, hits={}{hit_detail}, misses={}{err_part}", cc.stored_entries, cc.hits, cc.misses);
+    println!("Action cache (layr-cc): {} entries ({:.2} MiB), hits={}{hit_detail}, misses={}{err_part}",
+        cc.stored_entries, mib(cc.stored_bytes), cc.hits, cc.misses);
     if let Some(err) = &cc.last_remote_error { println!("  last remote error: {err}"); }
     if cc.passthroughs > 0 {
         println!("Uncached (layr-cc): {} commands; top reasons:", cc.passthroughs);

@@ -27,8 +27,7 @@ fn work_tree_freezes_disk_without_moving_heads_or_index_and_pins_objects() -> an
     fs::create_dir(dir.join("nested"))?;
     symlink("../data", dir.join("nested/old-link"))?;
     let base = repo.commit("main", CommitOptions { message: "baseline".into(), ..Default::default() })?[0].oid.clone();
-    let original = repo.scan_line_workspace(&repo.get_line("main")?.unwrap())?;
-    assert_eq!(repo.write_git_tree_from_flat(&original["main"])?.to_hex(), git(&["rev-parse", "HEAD^{tree}"]));
+    assert_eq!(repo.get_commit(&base)?.unwrap().tree_id, git(&["rev-parse", "HEAD^{tree}"]));
     fs::write(dir.join("data"), "staged")?;
     git(&["add", "data"]);
     fs::create_dir(dir.join("module"))?;

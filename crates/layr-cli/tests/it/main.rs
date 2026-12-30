@@ -4,5 +4,6 @@
 //!   cargo nextest run -p layr-cli --test it caches::
 
 pub(crate) mod support;
+mod costs;
 mod meta;
 mod scenarios;

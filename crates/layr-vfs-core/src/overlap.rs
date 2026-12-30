@@ -185,7 +185,7 @@ impl FsMonitorLog {
         let mut out: Vec<String> = g
             .changes
             .iter()
-            .filter_map(|(path, &tick)| (full || tick > token).then(|| path.clone()))
+            .filter(|&(_path, &tick)| full || tick > token).map(|(path, &_tick)| path.clone())
             .collect();
         out.sort();
         (now, out, full)
@@ -222,7 +222,7 @@ pub fn collect_line_overlaps(
     siblings.sort_by(|a, b| a.0.cmp(&b.0));
     for p in dirty {
         let sibs: Vec<String> = siblings.iter()
-            .filter_map(|(name, v)| v.who_else_snapshot(&p).is_some_and(|(_, d)| d).then(|| name.clone()))
+            .filter(|&(_name, v)| v.who_else_snapshot(&p).is_some_and(|(_, d)| d)).map(|(name, _v)| name.clone())
             .collect();
         if !sibs.is_empty() { overlaps.insert(p, sibs); }
     }
@@ -230,9 +230,9 @@ pub fn collect_line_overlaps(
 }
 
 /// Collect `(covered_lines, dirty_lines, lower_by_line)` for `rel_path` across mounted lines.
-pub fn collect_line_who_else<'a>(
+pub fn collect_line_who_else(
     lines: impl IntoIterator<Item = (String, Arc<crate::LineVfs>)>,
-    rel_path: &'a str,
+    rel_path: &str,
 ) -> (Vec<String>, Vec<String>, std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>) {
     let (mut covered, mut dirty, mut lower_by_line) = (Vec::new(), Vec::new(), std::collections::BTreeMap::new());
     for (name, vfs) in lines {

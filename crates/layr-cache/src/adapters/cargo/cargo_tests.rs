@@ -1385,7 +1385,7 @@ fn hotness_tier_and_dir_state_handle_1100_layout_and_edge_crate_names() {
         (format!("debug/build/{pkg}/{H2}/fingerprint/dep-lib-foo"), CargoFileKind::Timestamp),
         (format!("debug/build/{pkg}/{H2}/out/foo-{H2}.d"), CargoFileKind::DepInfo),
         (format!("debug/build/{pkg}/{H2}/out/foo.trim-paths.json"), CargoFileKind::TrimPathsJson),
-        (format!("debug/foo.trim-paths.json"), CargoFileKind::TrimPathsJson),
+        ("debug/foo.trim-paths.json".to_string(), CargoFileKind::TrimPathsJson),
         (format!("debug/build/{pkg}/{H1}/run/output"), CargoFileKind::RootOutput),
         (format!("debug/build/{pkg}/{H1}/out/gen.rs"), CargoFileKind::Ignored),
         (format!("debug/build/{pkg}/{H1}/out/foreign.trim-paths.json"), CargoFileKind::Ignored),

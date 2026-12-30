@@ -1,4 +1,4 @@
-// LayrFS2Shim.swift - High-performance macOS FSKit v3 adapter over Rust `layr-vfs-fskit` C ABI.
+// LayrFS2Shim.swift - High-performance macOS FSKit v4 adapter over Rust `layr-vfs-fskit` C ABI.
 //
 // Single FSKit volume per project exposing `/lines/*` and `/runs/*` via `ProjectVfs`:
 // - Omits `OpenCloseHandler`, `DataCacheHandler`, and `AccessCheckHandler` so macOS FSKit

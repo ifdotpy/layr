@@ -167,10 +167,18 @@ pub struct ActionCacheDecl {
     /// Built-in Clang diagnostic plugins (without `-load`) that are read-only and safe to cache.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clang_plugins: Vec<String>,
+    /// Extra exact compiler flag tokens accepted by `layr-cc` and included in the cache key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_flags: Vec<String>,
+    /// Local byte cap for `layr-cc` action cache entries in MiB (default 4096; `0` = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_mb: Option<u64>,
 }
 
 impl ActionCacheDecl {
-    pub fn is_empty(&self) -> bool { self.clang_plugins.is_empty() }
+    pub fn is_empty(&self) -> bool {
+        self.clang_plugins.is_empty() && self.allow_flags.is_empty() && self.max_mb.is_none()
+    }
 }
 
 /// `[lines]` in the project-local `layr.toml`.
@@ -479,16 +487,16 @@ impl RepoConfig {
         Ok(cfg)
     }
 
-    /// Declared read-only Clang plugins from `<project_dir>/layr.toml` and the Git workspace
+    /// Load merged `[action_cache]` settings from `<project_dir>/layr.toml` and the Git workspace
     /// root's `layr.toml`, cached in-process only when the file's stat key is settled and trusted.
-    pub fn load_action_cache_plugins(project_dir: &Path, cwd: &Path) -> Vec<String> {
+    pub fn load_action_cache(project_dir: &Path, cwd: &Path) -> ActionCacheDecl {
         use std::sync::{Mutex, OnceLock};
-        static CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, (layr_objects::fsutil::FileStatKey, Vec<String>)>>> = OnceLock::new();
+        static CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, (layr_objects::fsutil::FileStatKey, ActionCacheDecl)>>> = OnceLock::new();
         #[derive(Deserialize, Default)]
         struct ActionCacheOnly { #[serde(default)] action_cache: ActionCacheDecl }
-        let read_plugins = |path: &Path| -> Vec<String> {
-            if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) { return Vec::new(); }
-            let Ok(file) = fs::File::open(path) else { return Vec::new(); };
+        let read_one = |path: &Path| -> ActionCacheDecl {
+            if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) { return ActionCacheDecl::default(); }
+            let Ok(file) = fs::File::open(path) else { return ActionCacheDecl::default(); };
             let now = crate::now_unix();
             let stat = file.metadata().ok().map(|m| layr_objects::fsutil::FileStatKey::of(&m));
             let trusted = stat.as_ref().is_some_and(|s| s.trusted(&file, now));
@@ -498,18 +506,20 @@ impl RepoConfig {
             }
             let val = fs::read_to_string(path).ok()
                 .and_then(|s| toml::from_str::<ActionCacheOnly>(&s).ok())
-                .map(|c| c.action_cache.clang_plugins)
+                .map(|c| c.action_cache)
                 .unwrap_or_default();
             if trusted && let Some(s) = stat { map.lock().unwrap().insert(path.to_path_buf(), (s, val.clone())); }
             val
         };
-        let mut out = Vec::new();
-        let mut push = |items: Vec<String>| {
-            for p in items { if !p.is_empty() && !out.contains(&p) { out.push(p); } }
+        let mut out = ActionCacheDecl::default();
+        let merge = |dst: &mut ActionCacheDecl, src: ActionCacheDecl| {
+            for p in src.clang_plugins { if !p.is_empty() && !dst.clang_plugins.contains(&p) { dst.clang_plugins.push(p); } }
+            for f in src.allow_flags { if !f.is_empty() && !dst.allow_flags.contains(&f) { dst.allow_flags.push(f); } }
+            if dst.max_mb.is_none() { dst.max_mb = src.max_mb; }
         };
-        push(read_plugins(&project_dir.join("layr.toml")));
+        merge(&mut out, read_one(&project_dir.join("layr.toml")));
         if let Some(line_root) = cwd.ancestors().find(|d| d.join(".git").exists()) {
-            push(read_plugins(&line_root.join("layr.toml")));
+            merge(&mut out, read_one(&line_root.join("layr.toml")));
         }
         out
     }

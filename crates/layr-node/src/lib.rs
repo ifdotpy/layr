@@ -499,7 +499,7 @@ mod tests {
         assert!(dev2.is_chunk_in_ram(7));
 
         // Verify the 4096 unique chunk cap in HotsetRecorder.
-        let cap_rec = HotsetRecorder::new("cap-test-tree", data_root.clone());
+        let cap_rec = HotsetRecorder::with_window("cap-test-tree", data_root.clone(), HOTSET_RECORD_WINDOW);
         for i in 0..(HOTSET_MAX_CHUNKS + 250) {
             cap_rec.record(i);
         }
@@ -553,15 +553,13 @@ mod tests {
         assert_eq!(cfg.metrics_listen, None);
 
         let state = Arc::new(DaemonState::new(cfg.clone(), rt.handle().clone()).unwrap());
-        state.stats().mem_hits.store(7, Ordering::Relaxed);
-        state.stats().nvme_hits.store(11, Ordering::Relaxed);
-        state.stats().record_remote_hit(FetchTier::Peer, 4096);
-        state.stats().record_remote_hit(FetchTier::Peer, 8192);
-        state.stats().record_remote_hit(FetchTier::S3, 16384);
-        state
-            .stats()
-            .hotset_prefetched_chunks
-            .store(42, Ordering::Relaxed);
+        let stats = state.engine().stats();
+        stats.mem_hits.store(7, Ordering::Relaxed);
+        stats.nvme_hits.store(11, Ordering::Relaxed);
+        stats.record_remote_hit(FetchTier::Peer, 4096);
+        stats.record_remote_hit(FetchTier::Peer, 8192);
+        stats.record_remote_hit(FetchTier::S3, 16384);
+        stats.hotset_prefetched_chunks.store(42, Ordering::Relaxed);
 
         let rendered = state.render_prometheus_metrics();
         assert!(rendered.contains("# HELP layr_node_chunk_hits_total "));
@@ -578,7 +576,7 @@ mod tests {
         assert!(rendered.contains("layr_node_hotset_prefetched_chunks_total 42\n"));
 
         // Verify gauge formatting with non-zero active mount count.
-        let with_mounts = state.stats().render_prometheus_metrics(3);
+        let with_mounts = state.engine().stats().render_prometheus_metrics(3);
         assert!(with_mounts.contains("layr_node_mounts_active 3\n"));
 
         // Verify optional TCP metrics_listen server serves GET /metrics & GET /health (and rejects /v1/mount).
@@ -817,7 +815,7 @@ mod tests {
             vec![state.to_path_buf(), extra1.clone(), extra2.clone(), base.to_path_buf()]
         );
 
-        let without_state = build_overlay_lowerdirs(base, None, &[extra1.clone()]);
+        let without_state = build_overlay_lowerdirs(base, None, std::slice::from_ref(&extra1));
         assert_eq!(without_state, vec![extra1.clone(), base.to_path_buf()]);
 
         // Duplicates are deduplicated keeping highest-precedence position.
@@ -1249,7 +1247,7 @@ mod tests {
     fn mountable_image_entry_decouples_format_from_toolchain() {
         let mk = |name: &str, format: &str, tc: &str| layr_net::CacheEntryRecord {
             commit_oid: "c1".into(), cache_name: name.into(), os: "linux".into(), arch: "aarch64".into(),
-            toolchain: tc.into(), format: format.into(), tree_id: "00".repeat(32),
+            toolchain: tc.into(), format: format.into(), tree_id: layr_objects::ObjectId::ZERO,
             baseline_mtime: 100, bytes: 1024, created_at: 100, last_used_at: 100,
         };
         let raw_noop = layr_cache::PlatformKey::for_adapter("noop").toolchain;
