@@ -18,26 +18,26 @@ use syn::{
 
 const TEST_ONLY_CRATES: &[&str] = &["layr-testkit"];
 
-const FILE_BUDGETS: &[(&str, usize)] = &[
-    ("crates/layr-cache/src/adapters/mod.rs", 380),
-    ("crates/layr-cache/src/adapters/registry.rs", 340),
-    ("crates/layr-cache/src/adapters/cargo/mod.rs", 760),
-    ("crates/layr-cache/src/adapters/node/mod.rs", 165),
-    ("crates/layr-cache/src/adapters/ninja/mod.rs", 255),
-    ("crates/layr-cache/src/adapters/exec/mod.rs", 80),
-    ("crates/layr-cli/src/cc_daemon.rs", 470),
-    ("crates/layr-cli/src/cmd_vcs.rs", 2530),
-    ("crates/layr-cli/src/main.rs", 1450),
-    ("crates/layr-cli/src/mcp.rs", 685),
-    ("crates/layr-core/src/git_index.rs", 665),
-    ("crates/layr-core/src/repo.rs", 4900),
-    ("crates/layr-core/src/repo_merge.rs", 1030),
-    ("crates/layr-net/src/protocol.rs", 1850),
-    ("crates/layr-net/src/remote.rs", 2060),
-    ("crates/layr-node/src/erofs.rs", 880),
+const FILE_TOKEN_BUDGETS: &[(&str, usize)] = &[
+    ("crates/layr-cache/src/adapters/mod.rs", 3_150),
+    ("crates/layr-cache/src/adapters/registry.rs", 2_800),
+    ("crates/layr-cache/src/adapters/cargo/mod.rs", 7_850),
+    ("crates/layr-cache/src/adapters/node/mod.rs", 1_400),
+    ("crates/layr-cache/src/adapters/ninja/mod.rs", 3_850),
+    ("crates/layr-cache/src/adapters/exec/mod.rs", 550),
+    ("crates/layr-cli/src/cc_daemon.rs", 3_400),
+    ("crates/layr-cli/src/cmd_vcs.rs", 31_200),
+    ("crates/layr-cli/src/main.rs", 10_100),
+    ("crates/layr-cli/src/mcp.rs", 7_000),
+    ("crates/layr-core/src/git_index.rs", 8_700),
+    ("crates/layr-core/src/repo.rs", 57_000),
+    ("crates/layr-core/src/repo_merge.rs", 13_100),
+    ("crates/layr-net/src/protocol.rs", 22_400),
+    ("crates/layr-net/src/remote.rs", 23_600),
+    ("crates/layr-node/src/erofs.rs", 7_700),
 ];
 
-const TOTAL_PROD_LOC_BUDGET: usize = 73_450;
+const TOTAL_PROD_TOKEN_BUDGET: usize = 712_000;
 
 fn unraw(ident: &syn::Ident) -> String {
     let s = ident.to_string();
@@ -266,7 +266,9 @@ fn has_cfg_attr_path(attrs: &[Attribute]) -> bool {
 
 #[derive(Default)]
 struct FileAudit {
+    #[cfg_attr(not(test), allow(dead_code))]
     prod_lines: usize,
+    prod_tokens: usize,
     prod_child_mods: Vec<PathBuf>,
     test_child_mods: Vec<PathBuf>,
     violations: Vec<String>,
@@ -274,6 +276,55 @@ struct FileAudit {
     insert_layers: usize,
     insert_cache_entries: usize,
     erofs_magic_refs: usize,
+}
+
+fn is_doc_attr_group(group: &proc_macro2::Group) -> bool {
+    if group.delimiter() != proc_macro2::Delimiter::Bracket {
+        return false;
+    }
+    let mut it = group.stream().into_iter();
+    matches!(it.next(), Some(proc_macro2::TokenTree::Ident(id)) if id == "doc")
+        && matches!(it.next(), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '=')
+}
+
+fn is_pos_excluded(excluded: &BTreeMap<usize, Vec<(usize, usize)>>, span: proc_macro2::Span) -> bool {
+    let start = span.start();
+    excluded.get(&start.line).is_some_and(|ranges| {
+        ranges.iter().any(|&(s, e)| start.column >= s && start.column < e)
+    })
+}
+
+/// Count production Rust tokens excluding `#[cfg(test)]` / `#[test]` spans, doc comments
+/// (`#[doc = ...]`), and commas (`,`) so formatting (`rustfmt`), line-wrapping, and comments
+/// never affect size budgets.
+fn count_prod_tokens(stream: proc_macro2::TokenStream, excluded: &BTreeMap<usize, Vec<(usize, usize)>>) -> usize {
+    let mut total = 0usize;
+    let mut iter = stream.into_iter().peekable();
+    while let Some(tt) = iter.next() {
+        if let proc_macro2::TokenTree::Punct(ref p) = tt && p.as_char() == '#' {
+            let mut look = iter.clone();
+            let has_bang = matches!(look.peek(), Some(proc_macro2::TokenTree::Punct(b)) if b.as_char() == '!');
+            if has_bang {
+                look.next();
+            }
+            if let Some(proc_macro2::TokenTree::Group(g)) = look.next() && is_doc_attr_group(&g) {
+                if has_bang {
+                    iter.next();
+                }
+                iter.next();
+                continue;
+            }
+        }
+        if is_pos_excluded(excluded, tt.span()) {
+            continue;
+        }
+        match tt {
+            proc_macro2::TokenTree::Group(g) => total += 2 + count_prod_tokens(g.stream(), excluded),
+            proc_macro2::TokenTree::Punct(p) if p.as_char() == ',' => {}
+            _ => total += 1,
+        }
+    }
+    total
 }
 
 struct AstAuditor<'a> {
@@ -829,14 +880,19 @@ fn audit_source(file_path: &Path, src: &str) -> FileAudit {
         auditor.collect_test_child_mods_recursive(&dir, &file.items);
         return FileAudit {
             prod_lines: 0,
+            prod_tokens: 0,
             test_child_mods: auditor.test_child_mods,
             ..Default::default()
         };
     }
 
     auditor.visit_file(&file);
+    let stream: proc_macro2::TokenStream = src.parse()
+        .unwrap_or_else(|e| panic!("failed to lex Rust file {}: {e}", file_path.display()));
+    let prod_tokens = count_prod_tokens(stream, &auditor.excluded_ranges);
     FileAudit {
         prod_lines: total_lines.saturating_sub(auditor.count_excluded_lines()),
+        prod_tokens,
         prod_child_mods: auditor.prod_child_mods,
         test_child_mods: auditor.test_child_mods,
         violations: auditor.violations,
@@ -969,7 +1025,7 @@ fn v2_prod_loc_and_duplication_budgets() {
 
     let test_only_files = classify_test_only_files(&all_roots, &audits);
 
-    let budgets: BTreeMap<&str, usize> = FILE_BUDGETS.iter().copied().collect();
+    let budgets: BTreeMap<&str, usize> = FILE_TOKEN_BUDGETS.iter().copied().collect();
     let mut seen_budget_files: BTreeSet<String> = BTreeSet::new();
     let mut errors: Vec<String> = Vec::new();
     fn check_max(errors: &mut Vec<String>, label: &str, count: usize, limit: usize) {
@@ -979,7 +1035,7 @@ fn v2_prod_loc_and_duplication_budgets() {
         }
     }
 
-    let mut total_prod_loc = 0usize;
+    let mut total_prod_tokens = 0usize;
     let mut cli_insert_cache_entries = 0usize;
 
     for (path, audit) in &audits {
@@ -999,11 +1055,11 @@ fn v2_prod_loc_and_duplication_budgets() {
             }
         }
         let rel = posix_rel(&root, path);
-        total_prod_loc += audit.prod_lines;
+        total_prod_tokens += audit.prod_tokens;
 
         if let Some(&limit) = budgets.get(rel.as_str()) {
             seen_budget_files.insert(rel.clone());
-            check_max(&mut errors, &format!("prod LOC {rel}"), audit.prod_lines, limit);
+            check_max(&mut errors, &format!("prod tokens {rel}"), audit.prod_tokens, limit);
         }
         if rel == "crates/layr-net/src/protocol.rs" {
             check_max(&mut errors, "protocol.rs authenticate_request refs", audit.auth_req_refs, 1);
@@ -1020,14 +1076,14 @@ fn v2_prod_loc_and_duplication_budgets() {
     }
 
     check_max(&mut errors, "layr-cli INSERT/REPLACE/DELETE cache_entries", cli_insert_cache_entries, 0);
-    check_max(&mut errors, "total v2 prod LOC", total_prod_loc, TOTAL_PROD_LOC_BUDGET);
+    check_max(&mut errors, "total v2 prod tokens", total_prod_tokens, TOTAL_PROD_TOKEN_BUDGET);
     for &b in budgets.keys() {
         if !seen_budget_files.contains(b) {
             errors.push(format!("budgeted file missing: {b}"));
         }
     }
 
-    assert!(errors.is_empty(), "v2 LOC / anti-duplication guard failed:\n  {}", errors.join("\n  "));
+    assert!(errors.is_empty(), "v2 token / anti-duplication guard failed:\n  {}", errors.join("\n  "));
 }
 
 #[cfg(test)]
@@ -1036,6 +1092,16 @@ mod unit_tests {
 
     fn prod(src: &str) -> usize {
         audit_source(Path::new("dummy.rs"), src).prod_lines
+    }
+
+    #[test]
+    fn prod_tokens_are_format_and_comment_invariant() {
+        let compact = "pub fn f(a: i32, b: i32) -> i32 { a + b }\n#[cfg(test)]\nmod t { fn x() {} }\n";
+        let formatted = "/// Helpful doc comment\n/// spanning two lines.\npub fn f(\n    a: i32,\n    b: i32,\n) -> i32 {\n    // inline comment\n    a + b\n}\n#[cfg(test)]\nmod t {\n    fn x() {}\n}\n";
+        let a = audit_source(Path::new("dummy.rs"), compact);
+        let b = audit_source(Path::new("dummy.rs"), formatted);
+        assert_eq!(a.prod_tokens, b.prod_tokens, "prod token count must be identical across rustfmt and doc/comment edits");
+        assert!(a.prod_tokens > 0);
     }
 
     #[test]
