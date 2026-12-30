@@ -390,35 +390,15 @@ fn is_project_not_found_error(msg: &str) -> bool {
 /// Fast-forward ONLY clean local lines whose tracked refs advanced cleanly.
 /// Never overwrites dirty local edits on any line.
 fn fast_forward_clean_lines(repo: &Repo) -> Result<()> {
-    let (lines, layers, unlocked) = (repo.list_lines()?, repo.list_layers()?, repo.layer_keys().unwrap_or_default());
-    for line in lines {
+    for line in repo.list_lines()? {
         let (line_path, is_lazy) = (Path::new(&line.path), line.mount_kind == "lazy");
         if line.pending_workspace_op && repo.repair_pending_workspace(&line.name).is_err() {
             continue;
         }
         let mut new_heads = line.layer_heads.clone();
-        let mut try_ff = |layer: &str, ref_name: &str, check_readable: bool| -> Result<()> {
-            let Some(r) = repo.get_ref(layer, ref_name)? else {
-                return Ok(());
-            };
-            let can_ff = match line.layer_heads.get(layer).map(String::as_str) {
-                None => true,
-                Some(h) if h != r.target_oid => repo.is_ancestor(h, &r.target_oid).unwrap_or(false),
-                _ => false,
-            };
-            if can_ff && (!check_readable || repo.is_layer_head_readable(layer, &r.target_oid)) {
-                new_heads.insert(layer.to_owned(), r.target_oid);
-            }
-            Ok(())
-        };
-        if line.name == "main" || line.attached_ref.as_deref() == Some("refs/heads/main") {
-            try_ff("main", "refs/heads/main", false)?;
-        }
-        for layer in &layers {
-            if layer.name != "main" && (!layer.visibility.is_encrypted() || unlocked.contains_key(&layer.name)) {
-                try_ff(&layer.name, &format!("refs/layers/{}/heads/main", layer.name), true)?;
-            }
-        }
+        let on_main = line.name == "main" || line.attached_ref.as_deref() == Some("refs/heads/main");
+        let updates = crate::cmd_net::collect_ff_layer_updates(repo, &line, true, true)?;
+        new_heads.extend(updates.into_iter().filter(|(layer, _)| on_main || layer != "main"));
         if new_heads != line.layer_heads {
             let _ws_lock = repo.lock_line_workspace(&line.name)?;
             if !is_lazy && repo.repair_pending_workspace_unlocked(&line.name).is_err() {

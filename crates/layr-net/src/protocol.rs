@@ -175,7 +175,11 @@ pub fn build_http_client_with_timeout(timeout: Duration) -> Result<reqwest::Clie
 
 pub fn build_http_client_with_timeouts(timeout: Duration, connect_timeout: Option<Duration>) -> Result<reqwest::Client> {
     let make = || {
-        let mut b = reqwest::Client::builder().pool_max_idle_per_host(64).tcp_nodelay(true).timeout(timeout);
+        let mut b = reqwest::Client::builder()
+            .pool_max_idle_per_host(64)
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .timeout(timeout);
         if let Some(ct) = connect_timeout {
             b = b.connect_timeout(ct);
         }
