@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.23.5](https://github.com/ifdotpy/layr/compare/v2.23.4...v2.23.5) (2026-12-30)
+
+
+### Performance
+
+* **net:** evolve cross-device cache and transfer protocol to v2.2 with compile-time NetOp SSOT ([#599](https://github.com/ifdotpy/layr/issues/599)) ([a245407](https://github.com/ifdotpy/layr/commit/a245407c0b5a9bdb402b428c8e40c34decd51251))
+
 ## [2.23.4](https://github.com/ifdotpy/layr/compare/v2.23.3...v2.23.4) (2026-12-30)
 
 
