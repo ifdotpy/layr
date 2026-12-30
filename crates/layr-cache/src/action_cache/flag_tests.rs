@@ -1449,3 +1449,36 @@ fn clang_triple_oracle_validates_flag_tables() {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn allow_flags_denies_config_coverage_native_and_link_does_not_flood_reasons() {
+    let home = std::env::temp_dir().join(format!("layr-ac-hazard-{}", rand::random::<u64>()));
+    let repo = Repo::init(&home, "app").unwrap();
+    let main_dir = PathBuf::from(&repo.get_line("main").unwrap().unwrap().path);
+    fs::write(main_dir.join("a.c"), "int f(void) { return 1; }\n").unwrap();
+    fs::write(
+        main_dir.join("layr.toml"),
+        "[action_cache]\nallow_flags = [\"--config=./x.cfg\", \"--coverage\", \"-march=native\", \"-fplugin=bad.so\", \"-fcustom-safe\"]\n",
+    ).unwrap();
+
+    for bad in ["--config=./x.cfg", "--coverage", "-march=native", "-fplugin=bad.so"] {
+        let err = parse_cacheable_compile(
+            &repo.db,
+            "clang",
+            &["-c".into(), "a.c".into(), "-o".into(), "a.o".into(), bad.into()],
+            &main_dir,
+        ).expect_err("hazard flag must be denied even when listed in allow_flags");
+        assert!(err.iter().any(|r| r.contains("denied hazard flag") && r.contains(bad)), "got: {err:?}");
+    }
+    // Link command (no -c) must return ONLY ["no -c"], never flooding linker flags into reasons.
+    let link_err = parse_cacheable_compile(
+        &repo.db,
+        "clang++",
+        &["a.o".into(), "-o".into(), "app".into(), "-L/usr/lib".into(), "-Wl,--gc-sections".into(), "-fuse-ld=lld".into()],
+        &main_dir,
+    ).unwrap_err();
+    assert_eq!(link_err, vec!["no -c".to_string()]);
+    // u64::MAX cap must not overflow hysteresis calculation.
+    enforce_action_cache_budget(&repo.db, &main_dir, Some(u64::MAX), &[]);
+    let _ = fs::remove_dir_all(&home);
+}

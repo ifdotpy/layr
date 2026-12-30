@@ -256,6 +256,21 @@ CREATE TABLE IF NOT EXISTS action_cache (
     created_at INTEGER NOT NULL,
     last_used_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_action_cache_lru ON action_cache(last_used_at, created_at);
+CREATE TABLE IF NOT EXISTS action_cache_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    total_bytes INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO action_cache_meta(id, total_bytes) VALUES(1, 0);
+CREATE TRIGGER IF NOT EXISTS trg_action_cache_ins AFTER INSERT ON action_cache BEGIN
+    UPDATE action_cache_meta SET total_bytes = MAX(0, total_bytes + MAX(NEW.bytes, 0)) WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_action_cache_upd AFTER UPDATE OF bytes ON action_cache BEGIN
+    UPDATE action_cache_meta SET total_bytes = MAX(0, total_bytes - MAX(OLD.bytes, 0) + MAX(NEW.bytes, 0)) WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_action_cache_del AFTER DELETE ON action_cache BEGIN
+    UPDATE action_cache_meta SET total_bytes = MAX(0, total_bytes - MAX(OLD.bytes, 0)) WHERE id = 1;
+END;
 
 CREATE TABLE IF NOT EXISTS changes (
     id TEXT PRIMARY KEY,
@@ -609,20 +624,64 @@ impl ProjectDb {
         self.prune_action_cache_to_bytes_keeping(max_bytes, max_bytes, &[])
     }
 
+    fn ensure_action_cache_accounting_tx(tx: &Transaction<'_>) -> Result<u64> {
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_action_cache_lru ON action_cache(last_used_at, created_at);
+             CREATE TABLE IF NOT EXISTS action_cache_meta (id INTEGER PRIMARY KEY CHECK (id = 1), total_bytes INTEGER NOT NULL);
+             INSERT OR IGNORE INTO action_cache_meta(id, total_bytes)
+                 SELECT 1, COALESCE(SUM(MAX(bytes, 0)), 0) FROM action_cache;
+             CREATE TRIGGER IF NOT EXISTS trg_action_cache_ins AFTER INSERT ON action_cache BEGIN
+                 UPDATE action_cache_meta SET total_bytes = MAX(0, total_bytes + MAX(NEW.bytes, 0)) WHERE id = 1;
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_action_cache_upd AFTER UPDATE OF bytes ON action_cache BEGIN
+                 UPDATE action_cache_meta SET total_bytes = MAX(0, total_bytes - MAX(OLD.bytes, 0) + MAX(NEW.bytes, 0)) WHERE id = 1;
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_action_cache_del AFTER DELETE ON action_cache BEGIN
+                 UPDATE action_cache_meta SET total_bytes = MAX(0, total_bytes - MAX(OLD.bytes, 0)) WHERE id = 1;
+             END;",
+        )?;
+        Ok(tx.query_row("SELECT total_bytes FROM action_cache_meta WHERE id = 1", [], |r| r.get::<_, i64>(0))?.max(0) as u64)
+    }
+
     pub fn prune_action_cache_to_bytes_keeping(&self, trigger_bytes: u64, target_bytes: u64, keep: &[&str]) -> Result<usize> {
-        let total_now: u64 = self.read(|c| {
-            Ok(c.query_row("SELECT COALESCE(SUM(MAX(bytes, 0)), 0) FROM action_cache", [], |r| r.get::<_, i64>(0))?.max(0) as u64)
+        // O(1) read fast path: skip full-table scans on every store, and never touch newer schemas.
+        let fast: Option<(i32, Option<u64>)> = self.read(|c| {
+            let ver: i32 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            if ver > CURRENT_SCHEMA_VERSION { return Ok(Some((ver, None))); }
+            let total = c.query_row("SELECT total_bytes FROM action_cache_meta WHERE id = 1", [], |r| r.get::<_, i64>(0))
+                .ok().map(|v| v.max(0) as u64);
+            Ok(Some((ver, total)))
         })?;
-        if total_now <= trigger_bytes { return Ok(0); }
+        if let Some((ver, total_opt)) = fast {
+            if ver > CURRENT_SCHEMA_VERSION { return Ok(0); }
+            if let Some(total_now) = total_opt && total_now <= trigger_bytes { return Ok(0); }
+        }
         self.write(|tx| {
-            let rows: Vec<(String, u64)> = tx.prepare("SELECT key, bytes FROM action_cache ORDER BY last_used_at ASC, created_at ASC, rowid ASC")?
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64)))?.collect::<std::result::Result<_, _>>()?;
-            let (mut total, mut deleted) = (rows.iter().map(|(_, b)| *b).sum::<u64>(), 0usize);
-            for (key, bytes) in rows {
-                if total <= target_bytes { break; }
-                if keep.contains(&key.as_str()) { continue; }
-                deleted += tx.execute("DELETE FROM action_cache WHERE key = ?1", rusqlite::params![key])?;
-                total = total.saturating_sub(bytes);
+            let ver: i32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            if ver > CURRENT_SCHEMA_VERSION { return Ok(0); }
+            let mut total = Self::ensure_action_cache_accounting_tx(tx)?;
+            if total <= trigger_bytes { return Ok(0); }
+            let mut deleted = 0usize;
+            let mut cursor: (i64, i64, i64) = (i64::MIN, i64::MIN, i64::MIN);
+            let mut select_stmt = tx.prepare(
+                "SELECT key, bytes, last_used_at, created_at, rowid FROM action_cache
+                 WHERE (last_used_at, created_at, rowid) > (?1, ?2, ?3)
+                 ORDER BY last_used_at ASC, created_at ASC, rowid ASC LIMIT 256",
+            )?;
+            let mut del_stmt = tx.prepare("DELETE FROM action_cache WHERE key = ?1")?;
+            while total > target_bytes {
+                let batch: Vec<(String, u64, i64, i64, i64)> = select_stmt
+                    .query_map(rusqlite::params![cursor.0, cursor.1, cursor.2], |r| {
+                        Ok((r.get(0)?, r.get::<_, i64>(1)?.max(0) as u64, r.get(2)?, r.get(3)?, r.get(4)?))
+                    })?.collect::<std::result::Result<_, _>>()?;
+                if batch.is_empty() { break; }
+                for (key, bytes, lu, ca, rid) in batch {
+                    cursor = (lu, ca, rid);
+                    if total <= target_bytes { break; }
+                    if keep.contains(&key.as_str()) { continue; }
+                    deleted += del_stmt.execute(rusqlite::params![key])?;
+                    total = total.saturating_sub(bytes);
+                }
             }
             Ok(deleted)
         })
@@ -909,6 +968,30 @@ mod tests {
             assert_eq!(got, ver, "failed open must not mutate user_version");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn action_cache_accounting_is_o1_and_skips_newer_schema() {
+        let dir = std::env::temp_dir().join(format!("layr-db-ac-{}", rand::random::<u64>()));
+        let db = ProjectDb::open(dir.join("meta.sqlite")).unwrap();
+        db.write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO action_cache(key, object_id, bytes, created_at, last_used_at)
+                 VALUES ('k1','a',100,1,1), ('k2','b',200,2,2), ('k3','c',300,3,3);",
+            )?;
+            Ok(())
+        }).unwrap();
+        let meta_total: i64 = db.read(|c| Ok(c.query_row("SELECT total_bytes FROM action_cache_meta WHERE id=1", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(meta_total, 600);
+        // Newer schema must refuse automatic eviction completely.
+        db.write(|tx| Ok(tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 100)?)).unwrap();
+        assert_eq!(db.prune_action_cache_to_bytes_keeping(100, 100, &[]).unwrap(), 0);
+        // Restore current version and verify bounded LRU eviction updates action_cache_meta.
+        db.write(|tx| Ok(tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?)).unwrap();
+        assert_eq!(db.prune_action_cache_to_bytes_keeping(350, 350, &["k3"]).unwrap(), 2);
+        let after: i64 = db.read(|c| Ok(c.query_row("SELECT total_bytes FROM action_cache_meta WHERE id=1", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(after, 300);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

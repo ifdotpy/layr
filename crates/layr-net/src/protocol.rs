@@ -1505,19 +1505,20 @@ async fn dispatch_request(
                     let expected_oid_hex = headers.get(HEADER_OBJECT_ID).and_then(|v| v.to_str().ok())
                         .ok_or_else(|| HttpError::bad_request(format!("missing {HEADER_OBJECT_ID} header")))?;
                     let expected_oid = ObjectId::from_hex(expected_oid_hex).map_err(|e| HttpError::bad_request(format!("invalid object id: {e}")))?;
+                    let computed_oid = ObjectPool::blob_object_id(&body_bytes).map_err(HttpError::internal)?;
+                    if computed_oid != expected_oid {
+                        return Err(HttpError::bad_request(format!("action payload digest mismatch: header={expected_oid} computed={computed_oid}")));
+                    }
                     let repo = open_or_init_repo(project, &peer)?;
                     repo.db.ensure_writable().map_err(HttpError::storage)?;
                     let _gc_guard = state.gc.read_owned().await;
                     let _gc_barrier = state.pool.lock_gc_shared().map_err(HttpError::storage)?;
                     let stored_oid = state.pool.put_blob(&body_bytes).map_err(HttpError::storage)?;
-                    if stored_oid != expected_oid {
-                        return Err(HttpError::bad_request(format!("action payload digest mismatch: header={expected_oid} computed={stored_oid}")));
-                    }
                     state.gc.pin_objects(&[stored_oid], &[]);
-                    state.metrics.record_stored(1, body_bytes.len() as u64);
                     let now = layr_core::now_unix();
                     let row = ActionCacheRecord { key: key.to_string(), object_id: stored_oid.to_hex(), bytes: body_bytes.len() as u64, created_at: now, last_used_at: now };
                     repo.db.write(|tx| upsert_action_cache(tx, &row)).map_err(HttpError::storage)?;
+                    state.metrics.record_stored(1, body_bytes.len() as u64);
                     state.gc.note_metadata_commit();
                     return Ok(json_response(StatusCode::OK, &serde_json::json!({ "stored": true, "key": key, "object_id": stored_oid.to_hex() })));
                 }

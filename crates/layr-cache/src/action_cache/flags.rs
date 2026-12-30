@@ -106,20 +106,31 @@ pub(super) const XCLANG: &[(Shape, &[&str])] = &[
 ];
 
 /// Soundness-hazard flags that `[action_cache] allow_flags` may never admit (extra outputs,
-/// sidecar files, unkeyed inputs, non-deterministic stderr, or non-object modes).
+/// sidecar files, unkeyed inputs, config/plugin indirection, host-dependent tuning,
+/// non-deterministic stderr, or non-object modes).
 const DENY_ALLOW_PREFIXES: &[&str] = &[
     "-o", "-M", "-x", "-B", "-Wa,", "-Wl,", "-Wp,", "-Xclang", "-mllvm", "-specs", "-fuse-ld",
-    "-save-temps", "-fsyntax-only", "-emit-ast", "-emit-llvm", "-ftime-trace", "-ftime-report",
+    "--config", "--coverage", "-fplugin", "-fpass-plugin", "-fdump-", "-save-temps", "-save-stats",
+    "-fsyntax-only", "-emit-ast", "-emit-llvm", "-fembed-bitcode", "-ftime-trace", "-ftime-report",
     "-fproc-stat-report", "-fsave-optimization-record", "-foptimization-record-", "-fstack-usage",
-    "-gsplit-dwarf", "-fthinlto-index", "-fthinlto-link-bitcode", "-flto-jobs",
-    "-fprofile-generate", "-fprofile-instr-generate", "-fprofile-list", "-fprofile-use",
-    "-fprofile-instr-use", "-fprofile-sample-use", "-fcoverage-mapping", "-ftest-coverage",
-    "-fprofile-arcs", "-fmodules", "-fmodule-map-file", "-fmodule-file", "-fmodule-output",
-    "-fprebuilt-module-path", "-fdepscan", "-ivfsoverlay", "-fsanitize-coverage-allowlist",
-    "-fsanitize-coverage-ignorelist", "-fxray-always-instrument", "-fxray-never-instrument",
-    "-fxray-attr-list",
+    "-fcallgraph-info", "-fopt-info", "-aux-info", "-dumpbase", "-dumpdir", "-gsplit-dwarf",
+    "-fthinlto-index", "-fthinlto-link-bitcode", "-flto-jobs", "-fprofile-generate",
+    "-fprofile-instr-generate", "-fcs-profile-generate", "-fmemory-profile", "-fprofile-list",
+    "-fprofile-use", "-fprofile-instr-use", "-fprofile-sample-use", "-fprofile-remapping-file",
+    "-fcoverage-mapping", "-ftest-coverage", "-fprofile-arcs", "-fmodules", "-fmodule-map-file",
+    "-fmodule-file", "-fmodule-output", "-fprebuilt-module-path", "-fmodules-cache-path",
+    "-fimplicit-module-maps", "-fbuild-session-file", "-fdepscan", "-fdepfile-entry",
+    "-ivfsoverlay", "-fsanitize-coverage-allowlist", "-fsanitize-coverage-ignorelist",
+    "-fsanitize-blacklist", "-fsanitize-ignorelist", "-fsanitize-system-ignorelist",
+    "-fxray-always-instrument", "-fxray-never-instrument", "-fxray-attr-list", "-print-",
 ];
-const DENY_ALLOW_EXACT: &[&str] = &["-c", "-E", "-S", "-P"];
+const DENY_ALLOW_EXACT: &[&str] = &[
+    "-c", "-E", "-S", "-P", "-H", "-dM", "-dD", "-dN", "-dI", "-dU",
+    "-march=native", "-mtune=native", "-mcpu=native",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AllowVerdict { Admitted, DeniedHazard, NotListed }
 
 fn matches(rules: &[(Shape, &[&str])], arg: &str) -> bool {
     let (name, value) = arg.split_once('=').map_or((arg, None), |(n, v)| (n, Some(v)));
@@ -147,12 +158,19 @@ pub(super) fn driver(arg: &str, is_clang: bool) -> bool {
 pub(super) fn mllvm(arg: &str) -> bool { matches(MLLVM, arg) }
 pub(super) fn xclang(arg: &str) -> bool { matches(XCLANG, arg) }
 
-/// True when `arg` is explicitly listed in `[action_cache] allow_flags` and not on the hazard deny list.
-pub(super) fn user_allowed(arg: &str, allow_flags: &[String]) -> bool {
-    arg.starts_with('-')
+/// Check whether `arg` is explicitly listed in `[action_cache] allow_flags` and safe to admit.
+pub(super) fn check_user_allowed(arg: &str, allow_flags: &[String]) -> AllowVerdict {
+    if !allow_flags.iter().any(|f| f == arg) {
+        return AllowVerdict::NotListed;
+    }
+    if arg.starts_with('-')
         && arg.len() >= 2
         && !arg.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
         && !DENY_ALLOW_EXACT.contains(&arg)
         && !DENY_ALLOW_PREFIXES.iter().any(|p| arg.starts_with(p))
-        && allow_flags.iter().any(|f| f == arg)
+    {
+        AllowVerdict::Admitted
+    } else {
+        AllowVerdict::DeniedHazard
+    }
 }

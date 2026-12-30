@@ -3,9 +3,10 @@
 
 use super::{
     clang, compute_action_key, compute_direct_key, compiler_version_fingerprint,
-    contains_time_macro, encode_artifact, has_include_probe, is_supported_cc_binary, load_valid_manifest,
-    parse_cacheable_compile, parse_makefile_deps, run_preprocessor, store_direct_manifest,
-    ActionExecCtx, ParsedCompile, PreparedCompileMiss,
+    contains_time_macro, effective_action_cache_budget, encode_artifact, enforce_action_cache_budget,
+    has_include_probe, is_supported_cc_binary, load_valid_manifest, parse_cacheable_compile,
+    parse_makefile_deps, run_preprocessor, store_direct_manifest, ActionExecCtx,
+    ACTION_CACHE_MAX_BYTES_ENV, ParsedCompile, PreparedCompileMiss,
 };
 use crate::cache_common::{lookup_action_oid, resolve_under, upsert_action_row};
 use anyhow::{bail, Context, Result};
@@ -414,7 +415,10 @@ fn seed_one(
     if contains_time_macro(&raw_source) {
         return EntryOutcome::SkippedPassthrough("source uses __DATE__, __TIME__ or __TIMESTAMP__".into());
     }
-    let ctx = ActionExecCtx { cwd: cwd.to_path_buf(), env: env.clone(), disable_direct: false };
+    let max_bytes = std::env::var(ACTION_CACHE_MAX_BYTES_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok());
+    let ctx = ActionExecCtx { cwd: cwd.to_path_buf(), env: env.clone(), disable_direct: false, action_cache_max_bytes: max_bytes };
     let Some(ver) = memoized_compiler_version(db, compiler, cwd, env, version_memo) else {
         return EntryOutcome::SkippedPassthrough("compiler --version failed".into());
     };
@@ -441,17 +445,23 @@ fn seed_one(
         && !direct_manifest_valid_and_cached(pool, db, &prepared.canonical_args, &prepared.direct_key);
     if cc_already && !dm_needed { return EntryOutcome::AlreadyCached; }
 
+    let cap = effective_action_cache_budget(db, cwd, ctx.action_cache_max_bytes);
     if !cc_already {
         let abs_output = resolve_under(cwd, &prepared.output_file);
         let Ok(obj_bytes) = fs::read(&abs_output) else { return EntryOutcome::SkippedStale };
         if fs::metadata(&abs_output).and_then(|m| m.modified()).ok() != Some(obj_mtime) { return EntryOutcome::SkippedStale; }
         let payload = encode_artifact(&obj_bytes);
+        if cap.is_some_and(|c| payload.len() as u64 > c) {
+            enforce_action_cache_budget(db, cwd, ctx.action_cache_max_bytes, &[]);
+            return EntryOutcome::SkippedPassthrough("artifact exceeds action cache budget".into());
+        }
         let Ok(oid) = pool.put_blob(&payload) else { return EntryOutcome::SkippedPassthrough("failed to store object blob".into()); };
         if upsert_action_row(db, &prepared.action_key, &oid, payload.len() as i64).is_err() {
             return EntryOutcome::SkippedPassthrough("failed to record action cache row".into());
         }
     }
     if dm_needed { let _ = store_direct_manifest(pool, db, &prepared); }
+    enforce_action_cache_budget(db, cwd, ctx.action_cache_max_bytes, &[&prepared.action_key, &prepared.direct_key]);
     EntryOutcome::Seeded
 }
 

@@ -2193,7 +2193,7 @@ mod tests {
             .filter_map(|e| e.ok()).map(|e| e.path())
             .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("action-w-")))
             .expect("write backoff file");
-        assert!(fs::read_to_string(&w_file).unwrap().trim().ends_with(" 1"));
+        assert_eq!(fs::read_to_string(&w_file).unwrap().split_whitespace().nth(1), Some("1"));
         fs::write(&w_file, "1 1").unwrap();
         assert!(rem_cli.has_writable_peer());
         let src6 = work.join("miss6.c");
@@ -2201,7 +2201,7 @@ mod tests {
         let args6 = vec![cc.clone(), "-c".into(), src6.to_string_lossy().into(), "-o".into(), work.join("m6.o").to_string_lossy().into()];
         let _ = ActionCache::exec_compiler_detailed_with_remote(&repo_cli.pool, &repo_cli.db, &args6, Some(&rem_cli as &dyn ActionCacheRemote)).unwrap();
         let raw_after = fs::read_to_string(&w_file).unwrap();
-        assert!(raw_after.trim().ends_with(" 2"), "expected exponential strike 2, got: {raw_after}");
+        assert_eq!(raw_after.split_whitespace().nth(1), Some("2"), "expected exponential strike 2, got: {raw_after}");
         let notice2 = rem_cli.last_degraded_notice().unwrap_or_default();
         assert!(notice2.contains("backoff_secs=240"), "expected 240s backoff on strike 2, got: {notice2}");
 

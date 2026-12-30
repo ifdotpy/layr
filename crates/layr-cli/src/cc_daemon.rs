@@ -169,7 +169,7 @@ mod imp {
                 let degraded = take_degraded(local_only);
                 match outcome {
                     Ok(ActionLookupOutcome::Hit { .. }) => CcResp::Hit { degraded },
-                    Ok(ActionLookupOutcome::Miss(prepared)) => CcResp::Miss { prepared: Box::new(prepared), degraded },
+                    Ok(ActionLookupOutcome::Miss(prepared)) => CcResp::Miss { prepared, degraded },
                     Ok(ActionLookupOutcome::Passthrough { reason }) => CcResp::Passthrough { degraded, reason },
                     Err(e) => CcResp::Error { message: e.to_string() },
                 }
