@@ -26,7 +26,7 @@ extern "C" {
  * batch readdir_v3, bundled parent-dir attrs on create/mkdir/symlink/unlink/rmdir).
  * Check layr_vfs_abi_version() == LAYR_VFS_ABI_VERSION before use.
  */
-#define LAYR_VFS_ABI_VERSION 3u
+#define LAYR_VFS_ABI_VERSION 4u
 uint32_t layr_vfs_abi_version(void);
 
 /* Maximum UTF-8 filename buffer size in LayrVfsDirEntry (255 bytes + NUL). */
@@ -71,7 +71,7 @@ typedef struct LayrVfsAttr {
     int64_t  atime_sec;
 } LayrVfsAttr;
 
-/* Single directory entry returned by layr_vfs_readdir_v2. */
+/* Single directory entry returned by layr_vfs_readdir_v3. */
 typedef struct LayrVfsDirEntry {
     uint64_t ino;
     uint64_t cookie;      /* Next cursor position immediately after this entry */
@@ -148,10 +148,6 @@ int layr_vfs_add_line(
     const char *layers_json,
     int64_t baseline_mtime);
 
-int layr_vfs_remove_line(
-    LayrProjectVfsHandle *handle,
-    const char *name);
-
 int layr_vfs_fork_line(
     LayrProjectVfsHandle *handle,
     const char *src_name,
@@ -164,10 +160,6 @@ int layr_vfs_add_run(
     const char *run_dir,
     const char *layers_json,
     int64_t baseline_mtime);
-
-int layr_vfs_remove_run(
-    LayrProjectVfsHandle *handle,
-    const char *run_id);
 
 /* Core VFS operations routed across the single ProjectVfs volume. */
 int layr_vfs_lookup(
@@ -189,23 +181,14 @@ int layr_vfs_setattr(
     LayrVfsAttr *out_attr);
 
 /*
- * Paginated directory enumeration with stateless cookies.
+ * Paginated directory enumeration with stateless cookies, optionally populating
+ * out_attrs[0..*out_count] when out_attrs != NULL.
  *
  * Pass cookie = 0 to start, then the cookie of the last entry you used. Any cookie that a
  * previous call returned resumes from the current listing: no cursor state, no verifier.
  * Entry cookies are >= LAYR_VFS_FIRST_ENTRY_COOKIE, so smaller values are free for `.` and `..`.
  * Returns -EINVAL for a cookie this library never produced.
  */
-int layr_vfs_readdir_v2(
-    LayrProjectVfsHandle *handle,
-    uint64_t dir_ino,
-    uint64_t cookie,
-    LayrVfsDirEntry *out_entries,
-    size_t max_entries,
-    size_t *out_count,
-    uint8_t *out_eof);
-
-/* Like layr_vfs_readdir_v2, also populating out_attrs[0..*out_count] when out_attrs != NULL. */
 int layr_vfs_readdir_v3(
     LayrProjectVfsHandle *handle,
     uint64_t dir_ino,
@@ -228,14 +211,6 @@ int layr_vfs_listxattr(LayrProjectVfsHandle *handle, uint64_t ino, uint8_t *buf,
 int layr_vfs_setxattr(LayrProjectVfsHandle *handle, uint64_t ino, const char *name, size_t name_len,
                       const uint8_t *value, size_t value_len, uint32_t policy);
 
-int layr_vfs_read(
-    LayrProjectVfsHandle *handle,
-    uint64_t ino,
-    uint64_t offset,
-    uint8_t *buf,
-    size_t len,
-    size_t *out_read);
-
 /* Zero-copy read directly into buf, also filling out_attr (if non-NULL) in the same call. */
 int layr_vfs_read_v2(
     LayrProjectVfsHandle *handle,
@@ -245,14 +220,6 @@ int layr_vfs_read_v2(
     size_t len,
     size_t *out_read,
     LayrVfsAttr *out_attr);
-
-int layr_vfs_write(
-    LayrProjectVfsHandle *handle,
-    uint64_t ino,
-    uint64_t offset,
-    const uint8_t *buf,
-    size_t len,
-    size_t *out_written);
 
 /* Write data and fill out_attr (if non-NULL) in the same call. */
 int layr_vfs_write_v2(
@@ -264,14 +231,6 @@ int layr_vfs_write_v2(
     size_t *out_written,
     LayrVfsAttr *out_attr);
 
-int layr_vfs_create(
-    LayrProjectVfsHandle *handle,
-    uint64_t parent_ino,
-    const char *name,
-    size_t name_len,
-    uint32_t mode,
-    LayrVfsAttr *out_attr);
-
 int layr_vfs_create_v2(
     LayrProjectVfsHandle *handle,
     uint64_t parent_ino,
@@ -280,14 +239,6 @@ int layr_vfs_create_v2(
     uint32_t mode,
     LayrVfsAttr *out_attr,
     LayrVfsAttr *out_dir_attr);
-
-int layr_vfs_mkdir(
-    LayrProjectVfsHandle *handle,
-    uint64_t parent_ino,
-    const char *name,
-    size_t name_len,
-    uint32_t mode,
-    LayrVfsAttr *out_attr);
 
 int layr_vfs_mkdir_v2(
     LayrProjectVfsHandle *handle,
@@ -298,12 +249,6 @@ int layr_vfs_mkdir_v2(
     LayrVfsAttr *out_attr,
     LayrVfsAttr *out_dir_attr);
 
-int layr_vfs_unlink(
-    LayrProjectVfsHandle *handle,
-    uint64_t parent_ino,
-    const char *name,
-    size_t name_len);
-
 int layr_vfs_unlink_v2(
     LayrProjectVfsHandle *handle,
     uint64_t parent_ino,
@@ -311,12 +256,6 @@ int layr_vfs_unlink_v2(
     size_t name_len,
     LayrVfsAttr *out_removed_attr,
     LayrVfsAttr *out_dir_attr);
-
-int layr_vfs_rmdir(
-    LayrProjectVfsHandle *handle,
-    uint64_t parent_ino,
-    const char *name,
-    size_t name_len);
 
 int layr_vfs_rmdir_v2(
     LayrProjectVfsHandle *handle,
@@ -335,15 +274,6 @@ int layr_vfs_rename(
     const char *new_name,
     size_t new_len,
     uint32_t flags);
-
-int layr_vfs_symlink(
-    LayrProjectVfsHandle *handle,
-    uint64_t parent_ino,
-    const char *name,
-    size_t name_len,
-    const char *target,
-    size_t target_len,
-    LayrVfsAttr *out_attr);
 
 int layr_vfs_symlink_v2(
     LayrProjectVfsHandle *handle,

@@ -186,8 +186,8 @@ func vfsReadAllEntries(_ h: OpaquePointer, dirIno: UInt64, batchSize: Int = 128)
     while true {
         var outCount = 0
         var outEof: UInt8 = 0
-        let rc = layr_vfs_readdir_v2(h, dirIno, cookie, &buf, batchSize, &outCount, &outEof)
-        expectRC(rc, "layr_vfs_readdir_v2(dirIno=\(dirIno), cookie=\(cookie))")
+        let rc = layr_vfs_readdir_v3(h, dirIno, cookie, &buf, nil, batchSize, &outCount, &outEof)
+        expectRC(rc, "layr_vfs_readdir_v3(dirIno=\(dirIno), cookie=\(cookie))")
         for i in 0..<outCount {
             result.append(buf[i])
             cookie = buf[i].cookie
@@ -210,8 +210,8 @@ func entryName(_ entry: LayrVfsDirEntry) -> String {
 func vfsReadFile(_ h: OpaquePointer, ino: UInt64, maxBytes: Int = 4096) -> Data {
     var buf = [UInt8](repeating: 0, count: maxBytes)
     var outRead = 0
-    let rc = layr_vfs_read(h, ino, 0, &buf, maxBytes, &outRead)
-    expectRC(rc, "layr_vfs_read(ino=\(ino))")
+    let rc = layr_vfs_read_v2(h, ino, 0, &buf, maxBytes, &outRead, nil)
+    expectRC(rc, "layr_vfs_read_v2(ino=\(ino))")
     return Data(buf.prefix(outRead))
 }
 
@@ -352,7 +352,7 @@ let tUnlink = nowNanos()
 for f in 0..<filesPerDir {
     let fname = String(format: "file_%03d.txt", f)
     let rc = withName(fname) { ptr, len in
-        layr_vfs_unlink(handle, d0Attr.ino, ptr, len)
+        layr_vfs_unlink_v2(handle, d0Attr.ino, ptr, len, nil, nil)
     }
     expectRC(rc, "unlink dir_00/\(fname)")
 }
@@ -406,7 +406,7 @@ expect(vfsReadFile(handle, ino: forkF0Attr.ino) == expectedPayload, "fork-1 lowe
 // Verify CoW isolation: create file in fork-1, ensure absent in main
 var forkOnlyAttr = LayrVfsAttr()
 let createForkRC = withName("fork_only.txt") { ptr, len in
-    layr_vfs_create(handle, forkRootAttr.ino, ptr, len, 0o644, &forkOnlyAttr)
+    layr_vfs_create_v2(handle, forkRootAttr.ino, ptr, len, 0o644, &forkOnlyAttr, nil)
 }
 expectRC(createForkRC, "create fork_only.txt in fork-1")
 let (absentInMainRC, _) = vfsLookup(handle, parentIno: mainAttr.ino, name: "fork_only.txt")
@@ -422,13 +422,13 @@ expectRC(lowerRC, "lookup lower dir_01/file_000.txt")
 
 var upperAttr = LayrVfsAttr()
 let createUpperRC = withName("upper_mtime_probe.txt") { ptr, len in
-    layr_vfs_create(handle, mainAttr.ino, ptr, len, 0o644, &upperAttr)
+    layr_vfs_create_v2(handle, mainAttr.ino, ptr, len, 0o644, &upperAttr, nil)
 }
 expectRC(createUpperRC, "create upper_mtime_probe.txt")
 let upperData = Array("upper write\n".utf8)
 var upperWritten = 0
 let writeUpperRC = upperData.withUnsafeBytes { raw in
-    layr_vfs_write(handle, upperAttr.ino, 0, raw.baseAddress!.assumingMemoryBound(to: UInt8.self), raw.count, &upperWritten)
+    layr_vfs_write_v2(handle, upperAttr.ino, 0, raw.baseAddress!.assumingMemoryBound(to: UInt8.self), raw.count, &upperWritten, nil)
 }
 expectRC(writeUpperRC, "write upper_mtime_probe.txt")
 var upperStat = LayrVfsAttr()
@@ -445,7 +445,7 @@ expectRC(copyUpRC, "lookup dir_01/file_001.txt")
 expect(copyUpOrig.mtime_sec <= baselineMtime, "pre-copy-up mtime must be <= baseline")
 var copyUpWritten = 0
 let writeCopyUpRC = upperData.withUnsafeBytes { raw in
-    layr_vfs_write(handle, copyUpOrig.ino, 0, raw.baseAddress!.assumingMemoryBound(to: UInt8.self), raw.count, &copyUpWritten)
+    layr_vfs_write_v2(handle, copyUpOrig.ino, 0, raw.baseAddress!.assumingMemoryBound(to: UInt8.self), raw.count, &copyUpWritten, nil)
 }
 expectRC(writeCopyUpRC, "copy-up write dir_01/file_001.txt")
 var copyUpAfter = LayrVfsAttr()

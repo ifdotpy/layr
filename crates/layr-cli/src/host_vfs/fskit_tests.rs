@@ -26,7 +26,7 @@ impl Volume {
 
     fn create(&self, line: &str, name: &str) -> i32 {
         let parent = self.lookup(LAYR_VFS_LINES_DIR_INO, line);
-        unsafe { layr_vfs_create(self.0, parent, name.as_ptr().cast(), name.len(), 0o644, &mut LayrVfsAttr::default()) }
+        unsafe { layr_vfs_create_v2(self.0, parent, name.as_ptr().cast(), name.len(), 0o644, &mut LayrVfsAttr::default(), std::ptr::null_mut()) }
     }
 
     fn readlink(&self, line: &str, name: &str) -> Vec<u8> {
@@ -252,7 +252,7 @@ fn live_fork_and_remount_keep_policy_and_child_links() -> Result<()> {
     write_macos_fskit_manifest(&repo.home, &req, || Ok(()))?;
     assert!(matches!(host_try_switch_base(&repo.home, "p", "child", 43, req.layer_heads.clone(), false, vec!["input".into()]), SwitchBaseStatus::Switched));
     let parent = volume.lookup(LAYR_VFS_LINES_DIR_INO, "child");
-    assert_eq!(unsafe { layr_vfs_unlink(volume.0, parent, c"build".as_ptr(), 5) }, 0);
+    assert_eq!(unsafe { layr_vfs_unlink_v2(volume.0, parent, c"build".as_ptr(), 5, std::ptr::null_mut(), std::ptr::null_mut()) }, 0);
     assert_eq!(volume.create("child", "build"), 0);
     drop(volume);
 
