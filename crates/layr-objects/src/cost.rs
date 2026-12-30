@@ -66,6 +66,14 @@ define_costs! {
     ActionHits,
     ActionMisses,
     ActionPassthroughs,
+    // Peer protocol (layr-net)
+    NetRequests,
+    NetBytesSent,
+    NetBytesReceived,
+    NetObjectsReceived,
+    // Object pool CPU (layr-objects)
+    ObjectBytesHashed,
+    ObjectBytesTranscoded,
     // CLI invocation sentinel (layr-cli/src/main.rs, incremented when --cost-out is active)
     CliInvocations,
 }

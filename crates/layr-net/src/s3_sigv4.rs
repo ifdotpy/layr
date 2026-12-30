@@ -72,9 +72,15 @@ impl SigV4S3Client {
         }
     }
 
-    async fn send_signed(&self, method: reqwest::Method, key: &str, body: Vec<u8>) -> Result<reqwest::Response> {
+    async fn send_signed(
+        &self,
+        method: reqwest::Method,
+        key: &str,
+        body: Vec<u8>,
+        extra: &[(&str, &str)],
+    ) -> Result<reqwest::Response> {
         let region = self.region.read().unwrap().clone();
-        let resp = self.send_signed_once(method.clone(), key, &body, &region).await?;
+        let resp = self.send_signed_once(method.clone(), key, &body, &region, extra).await?;
         // Auto-follow AWS S3 bucket region redirect header (`x-amz-bucket-region`) once
         if self.custom_endpoint.is_none()
             && matches!(
@@ -91,22 +97,37 @@ impl SigV4S3Client {
                 .filter(|s| !s.is_empty() && *s != region)
         {
             *self.region.write().unwrap() = actual.clone();
-            return self.send_signed_once(method, key, &body, &actual).await;
+            return self.send_signed_once(method, key, &body, &actual, extra).await;
         }
         Ok(resp)
     }
 
-    async fn send_signed_once(&self, method: reqwest::Method, key: &str, body: &[u8], region: &str) -> Result<reqwest::Response> {
+    async fn send_signed_once(
+        &self,
+        method: reqwest::Method,
+        key: &str,
+        body: &[u8],
+        region: &str,
+        extra: &[(&str, &str)],
+    ) -> Result<reqwest::Response> {
         let (url, host, canonical_uri) = self.build_url_and_host(key, region);
         let now = Timestamp::now();
         let (amz_date, date_stamp, payload_hash) =
             (now.strftime("%Y%m%dT%H%M%SZ").to_string(), now.strftime("%Y%m%d").to_string(), sha256_hex(body));
-        let mut canonical_headers = format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
-        let mut signed_headers = "host;x-amz-content-sha256;x-amz-date".to_string();
+        let mut hdrs: Vec<(String, String)> = vec![
+            ("host".into(), host),
+            ("x-amz-content-sha256".into(), payload_hash.clone()),
+            ("x-amz-date".into(), amz_date.clone()),
+        ];
         if let Some(ref tok) = self.creds.session_token {
-            canonical_headers.push_str(&format!("x-amz-security-token:{tok}\n"));
-            signed_headers.push_str(";x-amz-security-token");
+            hdrs.push(("x-amz-security-token".into(), tok.clone()));
         }
+        for &(k, v) in extra {
+            hdrs.push((k.to_ascii_lowercase(), v.trim().to_string()));
+        }
+        hdrs.sort_by(|a, b| a.0.cmp(&b.0));
+        let canonical_headers: String = hdrs.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
+        let signed_headers: String = hdrs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(";");
         let canonical_request =
             format!("{}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}", method.as_str());
         let scope = format!("{date_stamp}/{region}/s3/aws4_request");
@@ -127,6 +148,9 @@ impl SigV4S3Client {
         if let Some(ref tok) = self.creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
+        for &(k, v) in extra {
+            req = req.header(k, v);
+        }
         if !body.is_empty() {
             req = req.header("content-type", "application/octet-stream").body(body.to_vec());
         }
@@ -134,7 +158,7 @@ impl SigV4S3Client {
     }
 
     pub async fn head_object(&self, key: &str) -> Result<bool> {
-        let resp = self.send_signed(reqwest::Method::HEAD, key, Vec::new()).await?;
+        let resp = self.send_signed(reqwest::Method::HEAD, key, Vec::new(), &[]).await?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(false);
         }
@@ -144,25 +168,39 @@ impl SigV4S3Client {
         bail!("S3 HEAD s3://{}/{} failed ({})", self.bucket, key, resp.status());
     }
 
-    pub async fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        let resp = self.send_signed(reqwest::Method::GET, key, Vec::new()).await?;
+    pub async fn get_object_with_etag(&self, key: &str) -> Result<Option<(Vec<u8>, Option<String>)>> {
+        let resp = self.send_signed(reqwest::Method::GET, key, Vec::new(), &[]).await?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
         if !resp.status().is_success() {
             bail!("S3 GET s3://{}/{} failed ({})", self.bucket, key, resp.status());
         }
-        Ok(Some(resp.bytes().await?.to_vec()))
+        let etag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
+        Ok(Some((resp.bytes().await?.to_vec(), etag)))
     }
 
-    pub async fn put_object(&self, key: &str, bytes: Vec<u8>) -> Result<()> {
-        let resp = self.send_signed(reqwest::Method::PUT, key, bytes).await?;
+    /// Conditional S3 PUT: `Some(etag)` sends `If-Match`, `Some("*")` sends `If-None-Match: *`. Returns `false` on 412.
+    pub async fn put_object_if_match(&self, key: &str, bytes: Vec<u8>, cond: Option<&str>) -> Result<bool> {
+        let extra = match cond {
+            Some("*") => &[("if-none-match", "*")][..],
+            Some(e) => &[("if-match", e)][..],
+            None => &[],
+        };
+        let resp = self.send_signed(reqwest::Method::PUT, key, bytes, extra).await?;
+        if cond.is_some() && matches!(resp.status(), reqwest::StatusCode::PRECONDITION_FAILED | reqwest::StatusCode::CONFLICT) {
+            return Ok(false);
+        }
         if !resp.status().is_success() {
             let status = resp.status();
-            let msg = resp.text().await.unwrap_or_default();
-            bail!("S3 PUT s3://{}/{} failed ({status}): {}", self.bucket, key, msg.chars().take(200).collect::<String>());
+            bail!(
+                "S3 PUT s3://{}/{} failed ({status}): {}",
+                self.bucket,
+                key,
+                resp.text().await.unwrap_or_default().chars().take(200).collect::<String>()
+            );
         }
-        Ok(())
+        Ok(true)
     }
 }
 

@@ -25,6 +25,9 @@ use std::os::unix::fs::PermissionsExt;
 const CHUNK_THRESHOLD: usize = 1024 * 1024;
 const CHUNK_SIZE: usize = 1024 * 1024;
 const ZSTD_LEVEL: i32 = 3;
+/// Maximum allowed decompressed frame length for a single object frame (`RAW1` / `CHK1`).
+/// Bounds memory allocation before decompression to prevent OOM DoS from untrusted frames.
+pub const MAX_BLOB_FRAME_RAW_LEN: u64 = 64 * 1024 * 1024;
 /// Minimum byte length of a valid blob frame (`4-byte magic + 8-byte u64 len + >=4-byte zstd magic`).
 pub(crate) const MIN_BLOB_FRAME_LEN: u64 = 16;
 /// Minimum byte length of a valid zlib-compressed loose Git object (2-byte header + payload + 4-byte adler32).
@@ -59,7 +62,16 @@ fn deduped(reused: bool) -> bool {
 pub trait ReadThroughFetcher: Send + Sync {
     fn fetch_blob(&self, id: &ObjectId) -> Result<Option<Vec<u8>>>;
     fn fetch_git(&self, oid: &GitOid) -> Result<Option<Vec<u8>>>;
-    fn prefetch_blobs(&self, _ids: &[ObjectId]) {}
+    /// Fetch a batch of missing blob frames (single-flight deduplicated in `ReadThroughCascade`).
+    fn fetch_blobs_batch(&self, ids: &[ObjectId]) -> Result<HashMap<ObjectId, Vec<u8>>> {
+        let mut out = HashMap::with_capacity(ids.len());
+        for &id in ids {
+            if let Some(frame) = self.fetch_blob(&id)? {
+                out.insert(id, frame);
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -121,13 +133,35 @@ pub struct Tree {
     pub entries: BTreeMap<String, TreeEntry>,
 }
 
+/// Validate a single-segment entry name (used by nested cache trees to block path traversal).
+pub fn validate_single_segment_name(name: &str) -> Result<()> {
+    if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\0']) || (cfg!(windows) && name.contains('\\')) {
+        bail!("invalid tree entry name '{name}'");
+    }
+    Ok(())
+}
+
+fn validate_tree_entry_path(name: &str) -> Result<()> {
+    if name.is_empty() || name.starts_with('/') || name.split('/').any(|s| validate_single_segment_name(s).is_err()) {
+        bail!("invalid tree entry path '{name}'");
+    }
+    Ok(())
+}
+
 impl Tree {
     pub fn encode(&self) -> Result<Vec<u8>> {
         Ok(serde_json::to_vec(self)?)
     }
 
     pub fn decode(raw: &[u8]) -> Result<Self> {
-        Ok(serde_json::from_slice(raw)?)
+        let tree: Self = serde_json::from_slice(raw)?;
+        for (k, e) in &tree.entries {
+            if k != &e.name {
+                bail!("tree entry key '{k}' does not match name '{}'", e.name);
+            }
+            validate_tree_entry_path(&e.name)?;
+        }
+        Ok(tree)
     }
 }
 
@@ -135,6 +169,9 @@ impl Tree {
 pub struct ChunkManifest {
     pub total_len: u64,
     pub chunks: Vec<ObjectId>,
+    /// Per-chunk byte lengths for variable-size (FastCDC) chunked files. Omitted for fixed-size chunks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chunk_lens: Vec<u32>,
 }
 
 /// Decoded payload of a raw content-addressed blob frame after BLAKE3 verification.
@@ -145,14 +182,27 @@ pub enum DecodedBlobFrame {
 }
 
 /// Decompress and BLAKE3-verify a raw encoded blob frame (`RAW1` / `CHK1`) in memory without
-/// writing it to the local `ObjectPool`. Used by single-pass streaming cache materialization.
+/// writing it to the local `ObjectPool`. Enforces `MAX_BLOB_FRAME_RAW_LEN` for network/streaming use.
 pub fn decode_and_verify_blob_frame(expected_id: &ObjectId, frame: &[u8]) -> Result<DecodedBlobFrame> {
+    decode_and_verify_blob_frame_inner(expected_id, frame, Some(MAX_BLOB_FRAME_RAW_LEN))
+}
+
+fn decode_and_verify_blob_frame_inner(expected_id: &ObjectId, frame: &[u8], max_raw: Option<u64>) -> Result<DecodedBlobFrame> {
     if frame.len() < 12 {
         bail!("truncated object frame for {expected_id}");
     }
     let magic = &frame[..4];
-    let raw_len = u64::from_le_bytes(frame[4..12].try_into()?) as usize;
+    let raw_len_u64 = u64::from_le_bytes(frame[4..12].try_into()?);
+    if let Some(lim) = max_raw
+        && raw_len_u64 > lim
+    {
+        bail!("object frame {expected_id} raw_len {raw_len_u64} exceeds maximum {lim}");
+    }
+    let raw_len = usize::try_from(raw_len_u64)?;
     let payload = zstd_decompress(&frame[12..], raw_len)?;
+    if payload.len() != raw_len {
+        bail!("object frame {expected_id} decompressed length mismatch: header={raw_len}, actual={}", payload.len());
+    }
     let actual = ObjectId::hash_tagged(magic, &payload);
     if actual != *expected_id {
         bail!("object hash mismatch: expected {expected_id}, got {actual}");
@@ -161,6 +211,18 @@ pub fn decode_and_verify_blob_frame(expected_id: &ObjectId, frame: &[u8]) -> Res
         b"RAW1" => Ok(DecodedBlobFrame::Raw(payload)),
         b"CHK1" => {
             let manifest: ChunkManifest = serde_json::from_slice(&payload)?;
+            if manifest.total_len > (manifest.chunks.len() as u64).saturating_mul(MAX_BLOB_FRAME_RAW_LEN) {
+                bail!("chunk manifest {expected_id} total_len {} exceeds chunk bound", manifest.total_len);
+            }
+            if !manifest.chunk_lens.is_empty() {
+                if manifest.chunk_lens.len() != manifest.chunks.len() {
+                    bail!("chunk_lens count mismatch in {expected_id}");
+                }
+                let sum: u64 = manifest.chunk_lens.iter().map(|&n| u64::from(n)).sum();
+                if sum != manifest.total_len {
+                    bail!("chunk_lens sum {sum} != total_len {} in {expected_id}", manifest.total_len);
+                }
+            }
             Ok(DecodedBlobFrame::Chunked(manifest))
         }
         _ => bail!("unknown object magic in {expected_id}"),
@@ -485,6 +547,16 @@ impl ObjectPool {
         self.import_git_objects_packed_limited(objects_dir, oids, keep, MAX_PACKED_OBJECT, PACK_IMPORT_BUFFER)
     }
 
+    fn finish_git_pack(&self, writer: GitPackWriter, count: usize) -> Result<bool> {
+        let written = matches!(writer.finish(self.git_packs.dir())?, PackWrite::Written(_));
+        if written {
+            cost::inc(Cost::GitPacksWritten);
+            cost::add(Cost::GitObjectsPacked, count as u64);
+        }
+        self.git_packs.reload();
+        Ok(written)
+    }
+
     pub(crate) fn import_git_objects_packed_limited(
         &self,
         objects_dir: &Path,
@@ -559,14 +631,9 @@ impl ObjectPool {
             }
         }
         out.packed = oids.len() - out.absent.len() - out.large.len();
-        if out.packed == 0 {
-            return Ok(out);
+        if out.packed > 0 {
+            self.finish_git_pack(writer, out.packed)?;
         }
-        if let PackWrite::Written(_) = writer.finish(self.git_packs.dir())? {
-            cost::inc(Cost::GitPacksWritten);
-            cost::add(Cost::GitObjectsPacked, out.packed as u64);
-        }
-        self.git_packs.reload();
         Ok(out)
     }
 
@@ -627,7 +694,7 @@ impl ObjectPool {
             let chunks: Vec<ObjectId> = data.chunks(CHUNK_SIZE).map(|c| ObjectId::hash_tagged(b"RAW1", c)).collect();
             return Ok(ObjectId::hash_tagged(
                 b"CHK1",
-                &serde_json::to_vec(&ChunkManifest { total_len: data.len() as u64, chunks })?,
+                &serde_json::to_vec(&ChunkManifest { total_len: data.len() as u64, chunks, chunk_lens: Vec::new() })?,
             ));
         }
         Ok(ObjectId::hash_tagged(b"RAW1", data))
@@ -656,7 +723,7 @@ impl ObjectPool {
         self.put_chunked_manifest(len, chunks)
     }
 
-    /// Byte window of a file encoded by put_file or put_blob (fixed-size chunks).
+    /// Byte window of a file encoded by `put_file`, `put_blob`, or variable-size FastCDC.
     pub fn blob_window(&self, id: &ObjectId, pos: u64, limit: usize) -> Result<Vec<u8>> {
         let slice = |data: &[u8], start: usize| {
             let rest = data.get(start..).unwrap_or_default();
@@ -668,8 +735,19 @@ impl ObjectPool {
                 if pos >= m.total_len {
                     return Ok(Vec::new());
                 }
-                let part = m.chunks.get(usize::try_from(pos)? / CHUNK_SIZE).context("short chunk manifest")?;
-                Ok(slice(&self.get_blob(part)?, pos as usize % CHUNK_SIZE))
+                if m.chunk_lens.is_empty() {
+                    let part = m.chunks.get(usize::try_from(pos)? / CHUNK_SIZE).context("short chunk manifest")?;
+                    return Ok(slice(&self.get_blob(part)?, pos as usize % CHUNK_SIZE));
+                }
+                let mut cur = 0u64;
+                for (cid, &len) in m.chunks.iter().zip(&m.chunk_lens) {
+                    let end = cur + u64::from(len);
+                    if pos < end {
+                        return Ok(slice(&self.get_blob(cid)?, (pos - cur) as usize));
+                    }
+                    cur = end;
+                }
+                Ok(Vec::new())
             }
         }
     }
@@ -688,7 +766,17 @@ impl ObjectPool {
     /// Store a `CHK1` `ChunkManifest` referencing pre-stored chunk `ObjectId`s.
     /// Automatically participates in `collect_blob_closure`, peer sync, S3 push, and GC.
     pub fn put_chunked_manifest(&self, total_len: u64, chunks: Vec<ObjectId>) -> Result<ObjectId> {
-        self.put_raw_frame(b"CHK1", &serde_json::to_vec(&ChunkManifest { total_len, chunks })?, false)
+        self.put_chunked_manifest_with_lens(total_len, chunks, Vec::new())
+    }
+
+    /// Store a variable-size `CHK1` `ChunkManifest` with explicit per-chunk byte lengths.
+    pub fn put_chunked_manifest_with_lens(
+        &self,
+        total_len: u64,
+        chunks: Vec<ObjectId>,
+        chunk_lens: Vec<u32>,
+    ) -> Result<ObjectId> {
+        self.put_raw_frame(b"CHK1", &serde_json::to_vec(&ChunkManifest { total_len, chunks, chunk_lens })?, false)
     }
 
     /// Decode a `CHK1` `ChunkManifest` directly without reassembling all chunks into memory.
@@ -714,17 +802,16 @@ impl ObjectPool {
         if self.reuse_blob(&id, &path, private) {
             return Ok(id);
         }
-        let compressed = zstd_compress(payload)?;
-        let mut frame = Vec::with_capacity(4 + 8 + compressed.len());
-        frame.extend_from_slice(magic);
-        frame.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-        frame.extend_from_slice(&compressed);
-        self.atomic_write(&path, &frame, private, MIN_BLOB_FRAME_LEN)?;
+        self.atomic_write(&path, &encode_blob_frame(magic, payload)?, private, MIN_BLOB_FRAME_LEN)?;
         Ok(id)
     }
 
     /// Read raw encoded frame bytes (for zero-knowledge peer/S3 replication).
     pub fn get_blob_raw_frame(&self, id: &ObjectId) -> Result<Vec<u8>> {
+        self.get_blob_raw_frame_inner(id, false)
+    }
+
+    fn get_blob_raw_frame_inner(&self, id: &ObjectId, private: bool) -> Result<Vec<u8>> {
         let loose = || {
             let path = self.blob_path(id);
             is_valid_existing_file(&path, MIN_BLOB_FRAME_LEN).then(|| Ok(fs::read(&path)?))
@@ -738,7 +825,9 @@ impl ObjectPool {
         if let Some(f) = &self.fetcher
             && let Some(bytes) = f.fetch_blob(id)?
         {
-            self.atomic_write(&path, &bytes, false, MIN_BLOB_FRAME_LEN)?;
+            decode_and_verify_blob_frame(id, &bytes)?;
+            self.atomic_write(&path, &bytes, private, MIN_BLOB_FRAME_LEN)?;
+            cost::inc(Cost::ObjectReads);
             return Ok(bytes);
         }
         if path.is_file() {
@@ -759,20 +848,41 @@ impl ObjectPool {
 
     /// Read and reassemble a blob (transparently invoking `ReadThroughFetcher` on local miss).
     pub fn get_blob(&self, id: &ObjectId) -> Result<Vec<u8>> {
-        let frame = self.get_blob_raw_frame(id)?;
-        match decode_and_verify_blob_frame(id, &frame)? {
+        self.get_blob_inner(id, false)
+    }
+
+    /// Ensure all `ids` are present in the local pool, fetching missing ones in a single batched
+    /// read-through call when a `ReadThroughFetcher` is attached.
+    pub fn ensure_blobs(&self, ids: &[ObjectId]) -> Result<()> {
+        let Some(f) = &self.fetcher else {
+            return Ok(());
+        };
+        let mut seen = HashSet::with_capacity(ids.len());
+        let missing: Vec<ObjectId> = ids.iter().copied().filter(|id| seen.insert(*id) && !self.has_blob(id)).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let fetched = f.fetch_blobs_batch(&missing)?;
+        fetched.par_iter().try_for_each(|(id, frame)| self.put_blob_raw_frame(id, frame, false))
+    }
+
+    fn get_blob_inner(&self, id: &ObjectId, private: bool) -> Result<Vec<u8>> {
+        let frame = self.get_blob_raw_frame_inner(id, private)?;
+        // Local private blobs created by earlier versions may exceed MAX_BLOB_FRAME_RAW_LEN.
+        let lim = (!private).then_some(MAX_BLOB_FRAME_RAW_LEN);
+        match decode_and_verify_blob_frame_inner(id, &frame, lim)? {
             DecodedBlobFrame::Raw(payload) => Ok(payload),
             DecodedBlobFrame::Chunked(manifest) => {
-                if let Some(f) = &self.fetcher {
-                    let missing: Vec<ObjectId> = manifest.chunks.iter().copied().filter(|c| !self.has_blob(c)).collect();
-                    if !missing.is_empty() {
-                        f.prefetch_blobs(&missing);
-                    }
+                if !private {
+                    let _ = self.ensure_blobs(&manifest.chunks);
                 }
-                let mut out = Vec::with_capacity(manifest.total_len as usize);
+                let mut out = Vec::with_capacity((manifest.total_len as usize).min(4 << 20));
                 for cid in &manifest.chunks {
-                    let part = self.get_blob(cid)?;
+                    let part = self.get_blob_inner(cid, private)?;
                     out.extend_from_slice(&part);
+                }
+                if out.len() as u64 != manifest.total_len {
+                    bail!("chunked blob {id} length mismatch: manifest={}, actual={}", manifest.total_len, out.len());
                 }
                 Ok(out)
             }
@@ -787,7 +897,7 @@ impl ObjectPool {
 
     /// Fetch and decrypt a private layer object.
     pub fn get_private_object(&self, key: &LayerKey, layer_name: &str, kind: &str, id: &ObjectId) -> Result<Vec<u8>> {
-        let ct = self.get_blob(id)?;
+        let ct = self.get_blob_inner(id, true)?;
         key.decrypt(layer_name, kind, &ct)
     }
 
@@ -814,6 +924,47 @@ impl ObjectPool {
             return Ok(());
         }
         self.atomic_write(&self.git_path(expected_oid), compressed, false, MIN_GIT_OBJECT_LEN)
+    }
+
+    pub fn put_git_objects_batch(&self, items: &[(GitOid, GitObjKind, &[u8])]) -> Result<usize> {
+        let mut seen = HashSet::with_capacity(items.len());
+        let unique: Vec<_> = items.iter().filter(|(o, _, _)| seen.insert(*o)).collect();
+        let missing = self.missing_git_for_transfer(&unique.iter().map(|(o, _, _)| *o).collect::<Vec<_>>())?;
+        let to_store: Vec<_> = unique.into_iter().filter(|(o, _, _)| missing.contains(o)).collect();
+        if to_store.is_empty() {
+            return Ok(0);
+        }
+        to_store.par_iter().try_for_each(|(exp, k, b)| {
+            let act = crate::git_codec::git_hash(*k, b);
+            if act != *exp {
+                bail!("git object SHA-1 mismatch: expected {exp}, got {act}");
+            }
+            Ok(())
+        })?;
+        let (packable, mut loose): (Vec<_>, Vec<_>) = to_store.into_iter().partition(|(_, _, b)| b.len() <= MAX_PACKED_OBJECT);
+        if packable.len() < 100 {
+            loose.extend(packable);
+        } else {
+            let encoded: Vec<_> = packable
+                .par_iter()
+                .map(|(o, k, b)| {
+                    cost::add(Cost::ObjectBytesTranscoded, b.len() as u64);
+                    Ok((*o, encode_pack_entry(*k, b)?))
+                })
+                .collect::<Result<_>>()?;
+            let mut w = GitPackWriter::create(&self.root.join("tmp"), u32::try_from(encoded.len())?)?;
+            let mut bytes = 0u64;
+            for (o, e) in &encoded {
+                w.append(*o, e)?;
+                bytes += e.len() as u64;
+            }
+            if self.finish_git_pack(w, encoded.len())? {
+                cost::add(Cost::ObjectsWritten, encoded.len() as u64);
+                cost::add(Cost::ObjectBytesWritten, bytes);
+            }
+        }
+        loose.par_iter().try_for_each(|(_, k, b)| self.put_git_object(*k, b).map(|_| ()))?;
+        Ok(missing.len())
     }
 
     pub fn get_git_raw(&self, oid: &GitOid) -> Result<Vec<u8>> {
@@ -1219,7 +1370,14 @@ impl ObjectPool {
                 }
                 let bytes = fs::read(&pf.path).with_context(|| format!("read {}", pf.path.display()))?;
                 let len = bytes.len() as u64;
-                let oid = self.put_blob(&bytes)?;
+                let oid = if bytes.len() > CHUNK_THRESHOLD {
+                    let slices = crate::cdc::fastcdc_chunks(&bytes);
+                    let chunks: Vec<ObjectId> = slices.iter().map(|s| self.put_raw_chunk(s)).collect::<Result<_>>()?;
+                    let lens: Vec<u32> = slices.iter().map(|s| s.len() as u32).collect();
+                    self.put_chunked_manifest_with_lens(len, chunks, lens)?
+                } else {
+                    self.put_blob(&bytes)?
+                };
                 Ok(Some((oid, len)))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1268,70 +1426,52 @@ impl ObjectPool {
     }
 
     /// Materialize a stored cache tree onto a native host directory in parallel (`rayon`),
-    /// restoring permissions and the recorded nanosecond `mtime` of every file, then of every
-    /// directory, deepest first, so writing a child never moves its parent's time again
-    /// (required for Cargo/Ninja incremental build soundness).
+    /// fetching missing tree levels, file roots, and `CHK1` chunks in batched BFS waves before
+    /// writing, then restoring permissions and nanosecond `mtime`s deepest-first.
     pub fn checkout_cache_tree(&self, tree_id: &ObjectId, dst: &Path) -> Result<()> {
-        fn collect(
-            pool: &ObjectPool,
-            tree_id: &ObjectId,
-            dst: &Path,
-            files: &mut Vec<(PathBuf, TreeEntry)>,
-            dirs: &mut Vec<(PathBuf, SystemTime)>,
-        ) -> Result<()> {
-            fs::create_dir_all(dst)?;
-            for entry in Tree::decode(&pool.get_blob(tree_id)?)?.entries.into_values() {
-                let p = dst.join(&entry.name);
-                match entry.kind {
-                    EntryKind::Dir => {
-                        if let Some(sub) = entry.object_id {
-                            collect(pool, &sub, &p, files, dirs)?;
-                            if let Some(time) = entry.modified()? {
-                                dirs.push((p, time));
-                            }
-                        }
-                    }
-                    EntryKind::Symlink => {
-                        if let Some(target) = &entry.symlink_target {
-                            if p.symlink_metadata().is_ok() {
-                                let _ = fs::remove_file(&p);
-                            }
-                            #[cfg(unix)]
-                            std::os::unix::fs::symlink(target, &p)?;
-                            if let Some(time) = entry.modified()? {
-                                crate::fsutil::set_link_mtime(&p, time)
-                                    .with_context(|| format!("set mtime of {}", p.display()))?;
-                            }
-                        }
-                    }
-                    EntryKind::File | EntryKind::Executable | EntryKind::Conflict => {
-                        if entry.object_id.is_some() {
-                            files.push((p, entry));
-                        }
-                    }
+        materialize_cache_tree(tree_id, dst, |ids| {
+            self.ensure_blobs(ids)?;
+            ids.par_iter().map(|&id| Ok((id, self.get_blob_raw_frame(&id)?))).collect()
+        })?;
+        Ok(())
+    }
+
+    fn inspect_loose_blob_chunks(&self, id: &ObjectId) -> Result<Option<Vec<ObjectId>>> {
+        use std::io::Read;
+        let mut f = fs::File::open(self.blob_path(id)).with_context(|| format!("open blob {id}"))?;
+        let len = f.metadata()?.len();
+        if len < MIN_BLOB_FRAME_LEN {
+            bail!("truncated object frame for {id}");
+        }
+        let mut magic = [0u8; 4];
+        f.read_exact(&mut magic)?;
+        match &magic {
+            b"RAW1" => Ok(None),
+            b"CHK1" => {
+                let mut frame = Vec::with_capacity(len as usize);
+                frame.extend_from_slice(&magic);
+                f.read_to_end(&mut frame)?;
+                match decode_and_verify_blob_frame(id, &frame)? {
+                    DecodedBlobFrame::Chunked(m) => Ok(Some(m.chunks)),
+                    DecodedBlobFrame::Raw(_) => Ok(None),
                 }
             }
-            Ok(())
+            _ => bail!("unknown object magic in {id}"),
         }
-        let (mut files, mut dirs) = (Vec::new(), Vec::new());
-        collect(self, tree_id, dst, &mut files, &mut dirs)?;
-        files.par_iter().try_for_each(|(path, entry)| -> Result<()> {
-            let bytes = self.get_blob(&entry.object_id.context("file without object")?)?;
-            let mut f = fs::File::create(path).with_context(|| format!("create {}", path.display()))?;
-            f.write_all(&bytes).with_context(|| format!("write {}", path.display()))?;
-            #[cfg(unix)]
-            let _ = f.set_permissions(fs::Permissions::from_mode(if entry.mode != 0 { entry.mode & 0o777 } else { 0o644 }));
-            if let Some(time) = entry.modified()? {
-                crate::fsutil::set_mtime(&f, time).with_context(|| format!("set mtime of {}", path.display()))?;
-            }
-            Ok(())
-        })?;
-        // Children were pushed before their parent.
-        for (path, time) in dirs {
-            crate::fsutil::set_mtime(&fs::File::open(&path)?, time)
-                .with_context(|| format!("set mtime of {}", path.display()))?;
+    }
+
+    /// Inspect a stored blob's 4-byte magic: returns `Ok(Some(chunks))` for `CHK1` manifests
+    /// (without requiring chunks to exist locally yet) and `Ok(None)` for `RAW1` leaves without
+    /// decompressing them.
+    pub fn chunk_manifest_ids(&self, id: &ObjectId) -> Result<Option<Vec<ObjectId>>> {
+        if self.packs.contains(id) {
+            return Ok(None);
         }
-        Ok(())
+        match self.inspect_loose_blob_chunks(id) {
+            Ok(v) => Ok(v),
+            Err(_) if self.packs.refresh_if_changed() && self.packs.contains(id) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Collect all chunk IDs referenced by a blob (including itself) for GC / sync.
@@ -1339,9 +1479,8 @@ impl ObjectPool {
         if !out.insert(*id) {
             return Ok(());
         }
-        let frame = self.get_blob_raw_frame(id)?;
-        if let DecodedBlobFrame::Chunked(manifest) = decode_and_verify_blob_frame(id, &frame)? {
-            for cid in manifest.chunks {
+        if let Some(chunks) = self.chunk_manifest_ids(id)? {
+            for cid in chunks {
                 if !self.has_blob(&cid) {
                     bail!("missing chunk {cid} referenced by manifest {id}");
                 }
@@ -1403,58 +1542,30 @@ impl ObjectPool {
         known_raw: &HashSet<ObjectId>,
         packed_raw: &HashSet<ObjectId>,
     ) -> Option<(HashSet<ObjectId>, HashSet<ObjectId>)> {
-        use std::io::Read;
         let mut all = live_blobs.clone();
         // Packed blobs are immutable verified RAW1 leaves; loose roots are always inspected on disk.
         let mut frontier: Vec<ObjectId> = live_blobs.iter().copied().filter(|id| !packed_raw.contains(id)).collect();
-        let (mut newly_raw, mut ok) = (HashSet::new(), true);
-        while !frontier.is_empty() && ok {
-            let batch: Result<Vec<(ObjectId, bool, Vec<ObjectId>)>> = frontier
-                .par_iter()
-                .map(|id| {
-                    let mut file = fs::File::open(self.blob_path(id))?;
-                    let len = file.metadata()?.len();
-                    if len < MIN_BLOB_FRAME_LEN {
-                        bail!("truncated object frame for {id}");
+        let mut newly_raw = HashSet::new();
+        while !frontier.is_empty() {
+            let batch: Result<Vec<_>> = frontier.par_iter().map(|id| Ok((*id, self.inspect_loose_blob_chunks(id)?))).collect();
+            let Ok(results) = batch else { return None };
+            frontier.clear();
+            for (id, chunks_opt) in results {
+                match chunks_opt {
+                    None => {
+                        newly_raw.insert(id);
                     }
-                    let mut magic = [0u8; 4];
-                    file.read_exact(&mut magic)?;
-                    match &magic {
-                        b"RAW1" => Ok((*id, true, Vec::new())),
-                        b"CHK1" => {
-                            let mut frame = Vec::with_capacity(len as usize);
-                            frame.extend_from_slice(&magic);
-                            file.read_to_end(&mut frame)?;
-                            match decode_and_verify_blob_frame(id, &frame)? {
-                                DecodedBlobFrame::Chunked(m) => Ok((*id, false, m.chunks)),
-                                DecodedBlobFrame::Raw(_) => Ok((*id, true, Vec::new())),
-                            }
-                        }
-                        _ => bail!("unknown object magic in {id}"),
-                    }
-                })
-                .collect();
-            match batch {
-                Ok(results) => {
-                    frontier.clear();
-                    for (id, is_raw, chunks) in results {
-                        if is_raw {
-                            newly_raw.insert(id);
-                        } else {
-                            for cid in chunks {
-                                if all.insert(cid) && !known_raw.contains(&cid) && !packed_raw.contains(&cid) {
-                                    frontier.push(cid);
-                                }
+                    Some(chunks) => {
+                        for cid in chunks {
+                            if all.insert(cid) && !known_raw.contains(&cid) && !packed_raw.contains(&cid) {
+                                frontier.push(cid);
                             }
                         }
                     }
-                }
-                Err(_) => {
-                    ok = false;
                 }
             }
         }
-        ok.then_some((all, newly_raw))
+        Some((all, newly_raw))
     }
 
     fn scan_bucket_dir<K: Send + Eq + std::hash::Hash + Copy>(
@@ -1957,7 +2068,154 @@ pub struct GcReport {
     pub git_packs_kept: Vec<KeptGitPack>,
 }
 
-fn zstd_compress(input: &[u8]) -> Result<Vec<u8>> {
+/// Materialize a cache tree onto `dst` using `load_frames` in bounded BFS waves (shared by
+/// `ObjectPool::checkout_cache_tree` and streaming CI `fetch-warm`). Returns logical bytes written.
+pub fn materialize_cache_tree(
+    tree_id: &ObjectId,
+    dst: &Path,
+    mut load_frames: impl FnMut(&[ObjectId]) -> Result<HashMap<ObjectId, Vec<u8>>>,
+) -> Result<u64> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    type Dest = (PathBuf, u32, Option<SystemTime>);
+    let raw_chunk = |id: &ObjectId, m: &HashMap<ObjectId, Vec<u8>>| -> Result<Vec<u8>> {
+        match decode_and_verify_blob_frame(id, m.get(id).ok_or_else(|| anyhow!("missing {id}"))?)? {
+            DecodedBlobFrame::Raw(b) => Ok(b),
+            _ => bail!("nested chunk {id}"),
+        }
+    };
+    let write_dests = |dests: &[Dest], write_body: &dyn Fn(&mut [fs::File]) -> Result<()>| -> Result<()> {
+        for group in dests.chunks(16) {
+            let mut files: Vec<_> = group.iter().map(|(p, _, _)| Ok(fs::File::create(p)?)).collect::<Result<_>>()?;
+            write_body(&mut files)?;
+            for ((_, mode, mtime), f) in group.iter().zip(files) {
+                #[cfg(unix)]
+                let _ = f.set_permissions(fs::Permissions::from_mode(if *mode != 0 { *mode & 0o777 } else { 0o644 }));
+                if let Some(t) = mtime {
+                    crate::fsutil::set_mtime(&f, *t)?;
+                }
+            }
+        }
+        Ok(())
+    };
+    let (mut dirs, mut symlinks, mut by_id, mut wave) =
+        (Vec::new(), Vec::new(), HashMap::<ObjectId, Vec<Dest>>::new(), vec![(*tree_id, dst.to_path_buf())]);
+    while !wave.is_empty() {
+        let frames = load_frames(&wave.iter().map(|(id, _)| *id).collect::<Vec<_>>())?;
+        for (tid, dir) in std::mem::take(&mut wave) {
+            fs::create_dir_all(&dir)?;
+            let raw = match decode_and_verify_blob_frame(&tid, frames.get(&tid).ok_or_else(|| anyhow!("missing {tid}"))?)? {
+                DecodedBlobFrame::Raw(b) => b,
+                DecodedBlobFrame::Chunked(m) => {
+                    let cf = load_frames(&m.chunks)?;
+                    let mut buf = Vec::with_capacity((m.total_len as usize).min(4 << 20));
+                    for c in &m.chunks {
+                        buf.extend_from_slice(&raw_chunk(c, &cf)?);
+                    }
+                    if buf.len() as u64 != m.total_len {
+                        bail!("tree {tid} length mismatch: manifest={}, actual={}", m.total_len, buf.len());
+                    }
+                    buf
+                }
+            };
+            for e in Tree::decode(&raw)?.entries.into_values() {
+                validate_single_segment_name(&e.name)?;
+                let p = dir.join(&e.name);
+                match e.kind {
+                    EntryKind::Dir => {
+                        if let Some(s) = e.object_id {
+                            if let Some(t) = e.modified()? {
+                                dirs.push((p.clone(), t));
+                            }
+                            wave.push((s, p));
+                        }
+                    }
+                    EntryKind::Symlink => {
+                        let m = e.modified()?;
+                        if let Some(t) = e.symlink_target {
+                            symlinks.push((p, t, m));
+                        }
+                    }
+                    _ => {
+                        if let Some(o) = e.object_id {
+                            by_id.entry(o).or_default().push((p, e.mode, e.modified()?));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (p, target, time) in symlinks {
+        if p.symlink_metadata().is_ok() {
+            let _ = fs::remove_file(&p);
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &p)?;
+        if let Some(t) = time {
+            crate::fsutil::set_link_mtime(&p, t)?;
+        }
+    }
+    let (written, unique) = (AtomicU64::new(0), by_id.keys().copied().collect::<Vec<_>>());
+    for rw in unique.chunks(2048) {
+        let rf = load_frames(rw)?;
+        let chunked: Vec<_> = rw
+            .par_iter()
+            .map(|&id| -> Result<_> {
+                match decode_and_verify_blob_frame(&id, rf.get(&id).ok_or_else(|| anyhow!("missing {id}"))?)? {
+                    DecodedBlobFrame::Raw(b) => {
+                        let ds = &by_id[&id];
+                        write_dests(ds, &|fs| fs.iter_mut().try_for_each(|f| Ok(f.write_all(&b)?)))?;
+                        written.fetch_add(b.len() as u64 * ds.len() as u64, Ordering::Relaxed);
+                        Ok(None)
+                    }
+                    DecodedBlobFrame::Chunked(m) => Ok(Some((id, m))),
+                }
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut i = 0;
+        while i < chunked.len() {
+            let (s, mut cnt) = (i, 0);
+            while i < chunked.len() && (i == s || cnt + chunked[i].1.chunks.len() <= 256) {
+                cnt += chunked[i].1.chunks.len();
+                i += 1;
+            }
+            let cf = load_frames(&chunked[s..i].iter().flat_map(|(_, m)| m.chunks.iter().copied()).collect::<Vec<_>>())?;
+            chunked[s..i].par_iter().try_for_each(|(fid, m)| -> Result<()> {
+                let ds = &by_id[fid];
+                write_dests(ds, &|fs| {
+                    for c in &m.chunks {
+                        let b = raw_chunk(c, &cf)?;
+                        for f in fs.iter_mut() {
+                            f.write_all(&b)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+                written.fetch_add(m.total_len * ds.len() as u64, Ordering::Relaxed);
+                Ok(())
+            })?;
+        }
+    }
+    for (p, t) in dirs.into_iter().rev() {
+        crate::fsutil::set_mtime(&fs::File::open(&p)?, t)?;
+    }
+    Ok(written.load(Ordering::Relaxed))
+}
+
+/// Encode a `RAW1` or `CHK1` object frame (`magic || raw_len_le || zstd(payload)`).
+pub fn encode_blob_frame(magic: &[u8; 4], payload: &[u8]) -> Result<Vec<u8>> {
+    let comp = zstd_compress(payload)?;
+    let mut frame = Vec::with_capacity(12 + comp.len());
+    frame.extend_from_slice(magic);
+    frame.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    frame.extend_from_slice(&comp);
+    Ok(frame)
+}
+
+pub fn zstd_compress(input: &[u8]) -> Result<Vec<u8>> {
+    cost::add(Cost::ObjectBytesTranscoded, input.len() as u64);
     let bound = zstd_safe::compress_bound(input.len());
     let mut dst = vec![0u8; bound];
     let n = zstd_safe::compress(&mut dst[..], input, ZSTD_LEVEL)
@@ -1971,7 +2229,32 @@ fn zstd_decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     let n = zstd_safe::decompress(&mut dst[..], input)
         .map_err(|code| anyhow!("zstd decompress failed: {}", zstd_safe::get_error_name(code)))?;
     dst.truncate(n);
+    cost::add(Cost::ObjectBytesTranscoded, n as u64);
     Ok(dst)
+}
+
+/// Decompress a zstd stream enforcing a hard upper bound on output bytes without trusting
+/// frame content-size headers (protects HTTP endpoints against decompression bombs).
+pub fn zstd_decompress_bounded(input: &[u8], max_len: usize) -> Result<Vec<u8>> {
+    let (mut dctx, mut ib, mut out, mut buf) =
+        (zstd_safe::DCtx::create(), zstd_safe::InBuffer::around(input), Vec::new(), vec![0u8; 64 * 1024]);
+    loop {
+        let mut ob = zstd_safe::OutBuffer::around(buf.as_mut_slice());
+        let hint = dctx.decompress_stream(&mut ob, &mut ib).map_err(|c| anyhow!("zstd: {}", zstd_safe::get_error_name(c)))?;
+        let p = ob.as_slice();
+        if out.len().saturating_add(p.len()) > max_len {
+            bail!("zstd body exceeds {max_len} bytes");
+        }
+        out.extend_from_slice(p);
+        if hint == 0 && ib.pos() == input.len() {
+            break;
+        }
+        if ib.pos() == input.len() && p.is_empty() {
+            bail!("truncated zstd frame");
+        }
+    }
+    cost::add(Cost::ObjectBytesTranscoded, out.len() as u64);
+    Ok(out)
 }
 
 #[cfg(test)]

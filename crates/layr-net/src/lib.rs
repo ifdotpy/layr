@@ -3,16 +3,21 @@
 //! `s3://`, `git://`), and priority-ordered `ReadThroughCascade` (ADR-0007, ADR-0008).
 
 pub mod cascade;
+pub mod fetch_warm;
 pub mod gc_coord;
+pub mod negotiate;
 pub mod pairing;
 pub mod peer;
 pub mod policy;
 pub mod protocol;
 pub mod remote;
 pub mod s3_sigv4;
+pub mod transfer;
 mod util;
+pub mod wire;
 
 pub use cascade::{CascadeStats, PeerActionCache, ReadThroughCascade};
+pub use fetch_warm::{StreamWarmReport, stream_fetch_and_warm_cache};
 pub use gc_coord::GcCoordinator;
 pub use pairing::{
     ConsumedPairGrant, DEFAULT_PAIR_TTL_SECS, PairGrantedLayer, PairOutcome, PairRequest, PairResponse, PeerPairState,
@@ -35,12 +40,12 @@ pub use protocol::{
     build_http_client_with_timeout, build_http_client_with_timeouts, read_project_meta_snapshot, validate_raw_blob_frame,
 };
 pub use remote::{
-    GitLayerSyncReport, LazyCloneReport, PullOutcome, RemoteTransport, S3Store, StreamWarmReport, SyncReport,
-    compute_allowed_layers, effective_remotes, lazy_clone_project, prune_meta_snapshot_caches, push_snapshot_digest,
-    resolve_remote_policy, stream_fetch_and_warm_cache, sync_fetch, sync_pull, sync_pull_git_layers, sync_pull_if_changed,
-    sync_push, sync_push_git_layers, sync_push_git_layers_with_expect, sync_push_layers, sync_push_tags, sync_push_with_expect,
-    sync_push_with_options,
+    GitLayerSyncReport, LazyCloneReport, PullOutcome, RemoteTransport, S3Store, SyncReport, compute_allowed_layers,
+    effective_remotes, lazy_clone_project, prune_meta_snapshot_caches, push_snapshot_digest, resolve_remote_policy, sync_fetch,
+    sync_pull, sync_pull_git_layers, sync_pull_if_changed, sync_push, sync_push_git_layers, sync_push_git_layers_with_expect,
+    sync_push_layers, sync_push_tags, sync_push_with_expect, sync_push_with_options,
 };
+pub use transfer::push_tree_closure_to_peer;
 
 #[cfg(test)]
 mod tests {
@@ -439,11 +444,11 @@ mod tests {
             .unwrap();
         repo_b.set_ref("private", "refs/heads/private", &priv_c2.oid, false).unwrap();
 
-        // Push Host B -> Host A and verify DELTA transfer (already-present objects skipped via /v2/objects/has!)
+        // Push Host B -> Host A and verify DELTA transfer (already-present objects skipped via v2.2 common + zip-diff!)
         let push_rep = sync_push(&repo_b, "studio-1", None).unwrap();
-        assert!(push_rep.skipped_existing_objects >= 6, "expected delta transfer to skip existing objects, got {:?}", push_rep);
-        assert!(push_rep.transferred_git >= 3); // new commit, tree, blob (not hello.txt!)
-        assert!(push_rep.transferred_blobs >= 3);
+        assert!(push_rep.skipped_existing_objects >= 5, "expected delta transfer to skip existing objects, got {:?}", push_rep);
+        assert_eq!(push_rep.transferred_git, 3); // new commit, tree, from_b.txt (NOT hello.txt!)
+        assert_eq!(push_rep.transferred_blobs, 3); // new private commit, tree, .env.prod
 
         // Second identical push transfers ZERO objects!
         let push_rep_2 = sync_push(&repo_b, "studio-1", None).unwrap();
@@ -1580,6 +1585,7 @@ mod tests {
             action_cache: vec![],
             changes: vec![],
             attachments: vec![],
+            common: vec![],
         };
         prune_meta_snapshot_caches(&mut snap, 1);
         assert_eq!(snap.cache_entries.len(), 2);
@@ -2271,12 +2277,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn meta_snapshot_is_lean_without_action_cache_and_supports_since_ts() {
+    async fn meta_snapshot_is_lean_without_action_cache_and_supports_have_negotiation() {
         let home_srv = tmp_dir("meta-lean-srv");
         let repo_srv = Repo::init(&home_srv, "proj").unwrap();
         let main_dir = PathBuf::from(repo_srv.get_line("main").unwrap().unwrap().path);
         fs::write(main_dir.join("hello.txt"), b"hi\n").unwrap();
-        commit_layer(&repo_srv, "main", "init", None);
+        let c1 = commit_layer(&repo_srv, "main", "init", None)[0].oid.clone();
         // Insert a compiler action_cache row: it must NOT bloat full ProjectMetaSnapshot JSON.
         let dummy_oid = repo_srv.pool.put_blob(b"dummy-o").unwrap();
         repo_srv
@@ -2296,9 +2302,15 @@ mod tests {
         let snap_full = client.get_project_meta("proj", None, true).await.unwrap();
         assert!(snap_full.action_cache.is_empty(), "ProjectMetaSnapshot must exclude action_cache rows to keep push/pull lean");
         assert!(!snap_full.commits.is_empty());
+        assert!(client.is_v22(), "server must advertise x-layr-proto: 2.2");
 
-        let snap_future = client.get_project_meta_since("proj", None, true, Some(4_000_000_000)).await.unwrap();
-        assert!(snap_future.commits.is_empty(), "since_ts cursor must filter out older commits");
+        let MetaFetch::Changed { snapshot: snap_have, .. } =
+            client.get_project_meta_with_have("proj", None, true, None, std::slice::from_ref(&c1)).await.unwrap()
+        else {
+            panic!("expected Changed snapshot");
+        };
+        assert!(snap_have.commits.is_empty(), "have=<tip> must omit already-known commit ancestry");
+        assert_eq!(snap_have.common, vec![c1]);
         repo_srv.create_private_layer("team%41", vec![".env*".into()]).unwrap();
         let snap_pct = client.get_project_meta("proj", Some(&["team%41".into()]), false).await.unwrap();
         assert_eq!(snap_pct.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), vec!["team%41"]);
@@ -3549,7 +3561,7 @@ mod tests {
             .unwrap();
         rotate_private_layer_key(&repo_r36, "private").unwrap();
         let mut snap_after_rot = read_project_meta_snapshot(&repo_r36, None, false).unwrap();
-        protocol::prune_unreachable_encrypted_commits(&mut snap_after_rot);
+        negotiate::prune_unreachable_encrypted_commits(&mut snap_after_rot);
         let err_owner = remote::prepare_push_snapshot(&repo_r36, "s3", None, &mut snap_after_rot).unwrap_err().to_string();
         assert!(
             err_owner.contains("retired/stale key"),
@@ -3567,7 +3579,7 @@ mod tests {
             snap_amended.commits.iter().filter(|c| c.layer == "private").count() >= 2,
             "GET /meta snapshot must remain complete for servers"
         );
-        protocol::prune_unreachable_encrypted_commits(&mut snap_amended);
+        negotiate::prune_unreachable_encrypted_commits(&mut snap_amended);
         assert_eq!(
             snap_amended.commits.iter().filter(|c| c.layer == "private").count(),
             1,
@@ -4436,5 +4448,839 @@ mod tests {
         assert_eq!(repo_b.resolve_exact_rev(None, "main", "v1.0").unwrap(), c[0].oid);
         server2.shutdown();
         server.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v22_client_downgrades_gracefully_against_legacy_v20_peer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tmp_dir("v20-downgrade");
+        let pool = ObjectPool::open(dir.join("pool")).unwrap();
+        let b1 = pool.put_blob(b"hello-v20-blob").unwrap();
+        let b1_frame = pool.get_blob_raw_frame(&b1).unwrap();
+        let g1 = pool.put_git_object(GitObjKind::Blob, b"hello-v20-git").unwrap();
+        let g1_raw = pool.get_git_raw(&g1).unwrap();
+        let action_payload = b"compiled-object-bytes";
+        let action_oid = ObjectPool::blob_object_id(action_payload).unwrap();
+
+        let (has_json, bg_json, bp_v20, act_put_raw) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let (hj, bgj, bpv, apr) = (has_json.clone(), bg_json.clone(), bp_v20.clone(), act_put_raw.clone());
+        let (b1_f, g1_r) = (b1_frame.clone(), g1_raw.clone());
+        let peer = remote::mock_peer(move |req, body| match req {
+            "POST /v2/objects/has" => {
+                if body.starts_with(protocol::IDS_MAGIC) {
+                    return (415, b"unsupported media type".to_vec());
+                }
+                hj.fetch_add(1, Ordering::Relaxed);
+                let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+                (
+                    200,
+                    serde_json::json!({ "have_blobs": v["blobs"], "missing_blobs": [], "have_git": [], "missing_git": v["git"] })
+                        .to_string()
+                        .into_bytes(),
+                )
+            }
+            "POST /v2/objects/batch-get" => {
+                if body.starts_with(protocol::IDS_MAGIC) {
+                    return (415, b"unsupported media type".to_vec());
+                }
+                bgj.fetch_add(1, Ordering::Relaxed);
+                let wire = protocol::encode_batch_frames(&[
+                    (protocol::BATCH_KIND_BLOB, b1.to_hex(), b1_f.clone()),
+                    (protocol::BATCH_KIND_GIT, g1.to_hex(), g1_r.clone()),
+                ]);
+                (200, wire)
+            }
+            "POST /v2/objects/batch-put" => {
+                let Ok(frames) = protocol::decode_batch_frames(body) else { return (415, b"no zstd".to_vec()) };
+                if frames.iter().any(|(k, ..)| *k == protocol::BATCH_KIND_GIT_RAW) {
+                    return (400, b"unknown kind 3".to_vec());
+                }
+                bpv.fetch_add(1, Ordering::Relaxed);
+                (200, b"{\"stored_blobs\":1,\"stored_git\":1,\"skipped\":0}".to_vec())
+            }
+            r if r.starts_with("PUT /v2/projects/demo/action/") => {
+                if body.starts_with(protocol::BATCH_MAGIC) {
+                    return (415, b"no action bundle".to_vec());
+                }
+                apr.fetch_add(1, Ordering::Relaxed);
+                (200, b"{\"stored\":true}".to_vec())
+            }
+            _ => (404, Vec::new()),
+        });
+
+        // Probe `/has` against a v2.0 peer (no `x-layr-proto` header): succeeds via JSON.
+        let (mb, mg, held) = peer.has_objects_missing(&[b1], &[g1]).await.unwrap();
+        assert_eq!((mb, mg, held), (vec![], vec![g1], 1));
+        assert!(!peer.is_v22());
+        assert_eq!(has_json.load(Ordering::Relaxed), 1);
+
+        // `batch_get` uses JSON and decodes Kind-1/Kind-2 frames.
+        let (frames, absent) = peer.batch_get(&[b1], &[g1]).await.unwrap().unwrap();
+        assert!(absent.is_empty() && frames.len() == 2);
+        assert_eq!(bg_json.load(Ordering::Relaxed), 1);
+
+        // `batch_put` with Kind-3 returns `Ok(false)` on 400 (triggering single/v2.0 fallback),
+        // while Kind-1/2 succeeds cleanly.
+        assert!(!peer.batch_put(&[(protocol::BATCH_KIND_GIT_RAW, g1.to_hex(), vec![3, b'x'])]).await.unwrap());
+        assert!(
+            peer.batch_put(&[
+                (protocol::BATCH_KIND_BLOB, b1.to_hex(), b1_frame),
+                (protocol::BATCH_KIND_GIT, g1.to_hex(), g1_raw)
+            ])
+            .await
+            .unwrap()
+        );
+        assert_eq!(bp_v20.load(Ordering::Relaxed), 1);
+
+        // `put_action` succeeds via raw body against v2.0 server.
+        peer.put_action("demo", "cc:test", &action_oid, action_payload).await.unwrap();
+        assert_eq!(act_put_raw.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_v20_client_interoperates_with_v22_peer_server() {
+        let srv = init_named_home("v20-cli-srv", "srv");
+        let cli = init_named_home("v20-cli-a", "a");
+        let repo_srv = Repo::init(&srv, "demo").unwrap();
+        let main_srv = PathBuf::from(repo_srv.get_line("main").unwrap().unwrap().path);
+        fs::write(main_srv.join("f.txt"), "hello-from-v22\n").unwrap();
+        commit_layer(&repo_srv, "main", "init", None);
+        let blob_id = repo_srv.pool.put_blob(b"legacy-v20-blob").unwrap();
+        let (server, _) = bind_and_pair(&srv, &cli, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        let cli_cfg = GlobalConfig::load_or_init(&cli).unwrap();
+        let http = build_http_client().unwrap();
+
+        // Helper sending raw signed v2.0 requests (no Accept-Encoding: zstd, no LID1, no LBP1 Accept).
+        let send_v20 = |method: &str, path: &str, body: Vec<u8>, ct: Option<&str>, extra: &[(&str, &str)]| {
+            let auth = sign_request(&cli_cfg.peer, method, path, &body).unwrap();
+            let url = format!("{}{path}", server.http_url());
+            let mut req = http
+                .request(method.parse().unwrap(), url)
+                .header(HEADER_PEER, auth.peer_id)
+                .header(HEADER_TS, auth.ts)
+                .header(HEADER_SIG, auth.sig);
+            if let Some(c) = ct {
+                req = req.header("content-type", c);
+            }
+            for (k, v) in extra {
+                req = req.header(*k, *v);
+            }
+            req.body(body).send()
+        };
+
+        // 1. JSON /objects/has
+        let has_body = serde_json::to_vec(&ObjectsHasRequest { blobs: vec![blob_id.to_hex()], git: vec![] }).unwrap();
+        let r_has = send_v20("POST", "/v2/objects/has", has_body, Some("application/json"), &[]).await.unwrap();
+        assert_eq!(r_has.status(), reqwest::StatusCode::OK);
+        assert_eq!(r_has.headers().get(protocol::HEADER_PROTO).unwrap(), protocol::PROTO_VERSION);
+        let has_json: ObjectsHasResponse = r_has.json().await.unwrap();
+        assert_eq!(has_json.have_blobs, vec![blob_id.to_hex()]);
+
+        // 2. JSON /objects/batch-get -> Kind-1/2 LBP1 without zstd
+        let bg_body = serde_json::to_vec(&ObjectsHasRequest { blobs: vec![blob_id.to_hex()], git: vec![] }).unwrap();
+        let r_bg = send_v20("POST", "/v2/objects/batch-get", bg_body, Some("application/json"), &[]).await.unwrap();
+        assert_eq!(r_bg.status(), reqwest::StatusCode::OK);
+        assert!(r_bg.headers().get("content-encoding").is_none());
+        let frames = protocol::decode_batch_frames(&r_bg.bytes().await.unwrap()).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].0, protocol::BATCH_KIND_BLOB);
+
+        // 3. Raw v2.0 PUT & GET /action/{key}
+        let act_data = b"legacy-action-payload";
+        let act_oid = ObjectPool::blob_object_id(act_data).unwrap();
+        let act_hex = act_oid.to_hex();
+        let r_put = send_v20(
+            "PUT",
+            "/v2/projects/demo/action/cc:v20",
+            act_data.to_vec(),
+            Some("application/octet-stream"),
+            &[(protocol::HEADER_OBJECT_ID, &act_hex)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_put.status(), reqwest::StatusCode::OK);
+        let r_get = send_v20("GET", "/v2/projects/demo/action/cc:v20", vec![], None, &[]).await.unwrap();
+        assert_eq!(r_get.status(), reqwest::StatusCode::OK);
+        assert_eq!(r_get.headers().get("content-type").unwrap(), "application/octet-stream");
+        assert_eq!(r_get.bytes().await.unwrap().as_ref(), act_data);
+
+        // 4. Plain v2.0 GET /meta without `have` or `Accept-Encoding: zstd`
+        let r_meta = send_v20("GET", "/v2/projects/demo/meta?include_caches=1", vec![], None, &[]).await.unwrap();
+        assert_eq!(r_meta.status(), reqwest::StatusCode::OK);
+        assert!(r_meta.headers().get("content-encoding").is_none());
+        let snap: ProjectMetaSnapshot = r_meta.json().await.unwrap();
+        assert_eq!(snap.commits.len(), 1);
+        server.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v22_security_and_wire_edge_cases() {
+        use layr_objects::ObjectId;
+        let srv = init_named_home("v22-sec-srv", "srv");
+        let cli = init_named_home("v22-sec-cli", "cli");
+        let (server, _) = bind_and_pair(&srv, &cli, None, None, vec!["*".into()]).await;
+        let cli_cfg = GlobalConfig::load_or_init(&cli).unwrap();
+        let http = build_http_client().unwrap();
+
+        // Bug 3: Forged `raw_len > 64 MiB` inside LBP1 batch-put is rejected with 400 pre-allocation.
+        let mut bad_frame = Vec::from(&b"RAW1"[..]);
+        bad_frame.extend_from_slice(&(protocol::MAX_NETWORK_FRAME_RAW_LEN + 1).to_le_bytes());
+        bad_frame.extend_from_slice(&[0u8; 16]);
+        let bad_wire = protocol::encode_batch_frames(&[(protocol::BATCH_KIND_BLOB, ObjectId::ZERO.to_hex(), bad_frame)]);
+        let auth = sign_request(&cli_cfg.peer, "POST", "/v2/objects/batch-put", &bad_wire).unwrap();
+        let r_bad = http
+            .post(format!("{}/v2/objects/batch-put", server.http_url()))
+            .header(HEADER_PEER, auth.peer_id)
+            .header(HEADER_TS, auth.ts)
+            .header(HEADER_SIG, auth.sig)
+            .header("content-type", protocol::BATCH_MEDIA_TYPE)
+            .body(bad_wire)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // Bug 4a: Unknown peer rejected with 401 before body read.
+        let r_unk = http
+            .post(format!("{}/v2/objects/has", server.http_url()))
+            .header(HEADER_PEER, "unknown-peer-id")
+            .body(b"{}".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_unk.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Bug 4b: Oversized `/v2/pair` body (> 64 KiB) rejected with 413 Payload Too Large.
+        let r_big_pair = http.post(format!("{}/v2/pair", server.http_url())).body(vec![b'a'; 70 * 1024]).send().await.unwrap();
+        assert_eq!(r_big_pair.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Bug 6: `Tree::decode` rejects path traversal and multi-segment names.
+        let mut bad_tree = layr_objects::Tree::default();
+        bad_tree.entries.insert(
+            "../evil".into(),
+            layr_objects::TreeEntry {
+                name: "../evil".into(),
+                kind: layr_objects::EntryKind::File,
+                mode: 0o644,
+                size: 0,
+                mtime: 0,
+                mtime_nsec: 0,
+                epoch_mtime: false,
+                object_id: Some(ObjectId::ZERO),
+                git_oid: None,
+                symlink_target: None,
+            },
+        );
+        assert!(layr_objects::Tree::decode(&bad_tree.encode().unwrap()).is_err());
+
+        // Bug 2: Corrupt read-through blob frame is rejected BEFORE disk write, and private blobs keep 0600.
+        let dir = tmp_dir("v22-bug2");
+        let src_pool = ObjectPool::open(dir.join("src")).unwrap();
+        let dst_pool = ObjectPool::open(dir.join("dst")).unwrap();
+        let key = layr_objects::LayerKey::generate();
+        let priv_id = src_pool.put_private_object(&key, "sec", "blob", b"top-secret").unwrap();
+        let good_frame = src_pool.get_blob_raw_frame(&priv_id).unwrap();
+        let bad_id = ObjectId::hash_tagged(b"RAW1", b"corrupt-target");
+        let mut corrupted = good_frame.clone();
+        *corrupted.last_mut().unwrap() ^= 0xFF;
+
+        struct TestFetcher(ObjectId, Vec<u8>, ObjectId, Vec<u8>);
+        impl layr_objects::ReadThroughFetcher for TestFetcher {
+            fn fetch_blob(&self, id: &ObjectId) -> anyhow::Result<Option<Vec<u8>>> {
+                if *id == self.0 {
+                    Ok(Some(self.1.clone()))
+                } else if *id == self.2 {
+                    Ok(Some(self.3.clone()))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn fetch_git(&self, _: &layr_objects::GitOid) -> anyhow::Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+        }
+        let wired = dst_pool.with_fetcher(Arc::new(TestFetcher(priv_id, good_frame, bad_id, corrupted)));
+        assert!(wired.get_blob(&bad_id).is_err());
+        assert!(!wired.blob_path(&bad_id).exists(), "corrupt read-through frame must never be written to disk");
+        assert_eq!(wired.get_private_object(&key, "sec", "blob", &priv_id).unwrap(), b"top-secret");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(wired.blob_path(&priv_id)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "private read-through blob must preserve 0600 mode");
+        }
+        server.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v22_incremental_cursor_invalidation_chunked_cache_and_409_recovery() {
+        let srv = init_named_home("v22-cur-srv", "srv");
+        let cli_a = init_named_home("v22-cur-a", "a");
+        let cli_b = init_named_home("v22-cur-b", "b");
+        let repo_a = Repo::init(&cli_a, "demo").unwrap();
+        let main_a = PathBuf::from(repo_a.get_line("main").unwrap().unwrap().path);
+        fs::write(main_a.join("f.txt"), "v1\n").unwrap();
+        let c1 = commit_layer(&repo_a, "main", "c1", None)[0].oid.clone();
+
+        // Save a >1 MiB chunked build-cache tree on A (exercises Bug 1 + FastCDC).
+        let cache_src = tmp_dir("v22-cur-cache");
+        let mut big = vec![0u8; 1_500_000];
+        blake3::Hasher::new().update(b"big-cache-payload").finalize_xof().fill(&mut big);
+        fs::write(cache_src.join("big.rlib"), &big).unwrap();
+        let (tree_id, bytes) = repo_a.pool.ingest_dir_as_cache_tree(&cache_src).unwrap();
+        repo_a.db.write(|tx| {
+            tx.execute(
+                "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at) VALUES(?1,'cargo','linux','x86_64','rustc',?2,0,?3,100,100)",
+                rusqlite::params![c1, tree_id.to_hex(), bytes as i64],
+            )?;
+            Ok(())
+        }).unwrap();
+
+        let (server, _) = bind_and_pair(&srv, &cli_a, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        sync_push(&repo_a, "srv", Some(true)).unwrap();
+
+        let (server2, _) = bind_and_pair(&srv, &cli_b, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        let repo_b = Repo::init(&cli_b, "demo").unwrap();
+        // Pull metadata only (on-demand caches) -> saves cursor.
+        let r1 = sync_pull(&repo_b, "srv", Some(false)).unwrap();
+        assert!(r1.synced_commits >= 1);
+        // Idle pull hits 304 Not Modified -> 0 commits, 0 objects!
+        let r_idle = sync_pull(&repo_b, "srv", Some(false)).unwrap();
+        assert_eq!((r_idle.synced_commits, r_idle.transferred_blobs, r_idle.transferred_git), (0, 0, 0));
+
+        // Switching to `--caches` (`Some(true)`) invalidates cursor & pulls ALL >1 MiB chunks (Bug 1!).
+        let r_caches = sync_pull(&repo_b, "srv", Some(true)).unwrap();
+        assert!(r_caches.transferred_blobs >= 3, "expected tree + manifest + FastCDC chunks, got {r_caches:?}");
+        let restored = tmp_dir("v22-cur-restore");
+        repo_b.pool.checkout_cache_tree(&tree_id, &restored).unwrap();
+        assert_eq!(fs::read(restored.join("big.rlib")).unwrap(), big);
+
+        // Delta push 409 recovery: make c2 on A, wipe server refs/objects so c1 is unreachable,
+        // push must recover automatically from 409 with a full push!
+        fs::write(main_a.join("f.txt"), "v2\n").unwrap();
+        let c2 = commit_layer(&repo_a, "main", "c2", None)[0].oid.clone();
+        // Test the server 409 guard directly via `check_push_parents_reachable` + real HTTP 409 -> retry.
+        let srv_repo = Repo::open(&srv, "demo").unwrap();
+        // Keep c1 in commits table only as an orphan (delete ref) so GET /meta sees no ref -> common=[],
+        // and explicitly test 409 by sending a delta push whose parent is missing from server refs!
+        let cli_a_cfg = GlobalConfig::load_or_init(&cli_a).unwrap();
+        let client_a = PeerClient::new(server.http_url(), cli_a_cfg.peer).unwrap();
+        let full_snap = read_project_meta_snapshot(&repo_a, None, false).unwrap();
+        let mut delta_only = ProjectPushRequest {
+            commits: full_snap.commits.into_iter().filter(|c| c.oid == c2).collect(),
+            refs: full_snap.refs,
+            delta: true,
+            ..Default::default()
+        };
+        // Delete c1 from server refs so c1 is unreachable on server -> 409 Conflict!
+        srv_repo
+            .db
+            .write(|tx| {
+                tx.execute("DELETE FROM refs", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let err = client_a.push_project_meta("demo", &delta_only).await.unwrap_err().to_string();
+        assert!(err.contains("409") && err.contains("delta push parent commit"), "expected 409 parent error, got: {err}");
+        // Full push recovers cleanly!
+        delta_only.commits = read_project_meta_snapshot(&repo_a, None, false).unwrap().commits;
+        let rep = sync_push(&repo_a, "srv", Some(false)).unwrap();
+        assert_eq!(rep.pushed_ref_oids.get("refs/heads/main").map(String::as_str), Some(c2.as_str()));
+        server2.shutdown();
+        server.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v22_action_bundle_and_s3_conditional_merge_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let srv = init_named_home("v22-act-srv", "srv");
+        let cli = init_named_home("v22-act-cli", "cli");
+        let _ = Repo::init(&srv, "demo").unwrap();
+        let (server, _) = bind_and_pair(&srv, &cli, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        let cli_cfg = GlobalConfig::load_or_init(&cli).unwrap();
+        let client = PeerClient::new(server.http_url(), cli_cfg.peer).unwrap();
+        // Learn v2.2 via /health.
+        let _ = client.health().await.unwrap();
+        assert!(client.is_v22());
+        // Action PUT + GET for >1 MiB chunked payload via LBP1 bundle.
+        let mut big_action = vec![0u8; 1_200_000];
+        blake3::Hasher::new().update(b"layr-cc-big").finalize_xof().fill(&mut big_action);
+        let oid = ObjectPool::blob_object_id(&big_action).unwrap();
+        client.put_action("demo", "cc:big", &oid, &big_action).await.unwrap();
+        let (got_oid, got_bytes) = client.get_action("demo", "cc:big").await.unwrap().unwrap();
+        assert_eq!(got_oid, oid);
+        assert_eq!(got_bytes, big_action);
+        server.shutdown();
+
+        // S3 conditional PUT (If-Match -> 412 -> retry succeeds on 2nd attempt).
+        let puts = Arc::new(AtomicUsize::new(0));
+        let p_c = puts.clone();
+        let state_meta = Arc::new(std::sync::Mutex::new((
+            serde_json::to_vec(&ProjectMetaSnapshot { project: "s3p".into(), ..Default::default() }).unwrap(),
+            "\"etag-v1\"".to_string(),
+        )));
+        let sm = state_meta.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                let (p_c, sm) = (p_c.clone(), sm.clone());
+                tokio::spawn(async move {
+                    use http_body_util::{BodyExt, Full};
+                    let svc = hyper::service::service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                        let (p_c, sm) = (p_c.clone(), sm.clone());
+                        async move {
+                            let m = req.method().clone();
+                            let path = req.uri().path().to_string();
+                            let if_match = req.headers().get("if-match").and_then(|v| v.to_str().ok()).map(str::to_string);
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let mut resp = http::Response::new(Full::new(bytes::Bytes::new()));
+                            if path.ends_with("/meta.json") {
+                                if m == http::Method::GET {
+                                    let (b, et) = sm.lock().unwrap().clone();
+                                    resp.headers_mut().insert("etag", et.parse().unwrap());
+                                    *resp.body_mut() = Full::new(bytes::Bytes::from(b));
+                                } else if m == http::Method::PUT {
+                                    let n = p_c.fetch_add(1, Ordering::Relaxed);
+                                    if n == 0 {
+                                        *resp.status_mut() = http::StatusCode::PRECONDITION_FAILED;
+                                        sm.lock().unwrap().1 = "\"etag-v2\"".into();
+                                    } else {
+                                        assert_eq!(if_match.as_deref(), Some("\"etag-v2\""));
+                                        sm.lock().unwrap().0 = body.to_vec();
+                                    }
+                                }
+                            } else if m == http::Method::HEAD {
+                                *resp.status_mut() = http::StatusCode::NOT_FOUND;
+                            }
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let _ = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        let cli_s3 = init_named_home("v22-s3-cas", "s3cli");
+        let repo = Repo::init(&cli_s3, "s3p").unwrap();
+        let main = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        fs::write(main.join("x.txt"), "cas\n").unwrap();
+        commit_layer(&repo, "main", "cas", None);
+        let mut cfg = GlobalConfig::load_or_init(&cli_s3).unwrap();
+        cfg.remotes.insert(
+            "bkt".into(),
+            RemotePolicyConfig {
+                url: format!("s3://testbkt?endpoint=http://{addr}"),
+                priority: 1,
+                caches: CacheSyncPolicy::Never,
+                layers: vec!["main".into()],
+                peer_id: None,
+                auth_token: Some("tok".into()),
+                sync: SyncMode::Manual,
+            },
+        );
+        cfg.save(&cli_s3).unwrap();
+        sync_push(&repo, "bkt", Some(false)).unwrap();
+        assert_eq!(puts.load(Ordering::Relaxed), 2, "expected 412 conflict followed by retry with updated ETag");
+        mock.abort();
+    }
+
+    fn rr_line(repo: &Repo) -> PathBuf {
+        PathBuf::from(repo.get_line("main").unwrap().unwrap().path)
+    }
+    fn rr_attach(repo: &Repo, target: &str, blobs: Vec<String>) {
+        let peer = &repo.global_cfg.peer;
+        let payload = serde_json::json!({"state":"approve"});
+        let msg = Repo::canonical_attachment_sign_bytes("commit", target, "approval", &peer.id, &payload, &blobs, 1000).unwrap();
+        let sig = peer.sign_bytes(&msg).unwrap();
+        repo.db
+            .write(|tx| {
+                layr_core::db::insert_attachment_ignore_tx(
+                    tx,
+                    "att-1",
+                    "commit",
+                    target,
+                    "approval",
+                    &peer.id,
+                    &sig,
+                    &payload.to_string(),
+                    &serde_json::to_string(&blobs).unwrap(),
+                    1000,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    fn rr_count(repo: &Repo, sql: &str) -> i64 {
+        repo.db.read(|c| Ok(c.query_row(sql, [], |r| r.get(0))?)).unwrap()
+    }
+    fn rr_cache(repo: &Repo, commit: &str, name: &str, seed: &str, used: i64) -> layr_objects::ObjectId {
+        let src = tmp_dir("rr-cache");
+        fs::write(src.join("a.bin"), format!("payload-{seed}")).unwrap();
+        let (tree, bytes) = repo.pool.ingest_dir_as_cache_tree(&src).unwrap();
+        repo.db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at) VALUES(?1,?2,'linux','x86_64','rustc',?3,0,?4,100,?5)",
+                    rusqlite::params![commit, name, tree.to_hex(), bytes as i64, used],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        tree
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v22_push_after_private_key_rotation_succeeds() {
+        let (srv, a) = (init_named_home("rr1s", "srv"), init_named_home("rr1a", "a"));
+        let repo_a = Repo::init(&a, "demo").unwrap();
+        repo_a.create_private_layer("private", vec![".env*".into()]).unwrap();
+        let m = rr_line(&repo_a);
+        fs::write(m.join("f.txt"), "1\n").unwrap();
+        fs::write(m.join(".env.prod"), "S=1\n").unwrap();
+        commit_layer(&repo_a, "main", "pub", Some("main"));
+        commit_layer(&repo_a, "main", "sec", Some("private"));
+        let (server, _) = bind_and_pair(&srv, &a, Some("demo"), Some("demo"), vec!["*".into(), "private".into()]).await;
+        sync_push(&repo_a, "srv", Some(false)).unwrap();
+        rotate_private_layer_key(&repo_a, "private").unwrap();
+        fs::write(m.join("f.txt"), "2\n").unwrap();
+        commit_layer(&repo_a, "main", "pub2", Some("main"));
+        let r = sync_push(&repo_a, "srv", Some(false));
+        server.shutdown();
+        r.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v22_new_approval_on_already_pulled_commit_is_retained() {
+        let (srv, a, b) = (init_named_home("rr2s", "srv"), init_named_home("rr2a", "a"), init_named_home("rr2b", "b"));
+        let repo_a = Repo::init(&a, "demo").unwrap();
+        fs::write(rr_line(&repo_a).join("f.txt"), "1\n").unwrap();
+        let c1 = commit_layer(&repo_a, "main", "c1", None)[0].oid.clone();
+        let (s1, _) = bind_and_pair(&srv, &a, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        sync_push(&repo_a, "srv", Some(false)).unwrap();
+        let (s2, _) = bind_and_pair(&srv, &b, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        let repo_b = Repo::init(&b, "demo").unwrap();
+        sync_pull(&repo_b, "srv", Some(false)).unwrap();
+        sync_pull(&repo_b, "srv", Some(false)).unwrap();
+        rr_attach(&repo_a, &c1, vec![]);
+        sync_push(&repo_a, "srv", Some(false)).unwrap();
+        let on_srv = rr_count(&Repo::open(&srv, "demo").unwrap(), "SELECT count(*) FROM attachments");
+        let r = sync_pull(&repo_b, "srv", Some(false)).unwrap();
+        let on_b = rr_count(&repo_b, "SELECT count(*) FROM attachments");
+        s1.shutdown();
+        s2.shutdown();
+        assert_eq!((on_srv, on_b), (1, 1), "(server, client) attachments; {r:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v22_push_skips_missing_attachment_and_ondemand_cache_blobs() {
+        let (srv, a, b) = (init_named_home("rr3s", "srv"), init_named_home("rr3a", "a"), init_named_home("rr3b", "b"));
+        let repo_a = Repo::init(&a, "demo").unwrap();
+        fs::write(rr_line(&repo_a).join("f.txt"), "1\n").unwrap();
+        let c1 = commit_layer(&repo_a, "main", "c1", None)[0].oid.clone();
+        rr_attach(&repo_a, &c1, vec![layr_objects::ObjectId::hash_tagged(b"RAW1", b"never-held").to_hex()]);
+        rr_cache(&repo_a, &c1, "cargo", "x", 100);
+        let (s1, _) = bind_and_pair(&srv, &a, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        sync_push(&repo_a, "srv", Some(true)).unwrap();
+        let (s2, _) = bind_and_pair(&srv, &b, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        let mut cfg = GlobalConfig::load_or_init(&b).unwrap();
+        cfg.remotes.get_mut("srv").unwrap().caches = CacheSyncPolicy::OnDemand;
+        cfg.save(&b).unwrap();
+        let repo_b = Repo::init(&b, "demo").unwrap();
+        sync_pull(&repo_b, "srv", None).unwrap();
+        let r = sync_push(&repo_b, "srv", Some(true));
+        s1.shutdown();
+        s2.shutdown();
+        r.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v22_push_from_shallow_history_succeeds() {
+        let (srv, a) = (init_named_home("rr4s", "srv"), init_named_home("rr4a", "a"));
+        let repo_a = Repo::init(&a, "demo").unwrap();
+        let m = rr_line(&repo_a);
+        fs::write(m.join("f.txt"), "1\n").unwrap();
+        let absent = layr_objects::GitOid::from_hex("1111111111111111111111111111111111111111").unwrap();
+        let mut files = BTreeMap::new();
+        files.insert("f.txt".to_string(), layr_core::FlatFile { mode: 0o644, bytes: b"1\n".to_vec(), symlink: false, mtime: 1 });
+        let c = repo_a.create_main_commit(&files, vec![absent], "shallow tip", "x", "x@x", None, None).unwrap();
+        repo_a.set_ref("main", "refs/heads/main", &c.oid, false).unwrap();
+        let (s1, _) = bind_and_pair(&srv, &a, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        let r = sync_push(&repo_a, "srv", Some(false));
+        s1.shutdown();
+        r.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v22_incomplete_pull_heals_and_pruned_caches_rehydrate() {
+        let (srv, a, b) = (init_named_home("rr9s", "srv"), init_named_home("rr9a", "a"), init_named_home("rr9b", "b"));
+        let repo_s = Repo::init(&srv, "demo").unwrap();
+        fs::write(rr_line(&repo_s).join("f.txt"), "unique-rr9\n").unwrap();
+        let c1 = commit_layer(&repo_s, "main", "c1", None)[0].oid.clone();
+        rr_cache(&repo_s, &c1, "cargo", "x", 100);
+        let blob = layr_objects::git_codec::git_hash(GitObjKind::Blob, b"unique-rr9\n");
+        let p = repo_s.pool.git_path(&blob);
+        let hidden = p.with_extension("hidden");
+        fs::rename(&p, &hidden).unwrap();
+        let (s1, _) = bind_and_pair(&srv, &b, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        let repo_b = Repo::init(&b, "demo").unwrap();
+        sync_pull(&repo_b, "srv", Some(true)).unwrap();
+        assert!(!repo_b.pool.has_git(&blob));
+        fs::rename(&hidden, &p).unwrap();
+        sync_pull(&repo_b, "srv", Some(true)).unwrap();
+        assert!(repo_b.pool.has_git(&blob), "recovered blob must be fetched because incomplete pull did not save cursor");
+        // Local cache prune invalidates cursor so `pull --caches` restores entries.
+        repo_b
+            .db
+            .write(|tx| {
+                tx.execute("DELETE FROM cache_entries", [])?;
+                Ok(())
+            })
+            .unwrap();
+        sync_pull(&repo_b, "srv", Some(true)).unwrap();
+        assert_eq!(rr_count(&repo_b, "SELECT count(*) FROM cache_entries"), 1);
+        let _ = a;
+        s1.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v22_canonical_digest_stable_on_cache_reorder_and_public_get_rejects_body() {
+        let (srv, a) = (init_named_home("rr15s", "srv"), init_named_home("rr15a", "a"));
+        let repo = Repo::init(&a, "demo").unwrap();
+        fs::write(rr_line(&repo).join("f.txt"), "1\n").unwrap();
+        let c1 = commit_layer(&repo, "main", "c1", None)[0].oid.clone();
+        rr_cache(&repo, &c1, "cargo", "x", 100);
+        rr_cache(&repo, &c1, "node", "y", 200);
+        let (s1, _) = bind_and_pair(&srv, &a, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        let mut cfg = GlobalConfig::load_or_init(&a).unwrap();
+        cfg.remotes.get_mut("srv").unwrap().caches = CacheSyncPolicy::Auto;
+        cfg.save(&a).unwrap();
+        let repo = Repo::open(&a, "demo").unwrap();
+        let d1 = push_snapshot_digest(&repo, "srv", &Default::default()).unwrap();
+        repo.db
+            .write(|tx| {
+                tx.execute("UPDATE cache_entries SET last_used_at=300 WHERE cache_name='cargo'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let d2 = push_snapshot_digest(&repo, "srv", &Default::default()).unwrap();
+        assert_eq!(d1, d2, "digest must stay invariant to last_used_at reorder");
+        let http = build_http_client().unwrap();
+        let r = http.get(format!("{}/v2/health", s1.http_url())).body(vec![0u8; 4096]).send().await.unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+        s1.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v22_push_incompressible_git_blob_over_128_mib() {
+        let (srv, a) = (init_named_home("rr13bs", "srv"), init_named_home("rr13ba", "a"));
+        let repo_a = Repo::init(&a, "demo").unwrap();
+        let mut big = vec![0u8; 130 << 20];
+        blake3::Hasher::new().update(b"rr13b").finalize_xof().fill(&mut big);
+        fs::write(rr_line(&repo_a).join("big.bin"), &big).unwrap();
+        commit_layer(&repo_a, "main", "c1", None);
+        let (s1, _) = bind_and_pair(&srv, &a, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        let r = sync_push(&repo_a, "srv", Some(false));
+        s1.shutdown();
+        r.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v22_recheck_large_git_blob_pull_s3_409_submodules_streaming_and_delta_refs() {
+        // B1: Compressible Git blob >128 MiB next to small files pushes & pulls via single GET fallback.
+        let (srv, a, b) = (init_named_home("zz10s", "srv"), init_named_home("zz10a", "a"), init_named_home("zz10b", "b"));
+        let repo_a = Repo::init(&a, "demo").unwrap();
+        let line = rr_line(&repo_a);
+        fs::write(line.join("big.sql"), b"INSERT INTO t VALUES (1);\n".repeat((140 << 20) / 26)).unwrap();
+        for i in 0..6 {
+            fs::write(line.join(format!("small-{i}.txt")), format!("{i}\n")).unwrap();
+        }
+        commit_layer(&repo_a, "main", "c1", None);
+        let (s1, _) = bind_and_pair(&srv, &a, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        sync_push(&repo_a, "srv", Some(false)).unwrap();
+        let (s2, _) = bind_and_pair(&srv, &b, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        let repo_b = Repo::init(&b, "demo").unwrap();
+        sync_pull(&repo_b, "srv", Some(false)).unwrap();
+
+        // P2-2: Delta push with no commits whose ref targets a missing commit returns 409.
+        let c_a = PeerClient::new(s1.http_url(), GlobalConfig::load_or_init(&a).unwrap().peer).unwrap();
+        let mut rf = repo_a.get_ref("main", "refs/heads/main").unwrap().unwrap();
+        rf.name = "refs/heads/feat".into();
+        rf.target_oid = "2222222222222222222222222222222222222222".into();
+        let err = c_a
+            .push_project_meta("demo", &ProjectPushRequest { refs: vec![rf], delta: true, ..Default::default() })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("409"), "expected 409 on dangling delta ref, got: {err}");
+        s1.shutdown();
+        s2.shutdown();
+
+        // B5: Unconditional S3 PUT receiving 409 must return Err.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ep = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut s, _)) = l.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let t = RemoteTransport::S3 { bucket: "b".into(), prefix: "".into(), endpoint: Some(ep), local_dir: None };
+        let s3 = S3Store::from_transport(&t, Some("tok".into())).unwrap();
+        assert!(s3.put_bytes_async("objects/blobs/aa/aa", b"x".to_vec()).await.is_err());
+
+        // B3: Single-object fallback stores each blob on arrival instead of buffering the whole wave.
+        let home = init_named_home("zz4", "x");
+        let repo = Repo::init(&home, "demo").unwrap();
+        let keep = tmp_dir("zz4src");
+        let src = ObjectPool::open(keep.join("p")).unwrap();
+        let blobs: Vec<String> = (0..40u64)
+            .map(|i| {
+                let mut buf = vec![0u8; 32 * 1024];
+                blake3::Hasher::new().update(&i.to_le_bytes()).finalize_xof().fill(&mut buf);
+                src.put_blob(&buf).unwrap().to_hex()
+            })
+            .collect();
+        let (seen, stored_at_last) =
+            (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let (s, m, p, sp, ids) = (seen.clone(), stored_at_last.clone(), repo.pool.clone(), src.clone(), blobs.clone());
+        let peer = remote::mock_peer(move |req, _| {
+            let Some(h) = req.strip_prefix("GET /v2/objects/blob/") else { return (404, Vec::new()) };
+            if s.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == 40 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let cnt = ids.iter().filter(|h| p.has_blob(&layr_objects::ObjectId::from_hex(h).unwrap())).count();
+                m.store(cnt, std::sync::atomic::Ordering::SeqCst);
+            }
+            (200, sp.get_blob_raw_frame(&layr_objects::ObjectId::from_hex(h).unwrap()).unwrap())
+        });
+        let snap = ProjectMetaSnapshot {
+            project: "demo".into(),
+            attachments: vec![AttachmentRecord {
+                id: "a".into(),
+                target_kind: "commit".into(),
+                target_id: "c".into(),
+                kind: "k".into(),
+                author_peer: "p".into(),
+                signature: "s".into(),
+                payload_json: "{}".into(),
+                blobs,
+                created_at: 1,
+            }],
+            ..Default::default()
+        };
+        tokio::task::spawn_blocking(move || {
+            transfer::pull_missing_objects_parallel(&repo, &snap, false, transfer::ObjectBackend::Peer(peer), false)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(stored_at_last.load(std::sync::atomic::Ordering::SeqCst) >= 20, "single GETs must stream-store");
+
+        // P2-3: Submodule gitlinks (mode 160000) do not prevent saving sync cursor.
+        let (srv_s, a_s, b_s) = (init_named_home("zz3s", "srv"), init_named_home("zz3a", "a"), init_named_home("zz3b", "b"));
+        let g = tmp_dir("zz3g");
+        let git = |args: &[&str]| {
+            let o = std::process::Command::new("git")
+                .current_dir(&*g)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success());
+        };
+        git(&["init", "-q", "-b", "main"]);
+        fs::write(g.join("f.txt"), "1\n").unwrap();
+        git(&["add", "."]);
+        git(&["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,sub"]);
+        git(&["commit", "-qm", "c1"]);
+        let repo_as = Repo::init(&a_s, "demo").unwrap();
+        repo_as.fetch_from_git_remote_stats(None, g.to_str().unwrap(), "main").unwrap();
+        let (s3, _) = bind_and_pair(&srv_s, &a_s, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        sync_push(&repo_as, "srv", Some(false)).unwrap();
+        let (s4, _) = bind_and_pair(&srv_s, &b_s, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        let repo_bs = Repo::init(&b_s, "demo").unwrap();
+        sync_pull(&repo_bs, "srv", Some(false)).unwrap();
+        assert_eq!(fs::read_dir(repo_bs.project_dir.join("sync_cursors")).map(|d| d.count()).unwrap_or(0), 1);
+        s3.shutdown();
+        s4.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fetch_batched_adapts_chunk_size_to_reply_yield_and_stops_redundant_loads() {
+        for (n, cap_per_reply, max_batch_ids, expect_singles) in [(40usize, 1usize, 40usize, 39usize), (100, 4, 196, 0)] {
+            let home = init_named_home(&format!("yield_{cap_per_reply}"), "x");
+            let repo = Repo::init(&home, "demo").unwrap();
+            let keep = tmp_dir(&format!("yield_src_{cap_per_reply}"));
+            let src = layr_objects::ObjectPool::open(keep.join("p")).unwrap();
+            let blobs: Vec<String> =
+                (0..n).map(|i| src.put_blob(format!("midsize-{cap_per_reply}-{i:04}").as_bytes()).unwrap().to_hex()).collect();
+            let (batch_ids_loaded, single_gets) =
+                (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+            let (bl, sg, sp) = (batch_ids_loaded.clone(), single_gets.clone(), src.clone());
+            let peer = remote::mock_peer(move |req, body| {
+                if req == "POST /v2/objects/batch-get" {
+                    let ids: Vec<layr_objects::ObjectId> = if body.starts_with(b"LID1") {
+                        wire::decode_lid1(body, wire::MAX_BATCH_GET_IDS).unwrap().0
+                    } else {
+                        serde_json::from_slice::<protocol::ObjectsHasRequest>(body)
+                            .unwrap()
+                            .blobs
+                            .iter()
+                            .map(|h| layr_objects::ObjectId::from_hex(h).unwrap())
+                            .collect()
+                    };
+                    bl.fetch_add(ids.len(), std::sync::atomic::Ordering::SeqCst);
+                    let frames: Vec<_> = ids
+                        .into_iter()
+                        .take(cap_per_reply)
+                        .map(|id| (wire::BATCH_KIND_BLOB, id.to_hex(), sp.get_blob_raw_frame(&id).unwrap()))
+                        .collect();
+                    return (200, wire::encode_batch_frames(&frames));
+                }
+                if let Some(h) = req.strip_prefix("GET /v2/objects/blob/") {
+                    sg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return (200, sp.get_blob_raw_frame(&layr_objects::ObjectId::from_hex(h).unwrap()).unwrap());
+                }
+                (404, Vec::new())
+            });
+            let snap = ProjectMetaSnapshot {
+                project: "demo".into(),
+                attachments: vec![AttachmentRecord {
+                    id: "a".into(),
+                    target_kind: "commit".into(),
+                    target_id: "c".into(),
+                    kind: "k".into(),
+                    author_peer: "p".into(),
+                    signature: "s".into(),
+                    payload_json: "{}".into(),
+                    blobs: blobs.clone(),
+                    created_at: 1,
+                }],
+                ..Default::default()
+            };
+            let pool = repo.pool.clone();
+            let pulled = tokio::task::spawn_blocking(move || {
+                transfer::pull_missing_objects_parallel(&repo, &snap, false, transfer::ObjectBackend::Peer(peer), false)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(pulled.blobs, n);
+            assert_eq!(pulled.missing, 0);
+            assert!(blobs.iter().all(|h| pool.has_blob(&layr_objects::ObjectId::from_hex(h).unwrap())));
+            let loaded = batch_ids_loaded.load(std::sync::atomic::Ordering::SeqCst);
+            let singles = single_gets.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(loaded <= max_batch_ids, "cap={cap_per_reply}: server inspected {loaded} batch IDs (max {max_batch_ids})");
+            assert_eq!(singles, expect_singles, "cap={cap_per_reply}: unexpected single-GET count");
+        }
     }
 }

@@ -1,3 +1,4 @@
+pub mod cdc;
 pub mod cost;
 pub mod crypto;
 pub mod fsutil;
@@ -21,8 +22,9 @@ pub use pack::{
     PackStore,
 };
 pub use pool::{
-    ChunkManifest, DecodedBlobFrame, EntryKind, GcReport, GcSweepPlan, KeptGitPack, ObjectPool, PackedImport, ReadThroughFetcher,
-    Tree, TreeEntry, decode_and_verify_blob_frame,
+    ChunkManifest, DecodedBlobFrame, EntryKind, GcReport, GcSweepPlan, KeptGitPack, MAX_BLOB_FRAME_RAW_LEN, ObjectPool,
+    PackedImport, ReadThroughFetcher, Tree, TreeEntry, decode_and_verify_blob_frame, encode_blob_frame, materialize_cache_tree,
+    validate_single_segment_name, zstd_compress, zstd_decompress_bounded,
 };
 pub use reflink::{reflink_dir, reflink_dir_no_replace, reflink_file};
 
@@ -523,5 +525,45 @@ mod tests {
         assert_eq!(pool_stale.put_blob(b"packed-blob-reused-after-mark-0003").unwrap(), packed_blob);
         assert!(ObjectPool::open(&dir).unwrap().has_blob(&packed_blob), "stale pack dedupe must fall back to loose write");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkout_many_identical_files_and_unix_backslash_names_round_trip() {
+        let d = std::env::temp_dir().join(format!("layr-obj-rr5-{}", std::process::id()));
+        let src = d.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for i in 0..1500 {
+            std::fs::write(src.join(format!("invoked-{i}.timestamp")), b"same").unwrap();
+        }
+        #[cfg(unix)]
+        std::fs::write(src.join("a\\b"), b"backslash-ok").unwrap();
+        let pool = ObjectPool::open(d.join("pool")).unwrap();
+        let (t, _) = pool.ingest_dir_as_cache_tree(&src).unwrap();
+        pool.checkout_cache_tree(&t, &d.join("out")).unwrap();
+        #[cfg(unix)]
+        assert_eq!(std::fs::read(d.join("out").join("a\\b")).unwrap(), b"backslash-ok");
+        assert!(std::fs::read_dir(d.join("out")).unwrap().count() >= 1500);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn legacy_local_private_blob_over_64_mib_remains_readable_and_forged_manifest_errors() {
+        let d = std::env::temp_dir().join(format!("layr-obj-rr8-{}", std::process::id()));
+        let pool = ObjectPool::open(d.join("pool")).unwrap();
+        // Forged manifest total_len must return Err, never OOM-abort.
+        let chunk = pool.put_blob(b"x").unwrap();
+        let bad_huge = pool.put_chunked_manifest(u64::MAX, vec![chunk]).unwrap();
+        assert!(pool.get_blob(&bad_huge).is_err());
+        let bad_mismatch = pool.put_chunked_manifest(50_000_000, vec![chunk]).unwrap();
+        assert!(pool.get_blob(&bad_mismatch).is_err());
+        // Pre-v2.2 local private object >64 MiB still decrypts locally while network frame validation rejects >64 MiB.
+        let key = LayerKey::from_bytes([7u8; 32]);
+        let big = vec![0x42u8; 65 << 20];
+        let ct = key.encrypt("p", "blob", &big).unwrap();
+        let legacy_id = pool.put_encrypted_blob(&ct).unwrap();
+        let frame = pool.get_blob_raw_frame(&legacy_id).unwrap();
+        assert!(decode_and_verify_blob_frame(&legacy_id, &frame).is_err(), "network decoder must reject >64 MiB");
+        assert_eq!(pool.get_private_object(&key, "p", "blob", &legacy_id).unwrap().len(), big.len());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

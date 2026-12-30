@@ -261,21 +261,36 @@ pub(crate) fn build_mapped_tree(
         }
     }
     let metadata_end_block = next_blk;
+    let chunk_blocks = (chunk_size / EROFS_BLOCK_SIZE) as u32;
+    let align_chunk = |next: &mut u32| -> Result<()> {
+        let rem = *next % chunk_blocks;
+        if rem != 0 {
+            *next = next.checked_add(chunk_blocks - rem).ok_or_else(|| anyhow!("EROFS image exceeds 16 TiB"))?;
+        }
+        Ok(())
+    };
+    align_chunk(&mut next_blk)?;
 
-    // Assign block addresses to symlinks & regular files ordered by adapter-defined hotness tier.
+    // Assign block addresses to symlinks & regular files ordered by (tier, big_file, idx),
+    // aligning metadata, tier boundaries, and files >= chunk_size to chunk boundaries so
+    // growing one file never shifts subsequent big-file chunks.
     let hotness_adapter = layr_cache::adapters::adapter_for_cache_dir(dir);
-    let mut data_indices: Vec<(u8, usize)> = nodes
+    let mut data_indices: Vec<(u8, bool, usize)> = nodes
         .iter()
         .enumerate()
         .filter(|(_, n)| !matches!(n.payload, NodePayload::Dir { .. }))
-        .map(|(idx, _)| (file_hotness_tier(hotness_adapter.as_ref(), &nodes, idx), idx))
+        .map(|(idx, n)| (file_hotness_tier(hotness_adapter.as_ref(), &nodes, idx), n.size() >= chunk_size as u64, idx))
         .collect();
-    data_indices.sort_by_key(|&(tier, idx)| (tier, idx));
+    data_indices.sort_by_key(|&(tier, big, idx)| (tier, big, idx));
 
-    let mut hot_end_block = metadata_end_block;
-    for &(tier, idx) in &data_indices {
+    let (mut hot_end_block, mut prev_tier) = (metadata_end_block, None::<u8>);
+    for &(tier, big, idx) in &data_indices {
         let blks = nodes[idx].blocks_needed();
         if blks > 0 {
+            if prev_tier.is_some_and(|t| t != tier) || big {
+                align_chunk(&mut next_blk)?;
+            }
+            prev_tier = Some(tier);
             nodes[idx].data_blkaddr = alloc_blocks(&mut next_blk, blks)?;
             if tier <= 1 {
                 hot_end_block = next_blk;
@@ -325,13 +340,19 @@ pub(crate) fn build_mapped_tree(
         }
     }
 
-    let mut copy_buf = vec![0u8; chunk_size];
-    for &(_tier, idx) in &data_indices {
+    let (mut copy_buf, mut emitted_blk) = (vec![0u8; chunk_size], metadata_end_block);
+    for &(_tier, _big, idx) in &data_indices {
+        let addr = nodes[idx].data_blkaddr;
+        if addr != EROFS_NULL_ADDR && addr > emitted_blk {
+            chunker.write_zero_blocks(addr - emitted_blk)?;
+            emitted_blk = addr;
+        }
         match &nodes[idx].payload {
             NodePayload::Symlink { target } if !target.is_empty() => {
                 let mut padded = target.clone();
                 padded.resize(padded.len().next_multiple_of(EROFS_BLOCK_SIZE), 0);
                 chunker.write_aligned(&padded)?;
+                emitted_blk += nodes[idx].blocks_needed();
             }
             NodePayload::File { src_path, size } if *size > 0 => {
                 let mut f = File::open(src_path).with_context(|| format!("open {} for EROFS stream", src_path.display()))?;
@@ -344,9 +365,13 @@ pub(crate) fn build_mapped_tree(
                     copy_buf[to_read..padded_len].fill(0);
                     chunker.write_aligned(&copy_buf[..padded_len])?;
                 }
+                emitted_blk += nodes[idx].blocks_needed();
             }
             _ => {}
         }
+    }
+    if total_blocks > emitted_blk {
+        chunker.write_zero_blocks(total_blocks - emitted_blk)?;
     }
 
     let (chunks, bytes_emitted) = chunker.finish()?;
@@ -665,6 +690,14 @@ impl<'a> ParallelChunkWriter<'a> {
         }
     }
 
+    fn write_zero_blocks(&mut self, blocks: u32) -> Result<()> {
+        static ZERO: [u8; EROFS_BLOCK_SIZE] = [0u8; EROFS_BLOCK_SIZE];
+        for _ in 0..blocks {
+            self.write_aligned(&ZERO)?;
+        }
+        Ok(())
+    }
+
     fn write_aligned(&mut self, mut data: &[u8]) -> Result<()> {
         self.total_emitted += data.len() as u64;
         while !data.is_empty() {
@@ -959,4 +992,35 @@ pub fn erofs_file_chunk_ranges(meta_bytes: &[u8], chunk_size: usize) -> Result<V
     let mut visited = std::collections::HashSet::new();
     walk_meta(&r, r.root_nid, "", chunk_size as u64, 0, &mut visited, &mut out)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod alignment_tests {
+    use super::*;
+
+    #[test]
+    fn growing_small_file_does_not_shift_big_file_chunks() {
+        let dir = std::env::temp_dir().join(format!("layr-erofs-align-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (src, pool) = (dir.join("src"), ObjectPool::open(dir.join("pool")).unwrap());
+        fs::create_dir_all(&src).unwrap();
+        let mut big = vec![0u8; DEFAULT_CACHE_CHUNK_SIZE * 2 + 12345];
+        blake3::Hasher::new().update(b"big-rlib").finalize_xof().fill(&mut big);
+        fs::write(src.join("a_small.txt"), vec![b'x'; 2000]).unwrap();
+        fs::write(src.join("b_big.rlib"), &big).unwrap();
+        let r1 = build_erofs_tree_to_pool(&src, 1_700_000_000, 1000, 1000, DEFAULT_CACHE_CHUNK_SIZE, None, &pool).unwrap();
+        let m1 = pool.get_chunk_manifest(&r1.image_oid).unwrap();
+
+        // Grow small file by 20 KiB and rebuild EROFS; all chunks of `b_big.rlib` must be identical!
+        fs::write(src.join("a_small.txt"), vec![b'y'; 22_000]).unwrap();
+        let r2 = build_erofs_tree_to_pool(&src, 1_700_000_000, 1000, 1000, DEFAULT_CACHE_CHUNK_SIZE, None, &pool).unwrap();
+        let m2 = pool.get_chunk_manifest(&r2.image_oid).unwrap();
+        let set1: std::collections::HashSet<ObjectId> = m1.chunks.iter().copied().collect();
+        let shared = m2.chunks.iter().filter(|c| set1.contains(c)).count();
+        assert!(shared >= 3, "expected all 3 chunks of big file reused, got {shared}/{}", m2.chunks.len());
+        let out = dir.join("out");
+        extract_erofs_bytes(&pool.get_blob(&r2.image_oid).unwrap(), &out).unwrap();
+        assert_eq!(fs::read(out.join("b_big.rlib")).unwrap(), big);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

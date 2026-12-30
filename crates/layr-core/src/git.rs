@@ -1155,12 +1155,40 @@ pub(crate) fn push_ref(
 
 /// Fetch a ref from a Git remote (local bare repo, SSH, HTTPS/GitHub) and import all
 /// canonical Git objects (commits, trees, blobs) into `pool.git_objects_dir()`.
-/// Returns the fetched tip `GitOid` and all imported `GitOid`s.
 pub fn git_fetch_public(pool: &ObjectPool, remote_url: &str, remote_ref: &str) -> Result<(GitOid, GitImport)> {
+    git_fetch_public_with_have(pool, remote_url, remote_ref, &[])
+}
+
+/// Incremental Git fetch reusing `pool.git_objects_dir()` via `objects/info/alternates` and
+/// advertising `known_tips` as `refs/layr-have/*` under an active `pool.import_pin()`.
+pub fn git_fetch_public_with_have(
+    pool: &ObjectPool,
+    remote_url: &str,
+    remote_ref: &str,
+    known_tips: &[GitOid],
+) -> Result<(GitOid, GitImport)> {
     let tmp = make_temp_git_bridge()?;
     let _guard = TempDirGuard(tmp.clone());
 
-    // Fetch must be self-contained until import_git_dir_objects pins the pool.
+    // Pin pool packs before exposing `alternates` to Git so GC cannot collect reused objects.
+    let pin = pool.import_pin()?;
+    let mut seen = HashSet::new();
+    let valid_tips: Vec<GitOid> = known_tips
+        .iter()
+        .copied()
+        .filter(|oid| seen.insert(*oid))
+        .filter(|oid| pool.get_git_commit(oid).ok().is_some_and(|c| pool.has_git(&c.tree)))
+        .take(64)
+        .collect();
+    if !valid_tips.is_empty() {
+        write_alternates_atomic(&tmp.join("objects/info/alternates"), &format!("{}\n", pool.git_objects_dir().display()))?;
+        let mut packed = String::from("# pack-refs with: peeled fully-peeled sorted\n");
+        for (i, oid) in valid_tips.iter().enumerate() {
+            packed.push_str(&format!("{oid} refs/layr-have/{i:04x}\n"));
+        }
+        fs::write(tmp.join("packed-refs"), packed)?;
+    }
+
     let out = git_in(&tmp)
         .args(["fetch", "--no-tags", remote_url, &format!("{remote_ref}:refs/tmp/fetched")])
         .output()
@@ -1170,7 +1198,8 @@ pub fn git_fetch_public(pool: &ObjectPool, remote_url: &str, remote_ref: &str) -
     }
 
     let tip = rev_parse_oid(&tmp, "refs/tmp/fetched", "refs/tmp/fetched")?;
-    let imported = import_git_dir_objects(&tmp, pool, &tip)?;
+    let exclude = (!valid_tips.is_empty()).then_some("refs/layr-have/*");
+    let imported = import_git_dir_objects_inner(&tmp, pool, &[tip], exclude, Some(pin))?;
     Ok((tip, imported))
 }
 
@@ -1193,13 +1222,26 @@ pub fn import_git_dir_objects(git_dir: &Path, pool: &ObjectPool, tip: &GitOid) -
 /// Import reachable canonical Git objects (commits, tags, trees, blobs) starting from `tips`
 /// from any existing `.git` directory into `pool` in one deduplicated pass.
 pub fn import_git_dir_objects_multi(git_dir: &Path, pool: &ObjectPool, tips: &[GitOid]) -> Result<GitImport> {
+    import_git_dir_objects_inner(git_dir, pool, tips, None, None)
+}
+
+fn import_git_dir_objects_inner(
+    git_dir: &Path,
+    pool: &ObjectPool,
+    tips: &[GitOid],
+    exclude_glob: Option<&str>,
+    existing_pin: Option<fs::File>,
+) -> Result<GitImport> {
     if tips.is_empty() {
-        return Ok(GitImport::default());
+        return Ok(GitImport { pin: existing_pin, ..Default::default() });
     }
     let mut cmd = git_in(git_dir);
     cmd.args(["rev-list", "--objects"]);
     for tip in tips {
         cmd.arg(tip.to_hex());
+    }
+    if let Some(glob) = exclude_glob {
+        cmd.arg("--not").arg(format!("--glob={glob}"));
     }
     let rev_list = cmd.output().context("git rev-list --objects")?;
     if !rev_list.status.success() {
@@ -1214,7 +1256,13 @@ pub fn import_git_dir_objects_multi(git_dir: &Path, pool: &ObjectPool, tips: &[G
     let mut seen = HashSet::with_capacity(oids.len());
     let unique: Vec<GitOid> = oids.into_iter().filter(|oid| seen.insert(*oid)).collect();
     // Packs this import reuses must survive GC until the caller records a ref to `tip`.
-    let pin = Some(pool.import_pin()?);
+    let pin = Some(match existing_pin {
+        Some(p) => p,
+        None => pool.import_pin()?,
+    });
+    if unique.is_empty() {
+        return Ok(GitImport { pin, ..Default::default() });
+    }
     let missing = pool.missing_git(&unique);
     // Like Git's `transfer.unpackLimit`: a few objects stay loose, a bulk import becomes one pack.
     if missing.len() < PACK_IMPORT_MIN_OBJECTS {
@@ -1577,6 +1625,57 @@ mod pack_progress_tests {
         assert_eq!(parse_git_pack_total("remote: Total 99 (delta 1), reused 0 (delta 0)\n"), None);
         assert_eq!(parse_git_pack_total("Everything up-to-date\n"), None);
         assert_eq!(parse_git_pack_total("Total 5 (delta 1)\n"), None);
+    }
+
+    #[test]
+    fn git_fetch_public_with_have_imports_only_new_objects() {
+        let dir = std::env::temp_dir().join(format!("layr-git-have-{}", uuid::Uuid::now_v7().simple()));
+        let (src, bare, pool_dir) = (dir.join("src"), dir.join("bare.git"), dir.join("pool"));
+        std::fs::create_dir_all(&src).unwrap();
+        let run = |d: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(d)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("HOME", &dir)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&dir, &["init", "--bare", "-q", bare.to_str().unwrap()]);
+        run(&src, &["init", "-q", "-b", "main"]);
+        for i in 0..10 {
+            std::fs::write(src.join(format!("f{i}.txt")), format!("content-{i}\n")).unwrap();
+        }
+        run(&src, &["add", "."]);
+        run(&src, &["commit", "-qm", "initial"]);
+        run(&src, &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"]);
+
+        let pool = layr_objects::ObjectPool::open(&pool_dir).unwrap();
+        let (tip1, imp1) = super::git_fetch_public_with_have(&pool, bare.to_str().unwrap(), "refs/heads/main", &[]).unwrap();
+        assert!(imp1.imported.len() >= 12);
+        drop(imp1);
+
+        // No-op fetch with known tip imports 0 objects.
+        let (tip1_again, imp_noop) =
+            super::git_fetch_public_with_have(&pool, bare.to_str().unwrap(), "refs/heads/main", &[tip1]).unwrap();
+        assert_eq!(tip1_again, tip1);
+        assert_eq!(imp_noop.imported.len(), 0);
+        drop(imp_noop);
+
+        // Single-file commit fetch imports only commit + root tree + new blob (3 objects).
+        std::fs::write(src.join("f0.txt"), "updated-0\n").unwrap();
+        run(&src, &["add", "f0.txt"]);
+        run(&src, &["commit", "-qm", "update f0"]);
+        run(&src, &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"]);
+        let (tip2, imp2) = super::git_fetch_public_with_have(&pool, bare.to_str().unwrap(), "refs/heads/main", &[tip1]).unwrap();
+        assert_ne!(tip2, tip1);
+        assert_eq!(imp2.imported.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

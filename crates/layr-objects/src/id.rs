@@ -74,6 +74,7 @@ impl ObjectId {
     }
 
     pub fn hash_tagged(tag: &[u8], data: &[u8]) -> Self {
+        crate::cost::add(crate::cost::Cost::ObjectBytesHashed, data.len() as u64);
         let mut hasher = blake3::Hasher::new();
         hasher.update(tag);
         hasher.update(&[0u8]);

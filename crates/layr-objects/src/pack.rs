@@ -225,8 +225,13 @@ impl PackStore {
                 offset = offset.saturating_add(len as u64);
             }
             pf.flush()?;
+            pf.sync_all().context("fsync temp pack")?;
         }
-        fs::write(&tmp_idx, &idx_buf).context("write temp pack idx")?;
+        {
+            let mut idxf = File::create(&tmp_idx).context("create temp pack idx")?;
+            idxf.write_all(&idx_buf).context("write temp pack idx")?;
+            idxf.sync_all().context("fsync temp pack idx")?;
+        }
         if let Err(e) = fs::rename(&tmp_pack, &dst_pack).and_then(|()| fs::rename(&tmp_idx, &dst_idx)) {
             // The names are unique to this call, so nothing here belongs to another writer.
             for path in [&tmp_pack, &tmp_idx, &dst_pack] {

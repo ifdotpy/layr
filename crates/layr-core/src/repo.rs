@@ -11,7 +11,7 @@
 use crate::config::{GlobalConfig, LayerDecl, RepoConfig, verify_peer_signature};
 use crate::conflict::{Diff, contains_conflict_markers, extract_conflict_hunks};
 use crate::db::{ProjectDb, WarmCacheAttach};
-use crate::git::{git_fetch_public, git_push_public_with_lease, import_git_dir_objects};
+use crate::git::{git_fetch_public_with_have, git_push_public_with_lease, import_git_dir_objects};
 use crate::layer::{LayerRouter, unlock_peer_layers};
 use crate::model::*;
 use crate::repo_merge::{GitTreeLeaf, WorkspaceScan};
@@ -5831,8 +5831,15 @@ impl Repo {
         let short_branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
         let remote_ref = if branch.starts_with("refs/") { branch.to_string() } else { format!("refs/heads/{short_branch}") };
         // The import pin travels with the result and drops only after the ref is recorded.
+        let known_tips: Vec<GitOid> = if self.get_line("main").ok().flatten().is_some_and(|l| l.mount_kind == "lazy") {
+            Vec::new()
+        } else {
+            let mut refs = self.list_refs(Some(layer_name), None).unwrap_or_default();
+            refs.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+            refs.into_iter().filter_map(|r| GitOid::from_hex(&r.target_oid).ok()).take(64).collect()
+        };
         let fetch = || {
-            let (tip, import) = git_fetch_public(&self.pool, remote_url, &remote_ref)?;
+            let (tip, import) = git_fetch_public_with_have(&self.pool, remote_url, &remote_ref, &known_tips)?;
             let indexed = self.index_git_history_scanned(layer_name, &[tip], true, &import.clean_blobs)?;
             Ok((tip, (tip, import.imported.len(), indexed), import.pin))
         };
