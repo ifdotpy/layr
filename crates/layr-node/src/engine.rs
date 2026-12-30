@@ -15,7 +15,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -530,7 +529,7 @@ impl NodeImageEngine {
 }
 
 pub(crate) fn mount_fs(fstype: &str, src: &Path, target: &Path, options: &str) -> Result<()> {
-    let out = Command::new("mount")
+    let out = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Mount)
         .args(["-t", fstype, "-o", options])
         .arg(src)
         .arg(target)
@@ -548,6 +547,6 @@ pub(crate) fn mount_fs(fstype: &str, src: &Path, target: &Path, options: &str) -
 }
 
 pub(crate) fn umount_lazy(target: &Path) -> Result<()> {
-    let _ = Command::new("umount").args(["-l"]).arg(target).status();
+    let _ = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Umount).args(["-l"]).arg(target).status();
     Ok(())
 }

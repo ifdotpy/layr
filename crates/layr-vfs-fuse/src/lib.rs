@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 //! `layr-vfs-fuse`: Linux FUSE adapter over `layr-vfs-core` (ADR-0005).
 //!
 //! - On Linux: exposes [`LayrFuseFs`] (implementing `fuser::Filesystem` directly over

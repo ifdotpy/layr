@@ -1,9 +1,12 @@
+use crate::git_remotes;
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use layr_objects::decode_b64_array;
+use layr_objects::fsutil::{FileStatKey, lstat_opt, opt_io, write_file_atomic};
 use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
@@ -332,15 +335,15 @@ impl LocalPeerConfig {
     }
 
     pub fn signing_key(&self) -> Result<SigningKey> {
-        Ok(SigningKey::from_bytes(&layr_objects::decode_b64_array(&self.sign_secret_b64, "sign secret")?))
+        Ok(SigningKey::from_bytes(&decode_b64_array(&self.sign_secret_b64, "sign secret")?))
     }
 
     pub fn box_secret_bytes(&self) -> Result<[u8; 32]> {
-        layr_objects::decode_b64_array(&self.box_secret_b64, "box secret")
+        decode_b64_array(&self.box_secret_b64, "box secret")
     }
 
     pub fn box_public_bytes(&self) -> Result<[u8; 32]> {
-        layr_objects::decode_b64_array(&self.box_public_b64, "box public")
+        decode_b64_array(&self.box_public_b64, "box public")
     }
 
     pub fn sign_bytes(&self, msg: &[u8]) -> Result<String> {
@@ -351,8 +354,8 @@ impl LocalPeerConfig {
 }
 
 pub fn verify_peer_signature(pub_sign_b64: &str, msg: &[u8], sig_b64: &str) -> Result<bool> {
-    let vk = VerifyingKey::from_bytes(&layr_objects::decode_b64_array(pub_sign_b64, "pubkey")?)?;
-    let sig = Signature::from_bytes(&layr_objects::decode_b64_array(sig_b64, "sig")?);
+    let vk = VerifyingKey::from_bytes(&decode_b64_array(pub_sign_b64, "pubkey")?)?;
+    let sig = Signature::from_bytes(&decode_b64_array(sig_b64, "sig")?);
     Ok(vk.verify(msg, &sig).is_ok())
 }
 
@@ -416,17 +419,7 @@ impl GlobalConfig {
 
     pub fn save(&self, home: &Path) -> Result<()> {
         fs::create_dir_all(home)?;
-        let path = home.join("config.toml");
-        let text = toml::to_string_pretty(self)?;
-        let tmp = home.join(format!(".config.toml.{}.tmp", std::process::id()));
-        fs::write(&tmp, text)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        }
-        fs::rename(&tmp, &path)?;
-        Ok(())
+        write_file_atomic(&home.join("config.toml"), toml::to_string_pretty(self)?.as_bytes(), "config", Some(0o600), false)
     }
 }
 
@@ -463,10 +456,10 @@ impl RepoConfig {
 
     fn resolve_layr_toml(line_root: &Path) -> Result<Option<PathBuf>> {
         let path = line_root.join("layr.toml");
-        let Some(meta) = layr_objects::fsutil::lstat_opt(&path)? else {
+        let Some(meta) = lstat_opt(&path)? else {
             return Ok(None);
         };
-        if meta.file_type().is_symlink() {
+        if meta.is_symlink() {
             let root = fs::canonicalize(line_root)?;
             let resolved = fs::canonicalize(&path).with_context(|| format!("resolve symlink {}", path.display()))?;
             if !resolved.starts_with(&root) || !resolved.is_file() {
@@ -501,22 +494,21 @@ impl RepoConfig {
     /// root's `layr.toml`, cached in-process only when the file's stat key is settled and trusted.
     pub fn load_action_cache(project_dir: &Path, cwd: &Path) -> ActionCacheDecl {
         use std::sync::{Mutex, OnceLock};
-        static CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, (layr_objects::fsutil::FileStatKey, ActionCacheDecl)>>> =
-            OnceLock::new();
+        static CACHE: OnceLock<Mutex<HashMap<PathBuf, (FileStatKey, ActionCacheDecl)>>> = OnceLock::new();
         #[derive(Deserialize, Default)]
         struct ActionCacheOnly {
             #[serde(default)]
             action_cache: ActionCacheDecl,
         }
         let read_one = |path: &Path| -> ActionCacheDecl {
-            if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+            if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
                 return ActionCacheDecl::default();
             }
             let Ok(file) = fs::File::open(path) else {
                 return ActionCacheDecl::default();
             };
             let now = crate::now_unix();
-            let stat = file.metadata().ok().map(|m| layr_objects::fsutil::FileStatKey::of(&m));
+            let stat = file.metadata().ok().map(|m| FileStatKey::of(&m));
             let trusted = stat.as_ref().is_some_and(|s| s.trusted(&file, now));
             let map = CACHE.get_or_init(Default::default);
             if trusted
@@ -538,19 +530,9 @@ impl RepoConfig {
         };
         let mut out = ActionCacheDecl::default();
         let merge = |dst: &mut ActionCacheDecl, src: ActionCacheDecl| {
-            for p in src.clang_plugins {
-                if !p.is_empty() && !dst.clang_plugins.contains(&p) {
-                    dst.clang_plugins.push(p);
-                }
-            }
-            for f in src.allow_flags {
-                if !f.is_empty() && !dst.allow_flags.contains(&f) {
-                    dst.allow_flags.push(f);
-                }
-            }
-            if dst.max_mb.is_none() {
-                dst.max_mb = src.max_mb;
-            }
+            crate::repo::push_unique(&mut dst.clang_plugins, src.clang_plugins.into_iter().filter(|s| !s.is_empty()));
+            crate::repo::push_unique(&mut dst.allow_flags, src.allow_flags.into_iter().filter(|s| !s.is_empty()));
+            dst.max_mb = dst.max_mb.or(src.max_mb);
         };
         merge(&mut out, read_one(&project_dir.join("layr.toml")));
         if let Some(line_root) = cwd.ancestors().find(|d| d.join(".git").exists()) {
@@ -586,7 +568,7 @@ fn git_global_identity() -> BTreeMap<String, String> {
     if let Some(fast) = try_git_global_identity_fast() {
         return fast;
     }
-    let out = std::process::Command::new("git")
+    let out = crate::git::clean_git_cmd()
         .args(["config", "--global", "-z", "--get-regexp", r"^user\.(name|email)$"])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -615,12 +597,12 @@ fn git_global_identity() -> BTreeMap<String, String> {
 }
 
 fn try_git_global_identity_fast() -> Option<BTreeMap<String, String>> {
-    let Some(path) = crate::git_remotes::git_global_config_file() else {
+    let Some(path) = git_remotes::git_global_config_file() else {
         return Some(BTreeMap::new());
     };
     let mut found = BTreeMap::new();
-    let Some(raw) = layr_objects::fsutil::opt_io(fs::read_to_string(&path)).ok()? else { return Some(found) };
-    let ok = crate::git_remotes::scan_simple_git_config(&raw, |sec, k, raw_v| {
+    let Some(raw) = opt_io(fs::read_to_string(&path)).ok()? else { return Some(found) };
+    let ok = git_remotes::scan_simple_git_config(&raw, |sec, k, raw_v| {
         if sec != "user" || (k != "name" && k != "email") {
             return true;
         }
@@ -629,7 +611,7 @@ fn try_git_global_identity_fast() -> Option<BTreeMap<String, String>> {
             found.remove(&fk);
             return true;
         };
-        let Some(v) = crate::git_remotes::strip_git_cfg_val(raw_v) else {
+        let Some(v) = git_remotes::strip_git_cfg_val(raw_v) else {
             return false;
         };
         if v.is_empty() {

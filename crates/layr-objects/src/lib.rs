@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+pub mod cdc;
 pub mod cost;
 pub mod crypto;
 pub mod fsutil;
@@ -21,8 +23,9 @@ pub use pack::{
     PackStore,
 };
 pub use pool::{
-    ChunkManifest, DecodedBlobFrame, EntryKind, GcReport, GcSweepPlan, KeptGitPack, ObjectPool, PackedImport, ReadThroughFetcher,
-    Tree, TreeEntry, decode_and_verify_blob_frame,
+    ChunkManifest, DecodedBlobFrame, EntryKind, GcReport, GcSweepPlan, KeptGitPack, MAX_BLOB_FRAME_RAW_LEN, ObjectPool,
+    PackedImport, ReadThroughFetcher, Tree, TreeEntry, decode_and_verify_blob_frame, encode_blob_frame, materialize_cache_tree,
+    validate_single_segment_name, zstd_compress, zstd_decompress_bounded,
 };
 pub use reflink::{reflink_dir, reflink_dir_no_replace, reflink_file};
 
@@ -523,5 +526,142 @@ mod tests {
         assert_eq!(pool_stale.put_blob(b"packed-blob-reused-after-mark-0003").unwrap(), packed_blob);
         assert!(ObjectPool::open(&dir).unwrap().has_blob(&packed_blob), "stale pack dedupe must fall back to loose write");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkout_many_identical_files_and_unix_backslash_names_round_trip() {
+        let d = std::env::temp_dir().join(format!("layr-obj-rr5-{}", std::process::id()));
+        let src = d.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for i in 0..1500 {
+            std::fs::write(src.join(format!("invoked-{i}.timestamp")), b"same").unwrap();
+        }
+        #[cfg(unix)]
+        std::fs::write(src.join("a\\b"), b"backslash-ok").unwrap();
+        let pool = ObjectPool::open(d.join("pool")).unwrap();
+        let (t, _) = pool.ingest_dir_as_cache_tree(&src).unwrap();
+        pool.checkout_cache_tree(&t, &d.join("out")).unwrap();
+        #[cfg(unix)]
+        assert_eq!(std::fs::read(d.join("out").join("a\\b")).unwrap(), b"backslash-ok");
+        assert!(std::fs::read_dir(d.join("out")).unwrap().count() >= 1500);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn legacy_local_private_blob_over_64_mib_remains_readable_and_forged_manifest_errors() {
+        let d = std::env::temp_dir().join(format!("layr-obj-rr8-{}", std::process::id()));
+        let pool = ObjectPool::open(d.join("pool")).unwrap();
+        // Forged manifest total_len must return Err, never OOM-abort.
+        let chunk = pool.put_blob(b"x").unwrap();
+        let bad_huge = pool.put_chunked_manifest(u64::MAX, vec![chunk]).unwrap();
+        assert!(pool.get_blob(&bad_huge).is_err());
+        let bad_mismatch = pool.put_chunked_manifest(50_000_000, vec![chunk]).unwrap();
+        assert!(pool.get_blob(&bad_mismatch).is_err());
+        // Pre-v2.2 unchunked local private object >64 MiB still decrypts locally while network frame validation rejects >64 MiB.
+        let key = LayerKey::from_bytes([7u8; 32]);
+        let big = vec![0x42u8; 65 << 20];
+        let ct = key.encrypt("p", "blob", &big).unwrap();
+        let legacy_id = ObjectId::hash_tagged(b"RAW1", &ct);
+        let legacy_frame = encode_blob_frame(b"RAW1", &ct).unwrap();
+        let legacy_path = pool.blob_path(&legacy_id);
+        std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_path, &legacy_frame).unwrap();
+        assert!(decode_and_verify_blob_frame(&legacy_id, &legacy_frame).is_err(), "network decoder must reject >64 MiB");
+        assert_eq!(pool.get_private_object(&key, "p", "blob", &legacy_id).unwrap().len(), big.len());
+        // New >64 MiB private blobs are chunked into 1 MiB mode-0600 frames so peer push/pull succeeds cleanly.
+        let chunked_id = pool.put_private_object(&key, "p", "blob", &big).unwrap();
+        let root_frame = pool.get_blob_raw_frame(&chunked_id).unwrap();
+        assert!(matches!(decode_and_verify_blob_frame(&chunked_id, &root_frame).unwrap(), DecodedBlobFrame::Chunked(_)));
+        assert_eq!(pool.get_private_object(&key, "p", "blob", &chunked_id).unwrap().len(), big.len());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn materialize_streams_over_256_chunks_rejects_bad_manifest_and_tightens_private_mode() {
+        let d = std::env::temp_dir().join(format!("layr-obj-rv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let pool = ObjectPool::open(d.join("pool")).unwrap();
+        // 1. Forged chunk manifest must fail materialize_cache_tree too, not just get_blob.
+        let one = pool.put_raw_chunk(b"x").unwrap();
+        let bad = pool.put_chunked_manifest(50_000_000, vec![one]).unwrap();
+        let mut bad_tree = Tree::default();
+        bad_tree.entries.insert(
+            "bad.bin".into(),
+            TreeEntry {
+                name: "bad.bin".into(),
+                kind: EntryKind::File,
+                mode: 0o644,
+                size: 50_000_000,
+                mtime: 1,
+                mtime_nsec: 0,
+                epoch_mtime: false,
+                git_oid: None,
+                object_id: Some(bad),
+                symlink_target: None,
+            },
+        );
+        let bad_tid = pool.put_blob(&bad_tree.encode().unwrap()).unwrap();
+        assert!(pool.checkout_cache_tree(&bad_tid, &d.join("bad_out")).is_err());
+
+        // 2. Excessively nested CHK1 manifests (> 8 levels) must be rejected by get_blob.
+        let mut deep = one;
+        for _ in 0..10 {
+            deep = pool.put_chunked_manifest(1, vec![deep]).unwrap();
+        }
+        assert!(pool.get_blob(&deep).is_err());
+
+        // 3. Single manifest with 300 chunks streams in waves <= 256 per load_frames call.
+        let chunks: Vec<ObjectId> = (0..300u32).map(|i| pool.put_raw_chunk(&i.to_le_bytes()).unwrap()).collect();
+        let lens = vec![4u32; 300];
+        let big_id = pool.put_chunked_manifest_with_lens(1200, chunks, lens).unwrap();
+        let mut tree = Tree::default();
+        tree.entries.insert(
+            "big.bin".into(),
+            TreeEntry {
+                name: "big.bin".into(),
+                kind: EntryKind::File,
+                mode: 0o644,
+                size: 1200,
+                mtime: 1,
+                mtime_nsec: 0,
+                epoch_mtime: false,
+                git_oid: None,
+                object_id: Some(big_id),
+                symlink_target: None,
+            },
+        );
+        let tid = pool.put_blob(&tree.encode().unwrap()).unwrap();
+        let mut max_wave = 0usize;
+        let written = materialize_cache_tree(&tid, &d.join("stream_out"), |ids| {
+            max_wave = max_wave.max(ids.len());
+            ids.iter().map(|&id| Ok((id, pool.get_blob_raw_frame(&id)?))).collect()
+        })
+        .unwrap();
+        assert_eq!(written, 1200);
+        assert!(max_wave <= 256, "single manifest must stream in <=256-chunk waves, saw {max_wave}");
+        assert_eq!(std::fs::read(d.join("stream_out/big.bin")).unwrap().len(), 1200);
+
+        // 4. Private write reusing an existing public mode-0644 loose file must tighten mode to 0600.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let shared_bytes = b"shared-payload-0600-check";
+            let pub_id = pool.put_blob(shared_bytes).unwrap();
+            let p = pool.blob_path(&pub_id);
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let priv_id = pool.put_encrypted_blob(shared_bytes).unwrap();
+            assert_eq!(pub_id, priv_id);
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        // 5. `verify_blob_closure` rejects CHK1 manifests with inconsistent chunk lengths / total_len.
+        let c1 = pool.put_raw_chunk(b"abcd").unwrap();
+        let bad_len = pool.put_chunked_manifest_with_lens(4, vec![c1], vec![5]).unwrap();
+        assert!(pool.verify_blob_closure(&bad_len, &mut HashSet::new()).is_err());
+        let bad_total = pool.put_chunked_manifest_with_lens(99, vec![c1], vec![4]).unwrap();
+        assert!(pool.verify_blob_closure(&bad_total, &mut HashSet::new()).is_err());
+        let good_dup = pool.put_chunked_manifest_with_lens(8, vec![c1, c1], vec![4, 4]).unwrap();
+        pool.verify_blob_closure(&good_dup, &mut HashSet::new()).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

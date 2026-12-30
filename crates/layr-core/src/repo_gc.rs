@@ -1,5 +1,7 @@
 //! Cross-project fail-closed garbage collection and ephemeral run-directory sweeping (ADR-0002).
 
+use crate::db::ProjectDb;
+use crate::layer::MAIN_LAYER;
 use crate::model::{LineRecord, WriteActivity};
 use crate::repo::Repo;
 use anyhow::{Result, bail};
@@ -8,11 +10,47 @@ use layr_objects::{
     fsutil::{lstat_opt, opt_io},
     git_codec::git_tree_entries,
 };
-use std::collections::{BTreeMap, HashSet};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
+
+fn is_plain_dir(p: &Path) -> bool {
+    p.symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+
+fn is_plain_file(p: &Path) -> bool {
+    p.symlink_metadata().is_ok_and(|m| m.is_file())
+}
+
+fn is_stopped(stop: Option<&AtomicBool>) -> bool {
+    stop.is_some_and(|s| s.load(Ordering::Relaxed))
+}
+
+fn is_layr_project_dir(dir: &Path) -> bool {
+    let db = dir.join("meta.sqlite");
+    is_plain_file(&db) && ProjectDb::probe_layr_project_db(&db) == Some(true)
+}
+
+fn sweep_repos(repos: Vec<Repo>, grace: Duration) {
+    for r in repos {
+        r.sweep_orphan_run_dirs(grace);
+        let _ = r.sweep_trash();
+    }
+}
+
+fn remove_dir_checked(path: &Path, expected_dev: u64, mounts: &HashSet<PathBuf>) -> Result<()> {
+    #[cfg(unix)]
+    return remove_dir_same_dev(path, expected_dev, mounts);
+    #[cfg(not(unix))]
+    {
+        let _ = (expected_dev, mounts);
+        Ok(fs::remove_dir_all(path)?)
+    }
+}
 
 /// Dedicated per-project staging directory for O(1) deferred deletion by `layr host` / `layr gc`.
 pub const TRASH_DIR: &str = ".layr-trash";
@@ -25,7 +63,7 @@ pub(crate) fn validated_subdir_under(project_dir: &Path, sub: &str) -> Option<(P
         return None;
     }
     let dir = canon_proj.join(sub);
-    if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+    if !is_plain_dir(&dir) {
         return None;
     }
     let canon_dir = fs::canonicalize(&dir).ok()?;
@@ -68,10 +106,7 @@ impl Repo {
         let cutoff = pool.fs_clock_cutoff(grace.unwrap_or(Duration::from_secs(1)))?;
         drop(barrier);
         if let Some(g) = grace {
-            for r in repos_to_sweep {
-                r.sweep_orphan_run_dirs(g);
-                let _ = r.sweep_trash();
-            }
+            sweep_repos(repos_to_sweep, g);
         }
         Ok((live_blobs, live_git, complete_blob_mark, complete_git_mark, cutoff))
     }
@@ -147,10 +182,7 @@ impl Repo {
             repos_to_sweep = repos;
             Ok((b, g, b_ok, g_ok))
         })?;
-        for r in repos_to_sweep {
-            r.sweep_orphan_run_dirs(grace);
-            let _ = r.sweep_trash();
-        }
+        sweep_repos(repos_to_sweep, grace);
         Ok(rep)
     }
 
@@ -169,7 +201,7 @@ impl Repo {
                 continue;
             }
             let pname = pdir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let Ok(db) = crate::ProjectDb::open_existing(&db_path) else {
+            let Ok(db) = ProjectDb::open_existing(&db_path) else {
                 continue;
             };
             if db.skip_for_sweep("corrupt cache prune") {
@@ -180,7 +212,7 @@ impl Repo {
                     let mut stmt =
                         conn.prepare("SELECT rowid, commit_oid, cache_name, tree_id FROM cache_entries WHERE created_at <= ?1")?;
                     Ok(stmt
-                        .query_map(rusqlite::params![cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                        .query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                         .collect::<std::result::Result<Vec<_>, _>>()?)
                 })
                 .unwrap_or_default();
@@ -197,7 +229,7 @@ impl Repo {
             pruned += db.write(|tx| {
                 let mut n = 0usize;
                 for (rowid, commit_oid, cache_name, _) in &bad {
-                    if tx.execute("DELETE FROM cache_entries WHERE rowid = ?1", rusqlite::params![rowid])? != 0 {
+                    if tx.execute("DELETE FROM cache_entries WHERE rowid = ?1", [rowid])? != 0 {
                         eprintln!(
                             "Background GC: pruned corrupt cache entry {pname}/{cache_name}@{} (missing objects)",
                             crate::short_oid(commit_oid)
@@ -221,13 +253,15 @@ impl Repo {
         };
         #[cfg(unix)]
         let Some(runs_dev) = path_dev(&canon_runs) else { return };
+        #[cfg(not(unix))]
+        let runs_dev = 0;
         let now = SystemTime::now();
         let Ok(rd) = fs::read_dir(&canon_runs) else { return };
         for entry in rd.flatten() {
             let name_os = entry.file_name();
             let name = name_os.to_string_lossy();
             if name.starts_with(".run-") && name.ends_with(".log") {
-                if let Ok(meta) = fs::symlink_metadata(entry.path())
+                if let Ok(meta) = entry.path().symlink_metadata()
                     && meta.is_file()
                     && older_than_grace(&meta, now, grace)
                     && let Ok(f) = fs::File::open(entry.path())
@@ -243,13 +277,13 @@ impl Repo {
                 continue;
             }
             let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            let Ok(meta) = path.symlink_metadata() else { continue };
             if !meta.is_dir() || canon_runs.join(format!(".{name}.keep")).exists() || dir_contains_project_db(&path) {
                 continue;
             }
             let lock_path = canon_runs.join(format!(".{name}.lock"));
             let held_lock = if lock_path.is_file() {
-                let Ok(f) = fs::OpenOptions::new().read(true).write(true).open(&lock_path) else {
+                let Ok(f) = fs::File::options().read(true).write(true).open(&lock_path) else {
                     continue;
                 };
                 if f.try_lock().is_err() {
@@ -263,18 +297,13 @@ impl Repo {
                 continue;
             }
             #[cfg(unix)]
-            let safe = !dir_contains_mount_or_other_dev(&path, runs_dev, &mount_points);
-            #[cfg(not(unix))]
-            let safe = true;
-            if safe {
-                #[cfg(unix)]
-                let removed = remove_dir_same_dev(&path, runs_dev, &mount_points).is_ok();
-                #[cfg(not(unix))]
-                let removed = fs::remove_dir_all(&path).is_ok();
-                drop(held_lock);
-                if removed {
-                    let _ = fs::remove_file(&lock_path);
-                }
+            if dir_contains_mount_or_other_dev(&path, runs_dev, &mount_points) {
+                continue;
+            }
+            let removed = remove_dir_checked(&path, runs_dev, &mount_points).is_ok();
+            drop(held_lock);
+            if removed {
+                let _ = fs::remove_file(&lock_path);
             }
         }
     }
@@ -375,7 +404,7 @@ impl Repo {
         for (root, rel, path, run) in candidates {
             let skip =
                 |report: &mut RunStateSweep, reason: String| report.skipped.push(RunStateSkip { path: rel.clone(), reason });
-            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            let Ok(meta) = path.symlink_metadata() else { continue };
             if !meta.is_dir() {
                 skip(&mut report, "not a plain directory".into());
                 continue;
@@ -393,7 +422,7 @@ impl Repo {
                 continue;
             }
             let lock_path = runs.join(format!(".{run}.lock"));
-            let _lock = match opt_io(fs::OpenOptions::new().read(true).write(true).open(&lock_path)) {
+            let _lock = match opt_io(fs::File::options().read(true).write(true).open(&lock_path)) {
                 Ok(Some(f)) => {
                     if f.try_lock().is_err() {
                         skip(&mut report, format!("run lock runs/.{run}.lock is held"));
@@ -423,7 +452,6 @@ impl Repo {
                 skip(&mut report, "contains a project database".into());
                 continue;
             }
-            #[cfg(unix)]
             let dev = path_dev(&root).unwrap_or(0);
             #[cfg(unix)]
             if dir_contains_mount_or_other_dev(&path, dev, &mount_points) {
@@ -431,15 +459,9 @@ impl Repo {
                 continue;
             }
             let bytes = dir_apparent_bytes(&path);
-            if !dry_run {
-                #[cfg(unix)]
-                let removed = remove_dir_same_dev(&path, dev, &mount_points);
-                #[cfg(not(unix))]
-                let removed = fs::remove_dir_all(&path).map_err(anyhow::Error::from);
-                if let Err(e) = removed {
-                    skip(&mut report, format!("remove failed: {e:#}"));
-                    continue;
-                }
+            if !dry_run && let Err(e) = remove_dir_checked(&path, dev, &mount_points) {
+                skip(&mut report, format!("remove failed: {e:#}"));
+                continue;
             }
             report.freed_bytes += bytes;
             report.removed.push(RunStateRemoved { path: rel, bytes });
@@ -470,7 +492,7 @@ impl Repo {
         };
         let mut removed = 0;
         for entry in rd.flatten() {
-            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            if is_stopped(stop) {
                 break;
             }
             let Some((canon_pdir, canon_trash)) = validated_subdir_under(&entry.path(), TRASH_DIR) else {
@@ -516,11 +538,10 @@ impl Repo {
             // A newer Layr may keep roots this version does not read (for example archived lines).
             let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
             if version > crate::db::CURRENT_SCHEMA_VERSION {
-                complete_blob_mark = false;
-                complete_git_mark = false;
+                (complete_blob_mark, complete_git_mark) = (false, false);
             }
             let mut roots: Vec<(String, String)> = Vec::new();
-            let mut git_layers: HashSet<String> = HashSet::from([crate::layer::MAIN_LAYER.to_string()]);
+            let mut git_layers: HashSet<String> = HashSet::from([MAIN_LAYER.to_string()]);
             each_row(conn, "SELECT name, visibility FROM layers", |r| {
                 let (name, vis): (String, String) = r.try_into()?;
                 if crate::LayerVisibility::from_str(&vis).is_git_backed() {
@@ -548,10 +569,7 @@ impl Repo {
                     for raw in [Some(h), pending].into_iter().flatten() {
                         match serde_json::from_str::<BTreeMap<String, String>>(&raw) {
                             Ok(map) => roots.extend(map),
-                            Err(_) => {
-                                complete_blob_mark = false;
-                                complete_git_mark = false;
-                            }
+                            Err(_) => (complete_blob_mark, complete_git_mark) = (false, false),
                         }
                     }
                     Ok(())
@@ -566,16 +584,11 @@ impl Repo {
                         roots.extend(a.pending_heads.unwrap_or_default());
                     }
                 }
-                Err(_) => {
-                    complete_blob_mark = false;
-                    complete_git_mark = false;
-                }
+                Err(_) => (complete_blob_mark, complete_git_mark) = (false, false),
             }
             each_row(conn, "SELECT head_oid, source_head_oid FROM changes WHERE status IN ('open', 'queued')", |r| {
                 let (h, s): (String, Option<String>) = r.try_into()?;
-                roots.extend(
-                    [Some(h), s].into_iter().flatten().filter(|s| !s.is_empty()).map(|s| (crate::layer::MAIN_LAYER.into(), s)),
-                );
+                roots.extend([Some(h), s].into_iter().flatten().filter(|s| !s.is_empty()).map(|s| (MAIN_LAYER.into(), s)));
                 Ok(())
             })?;
             each_row(conn, "SELECT before_json, after_json FROM op_log", |r| {
@@ -585,17 +598,13 @@ impl Repo {
                             roots.extend(rs.into_iter().map(|r| (r.layer, r.target_oid)));
                             roots.extend(ls.into_iter().flat_map(|l| l.layer_heads));
                         }
-                        Err(_) => {
-                            complete_blob_mark = false;
-                            complete_git_mark = false;
-                        }
+                        Err(_) => (complete_blob_mark, complete_git_mark) = (false, false),
                     }
                 }
                 Ok(())
             })?;
             if !collect_checkpoint_roots(&self.project_dir.join("checkpoints"), &mut roots) {
-                complete_git_mark = false;
-                complete_blob_mark = false;
+                (complete_blob_mark, complete_git_mark) = (false, false);
             }
             let mut git_root_trees: HashSet<GitOid> = HashSet::new();
             let mut mark_input = |(tree, heads): (String, BTreeMap<String, String>)| -> Result<()> {
@@ -632,7 +641,7 @@ impl Repo {
                     }
                 }
             }
-            let mut commits_map: std::collections::HashMap<String, (String, String)> = std::collections::HashMap::new();
+            let mut commits_map: HashMap<String, (String, String)> = HashMap::new();
             each_row(conn, "SELECT oid, tree_id, parents_json FROM commits", |r| {
                 commits_map.insert(r.get(0)?, (r.get(1)?, r.get(2)?));
                 Ok(())
@@ -678,8 +687,7 @@ impl Repo {
                         true
                     }
                     Err(_) => {
-                        complete_git_mark = false;
-                        complete_blob_mark = false;
+                        (complete_blob_mark, complete_git_mark) = (false, false);
                         false
                     }
                 };
@@ -809,7 +817,7 @@ fn dir_apparent_bytes(dir: &Path) -> u64 {
     while let Some(d) = stack.pop() {
         let Ok(rd) = fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
-            let Ok(m) = fs::symlink_metadata(e.path()) else { continue };
+            let Ok(m) = e.path().symlink_metadata() else { continue };
             if m.is_dir() {
                 stack.push(e.path());
             } else {
@@ -827,10 +835,10 @@ fn read_active_mount_points() -> Option<HashSet<PathBuf>> {
 #[cfg(unix)]
 fn dir_contains_mount_or_other_dev(dir: &Path, expected_dev: u64, mounts: &HashSet<PathBuf>) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let Ok(meta) = fs::symlink_metadata(dir) else {
+    let Ok(meta) = dir.symlink_metadata() else {
         return true;
     };
-    if meta.file_type().is_symlink() {
+    if meta.is_symlink() {
         return false;
     }
     if meta.dev() != expected_dev || mounts.contains(dir) {
@@ -890,7 +898,7 @@ fn path_dev(p: &Path) -> Option<u64> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        fs::symlink_metadata(p).ok().map(|m| m.dev())
+        p.symlink_metadata().ok().map(|m| m.dev())
     }
     #[cfg(not(unix))]
     {
@@ -925,8 +933,7 @@ fn sweep_trash_dir(
         return 0;
     }
     // Verify the owning root is a genuine Layr project before deleting anything.
-    let db = project_dir.join("meta.sqlite");
-    if !fs::symlink_metadata(&db).is_ok_and(|m| m.is_file()) || crate::db::ProjectDb::probe_layr_project_db(&db) != Some(true) {
+    if !is_layr_project_dir(project_dir) {
         return 0;
     }
     // Only parse /proc/self/mountinfo when there are actual trash directories to sweep.
@@ -942,12 +949,12 @@ fn sweep_trash_dir(
     }
     let mut removed = 0;
     for p in entries {
-        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        if is_stopped(stop) {
             break;
         }
         if remove_dir_safe_inner(&p, expected_dev, &mounts, stop) {
             removed += 1;
-        } else if !stop.is_some_and(|s| s.load(Ordering::Relaxed))
+        } else if !is_stopped(stop)
             && let Some(ref mut f) = failed
         {
             f.insert(p);
@@ -959,14 +966,13 @@ fn sweep_trash_dir(
 
 pub(crate) fn dir_has_direct_project_db(dir: &Path) -> bool {
     let db = dir.join("meta.sqlite");
-    fs::symlink_metadata(&db).is_ok_and(|m| m.is_file())
-        && !matches!(crate::db::ProjectDb::probe_layr_project_db(&db), Some(false))
+    is_plain_file(&db) && !matches!(ProjectDb::probe_layr_project_db(&db), Some(false))
 }
 
 /// Single-pass bottom-up safe remover. Returns `true` if removed, `false` if preserved, cancelled,
 /// or an I/O error prevented safe removal. Always preserves mount points and Layr project DBs.
 fn remove_dir_safe_inner(path: &Path, expected_dev: Option<u64>, mounts: &HashSet<PathBuf>, stop: Option<&AtomicBool>) -> bool {
-    if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+    if is_stopped(stop) {
         return false;
     }
     let Ok(opt_meta) = lstat_opt(path) else {
@@ -976,7 +982,7 @@ fn remove_dir_safe_inner(path: &Path, expected_dev: Option<u64>, mounts: &HashSe
         return true;
     };
     #[cfg(unix)]
-    if !meta.file_type().is_symlink()
+    if !meta.is_symlink()
         && (mounts.contains(path)
             || (meta.is_dir() && {
                 use std::os::unix::fs::MetadataExt;
@@ -1016,7 +1022,7 @@ fn remove_dir_safe_inner(path: &Path, expected_dev: Option<u64>, mounts: &HashSe
     };
     let mut kept = false;
     for entry in rd {
-        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        if is_stopped(stop) {
             return false;
         }
         let Ok(e) = entry else {
@@ -1090,8 +1096,7 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
                 if is_root
                     && let Ok(canon) = fs::canonicalize(&p)
                     && canon.is_dir()
-                    && fs::symlink_metadata(canon.join("meta.sqlite")).is_ok_and(|sm| sm.is_file())
-                    && crate::db::ProjectDb::probe_layr_project_db(&canon.join("meta.sqlite")) == Some(true)
+                    && is_layr_project_dir(&canon)
                 {
                     #[cfg(unix)]
                     let new_ino = fs::metadata(&canon)
@@ -1110,7 +1115,7 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
                     continue;
                 }
                 if (!inside_project && fs::metadata(&p).is_ok_and(|tm| tm.is_dir()))
-                    || crate::db::ProjectDb::probe_layr_project_db(&p.join("meta.sqlite")) != Some(false)
+                    || ProjectDb::probe_layr_project_db(&p.join("meta.sqlite")) != Some(false)
                 {
                     complete = false;
                 }
@@ -1138,7 +1143,7 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
             }
             let db_path = p.join("meta.sqlite");
             let is_proj = match lstat_opt(&db_path) {
-                Ok(Some(sm)) if sm.is_file() => match crate::db::ProjectDb::probe_layr_project_db(&db_path) {
+                Ok(Some(sm)) if sm.is_file() => match ProjectDb::probe_layr_project_db(&db_path) {
                     Some(true) => {
                         out.push(p.clone());
                         true
@@ -1172,19 +1177,15 @@ fn collect_checkpoint_roots(ckpt_dir: &Path, roots: &mut Vec<(String, String)>) 
     };
     let mut complete = true;
     let mut ingest = |p: &Path| -> bool {
-        if !fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) {
+        if !is_plain_file(p) {
             return false;
         }
-        let Ok(map) = fs::read_to_string(p)
-            .ok()
-            .and_then(|r| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&r).ok())
-            .ok_or(())
-        else {
+        let Some(map) = fs::read_to_string(p).ok().and_then(|r| serde_json::from_str::<Map<String, Value>>(&r).ok()) else {
             return false;
         };
         match map.get("base_heads") {
-            None | Some(serde_json::Value::Null) => true,
-            Some(serde_json::Value::Object(obj)) => {
+            None | Some(Value::Null) => true,
+            Some(Value::Object(obj)) => {
                 for (l, o) in obj {
                     let Some(s) = o.as_str() else {
                         return false;
@@ -1204,11 +1205,11 @@ fn collect_checkpoint_roots(ckpt_dir: &Path, roots: &mut Vec<(String, String)>) 
             continue;
         };
         let lp = le.path();
-        let Ok(lm) = fs::symlink_metadata(&lp) else {
+        let Ok(lm) = lp.symlink_metadata() else {
             complete = false;
             continue;
         };
-        if lm.file_type().is_symlink() {
+        if lm.is_symlink() {
             complete = false;
             continue;
         }
@@ -1225,19 +1226,13 @@ fn collect_checkpoint_roots(ckpt_dir: &Path, roots: &mut Vec<(String, String)>) 
                     let p = e.path();
                     let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                     if (fname.starts_with("e_") || fname.starts_with("v_")) && fname.ends_with(".meta.json") {
-                        if !ingest(&p) {
-                            complete = false;
-                        }
-                    } else if fname.starts_with("e_") && fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+                        complete &= ingest(&p);
+                    } else if fname.starts_with("e_") && is_plain_dir(&p) {
                         let leg = p.join(".checkpoint.json");
                         match lstat_opt(&leg) {
-                            Ok(Some(_)) => {
-                                if !ingest(&leg) {
-                                    complete = false;
-                                }
-                            }
                             Ok(None) => {}
-                            Err(_) => complete = false,
+                            Ok(Some(_)) if ingest(&leg) => {}
+                            _ => complete = false,
                         }
                     }
                 }
@@ -1400,7 +1395,7 @@ fn mark_native_git_roots(
     let mut complete = true;
     let mut git_dirs: Vec<PathBuf> = line_paths.iter().map(|lp| lp.join(".git")).collect();
     for group in archived_paths {
-        let found: Vec<PathBuf> = group.iter().map(|p| p.join(".git")).filter(|g| fs::symlink_metadata(g).is_ok()).collect();
+        let found: Vec<PathBuf> = group.iter().map(|p| p.join(".git")).filter(|g| g.symlink_metadata().is_ok()).collect();
         if found.is_empty()
             || found.iter().any(|g| crate::resolve_line_git_dir(g.parent().unwrap()).map_or(true, |d| !d.join("HEAD").is_file()))
         {
@@ -1413,9 +1408,7 @@ fn mark_native_git_roots(
     let common = project_dir.join("common.git");
     let registrations = common.join("worktrees").canonicalize().ok();
     if !matches!(lstat_opt(&common), Ok(None)) {
-        if !common.symlink_metadata().is_ok_and(|m| m.is_dir())
-            || !common.join("worktrees").symlink_metadata().is_ok_and(|m| m.is_dir())
-        {
+        if !is_plain_dir(&common) || !is_plain_dir(&common.join("worktrees")) {
             return false;
         }
         let Some(worktrees) = registered_worktrees(&common) else {
@@ -1466,7 +1459,7 @@ fn mark_native_git_roots(
                 }
             },
             Ok(None) => {
-                if fs::symlink_metadata(&raw_dg).is_ok() {
+                if raw_dg.symlink_metadata().is_ok() {
                     complete = false;
                 }
                 continue;
@@ -1518,7 +1511,7 @@ fn mark_native_git_roots(
                     Some(Ok(_)) => args.insert(2, "--single-worktree"),
                     Some(Err(_)) => return false,
                 },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(_) => return false,
             }
         }
@@ -1644,7 +1637,7 @@ fn collect_cache_tree_oids(
 }
 
 fn cache_tree_objects_complete(pool: &ObjectPool, id: &ObjectId, seen: &mut HashSet<ObjectId>) -> bool {
-    walk_cache_tree(pool, id, seen, true, &mut |sub, is_dir, seen| is_dir || pool.collect_blob_closure(sub, seen).is_ok())
+    walk_cache_tree(pool, id, seen, true, &mut |sub, is_dir, seen| is_dir || pool.verify_blob_closure(sub, seen).is_ok())
 }
 
 fn collect_debug_snapshot_blobs(dir: &Path, pool: &ObjectPool, live_blobs: &mut HashSet<ObjectId>) -> bool {
@@ -1674,10 +1667,10 @@ fn collect_debug_snapshot_blobs(dir: &Path, pool: &ObjectPool, live_blobs: &mut 
         let Ok(raw) = fs::read(path) else {
             return false;
         };
-        let Ok(manifest) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&raw) else {
+        let Ok(manifest) = serde_json::from_slice::<Map<String, Value>>(&raw) else {
             return false;
         };
-        let Some(body) = manifest.get("body").and_then(serde_json::Value::as_object) else {
+        let Some(body) = manifest.get("body").and_then(Value::as_object) else {
             return false;
         };
         if pool.has_blob(&state) {

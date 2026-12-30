@@ -1,0 +1,11 @@
+use crate::support::{init_cost_peer_repo, layr_bin};
+use layr_testkit::{assert_cost, cost};
+
+#[test]
+fn contract() {
+    cost::contract(|sb| {
+        let (peer, main, _remote) = init_cost_peer_repo(sb);
+        let (_, c) = sb.layr(layr_bin(), Some(&main), ["peer", "status", "--peer", &peer.url()]).measure().unwrap();
+        assert_cost!(c, { NetRequests == 1, NetBytesReceived >= 16 });
+    });
+}

@@ -4,8 +4,9 @@ use crate::{LineRecord, Repo, git};
 use anyhow::{Context, Result, bail};
 use layr_objects::GitOid;
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
@@ -44,6 +45,14 @@ pub fn resolve_line_git_dir(root: &Path) -> Result<PathBuf> {
         bail!("invalid .git target {}", dir.display());
     }
     Ok(dir.canonicalize()?)
+}
+
+fn is_plain_dir(p: &Path) -> bool {
+    p.symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+
+fn is_plain_file(p: &Path) -> bool {
+    p.symlink_metadata().is_ok_and(|m| m.is_file())
 }
 
 fn plain_dir(path: &Path) -> Result<()> {
@@ -91,9 +100,7 @@ impl Repo {
 
     pub(crate) fn has_valid_common_git_dir(project_dir: &Path) -> bool {
         let common = project_dir.join("common.git");
-        common.symlink_metadata().is_ok_and(|m| m.is_dir())
-            && common.join("HEAD").symlink_metadata().is_ok_and(|m| m.is_file())
-            && common.join("worktrees").symlink_metadata().is_ok_and(|m| m.is_dir())
+        is_plain_dir(&common) && is_plain_file(&common.join("HEAD")) && is_plain_dir(&common.join("worktrees"))
     }
 
     /// `layr sys doctor` label. Open refuses the retired layout, see [`Self::require_common_git`].
@@ -110,10 +117,9 @@ impl Repo {
             }
             return "retired per-line .git mirrors (migrate with layr v2.23.0: `layr sys update --version v2.23.0 --target /tmp/layr-2.23.0 && /tmp/layr-2.23.0 sys migrate-git --apply && rm /tmp/layr-2.23.0`)";
         }
-        let is_file = |p: PathBuf| p.symlink_metadata().is_ok_and(|m| m.is_file());
         for e in fs::read_dir(pdir.join("common.git/worktrees")).ok().into_iter().flatten().flatten() {
             let reg = e.path();
-            if reg.symlink_metadata().is_ok_and(|m| m.is_dir()) && (!is_file(reg.join("HEAD")) || !is_file(reg.join("gitdir"))) {
+            if is_plain_dir(&reg) && (!is_plain_file(&reg.join("HEAD")) || !is_plain_file(&reg.join("gitdir"))) {
                 return "incomplete common.git worktree registration (missing registration dir or HEAD)";
             }
         }
@@ -129,13 +135,13 @@ impl Repo {
                 fs::read_to_string(&dot_git)
                     .ok()
                     .and_then(|s| s.lines().next()?.strip_prefix("gitdir:").map(|t| PathBuf::from(t.trim())))
-            } else if m.file_type().is_symlink() {
+            } else if m.is_symlink() {
                 fs::read_link(&dot_git).ok()
             } else {
                 None
             };
-            if let Some(tp) = raw.map(|tp| if tp.is_absolute() { tp } else { e.path().join(tp) })
-                && !(tp.symlink_metadata().is_ok_and(|tm| tm.is_dir()) && is_file(tp.join("HEAD")))
+            if let Some(tp) = raw.map(|tp| e.path().join(tp))
+                && !(is_plain_dir(&tp) && is_plain_file(&tp.join("HEAD")))
             {
                 return "incomplete common.git worktree registration (missing registration dir or HEAD)";
             }
@@ -195,12 +201,16 @@ impl Repo {
         Ok(id)
     }
 
-    pub(crate) fn registration_path(&self, line: &LineRecord) -> Result<PathBuf> {
-        let id = Self::registration_id(line)?;
+    fn validated_common_git(&self) -> Result<PathBuf> {
         let common = self.common_git();
         plain_dir(&common)?;
         plain_dir(&common.join("worktrees"))?;
-        Ok(common.join("worktrees").join(id))
+        Ok(common)
+    }
+
+    pub(crate) fn registration_path(&self, line: &LineRecord) -> Result<PathBuf> {
+        let id = Self::registration_id(line)?;
+        Ok(self.validated_common_git()?.join("worktrees").join(id))
     }
 
     pub(crate) fn checked_git_dir(&self, line: &LineRecord, root: &Path) -> Result<PathBuf> {
@@ -217,9 +227,10 @@ impl Repo {
         if fs::read_to_string(dir.join("commondir"))?.trim() != "../.." {
             bail!("invalid Git commondir");
         }
-        if (line.mount_kind != "fuse" || !self.vfs_offline(line) || root.join(".git").symlink_metadata().is_ok())
-            && (root.join(".git").symlink_metadata()?.is_symlink() != (line.mount_kind == "fuse")
-                || resolve_line_git_dir(root)? != dir.canonicalize()?)
+        let dot_git = root.join(".git");
+        let dot_meta = dot_git.symlink_metadata();
+        if (line.mount_kind != "fuse" || !self.vfs_offline(line) || dot_meta.is_ok())
+            && (dot_meta?.is_symlink() != (line.mount_kind == "fuse") || resolve_line_git_dir(root)? != dir.canonicalize()?)
         {
             bail!("line '{}' has a modified .git link", line.name);
         }
@@ -228,7 +239,7 @@ impl Repo {
 
     pub(crate) fn relink_worktree(&self, line: &LineRecord, root: &Path) -> Result<()> {
         let dir = self.checked_git_dir(line, root)?;
-        if !dir.join("HEAD").symlink_metadata().is_ok_and(|m| m.is_file()) {
+        if !is_plain_file(&dir.join("HEAD")) {
             bail!("missing .git/HEAD in {}; restore .git/HEAD or inspect .git", dir.display());
         }
         let back = dir.join("gitdir");
@@ -250,9 +261,7 @@ impl Repo {
         if !name.starts_with("refs/heads/") {
             return Ok(());
         }
-        let common = self.common_git();
-        plain_dir(&common)?;
-        plain_dir(&common.join("worktrees"))?;
+        let common = self.validated_common_git()?;
         for (dir, other) in worktree_heads(&common, owner)? {
             if collides(name, &other) {
                 bail!("Git branch {name} conflicts with {other} checked out in {}", dir.display());
@@ -337,8 +346,8 @@ impl Repo {
         line: &LineRecord,
         expected: Option<Option<&str>>,
         publish: bool,
-        stat_hint: Option<&std::collections::HashMap<String, crate::stat_cache::StatEntry>>,
-        tree_hint: Option<&std::collections::BTreeMap<String, crate::repo_merge::GitTreeLeaf>>,
+        stat_hint: Option<&HashMap<String, crate::stat_cache::StatEntry>>,
+        tree_hint: Option<&BTreeMap<String, crate::repo_merge::GitTreeLeaf>>,
     ) -> Result<()> {
         let dir = self.registration_path(line)?;
         let root = Path::new(&line.path);
@@ -598,7 +607,7 @@ impl Repo {
             args.extend_from_slice(scopes);
         }
         let raw = Self::run_git_stdout("--git-dir", dg, &args)?;
-        let current: std::collections::BTreeMap<_, _> = raw.lines().filter_map(|s| s.split_once(' ')).collect();
+        let current: BTreeMap<_, _> = raw.lines().filter_map(|s| s.split_once(' ')).collect();
         let mut edits = Vec::new();
         for (name, allowed) in prune {
             if let Some(&cur) = current.get(name.as_str()) {
@@ -661,7 +670,7 @@ fn worktree_heads(common: &Path, owner: Option<&Path>) -> Result<Vec<(PathBuf, S
     let mut heads = Vec::new();
     let entries = match fs::read_dir(&root) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(heads),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(heads),
         Err(e) => return Err(e.into()),
     };
     visit_worktrees(entries, owner, |dir| {
@@ -699,9 +708,7 @@ pub(crate) fn visit_worktrees(
             inspect(&dir)
         };
         if let Err(e) = read() {
-            if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                && !dir.try_exists()?
-            {
+            if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == ErrorKind::NotFound) && !dir.try_exists()? {
                 continue;
             }
             return Err(e.context(format!("inspect worktree {}", dir.display())));

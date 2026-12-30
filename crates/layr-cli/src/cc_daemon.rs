@@ -39,18 +39,20 @@ mod imp {
     use layr_core::Repo;
     use layr_net::PeerActionCache;
     use serde::{Deserialize, Serialize};
+    use serde_json::{from_str, to_vec};
     use std::collections::HashMap;
     use std::fs;
     use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
     #[cfg(not(target_os = "linux"))]
     use tokio::net::UnixListener;
     use tokio::sync::{Semaphore, oneshot};
+    use tokio::task::spawn_blocking;
 
     /// Refresh cached `Repo` + `PeerActionCache` every 30s so newly added/removed remotes take
     /// effect automatically without restarting the daemon.
@@ -162,7 +164,7 @@ mod imp {
                             && let Ok(permit) = state.remote_put_slots.clone().try_acquire_owned()
                         {
                             let entry_bg = entry.clone();
-                            tokio::task::spawn_blocking(move || {
+                            spawn_blocking(move || {
                                 let _permit = permit;
                                 ActionCache::record_remote_errors(&entry_bg.repo.db, &rem.put_action(&key, &oid, &payload));
                             });
@@ -189,24 +191,18 @@ mod imp {
         }
         #[cfg(target_os = "linux")]
         let listener = {
-            use std::os::unix::fs::PermissionsExt;
             // Matches `UnixListener::bind` (kernel clamps `u32::MAX` to `somaxconn`).
-            const CC_LISTEN_BACKLOG: u32 = u32::MAX;
             let sock = tokio::net::UnixSocket::new_stream().context("create layr-cc UDS socket")?;
             sock.set_permissions(tokio::net::unix::Permissions::from_mode(0o600)).context("set 0600 on layr-cc UDS")?;
             sock.bind(&sock_path).with_context(|| format!("bind layr-cc UDS {}", sock_path.display()))?;
             // Restore owner rw even when a restrictive process umask (e.g. 0200/0777) masked bind().
             let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
-            sock.listen(CC_LISTEN_BACKLOG).with_context(|| format!("listen layr-cc UDS {}", sock_path.display()))?
+            sock.listen(u32::MAX).with_context(|| format!("listen layr-cc UDS {}", sock_path.display()))?
         };
         #[cfg(not(target_os = "linux"))]
         let listener = {
             let listener = UnixListener::bind(&sock_path).with_context(|| format!("bind layr-cc UDS {}", sock_path.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
-            }
+            let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
             listener
         };
 
@@ -219,44 +215,29 @@ mod imp {
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
                     accept_res = listener.accept() => {
-                        let Ok((stream, _)) = accept_res else {
-                            continue;
-                        };
+                        let Ok((stream, _)) = accept_res else { continue };
                         let st = state.clone();
                         tokio::spawn(async move {
                             let (read_half, mut write_half) = stream.into_split();
                             let mut reader = TokioBufReader::new(read_half);
                             let mut line = String::new();
-                            while let Ok(n) = reader.read_line(&mut line).await {
-                                if n == 0 {
-                                    break;
-                                }
+                            while matches!(reader.read_line(&mut line).await, Ok(n) if n > 0) {
                                 let trimmed = line.trim();
-                                let resp = if trimmed.is_empty() {
+                                if trimmed.is_empty() {
                                     line.clear();
                                     continue;
-                                } else {
-                                    match serde_json::from_str::<CcReq>(trimmed) {
-                                        Ok(req) => {
-                                            let st_blk = st.clone();
-                                            match tokio::task::spawn_blocking(move || {
-                                                handle_request(&st_blk, req)
-                                            })
+                                }
+                                let resp = match from_str::<CcReq>(trimmed) {
+                                    Ok(req) => {
+                                        let st_blk = st.clone();
+                                        spawn_blocking(move || handle_request(&st_blk, req))
                                             .await
-                                            {
-                                                Ok(r) => r,
-                                                Err(e) => CcResp::Error {
-                                                    message: format!("daemon worker panic: {e}"),
-                                                },
-                                            }
-                                        }
-                                        Err(e) => CcResp::Error {
-                                            message: format!("invalid request json: {e}"),
-                                        },
+                                            .unwrap_or_else(|e| CcResp::Error { message: format!("daemon worker panic: {e}") })
                                     }
+                                    Err(e) => CcResp::Error { message: format!("invalid request json: {e}") },
                                 };
                                 line.clear();
-                                if let Ok(mut out) = serde_json::to_vec(&resp) {
+                                if let Ok(mut out) = to_vec(&resp) {
                                     out.push(b'\n');
                                     if write_half.write_all(&out).await.is_err() {
                                         break;
@@ -275,7 +256,7 @@ mod imp {
     }
 
     fn send_req(writer: &mut UnixStream, reader: &mut BufReader<UnixStream>, req: &CcReq) -> Option<CcResp> {
-        let mut payload = serde_json::to_vec(req).ok()?;
+        let mut payload = to_vec(req).ok()?;
         payload.push(b'\n');
         writer.write_all(&payload).ok()?;
         writer.flush().ok()?;
@@ -284,14 +265,14 @@ mod imp {
         if n == 0 {
             return None;
         }
-        serde_json::from_str::<CcResp>(line.trim()).ok()
+        from_str::<CcResp>(line.trim()).ok()
     }
 
     fn run_real_compiler(args: &[String]) -> i32 {
         if args.is_empty() {
             return 1;
         }
-        Command::new(&args[0]).args(&args[1..]).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
+        layr_objects::fsutil::user_exec_cmd(&args[0]).args(&args[1..]).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
     }
 
     /// Connect to the local compiler socket only after verifying the socket is owned by the current
@@ -299,18 +280,13 @@ mod imp {
     /// user squatting a predictable `/tmp/layr-cc-*.sock` fallback path can never capture client
     /// environment variables.
     fn connect_verified_cc_socket(sock: &Path) -> Option<UnixStream> {
-        use std::os::unix::fs::MetadataExt;
         // SAFETY: `geteuid` has no preconditions and always succeeds.
         let my_uid = unsafe { libc::geteuid() };
-        let meta = fs::symlink_metadata(sock).ok()?;
-        if meta.uid() != my_uid {
+        if fs::symlink_metadata(sock).ok()?.uid() != my_uid {
             return None;
         }
         let stream = UnixStream::connect(sock).ok()?;
-        if !peer_uid_matches(&stream, my_uid) {
-            return None;
-        }
-        Some(stream)
+        peer_uid_matches(&stream, my_uid).then_some(stream)
     }
 
     #[cfg(target_os = "linux")]
@@ -421,7 +397,6 @@ mod tests {
     use layr_cache::ActionCache;
     use layr_core::Repo;
     use std::fs;
-    use std::process::Command;
 
     #[test]
     fn cc_socket_includes_the_layr_release() {
@@ -446,7 +421,7 @@ mod tests {
     fn cc_daemon_uds_roundtrip_miss_store_and_direct_hit() {
         let Some(real_cc) = ["clang", "cc", "gcc"]
             .into_iter()
-            .find(|c| Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false))
+            .find(|c| std::process::Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false))
         else {
             return;
         };

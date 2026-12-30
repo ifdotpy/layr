@@ -15,18 +15,22 @@
 //! send no ETag get a full pull every cycle, as before.
 
 use anyhow::Result;
-use layr_core::{CommitOptions, FileChangeKind, Repo, SyncMode, now_unix};
+use layr_core::{CommitOptions, FileChangeKind, MAIN_LAYER, Repo, SyncMode, now_unix};
 use layr_net::{
-    PullOutcome, RemoteTransport, effective_remotes, push_snapshot_digest, sync_pull_if_changed, sync_push_with_options,
+    PullOutcome, RemoteTransport, compute_allowed_layers, effective_remotes, push_snapshot_digest, resolve_remote_policy,
+    sync_pull_if_changed, sync_push_with_options,
 };
 use layr_vfs_core::OverlapRegistry;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
+use tokio::task::spawn_blocking;
+use tokio::time::sleep;
 
 const DEFAULT_SYNC_INTERVAL_SECS: u64 = 15;
 const DIRTY_DEBOUNCE_MS: u64 = 2500;
@@ -107,17 +111,7 @@ impl SyncCoordinator {
     pub fn new(home: PathBuf) -> Self {
         Self {
             home,
-            status: Arc::new(Mutex::new(SyncStatusSnapshot {
-                enabled: false,
-                mode: "idle".to_string(),
-                last_sync_at: None,
-                last_error: None,
-                cycles: 0,
-                synced_projects: Vec::new(),
-                dirty_events_seen: 0,
-                last_cycle: CycleCounts::default(),
-                totals: CycleCounts::default(),
-            })),
+            status: Arc::new(Mutex::new(SyncStatusSnapshot { mode: "idle".into(), ..Default::default() })),
             notify: Arc::new(Notify::new()),
             dirty_events: Arc::new(AtomicU64::new(0)),
             pairs: Mutex::new(HashMap::new()),
@@ -149,7 +143,7 @@ impl SyncCoordinator {
     /// then waits on either a VFS dirty notification (debounced 2.5s) or the periodic
     /// interval (`LAYR_SYNC_INTERVAL_SECS`, default 15s).
     pub fn spawn(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
-        let interval_secs = std::env::var("LAYR_SYNC_INTERVAL_SECS")
+        let interval_secs = env::var("LAYR_SYNC_INTERVAL_SECS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&v| v > 0)
@@ -160,19 +154,19 @@ impl SyncCoordinator {
         tokio::spawn(async move {
             // Initial scan so `/_host/health` reflects configured continuous projects immediately.
             let initial = self.clone();
-            let _ = tokio::task::spawn_blocking(move || initial.run_cycle_blocking()).await;
+            let _ = spawn_blocking(move || initial.run_cycle_blocking()).await;
 
             loop {
                 let woken_by_dirty = tokio::select! {
                     _ = self.notify.notified() => true,
-                    _ = tokio::time::sleep(interval) => false,
+                    _ = sleep(interval) => false,
                 };
                 if woken_by_dirty {
                     // Coalesce bursty VFS writes over a 2.5s debounce window.
-                    tokio::time::sleep(debounce).await;
+                    sleep(debounce).await;
                 }
                 let coord = self.clone();
-                let _ = tokio::task::spawn_blocking(move || coord.run_cycle_blocking()).await;
+                let _ = spawn_blocking(move || coord.run_cycle_blocking()).await;
             }
         })
     }
@@ -180,18 +174,15 @@ impl SyncCoordinator {
     /// Execute one complete continuous-sync pass synchronously (called inside `spawn_blocking`).
     pub fn run_cycle_blocking(&self) -> SyncStatusSnapshot {
         let projects = Repo::list_projects(&self.home).unwrap_or_default();
-        let mut synced_projects: Vec<String> = Vec::new();
-        let mut last_error: Option<String> = None;
-        let mut counts = CycleCounts::default();
+        let (mut synced_projects, mut last_error, mut counts, mut seen) = (vec![], None, CycleCounts::default(), vec![]);
         let mut pairs = self.pairs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut seen: Vec<(String, String)> = Vec::new();
 
         for proj in projects {
             let Ok(repo) = Repo::open(&self.home, &proj) else {
                 continue;
             };
             let (_cfg, remotes) = effective_remotes(&repo);
-            let continuous_peer_remotes: Vec<(String, String)> = remotes
+            let continuous_peer_remotes: Vec<_> = remotes
                 .into_iter()
                 .filter(|(_, policy)| {
                     policy.sync == SyncMode::Continuous
@@ -216,7 +207,7 @@ impl SyncCoordinator {
                 let key = (proj.clone(), rname.clone());
                 let state = pairs.entry(key.clone()).or_default();
                 if state.url != *url {
-                    *state = PairState { url: url.clone(), ..PairState::default() };
+                    *state = PairState { url: url.clone(), ..Default::default() };
                 }
                 seen.push(key);
                 counts.pairs += 1;
@@ -243,7 +234,7 @@ impl SyncCoordinator {
 
         let mut guard = self.status.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.enabled = enabled;
-        guard.mode = if enabled { "continuous".to_string() } else { "idle".to_string() };
+        guard.mode = if enabled { "continuous" } else { "idle" }.into();
         guard.synced_projects = synced_projects;
         guard.cycles = guard.cycles.saturating_add(1);
         guard.last_sync_at = Some(now);
@@ -251,7 +242,7 @@ impl SyncCoordinator {
         guard.dirty_events_seen = dirty_seen;
         guard.totals.add(&counts);
         guard.last_cycle = counts;
-        if std::env::var(SYNC_DEBUG_ENV).is_ok_and(|v| v == "1") {
+        if env::var(SYNC_DEBUG_ENV).is_ok_and(|v| v == "1") {
             let c = &guard.last_cycle;
             eprintln!(
                 "layr sync: cycle {}: {} pairs, {} unchanged, {} pulled, {} pushed, {} failed",
@@ -265,7 +256,7 @@ impl SyncCoordinator {
 /// Commit clean, non-conflicting dirty files on `main` for any layer declaring `auto_snap = true`.
 fn auto_snap_eligible_layers(repo: &Repo) -> Result<()> {
     let rcfg = repo.load_repo_config().unwrap_or_default();
-    let auto_layers: Vec<String> = rcfg.layers.iter().filter(|(_, d)| d.auto_snap).map(|(n, _)| n.clone()).collect();
+    let auto_layers: Vec<_> = rcfg.layers.iter().filter(|(_, d)| d.auto_snap).map(|(n, _)| n.clone()).collect();
     if auto_layers.is_empty() {
         return Ok(());
     }
@@ -303,10 +294,13 @@ fn auto_snap_eligible_layers(repo: &Repo) -> Result<()> {
 // A drifted `main` fails the cycle; any other drifted line only holds its own ref back.
 fn held_lines(repo: &Repo, checks_main: bool) -> Result<BTreeMap<String, String>> {
     let mut held = BTreeMap::new();
-    for l in if checks_main { repo.list_lines()? } else { Vec::new() } {
+    if !checks_main {
+        return Ok(held);
+    }
+    for l in repo.list_lines()? {
         let name = l.name.clone();
         if let Err(e) = crate::cmd_net::check_line_record_synced(repo, l) {
-            if name == layr_core::MAIN_LAYER {
+            if name == MAIN_LAYER {
                 return Err(e);
             }
             held.insert(name, format!("{e:#}"));
@@ -324,9 +318,9 @@ fn held_lines(repo: &Repo, checks_main: bool) -> Result<BTreeMap<String, String>
 /// - When `FULL_EXCHANGE_SECS` have passed since the last full exchange, both steps run
 ///   without the ETag and the digest.
 fn sync_project_with_continuous_remote(repo: &Repo, remote_name: &str, state: &mut PairState) -> Result<Exchange> {
-    let checks_main = layr_net::resolve_remote_policy(repo, remote_name).ok().is_some_and(|(_, p)| {
-        let a = layr_net::compute_allowed_layers(&p, None);
-        a.contains("*") || a.contains(layr_core::MAIN_LAYER)
+    let checks_main = resolve_remote_policy(repo, remote_name).ok().is_some_and(|(_, p)| {
+        let a = compute_allowed_layers(&p, None);
+        a.contains("*") || a.contains(MAIN_LAYER)
     });
     held_lines(repo, checks_main)?;
     let full = state.last_full.is_none_or(|t| t.elapsed() >= Duration::from_secs(FULL_EXCHANGE_SECS));
@@ -361,7 +355,7 @@ fn sync_project_with_continuous_remote(repo: &Repo, remote_name: &str, state: &m
     if has_local_refs || !remote_missing_project {
         // Lines drift or recover during the pull: decide after it, and digest exactly what is pushed.
         let held_why = held_lines(repo, checks_main)?;
-        let held: BTreeSet<String> = held_why.keys().cloned().collect();
+        let held: BTreeSet<_> = held_why.keys().cloned().collect();
         // A digest error only costs the skip: push as before.
         let digest = push_snapshot_digest(repo, remote_name, &held).ok();
         let same = !full && digest.is_some() && digest == state.push_digest;

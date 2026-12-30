@@ -131,7 +131,6 @@ mod linux_nbd {
     use super::*;
     use std::fs::{self, OpenOptions};
     use std::os::unix::io::AsRawFd;
-    use std::process::Command;
 
     const NBD_SET_SOCK: libc::c_ulong = 0xab00;
     const NBD_SET_BLKSIZE: libc::c_ulong = 0xab01;
@@ -154,8 +153,10 @@ mod linux_nbd {
 
     pub fn ensure_nbd_module() -> Result<()> {
         if !Path::new("/dev/nbd0").exists() {
-            let status =
-                Command::new("modprobe").args(["nbd", "max_part=0", "nbds_max=64"]).status().context("exec modprobe nbd")?;
+            let status = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Modprobe)
+                .args(["nbd", "max_part=0", "nbds_max=64"])
+                .status()
+                .context("exec modprobe nbd")?;
             if !status.success() {
                 bail!("modprobe nbd failed with {status}");
             }

@@ -80,64 +80,7 @@ pub(crate) fn peer_client_from_url(home: &Path, peer_url: &str) -> Result<Option
     peer_client_from_cfg(&GlobalConfig::load_or_init(home)?, peer_url, None)
 }
 
-pub(crate) fn push_tree_closure_to_peer(
-    pool: &ObjectPool,
-    client: Arc<PeerClient>,
-    tree_id: ObjectId,
-    rt_handle: Option<&tokio::runtime::Handle>,
-) -> Result<usize> {
-    let mut all_ids = HashSet::from([tree_id]);
-    let tree = layr_objects::Tree::decode(&pool.get_blob(&tree_id)?)?;
-    for oid in tree.entries.values().filter_map(|te| te.object_id) {
-        pool.collect_blob_closure(&oid, &mut all_ids)?;
-    }
-    let id_list: Vec<ObjectId> = all_ids.into_iter().collect();
-    let pool = pool.clone();
-    let fut = async move {
-        let mut missing = Vec::new();
-        for page in id_list.chunks(4096) {
-            match client.has_objects(page, &[]).await {
-                Ok(resp) => {
-                    let have: HashSet<&str> = resp.have_blobs.iter().map(String::as_str).collect();
-                    missing.extend(page.iter().filter(|oid| !have.contains(oid.to_hex().as_str())).copied());
-                }
-                Err(_) => missing.extend_from_slice(page),
-            }
-        }
-        if missing.is_empty() {
-            return Ok::<usize, anyhow::Error>(0);
-        }
-        let sem = Arc::new(Semaphore::new(4));
-        let mut set = tokio::task::JoinSet::new();
-        for batch in missing.chunks(64).map(|c| c.to_vec()) {
-            let (permit, c, p) = (sem.clone().acquire_owned().await?, client.clone(), pool.clone());
-            set.spawn(async move {
-                let _permit = permit;
-                let items: Vec<_> = batch
-                    .iter()
-                    .map(|oid| {
-                        Ok::<_, anyhow::Error>((layr_net::protocol::BATCH_KIND_BLOB, oid.to_hex(), p.get_blob_raw_frame(oid)?))
-                    })
-                    .collect::<Result<_>>()?;
-                if !c.batch_put(&items).await? {
-                    for (oid, (_, _, frame)) in batch.iter().zip(&items) {
-                        c.put_blob(oid, frame, false).await?;
-                    }
-                }
-                Ok::<usize, anyhow::Error>(items.len())
-            });
-        }
-        let mut total = 0usize;
-        while let Some(res) = set.join_next().await {
-            total += res??;
-        }
-        Ok(total)
-    };
-    match rt_handle {
-        Some(h) => h.block_on(fut),
-        None => tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(fut),
-    }
-}
+pub(crate) use layr_net::push_tree_closure_to_peer;
 
 impl RemoteChunkFetcher {
     pub fn from_urls(home: &Path, peer_url: Option<&str>, s3_url: Option<&str>) -> Result<Self> {
@@ -187,20 +130,69 @@ impl RemoteChunkFetcher {
 pub type TieredFrames = HashMap<ObjectId, (Vec<u8>, FetchTier)>;
 
 async fn fetch_peer_frames(peer: &PeerClient, ids: &[ObjectId]) -> Result<TieredFrames> {
-    let hexes: Vec<String> = ids.iter().map(ObjectId::to_hex).collect();
-    let batch = peer.batch_get(&hexes, &[]).await?.unwrap_or_default();
-    Ok(batch
-        .into_iter()
-        .filter(|(kind, _, _)| *kind == layr_net::protocol::BATCH_KIND_BLOB)
-        .filter_map(|(_, id_hex, frame)| Some((ObjectId::from_hex(&id_hex).ok()?, (frame, FetchTier::Peer))))
-        .collect())
+    let mut out = HashMap::with_capacity(ids.len());
+    let mut rem: Vec<ObjectId> = {
+        let mut seen = HashSet::with_capacity(ids.len());
+        ids.iter().copied().filter(|id| seen.insert(*id)).collect()
+    };
+    let mut csz = rem.len().clamp(2, 512);
+    while rem.len() >= 2 {
+        let before = rem.len();
+        let mut next = Vec::new();
+        let mut ok_all = true;
+        for chunk in rem.chunks(csz) {
+            let Some((frames, absent)) = peer.batch_get(chunk, &[]).await? else {
+                ok_all = false;
+                next.extend_from_slice(chunk);
+                continue;
+            };
+            layr_objects::cost::add(layr_objects::cost::Cost::NetObjectsReceived, frames.len() as u64);
+            let mut got = HashSet::with_capacity(frames.len());
+            for (kind, id_hex, frame) in frames {
+                if kind == layr_net::protocol::BATCH_KIND_BLOB
+                    && let Ok(id) = ObjectId::from_hex(&id_hex)
+                {
+                    got.insert(id_hex);
+                    out.insert(id, (frame, FetchTier::Peer));
+                }
+            }
+            for &id in chunk {
+                let hex = id.to_hex();
+                if !got.contains(&hex) && !absent.contains(&hex) {
+                    next.push(id);
+                }
+            }
+        }
+        let per_reply = (before - next.len()) / before.div_ceil(csz);
+        rem = next;
+        if !ok_all || per_reply < 2 {
+            break;
+        }
+        csz = per_reply.min(csz);
+    }
+    for id in rem {
+        if let Some(frame) = peer.get_blob(&id).await? {
+            layr_objects::cost::inc(layr_objects::cost::Cost::NetObjectsReceived);
+            out.insert(id, (frame, FetchTier::Peer));
+        }
+    }
+    Ok(out)
 }
 
 async fn fetch_s3_frames(s3: &S3Store, ids: &[ObjectId]) -> TieredFrames {
-    let mut out = HashMap::new();
-    for id in ids {
-        if let Ok(Some(frame)) = s3.get_blob_async(id).await {
-            out.insert(*id, (frame, FetchTier::S3));
+    let sem = Arc::new(tokio::sync::Semaphore::new(16));
+    let mut set = tokio::task::JoinSet::new();
+    for &id in ids {
+        let (s3, sem) = (s3.clone(), sem.clone());
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok()?;
+            s3.get_blob_async(&id).await.ok().flatten().map(|frame| (id, (frame, FetchTier::S3)))
+        });
+    }
+    let mut out = HashMap::with_capacity(ids.len());
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some((id, val))) = res {
+            out.insert(id, val);
         }
     }
     out
@@ -214,45 +206,63 @@ fn decode_raw_chunk(oid: &ObjectId, frame: &[u8]) -> Result<Arc<Vec<u8>>> {
     }
 }
 
-/// Strictly byte-bounded FIFO/LRU chunk cache shared across all mounted trees in a
+/// Strictly byte-bounded true-LRU chunk cache shared across all mounted trees in a
 /// `layr-node-daemon` instance so multi-tree nodes never multiply RAM usage by `ro_trees`.
 pub struct ChunkLru {
     cap_bytes: usize,
     total_bytes: usize,
-    map: HashMap<ObjectId, Arc<Vec<u8>>>,
-    order: VecDeque<ObjectId>,
+    seq: u64,
+    map: HashMap<ObjectId, (Arc<Vec<u8>>, u64)>,
+    order: VecDeque<(ObjectId, u64)>,
 }
 
 impl ChunkLru {
     pub fn with_max_bytes(cap_bytes: usize) -> Self {
         let cap_bytes = cap_bytes.max(4 * 1024 * 1024);
         let est_chunks = (cap_bytes / (256 * 1024)).clamp(16, 4096);
-        Self { cap_bytes, total_bytes: 0, map: HashMap::with_capacity(est_chunks), order: VecDeque::with_capacity(est_chunks) }
+        Self {
+            cap_bytes,
+            total_bytes: 0,
+            seq: 0,
+            map: HashMap::with_capacity(est_chunks),
+            order: VecDeque::with_capacity(est_chunks),
+        }
     }
 
     pub fn contains(&self, id: &ObjectId) -> bool {
         self.map.contains_key(id)
     }
 
-    fn get(&self, id: &ObjectId) -> Option<Arc<Vec<u8>>> {
-        self.map.get(id).cloned()
+    fn get(&mut self, id: &ObjectId) -> Option<Arc<Vec<u8>>> {
+        let (data, stamp) = self.map.get_mut(id)?;
+        self.seq = self.seq.wrapping_add(1);
+        *stamp = self.seq;
+        let out = data.clone();
+        self.order.push_back((*id, self.seq));
+        if self.order.len() > self.map.len().saturating_mul(2).max(256) {
+            self.order.retain(|(k, s)| self.map.get(k).is_some_and(|(_, cur)| *cur == *s));
+        }
+        Some(out)
     }
 
     fn insert(&mut self, id: ObjectId, data: Arc<Vec<u8>>) {
-        if self.map.contains_key(&id) {
+        let added = data.len();
+        if self.map.contains_key(&id) || added > self.cap_bytes {
             return;
         }
-        let added = data.len();
         while self.total_bytes.saturating_add(added) > self.cap_bytes
-            && let Some(evicted) = self.order.pop_front()
+            && let Some((evicted, stamp)) = self.order.pop_front()
         {
-            if let Some(removed) = self.map.remove(&evicted) {
+            if self.map.get(&evicted).is_some_and(|(_, cur)| *cur == stamp)
+                && let Some((removed, _)) = self.map.remove(&evicted)
+            {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.len());
             }
         }
+        self.seq = self.seq.wrapping_add(1);
         self.total_bytes = self.total_bytes.saturating_add(added);
-        self.map.insert(id, data);
-        self.order.push_back(id);
+        self.map.insert(id, (data, self.seq));
+        self.order.push_back((id, self.seq));
     }
 }
 
@@ -283,32 +293,33 @@ impl ChunkStats {
 
     /// Render node chunk cache and mount metrics in Prometheus text exposition format (v0.0.4).
     pub fn render_prometheus_metrics(&self, active_mounts: usize) -> String {
-        let ram = self.mem_hits.load(Ordering::Relaxed);
-        let nvme = self.nvme_hits.load(Ordering::Relaxed);
-        let peer = self.peer_hits.load(Ordering::Relaxed);
-        let s3 = self.s3_hits.load(Ordering::Relaxed);
-        let bytes = self.bytes_fetched.load(Ordering::Relaxed);
-        let rpcs = self.remote_rpcs.load(Ordering::Relaxed);
-        let hotset_prefetched = self.hotset_prefetched_chunks.load(Ordering::Relaxed);
+        let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
         format!(
             "# HELP layr_node_chunk_hits_total Total chunk reads satisfied by cache tier.\n\
              # TYPE layr_node_chunk_hits_total counter\n\
-             layr_node_chunk_hits_total{{tier=\"ram\"}} {ram}\n\
-             layr_node_chunk_hits_total{{tier=\"nvme\"}} {nvme}\n\
-             layr_node_chunk_hits_total{{tier=\"peer\"}} {peer}\n\
-             layr_node_chunk_hits_total{{tier=\"s3\"}} {s3}\n\
+             layr_node_chunk_hits_total{{tier=\"ram\"}} {}\n\
+             layr_node_chunk_hits_total{{tier=\"nvme\"}} {}\n\
+             layr_node_chunk_hits_total{{tier=\"peer\"}} {}\n\
+             layr_node_chunk_hits_total{{tier=\"s3\"}} {}\n\
              # HELP layr_node_remote_rpcs_total Total remote batch-get RPCs issued by this node.\n\
              # TYPE layr_node_remote_rpcs_total counter\n\
-             layr_node_remote_rpcs_total {rpcs}\n\
+             layr_node_remote_rpcs_total {}\n\
              # HELP layr_node_bytes_fetched_total Total compressed chunk bytes fetched from remote tiers.\n\
              # TYPE layr_node_bytes_fetched_total counter\n\
-             layr_node_bytes_fetched_total {bytes}\n\
+             layr_node_bytes_fetched_total {}\n\
              # HELP layr_node_mounts_active Current number of active mounts on this node.\n\
              # TYPE layr_node_mounts_active gauge\n\
              layr_node_mounts_active {active_mounts}\n\
              # HELP layr_node_hotset_prefetched_chunks_total Total learned hot-set chunks enqueued for async prefetch.\n\
              # TYPE layr_node_hotset_prefetched_chunks_total counter\n\
-             layr_node_hotset_prefetched_chunks_total {hotset_prefetched}\n"
+             layr_node_hotset_prefetched_chunks_total {}\n",
+            g(&self.mem_hits),
+            g(&self.nvme_hits),
+            g(&self.peer_hits),
+            g(&self.s3_hits),
+            g(&self.remote_rpcs),
+            g(&self.bytes_fetched),
+            g(&self.hotset_prefetched_chunks),
         )
     }
 }
@@ -1287,11 +1298,15 @@ impl BlockBackend for CowBlockDevice {
                     self.base.read_at(blk_idx * bs, &mut full_blk)?;
                     st = self.state.lock().unwrap();
                 }
-                let s = st.next_slot;
-                st.next_slot += 1;
-                st.file.write_all_at(&full_blk, s * bs)?;
-                st.map.insert(blk_idx, s);
-                s
+                if let Some(&existing) = st.map.get(&blk_idx) {
+                    existing
+                } else {
+                    let s = st.next_slot;
+                    st.next_slot += 1;
+                    st.file.write_all_at(&full_blk, s * bs)?;
+                    st.map.insert(blk_idx, s);
+                    s
+                }
             };
             st.file.write_all_at(&data[..take], slot * bs + in_blk as u64)?;
 
@@ -1395,5 +1410,54 @@ mod push_closure_tests {
         let (u4, _, _) = spawn_peer(r#"{"have_blobs":[]}"#, 200);
         assert!(push_tree_closure_to_peer(&pool, mk_client(u4), tree_id, None).is_err());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn concurrent_cow_writes_to_same_unallocated_block_preserve_both_halves() {
+        let dir = std::env::temp_dir().join(format!("layr-cow-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (img, pool) = (dir.join("base.ext4"), ObjectPool::open(dir.join("pool")).unwrap());
+        std::fs::write(&img, vec![0xAAu8; 256 * 1024]).unwrap();
+        let rep = crate::erofs::build_raw_ext4_tree_to_pool(&img, 1, 64 * 1024, &pool).unwrap();
+        let cm = pool.get_chunk_manifest(&rep.image_oid).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let base = Arc::new(ChunkedBlockDevice::new(
+            rep.manifest,
+            cm.chunks,
+            pool,
+            RemoteChunkFetcher::None,
+            rt.handle().clone(),
+            32,
+            Arc::new(ChunkStats::default()),
+        ));
+        let cow = Arc::new(CowBlockDevice::create(base, dir.join("cow.bin")).unwrap());
+        let (c1, c2) = (cow.clone(), cow.clone());
+        let t1 = std::thread::spawn(move || c1.write_at(0, &[0x11u8; 4096]).unwrap());
+        let t2 = std::thread::spawn(move || c2.write_at(4096, &[0x22u8; 4096]).unwrap());
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert_eq!(cow.dirty_block_count(), 1);
+        let mut out = vec![0u8; 12288];
+        cow.read_at(0, &mut out).unwrap();
+        assert_eq!(&out[..4096], &[0x11u8; 4096]);
+        assert_eq!(&out[4096..8192], &[0x22u8; 4096]);
+        assert_eq!(&out[8192..], &[0xAAu8; 4096]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunk_lru_order_is_bounded_on_repeated_hits() {
+        let mut l = ChunkLru::with_max_bytes(64 << 20);
+        let id = ObjectId::hash_tagged(b"RAW1", b"hot");
+        l.insert(id, Arc::new(vec![0u8; 4096]));
+        for _ in 0..500_000u32 {
+            assert!(l.get(&id).is_some());
+        }
+        assert!(l.order.len() < 1024, "expected bounded order queue, got {}", l.order.len());
+        // Oversized entry (> cap_bytes) must be skipped without evicting existing entries.
+        let huge = ObjectId::hash_tagged(b"RAW1", b"huge");
+        l.insert(huge, Arc::new(vec![0u8; (64 << 20) + 1]));
+        assert!(l.contains(&id), "oversized entry must not evict live cache entries");
+        assert!(!l.contains(&huge), "oversized entry must not be admitted");
     }
 }

@@ -2,18 +2,24 @@
 //! and racy-safe `stat_cache` for native `status()` (avoids decompressing unchanged blobs).
 
 use crate::conflict::{contains_conflict_markers, extract_conflict_hunks, merge_3way_for_path, merge_3way_union};
-use crate::layer::LayerRouter;
+use crate::git_index;
+use crate::layer::{LayerRouter, MAIN_LAYER};
 use crate::model::{CommitRecord, FileChangeKind, FileStatus, LayerRecord, LineRecord, MergeResult, UnionMerge};
-use crate::repo::{FlatFile, Repo, parse_author_name_email};
+use crate::repo::{FlatFile, Repo, parse_author_name_email, push_unique};
 use crate::stat_cache::{StatEntry, StatFence, trusted_device};
 use crate::workspace_walk::{
     WorkspaceFilter, ensure_listing_complete, is_apple_double, walk_workspace_dir, walk_workspace_paths,
 };
 use anyhow::{Context, Result, anyhow, bail};
-use layr_objects::{GitObjKind, GitOid, GitTreeEntry, ObjectPool, encode_git_tree, git_hash};
-use rusqlite::params;
+use layr_objects::{
+    GitObjKind, GitOid, GitTreeEntry, ObjectPool, encode_git_tree,
+    fsutil::{lstat_opt, opt_io},
+    git_hash,
+};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -186,9 +192,7 @@ impl WorkspaceProbe {
             }
             match dir.symlink_metadata() {
                 Ok(meta) => return self.note_meta(root, &meta),
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
-                    cur = dir.parent()
-                }
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => cur = dir.parent(),
                 Err(_) => break,
             }
         }
@@ -198,7 +202,7 @@ impl WorkspaceProbe {
     pub fn dirty(
         &mut self,
         repo: &Repo,
-        conn: &rusqlite::Connection,
+        conn: &Connection,
         line: &LineRecord,
         layer: &str,
         rel: &str,
@@ -216,7 +220,7 @@ impl WorkspaceProbe {
         }
         let meta = match path.symlink_metadata() {
             Ok(m) => m,
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
                 if leaf.is_some() {
                     self.note_closest_ancestor(root, &path);
                 }
@@ -261,7 +265,6 @@ impl WorkspaceProbe {
             return Ok(dirty);
         };
         if meta.is_file() {
-            use rusqlite::OptionalExtension;
             let stat = StatEntry::from_meta(&meta, String::new());
             // No clock reading here: probing a sibling never writes into its workspace.
             if self.device.get_or_init(|| trusted_device(root)).is_some_and(|dev| stat.settled(&StatFence::coarse(dev)))
@@ -326,8 +329,7 @@ impl Repo {
     }
 
     pub(crate) fn read_commit_git_entries(&self, commit_oid: &str) -> Result<BTreeMap<String, GitTreeLeaf>> {
-        let c = self.get_commit(commit_oid)?.ok_or_else(|| anyhow!("commit '{commit_oid}' not found"))?;
-        self.read_git_tree_entries(&GitOid::from_hex(&c.tree_id)?)
+        self.read_git_tree_entries(&GitOid::from_hex(&self.require_commit(commit_oid)?.tree_id)?)
     }
 
     /// Splice path-level changes (`Some(leaf)` = add/update, `None` = delete) onto an optional
@@ -546,12 +548,7 @@ impl Repo {
             let mut cur = child.as_str();
             while let Some((anc, _)) = cur.rsplit_once('/') {
                 if out.contains_key(anc) {
-                    if !conflicted.iter().any(|x| x == anc) {
-                        conflicted.push(anc.to_string());
-                    }
-                    if !conflicted.iter().any(|x| x == child) {
-                        conflicted.push(child.clone());
-                    }
+                    push_unique(&mut conflicted, [anc.to_string(), child.clone()]);
                     to_remove.push(if ours.contains_key(anc) { child.clone() } else { anc.to_string() });
                 }
                 cur = anc;
@@ -571,7 +568,7 @@ impl Repo {
         self.db.write(|tx| Self::set_commit_conflict_paths_tx(tx, commit_oid, paths))
     }
 
-    pub(crate) fn set_commit_conflict_paths_tx(tx: &rusqlite::Transaction<'_>, commit_oid: &str, paths: &[String]) -> Result<()> {
+    pub(crate) fn set_commit_conflict_paths_tx(tx: &Transaction<'_>, commit_oid: &str, paths: &[String]) -> Result<()> {
         if !paths.is_empty() {
             tx.execute(
                 "UPDATE commits SET conflict_paths_json = ?1 WHERE oid = ?2",
@@ -598,15 +595,9 @@ impl Repo {
             }
             let paths = self.get_commit_conflict_paths(oid)?;
             if paths.is_empty() {
-                if !conflicted.iter().any(|p| p == Self::LEGACY_UNSCOPED_CONFLICT) {
-                    conflicted.push(Self::LEGACY_UNSCOPED_CONFLICT.to_string());
-                }
+                push_unique(conflicted, [Self::LEGACY_UNSCOPED_CONFLICT.to_string()]);
             } else {
-                for cp in paths {
-                    if !conflicted.contains(&cp) {
-                        conflicted.push(cp);
-                    }
-                }
+                push_unique(conflicted, paths);
             }
         }
         Ok(())
@@ -674,10 +665,10 @@ impl Repo {
     ) -> Result<MergeResult> {
         let ws_lock = self.lock_line_workspace(line_name)?;
         self.repair_pending_workspace_unlocked(line_name)?;
-        let mut line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+        let mut line = self.require_line(line_name)?;
         self.ensure_line_clean_unlocked(&line, op_verb)?;
         let head_oid = line.layer_heads.get("main").cloned().ok_or_else(|| anyhow!("line '{line_name}' has no commits"))?;
-        let head_c = self.get_commit(&head_oid)?.ok_or_else(|| anyhow!("commit '{head_oid}' not found"))?;
+        let head_c = self.require_commit(&head_oid)?;
         let old_heads = line.layer_heads.clone();
         let head_entries = self.read_git_tree_entries(&GitOid::from_hex(&head_c.tree_id)?)?;
         let (merged, mut conflicted, conflict_hunks, auto_resolved_paths, union_merged) =
@@ -742,15 +733,13 @@ impl Repo {
     /// Compare a path on disk directly against a `GitTreeLeaf` without decompressing any pool blob.
     pub(crate) fn disk_matches_tree_leaf(dst: &Path, expected: &GitTreeLeaf) -> bool {
         if expected.is_gitlink() {
-            return match fs::symlink_metadata(dst) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-                Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {
-                    fs::read_dir(dst).ok().is_some_and(|mut rd| rd.next().is_none())
-                }
+            return match lstat_opt(dst) {
+                Ok(None) => true,
+                Ok(Some(m)) if m.is_dir() => fs::read_dir(dst).ok().is_some_and(|mut rd| rd.next().is_none()),
                 _ => false,
             };
         }
-        fs::symlink_metadata(dst)
+        dst.symlink_metadata()
             .map_err(anyhow::Error::from)
             .and_then(|meta| Self::entry_matches_leaf(dst, &meta, expected))
             .unwrap_or(false)
@@ -759,7 +748,7 @@ impl Repo {
     /// Compare the entry `meta` describes with `expected`. A read error is an error, not a change.
     fn entry_matches_leaf(dst: &Path, meta: &fs::Metadata, expected: &GitTreeLeaf) -> Result<bool> {
         if expected.is_symlink() {
-            return Ok(meta.file_type().is_symlink()
+            return Ok(meta.is_symlink()
                 && git_hash(GitObjKind::Blob, fs::read_link(dst)?.as_os_str().as_encoded_bytes()) == expected.oid);
         }
         if expected.is_gitlink() || !meta.is_file() {
@@ -786,7 +775,7 @@ impl Repo {
                 return false;
             }
             #[cfg(unix)]
-            if let (Ok(m1), Ok(m2)) = (fs::symlink_metadata(dst), fs::symlink_metadata(root.join(old_rel))) {
+            if let (Ok(m1), Ok(m2)) = (dst.symlink_metadata(), root.join(old_rel).symlink_metadata()) {
                 if m1.dev() != m2.dev() || m1.ino() != m2.ino() {
                     return false;
                 }
@@ -806,19 +795,12 @@ impl Repo {
         new_oid: Option<&str>,
         router_override: Option<&LayerRouter>,
     ) -> Result<Vec<(String, Option<GitTreeLeaf>, Option<GitTreeLeaf>)>> {
-        let tree_of = |oid: Option<&str>| {
-            oid.map(|o| {
-                let c = self.get_commit(o)?.ok_or_else(|| anyhow!("commit '{o}' not found"))?;
-                GitOid::from_hex(&c.tree_id)
-            })
-            .transpose()
-        };
+        let tree_of = |oid: Option<&str>| oid.map(|o| GitOid::from_hex(&self.require_commit(o)?.tree_id)).transpose();
         let (old_tree, new_tree) = (tree_of(old_oid)?, tree_of(new_oid)?);
-        let owned_router = if router_override.is_none() {
-            self.list_layers().ok().and_then(|ls| LayerRouter::from_layers(&ls).ok())
-        } else {
-            None
-        };
+        let owned_router = router_override
+            .is_none()
+            .then(|| self.list_layers().ok().and_then(|ls| LayerRouter::from_layers(&ls).ok()))
+            .flatten();
         let router = router_override.or(owned_router.as_ref());
         let root = Path::new(&line.path);
         if old_oid != new_oid {
@@ -833,7 +815,7 @@ impl Repo {
                 idx_diff.insert(path.clone(), nl.clone());
             }
             let rel = String::from_utf8(path)?;
-            if router.as_ref().is_some_and(|r| r.layer_for_path(&rel) != crate::layer::MAIN_LAYER) {
+            if router.as_ref().is_some_and(|r| r.layer_for_path(&rel) != MAIN_LAYER) {
                 return Ok(());
             }
             if ol.as_ref().zip(nl.as_ref()).is_none_or(|(o, n)| !o.same_as(n)) {
@@ -842,7 +824,7 @@ impl Repo {
             Ok(())
         })?;
         if let (Some(ot), Some(nt)) = (old_tree, new_tree) {
-            crate::git_index::note_tree_diff(ot, nt, idx_diff);
+            git_index::note_tree_diff(ot, nt, idx_diff);
         }
         let deleted_map: BTreeMap<String, GitTreeLeaf> = diff
             .iter()
@@ -874,7 +856,7 @@ impl Repo {
                     }
                     let Ok(md) = dst.symlink_metadata() else { continue };
                     if Self::disk_matches_tree_leaf(&dst, nf)
-                        || (md.is_dir() && !md.file_type().is_symlink() && Self::dir_entries_all_in(root, &dst, &deleted_paths)?)
+                        || (md.is_dir() && Self::dir_entries_all_in(root, &dst, &deleted_paths)?)
                         || Self::is_case_only_rename_alias(root, rel, &dst, &deleted_paths, &deleted_map)
                     {
                         continue;
@@ -885,7 +867,7 @@ impl Repo {
                     let md = dst.symlink_metadata().ok();
                     let gl_bump = of.is_gitlink()
                         && nl.as_ref().is_some_and(GitTreeLeaf::is_gitlink)
-                        && md.as_ref().is_none_or(|m| m.is_dir() && !m.file_type().is_symlink());
+                        && md.as_ref().is_none_or(fs::Metadata::is_dir);
                     if gl_bump
                         || (md.is_none() && nl.is_none())
                         || Self::disk_matches_tree_leaf(&dst, of)
@@ -938,16 +920,8 @@ impl Repo {
             if let Ok(md) = p.symlink_metadata()
                 && !self.is_managed_cache_symlink(&p)
             {
-                let rm = if of.is_gitlink() && md.is_dir() && !md.file_type().is_symlink() {
-                    fs::remove_dir(&p)
-                } else {
-                    fs::remove_file(&p)
-                };
-                if let Err(e) = rm
-                    && e.kind() != std::io::ErrorKind::NotFound
-                {
-                    return Err(e).with_context(|| format!("remove deleted tracked file {}", p.display()));
-                }
+                let rm = if of.is_gitlink() && md.is_dir() { fs::remove_dir(&p) } else { fs::remove_file(&p) };
+                opt_io(rm).with_context(|| format!("remove deleted tracked file {}", p.display()))?;
                 Self::prune_empty_parents(root, &p);
             }
         }
@@ -982,7 +956,7 @@ impl Repo {
         new_entries: &BTreeMap<String, GitTreeLeaf>,
         router: Option<LayerRouter>,
     ) -> Result<()> {
-        let keep = |rel: &str| router.as_ref().is_none_or(|r| r.layer_for_path(rel) == crate::layer::MAIN_LAYER);
+        let keep = |rel: &str| router.as_ref().is_none_or(|r| r.layer_for_path(rel) == MAIN_LAYER);
         let diff: Vec<_> = old_entries
             .keys()
             .chain(new_entries.keys())
@@ -1014,6 +988,18 @@ impl Repo {
         Ok(out)
     }
 
+    fn ensure_absolute_line_root(line: &LineRecord) -> Result<&Path> {
+        let root = Path::new(&line.path);
+        if !root.is_absolute() {
+            bail!(
+                "line '{}' has an ambiguous relative workspace path '{}'; recreate or re-attach with an absolute path",
+                line.name,
+                line.path
+            );
+        }
+        Ok(root)
+    }
+
     /// Visit every workspace file and link, or with `only` just those at or below its paths when
     /// no tracked path lies in a cache. Returns the populated gitlinks, and whether only `only` was walked.
     pub(crate) fn walk_workspace<F>(
@@ -1028,14 +1014,7 @@ impl Repo {
     where
         F: FnMut(String, String, &Path, &fs::Metadata) -> Result<()>,
     {
-        let root = Path::new(&line.path);
-        if !root.is_absolute() {
-            bail!(
-                "line '{}' has an ambiguous relative workspace path '{}'; recreate or re-attach with an absolute path",
-                line.name,
-                line.path
-            );
-        }
+        let root = Self::ensure_absolute_line_root(line)?;
         if !root.is_dir() {
             return Ok((BTreeMap::new(), false));
         }
@@ -1137,11 +1116,8 @@ impl Repo {
         use rayon::prelude::*;
         let root = Path::new(&line.path);
         let layers = self.effective_layers_for_record(line)?;
-        let git_backed: HashSet<&str> = layers
-            .iter()
-            .filter(|l| l.name == crate::layer::MAIN_LAYER || l.visibility.is_git_backed())
-            .map(|l| l.name.as_str())
-            .collect();
+        let git_backed: HashSet<&str> =
+            layers.iter().filter(|l| l.name == MAIN_LAYER || l.visibility.is_git_backed()).map(|l| l.name.as_str()).collect();
         let fence = StatFence::read(root, fresh);
         let stat_map = if fresh { HashMap::new() } else { self.load_stat_cache(&line.name, fence) };
         let mut pending = Vec::new();
@@ -1212,14 +1188,7 @@ impl Repo {
         if line.mount_kind == "lazy" {
             return Ok(WorkspaceScan::default());
         }
-        let root = Path::new(&line.path);
-        if !root.is_absolute() {
-            bail!(
-                "line '{}' has an ambiguous relative workspace path '{}'; recreate or re-attach with an absolute path",
-                line.name,
-                line.path
-            );
-        }
+        let root = Self::ensure_absolute_line_root(line)?;
         if !root.is_dir() {
             bail!("workspace directory '{}' for line '{}' does not exist", root.display(), line.name);
         }
@@ -1263,9 +1232,8 @@ impl Repo {
         // Every entry that differs from the heads, an untracked one included, is on or below a path the
         // host saw written. When the main layer routes every path and the ignore and cache rules are
         // the heads', only those paths are walked: the others are their head entries, not even stat.
-        let only = live_dirty.filter(|d| {
-            layers.iter().all(|l| l.name == crate::layer::MAIN_LAYER) && !d.contains(".gitignore") && !d.contains("layr.toml")
-        });
+        let only = live_dirty
+            .filter(|d| layers.iter().all(|l| l.name == MAIN_LAYER) && !d.contains(".gitignore") && !d.contains("layr.toml"));
         let (links, sparse) = self.walk_workspace(line, layers, &[], only, Some(&heads), |rel, owner, path, meta| {
             layr_objects::cost::inc(layr_objects::cost::Cost::FilesStat);
             let Some(files) = scan.git.get_mut(&owner) else {
@@ -1288,10 +1256,10 @@ impl Repo {
             Ok(())
         })?;
 
-        if let Some(main) = scan.git.get_mut(crate::layer::MAIN_LAYER) {
+        if let Some(main) = scan.git.get_mut(MAIN_LAYER) {
             // A sparse walk left every other path at its head entry.
             let clean =
-                heads.get(crate::layer::MAIN_LAYER).zip(only.filter(|_| sparse)).into_iter().flat_map(|((entries, _), dirty)| {
+                heads.get(MAIN_LAYER).zip(only.filter(|_| sparse)).into_iter().flat_map(|((entries, _), dirty)| {
                     entries.iter().filter(move |(p, leaf)| !leaf.is_gitlink() && !under(dirty, p))
                 });
             for (p, leaf) in clean {

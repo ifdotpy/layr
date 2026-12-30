@@ -2,20 +2,34 @@
 //! A replacement publishes its VFS endpoint first and waits for that owner
 //! to finish serving its remaining lines. At most one replacement may wait.
 use super::*;
-use anyhow::Context;
+use fs::TryLockError;
+use std::ffi::OsString;
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::{self, Stdio};
+use std::thread;
 
 const OWNER: &str = "host.lock";
 const NEXT: &str = "host.next.lock";
 
 fn open_lock(home: &Path, name: &str) -> Result<fs::File> {
-    Ok(fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(home.join(name))?)
+    Ok(crate::context::open_lock_file(&home.join(name))?)
+}
+
+fn is_locked(file: &fs::File) -> bool {
+    matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+}
+
+fn holds_lock(home: &Path, name: &str, file: &fs::File, pid: u32) -> Result<bool> {
+    Ok(is_locked(file) && fs::read_to_string(home.join(name))? == pid.to_string())
+}
+
+pub(super) fn state_matches(home: &Path, st: &HostStateFile) -> bool {
+    load_host_state(home).is_some_and(|s| s.pid == st.pid && s.control_addr == st.control_addr)
 }
 
 fn mark_owner(mut file: &fs::File) -> Result<()> {
     file.set_len(0)?;
-    write!(file, "{}", std::process::id())?;
+    write!(file, "{}", process::id())?;
     Ok(())
 }
 
@@ -33,10 +47,7 @@ impl Lease {
         let owner = open_lock(home, OWNER)?;
         if let Some(pid) = replace_pid {
             let previous = verified_host(home)?;
-            if previous.pid != pid
-                || !matches!(owner.try_lock(), Err(fs::TryLockError::WouldBlock))
-                || fs::read_to_string(home.join(OWNER))? != pid.to_string()
-            {
+            if previous.pid != pid || !holds_lock(home, OWNER, &owner, pid)? {
                 bail!("daemon changed before restart");
             }
             mark_owner(&next)?;
@@ -58,7 +69,7 @@ impl Lease {
         loop {
             match self.owner.try_lock() {
                 Ok(()) => return mark_owner(&self.owner),
-                Err(fs::TryLockError::WouldBlock) => tokio::time::sleep(Duration::from_millis(100)).await,
+                Err(TryLockError::WouldBlock) => sleep(Duration::from_millis(100)).await,
                 Err(e) => return Err(e.into()),
             }
         }
@@ -68,13 +79,13 @@ impl Lease {
     /// empty lock record means its holder has committed to exit. Keep the
     /// actual lease through unmount and runtime teardown.
     pub fn begin_shutdown(&self, home: &Path) -> Result<()> {
-        let gate = crate::host_vfs::mount_gate(home)?;
+        let gate = host_vfs::mount_gate(home)?;
         gate.lock()?;
         if let Some(next) = &self.waiting {
             next.set_len(0)?;
             match self.owner.try_lock() {
                 Ok(()) => {}
-                Err(fs::TryLockError::WouldBlock) => {
+                Err(TryLockError::WouldBlock) => {
                     // A live predecessor alone must reclaim discovery, after
                     // NEXT releases and it has recovered the successor's lines.
                     if !fs::read_to_string(home.join(OWNER))?.is_empty() {
@@ -110,13 +121,13 @@ fn verified_host(home: &Path) -> Result<HostStateFile> {
 /// Keep serving live lines if discovery or locking temporarily fails.
 pub(super) async fn retire_when_idle(state: &VfsHostState, lease: &Lease) -> fs::File {
     loop {
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        sleep(Duration::from_millis(250)).await;
         match check_handoff(state, lease) {
             Ok(Some(gate)) => return gate,
             Ok(None) => {}
             Err(e) => {
                 eprintln!("layr daemon: handoff check failed, retrying: {e:#}");
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                sleep(Duration::from_secs(2)).await;
             }
         }
     }
@@ -126,7 +137,7 @@ fn check_handoff(state: &VfsHostState, lease: &Lease) -> Result<Option<fs::File>
     let Some(st) = load_host_state(&state.home) else {
         return Ok(None);
     };
-    let Some(mut old) = st.predecessor.filter(|s| s.pid == std::process::id()) else {
+    let Some(mut old) = st.predecessor.clone().filter(|s| s.pid == process::id()) else {
         return Ok(None);
     };
     let next = open_lock(&state.home, NEXT)?;
@@ -135,23 +146,20 @@ fn check_handoff(state: &VfsHostState, lease: &Lease) -> Result<Option<fs::File>
             // Both SIGTERM and a crash release NEXT only after the successor
             // has stopped serving its files. Replay before publishing the old
             // endpoint, so discovery never reports an incomplete set of lines.
-            old.recovery_errors = crate::host_vfs::recovery::recover(state);
-            if load_host_state(&state.home).is_some_and(|s| s.pid == st.pid && s.control_addr == st.control_addr) {
+            old.recovery_errors = host_vfs::recovery::recover(state);
+            if state_matches(&state.home, &st) {
                 save_host_state(&state.home, &old)?;
             }
         }
-        Err(fs::TryLockError::WouldBlock) => {
+        Err(TryLockError::WouldBlock) => {
             if state.hub.list_mounted().is_empty() {
-                let gate = crate::host_vfs::mount_gate(&state.home)?;
+                let gate = host_vfs::mount_gate(&state.home)?;
                 match gate.try_lock() {
                     Ok(()) => {}
-                    Err(fs::TryLockError::WouldBlock) => return Ok(None),
+                    Err(TryLockError::WouldBlock) => return Ok(None),
                     Err(e) => return Err(e.into()),
                 }
-                if state.hub.list_mounted().is_empty()
-                    && fs::read_to_string(state.home.join(NEXT))? == st.pid.to_string()
-                    && matches!(next.try_lock(), Err(fs::TryLockError::WouldBlock))
-                {
+                if state.hub.list_mounted().is_empty() && holds_lock(&state.home, NEXT, &next, st.pid)? {
                     lease.owner.set_len(0)?;
                     return Ok(Some(gate));
                 }
@@ -176,26 +184,21 @@ fn process_exists(pid: u32) -> bool {
 }
 
 pub(super) fn clear_owned_state(home: &Path) {
-    if load_host_state(home).is_some_and(|st| st.pid == std::process::id()) {
+    if load_host_state(home).is_some_and(|st| st.pid == process::id()) {
         let _ = fs::remove_file(home.join("host.json"));
     }
 }
 
 pub(super) fn owner_alive(home: &Path, st: &HostStateFile) -> bool {
     let lock = if st.predecessor.is_some() { NEXT } else { OWNER };
-    open_lock(home, lock).ok().is_some_and(|f| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock)))
-        && fs::read_to_string(home.join(lock)).ok().as_deref() == Some(st.pid.to_string().as_str())
-        && process_exists(st.pid)
+    open_lock(home, lock).and_then(|f| holds_lock(home, lock, &f, st.pid)).unwrap_or(false) && process_exists(st.pid)
 }
 
 pub(super) fn stop(home: &Path, st: &HostStateFile) -> Result<()> {
     let lock = if st.predecessor.is_some() { NEXT } else { OWNER };
     let owner = open_lock(home, lock)?;
     let legacy = st.version.is_none();
-    if !legacy
-        && (!matches!(owner.try_lock(), Err(fs::TryLockError::WouldBlock))
-            || fs::read_to_string(home.join(lock))? != st.pid.to_string())
-    {
+    if !legacy && !holds_lock(home, lock, &owner, st.pid)? {
         if !process_exists(st.pid) {
             bail!("daemon pid {} is no longer running (stale host.json); run `layr daemon start` to replace it", st.pid);
         }
@@ -204,7 +207,7 @@ pub(super) fn stop(home: &Path, st: &HostStateFile) -> Result<()> {
     if (legacy || st.vfs_backend != "peer-only") && health_at(st).is_none() {
         bail!("cannot verify running local daemon (pid {}), leaving it untouched", st.pid);
     }
-    if !process_exists(st.pid) || !load_host_state(home).is_some_and(|s| s.pid == st.pid && s.control_addr == st.control_addr) {
+    if !process_exists(st.pid) || !state_matches(home, st) {
         bail!("daemon changed before shutdown, leaving it untouched");
     }
     #[cfg(unix)]
@@ -227,13 +230,13 @@ pub(super) fn stop(home: &Path, st: &HostStateFile) -> Result<()> {
         if Instant::now() >= deadline {
             bail!("timed out waiting for daemon {} to stop", st.pid);
         }
-        std::thread::sleep(Duration::from_millis(40));
+        thread::sleep(Duration::from_millis(40));
     }
 }
 
 pub fn restart(ctx: &CliCtx) -> Result<()> {
     let st = verified_host(&ctx.home)?;
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = layr_objects::fsutil::user_exec_cmd(env::current_exe()?);
     command
         .current_dir(&ctx.home)
         .arg("--home")
@@ -269,12 +272,12 @@ pub fn restart(ctx: &CliCtx) -> Result<()> {
         if Instant::now() >= deadline {
             bail!("replacement daemon {} did not report ready yet, check 'layr daemon status'", child.id());
         }
-        std::thread::sleep(Duration::from_millis(40));
+        thread::sleep(Duration::from_millis(40));
     }
 }
 
 /// Strip one-shot handoff flags (`--replace-pid`) before re-execing an updated daemon.
-pub(super) fn restart_args(args: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+pub(super) fn restart_args(args: &[OsString]) -> Vec<OsString> {
     let (mut out, mut skip_next) = (Vec::with_capacity(args.len()), false);
     for arg in args {
         if std::mem::take(&mut skip_next) {
@@ -292,76 +295,61 @@ pub(super) fn restart_args(args: &[std::ffi::OsString]) -> Vec<std::ffi::OsStrin
     out
 }
 
-/// True when `launchctl print` output shows a stale LWCR or exit 78 spawn failure.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn launchd_needs_lwcr_reload(print_output: &str) -> bool {
-    print_output.contains("needs LWCR update")
-        || (print_output.contains("job state = spawn failed") && print_output.contains("last exit code = 78"))
-}
+#[cfg(any(target_os = "macos", test))]
+mod launchd {
+    use super::*;
 
-/// True when `launchctl print` output reports the LaunchAgent as currently running.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn launchd_job_is_running(print_output: &str) -> bool {
-    print_output.lines().any(|line| matches!(line.trim(), "state = running" | "job state = running"))
-}
-
-/// Extract the active `pid` from `launchctl print` output, if present.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn launchd_job_pid(print_output: &str) -> Option<u32> {
-    print_output.lines().find_map(|line| line.trim().strip_prefix("pid = ")?.trim().parse::<u32>().ok())
-}
-
-/// POSIX single-quote escaping for shell commands printed in recovery hints.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-/// Extract `(Label, executable)` from JSON produced by `plutil -convert json -o - <plist>`.
-/// Per `launchd.plist(5)`, `Program` takes precedence over `ProgramArguments[0]`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn launch_agent_program(plist_json: &serde_json::Value) -> Option<(String, PathBuf)> {
-    let label = plist_json.get("Label")?.as_str()?.trim();
-    if label.is_empty() {
-        return None;
+    /// True when `launchctl print` output shows a stale LWCR or exit 78 spawn failure.
+    pub(crate) fn launchd_needs_lwcr_reload(print_output: &str) -> bool {
+        print_output.contains("needs LWCR update")
+            || (print_output.contains("job state = spawn failed") && print_output.contains("last exit code = 78"))
     }
-    let program = plist_json
-        .get("Program")
-        .and_then(|v| v.as_str())
-        .or_else(|| {
-            plist_json.get("ProgramArguments").and_then(|v| v.as_array()).and_then(|arr| arr.first()).and_then(|v| v.as_str())
-        })?
-        .trim();
-    (!program.is_empty()).then(|| (label.to_owned(), PathBuf::from(program)))
-}
 
-/// Extract the Layr home configured for a LaunchAgent (`--home <dir>` or `LAYR_HOME`).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn launch_agent_home(plist_json: &serde_json::Value) -> Option<PathBuf> {
-    if let Some(arr) = plist_json.get("ProgramArguments").and_then(|v| v.as_array()) {
-        let mut iter = arr.iter().filter_map(|v| v.as_str());
-        while let Some(arg) = iter.next() {
-            if arg == "--home"
-                && let Some(dir) = iter.next().map(str::trim)
-                && !dir.is_empty()
-            {
-                return Some(PathBuf::from(dir));
-            }
-            if let Some(dir) = arg.strip_prefix("--home=").map(str::trim)
-                && !dir.is_empty()
-            {
-                return Some(PathBuf::from(dir));
+    /// True when `launchctl print` output reports the LaunchAgent as currently running.
+    pub(crate) fn launchd_job_is_running(print_output: &str) -> bool {
+        print_output.lines().any(|line| matches!(line.trim(), "state = running" | "job state = running"))
+    }
+
+    /// Extract the active `pid` from `launchctl print` output, if present.
+    pub(crate) fn launchd_job_pid(print_output: &str) -> Option<u32> {
+        print_output.lines().find_map(|line| line.trim().strip_prefix("pid = ")?.trim().parse::<u32>().ok())
+    }
+
+    /// POSIX single-quote escaping for shell commands printed in recovery hints.
+    pub(crate) fn shell_quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+
+    /// Extract `(Label, executable)` from JSON produced by `plutil -convert json -o - <plist>`.
+    /// Per `launchd.plist(5)`, `Program` takes precedence over `ProgramArguments[0]`.
+    pub(crate) fn launch_agent_program(plist_json: &Value) -> Option<(String, PathBuf)> {
+        let label = plist_json["Label"].as_str()?.trim();
+        let program =
+            plist_json["Program"].as_str().or_else(|| plist_json["ProgramArguments"].as_array()?.first()?.as_str())?.trim();
+        (!label.is_empty() && !program.is_empty()).then(|| (label.to_owned(), PathBuf::from(program)))
+    }
+
+    /// Extract the Layr home configured for a LaunchAgent (`--home <dir>` or `LAYR_HOME`).
+    pub(crate) fn launch_agent_home(plist_json: &Value) -> Option<PathBuf> {
+        let trim_ne = |s: &str| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| PathBuf::from(t))
+        };
+        if let Some(arr) = plist_json["ProgramArguments"].as_array() {
+            let mut iter = arr.iter().filter_map(Value::as_str);
+            while let Some(arg) = iter.next() {
+                let raw = if arg == "--home" { iter.next() } else { arg.strip_prefix("--home=") };
+                if let Some(dir) = raw.and_then(trim_ne) {
+                    return Some(dir);
+                }
             }
         }
+        plist_json["EnvironmentVariables"]["LAYR_HOME"].as_str().and_then(trim_ne)
     }
-    plist_json
-        .get("EnvironmentVariables")
-        .and_then(|v| v.get("LAYR_HOME"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
 }
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use launchd::*;
 
 #[cfg(target_os = "macos")]
 fn same_executable(a: &Path, b: &Path) -> bool {
@@ -373,18 +361,29 @@ fn same_executable(a: &Path, b: &Path) -> bool {
 
 #[cfg(target_os = "macos")]
 fn launchctl_print(uid: u32, label: &str) -> Option<String> {
-    let out = Command::new("/bin/launchctl").args(["print", &format!("gui/{uid}/{label}")]).output().ok()?;
+    let out = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Launchctl)
+        .args(["print", &format!("gui/{uid}/{label}")])
+        .output()
+        .ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(target_os = "macos")]
 fn launchctl_reload(uid: u32, label: &str, plist: &Path) -> bool {
-    let _ = Command::new("/bin/launchctl").args(["bootout", &format!("gui/{uid}/{label}")]).status();
+    let _ = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Launchctl)
+        .args(["bootout", &format!("gui/{uid}/{label}")])
+        .status();
     let domain = format!("gui/{uid}");
     let mut bootstrapped = false;
     for _ in 0..5 {
-        std::thread::sleep(Duration::from_millis(250));
-        if Command::new("/bin/launchctl").arg("bootstrap").arg(&domain).arg(plist).status().is_ok_and(|s| s.success()) {
+        thread::sleep(Duration::from_millis(250));
+        if layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Launchctl)
+            .arg("bootstrap")
+            .arg(&domain)
+            .arg(plist)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
             bootstrapped = true;
             break;
         }
@@ -393,7 +392,7 @@ fn launchctl_reload(uid: u32, label: &str, plist: &Path) -> bool {
         return false;
     }
     for _ in 0..4 {
-        std::thread::sleep(Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(250));
         if let Some(post) = launchctl_print(uid, label) {
             return !launchd_needs_lwcr_reload(&post);
         }
@@ -404,29 +403,33 @@ fn launchctl_reload(uid: u32, label: &str, plist: &Path) -> bool {
 /// Reload macOS user LaunchAgents targeting `exe_path` when `launchd` reports stale LWCR.
 #[cfg(target_os = "macos")]
 pub(crate) fn heal_macos_launch_agents_after_update(default_home: &Path, exe_path: &Path) -> Vec<String> {
-    let Ok(home_dir) = std::env::var("HOME") else {
-        return Vec::new();
+    let Ok(home_dir) = env::var("HOME") else {
+        return vec![];
     };
     let agents_dir = PathBuf::from(home_dir).join("Library/LaunchAgents");
     let Ok(entries) = fs::read_dir(&agents_dir) else {
-        return Vec::new();
+        return vec![];
     };
     // SAFETY: `geteuid` has no preconditions and always succeeds.
     let uid = unsafe { libc::geteuid() };
-    let self_label = std::env::var("XPC_SERVICE_NAME").ok();
-    let mut reloaded = Vec::new();
+    let self_label = env::var("XPC_SERVICE_NAME").ok();
+    let mut reloaded = vec![];
     for entry in entries.flatten() {
         let plist = entry.path();
         if plist.extension().and_then(|e| e.to_str()) != Some("plist") {
             continue;
         }
-        let Ok(out) = Command::new("/usr/bin/plutil").args(["-convert", "json", "-o", "-"]).arg(&plist).output() else {
+        let Ok(out) = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Plutil)
+            .args(["-convert", "json", "-o", "-"])
+            .arg(&plist)
+            .output()
+        else {
             continue;
         };
         if !out.status.success() {
             continue;
         }
-        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        let Ok(json) = serde_json::from_slice::<Value>(&out.stdout) else {
             continue;
         };
         let Some((label, program)) = launch_agent_program(&json) else {
@@ -441,8 +444,11 @@ pub(crate) fn heal_macos_launch_agents_after_update(default_home: &Path, exe_pat
         if !launchd_needs_lwcr_reload(&info) {
             continue;
         }
-        let quoted_target = shell_quote(&format!("gui/{uid}/{label}"));
-        let quoted_plist = shell_quote(&plist.display().to_string());
+        let reload_cmd = format!(
+            "launchctl bootout {} && launchctl bootstrap gui/{uid} {}",
+            shell_quote(&format!("gui/{uid}/{label}")),
+            shell_quote(&plist.display().to_string())
+        );
         if launchd_job_is_running(&info) {
             let agent_home = launch_agent_home(&json).unwrap_or_else(|| default_home.to_path_buf());
             let idle = launchd_job_pid(&info).is_some_and(|pid| {
@@ -453,18 +459,14 @@ pub(crate) fn heal_macos_launch_agents_after_update(default_home: &Path, exe_pat
                 })
             });
             if !idle {
-                eprintln!(
-                    "layr: launchd agent '{label}' needs LWCR reload once active mounts close: launchctl bootout {quoted_target} && launchctl bootstrap gui/{uid} {quoted_plist}"
-                );
+                eprintln!("layr: launchd agent '{label}' needs LWCR reload once active mounts close: {reload_cmd}");
                 continue;
             }
         }
         if launchctl_reload(uid, &label, &plist) {
             reloaded.push(label);
         } else {
-            eprintln!(
-                "layr: failed to reload launchd agent '{label}'; run: launchctl bootout {quoted_target} && launchctl bootstrap gui/{uid} {quoted_plist}"
-            );
+            eprintln!("layr: failed to reload launchd agent '{label}'; run: {reload_cmd}");
         }
     }
     reloaded.sort();
@@ -473,13 +475,13 @@ pub(crate) fn heal_macos_launch_agents_after_update(default_home: &Path, exe_pat
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn heal_macos_launch_agents_after_update(_default_home: &Path, _exe_path: &Path) -> Vec<String> {
-    Vec::new()
+    vec![]
 }
 
 /// Replace the running daemon process image in-place after all locks and listeners are dropped.
 pub(super) fn exec_in_place(exe: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
-    if let Ok(label) = std::env::var("XPC_SERVICE_NAME")
+    if let Ok(label) = env::var("XPC_SERVICE_NAME")
         && !label.is_empty()
         && label != "0"
     {
@@ -489,7 +491,7 @@ pub(super) fn exec_in_place(exe: &Path) -> Result<()> {
             && launchd_needs_lwcr_reload(&info)
         {
             let quoted_target = shell_quote(&format!("gui/{uid}/{label}"));
-            let plist_hint = std::env::var("HOME")
+            let plist_hint = env::var("HOME")
                 .map(|h| shell_quote(&format!("{h}/Library/LaunchAgents/{label}.plist")))
                 .unwrap_or_else(|_| format!("~/{}", shell_quote(&format!("Library/LaunchAgents/{label}.plist"))));
             eprintln!(
@@ -500,8 +502,8 @@ pub(super) fn exec_in_place(exe: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-        Err(Command::new(exe).args(restart_args(&raw_args)).exec())
+        let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
+        Err(layr_objects::fsutil::user_exec_cmd(exe).args(restart_args(&raw_args)).exec())
             .with_context(|| format!("re-execing updated layr binary {}", exe.display()))
     }
     #[cfg(not(unix))]

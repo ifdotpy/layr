@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 //! Shared dev-only test harness for Layr v2 integration and scenario suites.
 //!
 //! Design rules:

@@ -19,7 +19,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -142,10 +141,8 @@ pub fn debug_freeze_with_managed(
     }
 
     let git_head = spec.workspace.as_deref().and_then(|w| {
-        Command::new("git")
-            .arg("-C")
-            .arg(w)
-            .args(["rev-parse", "HEAD"])
+        layr_core::git::local_git_cmd(Some(w), layr_core::git::LocalGitSubcmd::RevParse)
+            .arg("HEAD")
             .output()
             .ok()
             .filter(|o| o.status.success())

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Instant;
 
 const MAX_ATTESTATIONS_PER_SEED: usize = 8;
@@ -205,11 +205,20 @@ pub fn run_memoized_with_vfs_trace(
         }
     }
 
-    // Hash all read files in parallel with rayon + blake3.
-    let read_files: BTreeMap<String, String> = read_candidates
-        .par_iter()
-        .filter_map(|rel| hash_path_content(&workspace.join(rel)).ok().map(|h| (rel.clone(), h)))
-        .collect();
+    // Hash all read files in parallel with rayon + blake3; fail closed (skip caching) if any
+    // traced read path vanished or cannot be hashed.
+    let mut unhashable_input = false;
+    let hashed_reads: Vec<(String, Option<String>)> =
+        read_candidates.par_iter().map(|rel| (rel.clone(), hash_path_content(&workspace.join(rel)).ok())).collect();
+    let mut read_files: BTreeMap<String, String> = BTreeMap::new();
+    for (rel, h) in hashed_reads {
+        match h {
+            Some(s) => {
+                read_files.insert(rel, s);
+            }
+            None => unhashable_input = true,
+        }
+    }
 
     // Negative lookups: exclude anything the command itself created during execution.
     let negative_paths: Vec<String> =
@@ -217,13 +226,22 @@ pub fn run_memoized_with_vfs_trace(
 
     // Directory listings (sorted entry names hash) for sound `readdir`/`glob` invalidation.
     let dir_vec: Vec<String> = traced.dir_paths.into_iter().collect();
-    let dir_entries: BTreeMap<String, String> = dir_vec
+    let hashed_dirs: Vec<(String, Option<String>)> = dir_vec
         .par_iter()
-        .filter_map(|rel| {
+        .map(|rel| {
             let full = if rel.is_empty() { workspace.clone() } else { workspace.join(rel) };
-            hash_dir_listing(&full).ok().map(|h| (rel.clone(), h))
+            (rel.clone(), hash_dir_listing(&full).ok())
         })
         .collect();
+    let mut dir_entries: BTreeMap<String, String> = BTreeMap::new();
+    for (rel, h) in hashed_dirs {
+        match h {
+            Some(s) => {
+                dir_entries.insert(rel, s);
+            }
+            None => unhashable_input = true,
+        }
+    }
 
     let body = VfsAttestationBody {
         schema: 1,
@@ -254,7 +272,7 @@ pub fn run_memoized_with_vfs_trace(
     let att_bytes = serde_json::to_vec(&att)?;
     let att_oid = ObjectId::hash_tagged(b"RAW1", &att_bytes);
     let att_id = att_oid.to_hex();
-    if att.body.exit_code == 0 || spec.cache_failures {
+    if !unhashable_input && (att.body.exit_code == 0 || spec.cache_failures) {
         let _ = store_attestation(&local_store_dir, peer_client.as_deref(), &spec.project, &action_seed, &att_oid, &att_bytes);
     }
 
@@ -469,8 +487,9 @@ fn is_excluded_rel(rel_str: &str, excludes: &[String]) -> bool {
 }
 
 fn workspace_rel(workspace: &Path, abs_path: &Path, excludes: &[String]) -> Option<String> {
-    // Normalize lexically (preserving non-existent paths for ENOENT tracking!)
-    let rel_str = lexical_normalize(abs_path).strip_prefix(workspace).ok()?.to_string_lossy().replace('\\', "/");
+    // Normalize lexically (preserving non-existent paths for ENOENT tracking and literal Unix `\`).
+    let raw = lexical_normalize(abs_path).strip_prefix(workspace).ok()?.to_string_lossy().into_owned();
+    let rel_str = if cfg!(windows) { raw.replace('\\', "/") } else { raw };
     (!is_excluded_rel(&rel_str, excludes)).then_some(rel_str)
 }
 
@@ -557,7 +576,7 @@ fn run_with_workspace_manifest_fallback(
     let mut before_dirs = BTreeSet::new();
     walk_workspace(workspace, workspace, exclude_prefixes, &mut before_files, &mut before_dirs);
 
-    let out = Command::new(&command[0])
+    let out = layr_objects::fsutil::user_exec_cmd(&command[0])
         .args(&command[1..])
         .env_remove("LAYR_PROJECT")
         .env_remove("LAYR_LINE")

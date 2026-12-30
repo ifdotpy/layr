@@ -5,10 +5,17 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
 echo "==> 1. ast-grep rules & rule unit tests"
-ast-grep scan crates/
+ast-grep scan --no-ignore dot --no-ignore hidden --no-ignore vcs crates/
 ast-grep test --skip-snapshot-tests
 python3 - <<'PYTHON'
 import pathlib, re, sys
+
+bad_ignores = [
+    str(p) for p in sorted(pathlib.Path("crates").rglob("*.rs"))
+    if re.search(r"(//|/\*)[^\n]*ast-grep-ignore", p.read_text(errors="ignore"))
+]
+if bad_ignores:
+    sys.exit(f"ast-grep-ignore comments are forbidden under crates/: {bad_ignores}")
 
 def yaml_files(root):
     return sorted(p for p in pathlib.Path(root).rglob("*") if p.is_file() and p.suffix in {".yml", ".yaml"})
@@ -78,6 +85,12 @@ if unexpected_prod:
     sys.exit(f"layr-core: unlisted production dependencies {sorted(unexpected_prod)}. Keep tool-specific code in adapters.")
 if unexpected_dev:
     sys.exit(f"layr-core: unlisted dev dependencies {sorted(unexpected_dev)}.")
+reqwest_users = sorted(
+    p["name"] for p in metadata["packages"]
+    if p["name"] != "layr-net" and any(d["name"] == "reqwest" for d in p["dependencies"])
+)
+if reqwest_users:
+    sys.exit(f"Only layr-net may depend on reqwest (single metered HTTP gateway); found in: {reqwest_users}")
 PYTHON
 
 echo "==> 3. CLI help (-h and --help) compactness budget"

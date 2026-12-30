@@ -3,11 +3,12 @@
 use crate::adapters::{ORIGIN_VERSION, dir_disk_usage, raw_toolchain};
 use crate::cache_common::open_lock_file;
 use crate::store::{
-    CacheEntryRecord, CacheManager, ENTRY_COLUMNS, EVICT_PROTECT_RECENT_SECS, cache_entry_from_row, delete_cache_key_tx,
-    is_real_dir, probe_unpacked_lock_noncreating, remove_path_any, remove_unpacked_if_unused,
+    CacheEntryRecord, CacheManager, ENTRY_COLUMNS, EVICT_PROTECT_RECENT_SECS, action_cache_totals, cache_entry_from_row,
+    delete_cache_key_tx, is_real_dir, probe_unpacked_lock_noncreating, query_cache_entries, remove_path_any,
+    remove_unpacked_if_unused,
 };
 use anyhow::Result;
-use layr_core::{Repo, now_unix};
+use layr_core::{MAIN_LAYER, Repo, WORK_SLOTS_DIR, now_unix};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -92,8 +93,8 @@ fn plan_reachable_entries(
             active_storage_keys.insert(name.clone());
             for raw in [Some(heads_json), pending_json].into_iter().flatten() {
                 let map: BTreeMap<String, String> = serde_json::from_str(&raw)?;
-                if name == layr_core::MAIN_LAYER
-                    && let Some(h) = map.get(layr_core::MAIN_LAYER)
+                if name == MAIN_LAYER
+                    && let Some(h) = map.get(MAIN_LAYER)
                 {
                     rollback_heads.insert(h.clone());
                 }
@@ -121,13 +122,8 @@ fn plan_reachable_entries(
         }
     }
 
-    let rows: Vec<CacheEntryRecord> = conn
-        .prepare(&format!("SELECT {ENTRY_COLUMNS} FROM cache_entries"))?
-        .query_map([], cache_entry_from_row)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let (ac_count, ac_bytes): (i64, i64) =
-        conn.query_row("SELECT COUNT(*), COALESCE(SUM(MAX(bytes, 0)), 0) FROM action_cache", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let rows = query_cache_entries(conn, "", [])?;
+    let (ac_count, ac_bytes) = action_cache_totals(conn)?;
 
     let mut groups: BTreeSet<(String, String, String, String)> = BTreeSet::new();
     let mut kept_keys: HashSet<EntryKey> = HashSet::new();
@@ -166,8 +162,8 @@ fn plan_reachable_entries(
     let mut report = ReachableGcReport {
         active_lines,
         root_commits: root_commits.len(),
-        action_cache_entries: ac_count.max(0) as usize,
-        action_cache_bytes: ac_bytes.max(0) as u64,
+        action_cache_entries: ac_count,
+        action_cache_bytes: ac_bytes,
         in_use_skipped: leased_only.iter().map(|tree| format!("_unpacked/{tree}")).collect(),
         ..Default::default()
     };
@@ -209,7 +205,7 @@ fn sweep_orphan_work_slots(
     let Some(caches) = repo.validated_caches_root() else {
         return Ok((0, 0));
     };
-    let slots_root = caches.join(layr_core::WORK_SLOTS_DIR);
+    let slots_root = caches.join(WORK_SLOTS_DIR);
     if !is_real_dir(&slots_root) {
         return Ok((0, 0));
     }
@@ -233,7 +229,7 @@ fn sweep_orphan_work_slots(
             listed.iter().map(|p| open_lock_file(p, true).ok().flatten().filter(|f| f.try_lock().is_ok())).collect()
         };
         if held.is_none() || list_locks(&store.path()).as_ref() != Some(&listed) {
-            in_use_skipped.push(format!("{}/{key}", layr_core::WORK_SLOTS_DIR));
+            in_use_skipped.push(format!("{WORK_SLOTS_DIR}/{key}"));
             continue;
         }
         if repo.list_lines_with_archived()?.iter().any(|l| l.storage_key() == key || l.name == key) {
@@ -337,7 +333,7 @@ pub(crate) fn sweep_orphan_line_cache_dirs(
     let now = SystemTime::now();
     for entry in fs::read_dir(&canon_caches).into_iter().flatten().flatten() {
         let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        let Ok(meta) = path.symlink_metadata() else { continue };
         if !meta.is_dir() {
             continue;
         }

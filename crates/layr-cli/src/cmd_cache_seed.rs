@@ -31,11 +31,9 @@ pub fn cmd_cache_seed_cc(ctx: &CliCtx, args: CacheSeedCcArgs) -> Result<()> {
     let repo = ctx.open_repo()?;
     let opts = SeedOptions { jobs: args.jobs, limit: args.limit, env: ActionExecCtx::from_current_process().env };
     let report = if let Some(dir) = &args.ninja_dir {
-        let abs_dir = if dir.is_absolute() { dir.clone() } else { ctx.cwd.join(dir) };
-        seed_from_ninja_dir(&repo.pool, &repo.db, &abs_dir, args.ninja.as_deref(), &opts)?
+        seed_from_ninja_dir(&repo.pool, &repo.db, &ctx.resolve_cwd_path(dir), args.ninja.as_deref(), &opts)?
     } else if let Some(compdb) = &args.compdb {
-        let abs_compdb = if compdb.is_absolute() { compdb.clone() } else { ctx.cwd.join(compdb) };
-        seed_from_compdb_file(&repo.pool, &repo.db, &abs_compdb, &opts)?
+        seed_from_compdb_file(&repo.pool, &repo.db, &ctx.resolve_cwd_path(compdb), &opts)?
     } else {
         unreachable!()
     };

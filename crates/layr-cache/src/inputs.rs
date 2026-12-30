@@ -246,7 +246,7 @@ pub(crate) fn capture_obligations(
 
 /// The metadata of a tracked input itself; `None` when it is gone.
 fn lstat_input(path: &Path, rel: &str) -> Result<Option<Metadata>, (SkipReason, String)> {
-    match fs::symlink_metadata(path) {
+    match path.symlink_metadata() {
         Ok(m) => Ok(Some(m)),
         Err(e) if crate::cache_common::is_not_found_or_not_dir(&e) => Ok(None),
         Err(e) => Err((SkipReason::Unknown, format!("cannot stat input '{rel}': {}", e.kind()))),

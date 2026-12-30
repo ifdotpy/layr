@@ -44,14 +44,12 @@ pub fn merge_3way_union(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<(Vec<
 
 fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8], union: bool) -> (MergeOutcome, usize) {
     let mut union_regions = 0usize;
-    if ours == theirs {
-        return (MergeOutcome { content: ours.to_vec(), has_conflicts: false, auto_resolved: false }, 0);
+    let clean = |content: &[u8]| (MergeOutcome { content: content.to_vec(), has_conflicts: false, auto_resolved: false }, 0);
+    if ours == theirs || theirs == base {
+        return clean(ours);
     }
     if ours == base {
-        return (MergeOutcome { content: theirs.to_vec(), has_conflicts: false, auto_resolved: false }, 0);
-    }
-    if theirs == base {
-        return (MergeOutcome { content: ours.to_vec(), has_conflicts: false, auto_resolved: false }, 0);
+        return clean(theirs);
     }
 
     let (Ok(b_str), Ok(o_str), Ok(t_str)) = (std::str::from_utf8(base), std::str::from_utf8(ours), std::str::from_utf8(theirs))

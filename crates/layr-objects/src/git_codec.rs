@@ -42,6 +42,7 @@ pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
 
 /// Compute canonical Git SHA-1 object ID (`"<kind> <len>\0<body>"`).
 pub fn git_hash(kind: GitObjKind, body: &[u8]) -> GitOid {
+    crate::cost::add(crate::cost::Cost::ObjectBytesHashed, body.len() as u64);
     let mut hdr = [0u8; 32];
     let mut cur = std::io::Cursor::new(&mut hdr[..]);
     let _ = write!(cur, "{} {}\0", kind.as_str(), body.len());
@@ -55,6 +56,7 @@ pub fn git_hash(kind: GitObjKind, body: &[u8]) -> GitOid {
 /// Encode a canonical loose Git object (zlib-compressed `"<kind> <len>\0<body>"`).
 pub fn encode_loose_git(kind: GitObjKind, body: &[u8]) -> Result<(GitOid, Vec<u8>)> {
     let oid = git_hash(kind, body);
+    crate::cost::add(crate::cost::Cost::ObjectBytesTranscoded, body.len() as u64);
     let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
     let header = format!("{} {}\0", kind.as_str(), body.len());
     enc.write_all(header.as_bytes())?;
@@ -83,6 +85,8 @@ pub fn decode_loose_git(compressed: &[u8]) -> Result<(GitObjKind, GitOid, Vec<u8
     if actual_len != expected_len {
         bail!("git object length mismatch: header={expected_len}, actual={actual_len}");
     }
+    crate::cost::add(crate::cost::Cost::ObjectBytesTranscoded, actual_len as u64);
+    crate::cost::add(crate::cost::Cost::ObjectBytesHashed, raw.len() as u64);
     let oid = GitOid(sha1_digest(&raw));
     raw.drain(..=nul);
     Ok((kind, oid, raw))

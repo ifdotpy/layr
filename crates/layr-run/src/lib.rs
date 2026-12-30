@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 //! Unified ephemeral `Workspace::run`, `bisect`, `--on <peer>` LAN offload,
 //! and automated `drain_merge_queue` with Atomic Merge-with-Warm-Cache (ADR-0006, ADR-0007).
 
@@ -17,7 +18,7 @@ use layr_collab::{
     verify_attachment,
 };
 use layr_core::{CheckDecl, LineRecord, Repo, now_unix};
-use layr_net::{PeerClient, RemoteRunHandler, RemoteRunRequest, RemoteRunResponse, RemoteTransport, sync_push};
+use layr_net::{PeerClient, RemoteRunHandler, RemoteRunRequest, RemoteRunResponse, RemoteTransport};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -586,7 +587,7 @@ fn run_local(
             {
                 return None;
             }
-            let mut probe = std::process::Command::new(bin);
+            let mut probe = layr_objects::fsutil::user_exec_cmd(bin);
             probe.current_dir(repo.get_line(name).ok()??.path);
             Some(probe)
         });
@@ -1011,7 +1012,7 @@ fn run_on_remote_peer(repo: &Repo, commit_oid: &str, remote_name: &str, spec: &R
         RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => base_url,
         other => bail!("remote '{remote_name}' ({other:?}) does not support `layr run --on`"),
     };
-    let _ = sync_push(repo, remote_name, Some(false))?;
+    let _ = layr_net::sync_push_with_extra_roots(repo, remote_name, Some(false), &[commit_oid.to_string()])?;
     let client = PeerClient::new_with_timeout(base_url, repo.global_cfg.peer.clone(), remote_run_timeout())?;
     let resp = client.remote_run_blocking(
         &repo.project,
@@ -1989,5 +1990,76 @@ mod tests {
         assert!(w_oid.is_empty(), "{w_oid:?}");
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn remote_run_and_speculative_drain_keep_unref_commits_as_push_roots() {
+        use layr_collab::{open_change, queue_change};
+        use layr_core::{CheckDecl, CommitOptions, RepoConfig};
+        use layr_net::{PeerPairState, PeerServer, pair_with_peer};
+
+        let mk_home = |tag: &str| std::env::temp_dir().join(format!("layr-run-rv-{tag}-{}", uuid::Uuid::now_v7().simple()));
+        let paired = |ha: &Path, hb: &Path, rt: &tokio::runtime::Runtime| -> (PeerServer, String) {
+            let st = std::sync::Arc::new(PeerPairState::generate(600, vec![], None));
+            let code = st.code().to_string();
+            let handler = build_remote_run_handler(hb.to_path_buf());
+            let server =
+                rt.block_on(async { PeerServer::bind(hb.to_path_buf(), "127.0.0.1:0", Some(st), Some(handler)).await.unwrap() });
+            let pair = pair_with_peer(ha, Some("demo"), &format!("http://{}", server.local_addr()), &code, vec![]).unwrap();
+            (server, pair.remote_name)
+        };
+
+        // 1. `layr run <amended-away oid> --on <peer>` succeeds even with no ref pointing to `old`.
+        let (ha, hb) = (mk_home("a1"), mk_home("b1"));
+        let a = Repo::init(&ha, "demo").unwrap();
+        let _b = Repo::init(&hb, "demo").unwrap();
+        let dir = PathBuf::from(a.get_line("main").unwrap().unwrap().path);
+        fs::write(dir.join("m.txt"), "one\n").unwrap();
+        a.commit("main", CommitOptions { message: "c0".into(), ..Default::default() }).unwrap();
+        fs::write(dir.join("m.txt"), "old\n").unwrap();
+        let old = a.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap();
+        fs::write(dir.join("m.txt"), "new\n").unwrap();
+        a.commit("main", CommitOptions { message: "c1b".into(), amend: true, ..Default::default() }).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (server, remote) = paired(&ha, &hb, &rt);
+        let a = Repo::open(&ha, "demo").unwrap();
+        let res = run_workspace(
+            &a,
+            RunSpec {
+                rev: old[0].oid.clone(),
+                command: vec!["cat".into(), "m.txt".into()],
+                on_peer: Some(remote),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        server.shutdown();
+        assert_eq!(res.stdout.trim(), "old");
+        let _ = (fs::remove_dir_all(&ha), fs::remove_dir_all(&hb));
+
+        // 2. Speculative queue drain on a peer merges both changes (second is an unref rebased candidate).
+        let (ha, hb) = (mk_home("a2"), mk_home("b2"));
+        let a = Repo::init(&ha, "demo").unwrap();
+        let _b = Repo::init(&hb, "demo").unwrap();
+        let dir = PathBuf::from(a.get_line("main").unwrap().unwrap().path);
+        let mut rcfg = RepoConfig::default();
+        rcfg.checks.insert("smoke".into(), CheckDecl { command: "true".into(), save_caches: false, ..Default::default() });
+        rcfg.save(&dir).unwrap();
+        fs::write(dir.join("base.txt"), "base\n").unwrap();
+        let base = a.commit("main", CommitOptions { message: "base".into(), ..Default::default() }).unwrap();
+        a.protect_ref("refs/heads/main", vec!["smoke".into()], false).unwrap();
+        for n in ["c1", "c2"] {
+            let l = a.line_new(n, Some(&base[0].oid), None).unwrap();
+            fs::write(Path::new(&l.path).join(format!("{n}.txt")), n).unwrap();
+            let c = a.commit(n, CommitOptions { message: n.into(), ..Default::default() }).unwrap();
+            let ch = open_change(&a, &c[0].oid, "refs/heads/main", n, "").unwrap();
+            queue_change(&a, &ch.id).unwrap();
+        }
+        let (server, remote) = paired(&ha, &hb, &rt);
+        let a = Repo::open(&ha, "demo").unwrap();
+        let out = drain_merge_queue_speculative(&a, SpeculativeQueueOptions { max_parallel: 2, peers: vec![remote] }).unwrap();
+        server.shutdown();
+        assert!(out.iter().all(|o| o.merged), "{out:?}");
+        let _ = (fs::remove_dir_all(&ha), fs::remove_dir_all(&hb));
     }
 }

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock};
 
 const DEFAULT_PIN_TTL: Duration = Duration::from_secs(1800);
+const MAX_ACTIVE_UPLOAD_LEASE: Duration = Duration::from_secs(12 * 3600);
 const OPPORTUNISTIC_PRUNE_INTERVAL: Duration = Duration::from_secs(300);
 const UNLINK_BATCH_SIZE: usize = 256;
 
@@ -19,13 +20,18 @@ struct GcPins {
     blobs: HashMap<ObjectId, Instant>,
     git: HashMap<GitOid, Instant>,
     last_prune: Instant,
+    last_activity: Instant,
     pin_ttl: Duration,
 }
 
 impl GcPins {
     fn prune(&mut self, now: Instant, ttl: Duration) {
-        self.blobs.retain(|_, at| now.saturating_duration_since(*at) < ttl);
-        self.git.retain(|_, at| now.saturating_duration_since(*at) < ttl);
+        // Keep pins from an actively streaming upload alive until the upload goes idle for `ttl`
+        // (bounded by `MAX_ACTIVE_UPLOAD_LEASE` so a stalled client cannot leak pins forever).
+        let effective =
+            if now.saturating_duration_since(self.last_activity) < ttl { ttl.max(MAX_ACTIVE_UPLOAD_LEASE) } else { ttl };
+        self.blobs.retain(|_, at| now.saturating_duration_since(*at) < effective);
+        self.git.retain(|_, at| now.saturating_duration_since(*at) < effective);
         self.last_prune = now;
     }
 }
@@ -69,6 +75,7 @@ impl GcCoordinator {
                 blobs: HashMap::new(),
                 git: HashMap::new(),
                 last_prune: Instant::now(),
+                last_activity: Instant::now(),
                 pin_ttl: DEFAULT_PIN_TTL,
             })),
             push_epoch: Arc::new(AtomicU64::new(0)),
@@ -107,6 +114,7 @@ impl GcCoordinator {
         }
         let now = Instant::now();
         let mut pins = self.pins.lock().unwrap_or_else(|e| e.into_inner());
+        pins.last_activity = now;
         if now.saturating_duration_since(pins.last_prune) >= OPPORTUNISTIC_PRUNE_INTERVAL {
             let ttl = pins.pin_ttl;
             pins.prune(now, ttl);

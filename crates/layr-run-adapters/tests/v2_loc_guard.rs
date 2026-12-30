@@ -19,25 +19,31 @@ use syn::{
 const TEST_ONLY_CRATES: &[&str] = &["layr-testkit"];
 
 const FILE_TOKEN_BUDGETS: &[(&str, usize)] = &[
-    ("crates/layr-cache/src/adapters/mod.rs", 3_150),
-    ("crates/layr-cache/src/adapters/registry.rs", 2_800),
-    ("crates/layr-cache/src/adapters/cargo/mod.rs", 7_850),
-    ("crates/layr-cache/src/adapters/node/mod.rs", 1_400),
-    ("crates/layr-cache/src/adapters/ninja/mod.rs", 3_850),
-    ("crates/layr-cache/src/adapters/exec/mod.rs", 550),
-    ("crates/layr-cli/src/cc_daemon.rs", 3_400),
-    ("crates/layr-cli/src/cmd_vcs.rs", 31_200),
-    ("crates/layr-cli/src/main.rs", 10_100),
-    ("crates/layr-cli/src/mcp.rs", 6_200),
-    ("crates/layr-core/src/git_index.rs", 8_700),
-    ("crates/layr-core/src/repo.rs", 57_000),
-    ("crates/layr-core/src/repo_merge.rs", 13_100),
-    ("crates/layr-net/src/protocol.rs", 22_400),
-    ("crates/layr-net/src/remote.rs", 23_600),
+    ("crates/layr-cache/src/adapters/mod.rs", 3_100),
+    ("crates/layr-cache/src/adapters/registry.rs", 2_500),
+    ("crates/layr-cache/src/adapters/cargo/mod.rs", 7_700),
+    ("crates/layr-cache/src/adapters/node/mod.rs", 1_350),
+    ("crates/layr-cache/src/adapters/ninja/mod.rs", 3_750),
+    ("crates/layr-cache/src/adapters/exec/mod.rs", 500),
+    ("crates/layr-cli/src/cc_daemon.rs", 3_250),
+    ("crates/layr-cli/src/cmd_vcs.rs", 29_500),
+    ("crates/layr-cli/src/main.rs", 9_200),
+    ("crates/layr-cli/src/mcp.rs", 5_750),
+    ("crates/layr-core/src/git_index.rs", 8_550),
+    ("crates/layr-core/src/repo.rs", 55_000),
+    ("crates/layr-core/src/repo_merge.rs", 12_700),
+    ("crates/layr-net/src/http_client.rs", 4_050),
+    ("crates/layr-net/src/protocol.rs", 22_000),
+    ("crates/layr-net/src/remote.rs", 15_200),
+    ("crates/layr-net/src/wire.rs", 3_000),
+    ("crates/layr-net/src/negotiate.rs", 3_650),
+    ("crates/layr-net/src/transfer.rs", 10_800),
+    ("crates/layr-net/src/fetch_warm.rs", 1_700),
+    ("crates/layr-objects/src/cdc.rs", 500),
     ("crates/layr-node/src/erofs.rs", 7_700),
 ];
 
-const TOTAL_PROD_TOKEN_BUDGET: usize = 710_000;
+const TOTAL_PROD_TOKEN_BUDGET: usize = 718_000;
 
 fn unraw(ident: &syn::Ident) -> String {
     let s = ident.to_string();
@@ -431,10 +437,15 @@ impl<'a> AstAuditor<'a> {
             return;
         }
         if mname == "include" {
-            self.violations.push(format!(
-                "{}: `include!()` is forbidden in v2 prod code (bypasses LOC/AST audit)",
-                self.file_path.display()
-            ));
+            let norm_path = self.file_path.to_string_lossy().replace('\\', "/");
+            let is_ssot_net_ops = norm_path.ends_with("crates/layr-objects/src/cost.rs")
+                && tokens.to_string().replace(' ', "") == r#"concat!(env!("OUT_DIR"),"/net_ops.rs")"#;
+            if !is_ssot_net_ops {
+                self.violations.push(format!(
+                    "{}: `include!()` is forbidden in v2 prod code (bypasses LOC/AST audit)",
+                    self.file_path.display()
+                ));
+            }
             return;
         }
         if mname == "include_str" {

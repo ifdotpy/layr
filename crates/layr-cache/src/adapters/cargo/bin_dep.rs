@@ -5,6 +5,7 @@ use std::path::Path;
 
 use crate::cache_common::{dep_matches_unbumpable, is_abs_dep_bytes};
 
+use super::watch::{DirHits, PkgRoot, WatchCtx, root_rel_hits, trace_abs_hit};
 use super::{read_with_mtime, write_relocated};
 
 const DEP_INFO_VERSION: u32 = 1;
@@ -120,12 +121,12 @@ pub(super) fn relocate_cargo_binary_dep(path: &Path, pairs: &[(String, String)])
 
 pub(super) fn cargo_binary_dep_hits(
     data: &[u8],
-    wctx: &super::watch::WatchCtx<'_>,
-    unit_root: Option<&super::watch::PkgRoot>,
-    dir_cache: &mut super::watch::DirHits,
+    wctx: &WatchCtx<'_>,
+    unit_root: Option<&PkgRoot>,
+    dir_cache: &mut DirHits,
 ) -> Result<Option<String>> {
     let Some(entries) = parse_cargo_binary_dep(data) else {
-        return Ok(Some(wctx.unbumpable[0].clone()));
+        return Ok(wctx.unproved());
     };
     for (kind, range) in entries {
         if kind == BinDepKind::Target {
@@ -134,9 +135,9 @@ pub(super) fn cargo_binary_dep_hits(
         let p = std::str::from_utf8(&data[range])?;
         if kind == BinDepKind::Package && !Path::new(p).is_absolute() {
             let Some(root) = unit_root else {
-                return Ok(Some(wctx.unbumpable[0].clone()));
+                return Ok(wctx.unproved());
             };
-            if let Some(u) = super::watch::root_rel_hits(root, p, wctx, dir_cache) {
+            if let Some(u) = root_rel_hits(root, p, wctx, dir_cache) {
                 return Ok(Some(u));
             }
             continue;
@@ -148,7 +149,7 @@ pub(super) fn cargo_binary_dep_hits(
         }
         if kind == BinDepKind::Absolute
             && Path::new(p).is_absolute()
-            && let Some(u) = super::watch::trace_abs_hit(p, wctx, dir_cache)
+            && let Some(u) = trace_abs_hit(p, wctx, dir_cache)
         {
             return Ok(Some(u));
         }

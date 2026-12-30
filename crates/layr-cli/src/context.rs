@@ -1,12 +1,37 @@
-use anyhow::{Result, anyhow, bail};
-use layr_core::{Repo, layr_home};
+use anyhow::{Context, Result, bail};
+use layr_core::{GlobalConfig, LineRecord, MAIN_LAYER, ProjectDb, Repo, layr_home};
+use serde::Serialize;
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+pub const GIB: u64 = 1024 * 1024 * 1024;
 
 /// Format helper: convert a byte count to MiB.
 pub fn mib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
+}
+
+/// Format helper: convert a byte count to GiB.
+pub fn gib(bytes: u64) -> f64 {
+    mib(bytes) / 1024.0
+}
+
+pub(crate) fn canon_or(p: &Path) -> PathBuf {
+    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+pub(crate) fn open_lock_file(path: &Path) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)
+}
+
+pub(crate) fn clip_chars(s: &str, max: usize) -> String {
+    let mut chars = s.chars();
+    let mut out: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
 }
 
 /// The first `max` names, then the number left out: `a, b, c, +4 more`.
@@ -17,7 +42,7 @@ pub fn preview<S: AsRef<str>>(names: &[S], max: usize) -> String {
 }
 
 /// Resolved CLI context: `~/.layr` home, active project name, active line name, and cwd.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct CliCtx {
     pub home: PathBuf,
     pub project: Option<String>,
@@ -42,18 +67,12 @@ impl CliCtx {
     }
 
     fn discover_from_cwd(&mut self) {
-        if (self.project.is_none() || self.line.is_none())
-            && let Some((project, line)) = detect_from_cwd(&self.home, &self.cwd)
-            && self.project.as_ref().is_none_or(|p| *p == project)
-        {
-            self.project = Some(project);
-            if self.line.is_none() {
-                self.line = line;
-            }
-        }
-        if self.project.is_none()
-            && let Some((project, line)) = detect_from_marker(&self.cwd)
-        {
+        let found = ((self.project.is_none() || self.line.is_none())
+            .then(|| detect_from_cwd(&self.home, &self.cwd))
+            .flatten()
+            .filter(|(p, _)| self.project.as_ref().is_none_or(|cur| cur == p)))
+        .or_else(|| self.project.is_none().then(|| detect_from_marker(&self.cwd)).flatten());
+        if let Some((project, line)) = found {
             self.project = Some(project);
             if self.line.is_none() {
                 self.line = line;
@@ -91,21 +110,12 @@ impl CliCtx {
     /// Relative paths resolve against `self.cwd`; non-directory paths fail fast.
     pub fn for_cwd(&self, cwd_override: Option<&str>, json: bool) -> Result<Self> {
         if let Some(raw) = cwd_override.filter(|s| !s.trim().is_empty()) {
-            let p = PathBuf::from(raw);
-            let resolved = if p.is_absolute() { p } else { self.cwd.join(p) };
+            let resolved = self.resolve_cwd_path(Path::new(raw));
             if !resolved.is_dir() {
                 bail!("requested cwd '{}' is not an existing directory", resolved.display());
             }
             // Explicit `cwd` must discover project & line solely from `resolved`, never from server `-l` or `LAYR_PROJECT`/`LAYR_LINE`.
-            let mut ctx = Self {
-                home: self.home.clone(),
-                explicit_project: None,
-                explicit_line: None,
-                project: None,
-                line: None,
-                json,
-                cwd: resolved,
-            };
+            let mut ctx = Self { home: self.home.clone(), json, cwd: resolved, ..Default::default() };
             ctx.discover_from_cwd();
             return Ok(ctx);
         }
@@ -118,20 +128,21 @@ impl CliCtx {
         )
     }
 
+    pub fn resolve_cwd_path(&self, p: &Path) -> PathBuf {
+        if p.is_absolute() { p.to_path_buf() } else { self.cwd.join(p) }
+    }
+
     pub fn require_project(&self) -> Result<String> {
         if let Some(ref p) = self.project {
             return Ok(p.clone());
         }
         // Single-project fallback only outside `<home>/projects`, symlinked stores, and nested project DBs.
         let projects_dir = self.home.join("projects");
-        let canon_projects = fs::canonicalize(&projects_dir).unwrap_or_else(|_| projects_dir.clone());
-        let canon_cwd = fs::canonicalize(&self.cwd).unwrap_or_else(|_| self.cwd.clone());
+        let (canon_projects, canon_cwd) = (canon_or(&projects_dir), canon_or(&self.cwd));
         let names = Repo::list_projects(&self.home).unwrap_or_default();
         let inside_projects = canon_cwd.starts_with(&canon_projects)
             || has_nested_project_db(Path::new(""), &canon_cwd)
-            || names
-                .iter()
-                .any(|p| canon_cwd.starts_with(fs::canonicalize(projects_dir.join(p)).unwrap_or_else(|_| projects_dir.join(p))));
+            || names.iter().any(|p| canon_cwd.starts_with(canon_or(&projects_dir.join(p))));
         if !inside_projects && names.len() == 1 {
             let has_rel = list_resolved_lines_readonly(&self.home, &names[0])
                 .is_some_and(|ls| ls.iter().any(|(_, p)| !Path::new(p).is_absolute()));
@@ -142,7 +153,7 @@ impl CliCtx {
         // A missing WAL index can hide a project from read-only discovery.
         // Surface its diagnostic without inferring membership from the path.
         if let Some(name) = project_folder_holding(&self.home, &canon_cwd)
-            && self.home.join("projects").join(&name).join("meta.sqlite-wal").is_file()
+            && projects_dir.join(&name).join("meta.sqlite-wal").is_file()
         {
             Repo::open_project_db_readonly(&self.home, &name)?;
         }
@@ -153,11 +164,19 @@ impl CliCtx {
         )
     }
 
+    pub fn global_config(&self) -> Result<GlobalConfig> {
+        GlobalConfig::load_or_init(&self.home)
+    }
+
     pub fn project_for_workspace(&self, workspace: Option<&Path>) -> Result<String> {
         self.project
             .clone()
             .or_else(|| workspace?.file_name()?.to_str().map(ToOwned::to_owned))
-            .ok_or_else(|| anyhow!("pass -p <project> (or a named workspace directory)"))
+            .context("pass -p <project> (or a named workspace directory)")
+    }
+
+    pub fn project_or(&self, workspace: Option<&Path>, fallback: &str) -> String {
+        self.project_for_workspace(workspace).unwrap_or_else(|_| fallback.to_owned())
     }
 
     pub fn open_repo_with_cascade(home: &Path, project: &str) -> Result<Repo> {
@@ -171,35 +190,41 @@ impl CliCtx {
     }
 
     pub fn open_repo(&self) -> Result<Repo> {
-        let project = self.require_project()?;
-        Self::open_repo_with_cascade(&self.home, &project)
+        Self::open_repo_with_cascade(&self.home, &self.require_project()?)
     }
 
     pub fn active_line(&self) -> String {
-        self.line.clone().unwrap_or_else(|| "main".to_string())
+        self.line.clone().unwrap_or_else(|| MAIN_LAYER.to_string())
+    }
+
+    pub fn open_repo_line(&self) -> Result<(Repo, String)> {
+        Ok((self.open_repo()?, self.active_line()))
     }
 
     /// Refuse `rev` if it names a `refs/remotes/*` ref that the active line's `.git` disagrees on.
     pub fn check_rev_in_active_line(&self, repo: &Repo, rev: Option<&str>) -> Result<()> {
         let Some(rev) = rev.filter(|r| !r.starts_with("run:") && !r.starts_with("crash:")) else { return Ok(()) };
-        repo.resolve_rev_in(None, &self.active_line(), layr_core::MAIN_LAYER, rev).map(drop)
+        repo.resolve_rev_in(None, &self.active_line(), MAIN_LAYER, rev).map(drop)
     }
 
-    pub fn open_line(&self) -> Result<(Repo, String, layr_core::LineRecord)> {
-        let repo = self.open_repo()?;
-        let name = self.active_line();
+    pub fn open_line(&self) -> Result<(Repo, String, LineRecord)> {
+        let (repo, name) = self.open_repo_line()?;
         let line = repo.require_line(&name)?;
         Ok((repo, name, line))
     }
 
     /// Emit compact single-line JSON for `--json` output across all CLI commands.
-    pub fn emit_json<T: serde::Serialize>(&self, value: &T) -> Result<()> {
+    pub fn emit_json<T: Serialize>(&self, value: &T) -> Result<()> {
         crate::output_json(&serde_json::to_string(value)?);
         Ok(())
     }
 
+    pub fn emit_one_or_many<T: Serialize>(&self, items: &[T]) -> Result<()> {
+        if let [one] = items { self.emit_json(one) } else { self.emit_json(&items) }
+    }
+
     /// Emit compact JSON when `--json` is active, otherwise run the human-readable formatter.
-    pub fn emit_or<T: serde::Serialize>(&self, value: &T, human: impl FnOnce()) -> Result<()> {
+    pub fn emit_or<T: Serialize>(&self, value: &T, human: impl FnOnce()) -> Result<()> {
         if self.json {
             self.emit_json(value)
         } else {
@@ -210,17 +235,7 @@ impl CliCtx {
 }
 
 fn has_nested_project_db(base: &Path, target: &Path) -> bool {
-    let mut cur = target;
-    while cur != base {
-        if layr_core::ProjectDb::is_layr_project_db(&cur.join("meta.sqlite")) {
-            return true;
-        }
-        let Some(par) = cur.parent() else {
-            break;
-        };
-        cur = par;
-    }
-    false
+    target.ancestors().take_while(|&cur| cur != base).any(|cur| ProjectDb::is_layr_project_db(&cur.join("meta.sqlite")))
 }
 
 fn list_resolved_lines_readonly(home: &Path, project: &str) -> Option<Vec<(String, String)>> {
@@ -250,7 +265,7 @@ fn list_resolved_lines_readonly(home: &Path, project: &str) -> Option<Vec<(Strin
 fn project_folder_holding(home: &Path, canon_cwd: &Path) -> Option<String> {
     let projects_dir = home.join("projects");
     let canon_projects = fs::canonicalize(&projects_dir).ok()?;
-    let Some(std::path::Component::Normal(first)) = canon_cwd.strip_prefix(&canon_projects).ok()?.components().next() else {
+    let Some(Component::Normal(first)) = canon_cwd.strip_prefix(&canon_projects).ok()?.components().next() else {
         return None;
     };
     let no_symlinks = fs::read_dir(&projects_dir).ok()?.all(|e| e.and_then(|e| e.file_type()).is_ok_and(|t| !t.is_symlink()));
@@ -274,8 +289,11 @@ fn candidate_names(home: &Path, canon_cwd: &Path) -> Vec<String> {
 fn candidate_projects(home: &Path, canon_cwd: &Path) -> Vec<String> {
     match project_folder_holding(home, canon_cwd) {
         Some(name) => {
-            let is_project = layr_core::ProjectDb::is_layr_project_db(&home.join("projects").join(&name).join("meta.sqlite"));
-            if is_project { vec![name] } else { Vec::new() }
+            if ProjectDb::is_layr_project_db(&home.join("projects").join(&name).join("meta.sqlite")) {
+                vec![name]
+            } else {
+                vec![]
+            }
         }
         None => Repo::list_projects(home).unwrap_or_default(),
     }
@@ -289,10 +307,10 @@ fn git_link_project(home: &Path, canon_cwd: &Path) -> Option<String> {
     let dot_git = canon_cwd.ancestors().map(|d| d.join(".git")).find(|g| g.symlink_metadata().is_ok())?;
     let target = fs::read_link(dot_git).ok()?;
     let projects_dir = home.join("projects");
-    let canon_projects = fs::canonicalize(&projects_dir).unwrap_or_else(|_| projects_dir.clone());
+    let canon_projects = canon_or(&projects_dir);
     let rel = target.strip_prefix(&projects_dir).or_else(|_| target.strip_prefix(&canon_projects)).ok()?;
     match rel.components().next()? {
-        std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+        Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
         _ => None,
     }
 }
@@ -331,29 +349,24 @@ fn best_line(home: &Path, projects: &[String], canon_cwd: &Path) -> Option<(usiz
 }
 
 fn detect_from_cwd(home: &Path, cwd: &Path) -> Option<(String, Option<String>)> {
-    let canon_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let canon_cwd = canon_or(cwd);
     // Lines of different projects never nest (attaching refuses overlaps, and a LayrFS mount
     // holds the lines of one project), so a line of the hinted project that holds the cwd is
     // the only match. Otherwise check every candidate.
     let hinted = git_link_project(home, &canon_cwd).and_then(|p| best_line(home, &[p], &canon_cwd));
     if let Some((_, proj, line, lp)) = hinted.or_else(|| best_line(home, &candidate_names(home, &canon_cwd), &canon_cwd)) {
-        if has_nested_project_db(&lp, &canon_cwd) {
-            return None;
-        }
-        return Some((proj, Some(line)));
+        return (!has_nested_project_db(&lp, &canon_cwd)).then_some((proj, Some(line)));
     }
-    let projects = candidate_projects(home, &canon_cwd);
     let projects_dir = home.join("projects");
-    for proj in projects {
-        let proj_dir = projects_dir.join(&proj);
-        let canon_proj = fs::canonicalize(&proj_dir).unwrap_or(proj_dir);
+    for proj in candidate_projects(home, &canon_cwd) {
+        let canon_proj = canon_or(&projects_dir.join(&proj));
         if let Ok(rel) = canon_cwd.strip_prefix(&canon_proj) {
             if has_nested_project_db(&canon_proj, &canon_cwd) {
                 return None;
             }
-            let comps: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+            let comps: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
             return match comps.first().map(String::as_str) {
-                None | Some("runs") | Some("caches") => Some((proj, None)),
+                None | Some("runs" | "caches") => Some((proj, None)),
                 Some("lines") => match comps.get(1) {
                     Some(ln)
                         if Repo::open_project_db_readonly(home, &proj).ok().is_some_and(|(_, conn)| {
@@ -372,23 +385,13 @@ fn detect_from_cwd(home: &Path, cwd: &Path) -> Option<(String, Option<String>)> 
 }
 
 fn detect_from_marker(cwd: &Path) -> Option<(String, Option<String>)> {
-    let mut cur = Some(cwd);
-    while let Some(dir) = cur {
-        let marker = dir.join(".layr-project");
-        if marker.is_file()
-            && let Ok(raw) = fs::read_to_string(&marker)
-        {
-            let mut parts = raw.trim().split(':');
-            if let Some(p) = parts.next()
-                && !p.is_empty()
-            {
-                let l = parts.next().filter(|s| !s.is_empty()).map(str::to_string);
-                return Some((p.to_string(), l));
-            }
-        }
-        cur = dir.parent();
-    }
-    None
+    cwd.ancestors().find_map(|dir| {
+        let raw = fs::read_to_string(dir.join(".layr-project")).ok()?;
+        let mut parts = raw.trim().split(':');
+        let p = parts.next().filter(|s| !s.is_empty())?;
+        let l = parts.next().filter(|s| !s.is_empty()).map(str::to_string);
+        Some((p.to_string(), l))
+    })
 }
 
 #[cfg(test)]

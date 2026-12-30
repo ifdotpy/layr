@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 pub mod config;
 pub mod conflict;
 pub mod db;
@@ -31,10 +32,10 @@ pub use conflict::{
 };
 pub use db::ProjectDb;
 pub use git::{
-    GitImport, GitPushOutcome, git_fetch_public, git_ls_remote_oid, git_push_public, git_push_public_with_lease,
-    import_git_dir_objects, import_git_dir_objects_multi, import_git_objects_batch,
+    GitImport, GitPushOutcome, git_fetch_public, git_fetch_public_with_have, git_ls_remote_oid, git_push_public,
+    git_push_public_with_lease, import_git_dir_objects, import_git_dir_objects_multi, import_git_objects_batch,
 };
-pub use history::{RawFileAtRev, normalize_repo_path};
+pub use history::{RawFileAtRev, normalize_repo_path, path_to_repo_rel};
 pub use layer::{LayerRouter, MAIN_LAYER, unlock_peer_layers};
 pub use model::*;
 pub use repo::{CloneProjectGuard, FlatFile, LineWorkspaceGuard, PreparedMerge, Repo, short_oid};
@@ -5259,5 +5260,24 @@ url = "git://example.com/repo.git"
                 format!("v{i}\n")
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_backslash_filename_round_trips_without_splitting() {
+        let home = tmp_home("unix-backslash-fn");
+        let repo = Repo::init(&home, "app").unwrap();
+        let main_dir = std::path::PathBuf::from(&repo.get_line("main").unwrap().unwrap().path);
+        fs::create_dir_all(main_dir.join("docs")).unwrap();
+        fs::write(main_dir.join("docs").join("back\\slash.txt"), "bs\n").unwrap();
+        snap_msg(&repo, "main", "add literal backslash file");
+        assert!(
+            repo.status("main").unwrap().changes_by_layer.is_empty(),
+            "status must stay clean after committing literal backslash"
+        );
+        let chk = repo.line_fork("main", "chk").unwrap();
+        let chk_dir = std::path::PathBuf::from(&chk.path);
+        assert_eq!(fs::read_to_string(chk_dir.join("docs").join("back\\slash.txt")).unwrap(), "bs\n");
+        assert!(!chk_dir.join("docs/back/slash.txt").exists(), "backslash must not split into a subdirectory on Unix");
     }
 }

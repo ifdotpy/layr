@@ -1,0 +1,19 @@
+id: v2-one-metered-http-client
+valid:
+  - |
+    async fn fetch_via_metered(c: &layr_net::MeteredHttpClient, url: &str) -> anyhow::Result<()> {
+        let _ = c.send(layr_objects::cost::NetOp::new("peer/health"), http::Method::GET, url, &[], vec![]).await?;
+        Ok(())
+    }
+invalid:
+  - |
+    async fn bypass_reqwest_async(url: &str) {
+        let _ = reqwest::Client::new().get(url).send().await;
+    }
+  - |
+    fn bypass_reqwest_blocking(url: &str) {
+        let _ = reqwest::blocking::get(url);
+    }
+  - |
+    use reqwest::Client;
+    fn bypass_reqwest_use() -> Client { Client::new() }

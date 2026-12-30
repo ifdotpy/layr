@@ -1,0 +1,14 @@
+id: v2-one-metered-http-client
+language: rust
+severity: error
+message: >-
+  Direct `reqwest` HTTP usage belongs exclusively in `crates/layr-net/src/http_client.rs`
+  so `Cost::NetRequests`, `Cost::NetBytesSent`, `Cost::NetBytesReceived`, and
+  `costs_net/` operation tracking cannot be bypassed.
+files:
+  - crates/**/*.rs
+ignores:
+  - crates/layr-net/src/http_client.rs
+rule:
+  kind: identifier
+  regex: '^reqwest$'

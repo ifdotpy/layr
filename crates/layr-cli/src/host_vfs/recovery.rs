@@ -1,6 +1,7 @@
 //! SQLite owns line membership and layer heads. The journal owns edits, checkpoints
 //! and managed links. Persist only the mount properties that neither records.
 use super::*;
+use layr_vfs_core::MetadataJournal;
 
 const FILE: &str = "mount.json";
 
@@ -22,13 +23,13 @@ fn read_metadata(state: &Path) -> Result<MountMetadata> {
     if !path.symlink_metadata().context("missing mount metadata, cannot determine write policy")?.is_file() {
         bail!("invalid mount metadata");
     }
-    Ok(serde_json::from_slice(&fs::read(path)?)?)
+    Ok(from_slice(&fs::read(path)?)?)
 }
 
 pub(super) fn save_baseline(vfs: &LineVfs) -> Result<()> {
     let mut metadata = read_metadata(vfs.state_dir())?;
     metadata.baseline_mtime = vfs.baseline_mtime();
-    write_file_atomic(&vfs.state_dir().join(FILE), &serde_json::to_vec(&metadata)?)
+    write_file_atomic(&vfs.state_dir().join(FILE), &to_vec(&metadata)?)
 }
 
 pub(super) fn mount(
@@ -55,7 +56,7 @@ pub(super) fn mount(
             allow_write,
             deny_write,
         };
-        write_file_atomic(&vfs.state_dir().join(FILE), &serde_json::to_vec(&metadata)?)?;
+        write_file_atomic(&vfs.state_dir().join(FILE), &to_vec(&metadata)?)?;
     }
     host.hub.mount_line(key, vfs, config)
 }
@@ -66,17 +67,16 @@ fn empty_mount_inode(point: &Path) -> Result<u64> {
         bail!("not a directory or is a symlink: {}", point.display());
     }
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.dev() != point.parent().context("missing parent")?.metadata()?.dev() {
-            bail!("already mounted: {}", point.display());
-        }
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(unix)]
+    if meta.dev() != point.parent().context("missing parent")?.metadata()?.dev() {
+        bail!("already mounted: {}", point.display());
     }
     if fs::read_dir(point)?.next().is_some() {
         bail!("refusing to mount over nonempty directory {}", point.display());
     }
     #[cfg(unix)]
-    return Ok(std::os::unix::fs::MetadataExt::ino(&meta));
+    return Ok(meta.ino());
     #[cfg(not(unix))]
     Ok(0)
 }
@@ -127,9 +127,9 @@ fn recovery_metadata(root: &Path, storage: &str, key: &str, strict_journal: bool
     // LineVfs::open would initialize an empty or corrupt journal. Destructive close recovery
     // validates every frame (`read_complete_ops`) so a truncated tail is never silently dropped.
     let valid = if strict_journal {
-        !layr_vfs_core::MetadataJournal::read_complete_ops(&journal)?.is_empty()
+        !MetadataJournal::read_complete_ops(&journal)?.is_empty()
     } else {
-        layr_vfs_core::MetadataJournal::has_records(&journal)?
+        MetadataJournal::has_records(&journal)?
     };
     if !valid {
         bail!("no valid records in the FUSE journal");
@@ -160,7 +160,7 @@ pub fn status<'a>(home: &Path, st: &'a HostStateFile, mounted: &[String], comple
         if (!live && !complete) || Repo::validate_open_project_name(project).is_err() {
             return Unknown;
         }
-        let dir = home.join("projects").join(project);
+        let dir = project_dir(home, project);
         let db = projects.entry(project).or_insert_with(|| {
             // A read-only WAL connection could otherwise create the missing shared-memory file.
             if dir.join("meta.sqlite-wal").exists() && !dir.join("meta.sqlite-shm").exists() {
@@ -222,7 +222,7 @@ pub(super) fn recover_line(host: &VfsHostState, repo: &Repo, name: &str, strict_
         baseline_mtime: meta.baseline_mtime,
         use_uring: meta.use_uring,
         layer_heads: line.layer_heads,
-        managed_links: BTreeMap::new(),
+        managed_links: Default::default(),
         write_policy: WritePolicy { read_only: meta.read_only, allow_write: meta.allow_write, deny_write: meta.deny_write },
     };
     mount_line_blocking(host, request, Some(meta.mount_inode))
@@ -241,50 +241,47 @@ pub fn recover(host: &VfsHostState) -> BTreeMap<String, String> {
         }
     };
     for project in projects {
-        let lines = Repo::open(&host.home, &project).and_then(|repo| Ok((repo.list_lines()?, repo)));
-        match lines {
-            Ok((lines, repo)) => {
-                for line in lines {
-                    // Pre-storage-id FUSE lines have no mount.json and cannot be remounted;
-                    // `layr close --force` retires them without polluting `recovery_errors`.
-                    if line.mount_kind == "fuse"
-                        && !line.is_attached
-                        && line.storage_id.is_some()
-                        && host.hub.get_line(&hub_key(&project, &line.name)).is_none()
-                    {
-                        if !fuse_active {
-                            let state_dir = repo
-                                .validated_project_subdir("vfs-state")
-                                .unwrap_or_else(|| repo.project_dir.join("vfs-state"))
-                                .join(line.storage_key());
-                            #[cfg(target_os = "linux")]
-                            let (why, action) = if !layr_vfs_fuse::fuse_direct_io_mmap_available() {
-                                ("Linux >= 6.6 with FUSE direct-I/O mmap is required", "upgrade kernel or downgrade Layr")
-                            } else {
-                                (
-                                    "FUSE3 is unavailable on this host (check /dev/fuse and fusermount3)",
-                                    "restore FUSE3 access or inspect upper files",
-                                )
-                            };
-                            #[cfg(not(target_os = "linux"))]
-                            let (why, action) = ("FUSE3 is unavailable on this host", "inspect upper files");
-                            errors.insert(
-                                hub_key(&project, &line.name),
-                                format!(
-                                    "stranded FUSE line (host backend is '{}'; {why}): {action} to preserve uncommitted work (state at {}, upper files under {}/epochs)",
-                                    host.vfs_backend, state_dir.display(), state_dir.display(),
-                                ),
-                            );
-                        } else if let Err(e) = recover_line(host, &repo, &line.name, false) {
-                            errors.insert(hub_key(&project, &line.name), format!("{e:#}"));
-                        }
-                    }
-                }
-            }
+        let (lines, repo) = match Repo::open(&host.home, &project).and_then(|repo| Ok((repo.list_lines()?, repo))) {
+            Ok(v) => v,
             Err(e) => {
                 if fuse_active {
                     errors.insert(project, format!("{e:#}"));
                 }
+                continue;
+            }
+        };
+        for line in lines {
+            // Pre-storage-id FUSE lines have no mount.json and cannot be remounted;
+            // `layr close --force` retires them without polluting `recovery_errors`.
+            let key = hub_key(&project, &line.name);
+            if line.mount_kind != "fuse" || line.is_attached || line.storage_id.is_none() || host.hub.get_line(&key).is_some() {
+                continue;
+            }
+            if !fuse_active {
+                let state_dir = repo
+                    .validated_project_subdir("vfs-state")
+                    .unwrap_or_else(|| repo.project_dir.join("vfs-state"))
+                    .join(line.storage_key());
+                #[cfg(target_os = "linux")]
+                let (why, action) = if !layr_vfs_fuse::fuse_direct_io_mmap_available() {
+                    ("Linux >= 6.6 with FUSE direct-I/O mmap is required", "upgrade kernel or downgrade Layr")
+                } else {
+                    (
+                        "FUSE3 is unavailable on this host (check /dev/fuse and fusermount3)",
+                        "restore FUSE3 access or inspect upper files",
+                    )
+                };
+                #[cfg(not(target_os = "linux"))]
+                let (why, action) = ("FUSE3 is unavailable on this host", "inspect upper files");
+                errors.insert(
+                    key,
+                    format!(
+                        "stranded FUSE line (host backend is '{}'; {why}): {action} to preserve uncommitted work (state at {}, upper files under {}/epochs)",
+                        host.vfs_backend, state_dir.display(), state_dir.display(),
+                    ),
+                );
+            } else if let Err(e) = recover_line(host, &repo, &line.name, false) {
+                errors.insert(key, format!("{e:#}"));
             }
         }
     }

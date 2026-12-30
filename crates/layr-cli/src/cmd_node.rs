@@ -1,18 +1,25 @@
 //! CLI handlers for `layr node ...` (Phase 1 EKS NodeDaemon CoW mounts, 32-byte job handoff,
 //! `PGDATA` block-CoW forks) and `layr cache save --erofs` / `save-ext4`.
 
+use crate::cmd_cache_vol::{attach_symlink, check_by_name_mount, git_ancestors, sync_mounted_cache_mtimes};
+use crate::cmd_surface::{ImageSpecArgs, NodeServeArgs};
 use crate::context::{CliCtx, mib};
-use anyhow::{Result, bail};
-use layr_cache::PlatformKey;
+use anyhow::Result;
+use layr_cache::{CacheEntryRecord, CacheManager, PlatformKey};
+use layr_core::db::{CACHE_FORMAT_EROFS, CACHE_FORMAT_EXT4};
 use layr_core::{Repo, now_unix, short_oid};
+use layr_node::client::DEFAULT_NODE_SOCKET;
 use layr_node::{
-    DEFAULT_CACHE_CHUNK_SIZE, DEFAULT_IMAGE_CHUNK_SIZE, DebugFreezeSpec, FreezeRequest, ImageComposeSpec, MemoRunSpec,
-    MountRequest, SnapshotterConfig, build_erofs_tree_to_pool, build_raw_ext4_tree_to_pool, compose_and_publish_image,
-    debug_freeze, debug_restore, node_freeze, node_health, node_mount, node_unmount, run_memoized, run_node_daemon,
-    run_snapshotter_server,
+    DEFAULT_CACHE_CHUNK_SIZE, DEFAULT_IMAGE_CHUNK_SIZE, DebugFreezeReport, DebugFreezeSpec, ErofsBuildReport, FreezeRequest,
+    ImageComposeSpec, MemoRunReport, MemoRunSpec, MountRequest, SnapshotterConfig, build_erofs_tree_to_pool,
+    build_raw_ext4_tree_to_pool, compose_and_publish_image, debug_freeze, debug_restore, node_freeze, node_health, node_mount,
+    node_unmount, run_memoized, run_node_daemon, run_snapshotter_server,
 };
 use layr_objects::ObjectPool;
+use layr_run::{LEASE_TICKET_ENV, LeaseMode, MachineLease};
+use serde_json::json;
 use std::path::{Path, PathBuf};
+use tokio::runtime::Runtime;
 
 #[derive(Debug, Clone)]
 pub struct NodeMountArgs {
@@ -30,11 +37,8 @@ pub struct NodeMountArgs {
     pub skip_git_mtime_sync: bool,
 }
 
-pub fn cmd_node_serve(ctx: &CliCtx, args: crate::cmd_surface::NodeServeArgs) -> Result<()> {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(run_node_daemon(args.into_daemon_config(ctx.home.clone())?))
+pub fn cmd_node_serve(ctx: &CliCtx, args: NodeServeArgs) -> Result<()> {
+    Runtime::new()?.block_on(run_node_daemon(args.into_daemon_config(ctx.home.clone())?))
 }
 
 pub fn cmd_node_mount(ctx: &CliCtx, args: NodeMountArgs) -> Result<()> {
@@ -54,9 +58,9 @@ pub fn cmd_node_mount(ctx: &CliCtx, args: NodeMountArgs) -> Result<()> {
     } = args;
     let project = ctx.project_for_workspace(workspace.as_deref())?;
     let canon_ws = workspace.as_ref().filter(|w| w.is_dir()).map(std::fs::canonicalize).transpose()?;
-    let (ancestors, head_oid) = canon_ws.as_deref().map(crate::cmd_cache_vol::git_ancestors).unwrap_or_default();
-    if tree_id.is_none() && !node_health(&socket)?.raw_images_by_name {
-        bail!("image_mount_requires_new_daemon: upgrade layr-node or pass --tree-id for by-name image mounts");
+    let (ancestors, head_oid) = canon_ws.as_deref().map(git_ancestors).unwrap_or_default();
+    if tree_id.is_none() {
+        check_by_name_mount(None, &node_health(&socket)?)?;
     }
     let req = MountRequest {
         project,
@@ -69,22 +73,14 @@ pub fn cmd_node_mount(ctx: &CliCtx, args: NodeMountArgs) -> Result<()> {
         remote_url: remote,
         s3_url: s3,
         mode,
-        ..MountRequest::default()
+        ..Default::default()
     };
     let rep = node_mount(&socket, &req)?;
 
     // Link `<workspace>/<target_path>` -> `rep.merged_path` if workspace was provided.
     if let Some(ref ws) = canon_ws {
-        crate::cmd_cache_vol::sync_mounted_cache_mtimes(
-            ws,
-            &target_path,
-            head_oid.as_deref(),
-            &rep,
-            skip_git_mtime_sync,
-            &socket,
-            &req.pod_id,
-        )?;
-        crate::cmd_cache_vol::attach_symlink(Path::new(&rep.merged_path), &ws.join(&target_path))?;
+        sync_mounted_cache_mtimes(ws, &target_path, head_oid.as_deref(), &rep, skip_git_mtime_sync, &socket, &req.pod_id)?;
+        attach_symlink(Path::new(&rep.merged_path), &ws.join(&target_path))?;
     }
 
     ctx.emit_or(&rep, || {
@@ -102,12 +98,14 @@ pub fn cmd_node_mount(ctx: &CliCtx, args: NodeMountArgs) -> Result<()> {
 
 pub fn cmd_node_unmount(ctx: &CliCtx, socket: PathBuf, pod_id: String) -> Result<()> {
     node_unmount(&socket, &pod_id)?;
-    ctx.emit_or(&serde_json::json!({ "ok": true, "pod_id": pod_id }), || println!("Unmounted pod '{pod_id}'"))
+    ctx.emit_or(&json!({ "ok": true, "pod_id": pod_id }), || println!("Unmounted pod '{pod_id}'"))
 }
 
 pub fn cmd_node_freeze(ctx: &CliCtx, socket: PathBuf, pod_id: String, remote: Option<String>, push: bool) -> Result<()> {
-    let project = ctx.project.clone().unwrap_or_else(|| "default".to_string());
-    let rep = node_freeze(&socket, &FreezeRequest { project, pod_id, remote_url: remote, push_to_peer: push })?;
+    let rep = node_freeze(
+        &socket,
+        &FreezeRequest { project: ctx.project_or(None, "default"), pod_id, remote_url: remote, push_to_peer: push },
+    )?;
     ctx.emit_or(&rep, || {
         println!(
             "Froze state {} ({} files, {} bytes, pushed_chunks={}, freeze_ms={})",
@@ -127,6 +125,10 @@ pub fn cmd_node_status(ctx: &CliCtx, socket: PathBuf) -> Result<()> {
     })
 }
 
+pub(crate) fn image_baseline() -> i64 {
+    now_unix().saturating_sub(2).max(1)
+}
+
 pub(crate) fn record_image_entry(
     repo: &Repo,
     commit_oid: &str,
@@ -134,10 +136,10 @@ pub(crate) fn record_image_entry(
     plat: PlatformKey,
     format: &str,
     baseline_mtime: i64,
-    rep: &layr_node::ErofsBuildReport,
-) -> Result<layr_cache::CacheEntryRecord> {
+    rep: &ErofsBuildReport,
+) -> Result<CacheEntryRecord> {
     let now = now_unix();
-    let entry = layr_cache::CacheEntryRecord {
+    let entry = CacheEntryRecord {
         commit_oid: commit_oid.to_string(),
         cache_name: cache_name.to_string(),
         os: plat.os,
@@ -150,7 +152,7 @@ pub(crate) fn record_image_entry(
         created_at: now,
         last_used_at: now,
     };
-    layr_cache::CacheManager::record_entry(repo, &entry)?;
+    CacheManager::record_entry(repo, &entry)?;
     Ok(entry)
 }
 
@@ -165,11 +167,11 @@ pub fn save_erofs_cache_entry(
     origin_root: Option<String>,
     chunk_size_kb: Option<usize>,
     quiet: bool,
-) -> Result<layr_cache::CacheEntryRecord> {
-    let baseline = now_unix().saturating_sub(2).max(1);
-    let chunk_size = chunk_size_kb.map(|k| k * 1024).unwrap_or(DEFAULT_CACHE_CHUNK_SIZE);
+) -> Result<CacheEntryRecord> {
+    let baseline = image_baseline();
+    let chunk_size = chunk_size_kb.map_or(DEFAULT_CACHE_CHUNK_SIZE, |k| k * 1024);
     let rep = build_erofs_tree_to_pool(dir, baseline, 1001, 1001, chunk_size, origin_root, &repo.pool)?;
-    let entry = record_image_entry(repo, commit_oid, cache_name, plat, layr_core::db::CACHE_FORMAT_EROFS, baseline, &rep)?;
+    let entry = record_image_entry(repo, commit_oid, cache_name, plat, CACHE_FORMAT_EROFS, baseline, &rep)?;
     if !quiet {
         println!(
             "Saved EROFS cache '{cache_name}' for {} ({} bytes, {} chunks, {} meta_chunks, tree {})",
@@ -187,28 +189,19 @@ pub fn save_erofs_cache_entry(
 /// and register it in `cache_entries` under `cache_name` (e.g. `pgdata-ext4`).
 pub fn cmd_cache_save_ext4(ctx: &CliCtx, cache_name: String, image_path: PathBuf, workspace: PathBuf) -> Result<()> {
     let (repo, commit_oid) = crate::cmd_collab::open_external_workspace(ctx, &workspace)?;
-    let baseline = now_unix().saturating_sub(2).max(1);
+    let baseline = image_baseline();
     let rep = build_raw_ext4_tree_to_pool(&image_path, baseline, DEFAULT_IMAGE_CHUNK_SIZE, &repo.pool)?;
-    record_image_entry(
-        &repo,
-        &commit_oid,
-        &cache_name,
-        PlatformKey::for_adapter("noop"),
-        layr_core::db::CACHE_FORMAT_EXT4,
-        baseline,
-        &rep,
-    )?;
-    ctx.emit_or(&serde_json::json!({ "cache": cache_name, "commit": commit_oid, "bytes": rep.manifest.total_bytes, "chunks": rep.chunk_count, "tree": rep.tree_id.to_hex() }), || {
+    record_image_entry(&repo, &commit_oid, &cache_name, PlatformKey::for_adapter("noop"), CACHE_FORMAT_EXT4, baseline, &rep)?;
+    ctx.emit_or(&json!({ "cache": cache_name, "commit": commit_oid, "bytes": rep.manifest.total_bytes, "chunks": rep.chunk_count, "tree": rep.tree_id.to_hex() }), || {
         println!("Saved ext4 CoW image '{cache_name}' for {} ({} bytes, {} chunks, tree {})", short_oid(&commit_oid), rep.manifest.total_bytes, rep.chunk_count, short_oid(&rep.tree_id.to_hex()));
     })
 }
 
-pub fn cmd_image_compose(ctx: &CliCtx, layers: Vec<PathBuf>, img: crate::cmd_surface::ImageSpecArgs) -> Result<()> {
-    let project = ctx.project.clone().unwrap_or_else(|| "images".to_string());
+pub fn cmd_image_compose(ctx: &CliCtx, layers: Vec<PathBuf>, img: ImageSpecArgs) -> Result<()> {
     let pool = ObjectPool::open(ctx.home.join("objects"))?;
     let spec = ImageComposeSpec {
         layers,
-        project,
+        project: ctx.project_or(None, "images"),
         arch: img.oci.arch,
         os: img.oci.os,
         entrypoint: img.oci.entrypoint,
@@ -239,7 +232,7 @@ pub fn cmd_snapshotter_serve(
     node_socket: PathBuf,
     default_peer: Option<String>,
 ) -> Result<()> {
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run_snapshotter_server(SnapshotterConfig {
+    Runtime::new()?.block_on(run_snapshotter_server(SnapshotterConfig {
         socket_path: socket,
         root_dir,
         node_socket,
@@ -276,13 +269,13 @@ impl MemoOptions {
         name: String,
         command: Vec<String>,
         remote_url: Option<String>,
-        mode: layr_run::LeaseMode,
-    ) -> Result<layr_node::MemoRunReport> {
+        mode: LeaseMode,
+    ) -> Result<MemoRunReport> {
         if !self.exclude.iter().any(|e| e == ".git") {
-            self.exclude.push(".git".to_string());
+            self.exclude.push(".git".into());
         }
-        let lease = layr_run::MachineLease::acquire(&ctx.home, mode)?;
-        let extra_env = lease.ticket_id().map(|t| (layr_run::LEASE_TICKET_ENV.to_string(), t.to_string())).into_iter().collect();
+        let lease = MachineLease::acquire(&ctx.home, mode)?;
+        let extra_env = lease.ticket_id().map(|t| (LEASE_TICKET_ENV.into(), t.to_string())).into_iter().collect();
         run_memoized(
             &ctx.home,
             &MemoRunSpec {
@@ -307,14 +300,14 @@ pub(crate) fn exec_memo_report(
     name: String,
     options: MemoOptions,
     remote: Option<String>,
-    mode: layr_run::LeaseMode,
+    mode: LeaseMode,
     command: Vec<String>,
-) -> Result<layr_node::MemoRunReport> {
-    let project = ctx.project.as_deref().or_else(|| options.workspace.file_name()?.to_str()).unwrap_or("default").to_owned();
+) -> Result<MemoRunReport> {
+    let project = ctx.project_or(Some(&options.workspace), "default");
     options.execute(ctx, project, name, command, remote, mode)
 }
 
-pub(crate) fn print_memo_report(rep: &layr_node::MemoRunReport) {
+pub(crate) fn print_memo_report(rep: &MemoRunReport) {
     if !rep.stdout.is_empty() {
         print!("{}", rep.stdout);
     }
@@ -344,7 +337,7 @@ pub fn cmd_memo_run(
     name: String,
     options: MemoOptions,
     remote: Option<String>,
-    mode: layr_run::LeaseMode,
+    mode: LeaseMode,
     command: Vec<String>,
 ) -> Result<i32> {
     let rep = exec_memo_report(ctx, name, options, remote, mode, command)?;
@@ -354,7 +347,7 @@ pub fn cmd_memo_run(
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct DebugFreezeArgs {
-    #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET)]
+    #[arg(long, default_value = DEFAULT_NODE_SOCKET)]
     pub socket: PathBuf,
     #[arg(long)]
     pub pod_id: Option<String>,
@@ -372,11 +365,10 @@ pub struct DebugFreezeArgs {
     pub remote: Option<String>,
 }
 
-pub(crate) fn exec_debug_freeze(ctx: &CliCtx, args: DebugFreezeArgs) -> Result<layr_node::DebugFreezeReport> {
-    let project = ctx.project.clone().unwrap_or_else(|| "default".to_string());
+pub(crate) fn exec_debug_freeze(ctx: &CliCtx, args: DebugFreezeArgs) -> Result<DebugFreezeReport> {
     let pool = ObjectPool::open(ctx.home.join("objects"))?;
     let spec = DebugFreezeSpec {
-        project,
+        project: ctx.project_or(None, "default"),
         pod_id: args.pod_id,
         node_socket: Some(args.socket),
         capture_dir: args.dir,
@@ -389,7 +381,7 @@ pub(crate) fn exec_debug_freeze(ctx: &CliCtx, args: DebugFreezeArgs) -> Result<l
     debug_freeze(&ctx.home, &pool, &spec)
 }
 
-pub(crate) fn print_debug_freeze(rep: &layr_node::DebugFreezeReport) {
+pub(crate) fn print_debug_freeze(rep: &DebugFreezeReport) {
     println!(
         "Frozen crash snapshot state_id={} ({} files, {} bytes, {} ms)",
         rep.state_id, rep.file_count, rep.total_bytes, rep.elapsed_ms
@@ -409,9 +401,17 @@ pub fn cmd_debug_restore(
     socket: PathBuf,
     mount: bool,
 ) -> Result<()> {
-    let project = ctx.project.clone().unwrap_or_else(|| "default".to_string());
     let pool = ObjectPool::open(ctx.home.join("objects"))?;
-    let rep = debug_restore(&ctx.home, &pool, &project, &state_id, &out_dir, remote.as_deref(), Some(&socket), mount)?;
+    let rep = debug_restore(
+        &ctx.home,
+        &pool,
+        &ctx.project_or(None, "default"),
+        &state_id,
+        &out_dir,
+        remote.as_deref(),
+        Some(&socket),
+        mount,
+    )?;
     ctx.emit_or(&rep, || {
         println!(
             "Restored crash snapshot {} -> {} (Ed25519: PASS, {} files, mounted={:?}, {} ms)",

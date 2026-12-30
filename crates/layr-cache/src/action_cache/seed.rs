@@ -2,10 +2,10 @@
 //! `.o` objects in a Ninja/GN out-dir or `compile_commands.json` without recompiling.
 
 use super::{
-    ACTION_CACHE_MAX_BYTES_ENV, ActionExecCtx, ParsedCompile, PreparedCompileMiss, clang, compiler_version_fingerprint,
+    ActionExecCtx, ParsedCompile, PreparedCompileMiss, action_row_bytes, bin_stem_lower, clang, compiler_version_fingerprint,
     compute_action_key, compute_direct_key, contains_time_macro, effective_action_cache_budget, encode_artifact,
-    enforce_action_cache_budget, has_include_probe, is_supported_cc_binary, keep_within_cap, load_valid_manifest,
-    parse_cacheable_compile, parse_makefile_deps, run_preprocessor, store_direct_manifest,
+    env_action_cache_max_bytes, has_include_probe, is_supported_cc_binary, load_valid_manifest, parse_cacheable_compile,
+    parse_makefile_deps, prune_action_budget, run_preprocessor, store_direct_manifest,
 };
 use crate::cache_common::{lookup_action_oid, resolve_under, upsert_action_row};
 use anyhow::{Context, Result, bail};
@@ -16,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -219,9 +218,8 @@ pub fn split_shell_command(cmd: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-fn bin_stem_lower(tok: &str) -> String {
-    let base = Path::new(tok).file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-    base.strip_suffix(".exe").unwrap_or(&base).to_string()
+fn is_cc_wrapper(stem: &str) -> bool {
+    matches!(stem, "layr-cc" | "sccache" | "ccache")
 }
 
 /// Strip leading compiler cache wrapper tokens (`layr-cc`, `sccache`, `ccache`, `layr cache cc --`).
@@ -229,7 +227,7 @@ pub fn strip_compiler_wrappers(mut argv: &[String]) -> &[String] {
     loop {
         if argv.len() >= 5 && bin_stem_lower(&argv[0]) == "layr" && argv[1] == "cache" && argv[2] == "cc" && argv[3] == "--" {
             argv = &argv[4..];
-        } else if argv.first().is_some_and(|f| matches!(bin_stem_lower(f).as_str(), "layr-cc" | "sccache" | "ccache")) {
+        } else if argv.first().is_some_and(|f| is_cc_wrapper(&bin_stem_lower(f))) {
             argv = &argv[1..];
         } else {
             return argv;
@@ -256,7 +254,7 @@ pub fn load_compdb_from_ninja(ninja_dir: &Path, ninja_bin: Option<&Path>) -> Res
         bail!("ninja build directory does not exist: {}", ninja_dir.display());
     }
     let bin = resolve_ninja_binary(ninja_dir, ninja_bin);
-    let out = Command::new(&bin)
+    let out = layr_objects::fsutil::user_exec_cmd(&bin)
         .arg("-C")
         .arg(ninja_dir)
         .args(["-t", "compdb"])
@@ -302,7 +300,7 @@ fn fast_starts_with_cc(cmd: &str) -> bool {
                 continue;
             }
         }
-        if matches!(bin_stem_lower(clean).as_str(), "layr-cc" | "sccache" | "ccache") {
+        if is_cc_wrapper(&bin_stem_lower(clean)) {
             toks.next();
             continue;
         }
@@ -508,9 +506,12 @@ fn seed_one(
     if contains_time_macro(&raw_source) {
         return EntryOutcome::SkippedPassthrough("source uses __DATE__, __TIME__ or __TIMESTAMP__".into());
     }
-    let max_bytes = std::env::var(ACTION_CACHE_MAX_BYTES_ENV).ok().and_then(|raw| raw.trim().parse::<u64>().ok());
-    let ctx =
-        ActionExecCtx { cwd: cwd.to_path_buf(), env: env.clone(), disable_direct: false, action_cache_max_bytes: max_bytes };
+    let ctx = ActionExecCtx {
+        cwd: cwd.to_path_buf(),
+        env: env.clone(),
+        disable_direct: false,
+        action_cache_max_bytes: env_action_cache_max_bytes(),
+    };
     let Some(ver) = memoized_compiler_version(db, compiler, cwd, env, version_memo) else {
         return EntryOutcome::SkippedPassthrough("compiler --version failed".into());
     };
@@ -551,7 +552,7 @@ fn seed_one(
         let payload = encode_artifact(&obj_bytes);
         let len = payload.len() as u64;
         if cap.is_some_and(|c| len > c) {
-            enforce_action_cache_budget(db, cwd, ctx.action_cache_max_bytes, &[]);
+            prune_action_budget(db, cap, &[]);
             return EntryOutcome::SkippedPassthrough("artifact exceeds action cache budget".into());
         }
         let Ok(oid) = pool.put_blob(&payload) else {
@@ -562,17 +563,10 @@ fn seed_one(
         }
         len
     } else {
-        db.query_opt("SELECT bytes FROM action_cache WHERE key = ?1", rusqlite::params![&prepared.action_key], |r| {
-            r.get::<_, i64>(0)
-        })
-        .ok()
-        .flatten()
-        .unwrap_or(0)
-        .max(0) as u64
+        action_row_bytes(db, &prepared.action_key)
     };
     let dm_len = if dm_needed { store_direct_manifest(pool, db, &prepared, cap).unwrap_or(0) } else { 0 };
-    let keep = keep_within_cap(cap, &[(&prepared.action_key, obj_len), (&prepared.direct_key, dm_len)]);
-    enforce_action_cache_budget(db, cwd, ctx.action_cache_max_bytes, &keep);
+    prune_action_budget(db, cap, &[(&prepared.action_key, obj_len), (&prepared.direct_key, dm_len)]);
     EntryOutcome::Seeded
 }
 
@@ -581,6 +575,7 @@ mod tests {
     use super::*;
     use crate::ActionCache;
     use layr_core::Repo;
+    use std::process::Command;
 
     fn has_clang() -> bool {
         Command::new("clang++").arg("--version").output().is_ok_and(|o| o.status.success())

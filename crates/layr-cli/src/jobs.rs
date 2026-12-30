@@ -1,12 +1,13 @@
 //! CLI and MCP share one local worker, cursor and completion record.
 use crate::{cmd_collab, cmd_surface::UnifiedRunOptions, context::CliCtx};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use layr_core::Repo;
 use layr_run::Job;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
+use std::io::{BufRead, BufReader, Write};
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Default, Debug, clap::Args, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
@@ -49,18 +50,14 @@ impl Control {
     }
 
     /// `None`: do not wait. `Some(None)`: wait until done. `Some(Some(limit))`: wait at most `limit`.
-    pub fn wait_limit(&self) -> Result<Option<Option<std::time::Duration>>> {
-        let limit = self
-            .timeout
-            .map(std::time::Duration::try_from_secs_f64)
-            .transpose()
-            .map_err(|e| anyhow::anyhow!("invalid timeout: {e}"))?;
+    pub fn wait_limit(&self) -> Result<Option<Option<Duration>>> {
+        let limit = self.timeout.map(Duration::try_from_secs_f64).transpose().map_err(|e| anyhow!("invalid timeout: {e}"))?;
         Ok((self.wait || limit.is_some()).then_some(limit))
     }
 }
 
 fn launch(ctx: &CliCtx, opts: &UnifiedRunOptions) -> Result<Value> {
-    let mut cmd = Command::new(std::env::current_exe()?);
+    let mut cmd = layr_objects::fsutil::user_exec_cmd(std::env::current_exe()?);
     cmd.arg("--home")
         .arg(&ctx.home)
         .arg("-p")
@@ -114,7 +111,6 @@ pub fn dispatch(ctx: &CliCtx, opts: UnifiedRunOptions) -> Result<Value> {
     let mut job = Job::new(&repo, opts.worker.then_some(|v| crate::output_json(&v.to_string())))?;
     if !ctx.json {
         job.relay = Some(|stderr, bytes| {
-            use std::io::Write;
             if stderr {
                 let _ = std::io::stderr().write_all(bytes);
             } else {
@@ -133,11 +129,10 @@ pub fn finish(repo: &Repo, job: &Job, execution: Result<(layr_run::RunResult, Op
             if job.relay.is_some() {
                 cmd_collab::print_run(repo, &res, state_id.as_deref());
             }
-            if res.run.is_none() {
-                use std::io::Write;
-                if let Err(e) = job.writer()?.write_all(layr_run::combined_log(&res.stdout, &res.stderr).as_bytes()) {
-                    let _ = job.log_error.set(e.to_string());
-                }
+            if res.run.is_none()
+                && let Err(e) = job.writer()?.write_all(layr_run::combined_log(&res.stdout, &res.stderr).as_bytes())
+            {
+                let _ = job.log_error.set(e.to_string());
             }
             let mut digest = crate::cmd_surface::build_run_digest(&res, job);
             digest.state_id = state_id;
@@ -183,10 +178,12 @@ pub fn finish(repo: &Repo, job: &Job, execution: Result<(layr_run::RunResult, Op
         })
     };
     if let Err(e) = retain() {
-        value.as_object_mut().unwrap().remove("log_ref");
-        value.as_object_mut().unwrap().remove("artifacts");
-        let _ = job.log_error.set(format!("{e:#}"));
-        value["log_error"] = json!(format!("{e:#}"));
+        let msg = format!("{e:#}");
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("log_ref");
+        obj.remove("artifacts");
+        obj.insert("log_error".into(), json!(msg));
+        let _ = job.log_error.set(msg);
         if job.notify.is_some() {
             job.fallback(&value)?;
         }
@@ -201,7 +198,7 @@ pub fn finish(repo: &Repo, job: &Job, execution: Result<(layr_run::RunResult, Op
 
 fn compare(base: &Value, current: &Value) -> Value {
     let mut result = json!({"baseline":base["id"]});
-    let mut differences = Vec::new();
+    let mut differences = vec![];
     fn fingerprint(report: &Value) -> Option<&str> {
         let run = &report["run"];
         run["comparison_fingerprint"].as_str().or_else(|| run["fingerprint"].as_str())

@@ -1,5 +1,6 @@
 mod cc;
 mod clean;
+mod fetch_warm;
 mod gc;
 mod save;
 mod save_ext4;

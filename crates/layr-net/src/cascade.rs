@@ -1,27 +1,42 @@
 //! Priority-ordered read-through object cascade (`local NVMe -> LAN peers -> local S3 -> cloud`)
 //! implementing `layr_objects::ReadThroughFetcher` (ADR-0005, ADR-0008).
 
-use crate::protocol::{PeerClient, block_on_net, net_runtime};
-use crate::remote::{ObjectBackend, RemoteTransport, WireId, effective_remotes, fetch_items_concurrent};
-use crate::util::run_blocking;
+use crate::protocol::{PeerClient, block_on_net};
+use crate::remote::{RemoteTransport, effective_remotes};
+use crate::transfer::{ObjectBackend, WireObject, fetch_raw_blob_frames, sync_concurrency};
+use crate::wire::validate_raw_blob_frame;
 use anyhow::Result;
 use layr_cache::action_cache::{MAX_REMOTE_ERROR_BYTES, truncate_diagnostic};
 use layr_cache::{ActionCacheRemote, RemoteActionErrors, RemoteActionGet};
 use layr_core::{CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo};
 use layr_objects::{GitOid, ObjectId, ObjectPool, ReadThroughFetcher};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-const MAX_PREFETCH_CACHE_ENTRIES: usize = 256;
-/// Concurrent object downloads from one peer during a prefetch.
-const PREFETCH_PEER_PARALLEL: usize = 8;
 const PEER_OFFLINE_BACKOFF: Duration = Duration::from_secs(10);
 
-/// Blobs fetched ahead of use, when there is no local pool to put them in.
-type PrefetchCache = Arc<Mutex<HashMap<ObjectId, Vec<u8>>>>;
+/// Shared single-flight waiter so concurrent foreground and batch fetches for the same
+/// `ObjectId` never issue duplicate network requests.
+struct InflightSlot(Mutex<Option<Option<Vec<u8>>>>, Condvar);
+impl InflightSlot {
+    fn new() -> Self {
+        Self(Mutex::new(None), Condvar::new())
+    }
+    fn finish(&self, val: Option<Vec<u8>>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(val);
+        self.1.notify_all();
+    }
+    fn wait(&self) -> Option<Vec<u8>> {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        while g.is_none() {
+            g = self.1.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.clone().flatten()
+    }
+}
 
 #[derive(Clone, Debug)]
 struct CascadeRemote {
@@ -46,8 +61,7 @@ pub struct CascadeStats {
 pub struct ReadThroughCascade {
     remotes: Arc<Vec<CascadeRemote>>,
     objects_dir: Option<PathBuf>,
-    prefetch_blobs_cache: PrefetchCache,
-    inflight_blobs: Arc<Mutex<HashSet<ObjectId>>>,
+    inflight: Arc<Mutex<HashMap<ObjectId, Arc<InflightSlot>>>>,
     offline_until: Mutex<HashMap<String, Instant>>,
     blob_hits: AtomicU64,
     git_hits: AtomicU64,
@@ -123,11 +137,12 @@ impl ReadThroughCascade {
         }
     }
 
-    fn fetch_through(&self, key: impl WireId, hits: &AtomicU64) -> Result<Option<Vec<u8>>> {
+    fn fetch_through(&self, key: WireObject, hits: &AtomicU64) -> Result<Option<Vec<u8>>> {
         for remote in self.remotes.iter().filter(|r| !self.is_remote_backed_off(&r.name)) {
             let backend = remote.backend.clone();
-            match block_on_net(async move { backend.get(key.wire()).await }) {
-                Ok(Some(bytes)) if key.wire().check_frame(&bytes).is_ok() => {
+            match block_on_net(async move { backend.get(key).await }) {
+                Ok(Some(bytes)) if !key.is_blob() || validate_raw_blob_frame(&bytes).is_ok() => {
+                    layr_objects::cost::inc(layr_objects::cost::Cost::NetObjectsReceived);
                     hits.fetch_add(1, Ordering::Relaxed);
                     return Ok(Some(bytes));
                 }
@@ -139,109 +154,102 @@ impl ReadThroughCascade {
         self.misses.fetch_add(1, Ordering::Relaxed);
         Ok(None)
     }
-}
 
-/// Download `wanted` from the nearest remotes that hold them.
-async fn prefetch(remotes: &[CascadeRemote], pool: Option<ObjectPool>, cache: PrefetchCache, mut wanted: Vec<ObjectId>) {
-    for remote in remotes {
-        if wanted.is_empty() {
-            break;
+    fn claim_inflight(&self, ids: &[ObjectId]) -> (Vec<(ObjectId, Arc<InflightSlot>)>, Vec<(ObjectId, Arc<InflightSlot>)>) {
+        let mut g = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut owned, mut wait) = (Vec::new(), Vec::new());
+        for &id in ids {
+            if let Some(s) = g.get(&id) {
+                wait.push((id, s.clone()));
+            } else {
+                let s = Arc::new(InflightSlot::new());
+                g.insert(id, s.clone());
+                owned.push((id, s));
+            }
         }
-        let (backend, pool, cache) = (remote.backend.clone(), pool.clone(), cache.clone());
-        let kept: Result<Vec<ObjectId>> = match &remote.backend {
-            ObjectBackend::Peer(client) => {
-                let Ok(has) = client.has_objects(&wanted, &[]).await else { continue };
-                let held: HashSet<ObjectId> = has.have_blobs.iter().filter_map(|hex| ObjectId::from_hex(hex).ok()).collect();
-                let offered = wanted.iter().copied().filter(|id| held.contains(id)).collect();
-                // Each object is stored as soon as it arrives.
-                fetch_items_concurrent(offered, PREFETCH_PEER_PARALLEL, move |id: ObjectId| {
-                    let (backend, pool, cache) = (backend.clone(), pool.clone(), cache.clone());
-                    async move {
-                        let Some(frame) = backend.get(id.wire()).await.ok().flatten() else { return Ok(None) };
-                        run_blocking("store prefetched object", move || {
-                            Ok(keep_prefetched(pool.as_ref(), &cache, id, frame).then_some(id))
-                        })
-                        .await
-                    }
-                })
-                .await
-            }
-            // S3 has no batched presence check, so one blocking task asks for each blob in turn.
-            ObjectBackend::S3(_) => {
-                let ids = wanted.clone();
-                run_blocking("prefetch from S3", move || {
-                    Ok(ids
-                        .into_iter()
-                        .filter(|&id| {
-                            net_runtime()
-                                .block_on(backend.get(id.wire()))
-                                .ok()
-                                .flatten()
-                                .is_some_and(|frame| keep_prefetched(pool.as_ref(), &cache, id, frame))
-                        })
-                        .collect())
-                })
-                .await
-            }
-        };
-        let done: HashSet<ObjectId> = kept.unwrap_or_default().into_iter().collect();
-        wanted.retain(|id| !done.contains(id));
+        (owned, wait)
     }
-}
 
-/// Put a prefetched blob into the pool, or into the bounded `cache` without one. `false` for a malformed frame.
-fn keep_prefetched(pool: Option<&ObjectPool>, cache: &PrefetchCache, id: ObjectId, frame: Vec<u8>) -> bool {
-    if id.wire().check_frame(&frame).is_err() {
-        return false;
+    fn release_inflight(&self, owned: &[(ObjectId, Arc<InflightSlot>)], res: &HashMap<ObjectId, Vec<u8>>) {
+        // Notify existing waiters before removing the slot so overlapping callers cannot
+        // claim the same object and trigger a duplicate fetch during handoff.
+        for (id, slot) in owned {
+            slot.finish(res.get(id).cloned());
+        }
+        let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, _) in owned {
+            guard.remove(id);
+        }
     }
-    if let Some(pool) = pool {
-        let _ = id.wire().store(pool, &frame);
-    } else if let Ok(mut g) = cache.lock()
-        && g.len() < MAX_PREFETCH_CACHE_ENTRIES
-    {
-        g.insert(id, frame);
-    }
-    true
 }
 
 impl ReadThroughFetcher for ReadThroughCascade {
     fn fetch_blob(&self, id: &ObjectId) -> Result<Option<Vec<u8>>> {
-        if let Some(bytes) = self.prefetch_blobs_cache.lock().ok().and_then(|mut g| g.remove(id)) {
+        if let Some(dir) = &self.objects_dir
+            && let Ok(pool) = ObjectPool::open(dir)
+            && pool.has_blob(id)
+            && let Ok(frame) = pool.get_blob_raw_frame(id)
+        {
             self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
             self.blob_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(Some(bytes));
+            return Ok(Some(frame));
         }
-        self.fetch_through(*id, &self.blob_hits)
+        Ok(self.fetch_blobs_batch(&[*id])?.remove(id))
     }
 
     fn fetch_git(&self, oid: &GitOid) -> Result<Option<Vec<u8>>> {
-        self.fetch_through(*oid, &self.git_hits)
+        self.fetch_through(WireObject::Git(*oid), &self.git_hits)
     }
 
-    /// Batched background prefetch of missing chunks/blobs across priority-ordered remotes.
-    fn prefetch_blobs(&self, ids: &[ObjectId]) {
+    /// Single-flight batched fetch of missing blobs using pipelined `LID1`/`LBP1 batch-get`.
+    fn fetch_blobs_batch(&self, ids: &[ObjectId]) -> Result<HashMap<ObjectId, Vec<u8>>> {
         if ids.is_empty() || self.remotes.is_empty() {
-            return;
+            return Ok(HashMap::new());
         }
-        let to_fetch: Vec<ObjectId> = {
-            let cache = self.prefetch_blobs_cache.lock().ok();
-            let Ok(mut inflight) = self.inflight_blobs.lock() else { return };
-            ids.iter().copied().filter(|id| !cache.as_ref().is_some_and(|c| c.contains_key(id)) && inflight.insert(*id)).collect()
-        };
-        if to_fetch.is_empty() {
-            return;
-        }
-        let (remotes, objects_dir) = (self.remotes.clone(), self.objects_dir.clone());
-        let (cache, inflight) = (self.prefetch_blobs_cache.clone(), self.inflight_blobs.clone());
-        net_runtime().spawn(async move {
-            let pool = objects_dir.as_deref().and_then(|d| ObjectPool::open(d).ok());
-            prefetch(&remotes, pool, cache, to_fetch.clone()).await;
-            if let Ok(mut g) = inflight.lock() {
-                for id in to_fetch {
-                    g.remove(&id);
+        let (owned, wait) = self.claim_inflight(ids);
+        let mut out = HashMap::with_capacity(ids.len());
+        if !owned.is_empty() {
+            struct Guard<'a>(&'a ReadThroughCascade, Option<Vec<(ObjectId, Arc<InflightSlot>)>>);
+            impl Drop for Guard<'_> {
+                fn drop(&mut self) {
+                    if let Some(o) = self.1.take() {
+                        self.0.release_inflight(&o, &HashMap::new());
+                    }
                 }
             }
-        });
+            let mut guard = Guard(self, Some(owned));
+            let mut remaining: Vec<ObjectId> = guard.1.as_ref().unwrap().iter().map(|(id, _)| *id).collect();
+            let conc = sync_concurrency();
+            for remote in self.remotes.iter().filter(|r| !self.is_remote_backed_off(&r.name)) {
+                if remaining.is_empty() {
+                    break;
+                }
+                let (backend, req_ids) = (remote.backend.clone(), remaining.clone());
+                match block_on_net(async move { fetch_raw_blob_frames(&backend, req_ids, conc).await }) {
+                    Ok(got) => {
+                        self.blob_hits.fetch_add(got.len() as u64, Ordering::Relaxed);
+                        for (id, frame) in got {
+                            out.insert(id, frame);
+                        }
+                        remaining.retain(|id| !out.contains_key(id));
+                    }
+                    Err(_) if matches!(remote.backend, ObjectBackend::Peer(_)) => self.mark_remote_backoff(&remote.name),
+                    Err(_) => {}
+                }
+            }
+            if !remaining.is_empty() {
+                self.misses.fetch_add(remaining.len() as u64, Ordering::Relaxed);
+            }
+            self.release_inflight(&guard.1.take().unwrap(), &out);
+        }
+        for (id, slot) in wait {
+            if let Some(frame) = slot.wait() {
+                self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
+                self.blob_hits.fetch_add(1, Ordering::Relaxed);
+                out.insert(id, frame);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -399,16 +407,9 @@ impl PeerActionCache {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let pid = std::process::id();
-            let state = format!("{} {strikes} {pid}-{seq}", now + secs as i64);
-            let tmp = path.with_extension(format!("tmp.{pid}.{seq}"));
-            if std::fs::write(&tmp, &state).is_ok() {
-                if std::fs::rename(&tmp, path).is_err() {
-                    let _ = std::fs::remove_file(&tmp);
-                    let _ = std::fs::write(path, &state);
-                }
-            } else {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let state = format!("{} {strikes} {}-{seq}", now + secs as i64, std::process::id());
+            if layr_objects::fsutil::write_file_atomic(path, state.as_bytes(), "backoff", None, false).is_err() {
                 let _ = std::fs::write(path, &state);
             }
             (false, secs)
@@ -522,36 +523,32 @@ mod prefetch_tests {
     use super::*;
     use crate::remote::mock_peer;
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn prefetched_objects_are_stored_before_the_slowest_download_ends() {
+    #[test]
+    fn batch_fetch_returns_all_peer_blobs_via_single_flight() {
         let dir = std::env::temp_dir().join(format!("layr-prefetch-{}", rand::random::<u64>()));
         let (remote, local) = (ObjectPool::open(dir.join("remote")).unwrap(), ObjectPool::open(dir.join("local")).unwrap());
         let ids: Vec<ObjectId> = (0..4).map(|n| remote.put_blob(format!("prefetch-{n}").as_bytes()).unwrap()).collect();
-        let (slow, fast) = (ids[0], ids[1..].to_vec());
-        let have: Vec<String> = ids.iter().map(|id| id.to_hex().to_uppercase()).collect();
-        let has = serde_json::json!({ "have_blobs": have, "missing_blobs": [], "have_git": [], "missing_git": [] }).to_string();
-        let pool = local.clone();
+        let rpool = remote.clone();
         let client = mock_peer(move |request, _| {
-            let Some(hex) = request.strip_prefix("GET /v2/objects/blob/") else { return (200, has.clone().into_bytes()) };
-            let id = ObjectId::from_hex(hex).unwrap();
-            // The slow object is served only once every other one is in the local pool.
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while id == slow && !fast.iter().all(|f| pool.has_blob(f)) {
-                if Instant::now() > deadline {
-                    return (500, Vec::new());
-                }
-                std::thread::sleep(Duration::from_millis(5));
+            if let Some(hex) = request.strip_prefix("GET /v2/objects/blob/") {
+                let id = ObjectId::from_hex(hex).unwrap();
+                return (200, rpool.get_blob_raw_frame(&id).unwrap());
             }
-            (200, remote.get_blob_raw_frame(&id).unwrap())
+            (404, Vec::new())
         });
-        let remotes = [CascadeRemote { name: "peer".into(), priority: 1, backend: ObjectBackend::Peer(client) }];
-        prefetch(&remotes, Some(local.clone()), PrefetchCache::default(), ids.clone()).await;
-        assert!(ids.iter().all(|id| local.has_blob(id)));
+        let cascade = ReadThroughCascade {
+            remotes: Arc::new(vec![CascadeRemote { name: "peer".into(), priority: 1, backend: ObjectBackend::Peer(client) }]),
+            objects_dir: Some(dir.join("local")),
+            ..Default::default()
+        };
+        let pool = local.with_fetcher(Arc::new(cascade));
+        pool.ensure_blobs(&ids).unwrap();
+        assert!(ids.iter().all(|id| pool.has_blob(id)));
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn s3_prefetch_stores_the_blobs_that_the_bucket_holds() {
+    #[test]
+    fn s3_batch_fetch_stores_the_blobs_that_the_bucket_holds() {
         let dir = std::env::temp_dir().join(format!("layr-prefetch-s3-{}", rand::random::<u64>()));
         let (remote, local) = (ObjectPool::open(dir.join("remote")).unwrap(), ObjectPool::open(dir.join("local")).unwrap());
         let id = remote.put_blob(b"in the bucket").unwrap();
@@ -562,14 +559,14 @@ mod prefetch_tests {
         let transport = RemoteTransport::parse(&format!("s3+file://{}", bucket.display())).unwrap();
         let backend = ObjectBackend::connect(&transport, layr_core::LocalPeerConfig::generate("t"), None).unwrap();
         let absent = ObjectId([1; 32]);
-        prefetch(
-            &[CascadeRemote { name: "s3".into(), priority: 1, backend }],
-            Some(local.clone()),
-            PrefetchCache::default(),
-            vec![absent, id],
-        )
-        .await;
-        assert!(local.has_blob(&id) && !local.has_blob(&absent));
+        let cascade = ReadThroughCascade {
+            remotes: Arc::new(vec![CascadeRemote { name: "s3".into(), priority: 1, backend }]),
+            objects_dir: Some(dir.join("local")),
+            ..Default::default()
+        };
+        let pool = local.with_fetcher(Arc::new(cascade));
+        pool.ensure_blobs(&[absent, id]).unwrap();
+        assert!(pool.has_blob(&id) && !pool.has_blob(&absent));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

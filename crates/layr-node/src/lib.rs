@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 //! `layr-node`: Cluster node runtime for:
 //! - Phase 1: Instant `<100ms` CoW mounts (`EROFS + NBD + overlayfs`, writable 64 KiB block-CoW
 //!   `ext4` for `PGDATA`, and 32-byte `freeze` handoff)
@@ -529,23 +530,31 @@ mod tests {
 
         // Verify optional TCP metrics_listen server serves GET /metrics & GET /health (and rejects /v1/mount).
         rt.block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let (addr, handle) = spawn_metrics_server("127.0.0.1:0", state.clone()).await.unwrap();
+            let raw_req = |method: &str, path: &str| {
+                let wire = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+                async move {
+                    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                    s.write_all(wire.as_bytes()).await.unwrap();
+                    let mut buf = Vec::new();
+                    s.read_to_end(&mut buf).await.unwrap();
+                    String::from_utf8(buf).unwrap()
+                }
+            };
+            let m = raw_req("GET", "/metrics").await;
+            assert!(m.starts_with("HTTP/1.1 200"));
+            assert!(m.to_ascii_lowercase().contains(&format!("content-type: {PROMETHEUS_CONTENT_TYPE}")));
+            assert_eq!(m.split_once("\r\n\r\n").unwrap().1, rendered);
 
-            let client = reqwest::Client::new();
-            let resp = client.get(format!("http://{addr}/metrics")).send().await.unwrap();
-            assert_eq!(resp.status(), reqwest::StatusCode::OK);
-            assert_eq!(resp.headers().get("content-type").and_then(|v| v.to_str().ok()), Some(PROMETHEUS_CONTENT_TYPE));
-            let body = resp.text().await.unwrap();
-            assert_eq!(body, rendered);
-
-            let health_resp = client.get(format!("http://{addr}/health")).send().await.unwrap();
-            assert_eq!(health_resp.status(), reqwest::StatusCode::OK);
-            let health_json: NodeHealthResponse = health_resp.json().await.unwrap();
+            let h = raw_req("GET", "/health").await;
+            assert!(h.starts_with("HTTP/1.1 200"));
+            let health_json: NodeHealthResponse = serde_json::from_str(h.split_once("\r\n\r\n").unwrap().1).unwrap();
             assert_eq!(health_json.status, "ok");
             assert_eq!(health_json.hotset_prefetched_chunks, 42);
 
-            let forbidden_resp = client.post(format!("http://{addr}/v1/mount")).send().await.unwrap();
-            assert_eq!(forbidden_resp.status(), reqwest::StatusCode::NOT_FOUND);
+            let f = raw_req("POST", "/v1/mount").await;
+            assert!(f.starts_with("HTTP/1.1 404"));
 
             handle.abort();
         });
@@ -1123,6 +1132,54 @@ mod tests {
 
         server.abort();
         let _ = fs::remove_file(&sock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memo_disappeared_traced_input_fails_closed_without_stale_hit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tmp_dir("memo-vanished-input");
+        let home = dir.join("home");
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let spec = MemoRunSpec {
+            project: "p".into(),
+            name: "vanish".into(),
+            workspace: ws.clone(),
+            command: vec!["fake".into()],
+            env_keys: vec![],
+            exclude_prefixes: vec![],
+            remote_url: None,
+            cache_failures: false,
+            no_cache: false,
+            extra_inputs: vec![],
+            extra_env: vec![],
+        };
+        let ephem = ws.join("ephemeral.txt");
+        fs::write(&ephem, b"v1").unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let ws_ref = ws.clone();
+        let provider = move || -> anyhow::Result<(i32, Vec<u8>, Vec<u8>, ExternalVfsTrace)> {
+            let n = calls_ref.fetch_add(1, Ordering::SeqCst) + 1;
+            let p = ws_ref.join("ephemeral.txt");
+            let val = fs::read_to_string(&p).unwrap_or_default();
+            if n == 1 {
+                // Traced input disappears before memo hashes it -> must NOT cache a soundless attestation!
+                fs::remove_file(&p).unwrap();
+            }
+            let mut tr = ExternalVfsTrace::default();
+            tr.read_files.insert("ephemeral.txt".into());
+            Ok((0, format!("run={n} val={val}").into_bytes(), Vec::new(), tr))
+        };
+        let r1 = run_memoized_with_vfs_trace(&home, &spec, Some(&provider)).unwrap();
+        assert!(!r1.hit);
+        assert_eq!(r1.stdout, "run=1 val=v1");
+        fs::write(&ephem, b"v2").unwrap();
+        let r2 = run_memoized_with_vfs_trace(&home, &spec, Some(&provider)).unwrap();
+        assert!(!r2.hit, "recreating vanished traced input with new content must NOT hit stale cache");
+        assert_eq!(r2.stdout, "run=2 val=v2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 }

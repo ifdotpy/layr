@@ -8,17 +8,19 @@ use crate::adapters::{
 };
 use crate::inputs::{InputFloor, capture_obligations, stamp_of};
 use crate::store::{
-    CacheManager, History, MAX_OBLIGATIONS, MAX_WARNING_SUMMARY_BYTES, MaterializeReport, RestoreBatch, SkipReason,
-    cache_native_dir, dir_times, graph_is_empty, install_managed_symlink, relocate_and_verify, relocate_dir, remove_path_any,
-    replace_dir, restore_order, summarize_warnings, tmp_sibling, validate_cache_dir, verify_donor_copy_mtimes,
+    CacheManager, History, MAX_OBLIGATIONS, MAX_WARNING_SUMMARY_BYTES, MaterializeReport, RestoreBatch, dir_times,
+    graph_is_empty, install_managed_symlink, obligation_err, relocate_and_verify, relocate_dir, remove_path_any, replace_dir,
+    restore_order, summarize_warnings, tmp_sibling, validated_backing_dir, verify_donor_copy_mtimes, verify_live_install_origin,
     verify_unbumpable_dir,
 };
 use anyhow::{Context, Result, anyhow, bail};
-use layr_core::{CacheDecl, LineRecord, Repo, now_unix};
+use layr_core::{CacheDecl, LineRecord, MAIN_LAYER, Repo, now_unix};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 /// Outcome of promoting declared caches from a landed source line into the target line.
@@ -36,7 +38,7 @@ pub(crate) fn newest_cache_stamp(dir: &Path) -> Result<Option<Stamp>> {
         let s = stamp_of(t);
         newest = Some(newest.map_or(s, |cur| cur.max(s)));
     };
-    if let Ok(m) = fs::symlink_metadata(dir)
+    if let Ok(m) = dir.symlink_metadata()
         && let Ok(t) = m.modified()
     {
         note(t);
@@ -48,7 +50,7 @@ pub(crate) fn newest_cache_stamp(dir: &Path) -> Result<Option<Stamp>> {
             if d == dir && p.file_name().is_some_and(|n| n == CACHE_META_FILE) {
                 continue;
             }
-            let meta = fs::symlink_metadata(&p)?;
+            let meta = p.symlink_metadata()?;
             if let Ok(t) = meta.modified() {
                 note(t);
             }
@@ -63,8 +65,8 @@ pub(crate) fn newest_cache_stamp(dir: &Path) -> Result<Option<Stamp>> {
 fn non_main_layers_match(a: &LineRecord, b: &LineRecord) -> bool {
     a.layer_heads
         .iter()
-        .filter(|(k, _)| k.as_str() != layr_core::MAIN_LAYER)
-        .eq(b.layer_heads.iter().filter(|(k, _)| k.as_str() != layr_core::MAIN_LAYER))
+        .filter(|(k, _)| k.as_str() != MAIN_LAYER)
+        .eq(b.layer_heads.iter().filter(|(k, _)| k.as_str() != MAIN_LAYER))
 }
 
 /// Whether `donor` is a materialized line with the same stacked layers as `dst`.
@@ -86,7 +88,7 @@ fn recorded_commit(dir: &Path) -> Option<String> {
 /// expansions and rejects absolute links, parent escapes, cycles, and unreadable metadata.
 fn verify_symlink_contained(root: &Path, rel_link: &Path) -> Result<()> {
     enum Step {
-        Normal(std::ffi::OsString),
+        Normal(OsString),
         Parent,
     }
     let mut pending: VecDeque<Step> = rel_link
@@ -96,7 +98,7 @@ fn verify_symlink_contained(root: &Path, rel_link: &Path) -> Result<()> {
             _ => None,
         })
         .collect();
-    let (mut resolved, mut hops) = (Vec::<std::ffi::OsString>::new(), 0usize);
+    let (mut resolved, mut hops) = (Vec::<OsString>::new(), 0usize);
     while let Some(step) = pending.pop_front() {
         match step {
             Step::Parent => {
@@ -109,19 +111,20 @@ fn verify_symlink_contained(root: &Path, rel_link: &Path) -> Result<()> {
             Step::Normal(s) => resolved.push(s),
         }
         let cur_rel: PathBuf = resolved.iter().collect();
-        let m = match fs::symlink_metadata(root.join(&cur_rel)) {
+        let cur_abs = root.join(&cur_rel);
+        let m = match cur_abs.symlink_metadata() {
             Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => return Err(e).with_context(|| format!("symlink_metadata {}", cur_rel.display())),
         };
-        if !m.file_type().is_symlink() {
+        if !m.is_symlink() {
             continue;
         }
         hops += 1;
         if hops > 32 {
             bail!("unsafe cyclic symlink in cache: {}", rel_link.display());
         }
-        let target = fs::read_link(root.join(&cur_rel)).with_context(|| format!("read_link {}", cur_rel.display()))?;
+        let target = fs::read_link(&cur_abs).with_context(|| format!("read_link {}", cur_rel.display()))?;
         if target.is_absolute() {
             bail!("unsafe absolute symlink in cache: {} -> {}", cur_rel.display(), target.display());
         }
@@ -165,7 +168,7 @@ pub(crate) fn verify_dir_symlinks_contained(root: &Path) -> Result<()> {
 
 /// Check if `path` in `root` has both `mtime` and `ctime` strictly older than `bound`.
 fn input_strictly_older_than(root: &Path, rel: &str, bound: Stamp) -> bool {
-    let Ok(m) = fs::symlink_metadata(root.join(rel)) else { return false };
+    let Ok(m) = root.join(rel).symlink_metadata() else { return false };
     let Ok(mt) = m.modified() else { return false };
     if stamp_of(mt) >= bound {
         return false;
@@ -242,13 +245,7 @@ fn transfer_live_cache(
     let dst_root = Path::new(&dst.path);
     Repo::validate_workspace_rel_path(dst_root, &decl.path)?;
     let dst_link = dst_root.join(&decl.path);
-    let dst_native = if physical {
-        dst_link.clone()
-    } else {
-        let dir = cache_native_dir(&repo.project_dir, &dst.name, cache_name, &decl.path);
-        validate_cache_dir(repo, &dir)?;
-        dir
-    };
+    let dst_native = if physical { dst_link.clone() } else { validated_backing_dir(repo, &dst.name, cache_name, &decl.path)? };
     let platform = PlatformKey::for_workspace(&decl.adapter, dst_root);
     let donor_head = donor.layer_heads.get("main").cloned();
     let dst_head = dst.layer_heads.get("main").cloned();
@@ -284,7 +281,7 @@ fn transfer_live_cache(
         }
         if handler.evidence() == Evidence::Install {
             let alias = decl.adapter.to_ascii_lowercase();
-            crate::store::verify_live_install_origin(&mut meta, unmarked, || {
+            verify_live_install_origin(&mut meta, unmarked, || {
                 let s = installed_at(&alias, donor_root, Path::new(&decl.path), &staging)
                     .context("unverified: the cloned install does not match its lockfile")?;
                 Ok((s.inputs.v3_id, s.inputs.legacy_id))
@@ -329,12 +326,8 @@ fn transfer_live_cache(
                 let commit = prior_commit.unwrap_or_else(|| head_str.to_owned());
                 let listing = History::Layr(repo).listing(&commit)?;
                 let mut captured =
-                    capture_obligations(donor_root, &listing, floor, meta.settled_at, None, false, MAX_OBLIGATIONS).map_err(
-                        |(r, msg)| match r {
-                            SkipReason::PendingInputs => anyhow!("pending_inputs: {msg}"),
-                            _ => anyhow!("unknown: {msg}"),
-                        },
-                    )?;
+                    capture_obligations(donor_root, &listing, floor, meta.settled_at, None, false, MAX_OBLIGATIONS)
+                        .map_err(obligation_err)?;
                 for p in donor_dirty {
                     captured.insert(p, (0, 0));
                 }
@@ -434,16 +427,17 @@ fn transfer_live_cache(
     let replayed = if uses_mtime && let Some(ref c) = commit_ref { trial.restored_graph(c, eff, newest) } else { 0 };
     *batch = trial;
 
-    let mut rep = MaterializeReport::empty(&dst.name, cache_name, dst_native, dst_link);
-    rep.warm_hit = true;
-    rep.exact_hit = commit_ref.is_some() && commit_ref == dst_head;
-    rep.inherited_from = commit_ref.or(donor_head);
-    rep.baseline_mtime = Some(eff);
-    rep.platform = Some(platform);
-    rep.replayed_obligations = replayed;
-    rep.diagnostic = summarize_warnings(&reloc.warnings).map(|s| truncate_diagnostic(&s, MAX_WARNING_SUMMARY_BYTES));
-    rep.relocate_report = Some(reloc);
-    Ok(rep)
+    Ok(MaterializeReport {
+        warm_hit: true,
+        exact_hit: commit_ref.is_some() && commit_ref == dst_head,
+        inherited_from: commit_ref.or(donor_head),
+        baseline_mtime: Some(eff),
+        platform: Some(platform),
+        replayed_obligations: replayed,
+        diagnostic: summarize_warnings(&reloc.warnings).map(|s| truncate_diagnostic(&s, MAX_WARNING_SUMMARY_BYTES)),
+        relocate_report: Some(reloc),
+        ..MaterializeReport::empty(&dst.name, cache_name, dst_native, dst_link)
+    })
 }
 
 /// BFS commit distances from `start` over `commits.parents_json` (distance 0 = `start`),
@@ -521,7 +515,7 @@ fn candidate_donor_lines(
             let dist = if h == dst_head { 0 } else { *dists.get(&h)? };
             let tier = if hint_name == Some(name.as_str()) {
                 0u8
-            } else if name == layr_core::MAIN_LAYER {
+            } else if name == MAIN_LAYER {
                 1u8
             } else {
                 2u8
@@ -636,16 +630,10 @@ impl CacheManager {
         };
         let (src_root, dst_root) = (Path::new(&src.path), Path::new(&dst.path));
         if dst.mount_kind != "native"
-            || src.mount_kind == "lazy"
             || !dst_root.is_dir()
-            || !src_root.is_dir()
-            || repo.vfs_offline(&src)
-        {
-            return Ok(report);
-        }
-        if repo.has_pending_workspace_op(&src.name)?
+            || !can_donate(repo, &src, &dst)
+            || repo.has_pending_workspace_op(&src.name)?
             || repo.has_pending_workspace_op(&dst.name)?
-            || !non_main_layers_match(&src, &dst)
         {
             return Ok(report);
         }

@@ -2,10 +2,63 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
+use std::ffi::OsStr;
 use std::fs::{File, Metadata};
 use std::io::Write;
 use std::path::Path;
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Lowercase hex SHA-256 digest (shared SSOT across S3 SigV4 and release verification).
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+/// Closed set of non-network local system tools permitted outside the metered gateways.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalTool {
+    Mount,
+    Umount,
+    Modprobe,
+    Tar,
+    Siso,
+    Fusermount3,
+    Fusermount,
+    Launchctl,
+    Plutil,
+    SandboxExec,
+}
+
+impl LocalTool {
+    pub const fn program(self) -> &'static str {
+        match self {
+            Self::Mount => "mount",
+            Self::Umount => "umount",
+            Self::Modprobe => "modprobe",
+            Self::Tar => "tar",
+            Self::Siso => "siso",
+            Self::Fusermount3 => "fusermount3",
+            Self::Fusermount => "fusermount",
+            Self::Launchctl => "/bin/launchctl",
+            Self::Plutil => "/usr/bin/plutil",
+            Self::SandboxExec => "/usr/bin/sandbox-exec",
+        }
+    }
+}
+
+/// Spawn a fixed, non-network local system tool (cannot launch `env`, `sh`, `curl`, `aws`, `git`).
+pub fn local_tool_cmd(tool: LocalTool) -> Command {
+    #[expect(clippy::disallowed_methods)]
+    Command::new(tool.program())
+}
+
+/// Spawn an explicit user-configured command (`layr run`, `layr memo`, compiler wrapper, editor).
+/// Restricted by `tests/it/meta/hygiene.rs` to audited user-execution modules (never `layr-net`).
+pub fn user_exec_cmd(program: impl AsRef<OsStr>) -> Command {
+    #[expect(clippy::disallowed_methods)]
+    Command::new(program)
+}
 
 pub const EXT_SUPER_MAGIC: i64 = 0xEF53;
 pub const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
@@ -484,15 +537,13 @@ pub fn http1_exchange<S: std::io::Read + std::io::Write>(
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing HTTP status code"))?;
     let body = &raw[pos + 4..];
-    if verify_content_length || read.is_err() {
-        let expected: usize = hdr
-            .lines()
-            .skip(1)
-            .find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
-            })
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing Content-Length"))?;
+    let declared_len: Option<usize> = hdr.lines().skip(1).find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+    });
+    if verify_content_length || read.is_err() || declared_len.is_some() {
+        let expected =
+            declared_len.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing Content-Length"))?;
         if body.len() != expected {
             read?;
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated HTTP body"));

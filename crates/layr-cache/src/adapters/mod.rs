@@ -12,6 +12,33 @@ pub mod node;
 mod origin;
 pub mod registry;
 
+/// Single source of truth pairing each built-in adapter's embedded `adapter.toml` with its
+/// `CacheAdapter` constructor (module declarations above stay explicit for static reachability).
+macro_rules! builtin_adapters {
+    ($($id:ident => |$canon:ident| $ctor:expr),+ $(,)?) => {
+        pub(crate) const BUILTIN_MANIFEST_SOURCES: &[(&str, &str)] = &[
+            $((stringify!($id), include_str!(concat!(stringify!($id), "/adapter.toml"))),)+
+        ];
+
+        /// Resolve an adapter implementation by its `layr.toml` adapter name.
+        /// Driven directly from `adapters/*/adapter.toml` via `registry::resolve_alias`.
+        pub fn adapter_for_name(name: &str) -> Box<dyn CacheAdapter> {
+            let key = name.to_ascii_lowercase();
+            match registry::resolve_alias(&key) {
+                $(Some((stringify!($id), $canon)) => Box::new($ctor),)+
+                _ => Box::new(NoopAdapter),
+            }
+        }
+    };
+}
+
+builtin_adapters! {
+    cargo => |_c| CargoAdapter,
+    exec => |canonical| ExecutableAdapter(canonical),
+    ninja => |_c| NinjaAdapter,
+    node => |canonical| NodeAdapter(canonical),
+}
+
 pub use cargo::CargoAdapter;
 pub(crate) use exec::ExecutableAdapter;
 pub use exec::NoopAdapter;
@@ -185,7 +212,7 @@ pub(crate) fn workspace_binary_at(bin: &str, root: &Path, path: &Path) -> Option
 }
 
 pub(crate) fn workspace_version(bin: &str, root: &Path) -> Option<String> {
-    let mut command = Command::new(bin);
+    let mut command = layr_objects::fsutil::user_exec_cmd(bin);
     command.current_dir(root);
     version(command)
 }
@@ -361,19 +388,6 @@ pub fn cache_hotness_tier(adapter: &dyn CacheAdapter, ancestors: &[&str], name: 
 pub fn adapter_for_cache_dir(dir: &Path) -> Box<dyn CacheAdapter> {
     let name = CacheOriginMeta::load(dir).ok().flatten().map(|m| m.adapter).unwrap_or_else(|| "cargo".into());
     adapter_for_name(&name)
-}
-
-/// Resolve an adapter implementation by its `layr.toml` adapter name.
-/// Driven directly from `adapters/*/adapter.toml` via `registry::resolve_alias`.
-pub fn adapter_for_name(name: &str) -> Box<dyn CacheAdapter> {
-    let key = name.to_ascii_lowercase();
-    match registry::resolve_alias(&key) {
-        Some(("cargo", _)) => Box::new(CargoAdapter),
-        Some(("node", canonical)) => Box::new(NodeAdapter(canonical)),
-        Some(("ninja", _)) => Box::new(NinjaAdapter),
-        Some(("exec", canonical)) => Box::new(ExecutableAdapter(canonical)),
-        _ => Box::new(NoopAdapter),
-    }
 }
 
 pub(crate) fn normalize_prefix(path: &Path) -> String {

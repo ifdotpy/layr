@@ -15,6 +15,7 @@ mod log;
 mod mcp;
 mod memo;
 mod new;
+mod peer;
 mod pull;
 mod push;
 mod release;

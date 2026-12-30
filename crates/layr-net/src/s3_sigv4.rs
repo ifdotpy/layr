@@ -6,12 +6,15 @@
 //! `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`) or a single
 //! `aws configure export-credentials --format env-no-export` call (supporting IRSA, IMDS,
 //! ECS, SSO, and named profiles), then multiplexes all HEAD/GET/PUT requests concurrently
-//! over a single pooled HTTP/2 `reqwest::Client`.
+//! over a single pooled HTTP/2 `MeteredHttpClient`.
 
+use crate::http_client::{MeteredHttpClient, MeteredResponse};
 use anyhow::{Result, bail};
+use http::{Method, StatusCode};
 use jiff::Timestamp;
+use layr_objects::cost::{NetOp, net_op};
+use layr_objects::fsutil::sha256_hex;
 use sha2::{Digest, Sha256};
-use std::process::Command;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -28,21 +31,20 @@ pub struct SigV4S3Client {
     region: Arc<RwLock<String>>,
     custom_endpoint: Option<String>,
     creds: AwsCredentials,
-    client: reqwest::Client,
+    client: MeteredHttpClient,
 }
 
 impl SigV4S3Client {
     /// Attempt to construct a native SigV4 S3 client using ambient AWS credentials.
     /// Returns `None` if no AWS credentials can be resolved (callers fall back to `aws` CLI).
     pub fn try_from_env(bucket: &str, custom_endpoint: Option<&str>) -> Option<Self> {
-        let creds = resolve_aws_credentials()?;
+        let creds = resolve_aws_credentials(custom_endpoint)?;
         let endpoint = custom_endpoint
             .map(str::to_string)
             .or_else(|| std::env::var("AWS_ENDPOINT_URL_S3").ok())
             .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok())
             .filter(|s| !s.trim().is_empty());
-        let client =
-            crate::protocol::build_http_client_with_timeouts(Duration::from_secs(120), Some(Duration::from_secs(10))).ok()?;
+        let client = MeteredHttpClient::new(Duration::from_secs(120), Some(Duration::from_secs(10))).ok()?;
         Some(Self {
             bucket: bucket.to_string(),
             region: Arc::new(RwLock::new(resolve_aws_region())),
@@ -53,7 +55,7 @@ impl SigV4S3Client {
     }
 
     fn build_url_and_host(&self, key: &str, region: &str) -> (String, String, String) {
-        let encoded_key = encode_s3_path(key);
+        let enc = encode_s3_path(key);
         if let Some(ref ep) = self.custom_endpoint {
             let trimmed = ep.trim_end_matches('/');
             let host = trimmed
@@ -64,49 +66,63 @@ impl SigV4S3Client {
                 .next()
                 .unwrap_or("")
                 .to_string();
-            let canonical_uri = format!("/{}/{encoded_key}", self.bucket);
-            (format!("{trimmed}{canonical_uri}"), host, canonical_uri)
+            let uri = format!("/{}/{enc}", self.bucket);
+            (format!("{trimmed}{uri}"), host, uri)
         } else {
-            let (host, canonical_uri) = (format!("{}.s3.{region}.amazonaws.com", self.bucket), format!("/{encoded_key}"));
-            (format!("https://{host}{canonical_uri}"), host, canonical_uri)
+            let (host, uri) = (format!("{}.s3.{region}.amazonaws.com", self.bucket), format!("/{enc}"));
+            (format!("https://{host}{uri}"), host, uri)
         }
     }
 
-    async fn send_signed(&self, method: reqwest::Method, key: &str, body: Vec<u8>) -> Result<reqwest::Response> {
+    async fn send_signed(
+        &self,
+        op: NetOp,
+        method: Method,
+        key: &str,
+        body: Vec<u8>,
+        extra: &[(&str, &str)],
+    ) -> Result<MeteredResponse> {
         let region = self.region.read().unwrap().clone();
-        let resp = self.send_signed_once(method.clone(), key, &body, &region).await?;
+        let resp = self.send_signed_once(op, method.clone(), key, &body, &region, extra).await?;
         // Auto-follow AWS S3 bucket region redirect header (`x-amz-bucket-region`) once
         if self.custom_endpoint.is_none()
-            && matches!(
-                resp.status(),
-                reqwest::StatusCode::MOVED_PERMANENTLY
-                    | reqwest::StatusCode::BAD_REQUEST
-                    | reqwest::StatusCode::TEMPORARY_REDIRECT
-            )
-            && let Some(actual) = resp
-                .headers()
-                .get("x-amz-bucket-region")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty() && *s != region)
+            && matches!(resp.status(), StatusCode::MOVED_PERMANENTLY | StatusCode::BAD_REQUEST | StatusCode::TEMPORARY_REDIRECT)
+            && let Some(actual) =
+                resp.header("x-amz-bucket-region").map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && *s != region)
         {
             *self.region.write().unwrap() = actual.clone();
-            return self.send_signed_once(method, key, &body, &actual).await;
+            return self.send_signed_once(op, method, key, &body, &actual, extra).await;
         }
         Ok(resp)
     }
 
-    async fn send_signed_once(&self, method: reqwest::Method, key: &str, body: &[u8], region: &str) -> Result<reqwest::Response> {
+    async fn send_signed_once(
+        &self,
+        op: NetOp,
+        method: Method,
+        key: &str,
+        body: &[u8],
+        region: &str,
+        extra: &[(&str, &str)],
+    ) -> Result<MeteredResponse> {
         let (url, host, canonical_uri) = self.build_url_and_host(key, region);
         let now = Timestamp::now();
         let (amz_date, date_stamp, payload_hash) =
             (now.strftime("%Y%m%dT%H%M%SZ").to_string(), now.strftime("%Y%m%d").to_string(), sha256_hex(body));
-        let mut canonical_headers = format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
-        let mut signed_headers = "host;x-amz-content-sha256;x-amz-date".to_string();
+        let mut hdrs: Vec<(String, String)> = vec![
+            ("host".into(), host),
+            ("x-amz-content-sha256".into(), payload_hash.clone()),
+            ("x-amz-date".into(), amz_date.clone()),
+        ];
         if let Some(ref tok) = self.creds.session_token {
-            canonical_headers.push_str(&format!("x-amz-security-token:{tok}\n"));
-            signed_headers.push_str(";x-amz-security-token");
+            hdrs.push(("x-amz-security-token".into(), tok.clone()));
         }
+        for &(k, v) in extra {
+            hdrs.push((k.to_ascii_lowercase(), v.trim().to_string()));
+        }
+        hdrs.sort_by(|a, b| a.0.cmp(&b.0));
+        let canonical_headers: String = hdrs.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
+        let signed_headers: String = hdrs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(";");
         let canonical_request =
             format!("{}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}", method.as_str());
         let scope = format!("{date_stamp}/{region}/s3/aws4_request");
@@ -118,102 +134,115 @@ impl SigV4S3Client {
             "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={sig}",
             self.creds.access_key_id
         );
-        let mut req = self
-            .client
-            .request(method, &url)
-            .header("x-amz-content-sha256", &payload_hash)
-            .header("x-amz-date", &amz_date)
-            .header("authorization", authorization);
+        let mut req_hdrs: Vec<(&str, &str)> = vec![
+            ("x-amz-content-sha256", payload_hash.as_str()),
+            ("x-amz-date", amz_date.as_str()),
+            ("authorization", authorization.as_str()),
+        ];
         if let Some(ref tok) = self.creds.session_token {
-            req = req.header("x-amz-security-token", tok);
+            req_hdrs.push(("x-amz-security-token", tok.as_str()));
         }
+        req_hdrs.extend_from_slice(extra);
         if !body.is_empty() {
-            req = req.header("content-type", "application/octet-stream").body(body.to_vec());
+            req_hdrs.push(("content-type", "application/octet-stream"));
         }
-        Ok(req.send().await?)
+        self.client.send(op, method, &url, &req_hdrs, body.to_vec()).await
     }
 
     pub async fn head_object(&self, key: &str) -> Result<bool> {
-        let resp = self.send_signed(reqwest::Method::HEAD, key, Vec::new()).await?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let resp = self.send_signed(net_op::s3::HEAD, Method::HEAD, key, Vec::new(), &[]).await?;
+        let status = resp.status();
+        resp.drain_body().await;
+        if status == StatusCode::NOT_FOUND {
             return Ok(false);
         }
-        if resp.status().is_success() {
+        if status.is_success() {
             return Ok(true);
         }
-        bail!("S3 HEAD s3://{}/{} failed ({})", self.bucket, key, resp.status());
+        bail!("S3 HEAD s3://{}/{} failed ({status})", self.bucket, key);
     }
 
-    pub async fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        let resp = self.send_signed(reqwest::Method::GET, key, Vec::new()).await?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+    pub async fn get_object_with_etag(&self, key: &str) -> Result<Option<(Vec<u8>, Option<String>)>> {
+        let resp = self.send_signed(net_op::s3::GET, Method::GET, key, Vec::new(), &[]).await?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            resp.drain_body().await;
             return Ok(None);
         }
         if !resp.status().is_success() {
-            bail!("S3 GET s3://{}/{} failed ({})", self.bucket, key, resp.status());
+            let status = resp.status();
+            resp.drain_body().await;
+            bail!("S3 GET s3://{}/{} failed ({status})", self.bucket, key);
         }
-        Ok(Some(resp.bytes().await?.to_vec()))
+        let etag = resp.header("etag").map(str::to_string);
+        Ok(Some((resp.bytes().await?, etag)))
     }
 
-    pub async fn put_object(&self, key: &str, bytes: Vec<u8>) -> Result<()> {
-        let resp = self.send_signed(reqwest::Method::PUT, key, bytes).await?;
+    /// Conditional S3 PUT: `Some(etag)` sends `If-Match`, `Some("*")` sends `If-None-Match: *`. Returns `false` on 412.
+    pub async fn put_object_if_match(&self, key: &str, bytes: Vec<u8>, cond: Option<&str>) -> Result<bool> {
+        let extra = match cond {
+            Some("*") => &[("if-none-match", "*")][..],
+            Some(e) => &[("if-match", e)][..],
+            None => &[],
+        };
+        let resp = self.send_signed(net_op::s3::PUT, Method::PUT, key, bytes, extra).await?;
+        if cond.is_some() && matches!(resp.status(), StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT) {
+            resp.drain_body().await;
+            return Ok(false);
+        }
         if !resp.status().is_success() {
             let status = resp.status();
-            let msg = resp.text().await.unwrap_or_default();
-            bail!("S3 PUT s3://{}/{} failed ({status}): {}", self.bucket, key, msg.chars().take(200).collect::<String>());
+            bail!(
+                "S3 PUT s3://{}/{} failed ({status}): {}",
+                self.bucket,
+                key,
+                resp.text().await.unwrap_or_default().chars().take(200).collect::<String>()
+            );
         }
-        Ok(())
+        resp.drain_body().await;
+        Ok(true)
     }
 }
 
-fn resolve_aws_credentials() -> Option<AwsCredentials> {
-    if let (Ok(ak), Ok(sk)) = (std::env::var("AWS_ACCESS_KEY_ID"), std::env::var("AWS_SECRET_ACCESS_KEY"))
-        && !ak.trim().is_empty()
-        && !sk.trim().is_empty()
-    {
-        return Some(AwsCredentials {
-            access_key_id: ak.trim().to_string(),
-            secret_access_key: sk.trim().to_string(),
-            session_token: std::env::var("AWS_SESSION_TOKEN").ok().filter(|s| !s.trim().is_empty()),
-        });
+fn resolve_aws_credentials(custom_endpoint: Option<&str>) -> Option<AwsCredentials> {
+    let env = |k| std::env::var(k).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if let (Some(access_key_id), Some(secret_access_key)) = (env("AWS_ACCESS_KEY_ID"), env("AWS_SECRET_ACCESS_KEY")) {
+        return Some(AwsCredentials { access_key_id, secret_access_key, session_token: env("AWS_SESSION_TOKEN") });
     }
-    let out = Command::new("aws").args(["configure", "export-credentials", "--format", "env-no-export"]).output().ok()?;
+    // Custom HTTP S3 endpoints without explicit AWS env/profile use bearer or unauthenticated HTTP;
+    // avoid probing `aws configure export-credentials` (and ambient IMDS) on loopback/custom servers.
+    if custom_endpoint.is_some() && env("AWS_PROFILE").is_none() {
+        return None;
+    }
+    let out = crate::remote::run_aws_local(crate::remote::AwsLocalConfig::ExportCredentials).ok()?;
     if !out.status.success() {
         return None;
     }
     let (mut ak, mut sk, mut st) = (None, None, None);
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if let Some(v) = line.strip_prefix("AWS_ACCESS_KEY_ID=") {
-            ak = Some(v.trim().to_string());
-        } else if let Some(v) = line.strip_prefix("AWS_SECRET_ACCESS_KEY=") {
-            sk = Some(v.trim().to_string());
-        } else if let Some(v) = line.strip_prefix("AWS_SESSION_TOKEN=").filter(|v| !v.trim().is_empty()) {
-            st = Some(v.trim().to_string());
+    for (k, v) in String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split_once('=')) {
+        let v = v.trim();
+        if v.is_empty() {
+            continue;
+        }
+        match k {
+            "AWS_ACCESS_KEY_ID" => ak = Some(v.to_string()),
+            "AWS_SECRET_ACCESS_KEY" => sk = Some(v.to_string()),
+            "AWS_SESSION_TOKEN" => st = Some(v.to_string()),
+            _ => {}
         }
     }
     Some(AwsCredentials { access_key_id: ak?, secret_access_key: sk?, session_token: st })
 }
 
 fn resolve_aws_region() -> String {
-    for key in ["AWS_REGION", "AWS_DEFAULT_REGION"] {
-        if let Ok(v) = std::env::var(key)
-            && !v.trim().is_empty()
-        {
-            return v.trim().to_string();
-        }
-    }
-    Command::new("aws")
-        .args(["configure", "get", "region"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|r| !r.is_empty())
-        .unwrap_or_else(|| "us-east-1".to_string())
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    hex::encode(Sha256::digest(data))
+    ["AWS_REGION", "AWS_DEFAULT_REGION"]
+        .into_iter()
+        .find_map(|k| std::env::var(k).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            let o = crate::remote::run_aws_local(crate::remote::AwsLocalConfig::GetRegion).ok().filter(|o| o.status.success())?;
+            let r = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            (!r.is_empty()).then_some(r)
+        })
+        .unwrap_or_else(|| "us-east-1".into())
 }
 
 /// Pure-Rust RFC 2104 HMAC-SHA256 using `sha2::Sha256` (zero extra crate dependencies).
@@ -236,6 +265,212 @@ pub(crate) fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
 
 fn encode_s3_path(key: &str) -> String {
     key.trim_start_matches('/').split('/').map(layr_objects::fsutil::percent_encode).collect::<Vec<_>>().join("/")
+}
+
+#[cfg(test)]
+pub(crate) fn merge_meta_snapshots(
+    base: crate::protocol::ProjectMetaSnapshot,
+    incoming: &crate::protocol::ProjectMetaSnapshot,
+) -> crate::protocol::ProjectMetaSnapshot {
+    merge_meta_snapshots_checked(base, incoming, &std::collections::BTreeMap::new()).0
+}
+
+pub(crate) fn merge_meta_snapshots_checked(
+    mut base: crate::protocol::ProjectMetaSnapshot,
+    incoming: &crate::protocol::ProjectMetaSnapshot,
+    synced_refs: &std::collections::BTreeMap<String, String>,
+) -> (crate::protocol::ProjectMetaSnapshot, Vec<String>) {
+    use crate::negotiate;
+    use crate::remote::max_signed_epoch;
+    use std::collections::HashSet;
+    for inc in &incoming.layers {
+        if let Some(ex) = base.layers.iter_mut().find(|l| l.name == inc.name) {
+            let (ex_has_signed, inc_has_signed) = (
+                ex.wrapped_keys.iter().any(layr_objects::WrappedLayerKey::is_signed),
+                inc.wrapped_keys.iter().any(layr_objects::WrappedLayerKey::is_signed),
+            );
+            let (ex_epoch, inc_epoch) = (max_signed_epoch(ex), max_signed_epoch(inc));
+            if inc_epoch > ex_epoch && inc.key_id.is_some() {
+                ex.key_id = inc.key_id.clone();
+                ex.wrapped_keys = inc.wrapped_keys.clone();
+                if !inc.paths.is_empty() {
+                    ex.paths = inc.paths.clone();
+                }
+            } else if inc_epoch == ex_epoch {
+                if (!ex_has_signed && inc_has_signed && inc.key_id.is_some()) || ex.key_id.is_none() {
+                    ex.key_id = inc.key_id.clone();
+                }
+                let kid_compat = !ex_has_signed || ex.key_id.is_none() || inc.key_id == ex.key_id;
+                if kid_compat {
+                    for wk in &inc.wrapped_keys {
+                        let keep = ex.wrapped_keys.iter().find(|x| x.peer_id == wk.peer_id).is_some_and(|ew| {
+                            !wk.is_signed()
+                                || (ew.is_signed()
+                                    && (ew.key_epoch > wk.key_epoch
+                                        || (ew.key_epoch == wk.key_epoch
+                                            && match (&ew.signed_paths, &wk.signed_paths) {
+                                                (Some(ep), Some(wp)) => layr_core::layer::strictly_widens_paths(ep, wp),
+                                                _ => false,
+                                            })))
+                        });
+                        if !keep {
+                            ex.wrapped_keys.retain(|x| x.peer_id != wk.peer_id);
+                            ex.wrapped_keys.push(wk.clone());
+                        }
+                    }
+                }
+                let inc_signs_paths = (!ex_has_signed && !inc_has_signed)
+                    || (kid_compat
+                        && inc
+                            .wrapped_keys
+                            .iter()
+                            .any(|w| w.is_signed() && w.signed_paths.as_deref() == Some(inc.paths.as_slice())));
+                if (ex.paths.is_empty() || inc_signs_paths) && layr_core::layer::strictly_widens_paths(&inc.paths, &ex.paths) {
+                    ex.paths = inc.paths.clone();
+                }
+            }
+            if inc.remote_url.is_some() {
+                ex.remote_url = inc.remote_url.clone();
+            }
+        } else {
+            base.layers.push(inc.clone());
+        }
+    }
+    let mut commit_oids: HashSet<String> = base.commits.iter().map(|c| c.oid.clone()).collect();
+    for c in &incoming.commits {
+        if commit_oids.insert(c.oid.clone()) {
+            base.commits.push(c.clone());
+        }
+    }
+    // Refs: fast-forward, preserve newer remote heads, allow intentional local rewrites when
+    // the remote tip matches this device's last synced tip, and refuse unmerged divergence.
+    let mut refused = Vec::new();
+    for r in &incoming.refs {
+        if let Some(ex) = base.refs.iter_mut().find(|x| x.layer == r.layer && x.name == r.name) {
+            if ex.target_oid == r.target_oid {
+                continue;
+            }
+            if ex.immutable {
+                refused.push(format!("{} (immutable)", r.name));
+                continue;
+            }
+            let ex_anc = negotiate::commit_ancestry(&base.commits, &HashSet::from([ex.target_oid.as_str()]));
+            if ex_anc.contains(r.target_oid.as_str()) {
+                continue;
+            }
+            let inc_anc = negotiate::commit_ancestry(&base.commits, &HashSet::from([r.target_oid.as_str()]));
+            let local_rewrite =
+                synced_refs.get(&negotiate::ref_key(&r.layer, &r.name)).map(String::as_str) == Some(ex.target_oid.as_str());
+            if inc_anc.contains(ex.target_oid.as_str()) || local_rewrite {
+                *ex = r.clone();
+            } else {
+                refused.push(format!(
+                    "{} diverged (remote {}, local {})",
+                    r.name,
+                    layr_core::short_oid(&ex.target_oid),
+                    layr_core::short_oid(&r.target_oid)
+                ));
+            }
+        } else {
+            base.refs.push(r.clone());
+        }
+    }
+    for ce in &incoming.cache_entries {
+        let raw = layr_cache::raw_toolchain(&ce.toolchain);
+        let same = |x: &crate::protocol::CacheEntryRecord| {
+            x.commit_oid == ce.commit_oid
+                && x.cache_name == ce.cache_name
+                && x.os == ce.os
+                && x.arch == ce.arch
+                && layr_cache::raw_toolchain(&x.toolchain) == raw
+        };
+        if base.cache_entries.iter().any(|x| same(x) && (x.created_at, x.toolchain == raw) > (ce.created_at, ce.toolchain == raw))
+        {
+            continue;
+        }
+        base.cache_entries.retain(|x| !same(x));
+        base.cache_entries.push(ce.clone());
+    }
+    for ac in &incoming.action_cache {
+        if let Some(ex) = base.action_cache.iter_mut().find(|x| x.key == ac.key) {
+            if ac.last_used_at >= ex.last_used_at {
+                *ex = ac.clone();
+            }
+        } else {
+            base.action_cache.push(ac.clone());
+        }
+    }
+    let now_s = layr_core::now_unix();
+    for ch in &incoming.changes {
+        if layr_core::git::validate_git_ref_name(&ch.target_ref).is_err() {
+            continue;
+        }
+        let inc = crate::protocol::sanitize_wire_change(ch.clone(), now_s);
+        if let Some(ex) = base.changes.iter_mut().find(|x| x.id == inc.id) {
+            let cur = crate::protocol::sanitize_wire_change(ex.clone(), now_s);
+            *ex = crate::protocol::merge_change_record(&cur, &inc);
+        } else {
+            base.changes.push(inc);
+        }
+    }
+    let mut att_ids: HashSet<String> = base.attachments.iter().map(|a| a.id.clone()).collect();
+    for a in &incoming.attachments {
+        if att_ids.insert(a.id.clone()) {
+            base.attachments.push(a.clone());
+        }
+    }
+    (base, refused)
+}
+
+/// Trim `meta.cache_entries` to at most `max_keep` newest entries per `(cache_name, os, arch,
+/// toolchain)` and drop commits that are no longer referenced by any ref or retained cache entry.
+pub fn prune_meta_snapshot_caches(meta: &mut crate::protocol::ProjectMetaSnapshot, max_keep: usize) {
+    prune_meta_snapshot_caches_with_pool(meta, max_keep, None);
+}
+
+pub(crate) fn prune_meta_snapshot_caches_with_pool(
+    meta: &mut crate::protocol::ProjectMetaSnapshot,
+    max_keep: usize,
+    pool: Option<&layr_objects::ObjectPool>,
+) {
+    use std::collections::{BTreeMap, HashSet};
+    if max_keep == 0 {
+        return;
+    }
+    let mut groups: BTreeMap<(String, String, String, String), Vec<crate::protocol::CacheEntryRecord>> = BTreeMap::new();
+    for ce in meta.cache_entries.drain(..) {
+        let key = (ce.cache_name.clone(), ce.os.clone(), ce.arch.clone(), layr_cache::raw_toolchain(&ce.toolchain).to_owned());
+        groups.entry(key).or_default().push(ce);
+    }
+    let mut kept_entries = Vec::new();
+    for (_key, mut entries) in groups {
+        entries.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.commit_oid.cmp(&a.commit_oid)));
+        entries.truncate(max_keep);
+        kept_entries.extend(entries);
+    }
+    let (mut keep_oids, known_commits): (HashSet<String>, HashSet<&str>) = (
+        meta.refs.iter().map(|r| r.target_oid.clone()).chain(kept_entries.iter().map(|ce| ce.commit_oid.clone())).collect(),
+        meta.commits.iter().map(|c| c.oid.as_str()).collect(),
+    );
+    let mut uncertain = false;
+    for r in meta.refs.iter().filter(|r| !known_commits.contains(r.target_oid.as_str())) {
+        match pool.and_then(|p| {
+            layr_objects::GitOid::from_hex(&r.target_oid)
+                .ok()
+                .and_then(|go| p.peel_git_tag_chain(&go, false, false).ok().flatten())
+        }) {
+            Some((_, target, _)) => {
+                keep_oids.insert(target.to_hex());
+            }
+            None => uncertain = true,
+        }
+    }
+    let enc_layers: HashSet<String> =
+        meta.layers.iter().filter(|l| l.visibility.is_encrypted()).map(|l| l.name.clone()).collect();
+    meta.cache_entries = kept_entries;
+    if !uncertain {
+        meta.commits.retain(|c| keep_oids.contains(&c.oid) || enc_layers.contains(&c.layer));
+    }
 }
 
 #[cfg(test)]

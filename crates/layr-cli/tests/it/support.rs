@@ -245,3 +245,389 @@ impl Drop for Host {
         }
     }
 }
+
+/// Loopback `PeerServer` for cost & network-contract tests (auto-shuts down on drop).
+#[allow(dead_code)]
+pub struct CostPeer {
+    pub rt: tokio::runtime::Runtime,
+    pub server: Option<layr_net::PeerServer>,
+    pub srv_home: PathBuf,
+    pub addr: String,
+    pub code: String,
+}
+
+#[allow(dead_code)]
+impl CostPeer {
+    pub fn start(sb: &Sandbox) -> Self {
+        Self::start_with_run(sb, None)
+    }
+
+    pub fn start_with_run(sb: &Sandbox, run_handler: Option<layr_net::RemoteRunHandler>) -> Self {
+        let srv_home = sb.dir().join(format!("peer-srv-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&srv_home).unwrap();
+        let _ = layr_core::GlobalConfig::load_or_init(&srv_home).unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let pair_state = std::sync::Arc::new(layr_net::PeerPairState::generate_with_caps(
+            layr_net::DEFAULT_PAIR_TTL_SECS,
+            layr_net::caps_for_role("admin").unwrap(),
+            vec!["*".into()],
+            Some("demo".into()),
+        ));
+        let code = pair_state.code();
+        let server = rt.block_on(layr_net::PeerServer::bind(&srv_home, "127.0.0.1:0", Some(pair_state), run_handler)).unwrap();
+        let addr = server.local_addr().to_string();
+        Self { rt, server: Some(server), srv_home, addr, code }
+    }
+
+    pub fn pair_sandbox(&self, sb: &Sandbox) -> String {
+        let out = self
+            .rt
+            .block_on(layr_net::pair_with_peer_async(sb.home(), Some("demo"), &self.addr, &self.code, vec!["*".into()]))
+            .unwrap();
+        out.remote_name
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+impl Drop for CostPeer {
+    fn drop(&mut self) {
+        if let Some(srv) = self.server.take() {
+            srv.shutdown();
+        }
+    }
+}
+
+/// Paired repo + loopback peer remote ready for `pull`/`push`/`peer`/`cache fetch-warm`/`run --on`.
+#[allow(dead_code)]
+pub fn init_cost_peer_repo(sb: &Sandbox) -> (CostPeer, PathBuf, String) {
+    let main = init_cost_repo(sb);
+    let peer = CostPeer::start(sb);
+    let remote = peer.pair_sandbox(sb);
+    (peer, main, remote)
+}
+
+/// Paired repo + loopback peer remote with a stub `--on <peer>` run handler.
+#[allow(dead_code)]
+pub fn init_cost_peer_with_run(sb: &Sandbox) -> (CostPeer, PathBuf, String) {
+    let main = init_cost_repo(sb);
+    let handler: layr_net::RemoteRunHandler = std::sync::Arc::new(|_| {
+        Ok(layr_net::RemoteRunResponse {
+            exit_code: 0,
+            stdout: "ok\n".into(),
+            stderr: String::new(),
+            duration_ms: 1,
+            runner_peer_id: "srv".into(),
+            check_attachment: None,
+            updated_caches: Vec::new(),
+            skipped_caches: Vec::new(),
+        })
+    });
+    let peer = CostPeer::start_with_run(sb, Some(handler));
+    let remote = peer.pair_sandbox(sb);
+    (peer, main, remote)
+}
+
+/// Seed new files (a commit), an annotated tag (1 git object), or an attachment blob (1 blob) on `peer`'s server repo.
+#[allow(dead_code)]
+pub fn seed_peer_commit(peer: &CostPeer, files: &[(&str, &[u8])], single_tag: bool, attachment: bool) -> String {
+    let repo = layr_core::Repo::open(&peer.srv_home, "demo").unwrap();
+    let head_oid = repo.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid;
+    let oid = if !files.is_empty() {
+        let out = Command::new(layr_bin())
+            .env("LAYR_HOME", &peer.srv_home)
+            .args(["-p", "demo", "fork", "seed", "--from", "main"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "fork seed on peer failed: {}", String::from_utf8_lossy(&out.stderr));
+        let line = PathBuf::from(repo.get_line("seed").unwrap().unwrap().path);
+        for &(rel, bytes) in files {
+            let p = line.join(rel);
+            if let Some(par) = p.parent() {
+                std::fs::create_dir_all(par).unwrap();
+            }
+            std::fs::write(p, bytes).unwrap();
+        }
+        let cs = repo
+            .commit("seed", layr_core::CommitOptions { message: "seed".into(), layer: Some("main".into()), ..Default::default() })
+            .unwrap();
+        let o = cs[0].oid.clone();
+        repo.set_ref("main", "refs/heads/main", &o, false).unwrap();
+        o
+    } else {
+        head_oid
+    };
+    if single_tag {
+        let body = format!("object {oid}\ntype commit\ntag v1\ntagger T <t@e> 1 +0000\n\nmsg\n");
+        let tag = repo.pool.put_git_object(layr_objects::GitObjKind::Tag, body.as_bytes()).unwrap();
+        repo.set_ref("main", "refs/tags/v1", &tag.to_hex(), false).unwrap();
+    }
+    if attachment {
+        let blob = repo.pool.put_blob(b"net-contract-attachment-blob").unwrap();
+        repo.db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO attachments(id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at)
+                     VALUES ('att-net-1', 'commit', ?1, 'note', 'srv', 'sig', '{}', ?2, 1)",
+                    rusqlite::params![oid, format!("[\"{}\"]", blob.to_hex())],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    oid
+}
+
+/// Minimal loopback HTTP/1.1 mock server for S3, OCI, Release, and dumb-HTTP Git net contracts.
+#[allow(dead_code)]
+pub struct MockHttp {
+    pub addr: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[allow(dead_code)]
+impl MockHttp {
+    pub fn start(
+        handler: impl Fn(&str, &str, &[u8]) -> (u16, Vec<(&'static str, String)>, Vec<u8>) + Send + Sync + 'static,
+    ) -> Self {
+        Self::start_headers(move |m, p, _h, b| {
+            let (st, hdrs, out) = handler(m, p, b);
+            (st, hdrs.into_iter().map(|(k, v)| (k.to_string(), v)).collect(), out)
+        })
+    }
+
+    pub fn start_headers(
+        handler: impl Fn(&str, &str, &[(String, String)], &[u8]) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + Sync + 'static,
+    ) -> Self {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stop_bg, handler) = (stop.clone(), std::sync::Arc::new(handler));
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let h = handler.clone();
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(stream);
+                    let mut first = String::new();
+                    if r.read_line(&mut first).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut parts = first.split_whitespace();
+                    let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                    let mut len = 0usize;
+                    let mut req_hdrs = Vec::new();
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            let (kl, vt) = (k.trim().to_ascii_lowercase(), v.trim().to_string());
+                            if kl == "content-length" {
+                                len = vt.parse().unwrap_or(0);
+                            }
+                            req_hdrs.push((kl, vt));
+                        }
+                    }
+                    let mut body = vec![0u8; len];
+                    if len > 0 && r.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    let (status, hdrs, reply) = h(method, path, &req_hdrs, &body);
+                    let mut s = r.into_inner();
+                    let _ = write!(s, "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n", reply.len());
+                    for (k, v) in hdrs {
+                        let _ = write!(s, "{k}: {v}\r\n");
+                    }
+                    let _ = s.write_all(b"\r\n");
+                    if method != "HEAD" {
+                        let _ = s.write_all(&reply);
+                    }
+                });
+            }
+        });
+        Self { addr, stop }
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+}
+
+impl Drop for MockHttp {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(&self.addr);
+    }
+}
+
+/// In-memory HTTP S3 bucket server supporting `HEAD`, `GET`, `PUT` with ETag.
+#[allow(dead_code)]
+pub fn start_mock_s3() -> MockHttp {
+    let store: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>> = Default::default();
+    MockHttp::start(move |method, path, body| {
+        let mut map = store.lock().unwrap();
+        match method {
+            "HEAD" => match map.get(path) {
+                Some(b) => (200, vec![("ETag", format!("\"{}\"", b.len()))], vec![]),
+                None => (404, vec![], vec![]),
+            },
+            "GET" => match map.get(path) {
+                Some(b) => (200, vec![("ETag", format!("\"{}\"", b.len()))], b.clone()),
+                None => (404, vec![], vec![]),
+            },
+            "PUT" => {
+                map.insert(path.to_string(), body.to_vec());
+                (200, vec![("ETag", format!("\"{}\"", body.len()))], vec![])
+            }
+            _ => (405, vec![], vec![]),
+        }
+    })
+}
+
+/// Minimal OCI v1.1 registry mock supporting stateful `HEAD /blobs` (404 before upload, 200 after),
+/// `POST /blobs/uploads/`, and `PUT` blob/manifest.
+#[allow(dead_code)]
+pub fn start_mock_oci() -> MockHttp {
+    let blobs: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>> = Default::default();
+    MockHttp::start(move |method, path, _| {
+        let mut set = blobs.lock().unwrap();
+        match method {
+            "HEAD" => {
+                let dig = path.rsplit('/').next().unwrap_or("");
+                if set.contains(dig) { (200, vec![], vec![]) } else { (404, vec![], vec![]) }
+            }
+            "POST" if path.contains("/blobs/uploads") => (202, vec![("Location", format!("{path}u1"))], vec![]),
+            "PUT" => {
+                if let Some((_, q)) = path.split_once("digest=") {
+                    set.insert(q.split('&').next().unwrap_or("").to_string());
+                }
+                (201, vec![], vec![])
+            }
+            _ => (404, vec![], vec![]),
+        }
+    })
+}
+
+/// Smart HTTP Git server backed by `git http-backend`, supporting `ls-remote`, `fetch`, and `push`.
+#[allow(dead_code)]
+pub fn start_mock_git_http(bare: PathBuf) -> MockHttp {
+    use std::io::Write;
+    let _ =
+        std::process::Command::new("git").args(["--git-dir"]).arg(&bare).args(["config", "http.receivepack", "true"]).status();
+    let root = bare.parent().unwrap().to_path_buf();
+    let repo_name = bare.file_name().unwrap().to_string_lossy().into_owned();
+    let exec_dir = std::process::Command::new("git")
+        .arg("--exec-path")
+        .output()
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+        .expect("git --exec-path");
+    let backend = exec_dir.join(if cfg!(windows) { "git-http-backend.exe" } else { "git-http-backend" });
+    MockHttp::start_headers(move |method, path, req_hdrs, body| {
+        let (path_only, query) = path.split_once('?').unwrap_or((path, ""));
+        let mapped = if let Some(rest) = path_only.strip_prefix("/repo.git") {
+            format!("/{repo_name}{rest}")
+        } else {
+            path_only.to_string()
+        };
+        let ct = req_hdrs.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).unwrap_or("");
+        let mut cmd = std::process::Command::new(&backend);
+        cmd.env("GIT_PROJECT_ROOT", &root)
+            .env("GIT_HTTP_EXPORT_ALL", "1")
+            .env("PATH_INFO", &mapped)
+            .env("QUERY_STRING", query)
+            .env("REQUEST_METHOD", method)
+            .env("CONTENT_TYPE", ct)
+            .env("CONTENT_LENGTH", body.len().to_string())
+            .env("REMOTE_USER", "test")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(_) => return (500, vec![], vec![]),
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(body);
+        }
+        let Ok(out) = child.wait_with_output() else { return (500, vec![], vec![]) };
+        let sep = out
+            .stdout
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|p| (p, 4))
+            .or_else(|| out.stdout.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2)));
+        let Some((pos, skip)) = sep else { return (500, vec![], vec![]) };
+        let mut status = 200u16;
+        let mut hdrs = Vec::new();
+        for line in String::from_utf8_lossy(&out.stdout[..pos]).lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                let (kt, vt) = (k.trim(), v.trim());
+                if kt.eq_ignore_ascii_case("status") {
+                    status = vt.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(200);
+                } else {
+                    hdrs.push((kt.to_string(), vt.to_string()));
+                }
+            }
+        }
+        (status, hdrs, out.stdout[pos + skip..].to_vec())
+    })
+}
+
+/// Minimal Layr Cloud release server supporting `PUT`, `GET /p/layr/release/<tag>`, and archive download.
+#[allow(dead_code)]
+pub fn start_mock_release_server(fake_tar_gz: Vec<u8>) -> MockHttp {
+    use sha2::Digest;
+    let sha = hex::encode(sha2::Sha256::digest(&fake_tar_gz));
+    let slug = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "linux-x86_64",
+        ("linux", "aarch64") => "linux-aarch64",
+        ("macos", "aarch64") => "macos-aarch64",
+        ("macos", "x86_64") => "macos-x86_64",
+        _ => "linux-x86_64",
+    };
+    let asset_name = format!("layr-v9.9.9-{slug}.tar.gz");
+    let list_json = serde_json::to_vec(&serde_json::json!({
+        "version": "v9.9.9",
+        "files": [{ "name": asset_name, "size": fake_tar_gz.len(), "sha256": sha }]
+    }))
+    .unwrap();
+    MockHttp::start(move |method, path, _| match method {
+        "PUT" => (200, vec![], b"{}".to_vec()),
+        "GET" if path.ends_with(".tar.gz") => (200, vec![], fake_tar_gz.clone()),
+        "GET" => (200, vec![("Content-Type", "application/json".into())], list_json.clone()),
+        _ => (405, vec![], vec![]),
+    })
+}
+
+/// Build a valid `.tar.gz` containing a single executable `layr` member for `sys update` tests.
+#[allow(dead_code)]
+pub fn make_fake_layr_tar_gz() -> Vec<u8> {
+    let payload = b"#!/bin/sh\necho layr 9.9.9\n";
+    let mut hdr = [0u8; 512];
+    hdr[..4].copy_from_slice(b"layr");
+    hdr[100..108].copy_from_slice(b"0000755\0");
+    hdr[108..116].copy_from_slice(b"0000000\0");
+    hdr[116..124].copy_from_slice(b"0000000\0");
+    hdr[124..136].copy_from_slice(format!("{:011o}\0", payload.len()).as_bytes());
+    hdr[136..148].copy_from_slice(b"00000000000\0");
+    hdr[148..156].fill(b' ');
+    hdr[156] = b'0';
+    hdr[257..263].copy_from_slice(b"ustar\0");
+    hdr[263..265].copy_from_slice(b"00");
+    let csum: u32 = hdr.iter().map(|&b| b as u32).sum();
+    hdr[148..156].copy_from_slice(format!("{csum:06o}\0 ").as_bytes());
+    let mut tar = Vec::with_capacity(2048);
+    tar.extend_from_slice(&hdr);
+    tar.extend_from_slice(payload);
+    tar.resize(1024 + 1024, 0);
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut enc, &tar).unwrap();
+    enc.finish().unwrap()
+}
