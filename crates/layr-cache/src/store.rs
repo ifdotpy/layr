@@ -2794,14 +2794,14 @@ pub(crate) fn verify_donor_copy_mtimes(copy_dir: &Path, donor_dir: &Path) -> Res
     Ok(())
 }
 
-fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
-    let out = layr_core::git::clean_git_cmd().current_dir(root).args(args).output().ok()?;
+fn git_stdout(root: &Path, sub: layr_core::git::LocalGitSubcmd, args: &[&str]) -> Option<String> {
+    let out = layr_core::git::local_git_cmd(Some(root), sub).args(args).output().ok()?;
     out.status.success().then(|| String::from_utf8(out.stdout).ok()).flatten()
 }
 
 /// Files and links of `rev` in the native Git checkout at `root`.
 fn git_tree(root: &Path, rev: &str) -> Option<Listing> {
-    let tree = git_stdout(root, &["ls-tree", "-r", "-z", rev])?;
+    let tree = git_stdout(root, layr_core::git::LocalGitSubcmd::LsTree, &["-r", "-z", rev])?;
     tree.split_terminator('\0')
         .filter_map(|row| {
             let (header, path) = row.split_once('\t')?;
@@ -2922,8 +2922,10 @@ impl History<'_> {
         }
         let paths = match self {
             Self::Layr(repo) => repo.changed_paths_between(from, to)?,
-            Self::Git(root) => git_stdout(root, &["diff", "--name-only", "--no-renames", "-z", from, to])
-                .map(|d| d.split_terminator('\0').map(str::to_owned).collect()),
+            Self::Git(root) => {
+                { git_stdout(root, layr_core::git::LocalGitSubcmd::Diff, &["--name-only", "--no-renames", "-z", from, to]) }
+                    .map(|d| d.split_terminator('\0').map(str::to_owned).collect())
+            }
         };
         Ok(paths.ok_or_else(|| anyhow!(no_history()))?.into_iter().collect())
     }
@@ -3409,7 +3411,8 @@ impl RestoreBatch {
 }
 
 fn lock_git_cache(root: &Path) -> Result<fs::File> {
-    let git_path = git_stdout(root, &["rev-parse", "--git-path", "layr-git-caches.lock"]).ok_or_else(|| anyhow!(no_history()))?;
+    let git_path = git_stdout(root, layr_core::git::LocalGitSubcmd::RevParse, &["--git-path", "layr-git-caches.lock"])
+        .ok_or_else(|| anyhow!(no_history()))?;
     let lock_path = root.join(git_path.trim());
     let lock = open_lock_rw(&lock_path)?;
     lock.lock().with_context(|| format!("lock {}", lock_path.display()))?;
@@ -3495,7 +3498,7 @@ fn discover_git_siblings(
     }
     let displaced = displaced.map(|d| d.trim_end_matches('/'));
     let mut unreadable = false;
-    match git_stdout(root, &["ls-files", "--others", "--directory", "-z"]) {
+    match git_stdout(root, layr_core::git::LocalGitSubcmd::LsFiles, &["--others", "--directory", "-z"]) {
         None => unreadable = true,
         Some(text) => {
             let sidecar_suffix = format!("/{CACHE_META_FILE}");
@@ -3545,10 +3548,10 @@ fn plan_git_workspace_mtimes(
     owed: Option<&BTreeMap<String, Stamp>>,
     verify: impl FnOnce(&[String], &[String]) -> Result<()>,
 ) -> Result<RestoreBatch> {
-    let git = |args: &[&str]| git_stdout(root, args).ok_or_else(|| anyhow!(no_history()));
+    let git = |sub, args: &[&str]| git_stdout(root, sub, args).ok_or_else(|| anyhow!(no_history()));
     let cache_norm = normalize_repo_path(cache.trim_end_matches('/'))?;
     let (siblings, unreadable) = discover_git_siblings(root, &cache_norm, displaced)?;
-    let status = git(&["status", "--porcelain", "--no-renames", "--untracked-files=no", "-z"])?;
+    let status = git(layr_core::git::LocalGitSubcmd::Status, &["--porcelain", "--no-renames", "--untracked-files=no", "-z"])?;
     let dirty = status
         .split_terminator('\0')
         .map(|e| e.get(3..).map(str::to_owned))
@@ -3560,11 +3563,9 @@ fn plan_git_workspace_mtimes(
         .chain(siblings.keys().map(String::as_str))
         .map(|p| format!(":(exclude,literal){p}"))
         .collect();
-    let args: Vec<&str> = ["ls-files", "--others", "--exclude-standard", "-z", "--"]
-        .into_iter()
-        .chain(excludes.iter().map(String::as_str))
-        .collect();
-    let untracked = git(&args)?.split_terminator('\0').map(str::to_owned).collect();
+    let args: Vec<&str> =
+        ["--others", "--exclude-standard", "-z", "--"].into_iter().chain(excludes.iter().map(String::as_str)).collect();
+    let untracked = git(layr_core::git::LocalGitSubcmd::LsFiles, &args)?.split_terminator('\0').map(str::to_owned).collect();
     let mut batch = RestoreBatch { head: Some(head.to_owned()), dirty, untracked, ..Default::default() };
     if unreadable {
         batch.live_floor = Some(0);

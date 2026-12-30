@@ -653,6 +653,15 @@ mod tests {
             assert_eq!(pub_id, priv_id);
             assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
         }
+
+        // 5. `verify_blob_closure` rejects CHK1 manifests with inconsistent chunk lengths / total_len.
+        let c1 = pool.put_raw_chunk(b"abcd").unwrap();
+        let bad_len = pool.put_chunked_manifest_with_lens(4, vec![c1], vec![5]).unwrap();
+        assert!(pool.verify_blob_closure(&bad_len, &mut HashSet::new()).is_err());
+        let bad_total = pool.put_chunked_manifest_with_lens(99, vec![c1], vec![4]).unwrap();
+        assert!(pool.verify_blob_closure(&bad_total, &mut HashSet::new()).is_err());
+        let good_dup = pool.put_chunked_manifest_with_lens(8, vec![c1, c1], vec![4, 4]).unwrap();
+        pool.verify_blob_closure(&good_dup, &mut HashSet::new()).unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 }

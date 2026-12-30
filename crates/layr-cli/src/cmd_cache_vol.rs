@@ -170,7 +170,9 @@ fn wait_peer_healthy(home: &Path, peer_url: &str, timeout_secs: u64) -> Result<(
 }
 
 pub(crate) fn git_ancestors(workspace: &Path) -> (Vec<String>, Option<String>) {
-    let Ok(out) = layr_core::git::clean_git_cmd().arg("-C").arg(workspace).args(["rev-list", "--max-count=512", "HEAD"]).output()
+    let Ok(out) = layr_core::git::local_git_cmd(Some(workspace), layr_core::git::LocalGitSubcmd::RevList)
+        .args(["--max-count=512", "HEAD"])
+        .output()
     else {
         return Default::default();
     };

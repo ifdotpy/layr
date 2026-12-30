@@ -240,7 +240,7 @@ fn verify_graph(
     if siso {
         let from = old.context("missing original Siso workspace")?;
         if from != root {
-            let out = layr_objects::fsutil::local_tool_cmd("siso")
+            let out = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Siso)
                 .current_dir(root)
                 .args(["fs", "relocate", "-C"])
                 .arg(dir)

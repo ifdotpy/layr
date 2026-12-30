@@ -53,7 +53,9 @@ pub fn stream_fetch_and_warm_cache(
         bail!("invalid cache path '{cache_path}'");
     }
     let target_dir = workspace.join(&norm_path);
-    let rev = layr_core::git::clean_git_cmd().arg("-C").arg(&workspace).args(["rev-list", "--max-count=512", "HEAD"]).output()?;
+    let rev = layr_core::git::local_git_cmd(Some(&workspace), layr_core::git::LocalGitSubcmd::RevList)
+        .args(["--max-count=512", "HEAD"])
+        .output()?;
     if !rev.status.success() {
         bail!("git rev-list HEAD failed: {}", String::from_utf8_lossy(&rev.stderr).trim());
     }

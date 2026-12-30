@@ -361,19 +361,23 @@ fn same_executable(a: &Path, b: &Path) -> bool {
 
 #[cfg(target_os = "macos")]
 fn launchctl_print(uid: u32, label: &str) -> Option<String> {
-    let out =
-        layr_objects::fsutil::local_tool_cmd("/bin/launchctl").args(["print", &format!("gui/{uid}/{label}")]).output().ok()?;
+    let out = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Launchctl)
+        .args(["print", &format!("gui/{uid}/{label}")])
+        .output()
+        .ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(target_os = "macos")]
 fn launchctl_reload(uid: u32, label: &str, plist: &Path) -> bool {
-    let _ = layr_objects::fsutil::local_tool_cmd("/bin/launchctl").args(["bootout", &format!("gui/{uid}/{label}")]).status();
+    let _ = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Launchctl)
+        .args(["bootout", &format!("gui/{uid}/{label}")])
+        .status();
     let domain = format!("gui/{uid}");
     let mut bootstrapped = false;
     for _ in 0..5 {
         thread::sleep(Duration::from_millis(250));
-        if layr_objects::fsutil::local_tool_cmd("/bin/launchctl")
+        if layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Launchctl)
             .arg("bootstrap")
             .arg(&domain)
             .arg(plist)
@@ -415,8 +419,10 @@ pub(crate) fn heal_macos_launch_agents_after_update(default_home: &Path, exe_pat
         if plist.extension().and_then(|e| e.to_str()) != Some("plist") {
             continue;
         }
-        let Ok(out) =
-            layr_objects::fsutil::local_tool_cmd("/usr/bin/plutil").args(["-convert", "json", "-o", "-"]).arg(&plist).output()
+        let Ok(out) = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Plutil)
+            .args(["-convert", "json", "-o", "-"])
+            .arg(&plist)
+            .output()
         else {
             continue;
         };

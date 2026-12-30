@@ -936,6 +936,11 @@ impl ObjectPool {
     /// Ensure all `ids` are present in the local pool, fetching missing ones in a single batched
     /// read-through call when a `ReadThroughFetcher` is attached.
     pub fn ensure_blobs(&self, ids: &[ObjectId]) -> Result<()> {
+        self.ensure_blobs_private(ids, false)
+    }
+
+    /// Like [`Self::ensure_blobs`], storing hydrated frames with `private` permissions (`0600`).
+    pub fn ensure_blobs_private(&self, ids: &[ObjectId], private: bool) -> Result<()> {
         let Some(f) = &self.fetcher else {
             return Ok(());
         };
@@ -945,7 +950,7 @@ impl ObjectPool {
             return Ok(());
         }
         let fetched = f.fetch_blobs_batch(&missing)?;
-        fetched.par_iter().try_for_each(|(id, frame)| self.put_blob_raw_frame(id, frame, false))
+        fetched.par_iter().try_for_each(|(id, frame)| self.put_blob_raw_frame(id, frame, private))
     }
 
     fn get_blob_inner(&self, id: &ObjectId, private: bool) -> Result<Vec<u8>> {
@@ -963,9 +968,7 @@ impl ObjectPool {
         match decode_and_verify_blob_frame_inner(id, &frame, lim)? {
             DecodedBlobFrame::Raw(payload) => Ok(payload),
             DecodedBlobFrame::Chunked(manifest) => {
-                if !private {
-                    let _ = self.ensure_blobs(&manifest.chunks);
-                }
+                let _ = self.ensure_blobs_private(&manifest.chunks, private);
                 let mut out = Vec::with_capacity((manifest.total_len as usize).min(4 << 20));
                 let mut acc = 0u64;
                 for (idx, cid) in manifest.chunks.iter().enumerate() {
@@ -1552,8 +1555,8 @@ impl ObjectPool {
         }
     }
 
-    /// Verify full BLAKE3 integrity of `id` and any `CHK1` chunk children (used by corrupt-cache
-    /// pruning; normal GC marking uses cheap header-only `collect_blob_closure`).
+    /// Verify full BLAKE3 integrity and chunk-length consistency of `id` and any `CHK1` children
+    /// (used by corrupt-cache pruning; normal GC marking uses cheap header-only `collect_blob_closure`).
     pub fn verify_blob_closure(&self, id: &ObjectId, visited: &mut HashSet<ObjectId>) -> Result<()> {
         if !visited.insert(*id) {
             return Ok(());
@@ -1562,13 +1565,34 @@ impl ObjectPool {
         match decode_and_verify_blob_frame(id, &frame)? {
             DecodedBlobFrame::Raw(_) => Ok(()),
             DecodedBlobFrame::Chunked(m) => {
-                for cid in &m.chunks {
-                    if visited.insert(*cid) {
-                        let cf = self.get_blob_raw_frame(cid)?;
-                        if !matches!(decode_and_verify_blob_frame(cid, &cf)?, DecodedBlobFrame::Raw(_)) {
-                            bail!("nested CHK1 child {cid} in {id}");
+                let mut chunk_lens = HashMap::<ObjectId, usize>::new();
+                let mut acc = 0u64;
+                for (idx, cid) in m.chunks.iter().enumerate() {
+                    let part_len = match chunk_lens.get(cid) {
+                        Some(&n) => n,
+                        None => {
+                            let cf = self.get_blob_raw_frame(cid)?;
+                            let DecodedBlobFrame::Raw(part) = decode_and_verify_blob_frame(cid, &cf)? else {
+                                bail!("nested CHK1 child {cid} in {id}");
+                            };
+                            visited.insert(*cid);
+                            let n = part.len();
+                            chunk_lens.insert(*cid, n);
+                            n
                         }
+                    };
+                    if let Some(&expected) = m.chunk_lens.get(idx)
+                        && part_len != expected as usize
+                    {
+                        bail!("chunk {cid} length mismatch: manifest={expected}, actual={part_len}");
                     }
+                    acc = acc.checked_add(part_len as u64).ok_or_else(|| anyhow!("chunked blob size overflow"))?;
+                    if acc > m.total_len {
+                        bail!("chunked blob exceeds declared total_len {} at chunk {cid}", m.total_len);
+                    }
+                }
+                if acc != m.total_len {
+                    bail!("chunked blob {id} length mismatch: manifest={}, actual={acc}", m.total_len);
                 }
                 Ok(())
             }

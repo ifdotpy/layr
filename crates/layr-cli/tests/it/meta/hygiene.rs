@@ -645,13 +645,53 @@ fn every_network_op_has_strict_costs_net_contract_and_no_orphans() {
     assert_eq!(generated, covered, "build.rs generated net_op::ALL drifted from tests/it/costs_net/");
 
     // 2. Verify every generated `net_op::<group>::<OP>` is actually referenced in production code
-    //    (no stale contracts), and enforce the audited gateway boundary for `disallowed_methods`.
+    //    (no stale contracts), and enforce the audited gateway boundary across all cfg targets
+    //    (including macOS/Windows code and `macro_rules!` bodies).
+    const FORBIDDEN_MACRO_PATTERNS: &[&str] =
+        &["disallowed_methods", "clippy::style", "clippy::all", "clippy::restriction", "allow(warnings", "expect(warnings"];
+    const FORBIDDEN_RAW_CALLS: &[(&str, &str)] = &[
+        ("Command", "new"),
+        ("TcpStream", "connect"),
+        ("TcpStream", "connect_timeout"),
+        ("TcpSocket", "connect"),
+        ("TcpSocket", "new_v4"),
+        ("TcpSocket", "new_v6"),
+        ("TcpSocket", "from_std_stream"),
+        ("UdpSocket", "bind"),
+        ("reqwest", "get"),
+        ("libc", "socket"),
+        ("libc", "connect"),
+    ];
+    const FORBIDDEN_MACRO_RAW_CALLS: &[&str] =
+        &["Command::new", "TcpStream::connect", "TcpSocket::", "UdpSocket::bind", "reqwest::", "libc::socket", "libc::connect"];
+
     struct ProdNetAuditor {
         known: BTreeSet<String>,
         used: BTreeSet<String>,
         errors: Vec<String>,
         file: String,
         allow_gateway_expect: bool,
+        allow_user_exec: bool,
+    }
+    impl ProdNetAuditor {
+        fn check_macro_tokens(&mut self, tokens: &str) {
+            let compact: String = tokens.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            for pat in FORBIDDEN_MACRO_PATTERNS {
+                if compact.contains(pat) {
+                    self.errors.push(format!("{}: forbidden lint suppression `{pat}` inside macro", self.file));
+                }
+            }
+            if !self.allow_gateway_expect {
+                for pat in FORBIDDEN_MACRO_RAW_CALLS {
+                    if compact.contains(pat) {
+                        self.errors.push(format!("{}: raw network/subprocess `{pat}` inside macro outside gateway", self.file));
+                    }
+                }
+            }
+            if !self.allow_user_exec && compact.contains("user_exec_cmd") {
+                self.errors.push(format!("{}: `user_exec_cmd` inside macro outside audited user-exec modules", self.file));
+            }
+        }
     }
     impl<'ast> Visit<'ast> for ProdNetAuditor {
         skip_test_visit!(
@@ -666,9 +706,10 @@ fn every_network_op_has_strict_costs_net_contract_and_no_orphans() {
         );
         fn visit_attribute(&mut self, attr: &'ast Attribute) {
             if let syn::Meta::List(ml) = &attr.meta {
-                let body = ml.tokens.to_string();
-                if body.contains("disallowed_methods") {
-                    let is_crate_test_attr = attr.path().is_ident("cfg_attr") && body.starts_with("test");
+                let compact: String = ml.tokens.to_string().chars().filter(|c| !c.is_ascii_whitespace()).collect();
+                let is_allow_or_expect = attr.path().is_ident("allow") || attr.path().is_ident("expect");
+                let is_crate_test_attr = attr.path().is_ident("cfg_attr") && compact.starts_with("test,");
+                if compact.contains("disallowed_methods") {
                     let is_gateway_expect = self.allow_gateway_expect && attr.path().is_ident("expect");
                     if !is_crate_test_attr && !is_gateway_expect {
                         self.errors.push(format!(
@@ -677,8 +718,30 @@ fn every_network_op_has_strict_costs_net_contract_and_no_orphans() {
                         ));
                     }
                 }
+                if !is_crate_test_attr
+                    && (compact.contains("clippy::style")
+                        || compact.contains("clippy::all")
+                        || compact.contains("clippy::restriction")
+                        || (is_allow_or_expect && compact.split(',').any(|tok| tok == "warnings")))
+                {
+                    self.errors.push(format!(
+                        "{}: broad lint suppression `{}` is forbidden (would bypass disallowed_methods)",
+                        self.file, ml.tokens
+                    ));
+                }
             }
             visit::visit_attribute(self, attr);
+        }
+        fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
+            if has_test_attr(&node.attrs) {
+                return;
+            }
+            self.check_macro_tokens(&node.mac.tokens.to_string());
+            visit::visit_item_macro(self, node);
+        }
+        fn visit_macro(&mut self, node: &'ast syn::Macro) {
+            self.check_macro_tokens(&node.tokens.to_string());
+            visit::visit_macro(self, node);
         }
         fn visit_expr_path(&mut self, node: &'ast ExprPath) {
             let segs: Vec<String> = node.path.segments.iter().map(|s| s.ident.to_string()).collect();
@@ -687,6 +750,19 @@ fn every_network_op_has_strict_costs_net_contract_and_no_orphans() {
                 if self.known.contains(&tag) {
                     self.used.insert(tag);
                 }
+                if !self.allow_gateway_expect {
+                    let pair = (segs[segs.len() - 2].as_str(), segs[segs.len() - 1].as_str());
+                    if FORBIDDEN_RAW_CALLS.contains(&pair) || segs.iter().any(|s| s == "reqwest") {
+                        self.errors.push(format!(
+                            "{}: raw `{}` is forbidden outside audited gateway modules",
+                            self.file,
+                            segs.join("::")
+                        ));
+                    }
+                }
+            }
+            if !self.allow_user_exec && segs.last().is_some_and(|s| s == "user_exec_cmd") {
+                self.errors.push(format!("{}: `user_exec_cmd` is forbidden outside audited user-execution modules", self.file));
             }
             visit::visit_expr_path(self, node);
         }
@@ -698,15 +774,100 @@ fn every_network_op_has_strict_costs_net_contract_and_no_orphans() {
         "crates/layr-net/src/remote.rs",
         "crates/layr-objects/src/fsutil.rs",
     ];
-    let mut prod_files = Vec::new();
+    const USER_EXEC_FILES: &[&str] = &[
+        "crates/layr-objects/src/fsutil.rs",
+        "crates/layr-cli/src/main.rs",
+        "crates/layr-cli/src/cc_daemon.rs",
+        "crates/layr-cli/src/jobs.rs",
+        "crates/layr-cli/src/cmd_release.rs",
+        "crates/layr-cli/src/cmd_net/lifecycle.rs",
+        "crates/layr-cli/src/host_vfs.rs",
+        "crates/layr-cache/src/action_cache.rs",
+        "crates/layr-cache/src/action_cache/seed.rs",
+        "crates/layr-cache/src/adapters/mod.rs",
+        "crates/layr-cache/src/cache_common.rs",
+        "crates/layr-run/src/lib.rs",
+        "crates/layr-run/src/sandbox.rs",
+        "crates/layr-node/src/memo.rs",
+    ];
+    fn attr_path_str(attrs: &[Attribute]) -> Option<String> {
+        attrs.iter().find_map(|a| {
+            if a.path().is_ident("path")
+                && let syn::Meta::NameValue(nv) = &a.meta
+                && let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) = &nv.value
+            {
+                Some(s.value())
+            } else {
+                None
+            }
+        })
+    }
+    fn walk_prod_mods(file: &Path, mod_dir: &Path, items: &[Item], out: &mut BTreeSet<PathBuf>) {
+        for item in items {
+            if let Item::Mod(m) = item {
+                if has_test_attr(&m.attrs) {
+                    continue;
+                }
+                let name = m.ident.to_string();
+                if let Some((_, sub_items)) = &m.content {
+                    let sub_dir = attr_path_str(&m.attrs).map(|p| mod_dir.join(p)).unwrap_or_else(|| mod_dir.join(&name));
+                    walk_prod_mods(file, &sub_dir, sub_items, out);
+                } else {
+                    let next = if let Some(rel) = attr_path_str(&m.attrs) {
+                        let base = if mod_dir == file.parent().unwrap() { mod_dir } else { file.parent().unwrap() };
+                        let p1 = base.join(&rel);
+                        if p1.is_file() { p1 } else { mod_dir.join(&rel) }
+                    } else {
+                        let f1 = mod_dir.join(format!("{name}.rs"));
+                        if f1.is_file() { f1 } else { mod_dir.join(&name).join("mod.rs") }
+                    };
+                    if next.is_file() {
+                        collect_prod_file(&next, out);
+                    }
+                }
+            }
+        }
+    }
+    fn collect_prod_file(path: &Path, out: &mut BTreeSet<PathBuf>) {
+        let canon = path.to_path_buf();
+        if !out.insert(canon) {
+            return;
+        }
+        let src = fs::read_to_string(path).unwrap();
+        let parsed = syn::parse_file(&src).unwrap_or_else(|e| panic!("syn parse {}: {e}", path.display()));
+        if has_test_attr(&parsed.attrs) {
+            out.remove(path);
+            return;
+        }
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        let parent = path.parent().unwrap();
+        let mod_dir = if matches!(stem, "lib" | "main" | "mod") { parent.to_path_buf() } else { parent.join(stem) };
+        walk_prod_mods(path, &mod_dir, &parsed.items, out);
+    }
+
+    let mut prod_files = BTreeSet::new();
     for entry in fs::read_dir(v2_crates_root()).unwrap() {
         let entry = entry.unwrap();
         if entry.file_name() == "layr-testkit" {
             continue;
         }
         let src_dir = entry.path().join("src");
-        if src_dir.is_dir() {
-            collect_rs_files(&src_dir, &mut prod_files);
+        for root in ["lib.rs", "main.rs"] {
+            let p = src_dir.join(root);
+            if p.is_file() {
+                collect_prod_file(&p, &mut prod_files);
+            }
+        }
+        let bin_dir = src_dir.join("bin");
+        if bin_dir.is_dir() {
+            for b in fs::read_dir(&bin_dir).unwrap().flatten() {
+                let p = b.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    collect_prod_file(&p, &mut prod_files);
+                } else if p.join("main.rs").is_file() {
+                    collect_prod_file(&p.join("main.rs"), &mut prod_files);
+                }
+            }
         }
     }
     let mut auditor = ProdNetAuditor {
@@ -715,6 +876,7 @@ fn every_network_op_has_strict_costs_net_contract_and_no_orphans() {
         errors: Vec::new(),
         file: String::new(),
         allow_gateway_expect: false,
+        allow_user_exec: false,
     };
     for path in prod_files {
         let norm = path.to_string_lossy().replace('\\', "/");
@@ -726,11 +888,9 @@ fn every_network_op_has_strict_costs_net_contract_and_no_orphans() {
             auditor.errors.push(format!("{norm}: ast-grep ignore directive is forbidden"));
         }
         let parsed = syn::parse_file(&src).unwrap_or_else(|e| panic!("syn parse {}: {e}", path.display()));
-        if has_test_attr(&parsed.attrs) {
-            continue;
-        }
         auditor.file = norm.clone();
         auditor.allow_gateway_expect = GATEWAY_FILES.iter().any(|g| norm.ends_with(g));
+        auditor.allow_user_exec = USER_EXEC_FILES.iter().any(|g| norm.ends_with(g));
         auditor.visit_file(&parsed);
     }
     assert!(auditor.errors.is_empty(), "network gateway hygiene errors:\n  - {}", auditor.errors.join("\n  - "));

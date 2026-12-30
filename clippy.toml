@@ -1,8 +1,6 @@
 # Type-resolved enforcement of the single metered network & subprocess boundary.
 # Production code (`--lib --bins`) may never construct raw HTTP clients, raw sockets,
-# or unguarded subprocesses. `#[expect(clippy::disallowed_methods)]` is restricted by
-# `tests/it/meta/hygiene.rs` to the audited gateway modules (`http_client.rs`, `git.rs`,
-# `remote.rs`, `fsutil.rs`).
+# or unguarded subprocesses; `tests/it/meta/hygiene.rs` is the SSOT for gateway allowlists.
 disallowed-methods = [
   "std::process::Command::new",
   "tokio::process::Command::new",
@@ -10,6 +8,10 @@ disallowed-methods = [
   "std::net::TcpStream::connect_timeout",
   "std::net::UdpSocket::bind",
   "tokio::net::TcpStream::connect",
+  "tokio::net::TcpSocket::connect",
+  "tokio::net::TcpSocket::new_v4",
+  "tokio::net::TcpSocket::new_v6",
+  "tokio::net::TcpSocket::from_std_stream",
   "tokio::net::UdpSocket::bind",
   "hyper_util::client::legacy::Client::builder",
   "reqwest::get",

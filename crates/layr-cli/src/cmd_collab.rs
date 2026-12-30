@@ -422,13 +422,13 @@ pub(crate) fn check_cache_source(
     } else {
         // A saved build is addressed by the checkout's HEAD, even when
         // another project below it has a cache with the same name.
-        let prefix = layr_core::git::clean_git_cmd().current_dir(root).args(["rev-parse", "--show-prefix"]).output()?;
+        let prefix =
+            layr_core::git::local_git_cmd(Some(root), layr_core::git::LocalGitSubcmd::RevParse).arg("--show-prefix").output()?;
         if !prefix.status.success() || !matches!(prefix.stdout.as_slice(), b"\n" | b"\r\n") {
             bail!("pass the Git root to --workspace and declare the build path relative to it");
         }
-        let status = layr_core::git::clean_git_cmd()
-            .current_dir(root)
-            .args(["status", "--porcelain", "--untracked-files=normal", "--"])
+        let status = layr_core::git::local_git_cmd(Some(root), layr_core::git::LocalGitSubcmd::Status)
+            .args(["--porcelain", "--untracked-files=normal", "--"])
             .args(cfg.caches.values().map(|d| format!(":(exclude,literal){}", d.path)))
             .output()?;
         if !status.status.success() {
@@ -445,10 +445,8 @@ pub(crate) fn check_cache_source(
 pub(crate) fn open_external_workspace(ctx: &CliCtx, root: &Path) -> Result<(Repo, String)> {
     let project = ctx.project_for_workspace(Some(root))?;
     let repo = Repo::open(&ctx.home, &project).or_else(|_| Repo::init(&ctx.home, &project))?;
-    let rev = layr_core::git::clean_git_cmd()
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "HEAD"])
+    let rev = layr_core::git::local_git_cmd(Some(root), layr_core::git::LocalGitSubcmd::RevParse)
+        .arg("HEAD")
         .output()
         .map_err(|e| anyhow!("git rev-parse HEAD in {}: {e}", root.display()))?;
     if !rev.status.success() {

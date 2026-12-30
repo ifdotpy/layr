@@ -15,24 +15,46 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(sha2::Sha256::digest(bytes))
 }
 
-const DISALLOWED_LOCAL_TOOLS: &[&str] =
-    &["aws", "curl", "wget", "ssh", "scp", "rsync", "nc", "ncat", "socat", "gh", "ftp", "sftp", "telnet", "git"];
+/// Closed set of non-network local system tools permitted outside the metered gateways.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalTool {
+    Mount,
+    Umount,
+    Modprobe,
+    Tar,
+    Siso,
+    Fusermount3,
+    Fusermount,
+    Launchctl,
+    Plutil,
+    SandboxExec,
+}
 
-/// Spawn a non-network local system tool (`mount`, `fusermount3`, `tar`, `mkfs.ext4`, etc.).
-/// Network binaries and `git` are rejected and must go through their metered gateways.
-pub fn local_tool_cmd(program: impl AsRef<OsStr>) -> Command {
-    let prog = program.as_ref();
-    let base = Path::new(prog).file_name().and_then(|n| n.to_str()).unwrap_or_default().to_ascii_lowercase();
-    let stem = base.strip_suffix(".exe").unwrap_or(&base);
-    assert!(
-        !DISALLOWED_LOCAL_TOOLS.contains(&stem),
-        "local_tool_cmd cannot launch network/git tool `{stem}`; use the metered gateway"
-    );
+impl LocalTool {
+    pub const fn program(self) -> &'static str {
+        match self {
+            Self::Mount => "mount",
+            Self::Umount => "umount",
+            Self::Modprobe => "modprobe",
+            Self::Tar => "tar",
+            Self::Siso => "siso",
+            Self::Fusermount3 => "fusermount3",
+            Self::Fusermount => "fusermount",
+            Self::Launchctl => "/bin/launchctl",
+            Self::Plutil => "/usr/bin/plutil",
+            Self::SandboxExec => "/usr/bin/sandbox-exec",
+        }
+    }
+}
+
+/// Spawn a fixed, non-network local system tool (cannot launch `env`, `sh`, `curl`, `aws`, `git`).
+pub fn local_tool_cmd(tool: LocalTool) -> Command {
     #[expect(clippy::disallowed_methods)]
-    Command::new(prog)
+    Command::new(tool.program())
 }
 
 /// Spawn an explicit user-configured command (`layr run`, `layr memo`, compiler wrapper, editor).
+/// Restricted by `tests/it/meta/hygiene.rs` to audited user-execution modules (never `layr-net`).
 pub fn user_exec_cmd(program: impl AsRef<OsStr>) -> Command {
     #[expect(clippy::disallowed_methods)]
     Command::new(program)

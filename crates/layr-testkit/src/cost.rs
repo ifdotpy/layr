@@ -10,6 +10,7 @@ pub use layr_objects::cost::{Cost, CostSnapshot};
 
 /// Upper ceiling for a bound or slack to count as non-vacuous in runtime cost audits.
 const MAX_NON_VACUOUS_BOUND: u64 = 10_000;
+const MAX_NON_VACUOUS_NET_REQUESTS_BOUND: u64 = 64;
 const MAX_NON_VACUOUS_BYTE_BOUND: u64 = 16 << 20;
 
 /// Process-wide unique audit ID counter so `MeasuredCost` instances sent across threads
@@ -138,7 +139,9 @@ impl CostOp {
         if cost == Cost::CliInvocations {
             return false;
         }
-        let max_bound = if matches!(
+        let max_bound = if cost == Cost::NetRequests {
+            MAX_NON_VACUOUS_NET_REQUESTS_BOUND
+        } else if matches!(
             cost,
             Cost::NetBytesSent
                 | Cost::NetBytesReceived

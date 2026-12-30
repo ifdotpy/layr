@@ -3132,10 +3132,8 @@ fn set_git_origin(ctx: &CliCtx, repo: &Repo, key: &str, value: &str) -> Result<(
 /// Inspect a local Git working tree before/after `--from-git` import to surface uncommitted
 /// changes and gitignored paths that are NOT copied by Git history import.
 fn scan_git_working_tree_unimported(git_src: &Path) -> (Vec<String>, Vec<String>) {
-    let Ok(out) = layr_core::git::clean_git_cmd()
-        .arg("-C")
-        .arg(git_src)
-        .args(["status", "--porcelain", "--ignored=matching", "-uall"])
+    let Ok(out) = layr_core::git::local_git_cmd(Some(git_src), layr_core::git::LocalGitSubcmd::Status)
+        .args(["--porcelain", "--ignored=matching", "-uall"])
         .output()
     else {
         return Default::default();

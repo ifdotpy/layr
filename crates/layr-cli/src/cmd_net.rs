@@ -695,7 +695,12 @@ pub fn cmd_push_branch(ctx: &CliCtx, remote: Option<String>, branch: &str, force
     if matches!(branch, "main" | "master") {
         bail!("--branch {branch} refused: publish the default branch with `layr land` and `layr push`");
     }
-    if !layr_core::git::clean_git_cmd().args(["check-ref-format", "--branch", branch]).output()?.status.success() {
+    if !layr_core::git::local_git_cmd(None, layr_core::git::LocalGitSubcmd::CheckRefFormat)
+        .args(["--branch", branch])
+        .output()?
+        .status
+        .success()
+    {
         bail!("'{branch}' is not a valid Git branch name");
     }
     let (repo, line_name) = ctx.open_repo_line()?;
@@ -1442,8 +1447,7 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
         }
     }
     let ((blob_count, blob_bytes), (git_count, git_bytes)) = pool_object_stats(&ctx.home);
-    let git_ver = layr_core::git::clean_git_cmd()
-        .arg("--version")
+    let git_ver = layr_core::git::local_git_cmd(None, layr_core::git::LocalGitSubcmd::Version)
         .output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())

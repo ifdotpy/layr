@@ -691,13 +691,14 @@ mod linux_ublk {
         OpenOptions::new().read(true).write(true).open(path).with_context(|| format!("open {path}"))
     }
 
-    /// Queue 0 of a `ublk` device. Fields drop in declaration order: the kernel copies into `bufs`
-    /// until the ring and `/dev/ublkcN` are closed, so `bufs` must stay last.
+    /// Queue 0 of a `ublk` device. Fields drop in declaration order: the kernel copies into
+    /// `bufs` and `efd_val` until the ring and `/dev/ublkcN` are closed, so they must stay last.
     struct IoQueue {
         ring: RawRing,
         descs: Mapping,
         char_file: File,
         bufs: Vec<Vec<u8>>,
+        efd_val: Box<u64>,
     }
 
     impl IoQueue {
@@ -716,7 +717,7 @@ mod linux_ublk {
             let ring = RawRing::new((depth as u32) * 2, false)?;
             // One zeroed allocation per tag keeps the pages untouched until the first request uses them.
             let bufs = (0..depth).map(|_| vec![0u8; DEFAULT_MAX_IO_BUF_BYTES as usize]).collect();
-            let mut queue = Self { ring, descs, char_file, bufs };
+            let mut queue = Self { ring, descs, char_file, bufs, efd_val: Box::new(0u64) };
             for tag in 0..depth {
                 queue.push(fetch_op, tag, 0)?;
             }
@@ -750,8 +751,7 @@ mod linux_ublk {
             use std::collections::VecDeque;
             use std::sync::{Condvar, Mutex};
             let (mut to_submit, mut worker_inflight) = (0u32, 0usize);
-            // Heap-allocated so its address remains stable for any in-flight io_uring read.
-            let mut efd_val = Box::new(0u64);
+            let efd_ptr = (&mut *self.efd_val as *mut u64).cast();
             let efd_raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
             let efd = (efd_raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(efd_raw) });
             let (work, done) = (
@@ -805,7 +805,7 @@ mod linux_ublk {
                 }
                 let mut efd_armed = false;
                 if let Some(rfd) = efd_fd
-                    && self.ring.push_read(rfd, (&mut *efd_val as *mut u64).cast(), 8, EVENTFD_TAG).is_ok()
+                    && self.ring.push_read(rfd, efd_ptr, 8, EVENTFD_TAG).is_ok()
                 {
                     to_submit += 1;
                     efd_armed = true;
@@ -838,7 +838,7 @@ mod linux_ublk {
                             if let Some(rfd) = efd_fd
                                 && (cqe.res >= 0 || cqe.res == -libc::EINTR)
                                 && (worker_inflight > 0 || !stop.load(Ordering::Relaxed))
-                                && self.ring.push_read(rfd, (&mut *efd_val as *mut u64).cast(), 8, EVENTFD_TAG).is_ok()
+                                && self.ring.push_read(rfd, efd_ptr, 8, EVENTFD_TAG).is_ok()
                             {
                                 to_submit += 1;
                                 efd_armed = true;
@@ -1031,7 +1031,7 @@ mod linux_ublk {
             })
             .unwrap();
             ring.enter(1, 0, 0).unwrap();
-            let mut q = IoQueue { ring, descs, char_file: f, bufs: vec![vec![0u8; 4096]] };
+            let mut q = IoQueue { ring, descs, char_file: f, bufs: vec![vec![0u8; 4096]], efd_val: Box::new(0u64) };
             let (tx, rx) = mpsc::channel();
             thread::spawn(move || {
                 let stop = AtomicBool::new(false);

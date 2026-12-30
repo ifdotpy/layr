@@ -153,7 +153,7 @@ mod linux_nbd {
 
     pub fn ensure_nbd_module() -> Result<()> {
         if !Path::new("/dev/nbd0").exists() {
-            let status = layr_objects::fsutil::local_tool_cmd("modprobe")
+            let status = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Modprobe)
                 .args(["nbd", "max_part=0", "nbds_max=64"])
                 .status()
                 .context("exec modprobe nbd")?;

@@ -76,6 +76,12 @@ pub struct SyncCursor {
     pub full_at: i64,
     #[serde(default)]
     pub fetch_only: bool,
+    #[serde(default)]
+    pub synced_refs: std::collections::BTreeMap<String, String>,
+}
+
+pub fn ref_key(layer: &str, name: &str) -> String {
+    format!("{layer}\0{name}")
 }
 
 fn cursor_path(repo: &Repo, remote: &str, url: &str) -> PathBuf {
@@ -91,6 +97,10 @@ pub fn save_cursor(repo: &Repo, remote: &str, url: &str, cursor: &SyncCursor) {
     if let Ok(b) = serde_json::to_vec(cursor) {
         let _ = layr_objects::fsutil::write_file_atomic(&cursor_path(repo, remote, url), &b, "cursor", None, false);
     }
+}
+
+pub fn clear_cursor(repo: &Repo, remote: &str, url: &str) {
+    let _ = std::fs::remove_file(cursor_path(repo, remote, url));
 }
 
 pub fn is_lazy_repo(repo: &Repo) -> bool {

@@ -866,10 +866,11 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
 
     #[cfg(target_os = "linux")]
     {
-        let _ = layr_objects::fsutil::local_tool_cmd("modprobe").arg("erofs").status();
-        let _ = layr_objects::fsutil::local_tool_cmd("modprobe").arg("overlay").status();
+        let _ = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Modprobe).arg("erofs").status();
+        let _ = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Modprobe).arg("overlay").status();
         if matches!(cfg.block_backend, BlockBackendMode::Auto | BlockBackendMode::Ublk) {
-            let _ = layr_objects::fsutil::local_tool_cmd("modprobe").args(["-q", "ublk_drv"]).status();
+            let _ =
+                layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Modprobe).args(["-q", "ublk_drv"]).status();
         }
         let _ = crate::nbd::ensure_nbd_module();
     }

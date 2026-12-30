@@ -206,27 +206,17 @@ pub fn run_memoized_with_vfs_trace(
     }
 
     // Hash all read files in parallel with rayon + blake3; fail closed (skip caching) if any
-    // traced read path exists in the workspace but cannot be hashed.
+    // traced read path vanished or cannot be hashed.
     let mut unhashable_input = false;
-    let hashed_reads: Vec<(String, Option<String>)> = read_candidates
-        .par_iter()
-        .map(|rel| {
-            let full = workspace.join(rel);
-            match hash_path_content(&full) {
-                Ok(h) => (rel.clone(), Some(h)),
-                Err(_) if fs::symlink_metadata(&full).is_ok() => (rel.clone(), None),
-                Err(_) => (rel.clone(), Some(String::new())),
-            }
-        })
-        .collect();
+    let hashed_reads: Vec<(String, Option<String>)> =
+        read_candidates.par_iter().map(|rel| (rel.clone(), hash_path_content(&workspace.join(rel)).ok())).collect();
     let mut read_files: BTreeMap<String, String> = BTreeMap::new();
     for (rel, h) in hashed_reads {
         match h {
-            None => unhashable_input = true,
-            Some(s) if !s.is_empty() => {
+            Some(s) => {
                 read_files.insert(rel, s);
             }
-            Some(_) => {}
+            None => unhashable_input = true,
         }
     }
 
@@ -236,13 +226,22 @@ pub fn run_memoized_with_vfs_trace(
 
     // Directory listings (sorted entry names hash) for sound `readdir`/`glob` invalidation.
     let dir_vec: Vec<String> = traced.dir_paths.into_iter().collect();
-    let dir_entries: BTreeMap<String, String> = dir_vec
+    let hashed_dirs: Vec<(String, Option<String>)> = dir_vec
         .par_iter()
-        .filter_map(|rel| {
+        .map(|rel| {
             let full = if rel.is_empty() { workspace.clone() } else { workspace.join(rel) };
-            hash_dir_listing(&full).ok().map(|h| (rel.clone(), h))
+            (rel.clone(), hash_dir_listing(&full).ok())
         })
         .collect();
+    let mut dir_entries: BTreeMap<String, String> = BTreeMap::new();
+    for (rel, h) in hashed_dirs {
+        match h {
+            Some(s) => {
+                dir_entries.insert(rel, s);
+            }
+            None => unhashable_input = true,
+        }
+    }
 
     let body = VfsAttestationBody {
         schema: 1,

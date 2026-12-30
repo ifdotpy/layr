@@ -116,8 +116,9 @@ impl MeteredHttpClient {
         mut method: Method,
         url: &str,
         headers: &[(&str, &str)],
-        mut body: Vec<u8>,
+        body: Vec<u8>,
     ) -> Result<MeteredResponse> {
+        let mut body = bytes::Bytes::from(body);
         let mut cur_url = url.to_string();
         let mut strip_auth = false;
         for hop in 0..=MAX_REDIRECTS {
@@ -138,7 +139,7 @@ impl MeteredHttpClient {
             } else {
                 headers.to_vec()
             };
-            let send_body = if matches!(method, Method::GET | Method::HEAD) { Vec::new() } else { body.clone() };
+            let send_body = if matches!(method, Method::GET | Method::HEAD) { bytes::Bytes::new() } else { body.clone() };
             let resp = self.send_inner(method.clone(), &cur_url, &hop_hdrs, send_body).await?;
             let status = resp.status();
             let is_redir = matches!(
@@ -203,7 +204,13 @@ impl MeteredHttpClient {
         })
     }
 
-    async fn send_inner(&self, method: Method, url: &str, headers: &[(&str, &str)], body: Vec<u8>) -> Result<MeteredResponse> {
+    async fn send_inner(
+        &self,
+        method: Method,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: bytes::Bytes,
+    ) -> Result<MeteredResponse> {
         let m = reqwest::Method::from_bytes(method.as_str().as_bytes()).context("invalid HTTP method")?;
         let mut req = self.inner.request(m, url);
         for &(k, v) in headers {
@@ -217,7 +224,7 @@ impl MeteredHttpClient {
 
     #[cfg(test)]
     pub async fn send_test(&self, method: Method, url: &str, headers: &[(&str, &str)], body: Vec<u8>) -> Result<MeteredResponse> {
-        self.send_inner(method, url, headers, body).await
+        self.send_inner(method, url, headers, bytes::Bytes::from(body)).await
     }
 }
 

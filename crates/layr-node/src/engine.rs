@@ -529,7 +529,7 @@ impl NodeImageEngine {
 }
 
 pub(crate) fn mount_fs(fstype: &str, src: &Path, target: &Path, options: &str) -> Result<()> {
-    let out = layr_objects::fsutil::local_tool_cmd("mount")
+    let out = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Mount)
         .args(["-t", fstype, "-o", options])
         .arg(src)
         .arg(target)
@@ -547,6 +547,6 @@ pub(crate) fn mount_fs(fstype: &str, src: &Path, target: &Path, options: &str) -
 }
 
 pub(crate) fn umount_lazy(target: &Path) -> Result<()> {
-    let _ = layr_objects::fsutil::local_tool_cmd("umount").args(["-l"]).arg(target).status();
+    let _ = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Umount).args(["-l"]).arg(target).status();
     Ok(())
 }

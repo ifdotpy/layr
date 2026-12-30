@@ -14,7 +14,35 @@ use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-pub fn clean_git_cmd() -> Command {
+/// Closed set of read-only local Git subcommands permitted outside `layr-core`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalGitSubcmd {
+    RevList,
+    RevParse,
+    Status,
+    CheckRefFormat,
+    Version,
+    LsTree,
+    Diff,
+    LsFiles,
+}
+
+impl LocalGitSubcmd {
+    const fn arg(self) -> &'static str {
+        match self {
+            Self::RevList => "rev-list",
+            Self::RevParse => "rev-parse",
+            Self::Status => "status",
+            Self::CheckRefFormat => "check-ref-format",
+            Self::Version => "--version",
+            Self::LsTree => "ls-tree",
+            Self::Diff => "diff",
+            Self::LsFiles => "ls-files",
+        }
+    }
+}
+
+pub(crate) fn clean_git_cmd() -> Command {
     #[expect(clippy::disallowed_methods)]
     let mut cmd = Command::new("git");
     cmd.args(["-c", "core.fsmonitor=false"]);
@@ -23,6 +51,16 @@ pub fn clean_git_cmd() -> Command {
             cmd.env_remove(k);
         }
     }
+    cmd
+}
+
+/// Spawn a clean local-only Git inspection command (cannot invoke `fetch`, `push`, `ls-remote`).
+pub fn local_git_cmd(dir: Option<&Path>, sub: LocalGitSubcmd) -> Command {
+    let mut cmd = clean_git_cmd();
+    if let Some(d) = dir {
+        cmd.arg("-C").arg(d);
+    }
+    cmd.arg(sub.arg());
     cmd
 }
 

@@ -71,7 +71,7 @@ where
     F: std::future::Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    if tokio::runtime::Handle::try_current().is_ok() {
+    if let Ok(h) = tokio::runtime::Handle::try_current() {
         // Spawn on the dedicated layr-net runtime and wait on a channel so we never nest
         // `block_on` on the caller's Tokio runtime thread.
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -79,7 +79,12 @@ where
             let res = fut.await;
             let _ = tx.send(res);
         });
-        rx.recv().expect("layr-net runtime task dropped")
+        let recv = || rx.recv().expect("layr-net runtime task dropped");
+        if matches!(h.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread) {
+            tokio::task::block_in_place(recv)
+        } else {
+            recv()
+        }
     } else {
         net_runtime().block_on(fut)
     }
@@ -1847,7 +1852,7 @@ async fn dispatch_request(
                     let since_ts = if have.is_empty() { query.get("since_ts").and_then(|v| v.parse::<i64>().ok()) } else { None };
                     if let Some(ts) = since_ts {
                         snap.commits.retain(|c| c.timestamp >= ts);
-                        snap.cache_entries.retain(|c| c.created_at >= ts);
+                        snap.cache_entries.retain(|c| c.last_used_at >= ts);
                         snap.changes.retain(|c| c.updated_at >= ts);
                         snap.attachments.retain(|a| a.created_at >= ts);
                     }

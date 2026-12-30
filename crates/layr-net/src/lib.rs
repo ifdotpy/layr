@@ -5695,4 +5695,226 @@ mod tests {
         assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 4);
         assert!(after - before >= 4, "every redirect hop must increment NetRequests (delta={})", after - before);
     }
+
+    #[test]
+    fn s3_push_divergence_amend_rotate_and_lazy_2m_private_and_git_hydration() {
+        use layr_objects::{ObjectId, Tree};
+        use std::collections::HashSet;
+        let (home_a, home_b, home_c) =
+            (init_named_home("s3sig-a", "a"), init_named_home("s3sig-b", "b"), init_named_home("s3sig-c", "c"));
+        let (s3a_dir, s3b_dir) = (tmp_dir("s3sig-s3a"), tmp_dir("s3sig-s3b"));
+        let s3a_url = format!("s3+file://{}", s3a_dir.display());
+        let s3b_url = format!("s3+file://{}", s3b_dir.display());
+        let pol = |url: String| RemotePolicyConfig {
+            url,
+            priority: 10,
+            caches: CacheSyncPolicy::Never,
+            layers: vec!["*".into()],
+            peer_id: None,
+            auth_token: None,
+            sync: SyncMode::Manual,
+        };
+
+        let repo_a = Repo::init(&home_a, "p").unwrap();
+        let main_a = review_line(&repo_a);
+        fs::write(main_a.join("a.txt"), "v1\n").unwrap();
+        commit_layer(&repo_a, "main", "c1", Some("main"));
+        repo_a.create_private_layer("priv", vec!["sec/**".into()]).unwrap();
+        fs::create_dir_all(main_a.join("sec")).unwrap();
+        // 2 MiB encrypted private file (triggers CHK1 chunking).
+        let big_secret: Vec<u8> = (0usize..(2 << 20)).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+        fs::write(main_a.join("sec/big.bin"), &big_secret).unwrap();
+        commit_layer(&repo_a, "main", "p1", Some("priv"));
+
+        let mut cfg_a = GlobalConfig::load_or_init(&home_a).unwrap();
+        cfg_a.remotes.insert("s3a".into(), pol(s3a_url.clone()));
+        cfg_a.save(&home_a).unwrap();
+        sync_push(&repo_a, "s3a", Some(false)).unwrap();
+
+        // 1. Local `snap --amend` on main + push to S3 MUST succeed and advance the remote ref.
+        fs::write(main_a.join("a.txt"), "v1-amended\n").unwrap();
+        let amended =
+            repo_a.commit("main", CommitOptions { message: "c1-amend".into(), amend: true, ..Default::default() }).unwrap();
+        let amended_oid = amended[0].oid.clone();
+        let r_amend = sync_push(&repo_a, "s3a", Some(false)).unwrap();
+        assert_eq!(r_amend.pushed_ref_oids.get("refs/heads/main"), Some(&amended_oid));
+        let s3a = S3Store::from_transport(&RemoteTransport::parse(&s3a_url).unwrap(), None).unwrap();
+        let meta1 = s3a.get_project_meta("p").unwrap().unwrap();
+        assert_eq!(
+            meta1.refs.iter().find(|r| r.layer == "main" && r.name == "refs/heads/main").map(|r| r.target_oid.as_str()),
+            Some(amended_oid.as_str())
+        );
+
+        // 2. Rotate private key + amend private layer + push to S3 MUST advance private ref.
+        let mut cfg_c = GlobalConfig::load_or_init(&home_c).unwrap();
+        cfg_c.remotes.insert("s3a".into(), pol(s3a_url.clone()));
+        cfg_c.remotes.insert("s3b".into(), pol(s3b_url.clone()));
+        cfg_c.save(&home_c).unwrap();
+        let hdb_a = open_home_peers_db(&home_a).unwrap();
+        let rec_c = layr_core::PeerRecord {
+            peer_id: cfg_c.peer.id.clone(),
+            name: "c".into(),
+            pub_sign: cfg_c.peer.sign_public_b64.clone(),
+            pub_box: cfg_c.peer.box_public_b64.clone(),
+            caps: vec!["read".into(), "write".into(), "layer:priv".into()],
+            added_at: layr_core::now_unix(),
+        };
+        register_peer(&hdb_a, &rec_c).unwrap();
+        repo_a.grant_layer_to_peer("priv", &cfg_c.peer.id, &cfg_c.peer.box_public_bytes().unwrap()).unwrap();
+        rotate_private_layer_key(&repo_a, "priv").unwrap();
+        let p2 = repo_a
+            .commit(
+                "main",
+                CommitOptions { message: "p2-rot".into(), layer: Some("priv".into()), amend: true, ..Default::default() },
+            )
+            .unwrap();
+        let p2_oid = p2[0].oid.clone();
+        sync_push(&repo_a, "s3a", Some(false)).unwrap();
+        let meta2 = s3a.get_project_meta("p").unwrap().unwrap();
+        assert_eq!(
+            meta2.refs.iter().find(|r| r.layer == "priv" && r.name.ends_with("/heads/main")).map(|r| r.target_oid.as_str()),
+            Some(p2_oid.as_str())
+        );
+
+        // 3. Divergent push from another writer MUST fail (never silently preserve old head with exit 0).
+        let mut cfg_b = GlobalConfig::load_or_init(&home_b).unwrap();
+        cfg_b.remotes.insert("s3a".into(), pol(s3a_url.clone()));
+        cfg_b.save(&home_b).unwrap();
+        let repo_b = Repo::init(&home_b, "p").unwrap();
+        sync_pull(&repo_b, "s3a", Some(false)).unwrap();
+        fs::write(main_a.join("a.txt"), "writer-a\n").unwrap();
+        let a_next_oid = commit_layer(&repo_a, "main", "a-next", Some("main"))[0].oid.clone();
+        sync_push(&repo_a, "s3a", Some(false)).unwrap();
+        let mut b_files = std::collections::BTreeMap::new();
+        b_files.insert(
+            "a.txt".into(),
+            layr_core::FlatFile { mode: 0o644, bytes: b"writer-b\n".to_vec(), symlink: false, mtime: layr_core::now_unix() },
+        );
+        let b_div = repo_b
+            .create_main_commit(
+                &b_files,
+                vec![layr_objects::GitOid::from_hex(&amended_oid).unwrap()],
+                "b-div",
+                "b",
+                "b@layr.local",
+                None,
+                None,
+            )
+            .unwrap();
+        repo_b.set_ref("main", "refs/heads/main", &b_div.oid, false).unwrap();
+        let err = sync_push(&repo_b, "s3a", Some(false)).unwrap_err();
+        assert!(err.to_string().contains("refused"), "divergent S3 push must be refused: {err:#}");
+        let meta3 = s3a.get_project_meta("p").unwrap().unwrap();
+        assert_eq!(
+            meta3.refs.iter().find(|r| r.layer == "main" && r.name == "refs/heads/main").map(|r| r.target_oid.as_str()),
+            Some(a_next_oid.as_str())
+        );
+
+        // 4. Lazy S3 clone pushing to a second empty S3 remote hydrates BOTH 2 MiB encrypted private
+        //    chunks (stored mode 0600 on Unix!) AND Git objects via ReadThroughCascade.
+        lazy_clone_project(&home_c, "p", "s3a", Some(&s3a_url), 10).unwrap();
+        let mut repo_c = Repo::open(&home_c, "p").unwrap();
+        repo_c.pool = repo_c.pool.clone().with_fetcher(Arc::new(ReadThroughCascade::from_repo(&repo_c).unwrap()));
+        sync_push(&repo_c, "s3b", Some(false)).unwrap();
+        let s3b = S3Store::from_transport(&RemoteTransport::parse(&s3b_url).unwrap(), None).unwrap();
+        let meta_b = s3b.get_project_meta("p").unwrap().unwrap();
+        assert_eq!(
+            meta_b.refs.iter().find(|r| r.layer == "priv" && r.name.ends_with("/heads/main")).map(|r| r.target_oid.as_str()),
+            Some(p2_oid.as_str())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p2_id = ObjectId::from_hex(&p2_oid).unwrap();
+            let mut priv_blobs = HashSet::new();
+            repo_c.pool.collect_blob_closure(&p2_id, &mut priv_blobs).unwrap();
+            let p2_commit_tree = meta_b.commits.iter().find(|c| c.oid == p2_oid).unwrap().tree_id.clone();
+            let tree_id = ObjectId::from_hex(&p2_commit_tree).unwrap();
+            let priv_key = repo_c.layer_keys().unwrap().remove("priv").unwrap();
+            let tree_bytes = repo_c.pool.get_private_object(&priv_key, "priv", "tree", &tree_id).unwrap();
+            let tree = Tree::decode(&tree_bytes).unwrap();
+            let big_id = tree.entries["sec/big.bin"].object_id.unwrap();
+            repo_c.pool.collect_blob_closure(&big_id, &mut priv_blobs).unwrap();
+            assert!(priv_blobs.len() >= 3, "2 MiB private file must hydrate manifest + multiple chunks");
+            for bid in priv_blobs {
+                let mode = fs::metadata(repo_c.pool.blob_path(&bid)).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "hydrated private blob {bid} must be 0600, got {mode:o}");
+            }
+        }
+        let _ = fs::remove_dir_all(&s3a_dir);
+        let _ = fs::remove_dir_all(&s3b_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn incomplete_pull_clears_cursor_and_since_ts_filters_last_used_at() {
+        use layr_objects::{GitOid, Tree};
+        let (srv_home, cli_home) = (init_named_home("cur-s", "srv"), init_named_home("cur-c", "cli"));
+        let srv_repo = Repo::init(&srv_home, "demo").unwrap();
+        let main_s = review_line(&srv_repo);
+        fs::write(main_s.join("f.txt"), "v1\n").unwrap();
+        let c1_oid = commit_layer(&srv_repo, "main", "c1", Some("main"))[0].oid.clone();
+        // Seed one cache entry with old created_at=100 but recent last_used_at=9_000_000_000.
+        let tree_id = srv_repo.pool.put_blob(&Tree::default().encode().unwrap()).unwrap();
+        srv_repo
+            .db
+            .write(|c| {
+                c.execute(
+                    "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at)
+                     VALUES(?1, 'cargo', 'linux', 'x86_64', 'tc1', ?2, 0, 10, 100, 9000000000)",
+                    rusqlite::params![c1_oid, tree_id.to_hex()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let (server, _) = bind_and_pair(&srv_home, &cli_home, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        let cli_cfg = GlobalConfig::load_or_init(&cli_home).unwrap();
+        let cli_repo = Repo::init(&cli_home, "demo").unwrap();
+
+        // 1. Legacy `since_ts` must filter cache_entries by `last_used_at`, not `created_at`.
+        let path_q = "/v2/projects/demo/meta?include_caches=1&since_ts=5000000000";
+        let auth = sign_request(&cli_cfg.peer, "GET", path_q, b"").unwrap();
+        let http = MeteredHttpClient::default_client().unwrap();
+        let resp = http
+            .send_test(
+                http::Method::GET,
+                &format!("{}{path_q}", server.http_url()),
+                &[("x-layr-peer", &auth.peer_id), ("x-layr-ts", &auth.ts), ("x-layr-sig", &auth.sig)],
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        let snap_since: ProjectMetaSnapshot = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(snap_since.cache_entries.len(), 1, "since_ts must retain entries with last_used_at >= ts");
+
+        // 2. Clean pull saves cursor; then server adds a commit with a missing git blob -> incomplete pull
+        //    must clear the earlier saved cursor so once the blob is restored the next pull fetches it.
+        let r1 = sync_pull_if_changed(&cli_repo, "srv", Some(false), None).unwrap();
+        assert!(matches!(r1, PullOutcome::Pulled { .. }));
+        assert!(negotiate::load_cursor(&cli_repo, "srv", &server.peer_url()).is_some());
+
+        fs::write(main_s.join("missing.txt"), "restore-me\n").unwrap();
+        let c2 = commit_layer(&srv_repo, "main", "c2", Some("main"));
+        let tree_oid = GitOid::from_hex(&c2[0].tree_id).unwrap();
+        let (_, tree_raw) = srv_repo.pool.get_git_object(&tree_oid).unwrap();
+        let blob_oid =
+            layr_objects::decode_git_tree(&tree_raw).unwrap().into_iter().find(|e| e.name == "missing.txt").unwrap().oid;
+        let blob_path = srv_repo.pool.git_path(&blob_oid);
+        let saved_blob = fs::read(&blob_path).unwrap();
+        fs::remove_file(&blob_path).unwrap();
+
+        let _ = sync_pull_if_changed(&cli_repo, "srv", Some(false), None);
+        assert!(
+            negotiate::load_cursor(&cli_repo, "srv", &server.peer_url()).is_none(),
+            "incomplete pull must invalidate any earlier saved cursor"
+        );
+
+        // Restore the missing object on server: next pull MUST fetch it instead of returning 304.
+        fs::write(&blob_path, &saved_blob).unwrap();
+        let r3 = sync_pull_if_changed(&cli_repo, "srv", Some(false), None).unwrap();
+        assert!(matches!(r3, PullOutcome::Pulled { .. }), "pull after restore must not return stale 304");
+        assert!(cli_repo.pool.has_git(&blob_oid), "restored blob must be downloaded on retry");
+
+        server.shutdown();
+    }
 }

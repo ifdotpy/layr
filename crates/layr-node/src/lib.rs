@@ -1134,4 +1134,52 @@ mod tests {
         let _ = fs::remove_file(&sock);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn memo_disappeared_traced_input_fails_closed_without_stale_hit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tmp_dir("memo-vanished-input");
+        let home = dir.join("home");
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let spec = MemoRunSpec {
+            project: "p".into(),
+            name: "vanish".into(),
+            workspace: ws.clone(),
+            command: vec!["fake".into()],
+            env_keys: vec![],
+            exclude_prefixes: vec![],
+            remote_url: None,
+            cache_failures: false,
+            no_cache: false,
+            extra_inputs: vec![],
+            extra_env: vec![],
+        };
+        let ephem = ws.join("ephemeral.txt");
+        fs::write(&ephem, b"v1").unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let ws_ref = ws.clone();
+        let provider = move || -> anyhow::Result<(i32, Vec<u8>, Vec<u8>, ExternalVfsTrace)> {
+            let n = calls_ref.fetch_add(1, Ordering::SeqCst) + 1;
+            let p = ws_ref.join("ephemeral.txt");
+            let val = fs::read_to_string(&p).unwrap_or_default();
+            if n == 1 {
+                // Traced input disappears before memo hashes it -> must NOT cache a soundless attestation!
+                fs::remove_file(&p).unwrap();
+            }
+            let mut tr = ExternalVfsTrace::default();
+            tr.read_files.insert("ephemeral.txt".into());
+            Ok((0, format!("run={n} val={val}").into_bytes(), Vec::new(), tr))
+        };
+        let r1 = run_memoized_with_vfs_trace(&home, &spec, Some(&provider)).unwrap();
+        assert!(!r1.hit);
+        assert_eq!(r1.stdout, "run=1 val=v1");
+        fs::write(&ephem, b"v2").unwrap();
+        let r2 = run_memoized_with_vfs_trace(&home, &spec, Some(&provider)).unwrap();
+        assert!(!r2.hit, "recreating vanished traced input with new content must NOT hit stale cache");
+        assert_eq!(r2.stdout, "run=2 val=v2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

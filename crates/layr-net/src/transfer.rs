@@ -55,9 +55,6 @@ impl WireObject {
     fn load(self, pool: &ObjectPool, git_raw: bool) -> Result<Option<(u8, Vec<u8>)>> {
         match self {
             Self::Blob(id, _) => pool.has_blob(&id).then(|| Ok((BATCH_KIND_BLOB, pool.get_blob_raw_frame(&id)?))).transpose(),
-            Self::Git(o) if !pool.has_git(&o) => {
-                bail!("cannot push incomplete repository: missing local Git object {o}")
-            }
             Self::Git(o) if git_raw => pool.get_git_object(&o).map(|(k, b)| Some((BATCH_KIND_GIT_RAW, encode_git_raw(k, &b)))),
             Self::Git(o) => pool.get_git_raw(&o).map(|r| Some((BATCH_KIND_GIT, r))),
         }
@@ -437,12 +434,23 @@ fn diff_git_tree_local(
 }
 
 fn expand_blob(pool: &ObjectPool, id: &ObjectId, priv_: bool, strict: bool, out: &mut BTreeMap<ObjectId, bool>) -> Result<()> {
-    if !pool.has_blob(id) {
-        if !strict {
-            return Ok(());
+    if strict {
+        let (mut pending, mut seen) = (vec![*id], HashSet::from([*id]));
+        while !pending.is_empty() {
+            let missing: Vec<_> = pending.iter().copied().filter(|x| !pool.has_blob(x)).collect();
+            if !missing.is_empty() {
+                let _ = pool.ensure_blobs_private(&missing, priv_);
+            }
+            let mut next = Vec::new();
+            for cur in pending {
+                if let Ok(Some(chunks)) = pool.chunk_manifest_ids(&cur) {
+                    next.extend(chunks.into_iter().filter(|c| seen.insert(*c)));
+                }
+            }
+            pending = next;
         }
-        // Lazy repos with a ReadThroughCascade hydrate private blobs on demand before closure walk.
-        let _ = pool.ensure_blobs(&[*id]);
+    } else if !pool.has_blob(id) {
+        return Ok(());
     }
     let mut cl = HashSet::new();
     let res = pool.collect_blob_closure(id, &mut cl);
@@ -583,6 +591,10 @@ fn wire_list(b: BTreeMap<ObjectId, bool>, g: BTreeSet<GitOid>) -> Vec<WireObject
     b.into_iter().map(|(id, p)| WireObject::Blob(id, p)).chain(g.into_iter().map(WireObject::Git)).collect()
 }
 
+async fn load_single(obj: WireObject, pool: ObjectPool) -> Result<Option<(u8, Vec<u8>)>> {
+    run_blocking("load_obj", move || obj.load(&pool, false)).await
+}
+
 pub(crate) async fn push_objects_s3(
     pool: ObjectPool,
     store: Arc<S3Store>,
@@ -596,7 +608,7 @@ pub(crate) async fn push_objects_s3(
             if s.has_key_async(&key).await? {
                 return Ok(Some((obj, false)));
             }
-            let Some((_, f)) = obj.load(&p, false)? else { return Ok(None) };
+            let Some((_, f)) = load_single(obj, p).await? else { return Ok(None) };
             s.put_bytes_async(&key, f).await?;
             cost::inc(Cost::NetObjectsSent);
             Ok(Some((obj, true)))
@@ -633,44 +645,44 @@ async fn missing_on_peer(c: &PeerClient, b: &BTreeMap<ObjectId, bool>, g: &BTree
     Ok((wire_list(mb, mg), held))
 }
 
-async fn load_put_batches(
+async fn load_put_wave(
     pool: ObjectPool,
-    objects: Vec<WireObject>,
+    wave: Vec<WireObject>,
     git_raw: bool,
-) -> Result<(Vec<(Vec<WireObject>, Vec<BatchFrame>)>, Vec<WireObject>)> {
-    run_blocking("load_put_batches", move || {
-        // Load in small sub-waves so large binary objects never inflate RAM past ~BATCH_PUT_MAX_BYTES.
-        let (mut batches, mut objs, mut frames, mut bytes, mut over) = (Vec::new(), Vec::new(), Vec::new(), 0, Vec::new());
-        for wave in objects.chunks(16) {
-            let loaded: Vec<_> = wave
-                .par_iter()
-                .filter_map(|&obj| {
-                    obj.load(&pool, git_raw)
-                        .map(|opt| opt.map(|(k, f)| (obj, (f.len() <= BATCH_PUT_SINGLE_ITEM_LIMIT).then_some((k, f)))))
-                        .transpose()
-                })
-                .collect::<Result<_>>()?;
-            for (obj, item) in loaded {
-                let Some((k, f)) = item else {
-                    over.push(obj);
-                    continue;
-                };
-                let sz = 70 + f.len();
-                if !objs.is_empty() && (objs.len() >= BATCH_PUT_MAX_ITEMS || bytes + sz > BATCH_PUT_MAX_BYTES) {
-                    batches.push((std::mem::take(&mut objs), std::mem::take(&mut frames)));
-                    bytes = 0;
-                }
-                bytes += sz;
-                objs.push(obj);
-                frames.push((k, obj.hex(), f));
-            }
-        }
-        if !objs.is_empty() {
-            batches.push((objs, frames));
-        }
-        Ok((batches, over))
+) -> Result<Vec<(WireObject, Option<(u8, Vec<u8>)>)>> {
+    run_blocking("load_put_wave", move || {
+        wave.par_iter()
+            .filter_map(|&obj| {
+                obj.load(&pool, git_raw)
+                    .map(|opt| opt.map(|(k, f)| (obj, (f.len() <= BATCH_PUT_SINGLE_ITEM_LIMIT).then_some((k, f)))))
+                    .transpose()
+            })
+            .collect()
     })
     .await
+}
+
+async fn flush_put_batch(
+    c: &PeerClient,
+    sup: &mut Option<bool>,
+    objs: &mut Vec<WireObject>,
+    frames: &mut Vec<BatchFrame>,
+    pushed: &mut Vec<WireObject>,
+    singles: &mut Vec<WireObject>,
+) -> Result<()> {
+    if objs.is_empty() {
+        return Ok(());
+    }
+    let (batch_objs, batch_frames) = (std::mem::take(objs), std::mem::take(frames));
+    let ok = *sup != Some(false) && c.batch_put(&batch_frames).await?;
+    *sup = Some(ok);
+    if ok {
+        cost::add(Cost::NetObjectsSent, batch_frames.len() as u64);
+        pushed.extend(batch_objs);
+    } else {
+        singles.extend(batch_objs);
+    }
+    Ok(())
 }
 
 async fn push_chunk(
@@ -679,18 +691,30 @@ async fn push_chunk(
     ch: Vec<WireObject>,
     git_raw: bool,
 ) -> Result<(Option<bool>, Vec<WireObject>, Vec<WireObject>)> {
-    let (batches, mut singles) = load_put_batches(p, ch, git_raw).await?;
-    let (mut sup, mut pushed) = (None, Vec::new());
-    for (objs, frames) in batches {
-        let ok = sup != Some(false) && c.batch_put(&frames).await?;
-        sup = Some(ok);
-        if ok {
-            cost::add(Cost::NetObjectsSent, frames.len() as u64);
-            pushed.extend(objs);
-        } else {
-            singles.extend(objs);
+    let (mut sup, mut pushed, mut singles) = (None, Vec::new(), Vec::new());
+    let (mut objs, mut frames, mut bytes) = (Vec::new(), Vec::new(), 0usize);
+    // Stream 16-item waves and flush every batch as soon as it fills so RAM stays <= ~BATCH_PUT_MAX_BYTES.
+    for wave in ch.chunks(16) {
+        if sup == Some(false) {
+            singles.extend_from_slice(wave);
+            continue;
+        }
+        for (obj, item) in load_put_wave(p.clone(), wave.to_vec(), git_raw).await? {
+            let Some((k, f)) = item else {
+                singles.push(obj);
+                continue;
+            };
+            let sz = 70 + f.len();
+            if !objs.is_empty() && (objs.len() >= BATCH_PUT_MAX_ITEMS || bytes + sz > BATCH_PUT_MAX_BYTES) {
+                flush_put_batch(&c, &mut sup, &mut objs, &mut frames, &mut pushed, &mut singles).await?;
+                bytes = 0;
+            }
+            bytes += sz;
+            objs.push(obj);
+            frames.push((k, obj.hex(), f));
         }
     }
+    flush_put_batch(&c, &mut sup, &mut objs, &mut frames, &mut pushed, &mut singles).await?;
     Ok((sup, pushed, singles))
 }
 
@@ -766,7 +790,7 @@ pub(crate) async fn push_objects_peer(
         run_concurrent(singles, conc, move |obj| {
             let (c, p) = (c.clone(), pool.clone());
             async move {
-                let Some((_, f)) = obj.load(&p, false)? else { return Ok(None) };
+                let Some((_, f)) = load_single(obj, p).await? else { return Ok(None) };
                 match obj {
                     WireObject::Blob(id, pr) => c.put_blob(&id, &f, pr).await?,
                     WireObject::Git(o) => c.put_git(&o, &f).await?,
@@ -1099,9 +1123,12 @@ mod transfer_tests {
         let big = pool.put_raw_chunk(&payload).unwrap();
         let small = pool.put_blob(b"small").unwrap();
         let w = |id| WireObject::Blob(id, false);
-        let (batches, over) = load_put_batches(pool.clone(), vec![w(absent(1)), w(big), w(small)], false).await.unwrap();
-        assert_eq!(over, [w(big)]);
-        assert_eq!((batches.len(), &batches[0].0[..]), (1, &[w(small)][..]));
+        let loaded = load_put_wave(pool.clone(), vec![w(absent(1)), w(big), w(small)], false).await.unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].0, w(big));
+        assert!(loaded[0].1.is_none());
+        assert_eq!(loaded[1].0, w(small));
+        assert!(loaded[1].1.is_some());
         let peer = mock_peer(|req, _| panic!("unexpected {req}"));
         let push = push_chunk(peer, pool, vec![w(absent(1)), w(big)], false).await.unwrap();
         assert_eq!(push, (None, vec![], vec![w(big)]));

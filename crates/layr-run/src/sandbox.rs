@@ -135,7 +135,7 @@ fn build_macos_seatbelt_command(
         sbpl.push_str("(deny network*)\n");
     }
 
-    let mut cmd = layr_objects::fsutil::local_tool_cmd("/usr/bin/sandbox-exec");
+    let mut cmd = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::SandboxExec);
     cmd.arg("-p").arg(sbpl).arg("--").arg(program).args(args);
     Ok(cmd)
 }

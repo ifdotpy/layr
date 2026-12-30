@@ -213,7 +213,7 @@ fn resolve_aws_credentials(custom_endpoint: Option<&str>) -> Option<AwsCredentia
     if custom_endpoint.is_some() && env("AWS_PROFILE").is_none() {
         return None;
     }
-    let out = crate::remote::run_aws_local(&["configure", "export-credentials", "--format", "env-no-export"], &[]).ok()?;
+    let out = crate::remote::run_aws_local(crate::remote::AwsLocalConfig::ExportCredentials).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -238,7 +238,7 @@ fn resolve_aws_region() -> String {
         .into_iter()
         .find_map(|k| std::env::var(k).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
         .or_else(|| {
-            let o = crate::remote::run_aws_local(&["configure", "get", "region"], &[]).ok().filter(|o| o.status.success())?;
+            let o = crate::remote::run_aws_local(crate::remote::AwsLocalConfig::GetRegion).ok().filter(|o| o.status.success())?;
             let r = String::from_utf8_lossy(&o.stdout).trim().to_string();
             (!r.is_empty()).then_some(r)
         })
@@ -265,6 +265,212 @@ pub(crate) fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
 
 fn encode_s3_path(key: &str) -> String {
     key.trim_start_matches('/').split('/').map(layr_objects::fsutil::percent_encode).collect::<Vec<_>>().join("/")
+}
+
+#[cfg(test)]
+pub(crate) fn merge_meta_snapshots(
+    base: crate::protocol::ProjectMetaSnapshot,
+    incoming: &crate::protocol::ProjectMetaSnapshot,
+) -> crate::protocol::ProjectMetaSnapshot {
+    merge_meta_snapshots_checked(base, incoming, &std::collections::BTreeMap::new()).0
+}
+
+pub(crate) fn merge_meta_snapshots_checked(
+    mut base: crate::protocol::ProjectMetaSnapshot,
+    incoming: &crate::protocol::ProjectMetaSnapshot,
+    synced_refs: &std::collections::BTreeMap<String, String>,
+) -> (crate::protocol::ProjectMetaSnapshot, Vec<String>) {
+    use crate::negotiate;
+    use crate::remote::max_signed_epoch;
+    use std::collections::HashSet;
+    for inc in &incoming.layers {
+        if let Some(ex) = base.layers.iter_mut().find(|l| l.name == inc.name) {
+            let (ex_has_signed, inc_has_signed) = (
+                ex.wrapped_keys.iter().any(layr_objects::WrappedLayerKey::is_signed),
+                inc.wrapped_keys.iter().any(layr_objects::WrappedLayerKey::is_signed),
+            );
+            let (ex_epoch, inc_epoch) = (max_signed_epoch(ex), max_signed_epoch(inc));
+            if inc_epoch > ex_epoch && inc.key_id.is_some() {
+                ex.key_id = inc.key_id.clone();
+                ex.wrapped_keys = inc.wrapped_keys.clone();
+                if !inc.paths.is_empty() {
+                    ex.paths = inc.paths.clone();
+                }
+            } else if inc_epoch == ex_epoch {
+                if (!ex_has_signed && inc_has_signed && inc.key_id.is_some()) || ex.key_id.is_none() {
+                    ex.key_id = inc.key_id.clone();
+                }
+                let kid_compat = !ex_has_signed || ex.key_id.is_none() || inc.key_id == ex.key_id;
+                if kid_compat {
+                    for wk in &inc.wrapped_keys {
+                        let keep = ex.wrapped_keys.iter().find(|x| x.peer_id == wk.peer_id).is_some_and(|ew| {
+                            !wk.is_signed()
+                                || (ew.is_signed()
+                                    && (ew.key_epoch > wk.key_epoch
+                                        || (ew.key_epoch == wk.key_epoch
+                                            && match (&ew.signed_paths, &wk.signed_paths) {
+                                                (Some(ep), Some(wp)) => layr_core::layer::strictly_widens_paths(ep, wp),
+                                                _ => false,
+                                            })))
+                        });
+                        if !keep {
+                            ex.wrapped_keys.retain(|x| x.peer_id != wk.peer_id);
+                            ex.wrapped_keys.push(wk.clone());
+                        }
+                    }
+                }
+                let inc_signs_paths = (!ex_has_signed && !inc_has_signed)
+                    || (kid_compat
+                        && inc
+                            .wrapped_keys
+                            .iter()
+                            .any(|w| w.is_signed() && w.signed_paths.as_deref() == Some(inc.paths.as_slice())));
+                if (ex.paths.is_empty() || inc_signs_paths) && layr_core::layer::strictly_widens_paths(&inc.paths, &ex.paths) {
+                    ex.paths = inc.paths.clone();
+                }
+            }
+            if inc.remote_url.is_some() {
+                ex.remote_url = inc.remote_url.clone();
+            }
+        } else {
+            base.layers.push(inc.clone());
+        }
+    }
+    let mut commit_oids: HashSet<String> = base.commits.iter().map(|c| c.oid.clone()).collect();
+    for c in &incoming.commits {
+        if commit_oids.insert(c.oid.clone()) {
+            base.commits.push(c.clone());
+        }
+    }
+    // Refs: fast-forward, preserve newer remote heads, allow intentional local rewrites when
+    // the remote tip matches this device's last synced tip, and refuse unmerged divergence.
+    let mut refused = Vec::new();
+    for r in &incoming.refs {
+        if let Some(ex) = base.refs.iter_mut().find(|x| x.layer == r.layer && x.name == r.name) {
+            if ex.target_oid == r.target_oid {
+                continue;
+            }
+            if ex.immutable {
+                refused.push(format!("{} (immutable)", r.name));
+                continue;
+            }
+            let ex_anc = negotiate::commit_ancestry(&base.commits, &HashSet::from([ex.target_oid.as_str()]));
+            if ex_anc.contains(r.target_oid.as_str()) {
+                continue;
+            }
+            let inc_anc = negotiate::commit_ancestry(&base.commits, &HashSet::from([r.target_oid.as_str()]));
+            let local_rewrite =
+                synced_refs.get(&negotiate::ref_key(&r.layer, &r.name)).map(String::as_str) == Some(ex.target_oid.as_str());
+            if inc_anc.contains(ex.target_oid.as_str()) || local_rewrite {
+                *ex = r.clone();
+            } else {
+                refused.push(format!(
+                    "{} diverged (remote {}, local {})",
+                    r.name,
+                    layr_core::short_oid(&ex.target_oid),
+                    layr_core::short_oid(&r.target_oid)
+                ));
+            }
+        } else {
+            base.refs.push(r.clone());
+        }
+    }
+    for ce in &incoming.cache_entries {
+        let raw = layr_cache::raw_toolchain(&ce.toolchain);
+        let same = |x: &crate::protocol::CacheEntryRecord| {
+            x.commit_oid == ce.commit_oid
+                && x.cache_name == ce.cache_name
+                && x.os == ce.os
+                && x.arch == ce.arch
+                && layr_cache::raw_toolchain(&x.toolchain) == raw
+        };
+        if base.cache_entries.iter().any(|x| same(x) && (x.created_at, x.toolchain == raw) > (ce.created_at, ce.toolchain == raw))
+        {
+            continue;
+        }
+        base.cache_entries.retain(|x| !same(x));
+        base.cache_entries.push(ce.clone());
+    }
+    for ac in &incoming.action_cache {
+        if let Some(ex) = base.action_cache.iter_mut().find(|x| x.key == ac.key) {
+            if ac.last_used_at >= ex.last_used_at {
+                *ex = ac.clone();
+            }
+        } else {
+            base.action_cache.push(ac.clone());
+        }
+    }
+    let now_s = layr_core::now_unix();
+    for ch in &incoming.changes {
+        if layr_core::git::validate_git_ref_name(&ch.target_ref).is_err() {
+            continue;
+        }
+        let inc = crate::protocol::sanitize_wire_change(ch.clone(), now_s);
+        if let Some(ex) = base.changes.iter_mut().find(|x| x.id == inc.id) {
+            let cur = crate::protocol::sanitize_wire_change(ex.clone(), now_s);
+            *ex = crate::protocol::merge_change_record(&cur, &inc);
+        } else {
+            base.changes.push(inc);
+        }
+    }
+    let mut att_ids: HashSet<String> = base.attachments.iter().map(|a| a.id.clone()).collect();
+    for a in &incoming.attachments {
+        if att_ids.insert(a.id.clone()) {
+            base.attachments.push(a.clone());
+        }
+    }
+    (base, refused)
+}
+
+/// Trim `meta.cache_entries` to at most `max_keep` newest entries per `(cache_name, os, arch,
+/// toolchain)` and drop commits that are no longer referenced by any ref or retained cache entry.
+pub fn prune_meta_snapshot_caches(meta: &mut crate::protocol::ProjectMetaSnapshot, max_keep: usize) {
+    prune_meta_snapshot_caches_with_pool(meta, max_keep, None);
+}
+
+pub(crate) fn prune_meta_snapshot_caches_with_pool(
+    meta: &mut crate::protocol::ProjectMetaSnapshot,
+    max_keep: usize,
+    pool: Option<&layr_objects::ObjectPool>,
+) {
+    use std::collections::{BTreeMap, HashSet};
+    if max_keep == 0 {
+        return;
+    }
+    let mut groups: BTreeMap<(String, String, String, String), Vec<crate::protocol::CacheEntryRecord>> = BTreeMap::new();
+    for ce in meta.cache_entries.drain(..) {
+        let key = (ce.cache_name.clone(), ce.os.clone(), ce.arch.clone(), layr_cache::raw_toolchain(&ce.toolchain).to_owned());
+        groups.entry(key).or_default().push(ce);
+    }
+    let mut kept_entries = Vec::new();
+    for (_key, mut entries) in groups {
+        entries.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.commit_oid.cmp(&a.commit_oid)));
+        entries.truncate(max_keep);
+        kept_entries.extend(entries);
+    }
+    let (mut keep_oids, known_commits): (HashSet<String>, HashSet<&str>) = (
+        meta.refs.iter().map(|r| r.target_oid.clone()).chain(kept_entries.iter().map(|ce| ce.commit_oid.clone())).collect(),
+        meta.commits.iter().map(|c| c.oid.as_str()).collect(),
+    );
+    let mut uncertain = false;
+    for r in meta.refs.iter().filter(|r| !known_commits.contains(r.target_oid.as_str())) {
+        match pool.and_then(|p| {
+            layr_objects::GitOid::from_hex(&r.target_oid)
+                .ok()
+                .and_then(|go| p.peel_git_tag_chain(&go, false, false).ok().flatten())
+        }) {
+            Some((_, target, _)) => {
+                keep_oids.insert(target.to_hex());
+            }
+            None => uncertain = true,
+        }
+    }
+    let enc_layers: HashSet<String> =
+        meta.layers.iter().filter(|l| l.visibility.is_encrypted()).map(|l| l.name.clone()).collect();
+    meta.cache_entries = kept_entries;
+    if !uncertain {
+        meta.commits.retain(|c| keep_oids.contains(&c.oid) || enc_layers.contains(&c.layer));
+    }
 }
 
 #[cfg(test)]

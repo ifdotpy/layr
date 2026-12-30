@@ -1219,9 +1219,13 @@ fn reap_child_bounded(mut child: std::process::Child) {
     });
 }
 
-fn run_cmd_bounded(bin: &str, args: &[&OsStr], timeout: Duration) -> Result<(), String> {
+fn run_cmd_bounded(tool: layr_objects::fsutil::LocalTool, args: &[&OsStr], timeout: Duration) -> Result<(), String> {
+    run_cmd_bounded_inner(layr_objects::fsutil::local_tool_cmd(tool), tool.program(), args, timeout)
+}
+
+fn run_cmd_bounded_inner(mut cmd: std::process::Command, bin: &str, args: &[&OsStr], timeout: Duration) -> Result<(), String> {
     use std::process::Stdio;
-    let mut child = layr_objects::fsutil::local_tool_cmd(bin)
+    let mut child = cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1320,7 +1324,7 @@ fn detach_layr_mounts_inner(point: &Path, dev: u64, key: &str, dead: bool) -> Re
         {
             let args = [OsStr::new("-u"), OsStr::new("-q"), OsStr::new("-z"), OsStr::new("--"), target.as_os_str()];
             // Re-verify mountinfo ownership and visible identity immediately before EACH helper.
-            for bin in ["fusermount3", "fusermount"] {
+            for bin in [layr_objects::fsutil::LocalTool::Fusermount3, layr_objects::fsutil::LocalTool::Fusermount] {
                 rows = mountinfo::read().context("re-read /proc/self/mountinfo")?;
                 if !check_owned(&rows, "became ambiguous before fallback")? {
                     return Ok(());
@@ -2281,15 +2285,21 @@ mod tests {
     #[test]
     fn run_cmd_bounded_enforces_timeout_and_reaps_child() {
         let t0 = std::time::Instant::now();
-        let err = run_cmd_bounded("sleep", &[OsStr::new("10")], Duration::from_millis(50)).unwrap_err();
+        let err =
+            run_cmd_bounded_inner(std::process::Command::new("sleep"), "sleep", &[OsStr::new("10")], Duration::from_millis(50))
+                .unwrap_err();
         assert!(err.contains("timed out"), "{err}");
         assert!(t0.elapsed() < Duration::from_secs(2), "bounded wait took {:?}", t0.elapsed());
 
         // Non-blocking stderr drain must not hang when a grandchild inherits stderr.
         let t1 = std::time::Instant::now();
-        let err2 =
-            run_cmd_bounded("sh", &[OsStr::new("-c"), OsStr::new("(sleep 5) & echo boom >&2; exit 1")], Duration::from_secs(2))
-                .unwrap_err();
+        let err2 = run_cmd_bounded_inner(
+            std::process::Command::new("sh"),
+            "sh",
+            &[OsStr::new("-c"), OsStr::new("(sleep 5) & echo boom >&2; exit 1")],
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
         assert!(err2.contains("boom"), "{err2}");
         assert!(t1.elapsed() < Duration::from_secs(1), "stderr drain hung: {:?}", t1.elapsed());
     }

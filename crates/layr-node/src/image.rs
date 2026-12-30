@@ -78,7 +78,7 @@ pub fn compose_and_publish_image(layr_home: &Path, pool: &ObjectPool, spec: &Ima
             if layer.is_dir() {
                 copy_dir_merge(layer, &stage)?;
             } else if layer.is_file() {
-                let status = layr_objects::fsutil::local_tool_cmd("tar")
+                let status = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Tar)
                     .args(["-xf"])
                     .arg(layer)
                     .arg("-C")
