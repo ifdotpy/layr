@@ -139,7 +139,7 @@ pub fn begin_cost_audit() {
     });
 }
 
-/// Finish the active cost audit and return the set of top-level CLI commands that actually
+/// Finish the active cost audit and return the set of CLI leaf command paths that actually
 /// executed via `layr` and passed at least one non-vacuous `assert_cost!` or `assert_scaling!`.
 pub fn finish_cost_audit() -> BTreeSet<String> {
     COST_AUDIT.with(|a| {
@@ -148,6 +148,48 @@ pub fn finish_cost_audit() -> BTreeSet<String> {
         s.measured.clear();
         std::mem::take(&mut s.verified)
     })
+}
+
+/// Derive the exact CLI leaf path from a `tests/it/costs/<cmd>[/<subcmd>].rs` caller path.
+/// `_self.rs` maps to its parent command (for executable non-leaf commands like `layr review <id>`).
+pub fn leaf_from_cost_file(file: &str) -> String {
+    let norm = file.replace('\\', "/");
+    let rel = norm
+        .split_once("/costs/")
+        .map(|(_, rest)| rest)
+        .unwrap_or_else(|| panic!("cost::contract must be called from tests/it/costs/**, got {file}"));
+    let stem = rel
+        .strip_suffix(".rs")
+        .unwrap_or_else(|| panic!("cost contract caller must be a .rs file, got {file}"));
+    let mut parts: Vec<String> = stem
+        .split('/')
+        .map(|seg| seg.replace('_', "-"))
+        .collect();
+    if parts.last().map(String::as_str) == Some("-self") {
+        parts.pop();
+    }
+    assert!(!parts.is_empty(), "empty leaf path derived from {file}");
+    parts.join(" ")
+}
+
+/// Execute one leaf command's cost contract. Uses `#[track_caller]` to derive the exact leaf path
+/// from the file's location in `tests/it/costs/`, runs `f` inside a fresh `Sandbox` with runtime
+/// cost auditing active, and asserts that the exact leaf executed through the real `layr` binary
+/// and passed at least one non-vacuous `assert_cost!` or `assert_scaling!` bound.
+#[track_caller]
+pub fn contract(f: impl FnOnce(&crate::Sandbox)) {
+    let loc = std::panic::Location::caller();
+    let expected = leaf_from_cost_file(loc.file());
+    let sb = crate::Sandbox::new(&format!("cost-{}", expected.replace(' ', "-")))
+        .expect("create cost contract sandbox");
+    begin_cost_audit();
+    f(&sb);
+    let verified = finish_cost_audit();
+    assert!(
+        verified.contains(&expected),
+        "cost contract at {} did not execute and assert a non-vacuous cost bound for exact leaf `{expected}`; verified={verified:?}",
+        loc.file()
+    );
 }
 
 pub(crate) fn record_measured(snap: CostSnapshot, top_cmd: &str, eligible: bool) -> MeasuredCost {

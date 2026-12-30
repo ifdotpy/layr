@@ -714,56 +714,6 @@ fn mcp_serve_readonly_session_obeys_zero_write_cost_contract() {
     assert_cost!(cost, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 16 });
 }
 
-/// Every visible public top-level CLI command executes a real, non-vacuous runtime cost contract.
-#[test]
-fn every_public_cli_command_executes_a_real_cost_contract() {
-    let sb = crate::support::sandbox("cost-matrix-help");
-    let help = sb.layr(crate::support::layr_bin(), None, ["--help"]).ok().unwrap().stdout;
-    let expected: std::collections::BTreeSet<String> = help
-        .lines()
-        .skip_while(|l| l.trim() != "Commands:")
-        .skip(1)
-        .take_while(|l| !l.trim().is_empty())
-        .filter_map(|l| l.split_whitespace().next())
-        .filter(|&name| name != "help")
-        .map(str::to_owned)
-        .collect();
-    assert!(!expected.is_empty(), "layr --help returned no visible top-level commands");
-
-    layr_testkit::cost::begin_cost_audit();
-    // Run the full non-ctime-gated cost contract suite covering all 21 visible top-level commands:
-    new_checkpoint_snap_and_status_path_obey_cost_contracts();
-    log_why_and_git_commands_scale_as_o_1_db_opens();
-    undo_land_and_warm_run_work_obey_cost_contracts();
-    layer_review_release_trust_daemon_and_sys_obey_cost_contracts();
-    push_and_pull_incremental_scale_as_o_1_db_opens();
-
-    // Also run non-ctime-gated contracts for `fork`, `close`, `diff`, and `mcp` so this audit
-    // never skips on filesystems without trusted ctime.
-    let fx = setup_commit_depth("cost-matrix-fast", 4);
-    let (_, c_fork) = fx.layr(&fx.main, ["fork", "mfeat", "--json"]).measure().unwrap();
-    assert_cost!(c_fork, { ObjectsWritten == 0, DbOpens <= 6 });
-    let (_, c_diff) = fx.layr(&fx.main, ["diff", "@^..@", "--stat"]).measure().unwrap();
-    assert_cost!(c_diff, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 5 });
-    let (_, c_close) = fx.layr(&fx.main, ["close", "mfeat", "--json"]).measure().unwrap();
-    assert_cost!(c_close, { ObjectsWritten == 0, DbOpens <= 6 });
-    let mcp_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"audit\",\"version\":\"1\"}}}\n\
-                   {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"layr_log\",\"arguments\":{\"limit\":2}}}\n";
-    let (mcp_out, c_mcp) = fx.layr(&fx.main, ["mcp", "serve"]).stdin(mcp_req).measure().unwrap();
-    assert_eq!(mcp_out.stdout.lines().filter(|l| !l.trim().is_empty()).count(), 2);
-    assert_cost!(c_mcp, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 10 });
-    let (_, c_cache) = fx.layr(&fx.main, ["cache", "status", "--json"]).measure().unwrap();
-    assert_cost!(c_cache, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 5 });
-
-    let verified = layr_testkit::cost::finish_cost_audit();
-    let missing: Vec<String> = expected.difference(&verified).cloned().collect();
-    assert!(
-        missing.is_empty(),
-        "Public top-level CLI commands missing an executed non-vacuous runtime Cost Contract:\n  - {}",
-        missing.join("\n  - ")
-    );
-}
-
 /// Move the filesystem `ctime` clock past the tick of the last write (4 ms jiffies on some Linux
 /// kernels), so the next scan's fence is strictly later than that write.
 fn advance_fs_tick(fx: &RepoFixture) {

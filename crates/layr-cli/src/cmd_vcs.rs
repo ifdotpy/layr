@@ -1375,12 +1375,6 @@ pub(crate) fn create_line_with_policy(repo: &Repo, mounts: &[String], args: Line
     Ok(CreatedLine { line, caches })
 }
 
-pub fn cmd_line_new(ctx: &CliCtx, args: LineNewArgs, mounts: &[String]) -> Result<()> {
-    let repo = ctx.open_repo()?;
-    ctx.check_rev_in_active_line(&repo, args.from.as_deref())?;
-    create_line_with_policy(&repo, mounts, args)?.emit(ctx, &repo, "Created")
-}
-
 pub fn cmd_line_list(ctx: &CliCtx) -> Result<()> {
     let repo = ctx.open_repo()?;
     if ctx.json { return ctx.emit_json(&repo.line_summaries()?); }

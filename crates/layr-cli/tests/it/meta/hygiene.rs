@@ -67,7 +67,8 @@ fn declared_child_mods(mod_rs: &Path, errors: &mut Vec<String>) -> BTreeSet<Stri
                     ));
                 }
             }
-            mods.insert(m.ident.to_string());
+            let raw = m.ident.to_string();
+            mods.insert(raw.strip_prefix("r#").unwrap_or(&raw).to_string());
         }
     }
     mods
@@ -166,8 +167,8 @@ fn closed_pillar_list_depth_cap_and_no_orphan_scenario_files() {
     top_entries.sort();
     assert_eq!(
         top_entries,
-        vec!["README.md", "main.rs", "meta", "scenarios", "support.rs"],
-        "tests/it/ must only contain README.md, main.rs, meta/, scenarios/, support.rs"
+        vec!["README.md", "costs", "main.rs", "meta", "scenarios", "support.rs"],
+        "tests/it/ must only contain README.md, costs/, main.rs, meta/, scenarios/, support.rs"
     );
 
     let root = scenarios_root();
@@ -497,6 +498,175 @@ fn every_cost_counter_is_instrumented_in_production_code() {
     assert!(
         missing.is_empty(),
         "Cost counters defined in layr-objects/src/cost.rs have no production inc()/add() call site: {missing:?}"
+    );
+}
+
+#[test]
+fn costs_hierarchy_has_one_strict_contract_per_leaf_and_no_orphans() {
+    fn check_costs_dir(dir: &Path, depth: usize, errors: &mut Vec<String>, leaf_count: &mut usize) {
+        let mod_rs = dir.join("mod.rs");
+        if !mod_rs.is_file() {
+            errors.push(format!("missing mod.rs in {}", dir.display()));
+            return;
+        }
+        let declared = declared_child_mods(&mod_rs, errors);
+        let mut on_disk = BTreeSet::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.file_type().is_symlink() {
+                errors.push(format!("unexpected symlink under costs/: {}", path.display()));
+                continue;
+            }
+            if name == "mod.rs" || (depth == 0 && name == "exempt.toml") {
+                continue;
+            }
+            if meta.is_dir() {
+                on_disk.insert(name);
+                check_costs_dir(&path, depth + 1, errors, leaf_count);
+            } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+                on_disk.insert(stem);
+                *leaf_count += 1;
+                let src = fs::read_to_string(&path).unwrap();
+                let parsed = syn::parse_file(&src)
+                    .unwrap_or_else(|e| panic!("syn parse {}: {e}", path.display()));
+                if parsed.attrs.iter().any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr")) {
+                    errors.push(format!("{}: file-level #[cfg] forbidden in costs/", path.display()));
+                }
+                let mut contract_tests = 0usize;
+                for item in &parsed.items {
+                    if let Item::Fn(f) = item {
+                        let is_test = f.attrs.iter().any(|a| a.path().is_ident("test"));
+                        if !is_test { continue; }
+                        if f.sig.ident != "contract" {
+                            errors.push(format!("{}: #[test] function must be named `contract`, found `{}`", path.display(), f.sig.ident));
+                        }
+                        for attr in &f.attrs {
+                            if attr.path().is_ident("ignore") || attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr") {
+                                errors.push(format!("{}: #[ignore]/#[cfg] forbidden on fn contract", path.display()));
+                            }
+                        }
+                        struct CallsContract(bool);
+                        impl<'ast> Visit<'ast> for CallsContract {
+                            fn visit_expr_call(&mut self, node: &'ast ExprCall) {
+                                if let Expr::Path(ExprPath { path, .. }) = &*node.func {
+                                    let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+                                    if segs.ends_with(&["cost".into(), "contract".into()]) {
+                                        self.0 = true;
+                                    }
+                                }
+                                visit::visit_expr_call(self, node);
+                            }
+                        }
+                        let mut v = CallsContract(false);
+                        v.visit_item_fn(f);
+                        if !v.0 {
+                            errors.push(format!("{}: fn contract must call `cost::contract(...)`", path.display()));
+                        }
+                        contract_tests += 1;
+                    }
+                }
+                if contract_tests != 1 {
+                    errors.push(format!("{}: expected exactly 1 `#[test] fn contract()`, found {contract_tests}", path.display()));
+                }
+            } else {
+                errors.push(format!("unexpected file in costs/: {}", path.display()));
+            }
+        }
+        for orphan in on_disk.difference(&declared) {
+            errors.push(format!("orphan module '{orphan}' in {} not declared in mod.rs", dir.display()));
+        }
+        for missing in declared.difference(&on_disk) {
+            errors.push(format!("mod.rs in {} declares missing module '{missing}'", dir.display()));
+        }
+    }
+
+    let root = manifest_dir().join("tests/it/costs");
+    let mut errors = Vec::new();
+    let mut leaf_count = 0usize;
+    check_costs_dir(&root, 0, &mut errors, &mut leaf_count);
+    assert!(leaf_count >= 50, "expected >= 50 leaf cost contracts under costs/, found {leaf_count}");
+    assert!(
+        errors.is_empty(),
+        "costs/ hierarchy hygiene check failed:\n  - {}",
+        errors.join("\n  - ")
+    );
+}
+
+#[test]
+fn every_cost_counter_is_asserted_in_tests() {
+    struct CostAssertionCollector {
+        seen: BTreeSet<String>,
+        all_names: BTreeSet<String>,
+    }
+    impl<'ast> Visit<'ast> for CostAssertionCollector {
+        fn visit_expr_path(&mut self, node: &'ast ExprPath) {
+            if let Some(last) = node.path.segments.last() {
+                let id = last.ident.to_string();
+                if self.all_names.contains(&id)
+                    && node.path.segments.iter().any(|s| s.ident == "Cost")
+                {
+                    self.seen.insert(id);
+                }
+            }
+            visit::visit_expr_path(self, node);
+        }
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            if mac.path.is_ident("assert_cost") || mac.path.is_ident("assert_scaling") {
+                fn walk(mut cur: syn::buffer::Cursor<'_>, all: &BTreeSet<String>, seen: &mut BTreeSet<String>) {
+                    while !cur.eof() {
+                        if let Some((ident, next)) = cur.ident() {
+                            let s = ident.to_string();
+                            if all.contains(&s) { seen.insert(s); }
+                            cur = next;
+                        } else if let Some((inner, _, _, next)) = cur.any_group() {
+                            walk(inner, all, seen);
+                            cur = next;
+                        } else if let Some((_, next)) = cur.token_tree() {
+                            cur = next;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let _ = syn::parse::Parser::parse2(
+                    |input: syn::parse::ParseStream<'_>| {
+                        input.step(|c| {
+                            walk(*c, &self.all_names, &mut self.seen);
+                            Ok(((), syn::buffer::Cursor::empty()))
+                        })
+                    },
+                    mac.tokens.clone(),
+                );
+            }
+            visit::visit_macro(self, mac);
+        }
+    }
+
+    let all_names: BTreeSet<String> = Cost::ALL.iter().map(|c| format!("{c:?}")).collect();
+    let mut files = Vec::new();
+    collect_rs_files(&manifest_dir().join("tests/it/costs"), &mut files);
+    collect_rs_files(&manifest_dir().join("tests/it/scenarios"), &mut files);
+    files.push(v2_crates_root().join("layr-vfs-core/src/tree_cache.rs"));
+    let mut collector = CostAssertionCollector { seen: BTreeSet::new(), all_names };
+    for path in files {
+        let src = fs::read_to_string(&path).unwrap();
+        if let Ok(parsed) = syn::parse_file(&src) {
+            collector.visit_file(&parsed);
+        }
+    }
+    let missing: Vec<String> = Cost::ALL
+        .iter()
+        .filter(|&&c| c != Cost::CliInvocations)
+        .map(|c| format!("{c:?}"))
+        .filter(|v| !collector.seen.contains(v))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "Cost counters defined in layr-objects/src/cost.rs are never asserted in any cost test: {missing:?}"
     );
 }
 

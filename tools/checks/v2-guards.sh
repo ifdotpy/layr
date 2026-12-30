@@ -7,6 +7,13 @@ cd "$ROOT"
 echo "==> 1. ast-grep rules & rule unit tests"
 ast-grep scan crates/
 ast-grep test --skip-snapshot-tests
+python3 - <<'PYTHON'
+import pathlib, sys
+rules = {p.stem for p in pathlib.Path("tools/ast-grep").glob("*.yml")}
+tests = {p.stem.removesuffix("-test") for p in pathlib.Path("tools/ast-grep-tests").glob("*-test.yml")}
+if rules != tests:
+    sys.exit(f"ast-grep 1:1 rule/test mismatch: missing_tests={sorted(rules - tests)}, orphan_tests={sorted(tests - rules)}")
+PYTHON
 
 echo "==> 2. cargo-deny dependency policy (deny.toml: advisories, bans, licenses, sources)"
 cargo deny --locked check advisories bans licenses sources

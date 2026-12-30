@@ -147,6 +147,30 @@ impl RepoFixture {
     }
 }
 
+/// Initialize a `"demo"` project inside `sb` with 2 commits (`@^` and `@`) and return `lines/main`.
+#[allow(dead_code)]
+pub fn init_cost_repo(sb: &Sandbox) -> PathBuf {
+    sb.layr(layr_bin(), None, ["new", "demo"]).ok().unwrap();
+    let main = sb.home().join("projects/demo/lines/main");
+    std::fs::write(main.join("a.txt"), "v1\nline2\n").unwrap();
+    sb.layr(layr_bin(), Some(&main), ["snap", "-m", "c1"]).ok().unwrap();
+    std::fs::write(main.join("a.txt"), "v2\nline2\n").unwrap();
+    std::fs::write(main.join("b.txt"), "hello\n").unwrap();
+    sb.layr(layr_bin(), Some(&main), ["snap", "-m", "c2"]).ok().unwrap();
+    main
+}
+
+/// Create a bare Git remote `"origin"` for `main`, register it, and push `main`.
+#[allow(dead_code)]
+pub fn init_cost_origin(sb: &Sandbox, main: &Path) -> PathBuf {
+    let bare = sb.dir().join("origin.git");
+    sb.cmd("git", None, ["init", "--bare", &bare.to_string_lossy()]).ok().unwrap();
+    let url = format!("file://{}", bare.display());
+    sb.layr(layr_bin(), Some(main), ["trust", "remote", "add", "origin", &url]).ok().unwrap();
+    sb.layr(layr_bin(), Some(main), ["push", "origin"]).ok().unwrap();
+    bare
+}
+
 /// A `layr host` started for a test. On drop it stops the host and lazily
 /// unmounts any LayrFS mount still left under its home, so a failed or
 /// killed test never leaves an `ENOTCONN` mount behind.

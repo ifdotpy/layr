@@ -1,0 +1,10 @@
+mod archive;
+mod config;
+mod doctor;
+mod gc;
+mod migrate_git;
+mod restore;
+mod stats;
+mod sweep;
+mod version;
+mod watch;
