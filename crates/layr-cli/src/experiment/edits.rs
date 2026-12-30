@@ -91,7 +91,7 @@ impl Text {
     }
 
     fn apply(&self, edits: &[&Edit]) -> Option<Vec<u8>> {
-        let mut output = Vec::new();
+        let mut output = vec![];
         let mut pos = 0;
         // Never concatenate two lines into a new one. When the old final line
         // is otherwise unchanged, its separator belongs to the first retained

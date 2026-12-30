@@ -556,14 +556,22 @@ mod tests {
         assert!(pool.get_blob(&bad_huge).is_err());
         let bad_mismatch = pool.put_chunked_manifest(50_000_000, vec![chunk]).unwrap();
         assert!(pool.get_blob(&bad_mismatch).is_err());
-        // Pre-v2.2 local private object >64 MiB still decrypts locally while network frame validation rejects >64 MiB.
+        // Pre-v2.2 unchunked local private object >64 MiB still decrypts locally while network frame validation rejects >64 MiB.
         let key = LayerKey::from_bytes([7u8; 32]);
         let big = vec![0x42u8; 65 << 20];
         let ct = key.encrypt("p", "blob", &big).unwrap();
-        let legacy_id = pool.put_encrypted_blob(&ct).unwrap();
-        let frame = pool.get_blob_raw_frame(&legacy_id).unwrap();
-        assert!(decode_and_verify_blob_frame(&legacy_id, &frame).is_err(), "network decoder must reject >64 MiB");
+        let legacy_id = ObjectId::hash_tagged(b"RAW1", &ct);
+        let legacy_frame = encode_blob_frame(b"RAW1", &ct).unwrap();
+        let legacy_path = pool.blob_path(&legacy_id);
+        std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_path, &legacy_frame).unwrap();
+        assert!(decode_and_verify_blob_frame(&legacy_id, &legacy_frame).is_err(), "network decoder must reject >64 MiB");
         assert_eq!(pool.get_private_object(&key, "p", "blob", &legacy_id).unwrap().len(), big.len());
+        // New >64 MiB private blobs are chunked into 1 MiB mode-0600 frames so peer push/pull succeeds cleanly.
+        let chunked_id = pool.put_private_object(&key, "p", "blob", &big).unwrap();
+        let root_frame = pool.get_blob_raw_frame(&chunked_id).unwrap();
+        assert!(matches!(decode_and_verify_blob_frame(&chunked_id, &root_frame).unwrap(), DecodedBlobFrame::Chunked(_)));
+        assert_eq!(pool.get_private_object(&key, "p", "blob", &chunked_id).unwrap().len(), big.len());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

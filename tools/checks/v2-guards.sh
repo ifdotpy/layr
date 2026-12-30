@@ -78,6 +78,12 @@ if unexpected_prod:
     sys.exit(f"layr-core: unlisted production dependencies {sorted(unexpected_prod)}. Keep tool-specific code in adapters.")
 if unexpected_dev:
     sys.exit(f"layr-core: unlisted dev dependencies {sorted(unexpected_dev)}.")
+reqwest_users = sorted(
+    p["name"] for p in metadata["packages"]
+    if p["name"] != "layr-net" and any(d["name"] == "reqwest" for d in p["dependencies"])
+)
+if reqwest_users:
+    sys.exit(f"Only layr-net may depend on reqwest (single metered HTTP gateway); found in: {reqwest_users}")
 PYTHON
 
 echo "==> 3. CLI help (-h and --help) compactness budget"

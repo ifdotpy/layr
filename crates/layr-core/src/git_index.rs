@@ -7,15 +7,18 @@
 //! sticky index flags (`assume-unchanged` / `skip-worktree`), `.gitattributes`, or corrupt
 //! checksums so callers seamlessly fall back to native `git`.
 
+use crate::git_remotes;
 use crate::repo_merge::GitTreeLeaf;
 use crate::stat_cache::StatEntry;
 use anyhow::{Context, Result, bail, ensure};
+use layr_objects::fsutil::{open_nofollow, write_file_atomic};
 use layr_objects::{GitOid, ObjectPool};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SPLIT_MIN_ENTRIES: usize = 32;
@@ -31,31 +34,29 @@ static VERIFIED_INDEXES: Mutex<Vec<(PathBuf, [u8; 20], String)>> = Mutex::new(Ve
 /// just computed by `snap` / `undo` / `land` with zero extra `ObjectReads`.
 static TREE_DIFF_CACHE: Mutex<Vec<(GitOid, GitOid, BTreeMap<Vec<u8>, Option<GitTreeLeaf>>)>> = Mutex::new(Vec::new());
 
-pub(crate) fn note_tree_diff(old_tree: GitOid, new_tree: GitOid, diff: BTreeMap<Vec<u8>, Option<GitTreeLeaf>>) {
-    let mut cache = TREE_DIFF_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.retain(|(a, b, _)| !(*a == old_tree && *b == new_tree));
-    if cache.len() >= 8 {
+fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn push_ring<T>(m: &Mutex<Vec<T>>, cap: usize, same: impl Fn(&T) -> bool, item: T) {
+    let mut cache = lock_unpoison(m);
+    cache.retain(|x| !same(x));
+    if cache.len() >= cap {
         cache.remove(0);
     }
-    cache.push((old_tree, new_tree, diff));
+    cache.push(item);
+}
+
+pub(crate) fn note_tree_diff(old_tree: GitOid, new_tree: GitOid, diff: BTreeMap<Vec<u8>, Option<GitTreeLeaf>>) {
+    push_ring(&TREE_DIFF_CACHE, 8, |(a, b, _)| *a == old_tree && *b == new_tree, (old_tree, new_tree, diff));
 }
 
 fn find_tree_diff(old_tree: GitOid, new_tree: GitOid) -> Option<BTreeMap<Vec<u8>, Option<GitTreeLeaf>>> {
-    TREE_DIFF_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .find(|(a, b, _)| *a == old_tree && *b == new_tree)
-        .map(|(_, _, d)| d.clone())
+    lock_unpoison(&TREE_DIFF_CACHE).iter().find(|(a, b, _)| *a == old_tree && *b == new_tree).map(|(_, _, d)| d.clone())
 }
 
 pub(crate) fn note_verified_index(dg: &Path, sha1: [u8; 20], head_oid: &str) {
-    let mut cache = VERIFIED_INDEXES.lock().unwrap_or_else(|e| e.into_inner());
-    cache.retain(|(p, _, _)| p != dg);
-    if cache.len() >= 16 {
-        cache.remove(0);
-    }
-    cache.push((dg.to_path_buf(), sha1, head_oid.to_owned()));
+    push_ring(&VERIFIED_INDEXES, 16, |(p, _, _)| p == dg, (dg.to_path_buf(), sha1, head_oid.to_owned()));
 }
 
 /// Returns `(index_sha1, in_process)`: `in_process == true` means this process already verified
@@ -63,13 +64,7 @@ pub(crate) fn note_verified_index(dg: &Path, sha1: [u8; 20], head_oid: &str) {
 /// `in_process == false` comes from the persisted `layr-index-synced` marker (mismatch => fall
 /// through cleanly to full sync, e.g. when recovering a prior interrupted command).
 pub(crate) fn verified_index_for(dg: &Path, head_oid: &str) -> Option<([u8; 20], bool)> {
-    if let Some(sha) = VERIFIED_INDEXES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .find(|(p, _, h)| p == dg && h == head_oid)
-        .map(|(_, s, _)| *s)
-    {
+    if let Some(sha) = lock_unpoison(&VERIFIED_INDEXES).iter().find(|(p, _, h)| p == dg && h == head_oid).map(|(_, s, _)| *s) {
         return Some((sha, true));
     }
     if crate::git::read_synced_index_head_checked(dg).ok()?.as_deref() != Some(head_oid) {
@@ -179,7 +174,7 @@ fn decode_ewah(data: &[u8], max_bits: usize) -> Result<(Vec<usize>, usize)> {
 }
 
 pub(crate) fn evict_verified_index(dg: &Path) {
-    VERIFIED_INDEXES.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _)| p != dg);
+    lock_unpoison(&VERIFIED_INDEXES).retain(|(p, _, _)| p != dg);
 }
 
 fn is_gitattributes(path: &[u8]) -> bool {
@@ -372,7 +367,7 @@ fn read_git_index_inner(dot_git_dir: &Path, allow_skip_hash: bool) -> Result<Opt
         let shared = dot_git_dir.join(format!("sharedindex.{}", base_oid.to_hex()));
         let base_data = match fs::read(&shared) {
             Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e).with_context(|| format!("cannot read {}", shared.display())),
         };
         let Some((base_entries, base_sha1, _, b_ext)) = parse_raw_index(&base_data, false, allow_skip_hash)? else {
@@ -483,11 +478,11 @@ fn stat_for_leaf(work_tree: &Path, rel: &str, leaf: &GitTreeLeaf, stat_hint: Opt
         return zero;
     }
     let full = work_tree.join(rel);
-    let Ok(meta) = fs::symlink_metadata(&full) else {
+    let Ok(meta) = full.symlink_metadata() else {
         return zero;
     };
     if leaf.is_symlink() {
-        if !meta.file_type().is_symlink() {
+        if !meta.is_symlink() {
             return zero;
         }
         let Ok(target) = fs::read_link(&full) else {
@@ -516,6 +511,14 @@ fn stat_for_leaf(work_tree: &Path, rel: &str, leaf: &GitTreeLeaf, stat_hint: Opt
 fn smudge_racy_entry(e: &mut IndexEntry, old_index_mtime_sec: u32) {
     if e.stat[9] != 0 && (old_index_mtime_sec == 0 || e.stat[2] >= old_index_mtime_sec) {
         e.stat[9] = 0;
+    }
+}
+
+fn smudge_if_tick_changed(entries: &mut [IndexEntry], start_sec: u32) {
+    if unix_secs(SystemTime::now()) != start_sec {
+        for e in entries {
+            smudge_racy_entry(e, start_sec);
+        }
     }
 }
 
@@ -554,7 +557,7 @@ struct IndexLock {
 impl IndexLock {
     fn acquire(dot_git_dir: &Path) -> Result<Self> {
         let lock_path = dot_git_dir.join("index.lock");
-        let file = fs::OpenOptions::new()
+        let file = fs::File::options()
             .write(true)
             .create_new(true)
             .open(&lock_path)
@@ -579,19 +582,16 @@ impl Drop for IndexLock {
 pub(crate) fn common_git_dir(dot_git_dir: &Path) -> PathBuf {
     fs::read_to_string(dot_git_dir.join("commondir"))
         .ok()
-        .map(|raw| {
-            let p = Path::new(raw.trim());
-            if p.is_absolute() { p.to_path_buf() } else { dot_git_dir.join(p) }
-        })
+        .map(|raw| dot_git_dir.join(raw.trim()))
         .unwrap_or_else(|| dot_git_dir.to_path_buf())
 }
 
 fn can_write_index(dot_git_dir: &Path, work_tree: &Path) -> bool {
     let common = common_git_dir(dot_git_dir);
-    let has_info_attrs = crate::git_remotes::attributes_file_has_rules(&common.join("info/attributes"));
-    !crate::git_remotes::inspect_git_index_config(dot_git_dir).1
+    let has_info_attrs = git_remotes::attributes_file_has_rules(&common.join("info/attributes"));
+    !git_remotes::inspect_git_index_config(dot_git_dir).1
         && !has_info_attrs
-        && !dot_git_dir.join("index").symlink_metadata().is_ok_and(|m| m.file_type().is_symlink())
+        && !dot_git_dir.join("index").symlink_metadata().is_ok_and(|m| m.is_symlink())
         && dot_git_dir.join("index.lock").symlink_metadata().is_err()
         && (work_tree == dot_git_dir || (work_tree.is_dir() && !work_tree.join(".gitattributes").exists()))
         && !dot_git_dir.join("info/sparse-checkout").exists()
@@ -698,13 +698,13 @@ pub(crate) fn sync_git_index_from_pool(
                     let (mut ei, mut di) = (dec.entries.into_iter().peekable(), diff_changes.into_iter().peekable());
                     while let (Some(e), Some((dp, _))) = (ei.peek(), di.peek()) {
                         match e.path.cmp(dp) {
-                            std::cmp::Ordering::Less => {
+                            Ordering::Less => {
                                 let mut kept = ei.next().unwrap();
                                 smudge_racy_entry(&mut kept, old_mtime);
                                 merged.push(kept);
                             }
                             ord => {
-                                if ord == std::cmp::Ordering::Equal {
+                                if ord == Ordering::Equal {
                                     let _ = ei.next();
                                 }
                                 if let (path, Some(leaf)) = di.next().unwrap() {
@@ -718,11 +718,7 @@ pub(crate) fn sync_git_index_from_pool(
                         kept
                     }));
                     merged.extend(di.filter_map(|(p, l)| l.map(|leaf| make_entry(p, leaf))));
-                    if unix_secs(SystemTime::now()) != start_sec {
-                        for e in &mut merged {
-                            smudge_racy_entry(e, start_sec);
-                        }
-                    }
+                    smudge_if_tick_changed(&mut merged, start_sec);
                     if let Some(sha) = write_entries_with_base(dot_git_dir, lock, &merged, dec.shared_base.as_ref())? {
                         note_verified_index(dot_git_dir, sha, &new_oid_hex);
                         return Ok(Some(sha));
@@ -752,7 +748,7 @@ pub(crate) fn sync_git_index_from_pool(
 }
 
 fn freshen_shared_index(path: &Path) {
-    if let Ok(f) = layr_objects::fsutil::open_nofollow(path, true, false)
+    if let Ok(f) = open_nofollow(path, true, false)
         && f.metadata().is_ok_and(|m| m.is_file())
     {
         let _ = f.set_modified(SystemTime::now());
@@ -776,7 +772,7 @@ fn expire_old_shared_indexes(dot_git_dir: &Path, keep_oid: GitOid, custom_expire
             continue;
         }
         let p = ent.path();
-        if fs::symlink_metadata(&p).ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok()).is_some_and(|mt| mt < cutoff) {
+        if p.symlink_metadata().ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok()).is_some_and(|mt| mt < cutoff) {
             let _ = fs::remove_file(p);
         }
     }
@@ -798,7 +794,7 @@ fn write_entries_with_base(
     entries: &[IndexEntry],
     shared_base: Option<&(GitOid, Vec<IndexEntry>)>,
 ) -> Result<Option<[u8; 20]>> {
-    let (split_enabled, _, custom_expire) = crate::git_remotes::inspect_git_index_config(dot_git_dir);
+    let (split_enabled, _, custom_expire) = git_remotes::inspect_git_index_config(dot_git_dir);
     if split_enabled
         && let Some((base_oid, base)) = shared_base
         && base.len() >= SPLIT_MIN_ENTRIES
@@ -807,15 +803,15 @@ fn write_entries_with_base(
         let (mut bi, mut ei) = (base.iter().enumerate().peekable(), entries.iter().peekable());
         while let (Some(&(idx, be)), Some(&e)) = (bi.peek(), ei.peek()) {
             match be.path.cmp(&e.path) {
-                std::cmp::Ordering::Less => {
+                Ordering::Less => {
                     del_bits.push(idx);
                     bi.next();
                 }
-                std::cmp::Ordering::Greater => {
+                Ordering::Greater => {
                     add_entries.push(e.clone());
                     ei.next();
                 }
-                std::cmp::Ordering::Equal => {
+                Ordering::Equal => {
                     if be.mode != e.mode || be.oid != e.oid || be.stat != e.stat || be.stage() != 0 || be.is_intent_to_add() {
                         let mut rep = e.clone();
                         rep.path.clear();
@@ -851,7 +847,7 @@ fn write_entries_with_base(
     if verify_shared_index_file(&shared_path, full_oid) {
         freshen_shared_index(&shared_path);
     } else {
-        layr_objects::fsutil::write_file_atomic(&shared_path, &full_bytes, "sharedindex", None, true)?;
+        write_file_atomic(&shared_path, &full_bytes, "sharedindex", None, true)?;
     }
     let (split_bytes, split_oid) = encode_v2_index(&[], Some((full_oid, &[], &[])));
     lock.commit(&split_bytes)?;
@@ -883,7 +879,7 @@ fn write_tree_locked(
                 && prev.stage() == 0
                 && !prev.is_intent_to_add()
                 && !wt.as_os_str().is_empty()
-                && fs::symlink_metadata(wt.join(rel)).ok().is_some_and(|m| stat_from_meta(&m, leaf.mode) == prev.stat)
+                && wt.join(rel).symlink_metadata().ok().is_some_and(|m| stat_from_meta(&m, leaf.mode) == prev.stat)
             {
                 let mut kept = (*prev).clone();
                 if let Some(om) = old_mtime {
@@ -895,11 +891,7 @@ fn write_tree_locked(
             IndexEntry { path: rel.as_bytes().to_vec(), mode: leaf.mode, oid: leaf.oid, flags: 0, ext_flags: 0, stat }
         })
         .collect();
-    if unix_secs(SystemTime::now()) != start_sec {
-        for e in &mut entries {
-            smudge_racy_entry(e, start_sec);
-        }
-    }
+    smudge_if_tick_changed(&mut entries, start_sec);
     write_entries_with_base(dot_git_dir, lock, &entries, existing.as_ref().and_then(|d| d.shared_base.as_ref()))
 }
 

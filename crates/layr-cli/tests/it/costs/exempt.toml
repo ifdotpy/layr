@@ -3,27 +3,20 @@
 # in `layr-cli/src/main.rs::surface_tests::every_cli_leaf_has_cost_contract_or_exemption`
 # and capped by `MAX_EXEMPT_LEAVES` so exemptions can only shrink.
 [exempt]
-# Visible commands requiring live daemons, external network/peer exchange, or Linux-only node tools:
-"cache fetch-warm" = "Warm cache prefetch requires a remote peer or S3 backend"
+# Visible commands requiring live daemons, long-lived listeners, or Linux-only node tools:
 "cache mount" = "EROFS/ext4 volume mount requires a running Linux layr-node-daemon (covered by cmd_cache_vol unit tests)"
 "cache publish" = "EROFS/ext4 volume publish requires layr-node-daemon/peer (covered by cmd_cache_vol unit tests)"
 "cache unmount" = "EROFS/ext4 volume unmount requires a running layr-node-daemon"
 "daemon restart" = "Long-lived daemon restart lifecycle (covered in scenarios/fs/vfs/daemon_lifecycle.rs)"
 "daemon start" = "Long-lived daemon server process (covered in scenarios/fs/vfs/daemon_lifecycle.rs)"
 "layer grant" = "Multi-peer encrypted layer grant requires paired peer key exchange (covered in layr-core/layr-net tests)"
-"sys update" = "Self-updater fetches GitHub releases over the network"
-"trust grant" = "Multi-peer capability grant requires paired peer identity"
-"trust invite" = "Starts a live LAN pairing listener"
-"trust join" = "Requires a live remote pairing session and one-time code"
-"trust pair" = "Starts a live LAN pairing listener"
+"trust invite" = "Starts a long-lived LAN pairing listener"
+"trust pair" = "Starts a long-lived LAN pairing listener"
 
 # Hidden legacy compatibility subcommands retained for backward compatibility:
 "bisect" = "Hidden legacy bisect command (covered by workflows scenarios)"
 "debug restore" = "Hidden legacy debug restore command requiring layr-node-daemon"
 "merge" = "Hidden legacy merge command (canonical: land)"
 "node freeze" = "Hidden legacy node freeze command requiring layr-node-daemon"
-"peer gc" = "Hidden legacy remote peer admin GC requiring a live peer server"
-"peer prune" = "Hidden legacy remote peer admin prune requiring a live peer server"
-"peer status" = "Hidden legacy remote peer admin status requiring a live peer server"
 "queue add" = "Hidden legacy merge-queue enqueue command (canonical: land --queue)"
 "snapshotter serve" = "Hidden legacy containerd snapshotter daemon"

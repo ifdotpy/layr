@@ -529,23 +529,31 @@ mod tests {
 
         // Verify optional TCP metrics_listen server serves GET /metrics & GET /health (and rejects /v1/mount).
         rt.block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let (addr, handle) = spawn_metrics_server("127.0.0.1:0", state.clone()).await.unwrap();
+            let raw_req = |method: &str, path: &str| {
+                let wire = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+                async move {
+                    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                    s.write_all(wire.as_bytes()).await.unwrap();
+                    let mut buf = Vec::new();
+                    s.read_to_end(&mut buf).await.unwrap();
+                    String::from_utf8(buf).unwrap()
+                }
+            };
+            let m = raw_req("GET", "/metrics").await;
+            assert!(m.starts_with("HTTP/1.1 200"));
+            assert!(m.to_ascii_lowercase().contains(&format!("content-type: {PROMETHEUS_CONTENT_TYPE}")));
+            assert_eq!(m.split_once("\r\n\r\n").unwrap().1, rendered);
 
-            let client = reqwest::Client::new();
-            let resp = client.get(format!("http://{addr}/metrics")).send().await.unwrap();
-            assert_eq!(resp.status(), reqwest::StatusCode::OK);
-            assert_eq!(resp.headers().get("content-type").and_then(|v| v.to_str().ok()), Some(PROMETHEUS_CONTENT_TYPE));
-            let body = resp.text().await.unwrap();
-            assert_eq!(body, rendered);
-
-            let health_resp = client.get(format!("http://{addr}/health")).send().await.unwrap();
-            assert_eq!(health_resp.status(), reqwest::StatusCode::OK);
-            let health_json: NodeHealthResponse = health_resp.json().await.unwrap();
+            let h = raw_req("GET", "/health").await;
+            assert!(h.starts_with("HTTP/1.1 200"));
+            let health_json: NodeHealthResponse = serde_json::from_str(h.split_once("\r\n\r\n").unwrap().1).unwrap();
             assert_eq!(health_json.status, "ok");
             assert_eq!(health_json.hotset_prefetched_chunks, 42);
 
-            let forbidden_resp = client.post(format!("http://{addr}/v1/mount")).send().await.unwrap();
-            assert_eq!(forbidden_resp.status(), reqwest::StatusCode::NOT_FOUND);
+            let f = raw_req("POST", "/v1/mount").await;
+            assert!(f.starts_with("HTTP/1.1 404"));
 
             handle.abort();
         });

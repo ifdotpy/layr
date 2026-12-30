@@ -4,18 +4,21 @@
 //! and the in-process MCP server (`layr_show`, `layr_blame`, `layr_status`, `layr_why`).
 
 use crate::layer::{LayerRouter, MAIN_LAYER};
-use crate::model::{CommitRecord, LineRecord, WriteActivity};
+use crate::model::{CommitRecord, FileChangeKind, LineRecord, WriteActivity};
 use crate::repo::Repo;
 use crate::repo_merge::{GitTreeLeaf, WorkspaceProbe};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use layr_api::{BlameAtRev, BlameRow, FileAtRev, FileEncoding, WhoElseEntry, WhoElseReport, WhoElseSource};
 use layr_objects::{EntryKind, GitObjKind, GitOid, ObjectId, find_git_tree_entry, git_codec::git_tree_entries};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Statement, params};
 use similar::{DiffTag, TextDiff};
+use std::cmp::Ordering;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 pub(crate) type GitStep = Option<(GitOid, u32)>;
 
@@ -39,16 +42,13 @@ fn count_with_finder(hay: &[u8], finder: &memchr::memmem::Finder<'_>) -> usize {
     n
 }
 
-fn git_tree_name_cmp(an: &[u8], am: u32, bn: &[u8], bm: u32) -> std::cmp::Ordering {
+fn git_tree_name_cmp(an: &[u8], am: u32, bn: &[u8], bm: u32) -> Ordering {
     let n = an.len().min(bn.len());
-    match an[..n].cmp(&bn[..n]) {
-        std::cmp::Ordering::Equal => {
-            let ca = an.get(n).copied().or_else(|| (am == 0o040000).then_some(b'/')).unwrap_or(0);
-            let cb = bn.get(n).copied().or_else(|| (bm == 0o040000).then_some(b'/')).unwrap_or(0);
-            ca.cmp(&cb)
-        }
-        o => o,
-    }
+    an[..n].cmp(&bn[..n]).then_with(|| {
+        let ca = an.get(n).copied().or_else(|| (am == 0o040000).then_some(b'/')).unwrap_or(0);
+        let cb = bn.get(n).copied().or_else(|| (bm == 0o040000).then_some(b'/')).unwrap_or(0);
+        ca.cmp(&cb)
+    })
 }
 type StepCache<'a> = HashMap<(GitOid, &'a str), GitStep>;
 
@@ -100,7 +100,7 @@ impl CommitGraph {
         id
     }
 
-    fn parents(&mut self, stmt: &mut rusqlite::Statement, id: usize) -> Result<&[usize]> {
+    fn parents(&mut self, stmt: &mut Statement, id: usize) -> Result<&[usize]> {
         if self.nodes[id].parents.is_none() {
             let raw: Option<String> = stmt.query_row([self.nodes[id].oid.as_ref()], |r| r.get(0)).optional()?;
             let parents: Vec<String> = serde_json::from_str(raw.as_deref().unwrap_or("[]"))?;
@@ -116,7 +116,7 @@ impl CommitGraph {
     /// and `{m_0..m_{min_idx-1}}` are exclusively reachable from `main`.
     fn try_linear_main_fast_path(
         &mut self,
-        stmt: &mut rusqlite::Statement,
+        stmt: &mut Statement,
         head_id: usize,
         main_id: usize,
         max_steps: usize,
@@ -124,7 +124,7 @@ impl CommitGraph {
         let mut chain_idx: HashMap<usize, usize> = HashMap::from([(main_id, 0)]);
         let (mut chain_tail, mut chain_can_extend) = (main_id, true);
         let extend_once = |g: &mut Self,
-                           stmt: &mut rusqlite::Statement,
+                           stmt: &mut Statement,
                            idx: &mut HashMap<usize, usize>,
                            tail: &mut usize,
                            open: &mut bool|
@@ -194,13 +194,7 @@ impl CommitGraph {
         }
     }
 
-    fn mark_ancestors(
-        &mut self,
-        stmt: &mut rusqlite::Statement,
-        start: usize,
-        bit: u8,
-        marks: &mut Vec<u8>,
-    ) -> Result<Vec<usize>> {
+    fn mark_ancestors(&mut self, stmt: &mut Statement, start: usize, bit: u8, marks: &mut Vec<u8>) -> Result<Vec<usize>> {
         let mut queue = VecDeque::from([start]);
         let mut order = Vec::new();
         while let Some(id) = queue.pop_front() {
@@ -220,7 +214,7 @@ impl CommitGraph {
 
     /// Exact Git-compatible symmetric commit count (`git rev-list --left-right --count main...head`)
     /// plus up to 3 commits exclusively reachable from `head` (strictly O(V+E), skew-proof).
-    fn ahead_behind(&mut self, conn: &rusqlite::Connection, head: &str, main: &str) -> Result<(usize, usize, Vec<Arc<str>>)> {
+    fn ahead_behind(&mut self, conn: &Connection, head: &str, main: &str) -> Result<(usize, usize, Vec<Arc<str>>)> {
         let (head_id, main_id) = (self.id(head), self.id(main));
         if head_id == main_id {
             return Ok((0, 0, Vec::new()));
@@ -240,7 +234,7 @@ impl CommitGraph {
         Ok((ahead, behind, top))
     }
 
-    fn merge_base(&mut self, conn: &rusqlite::Connection, a: &str, b: &str) -> Result<Option<String>> {
+    fn merge_base(&mut self, conn: &Connection, a: &str, b: &str) -> Result<Option<String>> {
         let mut stmt = conn.prepare_cached(Self::PARENTS)?;
         let mut queue = VecDeque::from([(self.id(a), 1), (self.id(b), 2)]);
         let mut seen = Vec::new();
@@ -294,7 +288,7 @@ impl CommitGraph {
 /// One read view for a status request. All caches are scoped to this main tip.
 struct LineQuery<'a> {
     repo: &'a Repo,
-    conn: rusqlite::Connection,
+    conn: Connection,
     main: Option<String>,
     graph: CommitGraph,
     bases: HashMap<String, String>,
@@ -345,7 +339,7 @@ impl<'a> LineQuery<'a> {
             self.trees.insert(oid.to_owned(), GitOid::from_hex(&tree)?);
         }
         walk_git_path(self.trees[oid], path, |dir, part| {
-            if let std::collections::hash_map::Entry::Vacant(slot) = self.dirs.entry(dir) {
+            if let Entry::Vacant(slot) = self.dirs.entry(dir) {
                 let (kind, raw) = self.repo.pool.get_git_object(&dir)?;
                 if kind != GitObjKind::Tree {
                     bail!("expected Git tree {dir}");
@@ -502,35 +496,17 @@ impl RawFileAtRev {
 /// Parse trailing Git-style `^`, `^N`, or `~N` parent suffixes (e.g. `HEAD~2`, `abc123^`, `main^~1`).
 /// Picks the rightmost operator so chained suffixes walk recursively from right to left.
 pub(crate) fn split_parent_suffix(rev: &str) -> Option<(&str, Vec<usize>)> {
-    let tilde = rev.rfind('~');
-    let caret = rev.rfind('^');
-    match (tilde, caret) {
-        (Some(t), c) if c.is_none_or(|ci| t > ci) => {
-            let (base, rest) = rev.split_at(t);
-            if base.is_empty() {
-                return None;
-            }
-            let count_str = &rest[1..];
-            let count: usize = if count_str.is_empty() { 1 } else { count_str.parse().ok()? };
-            if count > 0 && count <= 10_000 {
-                return Some((base, vec![0; count]));
-            }
-            None
-        }
-        (_, Some(c)) => {
-            let (base, rest) = rev.split_at(c);
-            if base.is_empty() {
-                return None;
-            }
-            let idx_str = &rest[1..];
-            let idx: usize = if idx_str.is_empty() { 1 } else { idx_str.parse().ok()? };
-            if idx >= 1 {
-                return Some((base, vec![idx - 1]));
-            }
-            None
-        }
-        _ => None,
+    let (pos, is_tilde) = match (rev.rfind('~'), rev.rfind('^')) {
+        (Some(t), c) if c.is_none_or(|ci| t > ci) => (t, true),
+        (_, Some(c)) => (c, false),
+        _ => return None,
+    };
+    let (base, rest) = rev.split_at(pos);
+    if base.is_empty() {
+        return None;
     }
+    let n: usize = if rest.len() == 1 { 1 } else { rest[1..].parse().ok()? };
+    if is_tilde { (n > 0 && n <= 10_000).then(|| (base, vec![0; n])) } else { (n >= 1).then(|| (base, vec![n - 1])) }
 }
 
 /// Normalize a user-supplied repo-relative path (strips leading `./` or `/`, converts `\`, rejects `..`).
@@ -717,12 +693,12 @@ impl Repo {
 }
 
 pub(crate) struct ShardedBlobCounts {
-    shards: [std::sync::Mutex<HashMap<GitOid, usize>>; 16],
+    shards: [Mutex<HashMap<GitOid, usize>>; 16],
 }
 
 impl Default for ShardedBlobCounts {
     fn default() -> Self {
-        Self { shards: std::array::from_fn(|_| std::sync::Mutex::new(HashMap::new())) }
+        Self { shards: std::array::from_fn(|_| Mutex::new(HashMap::new())) }
     }
 }
 
@@ -850,25 +826,18 @@ impl Repo {
         };
         let is_dir = |e: GitStep| matches!(e, Some((_, 0o040000)));
         if !is_dir(cur) && !is_dir(old) {
-            let cn = match cur.filter(|&(_, m)| m != 0o160000) {
-                Some((id, _)) => count_blob(id)?,
-                None => 0,
+            let mut count_opt = |e: GitStep| match e.filter(|&(_, m)| m != 0o160000) {
+                Some((id, _)) => count_blob(id),
+                None => Ok(0),
             };
-            let on = match old.filter(|&(_, m)| m != 0o160000) {
-                Some((id, _)) => count_blob(id)?,
-                None => 0,
-            };
-            return Ok(cn != on);
+            return Ok(count_opt(cur)? != count_opt(old)?);
         }
-        if let Some((id, _)) = cur.filter(|&(_, m)| m != 0o040000 && m != 0o160000)
-            && count_blob(id)? > 0
-        {
-            return Ok(true);
-        }
-        if let Some((id, _)) = old.filter(|&(_, m)| m != 0o040000 && m != 0o160000)
-            && count_blob(id)? > 0
-        {
-            return Ok(true);
+        for e in [cur, old] {
+            if let Some((id, _)) = e.filter(|&(_, m)| m != 0o040000 && m != 0o160000)
+                && count_blob(id)? > 0
+            {
+                return Ok(true);
+            }
         }
         let load_raw = |e: GitStep| -> Result<Option<Vec<u8>>> {
             let Some((id, _)) = e.filter(|&(_, m)| m == 0o040000) else {
@@ -880,10 +849,11 @@ impl Repo {
             }
             Ok(Some(raw))
         };
-        fn parse_entries(raw: &[u8]) -> Result<Vec<(&[u8], GitOid, u32)>> {
+        fn parse_entries(raw: Option<&[u8]>) -> Result<Vec<(&[u8], GitOid, u32)>> {
+            let Some(raw) = raw else { return Ok(Vec::new()) };
             let mut out = Vec::new();
             let mut sorted = true;
-            for entry in layr_objects::git_tree_entries(raw) {
+            for entry in git_tree_entries(raw) {
                 let (name, oid, mode) = entry?;
                 if sorted
                     && let Some(&(pn, _, pm)) = out.last()
@@ -899,51 +869,27 @@ impl Repo {
             Ok(out)
         }
         let (craw, oraw) = (load_raw(cur)?, load_raw(old)?);
-        let cm = match craw.as_deref() {
-            Some(r) => parse_entries(r)?,
-            None => Vec::new(),
-        };
-        let om = match oraw.as_deref() {
-            Some(r) => parse_entries(r)?,
-            None => Vec::new(),
-        };
+        let (cm, om) = (parse_entries(craw.as_deref())?, parse_entries(oraw.as_deref())?);
         let (mut i, mut j) = (0, 0);
         while i < cm.len() || j < om.len() {
-            match (cm.get(i), om.get(j)) {
-                (Some(&(cn, cid, cmod)), Some(&(on, oid, omod))) => match git_tree_name_cmp(cn, cmod, on, omod) {
-                    std::cmp::Ordering::Equal => {
-                        if self.git_entry_pickaxe_diff(Some((cid, cmod)), Some((oid, omod)), finder, cache, shared)? {
-                            return Ok(true);
-                        }
-                        i += 1;
-                        j += 1;
-                    }
-                    std::cmp::Ordering::Less => {
-                        if self.git_entry_pickaxe_diff(Some((cid, cmod)), None, finder, cache, shared)? {
-                            return Ok(true);
-                        }
-                        i += 1;
-                    }
-                    std::cmp::Ordering::Greater => {
-                        if self.git_entry_pickaxe_diff(None, Some((oid, omod)), finder, cache, shared)? {
-                            return Ok(true);
-                        }
-                        j += 1;
-                    }
-                },
-                (Some(&(_, cid, cmod)), None) => {
-                    if self.git_entry_pickaxe_diff(Some((cid, cmod)), None, finder, cache, shared)? {
-                        return Ok(true);
-                    }
-                    i += 1;
-                }
-                (None, Some(&(_, oid, omod))) => {
-                    if self.git_entry_pickaxe_diff(None, Some((oid, omod)), finder, cache, shared)? {
-                        return Ok(true);
-                    }
-                    j += 1;
-                }
+            let ord = match (cm.get(i), om.get(j)) {
+                (Some(c), Some(o)) => git_tree_name_cmp(c.0, c.2, o.0, o.2),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
                 (None, None) => break,
+            };
+            let c_arg = (!ord.is_gt()).then(|| {
+                let x = cm[i];
+                i += 1;
+                (x.1, x.2)
+            });
+            let o_arg = (!ord.is_lt()).then(|| {
+                let x = om[j];
+                j += 1;
+                (x.1, x.2)
+            });
+            if self.git_entry_pickaxe_diff(c_arg, o_arg, finder, cache, shared)? {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -1021,20 +967,20 @@ impl Repo {
         }
     }
 
+    fn read_private_tree(&self, layer: &str, tree_id: &str) -> Result<(Option<layr_objects::LayerKey>, layr_objects::Tree)> {
+        let key = self.layer_keys()?.remove(layer);
+        let plain = self.get_private_object_any_key(layer, "tree", &ObjectId::from_hex(tree_id)?, key.as_ref())?;
+        Ok((key, serde_json::from_slice(&plain)?))
+    }
+
     fn has_private_dir(&self, layer: &str, tree_id: &str, dir: &str) -> Result<bool> {
-        let keys = self.layer_keys()?;
-        let plain = self.get_private_object_any_key(layer, "tree", &ObjectId::from_hex(tree_id)?, keys.get(layer))?;
-        let tree: layr_objects::Tree = serde_json::from_slice(&plain)?;
+        let (_, tree) = self.read_private_tree(layer, tree_id)?;
         let prefix = format!("{dir}/");
         Ok(tree.entries.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix)))
     }
 
     fn read_private_file(&self, layer: &str, tree_id: &str, norm: &str) -> Result<Option<(Vec<u8>, u32)>> {
-        let keys = self.layer_keys()?;
-        let key = keys.get(layer);
-        let tree_id = ObjectId::from_hex(tree_id)?;
-        let plain = self.get_private_object_any_key(layer, "tree", &tree_id, key)?;
-        let tree: layr_objects::Tree = serde_json::from_slice(&plain)?;
+        let (key, tree) = self.read_private_tree(layer, tree_id)?;
         let Some(entry) = tree.entries.get(norm) else {
             return Ok(None);
         };
@@ -1043,7 +989,7 @@ impl Repo {
             return Ok(Some((target.into_bytes(), 0o120000)));
         }
         let obj_id = entry.object_id.ok_or_else(|| anyhow!("encrypted tree entry '{norm}' has no object_id"))?;
-        let bytes = self.get_private_object_any_key(layer, "blob", &obj_id, key)?;
+        let bytes = self.get_private_object_any_key(layer, "blob", &obj_id, key.as_ref())?;
         let mode = if entry.kind == EntryKind::Executable || (entry.mode & 0o111) != 0 { 0o100755 } else { 0o100644 };
         Ok(Some((bytes, mode)))
     }
@@ -1051,7 +997,7 @@ impl Repo {
     /// Read exact file bytes at a resolved commit OID.
     pub fn read_file_at(&self, oid: &str, rel_path: &str) -> Result<RawFileAtRev> {
         let norm = normalize_repo_path(rel_path)?;
-        let commit = self.get_commit(oid)?.ok_or_else(|| anyhow!("commit '{oid}' not found"))?;
+        let commit = self.require_commit(oid)?;
         let (bytes, mode) = self
             .read_file_in_commit(&commit, &norm)?
             .ok_or_else(|| anyhow!("path '{norm}' not found at commit {}", commit.oid))?;
@@ -1075,10 +1021,10 @@ impl Repo {
         oid: &str,
         rel_path: &str,
         range: Option<(usize, usize)>,
-        deadline: Option<std::time::Instant>,
+        deadline: Option<Instant>,
     ) -> Result<BlameAtRev> {
         let check_deadline = || -> Result<()> {
-            if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+            if deadline.is_some_and(|end| Instant::now() >= end) {
                 bail!("history lookup timed out");
             }
             Ok(())
@@ -1465,7 +1411,7 @@ impl Repo {
         &self,
         commit: &CommitRecord,
         base_oid: Option<&str>,
-    ) -> Result<Option<Vec<(crate::FileChangeKind, String)>>> {
+    ) -> Result<Option<Vec<(FileChangeKind, String)>>> {
         let base = match base_oid {
             Some(oid) => match self.get_commit(oid)? {
                 Some(pc) => Some(pc),
@@ -1487,7 +1433,7 @@ impl Repo {
         &self,
         ca: Option<&CommitRecord>,
         cb: &CommitRecord,
-    ) -> Result<Option<Vec<(crate::FileChangeKind, String)>>> {
+    ) -> Result<Option<Vec<(FileChangeKind, String)>>> {
         let mut changed = Vec::new();
         let both_git = self.layer_uses_git_objects(&cb.layer) && ca.is_none_or(|c| self.layer_uses_git_objects(&c.layer));
         if both_git {
@@ -1503,9 +1449,9 @@ impl Repo {
             };
             self.diff_git_tree_entries(b"", ta, Some(tb), &mut |path, a, b| {
                 let kind = match (a, b) {
-                    (None, Some(_)) => crate::FileChangeKind::Added,
-                    (Some(_), None) => crate::FileChangeKind::Deleted,
-                    _ => crate::FileChangeKind::Modified,
+                    (None, Some(_)) => FileChangeKind::Added,
+                    (Some(_), None) => FileChangeKind::Deleted,
+                    _ => FileChangeKind::Modified,
                 };
                 changed.push((kind, String::from_utf8(path)?));
                 Ok(())
@@ -1518,16 +1464,16 @@ impl Repo {
             let fb = self.read_commit_files(cb)?;
             for (p, b) in &fb {
                 match fa.get(p) {
-                    None => changed.push((crate::FileChangeKind::Added, p.clone())),
+                    None => changed.push((FileChangeKind::Added, p.clone())),
                     Some(a) if a.bytes != b.bytes || a.mode != b.mode || a.symlink != b.symlink => {
-                        changed.push((crate::FileChangeKind::Modified, p.clone()))
+                        changed.push((FileChangeKind::Modified, p.clone()))
                     }
                     _ => {}
                 }
             }
             for p in fa.keys() {
                 if !fb.contains_key(p) {
-                    changed.push((crate::FileChangeKind::Deleted, p.clone()));
+                    changed.push((FileChangeKind::Deleted, p.clone()));
                 }
             }
         }

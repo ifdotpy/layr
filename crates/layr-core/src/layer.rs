@@ -1,13 +1,18 @@
 //! Stacked `Layer` path routing and key management (ADR-0003).
 
-use crate::config::LocalPeerConfig;
-use crate::model::{LayerRecord, LayerVisibility, now_unix};
-use crate::repo::Repo;
+use crate::config::{LocalPeerConfig, RepoConfig};
+use crate::model::{FileChangeKind, LayerRecord, LayerVisibility, LineRecord, now_unix};
+use crate::repo::{MAIN_REF, Repo, push_unique};
+use crate::short_oid;
 use anyhow::{Result, anyhow, bail};
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use layr_objects::{GitOid, LayerKey, ObjectId, Tree, unwrap_layer_key, wrap_layer_key};
-use rusqlite::{OptionalExtension, params};
-use std::collections::BTreeMap;
+use layr_objects::{
+    GitObjKind, GitOid, LayerKey, ObjectId, Tree, WrappedLayerKey,
+    fsutil::{lstat_opt, write_file_atomic},
+    unwrap_layer_key, wrap_layer_key,
+};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -98,13 +103,7 @@ pub fn unlock_peer_layers(layers: &[LayerRecord], local_peer: &LocalPeerConfig) 
 
 impl Repo {
     /// Sign `wk` with the local peer's Ed25519 key over `(project, layer, kid, paths)`.
-    pub fn sign_layer_wrap(
-        &self,
-        wk: &mut layr_objects::WrappedLayerKey,
-        layer_name: &str,
-        kid: &str,
-        paths: &[String],
-    ) -> Result<()> {
+    pub fn sign_layer_wrap(&self, wk: &mut WrappedLayerKey, layer_name: &str, kid: &str, paths: &[String]) -> Result<()> {
         let payload = wk.rotation_signature_payload(&self.project, layer_name, kid, paths);
         wk.signer_peer_id = Some(self.global_cfg.peer.id.clone());
         wk.signature_b64 = Some(self.global_cfg.peer.sign_bytes(payload.as_bytes())?);
@@ -140,12 +139,7 @@ impl Repo {
 
     /// Re-sign any `WrappedLayerKey` entries previously signed by the local peer when `paths`
     /// change locally via `layr.toml` so S3/peer sync signatures stay valid across path updates.
-    pub(crate) fn resign_local_wrapped_keys_tx(
-        &self,
-        tx: &rusqlite::Connection,
-        layer_name: &str,
-        new_paths: &[String],
-    ) -> Result<()> {
+    pub(crate) fn resign_local_wrapped_keys_tx(&self, tx: &Connection, layer_name: &str, new_paths: &[String]) -> Result<()> {
         let row: Option<(Option<String>, String)> = tx
             .query_row("SELECT key_id, wrapped_keys_json FROM layers WHERE name = ?1", params![layer_name], |r| {
                 Ok((r.get(0)?, r.get(1)?))
@@ -154,7 +148,7 @@ impl Repo {
         let Some((Some(kid), wk_json)) = row else {
             return Ok(());
         };
-        let mut wks: Vec<layr_objects::WrappedLayerKey> = serde_json::from_str(&wk_json).unwrap_or_default();
+        let mut wks: Vec<WrappedLayerKey> = serde_json::from_str(&wk_json).unwrap_or_default();
         let mut changed = false;
         for wk in &mut wks {
             if wk.signer_peer_id.as_deref() == Some(self.global_cfg.peer.id.as_str()) {
@@ -193,13 +187,7 @@ impl Repo {
         if !history.iter().any(|k| k == &key_b64) {
             history.push(key_b64);
         }
-        layr_objects::fsutil::write_file_atomic(
-            &history_path,
-            &serde_json::to_vec_pretty(&history)?,
-            "keyhist",
-            Some(0o600),
-            false,
-        )?;
+        write_file_atomic(&history_path, &serde_json::to_vec_pretty(&history)?, "keyhist", Some(0o600), false)?;
         Ok((history_path, history.len()))
     }
 
@@ -262,7 +250,7 @@ impl Repo {
     /// entries cannot poison future rotations, and only updates existing `key_id` / peer
     /// `wrapped_keys` when cryptographically authenticated (`allow_key_update`).
     pub fn merge_wire_layer_tx(
-        tx: &rusqlite::Transaction<'_>,
+        tx: &Transaction<'_>,
         layer: &LayerRecord,
         allow_key_update: bool,
         replace_all_keys: bool,
@@ -291,13 +279,10 @@ impl Repo {
                 );
             }
             let same_kid = ex_key_id.is_some() && ex_key_id == layer.key_id;
-            let merged_keys: Vec<layr_objects::WrappedLayerKey> = if allow_key_update
-                && replace_all_keys
-                && !layer.wrapped_keys.is_empty()
-            {
+            let merged_keys: Vec<WrappedLayerKey> = if allow_key_update && replace_all_keys && !layer.wrapped_keys.is_empty() {
                 layer.wrapped_keys.clone()
             } else {
-                let mut cur: Vec<layr_objects::WrappedLayerKey> = serde_json::from_str(&ex_wk_json).unwrap_or_default();
+                let mut cur: Vec<WrappedLayerKey> = serde_json::from_str(&ex_wk_json).unwrap_or_default();
                 for wk in &layer.wrapped_keys {
                     if allow_key_update {
                         cur.retain(|x| x.peer_id != wk.peer_id);
@@ -358,7 +343,7 @@ impl Repo {
         self.get_commit(oid).ok().flatten().is_some_and(|c| self.read_commit_files(&c).is_ok())
     }
 
-    pub(crate) fn overlay_config_layers(&self, db_layers: &[LayerRecord], cfg: &crate::config::RepoConfig) -> Vec<LayerRecord> {
+    pub(crate) fn overlay_config_layers(&self, db_layers: &[LayerRecord], cfg: &RepoConfig) -> Vec<LayerRecord> {
         let mut layers = db_layers.to_vec();
         for (name, decl) in &cfg.layers {
             if name == MAIN_LAYER || decl.paths.is_empty() {
@@ -381,37 +366,13 @@ impl Repo {
             }
             if let Some(ex) = layers.iter_mut().find(|l| l.name == *name) {
                 match (ex.visibility.is_encrypted(), vis.is_encrypted()) {
-                    (true, true) => {
-                        for p in &decl.paths {
-                            if !ex.paths.contains(p) {
-                                ex.paths.push(p.clone());
-                            }
-                        }
-                    }
-                    (false, true) => {
-                        *ex = LayerRecord {
-                            name: name.clone(),
-                            visibility: vis,
-                            key_id: None,
-                            wrapped_keys: Vec::new(),
-                            paths: decl.paths.clone(),
-                            remote_url: None,
-                            created_at: 0,
-                        }
-                    }
+                    (true, true) => push_unique(&mut ex.paths, decl.paths.iter().cloned()),
+                    (false, true) => *ex = synthetic_layer(name.clone(), vis, decl.paths.clone(), None),
                     (false, false) if ex.visibility == vis => ex.paths = decl.paths.clone(),
                     _ => {}
                 }
             } else {
-                layers.push(LayerRecord {
-                    name: name.clone(),
-                    visibility: vis,
-                    key_id: None,
-                    wrapped_keys: Vec::new(),
-                    paths: decl.paths.clone(),
-                    remote_url: None,
-                    created_at: 0,
-                });
+                layers.push(synthetic_layer(name.clone(), vis, decl.paths.clone(), None));
             }
         }
         layers
@@ -423,8 +384,8 @@ impl Repo {
         &self,
         main_oid: Option<String>,
         include_private: bool,
-    ) -> Result<std::collections::BTreeMap<String, String>> {
-        let mut layer_heads = std::collections::BTreeMap::new();
+    ) -> Result<BTreeMap<String, String>> {
+        let mut layer_heads = BTreeMap::new();
         if let Some(oid) = main_oid {
             layer_heads.insert(MAIN_LAYER.to_string(), oid);
         }
@@ -446,8 +407,9 @@ impl Repo {
     }
 
     fn resolve_committed_layr_toml(&self, root_tree: &GitOid, commit_oid: &str) -> Result<CommittedToml> {
+        let short = short_oid(commit_oid);
         let mut tree_stack = vec![*root_tree];
-        let mut remaining = std::collections::VecDeque::from(["layr.toml".to_string()]);
+        let mut remaining = VecDeque::from(["layr.toml".to_string()]);
         let mut hops = 0..8usize;
         let mut followed_link = false;
         while let Some(comp) = remaining.pop_front() {
@@ -463,36 +425,27 @@ impl Repo {
             }
             let cur_tree = *tree_stack.last().expect("root tree");
             let (kind, raw) = self.pool.get_git_object(&cur_tree)?;
-            if kind != layr_objects::GitObjKind::Tree {
+            if kind != GitObjKind::Tree {
                 bail!("expected git tree at {}, got {kind:?}", cur_tree.to_hex());
             }
             let Some((oid, mode)) = layr_objects::find_git_tree_entry(&raw, &comp)? else {
                 return Ok(if !followed_link {
                     CommittedToml::Absent
                 } else {
-                    CommittedToml::Malformed(format!(
-                        "dangling committed layr.toml symlink component '{comp}' at {}",
-                        crate::short_oid(commit_oid)
-                    ))
+                    CommittedToml::Malformed(format!("dangling committed layr.toml symlink component '{comp}' at {short}"))
                 });
             };
             if mode == 0o120000 {
                 followed_link = true;
                 if hops.next().is_none() {
-                    return Ok(CommittedToml::Malformed(format!(
-                        "committed layr.toml symlink loop at {}",
-                        crate::short_oid(commit_oid)
-                    )));
+                    return Ok(CommittedToml::Malformed(format!("committed layr.toml symlink loop at {short}")));
                 }
                 let (bkind, link_bytes) = self.pool.get_git_object(&oid)?;
-                if bkind != layr_objects::GitObjKind::Blob {
-                    bail!("expected git blob for layr.toml symlink at {}", crate::short_oid(commit_oid));
+                if bkind != GitObjKind::Blob {
+                    bail!("expected git blob for layr.toml symlink at {short}");
                 }
                 let Ok(target) = std::str::from_utf8(&link_bytes) else {
-                    return Ok(CommittedToml::Malformed(format!(
-                        "committed layr.toml symlink at {} is not valid UTF-8",
-                        crate::short_oid(commit_oid)
-                    )));
+                    return Ok(CommittedToml::Malformed(format!("committed layr.toml symlink at {short} is not valid UTF-8")));
                 };
                 if target.starts_with('/') || target.is_empty() {
                     return Ok(CommittedToml::Absent);
@@ -514,8 +467,7 @@ impl Repo {
                 tree_stack.push(oid);
             } else {
                 return Ok(CommittedToml::Malformed(format!(
-                    "non-directory committed layr.toml symlink component '{comp}' at {}",
-                    crate::short_oid(commit_oid)
+                    "non-directory committed layr.toml symlink component '{comp}' at {short}"
                 )));
             }
         }
@@ -526,36 +478,34 @@ impl Repo {
     /// / DB errors always propagate; `tolerate_parse_err` returns `Ok(None)` on malformed committed TOML.
     pub(crate) fn load_committed_tracked_config_opt(
         &self,
-        conn: &rusqlite::Connection,
+        conn: &Connection,
         commit_oid: &str,
         tolerate_parse_err: bool,
-    ) -> Result<Option<crate::config::RepoConfig>> {
+    ) -> Result<Option<RepoConfig>> {
+        let short = short_oid(commit_oid);
         let tree_oid = match conn
             .query_row("SELECT tree_id FROM commits WHERE oid = ?1", params![commit_oid], |r| r.get::<_, String>(0))
             .optional()?
         {
             Some(tid) => GitOid::from_hex(&tid)?,
             None => match self.pool.get_git_object(&GitOid::from_hex(commit_oid)?) {
-                Ok((layr_objects::GitObjKind::Commit, raw)) => layr_objects::decode_git_commit(&raw)?.tree,
-                _ => bail!("commit '{}' not found while loading layr.toml", crate::short_oid(commit_oid)),
+                Ok((GitObjKind::Commit, raw)) => layr_objects::decode_git_commit(&raw)?.tree,
+                _ => bail!("commit '{short}' not found while loading layr.toml"),
             },
         };
         let blob_oid = match self.resolve_committed_layr_toml(&tree_oid, commit_oid)? {
-            CommittedToml::Absent => return Ok(Some(crate::config::RepoConfig::default())),
+            CommittedToml::Absent => return Ok(Some(RepoConfig::default())),
             CommittedToml::Malformed(_) if tolerate_parse_err => return Ok(None),
             CommittedToml::Malformed(msg) => bail!("{msg}"),
             CommittedToml::Blob(oid) => oid,
         };
         let (bkind, bytes) = self.pool.get_git_object(&blob_oid)?;
-        if bkind != layr_objects::GitObjKind::Blob {
-            bail!("expected git blob for layr.toml at {}", crate::short_oid(commit_oid));
+        if bkind != GitObjKind::Blob {
+            bail!("expected git blob for layr.toml at {short}");
         }
         let parsed = std::str::from_utf8(&bytes)
-            .map_err(|e| anyhow!("layr.toml at {} is not valid UTF-8: {e}", crate::short_oid(commit_oid)))
-            .and_then(|s| {
-                crate::config::RepoConfig::parse(s)
-                    .map_err(|e| anyhow!("parse layr.toml at {}: {e}", crate::short_oid(commit_oid)))
-            });
+            .map_err(|e| anyhow!("layr.toml at {short} is not valid UTF-8: {e}"))
+            .and_then(|s| RepoConfig::parse(s).map_err(|e| anyhow!("parse layr.toml at {short}: {e}")));
         match parsed {
             Ok(c) => Ok(Some(c)),
             Err(_) if tolerate_parse_err => Ok(None),
@@ -577,18 +527,14 @@ impl Repo {
 
     pub(crate) fn committed_layers_at_mode_conn(
         &self,
-        conn: &rusqlite::Connection,
+        conn: &Connection,
         commit_oid: Option<&str>,
         tolerate_parse_err: bool,
     ) -> Result<Vec<LayerRecord>> {
         let db_layers = Self::list_layers_conn(conn)?;
         let oid = match commit_oid {
             Some(o) => Some(o.to_string()),
-            None => conn
-                .query_row("SELECT target_oid FROM refs WHERE layer = 'main' AND name = 'refs/heads/main'", [], |r| {
-                    r.get::<_, String>(0)
-                })
-                .optional()?,
+            None => Self::ref_state_conn(conn, MAIN_LAYER, MAIN_REF)?.map(|(o, _)| o),
         };
         let mut cfg = match oid {
             Some(ref o) => {
@@ -601,7 +547,7 @@ impl Repo {
                 }
                 self.load_committed_tracked_config_opt(conn, o, tolerate_parse_err)?.unwrap_or_default()
             }
-            None => crate::config::RepoConfig::default(),
+            None => RepoConfig::default(),
         };
         self.merge_project_local_config(&mut cfg)?;
         Ok(self.overlay_config_layers(&db_layers, &cfg))
@@ -623,16 +569,8 @@ impl Repo {
         for l in extra {
             if let Some(ex) = base.iter_mut().find(|e| e.name == l.name) {
                 match (ex.visibility.is_encrypted(), l.visibility.is_encrypted()) {
-                    (true, true) => {
-                        for p in l.paths {
-                            if !ex.paths.contains(&p) {
-                                ex.paths.push(p);
-                            }
-                        }
-                    }
-                    (false, true) => {
-                        *ex = l;
-                    }
+                    (true, true) => push_unique(&mut ex.paths, l.paths),
+                    (false, true) => *ex = l,
                     _ => {}
                 }
             } else {
@@ -642,8 +580,8 @@ impl Repo {
     }
 
     fn verify_tracked_encrypted_declarations_preserved(
-        old_cfg: &crate::config::RepoConfig,
-        new_cfg: &crate::config::RepoConfig,
+        old_cfg: &RepoConfig,
+        new_cfg: &RepoConfig,
         fallback_vis: &[LayerRecord],
     ) -> Result<()> {
         for (tname, tdecl) in &old_cfg.layers {
@@ -663,11 +601,7 @@ impl Repo {
             if let Some(wvis) = resolve_decl_vis(&wdecl.visibility, Some(&tvis))
                 && wvis != tvis
             {
-                bail!(
-                    "cannot change existing layer '{tname}' visibility from '{}' to '{}' without migrating history",
-                    tvis.as_str(),
-                    wvis.as_str()
-                );
+                return Err(vis_change_err(tname, &tvis, &wvis));
             }
             if !tdecl.paths.iter().all(|p| wdecl.paths.contains(p)) {
                 bail!("refusing layer routing change that narrows encrypted layer '{tname}' patterns in tracked layr.toml");
@@ -687,7 +621,7 @@ impl Repo {
     /// Authoritative effective layers for an in-flight (possibly unregistered) `LineRecord`.
     /// Includes the line's explicit `main` commit head even before the line is inserted into SQLite,
     /// and fails closed if a workspace or project `layr.toml` exists but cannot be parsed.
-    pub(crate) fn effective_layers_for_record(&self, line: &crate::model::LineRecord) -> Result<Vec<LayerRecord>> {
+    pub(crate) fn effective_layers_for_record(&self, line: &LineRecord) -> Result<Vec<LayerRecord>> {
         self.effective_layers_with_head(Path::new(&line.path), line.layer_heads.get(MAIN_LAYER).map(String::as_str), true)
     }
 
@@ -699,7 +633,7 @@ impl Repo {
         if strict_cfg {
             for dir in [root, self.project_dir.as_path()] {
                 let p = dir.join("layr.toml");
-                if layr_objects::fsutil::lstat_opt(&p).map_err(|e| anyhow!("read layr.toml at {}: {e}", p.display()))?.is_some()
+                if lstat_opt(&p).map_err(|e| anyhow!("read layr.toml at {}: {e}", p.display()))?.is_some()
                     && !fs::metadata(&p).map_err(|e| anyhow!("read layr.toml at {}: {e}", p.display()))?.is_file()
                 {
                     bail!("unreadable layr.toml at {}", p.display());
@@ -722,7 +656,7 @@ impl Repo {
 
     pub fn verify_main_commit_routing_safe_conn(
         &self,
-        conn: &rusqlite::Connection,
+        conn: &Connection,
         old_main_head: Option<&str>,
         candidate_main_oid: &str,
     ) -> Result<()> {
@@ -731,7 +665,7 @@ impl Repo {
 
     pub fn verify_main_commit_routing_and_sync_tx(
         &self,
-        tx: &rusqlite::Connection,
+        tx: &Connection,
         old_main_head: Option<&str>,
         candidate_main_oid: &str,
         sync_global: bool,
@@ -753,7 +687,7 @@ impl Repo {
 
     fn verify_main_commit_routing_inner(
         &self,
-        conn: &rusqlite::Connection,
+        conn: &Connection,
         old_main_head: Option<&str>,
         candidate_main_oid: &str,
         sync_global: bool,
@@ -761,28 +695,23 @@ impl Repo {
     ) -> Result<Vec<LayerSyncOp>> {
         let old_layers = self.committed_layers_at_mode_conn(conn, old_main_head, true)?;
         let old_router = LayerRouter::from_layers(&old_layers)?;
-        let enc_names: std::collections::HashSet<&str> =
+        let enc_names: HashSet<&str> =
             old_layers.iter().filter(|l| l.visibility.is_encrypted()).map(|l| l.name.as_str()).collect();
         if !enc_names.is_empty() {
-            let main_ref_oid: Option<String> = conn
-                .query_row("SELECT target_oid FROM refs WHERE layer = 'main' AND name = 'refs/heads/main'", [], |r| r.get(0))
-                .optional()?;
-            let mut old_anc = std::collections::HashSet::new();
+            let main_ref_oid = Self::ref_state_conn(conn, MAIN_LAYER, MAIN_REF)?.map(|(o, _)| o);
+            let mut old_anc = HashSet::new();
             for seed in [old_main_head, main_ref_oid.as_deref()].into_iter().flatten() {
                 if !old_anc.contains(seed) {
                     old_anc.extend(Repo::ancestors_of_conn(conn, seed)?);
                 }
             }
-            let (mut seen, mut seen_trees, mut q) = (
-                std::collections::HashSet::new(),
-                std::collections::HashSet::new(),
-                std::collections::VecDeque::from([candidate_main_oid.to_string()]),
-            );
+            let (mut seen, mut seen_trees, mut q) =
+                (HashSet::new(), HashSet::new(), VecDeque::from([candidate_main_oid.to_string()]));
             while let Some(cur) = q.pop_front() {
                 if old_anc.contains(&cur) || !seen.insert(cur.clone()) {
                     continue;
                 }
-                let (layr_objects::GitObjKind::Commit, raw) = self.pool.get_git_object(&GitOid::from_hex(&cur)?)? else {
+                let (GitObjKind::Commit, raw) = self.pool.get_git_object(&GitOid::from_hex(&cur)?)? else {
                     continue;
                 };
                 let gc = layr_objects::decode_git_commit(&raw)?;
@@ -792,7 +721,7 @@ impl Repo {
                         if enc_names.contains(owner) {
                             bail!(
                                 "refusing merge: incoming public commit '{}' contains path '{p}' owned by encrypted layer '{owner}'",
-                                crate::short_oid(&cur)
+                                short_oid(&cur)
                             );
                         }
                     }
@@ -863,7 +792,7 @@ impl Repo {
             Some(oid) => self.db.read(|conn| self.load_committed_tracked_config_opt(conn, oid, true))?,
             None => None,
         };
-        let tracked_working = line_path.map(crate::config::RepoConfig::load).transpose()?.unwrap_or_default();
+        let tracked_working = line_path.map(RepoConfig::load).transpose()?.unwrap_or_default();
         if let Some(ref tc) = tracked_committed {
             Self::union_encrypted_layers(&mut existing_layers, self.overlay_config_layers(&db_layers, tc));
             Self::verify_tracked_encrypted_declarations_preserved(tc, &tracked_working, &existing_layers)?;
@@ -886,11 +815,7 @@ impl Repo {
             if let Some(ex) = candidate.iter_mut().find(|l| l.name == *name) {
                 let vis = resolve_decl_vis(&decl.visibility, Some(&ex.visibility)).unwrap();
                 if ex.visibility != vis {
-                    bail!(
-                        "cannot change existing layer '{name}' visibility from '{}' to '{}' without migrating history",
-                        ex.visibility.as_str(),
-                        vis.as_str()
-                    );
+                    return Err(vis_change_err(name, &ex.visibility, &vis));
                 }
                 let mut paths_updated = false;
                 if decl.paths_set && ex.paths != decl.paths {
@@ -916,15 +841,7 @@ impl Repo {
                 && (vis == LayerVisibility::Git || !decl.paths.is_empty())
             {
                 let rem = (vis == LayerVisibility::Git).then(|| decl.remote.clone()).flatten();
-                candidate.push(LayerRecord {
-                    name: name.clone(),
-                    visibility: vis.clone(),
-                    key_id: None,
-                    wrapped_keys: Vec::new(),
-                    paths: decl.paths.clone(),
-                    remote_url: rem,
-                    created_at: 0,
-                });
+                candidate.push(synthetic_layer(name.clone(), vis.clone(), decl.paths.clone(), rem));
                 routing_changed = true;
                 if vis == LayerVisibility::Git {
                     ops.push(LayerSyncOp::UpsertGit {
@@ -942,7 +859,7 @@ impl Repo {
         Ok(ops)
     }
 
-    pub(crate) fn apply_prepared_layer_sync_tx(&self, tx: &rusqlite::Connection, ops: &[LayerSyncOp]) -> Result<()> {
+    pub(crate) fn apply_prepared_layer_sync_tx(&self, tx: &Connection, ops: &[LayerSyncOp]) -> Result<()> {
         if ops.is_empty() {
             return Ok(());
         }
@@ -972,11 +889,7 @@ impl Repo {
                     };
                     let mut merged: Vec<String> = serde_json::from_str(&cur_json).unwrap_or_default();
                     let orig_len = merged.len();
-                    for p in paths {
-                        if !merged.contains(p) {
-                            merged.push(p.clone());
-                        }
-                    }
+                    push_unique(&mut merged, paths.iter().cloned());
                     if merged.len() > orig_len {
                         tx.execute(
                             "UPDATE layers SET paths_json = ?1 WHERE name = ?2 AND visibility = ?3",
@@ -1003,21 +916,17 @@ impl Repo {
     /// the post-undo global `LayerRouter` when `layers.paths_json` changes.
     pub(crate) fn preflight_undo_layer_paths(
         &self,
-        cur_lines: &[crate::model::LineRecord],
-        pre_lines: &[crate::model::LineRecord],
+        cur_lines: &[LineRecord],
+        pre_lines: &[LineRecord],
         before_json: &str,
         after_json: &str,
     ) -> Result<Option<LayerRouter>> {
-        let check_line = |l: &crate::model::LineRecord,
-                          shrunk: &std::collections::HashSet<String>,
-                          router: &LayerRouter|
-         -> Result<()> {
+        let check_line = |l: &LineRecord, shrunk: &HashSet<String>, router: &LayerRouter| -> Result<()> {
             let (changes, _) = self.workspace_changes_readonly(l)?;
             let mut target_main = None;
             for (lname, files) in changes.into_iter().filter(|(n, _)| shrunk.contains(n)) {
-                for f in files
-                    .into_iter()
-                    .filter(|f| f.kind != crate::model::FileChangeKind::Deleted && router.layer_for_path(&f.path) != lname)
+                for f in
+                    files.into_iter().filter(|f| f.kind != FileChangeKind::Deleted && router.layer_for_path(&f.path) != lname)
                 {
                     let entries = match &target_main {
                         Some(m) => m,
@@ -1056,7 +965,7 @@ impl Repo {
                     !(l.visibility == LayerVisibility::Git && after_lp.contains_key(&l.name) && !before_lp.contains_key(&l.name))
                 })
                 .collect();
-            let mut shrunk_enc = std::collections::HashSet::new();
+            let mut shrunk_enc = HashSet::new();
             for l in &mut post_layers {
                 if let Some(old_p) = before_lp.get(&l.name)
                     && after_lp.get(&l.name) != Some(old_p)
@@ -1088,7 +997,7 @@ impl Repo {
                 continue;
             }
             let pre_ls = self.committed_layers_at_mode(pre_m, true)?;
-            let shrunk: std::collections::HashSet<String> = cur_ls
+            let shrunk: HashSet<String> = cur_ls
                 .iter()
                 .filter(|c| {
                     c.visibility.is_encrypted()
@@ -1105,7 +1014,7 @@ impl Repo {
 
     pub(crate) fn restore_undo_layer_paths_tx(
         &self,
-        tx: &rusqlite::Connection,
+        tx: &Connection,
         op_id: &str,
         before_json: &str,
         after_json: &str,
@@ -1181,12 +1090,7 @@ impl Repo {
                 bail!("refusing layer routing change that removes encrypted layer '{}'", ex.name);
             };
             if cl.visibility != ex.visibility {
-                bail!(
-                    "cannot change existing layer '{}' visibility from '{}' to '{}' without migrating history",
-                    ex.name,
-                    ex.visibility.as_str(),
-                    cl.visibility.as_str()
-                );
+                return Err(vis_change_err(&ex.name, &ex.visibility, &cl.visibility));
             }
             if !ex.paths.iter().all(|p| cl.paths.contains(p)) {
                 bail!("refusing layer routing change that narrows encrypted layer '{}' patterns", ex.name);
@@ -1222,6 +1126,13 @@ impl Repo {
                 }
             }
         }
+        let check_dst = |p: &str, lname: &str, kind: &str| -> Result<()> {
+            let dst = new_router.layer_for_path(p);
+            if dst != lname {
+                bail!("refusing layer routing change that moves {kind} path '{p}' out of layer '{lname}' into '{dst}'");
+            }
+            Ok(())
+        };
         let keys = self.layer_keys()?;
         for line in self.list_lines_with_archived()? {
             for l in existing_layers {
@@ -1244,13 +1155,7 @@ impl Repo {
                     Tree::decode(&raw)?.entries.into_keys().collect()
                 };
                 for p in paths {
-                    let dst = new_router.layer_for_path(&p);
-                    if dst != l.name {
-                        bail!(
-                            "refusing layer routing change that moves tracked path '{p}' out of layer '{}' into '{dst}'",
-                            l.name
-                        );
-                    }
+                    check_dst(&p, &l.name, "tracked")?;
                 }
             }
             if Path::new(&line.path).is_dir() {
@@ -1260,19 +1165,25 @@ impl Repo {
                         continue;
                     }
                     for it in items {
-                        let dst = new_router.layer_for_path(&it.path);
-                        if dst != lname {
-                            bail!(
-                                "refusing layer routing change that moves uncommitted path '{}' out of layer '{lname}' into '{dst}'",
-                                it.path
-                            );
-                        }
+                        check_dst(&it.path, lname, "uncommitted")?;
                     }
                 }
             }
         }
         Ok(())
     }
+}
+
+fn synthetic_layer(name: String, visibility: LayerVisibility, paths: Vec<String>, remote_url: Option<String>) -> LayerRecord {
+    LayerRecord { name, visibility, key_id: None, wrapped_keys: Vec::new(), paths, remote_url, created_at: 0 }
+}
+
+fn vis_change_err(name: &str, from: &LayerVisibility, to: &LayerVisibility) -> anyhow::Error {
+    anyhow!(
+        "cannot change existing layer '{name}' visibility from '{}' to '{}' without migrating history",
+        from.as_str(),
+        to.as_str()
+    )
 }
 
 enum CommittedToml {
@@ -1336,13 +1247,14 @@ fn globs_may_overlap_single(p_a: &str, p_b: &str) -> bool {
         return false;
     }
     let is_lit = |p: &str| !p.contains(['*', '?', '[', '{', '\\']);
+    let lit_matches = |lit: &str, pat: &str| {
+        Glob::new(pat).map(|g| g.compile_matcher().is_match(lit.trim_start_matches("./").trim_start_matches('/'))).unwrap_or(true)
+    };
     if is_lit(p_a) {
-        let norm_a = p_a.trim_start_matches("./").trim_start_matches('/');
-        return Glob::new(p_b).map(|g| g.compile_matcher().is_match(norm_a)).unwrap_or(true);
+        return lit_matches(p_a, p_b);
     }
     if is_lit(p_b) {
-        let norm_b = p_b.trim_start_matches("./").trim_start_matches('/');
-        return Glob::new(p_a).map(|g| g.compile_matcher().is_match(norm_b)).unwrap_or(true);
+        return lit_matches(p_b, p_a);
     }
     true
 }

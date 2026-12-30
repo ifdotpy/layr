@@ -6,12 +6,14 @@
 //! `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`) or a single
 //! `aws configure export-credentials --format env-no-export` call (supporting IRSA, IMDS,
 //! ECS, SSO, and named profiles), then multiplexes all HEAD/GET/PUT requests concurrently
-//! over a single pooled HTTP/2 `reqwest::Client`.
+//! over a single pooled HTTP/2 `MeteredHttpClient`.
 
+use crate::http_client::{MeteredHttpClient, MeteredResponse};
 use anyhow::{Result, bail};
+use http::{Method, StatusCode};
 use jiff::Timestamp;
+use layr_objects::cost::NetOp;
 use sha2::{Digest, Sha256};
-use std::process::Command;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -28,7 +30,7 @@ pub struct SigV4S3Client {
     region: Arc<RwLock<String>>,
     custom_endpoint: Option<String>,
     creds: AwsCredentials,
-    client: reqwest::Client,
+    client: MeteredHttpClient,
 }
 
 impl SigV4S3Client {
@@ -41,8 +43,7 @@ impl SigV4S3Client {
             .or_else(|| std::env::var("AWS_ENDPOINT_URL_S3").ok())
             .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok())
             .filter(|s| !s.trim().is_empty());
-        let client =
-            crate::protocol::build_http_client_with_timeouts(Duration::from_secs(120), Some(Duration::from_secs(10))).ok()?;
+        let client = MeteredHttpClient::new(Duration::from_secs(120), Some(Duration::from_secs(10))).ok()?;
         Some(Self {
             bucket: bucket.to_string(),
             region: Arc::new(RwLock::new(resolve_aws_region())),
@@ -53,7 +54,7 @@ impl SigV4S3Client {
     }
 
     fn build_url_and_host(&self, key: &str, region: &str) -> (String, String, String) {
-        let encoded_key = encode_s3_path(key);
+        let enc = encode_s3_path(key);
         if let Some(ref ep) = self.custom_endpoint {
             let trimmed = ep.trim_end_matches('/');
             let host = trimmed
@@ -64,52 +65,45 @@ impl SigV4S3Client {
                 .next()
                 .unwrap_or("")
                 .to_string();
-            let canonical_uri = format!("/{}/{encoded_key}", self.bucket);
-            (format!("{trimmed}{canonical_uri}"), host, canonical_uri)
+            let uri = format!("/{}/{enc}", self.bucket);
+            (format!("{trimmed}{uri}"), host, uri)
         } else {
-            let (host, canonical_uri) = (format!("{}.s3.{region}.amazonaws.com", self.bucket), format!("/{encoded_key}"));
-            (format!("https://{host}{canonical_uri}"), host, canonical_uri)
+            let (host, uri) = (format!("{}.s3.{region}.amazonaws.com", self.bucket), format!("/{enc}"));
+            (format!("https://{host}{uri}"), host, uri)
         }
     }
 
     async fn send_signed(
         &self,
-        method: reqwest::Method,
+        op: NetOp,
+        method: Method,
         key: &str,
         body: Vec<u8>,
         extra: &[(&str, &str)],
-    ) -> Result<reqwest::Response> {
+    ) -> Result<MeteredResponse> {
         let region = self.region.read().unwrap().clone();
-        let resp = self.send_signed_once(method.clone(), key, &body, &region, extra).await?;
+        let resp = self.send_signed_once(op, method.clone(), key, &body, &region, extra).await?;
         // Auto-follow AWS S3 bucket region redirect header (`x-amz-bucket-region`) once
         if self.custom_endpoint.is_none()
-            && matches!(
-                resp.status(),
-                reqwest::StatusCode::MOVED_PERMANENTLY
-                    | reqwest::StatusCode::BAD_REQUEST
-                    | reqwest::StatusCode::TEMPORARY_REDIRECT
-            )
-            && let Some(actual) = resp
-                .headers()
-                .get("x-amz-bucket-region")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty() && *s != region)
+            && matches!(resp.status(), StatusCode::MOVED_PERMANENTLY | StatusCode::BAD_REQUEST | StatusCode::TEMPORARY_REDIRECT)
+            && let Some(actual) =
+                resp.header("x-amz-bucket-region").map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && *s != region)
         {
             *self.region.write().unwrap() = actual.clone();
-            return self.send_signed_once(method, key, &body, &actual, extra).await;
+            return self.send_signed_once(op, method, key, &body, &actual, extra).await;
         }
         Ok(resp)
     }
 
     async fn send_signed_once(
         &self,
-        method: reqwest::Method,
+        op: NetOp,
+        method: Method,
         key: &str,
         body: &[u8],
         region: &str,
         extra: &[(&str, &str)],
-    ) -> Result<reqwest::Response> {
+    ) -> Result<MeteredResponse> {
         let (url, host, canonical_uri) = self.build_url_and_host(key, region);
         let now = Timestamp::now();
         let (amz_date, date_stamp, payload_hash) =
@@ -139,27 +133,24 @@ impl SigV4S3Client {
             "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={sig}",
             self.creds.access_key_id
         );
-        let mut req = self
-            .client
-            .request(method, &url)
-            .header("x-amz-content-sha256", &payload_hash)
-            .header("x-amz-date", &amz_date)
-            .header("authorization", authorization);
+        let mut req_hdrs: Vec<(&str, &str)> = vec![
+            ("x-amz-content-sha256", payload_hash.as_str()),
+            ("x-amz-date", amz_date.as_str()),
+            ("authorization", authorization.as_str()),
+        ];
         if let Some(ref tok) = self.creds.session_token {
-            req = req.header("x-amz-security-token", tok);
+            req_hdrs.push(("x-amz-security-token", tok.as_str()));
         }
-        for &(k, v) in extra {
-            req = req.header(k, v);
-        }
+        req_hdrs.extend_from_slice(extra);
         if !body.is_empty() {
-            req = req.header("content-type", "application/octet-stream").body(body.to_vec());
+            req_hdrs.push(("content-type", "application/octet-stream"));
         }
-        Ok(req.send().await?)
+        self.client.send(op, method, &url, &req_hdrs, body.to_vec()).await
     }
 
     pub async fn head_object(&self, key: &str) -> Result<bool> {
-        let resp = self.send_signed(reqwest::Method::HEAD, key, Vec::new(), &[]).await?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let resp = self.send_signed(NetOp::new("s3/head"), Method::HEAD, key, Vec::new(), &[]).await?;
+        if resp.status() == StatusCode::NOT_FOUND {
             return Ok(false);
         }
         if resp.status().is_success() {
@@ -169,15 +160,15 @@ impl SigV4S3Client {
     }
 
     pub async fn get_object_with_etag(&self, key: &str) -> Result<Option<(Vec<u8>, Option<String>)>> {
-        let resp = self.send_signed(reqwest::Method::GET, key, Vec::new(), &[]).await?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let resp = self.send_signed(NetOp::new("s3/get"), Method::GET, key, Vec::new(), &[]).await?;
+        if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
         if !resp.status().is_success() {
             bail!("S3 GET s3://{}/{} failed ({})", self.bucket, key, resp.status());
         }
-        let etag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
-        Ok(Some((resp.bytes().await?.to_vec(), etag)))
+        let etag = resp.header("etag").map(str::to_string);
+        Ok(Some((resp.bytes().await?, etag)))
     }
 
     /// Conditional S3 PUT: `Some(etag)` sends `If-Match`, `Some("*")` sends `If-None-Match: *`. Returns `false` on 412.
@@ -187,8 +178,8 @@ impl SigV4S3Client {
             Some(e) => &[("if-match", e)][..],
             None => &[],
         };
-        let resp = self.send_signed(reqwest::Method::PUT, key, bytes, extra).await?;
-        if cond.is_some() && matches!(resp.status(), reqwest::StatusCode::PRECONDITION_FAILED | reqwest::StatusCode::CONFLICT) {
+        let resp = self.send_signed(NetOp::new("s3/put"), Method::PUT, key, bytes, extra).await?;
+        if cond.is_some() && matches!(resp.status(), StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT) {
             return Ok(false);
         }
         if !resp.status().is_success() {
@@ -205,49 +196,40 @@ impl SigV4S3Client {
 }
 
 fn resolve_aws_credentials() -> Option<AwsCredentials> {
-    if let (Ok(ak), Ok(sk)) = (std::env::var("AWS_ACCESS_KEY_ID"), std::env::var("AWS_SECRET_ACCESS_KEY"))
-        && !ak.trim().is_empty()
-        && !sk.trim().is_empty()
-    {
-        return Some(AwsCredentials {
-            access_key_id: ak.trim().to_string(),
-            secret_access_key: sk.trim().to_string(),
-            session_token: std::env::var("AWS_SESSION_TOKEN").ok().filter(|s| !s.trim().is_empty()),
-        });
+    let env = |k| std::env::var(k).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if let (Some(access_key_id), Some(secret_access_key)) = (env("AWS_ACCESS_KEY_ID"), env("AWS_SECRET_ACCESS_KEY")) {
+        return Some(AwsCredentials { access_key_id, secret_access_key, session_token: env("AWS_SESSION_TOKEN") });
     }
-    let out = Command::new("aws").args(["configure", "export-credentials", "--format", "env-no-export"]).output().ok()?;
+    let out = crate::remote::run_aws(&["configure", "export-credentials", "--format", "env-no-export"], &[]).ok()?;
     if !out.status.success() {
         return None;
     }
     let (mut ak, mut sk, mut st) = (None, None, None);
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if let Some(v) = line.strip_prefix("AWS_ACCESS_KEY_ID=") {
-            ak = Some(v.trim().to_string());
-        } else if let Some(v) = line.strip_prefix("AWS_SECRET_ACCESS_KEY=") {
-            sk = Some(v.trim().to_string());
-        } else if let Some(v) = line.strip_prefix("AWS_SESSION_TOKEN=").filter(|v| !v.trim().is_empty()) {
-            st = Some(v.trim().to_string());
+    for (k, v) in String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split_once('=')) {
+        let v = v.trim();
+        if v.is_empty() {
+            continue;
+        }
+        match k {
+            "AWS_ACCESS_KEY_ID" => ak = Some(v.to_string()),
+            "AWS_SECRET_ACCESS_KEY" => sk = Some(v.to_string()),
+            "AWS_SESSION_TOKEN" => st = Some(v.to_string()),
+            _ => {}
         }
     }
     Some(AwsCredentials { access_key_id: ak?, secret_access_key: sk?, session_token: st })
 }
 
 fn resolve_aws_region() -> String {
-    for key in ["AWS_REGION", "AWS_DEFAULT_REGION"] {
-        if let Ok(v) = std::env::var(key)
-            && !v.trim().is_empty()
-        {
-            return v.trim().to_string();
-        }
-    }
-    Command::new("aws")
-        .args(["configure", "get", "region"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|r| !r.is_empty())
-        .unwrap_or_else(|| "us-east-1".to_string())
+    ["AWS_REGION", "AWS_DEFAULT_REGION"]
+        .into_iter()
+        .find_map(|k| std::env::var(k).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            let o = crate::remote::run_aws(&["configure", "get", "region"], &[]).ok().filter(|o| o.status.success())?;
+            let r = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            (!r.is_empty()).then_some(r)
+        })
+        .unwrap_or_else(|| "us-east-1".into())
 }
 
 fn sha256_hex(data: &[u8]) -> String {

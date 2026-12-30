@@ -152,10 +152,10 @@ impl CacheOriginMeta {
         if p.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
             bail!("unsafe cache metadata link {}", p.display());
         }
-        let dir_mtime = std::fs::metadata(cache_dir).ok().and_then(|m| m.modified().ok());
+        let dir_mtime = fs::metadata(cache_dir).ok().and_then(|m| m.modified().ok());
         crate::cache_common::write_output_file_atomic(&p, &bytes, "meta")?;
         if let Some(t) = dir_mtime
-            && let Ok(d) = std::fs::File::open(cache_dir)
+            && let Ok(d) = fs::File::open(cache_dir)
         {
             let _ = d.set_modified(t);
         }

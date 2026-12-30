@@ -633,10 +633,8 @@ fn close_from_inside_cwd_recovers_offline_and_retires_cache_fast() -> anyhow::Re
         fs::write(off.join("temp.ign"), "ignored-op\n")?;
         let host_json: serde_json::Value = serde_json::from_slice(&fs::read(home.join("host.json"))?)?;
         let addr = host_json["control_addr"].as_str().unwrap();
-        let resp = reqwest::blocking::Client::new()
-            .post(format!("http://{addr}/_host/unmount"))
-            .json(&serde_json::json!({ "project": "demo", "line_name": "offline-clean" }))
-            .send()?;
+        let resp = layr_net::LocalLoopbackClient::new(std::time::Duration::from_secs(2), std::time::Duration::from_secs(10))?
+            .post_json(addr, "/_host/unmount", &serde_json::json!({ "project": "demo", "line_name": "offline-clean" }))?;
         assert!(resp.status().is_success());
         assert!(repo.vfs_offline(&repo.get_line("offline-clean")?.unwrap()));
         run(&main, &["close", "offline-clean"]);
@@ -646,10 +644,8 @@ fn close_from_inside_cwd_recovers_offline_and_retires_cache_fast() -> anyhow::Re
         run(&main, &["fork", "offline-dirty"]);
         let off_dirty = repo.project_dir.join("lines/offline-dirty");
         fs::write(off_dirty.join("keep.txt"), "unsaved-work\n")?;
-        let resp = reqwest::blocking::Client::new()
-            .post(format!("http://{addr}/_host/unmount"))
-            .json(&serde_json::json!({ "project": "demo", "line_name": "offline-dirty" }))
-            .send()?;
+        let resp = layr_net::LocalLoopbackClient::new(std::time::Duration::from_secs(2), std::time::Duration::from_secs(10))?
+            .post_json(addr, "/_host/unmount", &serde_json::json!({ "project": "demo", "line_name": "offline-dirty" }))?;
         assert!(resp.status().is_success());
         let refused = command().current_dir(&main).args(["close", "offline-dirty"]).output()?;
         assert!(!refused.status.success(), "dirty offline line must refuse close without --force");

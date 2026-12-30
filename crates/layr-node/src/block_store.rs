@@ -252,32 +252,33 @@ impl ChunkStats {
 
     /// Render node chunk cache and mount metrics in Prometheus text exposition format (v0.0.4).
     pub fn render_prometheus_metrics(&self, active_mounts: usize) -> String {
-        let ram = self.mem_hits.load(Ordering::Relaxed);
-        let nvme = self.nvme_hits.load(Ordering::Relaxed);
-        let peer = self.peer_hits.load(Ordering::Relaxed);
-        let s3 = self.s3_hits.load(Ordering::Relaxed);
-        let bytes = self.bytes_fetched.load(Ordering::Relaxed);
-        let rpcs = self.remote_rpcs.load(Ordering::Relaxed);
-        let hotset_prefetched = self.hotset_prefetched_chunks.load(Ordering::Relaxed);
+        let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
         format!(
             "# HELP layr_node_chunk_hits_total Total chunk reads satisfied by cache tier.\n\
              # TYPE layr_node_chunk_hits_total counter\n\
-             layr_node_chunk_hits_total{{tier=\"ram\"}} {ram}\n\
-             layr_node_chunk_hits_total{{tier=\"nvme\"}} {nvme}\n\
-             layr_node_chunk_hits_total{{tier=\"peer\"}} {peer}\n\
-             layr_node_chunk_hits_total{{tier=\"s3\"}} {s3}\n\
+             layr_node_chunk_hits_total{{tier=\"ram\"}} {}\n\
+             layr_node_chunk_hits_total{{tier=\"nvme\"}} {}\n\
+             layr_node_chunk_hits_total{{tier=\"peer\"}} {}\n\
+             layr_node_chunk_hits_total{{tier=\"s3\"}} {}\n\
              # HELP layr_node_remote_rpcs_total Total remote batch-get RPCs issued by this node.\n\
              # TYPE layr_node_remote_rpcs_total counter\n\
-             layr_node_remote_rpcs_total {rpcs}\n\
+             layr_node_remote_rpcs_total {}\n\
              # HELP layr_node_bytes_fetched_total Total compressed chunk bytes fetched from remote tiers.\n\
              # TYPE layr_node_bytes_fetched_total counter\n\
-             layr_node_bytes_fetched_total {bytes}\n\
+             layr_node_bytes_fetched_total {}\n\
              # HELP layr_node_mounts_active Current number of active mounts on this node.\n\
              # TYPE layr_node_mounts_active gauge\n\
              layr_node_mounts_active {active_mounts}\n\
              # HELP layr_node_hotset_prefetched_chunks_total Total learned hot-set chunks enqueued for async prefetch.\n\
              # TYPE layr_node_hotset_prefetched_chunks_total counter\n\
-             layr_node_hotset_prefetched_chunks_total {hotset_prefetched}\n"
+             layr_node_hotset_prefetched_chunks_total {}\n",
+            g(&self.mem_hits),
+            g(&self.nvme_hits),
+            g(&self.peer_hits),
+            g(&self.s3_hits),
+            g(&self.remote_rpcs),
+            g(&self.bytes_fetched),
+            g(&self.hotset_prefetched_chunks),
         )
     }
 }

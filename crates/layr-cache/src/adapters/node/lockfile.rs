@@ -3,25 +3,29 @@
 //! package manager keeps in `node_modules`.
 
 use anyhow::{Context, Result, bail};
+use layr_objects::fsutil::lstat_opt;
 use layr_objects::{GitObjKind, GitOid, git_hash};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 
 use crate::adapters::registry::cache_ancestor_dirs;
+use crate::adapters::{CacheOriginMeta, ORIGIN_VERSION, legacy_rows_enabled};
 
 /// Prefix of the identity of an install without a lockfile.
 pub(crate) const NO_LOCKFILE_SENTINEL: &str = "none";
 
+fn read_regular_file(path: &Path) -> Option<Vec<u8>> {
+    path.symlink_metadata().ok().filter(|m| m.is_file()).and_then(|_| fs::read(path).ok())
+}
+
 /// Read a `.layr-lockfile.blake3` sidecar (2.15.x reader parity; regular file only).
 pub(crate) fn legacy_lockfile_sidecar(dir: &Path) -> Option<String> {
-    let p = dir.join(".layr-lockfile.blake3");
-    fs::symlink_metadata(&p)
-        .ok()
-        .filter(|m| m.is_file())
-        .and_then(|_| fs::read_to_string(&p).ok())
+    read_regular_file(&dir.join(".layr-lockfile.blake3"))
+        .and_then(|b| String::from_utf8(b).ok())
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
 }
@@ -86,10 +90,10 @@ fn inputs(alias: &str, root: &Path, rel: Option<&Path>) -> Result<NodeInputs> {
         let mut level: Option<Lock> = None;
         for name in LOCKFILES.iter().map(|(name, ..)| *name).chain(MANIFESTS.iter().copied()) {
             let path = dir.join(name);
-            let bytes = match fs::symlink_metadata(&path) {
+            let bytes = match path.symlink_metadata() {
                 Ok(m) if m.is_file() => fs::read(&path).with_context(|| format!("read {}", path.display()))?,
                 Ok(_) => bail!("{} is not a regular file", path.display()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(e) if e.kind() == ErrorKind::NotFound => {
                     input_oids.insert(format!("{prefix}{name}"), None);
                     continue;
                 }
@@ -183,9 +187,9 @@ fn resolve_contained_path(base: &Path, rel: &str) -> Result<PathBuf, NotContaine
     let mut cur = base.to_path_buf();
     for c in parents {
         cur.push(c);
-        match fs::symlink_metadata(&cur) {
+        match cur.symlink_metadata() {
             Ok(m) if m.is_dir() => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(NotContained::MissingParent),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Err(NotContained::MissingParent),
             _ => return Err(NotContained::Unsafe),
         }
     }
@@ -196,8 +200,7 @@ fn resolve_contained_path(base: &Path, rel: &str) -> Result<PathBuf, NotContaine
 /// Read `rel` under `base`, verifying every intermediate component is a real directory (never a
 /// symlink) and the leaf is a regular file.
 fn read_contained_file(base: &Path, rel: &str) -> Option<Vec<u8>> {
-    let cur = resolve_contained_path(base, rel).ok()?;
-    fs::symlink_metadata(&cur).ok().filter(|m| m.is_file()).and_then(|_| fs::read(&cur).ok())
+    read_regular_file(&resolve_contained_path(base, rel).ok()?)
 }
 
 impl Lock {
@@ -278,7 +281,7 @@ fn npm_optional_absent_or_installed(
     want: &Value,
 ) -> bool {
     match npm_package_path(dir, staged_leaf, path) {
-        Ok(at) => match layr_objects::fsutil::lstat_opt(&at) {
+        Ok(at) => match lstat_opt(&at) {
             Ok(None) => true,
             Ok(Some(_)) => npm_package_installed(dir, staged_leaf, lock, path, want),
             Err(_) => false,
@@ -324,24 +327,16 @@ fn npm_package_installed(
     path: &str,
     got: &Value,
 ) -> bool {
-    let normal_rel =
-        |p: &str| !p.contains('\0') && Path::new(p).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    let normal_rel = |p: &str| !p.contains('\0') && Path::new(p).components().all(|c| matches!(c, Component::Normal(_)));
     if !normal_rel(path) {
         return false;
     }
-    let version = |at: &Path| {
-        let pkg = at.join("package.json");
-        fs::symlink_metadata(&pkg)
-            .ok()
-            .filter(|m| m.is_file())
-            .and_then(|_| fs::read(&pkg).ok())
-            .and_then(|b| json(&b))
-            .map(|m| m.get("version").cloned())
-    };
+    let version =
+        |at: &Path| read_regular_file(&at.join("package.json")).and_then(|b| json(&b)).map(|m| m.get("version").cloned());
     let logical = dir.join(path);
     let Ok(at) = npm_package_path(dir, staged_leaf, path) else { return false };
     if got.get("link") != Some(&true.into()) {
-        return fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) && version(&at) == Some(got.get("version").cloned());
+        return at.symlink_metadata().is_ok_and(|m| m.is_dir()) && version(&at) == Some(got.get("version").cloned());
     }
     let (Some(target), Ok(link), Ok(canon_dir)) =
         (got.get("resolved").and_then(Value::as_str), fs::read_link(&at), fs::canonicalize(dir))
@@ -448,13 +443,12 @@ pub(super) fn verify_lockfile(
     alias: &str,
     new_root: &Path,
     cache_rel_path: &str,
-    origin: Option<&crate::adapters::CacheOriginMeta>,
+    origin: Option<&CacheOriginMeta>,
 ) -> Result<()> {
     let rel = (!cache_rel_path.is_empty()).then(|| Path::new(cache_rel_path));
     let parsed = inputs(alias, new_root, rel)?;
     let short = |s: &str| s[..s.floor_char_boundary(s.len().min(17))].to_owned();
-    let is_legacy = origin.is_some_and(|m| m.version < crate::adapters::ORIGIN_VERSION && m.install_identity.is_none())
-        && crate::adapters::legacy_rows_enabled();
+    let is_legacy = origin.is_some_and(|m| m.version < ORIGIN_VERSION && m.install_identity.is_none()) && legacy_rows_enabled();
     if is_legacy {
         let recorded =
             origin.and_then(|m| m.lockfile_hash.as_deref()).context("node_modules cache missing recorded lockfile hash")?;

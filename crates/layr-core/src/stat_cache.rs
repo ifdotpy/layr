@@ -2,11 +2,12 @@
 //! not read again. An entry is settled when its `ctime` is older than a reading of the filesystem
 //! clock taken before the scan, so any later change gets a different `ctime`.
 
-use crate::model::now_unix;
+use crate::model::{LineRecord, WriteActivity, now_unix};
 use crate::repo::{FlatFile, Repo};
 use anyhow::Result;
+use layr_objects::fsutil::FileStatKey;
 use layr_objects::{GitObjKind, GitOid, git_hash};
-use rusqlite::params;
+use rusqlite::{Connection, Transaction, params};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -45,7 +46,7 @@ impl StatEntry {
         ))
     }
 
-    pub(crate) fn from_key(k: layr_objects::fsutil::FileStatKey, mode: u32, git_oid: String) -> Self {
+    pub(crate) fn from_key(k: FileStatKey, mode: u32, git_oid: String) -> Self {
         Self {
             dev: k.dev as i64,
             ino: k.ino as i64,
@@ -64,7 +65,7 @@ impl StatEntry {
         let mode = meta.permissions().mode() & 0o777;
         #[cfg(not(unix))]
         let mode = 0o644;
-        Self::from_key(layr_objects::fsutil::FileStatKey::of(meta), mode, git_oid)
+        Self::from_key(FileStatKey::of(meta), mode, git_oid)
     }
 
     pub(crate) fn mode(&self) -> u32 {
@@ -89,14 +90,9 @@ impl StatEntry {
     }
 
     pub(crate) fn matches(&self, cur: &Self) -> bool {
-        self.dev == cur.dev
-            && self.ino == cur.ino
-            && self.size == cur.size
-            && self.mtime_sec == cur.mtime_sec
-            && self.mtime_nsec == cur.mtime_nsec
-            && self.ctime_sec == cur.ctime_sec
-            && self.ctime_nsec == cur.ctime_nsec
-            && ((self.mode & 0o111) != 0) == ((cur.mode & 0o111) != 0)
+        self.same_inode_identity(cur)
+            && (self.mtime_sec, self.mtime_nsec, self.ctime_sec, self.ctime_nsec)
+                == (cur.mtime_sec, cur.mtime_nsec, cur.ctime_sec, cur.ctime_nsec)
     }
 }
 
@@ -133,7 +129,7 @@ pub(crate) fn clock_marker(root: &Path, dev: i64, advance: bool) -> Option<(i64,
     {
         use std::os::fd::{AsRawFd, FromRawFd};
         use std::os::unix::fs::OpenOptionsExt;
-        let dir = fs::OpenOptions::new()
+        let dir = fs::File::options()
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(root.join(".git"))
@@ -142,10 +138,7 @@ pub(crate) fn clock_marker(root: &Path, dev: i64, advance: bool) -> Option<(i64,
         let file = if meta.is_file() && meta.nlink() == 1 {
             dir
         } else {
-            if !meta.is_dir() {
-                return None;
-            }
-            if meta.dev() as i64 != dev {
+            if !meta.is_dir() || meta.dev() as i64 != dev {
                 return None;
             }
             let name = c"layr-clock";
@@ -268,7 +261,7 @@ impl Repo {
     }
 
     pub(crate) fn insert_stat_entries_tx(
-        tx: &rusqlite::Connection,
+        tx: &Connection,
         line_name: &str,
         entries: &[(String, StatEntry)],
         replace: bool,
@@ -294,16 +287,18 @@ impl Repo {
             values.push(line_name.to_owned().into());
             // `?1` binds `line_name`; subsequent `?` placeholders auto-increment from 2..=1+10*N.
             for (p, e) in chunk {
-                values.push(p.clone().into());
-                values.push(e.dev.into());
-                values.push(e.ino.into());
-                values.push(e.size.into());
-                values.push(e.mtime_sec.into());
-                values.push(e.mtime_nsec.into());
-                values.push(e.ctime_sec.into());
-                values.push(e.ctime_nsec.into());
-                values.push(e.mode.into());
-                values.push(e.git_oid.clone().into());
+                values.extend([
+                    p.clone().into(),
+                    e.dev.into(),
+                    e.ino.into(),
+                    e.size.into(),
+                    e.mtime_sec.into(),
+                    e.mtime_nsec.into(),
+                    e.ctime_sec.into(),
+                    e.ctime_nsec.into(),
+                    e.mode.into(),
+                    e.git_oid.clone().into(),
+                ]);
             }
             stmt.execute(rusqlite::params_from_iter(values))?;
         }
@@ -311,7 +306,7 @@ impl Repo {
     }
 
     pub(crate) fn apply_stat_cache_tx(
-        tx: &rusqlite::Connection,
+        tx: &Connection,
         line_name: &str,
         stale_paths: &[String],
         updates: &[(String, StatEntry)],
@@ -327,11 +322,7 @@ impl Repo {
 
     /// Run an optional stat-cache update inside a SQLite savepoint so a cache error warns without
     /// rolling back the enclosing authoritative transaction.
-    pub(crate) fn best_effort_stat_cache_tx(
-        tx: &rusqlite::Connection,
-        line_name: &str,
-        f: impl FnOnce(&rusqlite::Connection) -> Result<()>,
-    ) {
+    pub(crate) fn best_effort_stat_cache_tx(tx: &Connection, line_name: &str, f: impl FnOnce(&Connection) -> Result<()>) {
         if tx.execute_batch("SAVEPOINT layr_stat_cache").is_err() {
             return;
         }
@@ -351,11 +342,11 @@ impl Repo {
     /// and ignored; a lost activity record fails closed so an active line is never hidden.
     pub(crate) fn write_scan_state(
         &self,
-        line: &crate::model::LineRecord,
+        line: &LineRecord,
         write_stats: bool,
         stale_paths: &[String],
         updates: &[(String, StatEntry)],
-        activity: Option<crate::model::WriteActivity>,
+        activity: Option<WriteActivity>,
         dirty_paths: Option<&[String]>,
     ) -> Result<()> {
         let do_stats = write_stats && (!stale_paths.is_empty() || !updates.is_empty());
@@ -363,7 +354,7 @@ impl Repo {
             return Ok(());
         }
         let authoritative = activity.is_some() || dirty_paths.is_some();
-        let body = |tx: &rusqlite::Transaction<'_>| {
+        let body = |tx: &Transaction<'_>| {
             if do_stats {
                 Self::apply_stat_cache_tx(tx, &line.name, stale_paths, updates)?;
             }
@@ -407,7 +398,7 @@ impl Repo {
     }
 
     /// Drop every stat-cache row of `line_name`, so a new line with a reused name starts empty.
-    pub(crate) fn clear_stat_cache_tx(tx: &rusqlite::Transaction<'_>, line_name: &str) -> Result<()> {
+    pub(crate) fn clear_stat_cache_tx(tx: &Transaction<'_>, line_name: &str) -> Result<()> {
         tx.execute("DELETE FROM stat_cache WHERE line_name = ?1", params![line_name])?;
         Ok(())
     }

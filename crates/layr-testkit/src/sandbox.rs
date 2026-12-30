@@ -307,7 +307,7 @@ impl Cmd {
         let (out, report) = (out_res?, report_res?);
         let audit_ok =
             out.success || (report.command == "daemon status" && out.json_value().is_ok_and(|v| v.get("running").is_some()));
-        let measured = crate::cost::record_measured(report.counters, &report.command, audit_ok);
+        let measured = crate::cost::record_measured(report.counters, report.net_ops, &report.command, audit_ok);
         Ok((out, measured))
     }
 

@@ -144,8 +144,8 @@ fn closed_pillar_list_depth_cap_and_no_orphan_scenario_files() {
     top_entries.sort();
     assert_eq!(
         top_entries,
-        vec!["README.md", "costs", "main.rs", "meta", "scenarios", "support.rs"],
-        "tests/it/ must only contain README.md, costs/, main.rs, meta/, scenarios/, support.rs"
+        vec!["README.md", "costs", "costs_net", "main.rs", "meta", "scenarios", "support.rs"],
+        "tests/it/ must only contain README.md, costs/, costs_net/, main.rs, meta/, scenarios/, support.rs"
     );
 
     let root = scenarios_root();
@@ -458,158 +458,297 @@ fn every_cost_counter_is_instrumented_in_production_code() {
     );
 }
 
-#[test]
-fn costs_hierarchy_has_one_strict_contract_per_leaf_and_no_orphans() {
-    fn check_costs_dir(dir: &Path, depth: usize, errors: &mut Vec<String>, leaf_count: &mut usize) {
-        let mod_rs = dir.join("mod.rs");
-        if !mod_rs.is_file() {
-            errors.push(format!("missing mod.rs in {}", dir.display()));
-            return;
+fn check_contract_dir(
+    dir: &Path,
+    root: &Path,
+    depth: usize,
+    root_label: &str,
+    expected_fn: &str,
+    errors: &mut Vec<String>,
+    leaves: &mut BTreeSet<String>,
+) {
+    let mod_rs = dir.join("mod.rs");
+    if !mod_rs.is_file() {
+        errors.push(format!("missing mod.rs in {}", dir.display()));
+        return;
+    }
+    let mod_src = fs::read_to_string(&mod_rs).unwrap_or_else(|e| panic!("read {}: {e}", mod_rs.display()));
+    let mod_ast = syn::parse_file(&mod_src).unwrap_or_else(|e| panic!("syn parse {}: {e}", mod_rs.display()));
+    if !mod_ast.attrs.is_empty() {
+        errors.push(format!("{}: attributes forbidden on {root_label}/ mod.rs", mod_rs.display()));
+    }
+    let mut declared = BTreeSet::new();
+    for item in &mod_ast.items {
+        match item {
+            Item::Mod(m) if m.content.is_none() && m.attrs.is_empty() && matches!(m.vis, syn::Visibility::Inherited) => {
+                let s = m.ident.to_string();
+                declared.insert(s.strip_prefix("r#").unwrap_or(&s).to_string());
+            }
+            _ => errors.push(format!(
+                "{}: {root_label}/**/mod.rs may contain ONLY plain private `mod <name>;` declarations",
+                mod_rs.display()
+            )),
         }
-        let mod_src = fs::read_to_string(&mod_rs).unwrap_or_else(|e| panic!("read {}: {e}", mod_rs.display()));
-        let mod_ast = syn::parse_file(&mod_src).unwrap_or_else(|e| panic!("syn parse {}: {e}", mod_rs.display()));
-        if !mod_ast.attrs.is_empty() {
-            errors.push(format!("{}: attributes forbidden on costs/ mod.rs", mod_rs.display()));
+    }
+    let mut on_disk = BTreeSet::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        if meta.file_type().is_symlink() {
+            errors.push(format!("unexpected symlink under {root_label}/: {}", path.display()));
+            continue;
         }
-        let mut declared = BTreeSet::new();
-        for item in &mod_ast.items {
-            match item {
-                Item::Mod(m) if m.content.is_none() && m.attrs.is_empty() && matches!(m.vis, syn::Visibility::Inherited) => {
-                    let s = m.ident.to_string();
-                    declared.insert(s.strip_prefix("r#").unwrap_or(&s).to_string());
-                }
-                _ => {
-                    errors.push(format!(
-                        "{}: costs/**/mod.rs may contain ONLY plain private `mod <name>;` declarations",
-                        mod_rs.display()
-                    ));
+        if name == "mod.rs" || (depth == 0 && root_label == "costs" && name == "exempt.toml") {
+            continue;
+        }
+        if meta.is_dir() {
+            on_disk.insert(name);
+            check_contract_dir(&path, root, depth + 1, root_label, expected_fn, errors, leaves);
+        } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+            on_disk.insert(stem);
+            let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            leaves.insert(rel.strip_suffix(".rs").unwrap().to_string());
+            let src = fs::read_to_string(&path).unwrap();
+            let parsed = syn::parse_file(&src).unwrap_or_else(|e| panic!("syn parse {}: {e}", path.display()));
+            if !parsed.attrs.is_empty() {
+                errors.push(format!("{}: file-level attributes forbidden in {root_label}/", path.display()));
+            }
+            fn has_use_rename(tree: &syn::UseTree) -> bool {
+                match tree {
+                    syn::UseTree::Rename(_) => true,
+                    syn::UseTree::Path(p) => has_use_rename(&p.tree),
+                    syn::UseTree::Group(g) => g.items.iter().any(has_use_rename),
+                    _ => false,
                 }
             }
-        }
-        let mut on_disk = BTreeSet::new();
-        for entry in fs::read_dir(dir).unwrap() {
-            let entry = entry.unwrap();
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let meta = fs::symlink_metadata(&path).unwrap();
-            if meta.file_type().is_symlink() {
-                errors.push(format!("unexpected symlink under costs/: {}", path.display()));
-                continue;
+            fn use_tree_allowed(tree: &syn::UseTree) -> bool {
+                if has_use_rename(tree) {
+                    return false;
+                }
+                match tree {
+                    syn::UseTree::Path(p) if p.ident == "layr_testkit" => true,
+                    syn::UseTree::Path(p) if p.ident == "crate" => {
+                        matches!(&*p.tree, syn::UseTree::Path(s) if s.ident == "support")
+                    }
+                    _ => false,
+                }
             }
-            if name == "mod.rs" || (depth == 0 && name == "exempt.toml") {
-                continue;
-            }
-            if meta.is_dir() {
-                on_disk.insert(name);
-                check_costs_dir(&path, depth + 1, errors, leaf_count);
-            } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
-                let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
-                on_disk.insert(stem);
-                *leaf_count += 1;
-                let src = fs::read_to_string(&path).unwrap();
-                let parsed = syn::parse_file(&src).unwrap_or_else(|e| panic!("syn parse {}: {e}", path.display()));
-                if !parsed.attrs.is_empty() {
-                    errors.push(format!("{}: file-level attributes forbidden in costs/", path.display()));
-                }
-                fn has_use_rename(tree: &syn::UseTree) -> bool {
-                    match tree {
-                        syn::UseTree::Rename(_) => true,
-                        syn::UseTree::Path(p) => has_use_rename(&p.tree),
-                        syn::UseTree::Group(g) => g.items.iter().any(has_use_rename),
-                        _ => false,
-                    }
-                }
-                fn use_tree_allowed(tree: &syn::UseTree) -> bool {
-                    if has_use_rename(tree) {
-                        return false;
-                    }
-                    match tree {
-                        syn::UseTree::Path(p) if p.ident == "layr_testkit" => true,
-                        syn::UseTree::Path(p) if p.ident == "crate" => {
-                            matches!(&*p.tree, syn::UseTree::Path(s) if s.ident == "support")
-                        }
-                        _ => false,
-                    }
-                }
-                let mut contract_tests = 0usize;
-                for item in &parsed.items {
-                    match item {
-                        Item::Use(u) => {
-                            if !u.attrs.is_empty() || !use_tree_allowed(&u.tree) {
-                                errors.push(format!("{}: costs/ files may only `use crate::support::...` or `use layr_testkit::...` with no attributes", path.display()));
-                            }
-                        }
-                        Item::Fn(f) => {
-                            if f.sig.ident != "contract" {
-                                errors.push(format!(
-                                    "{}: only `#[test] fn contract()` is allowed in costs/, found `{}`",
-                                    path.display(),
-                                    f.sig.ident
-                                ));
-                                continue;
-                            }
-                            if f.attrs.len() != 1 || !f.attrs[0].path().is_ident("test") {
-                                errors.push(format!(
-                                    "{}: fn contract must carry ONLY `#[test]` (no #[should_panic]/#[ignore]/#[cfg])",
-                                    path.display()
-                                ));
-                            }
-                            let is_direct_contract_call = match f.block.stmts.as_slice() {
-                                [syn::Stmt::Expr(Expr::Call(call), _)] if call.attrs.is_empty() => match &*call.func {
-                                    Expr::Path(ExprPath { path: p, attrs, .. }) if attrs.is_empty() => {
-                                        let segs: Vec<String> = p.segments.iter().map(|s| s.ident.to_string()).collect();
-                                        segs == ["cost", "contract"] || segs == ["layr_testkit", "cost", "contract"]
-                                    }
-                                    _ => false,
-                                },
-                                _ => false,
-                            };
-                            if !is_direct_contract_call {
-                                errors.push(format!(
-                                    "{}: fn contract body must be a single unconditional `cost::contract(...)` call",
-                                    path.display()
-                                ));
-                            }
-                            contract_tests += 1;
-                        }
-                        _ => {
+            let mut contract_tests = 0usize;
+            for item in &parsed.items {
+                match item {
+                    Item::Use(u) => {
+                        if !u.attrs.is_empty() || !use_tree_allowed(&u.tree) {
                             errors.push(format!(
-                                "{}: only `use` and `#[test] fn contract()` items are allowed in costs/",
+                                "{}: {root_label}/ files may only `use crate::support::...` or `use layr_testkit::...` with no attributes",
                                 path.display()
                             ));
                         }
                     }
+                    Item::Fn(f) => {
+                        if f.sig.ident != "contract" {
+                            errors.push(format!(
+                                "{}: only `#[test] fn contract()` is allowed in {root_label}/, found `{}`",
+                                path.display(),
+                                f.sig.ident
+                            ));
+                            continue;
+                        }
+                        if f.attrs.len() != 1 || !f.attrs[0].path().is_ident("test") {
+                            errors.push(format!(
+                                "{}: fn contract must carry ONLY `#[test]` (no #[should_panic]/#[ignore]/#[cfg])",
+                                path.display()
+                            ));
+                        }
+                        let is_direct_contract_call = match f.block.stmts.as_slice() {
+                            [syn::Stmt::Expr(Expr::Call(call), _)] if call.attrs.is_empty() => match &*call.func {
+                                Expr::Path(ExprPath { path: p, attrs, .. }) if attrs.is_empty() => {
+                                    let segs: Vec<String> = p.segments.iter().map(|s| s.ident.to_string()).collect();
+                                    segs == ["cost", expected_fn] || segs == ["layr_testkit", "cost", expected_fn]
+                                }
+                                _ => false,
+                            },
+                            _ => false,
+                        };
+                        if !is_direct_contract_call {
+                            errors.push(format!(
+                                "{}: fn contract body must be a single unconditional `cost::{expected_fn}(...)` call",
+                                path.display()
+                            ));
+                        }
+                        contract_tests += 1;
+                    }
+                    _ => errors.push(format!(
+                        "{}: only `use` and `#[test] fn contract()` items are allowed in {root_label}/",
+                        path.display()
+                    )),
                 }
-                if contract_tests != 1 {
-                    errors
-                        .push(format!("{}: expected exactly 1 `#[test] fn contract()`, found {contract_tests}", path.display()));
-                }
-            } else {
-                errors.push(format!("unexpected file in costs/: {}", path.display()));
             }
-        }
-        for orphan in on_disk.difference(&declared) {
-            errors.push(format!("orphan module '{orphan}' in {} not declared in mod.rs", dir.display()));
-        }
-        for missing in declared.difference(&on_disk) {
-            errors.push(format!("mod.rs in {} declares missing module '{missing}'", dir.display()));
+            if contract_tests != 1 {
+                errors.push(format!("{}: expected exactly 1 `#[test] fn contract()`, found {contract_tests}", path.display()));
+            }
+        } else {
+            errors.push(format!("unexpected file in {root_label}/: {}", path.display()));
         }
     }
+    for orphan in on_disk.difference(&declared) {
+        errors.push(format!("orphan module '{orphan}' in {} not declared in mod.rs", dir.display()));
+    }
+    for missing in declared.difference(&on_disk) {
+        errors.push(format!("mod.rs in {} declares missing module '{missing}'", dir.display()));
+    }
+}
 
+#[test]
+fn costs_hierarchy_has_one_strict_contract_per_leaf_and_no_orphans() {
     let it_main = manifest_dir().join("tests/it/main.rs");
     let it_main_ast = syn::parse_file(&fs::read_to_string(&it_main).unwrap()).unwrap();
-    let has_plain_mod_costs = it_main_ast.items.iter().any(|item| match item {
-        Item::Mod(m) => m.ident == "costs" && m.content.is_none() && m.attrs.is_empty(),
-        _ => false,
-    });
+    let has_plain_mod_costs = it_main_ast
+        .items
+        .iter()
+        .any(|item| matches!(item, Item::Mod(m) if m.ident == "costs" && m.content.is_none() && m.attrs.is_empty()));
     assert!(has_plain_mod_costs, "tests/it/main.rs must contain an attribute-free `mod costs;`");
 
     let root = manifest_dir().join("tests/it/costs");
-    let mut errors = Vec::new();
-    let mut leaf_count = 0usize;
-    check_costs_dir(&root, 0, &mut errors, &mut leaf_count);
-    assert!(leaf_count >= 55, "expected >= 55 leaf cost contracts under costs/, found {leaf_count}");
+    let (mut errors, mut leaves) = (Vec::new(), BTreeSet::new());
+    check_contract_dir(&root, &root, 0, "costs", "contract", &mut errors, &mut leaves);
+    assert!(leaves.len() >= 55, "expected >= 55 leaf cost contracts under costs/, found {}", leaves.len());
     assert!(errors.is_empty(), "costs/ hierarchy hygiene check failed:\n  - {}", errors.join("\n  - "));
+}
+
+#[test]
+fn every_network_op_has_strict_costs_net_contract_and_no_orphans() {
+    struct NetOpCollector {
+        ops: BTreeSet<String>,
+        errors: Vec<String>,
+        file: String,
+    }
+    impl<'ast> Visit<'ast> for NetOpCollector {
+        skip_test_visit!(
+            visit_item_mod => ItemMod,
+            visit_item_fn => ItemFn,
+            visit_item_impl => ItemImpl,
+            visit_impl_item_fn => ImplItemFn,
+            visit_item_trait => ItemTrait,
+            visit_trait_item_fn => TraitItemFn,
+            visit_item_const => ItemConst,
+            visit_item_static => ItemStatic,
+        );
+        fn visit_use_rename(&mut self, node: &'ast syn::UseRename) {
+            if node.ident == "NetOp" {
+                self.errors.push(format!("{}: aliasing `NetOp` via `as` is forbidden", self.file));
+            }
+            visit::visit_use_rename(self, node);
+        }
+        fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
+            let is_test = match node {
+                syn::Stmt::Local(l) => has_test_attr(&l.attrs),
+                syn::Stmt::Expr(e, _) => expr_has_test_attr(e),
+                syn::Stmt::Macro(m) => has_test_attr(&m.attrs),
+                syn::Stmt::Item(_) => false,
+            };
+            if !is_test {
+                visit::visit_stmt(self, node);
+            }
+        }
+        fn visit_expr(&mut self, node: &'ast Expr) {
+            if !expr_has_test_attr(node) {
+                visit::visit_expr(self, node);
+            }
+        }
+        fn visit_expr_path(&mut self, node: &'ast ExprPath) {
+            let segs: Vec<String> = node.path.segments.iter().map(|s| s.ident.to_string()).collect();
+            if segs.len() >= 2 && segs[segs.len() - 2] == "NetOp" && segs[segs.len() - 1] == "new" {
+                self.errors.push(format!("{}: NetOp::new must be called directly with a string literal", self.file));
+            }
+            visit::visit_expr_path(self, node);
+        }
+        fn visit_expr_call(&mut self, node: &'ast ExprCall) {
+            if has_test_attr(&node.attrs) {
+                return;
+            }
+            if let Expr::Path(ExprPath { path, .. }) = &*node.func {
+                let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+                if segs.len() >= 2 && segs[segs.len() - 2] == "NetOp" && segs[segs.len() - 1] == "new" {
+                    match node.args.first() {
+                        Some(Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. })) => {
+                            let val = s.value();
+                            let valid = val.split('/').count() == 2
+                                && val.split('/').all(|seg| {
+                                    !seg.is_empty()
+                                        && seg.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                                });
+                            if valid {
+                                self.ops.insert(val);
+                            } else {
+                                self.errors
+                                    .push(format!("{}: invalid NetOp literal `{val}` (must be `<group>/<op>`)", self.file));
+                            }
+                        }
+                        _ => self.errors.push(format!("{}: NetOp::new(...) must take a plain string literal", self.file)),
+                    }
+                    // Visit args only (skip `node.func` so `visit_expr_path` does not flag direct calls).
+                    for arg in &node.args {
+                        self.visit_expr(arg);
+                    }
+                    return;
+                }
+            }
+            visit::visit_expr_call(self, node);
+        }
+    }
+
+    let mut prod_files = Vec::new();
+    for entry in fs::read_dir(v2_crates_root()).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() == "layr-testkit" {
+            continue;
+        }
+        let src_dir = entry.path().join("src");
+        if src_dir.is_dir() {
+            collect_rs_files(&src_dir, &mut prod_files);
+        }
+    }
+    let mut collector = NetOpCollector { ops: BTreeSet::new(), errors: Vec::new(), file: String::new() };
+    for path in prod_files {
+        if path.ends_with("layr-objects/src/cost.rs")
+            || path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with("_tests.rs"))
+        {
+            continue;
+        }
+        let src = fs::read_to_string(&path).unwrap();
+        if let Ok(parsed) = syn::parse_file(&src) {
+            if has_test_attr(&parsed.attrs) {
+                continue;
+            }
+            collector.file = path.display().to_string();
+            collector.visit_file(&parsed);
+        }
+    }
+    assert!(collector.errors.is_empty(), "NetOp::new AST errors:\n  - {}", collector.errors.join("\n  - "));
+    assert!(!collector.ops.is_empty(), "expected production NetOp::new(...) sites");
+
+    let it_main = manifest_dir().join("tests/it/main.rs");
+    let it_main_ast = syn::parse_file(&fs::read_to_string(&it_main).unwrap()).unwrap();
+    let has_mod = it_main_ast
+        .items
+        .iter()
+        .any(|item| matches!(item, Item::Mod(m) if m.ident == "costs_net" && m.content.is_none() && m.attrs.is_empty()));
+    assert!(has_mod, "tests/it/main.rs must contain an attribute-free `mod costs_net;`");
+
+    let root = manifest_dir().join("tests/it/costs_net");
+    let (mut errors, mut covered) = (Vec::new(), BTreeSet::new());
+    check_contract_dir(&root, &root, 0, "costs_net", "net_contract", &mut errors, &mut covered);
+    assert!(errors.is_empty(), "costs_net/ hierarchy hygiene check failed:\n  - {}", errors.join("\n  - "));
+
+    let missing: Vec<_> = collector.ops.difference(&covered).collect();
+    let stale: Vec<_> = covered.difference(&collector.ops).collect();
+    assert!(
+        missing.is_empty() && stale.is_empty(),
+        "costs_net/ must match production NetOp::new(...) 1:1 with zero exemptions.\nMissing: {missing:#?}\nStale: {stale:#?}"
+    );
 }
 
 #[test]
@@ -665,6 +804,7 @@ fn every_cost_counter_is_asserted_in_tests() {
     let all_names: BTreeSet<String> = Cost::ALL.iter().map(|c| format!("{c:?}")).collect();
     let mut files = Vec::new();
     collect_rs_files(&manifest_dir().join("tests/it/costs"), &mut files);
+    collect_rs_files(&manifest_dir().join("tests/it/costs_net"), &mut files);
     collect_rs_files(&manifest_dir().join("tests/it/scenarios"), &mut files);
     files.push(v2_crates_root().join("layr-vfs-core/src/tree_cache.rs"));
     let mut collector = CostAssertionCollector { seen: BTreeSet::new(), all_names };

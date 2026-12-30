@@ -789,9 +789,10 @@ impl ObjectPool {
     }
 
     fn put_blob_inner(&self, data: &[u8], private: bool) -> Result<ObjectId> {
-        if !private && data.len() > CHUNK_THRESHOLD {
-            let chunks = data.chunks(CHUNK_SIZE).map(|chunk| self.put_raw_chunk(chunk)).collect::<Result<_>>()?;
-            return self.put_chunked_manifest(data.len() as u64, chunks);
+        if data.len() > CHUNK_THRESHOLD {
+            let chunks = data.chunks(CHUNK_SIZE).map(|c| self.put_raw_frame(b"RAW1", c, private)).collect::<Result<_>>()?;
+            let manifest = serde_json::to_vec(&ChunkManifest { total_len: data.len() as u64, chunks, chunk_lens: Vec::new() })?;
+            return self.put_raw_frame(b"CHK1", &manifest, private);
         }
         self.put_raw_frame(b"RAW1", data, private)
     }

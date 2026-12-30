@@ -9,8 +9,11 @@
 use crate::erofs::{DEFAULT_IMAGE_CHUNK_SIZE, build_erofs_tree_to_pool};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
+use http::Method;
 use layr_core::now_unix;
+use layr_net::MeteredHttpClient;
 use layr_objects::ObjectPool;
+use layr_objects::cost::NetOp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -155,19 +158,15 @@ fn sha256_digest(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
 
-fn with_opt_auth(req: reqwest::blocking::RequestBuilder, auth: Option<&str>) -> reqwest::blocking::RequestBuilder {
-    match auth {
-        Some(a) => req.header("Authorization", a),
-        None => req,
+fn oci_headers<'a>(ct: Option<&'a str>, auth: Option<&'a str>) -> Vec<(&'a str, &'a str)> {
+    let mut h = Vec::with_capacity(2);
+    if let Some(c) = ct {
+        h.push(("Content-Type", c));
     }
-}
-
-fn check_oci_resp(resp: reqwest::blocking::Response, label: &str) -> Result<reqwest::blocking::Response> {
-    if resp.status().is_success() {
-        return Ok(resp);
+    if let Some(a) = auth {
+        h.push(("Authorization", a));
     }
-    let status = resp.status();
-    bail!("{label} ({status}): {}", resp.text().unwrap_or_default());
+    h
 }
 
 /// Build a tiny valid empty gzipped tar layer (~120 bytes) + OCI config + 2 KiB OCI v1.1 manifest
@@ -236,22 +235,21 @@ fn push_layr_oci_manifest(oci_ref: &str, spec: &ImageComposeSpec, tree_id: &str,
     let (layer_gz, layer_digest, config_bytes, config_digest, manifest_bytes, manifest_digest) =
         build_layr_oci_artifacts(spec, tree_id, total_bytes)?;
     let auth = resolve_oci_auth_header(host, spec.oci_auth_token.as_deref())?;
-    let client = layr_net::build_blocking_http_client(std::time::Duration::from_secs(60), None, false)?;
+    let client = MeteredHttpClient::new(std::time::Duration::from_secs(60), None)?;
 
     upload_oci_blob(&client, &base, repo, &layer_digest, &layer_gz, auth.as_deref())?;
     upload_oci_blob(&client, &base, repo, &config_digest, &config_bytes, auth.as_deref())?;
 
     let manifest_url = format!("{base}/v2/{repo}/manifests/{tag}");
-    let req = with_opt_auth(
-        client.put(&manifest_url).header("Content-Type", "application/vnd.oci.image.manifest.v1+json").body(manifest_bytes),
-        auth.as_deref(),
-    );
-    check_oci_resp(req.send().with_context(|| format!("PUT {manifest_url}"))?, "OCI manifest push failed")?;
+    let hdrs = oci_headers(Some("application/vnd.oci.image.manifest.v1+json"), auth.as_deref());
+    client
+        .send_blocking(NetOp::new("oci/manifest_put"), Method::PUT, &manifest_url, &hdrs, manifest_bytes)?
+        .ensure_ok("OCI manifest push failed")?;
     Ok(manifest_digest)
 }
 
 fn upload_oci_blob(
-    client: &reqwest::blocking::Client,
+    client: &MeteredHttpClient,
     base: &str,
     repo: &str,
     digest: &str,
@@ -259,20 +257,19 @@ fn upload_oci_blob(
     auth: Option<&str>,
 ) -> Result<()> {
     let head_url = format!("{base}/v2/{repo}/blobs/{digest}");
-    if with_opt_auth(client.head(&head_url), auth).send().is_ok_and(|r| r.status().is_success()) {
+    let auth_hdrs = oci_headers(None, auth);
+    if client
+        .send_blocking(NetOp::new("oci/blob_head"), Method::HEAD, &head_url, &auth_hdrs, Vec::new())
+        .is_ok_and(|r| r.status().is_success())
+    {
         return Ok(());
     }
 
     let start_url = format!("{base}/v2/{repo}/blobs/uploads/");
-    let sresp = check_oci_resp(
-        with_opt_auth(client.post(&start_url), auth).send().with_context(|| format!("POST {start_url}"))?,
-        "OCI upload init failed",
-    )?;
-    let loc = sresp
-        .headers()
-        .get("location")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| anyhow!("OCI upload init response missing Location header"))?;
+    let sresp = client
+        .send_blocking(NetOp::new("oci/blob_upload"), Method::POST, &start_url, &auth_hdrs, Vec::new())?
+        .ensure_ok("OCI upload init failed")?;
+    let loc = sresp.header("location").ok_or_else(|| anyhow!("OCI upload init response missing Location header"))?;
     let sep = if loc.contains('?') { '&' } else { '?' };
     let (put_url, send_auth) = if loc.starts_with("http://") || loc.starts_with("https://") {
         let same_origin = loc.strip_prefix(base).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?']));
@@ -280,11 +277,10 @@ fn upload_oci_blob(
     } else {
         (format!("{base}{loc}{sep}digest={digest}"), true)
     };
-    let preq = with_opt_auth(
-        client.put(&put_url).header("Content-Type", "application/octet-stream").body(data.to_vec()),
-        send_auth.then_some(auth).flatten(),
-    );
-    check_oci_resp(preq.send().with_context(|| format!("PUT {put_url}"))?, "OCI blob PUT failed")?;
+    let put_hdrs = oci_headers(Some("application/octet-stream"), send_auth.then_some(auth).flatten());
+    client
+        .send_blocking(NetOp::new("oci/blob_upload"), Method::PUT, &put_url, &put_hdrs, data.to_vec())?
+        .ensure_ok("OCI blob PUT failed")?;
     Ok(())
 }
 
@@ -303,7 +299,7 @@ fn resolve_oci_auth_header(host: &str, explicit_token: Option<&str>) -> Result<O
         let parts: Vec<&str> = host.split('.').collect();
         if parts.len() >= 6 {
             let region = parts[3];
-            let out = Command::new("aws").args(["ecr", "get-login-password", "--region", region]).output();
+            let out = layr_net::run_aws(&["ecr", "get-login-password", "--region", region], &[]);
             if let Ok(o) = out
                 && o.status.success()
             {

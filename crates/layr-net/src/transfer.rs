@@ -431,33 +431,28 @@ fn diff_git_tree_local(
     }
 }
 
-fn expand_blob(pool: &ObjectPool, id: &ObjectId, priv_: bool, out: &mut BTreeMap<ObjectId, bool>) -> Result<()> {
+fn expand_blob(pool: &ObjectPool, id: &ObjectId, priv_: bool, strict: bool, out: &mut BTreeMap<ObjectId, bool>) -> Result<()> {
+    if !strict && !pool.has_blob(id) {
+        return Ok(());
+    }
     let mut cl = HashSet::new();
-    pool.collect_blob_closure(id, &mut cl)?;
+    let res = pool.collect_blob_closure(id, &mut cl);
+    if strict {
+        res?;
+    } else if res.is_err() {
+        return Ok(());
+    }
     for c in cl {
         *out.entry(c).or_default() |= priv_;
     }
     Ok(())
 }
 
-fn expand_blob_opt(pool: &ObjectPool, id: &ObjectId, out: &mut BTreeMap<ObjectId, bool>) {
-    if pool.has_blob(id) {
-        let _ = expand_blob(pool, id, false, out);
-    }
-}
-
 fn collect_cache_tree_closure(pool: &ObjectPool, id: &ObjectId, out: &mut BTreeMap<ObjectId, bool>, strict: bool) -> Result<()> {
     if out.contains_key(id) {
         return Ok(());
     }
-    if strict {
-        expand_blob(pool, id, false, out)?;
-    } else {
-        if !pool.has_blob(id) {
-            return Ok(());
-        }
-        expand_blob_opt(pool, id, out);
-    }
+    expand_blob(pool, id, false, strict, out)?;
     if let Ok(raw) = pool.get_blob(id)
         && let Ok(tree) = Tree::decode(&raw)
     {
@@ -465,10 +460,8 @@ fn collect_cache_tree_closure(pool: &ObjectPool, id: &ObjectId, out: &mut BTreeM
             if let Some(s) = e.object_id {
                 if e.kind == EntryKind::Dir {
                     collect_cache_tree_closure(pool, &s, out, strict)?;
-                } else if strict {
-                    expand_blob(pool, &s, false, out)?;
                 } else {
-                    expand_blob_opt(pool, &s, out);
+                    expand_blob(pool, &s, false, strict, out)?;
                 }
             }
         }
@@ -481,6 +474,7 @@ pub(crate) fn collect_push_objects(
     snap: &ProjectMetaSnapshot,
     caches: bool,
     common: &[String],
+    remote_refs: &HashSet<(&str, &str)>,
 ) -> Result<(BTreeMap<ObjectId, bool>, BTreeSet<GitOid>, Vec<WireCommitRecord>, usize)> {
     let (pool, mut blobs, mut git) = (&repo.pool, BTreeMap::new(), BTreeSet::new());
     let keys = repo.all_layer_keys().unwrap_or_default();
@@ -513,17 +507,21 @@ pub(crate) fn collect_push_objects(
             }
         } else {
             if let Ok(o) = ObjectId::from_hex(&c.oid) {
-                expand_blob(pool, &o, true, &mut blobs)?;
+                expand_blob(pool, &o, true, true, &mut blobs)?;
             }
             if let Ok(t) = ObjectId::from_hex(&c.tree_id) {
-                expand_blob(pool, &t, true, &mut blobs)?;
+                expand_blob(pool, &t, true, true, &mut blobs)?;
                 for id in private_tree_blobs(pool, &keys, &c.layer, &t) {
-                    expand_blob(pool, &id, true, &mut blobs)?;
+                    expand_blob(pool, &id, true, true, &mut blobs)?;
                 }
             }
         }
     }
     for r in &snap.refs {
+        if gl.contains(&r.layer) && remote_refs.contains(&(r.layer.as_str(), r.target_oid.as_str())) {
+            skipped += 1;
+            continue;
+        }
         if gl.contains(&r.layer)
             && !c_anc.contains(r.target_oid.as_str())
             && let Ok(go) = GitOid::from_hex(&r.target_oid)
@@ -563,7 +561,7 @@ pub(crate) fn collect_push_objects(
         pubs.extend(snap.action_cache.iter().map(|ac| &ac.object_id));
     }
     for id in pubs.into_iter().filter_map(|h| ObjectId::from_hex(h).ok()) {
-        expand_blob_opt(pool, &id, &mut blobs);
+        expand_blob(pool, &id, false, false, &mut blobs)?;
     }
     Ok((blobs, git, delta, skipped))
 }
@@ -587,6 +585,7 @@ pub(crate) async fn push_objects_s3(
             }
             let Some((_, f)) = obj.load(&p, false)? else { return Ok(None) };
             s.put_bytes_async(&key, f).await?;
+            cost::inc(Cost::NetObjectsSent);
             Ok(Some((obj, true)))
         }
     })
@@ -670,6 +669,7 @@ async fn push_chunk(
         let ok = sup != Some(false) && c.batch_put(&frames).await?;
         sup = Some(ok);
         if ok {
+            cost::add(Cost::NetObjectsSent, frames.len() as u64);
             pushed.extend(objs);
         } else {
             singles.extend(objs);
@@ -746,6 +746,7 @@ pub(crate) async fn push_objects_peer(
                     WireObject::Blob(id, pr) => c.put_blob(&id, &f, pr).await?,
                     WireObject::Git(o) => c.put_git(&o, &f).await?,
                 }
+                cost::inc(Cost::NetObjectsSent);
                 Ok(Some(obj))
             }
         })

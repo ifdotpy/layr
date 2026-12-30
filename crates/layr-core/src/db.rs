@@ -3,9 +3,11 @@
 //! ONLY for pure metadata reads/writes, never across filesystem scans, builds, or network I/O.
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, OpenFlags, Transaction, params};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 fn attach_cost_trace(conn: &mut Connection) {
@@ -58,7 +60,7 @@ impl std::fmt::Debug for ProjectDb {
 #[cfg(unix)]
 fn file_identity(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
 // Without a stable file identity, with_conn opens a fresh connection rather
@@ -101,7 +103,7 @@ impl WarmCacheAttach {
              DO UPDATE SET tree_id=excluded.tree_id, baseline_mtime=excluded.baseline_mtime, bytes=excluded.bytes,
                format=excluded.format,
                created_at=MAX(cache_entries.created_at, excluded.created_at), last_used_at=MAX(cache_entries.last_used_at, excluded.last_used_at)",
-            rusqlite::params![commit, self.cache_name, self.os, self.arch, self.toolchain,
+            params![commit, self.cache_name, self.os, self.arch, self.toolchain,
                 self.tree_id.to_hex(), self.baseline_mtime, self.bytes as i64, created, used, self.effective_format()],
         ).with_context(|| format!("publish cache '{}'", self.cache_name))?;
         Ok(())
@@ -119,10 +121,9 @@ impl WarmCacheAttach {
                 "SELECT toolchain, created_at, last_used_at FROM cache_entries
                  WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain IN (?5, ?6)",
             )?;
-            let rows = stmt
-                .query_map(rusqlite::params![commit, self.cache_name, self.os, self.arch, self.toolchain, sibling], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })?;
+            let rows = stmt.query_map(params![commit, self.cache_name, self.os, self.arch, self.toolchain, sibling], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
             rows.collect::<rusqlite::Result<_>>()?
         };
         let mut max_used = used;
@@ -137,7 +138,7 @@ impl WarmCacheAttach {
         let delete = |toolchain: &str| {
             tx.execute(
                 "DELETE FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain=?5",
-                rusqlite::params![commit, self.cache_name, self.os, self.arch, toolchain],
+                params![commit, self.cache_name, self.os, self.arch, toolchain],
             )
         };
         if let Some((win_tc, _, win_used)) = winner {
@@ -145,7 +146,7 @@ impl WarmCacheAttach {
             if max_used > *win_used {
                 tx.execute(
                     "UPDATE cache_entries SET last_used_at=?1 WHERE commit_oid=?2 AND cache_name=?3 AND os=?4 AND arch=?5 AND toolchain=?6",
-                    rusqlite::params![max_used, commit, self.cache_name, self.os, self.arch, win_tc],
+                    params![max_used, commit, self.cache_name, self.os, self.arch, win_tc],
                 )?;
             }
             return Ok(());
@@ -357,7 +358,7 @@ pub fn insert_attachment_ignore_tx(
 ) -> Result<usize> {
     Ok(tx.execute(
         "INSERT OR IGNORE INTO attachments(id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        rusqlite::params![id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at],
+        params![id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at],
     )?)
 }
 
@@ -395,6 +396,20 @@ fn wal_path_for(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn has_nonempty_wal(path: &Path) -> bool {
+    wal_path_for(path).symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+fn schema_version(conn: &Connection) -> rusqlite::Result<i32> {
+    conn.pragma_query_value(None, "user_version", |r| r.get(0))
+}
+
+fn has_user_tables(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%')", [], |r| {
+        r.get(0)
+    })
+}
+
 fn ro_uri(path: &Path, mode: &str) -> String {
     let enc = path.to_string_lossy().replace('%', "%25").replace('?', "%3F").replace('#', "%23");
     if mode.is_empty() { format!("file:{enc}?mode=ro") } else { format!("file:{enc}?mode=ro&{mode}") }
@@ -426,22 +441,18 @@ impl ProjectDb {
 
     /// Inspect `PRAGMA user_version` without opening read-write or creating/checkpointing WAL sidecars.
     pub fn open_probe_schema_version(path: &Path) -> Option<i32> {
-        let conn = Self::open_ro_wal_aware(path).ok()?;
-        conn.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0)).ok()
+        schema_version(&Self::open_ro_wal_aware(path).ok()?).ok()
     }
 
     /// Open an existing database strictly read-only without creating `-wal`/`-shm` sidecars when
     /// no non-empty WAL is present, and without checkpointing or mutating an existing WAL.
     pub(crate) fn open_ro_wal_aware(path: &Path) -> Result<Connection> {
-        let has_wal = wal_path_for(path).symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
-        let mut conn = if !has_wal {
-            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                | rusqlite::OpenFlags::SQLITE_OPEN_URI
-                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut conn = if !has_nonempty_wal(path) {
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
             Connection::open_with_flags(ro_uri(path, "immutable=1"), flags)
                 .with_context(|| format!("open sqlite read-only {}", path.display()))?
         } else {
-            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
             match Connection::open_with_flags(path, flags) {
                 Ok(c) => c,
                 Err(e) => {
@@ -462,7 +473,7 @@ impl ProjectDb {
             return Self::open_existing(&path);
         }
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent)?;
         }
         let db = Self::with_path(path);
         db.init_schema()?;
@@ -489,13 +500,11 @@ impl ProjectDb {
 
     pub(crate) fn inspect_project(path: &Path, recover: bool) -> std::result::Result<Connection, Option<bool>> {
         use std::io::Read;
-        match std::fs::metadata(path) {
+        match fs::metadata(path) {
             Ok(m) if m.is_file() && m.len() < 16 => return Err(Some(false)),
             Ok(m) if m.is_file() => {}
             Ok(_) => return Err(Some(false)),
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
-                return Err(Some(false));
-            }
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Err(Some(false)),
             Err(_) => return Err(None),
         }
         let inspect = |conn: &Connection| {
@@ -526,14 +535,14 @@ impl ProjectDb {
             Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::NotADatabase) => {
                 // Distinguish plain non-SQLite files (`Some(false)`) from a corrupted SQLite header (`None`).
                 drop(conn);
-                let Ok(mut f) = std::fs::File::open(path) else {
+                let Ok(mut f) = fs::File::open(path) else {
                     return Err(None);
                 };
                 let mut hdr = [0u8; 16];
                 match f.read_exact(&mut hdr) {
                     Ok(()) if &hdr == b"SQLite format 3\0" => Err(None),
                     Ok(()) => Err(Some(false)),
-                    Err(ioe) if ioe.kind() == std::io::ErrorKind::UnexpectedEof => Err(Some(false)),
+                    Err(ioe) if ioe.kind() == ErrorKind::UnexpectedEof => Err(Some(false)),
                     Err(_) => Err(None),
                 }
             }
@@ -552,19 +561,15 @@ impl ProjectDb {
         // Only after SQLite has checked the lock and failed to open -shm
         // may we read a checkpointed database with an empty WAL directly.
         let mode = match wal_path_for(path).symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "immutable=1",
+            Err(e) if e.kind() == ErrorKind::NotFound => "immutable=1",
             Ok(m) if after_cantopen && m.is_file() && m.len() == 0 => "immutable=1",
             Ok(m) if recover && m.is_file() && m.len() > 0 => "",
             _ => "readonly_shm=1",
         };
-        let uri = ro_uri(path, mode);
-        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-            | rusqlite::OpenFlags::SQLITE_OPEN_URI
-            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(&uri, flags);
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         // Once the 16-byte SQLite header matched, ANY open/query error (including NotADatabase on
         // corrupted header bytes like byte 21, DatabaseCorrupt, Busy, or Locked) fails closed (`None`).
-        let mut conn = conn.ok()?;
+        let mut conn = Connection::open_with_flags(ro_uri(path, mode), flags).ok()?;
         configure_conn(&mut conn, Duration::from_millis(50), false).ok()?;
         Some(conn)
     }
@@ -581,34 +586,25 @@ impl ProjectDb {
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
         use rusqlite::config::DbConfig;
         let path = path.as_ref().to_path_buf();
-        if let Ok(m) = std::fs::metadata(&path)
+        if let Ok(m) = fs::metadata(&path)
             && m.len() > 0
             && m.len() < 512
         {
             anyhow::bail!("corrupt or truncated sqlite database {}", path.display());
         }
-        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let before = file_identity(&path);
         let mut conn =
             Connection::open_with_flags(&path, flags).with_context(|| format!("open existing sqlite {}", path.display()))?;
         let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
         let file = before.filter(|b| file_identity(&path) == Some(*b)); // no replace raced the open
         configure_conn(&mut conn, BUSY_TIMEOUT, true)?;
-        let ver: i32 = conn
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .with_context(|| format!("read schema version of {}", path.display()))?;
+        let ver = schema_version(&conn).with_context(|| format!("read schema version of {}", path.display()))?;
         let db = Self::with_path(path.clone());
         if ver < CURRENT_SCHEMA_VERSION {
-            let has_tables: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%')",
-                    [],
-                    |r| r.get(0),
-                )
-                .with_context(|| format!("read schema tables of {}", path.display()))?;
+            let has_tables = has_user_tables(&conn).with_context(|| format!("read schema tables of {}", path.display()))?;
             if ver > 0 || has_tables {
-                let has_wal = wal_path_for(&path).symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
-                if !has_wal {
+                if !has_nonempty_wal(&path) {
                     // Clean up any empty temporary -wal/-shm sidecars created by opening a clean WAL DB.
                     let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false);
                 }
@@ -621,7 +617,7 @@ impl ProjectDb {
             let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false);
             if let Some(file) = file {
                 // Keep the connection that checked the schema as this handle's shared connection.
-                *db.shared.lock().unwrap_or_else(|e| e.into_inner()) = Some(SharedConn { conn, file });
+                *db.lock_shared() = Some(SharedConn { conn, file });
             }
         }
         Ok(db)
@@ -631,12 +627,16 @@ impl ProjectDb {
         Self { path, shared: Arc::new(Mutex::new(None)) }
     }
 
+    fn lock_shared(&self) -> MutexGuard<'_, Option<SharedConn>> {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Run `f` on this handle's shared connection, taken out of the slot so no lock is held
     /// while `f` runs: nested and racing calls open their own connection instead of waiting,
     /// and a panic drops it (rolling back its transaction) without poisoning the lock. It goes
     /// back only with no transaction open, so the next call never reads an old snapshot.
     fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
-        let taken = self.shared.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let taken = self.lock_shared().take();
         let before = file_identity(&self.path);
         let mut shared = match taken.filter(|s| before == Some(s.file)) {
             Some(shared) => shared,
@@ -647,7 +647,7 @@ impl ProjectDb {
             },
         };
         let out = f(&mut shared.conn);
-        let mut slot = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.lock_shared();
         if shared.conn.is_autocommit() && slot.is_none() {
             *slot = Some(shared);
         }
@@ -657,8 +657,7 @@ impl ProjectDb {
     /// True when the database was written by a newer Layr (higher `user_version`). Sweepers must
     /// then stop: the newer schema may hold roots this binary does not know.
     pub fn schema_is_newer_than_binary(&self) -> Result<bool> {
-        let ver: i32 = self.read(|conn| Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?))?;
-        Ok(ver > CURRENT_SCHEMA_VERSION)
+        Ok(self.read(|conn| Ok(schema_version(conn)?))? > CURRENT_SCHEMA_VERSION)
     }
 
     /// For sweepers scoped to one project: refuse before any row or folder changes.
@@ -695,7 +694,7 @@ impl ProjectDb {
         }
         let sql =
             format!("DELETE FROM cache_entries WHERE rowid IN (SELECT rowid FROM ({CACHE_BUCKET_RANK_FROM}) WHERE rn > ?1)");
-        self.write(|tx| Ok(tx.execute(&sql, rusqlite::params![keep_entries as i64])?))
+        self.write(|tx| Ok(tx.execute(&sql, params![keep_entries as i64])?))
     }
 
     pub fn prune_action_cache_to_bytes(&self, max_bytes: u64) -> Result<usize> {
@@ -714,30 +713,19 @@ impl ProjectDb {
 
     pub fn prune_action_cache_to_bytes_keeping(&self, trigger_bytes: u64, target_bytes: u64, keep: &[&str]) -> Result<usize> {
         // O(1) read fast path: skip full-table scans on every store, and never touch newer schemas.
-        let fast: Option<(i32, Option<u64>)> = self.read(|c| {
-            let ver: i32 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            if ver > CURRENT_SCHEMA_VERSION {
-                return Ok(Some((ver, None)));
-            }
-            let total = c
-                .query_row("SELECT total_bytes FROM action_cache_meta WHERE id = 1", [], |r| r.get::<_, i64>(0))
-                .ok()
+        let (ver, total_opt) = self.read(|c| {
+            let ver = schema_version(c)?;
+            let total = (ver <= CURRENT_SCHEMA_VERSION)
+                .then(|| c.query_row("SELECT total_bytes FROM action_cache_meta WHERE id = 1", [], |r| r.get::<_, i64>(0)).ok())
+                .flatten()
                 .map(|v| v.max(0) as u64);
-            Ok(Some((ver, total)))
+            Ok((ver, total))
         })?;
-        if let Some((ver, total_opt)) = fast {
-            if ver > CURRENT_SCHEMA_VERSION {
-                return Ok(0);
-            }
-            if let Some(total_now) = total_opt
-                && total_now <= trigger_bytes
-            {
-                return Ok(0);
-            }
+        if ver > CURRENT_SCHEMA_VERSION || total_opt.is_some_and(|total| total <= trigger_bytes) {
+            return Ok(0);
         }
         self.write(|tx| {
-            let ver: i32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            if ver > CURRENT_SCHEMA_VERSION {
+            if schema_version(tx)? > CURRENT_SCHEMA_VERSION {
                 return Ok(0);
             }
             let mut total = Self::ensure_action_cache_accounting_tx(tx)?;
@@ -754,7 +742,7 @@ impl ProjectDb {
             let mut del_stmt = tx.prepare("DELETE FROM action_cache WHERE key = ?1")?;
             while total > target_bytes {
                 let batch: Vec<(String, u64, i64, i64, i64)> = select_stmt
-                    .query_map(rusqlite::params![cursor.0, cursor.1, cursor.2], |r| {
+                    .query_map(params![cursor.0, cursor.1, cursor.2], |r| {
                         Ok((r.get(0)?, r.get::<_, i64>(1)?.max(0) as u64, r.get(2)?, r.get(3)?, r.get(4)?))
                     })?
                     .collect::<std::result::Result<_, _>>()?;
@@ -769,7 +757,7 @@ impl ProjectDb {
                     if keep.contains(&key.as_str()) {
                         continue;
                     }
-                    deleted += del_stmt.execute(rusqlite::params![key])?;
+                    deleted += del_stmt.execute(params![key])?;
                     total = total.saturating_sub(bytes);
                 }
             }
@@ -785,7 +773,7 @@ impl ProjectDb {
             let Some(rowid): Option<i64> = tx.query_row(&sql, [], |r| r.get(0)).ok() else {
                 return Ok(false);
             };
-            Ok(tx.execute("DELETE FROM cache_entries WHERE rowid = ?1", rusqlite::params![rowid])? > 0)
+            Ok(tx.execute("DELETE FROM cache_entries WHERE rowid = ?1", params![rowid])? > 0)
         })
     }
 
@@ -793,7 +781,7 @@ impl ProjectDb {
     pub fn prune_cache_entries(&self, cache_name: Option<&str>) -> Result<usize> {
         self.write(|tx| {
             let n = match cache_name {
-                Some(name) => tx.execute("DELETE FROM cache_entries WHERE cache_name = ?1", rusqlite::params![name])?,
+                Some(name) => tx.execute("DELETE FROM cache_entries WHERE cache_name = ?1", params![name])?,
                 None => tx.execute("DELETE FROM cache_entries", [])?,
             };
             Ok(n)
@@ -828,7 +816,7 @@ impl ProjectDb {
     }
 
     fn init_schema(&self) -> Result<()> {
-        *self.shared.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.lock_shared() = None;
         let conn = self.connect()?;
         let mode: String = conn
             .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
@@ -840,16 +828,11 @@ impl ProjectDb {
         // Serialize fresh schema creation and check both user_version and sqlite_master inside
         // one IMMEDIATE write transaction so concurrent first opens never race.
         self.write(|tx| {
-            let ver: i32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            let ver = schema_version(tx)?;
             if ver >= CURRENT_SCHEMA_VERSION {
                 return Ok(());
             }
-            let has_tables: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%')",
-                [],
-                |r| r.get(0),
-            )?;
-            if ver > 0 || has_tables {
+            if ver > 0 || has_user_tables(tx)? {
                 return Err(Self::legacy_schema_err(&self.path, ver));
             }
             tx.execute_batch(SCHEMA)?;

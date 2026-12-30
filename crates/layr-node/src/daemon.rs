@@ -816,20 +816,21 @@ impl DaemonState {
     }
 
     pub fn handle_health(&self) -> NodeHealthResponse {
-        let draining = self.is_draining();
+        let (draining, s) = (self.is_draining(), &self.engine.stats);
+        let g = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
         NodeHealthResponse {
-            status: if draining { "draining" } else { "ok" }.to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            status: if draining { "draining" } else { "ok" }.into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             active_ro_trees: self.engine.active_ro_trees(),
             active_pod_mounts: self.active_mounts(),
-            mem_hits: self.engine.stats.mem_hits.load(Ordering::Relaxed),
-            nvme_hits: self.engine.stats.nvme_hits.load(Ordering::Relaxed),
-            remote_fetches: self.engine.stats.remote_fetches.load(Ordering::Relaxed),
-            remote_rpcs: self.engine.stats.remote_rpcs.load(Ordering::Relaxed),
-            bytes_fetched: self.engine.stats.bytes_fetched.load(Ordering::Relaxed),
+            mem_hits: g(&s.mem_hits),
+            nvme_hits: g(&s.nvme_hits),
+            remote_fetches: g(&s.remote_fetches),
+            remote_rpcs: g(&s.remote_rpcs),
+            bytes_fetched: g(&s.bytes_fetched),
             nvme_pool_bytes: self.engine.nvme_pool_bytes(),
-            hotset_prefetched_chunks: self.engine.stats.hotset_prefetched_chunks.load(Ordering::Relaxed),
-            block_backend: resolve_block_backend(self.cfg.block_backend).as_str().to_string(),
+            hotset_prefetched_chunks: g(&s.hotset_prefetched_chunks),
+            block_backend: resolve_block_backend(self.cfg.block_backend).as_str().into(),
             raw_images_by_name: true,
             draining,
             active_ro_leases: self.engine.active_ro_lease_count(),

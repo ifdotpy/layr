@@ -130,8 +130,7 @@ impl FileHistory<'_> {
             }
             let lines = WhySpan { start_line: r.start + 1, end_line: r.end };
             let Some(rev) = rev else { return Some(Span { lines, detail: Source::Worktree }) };
-            let mut history =
-                History { rev: rev.into(), origins: Vec::new(), origins_truncated: false, unresolved: blame.is_none() };
+            let mut history = History { rev: rev.into(), origins: vec![], origins_truncated: false, unresolved: blame.is_none() };
             if let (Some(blame), Some(repo)) = (blame, self.local) {
                 let start = lines.start_line - blame.rows[0].line;
                 let rows = &blame.rows[start..start + r.len()];

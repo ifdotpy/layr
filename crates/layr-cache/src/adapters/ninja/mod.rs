@@ -2,13 +2,15 @@
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
-use std::{fs, path::Path, process::Command};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::{fs, process::Command};
 
 use super::{
     C_DRIVERS, CACHE_META_FILE, CLANG_REVISION, CacheAdapter, MtimeUnavailable, RUST_REVISION, RelocateContext, RelocateReport,
     checkout_revisions, clamp_baseline_mtime, executable_path, normalize_prefix, workspace_binary_at, workspace_version,
 };
-use crate::cache_common::dep_matches_unbumpable;
+use crate::cache_common::{dep_matches_unbumpable, find_ninja_rule_colon, tokenize_makefile_prereqs};
 
 mod log;
 pub(crate) use log::bound_by_ninja_log;
@@ -87,10 +89,10 @@ impl CacheAdapter for NinjaAdapter {
 
 #[derive(Default)]
 struct NinjaScan {
-    visited: std::collections::HashSet<(std::path::PathBuf, bool)>,
+    visited: HashSet<(PathBuf, bool)>,
     extra_deps: Vec<String>,
     outside_out: bool,
-    legacy_secs: std::collections::HashMap<u64, u32>,
+    legacy_secs: HashMap<u64, u32>,
 }
 
 fn has_non_out_var(s: &str) -> bool {
@@ -126,37 +128,40 @@ fn run_verify(ctx: &RelocateContext, rep: &mut RelocateReport, unbumpable: &[Str
             if p.is_file() {
                 verify_ninja_file_recursive(&p, ctx, old_prefix.as_deref(), &new_prefix, base, unbumpable, &mut scan, true)?;
             }
-        } else if df.starts_with('/') || df.contains("..") || scan.outside_out || has_non_out_var(&df) {
-            bail!(MtimeUnavailable(format!("cannot verify ninja depfile '{df}' for unbumpable input '{}'", unbumpable[0])));
-        } else if df.ends_with(".d") {
             continue;
-        } else if let Some((_, ext)) = df.rsplit_once('.')
-            && !ext.is_empty()
-            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
-        {
-            let mut stack = vec![ctx.cache_dir.clone()];
-            while let Some(d) = stack.pop() {
-                for e in fs::read_dir(&d)?.flatten() {
-                    let p = e.path();
-                    if p.is_dir() {
-                        stack.push(p);
-                    } else if p.extension().and_then(|s| s.to_str()) == Some(ext) {
-                        verify_ninja_file_recursive(
-                            &p,
-                            ctx,
-                            old_prefix.as_deref(),
-                            &new_prefix,
-                            base,
-                            unbumpable,
-                            &mut scan,
-                            true,
-                        )?;
+        }
+        if !df.starts_with('/') && !df.contains("..") && !scan.outside_out && !has_non_out_var(&df) {
+            if df.ends_with(".d") {
+                continue;
+            }
+            if let Some((_, ext)) = df.rsplit_once('.')
+                && !ext.is_empty()
+                && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                let mut stack = vec![ctx.cache_dir.clone()];
+                while let Some(d) = stack.pop() {
+                    for e in fs::read_dir(&d)?.flatten() {
+                        let p = e.path();
+                        if p.is_dir() {
+                            stack.push(p);
+                        } else if p.extension().and_then(|s| s.to_str()) == Some(ext) {
+                            verify_ninja_file_recursive(
+                                &p,
+                                ctx,
+                                old_prefix.as_deref(),
+                                &new_prefix,
+                                base,
+                                unbumpable,
+                                &mut scan,
+                                true,
+                            )?;
+                        }
                     }
                 }
+                continue;
             }
-        } else {
-            bail!(MtimeUnavailable(format!("cannot verify ninja depfile '{df}' for unbumpable input '{}'", unbumpable[0])));
         }
+        bail!(MtimeUnavailable(format!("cannot verify ninja depfile '{df}' for unbumpable input '{}'", unbumpable[0])));
     }
     Ok(())
 }
@@ -368,10 +373,12 @@ fn verify_ninja_file_recursive(
         {
             bail!("foreign absolute path '{old}' found in {}:{}", path.display(), idx + 1);
         }
+        let binding =
+            |key: &str| line.strip_prefix(key)?.trim_start_matches(' ').strip_prefix('=').map(|r| r.trim_start_matches(' '));
         if is_dep {
-            if let Some(colon) = crate::cache_common::find_ninja_rule_colon(&line) {
+            if let Some(colon) = find_ninja_rule_colon(&line) {
                 let mut err = None;
-                crate::cache_common::tokenize_makefile_prereqs(&line[colon + 1..], true, |tok| {
+                tokenize_makefile_prereqs(&line[colon + 1..], true, |tok| {
                     if err.is_none() {
                         err = check_ninja_dep(
                             &tok,
@@ -391,16 +398,15 @@ fn verify_ninja_file_recursive(
                 }
             }
         } else if !unbumpable.is_empty()
-            && let Some(rhs) = line.strip_prefix("depfile").and_then(|r| r.trim_start_matches(' ').strip_prefix('='))
+            && let Some(rhs) = binding("depfile")
         {
-            let rhs = rhs.trim_start_matches(' ');
             if !rhs.is_empty() && (!rhs.ends_with(".d") || rhs.starts_with('/') || rhs.contains("..") || rhs.contains('$')) {
                 scan.extra_deps.push(rhs.to_owned());
             }
         } else if !unbumpable.is_empty()
-            && let Some(rhs) = line.strip_prefix("dyndep").and_then(|r| r.trim_start_matches(' ').strip_prefix('='))
+            && let Some(rhs) = binding("dyndep")
         {
-            includes.extend(tokenize_ninja(rhs.trim_start_matches(' '), false)?);
+            includes.extend(tokenize_ninja(rhs, false)?);
         } else if ["build ", "include ", "subninja ", "default "].iter().any(|p| line.starts_with(p)) {
             let is_inc = line.starts_with("include ") || line.starts_with("subninja ");
             let rest = line.split_once(' ').map_or("", |(_, r)| r);
@@ -424,7 +430,7 @@ fn verify_ninja_file_recursive(
         }
     }
     for inc in includes {
-        let inc_path = if Path::new(&inc).is_absolute() { std::path::PathBuf::from(&inc) } else { ctx.cache_dir.join(&inc) };
+        let inc_path = ctx.cache_dir.join(&inc);
         if !inc_path.is_file() {
             bail!(MtimeUnavailable(format!("cannot verify ninja include '{inc}' for unbumpable input '{}'", unbumpable[0])));
         }

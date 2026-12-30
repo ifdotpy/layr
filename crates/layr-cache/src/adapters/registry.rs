@@ -312,10 +312,6 @@ mod tests {
     use std::collections::BTreeSet;
     use std::path::PathBuf;
 
-    /// Canonical sorted list of adapter directories under `src/adapters/`.
-    /// Verified against the real filesystem in `registry::tests` so no folder can drift.
-    const ADAPTER_FOLDERS: &[&str] = &["cargo", "exec", "ninja", "node"];
-
     /// Complete resolved record for one adapter directory (id derived from folder name).
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     struct ResolvedAdapter {
@@ -500,12 +496,9 @@ mod tests {
         let dir = adapters_src_dir();
         let all = load_all_from_dir(&dir).unwrap();
         let ids: Vec<&str> = all.iter().map(|a| a.id.as_str()).collect();
-        assert_eq!(ids, ADAPTER_FOLDERS, "src/adapters/*/ folders must match ADAPTER_FOLDERS");
-
-        // Embedded manifests must match on-disk adapter.toml verbatim, with zero duplicate aliases,
-        // and every alias must dispatch to the exact adapter owning its folder.
         let embedded = builtin_manifests();
-        assert_eq!(embedded.len(), all.len());
+        let embedded_ids: Vec<&str> = embedded.keys().copied().collect();
+        assert_eq!(ids, embedded_ids, "src/adapters/*/ folders must match builtin_manifests()");
         let mut seen_aliases = BTreeSet::new();
         for a in &all {
             let disk_manifest: AdapterManifest =

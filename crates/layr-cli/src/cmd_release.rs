@@ -1,16 +1,27 @@
+use crate::cmd_net::lifecycle::heal_macos_launch_agents_after_update;
 use crate::context::CliCtx;
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::read::GzDecoder;
+use http::Method;
 use layr_core::{GlobalConfig, LocalPeerConfig};
+use layr_net::MeteredHttpClient;
 use layr_net::peer::{HEADER_PEER, HEADER_SIG, HEADER_TS, sign_request};
+use layr_objects::cost::NetOp;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::env;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::str::from_utf8;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::runtime::Runtime;
+
+const GET_JSON_HDRS: &[(&str, &str)] = &[("Accept", "application/json"), ("Cache-Control", "no-cache")];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PublicReleaseFile {
@@ -51,13 +62,13 @@ fn read_optional_bearer_token(token_file: Option<&Path>) -> Result<Option<String
         }
         return Ok(Some(tok));
     }
-    let from_env_file = std::env::var("LAYR_GATEWAY_TOKEN_FILE")
-        .ok()
-        .filter(|p| !p.trim().is_empty())
-        .and_then(|p| fs::read_to_string(p.trim()).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    Ok(from_env_file.or_else(|| std::env::var("LAYR_GATEWAY_TOKEN").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())))
+    let trim_ne = |s: String| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_owned())
+    };
+    let from_env_file =
+        env::var("LAYR_GATEWAY_TOKEN_FILE").ok().and_then(trim_ne).and_then(|p| fs::read_to_string(p).ok()).and_then(trim_ne);
+    Ok(from_env_file.or_else(|| env::var("LAYR_GATEWAY_TOKEN").ok().and_then(trim_ne)))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -73,7 +84,7 @@ fn parse_semver(tag: &str) -> Option<(u64, u64, u64, bool, String)> {
 }
 
 pub fn host_platform_slug() -> Result<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
+    match (env::consts::OS, env::consts::ARCH) {
         ("macos", "aarch64") => Ok("macos-aarch64"),
         ("linux", "x86_64") => Ok("linux-x86_64"),
         ("linux", "aarch64") => Ok("linux-aarch64"),
@@ -84,7 +95,7 @@ pub fn host_platform_slug() -> Result<&'static str> {
 /// Extract a single file matching `suffix` (e.g. `"/layr"` or `"layr"`) from a `.tar.gz` archive
 /// using pure Rust + `flate2` (zero external `tar` dependency).
 pub fn extract_tar_gz_member(tar_gz: &[u8], member_basename: &str) -> Result<Vec<u8>> {
-    let mut tar = Vec::new();
+    let mut tar = vec![];
     GzDecoder::new(tar_gz).read_to_end(&mut tar).context("decompressing release tar.gz")?;
     let (mut pos, mut pax_path, mut gnu_longname) = (0usize, None, None);
 
@@ -94,23 +105,23 @@ pub fn extract_tar_gz_member(tar_gz: &[u8], member_basename: &str) -> Result<Vec
         if hdr.iter().all(|&b| b == 0) {
             break;
         }
+        let field = |r: std::ops::Range<usize>| from_utf8(&hdr[r]).unwrap_or("");
         let typeflag = hdr[156];
-        let size_field =
-            std::str::from_utf8(&hdr[124..136]).unwrap_or("").trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+        let size_field = field(124..136).trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
         let size = if size_field.is_empty() {
             0
         } else {
             usize::from_str_radix(size_field, 8).with_context(|| format!("invalid octal tar size '{size_field}'"))?
         };
-        let data_end = pos.checked_add(size).ok_or_else(|| anyhow!("tar entry size overflow"))?;
+        let data_end = pos.checked_add(size).context("tar entry size overflow")?;
         if data_end > tar.len() {
             bail!("truncated tar archive");
         }
         let data = &tar[pos..data_end];
-        pos = pos.checked_add((size + 511) & !511).ok_or_else(|| anyhow!("tar entry offset overflow"))?;
+        pos = pos.checked_add((size + 511) & !511).context("tar entry offset overflow")?;
 
         if typeflag == b'x' {
-            if let Ok(text) = std::str::from_utf8(data) {
+            if let Ok(text) = from_utf8(data) {
                 for line in text.lines() {
                     if let Some((_, kv)) = line.split_once(' ')
                         && let Some(p) = kv.strip_prefix("path=")
@@ -131,8 +142,7 @@ pub fn extract_tar_gz_member(tar_gz: &[u8], member_basename: &str) -> Result<Vec
         } else if let Some(p) = gnu_longname.take() {
             p
         } else {
-            let raw_name = std::str::from_utf8(&hdr[0..100]).unwrap_or("").trim_end_matches('\0');
-            let prefix = std::str::from_utf8(&hdr[345..500]).unwrap_or("").trim_end_matches('\0');
+            let (raw_name, prefix) = (field(0..100).trim_end_matches('\0'), field(345..500).trim_end_matches('\0'));
             if prefix.is_empty() { raw_name.to_string() } else { format!("{prefix}/{raw_name}") }
         };
         if matches!(typeflag, 0 | b'0') {
@@ -145,8 +155,12 @@ pub fn extract_tar_gz_member(tar_gz: &[u8], member_basename: &str) -> Result<Vec
     bail!("release archive did not contain regular file '{member_basename}'")
 }
 
+fn upload_ok(code: u16) -> bool {
+    matches!(code, 200 | 201 | 204 | 409 | 412)
+}
+
 struct ReleasePublisher {
-    client: reqwest::Client,
+    client: MeteredHttpClient,
     origin: String,
     project: String,
     tag: String,
@@ -155,54 +169,54 @@ struct ReleasePublisher {
 }
 
 impl ReleasePublisher {
-    async fn upload(&self, name: &str, bytes: Vec<u8>, use_v2: bool, allow_v1_fallback: bool) -> Result<bool> {
-        let v2_path = format!("/v2/p/{}/release/{}/{name}", self.project, self.tag);
-        let (v2_url, v1_url) = (
-            format!("{}{v2_path}", self.origin),
-            format!("{}/v1/p/{}/objects/public/release/{}/{name}", self.origin, self.project, self.tag),
-        );
-        if use_v2 {
-            let mut req = self
-                .client
-                .put(&v2_url)
-                .header("Content-Type", "application/octet-stream")
-                .header("Content-Length", bytes.len().to_string());
-            if let Some(tok) = self.token.as_deref() {
-                req = req.header("Authorization", format!("Bearer {tok}"));
-            }
-            if let Some(p) = self.peer.as_ref()
-                && let Ok(auth) = sign_request(p, "PUT", &v2_path, &bytes)
-            {
-                req = req.header(HEADER_PEER, auth.peer_id).header(HEADER_TS, auth.ts).header(HEADER_SIG, auth.sig);
-            }
-            let resp = req.body(bytes.clone()).send().await.with_context(|| format!("PUT {v2_url}"))?;
-            let code = resp.status().as_u16();
-            if matches!(code, 200 | 201 | 204 | 409 | 412) {
-                return Ok(true);
-            }
-            if !allow_v1_fallback || (code != 404 && code != 405) {
-                bail!("PUT {v2_url} failed (HTTP {code}): {}", resp.text().await.unwrap_or_default());
-            }
-        }
-        let Some(tok) = self.token.as_deref() else {
-            bail!("gateway does not expose /v2/p/{}/release/* and no Bearer token was provided for v1 fallback", self.project);
-        };
+    async fn put_once(&self, url: &str, hdrs: &[(&str, &str)], bytes: Vec<u8>) -> Result<(u16, String)> {
         let resp = self
             .client
-            .put(&v1_url)
-            .header("Authorization", format!("Bearer {tok}"))
-            .header("Content-Type", "application/octet-stream")
-            .header("Content-Length", bytes.len().to_string())
-            .header("If-None-Match", "*")
-            .body(bytes)
-            .send()
+            .send(NetOp::new("release/upload"), Method::PUT, url, hdrs, bytes)
             .await
-            .with_context(|| format!("PUT {v1_url}"))?;
+            .with_context(|| format!("PUT {url}"))?;
         let code = resp.status().as_u16();
-        if matches!(code, 200 | 201 | 204 | 409 | 412) {
+        let body = if upload_ok(code) { String::new() } else { resp.text().await.unwrap_or_default() };
+        Ok((code, body))
+    }
+
+    async fn upload(&self, name: &str, bytes: Vec<u8>, use_v2: bool, allow_v1_fallback: bool) -> Result<bool> {
+        let v2_path = format!("/v2/p/{}/release/{}/{name}", self.project, self.tag);
+        let bearer = self.token.as_deref().map(|t| format!("Bearer {t}"));
+        let len_s = bytes.len().to_string();
+        if use_v2 {
+            let v2_url = format!("{}{v2_path}", self.origin);
+            let auth = self.peer.as_ref().and_then(|p| sign_request(p, "PUT", &v2_path, &bytes).ok());
+            let mut hdrs = vec![("Content-Type", "application/octet-stream"), ("Content-Length", len_s.as_str())];
+            if let Some(ref b) = bearer {
+                hdrs.push(("Authorization", b.as_str()));
+            }
+            if let Some(ref a) = auth {
+                hdrs.extend([(HEADER_PEER, a.peer_id.as_str()), (HEADER_TS, a.ts.as_str()), (HEADER_SIG, a.sig.as_str())]);
+            }
+            let (code, body) = self.put_once(&v2_url, &hdrs, bytes.clone()).await?;
+            if upload_ok(code) {
+                return Ok(true);
+            }
+            if !allow_v1_fallback || !matches!(code, 404 | 405) {
+                bail!("PUT {v2_url} failed (HTTP {code}): {body}");
+            }
+        }
+        let Some(ref b) = bearer else {
+            bail!("gateway does not expose /v2/p/{}/release/* and no Bearer token was provided for v1 fallback", self.project);
+        };
+        let v1_url = format!("{}/v1/p/{}/objects/public/release/{}/{name}", self.origin, self.project, self.tag);
+        let hdrs = [
+            ("Authorization", b.as_str()),
+            ("Content-Type", "application/octet-stream"),
+            ("Content-Length", len_s.as_str()),
+            ("If-None-Match", "*"),
+        ];
+        let (code, body) = self.put_once(&v1_url, &hdrs, bytes).await?;
+        if upload_ok(code) {
             return Ok(false);
         }
-        bail!("PUT {v1_url} failed (HTTP {code}): {}", resp.text().await.unwrap_or_default())
+        bail!("PUT {v1_url} failed (HTTP {code}): {body}")
     }
 }
 
@@ -243,10 +257,10 @@ pub fn cmd_release_publish(
         })
         .collect::<Result<_>>()?;
 
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let rt = Runtime::new()?;
     let (origin_c, project_c) = (origin.clone(), project.clone());
     let list_result: PublicReleaseList = rt.block_on(async move {
-        let client = layr_net::build_http_client_with_timeouts(std::time::Duration::from_secs(120), None)?;
+        let client = MeteredHttpClient::new(Duration::from_secs(120), None)?;
         let pub_ctx = Arc::new(ReleasePublisher { client, origin: origin_c, project: project_c, tag, token, peer: local_peer });
         let mut iter = prepared.into_iter();
         let first = iter.next().expect("non-empty files");
@@ -254,7 +268,7 @@ pub fn cmd_release_publish(
         let use_v2 = pub_ctx.upload(&first.0, first.1, true, true).await?;
         entries_map.insert(first.2.name.clone(), first.2);
 
-        let mut handles = Vec::new();
+        let mut handles = vec![];
         for (name, bytes, entry) in iter {
             entries_map.insert(entry.name.clone(), entry);
             let p = Arc::clone(&pub_ctx);
@@ -267,13 +281,8 @@ pub fn cmd_release_publish(
         let mut merged_state = state;
         if append {
             let list_get_url = format!("{}/p/{}/release/{}", pub_ctx.origin, pub_ctx.project, pub_ctx.tag);
-            if let Ok(r) = pub_ctx
-                .client
-                .get(&list_get_url)
-                .header("Accept", "application/json")
-                .header("Cache-Control", "no-cache")
-                .send()
-                .await
+            if let Ok(r) =
+                pub_ctx.client.send(NetOp::new("release/list"), Method::GET, &list_get_url, GET_JSON_HDRS, vec![]).await
                 && r.status().is_success()
                 && let Ok(existing) = r.json::<PublicReleaseList>().await
             {
@@ -292,12 +301,12 @@ pub fn cmd_release_publish(
     })?;
 
     ctx.emit_or(
-        &serde_json::json!({ "version": list_result.version, "url": format!("{origin}/p/{project}/release/{}", list_result.version), "files": list_result.files.len() }),
+        &json!({ "version": list_result.version, "url": format!("{origin}/p/{project}/release/{}", list_result.version), "files": list_result.files.len() }),
         || println!("Published {} ({} files) to {origin}/p/{project}/release/{}", list_result.version, list_result.files.len(), list_result.version),
     )
 }
 
-const OFFICIAL_SOURCE: &str = "https://cloud.layr.ws/p/layr";
+pub(crate) const OFFICIAL_SOURCE: &str = "https://cloud.layr.ws/p/layr";
 
 /// GitHub page with the changes from release `from` to a newer `to`, else with the notes of `to`.
 pub(crate) fn changes_url(from: &str, to: &str) -> String {
@@ -318,7 +327,7 @@ fn release_ref(version: Option<&str>) -> String {
     }
 }
 
-#[derive(clap::Args, Debug, Clone)]
+#[derive(clap::Args, Debug, Clone, Default)]
 pub struct SelfUpdateArgs {
     #[arg(long, default_value = OFFICIAL_SOURCE)]
     pub source: String,
@@ -338,17 +347,26 @@ pub fn cmd_self_update(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<()> {
     self_update_install(ctx, args).map(|_| ())
 }
 
+fn emit_with_reloaded(ctx: &CliCtx, mut payload: Value, reloaded: Vec<String>, msg: String) -> Result<()> {
+    if !reloaded.is_empty() {
+        payload["reloaded_launch_agents"] = json!(reloaded);
+    }
+    ctx.emit_or(&payload, || {
+        println!("{msg}");
+        if !reloaded.is_empty() {
+            println!("Reloaded launchd agent(s): {}", reloaded.join(", "));
+        }
+    })
+}
+
 /// Download, verify, and atomically install a newer `layr` binary when available.
 pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<Option<PathBuf>> {
     let SelfUpdateArgs { source, version, check: check_only, force, target, quiet } = args;
     let (base, current, platform) = (source.trim().trim_end_matches('/'), env!("CARGO_PKG_VERSION"), host_platform_slug()?);
     let manifest_url = format!("{base}/release/{}", release_ref(version.as_deref()));
-    let client = layr_net::build_blocking_http_client(std::time::Duration::from_secs(60), None, false)?;
+    let client = MeteredHttpClient::new(Duration::from_secs(60), None)?;
     let resp = client
-        .get(&manifest_url)
-        .header("Accept", "application/json")
-        .header("Cache-Control", "no-cache")
-        .send()
+        .send_blocking(NetOp::new("release/list"), Method::GET, &manifest_url, GET_JSON_HDRS, vec![])
         .with_context(|| format!("GET {manifest_url}"))?;
     if !resp.status().is_success() {
         bail!("failed to query release metadata at {manifest_url}: HTTP {}", resp.status().as_u16());
@@ -362,26 +380,17 @@ pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<
             _ => remote_ver != current,
         };
     if !needs_update {
-        let reloaded = if !check_only && !quiet && target.is_none() {
-            std::env::current_exe()
-                .ok()
-                .map(|exe| crate::cmd_net::lifecycle::heal_macos_launch_agents_after_update(&ctx.home, &exe))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
         if !quiet {
-            let mut payload =
-                serde_json::json!({"updated": false, "current": current, "latest": list.version, "platform": platform});
-            if !reloaded.is_empty() {
-                payload["reloaded_launch_agents"] = serde_json::json!(reloaded);
-            }
-            ctx.emit_or(&payload, || {
-                println!("layr {current} is already up to date (latest: {})", list.version);
-                if !reloaded.is_empty() {
-                    println!("Reloaded launchd agent(s): {}", reloaded.join(", "));
-                }
-            })?;
+            let reloaded = (!check_only && target.is_none())
+                .then(|| env::current_exe().ok().map(|exe| heal_macos_launch_agents_after_update(&ctx.home, &exe)))
+                .flatten()
+                .unwrap_or_default();
+            emit_with_reloaded(
+                ctx,
+                json!({"updated": false, "current": current, "latest": list.version, "platform": platform}),
+                reloaded,
+                format!("layr {current} is already up to date (latest: {})", list.version),
+            )?;
         }
         return Ok(None);
     }
@@ -389,7 +398,7 @@ pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<
         if base == OFFICIAL_SOURCE { format!("\nChanges: {}", changes_url(current, &list.version)) } else { String::new() };
     if check_only {
         ctx.emit_or(
-            &serde_json::json!({"update_available": true, "current": current, "latest": list.version, "platform": platform}),
+            &json!({"update_available": true, "current": current, "latest": list.version, "platform": platform}),
             || println!("Update available: layr {current} -> {} ({platform}){changes}", list.version),
         )?;
         return Ok(None);
@@ -401,11 +410,13 @@ pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<
         .find(|f| f.name.ends_with(&suffix))
         .ok_or_else(|| anyhow!("release {} has no archive for platform {platform}", list.version))?;
     let download_url = format!("{base}/release/{}/{}", list.version, asset.name);
-    let dl = client.get(&download_url).send().with_context(|| format!("downloading {download_url}"))?;
+    let dl = client
+        .send_blocking(NetOp::new("release/download"), Method::GET, &download_url, &[], vec![])
+        .with_context(|| format!("downloading {download_url}"))?;
     if !dl.status().is_success() {
         bail!("failed to download {download_url}: HTTP {}", dl.status().as_u16());
     }
-    let archive_bytes = dl.bytes()?.to_vec();
+    let archive_bytes = dl.bytes();
     let got_sha = sha256_hex(&archive_bytes);
     if !got_sha.eq_ignore_ascii_case(&asset.sha256) {
         bail!("SHA-256 mismatch for {}: expected {}, got {got_sha}", asset.name, asset.sha256);
@@ -414,7 +425,7 @@ pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<
     let custom_target = target.is_some();
     let exe_path = match target {
         Some(p) => p,
-        None => std::env::current_exe().context("locating current layr executable")?,
+        None => env::current_exe().context("locating current layr executable")?,
     };
     let exe_dir = exe_path.parent().ok_or_else(|| anyhow!("executable path has no parent: {}", exe_path.display()))?;
     fs::create_dir_all(exe_dir)?;
@@ -425,26 +436,24 @@ pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755))?;
     }
-    match Command::new(&tmp_path).arg("version").output() {
-        Ok(out) if out.status.success() => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            if !stdout.contains(remote_ver) {
-                let _ = fs::remove_file(&tmp_path);
-                bail!("downloaded binary reported unexpected version: {}", stdout.trim());
-            }
-        }
-        Ok(out) => {
-            let _ = fs::remove_file(&tmp_path);
+    let verify = (|| -> Result<()> {
+        let out = Command::new(&tmp_path).arg("version").output().context("executing downloaded layr binary for verification")?;
+        if !out.status.success() {
             bail!(
                 "downloaded binary failed self-check (exit {:?}): {}",
                 out.status.code(),
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
-        Err(e) => {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e).context("executing downloaded layr binary for verification");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !stdout.contains(remote_ver) {
+            bail!("downloaded binary reported unexpected version: {}", stdout.trim());
         }
+        Ok(())
+    })();
+    if let Err(e) = verify {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
     fs::rename(&tmp_path, &exe_path)
         .with_context(|| format!("atomically installing {} -> {}", tmp_path.display(), exe_path.display()))?;
@@ -466,26 +475,18 @@ pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<
         );
         return Ok(Some(exe_path));
     }
-    let reloaded = if !custom_target {
-        crate::cmd_net::lifecycle::heal_macos_launch_agents_after_update(&ctx.home, &exe_path)
-    } else {
-        Vec::new()
-    };
-    let mut payload = serde_json::json!({"updated": true, "previous": current, "version": list.version, "platform": platform, "path": exe_path.display().to_string(), "sha256": asset.sha256});
-    if !reloaded.is_empty() {
-        payload["reloaded_launch_agents"] = serde_json::json!(reloaded);
-    }
-    ctx.emit_or(&payload, || {
-        println!(
+    let reloaded = if !custom_target { heal_macos_launch_agents_after_update(&ctx.home, &exe_path) } else { vec![] };
+    emit_with_reloaded(
+        ctx,
+        json!({"updated": true, "previous": current, "version": list.version, "platform": platform, "path": exe_path.display().to_string(), "sha256": asset.sha256}),
+        reloaded,
+        format!(
             "Updated layr {current} -> {} at {} (verified SHA-256 {}){changes}",
             list.version,
             exe_path.display(),
             &asset.sha256[..12]
-        );
-        if !reloaded.is_empty() {
-            println!("Reloaded launchd agent(s): {}", reloaded.join(", "));
-        }
-    })?;
+        ),
+    )?;
     Ok(Some(exe_path))
 }
 

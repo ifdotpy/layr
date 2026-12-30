@@ -5,8 +5,9 @@ use crate::gc_coord::GcCoordinator;
 use crate::protocol::{CacheEntryRecord, PeerClient};
 use crate::util::{project_db_path, run_blocking};
 use anyhow::{Context, Result, anyhow, bail};
+use http::{Method, StatusCode};
 use layr_core::{ProjectDb, Repo};
-use layr_objects::ObjectPool;
+use layr_objects::{ObjectPool, cost::NetOp};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -363,36 +364,36 @@ fn prune_oldest_home_cache_entry_keeping_one(home: &Path) -> Result<bool> {
 
 impl PeerClient {
     pub async fn admin_status(&self) -> Result<AdminStatusResponse> {
-        let resp = self.send_signed(reqwest::Method::GET, "/v2/admin/status", Vec::new(), None).await?;
-        Self::ensure_ok(resp, "GET /v2/admin/status").await?.json().await.context("decode AdminStatusResponse")
+        self.send_signed(NetOp::new("peer/admin_status"), Method::GET, "/v2/admin/status", Vec::new(), None)
+            .await?
+            .ensure_ok("GET /v2/admin/status")
+            .await?
+            .json()
+            .await
+            .context("decode AdminStatusResponse")
     }
-
     pub async fn admin_gc(&self) -> Result<AdminGcResponse> {
-        self.post_signed_json("/v2/admin/gc", &serde_json::json!({}), "decode AdminGcResponse").await
+        self.post_signed_json(NetOp::new("peer/admin_gc"), "/v2/admin/gc", &serde_json::json!({}), "decode AdminGcResponse").await
     }
-
     pub async fn admin_prune(&self, req: &AdminPruneRequest) -> Result<AdminPruneResponse> {
-        self.post_signed_json("/v2/admin/prune", req, "decode AdminPruneResponse").await
+        self.post_signed_json(NetOp::new("peer/admin_prune"), "/v2/admin/prune", req, "decode AdminPruneResponse").await
     }
-
     pub fn admin_status_blocking(&self) -> Result<AdminStatusResponse> {
         self.run_blocking(|me| async move { me.admin_status().await })
     }
-
     pub fn admin_gc_blocking(&self) -> Result<AdminGcResponse> {
         self.run_blocking(|me| async move { me.admin_gc().await })
     }
-
     pub fn admin_prune_blocking(&self, req: &AdminPruneRequest) -> Result<AdminPruneResponse> {
         let req = req.clone();
         self.run_blocking(move |me| async move { me.admin_prune(&req).await })
     }
 }
 
-type AdminError = (http::StatusCode, String);
+type AdminError = (StatusCode, String);
 
 fn admin_internal(err: anyhow::Error) -> AdminError {
-    (http::StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}"))
+    (StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}"))
 }
 
 fn admin_json<T: Serialize>(v: &T) -> std::result::Result<Vec<u8>, AdminError> {
@@ -413,7 +414,7 @@ async fn run_admin_gc(
 
 /// Dispatch authenticated `/v2/admin/{status|gc|prune}` requests on `PeerServer`.
 pub(crate) async fn handle_admin_endpoint(
-    method: &http::Method,
+    method: &Method,
     subpath: &str,
     body: &[u8],
     home: &Path,
@@ -422,7 +423,7 @@ pub(crate) async fn handle_admin_endpoint(
     policy_state: &Arc<StorePolicyState>,
 ) -> std::result::Result<Vec<u8>, AdminError> {
     match (method, subpath) {
-        (&http::Method::GET, "status") => {
+        (&Method::GET, "status") => {
             let (h, p, ps) = (home.to_path_buf(), pool.clone(), policy_state.clone());
             admin_json(
                 &run_blocking("admin status", move || ps.policy.collect_status(&h, &p, ps.last_gc()))
@@ -430,10 +431,10 @@ pub(crate) async fn handle_admin_endpoint(
                     .map_err(admin_internal)?,
             )
         }
-        (&http::Method::POST, "gc") => admin_json(&run_admin_gc(home, pool, gc, policy_state).await?),
-        (&http::Method::POST, "prune") => {
+        (&Method::POST, "gc") => admin_json(&run_admin_gc(home, pool, gc, policy_state).await?),
+        (&Method::POST, "prune") => {
             let req: AdminPruneRequest = serde_json::from_slice(body)
-                .map_err(|e| (http::StatusCode::BAD_REQUEST, format!("invalid AdminPruneRequest JSON: {e}")))?;
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid AdminPruneRequest JSON: {e}")))?;
             let (h, proj, cname, del_proj) =
                 (home.to_path_buf(), req.project.clone(), req.cache_name.clone(), req.delete_project);
             let pruned_entries = tokio::task::spawn_blocking(move || {
@@ -443,7 +444,7 @@ pub(crate) async fn handle_admin_endpoint(
             .map_err(|e| admin_internal(anyhow!("admin prune panicked: {e}")))?
             .map_err(|e| {
                 let msg = format!("{e:#}");
-                (if msg.contains("not found") { http::StatusCode::NOT_FOUND } else { http::StatusCode::BAD_REQUEST }, msg)
+                (if msg.contains("not found") { StatusCode::NOT_FOUND } else { StatusCode::BAD_REQUEST }, msg)
             })?;
             let gc_rep = if req.run_gc { Some(run_admin_gc(home, pool, gc, policy_state).await?) } else { None };
             admin_json(&AdminPruneResponse {

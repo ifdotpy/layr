@@ -5,6 +5,7 @@
 pub mod cascade;
 pub mod fetch_warm;
 pub mod gc_coord;
+pub mod http_client;
 pub mod negotiate;
 pub mod pairing;
 pub mod peer;
@@ -19,6 +20,7 @@ pub mod wire;
 pub use cascade::{CascadeStats, PeerActionCache, ReadThroughCascade};
 pub use fetch_warm::{StreamWarmReport, stream_fetch_and_warm_cache};
 pub use gc_coord::GcCoordinator;
+pub use http_client::{LocalLoopbackClient, LoopbackError, LoopbackResponse, MeteredBufferedResponse, MeteredHttpClient};
 pub use pairing::{
     ConsumedPairGrant, DEFAULT_PAIR_TTL_SECS, PairGrantedLayer, PairOutcome, PairRequest, PairResponse, PeerPairState,
     caps_for_role, generate_pair_code, handle_pair_request, pair_with_peer, pair_with_peer_async,
@@ -36,14 +38,13 @@ pub use policy::{
 pub use protocol::{
     ActionCacheRecord, AttachmentRecord, CacheEntryRecord, ChangeRecord, HealthResponse, MAX_NETWORK_FRAME_RAW_LEN, MetaFetch,
     ObjectsHasRequest, ObjectsHasResponse, PeerClient, PeerServer, ProjectMetaSnapshot, ProjectPushRequest, ProjectPushResponse,
-    RemoteRunHandler, RemoteRunRequest, RemoteRunResponse, WireCommitRecord, build_blocking_http_client, build_http_client,
-    build_http_client_with_timeout, build_http_client_with_timeouts, read_project_meta_snapshot, validate_raw_blob_frame,
+    RemoteRunHandler, RemoteRunRequest, RemoteRunResponse, WireCommitRecord, read_project_meta_snapshot, validate_raw_blob_frame,
 };
 pub use remote::{
     GitLayerSyncReport, LazyCloneReport, PullOutcome, RemoteTransport, S3Store, SyncReport, compute_allowed_layers,
-    effective_remotes, lazy_clone_project, prune_meta_snapshot_caches, push_snapshot_digest, resolve_remote_policy, sync_fetch,
-    sync_pull, sync_pull_git_layers, sync_pull_if_changed, sync_push, sync_push_git_layers, sync_push_git_layers_with_expect,
-    sync_push_layers, sync_push_tags, sync_push_with_expect, sync_push_with_options,
+    effective_remotes, lazy_clone_project, prune_meta_snapshot_caches, push_snapshot_digest, resolve_remote_policy, run_aws,
+    sync_fetch, sync_pull, sync_pull_git_layers, sync_pull_if_changed, sync_push, sync_push_git_layers,
+    sync_push_git_layers_with_expect, sync_push_layers, sync_push_tags, sync_push_with_expect, sync_push_with_options,
 };
 pub use transfer::push_tree_closure_to_peer;
 
@@ -2352,11 +2353,11 @@ mod tests {
         let fetched = client.get_action("demo", "cc:hit_key").await.unwrap();
         assert!(fetched.is_some());
 
-        // Scrape unauthenticated GET /metrics directly via reqwest to inspect Content-Type + body.
-        let http = reqwest::Client::new();
-        let resp = http.get(format!("{}/metrics", server.http_url())).send().await.unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
+        // Scrape unauthenticated GET /metrics directly over loopback to inspect Content-Type + body.
+        let http = MeteredHttpClient::default_client().unwrap();
+        let resp = http.send_test(http::Method::GET, &format!("{}/metrics", server.http_url()), &[], vec![]).await.unwrap();
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        let ct = resp.header("content-type").unwrap_or("");
         assert_eq!(ct, "text/plain; version=0.0.4; charset=utf-8");
         let body = resp.text().await.unwrap();
 
@@ -4080,9 +4081,7 @@ mod tests {
     fn http_client_builds_with_empty_system_ca_store() {
         if std::env::var_os("LAYR_TEST_EMPTY_CA_CHILD").is_some() {
             assert!(!webpki_roots::TLS_SERVER_ROOTS.is_empty(), "webpki-roots bundle must be non-empty");
-            let _ = build_http_client().expect("async http client must build without system CAs");
-            let _ = build_blocking_http_client(std::time::Duration::from_secs(5), None, true)
-                .expect("blocking http client must build without system CAs");
+            let _ = MeteredHttpClient::default_client().expect("async http client must build without system CAs");
             return;
         }
         let empty_dir = std::env::temp_dir().join(format!("layr-empty-ca-{}-{}", std::process::id(), rand::random::<u32>()));
@@ -4553,39 +4552,41 @@ mod tests {
         let blob_id = repo_srv.pool.put_blob(b"legacy-v20-blob").unwrap();
         let (server, _) = bind_and_pair(&srv, &cli, Some("demo"), Some("demo"), vec!["*".into()]).await;
         let cli_cfg = GlobalConfig::load_or_init(&cli).unwrap();
-        let http = build_http_client().unwrap();
+        let http = MeteredHttpClient::default_client().unwrap();
 
         // Helper sending raw signed v2.0 requests (no Accept-Encoding: zstd, no LID1, no LBP1 Accept).
         let send_v20 = |method: &str, path: &str, body: Vec<u8>, ct: Option<&str>, extra: &[(&str, &str)]| {
             let auth = sign_request(&cli_cfg.peer, method, path, &body).unwrap();
             let url = format!("{}{path}", server.http_url());
-            let mut req = http
-                .request(method.parse().unwrap(), url)
-                .header(HEADER_PEER, auth.peer_id)
-                .header(HEADER_TS, auth.ts)
-                .header(HEADER_SIG, auth.sig);
+            let mut hdrs: Vec<(String, String)> =
+                vec![(HEADER_PEER.into(), auth.peer_id), (HEADER_TS.into(), auth.ts), (HEADER_SIG.into(), auth.sig)];
             if let Some(c) = ct {
-                req = req.header("content-type", c);
+                hdrs.push(("content-type".into(), c.into()));
             }
-            for (k, v) in extra {
-                req = req.header(*k, *v);
+            for &(k, v) in extra {
+                hdrs.push((k.into(), v.into()));
             }
-            req.body(body).send()
+            let http = http.clone();
+            let m: http::Method = method.parse().unwrap();
+            async move {
+                let refs: Vec<(&str, &str)> = hdrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                http.send_test(m, &url, &refs, body).await
+            }
         };
 
         // 1. JSON /objects/has
         let has_body = serde_json::to_vec(&ObjectsHasRequest { blobs: vec![blob_id.to_hex()], git: vec![] }).unwrap();
         let r_has = send_v20("POST", "/v2/objects/has", has_body, Some("application/json"), &[]).await.unwrap();
-        assert_eq!(r_has.status(), reqwest::StatusCode::OK);
-        assert_eq!(r_has.headers().get(protocol::HEADER_PROTO).unwrap(), protocol::PROTO_VERSION);
+        assert_eq!(r_has.status(), http::StatusCode::OK);
+        assert_eq!(r_has.header(protocol::HEADER_PROTO).unwrap(), protocol::PROTO_VERSION);
         let has_json: ObjectsHasResponse = r_has.json().await.unwrap();
         assert_eq!(has_json.have_blobs, vec![blob_id.to_hex()]);
 
         // 2. JSON /objects/batch-get -> Kind-1/2 LBP1 without zstd
         let bg_body = serde_json::to_vec(&ObjectsHasRequest { blobs: vec![blob_id.to_hex()], git: vec![] }).unwrap();
         let r_bg = send_v20("POST", "/v2/objects/batch-get", bg_body, Some("application/json"), &[]).await.unwrap();
-        assert_eq!(r_bg.status(), reqwest::StatusCode::OK);
-        assert!(r_bg.headers().get("content-encoding").is_none());
+        assert_eq!(r_bg.status(), http::StatusCode::OK);
+        assert!(r_bg.header("content-encoding").is_none());
         let frames = protocol::decode_batch_frames(&r_bg.bytes().await.unwrap()).unwrap();
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].0, protocol::BATCH_KIND_BLOB);
@@ -4603,16 +4604,16 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(r_put.status(), reqwest::StatusCode::OK);
+        assert_eq!(r_put.status(), http::StatusCode::OK);
         let r_get = send_v20("GET", "/v2/projects/demo/action/cc:v20", vec![], None, &[]).await.unwrap();
-        assert_eq!(r_get.status(), reqwest::StatusCode::OK);
-        assert_eq!(r_get.headers().get("content-type").unwrap(), "application/octet-stream");
-        assert_eq!(r_get.bytes().await.unwrap().as_ref(), act_data);
+        assert_eq!(r_get.status(), http::StatusCode::OK);
+        assert_eq!(r_get.header("content-type").unwrap(), "application/octet-stream");
+        assert_eq!(r_get.bytes().await.unwrap().as_slice(), act_data);
 
         // 4. Plain v2.0 GET /meta without `have` or `Accept-Encoding: zstd`
         let r_meta = send_v20("GET", "/v2/projects/demo/meta?include_caches=1", vec![], None, &[]).await.unwrap();
-        assert_eq!(r_meta.status(), reqwest::StatusCode::OK);
-        assert!(r_meta.headers().get("content-encoding").is_none());
+        assert_eq!(r_meta.status(), http::StatusCode::OK);
+        assert!(r_meta.header("content-encoding").is_none());
         let snap: ProjectMetaSnapshot = r_meta.json().await.unwrap();
         assert_eq!(snap.commits.len(), 1);
         server.shutdown();
@@ -4625,7 +4626,7 @@ mod tests {
         let cli = init_named_home("v22-sec-cli", "cli");
         let (server, _) = bind_and_pair(&srv, &cli, None, None, vec!["*".into()]).await;
         let cli_cfg = GlobalConfig::load_or_init(&cli).unwrap();
-        let http = build_http_client().unwrap();
+        let http = MeteredHttpClient::default_client().unwrap();
 
         // Bug 3: Forged `raw_len > 64 MiB` inside LBP1 batch-put is rejected with 400 pre-allocation.
         let mut bad_frame = Vec::from(&b"RAW1"[..]);
@@ -4634,30 +4635,39 @@ mod tests {
         let bad_wire = protocol::encode_batch_frames(&[(protocol::BATCH_KIND_BLOB, ObjectId::ZERO.to_hex(), bad_frame)]);
         let auth = sign_request(&cli_cfg.peer, "POST", "/v2/objects/batch-put", &bad_wire).unwrap();
         let r_bad = http
-            .post(format!("{}/v2/objects/batch-put", server.http_url()))
-            .header(HEADER_PEER, auth.peer_id)
-            .header(HEADER_TS, auth.ts)
-            .header(HEADER_SIG, auth.sig)
-            .header("content-type", protocol::BATCH_MEDIA_TYPE)
-            .body(bad_wire)
-            .send()
+            .send_test(
+                http::Method::POST,
+                &format!("{}/v2/objects/batch-put", server.http_url()),
+                &[
+                    (HEADER_PEER, auth.peer_id.as_str()),
+                    (HEADER_TS, auth.ts.as_str()),
+                    (HEADER_SIG, auth.sig.as_str()),
+                    ("content-type", protocol::BATCH_MEDIA_TYPE),
+                ],
+                bad_wire,
+            )
             .await
             .unwrap();
-        assert_eq!(r_bad.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(r_bad.status(), http::StatusCode::BAD_REQUEST);
 
         // Bug 4a: Unknown peer rejected with 401 before body read.
         let r_unk = http
-            .post(format!("{}/v2/objects/has", server.http_url()))
-            .header(HEADER_PEER, "unknown-peer-id")
-            .body(b"{}".to_vec())
-            .send()
+            .send_test(
+                http::Method::POST,
+                &format!("{}/v2/objects/has", server.http_url()),
+                &[(HEADER_PEER, "unknown-peer-id")],
+                b"{}".to_vec(),
+            )
             .await
             .unwrap();
-        assert_eq!(r_unk.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(r_unk.status(), http::StatusCode::UNAUTHORIZED);
 
         // Bug 4b: Oversized `/v2/pair` body (> 64 KiB) rejected with 413 Payload Too Large.
-        let r_big_pair = http.post(format!("{}/v2/pair", server.http_url())).body(vec![b'a'; 70 * 1024]).send().await.unwrap();
-        assert_eq!(r_big_pair.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+        let r_big_pair = http
+            .send_test(http::Method::POST, &format!("{}/v2/pair", server.http_url()), &[], vec![b'a'; 70 * 1024])
+            .await
+            .unwrap();
+        assert_eq!(r_big_pair.status(), http::StatusCode::PAYLOAD_TOO_LARGE);
 
         // Bug 6: `Tree::decode` rejects path traversal and multi-segment names.
         let mut bad_tree = layr_objects::Tree::default();
@@ -5072,9 +5082,9 @@ mod tests {
             .unwrap();
         let d2 = push_snapshot_digest(&repo, "srv", &Default::default()).unwrap();
         assert_eq!(d1, d2, "digest must stay invariant to last_used_at reorder");
-        let http = build_http_client().unwrap();
-        let r = http.get(format!("{}/v2/health", s1.http_url())).body(vec![0u8; 4096]).send().await.unwrap();
-        assert_eq!(r.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+        let http = MeteredHttpClient::default_client().unwrap();
+        let r = http.send_test(http::Method::GET, &format!("{}/v2/health", s1.http_url()), &[], vec![0u8; 4096]).await.unwrap();
+        assert_eq!(r.status(), http::StatusCode::PAYLOAD_TOO_LARGE);
         s1.shutdown();
     }
 

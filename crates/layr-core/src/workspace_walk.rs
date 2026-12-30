@@ -1,11 +1,12 @@
 //! The workspace walk shared by status, snap and fork: which entries belong to which layer,
 //! and the check that a directory listing did not drop tracked files.
 
-use crate::layer::LayerRouter;
+use crate::layer::{LayerRouter, MAIN_LAYER};
 use crate::repo::Repo;
 use anyhow::{Result, bail};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 pub(crate) struct WorkspaceFilter {
@@ -53,7 +54,7 @@ impl WorkspaceFilter {
         // Match Git semantics: `.gitignore` ignores only UNTRACKED main-layer paths, never tracked
         // files (in any layer) or directories that could contain files routed to an upper layer!
         let upper_dir = is_dir && router.could_match_dir(rel);
-        (owner != crate::layer::MAIN_LAYER || upper_dir || self.tracked_main_or_dir.contains(rel) || !self.ignored(path, is_dir))
+        (owner != MAIN_LAYER || upper_dir || self.tracked_main_or_dir.contains(rel) || !self.ignored(path, is_dir))
             .then_some(owner)
     }
 }
@@ -93,12 +94,12 @@ fn walk_workspace_entry(
     router: &LayerRouter,
     visit: &mut Visit,
 ) -> Result<()> {
-    let (rel, meta) = (path.strip_prefix(root)?.to_string_lossy().replace('\\', "/"), fs::symlink_metadata(path)?);
+    let (rel, meta) = (path.strip_prefix(root)?.to_string_lossy().replace('\\', "/"), path.symlink_metadata()?);
     let Some(owner) = filter.owner(router, path, &rel, &meta) else { return Ok(()) };
     if meta.is_dir() {
         return walk_workspace_dir(root, path, filter, router, visit);
     }
-    if meta.file_type().is_symlink() || meta.is_file() {
+    if meta.is_symlink() || meta.is_file() {
         visit(rel, owner, path, &meta)?;
     }
     Ok(())
@@ -117,9 +118,10 @@ pub(crate) fn walk_workspace_paths(
         std::iter::successors(p.rsplit_once('/').map(|(d, _)| d.to_owned()), |d| d.rsplit_once('/').map(|(d, _)| d.to_owned()))
     };
     let found = |rel: &str| {
-        fs::symlink_metadata(root.join(rel)).map(Some).or_else(|e| {
-            if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) { Ok(None) } else { Err(e) }
-        })
+        root.join(rel)
+            .symlink_metadata()
+            .map(Some)
+            .or_else(|e| if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) { Ok(None) } else { Err(e) })
     };
     for rel in paths.iter().filter(|p| !above(p).any(|d| paths.contains(&d))) {
         let entered = above(rel).try_fold(true, |ok, d| {
@@ -157,7 +159,7 @@ pub(crate) fn ensure_listing_complete(
     if present.is_empty() {
         return Ok(());
     }
-    let mut by_folded: std::collections::HashMap<String, Vec<&String>> = std::collections::HashMap::new();
+    let mut by_folded: HashMap<String, Vec<&String>> = HashMap::new();
     for v in visited {
         by_folded.entry(v.to_lowercase()).or_default().push(v);
     }
@@ -182,10 +184,7 @@ pub(crate) fn ensure_listing_complete(
 #[cfg(unix)]
 fn same_file(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
-        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
-        _ => false,
-    }
+    a.symlink_metadata().ok().zip(b.symlink_metadata().ok()).is_some_and(|(a, b)| (a.dev(), a.ino()) == (b.dev(), b.ino()))
 }
 
 /// Windows volumes fold case, so two names that differ only in case open one file.

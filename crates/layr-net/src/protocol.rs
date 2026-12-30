@@ -4,6 +4,7 @@
 //! See `docs/protocol.md` for the full wire specification.
 
 use crate::gc_coord::GcCoordinator;
+use crate::http_client::{MeteredHttpClient, MeteredResponse};
 pub use crate::negotiate::meta_etag;
 use crate::negotiate::{self, csv_param, if_none_match};
 use crate::pairing::{PairRequest, PeerPairState, handle_pair_request};
@@ -33,7 +34,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use layr_core::{GlobalConfig, LayerRecord, LayerVisibility, LocalPeerConfig, PeerRecord, RefRecord, Repo, SyncRefOutcome};
-use layr_objects::cost::{self, Cost};
+use layr_objects::cost::{self, Cost, NetOp};
 use layr_objects::{GitOid, ObjectId, ObjectPool};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -85,59 +86,6 @@ where
 }
 
 pub const HEADER_OBJECT_ID: &str = "x-layr-object-id";
-
-fn fallback_webpki_tls_config() -> rustls::ClientConfig {
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()
-        .expect("default rustls protocol versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth()
-}
-
-pub fn build_http_client() -> Result<reqwest::Client> {
-    build_http_client_with_timeout(Duration::from_secs(120))
-}
-
-pub fn build_http_client_with_timeout(timeout: Duration) -> Result<reqwest::Client> {
-    build_http_client_with_timeouts(timeout, Some(Duration::from_secs(2)))
-}
-
-pub fn build_http_client_with_timeouts(timeout: Duration, connect_timeout: Option<Duration>) -> Result<reqwest::Client> {
-    let make = || {
-        let mut b = reqwest::Client::builder()
-            .pool_max_idle_per_host(64)
-            .tcp_nodelay(true)
-            .tcp_keepalive(Some(Duration::from_secs(30)))
-            .timeout(timeout);
-        if let Some(ct) = connect_timeout {
-            b = b.connect_timeout(ct);
-        }
-        b
-    };
-    make().build().or_else(|_| make().use_preconfigured_tls(fallback_webpki_tls_config()).build()).context("build reqwest client")
-}
-
-pub fn build_blocking_http_client(
-    timeout: Duration,
-    connect_timeout: Option<Duration>,
-    no_proxy: bool,
-) -> Result<reqwest::blocking::Client> {
-    let make = || {
-        let mut b = reqwest::blocking::Client::builder().timeout(timeout);
-        if let Some(ct) = connect_timeout {
-            b = b.connect_timeout(ct);
-        }
-        if no_proxy {
-            b = b.no_proxy();
-        }
-        b
-    };
-    make()
-        .build()
-        .or_else(|_| make().use_preconfigured_tls(fallback_webpki_tls_config()).build())
-        .context("build blocking reqwest client")
-}
 
 // =============================================================================
 // Wire Types
@@ -662,30 +610,25 @@ impl HttpError {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
     }
     pub fn write_err(err: anyhow::Error) -> Self {
+        use std::io::ErrorKind as K;
         let is_io_storage = err.chain().any(|c| {
             c.is::<rusqlite::Error>()
-                || c.downcast_ref::<std::io::Error>().is_some_and(|io| {
-                    !matches!(
-                        io.kind(),
-                        std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput | std::io::ErrorKind::UnexpectedEof
-                    )
-                })
+                || c.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| !matches!(io.kind(), K::InvalidData | K::InvalidInput | K::UnexpectedEof))
         });
         if is_io_storage { Self::storage(err) } else { Self::bad_request(err.to_string()) }
     }
     pub fn storage(err: anyhow::Error) -> Self {
+        use rusqlite::{Error::SqliteFailure, ErrorCode as E};
+        use std::io::ErrorKind as K;
         for c in err.chain() {
             let m = match (c.downcast_ref::<rusqlite::Error>(), c.downcast_ref::<std::io::Error>().map(std::io::Error::kind)) {
-                (Some(rusqlite::Error::SqliteFailure(f, _)), _) if f.code == rusqlite::ErrorCode::ReadOnly => {
-                    Some((StatusCode::SERVICE_UNAVAILABLE, "readonly_db"))
-                }
-                (Some(rusqlite::Error::SqliteFailure(f, _)), _) if f.code == rusqlite::ErrorCode::DiskFull => {
+                (Some(SqliteFailure(f, _)), _) if f.code == E::ReadOnly => Some((StatusCode::SERVICE_UNAVAILABLE, "readonly_db")),
+                (Some(SqliteFailure(f, _)), _) if f.code == E::DiskFull => {
                     Some((StatusCode::INSUFFICIENT_STORAGE, "storage_full"))
                 }
-                (_, Some(std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem)) => {
-                    Some((StatusCode::SERVICE_UNAVAILABLE, "readonly_db"))
-                }
-                (_, Some(std::io::ErrorKind::StorageFull)) => Some((StatusCode::INSUFFICIENT_STORAGE, "storage_full")),
+                (_, Some(K::PermissionDenied | K::ReadOnlyFilesystem)) => Some((StatusCode::SERVICE_UNAVAILABLE, "readonly_db")),
+                (_, Some(K::StorageFull)) => Some((StatusCode::INSUFFICIENT_STORAGE, "storage_full")),
                 _ => None,
             };
             if let Some((s, code)) = m {
@@ -802,7 +745,7 @@ pub(crate) fn apply_project_meta_opts(
         let ex_opt = existing_by_name.get(&layer.name);
         let sig_paths = if layer.paths.is_empty() { ex_opt.map(|e| e.paths.as_slice()).unwrap_or(&[]) } else { &layer.paths };
         let introducing_paths = !layer.paths.is_empty() && ex_opt.is_none_or(|e| e.paths.is_empty());
-        let has_any_signed = layer.wrapped_keys.iter().any(|w| w.signer_peer_id.is_some());
+        let has_any_signed = layer.wrapped_keys.iter().any(layr_objects::WrappedLayerKey::is_signed);
         let trusted_covers_paths = !layer.paths.is_empty()
             && layer.key_id.as_deref().is_some_and(|kid| {
                 layer.wrapped_keys.iter().any(|w| {
@@ -857,9 +800,8 @@ pub(crate) fn apply_project_meta_opts(
                     continue;
                 };
                 if let Some(ex) = ex_opt {
-                    let ex_ep =
-                        ex.wrapped_keys.iter().filter(|w| w.signer_peer_id.is_some()).map(|w| w.key_epoch).max().unwrap_or(0);
-                    let ex_has_signed = ex.wrapped_keys.iter().any(|w| w.signer_peer_id.is_some());
+                    let ex_ep = ex.wrapped_keys.iter().filter(|w| w.is_signed()).map(|w| w.key_epoch).max().unwrap_or(0);
+                    let ex_has_signed = ex.wrapped_keys.iter().any(layr_objects::WrappedLayerKey::is_signed);
                     let leg_heal = !ex_has_signed
                         && has_any_signed
                         && layer.key_id.as_deref() == Some(unwrapped.key_id().as_str())
@@ -989,8 +931,8 @@ pub(crate) fn apply_project_meta_opts(
         } else {
             let heal_kid = existing_by_name.get(&layer.name).is_some_and(|ex| {
                 ex.key_id != layer.key_id
-                    && !ex.wrapped_keys.iter().any(|w| w.signer_peer_id.is_some())
-                    && layer.wrapped_keys.iter().any(|w| w.signer_peer_id.is_some())
+                    && !ex.wrapped_keys.iter().any(layr_objects::WrappedLayerKey::is_signed)
+                    && layer.wrapped_keys.iter().any(layr_objects::WrappedLayerKey::is_signed)
                     && active_keys.get(&layer.name).is_some_and(|k| Some(k.key_id().as_str()) == layer.key_id.as_deref())
             });
             resolved_layers.push((layer.clone(), heal_kid, false, *allow_widen));
@@ -1284,29 +1226,47 @@ async fn render_prometheus_metrics(state: &ServerState) -> String {
     .unwrap_or_default();
 
     let mut out = String::with_capacity(1024 + project_stats.len() * 256);
-    for (name, help, atom) in [
-        ("layr_peer_requests_total", "Total HTTP requests handled by this Layr peer server.", &m.requests_total),
-        ("layr_peer_action_hits_total", "Total remote action cache hits served by this Layr peer server.", &m.action_hits_total),
-        ("layr_peer_action_misses_total", "Total remote action cache misses on this Layr peer server.", &m.action_misses_total),
+    for (n, help, ty, val) in [
+        (
+            "layr_peer_requests_total",
+            "Total HTTP requests handled by this Layr peer server.",
+            "counter",
+            count(&m.requests_total),
+        ),
+        (
+            "layr_peer_action_hits_total",
+            "Total remote action cache hits served by this Layr peer server.",
+            "counter",
+            count(&m.action_hits_total),
+        ),
+        (
+            "layr_peer_action_misses_total",
+            "Total remote action cache misses on this Layr peer server.",
+            "counter",
+            count(&m.action_misses_total),
+        ),
         (
             "layr_peer_meta_not_modified_total",
             "Project meta requests answered 304 Not Modified by this Layr peer server.",
-            &m.meta_not_modified_total,
+            "counter",
+            count(&m.meta_not_modified_total),
         ),
-        ("layr_peer_bytes_sent_total", "Total HTTP response body bytes sent by this Layr peer server.", &m.bytes_sent_total),
+        (
+            "layr_peer_bytes_sent_total",
+            "Total HTTP response body bytes sent by this Layr peer server.",
+            "counter",
+            count(&m.bytes_sent_total),
+        ),
         (
             "layr_peer_bytes_received_total",
             "Total HTTP request body bytes received by this Layr peer server.",
-            &m.bytes_received_total,
+            "counter",
+            count(&m.bytes_received_total),
         ),
+        ("layr_object_pool_blobs", "Total objects stored in the local Layr object pool.", "gauge", pool_blobs),
+        ("layr_object_pool_bytes", "Total bytes stored in the local Layr object pool.", "gauge", pool_bytes),
     ] {
-        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter\n{name} {}", count(atom));
-    }
-    for (name, help, val) in [
-        ("layr_object_pool_blobs", "Total objects stored in the local Layr object pool.", pool_blobs),
-        ("layr_object_pool_bytes", "Total bytes stored in the local Layr object pool.", pool_bytes),
-    ] {
-        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {val}");
+        let _ = writeln!(out, "# HELP {n} {help}\n# TYPE {n} {ty}\n{n} {val}");
     }
     for (n, help, get) in [
         (
@@ -1324,7 +1284,6 @@ async fn render_prometheus_metrics(state: &ServerState) -> String {
             let _ = writeln!(out, "{n}{{project=\"{}\"}} {}", escape_prom_label(proj), get(stats));
         }
     }
-
     out
 }
 
@@ -1628,21 +1587,15 @@ async fn dispatch_request(
         if is_lid1 {
             return Ok(reply(StatusCode::OK, "application/octet-stream", encode_bitmask(&[bh, gh].concat())));
         }
-        let mut r = ObjectsHasResponse::default();
+        let (mut nb, mut ng) = (Vec::new(), Vec::new());
+        let (mut mb, mut mg) = (Vec::new(), Vec::new());
         for (id, h) in blobs.into_iter().zip(bh) {
-            if h {
-                r.have_blobs.push(id.to_hex());
-            } else {
-                r.missing_blobs.push(id.to_hex());
-            }
+            (if h { &mut nb } else { &mut mb }).push(id.to_hex());
         }
         for (o, h) in git.into_iter().zip(gh) {
-            if h {
-                r.have_git.push(o.to_hex());
-            } else {
-                r.missing_git.push(o.to_hex());
-            }
+            (if h { &mut ng } else { &mut mg }).push(o.to_hex());
         }
+        let r = ObjectsHasResponse { have_blobs: nb, missing_blobs: mb, have_git: ng, missing_git: mg };
         return Ok(reply_maybe_zstd(
             StatusCode::OK,
             "application/json",
@@ -1804,8 +1757,8 @@ async fn dispatch_request(
                     );
                     let is_bundle = has_header_token(&headers, http::header::CONTENT_TYPE, BATCH_MEDIA_TYPE);
                     let (parsed, logical_bytes) = if is_bundle {
-                        let (len, _, p) =
-                            parse_action_bundle(&expected_oid, &body_bytes).map_err(|e| HttpError::bad_request(e.to_string()))?;
+                        let (len, _, p) = parse_action_bundle(&expected_oid, &body_bytes, false)
+                            .map_err(|e| HttpError::bad_request(e.to_string()))?;
                         (Some(p), len)
                     } else {
                         let computed = ObjectPool::blob_object_id(&body_bytes).map_err(HttpError::internal)?;
@@ -1959,9 +1912,9 @@ async fn dispatch_request(
 pub struct PeerClient {
     base_url: String,
     local_peer: LocalPeerConfig,
-    client: reqwest::Client,
+    client: MeteredHttpClient,
     bearer_token: Option<String>,
-    /// Negotiated protocol version: `0` unknown, `1` v2.0, `2` v2.2.
+    /// Negotiated protocol version: `0` unknown, `1` v2.0, `2` v2.2, `3` sticky downgrade.
     proto: Arc<AtomicU8>,
 }
 
@@ -1998,7 +1951,7 @@ impl PeerClient {
         Ok(Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             local_peer,
-            client: build_http_client_with_timeout(timeout)?,
+            client: MeteredHttpClient::new(timeout, Some(Duration::from_secs(2)))?,
             bearer_token: resolve_bearer_token(None),
             proto: Arc::new(AtomicU8::new(0)),
         })
@@ -2008,22 +1961,13 @@ impl PeerClient {
         self.proto.load(Ordering::Relaxed) == 2
     }
 
-    fn note_proto(&self, resp: &reqwest::Response) {
-        let next = if resp
-            .headers()
-            .get(HEADER_PROTO)
-            .and_then(|h| h.to_str().ok())
-            .is_some_and(|v| v.starts_with("2.") && v != "2.0")
-        {
-            2
-        } else {
-            1
-        };
+    fn note_proto(&self, resp: &MeteredResponse) {
+        let next = if resp.header(HEADER_PROTO).is_some_and(|v| v.starts_with("2.") && v != "2.0") { 2 } else { 1 };
         let _ = self.proto.compare_exchange(0, next, Ordering::Relaxed, Ordering::Relaxed);
     }
 
-    fn rejected_v22(&self, s: reqwest::StatusCode) -> bool {
-        let hit = matches!(s, reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    fn rejected_v22(&self, s: StatusCode) -> bool {
+        let hit = matches!(s, StatusCode::BAD_REQUEST | StatusCode::UNSUPPORTED_MEDIA_TYPE);
         if hit {
             self.proto.store(3, Ordering::Relaxed);
         }
@@ -2043,96 +1987,53 @@ impl PeerClient {
 
     async fn send_signed_extra(
         &self,
-        method: reqwest::Method,
+        op: NetOp,
+        method: Method,
         path_and_query: &str,
         body: Vec<u8>,
         content_type: Option<&str>,
         extra_headers: &[(&str, &str)],
-    ) -> Result<reqwest::Response> {
-        cost::inc(Cost::NetRequests);
-        cost::add(Cost::NetBytesSent, (path_and_query.len() + body.len()) as u64);
+    ) -> Result<MeteredResponse> {
         let auth = sign_request(&self.local_peer, method.as_str(), path_and_query, &body)?;
         let url = format!("{}{path_and_query}", self.base_url);
-        let mut req = self
-            .client
-            .request(method, &url)
-            .header(HEADER_PEER, auth.peer_id)
-            .header(HEADER_TS, auth.ts)
-            .header(HEADER_SIG, auth.sig);
-        if let Some(tok) = &self.bearer_token {
-            req = req.header("authorization", format!("Bearer {tok}"));
+        let bearer = self.bearer_token.as_ref().map(|t| format!("Bearer {t}"));
+        let mut hdrs: Vec<(&str, &str)> = Vec::with_capacity(5 + extra_headers.len());
+        hdrs.extend([(HEADER_PEER, auth.peer_id.as_str()), (HEADER_TS, auth.ts.as_str()), (HEADER_SIG, auth.sig.as_str())]);
+        if let Some(ref b) = bearer {
+            hdrs.push(("authorization", b.as_str()));
         }
         if let Some(ct) = content_type {
-            req = req.header("content-type", ct);
+            hdrs.push(("content-type", ct));
         }
-        for (k, v) in extra_headers {
-            req = req.header(*k, *v);
-        }
-        if !body.is_empty() {
-            req = req.body(body);
-        }
-        let resp = req.send().await.with_context(|| format!("HTTP request {url}"))?;
+        hdrs.extend_from_slice(extra_headers);
+        let resp = self.client.send(op, method, &url, &hdrs, body).await?;
         self.note_proto(&resp);
         Ok(resp)
     }
 
-    async fn read_body_bytes(resp: reqwest::Response) -> Result<Vec<u8>> {
-        Self::read_body_bytes_capped(resp, MAX_REQUEST_BODY_BYTES).await
-    }
-
-    async fn read_body_bytes_capped(resp: reqwest::Response, max_len: usize) -> Result<Vec<u8>> {
-        let is_zstd = resp
-            .headers()
-            .get(reqwest::header::CONTENT_ENCODING)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("zstd"));
-        let raw = resp.bytes().await?;
-        cost::add(Cost::NetBytesReceived, raw.len() as u64);
-        if is_zstd { layr_objects::zstd_decompress_bounded(&raw, max_len) } else { Ok(raw.to_vec()) }
-    }
-
     pub(crate) async fn send_signed(
         &self,
-        method: reqwest::Method,
+        op: NetOp,
+        method: Method,
         path_and_query: &str,
         body: Vec<u8>,
         content_type: Option<&str>,
-    ) -> Result<reqwest::Response> {
-        self.send_signed_extra(method, path_and_query, body, content_type, &[]).await
+    ) -> Result<MeteredResponse> {
+        self.send_signed_extra(op, method, path_and_query, body, content_type, &[]).await
     }
-    pub(crate) async fn ensure_ok(resp: reqwest::Response, label: &str) -> Result<reqwest::Response> {
-        let status = resp.status();
-        if status.is_success() {
-            return Ok(resp);
-        }
-        let body = resp.text().await.unwrap_or_default();
-        let hint = if body.contains("unknown v2 endpoint") {
-            "; a Layr Cloud remote URL must name this project: <origin>/v2/p/<project>"
-        } else {
-            ""
-        };
-        bail!("{label} failed ({status}): {}{hint}", body.trim())
+    async fn ok_bytes(resp: MeteredResponse, label: &str) -> Result<Vec<u8>> {
+        resp.ensure_ok(label).await?.bytes_decoded(MAX_REQUEST_BODY_BYTES).await
     }
-    async fn ok_bytes(resp: reqwest::Response, label: &str) -> Result<Vec<u8>> {
-        Self::read_body_bytes(Self::ensure_ok(resp, label).await?).await
-    }
-    async fn get_opt_extra(&self, path: &str, extra: &[(&str, &str)]) -> Result<Option<reqwest::Response>> {
-        let resp = self.send_signed_extra(reqwest::Method::GET, path, Vec::new(), None, extra).await?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+    async fn get_opt_extra(&self, op: NetOp, path: &str, extra: &[(&str, &str)]) -> Result<Option<MeteredResponse>> {
+        let resp = self.send_signed_extra(op, Method::GET, path, Vec::new(), None, extra).await?;
+        if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        Self::ensure_ok(resp, &format!("GET {path}")).await.map(Some)
-    }
-    async fn get_public(&self, path: &str) -> Result<reqwest::Response> {
-        cost::inc(Cost::NetRequests);
-        cost::add(Cost::NetBytesSent, path.len() as u64);
-        let url = format!("{}{path}", self.base_url);
-        let resp = self.client.get(&url).send().await.with_context(|| format!("GET {url}"))?;
-        self.note_proto(&resp);
-        Self::ensure_ok(resp, &format!("GET {path}")).await
+        resp.ensure_ok(&format!("GET {path}")).await.map(Some)
     }
     pub(crate) async fn post_signed_json<Req: Serialize + ?Sized, Resp: for<'de> Deserialize<'de>>(
         &self,
+        op: NetOp,
         path: &str,
         req: &Req,
         label: &'static str,
@@ -2144,9 +2045,9 @@ impl PeerClient {
         } else {
             &[("accept-encoding", "zstd")][..]
         };
-        let mut resp = self.send_signed_extra(reqwest::Method::POST, path, wire, Some("application/json"), extra).await?;
+        let mut resp = self.send_signed_extra(op, Method::POST, path, wire, Some("application/json"), extra).await?;
         if zstd && self.rejected_v22(resp.status()) {
-            resp = self.send_signed(reqwest::Method::POST, path, json, Some("application/json")).await?;
+            resp = self.send_signed(op, Method::POST, path, json, Some("application/json")).await?;
         }
         serde_json::from_slice(&Self::ok_bytes(resp, &format!("POST {path}")).await?).context(label)
     }
@@ -2161,33 +2062,52 @@ impl PeerClient {
         }
         format!("/v2/projects/{project}/meta?{}", ps.join("&"))
     }
-    async fn put_signed_bytes(&self, path: &str, body: &[u8], extra: &[(&str, &str)]) -> Result<()> {
-        Self::ensure_ok(
-            self.send_signed_extra(reqwest::Method::PUT, path, body.to_vec(), Some("application/octet-stream"), extra).await?,
-            &format!("PUT {path}"),
-        )
-        .await?;
+    async fn put_signed_bytes(&self, op: NetOp, path: &str, body: &[u8], extra: &[(&str, &str)]) -> Result<()> {
+        self.send_signed_extra(op, Method::PUT, path, body.to_vec(), Some("application/octet-stream"), extra)
+            .await?
+            .ensure_ok(&format!("PUT {path}"))
+            .await?;
         Ok(())
     }
 
     pub async fn health(&self) -> Result<HealthResponse> {
-        serde_json::from_slice(&Self::read_body_bytes(self.get_public("/v2/health").await?).await?)
-            .context("decode HealthResponse")
+        let resp = self
+            .client
+            .send(NetOp::new("peer/health"), Method::GET, &format!("{}/v2/health", self.base_url), &[], Vec::new())
+            .await?;
+        self.note_proto(&resp);
+        resp.ensure_ok("GET /v2/health").await?.json().await.context("decode HealthResponse")
     }
+    #[cfg(test)]
     pub async fn metrics(&self) -> Result<String> {
-        self.get_public("/metrics").await?.text().await.context("decode Prometheus metrics body")
+        let url = format!("{}/metrics", self.base_url);
+        self.client
+            .send_test(Method::GET, &url, &[], Vec::new())
+            .await?
+            .ensure_ok("GET /metrics")
+            .await?
+            .text()
+            .await
+            .context("decode Prometheus metrics body")
     }
     pub async fn has_objects(&self, blobs: &[ObjectId], git: &[GitOid]) -> Result<ObjectsHasResponse> {
         let req = ObjectsHasRequest {
             blobs: blobs.iter().map(ObjectId::to_hex).collect(),
             git: git.iter().map(GitOid::to_hex).collect(),
         };
-        self.post_signed_json("/v2/objects/has", &req, "decode ObjectsHasResponse").await
+        self.post_signed_json(NetOp::new("peer/has"), "/v2/objects/has", &req, "decode ObjectsHasResponse").await
     }
     pub async fn has_objects_missing(&self, blobs: &[ObjectId], git: &[GitOid]) -> Result<(Vec<ObjectId>, Vec<GitOid>, usize)> {
         let (mb, mg): (Vec<_>, Vec<_>) = if self.is_v22()
-            && let resp =
-                self.send_signed(reqwest::Method::POST, "/v2/objects/has", encode_lid1(blobs, git), Some(IDS_MEDIA_TYPE)).await?
+            && let resp = self
+                .send_signed(
+                    NetOp::new("peer/has"),
+                    Method::POST,
+                    "/v2/objects/has",
+                    encode_lid1(blobs, git),
+                    Some(IDS_MEDIA_TYPE),
+                )
+                .await?
             && !self.rejected_v22(resp.status())
         {
             let bits = decode_bitmask(&Self::ok_bytes(resp, "POST /v2/objects/has").await?, blobs.len() + git.len())?;
@@ -2207,23 +2127,29 @@ impl PeerClient {
         let held = blobs.len() + git.len() - mb.len() - mg.len();
         Ok((mb, mg, held))
     }
-    async fn get_opt_bytes(&self, path: &str) -> Result<Option<Vec<u8>>> {
-        match self.get_opt_extra(path, &[]).await? {
-            Some(r) => Ok(Some(Self::read_body_bytes(r).await?)),
+    async fn get_opt_bytes(&self, op: NetOp, path: &str) -> Result<Option<Vec<u8>>> {
+        match self.get_opt_extra(op, path, &[]).await? {
+            Some(r) => Ok(Some(r.bytes_decoded(MAX_REQUEST_BODY_BYTES).await?)),
             None => Ok(None),
         }
     }
     pub async fn get_blob(&self, id: &ObjectId) -> Result<Option<Vec<u8>>> {
-        self.get_opt_bytes(&format!("/v2/objects/blob/{id}")).await
+        self.get_opt_bytes(NetOp::new("peer/blob_get"), &format!("/v2/objects/blob/{id}")).await
     }
     pub async fn put_blob(&self, id: &ObjectId, f: &[u8], priv_: bool) -> Result<()> {
-        self.put_signed_bytes(&format!("/v2/objects/blob/{id}{}", if priv_ { "?private=1" } else { "" }), f, &[]).await
+        self.put_signed_bytes(
+            NetOp::new("peer/blob_put"),
+            &format!("/v2/objects/blob/{id}{}", if priv_ { "?private=1" } else { "" }),
+            f,
+            &[],
+        )
+        .await
     }
     pub async fn get_git(&self, oid: &GitOid) -> Result<Option<Vec<u8>>> {
-        self.get_opt_bytes(&format!("/v2/objects/git/{oid}")).await
+        self.get_opt_bytes(NetOp::new("peer/git_get"), &format!("/v2/objects/git/{oid}")).await
     }
     pub async fn put_git(&self, oid: &GitOid, raw: &[u8]) -> Result<()> {
-        self.put_signed_bytes(&format!("/v2/objects/git/{oid}"), raw, &[]).await
+        self.put_signed_bytes(NetOp::new("peer/git_put"), &format!("/v2/objects/git/{oid}"), raw, &[]).await
     }
 
     pub async fn batch_put(&self, items: &[BatchFrame]) -> Result<bool> {
@@ -2233,14 +2159,22 @@ impl PeerClient {
         let has_raw = items.iter().any(|(k, ..)| *k == BATCH_KIND_GIT_RAW);
         let (wire, zstd) = maybe_compress_request(encode_batch_frames(items), has_raw && self.is_v22());
         let extra = if zstd { &[("content-encoding", "zstd")][..] } else { &[] };
-        let resp =
-            self.send_signed_extra(reqwest::Method::POST, "/v2/objects/batch-put", wire, Some(BATCH_MEDIA_TYPE), extra).await?;
-        if matches!(resp.status(), reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED)
+        let resp = self
+            .send_signed_extra(
+                NetOp::new("peer/batch_put"),
+                Method::POST,
+                "/v2/objects/batch-put",
+                wire,
+                Some(BATCH_MEDIA_TYPE),
+                extra,
+            )
+            .await?;
+        if matches!(resp.status(), StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED)
             || ((has_raw || zstd) && self.rejected_v22(resp.status()))
         {
             return Ok(false);
         }
-        Self::ensure_ok(resp, "POST /v2/objects/batch-put").await?;
+        resp.ensure_ok("POST /v2/objects/batch-put").await?;
         Ok(true)
     }
 
@@ -2250,11 +2184,12 @@ impl PeerClient {
         if blobs.is_empty() && git.is_empty() {
             return Ok(Some((Vec::new(), HashSet::new())));
         }
-        let is_missing = |s| matches!(s, reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED);
+        let is_missing = |s| matches!(s, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED);
         if self.is_v22() {
             let resp = self
                 .send_signed_extra(
-                    reqwest::Method::POST,
+                    NetOp::new("peer/batch_get"),
+                    Method::POST,
                     "/v2/objects/batch-get",
                     encode_lid1(blobs, git),
                     Some(IDS_MEDIA_TYPE),
@@ -2280,7 +2215,9 @@ impl PeerClient {
             blobs: blobs.iter().map(ObjectId::to_hex).collect(),
             git: git.iter().map(GitOid::to_hex).collect(),
         })?;
-        let resp = self.send_signed(reqwest::Method::POST, "/v2/objects/batch-get", body, Some("application/json")).await?;
+        let resp = self
+            .send_signed(NetOp::new("peer/batch_get"), Method::POST, "/v2/objects/batch-get", body, Some("application/json"))
+            .await?;
         if is_missing(resp.status()) {
             return Ok(None);
         }
@@ -2301,17 +2238,17 @@ impl PeerClient {
             Some(e) => vec![("accept-encoding", "zstd"), ("if-none-match", e)],
             None => vec![("accept-encoding", "zstd")],
         };
-        let resp = self.send_signed_extra(reqwest::Method::GET, &path, Vec::new(), None, &extra).await?;
-        if allow_404 && resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let resp = self.send_signed_extra(NetOp::new("peer/meta"), Method::GET, &path, Vec::new(), None, &extra).await?;
+        if allow_404 && resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        if etag.is_some() && resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+        if etag.is_some() && resp.status() == StatusCode::NOT_MODIFIED {
             return Ok(Some(MetaFetch::NotModified));
         }
-        let resp = Self::ensure_ok(resp, &format!("GET {path}")).await?;
-        let etag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
-        let snapshot = serde_json::from_slice(&Self::read_body_bytes_capped(resp, MAX_META_BODY_BYTES).await?)
-            .context("decode ProjectMetaSnapshot")?;
+        let resp = resp.ensure_ok(&format!("GET {path}")).await?;
+        let etag = resp.header("etag").map(str::to_string);
+        let snapshot =
+            serde_json::from_slice(&resp.bytes_decoded(MAX_META_BODY_BYTES).await?).context("decode ProjectMetaSnapshot")?;
         Ok(Some(MetaFetch::Changed { snapshot: Box::new(snapshot), etag }))
     }
     pub async fn get_project_meta(&self, p: &str, l: Option<&[String]>, c: bool) -> Result<ProjectMetaSnapshot> {
@@ -2343,25 +2280,26 @@ impl PeerClient {
         }
     }
     pub async fn push_project_meta(&self, p: &str, req: &ProjectPushRequest) -> Result<ProjectPushResponse> {
-        self.post_signed_json(&format!("/v2/projects/{p}/push"), req, "decode ProjectPushResponse").await
+        self.post_signed_json(NetOp::new("peer/push"), &format!("/v2/projects/{p}/push"), req, "decode ProjectPushResponse").await
     }
     pub async fn remote_run(&self, p: &str, req: &RemoteRunRequest) -> Result<RemoteRunResponse> {
-        self.post_signed_json(&format!("/v2/projects/{p}/run"), req, "decode RemoteRunResponse").await
+        self.post_signed_json(NetOp::new("peer/run"), &format!("/v2/projects/{p}/run"), req, "decode RemoteRunResponse").await
     }
     pub async fn get_action(&self, p: &str, k: &str) -> Result<Option<(ObjectId, Vec<u8>)>> {
-        let Some(resp) = self.get_opt_extra(&format!("/v2/projects/{p}/action/{k}"), &[("accept", BATCH_MEDIA_TYPE)]).await?
+        let Some(resp) = self
+            .get_opt_extra(
+                NetOp::new("peer/action_get"),
+                &format!("/v2/projects/{p}/action/{k}"),
+                &[("accept", BATCH_MEDIA_TYPE)],
+            )
+            .await?
         else {
             return Ok(None);
         };
-        let oid = ObjectId::from_hex(
-            resp.headers().get(HEADER_OBJECT_ID).and_then(|v| v.to_str().ok()).context("missing action object id")?,
-        )?;
-        let bundle = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains(BATCH_MEDIA_TYPE));
-        let raw = Self::read_body_bytes(resp).await?;
+        let oid = ObjectId::from_hex(resp.header(HEADER_OBJECT_ID).context("missing action object id")?)?;
+        let bundle = resp.header("content-type").is_some_and(|v| v.contains(BATCH_MEDIA_TYPE));
+        let raw = resp.bytes_decoded(MAX_REQUEST_BODY_BYTES).await?;
+        cost::inc(Cost::NetObjectsReceived);
         Ok(Some((oid, if bundle { decode_action_bundle(&oid, &raw)? } else { raw })))
     }
     pub async fn put_action(&self, p: &str, k: &str, oid: &ObjectId, payload: &[u8]) -> Result<()> {
@@ -2369,7 +2307,8 @@ impl PeerClient {
         if self.is_v22() {
             let resp = self
                 .send_signed_extra(
-                    reqwest::Method::PUT,
+                    NetOp::new("peer/action_put"),
+                    Method::PUT,
                     &path,
                     encode_action_bundle(oid, payload)?,
                     Some(BATCH_MEDIA_TYPE),
@@ -2377,11 +2316,14 @@ impl PeerClient {
                 )
                 .await?;
             if !self.rejected_v22(resp.status()) {
-                Self::ensure_ok(resp, &format!("PUT {path}")).await?;
+                resp.ensure_ok(&format!("PUT {path}")).await?;
+                cost::inc(Cost::NetObjectsSent);
                 return Ok(());
             }
         }
-        self.put_signed_bytes(&path, payload, &[(HEADER_OBJECT_ID, &hex)]).await
+        self.put_signed_bytes(NetOp::new("peer/action_put"), &path, payload, &[(HEADER_OBJECT_ID, &hex)]).await?;
+        cost::inc(Cost::NetObjectsSent);
+        Ok(())
     }
 
     pub(crate) fn run_blocking<F, Fut, T>(&self, f: F) -> T

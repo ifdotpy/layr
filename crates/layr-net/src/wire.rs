@@ -225,7 +225,7 @@ pub fn encode_action_bundle(oid: &ObjectId, payload: &[u8]) -> Result<Vec<u8>> {
     Ok(encode_batch_frames(&items))
 }
 
-pub fn parse_action_bundle(oid: &ObjectId, raw: &[u8]) -> Result<(u64, DecodedBlobFrame, Vec<(ObjectId, Vec<u8>)>)> {
+pub fn parse_action_bundle(oid: &ObjectId, raw: &[u8], assemble: bool) -> Result<(u64, Vec<u8>, Vec<(ObjectId, Vec<u8>)>)> {
     let parsed: Vec<_> = decode_batch_frames(raw)?
         .into_iter()
         .map(|(k, h, d)| {
@@ -237,11 +237,11 @@ pub fn parse_action_bundle(oid: &ObjectId, raw: &[u8]) -> Result<(u64, DecodedBl
         })
         .collect::<Result<_>>()?;
     let root = parsed.iter().find(|(id, _)| id == oid).context("action bundle missing root")?;
-    let dec = decode_and_verify_blob_frame(oid, &root.1)?;
-    let len = match &dec {
-        DecodedBlobFrame::Raw(b) => b.len() as u64,
+    let (len, assembled) = match decode_and_verify_blob_frame(oid, &root.1)? {
+        DecodedBlobFrame::Raw(b) => (b.len() as u64, if assemble { b } else { Vec::new() }),
         DecodedBlobFrame::Chunked(m) => {
             let map: HashMap<_, _> = parsed.iter().map(|(id, d)| (*id, d.as_slice())).collect();
+            let mut out = if assemble { Vec::with_capacity((m.total_len as usize).min(4 << 20)) } else { Vec::new() };
             let mut sum = 0u64;
             for c in &m.chunks {
                 let DecodedBlobFrame::Raw(p) = decode_and_verify_blob_frame(c, map.get(c).context("missing action chunk")?)?
@@ -249,29 +249,19 @@ pub fn parse_action_bundle(oid: &ObjectId, raw: &[u8]) -> Result<(u64, DecodedBl
                     bail!("nested chunk {c}");
                 };
                 sum = sum.saturating_add(p.len() as u64);
+                if assemble {
+                    out.extend_from_slice(&p);
+                }
             }
             if sum != m.total_len {
                 bail!("action bundle length mismatch: manifest={}, actual={sum}", m.total_len);
             }
-            sum
+            (sum, out)
         }
     };
-    Ok((len, dec, parsed))
+    Ok((len, assembled, parsed))
 }
 
 pub fn decode_action_bundle(oid: &ObjectId, raw: &[u8]) -> Result<Vec<u8>> {
-    let (_, dec, parsed) = parse_action_bundle(oid, raw)?;
-    let DecodedBlobFrame::Chunked(m) = dec else {
-        let DecodedBlobFrame::Raw(b) = dec else { unreachable!() };
-        return Ok(b);
-    };
-    let map: HashMap<_, _> = parsed.into_iter().collect();
-    let mut out = Vec::with_capacity((m.total_len as usize).min(4 << 20));
-    for c in &m.chunks {
-        let DecodedBlobFrame::Raw(p) = decode_and_verify_blob_frame(c, map.get(c).context("missing action chunk")?)? else {
-            bail!("nested chunk {c}");
-        };
-        out.extend_from_slice(&p);
-    }
-    Ok(out)
+    Ok(parse_action_bundle(oid, raw, true)?.1)
 }

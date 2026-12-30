@@ -5,11 +5,12 @@
 //! objects from the canonical pool through objects/info/alternates.
 
 use anyhow::{Context, Result, anyhow, bail};
+use layr_objects::fsutil::write_file_atomic;
 use layr_objects::{GitObjKind, GitOid, ObjectPool};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -137,7 +138,7 @@ pub fn mark_index_fsmonitor_valid(
         let (written, out) = (out.0, out.1?);
         // Git's own error explains a write that failed because Git stopped reading.
         if out.status.success() {
-            written.map_err(|_| anyhow::anyhow!("git stdin writer panicked"))?.context("write git stdin")?;
+            written.map_err(|_| anyhow!("git stdin writer panicked"))?.context("write git stdin")?;
         }
         if !out.status.success() {
             bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
@@ -185,24 +186,26 @@ pub(crate) fn clean_git_in(dot_git_dir: &Path) -> Command {
     cmd
 }
 
+fn resolve_commondir(dot_git_dir: &Path) -> Option<PathBuf> {
+    match fs::read_to_string(dot_git_dir.join("commondir")) {
+        Ok(raw) => {
+            let rel = raw.trim();
+            (!rel.is_empty()).then(|| dot_git_dir.join(rel))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Some(dot_git_dir.to_path_buf()),
+        Err(_) => None,
+    }
+}
+
+fn packed_ref_entries(raw: &str) -> impl Iterator<Item = (&str, &str)> {
+    raw.lines().filter(|l| !l.starts_with('#') && !l.starts_with('^')).filter_map(|l| l.split_once(' '))
+}
+
 /// Fast pure-Rust resolution for `HEAD` and plain `refs/...` in loose files and `packed-refs`,
 /// avoiding spawning `git rev-parse` on every hot-path check. Returns `None` if unborn, exotic
 /// (reftable, per-worktree ref, unreadable file), or zero OID so callers fall back to Git.
 fn resolve_loose_or_packed_ref(dot_git_dir: &Path, ref_name: &str) -> Option<String> {
-    let common_buf;
-    let common = match fs::read_to_string(dot_git_dir.join("commondir")) {
-        Ok(raw) => {
-            let rel = raw.trim();
-            if rel.is_empty() {
-                return None;
-            }
-            let p = Path::new(rel);
-            common_buf = if p.is_absolute() { p.to_path_buf() } else { dot_git_dir.join(p) };
-            common_buf.as_path()
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => dot_git_dir,
-        Err(_) => return None,
-    };
+    let common = resolve_commondir(dot_git_dir)?;
     if common.join("reftable").exists() || dot_git_dir.join("reftable").exists() {
         return None;
     }
@@ -210,13 +213,11 @@ fn resolve_loose_or_packed_ref(dot_git_dir: &Path, ref_name: &str) -> Option<Str
     for _ in 0..8 {
         if cur != "HEAD"
             && (validate_strict_git_ref_name(&cur).is_err()
-                || cur.starts_with("refs/worktree/")
-                || cur.starts_with("refs/bisect/")
-                || cur.starts_with("refs/rewritten/"))
+                || ["refs/worktree/", "refs/bisect/", "refs/rewritten/"].iter().any(|p| cur.starts_with(p)))
         {
             return None;
         }
-        let path = if cur == "HEAD" { dot_git_dir } else { common }.join(&cur);
+        let path = if cur == "HEAD" { dot_git_dir } else { common.as_path() }.join(&cur);
         match fs::read_to_string(&path) {
             Ok(raw) => {
                 let trimmed = raw.trim();
@@ -230,23 +231,15 @@ fn resolve_loose_or_packed_ref(dot_git_dir: &Path, ref_name: &str) -> Option<Str
                     .filter(|o| *o != GitOid::ZERO)
                     .map(|o| o.to_hex());
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory | std::io::ErrorKind::IsADirectory
-                ) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::IsADirectory) => {}
             Err(_) => return None,
         }
         if cur == "HEAD" {
             return None;
         }
         let packed = fs::read_to_string(common.join("packed-refs")).ok()?;
-        for line in packed.lines() {
-            if line.starts_with('#') || line.starts_with('^') {
-                continue;
-            }
-            if let Some((oid, name)) = line.split_once(' ')
-                && name == cur
+        for (oid, name) in packed_ref_entries(&packed) {
+            if name == cur
                 && oid.len() == 40
                 && let Ok(parsed) = GitOid::from_hex(oid)
                 && parsed != GitOid::ZERO
@@ -287,23 +280,18 @@ pub(crate) fn list_loose_and_packed_refs(common: &Path, prefix: &str) -> Option<
                 }
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(_) => return None,
     }
     match fs::read_to_string(common.join("packed-refs")) {
         Ok(raw) => {
-            for line in raw.lines() {
-                if line.starts_with('#') || line.starts_with('^') {
-                    continue;
-                }
-                if let Some((_, name)) = line.split_once(' ')
-                    && (name == prefix || name.starts_with(&format!("{prefix}/")))
-                {
+            for (_, name) in packed_ref_entries(&raw) {
+                if name == prefix || name.starts_with(&format!("{prefix}/")) {
                     out.insert(name.to_owned());
                 }
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(_) => return None,
     }
     Some(out.into_iter().collect())
@@ -333,14 +321,11 @@ pub(crate) fn resolve_git_head_checked(
     let head_path = dot_git_dir.join("HEAD");
     let raw = match fs::read_to_string(&head_path) {
         Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", head_path.display())),
     };
     let alt_ok = dot_git_dir.join("objects/info/alternates").is_file()
-        || fs::read_to_string(dot_git_dir.join("commondir")).ok().is_some_and(|raw| {
-            let p = Path::new(raw.trim());
-            (if p.is_absolute() { p.to_path_buf() } else { dot_git_dir.join(p) }).join("objects/info/alternates").is_file()
-        });
+        || resolve_commondir(dot_git_dir).is_some_and(|c| c.join("objects/info/alternates").is_file());
     if alt_ok
         && let Some(pool) = pool
         && let Some(oid_hex) = resolve_loose_or_packed_ref(dot_git_dir, "HEAD")
@@ -367,7 +352,7 @@ pub(crate) fn resolve_git_head_checked(
         let dot_git_dir = if dot_git_dir.join("commondir").exists() { &common } else { dot_git_dir };
         let in_packed = match fs::read_to_string(dot_git_dir.join("packed-refs")) {
             Ok(p) => p.lines().any(|l| l.split_whitespace().nth(1) == Some(target)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
             Err(e) => return Err(e).with_context(|| format!("cannot read packed-refs in {}", dot_git_dir.display())),
         };
         if validate_strict_git_ref_name(target).is_ok() && !dot_git_dir.join(target).try_exists()? && !in_packed {
@@ -396,7 +381,7 @@ pub(crate) fn read_synced_index_head_checked(dot_git_dir: &Path) -> Result<Optio
                 .ok_or_else(|| anyhow!("corrupt {} in {}", INDEX_SYNCED_MARKER, dot_git_dir.display()))?;
             Ok(Some(oid.to_hex()))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
     }
 }
@@ -454,7 +439,7 @@ fn update_branch_ref_cas(dot_git_dir: &Path, ref_name: &str, new_oid: &str, expe
     let mut cur = dot_git_dir.to_path_buf();
     for seg in ref_name.split('/') {
         cur.push(seg);
-        if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+        if cur.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
             bail!("refusing to write ref '{ref_name}' through symlink '{}'", cur.display());
         }
     }
@@ -487,18 +472,16 @@ fn write_ref(dot_git_dir: &Path, ref_name: &str, oid_hex: &str, mirror: bool) ->
     let parts: Vec<&str> = ref_name.split('/').collect();
     for seg in &parts[..parts.len() - 1] {
         cur.push(seg);
-        match fs::symlink_metadata(&cur) {
+        match cur.symlink_metadata() {
             Ok(m) if mirror && m.is_file() => return Ok(()),
-            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
-                bail!("refusing to write ref '{ref_name}' through '{}'", cur.display())
-            }
+            Ok(m) if !m.is_dir() => bail!("refusing to write ref '{ref_name}' through '{}'", cur.display()),
             Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&cur)?,
+            Err(e) if e.kind() == ErrorKind::NotFound => fs::create_dir(&cur)?,
             Err(e) => return Err(e.into()),
         }
     }
     cur.push(parts[parts.len() - 1]);
-    if let Ok(m) = fs::symlink_metadata(&cur) {
+    if let Ok(m) = cur.symlink_metadata() {
         if m.is_symlink() {
             bail!("refusing to write ref '{ref_name}' through symlink '{}'", cur.display());
         }
@@ -511,10 +494,10 @@ fn write_ref(dot_git_dir: &Path, ref_name: &str, oid_hex: &str, mirror: bool) ->
 }
 
 pub(crate) fn write_alternates_atomic(alt_path: &Path, body: &str) -> Result<()> {
-    if fs::symlink_metadata(alt_path).is_ok_and(|m| m.file_type().is_symlink()) {
+    if alt_path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
         bail!("refusing to write through symlinked Git alternates '{}'", alt_path.display());
     }
-    layr_objects::fsutil::write_file_atomic(alt_path, body.as_bytes(), "alt", None, false)
+    write_file_atomic(alt_path, body.as_bytes(), "alt", None, false)
 }
 
 /// Ensure a line's native `.git/` control directory exists (either directly or linked via
@@ -554,10 +537,7 @@ pub(crate) fn sync_line_dot_git_cas(
     let mut alt_lines = vec![primary.display().to_string()];
     for extra in extra_alternates {
         if extra.is_dir() && *extra != primary {
-            let s = extra.display().to_string();
-            if !alt_lines.contains(&s) {
-                alt_lines.push(s);
-            }
+            crate::repo::push_unique(&mut alt_lines, [extra.display().to_string()]);
         }
     }
     let alt_content = format!("{}\n", alt_lines.join("\n"));
@@ -590,7 +570,7 @@ pub(crate) fn sync_line_dot_git_cas(
     // symlinks and never touching a native `.git/refs/stash` file) so native `git stash` works
     // cleanly after upgrade.
     let stash_dir = dot_git_dir.join("refs/stash");
-    if fs::symlink_metadata(&stash_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+    if stash_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         let mut stack = vec![stash_dir.clone()];
         let mut dirs = vec![stash_dir];
         while let Some(dir) = stack.pop() {
@@ -599,10 +579,10 @@ pub(crate) fn sync_line_dot_git_cas(
             };
             for e in rd.flatten() {
                 let p = e.path();
-                let Ok(md) = fs::symlink_metadata(&p) else {
+                let Ok(md) = p.symlink_metadata() else {
                     continue;
                 };
-                if md.file_type().is_symlink() {
+                if md.is_symlink() {
                     continue;
                 }
                 if md.is_dir() {
@@ -620,10 +600,8 @@ pub(crate) fn sync_line_dot_git_cas(
     if let Ok(raw) = fs::read_to_string(dot_git_dir.join("packed-refs"))
         && raw.contains(" refs/stash/")
     {
-        for line in raw.lines() {
-            if let Some((oid, rname)) = line.split_once(' ')
-                && rname.starts_with("refs/stash/")
-            {
+        for (oid, rname) in packed_ref_entries(&raw) {
+            if rname.starts_with("refs/stash/") {
                 let _ = clean_git_cmd()
                     .arg("--git-dir")
                     .arg(dot_git_dir)
@@ -652,17 +630,15 @@ pub(crate) fn sync_line_dot_git_cas(
     // expose it inside line_dir via a managed symlink.
     let line_dot_git = line_dir.join(".git");
     if dot_git_dir != line_dot_git && line_dir != dot_git_dir {
-        if line_dot_git.symlink_metadata().is_ok() {
-            let meta = fs::symlink_metadata(&line_dot_git)?;
-            if meta.file_type().is_symlink() {
-                let cur = fs::read_link(&line_dot_git)?;
-                if cur != dot_git_dir {
-                    let _ = fs::remove_file(&line_dot_git);
-                    #[cfg(unix)]
-                    std::os::unix::fs::symlink(dot_git_dir, &line_dot_git)?;
-                }
+        let create = match line_dot_git.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() && fs::read_link(&line_dot_git)? != dot_git_dir => {
+                let _ = fs::remove_file(&line_dot_git);
+                true
             }
-        } else {
+            Ok(_) => false,
+            Err(_) => true,
+        };
+        if create {
             #[cfg(unix)]
             std::os::unix::fs::symlink(dot_git_dir, &line_dot_git)?;
         }
@@ -682,7 +658,7 @@ pub(crate) fn sync_index(
     pool: Option<&ObjectPool>,
     verified_prev: Option<(&str, Option<GitOid>, [u8; 20], bool)>,
     new_tree_hint: Option<GitOid>,
-    stat_hint: Option<&std::collections::HashMap<String, crate::stat_cache::StatEntry>>,
+    stat_hint: Option<&HashMap<String, crate::stat_cache::StatEntry>>,
     tree_hint: Option<&BTreeMap<String, crate::repo_merge::GitTreeLeaf>>,
 ) -> Result<()> {
     // Track the last OID for which BOTH `git read-tree --reset` AND `git update-index --refresh`
@@ -755,10 +731,7 @@ pub(crate) fn sync_index(
     // topic/nested). Keep the line's commit as detached HEAD in that case.
     if let Some(oid) = head_oid {
         let oid_hex = oid.to_string();
-        let cas_old = match &validated_cas_old {
-            Some(old) => old.as_deref(),
-            None => prev_oid.as_deref(),
-        };
+        let cas_old = validated_cas_old.as_ref().map_or(prev_oid.as_deref(), Option::as_deref);
         let target_ref = if detached { "HEAD" } else { &branch_ref };
         let fresh_mirror = !had_head_file && prev_oid.is_none() && !index_exists;
         // Git needs HEAD before read-tree. On a fresh mirror, publish ref/HEAD before read-tree so
@@ -900,16 +873,10 @@ pub(crate) fn sync_index(
         }
         let verified_marker = dot_git_dir.join(INDEX_VERIFIED_MARKER);
         if needs_index_sync {
-            layr_objects::fsutil::write_file_atomic(
-                &synced_marker,
-                format!("{oid_hex}\n").as_bytes(),
-                "index-synced",
-                None,
-                false,
-            )?;
+            write_file_atomic(&synced_marker, format!("{oid_hex}\n").as_bytes(), "index-synced", None, false)?;
             match synced_index_sha {
                 Some(sha) => {
-                    let _ = layr_objects::fsutil::write_file_atomic(
+                    let _ = write_file_atomic(
                         &verified_marker,
                         format!("{oid_hex} {}\n", GitOid(sha)).as_bytes(),
                         "index-verified",
@@ -1035,8 +1002,8 @@ pub(crate) fn push_ref(
     let _guard = TempDirGuard(tmp.clone());
     fs::write(tmp.join("objects/info/alternates"), format!("{}\n", pool.git_objects_dir().display()))?;
     write_git_ref_checked(&tmp, remote_ref, &local_oid.to_hex())?;
-    let mut cmd = Command::new("git");
-    cmd.arg("--git-dir").arg(&tmp).arg("push");
+    let mut cmd = git_in(&tmp);
+    cmd.arg("push");
     if let Some(lock) = lock {
         // Noninteractive push reads EOF. Using the empty branch lock as stdin
         // keeps the lock in Git even if Layr dies before receive-pack finishes.
@@ -1078,6 +1045,9 @@ pub(crate) fn push_ref(
         cmd.arg(format!("--force-with-lease={remote_ref}:{old}"));
     }
 
+    if is_network_git_url(remote_url) {
+        layr_objects::cost::record_net_subprocess(layr_objects::cost::NetOp::new("git/remote"), remote_url.len() as u64, 0);
+    }
     let status = cmd
         .env("LC_ALL", "C")
         .args(["--porcelain", "--progress", remote_url, &format!("{local_oid}:{remote_ref}")])
@@ -1159,6 +1129,14 @@ pub fn git_fetch_public(pool: &ObjectPool, remote_url: &str, remote_ref: &str) -
     git_fetch_public_with_have(pool, remote_url, remote_ref, &[])
 }
 
+fn is_network_git_url(url: &str) -> bool {
+    url.starts_with("http://")
+        || url.starts_with("https://")
+        || url.starts_with("git://")
+        || url.starts_with("ssh://")
+        || (!url.starts_with('/') && !url.starts_with('.') && !url.starts_with("file://") && url.contains(':'))
+}
+
 /// Incremental Git fetch reusing `pool.git_objects_dir()` via `objects/info/alternates` and
 /// advertising `known_tips` as `refs/layr-have/*` under an active `pool.import_pin()`.
 pub fn git_fetch_public_with_have(
@@ -1189,6 +1167,9 @@ pub fn git_fetch_public_with_have(
         fs::write(tmp.join("packed-refs"), packed)?;
     }
 
+    if is_network_git_url(remote_url) {
+        layr_objects::cost::record_net_subprocess(layr_objects::cost::NetOp::new("git/remote"), remote_url.len() as u64, 0);
+    }
     let out = git_in(&tmp)
         .args(["fetch", "--no-tags", remote_url, &format!("{remote_ref}:refs/tmp/fetched")])
         .output()
@@ -1256,10 +1237,7 @@ fn import_git_dir_objects_inner(
     let mut seen = HashSet::with_capacity(oids.len());
     let unique: Vec<GitOid> = oids.into_iter().filter(|oid| seen.insert(*oid)).collect();
     // Packs this import reuses must survive GC until the caller records a ref to `tip`.
-    let pin = Some(match existing_pin {
-        Some(p) => p,
-        None => pool.import_pin()?,
-    });
+    let pin = Some(existing_pin.map_or_else(|| pool.import_pin(), Ok)?);
     if unique.is_empty() {
         return Ok(GitImport { pin, ..Default::default() });
     }
@@ -1334,8 +1312,7 @@ fn git_objects_dir(git_dir: &Path) -> Result<PathBuf> {
     if !out.status.success() {
         bail!("git rev-parse --git-path objects failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    let path = PathBuf::from(std::str::from_utf8(&out.stdout)?.trim_end_matches(['\r', '\n']));
-    Ok(if path.is_absolute() { path } else { std::env::current_dir()?.join(path) })
+    Ok(std::env::current_dir()?.join(std::str::from_utf8(&out.stdout)?.trim_end_matches(['\r', '\n'])))
 }
 
 /// Import a batch of canonical Git objects from `git_dir` into `pool` using a single
@@ -1496,17 +1473,21 @@ pub(crate) fn replace_symbolic_head(dir: &Path, branch: &str, value: &str) -> Re
     result
 }
 
+fn check_ref_and_log_paths(base: &Path, name: &str) -> Result<()> {
+    for path in [name, &format!("logs/{name}")] {
+        crate::Repo::ensure_no_symlink_ancestors(base, path)?;
+        if base.join(path).symlink_metadata().is_ok_and(|m| !m.is_file()) {
+            bail!("invalid Git path {path}");
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn reattach_head(dir: &Path, id: &str, branch: &str, oid: Option<&str>) -> Result<()> {
     validate_strict_git_ref_name(branch)?;
     let common = dir.parent().and_then(Path::parent).context("missing common Git directory")?;
-    for (base, name) in [(common, branch), (dir, "HEAD")] {
-        for path in [name, &format!("logs/{name}")] {
-            crate::Repo::ensure_no_symlink_ancestors(base, path)?;
-            if base.join(path).symlink_metadata().is_ok_and(|m| !m.is_file()) {
-                bail!("invalid Git path {path}");
-            }
-        }
-    }
+    check_ref_and_log_paths(common, branch)?;
+    check_ref_and_log_paths(dir, "HEAD")?;
     let expected = match oid {
         Some(oid) => GitOid::from_hex(oid)?.to_string(),
         None => format!("ref: refs/layr/unborn/{id}"),
@@ -1550,12 +1531,7 @@ fn update_refs_inner<'a>(
 ) -> Result<()> {
     fn command(dg: &Path, name: &str, new: Option<&str>, old: &str) -> Result<String> {
         validate_strict_git_ref_name(name)?;
-        for path in [name, &format!("logs/{name}")] {
-            crate::Repo::ensure_no_symlink_ancestors(dg, path)?;
-            if dg.join(path).symlink_metadata().is_ok_and(|m| !m.is_file()) {
-                bail!("invalid Git path {path}");
-            }
-        }
+        check_ref_and_log_paths(dg, name)?;
         if fs::read_to_string(dg.join(name)).is_ok_and(|v| v.starts_with("ref:")) {
             bail!("symbolic ref {name}");
         }

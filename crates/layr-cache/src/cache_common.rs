@@ -5,6 +5,7 @@
 use anyhow::{Context, Result};
 use layr_core::{ProjectDb, now_unix};
 use layr_objects::ObjectId;
+use layr_objects::fsutil::{lstat_opt, open_nofollow, opt_io, write_file_atomic};
 use rusqlite::params;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
-use std::io::Read;
+use std::io::{self, ErrorKind, Read};
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -31,17 +32,17 @@ pub(crate) fn norm_os_path(p: &Path) -> String {
     norm_slashes(&p.to_string_lossy()).into_owned()
 }
 
-pub(crate) fn is_not_found_or_not_dir(e: &std::io::Error) -> bool {
-    matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+pub(crate) fn is_not_found_or_not_dir(e: &io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
 /// Open an existing lock file without creating it or following a link. `Ok(None)`: there is none.
 /// `InvalidInput`: something other than a regular file is there.
-pub(crate) fn open_lock_file(path: &Path, write: bool) -> std::io::Result<Option<fs::File>> {
-    let regular = |m: fs::Metadata| m.is_file().then_some(()).ok_or(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-    let Some(meta) = layr_objects::fsutil::lstat_opt(path)? else { return Ok(None) };
+pub(crate) fn open_lock_file(path: &Path, write: bool) -> io::Result<Option<fs::File>> {
+    let regular = |m: fs::Metadata| m.is_file().then_some(()).ok_or(io::Error::from(ErrorKind::InvalidInput));
+    let Some(meta) = lstat_opt(path)? else { return Ok(None) };
     regular(meta)?;
-    let file = layr_objects::fsutil::opt_io(layr_objects::fsutil::open_nofollow(path, write, false))?;
+    let file = opt_io(open_nofollow(path, write, false))?;
     if let Some(file) = &file {
         regular(file.metadata()?)?;
     }
@@ -51,7 +52,7 @@ pub(crate) fn open_lock_file(path: &Path, write: bool) -> std::io::Result<Option
 /// Resolve `p` against canonical `base` without crossing any symlink.
 /// Returns `Ok(None)` if a component does not exist, `Err(())` on any symlink or I/O error.
 pub(crate) fn resolve_no_symlink(base: &Path, p: &str) -> std::result::Result<Option<PathBuf>, ()> {
-    let check = |cur: &Path| match fs::symlink_metadata(cur) {
+    let check = |cur: &Path| match cur.symlink_metadata() {
         Ok(m) if !m.is_symlink() => Ok(true),
         Err(e) if is_not_found_or_not_dir(&e) => Ok(false),
         _ => Err(()),
@@ -140,23 +141,24 @@ pub(crate) fn tokenize_makefile_prereqs(rest: &str, ninja: bool, mut on_tok: imp
                     iter.next();
                     n += 1;
                 }
+                let push_bs = |cur: &mut String, k: usize| cur.extend(std::iter::repeat_n('\\', k));
                 match iter.as_str().chars().next() {
                     Some(' ') if n % 2 == 1 => {
-                        cur.extend(std::iter::repeat_n('\\', n / 2));
+                        push_bs(&mut cur, n / 2);
                         cur.push(iter.next().unwrap());
                     }
-                    Some(' ') => cur.extend(std::iter::repeat_n('\\', n)),
+                    Some(' ') => push_bs(&mut cur, n),
                     Some('#') => {
-                        cur.extend(std::iter::repeat_n('\\', n - 1));
+                        push_bs(&mut cur, n - 1);
                         cur.push('#');
                         iter.next();
                     }
                     Some(':') => {
                         iter.next();
                         if iter.as_str().is_empty() || iter.as_str().starts_with([' ', '\t', '\r', '\n']) {
-                            cur.extend(std::iter::repeat_n('\\', n));
+                            push_bs(&mut cur, n);
                         } else {
-                            cur.extend(std::iter::repeat_n('\\', n - 1));
+                            push_bs(&mut cur, n - 1);
                             cur.push(':');
                         }
                     }
@@ -165,11 +167,11 @@ pub(crate) fn tokenize_makefile_prereqs(rest: &str, ninja: bool, mut on_tok: imp
                         flush(&mut cur);
                     }
                     Some(c) if !matches!(c, '\r' | '\n') => {
-                        cur.extend(std::iter::repeat_n('\\', n));
+                        push_bs(&mut cur, n);
                         cur.push(c);
                         iter.next();
                     }
-                    _ => cur.extend(std::iter::repeat_n('\\', n)),
+                    _ => push_bs(&mut cur, n),
                 }
                 continue;
             }
@@ -282,7 +284,7 @@ pub(crate) fn walk_symlink_queue<T>(
     mut queue: VecDeque<OsString>,
     on_parent_escape: &dyn Fn(&Path) -> Option<T>,
     on_step: &mut dyn FnMut(&Path, bool, bool) -> ControlFlow<T>,
-    on_missing: &dyn Fn(&Path, bool, std::io::ErrorKind) -> ControlFlow<T>,
+    on_missing: &dyn Fn(&Path, bool, ErrorKind) -> ControlFlow<T>,
     on_err: &dyn Fn() -> T,
 ) -> ControlFlow<T, PathBuf> {
     let mut hops = 0usize;
@@ -297,8 +299,8 @@ pub(crate) fn walk_symlink_queue<T>(
             cur.push(&seg);
         }
         on_step(&cur, queue.is_empty(), false)?;
-        match fs::symlink_metadata(&cur) {
-            Ok(m) if m.file_type().is_symlink() => {
+        match cur.symlink_metadata() {
+            Ok(m) if m.is_symlink() => {
                 on_step(&cur, queue.is_empty(), true)?;
                 hops += 1;
                 if hops > MAX_SYMLINK_HOPS {
@@ -368,18 +370,14 @@ pub(crate) fn trace_symlink_queue(
             ControlFlow::Continue(())
         },
         &|_, _, kind| {
-            if kind == std::io::ErrorKind::NotFound {
-                ControlFlow::Continue(())
-            } else {
-                ControlFlow::Break(unbumpable.first().cloned())
-            }
+            if kind == ErrorKind::NotFound { ControlFlow::Continue(()) } else { ControlFlow::Break(unbumpable.first().cloned()) }
         },
         &|| unbumpable.first().cloned(),
     );
     match res {
         ControlFlow::Break(v) => v,
         ControlFlow::Continue(cur) if is_ignored_dir(&cur) => None,
-        ControlFlow::Continue(cur) if fs::symlink_metadata(&cur).is_ok_and(|m| m.is_dir()) => on_terminal_dir(&cur),
+        ControlFlow::Continue(cur) if cur.symlink_metadata().is_ok_and(|m| m.is_dir()) => on_terminal_dir(&cur),
         ControlFlow::Continue(_) => None,
     }
 }
@@ -568,7 +566,7 @@ pub(crate) fn is_native_executable_binary(path: &Path) -> bool {
 }
 
 pub(crate) fn write_output_file_atomic(path: &Path, bytes: &[u8], tag: &str) -> Result<()> {
-    layr_objects::fsutil::write_file_atomic(path, bytes, tag, None, false)
+    write_file_atomic(path, bytes, tag, None, false)
 }
 
 pub(crate) fn read_json_file<T: DeserializeOwned + Default>(path: &Path) -> T {

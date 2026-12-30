@@ -6,10 +6,10 @@
 //! folder must not send the line's commits past `layr push` and its layer checks.
 
 use anyhow::{Result, bail};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
-use std::path::Path;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
 
 /// The project setting that names the URL of `origin` in the `.git/config` of every line.
 pub const GIT_ORIGIN_KEY: &str = "git.origin";
@@ -156,10 +156,10 @@ pub fn with_remotes(text: &str, remotes: &BTreeMap<String, String>) -> String {
 }
 
 fn read_non_symlink(path: &Path, label: &str) -> Result<Option<Vec<u8>>> {
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => bail!("refusing to write through symlinked {label} '{}'", path.display()),
+    match path.symlink_metadata() {
+        Ok(m) if m.is_symlink() => bail!("refusing to write through symlinked {label} '{}'", path.display()),
         Ok(_) => Ok(Some(fs::read(path)?)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
@@ -172,9 +172,9 @@ fn write_atomic_replacing(
     sync: bool,
     busy_msg: Option<&str>,
 ) -> Result<()> {
-    let mut f = match fs::OpenOptions::new().write(true).create_new(true).open(tmp) {
+    let mut f = match fs::File::options().write(true).create_new(true).open(tmp) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && busy_msg.is_some() => bail!("{}", busy_msg.unwrap()),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists && busy_msg.is_some() => bail!("{}", busy_msg.unwrap()),
         Err(e) => return Err(e.into()),
     };
     let written = (|| -> Result<()> {
@@ -220,29 +220,38 @@ const EXCLUDE_END: &str = "# layr-managed-caches-end";
 const INHERITED_START: &str = "# layr-inherited-excludes-start";
 const INHERITED_END: &str = "# layr-inherited-excludes-end";
 
-fn git_default_xdg_config_dir() -> Option<std::path::PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
-        return Some(std::path::PathBuf::from(xdg));
-    }
+fn env_home() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").filter(|s| !s.is_empty());
     #[cfg(windows)]
     let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()));
-    home.map(|h| std::path::PathBuf::from(h).join(".config"))
+    home.map(PathBuf::from)
+}
+
+fn git_default_xdg_config_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env_home().map(|h| h.join(".config")))
 }
 
 /// Default global Git config paths (ignoring `GIT_CONFIG_*`, matching `clean_git_in`).
-pub(crate) fn git_default_global_config_paths() -> Vec<std::path::PathBuf> {
+pub(crate) fn git_default_global_config_paths() -> Vec<PathBuf> {
     let mut paths = Vec::with_capacity(2);
     if let Some(xdg) = git_default_xdg_config_dir() {
         paths.push(xdg.join("git/config"));
     }
-    let home = std::env::var_os("HOME").filter(|s| !s.is_empty());
-    #[cfg(windows)]
-    let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()));
-    if let Some(h) = home {
-        paths.push(std::path::PathBuf::from(h).join(".gitconfig"));
+    if let Some(h) = env_home() {
+        paths.push(h.join(".gitconfig"));
     }
     paths
+}
+
+fn default_base_git_configs() -> Vec<PathBuf> {
+    let mut base = Vec::with_capacity(3);
+    #[cfg(target_os = "linux")]
+    base.push(PathBuf::from("/etc/gitconfig"));
+    base.extend(git_default_global_config_paths());
+    base
 }
 
 /// Byte-level check for active rules in a Git attributes file. Fails closed on read errors
@@ -253,19 +262,18 @@ pub(crate) fn attributes_file_has_rules(path: &Path) -> bool {
             let trimmed = line.trim_ascii();
             !trimmed.is_empty() && !trimmed.starts_with(b"#")
         }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
         Err(_) => true,
     }
 }
 
 /// Single global Git config file matching `git config --global` precedence:
 /// `GIT_CONFIG_GLOBAL` if set (empty disables), else `~/.gitconfig` if it exists, else XDG `git/config`.
-pub(crate) fn git_global_config_file() -> Option<std::path::PathBuf> {
+pub(crate) fn git_global_config_file() -> Option<PathBuf> {
     if let Some(g) = std::env::var_os("GIT_CONFIG_GLOBAL") {
-        return (!g.is_empty()).then(|| std::path::PathBuf::from(g));
+        return (!g.is_empty()).then(|| PathBuf::from(g));
     }
-    let paths = git_default_global_config_paths();
-    paths.iter().rev().find(|p| p.exists()).cloned()
+    git_default_global_config_paths().into_iter().rev().find(|p| p.exists())
 }
 
 /// Parse a simple Git INI value without backslash escapes; returns `None` on escapes or unclosed quotes.
@@ -329,11 +337,26 @@ pub(crate) fn scan_simple_git_config(raw: &str, mut f: impl FnMut(&str, &str, Op
     true
 }
 
-fn scan_git_config_paths(paths: &[std::path::PathBuf], mut f: impl FnMut(&str, &str, Option<&str>) -> bool) -> bool {
+fn lower_git_cfg_val(raw_v: Option<&str>) -> Option<Option<String>> {
+    match raw_v {
+        Some(rv) => strip_git_cfg_val(rv).map(|s| Some(s.to_ascii_lowercase())),
+        None => Some(None),
+    }
+}
+
+fn parse_git_bool(v: Option<&str>) -> Option<bool> {
+    match v {
+        Some("true" | "1" | "yes" | "on") | None => Some(true),
+        Some("false" | "0" | "no" | "off") => Some(false),
+        _ => None,
+    }
+}
+
+fn scan_git_config_paths(paths: &[PathBuf], mut f: impl FnMut(&str, &str, Option<&str>) -> bool) -> bool {
     for p in paths {
         let raw = match fs::read_to_string(p) {
             Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(_) => return false,
         };
         if !scan_simple_git_config(&raw, &mut f) {
@@ -344,7 +367,7 @@ fn scan_git_config_paths(paths: &[std::path::PathBuf], mut f: impl FnMut(&str, &
 }
 
 fn scan_effective_git_configs_with(
-    base_configs: &[std::path::PathBuf],
+    base_configs: &[PathBuf],
     common_config: &Path,
     wt_config: &Path,
     mut f: impl FnMut(&str, &str, Option<&str>) -> bool,
@@ -356,45 +379,30 @@ fn scan_effective_git_configs_with(
     let common_slice = [common_config.to_path_buf()];
     let ok = scan_git_config_paths(&common_slice, |sec, k, raw_v| {
         if (sec, k) == ("extensions", "worktreeconfig") {
-            let v_opt = match raw_v {
-                Some(rv) => match strip_git_cfg_val(rv) {
-                    Some(s) => Some(s.to_ascii_lowercase()),
-                    None => return false,
-                },
-                None => None,
+            let Some(b) = lower_git_cfg_val(raw_v).and_then(|v| parse_git_bool(v.as_deref())) else {
+                return false;
             };
-            match v_opt.as_deref() {
-                Some("true" | "1" | "yes" | "on") | None => wt_enabled = true,
-                Some("false" | "0" | "no" | "off") => wt_enabled = false,
-                _ => return false,
-            }
+            wt_enabled = b;
         }
         f(sec, k, raw_v)
     });
     if !ok {
         return false;
     }
-    if wt_enabled {
-        let wt_slice = [wt_config.to_path_buf()];
-        return scan_git_config_paths(&wt_slice, &mut f);
-    }
-    true
+    !wt_enabled || scan_git_config_paths(&[wt_config.to_path_buf()], &mut f)
 }
 
 /// Scan `/etc/gitconfig` (Linux), default global configs, `common/config`, and (only when
 /// `extensions.worktreeConfig` is enabled in `common/config`) `dg/config.worktree` in Git
 /// precedence order (ignoring `GIT_CONFIG_*`, matching `clean_git_in`).
 fn scan_effective_git_configs(dg: &Path, f: impl FnMut(&str, &str, Option<&str>) -> bool) -> bool {
-    let mut base = Vec::with_capacity(3);
-    #[cfg(target_os = "linux")]
-    base.push(std::path::PathBuf::from("/etc/gitconfig"));
-    base.extend(git_default_global_config_paths());
+    let base = default_base_git_configs();
     let common = crate::git_index::common_git_dir(dg);
     scan_effective_git_configs_with(&base, &common.join("config"), &dg.join("config.worktree"), f)
 }
 
 fn inspect_git_index_config_with(
-    base_configs: &[std::path::PathBuf],
+    base_configs: &[PathBuf],
     common_config: &Path,
     wt_config: &Path,
     default_global_attrs: Option<&Path>,
@@ -410,24 +418,20 @@ fn inspect_git_index_config_with(
         ) {
             return true;
         }
-        let v_opt = match raw_v {
-            Some(rv) => match strip_git_cfg_val(rv) {
-                Some(s) => Some(s.to_ascii_lowercase()),
-                None => return false,
-            },
-            None => None,
-        };
+        let Some(v_opt) = lower_git_cfg_val(raw_v) else { return false };
         match (sec, k, v_opt.as_deref()) {
-            ("core", "splitindex", Some("false" | "0" | "no" | "off")) => split_enabled = false,
-            ("core", "splitindex", Some("true" | "1" | "yes" | "on") | None) => split_enabled = true,
-            ("core", "splitindex", _) => return false,
+            ("core", "splitindex", v) => {
+                let Some(b) = parse_git_bool(v) else { return false };
+                split_enabled = b;
+            }
             ("splitindex", "maxpercentchange", Some("0")) => split_enabled = false,
             ("splitindex", "sharedindexexpire", _) => custom_expire = true,
-            ("core", "attributesfile", None) => attrs_active = Some(true),
-            ("core", "attributesfile", Some(v)) => attrs_active = Some(!v.is_empty()),
-            ("core", "autocrlf", Some("false" | "0" | "no" | "off")) => autocrlf_active = false,
-            ("core", "autocrlf", Some("true" | "1" | "yes" | "on" | "input") | None) => autocrlf_active = true,
-            ("core", "autocrlf", _) => return false,
+            ("core", "attributesfile", v) => attrs_active = Some(v.is_none_or(|s| !s.is_empty())),
+            ("core", "autocrlf", Some("input")) => autocrlf_active = true,
+            ("core", "autocrlf", v) => {
+                let Some(b) = parse_git_bool(v) else { return false };
+                autocrlf_active = b;
+            }
             ("core", "eol", Some("native")) => eol_active = false,
             ("core", "eol", Some("lf" | "crlf")) => eol_active = true,
             ("core", "eol", _) => return false,
@@ -450,10 +454,7 @@ fn inspect_git_index_config_with(
 /// or system `/etc/gitattributes`), so they do not disable pure-Rust index writes on repos without
 /// attributes.
 pub(crate) fn inspect_git_index_config(dg: &Path) -> (bool, bool, bool) {
-    let mut base = Vec::with_capacity(3);
-    #[cfg(target_os = "linux")]
-    base.push(std::path::PathBuf::from("/etc/gitconfig"));
-    base.extend(git_default_global_config_paths());
+    let base = default_base_git_configs();
     let common = crate::git_index::common_git_dir(dg);
     let default_global_attrs = git_default_xdg_config_dir().map(|d| d.join("git/attributes"));
     #[cfg(unix)]
@@ -494,18 +495,7 @@ fn no_external_excludes_configured(dg: &Path, managed_path: &Path) -> bool {
 /// Keep the user's last setting (including a migrated per-line setting)
 /// underneath the managed worktree override. Never inherit our own output.
 pub(crate) fn inherited_excludes(dg: &Path, path: &Path) -> Result<Vec<u8>> {
-    let default_ignore = || {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
-                #[cfg(windows)]
-                let home = home.or_else(|| std::env::var_os("USERPROFILE"));
-                home.map(|v| Path::new(&v).join(".config"))
-            })
-            .map(|p| p.join("git/ignore"))
-    };
+    let default_ignore = || git_default_xdg_config_dir().map(|p| p.join("git/ignore"));
     let source = if no_external_excludes_configured(dg, path) {
         default_ignore()
     } else {
@@ -517,7 +507,7 @@ pub(crate) fn inherited_excludes(dg: &Path, path: &Path) -> Result<Vec<u8>> {
         std::str::from_utf8(&output.stdout)?
             .split_terminator('\0')
             .rev()
-            .map(std::path::PathBuf::from)
+            .map(PathBuf::from)
             .find(|src| src != path && !(src.is_absolute() && managed.is_some() && src.canonicalize().ok() == managed))
             .or_else(default_ignore)
     };
@@ -589,17 +579,17 @@ fn configure_excludes(dg: &Path, path: &Path, enable: bool) -> Result<()> {
 /// Maintain a managed block in `<dot_git_dir>/info/exclude` for literal workspace cache paths
 /// (directory-only `.gitignore` rules like `/target/` do not ignore managed symlinks).
 pub fn sync_git_info_exclude<S: AsRef<str>>(dot_git_dir: &Path, paths: &[S]) -> Result<()> {
-    let Ok(dm) = fs::symlink_metadata(dot_git_dir) else {
+    let Ok(dm) = dot_git_dir.symlink_metadata() else {
         return Ok(());
     };
-    if dm.file_type().is_symlink() {
+    if dm.is_symlink() {
         bail!("refusing to write through symlinked Git dir '{}'", dot_git_dir.display());
     }
     if !dm.is_dir() {
         return Ok(());
     }
     let info = dot_git_dir.join("info");
-    if fs::symlink_metadata(&info).is_ok_and(|m| m.file_type().is_symlink()) {
+    if info.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
         bail!("refusing to write through symlinked Git info dir '{}'", info.display());
     }
     let path = info.join("exclude");
@@ -627,7 +617,7 @@ pub fn sync_git_info_exclude<S: AsRef<str>>(dot_git_dir: &Path, paths: &[S]) -> 
     if end.is_some() {
         bail!("unterminated exclude block in {}", path.display());
     }
-    let entries: std::collections::BTreeSet<String> = paths
+    let entries: BTreeSet<String> = paths
         .iter()
         .filter_map(|raw| {
             let p = raw.as_ref().trim_matches('/').trim_start_matches("./").trim_matches('/');

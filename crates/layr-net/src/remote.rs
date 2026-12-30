@@ -5,10 +5,11 @@
 //! machine-relative policies (`priority`, `caches = Auto | OnDemand | Never`, `layers`).
 //! `git://` remotes strictly admit `Layer("main")` ONLY and refuse/filter private layers.
 
+use crate::http_client::{MeteredHttpClient, parse_cloud_scope_url};
 use crate::negotiate;
 use crate::protocol::{
     MetaFetch, PeerClient, ProjectMetaSnapshot, ProjectPushRequest, apply_project_meta_checked, apply_project_meta_opts,
-    block_on_net, build_http_client, read_project_meta_snapshot,
+    block_on_net, read_project_meta_snapshot,
 };
 use crate::s3_sigv4::SigV4S3Client;
 use crate::transfer::{
@@ -16,10 +17,12 @@ use crate::transfer::{
 };
 use crate::util::run_blocking;
 use anyhow::{Context, Result, anyhow, bail};
+use http::{Method, StatusCode};
 use layr_core::{
     CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo, SyncMode,
     git::{GitPushOutcome, PushMode, git_push_public_outcome, push_tracked},
 };
+use layr_objects::cost::{self, Cost, NetOp};
 use layr_objects::{GitOid, ObjectId, ObjectPool};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -128,51 +131,12 @@ impl RemoteTransport {
         matches!(self, Self::Git { .. })
     }
 
-    /// URL and project of a project-scoped gateway URL: Layr Cloud answers each project at
-    /// `<origin>[/<prefix>]/p/<project>` (`/v2/p/<project>`). `Ok(None)` for an unscoped peer.
-    /// Fails closed on a scoped URL that the gateway could read as another route: a bad or
-    /// path-changing escape, a missing project, extra segments, a query or a fragment.
-    fn cloud_scope(&self) -> Result<Option<(reqwest::Url, String)>> {
-        let (Self::Peer { base_url } | Self::LayrCloud { base_url }) = self else { return Ok(None) };
-        let url = reqwest::Url::parse(base_url).with_context(|| format!("invalid remote URL '{base_url}'"))?;
-        let mut segs = url
-            .path_segments()
-            .into_iter()
-            .flatten()
-            .map(|seg| {
-                let bad = || anyhow!("remote URL '{base_url}' has a bad or path-changing escape in '{seg}'");
-                let mut parts = seg.split('%');
-                let mut out = parts.next().unwrap_or_default().as_bytes().to_vec();
-                for part in parts {
-                    let hex = part.get(..2).filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit())).ok_or_else(bad)?;
-                    out.extend([u8::from_str_radix(hex, 16)?].iter().chain(&part.as_bytes()[2..]));
-                }
-                String::from_utf8(out).ok().filter(|d| !d.contains(['/', '\0'])).ok_or_else(bad)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        while segs.last().is_some_and(String::is_empty) {
-            segs.pop();
-        }
-        let Some(at) = segs.iter().position(|seg| seg == "p") else { return Ok(None) };
-        match &segs[at + 1..] {
-            [project] if !project.is_empty() && url.query().is_none() && url.fragment().is_none() => {
-                Ok(Some((url, project.clone())))
-            }
-            _ => {
-                bail!("remote URL '{base_url}' is a Layr Cloud route but not <origin>/v2/p/<project> without a query or fragment")
-            }
-        }
-    }
-
     /// Refuse a project-scoped remote URL (`.../v2/p/<project>`) that serves another project.
-    /// Without this check every request goes to `/v2/projects/<local>/...` under the other
-    /// project's gateway, which answers `404 unknown v2 endpoint`.
     pub fn ensure_serves_project(&self, remote_name: &str, project: &str) -> Result<()> {
-        let Some((mut url, scoped)) = self.cloud_scope()?.filter(|(_, scoped)| scoped != project) else { return Ok(()) };
-        let shown = url.to_string();
-        if let Ok(mut segs) = url.path_segments_mut() {
-            segs.pop_if_empty().pop().push(project);
-        }
+        let (Self::Peer { base_url } | Self::LayrCloud { base_url }) = self else { return Ok(()) };
+        let Some((shown, scoped, url)) = parse_cloud_scope_url(base_url, project)?.filter(|(_, s, _)| s != project) else {
+            return Ok(());
+        };
         bail!(
             "remote '{remote_name}' ({shown}) serves Layr Cloud project '{scoped}', but this project is '{project}'; add a project remote for it: `layr trust remote add --local {remote_name} {url}`"
         )
@@ -240,7 +204,7 @@ pub struct S3Store {
     pub local_dir: Option<PathBuf>,
     pub auth_token: Option<String>,
     sigv4: Option<SigV4S3Client>,
-    http_client: reqwest::Client,
+    http_client: MeteredHttpClient,
 }
 
 impl S3Store {
@@ -255,7 +219,7 @@ impl S3Store {
         } else {
             None
         };
-        Ok(Self { bucket, prefix, endpoint, local_dir, auth_token, sigv4, http_client: build_http_client()? })
+        Ok(Self { bucket, prefix, endpoint, local_dir, auth_token, sigv4, http_client: MeteredHttpClient::default_client()? })
     }
 
     fn key(&self, rel: &str) -> String {
@@ -282,24 +246,39 @@ impl S3Store {
         format!("s3://{}/{}", self.bucket, self.key(rel))
     }
 
-    fn http_req(&self, method: reqwest::Method, rel: &str) -> Option<(String, reqwest::RequestBuilder)> {
+    fn http_target(&self, rel: &str) -> Option<(String, Option<String>)> {
         if self.endpoint.is_none() || (self.auth_token.is_none() && self.sigv4.is_some()) {
             return None;
         }
-        let url = self.http_url(rel)?;
-        let mut req = self.http_client.request(method, &url);
-        if let Some(ref t) = self.auth_token {
-            req = req.bearer_auth(t);
+        Some((self.http_url(rel)?, self.auth_token.as_ref().map(|t| format!("Bearer {t}"))))
+    }
+
+    fn http_headers<'a>(bearer: Option<&'a str>, ct: Option<&'a str>, cond: Option<&'a str>) -> Vec<(&'static str, &'a str)> {
+        let mut h = Vec::with_capacity(3);
+        if let Some(ct) = ct {
+            h.push(("content-type", ct));
         }
-        Some((url, req))
+        if let Some(b) = bearer {
+            h.push(("authorization", b));
+        }
+        if let Some(c) = cond {
+            h.push((if c == "*" { "if-none-match" } else { "if-match" }, c));
+        }
+        h
     }
 
     pub async fn has_key_async(&self, rel: &str) -> Result<bool> {
         if let Some(p) = self.local_path(rel) {
             return Ok(p.is_file());
         }
-        if let Some((_url, req)) = self.http_req(reqwest::Method::HEAD, rel) {
-            return Ok(req.send().await?.status().is_success());
+        if let Some((url, bearer)) = self.http_target(rel) {
+            let hdrs = Self::http_headers(bearer.as_deref(), None, None);
+            return Ok(self
+                .http_client
+                .send(NetOp::new("s3/head"), Method::HEAD, &url, &hdrs, Vec::new())
+                .await?
+                .status()
+                .is_success());
         }
         if let Some(ref sigv4) = self.sigv4 {
             return sigv4.head_object(&self.key(rel)).await;
@@ -315,16 +294,17 @@ impl S3Store {
         if let Some(p) = self.local_path(rel) {
             return Ok(p.is_file().then(|| fs::read(&p).map(|b| (b, None))).transpose()?);
         }
-        if let Some((url, req)) = self.http_req(reqwest::Method::GET, rel) {
-            let resp = req.send().await?;
-            if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        if let Some((url, bearer)) = self.http_target(rel) {
+            let hdrs = Self::http_headers(bearer.as_deref(), None, None);
+            let resp = self.http_client.send(NetOp::new("s3/get"), Method::GET, &url, &hdrs, Vec::new()).await?;
+            if resp.status() == StatusCode::NOT_FOUND {
                 return Ok(None);
             }
             if !resp.status().is_success() {
                 bail!("S3 GET {url} failed ({})", resp.status());
             }
-            let etag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
-            return Ok(Some((resp.bytes().await?.to_vec(), etag)));
+            let etag = resp.header("etag").map(str::to_string);
+            return Ok(Some((resp.bytes().await?, etag)));
         }
         if let Some(ref sigv4) = self.sigv4 {
             return sigv4.get_object_with_etag(&self.key(rel)).await;
@@ -332,8 +312,12 @@ impl S3Store {
         let uri = self.s3_uri(rel);
         run_blocking("aws s3 cp (get)", move || {
             with_aws_tmp_file(|tmp| {
-                let out = run_aws(&["s3", "cp", "--only-show-errors"], &[uri.as_ref(), tmp.as_ref()])?;
-                Ok(if out.status.success() { Some((fs::read(tmp)?, None)) } else { None })
+                if !run_aws(&["s3", "cp", "--only-show-errors"], &[uri.as_ref(), tmp.as_ref()])?.status.success() {
+                    return Ok(None);
+                }
+                let data = fs::read(tmp)?;
+                cost::add(Cost::NetBytesReceived, data.len() as u64);
+                Ok(Some((data, None)))
             })
         })
         .await
@@ -348,13 +332,10 @@ impl S3Store {
             layr_objects::fsutil::write_file_atomic(&p, &bytes, "s3", None, false)?;
             return Ok(true);
         }
-        if let Some((url, mut req)) = self.http_req(reqwest::Method::PUT, rel) {
-            if let Some(c) = cond {
-                req = if c == "*" { req.header("if-none-match", "*") } else { req.header("if-match", c) };
-            }
-            let resp = req.header("content-type", "application/octet-stream").body(bytes).send().await?;
-            if cond.is_some() && matches!(resp.status(), reqwest::StatusCode::PRECONDITION_FAILED | reqwest::StatusCode::CONFLICT)
-            {
+        if let Some((url, bearer)) = self.http_target(rel) {
+            let hdrs = Self::http_headers(bearer.as_deref(), Some("application/octet-stream"), cond);
+            let resp = self.http_client.send(NetOp::new("s3/put"), Method::PUT, &url, &hdrs, bytes).await?;
+            if cond.is_some() && matches!(resp.status(), StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT) {
                 return Ok(false);
             }
             if !resp.status().is_success() {
@@ -369,6 +350,7 @@ impl S3Store {
         run_blocking("aws s3 cp (put)", move || {
             with_aws_tmp_file(|tmp| {
                 fs::write(tmp, &bytes)?;
+                cost::add(Cost::NetBytesSent, bytes.len() as u64);
                 let out = run_aws(&["s3", "cp", "--only-show-errors"], &[tmp.as_ref(), uri.as_ref()])?;
                 if !out.status.success() {
                     bail!("aws s3 cp failed: {}", String::from_utf8_lossy(&out.stderr).trim());
@@ -405,9 +387,11 @@ impl S3Store {
     }
 }
 
-/// Run the `aws` CLI, the fallback when no credentials resolve for native SigV4 requests.
-fn run_aws(args: &[&str], paths: &[&OsStr]) -> Result<std::process::Output> {
-    Command::new("aws").args(args).args(paths).output().with_context(|| format!("invoke aws {}", args[..2].join(" ")))
+/// Single audited entry point for invoking the `aws` CLI (S3 fallback, SigV4 creds, ECR auth).
+pub fn run_aws(args: &[&str], paths: &[&OsStr]) -> Result<std::process::Output> {
+    cost::record_net_subprocess(NetOp::new("s3/aws_cli"), 0, 0);
+    let label = args.get(..2).unwrap_or(args).join(" ");
+    Command::new("aws").args(args).args(paths).output().with_context(|| format!("invoke aws {label}"))
 }
 
 /// Call `f` with the path of a temporary file for `aws s3 cp`, and remove the file afterwards.
@@ -798,9 +782,15 @@ pub fn sync_push_with_options(
                         prepare_push_snapshot(repo, remote_name, existing.as_ref(), &mut snapshot)?;
                     }
                     let common = existing.as_ref().map(|m| m.common.clone()).unwrap_or_default();
-                    let push_with_common = |common_oids: &[String]| -> Result<(crate::transfer::TransferCount, crate::protocol::ProjectPushResponse)> {
+                    let remote_refs: HashSet<(&str, &str)> = existing
+                        .as_ref()
+                        .filter(|m| !m.common.is_empty())
+                        .into_iter()
+                        .flat_map(|m| m.refs.iter().map(|r| (r.layer.as_str(), r.target_oid.as_str())))
+                        .collect();
+                    let push_with_common = |common_oids: &[String], rrefs: &HashSet<(&str, &str)>| -> Result<(crate::transfer::TransferCount, crate::protocol::ProjectPushResponse)> {
                         let (blobs, git_oids, delta_commits, pruned) =
-                            collect_push_objects(repo, &snapshot, include_caches, common_oids)?;
+                            collect_push_objects(repo, &snapshot, include_caches, common_oids, rrefs)?;
                         let skip_has = !common_oids.is_empty() && !include_caches;
                         let mut objects =
                             block_on_net(push_objects_peer(repo.pool.clone(), client.clone(), blobs, git_oids, skip_has))?;
@@ -812,11 +802,11 @@ pub fn sync_push_with_options(
                         let push_resp = client.push_project_meta_blocking(&repo.project, &push_req)?;
                         Ok((objects, push_resp))
                     };
-                    let (objects, push_resp) = match push_with_common(&common) {
+                    let (objects, push_resp) = match push_with_common(&common, &remote_refs) {
                         Ok(res) => res,
                         Err(e) if !common.is_empty() && e.to_string().contains("delta push parent commit") => {
                             // Server ref deleted + GC raced between negotiation and push: retry full push.
-                            push_with_common(&[])?
+                            push_with_common(&[], &HashSet::new())?
                         }
                         Err(e) => return Err(e),
                     };
@@ -837,7 +827,7 @@ pub fn sync_push_with_options(
                     let s3 = Arc::new(S3Store::from_transport(&transport, policy.auth_token.clone())?);
                     let preflight_meta = s3.get_project_meta(&repo.project)?;
                     prepare_push_snapshot(repo, remote_name, preflight_meta.as_ref(), &mut snapshot)?;
-                    let (blobs, git_oids, _, _) = collect_push_objects(repo, &snapshot, include_caches, &[])?;
+                    let (blobs, git_oids, _, _) = collect_push_objects(repo, &snapshot, include_caches, &[], &HashSet::new())?;
                     let objects = block_on_net(push_objects_s3(repo.pool.clone(), s3.clone(), blobs, git_oids))?;
                     let mut saved = false;
                     for _ in 0..4 {
@@ -1195,6 +1185,13 @@ fn filtered_local_layers(repo: &Repo, allowed_layers: &BTreeSet<String>) -> Resu
         .collect())
 }
 
+fn layer_matcher<'a>(snap: &'a ProjectMetaSnapshot, allowed: &'a BTreeSet<String>) -> impl Fn(&str) -> bool + 'a {
+    let allow_all = allowed.contains("*");
+    let wild: HashSet<&str> =
+        snap.layers.iter().filter(|l| l.visibility != layr_core::LayerVisibility::Git).map(|l| l.name.as_str()).collect();
+    move |l: &str| allowed.contains(l) || (allow_all && (l == layr_core::MAIN_LAYER || wild.contains(l)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_pulled_snapshot(
     repo: &Repo,
@@ -1209,9 +1206,7 @@ fn apply_pulled_snapshot(
     cursor_hydrated: bool,
 ) -> Result<(SyncReport, bool)> {
     let known_commits: Option<HashSet<String>> = (!snap.common.is_empty()).then(|| {
-        let allow_all = allowed_layers.contains("*");
-        let wild: HashSet<&str> =
-            snap.layers.iter().filter(|l| l.visibility != layr_core::LayerVisibility::Git).map(|l| l.name.as_str()).collect();
+        let ok = layer_matcher(snap, allowed_layers);
         repo.db
             .read(|c| {
                 Ok(c.prepare("SELECT oid, layer FROM commits")?
@@ -1220,9 +1215,7 @@ fn apply_pulled_snapshot(
             })
             .unwrap_or_default()
             .into_iter()
-            .filter(|(_, l)| {
-                allowed_layers.contains(l) || (allow_all && (l == layr_core::MAIN_LAYER || wild.contains(l.as_str())))
-            })
+            .filter(|(_, l)| ok(l))
             .map(|(o, _)| o)
             .collect()
     });
@@ -1292,10 +1285,7 @@ fn filter_snapshot_by_layers(
     include_caches: bool,
     known_commits: Option<&HashSet<String>>,
 ) -> ProjectMetaSnapshot {
-    let allow_all = allowed.contains("*");
-    let wildcard_layers: HashSet<&str> =
-        snap.layers.iter().filter(|l| l.visibility != layr_core::LayerVisibility::Git).map(|l| l.name.as_str()).collect();
-    let ok = |l: &str| allowed.contains(l) || (allow_all && (l == layr_core::MAIN_LAYER || wildcard_layers.contains(l)));
+    let ok = layer_matcher(snap, allowed);
     let mut filtered = ProjectMetaSnapshot {
         project: snap.project.clone(),
         layers: snap.layers.iter().filter(|l| ok(&l.name)).cloned().collect(),
@@ -1315,6 +1305,10 @@ fn filter_snapshot_by_layers(
         known_commits,
     );
     filtered
+}
+
+fn max_signed_epoch(l: &layr_core::LayerRecord) -> u64 {
+    l.wrapped_keys.iter().filter(|w| w.is_signed()).map(|w| w.key_epoch).max().unwrap_or(0)
 }
 
 /// Pre-flight push against remote `existing` metadata: select the required active key (never
@@ -1357,9 +1351,7 @@ pub(crate) fn prepare_push_snapshot(
                     .find(|w| w.peer_id == my_id)
                     .and_then(|wk| layr_objects::unwrap_layer_key(wk, &l.name, &my_sec).ok());
                 if rem_signed {
-                    let local_ep = l.wrapped_keys.iter().filter(|w| w.is_signed()).map(|w| w.key_epoch).max().unwrap_or(0);
-                    let rem_ep = rem_l.wrapped_keys.iter().filter(|w| w.is_signed()).map(|w| w.key_epoch).max().unwrap_or(0);
-                    if local_ep > rem_ep {
+                    if max_signed_epoch(l) > max_signed_epoch(rem_l) {
                         local_key.cloned()
                     } else {
                         let active_rem = rem_key
@@ -1439,14 +1431,11 @@ pub(crate) fn merge_meta_snapshots(mut base: ProjectMetaSnapshot, incoming: &Pro
     // Layers
     for inc in &incoming.layers {
         if let Some(ex) = base.layers.iter_mut().find(|l| l.name == inc.name) {
-            let signed_ep = |l: &layr_core::LayerRecord| {
-                l.wrapped_keys.iter().filter(|w| w.is_signed()).map(|w| w.key_epoch).max().unwrap_or(0)
-            };
             let (ex_has_signed, inc_has_signed) = (
                 ex.wrapped_keys.iter().any(layr_objects::WrappedLayerKey::is_signed),
                 inc.wrapped_keys.iter().any(layr_objects::WrappedLayerKey::is_signed),
             );
-            let (ex_epoch, inc_epoch) = (signed_ep(ex), signed_ep(inc));
+            let (ex_epoch, inc_epoch) = (max_signed_epoch(ex), max_signed_epoch(inc));
             if inc_epoch > ex_epoch && inc.key_id.is_some() {
                 ex.key_id = inc.key_id.clone();
                 ex.wrapped_keys = inc.wrapped_keys.clone();
@@ -1648,7 +1637,12 @@ mod git_url_tests {
 
     #[test]
     fn project_scoped_remote_must_name_this_project() {
-        let scoped = |url: &str| RemoteTransport::parse(url).unwrap().cloud_scope().map(|s| s.map(|(_, p)| p));
+        let scoped = |url: &str| match RemoteTransport::parse(url).unwrap() {
+            RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
+                crate::http_client::parse_cloud_scope_url(&base_url, "x").map(|s| s.map(|(_, p, _)| p))
+            }
+            _ => Ok(None),
+        };
         let is = |url: &str, want: Option<&str>| assert_eq!(scoped(url).unwrap().as_deref(), want, "{url}");
         is("https://cloud.layr.ws/v2/p/layr-cloud", Some("layr-cloud"));
         is("https://cloud.layr.ws/v2/p/layr/", Some("layr"));

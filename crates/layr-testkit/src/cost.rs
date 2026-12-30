@@ -10,6 +10,7 @@ pub use layr_objects::cost::{Cost, CostSnapshot};
 
 /// Upper ceiling for a bound or slack to count as non-vacuous in runtime cost audits.
 const MAX_NON_VACUOUS_BOUND: u64 = 10_000;
+const MAX_NON_VACUOUS_BYTE_BOUND: u64 = 16 << 20;
 
 /// Process-wide unique audit ID counter so `MeasuredCost` instances sent across threads
 /// can never collide with another thread's audit table entries.
@@ -28,7 +29,14 @@ mod sealed {
 #[derive(Debug)]
 pub struct MeasuredCost {
     snap: CostSnapshot,
+    net_ops: BTreeSet<String>,
     audit_id: Option<u64>,
+}
+
+impl MeasuredCost {
+    pub fn net_ops(&self) -> &BTreeSet<String> {
+        &self.net_ops
+    }
 }
 
 impl Deref for MeasuredCost {
@@ -126,9 +134,23 @@ impl CostOp {
         if cost == Cost::CliInvocations {
             return false;
         }
+        let max_bound = if matches!(
+            cost,
+            Cost::NetBytesSent
+                | Cost::NetBytesReceived
+                | Cost::ObjectBytesWritten
+                | Cost::ObjectBytesHashed
+                | Cost::ObjectBytesTranscoded
+                | Cost::BytesHashed
+                | Cost::CopyFallbackBytes
+        ) {
+            MAX_NON_VACUOUS_BYTE_BOUND
+        } else {
+            MAX_NON_VACUOUS_BOUND
+        };
         match self {
             Self::Eq | Self::Gt => true,
-            Self::Le | Self::Lt => want < MAX_NON_VACUOUS_BOUND,
+            Self::Le | Self::Lt => want < max_bound,
             Self::Ge => want >= 1,
         }
     }
@@ -137,8 +159,9 @@ impl CostOp {
 #[derive(Default)]
 struct CostAuditState {
     active: bool,
-    measured: HashMap<u64, (String, CostSnapshot)>,
+    measured: HashMap<u64, (String, CostSnapshot, BTreeSet<String>)>,
     verified: BTreeSet<String>,
+    verified_net_ops: BTreeSet<String>,
 }
 
 thread_local! {
@@ -152,6 +175,7 @@ pub fn begin_cost_audit() {
         s.active = true;
         s.measured.clear();
         s.verified.clear();
+        s.verified_net_ops.clear();
     });
 }
 
@@ -162,8 +186,50 @@ pub fn finish_cost_audit() -> BTreeSet<String> {
         let mut s = a.borrow_mut();
         s.active = false;
         s.measured.clear();
+        s.verified_net_ops.clear();
         std::mem::take(&mut s.verified)
     })
+}
+
+fn finish_net_cost_audit() -> BTreeSet<String> {
+    COST_AUDIT.with(|a| {
+        let mut s = a.borrow_mut();
+        s.active = false;
+        s.measured.clear();
+        s.verified.clear();
+        std::mem::take(&mut s.verified_net_ops)
+    })
+}
+
+/// Derive the exact network operation tag (`"<group>/<op>"`) from `tests/it/costs_net/<group>/<op>.rs`.
+pub fn net_op_from_cost_file(file: &str) -> String {
+    let norm = file.replace('\\', "/");
+    let rel = norm
+        .split_once("/costs_net/")
+        .map(|(_, rest)| rest)
+        .unwrap_or_else(|| panic!("cost::net_contract must be called from tests/it/costs_net/**, got {file}"));
+    let stem = rel.strip_suffix(".rs").unwrap_or_else(|| panic!("net contract caller must be a .rs file, got {file}"));
+    assert!(stem.split('/').count() == 2, "costs_net file must be <group>/<op>.rs, got {stem}");
+    stem.to_string()
+}
+
+/// Execute one network operation's contract. Derives `"<group>/<op>"` from `Location::caller().file()`,
+/// runs `f` in a fresh `Sandbox`, and asserts that the real `layr` binary executed that exact `NetOp`
+/// over the network (`NetRequests >= 1`, `NetBytesSent + NetBytesReceived >= 1`) and passed
+/// non-vacuous `assert_cost!` bounds on `NetRequests` and `NetBytes*`/`NetObjects*`.
+#[track_caller]
+pub fn net_contract(f: impl FnOnce(&crate::Sandbox)) {
+    let loc = std::panic::Location::caller();
+    let expected = net_op_from_cost_file(loc.file());
+    let sb = crate::Sandbox::new(&format!("net-{}", expected.replace('/', "-"))).expect("create net contract sandbox");
+    begin_cost_audit();
+    f(&sb);
+    let verified = finish_net_cost_audit();
+    assert!(
+        verified.contains(&expected),
+        "net contract at {} did not execute and assert non-vacuous NetRequests + NetBytes*/NetObjects* bounds for exact NetOp `{expected}`; verified={verified:?}",
+        loc.file()
+    );
 }
 
 /// Derive the exact CLI leaf path from a `tests/it/costs/<cmd>[/<subcmd>].rs` caller path.
@@ -202,7 +268,7 @@ pub fn contract(f: impl FnOnce(&crate::Sandbox)) {
     );
 }
 
-pub(crate) fn record_measured(snap: CostSnapshot, top_cmd: &str, eligible: bool) -> MeasuredCost {
+pub(crate) fn record_measured(snap: CostSnapshot, net_ops: BTreeSet<String>, top_cmd: &str, eligible: bool) -> MeasuredCost {
     let audit_id = if eligible && snap.get(Cost::CliInvocations) >= 1 && !top_cmd.is_empty() {
         COST_AUDIT.with(|a| {
             let mut s = a.borrow_mut();
@@ -210,13 +276,13 @@ pub(crate) fn record_measured(snap: CostSnapshot, top_cmd: &str, eligible: bool)
                 return None;
             }
             let id = NEXT_AUDIT_ID.fetch_add(1, Ordering::Relaxed);
-            s.measured.insert(id, (top_cmd.to_string(), snap.clone()));
+            s.measured.insert(id, (top_cmd.to_string(), snap.clone(), net_ops.clone()));
             Some(id)
         })
     } else {
         None
     };
-    MeasuredCost { snap, audit_id }
+    MeasuredCost { snap, net_ops, audit_id }
 }
 
 /// Validate all cost bounds (panicking on violation) and, when at least one bound is
@@ -225,12 +291,18 @@ pub(crate) fn record_measured(snap: CostSnapshot, top_cmd: &str, eligible: bool)
 pub fn check_and_record_cost<T: CostAssertionArg>(arg: &T, checks: &[(Cost, CostOp, u64)]) {
     let s = arg.cost_snapshot();
     let mut fails = Vec::new();
-    let mut has_real_bound = false;
+    let (mut has_real_bound, mut has_net_req, mut has_net_volume) = (false, false, false);
     for &(cost, op, want) in checks {
-        let got = s.get(cost);
         if op.is_non_vacuous(cost, want) {
             has_real_bound = true;
+            if cost == Cost::NetRequests {
+                has_net_req = true;
+            }
+            if matches!(cost, Cost::NetBytesSent | Cost::NetBytesReceived | Cost::NetObjectsSent | Cost::NetObjectsReceived) {
+                has_net_volume = true;
+            }
         }
+        let got = s.get(cost);
         if !op.eval(got, want) {
             fails.push(format!("{cost:?}: got {got}, expected {} {want}", op.as_str()));
         }
@@ -245,11 +317,18 @@ pub fn check_and_record_cost<T: CostAssertionArg>(arg: &T, checks: &[(Cost, Cost
         COST_AUDIT.with(|a| {
             let mut st = a.borrow_mut();
             if st.active
-                && let Some((cmd, stored)) = st.measured.get(&id)
+                && let Some((cmd, stored, ops)) = st.measured.get(&id)
                 && stored == s
             {
-                let cmd = cmd.clone();
+                let (cmd, ops) = (cmd.clone(), ops.clone());
                 st.verified.insert(cmd);
+                if has_net_req
+                    && has_net_volume
+                    && s.get(Cost::NetRequests) >= 1
+                    && s.get(Cost::NetBytesSent).saturating_add(s.get(Cost::NetBytesReceived)) >= 1
+                {
+                    st.verified_net_ops.extend(ops);
+                }
             }
         });
     }
@@ -282,7 +361,7 @@ pub fn check_and_record_scaling<A: CostAssertionArg, B: CostAssertionArg>(a: &A,
         COST_AUDIT.with(|audit| {
             let mut st = audit.borrow_mut();
             if st.active
-                && let (Some((ca, sta)), Some((cb, stb))) = (st.measured.get(&ia), st.measured.get(&ib))
+                && let (Some((ca, sta, _)), Some((cb, stb, _))) = (st.measured.get(&ia), st.measured.get(&ib))
                 && ca == cb
                 && sta == sa
                 && stb == sb
@@ -476,9 +555,9 @@ mod tests {
         let zero_const: u64 = 0;
 
         begin_cost_audit();
-        let m_trust = record_measured(CostSnapshot(raw_map.clone()), "trust", true);
-        let m_sys = record_measured(CostSnapshot(raw_map.clone()), "sys", true);
-        let m_trust2 = record_measured(CostSnapshot(raw_map.clone()), "trust", true);
+        let m_trust = record_measured(CostSnapshot(raw_map.clone()), BTreeSet::new(), "trust", true);
+        let m_sys = record_measured(CostSnapshot(raw_map.clone()), BTreeSet::new(), "sys", true);
+        let m_trust2 = record_measured(CostSnapshot(raw_map.clone()), BTreeSet::new(), "trust", true);
 
         // 1. Default and fabricated-identical CostSnapshots have no audit ID -> NOT credited
         let fake = CostSnapshot::default();
@@ -499,8 +578,8 @@ mod tests {
 
         // 4. Unique measurement identity: identical counters for `trust` and `sys` credit ONLY `trust` when asserting `m_trust`!
         begin_cost_audit();
-        let m_trust = record_measured(CostSnapshot(raw_map.clone()), "trust", true);
-        let _m_sys_identical = record_measured(CostSnapshot(raw_map.clone()), "sys", true);
+        let m_trust = record_measured(CostSnapshot(raw_map.clone()), BTreeSet::new(), "trust", true);
+        let _m_sys_identical = record_measured(CostSnapshot(raw_map.clone()), BTreeSet::new(), "sys", true);
         assert_cost!(m_trust, { DbOpens <= 10 });
         let verified = finish_cost_audit();
         assert!(verified.contains("trust"));
@@ -510,14 +589,14 @@ mod tests {
         let foreign_map = raw_map.clone();
         let foreign = std::thread::spawn(move || {
             begin_cost_audit();
-            let m = record_measured(CostSnapshot(foreign_map), "why", true);
+            let m = record_measured(CostSnapshot(foreign_map), BTreeSet::new(), "why", true);
             let _ = finish_cost_audit();
             m
         })
         .join()
         .unwrap();
         begin_cost_audit();
-        let _local = record_measured(CostSnapshot(raw_map), "trust", true);
+        let _local = record_measured(CostSnapshot(raw_map), BTreeSet::new(), "trust", true);
         assert_cost!(foreign, { DbOpens <= 10 });
         assert!(finish_cost_audit().is_empty(), "cross-thread MeasuredCost must never collide with local audit IDs");
     }

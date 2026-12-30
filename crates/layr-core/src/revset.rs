@@ -75,17 +75,14 @@ pub fn eval_revset(ctx: &dyn RevsetContext, expr: &str) -> Result<Vec<String>> {
     if s == "mine()" {
         return ctx.mine_commits();
     }
-    if let Some(inner) = s.strip_prefix("author(").and_then(|x| x.strip_suffix(')')) {
-        let pat = inner.trim().trim_matches('"').trim_matches('\'');
-        return ctx.author_commits(pat);
+    if let Some(inner) = strip_call(s, "author") {
+        return ctx.author_commits(unquote(inner));
     }
-    if let Some(inner) = s.strip_prefix("grep(").and_then(|x| x.strip_suffix(')')) {
-        let pat = inner.trim().trim_matches('"').trim_matches('\'');
-        return ctx.grep_commits(pat);
+    if let Some(inner) = strip_call(s, "grep") {
+        return ctx.grep_commits(unquote(inner));
     }
-    if let Some(inner) = s.strip_prefix("file(").and_then(|x| x.strip_suffix(')')) {
-        let pat = inner.trim().trim_matches('"').trim_matches('\'');
-        return ctx.file_commits(pat);
+    if let Some(inner) = strip_call(s, "file") {
+        return ctx.file_commits(unquote(inner));
     }
     if s == "root()" {
         let mut roots = Vec::new();
@@ -96,48 +93,50 @@ pub fn eval_revset(ctx: &dyn RevsetContext, expr: &str) -> Result<Vec<String>> {
         }
         return Ok(roots);
     }
-    if let Some(inner) = s.strip_prefix("ancestors(").and_then(|x| x.strip_suffix(')')) {
-        if let Some((target, depth_str)) = split_top_level(inner, ",") {
-            let depth: usize = depth_str.trim().parse().map_err(|_| anyhow!("invalid ancestors depth '{depth_str}'"))?;
-            let roots = eval_revset(ctx, target)?;
-            return collect_ancestors(ctx, &roots, Some(depth), None);
-        } else {
-            let roots = eval_revset(ctx, inner)?;
-            return collect_ancestors(ctx, &roots, None, None);
-        }
+    if let Some(inner) = strip_call(s, "ancestors") {
+        let (target, depth) = match split_top_level(inner, ",") {
+            Some((target, depth_str)) => {
+                (target, Some(depth_str.trim().parse().map_err(|_| anyhow!("invalid ancestors depth '{depth_str}'"))?))
+            }
+            None => (inner, None),
+        };
+        return collect_ancestors(ctx, &eval_revset(ctx, target)?, depth, None);
     }
 
     // Suffix parent modifiers: x~N or x^
     if let Some(base) = s.strip_suffix('^') {
-        let cur = eval_revset(ctx, base)?;
-        let mut out = Vec::new();
-        for c in cur {
-            if let Some(p) = ctx.parents(&c)?.into_iter().next() {
-                out.push(p);
-            }
-        }
-        return Ok(out);
+        return step_first_parent(ctx, eval_revset(ctx, base)?, 1);
     }
     if let Some((base, n_str)) = s.rsplit_once('~')
         && !base.is_empty()
         && n_str.chars().all(|ch| ch.is_ascii_digit())
         && !n_str.is_empty()
     {
-        let n: usize = n_str.parse()?;
-        let mut cur = eval_revset(ctx, base)?;
-        for _ in 0..n {
-            let mut next = Vec::new();
-            for c in cur {
-                if let Some(p) = ctx.parents(&c)?.into_iter().next() {
-                    next.push(p);
-                }
-            }
-            cur = next;
-        }
-        return Ok(cur);
+        return step_first_parent(ctx, eval_revset(ctx, base)?, n_str.parse()?);
     }
 
     ctx.resolve_atom(s)
+}
+
+fn strip_call<'a>(s: &'a str, name: &str) -> Option<&'a str> {
+    s.strip_prefix(name)?.strip_prefix('(')?.strip_suffix(')')
+}
+
+fn unquote(inner: &str) -> &str {
+    inner.trim().trim_matches('"').trim_matches('\'')
+}
+
+fn step_first_parent(ctx: &dyn RevsetContext, mut cur: Vec<String>, steps: usize) -> Result<Vec<String>> {
+    for _ in 0..steps {
+        let mut next = Vec::new();
+        for c in cur {
+            if let Some(p) = ctx.parents(&c)?.into_iter().next() {
+                next.push(p);
+            }
+        }
+        cur = next;
+    }
+    Ok(cur)
 }
 
 fn collect_ancestors(

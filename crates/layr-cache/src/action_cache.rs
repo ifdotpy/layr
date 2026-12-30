@@ -25,18 +25,19 @@ use crate::cache_common::{
     ResponseFiles, for_each_makefile_prereq, is_native_executable_binary, lookup_action_oid, read_json_file, resolve_under,
     run_passthrough, touch_action_keys, upsert_action_row, write_json_file, write_output_file_atomic,
 };
-use crate::digest_cache::hash_file_blake3_cached;
+use crate::digest_cache::{hash_file_blake3_cached, hash_open_file_blake3};
 use anyhow::{Context, Result, anyhow, bail};
 use layr_core::{ProjectDb, now_unix};
 use layr_objects::fsutil::FileStatKey;
 use layr_objects::{ObjectId, ObjectPool};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 const ARTIFACT_MAGIC: &[u8; 4] = b"LCC2";
 const STATS_FILE_NAME: &str = "action_cache_stats.json";
@@ -217,9 +218,12 @@ impl ActionExecCtx {
     pub fn from_current_process() -> Self {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let env = CODEGEN_ENV_VARS.iter().filter_map(|&var| Some((var.to_string(), std::env::var(var).ok()?))).collect();
-        let action_cache_max_bytes =
-            std::env::var(ACTION_CACHE_MAX_BYTES_ENV).ok().and_then(|raw| raw.trim().parse::<u64>().ok());
-        Self { cwd, env, disable_direct: env_flag("LAYR_CC_DISABLE_DIRECT"), action_cache_max_bytes }
+        Self {
+            cwd,
+            env,
+            disable_direct: env_flag("LAYR_CC_DISABLE_DIRECT"),
+            action_cache_max_bytes: env_action_cache_max_bytes(),
+        }
     }
 
     /// Give `cmd` exactly the captured codegen variables, whatever this process has set.
@@ -365,8 +369,7 @@ impl ActionCache {
                 let mlen = store_direct_manifest(pool, db, &prepared, cap).unwrap_or(0);
                 if mlen > 0 {
                     let obj_len = encode_artifact(obj_bytes).len() as u64;
-                    let keep = keep_within_cap(cap, &[(&prepared.action_key, obj_len), (&prepared.direct_key, mlen)]);
-                    enforce_action_cache_budget(db, &ctx.cwd, ctx.action_cache_max_bytes, &keep);
+                    prune_action_budget(db, cap, &[(&prepared.action_key, obj_len), (&prepared.direct_key, mlen)]);
                 }
             }
             Ok(())
@@ -404,14 +407,13 @@ impl ActionCache {
         let stored_len = payload.len() as u64;
         let cap = effective_action_cache_budget(db, &prepared.cwd, prepared.action_cache_max_bytes);
         if cap.is_some_and(|c| stored_len > c) {
-            enforce_action_cache_budget(db, &prepared.cwd, prepared.action_cache_max_bytes, &[]);
+            prune_action_budget(db, cap, &[]);
             return Ok(Some((prepared.action_key.clone(), ObjectPool::blob_object_id(&payload)?, payload)));
         }
         let oid = pool.put_blob(&payload)?;
         upsert_action_row(db, &prepared.action_key, &oid, stored_len as i64)?;
         let manifest_len = store_direct_manifest(pool, db, prepared, cap).unwrap_or(0);
-        let keep = keep_within_cap(cap, &[(&prepared.action_key, stored_len), (&prepared.direct_key, manifest_len)]);
-        enforce_action_cache_budget(db, &prepared.cwd, prepared.action_cache_max_bytes, &keep);
+        prune_action_budget(db, cap, &[(&prepared.action_key, stored_len), (&prepared.direct_key, manifest_len)]);
         Ok(Some((prepared.action_key.clone(), oid, payload)))
     }
 
@@ -497,36 +499,44 @@ impl ActionCache {
     }
 }
 
+pub(super) fn env_action_cache_max_bytes() -> Option<u64> {
+    std::env::var(ACTION_CACHE_MAX_BYTES_ENV).ok().and_then(|raw| raw.trim().parse::<u64>().ok())
+}
+
+fn load_action_cache_cfg(db: &ProjectDb, cwd: &Path) -> layr_core::config::ActionCacheDecl {
+    db.path().parent().map(|p| layr_core::RepoConfig::load_action_cache(p, cwd)).unwrap_or_default()
+}
+
 pub(super) fn effective_action_cache_budget(db: &ProjectDb, cwd: &Path, override_bytes: Option<u64>) -> Option<u64> {
     if let Some(bytes) = override_bytes {
         return (bytes > 0).then_some(bytes);
     }
-    let mb = db
-        .path()
-        .parent()
-        .and_then(|p| layr_core::RepoConfig::load_action_cache(p, cwd).max_mb)
-        .unwrap_or(DEFAULT_ACTION_CACHE_MAX_MB);
+    let mb = load_action_cache_cfg(db, cwd).max_mb.unwrap_or(DEFAULT_ACTION_CACHE_MAX_MB);
     (mb > 0).then(|| mb.saturating_mul(1024 * 1024))
 }
 
-pub(super) fn keep_within_cap<'a>(cap: Option<u64>, items: &[(&'a str, u64)]) -> Vec<&'a str> {
-    let mut keep = Vec::new();
-    let mut used = 0u64;
-    for &(key, bytes) in items {
-        if bytes == 0 {
-            continue;
-        }
-        if let Some(c) = cap
-            && used.saturating_add(bytes) > c
-        {
-            continue;
-        }
-        used = used.saturating_add(bytes);
-        keep.push(key);
-    }
-    keep
+pub(super) fn action_row_bytes(db: &ProjectDb, key: &str) -> u64 {
+    db.query_opt("SELECT bytes FROM action_cache WHERE key = ?1", [key], |r| r.get::<_, i64>(0))
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+        .max(0) as u64
 }
 
+pub(super) fn prune_action_budget(db: &ProjectDb, cap: Option<u64>, items: &[(&str, u64)]) {
+    let Some(cap) = cap else { return };
+    let (mut keep, mut used) = (Vec::new(), 0u64);
+    for &(key, bytes) in items {
+        if bytes > 0 && used.saturating_add(bytes) <= cap {
+            used = used.saturating_add(bytes);
+            keep.push(key);
+        }
+    }
+    let target = if cap >= 1024 * 1024 { cap - cap / 10 } else { cap };
+    let _ = db.prune_action_cache_to_bytes_keeping(cap, target, &keep);
+}
+
+#[cfg(test)]
 pub(super) fn enforce_action_cache_budget(db: &ProjectDb, cwd: &Path, override_bytes: Option<u64>, keep: &[&str]) {
     if let Some(cap) = effective_action_cache_budget(db, cwd, override_bytes) {
         let target = if cap >= 1024 * 1024 { cap - cap / 10 } else { cap };
@@ -617,10 +627,14 @@ impl PreparedCompileMiss {
     }
 }
 
+pub(super) fn bin_stem_lower(tok: &str) -> String {
+    let base = Path::new(tok).file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    base.strip_suffix(".exe").unwrap_or(&base).to_string()
+}
+
 fn is_supported_cc_binary(compiler: &str) -> bool {
-    let base = Path::new(compiler).file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-    let base = base.strip_suffix(".exe").unwrap_or(&base);
-    matches!(base, "clang" | "clang++" | "cc" | "c++" | "gcc" | "g++")
+    let base = bin_stem_lower(compiler);
+    matches!(base.as_str(), "clang" | "clang++" | "cc" | "c++" | "gcc" | "g++")
         || ["clang-", "clang++-", "gcc-", "g++-"].iter().any(|p| base.starts_with(p))
 }
 
@@ -715,7 +729,7 @@ fn observe_plugin_value(db: &ProjectDb, cwd: &Path, next: &str, val: &str) -> Re
                 files.push((offset, digest));
             }
             Ok(_) => return Err(format!("non-file path in -Xclang {next}")),
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
             Err(_) => return Err(format!("inaccessible path in -Xclang {next}")),
         }
     }
@@ -733,26 +747,22 @@ fn parse_xclang_plugin(
     plugins: &[String],
     plugin_args: &mut Vec<(String, String, Vec<(usize, String)>)>,
 ) -> Result<usize, (String, usize)> {
+    let xflag = format!("-Xclang {next}");
     let Some((val, step2)) = xclang_next(args, i + step1) else {
-        return Err((unsupported(&format!("-Xclang {next}")), step1));
+        return Err((unsupported(&xflag), step1));
     };
+    let consumed = step1 + step2;
     if !is_clang_driver(compiler) {
-        return Err((unsupported(&format!("-Xclang {next}")), step1 + step2));
+        return Err((unsupported(&xflag), consumed));
     }
-    if next == "-add-plugin" {
-        if val.is_empty() || !plugins.iter().any(|p| p == val) {
-            return Err((unsupported(&format!("-Xclang -add-plugin {val}")), step1 + step2));
-        }
-        plugin_args.push((next.into(), val.to_string(), Vec::new()));
-        return Ok(step1 + step2);
-    }
-    let plugin = next.strip_prefix("-plugin-arg-").unwrap_or("");
+    let is_add = next == "-add-plugin";
+    let plugin = if is_add { val } else { next.strip_prefix("-plugin-arg-").unwrap_or("") };
     if plugin.is_empty() || !plugins.iter().any(|p| p == plugin) {
-        return Err((unsupported(&format!("-Xclang {next}")), step1 + step2));
+        return Err((unsupported(&if is_add { format!("-Xclang -add-plugin {val}") } else { xflag }), consumed));
     }
-    let obs = observe_plugin_value(db, cwd, next, val).map_err(|e| (e, step1 + step2))?;
+    let obs = if is_add { Vec::new() } else { observe_plugin_value(db, cwd, next, val).map_err(|e| (e, consumed))? };
     plugin_args.push((next.into(), val.to_string(), obs));
-    Ok(step1 + step2)
+    Ok(consumed)
 }
 
 // Read-only profiles. The spelling of the path is covered by recorded_args
@@ -903,9 +913,7 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
                 }
                 step + step2
             } else if next == "-add-plugin" || next.starts_with("-plugin-arg-") {
-                let cfg = ac_cfg.get_or_insert_with(|| {
-                    db.path().parent().map(|p| layr_core::RepoConfig::load_action_cache(p, cwd)).unwrap_or_default()
-                });
+                let cfg = ac_cfg.get_or_insert_with(|| load_action_cache_cfg(db, cwd));
                 match parse_xclang_plugin(db, compiler, &args, i, next, step, cwd, &cfg.clang_plugins, &mut plugin_args) {
                     Ok(consumed) => i += consumed,
                     Err((reason, consumed)) => {
@@ -967,20 +975,17 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
             }
             1
         } else {
-            let cfg = ac_cfg.get_or_insert_with(|| {
-                db.path().parent().map(|p| layr_core::RepoConfig::load_action_cache(p, cwd)).unwrap_or_default()
-            });
+            let cfg = ac_cfg.get_or_insert_with(|| load_action_cache_cfg(db, cwd));
+            use flags::AllowVerdict::*;
             match flags::check_user_allowed(a, &cfg.allow_flags) {
-                flags::AllowVerdict::Admitted => 1,
-                flags::AllowVerdict::DeniedHazard => {
+                Admitted => 1,
+                verdict => {
                     saw_unknown = true;
-                    push_obstacle(format!("denied hazard flag {a} (cannot be admitted via allow_flags)"));
-                    i += 1;
-                    continue;
-                }
-                flags::AllowVerdict::NotListed => {
-                    saw_unknown = true;
-                    push_obstacle(unsupported(a));
+                    let msg = match verdict {
+                        DeniedHazard => format!("denied hazard flag {a} (cannot be admitted via allow_flags)"),
+                        NotListed | Admitted => unsupported(a),
+                    };
+                    push_obstacle(msg);
                     i += 1;
                     continue;
                 }
@@ -1263,7 +1268,7 @@ fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedC
     };
 
     let mut headers = Vec::new();
-    let mut shadow_set = std::collections::BTreeSet::new();
+    let mut shadow_set = BTreeSet::new();
 
     for dep in dep_paths {
         let abs = resolve_under(cwd, Path::new(dep));
@@ -1408,37 +1413,25 @@ fn lookup_or_fetch_artifact(
     }
     let cap = effective_action_cache_budget(db, &ctx.cwd, ctx.action_cache_max_bytes);
     let fits_local = cap.is_none_or(|c| raw.len() as u64 <= c);
-    if fits_local && let Err(err) = pool.put_blob(&raw) {
-        ActionCache::record_remote_errors(db, &res.errors);
-        return Err(err);
-    }
-    let record_res = restore(obj_bytes, fits_local).and_then(|()| {
+    let store_res = (|| -> Result<()> {
+        if fits_local {
+            pool.put_blob(&raw)?;
+        }
+        restore(obj_bytes, fits_local)?;
         if fits_local {
             upsert_action_row(db, key, &oid, raw.len() as i64)?;
         }
         Ok(())
-    });
-    if let Err(err) = record_res {
+    })();
+    if let Err(err) = store_res {
         ActionCache::record_remote_errors(db, &res.errors);
         return Err(err);
     }
     if fits_local {
-        let dm_bytes = direct_key
-            .and_then(|dk| {
-                db.query_opt("SELECT bytes FROM action_cache WHERE key = ?1", rusqlite::params![dk], |r| r.get::<_, i64>(0))
-                    .ok()
-                    .flatten()
-            })
-            .unwrap_or(0)
-            .max(0) as u64;
-        let mut items = vec![(key, raw.len() as u64)];
-        if let Some(dk) = direct_key {
-            items.push((dk, dm_bytes));
-        }
-        let keep = keep_within_cap(cap, &items);
-        enforce_action_cache_budget(db, &ctx.cwd, ctx.action_cache_max_bytes, &keep);
+        let dm_bytes = direct_key.map_or(0, |dk| action_row_bytes(db, dk));
+        prune_action_budget(db, cap, &[(key, raw.len() as u64), (direct_key.unwrap_or(""), dm_bytes)]);
     } else {
-        enforce_action_cache_budget(db, &ctx.cwd, ctx.action_cache_max_bytes, &[]);
+        prune_action_budget(db, cap, &[]);
     }
     let _ = bump_counter(db, CounterKind::Hit { direct, remote: Some(&res.errors) });
     Ok(Some(oid))
@@ -1462,7 +1455,7 @@ struct CachedFileDigest {
 /// racy window for both `mtime` and `ctime`. On non-Unix platforms without reliable `ctime`,
 /// always re-hashes conservatively. Returns `None` for non-files (e.g. directories).
 fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
-    static MEM_CACHE: OnceLock<std::sync::RwLock<std::collections::HashMap<PathBuf, (FileStatKey, String)>>> = OnceLock::new();
+    static MEM_CACHE: OnceLock<RwLock<HashMap<PathBuf, (FileStatKey, String)>>> = OnceLock::new();
 
     let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let now = now_unix();
@@ -1503,7 +1496,7 @@ fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
         }
     }
 
-    let digest = crate::digest_cache::hash_open_file_blake3(&mut file).ok()?;
+    let digest = hash_open_file_blake3(&mut file).ok()?;
     let stable_after = safe_to_cache && file.metadata().ok().is_some_and(|m2| FileStatKey::of(&m2) == stat_key);
     if stable_after {
         remember(canon, &digest);
@@ -1565,7 +1558,7 @@ fn compiler_version_fingerprint(db: &ProjectDb, compiler: &str, cwd: &Path, env:
     }
     let known = cached.map(|entry| entry.blake3.clone());
     let combined = probe_compiler_version_live(compiler, cwd, env)?;
-    let Some(blake3) = known.or_else(|| crate::digest_cache::hash_open_file_blake3(&mut file).ok()) else {
+    let Some(blake3) = known.or_else(|| hash_open_file_blake3(&mut file).ok()) else {
         return Some(format!("{}|{}|{}\n{combined}", resolved.display(), stat_key.size, stat_key.mtime_secs));
     };
     let fingerprint = format!("blake3:{blake3}\n{combined}");
@@ -1661,7 +1654,7 @@ fn bump_counter(db: &ProjectDb, kind: CounterKind<'_>) -> Result<()> {
 // the JSON file itself is replaced atomically on every update.
 fn update_counters(db: &ProjectDb, mutate: impl FnOnce(&mut PersistedCounters)) -> Result<()> {
     let path = db.path().with_file_name(STATS_FILE_NAME);
-    let lock = fs::File::options().create(true).truncate(false).read(true).write(true).open(path.with_extension("lock"))?;
+    let lock = crate::store::open_lock_rw(&path.with_extension("lock"))?;
     lock.lock()?;
     let mut counters: PersistedCounters = read_json_file(&path);
     if let Some(err) = &mut counters.last_remote_error

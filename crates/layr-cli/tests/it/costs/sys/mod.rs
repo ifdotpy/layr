@@ -5,5 +5,6 @@ mod gc;
 mod restore;
 mod stats;
 mod sweep;
+mod update;
 mod version;
 mod watch;

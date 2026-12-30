@@ -5,12 +5,14 @@
 //! `POST /v2/pair`, receives X25519-wrapped private layer keys, configures `~/.layr/config.toml`
 //! with `priority = 10`, `caches = Auto`, and stores unlocked layer metadata in `meta.sqlite`.
 
+use crate::http_client::MeteredHttpClient;
 use crate::peer::{decode_box_public, derive_peer_id, register_peer_in_home};
-use crate::protocol::{block_on_net, build_http_client};
+use crate::protocol::block_on_net;
 use crate::remote::{cloud_base_url, peer_base_url};
 use crate::util::project_db_path;
 use anyhow::{Context, Result, bail};
 use layr_core::{CacheSyncPolicy, GlobalConfig, LayerVisibility, PeerRecord, RemotePolicyConfig, Repo, SyncMode, now_unix};
+use layr_objects::cost::NetOp;
 use layr_objects::{WrappedLayerKey, unwrap_layer_key};
 use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
@@ -25,12 +27,13 @@ pub const DEFAULT_PAIR_TTL_SECS: u64 = 600;
 
 /// Map a named pairing role (`"reader"`, `"contributor"`, `"admin"`) to its base capabilities.
 pub fn caps_for_role(role: &str) -> Result<Vec<String>> {
-    match role.trim().to_ascii_lowercase().as_str() {
-        "reader" => Ok(vec!["read".to_string()]),
-        "contributor" => Ok(vec!["read".to_string(), "write".to_string()]),
-        "admin" => Ok(vec!["read".to_string(), "write".to_string(), "run".to_string()]),
+    let caps: &[&str] = match role.trim().to_ascii_lowercase().as_str() {
+        "reader" => &["read"],
+        "contributor" => &["read", "write"],
+        "admin" => &["read", "write", "run"],
         other => bail!("unknown pairing role '{other}' (expected 'reader', 'contributor', or 'admin')"),
-    }
+    };
+    Ok(caps.iter().map(|s| (*s).to_string()).collect())
 }
 
 /// Generate a human-friendly 8-character single-use Crockford Base32 code (`XXXX-XXXX`).
@@ -38,11 +41,11 @@ pub fn generate_pair_code() -> String {
     let mut rnd = [0u8; 8];
     SysRng.try_fill_bytes(&mut rnd).expect("OS CSPRNG");
     let mut chars = Vec::with_capacity(9);
-    for (i, b) in rnd.iter().enumerate() {
+    for (i, &b) in rnd.iter().enumerate() {
         if i == 4 {
             chars.push(b'-');
         }
-        chars.push(CROCKFORD[(*b as usize) % CROCKFORD.len()]);
+        chars.push(CROCKFORD[b as usize % CROCKFORD.len()]);
     }
     String::from_utf8(chars).expect("ASCII Crockford code")
 }
@@ -52,14 +55,7 @@ fn normalize_code(code: &str) -> String {
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (&x, &y)| d | (x ^ y)) == 0
 }
 
 #[derive(Debug)]
@@ -389,9 +385,12 @@ pub async fn pair_with_peer_async(
         requested_layers,
     };
 
-    let client = build_http_client()?;
-    let resp = client.post(&url).json(&req_body).send().await.with_context(|| format!("POST {url}"))?;
-
+    let client = MeteredHttpClient::default_client()?;
+    let body = serde_json::to_vec(&req_body)?;
+    let resp = client
+        .send(NetOp::new("peer/pair"), http::Method::POST, &url, &[("content-type", "application/json")], body)
+        .await
+        .with_context(|| format!("POST {url}"))?;
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();

@@ -1,0 +1,23 @@
+id: v2-no-raw-net-subprocess
+valid:
+  - |
+    fn call_audited_aws() {
+        let _ = layr_net::run_aws(&["s3", "ls"], &[]);
+    }
+invalid:
+  - |
+    fn bypass_aws() {
+        let _ = std::process::Command::new("aws").arg("s3").output();
+    }
+  - |
+    fn bypass_curl() {
+        let _ = Command::new("curl").arg("https://example.com").output();
+    }
+  - |
+    fn bypass_wget() {
+        let _ = Command::new("wget").arg("https://example.com").output();
+    }
+  - |
+    fn bypass_ssh() {
+        let _ = Command::new("ssh").arg("host").output();
+    }

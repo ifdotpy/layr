@@ -26,9 +26,11 @@
 use anyhow::Result;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
+use toml::Value as TomlValue;
 
 use crate::adapters::{Stamp, normalize_prefix};
 use crate::cache_common::{
@@ -151,7 +153,7 @@ impl<'a> WatchCtx<'a> {
     }
 
     /// The hit reported when a path cannot be proved safe.
-    fn unproved(&self) -> Option<String> {
+    pub(super) fn unproved(&self) -> Option<String> {
         Some(self.unbumpable[0].clone())
     }
 
@@ -179,20 +181,24 @@ fn lex_norm_str(s: &str) -> String {
     if abs { format!("/{}", parts.join("/")) } else { parts.join("/") }
 }
 
-fn toml_pkg_field<'v>(val: &'v toml::Value, field: &str) -> Option<&'v toml::Value> {
+fn toml_pkg_field<'v>(val: &'v TomlValue, field: &str) -> Option<&'v TomlValue> {
     val.get("package").or_else(|| val.get("project"))?.get(field)
 }
 
-fn toml_pkg_name(val: &toml::Value) -> Option<&str> {
+fn toml_pkg_name(val: &TomlValue) -> Option<&str> {
     toml_pkg_field(val, "name")?.as_str()
+}
+
+fn file_name_str(p: &Path) -> &str {
+    p.file_name().and_then(|n| n.to_str()).unwrap_or("")
 }
 
 fn has_parent_component(path: &Path) -> bool {
     path.components().any(|c| matches!(c, Component::ParentDir))
 }
 
-fn read_regular_toml(path: &Path) -> Result<Option<toml::Value>, ()> {
-    match fs::symlink_metadata(path) {
+fn read_regular_toml(path: &Path) -> Result<Option<TomlValue>, ()> {
+    match path.symlink_metadata() {
         Ok(m) if m.is_file() => fs::read_to_string(path).ok().and_then(|s| toml::from_str(&s).ok()).map(Some).ok_or(()),
         Err(e) if is_not_found_or_not_dir(&e) => Ok(None),
         _ => Err(()),
@@ -222,9 +228,9 @@ fn resolve_external_no_symlink(cand: &Path, repo_root: &Path) -> Option<(PathBuf
     Some((resolved, canon_lcp != lcp))
 }
 
-fn collect_toml_path_strings(val: &toml::Value, out: &mut Vec<String>) {
+fn collect_toml_path_strings(val: &TomlValue, out: &mut Vec<String>) {
     let Some(tbl) = val.as_table() else { return };
-    if let Some(p) = tbl.get("path").and_then(toml::Value::as_str) {
+    if let Some(p) = tbl.get("path").and_then(TomlValue::as_str) {
         out.push(p.to_owned());
     }
     for v in tbl.values() {
@@ -294,44 +300,29 @@ impl RepoInventory {
         let (mut ext_queue, mut ext_seen) = (VecDeque::new(), HashSet::new());
 
         let inspect_refs = |dir: &Path,
-                            v: &toml::Value,
+                            v: &TomlValue,
                             in_repo: bool,
                             ext_q: &mut VecDeque<PathBuf>,
-                            globs: &mut Vec<(PathBuf, bool)>,
-                            clean: &mut bool|
-         -> bool {
+                            globs: &mut Vec<(PathBuf, bool)>|
+         -> Option<bool> {
             let mut refs = Vec::new();
             collect_toml_path_strings(v, &mut refs);
-            if let Some(pw) = v.get("package").or_else(|| v.get("project")).and_then(|p| p.get("workspace")) {
-                match pw.as_str() {
-                    Some(s) => refs.push(s.to_owned()),
-                    None => {
-                        *clean = false;
-                        return true;
-                    }
-                }
+            if let Some(pw) = toml_pkg_field(v, "workspace") {
+                refs.push(pw.as_str()?.to_owned());
             }
             let ws = v.get("workspace");
             let mut has_refs = !refs.is_empty() || ws.and_then(|w| w.get("default-members")).is_some();
             if let Some(members) = ws.and_then(|w| w.get("members")) {
                 has_refs = true;
-                let Some(arr) = members.as_array() else {
-                    *clean = false;
-                    return true;
-                };
-                for item in arr {
-                    let Some(pat) = item.as_str() else {
-                        *clean = false;
-                        return true;
-                    };
+                for item in members.as_array()? {
+                    let pat = item.as_str()?;
                     if let Some((pfx, tail)) = pat.split_once(['*', '?', '[', ']', '\\']) {
                         if !in_repo
                             || is_abs_dep_path(pat)
                             || pat.contains('\\')
                             || pat.split('/').any(|s| s == ".." || (s.starts_with('.') && s.contains(['*', '?', '['])))
                         {
-                            *clean = false;
-                            return true;
+                            return None;
                         }
                         let deep = tail.contains('/') || pat.contains("**");
                         match resolve_no_symlink(dir, pfx.rsplit_once('/').map_or("", |(d, _)| d)) {
@@ -339,10 +330,7 @@ impl RepoInventory {
                                 globs.push((c, deep))
                             }
                             Ok(None) => {}
-                            _ => {
-                                *clean = false;
-                                return true;
-                            }
+                            _ => return None,
                         }
                     } else {
                         refs.push(pat.to_owned());
@@ -355,19 +343,15 @@ impl RepoInventory {
                 match res {
                     Ok(Some(c)) if c.starts_with(canon_root) => {
                         if in_skipped_repo_dir(&c, canon_root, wctx) {
-                            *clean = false;
-                            return true;
+                            return None;
                         }
                     }
                     Ok(Some(c)) if !wctx.in_managed_cache(&c) => ext_q.push_back(c),
                     Ok(_) => {}
-                    Err(()) => {
-                        *clean = false;
-                        return true;
-                    }
+                    Err(()) => return None,
                 }
             }
-            has_refs
+            Some(has_refs)
         };
 
         let mut stack = vec![canon_root.to_path_buf()];
@@ -416,7 +400,10 @@ impl RepoInventory {
                             if let Some(ref name) = pkg {
                                 inv.pkgs.entry(name.clone()).or_default().push(dir.clone());
                             }
-                            let has_refs = inspect_refs(&dir, &v, true, &mut ext_queue, &mut glob_anchors, &mut inv.clean);
+                            let Some(has_refs) = inspect_refs(&dir, &v, true, &mut ext_queue, &mut glob_anchors) else {
+                                inv.clean = false;
+                                break 'walk;
+                            };
                             manifests.push((dir.clone(), pkg, has_refs));
                         }
                         _ => {
@@ -444,14 +431,18 @@ impl RepoInventory {
         if inv.clean && !ext_link_targets.is_empty() && ext_dir_has_manifest_or_overflow(&ext_link_targets, &mut budget) {
             inv.clean = false;
         }
-        if inv.clean && glob_anchors.iter().any(|(a, deep)| {
-            if *deep {
-                skipped_dirs.iter().chain(&dir_links).any(|p| p.starts_with(a))
-            } else {
-                skipped_dirs.iter().any(|sd| sd.parent() == Some(a.as_path())
-                    && !matches!(sd.join("Cargo.toml").symlink_metadata(), Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)))
-            }
-        }) {
+        if inv.clean
+            && glob_anchors.iter().any(|(a, deep)| {
+                if *deep {
+                    skipped_dirs.iter().chain(&dir_links).any(|p| p.starts_with(a))
+                } else {
+                    skipped_dirs.iter().any(|sd| {
+                        sd.parent() == Some(a.as_path())
+                            && !matches!(sd.join("Cargo.toml").symlink_metadata(), Err(e) if is_not_found_or_not_dir(&e))
+                    })
+                }
+            })
+        {
             inv.clean = false;
         }
         if inv.clean && !in_repo_link_targets.is_empty() {
@@ -497,20 +488,16 @@ impl RepoInventory {
                             rs.push(ext_dir.clone());
                         }
                     }
-                    let _ = inspect_refs(&ext_dir, &v, false, &mut ext_queue, &mut glob_anchors, &mut inv.clean);
+                    if inspect_refs(&ext_dir, &v, false, &mut ext_queue, &mut glob_anchors).is_none() {
+                        inv.clean = false;
+                        break;
+                    }
                     // Over-approximate upward workspace ownership (ignoring `exclude` is strictly sound).
                     let mut cur = ext_dir.parent();
                     for _ in 0..MAX_ANCESTOR_DEPTH {
                         let Some(anc) = cur else { break };
                         match read_regular_toml(&anc.join("Cargo.toml")) {
-                            Ok(Some(av))
-                                if av.get("workspace").is_some()
-                                    || av
-                                        .get("package")
-                                        .or_else(|| av.get("project"))
-                                        .and_then(|p| p.get("workspace"))
-                                        .is_some() =>
-                            {
+                            Ok(Some(av)) if av.get("workspace").is_some() || toml_pkg_field(&av, "workspace").is_some() => {
                                 if !anc.starts_with(canon_root) {
                                     ext_queue.push_back(anc.to_path_buf());
                                 }
@@ -535,8 +522,8 @@ impl RepoInventory {
             match read_regular_toml(&ws_base.join("Cargo.lock")) {
                 Ok(Some(v)) => {
                     let mut counts: HashMap<String, (usize, bool)> = HashMap::new();
-                    for pkg in v.get("package").and_then(toml::Value::as_array).into_iter().flatten() {
-                        if let Some(name) = pkg.get("name").and_then(toml::Value::as_str) {
+                    for pkg in v.get("package").and_then(TomlValue::as_array).into_iter().flatten() {
+                        if let Some(name) = pkg.get("name").and_then(TomlValue::as_str) {
                             let e = counts.entry(name.to_owned()).or_insert((0, false));
                             e.0 += 1;
                             if pkg.get("source").is_none() {
@@ -599,7 +586,7 @@ pub(super) fn collect_cargo_unit_roots(
     let mut hash_to_unit: HashMap<(String, String), Option<PathBuf>> = HashMap::new();
     let mut run_bs_units: Vec<(PathBuf, String, PathBuf)> = Vec::new();
     for (path, kind) in work {
-        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let fname = file_name_str(path);
         match kind {
             CargoFileKind::DepInfo => {
                 if let Some(unit_dir) = unit_dep_fingerprint_dir_with_map(cache_dir, path, fp_by_profile_hash) {
@@ -712,68 +699,57 @@ pub(super) fn collect_cargo_unit_roots(
         // one enclosing `<dir>/Cargo.toml` declaring `pkg` across all ancestors (without symlinks).
         if clean_rels.is_empty() {
             if pkg_rels.is_empty() && non_pkg.is_empty() && !dep_toks.is_empty() {
-                let mut agreed: Option<(PathBuf, bool)> = None;
-                let mut ok = true;
-                for tok in dep_toks {
-                    let norm = norm_slashes(tok);
-                    let tp = Path::new(norm.as_ref());
-                    if !is_abs_dep_path(tok) || has_parent_component(tp) {
-                        ok = false;
-                        break;
-                    }
-                    let mut cur = tp.parent();
-                    let mut found: Option<(PathBuf, bool)> = None;
-                    for _ in 0..MAX_ANCESTOR_DEPTH {
-                        let Some(anc) = cur else { break };
-                        let entry = anc_manifests.entry(anc.to_path_buf()).or_insert_with(|| {
-                            match fs::symlink_metadata(anc.join("Cargo.toml")) {
-                                Ok(m) if m.is_file() => {
-                                    let resolved = if let Some(rel) = wctx.strip_ws_prefix(&norm_os_path(anc)) {
-                                        resolve_no_symlink(canon_root, rel).ok().flatten().map(|c| (c, false))
-                                    } else {
-                                        resolve_external_no_symlink(anc, wctx.root)
-                                    };
-                                    let (c, sp) = resolved.ok_or(())?;
-                                    Ok(manifest_name(&c)?.map(|n| (c, sp, n)))
-                                }
-                                Err(e) if is_not_found_or_not_dir(&e) => Ok(None),
-                                _ => Err(()),
-                            }
-                        });
-                        match entry {
-                            Ok(Some((c, sp, n))) if n == pkg => {
-                                if found.is_some() || wctx.in_managed_cache(c) {
-                                    ok = false;
-                                    break;
-                                }
-                                found = Some((c.clone(), *sp));
-                            }
-                            Ok(_) => {}
-                            Err(()) => {
-                                ok = false;
-                                break;
-                            }
+                let agreed = dep_toks
+                    .iter()
+                    .try_fold(None::<(PathBuf, bool)>, |agreed, tok| {
+                        let norm = norm_slashes(tok);
+                        let tp = Path::new(norm.as_ref());
+                        if !is_abs_dep_path(tok) || has_parent_component(tp) {
+                            return None;
                         }
-                        cur = anc.parent();
-                    }
-                    if !ok || cur.is_some() {
-                        ok = false;
-                        break;
-                    }
-                    let Some((cr, sp)) = found else {
-                        ok = false;
-                        break;
-                    };
-                    match &mut agreed {
-                        None => agreed = Some((cr, sp)),
-                        Some((prev, prev_sp)) if *prev == cr => *prev_sp |= sp,
-                        _ => {
-                            ok = false;
-                            break;
+                        let mut cur = tp.parent();
+                        let mut found: Option<(PathBuf, bool)> = None;
+                        for _ in 0..MAX_ANCESTOR_DEPTH {
+                            let Some(anc) = cur else { break };
+                            let entry = anc_manifests.entry(anc.to_path_buf()).or_insert_with(|| {
+                                match anc.join("Cargo.toml").symlink_metadata() {
+                                    Ok(m) if m.is_file() => {
+                                        let resolved = if let Some(rel) = wctx.strip_ws_prefix(&norm_os_path(anc)) {
+                                            resolve_no_symlink(canon_root, rel).ok().flatten().map(|c| (c, false))
+                                        } else {
+                                            resolve_external_no_symlink(anc, wctx.root)
+                                        };
+                                        let (c, sp) = resolved.ok_or(())?;
+                                        Ok(manifest_name(&c)?.map(|n| (c, sp, n)))
+                                    }
+                                    Err(e) if is_not_found_or_not_dir(&e) => Ok(None),
+                                    _ => Err(()),
+                                }
+                            });
+                            match entry {
+                                Ok(Some((c, sp, n))) if n == pkg => {
+                                    if found.is_some() || wctx.in_managed_cache(c) {
+                                        return None;
+                                    }
+                                    found = Some((c.clone(), *sp));
+                                }
+                                Ok(_) => {}
+                                Err(()) => return None,
+                            }
+                            cur = anc.parent();
                         }
-                    }
-                }
-                if ok && let Some((canon_r, sym_pfx)) = agreed {
+                        if cur.is_some() {
+                            return None;
+                        }
+                        let (cr, sp) = found?;
+                        match agreed {
+                            None => Some(Some((cr, sp))),
+                            Some((prev, prev_sp)) if prev == cr => Some(Some((prev, prev_sp | sp))),
+                            _ => None,
+                        }
+                    })
+                    .flatten();
+                if let Some((canon_r, sym_pfx)) = agreed {
                     if canon_r.starts_with(canon_root) && !is_unique_pkg(pkg, &canon_r) {
                         continue;
                     }
@@ -892,34 +868,27 @@ pub(super) fn collect_cargo_unit_roots(
         let Ok(raw) = fs::read_to_string(&json_path) else { continue };
         let Ok(val) = serde_json::from_str::<Value>(&raw) else { continue };
         let Some(deps) = val.get("deps").and_then(Value::as_array) else { continue };
-        let mut resolved: Option<PkgRoot> = None;
-        let mut ok = true;
-        for dep in deps {
-            let Some(arr) = dep.as_array() else { continue };
-            if arr.get(1).and_then(Value::as_str).is_some_and(|n| n.starts_with("build_script_"))
-                && let Some(h) = arr.get(3).and_then(Value::as_u64)
-            {
-                let hex = format!("{:016x}", h.swap_bytes());
-                let compile_dir = match hash_to_unit.get(&(pkg.clone(), hex)) {
-                    None => continue, // a `links` dependency's run unit (different package)
-                    Some(None) => {
-                        ok = false;
-                        break;
+        let resolved = deps
+            .iter()
+            .try_fold(None::<PkgRoot>, |resolved, dep| {
+                let Some(arr) = dep.as_array() else { return Some(resolved) };
+                if arr.get(1).and_then(Value::as_str).is_some_and(|n| n.starts_with("build_script_"))
+                    && let Some(h) = arr.get(3).and_then(Value::as_u64)
+                {
+                    let hex = format!("{:016x}", h.swap_bytes());
+                    let Some(slot) = hash_to_unit.get(&(pkg.clone(), hex)) else {
+                        return Some(resolved); // a `links` dependency's run unit (different package)
+                    };
+                    let root = unit_roots.get(slot.as_ref()?)?;
+                    if resolved.as_ref().is_some_and(|prev| prev != root) {
+                        return None;
                     }
-                    Some(Some(d)) => d,
-                };
-                let Some(root) = unit_roots.get(compile_dir) else {
-                    ok = false;
-                    break;
-                };
-                if resolved.as_ref().is_some_and(|prev| prev != root) {
-                    ok = false;
-                    break;
+                    return Some(Some(root.clone()));
                 }
-                resolved = Some(root.clone());
-            }
-        }
-        if ok && let Some(root) = resolved {
+                Some(resolved)
+            })
+            .flatten();
+        if let Some(root) = resolved {
             unit_roots.insert(run_dir, root);
         }
     }
@@ -934,7 +903,7 @@ fn walk_dir_entries<T>(
     wctx: &WatchCtx<'_>,
     walk: &mut Walk,
     on_error: impl Fn() -> T,
-    mut on_symlink: impl FnMut(&Path, &std::ffi::OsStr, &mut Walk, &mut Vec<PathBuf>) -> Option<T>,
+    mut on_symlink: impl FnMut(&Path, &OsStr, &mut Walk, &mut Vec<PathBuf>) -> Option<T>,
 ) -> Option<T> {
     if !walk.visited.insert(dir.to_path_buf()) {
         return None;
@@ -994,7 +963,7 @@ pub(super) fn trace_path_to_workspace(
 
 fn trace_with_dirs(
     base: &Path,
-    queue: VecDeque<std::ffi::OsString>,
+    queue: VecDeque<OsString>,
     wctx: &WatchCtx<'_>,
     dir_cache: &mut DirHits,
     walk: &mut Walk,
@@ -1068,14 +1037,15 @@ pub(super) fn fingerprint_json_hits(
     is_run_bs: bool,
     dir_cache: &mut DirHits,
 ) -> Option<String> {
+    let check_rel = |p: &str, dc: &mut DirHits| match unit_root {
+        Some(r) => root_rel_hits(r, p, wctx, dc),
+        None => wctx.unproved(),
+    };
     for item in val.get("local")?.as_array()? {
         // Non-path (vendored/registry) build scripts without `rerun-if-*` emit version-only
         // `Precalculated` strings on `run-build-script-*`, so run units always check the pkg dir.
         if item.get("Precalculated").and_then(Value::as_str).is_some_and(|s| is_run_bs || s.contains("s (")) {
-            let Some(r) = unit_root else {
-                return wctx.unproved();
-            };
-            if let Some(u) = root_rel_hits(r, ".", wctx, dir_cache) {
+            if let Some(u) = check_rel(".", dir_cache) {
                 return Some(u);
             }
             continue;
@@ -1083,10 +1053,7 @@ pub(super) fn fingerprint_json_hits(
         let Some(paths) = item.get("RerunIfChanged").and_then(|r| r.get("paths")).and_then(Value::as_array) else { continue };
         for p in paths.iter().filter_map(Value::as_str) {
             if !Path::new(p).is_absolute() {
-                let Some(r) = unit_root else {
-                    return wctx.unproved();
-                };
-                if let Some(u) = root_rel_hits(r, p, wctx, dir_cache) {
+                if let Some(u) = check_rel(p, dir_cache) {
                     return Some(u);
                 }
                 continue;
@@ -1103,7 +1070,7 @@ pub(super) fn fingerprint_json_hits(
 }
 
 fn entry_stamp(path: &Path) -> Option<Stamp> {
-    let own = fs::symlink_metadata(path).ok()?;
+    let own = path.symlink_metadata().ok()?;
     let mut s = own.modified().ok().map(stamp_of);
     if own.is_symlink()
         && let Ok(t) = path.metadata().and_then(|m| m.modified())
@@ -1160,7 +1127,7 @@ impl FloorRecorder<'_> {
     }
 
     fn resolved(&mut self, canon: &Path, ts: Stamp, allow_dir: bool) {
-        let Ok(meta) = fs::symlink_metadata(canon) else {
+        let Ok(meta) = canon.symlink_metadata() else {
             self.floor.min_global(ts);
             return;
         };
@@ -1269,7 +1236,7 @@ impl FloorRecorder<'_> {
 /// `Some(Some(canon))`.
 fn trace_path_hops(
     cur: PathBuf,
-    q: VecDeque<std::ffi::OsString>,
+    q: VecDeque<OsString>,
     allow_missing_leaf: bool,
     reject: impl Fn(&Path, bool) -> bool,
 ) -> Option<Option<PathBuf>> {
@@ -1311,7 +1278,7 @@ pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel
         if matches!(kind, CargoFileKind::Ignored | CargoFileKind::StaleBuildCache) {
             continue;
         }
-        if *kind == CargoFileKind::Entry && !fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+        if *kind == CargoFileKind::Entry && !path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
             continue;
         }
         if let Some(s) = entry_stamp(path) {
@@ -1319,7 +1286,7 @@ pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel
             if *kind == CargoFileKind::Entry {
                 continue;
             }
-            let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let fname = file_name_str(path);
             if fname == "invoked.timestamp"
                 && let Some(parent) = path.parent()
             {
@@ -1363,7 +1330,7 @@ pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel
                 read_regular_toml(&d.join("Cargo.toml"))
                     .ok()
                     .flatten()
-                    .is_some_and(|v| v.get("workspace").is_some_and(toml::Value::is_table))
+                    .is_some_and(|v| v.get("workspace").is_some_and(TomlValue::is_table))
             })
             .map(|_| PkgRoot::Workspace(rel.to_owned()))
     };
@@ -1376,8 +1343,7 @@ pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel
     };
 
     for (path, kind) in &work {
-        if *kind != CargoFileKind::Timestamp || !path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("dep-"))
-        {
+        if *kind != CargoFileKind::Timestamp || !file_name_str(path).starts_with("dep-") {
             continue;
         }
         let ts = base_ts(path);
@@ -1421,12 +1387,11 @@ pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel
             continue;
         };
         let unit_root = path.parent().and_then(|d| unit_roots.get(d));
-        let is_run_bs = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("run-build-script-"));
+        let is_run_bs = file_name_str(path).starts_with("run-build-script-");
         for item in local {
             if let Some(cdi) = item.get("CheckDepInfo") {
                 let dep_ok = cdi.get("dep_info").and_then(Value::as_str).is_some_and(|s| {
-                    let dp = if Path::new(s).is_absolute() { PathBuf::from(s) } else { cache_dir.join(s) };
-                    parsed_deps.contains(&dp)
+                    parsed_deps.contains(&cache_dir.join(s))
                         || path
                             .parent()
                             .and_then(|d| Path::new(s).file_name().map(|f| d.join(f)))
@@ -1456,7 +1421,7 @@ pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel
                 }
             } else if let Some(ric) = item.get("RerunIfChanged") {
                 let rts = if let Some(out_s) = ric.get("output").and_then(Value::as_str) {
-                    let out_p = if Path::new(out_s).is_absolute() { PathBuf::from(out_s) } else { cache_dir.join(out_s) };
+                    let out_p = cache_dir.join(out_s);
                     let Some(ot) = entry_stamp(&out_p) else {
                         rec.floor.min_global(ts);
                         continue;

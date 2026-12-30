@@ -4,9 +4,10 @@
 //! by `--cost-out <path>` in `layr-cli` or `cost::enable()` in crate tests.
 //! Write-only in production code: business logic must never branch on counter values.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -66,10 +67,11 @@ define_costs! {
     ActionHits,
     ActionMisses,
     ActionPassthroughs,
-    // Peer protocol (layr-net)
+    // Network protocol (layr-net / metered HTTP & remote subprocesses)
     NetRequests,
     NetBytesSent,
     NetBytesReceived,
+    NetObjectsSent,
     NetObjectsReceived,
     // Object pool CPU (layr-objects)
     ObjectBytesHashed,
@@ -79,6 +81,20 @@ define_costs! {
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static NET_OPS: OnceLock<Mutex<BTreeSet<&'static str>>> = OnceLock::new();
+
+/// Compile-time network operation tag (`"<group>/<op>"`), mapped 1:1 to `tests/it/costs_net/<group>/<op>.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NetOp(&'static str);
+
+impl NetOp {
+    pub const fn new(tag: &'static str) -> Self {
+        Self(tag)
+    }
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+}
 
 pub fn enable() {
     ENABLED.store(true, Ordering::Release);
@@ -101,6 +117,27 @@ pub fn inc(c: Cost) {
     add(c, 1);
 }
 
+#[inline(always)]
+pub fn record_net_op(op: NetOp) {
+    if ENABLED.load(Ordering::Relaxed) {
+        NET_OPS.get_or_init(|| Mutex::new(BTreeSet::new())).lock().unwrap_or_else(|e| e.into_inner()).insert(op.as_str());
+    }
+}
+
+pub fn record_net_subprocess(op: NetOp, bytes_sent: u64, bytes_received: u64) {
+    inc(Cost::NetRequests);
+    add(Cost::NetBytesSent, bytes_sent);
+    add(Cost::NetBytesReceived, bytes_received);
+    record_net_op(op);
+}
+
+pub fn net_ops_snapshot() -> BTreeSet<String> {
+    NET_OPS
+        .get()
+        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| (*s).to_owned()).collect())
+        .unwrap_or_default()
+}
+
 /// Deterministic snapshot of all non-zero cost counters.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CostSnapshot(pub BTreeMap<Cost, u64>);
@@ -121,11 +158,13 @@ pub fn snapshot() -> CostSnapshot {
 pub struct CostReport {
     pub command: String,
     pub counters: CostSnapshot,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub net_ops: BTreeSet<String>,
 }
 
 /// Write the clap-resolved top-level command name and current cost snapshot atomically.
 pub fn write_report(path: &Path, command: &str) -> Result<()> {
-    let report = CostReport { command: command.to_string(), counters: snapshot() };
+    let report = CostReport { command: command.to_string(), counters: snapshot(), net_ops: net_ops_snapshot() };
     let body = format!("{}\n", serde_json::to_string_pretty(&report)?);
     crate::fsutil::write_file_atomic(path, body.as_bytes(), "cost", None, false)
 }
