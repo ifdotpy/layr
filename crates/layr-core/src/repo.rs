@@ -448,8 +448,13 @@ impl Repo {
         let home = Self::abs_home_path(home.as_ref())?;
         let project_dir = home.join("projects").join(project);
         // One probe connection both checks that this is a Layr project DB and serves the reads.
-        let conn = ProjectDb::open_layr_probe(&project_dir.join("meta.sqlite"))
+        let db_path = project_dir.join("meta.sqlite");
+        let conn = ProjectDb::open_layr_probe(&db_path)
             .map_err(|v| Self::probe_error(&project_dir, project, v))?;
+        let ver: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if ver < crate::db::CURRENT_SCHEMA_VERSION {
+            return Err(ProjectDb::legacy_schema_err(&db_path, ver));
+        }
         Self::ensure_project_not_cloning(&project_dir, project)?;
         Ok((project_dir, conn))
     }
@@ -537,6 +542,13 @@ impl Repo {
                 }
             }
             if local.rebase.stop_on_conflicts.is_some() { cfg.rebase.stop_on_conflicts = local.rebase.stop_on_conflicts; }
+            for p in local.action_cache.clang_plugins {
+                if !cfg.action_cache.clang_plugins.contains(&p) { cfg.action_cache.clang_plugins.push(p); }
+            }
+            for f in local.action_cache.allow_flags {
+                if !cfg.action_cache.allow_flags.contains(&f) { cfg.action_cache.allow_flags.push(f); }
+            }
+            if local.action_cache.max_mb.is_some() { cfg.action_cache.max_mb = local.action_cache.max_mb; }
             cfg.lines = local.lines;
         }
         Ok(())

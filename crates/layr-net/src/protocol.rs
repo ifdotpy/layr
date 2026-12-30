@@ -1479,7 +1479,10 @@ async fn dispatch_request(
             match method {
                 Method::GET => {
                     let _peer = auth(Some(project), "read")?;
-                    let repo = Repo::open(&state.home, project).map_err(|_| HttpError::not_found(format!("project '{project}' not found")))?;
+                    if !project_db_path(&state.home, project).is_file() {
+                        return Err(HttpError::not_found(format!("project '{project}' not found")));
+                    }
+                    let repo = Repo::open(&state.home, project).map_err(HttpError::storage)?;
                     let oid_opt = repo.db.query_opt("SELECT object_id FROM action_cache WHERE key = ?1", params![key], |r| r.get::<_, String>(0))
                         .map_err(HttpError::internal)?.and_then(|s| ObjectId::from_hex(&s).ok());
                     let Some(oid) = oid_opt else {
@@ -1526,7 +1529,10 @@ async fn dispatch_request(
             match (method.clone(), action) {
                 (Method::GET, "meta") => {
                     let peer = auth(Some(project), "read")?;
-                    let repo = Repo::open(&state.home, project).map_err(|_| HttpError::not_found(format!("project '{project}' not found")))?;
+                    if !project_db_path(&state.home, project).is_file() {
+                        return Err(HttpError::not_found(format!("project '{project}' not found")));
+                    }
+                    let repo = Repo::open(&state.home, project).map_err(HttpError::storage)?;
                     let include_caches = query.get("include_caches").is_none_or(|v| v != "0" && v != "false");
                     let requested: Option<BTreeSet<String>> = query.get("layers").map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
                     let effective: BTreeSet<String> = repo.list_layers().map_err(HttpError::internal)?.into_iter().map(|l| l.name)

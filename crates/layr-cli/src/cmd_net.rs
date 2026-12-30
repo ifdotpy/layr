@@ -1091,19 +1091,30 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
             warnings.push(format!("project '{project}': {store}"));
         }
         stores.insert(project, store);
+        let db_path = ctx.home.join("projects").join(project).join("meta.sqlite");
+        if let Some(ver) = layr_core::ProjectDb::open_probe_schema_version(&db_path) {
+            if ver < layr_core::db::CURRENT_SCHEMA_VERSION {
+                warnings.push(format!("project '{project}': legacy SQLite schema v{ver} (< v{}); open once with layr v2.23.x before upgrading",
+                    layr_core::db::CURRENT_SCHEMA_VERSION));
+            } else if ver > layr_core::db::CURRENT_SCHEMA_VERSION {
+                warnings.push(format!("project '{project}': newer SQLite schema v{ver} (> v{}); upgrade layr before running sweep/GC",
+                    layr_core::db::CURRENT_SCHEMA_VERSION));
+            }
+        }
         let stats_path = ctx.home.join("projects").join(project).join("action_cache_stats.json");
         if let Ok(raw) = std::fs::read_to_string(&stats_path)
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
             && let Some(err) = val.get("last_remote_error").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
         {
             let count = val.get("remote_errors").and_then(|v| v.as_u64()).unwrap_or(0);
-            warnings.push(format!("project '{project}': remote action cache errors={count} (last: {err})"));
+            warnings.push(format!("project '{project}': remote action cache errors={count} (last: {err}); clear with `layr cache stats --reset`"));
         }
     }
     let disk = home_disk_space(&ctx.home);
     if let Some((free, total)) = disk {
-        let low_abs = free < 5 * 1024 * 1024 * 1024;
-        let low_pct = total > 0 && free.saturating_mul(20) < total;
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let low_abs = total >= 10 * GIB && free < 5 * GIB;
+        let low_pct = total > 0 && free.saturating_mul(20) < total && free < 20 * GIB;
         if low_abs || low_pct {
             warnings.push(format!("low disk space on {}: {:.2} GiB free of {:.2} GiB",
                 ctx.home.display(), free as f64 / (1024.0 * 1024.0 * 1024.0), total as f64 / (1024.0 * 1024.0 * 1024.0)));
@@ -1162,7 +1173,13 @@ pub fn cmd_gc(ctx: &CliCtx, stats_only: bool, grace_secs: u64, max_cache_gb: Opt
     }
     let grace = Duration::from_secs(grace_secs);
     for proj in Repo::list_projects(&ctx.home)? {
-        let Ok(repo) = Repo::open(&ctx.home, &proj) else { continue };
+        let repo = match Repo::open(&ctx.home, &proj) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("warning: sys gc skipped project '{proj}': {e:#}");
+                continue;
+            }
+        };
         if repo.db.skip_for_sweep("sys gc") { continue; }
         if let Some(gb) = max_cache_gb {
             let rep = CacheManager::evict_lru(&repo, 3usize, gb * 1024 * 1024 * 1024)?;

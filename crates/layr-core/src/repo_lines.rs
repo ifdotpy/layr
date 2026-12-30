@@ -254,12 +254,20 @@ impl Repo {
             let proj_dir = self.home.join("projects").join(&proj);
             let canon_proj = fs::canonicalize(&proj_dir).unwrap_or_else(|_| proj_dir.clone());
             if canon.starts_with(&canon_proj) || canon_proj.starts_with(canon) { bail!("refusing to attach inside Layr storage directory '{}'", canon_proj.display()); }
-            if let Ok(db) = ProjectDb::open_existing(proj_dir.join("meta.sqlite")) {
-                for (ex_name, ex_path, sid, is_att) in db.query_vec("SELECT name, path, storage_id, is_attached FROM lines", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)? != 0)))? {
-                    if Self::is_managed_for(&self.home, &ex_name, &ex_path, sid.as_deref(), is_att) { continue; }
-                    let ex_c = fs::canonicalize(&ex_path).unwrap_or_else(|_| PathBuf::from(&ex_path));
-                    if canon.starts_with(&ex_c) || ex_c.starts_with(canon) { bail!("refusing to attach overlapping existing line '{ex_name}' at '{}'", ex_c.display()); }
-                }
+            let db_path = proj_dir.join("meta.sqlite");
+            if !db_path.is_file() { continue; }
+            let conn = ProjectDb::open_probe(&db_path)
+                .ok_or_else(|| anyhow!("cannot inspect project '{proj}' ({}) to verify non-overlapping workspace path", db_path.display()))?;
+            let rows: Vec<(String, String, Option<String>, bool)> = conn
+                .prepare("SELECT name, path, storage_id, is_attached FROM lines")
+                .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)))?.collect())
+                .or_else(|_| conn.prepare("SELECT name, path FROM lines")
+                    .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, None, false)))?.collect()))
+                .with_context(|| format!("read lines from project '{proj}' to verify non-overlapping workspace path"))?;
+            for (ex_name, ex_path, sid, is_att) in rows {
+                if Self::is_managed_for(&self.home, &ex_name, &ex_path, sid.as_deref(), is_att) { continue; }
+                let ex_c = fs::canonicalize(&ex_path).unwrap_or_else(|_| PathBuf::from(&ex_path));
+                if canon.starts_with(&ex_c) || ex_c.starts_with(canon) { bail!("refusing to attach overlapping existing line '{ex_name}' at '{}'", ex_c.display()); }
             }
         }
         Ok(())

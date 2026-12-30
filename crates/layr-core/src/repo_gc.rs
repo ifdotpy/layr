@@ -83,9 +83,14 @@ impl Repo {
         let (mut b_all, mut g_all, mut repos_to_sweep) = (discovered_ok, discovered_ok, Vec::new());
         for pdir in project_dirs {
             let pname = pdir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let Some(r) = Self::open_dir(home, pdir, pname).ok().filter(|r| !r.db.skip_for_sweep("GC")) else {
-                (b_all, g_all) = (false, false);
-                continue;
+            let r = match Self::open_dir(home, pdir, pname.clone()) {
+                Ok(r) if !r.db.skip_for_sweep("GC") => r,
+                Ok(_) => { (b_all, g_all) = (false, false); continue; }
+                Err(e) => {
+                    eprintln!("warning: GC skipped project '{pname}' (pool sweep paused for safety): {e:#}");
+                    (b_all, g_all) = (false, false);
+                    continue;
+                }
             };
             let (b_ok, g_ok) = r.collect_live_objects_visited(pool, true, &mut live_blobs, &mut live_git, &mut visited_trees)
                 .unwrap_or((false, false));

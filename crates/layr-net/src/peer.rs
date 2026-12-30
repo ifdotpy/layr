@@ -135,7 +135,14 @@ pub fn remove_peer(db: &ProjectDb, peer_id: &str) -> Result<bool> {
 fn for_each_project_db(home: &Path, mut f: impl FnMut(ProjectDb) -> Result<()>) -> Result<()> {
     for proj in Repo::list_projects(home)? {
         let db_path = project_db_path(home, &proj);
-        if db_path.is_file() { f(ProjectDb::open_existing(db_path)?)?; }
+        if !db_path.is_file() { continue; }
+        match ProjectDb::open_existing(&db_path) {
+            Ok(db) => f(db)?,
+            Err(e) if ProjectDb::is_legacy_schema_err(&e) => {
+                eprintln!("warning: peer update skipped legacy project '{proj}': {e:#}");
+            }
+            Err(e) => return Err(e),
+        }
     }
     Ok(())
 }

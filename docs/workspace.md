@@ -304,7 +304,19 @@ selects the highest GCC version under the root dynamically),
 `--allow-experimental-crel`) are supported; other `-Wa,`, `-Wl,` and `-Wp,`
 options are not. Each supported flag is part of the cache key as written. For
 `--warning-suppression-mappings=` and `-fsanitize-ignorelist=`, the key holds
-the file contents. `-mllvm` is supported only with LLVM options that Layr knows.
+the file contents. `-mllvm` is supported only with LLVM options that Layr knows (including
+`-pgo-cold-func-opt={default,optnone,optsize,minsize}`). Clang ThinLTO and
+whole-program devirtualization flags (`-flto`, `-flto=thin`, `-flto=full`,
+`-fno-lto`, `-fsplit-lto-unit`, `-fwhole-program-vtables`,
+`-fforce-emit-vtables`, `-fvirtual-function-elimination`, `-funwind-tables`,
+`-fno-module-local-hints`) are cached; `-fthinlto-index=` stays uncached.
+Projects that need additional deterministic single-token flags may opt them in
+under `[action_cache] allow_flags = [...]` in tracked or project-local
+`layr.toml` (soundness-hazard flags such as sidecar outputs, config files,
+plugins, or coverage options are always rejected). Local action-cache storage
+is capped by `[action_cache] max_mb` (default `4096`, `0` disables) or the
+`LAYR_ACTION_CACHE_MAX_BYTES` environment variable without evicting workspace
+build caches.
 Objective-C sources (`.m`, `.mm`) are cached with `-fobjc-arc`, `-fno-objc-arc`,
 `-fobjc-arc-exceptions`, `-fno-objc-arc-exceptions`, `-fobjc-weak`, `-fblocks`
 and `-x objective-c` (also written `-xobjective-c`). `-Xclang` accepts
@@ -326,10 +338,11 @@ plugins, `-Xclang -load`, and other `-Xclang` arguments bypass caching and name
 the argument in the passthrough reason. A compiler invocation can bypass the
 object cache while the build directory stays warm.
 
-`layr sys stats` shows the number of uncached commands, the most frequent
+`layr sys stats` (or `layr cache stats`) shows the number of uncached commands, the most frequent
 reasons (for example `unsupported flag -fexample`), and the count and concise
 most recent reason for attempted remote action-cache RPC failures (peers skipped
-during offline backoff do not increment `remote_errors`). The counts are also in
+during offline backoff do not increment `remote_errors`). Pass `--reset` to zero
+the hit/miss/passthrough counters and clear `last_remote_error`. The counts are also in
 `action_cache_stats.json` and in `layr sys stats --json`. Set `LAYR_CC_EXPLAIN=1`
 to make `layr-cc` print `layr-cc: passthrough: <reason>` on stderr for each
 uncached command. `layr-cc --version` prints the Layr version, and
@@ -443,23 +456,18 @@ Other merge drivers and other attributes are not supported.
 FUSE lines. Ignored untracked files, including an ignored `.env`, are discarded
 with the line. Unsaved tracked and private changes still prevent closing.
 
-Each new project registers its lines under `common.git/worktrees/<storage-id>`.
+Each project registers its lines under `common.git/worktrees/<storage-id>`.
 Git sees the HEAD, index and reflog of each line even while it is archived or
 offline. Layr locks each registration to protect it from `git worktree prune`.
 Branches, remote refs and stashes are shared. Cache exclusions and fsmonitor
 settings belong to each worktree. A native checkout uses a `.git` file.
-LayrFS exposes a managed symlink to the registration. Older projects keep
-standalone mirrors, with LayrFS links to `<project>/git/<storage-key>.git`.
+LayrFS exposes a managed symlink to the registration.
 
-Use `layr sys doctor` to see which store each project uses. In a legacy
-project, `layr sys migrate-git` prints a read-only plan. Add `--json` for
-the ref targets and counts. Resolve pending workspace operations, conflicting
-refs and independent stash stacks first. All lines must use native storage.
-Stop native Git writers, then run `layr sys migrate-git --apply`. Layr
-checks the new store before and after switching active and archived lines.
-A failed switch restores the original directories. Add `--keep-backup`
-to keep those directories after verification. The backup contains Git
-metadata only and still depends on the Layr object pool.
+Legacy per-line `.git` mirrors and pre-v23 SQLite schemas are retired: Layr
+fails closed with migration instructions rather than silently modifying an
+unmigrated project. Use `layr sys doctor` to inspect store and schema status;
+to upgrade an unmigrated project, open it once with `layr v2.23.x` and run
+`layr sys migrate-git --apply`, then switch back to this release.
 
 Scripts that
 resolve the checkout root should use `git rev-parse --show-toplevel` rather

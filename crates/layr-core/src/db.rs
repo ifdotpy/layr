@@ -337,23 +337,87 @@ const CACHE_BUCKET_RANK_FROM: &str = "SELECT rowid, last_used_at, created_at,
         CASE WHEN toolchain LIKE 'v3/%' THEN substr(toolchain, 4) ELSE toolchain END
         ORDER BY created_at DESC, last_used_at DESC, rowid DESC) AS rn FROM cache_entries";
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 23;
+pub const CURRENT_SCHEMA_VERSION: i32 = 23;
 
 impl ProjectDb {
+    pub fn is_legacy_schema_err(err: &anyhow::Error) -> bool {
+        err.to_string().contains("uses legacy schema version")
+    }
+
+    pub(crate) fn legacy_schema_err(path: &Path, ver: i32) -> anyhow::Error {
+        if path.file_name().and_then(|s| s.to_str()) == Some("meta.sqlite")
+            && let Some(pdir) = path.parent()
+        {
+            if !crate::Repo::has_valid_common_git_dir(pdir) {
+                return anyhow::anyhow!(
+                    "database {} uses legacy schema version {ver} (< {CURRENT_SCHEMA_VERSION}) and legacy per-line .git mirrors; \
+                     open this project once with layr v2.23.x and run `layr sys migrate-git --apply` before upgrading",
+                    path.display(),
+                );
+            }
+            return anyhow::anyhow!(
+                "database {} uses legacy schema version {ver} (< {CURRENT_SCHEMA_VERSION}); \
+                 open this project once with layr v2.23.x to migrate before upgrading",
+                path.display(),
+            );
+        }
+        anyhow::anyhow!(
+            "database {} uses legacy schema version {ver} (< {CURRENT_SCHEMA_VERSION}); \
+             run layr v2.23.x once to migrate before upgrading",
+            path.display(),
+        )
+    }
+
+    /// Inspect `PRAGMA user_version` without opening read-write or checkpointing any WAL sidecar.
+    pub fn open_probe_schema_version(path: &Path) -> Option<i32> {
+        let conn = Self::open_ro_wal_aware(path).ok()?;
+        conn.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0)).ok()
+    }
+
+    fn open_ro_wal_aware(path: &Path) -> Result<Connection> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut conn = match Connection::open_with_flags(path, flags) {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(c) = Self::probe_connection(path, false, false) { return Ok(c); }
+                return Err(e).with_context(|| format!("open sqlite read-only {}", path.display()));
+            }
+        };
+        configure_conn(&mut conn, BUSY_TIMEOUT, false)?;
+        Ok(conn)
+    }
+
+    /// Check an existing database's schema version read-only so rejected legacy databases
+    /// (including those with an uncheckpointed WAL) are never mutated or checkpointed.
+    fn check_existing_schema_ro(path: &Path) -> Result<Option<i32>> {
+        if !path.is_file() { return Ok(None); }
+        let conn = Self::open_ro_wal_aware(path)?;
+        conn.execute_batch("BEGIN DEFERRED")?;
+        let res = (|| -> Result<(i32, bool)> {
+            let ver: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            let has_tables: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%')",
+                [], |r| r.get(0),
+            )?;
+            Ok((ver, has_tables))
+        })();
+        let _ = conn.execute_batch("ROLLBACK");
+        let (ver, has_tables) = res.with_context(|| format!("read schema version of {}", path.display()))?;
+        if ver < CURRENT_SCHEMA_VERSION && (ver > 0 || has_tables) {
+            return Err(Self::legacy_schema_err(path, ver));
+        }
+        Ok(Some(ver))
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let existed = path.is_file();
+        if let Some(ver) = Self::check_existing_schema_ro(&path)? && ver >= CURRENT_SCHEMA_VERSION {
+            return Ok(Self::with_path(path));
+        }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let db = Self::with_path(path);
-        if existed {
-            let ver = db.read(|conn| Ok(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?))
-                .with_context(|| format!("read schema version of {}", db.path.display()))?;
-            if ver >= CURRENT_SCHEMA_VERSION {
-                return Ok(db);
-            }
-        }
         db.init_schema()?;
         Ok(db)
     }
@@ -459,6 +523,7 @@ impl ProjectDb {
     /// clone-abort cleanup cannot be raced by an opener recreating `meta.sqlite`.
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
+        Self::check_existing_schema_ro(&path)?;
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let before = file_identity(&path);
         let mut conn = Connection::open_with_flags(&path, flags)
@@ -612,27 +677,24 @@ impl ProjectDb {
 
     fn init_schema(&self) -> Result<()> {
         *self.shared.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let conn = self.connect()?;
-        let ver: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if ver >= CURRENT_SCHEMA_VERSION { return Ok(()); }
-        let has_tables: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%')",
-            [], |r| r.get(0),
-        )?;
-        if ver > 0 || has_tables {
-            anyhow::bail!(
-                "database {} uses legacy schema version {ver} (< {CURRENT_SCHEMA_VERSION}); \
-                 open this project once with layr v2.23.x to migrate before upgrading",
-                self.path.display(),
-            );
+        if let Some(ver) = Self::check_existing_schema_ro(&self.path)? && ver >= CURRENT_SCHEMA_VERSION {
+            return Ok(());
         }
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        let conn = self.connect()?;
+        let _ = conn.pragma_update(None, "journal_mode", "WAL");
         drop(conn);
-        // Serialize fresh schema creation inside an IMMEDIATE write transaction so concurrent
-        // first opens never race.
+        // Serialize fresh schema creation and check both user_version and sqlite_master inside
+        // one IMMEDIATE write transaction so concurrent first opens never race.
         self.write(|tx| {
             let ver: i32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
             if ver >= CURRENT_SCHEMA_VERSION { return Ok(()); }
+            let has_tables: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%')",
+                [], |r| r.get(0),
+            )?;
+            if ver > 0 || has_tables {
+                return Err(Self::legacy_schema_err(&self.path, ver));
+            }
             tx.execute_batch(SCHEMA)?;
             tx.execute_batch(STAT_CACHE_DDL)?;
             tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;

@@ -1,5 +1,5 @@
-//! A project has either legacy standalone mirrors or one Git repository. The
-//! workspace is never authoritative for the location of writable Git metadata.
+//! Each project uses one shared bare Git repository (`common.git`) with linked worktrees.
+//! The workspace is never authoritative for the location of writable Git metadata.
 use crate::{git, LineRecord, Repo};
 use anyhow::{bail, Context, Result};
 use layr_objects::GitOid;
@@ -46,19 +46,37 @@ pub(crate) enum WorktreeUndo {
 impl Repo {
     pub fn common_git(&self) -> PathBuf { self.project_dir.join("common.git") }
 
+    pub(crate) fn has_valid_common_git_dir(project_dir: &Path) -> bool {
+        let common = project_dir.join("common.git");
+        common.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && common.join("HEAD").symlink_metadata().is_ok_and(|m| m.is_file())
+            && common.join("worktrees").symlink_metadata().is_ok_and(|m| m.is_dir())
+    }
+
     /// `layr sys doctor` label. Open refuses the retired layout, see [`Self::require_common_git`].
     pub fn git_layout(home: &Path, project: &str) -> &'static str {
-        if home.join("projects").join(project).join("common.git").is_dir() {
-            "shared common.git"
-        } else {
-            "retired per-line .git mirrors (run `layr sys migrate-git --apply` with layr v2.23.x first)"
+        let pdir = home.join("projects").join(project);
+        if pdir.join("common.git.staging").symlink_metadata().is_ok() {
+            return "incomplete Git migration (common.git.staging present; finish with `layr sys migrate-git --apply` in layr v2.23.x)";
         }
+        if !Self::has_valid_common_git_dir(&pdir) {
+            if pdir.join("common.git").symlink_metadata().is_ok() {
+                return "incomplete common.git store (missing HEAD or worktrees; repair with `layr sys migrate-git --apply` in layr v2.23.x)";
+            }
+            return "retired per-line .git mirrors (run `layr sys migrate-git --apply` with layr v2.23.x first)";
+        }
+        let has_standalone = fs::read_dir(pdir.join("lines")).ok().into_iter().flatten().flatten()
+            .any(|e| e.path().join(".git").symlink_metadata().is_ok_and(|m| m.is_dir()));
+        if has_standalone {
+            return "mixed common.git + standalone per-line .git dir (run `layr sys migrate-git --apply` with layr v2.23.x)";
+        }
+        "shared common.git"
     }
 
     pub(crate) fn require_common_git_dir(project_dir: &Path, project: &str) -> Result<()> {
-        if !project_dir.join("common.git").is_dir() {
+        if !Self::has_valid_common_git_dir(project_dir) {
             bail!(
-                "project '{project}' still uses legacy per-line .git mirrors (retired in this release); \
+                "project '{project}' still uses legacy per-line .git mirrors or an incomplete common.git store (retired in this release); \
                  run `layr sys migrate-git --apply` with layr v2.23.x first, then retry"
             );
         }

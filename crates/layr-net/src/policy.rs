@@ -265,7 +265,14 @@ fn home_project_dbs(home: &Path) -> Result<Vec<(String, PathBuf)>> {
 /// Opens a project database for a home-wide pruner, or `None` when the project must be skipped
 /// (written by a newer Layr, whose rows this binary may not understand).
 fn open_for_sweep(db_path: &Path, what: &str) -> Result<Option<ProjectDb>> {
-    let db = ProjectDb::open_existing(db_path)?;
+    let db = match ProjectDb::open_existing(db_path) {
+        Ok(db) => db,
+        Err(e) if ProjectDb::is_legacy_schema_err(&e) => {
+            eprintln!("warning: {what} skipped {}: {e:#}", db_path.display());
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
     Ok((!db.skip_for_sweep(what)).then_some(db))
 }
 

@@ -405,7 +405,7 @@ Focused core verbs plus the `git` bridge and `mcp` server:
 | | `layr push` | Explicit publish outward (Git zero-leak + `--expect`, `peer://`, `s3://`) |
 | **Trust & Operations** | `layr trust` | Peer identity & mesh (`id`, `invite`, `pair`, `join`, `peers`, `grant`, `revoke`, `gate`, `remote`) |
 | | `layr daemon` | Unified background daemon (`start --role local\|peer\|node`, `stop`, `status`) |
-| | `layr sys` | Maintenance & diagnostics (`gc`, `sweep`, `archive`, `restore`, `migrate-git`, `stats`, `doctor`, `config`, `update`, `version`, `watch`) |
+| | `layr sys` | Maintenance & diagnostics (`gc`, `sweep`, `archive`, `restore`, `stats`, `doctor`, `config`, `update`, `version`, `watch`) |
 | | `layr git` | Git compatibility bridge & plumbing (`fsmonitor`, `rev-parse`, `show`, `blame`, `ref`, `tag`, `stash`, `rebase`, `cherry-pick`, `revert`) |
 | | `layr mcp` | Native Model Context Protocol stdio JSON-RPC 2.0 server (`layr mcp serve`) |
 
