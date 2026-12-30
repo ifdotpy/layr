@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.23.2](https://github.com/ifdotpy/layr/compare/v2.23.1...v2.23.2) (2026-12-30)
+
+
+### Bug Fixes
+
+* **core,cli:** point legacy layout migration guidance to exact v2.23.0 binary ([282bbd3](https://github.com/ifdotpy/layr/commit/282bbd30d940d1fe2cd5f644ccd79a8d3dfbce49))
+* **core:** point legacy layout migration guidance to exact v2.23.0 binary ([#592](https://github.com/ifdotpy/layr/issues/592)) ([282bbd3](https://github.com/ifdotpy/layr/commit/282bbd30d940d1fe2cd5f644ccd79a8d3dfbce49))
+
 ## [2.23.1](https://github.com/ifdotpy/layr/compare/v2.23.0...v2.23.1) (2026-12-30)
 
 
