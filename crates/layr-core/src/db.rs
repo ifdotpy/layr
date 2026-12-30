@@ -410,12 +410,12 @@ impl ProjectDb {
             && let Some(pdir) = path.parent()
         {
             if !crate::Repo::has_valid_common_git_dir(pdir) {
-                " and legacy per-line .git mirrors; open this project once with layr v2.23.x and run `layr sys migrate-git --apply` before upgrading"
+                " and legacy per-line .git mirrors; migrate once with layr v2.23.0: `layr sys update --version v2.23.0 --target /tmp/layr-2.23.0 && /tmp/layr-2.23.0 sys migrate-git --apply && rm /tmp/layr-2.23.0`"
             } else {
-                "; open this project once with layr v2.23.x to migrate before upgrading"
+                "; open this project once with layr v2.23.0 (`layr sys update --version v2.23.0 --target /tmp/layr-2.23.0 && /tmp/layr-2.23.0 status && rm /tmp/layr-2.23.0`) before upgrading"
             }
         } else {
-            "; run layr v2.23.x once to migrate before upgrading"
+            "; run layr v2.23.0 once (`layr sys update --version v2.23.0 --target /tmp/layr-2.23.0 && /tmp/layr-2.23.0 sys doctor && rm /tmp/layr-2.23.0`) to migrate before upgrading"
         };
         LegacySchemaError(format!(
             "database {} uses legacy schema version {ver} (< {CURRENT_SCHEMA_VERSION}){tail}",
@@ -1097,7 +1097,7 @@ mod tests {
             let err = if existing { ProjectDb::open_existing(&path) } else { ProjectDb::open(&path) }
                 .expect_err("pre-v23 schema must fail closed");
             let msg = format!("{err:#}");
-            assert!(msg.contains("legacy schema version") && msg.contains("v2.23.x"), "{msg}");
+            assert!(msg.contains("legacy schema version") && msg.contains("v2.23.0") && !msg.contains("v2.23.x"), "{msg}");
             assert!(ProjectDb::is_legacy_schema_err(&err), "must be typed LegacySchemaError");
             assert!(
                 !dir.join("meta.sqlite-wal").exists() && !dir.join("meta.sqlite-shm").exists(),

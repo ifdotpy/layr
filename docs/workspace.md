@@ -466,8 +466,13 @@ LayrFS exposes a managed symlink to the registration.
 Legacy per-line `.git` mirrors and pre-v23 SQLite schemas are retired: Layr
 fails closed with migration instructions rather than silently modifying an
 unmigrated project. Use `layr sys doctor` to inspect store and schema status;
-to upgrade an unmigrated project, open it once with `layr v2.23.x` and run
-`layr sys migrate-git --apply`, then switch back to this release.
+to upgrade an unmigrated project without downgrading your installed `layr`, run:
+
+```sh
+layr sys update --version v2.23.0 --target /tmp/layr-2.23.0 \
+  && /tmp/layr-2.23.0 sys migrate-git --apply \
+  && rm /tmp/layr-2.23.0
+```
 
 Scripts that
 resolve the checkout root should use `git rev-parse --show-toplevel` rather
