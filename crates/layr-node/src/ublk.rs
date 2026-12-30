@@ -135,7 +135,6 @@ pub const UBLK_ATTR_READ_ONLY: u32 = 1 << 0;
 pub const UBLK_ATTR_VOLATILE_CACHE: u32 = 1 << 2;
 
 pub const UBLK_IO_RES_OK: i32 = 0;
-pub const UBLK_IO_RES_ABORT: i32 = -libc::ENODEV;
 pub const UBLKSRV_CMD_BUF_OFFSET: u64 = 0;
 
 /// Control command payload passed in `io_uring_sqe::cmd` to `/dev/ublk-control` (32 bytes).

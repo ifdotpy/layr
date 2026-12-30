@@ -739,11 +739,6 @@ impl Repo {
         Ok(())
     }
 
-    pub fn check_line_clean_for_delete(&self, name: &str) -> Result<()> {
-        let _ws_lock = self.lock_line_workspace(name)?;
-        self.check_line_clean_for_delete_unlocked(name)
-    }
-
     /// Linux mounts each line separately. An attached LayrFS line lives on
     /// a shared FSKit volume, so check the line-specific Git link instead.
     pub fn vfs_offline(&self, line: &LineRecord) -> bool {

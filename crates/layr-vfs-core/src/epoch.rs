@@ -128,10 +128,6 @@ impl EpochManager {
         Ok(mgr)
     }
 
-    pub fn epochs_dir(&self) -> &Path {
-        &self.epochs_dir
-    }
-
     #[inline]
     pub fn active_epoch(&self) -> u64 {
         self.active_epoch

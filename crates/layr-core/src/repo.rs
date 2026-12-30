@@ -2215,20 +2215,6 @@ impl Repo {
     // Working-Copy Scanning, Status, Overlap Radar, Diff, Commit (ADR-0003/0004)
     // -------------------------------------------------------------------------
 
-    /// Scan current workspace files partitioned by their owning `Layer` (respecting `.gitignore`).
-    pub fn scan_line_workspace(&self, line: &LineRecord) -> Result<BTreeMap<String, BTreeMap<String, FlatFile>>> {
-        let layers = self.effective_layers_for_line(Path::new(&line.path))?;
-        let mut by_layer: BTreeMap<String, BTreeMap<String, FlatFile>> = layers
-            .iter()
-            .map(|l| (l.name.clone(), BTreeMap::new()))
-            .collect();
-        self.walk_workspace(line, &layers, &[], None, None, |rel, owner, path, meta| {
-            by_layer.entry(owner).or_default().insert(rel, FlatFile::read(path, meta)?);
-            Ok(())
-        })?;
-        Ok(by_layer)
-    }
-
     pub fn status(&self, line_name: &str) -> Result<StatusReport> {
         self.status_with_options(line_name, true, |_| None, None)
     }
@@ -2263,22 +2249,6 @@ impl Repo {
         };
         self.fill_line_status(&mut status, all_overlaps, live)?;
         Ok(status)
-    }
-
-    pub fn diff(&self, line_name: &str, layer_filter: Option<&str>) -> Result<String> {
-        self.diff_paths(line_name, layer_filter, &[])
-    }
-
-    pub fn diff_paths(&self, line_name: &str, layer: Option<&str>, paths: &[String]) -> Result<String> {
-        let mut diff = Diff::default().summaries(false, false);
-        self.collect_diff(line_name, layer, paths, None, &mut diff)?;
-        Ok(diff.patch)
-    }
-
-    pub fn collect_diff(&self, line_name: &str, layer: Option<&str>, paths: &[String],
-                        pair: Option<(&str, &str)>, diff: &mut Diff) -> Result<()> {
-        let (base, target) = pair.unzip();
-        self.collect_diff_between(line_name, layer, paths, base, target, diff)
     }
 
     /// Without a target commit compare the selected base (default HEAD) to disk.
@@ -3358,10 +3328,6 @@ impl Repo {
         })
     }
 
-    pub fn cherry_pick(&self, line_name: &str, rev: &str) -> Result<MergeResult> {
-        self.cherry_pick_with(line_name, rev, false)
-    }
-
     /// With `stop_on_conflicts`, new conflicts return [`crate::ConflictStop`] and change nothing.
     pub fn cherry_pick_with(&self, line_name: &str, rev: &str, stop_on_conflicts: bool) -> Result<MergeResult> {
         let pick_oid = self.resolve_exact_rev(Some(line_name), "main", rev)?;
@@ -4100,9 +4066,7 @@ impl Repo {
     }
 
     /// Atomically undo the latest operation from `op_log` (restoring refs + lines + workspaces).
-    pub fn undo(&self) -> Result<OpLogEntry> { self.undo_expected(None) }
-
-    pub fn undo_expected(&self, expected_op_id: Option<&str>) -> Result<OpLogEntry> { self.undo_expected_for_line(None, expected_op_id) }
+    pub fn undo(&self) -> Result<OpLogEntry> { self.undo_expected_for_line(None, None) }
 
     fn read_latest_op_row(conn: &rusqlite::Connection) -> Result<Option<(i64, String, String, String, String, String, i64)>> {
         Ok(conn.query_row("SELECT seq, op_id, kind, summary, before_json, after_json, created_at FROM op_log ORDER BY seq DESC LIMIT 1", [],
@@ -4443,12 +4407,6 @@ impl Repo {
     // Git Remote Sync (`git://`, strictly Layer("main") ONLY!)
     // -------------------------------------------------------------------------
 
-    pub fn push_to_git_remote(&self, remote_url: &str, branch: &str) -> Result<GitOid> { self.push_to_git_remote_with_lease(remote_url, branch, None) }
-
-    pub fn push_to_git_remote_with_lease(&self, remote_url: &str, branch: &str, expected_old_oid: Option<&GitOid>) -> Result<GitOid> {
-        self.push_layer_to_git_remote_with_lease(crate::layer::MAIN_LAYER, remote_url, branch, expected_old_oid)
-    }
-
     pub(crate) fn run_git_stdout(flag: &str, dir: &Path, args: &[&str]) -> Result<String> {
         let mut cmd = crate::git::clean_git_cmd();
         if dir.is_dir() { cmd.current_dir(dir).arg(flag).arg("."); } else { cmd.arg(flag).arg(dir); }
@@ -4524,11 +4482,6 @@ impl Repo {
         if !names.is_empty() { self.mirror_refs_in_lines(&names, &[]); }
         local?;
         Ok(result)
-    }
-
-    /// Fetch `branch` from a Git remote, recording `refs/remotes/<remote>/<branch>` and fast-forwarding local branch only.
-    pub fn fetch_from_git_remote_named(&self, remote_name: Option<&str>, remote_url: &str, branch: &str) -> Result<GitOid> {
-        self.fetch_from_git_remote_stats(remote_name, remote_url, branch).map(|(tip, _, _)| tip)
     }
 
     /// Fetch `branch` from a Git remote, returning `(tip, imported_git_objects, indexed_commits)`.
@@ -4647,8 +4600,6 @@ impl Repo {
         Ok((layer, tip_hex))
     }
 
-    pub fn push_layer_to_git_remote(&self, layer_name: &str, remote_url: &str, branch: &str) -> Result<GitOid> { self.push_layer_to_git_remote_with_lease(layer_name, remote_url, branch, None) }
-
     pub fn push_layer_to_git_remote_with_lease(&self, layer_name: &str, remote_url: &str, branch: &str, expected_old_oid: Option<&GitOid>) -> Result<GitOid> {
         let is_main = layer_name == crate::layer::MAIN_LAYER;
         if !is_main && !self.layer_uses_git_objects(layer_name) { bail!("layer '{layer_name}' is not git-backed (visibility must be 'git' or 'public')"); }
@@ -4668,13 +4619,7 @@ impl Repo {
 
     pub fn fetch_layer_from_git_remote(&self, layer_name: &str, remote_url: &str, branch: &str) -> Result<GitOid> { self.fetch_git_layer_inner(layer_name, None, remote_url, branch, true).map(|(tip, _, _)| tip) }
 
-    pub fn index_git_commits(&self, oids: &[GitOid]) -> Result<usize> { self.index_git_commits_for_layer(crate::layer::MAIN_LAYER, oids) }
-
-    /// Index a batch of canonical Git commit objects from `self.pool` into SQLite under
-    /// `layer_name` (`main` or any `visibility = "git"` stacked access layer).
-    pub fn index_git_commits_for_layer(&self, layer_name: &str, oids: &[GitOid]) -> Result<usize> {
-        self.index_git_history(layer_name, oids, false)
-    }
+    pub fn index_git_commits(&self, oids: &[GitOid]) -> Result<usize> { self.index_git_history(crate::layer::MAIN_LAYER, oids, false) }
 
     /// Imports follow the reachable DAG, including gaps under indexed tips. An explicit batch
     /// (e.g. a depth-limited snapshot) only rechecks the requested commits and their conflicts.

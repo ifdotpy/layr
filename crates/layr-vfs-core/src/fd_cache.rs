@@ -212,16 +212,6 @@ pub fn pread_into(file: &File, offset: u64, dst: &mut [std::mem::MaybeUninit<u8>
     Ok(total)
 }
 
-/// Positional read (`pread`) on a cached `File` without mutating file cursor.
-#[cfg(unix)]
-pub fn pread_exact_or_eof(file: &File, offset: u64, size: usize) -> VfsResult<Vec<u8>> {
-    let mut buf = Vec::with_capacity(size);
-    let total = pread_into(file, offset, &mut buf.spare_capacity_mut()[..size])?;
-    // SAFETY: `pread_into` initialized the first `total` bytes of `buf`'s spare capacity.
-    unsafe { buf.set_len(total); }
-    Ok(buf)
-}
-
 /// Positional write (`pwrite`) on a cached `File` without mutating file cursor. Like `pwrite(2)`,
 /// a write that fails after a prefix landed returns that prefix's length, so the caller can account
 /// for the bytes that really changed. It fails only when nothing was written.
@@ -260,7 +250,9 @@ mod tests {
             let mut f = File::create(&p).unwrap();
             writeln!(f, "hello-{i}").unwrap();
             let fd = cache.get_or_open_read_checked(i, &p, cache.inval_gen()).unwrap();
-            let data = pread_exact_or_eof(&fd, 0, 64).unwrap();
+            let mut buf = [std::mem::MaybeUninit::uninit(); 64];
+            let n = pread_into(&fd, 0, &mut buf).unwrap();
+            let data: Vec<u8> = buf[..n].iter().map(|b| unsafe { b.assume_init() }).collect();
             assert_eq!(String::from_utf8(data).unwrap().trim(), format!("hello-{i}"));
         }
 

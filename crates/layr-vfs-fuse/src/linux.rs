@@ -781,11 +781,6 @@ impl FuseHub {
         }
     }
 
-    /// Create a [`FuseHub`] with fresh shared [`TreeCache`] and [`OverlapRegistry`] instances.
-    pub fn with_defaults() -> Self {
-        Self::default()
-    }
-
     /// Process-wide shared immutable [`TreeCache`].
     pub fn tree_cache(&self) -> &Arc<TreeCache> {
         &self.tree_cache
@@ -995,17 +990,9 @@ impl FuseHub {
     fn require_line(&self, name: &str) -> Result<Arc<LineVfs>> {
         self.get_line(name).ok_or_else(|| anyhow!("line '{name}' is not mounted"))
     }
-    /// Query native `git fsmonitor` changes since `token` for mounted line `name` in `O(dirty)`.
-    pub fn fsmonitor_since(&self, name: &str, token: u64) -> Result<(u64, Vec<String>)> {
-        Ok(self.require_line(name)?.fsmonitor_since(token))
-    }
     /// Query native `git fsmonitor` v2 string-token (`"layr:<gen>:<clock>"`) for mounted line `name`.
     pub fn fsmonitor_query_v2(&self, name: &str, token: &str) -> Result<(String, Vec<String>)> {
         Ok(self.require_line(name)?.fsmonitor_query_v2(token))
-    }
-    /// Create a 1-ms stacked checkpoint on mounted line `name`, returning its frozen epoch ID.
-    pub fn checkpoint_line(&self, name: &str, label: &str) -> Result<u64> {
-        self.require_line(name)?.checkpoint(label).map_err(anyhow::Error::from)
     }
 
     /// Roll back mounted line `name` to checkpoint `epoch` and immediately purge Linux kernel
@@ -1565,7 +1552,7 @@ mod tests {
         let priv_root = build_sample_private_layer(&pool, &priv_key);
         let baseline = 1_700_000_000i64;
 
-        let hub = FuseHub::with_defaults();
+        let hub = FuseHub::default();
         let vfs = Arc::new(
             LineVfs::open(LineConfig::new(
                 "read-line",
@@ -1642,7 +1629,7 @@ mod tests {
         let priv_root = build_sample_private_layer(&pool, &priv_key);
         let baseline = 1_700_000_000i64;
 
-        let hub = FuseHub::with_defaults();
+        let hub = FuseHub::default();
         let layers = vec![
             LayerSpec::git("main", main_root, 1_720_000_000),
             LayerSpec::encrypted("private", priv_root, priv_key),
@@ -1678,7 +1665,7 @@ mod tests {
         hub.mount_line("line-b", vfs_b, FuseMountConfig::new(&mnt_b))
             .unwrap();
 
-        let (tok0, _) = hub.fsmonitor_since("line-a", 0).unwrap();
+        let (tok0, _) = hub.get_line("line-a").unwrap().fsmonitor_since(0);
 
         // Unmodified lower files MUST have deterministic mtime <= baseline.
         let readme_meta = fs::metadata(mnt_a.join("README.md")).unwrap();
@@ -1760,7 +1747,7 @@ mod tests {
         assert_eq!(layr_vfs_core::overlap::collect_line_who_else(lines, "README.md").1, ["line-a", "line-b"]);
 
         // fsmonitor_since tracks dirty changes in O(dirty).
-        let (_tok1, changed) = hub.fsmonitor_since("line-a", tok0).unwrap();
+        let (_tok1, changed) = hub.get_line("line-a").unwrap().fsmonitor_since(tok0);
         assert!(changed.contains(&"README.md".to_string()));
         assert!(changed.contains(&"created.txt".to_string()));
 
@@ -1784,7 +1771,7 @@ mod tests {
             return;
         }
         let dir = tmp_dir("partial");
-        let hub = FuseHub::with_defaults();
+        let hub = FuseHub::default();
         let pool = ObjectPool::open(dir.join("objects")).unwrap();
         let vfs = Arc::new(LineVfs::open(LineConfig::new("x", dir.join("state"), pool, hub.tree_cache().clone(), vec![], 1_700_000_000)).unwrap());
         let mnt = dir.join("mnt");
@@ -1898,7 +1885,7 @@ mod tests {
         }
         for size in [0, 1] {
             let dir = tmp_dir("shrink");
-            let hub = FuseHub::with_defaults();
+            let hub = FuseHub::default();
             let pool = ObjectPool::open(dir.join("objects")).unwrap();
             let open = || Arc::new(LineVfs::open(LineConfig::new("x", dir.join("state"), pool.clone(), hub.tree_cache().clone(), vec![], 1_700_000_000)).unwrap());
             let vfs = open();
@@ -1976,7 +1963,7 @@ mod tests {
             )
             .unwrap();
 
-        let hub = FuseHub::with_defaults();
+        let hub = FuseHub::default();
         let vfs = Arc::new(
             LineVfs::open(LineConfig::new(
                 "rmrf-line",
@@ -2063,7 +2050,7 @@ mod tests {
             )
             .unwrap();
 
-        let hub = FuseHub::with_defaults();
+        let hub = FuseHub::default();
         let vfs = Arc::new(
             LineVfs::open(LineConfig::new(
                 "inval-line",
@@ -2096,7 +2083,7 @@ mod tests {
         );
 
         // 3. Checkpoint!
-        let cp0 = hub.checkpoint_line("inval-line", "before-overwrite").unwrap();
+        let cp0 = hub.get_line("inval-line").unwrap().checkpoint("before-overwrite").unwrap();
 
         // 4. Overwrite, read (polluting kernel page cache), then unlink + create junk.
         fs::write(&readme, b"CORRUPTED AFTER CHECKPOINT\n").unwrap();
@@ -2159,7 +2146,7 @@ mod tests {
             deny_write: vec!["crates/foo/secret.key".into()],
         };
 
-        let hub = FuseHub::with_defaults();
+        let hub = FuseHub::default();
         let vfs = Arc::new(
             LineVfs::open(
                 LineConfig::new(
@@ -2238,7 +2225,7 @@ mod tests {
         let dir = tmp_dir("busy-unmount");
         let pool = ObjectPool::open(dir.join("objects")).unwrap();
         let root_tree = build_sample_git_main(&pool);
-        let hub = FuseHub::with_defaults();
+        let hub = FuseHub::default();
         let mnt = dir.join("mnt/busy");
         let cfg = LineConfig::new(
             "busy-line",

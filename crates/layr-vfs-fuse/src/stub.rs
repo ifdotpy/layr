@@ -34,11 +34,6 @@ impl FuseHub {
         Self { tree_cache, overlap_registry }
     }
 
-    /// Create a hub with fresh shared [`TreeCache`] and [`OverlapRegistry`] instances.
-    pub fn with_defaults() -> Self {
-        Self::default()
-    }
-
     pub fn tree_cache(&self) -> &Arc<TreeCache> {
         &self.tree_cache
     }
@@ -80,15 +75,7 @@ impl FuseHub {
         None
     }
 
-    pub fn fsmonitor_since(&self, _name: &str, _token: u64) -> Result<(u64, Vec<String>)> {
-        Err(anyhow!(UNSUPPORTED_MSG))
-    }
-
     pub fn fsmonitor_query_v2(&self, _name: &str, _token: &str) -> Result<(String, Vec<String>)> {
-        Err(anyhow!(UNSUPPORTED_MSG))
-    }
-
-    pub fn checkpoint_line(&self, _name: &str, _label: &str) -> Result<u64> {
         Err(anyhow!(UNSUPPORTED_MSG))
     }
 

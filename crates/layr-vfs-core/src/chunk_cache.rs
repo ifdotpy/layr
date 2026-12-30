@@ -206,8 +206,6 @@ impl ChunkCache {
     }
 
     #[inline]
-    pub fn max_bytes(&self) -> usize { self.max_bytes }
-    #[inline]
     pub fn is_enabled(&self) -> bool { self.max_bytes > 0 }
     #[inline]
     pub fn hits(&self) -> u64 { self.hits.load(Ordering::Relaxed) }
@@ -215,8 +213,6 @@ impl ChunkCache {
     pub fn misses(&self) -> u64 { self.misses.load(Ordering::Relaxed) }
     #[inline]
     pub fn evictions(&self) -> u64 { self.evictions.load(Ordering::Relaxed) }
-    #[inline]
-    pub fn bytes_used(&self) -> usize { self.bytes_used.load(Ordering::Relaxed) }
 
     /// Whether `key` is cached, without counting a hit or promoting it.
     pub fn contains_key(&self, key: &ChunkCacheKey) -> bool {
@@ -281,17 +277,6 @@ impl ChunkCache {
         Ok(loaded)
     }
 
-    /// Drop all cached entries and reset `bytes_used` to `0`.
-    pub fn clear(&self) {
-        let drained = {
-            let mut g = self.inner.lock().unwrap();
-            g.used_bytes = 0;
-            self.bytes_used.store(0, Ordering::Relaxed);
-            g.lru.drain_values()
-        };
-        drop(drained);
-    }
-
     /// Return a consistent snapshot of cache statistics.
     pub fn stats(&self) -> ChunkCacheStats {
         let g = self.inner.lock().unwrap();
@@ -322,7 +307,7 @@ mod tests {
         // Single blob > max_bytes / 2 (128 KiB) must be skipped cleanly.
         let oversized = Arc::new(vec![0xFFu8; 160 * 1024]);
         cache.insert(ChunkCacheKey::Blob(oid(99)), oversized);
-        assert_eq!(cache.bytes_used(), 0);
+        assert_eq!(cache.stats().bytes_used, 0);
         assert!(cache.get(&ChunkCacheKey::Blob(oid(99))).is_none());
 
         // Insert 3 blobs of 96 KiB each (total 288 KiB > 256 KiB budget):
@@ -334,7 +319,7 @@ mod tests {
 
         cache.insert(ChunkCacheKey::Blob(oid(1)), b1);
         cache.insert(ChunkCacheKey::Blob(oid(2)), b2);
-        assert_eq!(cache.bytes_used(), 192 * 1024);
+        assert_eq!(cache.stats().bytes_used, 192 * 1024);
 
         // Touch blob 1 -> MRU is now [2 (oldest), 1 (newest)].
         let hit1 = cache.get(&ChunkCacheKey::Blob(oid(1))).unwrap();

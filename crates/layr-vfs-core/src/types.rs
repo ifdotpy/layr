@@ -292,20 +292,6 @@ impl WritePolicy {
                 .collect(),
         }
     }
-
-    /// Check whether writing/modifying/creating/removing `rel_path` is permitted.
-    pub fn is_write_allowed(&self, rel_path: &str) -> bool {
-        self.compile().is_write_allowed(rel_path)
-    }
-
-    /// Check whether creating directory `rel_path` via `mkdir` is permitted.
-    ///
-    /// Allows creating intermediate parent directories of any `allow_write` glob
-    /// (for example, `mkdir("crates")` when `allow_write = ["crates/foo/**"]`), while
-    /// still respecting `read_only` and `deny_write`.
-    pub fn is_mkdir_allowed(&self, rel_path: &str) -> bool {
-        self.compile().is_mkdir_allowed(rel_path)
-    }
 }
 
 /// Pre-compiled glob matcher for [`WritePolicy`] so hot-path VFS operations avoid

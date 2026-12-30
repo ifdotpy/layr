@@ -308,7 +308,7 @@ mod tests {
         // Push to a real bare Git repository and verify 100% SHA parity & ZERO private leakage!
         let bare = tmp_home("bare-git");
         assert!(Command::new("git").args(["init", "--bare", bare.to_str().unwrap()]).status().unwrap().success());
-        let pushed_oid = repo.push_to_git_remote(bare.to_str().unwrap(), "main").unwrap();
+        let pushed_oid = repo.push_layer_to_git_remote_with_lease(MAIN_LAYER, bare.to_str().unwrap(), "main", None).unwrap();
         assert_eq!(pushed_oid.to_hex(), pub_commits[0].oid);
 
         let ls_tree = Command::new("git")
@@ -654,7 +654,7 @@ mod tests {
         let m0 = snap_msg(&repo, "main", "M0")[0].clone();
 
         // Push M0 to bare git remote.
-        repo.push_to_git_remote(bare.to_str().unwrap(), "main").unwrap();
+        repo.push_layer_to_git_remote_with_lease(MAIN_LAYER, bare.to_str().unwrap(), "main", None).unwrap();
 
         // Advance main to M1 and M2 locally (ahead of remote!).
         fs::write(main_dir.join("a.txt"), "m1\n").unwrap();
@@ -663,8 +663,8 @@ mod tests {
         let m2 = snap_msg(&repo, "main", "M2")[0].clone();
 
         // Defect #3: fetch from git remote MUST NOT rewind local refs/heads/main when local is ahead!
-        let fetched_tip = repo
-            .fetch_from_git_remote_named(Some("github"), bare.to_str().unwrap(), "main")
+        let (fetched_tip, _, _) = repo
+            .fetch_from_git_remote_stats(Some("github"), bare.to_str().unwrap(), "main")
             .unwrap();
         assert_eq!(fetched_tip.to_hex(), m0.oid);
         assert_eq!(
@@ -1257,10 +1257,10 @@ mod tests {
         assert_eq!(asset_c[0].on_base.unwrap().to_hex(), pub_c[0].oid);
         assert_eq!(repo.get_commit(&asset_c[0].oid).unwrap().unwrap().message, "add hero glb");
 
-        // Strict zero-leak: push_to_git_remote NEVER leaks assets, and push_layer_to_git_remote rejects asset layers
-        repo.push_to_git_remote(bare.to_str().unwrap(), "main").unwrap();
+        // Strict zero-leak: push_layer_to_git_remote_with_lease NEVER leaks assets, and rejects asset layers
+        repo.push_layer_to_git_remote_with_lease(MAIN_LAYER, bare.to_str().unwrap(), "main", None).unwrap();
         assert!(repo
-            .push_layer_to_git_remote("assets", bare.to_str().unwrap(), "main")
+            .push_layer_to_git_remote_with_lease("assets", bare.to_str().unwrap(), "main", None)
             .is_err());
         let ls_tree = Command::new("git")
             .arg("--git-dir")
@@ -1534,7 +1534,9 @@ url = "git://example.com/repo.git"
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(main_dir.join("a.txt"), fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let d = repo.diff_paths("main", Some("main"), &[]).unwrap();
+        let mut diff = crate::conflict::Diff::default().summaries(false, false);
+        repo.collect_diff_between("main", Some("main"), &[], None, None, &mut diff).unwrap();
+        let d = diff.patch;
         assert!(d.contains("empty.txt"), "empty file addition missing from diff: {d}");
         #[cfg(unix)]
         assert!(d.contains("a.txt"), "chmod-only change missing from diff: {d}");
@@ -1676,7 +1678,7 @@ url = "git://example.com/repo.git"
         let m_v8 = repo.merge("v8-b", &va_c).unwrap();
         assert!(m_v8.has_conflicts, "migrated v8 structural conflict must stay conflicted on merge");
         let cp_line = repo.line_new("v8-cp", Some(&c2[0].oid), None).unwrap();
-        let cp_res = repo.cherry_pick(&cp_line.name, &va_c).unwrap();
+        let cp_res = repo.cherry_pick_with(&cp_line.name, &va_c, false).unwrap();
         assert!(cp_res.has_conflicts, "cherry-pick of structurally conflicted commit must stay conflicted");
 
         // 7d. Rebase of conflicted commit followed by its resolution clears has_conflicts!
@@ -1955,7 +1957,7 @@ url = "git://example.com/repo.git"
         fs::write(cp_dir.join(".gitignore"), "lag2.txt\n").unwrap();
         let cp_head = snap_msg(&repo, "cp-ig", "ignore lag2")[0].oid.clone();
         fs::write(cp_dir.join("lag2.txt"), "local-secret-ignored\n").unwrap();
-        assert!(repo.cherry_pick("cp-ig", &lag2).is_err(), "cherry-pick must refuse colliding ignored file");
+        assert!(repo.cherry_pick_with("cp-ig", &lag2, false).is_err(), "cherry-pick must refuse colliding ignored file");
         assert_eq!(repo.get_line("cp-ig").unwrap().unwrap().layer_heads["main"], cp_head, "failed cherry-pick must not advance branch");
 
         // 12c. Multi-segment wildcard & brace alternation under ignored dirs + single-line block-with-semicolon Rust conflict!
@@ -2412,7 +2414,7 @@ url = "git://example.com/repo.git"
         let nat19 = String::from_utf8_lossy(&std::process::Command::new("git").arg("-C").arg(dev19_dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout).trim().to_string();
         assert!(std::process::Command::new("git").arg("-C").arg(dev19_dir).args(["update-ref", "refs/worktree/native-only", &nat19]).status().unwrap().success());
         assert!(std::process::Command::new("git").arg("-C").arg(dev19_dir).args(["checkout", "-q", "r19-dev"]).status().unwrap().success());
-        assert!(r18.check_line_clean_for_delete("r19-dev").is_err(), "unforced close must protect private native-only Git ref");
+        assert!(r18.line_delete("r19-dev", false).is_err(), "unforced close must protect private native-only Git ref");
         // Round 20 regressions:
         // (a) encrypted layer priority beats alphabetically earlier git layer even for future paths,
         //     and overlapping git layer declaration under an existing encrypted layer is refused!
@@ -2478,7 +2480,7 @@ url = "git://example.com/repo.git"
         assert!(r18.list_native_only_refs(None).unwrap().iter().any(|r| r.name == "refs/tags/v1-ann"));
         assert!(std::process::Command::new("git").arg("-C").arg(tag_dir)
             .args(["update-ref", "refs/worktree/v1-ann", &ann_oid]).status().unwrap().success());
-        assert!(r18.check_line_clean_for_delete("r21-atag").is_err(), "unforced close must protect private annotated native tag ref");
+        assert!(r18.line_delete("r21-atag", false).is_err(), "unforced close must protect private annotated native tag ref");
 
         // (4) Legacy v2.6.4 global `refs/stash/<id>` fallback works on `stash_pop(..., None)`
         let sp_l = r18.line_new("r21-spop", None, None).unwrap();
@@ -4260,7 +4262,7 @@ url = "git://example.com/repo.git"
         assert!(crate::git::clean_git_cmd().args(["init", "--bare", "-b", "main"]).arg(&bare).status().unwrap().success());
         let url = format!("file://{}", bare.display());
         let base_oid = repo.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid;
-        repo.push_to_git_remote_with_lease(&url, "main", None).unwrap();
+        repo.push_layer_to_git_remote_with_lease(MAIN_LAYER, &url, "main", None).unwrap();
 
         let ext = tmp_home("stress-p2-ext");
         assert!(crate::git::clean_git_cmd().args(["clone", &url]).arg(&ext).status().unwrap().success());
@@ -4292,7 +4294,7 @@ url = "git://example.com/repo.git"
         let bare2 = tmp_home("stress-p2-bare-behind");
         assert!(crate::git::clean_git_cmd().args(["init", "--bare", "-b", "main"]).arg(&bare2).status().unwrap().success());
         let url2 = format!("file://{}", bare2.display());
-        repo.push_to_git_remote_with_lease(&url2, "main", None).unwrap();
+        repo.push_layer_to_git_remote_with_lease(MAIN_LAYER, &url2, "main", None).unwrap();
         snap_msg(&repo, "main", "commit layr.toml with sec locally");
         let ahead_oid = repo.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid;
         repo.fetch_from_git_remote_stats(Some("origin"), &url2, "main").unwrap();

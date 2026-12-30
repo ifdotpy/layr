@@ -93,12 +93,6 @@ pub fn inc(c: Cost) {
     add(c, 1);
 }
 
-pub fn reset() {
-    for slot in &COUNTERS {
-        slot.store(0, Ordering::Relaxed);
-    }
-}
-
 /// Deterministic snapshot of all non-zero cost counters.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CostSnapshot(pub BTreeMap<Cost, u64>);
