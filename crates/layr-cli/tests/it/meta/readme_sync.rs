@@ -27,11 +27,7 @@ fn it_root() -> PathBuf {
 
 fn repo_root() -> PathBuf {
     // crates/layr-cli -> crates -> repo root
-    manifest_dir()
-        .ancestors()
-        .nth(2)
-        .expect("repo root")
-        .to_path_buf()
+    manifest_dir().ancestors().nth(2).expect("repo root").to_path_buf()
 }
 
 struct BackendsArgs {
@@ -45,15 +41,11 @@ impl Parse for BackendsArgs {
         let _comma1: Token![,] = input.parse()?;
         let content;
         syn::bracketed!(content in input);
-        let list: Punctuated<Ident, Token![,]> =
-            content.parse_terminated(Ident::parse, Token![,])?;
+        let list: Punctuated<Ident, Token![,]> = content.parse_terminated(Ident::parse, Token![,])?;
         let _comma2: Token![,] = input.parse()?;
         let _runner: syn::Path = input.parse()?;
         let _trailing: Option<Token![,]> = input.parse()?;
-        Ok(Self {
-            prefix,
-            backends: list.into_iter().collect(),
-        })
+        Ok(Self { prefix, backends: list.into_iter().collect() })
     }
 }
 
@@ -104,40 +96,21 @@ impl<'ast> Visit<'ast> for TestCollector {
     fn visit_item_fn(&mut self, node: &'ast ItemFn) {
         if has_test_attr(&node.attrs) {
             let name = node.sig.ident.to_string();
-            let description = first_doc_line(&node.attrs)
-                .unwrap_or_else(|| name.replace('_', " "))
-                .replace('|', "\\|");
-            self.tests.push(DiscoveredTest {
-                module: self.module.clone(),
-                name,
-                description,
-            });
+            let description = first_doc_line(&node.attrs).unwrap_or_else(|| name.replace('_', " ")).replace('|', "\\|");
+            self.tests.push(DiscoveredTest { module: self.module.clone(), name, description });
         }
         visit::visit_item_fn(self, node);
     }
 
     fn visit_item_macro(&mut self, node: &'ast ItemMacro) {
-        let is_backends = node
-            .mac
-            .path
-            .segments
-            .last()
-            .is_some_and(|s| s.ident == "backends");
-        if is_backends
-            && let Ok(parsed) = syn::parse2::<BackendsArgs>(node.mac.tokens.clone())
-        {
+        let is_backends = node.mac.path.segments.last().is_some_and(|s| s.ident == "backends");
+        if is_backends && let Ok(parsed) = syn::parse2::<BackendsArgs>(node.mac.tokens.clone()) {
             let doc = first_doc_line(&node.attrs);
             for b in parsed.backends {
                 let name = format!("{}::{}", parsed.prefix, b);
-                let description = doc
-                    .clone()
-                    .unwrap_or_else(|| format!("{} {}", parsed.prefix, b).replace('_', " "))
-                    .replace('|', "\\|");
-                self.tests.push(DiscoveredTest {
-                    module: self.module.clone(),
-                    name,
-                    description,
-                });
+                let description =
+                    doc.clone().unwrap_or_else(|| format!("{} {}", parsed.prefix, b).replace('_', " ")).replace('|', "\\|");
+                self.tests.push(DiscoveredTest { module: self.module.clone(), name, description });
             }
         }
         visit::visit_item_macro(self, node);
@@ -146,10 +119,7 @@ impl<'ast> Visit<'ast> for TestCollector {
 
 fn discover_tests_in_area(area_dir: &Path) -> Vec<DiscoveredTest> {
     let mut out = Vec::new();
-    let mut entries: Vec<PathBuf> = fs::read_dir(area_dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect();
+    let mut entries: Vec<PathBuf> = fs::read_dir(area_dir).unwrap().map(|e| e.unwrap().path()).collect();
     entries.sort();
 
     for path in entries {
@@ -157,19 +127,14 @@ fn discover_tests_in_area(area_dir: &Path) -> Vec<DiscoveredTest> {
         if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
             let module = path.file_stem().unwrap().to_string_lossy().into_owned();
             let src = fs::read_to_string(&path).unwrap();
-            let parsed = syn::parse_file(&src)
-                .unwrap_or_else(|e| panic!("syn parse failed for {}: {e}", path.display()));
+            let parsed = syn::parse_file(&src).unwrap_or_else(|e| panic!("syn parse failed for {}: {e}", path.display()));
             let mut collector = TestCollector { module, tests: Vec::new() };
             collector.visit_file(&parsed);
             out.extend(collector.tests);
         } else if meta.is_dir() && path.join("mod.rs").is_file() {
             let sub_mod = path.file_name().unwrap().to_string_lossy().into_owned();
             for mut t in discover_tests_in_area(&path) {
-                t.module = if t.module == "mod" {
-                    sub_mod.clone()
-                } else {
-                    format!("{sub_mod}::{}", t.module)
-                };
+                t.module = if t.module == "mod" { sub_mod.clone() } else { format!("{sub_mod}::{}", t.module) };
                 out.push(t);
             }
         }
@@ -225,13 +190,9 @@ fn scenario_readmes_tables_and_code_links_stay_in_sync() {
     let repo = repo_root();
     let scenarios = root.join("scenarios");
 
-    let top_readme = fs::read_to_string(root.join("README.md"))
-        .expect("tests/it/README.md must exist");
+    let top_readme = fs::read_to_string(root.join("README.md")).expect("tests/it/README.md must exist");
     for pillar in PILLARS {
-        assert!(
-            top_readme.contains(pillar),
-            "tests/it/README.md must mention pillar '{pillar}'"
-        );
+        assert!(top_readme.contains(pillar), "tests/it/README.md must mention pillar '{pillar}'");
     }
 
     let mut errors = Vec::new();
@@ -262,32 +223,21 @@ fn scenario_readmes_tables_and_code_links_stay_in_sync() {
             let canon_repo = fs::canonicalize(&repo).unwrap_or_else(|_| repo.clone());
             for rel in extract_code_section_paths(&raw) {
                 if rel.split('/').any(|seg| seg == "..") {
-                    errors.push(format!(
-                        "{}: `## Code` path `{rel}` must not use `..` traversal",
-                        readme_path.display()
-                    ));
+                    errors.push(format!("{}: `## Code` path `{rel}` must not use `..` traversal", readme_path.display()));
                     continue;
                 }
                 let target = repo.join(&rel);
                 match fs::canonicalize(&target) {
                     Ok(canon) if canon.starts_with(&canon_repo) => {}
-                    Ok(_) => errors.push(format!(
-                        "{}: `## Code` path `{rel}` escapes repository root",
-                        readme_path.display()
-                    )),
-                    Err(_) => errors.push(format!(
-                        "{}: `## Code` references missing path `{rel}`",
-                        readme_path.display()
-                    )),
+                    Ok(_) => errors.push(format!("{}: `## Code` path `{rel}` escapes repository root", readme_path.display())),
+                    Err(_) => errors.push(format!("{}: `## Code` references missing path `{rel}`", readme_path.display())),
                 }
             }
 
             // 2. Validate or update `<!-- tests:begin -->` .. `<!-- tests:end -->` table (exactly one pair).
             if raw.matches(BEGIN_MARKER).count() != 1 || raw.matches(END_MARKER).count() != 1 {
-                errors.push(format!(
-                    "{}: must contain exactly one `{BEGIN_MARKER}` and one `{END_MARKER}`",
-                    readme_path.display()
-                ));
+                errors
+                    .push(format!("{}: must contain exactly one `{BEGIN_MARKER}` and one `{END_MARKER}`", readme_path.display()));
                 continue;
             }
             let begin_idx = raw.find(BEGIN_MARKER).unwrap();
@@ -308,8 +258,7 @@ fn scenario_readmes_tables_and_code_links_stay_in_sync() {
                     updated.push_str(&raw[..after_begin]);
                     updated.push_str(&expected_inner);
                     updated.push_str(&raw[end_idx..]);
-                    atomic_write_text(&readme_path, &updated)
-                        .unwrap_or_else(|e| panic!("write {}: {e}", readme_path.display()));
+                    atomic_write_text(&readme_path, &updated).unwrap_or_else(|e| panic!("write {}: {e}", readme_path.display()));
                 } else {
                     errors.push(format!(
                         "{}: test table out of sync with AST-discovered tests (run with UPDATE_EXPECT=1)",
@@ -320,11 +269,7 @@ fn scenario_readmes_tables_and_code_links_stay_in_sync() {
         }
     }
 
-    assert!(
-        errors.is_empty(),
-        "README sync check failed:\n  - {}",
-        errors.join("\n  - ")
-    );
+    assert!(errors.is_empty(), "README sync check failed:\n  - {}", errors.join("\n  - "));
 }
 
 #[test]
@@ -341,11 +286,7 @@ fn syn_discovers_backends_macro_and_normal_tests() {
     let parsed = syn::parse_file(src).unwrap();
     let mut c = TestCollector { module: "demo".into(), tests: Vec::new() };
     c.visit_file(&parsed);
-    let names: Vec<(&str, &str)> = c
-        .tests
-        .iter()
-        .map(|t| (t.name.as_str(), t.description.as_str()))
-        .collect();
+    let names: Vec<(&str, &str)> = c.tests.iter().map(|t| (t.name.as_str(), t.description.as_str())).collect();
     assert_eq!(
         names,
         vec![

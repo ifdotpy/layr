@@ -21,16 +21,9 @@ fn run_clean_status_contract(backend: Backend) {
     sb.layr(layr_bin(), Some(&main_dir), ["snap", "-m", "seed"]).ok().unwrap();
 
     // Canonical DTO roundtrip check against `layr_api::StatusReport`.
-    let report: StatusReport = sb
-        .layr(layr_bin(), Some(&main_dir), ["status", "--json"])
-        .json()
-        .unwrap();
+    let report: StatusReport = sb.layr(layr_bin(), Some(&main_dir), ["status", "--json"]).json().unwrap();
     assert_eq!(report.line, "main");
     assert!(report.changes_by_layer.is_empty());
 }
 
-layr_testkit::backends!(
-    clean_status_strict_json_contract,
-    [plain, btrfs, overlayfs, fuse, apfs],
-    run_clean_status_contract
-);
+layr_testkit::backends!(clean_status_strict_json_contract, [plain, btrfs, overlayfs, fuse, apfs], run_clean_status_contract);

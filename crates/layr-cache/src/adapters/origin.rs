@@ -1,7 +1,7 @@
 //! Build evidence: what a save must show, and the sidecar that carries it in a saved tree and a
 //! live directory.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::{adapter_for_name, PlatformKey};
+use super::{PlatformKey, adapter_for_name};
 
 /// What a save must show before it publishes (`CacheManager::admit`). Adapters that need any
 /// evidence use the versioned namespace.
@@ -40,7 +40,9 @@ pub type Stamp = (i64, u32);
 /// Convert a non-negative `Stamp` to a `SystemTime`, rejecting out-of-range nanoseconds or
 /// `SystemTime` overflow instead of panicking.
 pub(crate) fn stamp_to_system_time((secs, nanos): Stamp) -> Option<SystemTime> {
-    if secs < 0 || nanos >= 1_000_000_000 { return None; }
+    if secs < 0 || nanos >= 1_000_000_000 {
+        return None;
+    }
     UNIX_EPOCH.checked_add(Duration::new(secs as u64, nanos))
 }
 
@@ -89,14 +91,21 @@ impl CacheOriginMeta {
     /// Identity of outputs selected for `adapter`, `platform` and the cache path `rel`.
     pub fn selected(adapter: &str, platform: Option<&PlatformKey>, rel: &Path) -> Self {
         Self {
-            adapter: adapter.into(), platform: platform.filter(|p| p.known()).map(PlatformKey::raw),
-            graph_path: adapter_for_name(adapter).in_workspace().then(|| rel.to_owned()), ..Default::default()
+            adapter: adapter.into(),
+            platform: platform.filter(|p| p.known()).map(PlatformKey::raw),
+            graph_path: adapter_for_name(adapter).in_workspace().then(|| rel.to_owned()),
+            ..Default::default()
         }
     }
 
     /// Outputs built clean at `commit` for this identity.
     pub fn verified(commit: &str, adapter: &str, platform: &PlatformKey, rel: &Path) -> Self {
-        Self { version: ORIGIN_VERSION, source_commit: Some(commit.into()), obligations: Some(Default::default()), ..Self::selected(adapter, Some(platform), rel) }
+        Self {
+            version: ORIGIN_VERSION,
+            source_commit: Some(commit.into()),
+            obligations: Some(Default::default()),
+            ..Self::selected(adapter, Some(platform), rel)
+        }
     }
 
     /// Whether the outputs were selected for this identity. A missing part never matches.
@@ -108,7 +117,9 @@ impl CacheOriginMeta {
     }
 
     pub(crate) fn check_path(&self, path: &Path) -> Result<()> {
-        if let Some(old) = &self.graph_path && old != path {
+        if let Some(old) = &self.graph_path
+            && old != path
+        {
             bail!("cache_path_changed: {} moved to {}. Regenerate the build graph", old.display(), path.display());
         }
         Ok(())
@@ -117,14 +128,19 @@ impl CacheOriginMeta {
     pub fn load(cache_dir: &Path) -> Result<Option<Self>> {
         let p = cache_dir.join(CACHE_META_FILE);
         let Some(found) = layr_objects::fsutil::lstat_opt(&p)? else { return Ok(None) };
-        if !found.is_file() { bail!("unsafe cache metadata {}", p.display()); }
+        if !found.is_file() {
+            bail!("unsafe cache metadata {}", p.display());
+        }
         let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
-        let meta: Self =
-            serde_json::from_str(&raw).with_context(|| format!("parse {}", p.display()))?;
-        if let Some((k, _)) = meta.obligations.iter().flatten().find(|(_, s)| **s != (0, 0) && stamp_to_system_time(**s).is_none()) {
+        let meta: Self = serde_json::from_str(&raw).with_context(|| format!("parse {}", p.display()))?;
+        if let Some((k, _)) =
+            meta.obligations.iter().flatten().find(|(_, s)| **s != (0, 0) && stamp_to_system_time(**s).is_none())
+        {
             bail!("invalid obligation timestamp for '{k}' in {}", p.display());
         }
-        if let Some(s) = meta.settled_at && stamp_to_system_time(s).is_none() {
+        if let Some(s) = meta.settled_at
+            && stamp_to_system_time(s).is_none()
+        {
             bail!("invalid settled_at timestamp in {}", p.display());
         }
         Ok(Some(meta))
@@ -133,10 +149,16 @@ impl CacheOriginMeta {
     pub fn save(&self, cache_dir: &Path) -> Result<()> {
         let p = cache_dir.join(CACHE_META_FILE);
         let bytes = serde_json::to_vec_pretty(self)?;
-        if p.symlink_metadata().is_ok_and(|m| m.is_symlink()) { bail!("unsafe cache metadata link {}", p.display()); }
+        if p.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+            bail!("unsafe cache metadata link {}", p.display());
+        }
         let dir_mtime = std::fs::metadata(cache_dir).ok().and_then(|m| m.modified().ok());
         crate::cache_common::write_output_file_atomic(&p, &bytes, "meta")?;
-        if let Some(t) = dir_mtime && let Ok(d) = std::fs::File::open(cache_dir) { let _ = d.set_modified(t); }
+        if let Some(t) = dir_mtime
+            && let Ok(d) = std::fs::File::open(cache_dir)
+        {
+            let _ = d.set_modified(t);
+        }
         Ok(())
     }
 }

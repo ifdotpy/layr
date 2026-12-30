@@ -10,11 +10,7 @@ use crate::{CleanupDir, isolated_git_cmd};
 const EDIT_VOCAB: &[&str] = &["edit_a", "edit_b", "edit_c", "edit_d"];
 
 fn lines_to_doc(lines: &[String]) -> Vec<u8> {
-    if lines.is_empty() {
-        Vec::new()
-    } else {
-        format!("{}\n", lines.join("\n")).into_bytes()
-    }
+    if lines.is_empty() { Vec::new() } else { format!("{}\n", lines.join("\n")).into_bytes() }
 }
 
 #[derive(Clone, Debug)]
@@ -67,11 +63,7 @@ fn apply_edits(base: &[String], edits: &[LineEdit]) -> Vec<u8> {
 /// alignment (avoiding equal-cost Myers vs xdiff tie-breaks on repeated identical lines) while
 /// still exercising frequent clean 3-way merges, identical edits, and real conflicts.
 fn derived_merge_triple() -> impl Strategy<Value = (Vec<u8>, Vec<u8>, Vec<u8>)> {
-    (
-        2usize..=10,
-        prop::collection::vec(line_edit_strategy(), 0..=2),
-        prop::collection::vec(line_edit_strategy(), 0..=2),
-    )
+    (2usize..=10, prop::collection::vec(line_edit_strategy(), 0..=2), prop::collection::vec(line_edit_strategy(), 0..=2))
         .prop_map(|(n, ours_edits, theirs_edits)| {
             let base_lines: Vec<String> = (0..n).map(|i| format!("base_{i}")).collect();
             let base = lines_to_doc(&base_lines);
@@ -84,11 +76,7 @@ fn derived_merge_triple() -> impl Strategy<Value = (Vec<u8>, Vec<u8>, Vec<u8>)> 
 /// Runs `git merge-file -p` in an isolated temp dir with RAII cleanup.
 /// Panics on setup or fatal Git errors (never silently skips the oracle).
 fn git_merge_file_oracle(base: &[u8], ours: &[u8], theirs: &[u8]) -> (bool, Vec<u8>) {
-    let dir = std::env::temp_dir().join(format!(
-        "layr-prop-merge-{}-{}",
-        std::process::id(),
-        uuid::Uuid::now_v7().simple()
-    ));
+    let dir = std::env::temp_dir().join(format!("layr-prop-merge-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
     fs::create_dir_all(&dir).expect("create temp merge dir");
     let _guard = CleanupDir(dir.clone());
     let b = dir.join("base");
@@ -108,11 +96,7 @@ fn git_merge_file_oracle(base: &[u8], ours: &[u8], theirs: &[u8]) -> (bool, Vec<
         .output()
         .expect("spawn git merge-file");
     let code = out.status.code().expect("git merge-file exit code");
-    assert!(
-        code < 128,
-        "git merge-file fatal error (code={code}): {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(code < 128, "git merge-file fatal error (code={code}): {}", String::from_utf8_lossy(&out.stderr));
     (code > 0, out.stdout)
 }
 

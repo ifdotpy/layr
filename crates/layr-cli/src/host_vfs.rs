@@ -4,7 +4,7 @@
 
 pub mod recovery;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -16,7 +16,7 @@ use layr_objects::fsutil::{parse_query, percent_encode};
 use layr_objects::{GitOid, ObjectId, ObjectPool};
 use layr_vfs_core::overlap::{collect_line_overlaps, collect_line_who_else};
 use layr_vfs_core::{LayerSpec, LineConfig, LineVfs, OverlapRegistry, TreeCache, WritePolicy};
-use layr_vfs_fuse::{fuse_uring_available, FuseHub, FuseMountConfig, UnmountStatus};
+use layr_vfs_fuse::{FuseHub, FuseMountConfig, UnmountStatus, fuse_uring_available};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -45,9 +45,16 @@ pub struct HostStateFile {
 impl HostStateFile {
     pub fn for_this_process(listen_addr: String, control_addr: String, vfs_backend: String) -> Self {
         Self {
-            predecessor: None, version: Some(env!("CARGO_PKG_VERSION").to_owned()), autoupdate_interval_secs: None,
-            recovery_errors: Default::default(), pid: std::process::id(), listen_addr, control_addr, vfs_backend,
-            uring_available: fuse_uring_available(), started_at: layr_core::now_unix(),
+            predecessor: None,
+            version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            autoupdate_interval_secs: None,
+            recovery_errors: Default::default(),
+            pid: std::process::id(),
+            listen_addr,
+            control_addr,
+            vfs_backend,
+            uring_available: fuse_uring_available(),
+            started_at: layr_core::now_unix(),
         }
     }
 }
@@ -239,19 +246,30 @@ pub fn resolve_layer_specs(home: &Path, project: &str, layer_heads: &BTreeMap<St
     let repo = Repo::open(home, project)?;
     let keys = repo.all_layer_keys().unwrap_or_default();
     let mut specs = Vec::new();
-    if let Some(main_oid) = layer_heads.get("main") && let Some(commit) = repo.get_commit(main_oid)? {
+    if let Some(main_oid) = layer_heads.get("main")
+        && let Some(commit) = repo.get_commit(main_oid)?
+    {
         specs.push(LayerSpec::git("main", GitOid::from_hex(&commit.tree_id)?, commit.timestamp));
     }
     for layer in repo.list_layers()? {
-        if layer.name == "main" { continue; }
-        let Some(oid) = layer_heads.get(&layer.name) else { continue; };
-        let Some(commit) = repo.get_commit(oid)? else { continue; };
+        if layer.name == "main" {
+            continue;
+        }
+        let Some(oid) = layer_heads.get(&layer.name) else {
+            continue;
+        };
+        let Some(commit) = repo.get_commit(oid)? else {
+            continue;
+        };
         if layer.visibility.is_git_backed() || commit.tree_id.len() == 40 {
             specs.push(LayerSpec::git(layer.name, GitOid::from_hex(&commit.tree_id)?, commit.timestamp));
         } else {
             let tree_id = ObjectId::from_hex(&commit.tree_id)?;
             if let Some(ks) = keys.get(&layer.name)
-                && let Some(key) = ks.iter().find(|k| repo.pool.get_private_object(k, &layer.name, "tree", &tree_id).is_ok()).or_else(|| ks.first())
+                && let Some(key) = ks
+                    .iter()
+                    .find(|k| repo.pool.get_private_object(k, &layer.name, "tree", &tree_id).is_ok())
+                    .or_else(|| ks.first())
             {
                 specs.push(LayerSpec::encrypted(layer.name, tree_id, key.clone()));
             } else {
@@ -310,9 +328,15 @@ impl VfsHostState {
         let hub = Arc::new(FuseHub::new(Arc::new(TreeCache::new()), Arc::new(OverlapRegistry::new())));
         let sync = Arc::new(crate::sync_loop::SyncCoordinator::new(home.clone()));
         sync.attach_overlap_registry(hub.overlap_registry());
-        let vfs_backend = if cfg!(target_os = "linux") && Path::new("/dev/fuse").exists() && layr_vfs_fuse::fuse_direct_io_mmap_available() {
-            if fuse_uring_available() { "linux-fuse3-uring" } else { "linux-fuse3-devfuse" }
-        } else if cfg!(target_os = "macos") { "macos-fskit" } else { "materialized" }.to_string();
+        let vfs_backend =
+            if cfg!(target_os = "linux") && Path::new("/dev/fuse").exists() && layr_vfs_fuse::fuse_direct_io_mmap_available() {
+                if fuse_uring_available() { "linux-fuse3-uring" } else { "linux-fuse3-devfuse" }
+            } else if cfg!(target_os = "macos") {
+                "macos-fskit"
+            } else {
+                "materialized"
+            }
+            .to_string();
         Self { home, hub, vfs_backend, sync, trash_reaper: Arc::new(TrashReaperSignal::new()) }
     }
 }
@@ -335,9 +359,7 @@ fn lower_reaper_thread_priority() {}
 pub async fn bind_host_control_server(
     state: Arc<VfsHostState>,
 ) -> Result<(std::net::SocketAddr, tokio::sync::oneshot::Sender<()>)> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .context("bind layr2 host control server on 127.0.0.1:0")?;
+    let listener = TcpListener::bind("127.0.0.1:0").await.context("bind layr2 host control server on 127.0.0.1:0")?;
     let local_addr = listener.local_addr()?;
     let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -345,25 +367,36 @@ pub async fn bind_host_control_server(
     // worker threads and cancels cleanly without blocking host shutdown).
     let (r_home, r_sig) = (state.home.clone(), state.trash_reaper.clone());
     state.trash_reaper.active.store(true, std::sync::atomic::Ordering::Release);
-    if std::thread::Builder::new().name("trash-reaper".into()).spawn(move || {
-        struct ActiveGuard(Arc<TrashReaperSignal>);
-        impl Drop for ActiveGuard {
-            fn drop(&mut self) { self.0.active.store(false, std::sync::atomic::Ordering::Release); }
-        }
-        let _guard = ActiveGuard(r_sig.clone());
-        lower_reaper_thread_priority();
-        let mut failed = std::collections::HashSet::new();
-        loop {
-            let mut woken = r_sig.woken.lock().unwrap();
-            if !*woken && !r_sig.stop.load(std::sync::atomic::Ordering::Acquire) {
-                (woken, _) = r_sig.cvar.wait_timeout(woken, std::time::Duration::from_secs(5)).unwrap();
+    if std::thread::Builder::new()
+        .name("trash-reaper".into())
+        .spawn(move || {
+            struct ActiveGuard(Arc<TrashReaperSignal>);
+            impl Drop for ActiveGuard {
+                fn drop(&mut self) {
+                    self.0.active.store(false, std::sync::atomic::Ordering::Release);
+                }
             }
-            if r_sig.stop.load(std::sync::atomic::Ordering::Acquire) { break; }
-            if *woken { *woken = false; failed.clear(); }
-            drop(woken);
-            let _ = Repo::sweep_all_projects_trash(&r_home, Some(&r_sig.stop), Some(&mut failed));
-        }
-    }).is_err() {
+            let _guard = ActiveGuard(r_sig.clone());
+            lower_reaper_thread_priority();
+            let mut failed = std::collections::HashSet::new();
+            loop {
+                let mut woken = r_sig.woken.lock().unwrap();
+                if !*woken && !r_sig.stop.load(std::sync::atomic::Ordering::Acquire) {
+                    (woken, _) = r_sig.cvar.wait_timeout(woken, std::time::Duration::from_secs(5)).unwrap();
+                }
+                if r_sig.stop.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                if *woken {
+                    *woken = false;
+                    failed.clear();
+                }
+                drop(woken);
+                let _ = Repo::sweep_all_projects_trash(&r_home, Some(&r_sig.stop), Some(&mut failed));
+            }
+        })
+        .is_err()
+    {
         state.trash_reaper.active.store(false, std::sync::atomic::Ordering::Release);
     }
 
@@ -400,21 +433,14 @@ pub async fn bind_host_control_server(
 
 fn json_resp<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<Bytes>> {
     let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
-    Response::builder()
-        .status(status)
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(payload)))
-        .unwrap()
+    Response::builder().status(status).header("content-type", "application/json").body(Full::new(Bytes::from(payload))).unwrap()
 }
 
 fn err_resp(status: StatusCode, msg: impl ToString) -> Response<Full<Bytes>> {
     json_resp(status, &serde_json::json!({ "error": msg.to_string() }))
 }
 
-async fn handle_control_req(
-    state: Arc<VfsHostState>,
-    req: Request<Incoming>,
-) -> Response<Full<Bytes>> {
+async fn handle_control_req(state: Arc<VfsHostState>, req: Request<Incoming>) -> Response<Full<Bytes>> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
@@ -453,10 +479,14 @@ async fn handle_control_req(
             StatusCode::OK,
             &HostHealthResponse {
                 version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-                pid: std::process::id(), vfs_backend: state.vfs_backend.clone(),
-                uring_available: fuse_uring_available(), mounted_lines: state.hub.list_mounted(),
-                sync: Some(state.sync.snapshot()), partial_switch_base: true,
-                checked_unmount: true, trash_reaper: state.trash_reaper.is_active(),
+                pid: std::process::id(),
+                vfs_backend: state.vfs_backend.clone(),
+                uring_available: fuse_uring_available(),
+                mounted_lines: state.hub.list_mounted(),
+                sync: Some(state.sync.snapshot()),
+                partial_switch_base: true,
+                checked_unmount: true,
+                trash_reaper: state.trash_reaper.is_active(),
             },
         ),
         (Method::POST, "/_host/mount") => {
@@ -470,22 +500,31 @@ async fn handle_control_req(
                 let gate = mount_gate(&state.home)?;
                 gate.lock_shared()?;
                 state.hub.unmount_line_checked(&key, r.expected_token.as_deref())
-            }).await {
+            })
+            .await
+            {
                 Ok(Ok(UnmountStatus::Detached { token_checked })) => {
                     json_resp(StatusCode::OK, &serde_json::json!({ "ok": true, "token_checked": token_checked }))
                 }
-                Ok(Ok(UnmountStatus::NotMounted)) => err_resp(StatusCode::NOT_FOUND, format!("line '{}' not mounted", r.line_name)),
-                Ok(Ok(UnmountStatus::Stale)) => err_resp(StatusCode::CONFLICT, format!("line '{}' changed concurrently while closing", r.line_name)),
+                Ok(Ok(UnmountStatus::NotMounted)) => {
+                    err_resp(StatusCode::NOT_FOUND, format!("line '{}' not mounted", r.line_name))
+                }
+                Ok(Ok(UnmountStatus::Stale)) => {
+                    err_resp(StatusCode::CONFLICT, format!("line '{}' changed concurrently while closing", r.line_name))
+                }
                 Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
                 Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
             }
         }
         (Method::POST, "/_host/recover") => {
             let r = body_json!(RecoverLineRequest);
-            blocking_ok(tokio::task::spawn_blocking(move || {
-                let repo = Repo::open(&state.home, &r.project)?;
-                recovery::recover_line(&state, &repo, &r.line_name, true)
-            }).await)
+            blocking_ok(
+                tokio::task::spawn_blocking(move || {
+                    let repo = Repo::open(&state.home, &r.project)?;
+                    recovery::recover_line(&state, &repo, &r.line_name, true)
+                })
+                .await,
+            )
         }
         (Method::POST, "/_host/reap") => {
             if !state.trash_reaper.is_active() {
@@ -530,10 +569,16 @@ async fn handle_control_req(
         }
         (Method::GET, "/_host/overlaps") => {
             let params = parse_query(&query);
-            let (project, line) = (params.get("project").cloned().unwrap_or_default(), params.get("line").cloned().unwrap_or_default());
-            if line.is_empty() { return err_resp(StatusCode::BAD_REQUEST, "missing line"); }
+            let (project, line) =
+                (params.get("project").cloned().unwrap_or_default(), params.get("line").cloned().unwrap_or_default());
+            if line.is_empty() {
+                return err_resp(StatusCode::BAD_REQUEST, "missing line");
+            }
             let (key, prefix) = (hub_key(&project, &line), format!("{project}/"));
-            let siblings = state.hub.list_mounted().into_iter()
+            let siblings = state
+                .hub
+                .list_mounted()
+                .into_iter()
                 .filter(|k| k != &key)
                 .filter_map(|k| k.strip_prefix(&prefix).map(ToOwned::to_owned).zip(state.hub.get_line(&k)))
                 .collect();
@@ -542,12 +587,25 @@ async fn handle_control_req(
         }
         (Method::GET, "/_host/who-else") => {
             let params = parse_query(&query);
-            let (project, rel_path) = (params.get("project").cloned().unwrap_or_default(), params.get("path").cloned().unwrap_or_default());
+            let (project, rel_path) =
+                (params.get("project").cloned().unwrap_or_default(), params.get("path").cloned().unwrap_or_default());
             let prefix = format!("{project}/");
-            let lines = state.hub.list_mounted().into_iter()
+            let lines = state
+                .hub
+                .list_mounted()
+                .into_iter()
                 .filter_map(|k| k.strip_prefix(&prefix).map(ToOwned::to_owned).zip(state.hub.get_line(&k)));
             let (covered_lines, dirty_lines, lower_by_line) = collect_line_who_else(lines, &rel_path);
-            json_resp(StatusCode::OK, &WhoElseHostResponse { covered_lines, dirty_lines, lower_by_line, tracks_writable_opens: true, write_dirty_tracking: true })
+            json_resp(
+                StatusCode::OK,
+                &WhoElseHostResponse {
+                    covered_lines,
+                    dirty_lines,
+                    lower_by_line,
+                    tracks_writable_opens: true,
+                    write_dirty_tracking: true,
+                },
+            )
         }
         (Method::GET, "/_host/fsmonitor") => {
             let params = parse_query(&query);
@@ -559,7 +617,17 @@ async fn handle_control_req(
             match state.hub.fsmonitor_query_v2(&key, token) {
                 Ok((new_tok, paths)) => {
                     let (lower, dirty_paths) = state.hub.get_line(&key).map(|v| v.dirty_against_lower()).unzip();
-                    json_resp(StatusCode::OK, &FsMonitorResponse { token: new_tok, paths, dirty_paths, lower, tracks_writable_opens: true, write_dirty_tracking: true })
+                    json_resp(
+                        StatusCode::OK,
+                        &FsMonitorResponse {
+                            token: new_tok,
+                            paths,
+                            dirty_paths,
+                            lower,
+                            tracks_writable_opens: true,
+                            write_dirty_tracking: true,
+                        },
+                    )
                 }
                 Err(e) => err_resp(StatusCode::NOT_FOUND, e),
             }
@@ -577,8 +645,12 @@ fn mount_line_blocking(state: &VfsHostState, req: MountLineRequest, recovery_ino
     gate.lock_shared()?;
     let key = hub_key(&req.project, &req.line_name);
     // A client may have read the former endpoint just before publication.
-    if recovery_inode.is_none() && load_host_state(&state.home).is_some_and(|s| s.predecessor.is_some_and(|p| p.pid == std::process::id())) {
-        if !host_try_mount_line(&state.home, &req)? { bail!("successor declined mount"); }
+    if recovery_inode.is_none()
+        && load_host_state(&state.home).is_some_and(|s| s.predecessor.is_some_and(|p| p.pid == std::process::id()))
+    {
+        if !host_try_mount_line(&state.home, &req)? {
+            bail!("successor declined mount");
+        }
         return Ok(());
     }
     if let Some(existing) = state.hub.get_line(&key) {
@@ -598,15 +670,8 @@ fn mount_line_blocking(state: &VfsHostState, req: MountLineRequest, recovery_ino
     let mount_point = PathBuf::from(&req.mount_point);
     fs::create_dir_all(&mount_point)?;
 
-    let cfg = LineConfig::new(
-        key.clone(),
-        &state_dir,
-        pool,
-        state.hub.tree_cache().clone(),
-        layers,
-        req.baseline_mtime,
-    )
-    .with_write_policy(req.write_policy);
+    let cfg = LineConfig::new(key.clone(), &state_dir, pool, state.hub.tree_cache().clone(), layers, req.baseline_mtime)
+        .with_write_policy(req.write_policy);
     let vfs = Arc::new(LineVfs::open(cfg)?);
     for (rel, target) in &req.managed_links {
         vfs.set_managed_link(rel, target)?;
@@ -622,10 +687,7 @@ fn fork_line_blocking(state: &VfsHostState, req: ForkLineRequest) -> Result<()> 
     gate.lock_shared()?;
     let src_key = hub_key(&req.project, &req.src_line);
     let dst_key = hub_key(&req.project, &req.dst_line);
-    let src_vfs = state
-        .hub
-        .get_line(&src_key)
-        .ok_or_else(|| anyhow!("source line '{src_key}' is not live-mounted"))?;
+    let src_vfs = state.hub.get_line(&src_key).ok_or_else(|| anyhow!("source line '{src_key}' is not live-mounted"))?;
     let dst_state_dir = PathBuf::from(&req.dst_state_dir);
     fs::create_dir_all(&dst_state_dir)?;
     let dst_mount = PathBuf::from(&req.dst_mount_point);
@@ -637,14 +699,21 @@ fn fork_line_blocking(state: &VfsHostState, req: ForkLineRequest) -> Result<()> 
     if load_host_state(&state.home).is_some_and(|s| s.predecessor.is_some_and(|p| p.pid == std::process::id())) {
         let line = Repo::open(&state.home, &req.project)?.get_line(&req.src_line)?.context("missing fork source")?;
         let mount = MountLineRequest {
-            project: req.project, line_name: req.dst_line,
-            mount_point: req.dst_mount_point, state_dir: req.dst_state_dir,
-            baseline_mtime: forked.baseline_mtime(), write_policy: forked.write_policy(),
-            managed_links: req.dst_managed_links, layer_heads: line.layer_heads, use_uring: true,
+            project: req.project,
+            line_name: req.dst_line,
+            mount_point: req.dst_mount_point,
+            state_dir: req.dst_state_dir,
+            baseline_mtime: forked.baseline_mtime(),
+            write_policy: forked.write_policy(),
+            managed_links: req.dst_managed_links,
+            layer_heads: line.layer_heads,
+            use_uring: true,
         };
         forked.unmount();
         drop(forked);
-        if !host_try_mount_line(&state.home, &mount)? { bail!("successor declined fork"); }
+        if !host_try_mount_line(&state.home, &mount)? {
+            bail!("successor declined fork");
+        }
         return Ok(());
     }
     for (rel, target) in &req.dst_managed_links {
@@ -688,7 +757,8 @@ fn has_loopback_control(st: &HostStateFile) -> bool {
 fn line_owner(home: &Path, project: &str, line: &str) -> Option<HostStateFile> {
     let mut st = load_host_state(home)?;
     if let Some(old) = st.predecessor.take()
-        && health_at(&old).is_some_and(|h| h.mounted_lines.contains(&hub_key(project, line))) {
+        && health_at(&old).is_some_and(|h| h.mounted_lines.contains(&hub_key(project, line)))
+    {
         return Some(*old);
     }
     Some(st)
@@ -700,7 +770,9 @@ pub fn host_health(home: &Path) -> Option<HostHealthResponse> {
 }
 
 pub fn health_at(st: &HostStateFile) -> Option<HostHealthResponse> {
-    if !has_loopback_control(st) { return None; }
+    if !has_loopback_control(st) {
+        return None;
+    }
     host_get_json(st, "/_host/health").filter(|h: &HostHealthResponse| h.pid == st.pid)
 }
 
@@ -746,9 +818,15 @@ fn unix_http_raw(sock: &Path, method: &str, path_and_query: &str, payload: &[u8]
 
 #[cfg(unix)]
 fn unix_http_status_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
-    sock: &Path, method: &str, path_and_query: &str, body: Option<&Req>,
+    sock: &Path,
+    method: &str,
+    path_and_query: &str,
+    body: Option<&Req>,
 ) -> Option<(u16, Option<Resp>)> {
-    let payload = match body { Some(b) => serde_json::to_vec(b).ok()?, None => Vec::new() };
+    let payload = match body {
+        Some(b) => serde_json::to_vec(b).ok()?,
+        None => Vec::new(),
+    };
     let (status_code, raw_body) = unix_http_raw(sock, method, path_and_query, &payload)?;
     let parsed = (200..300).contains(&status_code).then(|| serde_json::from_slice(&raw_body).ok()).flatten();
     Some((status_code, parsed))
@@ -757,7 +835,9 @@ fn unix_http_status_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
 /// The daemon can run on a Mac without any mounted FSKit volume. Only use
 /// the actual ProjectVfs volume and its control endpoint as a live workspace.
 pub fn fskit_volume(repo: &Repo) -> Result<Option<PathBuf>> {
-    let Some(root) = mounted_fskit_root(&repo.project_dir)? else { return Ok(None); };
+    let Some(root) = mounted_fskit_root(&repo.project_dir)? else {
+        return Ok(None);
+    };
     let health = fskit_try_json::<(), serde_json::Value>(&repo.home, &repo.project, "GET", "/_host/health", None)
         .context("FSKit volume is mounted but its control service is unavailable")?;
     if health["persistent_line_policy"] != true {
@@ -773,23 +853,33 @@ fn mounted_fskit_root(project_dir: &Path) -> Result<Option<PathBuf>> {
         let project = project_dir.canonicalize()?;
         let bytes = |s: &[libc::c_char]| s.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect::<Vec<_>>();
         let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
-        if count < 0 { return Err(std::io::Error::last_os_error().into()); }
+        if count < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
         let mut mounts = Vec::<libc::statfs>::with_capacity(count as usize + 8);
         let len = (mounts.capacity() * std::mem::size_of::<libc::statfs>()).try_into()?;
         // SAFETY: getfsstat initializes at most len bytes of complete statfs entries.
         let n = unsafe { libc::getfsstat(mounts.as_mut_ptr(), len, libc::MNT_NOWAIT) };
-        if n < 0 { return Err(std::io::Error::last_os_error().into()); }
+        if n < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
         unsafe { mounts.set_len((n as usize).min(mounts.capacity())) };
         for m in mounts {
             let from = bytes(&m.f_mntfromname);
             let source = if from.starts_with(b"file://") {
-                let Ok(url) = reqwest::Url::parse(&String::from_utf8_lossy(&from)) else { continue; };
-                let Ok(path) = url.to_file_path() else { continue; };
+                let Ok(url) = reqwest::Url::parse(&String::from_utf8_lossy(&from)) else {
+                    continue;
+                };
+                let Ok(path) = url.to_file_path() else {
+                    continue;
+                };
                 path
             } else {
                 PathBuf::from(std::ffi::OsStr::from_bytes(&from))
             };
-            if !source.is_absolute() || source.canonicalize().ok().as_ref() != Some(&project) { continue; }
+            if !source.is_absolute() || source.canonicalize().ok().as_ref() != Some(&project) {
+                continue;
+            }
             let root = PathBuf::from(std::ffi::OsStr::from_bytes(&bytes(&m.f_mntonname)));
             return Ok(Some(root));
         }
@@ -802,20 +892,26 @@ fn mounted_fskit_root(project_dir: &Path) -> Result<Option<PathBuf>> {
 /// FSKit owns its line directory. Never create an empty stand-in on the host.
 pub fn mount_fskit(home: &Path, req: &mut MountLineRequest, source: Option<&str>) -> Result<()> {
     let (route, body) = if let Some(src) = source {
-        ("/_host/fork-line", serde_json::json!({
-            "src_line": src, "dst_line": req.line_name, "dst_state_dir": req.state_dir,
-            "managed_links": req.managed_links,
-        }))
+        (
+            "/_host/fork-line",
+            serde_json::json!({
+                "src_line": src, "dst_line": req.line_name, "dst_state_dir": req.state_dir,
+                "managed_links": req.managed_links,
+            }),
+        )
     } else {
-        ("/_host/add-line", serde_json::json!({
-            "line_name": req.line_name, "state_dir": req.state_dir,
-            "layers_json": build_fskit_layers_json(home, &req.project, &req.layer_heads)?,
-            "baseline_mtime": req.baseline_mtime, "managed_links": req.managed_links,
-            "write_policy": req.write_policy,
-        }))
+        (
+            "/_host/add-line",
+            serde_json::json!({
+                "line_name": req.line_name, "state_dir": req.state_dir,
+                "layers_json": build_fskit_layers_json(home, &req.project, &req.layer_heads)?,
+                "baseline_mtime": req.baseline_mtime, "managed_links": req.managed_links,
+                "write_policy": req.write_policy,
+            }),
+        )
     };
-    let reply: serde_json::Value = fskit_try_json(home, &req.project, "POST", route, Some(&body))
-        .context("FSKit line creation failed")?;
+    let reply: serde_json::Value =
+        fskit_try_json(home, &req.project, "POST", route, Some(&body)).context("FSKit line creation failed")?;
     if source.is_some() {
         req.write_policy = serde_json::from_value(reply["write_policy"].clone())?;
         req.baseline_mtime = reply["baseline_mtime"].as_i64().context("missing fork baseline")?;
@@ -824,8 +920,12 @@ pub fn mount_fskit(home: &Path, req: &mut MountLineRequest, source: Option<&str>
 }
 
 pub fn host_try_mount_line(home: &Path, req: &MountLineRequest) -> Result<bool> {
-    let Some(st) = load_host_state(home) else { return Ok(false); };
-    if !st.vfs_backend.starts_with("linux-fuse3") { return Ok(false); }
+    let Some(st) = load_host_state(home) else {
+        return Ok(false);
+    };
+    if !st.vfs_backend.starts_with("linux-fuse3") {
+        return Ok(false);
+    }
     let resp = host_post(&st, "/_host/mount")?.json(req).send()?;
     if !resp.status().is_success() {
         let body = resp.text().unwrap_or_default();
@@ -835,22 +935,20 @@ pub fn host_try_mount_line(home: &Path, req: &MountLineRequest) -> Result<bool> 
 }
 
 pub fn host_try_unmount_line(home: &Path, project: &str, line_name: &str) -> Result<bool> {
-    Ok(matches!(
-        host_unmount_checked(home, project, line_name, None)?,
-        Detach::Unchecked | Detach::Checked
-    ))
+    Ok(matches!(host_unmount_checked(home, project, line_name, None)?, Detach::Unchecked | Detach::Checked))
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Detach { Absent, Unchecked, Checked, Stale }
+pub enum Detach {
+    Absent,
+    Unchecked,
+    Checked,
+    Stale,
+}
 
 fn map_detach_reply(line_name: &str, status: u16, body: Option<&serde_json::Value>) -> Result<Detach> {
     match (status, body) {
-        (200, Some(v)) if v["ok"] == true => Ok(if v["token_checked"] == true {
-            Detach::Checked
-        } else {
-            Detach::Unchecked
-        }),
+        (200, Some(v)) if v["ok"] == true => Ok(if v["token_checked"] == true { Detach::Checked } else { Detach::Unchecked }),
         (404, _) => Ok(Detach::Absent),
         (409, _) => Ok(Detach::Stale),
         _ => {
@@ -860,11 +958,7 @@ fn map_detach_reply(line_name: &str, status: u16, body: Option<&serde_json::Valu
     }
 }
 
-fn reconcile_timeout_health(
-    mounted_lines: Option<&[String]>,
-    key: &str,
-    line_name: &str,
-) -> Result<Detach> {
+fn reconcile_timeout_health(mounted_lines: Option<&[String]>, key: &str, line_name: &str) -> Result<Detach> {
     let Some(lines) = mounted_lines else {
         bail!("layr host stopped responding while unmounting '{line_name}'");
     };
@@ -884,7 +978,9 @@ pub fn host_unmount_checked(home: &Path, project: &str, line_name: &str, expecte
             let body = serde_json::json!({ "line_name": line_name, "expected_token": expected_token });
             return match unix_http_status_json::<_, serde_json::Value>(&sock, "POST", "/_host/remove-line", Some(&body)) {
                 Some((code, v)) => map_detach_reply(line_name, code, v.as_ref()),
-                None if expected_token.is_none() && mounted_fskit_root(&home.join("projects").join(project))?.is_none() => Ok(Detach::Absent),
+                None if expected_token.is_none() && mounted_fskit_root(&home.join("projects").join(project))?.is_none() => {
+                    Ok(Detach::Absent)
+                }
                 None => bail!("could not safely detach FSKit line '{line_name}', check for concurrent writes and retry"),
             };
         }
@@ -902,7 +998,9 @@ pub fn host_unmount_checked(home: &Path, project: &str, line_name: &str, expecte
         return Ok(Detach::Absent);
     };
     let request = host_post(&st, "/_host/unmount")?.json(&UnmountLineRequest {
-        project: project.to_string(), line_name: line_name.to_string(), expected_token: expected_token.map(ToOwned::to_owned),
+        project: project.to_string(),
+        line_name: line_name.to_string(),
+        expected_token: expected_token.map(ToOwned::to_owned),
     });
     if !health.checked_unmount {
         if expected_token.is_some() {
@@ -928,25 +1026,39 @@ pub fn host_unmount_checked(home: &Path, project: &str, line_name: &str, expecte
 
 /// Ask a running Linux FUSE3 host to strictly recover (remount) an offline line before close.
 pub fn host_try_recover_line(home: &Path, project: &str, line_name: &str) -> Result<bool> {
-    let Some(st) = load_host_state(home).filter(|s| s.vfs_backend.starts_with("linux-fuse3")) else { return Ok(false); };
-    if health_at(&st).is_none() { return Ok(false); }
+    let Some(st) = load_host_state(home).filter(|s| s.vfs_backend.starts_with("linux-fuse3")) else {
+        return Ok(false);
+    };
+    if health_at(&st).is_none() {
+        return Ok(false);
+    }
     let resp = match host_post(&st, "/_host/recover")?
-        .json(&RecoverLineRequest { project: project.to_string(), line_name: line_name.to_string() }).send()
+        .json(&RecoverLineRequest { project: project.to_string(), line_name: line_name.to_string() })
+        .send()
     {
         Ok(r) => r,
         Err(e) if e.is_connect() => return Ok(false),
         Err(e) => bail!("failed to reach layr host to recover '{line_name}': {e}"),
     };
-    if resp.status().is_success() { return Ok(true); }
-    if resp.status() == reqwest::StatusCode::NOT_FOUND { return Ok(false); }
-    let detail = resp.json::<serde_json::Value>().ok()
-        .and_then(|v| v["error"].as_str().map(ToOwned::to_owned)).unwrap_or_else(|| "recovery failed".into());
+    if resp.status().is_success() {
+        return Ok(true);
+    }
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(false);
+    }
+    let detail = resp
+        .json::<serde_json::Value>()
+        .ok()
+        .and_then(|v| v["error"].as_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| "recovery failed".into());
     bail!("could not recover offline LayrFS line '{line_name}': {detail}");
 }
 
 /// Best-effort wake of the host's dedicated trash reaper; returns true when the host accepted it.
 pub fn host_notify_reap(home: &Path) -> bool {
-    let Some(st) = load_host_state(home) else { return false; };
+    let Some(st) = load_host_state(home) else {
+        return false;
+    };
     has_loopback_control(&st)
         && host_post(&st, "/_host/reap").is_ok_and(|req| req.send().is_ok_and(|resp| resp.status().is_success()))
 }
@@ -954,25 +1066,39 @@ pub fn host_notify_reap(home: &Path) -> bool {
 /// Drain `<project>/.layr-trash` asynchronously via the live host reaper, or a detached
 /// `layr sys sweep --trash-only` worker when no reaper-capable host is running.
 pub fn trigger_trash_reap(home: &Path) {
-    if host_notify_reap(home) { return; }
-    let Ok(exe) = std::env::current_exe() else { return; };
+    if host_notify_reap(home) {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--home").arg(home).args(["sys", "sweep", "--trash-only"])
+    cmd.arg("--home")
+        .arg(home)
+        .args(["sys", "sweep", "--trash-only"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    if home.is_dir() { cmd.current_dir(home); }
+    if home.is_dir() {
+        cmd.current_dir(home);
+    }
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     // Reap asynchronously so long-lived callers (e.g. `layr mcp serve`) never accumulate zombies,
     // while short-lived CLI processes exit immediately and let init/subreaper reap the worker.
     if let Ok(mut child) = cmd.spawn() {
-        let _ = std::thread::Builder::new().name("layr-trash-reap".into()).spawn(move || { let _ = child.wait(); });
+        let _ = std::thread::Builder::new().name("layr-trash-reap".into()).spawn(move || {
+            let _ = child.wait();
+        });
     }
 }
 
 fn fskit_try_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
-    home: &Path, project: &str, method: &str, path_and_query: &str, body: Option<&Req>,
+    home: &Path,
+    project: &str,
+    method: &str,
+    path_and_query: &str,
+    body: Option<&Req>,
 ) -> Option<Resp> {
     #[cfg(unix)]
     if let Some(sock) = fskit_control(home, project) {
@@ -994,8 +1120,12 @@ fn host_post_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(st: &HostStat
 }
 
 fn fskit_or_host_epoch<Req: Serialize>(
-    home: &Path, project: &str, line_name: &str, path: &str,
-    fskit_body: &serde_json::Value, host_body: &Req,
+    home: &Path,
+    project: &str,
+    line_name: &str,
+    path: &str,
+    fskit_body: &serde_json::Value,
+    host_body: &Req,
 ) -> Option<u64> {
     if let Some(out) = fskit_try_json::<_, CheckpointResponse>(home, project, "POST", path, Some(fskit_body)) {
         return Some(out.epoch);
@@ -1005,7 +1135,10 @@ fn fskit_or_host_epoch<Req: Serialize>(
 
 pub fn host_try_checkpoint(home: &Path, project: &str, line_name: &str, label: &str) -> Option<u64> {
     fskit_or_host_epoch(
-        home, project, line_name, "/_host/checkpoint",
+        home,
+        project,
+        line_name,
+        "/_host/checkpoint",
         &serde_json::json!({ "line_name": line_name, "label": label }),
         &CheckpointRequest { project: project.into(), line_name: line_name.into(), label: label.into() },
     )
@@ -1013,15 +1146,22 @@ pub fn host_try_checkpoint(home: &Path, project: &str, line_name: &str, label: &
 
 pub fn host_try_rollback(home: &Path, project: &str, line_name: &str, epoch: Option<u64>) -> Option<u64> {
     fskit_or_host_epoch(
-        home, project, line_name, "/_host/rollback",
+        home,
+        project,
+        line_name,
+        "/_host/rollback",
         &serde_json::json!({ "line_name": line_name, "epoch": epoch }),
         &RollbackRequest { project: project.into(), line_name: line_name.into(), epoch },
     )
 }
 
 pub fn host_try_fork(home: &Path, req: &ForkLineRequest) -> Result<bool> {
-    let Some(st) = line_owner(home, &req.project, &req.src_line) else { return Ok(false); };
-    if !st.vfs_backend.starts_with("linux-fuse3") { return Ok(false); }
+    let Some(st) = line_owner(home, &req.project, &req.src_line) else {
+        return Ok(false);
+    };
+    if !st.vfs_backend.starts_with("linux-fuse3") {
+        return Ok(false);
+    }
     let resp = host_post(&st, "/_host/fork")?.json(req).send()?;
     if !resp.status().is_success() {
         bail!("host fork failed ({}): {}", resp.status(), resp.text().unwrap_or_default());
@@ -1032,7 +1172,12 @@ pub fn host_try_fork(home: &Path, req: &ForkLineRequest) -> Result<bool> {
 fn lock_fskit_manifest(home: &Path, project: &str) -> Result<(PathBuf, fs::File)> {
     let proj_dir = home.join("projects").join(project);
     fs::create_dir_all(&proj_dir)?;
-    let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(proj_dir.join("layrfs2-project.json.lock"))?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(proj_dir.join("layrfs2-project.json.lock"))?;
     lock.lock()?;
     Ok((proj_dir.join("layrfs2-project.json"), lock))
 }
@@ -1042,7 +1187,8 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn edit_fskit_lines<T>(
-    home: &Path, project: &str,
+    home: &Path,
+    project: &str,
     edit: impl FnOnce(&mut Vec<serde_json::Value>) -> Result<bool>,
     commit: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
@@ -1050,7 +1196,9 @@ fn edit_fskit_lines<T>(
     let original = fs::read(&path)?;
     let mut manifest: serde_json::Value = serde_json::from_slice(&original)?;
     let lines = manifest["lines"].as_array_mut().context("invalid FSKit manifest")?;
-    if !edit(lines)? { return commit(); }
+    if !edit(lines)? {
+        return commit();
+    }
     write_file_atomic(&path, &serde_json::to_vec_pretty(&manifest)?)?;
     // Keep the manifest lock through the metadata change and its rollback.
     match commit() {
@@ -1063,37 +1211,59 @@ fn edit_fskit_lines<T>(
 }
 
 fn update_macos_fskit_manifest_heads(
-    home: &Path, project: &str, line_name: &str, baseline_mtime: i64, layers: &str,
+    home: &Path,
+    project: &str,
+    line_name: &str,
+    baseline_mtime: i64,
+    layers: &str,
 ) -> Result<()> {
-    edit_fskit_lines(home, project, |lines| {
-        let entry = lines.iter_mut().find(|e| e["name"] == line_name).context("missing FSKit line")?;
-        let mut config: serde_json::Value = serde_json::from_str(entry["layersJSON"].as_str().context("missing FSKit layers")?)?;
-        // A restricted line wraps its layers and policy in the same payload.
-        // Preserve the policy when changing the base, including on remount.
-        if config.is_object() {
-            config["layers"] = serde_json::from_str(layers)?;
-        } else {
-            config = serde_json::from_str(layers)?;
-        }
-        entry["layersJSON"] = config.to_string().into();
-        entry["baselineMtime"] = baseline_mtime.into();
-        Ok(true)
-    }, || Ok(()))
+    edit_fskit_lines(
+        home,
+        project,
+        |lines| {
+            let entry = lines.iter_mut().find(|e| e["name"] == line_name).context("missing FSKit line")?;
+            let mut config: serde_json::Value =
+                serde_json::from_str(entry["layersJSON"].as_str().context("missing FSKit layers")?)?;
+            // A restricted line wraps its layers and policy in the same payload.
+            // Preserve the policy when changing the base, including on remount.
+            if config.is_object() {
+                config["layers"] = serde_json::from_str(layers)?;
+            } else {
+                config = serde_json::from_str(layers)?;
+            }
+            entry["layersJSON"] = config.to_string().into();
+            entry["baselineMtime"] = baseline_mtime.into();
+            Ok(true)
+        },
+        || Ok(()),
+    )
 }
 
 pub fn delete_with_fskit_manifest(repo: &Repo, line_name: &str, force: bool) -> Result<()> {
     let delete = || repo.delete_checked_line(line_name, force);
-    if !repo.project_dir.join("layrfs2-project.json").try_exists()? { return delete(); }
-    edit_fskit_lines(&repo.home, &repo.project, |lines| {
-        let before = lines.len();
-        lines.retain(|e| e["name"] != line_name);
-        Ok(lines.len() != before)
-    }, delete)
+    if !repo.project_dir.join("layrfs2-project.json").try_exists()? {
+        return delete();
+    }
+    edit_fskit_lines(
+        &repo.home,
+        &repo.project,
+        |lines| {
+            let before = lines.len();
+            lines.retain(|e| e["name"] != line_name);
+            Ok(lines.len() != before)
+        },
+        delete,
+    )
 }
 
 pub fn host_try_switch_base(
-    home: &Path, project: &str, line_name: &str, baseline_mtime: i64,
-    layer_heads: BTreeMap<String, String>, reset_upper: bool, clear_paths: Vec<String>,
+    home: &Path,
+    project: &str,
+    line_name: &str,
+    baseline_mtime: i64,
+    layer_heads: BTreeMap<String, String>,
+    reset_upper: bool,
+    clear_paths: Vec<String>,
 ) -> SwitchBaseStatus {
     #[cfg(unix)]
     {
@@ -1124,7 +1294,9 @@ pub fn host_try_switch_base(
             };
         }
     }
-    let Some(st) = line_owner(home, project, line_name) else { return SwitchBaseStatus::NotMounted; };
+    let Some(st) = line_owner(home, project, line_name) else {
+        return SwitchBaseStatus::NotMounted;
+    };
     if !reset_upper {
         match health_at(&st) {
             Some(h) if h.partial_switch_base => {}
@@ -1132,10 +1304,17 @@ pub fn host_try_switch_base(
             None => return SwitchBaseStatus::Failed,
         }
     }
-    let Ok(req) = host_post(&st, "/_host/switch-base") else { return SwitchBaseStatus::Failed; };
-    match req.json(&SwitchBaseRequest {
-            project: project.to_string(), line_name: line_name.to_string(),
-            baseline_mtime, layer_heads, reset_upper, clear_paths,
+    let Ok(req) = host_post(&st, "/_host/switch-base") else {
+        return SwitchBaseStatus::Failed;
+    };
+    match req
+        .json(&SwitchBaseRequest {
+            project: project.to_string(),
+            line_name: line_name.to_string(),
+            baseline_mtime,
+            layer_heads,
+            reset_upper,
+            clear_paths,
         })
         .send()
     {
@@ -1151,7 +1330,15 @@ pub fn host_try_switch_base(
 pub fn host_try_who_else(home: &Path, project: &str, rel_path: &str) -> Option<std::collections::HashMap<String, bool>> {
     let out = host_try_who_else_raw(home, project, rel_path)?;
     let dirty_set: std::collections::HashSet<String> = out.dirty_lines.into_iter().collect();
-    Some(out.covered_lines.into_iter().map(|line| { let d = dirty_set.contains(&line); (line, d) }).collect())
+    Some(
+        out.covered_lines
+            .into_iter()
+            .map(|line| {
+                let d = dirty_set.contains(&line);
+                (line, d)
+            })
+            .collect(),
+    )
 }
 
 pub fn host_try_who_else_verified(repo: &layr_core::Repo, rel_path: &str) -> Option<std::collections::HashMap<String, bool>> {
@@ -1159,9 +1346,15 @@ pub fn host_try_who_else_verified(repo: &layr_core::Repo, rel_path: &str) -> Opt
     let dirty_set: std::collections::HashSet<String> = out.dirty_lines.into_iter().collect();
     let mut map = std::collections::HashMap::new();
     for line in out.covered_lines {
-        let Some(lower) = out.lower_by_line.get(&line) else { continue; };
-        let Ok(Some(lr)) = repo.get_line(&line) else { continue; };
-        if repo.line_head_trees(&lr).ok().as_ref() != Some(lower) { continue; }
+        let Some(lower) = out.lower_by_line.get(&line) else {
+            continue;
+        };
+        let Ok(Some(lr)) = repo.get_line(&line) else {
+            continue;
+        };
+        if repo.line_head_trees(&lr).ok().as_ref() != Some(lower) {
+            continue;
+        }
         map.insert(line.clone(), dirty_set.contains(&line));
     }
     Some(map)
@@ -1176,7 +1369,8 @@ fn host_try_who_else_raw(home: &Path, project: &str, rel_path: &str) -> Option<W
             let mut out: WhoElseHostResponse = host_get_json(&st, &url)?;
             if let Some(old) = st.predecessor
                 && let Some(previous) = host_get_json::<WhoElseHostResponse>(&old, &url)
-                && previous.has_live_dirty_tracking() {
+                && previous.has_live_dirty_tracking()
+            {
                 out.covered_lines.extend(previous.covered_lines);
                 out.dirty_lines.extend(previous.dirty_lines);
                 out.lower_by_line.extend(previous.lower_by_line);
@@ -1228,13 +1422,15 @@ struct LiveDirtyResponse {
 /// tracking.
 pub fn fskit_live_dirty_all(home: &Path, project: &str) -> Option<BTreeMap<String, LiveDirty>> {
     fskit_try_json::<(), LiveDirtyResponse>(home, project, "GET", "/_host/live-dirty", None)
-        .filter(|r| r.tracks_writable_opens || r.write_dirty_tracking).map(|r| r.lines)
+        .filter(|r| r.tracks_writable_opens || r.write_dirty_tracking)
+        .map(|r| r.lines)
 }
 
 pub fn host_try_fsmonitor(home: &Path, project: &str, line_name: &str, token: &str) -> Option<FsMonitorResponse> {
     let (ep, el, et) = (percent_encode(project), percent_encode(line_name), percent_encode(token));
-    fskit_try_json::<(), _>(home, project, "GET", &format!("/_host/fsmonitor?line={el}&token={et}"), None)
-        .or_else(|| host_get_json(&line_owner(home, project, line_name)?, &format!("/_host/fsmonitor?project={ep}&line={el}&token={et}")))
+    fskit_try_json::<(), _>(home, project, "GET", &format!("/_host/fsmonitor?line={el}&token={et}"), None).or_else(|| {
+        host_get_json(&line_owner(home, project, line_name)?, &format!("/_host/fsmonitor?project={ep}&line={el}&token={et}"))
+    })
 }
 
 /// Write/update `<home>/projects/<project>/layrfs2-project.json` consumed by `LayrFS2Shim.swift`
@@ -1251,40 +1447,50 @@ pub fn ensure_fskit_manifest(repo: &Repo) -> Result<()> {
 }
 
 fn line_layers_json(layers: &str, policy: &WritePolicy) -> Result<String> {
-    if policy.is_unrestricted() { return Ok(layers.to_owned()); }
+    if policy.is_unrestricted() {
+        return Ok(layers.to_owned());
+    }
     let layers: serde_json::Value = serde_json::from_str(layers)?;
     Ok(serde_json::json!({ "layers": layers, "write_policy": policy }).to_string())
 }
 
 pub fn write_macos_fskit_manifest(home: &Path, req: &MountLineRequest, register: impl FnOnce() -> Result<()>) -> Result<()> {
     let layers = build_fskit_layers_json(home, &req.project, &req.layer_heads)?;
-    edit_fskit_lines(home, &req.project, |lines| {
-        if lines.iter().any(|entry| entry["name"] == req.line_name) {
-            bail!("FSKit manifest already contains line '{}'", req.line_name);
-        }
-        lines.push(serde_json::json!({
-            "name": req.line_name, "dir": req.state_dir,
-            "layersJSON": line_layers_json(&layers, &req.write_policy)?,
-            // The journal owns managed links, including user removals.
-            "baselineMtime": req.baseline_mtime,
-        }));
-        Ok(true)
-    }, register)
+    edit_fskit_lines(
+        home,
+        &req.project,
+        |lines| {
+            if lines.iter().any(|entry| entry["name"] == req.line_name) {
+                bail!("FSKit manifest already contains line '{}'", req.line_name);
+            }
+            lines.push(serde_json::json!({
+                "name": req.line_name, "dir": req.state_dir,
+                "layersJSON": line_layers_json(&layers, &req.write_policy)?,
+                // The journal owns managed links, including user removals.
+                "baselineMtime": req.baseline_mtime,
+            }));
+            Ok(true)
+        },
+        register,
+    )
 }
 
 fn build_fskit_layers_json(home: &Path, project: &str, layer_heads: &BTreeMap<String, String>) -> Result<String> {
     use layr_vfs_core::LayerSource;
-    let specs: Vec<serde_json::Value> = resolve_layer_specs(home, project, layer_heads)?.into_iter().map(|spec| match spec.source {
-        LayerSource::GitTree { root_tree, default_mtime } => serde_json::json!({
-            "kind": "git", "name": spec.name, "root_tree": root_tree.to_hex(), "default_mtime": default_mtime,
-        }),
-        LayerSource::EncryptedTree { root_tree, key, .. } => serde_json::json!({
-            "kind": "encrypted", "name": spec.name, "root_tree": root_tree.to_hex(), "key_base64": key.to_base64(),
-        }),
-        LayerSource::LayrTree { root_tree } => serde_json::json!({
-            "kind": "layr", "name": spec.name, "root_tree": root_tree.to_hex(),
-        }),
-    }).collect();
+    let specs: Vec<serde_json::Value> = resolve_layer_specs(home, project, layer_heads)?
+        .into_iter()
+        .map(|spec| match spec.source {
+            LayerSource::GitTree { root_tree, default_mtime } => serde_json::json!({
+                "kind": "git", "name": spec.name, "root_tree": root_tree.to_hex(), "default_mtime": default_mtime,
+            }),
+            LayerSource::EncryptedTree { root_tree, key, .. } => serde_json::json!({
+                "kind": "encrypted", "name": spec.name, "root_tree": root_tree.to_hex(), "key_base64": key.to_base64(),
+            }),
+            LayerSource::LayrTree { root_tree } => serde_json::json!({
+                "kind": "layr", "name": spec.name, "root_tree": root_tree.to_hex(),
+            }),
+        })
+        .collect();
     Ok(serde_json::to_string(&specs)?)
 }
 

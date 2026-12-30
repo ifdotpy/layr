@@ -14,25 +14,21 @@ pub mod tree_cache;
 pub mod types;
 pub mod vfs;
 
-pub use chunk_cache::{ChunkCache, ChunkCacheKey, ChunkCacheStats, StampedLru, DEFAULT_CHUNK_CACHE_BYTES};
+pub use chunk_cache::{ChunkCache, ChunkCacheKey, ChunkCacheStats, DEFAULT_CHUNK_CACHE_BYTES, StampedLru};
 pub use epoch::{EpochInfo, EpochManager, OverlaySnapshot};
-pub use fd_cache::{FdCache, FdCacheStats, FdMode, DEFAULT_FD_CACHE_CAPACITY};
+pub use fd_cache::{DEFAULT_FD_CACHE_CAPACITY, FdCache, FdCacheStats, FdMode};
 pub use inode::{DirState, Inode, InodeInit, InodeSlab, LowerDirBinding, LowerRef};
 pub use journal::{JournalOp, MetadataJournal};
-pub use mtime::{wall_clock_now, MtimePolicy};
+pub use mtime::{MtimePolicy, wall_clock_now};
 pub use overlap::{DirtyEventCallback, FsMonitorLog, OverlapRegistry};
-pub use project_vfs::{
-    decode_global_ino, encode_global_ino, ProjectVfs, LINES_DIR_INO, PROJECT_ROOT_INO,
-    RUNS_DIR_INO,
-};
+pub use project_vfs::{LINES_DIR_INO, PROJECT_ROOT_INO, ProjectVfs, RUNS_DIR_INO, decode_global_ino, encode_global_ino};
 pub use readdir::{
-    DirEntry, ReaddirCache, ReaddirPage, DEFAULT_READDIR_CACHE_CAPACITY, FIRST_ENTRY_COOKIE, MAX_VALID_COOKIE,
-    READDIR_VERIFIER,
+    DEFAULT_READDIR_CACHE_CAPACITY, DirEntry, FIRST_ENTRY_COOKIE, MAX_VALID_COOKIE, READDIR_VERIFIER, ReaddirCache, ReaddirPage,
 };
 pub use tree_cache::{LowerTreeRef, TreeCache, TreeCacheStats, TreeKey};
 pub use types::{
-    FileAttr, FileType, InvalidationTarget, LayerSource, LayerSpec, SetAttr, StatFs, VfsError,
-    VfsResult, WritePolicy, XattrPolicy, ROOT_INO,
+    FileAttr, FileType, InvalidationTarget, LayerSource, LayerSpec, ROOT_INO, SetAttr, StatFs, VfsError, VfsResult, WritePolicy,
+    XattrPolicy,
 };
 pub use vfs::{LineConfig, LineVfs, XATTR_MAX_NAME_LEN, XATTR_MAX_PER_INODE, XATTR_MAX_VALUE_LEN};
 
@@ -40,8 +36,8 @@ pub use vfs::{LineConfig, LineVfs, XATTR_MAX_NAME_LEN, XATTR_MAX_PER_INODE, XATT
 mod tests {
     use super::*;
     use layr_objects::{
-        encode_git_tree, EntryKind, GitObjKind, GitOid, GitTreeEntry, LayerKey, ObjectId,
-        ObjectPool, ReadThroughFetcher, Tree, TreeEntry,
+        EntryKind, GitObjKind, GitOid, GitTreeEntry, LayerKey, ObjectId, ObjectPool, ReadThroughFetcher, Tree, TreeEntry,
+        encode_git_tree,
     };
     use std::collections::{BTreeMap, BTreeSet, HashSet};
     use std::path::PathBuf;
@@ -50,12 +46,38 @@ mod tests {
     use std::time::Instant;
 
     struct TempDir(PathBuf);
-    impl std::ops::Deref for TempDir { type Target = std::path::Path; fn deref(&self) -> &Self::Target { &self.0 } }
-    impl AsRef<std::path::Path> for TempDir { fn as_ref(&self) -> &std::path::Path { &self.0 } }
-    impl AsRef<std::ffi::OsStr> for TempDir { fn as_ref(&self) -> &std::ffi::OsStr { self.0.as_os_str() } }
-    impl Drop for TempDir { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
-    fn gblob(pool: &ObjectPool, data: &[u8]) -> GitOid { pool.put_git_object(GitObjKind::Blob, data).unwrap() }
-    fn open_vfs(name: &str, state: impl Into<PathBuf>, pool: ObjectPool, tc: Arc<TreeCache>, layers: Vec<LayerSpec>, base: i64) -> LineVfs {
+    impl std::ops::Deref for TempDir {
+        type Target = std::path::Path;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+    impl AsRef<std::path::Path> for TempDir {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl AsRef<std::ffi::OsStr> for TempDir {
+        fn as_ref(&self) -> &std::ffi::OsStr {
+            self.0.as_os_str()
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn gblob(pool: &ObjectPool, data: &[u8]) -> GitOid {
+        pool.put_git_object(GitObjKind::Blob, data).unwrap()
+    }
+    fn open_vfs(
+        name: &str,
+        state: impl Into<PathBuf>,
+        pool: ObjectPool,
+        tc: Arc<TreeCache>,
+        layers: Vec<LayerSpec>,
+        base: i64,
+    ) -> LineVfs {
         LineVfs::open(LineConfig::new(name, state.into(), pool, tc, layers, base)).unwrap()
     }
 
@@ -78,12 +100,7 @@ mod tests {
     }
 
     fn tmp_dir(tag: &str) -> TempDir {
-        let p = std::env::temp_dir().join(format!(
-            "layr-vfs-core-{}-{}-{}",
-            tag,
-            std::process::id(),
-            rand::random::<u32>()
-        ));
+        let p = std::env::temp_dir().join(format!("layr-vfs-core-{}-{}-{}", tag, std::process::id(), rand::random::<u32>()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         TempDir(p)
@@ -91,16 +108,12 @@ mod tests {
 
     fn build_sample_git_main(pool: &ObjectPool) -> GitOid {
         let readme_oid = gblob(pool, b"hello from canonical main\n");
-        let lib_oid = pool
-            .put_git_object(GitObjKind::Blob, b"pub fn answer() -> i32 { 42 }\n")
-            .unwrap();
+        let lib_oid = pool.put_git_object(GitObjKind::Blob, b"pub fn answer() -> i32 { 42 }\n").unwrap();
         let shared_oid = gblob(pool, b"public config\n");
         let link_oid = gblob(pool, b"README.md");
 
         let src_tree_bytes = encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "lib.rs".into(), oid: lib_oid }]);
-        let src_tree_oid = pool
-            .put_git_object(GitObjKind::Tree, &src_tree_bytes)
-            .unwrap();
+        let src_tree_oid = pool.put_git_object(GitObjKind::Tree, &src_tree_bytes).unwrap();
 
         let root_tree_bytes = encode_git_tree(&[
             GitTreeEntry { mode: 0o100644, name: "README.md".into(), oid: readme_oid },
@@ -108,57 +121,87 @@ mod tests {
             GitTreeEntry { mode: 0o120000, name: "readme_link".into(), oid: link_oid },
             GitTreeEntry { mode: 0o040000, name: "src".into(), oid: src_tree_oid },
         ]);
-        pool.put_git_object(GitObjKind::Tree, &root_tree_bytes)
-            .unwrap()
+        pool.put_git_object(GitObjKind::Tree, &root_tree_bytes).unwrap()
     }
 
     fn build_sample_private_layer(pool: &ObjectPool, key: &LayerKey) -> ObjectId {
         let secret_bytes = b"API_KEY=super-secret-value\n";
-        let secret_id = pool
-            .put_private_object(key, "private", "blob", secret_bytes)
-            .unwrap();
+        let secret_id = pool.put_private_object(key, "private", "blob", secret_bytes).unwrap();
 
         let override_cfg = b"private override config\n";
-        let override_cfg_id = pool
-            .put_private_object(key, "private", "blob", override_cfg)
-            .unwrap();
+        let override_cfg_id = pool.put_private_object(key, "private", "blob", override_cfg).unwrap();
 
         let extra_src = b"pub fn private_helper() {}\n";
-        let extra_src_id = pool
-            .put_private_object(key, "private", "blob", extra_src)
-            .unwrap();
+        let extra_src_id = pool.put_private_object(key, "private", "blob", extra_src).unwrap();
 
         // Private `src/` subtree merges with main's `src/`!
         let mut priv_src_entries = BTreeMap::new();
         priv_src_entries.insert(
             "secret.rs".into(),
-            TreeEntry { name: "secret.rs".into(), kind: EntryKind::File, mode: 0o600, size: extra_src.len() as u64, mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false, git_oid: None, object_id: Some(extra_src_id), symlink_target: None },
+            TreeEntry {
+                name: "secret.rs".into(),
+                kind: EntryKind::File,
+                mode: 0o600,
+                size: extra_src.len() as u64,
+                mtime: 1_750_000_000,
+                mtime_nsec: 0,
+                epoch_mtime: false,
+                git_oid: None,
+                object_id: Some(extra_src_id),
+                symlink_target: None,
+            },
         );
-        let priv_src_tree = Tree {
-            entries: priv_src_entries,
-        };
-        let priv_src_id = pool
-            .put_private_object(key, "private", "tree", &priv_src_tree.encode().unwrap())
-            .unwrap();
+        let priv_src_tree = Tree { entries: priv_src_entries };
+        let priv_src_id = pool.put_private_object(key, "private", "tree", &priv_src_tree.encode().unwrap()).unwrap();
 
         let mut root_entries = BTreeMap::new();
         root_entries.insert(
             ".env.secret".into(),
-            TreeEntry { name: ".env.secret".into(), kind: EntryKind::File, mode: 0o600, size: secret_bytes.len() as u64, mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false, git_oid: None, object_id: Some(secret_id), symlink_target: None },
+            TreeEntry {
+                name: ".env.secret".into(),
+                kind: EntryKind::File,
+                mode: 0o600,
+                size: secret_bytes.len() as u64,
+                mtime: 1_750_000_000,
+                mtime_nsec: 0,
+                epoch_mtime: false,
+                git_oid: None,
+                object_id: Some(secret_id),
+                symlink_target: None,
+            },
         );
         root_entries.insert(
             "config.toml".into(),
-            TreeEntry { name: "config.toml".into(), kind: EntryKind::File, mode: 0o644, size: override_cfg.len() as u64, mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false, git_oid: None, object_id: Some(override_cfg_id), symlink_target: None },
+            TreeEntry {
+                name: "config.toml".into(),
+                kind: EntryKind::File,
+                mode: 0o644,
+                size: override_cfg.len() as u64,
+                mtime: 1_750_000_000,
+                mtime_nsec: 0,
+                epoch_mtime: false,
+                git_oid: None,
+                object_id: Some(override_cfg_id),
+                symlink_target: None,
+            },
         );
         root_entries.insert(
             "src".into(),
-            TreeEntry { name: "src".into(), kind: EntryKind::Dir, mode: 0o755, size: 0, mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false, git_oid: None, object_id: Some(priv_src_id), symlink_target: None },
+            TreeEntry {
+                name: "src".into(),
+                kind: EntryKind::Dir,
+                mode: 0o755,
+                size: 0,
+                mtime: 1_750_000_000,
+                mtime_nsec: 0,
+                epoch_mtime: false,
+                git_oid: None,
+                object_id: Some(priv_src_id),
+                symlink_target: None,
+            },
         );
-        let priv_root = Tree {
-            entries: root_entries,
-        };
-        pool.put_private_object(key, "private", "tree", &priv_root.encode().unwrap())
-            .unwrap()
+        let priv_root = Tree { entries: root_entries };
+        pool.put_private_object(key, "private", "tree", &priv_root.encode().unwrap()).unwrap()
     }
 
     #[test]
@@ -170,19 +213,14 @@ mod tests {
         let priv_root = build_sample_private_layer(&pool, &priv_key);
 
         let tree_cache = Arc::new(TreeCache::new());
-        let layers = vec![
-            LayerSpec::git("main", main_root, 1_700_000_000),
-            LayerSpec::encrypted("private", priv_root, priv_key.clone()),
-        ];
+        let layers =
+            vec![LayerSpec::git("main", main_root, 1_700_000_000), LayerSpec::encrypted("private", priv_root, priv_key.clone())];
 
-        let line1 = open_vfs( "line-1", dir.join("line1"), pool.clone(), tree_cache.clone(), layers.clone(), 1_700_000_000);
+        let line1 = open_vfs("line-1", dir.join("line1"), pool.clone(), tree_cache.clone(), layers.clone(), 1_700_000_000);
 
         // Main file readable
         let readme = line1.lookup(ROOT_INO, "README.md").unwrap();
-        assert_eq!(
-            line1.read(readme.ino, 0, 1024).unwrap(),
-            b"hello from canonical main\n"
-        );
+        assert_eq!(line1.read(readme.ino, 0, 1024).unwrap(), b"hello from canonical main\n");
         // Git symlink readable
         let sym = line1.lookup(ROOT_INO, "readme_link").unwrap();
         assert_eq!(sym.kind, FileType::Symlink);
@@ -190,17 +228,11 @@ mod tests {
 
         // Private encrypted file transparently decrypted
         let secret = line1.lookup(ROOT_INO, ".env.secret").unwrap();
-        assert_eq!(
-            line1.read(secret.ino, 0, 1024).unwrap(),
-            b"API_KEY=super-secret-value\n"
-        );
+        assert_eq!(line1.read(secret.ino, 0, 1024).unwrap(), b"API_KEY=super-secret-value\n");
 
         // Private overrides main on colliding filename
         let cfg = line1.lookup(ROOT_INO, "config.toml").unwrap();
-        assert_eq!(
-            line1.read(cfg.ino, 0, 1024).unwrap(),
-            b"private override config\n"
-        );
+        assert_eq!(line1.read(cfg.ino, 0, 1024).unwrap(), b"private override config\n");
 
         // Merged directory `src/` contains BOTH `lib.rs` (main) and `secret.rs` (private),
         // AND reports st_nlink == 1 (fixing GNU/BSD `find` leaf optimization)!
@@ -215,7 +247,7 @@ mod tests {
         let misses_after_line1 = tree_cache.stats().tree_misses;
 
         // Second line shares the EXACT same Arc<TreeCache> -> ZERO extra tree decode misses!
-        let line2 = open_vfs( "line-2", dir.join("line2"), pool.clone(), tree_cache.clone(), layers, 1_700_000_000);
+        let line2 = open_vfs("line-2", dir.join("line2"), pool.clone(), tree_cache.clone(), layers, 1_700_000_000);
         let src2 = line2.lookup(ROOT_INO, "src").unwrap();
         let _ = line2.readdir(src2.ino, 0, 64).unwrap();
         assert_eq!(tree_cache.stats().tree_misses, misses_after_line1);
@@ -223,9 +255,15 @@ mod tests {
 
         // Wrong key must NEVER hit cached encrypted tree!
         let wrong_key = LayerKey::generate();
-        let bad_line = open_vfs( "bad", dir.join("bad"), pool, tree_cache, vec![LayerSpec::encrypted("private", priv_root, wrong_key)], 1_700_000_000);
+        let bad_line = open_vfs(
+            "bad",
+            dir.join("bad"),
+            pool,
+            tree_cache,
+            vec![LayerSpec::encrypted("private", priv_root, wrong_key)],
+            1_700_000_000,
+        );
         assert!(bad_line.lookup(ROOT_INO, ".env.secret").is_err());
-
     }
 
     #[test]
@@ -238,7 +276,14 @@ mod tests {
         let priv_root = build_sample_private_layer(&pool, &priv_key);
         let baseline = 1_700_000_000i64;
 
-        let vfs = open_vfs( "mtime-line", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![ LayerSpec::git("main", main_root, 1_720_000_000), LayerSpec::encrypted("private", priv_root, priv_key), ], baseline);
+        let vfs = open_vfs(
+            "mtime-line",
+            dir.join("state"),
+            pool,
+            Arc::new(TreeCache::new()),
+            vec![LayerSpec::git("main", main_root, 1_720_000_000), LayerSpec::encrypted("private", priv_root, priv_key)],
+            baseline,
+        );
 
         // Both main (1_720_000_000) and private (1_750_000_000) unmodified lower files
         // MUST report deterministic mtime <= baseline!
@@ -258,7 +303,6 @@ mod tests {
 
         // Unmodified sibling STILL has mtime <= baseline
         assert!(vfs.getattr(secret.ino).unwrap().mtime <= baseline);
-
     }
 
     #[test]
@@ -268,12 +312,9 @@ mod tests {
 
         // Create a lower Git tree with 550 files inside `bulk/`
         let blob_oid = gblob(&pool, b"x");
-        let bulk_entries: Vec<GitTreeEntry> = (0..550)
-            .map(|i| GitTreeEntry { mode: 0o100644, name: format!("file_{i:04}.txt"), oid: blob_oid })
-            .collect();
-        let bulk_oid = pool
-            .put_git_object(GitObjKind::Tree, &encode_git_tree(&bulk_entries))
-            .unwrap();
+        let bulk_entries: Vec<GitTreeEntry> =
+            (0..550).map(|i| GitTreeEntry { mode: 0o100644, name: format!("file_{i:04}.txt"), oid: blob_oid }).collect();
+        let bulk_oid = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&bulk_entries)).unwrap();
         let root_oid = pool
             .put_git_object(
                 GitObjKind::Tree,
@@ -281,13 +322,19 @@ mod tests {
             )
             .unwrap();
 
-        let vfs = open_vfs( "rmrf-line", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::git("main", root_oid, 1_700_000_000)], 1_700_000_000);
+        let vfs = open_vfs(
+            "rmrf-line",
+            dir.join("state"),
+            pool,
+            Arc::new(TreeCache::new()),
+            vec![LayerSpec::git("main", root_oid, 1_700_000_000)],
+            1_700_000_000,
+        );
 
         // Also create 50 extra upper files inside `bulk/` -> 600 total files!
         let bulk = vfs.lookup(ROOT_INO, "bulk").unwrap();
         for i in 550..600 {
-            vfs.create(bulk.ino, &format!("file_{i:04}.txt"), 0o644)
-                .unwrap();
+            vfs.create(bulk.ino, &format!("file_{i:04}.txt"), 0o644).unwrap();
         }
 
         // Simulate `rm -rf bulk/`: paginate readdir with small page size (17) and
@@ -311,14 +358,13 @@ mod tests {
         // Now `rmdir("bulk")` MUST succeed (zero skipped files, zero ENOTEMPTY)!
         vfs.rmdir(ROOT_INO, "bulk").unwrap();
         assert_eq!(vfs.lookup(ROOT_INO, "bulk"), Err(VfsError::NotFound));
-
     }
 
     #[test]
     fn forget_with_nlookup_gt_1_preserves_open_unlinked_file_until_final_forget() {
         let dir = tmp_dir("forget");
         let pool = ObjectPool::open(dir.join("objects")).unwrap();
-        let vfs = open_vfs( "forget-line", dir.join("state"), pool, Arc::new(TreeCache::new()), Vec::new(), 1_700_000_000);
+        let vfs = open_vfs("forget-line", dir.join("state"), pool, Arc::new(TreeCache::new()), Vec::new(), 1_700_000_000);
 
         // create -> nlookup = 1
         let f = vfs.create(ROOT_INO, "open_unlinked.bin", 0o644).unwrap();
@@ -332,10 +378,7 @@ mod tests {
 
         // Unlink while open (nlookup == 2): name vanishes, inode & backing upper file SURVIVE!
         vfs.unlink(ROOT_INO, "open_unlinked.bin").unwrap();
-        assert_eq!(
-            vfs.lookup(ROOT_INO, "open_unlinked.bin"),
-            Err(VfsError::NotFound)
-        );
+        assert_eq!(vfs.lookup(ROOT_INO, "open_unlinked.bin"), Err(VfsError::NotFound));
         assert!(!vfs.is_attached(f.ino));
         assert!(backing_path.is_file());
         assert_eq!(vfs.read(f.ino, 0, 64).unwrap(), b"precious open data");
@@ -344,16 +387,12 @@ mod tests {
         vfs.forget(f.ino, 1);
         assert!(backing_path.is_file());
         vfs.write(f.ino, 18, b" + appended").unwrap();
-        assert_eq!(
-            vfs.read(f.ino, 0, 64).unwrap(),
-            b"precious open data + appended"
-        );
+        assert_eq!(vfs.read(f.ino, 0, 64).unwrap(), b"precious open data + appended");
 
         // Final forget(1): nlookup drops 1 -> 0 AND detached -> upper file deleted & inode freed!
         vfs.forget(f.ino, 1);
         assert!(!backing_path.exists(), "upper file must be freed on final forget");
         assert_eq!(vfs.getattr(f.ino), Err(VfsError::NotFound));
-
     }
 
     #[test]
@@ -366,7 +405,18 @@ mod tests {
         let mut entries = BTreeMap::new();
         entries.insert(
             "huge.bin".into(),
-            TreeEntry { name: "huge.bin".into(), kind: EntryKind::File, mode: 0o644, size: big_payload.len() as u64, mtime: 1_700_000_000, mtime_nsec: 0, epoch_mtime: false, git_oid: None, object_id: Some(big_id), symlink_target: None },
+            TreeEntry {
+                name: "huge.bin".into(),
+                kind: EntryKind::File,
+                mode: 0o644,
+                size: big_payload.len() as u64,
+                mtime: 1_700_000_000,
+                mtime_nsec: 0,
+                epoch_mtime: false,
+                git_oid: None,
+                object_id: Some(big_id),
+                symlink_target: None,
+            },
         );
         let tree_id = pool_src.put_blob(&Tree { entries }.encode().unwrap()).unwrap();
 
@@ -387,36 +437,25 @@ mod tests {
             }
         }
 
-        let fetcher = Arc::new(CountingFetcher {
-            src: pool_src,
-            big_id,
-            big_fetches: AtomicUsize::new(0),
-        });
-        let pool_local = ObjectPool::open(dir.join("local-objects"))
-            .unwrap()
-            .with_fetcher(fetcher.clone());
+        let fetcher = Arc::new(CountingFetcher { src: pool_src, big_id, big_fetches: AtomicUsize::new(0) });
+        let pool_local = ObjectPool::open(dir.join("local-objects")).unwrap().with_fetcher(fetcher.clone());
 
-        let vfs = open_vfs( "trunc-line", dir.join("state"), pool_local, Arc::new(TreeCache::new()), vec![LayerSpec::layr("base", tree_id)], 1_700_000_000);
+        let vfs = open_vfs(
+            "trunc-line",
+            dir.join("state"),
+            pool_local,
+            Arc::new(TreeCache::new()),
+            vec![LayerSpec::layr("base", tree_id)],
+            1_700_000_000,
+        );
 
         let huge = vfs.lookup(ROOT_INO, "huge.bin").unwrap();
         assert_eq!(huge.size, 256 * 1024);
 
         // `truncate(0)` MUST NOT fetch or copy up `big_id`!
-        let after = vfs
-            .setattr(
-                huge.ino,
-                SetAttr {
-                    size: Some(0),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+        let after = vfs.setattr(huge.ino, SetAttr { size: Some(0), ..Default::default() }).unwrap();
         assert_eq!(after.size, 0);
-        assert_eq!(
-            fetcher.big_fetches.load(Ordering::SeqCst),
-            0,
-            "truncate(0) must NEVER copy-up/fetch the old lower blob!"
-        );
+        assert_eq!(fetcher.big_fetches.load(Ordering::SeqCst), 0, "truncate(0) must NEVER copy-up/fetch the old lower blob!");
         assert!(vfs.read(huge.ino, 0, 64).unwrap().is_empty());
 
         // Subsequent write succeeds cleanly on the empty upper file
@@ -441,15 +480,15 @@ mod tests {
                 kind: EntryKind::File,
                 mode: 0o444, // read-only file too!
                 size: 12,
-                mtime: 1_700_000_000, mtime_nsec: 0, epoch_mtime: false,
+                mtime: 1_700_000_000,
+                mtime_nsec: 0,
+                epoch_mtime: false,
                 git_oid: None,
                 object_id: Some(mod_file_id),
                 symlink_target: None,
             },
         );
-        let ro_tree_id = pool
-            .put_blob(&Tree { entries: ro_entries }.encode().unwrap())
-            .unwrap();
+        let ro_tree_id = pool.put_blob(&Tree { entries: ro_entries }.encode().unwrap()).unwrap();
 
         let mut root_entries = BTreeMap::new();
         root_entries.insert(
@@ -459,23 +498,24 @@ mod tests {
                 kind: EntryKind::Dir,
                 mode: 0o555, // read-only directory!
                 size: 0,
-                mtime: 1_700_000_000, mtime_nsec: 0, epoch_mtime: false,
+                mtime: 1_700_000_000,
+                mtime_nsec: 0,
+                epoch_mtime: false,
                 git_oid: None,
                 object_id: Some(ro_tree_id),
                 symlink_target: None,
             },
         );
-        let root_id = pool
-            .put_blob(
-                &Tree {
-                    entries: root_entries,
-                }
-                .encode()
-                .unwrap(),
-            )
-            .unwrap();
+        let root_id = pool.put_blob(&Tree { entries: root_entries }.encode().unwrap()).unwrap();
 
-        let vfs = open_vfs( "ro-line", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::layr("base", root_id)], 1_700_000_000);
+        let vfs = open_vfs(
+            "ro-line",
+            dir.join("state"),
+            pool,
+            Arc::new(TreeCache::new()),
+            vec![LayerSpec::layr("base", root_id)],
+            1_700_000_000,
+        );
 
         let ro_dir = vfs.lookup(ROOT_INO, "ro_vendor").unwrap();
         assert_eq!(ro_dir.mode, 0o555);
@@ -493,7 +533,6 @@ mod tests {
         assert_eq!(vfs.read(extra.ino, 0, 16).unwrap(), b"ok");
         // Logical mode on parent dir remains 0o555!
         assert_eq!(vfs.getattr(ro_dir.ino).unwrap().mode, 0o555);
-
     }
 
     #[test]
@@ -502,7 +541,14 @@ mod tests {
         let pool = ObjectPool::open(dir.join("objects")).unwrap();
         let main_root = build_sample_git_main(&pool);
 
-        let vfs = open_vfs( "epoch-line", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::git("main", main_root, 1_700_000_000)], 1_700_000_000);
+        let vfs = open_vfs(
+            "epoch-line",
+            dir.join("state"),
+            pool,
+            Arc::new(TreeCache::new()),
+            vec![LayerSpec::git("main", main_root, 1_700_000_000)],
+            1_700_000_000,
+        );
 
         // Make some edits before checkpoint
         let readme = vfs.lookup(ROOT_INO, "README.md").unwrap();
@@ -513,10 +559,7 @@ mod tests {
         let t0 = Instant::now();
         let cp0 = vfs.checkpoint("before-disaster").unwrap();
         let cp_elapsed = t0.elapsed();
-        assert!(
-            cp_elapsed.as_millis() < 50,
-            "checkpoint should be sub-ms (got {cp_elapsed:?})"
-        );
+        assert!(cp_elapsed.as_millis() < 50, "checkpoint should be sub-ms (got {cp_elapsed:?})");
 
         // Disaster: delete README.md, delete notes.txt, overwrite src/lib.rs, create junk!
         vfs.unlink(ROOT_INO, "README.md").unwrap();
@@ -534,39 +577,23 @@ mod tests {
         let t1 = Instant::now();
         vfs.rollback(cp0).unwrap();
         let rb_elapsed = t1.elapsed();
-        assert!(
-            rb_elapsed.as_millis() < 50,
-            "rollback should be sub-ms (got {rb_elapsed:?})"
-        );
+        assert!(rb_elapsed.as_millis() < 50, "rollback should be sub-ms (got {rb_elapsed:?})");
 
         // Everything from cp0 is 100% restored, and post-checkpoint junk is gone!
         let readme_restored = vfs.lookup(ROOT_INO, "README.md").unwrap();
-        assert_eq!(
-            vfs.read(readme_restored.ino, 0, 128).unwrap(),
-            b"v1 edited readmeical main\n"
-        );
+        assert_eq!(vfs.read(readme_restored.ino, 0, 128).unwrap(), b"v1 edited readmeical main\n");
         let notes_restored = vfs.lookup(ROOT_INO, "notes.txt").unwrap();
-        assert_eq!(
-            vfs.read(notes_restored.ino, 0, 128).unwrap(),
-            b"important notes v1"
-        );
+        assert_eq!(vfs.read(notes_restored.ino, 0, 128).unwrap(), b"important notes v1");
         let src_restored = vfs.lookup(ROOT_INO, "src").unwrap();
         let lib_restored = vfs.lookup(src_restored.ino, "lib.rs").unwrap();
-        assert_eq!(
-            vfs.read(lib_restored.ino, 0, 128).unwrap(),
-            b"pub fn answer() -> i32 { 42 }\n"
-        );
+        assert_eq!(vfs.read(lib_restored.ino, 0, 128).unwrap(), b"pub fn answer() -> i32 { 42 }\n");
         assert_eq!(vfs.lookup(ROOT_INO, "junk.tmp"), Err(VfsError::NotFound));
 
         // Modify restored upper file in new epoch, then rollback to cp0 AGAIN -> CoW isolation!
         vfs.write(notes_restored.ino, 0, b"MUTATED AFTER ROLLBACK").unwrap();
         vfs.rollback(cp0).unwrap();
         let notes_again = vfs.lookup(ROOT_INO, "notes.txt").unwrap();
-        assert_eq!(
-            vfs.read(notes_again.ino, 0, 128).unwrap(),
-            b"important notes v1"
-        );
-
+        assert_eq!(vfs.read(notes_again.ino, 0, 128).unwrap(), b"important notes v1");
     }
 
     #[test]
@@ -581,9 +608,14 @@ mod tests {
             )
             .unwrap();
 
-        let vfs = Arc::new(
-            open_vfs( "case-line", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::git("main", root_oid, 1_700_000_000)], 1_700_000_000),
-        );
+        let vfs = Arc::new(open_vfs(
+            "case-line",
+            dir.join("state"),
+            pool,
+            Arc::new(TreeCache::new()),
+            vec![LayerSpec::git("main", root_oid, 1_700_000_000)],
+            1_700_000_000,
+        ));
 
         // Case-only rename `Foo.txt` -> `foo.txt` works cleanly even on case-insensitive macOS APFS!
         let foo = vfs.lookup(ROOT_INO, "Foo.txt").unwrap();
@@ -627,7 +659,6 @@ mod tests {
             h.join().unwrap();
         }
         assert!(vfs.fd_cache().stats().active_fds <= DEFAULT_FD_CACHE_CAPACITY);
-
     }
 
     #[test]
@@ -640,27 +671,20 @@ mod tests {
 
         let proj = ProjectVfs::new("attar", tree_cache.clone());
 
-        let line_a = Arc::new(
-            open_vfs( "a", dir.join("state-a"), pool.clone(), tree_cache.clone(), layers.clone(), 1_700_000_000),
-        );
-        let line_b = Arc::new(
-            open_vfs( "b", dir.join("state-b"), pool.clone(), tree_cache.clone(), layers.clone(), 1_700_000_000),
-        );
-        let run_r1 = Arc::new(
-            open_vfs( "r1", dir.join("state-r1"), pool.clone(), tree_cache.clone(), layers.clone(), 1_700_000_000),
-        );
+        let line_a =
+            Arc::new(open_vfs("a", dir.join("state-a"), pool.clone(), tree_cache.clone(), layers.clone(), 1_700_000_000));
+        let line_b =
+            Arc::new(open_vfs("b", dir.join("state-b"), pool.clone(), tree_cache.clone(), layers.clone(), 1_700_000_000));
+        let run_r1 =
+            Arc::new(open_vfs("r1", dir.join("state-r1"), pool.clone(), tree_cache.clone(), layers.clone(), 1_700_000_000));
 
         proj.add_line("a", line_a.clone()).unwrap();
         proj.add_line("b", line_b.clone()).unwrap();
         proj.add_run("r1", run_r1.clone()).unwrap();
 
         // Install managed symlinks `.git` and `target` on line `a`
-        line_a
-            .set_managed_link(".git", "/native/cache/a/.git")
-            .unwrap();
-        line_a
-            .set_managed_link("target", "/native/cache/a/target")
-            .unwrap();
+        line_a.set_managed_link(".git", "/native/cache/a/.git").unwrap();
+        line_a.set_managed_link("target", "/native/cache/a/target").unwrap();
 
         // Traverse through the SINGLE ProjectVfs volume: `/` -> `lines` -> `a`, `b` and `runs` -> `r1`
         let root_page = proj.readdir(PROJECT_ROOT_INO, 0, 32).unwrap();
@@ -709,17 +733,17 @@ mod tests {
         assert_eq!(proj_read(r1_lib.ino), b"pub fn answer() -> i32 { 42 }\n");
 
         // Cross-line rename must return CrossDevice (`EXDEV`)
-        assert_eq!(
-            proj.rename(a_root.ino, "README.md", b_root.ino, "README2.md"),
-            Err(VfsError::CrossDevice)
-        );
+        assert_eq!(proj.rename(a_root.ino, "README.md", b_root.ino, "README2.md"), Err(VfsError::CrossDevice));
 
         // The O(dirty) overlap radar detects the exact overlap on `src/lib.rs`!
         let lines = || proj.list_lines().into_iter().filter_map(|name| proj.line(&name).map(|vfs| (name, vfs)));
         assert_eq!(overlap::collect_line_who_else(lines(), "src/lib.rs").1, ["a", "b"]);
         assert_eq!(overlap::collect_line_who_else(lines(), "only_b.txt").1, ["b"]);
         let siblings = vec![("b".to_string(), line_b.clone())];
-        assert_eq!(overlap::collect_line_overlaps(Some(&line_a), siblings), BTreeMap::from([("src/lib.rs".to_string(), vec!["b".to_string()])]));
+        assert_eq!(
+            overlap::collect_line_overlaps(Some(&line_a), siblings),
+            BTreeMap::from([("src/lib.rs".to_string(), vec!["b".to_string()])])
+        );
 
         // Built-in `git fsmonitor` v2 query returns exact dirty file since `tok0` in O(dirty)!
         let (tok1, changed) = proj.fsmonitor_since("a", tok0).unwrap();
@@ -728,28 +752,19 @@ mod tests {
         assert!(changed_again.is_empty());
 
         // `< 1 ms` CoW fork of live dirty line `a` -> `a-fork`
-        let a_fork = proj
-            .fork_line("a", "a-fork", dir.join("state-a-fork"))
-            .unwrap();
+        let a_fork = proj.fork_line("a", "a-fork", dir.join("state-a-fork")).unwrap();
         assert!(a_fork.managed_links().is_empty());
         assert!(a_fork.lookup(ROOT_INO, "target").is_err());
         assert!(line_a.lookup(ROOT_INO, "target").is_ok());
         let af_src = a_fork.lookup(ROOT_INO, "src").unwrap();
         let af_lib = a_fork.lookup(af_src.ino, "lib.rs").unwrap();
-        assert!(
-            a_fork
-                .read(af_lib.ino, 0, 64)
-                .unwrap()
-                .starts_with(b"// line a edit\n")
-        );
+        assert!(a_fork.read(af_lib.ino, 0, 64).unwrap().starts_with(b"// line a edit\n"));
         // Fork is independent: writing to `a-fork` doesn't mutate `a`!
         a_fork.write(af_lib.ino, 0, b"// fork only!\n").unwrap();
         assert!(proj_read(a_lib.ino).starts_with(b"// line a edit\n"));
 
         // Test switch_base (reset_upper = true) + reopen + journal replay preserves `.git` & `target`!
-        line_a
-            .switch_base(layers.clone(), Some(1_700_000_100), true)
-            .unwrap();
+        line_a.switch_base(layers.clone(), Some(1_700_000_100), true).unwrap();
         assert!(line_a.dirty_paths().is_empty());
         let git_after_reset = line_a.lookup(ROOT_INO, ".git").unwrap();
         assert_eq!(line_a.readlink(git_after_reset.ino).unwrap(), "/native/cache/a/.git");
@@ -760,7 +775,7 @@ mod tests {
         proj.remove_line("a").unwrap();
         drop(line_a);
 
-        let line_a_reopened = open_vfs( "a", dir.join("state-a"), pool, tree_cache, layers, 1_700_000_100);
+        let line_a_reopened = open_vfs("a", dir.join("state-a"), pool, tree_cache, layers, 1_700_000_100);
         let git_replayed = line_a_reopened.lookup(ROOT_INO, ".git").unwrap();
         assert_eq!(line_a_reopened.readlink(git_replayed.ino).unwrap(), "/native/cache/a/.git");
         let target_replayed = line_a_reopened.lookup(ROOT_INO, "target").unwrap();
@@ -789,16 +804,18 @@ mod tests {
             }
         }
 
-        let spy = Arc::new(FetchSpy {
-            remote: remote_pool,
-            fetched_git: AtomicUsize::new(0),
-        });
-        let local_pool = ObjectPool::open(dir.join("local"))
-            .unwrap()
-            .with_fetcher(spy.clone());
+        let spy = Arc::new(FetchSpy { remote: remote_pool, fetched_git: AtomicUsize::new(0) });
+        let local_pool = ObjectPool::open(dir.join("local")).unwrap().with_fetcher(spy.clone());
         let tree_cache = Arc::new(TreeCache::new());
 
-        let vfs = open_vfs( "stream-line", dir.join("state"), local_pool, tree_cache, vec![LayerSpec::git("main", main_root, 1_700_000_000)], 1_700_000_000);
+        let vfs = open_vfs(
+            "stream-line",
+            dir.join("state"),
+            local_pool,
+            tree_cache,
+            vec![LayerSpec::git("main", main_root, 1_700_000_000)],
+            1_700_000_000,
+        );
 
         // Listing root triggers a transparent tree fetch.
         let page = vfs.readdir(ROOT_INO, 0, 32).unwrap();
@@ -806,10 +823,7 @@ mod tests {
         assert!(spy.fetched_git.load(Ordering::SeqCst) > 0);
 
         let readme = vfs.lookup(ROOT_INO, "README.md").unwrap();
-        assert_eq!(
-            vfs.read(readme.ino, 0, 64).unwrap(),
-            b"hello from canonical main\n"
-        );
+        assert_eq!(vfs.read(readme.ino, 0, 64).unwrap(), b"hello from canonical main\n");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -819,8 +833,20 @@ mod tests {
         let dir = tmp_dir("xattrs");
         let pool = ObjectPool::open(dir.join("objects")).unwrap();
         let readme = gblob(&pool, b"base\n");
-        let root = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "README.md".into(), oid: readme }])).unwrap();
-        let vfs = open_vfs("xattr-line", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::git("main", root, 1_700_000_000)], 1_700_000_000);
+        let root = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "README.md".into(), oid: readme }]),
+            )
+            .unwrap();
+        let vfs = open_vfs(
+            "xattr-line",
+            dir.join("state"),
+            pool,
+            Arc::new(TreeCache::new()),
+            vec![LayerSpec::git("main", root, 1_700_000_000)],
+            1_700_000_000,
+        );
         let f = vfs.lookup(ROOT_INO, "README.md").unwrap();
         let before = vfs.getattr(f.ino).unwrap();
 
@@ -879,13 +905,31 @@ mod tests {
         let mut entries = BTreeMap::new();
         entries.insert(
             "big.bin".into(),
-            TreeEntry { name: "big.bin".into(), kind: EntryKind::File, mode: 0o644, size: payload.len() as u64, mtime: 1_700_000_000, mtime_nsec: 0, epoch_mtime: false, git_oid: None, object_id: Some(big_id), symlink_target: None },
+            TreeEntry {
+                name: "big.bin".into(),
+                kind: EntryKind::File,
+                mode: 0o644,
+                size: payload.len() as u64,
+                mtime: 1_700_000_000,
+                mtime_nsec: 0,
+                epoch_mtime: false,
+                git_oid: None,
+                object_id: Some(big_id),
+                symlink_target: None,
+            },
         );
         let root_id = pool.put_blob(&Tree { entries }.encode().unwrap()).unwrap();
 
         // Default TreeCache includes a 64 MiB ChunkCache shared across all lines.
         let tree_cache = Arc::new(TreeCache::new());
-        let vfs = open_vfs( "chunk-line", dir.join("state"), pool.clone(), tree_cache.clone(), vec![LayerSpec::layr("base", root_id)], 1_700_000_000);
+        let vfs = open_vfs(
+            "chunk-line",
+            dir.join("state"),
+            pool.clone(),
+            tree_cache.clone(),
+            vec![LayerSpec::layr("base", root_id)],
+            1_700_000_000,
+        );
 
         let big = vfs.lookup(ROOT_INO, "big.bin").unwrap();
         assert_eq!(big.size, payload.len() as u64);
@@ -920,24 +964,25 @@ mod tests {
                     kind: EntryKind::File,
                     mode: 0o644,
                     size: data.len() as u64,
-                    mtime: 1_700_000_000, mtime_nsec: 0, epoch_mtime: false,
+                    mtime: 1_700_000_000,
+                    mtime_nsec: 0,
+                    epoch_mtime: false,
                     git_oid: None,
                     object_id: Some(id),
                     symlink_target: None,
                 },
             );
         }
-        let small_root = pool
-            .put_blob(
-                &Tree {
-                    entries: small_entries,
-                }
-                .encode()
-                .unwrap(),
-            )
-            .unwrap();
+        let small_root = pool.put_blob(&Tree { entries: small_entries }.encode().unwrap()).unwrap();
         let small_tc = Arc::new(TreeCache::new().with_chunk_cache_bytes(256 * 1024));
-        let small_vfs = open_vfs( "small-cache", dir.join("state-small"), pool, small_tc.clone(), vec![LayerSpec::layr("base", small_root)], 1_700_000_000);
+        let small_vfs = open_vfs(
+            "small-cache",
+            dir.join("state-small"),
+            pool,
+            small_tc.clone(),
+            vec![LayerSpec::layr("base", small_root)],
+            1_700_000_000,
+        );
 
         for idx in 0u8..4 {
             let f = small_vfs.lookup(ROOT_INO, &format!("f{idx}.bin")).unwrap();
@@ -946,12 +991,7 @@ mod tests {
         }
         let small_stats = small_tc.chunk_cache().stats();
         assert!(small_stats.bytes_used <= 256 * 1024);
-        assert!(
-            small_stats.evictions >= 2,
-            "expected >= 2 LRU evictions, got {}",
-            small_stats.evictions
-        );
-
+        assert!(small_stats.evictions >= 2, "expected >= 2 LRU evictions, got {}", small_stats.evictions);
     }
 
     #[test]
@@ -967,7 +1007,14 @@ mod tests {
             )
             .unwrap();
 
-        let vfs = open_vfs( "inval-line", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::git("main", main_v1, 1_700_000_000)], 1_700_000_000);
+        let vfs = open_vfs(
+            "inval-line",
+            dir.join("state"),
+            pool,
+            Arc::new(TreeCache::new()),
+            vec![LayerSpec::git("main", main_v1, 1_700_000_000)],
+            1_700_000_000,
+        );
 
         let readme = vfs.lookup(ROOT_INO, "README.md").unwrap();
         let gen_before_rb = readme.generation;
@@ -981,15 +1028,11 @@ mod tests {
 
         let rb_targets = vfs.rollback_with_invalidations(cp0).unwrap();
         assert!(
-            rb_targets
-                .iter()
-                .any(|t| t.parent_ino == ROOT_INO && t.name == "README.md"),
+            rb_targets.iter().any(|t| t.parent_ino == ROOT_INO && t.name == "README.md"),
             "rollback must include README.md in invalidation targets: {rb_targets:?}"
         );
         assert!(
-            rb_targets
-                .iter()
-                .any(|t| t.parent_ino == ROOT_INO && t.name == "junk.tmp" && t.ino == Some(junk.ino)),
+            rb_targets.iter().any(|t| t.parent_ino == ROOT_INO && t.name == "junk.tmp" && t.ino == Some(junk.ino)),
             "rollback must include created junk.tmp in invalidation targets: {rb_targets:?}"
         );
 
@@ -1004,19 +1047,12 @@ mod tests {
         // Now test a resetting base switch bumps generation and reports targets.
         let gen_before_sb = readme_after_rb.generation;
         let sb_targets = vfs
-            .switch_base_clearing_paths(
-                vec![LayerSpec::git("main", main_v2, 1_700_000_200)],
-                Some(1_700_000_200),
-                true,
-                &[],
-            )
+            .switch_base_clearing_paths(vec![LayerSpec::git("main", main_v2, 1_700_000_200)], Some(1_700_000_200), true, &[])
             .unwrap();
         assert!(
-            sb_targets.iter().any(|t| {
-                t.parent_ino == ROOT_INO
-                    && t.name == "README.md"
-                    && t.ino == Some(readme_after_rb.ino)
-            }),
+            sb_targets
+                .iter()
+                .any(|t| { t.parent_ino == ROOT_INO && t.name == "README.md" && t.ino == Some(readme_after_rb.ino) }),
             "switch_base must include README.md in invalidation targets: {sb_targets:?}"
         );
         let readme_after_sb = vfs.lookup(ROOT_INO, "README.md").unwrap();
@@ -1027,7 +1063,6 @@ mod tests {
             gen_before_sb
         );
         assert_eq!(vfs.read(readme_after_sb.ino, 0, 64).unwrap(), b"v2 readme\n");
-
     }
 
     #[test]
@@ -1051,11 +1086,7 @@ mod tests {
         assert!(compiled.is_mkdir_allowed("crates/foo"));
         assert!(!compiled.is_mkdir_allowed("other"));
 
-        let ro_policy = WritePolicy {
-            read_only: true,
-            allow_write: vec!["**".into()],
-            deny_write: Vec::new(),
-        };
+        let ro_policy = WritePolicy { read_only: true, allow_write: vec!["**".into()], deny_write: Vec::new() };
         let ro_compiled = ro_policy.compile();
         assert!(!ro_compiled.is_write_allowed("crates/foo/src/lib.rs"));
         assert!(!ro_compiled.is_mkdir_allowed("crates"));
@@ -1081,24 +1112,12 @@ mod tests {
 
         // Writes/creates/symlinks/unlinks/setattrs outside allow_write fail with EROFS.
         assert_eq!(vfs.create(ROOT_INO, "blocked.txt", 0o644), Err(VfsError::ReadOnly));
-        assert_eq!(
-            vfs.symlink(ROOT_INO, "bad_link", "README.md"),
-            Err(VfsError::ReadOnly)
-        );
+        assert_eq!(vfs.symlink(ROOT_INO, "bad_link", "README.md"), Err(VfsError::ReadOnly));
         assert_eq!(vfs.unlink(ROOT_INO, "README.md"), Err(VfsError::ReadOnly));
         assert_eq!(vfs.mkdir(ROOT_INO, "other_dir", 0o755), Err(VfsError::ReadOnly));
         let readme = vfs.lookup(ROOT_INO, "README.md").unwrap();
         assert_eq!(vfs.write(readme.ino, 0, b"nope"), Err(VfsError::ReadOnly));
-        assert_eq!(
-            vfs.setattr(
-                readme.ino,
-                SetAttr {
-                    mode: Some(0o600),
-                    ..Default::default()
-                }
-            ),
-            Err(VfsError::ReadOnly)
-        );
+        assert_eq!(vfs.setattr(readme.ino, SetAttr { mode: Some(0o600), ..Default::default() }), Err(VfsError::ReadOnly));
 
         // Intermediate parent directories leading to `crates/foo/**` succeed on `mkdir`,
         // while creating files directly inside `crates/` is still blocked!
@@ -1109,33 +1128,17 @@ mod tests {
         // Inside `crates/foo/**`: create, write, setattr, symlink, rename, unlink, rmdir all work!
         let ok_file = vfs.create(foo.ino, "ok.rs", 0o644).unwrap();
         vfs.write(ok_file.ino, 0, b"fn ok() {}").unwrap();
-        vfs.setattr(
-            ok_file.ino,
-            SetAttr {
-                mode: Some(0o600),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        vfs.setattr(ok_file.ino, SetAttr { mode: Some(0o600), ..Default::default() }).unwrap();
         let link = vfs.symlink(foo.ino, "ok_link", "ok.rs").unwrap();
         assert_eq!(vfs.readlink(link.ino).unwrap(), "ok.rs");
         vfs.unlink(foo.ino, "ok_link").unwrap();
 
         // `deny_write` overrides `allow_write` inside `crates/foo/**`.
-        assert_eq!(
-            vfs.create(foo.ino, "secret.key", 0o644),
-            Err(VfsError::ReadOnly)
-        );
+        assert_eq!(vfs.create(foo.ino, "secret.key", 0o644), Err(VfsError::ReadOnly));
 
         // `rename` checks BOTH source and destination!
-        assert_eq!(
-            vfs.rename(foo.ino, "ok.rs", ROOT_INO, "escaped.rs"),
-            Err(VfsError::ReadOnly)
-        );
-        assert_eq!(
-            vfs.rename(ROOT_INO, "README.md", foo.ino, "stolen.md"),
-            Err(VfsError::ReadOnly)
-        );
+        assert_eq!(vfs.rename(foo.ino, "ok.rs", ROOT_INO, "escaped.rs"), Err(VfsError::ReadOnly));
+        assert_eq!(vfs.rename(ROOT_INO, "README.md", foo.ino, "stolen.md"), Err(VfsError::ReadOnly));
         vfs.rename(foo.ino, "ok.rs", foo.ino, "renamed.rs").unwrap();
         let sub = vfs.mkdir(foo.ino, "sub", 0o755).unwrap();
         assert_eq!(sub.kind, FileType::Directory);
@@ -1145,14 +1148,10 @@ mod tests {
         assert_eq!(vfs.rmdir(ROOT_INO, "crates"), Err(VfsError::ReadOnly));
 
         // Dynamic `set_write_policy` to read_only immediately blocks even `crates/foo/**`!
-        vfs.set_write_policy(WritePolicy {
-            read_only: true,
-            ..Default::default()
-        });
+        vfs.set_write_policy(WritePolicy { read_only: true, ..Default::default() });
         let renamed = vfs.lookup(foo.ino, "renamed.rs").unwrap();
         assert_eq!(vfs.write(renamed.ino, 0, b"blocked"), Err(VfsError::ReadOnly));
         assert_eq!(vfs.unlink(foo.ino, "renamed.rs"), Err(VfsError::ReadOnly));
-
     }
 
     #[test]
@@ -1163,32 +1162,30 @@ mod tests {
         let tree_cache = Arc::new(TreeCache::new());
         let registry = Arc::new(OverlapRegistry::new());
 
-        let vfs = Arc::new(LineVfs::open(
-            LineConfig::new(
-                "reactive-line",
-                dir.join("state"),
-                pool,
-                tree_cache,
-                vec![LayerSpec::git("main", main_root, 1_700_000_000)],
-                1_700_000_000,
+        let vfs = Arc::new(
+            LineVfs::open(
+                LineConfig::new(
+                    "reactive-line",
+                    dir.join("state"),
+                    pool,
+                    tree_cache,
+                    vec![LayerSpec::git("main", main_root, 1_700_000_000)],
+                    1_700_000_000,
+                )
+                .with_overlap_registry(registry.clone()),
             )
-            .with_overlap_registry(registry.clone()),
-        )
-        .unwrap());
+            .unwrap(),
+        );
 
         let seq_before = registry.dirty_seq();
-        let events: Arc<Mutex<Vec<(String, String, u64, Vec<String>)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        let events: Arc<Mutex<Vec<(String, String, u64, Vec<String>)>>> = Arc::new(Mutex::new(Vec::new()));
 
         let vfs_cb = Arc::downgrade(&vfs);
         let ev_cb = events.clone();
         let cb: DirtyEventCallback = Arc::new(move |line, path, seq| {
             // Querying the line inside the callback MUST NOT deadlock!
             let dirty = vfs_cb.upgrade().unwrap().dirty_paths();
-            ev_cb
-                .lock()
-                .unwrap()
-                .push((line.to_string(), path.to_string(), seq, dirty));
+            ev_cb.lock().unwrap().push((line.to_string(), path.to_string(), seq, dirty));
         });
         registry.set_dirty_listener(Some(cb));
 
@@ -1197,29 +1194,19 @@ mod tests {
         // 2. Write to the newly created file (already dirty; must still emit event!)
         vfs.write(created.ino, 0, b"hello reactive stream").unwrap();
         // 3. Rename the file (`draft.txt` -> `final.txt`)
-        vfs.rename(ROOT_INO, "draft.txt", ROOT_INO, "final.txt")
-            .unwrap();
+        vfs.rename(ROOT_INO, "draft.txt", ROOT_INO, "final.txt").unwrap();
         // 4. Unlink the renamed file
         vfs.unlink(ROOT_INO, "final.txt").unwrap();
 
         let captured = events.lock().unwrap();
-        let expected_paths = ["draft.txt",
-            "draft.txt",
-            "draft.txt",
-            "final.txt",
-            "final.txt"];
+        let expected_paths = ["draft.txt", "draft.txt", "draft.txt", "final.txt", "final.txt"];
         assert_eq!(captured.len(), expected_paths.len());
 
         let mut prev_seq = seq_before;
-        for ((line, path, seq, dirty), expected_path) in
-            captured.iter().zip(expected_paths.iter())
-        {
+        for ((line, path, seq, dirty), expected_path) in captured.iter().zip(expected_paths.iter()) {
             assert_eq!(line, "reactive-line");
             assert_eq!(path, expected_path);
-            assert!(
-                *seq > prev_seq,
-                "dirty sequence numbers must be strictly increasing ({seq} <= {prev_seq})"
-            );
+            assert!(*seq > prev_seq, "dirty sequence numbers must be strictly increasing ({seq} <= {prev_seq})");
             assert!(
                 dirty.contains(&(*expected_path).to_string()),
                 "dirty_paths() inside callback must already contain {expected_path:?}"
@@ -1237,23 +1224,53 @@ mod tests {
     fn switch_base_reports_changed_paths_instead_of_voiding_tokens() {
         let dir = tmp_dir("switch-base-fsmonitor");
         let pool = ObjectPool::open(dir.join("objects")).unwrap();
-        let tree = |entries: &[(u32, &str, GitOid)]| pool.put_git_object(GitObjKind::Tree, &encode_git_tree(
-            &entries.iter().map(|(mode, name, oid)| GitTreeEntry { mode: *mode, name: (*name).into(), oid: *oid }).collect::<Vec<_>>())).unwrap();
-        let (x, y, z, z2, w, top) = (gblob(&pool, b"x\n"), gblob(&pool, b"y\n"), gblob(&pool, b"z\n"), gblob(&pool, b"z2\n"), gblob(&pool, b"w\n"), gblob(&pool, b"top\n"));
+        let tree = |entries: &[(u32, &str, GitOid)]| {
+            pool.put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(
+                    &entries
+                        .iter()
+                        .map(|(mode, name, oid)| GitTreeEntry { mode: *mode, name: (*name).into(), oid: *oid })
+                        .collect::<Vec<_>>(),
+                ),
+            )
+            .unwrap()
+        };
+        let (x, y, z, z2, w, top) = (
+            gblob(&pool, b"x\n"),
+            gblob(&pool, b"y\n"),
+            gblob(&pool, b"z\n"),
+            gblob(&pool, b"z2\n"),
+            gblob(&pool, b"w\n"),
+            gblob(&pool, b"top\n"),
+        );
         let x2 = gblob(&pool, b"x edited\n");
         let a_old = tree(&[(0o100644, "x", x), (0o100644, "y", y)]);
         let a_new = tree(&[(0o100644, "x", x2), (0o100644, "y", y)]);
         let (b_old, b_new, c) = (tree(&[(0o100644, "z", z)]), tree(&[(0o100644, "z", z2)]), tree(&[(0o100644, "w", w)]));
         let root_old = tree(&[(0o040000, "a", a_old), (0o040000, "b", b_old), (0o100644, "top", top)]);
         let root_new = tree(&[(0o040000, "a", a_new), (0o040000, "b", b_new), (0o040000, "c", c)]);
-        let vfs = open_vfs("fsmn", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::git("main", root_old, 1_700_000_000)], 1_700_000_000);
+        let vfs = open_vfs(
+            "fsmn",
+            dir.join("state"),
+            pool,
+            Arc::new(TreeCache::new()),
+            vec![LayerSpec::git("main", root_old, 1_700_000_000)],
+            1_700_000_000,
+        );
         let before = vfs.fsmonitor_query_v2("0").0;
         let a = vfs.lookup(ROOT_INO, "a").unwrap().ino;
         let xi = vfs.lookup(a, "x").unwrap().ino;
         vfs.write(xi, 0, b"x edited\n").unwrap();
         let edited = vfs.fsmonitor_query_v2("0").0;
         // A snap of `a/x` that also brings a sibling's changes to `b/z`, `c/w` and `top`.
-        vfs.switch_base_clearing_paths(vec![LayerSpec::git("main", root_new, 1_700_000_100)], Some(1_700_000_100), false, &["a/x".into()]).unwrap();
+        vfs.switch_base_clearing_paths(
+            vec![LayerSpec::git("main", root_new, 1_700_000_100)],
+            Some(1_700_000_100),
+            false,
+            &["a/x".into()],
+        )
+        .unwrap();
         let moved: BTreeSet<String> = ["a/x", "b/z", "c", "c/w", "top"].map(String::from).into();
         for (token, label) in [(&before, "before the edit"), (&edited, "after the edit")] {
             let paths: BTreeSet<String> = vfs.fsmonitor_query_v2(token).1.into_iter().collect();
@@ -1269,9 +1286,18 @@ mod tests {
         let dir = tmp_dir("open-for-write");
         let pool = ObjectPool::open(dir.join("objects")).unwrap();
         let a = gblob(&pool, b"a\n");
-        let root = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "a".into(), oid: a }])).unwrap();
+        let root = pool
+            .put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "a".into(), oid: a }]))
+            .unwrap();
         let tc = Arc::new(TreeCache::new());
-        let vfs = Arc::new(open_vfs("w", dir.join("state"), pool, tc.clone(), vec![LayerSpec::git("main", root, 1_700_000_000)], 1_700_000_000));
+        let vfs = Arc::new(open_vfs(
+            "w",
+            dir.join("state"),
+            pool,
+            tc.clone(),
+            vec![LayerSpec::git("main", root, 1_700_000_000)],
+            1_700_000_000,
+        ));
         let proj = ProjectVfs::new("p", tc);
         let line_root = proj.add_line("w", vfs.clone()).unwrap();
         let file = proj.lookup(line_root, "a").unwrap().ino;
@@ -1327,7 +1353,9 @@ mod tests {
         let pool = ObjectPool::open(dir.join("objects")).unwrap();
         let a = gblob(&pool, b"a");
         let blob = pool.git_path(&a);
-        let tree = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "a".into(), oid: a }])).unwrap();
+        let tree = pool
+            .put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "a".into(), oid: a }]))
+            .unwrap();
         let vfs = open_vfs("w", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::git("main", tree, 42)], 42);
         let ino = vfs.lookup(ROOT_INO, "a").unwrap().ino;
         vfs.set_open_for_write(ino, true).unwrap();
@@ -1357,9 +1385,8 @@ mod tests {
         registry.set_dirty_listener(Some(Arc::new(move |_, _, _| {
             let vfs = weak.upgrade().unwrap();
             let token = token.clone();
-            let answers = std::thread::spawn(move || {
-                (vfs.fsmonitor_query_v2(&token), vfs.fsmonitor_since(clock))
-            }).join().unwrap();
+            let answers =
+                std::thread::spawn(move || (vfs.fsmonitor_query_v2(&token), vfs.fsmonitor_since(clock))).join().unwrap();
             tx.send(answers).unwrap();
         })));
         vfs.release_writable_open(ino);
@@ -1417,13 +1444,26 @@ mod tests {
         let dir = tmp_dir("open-for-write-race");
         let pool = ObjectPool::open(dir.join("objects")).unwrap();
         let a = gblob(&pool, b"a\n");
-        let root = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "a".into(), oid: a }])).unwrap();
-        let vfs = Arc::new(open_vfs("race", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::git("main", root, 1_700_000_000)], 1_700_000_000));
+        let root = pool
+            .put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "a".into(), oid: a }]))
+            .unwrap();
+        let vfs = Arc::new(open_vfs(
+            "race",
+            dir.join("state"),
+            pool,
+            Arc::new(TreeCache::new()),
+            vec![LayerSpec::git("main", root, 1_700_000_000)],
+            1_700_000_000,
+        ));
         let ino = vfs.lookup(ROOT_INO, "a").unwrap().ino;
         std::thread::scope(|s| {
             for t in 0..8 {
                 let vfs = &vfs;
-                s.spawn(move || for i in 0..200 { vfs.set_open_for_write(ino, (i + t) % 2 == 0).unwrap(); });
+                s.spawn(move || {
+                    for i in 0..200 {
+                        vfs.set_open_for_write(ino, (i + t) % 2 == 0).unwrap();
+                    }
+                });
             }
         });
         vfs.set_open_for_write(ino, true).unwrap();
@@ -1438,16 +1478,37 @@ mod tests {
         let dir = tmp_dir("open-rename-snap");
         let pool = ObjectPool::open(dir.join("objects")).unwrap();
         let a = gblob(&pool, b"a\n");
-        let sub = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "a".into(), oid: a }])).unwrap();
-        let tree = |name: &str| pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o040000, name: name.into(), oid: sub }])).unwrap();
+        let sub = pool
+            .put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "a".into(), oid: a }]))
+            .unwrap();
+        let tree = |name: &str| {
+            pool.put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[GitTreeEntry { mode: 0o040000, name: name.into(), oid: sub }]),
+            )
+            .unwrap()
+        };
         let (old_root, new_root) = (tree("dir1"), tree("dir2"));
-        let vfs = open_vfs("open-rename", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::git("main", old_root, 1_700_000_000)], 1_700_000_000);
+        let vfs = open_vfs(
+            "open-rename",
+            dir.join("state"),
+            pool,
+            Arc::new(TreeCache::new()),
+            vec![LayerSpec::git("main", old_root, 1_700_000_000)],
+            1_700_000_000,
+        );
         let d1 = vfs.lookup(ROOT_INO, "dir1").unwrap().ino;
         let file = vfs.lookup(d1, "a").unwrap().ino;
         vfs.set_open_for_write(file, true).unwrap();
         vfs.rename(ROOT_INO, "dir1", ROOT_INO, "dir2").unwrap();
         // A snap commits `dir2/a` with the same bytes: the open file must stay attached and dirty.
-        vfs.switch_base_clearing_paths(vec![LayerSpec::git("main", new_root, 1_700_000_100)], None, false, &["dir1/a".into(), "dir2/a".into(), "dir1".into(), "dir2".into()]).unwrap();
+        vfs.switch_base_clearing_paths(
+            vec![LayerSpec::git("main", new_root, 1_700_000_100)],
+            None,
+            false,
+            &["dir1/a".into(), "dir2/a".into(), "dir1".into(), "dir2".into()],
+        )
+        .unwrap();
         let d2 = vfs.lookup(ROOT_INO, "dir2").unwrap().ino;
         assert_eq!(vfs.lookup(d2, "a").unwrap().ino, file);
         assert!(vfs.dirty_paths_raw().contains("dir2/a"), "{:?}", vfs.dirty_paths_raw());
@@ -1459,8 +1520,17 @@ mod tests {
         let dir = tmp_dir("managed-link-readdir");
         let pool = ObjectPool::open(dir.join("objects")).unwrap();
         let a = gblob(&pool, b"a\n");
-        let root = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "a".into(), oid: a }])).unwrap();
-        let vfs = open_vfs("links", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::git("main", root, 1_700_000_000)], 1_700_000_000);
+        let root = pool
+            .put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "a".into(), oid: a }]))
+            .unwrap();
+        let vfs = open_vfs(
+            "links",
+            dir.join("state"),
+            pool,
+            Arc::new(TreeCache::new()),
+            vec![LayerSpec::git("main", root, 1_700_000_000)],
+            1_700_000_000,
+        );
         vfs.set_managed_link("lnk", "/tmp").unwrap();
         let first = vfs.readdir(ROOT_INO, 0, 0).unwrap();
         assert!(first.entries.iter().any(|e| e.name == "lnk"));
@@ -1476,17 +1546,39 @@ mod tests {
         let dir = tmp_dir("switch-base-unreadable");
         let pool = ObjectPool::open(dir.join("objects")).unwrap();
         let top = gblob(&pool, b"top\n");
-        let root_old = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "top".into(), oid: top }])).unwrap();
+        let root_old = pool
+            .put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "top".into(), oid: top }]))
+            .unwrap();
         // The new base names a directory whose tree is not in the pool.
         let missing = GitOid([7u8; 20]);
-        let root_new = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o040000, name: "gone".into(), oid: missing },
-            GitTreeEntry { mode: 0o100644, name: "top".into(), oid: top },
-        ])).unwrap();
-        let vfs = open_vfs("unreadable", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::git("main", root_old, 1_700_000_000)], 1_700_000_000);
+        let root_new = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o040000, name: "gone".into(), oid: missing },
+                    GitTreeEntry { mode: 0o100644, name: "top".into(), oid: top },
+                ]),
+            )
+            .unwrap();
+        let vfs = open_vfs(
+            "unreadable",
+            dir.join("state"),
+            pool,
+            Arc::new(TreeCache::new()),
+            vec![LayerSpec::git("main", root_old, 1_700_000_000)],
+            1_700_000_000,
+        );
         let token = vfs.fsmonitor_query_v2("0").0;
         let baseline = vfs.baseline_mtime();
-        assert!(vfs.switch_base_clearing_paths(vec![LayerSpec::git("main", root_new, 1_700_000_100)], Some(1_700_000_100), false, &[]).is_err());
+        assert!(
+            vfs.switch_base_clearing_paths(
+                vec![LayerSpec::git("main", root_new, 1_700_000_100)],
+                Some(1_700_000_100),
+                false,
+                &[]
+            )
+            .is_err()
+        );
         assert_eq!(vfs.baseline_mtime(), baseline, "the baseline moved");
         assert_eq!(vfs.lookup(ROOT_INO, "gone"), Err(VfsError::NotFound), "the new base was applied");
         assert_eq!(vfs.fsmonitor_query_v2(&token), (token.clone(), Vec::new()), "the change log moved");
@@ -1534,7 +1626,14 @@ mod tests {
             )
             .unwrap();
 
-        let vfs = open_vfs( "nested", dir.join("state"), pool, tree_cache, vec![LayerSpec::git("main", root_old, 1_700_000_000)], 1_700_000_000);
+        let vfs = open_vfs(
+            "nested",
+            dir.join("state"),
+            pool,
+            tree_cache,
+            vec![LayerSpec::git("main", root_old, 1_700_000_000)],
+            1_700_000_000,
+        );
 
         // Dirty BOTH `src/file` and `src/keep`, then switch base clearing ONLY `src/file`.
         let src_dir = vfs.lookup(ROOT_INO, "src").unwrap();
@@ -1572,34 +1671,60 @@ mod tests {
         let b_r = gblob(&pool, b"ren-file\n");
         let b_dc = gblob(&pool, b"dir-child\n");
         let b_old = gblob(&pool, b"old-in-d\n");
-        let moved_t = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "child.txt".into(), oid: b_dc },
-        ])).unwrap();
-        let d_old_t = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "old.txt".into(), oid: b_old },
-        ])).unwrap();
-        let root_old = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "a.txt".into(), oid: b_a },
-            GitTreeEntry { mode: 0o040000, name: "d".into(), oid: d_old_t },
-            GitTreeEntry { mode: 0o040000, name: "dir1".into(), oid: moved_t },
-            GitTreeEntry { mode: 0o100644, name: "ren.txt".into(), oid: b_r },
-            GitTreeEntry { mode: 0o100644, name: "run.sh".into(), oid: b_run },
-        ])).unwrap();
+        let moved_t = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "child.txt".into(), oid: b_dc }]),
+            )
+            .unwrap();
+        let d_old_t = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "old.txt".into(), oid: b_old }]),
+            )
+            .unwrap();
+        let root_old = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "a.txt".into(), oid: b_a },
+                    GitTreeEntry { mode: 0o040000, name: "d".into(), oid: d_old_t },
+                    GitTreeEntry { mode: 0o040000, name: "dir1".into(), oid: moved_t },
+                    GitTreeEntry { mode: 0o100644, name: "ren.txt".into(), oid: b_r },
+                    GitTreeEntry { mode: 0o100644, name: "run.sh".into(), oid: b_run },
+                ]),
+            )
+            .unwrap();
 
         let b_a_new = gblob(&pool, b"a-new\n");
         let b_d_new = gblob(&pool, b"new-in-d\n");
-        let d_new_t = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "new.txt".into(), oid: b_d_new },
-        ])).unwrap();
-        let root_new = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "a.txt".into(), oid: b_a_new },
-            GitTreeEntry { mode: 0o040000, name: "d".into(), oid: d_new_t },
-            GitTreeEntry { mode: 0o040000, name: "dir1".into(), oid: moved_t },
-            GitTreeEntry { mode: 0o100644, name: "ren.txt".into(), oid: b_r },
-            GitTreeEntry { mode: 0o100644, name: "run.sh".into(), oid: b_run },
-        ])).unwrap();
+        let d_new_t = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "new.txt".into(), oid: b_d_new }]),
+            )
+            .unwrap();
+        let root_new = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "a.txt".into(), oid: b_a_new },
+                    GitTreeEntry { mode: 0o040000, name: "d".into(), oid: d_new_t },
+                    GitTreeEntry { mode: 0o040000, name: "dir1".into(), oid: moved_t },
+                    GitTreeEntry { mode: 0o100644, name: "ren.txt".into(), oid: b_r },
+                    GitTreeEntry { mode: 0o100644, name: "run.sh".into(), oid: b_run },
+                ]),
+            )
+            .unwrap();
 
-        let vfs = open_vfs( "r3", dir.join("state"), pool, tree_cache, vec![LayerSpec::git("main", root_old, 1_700_000_000)], 1_700_000_000);
+        let vfs = open_vfs(
+            "r3",
+            dir.join("state"),
+            pool,
+            tree_cache,
+            vec![LayerSpec::git("main", root_old, 1_700_000_000)],
+            1_700_000_000,
+        );
 
         // 1. chmod +x run.sh (LowerFileMeta), rename ren.txt -> ren2.txt, rename dir1 -> dir2
         let run_ino = vfs.lookup(ROOT_INO, "run.sh").unwrap().ino;
@@ -1622,7 +1747,8 @@ mod tests {
             Some(1_700_000_100),
             false,
             &["a.txt".into(), "d/old.txt".into(), "d/new.txt".into()],
-        ).unwrap();
+        )
+        .unwrap();
 
         // All unselected changes MUST survive AND newly committed d/new.txt MUST be visible!
         let run_after = vfs.lookup(ROOT_INO, "run.sh").unwrap();
@@ -1691,7 +1817,14 @@ mod tests {
             GitTreeEntry { mode: 0o040000, name: "src".into(), oid: src_old },
         ]);
 
-        let vfs = open_vfs( "r4", dir.join("state"), pool.clone(), tc.clone(), vec![LayerSpec::git("main", root_old, 1_700_000_000)], 1_700_000_000);
+        let vfs = open_vfs(
+            "r4",
+            dir.join("state"),
+            pool.clone(),
+            tc.clone(),
+            vec![LayerSpec::git("main", root_old, 1_700_000_000)],
+            1_700_000_000,
+        );
 
         // 1. Hold an open FD (nlookup = 1) on `conc.txt` (v0)
         let held_ino = vfs.lookup(ROOT_INO, "conc.txt").unwrap().ino;
@@ -1729,10 +1862,17 @@ mod tests {
             Some(1_700_000_100),
             false,
             &[
-                "conc.txt".into(), "d/f".into(), "d/sub/a".into(), "d/sub/b".into(), "d/sub/new".into(),
-                "f2d".into(), "f2d/tracked".into(), "dest/added".into(),
+                "conc.txt".into(),
+                "d/f".into(),
+                "d/sub/a".into(),
+                "d/sub/b".into(),
+                "d/sub/new".into(),
+                "f2d".into(),
+                "f2d/tracked".into(),
+                "dest/added".into(),
             ],
-        ).unwrap();
+        )
+        .unwrap();
 
         // Verify ALL 6 invariants!
         assert_eq!(vfs.read(held_ino, 0, 16).unwrap(), b"v2\n", "held open FD must stay valid");
@@ -1755,7 +1895,8 @@ mod tests {
         vfs.unmount();
 
         // Remount from journal: renamed symlink AND renamed dir children MUST survive remount!
-        let vfs2 = open_vfs( "r4", dir.join("state"), pool, tc, vec![LayerSpec::git("main", root_new, 1_700_000_100)], 1_700_000_100);
+        let vfs2 =
+            open_vfs("r4", dir.join("state"), pool, tc, vec![LayerSpec::git("main", root_new, 1_700_000_100)], 1_700_000_100);
         let link2_re = vfs2.lookup(ROOT_INO, "link2").unwrap();
         assert_eq!(vfs2.readlink(link2_re.ino).unwrap(), "target-orig");
         let dest_re = vfs2.lookup(ROOT_INO, "dest").unwrap();
@@ -1774,29 +1915,59 @@ mod tests {
         let b_util = pool.put_git_object(GitObjKind::Blob, b"pub fn util() {}\n").unwrap();
         let b_v1 = gblob(&pool, b"v1\n");
         let b_new = gblob(&pool, b"new\n");
-        let t_src = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "lib.rs".into(), oid: b_lib },
-            GitTreeEntry { mode: 0o100644, name: "util.rs".into(), oid: b_util },
-        ])).unwrap();
-        let t_dest_only_lib = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "lib.rs".into(), oid: b_lib },
-        ])).unwrap();
-        let root0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "open.txt".into(), oid: b_v1 },
-            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src },
-        ])).unwrap();
-        let root1 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o040000, name: "dest".into(), oid: t_src },
-            GitTreeEntry { mode: 0o100644, name: "gone.txt".into(), oid: b_new },
-            GitTreeEntry { mode: 0o100644, name: "open.txt".into(), oid: b_v1 },
-        ])).unwrap();
-        let root2 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o040000, name: "dest".into(), oid: t_dest_only_lib },
-            GitTreeEntry { mode: 0o100644, name: "gone.txt".into(), oid: b_new },
-            GitTreeEntry { mode: 0o100644, name: "open.txt".into(), oid: b_v1 },
-        ])).unwrap();
+        let t_src = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "lib.rs".into(), oid: b_lib },
+                    GitTreeEntry { mode: 0o100644, name: "util.rs".into(), oid: b_util },
+                ]),
+            )
+            .unwrap();
+        let t_dest_only_lib = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "lib.rs".into(), oid: b_lib }]),
+            )
+            .unwrap();
+        let root0 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "open.txt".into(), oid: b_v1 },
+                    GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src },
+                ]),
+            )
+            .unwrap();
+        let root1 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o040000, name: "dest".into(), oid: t_src },
+                    GitTreeEntry { mode: 0o100644, name: "gone.txt".into(), oid: b_new },
+                    GitTreeEntry { mode: 0o100644, name: "open.txt".into(), oid: b_v1 },
+                ]),
+            )
+            .unwrap();
+        let root2 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o040000, name: "dest".into(), oid: t_dest_only_lib },
+                    GitTreeEntry { mode: 0o100644, name: "gone.txt".into(), oid: b_new },
+                    GitTreeEntry { mode: 0o100644, name: "open.txt".into(), oid: b_v1 },
+                ]),
+            )
+            .unwrap();
 
-        let vfs = open_vfs( "r5", dir.join("state"), pool.clone(), tc.clone(), vec![LayerSpec::git("main", root0, 1_700_000_000)], 1_700_000_000);
+        let vfs = open_vfs(
+            "r5",
+            dir.join("state"),
+            pool.clone(),
+            tc.clone(),
+            vec![LayerSpec::git("main", root0, 1_700_000_000)],
+            1_700_000_000,
+        );
 
         // 1. Open FD held across switch_base + write v2 through held FD -> must persist!
         let open_ino = vfs.lookup(ROOT_INO, "open.txt").unwrap().ino;
@@ -1809,9 +1980,19 @@ mod tests {
         vfs.unlink(ROOT_INO, "gone.txt").unwrap();
 
         vfs.switch_base_clearing_paths(
-            vec![LayerSpec::git("main", root1, 1_700_000_010)], Some(1_700_000_010), false,
-            &["open.txt".into(), "src/lib.rs".into(), "src/util.rs".into(), "dest/lib.rs".into(), "dest/util.rs".into(), "gone.txt".into()],
-        ).unwrap();
+            vec![LayerSpec::git("main", root1, 1_700_000_010)],
+            Some(1_700_000_010),
+            false,
+            &[
+                "open.txt".into(),
+                "src/lib.rs".into(),
+                "src/util.rs".into(),
+                "dest/lib.rs".into(),
+                "dest/util.rs".into(),
+                "gone.txt".into(),
+            ],
+        )
+        .unwrap();
 
         // Write v2 through the SAME held inode after in-place demotion -> fresh lookup MUST read v2!
         vfs.write(open_ino, 0, b"v2-via-held-fd\n").unwrap();
@@ -1824,9 +2005,12 @@ mod tests {
         let dest_ino = vfs.lookup(ROOT_INO, "dest").unwrap().ino;
         vfs.unlink(dest_ino, "util.rs").unwrap();
         vfs.switch_base_clearing_paths(
-            vec![LayerSpec::git("main", root2, 1_700_000_020)], Some(1_700_000_020), false,
+            vec![LayerSpec::git("main", root2, 1_700_000_020)],
+            Some(1_700_000_020),
+            false,
             &["dest/util.rs".into()],
-        ).unwrap();
+        )
+        .unwrap();
         let dest_ino2 = vfs.lookup(ROOT_INO, "dest").unwrap().ino;
         assert!(matches!(vfs.lookup(dest_ino2, "util.rs"), Err(VfsError::NotFound)), "deleted renamed child must not resurrect");
         let lib_ino = vfs.lookup(dest_ino2, "lib.rs").unwrap().ino;
@@ -1845,48 +2029,103 @@ mod tests {
         let b_b = gblob(&pool, b"b-v1\n");
         let b_a2 = gblob(&pool, b"a-v2\n");
         let b_b2 = gblob(&pool, b"b-v2\n");
-        let sub_commit = pool.put_git_object(GitObjKind::Commit, &layr_objects::encode_git_commit(&layr_objects::GitCommitData {
-            tree: pool.put_git_object(GitObjKind::Tree, &[]).unwrap(), parents: vec![],
-            author_name: "T".into(), author_email: "t@e".into(), timestamp: 1, tz_offset: "+0000".into(), message: "sub\n".into(), change_id: None,
-        })).unwrap();
-        let t_vendor = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o160000, name: "submodule".into(), oid: sub_commit },
-        ])).unwrap();
-        let t_d0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_a },
-            GitTreeEntry { mode: 0o100644, name: "b".into(), oid: b_b },
-        ])).unwrap();
-        let t_d1 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_a2 },
-            GitTreeEntry { mode: 0o100644, name: "b".into(), oid: b_b },
-        ])).unwrap();
-        let t_d2 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_a2 },
-            GitTreeEntry { mode: 0o100644, name: "b".into(), oid: b_b2 },
-        ])).unwrap();
-        let root0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "a.rs".into(), oid: b_orig },
-            GitTreeEntry { mode: 0o040000, name: "d".into(), oid: t_d0 },
-            GitTreeEntry { mode: 0o040000, name: "vendor".into(), oid: t_vendor },
-        ])).unwrap();
-        let root1 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "a.rs".into(), oid: b_orig },
-            GitTreeEntry { mode: 0o040000, name: "d".into(), oid: t_d1 },
-            GitTreeEntry { mode: 0o040000, name: "vendor".into(), oid: t_vendor },
-        ])).unwrap();
-        let root2 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "a.rs".into(), oid: b_orig },
-            GitTreeEntry { mode: 0o040000, name: "d".into(), oid: t_d2 },
-            GitTreeEntry { mode: 0o040000, name: "vendor".into(), oid: t_vendor },
-        ])).unwrap();
+        let sub_commit = pool
+            .put_git_object(
+                GitObjKind::Commit,
+                &layr_objects::encode_git_commit(&layr_objects::GitCommitData {
+                    tree: pool.put_git_object(GitObjKind::Tree, &[]).unwrap(),
+                    parents: vec![],
+                    author_name: "T".into(),
+                    author_email: "t@e".into(),
+                    timestamp: 1,
+                    tz_offset: "+0000".into(),
+                    message: "sub\n".into(),
+                    change_id: None,
+                }),
+            )
+            .unwrap();
+        let t_vendor = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[GitTreeEntry { mode: 0o160000, name: "submodule".into(), oid: sub_commit }]),
+            )
+            .unwrap();
+        let t_d0 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_a },
+                    GitTreeEntry { mode: 0o100644, name: "b".into(), oid: b_b },
+                ]),
+            )
+            .unwrap();
+        let t_d1 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_a2 },
+                    GitTreeEntry { mode: 0o100644, name: "b".into(), oid: b_b },
+                ]),
+            )
+            .unwrap();
+        let t_d2 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_a2 },
+                    GitTreeEntry { mode: 0o100644, name: "b".into(), oid: b_b2 },
+                ]),
+            )
+            .unwrap();
+        let root0 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "a.rs".into(), oid: b_orig },
+                    GitTreeEntry { mode: 0o040000, name: "d".into(), oid: t_d0 },
+                    GitTreeEntry { mode: 0o040000, name: "vendor".into(), oid: t_vendor },
+                ]),
+            )
+            .unwrap();
+        let root1 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "a.rs".into(), oid: b_orig },
+                    GitTreeEntry { mode: 0o040000, name: "d".into(), oid: t_d1 },
+                    GitTreeEntry { mode: 0o040000, name: "vendor".into(), oid: t_vendor },
+                ]),
+            )
+            .unwrap();
+        let root2 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "a.rs".into(), oid: b_orig },
+                    GitTreeEntry { mode: 0o040000, name: "d".into(), oid: t_d2 },
+                    GitTreeEntry { mode: 0o040000, name: "vendor".into(), oid: t_vendor },
+                ]),
+            )
+            .unwrap();
 
         // Flat slash-key private tree `secrets/dev` (mode 0644)
         let sec_blob = pool.put_blob(b"top-secret\n").unwrap();
         let mut flat_entries = BTreeMap::new();
-        flat_entries.insert("secrets/dev".to_string(), TreeEntry {
-            name: "secrets/dev".into(), kind: EntryKind::File, mode: 0o644, size: 11, mtime: 1_700_000_000, mtime_nsec: 0, epoch_mtime: false,
-            git_oid: None, object_id: Some(sec_blob), symlink_target: None,
-        });
+        flat_entries.insert(
+            "secrets/dev".to_string(),
+            TreeEntry {
+                name: "secrets/dev".into(),
+                kind: EntryKind::File,
+                mode: 0o644,
+                size: 11,
+                mtime: 1_700_000_000,
+                mtime_nsec: 0,
+                epoch_mtime: false,
+                git_oid: None,
+                object_id: Some(sec_blob),
+                symlink_target: None,
+            },
+        );
         let priv_tree = pool.put_blob(&Tree { entries: flat_entries }.encode().unwrap()).unwrap();
 
         let layers0 = vec![LayerSpec::git("main", root0, 1_700_000_000), LayerSpec::layr("private", priv_tree)];
@@ -1927,7 +2166,11 @@ mod tests {
         vfs.setattr(sec_dev.ino, SetAttr { mode: Some(0o600), ..Default::default() }).unwrap();
 
         vfs.switch_base_clearing_paths(layers1, Some(1_700_000_010), false, &["d/a".into(), "secrets/dev".into()]).unwrap();
-        assert_eq!(vfs.getattr(c_re.ino).unwrap().generation, gen_before, "in-place switch_base must not bump live inode generation");
+        assert_eq!(
+            vfs.getattr(c_re.ino).unwrap().generation,
+            gen_before,
+            "in-place switch_base must not bump live inode generation"
+        );
         vfs.switch_base_clearing_paths(layers2.clone(), Some(1_700_000_020), false, &["d/b".into()]).unwrap();
         vfs.unmount();
 
@@ -1952,30 +2195,45 @@ mod tests {
         let bo = gblob(&pool, b"o1\n");
         let bo2 = gblob(&pool, b"o2\n");
         let bl = gblob(&pool, b"README.md");
-        let t_v = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "x".into(), oid: bx },
-            GitTreeEntry { mode: 0o100644, name: "y".into(), oid: by },
-        ])).unwrap();
-        let t_a = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "f".into(), oid: bf },
-        ])).unwrap();
-        let t_b = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "old".into(), oid: bx },
-        ])).unwrap();
-        let root0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o040000, name: "a".into(), oid: t_a },
-            GitTreeEntry { mode: 0o040000, name: "b".into(), oid: t_b },
-            GitTreeEntry { mode: 0o100644, name: "other".into(), oid: bo },
-            GitTreeEntry { mode: 0o120000, name: "rlink".into(), oid: bl },
-            GitTreeEntry { mode: 0o040000, name: "vendor".into(), oid: t_v },
-        ])).unwrap();
-        let root1 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o040000, name: "a".into(), oid: t_a },
-            GitTreeEntry { mode: 0o040000, name: "b".into(), oid: t_b },
-            GitTreeEntry { mode: 0o100644, name: "other".into(), oid: bo2 },
-            GitTreeEntry { mode: 0o120000, name: "rlink".into(), oid: bl },
-            GitTreeEntry { mode: 0o040000, name: "vendor".into(), oid: t_v },
-        ])).unwrap();
+        let t_v = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "x".into(), oid: bx },
+                    GitTreeEntry { mode: 0o100644, name: "y".into(), oid: by },
+                ]),
+            )
+            .unwrap();
+        let t_a = pool
+            .put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "f".into(), oid: bf }]))
+            .unwrap();
+        let t_b = pool
+            .put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "old".into(), oid: bx }]))
+            .unwrap();
+        let root0 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o040000, name: "a".into(), oid: t_a },
+                    GitTreeEntry { mode: 0o040000, name: "b".into(), oid: t_b },
+                    GitTreeEntry { mode: 0o100644, name: "other".into(), oid: bo },
+                    GitTreeEntry { mode: 0o120000, name: "rlink".into(), oid: bl },
+                    GitTreeEntry { mode: 0o040000, name: "vendor".into(), oid: t_v },
+                ]),
+            )
+            .unwrap();
+        let root1 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o040000, name: "a".into(), oid: t_a },
+                    GitTreeEntry { mode: 0o040000, name: "b".into(), oid: t_b },
+                    GitTreeEntry { mode: 0o100644, name: "other".into(), oid: bo2 },
+                    GitTreeEntry { mode: 0o120000, name: "rlink".into(), oid: bl },
+                    GitTreeEntry { mode: 0o040000, name: "vendor".into(), oid: t_v },
+                ]),
+            )
+            .unwrap();
         let l0 = vec![LayerSpec::git("main", root0, 1_700_000_000)];
         let l1 = vec![LayerSpec::git("main", root1, 1_700_000_010)];
 
@@ -2013,7 +2271,11 @@ mod tests {
         vfs.switch_base_clearing_paths(l1.clone(), Some(1_700_000_010), false, &["other".into()]).unwrap();
 
         let libs_after = vfs.lookup(ROOT_INO, "libs").unwrap().ino;
-        assert_eq!(vfs.read(vfs.lookup(libs_after, "x").unwrap().ino, 0, 8).unwrap(), b"x\n", "loaded child of renamed dir must survive partial snap");
+        assert_eq!(
+            vfs.read(vfs.lookup(libs_after, "x").unwrap().ino, 0, 8).unwrap(),
+            b"x\n",
+            "loaded child of renamed dir must survive partial snap"
+        );
         assert_eq!(vfs.read(vfs.lookup(libs_after, "y").unwrap().ino, 0, 8).unwrap(), b"y\n");
         let b_after = vfs.lookup(ROOT_INO, "b").unwrap().ino;
         assert_eq!(vfs.read(vfs.lookup(b_after, "f").unwrap().ino, 0, 8).unwrap(), b"f\n");
@@ -2038,51 +2300,84 @@ mod tests {
         let b_other1 = gblob(&pool, b"o1\n");
         let b_mv = gblob(&pool, b"moved-file\n");
         let b_badlink = pool.put_git_object(GitObjKind::Blob, &[0xff, 0xfe]).unwrap();
-        let t_sub = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "k".into(), oid: b_k },
-        ])).unwrap();
-        let t_dst0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "old".into(), oid: b_old },
-            GitTreeEntry { mode: 0o100644, name: "same".into(), oid: b_same },
-            GitTreeEntry { mode: 0o040000, name: "sub".into(), oid: t_sub },
-        ])).unwrap();
-        let t_src0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "fresh".into(), oid: b_fresh },
-            GitTreeEntry { mode: 0o100644, name: "same".into(), oid: b_same },
-            GitTreeEntry { mode: 0o040000, name: "sub".into(), oid: t_sub },
-        ])).unwrap();
-        let t_dsub0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "ghost".into(), oid: b_ghost },
-        ])).unwrap();
-        let t_d0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "keep".into(), oid: b_keep0 },
-            GitTreeEntry { mode: 0o040000, name: "sub".into(), oid: t_dsub0 },
-        ])).unwrap();
-        let t_d1 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "keep".into(), oid: b_keep1 },
-            GitTreeEntry { mode: 0o040000, name: "sub".into(), oid: t_dsub0 },
-        ])).unwrap();
-        let t_s2 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_k },
-        ])).unwrap();
-        let root0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o120000, name: "badlink".into(), oid: b_badlink },
-            GitTreeEntry { mode: 0o040000, name: "d".into(), oid: t_d0 },
-            GitTreeEntry { mode: 0o040000, name: "dst".into(), oid: t_dst0 },
-            GitTreeEntry { mode: 0o100644, name: "mv_me".into(), oid: b_mv },
-            GitTreeEntry { mode: 0o100644, name: "other".into(), oid: b_other0 },
-            GitTreeEntry { mode: 0o040000, name: "s2".into(), oid: t_s2 },
-            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src0 },
-        ])).unwrap();
-        let root1 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o120000, name: "badlink".into(), oid: b_badlink },
-            GitTreeEntry { mode: 0o040000, name: "d".into(), oid: t_d1 },
-            GitTreeEntry { mode: 0o040000, name: "dst".into(), oid: t_dst0 },
-            GitTreeEntry { mode: 0o100644, name: "mv_me".into(), oid: b_mv },
-            GitTreeEntry { mode: 0o100644, name: "other".into(), oid: b_other1 },
-            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src0 },
-            GitTreeEntry { mode: 0o040000, name: "tmp".into(), oid: t_s2 },
-        ])).unwrap();
+        let t_sub = pool
+            .put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "k".into(), oid: b_k }]))
+            .unwrap();
+        let t_dst0 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "old".into(), oid: b_old },
+                    GitTreeEntry { mode: 0o100644, name: "same".into(), oid: b_same },
+                    GitTreeEntry { mode: 0o040000, name: "sub".into(), oid: t_sub },
+                ]),
+            )
+            .unwrap();
+        let t_src0 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "fresh".into(), oid: b_fresh },
+                    GitTreeEntry { mode: 0o100644, name: "same".into(), oid: b_same },
+                    GitTreeEntry { mode: 0o040000, name: "sub".into(), oid: t_sub },
+                ]),
+            )
+            .unwrap();
+        let t_dsub0 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "ghost".into(), oid: b_ghost }]),
+            )
+            .unwrap();
+        let t_d0 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "keep".into(), oid: b_keep0 },
+                    GitTreeEntry { mode: 0o040000, name: "sub".into(), oid: t_dsub0 },
+                ]),
+            )
+            .unwrap();
+        let t_d1 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "keep".into(), oid: b_keep1 },
+                    GitTreeEntry { mode: 0o040000, name: "sub".into(), oid: t_dsub0 },
+                ]),
+            )
+            .unwrap();
+        let t_s2 = pool
+            .put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_k }]))
+            .unwrap();
+        let root0 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o120000, name: "badlink".into(), oid: b_badlink },
+                    GitTreeEntry { mode: 0o040000, name: "d".into(), oid: t_d0 },
+                    GitTreeEntry { mode: 0o040000, name: "dst".into(), oid: t_dst0 },
+                    GitTreeEntry { mode: 0o100644, name: "mv_me".into(), oid: b_mv },
+                    GitTreeEntry { mode: 0o100644, name: "other".into(), oid: b_other0 },
+                    GitTreeEntry { mode: 0o040000, name: "s2".into(), oid: t_s2 },
+                    GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src0 },
+                ]),
+            )
+            .unwrap();
+        let root1 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o120000, name: "badlink".into(), oid: b_badlink },
+                    GitTreeEntry { mode: 0o040000, name: "d".into(), oid: t_d1 },
+                    GitTreeEntry { mode: 0o040000, name: "dst".into(), oid: t_dst0 },
+                    GitTreeEntry { mode: 0o100644, name: "mv_me".into(), oid: b_mv },
+                    GitTreeEntry { mode: 0o100644, name: "other".into(), oid: b_other1 },
+                    GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src0 },
+                    GitTreeEntry { mode: 0o040000, name: "tmp".into(), oid: t_s2 },
+                ]),
+            )
+            .unwrap();
         let l0 = vec![LayerSpec::git("main", root0, 1_700_000_000)];
         let l1 = vec![LayerSpec::git("main", root1, 1_700_000_010)];
         let vfs = open_vfs("r8", dir.join("state"), pool.clone(), tc.clone(), l0, 1_700_000_000);
@@ -2133,9 +2428,12 @@ mod tests {
         let o_i = vfs.lookup(ROOT_INO, "other").unwrap().ino;
         vfs.write(o_i, 0, b"o1\n").unwrap();
         vfs.switch_base_clearing_paths(
-            l1.clone(), Some(1_700_000_010), false,
+            l1.clone(),
+            Some(1_700_000_010),
+            false,
             &["other".into(), "d/keep".into(), "tmp/a".into(), "s2/a".into()],
-        ).unwrap();
+        )
+        .unwrap();
         vfs.unmount();
 
         // Remount and verify ALL invariants!
@@ -2154,7 +2452,11 @@ mod tests {
         assert!(matches!(vfs.lookup(d_sub_r, "ghost"), Err(VfsError::NotFound)), "nested recreated dir must not resurrect ghost");
 
         let tmp_r = vfs.lookup(ROOT_INO, "tmp").unwrap().ino;
-        assert_eq!(vfs.read(vfs.lookup(tmp_r, "a").unwrap().ino, 0, 16).unwrap(), b"k\n", "lazy renamed tmp/a must not be falsely whited out");
+        assert_eq!(
+            vfs.read(vfs.lookup(tmp_r, "a").unwrap().ino, 0, 16).unwrap(),
+            b"k\n",
+            "lazy renamed tmp/a must not be falsely whited out"
+        );
 
         // Pre-snap live checkpoint expires on base switch while active overlay files (`edit.txt`, `mv_dst`) survive!
         assert!(vfs.rollback(cp).is_err(), "pre-snap live checkpoint must expire on base switch");
@@ -2183,14 +2485,20 @@ mod tests {
         let mut crate_entries1 = crate_entries.clone();
         crate_entries1.push(GitTreeEntry { mode: 0o100644, name: "znew.rs".into(), oid: b_new });
         let t_crates1 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&crate_entries1)).unwrap();
-        let t_src = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_a },
-        ])).unwrap();
-        let mk_root = |tc_oid, other_oid| pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o040000, name: "crates".into(), oid: tc_oid },
-            GitTreeEntry { mode: 0o100644, name: "other".into(), oid: other_oid },
-            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src },
-        ])).unwrap();
+        let t_src = pool
+            .put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_a }]))
+            .unwrap();
+        let mk_root = |tc_oid, other_oid| {
+            pool.put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o040000, name: "crates".into(), oid: tc_oid },
+                    GitTreeEntry { mode: 0o100644, name: "other".into(), oid: other_oid },
+                    GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src },
+                ]),
+            )
+            .unwrap()
+        };
         let r0 = mk_root(t_crates0, b_o0);
         let r1 = mk_root(t_crates1, b_o0);
         let r2 = mk_root(t_crates1, b_o1);
@@ -2221,7 +2529,8 @@ mod tests {
 
         // 2. Partial snap expires pre-snap rollback checkpoints without deleting active overlay
         //    files or copying untouched `crates/` files, and repeated snaps never allocate extra copies!
-        vfs.switch_base_clearing_paths(vec![LayerSpec::git("main", r1, 101)], Some(101), false, &["crates/znew.rs".into()]).unwrap();
+        vfs.switch_base_clearing_paths(vec![LayerSpec::git("main", r1, 101)], Some(101), false, &["crates/znew.rs".into()])
+            .unwrap();
         assert!(vfs.rollback(cp).is_err(), "live checkpoints expire on base switch");
         let after_snap1 = count_upper_files(&state.join("epochs"));
         assert!(after_snap1 <= 4, "non-relocated crates/ must NOT be copied up (got {after_snap1} upper files)");
@@ -2229,8 +2538,11 @@ mod tests {
         for (idx, (root_n, bytes)) in [(r2, b"o1\n"), (r3, b"o2\n"), (r4, b"o3\n")].into_iter().enumerate() {
             let oi = vfs.lookup(ROOT_INO, "other").unwrap().ino;
             vfs.write(oi, 0, bytes).unwrap();
-            vfs.switch_base_clearing_paths(vec![LayerSpec::git("main", root_n, 102)], Some(102), false, &["other".into()]).unwrap();
-            if idx == 0 { after_snap2 = count_upper_files(&state.join("epochs")); }
+            vfs.switch_base_clearing_paths(vec![LayerSpec::git("main", root_n, 102)], Some(102), false, &["other".into()])
+                .unwrap();
+            if idx == 0 {
+                after_snap2 = count_upper_files(&state.join("epochs"));
+            }
         }
         let after_snap4 = count_upper_files(&state.join("epochs"));
         assert_eq!(after_snap4, after_snap2, "repeated snaps must NOT allocate extra copies");
@@ -2272,33 +2584,57 @@ mod tests {
 
         // 4. Temporarily missing child blob in renamed dir MUST fail switch_base without hiding child!
         let missing_oid = layr_objects::GitOid::from_hex("1111111111111111111111111111111111111111").unwrap();
-        let t_miss = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "miss".into(), oid: missing_oid },
-        ])).unwrap();
-        let rm0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o040000, name: "m".into(), oid: t_miss },
-            GitTreeEntry { mode: 0o100644, name: "other".into(), oid: b_o0 },
-        ])).unwrap();
-        let rm1 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o040000, name: "m".into(), oid: t_miss },
-            GitTreeEntry { mode: 0o100644, name: "other".into(), oid: b_o1 },
-        ])).unwrap();
+        let t_miss = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "miss".into(), oid: missing_oid }]),
+            )
+            .unwrap();
+        let rm0 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o040000, name: "m".into(), oid: t_miss },
+                    GitTreeEntry { mode: 0o100644, name: "other".into(), oid: b_o0 },
+                ]),
+            )
+            .unwrap();
+        let rm1 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o040000, name: "m".into(), oid: t_miss },
+                    GitTreeEntry { mode: 0o100644, name: "other".into(), oid: b_o1 },
+                ]),
+            )
+            .unwrap();
         let vfs2 = open_vfs("r9m", dir.join("state2"), pool.clone(), tc.clone(), vec![LayerSpec::git("main", rm0, 100)], 100);
         vfs2.rename(ROOT_INO, "m", ROOT_INO, "m2").unwrap();
         let oi = vfs2.lookup(ROOT_INO, "other").unwrap().ino;
         vfs2.write(oi, 0, b"o1\n").unwrap();
-        assert!(vfs2.switch_base_clearing_paths(vec![LayerSpec::git("main", rm1, 101)], Some(101), false, &["other".into()]).is_err());
+        assert!(
+            vfs2.switch_base_clearing_paths(vec![LayerSpec::git("main", rm1, 101)], Some(101), false, &["other".into()]).is_err()
+        );
         // Failed partial snap MUST leave `other`'s upper edit and mount completely intact!
         assert_eq!(vfs2.read(vfs2.lookup(ROOT_INO, "other").unwrap().ino, 0, 8).unwrap(), b"o1\n");
         vfs2.unmount();
 
         // 5. Round 10: `mv dst parked; mv src/a src/b; mv src dst` (where `src/a == old dst/b`) + checkpoint + rollback preserves `dst/b`!
-        let t_same_a = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_a }])).unwrap();
-        let t_same_b = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "b".into(), oid: b_a }])).unwrap();
-        let r10 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o040000, name: "dst".into(), oid: t_same_b },
-            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_same_a },
-        ])).unwrap();
+        let t_same_a = pool
+            .put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_a }]))
+            .unwrap();
+        let t_same_b = pool
+            .put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "b".into(), oid: b_a }]))
+            .unwrap();
+        let r10 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o040000, name: "dst".into(), oid: t_same_b },
+                    GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_same_a },
+                ]),
+            )
+            .unwrap();
         let vfs3 = open_vfs("r10", dir.join("state3"), pool, tc, vec![LayerSpec::git("main", r10, 100)], 100);
         vfs3.rename(ROOT_INO, "dst", ROOT_INO, "parked").unwrap();
         let s3 = vfs3.lookup(ROOT_INO, "src").unwrap().ino;
@@ -2319,19 +2655,24 @@ mod tests {
         let b_a = gblob(&pool, b"hello-a\n");
         let b_gone = gblob(&pool, b"gone\n");
         let b_a2 = gblob(&pool, b"hello-a2\n");
-        let t_src = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "tool".into(), oid: b_a },
-        ])).unwrap();
-        let t_same = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "x".into(), oid: b_a },
-        ])).unwrap();
-        let root0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_a },
-            GitTreeEntry { mode: 0o040000, name: "e".into(), oid: t_same },
-            GitTreeEntry { mode: 0o040000, name: "g".into(), oid: t_same },
-            GitTreeEntry { mode: 0o100644, name: "gone".into(), oid: b_gone },
-            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src },
-        ])).unwrap();
+        let t_src = pool
+            .put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "tool".into(), oid: b_a }]))
+            .unwrap();
+        let t_same = pool
+            .put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "x".into(), oid: b_a }]))
+            .unwrap();
+        let root0 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_a },
+                    GitTreeEntry { mode: 0o040000, name: "e".into(), oid: t_same },
+                    GitTreeEntry { mode: 0o040000, name: "g".into(), oid: t_same },
+                    GitTreeEntry { mode: 0o100644, name: "gone".into(), oid: b_gone },
+                    GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src },
+                ]),
+            )
+            .unwrap();
         let vfs = open_vfs("r11", dir.join("st"), pool.clone(), tc.clone(), vec![LayerSpec::git("main", root0, 100)], 100);
 
         // 1. `mkdir tmp; mv a tmp/a; mv tmp out` + same-tree `mv g parked; mv e/x e/y; mv e g`
@@ -2365,22 +2706,35 @@ mod tests {
         // 2. Missing incoming tree at renamed-dir destination `z` MUST fail partial snap BEFORE
         //    clearing `gone` or dropping `a`!
         let missing_tree = layr_objects::GitOid::from_hex("2222222222222222222222222222222222222222").unwrap();
-        let root_miss_z = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_a2 },
-            GitTreeEntry { mode: 0o100644, name: "gone".into(), oid: b_gone },
-            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src },
-            GitTreeEntry { mode: 0o040000, name: "z".into(), oid: missing_tree },
-        ])).unwrap();
+        let root_miss_z = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_a2 },
+                    GitTreeEntry { mode: 0o100644, name: "gone".into(), oid: b_gone },
+                    GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src },
+                    GitTreeEntry { mode: 0o040000, name: "z".into(), oid: missing_tree },
+                ]),
+            )
+            .unwrap();
         let vfs2 = open_vfs("r11b", dir.join("st2"), pool.clone(), tc.clone(), vec![LayerSpec::git("main", root0, 100)], 100);
         let a_i = vfs2.lookup(ROOT_INO, "a").unwrap().ino;
         vfs2.write(a_i, 0, b"hello-a2\n").unwrap();
         vfs2.unlink(ROOT_INO, "gone").unwrap();
         vfs2.rename(ROOT_INO, "src", ROOT_INO, "z").unwrap();
-        assert!(vfs2.switch_base_clearing_paths(
-            vec![LayerSpec::git("main", root_miss_z, 101)], Some(101), false,
-            &["a".into(), "gone".into(), "z/tool".into()],
-        ).is_err());
-        assert!(matches!(vfs2.lookup(ROOT_INO, "gone"), Err(VfsError::NotFound)), "failed partial snap must NOT resurrect deleted file");
+        assert!(
+            vfs2.switch_base_clearing_paths(
+                vec![LayerSpec::git("main", root_miss_z, 101)],
+                Some(101),
+                false,
+                &["a".into(), "gone".into(), "z/tool".into()],
+            )
+            .is_err()
+        );
+        assert!(
+            matches!(vfs2.lookup(ROOT_INO, "gone"), Err(VfsError::NotFound)),
+            "failed partial snap must NOT resurrect deleted file"
+        );
         assert_eq!(vfs2.read(vfs2.lookup(ROOT_INO, "a").unwrap().ino, 0, 16).unwrap(), b"hello-a2\n");
         vfs2.unmount();
 
@@ -2390,22 +2744,40 @@ mod tests {
         let b_ed = gblob(&pool, b"edit0\n");
         let b_sib = gblob(&pool, b"sibling\n");
         let b_oa = gblob(&pool, b"only-a\n");
-        let t_sub = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "edit".into(), oid: b_ed },
-            GitTreeEntry { mode: 0o100644, name: "sibling".into(), oid: b_sib },
-        ])).unwrap();
-        let t_a = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "only_a".into(), oid: b_oa },
-            GitTreeEntry { mode: 0o040000, name: "sub".into(), oid: t_sub },
-        ])).unwrap();
-        let t_b = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o040000, name: "sub".into(), oid: t_sub },
-        ])).unwrap();
-        let r12_0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o040000, name: "a".into(), oid: t_a },
-            GitTreeEntry { mode: 0o040000, name: "b".into(), oid: t_b },
-            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src },
-        ])).unwrap();
+        let t_sub = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "edit".into(), oid: b_ed },
+                    GitTreeEntry { mode: 0o100644, name: "sibling".into(), oid: b_sib },
+                ]),
+            )
+            .unwrap();
+        let t_a = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "only_a".into(), oid: b_oa },
+                    GitTreeEntry { mode: 0o040000, name: "sub".into(), oid: t_sub },
+                ]),
+            )
+            .unwrap();
+        let t_b = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[GitTreeEntry { mode: 0o040000, name: "sub".into(), oid: t_sub }]),
+            )
+            .unwrap();
+        let r12_0 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o040000, name: "a".into(), oid: t_a },
+                    GitTreeEntry { mode: 0o040000, name: "b".into(), oid: t_b },
+                    GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src },
+                ]),
+            )
+            .unwrap();
         let tc4 = Arc::new(TreeCache::new());
         let vfs4 = open_vfs("r12", dir.join("st4"), pool.clone(), tc4, vec![LayerSpec::git("main", r12_0, 100)], 100);
         vfs4.rename(ROOT_INO, "b", ROOT_INO, "park").unwrap();
@@ -2428,19 +2800,35 @@ mod tests {
         assert_eq!(vfs4.lookup(dst4, "tool").unwrap().mode & 0o777, 0o600, "0600 mode must not widen on rollback");
         // Withheld incoming tree for whiteout path fails closed without dropping whiteout!
         vfs4.unlink(bsub4, "sibling").unwrap();
-        let r12_miss = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o040000, name: "b".into(), oid: missing_tree },
-        ])).unwrap();
-        assert!(vfs4.switch_base_clearing_paths(vec![LayerSpec::git("main", r12_miss, 102)], Some(102), false, &["b/sub/sibling".into()]).is_err());
+        let r12_miss = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[GitTreeEntry { mode: 0o040000, name: "b".into(), oid: missing_tree }]),
+            )
+            .unwrap();
+        assert!(
+            vfs4.switch_base_clearing_paths(
+                vec![LayerSpec::git("main", r12_miss, 102)],
+                Some(102),
+                false,
+                &["b/sub/sibling".into()]
+            )
+            .is_err()
+        );
         assert!(matches!(vfs4.lookup(bsub4, "sibling"), Err(VfsError::NotFound)), "whiteout must survive failed partial snap");
         vfs4.unmount();
 
         // 4. Round 13: `chmod 700 a/sub; mv a b; checkpoint; rollback` preserves 0700 on identical-tree dir!
-        let r13_0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o040000, name: "a".into(), oid: t_b },
-            GitTreeEntry { mode: 0o040000, name: "b".into(), oid: t_b },
-            GitTreeEntry { mode: 0o100644, name: "tracked".into(), oid: b_a },
-        ])).unwrap();
+        let r13_0 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o040000, name: "a".into(), oid: t_b },
+                    GitTreeEntry { mode: 0o040000, name: "b".into(), oid: t_b },
+                    GitTreeEntry { mode: 0o100644, name: "tracked".into(), oid: b_a },
+                ]),
+            )
+            .unwrap();
         let tc5 = Arc::new(TreeCache::new());
         let vfs5 = open_vfs("r13", dir.join("st5"), pool.clone(), tc5, vec![LayerSpec::git("main", r13_0, 100)], 100);
         vfs5.rename(ROOT_INO, "b", ROOT_INO, "park").unwrap();
@@ -2451,21 +2839,33 @@ mod tests {
         let cp_dirmode = vfs5.checkpoint("dirmode").unwrap();
         vfs5.rollback(cp_dirmode).unwrap();
         let b5 = vfs5.lookup(ROOT_INO, "b").unwrap().ino;
-        assert_eq!(vfs5.lookup(b5, "sub").unwrap().mode & 0o777, 0o700, "renamed identical-tree dir mode 0700 must survive rollback");
+        assert_eq!(
+            vfs5.lookup(b5, "sub").unwrap().mode & 0o777,
+            0o700,
+            "renamed identical-tree dir mode 0700 must survive rollback"
+        );
         vfs5.unmount();
 
         // 5. Round 15: `dirty_paths()` must be empty after full snap while fsmonitor token 0 stays non-empty!
         let b_da = gblob(&pool, b"alpha");
         let b_db = gblob(&pool, b"beta");
         let b_dc = gblob(&pool, b"gamma");
-        let t_r15_d = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_da },
-            GitTreeEntry { mode: 0o100644, name: "b".into(), oid: b_db },
-            GitTreeEntry { mode: 0o100644, name: "c".into(), oid: b_dc },
-        ])).unwrap();
-        let r15_0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o040000, name: "d".into(), oid: t_r15_d },
-        ])).unwrap();
+        let t_r15_d = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_da },
+                    GitTreeEntry { mode: 0o100644, name: "b".into(), oid: b_db },
+                    GitTreeEntry { mode: 0o100644, name: "c".into(), oid: b_dc },
+                ]),
+            )
+            .unwrap();
+        let r15_0 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[GitTreeEntry { mode: 0o040000, name: "d".into(), oid: t_r15_d }]),
+            )
+            .unwrap();
         let r15_empty = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[])).unwrap();
         let tc7 = Arc::new(TreeCache::new());
         let st7 = dir.join("st7");
@@ -2476,9 +2876,12 @@ mod tests {
         vfs7.unlink(d7, "c").unwrap();
         vfs7.rmdir(ROOT_INO, "d").unwrap();
         vfs7.switch_base_clearing_paths(
-            vec![LayerSpec::git("main", r15_empty, 101)], Some(101), false,
+            vec![LayerSpec::git("main", r15_empty, 101)],
+            Some(101),
+            false,
             &["d/a".into(), "d/b".into(), "d/c".into()],
-        ).unwrap();
+        )
+        .unwrap();
         assert!(vfs7.dirty_paths().is_empty(), "dirty_paths must be empty after committing all changes");
         assert!(!vfs7.fsmonitor_query_v2("0").1.is_empty(), "fsmonitor token 0 stays non-empty while dirty_paths is empty");
         vfs7.unmount();
@@ -2487,33 +2890,58 @@ mod tests {
         //    renaming that directory (`mv config.env src/util/.env && mv src lib`) MUST preserve
         //    `lib/util/.env` across a snap that commits `lib/util/{a,b}`!
         let b_env = gblob(&pool, b"SECRET=1\n");
-        let t_util = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_da },
-            GitTreeEntry { mode: 0o100644, name: "b".into(), oid: b_db },
-        ])).unwrap();
-        let t_src_u = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o040000, name: "util".into(), oid: t_util },
-        ])).unwrap();
-        let r22_0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o100644, name: "config.env".into(), oid: b_env },
-            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src_u },
-        ])).unwrap();
-        let r22_1 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
-            GitTreeEntry { mode: 0o040000, name: "lib".into(), oid: t_src_u },
-        ])).unwrap();
-        let vfs22 = open_vfs("r22", dir.join("st22"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::git("main", r22_0, 100)], 100);
+        let t_util = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_da },
+                    GitTreeEntry { mode: 0o100644, name: "b".into(), oid: b_db },
+                ]),
+            )
+            .unwrap();
+        let t_src_u = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[GitTreeEntry { mode: 0o040000, name: "util".into(), oid: t_util }]),
+            )
+            .unwrap();
+        let r22_0 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "config.env".into(), oid: b_env },
+                    GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src_u },
+                ]),
+            )
+            .unwrap();
+        let r22_1 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[GitTreeEntry { mode: 0o040000, name: "lib".into(), oid: t_src_u }]),
+            )
+            .unwrap();
+        let vfs22 =
+            open_vfs("r22", dir.join("st22"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::git("main", r22_0, 100)], 100);
         let src22 = vfs22.lookup(ROOT_INO, "src").unwrap().ino;
         let util22 = vfs22.lookup(src22, "util").unwrap().ino;
         vfs22.rename(ROOT_INO, "config.env", util22, ".env").unwrap();
         vfs22.rename(ROOT_INO, "src", ROOT_INO, "lib").unwrap();
-        vfs22.switch_base_clearing_paths(
-            vec![LayerSpec::git("main", r22_1, 101)], Some(101), false,
-            &["config.env".into(), "src/util/a".into(), "src/util/b".into(), "lib/util/a".into(), "lib/util/b".into()],
-        ).unwrap();
+        vfs22
+            .switch_base_clearing_paths(
+                vec![LayerSpec::git("main", r22_1, 101)],
+                Some(101),
+                false,
+                &["config.env".into(), "src/util/a".into(), "src/util/b".into(), "lib/util/a".into(), "lib/util/b".into()],
+            )
+            .unwrap();
         let lib22 = vfs22.lookup(ROOT_INO, "lib").unwrap().ino;
         let lutil22 = vfs22.lookup(lib22, "util").unwrap().ino;
         let env22 = vfs22.lookup(lutil22, ".env").unwrap().ino;
-        assert_eq!(vfs22.read(env22, 0, 32).unwrap(), b"SECRET=1\n", "uncommitted moved lower file inside renamed dir must survive snap");
+        assert_eq!(
+            vfs22.read(env22, 0, 32).unwrap(),
+            b"SECRET=1\n",
+            "uncommitted moved lower file inside renamed dir must survive snap"
+        );
         vfs22.unmount();
     }
 
@@ -2540,7 +2968,8 @@ mod tests {
         // fsmonitor without marking them dirty or triggering false overlap alerts.
         let tok_before = b.fsmonitor_query_v2("0").0;
         let b_readme = b.lookup(ROOT_INO, "README.md").unwrap();
-        let updated = b.setattr(b_readme.ino, SetAttr { mtime: Some(1_699_999_900), mtime_nsec: Some(0), ..Default::default() }).unwrap();
+        let updated =
+            b.setattr(b_readme.ino, SetAttr { mtime: Some(1_699_999_900), mtime_nsec: Some(0), ..Default::default() }).unwrap();
         assert_eq!(updated.mtime, 1_699_999_900);
         assert!(b.dirty_paths().is_empty(), "SetMtime must not mark lower file dirty");
         assert_eq!(reg.dirty_seq(), 0, "SetMtime must not send a dirty event");
@@ -2565,12 +2994,18 @@ mod tests {
         let src_dir = b_reopened.lookup(ROOT_INO, "src").unwrap();
         b_reopened.setattr(src_dir.ino, SetAttr { mode: Some(0o2755), ..Default::default() }).unwrap();
         b_reopened.switch_base_clearing_paths(layers.clone(), Some(1_700_000_000), false, &[]).unwrap();
-        assert!(!b_reopened.dirty_paths().iter().any(|p| p == "README.md"), "base switch compaction must keep mtime-only file clean");
+        assert!(
+            !b_reopened.dirty_paths().iter().any(|p| p == "README.md"),
+            "base switch compaction must keep mtime-only file clean"
+        );
         b_reopened.unmount();
         let b_compacted = open("line-b", dir.join("state-b"));
         let b_readme3 = b_compacted.lookup(ROOT_INO, "README.md").unwrap();
         assert_eq!(b_readme3.mtime, 1_699_999_900);
-        assert!(!b_compacted.dirty_paths().iter().any(|p| p == "README.md"), "replayed compacted SetMtime must not mark file dirty");
+        assert!(
+            !b_compacted.dirty_paths().iter().any(|p| p == "README.md"),
+            "replayed compacted SetMtime must not mark file dirty"
+        );
         assert!(!b_compacted.who_else_snapshot("README.md").unwrap().1);
         let src_after = b_compacted.lookup(ROOT_INO, "src").unwrap();
         assert_eq!(src_after.mode & 0o7777, 0o2755, "compaction must preserve special dir permission bits");
@@ -2593,7 +3028,9 @@ mod tests {
         let layers = vec![LayerSpec::git("main", tree, 1_700_000_000)];
         let vfs = open_vfs("x", dir.join("state"), pool.clone(), tc.clone(), layers.clone(), 1_700_000_000);
         let l = vfs.lookup(ROOT_INO, "l").unwrap().ino;
-        let set = |vfs: &LineVfs, ino, (mtime, nsec)| { vfs.setattr(ino, SetAttr { mtime: Some(mtime), mtime_nsec: Some(nsec), ..Default::default() }).unwrap(); };
+        let set = |vfs: &LineVfs, ino, (mtime, nsec)| {
+            vfs.setattr(ino, SetAttr { mtime: Some(mtime), mtime_nsec: Some(nsec), ..Default::default() }).unwrap();
+        };
         let times = |vfs: &LineVfs| {
             let (root, l) = (vfs.getattr(ROOT_INO).unwrap(), vfs.lookup(ROOT_INO, "l").unwrap());
             ((root.mtime, root.mtime_nsec), (l.kind, l.mtime, l.mtime_nsec, vfs.readlink(l.ino).unwrap()))
@@ -2638,13 +3075,19 @@ mod tests {
             assert!(now > last, "{what} must move the root mtime");
             last = now;
         };
-        moves(&vfs, "install", &|v| { v.set_managed_link("out", "somewhere").unwrap(); });
-        moves(&vfs, "retarget", &|v| { v.set_managed_link("out", "somewhere-else").unwrap(); });
+        moves(&vfs, "install", &|v| {
+            v.set_managed_link("out", "somewhere").unwrap();
+        });
+        moves(&vfs, "retarget", &|v| {
+            v.set_managed_link("out", "somewhere-else").unwrap();
+        });
         let same = mt(&vfs, "");
         vfs.set_managed_link("out", "somewhere-else").unwrap();
         assert_eq!(mt(&vfs, ""), same, "the same link again");
         moves(&vfs, "remove", &|v| v.remove_managed_link("out").unwrap());
-        moves(&vfs, "install in a new directory", &|v| { v.set_managed_link("build/out", "somewhere").unwrap(); });
+        moves(&vfs, "install in a new directory", &|v| {
+            v.set_managed_link("build/out", "somewhere").unwrap();
+        });
         assert_eq!(mt(&vfs, "build"), mt(&vfs, ""), "the new directory and its parent share the change");
         vfs.set_managed_link("test", "somewhere").unwrap();
         moves(&vfs, "POSIX unlink", &|v| v.unlink(ROOT_INO, "test").unwrap());
@@ -2708,7 +3151,9 @@ mod tests {
         let f = vfs.create(ROOT_INO, "f", 0o644).unwrap().ino;
         vfs.write(f, 0, b"dddd").unwrap();
         let (backing, _) = vfs.upper_file_for_ino(f).unwrap();
-        for failed in [1, 6] { assert!(journal_limited(&journal, 3, || vfs.setattr(f, size(failed))).is_err()); }
+        for failed in [1, 6] {
+            assert!(journal_limited(&journal, 3, || vfs.setattr(f, size(failed))).is_err());
+        }
         assert_eq!((vfs.getattr(f).unwrap().size, vfs.read(f, 0, 16).unwrap()), (4, b"dddd".to_vec()));
         assert_eq!(std::fs::read(&backing).unwrap(), b"dddd");
         vfs.unmount();
@@ -2751,7 +3196,10 @@ mod tests {
         let layers = vec![LayerSpec::layr("main", pool.ingest_dir_as_cache_tree(&src).unwrap().0)];
         let open = || open_vfs("x", dir.join("state"), pool.clone(), tc.clone(), layers.clone(), 1_700_000_000);
         let journal = dir.join("state/journal.bin");
-        let root_time = |vfs: &LineVfs| { let a = vfs.getattr(ROOT_INO).unwrap(); (a.mtime, a.mtime_nsec) };
+        let root_time = |vfs: &LineVfs| {
+            let a = vfs.getattr(ROOT_INO).unwrap();
+            (a.mtime, a.mtime_nsec)
+        };
         let kind = |vfs: &LineVfs, name: &str| vfs.lookup(ROOT_INO, name).map(|a| a.kind);
         let vfs = open();
         assert!(journal_limited(&journal, 3, || vfs.set_managed_link("build/out", "cache")).is_err());
@@ -2793,17 +3241,28 @@ mod tests {
         let pool = ObjectPool::open(dir.join("objects")).unwrap();
         let tc = Arc::new(TreeCache::new());
         let open = || open_vfs("x", dir.join("state"), pool.clone(), tc.clone(), vec![], 1_700_000_000);
-        let time = |vfs: &LineVfs, ino| { let a = vfs.getattr(ino).unwrap(); (a.mtime, a.mtime_nsec) };
+        let time = |vfs: &LineVfs, ino| {
+            let a = vfs.getattr(ino).unwrap();
+            (a.mtime, a.mtime_nsec)
+        };
         let vfs = open();
-        let dirs: Vec<u64> = (0..1000).map(|i| {
-            vfs.set_managed_link(&format!("d{i}/l"), "cache").unwrap();
-            vfs.lookup(ROOT_INO, &format!("d{i}")).unwrap().ino
-        }).collect();
+        let dirs: Vec<u64> = (0..1000)
+            .map(|i| {
+                vfs.set_managed_link(&format!("d{i}/l"), "cache").unwrap();
+                vfs.lookup(ROOT_INO, &format!("d{i}")).unwrap().ino
+            })
+            .collect();
         for (i, &d) in dirs.iter().enumerate() {
             let (start, path) = (std::sync::Barrier::new(2), format!("d{i}/l"));
             std::thread::scope(|s| {
-                s.spawn(|| { start.wait(); let _ = vfs.remove_managed_link(&path); });
-                s.spawn(|| { start.wait(); let _ = vfs.unlink(d, "l"); });
+                s.spawn(|| {
+                    start.wait();
+                    let _ = vfs.remove_managed_link(&path);
+                });
+                s.spawn(|| {
+                    start.wait();
+                    let _ = vfs.unlink(d, "l");
+                });
             });
         }
         let live: Vec<_> = dirs.iter().map(|&d| time(&vfs, d)).collect();
@@ -2853,13 +3312,18 @@ mod tests {
         let pool = ObjectPool::open(dir.join("objects")).unwrap();
         let tc = Arc::new(TreeCache::new());
         let open = || open_vfs("x", dir.join("state"), pool.clone(), tc.clone(), vec![], 1_700_000_000);
-        let time = |vfs: &LineVfs, ino| { let a = vfs.getattr(ino).unwrap(); (a.mtime, a.mtime_nsec) };
+        let time = |vfs: &LineVfs, ino| {
+            let a = vfs.getattr(ino).unwrap();
+            (a.mtime, a.mtime_nsec)
+        };
         let vfs = open();
-        let dirs: Vec<u64> = (0..1000).map(|i| {
-            let d = vfs.mkdir(ROOT_INO, &format!("d{i}"), 0o755).unwrap().ino;
-            vfs.create(d, "old", 0o644).unwrap();
-            d
-        }).collect();
+        let dirs: Vec<u64> = (0..1000)
+            .map(|i| {
+                let d = vfs.mkdir(ROOT_INO, &format!("d{i}"), 0o755).unwrap().ino;
+                vfs.create(d, "old", 0o644).unwrap();
+                d
+            })
+            .collect();
         for (i, &d) in dirs.iter().enumerate() {
             let start = std::sync::Barrier::new(2);
             std::thread::scope(|s| {
@@ -2869,9 +3333,13 @@ mod tests {
                         0 => vfs.create(d, "new", 0o644).map(drop),
                         1 => vfs.mkdir(d, "new", 0o755).map(drop),
                         _ => vfs.symlink(d, "new", "old").map(drop),
-                    }.unwrap();
+                    }
+                    .unwrap();
                 });
-                s.spawn(|| { start.wait(); vfs.unlink(d, "old").unwrap(); });
+                s.spawn(|| {
+                    start.wait();
+                    vfs.unlink(d, "old").unwrap();
+                });
             });
         }
         let live: Vec<_> = dirs.iter().map(|&d| time(&vfs, d)).collect();
@@ -2883,7 +3351,9 @@ mod tests {
             assert!(journal_limited(&journal, extra, || vfs.create(ROOT_INO, "f", 0o644)).is_err());
             assert!(journal_limited(&journal, extra, || vfs.mkdir(ROOT_INO, "g", 0o755)).is_err());
             assert!(journal_limited(&journal, extra, || vfs.symlink(ROOT_INO, "h", "f")).is_err());
-            for name in ["f", "g", "h"] { assert!(matches!(vfs.lookup(ROOT_INO, name), Err(VfsError::NotFound)), "{name}"); }
+            for name in ["f", "g", "h"] {
+                assert!(matches!(vfs.lookup(ROOT_INO, name), Err(VfsError::NotFound)), "{name}");
+            }
             assert_eq!(time(&vfs, ROOT_INO), before);
             // A failed record is no change: neither the dirty set nor the monitor sees one.
             assert_eq!((vfs.dirty_paths(), vfs.fsmonitor_since(token).1), (dirty.clone(), Vec::new()));
@@ -2894,12 +3364,19 @@ mod tests {
         drop(vfs);
         let vfs = open();
         assert_eq!(time(&vfs, ROOT_INO), root);
-        for name in ["g", "h"] { assert!(matches!(vfs.lookup(ROOT_INO, name), Err(VfsError::NotFound)), "{name}"); }
-        let mismatched: Vec<_> = live.iter().enumerate().filter(|&(i, before)| {
-            let d = vfs.lookup(ROOT_INO, &format!("d{i}")).unwrap().ino;
-            assert!(vfs.lookup(d, "new").is_ok() && matches!(vfs.lookup(d, "old"), Err(VfsError::NotFound)), "d{i}");
-            time(&vfs, d) != *before
-        }).map(|(i, _)| i).collect();
+        for name in ["g", "h"] {
+            assert!(matches!(vfs.lookup(ROOT_INO, name), Err(VfsError::NotFound)), "{name}");
+        }
+        let mismatched: Vec<_> = live
+            .iter()
+            .enumerate()
+            .filter(|&(i, before)| {
+                let d = vfs.lookup(ROOT_INO, &format!("d{i}")).unwrap().ino;
+                assert!(vfs.lookup(d, "new").is_ok() && matches!(vfs.lookup(d, "old"), Err(VfsError::NotFound)), "d{i}");
+                time(&vfs, d) != *before
+            })
+            .map(|(i, _)| i)
+            .collect();
         assert!(mismatched.is_empty(), "reopen replays the live parent time: {} of 1000 differ", mismatched.len());
         vfs.unmount();
     }
@@ -2910,15 +3387,19 @@ mod tests {
         let pool = ObjectPool::open(dir.join("objects")).unwrap();
         let tc = Arc::new(TreeCache::new());
         let shadow_oid = gblob(&pool, b"lower");
-        let root_tree = pool.put_git_object(
-            GitObjKind::Tree,
-            &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "shadow".into(), oid: shadow_oid }]),
-        ).unwrap();
-        let layers = vec![LayerSpec { name: "main".into(), source: LayerSource::GitTree { root_tree, default_mtime: 1_700_000_000 } }];
-        let open = |name: &str, state: PathBuf| {
-            open_vfs(name, state, pool.clone(), tc.clone(), layers.clone(), 1_700_000_000)
+        let root_tree = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "shadow".into(), oid: shadow_oid }]),
+            )
+            .unwrap();
+        let layers =
+            vec![LayerSpec { name: "main".into(), source: LayerSource::GitTree { root_tree, default_mtime: 1_700_000_000 } }];
+        let open = |name: &str, state: PathBuf| open_vfs(name, state, pool.clone(), tc.clone(), layers.clone(), 1_700_000_000);
+        let time = |vfs: &LineVfs, ino| {
+            let a = vfs.getattr(ino).unwrap();
+            (a.mtime, a.mtime_nsec)
         };
-        let time = |vfs: &LineVfs, ino| { let a = vfs.getattr(ino).unwrap(); (a.mtime, a.mtime_nsec) };
 
         let parent_state = dir.join("parent");
         let child_state = dir.join("child");
@@ -2988,8 +3469,13 @@ mod tests {
         vfs.set_managed_link("a", "cache").unwrap();
         vfs.rollback(ep).unwrap();
         let check = |vfs: &LineVfs| {
-            assert_eq!(vfs.managed_links().into_iter().collect::<Vec<_>>(), [("a".into(), "cache".into()), ("z".into(), "cache".into())]);
-            for name in ["a", "z"] { assert_eq!(vfs.lookup(ROOT_INO, name).unwrap().kind, FileType::Symlink, "{name}"); }
+            assert_eq!(
+                vfs.managed_links().into_iter().collect::<Vec<_>>(),
+                [("a".into(), "cache".into()), ("z".into(), "cache".into())]
+            );
+            for name in ["a", "z"] {
+                assert_eq!(vfs.lookup(ROOT_INO, name).unwrap().kind, FileType::Symlink, "{name}");
+            }
         };
         check(&vfs);
         vfs.unmount();
@@ -3002,9 +3488,7 @@ mod tests {
         let dir = tmp_dir("rollback-post-managed");
         let pool = ObjectPool::open(dir.join("objects")).unwrap();
         let tc = Arc::new(TreeCache::new());
-        let open = |name: &str, state: PathBuf| {
-            open_vfs(name, state, pool.clone(), tc.clone(), vec![], 1_700_000_000)
-        };
+        let open = |name: &str, state: PathBuf| open_vfs(name, state, pool.clone(), tc.clone(), vec![], 1_700_000_000);
 
         // 1. Ancestor and leaf collisions: checkpointed regular files must not be displaced or cause NotDir.
         let s1 = dir.join("collide");
@@ -3071,9 +3555,7 @@ mod tests {
         let dir = tmp_dir("failed-rename-fork");
         let pool = ObjectPool::open(dir.join("objects")).unwrap();
         let tc = Arc::new(TreeCache::new());
-        let open = |name: &str, state: PathBuf| {
-            open_vfs(name, state, pool.clone(), tc.clone(), vec![], 1_700_000_000)
-        };
+        let open = |name: &str, state: PathBuf| open_vfs(name, state, pool.clone(), tc.clone(), vec![], 1_700_000_000);
         let p_state = dir.join("parent");
         let p = open("parent", p_state.clone());
         let journal = p_state.join("journal.bin");
@@ -3121,14 +3603,22 @@ mod tests {
         let dir = tmp_dir("legacy-rename-managed");
         let pool = ObjectPool::open(dir.join("objects")).unwrap();
         let tc = Arc::new(TreeCache::new());
-        let open = |name: &str, state: PathBuf| {
-            open_vfs(name, state, pool.clone(), tc.clone(), vec![], 1_700_000_000)
-        };
+        let open = |name: &str, state: PathBuf| open_vfs(name, state, pool.clone(), tc.clone(), vec![], 1_700_000_000);
         let p_state = dir.join("parent");
         std::fs::create_dir_all(&p_state).unwrap();
         let (mut j, _) = MetadataJournal::open_and_replay(p_state.join("journal.bin")).unwrap();
-        j.append(&JournalOp::ManagedLink { path: "out".into(), target: "parent-cache".into(), mtime_ns: 1_700_000_001_000_000_000 }).unwrap();
-        j.append(&JournalOp::ManagedLink { path: "pkg/target".into(), target: "parent-pkg".into(), mtime_ns: 1_700_000_002_000_000_000 }).unwrap();
+        j.append(&JournalOp::ManagedLink {
+            path: "out".into(),
+            target: "parent-cache".into(),
+            mtime_ns: 1_700_000_001_000_000_000,
+        })
+        .unwrap();
+        j.append(&JournalOp::ManagedLink {
+            path: "pkg/target".into(),
+            target: "parent-pkg".into(),
+            mtime_ns: 1_700_000_002_000_000_000,
+        })
+        .unwrap();
         j.append(&JournalOp::Rename { from: "out".into(), to: "saved".into(), mtime_ns: 1_700_000_003_000_000_000 }).unwrap();
         j.append(&JournalOp::Rename { from: "pkg".into(), to: "renamed".into(), mtime_ns: 1_700_000_004_000_000_000 }).unwrap();
         drop(j);
@@ -3159,7 +3649,8 @@ mod tests {
         let h_state = dir.join("hist-parent");
         std::fs::create_dir_all(&h_state).unwrap();
         let (mut j, _) = MetadataJournal::open_and_replay(h_state.join("journal.bin")).unwrap();
-        j.append(&JournalOp::ManagedLink { path: "out".into(), target: "cache".into(), mtime_ns: 1_700_000_001_000_000_000 }).unwrap();
+        j.append(&JournalOp::ManagedLink { path: "out".into(), target: "cache".into(), mtime_ns: 1_700_000_001_000_000_000 })
+            .unwrap();
         j.append(&JournalOp::EpochPush { epoch_id: 0, label: "orig".into(), timestamp: 1_700_000_002 }).unwrap();
         j.append(&JournalOp::Rename { from: "out".into(), to: "saved".into(), mtime_ns: 1_700_000_003_000_000_000 }).unwrap();
         j.append(&JournalOp::EpochRollback { target_epoch: 0, new_active_epoch: 2 }).unwrap();
@@ -3195,9 +3686,18 @@ mod tests {
         std::fs::create_dir_all(src.join("d")).unwrap();
         std::fs::write(src.join("f"), b"aaaa").unwrap();
         let epoch_ns = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(5);
-        for p in ["f", "d"] { std::fs::File::open(src.join(p)).unwrap().set_modified(epoch_ns).unwrap(); }
+        for p in ["f", "d"] {
+            std::fs::File::open(src.join(p)).unwrap().set_modified(epoch_ns).unwrap();
+        }
         let (tree, _) = pool.ingest_dir_as_cache_tree(&src).unwrap();
-        let vfs = open_vfs("x", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::layr("main", tree)], 1_800_000_000);
+        let vfs = open_vfs(
+            "x",
+            dir.join("state"),
+            pool,
+            Arc::new(TreeCache::new()),
+            vec![LayerSpec::layr("main", tree)],
+            1_800_000_000,
+        );
         for name in ["f", "d"] {
             let a = vfs.lookup(ROOT_INO, name).unwrap();
             assert_eq!((a.mtime, a.mtime_nsec), (0, 5), "{name}");
@@ -3217,15 +3717,25 @@ mod tests {
             let readme = gblob(&pool, readme);
             let tree = encode_git_tree(&[
                 GitTreeEntry { mode: 0o100644, name: "README.md".into(), oid: readme },
-                GitTreeEntry { mode: 0o040000, name: "src".into(), oid: pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[])).unwrap() },
+                GitTreeEntry {
+                    mode: 0o040000,
+                    name: "src".into(),
+                    oid: pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[])).unwrap(),
+                },
             ]);
             vec![LayerSpec::git("main", pool.put_git_object(GitObjKind::Tree, &tree).unwrap(), base)]
         };
         let (layers_a, layers_b) = (main_of(b"AAAAAA"), main_of(b"BBBBBB"));
         let vfs = open_vfs("line", dir.join("state"), pool.clone(), tc.clone(), layers_a.clone(), base);
         let key = |a: &FileAttr| (a.ino, a.size, a.mtime, a.mtime_nsec, a.ctime, a.ctime_nsec);
-        let ct = |vfs: &LineVfs, ino: u64| { let a = vfs.getattr(ino).unwrap(); (a.ctime, a.ctime_nsec) };
-        let mt = |vfs: &LineVfs, ino: u64| { let a = vfs.getattr(ino).unwrap(); (a.mtime, a.mtime_nsec) };
+        let ct = |vfs: &LineVfs, ino: u64| {
+            let a = vfs.getattr(ino).unwrap();
+            (a.ctime, a.ctime_nsec)
+        };
+        let mt = |vfs: &LineVfs, ino: u64| {
+            let a = vfs.getattr(ino).unwrap();
+            (a.mtime, a.mtime_nsec)
+        };
         // Runs `op` and checks that it moved the `ctime` of every inode in `inos` forward, and the
         // `mtime` of every directory in `dirs`, whose entries it changed.
         let advances = |vfs: &LineVfs, inos: &[u64], dirs: &[u64], what: &str, op: &dyn Fn()| {
@@ -3233,30 +3743,49 @@ mod tests {
             let dirs_before: Vec<_> = dirs.iter().map(|&i| mt(vfs, i)).collect();
             std::thread::sleep(std::time::Duration::from_millis(2));
             op();
-            for (&i, b) in inos.iter().zip(before) { assert!(ct(vfs, i) > b, "{what} must advance ctime of inode {i}"); }
-            for (&i, b) in dirs.iter().zip(dirs_before) { assert!(mt(vfs, i) > b, "{what} must advance mtime of directory {i}"); }
+            for (&i, b) in inos.iter().zip(before) {
+                assert!(ct(vfs, i) > b, "{what} must advance ctime of inode {i}");
+            }
+            for (&i, b) in dirs.iter().zip(dirs_before) {
+                assert!(mt(vfs, i) > b, "{what} must advance mtime of directory {i}");
+            }
         };
 
         let readme = vfs.lookup(ROOT_INO, "README.md").unwrap().ino;
         let src = vfs.lookup(ROOT_INO, "src").unwrap().ino;
-        advances(&vfs, &[readme], &[], "write", &|| { vfs.write(readme, 0, b"CCCCCC").unwrap(); });
-        advances(&vfs, &[readme], &[], "truncate", &|| { vfs.setattr(readme, SetAttr { size: Some(3), ..Default::default() }).unwrap(); });
-        advances(&vfs, &[readme], &[], "chmod", &|| { vfs.setattr(readme, SetAttr { mode: Some(0o600), ..Default::default() }).unwrap(); });
+        advances(&vfs, &[readme], &[], "write", &|| {
+            vfs.write(readme, 0, b"CCCCCC").unwrap();
+        });
+        advances(&vfs, &[readme], &[], "truncate", &|| {
+            vfs.setattr(readme, SetAttr { size: Some(3), ..Default::default() }).unwrap();
+        });
+        advances(&vfs, &[readme], &[], "chmod", &|| {
+            vfs.setattr(readme, SetAttr { mode: Some(0o600), ..Default::default() }).unwrap();
+        });
         let old = vfs.getattr(readme).unwrap();
-        advances(&vfs, &[readme], &[], "a backdated mtime", &|| { vfs.setattr(readme, SetAttr { mtime: Some(base - 50), mtime_nsec: Some(7), ..Default::default() }).unwrap(); });
+        advances(&vfs, &[readme], &[], "a backdated mtime", &|| {
+            vfs.setattr(readme, SetAttr { mtime: Some(base - 50), mtime_nsec: Some(7), ..Default::default() }).unwrap();
+        });
         let set = vfs.getattr(readme).unwrap();
         assert_eq!((set.mtime, set.mtime_nsec), (base - 50, 7));
-        assert!((set.ctime, set.ctime_nsec) > (old.ctime, old.ctime_nsec) && set.ctime > base, "ctime follows the clock, not the mtime");
+        assert!(
+            (set.ctime, set.ctime_nsec) > (old.ctime, old.ctime_nsec) && set.ctime > base,
+            "ctime follows the clock, not the mtime"
+        );
 
         let made = std::cell::Cell::new(0);
         advances(&vfs, &[src], &[src], "create", &|| made.set(vfs.create(src, "f", 0o644).unwrap().ino));
         let f = made.get();
         advances(&vfs, &[src], &[src], "mkdir", &|| made.set(vfs.mkdir(src, "d", 0o755).unwrap().ino));
         let d = made.get();
-        advances(&vfs, &[src], &[src], "symlink", &|| { vfs.symlink(src, "l", "f").unwrap(); });
+        advances(&vfs, &[src], &[src], "symlink", &|| {
+            vfs.symlink(src, "l", "f").unwrap();
+        });
         advances(&vfs, &[f, src, ROOT_INO], &[src, ROOT_INO], "rename", &|| vfs.rename(src, "f", ROOT_INO, "g").unwrap());
         let (victim, mover) = (vfs.create(src, "victim", 0o644).unwrap().ino, vfs.create(src, "mover", 0o644).unwrap().ino);
-        advances(&vfs, &[victim, mover, src], &[src], "rename over a victim", &|| vfs.rename(src, "mover", src, "victim").unwrap());
+        advances(&vfs, &[victim, mover, src], &[src], "rename over a victim", &|| {
+            vfs.rename(src, "mover", src, "victim").unwrap()
+        });
         advances(&vfs, &[d, src], &[src], "rmdir", &|| vfs.rmdir(src, "d").unwrap());
         advances(&vfs, &[f, ROOT_INO], &[ROOT_INO], "unlink of an open file", &|| vfs.unlink(ROOT_INO, "g").unwrap());
 
@@ -3334,8 +3863,10 @@ mod tests {
         vfs.unmount();
         drop(vfs);
         let vfs = open_vfs("shadow", dir.join("state-shadow"), pool.clone(), tc.clone(), layers, base);
-        assert!(matches!(vfs.lookup(ROOT_INO, "out"), Err(VfsError::NotFound)),
-            "whiteout after unlinking a managed link shadowing lower must survive reopen");
+        assert!(
+            matches!(vfs.lookup(ROOT_INO, "out"), Err(VfsError::NotFound)),
+            "whiteout after unlinking a managed link shadowing lower must survive reopen"
+        );
         vfs.unmount();
 
         // 2. Retrying set_managed_link after a transient journal EFBIG must persist across reopen.
@@ -3344,7 +3875,9 @@ mod tests {
             let vfs = open_vfs("retry", dir.join("state-retry"), pool.clone(), tc.clone(), vec![], base);
             let jpath = dir.join("state-retry/journal.bin");
             let jlen = jpath.metadata().unwrap().len();
-            unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN); }
+            unsafe {
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            }
             let mut old_lim: libc::rlimit = unsafe { std::mem::zeroed() };
             assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut old_lim) }, 0);
             let tight = libc::rlimit { rlim_cur: jlen + 3, ..old_lim };
@@ -3356,8 +3889,11 @@ mod tests {
             vfs.unmount();
             drop(vfs);
             let vfs = open_vfs("retry", dir.join("state-retry"), pool, tc, vec![], base);
-            assert_eq!(vfs.managed_links().get("build/out").map(String::as_str), Some("link"),
-                "retried set_managed_link must be journaled and survive reopen");
+            assert_eq!(
+                vfs.managed_links().get("build/out").map(String::as_str),
+                Some("link"),
+                "retried set_managed_link must be journaled and survive reopen"
+            );
             let b = vfs.lookup(ROOT_INO, "build").unwrap();
             assert_eq!(vfs.lookup(b.ino, "out").unwrap().kind, FileType::Symlink);
             vfs.unmount();
@@ -3393,7 +3929,9 @@ mod tests {
             let before = vfs.getattr(f.ino).unwrap();
             let epochs_before = vfs.epochs().len();
             let jlen = state.join("journal.bin").metadata().unwrap().len();
-            unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN); }
+            unsafe {
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            }
             let mut old_lim: libc::rlimit = unsafe { std::mem::zeroed() };
             assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut old_lim) }, 0);
             let tight = libc::rlimit { rlim_cur: jlen + 3, ..old_lim };
@@ -3451,7 +3989,9 @@ mod tests {
                 crate::journal::JournalOp::Rename { from: "b".into(), to: "a".into(), mtime_ns: 0 },
                 crate::journal::JournalOp::Rename { from: "c".into(), to: "b".into(), mtime_ns: 0 },
                 crate::journal::JournalOp::ManagedLink { path: "c".into(), target: "/tmp/Z".into(), mtime_ns: 0 },
-            ] { j.append(&op).unwrap(); }
+            ] {
+                j.append(&op).unwrap();
+            }
             j.sync().unwrap();
         }
         let vfs3 = open_vfs("chain-ml", st3.clone(), pool2.clone(), tc2.clone(), vec![], base);
@@ -3487,25 +4027,37 @@ mod tests {
             assert_eq!(re.managed_links(), expected, "{name} reopened");
             re.unmount();
         };
-        check_ml("row1", &|v| {
-            v.set_managed_link("z", "/tmp/X").unwrap();
-            v.checkpoint("cp").unwrap();
-            v.rename(ROOT_INO, "z", ROOT_INO, "m").unwrap();
-            v.set_managed_link("a", "/tmp/X").unwrap();
-        }, &[("a", "/tmp/X"), ("z", "/tmp/X")]);
-        check_ml("row2", &|v| {
-            v.set_managed_link("z", "/tmp/X").unwrap();
-            v.checkpoint("cp").unwrap();
-            v.remove_managed_link("z").unwrap();
-            v.set_managed_link("a", "/tmp/X").unwrap();
-        }, &[("a", "/tmp/X")]);
-        check_ml("row3", &|v| {
-            v.set_managed_link("a", "/tmp/X").unwrap();
-            v.set_managed_link("b", "/tmp/Y").unwrap();
-            v.checkpoint("cp").unwrap();
-            v.set_managed_link("a", "/tmp/Y").unwrap();
-            v.set_managed_link("b", "/tmp/X").unwrap();
-        }, &[("a", "/tmp/Y"), ("b", "/tmp/X")]);
+        check_ml(
+            "row1",
+            &|v| {
+                v.set_managed_link("z", "/tmp/X").unwrap();
+                v.checkpoint("cp").unwrap();
+                v.rename(ROOT_INO, "z", ROOT_INO, "m").unwrap();
+                v.set_managed_link("a", "/tmp/X").unwrap();
+            },
+            &[("a", "/tmp/X"), ("z", "/tmp/X")],
+        );
+        check_ml(
+            "row2",
+            &|v| {
+                v.set_managed_link("z", "/tmp/X").unwrap();
+                v.checkpoint("cp").unwrap();
+                v.remove_managed_link("z").unwrap();
+                v.set_managed_link("a", "/tmp/X").unwrap();
+            },
+            &[("a", "/tmp/X")],
+        );
+        check_ml(
+            "row3",
+            &|v| {
+                v.set_managed_link("a", "/tmp/X").unwrap();
+                v.set_managed_link("b", "/tmp/Y").unwrap();
+                v.checkpoint("cp").unwrap();
+                v.set_managed_link("a", "/tmp/Y").unwrap();
+                v.set_managed_link("b", "/tmp/X").unwrap();
+            },
+            &[("a", "/tmp/Y"), ("b", "/tmp/X")],
+        );
         {
             let st_p = dir.join("state-id-row4-p");
             let st_c = dir.join("state-id-row4-c");
@@ -3551,15 +4103,25 @@ mod tests {
         // New base has a regular file at `pkg`: upper clean dir shadows it and survives reopen.
         let file_tree = {
             let b = gblob(&pool2, b"lower-file");
-            pool2.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "pkg".into(), oid: b }])).unwrap()
+            pool2
+                .put_git_object(
+                    GitObjKind::Tree,
+                    &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "pkg".into(), oid: b }]),
+                )
+                .unwrap()
         };
-        let file_layers = vec![LayerSpec { name: "main".into(), source: LayerSource::GitTree { root_tree: file_tree, default_mtime: base } }];
+        let file_layers =
+            vec![LayerSpec { name: "main".into(), source: LayerSource::GitTree { root_tree: file_tree, default_mtime: base } }];
         v_syn.switch_base(file_layers.clone(), Some(base), false).unwrap();
         v_syn.unmount();
         drop(v_syn);
         let re_syn = open_vfs("syn-parent", st_syn.clone(), pool2.clone(), tc2.clone(), file_layers, base);
         assert!(re_syn.lookup(ROOT_INO, "pkg").is_ok());
-        assert!(re_syn.dirty_paths().is_empty(), "synthetic parent shadowing lower file must stay clean: {:?}", re_syn.dirty_paths());
+        assert!(
+            re_syn.dirty_paths().is_empty(),
+            "synthetic parent shadowing lower file must stay clean: {:?}",
+            re_syn.dirty_paths()
+        );
         assert_eq!(re_syn.open_dirty_paths(), Some(vec![]));
         re_syn.freeze_for_detach(None).unwrap();
         assert_eq!(re_syn.open_dirty_paths(), None, "freezing line must not report overlaps");
@@ -3567,14 +4129,24 @@ mod tests {
         // Also verify shadowing a lower symlink at `pkg` survives switch_base + reopen cleanly.
         let sym_tree = {
             let b = gblob(&pool2, b"/elsewhere");
-            pool2.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o120000, name: "pkg".into(), oid: b }])).unwrap()
+            pool2
+                .put_git_object(
+                    GitObjKind::Tree,
+                    &encode_git_tree(&[GitTreeEntry { mode: 0o120000, name: "pkg".into(), oid: b }]),
+                )
+                .unwrap()
         };
-        let sym_layers = vec![LayerSpec { name: "main".into(), source: LayerSource::GitTree { root_tree: sym_tree, default_mtime: base } }];
+        let sym_layers =
+            vec![LayerSpec { name: "main".into(), source: LayerSource::GitTree { root_tree: sym_tree, default_mtime: base } }];
         re_syn.switch_base(sym_layers.clone(), Some(base), false).unwrap();
         re_syn.unmount();
         drop(re_syn);
         let re_sym = open_vfs("syn-parent", st_syn.clone(), pool2.clone(), tc2.clone(), sym_layers, base);
-        assert!(re_sym.dirty_paths().is_empty(), "synthetic parent shadowing lower symlink must stay clean: {:?}", re_sym.dirty_paths());
+        assert!(
+            re_sym.dirty_paths().is_empty(),
+            "synthetic parent shadowing lower symlink must stay clean: {:?}",
+            re_sym.dirty_paths()
+        );
         // Removing managed link + in-place compaction + reopen keeps `pkg` clean (and with user edit, only `pkg/user` dirty).
         let pkg_ino = re_sym.lookup(ROOT_INO, "pkg").unwrap().ino;
         let u = re_sym.create(pkg_ino, "user", 0o644).unwrap();
@@ -3590,10 +4162,20 @@ mod tests {
         // 8b. Child whiteout under a clean synthetic parent keeps parent clean across remove/fork + reopen.
         let lower_pkg_tree = {
             let b = gblob(&pool2, b"x");
-            let sub = pool2.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "x".into(), oid: b }])).unwrap();
-            pool2.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o040000, name: "pkg".into(), oid: sub }])).unwrap()
+            let sub = pool2
+                .put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "x".into(), oid: b }]))
+                .unwrap();
+            pool2
+                .put_git_object(
+                    GitObjKind::Tree,
+                    &encode_git_tree(&[GitTreeEntry { mode: 0o040000, name: "pkg".into(), oid: sub }]),
+                )
+                .unwrap()
         };
-        let lower_pkg = vec![LayerSpec { name: "main".into(), source: LayerSource::GitTree { root_tree: lower_pkg_tree, default_mtime: base } }];
+        let lower_pkg = vec![LayerSpec {
+            name: "main".into(),
+            source: LayerSource::GitTree { root_tree: lower_pkg_tree, default_mtime: base },
+        }];
         let st_wo = dir.join("state-syn-whiteout");
         let st_wo_fork = dir.join("state-syn-whiteout-fork");
         let v_wo = open_vfs("syn-wo", st_wo.clone(), pool2.clone(), tc2.clone(), vec![], base);
@@ -3619,9 +4201,12 @@ mod tests {
         // 8. Bounded inode slab capacity across repeated switch_base(reset) and copy-up + rollback.
         let lower_tree = {
             let b = gblob(&pool2, b"seed");
-            pool2.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "f".into(), oid: b }])).unwrap()
+            pool2
+                .put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "f".into(), oid: b }]))
+                .unwrap()
         };
-        let lower_layers = vec![LayerSpec { name: "main".into(), source: LayerSource::GitTree { root_tree: lower_tree, default_mtime: base } }];
+        let lower_layers =
+            vec![LayerSpec { name: "main".into(), source: LayerSource::GitTree { root_tree: lower_tree, default_mtime: base } }];
         let st_cap = dir.join("state-cap");
         let v_cap = open_vfs("cap", st_cap, pool2, tc2, lower_layers.clone(), base);
         v_cap.set_managed_link("out", "/tmp/X").unwrap();

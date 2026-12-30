@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, Expr, ExprMethodCall, Field, FieldValue, FnArg, ForeignItem, ImplItem,
-    Item, Lit, PathSegment, Stmt, TraitItem, UseRename, Variant,
+    Attribute, Expr, ExprMethodCall, Field, FieldValue, FnArg, ForeignItem, ImplItem, Item, Lit, PathSegment, Stmt, TraitItem,
+    UseRename, Variant,
 };
 
 const TEST_ONLY_CRATES: &[&str] = &["layr-testkit"];
@@ -105,11 +105,7 @@ fn explicit_mod_path(attrs: &[Attribute]) -> Option<String> {
 fn initial_mod_dir(file_path: &Path) -> PathBuf {
     let parent = file_path.parent().unwrap_or_else(|| Path::new("."));
     let stem = file_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    if matches!(stem, "lib" | "main" | "mod") {
-        parent.to_path_buf()
-    } else {
-        parent.join(stem)
-    }
+    if matches!(stem, "lib" | "main" | "mod") { parent.to_path_buf() } else { parent.join(stem) }
 }
 
 fn resolve_mod_file(search_dir: &Path, mod_name: &str, path_attr: Option<&str>) -> Option<PathBuf> {
@@ -187,8 +183,7 @@ fn count_sql_writes(s: &str, table_upper: &str) -> usize {
                 None
             }
         } else if i + 2 < toks.len()
-            && ((toks[i] == "REPLACE" && toks[i + 1] == "INTO")
-                || (toks[i] == "DELETE" && toks[i + 1] == "FROM"))
+            && ((toks[i] == "REPLACE" && toks[i + 1] == "INTO") || (toks[i] == "DELETE" && toks[i + 1] == "FROM"))
         {
             Some(i + 2)
         } else {
@@ -289,9 +284,7 @@ fn is_doc_attr_group(group: &proc_macro2::Group) -> bool {
 
 fn is_pos_excluded(excluded: &BTreeMap<usize, Vec<(usize, usize)>>, span: proc_macro2::Span) -> bool {
     let start = span.start();
-    excluded.get(&start.line).is_some_and(|ranges| {
-        ranges.iter().any(|&(s, e)| start.column >= s && start.column < e)
-    })
+    excluded.get(&start.line).is_some_and(|ranges| ranges.iter().any(|&(s, e)| start.column >= s && start.column < e))
 }
 
 /// Count production Rust tokens excluding `#[cfg(test)]` / `#[test]` spans, doc comments
@@ -301,13 +294,17 @@ fn count_prod_tokens(stream: proc_macro2::TokenStream, excluded: &BTreeMap<usize
     let mut total = 0usize;
     let mut iter = stream.into_iter().peekable();
     while let Some(tt) = iter.next() {
-        if let proc_macro2::TokenTree::Punct(ref p) = tt && p.as_char() == '#' {
+        if let proc_macro2::TokenTree::Punct(ref p) = tt
+            && p.as_char() == '#'
+        {
             let mut look = iter.clone();
             let has_bang = matches!(look.peek(), Some(proc_macro2::TokenTree::Punct(b)) if b.as_char() == '!');
             if has_bang {
                 look.next();
             }
-            if let Some(proc_macro2::TokenTree::Group(g)) = look.next() && is_doc_attr_group(&g) {
+            if let Some(proc_macro2::TokenTree::Group(g)) = look.next()
+                && is_doc_attr_group(&g)
+            {
                 if has_bang {
                     iter.next();
                 }
@@ -352,11 +349,7 @@ impl<'a> AstAuditor<'a> {
     /// relative to the directory containing `a.rs`, whereas unattributed `mod b;` resolves
     /// relative to `a/`. Inside an inline `mod`, both resolve relative to the inline mod dir.
     fn mod_base_dir(&self, has_path_attr: bool) -> &Path {
-        if has_path_attr && self.mod_dir_stack.len() == 1 {
-            &self.file_dir
-        } else {
-            self.current_mod_dir()
-        }
+        if has_path_attr && self.mod_dir_stack.len() == 1 { &self.file_dir } else { self.current_mod_dir() }
     }
 
     fn exclude_span(&mut self, attrs: &[Attribute], node_span: proc_macro2::Span) {
@@ -368,26 +361,14 @@ impl<'a> AstAuditor<'a> {
         let end = node_span.end();
 
         if start.line == end.line {
-            self.excluded_ranges
-                .entry(start.line)
-                .or_default()
-                .push((start.column, end.column));
+            self.excluded_ranges.entry(start.line).or_default().push((start.column, end.column));
             return;
         }
-        self.excluded_ranges
-            .entry(start.line)
-            .or_default()
-            .push((start.column, usize::MAX));
+        self.excluded_ranges.entry(start.line).or_default().push((start.column, usize::MAX));
         for ln in (start.line + 1)..end.line {
-            self.excluded_ranges
-                .entry(ln)
-                .or_default()
-                .push((0, usize::MAX));
+            self.excluded_ranges.entry(ln).or_default().push((0, usize::MAX));
         }
-        self.excluded_ranges
-            .entry(end.line)
-            .or_default()
-            .push((0, end.column));
+        self.excluded_ranges.entry(end.line).or_default().push((0, end.column));
     }
 
     fn count_excluded_lines(&self) -> usize {
@@ -457,18 +438,13 @@ impl<'a> AstAuditor<'a> {
             return;
         }
         if mname == "include_str" {
-            let resolved = syn::parse2::<syn::LitStr>(tokens.clone())
-                .map(|ls| ls.value())
-                .ok()
-                .or_else(|| {
-                    // Also handle `include_str!(concat!("a", "b"))`
-                    syn::parse2::<Expr>(tokens.clone()).ok().and_then(|e| match e {
-                        Expr::Macro(em) if mac_name(&em.mac.path).as_deref() == Some("concat") => {
-                            eval_concat_args(em.mac.tokens)
-                        }
-                        _ => None,
-                    })
-                });
+            let resolved = syn::parse2::<syn::LitStr>(tokens.clone()).map(|ls| ls.value()).ok().or_else(|| {
+                // Also handle `include_str!(concat!("a", "b"))`
+                syn::parse2::<Expr>(tokens.clone()).ok().and_then(|e| match e {
+                    Expr::Macro(em) if mac_name(&em.mac.path).as_deref() == Some("concat") => eval_concat_args(em.mac.tokens),
+                    _ => None,
+                })
+            });
             match resolved {
                 Some(rel) => {
                     let target = self.file_dir.join(rel);
@@ -476,10 +452,9 @@ impl<'a> AstAuditor<'a> {
                         self.check_sql_str(&text);
                     }
                 }
-                None => self.violations.push(format!(
-                    "{}: non-literal `include_str!()` cannot be statically audited",
-                    self.file_path.display()
-                )),
+                None => self
+                    .violations
+                    .push(format!("{}: non-literal `include_str!()` cannot be statically audited", self.file_path.display())),
             }
             return;
         }
@@ -649,9 +624,7 @@ impl<'ast> Visit<'ast> for AstAuditor<'_> {
             let base_dir = self.mod_base_dir(path_attr.is_some()).to_path_buf();
             let is_test = has_test_attr(&m.attrs);
             if let Some((_, sub_items)) = &m.content {
-                let sub_dir = path_attr
-                    .map(|rel| base_dir.join(rel))
-                    .unwrap_or_else(|| base_dir.join(&name));
+                let sub_dir = path_attr.map(|rel| base_dir.join(rel)).unwrap_or_else(|| base_dir.join(&name));
                 if is_test {
                     self.collect_test_child_mods_recursive(&sub_dir, sub_items);
                     self.exclude_span(attrs, item.span());
@@ -848,8 +821,7 @@ fn expr_attrs(expr: &Expr) -> &[Attribute] {
 }
 
 fn audit_source(file_path: &Path, src: &str) -> FileAudit {
-    let file = syn::parse_file(src)
-        .unwrap_or_else(|e| panic!("failed to parse Rust file {}: {e}", file_path.display()));
+    let file = syn::parse_file(src).unwrap_or_else(|e| panic!("failed to parse Rust file {}: {e}", file_path.display()));
     let lines: Vec<&str> = src.split('\n').collect();
     let total_lines = if src.is_empty() {
         0
@@ -878,17 +850,12 @@ fn audit_source(file_path: &Path, src: &str) -> FileAudit {
     if has_test_attr(&file.attrs) {
         let dir = initial_mod_dir(file_path);
         auditor.collect_test_child_mods_recursive(&dir, &file.items);
-        return FileAudit {
-            prod_lines: 0,
-            prod_tokens: 0,
-            test_child_mods: auditor.test_child_mods,
-            ..Default::default()
-        };
+        return FileAudit { prod_lines: 0, prod_tokens: 0, test_child_mods: auditor.test_child_mods, ..Default::default() };
     }
 
     auditor.visit_file(&file);
-    let stream: proc_macro2::TokenStream = src.parse()
-        .unwrap_or_else(|e| panic!("failed to lex Rust file {}: {e}", file_path.display()));
+    let stream: proc_macro2::TokenStream =
+        src.parse().unwrap_or_else(|e| panic!("failed to lex Rust file {}: {e}", file_path.display()));
     let prod_tokens = count_prod_tokens(stream, &auditor.excluded_ranges);
     FileAudit {
         prod_lines: total_lines.saturating_sub(auditor.count_excluded_lines()),
@@ -932,10 +899,7 @@ fn crate_roots(src_dir: &Path) -> Vec<PathBuf> {
 
 /// Classify test-only files using Rust reachability: production reachability from
 /// crate roots ALWAYS takes precedence over any `#[cfg(test)]` reference.
-fn classify_test_only_files(
-    roots: &[PathBuf],
-    audits: &BTreeMap<PathBuf, FileAudit>,
-) -> BTreeSet<PathBuf> {
+fn classify_test_only_files(roots: &[PathBuf], audits: &BTreeMap<PathBuf, FileAudit>) -> BTreeSet<PathBuf> {
     let mut prod_reachable: BTreeSet<PathBuf> = BTreeSet::new();
     let mut prod_queue: Vec<PathBuf> = roots.to_vec();
     while let Some(f) = prod_queue.pop() {
@@ -978,24 +942,14 @@ fn classify_test_only_files(
 }
 
 fn repo_root() -> PathBuf {
-    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-    let p = manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .expect("repo root")
-        .to_path_buf();
+    let manifest_dir =
+        std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    let p = manifest_dir.parent().and_then(Path::parent).expect("repo root").to_path_buf();
     fs::canonicalize(&p).unwrap_or(p)
 }
 
 fn posix_rel(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
+    path.strip_prefix(root).unwrap_or(path).components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
 }
 
 #[test]
@@ -1127,7 +1081,10 @@ mod unit_tests {
         assert_eq!(prod("pub struct S {\n    #[cfg(test)]\n    a: u8,\n    b: u8,\n}\npub fn after() {}\n"), 4);
         assert_eq!(prod("pub enum E {\n    #[cfg(test)]\n    A,\n    B,\n}\npub fn after() {}\n"), 4);
         assert_eq!(prod("pub fn f(#[cfg(test)] a: u8, b: u8) {}\npub fn after() {}\n"), 2);
-        assert_eq!(prod("pub fn f(x: u8) -> u8 {\n    match x {\n        #[cfg(test)]\n        0 => 1,\n        _ => 2,\n    }\n}\n"), 5);
+        assert_eq!(
+            prod("pub fn f(x: u8) -> u8 {\n    match x {\n        #[cfg(test)]\n        0 => 1,\n        _ => 2,\n    }\n}\n"),
+            5
+        );
         assert_eq!(prod("pub fn f() -> S {\n    S {\n        #[cfg(test)]\n        a: 1,\n        b: 2,\n    }\n}\n"), 5);
     }
 
@@ -1247,7 +1204,8 @@ mod unit_tests {
         let lib = dir.join("src/lib.rs");
         let b_prod = dir.join("src/b.rs");
         let a_b_test = dir.join("src/a/b.rs");
-        fs::write(&lib, "mod b;\nmod a {\n    #[cfg(test)]\n    mod b;\n}\n#[cfg(test)]\n#[path = \"b.rs\"]\nmod b_alias;\n").unwrap();
+        fs::write(&lib, "mod b;\nmod a {\n    #[cfg(test)]\n    mod b;\n}\n#[cfg(test)]\n#[path = \"b.rs\"]\nmod b_alias;\n")
+            .unwrap();
         fs::write(&b_prod, "pub fn prod() {}\n").unwrap();
         fs::write(&a_b_test, "fn test_only() {}\n").unwrap();
 

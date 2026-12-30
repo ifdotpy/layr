@@ -20,9 +20,16 @@ fn case_only_rename_is_reported_and_committed() {
     fs::rename(main.join("Foo.txt"), main.join("foo.txt")).unwrap();
     let out = fx.layr(main, ["--json", "status"]).ok().unwrap();
     let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
-    let changes: Vec<(String, String)> = v["changes_by_layer"]["main"].as_array().unwrap().iter()
-        .map(|c| (c["path"].as_str().unwrap().to_owned(), c["kind"].as_str().unwrap().to_owned())).collect();
-    assert!(changes.contains(&("foo.txt".into(), "Added".into())) && changes.contains(&("Foo.txt".into(), "Deleted".into())), "{changes:?}");
+    let changes: Vec<(String, String)> = v["changes_by_layer"]["main"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["path"].as_str().unwrap().to_owned(), c["kind"].as_str().unwrap().to_owned()))
+        .collect();
+    assert!(
+        changes.contains(&("foo.txt".into(), "Added".into())) && changes.contains(&("Foo.txt".into(), "Deleted".into())),
+        "{changes:?}"
+    );
     fx.layr(main, ["snap", "-m", "rename"]).ok().unwrap();
     let tracked = Command::new("git").current_dir(main).args(["ls-files"]).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&tracked.stdout), "foo.txt\n");

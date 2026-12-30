@@ -1,7 +1,7 @@
 //! Thin OS reflink acceleration helper (`clonefile` on macOS, `FICLONE` on Linux,
 //! graceful copy fallback). Host filesystems are NEVER a storage format (ADR-0002).
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -10,18 +10,11 @@ use std::path::{Component, Path, PathBuf};
 fn try_clonefile(src: &Path, dst: &Path) -> std::io::Result<bool> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    let (Ok(csrc), Ok(cdst)) = (
-        CString::new(src.as_os_str().as_bytes()),
-        CString::new(dst.as_os_str().as_bytes()),
-    ) else {
+    let (Ok(csrc), Ok(cdst)) = (CString::new(src.as_os_str().as_bytes()), CString::new(dst.as_os_str().as_bytes())) else {
         return Ok(false);
     };
     // SAFETY: null-terminated C paths, flags=0.
-    if unsafe { libc::clonefile(csrc.as_ptr(), cdst.as_ptr(), 0) } == 0 {
-        Ok(true)
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
+    if unsafe { libc::clonefile(csrc.as_ptr(), cdst.as_ptr(), 0) } == 0 { Ok(true) } else { Err(std::io::Error::last_os_error()) }
 }
 
 /// Clone a single file using OS copy-on-write reflink when available, falling back to copy.
@@ -56,13 +49,28 @@ pub fn try_ficlone_fd(src: &fs::File, dst: &fs::File) -> std::io::Result<bool> {
             return Ok(true);
         }
         let err = std::io::Error::last_os_error();
-        if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EXDEV | libc::EINVAL | libc::ENOSYS | libc::EROFS | libc::EPERM | libc::EACCES | libc::ETXTBSY)) {
+        if matches!(
+            err.raw_os_error(),
+            Some(
+                libc::EOPNOTSUPP
+                    | libc::EXDEV
+                    | libc::EINVAL
+                    | libc::ENOSYS
+                    | libc::EROFS
+                    | libc::EPERM
+                    | libc::EACCES
+                    | libc::ETXTBSY
+            )
+        ) {
             return Ok(false);
         }
         Err(err)
     }
     #[cfg(not(target_os = "linux"))]
-    { let _ = (src, dst); Ok(false) }
+    {
+        let _ = (src, dst);
+        Ok(false)
+    }
 }
 
 fn reflink_file_mode(src: &Path, dst: &Path, exact: bool) -> Result<()> {
@@ -93,8 +101,7 @@ fn reflink_file_mode(src: &Path, dst: &Path, exact: bool) -> Result<()> {
     }
 
     let src_meta = fs::metadata(src)?;
-    let copied = fs::copy(src, dst)
-        .with_context(|| format!("copy {} -> {}", src.display(), dst.display()))?;
+    let copied = fs::copy(src, dst).with_context(|| format!("copy {} -> {}", src.display(), dst.display()))?;
     crate::cost::inc(crate::cost::Cost::CopyFallbackFiles);
     crate::cost::add(crate::cost::Cost::CopyFallbackBytes, copied);
     let f = fs::File::open(dst).or_else(|_| fs::OpenOptions::new().write(true).open(dst))?;
@@ -132,9 +139,7 @@ fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool, keep_times:
     #[cfg(target_os = "macos")]
     match try_clonefile(src, dst) {
         Ok(true) => {
-            if keep_times
-                && let Err(err) = restore_cloned_dir_times(src, dst)
-            {
+            if keep_times && let Err(err) = restore_cloned_dir_times(src, dst) {
                 remove_dir_tree_best_effort(dst);
                 return Err(err);
             }
@@ -171,8 +176,7 @@ fn restore_cloned_dir_times(src: &Path, dst: &Path) -> Result<()> {
     walk(src, dst, &mut dirs)?;
     dirs.push((dst.to_path_buf(), fs::metadata(src)?.modified()?));
     for (dir, time) in dirs {
-        let f = crate::fsutil::open_nofollow(&dir, false, true)
-            .with_context(|| format!("open cloned dir {}", dir.display()))?;
+        let f = crate::fsutil::open_nofollow(&dir, false, true).with_context(|| format!("open cloned dir {}", dir.display()))?;
         if !f.metadata()?.is_dir() {
             bail!("expected cloned directory at {}", dir.display());
         }
@@ -185,7 +189,9 @@ pub fn make_tree_removable(root: &Path) {
     let mut stack = vec![root.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(m) = fs::symlink_metadata(&d) else { continue };
-        if m.file_type().is_symlink() { continue; }
+        if m.file_type().is_symlink() {
+            continue;
+        }
         #[cfg(unix)]
         if m.is_dir() {
             use std::os::unix::fs::PermissionsExt;
@@ -195,7 +201,9 @@ pub fn make_tree_removable(root: &Path) {
             {
                 let _ = f.set_permissions(fs::Permissions::from_mode(mode | 0o700));
             }
-            if let Ok(rd) = fs::read_dir(&d) { stack.extend(rd.flatten().map(|e| e.path())); }
+            if let Ok(rd) = fs::read_dir(&d) {
+                stack.extend(rd.flatten().map(|e| e.path()));
+            }
         }
         #[cfg(not(unix))]
         {
@@ -204,13 +212,19 @@ pub fn make_tree_removable(root: &Path) {
                 perms.set_readonly(false);
                 let _ = fs::set_permissions(&d, perms);
             }
-            if m.is_dir() && let Ok(rd) = fs::read_dir(&d) { stack.extend(rd.flatten().map(|e| e.path())); }
+            if m.is_dir()
+                && let Ok(rd) = fs::read_dir(&d)
+            {
+                stack.extend(rd.flatten().map(|e| e.path()));
+            }
         }
     }
 }
 
 fn remove_dir_tree_best_effort(dst: &Path) {
-    if fs::remove_dir_all(dst).is_ok() { return; }
+    if fs::remove_dir_all(dst).is_ok() {
+        return;
+    }
     make_tree_removable(dst);
     let _ = fs::remove_dir_all(dst);
 }
@@ -218,7 +232,9 @@ fn remove_dir_tree_best_effort(dst: &Path) {
 fn create_tree<T>(dst: &Path, fill: impl FnOnce() -> Result<T>) -> Result<T> {
     fs::create_dir(dst)?;
     let result = fill();
-    if result.is_err() { remove_dir_tree_best_effort(dst); }
+    if result.is_err() {
+        remove_dir_tree_best_effort(dst);
+    }
     result
 }
 
@@ -229,12 +245,23 @@ pub fn reflink_workspace(src: &Path, dst: &Path, caches: &Path, workspace: Optio
 }
 
 /// Return the source links replaced by isolated cache copies, relative to the workspace root.
-pub fn reflink_workspace_with_links(src: &Path, dst: &Path, caches: &Path, workspace: Option<(&Path, &Path)>) -> Result<Vec<(PathBuf, PathBuf)>> {
+pub fn reflink_workspace_with_links(
+    src: &Path,
+    dst: &Path,
+    caches: &Path,
+    workspace: Option<(&Path, &Path)>,
+) -> Result<Vec<(PathBuf, PathBuf)>> {
     create_tree(dst, || populate_workspace(src, dst, caches, workspace, false))
 }
 
 /// Fill an empty directory already reserved by the caller.
-pub fn populate_workspace(src: &Path, dst: &Path, caches: &Path, workspace: Option<(&Path, &Path)>, skip_git: bool) -> Result<Vec<(PathBuf, PathBuf)>> {
+pub fn populate_workspace(
+    src: &Path,
+    dst: &Path,
+    caches: &Path,
+    workspace: Option<(&Path, &Path)>,
+    skip_git: bool,
+) -> Result<Vec<(PathBuf, PathBuf)>> {
     let src = std::path::absolute(src)?;
     let dst = std::path::absolute(dst)?;
     let caches = std::path::absolute(caches)?;
@@ -242,7 +269,14 @@ pub fn populate_workspace(src: &Path, dst: &Path, caches: &Path, workspace: Opti
     if caches.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
         bail!("unsafe project cache root {}", caches.display());
     }
-    let mut plan = CopyPlan { skip_git, caches: Some((caches, canonical)), keep_times: true, exact_times: false, skip_root_mtime: true, ..Default::default() };
+    let mut plan = CopyPlan {
+        skip_git,
+        caches: Some((caches, canonical)),
+        keep_times: true,
+        exact_times: false,
+        skip_root_mtime: true,
+        ..Default::default()
+    };
     if let Some((from, to)) = workspace {
         plan.roots.push(CopyRoot::new(from, to)?);
     }
@@ -300,16 +334,23 @@ impl CopyPlan {
     fn collect(&mut self, src: &Path, dst: &Path) -> Result<()> {
         for entry in fs::read_dir(src)? {
             let entry = entry?;
-            if self.skip_git && self.roots.last().is_some_and(|r| src == r.raw) && entry.file_name().eq_ignore_ascii_case(".git") { continue; }
+            if self.skip_git && self.roots.last().is_some_and(|r| src == r.raw) && entry.file_name().eq_ignore_ascii_case(".git")
+            {
+                continue;
+            }
             let sp = entry.path();
             let dp = dst.join(entry.file_name());
             let kind = entry.file_type()?;
             if kind.is_symlink() {
                 let target = fs::read_link(&sp)?;
-                if self.caches.is_some() && self.copy_link(src, &dp, &target)? { continue; }
+                if self.caches.is_some() && self.copy_link(src, &dp, &target)? {
+                    continue;
+                }
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(target, &dp)?;
-                if self.keep_times { crate::fsutil::set_link_mtime_inner(&dp, entry.metadata()?.modified()?, self.exact_times)?; }
+                if self.keep_times {
+                    crate::fsutil::set_link_mtime_inner(&dp, entry.metadata()?.modified()?, self.exact_times)?;
+                }
             } else if kind.is_dir() {
                 fs::create_dir(&dp)?;
                 self.collect(&sp, &dp)?;
@@ -328,7 +369,9 @@ impl CopyPlan {
         let mut path = PathBuf::new();
         for part in parent.join(target).components() {
             match part {
-                Component::ParentDir => { path.pop(); }
+                Component::ParentDir => {
+                    path.pop();
+                }
                 Component::CurDir => {}
                 _ => path.push(part),
             }
@@ -336,7 +379,9 @@ impl CopyPlan {
         if self.roots.len() > 1 {
             for (depth, root) in self.roots.iter().rev().enumerate() {
                 if let Ok(rel) = path.strip_prefix(&root.raw).or_else(|_| path.strip_prefix(&root.physical)) {
-                    if target.is_relative() && depth == 0 { return Ok(false); }
+                    if target.is_relative() && depth == 0 {
+                        return Ok(false);
+                    }
                     #[cfg(unix)]
                     std::os::unix::fs::symlink(root.dst.join(rel), dst)?;
                     return Ok(true);
@@ -357,7 +402,9 @@ impl CopyPlan {
                 Ok(m) if m.is_symlink() => bail!("unsafe symlink in cache target {}", source.display()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     // Relative pnpm links can resolve only in the logical workspace.
-                    if self.roots.len() > 1 && target.is_relative() { return Ok(false); }
+                    if self.roots.len() > 1 && target.is_relative() {
+                        return Ok(false);
+                    }
                     fs::create_dir(dst)?;
                     return Ok(true);
                 }

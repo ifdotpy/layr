@@ -3,7 +3,7 @@
 //! `x~N`, `x^`, `a..b`, `ancestors(x, n)`, `conflicts()`, `mine()`,
 //! `author(pat)`, `grep(pat)`, `file(prefix)`, `a | b`, `a & b`, `~a`.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use std::collections::{HashSet, VecDeque};
 
 pub trait RevsetContext {
@@ -119,20 +119,23 @@ pub fn eval_revset(ctx: &dyn RevsetContext, expr: &str) -> Result<Vec<String>> {
         return Ok(out);
     }
     if let Some((base, n_str)) = s.rsplit_once('~')
-        && !base.is_empty() && n_str.chars().all(|ch| ch.is_ascii_digit()) && !n_str.is_empty() {
-            let n: usize = n_str.parse()?;
-            let mut cur = eval_revset(ctx, base)?;
-            for _ in 0..n {
-                let mut next = Vec::new();
-                for c in cur {
-                    if let Some(p) = ctx.parents(&c)?.into_iter().next() {
-                        next.push(p);
-                    }
+        && !base.is_empty()
+        && n_str.chars().all(|ch| ch.is_ascii_digit())
+        && !n_str.is_empty()
+    {
+        let n: usize = n_str.parse()?;
+        let mut cur = eval_revset(ctx, base)?;
+        for _ in 0..n {
+            let mut next = Vec::new();
+            for c in cur {
+                if let Some(p) = ctx.parents(&c)?.into_iter().next() {
+                    next.push(p);
                 }
-                cur = next;
             }
-            return Ok(cur);
+            cur = next;
         }
+        return Ok(cur);
+    }
 
     ctx.resolve_atom(s)
 }

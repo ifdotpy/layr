@@ -10,12 +10,20 @@ use std::fs;
 use std::path::Path;
 
 /// The flattened entries of `tree`, from the cache or from `read`, which then fills the cache.
-pub(crate) fn cached(project_dir: &Path, tree: &GitOid, read: impl FnOnce() -> Result<BTreeMap<String, GitTreeLeaf>>) -> Result<BTreeMap<String, GitTreeLeaf>> {
+pub(crate) fn cached(
+    project_dir: &Path,
+    tree: &GitOid,
+    read: impl FnOnce() -> Result<BTreeMap<String, GitTreeLeaf>>,
+) -> Result<BTreeMap<String, GitTreeLeaf>> {
     let path = project_dir.join(DIR).join(tree.to_string());
-    if let Some(hit) = fs::read(&path).ok().and_then(|b| decode(tree, &b)) { return Ok(hit); }
+    if let Some(hit) = fs::read(&path).ok().and_then(|b| decode(tree, &b)) {
+        return Ok(hit);
+    }
     let out = read()?;
     // The cache is derived from an immutable tree: a failed write only costs the next read.
-    if out.len() >= MIN_ENTRIES { let _ = store(&path, tree, &out); }
+    if out.len() >= MIN_ENTRIES {
+        let _ = store(&path, tree, &out);
+    }
     Ok(out)
 }
 
@@ -28,7 +36,9 @@ fn decode(tree: &GitOid, bytes: &[u8]) -> Option<BTreeMap<String, GitTreeLeaf>> 
     let body_len = bytes.len().checked_sub(8 + 20 + 32)?;
     let (head, rest) = bytes.split_at(28);
     let (body, sum) = rest.split_at(body_len);
-    if &head[..8] != MAGIC || head[8..] != tree.0 || blake3::hash(body).as_bytes() != sum { return None; }
+    if &head[..8] != MAGIC || head[8..] != tree.0 || blake3::hash(body).as_bytes() != sum {
+        return None;
+    }
     let mut out = BTreeMap::new();
     let mut cur = body;
     while !cur.is_empty() {
@@ -61,12 +71,13 @@ fn store(path: &Path, tree: &GitOid, entries: &BTreeMap<String, GitTreeLeaf>) ->
     fs::create_dir_all(dir)?;
     layr_objects::fsutil::write_file_atomic(path, &file, "flat-tree", None, false)?;
     // Keep the newest files: old heads are rarely read again.
-    let mut files: Vec<_> = fs::read_dir(dir)?.filter_map(|e| e.ok())
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .collect();
+    let mut files: Vec<_> =
+        fs::read_dir(dir)?.filter_map(|e| e.ok()).filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
     if files.len() > KEEP {
         files.sort();
-        for (_, old) in &files[..files.len() - KEEP] { let _ = fs::remove_file(old); }
+        for (_, old) in &files[..files.len() - KEEP] {
+            let _ = fs::remove_file(old);
+        }
     }
     Ok(())
 }
@@ -82,12 +93,23 @@ mod tests {
     }
 
     fn tree(n: usize) -> BTreeMap<String, GitTreeLeaf> {
-        (0..n).map(|i| (format!("dir{}/file-{i}", i % 7), GitTreeLeaf::from_git_mode(if i % 5 == 0 { 0o100755 } else { 0o100644 }, GitOid([i as u8; 20])))).collect()
+        (0..n)
+            .map(|i| {
+                (
+                    format!("dir{}/file-{i}", i % 7),
+                    GitTreeLeaf::from_git_mode(if i % 5 == 0 { 0o100755 } else { 0o100644 }, GitOid([i as u8; 20])),
+                )
+            })
+            .collect()
     }
 
     fn read_count(dir: &Path, oid: &GitOid, want: &BTreeMap<String, GitTreeLeaf>) -> usize {
         let mut reads = 0;
-        let got = cached(dir, oid, || { reads += 1; Ok(want.clone()) }).unwrap();
+        let got = cached(dir, oid, || {
+            reads += 1;
+            Ok(want.clone())
+        })
+        .unwrap();
         assert_eq!(&got, want);
         reads
     }
@@ -129,7 +151,9 @@ mod tests {
     fn only_the_newest_copies_are_kept() {
         let dir = scratch();
         let want = tree(MIN_ENTRIES);
-        for i in 0..KEEP + 3 { read_count(&dir, &GitOid([i as u8 + 10; 20]), &want); }
+        for i in 0..KEEP + 3 {
+            read_count(&dir, &GitOid([i as u8 + 10; 20]), &want);
+        }
         assert_eq!(fs::read_dir(dir.join(DIR)).unwrap().count(), KEEP);
         let _ = fs::remove_dir_all(&dir);
     }

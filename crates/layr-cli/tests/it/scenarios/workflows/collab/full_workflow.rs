@@ -1,6 +1,6 @@
+use crate::support::{layr_bin, layr_ok, run_layr, tmp_dir};
 use std::fs;
 use std::process::Command;
-use crate::support::{layr_bin, layr_ok, run_layr, tmp_dir};
 
 #[test]
 fn cli_full_workflow_layers_checkpoints_overlap_and_queue() {
@@ -61,9 +61,19 @@ fn cli_full_workflow_layers_checkpoints_overlap_and_queue() {
     // so sees the edit through the hook.
     assert_eq!(parts, ["layr:offline", "/", ""], "fsmonitor output: {parts:?}");
     let hook = format!("'{}' --home '{}' --project demo --line agent-1 git fsmonitor", layr_bin().display(), home.display());
-    let git_st = Command::new("git").current_dir(&a1_dir)
-        .args(["--no-optional-locks", "-c", &format!("core.fsmonitor={hook}"), "-c", "core.fsmonitorHookVersion=2", "status", "--porcelain"])
-        .output().unwrap();
+    let git_st = Command::new("git")
+        .current_dir(&a1_dir)
+        .args([
+            "--no-optional-locks",
+            "-c",
+            &format!("core.fsmonitor={hook}"),
+            "-c",
+            "core.fsmonitorHookVersion=2",
+            "status",
+            "--porcelain",
+        ])
+        .output()
+        .unwrap();
     assert!(git_st.status.success() && String::from_utf8_lossy(&git_st.stdout).contains(" M app.txt"), "{git_st:?}");
     // Restore clean `main/app.txt` before landing `agent-1`'s change to `app.txt` via queue.
     fs::write(main_dir.join("app.txt"), "hello v2\n").unwrap();
@@ -87,19 +97,21 @@ fn cli_full_workflow_layers_checkpoints_overlap_and_queue() {
     let run_out = layr_ok(&home, Some(&a1_dir), &["run", "@", "--", "cat", "app.txt"]);
     assert!(run_out.contains("edit-from-agent-1"));
 
-    let sb_out = layr_ok(&home,
-            Some(&a1_dir),
-            &[
-                "run",
-                "@",
-                "--sandbox",
-                "--no-private",
-                "--no-net",
-                "--",
-                "sh",
-                "-c",
-                "test ! -e .env.local && echo SANDBOX_OK > inside.txt && cat inside.txt",
-            ],);
+    let sb_out = layr_ok(
+        &home,
+        Some(&a1_dir),
+        &[
+            "run",
+            "@",
+            "--sandbox",
+            "--no-private",
+            "--no-net",
+            "--",
+            "sh",
+            "-c",
+            "test ! -e .env.local && echo SANDBOX_OK > inside.txt && cat inside.txt",
+        ],
+    );
     assert!(sb_out.contains("SANDBOX_OK"));
 
     layr_ok(&home, Some(&a1_dir), &["merge", "@", "--queue", "--title", "Land agent fix"]);
@@ -111,10 +123,7 @@ fn cli_full_workflow_layers_checkpoints_overlap_and_queue() {
 
     // 8. Project config get/set & GC stats/run
     layr_ok(&home, Some(&main_dir), &["config", "set", "check.unit", "cargo test"]);
-    assert_eq!(
-        layr_ok(&home, Some(&main_dir), &["config", "get", "check.unit"]).trim(),
-        "cargo test"
-    );
+    assert_eq!(layr_ok(&home, Some(&main_dir), &["config", "get", "check.unit"]).trim(), "cargo test");
     let gc_stats = layr_ok(&home, Some(&main_dir), &["gc", "--stats"]);
     assert!(gc_stats.contains("ObjectPool:"));
     layr_ok(&home, Some(&main_dir), &["gc", "--grace-secs", "0"]);

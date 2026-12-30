@@ -36,6 +36,8 @@ jobs:
           unzip -oq /tmp/ast-grep.zip -d "$HOME/.local/bin"
           rm -f /tmp/ast-grep.zip
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Check rustfmt formatting
+        run: cargo fmt --all -- --check
       - name: Run v2-guards.sh
         run: bash tools/checks/v2-guards.sh
       - name: Run cargo clippy (-D warnings)

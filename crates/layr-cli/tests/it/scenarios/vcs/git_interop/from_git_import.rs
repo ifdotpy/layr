@@ -8,11 +8,17 @@ use std::process::Command;
 use crate::support::{layr_ok, tmp_dir};
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git").current_dir(dir).args(args)
-        .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@example.com")
-        .env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@example.com")
-        .output().unwrap();
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .output()
+        .unwrap();
     assert!(out.status.success(), "git {args:?} in {}: {}", dir.display(), String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).unwrap()
 }
@@ -34,7 +40,9 @@ fn from_git_bulk_import_writes_one_pack_matching_source_tree_and_files() {
         for i in 0..60 {
             let dir = src.join(format!("pkg_{}/sub_{}", i % 6, i % 2));
             fs::create_dir_all(&dir).unwrap();
-            let body: String = (0..50).map(|l| if l == round { format!("round {round} file {i}\n") } else { format!("line {l} file {i}\n") }).collect();
+            let body: String = (0..50)
+                .map(|l| if l == round { format!("round {round} file {i}\n") } else { format!("line {l} file {i}\n") })
+                .collect();
             fs::write(dir.join(format!("f_{i}.txt")), body).unwrap();
         }
         git(&src, &["add", "-A"]);
@@ -91,8 +99,12 @@ fn from_git_bulk_import_writes_one_pack_matching_source_tree_and_files() {
     assert_eq!(counter("GitObjectsPacked"), reachable as u64, "{cost}");
     assert_eq!(counter("ObjectsWritten"), 0, "{cost}");
     let pack_dir = home.join("objects/git/pack");
-    let idx: Vec<_> = fs::read_dir(&pack_dir).unwrap().flatten().map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "idx")).collect();
+    let idx: Vec<_> = fs::read_dir(&pack_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "idx"))
+        .collect();
     assert_eq!(idx.len(), 1);
     git(&line, &["verify-pack", idx[0].to_str().unwrap()]);
 
@@ -101,5 +113,7 @@ fn from_git_bulk_import_writes_one_pack_matching_source_tree_and_files() {
     assert_eq!(git(&line, &["rev-list", "--objects", "HEAD"]).lines().count(), reachable);
     assert_eq!(git(&line, &["log", "--format=%s"]).lines().count(), 4);
 
-    for d in [alt, src, home] { let _ = fs::remove_dir_all(d); }
+    for d in [alt, src, home] {
+        let _ = fs::remove_dir_all(d);
+    }
 }

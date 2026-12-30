@@ -2,13 +2,11 @@
 //!
 //! Pure Ed25519 + X25519 identity — zero host OS UID/SID coupling anywhere.
 
-use anyhow::{anyhow, bail, Result};
-use ed25519_dalek::VerifyingKey;
-use layr_core::{
-    now_unix, verify_peer_signature, GlobalConfig, LocalPeerConfig, PeerRecord, ProjectDb, Repo,
-};
-use layr_objects::{decode_b64_array, wrap_layer_key, LayerKey};
 use crate::util::project_db_path;
+use anyhow::{Result, anyhow, bail};
+use ed25519_dalek::VerifyingKey;
+use layr_core::{GlobalConfig, LocalPeerConfig, PeerRecord, ProjectDb, Repo, now_unix, verify_peer_signature};
+use layr_objects::{LayerKey, decode_b64_array, wrap_layer_key};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,8 +25,7 @@ pub const MAX_CLOCK_SKEW_SECS: i64 = 300;
 pub fn derive_peer_id(pub_sign_b64: &str) -> Result<String> {
     let arr = decode_b64_array::<32>(pub_sign_b64.trim(), "peer Ed25519 public key")?;
     // Validate that the bytes represent a valid Ed25519 point.
-    let _vk = VerifyingKey::from_bytes(&arr)
-        .map_err(|e| anyhow!("invalid Ed25519 verifying key: {e}"))?;
+    let _vk = VerifyingKey::from_bytes(&arr).map_err(|e| anyhow!("invalid Ed25519 verifying key: {e}"))?;
     Ok(hex::encode(&blake3::hash(&arr).as_bytes()[..12]))
 }
 
@@ -41,10 +38,7 @@ pub fn decode_box_public(pub_box_b64: &str) -> Result<[u8; 32]> {
 pub fn validate_peer_record(peer: &PeerRecord) -> Result<()> {
     let derived = derive_peer_id(&peer.pub_sign)?;
     if peer.peer_id != derived {
-        bail!(
-            "peer_id '{}' does not match Ed25519 public key (expected '{derived}')",
-            peer.peer_id
-        );
+        bail!("peer_id '{}' does not match Ed25519 public key (expected '{derived}')", peer.peer_id);
     }
     let _ = decode_box_public(&peer.pub_box)?;
     Ok(())
@@ -55,9 +49,7 @@ pub fn validate_peer_record(peer: &PeerRecord) -> Result<()> {
 pub fn register_peer(db: &ProjectDb, peer: &PeerRecord) -> Result<()> {
     validate_peer_record(peer)?;
     let existing = get_peer(db, &peer.peer_id)?;
-    let mut caps: BTreeSet<String> = existing
-        .map(|p| p.caps.into_iter().collect())
-        .unwrap_or_default();
+    let mut caps: BTreeSet<String> = existing.map(|p| p.caps.into_iter().collect()).unwrap_or_default();
     for c in &peer.caps {
         if !c.trim().is_empty() {
             caps.insert(c.trim().to_string());
@@ -76,14 +68,7 @@ pub fn register_peer(db: &ProjectDb, peer: &PeerRecord) -> Result<()> {
                pub_sign = excluded.pub_sign,
                pub_box = excluded.pub_box,
                caps_json = excluded.caps_json",
-            params![
-                peer.peer_id,
-                peer.name,
-                peer.pub_sign,
-                peer.pub_box,
-                caps_json,
-                added_at,
-            ],
+            params![peer.peer_id, peer.name, peer.pub_sign, peer.pub_box, caps_json, added_at,],
         )?;
         Ok(())
     })
@@ -135,7 +120,9 @@ pub fn remove_peer(db: &ProjectDb, peer_id: &str) -> Result<bool> {
 fn for_each_project_db(home: &Path, mut f: impl FnMut(ProjectDb) -> Result<()>) -> Result<()> {
     for proj in Repo::list_projects(home)? {
         let db_path = project_db_path(home, &proj);
-        if !db_path.is_file() { continue; }
+        if !db_path.is_file() {
+            continue;
+        }
         match ProjectDb::open_existing(&db_path) {
             Ok(db) => f(db)?,
             Err(e) if ProjectDb::is_legacy_schema_err(&e) => {
@@ -169,19 +156,16 @@ fn update_peer_caps_in_db(db: &ProjectDb, peer_id: &str, caps: &[String]) -> Res
 pub fn revoke_peer(db: &ProjectDb, peer_id: &str) -> Result<bool> {
     let mut removed = remove_peer(db, peer_id)?;
     propagate_if_home_peers_db(db, |pdb| {
-        if remove_peer(&pdb, peer_id)? { removed = true; }
+        if remove_peer(&pdb, peer_id)? {
+            removed = true;
+        }
         Ok(())
     })?;
     Ok(removed)
 }
 
-fn mutate_peer_caps(
-    db: &ProjectDb,
-    peer_id: &str,
-    mut transform: impl FnMut(&mut Vec<String>),
-) -> Result<PeerRecord> {
-    let mut peer = get_peer(db, peer_id)?
-        .ok_or_else(|| anyhow!("peer '{peer_id}' not found in registry"))?;
+fn mutate_peer_caps(db: &ProjectDb, peer_id: &str, mut transform: impl FnMut(&mut Vec<String>)) -> Result<PeerRecord> {
+    let mut peer = get_peer(db, peer_id)?.ok_or_else(|| anyhow!("peer '{peer_id}' not found in registry"))?;
     transform(&mut peer.caps);
     update_peer_caps_in_db(db, peer_id, &peer.caps)?;
     propagate_if_home_peers_db(db, |pdb| {
@@ -199,7 +183,9 @@ pub fn grant_caps(db: &ProjectDb, peer_id: &str, caps: &[String]) -> Result<Peer
     let add: Vec<&str> = caps.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
     mutate_peer_caps(db, peer_id, |cur| {
         let mut set: BTreeSet<String> = std::mem::take(cur).into_iter().collect();
-        for c in &add { set.insert((*c).to_string()); }
+        for c in &add {
+            set.insert((*c).to_string());
+        }
         *cur = set.into_iter().collect();
     })
 }
@@ -210,7 +196,9 @@ pub fn revoke_caps(db: &ProjectDb, peer_id: &str, caps_to_remove: &[String]) -> 
     let revoke: BTreeSet<&str> = caps_to_remove.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
     let should_remove = |c: &str| {
         revoke.contains(c)
-            || c.strip_prefix("layer:").and_then(|rest| rest.rsplit_once('/')).is_some_and(|(_, lname)| revoke.contains(format!("layer:{lname}").as_str()))
+            || c.strip_prefix("layer:")
+                .and_then(|rest| rest.rsplit_once('/'))
+                .is_some_and(|(_, lname)| revoke.contains(format!("layer:{lname}").as_str()))
     };
     Ok(mutate_peer_caps(db, peer_id, |cur| cur.retain(|c| !should_remove(c)))?.caps)
 }
@@ -251,17 +239,19 @@ pub fn rotate_private_layer_key(repo: &Repo, layer_name: &str) -> Result<LayerKe
     let layer_name = layer_name.trim();
     layr_core::layer::validate_non_main_layer_name(layer_name)?;
     let layers = repo.list_layers()?;
-    let layer_rec = layers.iter().find(|l| l.name == layer_name)
-        .ok_or_else(|| anyhow!("private layer '{layer_name}' not found"))?;
-    if !layer_rec.visibility.is_encrypted() { bail!("layer '{layer_name}' is not an encrypted layer"); }
+    let layer_rec =
+        layers.iter().find(|l| l.name == layer_name).ok_or_else(|| anyhow!("private layer '{layer_name}' not found"))?;
+    if !layer_rec.visibility.is_encrypted() {
+        bail!("layer '{layer_name}' is not an encrypted layer");
+    }
     let current_keys = repo.layer_keys()?;
-    let old_key = current_keys.get(layer_name)
+    let old_key = current_keys
+        .get(layer_name)
         .ok_or_else(|| anyhow!("local peer does not hold active key for private layer '{layer_name}'"))?;
     let (old_key_id, new_key) = (old_key.key_id(), LayerKey::generate());
     let new_key_id = new_key.key_id();
-    let next_epoch = layer_rec.wrapped_keys.iter()
-        .filter(|w| w.is_signed())
-        .map(|w| w.key_epoch).max().unwrap_or(0).saturating_add(1);
+    let next_epoch =
+        layer_rec.wrapped_keys.iter().filter(|w| w.is_signed()).map(|w| w.key_epoch).max().unwrap_or(0).saturating_add(1);
     let (local_peer_id, my_box_pub) = (repo.global_cfg.peer.id.clone(), repo.global_cfg.peer.box_public_bytes()?);
     let sign_wk = |mut wk: layr_objects::WrappedLayerKey| -> Result<layr_objects::WrappedLayerKey> {
         wk.key_epoch = next_epoch;
@@ -277,18 +267,31 @@ pub fn rotate_private_layer_key(repo: &Repo, layer_name: &str) -> Result<LayerKe
             authorized_set.insert(peer.peer_id);
         }
     }
-    let revoked_peers: Vec<String> = layer_rec.wrapped_keys.iter()
+    let revoked_peers: Vec<String> = layer_rec
+        .wrapped_keys
+        .iter()
         .filter(|wk| wk.peer_id != local_peer_id && !authorized_set.contains(&wk.peer_id))
-        .map(|wk| wk.peer_id.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+        .map(|wk| wk.peer_id.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     let (history_path, archived_key_count) = repo.archive_layer_key(layer_name, old_key)?;
     let wrapped_json = serde_json::to_string(&new_wrapped_keys)?;
     repo.db.write(|tx| {
-        tx.execute("UPDATE layers SET key_id = ?1, wrapped_keys_json = ?2 WHERE name = ?3", params![new_key_id, wrapped_json, layer_name])?;
+        tx.execute(
+            "UPDATE layers SET key_id = ?1, wrapped_keys_json = ?2 WHERE name = ?3",
+            params![new_key_id, wrapped_json, layer_name],
+        )?;
         Ok(())
     })?;
     Ok(LayerKeyRotationReport {
-        layer: layer_name.to_string(), old_key_id, new_key_id, history_path, archived_key_count,
-        authorized_peers: authorized_set.into_iter().collect(), revoked_peers,
+        layer: layer_name.to_string(),
+        old_key_id,
+        new_key_id,
+        history_path,
+        archived_key_count,
+        authorized_peers: authorized_set.into_iter().collect(),
+        revoked_peers,
     })
 }
 
@@ -301,7 +304,9 @@ pub fn has_cap(peer: &PeerRecord, required: &str) -> bool {
 /// Public layer `"main"` requires `"read"` (or `"write"`/`"admin"`); private layers require
 /// `"layer:<name>"` (or `"layer:*"` or `"admin"`).
 pub fn has_layer_cap(peer: &PeerRecord, layer_name: &str) -> bool {
-    if layer_name == layr_core::MAIN_LAYER { return true; }
+    if layer_name == layr_core::MAIN_LAYER {
+        return true;
+    }
     let explicit = format!("layer:{layer_name}");
     peer.caps.iter().any(|c| c == "admin" || c == "layer:*" || c == &explicit)
 }
@@ -317,21 +322,22 @@ pub fn open_home_peers_db(home: &Path) -> Result<ProjectDb> {
 }
 
 /// Register a peer in the home-wide registry AND optionally in a specific project (or all projects).
-pub fn register_peer_in_home(
-    home: &Path,
-    project_opt: Option<&str>,
-    peer: &PeerRecord,
-) -> Result<()> {
+pub fn register_peer_in_home(home: &Path, project_opt: Option<&str>, peer: &PeerRecord) -> Result<()> {
     let home_db = open_home_peers_db(home)?;
     register_peer(&home_db, peer)?;
 
     match project_opt {
         Some(project) => {
             let db_path = project_db_path(home, project);
-            if db_path.is_file() { register_peer(&ProjectDb::open(&db_path)?, peer)?; }
+            if db_path.is_file() {
+                register_peer(&ProjectDb::open(&db_path)?, peer)?;
+            }
         }
         None => {
-            let _ = for_each_project_db(home, |pdb| { let _ = register_peer(&pdb, peer); Ok(()) });
+            let _ = for_each_project_db(home, |pdb| {
+                let _ = register_peer(&pdb, peer);
+                Ok(())
+            });
         }
     }
     Ok(())
@@ -343,10 +349,16 @@ pub fn register_peer_in_home(
 /// 3. Home-wide `peers.sqlite`
 /// 4. Any existing project's `meta.sqlite` (merging caps if found in multiple places)
 pub fn find_peer_in_home(home: &Path, project_opt: Option<&str>, peer_id: &str) -> Result<Option<PeerRecord>> {
-    if let Ok(cfg) = GlobalConfig::load_or_init(home) && cfg.peer.id == peer_id {
+    if let Ok(cfg) = GlobalConfig::load_or_init(home)
+        && cfg.peer.id == peer_id
+    {
         return Ok(Some(PeerRecord {
-            peer_id: cfg.peer.id, name: cfg.peer.name, pub_sign: cfg.peer.sign_public_b64, pub_box: cfg.peer.box_public_b64,
-            caps: vec!["read".into(), "write".into(), "admin".into(), "run".into()], added_at: 0,
+            peer_id: cfg.peer.id,
+            name: cfg.peer.name,
+            pub_sign: cfg.peer.sign_public_b64,
+            pub_box: cfg.peer.box_public_b64,
+            caps: vec!["read".into(), "write".into(), "admin".into(), "run".into()],
+            added_at: 0,
         }));
     }
     let home_db_path = home.join("peers.sqlite");
@@ -355,9 +367,14 @@ pub fn find_peer_in_home(home: &Path, project_opt: Option<&str>, peer_id: &str) 
     }
     let in_project = |project: &str| -> Option<PeerRecord> {
         let db_path = project_db_path(home, project);
-        db_path.is_file().then(|| ProjectDb::open_existing(&db_path).and_then(|db| get_peer(&db, peer_id)).ok().flatten()).flatten()
+        db_path
+            .is_file()
+            .then(|| ProjectDb::open_existing(&db_path).and_then(|db| get_peer(&db, peer_id)).ok().flatten())
+            .flatten()
     };
-    if let Some(found) = project_opt.and_then(in_project) { return Ok(Some(found)); }
+    if let Some(found) = project_opt.and_then(in_project) {
+        return Ok(Some(found));
+    }
     Ok(Repo::list_projects(home).unwrap_or_default().iter().filter_map(|p| in_project(p)).reduce(|mut merged, rec| {
         merged.caps = merged.caps.into_iter().chain(rec.caps).collect::<BTreeSet<_>>().into_iter().collect();
         merged
@@ -373,38 +390,17 @@ pub struct RequestAuthHeaders {
 }
 
 /// Canonical domain-separated signing payload covering method, path+query, timestamp, and body hash.
-pub fn canonical_request_payload(
-    method: &str,
-    path_and_query: &str,
-    ts: &str,
-    body: &[u8],
-) -> Vec<u8> {
+pub fn canonical_request_payload(method: &str, path_and_query: &str, ts: &str, body: &[u8]) -> Vec<u8> {
     let body_hash = blake3::hash(body).to_hex();
-    format!(
-        "layr:v2:req\n{}\n{}\n{}\n{}",
-        method.to_ascii_uppercase(),
-        path_and_query,
-        ts.trim(),
-        body_hash
-    )
-    .into_bytes()
+    format!("layr:v2:req\n{}\n{}\n{}\n{}", method.to_ascii_uppercase(), path_and_query, ts.trim(), body_hash).into_bytes()
 }
 
 /// Sign an outgoing HTTP request with the local peer's Ed25519 key.
-pub fn sign_request(
-    local_peer: &LocalPeerConfig,
-    method: &str,
-    path_and_query: &str,
-    body: &[u8],
-) -> Result<RequestAuthHeaders> {
+pub fn sign_request(local_peer: &LocalPeerConfig, method: &str, path_and_query: &str, body: &[u8]) -> Result<RequestAuthHeaders> {
     let ts = now_unix().to_string();
     let msg = canonical_request_payload(method, path_and_query, &ts, body);
     let sig = local_peer.sign_bytes(&msg)?;
-    Ok(RequestAuthHeaders {
-        peer_id: local_peer.id.clone(),
-        ts,
-        sig,
-    })
+    Ok(RequestAuthHeaders { peer_id: local_peer.id.clone(), ts, sig })
 }
 
 fn is_fresh_timestamp(now: i64, ts: i64) -> bool {
@@ -421,10 +417,7 @@ pub fn verify_request_sig(
     body: &[u8],
     sig_b64: &str,
 ) -> Result<()> {
-    let ts: i64 = ts_str
-        .trim()
-        .parse()
-        .map_err(|_| anyhow!("invalid X-Layr-Ts timestamp header"))?;
+    let ts: i64 = ts_str.trim().parse().map_err(|_| anyhow!("invalid X-Layr-Ts timestamp header"))?;
     let now = now_unix();
     if !is_fresh_timestamp(now, ts) {
         bail!("request timestamp expired or skewed by {}s (max {MAX_CLOCK_SKEW_SECS}s)", now.abs_diff(ts));

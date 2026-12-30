@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::support::{layr_json, tmp_dir, RepoFixture};
+use crate::support::{RepoFixture, layr_json, tmp_dir};
 
 /// Path -> (kind, mode, mtime ns, content or link target) for every entry under `root`.
 fn snapshot(root: &Path, skip_git: bool) -> BTreeMap<String, (char, u32, i128, Vec<u8>)> {
@@ -17,7 +17,9 @@ fn snapshot(root: &Path, skip_git: bool) -> BTreeMap<String, (char, u32, i128, V
         for e in fs::read_dir(&dir).unwrap() {
             let p = e.unwrap().path();
             let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
-            if skip_git && (rel == ".git" || rel.starts_with(".git/")) { continue; }
+            if skip_git && (rel == ".git" || rel.starts_with(".git/")) {
+                continue;
+            }
             let m = fs::symlink_metadata(&p).unwrap();
             let mtime = i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec());
             let entry = if m.file_type().is_symlink() {
@@ -57,11 +59,17 @@ fn rev(fx: &RepoFixture, dir: &Path) -> String {
 /// Remove every root GC could use for `line` except the archive itself: its refs in all layers
 /// and the whole op log.
 fn drop_other_roots(fx: &RepoFixture, line: &str) {
-    repo(fx).db.write(|tx| {
-        tx.execute("DELETE FROM refs WHERE name = ?1 OR name LIKE 'refs/layers/%/heads/' || ?2", [format!("refs/heads/{line}"), line.to_string()])?;
-        tx.execute("DELETE FROM op_log", [])?;
-        Ok(())
-    }).unwrap();
+    repo(fx)
+        .db
+        .write(|tx| {
+            tx.execute(
+                "DELETE FROM refs WHERE name = ?1 OR name LIKE 'refs/layers/%/heads/' || ?2",
+                [format!("refs/heads/{line}"), line.to_string()],
+            )?;
+            tx.execute("DELETE FROM op_log", [])?;
+            Ok(())
+        })
+        .unwrap();
 }
 
 fn git_has(dir: &Path, oid: &str) -> bool {
@@ -87,11 +95,14 @@ fn err_text(fx: &RepoFixture, dir: &Path, args: &[&str]) -> String {
 /// Move `created_at` and every commit time of `line` back by `days`.
 fn age_line(fx: &RepoFixture, line: &str, days: i64) {
     let old = layr_core::now_unix() - days * 86_400;
-    repo(fx).db.write(|tx| {
-        tx.execute("UPDATE lines SET created_at = ?1 WHERE name = ?2", rusqlite::params![old, line])?;
-        tx.execute("UPDATE commits SET timestamp = MIN(timestamp, ?1)", [old])?;
-        Ok(())
-    }).unwrap();
+    repo(fx)
+        .db
+        .write(|tx| {
+            tx.execute("UPDATE lines SET created_at = ?1 WHERE name = ?2", rusqlite::params![old, line])?;
+            tx.execute("UPDATE commits SET timestamp = MIN(timestamp, ?1)", [old])?;
+            Ok(())
+        })
+        .unwrap();
 }
 
 /// Archive and restore a clean line and a dirty line (modified, untracked, ignored, staged,
@@ -148,14 +159,19 @@ fn archive_and_restore_are_byte_identical_and_gc_keeps_archived_history() {
     fx.layr(&fx.main, ["sys", "restore", "dirty", "clean"]).ok().unwrap();
     assert_eq!(snapshot(&dirty, true), before_ws, "dirty workspace must be byte-identical after restore");
     assert_eq!(snapshot(&clean, true), before_clean, "clean workspace must be byte-identical after restore");
-    assert_eq!(fs::read(layr_core::resolve_line_git_dir(&dirty).unwrap().join("index")).unwrap(), before_index, ".git/index must survive");
+    assert_eq!(
+        fs::read(layr_core::resolve_line_git_dir(&dirty).unwrap().join("index")).unwrap(),
+        before_index,
+        ".git/index must survive"
+    );
     assert_eq!(status_files(&fx, &dirty), before_status);
     assert_eq!(rev(&fx, &dirty), dirty_head);
     assert!(git_has(&dirty, &dirty_head), "archived head must survive GC");
     assert!(git_has(&dirty, &reflog_only), "a commit only the archived reflog holds must survive GC");
     let private = fx.layr(&dirty, ["git", "show", "@", "--layer", "private"]).ok().unwrap().stdout;
     assert!(private.contains("private on dirty"), "archived private head must survive GC: {private}");
-    let git_log = std::process::Command::new("git").current_dir(&dirty).args(["log", "--oneline", "-1", "main"]).output().unwrap();
+    let git_log =
+        std::process::Command::new("git").current_dir(&dirty).args(["log", "--oneline", "-1", "main"]).output().unwrap();
     assert!(String::from_utf8_lossy(&git_log.stdout).contains("main moves on"), "restored mirror must see the new main");
     assert_eq!(names(&fx), ["clean", "dirty", "main"]);
     let listed: Vec<serde_json::Value> = layr_json(fx.sb.home(), Some(&fx.main), &["sys", "archive", "--list", "--json"]);
@@ -225,7 +241,11 @@ fn cache_gc_keeps_archived_caches_and_work_slots() {
     fs::create_dir_all(&slot).unwrap();
     fs::write(slot.join("0.lock"), "").unwrap();
     let old_ts = layr_core::now_unix() - layr_cache::EVICT_PROTECT_RECENT_SECS - 120;
-    r.db.write(|tx| { tx.execute("UPDATE cache_entries SET created_at = ?1, last_used_at = ?1", [old_ts])?; Ok(()) }).unwrap();
+    r.db.write(|tx| {
+        tx.execute("UPDATE cache_entries SET created_at = ?1, last_used_at = ?1", [old_ts])?;
+        Ok(())
+    })
+    .unwrap();
 
     let move_lock = fx.sb.home().join("projects/app/locks/archive-move.lock");
     fx.layr(&fx.main, ["cache", "gc", "--dry-run", "--json"]).ok().unwrap();
@@ -246,7 +266,9 @@ fn archive_policy_is_dry_run_by_default_and_fails_closed() {
     fs::create_dir_all(fx.main.join("docs")).unwrap();
     fs::write(fx.main.join("docs/old.md"), "old\n").unwrap();
     fx.layr(&fx.main, ["snap", "-m", "seed"]).ok().unwrap();
-    for n in ["idle", "busy", "here", "deleted", "fresh"] { fx.layr(&fx.main, ["fork", n]).ok().unwrap(); }
+    for n in ["idle", "busy", "here", "deleted", "fresh"] {
+        fx.layr(&fx.main, ["fork", n]).ok().unwrap();
+    }
 
     assert!(err_text(&fx, &fx.main, &["sys", "archive"]).contains("--inactive-days"));
 
@@ -260,7 +282,9 @@ fn archive_policy_is_dry_run_by_default_and_fails_closed() {
     let _ = sleeper.wait();
 
     // Age everything except `fresh`; `deleted` then deletes a tracked file now.
-    for n in ["idle", "busy", "here", "deleted"] { age_line(&fx, n, 10); }
+    for n in ["idle", "busy", "here", "deleted"] {
+        age_line(&fx, n, 10);
+    }
     fs::remove_file(fx.line("deleted").join("docs/old.md")).unwrap();
     let plan = fx.layr(&fx.main, ["sys", "archive", "--inactive-days", "5"]).ok().unwrap().stdout;
     assert!(plan.contains("idle") && !plan.contains("deleted") && !plan.contains("fresh"), "a deletion is activity: {plan}");
@@ -272,7 +296,8 @@ fn archive_policy_is_dry_run_by_default_and_fails_closed() {
     r.db.write(|tx| {
         tx.execute("UPDATE lines SET write_activity_at = NULL, write_activity_gen = 41 WHERE name = 'idle'", [])?;
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     let dry = fx.layr(&fx.main, ["sys", "sweep", "--dry-run"]).ok().unwrap().stdout;
     assert!(dry.contains("would archive") && dry.contains("idle"), "{dry}");
     assert_eq!(names(&fx).len(), 6, "sweep --dry-run changes nothing");
@@ -301,17 +326,22 @@ fn archive_refuses_lines_it_cannot_move_safely() {
     let fx = RepoFixture::init("line-archive-refuse", "app");
     fs::write(fx.main.join("a.txt"), "a\n").unwrap();
     fx.layr(&fx.main, ["snap", "-m", "seed"]).ok().unwrap();
-    for n in ["pend", "fskit", "wt", "cwd", "mnt"] { fx.layr(&fx.main, ["fork", n]).ok().unwrap(); }
+    for n in ["pend", "fskit", "wt", "cwd", "mnt"] {
+        fx.layr(&fx.main, ["fork", n]).ok().unwrap();
+    }
     let attach_dir: PathBuf = tmp_dir("archive-attach").join("att");
     fx.layr(&fx.main, ["fork", "att", "--attach", attach_dir.to_str().unwrap()]).ok().unwrap();
 
     assert!(err_text(&fx, &fx.main, &["sys", "archive", "main"]).contains("'main' is never archived"));
     assert!(err_text(&fx, &fx.main, &["sys", "archive", "att"]).contains("attached"));
 
-    repo(&fx).db.write(|tx| {
-        tx.execute("UPDATE lines SET pending_from_heads_json = layer_heads_json WHERE name = 'pend'", [])?;
-        Ok(())
-    }).unwrap();
+    repo(&fx)
+        .db
+        .write(|tx| {
+            tx.execute("UPDATE lines SET pending_from_heads_json = layer_heads_json WHERE name = 'pend'", [])?;
+            Ok(())
+        })
+        .unwrap();
     assert!(err_text(&fx, &fx.main, &["sys", "archive", "pend"]).contains("pending"));
 
     let sid = repo(&fx).get_line("fskit").unwrap().unwrap().storage_id.unwrap();
@@ -319,8 +349,15 @@ fn archive_refuses_lines_it_cannot_move_safely() {
     assert!(err_text(&fx, &fx.main, &["sys", "archive", "fskit"]).contains("legacy FSKit view"));
 
     let other = fx.line("wt").join("other");
-    assert!(std::process::Command::new("git").current_dir(&fx.main)
-        .args(["worktree", "add", "--detach"]).arg(&other).status().unwrap().success());
+    assert!(
+        std::process::Command::new("git")
+            .current_dir(&fx.main)
+            .args(["worktree", "add", "--detach"])
+            .arg(&other)
+            .status()
+            .unwrap()
+            .success()
+    );
     assert!(repo(&fx).common_git().join("worktrees/other/gitdir").is_file());
     assert!(err_text(&fx, &fx.main, &["sys", "archive", "wt"]).contains("linked Git worktrees"));
 
@@ -330,11 +367,18 @@ fn archive_refuses_lines_it_cannot_move_safely() {
     {
         let img = tmp_dir("archive-dmg").join("t.dmg");
         let made = std::process::Command::new("hdiutil")
-            .args(["create", "-size", "2m", "-fs", "HFS+", "-volname", "layrt", "-quiet"]).arg(&img).status();
+            .args(["create", "-size", "2m", "-fs", "HFS+", "-volname", "layrt", "-quiet"])
+            .arg(&img)
+            .status();
         let mp = fx.line("mnt").join("vol");
         fs::create_dir_all(&mp).unwrap();
-        let attached = made.is_ok_and(|s| s.success()) && std::process::Command::new("hdiutil")
-            .args(["attach", "-nobrowse", "-quiet", "-mountpoint"]).arg(&mp).arg(&img).status().is_ok_and(|s| s.success());
+        let attached = made.is_ok_and(|s| s.success())
+            && std::process::Command::new("hdiutil")
+                .args(["attach", "-nobrowse", "-quiet", "-mountpoint"])
+                .arg(&mp)
+                .arg(&img)
+                .status()
+                .is_ok_and(|s| s.success());
         if attached {
             let msg = err_text(&fx, &fx.main, &["sys", "archive", "mnt"]);
             let _ = std::process::Command::new("hdiutil").args(["detach", "-quiet"]).arg(&mp).status();
@@ -375,7 +419,9 @@ fn sweepers_leave_a_project_from_a_newer_layr_alone() {
 
     let gc = fx.layr(&fx.main, ["sys", "gc", "--grace-secs", "0", "--max-cache-gb", "1"]).ok().unwrap();
     assert!(gc.stderr.contains("written by a newer Layr"), "{}", gc.stderr);
-    for d in ["run-gone", "orphan-scope"] { assert!(caches.join(d).exists(), "sys gc removed caches/{d}"); }
+    for d in ["run-gone", "orphan-scope"] {
+        assert!(caches.join(d).exists(), "sys gc removed caches/{d}");
+    }
     assert!(run_dir.exists(), "sys gc removed runs/run-stale of a newer project");
     for args in [&["cache", "sweep"][..], &["cache", "gc", "--max-gb", "1"], &["cache", "gc"]] {
         assert!(err_text(&fx, &fx.main, args).contains("newer Layr"), "{args:?} must refuse");
@@ -384,7 +430,9 @@ fn sweepers_leave_a_project_from_a_newer_layr_alone() {
 
     set_schema_version(&fx, -1);
     fx.layr(&fx.main, ["sys", "gc", "--grace-secs", "0"]).ok().unwrap();
-    for d in ["run-gone", "orphan-scope"] { assert!(!caches.join(d).exists(), "control: caches/{d} is an orphan"); }
+    for d in ["run-gone", "orphan-scope"] {
+        assert!(!caches.join(d).exists(), "control: caches/{d} is an orphan");
+    }
     assert!(!run_dir.exists(), "control: runs/run-stale is stale");
 }
 

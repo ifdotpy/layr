@@ -1,15 +1,15 @@
 //! A live log doubles as a liveness lock. Only the worker signals its own unreaped child.
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use layr_core::Repo;
 use layr_objects::ObjectId;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::collections::HashMap;
-use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
-use std::time::Duration;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
+use std::time::Duration;
 
 #[derive(Debug)]
 pub struct Job {
@@ -37,8 +37,20 @@ impl Job {
         let _barrier = repo.pool.lock_gc_shared()?;
         let owner = File::create_new(&path)?;
         owner.lock()?;
-        Ok(Self { id, path, _owner: owner, stored: OnceLock::new(), transient: false, notify, relay: None, work: OnceLock::new(),
-            outputs: OnceLock::new(), log_error: Arc::default(), cache_warnings: Mutex::default(), absent_outputs: OnceLock::new() })
+        Ok(Self {
+            id,
+            path,
+            _owner: owner,
+            stored: OnceLock::new(),
+            transient: false,
+            notify,
+            relay: None,
+            work: OnceLock::new(),
+            outputs: OnceLock::new(),
+            log_error: Arc::default(),
+            cache_warnings: Mutex::default(),
+            absent_outputs: OnceLock::new(),
+        })
     }
 
     fn path(repo: &Repo, id: &str) -> Result<PathBuf> {
@@ -48,22 +60,40 @@ impl Job {
         Ok(repo.validated_project_subdir("runs").context("missing runs directory")?.join(format!(".{id}.log")))
     }
 
-    pub fn writer(&self) -> Result<File> { Ok(File::options().append(true).open(&self.path)?) }
-    pub fn reader(&self) -> Result<File> { Ok(File::open(&self.path)?) }
+    pub fn writer(&self) -> Result<File> {
+        Ok(File::options().append(true).open(&self.path)?)
+    }
+    pub fn reader(&self) -> Result<File> {
+        Ok(File::open(&self.path)?)
+    }
 
-    pub fn log_ref(&self) -> Option<String> { self.stored.get().map(ObjectId::to_hex) }
+    pub fn log_ref(&self) -> Option<String> {
+        self.stored.get().map(ObjectId::to_hex)
+    }
 
     pub fn store(&self, repo: &Repo) -> Option<ObjectId> {
-        if self.log_error.get().is_some() { return None; }
-        if let Some(id) = self.stored.get() { return Some(*id); }
+        if self.log_error.get().is_some() {
+            return None;
+        }
+        if let Some(id) = self.stored.get() {
+            return Some(*id);
+        }
         match self.reader().and_then(|f| repo.pool.put_file(f)) {
-            Ok(id) => { let _ = self.stored.set(id); Some(id) }
-            Err(e) => { let _ = self.log_error.set(e.to_string()); None }
+            Ok(id) => {
+                let _ = self.stored.set(id);
+                Some(id)
+            }
+            Err(e) => {
+                let _ = self.log_error.set(e.to_string());
+                None
+            }
         }
     }
 
     pub fn check(&self) -> Result<()> {
-        if self.path.with_extension("cancel").try_exists()? { bail!("run cancelled"); }
+        if self.path.with_extension("cancel").try_exists()? {
+            bail!("run cancelled");
+        }
         Ok(())
     }
 
@@ -75,9 +105,16 @@ impl Job {
         self.check()?;
         let (mut reader, writer) = std::io::pipe()?;
         cmd.stdin(Stdio::null()).stdout(writer.try_clone()?);
-        if self.relay.is_some() { drop(writer); cmd.stderr(Stdio::piped()); } else { cmd.stderr(writer); }
+        if self.relay.is_some() {
+            drop(writer);
+            cmd.stderr(Stdio::piped());
+        } else {
+            cmd.stderr(writer);
+        }
         #[cfg(unix)]
-        if self.notify.is_some() { std::os::unix::process::CommandExt::process_group(cmd, 0); }
+        if self.notify.is_some() {
+            std::os::unix::process::CommandExt::process_group(cmd, 0);
+        }
         let mut child = cmd.spawn()?;
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
         let error = self.log_error.clone();
@@ -86,10 +123,16 @@ impl Job {
             let mut buf = [0; 16384];
             loop {
                 let n = input.read(&mut buf)?;
-                if n == 0 { return Ok(()); }
-                if let Some(emit) = relay { emit(stderr, &buf[..n]); }
+                if n == 0 {
+                    return Ok(());
+                }
+                if let Some(emit) = relay {
+                    emit(stderr, &buf[..n]);
+                }
                 // A failed recording must not close a producer's pipe or block its next write.
-                if error.get().is_none() && let Err(e) = (&log).write_all(&buf[..n]) {
+                if error.get().is_none()
+                    && let Err(e) = (&log).write_all(&buf[..n])
+                {
                     let _ = error.set(e.to_string());
                 }
             }
@@ -111,13 +154,17 @@ impl Job {
             return Ok(code);
         }
         loop {
-            if drain.is_finished() && let Some(status) = child.try_wait()? {
+            if drain.is_finished()
+                && let Some(status) = child.try_wait()?
+            {
                 drain.join().unwrap()?;
                 return Ok(super::exit_code(status));
             }
             if let Err(e) = self.check() {
                 #[cfg(unix)]
-                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
                 let _ = child.kill();
                 child.wait()?;
                 return Err(e);
@@ -129,7 +176,7 @@ impl Job {
     // Use the same no-follow traversal before and after the command. Only a
     // definite absence at launch makes an output eligible for collection.
     fn open_output(root: &std::path::Path, path: &str) -> std::io::Result<File> {
-        use rustix::fs::{openat, Mode, OFlags};
+        use rustix::fs::{Mode, OFlags, openat};
         let mut file = File::open(root)?;
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         for name in path.split('/') {
@@ -142,20 +189,36 @@ impl Job {
     }
 
     pub(crate) fn prepare_outputs(&self, root: &std::path::Path, decl: &layr_core::CheckDecl) {
-        self.absent_outputs.get_or_init(|| decl.artifacts.iter().chain(&decl.metrics)
-            .filter(|p| Self::open_output(root, p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
-            .cloned().collect());
+        self.absent_outputs.get_or_init(|| {
+            decl.artifacts
+                .iter()
+                .chain(&decl.metrics)
+                .filter(|p| Self::open_output(root, p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+                .cloned()
+                .collect()
+        });
     }
 
     /// Hold GC off only from the first output write until publication of the report.
-    pub(crate) fn collect(&self, repo: &Repo, root: &std::path::Path, commit_oid: Option<&str>, decl: &layr_core::CheckDecl, slots: Option<usize>) -> Result<()> {
-        if decl.artifacts.is_empty() && decl.metrics.is_none() { return Ok(()); }
+    pub(crate) fn collect(
+        &self,
+        repo: &Repo,
+        root: &std::path::Path,
+        commit_oid: Option<&str>,
+        decl: &layr_core::CheckDecl,
+        slots: Option<usize>,
+    ) -> Result<()> {
+        if decl.artifacts.is_empty() && decl.metrics.is_none() {
+            return Ok(());
+        }
         let barrier = repo.pool.lock_gc_shared()?;
         let router = layr_core::LayerRouter::from_layers(&repo.effective_layers_with_head(root, commit_oid, false)?)?;
         let mut out = json!({"slots":slots});
         for path in decl.artifacts.iter().chain(&decl.metrics) {
             let capture = || -> Result<Value> {
-                if router.layer_for_path(path) != "main" { bail!("not a public output"); }
+                if router.layer_for_path(path) != "main" {
+                    bail!("not a public output");
+                }
                 if !self.absent_outputs.get().is_some_and(|paths| paths.contains(path)) {
                     bail!("output already present or inaccessible before execution");
                 }
@@ -171,7 +234,9 @@ impl Job {
                 Err(e) => out["output_errors"][path] = json!(e.to_string()),
             }
         }
-        if let Some(path) = &decl.metrics && let Some(id) = out["artifacts"][path].as_str() {
+        if let Some(path) = &decl.metrics
+            && let Some(id) = out["artifacts"][path].as_str()
+        {
             let bytes = repo.pool.blob_window(&ObjectId::from_hex(id)?, 0, 65537)?;
             match serde_json::from_slice::<Value>(&bytes) {
                 Ok(m) if bytes.len() <= 65536 && m.is_object() => out["metrics"] = m,
@@ -188,7 +253,9 @@ impl Job {
         let (tmp, bytes) = (self.path.with_extension("result.tmp"), serde_json::to_vec(value)?);
         let mut file = File::create_new(&tmp)?;
         let publish = file.write_all(&bytes).and_then(|()| fs::rename(&tmp, self.path.with_extension("result")));
-        if publish.is_err() { let _ = fs::remove_file(&tmp); }
+        if publish.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
         Ok(publish?)
     }
 
@@ -199,13 +266,20 @@ impl Job {
     fn lock_within(log: &File, limit: Option<Duration>) -> Result<bool> {
         type Waiter = (Mutex<bool>, Condvar);
         static WAITERS: LazyLock<Mutex<HashMap<(u64, u64), Arc<Waiter>>>> = LazyLock::new(Default::default);
-        let Some(limit) = limit else { retry_eintr(|| log.lock_shared())?; return Ok(true) };
-        if limit.is_zero() { return Ok(false); }
+        let Some(limit) = limit else {
+            retry_eintr(|| log.lock_shared())?;
+            return Ok(true);
+        };
+        if limit.is_zero() {
+            return Ok(false);
+        }
         let meta = log.metadata()?;
         let key = (std::os::unix::fs::MetadataExt::dev(&meta), std::os::unix::fs::MetadataExt::ino(&meta));
         let waiter = {
             let mut waiters = WAITERS.lock().unwrap();
-            if let Some(w) = waiters.get(&key) { w.clone() } else {
+            if let Some(w) = waiters.get(&key) {
+                w.clone()
+            } else {
                 let (probe, w) = (log.try_clone()?, Arc::new((Mutex::new(false), Condvar::new())));
                 let shared = w.clone();
                 std::thread::Builder::new().name("layr-run-wait".into()).spawn(move || {
@@ -215,7 +289,9 @@ impl Job {
                     // the inode number never joins this finished wait.
                     {
                         let mut waiters = WAITERS.lock().unwrap();
-                        if waiters.get(&key).is_some_and(|w| Arc::ptr_eq(w, &shared)) { waiters.remove(&key); }
+                        if waiters.get(&key).is_some_and(|w| Arc::ptr_eq(w, &shared)) {
+                            waiters.remove(&key);
+                        }
                     }
                     drop(probe);
                     *shared.0.lock().unwrap() = true;
@@ -226,7 +302,9 @@ impl Job {
             }
         };
         let done = waiter.1.wait_timeout_while(waiter.0.lock().unwrap(), limit, |done| !*done).unwrap().0;
-        if !*done { return Ok(false); }
+        if !*done {
+            return Ok(false);
+        }
         match log.try_lock_shared() {
             Ok(()) => Ok(true),
             Err(fs::TryLockError::WouldBlock) => Ok(false),
@@ -236,16 +314,28 @@ impl Job {
 
     /// `None` reads the current state. `Some(None)` waits until the run ends. `Some(Some(limit))`
     /// waits at most `limit`; only a still-live run is then marked `timed_out`.
-    pub fn inspect(repo: &Repo, id: &str, wait: Option<Option<Duration>>, cancel: bool, cursor: Option<u64>, artifact: Option<&str>) -> Result<Value> {
+    pub fn inspect(
+        repo: &Repo,
+        id: &str,
+        wait: Option<Option<Duration>>,
+        cancel: bool,
+        cursor: Option<u64>,
+        artifact: Option<&str>,
+    ) -> Result<Value> {
         let path = Self::path(repo, id)?;
         let mut log = layr_objects::fsutil::opt_io(layr_objects::fsutil::open_nofollow(&path, false, false))?;
         let request = path.with_extension("cancel");
         let (mut state, mut live) = ("lost", false);
         if let Some(f) = &log {
-            if !f.metadata()?.is_file() { bail!("invalid run log"); }
+            if !f.metadata()?.is_file() {
+                bail!("invalid run log");
+            }
             match f.try_lock_shared() {
                 Err(fs::TryLockError::WouldBlock) => {
-                    if cancel && let Err(e) = File::create_new(&request) && e.kind() != std::io::ErrorKind::AlreadyExists {
+                    if cancel
+                        && let Err(e) = File::create_new(&request)
+                        && e.kind() != std::io::ErrorKind::AlreadyExists
+                    {
                         return Err(e.into());
                     }
                     // Cancellation always waits for cleanup.
@@ -262,9 +352,8 @@ impl Job {
                 Ok(()) => {}
             }
         }
-        let saved: Option<(String, String)> = repo.db.query_opt(
-            "SELECT report, object_id FROM run_logs WHERE run_id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))
-        )?;
+        let saved: Option<(String, String)> =
+            repo.db.query_opt("SELECT report, object_id FROM run_logs WHERE run_id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         // The worker commits its report before it releases the lock, so a saved or fallback
         // report is terminal even while the lock is still held.
         let mut timed_out = false;
@@ -275,12 +364,20 @@ impl Job {
         } else if log.is_some() {
             timed_out = live && wait.is_some();
             json!({"state":state})
-        } else { bail!("unknown or expired run {id} (only the 32 most recent runs are retained)"); };
+        } else {
+            bail!("unknown or expired run {id} (only the 32 most recent runs are retained)");
+        };
         value["id"] = json!(id);
-        if timed_out { value["timed_out"] = json!(true); }
-        if cancel { let _ = fs::remove_file(request); }
+        if timed_out {
+            value["timed_out"] = json!(true);
+        }
+        if cancel {
+            let _ = fs::remove_file(request);
+        }
         // A live run has no artifacts yet; report it rather than fail the lookup.
-        if let Some(pos) = cursor.or(artifact.map(|_| 0)) && !(timed_out && artifact.is_some()) {
+        if let Some(pos) = cursor.or(artifact.map(|_| 0))
+            && !(timed_out && artifact.is_some())
+        {
             const LIMIT: usize = 16384;
             let mut chunk = Vec::new();
             if let Some(name) = artifact {
@@ -289,7 +386,9 @@ impl Job {
             } else if let Some(f) = log.as_mut() {
                 f.seek(SeekFrom::Start(pos))?;
                 f.take(LIMIT as u64).read_to_end(&mut chunk)?;
-            } else if let Some((_, oid)) = saved && !oid.is_empty() {
+            } else if let Some((_, oid)) = saved
+                && !oid.is_empty()
+            {
                 chunk = repo.pool.blob_window(&ObjectId::from_hex(&oid)?, pos, LIMIT)?;
             }
             value["cursor"] = json!(pos + chunk.len() as u64);
@@ -313,7 +412,9 @@ pub(crate) fn retry_eintr(mut lock: impl FnMut() -> std::io::Result<()>) -> std:
 
 impl Drop for Job {
     fn drop(&mut self) {
-        if !self.path.with_extension("result").exists() { let _ = fs::remove_file(&self.path); }
+        if !self.path.with_extension("result").exists() {
+            let _ = fs::remove_file(&self.path);
+        }
         let _ = fs::remove_file(self.path.with_extension("cancel"));
     }
 }
@@ -347,7 +448,9 @@ mod tests {
         let repo = Repo::init(&home, "test")?;
         for plain in [false, true] {
             let mut job = Job::new(&repo, None)?;
-            if plain { job.relay = Some(|_, _| {}); }
+            if plain {
+                job.relay = Some(|_, _| {});
+            }
             let mut command = Command::new("sh");
             command.args(["-c", "head -c 1000000 /dev/zero && head -c 1000000 /dev/zero >&2 && exit 43"]);
             // A read-only descriptor deterministically rejects writes without filling the disk.

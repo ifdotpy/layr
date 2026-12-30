@@ -62,10 +62,13 @@ fn sys_sweep_backfills_activity_so_stale_siblings_fold_again() {
     fs::write(viewer.join("README.md"), "viewer\n").unwrap();
 
     let db = fx.sb.home().join("projects/app/meta.sqlite");
-    let sql = |q: &str| { rusqlite::Connection::open(&db).unwrap().execute(q, [layr_core::now_unix() - 14 * 86_400]).unwrap(); };
+    let sql = |q: &str| {
+        rusqlite::Connection::open(&db).unwrap().execute(q, [layr_core::now_unix() - 14 * 86_400]).unwrap();
+    };
     sql("UPDATE commits SET timestamp = ?1 WHERE message_blob = CAST('sibling edit' AS BLOB)");
     sql("UPDATE lines SET created_at = ?1 WHERE name LIKE 's%'");
-    let status = || serde_json::from_str::<serde_json::Value>(&fx.layr(&viewer, ["--json", "status"]).ok().unwrap().stdout).unwrap();
+    let status =
+        || serde_json::from_str::<serde_json::Value>(&fx.layr(&viewer, ["--json", "status"]).ok().unwrap().stdout).unwrap();
     let folded = status();
     assert_eq!(folded["stale_overlap_lines"], serde_json::json!(siblings));
 
@@ -78,13 +81,15 @@ fn sys_sweep_backfills_activity_so_stale_siblings_fold_again() {
     let human = fx.layr(&viewer, ["status"]).ok().unwrap().stdout;
     assert!(human.contains("4 with no recorded activity") && human.contains("layr sys sweep"), "{human}");
 
-    let dry: serde_json::Value = serde_json::from_str(&fx.layr(&viewer, ["--json", "sys", "sweep", "--dry-run"]).ok().unwrap().stdout).unwrap();
+    let dry: serde_json::Value =
+        serde_json::from_str(&fx.layr(&viewer, ["--json", "sys", "sweep", "--dry-run"]).ok().unwrap().stdout).unwrap();
     assert_eq!(dry["line_activity"]["lines"], serde_json::json!(siblings));
     assert_eq!(dry["line_activity"]["recorded"], serde_json::json!([]));
     assert_eq!(status()["unrecorded_overlap_lines"], serde_json::json!(siblings), "--dry-run records nothing");
     let dry_human = fx.layr(&viewer, ["sys", "sweep", "--dry-run"]).ok().unwrap().stdout;
     assert!(dry_human.contains("would scan 4 line(s)") && !dry_human.contains("recorded"), "{dry_human}");
-    let cache: serde_json::Value = serde_json::from_str(&fx.layr(&viewer, ["--json", "cache", "sweep"]).ok().unwrap().stdout).unwrap();
+    let cache: serde_json::Value =
+        serde_json::from_str(&fx.layr(&viewer, ["--json", "cache", "sweep"]).ok().unwrap().stdout).unwrap();
     assert!(cache.get("line_activity").is_none(), "{cache}");
     assert_eq!(status()["unrecorded_overlap_lines"], serde_json::json!(siblings), "cache sweep records nothing");
 
@@ -92,16 +97,19 @@ fn sys_sweep_backfills_activity_so_stale_siblings_fold_again() {
     let locked = fx.line("s3").join("pkg");
     let mode = |m: u32| std::os::unix::fs::PermissionsExt::from_mode(m);
     fs::set_permissions(&locked, mode(0o000)).unwrap();
-    let partial: serde_json::Value = serde_json::from_str(&fx.layr(&viewer, ["--json", "sys", "sweep"]).ok().unwrap().stdout).unwrap();
+    let partial: serde_json::Value =
+        serde_json::from_str(&fx.layr(&viewer, ["--json", "sys", "sweep"]).ok().unwrap().stdout).unwrap();
     fs::set_permissions(&locked, mode(0o755)).unwrap();
     assert_eq!(partial["line_activity"]["recorded"], serde_json::json!(siblings[..3]), "{partial}");
     assert!(partial["line_activity"]["unrecorded"]["s3"].as_str().is_some_and(|why| !why.is_empty()), "{partial}");
     assert_eq!(status()["unrecorded_overlap_lines"], serde_json::json!(["s3"]));
 
-    let swept: serde_json::Value = serde_json::from_str(&fx.layr(&viewer, ["--json", "sys", "sweep"]).ok().unwrap().stdout).unwrap();
+    let swept: serde_json::Value =
+        serde_json::from_str(&fx.layr(&viewer, ["--json", "sys", "sweep"]).ok().unwrap().stdout).unwrap();
     assert_eq!(swept["line_activity"]["recorded"], serde_json::json!(["s3"]), "{swept}");
     assert_eq!(status(), folded, "after the backfill the stale siblings fold as before the upgrade");
-    let again: serde_json::Value = serde_json::from_str(&fx.layr(&viewer, ["--json", "sys", "sweep", "--dry-run"]).ok().unwrap().stdout).unwrap();
+    let again: serde_json::Value =
+        serde_json::from_str(&fx.layr(&viewer, ["--json", "sys", "sweep", "--dry-run"]).ok().unwrap().stdout).unwrap();
     assert_eq!(again["line_activity"]["lines"], serde_json::json!([]), "the backfill runs once");
 }
 
@@ -119,7 +127,9 @@ fn aged_siblings(label: &str, siblings: &[&str]) -> (RepoFixture, impl Fn(&RepoF
     }
     fx.layr(&fx.main, ["fork", "viewer"]).ok().unwrap();
     fs::write(fx.line("viewer").join("README.md"), "viewer\n").unwrap();
-    (fx, |fx: &RepoFixture| serde_json::from_str(&fx.layr(&fx.line("viewer"), ["--json", "status"]).ok().unwrap().stdout).unwrap())
+    (fx, |fx: &RepoFixture| {
+        serde_json::from_str(&fx.layr(&fx.line("viewer"), ["--json", "status"]).ok().unwrap().stdout).unwrap()
+    })
 }
 
 fn set_activity(fx: &RepoFixture, name: &str, at: Option<i64>) {
@@ -161,7 +171,8 @@ fn stash_pop_and_checkpoint_rollback_reactivate_an_aged_sibling() {
     fx.layr(&fx.line("popped"), ["git", "stash", "push", "-m", "wip"]).ok().unwrap();
     let rolled = fx.line("rolled");
     fs::write(rolled.join("notes.txt"), "checkpointed\n").unwrap();
-    let saved: serde_json::Value = serde_json::from_str(&fx.layr(&rolled, ["--json", "snap", "--checkpoint", "-m", "wip"]).ok().unwrap().stdout).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_str(&fx.layr(&rolled, ["--json", "snap", "--checkpoint", "-m", "wip"]).ok().unwrap().stdout).unwrap();
     fs::remove_file(rolled.join("notes.txt")).unwrap();
     fx.layr(&rolled, ["status"]).ok().unwrap();
     age(&fx);
@@ -188,7 +199,9 @@ fn undo_keeps_untouched_activity_records() {
     assert_eq!(status(&fx)["stale_overlap_lines"], serde_json::json!(["aged"]));
     fx.layr(&fx.line("other"), ["undo"]).ok().unwrap();
     let conn = rusqlite::Connection::open(fx.sb.home().join("projects/app/meta.sqlite")).unwrap();
-    let at = |name: &str| conn.query_row("SELECT write_activity_at FROM lines WHERE name = ?1", [name], |r| r.get::<_, Option<i64>>(0)).unwrap();
+    let at = |name: &str| {
+        conn.query_row("SELECT write_activity_at FROM lines WHERE name = ?1", [name], |r| r.get::<_, Option<i64>>(0)).unwrap()
+    };
     assert_eq!((at("aged"), at("other")), (Some(0), None));
     let after = status(&fx);
     assert_eq!(after["stale_overlap_lines"], serde_json::json!(["aged"]), "{after}");
@@ -203,7 +216,8 @@ fn layr_writes_keep_untrusted_and_unrecorded_records() {
     fx.layr(&fx.line("popped"), ["git", "stash", "push", "-m", "wip"]).ok().unwrap();
     let rolled = fx.line("rolled");
     fs::write(rolled.join("notes.txt"), "checkpointed\n").unwrap();
-    let saved: serde_json::Value = serde_json::from_str(&fx.layr(&rolled, ["--json", "snap", "--checkpoint", "-m", "wip"]).ok().unwrap().stdout).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_str(&fx.layr(&rolled, ["--json", "snap", "--checkpoint", "-m", "wip"]).ok().unwrap().stdout).unwrap();
     fs::remove_file(rolled.join("notes.txt")).unwrap();
     link_pkg_outside(&fx, "rolled");
     age(&fx);
@@ -261,7 +275,11 @@ fn sys_sweep_skips_busy_and_pending_lines() {
     let lock = repo.try_lock_line_workspace("busy").unwrap();
 
     let swept = sweep(&fx, &[]);
-    assert_eq!(swept["unrecorded"], serde_json::json!({"busy": "workspace is busy", "pending": "a workspace operation is pending"}), "{swept}");
+    assert_eq!(
+        swept["unrecorded"],
+        serde_json::json!({"busy": "workspace is busy", "pending": "a workspace operation is pending"}),
+        "{swept}"
+    );
     fx.layr(&fx.line("pending"), ["diff"]).ok().unwrap();
     assert_eq!((activity(&fx, "busy"), activity(&fx, "pending")), (None, None), "a half-done operation is no evidence");
 

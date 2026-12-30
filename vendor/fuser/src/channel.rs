@@ -53,7 +53,11 @@ impl Channel {
     /// layr patch: whether a request waits, within `ms`.
     pub(crate) fn wait_readable(&self, ms: i32) -> nix::Result<bool> {
         use std::os::fd::AsRawFd;
-        let mut p = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let mut p = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
         // SAFETY: one valid pollfd.
         let r = unsafe { libc::poll(&mut p, 1, ms) };
         if r < 0 {

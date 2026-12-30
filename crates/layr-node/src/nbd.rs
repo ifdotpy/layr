@@ -8,7 +8,7 @@
 use crate::block_store::BlockBackend;
 #[cfg(target_os = "linux")]
 use anyhow::anyhow;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -154,10 +154,8 @@ mod linux_nbd {
 
     pub fn ensure_nbd_module() -> Result<()> {
         if !Path::new("/dev/nbd0").exists() {
-            let status = Command::new("modprobe")
-                .args(["nbd", "max_part=0", "nbds_max=64"])
-                .status()
-                .context("exec modprobe nbd")?;
+            let status =
+                Command::new("modprobe").args(["nbd", "max_part=0", "nbds_max=64"]).status().context("exec modprobe nbd")?;
             if !status.success() {
                 bail!("modprobe nbd failed with {status}");
             }
@@ -189,8 +187,7 @@ mod linux_nbd {
                 break;
             }
         }
-        let (dev_path, nbd_fd) =
-            chosen.ok_or_else(|| anyhow!("no free /dev/nbd0..63 devices available"))?;
+        let (dev_path, nbd_fd) = chosen.ok_or_else(|| anyhow!("no free /dev/nbd0..63 devices available"))?;
 
         let (kernel_sock, user_sock) = UnixStream::pair().context("create NBD socketpair")?;
         let raw_nbd = nbd_fd.as_raw_fd();
@@ -205,33 +202,28 @@ mod linux_nbd {
         let _ = nbd_ioctl(raw_nbd, NBD_SET_TIMEOUT, 120, "NBD_SET_TIMEOUT");
         nbd_ioctl(raw_nbd, NBD_SET_SOCK, raw_sock as u64, "NBD_SET_SOCK")?;
 
-        let server_thread = thread::Builder::new()
-            .name(format!("layr-nbd-srv-{}", dev_path.display()))
-            .spawn(move || {
-                let _ = serve_nbd_stream(user_sock, backend);
-            })?;
+        let server_thread = thread::Builder::new().name(format!("layr-nbd-srv-{}", dev_path.display())).spawn(move || {
+            let _ = serve_nbd_stream(user_sock, backend);
+        })?;
 
         let do_it_fd = nbd_fd.try_clone()?;
-        let do_it_thread = thread::Builder::new()
-            .name(format!("layr-nbd-io-{}", dev_path.display()))
-            .spawn(move || {
-                let _keep_sock = kernel_sock;
-                for (req, name) in [(NBD_DO_IT, "NBD_DO_IT"), (NBD_CLEAR_QUE, "NBD_CLEAR_QUE"), (NBD_CLEAR_SOCK, "NBD_CLEAR_SOCK")] {
-                    let _ = nbd_ioctl(do_it_fd.as_raw_fd(), req, 0, name);
-                }
-            })?;
+        let do_it_thread = thread::Builder::new().name(format!("layr-nbd-io-{}", dev_path.display())).spawn(move || {
+            let _keep_sock = kernel_sock;
+            for (req, name) in [(NBD_DO_IT, "NBD_DO_IT"), (NBD_CLEAR_QUE, "NBD_CLEAR_QUE"), (NBD_CLEAR_SOCK, "NBD_CLEAR_SOCK")] {
+                let _ = nbd_ioctl(do_it_fd.as_raw_fd(), req, 0, name);
+            }
+        })?;
 
         // Wait briefly until kernel exposes non-zero block size in sysfs (~1-5 ms).
-        let dev_name = dev_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("nbd0");
+        let dev_name = dev_path.file_name().and_then(|s| s.to_str()).unwrap_or("nbd0");
         let sys_size = format!("/sys/block/{dev_name}/size");
         for _ in 0..50 {
             if let Ok(s) = fs::read_to_string(&sys_size)
-                && s.trim() != "0" && !s.trim().is_empty() {
-                    break;
-                }
+                && s.trim() != "0"
+                && !s.trim().is_empty()
+            {
+                break;
+            }
             thread::sleep(std::time::Duration::from_millis(5));
         }
 
@@ -241,12 +233,7 @@ mod linux_nbd {
         let _ = fs::write(format!("/sys/block/{dev_name}/queue/read_ahead_kb"), "1024\n");
         let _ = fs::write(format!("/sys/block/{dev_name}/queue/nr_requests"), "256\n");
 
-        Ok(AttachedNbd {
-            dev_path,
-            nbd_fd,
-            do_it_thread: Some(do_it_thread),
-            server_thread: Some(server_thread),
-        })
+        Ok(AttachedNbd { dev_path, nbd_fd, do_it_thread: Some(do_it_thread), server_thread: Some(server_thread) })
     }
 
     impl AttachedNbd {

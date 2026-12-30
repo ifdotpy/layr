@@ -1,5 +1,5 @@
-use std::fs;
 use crate::support::{layr_ok, run_layr, tmp_dir};
+use std::fs;
 
 #[test]
 fn cli_agentic_wave1_exact_reads_who_else_why_and_machine_lease() {
@@ -9,15 +9,11 @@ fn cli_agentic_wave1_exact_reads_who_else_why_and_machine_lease() {
 
     fs::write(main_dir.join("app.rs"), "fn one() {}\nfn two() {}\n").unwrap();
     layr_ok(&home, Some(&main_dir), &["snap", "-m", "initial app"]);
-    let c1 = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"])
-        .trim()
-        .to_string();
+    let c1 = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"]).trim().to_string();
 
     fs::write(main_dir.join("app.rs"), "fn one() {}\nfn two() {}\nfn three() {}\n").unwrap();
     layr_ok(&home, Some(&main_dir), &["snap", "-m", "add three"]);
-    let c2 = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"])
-        .trim()
-        .to_string();
+    let c2 = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"]).trim().to_string();
 
     // 1. Exact-state file read via `layr show <rev>:<path>` (raw and --json)
     let raw_c1 = layr_ok(&home, Some(&main_dir), &["git", "show", &format!("{c1}:app.rs")]);
@@ -54,9 +50,8 @@ fn cli_agentic_wave1_exact_reads_who_else_why_and_machine_lease() {
     assert_eq!(who_after_dto.matches[0].source, layr_api::WhoElseSource::Unlanded);
 
     // 3b. Abandon agent-b with `--reason` and ensure `layr why` surfaces the rejected attempt
-    let close_json = layr_ok(&home,
-            Some(&main_dir),
-            &["--json", "close", "agent-b", "--force", "--reason", "three_wip failed borrowck"],);
+    let close_json =
+        layr_ok(&home, Some(&main_dir), &["--json", "close", "agent-b", "--force", "--reason", "three_wip failed borrowck"]);
     let close_val: serde_json::Value = serde_json::from_str(&close_json).unwrap();
     assert_eq!(close_val["closed"], "agent-b");
 
@@ -67,13 +62,14 @@ fn cli_agentic_wave1_exact_reads_who_else_why_and_machine_lease() {
 
     let bad_undo = run_layr(&home, Some(&main_dir), &["--json", "undo", "--op", "op-nonexistent"]);
     assert!(!bad_undo.status.success(), "undo --op with wrong id must fail");
-    let bad_undo_err: serde_json::Value = serde_json::from_str(
-        &String::from_utf8_lossy(&bad_undo.stderr),
-    )
-    .expect("json error on stderr");
+    let bad_undo_err: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&bad_undo.stderr)).expect("json error on stderr");
     assert_eq!(bad_undo_err["ok"], false);
     let err_msg = bad_undo_err["error"].as_str().unwrap_or("");
-    assert!(err_msg.contains("a newer operation occurred") && !err_msg.contains("another workspace operated concurrently"), "stale undo --op msg: {err_msg}");
+    assert!(
+        err_msg.contains("a newer operation occurred") && !err_msg.contains("another workspace operated concurrently"),
+        "stale undo --op msg: {err_msg}"
+    );
 
     // 4. `layr --json run --exclusive` returns RunDigest + `layr why` has check evidence & rejected note
     layr_ok(&home, Some(&main_dir), &["sys", "config", "set", "check.smoke", "true"]);
@@ -87,12 +83,7 @@ fn cli_agentic_wave1_exact_reads_who_else_why_and_machine_lease() {
     assert_eq!(why_dto.origins[0].checks.len(), 1);
     assert_eq!(why_dto.origins[0].checks[0].name, "smoke");
     assert_eq!(why_dto.origins[0].checks[0].exit_code, Some(0));
-    let notes: Vec<_> = why_dto
-        .origins
-        .iter()
-        .flat_map(|o| o.notes.iter())
-        .chain(why_dto.path_notes.iter())
-        .collect();
+    let notes: Vec<_> = why_dto.origins.iter().flat_map(|o| o.notes.iter()).chain(why_dto.path_notes.iter()).collect();
     assert!(
         notes.iter().any(|n| n.tag == "rejected" && n.body.contains("three_wip")),
         "expected rejected note from close --reason in why output: {why_dto:?}"
@@ -107,7 +98,6 @@ fn cli_agentic_wave1_exact_reads_who_else_why_and_machine_lease() {
     assert_eq!(report.origins[0].oid, c1);
     assert_eq!(report.origins[0].subject, "initial app");
     assert_eq!(report.origins[1].oid, c2);
-    assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM commits WHERE oid = ?1)", [&c1],
-        |r| r.get::<_, bool>(0)).unwrap());
+    assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM commits WHERE oid = ?1)", [&c1], |r| r.get::<_, bool>(0)).unwrap());
     let _ = fs::remove_dir_all(&home);
 }

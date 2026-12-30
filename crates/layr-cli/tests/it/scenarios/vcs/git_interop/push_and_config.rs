@@ -1,7 +1,7 @@
+use crate::support::{assert_ok, layr_bin, layr_ok, run_layr, tmp_dir};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
-use crate::support::{assert_ok, layr_bin, layr_ok, run_layr, tmp_dir};
 
 #[test]
 fn e2e_commit_author_config_and_git_branch_push() {
@@ -48,10 +48,7 @@ fn e2e_commit_author_config_and_git_branch_push() {
     assert_eq!(git_out(&bare, &["rev-parse", "refs/heads/feat-x"]), head);
     assert!(git_out(&bare, &["for-each-ref", "--format=%(refname)", "refs/heads/main"]).is_empty());
     // 2. New commits carry the configured author, not the peer identity.
-    assert_eq!(
-        git_out(&bare, &["log", "-1", "--format=%an <%ae>", "refs/heads/feat-x"]),
-        "Test Author <author@example.com>"
-    );
+    assert_eq!(git_out(&bare, &["log", "-1", "--format=%an <%ae>", "refs/heads/feat-x"]), "Test Author <author@example.com>");
     // 3. The default branch is refused.
     assert!(!layr(&feat_dir, &["push", "github", "--branch", "main"]).status.success());
 

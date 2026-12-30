@@ -36,22 +36,23 @@ pub(crate) fn hash_file_blake3_cached(path: &Path) -> Result<String> {
 
     if safe_before
         && let Ok(guard) = cache.read()
-            && let Some((cached_key, cached_hex)) = guard.get(path)
-                && *cached_key == key_before {
-                    return Ok(cached_hex.clone());
-                }
+        && let Some((cached_key, cached_hex)) = guard.get(path)
+        && *cached_key == key_before
+    {
+        return Ok(cached_hex.clone());
+    }
 
     let hex_digest = hash_open_file_blake3(&mut file)?;
 
     if safe_before
         && file.metadata().is_ok_and(|m| FileStatKey::of(&m) == key_before)
-            && let Ok(mut guard) = cache.write()
-        {
-            if guard.len() >= MAX_DIGEST_CACHE_ENTRIES {
-                guard.clear();
-            }
-            guard.insert(path.to_path_buf(), (key_before, hex_digest.clone()));
+        && let Ok(mut guard) = cache.write()
+    {
+        if guard.len() >= MAX_DIGEST_CACHE_ENTRIES {
+            guard.clear();
         }
+        guard.insert(path.to_path_buf(), (key_before, hex_digest.clone()));
+    }
     Ok(hex_digest)
 }
 

@@ -35,9 +35,7 @@ pub fn cc_socket_path(home: &Path) -> PathBuf {
 mod imp {
     use super::cc_socket_path;
     use anyhow::{Context, Result};
-    use layr_cache::{
-        ActionCache, ActionCacheRemote, ActionExecCtx, ActionLookupOutcome, PreparedCompileMiss,
-    };
+    use layr_cache::{ActionCache, ActionCacheRemote, ActionExecCtx, ActionLookupOutcome, PreparedCompileMiss};
     use layr_core::Repo;
     use layr_net::PeerActionCache;
     use serde::{Deserialize, Serialize};
@@ -52,7 +50,7 @@ mod imp {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
     #[cfg(not(target_os = "linux"))]
     use tokio::net::UnixListener;
-    use tokio::sync::{oneshot, Semaphore};
+    use tokio::sync::{Semaphore, oneshot};
 
     /// Refresh cached `Repo` + `PeerActionCache` every 30s so newly added/removed remotes take
     /// effect automatically without restarting the daemon.
@@ -63,17 +61,8 @@ mod imp {
     #[derive(Debug, Serialize, Deserialize)]
     #[serde(tag = "op", rename_all = "snake_case")]
     enum CcReq {
-        Lookup {
-            project: String,
-            args: Vec<String>,
-            ctx: ActionExecCtx,
-            local_only: bool,
-        },
-        Store {
-            project: String,
-            prepared: PreparedCompileMiss,
-            local_only: bool,
-        },
+        Lookup { project: String, args: Vec<String>, ctx: ActionExecCtx, local_only: bool },
+        Store { project: String, prepared: PreparedCompileMiss, local_only: bool },
     }
 
     #[derive(Debug, Serialize, Deserialize)]
@@ -128,20 +117,14 @@ mod imp {
             {
                 let guard = self.projects.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(entry) = guard.get(project)
-                    && entry.loaded_at.elapsed() < PROJECT_CACHE_TTL {
-                        return Ok(entry.clone());
-                    }
+                    && entry.loaded_at.elapsed() < PROJECT_CACHE_TTL
+                {
+                    return Ok(entry.clone());
+                }
             }
             let repo = Repo::open(&self.home, project)?;
-            let remote = PeerActionCache::from_repo_ignoring_env(&repo)
-                .ok()
-                .flatten()
-                .map(Arc::new);
-            let entry = Arc::new(CachedProject {
-                repo,
-                remote,
-                loaded_at: Instant::now(),
-            });
+            let remote = PeerActionCache::from_repo_ignoring_env(&repo).ok().flatten().map(Arc::new);
+            let entry = Arc::new(CachedProject { repo, remote, loaded_at: Instant::now() });
             let mut guard = self.projects.lock().unwrap_or_else(|e| e.into_inner());
             guard.insert(project.to_string(), entry.clone());
             Ok(entry)
@@ -156,12 +139,8 @@ mod imp {
             Ok(e) => e,
             Err(e) => return CcResp::Error { message: e.to_string() },
         };
-        let remote_for = |local_only: bool| {
-            (!local_only).then(|| entry.remote.as_deref()).flatten()
-        };
-        let take_degraded = |local_only: bool| {
-            remote_for(local_only).and_then(|r| r.take_degraded_notice())
-        };
+        let remote_for = |local_only: bool| (!local_only).then(|| entry.remote.as_deref()).flatten();
+        let take_degraded = |local_only: bool| remote_for(local_only).and_then(|r| r.take_degraded_notice());
         match req {
             CcReq::Lookup { args, ctx, local_only, .. } => {
                 let remote_ref = remote_for(local_only).map(|r| r as &dyn ActionCacheRemote);
@@ -224,7 +203,10 @@ mod imp {
         let listener = {
             let listener = UnixListener::bind(&sock_path).with_context(|| format!("bind layr-cc UDS {}", sock_path.display()))?;
             #[cfg(unix)]
-            { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)); }
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+            }
             listener
         };
 
@@ -292,11 +274,7 @@ mod imp {
         Ok((sock_path, shutdown_tx))
     }
 
-    fn send_req(
-        writer: &mut UnixStream,
-        reader: &mut BufReader<UnixStream>,
-        req: &CcReq,
-    ) -> Option<CcResp> {
+    fn send_req(writer: &mut UnixStream, reader: &mut BufReader<UnixStream>, req: &CcReq) -> Option<CcResp> {
         let mut payload = serde_json::to_vec(req).ok()?;
         payload.push(b'\n');
         writer.write_all(&payload).ok()?;
@@ -313,11 +291,7 @@ mod imp {
         if args.is_empty() {
             return 1;
         }
-        Command::new(&args[0])
-            .args(&args[1..])
-            .status()
-            .map(|s| s.code().unwrap_or(1))
-            .unwrap_or(1)
+        Command::new(&args[0]).args(&args[1..]).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
     }
 
     /// Connect to the local compiler socket only after verifying the socket is owned by the current
@@ -342,11 +316,7 @@ mod imp {
     #[cfg(target_os = "linux")]
     fn peer_uid_matches(stream: &UnixStream, expected_uid: libc::uid_t) -> bool {
         use std::os::unix::io::AsRawFd;
-        let mut cred = libc::ucred {
-            pid: 0,
-            uid: u32::MAX,
-            gid: u32::MAX,
-        };
+        let mut cred = libc::ucred { pid: 0, uid: u32::MAX, gid: u32::MAX };
         let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
         // SAFETY: `stream` is a live Unix domain socket fd and `cred` is properly sized.
         let rc = unsafe {
@@ -419,9 +389,10 @@ mod imp {
         };
         let exit_code = run_real_compiler(args);
         if exit_code == 0
-            && let Some(CcResp::Stored { degraded }) = send_req(&mut stream, &mut reader, &store_req) {
-                emit_deg(degraded);
-            }
+            && let Some(CcResp::Stored { degraded }) = send_req(&mut stream, &mut reader, &store_req)
+        {
+            emit_deg(degraded);
+        }
         Some(exit_code)
     }
 }
@@ -473,24 +444,15 @@ mod tests {
 
     #[test]
     fn cc_daemon_uds_roundtrip_miss_store_and_direct_hit() {
-        let Some(real_cc) = ["clang", "cc", "gcc"].into_iter().find(|c| {
-            Command::new(c)
-                .arg("--version")
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        }) else {
+        let Some(real_cc) = ["clang", "cc", "gcc"]
+            .into_iter()
+            .find(|c| Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false))
+        else {
             return;
         };
 
-        let home = std::env::temp_dir().join(format!(
-            "layr-cc-uds-home-{}",
-            uuid::Uuid::now_v7().simple()
-        ));
-        let work = std::env::temp_dir().join(format!(
-            "layr-cc-uds-work-{}",
-            uuid::Uuid::now_v7().simple()
-        ));
+        let home = std::env::temp_dir().join(format!("layr-cc-uds-home-{}", uuid::Uuid::now_v7().simple()));
+        let work = std::env::temp_dir().join(format!("layr-cc-uds-work-{}", uuid::Uuid::now_v7().simple()));
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&work).unwrap();
         let repo = Repo::init(&home, "demo").unwrap();
@@ -515,9 +477,7 @@ mod tests {
         assert_eq!(try_exec_via_cc_daemon(&home, "demo", &args), None);
 
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let (sock_path, shutdown_tx) = rt
-            .block_on(async { spawn_cc_uds_server(home.clone()) })
-            .unwrap();
+        let (sock_path, shutdown_tx) = rt.block_on(async { spawn_cc_uds_server(home.clone()) }).unwrap();
         assert!(sock_path.exists());
 
         // 1st compile via UDS -> Miss + local compile + Store

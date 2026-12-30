@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::{ensure_unpacked_tree, RestoreBatch};
+use crate::store::{RestoreBatch, ensure_unpacked_tree};
 use layr_core::{CacheDecl, CommitOptions, Repo};
 use rusqlite::params;
 use std::fs;
@@ -12,21 +12,29 @@ use std::os::unix::fs::PermissionsExt;
 struct TempDir(PathBuf);
 impl std::ops::Deref for TempDir {
     type Target = Path;
-    fn deref(&self) -> &Self::Target { &self.0 }
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 impl AsRef<Path> for TempDir {
-    fn as_ref(&self) -> &Path { &self.0 }
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
 }
 impl Drop for TempDir {
     fn drop(&mut self) {
         let mut stack = vec![self.0.clone()];
         while let Some(d) = stack.pop() {
             let Ok(m) = fs::symlink_metadata(&d) else { continue };
-            if m.file_type().is_symlink() { continue; }
+            if m.file_type().is_symlink() {
+                continue;
+            }
             #[cfg(unix)]
             if m.is_dir() {
                 let _ = fs::set_permissions(&d, fs::Permissions::from_mode(m.permissions().mode() | 0o700));
-                if let Ok(rd) = fs::read_dir(&d) { stack.extend(rd.flatten().map(|e| e.path())); }
+                if let Ok(rd) = fs::read_dir(&d) {
+                    stack.extend(rd.flatten().map(|e| e.path()));
+                }
             }
             #[cfg(not(unix))]
             {
@@ -35,7 +43,11 @@ impl Drop for TempDir {
                     perms.set_readonly(false);
                     let _ = fs::set_permissions(&d, perms);
                 }
-                if m.is_dir() && let Ok(rd) = fs::read_dir(&d) { stack.extend(rd.flatten().map(|e| e.path())); }
+                if m.is_dir()
+                    && let Ok(rd) = fs::read_dir(&d)
+                {
+                    stack.extend(rd.flatten().map(|e| e.path()));
+                }
             }
         }
         let _ = fs::remove_dir_all(&self.0);
@@ -43,18 +55,16 @@ impl Drop for TempDir {
 }
 
 fn tmp_dir(name: &str) -> TempDir {
-    let p = std::env::temp_dir().join(format!(
-        "layr2-lifecycle-{name}-{}-{}",
-        std::process::id(),
-        rand::random::<u32>()
-    ));
+    let p = std::env::temp_dir().join(format!("layr2-lifecycle-{name}-{}-{}", std::process::id(), rand::random::<u32>()));
     let _ = fs::remove_dir_all(&p);
     fs::create_dir_all(&p).unwrap();
     TempDir(p)
 }
 
 fn write_all(path: &Path, data: &[u8]) {
-    if let Some(p) = path.parent() { fs::create_dir_all(p).unwrap(); }
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p).unwrap();
+    }
     fs::write(path, data).unwrap();
 }
 
@@ -259,12 +269,8 @@ fn gc_unreachable_keeps_open_line_roots_and_sweeps_unreachable_and_orphans() {
     assert_eq!(live.removed_orphan_work_slots, 1);
     assert_eq!(live.action_cache_entries, 1);
 
-    let remaining_commits: std::collections::BTreeSet<String> = CacheManager::stats(&repo)
-        .unwrap()
-        .entries
-        .into_iter()
-        .map(|e| e.commit_oid)
-        .collect();
+    let remaining_commits: std::collections::BTreeSet<String> =
+        CacheManager::stats(&repo).unwrap().entries.into_iter().map(|e| e.commit_oid).collect();
     assert!(remaining_commits.contains(c1), "feat ancestor C1 must be kept");
     assert!(remaining_commits.contains(c2), "main immediate parent C2 must be kept");
     assert!(remaining_commits.contains(c3), "main HEAD C3 must be kept");
@@ -310,10 +316,12 @@ fn gc_unreachable_protects_active_leases_and_recent_entries() {
     let _r2 = CacheManager::save_seed(&repo, &c2, "target", &d2, "none", &plat).unwrap();
 
     let old_ts = layr_core::now_unix() - EVICT_PROTECT_RECENT_SECS - 120;
-    repo.db.write(|tx| {
-        tx.execute("UPDATE cache_entries SET created_at = ?1, last_used_at = ?1 WHERE commit_oid = ?2", params![old_ts, c0])?;
-        Ok(())
-    }).unwrap();
+    repo.db
+        .write(|tx| {
+            tx.execute("UPDATE cache_entries SET created_at = ?1, last_used_at = ?1 WHERE commit_oid = ?2", params![old_ts, c0])?;
+            Ok(())
+        })
+        .unwrap();
 
     // Hold shared lease on C0's unpacked tree AND an exclusive lock on a closed work slot.
     let _lease = lock_unpacked_shared(&repo, &r0.tree_id.to_hex()).unwrap();
@@ -340,7 +348,9 @@ fn gc_unreachable_protects_active_leases_and_recent_entries() {
     let mut rep2 = CacheManager::gc_unreachable_with_grace(&repo, false, Duration::ZERO).unwrap();
     evicted_total += rep2.evicted_cache_entries;
     for _ in 0..200 {
-        if rep2.in_use_skipped.is_empty() && rep2.kept_cache_entries == 1 { break; }
+        if rep2.in_use_skipped.is_empty() && rep2.kept_cache_entries == 1 {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(10));
         rep2 = CacheManager::gc_unreachable_with_grace(&repo, false, Duration::ZERO).unwrap();
         evicted_total += rep2.evicted_cache_entries;
@@ -524,10 +534,12 @@ fn private_layer_mismatch_rejects_donor_and_promotion() {
     let child = repo.line_new_with_options("child", Some("main"), None, true).unwrap();
     // Attach a stacked private layer on `main` only so donor and child layer stacks diverge.
     let heads_with_private = format!(r#"{{"main":"{c1}","private":"{c1}"}}"#);
-    repo.db.write(|tx| {
-        tx.execute("UPDATE lines SET layer_heads_json = ?1 WHERE name = 'main'", params![heads_with_private])?;
-        Ok(())
-    }).unwrap();
+    repo.db
+        .write(|tx| {
+            tx.execute("UPDATE lines SET layer_heads_json = ?1 WHERE name = 'main'", params![heads_with_private])?;
+            Ok(())
+        })
+        .unwrap();
 
     let decl = CacheDecl { path: ".sdk".into(), adapter: "none".into(), history: None, limit_gb: None };
     let mut batch = RestoreBatch::for_snapshot(&child);
@@ -611,7 +623,8 @@ fn gc_unreachable_dry_run_creates_zero_files_on_disk() {
     let mut commits = Vec::new();
     for i in 0..3 {
         write_all(&main_dir.join("a.txt"), format!("{i}").as_bytes());
-        commits.push(repo.commit("main", CommitOptions { message: format!("c{i}"), ..Default::default() }).unwrap()[0].oid.clone());
+        commits
+            .push(repo.commit("main", CommitOptions { message: format!("c{i}"), ..Default::default() }).unwrap()[0].oid.clone());
     }
     let d0 = home.join("d0");
     write_all(&d0.join("x"), b"old");
@@ -666,13 +679,15 @@ fn cache_save_succeeds_after_adopting_unmarked_cache() {
     let child = repo.line_new_with_options("child", Some("main"), None, true).unwrap();
     let child_root = PathBuf::from(&child.path);
     let mut batch = RestoreBatch::for_snapshot(&child);
-    let mut sdk_rep = CacheManager::adopt_from_donor_lines(&repo, &child, Some("main"), "sdk", &sdk_decl, false, false, &mut batch)
-        .unwrap()
-        .expect("should adopt unmarked sdk");
+    let mut sdk_rep =
+        CacheManager::adopt_from_donor_lines(&repo, &child, Some("main"), "sdk", &sdk_decl, false, false, &mut batch)
+            .unwrap()
+            .expect("should adopt unmarked sdk");
     batch.include(&sdk_decl, &mut sdk_rep).unwrap();
-    let mut gn_rep = CacheManager::adopt_from_donor_lines(&repo, &child, Some("main"), "graph", &gn_decl, false, false, &mut batch)
-        .unwrap()
-        .expect("should adopt unmarked gn graph");
+    let mut gn_rep =
+        CacheManager::adopt_from_donor_lines(&repo, &child, Some("main"), "graph", &gn_decl, false, false, &mut batch)
+            .unwrap()
+            .expect("should adopt unmarked gn graph");
     batch.include(&gn_decl, &mut gn_rep).unwrap();
     batch.finish(&child_root, &mut []).unwrap();
 
@@ -686,8 +701,30 @@ fn cache_save_succeeds_after_adopting_unmarked_cache() {
     assert!(gn_meta.selected_for("gn", &gn_plat, Path::new("out")), "gn meta must satisfy selected_for: {gn_meta:?}");
 
     let mut checks = crate::adapters::node::InstallChecks::default();
-    let sdk_out = CacheManager::save_declared(&repo, &child_root, &sdk_rep.native_dir, true, &head, "sdk", &sdk_decl, &sdk_plat, &mut checks).unwrap();
+    let sdk_out = CacheManager::save_declared(
+        &repo,
+        &child_root,
+        &sdk_rep.native_dir,
+        true,
+        &head,
+        "sdk",
+        &sdk_decl,
+        &sdk_plat,
+        &mut checks,
+    )
+    .unwrap();
     assert!(matches!(sdk_out, SaveOutcome::Published(_)), "sdk save must publish after adopt: {sdk_out:?}");
-    let gn_out = CacheManager::save_declared(&repo, &child_root, &gn_rep.native_dir, true, &head, "graph", &gn_decl, &gn_plat, &mut checks).unwrap();
+    let gn_out = CacheManager::save_declared(
+        &repo,
+        &child_root,
+        &gn_rep.native_dir,
+        true,
+        &head,
+        "graph",
+        &gn_decl,
+        &gn_plat,
+        &mut checks,
+    )
+    .unwrap();
     assert!(matches!(gn_out, SaveOutcome::Published(_)), "gn save must publish after adopt: {gn_out:?}");
 }

@@ -8,14 +8,20 @@ fn cache_roots_publish_as_one_after_the_last_check() -> anyhow::Result<()> {
     let repo = layr_core::Repo::init(&home, "demo")?;
     let line = |name| repo.project_dir.join("lines").join(name);
     let run = |name, args: &[&str], success| {
-        let out = Command::new(crate::support::layr_bin()).current_dir(line(name))
-            .arg("--home").arg(&home).args(args).output().unwrap();
+        let out = Command::new(crate::support::layr_bin())
+            .current_dir(line(name))
+            .arg("--home")
+            .arg(&home)
+            .args(args)
+            .output()
+            .unwrap();
         assert_eq!(out.status.success(), success, "{args:?} {out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
-    let count = || repo.db.read(|conn| Ok(conn.query_row(
-        "SELECT count(*) FROM cache_entries", [], |row| row.get::<_, i64>(0))?));
-    fs::write(line("main").join("layr.toml"), r#"
+    let count = || repo.db.read(|conn| Ok(conn.query_row("SELECT count(*) FROM cache_entries", [], |row| row.get::<_, i64>(0))?));
+    fs::write(
+        line("main").join("layr.toml"),
+        r#"
 [checks.build]
 command = 'echo built > a/output && echo built > b/output && echo build >> "$LAYR_HOME/trace"'
 [checks.verify]
@@ -24,15 +30,21 @@ command = "test -f ready && test -f a/output && test -f b/output"
 path = "a"
 [caches.b]
 path = "b"
-"#)?;
+"#,
+    )?;
     run("main", &["snap", "-m", "base"], true);
-    let reject = || repo.db.write(|tx| Ok(tx.execute_batch(
-        "CREATE TRIGGER reject_second BEFORE INSERT ON cache_entries WHEN NEW.cache_name='b'
-         BEGIN SELECT RAISE(FAIL, 'injected save failure'); END;")?));
+    let reject = || {
+        repo.db.write(|tx| {
+            Ok(tx.execute_batch(
+                "CREATE TRIGGER reject_second BEFORE INSERT ON cache_entries WHEN NEW.cache_name='b'
+         BEGIN SELECT RAISE(FAIL, 'injected save failure'); END;",
+            )?)
+        })
+    };
     let accept = || repo.db.write(|tx| Ok(tx.execute_batch("DROP TRIGGER reject_second")?));
     reject()?;
-    let report: serde_json::Value = serde_json::from_str(&run(
-        "main", &["run", "--check", "build", "--save-caches", "--json"], true))?;
+    let report: serde_json::Value =
+        serde_json::from_str(&run("main", &["run", "--check", "build", "--save-caches", "--json"], true))?;
     assert_eq!(count()?, 0);
     assert_eq!(report["state"], "passed");
     assert_eq!(report["run"]["cache_save_skipped"], true);
@@ -41,9 +53,10 @@ path = "b"
 
     let mut gate = layr_run::GateCaches::default();
     let revision = repo.get_line("main")?.unwrap().layer_heads["main"].clone();
-    gate.run(&repo, layr_run::RunSpec {
-        rev: revision, check_name: Some("build".into()), save_caches: true, ..Default::default()
-    })?;
+    gate.run(
+        &repo,
+        layr_run::RunSpec { rev: revision, check_name: Some("build".into()), save_caches: true, ..Default::default() },
+    )?;
     let roots = gate.roots();
     assert_eq!(roots.len(), 2);
     assert_eq!(count()?, 0);
@@ -102,8 +115,13 @@ fn a_restored_graph_publishes_for_head_with_its_changed_inputs() -> anyhow::Resu
     let repo = layr_core::Repo::init(&home, "demo")?;
     let line = |name| repo.project_dir.join("lines").join(name);
     let run = |name, args: &[&str]| {
-        let out = Command::new(crate::support::layr_bin()).current_dir(line(name))
-            .arg("--home").arg(&home).args(args).output().unwrap();
+        let out = Command::new(crate::support::layr_bin())
+            .current_dir(line(name))
+            .arg("--home")
+            .arg(&home)
+            .args(args)
+            .output()
+            .unwrap();
         assert!(out.status.success(), "{args:?} {out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
@@ -112,20 +130,26 @@ fn a_restored_graph_publishes_for_head_with_its_changed_inputs() -> anyhow::Resu
         assert!(out.status.success(), "{out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
-    fs::write(line("main").join("layr.toml"), r#"
+    fs::write(
+        line("main").join("layr.toml"),
+        r#"
 [checks.unrelated]
 command = "test -f input"
 [caches.graph]
 path = "out"
 adapter = "gn"
-"#)?;
+"#,
+    )?;
     fs::write(line("main").join("input"), "A")?;
     run("main", &["snap", "-m", "A"]);
     let head = || repo.get_line("main").unwrap().unwrap().layer_heads["main"].clone();
     let a = head();
     run("main", &["cache", "warm", "graph"]);
     fs::create_dir_all(line("main").join("out"))?;
-    fs::write(line("main").join("out/build.ninja"), "rule copy\n  command = cp $in $out\nbuild result: copy ../input\nbuild other: copy ../layr.toml\n")?;
+    fs::write(
+        line("main").join("out/build.ninja"),
+        "rule copy\n  command = cp $in $out\nbuild result: copy ../input\nbuild other: copy ../layr.toml\n",
+    )?;
     // Only `result` is built at A, so a later build of `other` runs a real action.
     ninja("main", &["result"]);
     run("main", &["cache", "save", "graph"]);
@@ -140,7 +164,9 @@ adapter = "gn"
     let check = run("main", &["run", "--check", "unrelated", "--save-caches", "--json"]);
     let skips = |run: &serde_json::Value| run["skipped_caches"].as_array().map_or(0, Vec::len);
     assert_eq!(skips(&serde_json::from_str(&check)?), 0, "{check}");
-    let claim = format!(r#"perl -0pi -e 's/"{a}"/"{b}"/; s/"obligations": \{{.*?\n  \}}/"obligations": {{}}/s' out/.layr-cache-meta.json && grep -q '"obligations": {{}}' out/.layr-cache-meta.json && grep -q '"{b}"' out/.layr-cache-meta.json"#);
+    let claim = format!(
+        r#"perl -0pi -e 's/"{a}"/"{b}"/; s/"obligations": \{{.*?\n  \}}/"obligations": {{}}/s' out/.layr-cache-meta.json && grep -q '"obligations": {{}}' out/.layr-cache-meta.json && grep -q '"{b}"' out/.layr-cache-meta.json"#
+    );
     let other = "test ! -e out/other && ninja -C out other && cmp out/other layr.toml && test \"$(cat out/result)\" = A";
     let owed = || -> anyhow::Result<_> {
         let row = layr_cache::CacheManager::stats(&repo)?.entries.into_iter().find(|e| e.commit_oid == b).unwrap();
@@ -149,7 +175,8 @@ adapter = "gn"
     };
     assert!(owed()?.contains_key("input"));
     for producer in [other, "rm out/.layr-cache-meta.json", &claim] {
-        let partial: serde_json::Value = serde_json::from_str(&run("main", &["run", "--save-caches", "--json", "--", "sh", "-c", producer]))?;
+        let partial: serde_json::Value =
+            serde_json::from_str(&run("main", &["run", "--save-caches", "--json", "--", "sh", "-c", producer]))?;
         assert_eq!((&partial["exit_code"], skips(&partial)), (&0.into(), 0), "{producer}: {partial}");
         assert_eq!(rows()?, 2, "{producer}");
         assert!(owed()?.contains_key("input"), "{producer}");
@@ -176,7 +203,9 @@ fn a_later_check_replaces_the_roots_it_saves() -> anyhow::Result<()> {
     let home = std::env::temp_dir().join(format!("staged-{}", uuid::Uuid::now_v7()));
     let repo = layr_core::Repo::init(&home, "demo")?;
     let main = repo.project_dir.join("lines/main");
-    fs::write(main.join("layr.toml"), r#"
+    fs::write(
+        main.join("layr.toml"),
+        r#"
 [checks.build]
 command = "mkdir -p a out && echo 1 >a/output && cp build.ninja out/ && ninja -C out"
 [checks.touch]
@@ -186,17 +215,25 @@ path = "a"
 [caches.graph]
 path = "out"
 adapter = "gn"
-"#)?;
+"#,
+    )?;
     fs::write(main.join("input"), "A")?;
     fs::write(main.join("build.ninja"), "rule copy\n  command = cp $in $out\nbuild result: copy ../input\n")?;
-    let out = Command::new(crate::support::layr_bin()).current_dir(&main)
-        .arg("--home").arg(&home).args(["snap", "-m", "A"]).output()?;
+    let out = Command::new(crate::support::layr_bin())
+        .current_dir(&main)
+        .arg("--home")
+        .arg(&home)
+        .args(["snap", "-m", "A"])
+        .output()?;
     assert!(out.status.success(), "{out:?}");
     let rev = repo.get_line("main")?.unwrap().layer_heads["main"].clone();
     let mut gate = layr_run::GateCaches::default();
-    let check = |gate: &mut layr_run::GateCaches, name: &str| gate.run(&repo, layr_run::RunSpec {
-        rev: rev.clone(), check_name: Some(name.into()), save_caches: true, ..Default::default()
-    });
+    let check = |gate: &mut layr_run::GateCaches, name: &str| {
+        gate.run(
+            &repo,
+            layr_run::RunSpec { rev: rev.clone(), check_name: Some(name.into()), save_caches: true, ..Default::default() },
+        )
+    };
     assert_eq!(check(&mut gate, "build")?.exit_code, 0);
     let built = gate.roots();
     assert_eq!(built.len(), 2);
@@ -205,7 +242,9 @@ adapter = "gn"
     assert!(touched.skipped_caches.is_empty(), "{:?}", touched.skipped_caches);
     let roots = gate.roots();
     assert_eq!(roots.len(), 2);
-    let tree = |roots: &[layr_core::db::WarmCacheAttach], name: &str| roots.iter().find(|r| r.cache_name == name).map(|r| r.tree_id).unwrap();
+    let tree = |roots: &[layr_core::db::WarmCacheAttach], name: &str| {
+        roots.iter().find(|r| r.cache_name == name).map(|r| r.tree_id).unwrap()
+    };
     assert_ne!(tree(&roots, "graph"), tree(&built, "graph"));
     assert_ne!(tree(&roots, "a"), tree(&built, "a"));
     let graph = roots.iter().find(|r| r.cache_name == "graph").unwrap();
@@ -222,8 +261,8 @@ fn cache_save_distinguishes_undeclared_caches_from_missing_dirs() -> anyhow::Res
     let repo = layr_core::Repo::init(&home, "demo")?;
     let main = repo.project_dir.join("lines/main");
     let run = |args: &[&str]| {
-        let out = Command::new(crate::support::layr_bin()).current_dir(&main)
-            .arg("--home").arg(&home).args(args).output().unwrap();
+        let out =
+            Command::new(crate::support::layr_bin()).current_dir(&main).arg("--home").arg(&home).args(args).output().unwrap();
         assert!(out.status.success(), "{args:?}: {out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
@@ -245,8 +284,13 @@ fn cache_save_distinguishes_undeclared_caches_from_missing_dirs() -> anyhow::Res
     let missing_out = run(&["cache", "save"]);
     assert!(missing_out.contains("do not exist on disk"), "{missing_out}");
     assert!(!missing_out.contains("[caches.cargo]"), "{missing_out}");
-    let unknown = Command::new(crate::support::layr_bin()).current_dir(&main)
-        .arg("--home").arg(&home).args(["cache", "save", "nope"]).output().unwrap();
+    let unknown = Command::new(crate::support::layr_bin())
+        .current_dir(&main)
+        .arg("--home")
+        .arg(&home)
+        .args(["cache", "save", "nope"])
+        .output()
+        .unwrap();
     assert!(!unknown.status.success(), "unknown cache name must fail: {unknown:?}");
     let unknown_err = String::from_utf8_lossy(&unknown.stderr);
     assert!(unknown_err.contains("no cache named 'nope'"), "{unknown_err}");

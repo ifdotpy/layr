@@ -9,20 +9,20 @@ pub mod pack;
 pub mod pool;
 pub mod reflink;
 
-pub use crypto::{decode_b64_array, unwrap_layer_key, wrap_layer_key, LayerKey, WrappedLayerKey};
+pub use crypto::{LayerKey, WrappedLayerKey, decode_b64_array, unwrap_layer_key, wrap_layer_key};
 pub use git_codec::{
-    decode_git_commit, decode_git_tag, decode_git_tree, decode_loose_git, encode_git_commit,
-    encode_git_tree, encode_loose_git, find_git_tree_entry, git_hash, git_tree_entries,
-    hash_git_blob_file, sha1_digest, GitCommitData, GitObjKind, GitTreeEntry,
+    GitCommitData, GitObjKind, GitTreeEntry, decode_git_commit, decode_git_tag, decode_git_tree, decode_loose_git,
+    encode_git_commit, encode_git_tree, encode_loose_git, find_git_tree_entry, git_hash, git_tree_entries, hash_git_blob_file,
+    sha1_digest,
 };
 pub use id::{GitOid, ObjectId};
 pub use pack::{
-    PackCompactReport, PackGcCandidate, PackGcReport, PackStore, DEFAULT_COMPACT_BUDGET_BYTES,
-    DEFAULT_MIN_PACK_BLOBS, PACK_TARGET_BYTES,
+    DEFAULT_COMPACT_BUDGET_BYTES, DEFAULT_MIN_PACK_BLOBS, PACK_TARGET_BYTES, PackCompactReport, PackGcCandidate, PackGcReport,
+    PackStore,
 };
 pub use pool::{
-    decode_and_verify_blob_frame, ChunkManifest, DecodedBlobFrame, EntryKind, GcReport,
-    GcSweepPlan, KeptGitPack, ObjectPool, PackedImport, ReadThroughFetcher, Tree, TreeEntry,
+    ChunkManifest, DecodedBlobFrame, EntryKind, GcReport, GcSweepPlan, KeptGitPack, ObjectPool, PackedImport, ReadThroughFetcher,
+    Tree, TreeEntry, decode_and_verify_blob_frame,
 };
 pub use reflink::{reflink_dir, reflink_dir_no_replace, reflink_file};
 
@@ -170,7 +170,9 @@ mod tests {
         let pool = ObjectPool::open(&pool_dir).unwrap();
         std::fs::create_dir_all(src.join("dd")).unwrap();
         let at = |p: &str, t| std::fs::File::options().write(true).open(src.join(p)).unwrap().set_modified(t).unwrap();
-        for p in ["zero", "dd/file", "before"] { std::fs::write(src.join(p), "aaaa").unwrap(); }
+        for p in ["zero", "dd/file", "before"] {
+            std::fs::write(src.join(p), "aaaa").unwrap();
+        }
         at("zero", UNIX_EPOCH + Duration::from_nanos(5));
         at("dd/file", UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789));
         at("before", UNIX_EPOCH - Duration::from_secs(10));
@@ -191,7 +193,9 @@ mod tests {
             assert_eq!(time(&out.join(p)), time(&src.join(p)), "checkout {p}");
             assert_eq!(time(&copy.join(p)), time(&src.join(p)), "copy {p}");
         }
-        for d in [pool_dir, src, out, bad, copy] { let _ = std::fs::remove_dir_all(d); }
+        for d in [pool_dir, src, out, bad, copy] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     /// A tool can rewrite a file in place and put its old time back (`touch -r`, archive
@@ -323,7 +327,8 @@ mod tests {
         std::fs::remove_file(&cpath).unwrap();
         let mut miss_closure = std::collections::HashSet::new();
         assert!(pool.collect_blob_closure(&manifest_id, &mut miss_closure).is_err(), "missing chunk must fail closure");
-        let rep_miss_chunk = pool.sweep_unreferenced(&live, &std::collections::HashSet::new(), std::time::Duration::ZERO).unwrap();
+        let rep_miss_chunk =
+            pool.sweep_unreferenced(&live, &std::collections::HashSet::new(), std::time::Duration::ZERO).unwrap();
         assert_eq!(rep_miss_chunk.deleted_objects, 0, "missing chunk must disable blob sweep");
         std::fs::write(&cpath, chunk_orig).unwrap();
         assert!(pool.has_blob(&chunk_id));
@@ -333,8 +338,8 @@ mod tests {
 
     #[test]
     fn decode_loose_git_rejects_noncanonical_len_and_trailing_junk() {
-        use flate2::write::ZlibEncoder;
         use flate2::Compression;
+        use flate2::write::ZlibEncoder;
         use std::io::Write;
         let z = |raw: &[u8]| {
             let mut e = ZlibEncoder::new(Vec::new(), Compression::fast());
@@ -512,7 +517,9 @@ mod tests {
         // Stale pack index: if another process removes a packfile, put_blob must reload & write a loose blob.
         let pool_stale = ObjectPool::open(&dir).unwrap();
         assert!(pool_stale.has_blob(&packed_blob));
-        for e in std::fs::read_dir(dir.join("packs")).unwrap().flatten() { let _ = std::fs::remove_file(e.path()); }
+        for e in std::fs::read_dir(dir.join("packs")).unwrap().flatten() {
+            let _ = std::fs::remove_file(e.path());
+        }
         assert_eq!(pool_stale.put_blob(b"packed-blob-reused-after-mark-0003").unwrap(), packed_blob);
         assert!(ObjectPool::open(&dir).unwrap().has_blob(&packed_blob), "stale pack dedupe must fall back to loose write");
         let _ = std::fs::remove_dir_all(&dir);

@@ -26,7 +26,17 @@ impl Volume {
 
     fn create(&self, line: &str, name: &str) -> i32 {
         let parent = self.lookup(LAYR_VFS_LINES_DIR_INO, line);
-        unsafe { layr_vfs_create_v2(self.0, parent, name.as_ptr().cast(), name.len(), 0o644, &mut LayrVfsAttr::default(), std::ptr::null_mut()) }
+        unsafe {
+            layr_vfs_create_v2(
+                self.0,
+                parent,
+                name.as_ptr().cast(),
+                name.len(),
+                0o644,
+                &mut LayrVfsAttr::default(),
+                std::ptr::null_mut(),
+            )
+        }
     }
 
     fn readlink(&self, line: &str, name: &str) -> Vec<u8> {
@@ -40,7 +50,9 @@ impl Volume {
 }
 
 impl Drop for Volume {
-    fn drop(&mut self) { unsafe { layr_vfs_project_close(self.0) } }
+    fn drop(&mut self) {
+        unsafe { layr_vfs_project_close(self.0) }
+    }
 }
 
 fn setup() -> Result<(Repo, CliCtx, MountLineRequest)> {
@@ -49,10 +61,15 @@ fn setup() -> Result<(Repo, CliCtx, MountLineRequest)> {
     let ctx = CliCtx::resolve(Some(home), Some("p".into()), Some("old".into()), false)?;
     let line = repo.line_new("old", None, None)?;
     let req = MountLineRequest {
-        project: repo.project.clone(), line_name: line.name.clone(), mount_point: line.path.clone(),
+        project: repo.project.clone(),
+        line_name: line.name.clone(),
+        mount_point: line.path.clone(),
         state_dir: repo.project_dir.join("vfs-state").join(line.storage_key()).display().to_string(),
-        baseline_mtime: 42, layer_heads: line.layer_heads, managed_links: BTreeMap::new(),
-        use_uring: false, write_policy: WritePolicy::default(),
+        baseline_mtime: 42,
+        layer_heads: line.layer_heads,
+        managed_links: BTreeMap::new(),
+        use_uring: false,
+        write_policy: WritePolicy::default(),
     };
     ensure_fskit_manifest(&repo)?;
     Ok((repo, ctx, req))
@@ -62,9 +79,18 @@ fn reply_json(mut stream: impl std::io::Read + std::io::Write, route: &str, body
     use std::io::{BufRead, BufReader};
     let mut lines = BufReader::new(&mut stream).lines().map(|line| line.unwrap());
     assert!(lines.next().unwrap().starts_with(route));
-    for line in lines { if line.is_empty() { break; } }
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+    }
     let body = body.to_string();
-    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
 }
 
 fn control_reply(repo: &Repo, route: &'static str, body: serde_json::Value) -> Result<std::thread::JoinHandle<()>> {
@@ -87,9 +113,13 @@ fn who_else_ignores_only_untrusted_predecessors() -> Result<()> {
             "vfs_backend": "linux-fuse3", "uring_available": false, "started_at": 0,
         });
         let server = std::thread::spawn(move || {
-            reply_json(listener.accept().unwrap().0, "GET /_host/who-else?project=p&path=a ", serde_json::json!({
-                "covered_lines": [name], "dirty_lines": [name], "tracks_writable_opens": tracks,
-            }));
+            reply_json(
+                listener.accept().unwrap().0,
+                "GET /_host/who-else?project=p&path=a ",
+                serde_json::json!({
+                    "covered_lines": [name], "dirty_lines": [name], "tracks_writable_opens": tracks,
+                }),
+            );
         });
         (state, server)
     };
@@ -128,15 +158,16 @@ fn who_else_requires_writable_open_tracking_for_coverage() -> Result<()> {
     let body = serde_json::json!({
         "covered_lines": ["live"], "dirty_lines": [], "lower_by_line": {"live": repo.line_head_trees(&line)?},
     });
-    for (tracks, write_dirty, expect_ok) in [
-        (None, None, false),
-        (Some(false), None, false),
-        (Some(false), Some(true), true),
-        (Some(true), None, true),
-    ] {
+    for (tracks, write_dirty, expect_ok) in
+        [(None, None, false), (Some(false), None, false), (Some(false), Some(true), true), (Some(true), None, true)]
+    {
         let mut req_body = body.clone();
-        if let Some(value) = tracks { req_body["tracks_writable_opens"] = value.into(); }
-        if let Some(value) = write_dirty { req_body["write_dirty_tracking"] = value.into(); }
+        if let Some(value) = tracks {
+            req_body["tracks_writable_opens"] = value.into();
+        }
+        if let Some(value) = write_dirty {
+            req_body["write_dirty_tracking"] = value.into();
+        }
         let server = control_reply(&repo, "GET /_host/who-else?path=a ", req_body)?;
         let live = host_try_who_else_verified(&repo, "a");
         server.join().unwrap();
@@ -157,7 +188,8 @@ fn who_else_requires_writable_open_tracking_for_coverage() -> Result<()> {
 fn legacy_native_checkpoint_requires_writable_open_tracking() -> Result<()> {
     let (repo, ctx, req) = setup()?;
     write_macos_fskit_manifest(&repo.home, &req, || Ok(()))?;
-    let server = control_reply(&repo, "GET /_host/fsmonitor?", serde_json::json!({"token":"layr:1:1", "paths":[], "dirty_paths":[]}))?;
+    let server =
+        control_reply(&repo, "GET /_host/fsmonitor?", serde_json::json!({"token":"layr:1:1", "paths":[], "dirty_paths":[]}))?;
     let result = cmd_vcs::execute_checkpoint_save(&ctx, None);
     server.join().unwrap();
     assert!(result.unwrap_err().to_string().contains("does not track files open for writing"));
@@ -190,10 +222,14 @@ fn stale_project_control_does_not_block_independent_native_lines() -> Result<()>
 fn crashed_linux_host_does_not_prevent_forced_close() -> Result<()> {
     let (repo, ctx, _) = setup()?;
     register_unmounted_line(&repo, "offline")?;
-    fs::write(repo.home.join("host.json"), serde_json::json!({
-        "pid": 1, "listen_addr": "127.0.0.1:0", "control_addr": "127.0.0.1:0",
-        "vfs_backend": "linux-fuse3", "uring_available": false, "started_at": 0,
-    }).to_string())?;
+    fs::write(
+        repo.home.join("host.json"),
+        serde_json::json!({
+            "pid": 1, "listen_addr": "127.0.0.1:0", "control_addr": "127.0.0.1:0",
+            "vfs_backend": "linux-fuse3", "uring_available": false, "started_at": 0,
+        })
+        .to_string(),
+    )?;
     assert!(load_host_state(&repo.home).is_some());
     assert!(cmd_vcs::close_line_checked(&ctx, &repo, "offline", false).is_err());
     cmd_vcs::close_line_checked(&ctx, &repo, "offline", true)?;
@@ -250,9 +286,15 @@ fn live_fork_and_remount_keep_policy_and_child_links() -> Result<()> {
     assert_eq!(req.write_policy.deny_write, ["blocked"]);
     assert!(write_macos_fskit_manifest(&repo.home, &req, || bail!("registration failed")).is_err());
     write_macos_fskit_manifest(&repo.home, &req, || Ok(()))?;
-    assert!(matches!(host_try_switch_base(&repo.home, "p", "child", 43, req.layer_heads.clone(), false, vec!["input".into()]), SwitchBaseStatus::Switched));
+    assert!(matches!(
+        host_try_switch_base(&repo.home, "p", "child", 43, req.layer_heads.clone(), false, vec!["input".into()]),
+        SwitchBaseStatus::Switched
+    ));
     let parent = volume.lookup(LAYR_VFS_LINES_DIR_INO, "child");
-    assert_eq!(unsafe { layr_vfs_unlink_v2(volume.0, parent, c"build".as_ptr(), 5, std::ptr::null_mut(), std::ptr::null_mut()) }, 0);
+    assert_eq!(
+        unsafe { layr_vfs_unlink_v2(volume.0, parent, c"build".as_ptr(), 5, std::ptr::null_mut(), std::ptr::null_mut()) },
+        0
+    );
     assert_eq!(volume.create("child", "build"), 0);
     drop(volume);
 

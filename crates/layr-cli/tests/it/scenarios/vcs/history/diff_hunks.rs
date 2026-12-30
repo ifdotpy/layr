@@ -51,8 +51,12 @@ fn diff_hunks_match_the_exact_input_across_cli_and_mcp() {
     assert_eq!(run(&["diff", "--stat", "a"]), "a | +2 -2\n");
     assert_eq!(run(&["diff", "--stat", "old"]), "old | +0 -1\n");
     for args in [
-        json!({"rev1":""}), json!({"rev1":"a"}), json!({"rev2":"@"}), json!({"rev1":"@","rev2":""}),
-        json!({"path":" "}), json!({"layer":""}),
+        json!({"rev1":""}),
+        json!({"rev1":"a"}),
+        json!({"rev2":"@"}),
+        json!({"rev1":"@","rev2":""}),
+        json!({"path":" "}),
+        json!({"layer":""}),
     ] {
         let reply = request(args);
         assert_eq!(reply["result"]["isError"], true, "{reply}");
@@ -82,8 +86,13 @@ fn diff_hunks_match_the_exact_input_across_cli_and_mcp() {
 
     // Git's single-revision diff sees disk edits beyond the staged copy.
     let git = |args: &[&str]| {
-        let out = Command::new("git").current_dir(&root).args(args)
-            .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", home.join("empty.gitconfig")).output().unwrap();
+        let out = Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", home.join("empty.gitconfig"))
+            .output()
+            .unwrap();
         assert!(out.status.success(), "{out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
@@ -127,10 +136,13 @@ fn diff_hunks_match_the_exact_input_across_cli_and_mcp() {
     assert_eq!(run(&["diff", "--layer", "main", "--compact", "--", ".env"]), "");
     assert!(run(&["diff", "--layer", "private"]).contains("SECRET"));
     assert_eq!(mcp(json!({"rev1":"@^","path":".env"})), "");
-    for i in 0..21 { fs::write(root.join(format!("extra{i}")), "added").unwrap(); }
+    for i in 0..21 {
+        fs::write(root.join(format!("extra{i}")), "added").unwrap();
+    }
     assert_eq!(mcp(json!({})), run(&["diff", "--full"]));
     assert!(mcp(json!({"compact":true})).starts_with("hunk "));
-    #[cfg(unix)] {
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(root.join("bin"), fs::Permissions::from_mode(0o755)).unwrap();
         let mode = run(&["diff", "--full", "--", "bin"]);
@@ -141,7 +153,8 @@ fn diff_hunks_match_the_exact_input_across_cli_and_mcp() {
         let change = run(&["diff", "--full", "--", "a"]);
         assert!(change.contains("# mode 100644 -> 100755") && change.contains("+new"));
     }
-    #[cfg(unix)] {
+    #[cfg(unix)]
+    {
         std::os::unix::fs::symlink("missing", root.join("dangling")).unwrap();
         run(&["snap", "-m", "keep symlink", "--", "dangling"]);
         assert_eq!(run(&["diff", "dangling"]), "");

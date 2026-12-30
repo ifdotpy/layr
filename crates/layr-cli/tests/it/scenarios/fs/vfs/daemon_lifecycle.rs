@@ -100,7 +100,9 @@ fn restart_verifies_ownership_and_reports_the_running_version() -> Result<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn land_respects_exact_write_policy() -> Result<()> {
-    if !layr_testkit::Backend::Fuse.require_or_skip() { return Ok(()); }
+    if !layr_testkit::Backend::Fuse.require_or_skip() {
+        return Ok(());
+    }
     let mut host = Host::new()?;
     let lines = layr_core::Repo::init(&host.home, "demo")?.project_dir.join("lines");
     fs::write(lines.join("main/saved"), "lower")?;
@@ -265,16 +267,25 @@ fn live_restart_keeps_open_files_and_routes_new_mounts_to_the_successor() -> Res
     fs::write(&path, &bytes)?;
     let now = host.ok(&["daemon", "status"])?;
     assert_eq!(now["state"], state);
-    assert_eq!(now["recovery"], serde_json::json!({
-        "demo/old": "historical", "demo/fresh": "restart_risk", "demo/removed": "historical",
-        "projects": "startup", "peer": "startup", "demo": "startup",
-    }));
+    assert_eq!(
+        now["recovery"],
+        serde_json::json!({
+            "demo/old": "historical", "demo/fresh": "restart_risk", "demo/removed": "historical",
+            "projects": "startup", "peer": "startup", "demo": "startup",
+        })
+    );
     assert_eq!(fs::read(&path)?, bytes);
     fs::write(&meta, policy)?;
     let id = repo.get_line("fresh")?.unwrap().storage_id;
-    repo.db.write(|tx| { tx.execute("UPDATE lines SET storage_id=NULL WHERE name='fresh'", [])?; Ok(()) })?;
+    repo.db.write(|tx| {
+        tx.execute("UPDATE lines SET storage_id=NULL WHERE name='fresh'", [])?;
+        Ok(())
+    })?;
     assert_eq!(host.ok(&["daemon", "status"])?["recovery"]["demo/fresh"], "restart_risk");
-    repo.db.write(|tx| { tx.execute("UPDATE lines SET storage_id=?1 WHERE name='fresh'", [id])?; Ok(()) })?;
+    repo.db.write(|tx| {
+        tx.execute("UPDATE lines SET storage_id=?1 WHERE name='fresh'", [id])?;
+        Ok(())
+    })?;
     state["pid"] = serde_json::json!(0);
     fs::write(&path, serde_json::to_vec(&state)?)?;
     let partial = host.ok(&["daemon", "status"])?;
@@ -411,10 +422,7 @@ fn restart_racing_predecessor_exit_preserves_both_generations() -> Result<()> {
     }
     for line in ["old", "fresh"] {
         assert_eq!(fs::read_to_string(lines.join(line).join("draft"))?, line);
-        assert_eq!(
-            fs::write(lines.join(line).join("sealed"), b"denied").unwrap_err().raw_os_error(),
-            Some(libc::EROFS)
-        );
+        assert_eq!(fs::write(lines.join(line).join("sealed"), b"denied").unwrap_err().raw_os_error(), Some(libc::EROFS));
     }
     host.stop()?;
     assert!(!host.home.join("host.json").exists());

@@ -9,9 +9,7 @@
 
 use crate::chunk_cache::{ChunkCache, ChunkCacheKey, DEFAULT_CHUNK_CACHE_BYTES};
 use crate::types::{VfsError, VfsResult};
-use layr_objects::{
-    decode_git_tree, EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, TreeEntry,
-};
+use layr_objects::{EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, TreeEntry, decode_git_tree};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -24,11 +22,7 @@ const MAX_PREFETCH_PENDING: usize = 512;
 pub enum LowerTreeRef {
     Git(GitOid),
     Plain(ObjectId),
-    Encrypted {
-        id: ObjectId,
-        layer_name: String,
-        key: LayerKey,
-    },
+    Encrypted { id: ObjectId, layer_name: String, key: LayerKey },
 }
 
 /// Cache key for `TreeCache`.
@@ -39,11 +33,7 @@ pub enum LowerTreeRef {
 pub enum TreeKey {
     Git(GitOid),
     Plain(ObjectId),
-    Encrypted {
-        id: ObjectId,
-        layer_name: String,
-        key_hash: [u8; 32],
-    },
+    Encrypted { id: ObjectId, layer_name: String, key_hash: [u8; 32] },
 }
 
 impl LowerTreeRef {
@@ -51,11 +41,9 @@ impl LowerTreeRef {
         match self {
             Self::Git(oid) => TreeKey::Git(*oid),
             Self::Plain(id) => TreeKey::Plain(*id),
-            Self::Encrypted { id, layer_name, key } => TreeKey::Encrypted {
-                id: *id,
-                layer_name: layer_name.clone(),
-                key_hash: *blake3::hash(&key.0).as_bytes(),
-            },
+            Self::Encrypted { id, layer_name, key } => {
+                TreeKey::Encrypted { id: *id, layer_name: layer_name.clone(), key_hash: *blake3::hash(&key.0).as_bytes() }
+            }
         }
     }
 }
@@ -84,9 +72,7 @@ pub struct TreeCache {
 
 impl std::fmt::Debug for TreeCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TreeCache")
-            .field("stats", &self.stats())
-            .finish()
+        f.debug_struct("TreeCache").field("stats", &self.stats()).finish()
     }
 }
 
@@ -153,20 +139,34 @@ impl TreeCache {
     }
 
     fn expand_flat_layr_tree(
-        tree: Tree, root_id: ObjectId, enc: Option<(&String, &layr_objects::LayerKey)>,
+        tree: Tree,
+        root_id: ObjectId,
+        enc: Option<(&String, &layr_objects::LayerKey)>,
     ) -> (Tree, Vec<(TreeKey, Arc<Tree>)>) {
-        if !tree.entries.keys().any(|k| k.contains('/')) { return (tree, Vec::new()); }
+        if !tree.entries.keys().any(|k| k.contains('/')) {
+            return (tree, Vec::new());
+        }
         let dir_id = |rel: &str| ObjectId::hash_tagged(b"layr-vdir", format!("{root_id}:{rel}").as_bytes());
         let mut dirs: BTreeMap<String, BTreeMap<String, TreeEntry>> = BTreeMap::from([(String::new(), BTreeMap::new())]);
         for (full, mut te) in tree.entries {
             let parts: Vec<&str> = full.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
-            let Some((&leaf, parents)) = parts.split_last() else { continue; };
+            let Some((&leaf, parents)) = parts.split_last() else {
+                continue;
+            };
             let mut prefix = String::new();
             for seg in parents {
                 let child_rel = if prefix.is_empty() { (*seg).to_string() } else { format!("{prefix}/{seg}") };
                 dirs.entry(prefix.clone()).or_default().entry((*seg).to_string()).or_insert_with(|| TreeEntry {
-                    name: (*seg).to_string(), kind: EntryKind::Dir, mode: 0o755, size: 0, mtime: te.mtime, mtime_nsec: 0, epoch_mtime: false,
-                    git_oid: None, object_id: Some(dir_id(&child_rel)), symlink_target: None,
+                    name: (*seg).to_string(),
+                    kind: EntryKind::Dir,
+                    mode: 0o755,
+                    size: 0,
+                    mtime: te.mtime,
+                    mtime_nsec: 0,
+                    epoch_mtime: false,
+                    git_oid: None,
+                    object_id: Some(dir_id(&child_rel)),
+                    symlink_target: None,
                 });
                 dirs.entry(child_rel.clone()).or_default();
                 prefix = child_rel;
@@ -175,14 +175,17 @@ impl TreeCache {
             dirs.entry(prefix).or_default().insert(leaf.to_string(), te);
         }
         let root_entries = dirs.remove("").unwrap_or_default();
-        let subtrees = dirs.into_iter().map(|(rel, entries)| {
-            let id = dir_id(&rel);
-            let sub_ref = match enc {
-                Some((layer_name, key)) => LowerTreeRef::Encrypted { id, layer_name: layer_name.clone(), key: key.clone() },
-                None => LowerTreeRef::Plain(id),
-            };
-            (sub_ref.cache_key(), Arc::new(Tree { entries }))
-        }).collect();
+        let subtrees = dirs
+            .into_iter()
+            .map(|(rel, entries)| {
+                let id = dir_id(&rel);
+                let sub_ref = match enc {
+                    Some((layer_name, key)) => LowerTreeRef::Encrypted { id, layer_name: layer_name.clone(), key: key.clone() },
+                    None => LowerTreeRef::Plain(id),
+                };
+                (sub_ref.cache_key(), Arc::new(Tree { entries }))
+            })
+            .collect();
         (Tree { entries: root_entries }, subtrees)
     }
 
@@ -206,7 +209,9 @@ impl TreeCache {
                     // Git trees don't store blob sizes; resolved lazily via `git_blob_size`.
                     // Submodule gitlinks (`0o160000`) point to commits, not trees: expose as empty dir.
                     size: 0,
-                    mtime: 0, mtime_nsec: 0, epoch_mtime: false,
+                    mtime: 0,
+                    mtime_nsec: 0,
+                    epoch_mtime: false,
                     git_oid: (ge.mode != 0o160000).then_some(ge.oid),
                     object_id: None,
                     symlink_target: None,
@@ -228,14 +233,20 @@ impl TreeCache {
 
     /// Warm `git_blob_sizes` in parallel for uncached OIDs in a directory listing.
     pub fn warm_git_blob_sizes(&self, pool: &ObjectPool, oids: &[GitOid]) {
-        if oids.len() < 8 { return; }
+        if oids.len() < 8 {
+            return;
+        }
         let missing: Vec<GitOid> = {
             let sizes = self.git_blob_sizes.read().unwrap();
             oids.iter().copied().filter(|oid| !sizes.contains_key(oid)).collect()
         };
-        if missing.len() < 8 { return; }
+        if missing.len() < 8 {
+            return;
+        }
         let resolved = pool.git_object_sizes_batch(&missing);
-        if resolved.is_empty() { return; }
+        if resolved.is_empty() {
+            return;
+        }
         let mut sizes = self.git_blob_sizes.write().unwrap();
         for (oid, sz) in resolved {
             sizes.entry(oid).or_insert(sz);
@@ -245,10 +256,14 @@ impl TreeCache {
     /// Non-blocking sibling blob read-ahead into `ChunkCache` when a directory sees its first cold read.
     /// Globally bounded (`MAX_PREFETCH_IN_FLIGHT` batches, `MAX_PREFETCH_PENDING` OIDs) and deduplicated.
     pub fn prefetch_local_git_blobs(&self, pool: &ObjectPool, oids: Vec<GitOid>) {
-        if !self.chunk_cache.is_enabled() { return; }
+        if !self.chunk_cache.is_enabled() {
+            return;
+        }
         let mut cur = self.prefetch_in_flight.load(Ordering::Acquire);
         loop {
-            if cur >= MAX_PREFETCH_IN_FLIGHT { return; }
+            if cur >= MAX_PREFETCH_IN_FLIGHT {
+                return;
+            }
             match self.prefetch_in_flight.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => break,
                 Err(actual) => cur = actual,
@@ -258,7 +273,9 @@ impl TreeCache {
             let mut pending = self.prefetch_pending.lock().unwrap_or_else(|e| e.into_inner());
             let mut out = Vec::new();
             for oid in oids {
-                if out.len() >= 64 || pending.len() >= MAX_PREFETCH_PENDING { break; }
+                if out.len() >= 64 || pending.len() >= MAX_PREFETCH_PENDING {
+                    break;
+                }
                 if !self.chunk_cache.contains_key(&ChunkCacheKey::Git(oid)) && pending.insert(oid) {
                     out.push(oid);
                 }
@@ -277,7 +294,9 @@ impl TreeCache {
         impl Drop for PrefetchGuard {
             fn drop(&mut self) {
                 let mut g = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-                for oid in &self.oids { g.remove(oid); }
+                for oid in &self.oids {
+                    g.remove(oid);
+                }
                 self.in_flight.fetch_sub(1, Ordering::AcqRel);
             }
         }
@@ -311,13 +330,8 @@ impl TreeCache {
     }
 
     /// Read a plain Layr blob via [`ChunkCache`] (zero-copy `Arc<Vec<u8>>` on hit).
-    pub fn read_plain_blob_cached(
-        &self,
-        pool: &ObjectPool,
-        id: &ObjectId,
-    ) -> VfsResult<Arc<Vec<u8>>> {
-        self.chunk_cache
-            .get_or_load(ChunkCacheKey::Blob(*id), || Ok(pool.get_blob(id)?))
+    pub fn read_plain_blob_cached(&self, pool: &ObjectPool, id: &ObjectId) -> VfsResult<Arc<Vec<u8>>> {
+        self.chunk_cache.get_or_load(ChunkCacheKey::Blob(*id), || Ok(pool.get_blob(id)?))
     }
 
     /// Read and AEAD-decrypt a private layer blob via [`ChunkCache`] (keyed by full `LayerKey` hash).
@@ -355,7 +369,7 @@ fn git_object_of_kind(pool: &ObjectPool, oid: &GitOid, want: GitObjKind) -> VfsR
 mod cost_contract_tests {
     use super::*;
     use layr_objects::cost::{self, Cost};
-    use layr_objects::{encode_git_tree, GitTreeEntry};
+    use layr_objects::{GitTreeEntry, encode_git_tree};
 
     #[test]
     fn tree_cache_hits_and_misses_cost_contract() {
@@ -367,11 +381,7 @@ mod cost_contract_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let pool = ObjectPool::open(&dir).unwrap();
         let blob_oid = pool.put_git_object(GitObjKind::Blob, b"hello").unwrap();
-        let tree_raw = encode_git_tree(&[GitTreeEntry {
-            mode: 0o100644,
-            name: "a.txt".into(),
-            oid: blob_oid,
-        }]);
+        let tree_raw = encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "a.txt".into(), oid: blob_oid }]);
         let tree_oid = pool.put_git_object(GitObjKind::Tree, &tree_raw).unwrap();
 
         cost::enable();
@@ -419,8 +429,12 @@ mod cost_contract_tests {
         let cache = Arc::new(TreeCache::new());
         cache.git_blob_sizes.write().unwrap().insert(blob_oid, 2);
         let cfg = LineConfig::new(
-            "main", &line_dir, pool.clone(), cache.clone(),
-            vec![LayerSpec::git("main", tree_oid, 1_700_000_000)], 1_700_000_000,
+            "main",
+            &line_dir,
+            pool.clone(),
+            cache.clone(),
+            vec![LayerSpec::git("main", tree_oid, 1_700_000_000)],
+            1_700_000_000,
         );
         let vfs = LineVfs::open(cfg).unwrap();
         let attr = vfs.lookup(ROOT_INO, "a.txt").unwrap();
@@ -448,13 +462,22 @@ mod cost_contract_tests {
             c2.git_blob_sizes.write().unwrap().insert(b_oid, 2);
             let ldir = dir.join(format!("race-{round}"));
             std::fs::create_dir_all(&ldir).unwrap();
-            let v = Arc::new(LineVfs::open(LineConfig::new(
-                "main", &ldir, pool.clone(), c2,
-                vec![LayerSpec::git("main", t_oid, 1_700_000_000)], 1_700_000_000,
-            )).unwrap());
+            let v = Arc::new(
+                LineVfs::open(LineConfig::new(
+                    "main",
+                    &ldir,
+                    pool.clone(),
+                    c2,
+                    vec![LayerSpec::git("main", t_oid, 1_700_000_000)],
+                    1_700_000_000,
+                ))
+                .unwrap(),
+            );
             let a = v.lookup(ROOT_INO, "r.txt").unwrap();
             let vr = v.clone();
-            let reader = std::thread::spawn(move || { let _ = vr.read(a.ino, 0, 32); });
+            let reader = std::thread::spawn(move || {
+                let _ = vr.read(a.ino, 0, 32);
+            });
             v.write_with_attr(a.ino, 5, b"-extended").unwrap();
             reader.join().unwrap();
             assert_eq!(v.getattr(a.ino).unwrap().size, 14);

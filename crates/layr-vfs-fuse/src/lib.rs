@@ -47,14 +47,7 @@ pub struct FuseMountConfig {
 impl Default for FuseMountConfig {
     fn default() -> Self {
         let (uid, gid) = current_uid_gid();
-        Self {
-            mount_point: PathBuf::new(),
-            allow_other: false,
-            use_uring: true,
-            uid,
-            gid,
-            attr_ttl_secs: DEFAULT_ATTR_TTL_SECS,
-        }
+        Self { mount_point: PathBuf::new(), allow_other: false, use_uring: true, uid, gid, attr_ttl_secs: DEFAULT_ATTR_TTL_SECS }
     }
 }
 
@@ -62,10 +55,7 @@ impl FuseMountConfig {
     /// Create a [`FuseMountConfig`] for `mount_point` with ADR-0005 defaults
     /// (`use_uring = true`, `attr_ttl_secs = 3600`, current effective UID/GID).
     pub fn new(mount_point: impl AsRef<Path>) -> Self {
-        Self {
-            mount_point: mount_point.as_ref().to_path_buf(),
-            ..Self::default()
-        }
+        Self { mount_point: mount_point.as_ref().to_path_buf(), ..Self::default() }
     }
 }
 
@@ -101,16 +91,12 @@ mod tests {
         // Commented-out directive
         assert!(!parse_fuse_conf_allow_other("#user_allow_other\n"));
         assert!(!parse_fuse_conf_allow_other("  # user_allow_other\n"));
-        assert!(!parse_fuse_conf_allow_other(
-            "# Set the maximum number of FUSE mounts\n#mount_max = 1000\n#user_allow_other\n"
-        ));
+        assert!(!parse_fuse_conf_allow_other("# Set the maximum number of FUSE mounts\n#mount_max = 1000\n#user_allow_other\n"));
 
         // Uncommented directive (plain, with surrounding whitespace, and CRLF)
         assert!(parse_fuse_conf_allow_other("user_allow_other\n"));
         assert!(parse_fuse_conf_allow_other("  \t user_allow_other  \r\n"));
-        assert!(parse_fuse_conf_allow_other(
-            "mount_max = 1000\nuser_allow_other\n"
-        ));
+        assert!(parse_fuse_conf_allow_other("mount_max = 1000\nuser_allow_other\n"));
 
         // Inline comment
         assert!(parse_fuse_conf_allow_other("user_allow_other # ok\n"));
@@ -165,11 +151,7 @@ mod tests {
         use layr_objects::ObjectPool;
         use layr_vfs_core::{LineConfig, LineVfs};
 
-        let dir = std::env::temp_dir().join(format!(
-            "layr-vfs-fuse-stub-{}-{}",
-            std::process::id(),
-            rand::random::<u32>()
-        ));
+        let dir = std::env::temp_dir().join(format!("layr-vfs-fuse-stub-{}-{}", std::process::id(), rand::random::<u32>()));
         std::fs::create_dir_all(&dir).unwrap();
 
         let pool = ObjectPool::open(dir.join("objects")).unwrap();
@@ -188,41 +170,22 @@ mod tests {
 
         assert!(!fuse_uring_available());
 
-        let err = hub
-            .mount_line("stub-line", vfs, FuseMountConfig::new(dir.join("mnt")))
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("Unsupported on this OS"),
-            "unexpected error: {err}"
-        );
+        let err = hub.mount_line("stub-line", vfs, FuseMountConfig::new(dir.join("mnt"))).unwrap_err();
+        assert!(err.to_string().contains("Unsupported on this OS"), "unexpected error: {err}");
 
         let err = hub.unmount_line("stub-line").unwrap_err();
-        assert!(
-            err.to_string().contains("Unsupported on this OS"),
-            "unexpected error: {err}"
-        );
+        assert!(err.to_string().contains("Unsupported on this OS"), "unexpected error: {err}");
         let err = hub.unmount_line_checked("stub-line", None).unwrap_err();
         assert!(err.to_string().contains("Unsupported on this OS"), "unexpected error: {err}");
 
         let err = hub.fsmonitor_query_v2("stub-line", "layr:0").unwrap_err();
-        assert!(
-            err.to_string().contains("Unsupported on this OS"),
-            "unexpected error: {err}"
-        );
+        assert!(err.to_string().contains("Unsupported on this OS"), "unexpected error: {err}");
 
         let err = hub.rollback_line("stub-line", 0).unwrap_err();
-        assert!(
-            err.to_string().contains("Unsupported on this OS"),
-            "unexpected error: {err}"
-        );
+        assert!(err.to_string().contains("Unsupported on this OS"), "unexpected error: {err}");
 
-        let err = hub
-            .switch_base_line("stub-line", Vec::new(), None, true, &[])
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("Unsupported on this OS"),
-            "unexpected error: {err}"
-        );
+        let err = hub.switch_base_line("stub-line", Vec::new(), None, true, &[]).unwrap_err();
+        assert!(err.to_string().contains("Unsupported on this OS"), "unexpected error: {err}");
 
         hub.unmount_all().unwrap();
         let _ = std::fs::remove_dir_all(&dir);

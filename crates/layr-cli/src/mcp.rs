@@ -6,12 +6,12 @@
 use crate::cmd_surface;
 use crate::cmd_vcs;
 use crate::context::CliCtx;
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use layr_cache::{ActionCache, CacheManager};
-use layr_collab::{get_change, list_attachments, list_changes, ChangeStatus};
+use layr_collab::{ChangeStatus, get_change, list_attachments, list_changes};
 use layr_core::CommitOptions;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -110,7 +110,10 @@ fn non_empty(s: Option<String>) -> Option<String> {
 }
 
 fn require_explicit_cwd_in_line(cwd_override: Option<&str>, req_ctx: &CliCtx) -> Result<()> {
-    if let Some(raw) = cwd_override && !raw.trim().is_empty() && req_ctx.line.is_none() {
+    if let Some(raw) = cwd_override
+        && !raw.trim().is_empty()
+        && req_ctx.line.is_none()
+    {
         anyhow::bail!("requested cwd '{raw}' is not inside an active Layr workspace line");
     }
     Ok(())
@@ -143,21 +146,27 @@ impl std::fmt::Display for InvalidParamsError {
 impl std::error::Error for InvalidParamsError {}
 
 fn de_args<T: for<'de> Deserialize<'de>>(args: &Value) -> Result<T> {
-    T::deserialize(args)
-        .map_err(|e| anyhow::Error::new(InvalidParamsError(format!("invalid parameters: {e}"))))
+    T::deserialize(args).map_err(|e| anyhow::Error::new(InvalidParamsError(format!("invalid parameters: {e}"))))
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct StatusArgs { path: Option<String>, all_overlaps: bool }
+struct StatusArgs {
+    path: Option<String>,
+    all_overlaps: bool,
+}
 
 #[derive(Deserialize)]
 struct WhyArgs {
     path: String,
-    #[serde(default)] rev: Option<String>,
-    #[serde(default)] layer: Option<String>,
-    #[serde(default)] start_line: Option<usize>,
-    #[serde(default)] end_line: Option<usize>,
+    #[serde(default)]
+    rev: Option<String>,
+    #[serde(default)]
+    layer: Option<String>,
+    #[serde(default)]
+    start_line: Option<usize>,
+    #[serde(default)]
+    end_line: Option<usize>,
 }
 
 #[derive(Default, Deserialize)]
@@ -174,7 +183,10 @@ struct ShowArgs {
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct ReviewArgs { id: Option<String>, status: Option<String> }
+struct ReviewArgs {
+    id: Option<String>,
+    status: Option<String>,
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -252,8 +264,9 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
         }
     }
     // Older MCP clients send null for omitted optional booleans and mounts.
-    fields.retain(|key, value| !value.is_null() || !(key == "mount" ||
-        tool["inputSchema"]["properties"][key]["type"] == "boolean"));
+    fields.retain(|key, value| {
+        !value.is_null() || !(key == "mount" || tool["inputSchema"]["properties"][key]["type"] == "boolean")
+    });
     let args = &arguments;
     let cwd_override = match args.get("cwd") {
         None | Some(Value::Null) => None,
@@ -294,16 +307,25 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                 } else {
                     let rep = cmd_vcs::query_blame_at(&req_ctx, rev.as_deref(), &a.path, layer.as_deref(), range)?;
                     let mut commits = serde_json::Map::new();
-                    let lines: Vec<Value> = rep.rows.into_iter().map(|r| {
-                        let short = if r.oid == "unknown" { r.oid.clone() } else { layr_core::short_oid(&r.oid).to_string() };
-                        let key = if commits.get(&short).is_some_and(|v| v["oid"] != r.oid) { r.oid.clone() } else { short };
-                        commits.entry(key.clone()).or_insert_with(|| json!({ "oid": r.oid, "author": r.author }));
-                        let mut row = json!({ "line": r.line, "oid": key, "text": r.text });
-                        if r.unresolved { row["unresolved"] = Value::Bool(true); }
-                        row
-                    }).collect();
-                    let mut out = json!({ "oid": rep.oid, "layer": rep.layer, "path": rep.path, "commits": commits, "lines": lines });
-                    if let Some(reason) = rep.truncated_reason { out["truncated_reason"] = Value::String(reason); }
+                    let lines: Vec<Value> = rep
+                        .rows
+                        .into_iter()
+                        .map(|r| {
+                            let short = if r.oid == "unknown" { r.oid.clone() } else { layr_core::short_oid(&r.oid).to_string() };
+                            let key = if commits.get(&short).is_some_and(|v| v["oid"] != r.oid) { r.oid.clone() } else { short };
+                            commits.entry(key.clone()).or_insert_with(|| json!({ "oid": r.oid, "author": r.author }));
+                            let mut row = json!({ "line": r.line, "oid": key, "text": r.text });
+                            if r.unresolved {
+                                row["unresolved"] = Value::Bool(true);
+                            }
+                            row
+                        })
+                        .collect();
+                    let mut out =
+                        json!({ "oid": rep.oid, "layer": rep.layer, "path": rep.path, "commits": commits, "lines": lines });
+                    if let Some(reason) = rep.truncated_reason {
+                        out["truncated_reason"] = Value::String(reason);
+                    }
                     Ok(serde_json::to_string(&out)?)
                 }
             }
@@ -412,21 +434,25 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                 let a: cmd_surface::ForkOptions = de_args(args)?;
                 a.validate()?;
                 if a.pod_id.is_some() || a.restores_crash() {
-                    anyhow::bail!("layr_fork creates local workspaces only; run `layr fork --pod-id` or `layr fork --from crash:<id>` in a shell");
+                    anyhow::bail!(
+                        "layr_fork creates local workspaces only; run `layr fork --pod-id` or `layr fork --from crash:<id>` in a shell"
+                    );
                 }
                 let repo = req_ctx.open_repo()?;
                 if a.lists() {
                     let lines: Vec<Value> = repo
                         .line_summaries()?
                         .into_iter()
-                        .map(|l| json!({
-                            "name": l.name,
-                            "head": l.layer_heads.get("main").map(|h| layr_core::short_oid(h)),
-                            "mount_kind": l.mount_kind,
-                            "dirty_count": l.dirty_paths.len(),
-                            "unlanded_count": l.unlanded_paths.len(),
-                            "path": l.path,
-                        }))
+                        .map(|l| {
+                            json!({
+                                "name": l.name,
+                                "head": l.layer_heads.get("main").map(|h| layr_core::short_oid(h)),
+                                "mount_kind": l.mount_kind,
+                                "dirty_count": l.dirty_paths.len(),
+                                "unlanded_count": l.unlanded_paths.len(),
+                                "path": l.path,
+                            })
+                        })
                         .collect();
                     return Ok(serde_json::to_string(&lines)?);
                 }
@@ -436,7 +462,9 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                 let mut summary = json!({
                     "name": line.name, "path": line.path, "mount_kind": line.mount_kind, "layer_heads": line.layer_heads,
                 });
-                if !created.caches.is_empty() { summary["caches"] = json!(created.caches); }
+                if !created.caches.is_empty() {
+                    summary["caches"] = json!(created.caches);
+                }
                 Ok(serde_json::to_string(&summary)?)
             }
             "layr_snap" => {
@@ -445,19 +473,36 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                 let repo = req_ctx.open_repo()?;
                 let line = req_ctx.active_line();
                 if let Some(artifact) = non_empty(a.artifact) {
-                    if a.amend { anyhow::bail!("cannot combine `amend` with `artifact`"); }
+                    if a.amend {
+                        anyhow::bail!("cannot combine `amend` with `artifact`");
+                    }
                     let line_rec = repo.require_line(&line)?;
                     let head = line_rec.layer_heads.get("main").ok_or_else(|| anyhow!("line '{line}' has no commits"))?;
                     let cfg = repo.load_effective_config(Some(std::path::Path::new(&line_rec.path)))?;
-                    let decl = cfg.caches.get(&artifact).ok_or_else(|| anyhow!("cache '{artifact}' not declared in layr.toml"))?;
+                    let decl =
+                        cfg.caches.get(&artifact).ok_or_else(|| anyhow!("cache '{artifact}' not declared in layr.toml"))?;
                     let root = std::path::Path::new(&line_rec.path);
                     crate::cmd_collab::check_cache_source(&repo, root, Some(&line), &cfg, Some(&artifact))?;
                     let platform = layr_cache::PlatformKey::for_workspace(&decl.adapter, root);
                     let dir = CacheManager::declared_dir(&repo, root, Some(&line), &artifact, decl)?;
-                    return Ok(match CacheManager::save_declared(&repo, root, &dir, true, head, &artifact, decl, &platform, &mut Default::default())? {
-                        layr_cache::SaveOutcome::Published(entry) => serde_json::to_string(&entry)?,
-                        layr_cache::SaveOutcome::Skipped(skip) => serde_json::to_string(&serde_json::json!({ "skipped": skip }))?,
-                    });
+                    return Ok(
+                        match CacheManager::save_declared(
+                            &repo,
+                            root,
+                            &dir,
+                            true,
+                            head,
+                            &artifact,
+                            decl,
+                            &platform,
+                            &mut Default::default(),
+                        )? {
+                            layr_cache::SaveOutcome::Published(entry) => serde_json::to_string(&entry)?,
+                            layr_cache::SaveOutcome::Skipped(skip) => {
+                                serde_json::to_string(&serde_json::json!({ "skipped": skip }))?
+                            }
+                        },
+                    );
                 }
                 if a.amend && a.message.as_deref().is_some_and(|m| m.trim().is_empty()) {
                     anyhow::bail!("commit message cannot be empty");
@@ -479,7 +524,9 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                     }
                 }
                 if a.checkpoint {
-                    if a.amend { anyhow::bail!("cannot combine `amend` with `checkpoint`"); }
+                    if a.amend {
+                        anyhow::bail!("cannot combine `amend` with `checkpoint`");
+                    }
                     return Ok(serde_json::to_string(&cmd_vcs::execute_checkpoint_save(&req_ctx, message)?)?);
                 }
                 let msg = match message {
@@ -535,7 +582,13 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
             "layr_land" => {
                 require_explicit_cwd_in_line(cwd_override, &req_ctx)?;
                 let a: LandArgs = de_args(args)?;
-                let extra = cmd_vcs::LandExtra { preview: a.preview, message: non_empty(a.message), rebase: a.rebase, close: a.close, allow_conflicts: false };
+                let extra = cmd_vcs::LandExtra {
+                    preview: a.preview,
+                    message: non_empty(a.message),
+                    rebase: a.rebase,
+                    close: a.close,
+                    allow_conflicts: false,
+                };
                 match cmd_vcs::execute_land(&req_ctx, non_empty(a.rev), a.queue, non_empty(a.target), None, a.expect, extra)? {
                     cmd_vcs::LandOutcome::Preview(report, _) => Ok(report.to_string()),
                     cmd_vcs::LandOutcome::Queued(ch) => Ok(serde_json::to_string(&ch)?),
@@ -578,22 +631,14 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
     }
 }
 
-fn slice_text_lines(
-    text: &str,
-    range: Option<(usize, usize)>,
-    max_bytes: usize,
-) -> (String, usize, bool) {
+fn slice_text_lines(text: &str, range: Option<(usize, usize)>, max_bytes: usize) -> (String, usize, bool) {
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
     let slice = match range {
         Some((s, e)) => {
             let start = s.saturating_sub(1).min(total);
             let end = e.min(total);
-            if start >= end {
-                String::new()
-            } else {
-                lines[start..end].join("\n")
-            }
+            if start >= end { String::new() } else { lines[start..end].join("\n") }
         }
         None => text.to_string(),
     };
@@ -605,7 +650,9 @@ fn slice_text_lines(
 }
 
 impl JsonRpcResp {
-    fn ok(id: Option<Value>, result: Value) -> Self { Self { jsonrpc: "2.0", id, result: Some(result), error: None } }
+    fn ok(id: Option<Value>, result: Value) -> Self {
+        Self { jsonrpc: "2.0", id, result: Some(result), error: None }
+    }
     fn err(id: Option<Value>, code: i32, message: impl Into<String>) -> Self {
         Self { jsonrpc: "2.0", id, result: None, error: Some(json!({ "code": code, "message": message.into() })) }
     }
@@ -613,7 +660,9 @@ impl JsonRpcResp {
 
 pub fn handle_mcp_line(ctx: &CliCtx, raw_line: &str) -> Option<String> {
     let trimmed = raw_line.trim();
-    if trimmed.is_empty() { return None; }
+    if trimmed.is_empty() {
+        return None;
+    }
     let mut req: JsonRpcReq = match serde_json::from_str(trimmed) {
         Ok(r) => r,
         Err(e) => return serde_json::to_string(&JsonRpcResp::err(None, -32700, format!("parse error: {e}"))).ok(),
@@ -622,24 +671,33 @@ pub fn handle_mcp_line(ctx: &CliCtx, raw_line: &str) -> Option<String> {
     req.id.as_ref()?;
 
     let resp = match req.method.as_str() {
-        "initialize" => JsonRpcResp::ok(req.id, json!({
-            "protocolVersion": MCP_PROTOCOL_VERSION,
-            "capabilities": { "tools": { "listChanged": false } },
-            "serverInfo": { "name": "layr", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": MCP_INSTRUCTIONS,
-        })),
+        "initialize" => JsonRpcResp::ok(
+            req.id,
+            json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": { "tools": { "listChanged": false } },
+                "serverInfo": { "name": "layr", "version": env!("CARGO_PKG_VERSION") },
+                "instructions": MCP_INSTRUCTIONS,
+            }),
+        ),
         "ping" => JsonRpcResp::ok(req.id, json!({})),
         "tools/list" => JsonRpcResp::ok(req.id, TOOLS.clone()),
         "tools/call" => {
             let arguments = req.params.get_mut("arguments").map(Value::take).unwrap_or_else(|| json!({}));
             let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
             match dispatch_in_process(ctx, name, arguments) {
-                InProcessDispatch::Handled(Ok(output)) => JsonRpcResp::ok(req.id, json!({
-                    "content": [{ "type": "text", "text": output }], "isError": false,
-                })),
-                InProcessDispatch::Handled(Err(e)) => JsonRpcResp::ok(req.id, json!({
-                    "content": [{ "type": "text", "text": e.to_string() }], "isError": true,
-                })),
+                InProcessDispatch::Handled(Ok(output)) => JsonRpcResp::ok(
+                    req.id,
+                    json!({
+                        "content": [{ "type": "text", "text": output }], "isError": false,
+                    }),
+                ),
+                InProcessDispatch::Handled(Err(e)) => JsonRpcResp::ok(
+                    req.id,
+                    json!({
+                        "content": [{ "type": "text", "text": e.to_string() }], "isError": true,
+                    }),
+                ),
                 InProcessDispatch::InvalidParams(msg) => JsonRpcResp::err(req.id, -32602, msg),
             }
         }
@@ -662,7 +720,6 @@ pub fn cmd_mcp_serve(ctx: &CliCtx) -> Result<()> {
     }
     Ok(())
 }
-
 
 #[cfg(test)]
 #[path = "mcp_tests.rs"]

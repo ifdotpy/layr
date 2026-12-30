@@ -24,23 +24,37 @@ impl Lines {
         let host = Host::for_backend(&sb, backend);
         let lines = Self { _host: host, sb };
         lines.run(None, &["new", "app"]);
-        for (path, body) in [("x", "x\n"), ("y", "y\n"), ("z", "z\n")] { fs::write(lines.dir("main").join(path), body).unwrap(); }
+        for (path, body) in [("x", "x\n"), ("y", "y\n"), ("z", "z\n")] {
+            fs::write(lines.dir("main").join(path), body).unwrap();
+        }
         lines.run(Some("main"), &["snap", "-m", "base"]);
-        for line in ["viewer", "sib"] { lines.run(Some("main"), &["line", "new", line]); }
-        let kinds = lines.json("main", &["--json", "line", "list"]).as_array().unwrap().iter()
-            .filter(|l| l["name"] != "main").map(|l| l["mount_kind"].clone()).collect::<Vec<_>>();
+        for line in ["viewer", "sib"] {
+            lines.run(Some("main"), &["line", "new", line]);
+        }
+        let kinds = lines
+            .json("main", &["--json", "line", "list"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|l| l["name"] != "main")
+            .map(|l| l["mount_kind"].clone())
+            .collect::<Vec<_>>();
         let kind = if backend.caps().contains(Caps::NEEDS_DAEMON) { "fuse" } else { "native" };
         assert_eq!(kinds, [kind, kind]);
         lines
     }
 
-    fn dir(&self, line: &str) -> PathBuf { self.sb.home().join("projects/app/lines").join(line) }
+    fn dir(&self, line: &str) -> PathBuf {
+        self.sb.home().join("projects/app/lines").join(line)
+    }
 
     fn run(&self, line: Option<&str>, args: &[&str]) -> String {
         self.sb.layr(layr_bin(), line.map(|l| self.dir(l)).as_deref(), args).ok().unwrap().stdout
     }
 
-    fn json(&self, line: &str, args: &[&str]) -> Value { serde_json::from_str(&self.run(Some(line), args)).unwrap() }
+    fn json(&self, line: &str, args: &[&str]) -> Value {
+        serde_json::from_str(&self.run(Some(line), args)).unwrap()
+    }
 
     /// `viewer`'s status and `status <path>` reports, which must agree.
     fn radar(&self, path: &str) -> (Value, Value) {
@@ -121,13 +135,19 @@ fn unreadable_sibling_file_is_uncovered(backend: Backend) {
     assert_eq!((&who["matches"], &who["uncovered_lines"]), (&json!([{ "line": "sib", "source": "unlanded" }]), &json!(["sib"])));
 }
 
-layr_testkit::backends!(unreadable_sibling_file_is_uncovered, [plain, btrfs, overlayfs, apfs], unreadable_sibling_file_is_uncovered);
+layr_testkit::backends!(
+    unreadable_sibling_file_is_uncovered,
+    [plain, btrfs, overlayfs, apfs],
+    unreadable_sibling_file_is_uncovered
+);
 
 /// The host still reports `sib` live, but its directory is no longer mounted. The radar must not
 /// read the empty directory as deletions of tracked files or as missing additions.
 fn unmounted_live_sibling_is_uncovered(backend: Backend) {
     let l = Lines::new("unmounted", backend);
-    for path in ["x", "a"] { fs::write(l.dir("viewer").join(path), "viewer\n").unwrap(); }
+    for path in ["x", "a"] {
+        fs::write(l.dir("viewer").join(path), "viewer\n").unwrap();
+    }
     fs::write(l.dir("sib/x"), "x\n").unwrap();
     fs::write(l.dir("sib/a"), "sib a\n").unwrap();
     let unmount = |tool: &str| std::process::Command::new(tool).arg("-u").arg(l.dir("sib")).status();

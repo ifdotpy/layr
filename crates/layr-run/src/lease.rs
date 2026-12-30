@@ -13,7 +13,7 @@
 //!   `layr run` independently opens and `LOCK_SH`s that live ticket (consuming 0 extra slots),
 //!   while refusing a shared→exclusive upgrade immediately.
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 
 /// Environment variable passed to child commands carrying the active ticket filename.
 pub const LEASE_TICKET_ENV: &str = "LAYR_LEASE_TICKET";
@@ -35,9 +35,9 @@ impl Default for LeaseMode {
 
 #[cfg(unix)]
 mod imp {
-    use super::{LeaseMode, LEASE_TICKET_ENV, RUN_SLOTS_ENV};
+    use super::{LEASE_TICKET_ENV, LeaseMode, RUN_SLOTS_ENV};
     use crate::job::retry_eintr;
-    use anyhow::{anyhow, bail, Context, Result};
+    use anyhow::{Context, Result, anyhow, bail};
     use std::fs::{self, File, OpenOptions};
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
@@ -101,28 +101,37 @@ mod imp {
     }
 
     fn read_slots_from_file(path: &Path) -> Option<usize> {
-        fs::read_to_string(path).ok()?.lines()
+        fs::read_to_string(path)
+            .ok()?
+            .lines()
             .find_map(|line| line.strip_prefix("slots=")?.trim().parse().ok().filter(|n| *n > 0))
     }
 
     fn resolve_requested_slots(explicit: Option<usize>) -> Result<Option<usize>> {
-        if explicit == Some(0) { bail!("--slots must be >= 1 (got 0)"); }
+        if explicit == Some(0) {
+            bail!("--slots must be >= 1 (got 0)");
+        }
         let env = std::env::var(RUN_SLOTS_ENV).unwrap_or_default();
         let raw = env.trim();
-        if explicit.is_some() || raw.is_empty() { return Ok(explicit); }
+        if explicit.is_some() || raw.is_empty() {
+            return Ok(explicit);
+        }
         let n: usize = raw.parse().map_err(|_| anyhow!("invalid {RUN_SLOTS_ENV}='{raw}' (expected integer >= 1)"))?;
-        if n == 0 { bail!("{RUN_SLOTS_ENV} must be >= 1 (got 0)"); }
+        if n == 0 {
+            bail!("{RUN_SLOTS_ENV} must be >= 1 (got 0)");
+        }
         Ok(Some(n))
     }
 
     /// Return true (and remove `path`) if no live process holds `LOCK_SH` on it.
     fn reap_if_dead(path: &Path) -> bool {
         if let Ok(probe) = OpenOptions::new().read(true).write(true).open(path)
-            && probe.try_lock().is_ok() {
-                let _ = fs::remove_file(path);
-                let _ = retry_eintr(|| probe.unlock());
-                return true;
-            }
+            && probe.try_lock().is_ok()
+        {
+            let _ = fs::remove_file(path);
+            let _ = retry_eintr(|| probe.unlock());
+            return true;
+        }
         false
     }
 
@@ -173,7 +182,12 @@ mod imp {
             Self::acquire_for(home, mode, inherited_ticket, None)
         }
 
-        pub fn acquire_for(home: &Path, mode: LeaseMode, inherited_ticket: Option<&str>, job: Option<&crate::Job>) -> Result<Self> {
+        pub fn acquire_for(
+            home: &Path,
+            mode: LeaseMode,
+            inherited_ticket: Option<&str>,
+            job: Option<&crate::Job>,
+        ) -> Result<Self> {
             let lease_dir = home.join("leases");
             let mutex_path = lease_dir.join("mutex.lock");
             let (kind_char, requested_slots) = match mode {
@@ -187,25 +201,21 @@ mod imp {
 
             // 1. Check nested re-entrancy via inherited ticket name.
             if let Some(raw_tid) = inherited_ticket.map(str::trim).filter(|s| !s.is_empty())
-                && is_active_ticket_name(raw_tid) {
-                    let _mtx = FlockGuard::lock_exclusive(&mutex_path)?;
-                    let ticket_path = lease_dir.join(raw_tid);
-                    if ticket_path.is_file() && !reap_if_dead(&ticket_path) {
-                        if matches!(mode, LeaseMode::Exclusive) && !ticket_is_exclusive(raw_tid) {
-                            bail!(
-                                "cannot upgrade nested shared machine lease ({raw_tid}) to --exclusive; run the exclusive command outside the shared lease"
-                            );
-                        }
-                        let f = OpenOptions::new().read(true).write(true).open(&ticket_path)?;
-                        let guard = FlockGuard::lock_shared(f)?;
-                        return Ok(Self {
-                            lease_dir,
-                            mutex_path,
-                            ticket_name: Some(raw_tid.to_string()),
-                            ticket_guard: Some(guard),
-                        });
+                && is_active_ticket_name(raw_tid)
+            {
+                let _mtx = FlockGuard::lock_exclusive(&mutex_path)?;
+                let ticket_path = lease_dir.join(raw_tid);
+                if ticket_path.is_file() && !reap_if_dead(&ticket_path) {
+                    if matches!(mode, LeaseMode::Exclusive) && !ticket_is_exclusive(raw_tid) {
+                        bail!(
+                            "cannot upgrade nested shared machine lease ({raw_tid}) to --exclusive; run the exclusive command outside the shared lease"
+                        );
                     }
+                    let f = OpenOptions::new().read(true).write(true).open(&ticket_path)?;
+                    let guard = FlockGuard::lock_shared(f)?;
+                    return Ok(Self { lease_dir, mutex_path, ticket_name: Some(raw_tid.to_string()), ticket_guard: Some(guard) });
                 }
+            }
 
             // 2. Enqueue a monotonically ordered waiting ticket under the coordinator mutex.
             let nonce = uuid::Uuid::now_v7().simple().to_string();
@@ -231,17 +241,17 @@ mod imp {
 
             // 3. Strictly FIFO promotion loop.
             loop {
-                if let Some(job) = job { job.check()?; }
+                if let Some(job) = job {
+                    job.check()?;
+                }
                 {
                     let _mtx = FlockGuard::lock_exclusive(&mutex_path)?;
                     let (active, waiting, _) = reap_dead_tickets(&lease_dir)?;
 
                     // Determine active capacity from existing *shared* active tickets (an active
                     // exclusive ticket does not constrain shared slot capacity for subsequent runs).
-                    let existing_cap = active
-                        .iter()
-                        .filter(|a| !ticket_is_exclusive(a))
-                        .find_map(|a| read_slots_from_file(&lease_dir.join(a)));
+                    let existing_cap =
+                        active.iter().filter(|a| !ticket_is_exclusive(a)).find_map(|a| read_slots_from_file(&lease_dir.join(a)));
                     let capacity = match (existing_cap, requested_slots) {
                         (Some(cur), Some(req)) if cur != req => {
                             bail!(
@@ -255,7 +265,11 @@ mod imp {
 
                     let is_oldest_waiter = waiting.first().map(String::as_str) == Some(wait_name.as_str());
                     let has_active_exclusive = active.iter().any(|a| ticket_is_exclusive(a));
-                    let has_room = if matches!(mode, LeaseMode::Exclusive) { active.is_empty() } else { !has_active_exclusive && active.len() < capacity };
+                    let has_room = if matches!(mode, LeaseMode::Exclusive) {
+                        active.is_empty()
+                    } else {
+                        !has_active_exclusive && active.len() < capacity
+                    };
 
                     if is_oldest_waiter && has_room {
                         let wait_path = lease_dir.join(&wait_name);
@@ -293,9 +307,10 @@ mod imp {
             // Release our `LOCK_SH` explicitly BEFORE probing whether any nested holder remains.
             self.ticket_guard.take();
             if let Some(ref name) = self.ticket_name
-                && let Ok(_mtx) = FlockGuard::lock_exclusive(&self.mutex_path) {
-                    let _ = reap_if_dead(&self.lease_dir.join(name));
-                }
+                && let Ok(_mtx) = FlockGuard::lock_exclusive(&self.mutex_path)
+            {
+                let _ = reap_if_dead(&self.lease_dir.join(name));
+            }
         }
     }
 }
@@ -303,14 +318,18 @@ mod imp {
 #[cfg(not(unix))]
 mod imp {
     use super::LeaseMode;
-    use anyhow::{bail, Result};
+    use anyhow::{Result, bail};
     use std::path::Path;
 
     pub struct MachineLease;
 
     impl MachineLease {
-        pub(crate) fn capacity(&self) -> Option<usize> { None }
-        pub fn acquire(home: &Path, mode: LeaseMode) -> Result<Self> { Self::acquire_for(home, mode, None, None) }
+        pub(crate) fn capacity(&self) -> Option<usize> {
+            None
+        }
+        pub fn acquire(home: &Path, mode: LeaseMode) -> Result<Self> {
+            Self::acquire_for(home, mode, None, None)
+        }
 
         pub fn acquire_for(_home: &Path, mode: LeaseMode, _inherited: Option<&str>, _job: Option<&crate::Job>) -> Result<Self> {
             if matches!(mode, LeaseMode::Disabled) {
@@ -352,12 +371,8 @@ mod tests {
     use std::time::Duration;
 
     fn tmp_home(name: &str) -> std::path::PathBuf {
-        let p = std::env::temp_dir().join(format!(
-            "layr2-lease-{}-{}-{}",
-            name,
-            std::process::id(),
-            uuid::Uuid::now_v7().simple()
-        ));
+        let p =
+            std::env::temp_dir().join(format!("layr2-lease-{}-{}-{}", name, std::process::id(), uuid::Uuid::now_v7().simple()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
@@ -419,12 +434,7 @@ mod tests {
         let tid = parent.ticket_id().unwrap().to_string();
 
         // Nested shared succeeds immediately without deadlocking on capacity=1
-        let child = MachineLease::acquire_with_inherited(
-            &home,
-            LeaseMode::Shared { slots: None },
-            Some(&tid),
-        )
-        .unwrap();
+        let child = MachineLease::acquire_with_inherited(&home, LeaseMode::Shared { slots: None }, Some(&tid)).unwrap();
         assert_eq!(child.ticket_id(), Some(tid.as_str()));
 
         // Nested shared -> exclusive MUST fail fast

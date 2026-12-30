@@ -1,9 +1,9 @@
 //! CLI and MCP share one local worker, cursor and completion record.
 use crate::{cmd_collab, cmd_surface::UnifiedRunOptions, context::CliCtx};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use layr_core::Repo;
 use layr_run::Job;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -50,7 +50,10 @@ impl Control {
 
     /// `None`: do not wait. `Some(None)`: wait until done. `Some(Some(limit))`: wait at most `limit`.
     pub fn wait_limit(&self) -> Result<Option<Option<std::time::Duration>>> {
-        let limit = self.timeout.map(std::time::Duration::try_from_secs_f64).transpose()
+        let limit = self
+            .timeout
+            .map(std::time::Duration::try_from_secs_f64)
+            .transpose()
             .map_err(|e| anyhow::anyhow!("invalid timeout: {e}"))?;
         Ok((self.wait || limit.is_some()).then_some(limit))
     }
@@ -58,9 +61,16 @@ impl Control {
 
 fn launch(ctx: &CliCtx, opts: &UnifiedRunOptions) -> Result<Value> {
     let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.arg("--home").arg(&ctx.home).arg("-p").arg(ctx.require_project()?)
-        .arg("-l").arg(ctx.active_line()).args(["--json", "run", "--worker"])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.arg("--home")
+        .arg(&ctx.home)
+        .arg("-p")
+        .arg(ctx.require_project()?)
+        .arg("-l")
+        .arg(ctx.active_line())
+        .args(["--json", "run", "--worker"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let mut worker = cmd.spawn()?;
@@ -70,8 +80,12 @@ fn launch(ctx: &CliCtx, opts: &UnifiedRunOptions) -> Result<Value> {
     let mut line = String::new();
     BufReader::new(output).read_line(&mut line)?;
     let mut ack: Value = serde_json::from_str(&line).context("worker exited before capturing input")?;
-    if let Some(err) = ack["error"].as_str() { bail!("{err}"); }
-    if let Some(id) = ack["id"].as_str() { ack["next"] = json!([format!("layr run --id {id} --timeout 300")]); }
+    if let Some(err) = ack["error"].as_str() {
+        bail!("{err}");
+    }
+    if let Some(id) = ack["id"].as_str() {
+        ack["next"] = json!([format!("layr run --id {id} --timeout 300")]);
+    }
     Ok(ack)
 }
 
@@ -80,23 +94,32 @@ pub fn dispatch(ctx: &CliCtx, opts: UnifiedRunOptions) -> Result<Value> {
     if opts.work || opts.control.experiment() {
         crate::cmd_vcs::require_ctx_line(ctx, &repo, "--work, --compare and --minimize run the files of one line")?;
     }
-    if opts.control.experiment() { return Ok(serde_json::to_value(crate::experiment::run(ctx, opts)?)?); }
+    if opts.control.experiment() {
+        return Ok(serde_json::to_value(crate::experiment::run(ctx, opts)?)?);
+    }
     let ctl = &opts.control;
     if let Some(id) = &ctl.id {
         let mut report = Job::inspect(&repo, id, ctl.wait_limit()?, ctl.cancel, ctl.cursor, ctl.artifact.as_deref())?;
-        if let Some(base) = &ctl.compare && report["timed_out"] != true {
+        if let Some(base) = &ctl.compare
+            && report["timed_out"] != true
+        {
             let prior = Job::inspect(&repo, base, None, false, None, None)?;
             report["comparison"] = compare(&prior, &report);
         }
         return Ok(report);
     }
-    if ctl.bg && !opts.worker { return launch(ctx, &opts); }
+    if ctl.bg && !opts.worker {
+        return launch(ctx, &opts);
+    }
     let mut job = Job::new(&repo, opts.worker.then_some(|v| crate::output_json(&v.to_string())))?;
     if !ctx.json {
         job.relay = Some(|stderr, bytes| {
             use std::io::Write;
-            if stderr { let _ = std::io::stderr().write_all(bytes); }
-            else { crate::output(|out| out.write_all(bytes)); }
+            if stderr {
+                let _ = std::io::stderr().write_all(bytes);
+            } else {
+                crate::output(|out| out.write_all(bytes));
+            }
         });
     }
     let job = Arc::new(job);
@@ -107,7 +130,9 @@ pub fn dispatch(ctx: &CliCtx, opts: UnifiedRunOptions) -> Result<Value> {
 pub fn finish(repo: &Repo, job: &Job, execution: Result<(layr_run::RunResult, Option<String>)>) -> Result<Value> {
     let (mut value, commit) = match execution {
         Ok((res, state_id)) => {
-            if job.relay.is_some() { cmd_collab::print_run(repo, &res, state_id.as_deref()); }
+            if job.relay.is_some() {
+                cmd_collab::print_run(repo, &res, state_id.as_deref());
+            }
             if res.run.is_none() {
                 use std::io::Write;
                 if let Err(e) = job.writer()?.write_all(layr_run::combined_log(&res.stdout, &res.stderr).as_bytes()) {
@@ -117,7 +142,9 @@ pub fn finish(repo: &Repo, job: &Job, execution: Result<(layr_run::RunResult, Op
             let mut digest = crate::cmd_surface::build_run_digest(&res, job);
             digest.state_id = state_id;
             let mut v = serde_json::to_value(digest)?;
-            if let Some(path) = res.workspace_path { v["workspace_path"] = json!(path); }
+            if let Some(path) = res.workspace_path {
+                v["workspace_path"] = json!(path);
+            }
             v["state"] = json!(if res.exit_code == 0 { "passed" } else { "failed" });
             (v, res.commit_oid)
         }
@@ -136,15 +163,21 @@ pub fn finish(repo: &Repo, job: &Job, execution: Result<(layr_run::RunResult, Op
         };
         let file = job.reader()?;
         let mut oid = String::new();
-        if file.metadata()?.len() > 0 && let Some(id) = job.store(repo) {
+        if file.metadata()?.len() > 0
+            && let Some(id) = job.store(repo)
+        {
             oid = id.to_hex();
             value["log_ref"] = json!(oid);
         }
-        if let Some(e) = job.log_error.get() { value["log_error"] = json!(e); }
+        if let Some(e) = job.log_error.get() {
+            value["log_error"] = json!(e);
+        }
         let input = job.work.get().map(|w| serde_json::to_string(&(&w.tree_id, &w.layer_heads))).transpose()?;
         repo.db.write(|tx| {
-            tx.execute("INSERT INTO run_logs(commit_oid, object_id, run_id, report, work_input) VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![commit, oid, job.id, value.to_string(), input])?;
+            tx.execute(
+                "INSERT INTO run_logs(commit_oid, object_id, run_id, report, work_input) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![commit, oid, job.id, value.to_string(), input],
+            )?;
             tx.execute("DELETE FROM run_logs WHERE seq <= (SELECT max(seq) - 32 FROM run_logs)", [])?;
             Ok(())
         })
@@ -154,9 +187,15 @@ pub fn finish(repo: &Repo, job: &Job, execution: Result<(layr_run::RunResult, Op
         value.as_object_mut().unwrap().remove("artifacts");
         let _ = job.log_error.set(format!("{e:#}"));
         value["log_error"] = json!(format!("{e:#}"));
-        if job.notify.is_some() { job.fallback(&value)?; }
+        if job.notify.is_some() {
+            job.fallback(&value)?;
+        }
     }
-    if job.relay.is_some() && let Some(e) = value["log_error"].as_str() { eprintln!("warning: run log: {e}"); }
+    if job.relay.is_some()
+        && let Some(e) = value["log_error"].as_str()
+    {
+        eprintln!("warning: run log: {e}");
+    }
     Ok(value)
 }
 
@@ -174,10 +213,14 @@ fn compare(base: &Value, current: &Value) -> Value {
         differences.push("fingerprint");
     }
     for key in ["lease", "kind"] {
-        if base["run"][key] != current["run"][key] { differences.push(key); }
+        if base["run"][key] != current["run"][key] {
+            differences.push(key);
+        }
     }
     for key in ["slots", "exit_code"] {
-        if base[key] != current[key] { differences.push(key); }
+        if base[key] != current[key] {
+            differences.push(key);
+        }
     }
     if !differences.is_empty() {
         result["status"] = json!("different_conditions");
@@ -193,8 +236,9 @@ fn compare(base: &Value, current: &Value) -> Value {
         let now = &current["metrics"][key];
         result["metrics"][key] = match (before["value"].as_f64(), now["value"].as_f64(), now["unit"].as_str()) {
             _ if before.is_null() || now.is_null() => json!("missing"),
-            (Some(a), Some(b), Some(unit)) if !unit.is_empty() && before["unit"] == unit && (b-a).is_finite() =>
-                json!({"delta": b-a, "unit":unit}),
+            (Some(a), Some(b), Some(unit)) if !unit.is_empty() && before["unit"] == unit && (b - a).is_finite() => {
+                json!({"delta": b-a, "unit":unit})
+            }
             _ => json!("incompatible"),
         };
     }

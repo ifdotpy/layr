@@ -15,34 +15,27 @@ pub mod inputs;
 pub mod promote;
 pub mod store;
 
-pub use action_cache::{
-    ActionCache, ActionCacheRemote, ActionCacheStats, ActionExecCtx, ActionExecOutcome,
-    ActionLookupOutcome, PreparedCompileMiss, RemoteActionErrors, RemoteActionGet,
-    CODEGEN_ENV_VARS, EXPLAIN_ENV, env_flag, explain_passthrough,
-};
 pub use action_cache::seed::{
-    CompDbEntry, SeedOptions, SeedReport, load_compdb_from_file, load_compdb_from_ninja,
-    seed_compdb, seed_from_compdb_file, seed_from_ninja_dir, split_shell_command,
-    strip_compiler_wrappers,
+    CompDbEntry, SeedOptions, SeedReport, load_compdb_from_file, load_compdb_from_ninja, seed_compdb, seed_from_compdb_file,
+    seed_from_ninja_dir, split_shell_command, strip_compiler_wrappers,
 };
-pub use adapters::{
-    adapter_for_name, clamp_baseline_mtime, raw_toolchain, CacheAdapter, CacheOriginMeta, CargoAdapter,
-    NinjaAdapter, NodeAdapter, NoopAdapter, RelocateContext, RelocateReport,
-    CACHE_META_FILE,
+pub use action_cache::{
+    ActionCache, ActionCacheRemote, ActionCacheStats, ActionExecCtx, ActionExecOutcome, ActionLookupOutcome, CODEGEN_ENV_VARS,
+    EXPLAIN_ENV, PreparedCompileMiss, RemoteActionErrors, RemoteActionGet, env_flag, explain_passthrough,
 };
 pub use adapters::node::InstallChecks;
+pub use adapters::{
+    CACHE_META_FILE, CacheAdapter, CacheOriginMeta, CargoAdapter, NinjaAdapter, NodeAdapter, NoopAdapter, RelocateContext,
+    RelocateReport, adapter_for_name, clamp_baseline_mtime, raw_toolchain,
+};
 pub use gc::ReachableGcReport;
 pub use promote::PromoteReport;
 pub use store::{
-    adapter_is_mtime_based, adapter_evidence, cache_native_dir, Evidence, work_slot_eligible, ensure_unpacked_tree,
-    prepare_fuse_caches, restore_order, restore_selected,
-    sync_workspace_source_mtimes_from_git,
-    verify_unbumpable_dir, cache_entry_from_row, CacheEntryRecord, CacheManager,
-    CacheStats, CleanReport, ENTRY_COLUMNS,
-    EvictReport, EvictedEntry, FuseWarmCaches, MaterializeReport, PlatformKey, SaveEviction, SaveOutcome, SkipReason,
-    SkippedSave,
-    WorkSlots,
-    lock_unpacked_shared, UnpackedLock, EVICT_PROTECT_RECENT_SECS,
+    CacheEntryRecord, CacheManager, CacheStats, CleanReport, ENTRY_COLUMNS, EVICT_PROTECT_RECENT_SECS, EvictReport, EvictedEntry,
+    Evidence, FuseWarmCaches, MaterializeReport, PlatformKey, SaveEviction, SaveOutcome, SkipReason, SkippedSave, UnpackedLock,
+    WorkSlots, adapter_evidence, adapter_is_mtime_based, cache_entry_from_row, cache_native_dir, ensure_unpacked_tree,
+    lock_unpacked_shared, prepare_fuse_caches, restore_order, restore_selected, sync_workspace_source_mtimes_from_git,
+    verify_unbumpable_dir, work_slot_eligible,
 };
 
 #[cfg(test)]
@@ -61,18 +54,30 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     struct TempDir(std::path::PathBuf);
-    impl std::ops::Deref for TempDir { type Target = std::path::Path; fn deref(&self) -> &Self::Target { &self.0 } }
-    impl AsRef<std::path::Path> for TempDir { fn as_ref(&self) -> &std::path::Path { &self.0 } }
-    impl AsRef<std::ffi::OsStr> for TempDir { fn as_ref(&self) -> &std::ffi::OsStr { self.0.as_os_str() } }
-    impl Drop for TempDir { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+    impl std::ops::Deref for TempDir {
+        type Target = std::path::Path;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+    impl AsRef<std::path::Path> for TempDir {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl AsRef<std::ffi::OsStr> for TempDir {
+        fn as_ref(&self) -> &std::ffi::OsStr {
+            self.0.as_os_str()
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn tmp_dir(name: &str) -> TempDir {
-        let p = std::env::temp_dir().join(format!(
-            "layr2-cache-{}-{}-{}",
-            name,
-            std::process::id(),
-            rand::random::<u32>()
-        ));
+        let p = std::env::temp_dir().join(format!("layr2-cache-{}-{}-{}", name, std::process::id(), rand::random::<u32>()));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         TempDir(p)
@@ -93,62 +98,46 @@ mod tests {
 
         // Commit 1 (ancestor with warm cache)
         write_file_all(&main_dir.join("src/lib.rs"), b"pub fn v() -> u32 { 1 }\n");
-        let c1 = repo
-            .commit("main", CommitOptions { message: "c1".into(), ..Default::default() })
-            .unwrap();
+        let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap();
         let c1_oid = c1[0].oid.clone();
 
         // Populate a build cache dir and save it at c1
         let target_dir = main_dir.join("target");
         write_file_all(&target_dir.join("debug/libdemo.rlib"), b"FAKE-RLIB-V1");
         let platform = PlatformKey::current("rustc-1.84-test");
-        let saved = CacheManager::save_seed(&repo, &c1_oid, "target", &target_dir, "cargo", &platform)
-            .unwrap();
+        let saved = CacheManager::save_seed(&repo, &c1_oid, "target", &target_dir, "cargo", &platform).unwrap();
         assert_eq!(saved.commit_oid, c1_oid);
         assert_eq!(saved.cache_name, "target");
         assert!(saved.bytes >= 12);
 
         // Commit 2 and Commit 3 on top of c1 WITHOUT saving new caches
         write_file_all(&main_dir.join("src/lib.rs"), b"pub fn v() -> u32 { 2 }\n");
-        let c2 = repo
-            .commit("main", CommitOptions { message: "c2".into(), ..Default::default() })
-            .unwrap();
+        let c2 = repo.commit("main", CommitOptions { message: "c2".into(), ..Default::default() }).unwrap();
         write_file_all(&main_dir.join("src/lib.rs"), b"pub fn v() -> u32 { 3 }\n");
-        let c3 = repo
-            .commit("main", CommitOptions { message: "c3".into(), ..Default::default() })
-            .unwrap();
+        let c3 = repo.commit("main", CommitOptions { message: "c3".into(), ..Default::default() }).unwrap();
         let c3_oid = c3[0].oid.clone();
 
         // Exact lookup at c1 hits c1
-        let exact = CacheManager::find_warm_cache(&repo, &c1_oid, "target", &platform)
-            .unwrap()
-            .expect("exact warm cache");
+        let exact = CacheManager::find_warm_cache(&repo, &c1_oid, "target", &platform).unwrap().expect("exact warm cache");
         assert_eq!(exact.commit_oid, c1_oid);
         assert_eq!(exact.tree_id, saved.tree_id);
 
         // Ancestor lookup at c3 inherits warm cache from c1 (skipping c2)
-        let inherited = CacheManager::find_warm_cache(&repo, &c3_oid, "target", &platform)
-            .unwrap()
-            .expect("inherited warm cache from c1");
+        let inherited =
+            CacheManager::find_warm_cache(&repo, &c3_oid, "target", &platform).unwrap().expect("inherited warm cache from c1");
         assert_eq!(inherited.commit_oid, c1_oid);
         assert_eq!(inherited.tree_id, saved.tree_id);
 
         // Saving a closer cache at c2 makes c3 inherit c2 instead of c1
         write_file_all(&target_dir.join("debug/libdemo.rlib"), b"FAKE-RLIB-V2");
-        let saved_c2 = CacheManager::save_seed(&repo, &c2[0].oid, "target", &target_dir, "cargo", &platform)
-            .unwrap();
-        let nearest = CacheManager::find_warm_cache(&repo, &c3_oid, "target", &platform)
-            .unwrap()
-            .expect("nearest warm cache");
+        let saved_c2 = CacheManager::save_seed(&repo, &c2[0].oid, "target", &target_dir, "cargo", &platform).unwrap();
+        let nearest = CacheManager::find_warm_cache(&repo, &c3_oid, "target", &platform).unwrap().expect("nearest warm cache");
         assert_eq!(nearest.commit_oid, c2[0].oid);
         assert_eq!(nearest.tree_id, saved_c2.tree_id);
 
         // Different platform/toolchain must NOT match
         let other_platform = PlatformKey::exact("linux", "x86_64", "rustc-9.99");
-        assert!(CacheManager::find_warm_cache(&repo, &c3_oid, "target", &other_platform)
-            .unwrap()
-            .is_none());
-
+        assert!(CacheManager::find_warm_cache(&repo, &c3_oid, "target", &other_platform).unwrap().is_none());
     }
 
     #[test]
@@ -159,9 +148,7 @@ mod tests {
         let main_prefix = main_dir.to_string_lossy().to_string();
 
         write_file_all(&main_dir.join("src/lib.rs"), b"pub fn hello() {}\n");
-        let c1 = repo
-            .commit("main", CommitOptions { message: "init".into(), ..Default::default() })
-            .unwrap();
+        let c1 = repo.commit("main", CommitOptions { message: "init".into(), ..Default::default() }).unwrap();
         let c1_oid = c1[0].oid.clone();
 
         // Build a realistic Cargo target/ fixture with embedded absolute paths in `.d` and `.fingerprint/*.json`
@@ -180,38 +167,24 @@ mod tests {
             }],
             "rustflags": []
         });
-        write_file_all(
-            &target_dir.join("debug/deps/libapp-0123456789abcdef.d"),
-            dep_content.as_bytes(),
-        );
-        write_file_all(
-            &target_dir.join("debug/deps/libapp-0123456789abcdef.rlib"),
-            b"RLIB-BYTES",
-        );
+        write_file_all(&target_dir.join("debug/deps/libapp-0123456789abcdef.d"), dep_content.as_bytes());
+        write_file_all(&target_dir.join("debug/deps/libapp-0123456789abcdef.rlib"), b"RLIB-BYTES");
         write_file_all(
             &target_dir.join("debug/.fingerprint/app-0123456789abcdef/lib-app.json"),
             serde_json::to_vec_pretty(&fp_json).unwrap().as_slice(),
         );
 
         let platform = PlatformKey::for_adapter("cargo");
-        let saved = CacheManager::save_seed(&repo, &c1_oid, "target", &target_dir, "cargo", &platform)
-            .unwrap();
+        let saved = CacheManager::save_seed(&repo, &c1_oid, "target", &target_dir, "cargo", &platform).unwrap();
 
         // Create a second commit + new agent line
         write_file_all(&main_dir.join("src/lib.rs"), b"pub fn hello() { let _ = 1; }\n");
-        let c2 = repo
-            .commit("main", CommitOptions { message: "edit".into(), ..Default::default() })
-            .unwrap();
+        let c2 = repo.commit("main", CommitOptions { message: "edit".into(), ..Default::default() }).unwrap();
         let agent_line = repo.line_new("agent-1", Some(&c2[0].oid), None).unwrap();
         let agent_root = PathBuf::from(&agent_line.path);
         let agent_prefix = agent_root.to_string_lossy().to_string();
 
-        let decl = CacheDecl {
-            path: "target".to_string(),
-            adapter: "cargo".to_string(),
-            history: None,
-            limit_gb: None,
-        };
+        let decl = CacheDecl { path: "target".to_string(), adapter: "cargo".to_string(), history: None, limit_gb: None };
 
         // Materialize into agent-1 (inherits warm cache from c1, reflinks from _unpacked, relocates paths)
         let rep = CacheManager::materialize_into_line(&repo, "agent-1", &decl, &c2[0].oid).unwrap();
@@ -224,28 +197,17 @@ mod tests {
         assert_eq!(rep.symlink_path, agent_root.join("target"));
 
         // Verify hot unpacked copy exists and managed symlink points to native host cache dir
-        assert!(repo
-            .project_dir
-            .join("caches/_unpacked")
-            .join(saved.tree_id.to_hex())
-            .is_dir());
-        assert!(fs::symlink_metadata(&rep.symlink_path)
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(repo.project_dir.join("caches/_unpacked").join(saved.tree_id.to_hex()).is_dir());
+        assert!(fs::symlink_metadata(&rep.symlink_path).unwrap().file_type().is_symlink());
         assert_eq!(fs::read_link(&rep.symlink_path).unwrap(), rep.native_dir);
 
         // Verify `.d` and `.fingerprint/*.json` were relocated to agent-1's path!
-        let reloc_dep =
-            fs::read_to_string(agent_root.join("target/debug/deps/libapp-0123456789abcdef.d"))
-                .unwrap();
+        let reloc_dep = fs::read_to_string(agent_root.join("target/debug/deps/libapp-0123456789abcdef.d")).unwrap();
         assert!(reloc_dep.contains(&agent_prefix));
         assert!(!reloc_dep.contains(&main_prefix));
 
-        let reloc_fp = fs::read_to_string(
-            agent_root.join("target/debug/.fingerprint/app-0123456789abcdef/lib-app.json"),
-        )
-        .unwrap();
+        let reloc_fp =
+            fs::read_to_string(agent_root.join("target/debug/.fingerprint/app-0123456789abcdef/lib-app.json")).unwrap();
         assert!(reloc_fp.contains(&agent_prefix));
         assert!(!reloc_fp.contains(&main_prefix));
         let rel_report = rep.relocate_report.unwrap();
@@ -253,16 +215,9 @@ mod tests {
 
         // Now test graceful cold fallback when fingerprint JSON is corrupted!
         let corrupt_target = main_dir.join("target_corrupt");
-        write_file_all(
-            &corrupt_target.join("debug/.fingerprint/app-deadbeefdeadbeef/lib-app.json"),
-            b"{ NOT VALID JSON !!!",
-        );
-        write_file_all(
-            &corrupt_target.join("debug/deps/libapp-deadbeefdeadbeef.rlib"),
-            b"SHOULD-BE-WIPED",
-        );
-        CacheManager::save_seed(&repo, &c2[0].oid, "target", &corrupt_target, "cargo", &platform)
-            .unwrap();
+        write_file_all(&corrupt_target.join("debug/.fingerprint/app-deadbeefdeadbeef/lib-app.json"), b"{ NOT VALID JSON !!!");
+        write_file_all(&corrupt_target.join("debug/deps/libapp-deadbeefdeadbeef.rlib"), b"SHOULD-BE-WIPED");
+        CacheManager::save_seed(&repo, &c2[0].oid, "target", &corrupt_target, "cargo", &platform).unwrap();
 
         let agent2 = repo.line_new("agent-2", Some(&c2[0].oid), None).unwrap();
         let rep2 = CacheManager::materialize_into_line(&repo, "agent-2", &decl, &c2[0].oid).unwrap();
@@ -281,7 +236,6 @@ mod tests {
         assert_eq!(clean.removed_symlinks, 1);
         assert!(!rep.native_dir.exists());
         assert!(fs::symlink_metadata(&rep.symlink_path).is_err());
-
     }
 
     #[test]
@@ -372,7 +326,6 @@ mod tests {
         ninja_deps.extend_from_slice(&(!1u32).to_le_bytes());
         write_file_all(&out_dir.join(".ninja_deps"), &ninja_deps);
         assert!(NinjaAdapter.relocate(&ninja_ctx).is_err());
-
     }
 
     #[test]
@@ -388,8 +341,7 @@ mod tests {
             let payload = vec![b'A' + (i as u8); 1000];
             write_file_all(&src.join("artifact.bin"), &payload);
             let commit_oid = format!("{:040x}", i + 1);
-            let rec = CacheManager::save_seed(&repo, &commit_oid, "target", &src, "none", &platform)
-                .unwrap();
+            let rec = CacheManager::save_seed(&repo, &commit_oid, "target", &src, "none", &platform).unwrap();
             // Set strictly increasing timestamps so LRU order is deterministic
             let ts = 1_700_000_000 + (i as i64) * 100;
             repo.db
@@ -422,31 +374,17 @@ mod tests {
         assert_eq!(r1.evicted_cache_entries, 2);
         assert_eq!(r1.evicted_action_entries, 0);
         assert_eq!(r1.freed_bytes, 2000);
-        assert!(CacheManager::find_warm_cache(&repo, &oids[0].0, "target", &platform)
-            .unwrap()
-            .is_none());
-        assert!(CacheManager::find_warm_cache(&repo, &oids[1].0, "target", &platform)
-            .unwrap()
-            .is_none());
-        assert!(CacheManager::find_warm_cache(&repo, &oids[2].0, "target", &platform)
-            .unwrap()
-            .is_some());
-        assert!(CacheManager::find_warm_cache(&repo, &oids[3].0, "target", &platform)
-            .unwrap()
-            .is_some());
+        assert!(CacheManager::find_warm_cache(&repo, &oids[0].0, "target", &platform).unwrap().is_none());
+        assert!(CacheManager::find_warm_cache(&repo, &oids[1].0, "target", &platform).unwrap().is_none());
+        assert!(CacheManager::find_warm_cache(&repo, &oids[2].0, "target", &platform).unwrap().is_some());
+        assert!(CacheManager::find_warm_cache(&repo, &oids[3].0, "target", &platform).unwrap().is_some());
 
         // Step 2: Enforce byte limit = 1200 -> evicts old action_cache (600B) and oldest surviving cache (1000B)
         // Re-pin oids[2] older than oids[3] after the find_warm_cache touch above
         repo.db
             .write(|tx| {
-                tx.execute(
-                    "UPDATE cache_entries SET last_used_at = 1700000200 WHERE commit_oid = ?1",
-                    params![oids[2].0],
-                )?;
-                tx.execute(
-                    "UPDATE cache_entries SET last_used_at = 1700000300 WHERE commit_oid = ?1",
-                    params![oids[3].0],
-                )?;
+                tx.execute("UPDATE cache_entries SET last_used_at = 1700000200 WHERE commit_oid = ?1", params![oids[2].0])?;
+                tx.execute("UPDATE cache_entries SET last_used_at = 1700000300 WHERE commit_oid = ?1", params![oids[3].0])?;
                 Ok(())
             })
             .unwrap();
@@ -460,7 +398,6 @@ mod tests {
         assert_eq!(st.cache_entry_count, 1);
         assert_eq!(st.action_cache_count, 0);
         assert_eq!(st.entries[0].commit_oid, oids[3].0);
-
     }
 
     #[test]
@@ -474,11 +411,8 @@ mod tests {
         // (or falls back to deterministic object emission if no system `cc` exists).
         let counter_file = work.join("compile_count.txt");
         let wrapper_cc = work.join("cc");
-        let has_real_cc = std::process::Command::new("/usr/bin/cc")
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        let has_real_cc =
+            std::process::Command::new("/usr/bin/cc").arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
 
         let script = if has_real_cc {
             format!(
@@ -536,10 +470,7 @@ cat "$src" >> "$out"
         let out_o = work.join("foo.o");
         let out_d = work.join("foo.d");
         write_file_all(&src_h, b"#define MAGIC_VAL 42\n");
-        write_file_all(
-            &src_c,
-            b"#include \"val.h\"\nint answer(void) { return MAGIC_VAL; }\n",
-        );
+        write_file_all(&src_c, b"#include \"val.h\"\nint answer(void) { return MAGIC_VAL; }\n");
 
         let mut args = vec![
             wrapper_cc.to_string_lossy().to_string(),
@@ -596,12 +527,8 @@ cat "$src" >> "$out"
         }
 
         // Rust / non-C commands MUST pass through transparently without caching
-        let pt = ActionCache::exec_compiler_detailed(
-            &repo.pool,
-            &repo.db,
-            &["rustc".to_string(), "--version".to_string()],
-        )
-        .unwrap();
+        let pt =
+            ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &["rustc".to_string(), "--version".to_string()]).unwrap();
         assert!(matches!(pt, ActionExecOutcome::Passthrough { exit_code: 0 }));
 
         ActionCache::zero_stats(&repo.db).unwrap();
@@ -614,9 +541,10 @@ cat "$src" >> "$out"
 
     #[test]
     fn action_cache_budget_evicts_old_actions_without_touching_build_caches() {
-        let Some(cc) = ["/usr/bin/cc", "/usr/bin/clang", "/usr/bin/gcc"]
-            .into_iter().find(|p| std::path::Path::new(p).is_file())
-        else { return; };
+        let Some(cc) = ["/usr/bin/cc", "/usr/bin/clang", "/usr/bin/gcc"].into_iter().find(|p| std::path::Path::new(p).is_file())
+        else {
+            return;
+        };
         let home = tmp_dir("ac-budget");
         let repo = Repo::init(&home, "proj").unwrap();
         let ws = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
@@ -646,9 +574,10 @@ cat "$src" >> "$out"
         assert!(matches!(res, ActionExecOutcome::Miss { exit_code: 0, .. }));
 
         // Old 2 MiB action entry must be evicted; new tiny entry + build cache must survive.
-        let old_exists: i64 = repo.db.read(|c| {
-            Ok(c.query_row("SELECT COUNT(*) FROM action_cache WHERE key = 'cc:old-huge-entry'", [], |r| r.get(0))?)
-        }).unwrap();
+        let old_exists: i64 = repo
+            .db
+            .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM action_cache WHERE key = 'cc:old-huge-entry'", [], |r| r.get(0))?))
+            .unwrap();
         assert_eq!(old_exists, 0, "old oversized action_cache entry should have been evicted on store");
         let st = CacheManager::stats(&repo).unwrap();
         assert_eq!(st.cache_entry_count, 1, "build cache entry must never be evicted by action_cache budget");
@@ -659,7 +588,8 @@ cat "$src" >> "$out"
     #[cfg(unix)]
     #[test]
     fn check_tools_use_only_declared_versions_in_the_effective_environment() {
-        let check_tools = |tools: &[String], env: &_| adapters::check_tools(tools, env, |bin| Some(std::process::Command::new(bin)));
+        let check_tools =
+            |tools: &[String], env: &_| adapters::check_tools(tools, env, |bin| Some(std::process::Command::new(bin)));
         let dir = tmp_dir("check-tools");
         let make = |name: &str, body: &str| {
             let bin = dir.join(name);
@@ -672,7 +602,8 @@ cat "$src" >> "$out"
         make("rogue", "echo called > \"$PATH/called\"");
         let tools = ["node".into(), "pnpm".into()];
         let mut env = std::collections::BTreeMap::from([
-            ("PATH".into(), dir.to_string_lossy().to_string()), ("VERSION".into(), "v22".into()),
+            ("PATH".into(), dir.to_string_lossy().to_string()),
+            ("VERSION".into(), "v22".into()),
         ]);
         assert_eq!(check_tools(&[], &env), Some(vec![]));
         let before = check_tools(&tools, &env).unwrap();
@@ -699,11 +630,7 @@ cat "$src" >> "$out"
         let p_cargo = PlatformKey::current("cargo");
         assert_eq!(p_cargo.os, std::env::consts::OS);
         assert_eq!(p_cargo.arch, std::env::consts::ARCH);
-        assert!(
-            p_cargo.toolchain.contains("rustc"),
-            "expected rustc version probe, got {}",
-            p_cargo.toolchain
-        );
+        assert!(p_cargo.toolchain.contains("rustc"), "expected rustc version probe, got {}", p_cargo.toolchain);
 
         let p_explicit = PlatformKey::current("custom-tc-1");
         assert_eq!(p_explicit.toolchain, "custom-tc-1");
@@ -759,7 +686,9 @@ cat "$src" >> "$out"
             let bin = tmp_dir("fake-node");
             let status = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "tests::platform_key_tracks_tool_replacement"])
-                .env("LAYR_TEST_TOOL_PATH", &bin).env("PATH", &bin).status()?;
+                .env("LAYR_TEST_TOOL_PATH", &bin)
+                .env("PATH", &bin)
+                .status()?;
             fs::remove_dir_all(bin)?;
             assert!(status.success());
             return Ok(());
@@ -769,7 +698,10 @@ cat "$src" >> "$out"
             fs::write(&node, format!("#!/bin/sh\necho {version}\n"))?;
             fs::set_permissions(&node, fs::Permissions::from_mode(0o755))?;
             assert_eq!(PlatformKey::for_adapter("node").toolchain, version);
-            assert_eq!(PlatformKey::for_adapter("node").versioned_toolchain(), format!("v{}/{version}", adapters::ORIGIN_VERSION));
+            assert_eq!(
+                PlatformKey::for_adapter("node").versioned_toolchain(),
+                format!("v{}/{version}", adapters::ORIGIN_VERSION)
+            );
         }
         fs::remove_file(node)?;
         assert!(!PlatformKey::for_adapter("node").known());
@@ -783,41 +715,59 @@ cat "$src" >> "$out"
         let home = tmp_dir("cargo-soundness");
         let repo = Repo::init(&home, "demo")?;
         let main = PathBuf::from(repo.get_line("main")?.unwrap().path);
-        write_file_all(&main.join("Cargo.toml"), br#"[package]
+        write_file_all(
+            &main.join("Cargo.toml"),
+            br#"[package]
 name = "demo"
 version = "0.1.0"
 edition = "2021"
 [dependencies]
 helper = { path = "helper" }
-"#);
-        write_file_all(&main.join("helper/Cargo.toml"), br#"[package]
+"#,
+        );
+        write_file_all(
+            &main.join("helper/Cargo.toml"),
+            br#"[package]
 name = "helper"
 version = "0.1.0"
 edition = "2021"
 [lib]
 proc-macro = true
-"#);
-        write_file_all(&main.join("helper/src/lib.rs"), br#"
+"#,
+        );
+        write_file_all(
+            &main.join("helper/src/lib.rs"),
+            br#"
 extern crate proc_macro;
 #[proc_macro]
 pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
-"#);
+"#,
+        );
         write_file_all(&main.join("build.rs"), br#"fn main() { println!("cargo:rustc-env=MARKER=ok"); }"#);
         write_file_all(&main.join("src/main.rs"), br#"fn main() { println!("{}:{}", env!("MARKER"), helper::id!(demo::f())); }"#);
         write_file_all(&main.join("src/lib.rs"), b"pub fn f() -> u32 { 42 }\n");
         write_file_all(&main.join("layr.toml"), b"[caches.target]\npath='target'\nadapter='cargo'\n");
-        let commit = |message: &str| repo.commit("main", CommitOptions { message: message.into(), ..Default::default() })
-            .map(|entries| entries[0].oid.clone());
-        let build = |dir: &Path| Command::new("cargo")
-            .args(["build", "--offline", "--message-format=json-render-diagnostics"])
-            .env("CARGO_TARGET_DIR", dir.join("target")).env("CARGO_INCREMENTAL", "1")
-            .current_dir(dir).output();
+        let commit = |message: &str| {
+            repo.commit("main", CommitOptions { message: message.into(), ..Default::default() })
+                .map(|entries| entries[0].oid.clone())
+        };
+        let build = |dir: &Path| {
+            Command::new("cargo")
+                .args(["build", "--offline", "--message-format=json-render-diagnostics"])
+                .env("CARGO_TARGET_DIR", dir.join("target"))
+                .env("CARGO_INCREMENTAL", "1")
+                .current_dir(dir)
+                .output()
+        };
         let units = |out: &std::process::Output| {
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-            String::from_utf8_lossy(&out.stdout).lines().filter(|line| {
-                let v: serde_json::Value = serde_json::from_str(line).unwrap();
-                v["reason"] == "compiler-artifact" && v["fresh"] == false
-            }).count()
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|line| {
+                    let v: serde_json::Value = serde_json::from_str(line).unwrap();
+                    v["reason"] == "compiler-artifact" && v["fresh"] == false
+                })
+                .count()
         };
         let output = |dir: &Path| Command::new(dir.join("target/debug/demo")).output();
         let c1 = commit("valid")?;
@@ -878,27 +828,15 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         fs::create_dir_all(work.join("b")).unwrap();
 
         let link_and_run = |obj: &Path, bin: &Path| -> i32 {
-            let status = Command::new(&cc)
-                .arg(obj)
-                .arg("-o")
-                .arg(bin)
-                .status()
-                .expect("link test obj");
+            let status = Command::new(&cc).arg(obj).arg("-o").arg(bin).status().expect("link test obj");
             assert!(status.success(), "link failed for {}", obj.display());
-            Command::new(bin)
-                .status()
-                .expect("run test bin")
-                .code()
-                .unwrap_or(-1)
+            Command::new(bin).status().expect("run test bin").code().unwrap_or(-1)
         };
 
         // Case 3a: newly preferred header earlier in -I search order MUST invalidate cache
         // AND update the emitted depfile.
         let main_c = work.join("main.c");
-        write_file_all(
-            &main_c,
-            b"#include <number.h>\nint main(void) { return NUMBER; }\n",
-        );
+        write_file_all(&main_c, b"#include <number.h>\nint main(void) { return NUMBER; }\n");
         let second_h = work.join("second/number.h");
         write_file_all(&second_h, b"#define NUMBER 11\n");
 
@@ -939,12 +877,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         let orig_mtime = fs::metadata(&first_h).unwrap().modified().unwrap();
         write_file_all(&first_h, b"#define NUMBER 33\n");
         let times = fs::FileTimes::new().set_modified(orig_mtime);
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&first_h)
-            .unwrap()
-            .set_times(times)
-            .unwrap();
+        fs::OpenOptions::new().write(true).open(&first_h).unwrap().set_times(times).unwrap();
         let r3 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &build_args).unwrap();
         assert!(matches!(r3, ActionExecOutcome::Miss { exit_code: 0, .. }));
         assert_eq!(link_and_run(&obj_o, &app_bin), 33);
@@ -980,19 +913,10 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         let ra = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_a).unwrap();
         assert!(matches!(ra, ActionExecOutcome::Miss { exit_code: 0, .. }));
         let rb = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_b).unwrap();
-        assert!(
-            matches!(rb, ActionExecOutcome::Hit { .. }),
-            "expected .o hit across output dirs, got {rb:?}"
-        );
+        assert!(matches!(rb, ActionExecOutcome::Hit { .. }), "expected .o hit across output dirs, got {rb:?}");
         let bd = fs::read_to_string(&b_d).unwrap();
-        assert!(
-            bd.contains(&format!("{}:", b_o.display())),
-            "depfile target must match b/libsample.o, got:\n{bd}"
-        );
-        assert!(
-            !bd.contains(&a_o.display().to_string()),
-            "depfile leaked producer path a/libsample.o:\n{bd}"
-        );
+        assert!(bd.contains(&format!("{}:", b_o.display())), "depfile target must match b/libsample.o, got:\n{bd}");
+        assert!(!bd.contains(&a_o.display().to_string()), "depfile leaked producer path a/libsample.o:\n{bd}");
 
         // Case 3b: identical header bytes reached via -Ileft vs -Iright produce exact depfile path.
         write_file_all(&work.join("left/number.h"), b"#define NUMBER 44\n");
@@ -1078,20 +1002,11 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             "different source path with __FILE__ must miss cache, got {r_two:?}"
         );
         let show_bin = work.join("show_file");
-        let st_link = Command::new(&cc)
-            .arg(&driver_c)
-            .arg(&sample_o)
-            .arg("-o")
-            .arg(&show_bin)
-            .status()
-            .unwrap();
+        let st_link = Command::new(&cc).arg(&driver_c).arg(&sample_o).arg("-o").arg(&show_bin).status().unwrap();
         assert!(st_link.success());
         let out_where = Command::new(&show_bin).output().unwrap();
         let printed = String::from_utf8_lossy(&out_where.stdout);
-        assert!(
-            printed.trim().ends_with("two/sample.c"),
-            "expected two/sample.c from __FILE__, got: {printed:?}"
-        );
+        assert!(printed.trim().ends_with("two/sample.c"), "expected two/sample.c from __FILE__, got: {printed:?}");
 
         // Wall-clock macro (`__TIME__`) MUST pass through transparently without caching.
         let time_c = work.join("time.c");
@@ -1110,7 +1025,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         )
         .unwrap();
         assert!(matches!(r_time, ActionExecOutcome::Passthrough { exit_code: 0 }));
-
     }
 
     #[test]
@@ -1121,66 +1035,35 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         let main_prefix = main_dir.to_string_lossy().to_string();
 
         write_file_all(&main_dir.join("src/lib.rs"), b"pub fn direct() -> u32 { 42 }\n");
-        let c1 = repo
-            .commit("main", CommitOptions { message: "init".into(), ..Default::default() })
-            .unwrap()[0]
-            .oid
-            .clone();
+        let c1 = repo.commit("main", CommitOptions { message: "init".into(), ..Default::default() }).unwrap()[0].oid.clone();
 
         let target_dir = main_dir.join("target");
         write_file_all(
             &target_dir.join("debug/deps/libdirect.d"),
-            format!("{main_prefix}/target/debug/deps/libdirect.rlib: {main_prefix}/src/lib.rs\n")
-                .as_bytes(),
+            format!("{main_prefix}/target/debug/deps/libdirect.rlib: {main_prefix}/src/lib.rs\n").as_bytes(),
         );
         write_file_all(&target_dir.join("debug/deps/libdirect.rlib"), b"DIRECT-RLIB");
 
         let platform = PlatformKey::for_adapter("cargo");
-        let saved = CacheManager::save_seed(&repo, &c1, "target", &target_dir, "cargo", &platform)
-            .unwrap();
+        let saved = CacheManager::save_seed(&repo, &c1, "target", &target_dir, "cargo", &platform).unwrap();
 
         let ci_line = repo.line_new("ci-line", Some(&c1), None).unwrap();
         let ci_prefix = PathBuf::from(&ci_line.path).to_string_lossy().to_string();
-        let decl = CacheDecl {
-            path: "target".to_string(),
-            adapter: "cargo".to_string(),
-            history: None,
-            limit_gb: None,
-        };
+        let decl = CacheDecl { path: "target".to_string(), adapter: "cargo".to_string(), history: None, limit_gb: None };
 
-        let rep = CacheManager::materialize_into_line_with_options(
-            &repo,
-            "ci-line",
-            "target",
-            &decl,
-            &c1,
-            &platform,
-            true,
-        )
-        .unwrap();
+        let rep =
+            CacheManager::materialize_into_line_with_options(&repo, "ci-line", "target", &decl, &c1, &platform, true).unwrap();
         assert!(rep.warm_hit);
         assert!(rep.exact_hit);
         assert!(!rep.cold_fallback);
         assert!(
-            !repo
-                .project_dir
-                .join("caches/_unpacked")
-                .join(saved.tree_id.to_hex())
-                .exists(),
+            !repo.project_dir.join("caches/_unpacked").join(saved.tree_id.to_hex()).exists(),
             "direct_unpack must not create caches/_unpacked/<tree_id>"
         );
-        let dep = fs::read_to_string(
-            PathBuf::from(&ci_line.path).join("target/debug/deps/libdirect.d"),
-        )
-        .unwrap();
+        let dep = fs::read_to_string(PathBuf::from(&ci_line.path).join("target/debug/deps/libdirect.d")).unwrap();
         assert!(dep.contains(&ci_prefix));
         assert!(!dep.contains(&main_prefix));
-        assert_eq!(
-            fs::read(PathBuf::from(&ci_line.path).join("target/debug/deps/libdirect.rlib"))
-                .unwrap(),
-            b"DIRECT-RLIB"
-        );
-
+        assert_eq!(fs::read(PathBuf::from(&ci_line.path).join("target/debug/deps/libdirect.rlib")).unwrap(), b"DIRECT-RLIB");
     }
 
     #[test]
@@ -1199,7 +1082,8 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         let build_live_b = target.join("debug/build/highs-sys-2222222222222222");
         write_file_all(
             &build_live_b.join("output"),
-            format!("cargo:rustc-link-search=native={old_root}/target/debug/build/highs-sys-2222222222222222/out/lib\n").as_bytes(),
+            format!("cargo:rustc-link-search=native={old_root}/target/debug/build/highs-sys-2222222222222222/out/lib\n")
+                .as_bytes(),
         );
         write_file_all(
             &build_live_b.join("root-output"),
@@ -1207,7 +1091,8 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         );
         write_file_all(
             &build_live_b.join("out/build/CMakeCache.txt"),
-            format!("CMAKE_CACHEFILE_DIR:INTERNAL={old_root}/target/debug/build/highs-sys-2222222222222222/out/build\n").as_bytes(),
+            format!("CMAKE_CACHEFILE_DIR:INTERNAL={old_root}/target/debug/build/highs-sys-2222222222222222/out/build\n")
+                .as_bytes(),
         );
 
         // An earlier-built `deps/*.rmeta` artifact + `build/*/invoked.timestamp` (5 minutes before
@@ -1250,7 +1135,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         assert_eq!(time(&build_invoked), earlier, "build/*/invoked.timestamp keeps its time");
         assert_eq!(time(&build_live_b.join("output")), out_before, "a rewritten build/*/output keeps its time");
         assert!(baseline <= earlier, "sources go at or before the oldest output");
-
     }
 
     #[cfg(unix)]
@@ -1279,8 +1163,15 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
                     args.push(home.join(flag).display().to_string());
                 }
             }
-            args.extend([mode.into(), "-MF".into(), dep.display().to_string(),
-                "-c".into(), src.display().to_string(), "-o".into(), obj.display().to_string()]);
+            args.extend([
+                mode.into(),
+                "-MF".into(),
+                dep.display().to_string(),
+                "-c".into(),
+                src.display().to_string(),
+                "-o".into(),
+                obj.display().to_string(),
+            ]);
             args
         };
         let build = |argv: &[String], direct: bool| {
@@ -1308,11 +1199,8 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             let first = format!("first{i}");
             let last = format!("last{i}");
             let joined = |name: &str| format!("{flag}{}", home.join(name).display());
-            let argv = if i < 2 {
-                args(&[flag, &first, flag, &last], "-MD")
-            } else {
-                args(&[&joined(&first), &joined(&last)], "-MD")
-            };
+            let argv =
+                if i < 2 { args(&[flag, &first, flag, &last], "-MD") } else { args(&[&joined(&first), &joined(&last)], "-MD") };
             write_file_all(&home.join(&last).join(header), b"#define CODE 1\n");
             let old = check(&argv, &format!("{last}/{header}"));
             // Even *empty* bundles bind the framework and block lower search roots.
@@ -1424,13 +1312,10 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
     #[cfg(unix)]
     #[test]
     fn direct_mode_skips_preprocessor_on_repeat_hit_and_invalidates_on_header_edit() {
-        let Some(real_cc) = ["clang", "cc", "gcc"].into_iter().find(|c| {
-            std::process::Command::new(c)
-                .arg("--version")
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        }) else {
+        let Some(real_cc) = ["clang", "cc", "gcc"]
+            .into_iter()
+            .find(|c| std::process::Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false))
+        else {
             return;
         };
         let home = tmp_dir("direct-mode-home");
@@ -1439,11 +1324,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
 
         let log_file = work.join("cc.log");
         let wrapper = work.join("clang");
-        let script = format!(
-            "#!/bin/sh\necho \"$*\" >> \"{}\"\nexec {} \"$@\"\n",
-            log_file.display(),
-            real_cc
-        );
+        let script = format!("#!/bin/sh\necho \"$*\" >> \"{}\"\nexec {} \"$@\"\n", log_file.display(), real_cc);
         fs::write(&wrapper, script).unwrap();
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -1504,10 +1385,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         let r3 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args).unwrap();
         assert!(matches!(r3, ActionExecOutcome::Miss { exit_code: 0, .. }));
         let spy_log3 = fs::read_to_string(&log_file).unwrap_or_default();
-        assert!(
-            spy_log3.split_whitespace().any(|t| t == "-E"),
-            "header edit must fall back to -E; spy log:\n{spy_log3}"
-        );
+        assert!(spy_log3.split_whitespace().any(|t| t == "-E"), "header edit must fall back to -E; spy log:\n{spy_log3}");
 
         // Repeat after edit -> Direct Mode hits again without -E!
         let _ = fs::remove_file(&log_file);
@@ -1520,7 +1398,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         );
         let st2 = ActionCache::stats(&repo.db).unwrap();
         assert_eq!(st2.direct_hits, 2);
-
     }
 
     #[cfg(unix)]
@@ -1626,10 +1503,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         let _ = fs::remove_file(&out);
         let args_b = make_args(format!("-fprofile-use={}", prof_b.display()));
         let r3 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_b).unwrap();
-        assert!(
-            matches!(r3, ActionExecOutcome::Hit { .. }),
-            "identical profdata at another path must hit cache, got {r3:?}"
-        );
+        assert!(matches!(r3, ActionExecOutcome::Hit { .. }), "identical profdata at another path must hit cache, got {r3:?}");
         assert_eq!(fs::read(&out).unwrap(), obj_v1);
 
         // 3b. With `-grecord-command-line`, identical profdata at a DIFFERENT path must NOT share
@@ -1667,10 +1541,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         // 4. Edit `prof_a` content (even inside 1s racy window) -> MUST Miss & recompile!
         write_file_all(&prof_a, b"PROFDATA-V2");
         let r4 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_a).unwrap();
-        assert!(
-            matches!(r4, ActionExecOutcome::Miss { exit_code: 0, .. }),
-            "edited profdata must invalidate cache, got {r4:?}"
-        );
+        assert!(matches!(r4, ActionExecOutcome::Miss { exit_code: 0, .. }), "edited profdata must invalidate cache, got {r4:?}");
         let obj_v2 = fs::read(&out).unwrap();
         assert!(String::from_utf8_lossy(&obj_v2).contains("PROFDATA-V2"));
         assert_ne!(obj_v1, obj_v2);
@@ -1736,15 +1607,11 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         ] {
             let pt_args = make_args(pt_flag.clone());
             let r_pt = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &pt_args).unwrap();
-            assert!(
-                matches!(r_pt, ActionExecOutcome::Passthrough { .. }),
-                "flag '{pt_flag}' must passthrough, got {r_pt:?}"
-            );
+            assert!(matches!(r_pt, ActionExecOutcome::Passthrough { .. }), "flag '{pt_flag}' must passthrough, got {r_pt:?}");
         }
-
     }
 
-        #[test]
+    #[test]
     fn eviction_after_save_is_opt_in_and_skips_trees_in_use() {
         let home = tmp_dir("evict-after-save");
         let repo = Repo::init(&home, "evict").unwrap();
@@ -1757,17 +1624,29 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             write_file_all(&src.join("artifact.bin"), &vec![b'A' + i as u8; 1000]);
             let commit = format!("{:040x}", i + 1);
             let rec = CacheManager::save_seed(&repo, &commit, "target", &src, "none", &platform).unwrap();
-            repo.db.write(|tx| {
-                tx.execute("UPDATE cache_entries SET created_at = ?1, last_used_at = ?1 WHERE commit_oid = ?2", params![used, commit])?;
-                Ok(())
-            }).unwrap();
+            repo.db
+                .write(|tx| {
+                    tx.execute(
+                        "UPDATE cache_entries SET created_at = ?1, last_used_at = ?1 WHERE commit_oid = ?2",
+                        params![used, commit],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
             recs.push(rec);
         }
         // Another cache name is never touched.
         CacheManager::save_seed(&repo, &format!("{:040x}", 9), "other", &src, "none", &platform).unwrap();
         let saved = &recs[3];
-        let count = |name: &str| repo.db.read(|c| Ok(c.query_row(
-            "SELECT COUNT(*) FROM cache_entries WHERE cache_name = ?1", params![name], |r| r.get::<_, i64>(0))?)).unwrap();
+        let count = |name: &str| {
+            repo.db
+                .read(|c| {
+                    Ok(c.query_row("SELECT COUNT(*) FROM cache_entries WHERE cache_name = ?1", params![name], |r| {
+                        r.get::<_, i64>(0)
+                    })?)
+                })
+                .unwrap()
+        };
 
         // Unset limits: nothing happens.
         let none = CacheManager::evict_after_save(&repo, saved, None, None).unwrap();
@@ -1797,7 +1676,9 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         // lock until its exec. That only delays the removal, so retry briefly.
         let mut gc = CacheManager::evict_lru(&repo, 10, u64::MAX).unwrap();
         for _ in 0..200 {
-            if gc.in_use_skipped.is_empty() { break; }
+            if gc.in_use_skipped.is_empty() {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(10));
             gc = CacheManager::evict_lru(&repo, 10, u64::MAX).unwrap();
         }
@@ -1807,10 +1688,15 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         // limit_gb = 0 still keeps the save and the recently used entry.
         let ev = CacheManager::evict_after_save(&repo, saved, None, Some(0)).unwrap();
         assert!(ev.evicted.is_empty(), "{ev:?}");
-        repo.db.write(|tx| {
-            tx.execute("UPDATE cache_entries SET last_used_at = ?1 WHERE commit_oid = ?2", params![now - 3600, recs[2].commit_oid])?;
-            Ok(())
-        }).unwrap();
+        repo.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE cache_entries SET last_used_at = ?1 WHERE commit_oid = ?2",
+                    params![now - 3600, recs[2].commit_oid],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         let ev = CacheManager::evict_after_save(&repo, saved, None, Some(0)).unwrap();
         assert_eq!(ev.evicted.len(), 1);
         assert_eq!(ev.evicted[0].reason, "limit_gb");
@@ -1828,9 +1714,26 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         fs::create_dir_all(root.join(rel)).unwrap();
         let platform = PlatformKey::current("gn-empty-test");
         let head = format!("{:040x}", 1);
-        let stage = |origin: Option<&CacheOriginMeta>| CacheManager::stage_cache(
-            &repo, &head, "graph", &root.join(rel), "gn", &platform, Some(&root), Some(rel), origin, None, &mut Default::default()).unwrap();
-        let skip = |origin| match stage(Some(&origin)) { SaveOutcome::Skipped(s) => (s.reason, s.origin_commit), out => panic!("{out:?}") };
+        let stage = |origin: Option<&CacheOriginMeta>| {
+            CacheManager::stage_cache(
+                &repo,
+                &head,
+                "graph",
+                &root.join(rel),
+                "gn",
+                &platform,
+                Some(&root),
+                Some(rel),
+                origin,
+                None,
+                &mut Default::default(),
+            )
+            .unwrap()
+        };
+        let skip = |origin| match stage(Some(&origin)) {
+            SaveOutcome::Skipped(s) => (s.reason, s.origin_commit),
+            out => panic!("{out:?}"),
+        };
         assert!(matches!(stage(None), SaveOutcome::Published(_)));
         assert_eq!(skip(CacheOriginMeta::selected("gn", Some(&platform), rel)), (SkipReason::Unknown, None));
         let built = CacheOriginMeta::verified(&head, "gn", &platform, rel);
@@ -1850,14 +1753,34 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         write_file_all(&src.join("artifact.bin"), b"old");
         CacheManager::save_seed(&repo, &old, "target", &src, "none", &platform).unwrap();
         let unused = layr_core::now_unix() - 7200;
-        repo.db.write(|tx| {
-            tx.execute("UPDATE cache_entries SET created_at = ?1, last_used_at = ?1 WHERE commit_oid = ?2", params![unused, old])?;
-            Ok(())
-        }).unwrap();
+        repo.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE cache_entries SET created_at = ?1, last_used_at = ?1 WHERE commit_oid = ?2",
+                    params![unused, old],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         write_file_all(&src.join("artifact.bin"), b"new");
         let saved = CacheManager::save_seed(&repo, &new, "target", &src, "none", &platform).unwrap();
         write_file_all(&src.join("artifact.bin"), b"replacement");
-        let SaveOutcome::Published(replacement) = CacheManager::stage_cache(&repo, &old, "target", &src, "none", &platform, None, None, None, None, &mut Default::default()).unwrap() else { panic!() };
+        let SaveOutcome::Published(replacement) = CacheManager::stage_cache(
+            &repo,
+            &old,
+            "target",
+            &src,
+            "none",
+            &platform,
+            None,
+            None,
+            None,
+            None,
+            &mut Default::default(),
+        )
+        .unwrap() else {
+            panic!()
+        };
 
         // Hold the writer lock: eviction reads its victims, then waits to delete them.
         let mut conn = repo.db.connect().unwrap();
@@ -1870,22 +1793,33 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             tx.commit().unwrap();
             eviction.join().unwrap().unwrap()
         });
-        let tree = |commit: &str| repo.db.read(|c| Ok(c.query_row(
-            "SELECT tree_id FROM cache_entries WHERE commit_oid = ?1", params![commit], |r| r.get::<_, String>(0)).ok())).unwrap();
+        let tree = |commit: &str| {
+            repo.db
+                .read(|c| {
+                    Ok(c.query_row("SELECT tree_id FROM cache_entries WHERE commit_oid = ?1", params![commit], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .ok())
+                })
+                .unwrap()
+        };
         assert_eq!(tree(&old), Some(replacement.tree_id.to_hex()), "evicted: {:?}", evicted.evicted);
 
         // `cache gc` keeps one entry: the one a restore touched while it waited, not the newer save.
-        repo.db.write(|tx| {
-            tx.execute("UPDATE cache_entries SET last_used_at = ?1", params![unused])?;
-            tx.execute("UPDATE cache_entries SET last_used_at = ?1 WHERE commit_oid = ?2", params![unused + 10, new])?;
-            Ok(())
-        }).unwrap();
+        repo.db
+            .write(|tx| {
+                tx.execute("UPDATE cache_entries SET last_used_at = ?1", params![unused])?;
+                tx.execute("UPDATE cache_entries SET last_used_at = ?1 WHERE commit_oid = ?2", params![unused + 10, new])?;
+                Ok(())
+            })
+            .unwrap();
         let mut conn = repo.db.connect().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
         let gc = std::thread::scope(|s| {
             let eviction = s.spawn(|| CacheManager::evict_lru(&repo, 1, u64::MAX));
             std::thread::sleep(Duration::from_millis(500));
-            tx.execute("UPDATE cache_entries SET last_used_at = ?1 WHERE commit_oid = ?2", params![layr_core::now_unix(), old]).unwrap();
+            tx.execute("UPDATE cache_entries SET last_used_at = ?1 WHERE commit_oid = ?2", params![layr_core::now_unix(), old])
+                .unwrap();
             tx.commit().unwrap();
             eviction.join().unwrap().unwrap()
         });
@@ -1905,52 +1839,28 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         assert!(repo.project_dir.join("caches/ephemeral").is_dir());
 
         repo.line_delete("ephemeral", false).unwrap();
-        assert!(
-            !repo.project_dir.join("caches/ephemeral").exists(),
-            "line_delete must remove caches/<line> immediately"
-        );
+        assert!(!repo.project_dir.join("caches/ephemeral").exists(), "line_delete must remove caches/<line> immediately");
 
         // Keep one active line + create orphaned dirs: stale closed line, crashed run, active run,
         // live _unpacked tree, and stale _unpacked/.tmp-* staging dir.
         repo.line_new("keep-me", None, None).unwrap();
-        write_file_all(
-            &repo.project_dir.join("caches/keep-me/target/live.o"),
-            b"live",
-        );
-        write_file_all(
-            &repo.project_dir.join("caches/stale-closed/target/old.o"),
-            b"old-closed-bytes",
-        );
-        write_file_all(
-            &repo.project_dir.join("caches/run-crashed/target/crash.o"),
-            b"crashed-run-bytes",
-        );
+        write_file_all(&repo.project_dir.join("caches/keep-me/target/live.o"), b"live");
+        write_file_all(&repo.project_dir.join("caches/stale-closed/target/old.o"), b"old-closed-bytes");
+        write_file_all(&repo.project_dir.join("caches/run-crashed/target/crash.o"), b"crashed-run-bytes");
         fs::create_dir_all(repo.project_dir.join("runs/run-active")).unwrap();
-        write_file_all(
-            &repo.project_dir.join("caches/run-active/target/active.o"),
-            b"active-run-bytes",
-        );
-        write_file_all(
-            &repo.project_dir.join("caches/_unpacked/deadbeef/file.o"),
-            b"unpacked-live",
-        );
-        write_file_all(
-            &repo.project_dir.join("caches/_unpacked/.tmp-abandoned/file.o"),
-            b"tmp-abandoned",
-        );
+        write_file_all(&repo.project_dir.join("caches/run-active/target/active.o"), b"active-run-bytes");
+        write_file_all(&repo.project_dir.join("caches/_unpacked/deadbeef/file.o"), b"unpacked-live");
+        write_file_all(&repo.project_dir.join("caches/_unpacked/.tmp-abandoned/file.o"), b"tmp-abandoned");
 
         // With a large grace window, freshly created orphans are preserved.
-        let rep_grace =
-            CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::from_secs(3600))
-                .unwrap();
+        let rep_grace = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::from_secs(3600)).unwrap();
         assert_eq!(rep_grace.removed_dirs, 0);
         assert!(repo.project_dir.join("caches/stale-closed").is_dir());
         assert!(repo.project_dir.join("caches/run-crashed").is_dir());
 
         // With Duration::ZERO, orphaned dirs are swept while active ones AND _unpacked/.tmp-*
         // staging dirs survive (staging dirs have no shared GC lease).
-        let rep =
-            CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
+        let rep = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
         assert_eq!(rep.removed_dirs, 1);
         assert!(rep.freed_bytes > 0);
         assert!(!repo.project_dir.join("caches/stale-closed").exists());
@@ -1982,15 +1892,13 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
                 parent_cache.join("shared.o").is_file(),
                 "closing parent-src must NOT delete unmarked legacy caches/parent-src while child-fork symlinks into it"
             );
-            let rep_ref =
-                CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
+            let rep_ref = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
             assert_eq!(rep_ref.removed_dirs, 0);
             assert!(parent_cache.join("shared.o").is_file());
 
             // Once child-fork is also closed, GC cleans up the now-unreferenced caches/parent-src.
             repo.line_delete("child-fork", true).unwrap();
-            let rep_after =
-                CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
+            let rep_after = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
             assert_eq!(rep_after.removed_dirs, 1);
             assert!(!repo.project_dir.join("caches/parent-src").exists());
 
@@ -2006,8 +1914,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             fs::set_permissions(&lines_dir, fs::Permissions::from_mode(orig_mode)).unwrap();
             assert!(gc_err.is_err(), "unreadable lines/ must fail closed, got {gc_err:?}");
             assert!(unref_cache.is_file());
-            let rep_recover =
-                CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
+            let rep_recover = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
             assert_eq!(rep_recover.removed_dirs, 1);
         }
 
@@ -2025,13 +1932,10 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
 
             repo_esc.line_new("ephemeral", None, None).unwrap();
             repo_esc.line_delete("ephemeral", false).unwrap();
-            let rep_esc =
-                CacheManager::clean_orphaned_cache_dirs(&repo_esc, std::time::Duration::ZERO)
-                    .unwrap();
+            let rep_esc = CacheManager::clean_orphaned_cache_dirs(&repo_esc, std::time::Duration::ZERO).unwrap();
             assert_eq!(rep_esc.removed_dirs, 0);
             assert!(outside.join("victim/precious.txt").is_file());
             assert!(outside.join("ephemeral/precious.txt").is_file());
-
         }
 
         // Concurrent `layr fork` holds the line's workspace lock while staging its cache before
@@ -2040,17 +1944,14 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             let inflight = repo.project_dir.join("caches/in-flight/target/dep.rlib");
             write_file_all(&inflight, b"staging-warm-cache");
             let lock = repo.lock_line_workspace("in-flight").unwrap();
-            let rep_busy =
-                CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
+            let rep_busy = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
             assert_eq!(rep_busy.removed_dirs, 0, "locked in-flight line cache must not be swept");
             assert!(inflight.is_file(), "in-flight cache file must remain intact while locked");
             drop(lock);
-            let rep_free =
-                CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
+            let rep_free = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
             assert_eq!(rep_free.removed_dirs, 1, "unlocked orphan dir must be swept once lock is released");
             assert!(!inflight.exists());
         }
-
     }
 
     #[cfg(unix)]
@@ -2085,9 +1986,12 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         assert!(a.join("gone").symlink_metadata().unwrap().is_dir());
         assert_eq!(fs::read_link(a.join("alias")).unwrap(), Path::new("target"));
         assert_eq!(fs::read_link(a.join("external")).unwrap(), home);
-        for (rel, original) in [("alias/object", "build"), ("node_modules/abs/code", "work"),
-            ("node_modules/self/code", "dep"), ("node_modules/cross/cycle/lib/code", "dep")]
-        {
+        for (rel, original) in [
+            ("alias/object", "build"),
+            ("node_modules/abs/code", "work"),
+            ("node_modules/self/code", "dep"),
+            ("node_modules/cross/cycle/lib/code", "dep"),
+        ] {
             assert_eq!(fs::read_to_string(b.join(rel)).unwrap(), original);
             fs::write(a.join(rel), "child").unwrap();
             assert_eq!(fs::read_to_string(b.join(rel)).unwrap(), original);
@@ -2135,9 +2039,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         let repo = Repo::init(&home, "app").unwrap();
         let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
         write_file_all(&main_dir.join("src/lib.rs"), b"pub fn f() {}\n");
-        let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0]
-            .oid
-            .clone();
+        let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
         let d = decl("target", "cargo");
 
         // A physical build dir copied into a line survives a miss untouched.
@@ -2164,7 +2066,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         let rep = CacheManager::materialize_into_line(&repo, "child", &d, &c1).unwrap();
         assert!(rep.preserved);
         assert_eq!(fs::read(rep.native_dir.join("debug/own")).unwrap(), b"OWN");
-
     }
 
     #[test]
@@ -2173,9 +2074,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         let repo = Repo::init(&home, "app").unwrap();
         let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
         write_file_all(&main_dir.join("src/lib.rs"), b"pub fn f() {}\n");
-        let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0]
-            .oid
-            .clone();
+        let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
         let d = decl("target", "cargo");
         repo.line_new("agent", Some(&c1), None).unwrap();
         let first = CacheManager::materialize_into_line(&repo, "agent", &d, &c1).unwrap();
@@ -2183,14 +2082,12 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
 
         let corrupt = home.join("corrupt");
         write_file_all(&corrupt.join("debug/.fingerprint/app-deadbeefdeadbeef/lib-app.json"), b"{ NOT JSON");
-        CacheManager::save_seed(&repo, &c1, "target", &corrupt, "cargo", &PlatformKey::for_adapter("cargo"))
-            .unwrap();
+        CacheManager::save_seed(&repo, &c1, "target", &corrupt, "cargo", &PlatformKey::for_adapter("cargo")).unwrap();
         let rep = CacheManager::materialize_into_line(&repo, "agent", &d, &c1).unwrap();
         assert!(!rep.warm_hit && rep.cold_fallback && rep.preserved);
         assert!(rep.diagnostic.as_deref().unwrap().contains("degraded cleanly"));
         assert_eq!(fs::read(rep.native_dir.join("debug/own")).unwrap(), b"OWN");
         assert!(no_tmp_leftovers(rep.native_dir.parent().unwrap()));
-
     }
 
     #[cfg(unix)]
@@ -2201,16 +2098,13 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
         write_file_all(&main_dir.join("pnpm-lock.yaml"), b"lockfileVersion: '9.0'\n");
         write_file_all(&main_dir.join("packages/demo/index.js"), b"module.exports = 1;\n");
-        let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0]
-            .oid
-            .clone();
+        let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
         let nm = main_dir.join("node_modules");
         write_file_all(&nm.join(".pnpm/lodash@4/node_modules/lodash/index.js"), b"x");
         write_file_all(&nm.join(".modules.yaml"), b"{}");
         std::os::unix::fs::symlink("../packages/demo", nm.join("demo")).unwrap();
         std::os::unix::fs::symlink(".pnpm/lodash@4/node_modules/lodash", nm.join("lodash")).unwrap();
-        CacheManager::save_seed(&repo, &c1, "node_modules", &nm, "pnpm", &PlatformKey::for_adapter("pnpm"))
-            .unwrap();
+        CacheManager::save_seed(&repo, &c1, "node_modules", &nm, "pnpm", &PlatformKey::for_adapter("pnpm")).unwrap();
 
         let d = decl("node_modules", "pnpm");
         let child = PathBuf::from(repo.line_new("child", Some(&c1), None).unwrap().path);
@@ -2261,10 +2155,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             };
             NodeAdapter("pnpm").relocate(&ctx).unwrap();
             assert_eq!(fs::read_link(direct.join("demo")).unwrap(), child.join("packages/demo"));
-            assert_eq!(
-                fs::read_link(direct.join("lodash")).unwrap(),
-                PathBuf::from(".pnpm/lodash@4/node_modules/lodash")
-            );
+            assert_eq!(fs::read_link(direct.join("lodash")).unwrap(), PathBuf::from(".pnpm/lodash@4/node_modules/lodash"));
             let bare = PathBuf::from(repo.line_new("bare", Some(&c1), None).unwrap().path);
             fs::remove_dir_all(bare.join("packages")).unwrap();
             let direct_bare = home.join("direct-nm-bare");
@@ -2281,7 +2172,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
                 .unwrap_err();
             assert!(err.to_string().contains("broken relative link"), "{err:#}");
         }
-
     }
 
     #[cfg(unix)]
@@ -2291,9 +2181,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         let repo = Repo::init(&home, "app").unwrap();
         let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
         write_file_all(&main_dir.join("layr.toml"), b"[caches.out]\npath = \"out\"\nadapter = \"ninja\"\n");
-        let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0]
-            .oid
-            .clone();
+        let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
         let src = repo.line_new("parent", Some(&c1), None).unwrap();
         let parent = PathBuf::from(&src.path);
         let native = cache_native_dir(&repo.project_dir, "parent", "out", "out");
@@ -2302,8 +2190,18 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         // An unmarked nonempty live Ninja copy has unknown history and is refused before attachment.
         write_file_all(&native.join("build.ninja"), b"rule w\n  command = echo CHILD > $out\nbuild stamp: w\n");
         let unmarked_child = PathBuf::from(repo.line_fork("parent", "child-unmarked").unwrap().path);
-        let unmarked_rep = CacheManager::adopt_or_restore(&repo, "child-unmarked", "out", &decl("out", "ninja"),
-            Some((&unmarked_child.join("out"), &parent)), &unmarked_child, &mut store::RestoreBatch::default(), none).unwrap().unwrap();
+        let unmarked_rep = CacheManager::adopt_or_restore(
+            &repo,
+            "child-unmarked",
+            "out",
+            &decl("out", "ninja"),
+            Some((&unmarked_child.join("out"), &parent)),
+            &unmarked_child,
+            &mut store::RestoreBatch::default(),
+            none,
+        )
+        .unwrap()
+        .unwrap();
         assert!(!unmarked_rep.preserved, "{unmarked_rep:?}");
         assert!(unmarked_rep.diagnostic.as_deref().is_some_and(|d| d.contains("unverified")), "{unmarked_rep:?}");
         let donor_meta = CacheOriginMeta {
@@ -2320,11 +2218,20 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             write_file_all(&native.join("build.ninja"), graph.as_bytes());
             donor_meta.save(&native).unwrap();
             let child = PathBuf::from(repo.line_fork("parent", &format!("child{i}")).unwrap().path);
-            let rep = CacheManager::adopt_or_restore(&repo, &format!("child{i}"), "out", &decl("out", "ninja"),
-                Some((&child.join("out"), &parent)), &child, &mut store::RestoreBatch::default(), none).unwrap().unwrap();
+            let rep = CacheManager::adopt_or_restore(
+                &repo,
+                &format!("child{i}"),
+                "out",
+                &decl("out", "ninja"),
+                Some((&child.join("out"), &parent)),
+                &child,
+                &mut store::RestoreBatch::default(),
+                none,
+            )
+            .unwrap()
+            .unwrap();
             let mount = home.join(format!("mnt{i}"));
-            let mut warm = store::prepare_fuse_caches(&repo, &format!("fuse{i}"), &mount,
-                Some(&c1), 0, &[], Some(&src)).unwrap();
+            let mut warm = store::prepare_fuse_caches(&repo, &format!("fuse{i}"), &mount, Some(&c1), 0, &[], Some(&src)).unwrap();
             assert!(!warm.managed_links.contains_key("out"));
             warm.finish_mount(&repo, &format!("fuse{i}"), &mount, Some(&c1), None).unwrap();
             let ninja_admitted =
@@ -2337,10 +2244,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
                     assert!(rep.diagnostic.as_deref().is_some_and(|d| d.contains(expected)), "{rep:?}");
                 } else {
                     assert!(!rep.preserved, "{rep:?}");
-                    assert!(
-                        rep.diagnostic.as_deref().is_some_and(|d| d.contains("unsupported_version")),
-                        "{rep:?}"
-                    );
+                    assert!(rep.diagnostic.as_deref().is_some_and(|d| d.contains("unsupported_version")), "{rep:?}");
                 }
             }
             if !ninja_admitted {
@@ -2369,9 +2273,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         let repo = Repo::init(&home, "app").unwrap();
         let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
         write_file_all(&main_dir.join("layr.toml"), b"[caches.build]\npath = \"out\"\nadapter = \"none\"\n");
-        let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0]
-            .oid
-            .clone();
+        let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
         let out = home.join("out-src");
         write_file_all(&out.join("bin/app"), b"APP");
         CacheManager::save_seed(&repo, &c1, "build", &out, "none", &PlatformKey::for_adapter("none")).unwrap();
@@ -2383,7 +2285,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         assert_eq!(warm.managed_links["out"], rep.native_dir.to_string_lossy());
         assert_eq!(fs::read(rep.native_dir.join("bin/app")).unwrap(), b"APP");
         assert!(fs::symlink_metadata(mount.join("out")).is_err(), "FUSE prepare must not link into the mount");
-
     }
 
     #[cfg(unix)]

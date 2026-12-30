@@ -10,12 +10,14 @@ use crate::cmd_net;
 use crate::cmd_node;
 use crate::cmd_vcs;
 use crate::context::CliCtx;
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use layr_node::{BlockBackendMode, NodeDaemonConfig};
 use std::path::{Path, PathBuf};
 
 fn is_remote_source(s: &str) -> bool {
-    ["peer://", "layr://", "layr+http://", "s3://", "s3+file://", "http://", "https://", "git://", "ssh://", "file://"].iter().any(|p| s.starts_with(p))
+    ["peer://", "layr://", "layr+http://", "s3://", "s3+file://", "http://", "https://", "git://", "ssh://", "file://"]
+        .iter()
+        .any(|p| s.starts_with(p))
         || layr_core::git_remotes::is_scp_ssh_url(s, true)
 }
 
@@ -223,28 +225,57 @@ impl ForkOptions {
         if [&self.name, &self.from, &self.from_line].into_iter().flatten().any(|s| s.trim().is_empty()) {
             bail!("workspace name and source must not be empty");
         }
-        let local = self.from.is_some() || self.attach.is_some() || !self.mount.is_empty() || self.no_private
-            || self.read_only || !self.allow_write.is_empty() || !self.deny_write.is_empty();
-        let node = self.from_state.is_some() || self.tree_id.is_some() || self.s3.is_some() || self.workspace.is_some()
-            || !self.extra_lower.is_empty() || self.remote.is_some() || self.socket.is_some()
-            || self.cache_name.is_some() || self.target_path.is_some() || self.mode.is_some()
-            || self.skip_git_mtime_sync || self.mount_crash;
+        let local = self.from.is_some()
+            || self.attach.is_some()
+            || !self.mount.is_empty()
+            || self.no_private
+            || self.read_only
+            || !self.allow_write.is_empty()
+            || !self.deny_write.is_empty();
+        let node = self.from_state.is_some()
+            || self.tree_id.is_some()
+            || self.s3.is_some()
+            || self.workspace.is_some()
+            || !self.extra_lower.is_empty()
+            || self.remote.is_some()
+            || self.socket.is_some()
+            || self.cache_name.is_some()
+            || self.target_path.is_some()
+            || self.mode.is_some()
+            || self.skip_git_mtime_sync
+            || self.mount_crash;
         if self.list && (local || node || self.from_line.is_some() || self.pod_id.is_some()) {
             bail!("--list cannot be combined with other fork options");
         }
         if self.name.is_none() && self.pod_id.is_none() && !self.restores_crash() {
-            if local { bail!("fork options require a workspace name: `layr fork <name> ...`"); }
-            if node { bail!("node and crash options require --pod-id or --from crash:<id>"); }
+            if local {
+                bail!("fork options require a workspace name: `layr fork <name> ...`");
+            }
+            if node {
+                bail!("node and crash options require --pod-id or --from crash:<id>");
+            }
         }
         if self.from.as_deref().is_some_and(|s| s.starts_with("run:"))
-            && (self.pod_id.is_some() || self.from_state.is_some() || self.tree_id.is_some()
-                || self.workspace.is_some() || self.s3.is_some() || self.mount_crash || !self.extra_lower.is_empty())
+            && (self.pod_id.is_some()
+                || self.from_state.is_some()
+                || self.tree_id.is_some()
+                || self.workspace.is_some()
+                || self.s3.is_some()
+                || self.mount_crash
+                || !self.extra_lower.is_empty())
         {
             bail!("a retained run requires a local workspace");
         }
-        if self.from_line.is_some() && (self.name.is_none() || self.pod_id.is_some() || self.from_state.is_some()
-            || self.from.is_some() || self.attach.is_some() || self.no_private
-            || self.read_only || !self.allow_write.is_empty() || !self.deny_write.is_empty())
+        if self.from_line.is_some()
+            && (self.name.is_none()
+                || self.pod_id.is_some()
+                || self.from_state.is_some()
+                || self.from.is_some()
+                || self.attach.is_some()
+                || self.no_private
+                || self.read_only
+                || !self.allow_write.is_empty()
+                || !self.deny_write.is_empty())
         {
             bail!("--from-line requires a name and cannot be combined with another source, attach or policy");
         }
@@ -252,7 +283,9 @@ impl ForkOptions {
     }
 
     /// `--from crash:<id>` restores a crash snapshot into a folder. The name is that folder, not a line.
-    pub fn restores_crash(&self) -> bool { self.from.as_deref().is_some_and(|s| s.starts_with("crash:")) }
+    pub fn restores_crash(&self) -> bool {
+        self.from.as_deref().is_some_and(|s| s.starts_with("crash:"))
+    }
 
     /// Without a name or another source, `layr fork` lists the workspaces.
     pub fn lists(&self) -> bool {
@@ -264,10 +297,19 @@ impl ForkOptions {
         if let Some(source) = self.from_line {
             cmd_vcs::fork_line(repo, name, source, &self.mount)
         } else {
-            cmd_vcs::create_line_with_policy(repo, &self.mount, cmd_vcs::LineNewArgs {
-                name, from: self.from, attach: self.attach, no_private: self.no_private,
-                read_only: self.read_only, allow_write: self.allow_write, deny_write: self.deny_write,
-            })
+            cmd_vcs::create_line_with_policy(
+                repo,
+                &self.mount,
+                cmd_vcs::LineNewArgs {
+                    name,
+                    from: self.from,
+                    attach: self.attach,
+                    no_private: self.no_private,
+                    read_only: self.read_only,
+                    allow_write: self.allow_write,
+                    deny_write: self.deny_write,
+                },
+            )
         }
     }
 }
@@ -275,25 +317,28 @@ impl ForkOptions {
 /// `layr fork` — open an instant CoW workspace (code + layers + warm caches, or `crash:<id>`).
 pub fn cmd_fork(ctx: &CliCtx, opts: ForkOptions) -> Result<()> {
     opts.validate()?;
-    if opts.lists() { return cmd_vcs::cmd_line_list(ctx); }
+    if opts.lists() {
+        return cmd_vcs::cmd_line_list(ctx);
+    }
 
     // 1. Restore a frozen crash snapshot: `layr fork [out_dir] --from crash:<state_id>`
     if let Some(ref from_spec) = opts.from
-        && let Some(state_id) = from_spec.strip_prefix("crash:") {
-            let out_dir = opts
-                .name
-                .as_deref()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(format!("./crash-{}", &state_id[..state_id.len().min(10)])));
-            return cmd_node::cmd_debug_restore(
-                ctx,
-                state_id.to_string(),
-                out_dir,
-                opts.remote,
-                opts.socket.unwrap_or_else(|| PathBuf::from(layr_node::client::DEFAULT_NODE_SOCKET)),
-                opts.mount_crash,
-            );
-        }
+        && let Some(state_id) = from_spec.strip_prefix("crash:")
+    {
+        let out_dir = opts
+            .name
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(format!("./crash-{}", &state_id[..state_id.len().min(10)])));
+        return cmd_node::cmd_debug_restore(
+            ctx,
+            state_id.to_string(),
+            out_dir,
+            opts.remote,
+            opts.socket.unwrap_or_else(|| PathBuf::from(layr_node::client::DEFAULT_NODE_SOCKET)),
+            opts.mount_crash,
+        );
+    }
 
     // 2. Cluster node CoW mount: `layr fork --pod-id <pod> ...`
     if let Some(pod_id) = opts.pod_id {
@@ -389,20 +434,11 @@ pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<()> {
                     Some(p) => (artifact, p),
                     None => {
                         let p = PathBuf::from(&artifact);
-                        let n = p
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("ext4")
-                            .to_string();
+                        let n = p.file_stem().and_then(|s| s.to_str()).unwrap_or("ext4").to_string();
                         (n, p)
                     }
                 };
-                return cmd_node::cmd_cache_save_ext4(
-                    ctx,
-                    name,
-                    img,
-                    opts.workspace.unwrap_or_else(|| PathBuf::from(".")),
-                );
+                return cmd_node::cmd_cache_save_ext4(ctx, name, img, opts.workspace.unwrap_or_else(|| PathBuf::from(".")));
             }
             "erofs" | "tree" => {
                 let erofs = fmt == "erofs";
@@ -412,9 +448,7 @@ pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<()> {
                 }
                 return cmd_collab::cmd_cache_save(ctx, Some(artifact), opts.workspace, false, erofs);
             }
-            other => bail!(
-                "unknown --format '{other}' (expected one of: tree, erofs, ext4, block-cow, crash)"
-            ),
+            other => bail!("unknown --format '{other}' (expected one of: tree, erofs, ext4, block-cow, crash)"),
         }
     }
 
@@ -498,35 +532,70 @@ impl UnifiedRunOptions {
         crate::experiment::validate(self)?;
         let ctl = &self.control;
         if [&self.rev, &self.check, &self.memo, &self.on_peer, &ctl.id, &ctl.compare]
-            .into_iter().flatten().any(|s| s.trim().is_empty())
+            .into_iter()
+            .flatten()
+            .any(|s| s.trim().is_empty())
         {
             bail!("run selectors must not be empty");
         }
         if ctl.id.is_some() {
-            if ctl.bg || self.work || self.rev.is_some() || self.check.is_some() || !self.command.is_empty()
-                || self.memo.is_some() || self.bisect.is_some() || self.on_peer.is_some() || self.sandbox
-                || self.exclusive || self.slots.is_some() || self.no_lease || self.save_caches || self.keep
-                || self.freeze_on_fail || self.no_net || self.no_private {
+            if ctl.bg
+                || self.work
+                || self.rev.is_some()
+                || self.check.is_some()
+                || !self.command.is_empty()
+                || self.memo.is_some()
+                || self.bisect.is_some()
+                || self.on_peer.is_some()
+                || self.sandbox
+                || self.exclusive
+                || self.slots.is_some()
+                || self.no_lease
+                || self.save_caches
+                || self.keep
+                || self.freeze_on_fail
+                || self.no_net
+                || self.no_private
+            {
                 bail!("run ID cannot be combined with a new command");
             }
         } else if ctl.wait || ctl.timeout.is_some() || ctl.cancel || ctl.cursor.is_some() || ctl.artifact.is_some() {
             bail!("missing run ID (use wait/timeout/cancel/cursor/artifact only with id; foreground runs wait automatically)");
         }
         ctl.wait_limit()?;
-        if ctl.cancel && ctl.timeout.is_some() { bail!("--cancel always waits for cleanup; drop --timeout"); }
+        if ctl.cancel && ctl.timeout.is_some() {
+            bail!("--cancel always waits for cleanup; drop --timeout");
+        }
         layr_run::resolve_lease_mode(self.exclusive, self.slots, self.no_lease)?;
         if self.work && (self.rev.is_some() || self.on_peer.is_some() || self.save_caches || self.bisect.is_some()) {
             bail!("--work requires a local line without a revision, --on, --bisect or --save-caches");
         }
-        if ctl.bg && (self.on_peer.is_some() || self.bisect.is_some()) { bail!("--bg requires a local run"); }
+        if ctl.bg && (self.on_peer.is_some() || self.bisect.is_some()) {
+            bail!("--bg requires a local run");
+        }
         if self.bisect.is_some()
-            && (self.rev.is_some() || self.check.is_some() || self.sandbox || self.no_private
-                || self.no_net || self.exclusive || self.slots.is_some() || self.no_lease)
+            && (self.rev.is_some()
+                || self.check.is_some()
+                || self.sandbox
+                || self.no_private
+                || self.no_net
+                || self.exclusive
+                || self.slots.is_some()
+                || self.no_lease)
         {
             bail!("--bisect cannot be combined with rev, --check, --sandbox, --no-private, --no-net, or lease flags");
         }
-        if self.memo.is_some() && (self.sandbox || self.no_private || self.no_net || self.on_peer.is_some()
-            || self.check.is_some() || self.rev.is_some() || self.work || ctl.bg || self.bisect.is_some()) {
+        if self.memo.is_some()
+            && (self.sandbox
+                || self.no_private
+                || self.no_net
+                || self.on_peer.is_some()
+                || self.check.is_some()
+                || self.rev.is_some()
+                || self.work
+                || ctl.bg
+                || self.bisect.is_some())
+        {
             bail!("--memo cannot be combined with sandbox, revision, peer, check, work, bg or bisect options");
         }
         Ok(())
@@ -539,7 +608,9 @@ pub(crate) fn build_run_digest(res: &layr_run::RunResult, job: &layr_run::Job) -
     let clip = |s: &str| {
         let mut chars = s.chars();
         let mut text: String = chars.by_ref().take(400).collect();
-        if chars.next().is_some() { text.push('…'); }
+        if chars.next().is_some() {
+            text.push('…');
+        }
         text
     };
     let mut tail = std::collections::VecDeque::<String>::new();
@@ -549,35 +620,52 @@ pub(crate) fn build_run_digest(res: &layr_run::RunResult, job: &layr_run::Job) -
     let mut input = job.reader().map(BufReader::new);
     while let Ok(reader) = &mut input {
         bytes.clear();
-        if !matches!(reader.take(4096).read_until(b'\n', &mut bytes), Ok(n) if n > 0) { break; }
-        if !bytes.ends_with(b"\n") { let _ = reader.skip_until(b'\n'); }
+        if !matches!(reader.take(4096).read_until(b'\n', &mut bytes), Ok(n) if n > 0) {
+            break;
+        }
+        if !bytes.ends_with(b"\n") {
+            let _ = reader.skip_until(b'\n');
+        }
         let line = String::from_utf8_lossy(&bytes);
         total_lines += 1;
         if tail.len() == 40 {
             let prev = tail.pop_front().unwrap();
             let lower = prev.to_ascii_lowercase();
-            let group = if ["error", "failed", "panicked", "fatal:", "assertion", "traceback"]
-                .iter().any(|key| lower.contains(key)) { Some(0) }
-                else { lower.starts_with("warning:").then_some(1) };
+            let group =
+                if ["error", "failed", "panicked", "fatal:", "assertion", "traceback"].iter().any(|key| lower.contains(key)) {
+                    Some(0)
+                } else {
+                    lower.starts_with("warning:").then_some(1)
+                };
             if let Some(i) = group {
-                if let Some((_, n)) = signals[i].iter_mut().find(|(s, _)| *s == prev) { *n += 1; }
-                else if signals[i].len() < 4 { signals[i].push((prev, 1)); }
+                if let Some((_, n)) = signals[i].iter_mut().find(|(s, _)| *s == prev) {
+                    *n += 1;
+                } else if signals[i].len() < 4 {
+                    signals[i].push((prev, 1));
+                }
             }
         }
         tail.push_back(clip(line.trim_end_matches(['\r', '\n'])));
     }
-    let mut signal_lines: Vec<_> = signals.into_iter().flatten().map(|(line, n)| {
-        if n == 1 { line } else { format!("{line} (×{n})") }
-    }).collect();
+    let mut signal_lines: Vec<_> =
+        signals.into_iter().flatten().map(|(line, n)| if n == 1 { line } else { format!("{line} (×{n})") }).collect();
     for warning in job.cache_warnings.lock().unwrap().iter() {
         signal_lines.push(clip(&format!("warning: {warning}")));
     }
     layr_api::RunDigest {
         run: res.run.clone(),
-        exit_code: res.exit_code, duration_ms: res.duration_ms, commit_oid: Some(res.commit_oid.clone()),
-        skipped: res.skipped_unchanged, reused_from_commit: res.reused_from_commit.clone(),
-        work_slots_saved: res.work_slots_saved, skipped_caches: res.skipped_caches.clone(),
-        state_id: None, log_ref: None, total_lines, signal_lines, tail: tail.into(),
+        exit_code: res.exit_code,
+        duration_ms: res.duration_ms,
+        commit_oid: Some(res.commit_oid.clone()),
+        skipped: res.skipped_unchanged,
+        reused_from_commit: res.reused_from_commit.clone(),
+        work_slots_saved: res.work_slots_saved,
+        skipped_caches: res.skipped_caches.clone(),
+        state_id: None,
+        log_ref: None,
+        total_lines,
+        signal_lines,
+        tail: tail.into(),
     }
 }
 
@@ -596,8 +684,12 @@ pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32>
         return Ok(0);
     }
     // Only the positional CLI argument accepts the check:name shorthand.
-    if opts.check.is_none() && let Some(name) = opts.rev.as_deref().and_then(|r| r.strip_prefix("check:")) {
-        if name.trim().is_empty() { bail!("missing check name"); }
+    if opts.check.is_none()
+        && let Some(name) = opts.rev.as_deref().and_then(|r| r.strip_prefix("check:"))
+    {
+        if name.trim().is_empty() {
+            bail!("missing check name");
+        }
         opts.check = Some(name.into());
         opts.rev = None;
     }
@@ -616,29 +708,57 @@ pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32>
         let lease_mode = layr_run::resolve_lease_mode(opts.exclusive, opts.slots, opts.no_lease)?;
         let workspace = opts.memo_options.workspace.clone();
         let freeze_args = |code: i32| cmd_node::DebugFreezeArgs {
-            socket: opts.socket, pod_id: None, dir: Some(workspace.clone()), workspace: Some(workspace),
-            command: Some(opts.command.join(" ")), exit_code: Some(code),
-            notes: Some(format!("auto-frozen on memo '{memo_name}' failure")), remote: opts.remote.clone(),
+            socket: opts.socket,
+            pod_id: None,
+            dir: Some(workspace.clone()),
+            workspace: Some(workspace),
+            command: Some(opts.command.join(" ")),
+            exit_code: Some(code),
+            notes: Some(format!("auto-frozen on memo '{memo_name}' failure")),
+            remote: opts.remote.clone(),
         };
         if ctx.json {
-            let rep = cmd_node::exec_memo_report(ctx, memo_name.clone(), opts.memo_options, opts.remote.clone(), lease_mode, opts.command.clone())?;
+            let rep = cmd_node::exec_memo_report(
+                ctx,
+                memo_name.clone(),
+                opts.memo_options,
+                opts.remote.clone(),
+                lease_mode,
+                opts.command.clone(),
+            )?;
             let mut v = serde_json::to_value(&rep)?;
-            if rep.exit_code != 0 && opts.freeze_on_fail && let Ok(fr) = cmd_node::exec_debug_freeze(ctx, freeze_args(rep.exit_code)) {
+            if rep.exit_code != 0
+                && opts.freeze_on_fail
+                && let Ok(fr) = cmd_node::exec_debug_freeze(ctx, freeze_args(rep.exit_code))
+            {
                 v["freeze"] = serde_json::to_value(fr)?;
             }
             ctx.emit_json(&v)?;
             return Ok(rep.exit_code);
         }
-        let code = cmd_node::cmd_memo_run(ctx, memo_name.clone(), opts.memo_options, opts.remote.clone(), lease_mode, opts.command.clone())?;
-        if code != 0 && opts.freeze_on_fail { let _ = cmd_node::cmd_debug_freeze(ctx, freeze_args(code)); }
+        let code = cmd_node::cmd_memo_run(
+            ctx,
+            memo_name.clone(),
+            opts.memo_options,
+            opts.remote.clone(),
+            lease_mode,
+            opts.command.clone(),
+        )?;
+        if code != 0 && opts.freeze_on_fail {
+            let _ = cmd_node::cmd_debug_freeze(ctx, freeze_args(code));
+        }
         return Ok(code);
     }
 
     let emit = ctx.json || opts.control.bg || opts.control.id.is_some() || opts.control.experiment();
     let propagate = opts.control.wait_limit()?.is_some() || opts.control.id.is_none();
     let reply = crate::jobs::dispatch(ctx, opts)?;
-    if emit { ctx.emit_json(&reply)?; }
-    if reply["timed_out"] == true { return Ok(crate::jobs::TIMEOUT_EXIT); }
+    if emit {
+        ctx.emit_json(&reply)?;
+    }
+    if reply["timed_out"] == true {
+        return Ok(crate::jobs::TIMEOUT_EXIT);
+    }
     let failed = matches!(reply["state"].as_str(), Some("lost" | "cancelled" | "error"));
     Ok(if propagate { reply["exit_code"].as_i64().unwrap_or(i64::from(failed)) as i32 } else { 0 })
 }
@@ -684,9 +804,25 @@ pub struct LandOptions {
 
 impl LandOptions {
     pub fn run(self, ctx: &CliCtx) -> Result<i32> {
-        let Self { rev, target, message, rebase, close, preview, expect, queue, title,
-            speculative, max_parallel, peers, drain, list_queue } = self;
-        if list_queue { return cmd_collab::cmd_queue_list(ctx).map(|_| 0); }
+        let Self {
+            rev,
+            target,
+            message,
+            rebase,
+            close,
+            preview,
+            expect,
+            queue,
+            title,
+            speculative,
+            max_parallel,
+            peers,
+            drain,
+            list_queue,
+        } = self;
+        if list_queue {
+            return cmd_collab::cmd_queue_list(ctx).map(|_| 0);
+        }
         let dispatch = speculative || !peers.is_empty();
         if drain || (rev.is_none() && dispatch) {
             return cmd_collab::cmd_queue_run(ctx, speculative, max_parallel, peers).map(|_| 0);
@@ -694,14 +830,17 @@ impl LandOptions {
         let message = (!message.is_empty()).then(|| message.join("\n\n"));
         let extra = cmd_vcs::LandExtra { message, rebase, close, preview, allow_conflicts: false };
         if ctx.json && queue && dispatch {
-            let cmd_vcs::LandOutcome::Queued(ch) = cmd_vcs::execute_land(ctx, rev, true, target, title, expect, extra)?
-            else { anyhow::bail!("expected queued land outcome"); };
+            let cmd_vcs::LandOutcome::Queued(ch) = cmd_vcs::execute_land(ctx, rev, true, target, title, expect, extra)? else {
+                anyhow::bail!("expected queued land outcome");
+            };
             let outcomes = cmd_collab::run_queue_drain(ctx, speculative, max_parallel, peers)?;
             ctx.emit_json(&serde_json::json!({ "queued": ch, "outcomes": outcomes }))?;
             return Ok(0);
         }
         let code = cmd_vcs::cmd_merge(ctx, rev, queue, target, title, expect, extra)?;
-        if queue && dispatch { cmd_collab::cmd_queue_run(ctx, speculative, max_parallel, peers)?; }
+        if queue && dispatch {
+            cmd_collab::cmd_queue_run(ctx, speculative, max_parallel, peers)?;
+        }
         Ok(code)
     }
 }
@@ -781,20 +920,10 @@ pub struct DaemonStartOptions {
 /// `layr daemon start --role local|peer|node` — one unified daemon entry point.
 pub fn cmd_daemon_start(ctx: &CliCtx, opts: DaemonStartOptions) -> Result<()> {
     match opts.role.to_ascii_lowercase().as_str() {
-        "local" => cmd_net::cmd_host_start(
-            ctx,
-            opts.listen,
-            opts.autoupdate,
-            opts.autoupdate_interval_secs,
-            opts.replace_pid,
-        ),
+        "local" => cmd_net::cmd_host_start(ctx, opts.listen, opts.autoupdate, opts.autoupdate_interval_secs, opts.replace_pid),
         "peer" => cmd_net::cmd_peer_serve(
             ctx,
-            cmd_net::PeerServeOptions {
-                listen: opts.listen,
-                pair_caps: None,
-                flags: opts.peer_flags,
-            },
+            cmd_net::PeerServeOptions { listen: opts.listen, pair_caps: None, flags: opts.peer_flags },
         ),
         "node" => {
             let mut n = opts.node;

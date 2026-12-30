@@ -25,15 +25,15 @@ pub struct StampedLru<K, V> {
 
 impl<K: Eq + Hash + Clone, V> StampedLru<K, V> {
     pub fn with_capacity(cap: usize) -> Self {
-        Self {
-            map: HashMap::with_capacity(cap),
-            order: VecDeque::with_capacity(cap.saturating_mul(2)),
-            next_stamp: 1,
-        }
+        Self { map: HashMap::with_capacity(cap), order: VecDeque::with_capacity(cap.saturating_mul(2)), next_stamp: 1 }
     }
 
-    pub fn len(&self) -> usize { self.map.len() }
-    pub fn is_empty(&self) -> bool { self.map.is_empty() }
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
 
     fn alloc_stamp(&mut self) -> u64 {
         let s = self.next_stamp;
@@ -113,8 +113,7 @@ impl<K: Eq + Hash + Clone, V> StampedLru<K, V> {
     pub fn compact_if_needed(&mut self) {
         if self.order.len() > self.map.len().saturating_mul(4).max(64) {
             let map = &self.map;
-            self.order
-                .retain(|(k, s)| map.get(k).is_some_and(|(_, cur)| *cur == *s));
+            self.order.retain(|(k, s)| map.get(k).is_some_and(|(_, cur)| *cur == *s));
         }
     }
 }
@@ -133,21 +132,13 @@ pub enum ChunkCacheKey {
     /// Canonical Git blob (`GitOid`).
     Git(GitOid),
     /// AEAD-encrypted private layer blob (`ObjectId` + layer name + key hash).
-    Encrypted {
-        id: ObjectId,
-        layer_name: String,
-        key_hash: [u8; 32],
-    },
+    Encrypted { id: ObjectId, layer_name: String, key_hash: [u8; 32] },
 }
 
 impl ChunkCacheKey {
     /// Construct a key for an AEAD-encrypted private layer blob.
     pub fn encrypted(id: ObjectId, layer_name: impl Into<String>, key: &LayerKey) -> Self {
-        Self::Encrypted {
-            id,
-            layer_name: layer_name.into(),
-            key_hash: *blake3::hash(&key.0).as_bytes(),
-        }
+        Self::Encrypted { id, layer_name: layer_name.into(), key_hash: *blake3::hash(&key.0).as_bytes() }
     }
 }
 
@@ -206,13 +197,21 @@ impl ChunkCache {
     }
 
     #[inline]
-    pub fn is_enabled(&self) -> bool { self.max_bytes > 0 }
+    pub fn is_enabled(&self) -> bool {
+        self.max_bytes > 0
+    }
     #[inline]
-    pub fn hits(&self) -> u64 { self.hits.load(Ordering::Relaxed) }
+    pub fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
     #[inline]
-    pub fn misses(&self) -> u64 { self.misses.load(Ordering::Relaxed) }
+    pub fn misses(&self) -> u64 {
+        self.misses.load(Ordering::Relaxed)
+    }
     #[inline]
-    pub fn evictions(&self) -> u64 { self.evictions.load(Ordering::Relaxed) }
+    pub fn evictions(&self) -> u64 {
+        self.evictions.load(Ordering::Relaxed)
+    }
 
     /// Whether `key` is cached, without counting a hit or promoting it.
     pub fn contains_key(&self, key: &ChunkCacheKey) -> bool {

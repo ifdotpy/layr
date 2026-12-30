@@ -27,7 +27,10 @@ fn contract() {
             DbOpens <= 10,
         });
         assert!(
-            c_exact.get(cost::Cost::ReflinkFiles) + c_exact.get(cost::Cost::ReflinkDirs) + c_exact.get(cost::Cost::CopyFallbackFiles) >= 1,
+            c_exact.get(cost::Cost::ReflinkFiles)
+                + c_exact.get(cost::Cost::ReflinkDirs)
+                + c_exact.get(cost::Cost::CopyFallbackFiles)
+                >= 1,
             "warm must materialize cached files via reflink or copy fallback: {c_exact:?}"
         );
         // 3. Advance HEAD by 1 commit and warm -> CacheHitAncestor == 1

@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::support::{layr_bin, sandbox_for};
-use layr_testkit::{assert_cost, Backend, MeasuredCost, Sandbox, TestConfig};
+use layr_testkit::{Backend, MeasuredCost, Sandbox, TestConfig, assert_cost};
 
 struct Mount(PathBuf);
 
@@ -35,12 +35,20 @@ impl Drop for Mount {
 fn mount_project(sb: &Sandbox, project: &str) -> Option<Mount> {
     let mnt = sb.dir().join("mnt");
     fs::create_dir_all(&mnt).unwrap();
-    let out = Command::new("mount").args(["-F", "-t", "layrfs"]).arg(sb.home().join("projects").join(project)).arg(&mnt).output().unwrap();
+    let out = Command::new("mount")
+        .args(["-F", "-t", "layrfs"])
+        .arg(sb.home().join("projects").join(project))
+        .arg(&mnt)
+        .output()
+        .unwrap();
     if out.status.success() {
         return Some(Mount(mnt));
     }
     let why = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert!(!TestConfig::current().requires_backend(Backend::FsKit), "the fskit backend is required but `mount -t layrfs` failed: {why}");
+    assert!(
+        !TestConfig::current().requires_backend(Backend::FsKit),
+        "the fskit backend is required but `mount -t layrfs` failed: {why}"
+    );
     eprintln!("skipped (LayrFS extension unavailable: {why})");
     None
 }
@@ -89,13 +97,19 @@ fn getdirentries(dir: &Path, buf: usize, start: Option<u64>) -> Vec<(String, u64
             // SYS_getdirentries64 = 344: the call libc `readdir` makes.
             let n = libc::syscall(344, fd, bytes.as_mut_ptr(), buf, &mut base as *mut i64);
             assert!(n >= 0, "getdirentries64 with {buf} bytes: {}", std::io::Error::last_os_error());
-            if n == 0 { break; }
+            if n == 0 {
+                break;
+            }
             let mut off = 0usize;
             while off < n as usize {
                 let d = &*(bytes.as_ptr().add(off) as *const Direntry64);
-                if d.d_reclen == 0 { break; }
+                if d.d_reclen == 0 {
+                    break;
+                }
                 let name = String::from_utf8_lossy(&d.d_name[..d.d_namlen as usize]).into_owned();
-                if name != "." && name != ".." { out.push((name, d.d_seekoff)); }
+                if name != "." && name != ".." {
+                    out.push((name, d.d_seekoff));
+                }
                 off += d.d_reclen as usize;
             }
         }
@@ -108,8 +122,13 @@ fn getdirentries(dir: &Path, buf: usize, start: Option<u64>) -> Vec<(String, u64
 /// `status` a full scan with a stated reason: skip, unless the fskit backend is required.
 fn host_is_current(sb: &Sandbox, line: &Path) -> bool {
     let (v, _) = status(sb, line);
-    let Some(reason) = v["full_scan_reason"].as_str().filter(|r| r.contains("does not track files open for writing")) else { return true };
-    assert!(!TestConfig::current().requires_backend(Backend::FsKit), "the fskit backend is required but the extension is too old: {reason}");
+    let Some(reason) = v["full_scan_reason"].as_str().filter(|r| r.contains("does not track files open for writing")) else {
+        return true;
+    };
+    assert!(
+        !TestConfig::current().requires_backend(Backend::FsKit),
+        "the fskit backend is required but the extension is too old: {reason}"
+    );
     eprintln!("skipped (the installed LayrFS extension is older than this build: {reason})");
     false
 }
@@ -120,8 +139,13 @@ fn status(sb: &Sandbox, dir: &Path) -> (serde_json::Value, MeasuredCost) {
 }
 
 fn changes(v: &serde_json::Value) -> BTreeSet<(String, String)> {
-    v["changes_by_layer"].as_object().unwrap().values().flat_map(|f| f.as_array().unwrap().iter())
-        .map(|f| (f["path"].as_str().unwrap().to_owned(), f["kind"].as_str().unwrap().to_owned())).collect()
+    v["changes_by_layer"]
+        .as_object()
+        .unwrap()
+        .values()
+        .flat_map(|f| f.as_array().unwrap().iter())
+        .map(|f| (f["path"].as_str().unwrap().to_owned(), f["kind"].as_str().unwrap().to_owned()))
+        .collect()
 }
 
 #[test]
@@ -131,9 +155,13 @@ fn fskit_live_lines_list_everything_and_status_reads_only_dirty_files() {
     let main = sb.home().join("projects/demo/lines/main");
     let names = long_names();
     fs::create_dir_all(main.join("big")).unwrap();
-    for n in &names { fs::write(main.join("big").join(n), n.as_bytes()).unwrap(); }
+    for n in &names {
+        fs::write(main.join("big").join(n), n.as_bytes()).unwrap();
+    }
     fs::create_dir_all(main.join("src")).unwrap();
-    for i in 0..300 { fs::write(main.join(format!("src/f{i}.rs")), format!("// {i}\n")).unwrap(); }
+    for i in 0..300 {
+        fs::write(main.join(format!("src/f{i}.rs")), format!("// {i}\n")).unwrap();
+    }
     fs::write(main.join("README.md"), "base\n").unwrap();
     sb.layr(layr_bin(), Some(&main), ["snap", "-m", "base"]).ok().unwrap();
     let Some(mount) = mount_project(&sb, "demo") else { return };
@@ -159,15 +187,20 @@ fn fskit_live_lines_list_everything_and_status_reads_only_dirty_files() {
         let expect: Vec<_> = full[i + 1..].iter().map(|(n, _)| n.clone()).collect();
         assert_eq!(rest, expect, "resume after entry {i}");
     }
-    let std_names: BTreeSet<String> = fs::read_dir(&big).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    let std_names: BTreeSet<String> =
+        fs::read_dir(&big).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     assert_eq!(std_names, want, "std::fs::read_dir");
     let find = Command::new("find").arg(&big).args(["-mindepth", "1", "-maxdepth", "1"]).output().unwrap();
-    let fts: BTreeSet<String> = String::from_utf8_lossy(&find.stdout).lines()
-        .map(|l| Path::new(l).file_name().unwrap().to_string_lossy().into_owned()).collect();
+    let fts: BTreeSet<String> = String::from_utf8_lossy(&find.stdout)
+        .lines()
+        .map(|l| Path::new(l).file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
     assert_eq!(fts, want, "fts (find)");
 
     // 2. A clean live line reads nothing.
-    if !host_is_current(&sb, &live) { return }
+    if !host_is_current(&sb, &live) {
+        return;
+    }
     let (v, cost) = status(&sb, &live);
     assert!(changes(&v).is_empty(), "{v}");
     assert!(v["full_scan_reason"].is_null(), "{v}");
@@ -182,8 +215,11 @@ fn fskit_live_lines_list_everything_and_status_reads_only_dirty_files() {
         String::from_utf8(out.stdout).unwrap()
     };
     let tags = git(&["ls-files", "-f"]);
-    assert!(tags.lines().all(|l| l.starts_with("h ")), "entries Git would check itself: {}",
-        tags.lines().filter(|l| !l.starts_with("h ")).take(5).collect::<Vec<_>>().join(", "));
+    assert!(
+        tags.lines().all(|l| l.starts_with("h ")),
+        "entries Git would check itself: {}",
+        tags.lines().filter(|l| !l.starts_with("h ")).take(5).collect::<Vec<_>>().join(", ")
+    );
 
     // 3. An extended attribute is native: no AppleDouble file appears, and it is not a change.
     let readme = CString::new(live.join("README.md").as_os_str().as_bytes()).unwrap();
@@ -242,7 +278,11 @@ fn fskit_live_lines_list_everything_and_status_reads_only_dirty_files() {
 }
 
 /// A shared writable mapping of `path`, `len` bytes long, and its descriptor.
-struct Mapping { fd: libc::c_int, ptr: *mut u8, len: usize }
+struct Mapping {
+    fd: libc::c_int,
+    ptr: *mut u8,
+    len: usize,
+}
 
 impl Mapping {
     fn new(path: &Path, len: usize) -> Self {
@@ -253,7 +293,8 @@ impl Mapping {
         // SAFETY: a shared mapping of a file at least len bytes long. Keep its descriptor
         // until close_fd so the test can close it independently of the mapping.
         unsafe {
-            let ptr = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, file.as_raw_fd(), 0);
+            let ptr =
+                libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, file.as_raw_fd(), 0);
             assert_ne!(ptr, libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
             Mapping { fd: file.into_raw_fd(), ptr: ptr.cast(), len }
         }
@@ -268,7 +309,10 @@ impl Mapping {
     }
     fn close_fd(&mut self) {
         // SAFETY: the descriptor this mapping opened, closed once.
-        if self.fd >= 0 { assert_eq!(unsafe { libc::close(self.fd) }, 0); self.fd = -1; }
+        if self.fd >= 0 {
+            assert_eq!(unsafe { libc::close(self.fd) }, 0);
+            self.fd = -1;
+        }
     }
 }
 
@@ -286,12 +330,16 @@ fn fskit_flushed_mapped_writes_reach_git_status_and_snap() {
     sb.layr(layr_bin(), None, ["init", "demo"]).ok().unwrap();
     let main = sb.home().join("projects/demo/lines/main");
     let len = 32;
-    for name in ["a", "b", "c"] { fs::write(main.join(name), vec![b'.'; len]).unwrap(); }
+    for name in ["a", "b", "c"] {
+        fs::write(main.join(name), vec![b'.'; len]).unwrap();
+    }
     sb.layr(layr_bin(), Some(&main), ["snap", "-m", "base"]).ok().unwrap();
     let Some(mount) = mount_project(&sb, "demo") else { return };
     sb.layr(layr_bin(), Some(&main), ["fork", "live"]).ok().unwrap();
     let live = mount.0.join("lines/live");
-    if !host_is_current(&sb, &live) { return }
+    if !host_is_current(&sb, &live) {
+        return;
+    }
     let repo = layr_core::Repo::open(sb.home(), "demo").unwrap();
     let git = |args: &[&str]| {
         let out = Command::new("git").current_dir(&live).args(args).env("LAYR_HOME", sb.home()).output().unwrap();
@@ -318,7 +366,11 @@ fn fskit_flushed_mapped_writes_reach_git_status_and_snap() {
     assert_eq!(git(&["status", "--porcelain"]), "");
 
     // 1. Written and flushed through a shared mapping while the descriptor stays open.
-    let edit = |c: u8| { let mut v = vec![b'.'; len]; v[..8].fill(c); v };
+    let edit = |c: u8| {
+        let mut v = vec![b'.'; len];
+        v[..8].fill(c);
+        v
+    };
     let m = Mapping::new(&live.join("a"), len);
     let tok = fsmonitor("0").split_once('\0').unwrap().0.to_owned();
     assert_eq!(git(&["status", "--porcelain"]), "");
@@ -353,7 +405,13 @@ fn fskit_flushed_mapped_writes_reach_git_status_and_snap() {
 /// Median nanoseconds of `op` over `n` runs, after a warm-up run.
 fn median_ns(n: usize, mut op: impl FnMut()) -> u64 {
     op();
-    let mut t: Vec<u64> = (0..n).map(|_| { let s = std::time::Instant::now(); op(); s.elapsed().as_nanos() as u64 }).collect();
+    let mut t: Vec<u64> = (0..n)
+        .map(|_| {
+            let s = std::time::Instant::now();
+            op();
+            s.elapsed().as_nanos() as u64
+        })
+        .collect();
     t.sort_unstable();
     t[n / 2]
 }
@@ -362,12 +420,16 @@ fn median_ns(n: usize, mut op: impl FnMut()) -> u64 {
 fn open_close_costs(file: &Path, n: usize) -> [u64; 3] {
     let c = &CString::new(file.as_os_str().as_bytes()).unwrap();
     // SAFETY: plain syscalls on a valid path; every descriptor opened is closed.
-    let open_close = |flags| move || unsafe {
-        let fd = libc::open(c.as_ptr(), flags);
-        assert!(fd >= 0, "open: {}", std::io::Error::last_os_error());
-        libc::close(fd);
+    let open_close = |flags| {
+        move || unsafe {
+            let fd = libc::open(c.as_ptr(), flags);
+            assert!(fd >= 0, "open: {}", std::io::Error::last_os_error());
+            libc::close(fd);
+        }
     };
-    let stat = || { fs::metadata(file).unwrap(); };
+    let stat = || {
+        fs::metadata(file).unwrap();
+    };
     [median_ns(n, stat), median_ns(n, open_close(libc::O_RDONLY)), median_ns(n, open_close(libc::O_RDWR))]
 }
 
@@ -385,7 +447,12 @@ fn fskit_open_close_cost() {
     let layrfs = open_close_costs(&mount.0.join("lines/live/a"), n);
     let us = |ns: u64| ns as f64 / 1000.0;
     for (fs_name, [stat, ro, rw]) in [("APFS", apfs), ("LayrFS", layrfs)] {
-        eprintln!("{fs_name:>6}: stat {:.1} us, open+close read-only {:.1} us, open+close for writing {:.1} us (median of {n})", us(stat), us(ro), us(rw));
+        eprintln!(
+            "{fs_name:>6}: stat {:.1} us, open+close read-only {:.1} us, open+close for writing {:.1} us (median of {n})",
+            us(stat),
+            us(ro),
+            us(rw)
+        );
     }
     // Read-only open+close must stay kernel-local (no OpenCloseHandler XPC round-trip).
     assert!(layrfs[1] < apfs[1].max(1) * 5, "read-only open+close regressed: LayrFS {} ns vs APFS {} ns", layrfs[1], apfs[1]);

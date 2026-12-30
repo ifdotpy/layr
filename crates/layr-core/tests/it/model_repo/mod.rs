@@ -41,11 +41,8 @@ fn assert_status_matches_oracle(
     label: &str,
 ) -> Result<(), TestCaseError> {
     let st = repo.status("main").unwrap();
-    let got_main: BTreeMap<String, FileChangeKind> = st
-        .changes_by_layer
-        .get("main")
-        .map(|v| v.iter().map(|c| (c.path.clone(), c.kind.clone())).collect())
-        .unwrap_or_default();
+    let got_main: BTreeMap<String, FileChangeKind> =
+        st.changes_by_layer.get("main").map(|v| v.iter().map(|c| (c.path.clone(), c.kind.clone())).collect()).unwrap_or_default();
     let got_priv: BTreeMap<String, FileChangeKind> = st
         .changes_by_layer
         .get("secrets")
@@ -82,33 +79,20 @@ fn commit_dirty_layer(
     working: &Files,
     stack: &mut Vec<CommittedState>,
 ) {
-    let commits = repo
-        .commit(
-            "main",
-            CommitOptions { message: msg, layer: Some(layer.into()), ..Default::default() },
-        )
-        .unwrap();
+    let commits = repo.commit("main", CommitOptions { message: msg, layer: Some(layer.into()), ..Default::default() }).unwrap();
     assert_eq!(commits.len(), 1);
     assert_eq!(commits[0].layer.as_str(), layer);
     if layer == "main" {
         let files = repo.read_commit_files(&commits[0]).unwrap();
         for rel in files.keys() {
-            assert!(
-                !rel.starts_with(".secret/"),
-                "LEAK: private path '{rel}' appeared in main commit {}",
-                commits[0].oid
-            );
+            assert!(!rel.starts_with(".secret/"), "LEAK: private path '{rel}' appeared in main commit {}", commits[0].oid);
         }
         *main_committed = working.clone();
     } else {
         *priv_committed = working.clone();
     }
     let heads = repo.get_line("main").unwrap().unwrap().layer_heads;
-    stack.push(CommittedState {
-        heads,
-        main: main_committed.clone(),
-        priv_: priv_committed.clone(),
-    });
+    stack.push(CommittedState { heads, main: main_committed.clone(), priv_: priv_committed.clone() });
 }
 
 fn assert_restored_state(repo: &Repo, main_dir: &Path, expected: &CommittedState, ctx: &str) {
@@ -153,11 +137,7 @@ fn read_workspace_files(root: &Path) -> BTreeMap<String, Vec<u8>> {
             if meta.is_dir() {
                 walk(base, &p, out);
             } else if meta.is_file() {
-                let rel = p
-                    .strip_prefix(base)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let rel = p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
                 out.insert(rel, fs::read(&p).unwrap());
             }
         }

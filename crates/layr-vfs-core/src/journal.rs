@@ -162,12 +162,7 @@ impl MetadataJournal {
             (ops, (JOURNAL_MAGIC.len() + valid) as u64)
         });
 
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)?;
+        let mut file = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path)?;
 
         // Truncate any torn crash tail beyond the last CRC-valid frame.
         file.set_len(offset)?;
@@ -189,7 +184,9 @@ impl MetadataJournal {
         let mut file = File::open(path)?;
         let mut header = [0; 16];
         file.read_exact(&mut header)?;
-        if &header[..8] != JOURNAL_MAGIC { return Ok(false); }
+        if &header[..8] != JOURNAL_MAGIC {
+            return Ok(false);
+        }
         let mut frame = header[8..].to_vec();
         let len = u32::from_le_bytes(frame[..4].try_into().unwrap());
         file.take(u64::from(len)).read_to_end(&mut frame)?;
@@ -201,7 +198,9 @@ impl MetadataJournal {
     /// so a torn tail is an error here, like an I/O error or a corrupt header.
     pub fn read_complete_ops(path: &Path) -> Result<Vec<JournalOp>> {
         let raw = fs::read(path)?;
-        if raw.is_empty() { return Ok(Vec::new()); }
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
         let Some(body) = raw.strip_prefix(JOURNAL_MAGIC) else {
             return Err(VfsError::Io(format!("corrupt journal header in {}", path.display())));
         };
@@ -220,7 +219,10 @@ impl MetadataJournal {
     /// Append one `JournalOp` in `O(1)` without calling `fstat` or heap allocating. Fails closed while torn.
     pub fn append(&mut self, op: &JournalOp) -> Result<u64> {
         if self.torn {
-            return Err(VfsError::Io(format!("journal {} ends in a torn frame (remount the line to compact and recover)", self.path.display())));
+            return Err(VfsError::Io(format!(
+                "journal {} ends in a torn frame (remount the line to compact and recover)",
+                self.path.display()
+            )));
         }
         self.scratch.clear();
         self.scratch.resize(8, 0);
@@ -327,8 +329,12 @@ trait JournalField: Sized {
 }
 
 impl JournalField for bool {
-    fn encode_to(&self, out: &mut Vec<u8>) { out.push(u8::from(*self)); }
-    fn decode_from(c: &mut &[u8]) -> Option<Self> { Some(*c.split_off_first()? != 0) }
+    fn encode_to(&self, out: &mut Vec<u8>) {
+        out.push(u8::from(*self));
+    }
+    fn decode_from(c: &mut &[u8]) -> Option<Self> {
+        Some(*c.split_off_first()? != 0)
+    }
 }
 macro_rules! le_int_field {
     ($( $int:ty ),*) => { $(
@@ -412,19 +418,11 @@ mod tests {
 
     #[test]
     fn roundtrip_torn_tail_and_atomic_compaction() {
-        let dir = std::env::temp_dir().join(format!(
-            "layr-journal-{}-{}",
-            std::process::id(),
-            rand::random::<u32>()
-        ));
+        let dir = std::env::temp_dir().join(format!("layr-journal-{}-{}", std::process::id(), rand::random::<u32>()));
         let path = dir.join("journal.bin");
 
         let ops = vec![
-            JournalOp::ManagedLink {
-                path: ".git".into(),
-                target: "/tmp/native-git".into(),
-                mtime_ns: 1_700_000_000_000_000_005,
-            },
+            JournalOp::ManagedLink { path: ".git".into(), target: "/tmp/native-git".into(), mtime_ns: 1_700_000_000_000_000_005 },
             JournalOp::Create {
                 path: "a.txt".into(),
                 upper_file: "e_0/files/u_1".into(),
@@ -442,11 +440,7 @@ mod tests {
                 mode: 0o644,
                 mtime_nsec: 123_456_789,
             },
-            JournalOp::EpochPush {
-                epoch_id: 0,
-                label: "before-refactor".into(),
-                timestamp: 1_750_000_002,
-            },
+            JournalOp::EpochPush { epoch_id: 0, label: "before-refactor".into(), timestamp: 1_750_000_002 },
             JournalOp::Truncate {
                 path: "a.txt".into(),
                 upper_file: "e_1/files/u_2".into(),

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use crate::support::{layr_bin, sandbox_for, Host};
+use crate::support::{Host, layr_bin, sandbox_for};
 use layr_testkit::{Backend, Sandbox};
 
 /// Rewrite `path` in place with same-size bytes and put its old `mtime` back.
@@ -19,13 +19,17 @@ fn backdated_rewrite(path: &Path, bytes: &str) {
 }
 
 /// Keys are trusted only outside the one-second racy window, so each check waits it out.
-fn settle() { std::thread::sleep(Duration::from_millis(2100)); }
+fn settle() {
+    std::thread::sleep(Duration::from_millis(2100));
+}
 
 /// A demo project whose `main` line tracks `files`, forked to a LayrFS line `live`.
 fn project(sb: &Sandbox, files: &[(&str, &str)]) -> (PathBuf, PathBuf) {
     sb.layr(layr_bin(), None, ["init", "demo"]).ok().unwrap();
     let main = sb.home().join("projects/demo/lines/main");
-    for (name, bytes) in files { fs::write(main.join(name), bytes).unwrap(); }
+    for (name, bytes) in files {
+        fs::write(main.join(name), bytes).unwrap();
+    }
     sb.layr(layr_bin(), Some(&main), ["snap", "-m", "base"]).ok().unwrap();
     sb.layr(layr_bin(), Some(&main), ["fork", "live"]).ok().unwrap();
     (main.clone(), main.with_file_name("live"))
@@ -41,7 +45,9 @@ impl Foreign {
             return None;
         }
         let (upper, work) = (sb.home().join("foreign/upper"), sb.home().join("foreign/work"));
-        for d in [&upper, &work] { fs::create_dir_all(d).unwrap(); }
+        for d in [&upper, &work] {
+            fs::create_dir_all(d).unwrap();
+        }
         let opts = format!("lowerdir={},upperdir={},workdir={}", dir.display(), upper.display(), work.display());
         let mounted = sb.cmd("fuse-overlayfs", None, ["-o", &opts, &dir.to_string_lossy()]).run().unwrap();
         assert!(mounted.success, "{}", mounted.stderr);
@@ -50,7 +56,9 @@ impl Foreign {
 }
 
 impl Drop for Foreign {
-    fn drop(&mut self) { let _ = Command::new("fusermount3").arg("-uz").arg(&self.0).status(); }
+    fn drop(&mut self) {
+        let _ = Command::new("fusermount3").arg("-uz").arg(&self.0).status();
+    }
 }
 
 /// `status` in `dir` sees every same-size rewrite that puts the old `mtime` back, and keeps no
@@ -89,7 +97,10 @@ fn a_backdated_same_size_rewrite_on_layrfs_is_never_missed(backend: Backend) {
     assert_eq!(repo.get_line("live").unwrap().unwrap().mount_kind, "fuse");
     status_sees_backdated_rewrites(&sb, "live", &live);
 
-    let ctime = |p: &Path| { let m = fs::metadata(p).unwrap(); (m.ctime(), m.ctime_nsec()) };
+    let ctime = |p: &Path| {
+        let m = fs::metadata(p).unwrap();
+        (m.ctime(), m.ctime_nsec())
+    };
     let before = ctime(&live.join("tracked"));
     backdated_rewrite(&live.join("tracked"), "CCCC");
     assert!(ctime(&live.join("tracked")) > before, "the rewrite advances ctime");
@@ -130,7 +141,9 @@ fn a_backdated_header_rewrite_on_fuse_misses_the_action_cache(backend: Backend) 
         for (round, daemon) in [(first_round, true), (first_round + 1, false)] {
             let compile = || {
                 let mut cmd = sb.cmd(&wrapper, Some(dir), ["cc", "-c", "a.c", "-o", "a.o"]).env("LAYR_ROOT", sb.layr_root());
-                if !daemon { cmd = cmd.env("LAYR_CC_NO_DAEMON", "1"); }
+                if !daemon {
+                    cmd = cmd.env("LAYR_CC_NO_DAEMON", "1");
+                }
                 let out = cmd.run().unwrap();
                 assert!(out.success, "{}\n{}", out.stdout, out.stderr);
                 fs::read(dir.join("a.o")).unwrap()

@@ -1,5 +1,5 @@
-use std::fs;
 use crate::support::{layr_ok, run_layr, tmp_dir};
+use std::fs;
 
 #[test]
 fn status_rechecks_live_paths_and_tracks_the_current_merge_base() {
@@ -10,7 +10,9 @@ fn status_rechecks_live_paths_and_tracks_the_current_merge_base() {
     layr_ok(&home, None, &["new", "app"]);
     fs::write(dir("main/x"), "base").unwrap();
     run("main", &["snap", "-m", "base"]);
-    for line in ["viewer", "a"] { run("main", &["fork", line]); }
+    for line in ["viewer", "a"] {
+        run("main", &["fork", line]);
+    }
     fs::write(dir("viewer/x"), "viewer").unwrap();
     fs::write(dir("a/x"), "live").unwrap();
     assert!(run("viewer", &["status"]).contains("also dirty in: a"));
@@ -33,7 +35,9 @@ fn status_rechecks_live_paths_and_tracks_the_current_merge_base() {
     assert_eq!(stack["unlanded_paths"], serde_json::json!(["y"]));
 
     fs::write(dir("stack/.gitignore"), "extra\n").unwrap();
-    for line in ["viewer", "stack"] { fs::write(dir(line).join("extra"), "untracked").unwrap(); }
+    for line in ["viewer", "stack"] {
+        fs::write(dir(line).join("extra"), "untracked").unwrap();
+    }
     assert_eq!(json("viewer", &["--json", "status", "extra"])["matches"], serde_json::json!([]));
     assert_eq!(json("viewer", &["--json", "status"])["overlaps"], serde_json::json!({}));
     #[cfg(unix)]
@@ -66,7 +70,9 @@ fn stale_overlaps_fold_by_default_and_expand_with_all_overlaps() {
     fs::create_dir_all(dir("main/d")).unwrap();
     fs::write(dir("main/d/f"), "dirfile\n").unwrap();
     run("main", &["snap", "-m", "base"]);
-    for line in ["viewer", "fresh", "stale", "stale-del"] { run("main", &["fork", line]); }
+    for line in ["viewer", "fresh", "stale", "stale-del"] {
+        run("main", &["fork", line]);
+    }
     fs::write(dir("viewer/x"), "viewer\n").unwrap();
     fs::write(dir("viewer/d/f"), "viewer-d\n").unwrap();
     fs::write(dir("fresh/x"), "fresh\n").unwrap();
@@ -78,7 +84,11 @@ fn stale_overlaps_fold_by_default_and_expand_with_all_overlaps() {
     let old_ts = layr_core::now_unix() - 14 * 86_400;
     let conn = rusqlite::Connection::open(home.join("projects/app/meta.sqlite")).unwrap();
     conn.execute("UPDATE lines SET created_at = ?1 WHERE name IN ('stale', 'stale-del')", [old_ts]).unwrap();
-    conn.execute("UPDATE commits SET timestamp = ?1 WHERE message_blob IN (X'6f6c6420636f6d6d6974', X'6f6c642064656c20636f6d6d6974')", [old_ts]).unwrap();
+    conn.execute(
+        "UPDATE commits SET timestamp = ?1 WHERE message_blob IN (X'6f6c6420636f6d6d6974', X'6f6c642064656c20636f6d6d6974')",
+        [old_ts],
+    )
+    .unwrap();
     drop(conn);
 
     let human = run("viewer", &["status"]);

@@ -8,7 +8,8 @@ fn contract() {
         let target = sb.dir().join("freeze-src");
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join("state.txt"), "ok\n").unwrap();
-        let (_, c) = sb.layr(layr_bin(), Some(&main), ["debug", "freeze", "--dir", target.to_str().unwrap(), "--json"]).measure().unwrap();
+        let (_, c) =
+            sb.layr(layr_bin(), Some(&main), ["debug", "freeze", "--dir", target.to_str().unwrap(), "--json"]).measure().unwrap();
         assert_cost!(c, { ObjectsWritten <= 8, SqlWriteTxns <= 4, DbOpens <= 10 });
     });
 }

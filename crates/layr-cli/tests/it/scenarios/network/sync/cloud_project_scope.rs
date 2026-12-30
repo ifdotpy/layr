@@ -15,10 +15,12 @@ fn cloud_remote_scoped_to_another_project_fails_before_any_request() -> Result<(
     for args in [&["push", "cloud"][..], &["pull", "cloud"][..], &["fetch", "cloud"][..]] {
         let out = fx.layr(&fx.main, args.iter().copied()).fails()?;
         assert!(
-            out.stderr.contains("remote 'cloud'") && out.stderr.contains("serves Layr Cloud project 'other'")
+            out.stderr.contains("remote 'cloud'")
+                && out.stderr.contains("serves Layr Cloud project 'other'")
                 && out.stderr.contains("this project is 'app'")
                 && out.stderr.contains("layr trust remote add --local cloud http://127.0.0.1:1/v2/p/app"),
-            "args={args:?} stderr={}", out.stderr
+            "args={args:?} stderr={}",
+            out.stderr
         );
     }
 

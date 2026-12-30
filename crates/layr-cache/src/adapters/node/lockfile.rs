@@ -2,8 +2,8 @@
 //! cache, read without following links, and the record of the installed lockfile that the
 //! package manager keeps in `node_modules`.
 
-use anyhow::{bail, Context, Result};
-use layr_objects::{git_hash, GitObjKind, GitOid};
+use anyhow::{Context, Result, bail};
+use layr_objects::{GitObjKind, GitOid, git_hash};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -18,9 +18,12 @@ pub(crate) const NO_LOCKFILE_SENTINEL: &str = "none";
 /// Read a `.layr-lockfile.blake3` sidecar (2.15.x reader parity; regular file only).
 pub(crate) fn legacy_lockfile_sidecar(dir: &Path) -> Option<String> {
     let p = dir.join(".layr-lockfile.blake3");
-    fs::symlink_metadata(&p).ok().filter(|m| m.is_file())
+    fs::symlink_metadata(&p)
+        .ok()
+        .filter(|m| m.is_file())
         .and_then(|_| fs::read_to_string(&p).ok())
-        .map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 /// True when `path`'s filename is one of the lockfiles hashed by 2.15.x.
@@ -93,18 +96,24 @@ fn inputs(alias: &str, root: &Path, rel: Option<&Path>) -> Result<NodeInputs> {
                 Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
             };
             let parts = [prefix.as_bytes(), name.as_bytes(), &[0], &(bytes.len() as u64).to_le_bytes(), &bytes];
-            for part in parts { hasher.update(part); }
+            for part in parts {
+                hasher.update(part);
+            }
             input_oids.insert(format!("{prefix}{name}"), Some(git_hash(GitObjKind::Blob, &bytes)));
             if LEGACY_LOCKFILES.contains(&name) {
                 found_legacy = true;
-                for part in parts { legacy_hasher.update(part); }
+                for part in parts {
+                    legacy_hasher.update(part);
+                }
             }
             let Some(&(_, manager, record)) = LOCKFILES.iter().find(|(lock, ..)| *lock == name) else {
                 has_manifests = true;
                 continue;
             };
             match &level {
-                Some(found) if found.manager != manager => bail!("ambiguous lockfiles: {} holds lockfiles of {} and {manager}", dir.display(), found.manager),
+                Some(found) if found.manager != manager => {
+                    bail!("ambiguous lockfiles: {} holds lockfiles of {} and {manager}", dir.display(), found.manager)
+                }
                 Some(_) => {}
                 None => level = Some(Lock { path, manager, record, bytes }),
             }
@@ -161,14 +170,21 @@ pub(crate) fn installed_at(alias: &str, root: &Path, rel: &Path, modules_dir: &P
 
 /// Why a path has no contained leaf: a parent does not exist, or the path or a parent is unsafe.
 #[derive(PartialEq)]
-enum NotContained { MissingParent, Unsafe }
+enum NotContained {
+    MissingParent,
+    Unsafe,
+}
 
 /// Walk intermediate components of `rel` under `base` with `symlink_metadata`, rejecting any
 /// intermediate symlink or non-directory, and return the final leaf path.
 fn resolve_contained_path(base: &Path, rel: &str) -> Result<PathBuf, NotContained> {
-    if rel.contains('\0') { return Err(NotContained::Unsafe); }
+    if rel.contains('\0') {
+        return Err(NotContained::Unsafe);
+    }
     let comps: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
-    if comps.iter().any(|&c| c == "." || c == "..") { return Err(NotContained::Unsafe); }
+    if comps.iter().any(|&c| c == "." || c == "..") {
+        return Err(NotContained::Unsafe);
+    }
     let Some((leaf, parents)) = comps.split_last() else { return Err(NotContained::Unsafe) };
     let mut cur = base.to_path_buf();
     for c in parents {
@@ -209,7 +225,9 @@ impl Lock {
     }
 }
 
-fn json(bytes: &[u8]) -> Option<Value> { serde_json::from_slice(bytes).ok() }
+fn json(bytes: &[u8]) -> Option<Value> {
+    serde_json::from_slice(bytes).ok()
+}
 
 /// pnpm records the lockfile it installed in `.pnpm/lock.yaml`. A lockfile that also locks pnpm
 /// itself or config dependencies starts with `---` and a document whose importers hold only
@@ -218,7 +236,8 @@ fn json(bytes: &[u8]) -> Option<Value> { serde_json::from_slice(bytes).ok() }
 fn pnpm_installed(lock: &[u8], record: &[u8]) -> bool {
     let (Ok(lock), Ok(record)) = (std::str::from_utf8(lock), std::str::from_utf8(record)) else { return false };
     let (lock, record) = (lf(lock), lf(record));
-    let boundaries = lock.lines().filter(|l| l.strip_prefix("---").is_some_and(|r| r.is_empty() || r.starts_with([' ', '\t']))).count();
+    let boundaries =
+        lock.lines().filter(|l| l.strip_prefix("---").is_some_and(|r| r.is_empty() || r.starts_with([' ', '\t']))).count();
     let main = match lock.strip_prefix("---\n").and_then(|l| l.split_once("\n---\n")) {
         Some((env, main)) if boundaries == 2 && pnpm_env_document(env) => main,
         None if boundaries == 0 => &lock,
@@ -231,7 +250,8 @@ fn pnpm_installed(lock: &[u8], record: &[u8]) -> bool {
 fn pnpm_env_document(doc: &str) -> bool {
     let importers = doc.lines().skip_while(|l| *l != "importers:").skip(1).take_while(|l| l.is_empty() || l.starts_with(' '));
     let mut fields = importers.filter(|l| l.starts_with("    ") && !l.starts_with("     ")).peekable();
-    doc.starts_with("lockfileVersion:") && fields.peek().is_some()
+    doc.starts_with("lockfileVersion:")
+        && fields.peek().is_some()
         && fields.all(|l| l.starts_with("    configDependencies:") || l.starts_with("    packageManagerDependencies:"))
 }
 
@@ -241,8 +261,7 @@ fn lf(text: &str) -> Cow<'_, str> {
 }
 
 fn split_node_modules(path: &str) -> Option<(&str, &str)> {
-    path.strip_prefix("node_modules/").map(|rest| ("", rest))
-        .or_else(|| path.split_once("/node_modules/"))
+    path.strip_prefix("node_modules/").map(|rest| ("", rest)).or_else(|| path.split_once("/node_modules/"))
 }
 
 /// Where the package `path` is on disk: at `(modules_dir, rest)` in a staged cache, else below `dir`.
@@ -257,7 +276,13 @@ fn npm_package_path(dir: &Path, staged_leaf: Option<(&Path, &str)>, path: &str) 
 
 /// An optional package omitted from npm's hidden lockfile must be genuinely absent on disk (with no
 /// symlinked parent dirs) or, if present, match the lockfile's recorded version/link.
-fn npm_optional_absent_or_installed(dir: &Path, staged_leaf: Option<(&Path, &str)>, lock: &Map<String, Value>, path: &str, want: &Value) -> bool {
+fn npm_optional_absent_or_installed(
+    dir: &Path,
+    staged_leaf: Option<(&Path, &str)>,
+    lock: &Map<String, Value>,
+    path: &str,
+    want: &Value,
+) -> bool {
     match npm_package_path(dir, staged_leaf, path) {
         Ok(at) => match layr_objects::fsutil::lstat_opt(&at) {
             Ok(None) => true,
@@ -273,16 +298,21 @@ fn npm_optional_absent_or_installed(dir: &Path, staged_leaf: Option<(&Path, &str
 /// rewrites it without installing, so each listed package must also be installed (see
 /// [`npm_package_installed`]). Two packages of one version from different sources look the same.
 fn npm_installed(dir: &Path, staged: Option<(&str, &Path)>, lock: &[u8], hidden: &[u8]) -> bool {
-    fn packages(v: &Value) -> Option<&Map<String, Value>> { v.get("packages")?.as_object() }
+    fn packages(v: &Value) -> Option<&Map<String, Value>> {
+        v.get("packages")?.as_object()
+    }
     let (Some(lock), Some(hidden)) = (json(lock), json(hidden)) else { return false };
     let (Some(lock), Some(hidden)) = (packages(&lock), packages(&hidden)) else { return false };
     let installed = |(path, _): &(&String, &Value)| split_node_modules(path).is_some();
     let same = |a: &Value, b: &Value| ["version", "resolved", "integrity", "link"].iter().all(|f| a.get(f) == b.get(f));
     // Check one package at its staged place. One that belongs to a sibling cache directory, outside the staged tree, passes.
-    let check = |p: &str, pkg: &Value, by: fn(&Path, Option<(&Path, &str)>, &Map<String, Value>, &str, &Value) -> bool| match staged {
-        None => by(dir, None, lock, p, pkg),
-        Some((prefix, m)) => p.strip_prefix(prefix).and_then(|r| r.strip_prefix('/')).is_none_or(|rest| by(dir, Some((m, rest)), lock, p, pkg)),
-    };
+    let check =
+        |p: &str, pkg: &Value, by: fn(&Path, Option<(&Path, &str)>, &Map<String, Value>, &str, &Value) -> bool| match staged {
+            None => by(dir, None, lock, p, pkg),
+            Some((prefix, m)) => {
+                p.strip_prefix(prefix).and_then(|r| r.strip_prefix('/')).is_none_or(|rest| by(dir, Some((m, rest)), lock, p, pkg))
+            }
+        };
     hidden.iter().filter(installed).all(|(p, got)| lock.contains_key(p) && check(p, got, npm_package_installed))
         && lock.iter().filter(installed).all(|(p, want)| match hidden.get(p) {
             Some(got) => same(want, got),
@@ -293,21 +323,42 @@ fn npm_installed(dir: &Path, staged: Option<(&str, &Path)>, lock: &[u8], hidden:
 /// A package at `path` below `dir` (or mapped via `(modules_dir, rest)` when verifying a staged
 /// cache) is installed as recorded: a real directory whose manifest has the recorded version, or a
 /// link resolving from its logical workspace path to the recorded target inside `dir`.
-fn npm_package_installed(dir: &Path, staged_leaf: Option<(&Path, &str)>, lock: &Map<String, Value>, path: &str, got: &Value) -> bool {
-    let normal_rel = |p: &str| !p.contains('\0') && Path::new(p).components().all(|c| matches!(c, std::path::Component::Normal(_)));
-    if !normal_rel(path) { return false; }
+fn npm_package_installed(
+    dir: &Path,
+    staged_leaf: Option<(&Path, &str)>,
+    lock: &Map<String, Value>,
+    path: &str,
+    got: &Value,
+) -> bool {
+    let normal_rel =
+        |p: &str| !p.contains('\0') && Path::new(p).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    if !normal_rel(path) {
+        return false;
+    }
     let version = |at: &Path| {
         let pkg = at.join("package.json");
-        fs::symlink_metadata(&pkg).ok().filter(|m| m.is_file()).and_then(|_| fs::read(&pkg).ok()).and_then(|b| json(&b)).map(|m| m.get("version").cloned())
+        fs::symlink_metadata(&pkg)
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|_| fs::read(&pkg).ok())
+            .and_then(|b| json(&b))
+            .map(|m| m.get("version").cloned())
     };
     let logical = dir.join(path);
     let Ok(at) = npm_package_path(dir, staged_leaf, path) else { return false };
     if got.get("link") != Some(&true.into()) {
         return fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) && version(&at) == Some(got.get("version").cloned());
     }
-    let (Some(target), Ok(link), Ok(canon_dir)) = (got.get("resolved").and_then(Value::as_str), fs::read_link(&at), fs::canonicalize(dir)) else { return false };
-    let (actual, want) = (super::lexical_join(logical.parent().unwrap_or(dir), &link), super::lexical_join(dir, Path::new(target)));
-    let same = fs::canonicalize(&actual).ok().zip(fs::canonicalize(&want).ok())
+    let (Some(target), Ok(link), Ok(canon_dir)) =
+        (got.get("resolved").and_then(Value::as_str), fs::read_link(&at), fs::canonicalize(dir))
+    else {
+        return false;
+    };
+    let (actual, want) =
+        (super::lexical_join(logical.parent().unwrap_or(dir), &link), super::lexical_join(dir, Path::new(target)));
+    let same = fs::canonicalize(&actual)
+        .ok()
+        .zip(fs::canonicalize(&want).ok())
         .is_some_and(|(a, w)| a == w && w.starts_with(&canon_dir));
     same && version(&want).is_some_and(|v| lock.get(target).is_none_or(|t| t.get("version").cloned() == v))
 }
@@ -324,8 +375,13 @@ fn yarn_installed(lock: &[u8], record: impl FnOnce() -> Option<Vec<u8>>) -> Opti
     let classic = lock.lines().take_while(comment).any(|l| l == "# yarn lockfile v1");
     let mut body = lock.lines().skip_while(comment);
     let berry = body.next() == Some("__metadata:")
-        && body.take_while(|l| l.starts_with("  ")).any(|l| l.strip_prefix("  version: ").is_some_and(|v| v.parse::<u32>().is_ok()))
-        && lock.lines().filter_map(|l| l.strip_prefix("  ")).filter(|f| !f.starts_with(' '))
+        && body
+            .take_while(|l| l.starts_with("  "))
+            .any(|l| l.strip_prefix("  version: ").is_some_and(|v| v.parse::<u32>().is_ok()))
+        && lock
+            .lines()
+            .filter_map(|l| l.strip_prefix("  "))
+            .filter(|f| !f.starts_with(' '))
             .all(|f| f.split_once(':').is_some_and(|(key, _)| !key.contains(' ')));
     match (classic, berry) {
         (false, true) => Some(false),
@@ -346,18 +402,26 @@ fn yarn_classic_installed(lock: &str, record: &Value) -> bool {
     let (mut patterns, mut resolved, mut block) = (Vec::new(), None, false);
     for line in lock.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
         if line.starts_with("    ") {
-            if !block { return false; }
+            if !block {
+                return false;
+            }
         } else if let Some(field) = line.strip_prefix("  ") {
             block = field.ends_with(':');
-            if patterns.is_empty() || !block && field.split_once(' ').is_none_or(|(_, v)| v.is_empty()) { return false; }
+            if patterns.is_empty() || !block && field.split_once(' ').is_none_or(|(_, v)| v.is_empty()) {
+                return false;
+            }
             if let Some(source) = field.strip_prefix("resolved ") {
-                if resolved.is_some() { return false; }
+                if resolved.is_some() {
+                    return false;
+                }
                 let Some(source) = yarn_string(source) else { return false };
                 resolved = Some(source);
             }
         } else {
             let Some(next) = line.strip_suffix(':').and_then(yarn_patterns) else { return false };
-            if !recorded_as(&patterns, &resolved) || !next.iter().all(|p| seen.insert(p.clone())) { return false; }
+            if !recorded_as(&patterns, &resolved) || !next.iter().all(|p| seen.insert(p.clone())) {
+                return false;
+            }
             (patterns, resolved, block) = (next, None, false);
         }
     }
@@ -398,20 +462,29 @@ pub(super) fn verify_lockfile(
     let is_legacy = origin.is_some_and(|m| m.version < crate::adapters::ORIGIN_VERSION && m.install_identity.is_none())
         && crate::adapters::legacy_rows_enabled();
     if is_legacy {
-        let recorded = origin.and_then(|m| m.lockfile_hash.as_deref())
-            .context("node_modules cache missing recorded lockfile hash")?;
+        let recorded =
+            origin.and_then(|m| m.lockfile_hash.as_deref()).context("node_modules cache missing recorded lockfile hash")?;
         if recorded == NO_LOCKFILE_SENTINEL && parsed.has_manifests {
             bail!("node_modules lockfile stale: legacy lockless cache cannot verify package manifests");
         }
         if recorded != parsed.legacy_id && recorded != parsed.v3_id {
-            bail!("node_modules lockfile stale: legacy lockfile changed (cached={}, workspace={})", short(recorded), short(&parsed.legacy_id));
+            bail!(
+                "node_modules lockfile stale: legacy lockfile changed (cached={}, workspace={})",
+                short(recorded),
+                short(&parsed.legacy_id)
+            );
         }
         return Ok(());
     }
-    let recorded = origin.and_then(|m| m.install_identity.as_deref().or(m.lockfile_hash.as_deref()))
+    let recorded = origin
+        .and_then(|m| m.install_identity.as_deref().or(m.lockfile_hash.as_deref()))
         .context("node_modules cache missing recorded lockfile hash")?;
     if recorded != parsed.v3_id {
-        bail!("node_modules lockfile stale: lockfiles, manifests or manager changed (cached={}, workspace={})", short(recorded), short(&parsed.v3_id));
+        bail!(
+            "node_modules lockfile stale: lockfiles, manifests or manager changed (cached={}, workspace={})",
+            short(recorded),
+            short(&parsed.v3_id)
+        );
     }
     Ok(())
 }

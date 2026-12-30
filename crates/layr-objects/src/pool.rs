@@ -1,11 +1,13 @@
-use crate::crypto::LayerKey;
 use crate::cost::{self, Cost};
-use crate::fsutil::{ctime_marker, has_trusted_ctime, time_parts, FileStatKey, StatAt};
-use crate::git_codec::{decode_loose_git, encode_loose_git, GitObjKind};
-use crate::git_pack::{encode_pack_entry, GitPackSet, GitPackWriter, ObjectTooLarge, PackWrite, SourceGitObjects, MAX_PACKED_OBJECT};
+use crate::crypto::LayerKey;
+use crate::fsutil::{FileStatKey, StatAt, ctime_marker, has_trusted_ctime, time_parts};
+use crate::git_codec::{GitObjKind, decode_loose_git, encode_loose_git};
+use crate::git_pack::{
+    GitPackSet, GitPackWriter, MAX_PACKED_OBJECT, ObjectTooLarge, PackWrite, SourceGitObjects, encode_pack_entry,
+};
 use crate::id::{GitOid, ObjectId};
 use crate::pack::{PackCompactReport, PackGcCandidate, PackGcReport, PackStore};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -46,7 +48,9 @@ fn touch_existing_file(path: &Path, min_len: u64) -> bool {
 
 /// Count a write that an already stored copy replaced.
 fn deduped(reused: bool) -> bool {
-    if reused { cost::inc(Cost::ObjectsDeduped); }
+    if reused {
+        cost::inc(Cost::ObjectsDeduped);
+    }
     reused
 }
 
@@ -90,16 +94,25 @@ pub struct TreeEntry {
     pub symlink_target: Option<String>,
 }
 
-fn is_zero(n: &u32) -> bool { *n == 0 }
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
 
 impl TreeEntry {
     /// The recorded `mtime`, or `None` when none was recorded (both parts zero). A time before
     /// 1970 or with invalid nanoseconds is an error: a restore cannot order it, so it fails
     /// rather than give the entry the time of the restore.
     pub fn modified(&self) -> Result<Option<SystemTime>> {
-        if (self.mtime, self.mtime_nsec) == (0, 0) { return Ok(self.epoch_mtime.then_some(UNIX_EPOCH)); }
-        if self.mtime < 0 || self.mtime_nsec >= 1_000_000_000 { bail!("{} has a time before 1970 or an invalid one", self.name); }
-        UNIX_EPOCH.checked_add(Duration::new(self.mtime as u64, self.mtime_nsec)).map(Some).with_context(|| format!("{} has a time out of range", self.name))
+        if (self.mtime, self.mtime_nsec) == (0, 0) {
+            return Ok(self.epoch_mtime.then_some(UNIX_EPOCH));
+        }
+        if self.mtime < 0 || self.mtime_nsec >= 1_000_000_000 {
+            bail!("{} has a time before 1970 or an invalid one", self.name);
+        }
+        UNIX_EPOCH
+            .checked_add(Duration::new(self.mtime as u64, self.mtime_nsec))
+            .map(Some)
+            .with_context(|| format!("{} has a time out of range", self.name))
     }
 }
 
@@ -199,7 +212,9 @@ pub struct GitPackPinGuard {
 }
 
 impl Drop for GitPackPinGuard {
-    fn drop(&mut self) { self.packs.pin_exit(); }
+    fn drop(&mut self) {
+        self.packs.pin_exit();
+    }
 }
 
 impl std::fmt::Debug for ObjectPool {
@@ -231,13 +246,18 @@ impl ObjectPool {
     /// OIDs and the final non-tag `(oid, kind)` (or `Ok(None)` if `allow_missing` and an object
     /// is absent from a local-only pool). Fails closed on cycles, decode errors, and read/fetch errors.
     pub fn peel_git_tag_chain(
-        &self, start: &GitOid, pinned: bool, allow_missing: bool,
+        &self,
+        start: &GitOid,
+        pinned: bool,
+        allow_missing: bool,
     ) -> Result<Option<(Vec<GitOid>, GitOid, GitObjKind)>> {
         let mut cur = *start;
         let mut tags = Vec::new();
         let mut seen = HashSet::new();
         loop {
-            if !seen.insert(cur) { bail!("Git tag cycle detected at {cur}"); }
+            if !seen.insert(cur) {
+                bail!("Git tag cycle detected at {cur}");
+            }
             if allow_missing && self.fetcher.is_none() && !self.git_object_exists(&cur)? {
                 return Ok(None);
             }
@@ -245,8 +265,7 @@ impl ObjectPool {
             match res {
                 Ok((GitObjKind::Tag, raw)) => {
                     tags.push(cur);
-                    let (next, _) = crate::decode_git_tag(&raw)
-                        .with_context(|| format!("decode Git tag {cur}"))?;
+                    let (next, _) = crate::decode_git_tag(&raw).with_context(|| format!("decode Git tag {cur}"))?;
                     cur = next;
                 }
                 Ok((kind, _)) => return Ok(Some((tags, cur, kind))),
@@ -260,7 +279,9 @@ impl ObjectPool {
         self.git_packs.reload();
     }
 
-    pub fn reload_git_packs_if_changed(&self) { self.git_packs.reload_if_changed(); }
+    pub fn reload_git_packs_if_changed(&self) {
+        self.git_packs.reload_if_changed();
+    }
 
     pub fn compact_loose_raw_blobs(
         &self,
@@ -271,7 +292,12 @@ impl ObjectPool {
         self.packs.compact_loose_raw_blobs(&self.root.join("blobs"), live_blobs, budget_bytes, min_count)
     }
 
-    pub fn plan_gc_packs_at(&self, live_blobs: &HashSet<ObjectId>, cutoff: SystemTime, grace: Duration) -> (PackGcReport, Vec<PackGcCandidate>) {
+    pub fn plan_gc_packs_at(
+        &self,
+        live_blobs: &HashSet<ObjectId>,
+        cutoff: SystemTime,
+        grace: Duration,
+    ) -> (PackGcReport, Vec<PackGcCandidate>) {
         self.packs.plan_gc_packs_at(live_blobs, cutoff, grace)
     }
 
@@ -292,10 +318,14 @@ impl ObjectPool {
         use std::io::ErrorKind;
         let file = match fs::File::open(self.root.join(".snapshot.lock")) {
             Ok(f) => f,
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::Unsupported) => return Ok(None),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::Unsupported) => {
+                return Ok(None);
+            }
             Err(e) => return Err(e.into()),
         };
-        let locked = if blocking { file.lock_shared() } else {
+        let locked = if blocking {
+            file.lock_shared()
+        } else {
             match file.try_lock_shared() {
                 Ok(()) => Ok(()),
                 Err(fs::TryLockError::WouldBlock) => return Ok(None),
@@ -324,7 +354,9 @@ impl ObjectPool {
             let deadline = std::time::Instant::now() + Duration::from_millis(25);
             while std::time::Instant::now() < deadline {
                 let t1 = sample()?;
-                if t1 > t0 { return Ok(t1); }
+                if t1 > t0 {
+                    return Ok(t1);
+                }
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
@@ -380,7 +412,9 @@ impl ObjectPool {
         if !fs::symlink_metadata(self.git_objects_dir())?.is_dir() {
             bail!("{} is a symlink or not a directory", self.git_objects_dir().display());
         }
-        if !fs::symlink_metadata(self.git_packs.dir()).is_ok_and(|m| m.is_dir()) { return Ok(false); }
+        if !fs::symlink_metadata(self.git_packs.dir()).is_ok_and(|m| m.is_dir()) {
+            return Ok(false);
+        }
         let Ok(_pin) = self.import_pin() else { return Ok(false) };
         let Ok(Some((pack, _))) = self.git_packs.lookup(oid) else { return Ok(false) };
         Ok(crate::git_pack::freshen_pack(pack.path()).is_ok())
@@ -388,7 +422,9 @@ impl ObjectPool {
 
     /// Check one transfer batch under the GC barrier. Release it before any network I/O.
     pub fn missing_git_for_transfer(&self, oids: &[GitOid]) -> Result<HashSet<GitOid>> {
-        if oids.is_empty() { return Ok(HashSet::new()); }
+        if oids.is_empty() {
+            return Ok(HashSet::new());
+        }
         let _pin = self.import_pin()?;
         self.git_packs.reload_if_changed();
         Ok(oids.par_iter().copied().filter(self.needs_git_write()).collect())
@@ -408,7 +444,9 @@ impl ObjectPool {
             let packed = packs.iter().any(|(pack, fresh)| {
                 pack.find(oid).is_some() && *fresh.get_or_init(|| crate::git_pack::freshen_pack(pack.path()).is_ok())
             });
-            if packed { return false; }
+            if packed {
+                return false;
+            }
             !touch_existing_file(&self.git_path(oid), MIN_GIT_OBJECT_LEN)
         }
     }
@@ -416,7 +454,9 @@ impl ObjectPool {
     /// A shared hold on the GC snapshot barrier (`objects/.snapshot.lock`). GC marks and removes
     /// Git packs under the exclusive lock, so neither happens between an import's first
     /// [`Self::missing_git`] and the ref that makes its objects reachable.
-    pub fn import_pin(&self) -> Result<fs::File> { self.lock_gc_shared() }
+    pub fn import_pin(&self) -> Result<fs::File> {
+        self.lock_gc_shared()
+    }
 
     /// Whether any copy of `oid` exists, even a damaged loose file that `has_git` rejects. Fails
     /// when it is in no readable pack and a pack could not be opened.
@@ -437,15 +477,25 @@ impl ObjectPool {
     /// These are payload lengths, not RSS. Allocation slack, codec state, indexes, caller
     /// memory and the process-wide 64 MiB delta cache are separate.
     pub fn import_git_objects_packed(
-        &self, objects_dir: &Path, oids: &[GitOid], keep: &(dyn Fn(GitObjKind, &[u8]) -> bool + Sync),
+        &self,
+        objects_dir: &Path,
+        oids: &[GitOid],
+        keep: &(dyn Fn(GitObjKind, &[u8]) -> bool + Sync),
     ) -> Result<PackedImport> {
         self.import_git_objects_packed_limited(objects_dir, oids, keep, MAX_PACKED_OBJECT, PACK_IMPORT_BUFFER)
     }
 
     pub(crate) fn import_git_objects_packed_limited(
-        &self, objects_dir: &Path, oids: &[GitOid], keep: &(dyn Fn(GitObjKind, &[u8]) -> bool + Sync), limit: usize, budget: usize,
+        &self,
+        objects_dir: &Path,
+        oids: &[GitOid],
+        keep: &(dyn Fn(GitObjKind, &[u8]) -> bool + Sync),
+        limit: usize,
+        budget: usize,
     ) -> Result<PackedImport> {
-        if oids.is_empty() { return Ok(PackedImport::default()); }
+        if oids.is_empty() {
+            return Ok(PackedImport::default());
+        }
         let limit = limit.min(MAX_PACKED_OBJECT);
         let src = SourceGitObjects::open(objects_dir, limit)?;
         let mut writer = GitPackWriter::create(&self.root.join("tmp"), u32::try_from(oids.len())?)?;
@@ -463,7 +513,9 @@ impl ObjectPool {
             match src.read_limited(oid, cap) {
                 Ok(Some((kind, body))) => {
                     let entry = encode_pack_entry(kind, &body)?;
-                    if entry.len() + body.len() > slot(cap) { bail!("encoded Git object {oid} exceeds its slot"); }
+                    if entry.len() + body.len() > slot(cap) {
+                        bail!("encoded Git object {oid} exceeds its slot");
+                    }
                     Ok(Fetched::Packed(entry, keep(kind, &body)))
                 }
                 Ok(None) => Ok(Fetched::Absent),
@@ -496,7 +548,9 @@ impl ObjectPool {
                     Fetched::Packed(entry, keep) => {
                         writer.append(*oid, &entry)?;
                         cost::add(Cost::ObjectBytesWritten, entry.len() as u64);
-                        if keep { out.kept.push(*oid); }
+                        if keep {
+                            out.kept.push(*oid);
+                        }
                     }
                     Fetched::Absent => out.absent.push(*oid),
                     Fetched::Large => out.large.push(*oid),
@@ -505,7 +559,9 @@ impl ObjectPool {
             }
         }
         out.packed = oids.len() - out.absent.len() - out.large.len();
-        if out.packed == 0 { return Ok(out); }
+        if out.packed == 0 {
+            return Ok(out);
+        }
         if let PackWrite::Written(_) = writer.finish(self.git_packs.dir())? {
             cost::inc(Cost::GitPacksWritten);
             cost::add(Cost::GitObjectsPacked, out.packed as u64);
@@ -537,7 +593,9 @@ impl ObjectPool {
     /// Lock-free atomic write (temp file + rename, optional mode 0600 for private blobs).
     /// Only deduplicates when the existing file is valid AND its mtime was successfully refreshed.
     fn atomic_write(&self, dst: &Path, bytes: &[u8], private: bool, min_len: u64) -> Result<()> {
-        if deduped(touch_existing_file(dst, min_len)) { return Ok(()); }
+        if deduped(touch_existing_file(dst, min_len)) {
+            return Ok(());
+        }
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -567,7 +625,10 @@ impl ObjectPool {
     pub fn blob_object_id(data: &[u8]) -> Result<ObjectId> {
         if data.len() > CHUNK_THRESHOLD {
             let chunks: Vec<ObjectId> = data.chunks(CHUNK_SIZE).map(|c| ObjectId::hash_tagged(b"RAW1", c)).collect();
-            return Ok(ObjectId::hash_tagged(b"CHK1", &serde_json::to_vec(&ChunkManifest { total_len: data.len() as u64, chunks })?));
+            return Ok(ObjectId::hash_tagged(
+                b"CHK1",
+                &serde_json::to_vec(&ChunkManifest { total_len: data.len() as u64, chunks })?,
+            ));
         }
         Ok(ObjectId::hash_tagged(b"RAW1", data))
     }
@@ -604,7 +665,9 @@ impl ObjectPool {
         match decode_and_verify_blob_frame(id, &self.get_blob_raw_frame(id)?)? {
             DecodedBlobFrame::Raw(data) => Ok(slice(&data, usize::try_from(pos)?)),
             DecodedBlobFrame::Chunked(m) => {
-                if pos >= m.total_len { return Ok(Vec::new()); }
+                if pos >= m.total_len {
+                    return Ok(Vec::new());
+                }
                 let part = m.chunks.get(usize::try_from(pos)? / CHUNK_SIZE).context("short chunk manifest")?;
                 Ok(slice(&self.get_blob(part)?, pos as usize % CHUNK_SIZE))
             }
@@ -648,7 +711,9 @@ impl ObjectPool {
     fn put_raw_frame(&self, magic: &[u8; 4], payload: &[u8], private: bool) -> Result<ObjectId> {
         let id = ObjectId::hash_tagged(magic, payload);
         let path = self.blob_path(&id);
-        if self.reuse_blob(&id, &path, private) { return Ok(id); }
+        if self.reuse_blob(&id, &path, private) {
+            return Ok(id);
+        }
         let compressed = zstd_compress(payload)?;
         let mut frame = Vec::with_capacity(4 + 8 + compressed.len());
         frame.extend_from_slice(magic);
@@ -671,10 +736,11 @@ impl ObjectPool {
         }
         let path = self.blob_path(id);
         if let Some(f) = &self.fetcher
-            && let Some(bytes) = f.fetch_blob(id)? {
-                self.atomic_write(&path, &bytes, false, MIN_BLOB_FRAME_LEN)?;
-                return Ok(bytes);
-            }
+            && let Some(bytes) = f.fetch_blob(id)?
+        {
+            self.atomic_write(&path, &bytes, false, MIN_BLOB_FRAME_LEN)?;
+            return Ok(bytes);
+        }
         if path.is_file() {
             bail!("corrupt truncated object {id}");
         }
@@ -684,7 +750,9 @@ impl ObjectPool {
     /// Store an already-encoded frame received from a remote peer/S3 (verifying hash!).
     pub fn put_blob_raw_frame(&self, expected_id: &ObjectId, frame: &[u8], private: bool) -> Result<()> {
         let dst = self.blob_path(expected_id);
-        if self.reuse_blob(expected_id, &dst, private) { return Ok(()); }
+        if self.reuse_blob(expected_id, &dst, private) {
+            return Ok(());
+        }
         decode_and_verify_blob_frame(expected_id, frame)?;
         self.atomic_write(&dst, frame, private, MIN_BLOB_FRAME_LEN)
     }
@@ -696,8 +764,7 @@ impl ObjectPool {
             DecodedBlobFrame::Raw(payload) => Ok(payload),
             DecodedBlobFrame::Chunked(manifest) => {
                 if let Some(f) = &self.fetcher {
-                    let missing: Vec<ObjectId> =
-                        manifest.chunks.iter().copied().filter(|c| !self.has_blob(c)).collect();
+                    let missing: Vec<ObjectId> = manifest.chunks.iter().copied().filter(|c| !self.has_blob(c)).collect();
                     if !missing.is_empty() {
                         f.prefetch_blobs(&missing);
                     }
@@ -713,25 +780,13 @@ impl ObjectPool {
     }
 
     /// Encrypt and store a private layer object (mode 0600, AEAD bound to layer+kind).
-    pub fn put_private_object(
-        &self,
-        key: &LayerKey,
-        layer_name: &str,
-        kind: &str,
-        plaintext: &[u8],
-    ) -> Result<ObjectId> {
+    pub fn put_private_object(&self, key: &LayerKey, layer_name: &str, kind: &str, plaintext: &[u8]) -> Result<ObjectId> {
         let ct = key.encrypt(layer_name, kind, plaintext)?;
         self.put_encrypted_blob(&ct)
     }
 
     /// Fetch and decrypt a private layer object.
-    pub fn get_private_object(
-        &self,
-        key: &LayerKey,
-        layer_name: &str,
-        kind: &str,
-        id: &ObjectId,
-    ) -> Result<Vec<u8>> {
+    pub fn get_private_object(&self, key: &LayerKey, layer_name: &str, kind: &str, id: &ObjectId) -> Result<Vec<u8>> {
         let ct = self.get_blob(id)?;
         key.decrypt(layer_name, kind, &ct)
     }
@@ -741,7 +796,9 @@ impl ObjectPool {
         // Hash first: an object already stored needs no compression.
         let oid = crate::git_codec::git_hash(kind, body);
         let path = self.git_path(&oid);
-        if deduped(self.freshen_packed_git(&oid)? || touch_existing_file(&path, MIN_GIT_OBJECT_LEN)) { return Ok(oid); }
+        if deduped(self.freshen_packed_git(&oid)? || touch_existing_file(&path, MIN_GIT_OBJECT_LEN)) {
+            return Ok(oid);
+        }
         let (_, compressed) = encode_loose_git(kind, body)?;
         self.atomic_write(&path, &compressed, false, MIN_GIT_OBJECT_LEN)?;
         Ok(oid)
@@ -753,13 +810,17 @@ impl ObjectPool {
         if actual != *expected_oid {
             bail!("git object SHA-1 mismatch: expected {expected_oid}, got {actual}");
         }
-        if deduped(self.freshen_packed_git(expected_oid)?) { return Ok(()); }
+        if deduped(self.freshen_packed_git(expected_oid)?) {
+            return Ok(());
+        }
         self.atomic_write(&self.git_path(expected_oid), compressed, false, MIN_GIT_OBJECT_LEN)
     }
 
     pub fn get_git_raw(&self, oid: &GitOid) -> Result<Vec<u8>> {
         let path = self.git_path(oid);
-        if let Ok(bytes) = fs::read(&path) && bytes.len() as u64 >= MIN_GIT_OBJECT_LEN {
+        if let Ok(bytes) = fs::read(&path)
+            && bytes.len() as u64 >= MIN_GIT_OBJECT_LEN
+        {
             cost::inc(Cost::ObjectReads);
             return Ok(bytes);
         }
@@ -769,11 +830,15 @@ impl ObjectPool {
 
     pub fn get_git_commit(&self, oid: &GitOid) -> Result<crate::GitCommitData> {
         let (kind, raw) = self.get_git_object(oid)?;
-        if kind != GitObjKind::Commit { bail!("expected Git commit {oid}, got {kind:?}"); }
+        if kind != GitObjKind::Commit {
+            bail!("expected Git commit {oid}, got {kind:?}");
+        }
         crate::decode_git_commit(&raw).with_context(|| format!("decode Git commit {oid}"))
     }
 
-    pub fn get_git_object(&self, oid: &GitOid) -> Result<(GitObjKind, Vec<u8>)> { self.get_git_object_inner(oid, false) }
+    pub fn get_git_object(&self, oid: &GitOid) -> Result<(GitObjKind, Vec<u8>)> {
+        self.get_git_object_inner(oid, false)
+    }
 
     /// Return the uncompressed byte length of a Git object without inflating the full payload.
     pub fn git_object_size(&self, oid: &GitOid) -> Result<u64> {
@@ -808,7 +873,11 @@ impl ObjectPool {
                 Ok(self.get_git_object(oid)?.1.len() as u64)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if pack_err.is_none() && let Ok(Some(sz)) = self.git_packs.size(oid) { return Ok(sz); }
+                if pack_err.is_none()
+                    && let Ok(Some(sz)) = self.git_packs.size(oid)
+                {
+                    return Ok(sz);
+                }
                 Ok(self.get_git_object(oid)?.1.len() as u64)
             }
             Err(e) => Err(e.into()),
@@ -818,20 +887,16 @@ impl ObjectPool {
     /// Resolve uncompressed sizes for a batch of Git objects in parallel (header-only where possible).
     pub fn git_object_sizes_batch(&self, oids: &[GitOid]) -> Vec<(GitOid, u64)> {
         use rayon::prelude::*;
-        oids.par_iter()
-            .filter_map(|&oid| self.git_object_size(&oid).ok().map(|sz| (oid, sz)))
-            .collect()
+        oids.par_iter().filter_map(|&oid| self.git_object_size(&oid).ok().map(|sz| (oid, sz))).collect()
     }
 
     /// Non-blocking background read-ahead of immutable Git blobs across Rayon workers.
     /// Worker panics are caught so background read-ahead can never abort the host process.
-    pub fn spawn_git_blob_prefetch(
-        &self,
-        oids: Vec<GitOid>,
-        on_loaded: impl Fn(GitOid, Vec<u8>) + Send + Sync + 'static,
-    ) {
+    pub fn spawn_git_blob_prefetch(&self, oids: Vec<GitOid>, on_loaded: impl Fn(GitOid, Vec<u8>) + Send + Sync + 'static) {
         use rayon::prelude::*;
-        if oids.is_empty() { return; }
+        if oids.is_empty() {
+            return;
+        }
         let pool = self.clone();
         rayon::spawn(move || {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
@@ -847,30 +912,56 @@ impl ObjectPool {
     }
 
     /// Read a Git object after `reload_git_packs_if_changed()` under the GC barrier (skips per-read pack path stat).
-    pub fn get_git_object_pinned(&self, oid: &GitOid) -> Result<(GitObjKind, Vec<u8>)> { self.get_git_object_inner(oid, true) }
+    pub fn get_git_object_pinned(&self, oid: &GitOid) -> Result<(GitObjKind, Vec<u8>)> {
+        self.get_git_object_inner(oid, true)
+    }
 
     fn get_git_object_inner(&self, oid: &GitOid, pinned: bool) -> Result<(GitObjKind, Vec<u8>)> {
         let mut pack_err = None;
         match self.git_packs.read_if_loaded(oid, pinned) {
-            Ok(Some(packed)) => { cost::inc(Cost::ObjectReads); return Ok(packed); }
+            Ok(Some(packed)) => {
+                cost::inc(Cost::ObjectReads);
+                return Ok(packed);
+            }
             Ok(None) => {}
             Err(e) => pack_err = Some(e),
         }
         let path = self.git_path(oid);
         let raw = match fs::read(&path) {
-            Ok(bytes) if bytes.len() as u64 >= MIN_GIT_OBJECT_LEN => { cost::inc(Cost::ObjectReads); bytes }
+            Ok(bytes) if bytes.len() as u64 >= MIN_GIT_OBJECT_LEN => {
+                cost::inc(Cost::ObjectReads);
+                bytes
+            }
             other => {
                 let truncated = other.is_ok();
-                if let Err(ref e) = other && e.kind() != std::io::ErrorKind::NotFound { return Err(other.unwrap_err().into()); }
-                if let Some(err) = pack_err { return Err(err); }
-                if let Some(packed) = self.git_packs.read(oid)? { cost::inc(Cost::ObjectReads); return Ok(packed); }
-                if let Some(f) = &self.fetcher && let Some(bytes) = f.fetch_git(oid)? { self.put_git_raw(oid, &bytes)?; bytes }
-                else if truncated { bail!("corrupt truncated git object {oid}"); }
-                else { bail!("missing git object {oid}"); }
+                if let Err(ref e) = other
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(other.unwrap_err().into());
+                }
+                if let Some(err) = pack_err {
+                    return Err(err);
+                }
+                if let Some(packed) = self.git_packs.read(oid)? {
+                    cost::inc(Cost::ObjectReads);
+                    return Ok(packed);
+                }
+                if let Some(f) = &self.fetcher
+                    && let Some(bytes) = f.fetch_git(oid)?
+                {
+                    self.put_git_raw(oid, &bytes)?;
+                    bytes
+                } else if truncated {
+                    bail!("corrupt truncated git object {oid}");
+                } else {
+                    bail!("missing git object {oid}");
+                }
             }
         };
         let (kind, actual, body) = decode_loose_git(&raw)?;
-        if actual != *oid { bail!("git object integrity failure for {oid}"); }
+        if actual != *oid {
+            bail!("git object integrity failure for {oid}");
+        }
         Ok((kind, body))
     }
 
@@ -906,10 +997,27 @@ impl ObjectPool {
     pub fn ingest_cache(&self, dir: &Path, metadata_name: &str, oldest_output: bool) -> Result<(ObjectId, u64, Option<i64>)> {
         /// A cache tree entry; `time` is `None` when the filesystem gave none.
         fn cache_entry(
-            name: String, kind: EntryKind, mode: u32, size: u64, time: Option<(i64, u32)>, object_id: Option<ObjectId>, symlink_target: Option<String>,
+            name: String,
+            kind: EntryKind,
+            mode: u32,
+            size: u64,
+            time: Option<(i64, u32)>,
+            object_id: Option<ObjectId>,
+            symlink_target: Option<String>,
         ) -> TreeEntry {
             let (mtime, mtime_nsec) = time.unwrap_or_default();
-            TreeEntry { name, kind, mode, size, mtime, mtime_nsec, epoch_mtime: time == Some((0, 0)), git_oid: None, object_id, symlink_target }
+            TreeEntry {
+                name,
+                kind,
+                mode,
+                size,
+                mtime,
+                mtime_nsec,
+                epoch_mtime: time == Some((0, 0)),
+                git_oid: None,
+                object_id,
+                symlink_target,
+            }
         }
 
         struct PendingFile {
@@ -942,14 +1050,26 @@ impl ObjectPool {
             let mut map = HashMap::new();
             let Ok(text) = fs::read_to_string(path) else { return map };
             let mut lines = text.lines();
-            if lines.next() != Some(STAT_INDEX_HEADER) { return map; }
+            if lines.next() != Some(STAT_INDEX_HEADER) {
+                return map;
+            }
             for line in lines {
                 let mut cols = line.splitn(9, '\t');
-                let row = (|| Some((FileStatKey {
-                    dev: cols.next()?.parse().ok()?, ino: cols.next()?.parse().ok()?, size: cols.next()?.parse().ok()?,
-                    mtime_secs: cols.next()?.parse().ok()?, mtime_nanos: cols.next()?.parse().ok()?,
-                    ctime_secs: cols.next()?.parse().ok()?, ctime_nanos: cols.next()?.parse().ok()?,
-                }, ObjectId::from_hex(cols.next()?).ok()?, cols.next()?)))();
+                let row = (|| {
+                    Some((
+                        FileStatKey {
+                            dev: cols.next()?.parse().ok()?,
+                            ino: cols.next()?.parse().ok()?,
+                            size: cols.next()?.parse().ok()?,
+                            mtime_secs: cols.next()?.parse().ok()?,
+                            mtime_nanos: cols.next()?.parse().ok()?,
+                            ctime_secs: cols.next()?.parse().ok()?,
+                            ctime_nanos: cols.next()?.parse().ok()?,
+                        },
+                        ObjectId::from_hex(cols.next()?).ok()?,
+                        cols.next()?,
+                    ))
+                })();
                 if let Some((key, oid, rel)) = row {
                     map.insert(rel.to_string(), (key, oid));
                 }
@@ -975,7 +1095,15 @@ impl ObjectPool {
                 let _ = writeln!(
                     buf,
                     "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                    k.dev, k.ino, k.size, k.mtime_secs, k.mtime_nanos, k.ctime_secs, k.ctime_nanos, oid.to_hex(), pf.rel_path
+                    k.dev,
+                    k.ino,
+                    k.size,
+                    k.mtime_secs,
+                    k.mtime_nanos,
+                    k.ctime_secs,
+                    k.ctime_nanos,
+                    oid.to_hex(),
+                    pf.rel_path
                 );
             }
             let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
@@ -994,22 +1122,17 @@ impl ObjectPool {
             metadata_name: &str,
             trust: &dyn Fn(&FileStatKey) -> bool,
         ) -> Result<PendingDir> {
-            let mut node = PendingDir {
-                name,
-                mode,
-                mtime,
-                newest: None,
-                symlinks: Vec::new(),
-                files: Vec::new(),
-                subdirs: Vec::new(),
-            };
+            let mut node =
+                PendingDir { name, mode, mtime, newest: None, symlinks: Vec::new(), files: Vec::new(), subdirs: Vec::new() };
             for entry in fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
                 let entry = entry?;
                 let ename = entry.file_name().to_string_lossy().to_string();
                 let path = entry.path();
                 let meta = fs::symlink_metadata(&path)?;
                 // Only the root sidecar is metadata. A nested file of that name is an output.
-                if rel_prefix.is_empty() && ename == metadata_name { continue; }
+                if rel_prefix.is_empty() && ename == metadata_name {
+                    continue;
+                }
                 // Exact and signed: a time before 1970 is kept, and fails a restore that needs it.
                 let emtime_opt = meta.modified().ok().map(time_parts);
                 node.newest = node.newest.max(emtime_opt.map(|t| t.0));
@@ -1020,7 +1143,15 @@ impl ObjectPool {
                 let rel = if rel_prefix.is_empty() { ename.clone() } else { format!("{rel_prefix}/{ename}") };
                 if meta.file_type().is_symlink() {
                     let target = fs::read_link(&path)?.to_string_lossy().to_string();
-                    node.symlinks.push(cache_entry(ename, EntryKind::Symlink, 0o120000, target.len() as u64, emtime_opt, None, Some(target)));
+                    node.symlinks.push(cache_entry(
+                        ename,
+                        EntryKind::Symlink,
+                        0o120000,
+                        target.len() as u64,
+                        emtime_opt,
+                        None,
+                        Some(target),
+                    ));
                 } else if meta.is_dir() {
                     let child = scan_dir(&path, &rel, ename, emode | 0o040000, emtime_opt, all_files, metadata_name, trust)?;
                     node.newest = node.newest.max(child.newest);
@@ -1044,7 +1175,9 @@ impl ObjectPool {
         // `ctime` across commands. overlayfs keeps it only for one mount, so it gets no rows.
         let opened = fs::File::open(dir).ok();
         let marker = opened.as_ref().and_then(ctime_marker);
-        let durable_dev = opened.filter(|d| marker.is_none() && has_trusted_ctime(StatAt::File(d))).and_then(|d| Some(FileStatKey::of(&d.metadata().ok()?).dev));
+        let durable_dev = opened
+            .filter(|d| marker.is_none() && has_trusted_ctime(StatAt::File(d)))
+            .and_then(|d| Some(FileStatKey::of(&d.metadata().ok()?).dev));
         let trust = |stat: &FileStatKey| match &marker {
             Some(marker) => stat.before(marker),
             None => durable_dev == Some(stat.dev) && stat.settled(now),
@@ -1056,11 +1189,17 @@ impl ObjectPool {
         // Hard links of one inode share one read in a quiescent ingest: each file names the file it
         // reuses. A link whose stat changed during the scan (or synthetic (0,0) ids) is read on its own.
         let mut first = HashMap::new();
-        let source: Vec<usize> = all_files.iter().enumerate().map(|(i, pf)| {
-            if pf.stat.dev == 0 && pf.stat.ino == 0 { return i; }
-            let p = *first.entry((pf.stat.dev, pf.stat.ino)).or_insert(i);
-            if all_files[p].stat == pf.stat { p } else { i }
-        }).collect();
+        let source: Vec<usize> = all_files
+            .iter()
+            .enumerate()
+            .map(|(i, pf)| {
+                if pf.stat.dev == 0 && pf.stat.ino == 0 {
+                    return i;
+                }
+                let p = *first.entry((pf.stat.dev, pf.stat.ino)).or_insert(i);
+                if all_files[p].stat == pf.stat { p } else { i }
+            })
+            .collect();
 
         // Phase 2: parallel file read + FastCDC chunking + zstd compression + atomic blob store,
         // skipping files whose trusted stat key matches the stat index and whose blob exists.
@@ -1068,7 +1207,9 @@ impl ObjectPool {
             .par_iter()
             .enumerate()
             .map(|(i, pf)| -> Result<Option<(ObjectId, u64)>> {
-                if source[i] != i { return Ok(None); }
+                if source[i] != i {
+                    return Ok(None);
+                }
                 if pf.trusted
                     && let Some((key, oid)) = prev_stats.get(&pf.rel_path)
                     && *key == pf.stat
@@ -1076,24 +1217,29 @@ impl ObjectPool {
                 {
                     return Ok(Some((*oid, pf.stat.size)));
                 }
-                let bytes = fs::read(&pf.path)
-                    .with_context(|| format!("read {}", pf.path.display()))?;
+                let bytes = fs::read(&pf.path).with_context(|| format!("read {}", pf.path.display()))?;
                 let len = bytes.len() as u64;
                 let oid = self.put_blob(&bytes)?;
                 Ok(Some((oid, len)))
             })
             .collect::<Result<Vec<_>>>()?;
-        let file_results: Vec<(ObjectId, u64)> = source.iter().map(|&p| read[p].context("missing hard link source")).collect::<Result<_>>()?;
+        let file_results: Vec<(ObjectId, u64)> =
+            source.iter().map(|&p| read[p].context("missing hard link source")).collect::<Result<_>>()?;
 
         save_stat_index(&idx_path, &all_files, &file_results);
 
         // Phase 3: deterministic bottom-up Tree encoding
         fn build_tree(
-            pool: &ObjectPool, node: &PendingDir, all_files: &[PendingFile], file_results: &[(ObjectId, u64)],
+            pool: &ObjectPool,
+            node: &PendingDir,
+            all_files: &[PendingFile],
+            file_results: &[(ObjectId, u64)],
         ) -> Result<(ObjectId, u64)> {
             let mut tree = Tree::default();
             let mut total_bytes = 0u64;
-            for sym in &node.symlinks { tree.entries.insert(sym.name.clone(), sym.clone()); }
+            for sym in &node.symlinks {
+                tree.entries.insert(sym.name.clone(), sym.clone());
+            }
             for &idx in &node.files {
                 let (pf, &(oid, len)) = (&all_files[idx], &file_results[idx]);
                 total_bytes += len;
@@ -1101,11 +1247,14 @@ impl ObjectPool {
                 let time = Some((pf.stat.mtime_secs, pf.stat.mtime_nanos));
                 tree.entries.insert(pf.name.clone(), cache_entry(pf.name.clone(), kind, pf.mode, len, time, Some(oid), None));
             }
-            let sub_results: Vec<_> = node.subdirs.par_iter()
+            let sub_results: Vec<_> = node
+                .subdirs
+                .par_iter()
                 .map(|sub| -> Result<_> {
                     let (sub_id, sub_bytes) = build_tree(pool, sub, all_files, file_results)?;
                     Ok((cache_entry(sub.name.clone(), EntryKind::Dir, sub.mode, 0, sub.mtime, Some(sub_id), None), sub_bytes))
-                }).collect::<Result<_>>()?;
+                })
+                .collect::<Result<_>>()?;
             for (entry, sub_bytes) in sub_results {
                 total_bytes += sub_bytes;
                 tree.entries.insert(entry.name.clone(), entry);
@@ -1123,24 +1272,43 @@ impl ObjectPool {
     /// directory, deepest first, so writing a child never moves its parent's time again
     /// (required for Cargo/Ninja incremental build soundness).
     pub fn checkout_cache_tree(&self, tree_id: &ObjectId, dst: &Path) -> Result<()> {
-        fn collect(pool: &ObjectPool, tree_id: &ObjectId, dst: &Path, files: &mut Vec<(PathBuf, TreeEntry)>, dirs: &mut Vec<(PathBuf, SystemTime)>) -> Result<()> {
+        fn collect(
+            pool: &ObjectPool,
+            tree_id: &ObjectId,
+            dst: &Path,
+            files: &mut Vec<(PathBuf, TreeEntry)>,
+            dirs: &mut Vec<(PathBuf, SystemTime)>,
+        ) -> Result<()> {
             fs::create_dir_all(dst)?;
             for entry in Tree::decode(&pool.get_blob(tree_id)?)?.entries.into_values() {
                 let p = dst.join(&entry.name);
                 match entry.kind {
-                    EntryKind::Dir => if let Some(sub) = entry.object_id {
-                        collect(pool, &sub, &p, files, dirs)?;
-                        if let Some(time) = entry.modified()? { dirs.push((p, time)); }
-                    },
-                    EntryKind::Symlink => if let Some(target) = &entry.symlink_target {
-                        if p.symlink_metadata().is_ok() { let _ = fs::remove_file(&p); }
-                        #[cfg(unix)]
-                        std::os::unix::fs::symlink(target, &p)?;
-                        if let Some(time) = entry.modified()? {
-                            crate::fsutil::set_link_mtime(&p, time).with_context(|| format!("set mtime of {}", p.display()))?;
+                    EntryKind::Dir => {
+                        if let Some(sub) = entry.object_id {
+                            collect(pool, &sub, &p, files, dirs)?;
+                            if let Some(time) = entry.modified()? {
+                                dirs.push((p, time));
+                            }
                         }
-                    },
-                    EntryKind::File | EntryKind::Executable | EntryKind::Conflict => if entry.object_id.is_some() { files.push((p, entry)); },
+                    }
+                    EntryKind::Symlink => {
+                        if let Some(target) = &entry.symlink_target {
+                            if p.symlink_metadata().is_ok() {
+                                let _ = fs::remove_file(&p);
+                            }
+                            #[cfg(unix)]
+                            std::os::unix::fs::symlink(target, &p)?;
+                            if let Some(time) = entry.modified()? {
+                                crate::fsutil::set_link_mtime(&p, time)
+                                    .with_context(|| format!("set mtime of {}", p.display()))?;
+                            }
+                        }
+                    }
+                    EntryKind::File | EntryKind::Executable | EntryKind::Conflict => {
+                        if entry.object_id.is_some() {
+                            files.push((p, entry));
+                        }
+                    }
                 }
             }
             Ok(())
@@ -1160,7 +1328,8 @@ impl ObjectPool {
         })?;
         // Children were pushed before their parent.
         for (path, time) in dirs {
-            crate::fsutil::set_mtime(&fs::File::open(&path)?, time).with_context(|| format!("set mtime of {}", path.display()))?;
+            crate::fsutil::set_mtime(&fs::File::open(&path)?, time)
+                .with_context(|| format!("set mtime of {}", path.display()))?;
         }
         Ok(())
     }
@@ -1184,23 +1353,36 @@ impl ObjectPool {
 
     /// Lock-free mark-and-sweep GC removing unreferenced blobs/git objects older than `grace`.
     #[cfg(test)]
-    pub(crate) fn sweep_unreferenced(&self, live_blobs: &HashSet<ObjectId>, live_git: &HashSet<GitOid>, grace: Duration) -> Result<GcReport> {
+    pub(crate) fn sweep_unreferenced(
+        &self,
+        live_blobs: &HashSet<ObjectId>,
+        live_git: &HashSet<GitOid>,
+        grace: Duration,
+    ) -> Result<GcReport> {
         let cutoff = self.fs_clock_cutoff(grace).unwrap_or_else(|_| SystemTime::now());
         self.sweep_unreferenced_at(live_blobs, live_git, cutoff, grace, true, true)
     }
 
     /// Load the cached set of verified `RAW1` leaf blob IDs (`objects/.gc-raw-index`).
     fn load_raw_leaf_index(&self) -> HashSet<ObjectId> {
-        let Ok(bytes) = fs::read(self.root.join(RAW_LEAF_INDEX_NAME)) else { return HashSet::new(); };
-        let Some(body) = bytes.strip_prefix(RAW_LEAF_INDEX_MAGIC) else { return HashSet::new(); };
-        if !body.len().is_multiple_of(ObjectId::LEN) { return HashSet::new(); }
+        let Ok(bytes) = fs::read(self.root.join(RAW_LEAF_INDEX_NAME)) else {
+            return HashSet::new();
+        };
+        let Some(body) = bytes.strip_prefix(RAW_LEAF_INDEX_MAGIC) else {
+            return HashSet::new();
+        };
+        if !body.len().is_multiple_of(ObjectId::LEN) {
+            return HashSet::new();
+        }
         body.as_chunks::<{ ObjectId::LEN }>().0.iter().map(|&c| ObjectId(c)).collect()
     }
 
     fn save_raw_leaf_index(&self, ids: &HashSet<ObjectId>) {
         let mut buf = Vec::with_capacity(RAW_LEAF_INDEX_MAGIC.len() + ids.len() * 32);
         buf.extend_from_slice(RAW_LEAF_INDEX_MAGIC);
-        for id in ids { buf.extend_from_slice(&id.0); }
+        for id in ids {
+            buf.extend_from_slice(&id.0);
+        }
         let tmp = self.tmp_path("rawidx");
         if fs::write(&tmp, &buf).is_ok() && fs::rename(&tmp, self.root.join(RAW_LEAF_INDEX_NAME)).is_err() {
             let _ = fs::remove_file(&tmp);
@@ -1227,31 +1409,38 @@ impl ObjectPool {
         let mut frontier: Vec<ObjectId> = live_blobs.iter().copied().filter(|id| !packed_raw.contains(id)).collect();
         let (mut newly_raw, mut ok) = (HashSet::new(), true);
         while !frontier.is_empty() && ok {
-            let batch: Result<Vec<(ObjectId, bool, Vec<ObjectId>)>> = frontier.par_iter().map(|id| {
-                let mut file = fs::File::open(self.blob_path(id))?;
-                let len = file.metadata()?.len();
-                if len < MIN_BLOB_FRAME_LEN { bail!("truncated object frame for {id}"); }
-                let mut magic = [0u8; 4];
-                file.read_exact(&mut magic)?;
-                match &magic {
-                    b"RAW1" => Ok((*id, true, Vec::new())),
-                    b"CHK1" => {
-                        let mut frame = Vec::with_capacity(len as usize);
-                        frame.extend_from_slice(&magic);
-                        file.read_to_end(&mut frame)?;
-                        match decode_and_verify_blob_frame(id, &frame)? {
-                            DecodedBlobFrame::Chunked(m) => Ok((*id, false, m.chunks)),
-                            DecodedBlobFrame::Raw(_) => Ok((*id, true, Vec::new())),
-                        }
+            let batch: Result<Vec<(ObjectId, bool, Vec<ObjectId>)>> = frontier
+                .par_iter()
+                .map(|id| {
+                    let mut file = fs::File::open(self.blob_path(id))?;
+                    let len = file.metadata()?.len();
+                    if len < MIN_BLOB_FRAME_LEN {
+                        bail!("truncated object frame for {id}");
                     }
-                    _ => bail!("unknown object magic in {id}"),
-                }
-            }).collect();
+                    let mut magic = [0u8; 4];
+                    file.read_exact(&mut magic)?;
+                    match &magic {
+                        b"RAW1" => Ok((*id, true, Vec::new())),
+                        b"CHK1" => {
+                            let mut frame = Vec::with_capacity(len as usize);
+                            frame.extend_from_slice(&magic);
+                            file.read_to_end(&mut frame)?;
+                            match decode_and_verify_blob_frame(id, &frame)? {
+                                DecodedBlobFrame::Chunked(m) => Ok((*id, false, m.chunks)),
+                                DecodedBlobFrame::Raw(_) => Ok((*id, true, Vec::new())),
+                            }
+                        }
+                        _ => bail!("unknown object magic in {id}"),
+                    }
+                })
+                .collect();
             match batch {
                 Ok(results) => {
                     frontier.clear();
                     for (id, is_raw, chunks) in results {
-                        if is_raw { newly_raw.insert(id); } else {
+                        if is_raw {
+                            newly_raw.insert(id);
+                        } else {
                             for cid in chunks {
                                 if all.insert(cid) && !known_raw.contains(&cid) && !packed_raw.contains(&cid) {
                                     frontier.push(cid);
@@ -1260,7 +1449,9 @@ impl ObjectPool {
                         }
                     }
                 }
-                Err(_) => { ok = false; }
+                Err(_) => {
+                    ok = false;
+                }
             }
         }
         ok.then_some((all, newly_raw))
@@ -1276,46 +1467,80 @@ impl ObjectPool {
         is_live: &(dyn Fn(&K) -> bool + Sync),
     ) -> Option<(u64, u64, Vec<K>, Vec<(K, PathBuf, u64)>)> {
         let dir = self.root.join(subdir);
-        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) { return None; }
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return None;
+        }
         let mut buckets = Vec::new();
         for entry in fs::read_dir(&dir).ok()? {
             let b = entry.ok()?;
             let ft = b.file_type().ok()?;
-            if ft.is_symlink() { return None; }
-            if ft.is_dir() { buckets.push(b); }
-        }
-        let parts: Vec<_> = buckets.par_iter().map(|b| {
-            let prefix = b.file_name().to_string_lossy().into_owned();
-            if require_prefix2 && prefix.len() != 2 { return (0u64, 0u64, Vec::new(), Vec::new()); }
-            let Ok(files) = fs::read_dir(b.path()) else { return (0, 0, Vec::new(), Vec::new()); };
-            let (mut sc, mut kp, mut valid, mut dead) = (0u64, 0u64, Vec::new(), Vec::new());
-            for f in files.flatten() {
-                let path = f.path();
-                let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-                if !meta.is_file() { continue; }
-                let fname = f.file_name().to_string_lossy().into_owned();
-                let Some(key) = parse_key(&prefix, &fname) else { continue };
-                let len = meta.len();
-                if min_valid_len > 0 && len >= min_valid_len { valid.push(key); }
-                sc += 1;
-                if is_live(&key) { kp += len; continue; }
-                let old_enough = threshold.is_some_and(|t| meta.modified().ok().is_some_and(|m| m < t));
-                if old_enough { dead.push((key, path, len)); } else { kp += len; }
+            if ft.is_symlink() {
+                return None;
             }
-            (sc, kp, valid, dead)
-        }).collect();
+            if ft.is_dir() {
+                buckets.push(b);
+            }
+        }
+        let parts: Vec<_> = buckets
+            .par_iter()
+            .map(|b| {
+                let prefix = b.file_name().to_string_lossy().into_owned();
+                if require_prefix2 && prefix.len() != 2 {
+                    return (0u64, 0u64, Vec::new(), Vec::new());
+                }
+                let Ok(files) = fs::read_dir(b.path()) else {
+                    return (0, 0, Vec::new(), Vec::new());
+                };
+                let (mut sc, mut kp, mut valid, mut dead) = (0u64, 0u64, Vec::new(), Vec::new());
+                for f in files.flatten() {
+                    let path = f.path();
+                    let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    let fname = f.file_name().to_string_lossy().into_owned();
+                    let Some(key) = parse_key(&prefix, &fname) else { continue };
+                    let len = meta.len();
+                    if min_valid_len > 0 && len >= min_valid_len {
+                        valid.push(key);
+                    }
+                    sc += 1;
+                    if is_live(&key) {
+                        kp += len;
+                        continue;
+                    }
+                    let old_enough = threshold.is_some_and(|t| meta.modified().ok().is_some_and(|m| m < t));
+                    if old_enough {
+                        dead.push((key, path, len));
+                    } else {
+                        kp += len;
+                    }
+                }
+                (sc, kp, valid, dead)
+            })
+            .collect();
         let (mut sc, mut kp) = (0u64, 0u64);
         let mut valid = Vec::with_capacity(parts.iter().map(|p| p.2.len()).sum());
         let mut dead = Vec::new();
-        for (b_sc, b_kp, b_v, b_d) in parts { sc += b_sc; kp += b_kp; valid.extend(b_v); dead.extend(b_d); }
+        for (b_sc, b_kp, b_v, b_d) in parts {
+            sc += b_sc;
+            kp += b_kp;
+            valid.extend(b_v);
+            dead.extend(b_d);
+        }
         Some((sc, kp, valid, dead))
     }
 
     /// Non-destructive mark-and-scan GC planner: identifies dead blobs/git objects strictly older
     /// than `cutoff - grace` without unlinking them, so `PeerServer` can scan lock-free.
     pub fn plan_sweep_unreferenced_at(
-        &self, live_blobs: &HashSet<ObjectId>, live_git: &HashSet<GitOid>,
-        cutoff: SystemTime, grace: Duration, sweep_blobs: bool, sweep_git: bool,
+        &self,
+        live_blobs: &HashSet<ObjectId>,
+        live_git: &HashSet<GitOid>,
+        cutoff: SystemTime,
+        grace: Duration,
+        sweep_blobs: bool,
+        sweep_git: bool,
     ) -> Result<GcSweepPlan> {
         let threshold = cutoff.checked_sub(grace);
         let mut plan = GcSweepPlan { cutoff, ..Default::default() };
@@ -1324,7 +1549,10 @@ impl ObjectPool {
             let (known_raw, packed_raw) = (self.load_raw_leaf_index(), self.packs.all_ids());
             if let Some((expanded, newly_raw)) = self.expand_live_blobs_with_index(live_blobs, &known_raw, &packed_raw)
                 && let Some((sc, kp, valid_vec, dead_blobs)) = self.scan_bucket_dir(
-                    "blobs", false, MIN_BLOB_FRAME_LEN, threshold,
+                    "blobs",
+                    false,
+                    MIN_BLOB_FRAME_LEN,
+                    threshold,
                     &|_, name| ObjectId::from_hex(name).ok(),
                     &|id| expanded.contains(id) && !packed_raw.contains(id),
                 )
@@ -1336,7 +1564,8 @@ impl ObjectPool {
                     plan.kept_bytes += kp;
                     plan.dead_blobs = dead_blobs;
                     plan.expanded_live_blobs = Some(expanded);
-                    let mut updated: HashSet<ObjectId> = known_raw.iter().copied().filter(|id| valid_on_disk.contains(id) && !packed_raw.contains(id)).collect();
+                    let mut updated: HashSet<ObjectId> =
+                        known_raw.iter().copied().filter(|id| valid_on_disk.contains(id) && !packed_raw.contains(id)).collect();
                     let before = updated.len();
                     updated.extend(newly_raw.into_iter().filter(|id| valid_on_disk.contains(id) && !packed_raw.contains(id)));
                     if updated.len() != known_raw.len() || updated.len() != before {
@@ -1347,9 +1576,14 @@ impl ObjectPool {
         }
         if sweep_git
             && let Some((sc, kp, _, dead_git)) = self.scan_bucket_dir(
-                "git", true, 0, threshold,
+                "git",
+                true,
+                0,
+                threshold,
                 &|pfx, name| {
-                    if pfx.len() != 2 || name.len() != 38 { return None; }
+                    if pfx.len() != 2 || name.len() != 38 {
+                        return None;
+                    }
                     let mut hex_buf = [0u8; 40];
                     hex_buf[..2].copy_from_slice(pfx.as_bytes());
                     hex_buf[2..].copy_from_slice(name.as_bytes());
@@ -1398,33 +1632,53 @@ impl ObjectPool {
     /// objects are listed with that reason. A symlinked or unexpected layout keeps every pack.
     fn plan_git_pack_gc(&self, live_git: &HashSet<GitOid>, grace: Duration) -> GitPackGcPlan {
         let mut plan = GitPackGcPlan::default();
-        let keep = |plan: &mut GitPackGcPlan, name: &str, reason: String| plan.kept.push(KeptGitPack { name: name.to_owned(), reason });
+        let keep =
+            |plan: &mut GitPackGcPlan, name: &str, reason: String| plan.kept.push(KeptGitPack { name: name.to_owned(), reason });
         let dir = self.git_packs.dir();
         let names = match self.git_pack_files() {
             Ok(names) => names,
-            Err(e) => { keep(&mut plan, "git/pack", format!("{e:#}")); return plan; }
+            Err(e) => {
+                keep(&mut plan, "git/pack", format!("{e:#}"));
+                return plan;
+            }
         };
         let mut groups: BTreeMap<String, PackGroup> = BTreeMap::new();
         for fname in names {
             let (stem, ext) = fname.split_once('.').expect("validated pack file name");
             let group = groups.entry(stem.to_owned()).or_default();
             let path = dir.join(&fname);
-            let meta = match fs::symlink_metadata(&path) { Ok(m) => m, Err(e) => { group.poison.get_or_insert(format!("cannot stat {fname}: {e}")); continue; } };
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) => {
+                    group.poison.get_or_insert(format!("cannot stat {fname}: {e}"));
+                    continue;
+                }
+            };
             group.bytes += meta.len();
             match meta.modified() {
                 Ok(t) if meta.is_file() => group.files.push((ext.to_owned(), path, meta.len(), t)),
-                Ok(_) => { group.poison.get_or_insert(format!("{fname} is not a regular file")); }
-                Err(e) => { group.poison.get_or_insert(format!("cannot read the time of {fname}: {e}")); }
+                Ok(_) => {
+                    group.poison.get_or_insert(format!("{fname} is not a regular file"));
+                }
+                Err(e) => {
+                    group.poison.get_or_insert(format!("cannot read the time of {fname}: {e}"));
+                }
             }
         }
         let now = SystemTime::now();
         for (name, PackGroup { bytes, mut files, poison }) in groups {
             // The object count of a dead pack, or why the pack stays (`None`: too young, or in use).
             let verdict = (|| {
-                if let Some(reason) = poison { return Err(Some(reason)); }
+                if let Some(reason) = poison {
+                    return Err(Some(reason));
+                }
                 let youngest = files.iter().map(|f| now.duration_since(f.3).unwrap_or_default()).min().unwrap_or_default();
-                if youngest < grace { return Err(None); }
-                if let Some((ext, ..)) = files.iter().find(|f| !matches!(f.0.as_str(), "pack" | "idx" | "rev" | "bitmap" | "mtimes")) {
+                if youngest < grace {
+                    return Err(None);
+                }
+                if let Some((ext, ..)) =
+                    files.iter().find(|f| !matches!(f.0.as_str(), "pack" | "idx" | "rev" | "bitmap" | "mtimes"))
+                {
                     return Err(Some(format!("has a .{ext} file")));
                 }
                 let file = |ext: &str| {
@@ -1439,12 +1693,22 @@ impl ObjectPool {
             match verdict {
                 Ok(objects) => {
                     // Remove the index first, so Git and Layr stop looking into the pack before its data goes.
-                    files.sort_by_key(|f| match f.0.as_str() { "idx" => 0, "pack" => 2, _ => 1 });
-                    plan.dead.push(DeadGitPack { name, files: files.into_iter().map(|(_, p, l, t)| (p, l, t)).collect(), objects });
+                    files.sort_by_key(|f| match f.0.as_str() {
+                        "idx" => 0,
+                        "pack" => 2,
+                        _ => 1,
+                    });
+                    plan.dead.push(DeadGitPack {
+                        name,
+                        files: files.into_iter().map(|(_, p, l, t)| (p, l, t)).collect(),
+                        objects,
+                    });
                 }
                 Err(reason) => {
                     plan.kept_bytes += bytes;
-                    if let Some(reason) = reason { keep(&mut plan, &name, reason); }
+                    if let Some(reason) = reason {
+                        keep(&mut plan, &name, reason);
+                    }
                 }
             }
         }
@@ -1455,21 +1719,37 @@ impl ObjectPool {
     /// barrier. A pack whose files changed since planning (an import freshened it) is kept, and
     /// so is the rest of a pack once one of its files fails to go.
     fn remove_git_packs(&self, dead: Vec<DeadGitPack>, rep: &mut GcReport) {
-        if dead.is_empty() { return; }
+        if dead.is_empty() {
+            return;
+        }
         let kept = |rep: &mut GcReport, pack: &DeadGitPack, from: usize, reason: String| {
             rep.kept_bytes += pack.files[from..].iter().map(|f| f.1).sum::<u64>();
             rep.git_packs_kept.push(KeptGitPack { name: pack.name.clone(), reason });
         };
         let listed = match self.git_pack_files() {
             Ok(names) => names,
-            Err(e) => { for pack in &dead { kept(rep, pack, 0, format!("{e:#}")); } return; }
+            Err(e) => {
+                for pack in &dead {
+                    kept(rep, pack, 0, format!("{e:#}"));
+                }
+                return;
+            }
         };
         for pack in dead {
             let prefix = format!("{}.", pack.name);
             let unchanged = listed.iter().filter(|n| n.starts_with(&prefix)).count() == pack.files.len()
-                && pack.files.iter().all(|(p, len, t)| fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() == *len && m.modified().ok() == Some(*t)));
-            if !unchanged { kept(rep, &pack, 0, "its files changed after GC planned (an import reused it)".into()); continue; }
-            match pack.files.iter().position(|(p, ..)| fs::remove_file(p).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)) {
+                && pack.files.iter().all(|(p, len, t)| {
+                    fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() == *len && m.modified().ok() == Some(*t))
+                });
+            if !unchanged {
+                kept(rep, &pack, 0, "its files changed after GC planned (an import reused it)".into());
+                continue;
+            }
+            match pack
+                .files
+                .iter()
+                .position(|(p, ..)| fs::remove_file(p).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound))
+            {
                 None => {
                     rep.git_packs_removed += 1;
                     rep.deleted_objects += pack.objects;
@@ -1487,7 +1767,8 @@ impl ObjectPool {
     /// Hold the exclusive barrier from the first root through Git-pack deletion and cutoff capture.
     /// Loose objects and blob packs are then swept with batched exclusive re-checks against `cutoff`.
     pub fn sweep_with_mark(
-        &self, grace: Duration,
+        &self,
+        grace: Duration,
         mark: impl FnOnce() -> Result<(HashSet<ObjectId>, HashSet<GitOid>, bool, bool)>,
     ) -> Result<GcReport> {
         let barrier = self.snapshot_barrier()?;
@@ -1514,7 +1795,10 @@ impl ObjectPool {
     /// Unlink candidate dead objects in batches under brief exclusive `snapshot_barrier` locks,
     /// re-checking each file's `mtime < threshold` so no post-mark object is ever deleted.
     pub fn unlink_dead_batched<K: Eq + std::hash::Hash>(
-        &self, dead: Vec<(K, PathBuf, u64)>, threshold: Option<SystemTime>, skip: &HashSet<K>,
+        &self,
+        dead: Vec<(K, PathBuf, u64)>,
+        threshold: Option<SystemTime>,
+        skip: &HashSet<K>,
     ) -> Result<(u64, u64, u64)> {
         let (mut del, mut freed, mut kept) = (0u64, 0u64, 0u64);
         let mut iter = dead.into_iter().peekable();
@@ -1523,27 +1807,42 @@ impl ObjectPool {
             barrier.lock()?;
             for (id, path, len) in iter.by_ref().take(256) {
                 let stale = !skip.contains(&id)
-                    && threshold.is_some_and(|t| fs::symlink_metadata(&path).ok().and_then(|m| m.modified().ok()).is_some_and(|m| m < t));
-                if stale && fs::remove_file(&path).is_ok() { del += 1; freed += len; } else { kept += len; }
+                    && threshold
+                        .is_some_and(|t| fs::symlink_metadata(&path).ok().and_then(|m| m.modified().ok()).is_some_and(|m| m < t));
+                if stale && fs::remove_file(&path).is_ok() {
+                    del += 1;
+                    freed += len;
+                } else {
+                    kept += len;
+                }
             }
         }
         Ok((del, freed, kept))
     }
 
     pub fn sweep_unreferenced_at(
-        &self, live_blobs: &HashSet<ObjectId>, live_git: &HashSet<GitOid>,
-        cutoff: SystemTime, grace: Duration, sweep_blobs: bool, sweep_git: bool,
+        &self,
+        live_blobs: &HashSet<ObjectId>,
+        live_git: &HashSet<GitOid>,
+        cutoff: SystemTime,
+        grace: Duration,
+        sweep_blobs: bool,
+        sweep_git: bool,
     ) -> Result<GcReport> {
         let plan = self.plan_sweep_unreferenced_at(live_blobs, live_git, cutoff, grace, sweep_blobs, sweep_git)?;
         let threshold = cutoff.checked_sub(grace);
         let mut rep = GcReport { scanned_objects: plan.scanned_objects, kept_bytes: plan.kept_bytes, ..Default::default() };
         let (d1, f1, k1) = self.unlink_dead_batched(plan.dead_blobs, threshold, &HashSet::new())?;
         let (d2, f2, k2) = self.unlink_dead_batched(plan.dead_git, threshold, &HashSet::new())?;
-        rep.deleted_objects += d1 + d2; rep.freed_bytes += f1 + f2; rep.kept_bytes += k1 + k2;
+        rep.deleted_objects += d1 + d2;
+        rep.freed_bytes += f1 + f2;
+        rep.kept_bytes += k1 + k2;
         if let Some(ref live) = plan.expanded_live_blobs {
             let pgc = self.packs.gc_packs_at(live, cutoff, grace, &self.root.join(".snapshot.lock"))?;
-            rep.scanned_objects += pgc.scanned_objects; rep.deleted_objects += pgc.deleted_objects;
-            rep.freed_bytes += pgc.freed_bytes; rep.kept_bytes += pgc.kept_bytes;
+            rep.scanned_objects += pgc.scanned_objects;
+            rep.deleted_objects += pgc.deleted_objects;
+            rep.freed_bytes += pgc.freed_bytes;
+            rep.kept_bytes += pgc.kept_bytes;
         }
         Ok(rep)
     }
@@ -1552,7 +1851,9 @@ impl ObjectPool {
         fn children(dir: &Path) -> impl Iterator<Item = PathBuf> {
             fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())
         }
-        fn sum(a: (u64, u64), b: (u64, u64)) -> (u64, u64) { (a.0 + b.0, a.1 + b.1) }
+        fn sum(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
+            (a.0 + b.0, a.1 + b.1)
+        }
         fn walk(path: &Path) -> (u64, u64) {
             match fs::symlink_metadata(path) {
                 Ok(m) if m.is_file() => (1, m.len()),
@@ -1561,7 +1862,9 @@ impl ObjectPool {
             }
         }
         let dir = root.join(sub);
-        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) { return (0, 0); }
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return (0, 0);
+        }
         children(&dir).collect::<Vec<_>>().par_iter().map(|p| walk(p)).reduce(|| (0, 0), sum)
     }
 
@@ -1586,14 +1889,23 @@ pub struct GcSweepPlan {
 
 impl Default for GcSweepPlan {
     fn default() -> Self {
-        Self { scanned_objects: 0, kept_bytes: 0, dead_blobs: Vec::new(), dead_git: Vec::new(), expanded_live_blobs: None, cutoff: UNIX_EPOCH }
+        Self {
+            scanned_objects: 0,
+            kept_bytes: 0,
+            dead_blobs: Vec::new(),
+            dead_git: Vec::new(),
+            expanded_live_blobs: None,
+            cutoff: UNIX_EPOCH,
+        }
     }
 }
 
 pub(crate) fn touch_mtime(path: &Path) -> bool {
     #[cfg(unix)]
     {
-        let Ok(cpath) = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())) else { return false; };
+        let Ok(cpath) = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())) else {
+            return false;
+        };
         // SAFETY: cpath is NUL-terminated; null timespec stamps filesystem's UTIME_NOW even on 0444 owner files.
         unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), std::ptr::null(), libc::AT_SYMLINK_NOFOLLOW) == 0 }
     }
@@ -1605,17 +1917,33 @@ pub(crate) fn touch_mtime(path: &Path) -> bool {
 
 /// `pack-<hash>.*` files of one pack; `poison` keeps the pack.
 #[derive(Default)]
-struct PackGroup { bytes: u64, files: Vec<(String, PathBuf, u64, SystemTime)>, poison: Option<String> }
+struct PackGroup {
+    bytes: u64,
+    files: Vec<(String, PathBuf, u64, SystemTime)>,
+    poison: Option<String>,
+}
 
 #[derive(Default)]
-struct GitPackGcPlan { scanned_objects: u64, kept_bytes: u64, dead: Vec<DeadGitPack>, kept: Vec<KeptGitPack> }
+struct GitPackGcPlan {
+    scanned_objects: u64,
+    kept_bytes: u64,
+    dead: Vec<DeadGitPack>,
+    kept: Vec<KeptGitPack>,
+}
 
 /// A `git/pack/` pack that GC may delete: its files in removal order, with the size and time seen.
-struct DeadGitPack { name: String, files: Vec<(PathBuf, u64, SystemTime)>, objects: u64 }
+struct DeadGitPack {
+    name: String,
+    files: Vec<(PathBuf, u64, SystemTime)>,
+    objects: u64,
+}
 
 /// A `git/pack/` pack that GC kept, and why.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct KeptGitPack { pub name: String, pub reason: String }
+pub struct KeptGitPack {
+    pub name: String,
+    pub reason: String,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GcReport {
@@ -1663,27 +1991,47 @@ mod git_pack_gc_tests {
         let src = base.join("src");
         fs::create_dir_all(&src).unwrap();
         let git = |args: &[&str]| {
-            let out = Command::new("git").current_dir(&src).args(args).env("GIT_CONFIG_NOSYSTEM", "1").env("HOME", &base)
-                .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@example.com")
-                .env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@example.com").output().unwrap();
+            let out = Command::new("git")
+                .current_dir(&src)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("HOME", &base)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .unwrap();
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8(out.stdout).unwrap()
         };
         git(&["init", "-q", "-b", "main"]);
-        for i in 0..10 { fs::write(src.join(format!("f{i}")), format!("file {i}\n")).unwrap(); }
+        for i in 0..10 {
+            fs::write(src.join(format!("f{i}")), format!("file {i}\n")).unwrap();
+        }
         git(&["add", "-A"]);
         git(&["commit", "-q", "-m", "c"]);
-        let oids: Vec<GitOid> = git(&["rev-list", "--objects", "HEAD"]).lines().map(|l| GitOid::from_hex(l.split(' ').next().unwrap()).unwrap()).collect();
+        let oids: Vec<GitOid> = git(&["rev-list", "--objects", "HEAD"])
+            .lines()
+            .map(|l| GitOid::from_hex(l.split(' ').next().unwrap()).unwrap())
+            .collect();
         let pool = ObjectPool::open(base.join("objects")).unwrap();
         pool.import_git_objects_packed(&src.join(".git/objects"), &oids, &|_, _| false).unwrap();
-        let pack = fs::read_dir(pool.git_packs.dir()).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "pack")).unwrap();
+        let pack = fs::read_dir(pool.git_packs.dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "pack"))
+            .unwrap();
         age(&pack);
         (base, pool, oids, pack)
     }
 
     fn age(pack: &Path) {
         let old = SystemTime::now() - Duration::from_secs(7200);
-        for p in [pack.with_extension("idx"), pack.to_path_buf()] { File::options().write(true).open(p).unwrap().set_modified(old).unwrap(); }
+        for p in [pack.with_extension("idx"), pack.to_path_buf()] {
+            File::options().write(true).open(p).unwrap().set_modified(old).unwrap();
+        }
     }
 
     use std::fs::File;
@@ -1718,7 +2066,9 @@ mod git_pack_gc_tests {
         use std::os::unix::fs::PermissionsExt;
         let (base, _, _, pack) = pool_with_old_pack();
         let files = [pack.with_extension("idx"), pack];
-        for path in &files { fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap(); }
+        for path in &files {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
+        }
         crate::git_pack::freshen_pack(&files[1]).unwrap();
         for path in files {
             let meta = fs::metadata(path).unwrap();
@@ -1815,10 +2165,12 @@ mod git_pack_gc_tests {
         let barrier = pool.snapshot_barrier().unwrap();
         assert!(matches!(barrier.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
         drop(pin);
-        let rep = pool.sweep_with_mark(Duration::ZERO, || {
-            assert!(matches!(barrier.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)));
-            Ok((HashSet::new(), HashSet::new(), true, true))
-        }).unwrap();
+        let rep = pool
+            .sweep_with_mark(Duration::ZERO, || {
+                assert!(matches!(barrier.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)));
+                Ok((HashSet::new(), HashSet::new(), true, true))
+            })
+            .unwrap();
         assert_eq!(rep.git_packs_removed, 1);
         assert!(!pack.exists());
         barrier.try_lock_shared().unwrap();
@@ -1903,7 +2255,12 @@ mod git_pack_gc_tests {
         for ext in ["promisor", "keep.lock", "keep"] {
             let extra = pack.with_extension(ext);
             fs::write(&extra, b"").unwrap();
-            File::options().write(true).open(&extra).unwrap().set_modified(SystemTime::now() - Duration::from_secs(7200)).unwrap();
+            File::options()
+                .write(true)
+                .open(&extra)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(7200))
+                .unwrap();
             kept(&format!(".{ext} file"));
             fs::remove_file(&extra).unwrap();
         }

@@ -1,38 +1,43 @@
 pub mod lifecycle;
 
-use crate::context::{mib, CliCtx};
-use crate::host_vfs::{
-    bind_host_control_server, health_at, load_host_state, save_host_state, HostStateFile,
-    VfsHostState,
-};
-use anyhow::{anyhow, bail, Result};
+use crate::context::{CliCtx, mib};
+use crate::host_vfs::{HostStateFile, VfsHostState, bind_host_control_server, health_at, load_host_state, save_host_state};
+use anyhow::{Result, anyhow, bail};
 use layr_cache::CacheManager;
 use layr_core::{CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo, SyncMode};
 use layr_net::{
-    caps_for_role, find_peer_in_home, grant_caps, has_layer_cap_for_project, lazy_clone_project,
-    list_peers, open_home_peers_db, pair_with_peer, resolve_remote_policy, revoke_caps,
-    revoke_peer, rotate_private_layer_key, sync_fetch, sync_pull, sync_pull_git_layers, sync_push_git_layers,
-    sync_push_git_layers_with_expect, sync_push_tags, sync_push_with_options, PeerPairState,
-    PeerServer, RemoteTransport,
+    PeerPairState, PeerServer, RemoteTransport, caps_for_role, find_peer_in_home, grant_caps, has_layer_cap_for_project,
+    lazy_clone_project, list_peers, open_home_peers_db, pair_with_peer, resolve_remote_policy, revoke_caps, revoke_peer,
+    rotate_private_layer_key, sync_fetch, sync_pull, sync_pull_git_layers, sync_push_git_layers,
+    sync_push_git_layers_with_expect, sync_push_tags, sync_push_with_options,
 };
 use layr_run::build_remote_run_handler;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 pub fn cmd_peer_id(ctx: &CliCtx) -> Result<()> {
     let cfg = GlobalConfig::load_or_init(&ctx.home)?;
     // Public fields only — never expose private signing/box secret keys over CLI JSON.
-    ctx.emit_or(&serde_json::json!({
-        "id": cfg.peer.id, "name": cfg.peer.name, "email": cfg.peer.email,
-        "sign_public_b64": cfg.peer.sign_public_b64, "box_public_b64": cfg.peer.box_public_b64,
-    }), || {
-        println!("Peer ID:   {}\nName:      {}\nPub sign:  {}\nPub box:   {}\nHome:      {}",
-            cfg.peer.id, cfg.peer.name, cfg.peer.sign_public_b64, cfg.peer.box_public_b64, ctx.home.display());
-    })
+    ctx.emit_or(
+        &serde_json::json!({
+            "id": cfg.peer.id, "name": cfg.peer.name, "email": cfg.peer.email,
+            "sign_public_b64": cfg.peer.sign_public_b64, "box_public_b64": cfg.peer.box_public_b64,
+        }),
+        || {
+            println!(
+                "Peer ID:   {}\nName:      {}\nPub sign:  {}\nPub box:   {}\nHome:      {}",
+                cfg.peer.id,
+                cfg.peer.name,
+                cfg.peer.sign_public_b64,
+                cfg.peer.box_public_b64,
+                ctx.home.display()
+            );
+        },
+    )
 }
 
 #[derive(clap::Args, Clone, Debug)]
@@ -93,25 +98,45 @@ pub struct PeerServeOptions {
 }
 
 impl PeerServeOptions {
-    pub fn for_pairing(listen: String, pair_caps: Option<Vec<String>>, pair_layers: Vec<String>, pair_ttl: u64, pair_project: Option<String>) -> Self {
+    pub fn for_pairing(
+        listen: String,
+        pair_caps: Option<Vec<String>>,
+        pair_layers: Vec<String>,
+        pair_ttl: u64,
+        pair_project: Option<String>,
+    ) -> Self {
         Self {
-            listen, pair_caps,
+            listen,
+            pair_caps,
             flags: PeerServeFlags {
-                enable_pair: true, pair_layers, pair_ttl, pair_project,
-                keep_cache_entries: 0, max_action_cache_mb: 0, max_pool_gb: 0,
-                max_entry_gb: 0, max_project_gb: 0, gc_watermark_percent: 85,
-                gc_interval_secs: 0, gc_grace_secs: 600, prewarm_pool: false,
+                enable_pair: true,
+                pair_layers,
+                pair_ttl,
+                pair_project,
+                keep_cache_entries: 0,
+                max_action_cache_mb: 0,
+                max_pool_gb: 0,
+                max_entry_gb: 0,
+                max_project_gb: 0,
+                gc_watermark_percent: 85,
+                gc_interval_secs: 0,
+                gc_grace_secs: 600,
+                prewarm_pool: false,
             },
         }
     }
 }
 
 fn prewarm_memory_budget_bytes() -> Option<u64> {
-    if let Ok(raw) = std::env::var("LAYR_PREWARM_MAX_MIB") && let Ok(mib) = raw.trim().parse::<u64>() {
+    if let Ok(raw) = std::env::var("LAYR_PREWARM_MAX_MIB")
+        && let Ok(mib) = raw.trim().parse::<u64>()
+    {
         return Some(mib.saturating_mul(1024 * 1024));
     }
     #[cfg(target_os = "linux")]
-    if let Ok(raw) = fs::read_to_string("/sys/fs/cgroup/memory.max") && let Ok(limit) = raw.trim().parse::<u64>() {
+    if let Ok(raw) = fs::read_to_string("/sys/fs/cgroup/memory.max")
+        && let Ok(limit) = raw.trim().parse::<u64>()
+    {
         // Cap page-cache prewarm at 80% of cgroup memory limit for Rust/SQLite/HTTP/2 headroom.
         return Some(limit.saturating_mul(4) / 5);
     }
@@ -124,17 +149,22 @@ fn prewarm_object_pool_page_cache(home: &Path, stop: &AtomicBool) {
     let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
     for sub in ["objects/packs", "objects/blobs", "objects/git"] {
         let root = home.join(sub);
-        if !root.is_dir() { continue; }
+        if !root.is_dir() {
+            continue;
+        }
         let is_packs = sub == "objects/packs";
         let mut stack = vec![root];
         while let Some(dir) = stack.pop() {
-            if stop.load(Ordering::Relaxed) { return; }
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
             let Ok(rd) = fs::read_dir(&dir) else { continue };
             for entry in rd.flatten() {
                 let p = entry.path();
                 let Ok(meta) = fs::symlink_metadata(&p) else { continue };
-                if meta.is_dir() { stack.push(p); }
-                else if meta.is_file() && (!is_packs || p.extension().is_some_and(|e| e == "pack")) {
+                if meta.is_dir() {
+                    stack.push(p);
+                } else if meta.is_file() && (!is_packs || p.extension().is_some_and(|e| e == "pack")) {
                     files.push((meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len(), p));
                 }
             }
@@ -144,26 +174,41 @@ fn prewarm_object_pool_page_cache(home: &Path, stop: &AtomicBool) {
     let (mut warmed_files, mut warmed_bytes, mut capped) = (0usize, 0u64, false);
     let mut buf = vec![0u8; 256 * 1024];
     for (_, len, path) in files {
-        if stop.load(Ordering::Relaxed) { return; }
-        if max_bytes.is_some_and(|limit| warmed_bytes.saturating_add(len) > limit) { capped = true; break; }
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if max_bytes.is_some_and(|limit| warmed_bytes.saturating_add(len) > limit) {
+            capped = true;
+            break;
+        }
         let Ok(mut f) = fs::File::open(&path) else { continue };
         #[cfg(target_os = "linux")]
-        { use std::os::unix::io::AsRawFd; unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_WILLNEED); } }
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_WILLNEED);
+            }
+        }
         while let Ok(n) = f.read(&mut buf) {
-            if n == 0 { break; }
+            if n == 0 {
+                break;
+            }
             warmed_bytes += n as u64;
         }
         warmed_files += 1;
     }
     let cap_note = if capped { format!(", capped at {:.2} MiB", mib(max_bytes.unwrap_or(0))) } else { String::new() };
-    println!("Prewarmed pool page cache: {warmed_files} files ({:.2} MiB{cap_note}) in {:.2}s",
-        mib(warmed_bytes), started.elapsed().as_secs_f64());
+    println!(
+        "Prewarmed pool page cache: {warmed_files} files ({:.2} MiB{cap_note}) in {:.2}s",
+        mib(warmed_bytes),
+        started.elapsed().as_secs_f64()
+    );
 }
 
 async fn wait_for_shutdown_signal() -> Result<()> {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{signal, SignalKind};
+        use tokio::signal::unix::{SignalKind, signal};
         let mut term = signal(SignalKind::terminate())?;
         tokio::select! {
             res = tokio::signal::ctrl_c() => { res?; }
@@ -274,11 +319,23 @@ pub fn cmd_peer_admin_status(ctx: &CliCtx, peer_url: String) -> Result<()> {
         for p in &rep.projects {
             println!("  {}: {:.1} MiB ({} cache groups)", p.project, mib(p.total_cache_bytes), p.caches.len());
             for c in &p.caches {
-                println!("    {} [{} / {}]: {} entries ({:.1} MiB)", c.cache_name, c.format, c.toolchain, c.entries, mib(c.bytes));
+                println!(
+                    "    {} [{} / {}]: {} entries ({:.1} MiB)",
+                    c.cache_name,
+                    c.format,
+                    c.toolchain,
+                    c.entries,
+                    mib(c.bytes)
+                );
             }
         }
         if let Some(ref gc) = rep.last_gc {
-            println!("Last GC: pruned {} entries, freed {:.1} MiB (kept {:.1} MiB)", gc.pruned_entries, mib(gc.freed_bytes), mib(gc.kept_bytes));
+            println!(
+                "Last GC: pruned {} entries, freed {:.1} MiB (kept {:.1} MiB)",
+                gc.pruned_entries,
+                mib(gc.freed_bytes),
+                mib(gc.kept_bytes)
+            );
         }
     })
 }
@@ -288,7 +345,12 @@ pub fn cmd_peer_admin_gc(ctx: &CliCtx, peer_url: String) -> Result<()> {
     ctx.emit_or(&rep, || {
         println!(
             "Peer GC complete: pruned {} entries (corrupt {}), scanned {} objects, deleted {}, freed {:.1} MiB (kept {:.1} MiB)",
-            rep.pruned_entries, rep.corrupt_pruned, rep.scanned_objects, rep.deleted_objects, mib(rep.freed_bytes), mib(rep.kept_bytes),
+            rep.pruned_entries,
+            rep.corrupt_pruned,
+            rep.scanned_objects,
+            rep.deleted_objects,
+            mib(rep.freed_bytes),
+            mib(rep.kept_bytes),
         );
     })
 }
@@ -301,8 +363,12 @@ pub fn cmd_peer_admin_prune(
     run_gc: bool,
     delete_project: bool,
 ) -> Result<()> {
-    let rep = layr_net::resolve_peer_client_url(&ctx.home, &peer_url)?
-        .admin_prune_blocking(&layr_net::AdminPruneRequest { project, cache_name, run_gc, delete_project })?;
+    let rep = layr_net::resolve_peer_client_url(&ctx.home, &peer_url)?.admin_prune_blocking(&layr_net::AdminPruneRequest {
+        project,
+        cache_name,
+        run_gc,
+        delete_project,
+    })?;
     ctx.emit_or(&rep, || {
         if rep.project_deleted {
             println!("Deleted project '{}' ({} cache entries)", rep.project, rep.pruned_entries);
@@ -317,54 +383,85 @@ pub fn cmd_peer_admin_prune(
 
 pub fn cmd_peer_join(ctx: &CliCtx, addr: String, code: String, layers: Vec<String>) -> Result<()> {
     let outcome = pair_with_peer(&ctx.home, ctx.project.as_deref(), &addr, &code, layers)?;
-    ctx.emit_or(&serde_json::json!({
-        "remote_name": outcome.remote_name, "remote_url": outcome.remote_policy.url,
-        "peer_id": outcome.server_peer.peer_id, "peer_name": outcome.server_peer.name,
-        "unlocked_layers": outcome.unlocked_layers,
-    }), || {
-        println!("Paired with '{}' ({}) as remote '{}' ({})",
-            outcome.server_peer.name, outcome.server_peer.peer_id, outcome.remote_name, outcome.remote_policy.url);
-        if !outcome.unlocked_layers.is_empty() { println!("  unlocked layers: {}", outcome.unlocked_layers.join(", ")); }
-    })
+    ctx.emit_or(
+        &serde_json::json!({
+            "remote_name": outcome.remote_name, "remote_url": outcome.remote_policy.url,
+            "peer_id": outcome.server_peer.peer_id, "peer_name": outcome.server_peer.name,
+            "unlocked_layers": outcome.unlocked_layers,
+        }),
+        || {
+            println!(
+                "Paired with '{}' ({}) as remote '{}' ({})",
+                outcome.server_peer.name, outcome.server_peer.peer_id, outcome.remote_name, outcome.remote_policy.url
+            );
+            if !outcome.unlocked_layers.is_empty() {
+                println!("  unlocked layers: {}", outcome.unlocked_layers.join(", "));
+            }
+        },
+    )
 }
 
 pub fn cmd_peer_list(ctx: &CliCtx) -> Result<()> {
     let peers = if ctx.home.join("peers.sqlite").is_file() { list_peers(&open_home_peers_db(&ctx.home)?)? } else { Vec::new() };
     ctx.emit_or(&peers, || {
-        if peers.is_empty() { println!("(no paired peers yet — run `layr trust pair` here and `layr trust join` on the other machine)"); return; }
-        for p in &peers { println!("{:<18} {:<24} caps={:?}", p.name, p.peer_id, p.caps); }
+        if peers.is_empty() {
+            println!("(no paired peers yet — run `layr trust pair` here and `layr trust join` on the other machine)");
+            return;
+        }
+        for p in &peers {
+            println!("{:<18} {:<24} caps={:?}", p.name, p.peer_id, p.caps);
+        }
     })
 }
 
 pub fn cmd_peer_grant(ctx: &CliCtx, peer_id: String, caps: Vec<String>) -> Result<()> {
     grant_caps(&open_home_peers_db(&ctx.home)?, &peer_id, &caps)?;
-    ctx.emit_or(&serde_json::json!({ "peer_id": peer_id, "caps": caps }), || println!("Granted caps {caps:?} to peer '{peer_id}'"))
+    ctx.emit_or(&serde_json::json!({ "peer_id": peer_id, "caps": caps }), || {
+        println!("Granted caps {caps:?} to peer '{peer_id}'")
+    })
 }
 
-pub fn cmd_trust_invite(ctx: &CliCtx, role: String, listen: String, layers: Vec<String>, ttl: u64, pair_project: Option<String>) -> Result<()> {
+pub fn cmd_trust_invite(
+    ctx: &CliCtx,
+    role: String,
+    listen: String,
+    layers: Vec<String>,
+    ttl: u64,
+    pair_project: Option<String>,
+) -> Result<()> {
     let caps = caps_for_role(&role)?;
-    if !ctx.json { println!("Creating one-time '{role}' invite (caps={caps:?}, layers={layers:?})"); }
+    if !ctx.json {
+        println!("Creating one-time '{role}' invite (caps={caps:?}, layers={layers:?})");
+    }
     cmd_peer_serve(ctx, PeerServeOptions::for_pairing(listen, Some(caps), layers, ttl, pair_project))
 }
 
 pub fn cmd_trust_revoke(ctx: &CliCtx, peer_id: String, caps: Vec<String>, all: bool, rotate_layers: Vec<String>) -> Result<()> {
     let db = open_home_peers_db(&ctx.home)?;
     let full_revoke = all || caps.is_empty();
-    let (revoked_peer, remaining_caps) = if full_revoke { (revoke_peer(&db, &peer_id)?, None) }
-    else { (false, Some(revoke_caps(&db, &peer_id, &caps)?)) };
+    let (revoked_peer, remaining_caps) =
+        if full_revoke { (revoke_peer(&db, &peer_id)?, None) } else { (false, Some(revoke_caps(&db, &peer_id, &caps)?)) };
     let revokes_all_layers = full_revoke || caps.iter().any(|c| matches!(c.trim(), "admin" | "layer:*"));
-    let explicit_layer_caps: std::collections::BTreeSet<&str> = caps.iter().filter_map(|c| c.trim().strip_prefix("layer:")).filter(|l| !l.is_empty() && *l != "*").collect();
+    let explicit_layer_caps: std::collections::BTreeSet<&str> =
+        caps.iter().filter_map(|c| c.trim().strip_prefix("layer:")).filter(|l| !l.is_empty() && *l != "*").collect();
     let mut rotated: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
     let mut rotations: Vec<(Option<String>, layr_net::LayerKeyRotationReport)> = Vec::new();
     for proj in Repo::list_projects(&ctx.home)? {
-        let Ok(repo) = Repo::open(&ctx.home, &proj) else { continue; };
+        let Ok(repo) = Repo::open(&ctx.home, &proj) else {
+            continue;
+        };
         let peer_after = find_peer_in_home(&ctx.home, Some(&proj), &peer_id)?;
         let keys = repo.layer_keys().unwrap_or_default();
         for l in repo.list_layers()? {
-            if !l.visibility.is_encrypted() || !keys.contains_key(&l.name) { continue; }
+            if !l.visibility.is_encrypted() || !keys.contains_key(&l.name) {
+                continue;
+            }
             let scoped = format!("{proj}/{}", l.name);
-            let affected = revokes_all_layers || explicit_layer_caps.contains(l.name.as_str()) || explicit_layer_caps.contains(scoped.as_str());
-            if affected && l.wrapped_keys.iter().any(|w| w.peer_id == peer_id)
+            let affected = revokes_all_layers
+                || explicit_layer_caps.contains(l.name.as_str())
+                || explicit_layer_caps.contains(scoped.as_str());
+            if affected
+                && l.wrapped_keys.iter().any(|w| w.peer_id == peer_id)
                 && peer_after.as_ref().is_none_or(|p| !has_layer_cap_for_project(p, &proj, &l.name))
             {
                 rotated.insert((proj.clone(), l.name.clone()));
@@ -398,9 +495,19 @@ pub fn cmd_trust_revoke(ctx: &CliCtx, peer_id: String, caps: Vec<String>, all: b
 pub fn cmd_layer_rotate(ctx: &CliCtx, layer: String) -> Result<()> {
     let rep = rotate_private_layer_key(&ctx.open_repo()?, &layer)?;
     ctx.emit_or(&rep, || {
-        println!("Rotated E2EE key for layer '{}': {} -> {} (authorized_peers={}, history={})", rep.layer, rep.old_key_id, rep.new_key_id, rep.authorized_peers.len(), rep.history_path.display());
+        println!(
+            "Rotated E2EE key for layer '{}': {} -> {} (authorized_peers={}, history={})",
+            rep.layer,
+            rep.old_key_id,
+            rep.new_key_id,
+            rep.authorized_peers.len(),
+            rep.history_path.display()
+        );
         if !rep.revoked_peers.is_empty() {
-            eprintln!("note: excluded peer(s) lacking 'layer:{}' capability: {:?} (restore with `layr layer grant {} <peer>`)", rep.layer, rep.revoked_peers, rep.layer);
+            eprintln!(
+                "note: excluded peer(s) lacking 'layer:{}' capability: {:?} (restore with `layr layer grant {} <peer>`)",
+                rep.layer, rep.revoked_peers, rep.layer
+            );
         }
     })
 }
@@ -423,7 +530,9 @@ pub struct RemoteAddArgs {
 }
 
 fn edit_remotes(
-    ctx: &CliCtx, local: bool, edit: impl FnOnce(&mut std::collections::BTreeMap<String, RemotePolicyConfig>) -> Result<()>,
+    ctx: &CliCtx,
+    local: bool,
+    edit: impl FnOnce(&mut std::collections::BTreeMap<String, RemotePolicyConfig>) -> Result<()>,
 ) -> Result<(&'static str, Option<String>)> {
     if local {
         let repo = ctx.open_repo()?;
@@ -454,11 +563,25 @@ pub fn cmd_remote_add(ctx: &CliCtx, args: RemoteAddArgs) -> Result<()> {
         other => bail!("invalid --sync mode '{other}' (expected 'manual' or 'continuous')"),
     };
     let transport = RemoteTransport::parse(&url)?;
-    let final_layers = if layers.is_empty() { vec![if transport.is_git() { layr_core::MAIN_LAYER } else { "*" }.to_string()] } else { layers };
-    let remote_cfg = RemotePolicyConfig { url: url.clone(), priority, layers: final_layers, caches: policy, peer_id: None, auth_token: None, sync: sync_mode };
-    let (scope, project) = edit_remotes(ctx, local, |remotes| { remotes.insert(name.clone(), remote_cfg); Ok(()) })?;
+    let final_layers =
+        if layers.is_empty() { vec![if transport.is_git() { layr_core::MAIN_LAYER } else { "*" }.to_string()] } else { layers };
+    let remote_cfg = RemotePolicyConfig {
+        url: url.clone(),
+        priority,
+        layers: final_layers,
+        caches: policy,
+        peer_id: None,
+        auth_token: None,
+        sync: sync_mode,
+    };
+    let (scope, project) = edit_remotes(ctx, local, |remotes| {
+        remotes.insert(name.clone(), remote_cfg);
+        Ok(())
+    })?;
     let mut payload = serde_json::json!({ "name": name, "url": url, "priority": priority, "sync": sync_str, "scope": scope });
-    if let Some(ref p) = project { payload["project"] = p.clone().into(); }
+    if let Some(ref p) = project {
+        payload["project"] = p.clone().into();
+    }
     let in_proj = project.as_deref().map_or(String::new(), |p| format!(" in project '{p}'"));
     let prefix = if project.is_some() { "project-local " } else { "" };
     ctx.emit_or(&payload, || println!("Added {prefix}remote '{name}' -> {url} (priority={priority}, sync={sync_str}){in_proj}"))
@@ -467,16 +590,26 @@ pub fn cmd_remote_add(ctx: &CliCtx, args: RemoteAddArgs) -> Result<()> {
 pub fn cmd_remote_list(ctx: &CliCtx) -> Result<()> {
     let mut merged: std::collections::BTreeMap<String, (RemotePolicyConfig, &'static str)> =
         GlobalConfig::load_or_init(&ctx.home)?.remotes.into_iter().map(|(k, v)| (k, (v, "global"))).collect();
-    if let Ok(repo) = ctx.open_repo() && let Ok(rcfg) = repo.load_project_local_config() {
+    if let Ok(repo) = ctx.open_repo()
+        && let Ok(rcfg) = repo.load_project_local_config()
+    {
         merged.extend(rcfg.remotes.into_iter().map(|(k, v)| (k, (v, "project"))));
     }
-    if ctx.json { return ctx.emit_json(&merged.into_iter().map(|(k, (v, _))| (k, v)).collect::<std::collections::BTreeMap<_, _>>()); }
-    if merged.is_empty() { println!("(no remotes configured)"); return Ok(()); }
+    if ctx.json {
+        return ctx.emit_json(&merged.into_iter().map(|(k, (v, _))| (k, v)).collect::<std::collections::BTreeMap<_, _>>());
+    }
+    if merged.is_empty() {
+        println!("(no remotes configured)");
+        return Ok(());
+    }
     let mut items: Vec<_> = merged.iter().collect();
     items.sort_by_key(|(_, (r, _))| r.priority);
     for (name, (r, scope)) in items {
         let sync = if r.sync == SyncMode::Continuous { "continuous" } else { "manual" };
-        println!("{:<16} [{:<7}] prio={:<3} sync={:<10} layers={:?} caches={:?}  {}", name, scope, r.priority, sync, r.layers, r.caches, r.url);
+        println!(
+            "{:<16} [{:<7}] prio={:<3} sync={:<10} layers={:?} caches={:?}  {}",
+            name, scope, r.priority, sync, r.layers, r.caches, r.url
+        );
     }
     Ok(())
 }
@@ -484,17 +617,26 @@ pub fn cmd_remote_list(ctx: &CliCtx) -> Result<()> {
 pub fn cmd_remote_remove(ctx: &CliCtx, name: String, local: bool) -> Result<()> {
     let prefix = if local { "project-local " } else { "" };
     let (scope, _) = edit_remotes(ctx, local, |remotes| {
-        if remotes.remove(&name).is_none() { bail!("{prefix}remote '{name}' not found"); }
+        if remotes.remove(&name).is_none() {
+            bail!("{prefix}remote '{name}' not found");
+        }
         Ok(())
     })?;
     ctx.emit_or(&serde_json::json!({ "removed": name, "scope": scope }), || println!("Removed {prefix}remote '{name}'"))
 }
 
 fn pick_remote(repo: &Repo, remote_opt: Option<String>) -> Result<String> {
-    if let Some(r) = remote_opt { return Ok(r); }
+    if let Some(r) = remote_opt {
+        return Ok(r);
+    }
     let (_, merged) = layr_net::effective_remotes(repo);
-    if merged.contains_key("origin") { return Ok("origin".into()); }
-    merged.into_iter().min_by_key(|(_, r)| r.priority).map(|(k, _)| k)
+    if merged.contains_key("origin") {
+        return Ok("origin".into());
+    }
+    merged
+        .into_iter()
+        .min_by_key(|(_, r)| r.priority)
+        .map(|(k, _)| k)
         .ok_or_else(|| anyhow!("no remotes configured; pass a remote name or run `layr trust remote add`"))
 }
 
@@ -502,17 +644,23 @@ pub(crate) fn check_line_record_synced(repo: &Repo, line: layr_core::LineRecord)
     if line.pending_workspace_op {
         repo.repair_pending_workspace(&line.name)?;
     } else if let Err(e) = repo.check_line_git_head_synced(&line) {
-        if !repo.repair_pending_workspace(&line.name).map_err(|r| anyhow!("{e:#} (repair failed: {r:#})"))? { return Err(e); }
+        if !repo.repair_pending_workspace(&line.name).map_err(|r| anyhow!("{e:#} (repair failed: {r:#})"))? {
+            return Err(e);
+        }
     } else {
         return Ok(Some(line));
     }
-    let Some(reloaded) = repo.get_line(&line.name)? else { return Ok(None); };
+    let Some(reloaded) = repo.get_line(&line.name)? else {
+        return Ok(None);
+    };
     repo.check_line_git_head_synced(&reloaded)?;
     Ok(Some(reloaded))
 }
 
 fn check_line_head_synced(repo: &Repo, line_name: &str) -> Result<Option<layr_core::LineRecord>> {
-    let Some(line) = repo.get_line(line_name)? else { return Ok(None); };
+    let Some(line) = repo.get_line(line_name)? else {
+        return Ok(None);
+    };
     check_line_record_synced(repo, line)
 }
 
@@ -521,8 +669,12 @@ fn check_line_head_synced(repo: &Repo, line_name: &str) -> Result<Option<layr_co
 /// branch must be absent or an ancestor of the line head.
 pub fn cmd_push_branch(ctx: &CliCtx, remote: Option<String>, branch: &str, force: bool) -> Result<()> {
     let branch = branch.trim().trim_start_matches("refs/heads/");
-    if branch.is_empty() { bail!("--branch needs a branch name"); }
-    if matches!(branch, "main" | "master") { bail!("--branch {branch} refused: publish the default branch with `layr land` and `layr push`"); }
+    if branch.is_empty() {
+        bail!("--branch needs a branch name");
+    }
+    if matches!(branch, "main" | "master") {
+        bail!("--branch {branch} refused: publish the default branch with `layr land` and `layr push`");
+    }
     if !std::process::Command::new("git").args(["check-ref-format", "--branch", branch]).output()?.status.success() {
         bail!("'{branch}' is not a valid Git branch name");
     }
@@ -534,41 +686,64 @@ pub fn cmd_push_branch(ctx: &CliCtx, remote: Option<String>, branch: &str, force
         bail!("--branch works only with Git remotes; '{rname}' is not a Git remote");
     };
     let line = check_line_head_synced(&repo, &line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
-    let head = layr_objects::GitOid::from_hex(line.layer_heads.get("main").ok_or_else(|| anyhow!("line '{line_name}' has no commits on layer 'main'"))?)?;
+    let head = layr_objects::GitOid::from_hex(
+        line.layer_heads.get("main").ok_or_else(|| anyhow!("line '{line_name}' has no commits on layer 'main'"))?,
+    )?;
     let remote_ref = format!("refs/heads/{branch}");
     let current = repo.sync_git_branch(&rname, branch, |lock| {
-        use layr_core::git::{push_tracked, PushMode};
+        use layr_core::git::{PushMode, push_tracked};
         let current = layr_core::git_ls_remote_oid(&repo.pool, &url, &remote_ref)?;
         let mode = if force { PushMode::Replace(current.as_ref()) } else { PushMode::FastForward(None) };
         let push = push_tracked(&repo.pool, &url, &head, &remote_ref, mode, lock);
-        if force { push?; } else { push.map_err(|e| anyhow!("{e}\nThe remote branch has other commits. Pass --force to replace it."))?; }
+        if force {
+            push?;
+        } else {
+            push.map_err(|e| anyhow!("{e}\nThe remote branch has other commits. Pass --force to replace it."))?;
+        }
         Ok((head, current))
     })?;
     let replaced = current.filter(|c| *c != head).map(|c| c.to_hex());
-    ctx.emit_or(&serde_json::json!({ "remote": rname, "line": line_name, "ref": remote_ref, "oid": head.to_hex(), "replaced": replaced }),
-        || println!("Pushed line '{line_name}' to '{rname}': {remote_ref} -> {}", head.to_hex()))
+    ctx.emit_or(
+        &serde_json::json!({ "remote": rname, "line": line_name, "ref": remote_ref, "oid": head.to_hex(), "replaced": replaced }),
+        || println!("Pushed line '{line_name}' to '{rname}': {remote_ref} -> {}", head.to_hex()),
+    )
 }
 
 pub fn cmd_push(
-    ctx: &CliCtx, remote: Option<String>, layers: Vec<String>, include_caches: bool,
-    tags_only: bool, all_remotes: bool, expect: Option<String>, keep_cache_entries: Option<usize>,
+    ctx: &CliCtx,
+    remote: Option<String>,
+    layers: Vec<String>,
+    include_caches: bool,
+    tags_only: bool,
+    all_remotes: bool,
+    expect: Option<String>,
+    keep_cache_entries: Option<usize>,
 ) -> Result<()> {
-    if tags_only && expect.is_some() { bail!("--expect cannot be combined with --tags"); }
+    if tags_only && expect.is_some() {
+        bail!("--expect cannot be combined with --tags");
+    }
     let repo = ctx.open_repo()?;
     ctx.check_rev_in_active_line(&repo, expect.as_deref())?;
     let git_layers = repo.sync_declared_layers_from_config(None)?;
     let git_layer_names: std::collections::HashSet<String> =
         git_layers.iter().filter(|l| l.remote_url.is_some()).map(|l| l.name.clone()).collect();
-    if !tags_only && !all_remotes && remote.is_none() && !layers.is_empty() && layers.iter().all(|l| git_layer_names.contains(l)) {
+    if !tags_only && !all_remotes && remote.is_none() && !layers.is_empty() && layers.iter().all(|l| git_layer_names.contains(l))
+    {
         let gl_rep = sync_push_git_layers_with_expect(&repo, Some(&layers), layr_core::MAIN_LAYER, expect.as_deref())?;
         return ctx.emit_or(&gl_rep, || {
-            for (lname, oid) in &gl_rep.synced { println!("Pushed git layer '{lname}' -> {}", layr_core::short_oid(oid)); }
-            for lname in &gl_rep.skipped_empty { println!("Skipped git layer '{lname}' (no local commits)"); }
+            for (lname, oid) in &gl_rep.synced {
+                println!("Pushed git layer '{lname}' -> {}", layr_core::short_oid(oid));
+            }
+            for lname in &gl_rep.skipped_empty {
+                println!("Skipped git layer '{lname}' (no local commits)");
+            }
         });
     }
     let target_remotes: Vec<String> = if all_remotes {
         let names: Vec<String> = layr_net::effective_remotes(&repo).1.into_keys().collect();
-        if names.is_empty() { bail!("no remotes configured; run `layr trust remote add`"); }
+        if names.is_empty() {
+            bail!("no remotes configured; run `layr trust remote add`");
+        }
         names
     } else {
         vec![pick_remote(&repo, remote)?]
@@ -584,7 +759,9 @@ pub fn cmd_push(
         let (_, policy) = resolve_remote_policy(&repo, rname)?;
         if matches!(RemoteTransport::parse(&policy.url)?, RemoteTransport::Git { .. }) {
             if !tags_only && (layers.is_empty() || layers.iter().any(|l| l == layr_core::MAIN_LAYER)) {
-                if checked.insert(layr_core::MAIN_LAYER.into()) { check_line_head_synced(&repo, layr_core::MAIN_LAYER)?; }
+                if checked.insert(layr_core::MAIN_LAYER.into()) {
+                    check_line_head_synced(&repo, layr_core::MAIN_LAYER)?;
+                }
                 warn_active = true;
             }
         } else {
@@ -592,17 +769,25 @@ pub fn cmd_push(
             let allowed = layr_net::compute_allowed_layers(&policy, req);
             if allowed.contains("*") || allowed.contains(layr_core::MAIN_LAYER) {
                 for line in repo.list_lines()? {
-                    if !checked.insert(line.name.clone()) { continue; }
+                    if !checked.insert(line.name.clone()) {
+                        continue;
+                    }
                     let (name, strict) = (line.name.clone(), line.name == layr_core::MAIN_LAYER || line.name == active);
                     match check_line_record_synced(&repo, line) {
-                        Err(e) if !strict => { eprintln!("warning: not pushing line '{name}': {e:#}"); held.insert(name); }
-                        other => { other?; }
+                        Err(e) if !strict => {
+                            eprintln!("warning: not pushing line '{name}': {e:#}");
+                            held.insert(name);
+                        }
+                        other => {
+                            other?;
+                        }
                     }
                 }
             }
         }
     }
-    if warn_active && !checked.contains(&active)
+    if warn_active
+        && !checked.contains(&active)
         && let Err(e) = check_line_head_synced(&repo, &active)
     {
         eprintln!("warning: {e:#}");
@@ -614,7 +799,15 @@ pub fn cmd_push(
         let mut report = if tags_only {
             sync_push_tags(&repo, rname, &held)?
         } else {
-            sync_push_with_options(&repo, rname, (!layers.is_empty()).then_some(layers.as_slice()), cache_opt, expect.as_deref(), keep_cache_entries, &held)?
+            sync_push_with_options(
+                &repo,
+                rname,
+                (!layers.is_empty()).then_some(layers.as_slice()),
+                cache_opt,
+                expect.as_deref(),
+                keep_cache_entries,
+                &held,
+            )?
         };
         if !tags_only && layers.is_empty() && !git_layer_names.is_empty() {
             let gl_rep = sync_push_git_layers(&repo, None, "main")?;
@@ -622,12 +815,22 @@ pub fn cmd_push(
         }
         if !ctx.json {
             println!("Pushed to '{rname}': {}", sync_counts(&report));
-            for (ref_name, oid) in &report.pushed_ref_oids { println!("  {ref_name} -> {oid}"); }
-            if !report.synced_git_layers.is_empty() { println!("  git layers pushed: {}", report.synced_git_layers.join(", ")); }
+            for (ref_name, oid) in &report.pushed_ref_oids {
+                println!("  {ref_name} -> {oid}");
+            }
+            if !report.synced_git_layers.is_empty() {
+                println!("  git layers pushed: {}", report.synced_git_layers.join(", "));
+            }
         }
         reports.push(report);
     }
-    if ctx.json { if reports.len() == 1 { ctx.emit_json(&reports[0])?; } else { ctx.emit_json(&reports)?; } }
+    if ctx.json {
+        if reports.len() == 1 {
+            ctx.emit_json(&reports[0])?;
+        } else {
+            ctx.emit_json(&reports)?;
+        }
+    }
     Ok(())
 }
 
@@ -642,16 +845,26 @@ fn sync_counts(r: &layr_net::SyncReport) -> String {
     if r.transport == "git" {
         format!("{} git objects, {} commits, {} refs", r.transferred_git, r.synced_commits, r.synced_refs)
     } else {
-        format!("{} blobs, {} git objects, {} commits, {} refs", r.transferred_blobs, r.transferred_git, r.synced_commits, r.synced_refs)
+        format!(
+            "{} blobs, {} git objects, {} commits, {} refs",
+            r.transferred_blobs, r.transferred_git, r.synced_commits, r.synced_refs
+        )
     }
 }
 
-fn collect_ff_layer_updates(repo: &Repo, line: &layr_core::LineRecord, require_ff: bool, quiet: bool) -> Result<Vec<(String, String)>> {
+fn collect_ff_layer_updates(
+    repo: &Repo,
+    line: &layr_core::LineRecord,
+    require_ff: bool,
+    quiet: bool,
+) -> Result<Vec<(String, String)>> {
     let mut updates = Vec::new();
     let keys = repo.layer_keys().unwrap_or_default();
     let mut check = |lname: String, ref_name: String, encrypted: bool| -> Result<()> {
         if let Some(r) = repo.get_ref(&lname, &ref_name)? {
-            let ok = if !require_ff { true } else {
+            let ok = if !require_ff {
+                true
+            } else {
                 match line.layer_heads.get(&lname).map(String::as_str) {
                     None => true,
                     Some(h) if h != r.target_oid => repo.is_ancestor(h, &r.target_oid)?,
@@ -660,7 +873,11 @@ fn collect_ff_layer_updates(repo: &Repo, line: &layr_core::LineRecord, require_f
             };
             if ok {
                 if encrypted && !repo.is_layer_head_readable(&lname, &r.target_oid) {
-                    if !quiet { eprintln!("Note: skipping unreadable pre-rotation head for encrypted layer '{lname}' (will attach after next commit under active key)."); }
+                    if !quiet {
+                        eprintln!(
+                            "Note: skipping unreadable pre-rotation head for encrypted layer '{lname}' (will attach after next commit under active key)."
+                        );
+                    }
                     return Ok(());
                 }
                 updates.push((lname, r.target_oid));
@@ -670,7 +887,9 @@ fn collect_ff_layer_updates(repo: &Repo, line: &layr_core::LineRecord, require_f
     };
     check(layr_core::MAIN_LAYER.into(), "refs/heads/main".into(), false)?;
     for layer in repo.list_layers()? {
-        if layer.name == layr_core::MAIN_LAYER || (layer.visibility.is_encrypted() && !keys.contains_key(&layer.name)) { continue; }
+        if layer.name == layr_core::MAIN_LAYER || (layer.visibility.is_encrypted() && !keys.contains_key(&layer.name)) {
+            continue;
+        }
         let rname = format!("refs/layers/{}/heads/main", layer.name);
         check(layer.name, rname, layer.visibility.is_encrypted())?;
     }
@@ -682,7 +901,9 @@ pub fn cmd_pull(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> R
     let rname = pick_remote(&repo, remote)?;
     let line_name = ctx.active_line();
     check_line_head_synced(&repo, &line_name)?;
-    if line_name != layr_core::MAIN_LAYER { check_line_head_synced(&repo, layr_core::MAIN_LAYER)?; }
+    if line_name != layr_core::MAIN_LAYER {
+        check_line_head_synced(&repo, layr_core::MAIN_LAYER)?;
+    }
     let mut report = sync_pull(&repo, &rname, include_caches.then_some(true))?;
     // Update active line working copy if main or unlocked private layer refs advanced cleanly (strict FF + clean tree!)
     let _ws_lock = repo.lock_line_workspace(&line_name)?;
@@ -690,7 +911,9 @@ pub fn cmd_pull(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> R
         let updates = collect_ff_layer_updates(&repo, &line, true, ctx.json)?;
         let is_lazy = line.mount_kind == "lazy";
         if is_lazy || !updates.is_empty() {
-            if !is_lazy { repo.repair_pending_workspace_unlocked(&line_name)?; }
+            if !is_lazy {
+                repo.repair_pending_workspace_unlocked(&line_name)?;
+            }
             repo.check_line_git_head_synced(&line)?;
             let can_advance = is_lazy || repo.workspace_changes_unlocked(&line)?.values().all(Vec::is_empty);
             if can_advance {
@@ -702,10 +925,14 @@ pub fn cmd_pull(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> R
                     }
                     line.layer_heads.insert(lname, oid);
                 }
-                if is_lazy { line.layer_heads.retain(|l, o| repo.is_layer_head_readable(l, o)); }
+                if is_lazy {
+                    line.layer_heads.retain(|l, o| repo.is_layer_head_readable(l, o));
+                }
                 repo.advance_clean_line_unlocked(&line, &old_heads, true)?;
             } else if !ctx.json {
-                eprintln!("Note: line '{line_name}' has uncommitted changes; fetched refs updated without advancing working copy.");
+                eprintln!(
+                    "Note: line '{line_name}' has uncommitted changes; fetched refs updated without advancing working copy."
+                );
             }
         }
     }
@@ -722,9 +949,13 @@ fn pull_git_layers_into(repo: &Repo, line_name: &str, report: &mut layr_net::Syn
 }
 
 fn emit_pull_git_layers_summary(ctx: &CliCtx, headline: &str, report: &layr_net::SyncReport) -> Result<()> {
-    if ctx.json { return ctx.emit_json(report); }
+    if ctx.json {
+        return ctx.emit_json(report);
+    }
     println!("{headline}: {}", sync_counts(report));
-    if !report.synced_git_layers.is_empty() { println!("  git layers mounted: {}", report.synced_git_layers.join(", ")); }
+    if !report.synced_git_layers.is_empty() {
+        println!("  git layers mounted: {}", report.synced_git_layers.join(", "));
+    }
     for (lname, _) in &report.skipped_unauthorized_layers {
         println!("  skipped unauthorized git layer '{lname}' (access denied / unreachable — mounted authorized layers only)");
     }
@@ -738,28 +969,45 @@ pub fn cmd_clone(ctx: &CliCtx, source: String, project: String, lazy: bool, remo
     Repo::validate_project_name(&project)?;
     if lazy {
         let rep = lazy_clone_project(&ctx.home, &project, &rname, url_opt, priority)?;
-        return ctx.emit_or(&rep, || println!("Lazy-cloned '{}' from '{}' ({}): {} commits, {} refs, {} layers, 0 blobs downloaded (read-through ready!)",
-            rep.project, rep.remote, rep.transport, rep.commits_synced, rep.refs_synced, rep.layers_synced));
+        return ctx.emit_or(&rep, || {
+            println!(
+                "Lazy-cloned '{}' from '{}' ({}): {} commits, {} refs, {} layers, 0 blobs downloaded (read-through ready!)",
+                rep.project, rep.remote, rep.transport, rep.commits_synced, rep.refs_synced, rep.layers_synced
+            )
+        });
     }
     let clone_guard = layr_core::CloneProjectGuard::reserve(&ctx.home, &project)?;
     let repo = Repo::init_reserved(&ctx.home, &project, &clone_guard)?;
     if let Some(url) = url_opt {
         let mut rcfg = repo.load_project_local_config()?;
-        let default_layers = vec![if parsed_transport.is_some_and(|t| t.is_git()) { layr_core::MAIN_LAYER } else { "*" }.to_string()];
-        rcfg.remotes.insert(rname.clone(), RemotePolicyConfig {
-            url: url.to_string(), priority, caches: CacheSyncPolicy::OnDemand,
-            layers: default_layers, peer_id: None, auth_token: None, sync: SyncMode::Manual,
-        });
+        let default_layers =
+            vec![if parsed_transport.is_some_and(|t| t.is_git()) { layr_core::MAIN_LAYER } else { "*" }.to_string()];
+        rcfg.remotes.insert(
+            rname.clone(),
+            RemotePolicyConfig {
+                url: url.to_string(),
+                priority,
+                caches: CacheSyncPolicy::OnDemand,
+                layers: default_layers,
+                peer_id: None,
+                auth_token: None,
+                sync: SyncMode::Manual,
+            },
+        );
         repo.save_repo_config(&rcfg)?;
     }
     let mut rep = sync_pull(&repo, &rname, None)?;
     if let Some(mut line) = repo.get_line(layr_core::MAIN_LAYER)? {
         let updates = collect_ff_layer_updates(&repo, &line, false, ctx.json)?;
         if !updates.is_empty() {
-            for (lname, oid) in updates { line.layer_heads.insert(lname, oid); }
+            for (lname, oid) in updates {
+                line.layer_heads.insert(lname, oid);
+            }
             repo.db.write(|tx| {
-                tx.execute("UPDATE lines SET layer_heads_json = ?1 WHERE name = ?2",
-                    rusqlite::params![serde_json::to_string(&line.layer_heads)?, layr_core::MAIN_LAYER])?;
+                tx.execute(
+                    "UPDATE lines SET layer_heads_json = ?1 WHERE name = ?2",
+                    rusqlite::params![serde_json::to_string(&line.layer_heads)?, layr_core::MAIN_LAYER],
+                )?;
                 Ok(())
             })?;
             repo.materialize_line_layers(&line)?;
@@ -782,17 +1030,17 @@ pub fn cmd_host_start(
     // WITHOUT ever holding SQLite write locks or owning CLI transactions!
     let cfg = GlobalConfig::load_or_init(&ctx.home)?;
     let mut lease = lifecycle::Lease::claim(&ctx.home, replace_pid)?;
-    let enable_autoupdate = autoupdate
-        || std::env::var("LAYR_AUTOUPDATE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+    let enable_autoupdate =
+        autoupdate || std::env::var("LAYR_AUTOUPDATE").ok().is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
     let autoupdate_interval_secs = autoupdate_interval_secs.max(60);
     let rt = tokio::runtime::Runtime::new()?;
     let restart_exe: Option<PathBuf> = rt.block_on(async {
         let vfs_state = Arc::new(VfsHostState::new(ctx.home.clone()));
         let (control_addr, control_shutdown) = bind_host_control_server(vfs_state.clone()).await?;
         // One signal subscription spans publication, handoff and active service.
-        let shutdown = async { let _ = wait_for_shutdown_signal().await; };
+        let shutdown = async {
+            let _ = wait_for_shutdown_signal().await;
+        };
         tokio::pin!(shutdown);
         let mut state_file = HostStateFile {
             predecessor: lease.previous.take(),
@@ -872,15 +1120,36 @@ pub fn cmd_host_start(
                     ticker.tick().await;
                     let h = home_c.clone();
                     let res = tokio::task::spawn_blocking(move || {
-                        let bg_ctx = CliCtx { home: h, project: None, line: None, explicit_project: None, explicit_line: None, cwd: PathBuf::from("."), json: false };
-                        crate::cmd_release::self_update_install(&bg_ctx, crate::cmd_release::SelfUpdateArgs {
-                            source: "https://cloud.layr.ws/p/layr".into(), version: None, check: false, force: false, target: None, quiet: true,
-                        })
-                    }).await;
+                        let bg_ctx = CliCtx {
+                            home: h,
+                            project: None,
+                            line: None,
+                            explicit_project: None,
+                            explicit_line: None,
+                            cwd: PathBuf::from("."),
+                            json: false,
+                        };
+                        crate::cmd_release::self_update_install(
+                            &bg_ctx,
+                            crate::cmd_release::SelfUpdateArgs {
+                                source: "https://cloud.layr.ws/p/layr".into(),
+                                version: None,
+                                check: false,
+                                force: false,
+                                target: None,
+                                quiet: true,
+                            },
+                        )
+                    })
+                    .await;
                     match res {
                         Ok(Ok(Some(exe))) => {
-                            if !hub_c.list_mounted().is_empty() { eprintln!("[layr host] update installed; waiting for active mounts to close before restarting"); }
-                            while !hub_c.list_mounted().is_empty() { tokio::time::sleep(Duration::from_secs(5)).await; }
+                            if !hub_c.list_mounted().is_empty() {
+                                eprintln!("[layr host] update installed; waiting for active mounts to close before restarting");
+                            }
+                            while !hub_c.list_mounted().is_empty() {
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                            }
                             eprintln!("[layr host] restarting daemon into updated binary {}", exe.display());
                             let _ = tx.send(exe);
                             break;
@@ -892,18 +1161,28 @@ pub fn cmd_host_start(
                 }
             });
             (Some(task), Some(rx))
-        } else { (None, None) };
+        } else {
+            (None, None)
+        };
 
         ctx.emit_or(&state_file, || {
             println!("Layr v2 Host started (zero SQLite write locks)");
             println!("  peer:    {} ({}) on http://{peer_addr}", cfg.peer.name, cfg.peer.id);
             println!("  control: http://{control_addr}");
-            if let Some((ref sock, _)) = cc_uds { println!("  cc:      {}", sock.display()); }
+            if let Some((ref sock, _)) = cc_uds {
+                println!("  cc:      {}", sock.display());
+            }
             println!("  vfs:     {} (uring={})", vfs_state.vfs_backend, state_file.uring_available);
-            if enable_autoupdate { println!("  update:  enabled (every {autoupdate_interval_secs}s from https://cloud.layr.ws/p/layr)"); }
+            if enable_autoupdate {
+                println!("  update:  enabled (every {autoupdate_interval_secs}s from https://cloud.layr.ws/p/layr)");
+            }
         })?;
 
-        enum HostStop { Shutdown, Retire(#[allow(dead_code)] fs::File), Restart(PathBuf) }
+        enum HostStop {
+            Shutdown,
+            Retire(#[allow(dead_code)] fs::File),
+            Restart(PathBuf),
+        }
         let stop = tokio::select! {
             _ = &mut shutdown => HostStop::Shutdown,
             gate = lifecycle::retire_when_idle(&vfs_state, &lease) => HostStop::Retire(gate),
@@ -915,27 +1194,38 @@ pub fn cmd_host_start(
             } => HostStop::Restart(exe),
         };
 
-        if let Some(t) = autoupdate_task { t.abort(); }
+        if let Some(t) = autoupdate_task {
+            t.abort();
+        }
         sync_task.abort();
         vfs_state.hub.overlap_registry().set_dirty_listener(None);
         let result = if !matches!(stop, HostStop::Retire(_)) { lease.begin_shutdown(&ctx.home) } else { Ok(()) };
-        if let Some((_, cc_shutdown)) = cc_uds { let _ = cc_shutdown.send(()); }
+        if let Some((_, cc_shutdown)) = cc_uds {
+            let _ = cc_shutdown.send(());
+        }
         let _ = control_shutdown.send(());
         let _ = vfs_state.hub.unmount_all();
         server.shutdown();
         result?;
-        Ok::<Option<PathBuf>, anyhow::Error>(match stop { HostStop::Restart(exe) => Some(exe), _ => None })
+        Ok::<Option<PathBuf>, anyhow::Error>(match stop {
+            HostStop::Restart(exe) => Some(exe),
+            _ => None,
+        })
     })?;
     drop(rt);
     drop(lease);
-    if let Some(exe) = restart_exe { lifecycle::exec_in_place(&exe)?; }
+    if let Some(exe) = restart_exe {
+        lifecycle::exec_in_place(&exe)?;
+    }
     Ok(())
 }
 
 pub fn cmd_host_status(ctx: &CliCtx) -> Result<()> {
     let Some(st) = load_host_state(&ctx.home) else {
         if ctx.json {
-            return ctx.emit_json(&serde_json::json!({ "running": false, "state": null, "live": null, "draining": null, "recovery": {} }));
+            return ctx.emit_json(
+                &serde_json::json!({ "running": false, "state": null, "live": null, "draining": null, "recovery": {} }),
+            );
         }
         println!("layr-host: not running (CLI operates daemonless directly on SQLite WAL)");
         return Ok(());
@@ -952,7 +1242,9 @@ pub fn cmd_host_status(ctx: &CliCtx) -> Result<()> {
     let recovery = crate::host_vfs::recovery::status(&ctx.home, &st, mounted, complete);
     let running = live.is_some() || (st.vfs_backend == "peer-only" && lifecycle::owner_alive(&ctx.home, &st));
     if ctx.json {
-        return ctx.emit_json(&serde_json::json!({ "running": running, "state": st, "live": live, "draining": draining, "recovery": recovery }));
+        return ctx.emit_json(
+            &serde_json::json!({ "running": running, "state": st, "live": live, "draining": draining, "recovery": recovery }),
+        );
     }
     if let Some(h) = live {
         let sync_suffix = h.sync.as_ref().filter(|s| s.enabled).map(|s| {
@@ -965,22 +1257,38 @@ pub fn cmd_host_status(ctx: &CliCtx) -> Result<()> {
         }).unwrap_or_default();
         println!(
             "layr-host: RUNNING pid={} version={} peer=http://{} control=http://{} vfs={} uring={} mounted={:?}{sync_suffix}",
-            h.pid, h.version.as_deref().unwrap_or("unknown"), st.listen_addr, st.control_addr, h.vfs_backend, h.uring_available, h.mounted_lines
+            h.pid,
+            h.version.as_deref().unwrap_or("unknown"),
+            st.listen_addr,
+            st.control_addr,
+            h.vfs_backend,
+            h.uring_available,
+            h.mounted_lines
         );
     } else if running {
         println!(
             "layr-host: RUNNING pid={} version={} peer=http://{} vfs={}",
-            st.pid, st.version.as_deref().unwrap_or("unknown"), st.listen_addr, st.vfs_backend
+            st.pid,
+            st.version.as_deref().unwrap_or("unknown"),
+            st.listen_addr,
+            st.vfs_backend
         );
     } else {
         println!(
             "layr-host: NOT RUNNING (stale pid={} version={} peer=http://{} control={})",
-            st.pid, st.version.as_deref().unwrap_or("unknown"), st.listen_addr,
+            st.pid,
+            st.version.as_deref().unwrap_or("unknown"),
+            st.listen_addr,
             if st.control_addr.is_empty() { "(none)" } else { &st.control_addr }
         );
     }
     if let Some(old) = draining {
-        println!("  draining pid={} version={} mounted={:?}", old.pid, old.version.as_deref().unwrap_or("unknown"), old.mounted_lines);
+        println!(
+            "  draining pid={} version={} mounted={:?}",
+            old.pid,
+            old.version.as_deref().unwrap_or("unknown"),
+            old.mounted_lines
+        );
     }
     for (key, state) in recovery {
         use crate::host_vfs::recovery::Recovery::*;
@@ -1017,10 +1325,17 @@ pub fn cmd_ref_native(ctx: &CliCtx, line_name: Option<String>) -> Result<()> {
     let target = line_name.or_else(|| ctx.explicit_line.clone());
     let refs = Repo::list_native_only_refs_readonly(&ctx.home, &project, target.as_deref())?;
     ctx.emit_or(&refs, || {
-        if refs.is_empty() { println!("No native-only Git refs found."); return; }
+        if refs.is_empty() {
+            println!("No native-only Git refs found.");
+            return;
+        }
         for r in &refs {
             let line_col = if r.archived { format!("{} (archived)", r.line) } else { r.line.clone() };
-            let peeled = if r.oid != r.peeled_oid { format!(" -> {} {}", r.peeled_kind, layr_core::short_oid(&r.peeled_oid)) } else { String::new() };
+            let peeled = if r.oid != r.peeled_oid {
+                format!(" -> {} {}", r.peeled_kind, layr_core::short_oid(&r.peeled_oid))
+            } else {
+                String::new()
+            };
             println!("{:<22} {:<32} {:<6} {}{}  ({})", line_col, r.name, r.kind, layr_core::short_oid(&r.oid), peeled, r.reason);
         }
     })
@@ -1069,13 +1384,17 @@ fn home_disk_space(home: &Path) -> Option<(u64, u64)> {
     let target = home.ancestors().find(|p| p.exists())?;
     let c = CString::new(target.as_os_str().as_bytes()).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 { return None; }
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
     let fr = st.f_frsize as u64;
     Some(((st.f_bavail as u64).saturating_mul(fr), (st.f_blocks as u64).saturating_mul(fr)))
 }
 
 #[cfg(not(unix))]
-fn home_disk_space(_home: &Path) -> Option<(u64, u64)> { None }
+fn home_disk_space(_home: &Path) -> Option<(u64, u64)> {
+    None
+}
 
 pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
     let cfg = GlobalConfig::load_or_init(&ctx.home)?;
@@ -1103,14 +1422,21 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
         let db_path = ctx.home.join("projects").join(project).join("meta.sqlite");
         if let Some(ver) = layr_core::ProjectDb::open_probe_schema_version(&db_path) {
             if ver < layr_core::db::CURRENT_SCHEMA_VERSION {
-                warnings.push(format!("project '{project}': legacy SQLite schema v{ver} (< v{}); open once with layr v2.23.x before upgrading",
-                    layr_core::db::CURRENT_SCHEMA_VERSION));
+                warnings.push(format!(
+                    "project '{project}': legacy SQLite schema v{ver} (< v{}); open once with layr v2.23.x before upgrading",
+                    layr_core::db::CURRENT_SCHEMA_VERSION
+                ));
             } else if ver > layr_core::db::CURRENT_SCHEMA_VERSION {
-                warnings.push(format!("project '{project}': newer SQLite schema v{ver} (> v{}); upgrade layr before running sweep/GC",
-                    layr_core::db::CURRENT_SCHEMA_VERSION));
+                warnings.push(format!(
+                    "project '{project}': newer SQLite schema v{ver} (> v{}); upgrade layr before running sweep/GC",
+                    layr_core::db::CURRENT_SCHEMA_VERSION
+                ));
             }
         } else if db_path.symlink_metadata().is_ok() {
-            warnings.push(format!("project '{project}': unreadable meta.sqlite ({}) — blocks pool GC and overlap checks", db_path.display()));
+            warnings.push(format!(
+                "project '{project}': unreadable meta.sqlite ({}) — blocks pool GC and overlap checks",
+                db_path.display()
+            ));
         }
         let stats_path = ctx.home.join("projects").join(project).join("action_cache_stats.json");
         if let Ok(raw) = std::fs::read_to_string(&stats_path)
@@ -1118,7 +1444,9 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
             && let Some(err) = val.get("last_remote_error").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
         {
             let count = val.get("remote_errors").and_then(|v| v.as_u64()).unwrap_or(0);
-            warnings.push(format!("project '{project}': remote action cache errors={count} (last: {err}); clear with `layr cache stats --reset`"));
+            warnings.push(format!(
+                "project '{project}': remote action cache errors={count} (last: {err}); clear with `layr cache stats --reset`"
+            ));
         }
     }
     let disk = home_disk_space(&ctx.home);
@@ -1127,20 +1455,35 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
         let low_abs = total >= 10 * GIB && free < 5 * GIB;
         let low_pct = total > 0 && free.saturating_mul(20) < total && free < 20 * GIB;
         if low_abs || low_pct {
-            warnings.push(format!("low disk space on {}: {:.2} GiB free of {:.2} GiB",
-                ctx.home.display(), free as f64 / (1024.0 * 1024.0 * 1024.0), total as f64 / (1024.0 * 1024.0 * 1024.0)));
+            warnings.push(format!(
+                "low disk space on {}: {:.2} GiB free of {:.2} GiB",
+                ctx.home.display(),
+                free as f64 / (1024.0 * 1024.0 * 1024.0),
+                total as f64 / (1024.0 * 1024.0 * 1024.0)
+            ));
         }
     }
     let ((blob_count, blob_bytes), (git_count, git_bytes)) = pool_object_stats(&ctx.home);
-    let git_ver = std::process::Command::new("git").arg("--version").output().ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok()).map(|s| s.trim().to_string()).unwrap_or_else(|| "missing".into());
+    let git_ver = std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| "missing".into());
     let vfs_info = if cfg!(target_os = "macos") {
         "macOS FSKit (single-volume ProjectVfs via liblayr_vfs_fskit.a + native host caches)"
     } else if cfg!(target_os = "linux") {
-        match (PathBuf::from("/dev/fuse").exists(), layr_vfs_fuse::fuse_direct_io_mmap_available(), layr_vfs_fuse::fuse_uring_available()) {
+        match (
+            PathBuf::from("/dev/fuse").exists(),
+            layr_vfs_fuse::fuse_direct_io_mmap_available(),
+            layr_vfs_fuse::fuse_uring_available(),
+        ) {
             (true, true, true) => "Linux FUSE3 (/dev/fuse present, direct-io-mmap=ok, io_uring=enabled)",
             (true, true, false) => "Linux FUSE3 (/dev/fuse present, direct-io-mmap=ok, /dev/fuse fallback)",
-            (true, false, _) => "Linux FUSE3 (kernel < 6.6 lacks FUSE_DIRECT_IO_ALLOW_MMAP -> native materialized workspace fallback)",
+            (true, false, _) => {
+                "Linux FUSE3 (kernel < 6.6 lacks FUSE_DIRECT_IO_ALLOW_MMAP -> native materialized workspace fallback)"
+            }
             (false, _, _) => "Linux FUSE3 (/dev/fuse missing -> native materialized workspace fallback)",
         }
     } else {
@@ -1167,8 +1510,12 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
 pub fn cmd_gc(ctx: &CliCtx, stats_only: bool, grace_secs: u64, max_cache_gb: Option<u64>) -> Result<()> {
     if stats_only {
         let ((blob_count, blob_bytes), (git_count, git_bytes)) = pool_object_stats(&ctx.home);
-        let proj = ctx.require_project().ok().and_then(|p| Repo::open_project_db_readonly(&ctx.home, &p).ok().map(|(d, c)| (p, d, c)))
-            .map(|(p, d, c)| Ok::<_, anyhow::Error>((p, CacheManager::stats_with_conn(&d, &c)?))).transpose()?;
+        let proj = ctx
+            .require_project()
+            .ok()
+            .and_then(|p| Repo::open_project_db_readonly(&ctx.home, &p).ok().map(|(d, c)| (p, d, c)))
+            .map(|(p, d, c)| Ok::<_, anyhow::Error>((p, CacheManager::stats_with_conn(&d, &c)?)))
+            .transpose()?;
         let val = serde_json::json!({
             "blob_count": blob_count, "blob_bytes": blob_bytes, "git_count": git_count, "git_bytes": git_bytes,
             "project": proj.as_ref().map(|(p, _)| p),
@@ -1176,7 +1523,11 @@ pub fn cmd_gc(ctx: &CliCtx, stats_only: bool, grace_secs: u64, max_cache_gb: Opt
             "cache_total_bytes": proj.as_ref().map(|(_, s)| s.total_bytes),
         });
         return ctx.emit_or(&val, || {
-            println!("ObjectPool: {blob_count} blobs ({:.2} MiB) + {git_count} git objects ({:.2} MiB)", mib(blob_bytes), mib(git_bytes));
+            println!(
+                "ObjectPool: {blob_count} blobs ({:.2} MiB) + {git_count} git objects ({:.2} MiB)",
+                mib(blob_bytes),
+                mib(git_bytes)
+            );
             if let Some((p, cst)) = &proj {
                 println!("Project '{p}' caches: {} entries ({:.2} MiB)", cst.cache_entry_count, mib(cst.total_bytes));
             }
@@ -1191,12 +1542,20 @@ pub fn cmd_gc(ctx: &CliCtx, stats_only: bool, grace_secs: u64, max_cache_gb: Opt
                 continue;
             }
         };
-        if repo.db.skip_for_sweep("sys gc") { continue; }
+        if repo.db.skip_for_sweep("sys gc") {
+            continue;
+        }
         if let Some(gb) = max_cache_gb {
             let rep = CacheManager::evict_lru(&repo, 3usize, gb * 1024 * 1024 * 1024)?;
             if !ctx.json {
-                for p in &rep.in_use_skipped { println!("in use, skipped [{proj}]: {p}"); }
-                println!("Cache LRU [{proj}]: evicted {} entries, freed {:.2} MiB", rep.evicted_cache_entries, mib(rep.freed_bytes));
+                for p in &rep.in_use_skipped {
+                    println!("in use, skipped [{proj}]: {p}");
+                }
+                println!(
+                    "Cache LRU [{proj}]: evicted {} entries, freed {:.2} MiB",
+                    rep.evicted_cache_entries,
+                    mib(rep.freed_bytes)
+                );
             }
         }
         let runs = repo.sweep_orphan_run_state(grace, false)?;
@@ -1207,15 +1566,28 @@ pub fn cmd_gc(ctx: &CliCtx, stats_only: bool, grace_secs: u64, max_cache_gb: Opt
         }
         let orphan = CacheManager::clean_orphaned_cache_dirs(&repo, grace)?;
         if !ctx.json && orphan.removed_dirs > 0 {
-            println!("Orphaned cache dirs [{proj}]: removed {} dirs, freed {:.2} MiB", orphan.removed_dirs, mib(orphan.freed_bytes));
+            println!(
+                "Orphaned cache dirs [{proj}]: removed {} dirs, freed {:.2} MiB",
+                orphan.removed_dirs,
+                mib(orphan.freed_bytes)
+            );
         }
     }
     let rep = Repo::gc_all_projects(&ctx.home, grace)?;
     ctx.emit_or(&rep, || {
-        println!("Cross-project GC: scanned {} objects, deleted {}, freed {:.2} MiB (kept {:.2} MiB)",
-            rep.scanned_objects, rep.deleted_objects, mib(rep.freed_bytes), mib(rep.kept_bytes));
-        if rep.git_packs_removed > 0 { println!("Git import packs: removed {}", rep.git_packs_removed); }
-        for k in &rep.git_packs_kept { println!("Git import pack kept, {}: {}", k.name, k.reason); }
+        println!(
+            "Cross-project GC: scanned {} objects, deleted {}, freed {:.2} MiB (kept {:.2} MiB)",
+            rep.scanned_objects,
+            rep.deleted_objects,
+            mib(rep.freed_bytes),
+            mib(rep.kept_bytes)
+        );
+        if rep.git_packs_removed > 0 {
+            println!("Git import packs: removed {}", rep.git_packs_removed);
+        }
+        for k in &rep.git_packs_kept {
+            println!("Git import pack kept, {}: {}", k.name, k.reason);
+        }
     })
 }
 
@@ -1226,11 +1598,8 @@ mod tests {
 
     #[test]
     fn gc_stats_only_is_strictly_read_only_and_creates_no_pool_dirs() {
-        let home = std::env::temp_dir().join(format!(
-            "layr-gc-stats-ro-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7().simple()
-        ));
+        let home =
+            std::env::temp_dir().join(format!("layr-gc-stats-ro-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
         let _ = std::fs::remove_dir_all(&home);
         let repo = Repo::init(&home, "demo").unwrap();
         let line_dir = repo.project_dir.join("lines/main");
@@ -1241,15 +1610,12 @@ mod tests {
 
         // 1. End-to-end CLI entrypoint (`run_cli`) for `sys gc --stats` and `sys doctor`
         // must not trigger project discovery / ObjectPool::open or create `<home>/objects`.
-        let cli_gc = crate::Cli::try_parse_from([
-            "layr", "--home", home.to_str().unwrap(), "-p", "demo", "sys", "gc", "--stats",
-        ]).unwrap();
+        let cli_gc =
+            crate::Cli::try_parse_from(["layr", "--home", home.to_str().unwrap(), "-p", "demo", "sys", "gc", "--stats"]).unwrap();
         assert_eq!(crate::run_cli(cli_gc).unwrap(), 0);
         assert!(!obj_root.exists(), "CLI `sys gc --stats` must not create objects/ directories");
 
-        let cli_doc = crate::Cli::try_parse_from([
-            "layr", "--home", home.to_str().unwrap(), "sys", "doctor",
-        ]).unwrap();
+        let cli_doc = crate::Cli::try_parse_from(["layr", "--home", home.to_str().unwrap(), "sys", "doctor"]).unwrap();
         assert_eq!(crate::run_cli(cli_doc).unwrap(), 0);
         assert!(!obj_root.exists(), "CLI `sys doctor` must not create objects/ directories");
 
@@ -1289,9 +1655,8 @@ mod tests {
             let conn = rusqlite::Connection::open(&foreign_db).unwrap();
             let uv: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
             assert_eq!(uv, 0, "unrelated SQLite DB must not be migrated by sys gc --stats");
-            let has_layers: i64 = conn
-                .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name='layers'", [], |r| r.get(0))
-                .unwrap();
+            let has_layers: i64 =
+                conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name='layers'", [], |r| r.get(0)).unwrap();
             assert_eq!(has_layers, 0, "unrelated SQLite DB must not have Layr tables created");
         }
         assert!(!obj_root.exists());
@@ -1311,11 +1676,8 @@ mod tests {
 
     #[test]
     fn remote_add_parses_caches_policy_strictly() {
-        let home = std::env::temp_dir().join(format!(
-            "layr-remote-caches-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7().simple()
-        ));
+        let home =
+            std::env::temp_dir().join(format!("layr-remote-caches-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         let ctx = CliCtx::explicit(Some(home.clone()), None, None, true, home.clone()).unwrap();
@@ -1349,11 +1711,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pull_preserves_non_lazy_mount_kind() {
-        let base = std::env::temp_dir().join(format!(
-            "layr-pull-mount-kind-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7().simple()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("layr-pull-mount-kind-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
         let _ = std::fs::remove_dir_all(&base);
         let bare = base.join("origin.git");
         let seed = base.join("seed");
@@ -1383,10 +1742,12 @@ mod tests {
         std::fs::remove_file(ws.join(".git")).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&managed_git, ws.join(".git")).unwrap();
-        repo.db.write(|tx| {
-            tx.execute("UPDATE lines SET mount_kind = 'fuse', is_attached = 1 WHERE name = 'main'", [])?;
-            Ok(())
-        }).unwrap();
+        repo.db
+            .write(|tx| {
+                tx.execute("UPDATE lines SET mount_kind = 'fuse', is_attached = 1 WHERE name = 'main'", [])?;
+                Ok(())
+            })
+            .unwrap();
         drop(repo);
 
         std::fs::write(seed.join("a.txt"), "v2\n").unwrap();
@@ -1412,15 +1773,25 @@ mod tests {
         GlobalConfig::load_or_init(&home_a).unwrap();
         let cfg_b = GlobalConfig::load_or_init(&home_b).unwrap();
         let server_a = rt.block_on(async { PeerServer::bind(&home_a, "127.0.0.1:0", None, None).await.unwrap() });
-        layr_net::register_peer_in_home(&home_a, None, &layr_core::PeerRecord {
-            peer_id: cfg_b.peer.id.clone(), name: cfg_b.peer.name.clone(),
-            pub_sign: cfg_b.peer.sign_public_b64.clone(), pub_box: cfg_b.peer.box_public_b64.clone(),
-            caps: vec!["read".into(), "write".into(), "layer:main".into()], added_at: layr_core::now_unix(),
-        }).unwrap();
+        layr_net::register_peer_in_home(
+            &home_a,
+            None,
+            &layr_core::PeerRecord {
+                peer_id: cfg_b.peer.id.clone(),
+                name: cfg_b.peer.name.clone(),
+                pub_sign: cfg_b.peer.sign_public_b64.clone(),
+                pub_box: cfg_b.peer.box_public_b64.clone(),
+                caps: vec!["read".into(), "write".into(), "layer:main".into()],
+                added_at: layr_core::now_unix(),
+            },
+        )
+        .unwrap();
         let repo_a = Repo::init(&home_a, "demo").unwrap();
         let main_a = PathBuf::from(repo_a.get_line("main").unwrap().unwrap().path);
         std::fs::write(main_a.join("hello.txt"), "hydrated\n").unwrap();
-        let head = repo_a.commit("main", layr_core::CommitOptions { message: "init".into(), ..Default::default() }).unwrap()[0].oid.clone();
+        let head = repo_a.commit("main", layr_core::CommitOptions { message: "init".into(), ..Default::default() }).unwrap()[0]
+            .oid
+            .clone();
 
         let ctx_b = CliCtx::explicit(Some(home_b.clone()), Some("demo".into()), Some("main".into()), true, base.clone()).unwrap();
         cmd_clone(&ctx_b, server_a.peer_url(), "demo".into(), true, "origin".into(), 10).unwrap();
@@ -1438,15 +1809,41 @@ mod tests {
         // and following the reported recovery commands must allow hydration without losing files.
         std::fs::write(lazy_dir.join("native.txt"), "keep\n").unwrap();
         assert!(std::process::Command::new("git").current_dir(&lazy_dir).args(["add", "native.txt"]).status().unwrap().success());
-        let git_c = std::process::Command::new("git").current_dir(&lazy_dir)
+        let git_c = std::process::Command::new("git")
+            .current_dir(&lazy_dir)
             .args(["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-m", "native on lazy"])
-            .output().unwrap();
+            .output()
+            .unwrap();
         assert!(git_c.status.success());
         let pull_err = cmd_pull(&ctx_b, Some("origin".into()), false).unwrap_err().to_string();
-        assert!(pull_err.contains("native Git HEAD") && pull_err.contains("git update-ref -d HEAD && git rm --cached -r --ignore-unmatch .") && !pull_err.contains("layr snap"), "pull_err={pull_err}");
-        assert!(cmd_push(&ctx_b, Some("origin".into()), vec![], false, false, false, None, None).unwrap_err().to_string().contains("native Git HEAD"));
-        assert!(std::process::Command::new("git").current_dir(&lazy_dir).args(["update-ref", "-d", "HEAD"]).status().unwrap().success());
-        assert!(std::process::Command::new("git").current_dir(&lazy_dir).args(["rm", "--cached", "-r", "--ignore-unmatch", "."]).status().unwrap().success());
+        assert!(
+            pull_err.contains("native Git HEAD")
+                && pull_err.contains("git update-ref -d HEAD && git rm --cached -r --ignore-unmatch .")
+                && !pull_err.contains("layr snap"),
+            "pull_err={pull_err}"
+        );
+        assert!(
+            cmd_push(&ctx_b, Some("origin".into()), vec![], false, false, false, None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("native Git HEAD")
+        );
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&lazy_dir)
+                .args(["update-ref", "-d", "HEAD"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&lazy_dir)
+                .args(["rm", "--cached", "-r", "--ignore-unmatch", "."])
+                .status()
+                .unwrap()
+                .success()
+        );
 
         cmd_pull(&ctx_b, Some("origin".into()), false).unwrap();
         let repo_b = Repo::open(&home_b, "demo").unwrap();
@@ -1462,27 +1859,26 @@ mod tests {
 
     #[test]
     fn stats_reset_clears_counters_and_doctor_warns_without_creating_pool() {
-        let home = std::env::temp_dir().join(format!(
-            "layr-stats-reset-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7().simple()
-        ));
+        let home =
+            std::env::temp_dir().join(format!("layr-stats-reset-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
         let _ = std::fs::remove_dir_all(&home);
         let repo = Repo::init(&home, "demo").unwrap();
         let stats_path = repo.project_dir.join("action_cache_stats.json");
-        std::fs::write(&stats_path, r#"{"hits":3,"misses":2,"remote_errors":42,"last_remote_error":"wsl (put): 503 readonly_db"}"#).unwrap();
+        std::fs::write(
+            &stats_path,
+            r#"{"hits":3,"misses":2,"remote_errors":42,"last_remote_error":"wsl (put): 503 readonly_db"}"#,
+        )
+        .unwrap();
         drop(repo);
         std::fs::remove_dir_all(home.join("objects")).unwrap();
 
-        let cli_doc = crate::Cli::try_parse_from([
-            "layr", "--home", home.to_str().unwrap(), "sys", "doctor",
-        ]).unwrap();
+        let cli_doc = crate::Cli::try_parse_from(["layr", "--home", home.to_str().unwrap(), "sys", "doctor"]).unwrap();
         assert_eq!(crate::run_cli(cli_doc).unwrap(), 0);
         assert!(!home.join("objects").exists(), "sys doctor with remote warning must remain read-only");
 
-        let cli_reset = crate::Cli::try_parse_from([
-            "layr", "--home", home.to_str().unwrap(), "-p", "demo", "cache", "stats", "--reset",
-        ]).unwrap();
+        let cli_reset =
+            crate::Cli::try_parse_from(["layr", "--home", home.to_str().unwrap(), "-p", "demo", "cache", "stats", "--reset"])
+                .unwrap();
         assert_eq!(crate::run_cli(cli_reset).unwrap(), 0);
         let after = layr_cache::ActionCache::stats(&Repo::open(&home, "demo").unwrap().db).unwrap();
         assert_eq!((after.hits, after.misses, after.remote_errors), (0, 0, 0));

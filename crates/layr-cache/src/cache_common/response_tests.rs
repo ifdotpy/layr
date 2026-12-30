@@ -110,9 +110,19 @@ fn cc_expands_before_flag_values_and_tracks_depfile_mode() -> Result<()> {
     assert!(matches!(lookup()?, ActionLookupOutcome::Passthrough { .. }));
     fs::write(&defines, "VALUE=2")?;
     for invalid in [
-        "-MF output.d", "-MMD -MF -", "-MMD -MD", "-MG", "-Wp,-MMD,other.d",
-        "-Wa,--noexecstack", "-g -gsplit-dwarf", "-gsplit-dwarf=split", "-fsyntax-only", "-fstack-usage",
-        "-ftime-trace", "-fsave-optimization-record", "-foptimization-record-file=report.yaml",
+        "-MF output.d",
+        "-MMD -MF -",
+        "-MMD -MD",
+        "-MG",
+        "-Wp,-MMD,other.d",
+        "-Wa,--noexecstack",
+        "-g -gsplit-dwarf",
+        "-gsplit-dwarf=split",
+        "-fsyntax-only",
+        "-fstack-usage",
+        "-ftime-trace",
+        "-fsave-optimization-record",
+        "-foptimization-record-file=report.yaml",
     ] {
         fs::write(&rsp, format!("-c main.c -o output.o -isystem sys {invalid}"))?;
         assert!(matches!(lookup()?, ActionLookupOutcome::Passthrough { .. }), "{invalid:?}");
@@ -255,10 +265,15 @@ fn cc_optional_header_appearance_invalidates_transitive_has_include() -> Result<
 #[test]
 fn cc_language_selection_applies_only_to_following_inputs() -> Result<()> {
     for compiler in ["clang", "gcc"] {
-        if Command::new(compiler).arg("--version").output().is_err() { continue; }
+        if Command::new(compiler).arg("--version").output().is_err() {
+            continue;
+        }
         for response in [true, false] {
             let (repo, cwd) = workspace()?;
-            fs::write(cwd.join("source.c"), "#ifdef __cplusplus\n#define CODE 2\n#else\n#define CODE 1\n#endif\nint main(void) { return CODE; }\n")?;
+            fs::write(
+                cwd.join("source.c"),
+                "#ifdef __cplusplus\n#define CODE 2\n#else\n#define CODE 1\n#endif\nint main(void) { return CODE; }\n",
+            )?;
             for (input, expected) in [("-x c++ source.c", 2), ("source.c -x c++", 1)] {
                 let flags = format!("-c {input} -o result.o -MMD -MF result.d");
                 fs::write(cwd.join("flags.rsp"), &flags)?;
@@ -329,9 +344,7 @@ fn preprocessed_hits_keep_source_and_header_columns() -> Result<()> {
 }
 
 mod depfile_proptests {
-    use crate::cache_common::{
-        find_makefile_rule_colon, find_ninja_rule_colon, tokenize_makefile_prereqs,
-    };
+    use crate::cache_common::{find_makefile_rule_colon, find_ninja_rule_colon, tokenize_makefile_prereqs};
     use proptest::prelude::*;
 
     fn escape_ninja_depfile_token(raw: &str) -> String {
@@ -344,8 +357,13 @@ mod depfile_proptests {
                 b' ' => {
                     let mut bs = 0usize;
                     let mut j = i;
-                    while j > 0 && bytes[j - 1] == b'\\' { bs += 1; j -= 1; }
-                    for _ in 0..bs { out.push('\\'); }
+                    while j > 0 && bytes[j - 1] == b'\\' {
+                        bs += 1;
+                        j -= 1;
+                    }
+                    for _ in 0..bs {
+                        out.push('\\');
+                    }
                     out.push_str("\\ ");
                 }
                 b'#' => out.push_str("\\#"),

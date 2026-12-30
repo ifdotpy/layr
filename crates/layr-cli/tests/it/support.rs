@@ -34,14 +34,8 @@ pub fn wait_for_trash_reapers(home: &Path) {
 
 /// Legacy-compatible temporary directory under `$TMPDIR` with safety checks.
 pub fn tmp_dir(name: &str) -> PathBuf {
-    layr_testkit::sandbox::assert_safe_test_environment()
-        .expect("unsafe layr test environment");
-    let p = std::env::temp_dir().join(format!(
-        "layr2-it-{}-{}-{}",
-        name,
-        std::process::id(),
-        uuid::Uuid::now_v7().simple()
-    ));
+    layr_testkit::sandbox::assert_safe_test_environment().expect("unsafe layr test environment");
+    let p = std::env::temp_dir().join(format!("layr2-it-{}-{}-{}", name, std::process::id(), uuid::Uuid::now_v7().simple()));
     let _ = std::fs::remove_dir_all(&p);
     std::fs::create_dir_all(&p).unwrap();
     p
@@ -63,11 +57,7 @@ pub fn run_layr(home: &Path, cwd: Option<&Path>, args: &[&str]) -> Output {
 pub fn assert_ok(out: &Output, label: &str) -> String {
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    assert!(
-        out.status.success(),
-        "{label} failed (exit={:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
-        out.status.code()
-    );
+    assert!(out.status.success(), "{label} failed (exit={:?})\nstdout:\n{stdout}\nstderr:\n{stderr}", out.status.code());
     stdout
 }
 
@@ -183,7 +173,8 @@ pub fn seed_cost_peer(sb: &Sandbox, peer_id: &str) {
                 [peer_id],
             )?;
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
     }
 }
 
@@ -247,7 +238,8 @@ impl Drop for Host {
         let home = std::fs::canonicalize(&self.1).unwrap_or_else(|_| self.1.clone());
         let rows = layr_objects::mountinfo::read().unwrap_or_default();
         // `fusermount3 -u` takes the topmost mount at a path, which can be a test's own over a line.
-        let top: std::collections::BTreeMap<_, _> = rows.iter().filter(|r| r.mount_point.starts_with(&home)).map(|r| (&r.mount_point, r)).collect();
+        let top: std::collections::BTreeMap<_, _> =
+            rows.iter().filter(|r| r.mount_point.starts_with(&home)).map(|r| (&r.mount_point, r)).collect();
         for row in top.values().filter(|r| r.source.starts_with("layr:")) {
             let _ = Command::new("fusermount3").arg("-uz").arg(&row.mount_point).status();
         }

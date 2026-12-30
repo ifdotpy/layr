@@ -54,10 +54,7 @@ pub struct FdCache {
 
 impl std::fmt::Debug for FdCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FdCache")
-            .field("capacity", &self.capacity)
-            .field("stats", &self.stats())
-            .finish()
+        f.debug_struct("FdCache").field("capacity", &self.capacity).field("stats", &self.stats()).finish()
     }
 }
 
@@ -154,10 +151,7 @@ impl FdCache {
         let (r, w) = {
             let mut g = self.inner.lock().unwrap();
             self.inval_gen.fetch_add(1, Ordering::AcqRel);
-            (
-                g.remove(&FdKey { ino, mode: FdMode::Read }),
-                g.remove(&FdKey { ino, mode: FdMode::ReadWrite }),
-            )
+            (g.remove(&FdKey { ino, mode: FdMode::Read }), g.remove(&FdKey { ino, mode: FdMode::ReadWrite }))
         };
         drop(r);
         drop(w);
@@ -203,10 +197,14 @@ pub fn pread_into(file: &File, offset: u64, dst: &mut [std::mem::MaybeUninit<u8>
         let n = unsafe { libc::pread(fd, dst.as_mut_ptr().add(total).cast(), dst.len() - total, off) };
         if n < 0 {
             let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted { continue; }
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
             return Err(err.into());
         }
-        if n == 0 { break; }
+        if n == 0 {
+            break;
+        }
         total += n as usize;
     }
     Ok(total)
@@ -237,11 +235,7 @@ mod tests {
 
     #[test]
     fn lru_evicts_and_drops_fds_cleanly() {
-        let dir = std::env::temp_dir().join(format!(
-            "layr-fdcache-{}-{}",
-            std::process::id(),
-            rand::random::<u32>()
-        ));
+        let dir = std::env::temp_dir().join(format!("layr-fdcache-{}-{}", std::process::id(), rand::random::<u32>()));
         std::fs::create_dir_all(&dir).unwrap();
         let cache = FdCache::new(3);
 

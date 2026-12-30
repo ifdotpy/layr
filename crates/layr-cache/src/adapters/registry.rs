@@ -38,9 +38,7 @@ pub struct VersionGate {
 impl VersionGate {
     /// Return true iff `version` is admitted by this gate (`>= from`, `< until`, not in `except`).
     pub fn admits(&self, version: Semver) -> bool {
-        version >= self.from
-            && self.until.is_none_or(|u| version < u)
-            && !self.except.contains(&version)
+        version >= self.from && self.until.is_none_or(|u| version < u) && !self.except.contains(&version)
     }
 
     pub fn check(&self, adapter_id: &str, version: Semver) -> Result<()> {
@@ -51,7 +49,12 @@ impl VersionGate {
         let except: Vec<_> = self.except.iter().copied().map(fmt_ver).collect();
         bail!(
             "unsupported_version: adapter '{adapter_id}' op '{}' rejects {} {} (requires >={}, <{}, except {:?})",
-            self.op, self.program, fmt_ver(version), fmt_ver(self.from), until, except,
+            self.op,
+            self.program,
+            fmt_ver(version),
+            fmt_ver(self.from),
+            until,
+            except,
         );
     }
 }
@@ -100,18 +103,21 @@ pub fn builtin_manifests() -> &'static BTreeMap<&'static str, AdapterManifest> {
 /// Returns `(adapter_id, canonical_alias)`. Panics during first init if any alias is duplicated.
 pub fn resolve_alias(lower_name: &str) -> Option<(&'static str, &'static str)> {
     static ALIASES: OnceLock<BTreeMap<&'static str, (&'static str, &'static str)>> = OnceLock::new();
-    ALIASES.get_or_init(|| {
-        let mut map = BTreeMap::new();
-        for (&id, manifest) in builtin_manifests() {
-            for alias in &manifest.aliases {
-                let a = alias.as_str();
-                if let Some((prev, _)) = map.insert(a, (id, a)) {
-                    panic!("duplicate adapter alias '{a}' declared in both '{prev}' and '{id}'");
+    ALIASES
+        .get_or_init(|| {
+            let mut map = BTreeMap::new();
+            for (&id, manifest) in builtin_manifests() {
+                for alias in &manifest.aliases {
+                    let a = alias.as_str();
+                    if let Some((prev, _)) = map.insert(a, (id, a)) {
+                        panic!("duplicate adapter alias '{a}' declared in both '{prev}' and '{id}'");
+                    }
                 }
             }
-        }
-        map
-    }).get(lower_name).copied()
+            map
+        })
+        .get(lower_name)
+        .copied()
 }
 
 /// Return declared supported binary format versions (e.g. `.ninja_deps` `[3, 4]`) for an adapter.
@@ -120,10 +126,7 @@ pub fn format_versions(adapter_id: &str) -> &'static [u32] {
 }
 
 /// Return `(prefix, dir)` pairs from `repo_root` through every ancestor directory of `cache_rel_path`.
-pub(crate) fn cache_ancestor_dirs(
-    repo_root: &Path,
-    cache_rel_path: Option<&Path>,
-) -> Result<Vec<(String, PathBuf)>> {
+pub(crate) fn cache_ancestor_dirs(repo_root: &Path, cache_rel_path: Option<&Path>) -> Result<Vec<(String, PathBuf)>> {
     let mut dirs = vec![(String::new(), repo_root.to_path_buf())];
     if let Some(parent) = cache_rel_path.and_then(Path::parent) {
         let (mut cur, mut prefix) = (PathBuf::new(), String::new());
@@ -176,7 +179,9 @@ fn resolve_gate_targets(
     workspace_root: Option<&Path>,
     cache_rel_path: Option<&Path>,
 ) -> Result<Vec<(&'static VersionGate, Vec<PathBuf>)>> {
-    let Some(manifest) = builtin_manifests().get(adapter_id).filter(|m| m.ops.iter().any(|g| g.op == op)) else { return Ok(Vec::new()) };
+    let Some(manifest) = builtin_manifests().get(adapter_id).filter(|m| m.ops.iter().any(|g| g.op == op)) else {
+        return Ok(Vec::new());
+    };
     let mut program = manifest.program_aliases.get(canonical_alias).map(String::as_str).unwrap_or(canonical_alias);
     let generic = manifest.lockfile_alias.as_deref() == Some(canonical_alias);
     let mut dirs = Vec::new();
@@ -191,7 +196,10 @@ fn resolve_gate_targets(
                 dirs.insert(0, dir);
                 dirs.dedup();
             }
-            None if generic => bail!("unsupported_version: adapter '{adapter_id}' cannot resolve package-manager gate without a recognized lockfile in {}", root.display()),
+            None if generic => bail!(
+                "unsupported_version: adapter '{adapter_id}' cannot resolve package-manager gate without a recognized lockfile in {}",
+                root.display()
+            ),
             None => {}
         }
     } else if generic {
@@ -203,9 +211,16 @@ fn resolve_gate_targets(
 /// Resolve all applicable `VersionGate`s for `(adapter_id, canonical_alias, op)` from
 /// `adapter.toml` (`program_aliases`, `lockfile_alias`) and the nearest lockfile.
 pub fn resolve_gates(
-    adapter_id: &str, canonical_alias: &str, op: &str, workspace_root: Option<&Path>, cache_rel_path: Option<&Path>,
+    adapter_id: &str,
+    canonical_alias: &str,
+    op: &str,
+    workspace_root: Option<&Path>,
+    cache_rel_path: Option<&Path>,
 ) -> Result<Vec<&'static VersionGate>> {
-    Ok(resolve_gate_targets(adapter_id, canonical_alias, op, workspace_root, cache_rel_path)?.into_iter().map(|(g, _)| g).collect())
+    Ok(resolve_gate_targets(adapter_id, canonical_alias, op, workspace_root, cache_rel_path)?
+        .into_iter()
+        .map(|(g, _)| g)
+        .collect())
 }
 
 /// Extract the first `MAJOR.MINOR[.PATCH]` semantic version from a tool's `--version` line.
@@ -247,47 +262,67 @@ pub fn extract_semver(text: &str) -> Option<Semver> {
 /// enforced (so e.g. Apple clang matches before generic clang).
 pub fn check_version_output(adapter_name: &str, op: &str, version_output: &str) -> Result<()> {
     let lower = adapter_name.to_ascii_lowercase();
-    let Some((adapter_id, canonical)) = resolve_alias(&lower) else { return Ok(()); };
+    let Some((adapter_id, canonical)) = resolve_alias(&lower) else {
+        return Ok(());
+    };
     let trimmed = version_output.trim_start();
     let manifest = builtin_manifests().get(adapter_id);
     let has_detectors = manifest.is_some_and(|m| {
-        m.ops.iter().any(|g| {
-            g.op == op && [&g.detect_prefixes, &g.detect_contains, &g.detect_aliases].into_iter().any(|v| !v.is_empty())
-        })
+        m.ops
+            .iter()
+            .any(|g| g.op == op && [&g.detect_prefixes, &g.detect_contains, &g.detect_aliases].into_iter().any(|v| !v.is_empty()))
     });
     let gates = if let (true, Some(m)) = (has_detectors, manifest) {
-        m.ops.iter().find(|g| {
-            g.op == op && (g.detect_prefixes.iter().any(|p| trimmed.starts_with(p))
-                || g.detect_contains.iter().any(|c| trimmed.contains(c))
-                || g.detect_aliases.iter().any(|a| a == canonical))
-        }).into_iter().collect()
+        m.ops
+            .iter()
+            .find(|g| {
+                g.op == op
+                    && (g.detect_prefixes.iter().any(|p| trimmed.starts_with(p))
+                        || g.detect_contains.iter().any(|c| trimmed.contains(c))
+                        || g.detect_aliases.iter().any(|a| a == canonical))
+            })
+            .into_iter()
+            .collect()
     } else {
         resolve_gates(adapter_id, canonical, op, None, None)?
     };
-    if gates.is_empty() { return Ok(()); }
+    if gates.is_empty() {
+        return Ok(());
+    }
     // Extract version from the portion after `version ` when present (avoids matching distro
     // prefixes like `Ubuntu 24.04 clang version 17.0.6`).
     let parse_slice = trimmed.split_once("version ").map_or(trimmed, |(_, rest)| rest);
     let Some(ver) = extract_semver(parse_slice) else {
         bail!("unsupported_version: unparseable version output '{}' for adapter '{adapter_id}' op '{op}'", version_output.trim());
     };
-    for gate in gates { gate.check(adapter_id, ver)?; }
+    for gate in gates {
+        gate.check(adapter_id, ver)?;
+    }
     Ok(())
 }
 
 fn check_runtime_gate_with(
-    adapter_name: &str, op: &str, workspace_root: &Path, cache_rel_path: Option<&Path>,
+    adapter_name: &str,
+    op: &str,
+    workspace_root: &Path,
+    cache_rel_path: Option<&Path>,
     mut probe: impl FnMut(&str, &Path) -> Option<String>,
 ) -> Result<()> {
     let lower = adapter_name.to_ascii_lowercase();
-    let Some((adapter_id, canonical)) = resolve_alias(&lower) else { return Ok(()); };
+    let Some((adapter_id, canonical)) = resolve_alias(&lower) else {
+        return Ok(());
+    };
     for (gate, probe_dirs) in resolve_gate_targets(adapter_id, canonical, op, Some(workspace_root), cache_rel_path)? {
         for dir in probe_dirs {
             let Some(raw) = probe(&gate.program, &dir) else {
                 bail!("unsupported_version: failed to probe '{}' version for adapter '{adapter_id}' op '{op}'", gate.program);
             };
             let Some(ver) = extract_semver(&raw) else {
-                bail!("unsupported_version: unparseable '{}' version '{}' for adapter '{adapter_id}' op '{op}'", gate.program, raw.trim());
+                bail!(
+                    "unsupported_version: unparseable '{}' version '{}' for adapter '{adapter_id}' op '{op}'",
+                    gate.program,
+                    raw.trim()
+                );
             };
             gate.check(adapter_id, ver)?;
         }
@@ -334,7 +369,9 @@ mod tests {
         let mut out = Vec::new();
         for entry in fs::read_dir(dir).with_context(|| format!("read dir {}", dir.display()))? {
             let entry = entry?;
-            if entry.file_type()?.is_dir() { out.push(entry.file_name().to_string_lossy().into_owned()); }
+            if entry.file_type()?.is_dir() {
+                out.push(entry.file_name().to_string_lossy().into_owned());
+            }
         }
         out.sort();
         Ok(out)
@@ -345,8 +382,7 @@ mod tests {
         let dir = adapters_dir.join(id);
         let toml_path = dir.join("adapter.toml");
         let raw = fs::read_to_string(&toml_path).with_context(|| format!("read {}", toml_path.display()))?;
-        let manifest: AdapterManifest =
-            toml::from_str(&raw).with_context(|| format!("parse {}", toml_path.display()))?;
+        let manifest: AdapterManifest = toml::from_str(&raw).with_context(|| format!("parse {}", toml_path.display()))?;
         let formats_dir = dir.join("formats");
         let formats = if formats_dir.is_dir() { sorted_child_dirs(&formats_dir)? } else { Vec::new() };
         Ok(ResolvedAdapter {
@@ -363,10 +399,7 @@ mod tests {
 
     /// Discover and load all adapter folders directly from `adapters_dir` (sorted by folder name).
     fn load_all_from_dir(adapters_dir: &Path) -> Result<Vec<ResolvedAdapter>> {
-        sorted_child_dirs(adapters_dir)?
-            .into_iter()
-            .map(|id| load_adapter_dir(adapters_dir, &id))
-            .collect()
+        sorted_child_dirs(adapters_dir)?.into_iter().map(|id| load_adapter_dir(adapters_dir, &id)).collect()
     }
 
     /// Render `SUPPORTED_ADAPTERS.md` deterministically from the sharded adapter hierarchy.
@@ -382,17 +415,29 @@ mod tests {
         ));
         for a in adapters {
             let aliases = a.aliases.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ");
-            let formats = if a.formats.is_empty() { "—".to_string() } else {
+            let formats = if a.formats.is_empty() {
+                "—".to_string()
+            } else {
                 a.formats.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")
             };
             for op in &a.ops {
                 let until = op.until.map(fmt_ver).unwrap_or_else(|| "—".to_string());
-                let except = if op.except.is_empty() { "—".to_string() } else {
+                let except = if op.except.is_empty() {
+                    "—".to_string()
+                } else {
                     op.except.iter().copied().map(fmt_ver).collect::<Vec<_>>().join(", ")
                 };
                 out.push_str(&format!(
                     "| `{}` ({}) | {} | `{}` | `{}` | `{}` | {} | {} | {} |\n",
-                    a.id, a.display, aliases, op.op, op.program, fmt_ver(op.from), until, except, formats,
+                    a.id,
+                    a.display,
+                    aliases,
+                    op.op,
+                    op.program,
+                    fmt_ver(op.from),
+                    until,
+                    except,
+                    formats,
                 ));
             }
         }
@@ -404,14 +449,10 @@ mod tests {
         let mut floor_semvers: BTreeMap<String, Semver> = BTreeMap::new();
         for a in adapters {
             for op in &a.ops {
-                floor_semvers
-                    .entry(op.program.clone())
-                    .and_modify(|cur| *cur = (*cur).min(op.from))
-                    .or_insert(op.from);
+                floor_semvers.entry(op.program.clone()).and_modify(|cur| *cur = (*cur).min(op.from)).or_insert(op.from);
             }
         }
-        let floor_tools: BTreeMap<String, String> =
-            floor_semvers.into_iter().map(|(k, v)| (k, fmt_ver(v))).collect();
+        let floor_tools: BTreeMap<String, String> = floor_semvers.into_iter().map(|(k, v)| (k, fmt_ver(v))).collect();
         let payload = serde_json::json!({
             "generated_from": "crates/layr-cache/src/adapters/*/adapter.toml",
             "floor": floor_tools,
@@ -423,9 +464,7 @@ mod tests {
     const NODE_CORPUS_LOCKFILE: &[u8] = b"lockfileVersion: '9.0'\npackages: {}\n";
 
     fn manifest_dir() -> PathBuf {
-        std::env::var_os("CARGO_MANIFEST_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+        std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
     }
 
     fn adapters_src_dir() -> PathBuf {
@@ -433,11 +472,7 @@ mod tests {
     }
 
     fn v2_root() -> PathBuf {
-        manifest_dir()
-            .parent()
-            .and_then(Path::parent)
-            .expect("v2 root")
-            .to_path_buf()
+        manifest_dir().parent().and_then(Path::parent).expect("v2 root").to_path_buf()
     }
 
     fn sync_file(path: &Path, expected: &str) {
@@ -449,14 +484,11 @@ mod tests {
             }
             return;
         }
-        let actual = fs::read_to_string(path).unwrap_or_else(|e| {
-            panic!(
-                "missing generated file {} ({e}); run with UPDATE_EXPECT=1",
-                path.display()
-            )
-        });
+        let actual = fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("missing generated file {} ({e}); run with UPDATE_EXPECT=1", path.display()));
         assert_eq!(
-            actual, expected,
+            actual,
+            expected,
             "{} is out of sync with src/adapters/*/adapter.toml (run with UPDATE_EXPECT=1)",
             path.display()
         );
@@ -474,18 +506,10 @@ mod tests {
             let entry = entry.unwrap();
             let path = entry.path();
             let meta = fs::symlink_metadata(&path).unwrap();
-            assert!(
-                !meta.file_type().is_symlink(),
-                "L0 format corpus must not commit symlinks: {}",
-                path.display()
-            );
+            assert!(!meta.file_type().is_symlink(), "L0 format corpus must not commit symlinks: {}", path.display());
             if meta.is_dir() {
                 let sub_files = audit_fixture_tree(&path);
-                assert!(
-                    sub_files >= 1,
-                    "L0 format corpus must not contain empty nested directory: {}",
-                    path.display()
-                );
+                assert!(sub_files >= 1, "L0 format corpus must not contain empty nested directory: {}", path.display());
                 regular_files += sub_files;
             } else if meta.is_file() {
                 regular_files += 1;
@@ -521,11 +545,8 @@ mod tests {
         let mut seen_aliases = BTreeSet::new();
         for a in &all {
             let disk_manifest: AdapterManifest =
-                toml::from_str(&fs::read_to_string(dir.join(&a.id).join("adapter.toml")).unwrap())
-                    .unwrap();
-            let emb = embedded
-                .get(a.id.as_str())
-                .unwrap_or_else(|| panic!("missing embedded {}", a.id));
+                toml::from_str(&fs::read_to_string(dir.join(&a.id).join("adapter.toml")).unwrap()).unwrap();
+            let emb = embedded.get(a.id.as_str()).unwrap_or_else(|| panic!("missing embedded {}", a.id));
             assert_eq!(emb, &disk_manifest, "embedded manifest drifted from disk for {}", a.id);
 
             let expected_name = match a.id.as_str() {
@@ -536,11 +557,7 @@ mod tests {
                 other => panic!("unexpected adapter folder '{other}'"),
             };
             for alias in &a.aliases {
-                assert!(
-                    seen_aliases.insert(alias.clone()),
-                    "duplicate alias '{alias}' in adapters/{}/adapter.toml",
-                    a.id
-                );
+                assert!(seen_aliases.insert(alias.clone()), "duplicate alias '{alias}' in adapters/{}/adapter.toml", a.id);
                 let resolved = adapter_for_name(alias);
                 if let Some(exp) = expected_name {
                     assert_eq!(
@@ -551,12 +568,7 @@ mod tests {
                         resolved.name()
                     );
                 } else {
-                    assert_eq!(
-                        resolved.name(),
-                        alias.as_str(),
-                        "exec alias '{alias}' dispatched to '{}'",
-                        resolved.name()
-                    );
+                    assert_eq!(resolved.name(), alias.as_str(), "exec alias '{alias}' dispatched to '{}'", resolved.name());
                 }
             }
         }
@@ -652,7 +664,11 @@ mod tests {
                 }
             }
         }
-        impl Drop for TempDir { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
 
         let ws_guard = TempDir::new("layr-node-gate");
         let tmp_ws = &ws_guard.0;
@@ -685,7 +701,8 @@ mod tests {
             check_runtime_gate_with("cargo", "relocate", tmp_ws, Some(Path::new("esc/target")), |_, dir| {
                 esc_probed.push(dir.to_path_buf());
                 Some("rustc 1.95.0".to_string())
-            }).unwrap();
+            })
+            .unwrap();
             assert_eq!(esc_probed, vec![canon_root]);
             fs::remove_file(tmp_ws.join("esc")).unwrap();
         }
@@ -698,14 +715,16 @@ mod tests {
         let err = check_runtime_gate_with("node", "relocate", tmp_ws, Some(web_nm), |prog, dir| {
             probed.push((prog.to_string(), dir.to_path_buf()));
             Some(if dir == canon_web { "9.15.0" } else { "12.15.0" }.to_string())
-        }).unwrap_err();
+        })
+        .unwrap_err();
         assert!(err.to_string().contains("unsupported_version"), "{err:#}");
         assert_eq!(probed, vec![("pnpm".to_string(), canon_web.clone())]);
         let mut ok_probed = Vec::new();
         check_runtime_gate_with("node", "relocate", tmp_ws, Some(web_nm), |_, dir| {
             ok_probed.push(dir.to_path_buf());
             Some(if dir == canon_web { "12.15.0" } else { "9.15.0" }.to_string())
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(ok_probed, vec![canon_web]);
         fs::remove_file(web_dir.join("pnpm-lock.yaml")).unwrap();
 
@@ -723,7 +742,13 @@ mod tests {
         let g_pnpm = resolve_gates("node", "node", "relocate", Some(tmp_ws), None).unwrap();
         assert_eq!(g_pnpm.len(), 1);
         assert_eq!(g_pnpm[0].program, "pnpm");
-        let programs = |alias| resolve_gates("node", alias, "relocate", Some(tmp_ws), None).unwrap().iter().map(|g| g.program.as_str()).collect::<Vec<_>>();
+        let programs = |alias| {
+            resolve_gates("node", alias, "relocate", Some(tmp_ws), None)
+                .unwrap()
+                .iter()
+                .map(|g| g.program.as_str())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(programs("npm"), ["pnpm"]);
         fs::write(tmp_ws.join("package-lock.json"), b"{}").unwrap();
         assert!(resolve_gates("node", "node", "relocate", Some(tmp_ws), None).is_err(), "two managers");
@@ -800,12 +825,7 @@ mod tests {
             for case in &a.formats {
                 let src = dir.join(&a.id).join("formats").join(case);
                 let file_count = audit_fixture_tree(&src);
-                assert!(
-                    file_count >= 1,
-                    "L0 fixture adapters/{}/formats/{}/ must contain at least one regular file",
-                    a.id,
-                    case
-                );
+                assert!(file_count >= 1, "L0 fixture adapters/{}/formats/{}/ must contain at least one regular file", a.id, case);
 
                 struct CleanupDir(PathBuf);
                 impl Drop for CleanupDir {
@@ -813,12 +833,7 @@ mod tests {
                         let _ = fs::remove_dir_all(&self.0);
                     }
                 }
-                let tmp = std::env::temp_dir().join(format!(
-                    "layr-fmt-{}-{}-{}",
-                    a.id,
-                    case,
-                    std::process::id()
-                ));
+                let tmp = std::env::temp_dir().join(format!("layr-fmt-{}-{}-{}", a.id, case, std::process::id()));
                 let _ = fs::remove_dir_all(&tmp);
                 let _guard = CleanupDir(tmp.clone());
                 let work = tmp.join("work");
@@ -843,21 +858,15 @@ mod tests {
                         fs::write(work.join("pnpm-lock.yaml"), NODE_CORPUS_LOCKFILE).unwrap();
                         #[cfg(unix)]
                         if case != "future-unknown" {
-                            std::os::unix::fs::symlink(
-                                ".pnpm/demo@1.0.0/node_modules/demo",
-                                cache.join("demo"),
-                            )
-                            .unwrap();
-                            std::os::unix::fs::symlink(
-                                "/old/root/packages/app",
-                                cache.join("app"),
-                            )
-                            .unwrap();
+                            std::os::unix::fs::symlink(".pnpm/demo@1.0.0/node_modules/demo", cache.join("demo")).unwrap();
+                            std::os::unix::fs::symlink("/old/root/packages/app", cache.join("app")).unwrap();
                         }
                     }
                     // The corpus records its install identity like a saved tree.
                     let recorded = fs::read_to_string(cache.join(".layr-lockfile.blake3")).unwrap();
-                    crate::adapters::CacheOriginMeta { lockfile_hash: Some(recorded.trim().into()), ..Default::default() }.save(&cache).unwrap();
+                    crate::adapters::CacheOriginMeta { lockfile_hash: Some(recorded.trim().into()), ..Default::default() }
+                        .save(&cache)
+                        .unwrap();
                 }
 
                 let ctx = RelocateContext {
@@ -885,10 +894,9 @@ mod tests {
                         assert!(cache.join("artifact.bin").is_file());
                     }
                     (_, "future-unknown") => {
-                        let err = adapter_impl.relocate(&ctx).expect_err(&format!(
-                            "adapter '{}' MUST fail closed on formats/future-unknown/",
-                            a.id
-                        ));
+                        let err = adapter_impl
+                            .relocate(&ctx)
+                            .expect_err(&format!("adapter '{}' MUST fail closed on formats/future-unknown/", a.id));
                         let msg = format!("{err:#}");
                         match a.id.as_str() {
                             "cargo" => assert!(msg.contains("corrupted Cargo fingerprint JSON"), "got: {msg}"),
@@ -901,9 +909,9 @@ mod tests {
                         }
                     }
                     ("cargo", _) => {
-                        let rep = adapter_impl.relocate(&ctx).unwrap_or_else(|e| {
-                            panic!("cargo failed on valid fixture formats/{case}/: {e:#}")
-                        });
+                        let rep = adapter_impl
+                            .relocate(&ctx)
+                            .unwrap_or_else(|e| panic!("cargo failed on valid fixture formats/{case}/: {e:#}"));
                         assert!(
                             rep.rewritten_files >= 2,
                             "cargo formats/{case}/ must rewrite >=2 metadata files, got {}",
@@ -915,11 +923,7 @@ mod tests {
                         let mut saw_new_root = false;
                         for f in files {
                             let content = fs::read_to_string(&f).unwrap_or_default();
-                            assert!(
-                                !content.contains("/old/root"),
-                                "cargo formats/{case}/ left /old/root in {}",
-                                f.display()
-                            );
+                            assert!(!content.contains("/old/root"), "cargo formats/{case}/ left /old/root in {}", f.display());
                             if content.contains(&new_str) {
                                 saw_new_root = true;
                             }
@@ -928,23 +932,19 @@ mod tests {
                     }
                     ("node", _) => {
                         let expected_lock = crate::adapters::NodeAdapter("node").compute_lockfile_hash(&work).unwrap();
-                        let recorded_lock = fs::read_to_string(cache.join(".layr-lockfile.blake3"))
-                            .unwrap()
-                            .trim()
-                            .to_string();
+                        let recorded_lock = fs::read_to_string(cache.join(".layr-lockfile.blake3")).unwrap().trim().to_string();
                         assert_eq!(recorded_lock, expected_lock, "{case} .layr-lockfile.blake3 mismatch");
                         if case == "npm-10" {
                             // Verify corpus hidden `.package-lock.json` is valid JSON matching the installed demo package.
-                            let hidden: serde_json::Value = serde_json::from_str(
-                                &fs::read_to_string(cache.join(".package-lock.json")).unwrap(),
-                            )
-                            .expect("npm-10 .package-lock.json must be valid JSON");
+                            let hidden: serde_json::Value =
+                                serde_json::from_str(&fs::read_to_string(cache.join(".package-lock.json")).unwrap())
+                                    .expect("npm-10 .package-lock.json must be valid JSON");
                             assert_eq!(hidden["lockfileVersion"], 3);
                             assert_eq!(hidden["packages"]["node_modules/demo"]["version"], "1.0.0");
                         }
-                        let rep = adapter_impl.relocate(&ctx).unwrap_or_else(|e| {
-                            panic!("node failed on valid fixture formats/{case}/: {e:#}")
-                        });
+                        let rep = adapter_impl
+                            .relocate(&ctx)
+                            .unwrap_or_else(|e| panic!("node failed on valid fixture formats/{case}/: {e:#}"));
                         #[cfg(unix)]
                         {
                             assert!(rep.checked_files >= 2, "node must check >=2 symlinks, got {}", rep.checked_files);
@@ -953,17 +953,14 @@ mod tests {
                             assert_eq!(rewritten_target, work.join("packages/app"));
                         }
                         // Negative lockfile-staleness test: mutating the workspace lockfile must fail closed.
-                        let lock_file = if case == "npm-10" {
-                            work.join("package-lock.json")
-                        } else {
-                            work.join("pnpm-lock.yaml")
-                        };
+                        let lock_file =
+                            if case == "npm-10" { work.join("package-lock.json") } else { work.join("pnpm-lock.yaml") };
                         let mut mutated = fs::read_to_string(&lock_file).unwrap();
                         mutated.push('\n');
                         fs::write(&lock_file, mutated).unwrap();
-                        let stale_err = adapter_impl.relocate(&ctx).expect_err(&format!(
-                            "node formats/{case}/ MUST reject stale lockfile after workspace mutation"
-                        ));
+                        let stale_err = adapter_impl
+                            .relocate(&ctx)
+                            .expect_err(&format!("node formats/{case}/ MUST reject stale lockfile after workspace mutation"));
                         assert!(
                             format!("{stale_err:#}").contains("lockfile stale"),
                             "expected lockfile stale error for {case}, got: {stale_err:#}"
@@ -978,10 +975,7 @@ mod tests {
                         );
                         if let Some(expected_ver) = case.strip_prefix('v').and_then(|s| s.parse::<u32>().ok()) {
                             let actual_ver = u32::from_le_bytes(raw_deps[12..16].try_into().unwrap());
-                            assert_eq!(
-                                actual_ver, expected_ver,
-                                "ninja formats/{case}/.ninja_deps header version mismatch"
-                            );
+                            assert_eq!(actual_ver, expected_ver, "ninja formats/{case}/.ninja_deps header version mismatch");
                         }
                         // Ensure at least one non-empty path record (bit 31 == 0, path bytes before 4-byte checksum) exists.
                         let mut pos = 16usize;
@@ -1005,9 +999,9 @@ mod tests {
                             path_records >= 1,
                             "ninja formats/{case}/.ninja_deps must include at least one non-empty path record"
                         );
-                        let rep = adapter_impl.relocate(&ctx).unwrap_or_else(|e| {
-                            panic!("ninja failed on valid fixture formats/{case}/: {e:#}")
-                        });
+                        let rep = adapter_impl
+                            .relocate(&ctx)
+                            .unwrap_or_else(|e| panic!("ninja failed on valid fixture formats/{case}/: {e:#}"));
                         assert!(
                             rep.checked_files >= 2,
                             "ninja formats/{case}/ must verify both build.ninja and .ninja_deps, got {}",
@@ -1022,9 +1016,9 @@ mod tests {
                         rec.extend_from_slice(&(!99u32).to_le_bytes());
                         mutated.extend_from_slice(&rec);
                         fs::write(&deps_path, mutated).unwrap();
-                        let err = adapter_impl.relocate(&ctx).expect_err(
-                            "ninja must reject foreign /old/root path record in .ninja_deps",
-                        );
+                        let err = adapter_impl
+                            .relocate(&ctx)
+                            .expect_err("ninja must reject foreign /old/root path record in .ninja_deps");
                         assert!(
                             err.to_string().contains("foreign absolute path"),
                             "expected foreign absolute path error, got: {err:#}"

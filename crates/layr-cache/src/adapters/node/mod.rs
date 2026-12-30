@@ -1,19 +1,19 @@
 //! Node/pnpm/npm/yarn/bun workspace cache relocation adapter.
 
 mod lockfile;
-pub use lockfile::{installed, InstallChecks};
-pub(crate) use lockfile::{installed_at, is_legacy_lockfile, legacy_lockfile_sidecar, nearest_lock, StagedInstall, NO_LOCKFILE_SENTINEL};
 #[cfg(test)]
 pub(crate) use lockfile::install_identity;
+pub use lockfile::{InstallChecks, installed};
+pub(crate) use lockfile::{
+    NO_LOCKFILE_SENTINEL, StagedInstall, installed_at, is_legacy_lockfile, legacy_lockfile_sidecar, nearest_lock,
+};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use super::{
-    normalize_prefix, workspace_version, CacheAdapter, Evidence, RelocateContext, RelocateReport,
-};
+use super::{CacheAdapter, Evidence, RelocateContext, RelocateReport, normalize_prefix, workspace_version};
 use lockfile::verify_lockfile;
 
 /// Verifies `node_modules` symlinks and the install identity (ADR-0006) for the declared alias:
@@ -115,8 +115,7 @@ impl CacheAdapter for NodeAdapter {
                     resolved.display()
                 );
             };
-            let in_scope = resolved.starts_with(&ctx.new_root)
-                && canon_scope.as_deref().is_some_and(|s| canon.starts_with(s));
+            let in_scope = resolved.starts_with(&ctx.new_root) && canon_scope.as_deref().is_some_and(|s| canon.starts_with(s));
             if !canon.starts_with(&canon_root) && !canon.starts_with(&canon_cache) && !in_scope {
                 bail!("relocated link {} escapes workspace via {}", link.display(), canon.display());
             }

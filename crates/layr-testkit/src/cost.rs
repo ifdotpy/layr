@@ -33,11 +33,15 @@ pub struct MeasuredCost {
 
 impl Deref for MeasuredCost {
     type Target = CostSnapshot;
-    fn deref(&self) -> &Self::Target { &self.snap }
+    fn deref(&self) -> &Self::Target {
+        &self.snap
+    }
 }
 
 impl AsRef<CostSnapshot> for MeasuredCost {
-    fn as_ref(&self) -> &CostSnapshot { &self.snap }
+    fn as_ref(&self) -> &CostSnapshot {
+        &self.snap
+    }
 }
 
 /// Sealed trait allowing `assert_cost!` / `assert_scaling!` to accept both plain
@@ -49,18 +53,30 @@ pub trait CostAssertionArg: sealed::Sealed {
 }
 
 impl CostAssertionArg for CostSnapshot {
-    fn cost_snapshot(&self) -> &CostSnapshot { self }
-    fn cost_audit_id(&self) -> Option<u64> { None }
+    fn cost_snapshot(&self) -> &CostSnapshot {
+        self
+    }
+    fn cost_audit_id(&self) -> Option<u64> {
+        None
+    }
 }
 
 impl CostAssertionArg for MeasuredCost {
-    fn cost_snapshot(&self) -> &CostSnapshot { &self.snap }
-    fn cost_audit_id(&self) -> Option<u64> { self.audit_id }
+    fn cost_snapshot(&self) -> &CostSnapshot {
+        &self.snap
+    }
+    fn cost_audit_id(&self) -> Option<u64> {
+        self.audit_id
+    }
 }
 
 impl<T: CostAssertionArg + ?Sized> CostAssertionArg for &T {
-    fn cost_snapshot(&self) -> &CostSnapshot { (**self).cost_snapshot() }
-    fn cost_audit_id(&self) -> Option<u64> { (**self).cost_audit_id() }
+    fn cost_snapshot(&self) -> &CostSnapshot {
+        (**self).cost_snapshot()
+    }
+    fn cost_audit_id(&self) -> Option<u64> {
+        (**self).cost_audit_id()
+    }
 }
 
 #[doc(hidden)]
@@ -158,13 +174,8 @@ pub fn leaf_from_cost_file(file: &str) -> String {
         .split_once("/costs/")
         .map(|(_, rest)| rest)
         .unwrap_or_else(|| panic!("cost::contract must be called from tests/it/costs/**, got {file}"));
-    let stem = rel
-        .strip_suffix(".rs")
-        .unwrap_or_else(|| panic!("cost contract caller must be a .rs file, got {file}"));
-    let mut parts: Vec<String> = stem
-        .split('/')
-        .map(|seg| seg.replace('_', "-"))
-        .collect();
+    let stem = rel.strip_suffix(".rs").unwrap_or_else(|| panic!("cost contract caller must be a .rs file, got {file}"));
+    let mut parts: Vec<String> = stem.split('/').map(|seg| seg.replace('_', "-")).collect();
     if parts.last().map(String::as_str) == Some("-self") {
         parts.pop();
     }
@@ -180,8 +191,7 @@ pub fn leaf_from_cost_file(file: &str) -> String {
 pub fn contract(f: impl FnOnce(&crate::Sandbox)) {
     let loc = std::panic::Location::caller();
     let expected = leaf_from_cost_file(loc.file());
-    let sb = crate::Sandbox::new(&format!("cost-{}", expected.replace(' ', "-")))
-        .expect("create cost contract sandbox");
+    let sb = crate::Sandbox::new(&format!("cost-{}", expected.replace(' ', "-"))).expect("create cost contract sandbox");
     begin_cost_audit();
     f(&sb);
     let verified = finish_cost_audit();
@@ -248,11 +258,7 @@ pub fn check_and_record_cost<T: CostAssertionArg>(arg: &T, checks: &[(Cost, Cost
 /// Validate all scaling rules (panicking on violation) and, when at least one rule is
 /// non-vacuous and `a`/`b` are two distinct `MeasuredCost`s of the same command, credit it.
 #[doc(hidden)]
-pub fn check_and_record_scaling<A: CostAssertionArg, B: CostAssertionArg>(
-    a: &A,
-    b: &B,
-    checks: &[(Cost, Scaling)],
-) {
+pub fn check_and_record_scaling<A: CostAssertionArg, B: CostAssertionArg>(a: &A, b: &B, checks: &[(Cost, Scaling)]) {
     let (sa, sb) = (a.cost_snapshot(), b.cost_snapshot());
     let mut fails = Vec::new();
     let mut has_real_scaling = false;
@@ -265,17 +271,14 @@ pub fn check_and_record_scaling<A: CostAssertionArg, B: CostAssertionArg>(
         }
     }
     if !fails.is_empty() {
-        panic!(
-            "scaling contract broken:\n  {}\nsnapshot(N):\n{:#?}\nsnapshot(2N):\n{:#?}",
-            fails.join("\n  "),
-            sa,
-            sb
-        );
+        panic!("scaling contract broken:\n  {}\nsnapshot(N):\n{:#?}\nsnapshot(2N):\n{:#?}", fails.join("\n  "), sa, sb);
     }
     if !has_real_scaling || sa.get(Cost::CliInvocations) == 0 || sb.get(Cost::CliInvocations) == 0 {
         return;
     }
-    if let (Some(ia), Some(ib)) = (a.cost_audit_id(), b.cost_audit_id()) && ia != ib {
+    if let (Some(ia), Some(ib)) = (a.cost_audit_id(), b.cost_audit_id())
+        && ia != ib
+    {
         COST_AUDIT.with(|audit| {
             let mut st = audit.borrow_mut();
             if st.active
@@ -317,13 +320,11 @@ impl Scaling {
             Self::Const if b == a => Ok(()),
             Self::Const => Err(format!("{cost:?}: expected Const (b == a), got a={a}, b={b}")),
             Self::Sublinear { max_delta } if b <= a.saturating_add(max_delta) => Ok(()),
-            Self::Sublinear { max_delta } => Err(format!(
-                "{cost:?}: expected Sublinear (b <= a + {max_delta}), got a={a}, b={b}"
-            )),
+            Self::Sublinear { max_delta } => {
+                Err(format!("{cost:?}: expected Sublinear (b <= a + {max_delta}), got a={a}, b={b}"))
+            }
             Self::Linear { slack } if b <= a.saturating_mul(2).saturating_add(slack) => Ok(()),
-            Self::Linear { slack } => Err(format!(
-                "{cost:?}: expected Linear (b <= 2*a + {slack}), got a={a}, b={b}"
-            )),
+            Self::Linear { slack } => Err(format!("{cost:?}: expected Linear (b <= 2*a + {slack}), got a={a}, b={b}")),
         }
     }
 }
@@ -333,33 +334,20 @@ impl Scaling {
 /// `"X": 0` matches omitted zeros. When `UPDATE_EXPECT=1`, writes atomically via
 /// temp file + rename.
 pub fn assert_cost_golden(golden_path: &Path, actual: &CostSnapshot) -> Result<()> {
-    assert_cost_golden_with_update(
-        golden_path,
-        actual,
-        crate::TestConfig::current().update_expect,
-    )
+    assert_cost_golden_with_update(golden_path, actual, crate::TestConfig::current().update_expect)
 }
 
-pub fn assert_cost_golden_with_update(
-    golden_path: &Path,
-    actual: &CostSnapshot,
-    update: bool,
-) -> Result<()> {
+pub fn assert_cost_golden_with_update(golden_path: &Path, actual: &CostSnapshot, update: bool) -> Result<()> {
     let norm_actual = normalize_snapshot(actual);
     if update {
         let json = format!("{}\n", serde_json::to_string_pretty(&norm_actual)?);
-        crate::atomic_write_text(golden_path, &json)
-            .with_context(|| format!("write golden cost {}", golden_path.display()))?;
+        crate::atomic_write_text(golden_path, &json).with_context(|| format!("write golden cost {}", golden_path.display()))?;
         return Ok(());
     }
-    let raw = fs::read_to_string(golden_path).with_context(|| {
-        format!(
-            "missing golden cost file {} (run with UPDATE_EXPECT=1 to create)",
-            golden_path.display()
-        )
-    })?;
-    let parsed: CostSnapshot = serde_json::from_str(&raw)
-        .with_context(|| format!("parse golden cost {}", golden_path.display()))?;
+    let raw = fs::read_to_string(golden_path)
+        .with_context(|| format!("missing golden cost file {} (run with UPDATE_EXPECT=1 to create)", golden_path.display()))?;
+    let parsed: CostSnapshot =
+        serde_json::from_str(&raw).with_context(|| format!("parse golden cost {}", golden_path.display()))?;
     let expected = normalize_snapshot(&parsed);
     if expected != norm_actual {
         bail!(

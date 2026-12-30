@@ -7,11 +7,15 @@ const NOT_CHECKED: &str = "Overlaps not checked (folder missing, unmounted or un
 /// `siblings` lines and `viewer` each hold an unsaved edit of every file in `files`.
 fn overlapping(label: &str, siblings: &[&str], files: &[&str]) -> RepoFixture {
     let fx = RepoFixture::init(label, "app");
-    for file in files { fs::write(fx.main.join(file), "base\n").unwrap(); }
+    for file in files {
+        fs::write(fx.main.join(file), "base\n").unwrap();
+    }
     fx.layr(&fx.main, ["snap", "-m", "seed"]).ok().unwrap();
     for name in siblings.iter().chain(&["viewer"]) {
         fx.layr(&fx.main, ["fork", name]).ok().unwrap();
-        for file in files { fs::write(fx.line(name).join(file), format!("{name}\n")).unwrap(); }
+        for file in files {
+            fs::write(fx.line(name).join(file), format!("{name}\n")).unwrap();
+        }
     }
     fx
 }
@@ -28,7 +32,10 @@ fn human_radar_groups_files_and_shortens_long_lists() {
     assert!(short.contains("  ~ a.txt, b.txt, c.txt, +1 more  also dirty in: s1, s2, s3, +2 more\n"), "{short}");
     assert!(short.matches("also dirty in").count() == 1 && short.contains("names shortened"), "{short}");
     let full = status(&fx, &["--all-overlaps"]);
-    assert!(full.contains("  ~ a.txt, b.txt, c.txt, d.txt  also dirty in: s1, s2, s3, s4, s5\n") && !full.contains("shortened"), "{full}");
+    assert!(
+        full.contains("  ~ a.txt, b.txt, c.txt, d.txt  also dirty in: s1, s2, s3, s4, s5\n") && !full.contains("shortened"),
+        "{full}"
+    );
     let json: serde_json::Value = serde_json::from_str(&status(&fx, &["--json"])).unwrap();
     for file in ["a.txt", "b.txt", "c.txt", "d.txt"] {
         assert_eq!(json["overlaps"][file], serde_json::json!(["s1", "s2", "s3", "s4", "s5"]), "{json}");
@@ -41,7 +48,9 @@ fn human_radar_groups_files_and_shortens_long_lists() {
 
     let fx = overlapping("radar-few", &["s1", "s2", "s3"], &["a.txt", "b.txt"]);
     let few = status(&fx, &[]);
-    for file in ["a.txt", "b.txt"] { assert!(few.contains(&format!("  ~ {file}  also dirty in: s1, s2, s3\n")), "{few}"); }
+    for file in ["a.txt", "b.txt"] {
+        assert!(few.contains(&format!("  ~ {file}  also dirty in: s1, s2, s3\n")), "{few}");
+    }
     assert!(!few.contains("shortened"), "{few}");
 }
 
@@ -49,9 +58,13 @@ fn human_radar_groups_files_and_shortens_long_lists() {
 #[test]
 fn missing_folder_is_not_checked_and_a_lazy_line_is_skipped() {
     let fx = overlapping("radar-coverage", &["gone", "lazy"], &["a.txt"]);
-    for name in ["gone", "lazy"] { fs::remove_dir_all(fx.line(name)).unwrap(); }
-    rusqlite::Connection::open(fx.sb.home().join("projects/app/meta.sqlite")).unwrap()
-        .execute("UPDATE lines SET mount_kind = 'lazy' WHERE name = 'lazy'", []).unwrap();
+    for name in ["gone", "lazy"] {
+        fs::remove_dir_all(fx.line(name)).unwrap();
+    }
+    rusqlite::Connection::open(fx.sb.home().join("projects/app/meta.sqlite"))
+        .unwrap()
+        .execute("UPDATE lines SET mount_kind = 'lazy' WHERE name = 'lazy'", [])
+        .unwrap();
     for args in [&[][..], &["a.txt"]] {
         let human = status(&fx, args);
         assert!(human.contains(&format!("{NOT_CHECKED}: gone")) && !human.contains("lazy"), "{args:?}: {human}");
@@ -65,7 +78,9 @@ fn missing_folder_is_not_checked_and_a_lazy_line_is_skipped() {
 fn many_unchecked_lines_point_to_all_overlaps() {
     let gone = ["g1", "g2", "g3", "g4", "g5", "g6"];
     let fx = overlapping("radar-gone", &gone, &["a.txt"]);
-    for name in gone { fs::remove_dir_all(fx.line(name)).unwrap(); }
+    for name in gone {
+        fs::remove_dir_all(fx.line(name)).unwrap();
+    }
     let short = status(&fx, &[]);
     assert!(short.contains(&format!("{NOT_CHECKED}: g1, g2, g3, +3 more\n")) && short.contains("pass --all-overlaps"), "{short}");
     assert!(!short.contains("Overlap radar"), "{short}");
@@ -80,7 +95,9 @@ fn many_siblings_split_into_dirty_and_unlanded() {
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let fx = overlapping("radar-twenty", &names, &["a.txt", "b.txt"]);
     let (saved, dirty) = names.split_at(10);
-    for name in saved { fx.layr(&fx.line(name), ["snap", "-m", "save"]).ok().unwrap(); }
+    for name in saved {
+        fx.layr(&fx.line(name), ["snap", "-m", "save"]).ok().unwrap();
+    }
     let full = status(&fx, &["--all-overlaps"]);
     for file in ["a.txt", "b.txt"] {
         for (relation, lines) in [("also dirty in", dirty), ("unlanded in", saved)] {

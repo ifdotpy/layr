@@ -18,11 +18,7 @@ fn retired_per_line_git_layout_fails_closed_with_migration_guidance() {
     fs::create_dir_all(main.join(".git")).unwrap();
 
     // 1. Read/write commands fail closed with clear upgrade instructions.
-    for args in [
-        vec!["status"],
-        vec!["git", "ref", "native"],
-        vec!["git", "ref", "import", "--dry-run"],
-    ] {
+    for args in [vec!["status"], vec!["git", "ref", "native"], vec!["git", "ref", "import", "--dry-run"]] {
         let out = sb.layr(layr_bin(), Some(&main), &args).run().unwrap();
         assert!(!out.success, "`layr {args:?}` must refuse retired legacy layout");
         assert!(
@@ -35,8 +31,7 @@ fn retired_per_line_git_layout_fails_closed_with_migration_guidance() {
     // 2. `layr sys doctor` succeeds read-only and surfaces the warning clearly.
     let doc = sb.layr(layr_bin(), None, ["sys", "doctor"]).ok().unwrap();
     assert!(
-        doc.stdout.contains("retired per-line .git mirrors")
-            && doc.stdout.contains("layr sys migrate-git --apply"),
+        doc.stdout.contains("retired per-line .git mirrors") && doc.stdout.contains("layr sys migrate-git --apply"),
         "expected doctor warning for legacy layout, got:\n{}",
         doc.stdout
     );

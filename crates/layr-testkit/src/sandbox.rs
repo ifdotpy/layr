@@ -93,10 +93,7 @@ impl Sandbox {
     #[cfg(unix)]
     pub fn shim_version_tool(&self, name: &str, version_line: &str) -> Result<PathBuf> {
         let escaped = version_line.replace('\'', "'\\''");
-        self.shim_script(
-            name,
-            &format!("#!/bin/sh\n[ \"$1\" = --version ] || exit 1\nprintf '%s\\n' '{escaped}'\n"),
-        )
+        self.shim_script(name, &format!("#!/bin/sh\n[ \"$1\" = --version ] || exit 1\nprintf '%s\\n' '{escaped}'\n"))
     }
 
     /// Build a `PATH` with `sandbox.bin_dir()` prepended ahead of inherited `PATH`.
@@ -148,14 +145,7 @@ impl Sandbox {
             cmd.current_dir(dir);
         }
         let user_args = args.into_iter().map(|a| a.as_ref().to_os_string()).collect();
-        Cmd {
-            cmd,
-            prefix_args,
-            user_args,
-            stdin_bytes: None,
-            label: String::new(),
-            cost_file_dir,
-        }
+        Cmd { cmd, prefix_args, user_args, stdin_bytes: None, label: String::new(), cost_file_dir }
     }
 
     /// Build a command targeting the `layr` binary with isolated `HOME`, `LAYR_HOME`,
@@ -315,8 +305,8 @@ impl Cmd {
             .and_then(|s| serde_json::from_str::<layr_objects::cost::CostReport>(&s).map_err(Into::into));
         let _ = fs::remove_file(&cost_path);
         let (out, report) = (out_res?, report_res?);
-        let audit_ok = out.success
-            || (report.command == "daemon status" && out.json_value().is_ok_and(|v| v.get("running").is_some()));
+        let audit_ok =
+            out.success || (report.command == "daemon status" && out.json_value().is_ok_and(|v| v.get("running").is_some()));
         let measured = crate::cost::record_measured(report.counters, &report.command, audit_ok);
         Ok((out, measured))
     }
@@ -340,26 +330,22 @@ fn verify_real_layr_binary(prog: &Path, sandbox_root: &Path) -> Result<()> {
     if !prog.is_absolute() {
         bail!("Cmd::measure() requires an absolute path to the compiled `layr` binary, got {}", prog.display());
     }
-    let canon = fs::canonicalize(prog)
-        .with_context(|| format!("resolve layr binary {}", prog.display()))?;
+    let canon = fs::canonicalize(prog).with_context(|| format!("resolve layr binary {}", prog.display()))?;
     let expected_name = if cfg!(windows) { "layr.exe" } else { "layr" };
     if canon.file_name().and_then(|s| s.to_str()) != Some(expected_name) {
         bail!("Cmd::measure() requires the `{expected_name}` binary, got {}", prog.display());
     }
-    if let Ok(sb_canon) = fs::canonicalize(sandbox_root) && canon.starts_with(&sb_canon) {
+    if let Ok(sb_canon) = fs::canonicalize(sandbox_root)
+        && canon.starts_with(&sb_canon)
+    {
         bail!("Cmd::measure() refuses sandbox-local shim binary {}", canon.display());
     }
     let Some(env_bin) = std::env::var_os("CARGO_BIN_EXE_layr") else {
         bail!("Cmd::measure() requires CARGO_BIN_EXE_layr to verify the compiled `{expected_name}` binary");
     };
-    let expected = fs::canonicalize(&env_bin)
-        .with_context(|| format!("resolve CARGO_BIN_EXE_layr {:?}", env_bin))?;
+    let expected = fs::canonicalize(&env_bin).with_context(|| format!("resolve CARGO_BIN_EXE_layr {:?}", env_bin))?;
     if canon != expected {
-        bail!(
-            "Cmd::measure() requires the compiled CARGO_BIN_EXE_layr ({}), got {}",
-            expected.display(),
-            canon.display()
-        );
+        bail!("Cmd::measure() requires the compiled CARGO_BIN_EXE_layr ({}), got {}", expected.display(), canon.display());
     }
     let mut head = [0u8; 2];
     if let Ok(mut f) = fs::File::open(&canon)
@@ -408,11 +394,9 @@ impl Outcome {
 /// (exact match against `T`'s `Serialize` representation, including `skip_serializing_if`
 /// and `#[serde(default)]` fields).
 pub fn parse_canonical_json<T: DeserializeOwned + Serialize>(raw: &str) -> Result<T> {
-    let raw_val: Value =
-        serde_json::from_str(raw).with_context(|| format!("invalid JSON payload:\n{raw}"))?;
-    let typed: T = serde_json::from_value(raw_val.clone()).with_context(|| {
-        format!("JSON does not match DTO {}:\n{raw}", std::any::type_name::<T>())
-    })?;
+    let raw_val: Value = serde_json::from_str(raw).with_context(|| format!("invalid JSON payload:\n{raw}"))?;
+    let typed: T = serde_json::from_value(raw_val.clone())
+        .with_context(|| format!("JSON does not match DTO {}:\n{raw}", std::any::type_name::<T>()))?;
     let roundtrip = serde_json::to_value(&typed)?;
     if roundtrip != raw_val {
         bail!(
@@ -424,11 +408,7 @@ pub fn parse_canonical_json<T: DeserializeOwned + Serialize>(raw: &str) -> Resul
 }
 
 fn sanitize_label(label: &str) -> String {
-    label
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .take(40)
-        .collect()
+    label.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(40).collect()
 }
 
 /// Enforce AGENTS.md: never run layr tests as root, and never with `$TMPDIR` or `$HOME`
@@ -456,8 +436,7 @@ pub fn assert_safe_test_environment() -> Result<()> {
                     let mountpoint = parts[1];
                     let fstype = parts[2];
                     if matches!(fstype, "virtiofs" | "9p" | "fuse.osxfs")
-                        && (path_str == mountpoint
-                            || path_str.starts_with(&format!("{mountpoint}/")))
+                        && (path_str == mountpoint || path_str.starts_with(&format!("{mountpoint}/")))
                     {
                         bail!(
                             "refusing to run layr tests with {label} ({}) on shared VM mount {} ({fstype})",
@@ -493,8 +472,7 @@ mod tests {
         assert!(extra.to_string().contains("canonical JSON DTO mismatch"), "{extra}");
 
         // Explicit null for a `skip_serializing_if = "Option::is_none"` field is non-canonical.
-        let non_canon =
-            parse_canonical_json::<SampleDto>(r#"{"name":"ok","note":null}"#).unwrap_err();
+        let non_canon = parse_canonical_json::<SampleDto>(r#"{"name":"ok","note":null}"#).unwrap_err();
         assert!(non_canon.to_string().contains("canonical JSON DTO mismatch"), "{non_canon}");
     }
 

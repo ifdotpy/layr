@@ -3,7 +3,7 @@
 //! Run a slice with nextest:
 //!   cargo nextest run -p layr-cli --test it caches::
 
-pub(crate) mod support;
 mod costs;
 mod meta;
 mod scenarios;
+pub(crate) mod support;

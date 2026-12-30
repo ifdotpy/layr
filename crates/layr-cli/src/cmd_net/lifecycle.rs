@@ -166,8 +166,7 @@ fn process_exists(pid: u32) -> bool {
     #[cfg(unix)]
     {
         (2..=i32::MAX as u32).contains(&pid)
-            && (unsafe { libc::kill(pid as i32, 0) } == 0
-                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+            && (unsafe { libc::kill(pid as i32, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
     }
     #[cfg(not(unix))]
     {
@@ -205,9 +204,7 @@ pub(super) fn stop(home: &Path, st: &HostStateFile) -> Result<()> {
     if (legacy || st.vfs_backend != "peer-only") && health_at(st).is_none() {
         bail!("cannot verify running local daemon (pid {}), leaving it untouched", st.pid);
     }
-    if !process_exists(st.pid)
-        || !load_host_state(home).is_some_and(|s| s.pid == st.pid && s.control_addr == st.control_addr)
-    {
+    if !process_exists(st.pid) || !load_host_state(home).is_some_and(|s| s.pid == st.pid && s.control_addr == st.control_addr) {
         bail!("daemon changed before shutdown, leaving it untouched");
     }
     #[cfg(unix)]
@@ -280,9 +277,16 @@ pub fn restart(ctx: &CliCtx) -> Result<()> {
 pub(super) fn restart_args(args: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
     let (mut out, mut skip_next) = (Vec::with_capacity(args.len()), false);
     for arg in args {
-        if std::mem::take(&mut skip_next) { continue; }
-        if arg.to_str() == Some("--replace-pid") { skip_next = true; continue; }
-        if arg.to_str().is_some_and(|s| s.starts_with("--replace-pid=")) { continue; }
+        if std::mem::take(&mut skip_next) {
+            continue;
+        }
+        if arg.to_str() == Some("--replace-pid") {
+            skip_next = true;
+            continue;
+        }
+        if arg.to_str().is_some_and(|s| s.starts_with("--replace-pid=")) {
+            continue;
+        }
         out.push(arg.clone());
     }
     out
@@ -292,24 +296,19 @@ pub(super) fn restart_args(args: &[std::ffi::OsString]) -> Vec<std::ffi::OsStrin
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn launchd_needs_lwcr_reload(print_output: &str) -> bool {
     print_output.contains("needs LWCR update")
-        || (print_output.contains("job state = spawn failed")
-            && print_output.contains("last exit code = 78"))
+        || (print_output.contains("job state = spawn failed") && print_output.contains("last exit code = 78"))
 }
 
 /// True when `launchctl print` output reports the LaunchAgent as currently running.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn launchd_job_is_running(print_output: &str) -> bool {
-    print_output
-        .lines()
-        .any(|line| matches!(line.trim(), "state = running" | "job state = running"))
+    print_output.lines().any(|line| matches!(line.trim(), "state = running" | "job state = running"))
 }
 
 /// Extract the active `pid` from `launchctl print` output, if present.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn launchd_job_pid(print_output: &str) -> Option<u32> {
-    print_output
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("pid = ")?.trim().parse::<u32>().ok())
+    print_output.lines().find_map(|line| line.trim().strip_prefix("pid = ")?.trim().parse::<u32>().ok())
 }
 
 /// POSIX single-quote escaping for shell commands printed in recovery hints.
@@ -323,16 +322,14 @@ pub(crate) fn shell_quote(s: &str) -> String {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn launch_agent_program(plist_json: &serde_json::Value) -> Option<(String, PathBuf)> {
     let label = plist_json.get("Label")?.as_str()?.trim();
-    if label.is_empty() { return None; }
+    if label.is_empty() {
+        return None;
+    }
     let program = plist_json
         .get("Program")
         .and_then(|v| v.as_str())
         .or_else(|| {
-            plist_json
-                .get("ProgramArguments")
-                .and_then(|v| v.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|v| v.as_str())
+            plist_json.get("ProgramArguments").and_then(|v| v.as_array()).and_then(|arr| arr.first()).and_then(|v| v.as_str())
         })?
         .trim();
     (!program.is_empty()).then(|| (label.to_owned(), PathBuf::from(program)))
@@ -344,10 +341,15 @@ pub(crate) fn launch_agent_home(plist_json: &serde_json::Value) -> Option<PathBu
     if let Some(arr) = plist_json.get("ProgramArguments").and_then(|v| v.as_array()) {
         let mut iter = arr.iter().filter_map(|v| v.as_str());
         while let Some(arg) = iter.next() {
-            if arg == "--home" && let Some(dir) = iter.next().map(str::trim) && !dir.is_empty() {
+            if arg == "--home"
+                && let Some(dir) = iter.next().map(str::trim)
+                && !dir.is_empty()
+            {
                 return Some(PathBuf::from(dir));
             }
-            if let Some(dir) = arg.strip_prefix("--home=").map(str::trim) && !dir.is_empty() {
+            if let Some(dir) = arg.strip_prefix("--home=").map(str::trim)
+                && !dir.is_empty()
+            {
                 return Some(PathBuf::from(dir));
             }
         }
@@ -387,7 +389,9 @@ fn launchctl_reload(uid: u32, label: &str, plist: &Path) -> bool {
             break;
         }
     }
-    if !bootstrapped { return false; }
+    if !bootstrapped {
+        return false;
+    }
     for _ in 0..4 {
         std::thread::sleep(Duration::from_millis(250));
         if let Some(post) = launchctl_print(uid, label) {
@@ -400,23 +404,43 @@ fn launchctl_reload(uid: u32, label: &str, plist: &Path) -> bool {
 /// Reload macOS user LaunchAgents targeting `exe_path` when `launchd` reports stale LWCR.
 #[cfg(target_os = "macos")]
 pub(crate) fn heal_macos_launch_agents_after_update(default_home: &Path, exe_path: &Path) -> Vec<String> {
-    let Ok(home_dir) = std::env::var("HOME") else { return Vec::new(); };
+    let Ok(home_dir) = std::env::var("HOME") else {
+        return Vec::new();
+    };
     let agents_dir = PathBuf::from(home_dir).join("Library/LaunchAgents");
-    let Ok(entries) = fs::read_dir(&agents_dir) else { return Vec::new(); };
+    let Ok(entries) = fs::read_dir(&agents_dir) else {
+        return Vec::new();
+    };
     // SAFETY: `geteuid` has no preconditions and always succeeds.
     let uid = unsafe { libc::geteuid() };
     let self_label = std::env::var("XPC_SERVICE_NAME").ok();
     let mut reloaded = Vec::new();
     for entry in entries.flatten() {
         let plist = entry.path();
-        if plist.extension().and_then(|e| e.to_str()) != Some("plist") { continue; }
-        let Ok(out) = Command::new("/usr/bin/plutil").args(["-convert", "json", "-o", "-"]).arg(&plist).output() else { continue; };
-        if !out.status.success() { continue; }
-        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else { continue; };
-        let Some((label, program)) = launch_agent_program(&json) else { continue; };
-        if self_label.as_deref() == Some(label.as_str()) || !same_executable(&program, exe_path) { continue; }
-        let Some(info) = launchctl_print(uid, &label) else { continue; };
-        if !launchd_needs_lwcr_reload(&info) { continue; }
+        if plist.extension().and_then(|e| e.to_str()) != Some("plist") {
+            continue;
+        }
+        let Ok(out) = Command::new("/usr/bin/plutil").args(["-convert", "json", "-o", "-"]).arg(&plist).output() else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+            continue;
+        };
+        let Some((label, program)) = launch_agent_program(&json) else {
+            continue;
+        };
+        if self_label.as_deref() == Some(label.as_str()) || !same_executable(&program, exe_path) {
+            continue;
+        }
+        let Some(info) = launchctl_print(uid, &label) else {
+            continue;
+        };
+        if !launchd_needs_lwcr_reload(&info) {
+            continue;
+        }
         let quoted_target = shell_quote(&format!("gui/{uid}/{label}"));
         let quoted_plist = shell_quote(&plist.display().to_string());
         if launchd_job_is_running(&info) {
@@ -461,7 +485,9 @@ pub(super) fn exec_in_place(exe: &Path) -> Result<()> {
     {
         // SAFETY: `geteuid` has no preconditions and always succeeds.
         let uid = unsafe { libc::geteuid() };
-        if let Some(info) = launchctl_print(uid, &label) && launchd_needs_lwcr_reload(&info) {
+        if let Some(info) = launchctl_print(uid, &label)
+            && launchd_needs_lwcr_reload(&info)
+        {
             let quoted_target = shell_quote(&format!("gui/{uid}/{label}"));
             let plist_hint = std::env::var("HOME")
                 .map(|h| shell_quote(&format!("{h}/Library/LaunchAgents/{label}.plist")))
@@ -475,17 +501,21 @@ pub(super) fn exec_in_place(exe: &Path) -> Result<()> {
     {
         use std::os::unix::process::CommandExt;
         let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-        Err(Command::new(exe).args(restart_args(&raw_args)).exec()).with_context(|| format!("re-execing updated layr binary {}", exe.display()))
+        Err(Command::new(exe).args(restart_args(&raw_args)).exec())
+            .with_context(|| format!("re-execing updated layr binary {}", exe.display()))
     }
     #[cfg(not(unix))]
-    { let _ = exe; Ok(()) }
+    {
+        let _ = exe;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        launch_agent_home, launch_agent_program, launchd_job_is_running, launchd_job_pid,
-        launchd_needs_lwcr_reload, restart_args, shell_quote,
+        launch_agent_home, launch_agent_program, launchd_job_is_running, launchd_job_pid, launchd_needs_lwcr_reload,
+        restart_args, shell_quote,
     };
     use std::ffi::OsString;
     use std::path::PathBuf;
@@ -493,18 +523,24 @@ mod tests {
     #[test]
     fn restart_args_strips_replace_pid_forms() {
         let input: Vec<OsString> = [
-            "--home", "/tmp/h", "daemon", "start", "--replace-pid", "1234",
-            "--listen", "0.0.0.0:7420", "--replace-pid=5678", "--autoupdate",
+            "--home",
+            "/tmp/h",
+            "daemon",
+            "start",
+            "--replace-pid",
+            "1234",
+            "--listen",
+            "0.0.0.0:7420",
+            "--replace-pid=5678",
+            "--autoupdate",
         ]
         .into_iter()
         .map(OsString::from)
         .collect();
-        let expected: Vec<OsString> = [
-            "--home", "/tmp/h", "daemon", "start", "--listen", "0.0.0.0:7420", "--autoupdate",
-        ]
-        .into_iter()
-        .map(OsString::from)
-        .collect();
+        let expected: Vec<OsString> = ["--home", "/tmp/h", "daemon", "start", "--listen", "0.0.0.0:7420", "--autoupdate"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
         assert_eq!(restart_args(&input), expected);
     }
 
@@ -555,10 +591,7 @@ mod tests {
             "ProgramArguments": ["/Users/igor/.local/bin/layr", "--home", "/Users/igor/.layr", "daemon", "start"],
             "EnvironmentVariables": { "LAYR_HOME": "/Users/igor/.layr-env" }
         });
-        assert_eq!(
-            launch_agent_program(&plist),
-            Some(("ws.layr.daemon".into(), PathBuf::from("/Users/igor/.local/bin/layr")))
-        );
+        assert_eq!(launch_agent_program(&plist), Some(("ws.layr.daemon".into(), PathBuf::from("/Users/igor/.local/bin/layr"))));
         assert_eq!(launch_agent_home(&plist), Some(PathBuf::from("/Users/igor/.layr")));
 
         let both = serde_json::json!({
@@ -566,20 +599,14 @@ mod tests {
             "Program": "/usr/local/bin/layr",
             "ProgramArguments": ["layr-argv0", "--home", "/srv/layr-arg"]
         });
-        assert_eq!(
-            launch_agent_program(&both),
-            Some(("ws.layr.both".into(), PathBuf::from("/usr/local/bin/layr")))
-        );
+        assert_eq!(launch_agent_program(&both), Some(("ws.layr.both".into(), PathBuf::from("/usr/local/bin/layr"))));
 
         let env_only = serde_json::json!({
             "Label": "ws.layr.env",
             "Program": "/usr/local/bin/layr",
             "EnvironmentVariables": { "LAYR_HOME": "/srv/layr" }
         });
-        assert_eq!(
-            launch_agent_program(&env_only),
-            Some(("ws.layr.env".into(), PathBuf::from("/usr/local/bin/layr")))
-        );
+        assert_eq!(launch_agent_program(&env_only), Some(("ws.layr.env".into(), PathBuf::from("/usr/local/bin/layr"))));
         assert_eq!(launch_agent_home(&env_only), Some(PathBuf::from("/srv/layr")));
 
         let eq_flag = serde_json::json!({

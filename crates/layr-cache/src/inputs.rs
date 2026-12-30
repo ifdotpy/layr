@@ -8,7 +8,7 @@
 
 use crate::adapters::Stamp;
 use crate::store::SkipReason;
-use layr_objects::{git_hash, GitObjKind, GitOid};
+use layr_objects::{GitObjKind, GitOid, git_hash};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, Metadata};
@@ -37,7 +37,9 @@ impl InputFloor {
         Self { min_output, global: None, subtrees: BTreeMap::new(), files: BTreeMap::new() }
     }
 
-    pub(crate) fn min_global(&mut self, stamp: Stamp) { lower_to(&mut self.global, stamp); }
+    pub(crate) fn min_global(&mut self, stamp: Stamp) {
+        lower_to(&mut self.global, stamp);
+    }
 
     pub(crate) fn min_subtree(&mut self, dir: String, stamp: Stamp) {
         if dir.is_empty() {
@@ -54,18 +56,26 @@ impl InputFloor {
     /// The lowest of the global bound, `own` and the bound of each directory above `path`.
     fn lowest(&self, path: &str, own: Option<&Stamp>) -> Option<Stamp> {
         let mut floor = self.global;
-        if let Some(&s) = own { lower_to(&mut floor, s); }
+        if let Some(&s) = own {
+            lower_to(&mut floor, s);
+        }
         if !self.subtrees.is_empty() {
             for dir in parent_dirs(path) {
-                if let Some(&s) = self.subtrees.get(dir) { lower_to(&mut floor, s); }
+                if let Some(&s) = self.subtrees.get(dir) {
+                    lower_to(&mut floor, s);
+                }
             }
         }
         floor
     }
 
-    fn for_dir(&self, dir: &str) -> Option<Stamp> { self.lowest(dir, self.subtrees.get(dir)) }
+    fn for_dir(&self, dir: &str) -> Option<Stamp> {
+        self.lowest(dir, self.subtrees.get(dir))
+    }
 
-    pub(crate) fn for_file(&self, rel: &str) -> Option<Stamp> { self.lowest(rel, self.files.get(rel)) }
+    pub(crate) fn for_file(&self, rel: &str) -> Option<Stamp> {
+        self.lowest(rel, self.files.get(rel))
+    }
 }
 
 pub(crate) fn lower_to(floor: &mut Option<Stamp>, stamp: Stamp) {
@@ -73,7 +83,9 @@ pub(crate) fn lower_to(floor: &mut Option<Stamp>, stamp: Stamp) {
 }
 
 /// Each directory above `rel`, outermost first, without the root.
-fn parent_dirs(rel: &str) -> impl Iterator<Item = &str> { rel.match_indices('/').map(|(i, _)| &rel[..i]) }
+fn parent_dirs(rel: &str) -> impl Iterator<Item = &str> {
+    rel.match_indices('/').map(|(i, _)| &rel[..i])
+}
 
 pub(crate) fn stamp_of(time: SystemTime) -> Stamp {
     time.duration_since(UNIX_EPOCH).map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos()))
@@ -93,7 +105,9 @@ fn dev_and_ctime(m: &Metadata) -> Option<(u64, Stamp)> {
 
 fn read_regular_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut f = layr_objects::fsutil::open_nofollow(path, false, false)?;
-    if !f.metadata()?.is_file() { return Err(std::io::Error::from(ErrorKind::InvalidInput)); }
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::from(ErrorKind::InvalidInput));
+    }
     let mut buf = Vec::new();
     f.read_to_end(&mut buf)?;
     Ok(buf)
@@ -149,13 +163,19 @@ pub(crate) fn capture_obligations(
     let mut out = BTreeMap::new();
     for d in dirs {
         let parent = d.rfind('/').map(|i| &d[..i]);
-        let meta = if parent.is_some_and(|p| bad_dirs.contains(p)) { None } else { lstat_input(&root.join(d))?.filter(Metadata::is_dir) };
+        let meta = if parent.is_some_and(|p| bad_dirs.contains(p)) {
+            None
+        } else {
+            lstat_input(&root.join(d))?.filter(Metadata::is_dir)
+        };
         if let Some(m) = meta {
             let (mt, ct) = times(&m)?;
             let anc_ct = parent.and_then(|p| dir_max_ct.get(p).copied()).map_or(ct, |p| p.max(ct));
             dir_max_ct.insert(d, anc_ct);
             let is_backdated = parent.is_some_and(|p| backdated_dirs.contains(p)) || backdated(mt, ct);
-            if is_backdated { backdated_dirs.insert(d); }
+            if is_backdated {
+                backdated_dirs.insert(d);
+            }
             if let Some(df) = floor.for_dir(d) {
                 let ctime_floor = settled_at.map_or(df, |s| df.max(s));
                 if is_backdated || anc_ct >= ctime_floor {
@@ -168,28 +188,51 @@ pub(crate) fn capture_obligations(
             bad_dirs.insert(d);
             out.insert(d.to_owned(), (0, 0));
         }
-        if out.len() > max { return Err(SkipReason::PendingInputs); }
+        if out.len() > max {
+            return Err(SkipReason::PendingInputs);
+        }
     }
 
     let owed = |rel: &str, oid: GitOid, is_link: bool| -> Result<Option<Stamp>, SkipReason> {
         const UNKNOWN_TIME: Option<Stamp> = Some((0, 0));
         let parent = rel.rfind('/').map(|i| &rel[..i]);
-        if parent.is_some_and(|p| bad_dirs.contains(p)) { return Ok(UNKNOWN_TIME); }
+        if parent.is_some_and(|p| bad_dirs.contains(p)) {
+            return Ok(UNKNOWN_TIME);
+        }
         let path = root.join(rel);
-        let Some(m) = lstat_input(&path)?.filter(|m| if is_link { m.is_symlink() } else { m.is_file() }) else { return Ok(UNKNOWN_TIME) };
+        let Some(m) = lstat_input(&path)?.filter(|m| if is_link { m.is_symlink() } else { m.is_file() }) else {
+            return Ok(UNKNOWN_TIME);
+        };
         let (mt, ct) = times(&m)?;
-        if (verify_blobs || run_start.is_some_and(|s| mt.max(ct) >= s)) && differs_from_head(&path, oid, is_link) { return Ok(UNKNOWN_TIME); }
-        let Some(ff) = floor.for_file(rel) else { return Ok(None); };
+        if (verify_blobs || run_start.is_some_and(|s| mt.max(ct) >= s)) && differs_from_head(&path, oid, is_link) {
+            return Ok(UNKNOWN_TIME);
+        }
+        let Some(ff) = floor.for_file(rel) else {
+            return Ok(None);
+        };
         let ctime_floor = settled_at.map_or(ff, |s| ff.max(s));
-        if parent.is_some_and(|d| backdated_dirs.contains(d) || dir_max_ct.get(d).is_some_and(|&act| act >= ctime_floor)) { return Ok(UNKNOWN_TIME); }
+        if parent.is_some_and(|d| backdated_dirs.contains(d) || dir_max_ct.get(d).is_some_and(|&act| act >= ctime_floor)) {
+            return Ok(UNKNOWN_TIME);
+        }
         let touched_after = ct >= ctime_floor || backdated(mt, ct);
-        Ok(if mt > ff && (!touched_after || ct <= mt) { Some(mt) } else if mt >= ff || touched_after { UNKNOWN_TIME } else { None })
+        Ok(if mt > ff && (!touched_after || ct <= mt) {
+            Some(mt)
+        } else if mt >= ff || touched_after {
+            UNKNOWN_TIME
+        } else {
+            None
+        })
     };
     let files: Vec<(&String, &(GitOid, bool))> = tracked.iter().collect();
-    let hits = files.par_iter().map(|&(rel, &(oid, is_link))| Ok(owed(rel, oid, is_link)?.map(|stamp| (rel, stamp)))).collect::<Result<Vec<_>, SkipReason>>()?;
+    let hits = files
+        .par_iter()
+        .map(|&(rel, &(oid, is_link))| Ok(owed(rel, oid, is_link)?.map(|stamp| (rel, stamp))))
+        .collect::<Result<Vec<_>, SkipReason>>()?;
     for (rel, stamp) in hits.into_iter().flatten() {
         out.insert(rel.clone(), stamp);
-        if out.len() > max { return Err(SkipReason::PendingInputs); }
+        if out.len() > max {
+            return Err(SkipReason::PendingInputs);
+        }
     }
     Ok(out)
 }
@@ -209,8 +252,16 @@ mod tests {
     use std::time::Duration;
 
     struct Root(std::path::PathBuf);
-    impl Root { fn path(&self) -> &Path { &self.0 } }
-    impl Drop for Root { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+    impl Root {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn tempdir() -> Root {
         let p = std::env::temp_dir().join(format!("layr-inputs-{}-{}", std::process::id(), rand::random::<u64>()));
@@ -234,8 +285,16 @@ mod tests {
         set_sec(&root.path().join("src/old.rs"), 1_000_000_000);
         set_sec(&root.path().join("src/new.rs"), 1_000_000_010);
         set_sec(&root.path().join("src/sub/dirty.rs"), 1_000_000_005);
-        layr_objects::fsutil::set_mtime(&fs::File::open(root.path().join("src/sub")).unwrap(), UNIX_EPOCH + Duration::from_secs(1_000_000_000)).unwrap();
-        layr_objects::fsutil::set_mtime(&fs::File::open(root.path().join("src")).unwrap(), UNIX_EPOCH + Duration::from_secs(1_000_000_000)).unwrap();
+        layr_objects::fsutil::set_mtime(
+            &fs::File::open(root.path().join("src/sub")).unwrap(),
+            UNIX_EPOCH + Duration::from_secs(1_000_000_000),
+        )
+        .unwrap();
+        layr_objects::fsutil::set_mtime(
+            &fs::File::open(root.path().join("src")).unwrap(),
+            UNIX_EPOCH + Duration::from_secs(1_000_000_000),
+        )
+        .unwrap();
 
         let tracked = BTreeMap::from([
             ("src/old.rs".into(), (git_hash(GitObjKind::Blob, b"old"), false)),
@@ -249,16 +308,10 @@ mod tests {
         // Floor = 1_000_000_009: captures `src/new.rs` (> floor) and `src/missing.rs` ((0, 0)),
         // while `src/old.rs` (< floor, ctime < settled) stays clean.
         let owed = capture_obligations(root.path(), &tracked, &f(1_000_000_009), Some(settled), None, false, 100).unwrap();
-        assert_eq!(owed, BTreeMap::from([
-            ("src/missing.rs".into(), (0, 0)),
-            ("src/new.rs".into(), (1_000_000_010, 0)),
-        ]));
+        assert_eq!(owed, BTreeMap::from([("src/missing.rs".into(), (0, 0)), ("src/new.rs".into(), (1_000_000_010, 0)),]));
         // Exact equal tick (`mt == floor`) is captured conservatively as `(0, 0)`.
         let equal = capture_obligations(root.path(), &tracked, &f(1_000_000_010), Some(settled), None, false, 100).unwrap();
-        assert_eq!(equal, BTreeMap::from([
-            ("src/missing.rs".into(), (0, 0)),
-            ("src/new.rs".into(), (0, 0)),
-        ]));
+        assert_eq!(equal, BTreeMap::from([("src/missing.rs".into(), (0, 0)), ("src/new.rs".into(), (0, 0)),]));
         // Backdated rewrite with old mtime restored (`touch -r`) after `settled` is caught via ctime.
         fs::write(root.path().join("src/old.rs"), "old").unwrap();
         set_sec(&root.path().join("src/old.rs"), 1_000_000_000);
@@ -285,10 +338,9 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(outside.path(), root.path().join("esc")).unwrap();
-            let esc_tracked = BTreeMap::from([
-                ("esc/secret.rs".into(), (git_hash(GitObjKind::Blob, b"outside"), false)),
-            ]);
-            let esc = capture_obligations(root.path(), &esc_tracked, &f(2_000_000_000), Some(settled2), None, false, 100).unwrap();
+            let esc_tracked = BTreeMap::from([("esc/secret.rs".into(), (git_hash(GitObjKind::Blob, b"outside"), false))]);
+            let esc =
+                capture_obligations(root.path(), &esc_tracked, &f(2_000_000_000), Some(settled2), None, false, 100).unwrap();
             assert_eq!(esc.get("esc"), Some(&(0, 0)));
             assert_eq!(esc.get("esc/secret.rs"), Some(&(0, 0)));
         }
@@ -299,7 +351,8 @@ mod tests {
             SkipReason::PendingInputs,
         );
         assert_eq!(
-            capture_obligations(&root.path().join("no-such-root"), &tracked, &f(1_000_000_009), Some(settled2), None, false, 100).unwrap_err(),
+            capture_obligations(&root.path().join("no-such-root"), &tracked, &f(1_000_000_009), Some(settled2), None, false, 100)
+                .unwrap_err(),
             SkipReason::Unknown,
         );
     }

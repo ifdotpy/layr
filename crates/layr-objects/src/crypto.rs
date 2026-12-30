@@ -1,10 +1,10 @@
-use anyhow::{anyhow, bail, Result};
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use anyhow::{Result, anyhow, bail};
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use chacha20poly1305::{
-    aead::{Aead, KeyInit, Payload},
     ChaCha20Poly1305,
+    aead::{Aead, KeyInit, Payload},
 };
-use rand::{rngs::SysRng, TryRng};
+use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
@@ -44,7 +44,9 @@ fn unseal(key: &[u8; 32], nonce: &[u8; 12], aad: &str, msg: &[u8]) -> Option<Vec
 }
 
 impl LayerKey {
-    pub fn generate() -> Self { Self(random_bytes()) }
+    pub fn generate() -> Self {
+        Self(random_bytes())
+    }
 
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
@@ -78,10 +80,7 @@ impl LayerKey {
 
     /// AEAD decrypt verifying `(layer_name, object_kind)` AAD binding.
     pub fn decrypt(&self, layer_name: &str, object_kind: &str, envelope: &[u8]) -> Result<Vec<u8>> {
-        let Some((nonce_arr, ct)) = envelope
-            .strip_prefix(b"LYRE1")
-            .and_then(|rest| rest.split_first_chunk::<12>())
-        else {
+        let Some((nonce_arr, ct)) = envelope.strip_prefix(b"LYRE1").and_then(|rest| rest.split_first_chunk::<12>()) else {
             bail!("invalid encrypted layer object header");
         };
         unseal(&self.0, nonce_arr, &format!("layr:v2:{layer_name}:{object_kind}"), ct)
@@ -89,7 +88,9 @@ impl LayerKey {
     }
 }
 
-fn is_zero_u64(v: &u64) -> bool { *v == 0 }
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
 
 /// Layer symmetric key wrapped for a specific Peer's X25519 public key.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -119,7 +120,12 @@ impl WrappedLayerKey {
     pub fn rotation_signature_payload(&self, project: &str, layer_name: &str, key_id: &str, paths: &[String]) -> String {
         format!(
             "layr:v2:keywrap-sig:{project}:{layer_name}:{key_id}:{}:{}:{}:{}:{}:{}",
-            self.key_epoch, paths.join("\0"), self.peer_id, self.ephemeral_pub, self.nonce, self.ciphertext
+            self.key_epoch,
+            paths.join("\0"),
+            self.peer_id,
+            self.ephemeral_pub,
+            self.nonce,
+            self.ciphertext
         )
     }
 }
@@ -161,11 +167,7 @@ pub fn wrap_layer_key(
     })
 }
 
-pub fn unwrap_layer_key(
-    wrapped: &WrappedLayerKey,
-    layer_name: &str,
-    my_x25519_secret: &[u8; 32],
-) -> Result<LayerKey> {
+pub fn unwrap_layer_key(wrapped: &WrappedLayerKey, layer_name: &str, my_x25519_secret: &[u8; 32]) -> Result<LayerKey> {
     let eph_arr = decode_b64_array::<32>(&wrapped.ephemeral_pub, "wrapped layer key ephemeral_pub")?;
     let nonce_arr = decode_b64_array::<12>(&wrapped.nonce, "wrapped layer key nonce")?;
     let ct_raw = B64.decode(&wrapped.ciphertext)?;
@@ -175,9 +177,7 @@ pub fn unwrap_layer_key(
 
     let pt = unseal(&kek, &nonce_arr, &format!("layr:v2:wrap:{layer_name}:{}", wrapped.peer_id), &ct_raw)
         .ok_or_else(|| anyhow!("failed to unwrap layer key for '{layer_name}'"))?;
-    let key_bytes: [u8; 32] = pt
-        .try_into()
-        .map_err(|v: Vec<u8>| anyhow!("unwrapped key has invalid length {}", v.len()))?;
+    let key_bytes: [u8; 32] = pt.try_into().map_err(|v: Vec<u8>| anyhow!("unwrapped key has invalid length {}", v.len()))?;
     Ok(LayerKey(key_bytes))
 }
 

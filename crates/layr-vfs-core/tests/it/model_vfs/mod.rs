@@ -4,11 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use layr_objects::ObjectPool;
-use layr_vfs_core::{JournalOp, LineConfig, LineVfs, MetadataJournal, TreeCache, ROOT_INO};
+use layr_vfs_core::{JournalOp, LineConfig, LineVfs, MetadataJournal, ROOT_INO, TreeCache};
 use proptest::prelude::*;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -49,14 +49,7 @@ impl Drop for CleanupDir {
 
 fn open_vfs(pool: &ObjectPool, state_dir: &Path) -> LineVfs {
     let tree_cache = Arc::new(TreeCache::new());
-    let cfg = LineConfig::new(
-        "model-line",
-        state_dir,
-        pool.clone(),
-        tree_cache,
-        Vec::new(),
-        1_700_000_000,
-    );
+    let cfg = LineConfig::new("model-line", state_dir, pool.clone(), tree_cache, Vec::new(), 1_700_000_000);
     LineVfs::open(cfg).expect("LineVfs::open")
 }
 

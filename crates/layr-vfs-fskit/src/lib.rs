@@ -14,13 +14,13 @@ mod control;
 
 use layr_objects::{GitOid, LayerKey, ObjectId, ObjectPool};
 use layr_vfs_core::{
-    DirEntry, FileAttr, FileType, LayerSpec, LineConfig, LineVfs, ProjectVfs, SetAttr, StatFs,
-    TreeCache, VfsError, VfsResult, WritePolicy, XattrPolicy, LINES_DIR_INO, PROJECT_ROOT_INO, RUNS_DIR_INO,
+    DirEntry, FileAttr, FileType, LINES_DIR_INO, LayerSpec, LineConfig, LineVfs, PROJECT_ROOT_INO, ProjectVfs, RUNS_DIR_INO,
+    SetAttr, StatFs, TreeCache, VfsError, VfsResult, WritePolicy, XattrPolicy,
 };
 use libc::{c_char, c_int};
 use std::ffi::CStr;
 use std::mem::MaybeUninit;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -75,10 +75,21 @@ pub struct LayrVfsAttr {
 impl From<FileAttr> for LayrVfsAttr {
     fn from(a: FileAttr) -> Self {
         Self {
-            ino: a.ino, generation: a.generation, size: a.size, blocks: a.blocks,
-            mtime_sec: a.mtime, mtime_nsec: a.mtime_nsec, file_type: file_type_to_c(a.kind),
-            mode: a.mode, posix_mode: a.posix_mode(), nlink: a.nlink, uid: a.uid, gid: a.gid,
-            ctime_nsec: a.ctime_nsec, ctime_sec: a.ctime, atime_sec: a.atime,
+            ino: a.ino,
+            generation: a.generation,
+            size: a.size,
+            blocks: a.blocks,
+            mtime_sec: a.mtime,
+            mtime_nsec: a.mtime_nsec,
+            file_type: file_type_to_c(a.kind),
+            mode: a.mode,
+            posix_mode: a.posix_mode(),
+            nlink: a.nlink,
+            uid: a.uid,
+            gid: a.gid,
+            ctime_nsec: a.ctime_nsec,
+            ctime_sec: a.ctime,
+            atime_sec: a.atime,
         }
     }
 }
@@ -118,8 +129,15 @@ pub struct LayrVfsStatFs {
 impl From<StatFs> for LayrVfsStatFs {
     fn from(s: StatFs) -> Self {
         Self {
-            blocks: s.blocks, bfree: s.bfree, bavail: s.bavail, files: s.files,
-            ffree: s.ffree, bsize: s.bsize, namelen: s.namelen, frsize: s.frsize, _pad: 0,
+            blocks: s.blocks,
+            bfree: s.bfree,
+            bavail: s.bavail,
+            files: s.files,
+            ffree: s.ffree,
+            bsize: s.bsize,
+            namelen: s.namelen,
+            frsize: s.frsize,
+            _pad: 0,
         }
     }
 }
@@ -164,7 +182,12 @@ impl ProjectState {
 
     /// Open the line or run `name` stored in `dir`, without mounting it in the project yet.
     pub(crate) fn open_vfs(
-        &self, name: &str, dir: &str, layers: Vec<LayerSpec>, baseline_mtime: i64, policy: WritePolicy,
+        &self,
+        name: &str,
+        dir: &str,
+        layers: Vec<LayerSpec>,
+        baseline_mtime: i64,
+        policy: WritePolicy,
     ) -> VfsResult<Arc<LineVfs>> {
         let cfg = LineConfig::new(name, dir, self.pool.clone(), self.project.tree_cache(), layers, baseline_mtime);
         LineVfs::open(cfg.with_write_policy(policy)).map(Arc::new)
@@ -182,16 +205,21 @@ pub struct LayrProjectVfsHandle {
 }
 
 impl Drop for LayrProjectVfsHandle {
-    fn drop(&mut self) { self.stop_control(); }
+    fn drop(&mut self) {
+        self.stop_control();
+    }
 }
 
 impl LayrProjectVfsHandle {
     fn open(objects_root: &Path, project_dir: &Path, baseline_mtime: i64) -> VfsResult<Self> {
         let pool = ObjectPool::open(objects_root)?;
-        let project_name = project_dir.file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("project").to_string();
+        let project_name =
+            project_dir.file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("project").to_string();
         let project = ProjectVfs::new(project_name, Arc::new(TreeCache::new()));
         let state = Arc::new(ProjectState {
-            project, pool, project_dir: project_dir.to_path_buf(),
+            project,
+            pool,
+            project_dir: project_dir.to_path_buf(),
             default_baseline_mtime: baseline_mtime,
         });
         Ok(Self { state, control: Mutex::new(None) })
@@ -207,7 +235,9 @@ impl LayrProjectVfsHandle {
     }
 
     fn stop_control(&self) {
-        if let Ok(mut guard) = self.control.lock() { drop(guard.take()); }
+        if let Ok(mut guard) = self.control.lock() {
+            drop(guard.take());
+        }
     }
 }
 
@@ -217,11 +247,15 @@ pub(crate) struct Errno(pub(crate) c_int);
 const EINVAL: Errno = Errno(libc::EINVAL);
 
 impl From<VfsError> for Errno {
-    fn from(err: VfsError) -> Self { Self(err.to_errno()) }
+    fn from(err: VfsError) -> Self {
+        Self(err.to_errno())
+    }
 }
 
 impl From<std::io::Error> for Errno {
-    fn from(err: std::io::Error) -> Self { Self(err.raw_os_error().unwrap_or(libc::EIO)) }
+    fn from(err: std::io::Error) -> Self {
+        Self(err.raw_os_error().unwrap_or(libc::EIO))
+    }
 }
 
 #[inline]
@@ -236,9 +270,7 @@ fn file_type_to_c(kind: FileType) -> u32 {
 /// Run `f` on the handle: `0` on success, `-errno` on failure, `-EINVAL` for a NULL handle, and
 /// `-EIO` if `f` panics.
 #[inline]
-unsafe fn with_handle(
-    handle: *mut LayrProjectVfsHandle, f: impl FnOnce(&LayrProjectVfsHandle) -> Result<(), Errno>,
-) -> c_int {
+unsafe fn with_handle(handle: *mut LayrProjectVfsHandle, f: impl FnOnce(&LayrProjectVfsHandle) -> Result<(), Errno>) -> c_int {
     match catch_unwind(AssertUnwindSafe(|| f(unsafe { handle.as_ref() }.ok_or(EINVAL)?))) {
         Ok(Ok(())) => 0,
         Ok(Err(Errno(errno))) => -errno,
@@ -255,8 +287,12 @@ unsafe fn with_state(handle: *mut LayrProjectVfsHandle, f: impl FnOnce(&ProjectS
 /// Borrow a caller's `(ptr, len)` buffer; `EINVAL` if `ptr` is NULL and `len > 0`.
 #[inline]
 unsafe fn raw_bytes<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8], Errno> {
-    if len == 0 { return Ok(&[]); }
-    if ptr.is_null() { return Err(EINVAL); }
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err(EINVAL);
+    }
     Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
@@ -267,7 +303,9 @@ unsafe fn bytes_to_str<'a>(ptr: *const c_char, len: usize) -> Result<&'a str, Er
 
 /// Parse a NUL-terminated C string as UTF-8; `EINVAL` if NULL or invalid UTF-8.
 unsafe fn cstr_to_str<'a>(ptr: *const c_char) -> Result<&'a str, Errno> {
-    if ptr.is_null() { return Err(EINVAL); }
+    if ptr.is_null() {
+        return Err(EINVAL);
+    }
     unsafe { CStr::from_ptr(ptr) }.to_str().map_err(|_| EINVAL)
 }
 
@@ -279,33 +317,53 @@ unsafe fn opt_cstr_to_str<'a>(ptr: *const c_char) -> Result<&'a str, Errno> {
 /// Write `attr` to `out` unless the caller passed NULL.
 #[inline]
 unsafe fn write_attr(out: *mut LayrVfsAttr, attr: FileAttr) -> Result<(), Errno> {
-    if !out.is_null() { unsafe { *out = attr.into(); } }
+    if !out.is_null() {
+        unsafe {
+            *out = attr.into();
+        }
+    }
     Ok(())
 }
 
 /// [`write_attr`] for an entry and its parent directory.
 unsafe fn write_attrs(out: [*mut LayrVfsAttr; 2], attrs: (FileAttr, FileAttr)) -> Result<(), Errno> {
-    unsafe { write_attr(out[0], attrs.0)?; write_attr(out[1], attrs.1) }
+    unsafe {
+        write_attr(out[0], attrs.0)?;
+        write_attr(out[1], attrs.1)
+    }
 }
 
 /// Copy what `fetch` returns to `buf`; `ERANGE` with `*out_len` set when it does not fit. A NULL output
 /// is `EINVAL` before `fetch` runs.
 unsafe fn copy_out<B: AsRef<[u8]>>(
-    buf: *mut u8, buf_len: usize, out_len: *mut usize, fetch: impl FnOnce() -> Result<B, Errno>,
-) -> Result<(), Errno> { unsafe {
-    if out_len.is_null() || (buf_len > 0 && buf.is_null()) { return Err(EINVAL); }
-    let data = fetch()?;
-    let bytes = data.as_ref();
-    *out_len = bytes.len();
-    if bytes.len() > buf_len { return Err(Errno(libc::ERANGE)); }
-    if !bytes.is_empty() { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len()); }
-    Ok(())
-}}
+    buf: *mut u8,
+    buf_len: usize,
+    out_len: *mut usize,
+    fetch: impl FnOnce() -> Result<B, Errno>,
+) -> Result<(), Errno> {
+    unsafe {
+        if out_len.is_null() || (buf_len > 0 && buf.is_null()) {
+            return Err(EINVAL);
+        }
+        let data = fetch()?;
+        let bytes = data.as_ref();
+        *out_len = bytes.len();
+        if bytes.len() > buf_len {
+            return Err(Errno(libc::ERANGE));
+        }
+        if !bytes.is_empty() {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+        }
+        Ok(())
+    }
+}
 
 /// Parse `layers_json` into a `Vec<LayerSpec>`.
 pub(crate) fn parse_layers_json(json_str: &str, default_mtime: i64) -> Result<Vec<LayerSpec>, Errno> {
     let json = json_str.trim();
-    if json.is_empty() { return Ok(Vec::new()); }
+    if json.is_empty() {
+        return Ok(Vec::new());
+    }
     parse_layers_value(&serde_json::from_str(json).map_err(|_| EINVAL)?, default_mtime)
 }
 
@@ -317,7 +375,9 @@ fn parse_layer(layer: &serde_json::Value, default_mtime: i64) -> Result<LayerSpe
     let text = |field: &str| layer.get(field).and_then(|v| v.as_str()).ok_or(EINVAL);
     let object_id = |hex: &str| ObjectId::from_hex(hex).map_err(|_| EINVAL);
     let (kind, name, root_tree) = (text("kind")?, text("name")?, text("root_tree")?);
-    if name.is_empty() { return Err(EINVAL); }
+    if name.is_empty() {
+        return Err(EINVAL);
+    }
     Ok(match kind {
         "git" => {
             let mtime = layer.get("default_mtime").and_then(|v| v.as_i64()).unwrap_or(default_mtime);
@@ -334,12 +394,19 @@ fn parse_layer(layer: &serde_json::Value, default_mtime: i64) -> Result<LayerSpe
 
 fn dir_entry_to_c(entry: &DirEntry) -> Result<LayrVfsDirEntry, Errno> {
     let bytes = entry.name.as_bytes();
-    if bytes.len() >= LAYR_VFS_MAX_NAME_LEN { return Err(Errno(libc::ENAMETOOLONG)); }
+    if bytes.len() >= LAYR_VFS_MAX_NAME_LEN {
+        return Err(Errno(libc::ENAMETOOLONG));
+    }
     let mut out = LayrVfsDirEntry {
-        ino: entry.ino, cookie: entry.cookie, file_type: file_type_to_c(entry.kind), name_len: bytes.len() as u32,
+        ino: entry.ino,
+        cookie: entry.cookie,
+        file_type: file_type_to_c(entry.kind),
+        name_len: bytes.len() as u32,
         ..Default::default()
     };
-    for (dst, &b) in out.name.iter_mut().zip(bytes) { *dst = b as c_char; }
+    for (dst, &b) in out.name.iter_mut().zip(bytes) {
+        *dst = b as c_char;
+    }
     Ok(out)
 }
 
@@ -349,334 +416,526 @@ fn dir_entry_to_c(entry: &DirEntry) -> Result<LayrVfsDirEntry, Errno> {
 
 /// The C ABI version this library implements (see [`LAYR_VFS_ABI_VERSION`]).
 #[unsafe(no_mangle)]
-pub extern "C" fn layr_vfs_abi_version() -> u32 { LAYR_VFS_ABI_VERSION }
+pub extern "C" fn layr_vfs_abi_version() -> u32 {
+    LAYR_VFS_ABI_VERSION
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_project_open(
-    objects_root: *const c_char, project_dir: *const c_char, baseline_mtime: i64,
-) -> *mut LayrProjectVfsHandle { unsafe {
-    catch_unwind(AssertUnwindSafe(|| -> Option<*mut LayrProjectVfsHandle> {
-        let (obj_str, proj_str) = (cstr_to_str(objects_root).ok()?, cstr_to_str(project_dir).ok()?);
-        if obj_str.is_empty() || proj_str.is_empty() { return None; }
-        let handle = LayrProjectVfsHandle::open(Path::new(obj_str), Path::new(proj_str), baseline_mtime).ok()?;
-        Some(Box::into_raw(Box::new(handle)))
-    })).ok().flatten().unwrap_or(std::ptr::null_mut())
-}}
+    objects_root: *const c_char,
+    project_dir: *const c_char,
+    baseline_mtime: i64,
+) -> *mut LayrProjectVfsHandle {
+    unsafe {
+        catch_unwind(AssertUnwindSafe(|| -> Option<*mut LayrProjectVfsHandle> {
+            let (obj_str, proj_str) = (cstr_to_str(objects_root).ok()?, cstr_to_str(project_dir).ok()?);
+            if obj_str.is_empty() || proj_str.is_empty() {
+                return None;
+            }
+            let handle = LayrProjectVfsHandle::open(Path::new(obj_str), Path::new(proj_str), baseline_mtime).ok()?;
+            Some(Box::into_raw(Box::new(handle)))
+        }))
+        .ok()
+        .flatten()
+        .unwrap_or(std::ptr::null_mut())
+    }
+}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn layr_vfs_project_close(handle: *mut LayrProjectVfsHandle) { unsafe {
-    if !handle.is_null() { let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(handle)))); }
-}}
+pub unsafe extern "C" fn layr_vfs_project_close(handle: *mut LayrProjectVfsHandle) {
+    unsafe {
+        if !handle.is_null() {
+            let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(handle))));
+        }
+    }
+}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn layr_vfs_project_start_control(handle: *mut LayrProjectVfsHandle, sock_path: *const c_char) -> c_int { unsafe {
-    with_handle(handle, |h| h.start_control(opt_cstr_to_str(sock_path)?))
-}}
+pub unsafe extern "C" fn layr_vfs_project_start_control(handle: *mut LayrProjectVfsHandle, sock_path: *const c_char) -> c_int {
+    unsafe { with_handle(handle, |h| h.start_control(opt_cstr_to_str(sock_path)?)) }
+}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn layr_vfs_project_stop_control(handle: *mut LayrProjectVfsHandle) -> c_int { unsafe {
-    with_handle(handle, |h| { h.stop_control(); Ok(()) })
-}}
+pub unsafe extern "C" fn layr_vfs_project_stop_control(handle: *mut LayrProjectVfsHandle) -> c_int {
+    unsafe {
+        with_handle(handle, |h| {
+            h.stop_control();
+            Ok(())
+        })
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_add_line(
-    handle: *mut LayrProjectVfsHandle, name: *const c_char, line_dir: *const c_char,
-    layers_json: *const c_char, baseline_mtime: i64,
-) -> c_int { unsafe {
-    with_state(handle, |h| {
-        let (line_name, dir) = (cstr_to_str(name)?, cstr_to_str(line_dir)?);
-        if dir.is_empty() { return Err(EINVAL); }
-        let bm = h.effective_baseline(baseline_mtime);
-        // Swift passes layersJSON through unchanged. A restricted line uses an
-        // object so older extensions reject it instead of mounting it writable.
-        let json = opt_cstr_to_str(layers_json)?;
-        let (layers, policy) = if json.trim_start().starts_with('{') {
-            #[derive(serde::Deserialize)]
-            struct RestrictedLine { layers: serde_json::Value, write_policy: WritePolicy }
-            let line: RestrictedLine = serde_json::from_str(json).map_err(|_| EINVAL)?;
-            if line.write_policy.is_unrestricted() { return Err(EINVAL); }
-            (parse_layers_value(&line.layers, bm)?, line.write_policy)
-        } else {
-            (parse_layers_json(json, bm)?, WritePolicy::default())
-        };
-        h.project.add_line(line_name, h.open_vfs(line_name, dir, layers, bm, policy)?)?;
-        Ok(())
-    })
-}}
+    handle: *mut LayrProjectVfsHandle,
+    name: *const c_char,
+    line_dir: *const c_char,
+    layers_json: *const c_char,
+    baseline_mtime: i64,
+) -> c_int {
+    unsafe {
+        with_state(handle, |h| {
+            let (line_name, dir) = (cstr_to_str(name)?, cstr_to_str(line_dir)?);
+            if dir.is_empty() {
+                return Err(EINVAL);
+            }
+            let bm = h.effective_baseline(baseline_mtime);
+            // Swift passes layersJSON through unchanged. A restricted line uses an
+            // object so older extensions reject it instead of mounting it writable.
+            let json = opt_cstr_to_str(layers_json)?;
+            let (layers, policy) = if json.trim_start().starts_with('{') {
+                #[derive(serde::Deserialize)]
+                struct RestrictedLine {
+                    layers: serde_json::Value,
+                    write_policy: WritePolicy,
+                }
+                let line: RestrictedLine = serde_json::from_str(json).map_err(|_| EINVAL)?;
+                if line.write_policy.is_unrestricted() {
+                    return Err(EINVAL);
+                }
+                (parse_layers_value(&line.layers, bm)?, line.write_policy)
+            } else {
+                (parse_layers_json(json, bm)?, WritePolicy::default())
+            };
+            h.project.add_line(line_name, h.open_vfs(line_name, dir, layers, bm, policy)?)?;
+            Ok(())
+        })
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_fork_line(
-    handle: *mut LayrProjectVfsHandle, src_name: *const c_char, dst_name: *const c_char, dst_dir: *const c_char,
-) -> c_int { unsafe {
-    with_state(handle, |h| {
-        let (src, dst, dir) = (cstr_to_str(src_name)?, cstr_to_str(dst_name)?, cstr_to_str(dst_dir)?);
-        if dir.is_empty() { return Err(EINVAL); }
-        h.project.fork_line(src, dst, Path::new(dir))?;
-        Ok(())
-    })
-}}
+    handle: *mut LayrProjectVfsHandle,
+    src_name: *const c_char,
+    dst_name: *const c_char,
+    dst_dir: *const c_char,
+) -> c_int {
+    unsafe {
+        with_state(handle, |h| {
+            let (src, dst, dir) = (cstr_to_str(src_name)?, cstr_to_str(dst_name)?, cstr_to_str(dst_dir)?);
+            if dir.is_empty() {
+                return Err(EINVAL);
+            }
+            h.project.fork_line(src, dst, Path::new(dir))?;
+            Ok(())
+        })
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_add_run(
-    handle: *mut LayrProjectVfsHandle, run_id: *const c_char, run_dir: *const c_char,
-    layers_json: *const c_char, baseline_mtime: i64,
-) -> c_int { unsafe {
-    with_state(handle, |h| {
-        let (id, dir) = (cstr_to_str(run_id)?, cstr_to_str(run_dir)?);
-        if dir.is_empty() { return Err(EINVAL); }
-        let bm = h.effective_baseline(baseline_mtime);
-        let layers = parse_layers_json(opt_cstr_to_str(layers_json)?, bm)?;
-        h.project.add_run(id, h.open_vfs(id, dir, layers, bm, WritePolicy::default())?)?;
-        Ok(())
-    })
-}}
+    handle: *mut LayrProjectVfsHandle,
+    run_id: *const c_char,
+    run_dir: *const c_char,
+    layers_json: *const c_char,
+    baseline_mtime: i64,
+) -> c_int {
+    unsafe {
+        with_state(handle, |h| {
+            let (id, dir) = (cstr_to_str(run_id)?, cstr_to_str(run_dir)?);
+            if dir.is_empty() {
+                return Err(EINVAL);
+            }
+            let bm = h.effective_baseline(baseline_mtime);
+            let layers = parse_layers_json(opt_cstr_to_str(layers_json)?, bm)?;
+            h.project.add_run(id, h.open_vfs(id, dir, layers, bm, WritePolicy::default())?)?;
+            Ok(())
+        })
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_lookup(
-    handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize, out_attr: *mut LayrVfsAttr,
-) -> c_int { unsafe {
-    with_state(handle, |h| {
-        // Checked first: a lookup the caller cannot see would leak its lookup reference.
-        if out_attr.is_null() { return Err(EINVAL); }
-        write_attr(out_attr, h.project.lookup(parent_ino, bytes_to_str(name, name_len)?)?)
-    })
-}}
+    handle: *mut LayrProjectVfsHandle,
+    parent_ino: u64,
+    name: *const c_char,
+    name_len: usize,
+    out_attr: *mut LayrVfsAttr,
+) -> c_int {
+    unsafe {
+        with_state(handle, |h| {
+            // Checked first: a lookup the caller cannot see would leak its lookup reference.
+            if out_attr.is_null() {
+                return Err(EINVAL);
+            }
+            write_attr(out_attr, h.project.lookup(parent_ino, bytes_to_str(name, name_len)?)?)
+        })
+    }
+}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn layr_vfs_getattr(handle: *mut LayrProjectVfsHandle, ino: u64, out_attr: *mut LayrVfsAttr) -> c_int { unsafe {
-    with_state(handle, |h| {
-        if out_attr.is_null() { return Err(EINVAL); }
-        write_attr(out_attr, h.project.getattr(ino)?)
-    })
-}}
+pub unsafe extern "C" fn layr_vfs_getattr(handle: *mut LayrProjectVfsHandle, ino: u64, out_attr: *mut LayrVfsAttr) -> c_int {
+    unsafe {
+        with_state(handle, |h| {
+            if out_attr.is_null() {
+                return Err(EINVAL);
+            }
+            write_attr(out_attr, h.project.getattr(ino)?)
+        })
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_setattr(
-    handle: *mut LayrProjectVfsHandle, ino: u64, set_attr: *const LayrVfsSetAttr, out_attr: *mut LayrVfsAttr,
-) -> c_int { unsafe {
-    with_state(handle, |h| write_attr(out_attr, h.project.setattr(ino, set_attr.as_ref().ok_or(EINVAL)?.to_core())?))
-}}
+    handle: *mut LayrProjectVfsHandle,
+    ino: u64,
+    set_attr: *const LayrVfsSetAttr,
+    out_attr: *mut LayrVfsAttr,
+) -> c_int {
+    unsafe { with_state(handle, |h| write_attr(out_attr, h.project.setattr(ino, set_attr.as_ref().ok_or(EINVAL)?.to_core())?)) }
+}
 
 /// Writes only the first `*out_count` entries (and attributes), so the buffers may be uninitialized.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_readdir_v3(
-    handle: *mut LayrProjectVfsHandle, dir_ino: u64, cookie: u64,
-    out_entries: *mut LayrVfsDirEntry, out_attrs: *mut LayrVfsAttr, max_entries: usize, out_count: *mut usize, out_eof: *mut u8,
-) -> c_int { unsafe {
-    with_state(handle, |h| {
-        if out_entries.is_null() || out_count.is_null() || out_eof.is_null() || max_entries == 0 { return Err(EINVAL); }
-        let (page, attrs) = if out_attrs.is_null() {
-            (h.project.readdir(dir_ino, cookie, max_entries)?, Vec::new())
-        } else {
-            h.project.readdir_with_attrs(dir_ino, cookie, max_entries)?
-        };
-        let count = page.entries.len().min(max_entries);
-        for (idx, entry) in page.entries.iter().take(count).enumerate() { out_entries.add(idx).write(dir_entry_to_c(entry)?); }
-        for (idx, attr) in attrs.into_iter().take(count).enumerate() {
-            out_attrs.add(idx).write(attr.map(LayrVfsAttr::from).unwrap_or_default());
-        }
-        *out_count = count;
-        *out_eof = u8::from(page.eof && count == page.entries.len());
-        Ok(())
-    })
-}}
+    handle: *mut LayrProjectVfsHandle,
+    dir_ino: u64,
+    cookie: u64,
+    out_entries: *mut LayrVfsDirEntry,
+    out_attrs: *mut LayrVfsAttr,
+    max_entries: usize,
+    out_count: *mut usize,
+    out_eof: *mut u8,
+) -> c_int {
+    unsafe {
+        with_state(handle, |h| {
+            if out_entries.is_null() || out_count.is_null() || out_eof.is_null() || max_entries == 0 {
+                return Err(EINVAL);
+            }
+            let (page, attrs) = if out_attrs.is_null() {
+                (h.project.readdir(dir_ino, cookie, max_entries)?, Vec::new())
+            } else {
+                h.project.readdir_with_attrs(dir_ino, cookie, max_entries)?
+            };
+            let count = page.entries.len().min(max_entries);
+            for (idx, entry) in page.entries.iter().take(count).enumerate() {
+                out_entries.add(idx).write(dir_entry_to_c(entry)?);
+            }
+            for (idx, attr) in attrs.into_iter().take(count).enumerate() {
+                out_attrs.add(idx).write(attr.map(LayrVfsAttr::from).unwrap_or_default());
+            }
+            *out_count = count;
+            *out_eof = u8::from(page.eof && count == page.entries.len());
+            Ok(())
+        })
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_read_v2(
-    handle: *mut LayrProjectVfsHandle, ino: u64, offset: u64, buf: *mut u8, len: usize, out_read: *mut usize, out_attr: *mut LayrVfsAttr,
-) -> c_int { unsafe {
-    with_state(handle, |h| {
-        if out_read.is_null() || (len > 0 && buf.is_null()) { return Err(EINVAL); }
-        let dst = if len == 0 { &mut [] } else { std::slice::from_raw_parts_mut(buf.cast::<MaybeUninit<u8>>(), len) };
-        let (n, attr) = h.project.read_into(ino, offset, dst)?;
-        *out_read = n;
-        write_attr(out_attr, attr)
-    })
-}}
+    handle: *mut LayrProjectVfsHandle,
+    ino: u64,
+    offset: u64,
+    buf: *mut u8,
+    len: usize,
+    out_read: *mut usize,
+    out_attr: *mut LayrVfsAttr,
+) -> c_int {
+    unsafe {
+        with_state(handle, |h| {
+            if out_read.is_null() || (len > 0 && buf.is_null()) {
+                return Err(EINVAL);
+            }
+            let dst = if len == 0 { &mut [] } else { std::slice::from_raw_parts_mut(buf.cast::<MaybeUninit<u8>>(), len) };
+            let (n, attr) = h.project.read_into(ino, offset, dst)?;
+            *out_read = n;
+            write_attr(out_attr, attr)
+        })
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_write_v2(
-    handle: *mut LayrProjectVfsHandle, ino: u64, offset: u64, buf: *const u8, len: usize, out_written: *mut usize, out_attr: *mut LayrVfsAttr,
-) -> c_int { unsafe {
-    with_state(handle, |h| {
-        if out_written.is_null() { return Err(EINVAL); }
-        let (written, attr) = h.project.write_with_attr(ino, offset, raw_bytes(buf, len)?)?;
-        *out_written = written;
-        write_attr(out_attr, attr)
-    })
-}}
+    handle: *mut LayrProjectVfsHandle,
+    ino: u64,
+    offset: u64,
+    buf: *const u8,
+    len: usize,
+    out_written: *mut usize,
+    out_attr: *mut LayrVfsAttr,
+) -> c_int {
+    unsafe {
+        with_state(handle, |h| {
+            if out_written.is_null() {
+                return Err(EINVAL);
+            }
+            let (written, attr) = h.project.write_with_attr(ino, offset, raw_bytes(buf, len)?)?;
+            *out_written = written;
+            write_attr(out_attr, attr)
+        })
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_create_v2(
-    handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize, mode: u32,
-    out_attr: *mut LayrVfsAttr, out_dir_attr: *mut LayrVfsAttr,
-) -> c_int { unsafe {
-    with_state(handle, |h| {
-        write_attrs([out_attr, out_dir_attr], h.project.create_with_parent(parent_ino, bytes_to_str(name, name_len)?, mode)?)
-    })
-}}
+    handle: *mut LayrProjectVfsHandle,
+    parent_ino: u64,
+    name: *const c_char,
+    name_len: usize,
+    mode: u32,
+    out_attr: *mut LayrVfsAttr,
+    out_dir_attr: *mut LayrVfsAttr,
+) -> c_int {
+    unsafe {
+        with_state(handle, |h| {
+            write_attrs([out_attr, out_dir_attr], h.project.create_with_parent(parent_ino, bytes_to_str(name, name_len)?, mode)?)
+        })
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_mkdir_v2(
-    handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize, mode: u32,
-    out_attr: *mut LayrVfsAttr, out_dir_attr: *mut LayrVfsAttr,
-) -> c_int { unsafe {
-    with_state(handle, |h| {
-        write_attrs([out_attr, out_dir_attr], h.project.mkdir_with_parent(parent_ino, bytes_to_str(name, name_len)?, mode)?)
-    })
-}}
+    handle: *mut LayrProjectVfsHandle,
+    parent_ino: u64,
+    name: *const c_char,
+    name_len: usize,
+    mode: u32,
+    out_attr: *mut LayrVfsAttr,
+    out_dir_attr: *mut LayrVfsAttr,
+) -> c_int {
+    unsafe {
+        with_state(handle, |h| {
+            write_attrs([out_attr, out_dir_attr], h.project.mkdir_with_parent(parent_ino, bytes_to_str(name, name_len)?, mode)?)
+        })
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_unlink_v2(
-    handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize,
-    out_removed_attr: *mut LayrVfsAttr, out_dir_attr: *mut LayrVfsAttr,
-) -> c_int { unsafe {
-    with_state(handle, |h| {
-        write_attrs([out_removed_attr, out_dir_attr], h.project.unlink_with_attrs(parent_ino, bytes_to_str(name, name_len)?)?)
-    })
-}}
+    handle: *mut LayrProjectVfsHandle,
+    parent_ino: u64,
+    name: *const c_char,
+    name_len: usize,
+    out_removed_attr: *mut LayrVfsAttr,
+    out_dir_attr: *mut LayrVfsAttr,
+) -> c_int {
+    unsafe {
+        with_state(handle, |h| {
+            write_attrs([out_removed_attr, out_dir_attr], h.project.unlink_with_attrs(parent_ino, bytes_to_str(name, name_len)?)?)
+        })
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_rmdir_v2(
-    handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize,
-    out_removed_attr: *mut LayrVfsAttr, out_dir_attr: *mut LayrVfsAttr,
-) -> c_int { unsafe {
-    with_state(handle, |h| {
-        write_attrs([out_removed_attr, out_dir_attr], h.project.rmdir_with_attrs(parent_ino, bytes_to_str(name, name_len)?)?)
-    })
-}}
+    handle: *mut LayrProjectVfsHandle,
+    parent_ino: u64,
+    name: *const c_char,
+    name_len: usize,
+    out_removed_attr: *mut LayrVfsAttr,
+    out_dir_attr: *mut LayrVfsAttr,
+) -> c_int {
+    unsafe {
+        with_state(handle, |h| {
+            write_attrs([out_removed_attr, out_dir_attr], h.project.rmdir_with_attrs(parent_ino, bytes_to_str(name, name_len)?)?)
+        })
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_rename(
-    handle: *mut LayrProjectVfsHandle, old_parent: u64, old_name: *const c_char, old_len: usize,
-    new_parent: u64, new_name: *const c_char, new_len: usize, flags: u32,
-) -> c_int { unsafe {
-    with_state(handle, |h| {
-        if flags & !LAYR_VFS_RENAME_NOREPLACE != 0 { return Err(Errno(libc::ENOTSUP)); }
-        let (old_str, new_str) = (bytes_to_str(old_name, old_len)?, bytes_to_str(new_name, new_len)?);
-        if flags & LAYR_VFS_RENAME_NOREPLACE != 0 {
-            match h.project.lookup(new_parent, new_str) {
-                Ok(existing) => { h.project.forget(existing.ino, 1); return Err(Errno(libc::EEXIST)); }
-                Err(VfsError::NotFound) => {}
-                Err(e) => return Err(e.into()),
+    handle: *mut LayrProjectVfsHandle,
+    old_parent: u64,
+    old_name: *const c_char,
+    old_len: usize,
+    new_parent: u64,
+    new_name: *const c_char,
+    new_len: usize,
+    flags: u32,
+) -> c_int {
+    unsafe {
+        with_state(handle, |h| {
+            if flags & !LAYR_VFS_RENAME_NOREPLACE != 0 {
+                return Err(Errno(libc::ENOTSUP));
             }
-        }
-        Ok(h.project.rename(old_parent, old_str, new_parent, new_str)?)
-    })
-}}
+            let (old_str, new_str) = (bytes_to_str(old_name, old_len)?, bytes_to_str(new_name, new_len)?);
+            if flags & LAYR_VFS_RENAME_NOREPLACE != 0 {
+                match h.project.lookup(new_parent, new_str) {
+                    Ok(existing) => {
+                        h.project.forget(existing.ino, 1);
+                        return Err(Errno(libc::EEXIST));
+                    }
+                    Err(VfsError::NotFound) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(h.project.rename(old_parent, old_str, new_parent, new_str)?)
+        })
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_symlink_v2(
-    handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize,
-    target: *const c_char, target_len: usize, out_attr: *mut LayrVfsAttr, out_dir_attr: *mut LayrVfsAttr,
-) -> c_int { unsafe {
-    with_state(handle, |h| {
-        let (name, target) = (bytes_to_str(name, name_len)?, bytes_to_str(target, target_len)?);
-        write_attrs([out_attr, out_dir_attr], h.project.symlink_with_parent(parent_ino, name, target)?)
-    })
-}}
+    handle: *mut LayrProjectVfsHandle,
+    parent_ino: u64,
+    name: *const c_char,
+    name_len: usize,
+    target: *const c_char,
+    target_len: usize,
+    out_attr: *mut LayrVfsAttr,
+    out_dir_attr: *mut LayrVfsAttr,
+) -> c_int {
+    unsafe {
+        with_state(handle, |h| {
+            let (name, target) = (bytes_to_str(name, name_len)?, bytes_to_str(target, target_len)?);
+            write_attrs([out_attr, out_dir_attr], h.project.symlink_with_parent(parent_ino, name, target)?)
+        })
+    }
+}
 
 /// Target of symlink `ino`, followed by a NUL byte if the buffer has room for one.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_readlink(
-    handle: *mut LayrProjectVfsHandle, ino: u64, buf: *mut c_char, buf_len: usize, out_len: *mut usize,
-) -> c_int { unsafe {
-    with_state(handle, |h| {
-        copy_out(buf.cast(), buf_len, out_len, || Ok(h.project.readlink(ino)?))?;
-        if *out_len < buf_len { *buf.add(*out_len) = 0; }
-        Ok(())
-    })
-}}
+    handle: *mut LayrProjectVfsHandle,
+    ino: u64,
+    buf: *mut c_char,
+    buf_len: usize,
+    out_len: *mut usize,
+) -> c_int {
+    unsafe {
+        with_state(handle, |h| {
+            copy_out(buf.cast(), buf_len, out_len, || Ok(h.project.readlink(ino)?))?;
+            if *out_len < buf_len {
+                *buf.add(*out_len) = 0;
+            }
+            Ok(())
+        })
+    }
+}
 
 /// Value of extended attribute `name`. `buf_len == 0` asks only for the size.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_getxattr(
-    handle: *mut LayrProjectVfsHandle, ino: u64, name: *const c_char, name_len: usize, buf: *mut u8, buf_len: usize, out_len: *mut usize,
-) -> c_int { unsafe {
-    with_state(handle, |h| {
-        copy_out(buf, buf_len, out_len, || Ok(h.project.getxattr(ino, bytes_to_str(name, name_len)?)?))
-    })
-}}
+    handle: *mut LayrProjectVfsHandle,
+    ino: u64,
+    name: *const c_char,
+    name_len: usize,
+    buf: *mut u8,
+    buf_len: usize,
+    out_len: *mut usize,
+) -> c_int {
+    unsafe {
+        with_state(handle, |h| copy_out(buf, buf_len, out_len, || Ok(h.project.getxattr(ino, bytes_to_str(name, name_len)?)?)))
+    }
+}
 
 /// Names of the extended attributes of `ino`, each followed by a NUL byte.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_listxattr(
-    handle: *mut LayrProjectVfsHandle, ino: u64, buf: *mut u8, buf_len: usize, out_len: *mut usize,
-) -> c_int { unsafe {
-    with_state(handle, |h| {
-        copy_out(buf, buf_len, out_len, || {
-            let mut packed = Vec::new();
-            for n in h.project.listxattr(ino)? { packed.extend_from_slice(n.as_bytes()); packed.push(0); }
-            Ok(packed)
+    handle: *mut LayrProjectVfsHandle,
+    ino: u64,
+    buf: *mut u8,
+    buf_len: usize,
+    out_len: *mut usize,
+) -> c_int {
+    unsafe {
+        with_state(handle, |h| {
+            copy_out(buf, buf_len, out_len, || {
+                let mut packed = Vec::new();
+                for n in h.project.listxattr(ino)? {
+                    packed.extend_from_slice(n.as_bytes());
+                    packed.push(0);
+                }
+                Ok(packed)
+            })
         })
-    })
-}}
+    }
+}
 
 /// Set (policy 0 always, 1 create, 2 replace) or delete (policy 3) extended attribute `name`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_setxattr(
-    handle: *mut LayrProjectVfsHandle, ino: u64, name: *const c_char, name_len: usize, value: *const u8, value_len: usize, policy: u32,
-) -> c_int { unsafe {
-    with_state(handle, |h| {
-        let policy = match policy {
-            LAYR_VFS_XATTR_SET => XattrPolicy::Set,
-            LAYR_VFS_XATTR_CREATE => XattrPolicy::Create,
-            LAYR_VFS_XATTR_REPLACE => XattrPolicy::Replace,
-            LAYR_VFS_XATTR_DELETE => XattrPolicy::Delete,
-            _ => return Err(EINVAL),
-        };
-        let value = raw_bytes(value, value_len)?;
-        let value = (policy != XattrPolicy::Delete).then_some(value);
-        Ok(h.project.setxattr(ino, bytes_to_str(name, name_len)?, value, policy)?)
-    })
-}}
+    handle: *mut LayrProjectVfsHandle,
+    ino: u64,
+    name: *const c_char,
+    name_len: usize,
+    value: *const u8,
+    value_len: usize,
+    policy: u32,
+) -> c_int {
+    unsafe {
+        with_state(handle, |h| {
+            let policy = match policy {
+                LAYR_VFS_XATTR_SET => XattrPolicy::Set,
+                LAYR_VFS_XATTR_CREATE => XattrPolicy::Create,
+                LAYR_VFS_XATTR_REPLACE => XattrPolicy::Replace,
+                LAYR_VFS_XATTR_DELETE => XattrPolicy::Delete,
+                _ => return Err(EINVAL),
+            };
+            let value = raw_bytes(value, value_len)?;
+            let value = (policy != XattrPolicy::Delete).then_some(value);
+            Ok(h.project.setxattr(ino, bytes_to_str(name, name_len)?, value, policy)?)
+        })
+    }
+}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn layr_vfs_set_open_for_write(handle: *mut LayrProjectVfsHandle, ino: u64, open: u8) -> c_int { unsafe {
-    with_state(handle, |h| Ok(h.project.set_open_for_write(ino, open != 0)?))
-}}
+pub unsafe extern "C" fn layr_vfs_set_open_for_write(handle: *mut LayrProjectVfsHandle, ino: u64, open: u8) -> c_int {
+    unsafe { with_state(handle, |h| Ok(h.project.set_open_for_write(ino, open != 0)?)) }
+}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn layr_vfs_reclaim(handle: *mut LayrProjectVfsHandle, ino: u64, nlookup: u64) -> c_int { unsafe {
-    with_state(handle, |h| { h.project.forget(ino, nlookup); Ok(()) })
-}}
+pub unsafe extern "C" fn layr_vfs_reclaim(handle: *mut LayrProjectVfsHandle, ino: u64, nlookup: u64) -> c_int {
+    unsafe {
+        with_state(handle, |h| {
+            h.project.forget(ino, nlookup);
+            Ok(())
+        })
+    }
+}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn layr_vfs_statfs(handle: *mut LayrProjectVfsHandle, out_statfs: *mut LayrVfsStatFs) -> c_int { unsafe {
-    with_state(handle, |h| {
-        if out_statfs.is_null() { return Err(EINVAL); }
-        *out_statfs = h.project.statfs()?.into();
-        Ok(())
-    })
-}}
+pub unsafe extern "C" fn layr_vfs_statfs(handle: *mut LayrProjectVfsHandle, out_statfs: *mut LayrVfsStatFs) -> c_int {
+    unsafe {
+        with_state(handle, |h| {
+            if out_statfs.is_null() {
+                return Err(EINVAL);
+            }
+            *out_statfs = h.project.statfs()?.into();
+            Ok(())
+        })
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_set_managed_link(
-    handle: *mut LayrProjectVfsHandle, line_name: *const c_char, rel_path: *const c_char, target: *const c_char,
-) -> c_int { unsafe {
-    with_state(handle, |h| {
-        let (line, rel, target) = (cstr_to_str(line_name)?, cstr_to_str(rel_path)?, cstr_to_str(target)?);
-        h.mounted_line(line)?.set_managed_link(rel, target)?;
-        Ok(())
-    })
-}}
+    handle: *mut LayrProjectVfsHandle,
+    line_name: *const c_char,
+    rel_path: *const c_char,
+    target: *const c_char,
+) -> c_int {
+    unsafe {
+        with_state(handle, |h| {
+            let (line, rel, target) = (cstr_to_str(line_name)?, cstr_to_str(rel_path)?, cstr_to_str(target)?);
+            h.mounted_line(line)?.set_managed_link(rel, target)?;
+            Ok(())
+        })
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_checkpoint(
-    handle: *mut LayrProjectVfsHandle, line_name: *const c_char, label: *const c_char, out_epoch: *mut u64,
-) -> c_int { unsafe {
-    with_state(handle, |h| {
-        let label = opt_cstr_to_str(label)?;
-        let epoch = h.mounted_line(cstr_to_str(line_name)?)?.checkpoint(label)?;
-        if !out_epoch.is_null() { *out_epoch = epoch; }
-        Ok(())
-    })
-}}
+    handle: *mut LayrProjectVfsHandle,
+    line_name: *const c_char,
+    label: *const c_char,
+    out_epoch: *mut u64,
+) -> c_int {
+    unsafe {
+        with_state(handle, |h| {
+            let label = opt_cstr_to_str(label)?;
+            let epoch = h.mounted_line(cstr_to_str(line_name)?)?.checkpoint(label)?;
+            if !out_epoch.is_null() {
+                *out_epoch = epoch;
+            }
+            Ok(())
+        })
+    }
+}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn layr_vfs_rollback(handle: *mut LayrProjectVfsHandle, line_name: *const c_char, epoch: u64) -> c_int { unsafe {
-    with_state(handle, |h| Ok(h.mounted_line(cstr_to_str(line_name)?)?.rollback(epoch)?))
-}}
+pub unsafe extern "C" fn layr_vfs_rollback(handle: *mut LayrProjectVfsHandle, line_name: *const c_char, epoch: u64) -> c_int {
+    unsafe { with_state(handle, |h| Ok(h.mounted_line(cstr_to_str(line_name)?)?.rollback(epoch)?)) }
+}
 
 // =============================================================================
 // End-to-End FFI Tests (calling REAL exported extern "C" symbols)
@@ -685,7 +944,7 @@ pub unsafe extern "C" fn layr_vfs_rollback(handle: *mut LayrProjectVfsHandle, li
 #[cfg(test)]
 mod tests {
     use super::*;
-    use layr_objects::{encode_git_tree, EntryKind, GitObjKind, GitTreeEntry, Tree, TreeEntry};
+    use layr_objects::{EntryKind, GitObjKind, GitTreeEntry, Tree, TreeEntry, encode_git_tree};
     use std::collections::{BTreeMap, HashSet};
     use std::ffi::CString;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -694,10 +953,7 @@ mod tests {
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!(
-            "layr-vfs-fskit-{tag}-{}-{seq}",
-            std::process::id()
-        ));
+        let p = std::env::temp_dir().join(format!("layr-vfs-fskit-{tag}-{}-{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
@@ -717,7 +973,15 @@ mod tests {
         String::from_utf8(bytes).unwrap()
     }
 
-    unsafe fn layr_vfs_readdir_v2(h: *mut LayrProjectVfsHandle, d: u64, c: u64, e: *mut LayrVfsDirEntry, m: usize, n: *mut usize, eof: *mut u8) -> c_int {
+    unsafe fn layr_vfs_readdir_v2(
+        h: *mut LayrProjectVfsHandle,
+        d: u64,
+        c: u64,
+        e: *mut LayrVfsDirEntry,
+        m: usize,
+        n: *mut usize,
+        eof: *mut u8,
+    ) -> c_int {
         unsafe { layr_vfs_readdir_v3(h, d, c, e, std::ptr::null_mut(), m, n, eof) }
     }
     unsafe fn layr_vfs_read(h: *mut LayrProjectVfsHandle, i: u64, o: u64, b: *mut u8, l: usize, r: *mut usize) -> c_int {
@@ -726,10 +990,24 @@ mod tests {
     unsafe fn layr_vfs_write(h: *mut LayrProjectVfsHandle, i: u64, o: u64, b: *const u8, l: usize, w: *mut usize) -> c_int {
         unsafe { layr_vfs_write_v2(h, i, o, b, l, w, std::ptr::null_mut()) }
     }
-    unsafe fn layr_vfs_create(h: *mut LayrProjectVfsHandle, p: u64, n: *const c_char, l: usize, m: u32, a: *mut LayrVfsAttr) -> c_int {
+    unsafe fn layr_vfs_create(
+        h: *mut LayrProjectVfsHandle,
+        p: u64,
+        n: *const c_char,
+        l: usize,
+        m: u32,
+        a: *mut LayrVfsAttr,
+    ) -> c_int {
         unsafe { layr_vfs_create_v2(h, p, n, l, m, a, std::ptr::null_mut()) }
     }
-    unsafe fn layr_vfs_mkdir(h: *mut LayrProjectVfsHandle, p: u64, n: *const c_char, l: usize, m: u32, a: *mut LayrVfsAttr) -> c_int {
+    unsafe fn layr_vfs_mkdir(
+        h: *mut LayrProjectVfsHandle,
+        p: u64,
+        n: *const c_char,
+        l: usize,
+        m: u32,
+        a: *mut LayrVfsAttr,
+    ) -> c_int {
         unsafe { layr_vfs_mkdir_v2(h, p, n, l, m, a, std::ptr::null_mut()) }
     }
     unsafe fn layr_vfs_unlink(h: *mut LayrProjectVfsHandle, p: u64, n: *const c_char, l: usize) -> c_int {
@@ -738,7 +1016,15 @@ mod tests {
     unsafe fn layr_vfs_rmdir(h: *mut LayrProjectVfsHandle, p: u64, n: *const c_char, l: usize) -> c_int {
         unsafe { layr_vfs_rmdir_v2(h, p, n, l, std::ptr::null_mut(), std::ptr::null_mut()) }
     }
-    unsafe fn layr_vfs_symlink(h: *mut LayrProjectVfsHandle, p: u64, n: *const c_char, nl: usize, t: *const c_char, tl: usize, a: *mut LayrVfsAttr) -> c_int {
+    unsafe fn layr_vfs_symlink(
+        h: *mut LayrProjectVfsHandle,
+        p: u64,
+        n: *const c_char,
+        nl: usize,
+        t: *const c_char,
+        tl: usize,
+        a: *mut LayrVfsAttr,
+    ) -> c_int {
         unsafe { layr_vfs_symlink_v2(h, p, n, nl, t, tl, a, std::ptr::null_mut()) }
     }
 
@@ -751,25 +1037,17 @@ mod tests {
 
         // Populate canonical Git layer + encrypted private layer in ObjectPool.
         let pool = ObjectPool::open(&objects_dir).unwrap();
-        let readme_oid = pool
-            .put_git_object(GitObjKind::Blob, b"hello layr fskit\n")
-            .unwrap();
+        let readme_oid = pool.put_git_object(GitObjKind::Blob, b"hello layr fskit\n").unwrap();
         let git_root_oid = pool
             .put_git_object(
                 GitObjKind::Tree,
-                &encode_git_tree(&[GitTreeEntry {
-                    mode: 0o100644,
-                    name: "README.md".into(),
-                    oid: readme_oid,
-                }]),
+                &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "README.md".into(), oid: readme_oid }]),
             )
             .unwrap();
 
         let priv_key = LayerKey::generate();
         let secret_bytes = b"SECRET_TOKEN=xyz\n";
-        let secret_id = pool
-            .put_private_object(&priv_key, "private", "blob", secret_bytes)
-            .unwrap();
+        let secret_id = pool.put_private_object(&priv_key, "private", "blob", secret_bytes).unwrap();
         let mut priv_entries = BTreeMap::new();
         priv_entries.insert(
             ".env.secret".into(),
@@ -778,24 +1056,16 @@ mod tests {
                 kind: EntryKind::File,
                 mode: 0o600,
                 size: secret_bytes.len() as u64,
-                mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false,
+                mtime: 1_750_000_000,
+                mtime_nsec: 0,
+                epoch_mtime: false,
                 git_oid: None,
                 object_id: Some(secret_id),
                 symlink_target: None,
             },
         );
-        let priv_tree_id = pool
-            .put_private_object(
-                &priv_key,
-                "private",
-                "tree",
-                &Tree {
-                    entries: priv_entries,
-                }
-                .encode()
-                .unwrap(),
-            )
-            .unwrap();
+        let priv_tree_id =
+            pool.put_private_object(&priv_key, "private", "tree", &Tree { entries: priv_entries }.encode().unwrap()).unwrap();
 
         let baseline = 1_700_000_000i64;
         let layers_json = serde_json::json!([
@@ -827,13 +1097,7 @@ mod tests {
             let line2_dir = root.join("line-feature");
             let run1_dir = root.join("run-1");
             assert_eq!(
-                layr_vfs_add_line(
-                    handle,
-                    cstr("main").as_ptr(),
-                    cpath(&line1_dir).as_ptr(),
-                    c_layers.as_ptr(),
-                    baseline
-                ),
+                layr_vfs_add_line(handle, cstr("main").as_ptr(), cpath(&line1_dir).as_ptr(), c_layers.as_ptr(), baseline),
                 0
             );
             assert_eq!(
@@ -847,149 +1111,60 @@ mod tests {
                 0
             );
             assert_eq!(
-                layr_vfs_add_run(
-                    handle,
-                    cstr("run-1").as_ptr(),
-                    cpath(&run1_dir).as_ptr(),
-                    c_layers.as_ptr(),
-                    baseline
-                ),
+                layr_vfs_add_run(handle, cstr("run-1").as_ptr(), cpath(&run1_dir).as_ptr(), c_layers.as_ptr(), baseline),
                 0
             );
             // Duplicate line name returns -EEXIST.
             assert_eq!(
-                layr_vfs_add_line(
-                    handle,
-                    cstr("main").as_ptr(),
-                    cpath(&line1_dir).as_ptr(),
-                    c_layers.as_ptr(),
-                    baseline
-                ),
+                layr_vfs_add_line(handle, cstr("main").as_ptr(), cpath(&line1_dir).as_ptr(), c_layers.as_ptr(), baseline),
                 -libc::EEXIST
             );
 
             // 3. Lookup /lines, /lines/main, /runs/run-1 and lower/encrypted files.
             let mut lines_attr = LayrVfsAttr::default();
             assert_eq!(
-                layr_vfs_lookup(
-                    handle,
-                    LAYR_VFS_PROJECT_ROOT_INO,
-                    b"lines".as_ptr() as *const c_char,
-                    5,
-                    &mut lines_attr
-                ),
+                layr_vfs_lookup(handle, LAYR_VFS_PROJECT_ROOT_INO, b"lines".as_ptr() as *const c_char, 5, &mut lines_attr),
                 0
             );
             assert_eq!(lines_attr.ino, LAYR_VFS_LINES_DIR_INO);
             assert_eq!(lines_attr.file_type, LAYR_VFS_TYPE_DIRECTORY);
 
             let mut main_root = LayrVfsAttr::default();
-            assert_eq!(
-                layr_vfs_lookup(
-                    handle,
-                    LAYR_VFS_LINES_DIR_INO,
-                    b"main".as_ptr() as *const c_char,
-                    4,
-                    &mut main_root
-                ),
-                0
-            );
+            assert_eq!(layr_vfs_lookup(handle, LAYR_VFS_LINES_DIR_INO, b"main".as_ptr() as *const c_char, 4, &mut main_root), 0);
 
             let mut feat_root = LayrVfsAttr::default();
             assert_eq!(
-                layr_vfs_lookup(
-                    handle,
-                    LAYR_VFS_LINES_DIR_INO,
-                    b"feature".as_ptr() as *const c_char,
-                    7,
-                    &mut feat_root
-                ),
+                layr_vfs_lookup(handle, LAYR_VFS_LINES_DIR_INO, b"feature".as_ptr() as *const c_char, 7, &mut feat_root),
                 0
             );
 
             let mut run_root = LayrVfsAttr::default();
-            assert_eq!(
-                layr_vfs_lookup(
-                    handle,
-                    LAYR_VFS_RUNS_DIR_INO,
-                    b"run-1".as_ptr() as *const c_char,
-                    5,
-                    &mut run_root
-                ),
-                0
-            );
+            assert_eq!(layr_vfs_lookup(handle, LAYR_VFS_RUNS_DIR_INO, b"run-1".as_ptr() as *const c_char, 5, &mut run_root), 0);
 
             // Read canonical Git file & encrypted private file via C ABI, verifying deterministic mtime <= baseline.
             let mut readme_attr = LayrVfsAttr::default();
-            assert_eq!(
-                layr_vfs_lookup(
-                    handle,
-                    main_root.ino,
-                    b"README.md".as_ptr() as *const c_char,
-                    9,
-                    &mut readme_attr
-                ),
-                0
-            );
+            assert_eq!(layr_vfs_lookup(handle, main_root.ino, b"README.md".as_ptr() as *const c_char, 9, &mut readme_attr), 0);
             assert!(readme_attr.mtime_sec <= baseline);
             let mut buf = [0u8; 64];
             let mut nread = 0usize;
-            assert_eq!(
-                layr_vfs_read(handle, readme_attr.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread),
-                0
-            );
+            assert_eq!(layr_vfs_read(handle, readme_attr.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread), 0);
             assert_eq!(&buf[..nread], b"hello layr fskit\n");
 
             let mut secret_attr = LayrVfsAttr::default();
-            assert_eq!(
-                layr_vfs_lookup(
-                    handle,
-                    run_root.ino,
-                    b".env.secret".as_ptr() as *const c_char,
-                    11,
-                    &mut secret_attr
-                ),
-                0
-            );
+            assert_eq!(layr_vfs_lookup(handle, run_root.ino, b".env.secret".as_ptr() as *const c_char, 11, &mut secret_attr), 0);
             assert!(secret_attr.mtime_sec <= baseline);
-            assert_eq!(
-                layr_vfs_read(handle, secret_attr.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread),
-                0
-            );
+            assert_eq!(layr_vfs_read(handle, secret_attr.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread), 0);
             assert_eq!(&buf[..nread], b"SECRET_TOKEN=xyz\n");
 
             // 4. Create, write, read, setattr, mkdir, symlink, readlink, rename.
             let mut created = LayrVfsAttr::default();
-            assert_eq!(
-                layr_vfs_create(
-                    handle,
-                    main_root.ino,
-                    b"notes.txt".as_ptr() as *const c_char,
-                    9,
-                    0o644,
-                    &mut created
-                ),
-                0
-            );
+            assert_eq!(layr_vfs_create(handle, main_root.ino, b"notes.txt".as_ptr() as *const c_char, 9, 0o644, &mut created), 0);
             assert!(created.mtime_sec > baseline);
             let payload = b"first draft of notes";
             let mut nwritten = 0usize;
-            assert_eq!(
-                layr_vfs_write(
-                    handle,
-                    created.ino,
-                    0,
-                    payload.as_ptr(),
-                    payload.len(),
-                    &mut nwritten
-                ),
-                0
-            );
+            assert_eq!(layr_vfs_write(handle, created.ino, 0, payload.as_ptr(), payload.len(), &mut nwritten), 0);
             assert_eq!(nwritten, payload.len());
-            assert_eq!(
-                layr_vfs_read(handle, created.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread),
-                0
-            );
+            assert_eq!(layr_vfs_read(handle, created.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread), 0);
             assert_eq!(&buf[..nread], payload);
 
             // Setattr: chmod + truncate to 5 bytes
@@ -1003,10 +1178,7 @@ mod tests {
             assert_eq!(layr_vfs_setattr(handle, created.ino, &set_req, &mut updated), 0);
             assert_eq!(updated.mode, 0o600);
             assert_eq!(updated.size, 5);
-            assert_eq!(
-                layr_vfs_read(handle, created.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread),
-                0
-            );
+            assert_eq!(layr_vfs_read(handle, created.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread), 0);
             assert_eq!(&buf[..nread], b"first");
 
             // Symlink & readlink
@@ -1026,10 +1198,7 @@ mod tests {
             assert_eq!(sym_attr.file_type, LAYR_VFS_TYPE_SYMLINK);
             let mut link_buf = [0 as c_char; 64];
             let mut link_len = 0usize;
-            assert_eq!(
-                layr_vfs_readlink(handle, sym_attr.ino, link_buf.as_mut_ptr(), link_buf.len(), &mut link_len),
-                0
-            );
+            assert_eq!(layr_vfs_readlink(handle, sym_attr.ino, link_buf.as_mut_ptr(), link_buf.len(), &mut link_len), 0);
             let link_bytes: Vec<u8> = link_buf[..link_len].iter().map(|&c| c as u8).collect();
             assert_eq!(link_bytes, b"notes.txt");
 
@@ -1085,37 +1254,15 @@ mod tests {
                 0
             );
             let mut mlink_attr = LayrVfsAttr::default();
-            assert_eq!(
-                layr_vfs_lookup(
-                    handle,
-                    main_root.ino,
-                    b"target".as_ptr() as *const c_char,
-                    6,
-                    &mut mlink_attr
-                ),
-                0
-            );
+            assert_eq!(layr_vfs_lookup(handle, main_root.ino, b"target".as_ptr() as *const c_char, 6, &mut mlink_attr), 0);
             assert_eq!(mlink_attr.file_type, LAYR_VFS_TYPE_SYMLINK);
-            assert_eq!(
-                layr_vfs_readlink(handle, mlink_attr.ino, link_buf.as_mut_ptr(), link_buf.len(), &mut link_len),
-                0
-            );
+            assert_eq!(layr_vfs_readlink(handle, mlink_attr.ino, link_buf.as_mut_ptr(), link_buf.len(), &mut link_len), 0);
             let mlink_bytes: Vec<u8> = link_buf[..link_len].iter().map(|&c| c as u8).collect();
             assert_eq!(mlink_bytes, b"/tmp/native-target");
 
             // 5. Multi-page readdir + concurrent unlink (120 files, page size 13) + rmdir!
             let mut bulk_attr = LayrVfsAttr::default();
-            assert_eq!(
-                layr_vfs_mkdir(
-                    handle,
-                    main_root.ino,
-                    b"bulk".as_ptr() as *const c_char,
-                    4,
-                    0o755,
-                    &mut bulk_attr
-                ),
-                0
-            );
+            assert_eq!(layr_vfs_mkdir(handle, main_root.ino, b"bulk".as_ptr() as *const c_char, 4, 0o755, &mut bulk_attr), 0);
             assert_eq!(bulk_attr.nlink, 1);
             for i in 0..120usize {
                 let fname = format!("item_{i:03}.txt");
@@ -1139,21 +1286,21 @@ mod tests {
                 let mut count = 0usize;
                 let mut eof = 0u8;
                 assert_eq!(
-                    layr_vfs_readdir_v2(handle, bulk_attr.ino, cookie, page_buf.as_mut_ptr(), page_buf.len(), &mut count, &mut eof),
+                    layr_vfs_readdir_v2(
+                        handle,
+                        bulk_attr.ino,
+                        cookie,
+                        page_buf.as_mut_ptr(),
+                        page_buf.len(),
+                        &mut count,
+                        &mut eof
+                    ),
                     0
                 );
                 for entry in &page_buf[..count] {
                     let n = entry_name(entry);
                     assert!(deleted.insert(n.clone()), "duplicate dir entry {n}");
-                    assert_eq!(
-                        layr_vfs_unlink(
-                            handle,
-                            bulk_attr.ino,
-                            n.as_ptr() as *const c_char,
-                            n.len()
-                        ),
-                        0
-                    );
+                    assert_eq!(layr_vfs_unlink(handle, bulk_attr.ino, n.as_ptr() as *const c_char, n.len()), 0);
                     cookie = entry.cookie;
                 }
                 if eof != 0 {
@@ -1161,7 +1308,15 @@ mod tests {
                     let mut confirm_count = 99usize;
                     let mut confirm_eof = 0u8;
                     assert_eq!(
-                        layr_vfs_readdir_v2(handle, bulk_attr.ino, cookie, page_buf.as_mut_ptr(), page_buf.len(), &mut confirm_count, &mut confirm_eof),
+                        layr_vfs_readdir_v2(
+                            handle,
+                            bulk_attr.ino,
+                            cookie,
+                            page_buf.as_mut_ptr(),
+                            page_buf.len(),
+                            &mut confirm_count,
+                            &mut confirm_eof
+                        ),
                         0
                     );
                     assert_eq!(confirm_count, 0);
@@ -1176,158 +1331,71 @@ mod tests {
             let mut dummy_eof = 0u8;
             for bad in [5, u64::MAX] {
                 assert_eq!(
-                    layr_vfs_readdir_v2(handle, bulk_attr.ino, bad, page_buf.as_mut_ptr(), page_buf.len(), &mut dummy_cnt, &mut dummy_eof),
+                    layr_vfs_readdir_v2(
+                        handle,
+                        bulk_attr.ino,
+                        bad,
+                        page_buf.as_mut_ptr(),
+                        page_buf.len(),
+                        &mut dummy_cnt,
+                        &mut dummy_eof
+                    ),
                     -libc::EINVAL
                 );
             }
 
             // Now rmdir("bulk") must succeed cleanly (zero skipped entries!).
-            assert_eq!(
-                layr_vfs_rmdir(handle, main_root.ino, b"bulk".as_ptr() as *const c_char, 4),
-                0
-            );
+            assert_eq!(layr_vfs_rmdir(handle, main_root.ino, b"bulk".as_ptr() as *const c_char, 4), 0);
 
             // 6. 1-ms checkpoint & rollback across destructive mutations.
             let mut cp_epoch = 0u64;
+            assert_eq!(layr_vfs_checkpoint(handle, cstr("main").as_ptr(), cstr("before-rm").as_ptr(), &mut cp_epoch), 0);
+            assert_eq!(layr_vfs_unlink(handle, main_root.ino, b"notes.txt".as_ptr() as *const c_char, 9), 0);
+            assert_eq!(layr_vfs_unlink(handle, main_root.ino, b"README.md".as_ptr() as *const c_char, 9), 0);
             assert_eq!(
-                layr_vfs_checkpoint(
-                    handle,
-                    cstr("main").as_ptr(),
-                    cstr("before-rm").as_ptr(),
-                    &mut cp_epoch
-                ),
-                0
-            );
-            assert_eq!(
-                layr_vfs_unlink(handle, main_root.ino, b"notes.txt".as_ptr() as *const c_char, 9),
-                0
-            );
-            assert_eq!(
-                layr_vfs_unlink(handle, main_root.ino, b"README.md".as_ptr() as *const c_char, 9),
-                0
-            );
-            assert_eq!(
-                layr_vfs_lookup(
-                    handle,
-                    main_root.ino,
-                    b"notes.txt".as_ptr() as *const c_char,
-                    9,
-                    &mut created
-                ),
+                layr_vfs_lookup(handle, main_root.ino, b"notes.txt".as_ptr() as *const c_char, 9, &mut created),
                 -libc::ENOENT
             );
 
             assert_eq!(layr_vfs_rollback(handle, cstr("main").as_ptr(), cp_epoch), 0);
-            assert_eq!(
-                layr_vfs_lookup(
-                    handle,
-                    main_root.ino,
-                    b"notes.txt".as_ptr() as *const c_char,
-                    9,
-                    &mut created
-                ),
-                0
-            );
-            assert_eq!(
-                layr_vfs_read(handle, created.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread),
-                0
-            );
+            assert_eq!(layr_vfs_lookup(handle, main_root.ino, b"notes.txt".as_ptr() as *const c_char, 9, &mut created), 0);
+            assert_eq!(layr_vfs_read(handle, created.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread), 0);
             assert_eq!(&buf[..nread], b"first");
 
             // 7. CoW fork_line (`main` -> `forked`) and verify isolation!
             let fork_dir = root.join("line-forked");
-            assert_eq!(
-                layr_vfs_fork_line(
-                    handle,
-                    cstr("main").as_ptr(),
-                    cstr("forked").as_ptr(),
-                    cpath(&fork_dir).as_ptr()
-                ),
-                0
-            );
+            assert_eq!(layr_vfs_fork_line(handle, cstr("main").as_ptr(), cstr("forked").as_ptr(), cpath(&fork_dir).as_ptr()), 0);
             let mut fork_root = LayrVfsAttr::default();
             assert_eq!(
-                layr_vfs_lookup(
-                    handle,
-                    LAYR_VFS_LINES_DIR_INO,
-                    b"forked".as_ptr() as *const c_char,
-                    6,
-                    &mut fork_root
-                ),
+                layr_vfs_lookup(handle, LAYR_VFS_LINES_DIR_INO, b"forked".as_ptr() as *const c_char, 6, &mut fork_root),
                 0
             );
             let mut fork_notes = LayrVfsAttr::default();
-            assert_eq!(
-                layr_vfs_lookup(
-                    handle,
-                    fork_root.ino,
-                    b"notes.txt".as_ptr() as *const c_char,
-                    9,
-                    &mut fork_notes
-                ),
-                0
-            );
-            assert_eq!(
-                layr_vfs_read(handle, fork_notes.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread),
-                0
-            );
+            assert_eq!(layr_vfs_lookup(handle, fork_root.ino, b"notes.txt".as_ptr() as *const c_char, 9, &mut fork_notes), 0);
+            assert_eq!(layr_vfs_read(handle, fork_notes.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread), 0);
             assert_eq!(&buf[..nread], b"first");
             // Mutate forked copy; source `main/notes.txt` stays untouched.
-            assert_eq!(
-                layr_vfs_write(handle, fork_notes.ino, 0, b"FORKED!".as_ptr(), 7, &mut nwritten),
-                0
-            );
-            assert_eq!(
-                layr_vfs_read(handle, created.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread),
-                0
-            );
+            assert_eq!(layr_vfs_write(handle, fork_notes.ino, 0, b"FORKED!".as_ptr(), 7, &mut nwritten), 0);
+            assert_eq!(layr_vfs_read(handle, created.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread), 0);
             assert_eq!(&buf[..nread], b"first");
 
             // 8. Reclaim with nlookup > 1 on open-unlinked file!
             let mut open_attr = LayrVfsAttr::default();
             assert_eq!(
-                layr_vfs_create(
-                    handle,
-                    feat_root.ino,
-                    b"open.bin".as_ptr() as *const c_char,
-                    8,
-                    0o644,
-                    &mut open_attr
-                ),
+                layr_vfs_create(handle, feat_root.ino, b"open.bin".as_ptr() as *const c_char, 8, 0o644, &mut open_attr),
                 0
             ); // nlookup = 1
             let mut open_attr2 = LayrVfsAttr::default();
-            assert_eq!(
-                layr_vfs_lookup(
-                    handle,
-                    feat_root.ino,
-                    b"open.bin".as_ptr() as *const c_char,
-                    8,
-                    &mut open_attr2
-                ),
-                0
-            ); // nlookup = 2
+            assert_eq!(layr_vfs_lookup(handle, feat_root.ino, b"open.bin".as_ptr() as *const c_char, 8, &mut open_attr2), 0); // nlookup = 2
             assert_eq!(open_attr.ino, open_attr2.ino);
-            assert_eq!(
-                layr_vfs_write(handle, open_attr.ino, 0, b"alive".as_ptr(), 5, &mut nwritten),
-                0
-            );
-            assert_eq!(
-                layr_vfs_unlink(handle, feat_root.ino, b"open.bin".as_ptr() as *const c_char, 8),
-                0
-            );
+            assert_eq!(layr_vfs_write(handle, open_attr.ino, 0, b"alive".as_ptr(), 5, &mut nwritten), 0);
+            assert_eq!(layr_vfs_unlink(handle, feat_root.ino, b"open.bin".as_ptr() as *const c_char, 8), 0);
             // Still readable while nlookup == 2
-            assert_eq!(
-                layr_vfs_read(handle, open_attr.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread),
-                0
-            );
+            assert_eq!(layr_vfs_read(handle, open_attr.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread), 0);
             assert_eq!(&buf[..nread], b"alive");
             // Partial reclaim(1) -> nlookup drops 2 -> 1 -> STILL alive!
             assert_eq!(layr_vfs_reclaim(handle, open_attr.ino, 1), 0);
-            assert_eq!(
-                layr_vfs_read(handle, open_attr.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread),
-                0
-            );
+            assert_eq!(layr_vfs_read(handle, open_attr.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread), 0);
             assert_eq!(&buf[..nread], b"alive");
             // Final reclaim(1) -> nlookup drops 1 -> 0 -> freed!
             assert_eq!(layr_vfs_reclaim(handle, open_attr.ino, 1), 0);
@@ -1451,22 +1519,12 @@ mod tests {
         std::fs::create_dir_all(&project_dir).unwrap();
 
         unsafe {
-            let handle = layr_vfs_project_open(
-                cpath(&objects_dir).as_ptr(),
-                cpath(&project_dir).as_ptr(),
-                1_700_000_000,
-            );
+            let handle = layr_vfs_project_open(cpath(&objects_dir).as_ptr(), cpath(&project_dir).as_ptr(), 1_700_000_000);
             assert!(!handle.is_null());
 
             // Bad JSON & unknown layer kind -> -EINVAL
             assert_eq!(
-                layr_vfs_add_line(
-                    handle,
-                    cstr("bad").as_ptr(),
-                    cpath(&root.join("bad")).as_ptr(),
-                    cstr("{not json").as_ptr(),
-                    0
-                ),
+                layr_vfs_add_line(handle, cstr("bad").as_ptr(), cpath(&root.join("bad")).as_ptr(), cstr("{not json").as_ptr(), 0),
                 -libc::EINVAL
             );
             assert_eq!(
@@ -1482,26 +1540,11 @@ mod tests {
 
             // Valid empty line
             assert_eq!(
-                layr_vfs_add_line(
-                    handle,
-                    cstr("dev").as_ptr(),
-                    cpath(&root.join("dev")).as_ptr(),
-                    std::ptr::null(),
-                    0
-                ),
+                layr_vfs_add_line(handle, cstr("dev").as_ptr(), cpath(&root.join("dev")).as_ptr(), std::ptr::null(), 0),
                 0
             );
             let mut dev_root = LayrVfsAttr::default();
-            assert_eq!(
-                layr_vfs_lookup(
-                    handle,
-                    LAYR_VFS_LINES_DIR_INO,
-                    b"dev".as_ptr() as *const c_char,
-                    3,
-                    &mut dev_root
-                ),
-                0
-            );
+            assert_eq!(layr_vfs_lookup(handle, LAYR_VFS_LINES_DIR_INO, b"dev".as_ptr() as *const c_char, 3, &mut dev_root), 0);
 
             // Create 10 files so a 64-entry readdir hits eof=1 on call 1.
             for i in 0..10usize {
@@ -1529,7 +1572,10 @@ mod tests {
             // Simulate FSKit packer filling after 4 entries: resume at the 4th entry's cookie.
             let mut cnt2 = 0usize;
             let mut eof2 = 0u8;
-            assert_eq!(layr_vfs_readdir_v2(handle, dev_root.ino, buf[3].cookie, buf.as_mut_ptr(), buf.len(), &mut cnt2, &mut eof2), 0);
+            assert_eq!(
+                layr_vfs_readdir_v2(handle, dev_root.ino, buf[3].cookie, buf.as_mut_ptr(), buf.len(), &mut cnt2, &mut eof2),
+                0
+            );
             assert_eq!(cnt2, 6);
             assert_eq!(eof2, 1);
             assert_eq!(entry_name(&buf[0]), first[4]);
@@ -1551,10 +1597,7 @@ mod tests {
             );
             let mut tiny = [0 as c_char; 4];
             let mut need = 0usize;
-            assert_eq!(
-                layr_vfs_readlink(handle, sym.ino, tiny.as_mut_ptr(), tiny.len(), &mut need),
-                -libc::ERANGE
-            );
+            assert_eq!(layr_vfs_readlink(handle, sym.ino, tiny.as_mut_ptr(), tiny.len(), &mut need), -libc::ERANGE);
             assert_eq!(need, target.len());
 
             // Unsupported rename flag -> -ENOTSUP; invalid UTF-8 name -> -EINVAL.
@@ -1573,33 +1616,17 @@ mod tests {
             );
             let bad_utf8: [u8; 2] = [0xFF, 0xFE];
             assert_eq!(
-                layr_vfs_lookup(
-                    handle,
-                    dev_root.ino,
-                    bad_utf8.as_ptr() as *const c_char,
-                    bad_utf8.len(),
-                    &mut sym
-                ),
+                layr_vfs_lookup(handle, dev_root.ino, bad_utf8.as_ptr() as *const c_char, bad_utf8.len(), &mut sym),
                 -libc::EINVAL
             );
 
             // Missing line for managed_link / checkpoint / rollback -> -ENOENT.
             assert_eq!(
-                layr_vfs_set_managed_link(
-                    handle,
-                    cstr("missing").as_ptr(),
-                    cstr("target").as_ptr(),
-                    cstr("/tmp").as_ptr()
-                ),
+                layr_vfs_set_managed_link(handle, cstr("missing").as_ptr(), cstr("target").as_ptr(), cstr("/tmp").as_ptr()),
                 -libc::ENOENT
             );
             assert_eq!(
-                layr_vfs_checkpoint(
-                    handle,
-                    cstr("missing").as_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null_mut()
-                ),
+                layr_vfs_checkpoint(handle, cstr("missing").as_ptr(), std::ptr::null(), std::ptr::null_mut()),
                 -libc::ENOENT
             );
             assert_eq!(layr_vfs_rollback(handle, cstr("missing").as_ptr(), 1), -libc::ENOENT);
@@ -1620,9 +1647,7 @@ mod tests {
         use std::os::unix::net::UnixStream;
 
         let mut stream = UnixStream::connect(sock_path).expect("connect to control socket");
-        let payload = body
-            .map(|v| serde_json::to_vec(v).unwrap())
-            .unwrap_or_default();
+        let payload = body.map(|v| serde_json::to_vec(v).unwrap()).unwrap_or_default();
         let req = format!(
             "{method} {target} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             payload.len()
@@ -1635,20 +1660,11 @@ mod tests {
 
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).unwrap();
-        let sep = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .expect("HTTP response header separator");
+        let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("HTTP response header separator");
         let header_str = std::str::from_utf8(&raw[..sep]).unwrap();
         let status_line = header_str.lines().next().unwrap();
-        let status: u16 = status_line
-            .split_whitespace()
-            .nth(1)
-            .unwrap()
-            .parse()
-            .unwrap();
-        let json_body: serde_json::Value =
-            serde_json::from_slice(&raw[sep + 4..]).expect("JSON response body");
+        let status: u16 = status_line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let json_body: serde_json::Value = serde_json::from_slice(&raw[sep + 4..]).expect("JSON response body");
         (status, json_body)
     }
 
@@ -1664,30 +1680,18 @@ mod tests {
 
         // Populate two Git trees (v1 and v2) in ObjectPool for add-line and switch-base tests.
         let pool = ObjectPool::open(&objects_dir).unwrap();
-        let blob_v1 = pool
-            .put_git_object(GitObjKind::Blob, b"hello v1\n")
-            .unwrap();
+        let blob_v1 = pool.put_git_object(GitObjKind::Blob, b"hello v1\n").unwrap();
         let tree_v1 = pool
             .put_git_object(
                 GitObjKind::Tree,
-                &encode_git_tree(&[GitTreeEntry {
-                    mode: 0o100644,
-                    name: "app.txt".into(),
-                    oid: blob_v1,
-                }]),
+                &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "app.txt".into(), oid: blob_v1 }]),
             )
             .unwrap();
-        let blob_v2 = pool
-            .put_git_object(GitObjKind::Blob, b"hello v2 switched\n")
-            .unwrap();
+        let blob_v2 = pool.put_git_object(GitObjKind::Blob, b"hello v2 switched\n").unwrap();
         let tree_v2 = pool
             .put_git_object(
                 GitObjKind::Tree,
-                &encode_git_tree(&[GitTreeEntry {
-                    mode: 0o100644,
-                    name: "app.txt".into(),
-                    oid: blob_v2,
-                }]),
+                &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "app.txt".into(), oid: blob_v2 }]),
             )
             .unwrap();
 
@@ -1713,11 +1717,7 @@ mod tests {
         let run_dir = root.join("run-ci");
 
         unsafe {
-            let handle = layr_vfs_project_open(
-                cpath(&objects_dir).as_ptr(),
-                cpath(&project_dir).as_ptr(),
-                baseline,
-            );
+            let handle = layr_vfs_project_open(cpath(&objects_dir).as_ptr(), cpath(&project_dir).as_ptr(), baseline);
             assert!(!handle.is_null());
 
             // Start control server at default <project_dir>/layrfs2.sock (NULL sock_path).
@@ -1770,54 +1770,21 @@ mod tests {
 
             // Verify live VFS sees /lines/main/app.txt and managed link `target`.
             let mut main_root = LayrVfsAttr::default();
-            assert_eq!(
-                layr_vfs_lookup(
-                    handle,
-                    LAYR_VFS_LINES_DIR_INO,
-                    b"main".as_ptr() as *const c_char,
-                    4,
-                    &mut main_root
-                ),
-                0
-            );
+            assert_eq!(layr_vfs_lookup(handle, LAYR_VFS_LINES_DIR_INO, b"main".as_ptr() as *const c_char, 4, &mut main_root), 0);
             let mut app_attr = LayrVfsAttr::default();
-            assert_eq!(
-                layr_vfs_lookup(
-                    handle,
-                    main_root.ino,
-                    b"app.txt".as_ptr() as *const c_char,
-                    7,
-                    &mut app_attr
-                ),
-                0
-            );
+            assert_eq!(layr_vfs_lookup(handle, main_root.ino, b"app.txt".as_ptr() as *const c_char, 7, &mut app_attr), 0);
             let mut buf = [0u8; 64];
             let mut nread = 0usize;
-            assert_eq!(
-                layr_vfs_read(handle, app_attr.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread),
-                0
-            );
+            assert_eq!(layr_vfs_read(handle, app_attr.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread), 0);
             assert_eq!(&buf[..nread], b"hello v1\n");
 
             let mut mlink = LayrVfsAttr::default();
-            assert_eq!(
-                layr_vfs_lookup(
-                    handle,
-                    main_root.ino,
-                    b"target".as_ptr() as *const c_char,
-                    6,
-                    &mut mlink
-                ),
-                0
-            );
+            assert_eq!(layr_vfs_lookup(handle, main_root.ino, b"target".as_ptr() as *const c_char, 6, &mut mlink), 0);
             assert_eq!(mlink.file_type, LAYR_VFS_TYPE_SYMLINK);
 
             // Mutate app.txt via C ABI, then checkpoint over Unix socket!
             let mut nwritten = 0usize;
-            assert_eq!(
-                layr_vfs_write(handle, app_attr.ino, 0, b"saved-v1\n".as_ptr(), 9, &mut nwritten),
-                0
-            );
+            assert_eq!(layr_vfs_write(handle, app_attr.ino, 0, b"saved-v1\n".as_ptr(), 9, &mut nwritten), 0);
             let (st, ckpt) = unix_http_request(
                 &sock_path,
                 "POST",
@@ -1831,33 +1798,14 @@ mod tests {
             let cp_epoch = ckpt["epoch"].as_u64().expect("epoch u64");
 
             // Overwrite app.txt destructively, then rollback via HTTP (with omitted epoch -> latest frozen).
-            assert_eq!(
-                layr_vfs_write(handle, app_attr.ino, 0, b"CORRUPT!!\n".as_ptr(), 10, &mut nwritten),
-                0
-            );
-            let (st, rb) = unix_http_request(
-                &sock_path,
-                "POST",
-                "/_host/rollback",
-                Some(&serde_json::json!({ "line_name": "main" })),
-            );
+            assert_eq!(layr_vfs_write(handle, app_attr.ino, 0, b"CORRUPT!!\n".as_ptr(), 10, &mut nwritten), 0);
+            let (st, rb) =
+                unix_http_request(&sock_path, "POST", "/_host/rollback", Some(&serde_json::json!({ "line_name": "main" })));
             assert_eq!(st, 200, "rollback failed: {rb}");
             assert_eq!(rb["epoch"].as_u64(), Some(cp_epoch));
 
-            assert_eq!(
-                layr_vfs_lookup(
-                    handle,
-                    main_root.ino,
-                    b"app.txt".as_ptr() as *const c_char,
-                    7,
-                    &mut app_attr
-                ),
-                0
-            );
-            assert_eq!(
-                layr_vfs_read(handle, app_attr.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread),
-                0
-            );
+            assert_eq!(layr_vfs_lookup(handle, main_root.ino, b"app.txt".as_ptr() as *const c_char, 7, &mut app_attr), 0);
+            assert_eq!(layr_vfs_read(handle, app_attr.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread), 0);
             assert_eq!(&buf[..nread], b"saved-v1\n");
 
             // 3. POST /_host/fork-line -> edit app.txt in fork -> verify GET /_host/who-else.
@@ -1874,34 +1822,12 @@ mod tests {
             assert_eq!(st, 200, "fork-line failed: {forked}");
 
             let mut feat_root = LayrVfsAttr::default();
-            assert_eq!(
-                layr_vfs_lookup(
-                    handle,
-                    LAYR_VFS_LINES_DIR_INO,
-                    b"feat".as_ptr() as *const c_char,
-                    4,
-                    &mut feat_root
-                ),
-                0
-            );
+            assert_eq!(layr_vfs_lookup(handle, LAYR_VFS_LINES_DIR_INO, b"feat".as_ptr() as *const c_char, 4, &mut feat_root), 0);
             let mut feat_app = LayrVfsAttr::default();
-            assert_eq!(
-                layr_vfs_lookup(
-                    handle,
-                    feat_root.ino,
-                    b"app.txt".as_ptr() as *const c_char,
-                    7,
-                    &mut feat_app
-                ),
-                0
-            );
-            assert_eq!(
-                layr_vfs_write(handle, feat_app.ino, 0, b"feat-mod\n".as_ptr(), 9, &mut nwritten),
-                0
-            );
+            assert_eq!(layr_vfs_lookup(handle, feat_root.ino, b"app.txt".as_ptr() as *const c_char, 7, &mut feat_app), 0);
+            assert_eq!(layr_vfs_write(handle, feat_app.ino, 0, b"feat-mod\n".as_ptr(), 9, &mut nwritten), 0);
 
-            let (st, who) =
-                unix_http_request(&sock_path, "GET", "/_host/who-else?path=app.txt", None);
+            let (st, who) = unix_http_request(&sock_path, "GET", "/_host/who-else?path=app.txt", None);
             assert_eq!(st, 200, "who-else failed: {who}");
             assert_eq!(who["write_dirty_tracking"], true);
             assert_eq!(who["tracks_writable_opens"], false);
@@ -1921,38 +1847,14 @@ mod tests {
             }
 
             // 4. GET /_host/fsmonitor (initial + incremental after creating a new file).
-            let (st, fsm1) = unix_http_request(
-                &sock_path,
-                "GET",
-                "/_host/fsmonitor?line=main&token=0",
-                None,
-            );
+            let (st, fsm1) = unix_http_request(&sock_path, "GET", "/_host/fsmonitor?line=main&token=0", None);
             assert_eq!(st, 200, "fsmonitor failed: {fsm1}");
             let tok1 = fsm1["token"].as_str().unwrap().to_string();
-            assert!(fsm1["paths"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|v| v == "app.txt"));
+            assert!(fsm1["paths"].as_array().unwrap().iter().any(|v| v == "app.txt"));
 
             let mut new_file = LayrVfsAttr::default();
-            assert_eq!(
-                layr_vfs_create(
-                    handle,
-                    main_root.ino,
-                    b"added.rs".as_ptr() as *const c_char,
-                    8,
-                    0o644,
-                    &mut new_file
-                ),
-                0
-            );
-            let (st, fsm2) = unix_http_request(
-                &sock_path,
-                "GET",
-                &format!("/_host/fsmonitor?line=main&token={tok1}"),
-                None,
-            );
+            assert_eq!(layr_vfs_create(handle, main_root.ino, b"added.rs".as_ptr() as *const c_char, 8, 0o644, &mut new_file), 0);
+            let (st, fsm2) = unix_http_request(&sock_path, "GET", &format!("/_host/fsmonitor?line=main&token={tok1}"), None);
             assert_eq!(st, 200, "fsmonitor incremental failed: {fsm2}");
             assert_eq!(fsm2["paths"], serde_json::json!(["added.rs"]));
 
@@ -1969,36 +1871,16 @@ mod tests {
                 })),
             );
             assert_eq!(st, 200, "switch-base failed: {sw}");
-            assert_eq!(
-                layr_vfs_lookup(
-                    handle,
-                    main_root.ino,
-                    b"app.txt".as_ptr() as *const c_char,
-                    7,
-                    &mut app_attr
-                ),
-                0
-            );
-            assert_eq!(
-                layr_vfs_read(handle, app_attr.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread),
-                0
-            );
+            assert_eq!(layr_vfs_lookup(handle, main_root.ino, b"app.txt".as_ptr() as *const c_char, 7, &mut app_attr), 0);
+            assert_eq!(layr_vfs_read(handle, app_attr.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread), 0);
             assert_eq!(&buf[..nread], b"hello v2 switched\n");
 
             // 6. POST /_host/remove-run & POST /_host/remove-line.
-            let (st, rm_run) = unix_http_request(
-                &sock_path,
-                "POST",
-                "/_host/remove-run",
-                Some(&serde_json::json!({ "run_name": "ci-1" })),
-            );
+            let (st, rm_run) =
+                unix_http_request(&sock_path, "POST", "/_host/remove-run", Some(&serde_json::json!({ "run_name": "ci-1" })));
             assert_eq!(st, 200, "remove-run failed: {rm_run}");
-            let (st, rm_feat) = unix_http_request(
-                &sock_path,
-                "POST",
-                "/_host/remove-line",
-                Some(&serde_json::json!({ "line_name": "feat" })),
-            );
+            let (st, rm_feat) =
+                unix_http_request(&sock_path, "POST", "/_host/remove-line", Some(&serde_json::json!({ "line_name": "feat" })));
             assert_eq!(st, 200, "remove-line failed: {rm_feat}");
             let (st, health2) = unix_http_request(&sock_path, "GET", "/_host/health", None);
             assert_eq!(st, 200);
@@ -2010,10 +1892,7 @@ mod tests {
             assert!(!sock_path.exists(), "socket file must be removed on stop");
 
             // Also verify Drop / layr_vfs_project_close cleans up if still running.
-            assert_eq!(
-                layr_vfs_project_start_control(handle, cpath(&sock_path).as_ptr()),
-                0
-            );
+            assert_eq!(layr_vfs_project_start_control(handle, cpath(&sock_path).as_ptr()), 0);
             assert!(sock_path.exists());
             layr_vfs_project_close(handle);
             assert!(!sock_path.exists(), "socket file must be removed on close");
@@ -2056,7 +1935,10 @@ mod tests {
             let mut buf = [MaybeUninit::<u8>::uninit(); 32];
             let mut read_n = 0usize;
             let mut after_read = LayrVfsAttr::default();
-            assert_eq!(layr_vfs_read_v2(h, file_attr.ino, 0, buf.as_mut_ptr().cast(), buf.len(), &mut read_n, &mut after_read), 0);
+            assert_eq!(
+                layr_vfs_read_v2(h, file_attr.ino, 0, buf.as_mut_ptr().cast(), buf.len(), &mut read_n, &mut after_read),
+                0
+            );
             let read_slice = std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), read_n);
             assert_eq!((read_slice, after_read.size), (&b"hello v3"[..], 8));
 
@@ -2065,7 +1947,10 @@ mod tests {
             assert_eq!(layr_vfs_mkdir_v2(h, main_root.ino, c"sub".as_ptr(), 3, 0o755, &mut sub_attr, &mut sub_parent), 0);
             assert_eq!((sub_attr.file_type, sub_parent.ino), (LAYR_VFS_TYPE_DIRECTORY, main_root.ino));
             let (mut link_attr, mut link_parent) = (LayrVfsAttr::default(), LayrVfsAttr::default());
-            assert_eq!(layr_vfs_symlink_v2(h, main_root.ino, c"lnk".as_ptr(), 3, c"f.txt".as_ptr(), 5, &mut link_attr, &mut link_parent), 0);
+            assert_eq!(
+                layr_vfs_symlink_v2(h, main_root.ino, c"lnk".as_ptr(), 3, c"f.txt".as_ptr(), 5, &mut link_attr, &mut link_parent),
+                0
+            );
             assert_eq!((link_attr.file_type, link_parent.ino), (LAYR_VFS_TYPE_SYMLINK, main_root.ino));
 
             // readdir_v3 writing into uninitialized buffers (matches Swift withUnsafeTemporaryAllocation)
@@ -2074,9 +1959,14 @@ mod tests {
             let (mut count, mut eof) = (0usize, 0u8);
             assert_eq!(
                 layr_vfs_readdir_v3(
-                    h, main_root.ino, 0,
-                    entries.as_mut_ptr().cast(), attrs.as_mut_ptr().cast(),
-                    entries.len(), &mut count, &mut eof
+                    h,
+                    main_root.ino,
+                    0,
+                    entries.as_mut_ptr().cast(),
+                    attrs.as_mut_ptr().cast(),
+                    entries.len(),
+                    &mut count,
+                    &mut eof
                 ),
                 0
             );
@@ -2085,7 +1975,9 @@ mod tests {
             for i in 0..count {
                 let e = entries[i].assume_init();
                 let a = attrs[i].assume_init();
-                let name = std::str::from_utf8(std::slice::from_raw_parts(e.name.as_ptr().cast(), e.name_len as usize)).unwrap().to_owned();
+                let name = std::str::from_utf8(std::slice::from_raw_parts(e.name.as_ptr().cast(), e.name_len as usize))
+                    .unwrap()
+                    .to_owned();
                 assert_eq!(a.ino, e.ino);
                 found.insert(name, (e.file_type, a.size));
             }

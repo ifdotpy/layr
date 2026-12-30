@@ -1,16 +1,15 @@
 //! CLI handlers for `layr node ...` (Phase 1 EKS NodeDaemon CoW mounts, 32-byte job handoff,
 //! `PGDATA` block-CoW forks) and `layr cache save --erofs` / `save-ext4`.
 
-use crate::context::{mib, CliCtx};
-use anyhow::{bail, Result};
+use crate::context::{CliCtx, mib};
+use anyhow::{Result, bail};
 use layr_cache::PlatformKey;
-use layr_core::{now_unix, short_oid, Repo};
+use layr_core::{Repo, now_unix, short_oid};
 use layr_node::{
-    build_erofs_tree_to_pool, build_raw_ext4_tree_to_pool, compose_and_publish_image,
-    debug_freeze, debug_restore, node_freeze, node_health, node_mount, node_unmount,
-    run_memoized, run_node_daemon, run_snapshotter_server, DebugFreezeSpec,
-    FreezeRequest, ImageComposeSpec, MemoRunSpec, MountRequest,
-    SnapshotterConfig, DEFAULT_CACHE_CHUNK_SIZE, DEFAULT_IMAGE_CHUNK_SIZE,
+    DEFAULT_CACHE_CHUNK_SIZE, DEFAULT_IMAGE_CHUNK_SIZE, DebugFreezeSpec, FreezeRequest, ImageComposeSpec, MemoRunSpec,
+    MountRequest, SnapshotterConfig, build_erofs_tree_to_pool, build_raw_ext4_tree_to_pool, compose_and_publish_image,
+    debug_freeze, debug_restore, node_freeze, node_health, node_mount, node_unmount, run_memoized, run_node_daemon,
+    run_snapshotter_server,
 };
 use layr_objects::ObjectPool;
 use std::fs;
@@ -34,13 +33,26 @@ pub struct NodeMountArgs {
 }
 
 pub fn cmd_node_serve(ctx: &CliCtx, args: crate::cmd_surface::NodeServeArgs) -> Result<()> {
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
         .block_on(run_node_daemon(args.into_daemon_config(ctx.home.clone())?))
 }
 
 pub fn cmd_node_mount(ctx: &CliCtx, args: NodeMountArgs) -> Result<()> {
     let NodeMountArgs {
-        socket, workspace, cache_name, target_path, pod_id, remote, s3, tree_id, from_state, extra_lower, mode, skip_git_mtime_sync,
+        socket,
+        workspace,
+        cache_name,
+        target_path,
+        pod_id,
+        remote,
+        s3,
+        tree_id,
+        from_state,
+        extra_lower,
+        mode,
+        skip_git_mtime_sync,
     } = args;
     let project = ctx.project_for_workspace(workspace.as_deref())?;
     let (mut ancestors, mut head_oid) = (Vec::new(), None);
@@ -50,7 +62,12 @@ pub fn cmd_node_mount(ctx: &CliCtx, args: NodeMountArgs) -> Result<()> {
             if let Ok(out) = Command::new("git").arg("-C").arg(&c).args(["rev-list", "--max-count=512", "HEAD"]).output()
                 && out.status.success()
             {
-                ancestors = String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned).collect();
+                ancestors = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect();
                 head_oid = ancestors.first().cloned();
             }
             Some(c)
@@ -61,29 +78,63 @@ pub fn cmd_node_mount(ctx: &CliCtx, args: NodeMountArgs) -> Result<()> {
         bail!("image_mount_requires_new_daemon: upgrade layr-node or pass --tree-id for by-name image mounts");
     }
     let req = MountRequest {
-        project, pod_id, tree_id, cache_name: Some(cache_name.clone()), ancestors, from_state,
-        extra_lower_trees: extra_lower, remote_url: remote, s3_url: s3, mode,
+        project,
+        pod_id,
+        tree_id,
+        cache_name: Some(cache_name.clone()),
+        ancestors,
+        from_state,
+        extra_lower_trees: extra_lower,
+        remote_url: remote,
+        s3_url: s3,
+        mode,
         ..MountRequest::default()
     };
     let rep = node_mount(&socket, &req)?;
 
     // Link `<workspace>/<target_path>` -> `rep.merged_path` if workspace was provided.
     if let Some(ref ws) = canon_ws {
-        if !skip_git_mtime_sync && rep.baseline_mtime > 0 && let (Some(head), Some(warm)) = (&head_oid, &rep.commit_oid) {
+        if !skip_git_mtime_sync
+            && rep.baseline_mtime > 0
+            && let (Some(head), Some(warm)) = (&head_oid, &rep.commit_oid)
+        {
             let check = layr_cache::sync_workspace_source_mtimes_from_git(
-                ws, &target_path, None, warm, head, rep.baseline_mtime, None, |unbumpable, bumped_links| {
+                ws,
+                &target_path,
+                None,
+                warm,
+                head,
+                rep.baseline_mtime,
+                None,
+                |unbumpable, bumped_links| {
                     layr_cache::verify_unbumpable_dir(
-                        Path::new(&rep.merged_path), ws, &target_path, None, rep.baseline_mtime, None, unbumpable, bumped_links,
-                    ).map(|_| ())
+                        Path::new(&rep.merged_path),
+                        ws,
+                        &target_path,
+                        None,
+                        rep.baseline_mtime,
+                        None,
+                        unbumpable,
+                        bumped_links,
+                    )
+                    .map(|_| ())
                 },
             );
-            if let Err(e) = check { node_unmount(&socket, &req.pod_id)?; return Err(e); }
+            if let Err(e) = check {
+                node_unmount(&socket, &req.pod_id)?;
+                return Err(e);
+            }
         }
         let link_path = ws.join(&target_path);
-        if let Some(parent) = link_path.parent() { fs::create_dir_all(parent)?; }
+        if let Some(parent) = link_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         if let Ok(meta) = fs::symlink_metadata(&link_path) {
-            if meta.is_dir() { fs::remove_dir_all(&link_path)?; }
-            else { fs::remove_file(&link_path)?; }
+            if meta.is_dir() {
+                fs::remove_dir_all(&link_path)?;
+            } else {
+                fs::remove_file(&link_path)?;
+            }
         }
         #[cfg(unix)]
         std::os::unix::fs::symlink(&rep.merged_path, &link_path)?;
@@ -92,7 +143,12 @@ pub fn cmd_node_mount(ctx: &CliCtx, args: NodeMountArgs) -> Result<()> {
     ctx.emit_or(&rep, || {
         println!(
             "Mounted '{cache_name}' at {} (tree={}, bytes={}, shared_ro_hit={}, meta_chunks={}, mount_ms={})",
-            rep.merged_path, short_oid(&rep.tree_id), rep.total_bytes, rep.shared_ro_hit, rep.metadata_chunks_fetched, rep.mount_ms,
+            rep.merged_path,
+            short_oid(&rep.tree_id),
+            rep.total_bytes,
+            rep.shared_ro_hit,
+            rep.metadata_chunks_fetched,
+            rep.mount_ms,
         );
     })
 }
@@ -105,7 +161,12 @@ pub fn cmd_node_unmount(ctx: &CliCtx, socket: PathBuf, pod_id: String) -> Result
 pub fn cmd_node_freeze(ctx: &CliCtx, socket: PathBuf, pod_id: String, remote: Option<String>, push: bool) -> Result<()> {
     let project = ctx.project.clone().unwrap_or_else(|| "default".to_string());
     let rep = node_freeze(&socket, &FreezeRequest { project, pod_id, remote_url: remote, push_to_peer: push })?;
-    ctx.emit_or(&rep, || println!("Froze state {} ({} files, {} bytes, pushed_chunks={}, freeze_ms={})", rep.state_id, rep.files, rep.bytes, rep.chunks_pushed, rep.freeze_ms))
+    ctx.emit_or(&rep, || {
+        println!(
+            "Froze state {} ({} files, {} bytes, pushed_chunks={}, freeze_ms={})",
+            rep.state_id, rep.files, rep.bytes, rep.chunks_pushed, rep.freeze_ms
+        )
+    })
 }
 
 pub fn cmd_node_status(ctx: &CliCtx, socket: PathBuf) -> Result<()> {
@@ -120,13 +181,27 @@ pub fn cmd_node_status(ctx: &CliCtx, socket: PathBuf) -> Result<()> {
 }
 
 fn record_image_entry(
-    repo: &Repo, commit_oid: &str, cache_name: &str, plat: PlatformKey, format: &str, baseline_mtime: i64, rep: &layr_node::ErofsBuildReport,
+    repo: &Repo,
+    commit_oid: &str,
+    cache_name: &str,
+    plat: PlatformKey,
+    format: &str,
+    baseline_mtime: i64,
+    rep: &layr_node::ErofsBuildReport,
 ) -> Result<layr_cache::CacheEntryRecord> {
     let now = now_unix();
     let entry = layr_cache::CacheEntryRecord {
-        commit_oid: commit_oid.to_string(), cache_name: cache_name.to_string(),
-        os: plat.os, arch: plat.arch, toolchain: plat.toolchain, format: format.to_string(),
-        tree_id: rep.tree_id, baseline_mtime, bytes: rep.manifest.total_bytes, created_at: now, last_used_at: now,
+        commit_oid: commit_oid.to_string(),
+        cache_name: cache_name.to_string(),
+        os: plat.os,
+        arch: plat.arch,
+        toolchain: plat.toolchain,
+        format: format.to_string(),
+        tree_id: rep.tree_id,
+        baseline_mtime,
+        bytes: rep.manifest.total_bytes,
+        created_at: now,
+        last_used_at: now,
     };
     layr_cache::CacheManager::record_entry(repo, &entry)?;
     Ok(entry)
@@ -135,8 +210,14 @@ fn record_image_entry(
 /// Compile `dir` into an EROFS v1 chunked CAS tree and register it in `cache_entries`
 /// under `cache_name` (e.g. `target-erofs`).
 pub fn save_erofs_cache_entry(
-    repo: &Repo, commit_oid: &str, cache_name: &str, dir: &Path, plat: PlatformKey,
-    origin_root: Option<String>, chunk_size_kb: Option<usize>, quiet: bool,
+    repo: &Repo,
+    commit_oid: &str,
+    cache_name: &str,
+    dir: &Path,
+    plat: PlatformKey,
+    origin_root: Option<String>,
+    chunk_size_kb: Option<usize>,
+    quiet: bool,
 ) -> Result<layr_cache::CacheEntryRecord> {
     let baseline = now_unix().saturating_sub(2).max(1);
     let chunk_size = chunk_size_kb.map(|k| k * 1024).unwrap_or(DEFAULT_CACHE_CHUNK_SIZE);
@@ -145,7 +226,11 @@ pub fn save_erofs_cache_entry(
     if !quiet {
         println!(
             "Saved EROFS cache '{cache_name}' for {} ({} bytes, {} chunks, {} meta_chunks, tree {})",
-            short_oid(commit_oid), rep.manifest.total_bytes, rep.chunk_count, rep.manifest.metadata_chunks, short_oid(&rep.tree_id.to_hex()),
+            short_oid(commit_oid),
+            rep.manifest.total_bytes,
+            rep.chunk_count,
+            rep.manifest.metadata_chunks,
+            short_oid(&rep.tree_id.to_hex()),
         );
     }
     Ok(entry)
@@ -157,7 +242,15 @@ pub fn cmd_cache_save_ext4(ctx: &CliCtx, cache_name: String, image_path: PathBuf
     let (repo, commit_oid) = crate::cmd_collab::open_external_workspace(ctx, &workspace)?;
     let baseline = now_unix().saturating_sub(2).max(1);
     let rep = build_raw_ext4_tree_to_pool(&image_path, baseline, DEFAULT_IMAGE_CHUNK_SIZE, &repo.pool)?;
-    record_image_entry(&repo, &commit_oid, &cache_name, PlatformKey::for_adapter("noop"), layr_core::db::CACHE_FORMAT_EXT4, baseline, &rep)?;
+    record_image_entry(
+        &repo,
+        &commit_oid,
+        &cache_name,
+        PlatformKey::for_adapter("noop"),
+        layr_core::db::CACHE_FORMAT_EXT4,
+        baseline,
+        &rep,
+    )?;
     ctx.emit_or(&serde_json::json!({ "cache": cache_name, "commit": commit_oid, "bytes": rep.manifest.total_bytes, "chunks": rep.chunk_count, "tree": rep.tree_id.to_hex() }), || {
         println!("Saved ext4 CoW image '{cache_name}' for {} ({} bytes, {} chunks, tree {})", short_oid(&commit_oid), rep.manifest.total_bytes, rep.chunk_count, short_oid(&rep.tree_id.to_hex()));
     })
@@ -167,23 +260,44 @@ pub fn cmd_image_compose(ctx: &CliCtx, layers: Vec<PathBuf>, img: crate::cmd_sur
     let project = ctx.project.clone().unwrap_or_else(|| "images".to_string());
     let pool = ObjectPool::open(ctx.home.join("objects"))?;
     let spec = ImageComposeSpec {
-        layers, project, arch: img.oci.arch, os: img.oci.os, entrypoint: img.oci.entrypoint,
-        cmd: img.oci.cmd, env: img.oci.env, workdir: img.oci.workdir, user: img.oci.user,
-        peer_url: img.remote, s3_url: img.s3, oci_ref: img.push_oci, oci_auth_token: img.oci.oci_token,
+        layers,
+        project,
+        arch: img.oci.arch,
+        os: img.oci.os,
+        entrypoint: img.oci.entrypoint,
+        cmd: img.oci.cmd,
+        env: img.oci.env,
+        workdir: img.oci.workdir,
+        user: img.oci.user,
+        peer_url: img.remote,
+        s3_url: img.s3,
+        oci_ref: img.push_oci,
+        oci_auth_token: img.oci.oci_token,
     };
     let rep = compose_and_publish_image(&ctx.home, &pool, &spec)?;
     ctx.emit_or(&rep, || {
-        println!("Composed EROFS image tree={} ({} files, {} bytes, {} chunks, {} pushed) in {} ms (push {} ms)",
-            rep.tree_id, rep.file_count, rep.total_bytes, rep.chunk_count, rep.chunks_pushed, rep.compose_ms, rep.push_ms);
+        println!(
+            "Composed EROFS image tree={} ({} files, {} bytes, {} chunks, {} pushed) in {} ms (push {} ms)",
+            rep.tree_id, rep.file_count, rep.total_bytes, rep.chunk_count, rep.chunks_pushed, rep.compose_ms, rep.push_ms
+        );
         if let (Some(r), Some(d)) = (&rep.oci_ref, &rep.oci_manifest_digest) {
             println!("Published 2 KiB OCI v1.1 manifest: {r} ({d})");
         }
     })
 }
 
-pub fn cmd_snapshotter_serve(socket: PathBuf, root_dir: PathBuf, node_socket: PathBuf, default_peer: Option<String>) -> Result<()> {
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?
-        .block_on(run_snapshotter_server(SnapshotterConfig { socket_path: socket, root_dir, node_socket, default_peer }))
+pub fn cmd_snapshotter_serve(
+    socket: PathBuf,
+    root_dir: PathBuf,
+    node_socket: PathBuf,
+    default_peer: Option<String>,
+) -> Result<()> {
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run_snapshotter_server(SnapshotterConfig {
+        socket_path: socket,
+        root_dir,
+        node_socket,
+        default_peer,
+    }))
 }
 
 // =============================================================================
@@ -209,39 +323,57 @@ pub struct MemoOptions {
 
 impl MemoOptions {
     pub fn execute(
-        mut self, ctx: &CliCtx, project: String, name: String, command: Vec<String>,
-        remote_url: Option<String>, mode: layr_run::LeaseMode,
+        mut self,
+        ctx: &CliCtx,
+        project: String,
+        name: String,
+        command: Vec<String>,
+        remote_url: Option<String>,
+        mode: layr_run::LeaseMode,
     ) -> Result<layr_node::MemoRunReport> {
         if !self.exclude.iter().any(|e| e == ".git") {
             self.exclude.push(".git".to_string());
         }
         let lease = layr_run::MachineLease::acquire(&ctx.home, mode)?;
         let extra_env = lease.ticket_id().map(|t| (layr_run::LEASE_TICKET_ENV.to_string(), t.to_string())).into_iter().collect();
-        run_memoized(&ctx.home, &MemoRunSpec {
-            project, name, command, remote_url, extra_env,
-            workspace: self.workspace,
-            env_keys: self.env_keys,
-            exclude_prefixes: self.exclude,
-            cache_failures: self.cache_failures,
-            no_cache: self.no_cache,
-            extra_inputs: self.extra_inputs,
-        })
+        run_memoized(
+            &ctx.home,
+            &MemoRunSpec {
+                project,
+                name,
+                command,
+                remote_url,
+                extra_env,
+                workspace: self.workspace,
+                env_keys: self.env_keys,
+                exclude_prefixes: self.exclude,
+                cache_failures: self.cache_failures,
+                no_cache: self.no_cache,
+                extra_inputs: self.extra_inputs,
+            },
+        )
     }
 }
 
 pub(crate) fn exec_memo_report(
-    ctx: &CliCtx, name: String, options: MemoOptions, remote: Option<String>,
-    mode: layr_run::LeaseMode, command: Vec<String>,
+    ctx: &CliCtx,
+    name: String,
+    options: MemoOptions,
+    remote: Option<String>,
+    mode: layr_run::LeaseMode,
+    command: Vec<String>,
 ) -> Result<layr_node::MemoRunReport> {
-    let project = ctx.project.as_deref()
-        .or_else(|| options.workspace.file_name()?.to_str())
-        .unwrap_or("default").to_owned();
+    let project = ctx.project.as_deref().or_else(|| options.workspace.file_name()?.to_str()).unwrap_or("default").to_owned();
     options.execute(ctx, project, name, command, remote, mode)
 }
 
 pub fn cmd_memo_run(
-    ctx: &CliCtx, name: String, options: MemoOptions, remote: Option<String>,
-    mode: layr_run::LeaseMode, command: Vec<String>,
+    ctx: &CliCtx,
+    name: String,
+    options: MemoOptions,
+    remote: Option<String>,
+    mode: layr_run::LeaseMode,
+    command: Vec<String>,
 ) -> Result<i32> {
     let rep = exec_memo_report(ctx, name, options, remote, mode, command)?;
     ctx.emit_or(&rep, || {
@@ -283,9 +415,15 @@ pub(crate) fn exec_debug_freeze(ctx: &CliCtx, args: DebugFreezeArgs) -> Result<l
     let project = ctx.project.clone().unwrap_or_else(|| "default".to_string());
     let pool = ObjectPool::open(ctx.home.join("objects"))?;
     let spec = DebugFreezeSpec {
-        project, pod_id: args.pod_id, node_socket: Some(args.socket), capture_dir: args.dir,
-        workspace: args.workspace, command: args.command, exit_code: args.exit_code,
-        notes: args.notes, remote_url: args.remote,
+        project,
+        pod_id: args.pod_id,
+        node_socket: Some(args.socket),
+        capture_dir: args.dir,
+        workspace: args.workspace,
+        command: args.command,
+        exit_code: args.exit_code,
+        notes: args.notes,
+        remote_url: args.remote,
     };
     debug_freeze(&ctx.home, &pool, &spec)
 }
@@ -293,7 +431,10 @@ pub(crate) fn exec_debug_freeze(ctx: &CliCtx, args: DebugFreezeArgs) -> Result<l
 pub fn cmd_debug_freeze(ctx: &CliCtx, args: DebugFreezeArgs) -> Result<()> {
     let rep = exec_debug_freeze(ctx, args)?;
     ctx.emit_or(&rep, || {
-        println!("Frozen crash snapshot state_id={} ({} files, {} bytes, {} ms)", rep.state_id, rep.file_count, rep.total_bytes, rep.elapsed_ms);
+        println!(
+            "Frozen crash snapshot state_id={} ({} files, {} bytes, {} ms)",
+            rep.state_id, rep.file_count, rep.total_bytes, rep.elapsed_ms
+        );
     })
 }
 
@@ -307,16 +448,7 @@ pub fn cmd_debug_restore(
 ) -> Result<()> {
     let project = ctx.project.clone().unwrap_or_else(|| "default".to_string());
     let pool = ObjectPool::open(ctx.home.join("objects"))?;
-    let rep = debug_restore(
-        &ctx.home,
-        &pool,
-        &project,
-        &state_id,
-        &out_dir,
-        remote.as_deref(),
-        Some(&socket),
-        mount,
-    )?;
+    let rep = debug_restore(&ctx.home, &pool, &project, &state_id, &out_dir, remote.as_deref(), Some(&socket), mount)?;
     ctx.emit_or(&rep, || {
         println!(
             "Restored crash snapshot {} -> {} (Ed25519: PASS, {} files, mounted={:?}, {} ms)",

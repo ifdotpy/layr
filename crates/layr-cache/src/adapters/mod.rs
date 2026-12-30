@@ -13,12 +13,12 @@ mod origin;
 pub mod registry;
 
 pub use cargo::CargoAdapter;
+pub(crate) use exec::ExecutableAdapter;
 pub use exec::NoopAdapter;
 pub use ninja::NinjaAdapter;
 pub use node::NodeAdapter;
-pub use origin::{adapter_evidence, CacheOriginMeta, Evidence, Stamp, CACHE_META_FILE, ORIGIN_VERSION};
 pub(crate) use origin::stamp_to_system_time;
-pub(crate) use exec::ExecutableAdapter;
+pub use origin::{CACHE_META_FILE, CacheOriginMeta, Evidence, ORIGIN_VERSION, Stamp, adapter_evidence};
 
 const MTIME_SAFETY_MARGIN_SECS: i64 = 2;
 const UNKNOWN_TOOLCHAIN_SUFFIX: &str = "-unknown";
@@ -45,15 +45,22 @@ pub fn clamp_baseline_mtime(recorded_baseline: i64) -> i64 {
 /// 1970 cannot be ordered against sources, so the graph is not restored.
 pub(crate) fn output_secs(path: &Path) -> Result<i64> {
     let time = fs::metadata(path)?.modified()?;
-    if time > SystemTime::now() { bail!(MtimeUnavailable(format!("cached output {} is ahead of the local clock", path.display()))); }
-    Ok(time.duration_since(UNIX_EPOCH).map_err(|_| MtimeUnavailable(format!("cached output {} predates 1970", path.display())))?.as_secs() as i64)
+    if time > SystemTime::now() {
+        bail!(MtimeUnavailable(format!("cached output {} is ahead of the local clock", path.display())));
+    }
+    Ok(time
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| MtimeUnavailable(format!("cached output {} predates 1970", path.display())))?
+        .as_secs() as i64)
 }
 
 /// Cached output ahead of the clock or changed input whose mtime cannot be verified.
 #[derive(Debug)]
 pub(crate) struct MtimeUnavailable(pub(crate) String);
 impl std::fmt::Display for MtimeUnavailable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 impl std::error::Error for MtimeUnavailable {}
 
@@ -75,8 +82,7 @@ pub(crate) fn checkout_revisions(root: &Path, paths: &[&str]) -> Option<String> 
     Some(hash.finalize().to_hex().to_string())
 }
 
-
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -104,7 +110,8 @@ impl PlatformKey {
     }
 
     pub fn for_workspace(adapter: &str, root: &Path) -> Self {
-        let key = adapter_for_name(adapter).identity(adapter, root)
+        let key = adapter_for_name(adapter)
+            .identity(adapter, root)
             .unwrap_or_else(|| if adapter.is_empty() { "none".into() } else { adapter.to_ascii_lowercase() });
         Self::exact(std::env::consts::OS, std::env::consts::ARCH, key)
     }
@@ -141,14 +148,14 @@ pub fn legacy_rows_enabled() -> bool {
 
 /// Compatibility default for Git workspaces without a cache declaration.
 pub fn workspace_cache(name: Option<&str>) -> layr_core::CacheDecl {
-    layr_core::CacheDecl {
-        path: name.unwrap_or("target").into(), adapter: "cargo".into(), history: None, limit_gb: None,
-    }
+    layr_core::CacheDecl { path: name.unwrap_or("target").into(), adapter: "cargo".into(), history: None, limit_gb: None }
 }
 
 fn version(mut command: Command) -> Option<String> {
     let output = command.arg("--version").output().ok()?;
-    if !output.status.success() { return None; }
+    if !output.status.success() {
+        return None;
+    }
     std::str::from_utf8(&output.stdout).ok()?.lines().map(str::trim).find(|s| !s.is_empty()).map(str::to_owned)
 }
 
@@ -156,7 +163,9 @@ pub(crate) fn executable_path(bin: &str, search: &str, root: &Path) -> Option<Pa
     std::env::split_paths(search).map(|p| root.join(p).join(bin)).find(|p| {
         let Ok(meta) = p.metadata() else { return false };
         #[cfg(unix)]
-        if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 == 0 { return false; }
+        if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 == 0 {
+            return false;
+        }
         meta.is_file()
     })
 }
@@ -182,23 +191,33 @@ pub(crate) fn workspace_version(bin: &str, root: &Path) -> Option<String> {
 }
 
 /// Probe only explicitly declared tools. An unverified identity never permits reuse.
-pub fn check_tools(tools: &[String], env: &BTreeMap<String, String>,
-                   mut command: impl FnMut(&str) -> Option<Command>) -> Option<Vec<String>> {
-    if tools.is_empty() { return Some(Vec::new()); }
+pub fn check_tools(
+    tools: &[String],
+    env: &BTreeMap<String, String>,
+    mut command: impl FnMut(&str) -> Option<Command>,
+) -> Option<Vec<String>> {
+    if tools.is_empty() {
+        return Some(Vec::new());
+    }
     let path = env.get("PATH").cloned().or_else(|| std::env::var("PATH").ok())?;
-    tools.iter().map(|name| {
-        if name != &name.to_ascii_lowercase() { return None; }
-        let adapter = adapter_for_name(name);
-        let bin = adapter.executable(name)?;
-        let mut probe = command(bin)?;
-        probe.envs(env);
-        let cwd = probe.get_current_dir().unwrap_or(Path::new("."));
-        let digest = executable_digest(bin, &path, cwd)?;
-        let stamp = adapter.checkout_identity(name, cwd)?;
-        let ver = version(probe)?;
-        registry::check_version_output(name, "identity", &ver).ok()?;
-        Some(format!("{name}:{digest}:{stamp}:{ver}"))
-    }).collect()
+    tools
+        .iter()
+        .map(|name| {
+            if name != &name.to_ascii_lowercase() {
+                return None;
+            }
+            let adapter = adapter_for_name(name);
+            let bin = adapter.executable(name)?;
+            let mut probe = command(bin)?;
+            probe.envs(env);
+            let cwd = probe.get_current_dir().unwrap_or(Path::new("."));
+            let digest = executable_digest(bin, &path, cwd)?;
+            let stamp = adapter.checkout_identity(name, cwd)?;
+            let ver = version(probe)?;
+            registry::check_version_output(name, "identity", &ver).ok()?;
+            Some(format!("{name}:{digest}:{stamp}:{ver}"))
+        })
+        .collect()
 }
 
 pub fn adapter_is_mtime_based(adapter: &str) -> bool {
@@ -253,9 +272,13 @@ pub trait CacheAdapter: Send + Sync {
     fn name(&self) -> &'static str;
 
     /// Only registered executable names are eligible for check reuse.
-    fn executable<'a>(&self, name: &'a str) -> Option<&'a str> { Some(name) }
+    fn executable<'a>(&self, name: &'a str) -> Option<&'a str> {
+        Some(name)
+    }
 
-    fn checkout_identity(&self, _name: &str, _root: &Path) -> Option<String> { Some(String::new()) }
+    fn checkout_identity(&self, _name: &str, _root: &Path) -> Option<String> {
+        Some(String::new())
+    }
 
     /// Probe the destination, since tool selection may depend on the checkout.
     /// No identity means a plain directory without a toolchain requirement.
@@ -265,26 +288,47 @@ pub trait CacheAdapter: Send + Sync {
 
     /// Classify a file inside a cache directory into an EROFS placement hotness tier (0 = hottest, 3 = cold).
     /// `ancestors` is ordered parent-first (immediate parent at index `0`, walking up to cache root).
-    fn hotness_tier(&self, _ancestors: &[&str], _name: &str) -> u8 { HOTNESS_TIER_COLD }
+    fn hotness_tier(&self, _ancestors: &[&str], _name: &str) -> u8 {
+        HOTNESS_TIER_COLD
+    }
 
-    fn uses_mtime(&self) -> bool { false }
-    fn evidence(&self) -> Evidence { if self.uses_mtime() { Evidence::History } else { Evidence::None } }
-    fn allows_partial_work_cache(&self) -> bool { false }
-    fn in_workspace(&self) -> bool { false }
+    fn uses_mtime(&self) -> bool {
+        false
+    }
+    fn evidence(&self) -> Evidence {
+        if self.uses_mtime() { Evidence::History } else { Evidence::None }
+    }
+    fn allows_partial_work_cache(&self) -> bool {
+        false
+    }
+    fn in_workspace(&self) -> bool {
+        false
+    }
     /// Root-level sentinel files that never act as compiled outputs in the comparison floor.
-    fn floor_skip_files(&self) -> &'static [&'static str] { &[] }
+    fn floor_skip_files(&self) -> &'static [&'static str] {
+        &[]
+    }
 
     /// Exact per-input comparison floor for obligation capture at save time.
     /// `Ok(None)` means the graph holds no comparison outputs.
-    fn input_floor(&self, cache_dir: &Path, _root: Option<&Path>, _cache_rel_path: &str) -> Result<Option<crate::inputs::InputFloor>> {
+    fn input_floor(
+        &self,
+        cache_dir: &Path,
+        _root: Option<&Path>,
+        _cache_rel_path: &str,
+    ) -> Result<Option<crate::inputs::InputFloor>> {
         Ok(crate::store::comparison_floor_stamp(cache_dir, self.floor_skip_files())?.map(crate::inputs::InputFloor::uniform))
     }
 
     /// Some adapters verify dependencies in the destination checkout after mount.
-    fn needs_workspace(&self) -> bool { false }
+    fn needs_workspace(&self) -> bool {
+        false
+    }
 
     /// Return true if an external build tool currently holds an active lock in `cache_dir`.
-    fn is_build_active(&self, _cache_dir: &Path) -> bool { false }
+    fn is_build_active(&self, _cache_dir: &Path) -> bool {
+        false
+    }
 
     /// Validate and (where needed) relocate build metadata in `ctx.cache_dir`.
     /// Returning `Err` signals `CacheManager` to fall back cleanly to a cold cache directory.
@@ -327,15 +371,19 @@ pub fn adapter_for_name(name: &str) -> Box<dyn CacheAdapter> {
     }
 }
 
-
 pub(crate) fn normalize_prefix(path: &Path) -> String {
     path.to_string_lossy().trim_end_matches('/').to_string()
 }
 
 pub(crate) fn dir_disk_usage(path: &Path) -> u64 {
-    fs::read_dir(path).into_iter().flatten().flatten().map(|e| match e.file_type() {
-        Ok(ft) if ft.is_dir() => dir_disk_usage(&e.path()),
-        Ok(_) => fs::symlink_metadata(e.path()).map(|m| m.len()).unwrap_or(0),
-        Err(_) => 0,
-    }).sum()
+    fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(ft) if ft.is_dir() => dir_disk_usage(&e.path()),
+            Ok(_) => fs::symlink_metadata(e.path()).map(|m| m.len()).unwrap_or(0),
+            Err(_) => 0,
+        })
+        .sum()
 }

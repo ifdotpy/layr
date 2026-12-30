@@ -110,7 +110,9 @@ impl ReaddirCache {
         Self { capacity, inner: Mutex::new(StampedLru::with_capacity(capacity.min(64))) }
     }
 
-    pub fn cached_dirs(&self) -> usize { self.inner.lock().unwrap().len() }
+    pub fn cached_dirs(&self) -> usize {
+        self.inner.lock().unwrap().len()
+    }
 
     /// Drop every cached listing (for example on unmount or rollback).
     pub fn clear(&self) {
@@ -168,16 +170,25 @@ mod tests {
     use std::collections::BTreeSet;
 
     fn entries(names: &[String]) -> Vec<DirEntry> {
-        names.iter().enumerate().map(|(i, n)| DirEntry { ino: i as u64 + 10, kind: FileType::Regular, name: n.clone(), cookie: 0 }).collect()
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| DirEntry { ino: i as u64 + 10, kind: FileType::Regular, name: n.clone(), cookie: 0 })
+            .collect()
     }
 
     /// 297 names, many 150 to 243 bytes long, like the directory where the stateful cursor lost 13.
     fn long_names() -> Vec<String> {
-        (0..297).map(|i| if i % 3 == 0 {
-            format!("cat-{i:03}-{}", "forest-machine-can-load-trucks-process-logs-".repeat(1 + i % 5))
-        } else {
-            format!("cat-{i:03}.webp")
-        }).map(|n| n.chars().take(243).collect()).collect()
+        (0..297)
+            .map(|i| {
+                if i % 3 == 0 {
+                    format!("cat-{i:03}-{}", "forest-machine-can-load-trucks-process-logs-".repeat(1 + i % 5))
+                } else {
+                    format!("cat-{i:03}.webp")
+                }
+            })
+            .map(|n| n.chars().take(243).collect())
+            .collect()
     }
 
     fn drain(cache: &ReaddirCache, names: &[String], from: u64, page: usize) -> Vec<String> {
@@ -187,7 +198,9 @@ mod tests {
             let p = cache.page((1, 0, 0), cookie, page, || Ok(entries(names))).unwrap();
             out.extend(p.entries.iter().map(|e| e.name.clone()));
             cookie = p.next_cookie;
-            if p.eof { return out; }
+            if p.eof {
+                return out;
+            }
         }
     }
 
@@ -231,7 +244,9 @@ mod tests {
             cache.clear();
             round += 1;
             cookie = p.next_cookie;
-            if p.eof { break; }
+            if p.eof {
+                break;
+            }
         }
         let survivors: BTreeSet<_> = live.iter().filter(|n| names.contains(n)).cloned().collect();
         let seen_set: BTreeSet<_> = seen.iter().cloned().collect();
@@ -250,7 +265,9 @@ mod tests {
     }
 
     /// A hash that puts every name starting with "c-" in one collision group.
-    fn colliding(name: &str) -> u64 { if name.starts_with("c-") { 42 } else { name_hash(name) } }
+    fn colliding(name: &str) -> u64 {
+        if name.starts_with("c-") { 42 } else { name_hash(name) }
+    }
 
     #[test]
     fn hash_collisions_get_ranked_cookies_and_resume_inside_the_group() {

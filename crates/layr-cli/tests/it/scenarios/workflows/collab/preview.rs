@@ -1,6 +1,6 @@
 //! CLI and MCP must check the same immutable candidate without moving a ref.
 // # ci: macos overlayfs
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -20,25 +20,33 @@ fn preview_checks_combined_changes_and_never_approves_them() {
         assert_eq!(out.status.success(), ok, "{args:?} {out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
-    let preview = |name: &str, pass: bool| -> Value {
-        serde_json::from_str(&run(name, &["land", "--preview", "--json"], pass)).unwrap()
-    };
+    let preview =
+        |name: &str, pass: bool| -> Value { serde_json::from_str(&run(name, &["land", "--preview", "--json"], pass)).unwrap() };
     let head = |name| repo.get_line(name).unwrap().unwrap().layer_heads["main"].clone();
     let state = || {
-        let counts: (i64, i64, i64) = repo.db.read(|conn| {
-            Ok(conn.query_row(
-                "SELECT (SELECT count(*) FROM attachments), (SELECT count(*) FROM cache_entries),
-                        (SELECT count(*) FROM op_log)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            )?)
-        }).unwrap();
+        let counts: (i64, i64, i64) = repo
+            .db
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT (SELECT count(*) FROM attachments), (SELECT count(*) FROM cache_entries),
+                        (SELECT count(*) FROM op_log)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .unwrap();
         let refs = repo.list_refs(None, None).unwrap();
         let heads = repo.list_lines().unwrap().into_iter().map(|l| (l.name, l.layer_heads)).collect::<Vec<_>>();
         json!([counts, refs, heads])
     };
 
     let main = line("main");
-    for name in ["workers", "memory"] { fs::write(main.join(name), "2\n").unwrap(); }
-    fs::write(main.join("layr.toml"), r#"
+    for name in ["workers", "memory"] {
+        fs::write(main.join(name), "2\n").unwrap();
+    }
+    fs::write(
+        main.join("layr.toml"),
+        r#"
 [checks.budget]
 command = "w=$(cat workers) && m=$(cat memory) && echo $((w*m)) && echo warm > build/output && test $((w*m)) -le 8"
 inputs = ["workers", "memory"]
@@ -47,7 +55,9 @@ save_caches = true
 command = "grep -qx warm build/output"
 [caches.build]
 path = "build"
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     run("main", &["snap", "-m", "base"], true);
     for name in ["workers", "memory", "conflict"] {
         run("main", &["fork", name], true);

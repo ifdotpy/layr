@@ -30,11 +30,7 @@ pub fn atomic_write_text(path: &std::path::Path, content: &str) -> anyhow::Resul
 }
 
 /// Poll `cond` every `interval` until it returns `true` or `timeout` elapses.
-pub fn wait_until(
-    timeout: std::time::Duration,
-    interval: std::time::Duration,
-    mut cond: impl FnMut() -> bool,
-) -> bool {
+pub fn wait_until(timeout: std::time::Duration, interval: std::time::Duration, mut cond: impl FnMut() -> bool) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         if cond() {

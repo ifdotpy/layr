@@ -31,7 +31,9 @@ pub fn lstat_opt(path: &Path) -> std::io::Result<Option<Metadata>> {
 pub fn open_nofollow(path: &Path, write: bool, dir: bool) -> std::io::Result<File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
-    if write { opts.write(true); }
+    if write {
+        opts.write(true);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -50,9 +52,7 @@ fn statfs_trusted_ctime(st: &libc::statfs) -> bool {
 
 #[cfg(target_os = "macos")]
 fn statfs_trusted_ctime(st: &libc::statfs) -> bool {
-    let name = unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) }
-        .to_string_lossy()
-        .to_ascii_lowercase();
+    let name = unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) }.to_string_lossy().to_ascii_lowercase();
     matches!(name.as_str(), "apfs" | "hfs")
 }
 
@@ -109,7 +109,9 @@ fn touch_atime_marker(file: &File) -> Option<FileStatKey> {
 /// advances its `ctime` to the clock. Touched twice to defeat Linux multigrain timestamps. `None`
 /// when the filesystem does not keep durable `ctime`, or the object cannot be touched.
 pub fn ctime_marker(file: &File) -> Option<FileStatKey> {
-    if !has_trusted_ctime(StatAt::File(file)) { return None; }
+    if !has_trusted_ctime(StatAt::File(file)) {
+        return None;
+    }
     touch_atime_marker(file)
 }
 
@@ -120,7 +122,9 @@ fn clock_stamp(file: &File) -> Option<(i64, u32)> {
 
 /// A reading of the `ctime` clock on `path`'s filesystem (works on any writable POSIX filesystem
 /// including ext4, btrfs, apfs, tmpfs, overlayfs, and LayrFS).
-pub fn fs_clock_marker(path: &Path) -> Option<(i64, u32)> { clock_stamp(&File::open(path).ok()?) }
+pub fn fs_clock_marker(path: &Path) -> Option<(i64, u32)> {
+    clock_stamp(&File::open(path).ok()?)
+}
 
 /// Wait until the filesystem `ctime` clock on `path` strictly advances past its current tick
 /// (zero sleep on multigrain kernels; 1–4 ms on coarse-jiffy kernels) so earlier writes are
@@ -130,7 +134,9 @@ pub fn advance_clock_marker(path: &Path) -> Option<(i64, u32)> {
     let start = clock_stamp(&file)?;
     for _ in 0..50 {
         let cur = clock_stamp(&file)?;
-        if cur > start { return Some(cur); }
+        if cur > start {
+            return Some(cur);
+        }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     Some(start)
@@ -141,7 +147,9 @@ pub fn advance_clock_marker(path: &Path) -> Option<(i64, u32)> {
 pub fn linux_kernel_at_least(min_major: u32, min_minor: u32) -> bool {
     let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
     // SAFETY: `uts` is valid writable memory.
-    if unsafe { libc::uname(&mut uts) } != 0 { return false; }
+    if unsafe { libc::uname(&mut uts) } != 0 {
+        return false;
+    }
     // SAFETY: `uts.release` is NUL-terminated by `uname(2)`.
     let rel = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) }.to_string_lossy();
     let mut parts = rel.split(|c: char| !c.is_ascii_digit()).filter_map(|p| p.parse::<u32>().ok());
@@ -186,10 +194,14 @@ pub(crate) fn set_link_mtime_inner(path: &Path, time: SystemTime, exact: bool) -
 }
 
 #[cfg(not(unix))]
-pub fn set_link_mtime(_path: &Path, _time: SystemTime) -> std::io::Result<()> { Ok(()) }
+pub fn set_link_mtime(_path: &Path, _time: SystemTime) -> std::io::Result<()> {
+    Ok(())
+}
 
 #[cfg(not(unix))]
-pub(crate) fn set_link_mtime_inner(_path: &Path, _time: SystemTime, _exact: bool) -> std::io::Result<()> { Ok(()) }
+pub(crate) fn set_link_mtime_inner(_path: &Path, _time: SystemTime, _exact: bool) -> std::io::Result<()> {
+    Ok(())
+}
 
 /// `(secs, nsec)` of `time` since the Unix epoch, signed like `timespec`: before 1970 the seconds
 /// are negative and the nanoseconds still count forward.
@@ -254,7 +266,9 @@ impl FileStatKey {
     /// Whether this key, read after `marker` was taken on the same filesystem, can stand for the
     /// file's content: its `ctime` is strictly older than the marker, so any later write changes it.
     pub fn before(&self, marker: &FileStatKey) -> bool {
-        self.dev == marker.dev && self.ctime_secs > 0 && (self.ctime_secs, self.ctime_nanos) < (marker.ctime_secs, marker.ctime_nanos)
+        self.dev == marker.dev
+            && self.ctime_secs > 0
+            && (self.ctime_secs, self.ctime_nanos) < (marker.ctime_secs, marker.ctime_nanos)
     }
 }
 
@@ -279,7 +293,8 @@ impl DirCursor {
         let parent = self.stack.last().map_or(&self.root, |(_, f)| f);
         let c = std::ffi::CString::new(name.as_bytes()).ok()?;
         // SAFETY: `parent` is open and `c` is NUL-terminated; a non-negative result is a new descriptor.
-        let fd = unsafe { libc::openat(parent.as_raw_fd(), c.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | kind) };
+        let fd =
+            unsafe { libc::openat(parent.as_raw_fd(), c.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | kind) };
         (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })
     }
 
@@ -348,7 +363,9 @@ pub fn normalize_rel_path(path: &Path, allow_parent_pop: bool) -> Option<String>
         match comp {
             Component::Normal(s) => {
                 let st = s.to_str()?;
-                if st.is_empty() || st.contains('\0') { return None; }
+                if st.is_empty() || st.contains('\0') {
+                    return None;
+                }
                 parts.push(st);
             }
             Component::CurDir if allow_parent_pop => {}
@@ -364,8 +381,11 @@ pub fn normalize_rel_path(path: &Path, allow_parent_pop: bool) -> Option<String>
 pub fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { out.push(b as char); }
-        else { out.push_str(&format!("%{b:02X}")); }
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
     }
     out
 }
@@ -378,8 +398,10 @@ fn percent_decode_with(s: &str, plus_as_space: bool) -> String {
             i += 1;
             continue;
         }
-        if bytes[i] == b'%' && i + 2 < bytes.len()
-            && bytes[i + 1].is_ascii_hexdigit() && bytes[i + 2].is_ascii_hexdigit()
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
             && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
             && let Ok(v) = u8::from_str_radix(hex, 16)
         {
@@ -394,23 +416,33 @@ fn percent_decode_with(s: &str, plus_as_space: bool) -> String {
 }
 
 pub fn parse_query(query: &str) -> std::collections::BTreeMap<String, String> {
-    query.split('&').filter_map(|pair| pair.split_once('='))
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
         .map(|(k, v)| (percent_decode_with(k, false), percent_decode_with(v, false)))
         .collect()
 }
 
 pub fn parse_query_form(query: &str) -> std::collections::BTreeMap<String, String> {
-    query.split('&').filter(|p| !p.is_empty()).map(|pair| {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        (percent_decode_with(k, true), percent_decode_with(v, true))
-    }).collect()
+    query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            (percent_decode_with(k, true), percent_decode_with(v, true))
+        })
+        .collect()
 }
 
 /// Blocking HTTP/1.1 JSON request/response exchange over any local `Read + Write` stream.
 /// When `verify_content_length` is true, requires a matching `Content-Length` header.
 pub fn http1_exchange<S: std::io::Read + std::io::Write>(
-    stream: &mut S, method: &str, path_and_query: &str, auth_bearer: Option<&str>,
-    payload: &[u8], verify_content_length: bool,
+    stream: &mut S,
+    method: &str,
+    path_and_query: &str,
+    auth_bearer: Option<&str>,
+    payload: &[u8],
+    verify_content_length: bool,
 ) -> std::io::Result<(u16, Vec<u8>)> {
     let auth = auth_bearer.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
     let mut head = format!(
@@ -418,11 +450,23 @@ pub fn http1_exchange<S: std::io::Read + std::io::Write>(
         payload.len()
     ).into_bytes();
     // A small payload goes out in the same write as the head, so it never waits for a second TCP segment.
-    let rest = if payload.len() <= 64 * 1024 { head.extend_from_slice(payload); &[][..] } else { payload };
+    let rest = if payload.len() <= 64 * 1024 {
+        head.extend_from_slice(payload);
+        &[][..]
+    } else {
+        payload
+    };
     // A server may answer and close before it reads the body, like the node daemon's draining 503.
     // Its answer stays readable and carries the reason; the write error stands only without one.
     let sent = match stream.write_all(&head).and_then(|()| stream.write_all(rest)).and_then(|()| stream.flush()) {
-        Err(e) if !matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::NotConnected) => return Err(e),
+        Err(e)
+            if !matches!(
+                e.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::NotConnected
+            ) =>
+        {
+            return Err(e);
+        }
         sent => sent,
     };
     let mut raw = Vec::new();
@@ -433,14 +477,22 @@ pub fn http1_exchange<S: std::io::Read + std::io::Write>(
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed HTTP response"));
     };
     let hdr = String::from_utf8_lossy(&raw[..pos]);
-    let code: u16 = hdr.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|s| s.parse().ok())
+    let code: u16 = hdr
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing HTTP status code"))?;
     let body = &raw[pos + 4..];
     if verify_content_length || read.is_err() {
-        let expected: usize = hdr.lines().skip(1).find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
-        }).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing Content-Length"))?;
+        let expected: usize = hdr
+            .lines()
+            .skip(1)
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+            })
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing Content-Length"))?;
         if body.len() != expected {
             read?;
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated HTTP body"));
@@ -469,7 +521,8 @@ mod tests {
                 head.push(byte[0]);
             }
             let body = br#"{"error":"node daemon is draining"}"#;
-            write!(server, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            write!(server, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())
+                .unwrap();
             server.write_all(body).unwrap();
         });
         // Larger than any socket buffer, so the write is still running when the server closes.
@@ -483,15 +536,21 @@ mod tests {
     /// mid-write; `http1_exchange` must still read the response already buffered in the socket.
     #[test]
     fn http1_exchange_returns_an_answer_after_not_connected_write() {
-        struct EarlyCloseStream { response: std::io::Cursor<Vec<u8>> }
+        struct EarlyCloseStream {
+            response: std::io::Cursor<Vec<u8>>,
+        }
         impl std::io::Read for EarlyCloseStream {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> { self.response.read(buf) }
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.response.read(buf)
+            }
         }
         impl std::io::Write for EarlyCloseStream {
             fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
                 Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "Socket is not connected"))
             }
-            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
         }
         let body = br#"{"error":"node daemon is draining"}"#;
         let resp = format!("HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
@@ -513,14 +572,22 @@ mod tests {
         struct ResetStream(std::io::Cursor<&'static [u8]>);
         impl std::io::Read for ResetStream {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                match self.0.read(buf)? { 0 => Err(std::io::ErrorKind::ConnectionReset.into()), n => Ok(n) }
+                match self.0.read(buf)? {
+                    0 => Err(std::io::ErrorKind::ConnectionReset.into()),
+                    n => Ok(n),
+                }
             }
         }
         impl std::io::Write for ResetStream {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { Ok(buf.len()) }
-            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
         }
-        let exchange = |raw, verify| http1_exchange(&mut ResetStream(std::io::Cursor::new(raw)), "POST", "/x", None, b"{}", verify);
+        let exchange =
+            |raw, verify| http1_exchange(&mut ResetStream(std::io::Cursor::new(raw)), "POST", "/x", None, b"{}", verify);
         for verify in [true, false] {
             assert_eq!(exchange(b"HTTP/1.1 503 Busy\r\nContent-Length: 2\r\n\r\nok", verify).unwrap(), (503, b"ok".to_vec()));
             for partial in [&b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nok"[..], b"HTTP/1.1 200 OK\r\nContent-Le"] {
@@ -551,7 +618,15 @@ mod tests {
     /// than the marker's, at nanosecond precision, on the marker's device.
     #[test]
     fn a_key_stands_for_its_content_only_strictly_before_the_marker() {
-        let key = |dev, mtime_secs, ctime_secs, ctime_nanos| FileStatKey { dev, ino: 1, size: 1, mtime_secs, mtime_nanos: 0, ctime_secs, ctime_nanos };
+        let key = |dev, mtime_secs, ctime_secs, ctime_nanos| FileStatKey {
+            dev,
+            ino: 1,
+            size: 1,
+            mtime_secs,
+            mtime_nanos: 0,
+            ctime_secs,
+            ctime_nanos,
+        };
         let marker = key(7, 100, 100, 500);
         assert!(key(7, 100, 100, 499).before(&marker), "an output written just before");
         assert!(!key(7, 100, 100, 500).before(&marker), "an equal tick can hide a later write");
@@ -573,7 +648,9 @@ mod tests {
             let Some(marker) = ctime_marker(&File::open(&dir).unwrap()) else { break };
             // A coarse clock can give both the same tick, which `before` rejects.
             let earlier = FileStatKey::of(&std::fs::metadata(&file).unwrap());
-            assert!(earlier.before(&marker) || (earlier.ctime_secs, earlier.ctime_nanos) == (marker.ctime_secs, marker.ctime_nanos));
+            assert!(
+                earlier.before(&marker) || (earlier.ctime_secs, earlier.ctime_nanos) == (marker.ctime_secs, marker.ctime_nanos)
+            );
             std::fs::write(&file, b"y").unwrap();
             assert!(!FileStatKey::of(&std::fs::metadata(&file).unwrap()).before(&marker));
         }
@@ -592,19 +669,35 @@ mod tests {
         assert_eq!(qf.get("b").map(String::as_str), Some("x+y"));
         assert_eq!(qf.get("c").map(String::as_str), Some(""));
 
-        struct MockStream { written: Vec<u8>, resp: std::io::Cursor<Vec<u8>> }
+        struct MockStream {
+            written: Vec<u8>,
+            resp: std::io::Cursor<Vec<u8>>,
+        }
         impl std::io::Read for MockStream {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> { self.resp.read(buf) }
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.resp.read(buf)
+            }
         }
         impl std::io::Write for MockStream {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { self.written.extend_from_slice(buf); Ok(buf.len()) }
-            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.written.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
         }
-        let mut s = MockStream { written: Vec::new(), resp: std::io::Cursor::new(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()) };
+        let mut s = MockStream {
+            written: Vec::new(),
+            resp: std::io::Cursor::new(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()),
+        };
         let (code, body) = http1_exchange(&mut s, "POST", "/x", Some("tok"), b"{}", true).unwrap();
         assert_eq!((code, body), (200, b"ok".to_vec()));
         assert!(String::from_utf8_lossy(&s.written).contains("Authorization: Bearer tok\r\n"));
-        let mut bad = MockStream { written: Vec::new(), resp: std::io::Cursor::new(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nok".to_vec()) };
+        let mut bad = MockStream {
+            written: Vec::new(),
+            resp: std::io::Cursor::new(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nok".to_vec()),
+        };
         assert!(http1_exchange(&mut bad, "GET", "/x", None, b"", true).is_err());
         let mut eof = MockStream { written: Vec::new(), resp: std::io::Cursor::new(b"HTTP/1.1 200 OK\r\n\r\nok".to_vec()) };
         assert!(http1_exchange(&mut eof, "GET", "/x", None, b"", true).is_err());
@@ -630,9 +723,8 @@ mod tests {
         let blocked = dir.join("is-a-dir");
         std::fs::create_dir_all(&blocked).unwrap();
         assert!(write_file_atomic(&blocked, b"fail", "cost", None, false).is_err());
-        let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten()
-            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
-            .collect();
+        let leftovers: Vec<_> =
+            std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".tmp.")).collect();
         assert!(leftovers.is_empty(), "stray temp files left after failed rename: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -648,7 +740,11 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("layr-fsutil-lstat-{}", rand::random::<u64>()));
         struct Guard(std::path::PathBuf);
-        impl Drop for Guard { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let _guard = Guard(dir.clone());
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("f");

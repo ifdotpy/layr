@@ -35,13 +35,7 @@ pub struct Template {
 impl Template {
     /// Materialize a template once per `(id, version, seed)` key and clone it into `dst`.
     /// `dst` must NOT already exist (fails closed instead of wiping existing data).
-    pub fn ensure_and_clone<F>(
-        id: &str,
-        version: u32,
-        seed: &str,
-        dst: &Path,
-        build: F,
-    ) -> Result<Self>
+    pub fn ensure_and_clone<F>(id: &str, version: u32, seed: &str, dst: &Path, build: F) -> Result<Self>
     where
         F: FnOnce(&Path) -> Result<()>,
     {
@@ -52,13 +46,7 @@ impl Template {
     /// Materialize a template once and clone each top-level entry into an **existing**
     /// directory `dst` (e.g., an initialized `layr` line containing `.git`), failing closed
     /// if any target entry already exists.
-    pub fn ensure_and_clone_into_existing<F>(
-        id: &str,
-        version: u32,
-        seed: &str,
-        dst: &Path,
-        build: F,
-    ) -> Result<Self>
+    pub fn ensure_and_clone_into_existing<F>(id: &str, version: u32, seed: &str, dst: &Path, build: F) -> Result<Self>
     where
         F: FnOnce(&Path) -> Result<()>,
     {
@@ -67,14 +55,7 @@ impl Template {
     }
 
     /// Same as `ensure_and_clone`, using an explicit cache directory (for isolated tests).
-    pub fn ensure_and_clone_in<F>(
-        cache_root: &Path,
-        id: &str,
-        version: u32,
-        seed: &str,
-        dst: &Path,
-        build: F,
-    ) -> Result<Self>
+    pub fn ensure_and_clone_in<F>(cache_root: &Path, id: &str, version: u32, seed: &str, dst: &Path, build: F) -> Result<Self>
     where
         F: FnOnce(&Path) -> Result<()>,
     {
@@ -136,11 +117,8 @@ impl Template {
         let res = (|| -> Result<()> {
             if !template_is_intact(&final_dir) {
                 if final_dir.exists() {
-                    let trash = cache_root.join(format!(
-                        ".broken-{id}-{key}-{}-{}",
-                        std::process::id(),
-                        uuid::Uuid::now_v7().simple()
-                    ));
+                    let trash =
+                        cache_root.join(format!(".broken-{id}-{key}-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
                     if fs::rename(&final_dir, &trash).is_ok() {
                         let _ = fs::remove_dir_all(&trash);
                     } else {
@@ -148,19 +126,15 @@ impl Template {
                     }
                 }
 
-                let staging = cache_root.join(format!(
-                    ".staging-{id}-{key}-{}-{}",
-                    std::process::id(),
-                    uuid::Uuid::now_v7().simple()
-                ));
+                let staging =
+                    cache_root.join(format!(".staging-{id}-{key}-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
                 fs::create_dir_all(&staging)?;
                 let mut guard = StagingGuard(Some(staging.clone()));
                 build(&staging).with_context(|| format!("build template {id}"))?;
                 let manifest = compute_tree_manifest(&staging)?;
                 fs::write(staging.join(READY_MARKER), manifest)?;
-                fs::rename(&staging, &final_dir).with_context(|| {
-                    format!("publish template {} -> {}", staging.display(), final_dir.display())
-                })?;
+                fs::rename(&staging, &final_dir)
+                    .with_context(|| format!("publish template {} -> {}", staging.display(), final_dir.display()))?;
                 guard.disarm();
             }
             clone_from_ready(&final_dir, id, dst, into_existing)
@@ -197,11 +171,7 @@ fn clone_from_ready(final_dir: &Path, id: &str, dst: &Path, into_existing: bool)
         let target = dst.join(&name);
         // Use `symlink_metadata` (not `exists`) so dangling symlinks are detected and never overwritten.
         if fs::symlink_metadata(&target).is_ok() {
-            bail!(
-                "template {id} entry {} already exists in {}",
-                name.to_string_lossy(),
-                dst.display()
-            );
+            bail!("template {id} entry {} already exists in {}", name.to_string_lossy(), dst.display());
         }
         entries.push((entry.path(), target));
     }
@@ -245,10 +215,7 @@ fn clone_from_ready(final_dir: &Path, id: &str, dst: &Path, into_existing: bool)
 }
 
 fn validate_template_id(id: &str) -> Result<()> {
-    if id.is_empty()
-        || id.starts_with('.')
-        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
+    if id.is_empty() || id.starts_with('.') || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
         bail!("invalid template id {id:?}: must match [A-Za-z0-9_-]+");
     }
     Ok(())
@@ -301,11 +268,7 @@ fn collect_paths(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> R
         if path.file_name().and_then(|n| n.to_str()) == Some(READY_MARKER) {
             continue;
         }
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
         let meta = fs::symlink_metadata(&path)?;
         if meta.is_dir() {
             out.push((format!("{rel}/"), path.clone()));
@@ -328,14 +291,8 @@ mod tests {
     fn template_rejects_traversal_id_and_existing_dst() {
         let sb = Sandbox::new("tpl-guards").unwrap();
         let cache = sb.dir().join("cache");
-        assert!(
-            Template::ensure_and_clone_in(&cache, "../../escape", 1, "s", &sb.dir().join("d"), |_| Ok(()))
-                .is_err()
-        );
-        assert!(
-            Template::ensure_and_clone_in(&cache, "sub/dir", 1, "s", &sb.dir().join("d"), |_| Ok(()))
-                .is_err()
-        );
+        assert!(Template::ensure_and_clone_in(&cache, "../../escape", 1, "s", &sb.dir().join("d"), |_| Ok(())).is_err());
+        assert!(Template::ensure_and_clone_in(&cache, "sub/dir", 1, "s", &sb.dir().join("d"), |_| Ok(())).is_err());
 
         let existing = sb.dir().join("existing");
         fs::create_dir_all(&existing).unwrap();
@@ -426,8 +383,7 @@ mod tests {
         // 1. Existing directory collision must fail closed and leave ZERO partial files.
         let dst_dir = sb.dir().join("existing-dir");
         fs::create_dir_all(dst_dir.join("src")).unwrap();
-        let err = Template::materialize_and_clone(&cache, "coll", 1, "s1", &dst_dir, true, build)
-            .unwrap_err();
+        let err = Template::materialize_and_clone(&cache, "coll", 1, "s1", &dst_dir, true, build).unwrap_err();
         assert!(err.to_string().contains("already exists"), "{err}");
         assert!(!dst_dir.join("Cargo.toml").exists(), "partial Cargo.toml leaked");
         assert!(!dst_dir.join("zzz.txt").exists(), "partial zzz.txt leaked");
@@ -439,8 +395,7 @@ mod tests {
             fs::create_dir_all(&dst_sym).unwrap();
             let link = dst_sym.join("Cargo.toml");
             std::os::unix::fs::symlink("does-not-exist", &link).unwrap();
-            let err = Template::materialize_and_clone(&cache, "coll", 1, "s1", &dst_sym, true, build)
-                .unwrap_err();
+            let err = Template::materialize_and_clone(&cache, "coll", 1, "s1", &dst_sym, true, build).unwrap_err();
             assert!(err.to_string().contains("already exists"), "{err}");
             assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
             assert!(!dst_sym.join("src").exists(), "partial src/ leaked");

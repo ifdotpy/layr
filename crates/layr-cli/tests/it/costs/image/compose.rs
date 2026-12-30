@@ -8,7 +8,10 @@ fn contract() {
         let layer_dir = sb.dir().join("img-layer");
         std::fs::create_dir_all(&layer_dir).unwrap();
         std::fs::write(layer_dir.join("hello.txt"), "hi\n").unwrap();
-        let (_, c) = sb.layr(layr_bin(), Some(&main), ["image", "compose", "--layer", layer_dir.to_str().unwrap(), "--json"]).measure().unwrap();
+        let (_, c) = sb
+            .layr(layr_bin(), Some(&main), ["image", "compose", "--layer", layer_dir.to_str().unwrap(), "--json"])
+            .measure()
+            .unwrap();
         assert_cost!(c, { ObjectsWritten >= 1, SqlWriteTxns <= 4, DbOpens <= 10 });
     });
 }

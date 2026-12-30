@@ -62,9 +62,7 @@ impl TestConfig {
     }
 
     pub fn template_cache_dir(&self) -> PathBuf {
-        self.template_cache_dir
-            .clone()
-            .unwrap_or_else(|| std::env::temp_dir().join("layr-testkit/tpl"))
+        self.template_cache_dir.clone().unwrap_or_else(|| std::env::temp_dir().join("layr-testkit/tpl"))
     }
 
     pub fn requires_backend(&self, backend: Backend) -> bool {
@@ -75,20 +73,14 @@ impl TestConfig {
 fn load_toml_from_workspace() -> TestConfig {
     // Prefer runtime `CARGO_MANIFEST_DIR` (remapped by `cargo-nextest --workspace-remap`),
     // falling back to the compile-time path (`crates/layr-testkit` -> `.config/testkit.toml`).
-    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-    let candidate = manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .map(|v2| v2.join(".config/testkit.toml"));
+    let manifest_dir =
+        std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    let candidate = manifest_dir.parent().and_then(Path::parent).map(|v2| v2.join(".config/testkit.toml"));
     if let Some(p) = candidate
         && p.is_file()
     {
-        let text = fs::read_to_string(&p)
-            .unwrap_or_else(|e| panic!("read {}: {e}", p.display()));
-        return toml::from_str(&text)
-            .unwrap_or_else(|e| panic!("parse {}: {e}", p.display()));
+        let text = fs::read_to_string(&p).unwrap_or_else(|e| panic!("read {}: {e}", p.display()));
+        return toml::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", p.display()));
     }
     TestConfig::default()
 }

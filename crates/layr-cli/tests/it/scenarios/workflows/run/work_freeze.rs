@@ -1,6 +1,6 @@
+use crate::support::{assert_ok, layr_bin, layr_ok, run_layr, tmp_dir};
 use std::fs;
 use std::process::{Command, Output};
-use crate::support::{assert_ok, layr_bin, layr_ok, run_layr, tmp_dir};
 
 #[test]
 fn failed_run_freezes_the_executed_workspace_and_keeps_its_log_after_gc() {
@@ -19,8 +19,15 @@ fn failed_run_freezes_the_executed_workspace_and_keeps_its_log_after_gc() {
     std::os::unix::fs::symlink(&foreign_target, main.join("foreign_link")).unwrap();
     assert_ok(&cli(&["snap", "-m", "initial"]), "snap");
     fs::write(main.join("caller.txt"), "unsaved").unwrap();
-    let out = cli(&["--json", "run", "--freeze-on-fail", "--", "sh", "-c",
-        "echo failed; echo crash > crash.txt; echo cache-crash > target/crash.txt; exit 42"]);
+    let out = cli(&[
+        "--json",
+        "run",
+        "--freeze-on-fail",
+        "--",
+        "sh",
+        "-c",
+        "echo failed; echo crash > crash.txt; echo cache-crash > target/crash.txt; exit 42",
+    ]);
     assert_eq!(out.status.code(), Some(42), "{out:?}");
     let digest: layr_api::RunDigest = serde_json::from_slice(&out.stdout).unwrap();
     let state_id = digest.state_id.unwrap();
@@ -40,9 +47,11 @@ fn failed_run_freezes_the_executed_workspace_and_keeps_its_log_after_gc() {
     let repo = layr_core::Repo::open(&home, "app").unwrap();
     let oid = layr_objects::ObjectId::from_hex(&digest.log_ref.unwrap()).unwrap();
     assert_eq!(repo.pool.get_blob(&oid).unwrap(), b"failed\n");
-    repo.db.write(|tx| Ok(tx.execute_batch(
-        "CREATE TRIGGER reject_log BEFORE INSERT ON run_logs BEGIN SELECT RAISE(FAIL, 'test'); END;"
-    )?)).unwrap();
+    repo.db
+        .write(|tx| {
+            Ok(tx.execute_batch("CREATE TRIGGER reject_log BEFORE INSERT ON run_logs BEGIN SELECT RAISE(FAIL, 'test'); END;")?)
+        })
+        .unwrap();
     let failed_log = cli(&["--json", "run", "--", "sh", "-c", "echo failure; exit 43"]);
     assert_eq!(failed_log.status.code(), Some(43), "{failed_log:?}");
     let digest: layr_api::RunDigest = serde_json::from_slice(&failed_log.stdout).unwrap();
@@ -57,14 +66,20 @@ fn work_run_pins_input_before_waiting_and_never_certifies_head() {
     let line = home.join("projects/example/lines/main");
     layr_ok(&home, None, &["new", "example"]);
     let run = |args: &[&str]| run_layr(&home, Some(&line), args);
-    let digest = |out: Output| serde_json::from_slice::<serde_json::Value>(&out.stdout)
-        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
-    fs::write(line.join("layr.toml"), r#"
+    let digest = |out: Output| {
+        serde_json::from_slice::<serde_json::Value>(&out.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)))
+    };
+    fs::write(
+        line.join("layr.toml"),
+        r#"
 [checks.smoke]
 command = "cat value && grep -q '^1$' value"
 inputs = ["value"]
 tools = []
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let file = line.join("value");
     fs::write(&file, "1\n").unwrap();
     assert_ok(&run(&["snap", "-m", "baseline"]), "commit");
@@ -86,13 +101,23 @@ tools = []
     }
 
     let lease = layr_run::MachineLease::acquire(&home, layr_run::LeaseMode::Exclusive).unwrap();
-    let child = Command::new(layr_bin()).current_dir(&line).arg("--home").arg(&home)
-        .args(["--json", "run", "--work", "--", "sh", "-c",
-            "git status --short && cat value && git fsck --no-dangling"])
-        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    let queued = || fs::read_dir(home.join("leases")).unwrap().flatten()
-        .any(|e| e.file_name().to_string_lossy().starts_with("wait-"));
-    for _ in 0..500 { if queued() { break; } sleep(Duration::from_millis(10)); }
+    let child = Command::new(layr_bin())
+        .current_dir(&line)
+        .arg("--home")
+        .arg(&home)
+        .args(["--json", "run", "--work", "--", "sh", "-c", "git status --short && cat value && git fsck --no-dangling"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let queued =
+        || fs::read_dir(home.join("leases")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("wait-"));
+    for _ in 0..500 {
+        if queued() {
+            break;
+        }
+        sleep(Duration::from_millis(10));
+    }
     assert!(queued());
     fs::write(&file, "3\n").unwrap();
     assert_ok(&run(&["sys", "gc", "--grace-secs", "0"]), "gc");
@@ -104,8 +129,14 @@ tools = []
     assert_eq!(finished["run"]["freshness"], "stale");
     assert!(finished["tail"].as_array().unwrap().iter().any(|s| s == "2"));
     assert_eq!(fs::read_to_string(&file).unwrap(), "3\n");
-    let noise = digest(run(&["--json", "run", "--", "sh", "-c",
-        "yes warning: | head -30; echo 'error: E0308'; yes data | head -50; exit 7"]));
+    let noise = digest(run(&[
+        "--json",
+        "run",
+        "--",
+        "sh",
+        "-c",
+        "yes warning: | head -30; echo 'error: E0308'; yes data | head -50; exit 7",
+    ]));
     assert_eq!(noise["exit_code"], 7);
     assert_eq!(noise["signal_lines"][0], "error: E0308");
     assert_eq!(noise["signal_lines"][1], "warning: (×30)");
@@ -119,13 +150,23 @@ fn work_run_validates_build_against_the_frozen_inputs() {
     layr_ok(&home, None, &["new", "example"]);
     let run = |args: &[&str]| run_layr(&home, Some(&root), args);
     let config = root.join("layr.toml");
-    fs::write(&config, "[caches.deps]\npath='node_modules'\nadapter='pnpm'\n[caches.other]\npath='out[1]'\n[checks.ok]\ncommand='true'\n").unwrap();
+    fs::write(
+        &config,
+        "[caches.deps]\npath='node_modules'\nadapter='pnpm'\n[caches.other]\npath='out[1]'\n[checks.ok]\ncommand='true'\n",
+    )
+    .unwrap();
     let lock = root.join("pnpm-lock.yaml");
     fs::write(&lock, "lockfileVersion: '9.0'\n").unwrap();
     assert_ok(&run(&["snap", "-m", "baseline"]), "commit");
     // A pnpm install: pnpm's record of the lockfile it installed from.
-    let seed = run(&["run", "--save-caches", "--", "sh", "-c",
-        "mkdir -p node_modules/.pnpm && cp pnpm-lock.yaml node_modules/.pnpm/lock.yaml && echo old >node_modules/marker"]);
+    let seed = run(&[
+        "run",
+        "--save-caches",
+        "--",
+        "sh",
+        "-c",
+        "mkdir -p node_modules/.pnpm && cp pnpm-lock.yaml node_modules/.pnpm/lock.yaml && echo old >node_modules/marker",
+    ]);
     assert_ok(&seed, "seed");
     assert!(!String::from_utf8_lossy(&seed.stderr).contains("not saved"), "{seed:?}");
     let check = ["run", "--work", "--", "test", "-f", "node_modules/marker"];

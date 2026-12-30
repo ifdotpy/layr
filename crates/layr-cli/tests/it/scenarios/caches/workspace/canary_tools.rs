@@ -15,28 +15,20 @@ use std::process::Command;
 use crate::support::RepoFixture;
 
 fn tool_available(bin: &str) -> bool {
-    Command::new(bin)
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
+    Command::new(bin).arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
 fn require_or_skip(bin: &str) -> bool {
     if tool_available(bin) {
         return true;
     }
-    assert!(
-        !TestConfig::current().strict,
-        "CI profile requires real '{bin}' on PATH for canary adapter tests"
-    );
+    assert!(!TestConfig::current().strict, "CI profile requires real '{bin}' on PATH for canary adapter tests");
     eprintln!("skipped: '{bin}' unavailable locally");
     false
 }
 
 fn warm_cache(fx: &RepoFixture, line_dir: &Path, cache_name: &str) -> Result<String> {
-    let out = fx
-        .layr(line_dir, ["cache", "warm", cache_name, "--json"])
-        .ok()?;
+    let out = fx.layr(line_dir, ["cache", "warm", cache_name, "--json"]).ok()?;
     let outcomes: BTreeMap<String, String> = serde_json::from_str(&out.stdout)?;
     outcomes
         .get(cache_name)
@@ -46,10 +38,7 @@ fn warm_cache(fx: &RepoFixture, line_dir: &Path, cache_name: &str) -> Result<Str
 
 fn setup_cargo_with_warm_cache(label: &str, project: &str) -> Result<RepoFixture> {
     let fx = RepoFixture::init(label, project);
-    fs::write(
-        fx.main.join("layr.toml"),
-        "[caches.target]\npath = \"target\"\nadapter = \"cargo\"\n",
-    )?;
+    fs::write(fx.main.join("layr.toml"), "[caches.target]\npath = \"target\"\nadapter = \"cargo\"\n")?;
     fixtures::seed_rust_crate(&fx.main)?;
     // The first build writes `Cargo.lock`. Layr publishes only a build that started from an
     // empty directory it recorded at HEAD, so rebuild from one.
@@ -71,10 +60,7 @@ fn setup_node_with_warm_cache(
     install_args: &[&str],
 ) -> Result<RepoFixture> {
     let fx = RepoFixture::init(label, project);
-    fs::write(
-        fx.main.join("layr.toml"),
-        format!("[caches.deps]\npath = \"node_modules\"\nadapter = \"{adapter}\"\n"),
-    )?;
+    fs::write(fx.main.join("layr.toml"), format!("[caches.deps]\npath = \"node_modules\"\nadapter = \"{adapter}\"\n"))?;
     fixtures::seed_node_local_pkg(&fx.main)?;
     fx.sb.cmd(mgr, Some(&fx.main), install_args).ok()?;
     assert!(fx.main.join(lockfile).is_file(), "{mgr} did not generate {lockfile}");
@@ -96,14 +82,7 @@ fn real_pnpm_and_npm_lockfile_warm_cache_relocates_across_lines() -> Result<()> 
         if !require_or_skip(mgr) {
             continue;
         }
-        let fx = setup_node_with_warm_cache(
-            &format!("canary-{mgr}"),
-            "node-canary",
-            mgr,
-            mgr,
-            lockfile,
-            install_args,
-        )?;
+        let fx = setup_node_with_warm_cache(&format!("canary-{mgr}"), "node-canary", mgr, mgr, lockfile, install_args)?;
 
         // Fork with matching lockfile -> warm hit, symlink resolves inside forked workspace.
         fx.layr(&fx.main, ["fork", "warm"]).ok()?;
@@ -149,10 +128,7 @@ fn real_cargo_and_ninja_warm_cache_relocates_across_lines() -> Result<()> {
 
     if require_or_skip("ninja") && require_or_skip("clang") {
         let fx = RepoFixture::init("canary-ninja", "ninja-canary");
-        fs::write(
-            fx.main.join("layr.toml"),
-            "[caches.out]\npath = \"out\"\nadapter = \"ninja\"\n",
-        )?;
+        fs::write(fx.main.join("layr.toml"), "[caches.out]\npath = \"out\"\nadapter = \"ninja\"\n")?;
         fixtures::seed_ninja_c_app(&fx.main)?;
         let rules = fs::read(fx.main.join("out/build.ninja"))?;
         fs::remove_dir_all(fx.main.join("out"))?;
@@ -218,19 +194,13 @@ fn version_gate_rejects_below_floor_cargo_on_relocate() -> Result<()> {
     #[cfg(unix)]
     {
         let fx_cc = RepoFixture::init("canary-clang-gate", "cc-gate");
-        fs::write(
-            fx_cc.main.join("layr.toml"),
-            "[checks.cc]\ntools = [\"clang\"]\ncommand = \"true\"\ninputs = [\"a.c\"]\n",
-        )?;
+        fs::write(fx_cc.main.join("layr.toml"), "[checks.cc]\ntools = [\"clang\"]\ncommand = \"true\"\ninputs = [\"a.c\"]\n")?;
         fs::write(fx_cc.main.join("a.c"), "int main(void) { return 0; }\n")?;
         fx_cc.layr(&fx_cc.main, ["snap", "-m", "base"]).ok()?;
         fx_cc.sb.shim_version_tool("clang", "clang version 17.0.6")?;
         let j1 = fx_cc.layr(&fx_cc.main, ["run", "--check", "cc", "--json"]).ok()?.json_value()?;
         let j2 = fx_cc.layr(&fx_cc.main, ["run", "--check", "cc", "--json"]).ok()?.json_value()?;
-        assert_ne!(
-            j2["skipped"], true,
-            "clang 17.0.6 (< 18.0.0) must not reuse check result: r1={j1} r2={j2}"
-        );
+        assert_ne!(j2["skipped"], true, "clang 17.0.6 (< 18.0.0) must not reuse check result: r1={j1} r2={j2}");
     }
 
     // 5. Generic `adapter = "node"` with `pnpm-lock.yaml` must enforce the pnpm gate (>=12.15.0).
@@ -273,10 +243,7 @@ fn real_cargo_fork_exact_commit_hits_100pct_fresh_and_edit_recompiles() -> Resul
     for d in ["crates/unchanged/src", "crates/dir_watch/src", "crates/rebuilt/src", "crates/app/src", "osr/src"] {
         fs::create_dir_all(fx.main.join(d))?;
     }
-    fs::write(
-        fx.main.join("Cargo.toml"),
-        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\nexclude = [\"osr\"]\n",
-    )?;
+    fs::write(fx.main.join("Cargo.toml"), "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\nexclude = [\"osr\"]\n")?;
     fs::write(
         fx.main.join("crates/unchanged/Cargo.toml"),
         "[package]\nname = \"unchanged\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
@@ -315,10 +282,7 @@ fn real_cargo_fork_exact_commit_hits_100pct_fresh_and_edit_recompiles() -> Resul
     )?;
     fs::write(fx.main.join("crates/app/src/main.rs"), "fn main() { println!(\"{}\", rebuilt::sum()); }\n")?;
 
-    fs::write(
-        fx.main.join("osr/Cargo.toml"),
-        "[package]\nname = \"osr_bin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    )?;
+    fs::write(fx.main.join("osr/Cargo.toml"), "[package]\nname = \"osr_bin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")?;
     fs::write(fx.main.join("osr/src/main.rs"), "fn main() { println!(\"osr\"); }\n")?;
 
     // Generate lockfiles, snap base commit, warm managed cache dirs, and run initial full builds at T0.
@@ -339,7 +303,10 @@ fn real_cargo_fork_exact_commit_hits_100pct_fresh_and_edit_recompiles() -> Resul
         Ok(())
     };
     atomic_write(&fx.main.join("crates/dir_watch/src/lib.rs"), "pub fn watched() -> i32 { 25 }\n")?;
-    atomic_write(&fx.main.join("crates/rebuilt/src/lib.rs"), "pub fn sum() -> i32 { unchanged::base() + dir_watch::watched() + 2 }\n")?;
+    atomic_write(
+        &fx.main.join("crates/rebuilt/src/lib.rs"),
+        "pub fn sum() -> i32 { unchanged::base() + dir_watch::watched() + 2 }\n",
+    )?;
     fx.layr(&fx.main, ["snap", "-m", "incremental edit"]).ok()?;
     fx.sb.cmd("cargo", Some(&fx.main), ["build", "--offline"]).ok()?;
 
@@ -380,11 +347,7 @@ fn real_cargo_fork_exact_commit_hits_100pct_fresh_and_edit_recompiles() -> Resul
         );
     }
     let osr_fresh = collect_fresh(&worker.join("osr"))?;
-    assert_eq!(
-        osr_fresh.get("osr_bin"),
-        Some(&true),
-        "osr_bin must be 100% Fresh on forked line: {osr_fresh:?}"
-    );
+    assert_eq!(osr_fresh.get("osr_bin"), Some(&true), "osr_bin must be 100% Fresh on forked line: {osr_fresh:?}");
 
     // Editing a single workspace file must immediately trigger recompilation of that crate and its
     // dependent while unaffected crates remain Fresh.

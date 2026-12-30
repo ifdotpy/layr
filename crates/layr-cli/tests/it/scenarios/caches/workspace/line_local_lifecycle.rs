@@ -11,10 +11,7 @@ use serde_json::Value;
 use crate::support::RepoFixture;
 
 fn cargo_available() -> bool {
-    Command::new("cargo")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
+    Command::new("cargo").arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
 fn run_cargo_build(dir: &Path) -> Result<String> {
@@ -42,10 +39,7 @@ fn fork_reflinks_noop_sdk_cache_isolates_and_close_leaves_zero_orphans() -> Resu
     use std::os::unix::fs::PermissionsExt;
 
     let fx = RepoFixture::init("fork-noop-sdk", "app");
-    fs::write(
-        fx.main.join("layr.toml"),
-        "[caches.sdk]\npath = \".sdk\"\nadapter = \"none\"\n",
-    )?;
+    fs::write(fx.main.join("layr.toml"), "[caches.sdk]\npath = \".sdk\"\nadapter = \"none\"\n")?;
     fs::write(fx.main.join("README.md"), "sdk demo\n")?;
     fx.layr(&fx.main, ["snap", "-m", "init"]).ok()?;
 
@@ -108,10 +102,7 @@ fn land_promotes_cargo_and_sdk_caches_and_next_fork_is_100pct_fresh() -> Result<
         fx.main.join("layr.toml"),
         "[caches.cargo]\npath = \"target\"\nadapter = \"cargo\"\n[caches.sdk]\npath = \".sdk\"\nadapter = \"none\"\n",
     )?;
-    fs::write(
-        fx.main.join("Cargo.toml"),
-        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    )?;
+    fs::write(fx.main.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")?;
     fs::create_dir_all(fx.main.join("src"))?;
     fs::write(fx.main.join("src/lib.rs"), "pub fn value() -> i32 { 1 }\n")?;
     fx.layr(&fx.main, ["snap", "-m", "init"]).ok()?;
@@ -161,7 +152,10 @@ fn land_promotes_cargo_and_sdk_caches_and_next_fork_is_100pct_fresh() -> Result<
     // `layr cache save` succeeds on promoted + adopted caches (proving `meta.platform` and
     // v3 origin evidence are populated cleanly instead of skipping with `changed`).
     let save_cargo: Value = fx.layr(&feat2, ["cache", "save", "cargo", "--json"]).json()?;
-    assert!(save_cargo["skipped"].as_array().is_none_or(Vec::is_empty), "cargo save after promote+adopt must succeed: {save_cargo}");
+    assert!(
+        save_cargo["skipped"].as_array().is_none_or(Vec::is_empty),
+        "cargo save after promote+adopt must succeed: {save_cargo}"
+    );
     let save_sdk: Value = fx.layr(&feat2, ["cache", "save", "sdk", "--json"]).json()?;
     assert!(save_sdk["skipped"].as_array().is_none_or(Vec::is_empty), "sdk save after promote+adopt must succeed: {save_sdk}");
     Ok(())
@@ -229,10 +223,7 @@ fn land_cache_promotion_fails_closed_on_conflict_and_corrupt_source() -> Result<
 #[test]
 fn cache_gc_reachable_preserves_open_lines_and_keeps_max_gb_compat() -> Result<()> {
     let fx = RepoFixture::init("cache-gc-reach", "app");
-    fs::write(
-        fx.main.join("layr.toml"),
-        "[caches.sdk]\npath = \".sdk\"\nadapter = \"none\"\n",
-    )?;
+    fs::write(fx.main.join("layr.toml"), "[caches.sdk]\npath = \".sdk\"\nadapter = \"none\"\n")?;
     fs::create_dir_all(fx.main.join(".sdk"))?;
 
     // Create commits C0 -> C1 -> C2 -> C3, saving a cache at each.
@@ -265,8 +256,12 @@ fn cache_gc_reachable_preserves_open_lines_and_keeps_max_gb_compat() -> Result<(
             let Ok(rd) = fs::read_dir(&d) else { continue };
             for e in rd.flatten() {
                 let p = e.path();
-                if let Ok(rel) = p.strip_prefix(root) { out.insert(rel.to_path_buf()); }
-                if e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()) { stack.push(p); }
+                if let Ok(rel) = p.strip_prefix(root) {
+                    out.insert(rel.to_path_buf());
+                }
+                if e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()) {
+                    stack.push(p);
+                }
             }
         }
         out

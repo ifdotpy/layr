@@ -5,7 +5,8 @@ use layr_testkit::{assert_cost, cost};
 fn contract() {
     cost::contract(|sb| {
         let main = init_cost_repo(sb);
-        let (_, c) = sb.layr(layr_bin(), Some(&main), ["trust", "remote", "add", "r1", "peer://127.0.0.1:7420"]).measure().unwrap();
+        let (_, c) =
+            sb.layr(layr_bin(), Some(&main), ["trust", "remote", "add", "r1", "peer://127.0.0.1:7420"]).measure().unwrap();
         assert_cost!(c, { FilesHashed == 0, ObjectsWritten == 0, DbOpens <= 5 });
     });
 }

@@ -1,14 +1,10 @@
+use crate::support::{layr_ok, run_layr};
 use std::fs;
 use std::process::Command;
-use crate::support::{layr_ok, run_layr};
 
 #[test]
 fn cli_regression_attar_164_cutover_defects() {
-    let home = std::env::temp_dir().join(format!(
-        "layr2-cli-164-{}-{}",
-        std::process::id(),
-        uuid::Uuid::now_v7().simple()
-    ));
+    let home = std::env::temp_dir().join(format!("layr2-cli-164-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
     let _ = fs::remove_dir_all(&home);
     fs::create_dir_all(&home).unwrap();
 
@@ -37,18 +33,14 @@ fn cli_regression_attar_164_cutover_defects() {
     );
 
     // Feature line WITHOUT ok.flag -> direct `layr merge feat-bad` into protected `main` MUST FAIL and NOT move main!
-    let base_sha = layr_ok(&home, Some(&main_dir), &["rev-parse", "@"])
-        .trim()
-        .to_string();
+    let base_sha = layr_ok(&home, Some(&main_dir), &["rev-parse", "@"]).trim().to_string();
     layr_ok(&home, Some(&main_dir), &["line", "new", "feat-bad"]);
     let bad_dir = home.join("projects/proj/lines/feat-bad");
     fs::write(bad_dir.join("app.txt"), "bad\n").unwrap();
     layr_ok(&home, Some(&bad_dir), &["commit", "-m", "bad change"]);
     let merge_bad = run_layr(&home, Some(&main_dir), &["merge", "feat-bad"]);
     assert!(!merge_bad.status.success(), "protected main MUST refuse direct merge when check.fast fails");
-    let main_after_bad = layr_ok(&home, Some(&main_dir), &["rev-parse", "@"])
-        .trim()
-        .to_string();
+    let main_after_bad = layr_ok(&home, Some(&main_dir), &["rev-parse", "@"]).trim().to_string();
     assert_eq!(main_after_bad, base_sha, "protected main MUST NOT advance on failed check");
 
     // Feature line WITH ok.flag + ignored build/ artifact in main -> direct `layr merge feat-good` MUST PASS and preserve build/!
@@ -78,13 +70,7 @@ fn cli_regression_attar_164_cutover_defects() {
     layr_ok(&home, Some(&main_dir), &["remote", "add", "github", bare.to_str().unwrap()]);
     layr_ok(&home, Some(&main_dir), &["push", "github"]);
     let refs_out = String::from_utf8(
-        Command::new("git")
-            .arg("--git-dir")
-            .arg(&bare)
-            .args(["for-each-ref", "--format=%(refname)"])
-            .output()
-            .unwrap()
-            .stdout,
+        Command::new("git").arg("--git-dir").arg(&bare).args(["for-each-ref", "--format=%(refname)"]).output().unwrap().stdout,
     )
     .unwrap();
     assert!(refs_out.contains("refs/heads/main"));
@@ -123,9 +109,7 @@ fn cli_regression_attar_164_cutover_defects() {
     assert!(qstatus.contains("file"), "unrelated dirty edit must remain visible in status: {qstatus}");
 
     // Now test COLLIDING unsaved edit on `feature`: queue run MUST refuse cleanly and keep edit!
-    let sha_before_collide = layr_ok(&home, Some(&qmain), &["rev-parse", "@"])
-        .trim()
-        .to_string();
+    let sha_before_collide = layr_ok(&home, Some(&qmain), &["rev-parse", "@"]).trim().to_string();
     layr_ok(&home, Some(&qmain), &["line", "new", "topic-b"]);
     let qtopic_b = home.join("projects/qsafe/lines/topic-b");
     fs::write(qtopic_b.join("feature"), "feat-v2\n").unwrap();

@@ -221,8 +221,10 @@ fn retry_preserves_interrupted_copies_and_refuses_replaced_roots() -> anyhow::Re
     fs::rename(lines.join("moved"), &dst)?; // The failed retry must retain the proof.
     if dst.metadata()?.created().is_ok() {
         repo.line_fork("main", "copy")?;
-        let saved = fs::read_dir(&repo.project_dir)?.flatten()
-            .find(|e| e.file_name().to_string_lossy().starts_with("interrupted-")).unwrap();
+        let saved = fs::read_dir(&repo.project_dir)?
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("interrupted-"))
+            .unwrap();
         assert_eq!(fs::read(saved.path().join("draft"))?, b"keep");
         assert!(!dst.join("draft").exists());
     } else {
@@ -262,7 +264,9 @@ fn empty_attach_and_parallel_restore_leave_no_staging_directories() -> anyhow::R
     fs::create_dir(&dst)?;
     let dep = repo.project_dir.join("lines/main/dep");
     fs::create_dir(&dep)?;
-    for i in 0..64 { fs::write(dep.join(format!("file{i}")), "input")?; }
+    for i in 0..64 {
+        fs::write(dep.join(format!("file{i}")), "input")?;
+    }
     repo.commit("main", CommitOptions { message: "baseline".into(), ..Default::default() })?;
     let copy = repo.line_new("copy", None, Some(&dst))?;
     assert_eq!(fs::read_dir(dst.join("dep"))?.count(), 64);

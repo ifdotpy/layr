@@ -21,9 +21,9 @@ fn recover_retained_work_by_id() -> anyhow::Result<()> {
     repo.create_private_layer("private", vec!["local".into()])?;
     fs::write(root.join("input"), "original")?;
     fs::write(root.join("removed"), "old")?;
-    let snap = |layer: &str| repo.commit("main", CommitOptions {
-        layer: Some(layer.into()), message: "baseline".into(), ..Default::default()
-    });
+    let snap = |layer: &str| {
+        repo.commit("main", CommitOptions { layer: Some(layer.into()), message: "baseline".into(), ..Default::default() })
+    };
     let head = snap("main")?[0].oid.clone();
     fs::write(root.join("local"), "first")?;
     let private = snap("private")?[0].oid.clone();
@@ -32,8 +32,13 @@ fn recover_retained_work_by_id() -> anyhow::Result<()> {
     // A staged gitlink needs no .gitmodules file. Its contents are a separate tree.
     fs::create_dir(root.join("module"))?;
     fs::write(root.join("module/nested"), "untracked")?;
-    assert!(Command::new("git").current_dir(&root)
-        .args(["update-index", "--add", "--cacheinfo", &format!("160000,{head},module")]).status()?.success());
+    assert!(
+        Command::new("git")
+            .current_dir(&root)
+            .args(["update-index", "--add", "--cacheinfo", &format!("160000,{head},module")])
+            .status()?
+            .success()
+    );
     let index = fs::read(layr_core::resolve_line_git_dir(&root)?.join("index"))?;
     // Live forks reset the index. Refuse to silently lose a staged submodule.
     assert!(repo.line_fork("main", "live").unwrap_err().to_string().contains("staged submodules"));
@@ -52,9 +57,9 @@ fn recover_retained_work_by_id() -> anyhow::Result<()> {
     assert_eq!(fs::read_to_string(manifest)?, empty);
     assert_eq!(repo.get_line("public")?.unwrap().layer_heads.len(), 1);
     assert!(!root.with_file_name("public").join("local").exists());
-    let run: Value = serde_json::from_slice(&cli(&[
-        "run", "--work", "--", "sh", "-c", "git ls-files --stage module && exit 1"
-    ]).output()?.stdout)?;
+    let run: Value = serde_json::from_slice(
+        &cli(&["run", "--work", "--", "sh", "-c", "git ls-files --stage module && exit 1"]).output()?.stdout,
+    )?;
     assert_eq!(run["tail"][0], format!("160000 {head} 0\tmodule"), "{run}");
     let id = run["run"]["id"].as_str().unwrap();
     let from = format!("run:{id}");
@@ -99,7 +104,9 @@ fn recover_retained_work_by_id() -> anyhow::Result<()> {
     assert!(!cli(&["fork", "unreadable", "--from", &from]).output()?.status.success());
     assert!(repo.get_line("unreadable")?.is_none());
     repo.db.write(|tx| {
-        for _ in 0..31 { tx.execute("INSERT INTO run_logs(commit_oid,object_id) VALUES ('','')", [])?; }
+        for _ in 0..31 {
+            tx.execute("INSERT INTO run_logs(commit_oid,object_id) VALUES ('','')", [])?;
+        }
         Ok(())
     })?;
     assert!(cli(&["run", "--", "true"]).output()?.status.success());
@@ -120,8 +127,8 @@ fn a_sibling_config_cannot_hide_work_files() -> anyhow::Result<()> {
     repo.commit("main", CommitOptions { message: "base".into(), ..Default::default() })?;
     let topic = repo.line_new("topic", Some("main"), None)?;
     let cli = |args: &[&str]| -> anyhow::Result<_> {
-        let out = Command::new(crate::support::layr_bin()).current_dir(&topic.path)
-            .arg("--home").arg(&home).args(args).output()?;
+        let out =
+            Command::new(crate::support::layr_bin()).current_dir(&topic.path).arg("--home").arg(&home).args(args).output()?;
         assert!(out.status.success(), "{args:?} {out:?}");
         Ok(out.stdout)
     };

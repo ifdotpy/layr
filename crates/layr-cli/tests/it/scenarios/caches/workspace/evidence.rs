@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
 
-use crate::support::{layr_bin, sandbox_for, Host};
+use crate::support::{Host, layr_bin, sandbox_for};
 use layr_testkit::{Backend, Sandbox};
 
 struct Project {
@@ -40,19 +40,31 @@ impl Project {
     /// A Ninja project whose `build` check copies `input` (relative to the line) to `out/result`.
     fn checked(label: &str, backend: Backend, input: &str) -> Option<Self> {
         let p = Self::ninja(label, backend)?;
-        fs::write(p.main.join("layr.toml"), format!("[caches.graph]\npath = \"out\"\nadapter = \"gn\"\n[checks.build]\n\
-            command = '''{}'''\n", ninja_build(input))).unwrap();
+        fs::write(
+            p.main.join("layr.toml"),
+            format!(
+                "[caches.graph]\npath = \"out\"\nadapter = \"gn\"\n[checks.build]\n\
+            command = '''{}'''\n",
+                ninja_build(input)
+            ),
+        )
+        .unwrap();
         Some(p)
     }
 
-    fn line(&self, name: &str) -> PathBuf { self.main.with_file_name(name) }
+    fn line(&self, name: &str) -> PathBuf {
+        self.main.with_file_name(name)
+    }
 
-    fn head(&self) -> String { self.repo.get_line("main").unwrap().unwrap().layer_heads["main"].clone() }
+    fn head(&self) -> String {
+        self.repo.get_line("main").unwrap().unwrap().layer_heads["main"].clone()
+    }
 
     /// `run --json` with `args`, and the reasons of its skipped saves.
     fn run(&self, args: &[&str]) -> (serde_json::Value, Vec<String>) {
         let run: serde_json::Value = serde_json::from_str(&self.ok(&[&["--json", "run"][..], args].concat())).unwrap();
-        let reasons = run["skipped_caches"].as_array().into_iter().flatten().map(|s| s["reason"].as_str().unwrap().to_owned()).collect();
+        let reasons =
+            run["skipped_caches"].as_array().into_iter().flatten().map(|s| s["reason"].as_str().unwrap().to_owned()).collect();
         (run, reasons)
     }
 
@@ -62,7 +74,9 @@ impl Project {
         out.stdout
     }
 
-    fn ok(&self, args: &[&str]) -> String { self.layr(&self.main, args) }
+    fn ok(&self, args: &[&str]) -> String {
+        self.layr(&self.main, args)
+    }
 
     /// Build `out` in `line` from an empty directory Layr recorded at HEAD.
     fn build(&self, line: &Path) {
@@ -94,7 +108,9 @@ impl Project {
 
 /// A shell command that builds `out/result` with Ninja from `input`, relative to the line.
 fn ninja_build(input: &str) -> String {
-    format!(r"mkdir -p out && printf 'rule copy\n  command = cp $in $out\nbuild result: copy ../{input}\n' >out/build.ninja && ninja -C out")
+    format!(
+        r"mkdir -p out && printf 'rule copy\n  command = cp $in $out\nbuild result: copy ../{input}\n' >out/build.ninja && ninja -C out"
+    )
 }
 
 /// Legacy 2.15.x rows (unprefixed toolchain, `version == 0`) remain warm by default for
@@ -110,11 +126,23 @@ fn legacy_rows_are_warm_by_default_and_rejected_when_strict(backend: Backend) {
     let (tree, bytes) = p.repo.pool.ingest_dir_as_cache_tree(&out).unwrap();
     let platform = layr_cache::PlatformKey::for_workspace("gn", &p.main);
     let now = layr_core::now_unix();
-    layr_cache::CacheManager::record_entry(&p.repo, &layr_cache::CacheEntryRecord {
-        commit_oid: a.clone(), cache_name: "graph".into(), os: platform.os, arch: platform.arch, toolchain: platform.toolchain,
-        format: layr_core::db::CACHE_FORMAT_TREE.into(),
-        tree_id: tree, baseline_mtime: 1, bytes, created_at: now, last_used_at: now,
-    }).unwrap();
+    layr_cache::CacheManager::record_entry(
+        &p.repo,
+        &layr_cache::CacheEntryRecord {
+            commit_oid: a.clone(),
+            cache_name: "graph".into(),
+            os: platform.os,
+            arch: platform.arch,
+            toolchain: platform.toolchain,
+            format: layr_core::db::CACHE_FORMAT_TREE.into(),
+            tree_id: tree,
+            baseline_mtime: 1,
+            bytes,
+            created_at: now,
+            last_used_at: now,
+        },
+    )
+    .unwrap();
     fs::write(p.main.join("input"), "B").unwrap();
     p.ok(&["snap", "-m", "B"]);
 
@@ -125,8 +153,11 @@ fn legacy_rows_are_warm_by_default_and_rejected_when_strict(backend: Backend) {
     assert_eq!(p.rebuilt("warm"), "B");
 
     // Strict opt-out (`LAYR_CACHE_LEGACY_ROWS=0`): legacy row is rejected.
-    let strict = p.sb.layr(layr_bin(), Some(&p.main), ["fork", "strict", "--mount", "graph", "--json"])
-        .env("LAYR_CACHE_LEGACY_ROWS", "0").run().unwrap();
+    let strict =
+        p.sb.layr(layr_bin(), Some(&p.main), ["fork", "strict", "--mount", "graph", "--json"])
+            .env("LAYR_CACHE_LEGACY_ROWS", "0")
+            .run()
+            .unwrap();
     assert!(strict.success, "{}\n{}", strict.stdout, strict.stderr);
     let json: serde_json::Value = serde_json::from_str(&strict.stdout).unwrap();
     assert!(json["caches"]["graph"].as_str().unwrap().contains("row_mismatch"), "{json}");
@@ -214,7 +245,11 @@ layr_testkit::backends!(fuse_donor, [fuse], live_fuse_manual_save_and_fork_work_
 /// graph pass as built at HEAD.
 fn an_unreadable_link_does_not_make_a_restored_graph_exact(backend: Backend) {
     let Some(p) = Project::ninja("loop-link", backend) else { return };
-    fs::write(p.main.join("layr.toml"), "[caches.graph]\npath = \"out\"\nadapter = \"gn\"\n[checks.unrelated]\ncommand = \"test -f input\"\n").unwrap();
+    fs::write(
+        p.main.join("layr.toml"),
+        "[caches.graph]\npath = \"out\"\nadapter = \"gn\"\n[checks.unrelated]\ncommand = \"test -f input\"\n",
+    )
+    .unwrap();
     p.ok(&["snap", "-m", "A"]);
     let (run, skipped) = p.run(&["--save-caches", "--", "sh", "-c", &format!("{} && ln -s loop out/loop", ninja_build("input"))]);
     assert!(skipped.is_empty() && p.rows() == 1, "{run}");
@@ -237,16 +272,25 @@ layr_testkit::backends!(loop_link, [plain, btrfs, overlayfs, fuse], an_unreadabl
 fn an_existing_empty_graph_on_a_read_only_mount_is_read_only() {
     let Some(p) = Project::ninja("read-only-empty", Backend::Plain) else { return };
     let ns = ["-U", "-m", "--map-current-user", "--keep-caps"];
-    if !Command::new("unshare").args(ns).args(["mount", "--bind"]).args([&p.main, &p.main]).output().is_ok_and(|o| o.status.success()) {
+    if !Command::new("unshare")
+        .args(ns)
+        .args(["mount", "--bind"])
+        .args([&p.main, &p.main])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
         eprintln!("skipping: no unprivileged mount namespace");
         return;
     }
     p.ok(&["snap", "-m", "A"]);
     fs::create_dir(p.main.join("out")).unwrap();
     let main = p.main.display();
-    let script = format!("mount --bind {main} {main} && mount -o remount,ro,bind {main} && cd {main} && exec \"$0\" --home \"$1\" cache warm graph");
+    let script = format!(
+        "mount --bind {main} {main} && mount -o remount,ro,bind {main} && cd {main} && exec \"$0\" --home \"$1\" cache warm graph"
+    );
     let args = ns.iter().map(Into::into).chain(["sh".into(), "-c".into(), script.into(), layr_bin().into(), p.sb.home().into()]);
-    let out = p.sb.cmd("unshare", None, args.collect::<Vec<std::ffi::OsString>>()).env("LAYR_ROOT", p.sb.layr_root()).run().unwrap();
+    let out =
+        p.sb.cmd("unshare", None, args.collect::<Vec<std::ffi::OsString>>()).env("LAYR_ROOT", p.sb.layr_root()).run().unwrap();
     assert!(out.success && out.stdout.contains("read_only: cache path is not writable"), "{}\n{}", out.stdout, out.stderr);
     assert_eq!(fs::read_dir(p.main.join("out")).unwrap().count(), 0);
 }
@@ -271,8 +315,11 @@ fn a_put_back_input_is_written(backend: Backend) {
     p.ok(&["snap", "-m", "A"]);
     p.ok(&["cache", "warm", "graph"]);
     p.build(&p.main);
-    let put_back = Command::new("sh").current_dir(&p.main)
-        .args(["-c", "cp -p input ref && echo Z >input && ninja -C out && cat ref >input && touch -r ref input && rm ref"]).output().unwrap();
+    let put_back = Command::new("sh")
+        .current_dir(&p.main)
+        .args(["-c", "cp -p input ref && echo Z >input && ninja -C out && cat ref >input && touch -r ref input && rm ref"])
+        .output()
+        .unwrap();
     assert!(put_back.status.success(), "{put_back:?}");
     assert_eq!(fs::read_to_string(p.main.join("out/result")).unwrap(), "Z\n");
     let save: serde_json::Value = serde_json::from_str(&p.ok(&["--json", "cache", "save", "graph"])).unwrap();
@@ -295,7 +342,8 @@ fn a_directory_moved_and_put_back_is_written(backend: Backend) {
     fs::write(p.main.join("src/input"), "A").unwrap();
     std::os::unix::fs::symlink("generated", p.main.join("config")).unwrap();
     p.ok(&["snap", "-m", "A"]);
-    let (run, skipped) = p.run(&["--save-caches", "--", "sh", "-c", &format!("{} && echo new >generated", ninja_build("src/input"))]);
+    let (run, skipped) =
+        p.run(&["--save-caches", "--", "sh", "-c", &format!("{} && echo new >generated", ninja_build("src/input"))]);
     assert!(skipped.is_empty() && p.rows() == 1, "{run}");
     let dance = "mv src ref && mkdir src && echo Z >src/input && ninja -C out && rm -r src && mv ref src";
     let (run, skipped) = p.run(&["--save-caches", "--", "sh", "-c", dance]);
@@ -337,9 +385,12 @@ fn repeated_save_of_unchanged_restored_tree_stays_warm(backend: Backend) {
     }
     p.ok(&["fork", "f2", "--mount", "graph"]);
     let dry = Command::new("ninja").args(["-C"]).arg(p.line("f2").join("out")).arg("-n").output().unwrap();
-    assert!(dry.status.success() && String::from_utf8_lossy(&dry.stdout).contains("no work to do"),
+    assert!(
+        dry.status.success() && String::from_utf8_lossy(&dry.stdout).contains("no work to do"),
         "expected warm no-op after repeated save: stdout={} stderr={}",
-        String::from_utf8_lossy(&dry.stdout), String::from_utf8_lossy(&dry.stderr));
+        String::from_utf8_lossy(&dry.stdout),
+        String::from_utf8_lossy(&dry.stderr)
+    );
 
     // Two-graph sibling warm must never erase put-back ctime evidence for the other graph.
     let cfg = "[caches.one]\npath = \"one\"\nadapter = \"gn\"\n[caches.two]\npath = \"two\"\nadapter = \"gn\"\n";
@@ -357,17 +408,25 @@ fn repeated_save_of_unchanged_restored_tree_stays_warm(backend: Backend) {
     mk(&p2.main.join("two"));
     p2.ok(&["cache", "save", "one"]);
     p2.ok(&["cache", "save", "two"]);
-    let put = Command::new("sh").current_dir(&p2.main).args([
-        "-c", "cp -p input ref && echo Z >input && ninja -C one && sleep .04 && cat ref >input && touch -r ref input && rm ref",
-    ]).output().unwrap();
+    let put = Command::new("sh")
+        .current_dir(&p2.main)
+        .args([
+            "-c",
+            "cp -p input ref && echo Z >input && ninja -C one && sleep .04 && cat ref >input && touch -r ref input && rm ref",
+        ])
+        .output()
+        .unwrap();
     assert!(put.status.success(), "{put:?}");
     p2.ok(&["cache", "warm", "two"]);
     p2.ok(&["cache", "save", "one"]);
     p2.ok(&["fork", "next", "--mount", "one"]);
     assert_eq!(fs::read_to_string(p2.line("next").join("one/result")).unwrap(), "Z\n");
     assert!(Command::new("ninja").arg("-C").arg(p2.line("next").join("one")).output().unwrap().status.success());
-    assert_eq!(fs::read_to_string(p2.line("next").join("one/result")).unwrap(), "A\n",
-        "warming sibling `two` must not hide put-back edit on `one`");
+    assert_eq!(
+        fs::read_to_string(p2.line("next").join("one/result")).unwrap(),
+        "A\n",
+        "warming sibling `two` must not hide put-back edit on `one`"
+    );
 }
 layr_testkit::backends!(resave_warm, [plain, btrfs, fuse], repeated_save_of_unchanged_restored_tree_stays_warm);
 
@@ -396,9 +455,17 @@ fn a_row_naming_another_build_is_not_restored(backend: Backend) {
     fs::write(p.main.join("input"), "B").unwrap();
     p.ok(&["snap", "-m", "B"]);
     let b = p.head();
-    p.repo.db.write(|tx| Ok(tx.execute("INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id,
+    p.repo
+        .db
+        .write(|tx| {
+            Ok(tx.execute(
+                "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id,
         baseline_mtime, bytes, created_at, last_used_at) SELECT ?1, cache_name, os, arch, toolchain, tree_id, baseline_mtime,
-        bytes, created_at, last_used_at FROM cache_entries", [&b])?)).unwrap();
+        bytes, created_at, last_used_at FROM cache_entries",
+                [&b],
+            )?)
+        })
+        .unwrap();
     let (outcome, result) = p.fork("next", &[]);
     assert!(outcome.contains("row_mismatch"), "{outcome}");
     assert_eq!(result, None);
@@ -439,7 +506,11 @@ fn a_graph_is_not_published_as_an_image() {
     assert_eq!(only["skipped"][0]["reason"], "image", "{only}");
     assert!(only["saved"].as_array().unwrap().is_empty(), "{only}");
     let both: serde_json::Value = serde_json::from_str(&p.ok(&["--json", "cache", "save", "graph", "--erofs"])).unwrap();
-    assert_eq!((&both["saved"][0]["image"], &both["saved"][0]["image_skipped"]), (&serde_json::Value::Null, &"image".into()), "{both}");
+    assert_eq!(
+        (&both["saved"][0]["image"], &both["saved"][0]["image_skipped"]),
+        (&serde_json::Value::Null, &"image".into()),
+        "{both}"
+    );
 }
 
 /// The client mounts an image by name only from a daemon that advertises `raw_images_by_name`.
@@ -447,7 +518,11 @@ fn a_graph_is_not_published_as_an_image() {
 fn a_mount_by_name_needs_a_daemon_that_attaches_only_raw_images() {
     use std::io::{Read, Write};
     let p = Project::new("legacy-daemon", Backend::Plain, "");
-    let socket = std::path::PathBuf::from(format!("/tmp/layr-node-{}-{}.sock", std::process::id(), p.sb.home().display().to_string().len()));
+    let socket = std::path::PathBuf::from(format!(
+        "/tmp/layr-node-{}-{}.sock",
+        std::process::id(),
+        p.sb.home().display().to_string().len()
+    ));
     let _ = fs::remove_file(&socket);
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let daemon = std::thread::spawn(move || {
@@ -466,10 +541,37 @@ fn a_mount_by_name_needs_a_daemon_that_attaches_only_raw_images() {
     fs::write(p.main.join("target/own"), "own").unwrap();
     let socket_arg = socket.to_string_lossy().into_owned();
     let workspace = p.main.to_string_lossy().into_owned();
-    let out = p.sb.layr(layr_bin(), Some(&p.main), ["-p", "demo", "node", "mount", "--socket", &socket_arg, "--workspace", &workspace, "--pod-id", "pod"]).run().unwrap();
+    let out =
+        p.sb.layr(
+            layr_bin(),
+            Some(&p.main),
+            ["-p", "demo", "node", "mount", "--socket", &socket_arg, "--workspace", &workspace, "--pod-id", "pod"],
+        )
+        .run()
+        .unwrap();
     assert!(!out.success && out.stderr.contains("--tree-id"), "{}\n{}", out.stdout, out.stderr);
     let state_id = "a".repeat(64);
-    let out2 = p.sb.layr(layr_bin(), Some(&p.main), ["-p", "demo", "node", "mount", "--socket", &socket_arg, "--workspace", &workspace, "--pod-id", "pod", "--from-state", &state_id]).run().unwrap();
+    let out2 =
+        p.sb.layr(
+            layr_bin(),
+            Some(&p.main),
+            [
+                "-p",
+                "demo",
+                "node",
+                "mount",
+                "--socket",
+                &socket_arg,
+                "--workspace",
+                &workspace,
+                "--pod-id",
+                "pod",
+                "--from-state",
+                &state_id,
+            ],
+        )
+        .run()
+        .unwrap();
     assert!(!out2.success && out2.stderr.contains("--tree-id"), "{}\n{}", out2.stdout, out2.stderr);
     assert_eq!(daemon.join().unwrap(), ["GET /v1/health HTTP/1.1", "GET /v1/health HTTP/1.1"]);
     assert_eq!(fs::read_to_string(p.main.join("target/own")).unwrap(), "own");
@@ -516,11 +618,20 @@ fn node_project(label: &str, backend: Backend, manager: &str) -> Option<Project>
         eprintln!("skipping: {manager} unavailable");
         return None;
     }
-    let p = Project::new(label, backend, &format!(
-        "[caches.deps]\npath = \"node_modules\"\nadapter = \"{manager}\"\n[checks.build]\ncommand = \"{} && cat node_modules/dep/version\"\n",
-        install_argv(manager).join(" ")));
+    let p = Project::new(
+        label,
+        backend,
+        &format!(
+            "[caches.deps]\npath = \"node_modules\"\nadapter = \"{manager}\"\n[checks.build]\ncommand = \"{} && cat node_modules/dep/version\"\n",
+            install_argv(manager).join(" ")
+        ),
+    );
     let store = p.sb.home().join("node-store");
-    fs::write(p.main.join(".npmrc"), format!("offline=true\naudit=false\nfund=false\nupdate-notifier=false\nstore-dir={}\n", store.display())).unwrap();
+    fs::write(
+        p.main.join(".npmrc"),
+        format!("offline=true\naudit=false\nfund=false\nupdate-notifier=false\nstore-dir={}\n", store.display()),
+    )
+    .unwrap();
     p.lock(manager, "A");
     Some(p)
 }
@@ -528,7 +639,9 @@ fn node_project(label: &str, backend: Backend, manager: &str) -> Option<Project>
 impl Project {
     /// Vendor `dep` at `version` as `vendor/dep-<semver>.tgz` and lock it without installing. Each
     /// version has its own tarball: managers cache a tarball by its path.
-    fn lock(&self, manager: &str, version: &str) { self.lock_pinned(manager, version, "") }
+    fn lock(&self, manager: &str, version: &str) {
+        self.lock_pinned(manager, version, "")
+    }
 
     /// [`Self::lock`] with `pinned` (`"packageManager":"<manager>@<version>",` or empty) in the
     /// manifest.
@@ -539,11 +652,22 @@ impl Project {
         fs::write(pkg.join("package.json"), format!(r#"{{"name":"dep","version":"{semver}"}}"#)).unwrap();
         fs::write(pkg.join("version"), version).unwrap();
         fs::create_dir_all(self.main.join("vendor")).unwrap();
-        let pack = Command::new("npm").args(["pack", "--pack-destination"]).arg(self.main.join("vendor"))
-            .current_dir(&pkg).env("HOME", self.sb.home()).output().unwrap();
+        let pack = Command::new("npm")
+            .args(["pack", "--pack-destination"])
+            .arg(self.main.join("vendor"))
+            .current_dir(&pkg)
+            .env("HOME", self.sb.home())
+            .output()
+            .unwrap();
         assert!(pack.status.success(), "{pack:?}");
-        fs::write(self.main.join("package.json"), format!(r#"{{"name":"app","version":"1.0.0",{pinned}"dependencies":{{"dep":"file:vendor/dep-{semver}.tgz"}}}}"#)).unwrap();
-        for lock in ["package-lock.json", "pnpm-lock.yaml", "yarn.lock"] { let _ = fs::remove_file(self.main.join(lock)); }
+        fs::write(
+            self.main.join("package.json"),
+            format!(r#"{{"name":"app","version":"1.0.0",{pinned}"dependencies":{{"dep":"file:vendor/dep-{semver}.tgz"}}}}"#),
+        )
+        .unwrap();
+        for lock in ["package-lock.json", "pnpm-lock.yaml", "yarn.lock"] {
+            let _ = fs::remove_file(self.main.join(lock));
+        }
         // Yarn 1 locks only by installing: into a folder outside the line.
         let modules = self.sb.home().join(format!("lock-modules-{version}")).display().to_string();
         let args: &[&str] = match manager {
@@ -557,11 +681,14 @@ impl Project {
 
     /// Declare `deps` with `adapter`.
     fn declare(&self, adapter: &str) {
-        fs::write(self.main.join("layr.toml"), format!("[caches.deps]\npath = \"node_modules\"\nadapter = \"{adapter}\"\n")).unwrap();
+        fs::write(self.main.join("layr.toml"), format!("[caches.deps]\npath = \"node_modules\"\nadapter = \"{adapter}\"\n"))
+            .unwrap();
     }
 
     /// The `deps` version in `line`, if installed.
-    fn dep(&self, line: &str) -> Option<String> { fs::read_to_string(self.line(line).join("node_modules/dep/version")).ok() }
+    fn dep(&self, line: &str) -> Option<String> {
+        fs::read_to_string(self.line(line).join("node_modules/dep/version")).ok()
+    }
 
     /// Install `manager`'s lockfile in `line` by hand.
     fn install(&self, line: &Path, manager: &str) {
@@ -578,7 +705,8 @@ impl Project {
 
     /// The `deps` row and what `build` printed.
     fn check(&self) -> (serde_json::Value, String) {
-        let run: serde_json::Value = serde_json::from_str(&self.ok(&["--json", "run", "--check", "build", "--save-caches"])).unwrap();
+        let run: serde_json::Value =
+            serde_json::from_str(&self.ok(&["--json", "run", "--check", "build", "--save-caches"])).unwrap();
         let printed = run["tail"].as_array().and_then(|t| t.last()?.as_str()).unwrap_or_default().to_owned();
         (run, printed)
     }
@@ -616,7 +744,8 @@ fn an_install_publishes_while_its_record_matches_the_lockfile(backend: Backend) 
         let report = p.fork_cache("b", "deps");
         assert!(report.starts_with("exact"), "{report}");
         assert_eq!(p.dep("b").as_deref(), Some("B"));
-        let record = p.line("b").join(if manager == "npm" { "node_modules/.package-lock.json" } else { "node_modules/.pnpm/lock.yaml" });
+        let record =
+            p.line("b").join(if manager == "npm" { "node_modules/.package-lock.json" } else { "node_modules/.pnpm/lock.yaml" });
         assert!(fs::read_to_string(&record).unwrap().contains("dep-2.0.0.tgz"), "{}", record.display());
         assert_eq!(fs::read_to_string(p.line("a").join("node_modules/dep/version")).unwrap(), "A");
 
@@ -627,7 +756,11 @@ fn an_install_publishes_while_its_record_matches_the_lockfile(backend: Backend) 
         assert!(report.starts_with("cold"), "{report}");
 
         // The lockfile names the manager, whatever Node alias is declared.
-        fs::write(p.main.join("package.json"), r#"{"name":"app","version":"1.0.0","dependencies":{"dep":"file:vendor/dep-2.0.0.tgz"}}"#).unwrap();
+        fs::write(
+            p.main.join("package.json"),
+            r#"{"name":"app","version":"1.0.0","dependencies":{"dep":"file:vendor/dep-2.0.0.tgz"}}"#,
+        )
+        .unwrap();
         p.declare(if manager == "npm" { "pnpm" } else { "npm" });
         p.ok(&["snap", "-m", "alias"]);
         let report = p.fork_cache("alias", "deps");
@@ -649,18 +782,27 @@ layr_testkit::backends!(manual_install, [plain, btrfs, fuse], an_install_publish
 fn a_workspace_root_restores_before_its_packages(backend: Backend) {
     let Some(p) = node_project("node-workspace", backend, "pnpm") else { return };
     fs::create_dir_all(p.main.join("packages/a")).unwrap();
-    fs::write(p.main.join("packages/a/package.json"), r#"{"name":"a","version":"1.0.0","dependencies":{"dep":"file:../../vendor/dep-1.0.0.tgz"}}"#).unwrap();
+    fs::write(
+        p.main.join("packages/a/package.json"),
+        r#"{"name":"a","version":"1.0.0","dependencies":{"dep":"file:../../vendor/dep-1.0.0.tgz"}}"#,
+    )
+    .unwrap();
     fs::write(p.main.join("pnpm-workspace.yaml"), "packages:\n  - packages/*\n").unwrap();
-    fs::write(p.main.join("layr.toml"), "[caches.root]\npath = \"node_modules\"\nadapter = \"pnpm\"\n\
+    fs::write(
+        p.main.join("layr.toml"),
+        "[caches.root]\npath = \"node_modules\"\nadapter = \"pnpm\"\n\
         [caches.pkg_a]\npath = \"packages/a/node_modules\"\nadapter = \"pnpm\"\n\
-        [checks.build]\ncommand = \"pnpm install --frozen-lockfile && cat node_modules/dep/version\"\n").unwrap();
+        [checks.build]\ncommand = \"pnpm install --frozen-lockfile && cat node_modules/dep/version\"\n",
+    )
+    .unwrap();
     p.lock("pnpm", "A");
     p.ok(&["snap", "-m", "A"]);
     let (run, printed) = p.check();
     assert_eq!(printed, "A", "{run}");
     assert!(run.get("skipped_caches").is_none(), "{run}");
     assert_eq!(p.rows(), 2, "{run}");
-    let json: serde_json::Value = serde_json::from_str(&p.ok(&["fork", "next", "--mount", "pkg_a", "--mount", "root", "--json"])).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&p.ok(&["fork", "next", "--mount", "pkg_a", "--mount", "root", "--json"])).unwrap();
     for cache in ["root", "pkg_a"] {
         assert!(json["caches"][cache].as_str().unwrap().starts_with("exact"), "{json}");
     }
@@ -674,7 +816,12 @@ layr_testkit::backends!(pnpm_workspace, [plain, btrfs, fuse], a_workspace_root_r
 fn an_install_without_a_lockfile_belongs_to_its_declared_manager(backend: Backend) {
     let Some(p) = node_project("node-nolock", backend, "npm") else { return };
     fs::remove_file(p.main.join("package-lock.json")).unwrap();
-    let out = Command::new("npm").args(["install", "--no-package-lock"]).current_dir(&p.main).env("HOME", p.sb.home()).output().unwrap();
+    let out = Command::new("npm")
+        .args(["install", "--no-package-lock"])
+        .current_dir(&p.main)
+        .env("HOME", p.sb.home())
+        .output()
+        .unwrap();
     assert!(out.status.success(), "{out:?}");
     p.ok(&["snap", "-m", "A"]);
     assert_eq!(p.save(&p.main, "deps"), None);
@@ -732,20 +879,35 @@ fn quoted_and_grouped_yarn_patterns_match_the_record(backend: Backend) {
         assert!(out.status.success(), "{out:?}");
     };
     fs::rename(p.main.join("vendor/dep-1.0.0.tgz"), p.main.join("vendor/A, B\"C.tgz")).unwrap();
-    fs::write(p.main.join("package.json"), r#"{"name":"app","version":"1.0.0","dependencies":{"dep":"file:./vendor/A, B\"C.tgz"}}"#).unwrap();
+    fs::write(
+        p.main.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","dependencies":{"dep":"file:./vendor/A, B\"C.tgz"}}"#,
+    )
+    .unwrap();
     fs::remove_file(p.main.join("yarn.lock")).unwrap();
     yarn(&["install", "--offline"]);
     // Two ranges of `other` from an offline mirror: the root's and a workspace package's.
     let other = p.sb.home().join("other");
     fs::create_dir_all(&other).unwrap();
     fs::write(other.join("package.json"), r#"{"name":"other","version":"1.0.0"}"#).unwrap();
-    let pack = Command::new("npm").args(["pack", "--pack-destination"]).arg(p.main.join("vendor")).current_dir(&other).env("HOME", p.sb.home()).output().unwrap();
+    let pack = Command::new("npm")
+        .args(["pack", "--pack-destination"])
+        .arg(p.main.join("vendor"))
+        .current_dir(&other)
+        .env("HOME", p.sb.home())
+        .output()
+        .unwrap();
     assert!(pack.status.success(), "{pack:?}");
     fs::write(p.main.join(".yarnrc"), "yarn-offline-mirror \"./vendor\"\n").unwrap();
     fs::create_dir_all(p.main.join("packages/x")).unwrap();
-    fs::write(p.main.join("packages/x/package.json"), r#"{"name":"x","version":"1.0.0","dependencies":{"other":"~1.0.0"}}"#).unwrap();
-    fs::write(p.main.join("package.json"), r#"{"name":"app","version":"1.0.0","private":true,"workspaces":["packages/*"],
-        "dependencies":{"dep":"file:./vendor/A, B\"C.tgz","other":"^1.0.0"}}"#).unwrap();
+    fs::write(p.main.join("packages/x/package.json"), r#"{"name":"x","version":"1.0.0","dependencies":{"other":"~1.0.0"}}"#)
+        .unwrap();
+    fs::write(
+        p.main.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","private":true,"workspaces":["packages/*"],
+        "dependencies":{"dep":"file:./vendor/A, B\"C.tgz","other":"^1.0.0"}}"#,
+    )
+    .unwrap();
     let mut lock = fs::read_to_string(p.main.join("yarn.lock")).unwrap();
     assert!(lock.contains("\n\"dep@file:./vendor/A, B\\\"C.tgz\":\n"), "{lock}");
     lock.push_str("\nother@^1.0.0, other@~1.0.0:\n  version \"1.0.0\"\n  resolved \"https://registry.yarnpkg.com/other/-/other-1.0.0.tgz\"\n");
@@ -767,14 +929,21 @@ layr_testkit::backends!(yarn_quoted, [plain, btrfs, fuse], quoted_and_grouped_ya
 /// the command replaced with an outside link fails only its own save.
 fn a_trailing_slash_names_the_same_cache(backend: Backend) {
     let Some(p) = node_project("node-slash", backend, "yarn") else { return };
-    fs::write(p.main.join("layr.toml"), "[caches.deps]\npath = \"node_modules/\"\nadapter = \"yarn\"\n\
-        [caches.bin]\npath = \"./bin/\"\nadapter = \"none\"\n").unwrap();
+    fs::write(
+        p.main.join("layr.toml"),
+        "[caches.deps]\npath = \"node_modules/\"\nadapter = \"yarn\"\n\
+        [caches.bin]\npath = \"./bin/\"\nadapter = \"none\"\n",
+    )
+    .unwrap();
     let install = "yarn install --offline --frozen-lockfile && mkdir -p bin && cp node_modules/dep/version bin/dep";
     p.ok(&["snap", "-m", "A"]);
     let (run, skipped) = p.run(&["--save-caches", "--", "sh", "-c", install]);
     assert!(skipped.is_empty() && p.rows() == 2, "{run}");
-    let fork: serde_json::Value = serde_json::from_str(&p.ok(&["fork", "a", "--mount", "deps", "--mount", "bin", "--json"])).unwrap();
-    for cache in ["deps", "bin"] { assert!(fork["caches"][cache].as_str().unwrap().starts_with("exact"), "{fork}"); }
+    let fork: serde_json::Value =
+        serde_json::from_str(&p.ok(&["fork", "a", "--mount", "deps", "--mount", "bin", "--json"])).unwrap();
+    for cache in ["deps", "bin"] {
+        assert!(fork["caches"][cache].as_str().unwrap().starts_with("exact"), "{fork}");
+    }
     assert_eq!(p.dep("a").as_deref(), Some("A"));
     assert_eq!(fs::read_to_string(p.line("a").join("bin/dep")).unwrap(), "A");
 
@@ -782,7 +951,8 @@ fn a_trailing_slash_names_the_same_cache(backend: Backend) {
     p.ok(&["snap", "-m", "B"]);
     let outside = p.sb.home().join("outside");
     fs::create_dir_all(&outside).unwrap();
-    let (run, _) = p.run(&["--save-caches", "--", "sh", "-c", &format!("{install} && rm -rf bin && ln -s {} bin", outside.display())]);
+    let (run, _) =
+        p.run(&["--save-caches", "--", "sh", "-c", &format!("{install} && rm -rf bin && ln -s {} bin", outside.display())]);
     assert!(run.to_string().contains("unsafe cache dir"), "{run}");
     assert_eq!(p.rows(), 3, "{run}");
     assert!(p.fork_cache("b", "deps").starts_with("exact"));
@@ -824,7 +994,11 @@ fn a_link_the_lockfile_moved_is_not_installed(backend: Backend) {
         fs::write(p.main.join(name).join("version"), name).unwrap();
     }
     let npm = |target: &str, args: &[&str]| {
-        fs::write(p.main.join("package.json"), format!(r#"{{"name":"app","version":"1.0.0","dependencies":{{"dep":"file:./{target}"}}}}"#)).unwrap();
+        fs::write(
+            p.main.join("package.json"),
+            format!(r#"{{"name":"app","version":"1.0.0","dependencies":{{"dep":"file:./{target}"}}}}"#),
+        )
+        .unwrap();
         let out = Command::new("npm").args(args).current_dir(&p.main).env("HOME", p.sb.home()).output().unwrap();
         assert!(out.status.success(), "{out:?}");
     };
@@ -840,7 +1014,12 @@ fn a_link_the_lockfile_moved_is_not_installed(backend: Backend) {
     assert!(p.fork_cache("b", "deps").starts_with("exact"));
     assert_eq!(p.dep("b").as_deref(), Some("B"));
 
-    let pack = Command::new("npm").args(["pack", "--pack-destination", ".."]).current_dir(p.main.join("C")).env("HOME", p.sb.home()).output().unwrap();
+    let pack = Command::new("npm")
+        .args(["pack", "--pack-destination", ".."])
+        .current_dir(p.main.join("C"))
+        .env("HOME", p.sb.home())
+        .output()
+        .unwrap();
     assert!(pack.status.success(), "{pack:?}");
     npm("dep-2.0.0.tgz", &["install", "--package-lock-only"]);
     p.ok(&["snap", "-m", "C"]);
@@ -898,7 +1077,10 @@ fn a_skipped_install_names_its_restored_revision(backend: Backend) {
     assert_eq!(p.save(&p.main, "deps"), None);
     p.fork_cache("first", "deps");
     let first = p.line("first");
-    let run: serde_json::Value = serde_json::from_str(&p.layr(&first, &["--json", "run", "--save-caches", "--", "sh", "-c", "rm node_modules/.package-lock.json"])).unwrap();
+    let run: serde_json::Value = serde_json::from_str(
+        &p.layr(&first, &["--json", "run", "--save-caches", "--", "sh", "-c", "rm node_modules/.package-lock.json"]),
+    )
+    .unwrap();
     let skip = serde_json::json!([{ "cache_name": "deps", "requested_commit": a, "origin_commit": a, "reason": "unverified" }]);
     assert_eq!(run["skipped_caches"], skip, "{run}");
     fs::remove_file(first.join("node_modules/.package-lock.json")).unwrap();
@@ -916,10 +1098,17 @@ fn a_restore_keeps_an_output_named_like_its_probe() {
     p.ok(&["snap", "-m", "A"]);
     p.ok(&["cache", "warm", "graph"]);
     let script = "echo kept >out/.layr-write-probe.$$ && exec \"$0\" --home \"$1\" cache warm graph";
-    let out = p.sb.cmd("sh", Some(&p.main), ["-c", script, &layr_bin().display().to_string(), &p.sb.home().display().to_string()])
-        .env("LAYR_ROOT", p.sb.layr_root()).run().unwrap();
+    let out =
+        p.sb.cmd("sh", Some(&p.main), ["-c", script, &layr_bin().display().to_string(), &p.sb.home().display().to_string()])
+            .env("LAYR_ROOT", p.sb.layr_root())
+            .run()
+            .unwrap();
     assert!(out.success, "{}\n{}", out.stdout, out.stderr);
-    let kept: Vec<_> = fs::read_dir(p.main.join("out")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".layr-write-probe.")).collect();
+    let kept: Vec<_> = fs::read_dir(p.main.join("out"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".layr-write-probe."))
+        .collect();
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert_eq!(fs::read_to_string(kept[0].path()).unwrap(), "kept\n");
 }
@@ -931,16 +1120,24 @@ fn a_restore_keeps_an_output_named_like_its_probe() {
 fn a_remounted_overlay_saves_what_it_shows() {
     let p = Project::new("remount", Backend::Plain, "[caches.bin]\npath = \"bin\"\nadapter = \"none\"\n");
     let ns = ["-U", "-m", "--map-current-user", "--keep-caps"];
-    if !Command::new("unshare").args(ns).args(["mount", "-t", "tmpfs", "tmpfs", "/mnt"]).output().is_ok_and(|o| o.status.success()) {
+    if !Command::new("unshare")
+        .args(ns)
+        .args(["mount", "-t", "tmpfs", "tmpfs", "/mnt"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
         eprintln!("skipping: no unprivileged mount namespace");
         return;
     }
     p.ok(&["snap", "-m", "A"]);
     let base = p.sb.home().join("overlay");
-    for dir in ["a", "b", "fixed", "upper", "work"] { fs::create_dir_all(base.join(dir)).unwrap(); }
+    for dir in ["a", "b", "fixed", "upper", "work"] {
+        fs::create_dir_all(base.join(dir)).unwrap();
+    }
     fs::create_dir_all(p.main.join("bin")).unwrap();
     // Two private tmpfs lowers, bound in turn at one path, show the same file key; the upper is native.
-    let script = format!(r#"set -e
+    let script = format!(
+        r#"set -e
 B={base}
 for x in a b; do mount -t tmpfs tmpfs $B/$x; mkdir $B/$x/lower; echo $x >$B/$x/lower/file; done
 for i in $(seq 100); do
@@ -954,22 +1151,43 @@ for x in a b; do
   stat -c '%d %i %Z.%z' "$2/file"
   "$0" --home "$1" cache save bin
   umount "$2"; umount $B/fixed
-done"#, base = base.display());
+done"#,
+        base = base.display()
+    );
     let main_bin = p.main.join("bin").display().to_string();
-    let args = ns.iter().map(Into::into).chain(["sh".into(), "-c".into(), script.into(), layr_bin().into(), p.sb.home().into(), main_bin.into()]);
-    let out = p.sb.cmd("unshare", Some(&p.main), args.collect::<Vec<std::ffi::OsString>>()).env("LAYR_ROOT", p.sb.layr_root()).run().unwrap();
+    let args = ns.iter().map(Into::into).chain([
+        "sh".into(),
+        "-c".into(),
+        script.into(),
+        layr_bin().into(),
+        p.sb.home().into(),
+        main_bin.into(),
+    ]);
+    let out =
+        p.sb.cmd("unshare", Some(&p.main), args.collect::<Vec<std::ffi::OsString>>())
+            .env("LAYR_ROOT", p.sb.layr_root())
+            .run()
+            .unwrap();
     assert!(out.success, "{}\n{}", out.stdout, out.stderr);
     let report = p.ok(&["fork", "next", "--mount", "bin"]);
     assert_eq!(fs::read_to_string(p.line("next").join("bin/file")).unwrap(), "b\n", "{report}");
-    let rows: String = fs::read_dir(p.sb.home().join("objects/stat_index")).into_iter().flatten().flatten()
-        .map(|e| fs::read_to_string(e.path()).unwrap()).collect();
+    let rows: String = fs::read_dir(p.sb.home().join("objects/stat_index"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| fs::read_to_string(e.path()).unwrap())
+        .collect();
     assert!(!rows.contains("\tfile\n"), "{rows}");
 }
 
 /// Every top-level output time under `dir`, with nanoseconds, by name.
 fn output_times(dir: &Path) -> std::collections::BTreeMap<String, std::time::SystemTime> {
-    fs::read_dir(dir).unwrap().flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.metadata().unwrap().modified().unwrap()))
-        .filter(|(name, _)| name != layr_cache::CACHE_META_FILE).collect()
+    fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.metadata().unwrap().modified().unwrap()))
+        .filter(|(name, _)| name != layr_cache::CACHE_META_FILE)
+        .collect()
 }
 
 /// A restore keeps every output time to the nanosecond: from the store, and in a live copy where
@@ -981,11 +1199,25 @@ fn a_sub_second_restat_order_survives_a_restore(backend: Backend) {
     fs::write(p.main.join("layr.toml"), format!("[caches.graph]\npath = \"out\"\nadapter = \"gn\"\n[checks.all]\ncommand = '''mkdir -p out && printf '{graph}' >out/build.ninja && ninja -C out'''\n")).unwrap();
     p.ok(&["snap", "-m", "A"]);
     p.ok(&["run", "--check", "all", "--save-caches"]);
-    let tree: String = p.repo.db.read(|c| Ok(c.query_row(
-        "SELECT tree_id FROM cache_entries WHERE cache_name = 'graph' AND commit_oid = ?1", [p.head()], |r| r.get(0))?)).unwrap();
-    let tree = layr_objects::Tree::decode(&p.repo.pool.get_blob(&layr_objects::ObjectId::from_hex(&tree).unwrap()).unwrap()).unwrap();
-    let saved: std::collections::BTreeMap<_, _> = tree.entries.values().filter(|e| e.name != layr_cache::CACHE_META_FILE)
-        .map(|e| (e.name.clone(), e.modified().unwrap().unwrap())).collect();
+    let tree: String = p
+        .repo
+        .db
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT tree_id FROM cache_entries WHERE cache_name = 'graph' AND commit_oid = ?1",
+                [p.head()],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let tree =
+        layr_objects::Tree::decode(&p.repo.pool.get_blob(&layr_objects::ObjectId::from_hex(&tree).unwrap()).unwrap()).unwrap();
+    let saved: std::collections::BTreeMap<_, _> = tree
+        .entries
+        .values()
+        .filter(|e| e.name != layr_cache::CACHE_META_FILE)
+        .map(|e| (e.name.clone(), e.modified().unwrap().unwrap()))
+        .collect();
     assert!(tree.entries.values().any(|e| e.mtime_nsec != 0), "{saved:?}");
     let (outcome, _) = p.fork("stored", &[]);
     assert!(outcome == "exact" || outcome.starts_with("warm"), "{outcome}");
@@ -994,16 +1226,25 @@ fn a_sub_second_restat_order_survives_a_restore(backend: Backend) {
     p.ok(&["cache", "warm", "graph"]);
     fs::write(p.main.join("input"), "B").unwrap();
     p.ok(&["snap", "-m", "B"]);
-    let ninja = |dir: &Path, args: &[&str]| assert!(Command::new("ninja").arg("-C").arg(dir.join("out")).args(args).status().unwrap().success());
+    let ninja = |dir: &Path, args: &[&str]| {
+        assert!(Command::new("ninja").arg("-C").arg(dir.join("out")).args(args).status().unwrap().success())
+    };
     ninja(&p.main, &["gen"]);
     // `result` predates `gen` within one second, which a whole-second time would lose. The second
     // before `gen` was written is past, so neither time is ahead of the clock.
-    let secs = fs::metadata(p.main.join("out/gen")).unwrap().modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_secs() - 1;
+    let secs =
+        fs::metadata(p.main.join("out/gen")).unwrap().modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_secs() - 1;
     for (name, nsec) in [("result", 100_000_000), ("gen", 200_000_000)] {
-        fs::File::options().write(true).open(p.main.join("out").join(name)).unwrap().set_modified(UNIX_EPOCH + Duration::new(secs, nsec)).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(p.main.join("out").join(name))
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::new(secs, nsec))
+            .unwrap();
     }
     let live = output_times(&p.main.join("out"));
-    let (result, generated) = (live["result"].duration_since(UNIX_EPOCH).unwrap(), live["gen"].duration_since(UNIX_EPOCH).unwrap());
+    let (result, generated) =
+        (live["result"].duration_since(UNIX_EPOCH).unwrap(), live["gen"].duration_since(UNIX_EPOCH).unwrap());
     assert!(result.as_secs() == generated.as_secs() && result.subsec_nanos() < generated.subsec_nanos(), "{live:?}");
     let (outcome, result) = p.fork("next", &["--from-line", "main"]);
     assert_eq!(result.as_deref(), Some("A"), "{outcome}");
@@ -1021,9 +1262,11 @@ fn a_directory_input_keeps_its_exact_time(backend: Backend) {
     p.ok(&["snap", "-m", "A"]);
     // Files and log records at one whole second, the directory half a second later.
     let (at, ns) = ("2024-01-01T00:00:00", "1704067200000000000");
-    let build = format!("mkdir -p out/stamp/A && printf 'rule list\\n  command = ls stamp >$out\\nbuild result: list stamp\\n' >out/build.ninja \
+    let build = format!(
+        "mkdir -p out/stamp/A && printf 'rule list\\n  command = ls stamp >$out\\nbuild result: list stamp\\n' >out/build.ninja \
         && ninja -C out && mv out/stamp/A out/stamp/B && awk 'BEGIN {{ FS = OFS = \"\\t\" }} NR > 1 {{ $3 = \"{ns}\" }} 1' out/.ninja_log >out/log \
-        && mv out/log out/.ninja_log && touch -d {at}Z out/result out/build.ninja out/.ninja_log out/stamp/B && touch -d {at}.5Z out/stamp");
+        && mv out/log out/.ninja_log && touch -d {at}Z out/result out/build.ninja out/.ninja_log out/stamp/B && touch -d {at}.5Z out/stamp"
+    );
     let (run, skipped) = p.run(&["--save-caches", "--", "sh", "-c", &build]);
     assert!(skipped.is_empty() && p.rows() == 1, "{run}");
     let (outcome, result) = p.fork("stored", &[]);
