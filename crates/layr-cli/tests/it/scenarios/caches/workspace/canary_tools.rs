@@ -203,7 +203,8 @@ fn version_gate_rejects_below_floor_cargo_on_relocate() -> Result<()> {
         assert_ne!(j2["skipped"], true, "clang 17.0.6 (< 18.0.0) must not reuse check result: r1={j1} r2={j2}");
     }
 
-    // 5. Generic `adapter = "node"` with `pnpm-lock.yaml` must enforce the pnpm gate (>=12.15.0).
+    // 5. Generic `adapter = "node"` verifies lockfiles and links directly without probing `pnpm`
+    //    on PATH, so restoring on a host without `pnpm` on PATH still hits `exact`.
     #[cfg(unix)]
     if tool_available("pnpm") {
         let fx_node = setup_node_with_warm_cache(
@@ -214,12 +215,12 @@ fn version_gate_rejects_below_floor_cargo_on_relocate() -> Result<()> {
             "pnpm-lock.yaml",
             &["install", "--offline", "--ignore-scripts"],
         )?;
-        fx_node.sb.shim_version_tool("pnpm", "12.14.9")?;
-        fx_node.layr(&fx_node.main, ["fork", "old-pnpm"]).ok()?;
-        let msg = warm_cache(&fx_node, &fx_node.line("old-pnpm"), "deps")?;
+        fx_node.sb.shim_script("pnpm", "#!/bin/sh\nexit 127\n")?;
+        fx_node.layr(&fx_node.main, ["fork", "no-pnpm-on-path"]).ok()?;
+        let msg = warm_cache(&fx_node, &fx_node.line("no-pnpm-on-path"), "deps")?;
         assert!(
-            msg.contains("unsupported_version"),
-            "generic adapter='node' with pnpm-lock.yaml must reject pnpm 12.14.9, got: {msg}"
+            msg == "exact" || msg.starts_with("exact:"),
+            "generic adapter='node' must restore exact without probing pnpm on PATH, got: {msg}"
         );
     }
     Ok(())

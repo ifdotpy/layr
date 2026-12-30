@@ -971,7 +971,7 @@ fn a_trailing_slash_names_the_same_cache(backend: Backend) {
 layr_testkit::backends!(trailing_slash, [plain, btrfs, overlayfs, fuse], a_trailing_slash_names_the_same_cache);
 
 /// `npm-shrinkwrap.json` is npm's lockfile: an install under it saves with the generic `node`
-/// declaration, and every Node declaration over it restores through npm's version gate.
+/// declaration, and every Node declaration over it restores without probing `npm` on PATH.
 fn a_shrinkwrap_restores_through_npm(backend: Backend) {
     let Some(p) = node_project("node-shrinkwrap", backend, "npm") else { return };
     p.install(&p.main, "npm");
@@ -987,8 +987,8 @@ fn a_shrinkwrap_restores_through_npm(backend: Backend) {
         p.declare(alias);
         p.ok(&["snap", "-m", alias]);
         let report = p.fork_cache(alias, "deps");
-        assert!(report.starts_with("cold"), "{alias}: {report}");
-        assert_eq!(p.dep(alias), None);
+        assert!(report.starts_with("ancestor"), "{alias}: {report}");
+        assert_eq!(p.dep(alias).as_deref(), Some("A"));
     }
 }
 layr_testkit::backends!(shrinkwrap_gate, [plain, btrfs, fuse], a_shrinkwrap_restores_through_npm);

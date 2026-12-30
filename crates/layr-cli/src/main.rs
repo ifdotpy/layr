@@ -94,6 +94,7 @@ enum Cmd {
     // 1. State & Workspaces (primary v2.3 surface)
     // =========================================================================
     /// Create project or open remote (`peer://`, Git, `s3://`)
+    #[command(alias = "init")]
     New {
         /// Project name or remote URL (`peer://`, Git, `s3://`)
         src: Option<String>,
@@ -116,6 +117,7 @@ enum Cmd {
     )]
     Fork(cmd_surface::ForkOptions),
     /// Remove a workspace (pass `--reason` to record rejected approach for `why`)
+    #[command(aliases = ["rm", "delete", "drop", "remove"])]
     Close {
         name: Option<String>,
         /// Force close with dirty files
@@ -289,6 +291,7 @@ Global
         sub: TrustCmd,
     },
     /// Background daemon (`start --role local|peer|node`, `restart`, `stop`, `status`)
+    #[command(alias = "host")]
     Daemon {
         #[command(subcommand)]
         sub: DaemonCmd,
@@ -1160,7 +1163,6 @@ fn normalize_legacy_argv(mut argv: Vec<String>) -> Vec<String> {
         "remote" => Some(&["trust", "remote"]),
         "update" | "self-update" | "upgrade" => Some(&["sys", "update"]),
         "watch" | "version" | "doctor" | "gc" | "config" => Some(&["sys", sub]),
-        "init" => Some(&["new"]),
         "fetch" => Some(&["pull", "--fetch-only"]),
         "ls" | "lines" => Some(&["fork", "--list"]),
         "comment" => Some(&["review", "comment"]),
@@ -1176,9 +1178,6 @@ fn normalize_legacy_argv(mut argv: Vec<String>) -> Vec<String> {
         let next_j = next(&argv, i + 1);
         let help_req = help || argv[i + 1..].iter().any(|a| a == "-h" || a == "--help");
         let Some(j) = next_j else {
-            if sub == "host" {
-                argv[i] = "daemon".to_string();
-            }
             return argv;
         };
         let has_flag = |flag: &str| argv[j + 1..].iter().any(|a| a == flag || a.starts_with(&format!("{flag}=")));
@@ -1218,8 +1217,6 @@ fn normalize_legacy_argv(mut argv: Vec<String>) -> Vec<String> {
             ("change", "list" | "ls") => Some(&["review", "ls"]),
             ("change", "show") => Some(&["review", "show"]),
             ("change", "close") => Some(&["review", "close"]),
-            ("host", "start") => Some(&["daemon", "start"]),
-            ("host", "stop") => Some(&["daemon", "stop"]),
             ("host", "status") => Some(&["daemon", "status", "--role=local"]),
             ("peer", "serve") => Some(&["daemon", "start", "--role=peer"]),
             ("node", "serve") => Some(&["daemon", "start", "--role=node"]),
@@ -1736,9 +1733,22 @@ mod surface_tests {
         );
         assert!(matches!(parse(&["layr", "queue", "run"]).unwrap().cmd, Cmd::Land(_)));
         assert_eq!(normalize_legacy_argv(vec!["layr".into(), "queue".into(), "run".into()]), vec!["layr", "land", "--drain"]);
-        // Help forms for bare `host` and `help host` rewrite to `daemon`.
-        assert_eq!(normalize_legacy_argv(vec!["layr".into(), "host".into(), "--help".into()]), vec!["layr", "daemon", "--help"]);
-        assert_eq!(normalize_legacy_argv(vec!["layr".into(), "help".into(), "host".into()]), vec!["layr", "help", "daemon"]);
+        // Help forms for bare `host` and `help host` parse via Clap alias to `daemon`.
+        assert_eq!(parse(&["layr", "host", "--help"]).unwrap_err().kind(), clap::error::ErrorKind::DisplayHelp);
+        assert_eq!(parse(&["layr", "help", "host"]).unwrap_err().kind(), clap::error::ErrorKind::DisplayHelp);
+        assert!(matches!(parse(&["layr", "init", "demo"]).unwrap().cmd, Cmd::New { src: Some(ref s), .. } if s == "demo"));
+        assert_eq!(parse(&["layr", "help", "init"]).unwrap_err().kind(), clap::error::ErrorKind::DisplayHelp);
+        for alias in ["rm", "delete", "drop", "remove"] {
+            assert!(
+                matches!(parse(&["layr", alias, "feat", "--force"]).unwrap().cmd, Cmd::Close { name: Some(ref n), force: true, .. } if n == "feat")
+            );
+            assert_eq!(parse(&["layr", alias, "-l", "feat"]).unwrap().line.as_deref(), Some("feat"));
+            for help_args in [&["layr", "help", alias][..], &["layr", alias, "--help"]] {
+                let err = parse(help_args).unwrap_err();
+                assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp, "{help_args:?}");
+                assert!(err.to_string().contains("Remove a workspace"), "{help_args:?}");
+            }
+        }
         // Land accepts `--into` as alias of `--target`, and `fork`/`close` accept `-l`.
         assert!(matches!(parse(&["layr", "land", "--into", "main"]).unwrap().cmd, Cmd::Land(_)));
         assert_eq!(parse(&["layr", "close", "-l", "feat"]).unwrap().line.as_deref(), Some("feat"));

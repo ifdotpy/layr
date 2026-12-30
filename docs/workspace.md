@@ -226,7 +226,7 @@ A Node install (adapter `npm`, `pnpm`, `yarn`, `bun` or `node`) is keyed by the
 lockfiles, `package.json` and `pnpm-workspace.yaml` files from the workspace root
 down to the cache. The nearest lockfile names the manager, whatever Node adapter
 is declared; without a lockfile the declared adapter names it. Layr never
-installs packages (it only asks the package manager for its version): install
+installs packages or runs the package manager: install
 from the lockfile yourself and save with `layr cache save`, or run the install
 with `layr run --save-caches -- <install>`. The install, its record, lockfiles
 and every cached package tree must stay unchanged until the save ends. With a lockfile, the save publishes

@@ -126,12 +126,6 @@ fn inputs(alias: &str, root: &Path, rel: Option<&Path>) -> Result<NodeInputs> {
     Ok(NodeInputs { v3_id, legacy_id, has_manifests, input_oids, nearest })
 }
 
-/// The manager of the lockfile nearest to the cache at `rel`, and that lockfile, as the identity
-/// finds them.
-pub(crate) fn nearest_lock(root: &Path, rel: Option<&Path>) -> Result<Option<(&'static str, PathBuf)>> {
-    Ok(inputs("", root, rel)?.nearest.map(|lock| (lock.manager, lock.path)))
-}
-
 #[cfg(test)]
 pub(crate) fn install_identity(alias: &str, root: &Path, rel: Option<&Path>) -> Result<String> {
     Ok(inputs(alias, root, rel)?.v3_id)
