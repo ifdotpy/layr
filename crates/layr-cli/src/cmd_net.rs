@@ -852,7 +852,7 @@ fn sync_counts(r: &layr_net::SyncReport) -> String {
     }
 }
 
-fn collect_ff_layer_updates(
+pub(crate) fn collect_ff_layer_updates(
     repo: &Repo,
     line: &layr_core::LineRecord,
     require_ff: bool,

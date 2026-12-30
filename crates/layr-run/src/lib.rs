@@ -970,6 +970,17 @@ fn cache_warning(job: Option<&Job>, message: String) {
     }
 }
 
+const DEFAULT_REMOTE_RUN_TIMEOUT_SECS: u64 = 3600;
+
+fn remote_run_timeout() -> std::time::Duration {
+    let secs = std::env::var("LAYR_REMOTE_RUN_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(DEFAULT_REMOTE_RUN_TIMEOUT_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
 fn run_on_remote_peer(repo: &Repo, commit_oid: &str, remote_name: &str, spec: &RunSpec) -> Result<RunResult> {
     if spec.sandbox.enabled || spec.sandbox.no_private || spec.sandbox.no_network || spec.lease != LeaseMode::default() {
         bail!(
@@ -986,7 +997,7 @@ fn run_on_remote_peer(repo: &Repo, commit_oid: &str, remote_name: &str, spec: &R
         other => bail!("remote '{remote_name}' ({other:?}) does not support `layr run --on`"),
     };
     let _ = sync_push(repo, remote_name, Some(false))?;
-    let client = PeerClient::new(base_url, repo.global_cfg.peer.clone())?;
+    let client = PeerClient::new_with_timeout(base_url, repo.global_cfg.peer.clone(), remote_run_timeout())?;
     let resp = client.remote_run_blocking(
         &repo.project,
         &RemoteRunRequest {
@@ -1911,6 +1922,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(env_run.stdout, format!("{}||", repo.home.display()));
+        assert_eq!(remote_run_timeout(), std::time::Duration::from_secs(DEFAULT_REMOTE_RUN_TIMEOUT_SECS));
 
         let _ = fs::remove_dir_all(&home);
     }
