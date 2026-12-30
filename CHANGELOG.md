@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.23.4](https://github.com/ifdotpy/layr/compare/v2.23.3...v2.23.4) (2026-12-30)
+
+
+### Bug Fixes
+
+* **net:** raise remote run timeout with keepalive and deduplicate fast-forward updates ([#597](https://github.com/ifdotpy/layr/issues/597)) ([815ff57](https://github.com/ifdotpy/layr/commit/815ff5767396497d38636628295ca9bd0ce74cb5))
+* warn on stale run lines, drop Node relocate gate, and add close aliases ([#596](https://github.com/ifdotpy/layr/issues/596)) ([d54e095](https://github.com/ifdotpy/layr/commit/d54e09528892f6d64fb0242ac08b244807b7d442))
+
 ## [2.23.3](https://github.com/ifdotpy/layr/compare/v2.23.2...v2.23.3) (2026-12-30)
 
 
