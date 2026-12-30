@@ -1089,14 +1089,47 @@ pub fn cmd_ref_import(ctx: &CliCtx, refs: Vec<String>, immutable: bool, dry_run:
     })
 }
 
+#[cfg(unix)]
+fn home_disk_space(home: &Path) -> Option<(u64, u64)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let target = home.ancestors().find(|p| p.exists())?;
+    let c = CString::new(target.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 { return None; }
+    let fr = st.f_frsize as u64;
+    Some(((st.f_bavail as u64).saturating_mul(fr), (st.f_blocks as u64).saturating_mul(fr)))
+}
+
+#[cfg(not(unix))]
+fn home_disk_space(_home: &Path) -> Option<(u64, u64)> { None }
+
 pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
     let cfg = GlobalConfig::load_or_init(&ctx.home)?;
     let projects = Repo::list_projects(&ctx.home)?;
     let mut stores = std::collections::BTreeMap::new();
+    let mut warnings = Vec::new();
     for project in &projects {
         let store = Repo::git_layout(&ctx.home, project).map(str::to_owned)
             .unwrap_or_else(|e| format!("incomplete Git migration or invalid layout: {e:#}"));
         stores.insert(project, store);
+        let stats_path = ctx.home.join("projects").join(project).join("action_cache_stats.json");
+        if let Ok(raw) = std::fs::read_to_string(&stats_path)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(err) = val.get("last_remote_error").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+        {
+            let count = val.get("remote_errors").and_then(|v| v.as_u64()).unwrap_or(0);
+            warnings.push(format!("project '{project}': remote action cache errors={count} (last: {err})"));
+        }
+    }
+    let disk = home_disk_space(&ctx.home);
+    if let Some((free, total)) = disk {
+        let low_abs = free < 5 * 1024 * 1024 * 1024;
+        let low_pct = total > 0 && free.saturating_mul(20) < total;
+        if low_abs || low_pct {
+            warnings.push(format!("low disk space on {}: {:.2} GiB free of {:.2} GiB",
+                ctx.home.display(), free as f64 / (1024.0 * 1024.0 * 1024.0), total as f64 / (1024.0 * 1024.0 * 1024.0)));
+        }
     }
     let ((blob_count, blob_bytes), (git_count, git_bytes)) = pool_object_stats(&ctx.home);
     let git_ver = std::process::Command::new("git").arg("--version").output().ok()
@@ -1117,11 +1150,17 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
         "home": ctx.home, "peer_id": cfg.peer.id, "peer_name": cfg.peer.name,
         "projects": projects, "git_stores": stores, "remotes": cfg.remotes.len(), "git": git_ver, "vfs": vfs_info,
         "objects_blobs": blob_count, "objects_git": git_count, "objects_bytes": blob_bytes + git_bytes,
+        "home_free_bytes": disk.map(|(f, _)| f), "home_total_bytes": disk.map(|(_, t)| t), "warnings": warnings,
     }), || {
         println!("Layr v2 Doctor\n  Home:       {}\n  Peer:       {} ({})\n  Git:        {git_ver}\n  VFS:        {vfs_info}\n  Projects:   {} ({:?})\n  Remotes:    {}\n  ObjectPool: {blob_count} blobs + {git_count} git objects ({:.2} MiB)",
             ctx.home.display(), cfg.peer.name, cfg.peer.id, projects.len(), projects, cfg.remotes.len(),
             mib(blob_bytes + git_bytes));
+        if let Some((free, total)) = disk {
+            println!("  Disk:       {:.2} GiB free / {:.2} GiB total",
+                free as f64 / (1024.0 * 1024.0 * 1024.0), total as f64 / (1024.0 * 1024.0 * 1024.0));
+        }
         for (project, store) in &stores { println!("  Git store:  {project}: {store}"); }
+        for w in &warnings { println!("  Warning:    {w}"); }
     })
 }
 
@@ -1413,5 +1452,36 @@ mod tests {
 
         server_a.shutdown();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stats_reset_clears_counters_and_doctor_warns_without_creating_pool() {
+        let home = std::env::temp_dir().join(format!(
+            "layr-stats-reset-{}-{}",
+            std::process::id(),
+            uuid::Uuid::now_v7().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let repo = Repo::init(&home, "demo").unwrap();
+        let stats_path = repo.project_dir.join("action_cache_stats.json");
+        std::fs::write(&stats_path, r#"{"hits":3,"misses":2,"remote_errors":42,"last_remote_error":"wsl (put): 503 readonly_db"}"#).unwrap();
+        drop(repo);
+        std::fs::remove_dir_all(home.join("objects")).unwrap();
+
+        let cli_doc = crate::Cli::try_parse_from([
+            "layr", "--home", home.to_str().unwrap(), "sys", "doctor",
+        ]).unwrap();
+        assert_eq!(crate::run_cli(cli_doc).unwrap(), 0);
+        assert!(!home.join("objects").exists(), "sys doctor with remote warning must remain read-only");
+
+        let cli_reset = crate::Cli::try_parse_from([
+            "layr", "--home", home.to_str().unwrap(), "-p", "demo", "cache", "stats", "--reset",
+        ]).unwrap();
+        assert_eq!(crate::run_cli(cli_reset).unwrap(), 0);
+        let after = layr_cache::ActionCache::stats(&Repo::open(&home, "demo").unwrap().db).unwrap();
+        assert_eq!((after.hits, after.misses, after.remote_errors), (0, 0, 0));
+        assert!(after.last_remote_error.is_none());
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

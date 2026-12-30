@@ -44,6 +44,8 @@ const STATS_FILE_NAME: &str = "action_cache_stats.json";
 const COMPILER_DIGESTS_FILE_NAME: &str = "compiler_digests.json";
 const PROFILE_DIGESTS_FILE_NAME: &str = "profile_digests.json";
 const MAX_PROFILE_MEM_CACHE_ENTRIES: usize = 1024;
+const DEFAULT_ACTION_CACHE_MAX_MB: u64 = 4096;
+const ACTION_CACHE_MAX_BYTES_ENV: &str = "LAYR_ACTION_CACHE_MAX_BYTES";
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static PROFILE_DIGESTS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -378,6 +380,10 @@ impl ActionCache {
         let oid = pool.put_blob(&payload)?;
         upsert_action_row(db, &prepared.action_key, &oid, stored_len as i64)?;
         let _ = store_direct_manifest(pool, db, prepared);
+        if let Some(cap) = effective_action_cache_budget(db, &prepared.cwd) {
+            let target = if cap >= 1024 * 1024 { cap * 9 / 10 } else { cap };
+            let _ = db.prune_action_cache_to_bytes_keeping(cap, target, &[&prepared.action_key, &prepared.direct_key]);
+        }
         Ok(Some((prepared.action_key.clone(), oid, payload)))
     }
 
@@ -437,11 +443,22 @@ impl ActionCache {
         })
     }
 
-    /// Reset hit/miss/passthrough counters to zero.
-    #[cfg(test)]
+    /// Reset hit/miss/passthrough counters and remote error diagnostics to zero.
     pub fn zero_stats(db: &ProjectDb) -> Result<()> {
         update_counters(db, |c| *c = PersistedCounters::default())
     }
+}
+
+fn effective_action_cache_budget(db: &ProjectDb, cwd: &Path) -> Option<u64> {
+    if let Ok(raw) = std::env::var(ACTION_CACHE_MAX_BYTES_ENV)
+        && let Ok(bytes) = raw.trim().parse::<u64>()
+    {
+        return (bytes > 0).then_some(bytes);
+    }
+    let mb = db.path().parent()
+        .and_then(|p| layr_core::RepoConfig::load_action_cache(p, cwd).max_mb)
+        .unwrap_or(DEFAULT_ACTION_CACHE_MAX_MB);
+    (mb > 0).then(|| mb.saturating_mul(1024 * 1024))
 }
 
 // =============================================================================
@@ -913,7 +930,7 @@ fn parse_cacheable_compile(
             } else if next == "-add-plugin" || next.starts_with("-plugin-arg-") {
                 let plugins = clang_plugins.get_or_insert_with(|| {
                     db.path().parent()
-                        .map(|p| layr_core::RepoConfig::load_action_cache_plugins(p, cwd))
+                        .map(|p| layr_core::RepoConfig::load_action_cache(p, cwd).clang_plugins)
                         .unwrap_or_default()
                 });
                 i += parse_xclang_plugin(db, compiler, &args, i, next, step, cwd, plugins, &mut plugin_args)?;

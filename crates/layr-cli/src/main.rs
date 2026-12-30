@@ -612,7 +612,7 @@ enum SysCmd {
         names: Vec<String>,
     },
     /// Show build-cache and action-cache stats
-    Stats,
+    Stats { #[arg(long)] reset: bool },
     /// Plan or apply a move from per-line Git mirrors to common.git
     MigrateGit(cmd_net::MigrateGit),
     /// Diagnose storage, identity, Git interop, and VFS
@@ -854,7 +854,7 @@ enum CacheCmd {
     },
     Warm { name: Option<String> },
     FetchWarm(cmd_collab::FetchWarmArgs),
-    Stats,
+    Stats { #[arg(long)] reset: bool },
     /// Remove state left by finished runs
     Sweep(SweepArgs),
     Clean,
@@ -1332,7 +1332,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             SysCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(&ctx, s.name, s.dry_run, s.grace_secs, s.trash_only, true)?,
             SysCmd::Archive { names, inactive_days, apply, list } => cmd_vcs::cmd_archive(&ctx, names, inactive_days, apply, list)?,
             SysCmd::Restore { names } => cmd_vcs::cmd_restore(&ctx, names)?,
-            SysCmd::Stats => cmd_collab::cmd_cache_stats(&ctx)?,
+            SysCmd::Stats { reset } => cmd_collab::cmd_cache_stats(&ctx, reset)?,
             SysCmd::MigrateGit(args) => cmd_net::cmd_migrate_git(&ctx, args)?,
             SysCmd::Doctor => cmd_net::cmd_doctor(&ctx)?,
             SysCmd::Config { sub } => match sub {
@@ -1393,7 +1393,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             CacheCmd::SaveExt4 { name, image_path, workspace } => cmd_node::cmd_cache_save_ext4(&ctx, name, image_path, workspace)?,
             CacheCmd::Warm { name } => cmd_collab::cmd_cache_warm(&ctx, name)?,
             CacheCmd::FetchWarm(args) => cmd_collab::cmd_cache_fetch_warm(&ctx, args)?,
-            CacheCmd::Stats => cmd_collab::cmd_cache_stats(&ctx)?,
+            CacheCmd::Stats { reset } => cmd_collab::cmd_cache_stats(&ctx, reset)?,
             CacheCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(&ctx, s.name, s.dry_run, s.grace_secs, s.trash_only, false)?,
             CacheCmd::Clean => cmd_collab::cmd_cache_clean(&ctx)?,
             CacheCmd::Gc { max_gb, reachable: _, dry_run } => cmd_collab::cmd_cache_gc(&ctx, max_gb, dry_run)?,

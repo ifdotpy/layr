@@ -542,12 +542,21 @@ impl ProjectDb {
     }
 
     pub fn prune_action_cache_to_bytes(&self, max_bytes: u64) -> Result<usize> {
+        self.prune_action_cache_to_bytes_keeping(max_bytes, max_bytes, &[])
+    }
+
+    pub fn prune_action_cache_to_bytes_keeping(&self, trigger_bytes: u64, target_bytes: u64, keep: &[&str]) -> Result<usize> {
+        let total_now: u64 = self.read(|c| {
+            Ok(c.query_row("SELECT COALESCE(SUM(MAX(bytes, 0)), 0) FROM action_cache", [], |r| r.get::<_, i64>(0))?.max(0) as u64)
+        })?;
+        if total_now <= trigger_bytes { return Ok(0); }
         self.write(|tx| {
             let rows: Vec<(String, u64)> = tx.prepare("SELECT key, bytes FROM action_cache ORDER BY last_used_at ASC, created_at ASC, rowid ASC")?
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64)))?.collect::<std::result::Result<_, _>>()?;
             let (mut total, mut deleted) = (rows.iter().map(|(_, b)| *b).sum::<u64>(), 0usize);
             for (key, bytes) in rows {
-                if total <= max_bytes { break; }
+                if total <= target_bytes { break; }
+                if keep.contains(&key.as_str()) { continue; }
                 deleted += tx.execute("DELETE FROM action_cache WHERE key = ?1", rusqlite::params![key])?;
                 total = total.saturating_sub(bytes);
             }
