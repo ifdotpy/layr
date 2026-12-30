@@ -1295,20 +1295,58 @@ fn corpora_directories_are_all_cacheable() {
     assert!(seen >= 2, "expected at least 2 corpora under {}", corpora_dir.display());
 }
 
+fn is_unsupported_by_host_clang(stderr: &str) -> bool {
+    stderr.contains("unknown argument")
+        || stderr.contains("Unknown command line argument")
+        || stderr.contains("unsupported option")
+        || stderr.contains("unsupported argument")
+        || stderr.contains("invalid argument")
+        || stderr.contains("not supported")
+        || stderr.contains("only allowed with")
+}
+
 #[test]
 fn thinlto_and_pgo_cold_opt_cache_real_clang_bitcode() {
+    let checkout = Checkout::new("thinlto");
+    let a = checkout.out("A");
+    let b = checkout.out("B");
+    let lto_flags: &[&str] = &[
+        "-O2", "-flto=thin", "-fsplit-lto-unit", "-fwhole-program-vtables",
+        "-fvisibility=hidden", "-ffile-compilation-dir=.",
+    ];
+    let pgo_flags: &[&str] = &[
+        "-O2", "-flto=thin", "-fsplit-lto-unit", "-fwhole-program-vtables",
+        "-fvisibility=hidden", "-ffile-compilation-dir=.",
+        "-mllvm", "-pgo-cold-func-opt=minsize",
+    ];
+    // Always verify parsing accepts the full Chromium ThinLTO + PGO cold-opt command and keys distinct values.
+    let pgo_cmd = command("clang++", pgo_flags);
+    let pgo_parsed = checkout.parse(&pgo_cmd).expect("ThinLTO + pgo-cold-func-opt must parse as cacheable");
+    let optsize_parsed = checkout
+        .parse(&command("clang++", &["-flto=thin", "-mllvm", "-pgo-cold-func-opt=optsize"]))
+        .expect("pgo-cold-func-opt=optsize must parse as cacheable");
+    let ctx = ActionExecCtx { cwd: a.clone(), ..ActionExecCtx::from_current_process() };
+    let src = blake3::hash(b"");
+    assert_ne!(
+        compute_direct_key("clang++\0stub", &pgo_parsed, &src, &ctx),
+        compute_direct_key("clang++\0stub", &optsize_parsed, &src, &ctx),
+    );
+
     if !system_clang() {
         assert!(std::env::var_os("CI").is_none(), "clang must be installed in CI");
         return;
     }
-    let checkout = Checkout::new("thinlto");
-    let a = checkout.out("A");
-    let b = checkout.out("B");
-    let args = command("clang++", &[
-        "-O2", "-flto=thin", "-fsplit-lto-unit", "-fwhole-program-vtables",
-        "-fvisibility=hidden", "-ffile-compilation-dir=.",
-        "-mllvm", "-pgo-cold-func-opt=minsize",
-    ]);
+    // `-mllvm -pgo-cold-func-opt=` requires LLVM 19+; probe on older host Clangs (e.g. Ubuntu 24.04 Clang 18, Apple Clang).
+    let probe = Command::new(&pgo_cmd[0]).current_dir(&a).args(&pgo_cmd[1..]).output().unwrap();
+    let _ = fs::remove_file(a.join("obj/a.o"));
+    let _ = fs::remove_file(a.join("obj/a.o.d"));
+    let args = if probe.status.success() {
+        pgo_cmd
+    } else {
+        let stderr = String::from_utf8_lossy(&probe.stderr);
+        assert!(is_unsupported_by_host_clang(&stderr), "unexpected ThinLTO/PGO compile error: {stderr}");
+        command("clang++", lto_flags)
+    };
     assert_eq!(checkout.build(&a, &args), Ok("miss"));
     let obj_a = fs::read(a.join("obj/a.o")).unwrap();
     assert_eq!(checkout.build(&b, &args), Ok("hit"));
@@ -1349,7 +1387,7 @@ fn clang_triple_oracle_validates_flag_tables() {
     let skip_for_host = |name: &str| -> bool {
         if CROSS_OR_FORK_ONLY.contains(&name) { return true; }
         if cfg!(target_arch = "x86_64") && name == "-mcpu" { return true; }
-        if cfg!(target_arch = "aarch64") && (name == "-march" || name == "-mcmodel" || name == "-mprefer-vector-width"
+        if cfg!(target_arch = "aarch64") && (name == "-m64" || name == "-march" || name == "-mcmodel" || name == "-mprefer-vector-width"
             || name.starts_with("-mmmx") || name.starts_with("-msse") || name.starts_with("-mssse") || name.starts_with("-mavx")
             || matches!(name, "-mfma" | "-mf16c" | "-mbmi" | "-mbmi2" | "-mpopcnt" | "-maes" | "-mpclmul" | "-msha" | "-mgfni" | "-mamx-int8" | "-mamx-tile" | "-mamx-fp16"))
         {
@@ -1414,13 +1452,21 @@ fn clang_triple_oracle_validates_flag_tables() {
     fs::write(d1.join("a.c"), src).unwrap();
     fs::write(d2.join("a.c"), src).unwrap();
 
+    let mut verified = 0usize;
+    let mut skipped_unsupported = Vec::new();
     for extra in &cases {
         // 1. `-###` oracle: exactly 1 `-cc1` job and zero sidecar output markers.
         let cc1 = Command::new("clang").current_dir(&d1)
             .args(["-###", "-c", "a.c", "-o", "a.o", "-ffile-compilation-dir=."]).args(extra)
             .output().unwrap();
         let cc1_stderr = String::from_utf8_lossy(&cc1.stderr);
-        assert!(cc1.status.success(), "clang -### failed for {extra:?}: {cc1_stderr}");
+        if !cc1.status.success() {
+            if is_unsupported_by_host_clang(&cc1_stderr) {
+                skipped_unsupported.push(extra.clone());
+                continue;
+            }
+            panic!("clang -### failed for {extra:?}: {cc1_stderr}");
+        }
         let cc1_jobs = cc1_stderr.lines().filter(|l| l.contains("\"-cc1\"")).count();
         assert_eq!(cc1_jobs, 1, "expected 1 -cc1 job for {extra:?}, got {cc1_jobs}:\n{cc1_stderr}");
         for marker in SIDECAR_CC1_MARKERS {
@@ -1428,12 +1474,22 @@ fn clang_triple_oracle_validates_flag_tables() {
         }
 
         // 2 & 3. Compile in two directories: empty stdout/stderr, ONLY {a.c, a.o} in dir, identical bytes!
-        for dir in [&d1, &d2] {
+        let mut unsupported_in_cc1 = false;
+        for (idx, dir) in [&d1, &d2].into_iter().enumerate() {
             let _ = fs::remove_file(dir.join("a.o"));
             let out = Command::new("clang").current_dir(dir)
                 .args(["-c", "a.c", "-o", "a.o", "-ffile-compilation-dir=.", "-w"]).args(extra)
                 .output().unwrap();
-            assert!(out.status.success(), "clang compile failed for {extra:?}: {}", String::from_utf8_lossy(&out.stderr));
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if idx == 0 && is_unsupported_by_host_clang(&stderr) {
+                    let _ = fs::remove_file(dir.join("a.o"));
+                    skipped_unsupported.push(extra.clone());
+                    unsupported_in_cc1 = true;
+                    break;
+                }
+                panic!("clang compile failed for {extra:?}: {stderr}");
+            }
             assert!(out.stdout.is_empty(), "flag {extra:?} wrote unexpected stdout: {}", String::from_utf8_lossy(&out.stdout));
             assert!(out.stderr.is_empty(), "flag {extra:?} wrote unexpected stderr: {}", String::from_utf8_lossy(&out.stderr));
             let mut entries: Vec<String> = fs::read_dir(dir).unwrap()
@@ -1441,12 +1497,21 @@ fn clang_triple_oracle_validates_flag_tables() {
             entries.sort();
             assert_eq!(entries, vec!["a.c", "a.o"], "flag {extra:?} wrote extra sidecar files: {entries:?}");
         }
+        if unsupported_in_cc1 {
+            continue;
+        }
         assert_eq!(
             fs::read(d1.join("a.o")).unwrap(),
             fs::read(d2.join("a.o")).unwrap(),
             "flag {extra:?} produced directory-dependent object bytes"
         );
+        verified += 1;
     }
+    assert!(
+        verified >= 55 && verified > skipped_unsupported.len(),
+        "oracle verified only {verified} cases (skipped {} unsupported: {skipped_unsupported:?})",
+        skipped_unsupported.len(),
+    );
     let _ = fs::remove_dir_all(&root);
 }
 
