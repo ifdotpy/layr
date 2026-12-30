@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.23.3](https://github.com/ifdotpy/layr/compare/v2.23.2...v2.23.3) (2026-12-30)
+
+
+### Bug Fixes
+
+* fix field UX, FUSE3 fsmonitor, and Cargo incremental skip ([#594](https://github.com/ifdotpy/layr/issues/594)) ([7162335](https://github.com/ifdotpy/layr/commit/716233536c556e8743029f854854e396de69968d))
+
 ## [2.23.2](https://github.com/ifdotpy/layr/compare/v2.23.1...v2.23.2) (2026-12-30)
 
 
