@@ -547,6 +547,7 @@ mod tests {
                 requested_commit: commit.into(),
                 origin_commit: Some("a".repeat(40)),
                 reason: layr_cache::SkipReason::PendingInputs,
+                detail: None,
             }
         }
         let handler: RemoteRunHandler = Arc::new(move |req: RemoteRunRequest| {

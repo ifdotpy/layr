@@ -1372,47 +1372,29 @@ async fn render_prometheus_metrics(state: &ServerState) -> String {
     .unwrap_or_default();
 
     let mut out = String::with_capacity(1024 + project_stats.len() * 256);
-    for (name, ty, help, val) in [
-        (
-            "layr_peer_requests_total",
-            "counter",
-            "Total HTTP requests handled by this Layr peer server.",
-            count(&m.requests_total),
-        ),
-        (
-            "layr_peer_action_hits_total",
-            "counter",
-            "Total remote action cache hits served by this Layr peer server.",
-            count(&m.action_hits_total),
-        ),
-        (
-            "layr_peer_action_misses_total",
-            "counter",
-            "Total remote action cache misses on this Layr peer server.",
-            count(&m.action_misses_total),
-        ),
+    for (name, help, atom) in [
+        ("layr_peer_requests_total", "Total HTTP requests handled by this Layr peer server.", &m.requests_total),
+        ("layr_peer_action_hits_total", "Total remote action cache hits served by this Layr peer server.", &m.action_hits_total),
+        ("layr_peer_action_misses_total", "Total remote action cache misses on this Layr peer server.", &m.action_misses_total),
         (
             "layr_peer_meta_not_modified_total",
-            "counter",
             "Project meta requests answered 304 Not Modified by this Layr peer server.",
-            count(&m.meta_not_modified_total),
+            &m.meta_not_modified_total,
         ),
-        (
-            "layr_peer_bytes_sent_total",
-            "counter",
-            "Total HTTP response body bytes sent by this Layr peer server.",
-            count(&m.bytes_sent_total),
-        ),
+        ("layr_peer_bytes_sent_total", "Total HTTP response body bytes sent by this Layr peer server.", &m.bytes_sent_total),
         (
             "layr_peer_bytes_received_total",
-            "counter",
             "Total HTTP request body bytes received by this Layr peer server.",
-            count(&m.bytes_received_total),
+            &m.bytes_received_total,
         ),
-        ("layr_object_pool_blobs", "gauge", "Total objects stored in the local Layr object pool.", pool_blobs),
-        ("layr_object_pool_bytes", "gauge", "Total bytes stored in the local Layr object pool.", pool_bytes),
     ] {
-        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {ty}\n{name} {val}");
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter\n{name} {}", count(atom));
+    }
+    for (name, help, val) in [
+        ("layr_object_pool_blobs", "Total objects stored in the local Layr object pool.", pool_blobs),
+        ("layr_object_pool_bytes", "Total bytes stored in the local Layr object pool.", pool_bytes),
+    ] {
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {val}");
     }
     let proj_metrics: &[(&str, &str, fn(&ProjectActionCacheCounters) -> u64)] = &[
         ("layr_action_cache_hits_total", "Total action cache hits per project.", |s| s.hits),

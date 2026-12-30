@@ -309,6 +309,11 @@ pub trait CacheAdapter: Send + Sync {
         &[]
     }
 
+    /// Directories omitted when saving a cache tree (e.g. non-relocatable `incremental/`).
+    fn skip_dir(&self, _dir: &Path) -> bool {
+        false
+    }
+
     /// Exact per-input comparison floor for obligation capture at save time.
     /// `Ok(None)` means the graph holds no comparison outputs.
     fn input_floor(

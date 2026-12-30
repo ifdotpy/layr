@@ -150,7 +150,7 @@ fn wait_peer_healthy(home: &Path, peer_url: &str, timeout_secs: u64) -> Result<(
     Ok(())
 }
 
-fn git_ancestors(workspace: &Path) -> (Vec<String>, Option<String>) {
+pub(crate) fn git_ancestors(workspace: &Path) -> (Vec<String>, Option<String>) {
     let Ok(out) = Command::new("git").arg("-C").arg(workspace).args(["rev-list", "--max-count=512", "HEAD"]).output() else {
         return (Vec::new(), None);
     };
@@ -163,7 +163,7 @@ fn git_ancestors(workspace: &Path) -> (Vec<String>, Option<String>) {
     (ancestors, head)
 }
 
-fn attach_symlink(src: &Path, dst: &Path) -> Result<()> {
+pub(crate) fn attach_symlink(src: &Path, dst: &Path) -> Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -181,6 +181,47 @@ fn attach_symlink(src: &Path, dst: &Path) -> Result<()> {
     }
     #[cfg(not(unix))]
     bail!("symlinking {} -> {} is only supported on Unix", dst.display(), src.display())
+}
+
+pub(crate) fn sync_mounted_cache_mtimes(
+    ws: &Path,
+    rel_target: &str,
+    head_oid: Option<&str>,
+    rep: &layr_node::MountResponse,
+    skip_git_mtime_sync: bool,
+    socket: &Path,
+    pod_id: &str,
+) -> Result<()> {
+    if !skip_git_mtime_sync
+        && rep.baseline_mtime > 0
+        && let (Some(head), Some(warm)) = (head_oid, rep.commit_oid.as_deref())
+        && let Err(e) = layr_cache::sync_workspace_source_mtimes_from_git(
+            ws,
+            rel_target,
+            None,
+            warm,
+            head,
+            rep.baseline_mtime,
+            None,
+            |unbumpable, bumped_links| {
+                layr_cache::verify_unbumpable_dir(
+                    Path::new(&rep.merged_path),
+                    ws,
+                    rel_target,
+                    None,
+                    rep.baseline_mtime,
+                    None,
+                    unbumpable,
+                    bumped_links,
+                )
+                .map(|_| ())
+            },
+        )
+    {
+        let _ = node_unmount(socket, pod_id);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn resolve_project(ctx: &CliCtx, workspace: Option<&Path>, fallback: &str) -> String {
@@ -250,43 +291,22 @@ pub fn cmd_cache_mount(ctx: &CliCtx, args: CacheMountArgs) -> Result<()> {
         Err(e) => return Err(e),
     };
 
-    if let Some(ref ws) = canon_ws
-        && !args.skip_git_mtime_sync
-        && rep.baseline_mtime > 0
-        && let (Some(head), Some(warm)) = (&head_oid, &rep.commit_oid)
-    {
+    if let Some(ref ws) = canon_ws {
         let rel_target = args
             .into
             .as_deref()
             .and_then(|p| p.strip_prefix(ws).ok().or(Some(p)))
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| args.name.clone());
-        let check = layr_cache::sync_workspace_source_mtimes_from_git(
+        sync_mounted_cache_mtimes(
             ws,
             &rel_target,
-            None,
-            warm,
-            head,
-            rep.baseline_mtime,
-            None,
-            |unbumpable, bumped_links| {
-                layr_cache::verify_unbumpable_dir(
-                    Path::new(&rep.merged_path),
-                    ws,
-                    &rel_target,
-                    None,
-                    rep.baseline_mtime,
-                    None,
-                    unbumpable,
-                    bumped_links,
-                )
-                .map(|_| ())
-            },
-        );
-        if let Err(e) = check {
-            let _ = node_unmount(&args.socket, &req.pod_id);
-            return Err(e);
-        }
+            head_oid.as_deref(),
+            &rep,
+            args.skip_git_mtime_sync,
+            &args.socket,
+            &req.pod_id,
+        )?;
     }
 
     if let Some(ref into) = args.into {
@@ -406,30 +426,14 @@ pub fn cmd_cache_publish(ctx: &CliCtx, args: CachePublishArgs) -> Result<()> {
 
     let repo = Repo::open(&ctx.home, &project).or_else(|_| Repo::init(&ctx.home, &project))?;
     let baseline = now_unix().saturating_sub(2).max(1);
-    let (tree_id, total_bytes, chunk_count) = if fmt == layr_core::db::CACHE_FORMAT_EXT4 {
-        let rep = build_raw_ext4_tree_to_pool(&src_path, baseline, DEFAULT_IMAGE_CHUNK_SIZE, &repo.pool)?;
-        (rep.tree_id, rep.manifest.total_bytes, rep.chunk_count)
+    let rep = if fmt == layr_core::db::CACHE_FORMAT_EXT4 {
+        build_raw_ext4_tree_to_pool(&src_path, baseline, DEFAULT_IMAGE_CHUNK_SIZE, &repo.pool)?
     } else {
         let origin_root = canon_ws.as_ref().map(|w| w.to_string_lossy().into_owned());
-        let rep = build_erofs_tree_to_pool(&src_path, baseline, 1001, 1001, DEFAULT_CACHE_CHUNK_SIZE, origin_root, &repo.pool)?;
-        (rep.tree_id, rep.manifest.total_bytes, rep.chunk_count)
+        build_erofs_tree_to_pool(&src_path, baseline, 1001, 1001, DEFAULT_CACHE_CHUNK_SIZE, origin_root, &repo.pool)?
     };
-
-    let now = now_unix();
-    let entry = layr_cache::CacheEntryRecord {
-        commit_oid: commit_oid.clone(),
-        cache_name: args.name.clone(),
-        os: plat.os,
-        arch: plat.arch,
-        toolchain: plat.toolchain,
-        format: fmt.clone(),
-        tree_id,
-        baseline_mtime: baseline,
-        bytes: total_bytes,
-        created_at: now,
-        last_used_at: now,
-    };
-    CacheManager::record_entry(&repo, &entry)?;
+    let (tree_id, total_bytes, chunk_count) = (rep.tree_id, rep.manifest.total_bytes, rep.chunk_count);
+    crate::cmd_node::record_image_entry(&repo, &commit_oid, &args.name, plat, &fmt, baseline, &rep)?;
 
     let mut pushed = false;
     if let Some(ref peer_url) = args.peer {

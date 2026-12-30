@@ -647,7 +647,9 @@ cat "$src" >> "$out"
             fs::File::create(root.join(path))?.set_modified(UNIX_EPOCH + Duration::from_secs(expected + delta))?;
         }
         fs::File::open(root.join("sub"))?.set_modified(UNIX_EPOCH + Duration::from_secs(expected - 1))?;
-        let (tree, bytes, newest) = repo.pool.ingest_cache_with_mtime(&root, CACHE_META_FILE)?;
+        let (tree, bytes, newest) = repo.pool.ingest_cache(&root, false, &|p, _| {
+            p.parent() == Some(root.as_path()) && p.file_name().is_some_and(|n| n == CACHE_META_FILE)
+        })?;
         // Only the root sidecar is metadata. A nested file of that name is an output.
         assert_eq!(newest, Some(expected as i64 + 10));
         fs::remove_file(root.join(CACHE_META_FILE))?;

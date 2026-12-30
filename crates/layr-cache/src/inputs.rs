@@ -132,8 +132,8 @@ pub(crate) fn differs_from_head(path: &Path, oid: GitOid, is_link: bool) -> bool
 ///   Git workspaces, or when touched at/after `run_start`) gets its exact `mtime` (when
 ///   `mtime > file_floor` and unbackdated) or `(0, 0)`.
 ///
-/// Returns `Err(SkipReason::Unknown)` if `root` or an input cannot be stat'd, crosses devices,
-/// or lacks `ctime`, and `Err(SkipReason::PendingInputs)` if obligations exceed `max`.
+/// Returns `Err((SkipReason::Unknown, detail))` if `root` or an input cannot be stat'd, crosses
+/// devices, or lacks `ctime`, and `Err((SkipReason::PendingInputs, detail))` if obligations exceed `max`.
 pub(crate) fn capture_obligations(
     root: &Path,
     tracked: &BTreeMap<String, (GitOid, bool)>,
@@ -142,13 +142,20 @@ pub(crate) fn capture_obligations(
     run_start: Option<Stamp>,
     verify_blobs: bool,
     max: usize,
-) -> Result<BTreeMap<String, Stamp>, SkipReason> {
-    let root_meta = fs::metadata(root).ok().filter(|m| m.is_dir()).ok_or(SkipReason::Unknown)?;
-    let root_dev = dev_and_ctime(&root_meta).ok_or(SkipReason::Unknown)?.0;
+) -> Result<BTreeMap<String, Stamp>, (SkipReason, String)> {
+    let unknown = |msg: String| (SkipReason::Unknown, msg);
+    let root_meta = fs::metadata(root)
+        .ok()
+        .filter(|m| m.is_dir())
+        .ok_or_else(|| unknown("workspace root is missing or not a directory".into()))?;
+    let root_dev = dev_and_ctime(&root_meta).ok_or_else(|| unknown("workspace filesystem does not expose valid ctime".into()))?.0;
     // The mtime and ctime of an input, which must be on the device of `root`.
-    let times = |m: &Metadata| -> Result<(Stamp, Stamp), SkipReason> {
-        let (_, ct) = dev_and_ctime(m).filter(|(dev, _)| *dev == root_dev).ok_or(SkipReason::Unknown)?;
-        Ok((stamp_of(m.modified().map_err(|_| SkipReason::Unknown)?), ct))
+    let times = |rel: &str, m: &Metadata| -> Result<(Stamp, Stamp), (SkipReason, String)> {
+        let (_, ct) = dev_and_ctime(m)
+            .filter(|(dev, _)| *dev == root_dev)
+            .ok_or_else(|| unknown(format!("input '{rel}' crosses devices or lacks valid ctime")))?;
+        let mt = m.modified().map_err(|_| unknown(format!("input '{rel}' lacks valid mtime")))?;
+        Ok((stamp_of(mt), ct))
     };
     let backdated = |mt: Stamp, ct: Stamp| run_start.is_some_and(|s| ct >= s && ct > mt);
 
@@ -166,10 +173,10 @@ pub(crate) fn capture_obligations(
         let meta = if parent.is_some_and(|p| bad_dirs.contains(p)) {
             None
         } else {
-            lstat_input(&root.join(d))?.filter(Metadata::is_dir)
+            lstat_input(&root.join(d), d)?.filter(Metadata::is_dir)
         };
         if let Some(m) = meta {
-            let (mt, ct) = times(&m)?;
+            let (mt, ct) = times(d, &m)?;
             let anc_ct = parent.and_then(|p| dir_max_ct.get(p).copied()).map_or(ct, |p| p.max(ct));
             dir_max_ct.insert(d, anc_ct);
             let is_backdated = parent.is_some_and(|p| backdated_dirs.contains(p)) || backdated(mt, ct);
@@ -189,21 +196,21 @@ pub(crate) fn capture_obligations(
             out.insert(d.to_owned(), (0, 0));
         }
         if out.len() > max {
-            return Err(SkipReason::PendingInputs);
+            return Err((SkipReason::PendingInputs, format!("more than {max} inputs changed after build outputs")));
         }
     }
 
-    let owed = |rel: &str, oid: GitOid, is_link: bool| -> Result<Option<Stamp>, SkipReason> {
+    let owed = |rel: &str, oid: GitOid, is_link: bool| -> Result<Option<Stamp>, (SkipReason, String)> {
         const UNKNOWN_TIME: Option<Stamp> = Some((0, 0));
         let parent = rel.rfind('/').map(|i| &rel[..i]);
         if parent.is_some_and(|p| bad_dirs.contains(p)) {
             return Ok(UNKNOWN_TIME);
         }
         let path = root.join(rel);
-        let Some(m) = lstat_input(&path)?.filter(|m| if is_link { m.is_symlink() } else { m.is_file() }) else {
+        let Some(m) = lstat_input(&path, rel)?.filter(|m| if is_link { m.is_symlink() } else { m.is_file() }) else {
             return Ok(UNKNOWN_TIME);
         };
-        let (mt, ct) = times(&m)?;
+        let (mt, ct) = times(rel, &m)?;
         if (verify_blobs || run_start.is_some_and(|s| mt.max(ct) >= s)) && differs_from_head(&path, oid, is_link) {
             return Ok(UNKNOWN_TIME);
         }
@@ -227,22 +234,22 @@ pub(crate) fn capture_obligations(
     let hits = files
         .par_iter()
         .map(|&(rel, &(oid, is_link))| Ok(owed(rel, oid, is_link)?.map(|stamp| (rel, stamp))))
-        .collect::<Result<Vec<_>, SkipReason>>()?;
+        .collect::<Result<Vec<_>, (SkipReason, String)>>()?;
     for (rel, stamp) in hits.into_iter().flatten() {
         out.insert(rel.clone(), stamp);
         if out.len() > max {
-            return Err(SkipReason::PendingInputs);
+            return Err((SkipReason::PendingInputs, format!("more than {max} inputs changed after build outputs")));
         }
     }
     Ok(out)
 }
 
 /// The metadata of a tracked input itself; `None` when it is gone.
-fn lstat_input(path: &Path) -> Result<Option<Metadata>, SkipReason> {
+fn lstat_input(path: &Path, rel: &str) -> Result<Option<Metadata>, (SkipReason, String)> {
     match fs::symlink_metadata(path) {
         Ok(m) => Ok(Some(m)),
         Err(e) if crate::cache_common::is_not_found_or_not_dir(&e) => Ok(None),
-        Err(_) => Err(SkipReason::Unknown),
+        Err(e) => Err((SkipReason::Unknown, format!("cannot stat input '{rel}': {}", e.kind()))),
     }
 }
 
@@ -347,12 +354,13 @@ mod tests {
 
         // Overflow returns PendingInputs; missing root returns Unknown.
         assert_eq!(
-            capture_obligations(root.path(), &tracked, &f(1_000_000_009), Some(settled2), None, false, 1).unwrap_err(),
+            capture_obligations(root.path(), &tracked, &f(1_000_000_009), Some(settled2), None, false, 1).unwrap_err().0,
             SkipReason::PendingInputs,
         );
         assert_eq!(
             capture_obligations(&root.path().join("no-such-root"), &tracked, &f(1_000_000_009), Some(settled2), None, false, 100)
-                .unwrap_err(),
+                .unwrap_err()
+                .0,
             SkipReason::Unknown,
         );
     }

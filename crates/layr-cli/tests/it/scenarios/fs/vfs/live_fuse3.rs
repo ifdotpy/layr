@@ -60,6 +60,34 @@ fn cli_live_host_fuse3_mount_checkpoint_fork_overlap_fsmonitor_and_run() {
         "live FUSE line .git/config must name the project origin: {}",
         String::from_utf8_lossy(&remotes.stdout)
     );
+    // Git inside live FUSE3 lines must run Layr's fsmonitor hook cleanly with no remote-repo warning.
+    let git_st = Command::new("git").arg("-C").arg(&dir_a).args(["status", "--porcelain"]).output().unwrap();
+    assert!(git_st.status.success(), "{git_st:?}");
+    assert!(
+        !String::from_utf8_lossy(&git_st.stderr).contains("incompatible with fsmonitor"),
+        "unexpected fsmonitor warning on live FUSE3 line: {}",
+        String::from_utf8_lossy(&git_st.stderr)
+    );
+
+    // Partial snap with another dirty tracked file must succeed, and fsmonitor `git status`
+    // must match `git -c core.fsmonitor=false status` across edits, creates, renames, and deletes.
+    fs::write(dir_b.join("keep_dirty.txt"), "v1\n").unwrap();
+    layr_ok(&home, Some(&dir_b), &["snap", "-m", "add keep_dirty"]);
+    fs::write(dir_b.join("src.txt"), "partial-snap\n").unwrap();
+    fs::write(dir_b.join("keep_dirty.txt"), "still-dirty\n").unwrap();
+    layr_ok(&home, Some(&dir_b), &["snap", "-m", "snap only src", "src.txt"]);
+    fs::write(dir_b.join("new_f.txt"), "created\n").unwrap();
+    fs::rename(dir_b.join("new_f.txt"), dir_b.join("renamed_f.txt")).unwrap();
+    fs::remove_file(dir_b.join("keep_dirty.txt")).unwrap();
+    let st_hook = Command::new("git").arg("-C").arg(&dir_b).args(["status", "--porcelain"]).output().unwrap();
+    let st_plain =
+        Command::new("git").arg("-C").arg(&dir_b).args(["-c", "core.fsmonitor=false", "status", "--porcelain"]).output().unwrap();
+    assert!(st_hook.status.success() && st_plain.status.success());
+    assert!(String::from_utf8_lossy(&st_hook.stderr).is_empty(), "stderr: {}", String::from_utf8_lossy(&st_hook.stderr));
+    assert_eq!(st_hook.stdout, st_plain.stdout, "fsmonitor git status diverged from full scan");
+    fs::remove_file(dir_b.join("renamed_f.txt")).unwrap();
+    layr_ok(&home, Some(&dir_b), &["undo"]);
+    layr_ok(&home, Some(&dir_b), &["undo"]);
 
     // Verify reading BOTH Git lower + encrypted private layer live through kernel FUSE3!
     assert_eq!(fs::read_to_string(dir_a.join("src.txt")).unwrap(), "hello-from-git-tree\n");

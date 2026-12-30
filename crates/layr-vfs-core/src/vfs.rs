@@ -1418,6 +1418,7 @@ impl LineVfs {
 
     /// Remove a managed link. A lower entry it shadowed shows again, unlike after a POSIX unlink.
     /// A name that now holds anything else keeps it; only the registry forgets the link.
+    #[cfg(test)]
     pub fn remove_managed_link(&self, rel_path: &str) -> VfsResult<()> {
         let rel_path = normalize_rel_path(rel_path)?;
         let _eg = self.epoch_lock.write().unwrap();

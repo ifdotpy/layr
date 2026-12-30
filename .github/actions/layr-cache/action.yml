@@ -84,12 +84,16 @@ runs:
       run: |
         set -euo pipefail
         export PATH="${HOME}/.local/bin:${PATH}"
+        rc=0
         if [ -n "${LAYR_CACHE_NAME}" ]; then
-          SAVE_JSON="$(layr --json cache save "${LAYR_CACHE_NAME}")"
+          SAVE_JSON="$(layr --json cache save "${LAYR_CACHE_NAME}")" || rc=$?
         else
-          SAVE_JSON="$(layr --json cache save)"
+          SAVE_JSON="$(layr --json cache save)" || rc=$?
         fi
         echo "${SAVE_JSON}"
+        if [ "${rc}" -ne 0 ] && ! printf '%s\n' "${SAVE_JSON}" | grep -Eq '"saved"[[:space:]]*:[[:space:]]*\['; then
+          exit "${rc}"
+        fi
         if printf '%s\n' "${SAVE_JSON}" | grep -Eq '"tree"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]+"'; then
           layr push cloud --caches
         else

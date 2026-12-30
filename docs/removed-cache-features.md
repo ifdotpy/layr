@@ -44,4 +44,4 @@ Layr no longer prunes Cargo `target` folders before a save.
 
 - `layr cache stats --json`, `layr sys stats --json`, and MCP `layr_sys_stats` no longer emit `rustc_cache` or `caches.retest_cache_count`. Both were always zero.
 - `layr cache sweep --json` preserves `caches: []` alongside `run_state`.
-- `layr cache save --json` keeps `saved[]` restricted to published entries (non-null `bytes`/`tree`) and reports skipped caches in an additive top-level `skipped[]` array.
+- `layr cache save --json` keeps `saved[]` restricted to published entries (non-null `bytes`/`tree`), reports skipped caches in `skipped[]` (each with an additive `detail` string explaining the cause), reports absent cache directories in `missing[]`, and exits `1` when `saved[]` is empty (also propagated by `layr snap --artifact`).

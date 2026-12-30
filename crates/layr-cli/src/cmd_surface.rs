@@ -407,7 +407,7 @@ pub struct SnapOptions {
 
 /// `layr snap` — commit code (`HEAD`), save a 1ms checkpoint (`--checkpoint`), or snapshot an
 /// immutable binary artifact (`--artifact <name|path>`) without moving `HEAD`.
-pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<()> {
+pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<i32> {
     let message_flag = (!opts.message_flag.is_empty()).then(|| opts.message_flag.join("\n\n"));
     // 1. Binary artifact / cache / image / crash snapshot (NEVER moves HEAD!)
     if let Some(artifact) = opts.artifact {
@@ -415,7 +415,7 @@ pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<()> {
         match fmt.as_str() {
             "crash" => {
                 let dir = Some(PathBuf::from(&artifact)).filter(|p| p.exists());
-                return cmd_node::cmd_debug_freeze(
+                cmd_node::cmd_debug_freeze(
                     ctx,
                     cmd_node::DebugFreezeArgs {
                         socket: opts.socket,
@@ -427,7 +427,8 @@ pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<()> {
                         notes: opts.notes.or(message_flag),
                         remote: opts.img.remote,
                     },
-                );
+                )?;
+                return Ok(0);
             }
             "ext4" | "block-cow" => {
                 let (name, img) = match opts.image_path {
@@ -438,13 +439,15 @@ pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<()> {
                         (n, p)
                     }
                 };
-                return cmd_node::cmd_cache_save_ext4(ctx, name, img, opts.workspace.unwrap_or_else(|| PathBuf::from(".")));
+                cmd_node::cmd_cache_save_ext4(ctx, name, img, opts.workspace.unwrap_or_else(|| PathBuf::from(".")))?;
+                return Ok(0);
             }
             "erofs" | "tree" => {
                 let erofs = fmt == "erofs";
                 let p = Path::new(&artifact);
                 if erofs && (opts.img.push_oci.is_some() || (p.exists() && opts.workspace.is_none())) {
-                    return cmd_node::cmd_image_compose(ctx, vec![p.to_owned()], opts.img);
+                    cmd_node::cmd_image_compose(ctx, vec![p.to_owned()], opts.img)?;
+                    return Ok(0);
                 }
                 return cmd_collab::cmd_cache_save(ctx, Some(artifact), opts.workspace, false, erofs);
             }
@@ -461,7 +464,8 @@ pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<()> {
         if opts.amend || opts.layer.is_some() || opts.allow_mixed || !opts.paths.is_empty() {
             bail!("--checkpoint cannot be combined with --amend, --layer, --allow-mixed, or path filters");
         }
-        return cmd_vcs::cmd_checkpoint_save(ctx, message_flag);
+        cmd_vcs::cmd_checkpoint_save(ctx, message_flag)?;
+        return Ok(0);
     }
 
     // 3. Standard code snapshot (moves HEAD with layer routing + leak guard).
@@ -471,7 +475,8 @@ pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<()> {
         None if opts.amend => String::new(),
         None => bail!("pass `-m <message>` to commit, or `--checkpoint` to save a working-copy checkpoint"),
     };
-    cmd_vcs::cmd_commit(ctx, message, opts.layer, opts.amend, opts.allow_mixed, opts.paths)
+    cmd_vcs::cmd_commit(ctx, message, opts.layer, opts.amend, opts.allow_mixed, opts.paths)?;
+    Ok(0)
 }
 
 #[derive(clap::Args, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -707,47 +712,39 @@ pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32>
     if let Some(memo_name) = opts.memo {
         let lease_mode = layr_run::resolve_lease_mode(opts.exclusive, opts.slots, opts.no_lease)?;
         let workspace = opts.memo_options.workspace.clone();
-        let freeze_args = |code: i32| cmd_node::DebugFreezeArgs {
-            socket: opts.socket,
-            pod_id: None,
-            dir: Some(workspace.clone()),
-            workspace: Some(workspace),
-            command: Some(opts.command.join(" ")),
-            exit_code: Some(code),
-            notes: Some(format!("auto-frozen on memo '{memo_name}' failure")),
-            remote: opts.remote.clone(),
-        };
+        let (command_str, notes) = (opts.command.join(" "), format!("auto-frozen on memo '{memo_name}' failure"));
+        let rep = cmd_node::exec_memo_report(ctx, memo_name, opts.memo_options, opts.remote.clone(), lease_mode, opts.command)?;
+        if !ctx.json {
+            cmd_node::print_memo_report(&rep);
+        }
+        let freeze = (rep.exit_code != 0 && opts.freeze_on_fail)
+            .then(|| {
+                cmd_node::exec_debug_freeze(
+                    ctx,
+                    cmd_node::DebugFreezeArgs {
+                        socket: opts.socket,
+                        pod_id: None,
+                        dir: Some(workspace.clone()),
+                        workspace: Some(workspace),
+                        command: Some(command_str),
+                        exit_code: Some(rep.exit_code),
+                        notes: Some(notes),
+                        remote: opts.remote,
+                    },
+                )
+                .ok()
+            })
+            .flatten();
         if ctx.json {
-            let rep = cmd_node::exec_memo_report(
-                ctx,
-                memo_name.clone(),
-                opts.memo_options,
-                opts.remote.clone(),
-                lease_mode,
-                opts.command.clone(),
-            )?;
             let mut v = serde_json::to_value(&rep)?;
-            if rep.exit_code != 0
-                && opts.freeze_on_fail
-                && let Ok(fr) = cmd_node::exec_debug_freeze(ctx, freeze_args(rep.exit_code))
-            {
+            if let Some(fr) = freeze {
                 v["freeze"] = serde_json::to_value(fr)?;
             }
             ctx.emit_json(&v)?;
-            return Ok(rep.exit_code);
+        } else if let Some(fr) = freeze {
+            cmd_node::print_debug_freeze(&fr);
         }
-        let code = cmd_node::cmd_memo_run(
-            ctx,
-            memo_name.clone(),
-            opts.memo_options,
-            opts.remote.clone(),
-            lease_mode,
-            opts.command.clone(),
-        )?;
-        if code != 0 && opts.freeze_on_fail {
-            let _ = cmd_node::cmd_debug_freeze(ctx, freeze_args(code));
-        }
-        return Ok(code);
+        return Ok(rep.exit_code);
     }
 
     let emit = ctx.json || opts.control.bg || opts.control.id.is_some() || opts.control.experiment();
@@ -771,7 +768,7 @@ pub struct LandOptions {
     /// Rev/line to merge (omit to land `@` into `main`)
     rev: Option<String>,
     /// Target line/ref (default: `main`)
-    #[arg(long)]
+    #[arg(long, alias = "into")]
     target: Option<String>,
     /// Auto-snapshot dirty `main` edits before landing
     #[arg(short = 'm', long, action = clap::ArgAction::Append)]

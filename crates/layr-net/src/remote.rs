@@ -2064,20 +2064,15 @@ pub(crate) fn prepare_push_snapshot(
                     "while remote '{}' requires active key '{active_id}'; run `layr pull {}` and re-commit with `layr snap --amend --layer {}` under the active key (or delete a stale pre-rotation ref with `layr git ref delete refs/layers/{}/heads/<line> --layer {}`), or push public history only with `--layer main`",
                     remote_name, remote_name, l.name, l.name, l.name
                 );
-                repo.pool.get_private_object(&rk, &l.name, "commit", &cid).map_err(|_| {
+                let stale = || {
                     anyhow!(
                         "refusing to push private layer '{}' commit '{}' sealed under retired/stale key {hint}",
                         l.name,
                         layr_core::short_oid(&c.oid)
                     )
-                })?;
-                let tree_raw = repo.pool.get_private_object(&rk, &l.name, "tree", &tid).map_err(|_| {
-                    anyhow!(
-                        "refusing to push private layer '{}' commit '{}' sealed under retired/stale key {hint}",
-                        l.name,
-                        layr_core::short_oid(&c.oid)
-                    )
-                })?;
+                };
+                repo.pool.get_private_object(&rk, &l.name, "commit", &cid).map_err(|_| stale())?;
+                let tree_raw = repo.pool.get_private_object(&rk, &l.name, "tree", &tid).map_err(|_| stale())?;
                 for oid in layr_objects::Tree::decode(&tree_raw)?.entries.values().filter_map(|e| e.object_id) {
                     if repo.pool.get_private_object(&rk, &l.name, "blob", &oid).is_err() {
                         bail!("refusing to push private layer '{}' blob sealed under retired/stale key {hint}", l.name);

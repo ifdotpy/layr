@@ -322,14 +322,59 @@ fn real_restore_keeps_target_times_and_rebuilds_a_changed_source() {
         found.sort();
         found
     };
-    let saved = times(&project.main.join("target"));
+    let saved: Vec<_> =
+        times(&project.main.join("target")).into_iter().filter(|(rel, _)| !rel.starts_with("debug/incremental")).collect();
     project.save(&commit);
 
     project.write("src/main.rs", br#"fn main() { print!("B"); }"#);
     let (rep, target) = project.fork("agent");
     assert!(rep.warm_hit && !rep.cold_fallback, "{:?}", rep.diagnostic);
-    assert_eq!(times(&target), saved, "every target file keeps its time");
+    assert!(!target.join("debug/incremental").exists(), "saved cargo cache must omit profile incremental/");
+    assert_eq!(times(&target), saved, "every non-incremental target file keeps its time");
     assert_eq!(cargo(target.parent().unwrap(), "run"), "B");
+}
+
+#[test]
+fn cargo_skip_dir_drops_profile_incremental_and_keeps_custom_profiles_and_tools() {
+    use crate::adapters::{CacheAdapter, CargoAdapter};
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-skip-dir-{}", rand::random::<u64>())));
+    let target = root.0.join("target");
+    for d in [
+        "debug/.fingerprint/pkg-0123456789abcdef",
+        "debug/incremental/s-1",
+        "release/incremental/s-2",
+        "x86_64-unknown-linux-musl/debug/incremental/s-3",
+        "build-dir-only/incremental/s-5",
+        "incremental/deps",
+        "incremental/incremental/s-4",
+        "doc/incremental",
+        "custom-tool/incremental",
+    ] {
+        fs::create_dir_all(target.join(d)).unwrap();
+    }
+    for f in [
+        "release/.cargo-lock",
+        "x86_64-unknown-linux-musl/debug/.cargo-lock",
+        "build-dir-only/.cargo-build-lock",
+        "incremental/.cargo-lock",
+    ] {
+        fs::write(target.join(f), b"").unwrap();
+    }
+    assert!(CargoAdapter.skip_dir(&target.join("debug/incremental")));
+    assert!(CargoAdapter.skip_dir(&target.join("release/incremental")));
+    assert!(CargoAdapter.skip_dir(&target.join("x86_64-unknown-linux-musl/debug/incremental")));
+    assert!(CargoAdapter.skip_dir(&target.join("build-dir-only/incremental")));
+    assert!(CargoAdapter.skip_dir(&target.join("incremental/incremental")));
+    assert!(!CargoAdapter.skip_dir(&target.join("incremental")));
+    assert!(!CargoAdapter.skip_dir(&target.join("doc/incremental")));
+    assert!(!CargoAdapter.skip_dir(&target.join("custom-tool/incremental")));
 }
 
 #[cfg(unix)]

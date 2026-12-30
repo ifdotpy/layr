@@ -65,16 +65,34 @@ pub(crate) fn current_live_fsmonitor_hook(home: &Path, project: &str, line: &str
     LAYR_EXE.get().and_then(|exe| live_fsmonitor_hook(exe, home, project, line).ok())
 }
 
-/// Configure only the new live line. Git uses the local config for standalone mirrors
-/// and config.worktree when extensions.worktreeConfig is enabled.
-pub fn configure_live_monitor(git_dir: &Path, hook: &str) -> Result<()> {
-    for (key, value) in [("core.fsmonitor", hook), ("core.fsmonitorHookVersion", "2"), ("core.untrackedCache", "true")] {
-        let out = clean_git_in(git_dir).args(["config", "--worktree", key, value]).output()?;
-        if !out.status.success() {
-            bail!("cannot set {key}: {}", String::from_utf8_lossy(&out.stderr).trim());
+pub(crate) fn with_fsmonitor_hook<'a>(cmd: &'a mut Command, hook: &str) -> &'a mut Command {
+    cmd.args(["-c", "core.fsmonitorHookVersion=2", "-c", "fsmonitor.allowRemote=true"])
+        .arg("-c")
+        .arg(format!("core.fsmonitor={hook}"))
+}
+
+pub(crate) fn quote_git_config_value(val: &str) -> String {
+    let mut out = String::with_capacity(val.len() + 2);
+    out.push('"');
+    for ch in val.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
         }
     }
-    Ok(())
+    out.push('"');
+    out
+}
+
+/// Full `config.worktree` body for a live LayrFS line.
+pub(crate) fn live_worktree_config(hook: &str) -> String {
+    format!(
+        "[core]\n\tfsmonitor = {}\n\tfsmonitorHookVersion = 2\n\tuntrackedCache = true\n[fsmonitor]\n\tallowRemote = true\n",
+        quote_git_config_value(hook)
+    )
 }
 
 /// Mark every `.git/index` entry valid for Git's fsmonitor (`core.fsmonitor` must be set), except
@@ -95,10 +113,9 @@ pub fn mark_index_fsmonitor_valid(
 ) -> Result<Option<String>> {
     let run = |args: &[&str], stdin: &[u8]| -> Result<Vec<u8>> {
         // Only priming may run the hook we just built. Never enable an arbitrary configured hook.
-        let mut child = clean_git_cmd()
-            .args(["-c", "core.fsmonitorHookVersion=2"])
-            .arg("-c")
-            .arg(format!("core.fsmonitor={hook}"))
+        let mut child = clean_git_cmd();
+        with_fsmonitor_hook(&mut child, hook);
+        let mut child = child
             .current_dir(worktree)
             .arg("--git-dir")
             .arg(git_dir)
@@ -816,12 +833,8 @@ pub(crate) fn sync_index(
                 if !skip_read_tree {
                     let mut rt = clean_git_in(dot_git_dir);
                     if let Some(h) = hook {
-                        rt.current_dir(if line_dir.is_dir() { line_dir } else { dot_git_dir })
-                            .args(["-c", "core.fsmonitorHookVersion=2"])
-                            .arg("-c")
-                            .arg(format!("core.fsmonitor={h}"))
-                            .arg("--work-tree")
-                            .arg(line_dir);
+                        rt.current_dir(if line_dir.is_dir() { line_dir } else { dot_git_dir });
+                        with_fsmonitor_hook(&mut rt, h).arg("--work-tree").arg(line_dir);
                     }
                     let rt_out = rt
                         .args(["read-tree", "--reset", &oid_hex])
@@ -839,7 +852,7 @@ pub(crate) fn sync_index(
                 if line_dir != dot_git_dir {
                     let mut ui = clean_git_cmd();
                     if let Some(h) = hook {
-                        ui.args(["-c", "core.fsmonitorHookVersion=2"]).arg("-c").arg(format!("core.fsmonitor={h}"));
+                        with_fsmonitor_hook(&mut ui, h);
                     }
                     let ui_out = ui
                         .current_dir(if line_dir.is_dir() { line_dir } else { dot_git_dir })
@@ -1604,7 +1617,14 @@ mod fsmonitor_valid_tests {
         std::fs::write(&hook, "#!/bin/sh\nprintf 'tok\\0'\n").unwrap();
         std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let hook = hook.to_str().unwrap();
-        super::configure_live_monitor(&dir.join(".git"), hook).unwrap();
+        for (k, v) in [
+            ("core.fsmonitor", hook),
+            ("core.fsmonitorHookVersion", "2"),
+            ("core.untrackedCache", "true"),
+            ("fsmonitor.allowRemote", "true"),
+        ] {
+            git(&dir, &["config", k, v]);
+        }
         assert_eq!(
             mark_index_fsmonitor_valid(&dir, &dir.join(".git"), hook, || Ok(vec!["b".into(), "src/".into()])).unwrap(),
             None
@@ -1671,7 +1691,7 @@ mod fsmonitor_valid_tests {
         std::fs::write(&hook, "#!/bin/sh\nprintf 'tok\\0'\n").unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         let hook_str = format!("'{}'", hook.to_str().unwrap());
-        super::configure_live_monitor(&wdir, &hook_str).unwrap();
+        std::fs::write(wdir.join("config.worktree"), super::live_worktree_config(&hook_str)).unwrap();
         // Prime index with zero stat + fsmonitor-valid on every entry.
         super::sync_index(&wdir, &wdir, "live", Some(&c1), None, Some(&common), true, None, None, None, None, None, None)
             .unwrap();

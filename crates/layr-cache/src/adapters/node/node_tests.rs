@@ -686,7 +686,7 @@ fn legacy_node_restore_rejects_missing_hash_absent_sidecar_and_shrinkwrap_none()
         |msg: &str| repo.commit("main", CommitOptions { message: msg.into(), ..Default::default() }).unwrap()[0].oid.clone();
     let restore = |line: &layr_core::LineRecord, name: &str, decl: &layr_core::CacheDecl| {
         let mut batch = crate::store::RestoreBatch::for_workspace(line);
-        CacheManager::restore_for_batch(&repo, line, name, decl, &[], &mut batch).unwrap()
+        CacheManager::restore_for_batch_with_platform(&repo, line, name, decl, None, &[], &mut batch).unwrap()
     };
 
     // 1. Yarn Berry: unchanged package.json, yarn.lock changes dep 1.0.0 -> 1.1.0.
@@ -913,7 +913,7 @@ fn legacy_npm_and_pnpm_self_verified_without_lockfile_hash() {
     };
     let restore = |line: &layr_core::LineRecord, name: &str, decl: &layr_core::CacheDecl| {
         let mut batch = crate::store::RestoreBatch::for_workspace(line);
-        CacheManager::restore_for_batch(&repo, line, name, decl, &[], &mut batch).unwrap()
+        CacheManager::restore_for_batch_with_platform(&repo, line, name, decl, None, &[], &mut batch).unwrap()
     };
 
     let decl_root = layr_core::CacheDecl { path: "node_modules".into(), adapter: "npm".into(), history: None, limit_gb: None };

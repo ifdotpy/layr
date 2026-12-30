@@ -1003,7 +1003,7 @@ mod tests {
         live.is_attached = true;
         let dir = repo.prepare_fuse_git(&live)?;
         let hook = r"printf 'layr:7:1\0' #";
-        lgit::configure_live_monitor(&dir, hook)?;
+        fs::write(dir.join("config.worktree"), lgit::live_worktree_config(hook))?;
         std::os::unix::fs::symlink(&dir, root.join(".git"))?;
         repo.register_fuse_line(&live)?;
         assert_eq!(lgit::mark_index_fsmonitor_valid(&root, &dir, hook, || Ok(vec![]))?, None);

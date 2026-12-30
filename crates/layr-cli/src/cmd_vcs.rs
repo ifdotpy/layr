@@ -30,7 +30,6 @@ pub fn cmd_init(ctx: &CliCtx, name: Option<String>, from_git: Option<PathBuf>) -
     };
     #[cfg(target_os = "macos")]
     crate::host_vfs::ensure_fskit_manifest(&repo)?;
-    let main_line = repo.get_line(layr_core::MAIN_LAYER)?.ok_or_else(|| anyhow!("main line missing after init"))?;
     if let (Some(git_src), Some(guard)) = (from_git, guard) {
         let worktree = git_src.join(".git").try_exists()?;
         let git_dir = if worktree { layr_core::resolve_line_git_dir(&git_src)? } else { git_src.clone() };
@@ -39,16 +38,27 @@ pub fn cmd_init(ctx: &CliCtx, name: Option<String>, from_git: Option<PathBuf>) -
         }
         let oid = repo.import_new_project_from_git(&git_dir, "HEAD", &guard)?;
         guard.commit();
+        let main_line = repo.require_line(layr_core::MAIN_LAYER)?;
+        let (caches, cache_warning) = crate::cmd_collab::warm_line_best_effort(&repo, &main_line);
         let (uncommitted, gitignored) =
             if worktree { scan_git_working_tree_unimported(&git_src) } else { (Vec::new(), Vec::new()) };
         if ctx.json {
-            return ctx.emit_json(&serde_json::json!({
+            let mut body = serde_json::json!({
                 "project": project_name, "path": main_line.path, "imported_oid": oid.to_hex(),
                 "skipped_uncommitted": uncommitted, "skipped_gitignored": gitignored,
-            }));
+                "caches": caches,
+            });
+            if let Some(w) = cache_warning {
+                body["cache_warning"] = serde_json::Value::String(w);
+            }
+            return ctx.emit_json(&body);
         }
         println!("Initialized Layr v2 project '{project_name}' from Git ({})", short_oid(&oid.to_hex()));
         println!("  main line: {}", main_line.path);
+        crate::cmd_collab::print_caches(&caches);
+        if let Some(w) = cache_warning {
+            eprintln!("warning: imported project, but could not warm main caches: {w}");
+        }
         if !uncommitted.is_empty() || !gitignored.is_empty() {
             eprintln!(
                 "warning: --from-git imported committed Git history only; local files remain in {} (not copied):",
@@ -66,6 +76,7 @@ pub fn cmd_init(ctx: &CliCtx, name: Option<String>, from_git: Option<PathBuf>) -
         }
         return Ok(());
     }
+    let main_line = repo.require_line(layr_core::MAIN_LAYER)?;
     if ctx.json {
         return ctx.emit_json(&serde_json::json!({ "project": project_name, "path": main_line.path }));
     }
@@ -1665,15 +1676,8 @@ pub(crate) fn require_ctx_line(ctx: &CliCtx, repo: &Repo, what: &str) -> Result<
     match &ctx.line {
         Some(name) => {
             let line = repo.require_line(name)?;
-            if ctx.explicit_line.is_none() {
-                let root = fs::canonicalize(&line.path).unwrap_or_else(|_| PathBuf::from(&line.path));
-                let cwd = fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
-                if cwd != root && !cwd.starts_with(&root) {
-                    bail!(
-                        "{what}, and {} is not inside line '{name}'; cd into a line folder or pass -l <line>",
-                        ctx.cwd.display()
-                    );
-                }
+            if ctx.explicit_line.is_none() && !layr_core::path_is_within(&ctx.cwd, Path::new(&line.path)) {
+                bail!("{what}, and {} is not inside line '{name}'; cd into a line folder or pass -l <line>", ctx.cwd.display());
             }
             Ok(())
         }
@@ -1871,21 +1875,7 @@ pub(crate) fn create_line_with_policy(repo: &Repo, mounts: &[String], args: Line
     let fresh_checkout = attach_path.is_none() && !replay;
     let (line, mut caches) =
         repo.create_native_line_prepared(&name, from.as_deref(), attach_path.as_deref(), !no_private, None, |line, lowered| {
-            let cache_existed = repo.project_dir.join("caches").join(&line.name).symlink_metadata().is_ok();
-            let outcomes = crate::cmd_collab::warm_line_mode(
-                repo,
-                line,
-                mounts,
-                None,
-                false,
-                fresh_checkout,
-                from.as_deref(),
-                Some(lowered),
-            )?;
-            if !cache_existed {
-                repo.mark_line_cache_owner(line);
-            }
-            Ok(outcomes)
+            crate::cmd_collab::warm_line_mode(repo, line, mounts, None, false, fresh_checkout, from.as_deref(), Some(lowered))
         })?;
     crate::cmd_collab::report_missing(&mut caches, mounts);
     Ok(CreatedLine { line, caches })
@@ -2085,9 +2075,41 @@ fn validate_expect_tip(exp: &str) -> Result<&str> {
     Ok(exp)
 }
 
-pub fn cmd_line_delete(ctx: &CliCtx, name: String, force: bool, reason: Option<&str>, expect_tip: Option<&str>) -> Result<()> {
+pub(crate) fn main_line_dir(repo: &Repo) -> String {
+    repo.get_line(layr_core::MAIN_LAYER)
+        .ok()
+        .flatten()
+        .map(|m| m.path)
+        .unwrap_or_else(|| repo.project_dir.join("lines/main").display().to_string())
+}
+
+pub(crate) fn refuse_close_if_cwd_inside(repo: &Repo, guard_cwd: Option<&Path>, name: &str) -> Result<()> {
+    if let Some(orig) = guard_cwd
+        && name != layr_core::MAIN_LAYER
+        && let Some(lr) = repo.get_line(name)?
+        && !(lr.is_attached && lr.mount_kind != "fuse")
+        && layr_core::path_is_within(orig, Path::new(&lr.path))
+    {
+        bail!(
+            "refusing to close line '{name}' while your shell's cwd is inside it (that would orphan cwd).\nRun:\n  cd {} && layr close {}",
+            layr_core::shell_quote_arg(&main_line_dir(repo)),
+            layr_core::shell_quote_arg(name),
+        );
+    }
+    Ok(())
+}
+
+pub fn cmd_line_delete(
+    ctx: &CliCtx,
+    guard_cwd: Option<&Path>,
+    name: String,
+    force: bool,
+    reason: Option<&str>,
+    expect_tip: Option<&str>,
+) -> Result<()> {
     let expected = expect_tip.map(validate_expect_tip).transpose()?;
     let repo = ctx.open_repo()?;
+    refuse_close_if_cwd_inside(&repo, guard_cwd, &name)?;
     let (_, warning) = discard(&repo, &name, reason, || match close_line_checked_at_tip(ctx, &repo, &name, force, expected)? {
         CloseOutcome::Closed => Ok(()),
         CloseOutcome::TipMoved(cur) => bail!(
@@ -2098,16 +2120,6 @@ pub fn cmd_line_delete(ctx: &CliCtx, name: String, force: bool, reason: Option<&
     })?;
     warn_reason_note("line closed", warning);
     ctx.emit_or(&serde_json::json!({ "closed": name, "force": force }), || println!("Deleted line '{name}'"))
-}
-
-/// Git in a live line asks the LayrFS host what changed (`layr git fsmonitor`, ADR-0005 § 6)
-/// instead of stating every file, and keeps an untracked cache so it rereads only the directories
-/// the host reports.
-fn configure_live_git_fsmonitor(repo: &Repo, git_dir: &Path, line: &str) -> Result<String> {
-    let exe = std::env::current_exe().context("locate the layr binary for core.fsmonitor")?;
-    let hook = layr_core::git::live_fsmonitor_hook(&exe, &repo.home, &repo.project, line)?;
-    layr_core::git::configure_live_monitor(git_dir, &hook)?;
-    Ok(hook)
 }
 
 fn create_live_line(
@@ -2152,7 +2164,8 @@ fn create_live_line(
     let head = line.layer_heads.get("main").map(String::as_str);
     let git = repo.prepare_fuse_git(&line)?;
     owned.0.push(git.clone());
-    let hook = configure_live_git_fsmonitor(repo, &git, &line.name)?;
+    let exe = std::env::current_exe().context("locate the layr binary for core.fsmonitor")?;
+    let hook = layr_core::git::live_fsmonitor_hook(&exe, &repo.home, &repo.project, &line.name)?;
     let cache_existed = repo.project_dir.join("caches").join(&line.name).symlink_metadata().is_ok();
     let mut warm = layr_cache::store::prepare_fuse_caches(repo, &line.name, &mount, head, now_unix(), mounts, source)?;
     let mut managed_links = std::mem::take(&mut warm.managed_links);
@@ -2269,11 +2282,7 @@ pub(crate) fn fork_line(repo: &Repo, dst: String, name: String, mounts: &[String
     } else {
         let token = check_native_view(repo, &src)?;
         let (line, mut caches) = repo.create_native_line(&dst, None, None, true, Some(&src), |line| {
-            let cache_existed = repo.project_dir.join("caches").join(&line.name).symlink_metadata().is_ok();
             let caches = crate::cmd_collab::warm_line(repo, line, mounts, Some(&src), false)?;
-            if !cache_existed {
-                repo.mark_line_cache_owner(line);
-            }
             if token != check_native_view(repo, &src)? {
                 bail!("input_changed: FSKit source changed while forking");
             }
@@ -3211,7 +3220,7 @@ fn set_git_origin(ctx: &CliCtx, repo: &layr_core::Repo, key: &str, value: &str) 
 }
 
 /// Inspect a local Git working tree before/after `--from-git` import to surface uncommitted
-/// changes and non-build-cache gitignored paths that are NOT copied by Git history import.
+/// changes and gitignored paths that are NOT copied by Git history import.
 fn scan_git_working_tree_unimported(git_src: &Path) -> (Vec<String>, Vec<String>) {
     let Ok(out) = std::process::Command::new("git")
         .arg("-C")
@@ -3224,35 +3233,18 @@ fn scan_git_working_tree_unimported(git_src: &Path) -> (Vec<String>, Vec<String>
     if !out.status.success() {
         return (Vec::new(), Vec::new());
     }
-    const IGNORED_NOISE: &[&str] = &[
-        ".DS_Store",
-        "target",
-        "node_modules",
-        ".venv",
-        "venv",
-        "__pycache__",
-        ".pytest_cache",
-        ".mypy_cache",
-        "dist",
-        "build",
-        ".next",
-        ".turbo",
-    ];
     let (mut uncommitted, mut gitignored) = (Vec::new(), Vec::new());
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         if line.len() < 4 {
             continue;
         }
         let (code, path) = (&line[..2], line[3..].trim().trim_matches('"').to_string());
-        if path.is_empty() {
+        if path.is_empty() || path == ".DS_Store" || path.ends_with("/.DS_Store") {
             continue;
         }
-        let top = path.trim_end_matches('/').split('/').next().unwrap_or("");
         if code == "!!" {
-            if !IGNORED_NOISE.contains(&top) && !path.ends_with("/.DS_Store") {
-                gitignored.push(path);
-            }
-        } else if path != ".DS_Store" && !path.ends_with("/.DS_Store") {
+            gitignored.push(path);
+        } else {
             uncommitted.push(path);
         }
     }
@@ -3445,7 +3437,8 @@ mod from_git_scan_tests {
         let (uncommitted, gitignored) = scan_git_working_tree_unimported(&dir);
         assert!(uncommitted.contains(&"README.md".into()) && uncommitted.contains(&"draft.txt".into()), "{uncommitted:?}");
         assert!(gitignored.contains(&"interview/".into()) && gitignored.contains(&".env".into()), "{gitignored:?}");
-        assert!(!gitignored.iter().any(|p| p.starts_with("target") || p.contains(".DS_Store")), "{gitignored:?}");
+        assert!(gitignored.contains(&"target/".into()), "target/ must be reported in skipped_gitignored: {gitignored:?}");
+        assert!(!gitignored.iter().any(|p| p.contains(".DS_Store")), "{gitignored:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 }
