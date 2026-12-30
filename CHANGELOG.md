@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.23.1](https://github.com/ifdotpy/layr/compare/v2.23.0...v2.23.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* harden layr-cc, peer circuits, 1:1 cost contracts, CI, and retire legacy layouts ([#589](https://github.com/ifdotpy/layr/issues/589)) ([c1d0541](https://github.com/ifdotpy/layr/commit/c1d05417290e8c8a4833222a4440d05a62eef5cb))
+
 ## [2.23.0](https://github.com/ifdotpy/layr/compare/v2.22.6...v2.23.0) (2026-12-28)
 
 
