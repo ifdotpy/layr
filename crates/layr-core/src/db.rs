@@ -154,11 +154,6 @@ impl WarmCacheAttach {
 }
 
 const SCHEMA: &str = r#"
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
-PRAGMA foreign_keys = ON;
-PRAGMA busy_timeout = 5000;
-
 CREATE TABLE IF NOT EXISTS layers (
     name TEXT PRIMARY KEY,
     visibility TEXT NOT NULL,
@@ -247,8 +242,12 @@ CREATE INDEX IF NOT EXISTS idx_cache_platform ON cache_entries(cache_name, os, a
 CREATE TABLE IF NOT EXISTS run_logs (
     seq INTEGER PRIMARY KEY,
     commit_oid TEXT NOT NULL,
-    object_id TEXT NOT NULL
+    object_id TEXT NOT NULL,
+    run_id TEXT,
+    report TEXT,
+    work_input TEXT
 );
+CREATE UNIQUE INDEX IF NOT EXISTS run_log_ids ON run_logs(run_id);
 
 CREATE TABLE IF NOT EXISTS action_cache (
     key TEXT PRIMARY KEY,
@@ -614,84 +613,28 @@ impl ProjectDb {
     fn init_schema(&self) -> Result<()> {
         *self.shared.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let conn = self.connect()?;
+        let ver: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if ver >= CURRENT_SCHEMA_VERSION { return Ok(()); }
+        let has_tables: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%')",
+            [], |r| r.get(0),
+        )?;
+        if ver > 0 || has_tables {
+            anyhow::bail!(
+                "database {} uses legacy schema version {ver} (< {CURRENT_SCHEMA_VERSION}); \
+                 open this project once with layr v2.23.x to migrate before upgrading",
+                self.path.display(),
+            );
+        }
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.execute_batch(SCHEMA)?;
-        conn.execute_batch(STAT_CACHE_DDL)?;
         drop(conn);
-        // Non-destructive forward migration for existing meta.sqlite databases (ADR-0009),
-        // serialized inside an IMMEDIATE write transaction so concurrent first opens never race.
+        // Serialize fresh schema creation inside an IMMEDIATE write transaction so concurrent
+        // first opens never race.
         self.write(|tx| {
-            // Re-read under the write lock: another process may have migrated meanwhile, and a
-            // newer Layr's version must never be overwritten with this binary's.
             let ver: i32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
             if ver >= CURRENT_SCHEMA_VERSION { return Ok(()); }
-            let has_col = |table: &str, col_name: &str| -> Result<bool> {
-                let sql = "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)";
-                Ok(tx.query_row(sql, [table, col_name], |r| r.get(0))?)
-            };
-            const SIMPLE_COLUMN_MIGRATIONS: &[(&str, &str, &str)] = &[
-                ("run_logs", "work_input", "ALTER TABLE run_logs ADD COLUMN work_input TEXT"),
-                ("layers", "remote_url", "ALTER TABLE layers ADD COLUMN remote_url TEXT"),
-                ("changes", "expected_target_oid", "ALTER TABLE changes ADD COLUMN expected_target_oid TEXT"),
-                ("changes", "source_head_oid", "ALTER TABLE changes ADD COLUMN source_head_oid TEXT"),
-                ("changes", "paths_json", "ALTER TABLE changes ADD COLUMN paths_json TEXT NOT NULL DEFAULT '[]'"),
-                ("lines", "unlanded_paths_json", "ALTER TABLE lines ADD COLUMN unlanded_paths_json TEXT NOT NULL DEFAULT '[]'"),
-                ("commits", "conflict_paths_json", "ALTER TABLE commits ADD COLUMN conflict_paths_json TEXT NOT NULL DEFAULT '[]'"),
-                ("lines", "pending_from_heads_json", "ALTER TABLE lines ADD COLUMN pending_from_heads_json TEXT"),
-                ("lines", "pending_git_only", "ALTER TABLE lines ADD COLUMN pending_git_only INTEGER NOT NULL DEFAULT 0"),
-                ("lines", "storage_id", "ALTER TABLE lines ADD COLUMN storage_id TEXT"),
-                ("changes", "queue_seq", "ALTER TABLE changes ADD COLUMN queue_seq INTEGER"),
-                ("changes", "updated_ms", "ALTER TABLE changes ADD COLUMN updated_ms INTEGER NOT NULL DEFAULT 0"),
-                ("changes", "expect_ms", "ALTER TABLE changes ADD COLUMN expect_ms INTEGER NOT NULL DEFAULT 0"),
-                ("lines", "write_activity_at", "ALTER TABLE lines ADD COLUMN write_activity_at INTEGER"),
-                ("lines", "write_activity_gen", "ALTER TABLE lines ADD COLUMN write_activity_gen INTEGER NOT NULL DEFAULT 0"),
-            ];
-            if !has_col("run_logs", "run_id")? {
-                tx.execute_batch("ALTER TABLE run_logs ADD COLUMN run_id TEXT;
-                    ALTER TABLE run_logs ADD COLUMN report TEXT;
-                    CREATE UNIQUE INDEX run_log_ids ON run_logs(run_id);")?;
-            }
-            for &(table, col, sql) in SIMPLE_COLUMN_MIGRATIONS {
-                if !has_col(table, col)? { tx.execute(sql, [])?; }
-            }
-            if !has_col("lines", "is_attached")? {
-                tx.execute("ALTER TABLE lines ADD COLUMN is_attached INTEGER NOT NULL DEFAULT 0", [])?;
-                if let Some(proj_dir) = self.path.parent() {
-                    let rows: Vec<(String, String)> = tx.prepare("SELECT name, path FROM lines WHERE storage_id IS NOT NULL")?
-                        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.filter_map(|r| r.ok()).collect();
-                    for (name, p) in rows {
-                        let managed = proj_dir.join("lines").join(&name);
-                        let same_canon = std::fs::canonicalize(&p).ok().zip(std::fs::canonicalize(&managed).ok()).is_some_and(|(a, b)| a == b);
-                        if Path::new(&p) != managed && Path::new(&p) != Path::new("lines").join(&name) && !same_canon {
-                            tx.execute("UPDATE lines SET is_attached = 1 WHERE name = ?1", rusqlite::params![name])?;
-                        }
-                    }
-                }
-            }
-            if !has_col("changes", "queued_at")? {
-                tx.execute("ALTER TABLE changes ADD COLUMN queued_at INTEGER", [])?;
-                tx.execute("UPDATE changes SET queued_at = COALESCE(updated_at, created_at) * 1000 WHERE status = 'queued' AND queued_at IS NULL", [])?;
-            }
-            tx.execute("UPDATE changes SET queued_at = queued_at * 1000 WHERE queued_at IS NOT NULL AND queued_at < 1000000000000", [])?;
-            tx.execute_batch("DROP TRIGGER IF EXISTS trg_changes_status_queue; DROP TRIGGER IF EXISTS trg_changes_status_monotonic;")?;
-            // Backfill legacy queued changes (e.g. upgraded from v2.6.4) in creation order so new
-            // enqueues never overtake already-queued reviews.
-            let legacy_queued: Vec<String> = {
-                let mut st = tx.prepare("SELECT id FROM changes WHERE status = 'queued' AND queue_seq IS NULL ORDER BY created_at ASC, id ASC")?;
-                st.query_map([], |r| r.get(0))?.filter_map(|r| r.ok()).collect()
-            };
-            for (i, id) in legacy_queued.iter().enumerate() {
-                tx.execute("UPDATE changes SET queue_seq = ?1 WHERE id = ?2", rusqlite::params![(i as i64) + 1, id])?;
-            }
-            if !has_col("stat_cache", "ctime_sec")? {
-                tx.execute("DROP TABLE IF EXISTS stat_cache", [])?;
-                tx.execute(STAT_CACHE_DDL, [])?;
-            }
-            if !has_col("cache_entries", "format")? {
-                tx.execute("ALTER TABLE cache_entries ADD COLUMN format TEXT NOT NULL DEFAULT 'tree'", [])?;
-                tx.execute("UPDATE cache_entries SET format = 'erofs' WHERE cache_name LIKE '%-erofs'", [])?;
-                tx.execute("UPDATE cache_entries SET format = 'ext4' WHERE cache_name LIKE '%-ext4'", [])?;
-            }
+            tx.execute_batch(SCHEMA)?;
+            tx.execute_batch(STAT_CACHE_DDL)?;
             tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
             Ok(())
         })
@@ -884,86 +827,41 @@ mod tests {
     }
 
     #[test]
-    fn schema_21_adds_archived_lines_without_resetting_write_activity() {
-        for existing in [false, true] {
-            let dir = std::env::temp_dir().join(format!("layr-db-archive-{}", rand::random::<u64>()));
-            let path = dir.join("meta.sqlite");
-            let db = ProjectDb::open(&path).unwrap();
-            db.write(|tx| Ok(tx.execute_batch(
-                "DROP TABLE archived_lines;
-                 ALTER TABLE lines DROP COLUMN pending_git_only;
-                 INSERT INTO lines(name, path, layer_heads_json, change_id, created_at, write_activity_at, write_activity_gen)
-                 VALUES('old', '/old', '{}', 'c', 1, -1, 42);
-                 PRAGMA user_version = 21;",
-            )?)).unwrap();
-            drop(db);
-            let db = if existing { ProjectDb::open_existing(&path) } else { ProjectDb::open(&path) }.unwrap();
-            db.read(|conn| {
-                assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?, CURRENT_SCHEMA_VERSION);
-                assert!(conn.table_exists(None, "archived_lines")?);
-                assert!(!conn.query_row("SELECT pending_git_only FROM lines WHERE name = 'old'", [], |r| r.get::<_, bool>(0))?);
-                let row: (i64, i64) = conn.query_row("SELECT write_activity_at, write_activity_gen FROM lines WHERE name = 'old'",
-                    [], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                assert_eq!(row, (-1, 42));
-                Ok(())
-            }).unwrap();
-            drop(db);
-            std::fs::remove_dir_all(dir).unwrap();
-        }
-    }
-
-    /// A schema-20 database gains `lines.write_activity_at` and `write_activity_gen` on open: the
-    /// version advances and old rows read them as NULL ("never recorded") and generation 0, with both
-    /// `open` and `open_existing`.
-    #[test]
-    fn schema_20_lines_gain_null_write_activity_on_open() {
-        for existing in [false, true] {
-            let dir = std::env::temp_dir().join(format!("layr-db-activity-{}", rand::random::<u64>()));
+    fn pre_v23_schema_fails_closed_with_upgrade_guidance() {
+        for (ver, existing) in [(22, false), (22, true), (19, false), (0, true)] {
+            let dir = std::env::temp_dir().join(format!("layr-db-legacy-{ver}-{existing}-{}", rand::random::<u64>()));
             std::fs::create_dir_all(&dir).unwrap();
-            let db_path = dir.join("meta.sqlite");
-            drop(ProjectDb::open(&db_path).unwrap());
-            Connection::open(&db_path).unwrap().execute_batch(
-                "DROP TABLE archived_lines;
-                 ALTER TABLE lines DROP COLUMN write_activity_at;
-                 ALTER TABLE lines DROP COLUMN write_activity_gen;
-                 INSERT INTO lines(name, path, layer_heads_json, change_id, created_at) VALUES('old', '/old', '{}', 'c', 1);
-                 PRAGMA user_version = 20;",
-            ).unwrap();
-            let db = if existing { ProjectDb::open_existing(&db_path) } else { ProjectDb::open(&db_path) }.unwrap();
-            let conn = Connection::open(db.path()).unwrap();
-            let ver: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-            assert_eq!(ver, CURRENT_SCHEMA_VERSION);
-            let (at, generation): (Option<i64>, i64) = conn.query_row(
-                "SELECT write_activity_at, write_activity_gen FROM lines WHERE name = 'old'", [], |r| Ok((r.get(0)?, r.get(1)?)),
-            ).unwrap();
-            assert_eq!((at, generation), (None, 0), "existing={existing}");
-            assert!(conn.table_exists(None, "archived_lines").unwrap());
+            let path = dir.join("meta.sqlite");
+            {
+                let conn = Connection::open(&path).unwrap();
+                conn.execute_batch(&format!(
+                    "CREATE TABLE layers(name TEXT PRIMARY KEY); PRAGMA user_version = {ver};"
+                )).unwrap();
+            }
+            let err = if existing { ProjectDb::open_existing(&path) } else { ProjectDb::open(&path) }
+                .expect_err("pre-v23 schema must fail closed");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("legacy schema version") && msg.contains("v2.23.x"), "{msg}");
+            let got: i32 = Connection::open(&path).unwrap()
+                .pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+            assert_eq!(got, ver, "failed open must not mutate user_version");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
     #[test]
-    fn cache_format_column_backfill_and_admin_helpers() {
+    fn cache_entries_admin_helpers() {
         let dir = std::env::temp_dir().join(format!("layr-db-fmt-{}", rand::random::<u64>()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("meta.sqlite");
-        // Seed a legacy v19 database without the `format` column to verify non-destructive migration.
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE cache_entries (
-                    commit_oid TEXT NOT NULL, cache_name TEXT NOT NULL, os TEXT NOT NULL, arch TEXT NOT NULL,
-                    toolchain TEXT NOT NULL, tree_id TEXT NOT NULL, baseline_mtime INTEGER NOT NULL,
-                    bytes INTEGER NOT NULL, created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL,
-                    PRIMARY KEY (commit_oid, cache_name, os, arch, toolchain)
-                );
-                INSERT INTO cache_entries VALUES('c1','target-erofs','linux','aarch64','noop','aa',1,100,10,10);
-                INSERT INTO cache_entries VALUES('c1','pgdata-ext4','linux','aarch64','noop','bb',1,200,10,10);
-                INSERT INTO cache_entries VALUES('c1','target','linux','aarch64','tc1','cc',1,300,10,10);
-                PRAGMA user_version = 19;",
-            ).unwrap();
-        }
-        let db = ProjectDb::open(&db_path).unwrap();
+        let db = ProjectDb::open(dir.join("meta.sqlite")).unwrap();
+        db.write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at, format)
+                 VALUES ('c1','target-erofs','linux','aarch64','noop','aa',1,100,10,10,'erofs'),
+                        ('c1','pgdata-ext4','linux','aarch64','noop','bb',1,200,10,10,'ext4'),
+                        ('c1','target','linux','aarch64','tc1','cc',1,300,10,10,'tree');",
+            )?;
+            Ok(())
+        }).unwrap();
         let summary = db.cache_entries_summary().unwrap();
         assert_eq!(summary, vec![
             ("pgdata-ext4".into(), "ext4".into(), "noop".into(), 1, 200),
