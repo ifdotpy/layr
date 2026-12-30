@@ -891,7 +891,7 @@ pub(crate) fn execute_land(
         Some(source)
     } else { None };
 
-    let max_attempts = if rebase_source_line.is_some() && expect.is_none() { 3 } else { 1 };
+    let max_attempts = if expect.is_none() && !extra.preview { 8 } else { 1 };
     let (mut final_res, mut landed_src_oid, mut rebase_union) = (None, String::new(), Vec::new());
     for attempt in 0..max_attempts {
         if let Some(ref rb_line) = rebase_source_line {

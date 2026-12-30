@@ -1956,7 +1956,13 @@ impl Repo {
 
     /// Block a main-layer tree operation only for uncommitted changes still owned by main.
     pub fn ensure_line_clean_for_tree_op(&self, line_name: &str, op: &str) -> Result<()> {
-        let changes = self.workspace_changes(line_name)?;
+        self.repair_pending_workspace(line_name)?;
+        let line = self.require_line(line_name)?;
+        self.ensure_line_clean_unlocked(&line, op)
+    }
+
+    pub(crate) fn ensure_line_clean_unlocked(&self, line: &LineRecord, op: &str) -> Result<()> {
+        let changes = self.workspace_changes_unlocked(line)?;
         let router = LayerRouter::from_layers(&self.list_layers().unwrap_or_default()).ok();
         let dirty: Vec<String> = changes.get(crate::layer::MAIN_LAYER).into_iter().flat_map(|v| v.iter())
             .filter(|fs| fs.kind != FileChangeKind::Conflicted && !(fs.kind == FileChangeKind::Deleted && router.as_ref().is_some_and(|r| r.layer_for_path(&fs.path) != crate::layer::MAIN_LAYER)))
@@ -1964,7 +1970,7 @@ impl Repo {
         if !dirty.is_empty() {
             let preview = dirty.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
             let suffix = if dirty.len() > 5 { format!(" (+{} more)", dirty.len() - 5) } else { String::new() };
-            bail!("line '{line_name}' has uncommitted changes ({preview}{suffix}); commit or stash them before {op}");
+            bail!("line '{}' has uncommitted changes ({preview}{suffix}); commit or stash them before {op}", line.name);
         }
         Ok(())
     }
@@ -3012,8 +3018,13 @@ impl Repo {
     pub fn prepare_merge_candidate_with_expect(
         &self, line_name: &str, source_rev: &str, expected_target_rev: Option<&str>,
     ) -> Result<PreparedMerge> {
-        let line = self.require_line(line_name)?;
-        self.ensure_line_clean_for_tree_op(line_name, "merging")?;
+        let line = {
+            let _ws_lock = self.lock_line_workspace(line_name)?;
+            self.repair_pending_workspace_unlocked(line_name)?;
+            let line = self.require_line(line_name)?;
+            self.ensure_line_clean_unlocked(&line, "merging")?;
+            line
+        };
         let _gc_barrier = self.pool.lock_gc_shared()?;
 
         let theirs_oid = self.resolve_exact_rev(Some(line_name), "main", source_rev)?;
@@ -3115,6 +3126,8 @@ impl Repo {
     }
 
     pub fn finish_prepared_merge_with_caches(&self, prep: PreparedMerge, caches: &[WarmCacheAttach]) -> Result<MergeResult> {
+        let _ws_lock = self.lock_line_workspace(&prep.line_name)?;
+        self.repair_pending_workspace_unlocked(&prep.line_name)?;
         let mut line = self.require_line(&prep.line_name)?;
         let expected_old = prep.expected_target_oid.as_deref().unwrap_or(&prep.base_oid);
         let expected_ref_old = prep.expected_target_oid.as_deref().or(prep.base_ref_oid.as_deref());
@@ -3136,7 +3149,6 @@ impl Repo {
         }
         if let Some(ref_name) = &prep.target_ref { self.ensure_ref_admits_commit(ref_name, &prep.candidate_oid)?; }
 
-        let _ws_lock = self.lock_line_workspace(&prep.line_name)?;
         self.check_line_git_head_synced(&line)?;
         line.layer_heads.insert("main".to_string(), prep.candidate_oid.clone());
         let layer_sync = self.verify_main_commit_routing_with_sync_ops(Some(expected_old), &prep.candidate_oid, line.name == crate::layer::MAIN_LAYER || ref_name == MAIN_REF)?;
@@ -3166,9 +3178,10 @@ impl Repo {
     /// Like `rebase`. With `stop_on_conflicts`, a step whose merge conflicts fails the
     /// rebase and names the files. The line head and its files do not change.
     pub fn rebase_with(&self, line_name: &str, onto_rev: &str, stop_on_conflicts: bool) -> Result<MergeResult> {
-        let mut line = self.require_line(line_name)?;
-        self.ensure_line_clean_for_tree_op(line_name, "rebasing")?;
         let ws_lock = self.lock_line_workspace(line_name)?;
+        self.repair_pending_workspace_unlocked(line_name)?;
+        let mut line = self.require_line(line_name)?;
+        self.ensure_line_clean_unlocked(&line, "rebasing")?;
 
         let onto_oid = self.resolve_exact_rev(Some(line_name), "main", onto_rev)?;
         let head_oid = line.layer_heads.get("main").cloned().ok_or_else(|| anyhow!("line '{line_name}' has no commits"))?;

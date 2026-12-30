@@ -4300,4 +4300,52 @@ url = "git://example.com/repo.git"
         repo.fetch_from_git_remote_stats(Some("origin"), &url2, "main").unwrap();
         assert_eq!(repo.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid, ahead_oid);
     }
+
+    #[test]
+    fn concurrent_lands_never_report_false_native_git_head_drift() {
+        let home = tmp_home("concurrent-land-lock");
+        let repo = Repo::init(&home, "app").unwrap();
+        let main_dir = std::path::PathBuf::from(&repo.get_line("main").unwrap().unwrap().path);
+        fs::write(main_dir.join("base.txt"), "base\n").unwrap();
+        snap_msg(&repo, "main", "base");
+        repo.line_fork("main", "integ").unwrap();
+
+        for i in 1..=4 {
+            let name = format!("w{i}");
+            let line = repo.line_fork("integ", &name).unwrap();
+            fs::write(std::path::PathBuf::from(&line.path).join(format!("f{i}.txt")), format!("v{i}\n")).unwrap();
+            snap_msg(&repo, &name, &format!("add f{i}"));
+        }
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (1..=4).map(|i| {
+                let b = barrier.clone();
+                let r = &repo;
+                s.spawn(move || {
+                    let src = format!("w{i}");
+                    b.wait();
+                    for _ in 0..16 {
+                        let prep = r.prepare_merge_candidate("integ", &src).unwrap();
+                        match r.finish_prepared_merge(prep) {
+                            Ok(_) => return Ok(()),
+                            Err(e) if e.is::<crate::repo::MergeTargetChanged>() => continue,
+                            Err(e) => return Err(format!("{e:#}")),
+                        }
+                    }
+                    Err("exceeded retry bound".into())
+                })
+            }).collect();
+            for h in handles {
+                let res = h.join().unwrap();
+                assert!(res.is_ok(), "concurrent land must retry MergeTargetChanged, never drift: {res:?}");
+            }
+        });
+
+        let integ = repo.get_line("integ").unwrap().unwrap();
+        repo.check_line_git_head_synced(&integ).unwrap();
+        for i in 1..=4 {
+            assert_eq!(fs::read_to_string(std::path::PathBuf::from(&integ.path).join(format!("f{i}.txt"))).unwrap(), format!("v{i}\n"));
+        }
+    }
 }

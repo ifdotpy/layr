@@ -482,9 +482,10 @@ impl Repo {
         base_entries: &BTreeMap<String, GitTreeLeaf>, theirs_entries: &BTreeMap<String, GitTreeLeaf>,
         theirs_conflict: Option<(&str, bool)>, commit_message: &str, author_raw: Option<&str>, stop_at: Option<&str>,
     ) -> Result<MergeResult> {
-        let mut line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
-        self.ensure_line_clean_for_tree_op(line_name, op_verb)?;
         let ws_lock = self.lock_line_workspace(line_name)?;
+        self.repair_pending_workspace_unlocked(line_name)?;
+        let mut line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+        self.ensure_line_clean_unlocked(&line, op_verb)?;
         let head_oid = line.layer_heads.get("main").cloned().ok_or_else(|| anyhow!("line '{line_name}' has no commits"))?;
         let head_c = self.get_commit(&head_oid)?.ok_or_else(|| anyhow!("commit '{head_oid}' not found"))?;
         let old_heads = line.layer_heads.clone();
