@@ -347,6 +347,11 @@ fn stress_remediation_cli_contracts() {
     let home = tmp_dir("stress-contracts");
     layr_ok(&home, None, &["new", "app"]);
     let main_dir = home.join("projects/app/lines/main");
+    let empty_st = layr_ok(&home, Some(&main_dir), &["status"]);
+    assert!(
+        empty_st.contains("Project: app  Line: main\n") && !empty_st.contains("Head:") && !empty_st.contains("Heads:"),
+        "empty repo status must omit Head: {empty_st}"
+    );
     fs::write(main_dir.join("a.txt"), "1\n").unwrap();
     fs::write(main_dir.join("b.txt"), "1\n").unwrap();
 
@@ -355,7 +360,13 @@ fn stress_remediation_cli_contracts() {
     assert!(!run_layr(&home, Some(&main_dir), &["snap", "a.txt"]).status.success());
     layr_ok(&home, Some(&main_dir), &["snap", "-m", "only-a", "a.txt"]);
     let st = layr_ok(&home, Some(&main_dir), &["status"]);
+    let main_head = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"]);
+    let main_short = &main_head.trim()[..10];
     assert!(st.contains("b.txt") && !st.contains("a.txt"), "positional snap must scope to a.txt: {st}");
+    assert!(
+        st.contains(&format!("Line: main  Head: {main_short}")) && !st.contains("main@") && !st.contains("[main]"),
+        "status must show exact main Head without main layer label: {st}"
+    );
     layr_ok(&home, Some(&main_dir), &["snap", "-m", "add-b"]);
 
     // 2. `log <rev> -n 5` walks ancestors (not just 1 commit).
@@ -373,6 +384,18 @@ fn stress_remediation_cli_contracts() {
     fs::write(dirty_dir.join("d.txt"), "committed\n").unwrap();
     layr_ok(&home, Some(&dirty_dir), &["snap", "-m", "commit d"]);
     fs::write(dirty_dir.join("d.txt"), "uncommitted\n").unwrap();
+    let dirty_head = layr_ok(&home, Some(&dirty_dir), &["git", "rev-parse", "@"]);
+    let dirty_short = &dirty_head.trim()[..10];
+    let feat_st = layr_ok(&home, Some(&dirty_dir), &["status"]);
+    assert!(
+        feat_st.contains(&format!("Line: dirty  Head: {dirty_short}"))
+            && feat_st.contains("vs main: 1 ahead, 0 behind")
+            && feat_st.contains("  M d.txt")
+            && !feat_st.contains("Heads:")
+            && !feat_st.contains("main@")
+            && !feat_st.contains("[main]"),
+        "feature line status must display exact feature Head unambiguously without main layer prefix: {feat_st}"
+    );
     let land_dirty = run_layr(&home, Some(&dirty_dir), &["land"]);
     assert!(!land_dirty.status.success(), "land on dirty source line must fail");
     assert!(String::from_utf8_lossy(&land_dirty.stderr).contains("uncommitted"));
@@ -513,6 +536,30 @@ fn stress_remediation_cli_contracts() {
             .unwrap();
     assert!(bad_imp["cache_warning"].is_string(), "broken layr.toml must emit cache_warning: {bad_imp}");
     let _ = fs::remove_dir_all(&src_git);
+
+    // 11. Multi-layer `status` lists non-main layers under `Layers:`, orders main files first,
+    //     tags only non-main dirty files, and disambiguates public files starting with `[`.
+    layr_ok(&home, Some(&main_dir), &["layer", "create", "secrets", "--visibility", "private", "--paths", ".env*"]);
+    fs::write(main_dir.join(".env"), "TOKEN=1\n").unwrap();
+    fs::write(main_dir.join("[secrets] .env"), "public-lookalike\n").unwrap();
+    let priv_dirty = layr_ok(&home, Some(&main_dir), &["status"]);
+    let pub_idx =
+        priv_dirty.find("  A ./[secrets] .env").unwrap_or_else(|| panic!("bracketed public path needs ./: {priv_dirty}"));
+    let sec_idx =
+        priv_dirty.find("  A [secrets] .env").unwrap_or_else(|| panic!("private file needs [secrets] tag: {priv_dirty}"));
+    assert!(pub_idx < sec_idx && !priv_dirty.contains("[main]"), "main changes must precede non-main layers: {priv_dirty}");
+    fs::remove_file(main_dir.join("[secrets] .env")).unwrap();
+    layr_ok(&home, Some(&main_dir), &["snap", "--layer", "secrets", "-m", "add secret"]);
+    let st_json: serde_json::Value = serde_json::from_str(&layr_ok(&home, Some(&main_dir), &["--json", "status"])).unwrap();
+    let expected_main = &st_json["layer_heads"]["main"].as_str().unwrap()[..10];
+    let expected_sec = &st_json["layer_heads"]["secrets"].as_str().unwrap()[..10];
+    let priv_status = layr_ok(&home, Some(&main_dir), &["status"]);
+    assert!(
+        priv_status.contains(&format!("Line: main  Head: {expected_main}"))
+            && priv_status.contains(&format!("Layers:  secrets@{expected_sec}"))
+            && !priv_status.contains("main@"),
+        "multi-layer status must show exact main Head and Layers: secrets@ without main@: {priv_status}"
+    );
 
     let _ = fs::remove_dir_all(&home);
 }
