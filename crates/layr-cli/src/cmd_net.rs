@@ -143,7 +143,7 @@ fn prewarm_object_pool_page_cache(home: &Path, stop: &AtomicBool) {
             }
         }
     }
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
     let (mut warmed_files, mut warmed_bytes, mut capped) = (0usize, 0u64, false);
     let mut buf = vec![0u8; 256 * 1024];
     for (_, len, path) in files {

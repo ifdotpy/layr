@@ -41,6 +41,7 @@ impl ChangeStatus {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         Self::parse_strict(s).unwrap_or(Self::Open)
     }
@@ -87,6 +88,7 @@ impl AttachmentKind {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Result<Self> {
         match s {
             "check" => Ok(Self::Check),

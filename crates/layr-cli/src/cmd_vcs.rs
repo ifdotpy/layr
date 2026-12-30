@@ -1728,7 +1728,7 @@ fn load_cli_checkpoints_checked(dir: &Path) -> (Vec<CliCheckpointMeta>, Vec<(Str
                     damaged.push((name, format!("checkpoint epoch {} data directory is missing", m.epoch)));
                     return;
                 }
-                m.live_vfs = force_live.unwrap_or_else(|| m.live_vfs || !has_tree);
+                m.live_vfs = force_live.unwrap_or(m.live_vfs || !has_tree);
                 if seen.insert((m.live_vfs, m.epoch)) { out.push(m); }
             }
             Err(err) => damaged.push((name, err)),

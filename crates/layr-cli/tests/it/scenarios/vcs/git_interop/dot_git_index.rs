@@ -297,7 +297,7 @@ fn e2e_native_git_head_drift_blocks_run_and_land_with_warning() {
     assert_eq!(heads_after_marker, heads_before, "marker-only missing-HEAD snap must not advance DB heads");
 
     // 8. A rejecting `.git/hooks/reference-transaction` hook must not break Layr's mirror ref update.
-    fs::write(main_dir.join(".git/HEAD"), format!("ref: refs/heads/main\n")).unwrap();
+    fs::write(main_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     let hooks_dir = main_dir.join(".git/hooks");
     fs::create_dir_all(&hooks_dir).unwrap();
     let hook = hooks_dir.join("reference-transaction");

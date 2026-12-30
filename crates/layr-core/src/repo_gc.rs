@@ -1676,7 +1676,7 @@ fn trash_sweep_and_safe_remove_invariants() {
     fs::write(unrelated_db_dir.join("meta.sqlite"), b"not a sqlite database").unwrap();
 
     let nested_proj_dir = trash.join(format!("{}1-line", &hex32[..31]));
-    let _nested_repo = Repo::init(&nested_proj_dir.join("nested_home"), "nested").unwrap();
+    let _nested_repo = Repo::init(nested_proj_dir.join("nested_home"), "nested").unwrap();
     fs::copy(nested_proj_dir.join("nested_home/projects/nested/meta.sqlite"), nested_proj_dir.join("meta.sqlite")).unwrap();
 
     // Direct remove_dir_safe_preserving_dbs returns true on clean dir and false on nested-DB dir.
@@ -2015,7 +2015,7 @@ fn native_git_roots_fast_path_respects_extensions_worktrees_and_reflogs() {
     run_git(&repo_dir, &["mv", "a.txt", "b.txt"]);
     let new_tree = GitOid::from_hex(run_git(&repo_dir, &["write-tree"]).trim()).unwrap();
     assert!(!native_git_roots_already_marked(&dg, false, &live, &visited), "new TREE ext must fall back");
-    assert!(mark_native_git_roots(&root, &[repo_dir.clone()], &[], &mut live, true, &visited));
+    assert!(mark_native_git_roots(&root, std::slice::from_ref(&repo_dir), &[], &mut live, true, &visited));
     assert!(live.contains(&new_tree), "GC fallback must mark TREE extension oid {new_tree}");
     run_git(&repo_dir, &["mv", "b.txt", "a.txt"]);
     fs::remove_file(dg.join("index")).unwrap();
@@ -2030,7 +2030,7 @@ fn native_git_roots_fast_path_respects_extensions_worktrees_and_reflogs() {
     let wt_blob = GitOid::from_hex(run_git(&wt_dir, &["hash-object", "only_in_wt.txt"]).trim()).unwrap();
     assert!(!live.contains(&wt_blob));
     assert!(!native_git_roots_already_marked(&dg, false, &live, &visited), "standalone worktree must fall back");
-    assert!(mark_native_git_roots(&root, &[repo_dir.clone()], &[], &mut live, true, &visited));
+    assert!(mark_native_git_roots(&root, std::slice::from_ref(&repo_dir), &[], &mut live, true, &visited));
     assert!(live.contains(&wt_blob), "GC fallback must mark linked worktree staged blob");
 
     let _ = fs::remove_dir_all(&root);

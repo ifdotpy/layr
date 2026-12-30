@@ -20,3 +20,6 @@ rustix.workspace = true
 [dev-dependencies]
 layr-testkit.workspace = true
 rand.workspace = true
+
+[lints]
+workspace = true

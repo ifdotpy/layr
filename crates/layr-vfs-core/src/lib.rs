@@ -90,12 +90,12 @@ mod tests {
     }
 
     fn build_sample_git_main(pool: &ObjectPool) -> GitOid {
-        let readme_oid = gblob(&pool, b"hello from canonical main\n");
+        let readme_oid = gblob(pool, b"hello from canonical main\n");
         let lib_oid = pool
             .put_git_object(GitObjKind::Blob, b"pub fn answer() -> i32 { 42 }\n")
             .unwrap();
-        let shared_oid = gblob(&pool, b"public config\n");
-        let link_oid = gblob(&pool, b"README.md");
+        let shared_oid = gblob(pool, b"public config\n");
+        let link_oid = gblob(pool, b"README.md");
 
         let src_tree_bytes = encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "lib.rs".into(), oid: lib_oid }]);
         let src_tree_oid = pool
@@ -1202,13 +1202,11 @@ mod tests {
         vfs.unlink(ROOT_INO, "final.txt").unwrap();
 
         let captured = events.lock().unwrap();
-        let expected_paths = vec![
-            "draft.txt",
+        let expected_paths = ["draft.txt",
             "draft.txt",
             "draft.txt",
             "final.txt",
-            "final.txt",
-        ];
+            "final.txt"];
         assert_eq!(captured.len(), expected_paths.len());
 
         let mut prev_seq = seq_before;
@@ -3444,7 +3442,7 @@ mod tests {
         let st3 = dir.join("state-chain-ml");
         std::fs::create_dir_all(&st3).unwrap();
         {
-            let mut j = crate::journal::MetadataJournal::open_and_replay(&st3.join("journal.bin")).unwrap().0;
+            let mut j = crate::journal::MetadataJournal::open_and_replay(st3.join("journal.bin")).unwrap().0;
             for op in [
                 crate::journal::JournalOp::ManagedLink { path: "b".into(), target: "/tmp/X".into(), mtime_ns: 0 },
                 crate::journal::JournalOp::ManagedLink { path: "c".into(), target: "/tmp/Y".into(), mtime_ns: 0 },

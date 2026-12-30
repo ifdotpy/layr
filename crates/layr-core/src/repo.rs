@@ -2684,7 +2684,7 @@ impl Repo {
         let remaining = changes.iter().flat_map(|(l, items)| items.iter().filter(move |it| !committed(l, &it.path))).map(|it| &it.path);
         let activity = (line.mount_kind == "native").then(|| Self::dirty_write_activity(Path::new(&line.path), remaining));
         if snapping_main {
-            self.ensure_no_index_only_content(&line, orig_heads.get(crate::layer::MAIN_LAYER).map(String::as_str), scan.base.get(crate::layer::MAIN_LAYER), path_filter.is_some(), &path_matches)?;
+            self.ensure_no_index_only_content(&line, orig_heads.get(crate::layer::MAIN_LAYER).map(String::as_str), scan.base.get(crate::layer::MAIN_LAYER), path_filter.is_some(), path_matches)?;
         }
         let dg = self.checked_git_dir(&line, Path::new(&line.path))?;
         if dg.is_dir() && !dg.join("HEAD").try_exists()? && (dg.join("index").symlink_metadata().is_ok() || crate::git::read_synced_index_head_checked(&dg).map_or(true, |o| o.is_some())) {
@@ -4102,6 +4102,7 @@ impl Repo {
     /// - a received push skips a move back to an ancestor (the sender has not pulled yet);
     /// - a received push refuses a divergent move of a ref that a local line stands on,
     ///   unless that line is already at the new commit. Other refs are mirrors and move.
+    ///
     /// `gate` runs only for a ref that will be written, with its current commit (protection checks).
     pub fn apply_synced_ref_tx(
         tx: &rusqlite::Connection, r: &RefRecord, from_pull: bool, gate: impl FnOnce(Option<&str>) -> Result<()>,
@@ -4421,7 +4422,7 @@ impl Repo {
                 }
                 let old = from_opt.as_ref().and_then(|h| h.get("main")).map(String::as_str);
                 self.refresh_line_git_cas_unlocked(&l.name, self.shared_git().then_some(old))?;
-                if let Err(e) = self.sync_line_refs_unlocked(l, &[], &removed_sets, l.layer_heads.get("main").is_none(), Some(&undone_owned)) {
+                if let Err(e) = self.sync_line_refs_unlocked(l, &[], &removed_sets, !l.layer_heads.contains_key("main"), Some(&undone_owned)) {
                     eprintln!("warning: refs not updated in line '{}': {e:#}", l.name);
                 }
                 self.clear_workspace_sync_pending(&l.name, &l.layer_heads)?;

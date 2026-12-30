@@ -24,6 +24,11 @@ edition = "2024"
 rust-version = "1.101"
 license = "MIT"
 
+[workspace.lints.clippy]
+missing_safety_doc = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+
 [workspace.dependencies]
 layr-api = { path = "crates/layr-api" }
 layr-objects = { path = "crates/layr-objects" }

@@ -290,7 +290,7 @@ fn malformed_non_ascii_recorded_hash_does_not_panic() {
 #[test]
 fn stage_cache_and_inferred_save_capture_nested_lockfile() {
     let dir = TempDirGuard::new("stage-save");
-    let repo = Repo::init(&dir.0.join("home"), "app").unwrap();
+    let repo = Repo::init(dir.0.join("home"), "app").unwrap();
     let ws = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
     let nested_nm = ws.join("packages/web/node_modules");
     fs::create_dir_all(&nested_nm).unwrap();
@@ -350,7 +350,7 @@ fn stage_cache_and_inferred_save_capture_nested_lockfile() {
 #[test]
 fn directory_lockfile_and_unrecognized_managed_scope_fail_closed() {
     let dir = TempDirGuard::new("dir-lock-and-scope");
-    let repo = Repo::init(&dir.0.join("home"), "app").unwrap();
+    let repo = Repo::init(dir.0.join("home"), "app").unwrap();
     let ws = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
     fs::create_dir_all(ws.join("yarn.lock")).unwrap();
     let err = NodeAdapter("node").compute_lockfile_hash(&ws).unwrap_err().to_string();
@@ -371,7 +371,7 @@ fn directory_lockfile_and_unrecognized_managed_scope_fail_closed() {
 #[test]
 fn adopt_live_rejects_legacy_node_cache_missing_lockfile_hash() {
     let dir = TempDirGuard::new("adopt-legacy");
-    let repo = Repo::init(&dir.0.join("home"), "app").unwrap();
+    let repo = Repo::init(dir.0.join("home"), "app").unwrap();
     let ws = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
     // Use an ungated lockfile (`yarn.lock`) and omit `platform` so this test is portable even without node/npm.
     fs::write(ws.join("yarn.lock"), b"# yarn lockfile v1\n").unwrap();
@@ -414,7 +414,7 @@ fn adopt_live_rejects_legacy_node_cache_missing_lockfile_hash() {
 #[test]
 fn marked_node_donor_requires_install_record_and_save_rejects_platform_relabel() {
     let dir = TempDirGuard::new("node-donor-and-relabel");
-    let repo = Repo::init(&dir.0.join("home"), "app").unwrap();
+    let repo = Repo::init(dir.0.join("home"), "app").unwrap();
     let ws = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
     let nm = ws.join("node_modules");
     fs::create_dir_all(&nm).unwrap();
@@ -592,7 +592,7 @@ fn legacy_npm_and_pnpm_verify_staged_modules_and_interop_identities() {
 #[test]
 fn legacy_node_restore_rejects_missing_hash_absent_sidecar_and_shrinkwrap_none() {
     let dir = TempDirGuard::new("legacy-node-restore");
-    let repo = Repo::init(&dir.0.join("home"), "app").unwrap();
+    let repo = Repo::init(dir.0.join("home"), "app").unwrap();
     let ws = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
     let snap = |msg: &str| repo.commit("main", CommitOptions { message: msg.into(), ..Default::default() }).unwrap()[0].oid.clone();
     let restore = |line: &layr_core::LineRecord, name: &str, decl: &layr_core::CacheDecl| {
@@ -736,7 +736,7 @@ fn legacy_node_restore_rejects_missing_hash_absent_sidecar_and_shrinkwrap_none()
 #[test]
 fn legacy_npm_and_pnpm_self_verified_without_lockfile_hash() {
     let dir = TempDirGuard::new("legacy-self-verified");
-    let repo = Repo::init(&dir.0.join("home"), "demo").unwrap();
+    let repo = Repo::init(dir.0.join("home"), "demo").unwrap();
     let ws = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
     let snap = |msg: &str| repo.commit("main", CommitOptions { message: msg.into(), ..Default::default() }).unwrap()[0].oid.clone();
 

@@ -921,7 +921,7 @@ async fn push_objects_peer(pool: ObjectPool, client: Arc<PeerClient>, blobs: BTr
 /// - `Never`: skips caches completely (always enforced for `git://`).
 fn sync_pull_unconditional(repo: &Repo, remote_name: &str, include_caches_override: Option<bool>, fetch_only: bool) -> Result<SyncReport> {
     match sync_pull_inner(repo, remote_name, include_caches_override, None, fetch_only)? {
-        PullOutcome::Pulled { report, .. } => Ok(report),
+        PullOutcome::Pulled { report, .. } => Ok(*report),
         PullOutcome::NotModified => bail!("remote '{remote_name}' answered 304 to an unconditional request"),
     }
 }
@@ -941,7 +941,7 @@ pub enum PullOutcome {
     /// The peer's metadata still has the ETag that was sent. Nothing was applied.
     NotModified,
     /// The metadata was pulled and applied. `etag` is set when the peer sends one.
-    Pulled { report: SyncReport, etag: Option<String> },
+    Pulled { report: Box<SyncReport>, etag: Option<String> },
 }
 
 /// [`sync_pull`] that sends `etag` to a `peer://` or `layr://` remote.
@@ -964,7 +964,7 @@ fn sync_pull_inner(repo: &Repo, remote_name: &str, include_caches_override: Opti
             };
             let filtered = policy.layers.iter().filter(|l| l.as_str() != "main").cloned().collect();
             let report = SyncReport { transferred_git, synced_commits, synced_refs: 1, filtered_layers: filtered, ..SyncReport::new(remote_name, "git") };
-            Ok(PullOutcome::Pulled { report, etag: None })
+            Ok(PullOutcome::Pulled { report: Box::new(report), etag: None })
         }
         RemoteTransport::Peer { .. } | RemoteTransport::LayrCloud { .. } | RemoteTransport::S3 { .. } => {
             let allowed_layers = compute_allowed_layers(&policy, None);
@@ -975,7 +975,7 @@ fn sync_pull_inner(repo: &Repo, remote_name: &str, include_caches_override: Opti
                 MetaFetch::Changed { snapshot, etag } => (snapshot, etag),
             };
             let report = apply_pulled_snapshot(repo, remote_name, transport.label(), &snap, &allowed_layers, fetch_cache_meta, eager_cache_blobs, fetch_only, backend)?;
-            Ok(PullOutcome::Pulled { report, etag })
+            Ok(PullOutcome::Pulled { report: Box::new(report), etag })
         }
     }
 }

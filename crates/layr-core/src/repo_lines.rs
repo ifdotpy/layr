@@ -622,12 +622,12 @@ impl Repo {
     ) -> Result<()> {
         for dg in dirs {
             if !dg.is_dir() { continue; }
-            self.sync_git_alternates_if_stale(&dg);
-            if include_stash && !self.shared_git() && crate::git::clean_git_in(&dg).args(["rev-parse", "--verify", "-q", "refs/stash"]).output().is_ok_and(|o| o.status.success()) {
+            self.sync_git_alternates_if_stale(dg);
+            if include_stash && !self.shared_git() && crate::git::clean_git_in(dg).args(["rev-parse", "--verify", "-q", "refs/stash"]).output().is_ok_and(|o| o.status.success()) {
                 bail!("line '{}' has native Git stashes; pop or drop them or pass --force", line.name);
             }
             if !dg.join("HEAD").try_exists()? {
-                if crate::git::read_synced_index_head_checked(&dg)?.is_some()
+                if crate::git::read_synced_index_head_checked(dg)?.is_some()
                     || dg.join("index").symlink_metadata().is_ok()
                 {
                     bail!("line '{}' is missing .git/HEAD while Git state exists; fix .git or pass --force", line.name);
@@ -636,8 +636,8 @@ impl Repo {
             }
             if !dg.join("index").symlink_metadata().is_ok() { continue; }
             let compare_oid = if require_synced {
-                let synced = crate::git::read_synced_index_head_checked(&dg)?;
-                let git_head = crate::git::resolve_git_head_checked(&dg, Some(&self.pool), Some(&self.db))?;
+                let synced = crate::git::read_synced_index_head_checked(dg)?;
+                let git_head = crate::git::resolve_git_head_checked(dg, Some(&self.pool), Some(&self.db))?;
                 if allow_target.is_some() && git_head.as_deref() == allow_target { allow_target.map(str::to_string) }
                 else if synced.as_deref() == head_oid || git_head.as_deref() == head_oid { head_oid.map(str::to_string) }
                 else if synced.is_some() && synced == git_head { synced }
@@ -645,15 +645,15 @@ impl Repo {
             } else {
                 head_oid.map(str::to_string)
             };
-            let decoded = crate::git_index::read_git_index(&dg);
+            let decoded = crate::git_index::read_git_index(dg);
             let matches_oid = |d: &crate::git_index::DecodedIndex, oid: &str| -> bool {
-                if d.is_clean_verified(&dg, oid) { return true; }
+                if d.is_clean_verified(dg, oid) { return true; }
                 let ok = if Some(oid) == head_oid && let Some(tree) = known_head_tree {
                     crate::git_index::index_matches_tree(d, tree)
                 } else {
                     self.read_commit_git_entries(oid).is_ok_and(|t| crate::git_index::index_matches_tree(d, &t))
                 };
-                if ok { crate::git_index::note_verified_index(&dg, d.index_sha1, oid); }
+                if ok { crate::git_index::note_verified_index(dg, d.index_sha1, oid); }
                 ok
             };
             if let Some(head) = compare_oid.as_deref() && decoded.as_ref().is_some_and(|d| matches_oid(d, head)) {
@@ -661,12 +661,12 @@ impl Repo {
             }
             if let Some(target) = allow_target {
                 if decoded.as_ref().is_some_and(|d| matches_oid(d, target)) { continue; }
-                if crate::git::clean_git_in(&dg).args(["diff-index", "--cached", "--quiet", target]).status().is_ok_and(|s| s.code() == Some(0)) {
+                if crate::git::clean_git_in(dg).args(["diff-index", "--cached", "--quiet", target]).status().is_ok_and(|s| s.code() == Some(0)) {
                     continue;
                 }
             }
             if let Some(head) = compare_oid.as_deref() {
-                match crate::git::clean_git_in(&dg).args(["diff-index", "--cached", "--quiet", head]).status() {
+                match crate::git::clean_git_in(dg).args(["diff-index", "--cached", "--quiet", head]).status() {
                     Ok(s) if s.code() == Some(0) => {}
                     Ok(s) if s.code() == Some(1) => bail!("line '{}' has staged native Git changes in .git/index; commit, unstage, or pass --force", line.name),
                     _ => bail!("cannot verify staged native Git index for line '{}'; fix .git/index or pass --force", line.name),
@@ -675,7 +675,7 @@ impl Repo {
                 if decoded.as_ref().is_some_and(|d| d.entries.is_empty()) {
                     continue;
                 }
-                match crate::git::clean_git_in(&dg).args(["ls-files", "--cached"]).output() {
+                match crate::git::clean_git_in(dg).args(["ls-files", "--cached"]).output() {
                     Ok(o) if o.status.success() && o.stdout.is_empty() => {}
                     Ok(o) if o.status.success() => bail!("line '{}' has staged native Git changes in .git/index; commit, unstage, or pass --force", line.name),
                     _ => bail!("cannot verify staged native Git index for line '{}'; fix .git/index or pass --force", line.name),
@@ -813,14 +813,14 @@ impl Repo {
     fn check_line_git_head_synced_in(&self, line: &LineRecord, dirs: &[PathBuf]) -> Result<()> {
         let layr_head = line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str);
         for dg in dirs {
-            match fs::metadata(&dg) {
+            match fs::metadata(dg) {
                 Ok(m) if m.is_dir() => {}
                 Ok(_) => continue,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e).with_context(|| format!("cannot inspect {}", dg.display())),
             }
-            self.sync_git_alternates_if_stale(&dg);
-            let synced_head = crate::git::read_synced_index_head_checked(&dg)?;
+            self.sync_git_alternates_if_stale(dg);
+            let synced_head = crate::git::read_synced_index_head_checked(dg)?;
             if !dg.join("HEAD").try_exists()? {
                 if synced_head.is_some() || dg.join("index").symlink_metadata().is_ok() {
                     bail!("line '{}' ({}) is missing .git/HEAD while Git state exists; restore .git/HEAD or inspect .git",
@@ -831,14 +831,14 @@ impl Repo {
             let branch_ref = format!("refs/heads/{}", line.name);
             let raw_head = fs::read_to_string(dg.join("HEAD")).with_context(|| format!("read {}", dg.join("HEAD").display()))?;
             let trimmed = raw_head.trim();
-            let expect_detached = layr_head.is_some() && crate::git::is_expected_detached_branch(&dg, &branch_ref);
+            let expect_detached = layr_head.is_some() && crate::git::is_expected_detached_branch(dg, &branch_ref);
             let valid_head = if expect_detached { GitOid::from_hex(trimmed).is_ok() } else { trimmed == format!("ref: {branch_ref}") };
             if !valid_head {
                 let (expected, fix) = if expect_detached { ("detached HEAD", "detach HEAD".into()) } else { (branch_ref.as_str(), format!("run `git switch {}`", line.name)) };
                 bail!("line '{}' ({}) has native Git HEAD '{trimmed}' instead of {expected}; inspect `git status` and {fix}", line.name, line.path);
             }
-            self.check_branch_owner(&branch_ref, Some(&dg))?;
-            let git_head = crate::git::resolve_git_head_checked(&dg, Some(&self.pool), Some(&self.db))?;
+            self.check_branch_owner(&branch_ref, Some(dg))?;
+            let git_head = crate::git::resolve_git_head_checked(dg, Some(&self.pool), Some(&self.db))?;
             if git_head.as_deref() == layr_head {
                 if let Some(ref sh) = synced_head && Some(sh.as_str()) != layr_head {
                     bail!(
@@ -855,7 +855,7 @@ impl Repo {
             if !self.shared_git() && let Some(ref oid) = git_head && synced_head == git_head && self.get_commit(oid)?.is_some() { continue; }
             let show = |o: Option<&str>| o.map_or_else(|| "<unborn>".into(), short_oid);
             let relation = match (git_head.as_deref(), layr_head) {
-                (Some(g), Some(l)) if crate::git::clean_git_in(&dg).args(["merge-base", "--is-ancestor", l, g]).output().is_ok_and(|o| o.status.success()) => "ahead of",
+                (Some(g), Some(l)) if crate::git::clean_git_in(dg).args(["merge-base", "--is-ancestor", l, g]).output().is_ok_and(|o| o.status.success()) => "ahead of",
                 _ => "differs from",
             };
             let hint = if line.mount_kind == "lazy" {
@@ -1215,7 +1215,7 @@ impl Repo {
         if shared {
             let common = project_dir.join("common.git");
             let id = Self::registration_id(line)?;
-            let reg = common.join("worktrees").join(&id);
+            let reg = common.join("worktrees").join(id);
             if !common.symlink_metadata().is_ok_and(|m| m.is_dir())
                 || !common.join("worktrees").symlink_metadata().is_ok_and(|m| m.is_dir())
                 || !reg.symlink_metadata().is_ok_and(|m| m.is_dir())
@@ -1518,7 +1518,7 @@ impl Repo {
                 }
             }
         }
-        self.retire_line_cache(&line, &retire);
+        self.retire_line_cache(&line, retire);
         Ok(deleted_oids.map(|oids| (line_ref, oids)))
     }
 

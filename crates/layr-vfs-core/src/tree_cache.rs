@@ -387,7 +387,7 @@ mod cost_contract_tests {
         assert_eq!(st.tree_misses, 1, "cold lookup must miss once");
         assert_eq!(st.tree_hits, 2, "warm lookups must hit without re-decoding");
         let after = cost::snapshot();
-        assert!(after.get(Cost::TreeCacheMisses) >= before.get(Cost::TreeCacheMisses) + 1);
+        assert!(after.get(Cost::TreeCacheMisses) > before.get(Cost::TreeCacheMisses));
         assert!(after.get(Cost::TreeCacheHits) >= before.get(Cost::TreeCacheHits) + 2);
         let _ = std::fs::remove_dir_all(&dir);
     }

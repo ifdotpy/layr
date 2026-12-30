@@ -138,7 +138,7 @@ pub struct LayrVfsSetAttr {
 }
 
 impl LayrVfsSetAttr {
-    fn to_core(&self) -> SetAttr {
+    fn to_core(self) -> SetAttr {
         let has = |bit: u32| self.valid_mask & bit != 0;
         SetAttr {
             mode: has(LAYR_VFS_SETATTR_MODE).then_some(self.mode),

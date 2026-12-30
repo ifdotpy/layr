@@ -426,7 +426,7 @@ pub(crate) fn split_parent_suffix(rev: &str) -> Option<(&str, Vec<usize>)> {
     let tilde = rev.rfind('~');
     let caret = rev.rfind('^');
     match (tilde, caret) {
-        (Some(t), c) if c.map_or(true, |ci| t > ci) => {
+        (Some(t), c) if c.is_none_or(|ci| t > ci) => {
             let (base, rest) = rev.split_at(t);
             if base.is_empty() {
                 return None;

@@ -157,7 +157,7 @@ impl LineVfs {
     pub fn open(cfg: LineConfig) -> VfsResult<Self> {
         ensure_owner_dir(&cfg.state_dir)?;
         let epochs = EpochManager::open(&cfg.state_dir)?;
-        let (journal, replayed_ops) = MetadataJournal::open_and_replay(&cfg.state_dir.join("journal.bin"))?;
+        let (journal, replayed_ops) = MetadataJournal::open_and_replay(cfg.state_dir.join("journal.bin"))?;
         let write_policy = cfg.write_policy.compile();
         let vfs = Self::new_instance(cfg, epochs, journal, write_policy);
 
@@ -843,6 +843,7 @@ impl LineVfs {
     }
 
     /// 8. `mkdir`: create a new directory in `parent` (`nlookup = 1`).
+    ///
     /// Invariant A: `mkdir` always creates an empty, opaque upper directory.
     pub fn mkdir(&self, parent: u64, name: &str, mode: u32) -> VfsResult<FileAttr> {
         self.mkdir_with_parent(parent, name, mode).map(|(c, _)| c)

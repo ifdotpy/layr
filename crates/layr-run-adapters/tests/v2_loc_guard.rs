@@ -186,9 +186,10 @@ fn count_sql_writes(s: &str, table_upper: &str) -> usize {
             } else {
                 None
             }
-        } else if toks[i] == "REPLACE" && i + 2 < toks.len() && toks[i + 1] == "INTO" {
-            Some(i + 2)
-        } else if toks[i] == "DELETE" && i + 2 < toks.len() && toks[i + 1] == "FROM" {
+        } else if i + 2 < toks.len()
+            && ((toks[i] == "REPLACE" && toks[i + 1] == "INTO")
+                || (toks[i] == "DELETE" && toks[i + 1] == "FROM"))
+        {
             Some(i + 2)
         } else {
             None
@@ -499,11 +500,10 @@ impl<'a> AstAuditor<'a> {
                         if let Ok(s) = std::str::from_utf8(&lbs.value()) {
                             self.check_sql_str(s);
                         }
-                    } else if let Ok(lcs) = syn::parse2::<syn::LitCStr>(ts) {
-                        if let Ok(s) = lcs.value().to_str() {
+                    } else if let Ok(lcs) = syn::parse2::<syn::LitCStr>(ts)
+                        && let Ok(s) = lcs.value().to_str() {
                             self.check_sql_str(s);
                         }
-                    }
                 }
                 proc_macro2::TokenTree::Punct(_) => {}
             }

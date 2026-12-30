@@ -172,6 +172,7 @@ fn statfs_dir(dir: &Path) -> Option<libc::statfs> {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_cast)]
 fn dir_is_btrfs(dir: &Path) -> bool {
     statfs_dir(dir).is_some_and(|s| s.f_type as i64 == layr_objects::fsutil::BTRFS_SUPER_MAGIC)
 }

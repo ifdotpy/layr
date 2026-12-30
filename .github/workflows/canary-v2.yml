@@ -13,6 +13,9 @@ on:
     - cron: '0 6 * * 1'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   plan:
     runs-on: ubuntu-24.04
@@ -20,8 +23,11 @@ jobs:
       matrix: ${{ steps.emit.outputs.matrix }}
       ninja_floor: ${{ steps.emit.outputs.ninja_floor }}
       clang_floor: ${{ steps.emit.outputs.clang_floor }}
+      pnpm_floor: ${{ steps.emit.outputs.pnpm_floor }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Build dynamic toolchain matrix from adapters.json
         id: emit
         run: |
@@ -42,16 +48,22 @@ jobs:
             }' adapters.json)"
           NINJA_FLOOR="$(jq -er '(.floor.ninja | select(type == "string" and length > 0)) // error("missing floor.ninja")' adapters.json)"
           CLANG_FLOOR="$(jq -er '(.floor.clang | select(type == "string" and length > 0)) // error("missing floor.clang")' adapters.json)"
+          PNPM_FLOOR="$(jq -er '(.floor.pnpm | select(type == "string" and length > 0)) // error("missing floor.pnpm")' adapters.json)"
           echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
           echo "ninja_floor=${NINJA_FLOOR}" >> "$GITHUB_OUTPUT"
           echo "clang_floor=${CLANG_FLOOR}" >> "$GITHUB_OUTPUT"
+          echo "pnpm_floor=${PNPM_FLOOR}" >> "$GITHUB_OUTPUT"
           echo "Matrix: ${MATRIX}"
 
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: taiki-e/install-action@nextest
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-nextest@0.9.154
       - name: Build Layr and archive adapter test binaries with pinned rust-toolchain.toml
         run: |
           rustc -vV && cargo -V
@@ -60,7 +72,7 @@ jobs:
             --archive-file /tmp/canary-v2-tests.tar.zst \
             -p layr-cache --lib \
             -p layr-cli --test it
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: canary-v2-tests
           path: /tmp/canary-v2-tests.tar.zst
@@ -73,16 +85,20 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: taiki-e/install-action@nextest
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-nextest@0.9.154
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: canary-v2-tests
           path: /tmp
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
-      - uses: pnpm/action-setup@41ff72655975bd51cab0327fa583b6e92b6d3061
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: ${{ matrix.pnpm }}
       - name: Install matrix toolchains (user-workspace tools only)
@@ -118,4 +134,43 @@ jobs:
             --extract-to "${GITHUB_WORKSPACE}" \
             --workspace-remap "${GITHUB_WORKSPACE}" \
             --profile ci \
+            -E 'package(layr-cache) | (package(layr-cli) & test(/::caches::/))'
+
+  macos:
+    needs: [plan]
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-nextest@0.9.154
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ needs.plan.outputs.pnpm_floor }}
+      - name: Install ninja and verify Apple Clang / Ninja floors
+        run: |
+          brew install ninja
+          python3 - "${{ needs.plan.outputs.ninja_floor }}" <<'PY'
+          import re, subprocess, sys
+          def parse_ver(out):
+              tail = out.split("version ", 1)[1] if "version " in out else out
+              m = re.search(r'(\d+)\.(\d+)(?:\.(\d+))?', tail)
+              assert m, f"no semver in: {out}"
+              return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+          n_got = parse_ver(subprocess.check_output(["ninja", "--version"], text=True))
+          n_min = tuple(int(x) for x in sys.argv[1].split('.'))
+          c_got = parse_ver(subprocess.check_output(["clang", "--version"], text=True))
+          print(f"ninja {n_got} >= floor {n_min}; apple-clang {c_got} >= (16, 0, 0)")
+          assert n_got >= n_min
+          assert c_got >= (16, 0, 0)
+          PY
+      - name: Run APFS adapter & cache scenarios on macOS 15
+        run: |
+          cargo nextest run --locked --profile ci-apfs \
             -E 'package(layr-cache) | (package(layr-cli) & test(/::caches::/))'

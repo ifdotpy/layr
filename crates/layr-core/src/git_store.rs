@@ -99,12 +99,11 @@ impl Repo {
             if !dir.join(file).symlink_metadata()?.is_file() { bail!("invalid worktree {file}"); }
         }
         if fs::read_to_string(dir.join("commondir"))?.trim() != "../.." { bail!("invalid Git commondir"); }
-        if line.mount_kind != "fuse" || !self.vfs_offline(line) || root.join(".git").symlink_metadata().is_ok() {
-            if root.join(".git").symlink_metadata()?.is_symlink() != (line.mount_kind == "fuse")
-                || resolve_line_git_dir(root)? != dir.canonicalize()? {
+        if (line.mount_kind != "fuse" || !self.vfs_offline(line) || root.join(".git").symlink_metadata().is_ok())
+            && (root.join(".git").symlink_metadata()?.is_symlink() != (line.mount_kind == "fuse")
+                || resolve_line_git_dir(root)? != dir.canonicalize()?) {
                 bail!("line '{}' has a modified .git link", line.name);
             }
-        }
         Ok(dir)
     }
 

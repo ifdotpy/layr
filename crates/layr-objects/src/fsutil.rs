@@ -43,6 +43,7 @@ pub fn open_nofollow(path: &Path, write: bool, dir: bool) -> std::io::Result<Fil
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_cast)]
 fn statfs_trusted_ctime(st: &libc::statfs) -> bool {
     matches!(st.f_type as i64, EXT_SUPER_MAGIC | BTRFS_SUPER_MAGIC | XFS_SUPER_MAGIC | ZFS_SUPER_MAGIC)
 }

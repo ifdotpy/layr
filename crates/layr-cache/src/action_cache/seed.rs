@@ -358,10 +358,9 @@ fn check_object_fresh(cwd: &Path, parsed: &ParsedCompile, ninja_deps: &HashMap<P
         if abs_dep.is_file() {
             let deps = parse_makefile_deps(&fs::read_to_string(&abs_dep).ok()?);
             if deps.is_empty() || !all_deps_not_newer(cwd, &deps, obj_mtime) { return None; }
-        } else if let Some(entry) = ninja_deps.get(cwd).and_then(|m| m.get(&parsed.output_file)) {
-            if !entry.matches_mtime(obj_mtime) || !all_deps_not_newer(cwd, &entry.deps, obj_mtime) { return None; }
         } else {
-            return None; // `-MD`/`-MMD` without `.d` or `.ninja_deps`: fail closed.
+            let entry = ninja_deps.get(cwd).and_then(|m| m.get(&parsed.output_file))?;
+            if !entry.matches_mtime(obj_mtime) || !all_deps_not_newer(cwd, &entry.deps, obj_mtime) { return None; }
         }
     }
     Some(obj_mtime)
@@ -508,7 +507,7 @@ mod tests {
     fn seed_cc_migrates_sccache_layr_cc_and_ninja_deps_and_fails_closed_on_stale_objects() {
         if !has_clang() { return; }
         let root = std::env::temp_dir().join(format!("layr-seed-cc-{}", rand::random::<u64>()));
-        let repo = Repo::init(&root.join("home"), "seedproj").unwrap();
+        let repo = Repo::init(root.join("home"), "seedproj").unwrap();
         let build = root.join("out");
         fs::create_dir_all(&build).unwrap();
         fs::write(build.join("a.h"), "#define K 42\n").unwrap();

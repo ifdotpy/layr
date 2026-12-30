@@ -677,7 +677,7 @@ mod tests {
         // Verify auto-snap cleared dirty files in `assets` on peer A.
         let st_a = repo_a.status("main").unwrap();
         assert!(
-            st_a.changes_by_layer.get("assets").is_none(),
+            !st_a.changes_by_layer.contains_key("assets"),
             "assets layer should be clean after auto-snap"
         );
 

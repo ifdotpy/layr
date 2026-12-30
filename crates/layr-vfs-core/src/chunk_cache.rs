@@ -33,6 +33,7 @@ impl<K: Eq + Hash + Clone, V> StampedLru<K, V> {
     }
 
     pub fn len(&self) -> usize { self.map.len() }
+    pub fn is_empty(&self) -> bool { self.map.is_empty() }
 
     fn alloc_stamp(&mut self) -> u64 {
         let s = self.next_stamp;

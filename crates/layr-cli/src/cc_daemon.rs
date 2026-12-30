@@ -84,7 +84,7 @@ mod imp {
             degraded: Option<String>,
         },
         Miss {
-            prepared: PreparedCompileMiss,
+            prepared: Box<PreparedCompileMiss>,
             #[serde(default, skip_serializing_if = "Option::is_none")]
             degraded: Option<String>,
         },
@@ -169,7 +169,7 @@ mod imp {
                 let degraded = take_degraded(local_only);
                 match outcome {
                     Ok(ActionLookupOutcome::Hit { .. }) => CcResp::Hit { degraded },
-                    Ok(ActionLookupOutcome::Miss(prepared)) => CcResp::Miss { prepared, degraded },
+                    Ok(ActionLookupOutcome::Miss(prepared)) => CcResp::Miss { prepared: Box::new(prepared), degraded },
                     Ok(ActionLookupOutcome::Passthrough { reason }) => CcResp::Passthrough { degraded, reason },
                     Err(e) => CcResp::Error { message: e.to_string() },
                 }
@@ -419,7 +419,7 @@ mod imp {
             }
             CcResp::Miss { prepared, degraded } => {
                 emit_deg(degraded);
-                CcReq::Store { project: project.to_string(), prepared, local_only }
+                CcReq::Store { project: project.to_string(), prepared: *prepared, local_only }
             }
             _ => return None,
         };

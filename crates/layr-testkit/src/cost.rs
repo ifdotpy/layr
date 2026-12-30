@@ -456,7 +456,7 @@ mod tests {
         assert_cost!(fabricated_identical, { DbOpens <= 10 });
         assert_scaling!(fabricated_identical, m_trust, { DbOpens: Scaling::Const });
         // 2. Vacuous >= 0 (including computed 0 + 0), absurd <= 10_000 / u64::MAX, sentinel CliInvocations -> NOT credited
-        assert_cost!(m_trust, { DbOpens >= 0 + zero_const });
+        assert_cost!(m_trust, { DbOpens >= zero_const });
         assert_cost!(m_trust, { DbOpens <= 10_000 });
         assert_cost!(m_trust, { DbOpens <= u64::MAX });
         assert_cost!(m_trust, { CliInvocations == 1 });

@@ -3080,8 +3080,8 @@ fn open_regular_nofollow(root: &RootDir, rel: &Path) -> std::io::Result<OpenRegu
 /// Update a regular file's mtime without following symlinks. Without `expected`, raise it to at
 /// least `target` and read it back (mandatory). With it, only lower it from exactly that time
 /// (optional): a time the filesystem does not keep exactly goes back to `expected`, and an error
-/// means it could not. On Unix, descriptor-relative traversal (`openat(..., O_NOFOLLOW)` + `fstat`
-/// + `futimens` via `File::set_modified`) pins the target inode so ancestor/leaf symlink swaps
+/// means it could not. On Unix, descriptor-relative traversal (`openat(..., O_NOFOLLOW)`, `fstat`,
+/// and `futimens` via `File::set_modified`) pins the target inode so ancestor/leaf symlink swaps
 /// cannot escape the workspace and read-only (`0444`) files work. Callers (`bump_changed`) resolve
 /// symlinks explicitly.
 fn set_regular_file_mtime(

@@ -817,7 +817,7 @@ mod tests {
             vec![state.to_path_buf(), extra1.clone(), extra2.clone(), base.to_path_buf()]
         );
 
-        let without_state = build_overlay_lowerdirs(base, None, &[extra1.clone()]);
+        let without_state = build_overlay_lowerdirs(base, None, std::slice::from_ref(&extra1));
         assert_eq!(without_state, vec![extra1.clone(), base.to_path_buf()]);
 
         // Duplicates are deduplicated keeping highest-precedence position.

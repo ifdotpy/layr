@@ -148,11 +148,10 @@ fn resolve_loose_or_packed_ref(dot_git_dir: &Path, ref_name: &str) -> Option<Str
     if common.join("reftable").exists() || dot_git_dir.join("reftable").exists() { return None; }
     let mut cur = ref_name.to_owned();
     for _ in 0..8 {
-        if cur != "HEAD" {
-            if validate_strict_git_ref_name(&cur).is_err()
-                || cur.starts_with("refs/worktree/") || cur.starts_with("refs/bisect/") || cur.starts_with("refs/rewritten/")
+        if cur != "HEAD"
+            && (validate_strict_git_ref_name(&cur).is_err()
+                || cur.starts_with("refs/worktree/") || cur.starts_with("refs/bisect/") || cur.starts_with("refs/rewritten/"))
             { return None; }
-        }
         let path = if cur == "HEAD" { dot_git_dir } else { common }.join(&cur);
         match fs::read_to_string(&path) {
             Ok(raw) => {

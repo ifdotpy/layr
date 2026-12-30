@@ -266,7 +266,7 @@ fn only_changed_directory_entries_bump_their_directory() {
 #[test]
 fn unpacked_tree_of_a_saved_row_survives_eviction_cleanup() {
     let dir = tmp_ws("evict-recheck");
-    let repo = Repo::init(&dir.join("home"), "demo").unwrap();
+    let repo = Repo::init(dir.join("home"), "demo").unwrap();
     let src = dir.join("src");
     fs::create_dir_all(&src).unwrap();
     fs::write(src.join("f"), "x").unwrap();
