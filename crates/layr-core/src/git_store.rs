@@ -62,20 +62,19 @@ fn write(path: &Path, data: &str) -> Result<()> {
 fn ensure_fuse_allow_remote(dir: &Path) -> Result<()> {
     let path = dir.join("config.worktree");
     let Ok(raw) = fs::read_to_string(&path) else { return Ok(()) };
-    let (mut sec, mut layr_hook, mut has_allow) = (String::new(), false, false);
-    for t in raw.lines().map(str::trim).filter(|t| !t.is_empty() && !t.starts_with(['#', ';'])) {
-        if let Some((hdr, _)) = t.strip_prefix('[').and_then(|r| r.split_once(']')) {
-            sec = hdr.trim().to_ascii_lowercase();
-        } else if let Some((k, v)) = t.split_once('=') {
-            match (sec.as_str(), k.trim().to_ascii_lowercase().as_str()) {
-                ("core", "fsmonitor") => layr_hook = v.contains("git fsmonitor"),
-                ("fsmonitor", "allowremote") => has_allow = true,
-                _ => {}
-            }
+    let (mut layr_hook, mut has_allow) = (false, false);
+    if !crate::git_remotes::scan_simple_git_config(&raw, |sec, key, val| {
+        if sec == "core" && key == "fsmonitor" {
+            layr_hook = val.is_some_and(|v| v.contains("git fsmonitor"));
+        } else if sec == "fsmonitor" && key == "allowremote" {
+            has_allow = true;
         }
+        true
+    }) {
+        return Ok(());
     }
     if layr_hook && !has_allow {
-        write(&path, &format!("{}{}[fsmonitor]\n\tallowRemote = true\n", raw, if raw.ends_with('\n') { "" } else { "\n" }))?;
+        write(&path, &format!("{raw}{}[fsmonitor]\n\tallowRemote = true\n", if raw.ends_with('\n') { "" } else { "\n" }))?;
     }
     Ok(())
 }
@@ -237,8 +236,10 @@ impl Repo {
         if fs::read_to_string(&back)? != value {
             write(&back, &value)?;
         }
-        if line.mount_kind == "fuse" {
-            ensure_fuse_allow_remote(&dir)?;
+        if line.mount_kind == "fuse"
+            && let Err(e) = ensure_fuse_allow_remote(&dir)
+        {
+            eprintln!("warning: could not repair fsmonitor.allowRemote for '{}': {e:#}", line.name);
         }
         Ok(())
     }
@@ -737,15 +738,34 @@ mod fsmonitor_config_tests {
         ensure_fuse_allow_remote(&dir).unwrap();
         assert_eq!(fs::read_to_string(&cfg).unwrap(), explicit_false);
 
-        // 3. Disabled or non-Layr hook is left alone.
+        // 3. Inline-section and valueless allowRemote are both respected (fail closed).
+        let inline = "[core]\n\tfsmonitor = layr git fsmonitor\n[fsmonitor] allowRemote = false\n";
+        fs::write(&cfg, inline).unwrap();
+        ensure_fuse_allow_remote(&dir).unwrap();
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), inline);
+
+        let valueless = "[core]\n\tfsmonitor = layr git fsmonitor\n[fsmonitor]\n\tallowRemote\n";
+        fs::write(&cfg, valueless).unwrap();
+        ensure_fuse_allow_remote(&dir).unwrap();
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), valueless);
+
+        // 4. Disabled or non-Layr hook is left alone.
         let disabled = "[core]\n\tfsmonitor = false\n";
         fs::write(&cfg, disabled).unwrap();
         ensure_fuse_allow_remote(&dir).unwrap();
         assert_eq!(fs::read_to_string(&cfg).unwrap(), disabled);
 
-        // 4. live_worktree_config properly quotes hooks containing single quotes and backslashes.
-        let quoted = git::live_worktree_config("'/tmp/o'\\''connor/layr' --line 'a \"b\"' git fsmonitor");
-        assert!(quoted.contains("allowRemote = true") && quoted.contains("\\\\") && quoted.contains("\\\""), "{quoted}");
+        // 5. live_worktree_config round-trips through real `git config --file` with quotes & escapes.
+        let hook = "'/tmp/o'\\''connor/layr' --line 'a \"b\" #1;2' git fsmonitor";
+        let quoted = git::live_worktree_config(hook);
+        fs::write(&cfg, &quoted).unwrap();
+        let got_hook = git::clean_git_cmd().args(["config", "--file"]).arg(&cfg).arg("core.fsmonitor").output().unwrap();
+        assert!(got_hook.status.success(), "{got_hook:?}");
+        assert_eq!(String::from_utf8_lossy(&got_hook.stdout).trim_end_matches('\n'), hook);
+        let got_allow =
+            git::clean_git_cmd().args(["config", "--file"]).arg(&cfg).args(["--bool", "fsmonitor.allowRemote"]).output().unwrap();
+        assert!(got_allow.status.success(), "{got_allow:?}");
+        assert_eq!(String::from_utf8_lossy(&got_allow.stdout).trim(), "true");
         let _ = fs::remove_dir_all(&dir);
     }
 }

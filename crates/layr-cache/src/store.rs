@@ -757,7 +757,16 @@ impl CacheManager {
         }
         let floor = match adapter_for_name(adapter).input_floor(dir, root, rel.to_str().unwrap_or("")) {
             Ok(floor) => floor,
-            Err(_) => return skip(SkipReason::Unknown, Some(format!("cannot read build metadata under '{}'", rel.display()))),
+            Err(e) => {
+                let mut why = format!("{e:#}");
+                for prefix in [root, Some(dir)].into_iter().flatten() {
+                    let s = prefix.display().to_string();
+                    if !s.is_empty() {
+                        why = why.replace(&format!("{s}/"), "").replace(&s, &rel.display().to_string());
+                    }
+                }
+                return skip(SkipReason::Unknown, Some(format!("cannot read build metadata under '{}': {why}", rel.display())));
+            }
         };
         let Some(floor) = floor else {
             // A restore that degraded to an empty graph (`obligations: None`) must not publish empty

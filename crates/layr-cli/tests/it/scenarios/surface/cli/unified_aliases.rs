@@ -449,11 +449,18 @@ fn stress_remediation_cli_contracts() {
         let out = run_layr(&home, Some(dir), args);
         assert!(!out.status.success(), "close from inside cwd must refuse: {args:?}");
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(err.contains("cd '") && err.contains("layr close via-flag"), "missing cd hint: {err}");
+        assert!(err.contains("cd ") && err.contains("layr close via-flag"), "missing cd hint: {err}");
         assert!(flag_dir.is_dir(), "refused close must leave line intact");
     }
     layr_ok(&home, Some(&main_dir), &["close", "-l", "via-flag", "--force"]);
     assert!(!flag_dir.exists());
+
+    // Closing an attached native line from inside keeps the external directory intact, so it succeeds.
+    let ext_attach = tmp_dir("attached-close-inside");
+    layr_ok(&home, Some(&main_dir), &["fork", "attached-line", "--attach", ext_attach.to_str().unwrap()]);
+    layr_ok(&home, Some(&ext_attach), &["close", "attached-line"]);
+    assert!(ext_attach.is_dir(), "closing attached native line must keep external dir");
+    let _ = fs::remove_dir_all(&ext_attach);
 
     layr_ok(&home, Some(&main_dir), &["fork", "land-inside", "--from", "main"]);
     let li_dir = home.join("projects/app/lines/land-inside");
@@ -462,12 +469,13 @@ fn stress_remediation_cli_contracts() {
     let land_close = run_layr(&home, Some(&li_dir), &["land", "--into", "main", "--close"]);
     assert!(land_close.status.success(), "land --close from inside must succeed: {land_close:?}");
     assert!(
-        String::from_utf8_lossy(&land_close.stderr).contains("previous directory no longer exists; run `cd '"),
+        String::from_utf8_lossy(&land_close.stderr).contains("previous directory no longer exists; run `cd "),
         "expected orphaned-cwd note: {}",
         String::from_utf8_lossy(&land_close.stderr)
     );
 
-    // 10. `new --from-git` reports ignored `target/` in `skipped_gitignored` and mounts declared caches on `main`.
+    // 10. `new --from-git` reports ignored `target/` in `skipped_gitignored` and mounts declared caches on `main`;
+    //     broken `layr.toml` warns without failing the committed import.
     let src_git = tmp_dir("from-git-target-cache");
     fs::create_dir_all(src_git.join("target/debug")).unwrap();
     fs::write(src_git.join(".gitignore"), "/target/\n").unwrap();
@@ -495,6 +503,15 @@ fn stress_remediation_cli_contracts() {
         fs::symlink_metadata(imp_main.join("target")).unwrap().file_type().is_symlink(),
         "main line must mount managed target symlink on --from-git"
     );
+    // Malformed `layr.toml` must not fail an already-committed import.
+    fs::write(src_git.join("layr.toml"), "[caches.broken\nnot valid toml").unwrap();
+    for args in [&["add", "layr.toml"][..], &["commit", "-qm", "bad-toml"]] {
+        assert!(Command::new("git").arg("-C").arg(&src_git).args(args).status().unwrap().success());
+    }
+    let bad_imp: serde_json::Value =
+        serde_json::from_str(&layr_ok(&home, None, &["new", "imported-bad", "--from-git", src_git.to_str().unwrap(), "--json"]))
+            .unwrap();
+    assert!(bad_imp["cache_warning"].is_string(), "broken layr.toml must emit cache_warning: {bad_imp}");
     let _ = fs::remove_dir_all(&src_git);
 
     let _ = fs::remove_dir_all(&home);

@@ -100,7 +100,9 @@ impl CacheAdapter for CargoAdapter {
         dir.file_name().is_some_and(|n| n == "incremental")
             && dir.parent().is_some_and(|p| {
                 fs::symlink_metadata(p.join(".fingerprint")).is_ok_and(|m| m.is_dir())
-                    || fs::symlink_metadata(p.join(".cargo-lock")).is_ok_and(|m| m.is_file())
+                    || [".cargo-lock", ".cargo-build-lock"]
+                        .iter()
+                        .any(|f| fs::symlink_metadata(p.join(f)).is_ok_and(|m| m.is_file()))
             })
             && !is_cargo_profile_dir(dir)
     }

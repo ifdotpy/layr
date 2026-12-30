@@ -1505,17 +1505,9 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
         }
         Ok(0)
     })()?;
-    if !ctx.json
-        && let Some(ref orig) = orig_cwd
-        && !orig.exists()
-    {
-        let dest = ctx
-            .open_repo()
-            .ok()
-            .and_then(|r| r.get_line(layr_core::MAIN_LAYER).ok().flatten())
-            .map(|l| l.path)
-            .unwrap_or_else(|| "..".into());
-        eprintln!("note: your shell's previous directory no longer exists; run `cd '{dest}'`");
+    if !ctx.json && orig_cwd.as_ref().is_some_and(|p| !p.exists()) {
+        let dest = ctx.open_repo().map(|r| cmd_vcs::main_line_dir(&r)).unwrap_or_else(|_| "..".into());
+        eprintln!("note: your shell's previous directory no longer exists; run `cd {}`", layr_core::shell_quote_arg(&dest));
     }
     Ok(code)
 }

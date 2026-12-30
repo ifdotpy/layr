@@ -919,19 +919,19 @@ pub fn mount_fskit(home: &Path, req: &mut MountLineRequest, source: Option<&str>
     Ok(())
 }
 
-pub fn host_try_mount_line(home: &Path, req: &MountLineRequest) -> Result<bool> {
-    let Some(st) = load_host_state(home) else {
+fn host_post_fuse_ok(st: Option<HostStateFile>, path: &str, body: &impl Serialize, what: &str) -> Result<bool> {
+    let Some(st) = st.filter(|s| s.vfs_backend.starts_with("linux-fuse3")) else {
         return Ok(false);
     };
-    if !st.vfs_backend.starts_with("linux-fuse3") {
-        return Ok(false);
-    }
-    let resp = host_post(&st, "/_host/mount")?.json(req).send()?;
+    let resp = host_post(&st, path)?.json(body).send()?;
     if !resp.status().is_success() {
-        let body = resp.text().unwrap_or_default();
-        bail!("host mount failed: {body}");
+        bail!("{what} ({}): {}", resp.status(), resp.text().unwrap_or_default());
     }
     Ok(true)
+}
+
+pub fn host_try_mount_line(home: &Path, req: &MountLineRequest) -> Result<bool> {
+    host_post_fuse_ok(load_host_state(home), "/_host/mount", req, "host mount failed")
 }
 
 pub fn host_try_unmount_line(home: &Path, project: &str, line_name: &str) -> Result<bool> {
@@ -1156,17 +1156,7 @@ pub fn host_try_rollback(home: &Path, project: &str, line_name: &str, epoch: Opt
 }
 
 pub fn host_try_fork(home: &Path, req: &ForkLineRequest) -> Result<bool> {
-    let Some(st) = line_owner(home, &req.project, &req.src_line) else {
-        return Ok(false);
-    };
-    if !st.vfs_backend.starts_with("linux-fuse3") {
-        return Ok(false);
-    }
-    let resp = host_post(&st, "/_host/fork")?.json(req).send()?;
-    if !resp.status().is_success() {
-        bail!("host fork failed ({}): {}", resp.status(), resp.text().unwrap_or_default());
-    }
-    Ok(true)
+    host_post_fuse_ok(line_owner(home, &req.project, &req.src_line), "/_host/fork", req, "host fork failed")
 }
 
 fn lock_fskit_manifest(home: &Path, project: &str) -> Result<(PathBuf, fs::File)> {

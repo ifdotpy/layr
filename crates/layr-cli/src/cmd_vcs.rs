@@ -30,7 +30,6 @@ pub fn cmd_init(ctx: &CliCtx, name: Option<String>, from_git: Option<PathBuf>) -
     };
     #[cfg(target_os = "macos")]
     crate::host_vfs::ensure_fskit_manifest(&repo)?;
-    let main_line = repo.get_line(layr_core::MAIN_LAYER)?.ok_or_else(|| anyhow!("main line missing after init"))?;
     if let (Some(git_src), Some(guard)) = (from_git, guard) {
         let worktree = git_src.join(".git").try_exists()?;
         let git_dir = if worktree { layr_core::resolve_line_git_dir(&git_src)? } else { git_src.clone() };
@@ -40,19 +39,26 @@ pub fn cmd_init(ctx: &CliCtx, name: Option<String>, from_git: Option<PathBuf>) -
         let oid = repo.import_new_project_from_git(&git_dir, "HEAD", &guard)?;
         guard.commit();
         let main_line = repo.require_line(layr_core::MAIN_LAYER)?;
-        let caches = crate::cmd_collab::warm_line(&repo, &main_line, &[], None, false)?;
+        let (caches, cache_warning) = crate::cmd_collab::warm_line_best_effort(&repo, &main_line);
         let (uncommitted, gitignored) =
             if worktree { scan_git_working_tree_unimported(&git_src) } else { (Vec::new(), Vec::new()) };
         if ctx.json {
-            return ctx.emit_json(&serde_json::json!({
+            let mut body = serde_json::json!({
                 "project": project_name, "path": main_line.path, "imported_oid": oid.to_hex(),
                 "skipped_uncommitted": uncommitted, "skipped_gitignored": gitignored,
                 "caches": caches,
-            }));
+            });
+            if let Some(w) = cache_warning {
+                body["cache_warning"] = serde_json::Value::String(w);
+            }
+            return ctx.emit_json(&body);
         }
         println!("Initialized Layr v2 project '{project_name}' from Git ({})", short_oid(&oid.to_hex()));
         println!("  main line: {}", main_line.path);
         crate::cmd_collab::print_caches(&caches);
+        if let Some(w) = cache_warning {
+            eprintln!("warning: imported project, but could not warm main caches: {w}");
+        }
         if !uncommitted.is_empty() || !gitignored.is_empty() {
             eprintln!(
                 "warning: --from-git imported committed Git history only; local files remain in {} (not copied):",
@@ -70,6 +76,7 @@ pub fn cmd_init(ctx: &CliCtx, name: Option<String>, from_git: Option<PathBuf>) -
         }
         return Ok(());
     }
+    let main_line = repo.require_line(layr_core::MAIN_LAYER)?;
     if ctx.json {
         return ctx.emit_json(&serde_json::json!({ "project": project_name, "path": main_line.path }));
     }
@@ -2068,6 +2075,30 @@ fn validate_expect_tip(exp: &str) -> Result<&str> {
     Ok(exp)
 }
 
+pub(crate) fn main_line_dir(repo: &Repo) -> String {
+    repo.get_line(layr_core::MAIN_LAYER)
+        .ok()
+        .flatten()
+        .map(|m| m.path)
+        .unwrap_or_else(|| repo.project_dir.join("lines/main").display().to_string())
+}
+
+pub(crate) fn refuse_close_if_cwd_inside(repo: &Repo, guard_cwd: Option<&Path>, name: &str) -> Result<()> {
+    if let Some(orig) = guard_cwd
+        && name != layr_core::MAIN_LAYER
+        && let Some(lr) = repo.get_line(name)?
+        && !(lr.is_attached && lr.mount_kind != "fuse")
+        && layr_core::path_is_within(orig, Path::new(&lr.path))
+    {
+        bail!(
+            "refusing to close line '{name}' while your shell's cwd is inside it (that would orphan cwd).\nRun:\n  cd {} && layr close {}",
+            layr_core::shell_quote_arg(&main_line_dir(repo)),
+            layr_core::shell_quote_arg(name),
+        );
+    }
+    Ok(())
+}
+
 pub fn cmd_line_delete(
     ctx: &CliCtx,
     guard_cwd: Option<&Path>,
@@ -2078,19 +2109,7 @@ pub fn cmd_line_delete(
 ) -> Result<()> {
     let expected = expect_tip.map(validate_expect_tip).transpose()?;
     let repo = ctx.open_repo()?;
-    if let Some(orig) = guard_cwd
-        && name != layr_core::MAIN_LAYER
-        && let Some(lr) = repo.get_line(&name)?
-        && layr_core::path_is_within(orig, Path::new(&lr.path))
-    {
-        let main_dir = repo
-            .get_line(layr_core::MAIN_LAYER)?
-            .map(|m| m.path)
-            .unwrap_or_else(|| repo.project_dir.join("lines/main").display().to_string());
-        bail!(
-            "refusing to close line '{name}' while your shell's cwd is inside it (that would orphan cwd).\nRun:\n  cd '{main_dir}' && layr close {name}"
-        );
-    }
+    refuse_close_if_cwd_inside(&repo, guard_cwd, &name)?;
     let (_, warning) = discard(&repo, &name, reason, || match close_line_checked_at_tip(ctx, &repo, &name, force, expected)? {
         CloseOutcome::Closed => Ok(()),
         CloseOutcome::TipMoved(cur) => bail!(

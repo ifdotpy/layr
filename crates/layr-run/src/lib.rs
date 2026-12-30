@@ -861,13 +861,14 @@ fn run_local(
                 match staged {
                     Ok(Some(SaveOutcome::Published(rec))) => entries.push(rec),
                     Ok(Some(SaveOutcome::Skipped(skip))) => {
+                        let detail = skip.detail.as_deref().map(|d| format!(" ({d})")).unwrap_or_default();
                         cache_warning(
                             job,
                             format!(
-                                "cache '{}' not saved for {}: {}",
+                                "cache '{}' not saved for {}: {}{detail}",
                                 skip.cache_name,
                                 layr_core::short_oid(commit_oid),
-                                skip.reason
+                                skip.reason,
                             ),
                         );
                         skipped_caches.push(skip);

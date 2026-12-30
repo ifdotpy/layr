@@ -501,7 +501,7 @@ pub fn cmd_cache_save(
     for (cname, decl) in rcfg.caches.iter().filter(|(c, _)| name.as_ref().is_none_or(|n| n == *c)) {
         let dir = CacheManager::declared_dir(&repo, &root, scope.as_deref(), cname, decl)?;
         if !dir.try_exists()? {
-            missing.push(serde_json::json!({ "cache": cname, "path": decl.path }));
+            missing.push((cname.as_str(), decl.path.as_str()));
             continue;
         }
         let platform = layr_cache::PlatformKey::for_workspace(&decl.adapter, &root);
@@ -616,19 +616,13 @@ pub fn cmd_cache_save(
             "image": image, "image_skipped": refused.then_some(layr_cache::SkipReason::Image), "eviction": eviction,
         }));
     }
-    ctx.emit_or(&serde_json::json!({ "saved": results, "skipped": skipped, "missing": missing }), || {
+    let missing_json: Vec<_> = missing.iter().map(|(c, p)| serde_json::json!({ "cache": c, "path": p })).collect();
+    ctx.emit_or(&serde_json::json!({ "saved": results, "skipped": skipped, "missing": missing_json }), || {
         if rcfg.caches.is_empty() {
             println!("No [caches.*] entries declared in layr.toml (.layrattributes `regenerable` only excludes paths from snapshots).\nAdd e.g.:\n  [caches.cargo]\n  path = \"target\"\n  adapter = \"cargo\"");
         } else if !missing.is_empty() {
-            let names: Vec<String> = missing
-                .iter()
-                .filter_map(|m| Some(format!("{} ({})", m["cache"].as_str()?, m["path"].as_str()?)))
-                .collect();
-            println!(
-                "Declared cache directories do not exist on disk in '{}': {}.",
-                root.display(),
-                names.join(", ")
-            );
+            let names: Vec<_> = missing.iter().map(|(c, p)| format!("{c} ({p})")).collect();
+            println!("Declared cache directories do not exist on disk in '{}': {}.", root.display(), names.join(", "));
         }
     })?;
     Ok(if results.is_empty() { 1 } else { 0 })
@@ -751,6 +745,13 @@ pub(crate) fn warm_line(
     explicit: bool,
 ) -> Result<CacheOutcomes> {
     warm_line_mode(repo, line, names, source, explicit, false, None, None)
+}
+
+pub(crate) fn warm_line_best_effort(repo: &layr_core::Repo, line: &layr_core::LineRecord) -> (CacheOutcomes, Option<String>) {
+    match warm_line(repo, line, &[], None, false) {
+        Ok(c) => (c, None),
+        Err(e) => (Default::default(), Some(format!("{e:#}"))),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

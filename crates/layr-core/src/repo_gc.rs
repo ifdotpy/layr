@@ -1602,19 +1602,23 @@ fn walk_cache_tree(
     id: &ObjectId,
     seen: &mut HashSet<ObjectId>,
     strict: bool,
-    on_leaf: &mut dyn FnMut(&ObjectId, &mut HashSet<ObjectId>) -> bool,
+    on_node: &mut dyn FnMut(&ObjectId, bool, &mut HashSet<ObjectId>) -> bool,
 ) -> bool {
     if !seen.insert(*id) {
         return true;
     }
+    on_node(id, true, seen);
     let Some(tree) = pool.get_blob(id).ok().and_then(|raw| Tree::decode(&raw).ok()) else {
         return false;
     };
     let mut ok = true;
     for e in tree.entries.values() {
         let Some(sub) = e.object_id else { continue };
-        let child =
-            if e.kind == EntryKind::Dir { walk_cache_tree(pool, &sub, seen, strict, on_leaf) } else { on_leaf(&sub, seen) };
+        let child = if e.kind == EntryKind::Dir {
+            walk_cache_tree(pool, &sub, seen, strict, on_node)
+        } else {
+            on_node(&sub, false, seen)
+        };
         if !child {
             if strict {
                 return false;
@@ -1631,18 +1635,16 @@ fn collect_cache_tree_oids(
     out: &mut HashSet<ObjectId>,
     visited: &mut HashSet<ObjectId>,
 ) -> bool {
-    let ok = walk_cache_tree(pool, id, visited, false, &mut |sub, _| {
-        if pool.has_blob(sub) {
+    walk_cache_tree(pool, id, visited, false, &mut |sub, is_dir, _| {
+        if is_dir || pool.has_blob(sub) {
             out.insert(*sub);
         }
         true
-    });
-    out.extend(visited.iter().copied());
-    ok
+    })
 }
 
 fn cache_tree_objects_complete(pool: &ObjectPool, id: &ObjectId, seen: &mut HashSet<ObjectId>) -> bool {
-    walk_cache_tree(pool, id, seen, true, &mut |sub, seen| pool.collect_blob_closure(sub, seen).is_ok())
+    walk_cache_tree(pool, id, seen, true, &mut |sub, is_dir, seen| is_dir || pool.collect_blob_closure(sub, seen).is_ok())
 }
 
 fn collect_debug_snapshot_blobs(dir: &Path, pool: &ObjectPool, live_blobs: &mut HashSet<ObjectId>) -> bool {

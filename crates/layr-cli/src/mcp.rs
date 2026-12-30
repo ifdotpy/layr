@@ -207,16 +207,13 @@ struct StatusArgs {
     all_overlaps: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct WhyArgs {
     path: String,
-    #[serde(default)]
     rev: Option<String>,
-    #[serde(default)]
     layer: Option<String>,
-    #[serde(default)]
     start_line: Option<usize>,
-    #[serde(default)]
     end_line: Option<usize>,
 }
 
@@ -286,12 +283,11 @@ struct LandArgs {
     close: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct CloseArgs {
     name: String,
-    #[serde(default)]
     force: bool,
-    #[serde(default)]
     reason: Option<String>,
 }
 
@@ -640,6 +636,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                 let a: CloseArgs = de_args(args)?;
                 let reason = non_empty(a.reason);
                 let repo = req_ctx.open_repo()?;
+                cmd_vcs::refuse_close_if_cwd_inside(&repo, std::env::current_dir().ok().as_deref(), &a.name)?;
                 let (_, warning) = cmd_vcs::discard(&repo, &a.name, reason.as_deref(), || {
                     cmd_vcs::close_line_checked(&req_ctx, &repo, &a.name, a.force)
                 })?;
@@ -652,11 +649,12 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
         }
     };
 
-    if matches!(name, "layr_why" | "layr_blame") && args.get("path").and_then(Value::as_str).is_none_or(str::is_empty) {
-        return InProcessDispatch::InvalidParams("missing required parameter `path`".into());
-    }
-    if name == "layr_close" && args.get("name").and_then(Value::as_str).is_none_or(str::is_empty) {
-        return InProcessDispatch::InvalidParams("missing required parameter `name`".into());
+    if let Some(req_keys) = tool["inputSchema"].get("required").and_then(Value::as_array) {
+        for key in req_keys.iter().filter_map(Value::as_str) {
+            if args.get(key).and_then(Value::as_str).is_none_or(str::is_empty) {
+                return InProcessDispatch::InvalidParams(format!("missing required parameter `{key}`"));
+            }
+        }
     }
     match run() {
         Ok(out) => InProcessDispatch::Handled(Ok(out)),
@@ -722,18 +720,13 @@ pub fn handle_mcp_line(ctx: &CliCtx, raw_line: &str) -> Option<String> {
             let arguments = req.params.get_mut("arguments").map(Value::take).unwrap_or_else(|| json!({}));
             let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
             match dispatch_in_process(ctx, name, arguments) {
-                InProcessDispatch::Handled(Ok(output)) => JsonRpcResp::ok(
-                    req.id,
-                    json!({
-                        "content": [{ "type": "text", "text": output }], "isError": false,
-                    }),
-                ),
-                InProcessDispatch::Handled(Err(e)) => JsonRpcResp::ok(
-                    req.id,
-                    json!({
-                        "content": [{ "type": "text", "text": e.to_string() }], "isError": true,
-                    }),
-                ),
+                InProcessDispatch::Handled(res) => {
+                    let (text, is_error) = match res {
+                        Ok(o) => (o, false),
+                        Err(e) => (e.to_string(), true),
+                    };
+                    JsonRpcResp::ok(req.id, json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
+                }
                 InProcessDispatch::InvalidParams(msg) => JsonRpcResp::err(req.id, -32602, msg),
             }
         }

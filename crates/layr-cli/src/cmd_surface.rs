@@ -714,6 +714,9 @@ pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32>
         let workspace = opts.memo_options.workspace.clone();
         let (command_str, notes) = (opts.command.join(" "), format!("auto-frozen on memo '{memo_name}' failure"));
         let rep = cmd_node::exec_memo_report(ctx, memo_name, opts.memo_options, opts.remote.clone(), lease_mode, opts.command)?;
+        if !ctx.json {
+            cmd_node::print_memo_report(&rep);
+        }
         let freeze = (rep.exit_code != 0 && opts.freeze_on_fail)
             .then(|| {
                 cmd_node::exec_debug_freeze(
@@ -738,11 +741,8 @@ pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32>
                 v["freeze"] = serde_json::to_value(fr)?;
             }
             ctx.emit_json(&v)?;
-        } else {
-            cmd_node::print_memo_report(&rep);
-            if let Some(fr) = freeze {
-                cmd_node::print_debug_freeze(&fr);
-            }
+        } else if let Some(fr) = freeze {
+            cmd_node::print_debug_freeze(&fr);
         }
         return Ok(rep.exit_code);
     }

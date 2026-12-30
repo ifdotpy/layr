@@ -351,6 +351,7 @@ fn cargo_skip_dir_drops_profile_incremental_and_keeps_custom_profiles_and_tools(
         "debug/incremental/s-1",
         "release/incremental/s-2",
         "x86_64-unknown-linux-musl/debug/incremental/s-3",
+        "build-dir-only/incremental/s-5",
         "incremental/deps",
         "incremental/incremental/s-4",
         "doc/incremental",
@@ -358,12 +359,18 @@ fn cargo_skip_dir_drops_profile_incremental_and_keeps_custom_profiles_and_tools(
     ] {
         fs::create_dir_all(target.join(d)).unwrap();
     }
-    for f in ["release/.cargo-lock", "x86_64-unknown-linux-musl/debug/.cargo-lock", "incremental/.cargo-lock"] {
+    for f in [
+        "release/.cargo-lock",
+        "x86_64-unknown-linux-musl/debug/.cargo-lock",
+        "build-dir-only/.cargo-build-lock",
+        "incremental/.cargo-lock",
+    ] {
         fs::write(target.join(f), b"").unwrap();
     }
     assert!(CargoAdapter.skip_dir(&target.join("debug/incremental")));
     assert!(CargoAdapter.skip_dir(&target.join("release/incremental")));
     assert!(CargoAdapter.skip_dir(&target.join("x86_64-unknown-linux-musl/debug/incremental")));
+    assert!(CargoAdapter.skip_dir(&target.join("build-dir-only/incremental")));
     assert!(CargoAdapter.skip_dir(&target.join("incremental/incremental")));
     assert!(!CargoAdapter.skip_dir(&target.join("incremental")));
     assert!(!CargoAdapter.skip_dir(&target.join("doc/incremental")));

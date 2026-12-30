@@ -1016,12 +1016,27 @@ pub fn cmd_clone(ctx: &CliCtx, source: String, project: String, lazy: bool, remo
     }
     pull_git_layers_into(&repo, layr_core::MAIN_LAYER, &mut rep)?;
     clone_guard.commit();
-    if let Some(main_line) = repo.get_line(layr_core::MAIN_LAYER)?
-        && main_line.layer_heads.contains_key(layr_core::MAIN_LAYER)
-    {
-        crate::cmd_collab::warm_line(&repo, &main_line, &[], None, false)?;
+    let (caches, cache_warning) = repo
+        .get_line(layr_core::MAIN_LAYER)?
+        .filter(|l| l.layer_heads.contains_key(layr_core::MAIN_LAYER))
+        .map(|l| crate::cmd_collab::warm_line_best_effort(&repo, &l))
+        .unwrap_or_default();
+    if ctx.json {
+        let mut v = serde_json::to_value(&rep)?;
+        if !caches.is_empty() {
+            v["caches"] = serde_json::to_value(&caches)?;
+        }
+        if let Some(w) = cache_warning {
+            v["cache_warning"] = serde_json::Value::String(w);
+        }
+        return ctx.emit_json(&v);
     }
-    emit_pull_git_layers_summary(ctx, &format!("Cloned '{project}' from '{rname}'"), &rep)
+    emit_pull_git_layers_summary(ctx, &format!("Cloned '{project}' from '{rname}'"), &rep)?;
+    crate::cmd_collab::print_caches(&caches);
+    if let Some(w) = cache_warning {
+        eprintln!("warning: cloned '{project}', but could not warm main caches: {w}");
+    }
+    Ok(())
 }
 
 pub fn cmd_host_start(

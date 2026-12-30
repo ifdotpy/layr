@@ -301,8 +301,12 @@ runs:
               "${LAYR_BIN}" new "${INPUT_PROJECT}" --from-git "${INPUT_WORKSPACE}"
             fi
             SNAP_ARGS=(-p "${INPUT_PROJECT}" --json snap --artifact "${ARTIFACT}" --format tree --workspace "${INPUT_WORKSPACE}")
-            SAVE_JSON="$("${LAYR_BIN}" "${SNAP_ARGS[@]}")"
+            rc=0
+            SAVE_JSON="$("${LAYR_BIN}" "${SNAP_ARGS[@]}")" || rc=$?
             echo "${SAVE_JSON}"
+            if [ "${rc}" -ne 0 ] && ! printf '%s\n' "${SAVE_JSON}" | grep -Eq '"saved"[[:space:]]*:[[:space:]]*\['; then
+              exit "${rc}"
+            fi
             if printf '%s\n' "${SAVE_JSON}" | grep -Eq '"tree"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]+"'; then
               PUSH_OK="false"
               if [ -n "${PEER_URL}" ]; then
