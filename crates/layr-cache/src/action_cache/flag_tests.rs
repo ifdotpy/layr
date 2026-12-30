@@ -63,6 +63,10 @@ impl Checkout {
     }
 
     fn parse(&self, args: &[String]) -> Result<ParsedCompile, String> {
+        self.parse_all(args).map_err(|v| v.join("; "))
+    }
+
+    fn parse_all(&self, args: &[String]) -> Result<ParsedCompile, Vec<String>> {
         parse_cacheable_compile(&self.repo.db, &args[0], &args[1..], &self.out("A"))
     }
 }
@@ -209,34 +213,52 @@ fn unknown_and_unsafe_flags_pass_through_with_the_first_flag() {
         (&["-fmodules"], "unsupported flag -fmodules"),
         (&["-fprofile-list=list.txt"], "unsupported flag -fprofile-list=list.txt"),
         (&["--warning-suppression-mappings=missing.txt"], "unreadable file in --warning-suppression-mappings="),
-        (&["-fno-ident", "-fnew-flag", "-fnewer-flag"], "unsupported flag -fnew-flag"),
+        (&["-fthinlto-index=a.thinlto.bc"], "unsupported flag -fthinlto-index=a.thinlto.bc"),
+        (&["-mllvm", "-pgo-cold-func-opt=bogus"], "unsupported flag -mllvm -pgo-cold-func-opt=bogus"),
     ];
     let gcc = command("g++", &["-no-canonical-prefixes"]);
     assert_eq!(checkout.parse(&gcc).err().as_deref(), Some("unsupported flag -no-canonical-prefixes"));
+    let gcc_lto = command("g++", &["-flto=thin"]);
+    assert_eq!(checkout.parse(&gcc_lto).err().as_deref(), Some("unsupported flag -flto=thin"));
     for (flags, reason) in cases {
         assert_eq!(checkout.parse(&command("clang++", flags)).err().as_deref(), Some(*reason), "{flags:?}");
     }
+    // Multiple unsupported flags in one compile are ALL reported while counting as 1 passthrough.
+    assert_eq!(
+        checkout.parse_all(&command("clang++", &["-fno-ident", "-fnew-flag", "-fnewer-flag"])).unwrap_err(),
+        vec!["unsupported flag -fnew-flag".to_string(), "unsupported flag -fnewer-flag".to_string()]
+    );
     let long = format!("-f{}", "x".repeat(300));
     assert!(checkout.parse(&command("clang++", &[&long])).unwrap_err().len() < 160);
 
-    // The reason reaches the lookup result and the stats file.
+    // The reasons reach the lookup result and the stats file (1 passthrough, both reasons recorded).
     let a = checkout.out("A");
-    assert_eq!(checkout.build(&a, &command("clang++", &["-fno-new-unknown-flag"])), Err(cases[0].1.into()));
+    assert_eq!(
+        checkout.build(&a, &command("clang++", &["-fno-new-unknown-flag", "-fsecond-unknown"])),
+        Err("unsupported flag -fno-new-unknown-flag; unsupported flag -fsecond-unknown".into())
+    );
     let mut no_c = command("clang++", &[]);
     no_c.retain(|arg| arg != "-c");
     assert_eq!(checkout.build(&a, &no_c), Err("no -c".into()));
     let stats = ActionCache::stats(&checkout.repo.db).unwrap();
     assert_eq!(stats.passthroughs, 2);
-    assert_eq!(stats.passthrough_reasons, BTreeMap::from([(cases[0].1.into(), 1), ("no -c".into(), 1)]));
+    assert_eq!(
+        stats.passthrough_reasons,
+        BTreeMap::from([
+            ("unsupported flag -fno-new-unknown-flag".into(), 1),
+            ("unsupported flag -fsecond-unknown".into(), 1),
+            ("no -c".into(), 1),
+        ])
+    );
 }
 
 #[test]
 fn passthrough_reasons_are_bounded() {
     let checkout = Checkout::new("bounded");
     for n in 0..MAX_PASSTHROUGH_REASONS + 5 {
-        bump_counter(&checkout.repo.db, CounterKind::Passthrough(&format!("unsupported flag -f{n}"))).unwrap();
+        bump_counter(&checkout.repo.db, CounterKind::Passthrough(&[format!("unsupported flag -f{n}")])).unwrap();
     }
-    bump_counter(&checkout.repo.db, CounterKind::Passthrough("unsupported flag -f0")).unwrap();
+    bump_counter(&checkout.repo.db, CounterKind::Passthrough(&["unsupported flag -f0".into()])).unwrap();
     let reasons = ActionCache::stats(&checkout.repo.db).unwrap().passthrough_reasons;
     assert_eq!(reasons.len(), MAX_PASSTHROUGH_REASONS + 1);
     assert_eq!(reasons["unsupported flag -f0"], 2);
@@ -1233,4 +1255,197 @@ fn sys_header_deps_uses_single_pass_preprocessor_with_identical_deps() {
     let _ = run_preprocessor(wrapper.to_str().unwrap(), &parsed, &ctx, false).unwrap();
     let invocations = fs::read_to_string(&count_file).unwrap().lines().count();
     assert_eq!(invocations, 1, "expected single -E pass with -Xclang -sys-header-deps, got {invocations}");
+}
+
+#[test]
+fn allow_flags_accepts_safe_custom_tokens_and_rejects_denied_hazards() {
+    let checkout = Checkout::new("allow-flags");
+    fs::write(
+        checkout.root.join("layr.toml"),
+        "[action_cache]\nallow_flags = [\"-fcustom-safe-opt\", \"-ftime-trace\", \"-ftime-report\", \"-fproc-stat-report\", \"-gsplit-dwarf\", \"-fprofile-generate\", \"-fthinlto-index=a.bc\", \"-Xclang\", \"-mllvm\"]\n",
+    ).unwrap();
+    let ok_cmd = command("clang++", &["-fcustom-safe-opt"]);
+    let parsed = checkout.parse(&ok_cmd).expect("custom safe flag must be accepted");
+    assert!(parsed.canonical_args.contains(&"-fcustom-safe-opt".to_string()));
+    assert!(parsed.preprocess_args.contains(&"-fcustom-safe-opt".to_string()));
+
+    // Every denied hazard flag must STILL pass through even when listed in `allow_flags`.
+    for hazard in ["-ftime-trace", "-ftime-report", "-fproc-stat-report", "-gsplit-dwarf", "-fprofile-generate", "-fthinlto-index=a.bc"] {
+        assert!(
+            checkout.parse(&command("clang++", &[hazard])).is_err(),
+            "denied hazard flag {hazard} must never be admitted by allow_flags"
+        );
+    }
+}
+
+#[test]
+fn corpora_directories_are_all_cacheable() {
+    let checkout = Checkout::new("corpora");
+    let corpora_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/action_cache/corpora");
+    let mut seen = 0usize;
+    for entry in fs::read_dir(&corpora_dir).expect("read corpora dir") {
+        let dir = entry.unwrap().path();
+        if !dir.is_dir() { continue; }
+        let args_path = dir.join("args.txt");
+        let raw = fs::read_to_string(&args_path).unwrap_or_else(|e| panic!("read {}: {e}", args_path.display()));
+        let args: Vec<String> = raw.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string).collect();
+        checkout.parse_all(&args).unwrap_or_else(|errs| panic!("corpus {} failed: {errs:?}", dir.display()));
+        seen += 1;
+    }
+    assert!(seen >= 2, "expected at least 2 corpora under {}", corpora_dir.display());
+}
+
+#[test]
+fn thinlto_and_pgo_cold_opt_cache_real_clang_bitcode() {
+    if !system_clang() {
+        assert!(std::env::var_os("CI").is_none(), "clang must be installed in CI");
+        return;
+    }
+    let checkout = Checkout::new("thinlto");
+    let a = checkout.out("A");
+    let b = checkout.out("B");
+    let args = command("clang++", &[
+        "-O2", "-flto=thin", "-fsplit-lto-unit", "-fwhole-program-vtables",
+        "-fvisibility=hidden", "-ffile-compilation-dir=.",
+        "-mllvm", "-pgo-cold-func-opt=minsize",
+    ]);
+    assert_eq!(checkout.build(&a, &args), Ok("miss"));
+    let obj_a = fs::read(a.join("obj/a.o")).unwrap();
+    assert_eq!(checkout.build(&b, &args), Ok("hit"));
+    assert_eq!(fs::read(b.join("obj/a.o")).unwrap(), obj_a, "ThinLTO bitcode must replay identically across dirs");
+}
+
+#[test]
+fn clang_triple_oracle_validates_flag_tables() {
+    if !system_clang() {
+        assert!(std::env::var_os("CI").is_none(), "clang must be installed in CI");
+        return;
+    }
+    // Flags that target another OS/arch or are Clang-fork-only (explicitly listed, never silently skipped).
+    const CROSS_OR_FORK_ONLY: &[&str] = &[
+        "-mmark-bti-property", "-moutline", "-mno-outline", "-m32",
+        "-fobjc-weak", "-fblocks", "-fobjc-arc", "-fobjc-arc-exceptions", "-fobjc-exceptions",
+        "-ObjC", "-ObjC++", "-fmodule-local-hints", "-fexperimental-relative-c++-abi-vtables",
+        "-fdiagnostics-show-inlining-chain", "-mmacos-version-min", "-mmacosx-version-min",
+        "-miphoneos-version-min", "-mios-version-min", "-mios-simulator-version-min",
+        "-mtargetos", "-mbranch-protection", "-fvisibility-global-new-delete",
+        "-falloc-token-mode", "-fno-lifetime-safety-inference",
+        // Prefix/search/macro flags whose syntax needs a path or macro payload, tested individually in flag_tests.
+        "-D", "-U", "-I", "-F", "-iframework", "-isystem", "-iquote", "-idirafter",
+        "-std=", "-stdlib=", "--target=", "--sysroot=", "-fvisibility=",
+        "-fdebug-prefix-map=", "-ffile-prefix-map=", "-fmacro-prefix-map=", "-gdwarf-",
+        "-nostdinc", "-nostdinc++", "-fsanitize-ignore-for-ubsan-feature",
+        "-enable-ext-tsp-block-placement", "-split-threshold-for-reg-with-hint",
+    ];
+    // Flags that require `-flto=thin` + `-fvisibility=hidden` to be accepted by Clang.
+    const NEEDS_LTO: &[&str] = &[
+        "-fsplit-lto-unit", "-fwhole-program-vtables", "-fforce-emit-vtables", "-fvirtual-function-elimination",
+    ];
+    const SIDECAR_CC1_MARKERS: &[&str] = &[
+        "-ftime-trace=", "-opt-record-file", "-stack-usage-file", "-split-dwarf-file",
+        "-fprofile-instrument=", "-fcoverage-mapping",
+    ];
+
+    let skip_for_host = |name: &str| -> bool {
+        if CROSS_OR_FORK_ONLY.contains(&name) { return true; }
+        if cfg!(target_arch = "x86_64") && name == "-mcpu" { return true; }
+        if cfg!(target_arch = "aarch64") && (name == "-march" || name == "-mcmodel" || name == "-mprefer-vector-width"
+            || name.starts_with("-mmmx") || name.starts_with("-msse") || name.starts_with("-mavx")
+            || matches!(name, "-mfma" | "-mf16c" | "-mbmi" | "-mbmi2" | "-mpopcnt" | "-maes" | "-mpclmul" | "-msha" | "-mgfni" | "-mamx-int8" | "-mamx-tile" | "-mamx-fp16"))
+        {
+            return true;
+        }
+        false
+    };
+    let sample_for = |shape: flags::Shape, name: &str| -> Vec<String> {
+        match shape {
+            flags::Shape::Exact => vec![name.to_string()],
+            flags::Shape::Toggle => vec![name.to_string()],
+            flags::Shape::Prefix => vec![],
+            flags::Shape::OneOf(vals) => vec![format!("{name}={}", vals[0])],
+            flags::Shape::Each(_, sets) => vec![format!("{name}={}", sets[0][0])],
+            flags::Shape::Eq(_) => match name {
+                "-march" => vec![format!("{name}=x86-64")],
+                "-mcpu" | "-mtune" => vec![format!("{name}=generic")],
+                "-ferror-limit" | "-mprefer-vector-width" => vec![format!("{name}=128")],
+                "-machine-outliner-reruns" | "-instcombine-lower-dbg-declare" => vec![format!("{name}=0")],
+                "--system-header-prefix" | "--no-system-header-prefix" => vec![format!("{name}=sys/")],
+                "-fmodule-name" => vec![format!("{name}=//test:mod")],
+                "-fcrash-diagnostics-dir" => vec![format!("{name}=/tmp")],
+                _ => vec![],
+            },
+        }
+    };
+
+    let mut cases: Vec<Vec<String>> = Vec::new();
+    for &(shape, names) in flags::DRIVER.iter().chain(flags::DRIVER_CLANG.iter()) {
+        for &name in names {
+            if skip_for_host(name) { continue; }
+            for tok in sample_for(shape, name) {
+                if tok == "-gsimple-template-names=simple" { continue; }
+                if NEEDS_LTO.contains(&name) {
+                    let lto = if name == "-fvirtual-function-elimination" { "-flto=full" } else { "-flto=thin" };
+                    cases.push(vec![lto.into(), "-fvisibility=hidden".into(), tok]);
+                } else {
+                    cases.push(vec![tok]);
+                }
+            }
+        }
+    }
+    for &(shape, names) in flags::MLLVM {
+        for &name in names {
+            if skip_for_host(name) { continue; }
+            for tok in sample_for(shape, name) { cases.push(vec!["-mllvm".into(), tok]); }
+        }
+    }
+    for &(shape, names) in flags::XCLANG {
+        for &name in names {
+            if skip_for_host(name) { continue; }
+            for tok in sample_for(shape, name) { cases.push(vec!["-Xclang".into(), tok]); }
+        }
+    }
+    assert!(cases.len() >= 60, "oracle must exercise the majority of flag rows, got {}", cases.len());
+
+    let root = std::env::temp_dir().join(format!("layr-flag-oracle-{}", rand::random::<u64>()));
+    let (d1, d2) = (root.join("dir_alpha"), root.join("dir_beta"));
+    fs::create_dir_all(&d1).unwrap();
+    fs::create_dir_all(&d2).unwrap();
+    let src = "int oracle_fn(int x) { return x + 1; }\n";
+    fs::write(d1.join("a.c"), src).unwrap();
+    fs::write(d2.join("a.c"), src).unwrap();
+
+    for extra in &cases {
+        // 1. `-###` oracle: exactly 1 `-cc1` job and zero sidecar output markers.
+        let cc1 = Command::new("clang").current_dir(&d1)
+            .args(["-###", "-c", "a.c", "-o", "a.o", "-ffile-compilation-dir=."]).args(extra)
+            .output().unwrap();
+        let cc1_stderr = String::from_utf8_lossy(&cc1.stderr);
+        assert!(cc1.status.success(), "clang -### failed for {extra:?}: {cc1_stderr}");
+        let cc1_jobs = cc1_stderr.lines().filter(|l| l.contains("\"-cc1\"")).count();
+        assert_eq!(cc1_jobs, 1, "expected 1 -cc1 job for {extra:?}, got {cc1_jobs}:\n{cc1_stderr}");
+        for marker in SIDECAR_CC1_MARKERS {
+            assert!(!cc1_stderr.contains(marker), "flag {extra:?} emitted sidecar marker {marker}");
+        }
+
+        // 2 & 3. Compile in two directories: empty stdout/stderr, ONLY {a.c, a.o} in dir, identical bytes!
+        for dir in [&d1, &d2] {
+            let _ = fs::remove_file(dir.join("a.o"));
+            let out = Command::new("clang").current_dir(dir)
+                .args(["-c", "a.c", "-o", "a.o", "-ffile-compilation-dir=.", "-w"]).args(extra)
+                .output().unwrap();
+            assert!(out.status.success(), "clang compile failed for {extra:?}: {}", String::from_utf8_lossy(&out.stderr));
+            assert!(out.stdout.is_empty(), "flag {extra:?} wrote unexpected stdout: {}", String::from_utf8_lossy(&out.stdout));
+            assert!(out.stderr.is_empty(), "flag {extra:?} wrote unexpected stderr: {}", String::from_utf8_lossy(&out.stderr));
+            let mut entries: Vec<String> = fs::read_dir(dir).unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            entries.sort();
+            assert_eq!(entries, vec!["a.c", "a.o"], "flag {extra:?} wrote extra sidecar files: {entries:?}");
+        }
+        assert_eq!(
+            fs::read(d1.join("a.o")).unwrap(),
+            fs::read(d2.join("a.o")).unwrap(),
+            "flag {extra:?} produced directory-dependent object bytes"
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
 }

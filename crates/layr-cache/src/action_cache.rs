@@ -19,6 +19,7 @@
 //!   or non-deterministic `__DATE__`/`__TIME__`/`__TIMESTAMP__` macro usage.
 
 mod clang;
+mod flags;
 pub mod seed;
 use crate::cache_common::{
     for_each_makefile_prereq, is_native_executable_binary, lookup_action_oid, read_json_file,
@@ -247,9 +248,9 @@ pub enum ActionLookupOutcome {
     Passthrough { reason: String },
 }
 
-fn passthrough(db: &ProjectDb, reason: String) -> Result<ActionLookupOutcome> {
-    let _ = bump_counter(db, CounterKind::Passthrough(&reason));
-    Ok(ActionLookupOutcome::Passthrough { reason })
+fn passthrough(db: &ProjectDb, reasons: Vec<String>) -> Result<ActionLookupOutcome> {
+    let _ = bump_counter(db, CounterKind::Passthrough(&reasons));
+    Ok(ActionLookupOutcome::Passthrough { reason: reasons.join("; ") })
 }
 
 /// Optional C/C++ compiler action cache backed by `ObjectPool` + `meta.sqlite` `action_cache`.
@@ -304,18 +305,18 @@ impl ActionCache {
 
         let parsed = match parse_cacheable_compile(db, compiler, compiler_args, &ctx.cwd) {
             Ok(parsed) => parsed,
-            Err(reason) => return passthrough(db, reason),
+            Err(reasons) => return passthrough(db, reasons),
         };
 
         let abs_input = resolve_under(&ctx.cwd, &parsed.input_file);
         let raw_source = fs::read(&abs_input)
             .with_context(|| format!("read input source {}", abs_input.display()))?;
         if contains_time_macro(&raw_source) {
-            return passthrough(db, "source uses __DATE__, __TIME__ or __TIMESTAMP__".into());
+            return passthrough(db, vec!["source uses __DATE__, __TIME__ or __TIMESTAMP__".into()]);
         }
 
         let Some(version) = compiler_version_fingerprint(db, compiler, &ctx.cwd, &ctx.env) else {
-            return passthrough(db, "compiler --version failed".into());
+            return passthrough(db, vec!["compiler --version failed".into()]);
         };
 
         // argv[0] selects the language and ABI even when clang and clang++
@@ -334,10 +335,10 @@ impl ActionCache {
         let eligible = direct && !has_include_probe(&raw_source, frameworks);
         // Keep the preprocessed key identical for response files and plain argv.
         let Some(pp) = run_preprocessor(compiler, &parsed, ctx, frameworks) else {
-            return passthrough(db, "preprocessor failed".into());
+            return passthrough(db, vec!["preprocessor failed".into()]);
         };
         let Some(key) = compute_action_key(&version, &parsed, &pp, &source_hash, ctx) else {
-            return passthrough(db, "dependency list unreadable".into());
+            return passthrough(db, vec!["dependency list unreadable".into()]);
         };
         let dep_file = parsed.dep_file.clone();
         let prepared = PreparedCompileMiss::new(parsed, pp, ctx, key.clone(), direct_key, eligible);
@@ -559,64 +560,6 @@ fn flag_takes_separate_arg(flag: &str) -> bool {
     )
 }
 
-// Positive/negative `-f<X>` / `-fno-<X>` codegen and diagnostic toggles.
-// The last flag wins in the compiler, so the key keeps every flag in command order.
-const TOGGLE_F_FLAGS: &[&str] = &[
-    "PIC", "pic", "PIE", "pie", "exceptions", "rtti", "function-sections", "data-sections",
-    "unique-section-names", "addrsig", "omit-frame-pointer", "visibility-inlines-hidden",
-    "strict-aliasing", "common", "color-diagnostics", "math-errno", "signed-zeros",
-    "unwind-tables", "asynchronous-unwind-tables", "record-command-line", "record-gcc-switches",
-    "delete-null-pointer-checks", "strict-overflow", "ident", "stack-protector",
-    "merge-all-constants", "lifetime-dse", "complete-member-pointers",
-    "diagnostics-show-inlining-chain", "tree-vectorize", "vectorize", "slp-vectorize",
-    "objc-weak", "blocks", "objc-arc", "objc-arc-exceptions",
-    "module-local-hints", "sized-deallocation", "align-functions", "objc-exceptions",
-    "short-enums", "parse-all-comments", "experimental-relative-c++-abi-vtables",
-];
-
-// A hit can reproduce one object and its optional dependency file. Keep the
-// supported flag set explicit: new compiler modes can write other files or
-// skip writing the object altogether (e.g. split DWARF or syntax checks).
-fn object_only_flag(arg: &str) -> bool {
-    matches!(arg,
-        "-g" | "-g0" | "-g1" | "-g2" | "-g3" | "-gline-tables-only" | "-ggdb"
-        | "-grecord-command-line" | "-gno-record-command-line" | "-grecord-gcc-switches" | "-gno-record-gcc-switches"
-        | "-gsimple-template-names" | "-gno-simple-template-names"
-        | "-gsimple-template-names=simple" | "-gsimple-template-names=mangled"
-        | "-O" | "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Oz" | "-Og" | "-Ofast"
-        | "-fstack-protector-strong" | "-fstack-protector-all" | "-moutline" | "-mno-outline"
-        | "-mmark-bti-property"
-        | "-pthread" | "-pipe" | "-pedantic" | "-pedantic-errors" | "-w"
-        | "-nostdinc" | "-nostdinc++" | "-m32" | "-m64"
-        | "-Wall" | "-Wextra" | "-Wpedantic" | "-Werror"
-    )
-        || arg.strip_prefix("-fno-").or_else(|| arg.strip_prefix("-f"))
-            .is_some_and(|name| TOGGLE_F_FLAGS.contains(&name))
-        || ["-D", "-U", "-I", "-F", "-iframework", "-isystem", "-iquote", "-idirafter", "-std=", "-stdlib=",
-            "--target=", "--sysroot=", "-fvisibility=",
-            "-fdebug-prefix-map=", "-ffile-prefix-map=", "-fmacro-prefix-map=", "-gdwarf-"]
-            .iter().any(|prefix| arg.starts_with(prefix))
-        || x86_isa_flag(arg)
-        || warning_flag(arg)
-        || object_only_value_flag(arg)
-}
-
-// Explicit deterministic x86 SIMD/ISA toggles (positive `-m<feat>` and negative `-mno-<feat>`).
-// Every flag is kept in both the cache key and the `-E` command so target macros (`__AVX2__`,
-// `__SSE4_1__`, etc.) match the compiled object.
-const X86_ISA_FEATURES: &[&str] = &[
-    "mmx", "sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2",
-    "avx", "avx2", "fma", "f16c", "bmi", "bmi2", "popcnt", "aes", "pclmul", "sha",
-    "avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl", "avx512vnni", "avx512vbmi",
-    "avx512fp16", "avx512bf16", "avxvnni", "avxvnniint8", "gfni", "amx-int8", "amx-tile", "amx-fp16",
-];
-
-fn x86_isa_flag(arg: &str) -> bool {
-    arg.strip_prefix("-mno-")
-        .or_else(|| arg.strip_prefix("-m"))
-        .is_some_and(|feat| X86_ISA_FEATURES.contains(&feat))
-}
-
 // Deterministic integrated-assembler flags that only alter relocation encoding or debug compilation dir.
 fn assembler_flag(arg: &str) -> Option<bool> {
     let rest = arg.strip_prefix("-Wa,")?;
@@ -634,97 +577,6 @@ fn assembler_flag(arg: &str) -> Option<bool> {
         }
     }
     Some(has_comp_dir)
-}
-
-// `-Wa,`, `-Wl,` and `-Wp,` pass options to other tools and always contain a
-// comma. Other `-W` options only change diagnostics, and errors are never stored.
-fn warning_flag(arg: &str) -> bool {
-    arg.strip_prefix("-W").is_some_and(|name| {
-        !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=' | b'+' | b'#' | b'.'))
-    })
-}
-
-// UBSan checks change only code generation. A default ignorelist they load
-// (`ubsan_ignorelist.txt`) is in the full `-M` dependency list, which the key
-// always uses, even when the caller asks for `-MMD`.
-const UBSAN_CHECKS: &[&str] = &[
-    "undefined", "integer", "bounds", "nullability", "alignment", "array-bounds", "bool", "builtin",
-    "enum", "float-cast-overflow", "float-divide-by-zero", "implicit-conversion",
-    "implicit-integer-truncation", "implicit-integer-sign-change", "integer-divide-by-zero",
-    "local-bounds", "nonnull-attribute", "null", "nullability-arg", "nullability-assign",
-    "nullability-return", "object-size", "pointer-overflow", "return", "returns-nonnull-attribute",
-    "shift", "shift-base", "shift-exponent", "signed-integer-overflow", "unreachable",
-    "unsigned-integer-overflow", "unsigned-shift-base", "vla-bound",
-];
-
-fn object_only_value_flag(arg: &str) -> bool {
-    let Some((flag, value)) = arg.split_once('=') else { return false };
-    match flag {
-        "-ffp-contract" => matches!(value, "on" | "off" | "fast" | "fast-honor-pragmas"),
-        "-ftrivial-auto-var-init" => matches!(value, "uninitialized" | "pattern" | "zero"),
-        "-mmacos-version-min" | "-mmacosx-version-min"
-        | "-miphoneos-version-min" | "-mios-version-min" | "-mios-simulator-version-min" => {
-            !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        }
-        "-mtargetos" => !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')),
-        "-fsanitize" | "-fsanitize-trap" | "-fsanitize-ignore-for-ubsan-feature" => {
-            value.split(',').all(|check| check == "alloc-token" || UBSAN_CHECKS.contains(&check))
-        }
-        "-fno-sanitize" => {
-            value.split(',').all(|check| matches!(check, "alloc-token" | "function") || UBSAN_CHECKS.contains(&check))
-        }
-        "-fvisibility-global-new-delete" => matches!(value, "default" | "protected" | "hidden" | "force-hidden"),
-        "-ferror-limit" => !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),
-        "-mbranch-protection" => {
-            matches!(value, "none" | "standard")
-                || (!value.is_empty() && value.split('+').all(|t| matches!(t, "bti" | "pac-ret" | "leaf" | "b-key" | "pc" | "gcs")))
-        }
-        "-mprefer-vector-width" => value == "none" || (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())),
-        "-mcmodel" => matches!(value, "tiny" | "small" | "kernel" | "medium" | "large"),
-        "--system-header-prefix" | "--no-system-header-prefix" => !value.is_empty(),
-        // Explicit CPU targets are deterministic; `native` (and `native+...`) depends on host CPU.
-        "-march" | "-mcpu" | "-mtune" => {
-            let base = value.split('+').next().unwrap_or("");
-            !base.is_empty() && !base.eq_ignore_ascii_case("native")
-        }
-        // Names the module that the source belongs to. Without -fmodules or a
-        // module map flag (neither is accepted), Clang reads no module maps.
-        "-fmodule-name" => !value.is_empty(),
-        // Used only when the compiler crashes, and a failed compile is never stored.
-        "-fcrash-diagnostics-dir" => !value.is_empty(),
-        _ => false,
-    }
-}
-
-// `-mllvm` takes one LLVM option as the next argument. Accept only options that
-// tune code generation. Others can write files or print pass output.
-fn mllvm_option(value: &str) -> bool {
-    if let Some(v) = value.strip_prefix("-enable-ext-tsp-block-placement=") {
-        return matches!(v, "0" | "1" | "true" | "false");
-    }
-    if let Some(v) = value.strip_prefix("-machine-outliner-reruns=") {
-        return !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
-    }
-    [
-        "-instcombine-lower-dbg-declare=",
-        "-split-threshold-for-reg-with-hint=",
-    ]
-    .iter()
-    .any(|prefix| {
-        value.strip_prefix(prefix).is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric()))
-    })
-}
-
-// Front-end options accepted after -Xclang (or -Xclang=<val>). -sys-header-deps adds system
-// headers to the -MMD depfile and does not change the object. Built-in plugins
-// declared read-only in `[action_cache] clang_plugins` in `layr.toml` are
-// accepted without `-load`; any plugin argument naming a regular file is
-// content-hashed into the key.
-fn xclang_option(value: &str) -> bool {
-    matches!(value, "-sys-header-deps" | "-fno-cxx-modules" | "-fno-lifetime-safety-inference")
-        || value
-            .strip_prefix("-falloc-token-mode=")
-            .is_some_and(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 fn xclang_target_feature(value: &str) -> bool {
@@ -825,13 +677,19 @@ fn parse_cacheable_compile(
     compiler: &str,
     args: &[String],
     cwd: &Path,
-) -> Result<ParsedCompile, String> {
+) -> Result<ParsedCompile, Vec<String>> {
     if !is_supported_cc_binary(compiler) {
-        return Err("not a C/C++ compiler driver".into());
+        return Err(vec!["not a C/C++ compiler driver".into()]);
     }
 
-    let (args, response_files) = ResponseFiles::expand(args, cwd).ok_or("unsupported response file")?;
-    let value = |i: usize| args.get(i + 1).ok_or_else(|| format!("flag {} without a value", args[i]));
+    let (args, response_files) = ResponseFiles::expand(args, cwd)
+        .ok_or_else(|| vec!["unsupported response file".into()])?;
+    let is_clang = is_clang_driver(compiler);
+    let mut obstacles: Vec<String> = Vec::new();
+    let mut push_obstacle = |reason: String| {
+        if !obstacles.contains(&reason) { obstacles.push(reason); }
+    };
+    let mut saw_unknown = false;
     let mut has_c = false;
     let mut explicit_compilation_dir = false;
     let mut has_sys_header_deps = false;
@@ -847,7 +705,7 @@ fn parse_cacheable_compile(
     let mut preprocess_args: Vec<String> = Vec::new();
     let mut content_paths: Vec<String> = Vec::new();
     let mut plugin_args: Vec<(String, String, Vec<(usize, String)>)> = Vec::new();
-    let mut clang_plugins: Option<Vec<String>> = None;
+    let mut ac_cfg = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -855,11 +713,14 @@ fn parse_cacheable_compile(
         let content = file_flag(CONTENT_FLAGS, a);
         if let Some((prefix, raw_path)) = content.or_else(|| file_flag(PROFILE_FLAGS, a)) {
             let abs = resolve_under(cwd, Path::new(raw_path));
-            let digest = profile_input_digest(db, &abs).ok_or_else(|| format!("unreadable file in {prefix}"))?;
-            canonical_args.push(format!("{prefix}blake3:{digest}"));
-            if content.is_some() {
-                preprocess_args.push(a.clone());
-                content_paths.push(a.clone());
+            if let Some(digest) = profile_input_digest(db, &abs) {
+                canonical_args.push(format!("{prefix}blake3:{digest}"));
+                if content.is_some() {
+                    preprocess_args.push(a.clone());
+                    content_paths.push(a.clone());
+                }
+            } else {
+                push_obstacle(format!("unreadable file in {prefix}"));
             }
             i += 1;
             continue;
@@ -872,10 +733,14 @@ fn parse_cacheable_compile(
         if (output_spelling.is_some() && a.starts_with("-o"))
             || (dep_file.is_some() && a.starts_with("-MF"))
         {
-            return Err("repeated -o or -MF".into());
+            return Err(vec!["repeated -o or -MF".into()]);
         }
         if let Some((flag, rest)) = ["-o", "-MF", "-MT", "-MQ"].into_iter().find_map(|f| a.strip_prefix(f).map(|r| (f, r))) {
-            let val = if rest.is_empty() { let v = value(i)?; i += 1; v.as_str() } else { rest };
+            let val = if rest.is_empty() {
+                let Some(v) = args.get(i + 1) else { return Err(vec![format!("flag {a} without a value")]); };
+                i += 1;
+                v.as_str()
+            } else { rest };
             match flag {
                 "-o" => output_spelling = Some(val.to_string()),
                 "-MF" => dep_file = Some(PathBuf::from(val)),
@@ -886,7 +751,7 @@ fn parse_cacheable_compile(
         }
         if matches!(a.as_str(), "-MD" | "-MMD" | "-MP") {
             if a != "-MP" && std::mem::replace(&mut has_md, true) {
-                return Err("repeated -MD or -MMD".into());
+                return Err(vec!["repeated -MD or -MMD".into()]);
             }
             dep_flags.push(a.clone());
             i += 1;
@@ -894,60 +759,79 @@ fn parse_cacheable_compile(
         }
 
         if a.starts_with("-M") {
-            return Err(unsupported(a)); // Unsupported dependency output mode.
+            saw_unknown = true;
+            push_obstacle(unsupported(a));
+            i += 1;
+            continue;
         }
         // The rest stays in place, `step` arguments at a time, in both the key and the -E command.
-        let step = if matches!(a.as_str(), "-no-canonical-prefixes" | "-ObjC" | "-ObjC++") {
-            // Clang-only driver flags:
-            // - `-no-canonical-prefixes`: Clang runs itself as -cc1 and lists resource headers in the
-            //   depfile; GCC finds cc1 and as relative to its own spelling.
-            // - `-ObjC` / `-ObjC++`: Clang deterministic language toggles equivalent to
-            //   `-x objective-c` / `-x objective-c++`.
-            if !is_clang_driver(compiler) { return Err(unsupported(a)); }
-            1
-        } else if a == "-mllvm" {
-            let next = value(i)?;
-            if !mllvm_option(next) { return Err(unsupported(&format!("-mllvm {next}"))); }
+        let step = if a == "-mllvm" {
+            let Some(next) = args.get(i + 1) else { return Err(vec![format!("flag {a} without a value")]); };
+            if !flags::mllvm(next) {
+                push_obstacle(unsupported(&format!("-mllvm {next}")));
+                i += 2;
+                continue;
+            }
             2
         } else if a == "-Xclang" || a.starts_with("-Xclang=") {
-            // -Xclang passes the next argument to the compiler front end, which can
-            // load plugins or write other files. Accept only known front-end options,
-            // and name any other argument in the reason.
             let Some((next, step)) = xclang_next(&args, i) else {
-                return Err(if a == "-Xclang" { format!("flag {a} without a value") } else { unsupported(a) });
+                return Err(vec![if a == "-Xclang" { format!("flag {a} without a value") } else { unsupported(a) }]);
             };
-            if xclang_option(next) {
+            if flags::xclang(next) {
                 if next == "-sys-header-deps" { has_sys_header_deps = true; }
                 step
             } else if next == "-target-feature" {
                 let Some((feat, step2)) = xclang_next(&args, i + step) else {
-                    return Err(unsupported(&format!("-Xclang {next}")));
+                    push_obstacle(unsupported(&format!("-Xclang {next}")));
+                    i += step;
+                    continue;
                 };
                 if !xclang_target_feature(feat) {
-                    return Err(unsupported(&format!("-Xclang {next} -Xclang {feat}")));
+                    push_obstacle(unsupported(&format!("-Xclang {next} -Xclang {feat}")));
+                    i += step + step2;
+                    continue;
                 }
                 step + step2
             } else if next == "-add-plugin" || next.starts_with("-plugin-arg-") {
-                let plugins = clang_plugins.get_or_insert_with(|| {
+                let cfg = ac_cfg.get_or_insert_with(|| {
                     db.path().parent()
-                        .map(|p| layr_core::RepoConfig::load_action_cache(p, cwd).clang_plugins)
+                        .map(|p| layr_core::RepoConfig::load_action_cache(p, cwd))
                         .unwrap_or_default()
                 });
-                i += parse_xclang_plugin(db, compiler, &args, i, next, step, cwd, plugins, &mut plugin_args)?;
+                match parse_xclang_plugin(db, compiler, &args, i, next, step, cwd, &cfg.clang_plugins, &mut plugin_args) {
+                    Ok(consumed) => i += consumed,
+                    Err(reason) => {
+                        push_obstacle(reason);
+                        let extra = is_clang.then(|| xclang_next(&args, i + step)).flatten().map_or(0, |(_, s)| s);
+                        i += step + extra;
+                    }
+                }
                 continue;
             } else {
-                return Err(if step == 1 { unsupported(a) } else { unsupported(&format!("-Xclang {next}")) });
+                push_obstacle(if step == 1 { unsupported(a) } else { unsupported(&format!("-Xclang {next}")) });
+                i += step;
+                continue;
             }
         } else if let Some(lang) = a.strip_prefix("-x").filter(|lang| !lang.is_empty()) {
-            if !supported_language(lang) { return Err(unsupported(a)); }
+            if !supported_language(lang) {
+                push_obstacle(unsupported(a));
+                i += 1;
+                continue;
+            }
             1
         } else if flag_takes_separate_arg(a) {
-            let next = value(i)?;
-            if a == "-x" && !supported_language(next) { return Err(unsupported(&format!("-x {next}"))); }
+            let Some(next) = args.get(i + 1) else { return Err(vec![format!("flag {a} without a value")]); };
+            if a == "-x" && !supported_language(next) {
+                push_obstacle(unsupported(&format!("-x {next}")));
+                i += 2;
+                continue;
+            }
             2
         } else if !a.starts_with('-') {
             // A language switch such as -x only affects subsequent inputs, so the source keeps its position.
-            if input_file.replace(PathBuf::from(a)).is_some() { return Err("more than one input file".into()); }
+            if input_file.replace(PathBuf::from(a)).is_some() && !saw_unknown {
+                return Err(vec!["more than one input file".into()]);
+            }
             1
         } else if let Some(("-fdebug-compilation-dir" | "-ffile-compilation-dir", dir)) = a.split_once('=') {
             explicit_compilation_dir = !dir.is_empty();
@@ -962,9 +846,7 @@ fn parse_cacheable_compile(
             canonical_args.push(a.clone());
             i += 1;
             continue;
-        } else if !object_only_flag(a) {
-            return Err(unsupported(a));
-        } else {
+        } else if flags::driver(a, is_clang) {
             match a.as_str() {
                 "-grecord-command-line" | "-grecord-gcc-switches" => g_record = true,
                 "-gno-record-command-line" | "-gno-record-gcc-switches" => g_record = false,
@@ -973,32 +855,47 @@ fn parse_cacheable_compile(
                 _ => {}
             }
             1
+        } else {
+            let cfg = ac_cfg.get_or_insert_with(|| {
+                db.path().parent()
+                    .map(|p| layr_core::RepoConfig::load_action_cache(p, cwd))
+                    .unwrap_or_default()
+            });
+            if flags::user_allowed(a, &cfg.allow_flags) {
+                1
+            } else {
+                saw_unknown = true;
+                push_obstacle(unsupported(a));
+                i += 1;
+                continue;
+            }
         };
         canonical_args.extend_from_slice(&args[i..i + step]);
         preprocess_args.extend_from_slice(&args[i..i + step]);
         i += step;
     }
 
-    if !has_c { return Err("no -c".into()); }
-    let input_file = input_file.ok_or("no input file")?;
+    if !obstacles.is_empty() { return Err(obstacles); }
+    if !has_c { return Err(vec!["no -c".into()]); }
+    let input_file = input_file.ok_or_else(|| vec!["no input file".into()])?;
     if !is_c_cpp_source(&input_file) {
         let ext = input_file.extension().map(|e| e.to_string_lossy()).unwrap_or_default();
-        return Err(format!("input is not a C/C++ source (.{ext})"));
+        return Err(vec![format!("input is not a C/C++ source (.{ext})")]);
     }
     if !resolve_under(cwd, &input_file).is_file() {
-        return Err("input file not found".into());
+        return Err(vec!["input file not found".into()]);
     }
-    let output_spelling = output_spelling.ok_or("no -o")?;
+    let output_spelling = output_spelling.ok_or_else(|| vec!["no -o".into()])?;
     let output_file = PathBuf::from(&output_spelling);
     if !has_md && (dep_file.is_some() || !dep_flags.is_empty() || !dep_target_flags.is_empty()) {
-        return Err("dependency flags without -MD or -MMD".into());
+        return Err(vec!["dependency flags without -MD or -MMD".into()]);
     }
     if output_file == Path::new("-") || dep_file.as_deref() == Some(Path::new("-")) {
-        return Err("output to stdout".into());
+        return Err(vec!["output to stdout".into()]);
     }
     if has_md { dep_file.get_or_insert_with(|| output_file.with_extension("d")); }
     if dep_file.as_ref().is_some_and(|p| resolve_under(cwd, p) == resolve_under(cwd, &output_file)) {
-        return Err("depfile is the object file".into());
+        return Err(vec!["depfile is the object file".into()]);
     }
 
     Ok(ParsedCompile {
@@ -1011,7 +908,7 @@ fn parse_cacheable_compile(
         dep_flags,
         dep_target_flags,
         explicit_compilation_dir,
-        is_clang: is_clang_driver(compiler),
+        is_clang,
         has_sys_header_deps,
         direct_allowed,
         content_paths,
@@ -1565,7 +1462,7 @@ enum CounterKind<'a> {
     Hit { direct: bool, remote: Option<&'a RemoteActionErrors> },
     RemoteError(&'a RemoteActionErrors),
     Miss,
-    Passthrough(&'a str),
+    Passthrough(&'a [String]),
 }
 
 fn apply_remote_errors(c: &mut PersistedCounters, errors: &RemoteActionErrors) {
@@ -1595,12 +1492,14 @@ fn bump_counter(db: &ProjectDb, kind: CounterKind<'_>) -> Result<()> {
         }
         CounterKind::RemoteError(errors) => apply_remote_errors(c, errors),
         CounterKind::Miss => c.misses += 1,
-        CounterKind::Passthrough(reason) => {
+        CounterKind::Passthrough(reasons) => {
             c.passthroughs += 1;
-            let key = if c.passthrough_reasons.contains_key(reason) || c.passthrough_reasons.len() < MAX_PASSTHROUGH_REASONS {
-                reason
-            } else { OTHER_PASSTHROUGH_REASON };
-            *c.passthrough_reasons.entry(key.to_string()).or_default() += 1;
+            for reason in reasons {
+                let key = if c.passthrough_reasons.contains_key(reason.as_str()) || c.passthrough_reasons.len() < MAX_PASSTHROUGH_REASONS {
+                    reason.as_str()
+                } else { OTHER_PASSTHROUGH_REASON };
+                *c.passthrough_reasons.entry(key.to_string()).or_default() += 1;
+            }
         }
     })
 }

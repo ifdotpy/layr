@@ -408,7 +408,7 @@ fn seed_one(
     }
     let parsed = match parse_cacheable_compile(db, compiler, compiler_args, cwd) {
         Ok(p) => p,
-        Err(reason) => return EntryOutcome::SkippedPassthrough(reason),
+        Err(reasons) => return EntryOutcome::SkippedPassthrough(reasons.join("; ")),
     };
     let Some(obj_mtime) = check_object_fresh(cwd, &parsed, ninja_deps) else { return EntryOutcome::SkippedStale };
     let Ok(raw_source) = fs::read(resolve_under(cwd, &parsed.input_file)) else { return EntryOutcome::SkippedStale };
