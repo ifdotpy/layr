@@ -26,7 +26,7 @@ use crate::cache_common::{
     resolve_under, run_passthrough, touch_action_keys,
     upsert_action_row, write_json_file, write_output_file_atomic, ResponseFiles,
 };
-use crate::digest_cache::{hash_file_blake3, hash_file_blake3_cached};
+use crate::digest_cache::hash_file_blake3_cached;
 use layr_objects::fsutil::FileStatKey;
 use anyhow::{anyhow, bail, Context, Result};
 use layr_core::{now_unix, ProjectDb};
@@ -38,7 +38,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
 
 const ARTIFACT_MAGIC: &[u8; 4] = b"LCC2";
 const STATS_FILE_NAME: &str = "action_cache_stats.json";
@@ -123,7 +122,7 @@ pub struct ActionCacheStats {
     pub stored_bytes: u64,
 }
 
-fn env_flag(name: &str) -> bool {
+pub fn env_flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
@@ -1283,20 +1282,12 @@ fn lookup_or_fetch_artifact(
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct CachedCompilerDigest {
-    len: u64,
-    mtime_secs: u64,
-    mtime_nanos: u32,
-    blake3: String,
-    #[serde(default)]
-    version_output: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct CachedProfileDigest {
+struct CachedFileDigest {
     #[serde(flatten)]
     key: FileStatKey,
     blake3: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version_output: Option<String>,
 }
 
 /// Racy-safe BLAKE3 digest for large read-only PGO profile files (`.profdata`, `.afdo`, etc.).
@@ -1338,7 +1329,7 @@ fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
     let cache_path = db.path().with_file_name(PROFILE_DIGESTS_FILE_NAME);
     let path_key = canon.to_string_lossy().to_string();
     if safe_to_cache {
-        let map: BTreeMap<String, CachedProfileDigest> = read_json_file(&cache_path);
+        let map: BTreeMap<String, CachedFileDigest> = read_json_file(&cache_path);
         if let Some(entry) = map.get(&path_key) && entry.key == stat_key {
             remember(canon, &entry.blake3);
             return Some(entry.blake3.clone());
@@ -1352,8 +1343,8 @@ fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
         remember(canon, &digest);
         let lock = PROFILE_DIGESTS_LOCK.get_or_init(|| Mutex::new(()));
         if let Ok(_guard) = lock.lock() {
-            let mut map: BTreeMap<String, CachedProfileDigest> = read_json_file(&cache_path);
-            map.insert(path_key, CachedProfileDigest { key: stat_key, blake3: digest.clone() });
+            let mut map: BTreeMap<String, CachedFileDigest> = read_json_file(&cache_path);
+            map.insert(path_key, CachedFileDigest { key: stat_key, blake3: digest.clone(), version_output: None });
             write_json_file(&cache_path, &map, "prof");
         }
     }
@@ -1383,8 +1374,8 @@ fn probe_compiler_version_live(
 
 /// Content-addressed compiler fingerprint (`blake3:<hex>\n<--version>`).
 /// For native ELF/Mach-O/PE compiler binaries, memoizes both BLAKE3 and `--version` output by
-/// `(canon_path, len, mtime_secs, mtime_nanos)` so repeated `layr-cc` invocations spawn ZERO
-/// `--version` subprocesses; wrapper scripts are always probed live.
+/// `FileStatKey` (including `ctime`, `dev`, `ino`, `size`, `mtime`) so repeated `layr-cc`
+/// invocations spawn ZERO `--version` subprocesses; wrapper scripts are always probed live.
 fn compiler_version_fingerprint(
     db: &ProjectDb,
     compiler: &str,
@@ -1397,34 +1388,32 @@ fn compiler_version_fingerprint(
         crate::adapters::executable_path(compiler, env.get("PATH")?, cwd)?
     };
     let resolved = fs::canonicalize(path).ok()?;
-    let meta = fs::metadata(&resolved).ok()?;
-    let len = meta.len();
-    let (mtime_secs, mtime_nanos) = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| (d.as_secs(), d.subsec_nanos()))
-        .unwrap_or((0, 0));
+    let mut file = fs::File::open(&resolved).ok()?;
+    let meta = file.metadata().ok()?;
+    let stat_key = FileStatKey::of(&meta);
+    let safe_to_cache = stat_key.trusted(&file, now_unix());
     let is_native = is_native_executable_binary(&resolved);
 
     let cache_path = db.path().with_file_name(COMPILER_DIGESTS_FILE_NAME);
     let path_key = format!("{compiler}\0{}", resolved.display());
-    let mut map: BTreeMap<String, CachedCompilerDigest> = read_json_file(&cache_path);
+    let mut map: BTreeMap<String, CachedFileDigest> = read_json_file(&cache_path);
 
-    let cached = map.get(&path_key).filter(|e| (e.len, e.mtime_secs, e.mtime_nanos) == (len, mtime_secs, mtime_nanos));
+    let cached = safe_to_cache.then(|| map.get(&path_key).filter(|e| e.key == stat_key)).flatten();
     if is_native && let Some(entry) = cached && let Some(version) = &entry.version_output {
         return Some(format!("blake3:{}\n{version}", entry.blake3));
     }
     let known = cached.map(|entry| entry.blake3.clone());
     let combined = probe_compiler_version_live(compiler, cwd, env)?;
-    let changed = is_native || known.is_none();
-    let Some(blake3) = known.or_else(|| hash_file_blake3(&resolved).ok()) else {
-        return Some(format!("{}|{len}|{mtime_secs}\n{combined}", resolved.display()));
+    let Some(blake3) = known.or_else(|| crate::digest_cache::hash_open_file_blake3(&mut file).ok()) else {
+        return Some(format!("{}|{}|{}\n{combined}", resolved.display(), stat_key.size, stat_key.mtime_secs));
     };
     let fingerprint = format!("blake3:{blake3}\n{combined}");
-    if changed {
+    if safe_to_cache
+        && (is_native || cached.is_none())
+        && file.metadata().ok().is_some_and(|m2| FileStatKey::of(&m2) == stat_key)
+    {
         let version_output = is_native.then_some(combined);
-        map.insert(path_key, CachedCompilerDigest { len, mtime_secs, mtime_nanos, blake3, version_output });
+        map.insert(path_key, CachedFileDigest { key: stat_key, blake3, version_output });
         write_json_file(&cache_path, &map, "comp");
     }
     Some(fingerprint)

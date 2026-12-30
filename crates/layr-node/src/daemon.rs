@@ -424,7 +424,7 @@ impl DaemonState {
         ))?;
 
         Ok((
-            ObjectId::from_hex(&matched.tree_id)?,
+            matched.tree_id,
             matched.baseline_mtime,
             Some(matched.commit_oid.clone()),
         ))

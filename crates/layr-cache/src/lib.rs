@@ -18,7 +18,7 @@ pub mod store;
 pub use action_cache::{
     ActionCache, ActionCacheRemote, ActionCacheStats, ActionExecCtx, ActionExecOutcome,
     ActionLookupOutcome, PreparedCompileMiss, RemoteActionErrors, RemoteActionGet,
-    CODEGEN_ENV_VARS, EXPLAIN_ENV, explain_passthrough,
+    CODEGEN_ENV_VARS, EXPLAIN_ENV, env_flag, explain_passthrough,
 };
 pub use action_cache::seed::{
     CompDbEntry, SeedOptions, SeedReport, load_compdb_from_file, load_compdb_from_ninja,
@@ -37,8 +37,8 @@ pub use store::{
     adapter_is_mtime_based, adapter_evidence, cache_native_dir, Evidence, work_slot_eligible, ensure_unpacked_tree,
     prepare_fuse_caches, restore_order, restore_selected,
     sync_workspace_source_mtimes_from_git,
-    verify_unbumpable_dir, CacheEntryRecord, CacheManager,
-    CacheStats, CleanReport,
+    verify_unbumpable_dir, cache_entry_from_row, CacheEntryRecord, CacheManager,
+    CacheStats, CleanReport, ENTRY_COLUMNS,
     EvictReport, EvictedEntry, FuseWarmCaches, MaterializeReport, PlatformKey, SaveEviction, SaveOutcome, SkipReason,
     SkippedSave,
     WorkSlots,

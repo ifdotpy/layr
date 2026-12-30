@@ -26,9 +26,9 @@ pub use layr_api::{SkipReason, SkippedSave};
 pub(crate) const UNVERIFIED_TOOLCHAIN: &str = "unverified_toolchain: build system must validate live outputs";
 
 /// The columns `cache_entry_from_row` reads, in order.
-pub(crate) const ENTRY_COLUMNS: &str = "commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at, format";
+pub const ENTRY_COLUMNS: &str = "commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at, format";
 
-pub(crate) fn cache_entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CacheEntryRecord> {
+pub fn cache_entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CacheEntryRecord> {
     let tid_s: String = r.get(5)?;
     let tree_id = ObjectId::from_hex(&tid_s)
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, e.into_boxed_dyn_error()))?;

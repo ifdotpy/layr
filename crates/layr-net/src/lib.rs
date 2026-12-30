@@ -1634,7 +1634,7 @@ mod tests {
                     arch: "aarch64".into(),
                     toolchain: "rustc-1.90".into(),
                     format: layr_core::db::CACHE_FORMAT_TREE.into(),
-                    tree_id: "ct1".into(),
+                    tree_id: layr_objects::ObjectId::hash_bytes(b"ct1"),
                     baseline_mtime: 100,
                     bytes: 10,
                     created_at: 100,
@@ -1647,7 +1647,7 @@ mod tests {
                     arch: "aarch64".into(),
                     toolchain: "rustc-1.90".into(),
                     format: layr_core::db::CACHE_FORMAT_TREE.into(),
-                    tree_id: "ct2".into(),
+                    tree_id: layr_objects::ObjectId::hash_bytes(b"ct2"),
                     baseline_mtime: 200,
                     bytes: 20,
                     created_at: 200,
@@ -1660,7 +1660,7 @@ mod tests {
                     arch: "aarch64".into(),
                     toolchain: "rustc-1.90".into(),
                     format: layr_core::db::CACHE_FORMAT_TREE.into(),
-                    tree_id: "ct3".into(),
+                    tree_id: layr_objects::ObjectId::hash_bytes(b"ct3"),
                     baseline_mtime: 300,
                     bytes: 30,
                     created_at: 300,
@@ -1673,7 +1673,7 @@ mod tests {
                     arch: "x86_64".into(),
                     toolchain: "rustc-1.90".into(),
                     format: layr_core::db::CACHE_FORMAT_TREE.into(),
-                    tree_id: "ct4".into(),
+                    tree_id: layr_objects::ObjectId::hash_bytes(b"ct4"),
                     baseline_mtime: 100,
                     bytes: 15,
                     created_at: 100,
@@ -3670,7 +3670,7 @@ mod tests {
             cache_entries: vec![CacheEntryRecord {
                 commit_oid: "c1".into(), cache_name: "target-erofs".into(),
                 os: "linux".into(), arch: "aarch64".into(), toolchain: "noop".into(),
-                format: layr_core::db::CACHE_FORMAT_EROFS.into(), tree_id: "00".repeat(32),
+                format: layr_core::db::CACHE_FORMAT_EROFS.into(), tree_id: layr_objects::ObjectId::ZERO,
                 baseline_mtime: 100, bytes: 1024, created_at: 100, last_used_at: 100,
             }],
             ..Default::default()
@@ -3685,7 +3685,7 @@ mod tests {
             cache_entries: vec![CacheEntryRecord {
                 commit_oid: "c1".into(), cache_name: "target-erofs".into(),
                 os: "linux".into(), arch: "aarch64".into(), toolchain: "rustc 1.100.0".into(),
-                format: layr_core::db::CACHE_FORMAT_EROFS.into(), tree_id: tree_blob.to_hex(),
+                format: layr_core::db::CACHE_FORMAT_EROFS.into(), tree_id: tree_blob,
                 baseline_mtime: 100, bytes: 256, created_at: 100, last_used_at: 100,
             }],
             ..Default::default()

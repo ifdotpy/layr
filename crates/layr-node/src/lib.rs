@@ -1249,7 +1249,7 @@ mod tests {
     fn mountable_image_entry_decouples_format_from_toolchain() {
         let mk = |name: &str, format: &str, tc: &str| layr_net::CacheEntryRecord {
             commit_oid: "c1".into(), cache_name: name.into(), os: "linux".into(), arch: "aarch64".into(),
-            toolchain: tc.into(), format: format.into(), tree_id: "00".repeat(32),
+            toolchain: tc.into(), format: format.into(), tree_id: layr_objects::ObjectId::ZERO,
             baseline_mtime: 100, bytes: 1024, created_at: 100, last_used_at: 100,
         };
         let raw_noop = layr_cache::PlatformKey::for_adapter("noop").toolchain;

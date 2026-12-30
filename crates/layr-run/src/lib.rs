@@ -20,7 +20,6 @@ use layr_core::{now_unix, CheckDecl, LineRecord, Repo};
 use layr_net::{
     sync_push, PeerClient, RemoteRunHandler, RemoteRunRequest, RemoteRunResponse, RemoteTransport,
 };
-use layr_objects::ObjectId;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -765,26 +764,16 @@ fn run_on_remote_peer(repo: &Repo, commit_oid: &str, remote_name: &str, spec: &R
     let mut check_attachment_id = None;
     if let Some(att) = resp.check_attachment {
         check_attachment_id = Some(att.id.clone());
-        repo.db.write(|tx| {
-            tx.execute("INSERT OR IGNORE INTO attachments(id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![att.id, att.target_kind, att.target_id, att.kind, att.author_peer, att.signature, att.payload_json, serde_json::to_string(&att.blobs)?, att.created_at])?;
-            Ok(())
-        })?;
+        repo.db.write(|tx| { att.insert_ignore_tx(tx)?; Ok(()) })?;
     }
 
     let import = || -> Result<Vec<CacheEntryRecord>> {
         if !spec.save_caches || resp.exit_code != 0 { return Ok(Vec::new()); }
-        let entries = resp.updated_caches.into_iter().map(|ce| {
-            if ce.commit_oid != commit_oid { bail!("remote cache belongs to another commit"); }
-            Ok(CacheEntryRecord {
-                commit_oid: ce.commit_oid, cache_name: ce.cache_name,
-                os: ce.os, arch: ce.arch, toolchain: ce.toolchain, format: ce.format,
-                tree_id: ObjectId::from_hex(&ce.tree_id)?, baseline_mtime: ce.baseline_mtime,
-                bytes: ce.bytes, created_at: ce.created_at, last_used_at: ce.last_used_at,
-            })
-        }).collect::<Result<Vec<_>>>()?;
-        CacheManager::record_entries(repo, &entries)?;
-        Ok(entries)
+        if resp.updated_caches.iter().any(|ce| ce.commit_oid != commit_oid) {
+            bail!("remote cache belongs to another commit");
+        }
+        CacheManager::record_entries(repo, &resp.updated_caches)?;
+        Ok(resp.updated_caches)
     };
     let saved_caches = import().unwrap_or_else(|err| {
         cache_warning(spec.job.as_deref(), format!("cache save failed: {err:#}"));
@@ -825,39 +814,11 @@ pub fn build_remote_run_handler(home: PathBuf) -> RemoteRunHandler {
         let check_attachment = match &res.check_attachment_id {
             None => None,
             Some(id) => repo.db.query_opt(
-                "SELECT id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at
-                 FROM attachments WHERE id = ?1",
+                &format!("SELECT {} FROM attachments WHERE id = ?1", layr_net::AttachmentRecord::SELECT_COLS),
                 params![id],
-                |r| Ok(layr_net::AttachmentRecord {
-                    id: r.get(0)?,
-                    target_kind: r.get(1)?,
-                    target_id: r.get(2)?,
-                    kind: r.get(3)?,
-                    author_peer: r.get(4)?,
-                    signature: r.get(5)?,
-                    payload_json: r.get(6)?,
-                    blobs: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
-                    created_at: r.get(8)?,
-                }),
+                layr_net::AttachmentRecord::from_row,
             )?,
         };
-        let updated_caches = res
-            .saved_caches
-            .into_iter()
-            .map(|c| layr_net::CacheEntryRecord {
-                commit_oid: c.commit_oid,
-                cache_name: c.cache_name,
-                os: c.os,
-                arch: c.arch,
-                toolchain: c.toolchain,
-                format: c.format,
-                tree_id: c.tree_id.to_hex(),
-                baseline_mtime: c.baseline_mtime,
-                bytes: c.bytes,
-                created_at: c.created_at,
-                last_used_at: c.last_used_at,
-            })
-            .collect();
         Ok(RemoteRunResponse {
             exit_code: res.exit_code,
             stdout: res.stdout,
@@ -865,7 +826,7 @@ pub fn build_remote_run_handler(home: PathBuf) -> RemoteRunHandler {
             duration_ms: res.duration_ms,
             runner_peer_id: res.runner_peer,
             check_attachment,
-            updated_caches,
+            updated_caches: res.saved_caches,
             skipped_caches: res.skipped_caches,
         })
     })

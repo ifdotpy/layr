@@ -376,15 +376,9 @@ mod imp {
         true
     }
 
-    fn env_flag(name: &str) -> bool {
-        std::env::var(name)
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
-    }
-
     /// Zero-Tokio, zero-SQLite client fast path for `layr-cc`.
     pub fn try_exec_via_cc_daemon(home: &Path, project: &str, args: &[String]) -> Option<i32> {
-        if args.is_empty() || env_flag("LAYR_CC_NO_DAEMON") {
+        if args.is_empty() || layr_cache::env_flag("LAYR_CC_NO_DAEMON") {
             return None;
         }
         let sock = cc_socket_path(home);
@@ -393,7 +387,7 @@ mod imp {
         let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
         let mut reader = BufReader::new(stream.try_clone().ok()?);
 
-        let local_only = env_flag("LAYR_CC_LOCAL_ONLY");
+        let local_only = layr_cache::env_flag("LAYR_CC_LOCAL_ONLY");
         let lookup = CcReq::Lookup {
             project: project.to_string(),
             args: args.to_vec(),

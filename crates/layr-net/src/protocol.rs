@@ -240,21 +240,7 @@ pub struct WireCommitRecord {
     pub raw_git_b64: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CacheEntryRecord {
-    pub commit_oid: String,
-    pub cache_name: String,
-    pub os: String,
-    pub arch: String,
-    pub toolchain: String,
-    #[serde(default = "layr_core::db::default_cache_format")]
-    pub format: String,
-    pub tree_id: String,
-    pub baseline_mtime: i64,
-    pub bytes: u64,
-    pub created_at: i64,
-    pub last_used_at: i64,
-}
+pub use layr_cache::CacheEntryRecord;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActionCacheRecord {
@@ -303,6 +289,26 @@ pub struct AttachmentRecord {
     #[serde(default)]
     pub blobs: Vec<String>,
     pub created_at: i64,
+}
+
+impl AttachmentRecord {
+    pub const SELECT_COLS: &'static str =
+        "id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at";
+
+    pub fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: r.get(0)?, target_kind: r.get(1)?, target_id: r.get(2)?, kind: r.get(3)?,
+            author_peer: r.get(4)?, signature: r.get(5)?, payload_json: r.get(6)?,
+            blobs: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(), created_at: r.get(8)?,
+        })
+    }
+
+    pub fn insert_ignore_tx(&self, tx: &rusqlite::Transaction<'_>) -> Result<usize> {
+        Ok(tx.execute(
+            "INSERT OR IGNORE INTO attachments(id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![self.id, self.target_kind, self.target_id, self.kind, self.author_peer, self.signature, self.payload_json, serde_json::to_string(&self.blobs)?, self.created_at],
+        )?)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -476,13 +482,8 @@ pub fn read_project_meta_snapshot(
         let cache_entries = if include_caches {
             query_rows(
                 conn,
-                "SELECT commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at, format
-                 FROM cache_entries ORDER BY last_used_at DESC",
-                |r| Ok(CacheEntryRecord {
-                    commit_oid: r.get(0)?, cache_name: r.get(1)?, os: r.get(2)?, arch: r.get(3)?,
-                    toolchain: r.get(4)?, format: r.get(10)?, tree_id: r.get(5)?, baseline_mtime: r.get(6)?,
-                    bytes: r.get::<_, i64>(7)?.max(0) as u64, created_at: r.get(8)?, last_used_at: r.get(9)?,
-                }),
+                &format!("SELECT {} FROM cache_entries ORDER BY last_used_at DESC", layr_cache::ENTRY_COLUMNS),
+                layr_cache::cache_entry_from_row,
             )?
         } else {
             Vec::new()
@@ -499,13 +500,8 @@ pub fn read_project_meta_snapshot(
 
         let attachments = query_rows(
             conn,
-            "SELECT id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at
-             FROM attachments ORDER BY created_at ASC",
-            |r| Ok(AttachmentRecord {
-                id: r.get(0)?, target_kind: r.get(1)?, target_id: r.get(2)?, kind: r.get(3)?,
-                author_peer: r.get(4)?, signature: r.get(5)?, payload_json: r.get(6)?,
-                blobs: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(), created_at: r.get(8)?,
-            }),
+            &format!("SELECT {} FROM attachments ORDER BY created_at ASC", AttachmentRecord::SELECT_COLS),
+            AttachmentRecord::from_row,
         )?;
 
         Ok((commits, cache_entries, Vec::new(), changes, attachments))
@@ -988,11 +984,7 @@ pub(crate) fn apply_project_meta_opts(
             let Ok(payload_v) = serde_json::from_str::<serde_json::Value>(&att.payload_json) else { continue; };
             let author_known: bool = tx.query_row("SELECT 1 FROM peers WHERE peer_id = ?1", params![att.author_peer], |_| Ok(true)).optional()?.unwrap_or(false);
             if author_known && !Repo::verify_attachment_sig_conn(tx, &att.target_kind, &att.target_id, &att.kind, &att.author_peer, &att.signature, &payload_v, &att.blobs, att.created_at).unwrap_or(false) { continue; }
-            let changed = tx.execute(
-                "INSERT OR IGNORE INTO attachments(id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![att.id, att.target_kind, att.target_id, att.kind, att.author_peer, att.signature, att.payload_json, serde_json::to_string(&att.blobs)?, att.created_at],
-            )?;
-            if changed > 0 { resp.accepted_attachments += 1; }
+            if att.insert_ignore_tx(tx)? > 0 { resp.accepted_attachments += 1; }
         }
 
         // Refs: every write goes through `Repo::apply_synced_ref_tx` (fast-forward rules, #497),
@@ -1040,11 +1032,7 @@ pub(crate) fn apply_project_meta_opts(
         Repo::record_synced_refs_tx(tx, source, &before_refs, &moved)?;
 
         for ce in &req.cache_entries {
-            let tree_id = layr_objects::ObjectId::from_hex(&ce.tree_id).map_err(|e| anyhow::anyhow!("invalid cache tree_id: {e}"))?;
-            layr_core::db::WarmCacheAttach {
-                cache_name: ce.cache_name.clone(), os: ce.os.clone(), arch: ce.arch.clone(),
-                toolchain: ce.toolchain.clone(), format: ce.format.clone(), tree_id, baseline_mtime: ce.baseline_mtime, bytes: ce.bytes,
-            }.apply_synced_tx(tx, &ce.commit_oid, ce.created_at, ce.last_used_at)?;
+            ce.warm_root().apply_synced_tx(tx, &ce.commit_oid, ce.created_at, ce.last_used_at)?;
             resp.accepted_caches += 1;
         }
         for ac in &req.action_cache {
