@@ -608,8 +608,6 @@ enum SysCmd {
     },
     /// Show build-cache and action-cache stats
     Stats { #[arg(long)] reset: bool },
-    /// Plan or apply a move from per-line Git mirrors to common.git
-    MigrateGit(cmd_net::MigrateGit),
     /// Diagnose storage, identity, Git interop, and VFS
     Doctor,
     /// Inspect or update `layr.toml` checks/settings and commit author (`user.name`, `user.email`)
@@ -1290,7 +1288,6 @@ fn run_cli(cli: Cli) -> Result<i32> {
             SysCmd::Archive { names, inactive_days, apply, list } => cmd_vcs::cmd_archive(&ctx, names, inactive_days, apply, list)?,
             SysCmd::Restore { names } => cmd_vcs::cmd_restore(&ctx, names)?,
             SysCmd::Stats { reset } => cmd_collab::cmd_cache_stats(&ctx, reset)?,
-            SysCmd::MigrateGit(args) => cmd_net::cmd_migrate_git(&ctx, args)?,
             SysCmd::Doctor => cmd_net::cmd_doctor(&ctx)?,
             SysCmd::Config { sub } => match sub {
                 ConfigCmd::Get { key } => cmd_vcs::cmd_config_get(&ctx, key)?,

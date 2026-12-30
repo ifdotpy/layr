@@ -46,8 +46,27 @@ pub(crate) enum WorktreeUndo {
 impl Repo {
     pub fn common_git(&self) -> PathBuf { self.project_dir.join("common.git") }
 
-    pub fn shared_git(&self) -> bool {
-        !matches!(self.common_git().symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    /// `layr sys doctor` label. Open refuses the retired layout, see [`Self::require_common_git`].
+    pub fn git_layout(home: &Path, project: &str) -> &'static str {
+        if home.join("projects").join(project).join("common.git").is_dir() {
+            "shared common.git"
+        } else {
+            "retired per-line .git mirrors (run `layr sys migrate-git --apply` with layr v2.23.x first)"
+        }
+    }
+
+    pub(crate) fn require_common_git_dir(project_dir: &Path, project: &str) -> Result<()> {
+        if !project_dir.join("common.git").is_dir() {
+            bail!(
+                "project '{project}' still uses legacy per-line .git mirrors (retired in this release); \
+                 run `layr sys migrate-git --apply` with layr v2.23.x first, then retry"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_common_git(&self) -> Result<()> {
+        Self::require_common_git_dir(&self.project_dir, &self.project)
     }
 
     pub(crate) fn init_common_git(&self) -> Result<()> {
@@ -67,9 +86,7 @@ impl Repo {
     }
 
     pub fn line_git_dir(&self, line: &LineRecord) -> PathBuf {
-        if self.shared_git() { self.common_git().join("worktrees").join(line.storage_key()) }
-        else if line.mount_kind == "fuse" { self.project_dir.join("git").join(format!("{}.git", line.storage_key())) }
-        else { Path::new(&line.path).join(".git") }
+        self.common_git().join("worktrees").join(line.storage_key())
     }
 
     pub(crate) fn registration_id(line: &LineRecord) -> Result<&str> {
@@ -88,16 +105,12 @@ impl Repo {
     }
 
     pub(crate) fn checked_git_dir(&self, line: &LineRecord, root: &Path) -> Result<PathBuf> {
-        if !self.shared_git() {
-            let dg = root.join(".git");
-            if dg.symlink_metadata().is_ok_and(|m| m.is_file()) { bail!("unsupported .git gitfile in {}", root.display()); }
-            return Ok(dg);
-        }
         let dir = self.registration_path(line)?;
         plain_dir(&dir)?;
-        for file in ["locked", "commondir", "gitdir", "HEAD"] {
+        for file in ["locked", "commondir", "gitdir"] {
             if !dir.join(file).symlink_metadata()?.is_file() { bail!("invalid worktree {file}"); }
         }
+        if dir.join("HEAD").symlink_metadata().is_ok_and(|m| !m.is_file()) { bail!("invalid worktree HEAD"); }
         if fs::read_to_string(dir.join("commondir"))?.trim() != "../.." { bail!("invalid Git commondir"); }
         if (line.mount_kind != "fuse" || !self.vfs_offline(line) || root.join(".git").symlink_metadata().is_ok())
             && (root.join(".git").symlink_metadata()?.is_symlink() != (line.mount_kind == "fuse")
@@ -108,8 +121,10 @@ impl Repo {
     }
 
     pub(crate) fn relink_worktree(&self, line: &LineRecord, root: &Path) -> Result<()> {
-        if !self.shared_git() { return Ok(()); }
         let dir = self.checked_git_dir(line, root)?;
+        if !dir.join("HEAD").symlink_metadata().is_ok_and(|m| m.is_file()) {
+            bail!("missing .git/HEAD in {}; restore .git/HEAD or inspect .git", dir.display());
+        }
         let back = dir.join("gitdir");
         let value = format!("{}\n", root.join(".git").display());
         if fs::read_to_string(&back)? != value { write(&back, &value)?; }
@@ -119,7 +134,7 @@ impl Repo {
     /// Check all registered HEADs, including user-created Git worktrees and
     /// offline mounts. Git update-ref alone ignores checkout ownership.
     pub(crate) fn check_branch_owner(&self, name: &str, owner: Option<&Path>) -> Result<()> {
-        if !self.shared_git() || !name.starts_with("refs/heads/") { return Ok(()); }
+        if !name.starts_with("refs/heads/") { return Ok(()); }
         let common = self.common_git();
         plain_dir(&common)?;
         plain_dir(&common.join("worktrees"))?;
@@ -220,24 +235,17 @@ impl Repo {
 
     pub fn prepare_fuse_git(&self, line: &LineRecord) -> Result<PathBuf> {
         let dir = self.line_git_dir(line);
-        if self.shared_git() {
-            let path = self.registration_path(line)?;
-            if path.try_exists()? { bail!("Git worktree registration already exists"); }
-            if let Err(e) = self.sync_worktree(line, None, false) {
-                if path.try_exists()? { fs::remove_dir_all(path)?; }
-                return Err(e);
-            }
-        }
-        else {
-            fs::create_dir(&dir)?;
-            self.sync_workspace_git(&dir, &dir, &line.name, line.layer_heads.get("main").map(String::as_str))?;
+        let path = self.registration_path(line)?;
+        if path.try_exists()? { bail!("Git worktree registration already exists"); }
+        if let Err(e) = self.sync_worktree(line, None, false) {
+            if path.try_exists()? { fs::remove_dir_all(path)?; }
+            return Err(e);
         }
         Ok(dir)
     }
 
     /// A failed mount may still use the backing files. Release only its unpublished branch.
     pub fn abandon_fuse_git(&self, line: &LineRecord) -> Result<()> {
-        if !self.shared_git() { return Ok(()); }
         let dir = self.registration_path(line)?;
         plain_dir(&dir)?;
         let branch = Self::line_attached_ref(line);
@@ -254,7 +262,6 @@ impl Repo {
     /// Publish only once preparation, copy verification and SQLite constraints
     /// have succeeded. A failed fork must never claim a branch on a retry.
     pub(crate) fn publish_new_branch(&self, line: &LineRecord) -> Result<bool> {
-        if !self.shared_git() { return Ok(false); }
         let dir = self.registration_path(line)?;
         let name = Self::line_attached_ref(line);
         self.check_branch_owner(&name, Some(&dir))?;
@@ -274,6 +281,7 @@ impl Repo {
     /// Keep a detached checkout usable until retirement succeeds, including
     /// external workspaces which are never retired by Layr.
     pub(crate) fn release_worktree(&self, line: &LineRecord, oid: Option<&str>, force: bool) -> Result<()> {
+        if force && line.storage_id.is_none() { return Ok(()); }
         let dir = self.registration_path(line)?;
         let name = Self::line_attached_ref(line);
         self.check_branch_owner(&name, Some(&dir))?;
@@ -295,6 +303,9 @@ impl Repo {
                 // Leave a native branch untouched, even on an originally unborn line.
                 if attached && let Some(tip) = actual.or(oid) {
                     git::detach_head(&dir, &name, tip, actual)?;
+                }
+                if actual.is_some() {
+                    eprintln!("warning: preserving independent Git ref {name} in {}", self.common_git().display());
                 }
                 return Ok(());
             }
@@ -353,7 +364,7 @@ impl Repo {
             else { names.iter().map(|n| self.get_ref("main", n)).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect() };
         let refs: Vec<_> = refs.into_iter().filter(|r| allowed(&r.name)).collect();
         let prune: Vec<_> = removed.iter().filter(|(n,_)| allowed(n)).cloned().collect();
-        self.mirror_git_refs(&dg, names, &refs, &prune, None, None)
+        self.mirror_git_refs(&dg, names, &refs, &prune, None)
     }
 }
 

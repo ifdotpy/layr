@@ -50,57 +50,11 @@ fn git_ref_and_tag_lifecycle() {
     );
 }
 
-/// Landing `main` while an older FUSE line has `main` checked out preserves HEAD and warns with age plus detach/remount hints.
-#[test]
-#[cfg(unix)]
-fn live_fuse_line_on_main_warns_with_age_and_detach_hint() {
-    let sb = sandbox("fuse-main-warn");
-    sb.layr(layr_bin(), None, ["init", "demo"]).ok().unwrap();
-    crate::support::legacy_mirrors(&layr_core::Repo::open(sb.home(), "demo").unwrap());
-    let main = sb.home().join("projects/demo/lines/main");
-    fs::write(main.join("a.txt"), "base\n").unwrap();
-    sb.layr(layr_bin(), Some(&main), ["snap", "-m", "base"]).ok().unwrap();
-    sb.layr(layr_bin(), Some(&main), ["fork", "stale-fuse"]).ok().unwrap();
-    let stale = sb.home().join("projects/demo/lines/stale-fuse");
-
-    // Simulate a 12-day-old attached FUSE line (live `.git` link -> mirror) whose mirror HEAD points at `refs/heads/main`.
-    let repo = layr_core::Repo::open(sb.home(), "demo").unwrap();
-    let rec = repo.get_line("stale-fuse").unwrap().unwrap();
-    let mirror = repo.project_dir.join("git").join(format!("{}.git", rec.storage_key()));
-    fs::create_dir_all(mirror.parent().unwrap()).unwrap();
-    fs::rename(stale.join(".git"), &mirror).unwrap();
-    std::os::unix::fs::symlink(&mirror, stale.join(".git")).unwrap();
-    fs::write(mirror.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-    let old_ts = layr_core::now_unix() - 12 * 86_400;
-    let conn = rusqlite::Connection::open(repo.project_dir.join("meta.sqlite")).unwrap();
-    conn.execute("UPDATE lines SET mount_kind = 'fuse', is_attached = 1, created_at = ?1 WHERE name = 'stale-fuse'", [old_ts]).unwrap();
-    drop(conn);
-
-    sb.layr(layr_bin(), Some(&main), ["fork", "work"]).ok().unwrap();
-    let work = sb.home().join("projects/demo/lines/work");
-    fs::write(work.join("a.txt"), "next\n").unwrap();
-    sb.layr(layr_bin(), Some(&work), ["snap", "-m", "next"]).ok().unwrap();
-    let landed = sb.layr(layr_bin(), Some(&work), ["land", "--close"]).ok().unwrap();
-    assert!(landed.stderr.contains("warning: main is checked out in live line 'stale-fuse' (12d old), preserving HEAD"), "{}", landed.stderr);
-    assert!(landed.stderr.contains("layr close stale-fuse") && landed.stderr.contains("checkout --detach"), "{}", landed.stderr);
-    assert_eq!(fs::read_to_string(mirror.join("HEAD")).unwrap().trim(), "ref: refs/heads/main");
-
-    // When the FUSE line is offline (no managed `.git` link), suggest remount instead of `git -C`.
-    fs::remove_file(stale.join(".git")).unwrap();
-    sb.layr(layr_bin(), Some(&main), ["fork", "work2"]).ok().unwrap();
-    let work2 = sb.home().join("projects/demo/lines/work2");
-    fs::write(work2.join("a.txt"), "next2\n").unwrap();
-    sb.layr(layr_bin(), Some(&work2), ["snap", "-m", "next2"]).ok().unwrap();
-    let landed2 = sb.layr(layr_bin(), Some(&work2), ["land", "--close"]).ok().unwrap();
-    assert!(landed2.stderr.contains("remount and detach HEAD") && !landed2.stderr.contains("git -C"), "{}", landed2.stderr);
-}
-
 /// List and import native-only Git refs (tags, nested tags, blob tags, unknown history) so `layr close` succeeds.
 #[test]
 fn native_ref_list_and_import_unblocks_close() {
     let sb = sandbox("native-ref-import");
     sb.layr(layr_bin(), None, ["init", "demo"]).ok().unwrap();
-    crate::support::legacy_mirrors(&layr_core::Repo::open(sb.home(), "demo").unwrap());
     let main = sb.home().join("projects/demo/lines/main");
     fs::write(main.join("a.txt"), "v1\n").unwrap();
     sb.layr(layr_bin(), Some(&main), ["snap", "-m", "base"]).ok().unwrap();
@@ -145,20 +99,22 @@ fn native_ref_list_and_import_unblocks_close() {
     git(&w, &["tag", "-a", "archive/nested", "-m", "outer tag", &ann_unknown_oid]);
     let nested_oid = git(&w, &["rev-parse", "refs/tags/archive/nested"]);
     git(&w, &["tag", "-a", "archive/blob-tag", "-m", "tag on blob", &native_blob]);
+    git(&w, &["update-ref", "refs/worktree/pin-native", &native_tip]);
     git(&w, &["checkout", "-q", "w"]);
     git(&w, &["branch", "-D", "tmp-native"]);
 
-    // 3. `layr close w` refuses, lists multiple refs (does not stop at first), and names the real command.
+    // 3. `layr close w` refuses because of private worktree ref and names the real command.
     let close_err = sb.layr(layr_bin(), Some(&main), ["close", "w"]).run().unwrap();
     assert!(!close_err.success);
     assert!(close_err.stderr.contains("layr git ref import --line w"), "stderr: {}", close_err.stderr);
-    assert!(close_err.stderr.contains("5 native-only Git refs"), "stderr: {}", close_err.stderr);
+    assert!(close_err.stderr.contains("refs/worktree/pin-native"), "stderr: {}", close_err.stderr);
 
-    // 4. `layr git ref native` lists ALL native-only refs across BOTH lines (read-only).
+    // 4. `layr git ref native` lists ALL native-only refs (6 shared tags + 1 private worktree ref, read-only).
     let listed = sb.layr(layr_bin(), Some(&main), ["git", "ref", "native", "--json"]).ok().unwrap();
     let rows: Vec<serde_json::Value> = serde_json::from_str(&listed.stdout).unwrap();
-    assert_eq!(rows.len(), 6, "expected 5 in w + 1 in w2: {rows:#?}");
-    assert!(rows.iter().any(|r| r["line"] == "w2" && r["name"] == "refs/tags/archive/light-known"));
+    assert_eq!(rows.len(), 7, "expected 6 shared tags + 1 private ref: {rows:#?}");
+    assert!(rows.iter().any(|r| r["name"] == "refs/tags/archive/light-known"));
+    assert!(rows.iter().any(|r| r["line"] == "w" && r["name"] == "refs/worktree/pin-native"));
     let ann_row = rows.iter().find(|r| r["name"] == "refs/tags/archive/ann-unknown").unwrap();
     assert_eq!(ann_row["kind"], "tag");
     assert_eq!(ann_row["oid"], ann_unknown_oid);
@@ -170,18 +126,25 @@ fn native_ref_list_and_import_unblocks_close() {
     assert!(dry.stdout.contains("Would import refs/tags/archive/ann-unknown"), "stdout: {}", dry.stdout);
     assert!(dry.stdout.contains("without `--branch` publishes every recorded tag"), "stdout: {}", dry.stdout);
     let still = sb.layr(layr_bin(), Some(&main), ["git", "ref", "native", "w", "--json"]).ok().unwrap();
-    assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&still.stdout).unwrap().len(), 5);
+    assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&still.stdout).unwrap().len(), 7);
 
     // 6. Selective import imports only the requested ref and prints the exact full ref deletion hint.
     let one = sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "w", "refs/tags/archive/ann-known"]).ok().unwrap();
     assert!(one.stdout.contains("without `--branch` publishes every recorded tag"), "stdout: {}", one.stdout);
     assert!(one.stdout.contains("layr git ref delete refs/tags/archive/ann-known"), "stdout: {}", one.stdout);
     let rem = sb.layr(layr_bin(), Some(&main), ["git", "ref", "native", "w", "--json"]).ok().unwrap();
-    assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&rem.stdout).unwrap().len(), 4);
+    assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&rem.stdout).unwrap().len(), 6);
 
-    // 7. Full import of remaining refs in `w` imports objects, 2-commit history, and tag objects.
-    let imp = sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "w"]).ok().unwrap();
-    assert!(imp.stdout.contains("Imported 4 ref(s)"), "stdout: {}", imp.stdout);
+    // 7. Full import of remaining refs in `w` (leaving light-known for step 11 undo test) imports objects, history, tags, and private ref.
+    let imp = sb.layr(layr_bin(), Some(&main), [
+        "git", "ref", "import", "--line", "w",
+        "refs/tags/archive/light-unknown",
+        "refs/tags/archive/ann-unknown",
+        "refs/tags/archive/nested",
+        "refs/tags/archive/blob-tag",
+        "refs/worktree/pin-native",
+    ]).ok().unwrap();
+    assert!(imp.stdout.contains("Imported 5 ref(s)"), "stdout: {}", imp.stdout);
     assert!(imp.stdout.contains("without `--branch` publishes every recorded tag"), "stdout: {}", imp.stdout);
     assert!(!imp.stdout.contains("refs/tags/<name>"), "multi-tag notice must use a real ref name: {}", imp.stdout);
     assert!(imp.stdout.contains("layr git ref delete refs/tags/archive/"), "stdout: {}", imp.stdout);
@@ -189,7 +152,7 @@ fn native_ref_list_and_import_unblocks_close() {
         serde_json::from_str::<Vec<serde_json::Value>>(
             &sb.layr(layr_bin(), Some(&main), ["git", "ref", "native", "w", "--json"]).ok().unwrap().stdout
         ).unwrap().len(),
-        0
+        1
     );
 
     // 8. Annotated and nested tags peel to their commit in rev-parse and log.
@@ -226,7 +189,7 @@ fn native_ref_list_and_import_unblocks_close() {
 
     // 11. Importing a tag that conflicts with an existing immutable Layr tag fails closed.
     sb.layr(layr_bin(), Some(&main), ["git", "tag", "archive/conflict", "@"]).ok().unwrap();
-    git(&w2, &["tag", "-a", "archive/conflict", "-m", "native ann", &base_oid]);
+    git(&w2, &["tag", "-fa", "archive/conflict", "-m", "native ann", &base_oid]);
     let conflict = sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "w2", "refs/tags/archive/conflict"]).run().unwrap();
     assert!(!conflict.success && conflict.stderr.contains("already exists in Layr"), "stderr: {}", conflict.stderr);
 
@@ -344,47 +307,20 @@ fn native_ref_shared_worktree_readonly_and_symlink_guards() {
     sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "wt", "refs/worktree/keep"]).ok().unwrap();
     sb.layr(layr_bin(), Some(&main), ["close", "wt"]).ok().unwrap();
 
-    // 4. Legacy mirror replaced by a symlink to an unrelated Git repo is rejected fail-closed.
+    // 4. Foreign second entry in `common.git/objects/info/alternates` is rejected fail-closed.
     #[cfg(unix)]
     {
-        let sb2 = sandbox("native-ref-symlink");
-        sb2.layr(layr_bin(), None, ["init", "demo"]).ok().unwrap();
-        crate::support::legacy_mirrors(&layr_core::Repo::open(sb2.home(), "demo").unwrap());
-        let m2 = sb2.home().join("projects/demo/lines/main");
-        fs::write(m2.join("a.txt"), "v1\n").unwrap();
-        sb2.layr(layr_bin(), Some(&m2), ["snap", "-m", "base"]).ok().unwrap();
-        sb2.layr(layr_bin(), Some(&m2), ["fork", "evil"]).ok().unwrap();
-        let evil = sb2.home().join("projects/demo/lines/evil");
-        let ext = sb2.home().join("external-repo");
+        let ext = sb.home().join("external-repo");
         fs::create_dir_all(&ext).unwrap();
         git(&ext, &["init", "-q"]);
         fs::write(ext.join("s.txt"), "secret\n").unwrap();
         git(&ext, &["add", "s.txt"]);
         git(&ext, &["commit", "-qm", "secret"]);
-        fs::remove_dir_all(evil.join(".git")).unwrap();
-        std::os::unix::fs::symlink(ext.join(".git"), evil.join(".git")).unwrap();
-        let err = sb2.layr(layr_bin(), Some(&m2), ["git", "ref", "import", "--line", "evil"]).run().unwrap();
-        assert!(!err.success && err.stderr.contains("not a plain directory"), "stderr: {}", err.stderr);
-
-        // 5. Foreign second entry in `objects/info/alternates` is rejected fail-closed.
-        let alt = m2.join(".git/objects/info/alternates");
+        let alt = proj_dir.join("common.git/objects/info/alternates");
         let orig = fs::read_to_string(&alt).unwrap();
         fs::write(&alt, format!("{orig}{}\n", ext.join(".git/objects").display())).unwrap();
-        let alt_err = sb2.layr(layr_bin(), Some(&m2), ["git", "ref", "native", "main"]).run().unwrap();
-        assert!(!alt_err.success && alt_err.stderr.contains("not a valid Layr Git mirror"), "stderr: {}", alt_err.stderr);
+        let alt_err = sb.layr(layr_bin(), Some(&main), ["git", "ref", "native", "main"]).run().unwrap();
+        assert!(!alt_err.success && alt_err.stderr.contains("does not have a valid shared Layr Git registration"), "stderr: {}", alt_err.stderr);
         fs::write(&alt, &orig).unwrap();
-
-        // 6. Manually moving a sibling branch ref to an unrelated known commit still blocks close.
-        sb2.layr(layr_bin(), Some(&m2), ["fork", "sib"]).ok().unwrap();
-        sb2.layr(layr_bin(), Some(&m2), ["fork", "other"]).ok().unwrap();
-        let other = sb2.home().join("projects/demo/lines/other");
-        fs::write(other.join("o.txt"), "o\n").unwrap();
-        sb2.layr(layr_bin(), Some(&other), ["snap", "-m", "other commit"]).ok().unwrap();
-        let other_oid = sb2.layr(layr_bin(), Some(&other), ["git", "rev-parse", "@"]).ok().unwrap().stdout.trim().to_string();
-        sb2.layr(layr_bin(), Some(&m2), ["fork", "victim"]).ok().unwrap();
-        let victim = sb2.home().join("projects/demo/lines/victim");
-        git(&victim, &["update-ref", "refs/heads/sib", &other_oid]);
-        let manual_err = sb2.layr(layr_bin(), Some(&m2), ["close", "victim"]).run().unwrap();
-        assert!(!manual_err.success && manual_err.stderr.contains("refs/heads/sib"), "stderr: {}", manual_err.stderr);
     }
 }

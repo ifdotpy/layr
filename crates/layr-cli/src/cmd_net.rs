@@ -1015,30 +1015,6 @@ fn pool_object_stats(home: &Path) -> ((u64, u64), (u64, u64)) {
     )
 }
 
-#[derive(clap::Args, Debug)]
-pub struct MigrateGit {
-    /// Switch all active and archived lines after verification. Stop native Git writers first.
-    #[arg(long)]
-    apply: bool,
-    /// Retain the original .git directories after successful verification
-    #[arg(long, requires = "apply")]
-    keep_backup: bool,
-}
-
-pub fn cmd_migrate_git(ctx: &CliCtx, args: MigrateGit) -> Result<()> {
-    let report = Repo::migrate_git(&ctx.home, &ctx.require_project()?, args.apply, args.keep_backup)?;
-    ctx.emit_or(&report, || {
-        if report.state == "shared" { println!("Already using shared common.git"); return; }
-        let title = if args.apply { "Verified migration" } else { "Migration plan" };
-        println!("{title}: {} lines ({} archived), {} refs, {} native-only objects",
-            report.lines, report.archived, report.refs.len(), report.native_objects);
-        for (name, oid) in &report.refs { println!("  {name} {oid}"); }
-        for (name, id) in &report.storage_ids { println!("  {name} worktree id {id}"); }
-        if let Some(path) = &report.backup { println!("Backup: {}", path.display()); }
-        if !args.apply { println!("Stop native Git writers, then run layr sys migrate-git --apply to switch to common.git"); }
-    })
-}
-
 pub fn cmd_ref_native(ctx: &CliCtx, line_name: Option<String>) -> Result<()> {
     let project = ctx.require_project()?;
     let target = line_name.or_else(|| ctx.explicit_line.clone());
@@ -1110,8 +1086,10 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
     let mut stores = std::collections::BTreeMap::new();
     let mut warnings = Vec::new();
     for project in &projects {
-        let store = Repo::git_layout(&ctx.home, project).map(str::to_owned)
-            .unwrap_or_else(|e| format!("incomplete Git migration or invalid layout: {e:#}"));
+        let store = Repo::git_layout(&ctx.home, project).to_owned();
+        if store != "shared common.git" {
+            warnings.push(format!("project '{project}': {store}"));
+        }
         stores.insert(project, store);
         let stats_path = ctx.home.join("projects").join(project).join("action_cache_stats.json");
         if let Ok(raw) = std::fs::read_to_string(&stats_path)

@@ -70,10 +70,10 @@ pub fn shell_quote_arg(s: &str) -> String {
 /// Validate every entry in `objects/info/alternates` against the project's Layr object pool and
 /// `git-packs` directory. When `allow_repair` is true, rebinds missing relocated Layr paths.
 fn validate_or_repair_git_alternates(
-    project_dir: &Path, pool_git_dir: &Path, shared: bool, dg: &Path, allow_repair: bool,
+    project_dir: &Path, pool_git_dir: &Path, allow_repair: bool,
 ) -> bool {
     let common = project_dir.join("common.git");
-    let target = if shared { &common } else { dg };
+    let target = &common;
     if !target.symlink_metadata().is_ok_and(|m| m.is_dir()) { return false; }
     let alt = target.join("objects/info/alternates");
     if Repo::ensure_no_symlink_ancestors(target, "objects/info/alternates").is_err()
@@ -352,15 +352,12 @@ impl Repo {
     }
 
     /// Serialize creation and source changes in the same order as multi-line operations.
-    pub fn lock_line_creation(&self, name: &str, source: Option<&LineRecord>) -> Result<(Vec<crate::repo::LineWorkspaceGuard>, fs::File)> {
+    pub fn lock_line_creation(&self, name: &str, source: Option<&LineRecord>) -> Result<Vec<crate::repo::LineWorkspaceGuard>> {
         let mut names = vec![name];
         if let Some(src) = source { names.push(&src.name); }
         names.sort_unstable();
         names.dedup();
         let locks = names.into_iter().map(|n| self.lock_line_workspace(n)).collect::<Result<Vec<_>>>()?;
-        // A new name is absent from the migration's workspace lock set.
-        let gate = self.git_migration_gate()?;
-        gate.lock_shared()?;
         if self.get_line(name)?.is_some() { bail!("line '{name}' already exists"); }
         if self.get_archived_line(name)?.is_some() { bail!("line '{name}' is archived; restore it with `layr sys restore {name}`"); }
         if let Some(src) = source {
@@ -372,7 +369,7 @@ impl Repo {
                 bail!("input_changed: source line moved");
             }
         }
-        Ok((locks, gate))
+        Ok(locks)
     }
 
     fn directory_id(path: &Path) -> Option<(u64, u64, Option<std::time::SystemTime>)> {
@@ -496,7 +493,7 @@ impl Repo {
             write_activity: if source.is_none() && work.is_none() { WriteActivity::Recorded(0) } else { WriteActivity::Unrecorded },
             write_activity_gen: 0, pending_workspace_op: false,
         };
-        let registration = self.shared_git().then(|| self.registration_path(&rec)).transpose()?;
+        let registration = Some(self.registration_path(&rec)?);
         if let Some(dir) = &registration && dir.try_exists()? { bail!("Git worktree registration already exists"); }
         let owned = Self::pin_directory(&path)?;
         if !path.symlink_metadata()?.is_dir() || fs::read_dir(&path)?.next().is_some() {
@@ -504,7 +501,7 @@ impl Repo {
         }
         let result = (|| {
             let (kind, summary, original, raw_seeds, main_tree) = if let Some((src, files)) = original {
-                let links = layr_objects::reflink::populate_workspace(Path::new(&src.path), &path, &self.project_dir.join("caches"), None, self.shared_git())?;
+                let links = layr_objects::reflink::populate_workspace(Path::new(&src.path), &path, &self.project_dir.join("caches"), None, true)?;
                 ("line_fork", format!("fork {} -> {name}", src.name), Some((src, files, links)), Vec::new(), None)
             } else {
                 let (raw_seeds, main_tree) = self.populate_line(&rec, true)?;
@@ -577,55 +574,41 @@ impl Repo {
     }
 
     pub(crate) fn line_git_dirs(&self, line: &LineRecord) -> Result<Vec<PathBuf>> {
-        if self.shared_git() { return Ok(vec![self.checked_git_dir(line, Path::new(&line.path))?]); }
-        let mut dirs = Vec::new();
-        let mut seen = HashSet::new();
-        let mut push = |p: PathBuf| {
-            let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-            if seen.insert(key) { dirs.push(p); }
-        };
-        push(self.checked_git_dir(line, Path::new(&line.path))?);
-        if line.mount_kind == "fuse" {
-            push(self.project_dir.join("git").join(format!("{}.git", line.storage_key())));
-        }
-        Ok(dirs)
+        Ok(vec![self.checked_git_dir(line, Path::new(&line.path))?])
     }
 
     /// Identify our object pool by directory, including aliases such as
     /// /tmp and /private/tmp. Only repair a missing Layr pool after a move.
-    pub(crate) fn sync_git_alternates_if_stale(&self, dg: &Path) -> bool {
-        validate_or_repair_git_alternates(&self.project_dir, &self.pool.git_objects_dir(), self.shared_git(), dg, true)
+    pub(crate) fn sync_git_alternates_if_stale(&self, _dg: &Path) -> bool {
+        validate_or_repair_git_alternates(&self.project_dir, &self.pool.git_objects_dir(), true)
     }
 
     pub(crate) fn check_no_staged_git_index_edits(
-        &self, line: &LineRecord, head_oid: Option<&str>, include_stash: bool, require_synced: bool, allow_target: Option<&str>,
+        &self, line: &LineRecord, head_oid: Option<&str>, require_synced: bool, allow_target: Option<&str>,
     ) -> Result<()> {
-        self.check_no_staged_git_index_edits_with_tree(line, head_oid, include_stash, require_synced, allow_target, None)
+        self.check_no_staged_git_index_edits_with_tree(line, head_oid, require_synced, allow_target, None)
     }
 
     pub(crate) fn check_no_staged_git_index_edits_with_tree(
-        &self, line: &LineRecord, head_oid: Option<&str>, include_stash: bool, require_synced: bool, allow_target: Option<&str>,
+        &self, line: &LineRecord, head_oid: Option<&str>, require_synced: bool, allow_target: Option<&str>,
         known_head_tree: Option<&BTreeMap<String, crate::repo_merge::GitTreeLeaf>>,
     ) -> Result<()> {
         // Undo of a closed line checks the destination before recreating it.
-        if self.shared_git() && !Path::new(&line.path).try_exists()? && self.get_line(&line.name)?.is_none() {
+        if !Path::new(&line.path).try_exists()? && self.get_line(&line.name)?.is_none() {
             if self.get_archived_line(&line.name)?.is_some() { bail!("refused undo: archived line '{}' diverged", line.name); }
             return Ok(());
         }
         let dirs = self.line_git_dirs(line)?;
-        self.check_no_staged_git_index_edits_in(line, &dirs, head_oid, include_stash, require_synced, allow_target, known_head_tree)
+        self.check_no_staged_git_index_edits_in(line, &dirs, head_oid, require_synced, allow_target, known_head_tree)
     }
 
     fn check_no_staged_git_index_edits_in(
-        &self, line: &LineRecord, dirs: &[PathBuf], head_oid: Option<&str>, include_stash: bool, require_synced: bool,
+        &self, line: &LineRecord, dirs: &[PathBuf], head_oid: Option<&str>, require_synced: bool,
         allow_target: Option<&str>, known_head_tree: Option<&BTreeMap<String, crate::repo_merge::GitTreeLeaf>>,
     ) -> Result<()> {
         for dg in dirs {
             if !dg.is_dir() { continue; }
             self.sync_git_alternates_if_stale(dg);
-            if include_stash && !self.shared_git() && crate::git::clean_git_in(dg).args(["rev-parse", "--verify", "-q", "refs/stash"]).output().is_ok_and(|o| o.status.success()) {
-                bail!("line '{}' has native Git stashes; pop or drop them or pass --force", line.name);
-            }
             if !dg.join("HEAD").try_exists()? {
                 if crate::git::read_synced_index_head_checked(dg)?.is_some()
                     || dg.join("index").symlink_metadata().is_ok()
@@ -767,13 +750,7 @@ impl Repo {
         if line.mount_kind != "fuse" { return false; }
         let root = Path::new(&line.path);
         if !line.is_attached { return root.parent().is_none_or(|p| same_fs_dev(p, root)); }
-        let expected = if self.shared_git() {
-            let Ok(path) = self.registration_path(line) else { return true; };
-            path
-        } else {
-            let Some(git) = self.validated_project_subdir("git") else { return true; };
-            git.join(format!("{}.git", line.storage_key()))
-        };
+        let Ok(expected) = self.registration_path(line) else { return true; };
         // Layr writes the link from the uncanonicalized project dir (`/var/...` on macOS, any symlinked LAYR_HOME),
         // so compare the link's directory by identity. The name must be this line's mirror, and the mirror must not
         // be a symlink (refresh writes through it); a missing mirror still counts as online.
@@ -852,7 +829,6 @@ impl Repo {
             // A fresh lazy clone keeps `.git/HEAD` unborn until hydration, and a known Layr commit
             // matching `.git/layr-index-synced` is an unrefreshed offline mirror, not native drift.
             if line.mount_kind == "lazy" && git_head.is_none() && synced_head.is_none() { continue; }
-            if !self.shared_git() && let Some(ref oid) = git_head && synced_head == git_head && self.get_commit(oid)?.is_some() { continue; }
             let show = |o: Option<&str>| o.map_or_else(|| "<unborn>".into(), short_oid);
             let relation = match (git_head.as_deref(), layr_head) {
                 (Some(g), Some(l)) if crate::git::clean_git_in(dg).args(["merge-base", "--is-ancestor", l, g]).output().is_ok_and(|o| o.status.success()) => "ahead of",
@@ -865,7 +841,7 @@ impl Repo {
                     Some(h) => format!(", or `git reset --soft {}` to realign HEAD and keep files", short_oid(h)),
                     None => ", or `git update-ref -d HEAD` to restore unborn HEAD and keep files".into(),
                 };
-                if self.shared_git() { format!("save the native commit on another branch{reset}") } else { format!("inside that line run `layr snap -m ...` to record the working tree as a Layr commit{reset}") }
+                format!("save the native commit on another branch{reset}")
             };
             bail!("line '{}' ({}) has native Git HEAD {} ({relation} Layr head {}); {hint}",
                 line.name, line.path, show(git_head.as_deref()), show(layr_head));
@@ -875,10 +851,9 @@ impl Repo {
 
     /// Check the shared Git worktree registration's index and HEAD when the workspace folder is gone.
     pub(crate) fn check_missing_line_git_clean(&self, line: &LineRecord) -> Result<()> {
-        if !self.shared_git() { return Ok(()); }
         let dirs = vec![self.registration_path(line)?];
         self.check_no_staged_git_index_edits_in(
-            line, &dirs, line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str), false, false, None, None,
+            line, &dirs, line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str), false, None, None,
         )?;
         self.check_line_git_head_synced_in(line, &dirs)
     }
@@ -894,21 +869,14 @@ impl Repo {
     ) -> Result<()> {
         let name = &line.name;
         let root_git = Path::new(&line.path).join(".git");
-        if let Ok(meta) = fs::symlink_metadata(&root_git) {
-            if !self.shared_git() && !meta.file_type().is_symlink() && meta.is_file() {
-                bail!("line '{name}' has an unsupported .git gitfile; resolve it or pass --force");
-            }
-            if line.mount_kind == "fuse" && !self.vfs_offline(line) && !self.is_valid_line_git_dir(line, &root_git) {
-                bail!("line '{name}' has a modified .git link; restore it or pass --force");
-            }
+        if fs::symlink_metadata(&root_git).is_ok()
+            && line.mount_kind == "fuse" && !self.vfs_offline(line) && !self.is_valid_line_git_dir(line, &root_git)
+        {
+            bail!("line '{name}' has a modified .git link; restore it or pass --force");
         }
-        self.check_no_staged_git_index_edits_with_tree(line, line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str), true, false, None, main_tree)?;
+        self.check_no_staged_git_index_edits_with_tree(line, line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str), false, None, main_tree)?;
         let native = self.scan_line_native_only_refs(line, false, false)?;
-        let blocking: Vec<&ScannedNativeRef> = if self.shared_git() {
-            native.iter().filter(|r| is_private_worktree_ref(&r.info.name)).collect()
-        } else {
-            native.iter().collect()
-        };
+        let blocking: Vec<&ScannedNativeRef> = native.iter().filter(|r| is_private_worktree_ref(&r.info.name)).collect();
         if !blocking.is_empty() {
             let qname = shell_quote_arg(name);
             let shown: Vec<String> = blocking.iter().take(5)
@@ -942,7 +910,7 @@ impl Repo {
             bail!("newer schema version {version}, upgrade Layr first");
         }
         let pool = layr_objects::ObjectPool::open_readonly(home.join("objects"));
-        let shared = project_dir.join("common.git").symlink_metadata().is_ok_and(|m| m.is_dir());
+        Self::require_common_git_dir(&project_dir, project)?;
         let (active, archived) = Self::load_lines_for_native_scan(&home, &project_dir, &db)?;
         let mut out = Vec::new();
         let mut seen_shared = HashSet::new();
@@ -960,9 +928,9 @@ impl Repo {
         };
         for (line, is_archived) in &scan_set {
             for item in Self::scan_line_native_only_refs_conn(
-                &project_dir, &pool, &db, shared, line, *is_archived, false,
+                &project_dir, &pool, &db, line, *is_archived, false,
             )? {
-                if shared && line_name.is_none()
+                if line_name.is_none()
                     && !is_private_worktree_ref(&item.info.name)
                     && !seen_shared.insert(item.info.name.clone())
                 {
@@ -987,12 +955,12 @@ impl Repo {
             bail!("newer schema version {version}, upgrade Layr first");
         }
         let pool = layr_objects::ObjectPool::open_readonly(home.join("objects"));
-        let shared = project_dir.join("common.git").symlink_metadata().is_ok_and(|m| m.is_dir());
+        Self::require_common_git_dir(&project_dir, project)?;
         let (active, _) = Self::load_lines_for_native_scan(&home, &project_dir, &db)?;
         let active_names: HashSet<String> = active.iter().map(|l| l.name.clone()).collect();
         let line = active.into_iter().find(|l| l.name == line_name)
             .ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
-        let native = Self::scan_line_native_only_refs_conn(&project_dir, &pool, &db, shared, &line, false, false)?;
+        let native = Self::scan_line_native_only_refs_conn(&project_dir, &pool, &db, &line, false, false)?;
         let chosen = Self::select_and_validate_native_refs_conn(&db, line_name, &active_names, native, selected)?;
         let imported_tags = chosen.iter().filter(|r| r.info.name.starts_with("refs/tags/")).map(|r| r.info.name.clone()).collect();
         Ok(NativeRefImportReport {
@@ -1019,7 +987,6 @@ impl Repo {
             return Self::preview_native_ref_import_readonly(&self.home, &self.project, line_name, selected);
         }
         let _ws_lock = self.lock_line_workspace(line_name)?;
-        let _gate = self.lock_git_migration_shared()?;
         let line = self.require_line(line_name)?;
         let native = self.scan_line_native_only_refs(&line, false, true)?;
         let active_lines: HashSet<String> = self.list_lines()?.into_iter().map(|l| l.name).collect();
@@ -1070,7 +1037,7 @@ impl Repo {
         };
 
         // Revalidate Git dirs (no repair) and raw refs (exact OID + non-symbolic) before committing.
-        let valid_dirs = Self::validated_line_git_dirs_for_scan(&self.project_dir, &self.pool.git_objects_dir(), self.shared_git(), &line, false, false)?;
+        let valid_dirs = Self::validated_line_git_dirs_for_scan(&self.project_dir, &self.pool.git_objects_dir(), &line, false, false)?;
         for dg in by_dir.keys() {
             if !valid_dirs.contains(dg) { bail!("Git directory '{}' for line '{line_name}' changed during import; retry", dg.display()); }
             let raw_now: HashMap<String, (String, Option<String>)> = Self::read_raw_git_refs(dg, line_name)?.into_iter().map(|r| (r.name, (r.oid, r.symref))).collect();
@@ -1119,7 +1086,6 @@ impl Repo {
             Ok(())
         })?;
         drop(imports);
-        drop(_gate);
         drop(_ws_lock);
         let imported_names: Vec<&str> = chosen.iter().map(|r| r.info.name.as_str()).collect();
         self.mirror_moved_main_refs(&imported_names);
@@ -1206,79 +1172,39 @@ impl Repo {
     }
 
     fn validated_line_git_dirs_for_scan(
-        project_dir: &Path, pool_git_dir: &Path, shared: bool, line: &LineRecord,
+        project_dir: &Path, pool_git_dir: &Path, line: &LineRecord,
         archived: bool, allow_repair_alternates: bool,
     ) -> Result<Vec<PathBuf>> {
         let name = &line.name;
         Self::validate_line_name(name)?;
-        let check_alt = |dg: &Path| validate_or_repair_git_alternates(project_dir, pool_git_dir, shared, dg, allow_repair_alternates);
-        if shared {
-            let common = project_dir.join("common.git");
-            let id = Self::registration_id(line)?;
-            let reg = common.join("worktrees").join(id);
-            if !common.symlink_metadata().is_ok_and(|m| m.is_dir())
-                || !common.join("worktrees").symlink_metadata().is_ok_and(|m| m.is_dir())
-                || !reg.symlink_metadata().is_ok_and(|m| m.is_dir())
-                || !check_alt(&reg)
+        let common = project_dir.join("common.git");
+        let id = Self::registration_id(line)?;
+        let reg = common.join("worktrees").join(id);
+        if !common.symlink_metadata().is_ok_and(|m| m.is_dir())
+            || !common.join("worktrees").symlink_metadata().is_ok_and(|m| m.is_dir())
+            || !reg.symlink_metadata().is_ok_and(|m| m.is_dir())
+            || !validate_or_repair_git_alternates(project_dir, pool_git_dir, allow_repair_alternates)
+        {
+            bail!("line '{name}' does not have a valid shared Layr Git registration");
+        }
+        for f in ["locked", "commondir", "gitdir", "HEAD"] {
+            if !reg.join(f).symlink_metadata().is_ok_and(|m| m.is_file()) {
+                bail!("line '{name}' has invalid worktree metadata ({f})");
+            }
+        }
+        if fs::read_to_string(reg.join("commondir"))?.trim() != "../.." {
+            bail!("line '{name}' has invalid Git commondir");
+        }
+        if !archived {
+            let root = Path::new(&line.path);
+            if root.join(".git").symlink_metadata().is_ok()
+                && (root.join(".git").symlink_metadata()?.is_symlink() != (line.mount_kind == "fuse")
+                    || crate::resolve_line_git_dir(root)? != reg.canonicalize()?)
             {
-                bail!("line '{name}' does not have a valid shared Layr Git registration");
+                bail!("line '{name}' has a modified .git link");
             }
-            for f in ["locked", "commondir", "gitdir", "HEAD"] {
-                if !reg.join(f).symlink_metadata().is_ok_and(|m| m.is_file()) {
-                    bail!("line '{name}' has invalid worktree metadata ({f})");
-                }
-            }
-            if fs::read_to_string(reg.join("commondir"))?.trim() != "../.." {
-                bail!("line '{name}' has invalid Git commondir");
-            }
-            if !archived {
-                let root = Path::new(&line.path);
-                if root.join(".git").symlink_metadata().is_ok()
-                    && (root.join(".git").symlink_metadata()?.is_symlink() != (line.mount_kind == "fuse")
-                        || crate::resolve_line_git_dir(root)? != reg.canonicalize()?)
-                {
-                    bail!("line '{name}' has a modified .git link");
-                }
-            }
-            return Ok(vec![reg]);
         }
-        if line.mount_kind == "fuse" {
-            let git_root = project_dir.join("git");
-            if !git_root.symlink_metadata().is_ok_and(|m| m.is_dir()) { return Ok(Vec::new()); }
-            let dg = git_root.join(format!("{}.git", line.storage_key()));
-            match dg.symlink_metadata() {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-                Err(e) => return Err(e.into()),
-                Ok(m) if !m.is_dir() => bail!("line '{name}' host Git mirror is not a plain directory"),
-                Ok(_) => {}
-            }
-            if dg.join("commondir").symlink_metadata().is_ok() || !check_alt(&dg) {
-                bail!("line '{name}' host Git directory is not a valid Layr Git mirror");
-            }
-            return Ok(vec![dg]);
-        }
-        let root = Path::new(&line.path);
-        match root.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && (line.mount_kind == "lazy" || archived) => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-            Ok(m) if !m.is_dir() => bail!("line '{name}' workspace is not a plain directory"),
-            Ok(_) => {}
-        }
-        if !archived && line.is_attached && root.canonicalize()? != root {
-            bail!("line '{name}' has an invalid attached workspace path");
-        }
-        let dg = root.join(".git");
-        match dg.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && line.mount_kind == "lazy" => return Ok(Vec::new()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-            Ok(m) if !m.is_dir() => bail!("line '{name}' .git is not a plain directory; refuse untrusted Git mirror"),
-            Ok(_) => {}
-        }
-        if dg.join("commondir").symlink_metadata().is_ok() || !check_alt(&dg) {
-            bail!("line '{name}' .git is not a valid Layr Git mirror");
-        }
-        Ok(vec![dg])
+        Ok(vec![reg])
     }
 
     fn scan_line_native_only_refs(
@@ -1286,7 +1212,7 @@ impl Repo {
     ) -> Result<Vec<ScannedNativeRef>> {
         self.db.read(|conn| {
             Self::scan_line_native_only_refs_conn(
-                &self.project_dir, &self.pool, conn, self.shared_git(), line, archived, allow_repair_alternates,
+                &self.project_dir, &self.pool, conn, line, archived, allow_repair_alternates,
             )
         })
     }
@@ -1328,13 +1254,13 @@ impl Repo {
 
     fn scan_line_native_only_refs_conn(
         project_dir: &Path, pool: &layr_objects::ObjectPool, conn: &rusqlite::Connection,
-        shared: bool, line: &LineRecord, archived: bool, allow_repair_alternates: bool,
+        line: &LineRecord, archived: bool, allow_repair_alternates: bool,
     ) -> Result<Vec<ScannedNativeRef>> {
         let name = &line.name;
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         let dirs = Self::validated_line_git_dirs_for_scan(
-            project_dir, &pool.git_objects_dir(), shared, line, archived, allow_repair_alternates,
+            project_dir, &pool.git_objects_dir(), line, archived, allow_repair_alternates,
         )?;
         let own_ref = Self::line_attached_ref(line);
         let mut commit_stmt = conn.prepare_cached("SELECT 1 FROM commits WHERE oid = ?1")?;
@@ -1417,19 +1343,13 @@ impl Repo {
     /// Delete line `name`, retiring owned directories via O(1) rename into `<project_dir>/.layr-trash/`
     /// (falling back to synchronous removal only if atomic trash move is unavailable).
     pub fn line_delete(&self, name: &str, force: bool) -> Result<()> {
-        let pruned = self.line_delete_returning_ref(name, force)?;
-        self.prune_closed_line_ref(pruned);
-        Ok(())
-    }
-
-    pub fn line_delete_returning_ref(&self, name: &str, force: bool) -> Result<Option<(String, HashSet<String>)>> {
         let _lock = self.lock_line_workspace(name)?;
         if !force { self.check_line_clean_for_delete_unlocked(name)?; }
         self.delete_checked_line(name, force)
     }
 
     /// The caller has already checked the workspace or explicitly requested force.
-    pub fn delete_checked_line(&self, name: &str, force: bool) -> Result<Option<(String, HashSet<String>)>> {
+    pub fn delete_checked_line(&self, name: &str, force: bool) -> Result<()> {
         if name == crate::layer::MAIN_LAYER { bail!("cannot delete primary line 'main'"); }
         let line = self.require_line(name)?;
         if !force && !Path::new(&line.path).is_absolute() { bail!("line '{name}' has an ambiguous relative path '{}'; pass --force to remove metadata", line.path); }
@@ -1458,29 +1378,23 @@ impl Repo {
             }
         }
         let line_ref = format!("refs/heads/{name}");
-        let deleted_oids: Option<HashSet<String>> = self.with_worktree_rollback(|changes| self.write_op("line_delete", &format!("delete line {name}"), |tx| {
-            let explicit = line.attached_ref.as_deref() == Some(line_ref.as_str()) || (self.shared_git() && line.attached_ref.is_none());
-            let implicit_head = line.layer_heads.get(crate::layer::MAIN_LAYER).filter(|_| line.attached_ref.is_none());
-            let written = if !self.shared_git() && (explicit || implicit_head.is_some()) {
-                Self::line_written_ref_oids_tx(tx, &line, &line_ref)?
-            } else { HashSet::new() };
+        self.with_worktree_rollback(|changes| self.write_op("line_delete", &format!("delete line {name}"), |tx| {
+            let explicit = line.attached_ref.as_deref() == Some(line_ref.as_str()) || line.attached_ref.is_none();
             tx.execute("DELETE FROM lines WHERE name = ?1", params![name])?;
             Self::clear_stat_cache_tx(tx, name)?;
-            // An implicit branch goes only while it still points at the head this line wrote.
-            let required_target = implicit_head.filter(|h| !explicit && written.contains(*h));
-            let oid: Option<String> = if explicit || required_target.is_some() {
+            let oid: Option<String> = if explicit {
                 tx.query_row(
-                    "DELETE FROM refs WHERE layer = 'main' AND name = ?1 AND (?2 IS NULL OR target_oid = ?2) AND immutable = 0 AND NOT EXISTS (SELECT 1 FROM lines WHERE attached_ref = ?1) AND NOT EXISTS (SELECT 1 FROM archived_lines WHERE json_extract(row_json, '$.attached_ref') = ?1) RETURNING target_oid",
-                    params![line_ref, required_target], |r| r.get(0),
+                    "DELETE FROM refs WHERE layer = 'main' AND name = ?1 AND immutable = 0 AND NOT EXISTS (SELECT 1 FROM lines WHERE attached_ref = ?1) AND NOT EXISTS (SELECT 1 FROM archived_lines WHERE json_extract(row_json, '$.attached_ref') = ?1) RETURNING target_oid",
+                    params![line_ref], |r| r.get(0),
                 ).optional()?
             } else { None };
             tx.execute("DELETE FROM refs WHERE layer != 'main' AND name = ('refs/layers/' || layer || '/heads/' || ?1) AND immutable = 0", params![name])?;
-            if self.shared_git() && explicit {
+            if explicit {
                 if !force && oid.is_none() && line.layer_heads.contains_key("main") { bail!("cannot release owned branch {line_ref}"); }
                 self.release_worktree(&line, oid.as_deref(), force)?;
                 if !force { changes.push(crate::git_store::WorktreeUndo::Reattach(line.clone())); }
             }
-            Ok(oid.map(|final_oid| { let mut all = written; all.insert(final_oid); all }))
+            Ok(())
         }))?;
         let retire = |target: &Path, kind: &str| {
             let gone = crate::repo_gc::move_to_trash(&self.project_dir, target, kind)
@@ -1496,9 +1410,11 @@ impl Repo {
         {
             retire(&canon_managed, "line");
         }
-        if self.shared_git() && (!line.is_attached || line.mount_kind == "fuse") {
-            let dg = self.registration_path(&line)?;
-            if dg.symlink_metadata().is_ok_and(|m| m.is_dir()) { retire(&dg, "git"); }
+        if (!line.is_attached || line.mount_kind == "fuse")
+            && let Ok(dg) = self.registration_path(&line)
+            && dg.symlink_metadata().is_ok_and(|m| m.is_dir())
+        {
+            retire(&dg, "git");
         }
         // `validate_line_name` forbids leading `-` while `new_line_storage_id()` always begins with `-`,
         // so `storage_key()` is disjoint between legacy (`storage_id = NULL`) and modern lines.
@@ -1519,7 +1435,7 @@ impl Repo {
             }
         }
         self.retire_line_cache(&line, retire);
-        Ok(deleted_oids.map(|oids| (line_ref, oids)))
+        Ok(())
     }
 
     /// Retire a removed line's materialized native caches (`<project_dir>/caches/<name>`):

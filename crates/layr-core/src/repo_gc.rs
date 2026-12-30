@@ -711,23 +711,6 @@ pub(crate) fn dir_has_direct_project_db(dir: &Path) -> bool {
         && !matches!(crate::db::ProjectDb::probe_layr_project_db(&db), Some(false))
 }
 
-pub(crate) fn remove_git_tree(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use anyhow::Context;
-        let dev = path.parent().and_then(path_dev).context("missing Git tree parent")?;
-        let mounts = read_active_mount_points().context("cannot read mounts for Git cleanup")?;
-        remove_dir_same_dev(path, dev, &mounts)
-    }
-    #[cfg(not(unix))]
-    {
-        if !remove_dir_safe_inner(path, None, &HashSet::new(), None) {
-            bail!("cannot remove Git tree {}", path.display());
-        }
-        Ok(())
-    }
-}
-
 /// Single-pass bottom-up safe remover. Returns `true` if removed, `false` if preserved, cancelled,
 /// or an I/O error prevented safe removal. Always preserves mount points and Layr project DBs.
 fn remove_dir_safe_inner(
@@ -1524,10 +1507,12 @@ fn gc_keeps_import_pack_whose_index_entry_for_a_live_object_is_damaged() {
     assert!(!pc.pool.git_path(&blob).try_exists().unwrap(), "commit should reuse the pack without a loose copy");
     assert!(pc.pool.has_git(&blob), "the blob must still be in the import pack");
     fs::remove_dir_all(home.join("projects/pa")).unwrap();
-    // No native `.git` (an offline line): only the database walk marks the blob live, so the
+    // No native `.git` references (only the database walk marks the blob live), so the
     // pack's own index decides. A native `git rev-list` would fail on the damage and stop GC.
     fs::remove_file(Path::new(&line.path).join(".git")).unwrap();
-    fs::remove_dir_all(pc.common_git()).unwrap();
+    let _ = fs::remove_file(pc.common_git().join("refs/heads/main"));
+    let _ = fs::remove_dir_all(pc.common_git().join("worktrees"));
+    fs::create_dir_all(pc.common_git().join("worktrees")).unwrap();
     let rep = Repo::gc_all_projects(&home, Duration::ZERO).unwrap();
     assert_eq!(rep.git_packs_removed, 0, "pc still needs one object of the pack: {rep:?}");
 

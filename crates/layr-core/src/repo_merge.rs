@@ -583,7 +583,7 @@ impl Repo {
         let root = Path::new(&line.path);
         if old_oid != new_oid {
             let pending = self.read_pending_workspace_json(&line.name)?.and(new_oid);
-            self.check_no_staged_git_index_edits(line, old_oid, false, true, pending)?;
+            self.check_no_staged_git_index_edits(line, old_oid, true, pending)?;
         }
         let mut diff = Vec::new();
         let mut idx_diff = BTreeMap::new();

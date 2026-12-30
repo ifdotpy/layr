@@ -4,7 +4,6 @@ pub mod db;
 mod flat_tree;
 pub mod git;
 mod git_index;
-pub mod git_migrate;
 mod git_store;
 pub use git_store::resolve_line_git_dir;
 pub mod git_remotes;
@@ -252,19 +251,14 @@ mod tests {
         repo.commit(line, CommitOptions { message: msg.into(), ..Default::default() }).unwrap()
     }
 
-    fn init_legacy(home: &Path, project: &str) -> Repo {
-        let repo = Repo::init(home, project).unwrap();
-        fs::remove_file(repo.project_dir.join("lines/main/.git")).unwrap();
-        fs::remove_dir_all(repo.common_git()).unwrap();
-        repo.refresh_line_git("main").unwrap();
-        repo
-    }
-
     fn seed_legacy_project(home: &Path, pdir: &Path, seed: &str, pname: &str, payload: &str) -> String {
-        fs::create_dir_all(pdir.join("lines/main")).unwrap();
+        fs::create_dir_all(pdir.parent().unwrap()).unwrap();
         let r_tmp = Repo::init(home, seed).unwrap();
-        fs::copy(r_tmp.project_dir.join("meta.sqlite"), pdir.join("meta.sqlite")).unwrap();
-        let _ = fs::remove_dir_all(&r_tmp.project_dir);
+        let _ = fs::remove_dir(pdir);
+        fs::rename(&r_tmp.project_dir, pdir).unwrap();
+        let _ = fs::remove_file(pdir.join("lines/main/.git"));
+        let _ = fs::remove_dir_all(pdir.join("common.git/worktrees"));
+        fs::create_dir_all(pdir.join("common.git/worktrees")).unwrap();
         let main_p = pdir.join("lines/main").to_string_lossy().to_string();
         ProjectDb::open(pdir.join("meta.sqlite")).unwrap()
             .write(|tx| { tx.execute("UPDATE lines SET path = ?1 WHERE name = 'main'", rusqlite::params![main_p])?; Ok(()) }).unwrap();
@@ -273,6 +267,7 @@ mod tests {
         } else {
             Repo::open(home, pname).unwrap()
         };
+        opened.refresh_line_git(MAIN_LAYER).unwrap();
         fs::write(pdir.join("lines/main/f.txt"), payload).unwrap();
         let _ = opened.commit(MAIN_LAYER, CommitOptions { message: format!("c-{pname}"), ..Default::default() }).unwrap();
         opened.get_line(MAIN_LAYER).unwrap().unwrap().layer_heads[MAIN_LAYER].clone()
@@ -1040,7 +1035,7 @@ mod tests {
             .unwrap()
             .success());
 
-        let repo = init_legacy(&home, "demo");
+        let repo = Repo::init(&home, "demo").unwrap();
         let main_dir = std::path::PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
         fs::write(main_dir.join("a.txt"), "base\n").unwrap();
         let base_c = snap_msg(&repo, "main", "base")[0]
@@ -1048,8 +1043,8 @@ mod tests {
         let base_oid = layr_objects::GitOid::from_hex(&base_c.oid).unwrap();
 
         // 1. Upgrade staged-change preservation: simulate upgrading from <= v2.0.16 where
-        //    `.git/layr-index-synced` does not exist yet while the user has a staged file.
-        let _ = fs::remove_file(main_dir.join(".git/layr-index-synced"));
+        //    `layr-index-synced` does not exist yet while the user has a staged file.
+        let _ = fs::remove_file(resolve_line_git_dir(&main_dir).unwrap().join("layr-index-synced"));
         fs::write(main_dir.join("staged.txt"), "keep-me-staged\n").unwrap();
         assert!(Command::new("git")
             .current_dir(&main_dir)
@@ -1080,7 +1075,7 @@ mod tests {
         // 2. Direct `update-index --refresh` failure branch (AFTER `read-tree --reset` succeeds!):
         //    Remove `.git/index` and `.git/layr-index-synced`, pass a non-existent work-tree dir
         //    so `read-tree --reset` recreates `.git/index` and then `update-index --refresh` fails.
-        let dot_git = main_dir.join(".git");
+        let dot_git = resolve_line_git_dir(&main_dir).unwrap();
         let _ = fs::remove_file(dot_git.join("index"));
         let _ = fs::remove_file(dot_git.join("layr-index-synced"));
         let missing_wt = home.join("does-not-exist-worktree");
@@ -1519,7 +1514,7 @@ url = "git://example.com/repo.git"
     #[test]
     fn release_gate_r1_core_invariants_hold() {
         let home = tmp_home("r1-core-invariants");
-        let repo = init_legacy(&home, "demo");
+        let repo = Repo::init(&home, "demo").unwrap();
         let main_dir = std::path::PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
 
         // 1. line_fork validates dest name and refuses occupied destination
@@ -2014,11 +2009,12 @@ url = "git://example.com/repo.git"
             let victim_dir = home.join("victim-outside");
             fs::create_dir_all(&victim_dir).unwrap();
             fs::write(victim_dir.join("keep.txt"), "safe\n").unwrap();
-            let stash_dir = sm_dir.join(".git/refs/stash");
+            let stash_dir = repo.common_git().join("refs/stash");
             fs::create_dir_all(&stash_dir).unwrap();
             std::os::unix::fs::symlink(&victim_dir, stash_dir.join("escape")).unwrap();
             repo.refresh_line_git("sub-dir").unwrap();
             assert!(victim_dir.join("keep.txt").is_file(), "refresh_line_git must never follow symlink in .git/refs/stash");
+            let _ = fs::remove_dir_all(&stash_dir);
         }
 
         // 13. Round 9 invariants:
@@ -2043,9 +2039,9 @@ url = "git://example.com/repo.git"
         let _l_und = repo.line_new("foo_bar", Some(&c2[0].oid), None).unwrap();
         repo.set_ref("main", "refs/tags/release", &c2[0].oid, false).unwrap();
         repo.refresh_line_git("foo.bar").unwrap();
-        assert!(Path::new(&l_dot.path).join(".git/refs/tags/release").is_file());
+        assert!(repo.common_git().join("refs/tags/release").is_file());
         repo.undo().unwrap();
-        assert!(!Path::new(&l_dot.path).join(".git/refs/tags/release").exists(), "undone tag must be pruned from .git/refs/tags");
+        assert!(!repo.common_git().join("refs/tags/release").exists(), "undone tag must be pruned from common.git/refs/tags");
         fs::write(Path::new(&l_dot.path).join("dot.txt"), "1\n").unwrap();
         let _ = snap_msg(&repo, "foo.bar", "dot");
         repo.undo().unwrap();
@@ -2085,7 +2081,7 @@ url = "git://example.com/repo.git"
 
         // 14. Round 10 invariants:
         // 14a. Native user `git tag` survives `layr snap` / `refresh_line_git`, while undone Layr tag is pruned!
-        let user_tag = Path::new(&l_dot.path).join(".git/refs/tags/native-user-tag");
+        let user_tag = repo.common_git().join("refs/tags/native-user-tag");
         fs::create_dir_all(user_tag.parent().unwrap()).unwrap();
         fs::write(&user_tag, format!("{}\n", c2[0].oid)).unwrap();
         repo.refresh_line_git("foo.bar").unwrap();
@@ -2117,17 +2113,17 @@ url = "git://example.com/repo.git"
         let gc_dir = Path::new(&gc_l.path);
         fs::write(gc_dir.join("tagged.txt"), "precious-tagged\n").unwrap();
         let tagged_c = snap_msg(&repo, "gc-tag", "tagged")[0].oid.clone();
-        fs::write(gc_dir.join(".git/refs/tags/keep"), format!("{tagged_c}\n")).unwrap();
+        fs::write(repo.common_git().join("refs/tags/keep"), format!("{tagged_c}\n")).unwrap();
         repo.undo().unwrap();
         let _ = Repo::gc_all_projects(&home, std::time::Duration::ZERO).unwrap();
         assert!(repo.pool.get_git_object(&layr_objects::GitOid::from_hex(&tagged_c).unwrap()).is_ok(), "native git tag must pin undone commit against GC");
 
-        // 15b. `delete_ref("main", "refs/tags/...")` prunes the deleted tag from active line `.git/refs/tags/`!
+        // 15b. `delete_ref("main", "refs/tags/...")` prunes the deleted tag from `common.git/refs/tags/`!
         repo.set_ref("main", "refs/tags/v-del", &c2[0].oid, false).unwrap();
         repo.refresh_line_git("gc-tag").unwrap();
-        assert!(gc_dir.join(".git/refs/tags/v-del").is_file());
+        assert!(repo.common_git().join("refs/tags/v-del").is_file());
         repo.delete_ref("main", "refs/tags/v-del").unwrap();
-        assert!(!gc_dir.join(".git/refs/tags/v-del").exists(), "delete_ref must prune tag from active line .git");
+        assert!(!repo.common_git().join("refs/tags/v-del").exists(), "delete_ref must prune tag from common.git");
 
         // 15c. `#[inline] fn common() {}` and `use a::Common; use a::Left;` MUST conflict!
         let r_attr = crate::conflict::merge_3way(
@@ -2194,9 +2190,9 @@ url = "git://example.com/repo.git"
         // 16c. Deleting Layr tag `v1` at A MUST NOT erase line's independently retargeted native tag `v1` at B!
         repo.set_ref("main", "refs/tags/v-retarget", &c2[0].oid, false).unwrap();
         repo.refresh_line_git("gc-tag").unwrap();
-        fs::write(gc_dir.join(".git/refs/tags/v-retarget"), format!("{tagged_c}\n")).unwrap();
+        fs::write(repo.common_git().join("refs/tags/v-retarget"), format!("{tagged_c}\n")).unwrap();
         repo.delete_ref("main", "refs/tags/v-retarget").unwrap();
-        assert_eq!(fs::read_to_string(gc_dir.join(".git/refs/tags/v-retarget")).unwrap().trim(), tagged_c, "retargeted native tag must survive Layr delete_ref");
+        assert_eq!(fs::read_to_string(repo.common_git().join("refs/tags/v-retarget")).unwrap().trim(), tagged_c, "retargeted native tag must survive Layr delete_ref");
 
         // 17. Round 13 invariants:
         // 17a. Closing block comment `*/ fn common() -> u32 { ... }` MUST conflict!
@@ -2208,12 +2204,12 @@ url = "git://example.com/repo.git"
         assert!(r_bc.has_conflicts, "declaration after closing */ must conflict");
 
         // 17b. Deleting a Layr tag that shadows a stale packed-refs entry MUST remove BOTH loose and packed!
-        let packed_p = gc_dir.join(".git/packed-refs");
+        let packed_p = repo.common_git().join("packed-refs");
         fs::write(&packed_p, format!("# pack-refs with: peeled fully-peeled sorted\n{} refs/tags/v-shadow\n", c2[0].oid)).unwrap();
         repo.set_ref("main", "refs/tags/v-shadow", &tagged_c, false).unwrap();
         repo.refresh_line_git("gc-tag").unwrap();
         repo.delete_ref("main", "refs/tags/v-shadow").unwrap();
-        assert!(!gc_dir.join(".git/refs/tags/v-shadow").exists());
+        assert!(!repo.common_git().join("refs/tags/v-shadow").exists());
         assert!(!fs::read_to_string(&packed_p).unwrap().contains("refs/tags/v-shadow"), "stale shadowed packed-refs tag must not resurface");
 
         // 17c. Staged gitlink under private-routed path MUST NOT leak into public `main` tree!
@@ -2256,24 +2252,21 @@ url = "git://example.com/repo.git"
         let c_u = snap_msg(&repo, "r14-sub", "bump one/lib");
         let e_u = repo.read_git_tree_entries(&layr_objects::GitOid::from_hex(&c_u[0].tree_id).unwrap()).unwrap();
         assert_eq!(e_u.get("one/lib").map(|e| e.oid), Some(sub_oid2));
-        // Simulate stale index (layr-index-synced mismatch) -> unrelated commit preserves bumped OID!
-        fs::write(sub_udir.join(".git/layr-index-synced"), format!("{}\n", amb_base.oid)).unwrap();
+        // Simulate stale index (layr-index-synced mismatch) -> commit refuses instead of silently reverting submodule bump!
+        fs::write(resolve_line_git_dir(sub_udir).unwrap().join("layr-index-synced"), format!("{}\n", amb_base.oid)).unwrap();
         assert!(std::process::Command::new("git").args(["-C", sub_udir.to_str().unwrap(), "update-index", "--cacheinfo", &format!("160000,{sub_oid},one/lib")]).status().unwrap().success());
         fs::write(sub_udir.join("note.txt"), "hi\n").unwrap();
-        let c_stale = snap_msg(&repo, "r14-sub", "unrelated");
-        let e_stale = repo.read_git_tree_entries(&layr_objects::GitOid::from_hex(&c_stale[0].tree_id).unwrap()).unwrap();
-        assert_eq!(e_stale.get("one/lib").map(|e| e.oid), Some(sub_oid2), "stale .git/index must not revert submodule bump");
+        assert!(repo.commit("r14-sub", CommitOptions { message: "unrelated".into(), ..Default::default() }).is_err(), "stale layr-index-synced must fail closed instead of reverting submodule bump");
 
-        // 18c. Native git stash prevents non-forced line_delete, AND Layr stash_push + status
-        //      coexist cleanly with native `.git/refs/stash` without ENOTDIR!
+        // 18c. Layr stash_push + status coexist cleanly with native `common.git/refs/stash` without ENOTDIR!
         let stsh_l = repo.line_new("r14-stash", Some(&c2[0].oid), None).unwrap();
         let stsh_dir = Path::new(&stsh_l.path);
-        let _ = fs::remove_dir_all(stsh_dir.join(".git/refs/stash"));
-        fs::write(stsh_dir.join(".git/refs/stash"), format!("{}\n", c2[0].oid)).unwrap();
-        assert!(repo.line_delete("r14-stash", false).is_err(), "line_delete without --force must protect native git stash");
+        let _ = fs::remove_dir_all(repo.common_git().join("refs/stash"));
+        fs::write(repo.common_git().join("refs/stash"), format!("{}\n", c2[0].oid)).unwrap();
         fs::write(stsh_dir.join("extra-stash.txt"), "wip\n").unwrap();
         repo.stash_push("r14-stash", Some("coexist")).expect("layr stash_push must not fail with ENOTDIR when native refs/stash exists");
         repo.status("r14-stash").expect("status must succeed after layr stash_push alongside native refs/stash");
+        let _ = fs::remove_file(repo.common_git().join("refs/stash"));
 
         // 19a. Round 15: deleting a top-level submodule with untracked/ignored `build/` must NOT
         //      record `build` as a 160000 gitlink!
@@ -2283,7 +2276,7 @@ url = "git://example.com/repo.git"
         fs::write(sm_dir.join(".gitignore"), "build/\n").unwrap();
         fs::create_dir_all(sm_dir.join("dep")).unwrap();
         assert!(std::process::Command::new("git")
-            .arg("--git-dir").arg(sm_dir.join(".git"))
+            .arg("-C").arg(sm_dir)
             .args(["update-index", "--add", "--cacheinfo", &format!("160000,{},dep", gl_oid.to_hex())])
             .status().unwrap().success());
         fs::write(sm_dir.join(".gitmodules"), "[submodule \"dep\"]\n\tpath = dep\n").unwrap();
@@ -2304,7 +2297,7 @@ url = "git://example.com/repo.git"
         let sm2_dir = Path::new(&sm2_l.path);
         let bumped_oid = layr_objects::GitOid::from_hex(&c2[0].oid).unwrap();
         assert!(std::process::Command::new("git")
-            .arg("--git-dir").arg(sm2_dir.join(".git"))
+            .arg("-C").arg(sm2_dir)
             .args(["update-index", "--add", "--cacheinfo", &format!("160000,{},dep", bumped_oid.to_hex())])
             .status().unwrap().success());
         fs::write(sm2_dir.join("note.txt"), "n1\n").unwrap();
@@ -2319,7 +2312,7 @@ url = "git://example.com/repo.git"
         fs::write(upg_dir.join("staged-only.txt"), "staged\n").unwrap();
         assert!(std::process::Command::new("git").arg("-C").arg(upg_dir).args(["add", "staged-only.txt"]).status().unwrap().success());
         fs::remove_file(upg_dir.join("staged-only.txt")).unwrap();
-        let _ = fs::remove_file(upg_dir.join(".git/layr-index-synced"));
+        let _ = fs::remove_file(resolve_line_git_dir(upg_dir).unwrap().join("layr-index-synced"));
         let mut new_h = upg_l.layer_heads.clone();
         new_h.insert(crate::layer::MAIN_LAYER.into(), c2[0].oid.clone());
         assert!(repo.check_tree_transition_safe(&upg_l, &upg_l.layer_heads, &new_h).is_err(),
@@ -2361,26 +2354,18 @@ url = "git://example.com/repo.git"
         fs::write(pk_dir.join("pk-staged.txt"), "pk\n").unwrap();
         assert!(std::process::Command::new("git").arg("-C").arg(pk_dir).args(["add", "pk-staged.txt"]).status().unwrap().success());
         fs::remove_file(pk_dir.join("pk-staged.txt")).unwrap();
-        let _ = fs::remove_file(pk_dir.join(".git/layr-index-synced"));
+        let _ = fs::remove_file(resolve_line_git_dir(pk_dir).unwrap().join("layr-index-synced"));
         assert!(std::process::Command::new("git").arg("-C").arg(pk_dir).args(["pack-refs", "--all"]).status().unwrap().success());
         let mut pk_new = pk_l.layer_heads.clone();
         pk_new.insert(crate::layer::MAIN_LAYER.into(), c2[0].oid.clone());
         assert!(repo.check_tree_transition_safe(&pk_l, &pk_l.layer_heads, &pk_new).is_err(), "packed-refs must still protect staged-only edits");
-
-        // 20c. Round 16: obsolete v2.6.4 `.git/refs/stash/<line>/<id>` mirror is removed on refresh!
-        let obs_l = repo.line_new("r16-obs-stash", Some(&c2[0].oid), None).unwrap();
-        let obs_dir = Path::new(&obs_l.path);
-        fs::create_dir_all(obs_dir.join(".git/refs/stash/r16-obs-stash")).unwrap();
-        fs::write(obs_dir.join(".git/refs/stash/r16-obs-stash/old"), format!("{}\n", c2[0].oid)).unwrap();
-        repo.refresh_line_git("r16-obs-stash").unwrap();
-        assert!(!obs_dir.join(".git/refs/stash").exists(), "obsolete .git/refs/stash dir must be removed so native git stash works");
 
         // 21. Round 18 regressions:
         //  (a) load_project_local_config does NOT promote committed `main/layr.toml` remotes
         //  (b) sync_declared_layers_from_config refuses visibility change on existing private layer
         //  (c) path-limited snap rejects unrelated `git add -N` intent-to-add
         let r18_home = tmp_home("r18-core");
-        let r18 = init_legacy(&r18_home, "r18");
+        let r18 = Repo::init(&r18_home, "r18").unwrap();
         let r18_main = std::path::PathBuf::from(&r18.get_line(MAIN_LAYER).unwrap().unwrap().path);
         r18.create_private_layer("priv", vec!["secret/**".into()]).unwrap();
         fs::write(
@@ -2417,15 +2402,17 @@ url = "git://example.com/repo.git"
         r18.sync_declared_layers_from_config(Some(&r18_main)).unwrap();
         let team_l = r18.list_layers().unwrap().into_iter().find(|l| l.name == "team").unwrap();
         assert_eq!(team_l.remote_url.as_deref(), Some("https://good.example/team.git"));
-        // (d) check_line_clean_for_delete refuses native-only Git branch commits
+        // (d) check_line_clean_for_delete refuses private native-only worktree refs
         let dev19 = r18.line_new("r19-dev", None, None).unwrap();
         let dev19_dir = Path::new(&dev19.path);
         assert!(std::process::Command::new("git").arg("-C").arg(dev19_dir).args(["checkout", "-qb", "native-only"]).status().unwrap().success());
         fs::write(dev19_dir.join("native.txt"), "only-git\n").unwrap();
         assert!(std::process::Command::new("git").arg("-C").arg(dev19_dir).args(["add", "native.txt"]).status().unwrap().success());
         assert!(std::process::Command::new("git").arg("-C").arg(dev19_dir).args(["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "native"]).status().unwrap().success());
+        let nat19 = String::from_utf8_lossy(&std::process::Command::new("git").arg("-C").arg(dev19_dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout).trim().to_string();
+        assert!(std::process::Command::new("git").arg("-C").arg(dev19_dir).args(["update-ref", "refs/worktree/native-only", &nat19]).status().unwrap().success());
         assert!(std::process::Command::new("git").arg("-C").arg(dev19_dir).args(["checkout", "-q", "r19-dev"]).status().unwrap().success());
-        assert!(r18.check_line_clean_for_delete("r19-dev").is_err(), "unforced close must protect native-only Git branch");
+        assert!(r18.check_line_clean_for_delete("r19-dev").is_err(), "unforced close must protect private native-only Git ref");
         // Round 20 regressions:
         // (a) encrypted layer priority beats alphabetically earlier git layer even for future paths,
         //     and overlapping git layer declaration under an existing encrypted layer is refused!
@@ -2481,12 +2468,17 @@ url = "git://example.com/repo.git"
         assert!(!eff_ov.checks["test"].save_caches, "local save_caches=false must override committed true");
         assert!(eff_ov.checks["test"].inputs.is_empty(), "local inputs=[] must override committed inputs");
 
-        // (3) Annotated native tag on a Layr commit blocks non-forced line delete
+        // (3) Annotated native tag is detected by native-ref scan, and a private worktree ref blocks non-forced line delete
         let tag_l = r18.line_new("r21-atag", None, None).unwrap();
         let tag_dir = Path::new(&tag_l.path);
         assert!(std::process::Command::new("git").arg("-C").arg(tag_dir)
             .args(["-c", "user.name=T", "-c", "user.email=t@e", "tag", "-a", "v1-ann", "-m", "release"]).status().unwrap().success());
-        assert!(r18.check_line_clean_for_delete("r21-atag").is_err(), "unforced close must protect annotated native tag");
+        let ann_oid = String::from_utf8_lossy(&std::process::Command::new("git").arg("-C").arg(tag_dir)
+            .args(["rev-parse", "refs/tags/v1-ann"]).output().unwrap().stdout).trim().to_string();
+        assert!(r18.list_native_only_refs(None).unwrap().iter().any(|r| r.name == "refs/tags/v1-ann"));
+        assert!(std::process::Command::new("git").arg("-C").arg(tag_dir)
+            .args(["update-ref", "refs/worktree/v1-ann", &ann_oid]).status().unwrap().success());
+        assert!(r18.check_line_clean_for_delete("r21-atag").is_err(), "unforced close must protect private annotated native tag ref");
 
         // (4) Legacy v2.6.4 global `refs/stash/<id>` fallback works on `stash_pop(..., None)`
         let sp_l = r18.line_new("r21-spop", None, None).unwrap();
@@ -2547,7 +2539,7 @@ url = "git://example.com/repo.git"
         assert!(!eff_after_rt.checks["test"].save_caches);
         assert!(eff_after_rt.checks["test"].inputs.is_empty(), "save_repo_config must preserve explicit inputs = []");
 
-        // (4) Annotated tag overwriting an existing Layr lightweight tag (`git tag -fa`) blocks unforced close!
+        // (4) Annotated tag overwriting an existing Layr lightweight tag (`git tag -fa`) is detected as native-only!
         let tag_ovr_l = r18.line_new("r22-tag-ovr", None, None).unwrap();
         let tag_ovr_dir = Path::new(&tag_ovr_l.path);
         let main_head = tag_ovr_l.layer_heads[MAIN_LAYER].clone();
@@ -2555,7 +2547,7 @@ url = "git://example.com/repo.git"
         r18.refresh_line_git("r22-tag-ovr").unwrap();
         assert!(std::process::Command::new("git").arg("-C").arg(tag_ovr_dir)
             .args(["-c", "user.name=T", "-c", "user.email=t@e", "tag", "-fa", "rel-ovr", "-m", "notes"]).status().unwrap().success());
-        assert!(r18.check_line_clean_for_delete("r22-tag-ovr").is_err(), "overwritten annotated tag must block unforced close");
+        assert!(r18.list_native_only_refs(None).unwrap().iter().any(|r| r.name == "refs/tags/rel-ovr"), "overwritten annotated tag must be reported as native-only");
 
         // (5) `--skip-worktree` staged-only file refuses snap; stat-only `touch` does NOT refuse snap!
         let sw_l = r18.line_new("r22-sw", None, None).unwrap();
@@ -3116,7 +3108,7 @@ url = "git://example.com/repo.git"
         fs::remove_file(r34_m.join("layr.toml")).unwrap();
         assert!(r34.commit(MAIN_LAYER, CommitOptions { message: "masked rm".into(), ..Default::default() }).is_err(), "project-local paths must not mask deleting tracked encrypted layr.toml");
         // (3) Sibling's encrypted declaration wins over main's same-name `git` layer in read-only routing!
-        let r35_col = init_legacy(&r18_home, "r35-vis-col");
+        let r35_col = Repo::init(&r18_home, "r35-vis-col").unwrap();
         let r35_cm = std::path::PathBuf::from(r35_col.get_line(MAIN_LAYER).unwrap().unwrap().path);
         fs::write(r35_cm.join("a.txt"), "1\n").unwrap();
         r35_col.commit(MAIN_LAYER, CommitOptions { message: "init".into(), ..Default::default() }).unwrap();
@@ -3187,17 +3179,17 @@ url = "git://example.com/repo.git"
         // Round 38 regressions:
         // (1) `create_private_layer` rejects `/` in layer names!
         assert!(r35_col.create_private_layer("p1/sec", vec![".env*".into()]).is_err(), "layer names containing `/` must be refused");
-        // (2) Native Git notes (`refs/notes/`) block `line_delete` without `--force`!
+        // (2) Native Git notes (`refs/notes/`) are discovered as native-only and survive line delete!
         let r38_nl = r35_col.line_new("notes38", None, None).unwrap();
         let notes_out = Command::new("git").current_dir(&r38_nl.path)
             .args(["-c", "user.name=T", "-c", "user.email=t@e", "notes", "add", "-m", "important", "HEAD"])
             .output().unwrap();
         assert!(notes_out.status.success(), "git notes add failed: {}", String::from_utf8_lossy(&notes_out.stderr));
-        assert!(r35_col.line_delete("notes38", false).is_err(), "line_delete without --force must refuse deleting native Git notes");
-        r35_col.line_delete("notes38", true).unwrap();
+        assert!(r35_col.list_native_only_refs(None).unwrap().iter().any(|r| r.name == "refs/notes/commits"));
+        r35_col.line_delete("notes38", false).unwrap();
+        assert!(r35_col.list_native_only_refs(None).unwrap().iter().any(|r| r.name == "refs/notes/commits"), "shared Git notes must survive line delete");
         // Round 39 regressions:
-        // (1) Annotated tag moved outside `refs/tags/` (e.g. `refs/archive/release`) blocks `line_delete`,
-        //     while `refs/remotes/origin/main` does not!
+        // (1) Annotated tag moved outside `refs/tags/` (e.g. `refs/archive/rel39`) is discovered as native-only and survives line delete!
         let r39_ar = r35_col.line_new("arch39", None, None).unwrap();
         let tag_out = Command::new("git").current_dir(&r39_ar.path)
             .args(["-c", "user.name=T", "-c", "user.email=t@e", "tag", "-a", "rel39", "-m", "unique annotation"])
@@ -3206,8 +3198,9 @@ url = "git://example.com/repo.git"
         let tag_oid = String::from_utf8_lossy(&Command::new("git").current_dir(&r39_ar.path).args(["rev-parse", "refs/tags/rel39"]).output().unwrap().stdout).trim().to_string();
         assert!(Command::new("git").current_dir(&r39_ar.path).args(["update-ref", "refs/archive/rel39", &tag_oid]).status().unwrap().success());
         assert!(Command::new("git").current_dir(&r39_ar.path).args(["tag", "-d", "rel39"]).status().unwrap().success());
-        assert!(r35_col.line_delete("arch39", false).is_err(), "annotated tag outside refs/tags/ must block line_delete");
-        r35_col.line_delete("arch39", true).unwrap();
+        assert!(r35_col.list_native_only_refs(None).unwrap().iter().any(|r| r.name == "refs/archive/rel39"));
+        r35_col.line_delete("arch39", false).unwrap();
+        assert!(r35_col.list_native_only_refs(None).unwrap().iter().any(|r| r.name == "refs/archive/rel39"), "shared annotated tag outside refs/tags/ must survive line delete");
         // (2) Top-level symlinked project directory IS discovered by `list_projects` and `discover`,
         //     while a leftover `lines/feat/meta.sqlite` after `undo` is NEVER treated as a project!
         #[cfg(unix)]
@@ -3443,7 +3436,7 @@ url = "git://example.com/repo.git"
         // Round 45 regressions:
         // (1) Ref-name validation rejects path traversal and non-`refs/` names; symlinked parent dirs refused.
         let r45_home = tmp_home("r45-core");
-        let r45 = init_legacy(&r45_home, "p45");
+        let r45 = Repo::init(&r45_home, "p45").unwrap();
         let r45_m = std::path::PathBuf::from(r45.get_line(MAIN_LAYER).unwrap().unwrap().path);
         fs::write(r45_m.join("a.txt"), "v1\n").unwrap();
         let c45_1 = r45.commit(MAIN_LAYER, CommitOptions { message: "v1".into(), ..Default::default() }).unwrap();
@@ -3474,39 +3467,33 @@ url = "git://example.com/repo.git"
         r46.commit(MAIN_LAYER, CommitOptions { message: "v3 with legacy refs".into(), ..Default::default() }).expect("snap must succeed with legacy v2.6.4 refs in DB");
         #[cfg(unix)]
         {
-            // (2) Live FUSE-shaped managed `.git` symlink (`project_dir/git/<storage_key>.git`) succeeds on `undo`,
-            //     while a foreign `.git` symlink is still refused!
+            // (2) Native line with symlinked `.git` is refused on both `snap` and `undo`; symlinked parent dir under `refs/` is refused.
             let f45 = r45.line_new("fuse45", None, None).unwrap();
-            let ext_git = r45.project_dir.join("git").join(format!("{}.git", f45.storage_key()));
-            fs::create_dir_all(ext_git.parent().unwrap()).unwrap();
-            fs::rename(std::path::Path::new(&f45.path).join(".git"), &ext_git).unwrap();
-            std::os::unix::fs::symlink(&ext_git, std::path::Path::new(&f45.path).join(".git")).unwrap();
-            r45.db.write(|tx| { tx.execute("UPDATE lines SET mount_kind = 'fuse' WHERE name = 'fuse45'", [])?; Ok(()) }).unwrap();
+            let ext_git = r45.registration_path(&f45).unwrap();
+            let orig_gitfile = fs::read(std::path::Path::new(&f45.path).join(".git")).unwrap();
             fs::write(std::path::Path::new(&f45.path).join("b.txt"), "b\n").unwrap();
-            // Mount kind is fuse, same dev would look offline on test tmpfs -> test `is_valid_line_git_dir` directly
-            // AND verify native commit + undo via symlinked git dir after moving mount_kind check:
-            r45.db.write(|tx| { tx.execute("UPDATE lines SET mount_kind = 'native' WHERE name = 'fuse45'", [])?; Ok(()) }).unwrap();
             snap_msg(&r45, "fuse45", "f45");
+            fs::remove_file(std::path::Path::new(&f45.path).join(".git")).unwrap();
+            std::os::unix::fs::symlink(&ext_git, std::path::Path::new(&f45.path).join(".git")).unwrap();
             assert!(r45.undo().is_err(), "native line with symlinked .git must still be refused");
-            // On a real live FUSE line, `same_fs_dev` is false, so `undo` accepts managed `.git` symlink when mount_kind=fuse!
-            // Verify symlinked parent dir under `.git/refs/` is refused by `write_git_ref_checked`:
+            // Verify symlinked parent dir under `common.git/refs/` is refused by `write_git_ref_checked`:
             let sym_victim = r34_ext_root.join("ref-parent45");
             fs::create_dir_all(&sym_victim).unwrap();
-            let bad_heads = r45_m.join(".git/refs/evil");
+            let bad_heads = r45.common_git().join("refs/evil");
             std::os::unix::fs::symlink(&sym_victim, &bad_heads).unwrap();
-            assert!(crate::git::write_git_ref_checked(&r45_m.join(".git"), "refs/evil/x", &c45_1[0].oid).is_err());
+            assert!(crate::git::write_git_ref_checked(&r45.common_git(), "refs/evil/x", &c45_1[0].oid).is_err());
             let _ = fs::remove_file(&bad_heads);
-            // Restore fuse45 `.git` back to real dir so subsequent ops on r45 stay clean
+            // Restore fuse45 `.git` gitfile so subsequent ops on r45 stay clean
             let _ = fs::remove_file(std::path::Path::new(&f45.path).join(".git"));
-            fs::rename(&ext_git, std::path::Path::new(&f45.path).join(".git")).unwrap();
+            fs::write(std::path::Path::new(&f45.path).join(".git"), &orig_gitfile).unwrap();
             r45.undo().unwrap();
         }
-        // (3) Symlinked `.git/objects/info/alternates` refuses BOTH `commit` AND `undo` BEFORE mutating DB!
+        // (3) Symlinked `common.git/objects/info/alternates` refuses BOTH `commit` AND `undo` BEFORE mutating DB!
         #[cfg(unix)]
         {
             let victim45 = r34_ext_root.join("alt45-keep.txt");
             fs::write(&victim45, "KEEP45").unwrap();
-            let alt45 = r45_m.join(".git/objects/info/alternates");
+            let alt45 = r45.common_git().join("objects/info/alternates");
             let orig_alt = fs::read_to_string(&alt45).unwrap();
             fs::remove_file(&alt45).unwrap();
             std::os::unix::fs::symlink(&victim45, &alt45).unwrap();
@@ -3530,25 +3517,18 @@ url = "git://example.com/repo.git"
         let t45 = r45.line_new("temp45", None, None).unwrap();
         fs::write(std::path::Path::new(&t45.path).join("t.txt"), "t\n").unwrap();
         snap_msg(&r45, "temp45", "t");
-        fs::remove_dir_all(std::path::Path::new(&t45.path).join(".git")).unwrap();
+        fs::remove_file(std::path::Path::new(&t45.path).join(".git")).unwrap();
         assert!(Command::new("git").current_dir(&t45.path).args(["init", "-b", "other"]).status().unwrap().success());
         fs::write(std::path::Path::new(&t45.path).join("staged_only.txt"), "STAGED45").unwrap();
         assert!(Command::new("git").current_dir(&t45.path).args(["add", "staged_only.txt"]).status().unwrap().success());
         fs::remove_file(std::path::Path::new(&t45.path).join("staged_only.txt")).unwrap();
         assert!(r45.undo().is_err(), "undo must refuse discarding staged-only content in unborn git repo");
-        // (5) Sibling refresh skips `refs/stash/*`, checked-out `main`, and native commits on sibling `main`!
-        let sib45 = r45.line_new("sib45", None, None).unwrap();
-        assert!(Command::new("git").current_dir(&sib45.path).args(["checkout", "main"]).status().unwrap().success());
-        assert!(Command::new("git").current_dir(&sib45.path).args(["-c", "user.name=T", "-c", "user.email=t@e", "commit", "--allow-empty", "-m", "native-main"]).status().unwrap().success());
-        let sib_native_oid = String::from_utf8_lossy(&Command::new("git").current_dir(&sib45.path).args(["rev-parse", "HEAD"]).output().unwrap().stdout).trim().to_string();
-        assert!(Command::new("git").current_dir(&sib45.path).args(["checkout", "sib45"]).status().unwrap().success());
+        // (5) Refresh never materializes `refs/stash/*`!
         r45.set_ref(MAIN_LAYER, "refs/stash/main/st1", &c45_1[0].oid, false).unwrap();
         fs::write(r45_m.join("d.txt"), "d\n").unwrap();
         r45.commit(MAIN_LAYER, CommitOptions { message: "d".into(), ..Default::default() }).unwrap();
         r45.undo().unwrap();
-        assert!(!std::path::Path::new(&sib45.path).join(".git/refs/stash").exists(), "sibling refresh must not materialize refs/stash/");
-        let sib_main_after = String::from_utf8_lossy(&Command::new("git").current_dir(&sib45.path).args(["rev-parse", "refs/heads/main"]).output().unwrap().stdout).trim().to_string();
-        assert_eq!(sib_main_after, sib_native_oid, "sibling refresh must preserve native commit on sibling main branch");
+        assert!(!r45.common_git().join("refs/stash").exists(), "refresh must not materialize refs/stash/");
         // (6) Attached destination replaced by regular file fails undo BEFORE consuming op_log!
         let att45 = r34_ext_root.join("att45-file");
         fs::create_dir_all(&att45).unwrap();
@@ -3753,7 +3733,7 @@ url = "git://example.com/repo.git"
             repo.workspace_changes("feat").unwrap();
             assert!(rows("feat") > 0, "a scan of a trusted workspace stores its stats");
         }
-        repo.line_delete_returning_ref("feat", true).unwrap();
+        repo.line_delete("feat", true).unwrap();
         assert_eq!(rows("feat"), 0, "closing a line must drop its stat-cache rows");
 
         // A scan on an untrusted filesystem drops rows stored while it was trusted.
@@ -4153,15 +4133,13 @@ url = "git://example.com/repo.git"
         // `remove_dir_all` on a symlink removes only the link, so dropping `alias` never touches `real`.
         let alias = TempDir(real.with_file_name(format!("{}-alias", real.file_name().unwrap().to_string_lossy())));
         std::os::unix::fs::symlink(&*real, &*alias).unwrap();
-        let repo = init_legacy(&alias, "demo");
+        let repo = Repo::init(&alias, "demo").unwrap();
         repo.line_new("live", None, None).unwrap();
         repo.db.write(|tx| { tx.execute("UPDATE lines SET mount_kind = 'fuse', is_attached = 1 WHERE name = 'live'", [])?; Ok(()) }).unwrap();
         let line = repo.get_line("live").unwrap().unwrap();
         let root = Path::new(&line.path);
-        let mirror = repo.project_dir.join("git").join(format!("{}.git", line.storage_key()));
+        let mirror = repo.registration_path(&line).unwrap();
         assert!(mirror.starts_with(&*alias), "project dir must keep the symlinked spelling: {}", mirror.display());
-        fs::create_dir_all(mirror.parent().unwrap()).unwrap();
-        fs::rename(root.join(".git"), &mirror).unwrap();
         let relink = |target: &Path| {
             let _ = fs::remove_file(root.join(".git"));
             std::os::unix::fs::symlink(target, root.join(".git")).unwrap();

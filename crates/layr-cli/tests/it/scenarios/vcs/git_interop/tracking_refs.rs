@@ -9,7 +9,6 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
     let home = root.join("home");
     let repo = layr_core::Repo::init(&home, "app")?;
     let main = repo.project_dir.join("lines/main");
-    crate::support::legacy_mirrors(&layr_core::Repo::open(&home, "app").unwrap());
     let side = repo.project_dir.join("lines/side");
     let bare = home.join("origin.git");
     let git = |dir: &Path, args: &[&str]| {
@@ -27,7 +26,13 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
     fs::write(side.join("file"), "staged")?;
     git(&side, &["add", "file"]);
     fs::write(side.join("file"), "unstaged")?;
-    let snapshot = || [".git/index", ".git/HEAD", ".git/config", "file"].map(|p| fs::read(side.join(p)).unwrap());
+    let side_git = layr_core::resolve_line_git_dir(&side)?;
+    let snapshot = || [
+        fs::read(side_git.join("index")).unwrap(),
+        fs::read(side_git.join("HEAD")).unwrap(),
+        fs::read(repo.common_git().join("config")).unwrap(),
+        fs::read(side.join("file")).unwrap(),
+    ];
     let saved = snapshot();
     let local = "refs/heads/main";
     let side_main = || git(&side, &["rev-parse", local]);
@@ -49,8 +54,7 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
     let new = git(&main, &["rev-parse", "HEAD"]);
     assert_eq!(side_main(), new);
     assert_eq!(cli(&["rev-parse", "refs/heads/main/nested"]), old);
-    // A lagging remote cannot rewind the local main mirror, even on a dirty line.
-    git(&side, &["update-ref", local, &old]);
+    // A lagging remote cannot rewind the local main branch, even on a dirty line.
     layr_ok(&home, Some(&side), &["pull", "origin"]);
     assert_eq!(side_main(), new);
     assert_eq!(cli(&["rev-parse", "origin/main"]), old);
@@ -88,7 +92,6 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
     assert_eq!(cli(&["diff", "origin/main~1..@"]), cli(&["diff", &format!("{name}~1..@")]));
     let seq = repo.op_log(1)?[0].seq;
     for op in ["fetch", "pull", "push"] {
-        git(&side, &["update-ref", local, &old]);
         git(&side, &["update-ref", name, &old]);
         git(&main, &["update-ref", "-d", name]);
         cli(&[op, "origin"]);
@@ -106,9 +109,9 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
     git(&main, &["update-ref", "-d", name]);
     repo.refresh_line_git("main")?;
     check("main", &new);
-    let alt = side.join(".git/objects/info/alternates");
-    fs::write(&alt, format!("{}/old/objects/git\n", root.display()))?;
     git(&main, &["update-ref", name, &old]);
+    let alt = repo.common_git().join("objects/info/alternates");
+    fs::write(&alt, format!("{}/old/objects/git\n", root.display()))?;
     repo.refresh_line_git("main")?;
     cli(&["fetch", "origin"]);
     assert_eq!(fs::read_to_string(&alt)?.lines().next().unwrap(), repo.pool.git_objects_dir().to_str().unwrap());
@@ -120,8 +123,8 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
     let mut a = push("a")?;
     let mut b = push("b")?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while ["a", "b"].iter().any(|b| !main.join(".git/refs/remotes/origin").join(b).is_file()) {
-        assert!(std::time::Instant::now() < deadline, "main mirror never updated");
+    while ["a", "b"].iter().any(|b| !repo.common_git().join("refs/remotes/origin").join(b).is_file()) {
+        assert!(std::time::Instant::now() < deadline, "common.git tracking ref never updated");
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     drop(busy);
@@ -145,33 +148,30 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
     assert_eq!(git(Path::new(&created.path), &["rev-parse", "origin/during"]), new);
     let native = git(&side, &["-c", "user.name=Local", "-c", "user.email=local@example.org",
         "commit-tree", "HEAD^{tree}", "-m", "local only"]);
-    git(&side, &["update-ref", local, &native]);
     git(&side, &["update-ref", name, &native]);
     cli(&["fetch", "origin"]);
     repo.refresh_line_git("side")?;
     assert_eq!(git(&side, &["rev-parse", name]), native);
-    assert_eq!(side_main(), native);
+    git(&side, &["update-ref", name, &new]);
 
     // Offline Linux FUSE and macOS FSKit (attached) have a host Git directory but no mount.
     let attached = root.join("attached");
     let mut line = repo.line_new("external", Some(&old), Some(&attached))?;
     assert_eq!(git(&attached, &["rev-parse", name]), new);
-    for (label, attached) in [("offline", false), ("volume", true), ("legacy", false)] {
+    for (label, attached) in [("offline", false), ("volume", true)] {
         line.name = label.into();
+        line.attached_ref = Some(format!("refs/heads/{label}"));
         line.is_attached = attached;
         line.path = root.join(label).to_string_lossy().into_owned();
         line.mount_kind = "fuse".into();
         line.storage_id = Some(layr_core::Repo::new_line_storage_id());
-        let dg = repo.line_git_dir(&line);
-        let branch = if label == "legacy" { "main" } else { label };
-        repo.sync_workspace_git(&dg, &dg, branch, Some(&old))?;
+        let dg = repo.prepare_fuse_git(&line)?;
         repo.register_fuse_line(&line)?;
-        git(&dg, &["update-ref", local, &old]);
         git(&dg, &["update-ref", name, &old]);
         cli(&["fetch", "origin"]);
         assert_eq!(git(&dg, &["rev-parse", name]), new);
-        assert_eq!(git(&dg, &["symbolic-ref", "HEAD"]), format!("refs/heads/{branch}"));
-        assert_eq!(git(&dg, &["rev-parse", local]), if label == "legacy" { &old } else { &new }.as_str());
+        assert_eq!(git(&dg, &["symbolic-ref", "HEAD"]), format!("refs/heads/{label}"));
+        assert_eq!(git(&dg, &["rev-parse", local]), new);
         assert_eq!(git(&dg, &["rev-parse", "HEAD"]), old);
         assert!(!Path::new(&line.path).exists());
     }
@@ -187,7 +187,7 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
     let dg = repo.line_git_dir(&line);
     assert_eq!(git(&dg, &["rev-parse", probe]), new);
     repo.undo()?;
-    assert!(!dg.join(probe).exists());
+    assert!(!repo.common_git().join(probe).exists());
     // A Git mirror may have a file/dir conflict until a stale ref is pruned.
     // It must not prevent creation of the line or unrelated refs.
     git(&bare, &["update-ref", "-d", "refs/heads/a"]);
@@ -204,7 +204,7 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
     assert_eq!(git(Path::new(&after.path), &["rev-parse", name]), upstream);
     assert_eq!(git(Path::new(&after.path), &["rev-parse", local]), new);
     assert_eq!(git(&main, &["rev-parse", "HEAD"]), new);
-    assert_eq!(side_main(), native);
+    assert_eq!(side_main(), new);
     assert_eq!(snapshot(), saved);
     cli(&["pull", "origin"]);
     assert_eq!(cli(&["rev-parse", local]), upstream);
@@ -275,16 +275,14 @@ fn git_push_preserves_transport_url_insteadof_consistently_with_lease_and_fetch(
 /// Rebase onto `origin/main` refuses when a native `git fetch` moved it past Layr's copy, and says so when there is nothing to replay.
 #[test]
 fn rebase_onto_remote_ref_refuses_native_fetch_drift_and_reports_no_op() -> anyhow::Result<()> {
-    for legacy in [false, true] { remote_ref_drift(legacy)?; }
-    Ok(())
+    remote_ref_drift()
 }
 
-fn remote_ref_drift(legacy: bool) -> anyhow::Result<()> {
+fn remote_ref_drift() -> anyhow::Result<()> {
     let root = tmp_dir("rebase-remote-drift");
     let home = root.join("home");
     let repo = layr_core::Repo::init(&home, "app")?;
     let main = repo.project_dir.join("lines/main");
-    if legacy { crate::support::legacy_mirrors(&repo); }
     let (bare, other) = (root.join("origin.git"), root.join("other"));
     let git = |dir: &Path, args: &[&str]| {
         assert_ok(&Command::new("git").current_dir(dir).args(args).output().unwrap(), args[0]).trim().to_owned()

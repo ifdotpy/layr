@@ -453,7 +453,6 @@ fn execute_commit_with_prev(
             }
         }
     drop(_ws_lock);
-    if line == "main" { repo.sync_main_mirrors(); }
     Ok((commits, prev_heads))
 }
 
@@ -1446,15 +1445,15 @@ fn close_line_checked_at_tip(
     let mut lr = repo.require_line(name)?;
     if let Some(moved) = tip_moved(&lr) { return Ok(moved); }
     let native = lr.mount_kind != "fuse";
-    let closed = |ws_lock, pruned| {
+    let closed = |ws_lock| {
         drop(ws_lock);
-        repo.prune_closed_line_ref(pruned);
         crate::host_vfs::trigger_trash_reap(&ctx.home);
         Ok(CloseOutcome::Closed)
     };
     if native && !repo.has_legacy_fskit_view(&lr)? {
         if !force { repo.check_line_clean_for_delete_unlocked(name)?; }
-        return closed(ws_lock, repo.delete_checked_line(name, force)?);
+        repo.delete_checked_line(name, force)?;
+        return closed(ws_lock);
     }
     let refresh_token = |lr: &layr_core::LineRecord| -> Result<Option<String>> {
         if native {
@@ -1525,7 +1524,8 @@ fn close_line_checked_at_tip(
             format!("line '{name}' was detached and is now offline; restart `layr host` to remount it or pass --force")
         })?;
     }
-    closed(ws_lock, crate::host_vfs::delete_with_fskit_manifest(repo, name, force)?)
+    crate::host_vfs::delete_with_fskit_manifest(repo, name, force)?;
+    closed(ws_lock)
 }
 
 fn validate_expect_tip(exp: &str) -> Result<&str> {
@@ -1580,11 +1580,10 @@ fn create_live_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, Str
         }
     };
     let state = ensure_project_subdir_safe(repo, "vfs-state")?.join(&sid);
-    if !repo.shared_git() { ensure_project_subdir_safe(repo, "git")?; }
     owned.create_fresh(&state)?;
     let line = layr_core::LineRecord {
         name: name.clone(), path: mount.to_string_lossy().into_owned(), mount_kind: "fuse".into(),
-        layer_heads, active_epoch: 0, attached_ref: repo.shared_git().then(|| format!("refs/heads/{name}")), change_id: layr_core::new_change_id(),
+        layer_heads, active_epoch: 0, attached_ref: Some(format!("refs/heads/{name}")), change_id: layr_core::new_change_id(),
         dirty_paths: Vec::new(), unlanded_paths: Vec::new(), storage_id: Some(sid), is_attached: volume.is_some(), created_at: now_unix(),
         write_activity: Default::default(), write_activity_gen: 0, pending_workspace_op: false,
     };
@@ -1621,9 +1620,7 @@ fn create_live_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, Str
             // A lost or timed-out response may leave this state mounted. Never remove
             // backing dirs or recurse through a potentially live mountpoint.
             owned.disarm();
-            if repo.shared_git() {
-                fs::remove_dir_all(&git).with_context(|| format!("{e:#}; could not remove {}", git.display()))?;
-            }
+            fs::remove_dir_all(&git).with_context(|| format!("{e:#}; could not remove {}", git.display()))?;
             return Err(e);
         }
     };

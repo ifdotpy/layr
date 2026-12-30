@@ -763,7 +763,6 @@ pub fn atomic_merge_with_warm_cache_cas(
         repo.clear_workspace_sync_pending(&new_line.name, &new_line.layer_heads)?;
     }
     drop(_ws_locks);
-    if change.target_ref == "refs/heads/main" { repo.sync_main_mirrors(); }
     Ok(())
 }
 

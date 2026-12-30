@@ -126,7 +126,6 @@ fn dead_host_force_close_detaches_enotconn_mount_and_core_guard_blocks_raw_delet
 fn land_close_preserves_merge_success_on_close_failure_and_close_expect_tip_guards() -> Result<()> {
     let home = TmpHome::new("land-close-tip");
     let repo = layr_core::Repo::init(&home, "demo")?;
-    crate::support::legacy_mirrors(&repo);
     let main = repo.project_dir.join("lines/main");
     fs::write(main.join("f.txt"), "v1\n")?;
     run_ok(&home, &main, &["snap", "-m", "v1"]);
@@ -148,11 +147,11 @@ fn land_close_preserves_merge_success_on_close_failure_and_close_expect_tip_guar
     let stash_dir = repo.project_dir.join("lines/stash-line");
     fs::write(stash_dir.join("f.txt"), "v2\n")?;
     run_ok(&home, &stash_dir, &["snap", "-m", "v2"]);
-    // Create a native Git stash so `check_line_clean_for_delete_unlocked` refuses unforced close.
-    fs::write(stash_dir.join("f.txt"), "wip\n")?;
+    // Create a private native Git worktree ref so unforced close fails after landing.
+    let tip = repo.get_line("stash-line")?.unwrap().layer_heads["main"].clone();
     let st = Command::new("git")
         .current_dir(&stash_dir)
-        .args(["-c", "user.name=Test", "-c", "user.email=t@t", "stash", "push", "-m", "keep"])
+        .args(["update-ref", "refs/worktree/keep", &tip])
         .output()?;
     assert!(st.status.success(), "{st:?}");
 
@@ -175,7 +174,6 @@ fn land_close_preserves_merge_success_on_close_failure_and_close_expect_tip_guar
 fn legacy_null_storage_id_fuse_line_reports_clear_error_and_retires_dirs_on_force() -> Result<()> {
     let home = TmpHome::new("legacy-null-sid");
     let repo = layr_core::Repo::init(&home, "demo")?;
-    crate::support::legacy_mirrors(&repo);
     let main = repo.project_dir.join("lines/main");
     fs::write(main.join("a.txt"), "base\n")?;
     run_ok(&home, &main, &["snap", "-m", "base"]);
