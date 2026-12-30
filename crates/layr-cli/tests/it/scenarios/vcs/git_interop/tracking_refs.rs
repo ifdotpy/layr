@@ -1,7 +1,7 @@
+use crate::support::{assert_ok, layr_bin, layr_err, layr_ok, run_layr, tmp_dir};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use crate::support::{assert_ok, layr_bin, layr_err, layr_ok, run_layr, tmp_dir};
 
 #[test]
 fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> anyhow::Result<()> {
@@ -27,12 +27,14 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
     git(&side, &["add", "file"]);
     fs::write(side.join("file"), "unstaged")?;
     let side_git = layr_core::resolve_line_git_dir(&side)?;
-    let snapshot = || [
-        fs::read(side_git.join("index")).unwrap(),
-        fs::read(side_git.join("HEAD")).unwrap(),
-        fs::read(repo.common_git().join("config")).unwrap(),
-        fs::read(side.join("file")).unwrap(),
-    ];
+    let snapshot = || {
+        [
+            fs::read(side_git.join("index")).unwrap(),
+            fs::read(side_git.join("HEAD")).unwrap(),
+            fs::read(repo.common_git().join("config")).unwrap(),
+            fs::read(side.join("file")).unwrap(),
+        ]
+    };
     let saved = snapshot();
     let local = "refs/heads/main";
     let side_main = || git(&side, &["rev-parse", local]);
@@ -66,10 +68,12 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
         // Keep receive-pack busy after the CLI dies. A retry must queue behind Git.
         let hook = bare.join("hooks/pre-receive");
         fs::create_dir_all(hook.parent().unwrap())?;
-        fs::write(&hook, "#!/bin/sh\ntouch waiting\ni=0\nwhile test ! -f release && test $i -lt 200; do sleep .05; i=$((i+1)); done\n")?;
+        fs::write(
+            &hook,
+            "#!/bin/sh\ntouch waiting\ni=0\nwhile test ! -f release && test $i -lt 200; do sleep .05; i=$((i+1)); done\n",
+        )?;
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
-        let mut push = Command::new(layr_bin()).current_dir(&main).arg("--home").arg(&home)
-            .args(["push", "origin"]).spawn()?;
+        let mut push = Command::new(layr_bin()).current_dir(&main).arg("--home").arg(&home).args(["push", "origin"]).spawn()?;
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !bare.join("waiting").exists() {
             assert!(std::time::Instant::now() < deadline && push.try_wait()?.is_none());
@@ -118,8 +122,8 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
     check("main", &new);
     // Two transports can finish while a sibling is committing. Both must reach it.
     let busy = repo.lock_line_workspace("side")?;
-    let push = |b| Command::new(layr_bin()).current_dir(&main).arg("--home").arg(&home)
-        .args(["push", "origin", "--branch", b]).spawn();
+    let push =
+        |b| Command::new(layr_bin()).current_dir(&main).arg("--home").arg(&home).args(["push", "origin", "--branch", b]).spawn();
     let mut a = push("a")?;
     let mut b = push("b")?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -146,8 +150,10 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
         Ok(())
     })?;
     assert_eq!(git(Path::new(&created.path), &["rev-parse", "origin/during"]), new);
-    let native = git(&side, &["-c", "user.name=Local", "-c", "user.email=local@example.org",
-        "commit-tree", "HEAD^{tree}", "-m", "local only"]);
+    let native = git(
+        &side,
+        &["-c", "user.name=Local", "-c", "user.email=local@example.org", "commit-tree", "HEAD^{tree}", "-m", "local only"],
+    );
     git(&side, &["update-ref", name, &native]);
     cli(&["fetch", "origin"]);
     repo.refresh_line_git("side")?;
@@ -195,8 +201,21 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
     let after = repo.line_new("after", None, None)?;
     assert_eq!(git(Path::new(&after.path), &["rev-parse", name]), new);
     // `fetch` updates only the remote tracking ref; `refs/heads/main` stays untouched until `pull`.
-    let upstream = git(&bare, &["-c", "user.name=Remote", "-c", "user.email=remote@example.org",
-        "commit-tree", "refs/heads/main^{tree}", "-p", local, "-m", "remote"]);
+    let upstream = git(
+        &bare,
+        &[
+            "-c",
+            "user.name=Remote",
+            "-c",
+            "user.email=remote@example.org",
+            "commit-tree",
+            "refs/heads/main^{tree}",
+            "-p",
+            local,
+            "-m",
+            "remote",
+        ],
+    );
     git(&bare, &["update-ref", local, &upstream]);
     cli(&["fetch", "origin"]);
     assert_eq!(cli(&["rev-parse", name]), upstream);
@@ -244,7 +263,8 @@ fn git_push_preserves_transport_url_insteadof_consistently_with_lease_and_fetch(
         Command::new(layr_bin())
             .current_dir(&main)
             .env("LAYR_HOME", &home)
-            .arg("--home").arg(&home)
+            .arg("--home")
+            .arg(&home)
             .env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", format!("url.{}.insteadOf", bare_b.display()))
             .env("GIT_CONFIG_VALUE_0", bare_a.as_os_str())
@@ -256,7 +276,13 @@ fn git_push_preserves_transport_url_insteadof_consistently_with_lease_and_fetch(
     // 1. Ordinary push with `url.<B>.insteadOf = <A>` must update B and leave A empty.
     assert_ok(&run_with_rewrite(&["push", "origin"]), "push1");
     assert_eq!(git(&bare_b, &["rev-parse", "refs/heads/main"]), c1);
-    assert!(!Command::new("git").args(["--git-dir", bare_a.to_str().unwrap(), "rev-parse", "--verify", "refs/heads/main"]).output()?.status.success());
+    assert!(
+        !Command::new("git")
+            .args(["--git-dir", bare_a.to_str().unwrap(), "rev-parse", "--verify", "refs/heads/main"])
+            .output()?
+            .status
+            .success()
+    );
 
     // 2. Leased push `--expect <c1>` must check lease, push, and read back on B while leaving A empty.
     fs::write(main.join("f.txt"), "c2")?;
@@ -264,7 +290,13 @@ fn git_push_preserves_transport_url_insteadof_consistently_with_lease_and_fetch(
     let c2 = git(&main, &["rev-parse", "HEAD"]);
     assert_ok(&run_with_rewrite(&["push", "origin", "--expect", &c1]), "push2");
     assert_eq!(git(&bare_b, &["rev-parse", "refs/heads/main"]), c2);
-    assert!(!Command::new("git").args(["--git-dir", bare_a.to_str().unwrap(), "rev-parse", "--verify", "refs/heads/main"]).output()?.status.success());
+    assert!(
+        !Command::new("git")
+            .args(["--git-dir", bare_a.to_str().unwrap(), "rev-parse", "--verify", "refs/heads/main"])
+            .output()?
+            .status
+            .success()
+    );
 
     // 3. Fetch with the same rewrite reads B cleanly.
     assert_ok(&run_with_rewrite(&["fetch", "origin"]), "fetch");
@@ -316,10 +348,19 @@ fn remote_ref_drift() -> anyhow::Result<()> {
     upstream_commit("topic.txt", &["origin", "topic"]);
     git(&other, &["checkout", "-q", "main"]);
     git(&work, &["fetch", "-q", "origin"]);
-    assert_eq!(repo.get_ref("main", "refs/remotes/origin/main")?.unwrap().target_oid, base, "Layr copy stays at the last layr fetch");
+    assert_eq!(
+        repo.get_ref("main", "refs/remotes/origin/main")?.unwrap().target_oid,
+        base,
+        "Layr copy stays at the last layr fetch"
+    );
     let err = refused(&work, &["git", "rebase", "origin/main"]);
-    assert!(err.contains("'origin/main' is ambiguous") && err.contains(&base[..10]) && err.contains(&c1[..10])
-        && err.contains("layr pull origin --fetch-only"), "{err}");
+    assert!(
+        err.contains("'origin/main' is ambiguous")
+            && err.contains(&base[..10])
+            && err.contains(&c1[..10])
+            && err.contains("layr pull origin --fetch-only"),
+        "{err}"
+    );
     assert_eq!(git(&work, &["rev-parse", "HEAD"]), work_head, "a refused rebase must not move the line");
     // Commands that resolve an explicit base or `--expect` use the active line's Git too.
     assert!(refused(&work, &["fork", "child", "--from", "origin/main"]).contains("is ambiguous"));
@@ -350,7 +391,10 @@ fn remote_ref_drift() -> anyhow::Result<()> {
     let c2 = upstream_commit("rewritten.txt", &["--force", "origin", "main"]);
     layr_ok(&home, Some(&work), &["pull", "origin", "--fetch-only"]);
     let err = refused(&work, &["git", "rebase", "origin/main"]);
-    assert!(err.contains(&c2[..10]) && err.contains(&c1[..10]) && err.contains("git update-ref -d refs/remotes/origin/main"), "{err}");
+    assert!(
+        err.contains(&c2[..10]) && err.contains(&c1[..10]) && err.contains("git update-ref -d refs/remotes/origin/main"),
+        "{err}"
+    );
     git(&work, &["update-ref", "-d", "refs/remotes/origin/main"]);
     let out = layr_ok(&home, Some(&work), &["git", "rebase", "origin/main"]);
     assert!(out.contains("Rebased cleanly"), "{out}");

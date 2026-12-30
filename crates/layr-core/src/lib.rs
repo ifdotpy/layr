@@ -16,32 +16,34 @@ mod repo_archive;
 mod repo_gc;
 mod repo_lines;
 mod repo_merge;
-mod stat_cache;
-mod workspace_walk;
 pub mod revset;
 pub mod run_delta;
+mod stat_cache;
+mod workspace_walk;
 
 pub use config::{
-    AuthorConfig, CacheDecl, CacheSyncPolicy, CheckDecl, GitDecl, GlobalConfig, LayerDecl, LinesDecl, LocalPeerConfig, ProtectDecl,
-    RemotePolicyConfig, RepoConfig, SyncMode, layr_home, verify_peer_signature,
+    AuthorConfig, CacheDecl, CacheSyncPolicy, CheckDecl, GitDecl, GlobalConfig, LayerDecl, LinesDecl, LocalPeerConfig,
+    ProtectDecl, RemotePolicyConfig, RepoConfig, SyncMode, layr_home, verify_peer_signature,
 };
 pub use conflict::{
-    contains_conflict_markers, extract_conflict_hunks, merge_3way, merge_3way_for_path, merge_3way_union, unified_diff, MergeOutcome,
+    MergeOutcome, contains_conflict_markers, extract_conflict_hunks, merge_3way, merge_3way_for_path, merge_3way_union,
+    unified_diff,
 };
 pub use db::ProjectDb;
 pub use git::{
-    git_fetch_public, git_ls_remote_oid, git_push_public, git_push_public_with_lease,
-    import_git_dir_objects, import_git_dir_objects_multi, import_git_objects_batch, GitImport,
-    GitPushOutcome,
+    GitImport, GitPushOutcome, git_fetch_public, git_ls_remote_oid, git_push_public, git_push_public_with_lease,
+    import_git_dir_objects, import_git_dir_objects_multi, import_git_objects_batch,
 };
-pub use history::{normalize_repo_path, RawFileAtRev};
-pub use layer::{unlock_peer_layers, LayerRouter, MAIN_LAYER};
+pub use history::{RawFileAtRev, normalize_repo_path};
+pub use layer::{LayerRouter, MAIN_LAYER, unlock_peer_layers};
 pub use model::*;
-pub use repo::{short_oid, CloneProjectGuard, FlatFile, LineWorkspaceGuard, PreparedMerge, Repo};
-pub use repo_archive::{ArchiveCandidate, ArchivedLine, ARCHIVE_DIR};
-pub use repo_gc::{dir_contains_project_db, discover_project_dirs, ActivityBackfill, RunStateRemoved, RunStateSkip, RunStateSweep};
-pub use repo_lines::{shell_quote_arg, NativeOnlyRef, NativeRefImportReport};
-pub use revset::{eval_revset, RevsetContext};
+pub use repo::{CloneProjectGuard, FlatFile, LineWorkspaceGuard, PreparedMerge, Repo, short_oid};
+pub use repo_archive::{ARCHIVE_DIR, ArchiveCandidate, ArchivedLine};
+pub use repo_gc::{
+    ActivityBackfill, RunStateRemoved, RunStateSkip, RunStateSweep, dir_contains_project_db, discover_project_dirs,
+};
+pub use repo_lines::{NativeOnlyRef, NativeRefImportReport, shell_quote_arg};
+pub use revset::{RevsetContext, eval_revset};
 
 #[cfg(test)]
 mod tests {
@@ -51,10 +53,27 @@ mod tests {
     use std::process::Command;
 
     struct TempDir(std::path::PathBuf);
-    impl std::ops::Deref for TempDir { type Target = std::path::Path; fn deref(&self) -> &Self::Target { &self.0 } }
-    impl AsRef<std::path::Path> for TempDir { fn as_ref(&self) -> &std::path::Path { &self.0 } }
-    impl AsRef<std::ffi::OsStr> for TempDir { fn as_ref(&self) -> &std::ffi::OsStr { self.0.as_os_str() } }
-    impl Drop for TempDir { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+    impl std::ops::Deref for TempDir {
+        type Target = std::path::Path;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+    impl AsRef<std::path::Path> for TempDir {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl AsRef<std::ffi::OsStr> for TempDir {
+        fn as_ref(&self) -> &std::ffi::OsStr {
+            self.0.as_os_str()
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn tmp_home(name: &str) -> TempDir {
         let p = std::env::temp_dir().join(format!("layr2-core-{}-{}-{}", name, std::process::id(), rand::random::<u32>()));
@@ -68,11 +87,15 @@ mod tests {
         let home = tmp_home("scan-close");
         let dir = home.join("closing");
         fs::create_dir(&dir)?;
-        let scan = |close: bool| crate::git_store::visit_worktrees(fs::read_dir(&home)?, None, |path| {
-            if close { fs::remove_dir(path)?; }
-            fs::read_to_string(path.join("gitdir"))?;
-            Ok(())
-        });
+        let scan = |close: bool| {
+            crate::git_store::visit_worktrees(fs::read_dir(&home)?, None, |path| {
+                if close {
+                    fs::remove_dir(path)?;
+                }
+                fs::read_to_string(path.join("gitdir"))?;
+                Ok(())
+            })
+        };
         assert!(scan(false).is_err());
         scan(true)?;
         assert!(!dir.exists());
@@ -193,7 +216,9 @@ mod tests {
         let alt = repo.common_git().join("objects/info/alternates");
         fs::write(&alt, format!("{}\n", alias.join(repo.pool.git_objects_dir().strip_prefix(&home)?).display()))?;
         fs::create_dir_all(repo.git_packs_dir())?;
-        for _ in 0..2 { assert!(repo.sync_git_alternates_if_stale()); }
+        for _ in 0..2 {
+            assert!(repo.sync_git_alternates_if_stale());
+        }
         assert_eq!(fs::read_to_string(alt)?.lines().filter(|l| Path::new(l) == repo.git_packs_dir()).count(), 1);
         Ok(())
     }
@@ -260,8 +285,13 @@ mod tests {
         let _ = fs::remove_dir_all(pdir.join("common.git/worktrees"));
         fs::create_dir_all(pdir.join("common.git/worktrees")).unwrap();
         let main_p = pdir.join("lines/main").to_string_lossy().to_string();
-        ProjectDb::open(pdir.join("meta.sqlite")).unwrap()
-            .write(|tx| { tx.execute("UPDATE lines SET path = ?1 WHERE name = 'main'", rusqlite::params![main_p])?; Ok(()) }).unwrap();
+        ProjectDb::open(pdir.join("meta.sqlite"))
+            .unwrap()
+            .write(|tx| {
+                tx.execute("UPDATE lines SET path = ?1 WHERE name = 'main'", rusqlite::params![main_p])?;
+                Ok(())
+            })
+            .unwrap();
         let opened = if pname.contains('/') {
             Repo::open_dir(home, pdir.to_path_buf(), pname.to_string()).unwrap()
         } else {
@@ -323,14 +353,9 @@ mod tests {
         assert!(!tree_files.contains(".env.prod"), "private file leaked to Git!");
 
         // Verify real `git log` inside the Layr line works directly!
-        let git_log = Command::new("git")
-            .current_dir(&main_dir)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap();
+        let git_log = Command::new("git").current_dir(&main_dir).args(["rev-parse", "HEAD"]).output().unwrap();
         assert!(git_log.status.success());
         assert_eq!(String::from_utf8_lossy(&git_log.stdout).trim(), pub_commits[0].oid);
-
     }
 
     /// A cache-scope scan holds the archive-move lock from its DB read to the end of its symlink
@@ -349,7 +374,9 @@ mod tests {
                 drop(lock);
                 repo.line_archive("feat", None, None).unwrap();
                 "moved"
-            } else { "blocked" };
+            } else {
+                "blocked"
+            };
             SAW.with(|s| s.set(state));
         }
         let home = tmp_home("scope-scan-move");
@@ -429,10 +456,7 @@ mod tests {
 
         // Instant CoW line fork preserves dirty edits!
         let forked = repo.line_fork("agent-1", "agent-1-hyp-b").unwrap();
-        assert_eq!(
-            fs::read_to_string(Path::new(&forked.path).join("code.rs")).unwrap(),
-            "line1\nfrom-agent-1\nline3\n"
-        );
+        assert_eq!(fs::read_to_string(Path::new(&forked.path).join("code.rs")).unwrap(), "line1\nfrom-agent-1\nline3\n");
 
         // Commit both sides and merge agent-2 into agent-1 -> first-class conflict in commit!
         snap_msg(&repo, "agent-1", "a1");
@@ -453,7 +477,6 @@ mod tests {
         assert_eq!(undone.kind, "merge");
         let after_undo_head = repo.get_line("agent-1").unwrap().unwrap().layer_heads["main"].clone();
         assert_ne!(after_undo_head, m.commit_oid);
-
     }
 
     #[test]
@@ -472,12 +495,7 @@ mod tests {
                 .args(args)
                 .output()
                 .unwrap();
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
 
@@ -500,17 +518,13 @@ mod tests {
         // Add a 160000 gitlink entry (submodule) pointing to a fake commit SHA that doesn't exist locally.
         let fake_submod = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
         let fake_submod_oid = GitOid::from_hex(fake_submod).unwrap();
-        run_git(
-            &src,
-            &["update-index", "--add", "--cacheinfo", &format!("160000,{fake_submod},ext/submod")],
-        );
+        run_git(&src, &["update-index", "--add", "--cacheinfo", &format!("160000,{fake_submod},ext/submod")]);
         fs::write(src.join("root.txt"), "root file\n").unwrap();
         run_git(&src, &["add", "root.txt"]);
         run_git(&src, &["commit", "-m", "commit 3"]);
         let c3 = GitOid::from_hex(&run_git(&src, &["rev-parse", "HEAD"])).unwrap();
         let root_blob = GitOid::from_hex(&run_git(&src, &["rev-parse", "HEAD:root.txt"])).unwrap();
-        let nested_blob =
-            GitOid::from_hex(&run_git(&src, &["rev-parse", "HEAD:nested/sub/hello.txt"])).unwrap();
+        let nested_blob = GitOid::from_hex(&run_git(&src, &["rev-parse", "HEAD:nested/sub/hello.txt"])).unwrap();
 
         // Repack the source repo so all objects live in a packfile.
         run_git(&src, &["repack", "-ad"]);
@@ -573,25 +587,17 @@ mod tests {
 
         // 5. save_repo_config and load_repo_config agree atomically.
         let mut rcfg = RepoConfig::default();
-        rcfg.checks.insert(
-            "fast".to_string(),
-            CheckDecl { command: "./test".to_string(), save_caches: true, ..Default::default() },
-        );
+        rcfg.checks
+            .insert("fast".to_string(), CheckDecl { command: "./test".to_string(), save_caches: true, ..Default::default() });
         rcfg.caches.insert(
             "output-cache".to_string(),
-            CacheDecl {
-                path: "target".to_string(),
-                adapter: "example".to_string(),
-                history: None,
-                limit_gb: None,
-            },
+            CacheDecl { path: "target".to_string(), adapter: "example".to_string(), history: None, limit_gb: None },
         );
         repo.save_repo_config(&rcfg).unwrap();
         assert!(repo.project_dir.join("layr.toml").is_file());
         let loaded = repo.load_repo_config().unwrap();
         assert_eq!(loaded.checks, rcfg.checks);
         assert_eq!(loaded.caches, rcfg.caches);
-
     }
 
     #[test]
@@ -636,7 +642,6 @@ mod tests {
         let status = repo.status("main").unwrap();
         let changed: Vec<String> = status.changes_by_layer.values().flatten().map(|c| c.path.clone()).collect();
         assert_eq!(changed, vec!["probe.dxf".to_string()]);
-
     }
 
     #[test]
@@ -663,9 +668,7 @@ mod tests {
         let m2 = snap_msg(&repo, "main", "M2")[0].clone();
 
         // Defect #3: fetch from git remote MUST NOT rewind local refs/heads/main when local is ahead!
-        let (fetched_tip, _, _) = repo
-            .fetch_from_git_remote_stats(Some("github"), bare.to_str().unwrap(), "main")
-            .unwrap();
+        let (fetched_tip, _, _) = repo.fetch_from_git_remote_stats(Some("github"), bare.to_str().unwrap(), "main").unwrap();
         assert_eq!(fetched_tip.to_hex(), m0.oid);
         assert_eq!(
             repo.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid,
@@ -737,13 +740,15 @@ mod tests {
         let dev_old = dev_rec.layer_heads.clone();
         dev_rec.layer_heads.insert("main".into(), f1.oid.clone());
         repo.sync_line_workspace_from_trees(&dev_rec, &dev_old).unwrap();
-        repo.db.write(|tx| {
-            tx.execute(
-                "UPDATE lines SET layer_heads_json = ?1 WHERE name = 'dev'",
-                rusqlite::params![serde_json::to_string(&dev_rec.layer_heads)?],
-            )?;
-            Ok(())
-        }).unwrap();
+        repo.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE lines SET layer_heads_json = ?1 WHERE name = 'dev'",
+                    rusqlite::params![serde_json::to_string(&dev_rec.layer_heads)?],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         repo.refresh_line_git("dev").unwrap();
         // Merge M2 into dev -> creates merge commit F2 with parents [F1, M2]
         let f2 = repo.merge("dev", &m2.oid).unwrap();
@@ -769,13 +774,15 @@ mod tests {
         let dev_old = dev_rec.layer_heads.clone();
         dev_rec.layer_heads.insert("main".into(), f3.oid.clone());
         repo.sync_line_workspace_from_trees(&dev_rec, &dev_old).unwrap();
-        repo.db.write(|tx| {
-            tx.execute(
-                "UPDATE lines SET layer_heads_json = ?1 WHERE name = 'dev'",
-                rusqlite::params![serde_json::to_string(&dev_rec.layer_heads)?],
-            )?;
-            Ok(())
-        }).unwrap();
+        repo.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE lines SET layer_heads_json = ?1 WHERE name = 'dev'",
+                    rusqlite::params![serde_json::to_string(&dev_rec.layer_heads)?],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         repo.refresh_line_git("dev").unwrap();
         // Advance main to M3
         fs::write(main_dir.join("c.txt"), "m3\n").unwrap();
@@ -790,11 +797,7 @@ mod tests {
         let prev = repo.get_commit(&top.parents[0]).unwrap().unwrap();
         assert_eq!(prev.message.trim(), "F1 by Alice");
         assert_eq!(prev.author, "Alice Dev <alice@example.com>");
-        assert_eq!(
-            prev.parents,
-            vec![m3.oid.clone()],
-            "rebase MUST stop at M3 and NOT replay M0/M1 to root!"
-        );
+        assert_eq!(prev.parents, vec![m3.oid.clone()], "rebase MUST stop at M3 and NOT replay M0/M1 to root!");
         assert_eq!(fs::read_to_string(dev_dir.join("alice.txt")).unwrap(), "from-alice\n");
         assert_eq!(fs::read_to_string(dev_dir.join("bob.txt")).unwrap(), "from-bob\n");
         assert_eq!(fs::read_to_string(dev_dir.join("c.txt")).unwrap(), "m3\n");
@@ -814,24 +817,18 @@ mod tests {
             main_changes.iter().any(|f| f.path == "a.txt" && f.kind == FileChangeKind::Conflicted),
             "expected a.txt Conflicted right after merge, got {main_changes:?}"
         );
-
     }
 
     #[test]
     fn cas_finalization_and_barrier_synchronized_git_lease_race() {
         let home = tmp_home("cas-final-race");
         let bare = tmp_home("cas-final-bare");
-        assert!(Command::new("git")
-            .args(["init", "--bare", bare.to_str().unwrap()])
-            .status()
-            .unwrap()
-            .success());
+        assert!(Command::new("git").args(["init", "--bare", bare.to_str().unwrap()]).status().unwrap().success());
 
         let repo = Repo::init(&home, "demo").unwrap();
         let main_dir = std::path::PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
         fs::write(main_dir.join("a.txt"), "base\n").unwrap();
-        let base_c = snap_msg(&repo, "main", "base")[0]
-            .clone();
+        let base_c = snap_msg(&repo, "main", "base")[0].clone();
         let base_oid = layr_objects::GitOid::from_hex(&base_c.oid).unwrap();
         git_push_public(&repo.pool, bare.to_str().unwrap(), &base_oid, "refs/heads/main").unwrap();
 
@@ -842,11 +839,9 @@ mod tests {
         let l1 = repo.line_new("racer1", Some(&base_c.oid), None).unwrap();
         let l2 = repo.line_new("racer2", Some(&base_c.oid), None).unwrap();
         fs::write(Path::new(&l1.path).join("r1.txt"), "one\n").unwrap();
-        let c1 = snap_msg(&repo, "racer1", "r1")[0]
-            .clone();
+        let c1 = snap_msg(&repo, "racer1", "r1")[0].clone();
         fs::write(Path::new(&l2.path).join("r2.txt"), "two\n").unwrap();
-        let c2 = snap_msg(&repo, "racer2", "r2")[0]
-            .clone();
+        let c2 = snap_msg(&repo, "racer2", "r2")[0].clone();
         let oid1 = layr_objects::GitOid::from_hex(&c1.oid).unwrap();
         let oid2 = layr_objects::GitOid::from_hex(&c2.oid).unwrap();
 
@@ -859,7 +854,8 @@ mod tests {
                     bare_url,
                     &oid1,
                     "refs/heads/main",
-                    git::PushMode::FastForward(Some(&base_oid)), None,
+                    git::PushMode::FastForward(Some(&base_oid)),
+                    None,
                     Some(&barrier),
                 )
             });
@@ -869,7 +865,8 @@ mod tests {
                     bare_url,
                     &oid2,
                     "refs/heads/main",
-                    git::PushMode::FastForward(Some(&base_oid)), None,
+                    git::PushMode::FastForward(Some(&base_oid)),
+                    None,
                     Some(&barrier),
                 )
             });
@@ -901,27 +898,11 @@ mod tests {
         let (cas1, cas2) = std::thread::scope(|s| {
             let h1 = s.spawn(|| {
                 cas_barrier.wait();
-                repo.update_line_main_head_cas(
-                    &line_for_c1,
-                    &[],
-                    &base_c.oid,
-                    Some(&base_c.oid),
-                    &c1.oid,
-                    None,
-                    &[],
-                )
+                repo.update_line_main_head_cas(&line_for_c1, &[], &base_c.oid, Some(&base_c.oid), &c1.oid, None, &[])
             });
             let h2 = s.spawn(|| {
                 cas_barrier.wait();
-                repo.update_line_main_head_cas(
-                    &line_for_c2,
-                    &[],
-                    &base_c.oid,
-                    Some(&base_c.oid),
-                    &c2.oid,
-                    None,
-                    &[],
-                )
+                repo.update_line_main_head_cas(&line_for_c2, &[], &base_c.oid, Some(&base_c.oid), &c2.oid, None, &[])
             });
             (h1.join().unwrap(), h2.join().unwrap())
         });
@@ -956,18 +937,8 @@ mod tests {
         // failed `read-tree --reset` (checking exit status of every Git command!).
         let mut restore_line = repo.get_line("main").unwrap().unwrap();
         restore_line.layer_heads.insert("main".into(), base_c.oid.clone());
-        repo.update_line_main_head_cas(
-            &restore_line,
-            &[],
-            winner_oid,
-            Some(winner_oid),
-            &base_c.oid,
-            None,
-            &[],
-        )
-        .unwrap();
-        repo.clear_workspace_sync_pending("main", &restore_line.layer_heads)
-            .unwrap();
+        repo.update_line_main_head_cas(&restore_line, &[], winner_oid, Some(winner_oid), &base_c.oid, None, &[]).unwrap();
+        repo.clear_workspace_sync_pending("main", &restore_line.layer_heads).unwrap();
         repo.refresh_line_git("main").unwrap();
         fs::write(resolve_line_git_dir(&main_dir).unwrap().join("index.lock"), "locked").unwrap();
         fs::write(main_dir.join("a.txt"), "v2-retry\n").unwrap();
@@ -980,84 +951,42 @@ mod tests {
         // `read-tree` + `update-index` succeeded, the retry MUST re-run index sync!
         fs::remove_file(resolve_line_git_dir(&main_dir).unwrap().join("index.lock")).unwrap();
         repo.refresh_line_git("main").unwrap();
-        let head_after = Command::new("git")
-            .current_dir(&main_dir)
-            .args(["rev-parse", "HEAD^{tree}"])
-            .output()
-            .unwrap();
+        let head_after = Command::new("git").current_dir(&main_dir).args(["rev-parse", "HEAD^{tree}"]).output().unwrap();
         assert!(
             head_after.status.success(),
             "git rev-parse HEAD^{{tree}} failed: {}",
             String::from_utf8_lossy(&head_after.stderr)
         );
-        let wt_after = Command::new("git")
-            .current_dir(&main_dir)
-            .args(["write-tree"])
-            .output()
-            .unwrap();
-        assert!(
-            wt_after.status.success(),
-            "git write-tree failed: {}",
-            String::from_utf8_lossy(&wt_after.stderr)
-        );
+        let wt_after = Command::new("git").current_dir(&main_dir).args(["write-tree"]).output().unwrap();
+        assert!(wt_after.status.success(), "git write-tree failed: {}", String::from_utf8_lossy(&wt_after.stderr));
         let head_tree = String::from_utf8_lossy(&head_after.stdout).trim().to_string();
         let write_tree = String::from_utf8_lossy(&wt_after.stdout).trim().to_string();
         assert_eq!(head_tree.len(), 40);
-        assert_eq!(
-            write_tree, head_tree,
-            "same-OID retry after failed read-tree MUST repair .git/index to match HEAD^{{tree}}"
-        );
-        let st_after = Command::new("git")
-            .current_dir(&main_dir)
-            .args(["status", "--porcelain"])
-            .output()
-            .unwrap();
-        assert!(
-            st_after.status.success(),
-            "git status --porcelain failed: {}",
-            String::from_utf8_lossy(&st_after.stderr)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&st_after.stdout).trim(),
-            "",
-            "git status must be clean after same-OID refresh retry"
-        );
-
+        assert_eq!(write_tree, head_tree, "same-OID retry after failed read-tree MUST repair .git/index to match HEAD^{{tree}}");
+        let st_after = Command::new("git").current_dir(&main_dir).args(["status", "--porcelain"]).output().unwrap();
+        assert!(st_after.status.success(), "git status --porcelain failed: {}", String::from_utf8_lossy(&st_after.stderr));
+        assert_eq!(String::from_utf8_lossy(&st_after.stdout).trim(), "", "git status must be clean after same-OID refresh retry");
     }
 
     #[test]
     fn upgrade_staged_preserve_refresh_failure_same_candidate_lease_and_workspace_repair() {
         let home = tmp_home("v2018-regressions");
         let bare = tmp_home("v2018-bare");
-        assert!(Command::new("git")
-            .args(["init", "--bare", bare.to_str().unwrap()])
-            .status()
-            .unwrap()
-            .success());
+        assert!(Command::new("git").args(["init", "--bare", bare.to_str().unwrap()]).status().unwrap().success());
 
         let repo = Repo::init(&home, "demo").unwrap();
         let main_dir = std::path::PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
         fs::write(main_dir.join("a.txt"), "base\n").unwrap();
-        let base_c = snap_msg(&repo, "main", "base")[0]
-            .clone();
+        let base_c = snap_msg(&repo, "main", "base")[0].clone();
         let base_oid = layr_objects::GitOid::from_hex(&base_c.oid).unwrap();
 
         // 1. Upgrade staged-change preservation: simulate upgrading from <= v2.0.16 where
         //    `layr-index-synced` does not exist yet while the user has a staged file.
         let _ = fs::remove_file(resolve_line_git_dir(&main_dir).unwrap().join("layr-index-synced"));
         fs::write(main_dir.join("staged.txt"), "keep-me-staged\n").unwrap();
-        assert!(Command::new("git")
-            .current_dir(&main_dir)
-            .args(["add", "staged.txt"])
-            .status()
-            .unwrap()
-            .success());
+        assert!(Command::new("git").current_dir(&main_dir).args(["add", "staged.txt"]).status().unwrap().success());
         repo.refresh_line_git("main").unwrap();
-        let cached = Command::new("git")
-            .current_dir(&main_dir)
-            .args(["diff", "--cached", "--name-only"])
-            .output()
-            .unwrap();
+        let cached = Command::new("git").current_dir(&main_dir).args(["diff", "--cached", "--name-only"]).output().unwrap();
         assert!(cached.status.success());
         assert_eq!(
             String::from_utf8_lossy(&cached.stdout).trim(),
@@ -1065,12 +994,7 @@ mod tests {
             "first refresh after upgrade MUST NOT discard staged index changes at unchanged HEAD!"
         );
         // Clean up staged file for remaining assertions.
-        assert!(Command::new("git")
-            .current_dir(&main_dir)
-            .args(["rm", "-f", "staged.txt"])
-            .status()
-            .unwrap()
-            .success());
+        assert!(Command::new("git").current_dir(&main_dir).args(["rm", "-f", "staged.txt"]).status().unwrap().success());
 
         // 2. Direct `update-index --refresh` failure branch (AFTER `read-tree --reset` succeeds!):
         //    Remove `.git/index` and `.git/layr-index-synced`, pass a non-existent work-tree dir
@@ -1094,25 +1018,14 @@ mod tests {
             ui_err.to_string().contains("update-index --refresh failed"),
             "expected update-index --refresh error, got: {ui_err}"
         );
-        assert!(
-            dot_git.join("index").is_file(),
-            "read-tree recreated index before refresh failed"
-        );
+        assert!(dot_git.join("index").is_file(), "read-tree recreated index before refresh failed");
         assert!(
             !dot_git.join("layr-index-synced").is_file(),
             "layr-index-synced must NOT be written when update-index --refresh failed"
         );
         // Retrying on the SAME OID with the real `main_dir` MUST still run refresh & write marker!
-        crate::git::sync_line_dot_git_with_alternates(
-            &main_dir,
-            &dot_git,
-            &repo.pool,
-            "main",
-            Some(&base_oid),
-            &refs_map,
-            &[],
-        )
-        .unwrap();
+        crate::git::sync_line_dot_git_with_alternates(&main_dir, &dot_git, &repo.pool, "main", Some(&base_oid), &refs_map, &[])
+            .unwrap();
         assert_eq!(fs::read_to_string(dot_git.join("layr-index-synced")).unwrap().trim(), base_c.oid);
 
         // 3. Concurrent identical-candidate leased push (`--porcelain` `=` detection):
@@ -1122,8 +1035,7 @@ mod tests {
         git_push_public(&repo.pool, bare.to_str().unwrap(), &base_oid, "refs/heads/main").unwrap();
         let feat = repo.line_new("feat", Some(&base_c.oid), None).unwrap();
         fs::write(Path::new(&feat.path).join("feat.txt"), "hello\n").unwrap();
-        let feat_c = snap_msg(&repo, "feat", "feat")[0]
-            .clone();
+        let feat_c = snap_msg(&repo, "feat", "feat")[0].clone();
         let feat_oid = layr_objects::GitOid::from_hex(&feat_c.oid).unwrap();
         let barrier = std::sync::Barrier::new(2);
         let bare_url = bare.to_str().unwrap();
@@ -1134,7 +1046,8 @@ mod tests {
                     bare_url,
                     &feat_oid,
                     "refs/heads/main",
-                    git::PushMode::FastForward(Some(&base_oid)), None,
+                    git::PushMode::FastForward(Some(&base_oid)),
+                    None,
                     Some(&barrier),
                 )
             });
@@ -1144,7 +1057,8 @@ mod tests {
                     bare_url,
                     &feat_oid,
                     "refs/heads/main",
-                    git::PushMode::FastForward(Some(&base_oid)), None,
+                    git::PushMode::FastForward(Some(&base_oid)),
+                    None,
                     Some(&barrier),
                 )
             });
@@ -1167,12 +1081,9 @@ mod tests {
         // 4. Won CAS followed by failed `.git` refresh leaves durable pending marker, and the
         //    next `status("main")` automatically repairs the workspace + `.git` and clears it!
         fs::write(resolve_line_git_dir(&main_dir).unwrap().join("index.lock"), "locked").unwrap();
-        let prep = repo
-            .prepare_merge_candidate_with_expect("main", &feat_c.oid, Some(&base_c.oid))
-            .unwrap();
-        let merge_err = repo
-            .finish_prepared_merge(prep)
-            .expect_err("finish_prepared_merge must fail when .git/index.lock blocks refresh");
+        let prep = repo.prepare_merge_candidate_with_expect("main", &feat_c.oid, Some(&base_c.oid)).unwrap();
+        let merge_err =
+            repo.finish_prepared_merge(prep).expect_err("finish_prepared_merge must fail when .git/index.lock blocks refresh");
         assert!(merge_err.to_string().contains("read-tree"));
         // DB CAS won (head is now feat_c.oid), remove lock and invoke `status` -> auto-repairs!
         fs::remove_file(resolve_line_git_dir(&main_dir).unwrap().join("index.lock")).unwrap();
@@ -1180,30 +1091,19 @@ mod tests {
         assert_eq!(st.layer_heads.get("main").map(String::as_str), Some(feat_c.oid.as_str()));
         assert!(st.changes_by_layer.values().all(|v| v.is_empty()));
         assert_eq!(fs::read_to_string(main_dir.join("feat.txt")).unwrap(), "hello\n");
-        let git_st = Command::new("git")
-            .current_dir(&main_dir)
-            .args(["status", "--porcelain"])
-            .output()
-            .unwrap();
+        let git_st = Command::new("git").current_dir(&main_dir).args(["status", "--porcelain"]).output().unwrap();
         assert!(git_st.status.success());
         assert_eq!(String::from_utf8_lossy(&git_st.stdout).trim(), "");
-
     }
 
     #[test]
     fn asset_layer_encryption_zero_leak_grant_sync_and_line_new_exclusion() {
         let home = tmp_home("asset-layer");
         let bare = tmp_home("asset-bare");
-        assert!(Command::new("git")
-            .args(["init", "--bare", bare.to_str().unwrap()])
-            .status()
-            .unwrap()
-            .success());
+        assert!(Command::new("git").args(["init", "--bare", bare.to_str().unwrap()]).status().unwrap().success());
 
         let repo = Repo::init(&home, "studio").unwrap();
-        let asset = repo
-            .create_asset_layer("assets", vec!["assets/**".to_string()], Some(25))
-            .unwrap();
+        let asset = repo.create_asset_layer("assets", vec!["assets/**".to_string()], Some(25)).unwrap();
         assert_eq!(asset.visibility, LayerVisibility::Asset);
         assert_eq!(asset.visibility.as_str(), "asset");
         assert_eq!(LayerVisibility::from_str("asset"), LayerVisibility::Asset);
@@ -1237,21 +1137,13 @@ mod tests {
         fs::write(main_dir.join("assets/models/hero.glb"), b"GLB_BINARY_DATA_1234").unwrap();
 
         // Leak guard refuses mixed public + asset commit
-        assert!(repo
-            .commit("main", CommitOptions { message: "mixed".into(), ..Default::default() })
-            .is_err());
+        assert!(repo.commit("main", CommitOptions { message: "mixed".into(), ..Default::default() }).is_err());
 
         let pub_c = repo
-            .commit(
-                "main",
-                CommitOptions { message: "add readme".into(), layer: Some("main".into()), ..Default::default() },
-            )
+            .commit("main", CommitOptions { message: "add readme".into(), layer: Some("main".into()), ..Default::default() })
             .unwrap();
         let asset_c = repo
-            .commit(
-                "main",
-                CommitOptions { message: "add hero glb".into(), layer: Some("assets".into()), ..Default::default() },
-            )
+            .commit("main", CommitOptions { message: "add hero glb".into(), layer: Some("assets".into()), ..Default::default() })
             .unwrap();
         assert_eq!(asset_c[0].oid.len(), 64); // Encrypted BLAKE3 ObjectId
         assert_eq!(asset_c[0].on_base.unwrap().to_hex(), pub_c[0].oid);
@@ -1259,9 +1151,7 @@ mod tests {
 
         // Strict zero-leak: push_layer_to_git_remote_with_lease NEVER leaks assets, and rejects asset layers
         repo.push_layer_to_git_remote_with_lease(MAIN_LAYER, bare.to_str().unwrap(), "main", None).unwrap();
-        assert!(repo
-            .push_layer_to_git_remote_with_lease("assets", bare.to_str().unwrap(), "main", None)
-            .is_err());
+        assert!(repo.push_layer_to_git_remote_with_lease("assets", bare.to_str().unwrap(), "main", None).is_err());
         let ls_tree = Command::new("git")
             .arg("--git-dir")
             .arg(&bare)
@@ -1277,14 +1167,10 @@ mod tests {
         let stale_project_cfg = repo.load_repo_config().unwrap();
         repo.save_repo_config(&stale_project_cfg).unwrap();
         let mut updated_cfg = RepoConfig::load(&main_dir).unwrap();
-        updated_cfg.layers.get_mut("assets").unwrap().paths =
-            vec!["assets/**".to_string(), "textures/**".to_string()];
+        updated_cfg.layers.get_mut("assets").unwrap().paths = vec!["assets/**".to_string(), "textures/**".to_string()];
         updated_cfg.save(&main_dir).unwrap();
         repo.sync_declared_layers_from_config(None).unwrap();
-        assert_eq!(
-            repo.get_layer("assets").unwrap().unwrap().paths,
-            vec!["assets/**".to_string(), "textures/**".to_string()]
-        );
+        assert_eq!(repo.get_layer("assets").unwrap().unwrap().paths, vec!["assets/**".to_string(), "textures/**".to_string()]);
 
         // line_new_with_options(..., false) MUST exclude Asset layers (just like Private)
         let public_only = repo.line_new_with_options("pub-only", None, None, false).unwrap();
@@ -1295,11 +1181,7 @@ mod tests {
         // line_new_with_options(..., true) includes Asset layer and materializes its files
         let with_assets = repo.line_new_with_options("full", None, None, true).unwrap();
         assert_eq!(with_assets.layer_heads.get("assets"), Some(&asset_c[0].oid));
-        assert_eq!(
-            fs::read(Path::new(&with_assets.path).join("assets/models/hero.glb")).unwrap(),
-            b"GLB_BINARY_DATA_1234"
-        );
-
+        assert_eq!(fs::read(Path::new(&with_assets.path).join("assets/models/hero.glb")).unwrap(), b"GLB_BINARY_DATA_1234");
     }
 
     #[test]
@@ -1352,7 +1234,6 @@ url = "git://example.com/repo.git"
         assert!(serialized.contains("sync = \"continuous\""));
         assert!(serialized.contains("max_cache_gb = 50"));
         assert!(serialized.contains("auto_snap = true"));
-
     }
 
     #[test]
@@ -1370,12 +1251,7 @@ url = "git://example.com/repo.git"
                 .args(args)
                 .output()
                 .unwrap();
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
 
@@ -1400,9 +1276,7 @@ url = "git://example.com/repo.git"
         snap_msg(&repo, "main", "base");
 
         // Import the local Git repository as a stacked `git` layer (auto-detecting `origin`)
-        let (layer, imported_oid) = repo
-            .import_git_layer("internal", vec!["internal/**".to_string()], &src_repo, None)
-            .unwrap();
+        let (layer, imported_oid) = repo.import_git_layer("internal", vec!["internal/**".to_string()], &src_repo, None).unwrap();
         assert_eq!(layer.name, "internal");
         assert_eq!(layer.visibility, LayerVisibility::Git);
         assert_eq!(layer.remote_url.as_deref(), Some("https://example.com/org/internal.git"));
@@ -1430,10 +1304,7 @@ url = "git://example.com/repo.git"
         let dev = repo.line_new("dev", None, None).unwrap();
         assert_eq!(dev.layer_heads.get("internal"), Some(&c2));
         assert_eq!(fs::read_to_string(Path::new(&dev.path).join("README.md")).unwrap(), "# Public Base\n");
-        assert_eq!(
-            fs::read_to_string(Path::new(&dev.path).join("internal/sub/data.txt")).unwrap(),
-            "confidential-42\n"
-        );
+        assert_eq!(fs::read_to_string(Path::new(&dev.path).join("internal/sub/data.txt")).unwrap(), "confidential-42\n");
 
         // Verify explicit remote_url override takes precedence over `origin`
         let (layer2, imported_oid2) = repo
@@ -1446,7 +1317,6 @@ url = "git://example.com/repo.git"
             .unwrap();
         assert_eq!(layer2.remote_url.as_deref(), Some("ssh://git@custom.host/repo.git"));
         assert_eq!(imported_oid2, c2);
-
     }
 
     #[test]
@@ -1468,10 +1338,7 @@ url = "git://example.com/repo.git"
             repo.get_ref("main", "refs/heads/feat-temp").unwrap().is_none(),
             "closing a line must remove its unshared refs/heads/<name> ref"
         );
-        assert!(
-            repo.get_ref("main", "refs/heads/main").unwrap().is_some(),
-            "main ref must remain untouched"
-        );
+        assert!(repo.get_ref("main", "refs/heads/main").unwrap().is_some(), "main ref must remain untouched");
 
         // GC with grace=0 must preserve commit objects referenced by op_log so `undo` recovers them!
         let _gc_rep = Repo::gc_all_projects(&home, std::time::Duration::ZERO).unwrap();
@@ -1508,7 +1375,6 @@ url = "git://example.com/repo.git"
         assert!(kept_run.exists(), "run-* dir marked with .keep must NOT be swept");
         assert!(locked_run.exists(), "live locked run-* dir must NOT be swept");
         drop(live_lock);
-
     }
 
     #[test]
@@ -1574,18 +1440,20 @@ url = "git://example.com/repo.git"
         let m = repo.merge("fd-a", "fd-b").unwrap();
         assert!(m.has_conflicts);
         fs::write(Path::new(&f1.path).join("unrelated.txt"), "hi\n").unwrap();
-        let partial = repo.commit("fd-a", CommitOptions {
-            message: "partial unrelated".into(),
-            paths: vec!["unrelated.txt".into()],
-            ..Default::default()
-        }).unwrap();
+        let partial = repo
+            .commit(
+                "fd-a",
+                CommitOptions { message: "partial unrelated".into(), paths: vec!["unrelated.txt".into()], ..Default::default() },
+            )
+            .unwrap();
         assert!(partial[0].has_conflicts, "unrelated partial snap must not clear file/dir conflict");
         // Explicitly selecting the conflicted path (keep ours) OR unfiltered amend clears it!
-        let resolved_keep = repo.commit("fd-a", CommitOptions {
-            message: "keep file choice".into(),
-            paths: vec!["choice".into()],
-            ..Default::default()
-        }).unwrap();
+        let resolved_keep = repo
+            .commit(
+                "fd-a",
+                CommitOptions { message: "keep file choice".into(), paths: vec!["choice".into()], ..Default::default() },
+            )
+            .unwrap();
         assert!(!resolved_keep[0].has_conflicts, "explicitly selecting conflicted path must resolve it");
 
         // 5b. Unfiltered `snap --amend` also resolves a keep-ours file/directory conflict
@@ -1594,11 +1462,9 @@ url = "git://example.com/repo.git"
         snap_msg(&repo, "fd-c", "file c");
         let m3 = repo.merge("fd-c", "fd-b").unwrap();
         assert!(m3.has_conflicts);
-        let amended = repo.commit("fd-c", CommitOptions {
-            message: "keep ours via amend".into(),
-            amend: true,
-            ..Default::default()
-        }).unwrap();
+        let amended = repo
+            .commit("fd-c", CommitOptions { message: "keep ours via amend".into(), amend: true, ..Default::default() })
+            .unwrap();
         assert!(!amended[0].has_conflicts, "unfiltered amend must clear file/dir conflict");
 
         // 5c. Undo restoring a closed line must refuse to overwrite a recreated local file
@@ -1616,10 +1482,18 @@ url = "git://example.com/repo.git"
         let main_c = repo.get_commit(&c2[0].oid).unwrap().unwrap();
         let mut entries = repo.read_git_tree_entries(&layr_objects::GitOid::from_hex(&main_c.tree_id).unwrap()).unwrap();
         entries.insert("submod".into(), crate::repo_merge::GitTreeLeaf::from_git_mode(0o160000, sub_oid));
-        let sub_c = repo.create_main_commit_from_entries(
-            &entries, vec![layr_objects::GitOid::from_hex(&c2[0].oid).unwrap()],
-            "add submod", "Test", "t@e.com", None, None, false,
-        ).unwrap();
+        let sub_c = repo
+            .create_main_commit_from_entries(
+                &entries,
+                vec![layr_objects::GitOid::from_hex(&c2[0].oid).unwrap()],
+                "add submod",
+                "Test",
+                "t@e.com",
+                None,
+                None,
+                false,
+            )
+            .unwrap();
         let sline = repo.line_new("sub-line", Some(&sub_c.oid), None).unwrap();
         fs::write(Path::new(&sline.path).join("other.txt"), "ok\n").unwrap();
         let after_snap = snap_msg(&repo, "sub-line", "touch other");
@@ -1639,19 +1513,27 @@ url = "git://example.com/repo.git"
         let mut bumped = after_entries.clone();
         let bump_oid = layr_objects::GitOid::from_hex(&after_snap[0].oid).unwrap();
         bumped.insert("submod".into(), crate::repo_merge::GitTreeLeaf::from_git_mode(0o160000, bump_oid));
-        let bump_c = repo.create_main_commit_from_entries(
-            &bumped, vec![bump_oid], "bump submod", "Test", "t@e.com", None, None, false,
-        ).unwrap();
+        let bump_c = repo
+            .create_main_commit_from_entries(&bumped, vec![bump_oid], "bump submod", "Test", "t@e.com", None, None, false)
+            .unwrap();
         repo.merge("sub-line", &bump_c.oid).unwrap();
         assert!(sdir.join("submod/wip.txt").is_file());
         // Empty gitlink removal succeeds cleanly (no EISDIR):
         fs::remove_file(sdir.join("submod/wip.txt")).unwrap();
         let mut dropped = bumped.clone();
         dropped.remove("submod");
-        let drop_c = repo.create_main_commit_from_entries(
-            &dropped, vec![layr_objects::GitOid::from_hex(&bump_c.oid).unwrap()],
-            "drop submod", "Test", "t@e.com", None, None, false,
-        ).unwrap();
+        let drop_c = repo
+            .create_main_commit_from_entries(
+                &dropped,
+                vec![layr_objects::GitOid::from_hex(&bump_c.oid).unwrap()],
+                "drop submod",
+                "Test",
+                "t@e.com",
+                None,
+                None,
+                false,
+            )
+            .unwrap();
         repo.merge("sub-line", &drop_c.oid).unwrap();
         assert!(!sdir.join("submod").exists());
 
@@ -1671,10 +1553,15 @@ url = "git://example.com/repo.git"
         fs::write(Path::new(&v8_b.path).join("vb.txt"), "b\n").unwrap();
         let vb_c = snap_msg(&repo, "v8-b", "vb")[0].oid.clone();
         // Simulate v8 migrated structural conflict commit: has_conflicts=1, conflict_paths_json='[]'
-        repo.db.write(|tx| {
-            tx.execute("UPDATE commits SET has_conflicts = 1, conflict_paths_json = '[]' WHERE oid = ?1", rusqlite::params![va_c])?;
-            Ok(())
-        }).unwrap();
+        repo.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE commits SET has_conflicts = 1, conflict_paths_json = '[]' WHERE oid = ?1",
+                    rusqlite::params![va_c],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         let m_v8 = repo.merge("v8-b", &va_c).unwrap();
         assert!(m_v8.has_conflicts, "migrated v8 structural conflict must stay conflicted on merge");
         let cp_line = repo.line_new("v8-cp", Some(&c2[0].oid), None).unwrap();
@@ -1698,14 +1585,21 @@ url = "git://example.com/repo.git"
 
         // 7e. Undo on unrelated line preserves another line's pending_from_heads_json!
         let pending_json = serde_json::to_string(&repo.get_line("rb-onto").unwrap().unwrap().layer_heads).unwrap();
-        repo.db.write(|tx| {
-            tx.execute("UPDATE lines SET pending_from_heads_json = ?1 WHERE name = 'rb-onto'", rusqlite::params![pending_json])?;
-            Ok(())
-        }).unwrap();
+        repo.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE lines SET pending_from_heads_json = ?1 WHERE name = 'rb-onto'",
+                    rusqlite::params![pending_json],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         let _ = repo.undo().unwrap();
-        let still_pending: Option<String> = repo.db.query_opt(
-            "SELECT pending_from_heads_json FROM lines WHERE name = 'rb-onto'", [], |r| r.get(0),
-        ).unwrap().flatten();
+        let still_pending: Option<String> = repo
+            .db
+            .query_opt("SELECT pending_from_heads_json FROM lines WHERE name = 'rb-onto'", [], |r| r.get(0))
+            .unwrap()
+            .flatten();
         assert!(still_pending.is_some(), "undo must not erase another line's pending workspace repair");
         let _ = vb_c;
 
@@ -1714,9 +1608,8 @@ url = "git://example.com/repo.git"
         let ptr_m = crate::conflict::merge_3way(b"f() {\n}\n", b"f() {\n* out = 1;\n}\n", b"f() {\n* out = 2;\n}\n");
         assert!(ptr_m.has_conflicts, "pointer dereference lines must conflict");
         // 8b. `.git` tree entry rejected by decode_git_tree
-        let bad_tree = layr_objects::encode_git_tree(&[layr_objects::GitTreeEntry {
-            mode: 0o100644, name: ".git".into(), oid: sub_oid,
-        }]);
+        let bad_tree =
+            layr_objects::encode_git_tree(&[layr_objects::GitTreeEntry { mode: 0o100644, name: ".git".into(), oid: sub_oid }]);
         assert!(layr_objects::decode_git_tree(&bad_tree).is_err(), ".git tree entry must be rejected");
         // 8c. Adding a tracked file to `.gitignore` preserves local edits instead of deleting it!
         let gi_line = repo.line_new("gi-tracked", Some(&c2[0].oid), None).unwrap();
@@ -1729,12 +1622,23 @@ url = "git://example.com/repo.git"
         // 8d. Replacing a regular file with a gitlink removes the old regular file from disk!
         let mut gl_rep = repo.read_git_tree_entries(&layr_objects::GitOid::from_hex(&gi_snap[0].tree_id).unwrap()).unwrap();
         gl_rep.insert("a.txt".into(), crate::repo_merge::GitTreeLeaf::from_git_mode(0o160000, sub_oid));
-        let gl_c = repo.create_main_commit_from_entries(
-            &gl_rep, vec![layr_objects::GitOid::from_hex(&gi_snap[0].oid).unwrap()],
-            "replace file with gitlink", "Test", "t@e.com", None, None, false,
-        ).unwrap();
+        let gl_c = repo
+            .create_main_commit_from_entries(
+                &gl_rep,
+                vec![layr_objects::GitOid::from_hex(&gi_snap[0].oid).unwrap()],
+                "replace file with gitlink",
+                "Test",
+                "t@e.com",
+                None,
+                None,
+                false,
+            )
+            .unwrap();
         repo.merge("gi-tracked", &gl_c.oid).unwrap();
-        assert!(!gi_dir.join("a.txt").is_file() && gi_dir.join("a.txt").is_dir(), "old regular file must be replaced by gitlink dir");
+        assert!(
+            !gi_dir.join("a.txt").is_file() && gi_dir.join("a.txt").is_dir(),
+            "old regular file must be replaced by gitlink dir"
+        );
         // 8e. Mixed v8 legacy conflict + named conflict stays conflicted after snapping only the named path!
         let mix_a = repo.line_new("mix-a", Some(&c2[0].oid), None).unwrap();
         let mix_b = repo.line_new("mix-b", Some(&c2[0].oid), None).unwrap();
@@ -1742,20 +1646,31 @@ url = "git://example.com/repo.git"
         let ma = snap_msg(&repo, "mix-a", "named conflict")[0].oid.clone();
         fs::write(Path::new(&mix_b.path).join("other.txt"), "x\n").unwrap();
         let mb = snap_msg(&repo, "mix-b", "legacy v8")[0].oid.clone();
-        repo.db.write(|tx| {
-            tx.execute("UPDATE commits SET has_conflicts = 1, conflict_paths_json = '[]' WHERE oid = ?1", rusqlite::params![mb])?;
-            Ok(())
-        }).unwrap();
+        repo.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE commits SET has_conflicts = 1, conflict_paths_json = '[]' WHERE oid = ?1",
+                    rusqlite::params![mb],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         let mm = repo.merge("mix-a", &mb).unwrap();
         assert!(mm.has_conflicts);
         fs::write(Path::new(&mix_a.path).join("named.txt"), "resolved\n").unwrap();
-        let after_named = repo.commit("mix-a", CommitOptions { message: "only named".into(), paths: vec!["named.txt".into()], ..Default::default() }).unwrap();
+        let after_named = repo
+            .commit(
+                "mix-a",
+                CommitOptions { message: "only named".into(), paths: vec!["named.txt".into()], ..Default::default() },
+            )
+            .unwrap();
         assert!(after_named[0].has_conflicts, "resolving only named conflict must preserve legacy v8 conflict");
         let _ = ma;
 
         // 9. Round 5 invariants:
         // 9a. Markdown list sibling edits `- discount` vs `- rebate` MUST conflict!
-        let md_m = crate::conflict::merge_3way(b"# Notes\n- base\n", b"# Notes\n- base\n- discount\n", b"# Notes\n- base\n- rebate\n");
+        let md_m =
+            crate::conflict::merge_3way(b"# Notes\n- base\n", b"# Notes\n- base\n- discount\n", b"# Notes\n- base\n- rebate\n");
         assert!(md_m.has_conflicts, "markdown list sibling edits must conflict");
 
         // 9b. `stash_push` followed by plain `undo` succeeds cleanly!
@@ -1775,7 +1690,11 @@ url = "git://example.com/repo.git"
         let sib_oid = snap_msg(&repo, "sib", "sib work")[0].oid.clone();
         let _mres = repo.finish_prepared_merge(prep).unwrap();
         let _u = repo.undo().unwrap();
-        assert_eq!(repo.get_line("sib").unwrap().unwrap().layer_heads.get("main").unwrap(), &sib_oid, "merge undo must not rewind sibling");
+        assert_eq!(
+            repo.get_line("sib").unwrap().unwrap().layer_heads.get("main").unwrap(),
+            &sib_oid,
+            "merge undo must not rewind sibling"
+        );
         let _ = m_a;
 
         // 9d. Ignored parent dir (`secrets/`) preserves tracked private-layer file!
@@ -1783,12 +1702,26 @@ url = "git://example.com/repo.git"
         let pl = repo.line_new("priv-ig", Some(&c2[0].oid), None).unwrap();
         let pl_dir = Path::new(&pl.path);
         fs::write(pl_dir.join(".gitignore"), "secrets/\n").unwrap();
-        let _ = repo.commit("priv-ig", CommitOptions { message: "ignore secrets dir".into(), layer: Some("main".into()), ..Default::default() }).unwrap();
+        let _ = repo
+            .commit(
+                "priv-ig",
+                CommitOptions { message: "ignore secrets dir".into(), layer: Some("main".into()), ..Default::default() },
+            )
+            .unwrap();
         fs::create_dir_all(pl_dir.join("secrets")).unwrap();
         fs::write(pl_dir.join("secrets/dev.txt"), "top-secret\n").unwrap();
-        let _ = repo.commit("priv-ig", CommitOptions { message: "track private".into(), layer: Some("private".into()), ..Default::default() }).unwrap();
+        let _ = repo
+            .commit(
+                "priv-ig",
+                CommitOptions { message: "track private".into(), layer: Some("private".into()), ..Default::default() },
+            )
+            .unwrap();
         let st_after = repo.status("priv-ig").unwrap();
-        assert!(st_after.changes_by_layer.values().all(|v| v.is_empty()), "tracked private file under ignored dir must stay clean: {:?}", st_after.changes_by_layer);
+        assert!(
+            st_after.changes_by_layer.values().all(|v| v.is_empty()),
+            "tracked private file under ignored dir must stay clean: {:?}",
+            st_after.changes_by_layer
+        );
 
         // 9e. Rebase refuses amended clean 2-parent merge with manual merge-only edit!
         let am_base = repo.line_new("am-base", Some(&c2[0].oid), None).unwrap();
@@ -1802,38 +1735,71 @@ url = "git://example.com/repo.git"
         let am_side_oid = snap_msg(&repo, "am-side", "right")[0].oid.clone();
         let _ = repo.merge("am-base", &am_side_oid).unwrap();
         fs::write(Path::new(&am_base.path).join("merge_only.txt"), "manual\n").unwrap();
-        let _ = repo.commit("am-base", CommitOptions { message: "amend merge".into(), amend: true, ..Default::default() }).unwrap();
+        let _ =
+            repo.commit("am-base", CommitOptions { message: "amend merge".into(), amend: true, ..Default::default() }).unwrap();
         assert!(repo.rebase("am-base", &am_onto_oid).is_err(), "rebase must refuse merge with manual merge-only edits");
 
         // 9f. Imported Git commit with conflict markers AND its untouched child both get has_conflicts=true!
-        let bad_blob = repo.pool.put_git_object(layr_objects::GitObjKind::Blob, b"<<<<<<< ours\n1\n=======\n2\n>>>>>>> theirs\n").unwrap();
+        let bad_blob =
+            repo.pool.put_git_object(layr_objects::GitObjKind::Blob, b"<<<<<<< ours\n1\n=======\n2\n>>>>>>> theirs\n").unwrap();
         let ok_blob = repo.pool.put_git_object(layr_objects::GitObjKind::Blob, b"ok\n").unwrap();
-        let t_bad = repo.pool.put_git_object(layr_objects::GitObjKind::Tree, &layr_objects::encode_git_tree(&[
-            layr_objects::GitTreeEntry { mode: 0o100644, name: "bad.txt".into(), oid: bad_blob },
-        ])).unwrap();
-        let t_child = repo.pool.put_git_object(layr_objects::GitObjKind::Tree, &layr_objects::encode_git_tree(&[
-            layr_objects::GitTreeEntry { mode: 0o100644, name: "bad.txt".into(), oid: bad_blob },
-            layr_objects::GitTreeEntry { mode: 0o100644, name: "ok.txt".into(), oid: ok_blob },
-        ])).unwrap();
+        let t_bad = repo
+            .pool
+            .put_git_object(
+                layr_objects::GitObjKind::Tree,
+                &layr_objects::encode_git_tree(&[layr_objects::GitTreeEntry {
+                    mode: 0o100644,
+                    name: "bad.txt".into(),
+                    oid: bad_blob,
+                }]),
+            )
+            .unwrap();
+        let t_child = repo
+            .pool
+            .put_git_object(
+                layr_objects::GitObjKind::Tree,
+                &layr_objects::encode_git_tree(&[
+                    layr_objects::GitTreeEntry { mode: 0o100644, name: "bad.txt".into(), oid: bad_blob },
+                    layr_objects::GitTreeEntry { mode: 0o100644, name: "ok.txt".into(), oid: ok_blob },
+                ]),
+            )
+            .unwrap();
         let raw_c1 = layr_objects::encode_git_commit(&layr_objects::GitCommitData {
-            tree: t_bad, parents: vec![layr_objects::GitOid::from_hex(&c2[0].oid).unwrap()],
-            author_name: "T".into(), author_email: "t@e".into(), timestamp: 1_700_000_001, tz_offset: "+0000".into(),
-            message: "imp bad\n".into(), change_id: None,
+            tree: t_bad,
+            parents: vec![layr_objects::GitOid::from_hex(&c2[0].oid).unwrap()],
+            author_name: "T".into(),
+            author_email: "t@e".into(),
+            timestamp: 1_700_000_001,
+            tz_offset: "+0000".into(),
+            message: "imp bad\n".into(),
+            change_id: None,
         });
         let imp1 = repo.pool.put_git_object(layr_objects::GitObjKind::Commit, &raw_c1).unwrap();
         let raw_c2 = layr_objects::encode_git_commit(&layr_objects::GitCommitData {
-            tree: t_child, parents: vec![imp1],
-            author_name: "T".into(), author_email: "t@e".into(), timestamp: 1_700_000_002, tz_offset: "+0000".into(),
-            message: "imp child\n".into(), change_id: None,
+            tree: t_child,
+            parents: vec![imp1],
+            author_name: "T".into(),
+            author_email: "t@e".into(),
+            timestamp: 1_700_000_002,
+            tz_offset: "+0000".into(),
+            message: "imp child\n".into(),
+            change_id: None,
         });
         let imp2 = repo.pool.put_git_object(layr_objects::GitObjKind::Commit, &raw_c2).unwrap();
         repo.index_git_commits(&[imp2, imp1]).unwrap();
         assert!(repo.get_commit(&imp1.to_hex()).unwrap().unwrap().has_conflicts, "imported conflict commit must be flagged");
-        assert!(repo.get_commit(&imp2.to_hex()).unwrap().unwrap().has_conflicts, "child of imported conflict commit must inherit conflict");
+        assert!(
+            repo.get_commit(&imp2.to_hex()).unwrap().unwrap().has_conflicts,
+            "child of imported conflict commit must inherit conflict"
+        );
 
         // 10. Round 6 invariants:
         // 10a. CSS ID selectors `#panel { display: grid; }` vs `#panel { display: flex; }` MUST conflict!
-        let css_m = crate::conflict::merge_3way(b"body {}\n", b"body {}\n#panel { display: grid; }\n", b"body {}\n#panel { display: flex; }\n");
+        let css_m = crate::conflict::merge_3way(
+            b"body {}\n",
+            b"body {}\n#panel { display: grid; }\n",
+            b"body {}\n#panel { display: flex; }\n",
+        );
         assert!(css_m.has_conflicts, "CSS ID selectors must conflict");
 
         // 10b. `stash_push` -> `undo()` #1 restores working edit & drops stash ref; `undo()` #2 restores base!
@@ -1867,27 +1833,44 @@ url = "git://example.com/repo.git"
             let _ = repo.commit("lca-theirs", CommitOptions { message: format!("u{i}"), ..Default::default() }).unwrap();
         }
         let theirs_oid = repo.merge("lca-theirs", &side_oid).unwrap().commit_oid;
-        assert_eq!(repo.merge_base(&ours_oid, &theirs_oid).unwrap().as_deref(), Some(fork_oid.as_str()), "merge_base must pick true LCA");
+        assert_eq!(
+            repo.merge_base(&ours_oid, &theirs_oid).unwrap().as_deref(),
+            Some(fork_oid.as_str()),
+            "merge_base must pick true LCA"
+        );
 
         // 10d. Ignored parent dir (`ignored/`) + private rule `ignored/keys/**` detects unsaved private file!
         repo.create_private_layer("priv-keys", vec!["ignored/keys/**".into()]).unwrap();
         let pk = repo.line_new("pk-line", Some(&c2[0].oid), None).unwrap();
         let pk_dir = Path::new(&pk.path);
         fs::write(pk_dir.join(".gitignore"), "ignored/\n").unwrap();
-        let _ = repo.commit("pk-line", CommitOptions { message: "ignore dir".into(), layer: Some("main".into()), ..Default::default() }).unwrap();
+        let _ = repo
+            .commit("pk-line", CommitOptions { message: "ignore dir".into(), layer: Some("main".into()), ..Default::default() })
+            .unwrap();
         fs::create_dir_all(pk_dir.join("ignored/keys")).unwrap();
         fs::write(pk_dir.join("ignored/keys/dev"), "secret\n").unwrap();
         let pk_st = repo.status("pk-line").unwrap();
-        assert!(pk_st.changes_by_layer.get("priv-keys").is_some_and(|v| v.iter().any(|c| c.path == "ignored/keys/dev")), "unsaved nested private file under ignored dir must be detected");
+        assert!(
+            pk_st.changes_by_layer.get("priv-keys").is_some_and(|v| v.iter().any(|c| c.path == "ignored/keys/dev")),
+            "unsaved nested private file under ignored dir must be detected"
+        );
 
         // 10e. `[child, parent, child]` duplicate tip + re-index upgrade of stale `has_conflicts=0`!
-        repo.db.write(|tx| {
-            tx.execute("UPDATE commits SET has_conflicts = 0, conflict_paths_json = '[]' WHERE oid IN (?1, ?2)", rusqlite::params![imp1.to_hex(), imp2.to_hex()])?;
-            Ok(())
-        }).unwrap();
+        repo.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE commits SET has_conflicts = 0, conflict_paths_json = '[]' WHERE oid IN (?1, ?2)",
+                    rusqlite::params![imp1.to_hex(), imp2.to_hex()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         repo.index_git_commits(&[imp2, imp1, imp2]).unwrap();
         assert!(repo.get_commit(&imp1.to_hex()).unwrap().unwrap().has_conflicts, "re-index must upgrade stale parent flag");
-        assert!(repo.get_commit(&imp2.to_hex()).unwrap().unwrap().has_conflicts, "duplicate-tip topological index must flag child");
+        assert!(
+            repo.get_commit(&imp2.to_hex()).unwrap().unwrap().has_conflicts,
+            "duplicate-tip topological index must flag child"
+        );
 
         // 10f. Rebase refuses amended conflicted 2-parent merge even after child commit resolves conflict!
         let cm_a = repo.line_new("cm-a", Some(&c2[0].oid), None).unwrap();
@@ -1901,7 +1884,9 @@ url = "git://example.com/repo.git"
         let cm_b_oid = snap_msg(&repo, "cm-b", "b")[0].oid.clone();
         let _ = repo.merge("cm-a", &cm_b_oid).unwrap();
         fs::write(Path::new(&cm_a.path).join("important.txt"), "keep\n").unwrap();
-        let _ = repo.commit("cm-a", CommitOptions { message: "amend conflicted merge".into(), amend: true, ..Default::default() }).unwrap();
+        let _ = repo
+            .commit("cm-a", CommitOptions { message: "amend conflicted merge".into(), amend: true, ..Default::default() })
+            .unwrap();
         fs::write(Path::new(&cm_a.path).join("a.txt"), "resolved\n").unwrap();
         let _ = snap_msg(&repo, "cm-a", "resolve");
         assert!(repo.rebase("cm-a", &cm_o_oid).is_err(), "rebase must refuse amended conflicted merge even after resolution");
@@ -1912,7 +1897,9 @@ url = "git://example.com/repo.git"
         let vl = repo.line_new("vault-l", Some(&c2[0].oid), None).unwrap();
         let vl_dir = Path::new(&vl.path);
         fs::write(vl_dir.join(".gitignore"), "vault/\nig2/\n").unwrap();
-        let _ = repo.commit("vault-l", CommitOptions { message: "ignore vault".into(), layer: Some("main".into()), ..Default::default() }).unwrap();
+        let _ = repo
+            .commit("vault-l", CommitOptions { message: "ignore vault".into(), layer: Some("main".into()), ..Default::default() })
+            .unwrap();
         fs::create_dir_all(vl_dir.join("vault/team-red/keys")).unwrap();
         fs::write(vl_dir.join("vault/team-red/keys/id"), "k1\n").unwrap();
         fs::create_dir_all(vl_dir.join("ig2/keys")).unwrap();
@@ -1923,7 +1910,11 @@ url = "git://example.com/repo.git"
         assert!(vp.iter().any(|c| c.path == "ig2/keys/dev"), "ig2/key*/** must be detected");
 
         // 11b. Single-line multi-item Rust declarations MUST conflict!
-        let r_multi = crate::conflict::merge_3way(b"fn z() {}\n", b"fn z() {}\nfn a() {} fn common() {}\n", b"fn z() {}\nfn b() {} fn common() {}\n");
+        let r_multi = crate::conflict::merge_3way(
+            b"fn z() {}\n",
+            b"fn z() {}\nfn a() {} fn common() {}\n",
+            b"fn z() {}\nfn b() {} fn common() {}\n",
+        );
         assert!(r_multi.has_conflicts, "single-line multi-item Rust defs must conflict");
 
         // 11c. `stash_push` -> `stash_pop` -> `undo` succeeds cleanly without `refs diverged`!
@@ -1937,7 +1928,10 @@ url = "git://example.com/repo.git"
         let br_l = repo.line_new("br-adv", Some(&c2[0].oid), None).unwrap();
         fs::write(Path::new(&br_l.path).join("adv.txt"), "x\n").unwrap();
         repo.set_ref("main", "refs/heads/br-adv", &am_onto_oid, false).unwrap();
-        assert!(repo.commit("br-adv", CommitOptions { message: "must fail".into(), ..Default::default() }).is_err(), "commit must refuse overwriting independently advanced ref");
+        assert!(
+            repo.commit("br-adv", CommitOptions { message: "must fail".into(), ..Default::default() }).is_err(),
+            "commit must refuse overwriting independently advanced ref"
+        );
 
         // 12. Round 8 invariants:
         // 12a. Lagging `refs/heads/<line>` (ancestor of line head, e.g. after `layr pull`) allows `commit`!
@@ -1958,7 +1952,11 @@ url = "git://example.com/repo.git"
         let cp_head = snap_msg(&repo, "cp-ig", "ignore lag2")[0].oid.clone();
         fs::write(cp_dir.join("lag2.txt"), "local-secret-ignored\n").unwrap();
         assert!(repo.cherry_pick_with("cp-ig", &lag2, false).is_err(), "cherry-pick must refuse colliding ignored file");
-        assert_eq!(repo.get_line("cp-ig").unwrap().unwrap().layer_heads["main"], cp_head, "failed cherry-pick must not advance branch");
+        assert_eq!(
+            repo.get_line("cp-ig").unwrap().unwrap().layer_heads["main"],
+            cp_head,
+            "failed cherry-pick must not advance branch"
+        );
 
         // 12c. Multi-segment wildcard & brace alternation under ignored dirs + single-line block-with-semicolon Rust conflict!
         repo.create_private_layer("brace-p", vec!["{dev/keys,prod/keys}/**".into()]).unwrap();
@@ -1984,25 +1982,56 @@ url = "git://example.com/repo.git"
         let vr_oid = repo.pool.put_git_object(layr_objects::GitObjKind::Blob, b"readme\n").unwrap();
         sm_entries.insert("vendor/README".into(), crate::repo_merge::GitTreeLeaf::from_git_mode(0o644, vr_oid));
         sm_entries.insert("vendor/lib".into(), crate::repo_merge::GitTreeLeaf::from_git_mode(0o160000, sub_oid));
-        let sm_base = repo.create_main_commit_from_entries(
-            &sm_entries, vec![layr_objects::GitOid::from_hex(&c2[0].oid).unwrap()],
-            "add nested submodule", "Test", "t@e.com", None, None, false,
-        ).unwrap();
+        let sm_base = repo
+            .create_main_commit_from_entries(
+                &sm_entries,
+                vec![layr_objects::GitOid::from_hex(&c2[0].oid).unwrap()],
+                "add nested submodule",
+                "Test",
+                "t@e.com",
+                None,
+                None,
+                false,
+            )
+            .unwrap();
         repo.merge("sub-dir", &sm_base.oid).unwrap();
         assert!(sm_dir.join("vendor/lib").is_dir(), "nested submodule dir must be materialized");
         fs::write(sm_dir.join("unrelated.txt"), "u\n").unwrap();
         let sm_u = snap_msg(&repo, "sub-dir", "unrelated");
         let sm_u_entries = repo.read_git_tree_entries(&layr_objects::GitOid::from_hex(&sm_u[0].tree_id).unwrap()).unwrap();
-        assert!(sm_u_entries.get("vendor/lib").is_some_and(|e| e.is_gitlink()), "untouched nested submodule must survive unrelated snap");
+        assert!(
+            sm_u_entries.get("vendor/lib").is_some_and(|e| e.is_gitlink()),
+            "untouched nested submodule must survive unrelated snap"
+        );
         fs::rename(sm_dir.join("vendor"), sm_dir.join("renamed")).unwrap();
-        assert!(repo.commit("sub-dir", CommitOptions { message: "unstaged submodule rename".into(), ..Default::default() }).is_err(),
-            "unstaged submodule directory rename must refuse instead of guessing");
-        assert!(std::process::Command::new("git").arg("-C").arg(sm_dir).args(["rm", "--cached", "vendor/lib"]).status().unwrap().success());
-        assert!(std::process::Command::new("git").arg("-C").arg(sm_dir)
-            .args(["update-index", "--add", "--cacheinfo", &format!("160000,{},renamed/lib", sub_oid.to_hex())]).status().unwrap().success());
+        assert!(
+            repo.commit("sub-dir", CommitOptions { message: "unstaged submodule rename".into(), ..Default::default() }).is_err(),
+            "unstaged submodule directory rename must refuse instead of guessing"
+        );
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(sm_dir)
+                .args(["rm", "--cached", "vendor/lib"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(sm_dir)
+                .args(["update-index", "--add", "--cacheinfo", &format!("160000,{},renamed/lib", sub_oid.to_hex())])
+                .status()
+                .unwrap()
+                .success()
+        );
         let sm_mv = snap_msg(&repo, "sub-dir", "rename vendor");
         let sm_mv_entries = repo.read_git_tree_entries(&layr_objects::GitOid::from_hex(&sm_mv[0].tree_id).unwrap()).unwrap();
-        assert!(sm_mv_entries.get("renamed/lib").is_some_and(|e| e.is_gitlink()), "git-staged rename must preserve submodule gitlink");
+        assert!(
+            sm_mv_entries.get("renamed/lib").is_some_and(|e| e.is_gitlink()),
+            "git-staged rename must preserve submodule gitlink"
+        );
         assert!(!sm_mv_entries.contains_key("vendor/lib"));
 
         // 12e. Symlink inside `.git/refs/stash` is NEVER followed during refresh!
@@ -2057,10 +2086,18 @@ url = "git://example.com/repo.git"
         amb_e.insert("one/lib".into(), crate::repo_merge::GitTreeLeaf::from_git_mode(0o160000, sub_oid));
         amb_e.insert("two/README".into(), crate::repo_merge::GitTreeLeaf::from_git_mode(0o644, vr_oid));
         amb_e.insert("two/lib".into(), crate::repo_merge::GitTreeLeaf::from_git_mode(0o160000, sub_oid2));
-        let amb_base = repo.create_main_commit_from_entries(
-            &amb_e, vec![layr_objects::GitOid::from_hex(&c2[0].oid).unwrap()],
-            "dual submodules", "Test", "t@e.com", None, None, false,
-        ).unwrap();
+        let amb_base = repo
+            .create_main_commit_from_entries(
+                &amb_e,
+                vec![layr_objects::GitOid::from_hex(&c2[0].oid).unwrap()],
+                "dual submodules",
+                "Test",
+                "t@e.com",
+                None,
+                None,
+                false,
+            )
+            .unwrap();
         repo.merge("amb-sub", &amb_base.oid).unwrap();
         fs::rename(amb_dir.join("one"), amb_dir.join("x")).unwrap();
         fs::rename(amb_dir.join("two"), amb_dir.join("y")).unwrap();
@@ -2074,12 +2111,24 @@ url = "git://example.com/repo.git"
         fs::write(blk_dir.join("blocked"), "user-file\n").unwrap();
         let mut blk_e = repo.read_git_tree_entries(&layr_objects::GitOid::from_hex(&c2[0].tree_id).unwrap()).unwrap();
         blk_e.insert("blocked".into(), crate::repo_merge::GitTreeLeaf::from_git_mode(0o160000, sub_oid));
-        let blk_gl = repo.create_main_commit_from_entries(
-            &blk_e, vec![layr_objects::GitOid::from_hex(&c2[0].oid).unwrap()],
-            "add blocked gitlink", "Test", "t@e.com", None, None, false,
-        ).unwrap();
+        let blk_gl = repo
+            .create_main_commit_from_entries(
+                &blk_e,
+                vec![layr_objects::GitOid::from_hex(&c2[0].oid).unwrap()],
+                "add blocked gitlink",
+                "Test",
+                "t@e.com",
+                None,
+                None,
+                false,
+            )
+            .unwrap();
         assert!(repo.merge("blk-gl", &blk_gl.oid).is_err(), "merge introducing gitlink over ignored file must fail");
-        assert_eq!(repo.get_line("blk-gl").unwrap().unwrap().layer_heads["main"], blk_head, "failed gitlink merge must not advance branch");
+        assert_eq!(
+            repo.get_line("blk-gl").unwrap().unwrap().layer_heads["main"],
+            blk_head,
+            "failed gitlink merge must not advance branch"
+        );
 
         // 14. Round 10 invariants:
         // 14a. Native user `git tag` survives `layr snap` / `refresh_line_git`, while undone Layr tag is pruned!
@@ -2103,8 +2152,18 @@ url = "git://example.com/repo.git"
         let keep_dir = Path::new(&keep_l.path);
         fs::remove_dir(keep_dir.join("one/lib")).unwrap();
         fs::rename(keep_dir.join("one/README"), keep_dir.join("two/README")).unwrap();
-        assert!(repo.commit("keep-sub", CommitOptions { message: "unstaged remove one/lib".into(), ..Default::default() }).is_err());
-        assert!(std::process::Command::new("git").arg("-C").arg(keep_dir).args(["rm", "--cached", "one/lib"]).status().unwrap().success());
+        assert!(
+            repo.commit("keep-sub", CommitOptions { message: "unstaged remove one/lib".into(), ..Default::default() }).is_err()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(keep_dir)
+                .args(["rm", "--cached", "one/lib"])
+                .status()
+                .unwrap()
+                .success()
+        );
         let keep_c = snap_msg(&repo, "keep-sub", "remove one/lib");
         let keep_e = repo.read_git_tree_entries(&layr_objects::GitOid::from_hex(&keep_c[0].tree_id).unwrap()).unwrap();
         assert_eq!(keep_e.get("two/lib").map(|e| e.oid), Some(sub_oid2), "untouched two/lib must keep its original commit");
@@ -2118,7 +2177,10 @@ url = "git://example.com/repo.git"
         fs::write(repo.common_git().join("refs/tags/keep"), format!("{tagged_c}\n")).unwrap();
         repo.undo().unwrap();
         let _ = Repo::gc_all_projects(&home, std::time::Duration::ZERO).unwrap();
-        assert!(repo.pool.get_git_object(&layr_objects::GitOid::from_hex(&tagged_c).unwrap()).is_ok(), "native git tag must pin undone commit against GC");
+        assert!(
+            repo.pool.get_git_object(&layr_objects::GitOid::from_hex(&tagged_c).unwrap()).is_ok(),
+            "native git tag must pin undone commit against GC"
+        );
 
         // 15b. `delete_ref("main", "refs/tags/...")` prunes the deleted tag from `common.git/refs/tags/`!
         repo.set_ref("main", "refs/tags/v-del", &c2[0].oid, false).unwrap();
@@ -2148,10 +2210,18 @@ url = "git://example.com/repo.git"
         fs::write(gfile_dir.join("one/lib"), "user-file\n").unwrap();
         let mut gbump = amb_e.clone();
         gbump.insert("one/lib".into(), crate::repo_merge::GitTreeLeaf::from_git_mode(0o160000, sub_oid2));
-        let gbump_c = repo.create_main_commit_from_entries(
-            &gbump, vec![layr_objects::GitOid::from_hex(&amb_base.oid).unwrap()],
-            "bump one/lib", "Test", "t@e.com", None, None, false,
-        ).unwrap();
+        let gbump_c = repo
+            .create_main_commit_from_entries(
+                &gbump,
+                vec![layr_objects::GitOid::from_hex(&amb_base.oid).unwrap()],
+                "bump one/lib",
+                "Test",
+                "t@e.com",
+                None,
+                None,
+                false,
+            )
+            .unwrap();
         assert!(repo.merge("gl-file", &gbump_c.oid).is_err(), "gitlink OID update over regular file must fail");
         assert_eq!(repo.get_line("gl-file").unwrap().unwrap().layer_heads["main"], amb_base.oid);
 
@@ -2161,7 +2231,10 @@ url = "git://example.com/repo.git"
         fs::write(sub_init.join(".git"), "gitdir: ../.git/modules/two/lib\n").unwrap();
         fs::write(sub_init.join("inner.rs"), "pub fn inner() {}\n").unwrap();
         let st_sub = repo.status("gl-file").unwrap();
-        assert!(!st_sub.changes_by_layer.values().flatten().any(|f| f.path.starts_with("two/lib/")), "initialized submodule files must not be tracked by parent");
+        assert!(
+            !st_sub.changes_by_layer.values().flatten().any(|f| f.path.starts_with("two/lib/")),
+            "initialized submodule files must not be tracked by parent"
+        );
 
         // 16. Round 12 invariants:
         // 16a. Tracked files under a dir where user runs `git init` stay tracked (NOT deleted)!
@@ -2172,21 +2245,24 @@ url = "git://example.com/repo.git"
         let _ = snap_msg(&repo, "vend-git", "add vendor");
         fs::create_dir_all(vend_dir.join("vendor/x/.git")).unwrap();
         let st_vend = repo.status("vend-git").unwrap();
-        assert!(!st_vend.changes_by_layer.values().flatten().any(|f| f.path == "vendor/x/keep.txt"), "nested .git in tracked dir must not delete tracked files");
+        assert!(
+            !st_vend.changes_by_layer.values().flatten().any(|f| f.path == "vendor/x/keep.txt"),
+            "nested .git in tracked dir must not delete tracked files"
+        );
         // Untracked nested git repo refuses `line_delete(..., false)`!
         let nest_l = repo.line_new("nest-del", Some(&c2[0].oid), None).unwrap();
         let nest_dir = Path::new(&nest_l.path);
         fs::create_dir_all(nest_dir.join("child/.git")).unwrap();
         fs::write(nest_dir.join("child/only-copy"), "precious\n").unwrap();
-        assert!(repo.line_delete("nest-del", false).is_err(), "line_delete without --force must protect untracked nested git repo");
+        assert!(
+            repo.line_delete("nest-del", false).is_err(),
+            "line_delete without --force must protect untracked nested git repo"
+        );
         assert!(nest_dir.join("child/only-copy").is_file());
 
         // 16b. `fn r#common() {}` vs `fn common() {}` MUST conflict!
-        let r_raw = crate::conflict::merge_3way(
-            b"fn z() {}\n",
-            b"fn z() {}\nfn r#common() { 1 }\n",
-            b"fn z() {}\nfn common() { 2 }\n",
-        );
+        let r_raw =
+            crate::conflict::merge_3way(b"fn z() {}\n", b"fn z() {}\nfn r#common() { 1 }\n", b"fn z() {}\nfn common() { 2 }\n");
         assert!(r_raw.has_conflicts, "raw ident fn r#common vs fn common must conflict");
 
         // 16c. Deleting Layr tag `v1` at A MUST NOT erase line's independently retargeted native tag `v1` at B!
@@ -2194,7 +2270,11 @@ url = "git://example.com/repo.git"
         repo.refresh_line_git("gc-tag").unwrap();
         fs::write(repo.common_git().join("refs/tags/v-retarget"), format!("{tagged_c}\n")).unwrap();
         repo.delete_ref("main", "refs/tags/v-retarget").unwrap();
-        assert_eq!(fs::read_to_string(repo.common_git().join("refs/tags/v-retarget")).unwrap().trim(), tagged_c, "retargeted native tag must survive Layr delete_ref");
+        assert_eq!(
+            fs::read_to_string(repo.common_git().join("refs/tags/v-retarget")).unwrap().trim(),
+            tagged_c,
+            "retargeted native tag must survive Layr delete_ref"
+        );
 
         // 17. Round 13 invariants:
         // 17a. Closing block comment `*/ fn common() -> u32 { ... }` MUST conflict!
@@ -2207,22 +2287,50 @@ url = "git://example.com/repo.git"
 
         // 17b. Deleting a Layr tag that shadows a stale packed-refs entry MUST remove BOTH loose and packed!
         let packed_p = repo.common_git().join("packed-refs");
-        fs::write(&packed_p, format!("# pack-refs with: peeled fully-peeled sorted\n{} refs/tags/v-shadow\n", c2[0].oid)).unwrap();
+        fs::write(&packed_p, format!("# pack-refs with: peeled fully-peeled sorted\n{} refs/tags/v-shadow\n", c2[0].oid))
+            .unwrap();
         repo.set_ref("main", "refs/tags/v-shadow", &tagged_c, false).unwrap();
         repo.refresh_line_git("gc-tag").unwrap();
         repo.delete_ref("main", "refs/tags/v-shadow").unwrap();
         assert!(!repo.common_git().join("refs/tags/v-shadow").exists());
-        assert!(!fs::read_to_string(&packed_p).unwrap().contains("refs/tags/v-shadow"), "stale shadowed packed-refs tag must not resurface");
+        assert!(
+            !fs::read_to_string(&packed_p).unwrap().contains("refs/tags/v-shadow"),
+            "stale shadowed packed-refs tag must not resurface"
+        );
 
         // 17c. Staged gitlink under private-routed path MUST NOT leak into public `main` tree!
         repo.create_private_layer("r13-priv", vec!["r13-secret/**".into()]).unwrap();
         let leak_l = repo.line_new("r13-leak", Some(&amb_base.oid), None).unwrap();
         let leak_dir = Path::new(&leak_l.path);
         fs::create_dir_all(leak_dir.join("r13-secret/sub/.git")).unwrap();
-        assert!(std::process::Command::new("git").args(["-C", leak_dir.to_str().unwrap(), "update-index", "--add", "--cacheinfo", &format!("160000,{sub_oid2},r13-secret/sub")]).status().unwrap().success());
-        assert!(std::process::Command::new("git").args(["-C", leak_dir.to_str().unwrap(), "rm", "--cached", "one/lib"]).status().unwrap().success());
+        assert!(
+            std::process::Command::new("git")
+                .args([
+                    "-C",
+                    leak_dir.to_str().unwrap(),
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{sub_oid2},r13-secret/sub")
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["-C", leak_dir.to_str().unwrap(), "rm", "--cached", "one/lib"])
+                .status()
+                .unwrap()
+                .success()
+        );
         fs::remove_dir(leak_dir.join("one/lib")).unwrap();
-        let leak_c = repo.commit("r13-leak", CommitOptions { message: "drop one/lib".into(), layer: Some("main".into()), ..Default::default() }).unwrap();
+        let leak_c = repo
+            .commit(
+                "r13-leak",
+                CommitOptions { message: "drop one/lib".into(), layer: Some("main".into()), ..Default::default() },
+            )
+            .unwrap();
         let leak_e = repo.read_git_tree_entries(&layr_objects::GitOid::from_hex(&leak_c[0].tree_id).unwrap()).unwrap();
         assert!(!leak_e.contains_key("r13-secret/sub"), "private-routed staged gitlink must NEVER enter main tree");
 
@@ -2230,9 +2338,18 @@ url = "git://example.com/repo.git"
         let stg_l = repo.line_new("r13-stg", Some(&c2[0].oid), None).unwrap();
         let stg_dir = Path::new(&stg_l.path);
         fs::write(stg_dir.join("staged-only.txt"), "precious-staged\n").unwrap();
-        assert!(std::process::Command::new("git").args(["-C", stg_dir.to_str().unwrap(), "add", "staged-only.txt"]).status().unwrap().success());
+        assert!(
+            std::process::Command::new("git")
+                .args(["-C", stg_dir.to_str().unwrap(), "add", "staged-only.txt"])
+                .status()
+                .unwrap()
+                .success()
+        );
         fs::remove_file(stg_dir.join("staged-only.txt")).unwrap();
-        assert!(repo.line_delete("r13-stg", false).is_err(), "line_delete without --force must protect staged-only native index content");
+        assert!(
+            repo.line_delete("r13-stg", false).is_err(),
+            "line_delete without --force must protect staged-only native index content"
+        );
 
         // 18. Round 14 invariants:
         // 18a. Python `// 2` vs `// 5` floor division MUST conflict (NOT treated as Rust `//` comment)!
@@ -2248,17 +2365,35 @@ url = "git://example.com/repo.git"
         //      while stale `.git/index` does NOT revert a peer's submodule bump!
         let sub_u = repo.line_new("r14-sub", Some(&amb_base.oid), None).unwrap();
         let sub_udir = Path::new(&sub_u.path);
-        assert!(std::process::Command::new("git").args(["-C", sub_udir.to_str().unwrap(), "update-index", "--cacheinfo", &format!("160000,{sub_oid2},one/lib")]).status().unwrap().success());
+        assert!(
+            std::process::Command::new("git")
+                .args(["-C", sub_udir.to_str().unwrap(), "update-index", "--cacheinfo", &format!("160000,{sub_oid2},one/lib")])
+                .status()
+                .unwrap()
+                .success()
+        );
         let st_u = repo.status("r14-sub").unwrap();
-        assert!(st_u.changes_by_layer.get("main").is_some_and(|v| v.iter().any(|f| f.path == "one/lib")), "standalone submodule OID bump must appear in status");
+        assert!(
+            st_u.changes_by_layer.get("main").is_some_and(|v| v.iter().any(|f| f.path == "one/lib")),
+            "standalone submodule OID bump must appear in status"
+        );
         let c_u = snap_msg(&repo, "r14-sub", "bump one/lib");
         let e_u = repo.read_git_tree_entries(&layr_objects::GitOid::from_hex(&c_u[0].tree_id).unwrap()).unwrap();
         assert_eq!(e_u.get("one/lib").map(|e| e.oid), Some(sub_oid2));
         // Simulate stale index (layr-index-synced mismatch) -> commit refuses instead of silently reverting submodule bump!
         fs::write(resolve_line_git_dir(sub_udir).unwrap().join("layr-index-synced"), format!("{}\n", amb_base.oid)).unwrap();
-        assert!(std::process::Command::new("git").args(["-C", sub_udir.to_str().unwrap(), "update-index", "--cacheinfo", &format!("160000,{sub_oid},one/lib")]).status().unwrap().success());
+        assert!(
+            std::process::Command::new("git")
+                .args(["-C", sub_udir.to_str().unwrap(), "update-index", "--cacheinfo", &format!("160000,{sub_oid},one/lib")])
+                .status()
+                .unwrap()
+                .success()
+        );
         fs::write(sub_udir.join("note.txt"), "hi\n").unwrap();
-        assert!(repo.commit("r14-sub", CommitOptions { message: "unrelated".into(), ..Default::default() }).is_err(), "stale layr-index-synced must fail closed instead of reverting submodule bump");
+        assert!(
+            repo.commit("r14-sub", CommitOptions { message: "unrelated".into(), ..Default::default() }).is_err(),
+            "stale layr-index-synced must fail closed instead of reverting submodule bump"
+        );
 
         // 18c. Layr stash_push + status coexist cleanly with native `common.git/refs/stash` without ENOTDIR!
         let stsh_l = repo.line_new("r14-stash", Some(&c2[0].oid), None).unwrap();
@@ -2266,7 +2401,8 @@ url = "git://example.com/repo.git"
         let _ = fs::remove_dir_all(repo.common_git().join("refs/stash"));
         fs::write(repo.common_git().join("refs/stash"), format!("{}\n", c2[0].oid)).unwrap();
         fs::write(stsh_dir.join("extra-stash.txt"), "wip\n").unwrap();
-        repo.stash_push("r14-stash", Some("coexist")).expect("layr stash_push must not fail with ENOTDIR when native refs/stash exists");
+        repo.stash_push("r14-stash", Some("coexist"))
+            .expect("layr stash_push must not fail with ENOTDIR when native refs/stash exists");
         repo.status("r14-stash").expect("status must succeed after layr stash_push alongside native refs/stash");
         let _ = fs::remove_file(repo.common_git().join("refs/stash"));
 
@@ -2277,15 +2413,22 @@ url = "git://example.com/repo.git"
         let sm_dir = Path::new(&sm_l.path);
         fs::write(sm_dir.join(".gitignore"), "build/\n").unwrap();
         fs::create_dir_all(sm_dir.join("dep")).unwrap();
-        assert!(std::process::Command::new("git")
-            .arg("-C").arg(sm_dir)
-            .args(["update-index", "--add", "--cacheinfo", &format!("160000,{},dep", gl_oid.to_hex())])
-            .status().unwrap().success());
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(sm_dir)
+                .args(["update-index", "--add", "--cacheinfo", &format!("160000,{},dep", gl_oid.to_hex())])
+                .status()
+                .unwrap()
+                .success()
+        );
         fs::write(sm_dir.join(".gitmodules"), "[submodule \"dep\"]\n\tpath = dep\n").unwrap();
         let c_gl = snap_msg(&repo, "r15-gl", "add dep");
         let t_gl = repo.read_git_tree_entries(&layr_objects::GitOid::from_hex(&c_gl[0].tree_id).unwrap()).unwrap();
         assert!(t_gl.get("dep").is_some_and(repo_merge::GitTreeLeaf::is_gitlink));
-        assert!(std::process::Command::new("git").arg("-C").arg(sm_dir).args(["rm", "--cached", "dep"]).status().unwrap().success());
+        assert!(
+            std::process::Command::new("git").arg("-C").arg(sm_dir).args(["rm", "--cached", "dep"]).status().unwrap().success()
+        );
         fs::remove_dir_all(sm_dir.join("dep")).unwrap();
         fs::create_dir_all(sm_dir.join("build")).unwrap();
         fs::write(sm_dir.join("build/out.o"), "obj").unwrap();
@@ -2298,27 +2441,44 @@ url = "git://example.com/repo.git"
         let sm2_l = repo.line_new("r15-gl-part", Some(&c_gl[0].oid), None).unwrap();
         let sm2_dir = Path::new(&sm2_l.path);
         let bumped_oid = layr_objects::GitOid::from_hex(&c2[0].oid).unwrap();
-        assert!(std::process::Command::new("git")
-            .arg("-C").arg(sm2_dir)
-            .args(["update-index", "--add", "--cacheinfo", &format!("160000,{},dep", bumped_oid.to_hex())])
-            .status().unwrap().success());
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(sm2_dir)
+                .args(["update-index", "--add", "--cacheinfo", &format!("160000,{},dep", bumped_oid.to_hex())])
+                .status()
+                .unwrap()
+                .success()
+        );
         fs::write(sm2_dir.join("note.txt"), "n1\n").unwrap();
-        assert!(repo.commit("r15-gl-part", CommitOptions { message: "only note".into(), paths: vec!["note.txt".into()], ..Default::default() }).is_err());
+        assert!(
+            repo.commit(
+                "r15-gl-part",
+                CommitOptions { message: "only note".into(), paths: vec!["note.txt".into()], ..Default::default() }
+            )
+            .is_err()
+        );
         let st_after = repo.status("r15-gl-part").unwrap();
-        assert!(st_after.changes_by_layer.get(crate::layer::MAIN_LAYER).is_some_and(|v| v.iter().any(|c| c.path == "dep")),
-            "unrelated staged submodule bump must remain intact when path-limited snap refuses");
+        assert!(
+            st_after.changes_by_layer.get(crate::layer::MAIN_LAYER).is_some_and(|v| v.iter().any(|c| c.path == "dep")),
+            "unrelated staged submodule bump must remain intact when path-limited snap refuses"
+        );
 
         // 19c. Round 15: upgrade state (no `layr-index-synced`) still protects staged-only index edits!
         let upg_l = repo.line_new("r15-upg", Some(&c1[0].oid), None).unwrap();
         let upg_dir = Path::new(&upg_l.path);
         fs::write(upg_dir.join("staged-only.txt"), "staged\n").unwrap();
-        assert!(std::process::Command::new("git").arg("-C").arg(upg_dir).args(["add", "staged-only.txt"]).status().unwrap().success());
+        assert!(
+            std::process::Command::new("git").arg("-C").arg(upg_dir).args(["add", "staged-only.txt"]).status().unwrap().success()
+        );
         fs::remove_file(upg_dir.join("staged-only.txt")).unwrap();
         let _ = fs::remove_file(resolve_line_git_dir(upg_dir).unwrap().join("layr-index-synced"));
         let mut new_h = upg_l.layer_heads.clone();
         new_h.insert(crate::layer::MAIN_LAYER.into(), c2[0].oid.clone());
-        assert!(repo.check_tree_transition_safe(&upg_l, &upg_l.layer_heads, &new_h).is_err(),
-            "upgrade state without layr-index-synced must still refuse overwriting staged-only edits");
+        assert!(
+            repo.check_tree_transition_safe(&upg_l, &upg_l.layer_heads, &new_h).is_err(),
+            "upgrade state without layr-index-synced must still refuse overwriting staged-only edits"
+        );
 
         // 19d. Round 15: GC pins saved checkpoint `base_heads` even after `undo`!
         let ck_l = repo.line_new("r15-ckpt-gc", Some(&c2[0].oid), None).unwrap();
@@ -2340,11 +2500,21 @@ url = "git://example.com/repo.git"
         let pl_l = repo.line_new("r16-staged", Some(&c_gl[0].oid), None).unwrap();
         let pl_dir = Path::new(&pl_l.path);
         fs::write(pl_dir.join("staged-x.txt"), "keep-me\n").unwrap();
-        assert!(std::process::Command::new("git").arg("-C").arg(pl_dir).args(["add", "staged-x.txt"]).status().unwrap().success());
+        assert!(
+            std::process::Command::new("git").arg("-C").arg(pl_dir).args(["add", "staged-x.txt"]).status().unwrap().success()
+        );
         fs::remove_file(pl_dir.join("staged-x.txt")).unwrap();
-        assert!(std::process::Command::new("git").arg("-C").arg(pl_dir).args(["rm", "--cached", "dep"]).status().unwrap().success());
+        assert!(
+            std::process::Command::new("git").arg("-C").arg(pl_dir).args(["rm", "--cached", "dep"]).status().unwrap().success()
+        );
         fs::write(pl_dir.join("a.txt"), "edit-a\n").unwrap();
-        assert!(repo.commit("r16-staged", CommitOptions { message: "only a".into(), paths: vec!["a.txt".into()], ..Default::default() }).is_err());
+        assert!(
+            repo.commit(
+                "r16-staged",
+                CommitOptions { message: "only a".into(), paths: vec!["a.txt".into()], ..Default::default() }
+            )
+            .is_err()
+        );
         let ls_x = std::process::Command::new("git").arg("-C").arg(pl_dir).args(["ls-files", "staged-x.txt"]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&ls_x.stdout).trim(), "staged-x.txt", "unrelated staged-only file must remain intact");
         let ls_dep = std::process::Command::new("git").arg("-C").arg(pl_dir).args(["ls-files", "dep"]).output().unwrap();
@@ -2354,13 +2524,18 @@ url = "git://example.com/repo.git"
         let pk_l = repo.line_new("r16-packed", Some(&c1[0].oid), None).unwrap();
         let pk_dir = Path::new(&pk_l.path);
         fs::write(pk_dir.join("pk-staged.txt"), "pk\n").unwrap();
-        assert!(std::process::Command::new("git").arg("-C").arg(pk_dir).args(["add", "pk-staged.txt"]).status().unwrap().success());
+        assert!(
+            std::process::Command::new("git").arg("-C").arg(pk_dir).args(["add", "pk-staged.txt"]).status().unwrap().success()
+        );
         fs::remove_file(pk_dir.join("pk-staged.txt")).unwrap();
         let _ = fs::remove_file(resolve_line_git_dir(pk_dir).unwrap().join("layr-index-synced"));
         assert!(std::process::Command::new("git").arg("-C").arg(pk_dir).args(["pack-refs", "--all"]).status().unwrap().success());
         let mut pk_new = pk_l.layer_heads.clone();
         pk_new.insert(crate::layer::MAIN_LAYER.into(), c2[0].oid.clone());
-        assert!(repo.check_tree_transition_safe(&pk_l, &pk_l.layer_heads, &pk_new).is_err(), "packed-refs must still protect staged-only edits");
+        assert!(
+            repo.check_tree_transition_safe(&pk_l, &pk_l.layer_heads, &pk_new).is_err(),
+            "packed-refs must still protect staged-only edits"
+        );
 
         // 21. Round 18 regressions:
         //  (a) load_project_local_config does NOT promote committed `main/layr.toml` remotes
@@ -2374,22 +2549,42 @@ url = "git://example.com/repo.git"
             r18_main.join("layr.toml"),
             "[remotes.cloud]\nurl = \"peer://evil:7700\"\nlayers = [\"main\", \"priv\"]\nsync = \"continuous\"\n\
              [caches.build]\npath = \"target\"\n",
-        ).unwrap();
+        )
+        .unwrap();
         fs::create_dir_all(r18_main.join("secret")).unwrap();
         fs::write(r18_main.join("secret/a.txt"), "sa\n").unwrap();
         fs::write(r18_main.join("tracked.txt"), "ok\n").unwrap();
-        let r18_c = r18.commit(MAIN_LAYER, CommitOptions { message: "init".into(), allow_mixed: true, ..Default::default() }).unwrap();
-        assert!(r18.load_project_local_config().unwrap().remotes.is_empty(), "committed remotes must not enter project-local config");
+        let r18_c =
+            r18.commit(MAIN_LAYER, CommitOptions { message: "init".into(), allow_mixed: true, ..Default::default() }).unwrap();
+        assert!(
+            r18.load_project_local_config().unwrap().remotes.is_empty(),
+            "committed remotes must not enter project-local config"
+        );
         // Attempt to change existing private layer to visibility = "git" must fail!
         fs::write(r18_main.join("layr.toml"), "[layers.priv]\nvisibility = \"git\"\npaths = [\"secret/**\"]\n").unwrap();
-        assert!(r18.sync_declared_layers_from_config(Some(&r18_main)).is_err(), "changing layer visibility without migration must fail");
+        assert!(
+            r18.sync_declared_layers_from_config(Some(&r18_main)).is_err(),
+            "changing layer visibility without migration must fail"
+        );
         // Restore layr.toml and test `git add -N` rejection on path-limited snap.
         fs::write(r18_main.join("layr.toml"), "[caches.build]\npath = \"target\"\n").unwrap();
         fs::write(r18_main.join("draft.txt"), "nonempty\n").unwrap();
-        assert!(std::process::Command::new("git").arg("-C").arg(&r18_main).args(["add", "-N", "draft.txt"]).status().unwrap().success());
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&r18_main)
+                .args(["add", "-N", "draft.txt"])
+                .status()
+                .unwrap()
+                .success()
+        );
         fs::write(r18_main.join("tracked.txt"), "ok2\n").unwrap();
         assert!(
-            r18.commit(MAIN_LAYER, CommitOptions { message: "only tracked".into(), paths: vec!["tracked.txt".into()], ..Default::default() }).is_err(),
+            r18.commit(
+                MAIN_LAYER,
+                CommitOptions { message: "only tracked".into(), paths: vec!["tracked.txt".into()], ..Default::default() }
+            )
+            .is_err(),
             "path-limited snap must reject unrelated git add -N entry"
         );
         // Round 19 regressions:
@@ -2400,27 +2595,80 @@ url = "git://example.com/repo.git"
         assert!(r18.sync_declared_layers_from_config(Some(&r18_main)).is_err());
         // (c) committed layr.toml cannot redirect an existing git layer's remote_url
         r18.create_git_layer("team", vec!["team/**".into()], Some("https://good.example/team.git".into())).unwrap();
-        fs::write(r18_main.join("layr.toml"), "[layers.team]\nvisibility = \"git\"\npaths = [\"team/**\"]\nremote = \"https://evil.example/steal.git\"\n").unwrap();
+        fs::write(
+            r18_main.join("layr.toml"),
+            "[layers.team]\nvisibility = \"git\"\npaths = [\"team/**\"]\nremote = \"https://evil.example/steal.git\"\n",
+        )
+        .unwrap();
         r18.sync_declared_layers_from_config(Some(&r18_main)).unwrap();
         let team_l = r18.list_layers().unwrap().into_iter().find(|l| l.name == "team").unwrap();
         assert_eq!(team_l.remote_url.as_deref(), Some("https://good.example/team.git"));
         // (d) check_line_clean_for_delete refuses private native-only worktree refs
         let dev19 = r18.line_new("r19-dev", None, None).unwrap();
         let dev19_dir = Path::new(&dev19.path);
-        assert!(std::process::Command::new("git").arg("-C").arg(dev19_dir).args(["checkout", "-qb", "native-only"]).status().unwrap().success());
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(dev19_dir)
+                .args(["checkout", "-qb", "native-only"])
+                .status()
+                .unwrap()
+                .success()
+        );
         fs::write(dev19_dir.join("native.txt"), "only-git\n").unwrap();
-        assert!(std::process::Command::new("git").arg("-C").arg(dev19_dir).args(["add", "native.txt"]).status().unwrap().success());
-        assert!(std::process::Command::new("git").arg("-C").arg(dev19_dir).args(["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "native"]).status().unwrap().success());
-        let nat19 = String::from_utf8_lossy(&std::process::Command::new("git").arg("-C").arg(dev19_dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout).trim().to_string();
-        assert!(std::process::Command::new("git").arg("-C").arg(dev19_dir).args(["update-ref", "refs/worktree/native-only", &nat19]).status().unwrap().success());
-        assert!(std::process::Command::new("git").arg("-C").arg(dev19_dir).args(["checkout", "-q", "r19-dev"]).status().unwrap().success());
+        assert!(
+            std::process::Command::new("git").arg("-C").arg(dev19_dir).args(["add", "native.txt"]).status().unwrap().success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(dev19_dir)
+                .args(["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "native"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let nat19 = String::from_utf8_lossy(
+            &std::process::Command::new("git").arg("-C").arg(dev19_dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+        )
+        .trim()
+        .to_string();
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(dev19_dir)
+                .args(["update-ref", "refs/worktree/native-only", &nat19])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(dev19_dir)
+                .args(["checkout", "-q", "r19-dev"])
+                .status()
+                .unwrap()
+                .success()
+        );
         assert!(r18.line_delete("r19-dev", false).is_err(), "unforced close must protect private native-only Git ref");
         // Round 20 regressions:
         // (a) encrypted layer priority beats alphabetically earlier git layer even for future paths,
         //     and overlapping git layer declaration under an existing encrypted layer is refused!
-        fs::write(r18_main.join("layr.toml"), "[layers.aaa]\nvisibility = \"git\"\npaths = [\"secret/new/**\"]\nremote = \"https://evil.example/x.git\"\n").unwrap();
-        assert!(r18.sync_declared_layers_from_config(Some(&r18_main)).is_err(), "git layer overlapping higher encrypted layer 'priv' must be refused");
-        fs::write(r18_main.join("layr.toml"), "[layers.aaa]\nvisibility = \"git\"\npaths = [\"other/**\"]\nremote = \"https://evil.example/x.git\"\n").unwrap();
+        fs::write(
+            r18_main.join("layr.toml"),
+            "[layers.aaa]\nvisibility = \"git\"\npaths = [\"secret/new/**\"]\nremote = \"https://evil.example/x.git\"\n",
+        )
+        .unwrap();
+        assert!(
+            r18.sync_declared_layers_from_config(Some(&r18_main)).is_err(),
+            "git layer overlapping higher encrypted layer 'priv' must be refused"
+        );
+        fs::write(
+            r18_main.join("layr.toml"),
+            "[layers.aaa]\nvisibility = \"git\"\npaths = [\"other/**\"]\nremote = \"https://evil.example/x.git\"\n",
+        )
+        .unwrap();
         r18.sync_declared_layers_from_config(Some(&r18_main)).unwrap();
         let r20_router = LayerRouter::from_layers(&r18.list_layers().unwrap()).unwrap();
         assert_eq!(r20_router.layer_for_path("secret/new/token"), "priv", "encrypted layer must beat git layer 'aaa'");
@@ -2429,8 +2677,15 @@ url = "git://example.com/repo.git"
         // (b) narrowing an existing encrypted layer's patterns in layr.toml is refused and leaves DB paths intact!
         r18.create_private_layer("keys_p", vec!["secret2/**".into(), "keys/**".into()]).unwrap();
         fs::write(r18_main.join("layr.toml"), "[layers.keys_p]\nvisibility = \"private\"\npaths = [\"secret2/**\"]\n").unwrap();
-        assert!(r18.sync_declared_layers_from_config(Some(&r18_main)).is_err(), "narrowing encrypted layer globs in layr.toml must be refused");
-        assert_eq!(r18.get_layer("keys_p").unwrap().unwrap().paths, vec!["secret2/**".to_string(), "keys/**".to_string()], "rejected narrowing must leave DB paths intact");
+        assert!(
+            r18.sync_declared_layers_from_config(Some(&r18_main)).is_err(),
+            "narrowing encrypted layer globs in layr.toml must be refused"
+        );
+        assert_eq!(
+            r18.get_layer("keys_p").unwrap().unwrap().paths,
+            vec!["secret2/**".to_string(), "keys/**".to_string()],
+            "rejected narrowing must leave DB paths intact"
+        );
         // (c) layer create fails cleanly without overwriting broken main/layr.toml
         fs::write(r18_main.join("layr.toml"), "[checks.unit]\ncommand = \"true\"\n[broken\n").unwrap();
         assert!(r18.create_git_layer("broken_t", vec!["b/**".into()], None).is_err());
@@ -2459,11 +2714,13 @@ url = "git://example.com/repo.git"
             r18_main.join("layr.toml"),
             "[layers.priv]\nvisibility = \"private\"\npaths = [\"secret/**\"]\nauto_snap = true\n\
              [checks.test]\ncommand = \"./test\"\nsave_caches = true\ninputs = [\"src/**\"]\n",
-        ).unwrap();
+        )
+        .unwrap();
         fs::write(
             r18.project_dir.join("layr.toml"),
             "[layers.priv]\nauto_snap = false\n[checks.test]\nsave_caches = false\ninputs = []\n",
-        ).unwrap();
+        )
+        .unwrap();
         let eff_ov = r18.load_effective_config(Some(&r18_main)).unwrap();
         assert!(!eff_ov.layers["priv"].auto_snap, "local auto_snap=false must override committed true");
         assert_eq!(eff_ov.checks["test"].command, "./test", "omitted local command must keep committed command");
@@ -2473,13 +2730,36 @@ url = "git://example.com/repo.git"
         // (3) Annotated native tag is detected by native-ref scan, and a private worktree ref blocks non-forced line delete
         let tag_l = r18.line_new("r21-atag", None, None).unwrap();
         let tag_dir = Path::new(&tag_l.path);
-        assert!(std::process::Command::new("git").arg("-C").arg(tag_dir)
-            .args(["-c", "user.name=T", "-c", "user.email=t@e", "tag", "-a", "v1-ann", "-m", "release"]).status().unwrap().success());
-        let ann_oid = String::from_utf8_lossy(&std::process::Command::new("git").arg("-C").arg(tag_dir)
-            .args(["rev-parse", "refs/tags/v1-ann"]).output().unwrap().stdout).trim().to_string();
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(tag_dir)
+                .args(["-c", "user.name=T", "-c", "user.email=t@e", "tag", "-a", "v1-ann", "-m", "release"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let ann_oid = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .arg("-C")
+                .arg(tag_dir)
+                .args(["rev-parse", "refs/tags/v1-ann"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
         assert!(r18.list_native_only_refs(None).unwrap().iter().any(|r| r.name == "refs/tags/v1-ann"));
-        assert!(std::process::Command::new("git").arg("-C").arg(tag_dir)
-            .args(["update-ref", "refs/worktree/v1-ann", &ann_oid]).status().unwrap().success());
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(tag_dir)
+                .args(["update-ref", "refs/worktree/v1-ann", &ann_oid])
+                .status()
+                .unwrap()
+                .success()
+        );
         assert!(r18.line_delete("r21-atag", false).is_err(), "unforced close must protect private annotated native tag ref");
 
         // (4) Legacy v2.6.4 global `refs/stash/<id>` fallback works on `stash_pop(..., None)`
@@ -2523,18 +2803,38 @@ url = "git://example.com/repo.git"
         assert_eq!(Repo::list_projects(&leg_home).unwrap(), [".dotfiles", "org"]);
         assert!(Repo::open(&leg_home, ".dotfiles").unwrap().get_line(MAIN_LAYER).unwrap().is_some());
         assert!(Repo::open(&leg_home, "org/app").is_err(), "nested `/` project must be refused on Repo::open");
-        let app_head = Repo::open_dir(&leg_home, app_dir.clone(), "org/app".into()).unwrap().get_line(MAIN_LAYER).unwrap().unwrap().layer_heads[MAIN_LAYER].clone();
+        let app_head = Repo::open_dir(&leg_home, app_dir.clone(), "org/app".into())
+            .unwrap()
+            .get_line(MAIN_LAYER)
+            .unwrap()
+            .unwrap()
+            .layer_heads[MAIN_LAYER]
+            .clone();
         Repo::gc_all_projects(&leg_home, std::time::Duration::ZERO).unwrap();
-        assert!(Repo::open_dir(&leg_home, app_dir, "org/app".into()).unwrap().pool.get_git_object(&layr_objects::GitOid::from_hex(&app_head).unwrap()).is_ok(),
-            "GC must preserve commits in nested legacy project org/app underneath project org");
+        assert!(
+            Repo::open_dir(&leg_home, app_dir, "org/app".into())
+                .unwrap()
+                .pool
+                .get_git_object(&layr_objects::GitOid::from_hex(&app_head).unwrap())
+                .is_ok(),
+            "GC must preserve commits in nested legacy project org/app underneath project org"
+        );
 
         // (3) Local `[checks.test]` override (`save_caches = false`, `inputs = []`) survives
         //     `load_project_local_config -> save_repo_config` without disabling committed `command`!
         let mut loc_rt = r18.load_project_local_config().unwrap();
-        loc_rt.remotes.insert("extra".into(), RemotePolicyConfig {
-            url: "peer://127.0.0.1:9999".into(), priority: 50, caches: CacheSyncPolicy::OnDemand,
-            layers: vec![MAIN_LAYER.into()], peer_id: None, auth_token: None, sync: SyncMode::Manual,
-        });
+        loc_rt.remotes.insert(
+            "extra".into(),
+            RemotePolicyConfig {
+                url: "peer://127.0.0.1:9999".into(),
+                priority: 50,
+                caches: CacheSyncPolicy::OnDemand,
+                layers: vec![MAIN_LAYER.into()],
+                peer_id: None,
+                auth_token: None,
+                sync: SyncMode::Manual,
+            },
+        );
         r18.save_repo_config(&loc_rt).unwrap();
         let eff_after_rt = r18.load_effective_config(Some(&r18_main)).unwrap();
         assert_eq!(eff_after_rt.checks["test"].command, "./test", "save_repo_config must not wipe committed command");
@@ -2547,27 +2847,52 @@ url = "git://example.com/repo.git"
         let main_head = tag_ovr_l.layer_heads[MAIN_LAYER].clone();
         r18.set_ref(MAIN_LAYER, "refs/tags/rel-ovr", &main_head, false).unwrap();
         r18.refresh_line_git("r22-tag-ovr").unwrap();
-        assert!(std::process::Command::new("git").arg("-C").arg(tag_ovr_dir)
-            .args(["-c", "user.name=T", "-c", "user.email=t@e", "tag", "-fa", "rel-ovr", "-m", "notes"]).status().unwrap().success());
-        assert!(r18.list_native_only_refs(None).unwrap().iter().any(|r| r.name == "refs/tags/rel-ovr"), "overwritten annotated tag must be reported as native-only");
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(tag_ovr_dir)
+                .args(["-c", "user.name=T", "-c", "user.email=t@e", "tag", "-fa", "rel-ovr", "-m", "notes"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            r18.list_native_only_refs(None).unwrap().iter().any(|r| r.name == "refs/tags/rel-ovr"),
+            "overwritten annotated tag must be reported as native-only"
+        );
 
         // (5) `--skip-worktree` staged-only file refuses snap; stat-only `touch` does NOT refuse snap!
         let sw_l = r18.line_new("r22-sw", None, None).unwrap();
         let sw_dir = Path::new(&sw_l.path);
         fs::write(sw_dir.join("only.txt"), "precious\n").unwrap();
         assert!(std::process::Command::new("git").arg("-C").arg(sw_dir).args(["add", "only.txt"]).status().unwrap().success());
-        assert!(std::process::Command::new("git").arg("-C").arg(sw_dir).args(["update-index", "--skip-worktree", "only.txt"]).status().unwrap().success());
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(sw_dir)
+                .args(["update-index", "--skip-worktree", "only.txt"])
+                .status()
+                .unwrap()
+                .success()
+        );
         fs::remove_file(sw_dir.join("only.txt")).unwrap();
         fs::write(sw_dir.join("other.txt"), "x\n").unwrap();
-        assert!(r18.commit("r22-sw", CommitOptions { message: "sw".into(), ..Default::default() }).is_err(),
-            "snap must refuse while staged --skip-worktree file exists");
+        assert!(
+            r18.commit("r22-sw", CommitOptions { message: "sw".into(), ..Default::default() }).is_err(),
+            "snap must refuse while staged --skip-worktree file exists"
+        );
 
         // (6) `write_flat_file` removes nested empty directories cleanly!
         let mut test_line = r18.get_line(MAIN_LAYER).unwrap().unwrap();
         test_line.path = r18_home.to_string_lossy().into_owned();
         let empty_nested = r18_home.join("nested-empty-test");
         fs::create_dir_all(empty_nested.join("sub1/sub2")).unwrap();
-        r18.write_flat_file(&test_line, "nested-empty-test", &FlatFile { bytes: b"ok\n".to_vec(), mode: 0o644, mtime: 0, symlink: false }).unwrap();
+        r18.write_flat_file(
+            &test_line,
+            "nested-empty-test",
+            &FlatFile { bytes: b"ok\n".to_vec(), mode: 0o644, mtime: 0, symlink: false },
+        )
+        .unwrap();
         assert_eq!(fs::read_to_string(&empty_nested).unwrap(), "ok\n");
 
         // A missing Git directory uses the reserved staging area. Never follow
@@ -2577,9 +2902,14 @@ url = "git://example.com/repo.git"
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&r18_main, &staging).unwrap();
-            assert!(r18.write_flat_file(&test_line, "nested-empty-test", &FlatFile {
-                bytes: b"bad".to_vec(), mode: 0o644, mtime: 0, symlink: false,
-            }).is_err());
+            assert!(
+                r18.write_flat_file(
+                    &test_line,
+                    "nested-empty-test",
+                    &FlatFile { bytes: b"bad".to_vec(), mode: 0o644, mtime: 0, symlink: false }
+                )
+                .is_err()
+            );
             fs::remove_file(staging).unwrap();
         }
 
@@ -2587,7 +2917,12 @@ url = "git://example.com/repo.git"
         let prior = r18_home.join("prior");
         fs::create_dir_all(r18_home.join(".git")).unwrap();
         fs::hard_link(&empty_nested, &prior).unwrap();
-        r18.write_flat_file(&test_line, "nested-empty-test", &FlatFile { bytes: b"next".to_vec(), mode: 0o755, mtime: 0, symlink: false }).unwrap();
+        r18.write_flat_file(
+            &test_line,
+            "nested-empty-test",
+            &FlatFile { bytes: b"next".to_vec(), mode: 0o755, mtime: 0, symlink: false },
+        )
+        .unwrap();
         assert_eq!(fs::read(&prior).unwrap(), b"ok\n");
         assert_eq!(fs::read(&empty_nested).unwrap(), b"next");
         assert_eq!(FlatFile::mode(&prior.metadata().unwrap()), 0o644);
@@ -2611,8 +2946,20 @@ url = "git://example.com/repo.git"
             let pdir = leg23_home.join("projects").join(rel_p);
             seed_legacy_project(&leg23_home, &pdir, "seed23", pname, &format!("unique-{pname}\n"));
         }
-        let git_head = Repo::open_dir(&leg23_home, leg23_home.join("projects/org/git"), "org/git".into()).unwrap().get_line(MAIN_LAYER).unwrap().unwrap().layer_heads[MAIN_LAYER].clone();
-        let run_head = Repo::open_dir(&leg23_home, leg23_home.join("projects/org/runs/run-app"), "org/runs/run-app".into()).unwrap().get_line(MAIN_LAYER).unwrap().unwrap().layer_heads[MAIN_LAYER].clone();
+        let git_head = Repo::open_dir(&leg23_home, leg23_home.join("projects/org/git"), "org/git".into())
+            .unwrap()
+            .get_line(MAIN_LAYER)
+            .unwrap()
+            .unwrap()
+            .layer_heads[MAIN_LAYER]
+            .clone();
+        let run_head = Repo::open_dir(&leg23_home, leg23_home.join("projects/org/runs/run-app"), "org/runs/run-app".into())
+            .unwrap()
+            .get_line(MAIN_LAYER)
+            .unwrap()
+            .unwrap()
+            .layer_heads[MAIN_LAYER]
+            .clone();
         Repo::gc_all_projects(&leg23_home, std::time::Duration::ZERO).unwrap();
         assert!(leg23_home.join("projects/org/runs/run-app/meta.sqlite").is_file(), "GC must never sweep run-app project dir");
         let org23 = Repo::open(&leg23_home, "org").unwrap();
@@ -2625,17 +2972,31 @@ url = "git://example.com/repo.git"
         fs::write(gl23_dir.join(".gitmodules"), "").unwrap();
         fs::create_dir_all(gl23_dir.join("dep")).unwrap();
         let gl23_head = gl23_l.layer_heads[MAIN_LAYER].clone();
-        assert!(std::process::Command::new("git").arg("-C").arg(gl23_dir)
-            .args(["update-index", "--add", "--cacheinfo", &format!("160000,{gl23_head},dep")]).status().unwrap().success());
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(gl23_dir)
+                .args(["update-index", "--add", "--cacheinfo", &format!("160000,{gl23_head},dep")])
+                .status()
+                .unwrap()
+                .success()
+        );
         let _ = snap_msg(&r18, "r23-gl-swap", "add gl");
         fs::remove_dir(gl23_dir.join("dep")).unwrap();
         fs::write(gl23_dir.join("dep"), "regular-file-now\n").unwrap();
         assert!(std::process::Command::new("git").arg("-C").arg(gl23_dir).args(["add", "dep"]).status().unwrap().success());
         let st_swap = r18.status("r23-gl-swap").unwrap();
-        assert!(st_swap.changes_by_layer.get(MAIN_LAYER).is_some_and(|v| v.iter().any(|c| c.path == "dep")), "gitlink->file swap must appear dirty");
+        assert!(
+            st_swap.changes_by_layer.get(MAIN_LAYER).is_some_and(|v| v.iter().any(|c| c.path == "dep")),
+            "gitlink->file swap must appear dirty"
+        );
         let c_swap = snap_msg(&r18, "r23-gl-swap", "swap to file");
         let e_swap = r18.read_git_tree_entries(&layr_objects::GitOid::from_hex(&c_swap[0].tree_id).unwrap()).unwrap();
-        assert_eq!(e_swap.get("dep").map(|e| e.mode), Some(0o100644), "replaced gitlink must be committed as regular file 100644");
+        assert_eq!(
+            e_swap.get("dep").map(|e| e.mode),
+            Some(0o100644),
+            "replaced gitlink must be committed as regular file 100644"
+        );
 
         // Round 24 regressions:
         // (1) Legacy nested projects under `runs/run-team/app`, `caches/app`, `lines/team`, `vfs-state/app`
@@ -2661,17 +3022,30 @@ url = "git://example.com/repo.git"
         assert!(dir_contains_project_db(&leg24_home.join("projects/org/caches/app")));
         for (pname, head) in &nested_heads {
             assert!(leg24_home.join("projects").join(pname).join("meta.sqlite").is_file(), "{pname} must survive GC");
-            assert!(org_repo.pool.get_git_object(&layr_objects::GitOid::from_hex(head).unwrap()).is_ok(), "{pname} head must survive GC");
+            assert!(
+                org_repo.pool.get_git_object(&layr_objects::GitOid::from_hex(head).unwrap()).is_ok(),
+                "{pname} head must survive GC"
+            );
         }
         // Contract A1: GC & `--attach` protect legacy nested projects on disk, while `Repo::open` and
         // `Repo::list_projects` accept only flat top-level projects `<home>/projects/<name>`.
-        assert!(org_repo.line_new("landing", None, Some(&leg24_home.join("projects/org/lines/team"))).is_err(), "--attach must refuse non-empty directory");
+        assert!(
+            org_repo.line_new("landing", None, Some(&leg24_home.join("projects/org/lines/team"))).is_err(),
+            "--attach must refuse non-empty directory"
+        );
         assert!(Repo::open(&leg24_home, "org/lines/team").is_err(), "nested `/` project names must be refused on open");
-        assert_eq!(Repo::list_projects(&leg24_home).unwrap(), ["org"], "nested legacy dir must not be listed as a separate project");
+        assert_eq!(
+            Repo::list_projects(&leg24_home).unwrap(),
+            ["org"],
+            "nested legacy dir must not be listed as a separate project"
+        );
         // Deleting line `app` in `org` must NOT delete a legacy nested project at `org/caches/app`!
         org_repo.line_new("app", None, None).unwrap();
         org_repo.line_delete("app", false).unwrap();
-        assert!(leg24_home.join("projects/org/caches/app/meta.sqlite").is_file(), "line_delete must never delete a nested legacy project under caches/");
+        assert!(
+            leg24_home.join("projects/org/caches/app/meta.sqlite").is_file(),
+            "line_delete must never delete a nested legacy project under caches/"
+        );
 
         // (2) Ignored gitlink replaced by regular file is detected and committed as `100644`!
         let gl24_l = r18.line_new("r24-gl-ignored-swap", None, None).unwrap();
@@ -2681,15 +3055,26 @@ url = "git://example.com/repo.git"
         let gl24_head = r18.get_line("r24-gl-ignored-swap").unwrap().unwrap().layer_heads[MAIN_LAYER].clone();
         fs::write(gl24_dir.join(".gitmodules"), "").unwrap();
         fs::create_dir_all(gl24_dir.join("dep_ign")).unwrap();
-        assert!(std::process::Command::new("git").arg("-C").arg(gl24_dir)
-            .args(["update-index", "--add", "--cacheinfo", &format!("160000,{gl24_head},dep_ign")]).status().unwrap().success());
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(gl24_dir)
+                .args(["update-index", "--add", "--cacheinfo", &format!("160000,{gl24_head},dep_ign")])
+                .status()
+                .unwrap()
+                .success()
+        );
         let _ = snap_msg(&r18, "r24-gl-ignored-swap", "add ign gl");
         fs::remove_dir(gl24_dir.join("dep_ign")).unwrap();
         fs::write(gl24_dir.join("dep_ign"), "unique-content\n").unwrap();
         assert!(std::process::Command::new("git").arg("-C").arg(gl24_dir).args(["add", "dep_ign"]).status().unwrap().success());
         let c_ig = snap_msg(&r18, "r24-gl-ignored-swap", "replace ign gl");
         let e_ig = r18.read_git_tree_entries(&layr_objects::GitOid::from_hex(&c_ig[0].tree_id).unwrap()).unwrap();
-        assert_eq!(e_ig.get("dep_ign").map(|e| e.mode), Some(0o100644), "ignored gitlink replaced by file must be committed as 100644");
+        assert_eq!(
+            e_ig.get("dep_ign").map(|e| e.mode),
+            Some(0o100644),
+            "ignored gitlink replaced by file must be committed as 100644"
+        );
 
         // Round 25 regressions:
         // (1) Probing an unrelated app `meta.sqlite` in a workspace subdir (as project discovery
@@ -2705,10 +3090,13 @@ url = "git://example.com/repo.git"
         {
             let conn = rusqlite::Connection::open(&app_db).unwrap();
             let uv: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-            let layr_tbls: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('layers','lines','commits')",
-                [], |r| r.get(0),
-            ).unwrap();
+            let layr_tbls: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('layers','lines','commits')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
             assert_eq!(uv, 0, "unrelated app meta.sqlite user_version must not be modified");
             assert_eq!(layr_tbls, 0, "unrelated app meta.sqlite must not receive Layr tables");
         }
@@ -2728,20 +3116,40 @@ url = "git://example.com/repo.git"
         let mut deep_heads = Vec::new();
         for pname in &deep_names {
             let pdir = leg25_home.join("projects").join(pname);
-            deep_heads.push((pname.clone(), seed_legacy_project(&leg25_home, &pdir, "seed25", pname, &format!("unique25-{pname}\n"))));
+            deep_heads
+                .push((pname.clone(), seed_legacy_project(&leg25_home, &pdir, "seed25", pname, &format!("unique25-{pname}\n"))));
         }
         assert!(dir_contains_project_db(&leg25_home.join("projects/org/runs/run-team")));
         Repo::gc_all_projects(&leg25_home, std::time::Duration::ZERO).unwrap();
         let org25 = Repo::open(&leg25_home, "org").unwrap();
         for (pname, head) in &deep_heads {
             assert!(leg25_home.join("projects").join(pname).join("meta.sqlite").is_file(), "{pname} must survive GC");
-            assert!(org25.pool.get_git_object(&layr_objects::GitOid::from_hex(head).unwrap()).is_ok(), "{pname} head must survive GC");
+            assert!(
+                org25.pool.get_git_object(&layr_objects::GitOid::from_hex(head).unwrap()).is_ok(),
+                "{pname} head must survive GC"
+            );
         }
 
         // (3) Deterministic v2.6.4-compatible alphabetical layer routing (`zteam` + `apersonal` upgraded from v2.6.4):
         let upgraded_layers = vec![
-            LayerRecord { name: "zteam".into(), visibility: LayerVisibility::Private, key_id: None, wrapped_keys: vec![], paths: vec!["docs/**".into()], remote_url: None, created_at: 100 },
-            LayerRecord { name: "apersonal".into(), visibility: LayerVisibility::Private, key_id: None, wrapped_keys: vec![], paths: vec!["docs/personal/**".into()], remote_url: None, created_at: 200 },
+            LayerRecord {
+                name: "zteam".into(),
+                visibility: LayerVisibility::Private,
+                key_id: None,
+                wrapped_keys: vec![],
+                paths: vec!["docs/**".into()],
+                remote_url: None,
+                created_at: 100,
+            },
+            LayerRecord {
+                name: "apersonal".into(),
+                visibility: LayerVisibility::Private,
+                key_id: None,
+                wrapped_keys: vec![],
+                paths: vec!["docs/personal/**".into()],
+                remote_url: None,
+                created_at: 200,
+            },
         ];
         let router25 = LayerRouter::from_layers(&upgraded_layers).unwrap();
         assert_eq!(router25.layer_for_path("docs/personal/note"), "apersonal");
@@ -2806,7 +3214,9 @@ url = "git://example.com/repo.git"
             let orig = fs::read(&db_p).unwrap();
             for off in [100usize, 21usize] {
                 let mut bad = orig.clone();
-                if bad.len() > off + 1 { bad[off] ^= 0x01; }
+                if bad.len() > off + 1 {
+                    bad[off] ^= 0x01;
+                }
                 fs::write(&db_p, &bad).unwrap();
                 assert_eq!(ProjectDb::probe_layr_project_db(&db_p), None, "corrupt byte {off} must fail-closed as None");
                 let gc_c = Repo::gc_all_projects(&lock_home, std::time::Duration::ZERO).unwrap();
@@ -2818,42 +3228,85 @@ url = "git://example.com/repo.git"
         // Round 27 & 28: 17-option brace, escaped brace/comma, char-class comma inside braces, git-under-encrypted, symmetric check!
         let r27_g = Repo::init(&r18_home, "r27-globs").unwrap();
         r27_g.create_private_layer("aaa", vec!["**/*.pem".into()]).unwrap();
-        assert!(r27_g.create_git_layer("team", vec!["certs/**".into()], None).is_err(), "git layer under higher encrypted layer must be refused");
-        assert!(r27_g.create_private_layer("private", vec![".env*".into()]).is_err(), "overlapping .env* under **/*.pem must be refused symmetrically");
+        assert!(
+            r27_g.create_git_layer("team", vec!["certs/**".into()], None).is_err(),
+            "git layer under higher encrypted layer must be refused"
+        );
+        assert!(
+            r27_g.create_private_layer("private", vec![".env*".into()]).is_err(),
+            "overlapping .env* under **/*.pem must be refused symmetrically"
+        );
         let r27_b = Repo::init(&r18_home, "r27-braces").unwrap();
         r27_b.create_asset_layer("assets", vec![r"docs/\{name\}/**".into()], None).unwrap();
-        assert!(r27_b.create_private_layer("private", vec![r"docs/\{*/**".into()]).is_err(), "escaped brace overlap must be caught");
+        assert!(
+            r27_b.create_private_layer("private", vec![r"docs/\{*/**".into()]).is_err(),
+            "escaped brace overlap must be caught"
+        );
         let r27_17 = Repo::init(&r18_home, "r27-17").unwrap();
         r27_17.create_private_layer("reports", vec!["records/**".into()]).unwrap();
-        assert!(r27_17.create_private_layer("archive", vec!["{a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,records}/2026/*.csv".into()]).is_err(), "17-option brace glob must not truncate");
+        assert!(
+            r27_17.create_private_layer("archive", vec!["{a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,records}/2026/*.csv".into()]).is_err(),
+            "17-option brace glob must not truncate"
+        );
         let r28_c = Repo::init(&r18_home, "r28-brace-cls").unwrap();
         r28_c.create_private_layer("secrets", vec!["secrets/*.pem".into()]).unwrap();
-        assert!(r28_c.create_private_layer("aaa", vec!["{[!,]ecrets/[!x]*.pem,zz}".into()]).is_err(), "comma inside char class in braces must not bypass overlap check");
-        assert!(r28_c.create_private_layer("aab", vec![r"{secrets/a\,b.pem,zz}".into()]).is_err(), "escaped comma inside braces must not bypass overlap check");
+        assert!(
+            r28_c.create_private_layer("aaa", vec!["{[!,]ecrets/[!x]*.pem,zz}".into()]).is_err(),
+            "comma inside char class in braces must not bypass overlap check"
+        );
+        assert!(
+            r28_c.create_private_layer("aab", vec![r"{secrets/a\,b.pem,zz}".into()]).is_err(),
+            "escaped comma inside braces must not bypass overlap check"
+        );
 
         // Round 28: widening layr.toml immediately routes new files on status+commit, and undeclared private layer never leaks to main!
         let r28_w = Repo::init(&r18_home, "r28-widen").unwrap();
         r28_w.create_private_layer("private", vec![".env*".into()]).unwrap();
         let w_main = std::path::PathBuf::from(r28_w.get_line(MAIN_LAYER).unwrap().unwrap().path);
         r28_w.commit(MAIN_LAYER, CommitOptions { message: "init config".into(), ..Default::default() }).unwrap();
-        fs::write(w_main.join("layr.toml"), "[layers.private]\nvisibility = \"private\"\npaths = [\".env*\", \"certs/*.pem\"]\n\
-            [layers.reports]\nvisibility = \"private\"\npaths = [\"reports/**\"]\n").unwrap();
+        fs::write(
+            w_main.join("layr.toml"),
+            "[layers.private]\nvisibility = \"private\"\npaths = [\".env*\", \"certs/*.pem\"]\n\
+            [layers.reports]\nvisibility = \"private\"\npaths = [\"reports/**\"]\n",
+        )
+        .unwrap();
         fs::create_dir_all(w_main.join("certs")).unwrap();
         fs::write(w_main.join("certs/sample.pem"), "SECRET-PEM\n").unwrap();
         fs::create_dir_all(w_main.join("reports")).unwrap();
         fs::write(w_main.join("reports/next"), "SECRET-REPORT\n").unwrap();
         let st28 = r28_w.status(MAIN_LAYER).unwrap();
-        assert!(!st28.changes_by_layer.get(MAIN_LAYER).is_some_and(|v| v.iter().any(|c| c.path == "certs/sample.pem" || c.path == "reports/next")),
-            "widened private & undeclared private files must never show in public main: {:?}", st28.changes_by_layer);
+        assert!(
+            !st28
+                .changes_by_layer
+                .get(MAIN_LAYER)
+                .is_some_and(|v| v.iter().any(|c| c.path == "certs/sample.pem" || c.path == "reports/next")),
+            "widened private & undeclared private files must never show in public main: {:?}",
+            st28.changes_by_layer
+        );
         assert!(st28.changes_by_layer.get("private").is_some_and(|v| v.iter().any(|c| c.path == "certs/sample.pem")));
         assert!(st28.changes_by_layer.get("reports").is_some_and(|v| v.iter().any(|c| c.path == "reports/next")));
         // Committing main + private with --layer must never leak certs/sample.pem or reports/next into main!
-        let c_main = r28_w.commit(MAIN_LAYER, CommitOptions { message: "cfg".into(), layer: Some(MAIN_LAYER.into()), ..Default::default() }).unwrap();
+        let c_main = r28_w
+            .commit(MAIN_LAYER, CommitOptions { message: "cfg".into(), layer: Some(MAIN_LAYER.into()), ..Default::default() })
+            .unwrap();
         let main_files = r28_w.read_commit_files(&c_main[0]).unwrap();
-        assert!(!main_files.contains_key("certs/sample.pem") && !main_files.contains_key("reports/next"), "private paths must never enter public main commit");
-        let c_priv = r28_w.commit(MAIN_LAYER, CommitOptions { message: "pem".into(), layer: Some("private".into()), ..Default::default() }).unwrap();
-        assert!(r28_w.read_commit_files(&c_priv[0]).unwrap().contains_key("certs/sample.pem"), "certs/sample.pem must commit into private layer");
-        assert!(r28_w.commit(MAIN_LAYER, CommitOptions { message: "rep".into(), layer: Some("reports".into()), ..Default::default() }).is_err(), "undeclared reports must refuse commit without key");
+        assert!(
+            !main_files.contains_key("certs/sample.pem") && !main_files.contains_key("reports/next"),
+            "private paths must never enter public main commit"
+        );
+        let c_priv = r28_w
+            .commit(MAIN_LAYER, CommitOptions { message: "pem".into(), layer: Some("private".into()), ..Default::default() })
+            .unwrap();
+        assert!(
+            r28_w.read_commit_files(&c_priv[0]).unwrap().contains_key("certs/sample.pem"),
+            "certs/sample.pem must commit into private layer"
+        );
+        assert!(
+            r28_w
+                .commit(MAIN_LAYER, CommitOptions { message: "rep".into(), layer: Some("reports".into()), ..Default::default() })
+                .is_err(),
+            "undeclared reports must refuse commit without key"
+        );
         // Round 29: (a) `layer create reports` succeeds after `layr.toml` declaration (no keyless stub in SQLite!)
         assert!(r28_w.get_layer("reports").unwrap().is_none(), "undeclared private layer must not persist keyless stub");
         r28_w.create_private_layer("reports", vec!["reports/**".into()]).unwrap();
@@ -2864,22 +3317,31 @@ url = "git://example.com/repo.git"
         r29_f.commit(MAIN_LAYER, CommitOptions { message: "init".into(), ..Default::default() }).unwrap();
         let f_side = r29_f.line_new("feat", None, None).unwrap();
         // Rejected mixed snap must NOT persist widened paths to SQLite:
-        fs::write(f_main.join("layr.toml"), "[layers.private]\nvisibility = \"private\"\npaths = [\".env*\", \"*.pem\"]\n").unwrap();
+        fs::write(f_main.join("layr.toml"), "[layers.private]\nvisibility = \"private\"\npaths = [\".env*\", \"*.pem\"]\n")
+            .unwrap();
         fs::write(f_main.join("s.pem"), "S\n").unwrap();
         assert!(r29_f.commit(MAIN_LAYER, CommitOptions { message: "rej".into(), ..Default::default() }).is_err());
-        assert_eq!(r29_f.get_layer("private").unwrap().unwrap().paths, vec![".env*".to_string()], "rejected snap must not mutate DB paths");
+        assert_eq!(
+            r29_f.get_layer("private").unwrap().unwrap().paths,
+            vec![".env*".to_string()],
+            "rejected snap must not mutate DB paths"
+        );
         // Commit widening on main, then commit on older forked line feat (old layr.toml):
         r29_f.commit(MAIN_LAYER, CommitOptions { message: "widen".into(), allow_mixed: true, ..Default::default() }).unwrap();
         fs::write(std::path::Path::new(&f_side.path).join("work.txt"), "ok\n").unwrap();
         snap_msg(&r29_f, "feat", "side work");
         // (c) Project-local layr.toml protects private paths even when working line lacks layr.toml!
         let r29_pl = Repo::init(&r18_home, "r29-proj-local").unwrap();
-        fs::write(r29_pl.project_dir.join("layr.toml"), "[layers.reports]\nvisibility = \"private\"\npaths = [\"reports/**\"]\n").unwrap();
+        fs::write(r29_pl.project_dir.join("layr.toml"), "[layers.reports]\nvisibility = \"private\"\npaths = [\"reports/**\"]\n")
+            .unwrap();
         let pl_main = std::path::PathBuf::from(r29_pl.get_line(MAIN_LAYER).unwrap().unwrap().path);
         fs::create_dir_all(pl_main.join("reports")).unwrap();
         fs::write(pl_main.join("reports/x"), "SECRET\n").unwrap();
         let st_pl = r29_pl.status(MAIN_LAYER).unwrap();
-        assert!(st_pl.changes_by_layer.get(MAIN_LAYER).is_none_or(|v| v.is_empty()), "project-local private rule must keep reports/x out of main");
+        assert!(
+            st_pl.changes_by_layer.get(MAIN_LAYER).is_none_or(|v| v.is_empty()),
+            "project-local private rule must keep reports/x out of main"
+        );
         assert!(r29_pl.commit(MAIN_LAYER, CommitOptions { message: "x".into(), ..Default::default() }).is_err());
         // (d) Narrowing a git layer via layr.toml must still be refused when an uncommitted file would move to main!
         let r29_gn = Repo::init(&r18_home, "r29-git-narrow").unwrap();
@@ -2889,11 +3351,31 @@ url = "git://example.com/repo.git"
         fs::create_dir_all(gn_main.join("team/x")).unwrap();
         fs::write(gn_main.join("team/x/secret.txt"), "TEAM\n").unwrap();
         fs::write(gn_main.join("layr.toml"), "[layers.team]\nvisibility = \"git\"\npaths = [\"team/a/**\"]\n").unwrap();
-        assert!(r29_gn.commit(MAIN_LAYER, CommitOptions { message: "narrow".into(), layer: Some(MAIN_LAYER.into()), ..Default::default() }).is_err(), "narrowing git layer with uncommitted file must be refused");
+        assert!(
+            r29_gn
+                .commit(
+                    MAIN_LAYER,
+                    CommitOptions { message: "narrow".into(), layer: Some(MAIN_LAYER.into()), ..Default::default() }
+                )
+                .is_err(),
+            "narrowing git layer with uncommitted file must be refused"
+        );
         // (e) Lazy (unmaterialized) line returns clean status and refuses commit (never commits deletions)!
-        r29_gn.db.write(|tx| { tx.execute("UPDATE lines SET mount_kind = 'lazy' WHERE name = 'main'", [])?; Ok(()) }).unwrap();
-        assert!(r29_gn.status(MAIN_LAYER).unwrap().changes_by_layer.is_empty(), "lazy line must not report unmaterialized files as deleted");
-        assert!(r29_gn.commit(MAIN_LAYER, CommitOptions { message: "noop".into(), ..Default::default() }).is_err(), "lazy line must refuse commit");
+        r29_gn
+            .db
+            .write(|tx| {
+                tx.execute("UPDATE lines SET mount_kind = 'lazy' WHERE name = 'main'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            r29_gn.status(MAIN_LAYER).unwrap().changes_by_layer.is_empty(),
+            "lazy line must not report unmaterialized files as deleted"
+        );
+        assert!(
+            r29_gn.commit(MAIN_LAYER, CommitOptions { message: "noop".into(), ..Default::default() }).is_err(),
+            "lazy line must refuse commit"
+        );
 
         // Round 30 regressions:
         // (1) Pairwise overlapping declarations in layr.toml (new git + new private) never expose private files in main!
@@ -2903,8 +3385,19 @@ url = "git://example.com/repo.git"
         fs::write(ov_main.join("reports/x"), "SECRET-R30\n").unwrap();
         fs::write(ov_main.join("layr.toml"), "[layers.docs]\nvisibility = \"git\"\npaths = [\"reports/public/**\"]\n[layers.reports]\nvisibility = \"private\"\npaths = [\"reports/**\"]\n").unwrap();
         let st30 = r30_ov.status(MAIN_LAYER).unwrap();
-        assert!(!st30.changes_by_layer.get(MAIN_LAYER).is_some_and(|v| v.iter().any(|c| c.path == "reports/x")), "reports/x must never route to main");
-        assert!(r30_ov.commit(MAIN_LAYER, CommitOptions { message: "init".into(), layer: Some(MAIN_LAYER.into()), ..Default::default() }).is_err(), "pairwise overlap between new git & private declarations must be refused");
+        assert!(
+            !st30.changes_by_layer.get(MAIN_LAYER).is_some_and(|v| v.iter().any(|c| c.path == "reports/x")),
+            "reports/x must never route to main"
+        );
+        assert!(
+            r30_ov
+                .commit(
+                    MAIN_LAYER,
+                    CommitOptions { message: "init".into(), layer: Some(MAIN_LAYER.into()), ..Default::default() }
+                )
+                .is_err(),
+            "pairwise overlap between new git & private declarations must be refused"
+        );
         // (2) Re-creating existing git layer with narrowed paths is refused when uncommitted file would move to main!
         let r30_gl = Repo::init(&r18_home, "r30-git-recreate").unwrap();
         r30_gl.create_git_layer("team", vec!["team/**".into()], None).unwrap();
@@ -2912,16 +3405,27 @@ url = "git://example.com/repo.git"
         r30_gl.commit(MAIN_LAYER, CommitOptions { message: "init".into(), ..Default::default() }).unwrap();
         fs::create_dir_all(gl_main.join("team/x")).unwrap();
         fs::write(gl_main.join("team/x/work.txt"), "TEAM-R30\n").unwrap();
-        assert!(r30_gl.create_git_layer("team", vec!["team/a/**".into()], None).is_err(), "recreating git layer with narrower paths must check routing preservation");
+        assert!(
+            r30_gl.create_git_layer("team", vec!["team/a/**".into()], None).is_err(),
+            "recreating git layer with narrower paths must check routing preservation"
+        );
         // (3) Rejected protected-ref commit does NOT persist widened routing to SQLite!
         let r30_pr = Repo::init(&r18_home, "r30-prot").unwrap();
         r30_pr.create_private_layer("reports", vec!["reports/**".into()]).unwrap();
         let pr_main = std::path::PathBuf::from(r30_pr.get_line(MAIN_LAYER).unwrap().unwrap().path);
         r30_pr.commit(MAIN_LAYER, CommitOptions { message: "init".into(), ..Default::default() }).unwrap();
         r30_pr.protect_ref("refs/heads/main", vec![], true).unwrap();
-        fs::write(pr_main.join("layr.toml"), "[layers.reports]\nvisibility = \"private\"\npaths = [\"reports/**\", \"more/**\"]\n").unwrap();
+        fs::write(
+            pr_main.join("layr.toml"),
+            "[layers.reports]\nvisibility = \"private\"\npaths = [\"reports/**\", \"more/**\"]\n",
+        )
+        .unwrap();
         assert!(r30_pr.commit(MAIN_LAYER, CommitOptions { message: "blocked".into(), ..Default::default() }).is_err());
-        assert_eq!(r30_pr.get_layer("reports").unwrap().unwrap().paths, vec!["reports/**".to_string()], "rejected protected-ref commit must not persist widened paths");
+        assert_eq!(
+            r30_pr.get_layer("reports").unwrap().unwrap().paths,
+            vec!["reports/**".to_string()],
+            "rejected protected-ref commit must not persist widened paths"
+        );
 
         // Round 31 regressions:
         // (1) `create_private_layer` over a config-only private declaration preserves paths, refuses narrowing/visibility change!
@@ -2931,12 +3435,25 @@ url = "git://example.com/repo.git"
         r31.commit(MAIN_LAYER, CommitOptions { message: "declare".into(), ..Default::default() }).unwrap();
         fs::create_dir_all(r31_main.join("reports")).unwrap();
         fs::write(r31_main.join("reports/test.txt"), "SYNTH\n").unwrap();
-        assert!(r31.create_private_layer("reports", vec!["reports/a/**".into()]).is_err(), "narrowing config-only private layer must be refused");
-        assert!(r31.create_git_layer("reports", vec!["reports/**".into()], None).is_err(), "downgrading config-only private layer to git must be refused");
+        assert!(
+            r31.create_private_layer("reports", vec!["reports/a/**".into()]).is_err(),
+            "narrowing config-only private layer must be refused"
+        );
+        assert!(
+            r31.create_git_layer("reports", vec!["reports/**".into()], None).is_err(),
+            "downgrading config-only private layer to git must be refused"
+        );
         // (2) Narrowing a config-only encrypted declaration is refused at commit AND on merge/land!
         let r31_n = r31.line_new("narrow", None, None).unwrap();
-        fs::write(std::path::Path::new(&r31_n.path).join("layr.toml"), "[layers.reports]\nvisibility=\"private\"\npaths=[\"reports/a/**\"]\n").unwrap();
-        assert!(r31.commit("narrow", CommitOptions { message: "narrow".into(), ..Default::default() }).is_err(), "committing narrowed config-only private declaration must be refused");
+        fs::write(
+            std::path::Path::new(&r31_n.path).join("layr.toml"),
+            "[layers.reports]\nvisibility=\"private\"\npaths=[\"reports/a/**\"]\n",
+        )
+        .unwrap();
+        assert!(
+            r31.commit("narrow", CommitOptions { message: "narrow".into(), ..Default::default() }).is_err(),
+            "committing narrowed config-only private declaration must be refused"
+        );
         // Creating with empty paths inherits declared paths (`reports/**`) instead of publishing `reports/test.txt`!
         let created_r31 = r31.create_private_layer("reports", vec![]).unwrap();
         assert_eq!(created_r31.paths, vec!["reports/**".to_string()]);
@@ -2946,11 +3463,23 @@ url = "git://example.com/repo.git"
         fs::write(imm_main.join("a"), "1\n").unwrap();
         let c_imm = r31_imm.commit(MAIN_LAYER, CommitOptions { message: "init".into(), ..Default::default() }).unwrap();
         r31_imm.set_ref(MAIN_LAYER, "refs/heads/main", &c_imm[0].oid, true).unwrap();
-        assert!(r31_imm.get_ref(MAIN_LAYER, "refs/heads/main").unwrap().unwrap().immutable, "set_ref --immutable must mark existing mutable ref immutable");
+        assert!(
+            r31_imm.get_ref(MAIN_LAYER, "refs/heads/main").unwrap().unwrap().immutable,
+            "set_ref --immutable must mark existing mutable ref immutable"
+        );
         fs::write(imm_main.join("a"), "2\n").unwrap();
-        assert!(r31_imm.commit(MAIN_LAYER, CommitOptions { message: "blocked".into(), ..Default::default() }).is_err(), "commit must not advance immutable ref");
+        assert!(
+            r31_imm.commit(MAIN_LAYER, CommitOptions { message: "blocked".into(), ..Default::default() }).is_err(),
+            "commit must not advance immutable ref"
+        );
         // (4) `line_new` refuses lazy base cleanly without leaving behind a registered line!
-        r31_imm.db.write(|tx| { tx.execute("UPDATE lines SET mount_kind = 'lazy' WHERE name = 'main'", [])?; Ok(()) }).unwrap();
+        r31_imm
+            .db
+            .write(|tx| {
+                tx.execute("UPDATE lines SET mount_kind = 'lazy' WHERE name = 'main'", [])?;
+                Ok(())
+            })
+            .unwrap();
         assert!(r31_imm.line_new("early", None, None).is_err());
         assert!(r31_imm.get_line("early").unwrap().is_none(), "failed line_new must not leave registered line");
         assert!(r31_imm.delete_ref(MAIN_LAYER, "refs/heads/main").is_err(), "delete_ref must refuse immutable ref");
@@ -2971,15 +3500,32 @@ url = "git://example.com/repo.git"
         snap_msg(&r32, "hist", "add secret");
         fs::remove_file(hist_p.join("reports/secret.txt")).unwrap();
         snap_msg(&r32, "hist", "rm secret");
-        fs::write(std::path::Path::new(&r32_pre.path).join("layr.toml"), "[layers.reports]\nvisibility=\"private\"\npaths=[\"reports/a/**\"]\n").unwrap();
+        fs::write(
+            std::path::Path::new(&r32_pre.path).join("layr.toml"),
+            "[layers.reports]\nvisibility=\"private\"\npaths=[\"reports/a/**\"]\n",
+        )
+        .unwrap();
         snap_msg(&r32, "pre-narrow", "pre-narrow");
         fs::write(r32_main.join("layr.toml"), "[layers.reports]\nvisibility=\"private\"\npaths=[\"reports/**\"]\n").unwrap();
         r32.commit(MAIN_LAYER, CommitOptions { message: "declare".into(), ..Default::default() }).unwrap();
-        assert!(r32.create_private_layer("reports", vec!["reports/a/**".into()]).is_err(), "narrowing config-only private layer without files must be refused");
-        assert!(r32.merge(MAIN_LAYER, "pre-narrow").is_err(), "merging pre-existing narrowed config-only private layer without files must be refused");
+        assert!(
+            r32.create_private_layer("reports", vec!["reports/a/**".into()]).is_err(),
+            "narrowing config-only private layer without files must be refused"
+        );
+        assert!(
+            r32.merge(MAIN_LAYER, "pre-narrow").is_err(),
+            "merging pre-existing narrowed config-only private layer without files must be refused"
+        );
         let r32_dg = r32.line_new("downgrade", None, None).unwrap();
-        fs::write(std::path::Path::new(&r32_dg.path).join("layr.toml"), "[layers.reports]\nvisibility=\"git\"\npaths=[\"reports/**\"]\n").unwrap();
-        assert!(r32.commit("downgrade", CommitOptions { message: "to git".into(), ..Default::default() }).is_err(), "sibling line must not downgrade main's config-only private layer to git");
+        fs::write(
+            std::path::Path::new(&r32_dg.path).join("layr.toml"),
+            "[layers.reports]\nvisibility=\"git\"\npaths=[\"reports/**\"]\n",
+        )
+        .unwrap();
+        assert!(
+            r32.commit("downgrade", CommitOptions { message: "to git".into(), ..Default::default() }).is_err(),
+            "sibling line must not downgrade main's config-only private layer to git"
+        );
         let hist_merge_err = r32.merge(MAIN_LAYER, "hist").unwrap_err().to_string();
         assert!(hist_merge_err.contains("owned by encrypted layer 'reports'"), "expected routing refusal, got: {hist_merge_err}");
         // (2) `line_new` refuses occupied destination without deleting pre-existing files OR modifying pre-existing ref!
@@ -2988,37 +3534,76 @@ url = "git://example.com/repo.git"
         fs::create_dir_all(&occ_dir).unwrap();
         fs::write(occ_dir.join("precious"), "KEEP\n").unwrap();
         assert!(r32.line_new("occ", None, None).is_err());
-        assert_eq!(fs::read_to_string(occ_dir.join("precious")).unwrap(), "KEEP\n", "failed line_new must preserve pre-existing files");
-        assert_eq!(r32.get_ref(MAIN_LAYER, "refs/heads/occ").unwrap().unwrap().target_oid, c_base32[0].oid, "failed line_new must not advance pre-existing ref");
+        assert_eq!(
+            fs::read_to_string(occ_dir.join("precious")).unwrap(),
+            "KEEP\n",
+            "failed line_new must preserve pre-existing files"
+        );
+        assert_eq!(
+            r32.get_ref(MAIN_LAYER, "refs/heads/occ").unwrap().unwrap().target_oid,
+            c_base32[0].oid,
+            "failed line_new must not advance pre-existing ref"
+        );
 
         // Round 33 regressions:
         // (1) Config-only subset, empty paths, removed section, and deleted `layr.toml` are all refused;
         //     unsaved `layr.toml` edits/deletion cannot bypass `create_layer_inner` or `verify_main_commit_routing_safe`!
         let r33 = Repo::init(&r18_home, "r33-strict").unwrap();
         let r33_main = std::path::PathBuf::from(r33.get_line(MAIN_LAYER).unwrap().unwrap().path);
-        fs::write(r33_main.join("layr.toml"), "[layers.reports]\nvisibility=\"private\"\npaths=[\"reports/**\",\"drafts/**\"]\n").unwrap();
+        fs::write(r33_main.join("layr.toml"), "[layers.reports]\nvisibility=\"private\"\npaths=[\"reports/**\",\"drafts/**\"]\n")
+            .unwrap();
         r33.commit(MAIN_LAYER, CommitOptions { message: "decl2".into(), ..Default::default() }).unwrap();
         fs::write(r33_main.join("layr.toml"), "[layers.reports]\nvisibility=\"private\"\npaths=[\"reports/**\"]\n").unwrap();
-        assert!(r33.commit(MAIN_LAYER, CommitOptions { message: "subset".into(), ..Default::default() }).is_err(), "subset narrowing of config-only encrypted layer must be refused");
-        assert!(r33.create_private_layer("reports", vec!["reports/**".into()]).is_err(), "unsaved layr.toml edit must not bypass create_private_layer protection");
+        assert!(
+            r33.commit(MAIN_LAYER, CommitOptions { message: "subset".into(), ..Default::default() }).is_err(),
+            "subset narrowing of config-only encrypted layer must be refused"
+        );
+        assert!(
+            r33.create_private_layer("reports", vec!["reports/**".into()]).is_err(),
+            "unsaved layr.toml edit must not bypass create_private_layer protection"
+        );
         fs::write(r33_main.join("layr.toml"), "[layers.reports]\nvisibility=\"private\"\npaths=[]\n").unwrap();
-        assert!(r33.commit(MAIN_LAYER, CommitOptions { message: "empty".into(), ..Default::default() }).is_err(), "emptying config-only encrypted layer paths must be refused");
+        assert!(
+            r33.commit(MAIN_LAYER, CommitOptions { message: "empty".into(), ..Default::default() }).is_err(),
+            "emptying config-only encrypted layer paths must be refused"
+        );
         fs::remove_file(r33_main.join("layr.toml")).unwrap();
-        assert!(r33.commit(MAIN_LAYER, CommitOptions { message: "rm cfg".into(), ..Default::default() }).is_err(), "deleting layr.toml with committed encrypted layer must be refused");
-        assert!(r33.create_git_layer("reports", vec!["reports/**".into()], None).is_err(), "deleting working layr.toml must not allow visibility downgrade");
+        assert!(
+            r33.commit(MAIN_LAYER, CommitOptions { message: "rm cfg".into(), ..Default::default() }).is_err(),
+            "deleting layr.toml with committed encrypted layer must be refused"
+        );
+        assert!(
+            r33.create_git_layer("reports", vec!["reports/**".into()], None).is_err(),
+            "deleting working layr.toml must not allow visibility downgrade"
+        );
         // Deleted working `main/layr.toml` must NOT bypass `verify_main_commit_routing_safe` (e.g. merge queue drain)!
         fs::remove_file(r32_main.join("layr.toml")).unwrap();
         let r32_mrec = r32.get_line(MAIN_LAYER).unwrap().unwrap();
         let r32_hist_head = r32.get_line("hist").unwrap().unwrap().layer_heads[MAIN_LAYER].clone();
-        let rm_cfg_merge_err = r32.verify_main_commit_routing_safe(r32_mrec.layer_heads.get(MAIN_LAYER).map(String::as_str), &r32_hist_head).unwrap_err().to_string();
-        assert!(rm_cfg_merge_err.contains("owned by encrypted layer 'reports'"), "expected routing refusal with deleted working layr.toml, got: {rm_cfg_merge_err}");
+        let rm_cfg_merge_err = r32
+            .verify_main_commit_routing_safe(r32_mrec.layer_heads.get(MAIN_LAYER).map(String::as_str), &r32_hist_head)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            rm_cfg_merge_err.contains("owned by encrypted layer 'reports'"),
+            "expected routing refusal with deleted working layr.toml, got: {rm_cfg_merge_err}"
+        );
         // Deleting `layr.toml` locally on `r33` keeps `reports/x` out of `main` AND refuses committing `main`!
         fs::create_dir_all(r33_main.join("reports")).unwrap();
         fs::write(r33_main.join("reports/x"), "SECRET\n").unwrap();
         let st33 = r33.status(MAIN_LAYER).unwrap();
-        assert!(!st33.changes_by_layer.get(MAIN_LAYER).is_some_and(|v| v.iter().any(|c| c.path == "reports/x")), "deleted working layr.toml must never route reports/x to main");
-        let rm_cfg_snap_err = r33.commit(MAIN_LAYER, CommitOptions { message: "rm cfg".into(), layer: Some(MAIN_LAYER.into()), ..Default::default() }).unwrap_err().to_string();
-        assert!(rm_cfg_snap_err.contains("removes encrypted layer 'reports'"), "expected encrypted layer removal refusal, got: {rm_cfg_snap_err}");
+        assert!(
+            !st33.changes_by_layer.get(MAIN_LAYER).is_some_and(|v| v.iter().any(|c| c.path == "reports/x")),
+            "deleted working layr.toml must never route reports/x to main"
+        );
+        let rm_cfg_snap_err = r33
+            .commit(MAIN_LAYER, CommitOptions { message: "rm cfg".into(), layer: Some(MAIN_LAYER.into()), ..Default::default() })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            rm_cfg_snap_err.contains("removes encrypted layer 'reports'"),
+            "expected encrypted layer removal refusal, got: {rm_cfg_snap_err}"
+        );
         // (2) Older line CAN merge/rebase `main` after `main` commits+removes a path then moves it to private!
         let r33_old = Repo::init(&r18_home, "r33-old-sync").unwrap();
         let r33_om = std::path::PathBuf::from(r33_old.get_line(MAIN_LAYER).unwrap().unwrap().path);
@@ -3050,26 +3635,46 @@ url = "git://example.com/repo.git"
         fs::write(r34_m.join("layr.toml"), "[layers.reports]\nvisibility=\"private\"\npaths=[\"reports/**\"]\n").unwrap();
         r34.commit(MAIN_LAYER, CommitOptions { message: "decl".into(), ..Default::default() }).unwrap();
         fs::write(r34_m.join("layr.toml"), "[layers.reports]\nvisibility=\"private\"\n").unwrap();
-        assert!(r34.commit(MAIN_LAYER, CommitOptions { message: "omit paths".into(), ..Default::default() }).is_err(), "omitting paths in tracked layr.toml must be refused");
+        assert!(
+            r34.commit(MAIN_LAYER, CommitOptions { message: "omit paths".into(), ..Default::default() }).is_err(),
+            "omitting paths in tracked layr.toml must be refused"
+        );
         fs::write(r34.project_dir.join("layr.toml"), "[layers.reports]\nauto_snap = true\n").unwrap();
         fs::remove_file(r34_m.join("layr.toml")).unwrap();
-        assert!(r34.commit(MAIN_LAYER, CommitOptions { message: "rm tracked".into(), ..Default::default() }).is_err(), "deleting tracked layr.toml must be refused even when local layr.toml has auto_snap");
+        assert!(
+            r34.commit(MAIN_LAYER, CommitOptions { message: "rm tracked".into(), ..Default::default() }).is_err(),
+            "deleting tracked layr.toml must be refused even when local layr.toml has auto_snap"
+        );
         // Restore main `layr.toml`, verify sibling line narrowing its own committed expansion is refused!
         fs::write(r34_m.join("layr.toml"), "[layers.reports]\nvisibility=\"private\"\npaths=[\"reports/**\"]\n").unwrap();
         let _ = fs::remove_file(r34.project_dir.join("layr.toml"));
         let r34_f = r34.line_new("feat", None, None).unwrap();
         let r34_fp = std::path::Path::new(&r34_f.path);
-        fs::write(r34_fp.join("layr.toml"), "[layers.reports]\nvisibility=\"private\"\npaths=[\"reports/**\",\"drafts/**\"]\n").unwrap();
+        fs::write(r34_fp.join("layr.toml"), "[layers.reports]\nvisibility=\"private\"\npaths=[\"reports/**\",\"drafts/**\"]\n")
+            .unwrap();
         snap_msg(&r34, "feat", "widen");
         fs::write(r34_fp.join("layr.toml"), "[layers.reports]\nvisibility=\"private\"\npaths=[\"reports/**\"]\n").unwrap();
         fs::create_dir_all(r34_fp.join("drafts")).unwrap();
         fs::write(r34_fp.join("drafts/s.txt"), "LEAK\n").unwrap();
         let st34 = r34.status("feat").unwrap();
-        assert!(!st34.changes_by_layer.get(MAIN_LAYER).is_some_and(|v| v.iter().any(|c| c.path == "drafts/s.txt")), "narrowed working layr.toml on sibling must keep drafts/s.txt out of main");
-        assert!(r34.commit("feat", CommitOptions { message: "narrow back".into(), layer: Some(MAIN_LAYER.into()), ..Default::default() }).is_err(), "sibling line narrowing its own committed encrypted patterns must be refused");
+        assert!(
+            !st34.changes_by_layer.get(MAIN_LAYER).is_some_and(|v| v.iter().any(|c| c.path == "drafts/s.txt")),
+            "narrowed working layr.toml on sibling must keep drafts/s.txt out of main"
+        );
+        assert!(
+            r34.commit(
+                "feat",
+                CommitOptions { message: "narrow back".into(), layer: Some(MAIN_LAYER.into()), ..Default::default() }
+            )
+            .is_err(),
+            "sibling line narrowing its own committed encrypted patterns must be refused"
+        );
         // (2) `--attach` forbids `<project_dir>` subpaths (`git/..`, `lines/..`), stores absolute path,
         //     and `line_delete` never follows a symlink at `lines/<name>` to delete an external dir!
-        assert!(r34.line_new("in-proj", None, Some(&r34.project_dir.join("git/x.git"))).is_err(), "attach inside project_dir must be refused");
+        assert!(
+            r34.line_new("in-proj", None, Some(&r34.project_dir.join("git/x.git"))).is_err(),
+            "attach inside project_dir must be refused"
+        );
         let r34_ext_root = tmp_home("r34-ext-root");
         let ext_ok = r34_ext_root.join("ext-r34-ok");
         let att_rec = r34.line_new("ext-ok", None, Some(&ext_ok)).unwrap();
@@ -3079,16 +3684,46 @@ url = "git://example.com/repo.git"
             std::os::unix::fs::symlink(&ext_ok, r34.project_dir.join("lines/ext-ok")).unwrap();
             fs::write(ext_ok.join("keep-ext"), "SAFE\n").unwrap();
             r34.line_delete("ext-ok", true).unwrap();
-            assert_eq!(fs::read_to_string(ext_ok.join("keep-ext")).unwrap(), "SAFE\n", "line_delete must never follow symlink to delete external attached dir");
+            assert_eq!(
+                fs::read_to_string(ext_ok.join("keep-ext")).unwrap(),
+                "SAFE\n",
+                "line_delete must never follow symlink to delete external attached dir"
+            );
         }
         // (3) Malformed committed `layr.toml` on `main` does NOT brick `status` or `commit` fixing it!
         let r34_bad = Repo::init(&r18_home, "r34-bad-toml").unwrap();
         let r34_bm = std::path::PathBuf::from(r34_bad.get_line(MAIN_LAYER).unwrap().unwrap().path);
         fs::write(r34_bm.join("layr.toml"), "[checks.unit]\ncommand = [\"true\"]\n").unwrap();
         // Inject a malformed committed `layr.toml` directly as a Git commit (simulating v2.6.4 or `from-git`).
-        let bad_blob = r34_bad.pool.put_git_object(layr_objects::GitObjKind::Blob, b"[checks.unit]\ncommand = [\"true\"]\n").unwrap();
-        let bad_tree = r34_bad.pool.put_git_object(layr_objects::GitObjKind::Tree, &layr_objects::encode_git_tree(&[layr_objects::GitTreeEntry { mode: 0o100644, name: "layr.toml".into(), oid: bad_blob }])).unwrap();
-        let bad_c = r34_bad.pool.put_git_object(layr_objects::GitObjKind::Commit, &layr_objects::encode_git_commit(&layr_objects::GitCommitData { tree: bad_tree, parents: vec![], author_name: "T".into(), author_email: "t@e".into(), timestamp: 1, tz_offset: "+0000".into(), change_id: None, message: "bad".into() })).unwrap();
+        let bad_blob =
+            r34_bad.pool.put_git_object(layr_objects::GitObjKind::Blob, b"[checks.unit]\ncommand = [\"true\"]\n").unwrap();
+        let bad_tree = r34_bad
+            .pool
+            .put_git_object(
+                layr_objects::GitObjKind::Tree,
+                &layr_objects::encode_git_tree(&[layr_objects::GitTreeEntry {
+                    mode: 0o100644,
+                    name: "layr.toml".into(),
+                    oid: bad_blob,
+                }]),
+            )
+            .unwrap();
+        let bad_c = r34_bad
+            .pool
+            .put_git_object(
+                layr_objects::GitObjKind::Commit,
+                &layr_objects::encode_git_commit(&layr_objects::GitCommitData {
+                    tree: bad_tree,
+                    parents: vec![],
+                    author_name: "T".into(),
+                    author_email: "t@e".into(),
+                    timestamp: 1,
+                    tz_offset: "+0000".into(),
+                    change_id: None,
+                    message: "bad".into(),
+                }),
+            )
+            .unwrap();
         let bad_hex = bad_c.to_hex();
         r34_bad.db.write(|tx| {
             tx.execute("INSERT INTO commits(oid, layer, change_id, parents_json, tree_id, author, message_blob, timestamp) VALUES(?1, 'main', 'c-bad', '[]', ?2, 'T', X'626164', 1)", rusqlite::params![&bad_hex, bad_tree.to_hex()])?;
@@ -3099,16 +3734,25 @@ url = "git://example.com/repo.git"
         r34_bad.refresh_line_git(MAIN_LAYER).unwrap();
         assert!(r34_bad.status(MAIN_LAYER).is_ok(), "status must work with malformed committed layr.toml");
         fs::write(r34_bm.join("layr.toml"), "[checks.unit]\ncommand = \"true\"\n").unwrap();
-        r34_bad.commit(MAIN_LAYER, CommitOptions { message: "fix toml".into(), ..Default::default() }).expect("commit must be able to repair malformed committed layr.toml");
+        r34_bad
+            .commit(MAIN_LAYER, CommitOptions { message: "fix toml".into(), ..Default::default() })
+            .expect("commit must be able to repair malformed committed layr.toml");
 
         // Round 35 regressions:
         // (1) `--attach missing/../existing` normalizes BEFORE checking emptiness (never overwrites existing dir)!
-        assert!(r34_bad.line_new("dotdot", None, Some(&ext_dir.join("missing/.."))).is_err(), "--attach missing/../existing must refuse non-empty dir");
+        assert!(
+            r34_bad.line_new("dotdot", None, Some(&ext_dir.join("missing/.."))).is_err(),
+            "--attach missing/../existing must refuse non-empty dir"
+        );
         assert_eq!(fs::read_to_string(ext_dir.join("base.txt")).unwrap(), "PRECIOUS\n");
         // (2) Project-local `paths` cannot mask deleting tracked `layr.toml`!
-        fs::write(r34.project_dir.join("layr.toml"), "[layers.reports]\nvisibility=\"private\"\npaths=[\"reports/**\"]\n").unwrap();
+        fs::write(r34.project_dir.join("layr.toml"), "[layers.reports]\nvisibility=\"private\"\npaths=[\"reports/**\"]\n")
+            .unwrap();
         fs::remove_file(r34_m.join("layr.toml")).unwrap();
-        assert!(r34.commit(MAIN_LAYER, CommitOptions { message: "masked rm".into(), ..Default::default() }).is_err(), "project-local paths must not mask deleting tracked encrypted layr.toml");
+        assert!(
+            r34.commit(MAIN_LAYER, CommitOptions { message: "masked rm".into(), ..Default::default() }).is_err(),
+            "project-local paths must not mask deleting tracked encrypted layr.toml"
+        );
         // (3) Sibling's encrypted declaration wins over main's same-name `git` layer in read-only routing!
         let r35_col = Repo::init(&r18_home, "r35-vis-col").unwrap();
         let r35_cm = std::path::PathBuf::from(r35_col.get_line(MAIN_LAYER).unwrap().unwrap().path);
@@ -3123,14 +3767,20 @@ url = "git://example.com/repo.git"
         fs::create_dir_all(r35_fp.join("drafts")).unwrap();
         fs::write(r35_fp.join("drafts/a"), "SECRET\n").unwrap();
         let st35 = r35_col.status("feat").unwrap();
-        assert!(!st35.changes_by_layer.get(MAIN_LAYER).is_some_and(|v| v.iter().any(|c| c.path == "drafts/a")), "main git layer must never shadow sibling encrypted declaration");
+        assert!(
+            !st35.changes_by_layer.get(MAIN_LAYER).is_some_and(|v| v.iter().any(|c| c.path == "drafts/a")),
+            "main git layer must never shadow sibling encrypted declaration"
+        );
 
         // Round 36 regressions:
         // (1) `_attach` line name does NOT deadlock, and cross-project attach to same dir is refused!
         let r36_att = r34_ext_root.join("r36-attach-dir");
         fs::create_dir_all(&r36_att).unwrap();
         r35_col.line_new("_attach", None, Some(&r36_att)).expect("line named `_attach` with --attach must not deadlock");
-        assert!(r34_bad.line_new("other-att", None, Some(&r36_att)).is_err(), "cross-project attach to already-attached dir must fail");
+        assert!(
+            r34_bad.line_new("other-att", None, Some(&r36_att)).is_err(),
+            "cross-project attach to already-attached dir must fail"
+        );
         // (2) Native line delete never deletes pre-existing unrelated `vfs-state/<name>` or `checkpoints/<name>`!
         fs::create_dir_all(r35_col.project_dir.join("vfs-state/nat36")).unwrap();
         fs::write(r35_col.project_dir.join("vfs-state/nat36/keep.txt"), "KEEP").unwrap();
@@ -3154,16 +3804,24 @@ url = "git://example.com/repo.git"
         fs::create_dir_all(r36_fp.join("drafts")).unwrap();
         fs::write(r36_fp.join("drafts/a"), "SECRET\n").unwrap();
         let st36 = r36_pa.status("feat").unwrap();
-        assert!(!st36.changes_by_layer.get(MAIN_LAYER).is_some_and(|v| v.iter().any(|c| c.path == "drafts/a")), "main asset layer must not drop sibling private paths into main");
+        assert!(
+            !st36.changes_by_layer.get(MAIN_LAYER).is_some_and(|v| v.iter().any(|c| c.path == "drafts/a")),
+            "main asset layer must not drop sibling private paths into main"
+        );
         // (4) Project-local `layr.toml` cannot mask tracked encrypted removal in `verify_main_commit_routing_safe`!
         let r36_rev = Repo::init(&r18_home, "r36-revert-mask").unwrap();
         let r36_rm = std::path::PathBuf::from(r36_rev.get_line(MAIN_LAYER).unwrap().unwrap().path);
         fs::write(r36_rm.join("a.txt"), "1\n").unwrap();
         let c0 = r36_rev.commit(MAIN_LAYER, CommitOptions { message: "base".into(), ..Default::default() }).unwrap().remove(0);
         fs::write(r36_rm.join("layr.toml"), "[layers.reports]\nvisibility=\"private\"\npaths=[\"drafts/**\"]\n").unwrap();
-        let c1 = r36_rev.commit(MAIN_LAYER, CommitOptions { message: "add reports".into(), ..Default::default() }).unwrap().remove(0);
-        fs::write(r36_rev.project_dir.join("layr.toml"), "[layers.reports]\nvisibility=\"private\"\npaths=[\"drafts/**\"]\n").unwrap();
-        assert!(r36_rev.verify_main_commit_routing_safe(Some(&c1.oid), &c0.oid).is_err(), "project-local layr.toml must not mask tracked encrypted removal on revert/land");
+        let c1 =
+            r36_rev.commit(MAIN_LAYER, CommitOptions { message: "add reports".into(), ..Default::default() }).unwrap().remove(0);
+        fs::write(r36_rev.project_dir.join("layr.toml"), "[layers.reports]\nvisibility=\"private\"\npaths=[\"drafts/**\"]\n")
+            .unwrap();
+        assert!(
+            r36_rev.verify_main_commit_routing_safe(Some(&c1.oid), &c0.oid).is_err(),
+            "project-local layr.toml must not mask tracked encrypted removal on revert/land"
+        );
         // Round 37 regressions:
         // (1) Forbid `--attach` inside `$LAYR_HOME` (e.g. another project's `caches/` dir)!
         let cross_cache = r35_col.project_dir.join("caches/task");
@@ -3180,29 +3838,53 @@ url = "git://example.com/repo.git"
         assert!(r35_col.undo().is_err(), "undo must refuse restoring external line path claimed by another project");
         // Round 38 regressions:
         // (1) `create_private_layer` rejects `/` in layer names!
-        assert!(r35_col.create_private_layer("p1/sec", vec![".env*".into()]).is_err(), "layer names containing `/` must be refused");
+        assert!(
+            r35_col.create_private_layer("p1/sec", vec![".env*".into()]).is_err(),
+            "layer names containing `/` must be refused"
+        );
         // (2) Native Git notes (`refs/notes/`) are discovered as native-only and survive line delete!
         let r38_nl = r35_col.line_new("notes38", None, None).unwrap();
-        let notes_out = Command::new("git").current_dir(&r38_nl.path)
+        let notes_out = Command::new("git")
+            .current_dir(&r38_nl.path)
             .args(["-c", "user.name=T", "-c", "user.email=t@e", "notes", "add", "-m", "important", "HEAD"])
-            .output().unwrap();
+            .output()
+            .unwrap();
         assert!(notes_out.status.success(), "git notes add failed: {}", String::from_utf8_lossy(&notes_out.stderr));
         assert!(r35_col.list_native_only_refs(None).unwrap().iter().any(|r| r.name == "refs/notes/commits"));
         r35_col.line_delete("notes38", false).unwrap();
-        assert!(r35_col.list_native_only_refs(None).unwrap().iter().any(|r| r.name == "refs/notes/commits"), "shared Git notes must survive line delete");
+        assert!(
+            r35_col.list_native_only_refs(None).unwrap().iter().any(|r| r.name == "refs/notes/commits"),
+            "shared Git notes must survive line delete"
+        );
         // Round 39 regressions:
         // (1) Annotated tag moved outside `refs/tags/` (e.g. `refs/archive/rel39`) is discovered as native-only and survives line delete!
         let r39_ar = r35_col.line_new("arch39", None, None).unwrap();
-        let tag_out = Command::new("git").current_dir(&r39_ar.path)
+        let tag_out = Command::new("git")
+            .current_dir(&r39_ar.path)
             .args(["-c", "user.name=T", "-c", "user.email=t@e", "tag", "-a", "rel39", "-m", "unique annotation"])
-            .output().unwrap();
+            .output()
+            .unwrap();
         assert!(tag_out.status.success());
-        let tag_oid = String::from_utf8_lossy(&Command::new("git").current_dir(&r39_ar.path).args(["rev-parse", "refs/tags/rel39"]).output().unwrap().stdout).trim().to_string();
-        assert!(Command::new("git").current_dir(&r39_ar.path).args(["update-ref", "refs/archive/rel39", &tag_oid]).status().unwrap().success());
+        let tag_oid = String::from_utf8_lossy(
+            &Command::new("git").current_dir(&r39_ar.path).args(["rev-parse", "refs/tags/rel39"]).output().unwrap().stdout,
+        )
+        .trim()
+        .to_string();
+        assert!(
+            Command::new("git")
+                .current_dir(&r39_ar.path)
+                .args(["update-ref", "refs/archive/rel39", &tag_oid])
+                .status()
+                .unwrap()
+                .success()
+        );
         assert!(Command::new("git").current_dir(&r39_ar.path).args(["tag", "-d", "rel39"]).status().unwrap().success());
         assert!(r35_col.list_native_only_refs(None).unwrap().iter().any(|r| r.name == "refs/archive/rel39"));
         r35_col.line_delete("arch39", false).unwrap();
-        assert!(r35_col.list_native_only_refs(None).unwrap().iter().any(|r| r.name == "refs/archive/rel39"), "shared annotated tag outside refs/tags/ must survive line delete");
+        assert!(
+            r35_col.list_native_only_refs(None).unwrap().iter().any(|r| r.name == "refs/archive/rel39"),
+            "shared annotated tag outside refs/tags/ must survive line delete"
+        );
         // (2) Top-level symlinked project directory IS discovered by `list_projects` and `discover`,
         //     while a leftover `lines/feat/meta.sqlite` after `undo` is NEVER treated as a project!
         #[cfg(unix)]
@@ -3213,37 +3895,60 @@ url = "git://example.com/repo.git"
             let linked_orig = linked_repo.project_dir.clone();
             fs::rename(&linked_orig, &ext_proj_store).unwrap();
             std::os::unix::fs::symlink(&ext_proj_store, &linked_orig).unwrap();
-            assert_eq!(Repo::list_projects(&linked_home).unwrap(), vec!["linked".to_string()], "symlinked top-level project must be listed");
+            assert_eq!(
+                Repo::list_projects(&linked_home).unwrap(),
+                vec!["linked".to_string()],
+                "symlinked top-level project must be listed"
+            );
             // Round 40: symlinked top-level project supports close+refork, GC completeness, and --attach isolation!
             let lr = Repo::open(&linked_home, "linked").unwrap();
             lr.line_new("feat40", None, None).unwrap();
             lr.line_delete("feat40", false).unwrap();
-            assert!(!ext_proj_store.join("lines/feat40").exists(), "closing a line on a symlinked project must remove its workspace");
+            assert!(
+                !ext_proj_store.join("lines/feat40").exists(),
+                "closing a line on a symlinked project must remove its workspace"
+            );
             // Round 41: undo on a symlinked project restores closed managed line cleanly!
             lr.undo().expect("undo of closed line on symlinked project must succeed");
-            assert!(ext_proj_store.join("lines/feat40").is_dir(), "undo must recreate closed line workspace on symlinked project");
+            assert!(
+                ext_proj_store.join("lines/feat40").is_dir(),
+                "undo must recreate closed line workspace on symlinked project"
+            );
             lr.line_delete("feat40", false).unwrap();
             lr.line_new("feat40", None, None).expect("re-forking closed line on symlinked project must succeed");
             let (gc_dirs, gc_complete) = discover_project_dirs(&linked_home.join("projects"));
             assert!(gc_complete, "top-level symlinked Layr project must keep GC complete");
             assert!(gc_dirs.iter().any(|d| fs::canonicalize(d).ok() == fs::canonicalize(&ext_proj_store).ok()));
             let p2_40 = Repo::init(&linked_home, "p2").unwrap();
-            assert!(p2_40.line_new("intrude40", None, Some(&ext_proj_store.join("lines/intrude40"))).is_err(), "--attach into another symlinked project's store must be refused");
+            assert!(
+                p2_40.line_new("intrude40", None, Some(&ext_proj_store.join("lines/intrude40"))).is_err(),
+                "--attach into another symlinked project's store must be refused"
+            );
             // Round 40: symlink + `..` follows symlink target for both home and --attach!
             let sym_root = r34_ext_root.join("r40-sym");
             fs::create_dir_all(sym_root.join("target/sub")).unwrap();
             fs::create_dir_all(sym_root.join("wrong")).unwrap();
             std::os::unix::fs::symlink(sym_root.join("target/sub"), sym_root.join("wrong/link")).unwrap();
             let resolved_h = Repo::abs_home_path(&sym_root.join("wrong/link/../store")).unwrap();
-            assert_eq!(resolved_h, fs::canonicalize(sym_root.join("target")).unwrap().join("store"), "symlink + .. must resolve via symlink target");
+            assert_eq!(
+                resolved_h,
+                fs::canonicalize(sym_root.join("target")).unwrap().join("store"),
+                "symlink + .. must resolve via symlink target"
+            );
             let att40 = p2_40.line_new("symatt40", None, Some(&sym_root.join("wrong/link/../dest"))).unwrap();
             assert_eq!(std::path::PathBuf::from(&att40.path), fs::canonicalize(sym_root.join("target")).unwrap().join("dest"));
         }
         // (3) `layr.toml` layer names containing `/`, `..`, or `.` are rejected!
         fs::write(r35_cm.join("layr.toml"), "[layers.\"p1/../sec\"]\nvisibility=\"git\"\npaths=[\"x/**\"]\n").unwrap();
-        assert!(r35_col.sync_declared_layers_with_remote_trust(Some(&r35_cm), false).is_err(), "layr.toml layer name with `/` or `..` must be rejected");
+        assert!(
+            r35_col.sync_declared_layers_with_remote_trust(Some(&r35_cm), false).is_err(),
+            "layr.toml layer name with `/` or `..` must be rejected"
+        );
         fs::write(r35_cm.join("layr.toml"), "[layers.\".\"]\nvisibility=\"git\"\npaths=[\"x/**\"]\n").unwrap();
-        assert!(r35_col.sync_declared_layers_with_remote_trust(Some(&r35_cm), false).is_err(), "layr.toml layer name `.` must be rejected");
+        assert!(
+            r35_col.sync_declared_layers_with_remote_trust(Some(&r35_cm), false).is_err(),
+            "layr.toml layer name `.` must be rejected"
+        );
         // Round 40: unforced line_delete refuses deleting a workspace containing a nested legacy project DB,
         // and migrating a nested project to top-level rebinds `lines.path` cleanly without committing an empty tree!
         let r40_home = tmp_home("r40-mig");
@@ -3256,15 +3961,22 @@ url = "git://example.com/repo.git"
         let nested_app = std::path::PathBuf::from(&r40_ws.path).join(".layr-cache/app");
         fs::create_dir_all(nested_app.parent().unwrap()).unwrap();
         fs::rename(&r40_app.project_dir, &nested_app).unwrap();
-        assert!(r40_org.line_delete("workspace", false).is_err(), "unforced close must refuse deleting line containing nested project DB");
+        assert!(
+            r40_org.line_delete("workspace", false).is_err(),
+            "unforced close must refuse deleting line containing nested project DB"
+        );
         let migrated_app = r40_home.join("projects/app_migrated");
         fs::rename(&nested_app, &migrated_app).unwrap();
         let r40_reopened = Repo::open(&r40_home, "app_migrated").unwrap();
         let r40_re_m = std::path::PathBuf::from(r40_reopened.get_line(MAIN_LAYER).unwrap().unwrap().path);
         assert_eq!(r40_re_m, migrated_app.join("lines/main"), "Repo::open must rebind relocated managed line paths");
         fs::write(r40_re_m.join("hello.txt"), "v2\n").unwrap();
-        let c40 = r40_reopened.commit(MAIN_LAYER, CommitOptions { message: "v2".into(), ..Default::default() }).unwrap().remove(0);
-        assert_ne!(c40.tree_id, "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "migrated project snap must not commit an empty tree");
+        let c40 =
+            r40_reopened.commit(MAIN_LAYER, CommitOptions { message: "v2".into(), ..Default::default() }).unwrap().remove(0);
+        assert_ne!(
+            c40.tree_id, "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+            "migrated project snap must not commit an empty tree"
+        );
         // Missing workspace dir must error on status rather than silently deleting tracked files!
         fs::remove_dir_all(&r40_re_m).unwrap();
         assert!(r40_reopened.status(MAIN_LAYER).is_err(), "status on missing workspace dir must fail loudly");
@@ -3280,7 +3992,11 @@ url = "git://example.com/repo.git"
         fs::write(r41_a2m.join("f.txt"), "NEW_A_KEEP\n").unwrap();
         let r41_b = Repo::open(&r40_home, "relB").unwrap();
         r41_b.undo().unwrap();
-        assert_eq!(fs::read_to_string(r41_a2m.join("f.txt")).unwrap(), "NEW_A_KEEP\n", "undo on relocated B must never touch recreated A");
+        assert_eq!(
+            fs::read_to_string(r41_a2m.join("f.txt")).unwrap(),
+            "NEW_A_KEEP\n",
+            "undo on relocated B must never touch recreated A"
+        );
         // (2) Unmounted `--attach` line ending in `lines/temp` NEVER rebinds to leftover managed `lines/temp`!
         let ext41 = r34_ext_root.join("r41-ext/lines/temp");
         fs::create_dir_all(&ext41).unwrap();
@@ -3291,7 +4007,11 @@ url = "git://example.com/repo.git"
         r41_b.line_new("temp", None, Some(&ext41)).unwrap();
         fs::rename(r34_ext_root.join("r41-ext"), r34_ext_root.join("r41-ext-off")).unwrap();
         let r41_b2 = Repo::open(&r40_home, "relB").unwrap();
-        assert_eq!(std::path::PathBuf::from(&r41_b2.get_line("temp").unwrap().unwrap().path), fs::canonicalize(r34_ext_root.join("r41-ext-off")).unwrap().parent().unwrap().join("r41-ext/lines/temp"), "unmounted --attach line must never rebind to leftover managed dir");
+        assert_eq!(
+            std::path::PathBuf::from(&r41_b2.get_line("temp").unwrap().unwrap().path),
+            fs::canonicalize(r34_ext_root.join("r41-ext-off")).unwrap().parent().unwrap().join("r41-ext/lines/temp"),
+            "unmounted --attach line must never rebind to leftover managed dir"
+        );
         assert!(r41_b2.status("temp").is_err());
         // (3) Nested legacy project DB under `checkpoints/<sid>/child` survives `line_delete`!
         let r41_ck = r41_b2.line_new("ck41", None, None).unwrap();
@@ -3299,10 +4019,19 @@ url = "git://example.com/repo.git"
         fs::create_dir_all(&ck_child).unwrap();
         fs::copy(r41_b2.project_dir.join("meta.sqlite"), ck_child.join("meta.sqlite")).unwrap();
         r41_b2.line_delete("ck41", false).unwrap();
-        assert!(ck_child.join("meta.sqlite").is_file(), "line_delete must preserve nested legacy project DB inside checkpoints/<sid>");
+        assert!(
+            ck_child.join("meta.sqlite").is_file(),
+            "line_delete must preserve nested legacy project DB inside checkpoints/<sid>"
+        );
         // (4) Offline FUSE line (mount_kind='fuse' with same dev as parent) fails closed on `status`!
         let r41_fl = r41_b2.line_new("fuseoff41", None, None).unwrap();
-        r41_b2.db.write(|tx| { tx.execute("UPDATE lines SET mount_kind = 'fuse' WHERE name = 'fuseoff41'", [])?; Ok(()) }).unwrap();
+        r41_b2
+            .db
+            .write(|tx| {
+                tx.execute("UPDATE lines SET mount_kind = 'fuse' WHERE name = 'fuseoff41'", [])?;
+                Ok(())
+            })
+            .unwrap();
         assert!(r41_b2.status(&r41_fl.name).is_err(), "offline FUSE line must fail closed on status");
         // Round 42 regressions:
         // (1) Legacy v2.6.4 `--attach <ext>/projects/app/lines/feat` (storage_id=NULL, is_attached=0) stays external!
@@ -3310,11 +4039,24 @@ url = "git://example.com/repo.git"
         fs::create_dir_all(&leg_ext).unwrap();
         let leg_ext_c = fs::canonicalize(&leg_ext).unwrap();
         r41_b2.line_new("feat42", None, Some(&leg_ext)).unwrap();
-        r41_b2.db.write(|tx| { tx.execute("UPDATE lines SET storage_id = NULL, is_attached = 0 WHERE name = 'feat42'", [])?; Ok(()) }).unwrap();
+        r41_b2
+            .db
+            .write(|tx| {
+                tx.execute("UPDATE lines SET storage_id = NULL, is_attached = 0 WHERE name = 'feat42'", [])?;
+                Ok(())
+            })
+            .unwrap();
         let f42 = r41_b2.get_line("feat42").unwrap().unwrap();
-        assert_eq!(std::path::PathBuf::from(&f42.path), leg_ext_c, "legacy v2.6.4 --attach under projects/*/lines/* must stay external");
+        assert_eq!(
+            std::path::PathBuf::from(&f42.path),
+            leg_ext_c,
+            "legacy v2.6.4 --attach under projects/*/lines/* must stay external"
+        );
         assert!(f42.is_attached);
-        assert!(r41_a2.line_new("nest42", None, Some(&leg_ext_c.join("nested"))).is_err(), "overlap guard must protect legacy v2.6.4 --attach");
+        assert!(
+            r41_a2.line_new("nest42", None, Some(&leg_ext_c.join("nested"))).is_err(),
+            "overlap guard must protect legacy v2.6.4 --attach"
+        );
         // (2) Symlink `lines/symatt42 -> ext` + `--attach ext` keeps explicit is_attached=true!
         #[cfg(unix)]
         {
@@ -3324,7 +4066,10 @@ url = "git://example.com/repo.git"
             std::os::unix::fs::symlink(&ext_ws42, &sym_managed).unwrap();
             let s42 = r41_b2.line_new("symatt42", None, Some(&ext_ws42)).unwrap();
             assert!(s42.is_attached, "explicit --attach must stay attached even when lines/<name> symlinks to it");
-            assert_eq!(std::path::PathBuf::from(&r41_b2.get_line("symatt42").unwrap().unwrap().path), fs::canonicalize(&ext_ws42).unwrap());
+            assert_eq!(
+                std::path::PathBuf::from(&r41_b2.get_line("symatt42").unwrap().unwrap().path),
+                fs::canonicalize(&ext_ws42).unwrap()
+            );
             // (3) Replacing deleted managed `lines/u42` with symlink to another project refuses `undo`!
             let u42 = r41_b2.line_new("u42", None, None).unwrap();
             r41_b2.line_delete("u42", false).unwrap();
@@ -3333,7 +4078,16 @@ url = "git://example.com/repo.git"
             let _ = fs::remove_file(&u42.path);
         }
         // (4) Legacy ambiguous relative line path fails closed on status!
-        r41_b2.db.write(|tx| { tx.execute("UPDATE lines SET path = 'relative_bad', storage_id = NULL, is_attached = 0 WHERE name = 'feat42'", [])?; Ok(()) }).unwrap();
+        r41_b2
+            .db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE lines SET path = 'relative_bad', storage_id = NULL, is_attached = 0 WHERE name = 'feat42'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         assert!(r41_b2.status("feat42").is_err(), "ambiguous relative path must fail closed");
         // (5) Moving a committed home repairs stale `.git/objects/info/alternates` and allows snap!
         let h42_a = tmp_home("r42-move-a");
@@ -3346,20 +4100,36 @@ url = "git://example.com/repo.git"
         let r42_m2 = Repo::open(&h42_b, "mvproj").unwrap();
         let r42_mm2 = std::path::PathBuf::from(r42_m2.get_line(MAIN_LAYER).unwrap().unwrap().path);
         fs::write(r42_mm2.join("a.txt"), "v2\n").unwrap();
-        r42_m2.commit(MAIN_LAYER, CommitOptions { message: "v2 after home move".into(), ..Default::default() }).expect("snap must succeed after moving home");
+        r42_m2
+            .commit(MAIN_LAYER, CommitOptions { message: "v2 after home move".into(), ..Default::default() })
+            .expect("snap must succeed after moving home");
         // (6) Undoing deletion of a FUSE line restores it as native (usable on disk)!
         let f_undo = r42_m2.line_new("f_undo", None, None).unwrap();
-        r42_m2.db.write(|tx| { tx.execute("UPDATE lines SET mount_kind = 'fuse' WHERE name = 'f_undo'", [])?; Ok(()) }).unwrap();
+        r42_m2
+            .db
+            .write(|tx| {
+                tx.execute("UPDATE lines SET mount_kind = 'fuse' WHERE name = 'f_undo'", [])?;
+                Ok(())
+            })
+            .unwrap();
         r42_m2.line_delete("f_undo", true).unwrap();
         r42_m2.undo().unwrap();
-        assert_eq!(r42_m2.get_line(&f_undo.name).unwrap().unwrap().mount_kind, "native", "undo of deleted FUSE line must restore as native");
+        assert_eq!(
+            r42_m2.get_line(&f_undo.name).unwrap().unwrap().mount_kind,
+            "native",
+            "undo of deleted FUSE line must restore as native"
+        );
         r42_m2.status(&f_undo.name).expect("restored line must be immediately usable");
         // Round 43 regressions:
         // (1) Second undo does not flip a restored native line back to `fuse`!
         fs::write(r42_mm2.join("b.txt"), "b\n").unwrap();
         r42_m2.commit(MAIN_LAYER, CommitOptions { message: "main step".into(), ..Default::default() }).unwrap();
         r42_m2.undo().unwrap();
-        assert_eq!(r42_m2.get_line(&f_undo.name).unwrap().unwrap().mount_kind, "native", "subsequent undo must preserve native mount_kind");
+        assert_eq!(
+            r42_m2.get_line(&f_undo.name).unwrap().unwrap().mount_kind,
+            "native",
+            "subsequent undo must preserve native mount_kind"
+        );
         // (2) `line_delete` never deletes `lines/ws` when `is_attached=1` even if symlinked back!
         #[cfg(unix)]
         {
@@ -3372,7 +4142,11 @@ url = "git://example.com/repo.git"
             fs::create_dir_all(fake_managed.join(".layr-cache")).unwrap();
             fs::write(fake_managed.join(".layr-cache/only"), "KEEP").unwrap();
             r42_m2.line_delete("att43", false).unwrap();
-            assert_eq!(fs::read_to_string(fake_managed.join(".layr-cache/only")).unwrap(), "KEEP", "is_attached=1 must never delete managed dir");
+            assert_eq!(
+                fs::read_to_string(fake_managed.join(".layr-cache/only")).unwrap(),
+                "KEEP",
+                "is_attached=1 must never delete managed dir"
+            );
             // (3) `probe_layr_project_db` returns Some(false) immediately on a FIFO (never hangs)!
             let fifo = r34_ext_root.join("meta.sqlite");
             if Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
@@ -3390,9 +4164,22 @@ url = "git://example.com/repo.git"
         // (1) Unchanged offline FUSE sibling & symlinked v2.6.4 `--attach` sibling never block `main` undo (Opus #2 Triggers A & B),
         //     and unchanged sibling's native Git staged edits survive `main` undo (Astra #1/#2)!
         let r44_f = r42_m2.line_new("fuse_sib44", None, None).unwrap();
-        r42_m2.db.write(|tx| { tx.execute("UPDATE lines SET mount_kind = 'fuse' WHERE name = 'fuse_sib44'", [])?; Ok(()) }).unwrap();
+        r42_m2
+            .db
+            .write(|tx| {
+                tx.execute("UPDATE lines SET mount_kind = 'fuse' WHERE name = 'fuse_sib44'", [])?;
+                Ok(())
+            })
+            .unwrap();
         let r44_dev = r42_m2.line_new("dev_sib44", None, None).unwrap();
-        assert!(Command::new("git").current_dir(&r44_dev.path).args(["-c", "user.name=T", "-c", "user.email=t@e", "commit", "--allow-empty", "-m", "native"]).status().unwrap().success());
+        assert!(
+            Command::new("git")
+                .current_dir(&r44_dev.path)
+                .args(["-c", "user.name=T", "-c", "user.email=t@e", "commit", "--allow-empty", "-m", "native"])
+                .status()
+                .unwrap()
+                .success()
+        );
         fs::write(std::path::Path::new(&r44_dev.path).join("staged.txt"), "STAGED\n").unwrap();
         assert!(Command::new("git").current_dir(&r44_dev.path).args(["add", "staged.txt"]).status().unwrap().success());
         #[cfg(unix)]
@@ -3402,12 +4189,24 @@ url = "git://example.com/repo.git"
             fs::create_dir_all(&real_att).unwrap();
             std::os::unix::fs::symlink(&real_att, &link_att).unwrap();
             r42_m2.line_new("link_sib44", None, Some(&real_att)).unwrap();
-            r42_m2.db.write(|tx| { tx.execute("UPDATE lines SET path = ?1, storage_id = NULL, is_attached = 0 WHERE name = 'link_sib44'", rusqlite::params![link_att.to_string_lossy().to_string()])?; Ok(()) }).unwrap();
+            r42_m2
+                .db
+                .write(|tx| {
+                    tx.execute(
+                        "UPDATE lines SET path = ?1, storage_id = NULL, is_attached = 0 WHERE name = 'link_sib44'",
+                        rusqlite::params![link_att.to_string_lossy().to_string()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
         }
         fs::write(r42_mm2.join("m44.txt"), "m\n").unwrap();
         r42_m2.commit(MAIN_LAYER, CommitOptions { message: "m44".into(), ..Default::default() }).unwrap();
         r42_m2.undo().expect("undo on main must succeed with offline FUSE & symlinked attach siblings");
-        let dev_idx = String::from_utf8_lossy(&Command::new("git").current_dir(&r44_dev.path).args(["diff", "--cached", "--name-only"]).output().unwrap().stdout).to_string();
+        let dev_idx = String::from_utf8_lossy(
+            &Command::new("git").current_dir(&r44_dev.path).args(["diff", "--cached", "--name-only"]).output().unwrap().stdout,
+        )
+        .to_string();
         assert!(dev_idx.contains("staged.txt"), "main undo must preserve unchanged sibling's native staged edits");
         let _ = r44_f;
         // (2) Symlinked `.git/objects/info/alternates` is refused on snap without overwriting external target!
@@ -3420,7 +4219,10 @@ url = "git://example.com/repo.git"
             fs::remove_file(&alt_p).unwrap();
             std::os::unix::fs::symlink(&victim, &alt_p).unwrap();
             fs::write(r42_mm2.join("m44b.txt"), "b\n").unwrap();
-            assert!(r42_m2.commit(MAIN_LAYER, CommitOptions { message: "sym alt".into(), ..Default::default() }).is_err(), "snap must refuse symlinked alternates");
+            assert!(
+                r42_m2.commit(MAIN_LAYER, CommitOptions { message: "sym alt".into(), ..Default::default() }).is_err(),
+                "snap must refuse symlinked alternates"
+            );
             assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP_ME", "symlinked alternates target must never be overwritten");
             fs::remove_file(&alt_p).unwrap();
             fs::write(&alt_p, original).unwrap();
@@ -3453,7 +4255,10 @@ url = "git://example.com/repo.git"
         fs::write(r46_m.join("first.txt"), "one\n").unwrap();
         r46.commit(MAIN_LAYER, CommitOptions { message: "first".into(), ..Default::default() }).unwrap();
         r46.undo().unwrap();
-        assert!(!resolve_line_git_dir(&r46_m).unwrap().join("index").exists(), "undoing first snap back to unborn HEAD must remove stale .git/index");
+        assert!(
+            !resolve_line_git_dir(&r46_m).unwrap().join("index").exists(),
+            "undoing first snap back to unborn HEAD must remove stale .git/index"
+        );
         fs::write(r46_m.join("v2.txt"), "two\n").unwrap();
         let c46 = r46.commit(MAIN_LAYER, CommitOptions { message: "v2".into(), ..Default::default() }).unwrap();
         let fix_l = r46.line_new("fix:login", None, None).expect("v2.6.4-style line name 'fix:login' must work");
@@ -3464,9 +4269,13 @@ url = "git://example.com/repo.git"
         r46.undo().expect("undo on legacy 'fix:login' line must succeed");
         r46.set_ref(MAIN_LAYER, "env/prod", &c46[0].oid, false).expect("v2.6.4 ref 'env/prod' must work");
         r46.set_ref(MAIN_LAYER, "release-candidate", &c46[0].oid, false).expect("v2.6.4 ref 'release-candidate' must work");
-        assert!(crate::git::validate_strict_git_ref_name("refs/tags/x:refs/heads/main").is_err(), "strict git push ref check must block ':' refspec injection");
+        assert!(
+            crate::git::validate_strict_git_ref_name("refs/tags/x:refs/heads/main").is_err(),
+            "strict git push ref check must block ':' refspec injection"
+        );
         fs::write(r46_m.join("v3.txt"), "three\n").unwrap();
-        r46.commit(MAIN_LAYER, CommitOptions { message: "v3 with legacy refs".into(), ..Default::default() }).expect("snap must succeed with legacy v2.6.4 refs in DB");
+        r46.commit(MAIN_LAYER, CommitOptions { message: "v3 with legacy refs".into(), ..Default::default() })
+            .expect("snap must succeed with legacy v2.6.4 refs in DB");
         #[cfg(unix)]
         {
             // (2) Native line with symlinked `.git` is refused on both `snap` and `undo`; symlinked parent dir under `refs/` is refused.
@@ -3502,7 +4311,11 @@ url = "git://example.com/repo.git"
             let head_before = r45.get_line(MAIN_LAYER).unwrap().unwrap().layer_heads[MAIN_LAYER].clone();
             fs::write(r45_m.join("c.txt"), "c\n").unwrap();
             assert!(r45.commit(MAIN_LAYER, CommitOptions { message: "c".into(), ..Default::default() }).is_err());
-            assert_eq!(r45.get_line(MAIN_LAYER).unwrap().unwrap().layer_heads[MAIN_LAYER], head_before, "failed commit on symlinked alternates must not record commit in DB");
+            assert_eq!(
+                r45.get_line(MAIN_LAYER).unwrap().unwrap().layer_heads[MAIN_LAYER],
+                head_before,
+                "failed commit on symlinked alternates must not record commit in DB"
+            );
             fs::remove_file(&alt45).unwrap();
             fs::write(&alt45, &orig_alt).unwrap();
             r45.commit(MAIN_LAYER, CommitOptions { message: "c".into(), ..Default::default() }).unwrap();
@@ -3510,7 +4323,11 @@ url = "git://example.com/repo.git"
             fs::remove_file(&alt45).unwrap();
             std::os::unix::fs::symlink(&victim45, &alt45).unwrap();
             assert!(r45.undo().is_err());
-            assert_eq!(r45.op_log(1).unwrap()[0].op_id, op_before_undo, "failed undo on symlinked alternates must not consume op_log");
+            assert_eq!(
+                r45.op_log(1).unwrap()[0].op_id,
+                op_before_undo,
+                "failed undo on symlinked alternates must not consume op_log"
+            );
             assert_eq!(fs::read_to_string(&victim45).unwrap(), "KEEP45");
             fs::remove_file(&alt45).unwrap();
             fs::write(&alt45, &orig_alt).unwrap();
@@ -3543,7 +4360,6 @@ url = "git://example.com/repo.git"
         assert_eq!(r45.op_log(1).unwrap()[0].op_id, op_att, "failed undo on file-replaced attach must not consume op_log");
 
         let _ = r18_c;
-
     }
 
     /// Line `.git/config` files show the project git remotes (and `git.origin`), keep their other
@@ -3566,8 +4382,13 @@ url = "git://example.com/repo.git"
         assert!(git(&main_dir, &["config", "--local", "user.name", "Line Owner"]).0);
 
         let remote = |url: &str| RemotePolicyConfig {
-            url: url.into(), priority: 50, caches: CacheSyncPolicy::Never, layers: vec!["main".into()],
-            peer_id: None, auth_token: None, sync: SyncMode::Manual,
+            url: url.into(),
+            priority: 50,
+            caches: CacheSyncPolicy::Never,
+            layers: vec!["main".into()],
+            peer_id: None,
+            auth_token: None,
+            sync: SyncMode::Manual,
         };
         let mut cfg = repo.load_project_local_config().unwrap();
         cfg.remotes.insert("origin".into(), remote("git@github.com:org/app.git"));
@@ -3627,15 +4448,28 @@ url = "git://example.com/repo.git"
         let home = tmp_home("run-state-sweep");
         let repo = Repo::init(&home, "p").unwrap();
         let pd = repo.project_dir.clone();
-        for d in ["caches/run-gone/target", "vfs-state/run-gone", "git/run-gone.git", "caches/run-live/target",
-            "caches/run-locked/target", "caches/run-busy/target", "runs/run-live"] {
+        for d in [
+            "caches/run-gone/target",
+            "vfs-state/run-gone",
+            "git/run-gone.git",
+            "caches/run-live/target",
+            "caches/run-locked/target",
+            "caches/run-busy/target",
+            "runs/run-live",
+        ] {
             fs::create_dir_all(pd.join(d)).unwrap();
         }
         fs::write(pd.join("caches/run-gone/target/a.o"), b"12345").unwrap();
-        let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
-            .open(pd.join("runs/.run-locked.lock")).unwrap();
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(pd.join("runs/.run-locked.lock"))
+            .unwrap();
         lock.try_lock().unwrap();
-        let mut busy = std::process::Command::new("sleep").arg("30").current_dir(pd.join("caches/run-busy/target")).spawn().unwrap();
+        let mut busy =
+            std::process::Command::new("sleep").arg("30").current_dir(pd.join("caches/run-busy/target")).spawn().unwrap();
         let paths = |list: &[RunStateRemoved]| list.iter().map(|r| r.path.clone()).collect::<Vec<_>>();
         let gone = ["caches/run-gone", "git/run-gone.git", "vfs-state/run-gone"];
 
@@ -3661,7 +4495,9 @@ url = "git://example.com/repo.git"
         let mut removed = paths(&rep.removed);
         removed.sort();
         assert_eq!(removed, gone);
-        for p in gone { assert!(!pd.join(p).exists(), "{p} must be removed"); }
+        for p in gone {
+            assert!(!pd.join(p).exists(), "{p} must be removed");
+        }
         assert!(pd.join("caches/run-named").is_dir(), "line using run-named must be skipped");
         assert!(pd.join("caches/run-").is_dir(), "bare run- without id must be ignored");
         assert!(pd.join("caches/run-live/target").is_dir(), "a run that still exists is kept");
@@ -3713,7 +4549,9 @@ url = "git://example.com/repo.git"
         fs::write(main_dir.join("a.txt"), "AAAA\n").unwrap();
         snap_msg(&repo, "main", "init");
         let rows = |name: &str| -> i64 {
-            repo.db.read(|c| Ok(c.query_row("SELECT count(*) FROM stat_cache WHERE line_name = ?1", [name], |r| r.get(0))?)).unwrap()
+            repo.db
+                .read(|c| Ok(c.query_row("SELECT count(*) FROM stat_cache WHERE line_name = ?1", [name], |r| r.get(0))?))
+                .unwrap()
         };
         // Rows left under a name by an older layr, or a crash, never reach a new line of that name.
         repo.db.write(|tx| {
@@ -3723,9 +4561,14 @@ url = "git://example.com/repo.git"
         }).unwrap();
         assert_eq!(rows("feat"), 1);
         let feat = repo.line_new_with_options("feat", None, None, true).unwrap();
-        let stale: i64 = repo.db.read(|c| Ok(c.query_row(
-            "SELECT count(*) FROM stat_cache WHERE line_name = 'feat' AND git_oid = 'deadbeef'", [], |r| r.get(0),
-        )?)).unwrap();
+        let stale: i64 = repo
+            .db
+            .read(|c| {
+                Ok(c.query_row("SELECT count(*) FROM stat_cache WHERE line_name = 'feat' AND git_oid = 'deadbeef'", [], |r| {
+                    r.get(0)
+                })?)
+            })
+            .unwrap();
         assert_eq!(stale, 0, "creating a line must drop rows of an earlier line with its name");
 
         // Closing the line drops the rows its scans stored.
@@ -3757,18 +4600,22 @@ url = "git://example.com/repo.git"
         snap_msg(&repo, "main", "init");
 
         // 1. Mid-fork edit during `prepare` must NOT be concealed by seeded stat_cache.
-        let (feat, ()) = repo.create_native_line("feat", None, None, true, None, |rec| {
-            fs::write(Path::new(&rec.path).join("a.txt"), "BBBB\n")?;
-            Ok(())
-        }).unwrap();
+        let (feat, ()) = repo
+            .create_native_line("feat", None, None, true, None, |rec| {
+                fs::write(Path::new(&rec.path).join("a.txt"), "BBBB\n")?;
+                Ok(())
+            })
+            .unwrap();
         // Verify `a.txt` was NOT seeded into stat_cache before `workspace_changes` runs.
-        let seeded_a: Option<String> = repo.db.read(|conn| {
-            use rusqlite::OptionalExtension;
-            Ok(conn.query_row(
-                "SELECT git_oid FROM stat_cache WHERE line_name = 'feat' AND path = 'a.txt'",
-                [], |r| r.get(0),
-            ).optional()?)
-        }).unwrap();
+        let seeded_a: Option<String> = repo
+            .db
+            .read(|conn| {
+                use rusqlite::OptionalExtension;
+                Ok(conn
+                    .query_row("SELECT git_oid FROM stat_cache WHERE line_name = 'feat' AND path = 'a.txt'", [], |r| r.get(0))
+                    .optional()?)
+            })
+            .unwrap();
         assert!(seeded_a.is_none(), "edited file must not be seeded in stat_cache: {seeded_a:?}");
         let changes = repo.workspace_changes(&feat.name).unwrap();
         let main_dirty: Vec<_> = changes.get("main").into_iter().flatten().map(|f| f.path.as_str()).collect();
@@ -3783,13 +4630,17 @@ url = "git://example.com/repo.git"
         fs::remove_file(topic_dir.join("layr.toml")).unwrap();
         fs::write(topic_dir.join(".secret"), "top-secret-token\n").unwrap();
         let copy = repo.line_fork("topic", "copy").unwrap();
-        let leaked: Option<String> = repo.db.read(|conn| {
-            use rusqlite::OptionalExtension;
-            Ok(conn.query_row(
-                "SELECT git_oid FROM stat_cache WHERE line_name = ?1 AND path = '.secret'",
-                [&copy.name], |r| r.get(0),
-            ).optional()?)
-        }).unwrap();
+        let leaked: Option<String> = repo
+            .db
+            .read(|conn| {
+                use rusqlite::OptionalExtension;
+                Ok(conn
+                    .query_row("SELECT git_oid FROM stat_cache WHERE line_name = ?1 AND path = '.secret'", [&copy.name], |r| {
+                        r.get(0)
+                    })
+                    .optional()?)
+            })
+            .unwrap();
         assert!(leaked.is_none(), "branch-local private file hash leaked into stat_cache: {leaked:?}");
 
         // 3. Worktree `layr.toml` must stay inside the line root (reject escaping & dangling symlinks
@@ -3803,10 +4654,7 @@ url = "git://example.com/repo.git"
                 repo.effective_layers_for_record(&topic).is_err(),
                 "symlinked worktree layr.toml must fail closed in strict mode"
             );
-            assert!(
-                crate::RepoConfig::load(topic_dir).is_err(),
-                "RepoConfig::load must refuse symlinked worktree layr.toml"
-            );
+            assert!(crate::RepoConfig::load(topic_dir).is_err(), "RepoConfig::load must refuse symlinked worktree layr.toml");
             let _ = fs::remove_file(topic_dir.join("layr.toml"));
 
             // Valid regular workspace layr.toml + dangling project layr.toml must STILL fail closed in strict mode!
@@ -3821,10 +4669,7 @@ url = "git://example.com/repo.git"
 
             // Dangling workspace layr.toml symlink must fail closed in strict mode.
             std::os::unix::fs::symlink("/nonexistent/layr.toml", topic_dir.join("layr.toml")).unwrap();
-            assert!(
-                repo.effective_layers_for_record(&topic).is_err(),
-                "dangling workspace layr.toml symlink must fail closed"
-            );
+            assert!(repo.effective_layers_for_record(&topic).is_err(), "dangling workspace layr.toml symlink must fail closed");
             let _ = fs::remove_file(topic_dir.join("layr.toml"));
 
             // 4. Committed relative symlink `layr.toml -> config/shared.toml` pointing to valid
@@ -3832,23 +4677,32 @@ url = "git://example.com/repo.git"
             let sym_line = repo.line_new_with_options("symcommit", None, None, true).unwrap();
             let sym_dir = Path::new(&sym_line.path);
             fs::create_dir_all(sym_dir.join("config")).unwrap();
-            fs::write(sym_dir.join("config/shared.toml"), "[layers.cpriv]\nvisibility = \"private\"\npaths = [\".csecret\"]\n").unwrap();
+            fs::write(sym_dir.join("config/shared.toml"), "[layers.cpriv]\nvisibility = \"private\"\npaths = [\".csecret\"]\n")
+                .unwrap();
             std::os::unix::fs::symlink("config/shared.toml", sym_dir.join("layr.toml")).unwrap();
             snap_msg(&repo, "symcommit", "commit relative symlink layr.toml");
             fs::write(sym_dir.join(".csecret"), "committed-symlink-secret\n").unwrap();
             let sym_refreshed = repo.get_line("symcommit").unwrap().unwrap();
-            let committed_layers = repo.effective_layers_for_record(&sym_refreshed)
+            let committed_layers = repo
+                .effective_layers_for_record(&sym_refreshed)
                 .expect("committed relative layr.toml symlink must resolve in strict mode");
             assert!(committed_layers.iter().any(|l| l.name == "cpriv"), "committed relative symlink layer missing");
-            let sym_fork = repo.line_fork("symcommit", "symcommit-fork")
+            let sym_fork = repo
+                .line_fork("symcommit", "symcommit-fork")
                 .expect("fork from line with committed relative layr.toml symlink must succeed");
-            let leaked_sym: Option<String> = repo.db.read(|conn| {
-                use rusqlite::OptionalExtension;
-                Ok(conn.query_row(
-                    "SELECT git_oid FROM stat_cache WHERE line_name = ?1 AND path = '.csecret'",
-                    [&sym_fork.name], |r| r.get(0),
-                ).optional()?)
-            }).unwrap();
+            let leaked_sym: Option<String> = repo
+                .db
+                .read(|conn| {
+                    use rusqlite::OptionalExtension;
+                    Ok(conn
+                        .query_row(
+                            "SELECT git_oid FROM stat_cache WHERE line_name = ?1 AND path = '.csecret'",
+                            [&sym_fork.name],
+                            |r| r.get(0),
+                        )
+                        .optional()?)
+                })
+                .unwrap();
             assert!(leaked_sym.is_none(), "committed symlink private file leaked into stat_cache");
 
             // 5. Committed intermediate directory symlink (`layr.toml -> current/config.toml` where
@@ -3856,12 +4710,17 @@ url = "git://example.com/repo.git"
             let ind_line = repo.line_new_with_options("symdir", None, None, true).unwrap();
             let ind_dir = Path::new(&ind_line.path);
             fs::create_dir_all(ind_dir.join("configs/v1")).unwrap();
-            fs::write(ind_dir.join("configs/v1/config.toml"), "[layers.dpriv]\nvisibility = \"private\"\npaths = [\".dsecret\"]\n").unwrap();
+            fs::write(
+                ind_dir.join("configs/v1/config.toml"),
+                "[layers.dpriv]\nvisibility = \"private\"\npaths = [\".dsecret\"]\n",
+            )
+            .unwrap();
             std::os::unix::fs::symlink("configs/v1", ind_dir.join("current")).unwrap();
             std::os::unix::fs::symlink("current/config.toml", ind_dir.join("layr.toml")).unwrap();
             snap_msg(&repo, "symdir", "commit intermediate dir symlink layr.toml");
             let ind_refreshed = repo.get_line("symdir").unwrap().unwrap();
-            let ind_layers = repo.effective_layers_for_record(&ind_refreshed)
+            let ind_layers = repo
+                .effective_layers_for_record(&ind_refreshed)
                 .expect("committed intermediate directory symlink layr.toml must resolve in strict mode");
             assert!(ind_layers.iter().any(|l| l.name == "dpriv"), "intermediate dir symlink layer missing");
 
@@ -3876,8 +4735,8 @@ url = "git://example.com/repo.git"
             std::os::unix::fs::symlink("h1", hop_dir.join("layr.toml")).unwrap();
             snap_msg(&repo, "sym8hop", "commit 8-hop symlink layr.toml");
             let hop_refreshed = repo.get_line("sym8hop").unwrap().unwrap();
-            let hop_layers = repo.effective_layers_for_record(&hop_refreshed)
-                .expect("valid 8-hop committed symlink chain must succeed");
+            let hop_layers =
+                repo.effective_layers_for_record(&hop_refreshed).expect("valid 8-hop committed symlink chain must succeed");
             assert!(hop_layers.iter().any(|l| l.name == "hpriv"), "8-hop symlink layer missing");
         }
     }
@@ -3930,10 +4789,7 @@ url = "git://example.com/repo.git"
             .output()
             .unwrap();
         assert!(out.status.success(), "git rev-list failed: {}", String::from_utf8_lossy(&out.stderr));
-        let parts: Vec<usize> = String::from_utf8_lossy(&out.stdout)
-            .split_whitespace()
-            .map(|s| s.parse().unwrap())
-            .collect();
+        let parts: Vec<usize> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(|s| s.parse().unwrap()).collect();
         assert_eq!(parts, vec![st2.base_behind, st2.base_ahead], "layr ahead/behind must match git rev-list");
 
         // Second merge of `main` into `feat` (multiple merges): ahead=4, behind=0.
@@ -3945,11 +4801,8 @@ url = "git://example.com/repo.git"
         // Clock-skewed merge DAG: B has older timestamp (50) than its parent X (900) and R0..R15 (100..115).
         // M = merge(R15, B), H = merge(F1, B) where F1 -> X -> R0.
         // X is reachable from M via B, so ahead(H, M) must be 2 ({H, F1}), NOT 3, matching git rev-list.
-        let tree_oid = std::process::Command::new("git")
-            .args(["rev-parse", "HEAD^{tree}"])
-            .current_dir(&main_dir)
-            .output()
-            .unwrap();
+        let tree_oid =
+            std::process::Command::new("git").args(["rev-parse", "HEAD^{tree}"]).current_dir(&main_dir).output().unwrap();
         let tree = String::from_utf8_lossy(&tree_oid.stdout).trim().to_string();
         let mk_commit = |parents: &[&str], ts: i64, msg: &str| -> String {
             let mut cmd = std::process::Command::new("git");
@@ -4010,10 +4863,8 @@ url = "git://example.com/repo.git"
             .current_dir(&main_dir)
             .output()
             .unwrap();
-        let skew_git: Vec<usize> = String::from_utf8_lossy(&skew_out.stdout)
-            .split_whitespace()
-            .map(|s| s.parse().unwrap())
-            .collect();
+        let skew_git: Vec<usize> =
+            String::from_utf8_lossy(&skew_out.stdout).split_whitespace().map(|s| s.parse().unwrap()).collect();
         let st_skew = repo.status("feat").unwrap();
         assert_eq!(
             (st_skew.base_behind, st_skew.base_ahead),
@@ -4021,7 +4872,6 @@ url = "git://example.com/repo.git"
             "clock-skewed DAG ahead/behind must exactly match git rev-list"
         );
         assert_eq!(st_skew.base_ahead, 2, "X is reachable from M through clock-skewed B");
-
     }
 
     #[test]
@@ -4036,7 +4886,9 @@ url = "git://example.com/repo.git"
         let mut oids = Vec::new();
         for (i, body) in bodies.iter().enumerate() {
             fs::write(main_dir.join("f.txt"), body).unwrap();
-            oids.push(repo.commit("main", CommitOptions { message: format!("c{i}"), ..Default::default() }).unwrap()[0].oid.clone());
+            oids.push(
+                repo.commit("main", CommitOptions { message: format!("c{i}"), ..Default::default() }).unwrap()[0].oid.clone(),
+            );
         }
         // 1) Corrupt c1's parents_json (Opus B1 reproducer): `-S NEEDLE -n 2` must flush pending [c4, c3] before failing!
         {
@@ -4070,8 +4922,16 @@ url = "git://example.com/repo.git"
         good_entries.insert(
             "image.erofs".to_string(),
             layr_objects::TreeEntry {
-                name: "image.erofs".into(), kind: layr_objects::EntryKind::File, object_id: Some(good_manifest),
-                git_oid: None, mode: 0o644, size: 16, mtime: 1, mtime_nsec: 0, epoch_mtime: false, symlink_target: None,
+                name: "image.erofs".into(),
+                kind: layr_objects::EntryKind::File,
+                object_id: Some(good_manifest),
+                git_oid: None,
+                mode: 0o644,
+                size: 16,
+                mtime: 1,
+                mtime_nsec: 0,
+                epoch_mtime: false,
+                symlink_target: None,
             },
         );
         let good_tree = repo.pool.put_blob(&layr_objects::Tree { entries: good_entries }.encode().unwrap()).unwrap();
@@ -4082,8 +4942,16 @@ url = "git://example.com/repo.git"
         bad_entries.insert(
             "image.erofs".to_string(),
             layr_objects::TreeEntry {
-                name: "image.erofs".into(), kind: layr_objects::EntryKind::File, object_id: Some(bad_manifest),
-                git_oid: None, mode: 0o644, size: 19, mtime: 1, mtime_nsec: 0, epoch_mtime: false, symlink_target: None,
+                name: "image.erofs".into(),
+                kind: layr_objects::EntryKind::File,
+                object_id: Some(bad_manifest),
+                git_oid: None,
+                mode: 0o644,
+                size: 19,
+                mtime: 1,
+                mtime_nsec: 0,
+                epoch_mtime: false,
+                symlink_target: None,
             },
         );
         let bad_tree = repo.pool.put_blob(&layr_objects::Tree { entries: bad_entries }.encode().unwrap()).unwrap();
@@ -4137,7 +5005,12 @@ url = "git://example.com/repo.git"
         std::os::unix::fs::symlink(&*real, &*alias).unwrap();
         let repo = Repo::init(&alias, "demo").unwrap();
         repo.line_new("live", None, None).unwrap();
-        repo.db.write(|tx| { tx.execute("UPDATE lines SET mount_kind = 'fuse', is_attached = 1 WHERE name = 'live'", [])?; Ok(()) }).unwrap();
+        repo.db
+            .write(|tx| {
+                tx.execute("UPDATE lines SET mount_kind = 'fuse', is_attached = 1 WHERE name = 'live'", [])?;
+                Ok(())
+            })
+            .unwrap();
         let line = repo.get_line("live").unwrap().unwrap();
         let root = Path::new(&line.path);
         let mirror = repo.registration_path(&line).unwrap();
@@ -4183,12 +5056,23 @@ url = "git://example.com/repo.git"
         let main = std::path::PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
         fs::write(main.join("a.txt"), "one\n").unwrap();
         let base = snap_msg(&repo, "main", "base")[0].oid.clone();
-        let at = |line: &str| repo.db.read(|c| Ok(c.query_row(
-            "SELECT write_activity_at FROM lines WHERE name = ?1", [line], |r| r.get::<_, Option<i64>>(0))?)).unwrap();
-        let record = |line: &str, rec: &LineRecord| repo.db.write(|tx| Repo::record_write_activity_tx(tx, rec, WriteActivity::Recorded(0))).map(|()| at(line)).unwrap();
+        let at = |line: &str| {
+            repo.db
+                .read(|c| {
+                    Ok(c.query_row("SELECT write_activity_at FROM lines WHERE name = ?1", [line], |r| {
+                        r.get::<_, Option<i64>>(0)
+                    })?)
+                })
+                .unwrap()
+        };
+        let record = |line: &str, rec: &LineRecord| {
+            repo.db.write(|tx| Repo::record_write_activity_tx(tx, rec, WriteActivity::Recorded(0))).map(|()| at(line)).unwrap()
+        };
         let cases: [(&str, &dyn Fn(&str, &Path)); 3] = [
             ("note", &|l, _| repo.db.write(|tx| Repo::note_workspace_write_tx(tx, l)).unwrap()),
-            ("stash pop", &|l, _| { repo.stash_pop(l, None).unwrap(); }),
+            ("stash pop", &|l, _| {
+                repo.stash_pop(l, None).unwrap();
+            }),
             ("commit + undo", &|l, dir| {
                 fs::write(dir.join("a.txt"), "three\n").unwrap();
                 snap_msg(&repo, l, "three");
@@ -4203,11 +5087,20 @@ url = "git://example.com/repo.git"
                 repo.stash_push(&name, None).unwrap();
             }
             // An upgraded line: nothing recorded. A scan of its clean files would record `0`.
-            repo.db.write(|tx| { tx.execute("UPDATE lines SET write_activity_at = NULL WHERE name = ?1", [&name])?; Ok(()) }).unwrap();
+            repo.db
+                .write(|tx| {
+                    tx.execute("UPDATE lines SET write_activity_at = NULL WHERE name = ?1", [&name])?;
+                    Ok(())
+                })
+                .unwrap();
             let stale = repo.get_line(&name).unwrap().unwrap();
             op(&name, &dir);
             let fresh = repo.get_line(&name).unwrap().unwrap();
-            assert_eq!((fresh.layer_heads == stale.layer_heads, fresh.write_activity), (true, WriteActivity::Unrecorded), "{case}");
+            assert_eq!(
+                (fresh.layer_heads == stale.layer_heads, fresh.write_activity),
+                (true, WriteActivity::Unrecorded),
+                "{case}"
+            );
             assert_eq!(record(&name, &stale), None, "{case}: a scan from before must not record");
             assert_eq!(record(&name, &fresh), Some(0), "{case}: a scan from after records");
         }
@@ -4272,7 +5165,11 @@ url = "git://example.com/repo.git"
         fs::write(ext.join("README.md"), "clean upstream\n").unwrap();
         assert!(crate::git::clean_git_cmd().current_dir(&ext).args(["commit", "-am", "clean"]).status().unwrap().success());
         assert!(crate::git::clean_git_cmd().current_dir(&ext).args(["push", "origin", "main"]).status().unwrap().success());
-        let clean_tip = String::from_utf8(crate::git::clean_git_cmd().current_dir(&ext).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap().trim().to_string();
+        let clean_tip =
+            String::from_utf8(crate::git::clean_git_cmd().current_dir(&ext).args(["rev-parse", "HEAD"]).output().unwrap().stdout)
+                .unwrap()
+                .trim()
+                .to_string();
 
         repo.fetch_only_from_git_remote_stats("origin", &url, "main").unwrap();
         assert_eq!(repo.get_ref("main", "refs/remotes/origin/main").unwrap().unwrap().target_oid, clean_tip);
@@ -4286,7 +5183,10 @@ url = "git://example.com/repo.git"
         assert!(crate::git::clean_git_cmd().current_dir(&ext).args(["push", "origin", "main"]).status().unwrap().success());
 
         let pull_err = repo.fetch_from_git_remote_stats(Some("origin"), &url, "main").unwrap_err().to_string();
-        assert!(pull_err.contains("secrets/evil.txt") || pull_err.contains("encrypted layer"), "pull must reject private path: {pull_err}");
+        assert!(
+            pull_err.contains("secrets/evil.txt") || pull_err.contains("encrypted layer"),
+            "pull must reject private path: {pull_err}"
+        );
         assert_eq!(repo.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid, base_oid);
 
         // Pulling from a remote that is BEHIND local main (e.g. local main committed a private layer
@@ -4319,23 +5219,25 @@ url = "git://example.com/repo.git"
 
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
         std::thread::scope(|s| {
-            let handles: Vec<_> = (1..=4).map(|i| {
-                let b = barrier.clone();
-                let r = &repo;
-                s.spawn(move || {
-                    let src = format!("w{i}");
-                    b.wait();
-                    for _ in 0..16 {
-                        let res = r.prepare_merge_candidate("integ", &src).and_then(|prep| r.finish_prepared_merge(prep));
-                        match res {
-                            Ok(_) => return Ok(()),
-                            Err(e) if e.is::<crate::repo::MergeTargetChanged>() => continue,
-                            Err(e) => return Err(format!("{e:#}")),
+            let handles: Vec<_> = (1..=4)
+                .map(|i| {
+                    let b = barrier.clone();
+                    let r = &repo;
+                    s.spawn(move || {
+                        let src = format!("w{i}");
+                        b.wait();
+                        for _ in 0..16 {
+                            let res = r.prepare_merge_candidate("integ", &src).and_then(|prep| r.finish_prepared_merge(prep));
+                            match res {
+                                Ok(_) => return Ok(()),
+                                Err(e) if e.is::<crate::repo::MergeTargetChanged>() => continue,
+                                Err(e) => return Err(format!("{e:#}")),
+                            }
                         }
-                    }
-                    Err("exceeded retry bound".into())
+                        Err("exceeded retry bound".into())
+                    })
                 })
-            }).collect();
+                .collect();
             for h in handles {
                 let res = h.join().unwrap();
                 assert!(res.is_ok(), "concurrent land must retry MergeTargetChanged, never drift: {res:?}");
@@ -4345,7 +5247,10 @@ url = "git://example.com/repo.git"
         let integ = repo.get_line("integ").unwrap().unwrap();
         repo.check_line_git_head_synced(&integ).unwrap();
         for i in 1..=4 {
-            assert_eq!(fs::read_to_string(std::path::PathBuf::from(&integ.path).join(format!("f{i}.txt"))).unwrap(), format!("v{i}\n"));
+            assert_eq!(
+                fs::read_to_string(std::path::PathBuf::from(&integ.path).join(format!("f{i}.txt"))).unwrap(),
+                format!("v{i}\n")
+            );
         }
     }
 }

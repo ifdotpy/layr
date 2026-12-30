@@ -12,20 +12,25 @@ fn available(bin: &str) -> bool {
 
 /// Whether the main line keeps `ctime` across commands, so a manual save can continue the
 /// history of its restored graph.
-fn durable(fx: &RepoFixture) -> bool { layr_objects::fsutil::path_has_trusted_ctime(&fx.main) }
+fn durable(fx: &RepoFixture) -> bool {
+    layr_objects::fsutil::path_has_trusted_ctime(&fx.main)
+}
 
 /// Cargo checks a program edited to print B after a build of A. The graph is published for B with
 /// the edited source. A fork at B checks nothing again, and its build prints B.
 #[test]
 fn a_check_after_an_edit_stays_warm_and_a_build_takes_the_edit() -> Result<()> {
-    if !available("cargo") { return Ok(()); }
+    if !available("cargo") {
+        return Ok(());
+    }
     let fx = RepoFixture::init("replay-cargo", "replay");
     fs::write(fx.main.join("layr.toml"), "[caches.target]\npath = \"target\"\nadapter = \"cargo\"\n")?;
     fs::write(fx.main.join("Cargo.toml"), "[package]\nname = \"tiny\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")?;
     fs::create_dir(fx.main.join("src"))?;
     let print = |text: &str| fs::write(fx.main.join("src/main.rs"), format!("fn main() {{ println!(\"{text}\"); }}\n"));
     print("A")?;
-    let cargo = |line: &std::path::Path, args: &[&str]| fx.sb.cmd("cargo", Some(line), [args, &["--offline"]].concat()).ok().unwrap();
+    let cargo =
+        |line: &std::path::Path, args: &[&str]| fx.sb.cmd("cargo", Some(line), [args, &["--offline"]].concat()).ok().unwrap();
     cargo(&fx.main, &["generate-lockfile"]);
     fx.layr(&fx.main, ["snap", "-m", "A"]).ok()?;
     fx.layr(&fx.main, ["cache", "warm", "target"]).ok()?;
@@ -56,7 +61,9 @@ fn a_check_after_an_edit_stays_warm_and_a_build_takes_the_edit() -> Result<()> {
 /// input to A rebuilds both from the graph saved at B.
 #[test]
 fn a_partial_ninja_build_keeps_its_order_and_a_reverted_input_rebuilds() -> Result<()> {
-    if !available("ninja") { return Ok(()); }
+    if !available("ninja") {
+        return Ok(());
+    }
     let fx = RepoFixture::init("replay-ninja", "replay");
     fs::write(fx.main.join("layr.toml"), "[caches.graph]\npath = \"out\"\nadapter = \"gn\"\n")?;
     let ninja = |line: &std::path::Path, targets: &[&str]| {
@@ -69,15 +76,20 @@ fn a_partial_ninja_build_keeps_its_order_and_a_reverted_input_rebuilds() -> Resu
     fx.layr(&fx.main, ["snap", "-m", "A"]).ok()?;
     fx.layr(&fx.main, ["cache", "warm", "graph"]).ok()?;
     fs::create_dir_all(fx.main.join("out"))?;
-    fs::write(fx.main.join("out/build.ninja"), "rule gen\n  command = cmp -s $in $out || cp $in $out\n  restat = 1\n\
-        rule consume\n  command = cp $in $out\nbuild gen: gen ../input\nbuild result: consume gen\n")?;
+    fs::write(
+        fx.main.join("out/build.ninja"),
+        "rule gen\n  command = cmp -s $in $out || cp $in $out\n  restat = 1\n\
+        rule consume\n  command = cp $in $out\nbuild gen: gen ../input\nbuild result: consume gen\n",
+    )?;
     ninja(&fx.main, &[]);
     fx.layr(&fx.main, ["cache", "save", "graph"]).ok()?;
     input("B")?;
     fx.layr(&fx.main, ["snap", "-m", "B"]).ok()?;
     ninja(&fx.main, &["gen"]);
     let save = fx.layr(&fx.main, ["cache", "save", "graph"]).ok()?;
-    if !durable(&fx) { return Ok(()); }
+    if !durable(&fx) {
+        return Ok(());
+    }
     assert!(save.stdout.contains("Saved"), "{}", save.stdout);
     fs::remove_dir_all(fx.main.join("out"))?;
     fx.layr(&fx.main, ["fork", "next", "--mount", "graph"]).ok()?;
@@ -98,7 +110,9 @@ fn a_partial_ninja_build_keeps_its_order_and_a_reverted_input_rebuilds() -> Resu
 /// Caches restore in name order, so each order gets its own names.
 #[test]
 fn two_graphs_keep_partial_obligations_in_either_restore_order() -> Result<()> {
-    if !available("ninja") { return Ok(()); }
+    if !available("ninja") {
+        return Ok(());
+    }
     for (anc, part) in [("a_anc", "z_part"), ("z_anc", "a_part")] {
         two_graphs_in_order(anc, part)?;
     }
@@ -107,7 +121,9 @@ fn two_graphs_keep_partial_obligations_in_either_restore_order() -> Result<()> {
 
 fn two_graphs_in_order(anc: &str, part: &str) -> Result<()> {
     let fx = RepoFixture::init(&format!("replay-order-{anc}"), "replay");
-    if !durable(&fx) { return Ok(()); }
+    if !durable(&fx) {
+        return Ok(());
+    }
     fs::write(
         fx.main.join("layr.toml"),
         format!("[caches.{anc}]\npath = \"out/anc\"\nadapter = \"gn\"\n[caches.{part}]\npath = \"out/part\"\nadapter = \"gn\"\n"),

@@ -1,12 +1,8 @@
 use super::*;
-use layr_objects::{git_hash, GitObjKind};
+use layr_objects::{GitObjKind, git_hash};
 
 fn tmp_ws(tag: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!(
-        "layr-mtime-{tag}-{}-{}",
-        std::process::id(),
-        rand::random::<u32>()
-    ));
+    let p = std::env::temp_dir().join(format!("layr-mtime-{tag}-{}-{}", std::process::id(), rand::random::<u32>()));
     let _ = fs::remove_dir_all(&p);
     fs::create_dir_all(&p).unwrap();
     p
@@ -14,7 +10,9 @@ fn tmp_ws(tag: &str) -> PathBuf {
 
 fn tracked(root: &Path, rel: &str, bytes: &[u8]) -> (String, GitOid) {
     let p = root.join(rel);
-    if let Some(parent) = p.parent() { fs::create_dir_all(parent).unwrap(); }
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
     fs::write(&p, bytes).unwrap();
     (rel.to_owned(), git_hash(GitObjKind::Blob, bytes))
 }
@@ -133,7 +131,9 @@ fn external_directory_output_and_loop_links_fail_closed() {
         std::os::unix::fs::symlink(target, root.join(name)).unwrap();
         check_unbumpable(vec![real_src.clone()], &[name], name);
         // `src.rs` was not bumped (it was clamped to baseline-1 as unchanged clean source, never >= baseline+2).
-        assert!(root.join(&real_src.0).metadata().unwrap().modified().unwrap() < UNIX_EPOCH + Duration::from_secs(baseline as u64));
+        assert!(
+            root.join(&real_src.0).metadata().unwrap().modified().unwrap() < UNIX_EPOCH + Duration::from_secs(baseline as u64)
+        );
     }
 
     let _ = fs::remove_dir_all(&root);
@@ -157,7 +157,9 @@ fn unix_literal_backslash_target_is_not_normalized_to_slash() {
     changed.insert("link".to_owned());
     assert!(plan(&root, baseline, vec![literal.clone(), nested.clone()], changed).is_empty());
     // `a\b` must be bumped, while `a/b`, already older than the outputs, keeps its time.
-    assert!(root.join(&literal.0).metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64));
+    assert!(
+        root.join(&literal.0).metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64)
+    );
     assert_eq!(root.join(&nested.0).metadata().unwrap().modified().unwrap(), old);
     let _ = fs::remove_dir_all(&root);
 }
@@ -220,10 +222,7 @@ fn summarize_warnings_enforces_byte_cap_and_exact_omitted_count() {
     ];
     let s2 = summarize_warnings(&cargo_cats).unwrap();
     assert!(s2.len() <= MAX_WARNING_SUMMARY_BYTES, "len={}", s2.len());
-    assert!(
-        s2.contains("corrupted Cargo dep-info") && s2.contains("unbumpable input 'shared/active.txt'"),
-        "{s2}"
-    );
+    assert!(s2.contains("corrupted Cargo dep-info") && s2.contains("unbumpable input 'shared/active.txt'"), "{s2}");
 
     // Huge warning count must stay <= 512 bytes and report exact omitted count.
     let many: Vec<String> = (0..1_000_000).map(|i| format!("unit-{i:07} invalidated")).collect();
@@ -242,14 +241,21 @@ fn only_changed_directory_entries_bump_their_directory() {
     let root = tmp_ws("membership");
     let baseline = layr_core::now_unix() - 60;
     let old = UNIX_EPOCH + Duration::from_secs((baseline - 10) as u64);
-    let head: Vec<_> = ["src/a", "src/b", "keep/k", "new/sub/x", "moved/r"].iter().map(|p| tracked(&root, p, p.as_bytes())).collect();
+    let head: Vec<_> =
+        ["src/a", "src/b", "keep/k", "new/sub/x", "moved/r"].iter().map(|p| tracked(&root, p, p.as_bytes())).collect();
     let listing = |files: &[(String, GitOid)]| files.iter().map(|(p, oid)| (p.clone(), (*oid, false))).collect::<Listing>();
     let mut warm = listing(&head);
     warm.insert("src/a".into(), (git_hash(GitObjKind::Blob, b"before"), false));
-    for p in ["new/sub/x", "moved/r"] { warm.remove(p); }
-    for p in ["gone/g", "old/r"] { warm.insert(p.into(), (git_hash(GitObjKind::Blob, p.as_bytes()), false)); }
+    for p in ["new/sub/x", "moved/r"] {
+        warm.remove(p);
+    }
+    for p in ["gone/g", "old/r"] {
+        warm.insert(p.into(), (git_hash(GitObjKind::Blob, p.as_bytes()), false));
+    }
     let dirs = ["", "src", "keep", "new", "new/sub", "moved"];
-    for d in dirs { fs::File::open(root.join(d)).unwrap().set_modified(old).unwrap(); }
+    for d in dirs {
+        fs::File::open(root.join(d)).unwrap().set_modified(old).unwrap();
+    }
     let mut batch = RestoreBatch { head: Some("h".into()), ..Default::default() };
     batch.listings.insert("h".into(), listing(&head));
     batch.listings.insert("w".into(), warm);
@@ -275,7 +281,12 @@ fn unpacked_tree_of_a_saved_row_survives_eviction_cleanup() {
     let unpacked = ensure_unpacked_tree(&repo, &rec.tree_id).unwrap();
     assert!(!remove_unpacked_if_unused(&repo, &tree).unwrap());
     assert!(unpacked.is_dir());
-    repo.db.write(|tx| { tx.execute("DELETE FROM cache_entries", [])?; Ok(()) }).unwrap();
+    repo.db
+        .write(|tx| {
+            tx.execute("DELETE FROM cache_entries", [])?;
+            Ok(())
+        })
+        .unwrap();
     assert!(remove_unpacked_if_unused(&repo, &tree).unwrap());
     let left: Vec<_> = fs::read_dir(unpacked.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert!(!unpacked.exists() && left.is_empty(), "{left:?}");
@@ -313,7 +324,9 @@ fn two_partial_exact_graphs_share_final_replay_time() {
                 (CacheDecl { path: path.into(), adapter: "ninja".into(), history: None, limit_gb: None }, m, rep)
             };
             let mut pair = [make(&d1, "g1", p1), make(&d2, "g2", p2)];
-            if rev { pair.reverse(); }
+            if rev {
+                pair.reverse();
+            }
             let mut batch = RestoreBatch { head: Some("head".into()), ..Default::default() };
             batch.listings.insert("head".into(), listing);
             if protected {
@@ -368,7 +381,9 @@ fn restore_finish_verifies_regular_file_type_and_mixed_bump_replay_readback() {
             (CacheDecl { path: path.into(), adapter: "ninja".into(), history: None, limit_gb: None }, m, rep)
         };
         let mut pair = [make(&d1, "g1", p_stamp), make(&d2, "g2", (now - 5, 222_000_000))];
-        if rev { pair.reverse(); }
+        if rev {
+            pair.reverse();
+        }
         let mut batch = RestoreBatch { head: Some("head".into()), ..Default::default() };
         batch.listings.insert("head".into(), listing);
         for (decl, meta, rep) in &mut pair {
@@ -381,7 +396,16 @@ fn restore_finish_verifies_regular_file_type_and_mixed_bump_replay_readback() {
         let mut reports = [pair[0].2.clone(), pair[1].2.clone()];
         batch.finish(&root, &mut reports).unwrap();
         let settled = reports[0].origin.as_ref().and_then(|o| o.settled_at);
-        let captured = crate::inputs::capture_obligations(&root, &batch.listings["head"], &crate::inputs::InputFloor::uniform((baseline, 0)), settled, None, false, 100).unwrap();
+        let captured = crate::inputs::capture_obligations(
+            &root,
+            &batch.listings["head"],
+            &crate::inputs::InputFloor::uniform((baseline, 0)),
+            settled,
+            None,
+            false,
+            100,
+        )
+        .unwrap();
         assert_eq!(captured.get("input"), Some(&(0, 0)), "rev={rev}");
         let _ = fs::remove_dir_all(&root);
     }
@@ -413,10 +437,22 @@ fn restore_finish_verifies_regular_file_type_and_mixed_bump_replay_readback() {
                 rep
             };
             let mut items = [
-                (CacheDecl { path: "anc".into(), adapter: "ninja".into(), history: None, limit_gb: None }, "old", m_anc, mk_rep(&d_anc, "anc", false)),
-                (CacheDecl { path: "par".into(), adapter: "ninja".into(), history: None, limit_gb: None }, "head", m_par, mk_rep(&d_par, "par", true)),
+                (
+                    CacheDecl { path: "anc".into(), adapter: "ninja".into(), history: None, limit_gb: None },
+                    "old",
+                    m_anc,
+                    mk_rep(&d_anc, "anc", false),
+                ),
+                (
+                    CacheDecl { path: "par".into(), adapter: "ninja".into(), history: None, limit_gb: None },
+                    "head",
+                    m_par,
+                    mk_rep(&d_par, "par", true),
+                ),
             ];
-            if rev { items.reverse(); }
+            if rev {
+                items.reverse();
+            }
             let mut batch = RestoreBatch { head: Some("head".into()), ..Default::default() };
             batch.listings.insert("head".into(), head_listing);
             batch.listings.insert("old".into(), old_listing);
@@ -442,7 +478,16 @@ fn restore_finish_verifies_regular_file_type_and_mixed_bump_replay_readback() {
             batch.finish(&root, &mut reports).unwrap();
             let on_disk = stamp_of(fs::metadata(root.join("input")).unwrap().modified().unwrap());
             let settled = reports[0].origin.as_ref().and_then(|o| o.settled_at);
-            let captured = crate::inputs::capture_obligations(&root, &batch.listings["head"], &crate::inputs::InputFloor::uniform((baseline, 0)), settled, None, false, 100).unwrap();
+            let captured = crate::inputs::capture_obligations(
+                &root,
+                &batch.listings["head"],
+                &crate::inputs::InputFloor::uniform((baseline, 0)),
+                settled,
+                None,
+                false,
+                100,
+            )
+            .unwrap();
             assert_eq!(captured.get("input"), Some(&on_disk), "mode={mode} rev={rev}");
             let _ = fs::remove_dir_all(&root);
         }
@@ -529,7 +574,10 @@ fn multi_cache_restore_preserves_dir_mtimes_and_rejects_future_outputs() {
 
     assert!(r1.exact_hit && !r1.cold_fallback && r1.diagnostic.is_none(), "cargo restore failed: {r1:?}");
     assert!(r2.exact_hit && !r2.cold_fallback && r2.diagnostic.is_none(), "cargo_osr restore failed: {r2:?}");
-    assert!(!r2.native_dir.join("debug/build/pkg-0123456789abcdef/out/CMakeCache.txt").exists(), "stale CMakeCache.txt should be removed");
+    assert!(
+        !r2.native_dir.join("debug/build/pkg-0123456789abcdef/out/CMakeCache.txt").exists(),
+        "stale CMakeCache.txt should be removed"
+    );
     assert_eq!(fs::metadata(r2.native_dir.join("debug")).unwrap().modified().unwrap(), past, "debug dir mtime must be preserved");
     assert!(fs::metadata(forked_root.join("src")).unwrap().modified().unwrap() < past, "clean workspace subdir must be lowered");
 
@@ -547,7 +595,8 @@ fn multi_cache_restore_preserves_dir_mtimes_and_rejects_future_outputs() {
     let mut fut_batch = RestoreBatch::for_snapshot(&fut_line);
     let fut_rep = CacheManager::restore_for_batch(&repo, &fut_line, "cargo_osr", &d2, &[], &mut fut_batch).unwrap();
     assert!(
-        !fut_rep.warm_hit && fut_rep.cold_fallback
+        !fut_rep.warm_hit
+            && fut_rep.cold_fallback
             && fut_rep.diagnostic.as_deref().is_some_and(|d| d.contains("ahead of the local clock")),
         "future-dated cached output must fail closed: {fut_rep:?}"
     );
@@ -586,11 +635,8 @@ fn set_dir_mtime_maps_symlinked_ancestor_invalid_input_to_ok_without_aborting_re
     rep.warm_hit = true;
     rep.exact_hit = true;
     rep.platform = Some(platform);
-    let mut batch = RestoreBatch {
-        head: Some("head".into()),
-        clean_dirs: Some(vec![("anc/sub".into(), expected)]),
-        ..Default::default()
-    };
+    let mut batch =
+        RestoreBatch { head: Some("head".into()), clean_dirs: Some(vec![("anc/sub".into(), expected)]), ..Default::default() };
     batch.restored_graph("head", now - 59, Some(now - 59));
     batch.stamps.push((cache_dir.clone(), meta));
     let mut reports = [rep];

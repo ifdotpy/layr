@@ -1,13 +1,20 @@
 //! Shared refs, local indexes and durable native Git roots.
 // # ci: macos overlayfs
-use crate::support::{assert_ok, layr_bin, layr_err, layr_ok, sandbox, Sandbox};
+use crate::support::{Sandbox, assert_ok, layr_bin, layr_err, layr_ok, sandbox};
 use layr_core::{Repo, resolve_line_git_dir};
-use std::{fs, path::{Path, PathBuf}, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 pub(super) fn git(root: &Path, args: &[&str]) -> String {
-    let output = Command::new("git").current_dir(root)
+    let output = Command::new("git")
+        .current_dir(root)
         .args(["-c", "user.name=Test", "-c", "user.email=t@example.com", "-c", "gc.auto=0", "-c", "maintenance.auto=0"])
-        .args(args).output().unwrap();
+        .args(args)
+        .output()
+        .unwrap();
     assert_ok(&output, &args.join(" ")).trim().to_owned()
 }
 
@@ -132,7 +139,7 @@ fn close_is_local_and_respects_checkout_ownership_and_ref_locks() -> anyhow::Res
     git(&r, &["symbolic-ref", "HEAD", "refs/heads/other"]);
     layr_ok(sb.home(), Some(&main), &close);
     assert!(!c.exists());
-    assert!(!Command::new("git").current_dir(&main).args(["show-ref","--verify","--quiet",branch]).status()?.success());
+    assert!(!Command::new("git").current_dir(&main).args(["show-ref", "--verify", "--quiet", branch]).status()?.success());
     assert_eq!(git(&r, &["rev-parse", "HEAD"]), other);
     assert!(git(&main, &["stash", "list"]).contains("stash@{0}"));
     layr_err(sb.home(), Some(&main), &["close", "other"]);
@@ -180,25 +187,33 @@ fn git_process_count_is_independent_of_siblings() -> anyhow::Result<()> {
     let original = std::env::var("PATH")?;
     let run = |root: &Path, args: &[&str]| {
         fs::write(&calls, "").unwrap();
-        let out = Command::new(layr_bin()).current_dir(root).env("LAYR_HOME", sb.home())
-            .env("CALLS", &calls).env("ORIGINAL_PATH", &original).env("PATH", format!("{}:{original}", bin.display()))
-            .args(args).output().unwrap();
+        let out = Command::new(layr_bin())
+            .current_dir(root)
+            .env("LAYR_HOME", sb.home())
+            .env("CALLS", &calls)
+            .env("ORIGINAL_PATH", &original)
+            .env("PATH", format!("{}:{original}", bin.display()))
+            .args(args)
+            .output()
+            .unwrap();
         assert_ok(&out, args[0]);
         fs::read_to_string(&calls).unwrap().lines().count()
     };
     let measure = |name: &str| -> anyhow::Result<_> {
         let f = run(&main, &["fork", name]);
         fs::write(main.join("seed"), name)?;
-        let s = run(&main, &["snap","-m",name]);
+        let s = run(&main, &["snap", "-m", name]);
         let dir = main.with_file_name(name);
         fs::write(dir.join(name), "feature")?;
-        run(&dir, &["snap","-m","feature"]);
+        run(&dir, &["snap", "-m", "feature"]);
         let l = run(&dir, &["land"]);
         let c = run(&main, &["close", name]);
-        Ok([f,s,l,c])
+        Ok([f, s, l, c])
     };
     let small = measure("small")?;
-    for i in 0..32 { repo.line_new(&format!("sibling{i}"), None, None)?; }
+    for i in 0..32 {
+        repo.line_new(&format!("sibling{i}"), None, None)?;
+    }
     let large = measure("large")?;
     assert!(small.iter().all(|n| *n > 0));
     assert_eq!(small, large);
@@ -332,17 +347,26 @@ fn force_close_preserves_native_tip_and_handles_missing_metadata() -> anyhow::Re
         let work = PathBuf::from(repo.line_new(name, None, None)?.path);
         let branch = format!("refs/heads/{name}");
         match name {
-            "native" => { git(&work, &["commit", "--allow-empty", "-m", "native"]); }
-            "deleted" => { git(&work, &["update-ref", "-d", &branch]); }
+            "native" => {
+                git(&work, &["commit", "--allow-empty", "-m", "native"]);
+            }
+            "deleted" => {
+                git(&work, &["update-ref", "-d", &branch]);
+            }
             "missing" => fs::remove_dir_all(resolve_line_git_dir(&work)?)?,
-            _ => { git(&work, &["switch", "--detach"]); }
+            _ => {
+                git(&work, &["switch", "--detach"]);
+            }
         }
         let native = (name == "native").then(|| git(&work, &["rev-parse", "HEAD"]));
         layr_err(sb.home(), Some(&main), &["close", name]);
         layr_ok(sb.home(), Some(&main), &["close", "--force", name]);
         assert!(repo.get_line(name)?.is_none());
-        if let Some(oid) = native { assert_eq!(git(&main, &["rev-parse", &branch]), oid); }
-        else { repo.line_new(name, None, None)?; }
+        if let Some(oid) = native {
+            assert_eq!(git(&main, &["rev-parse", &branch]), oid);
+        } else {
+            repo.line_new(name, None, None)?;
+        }
     }
     Ok(())
 }
@@ -431,7 +455,9 @@ fn inherited_excludes_refresh_and_revert_on_clean() -> anyhow::Result<()> {
         let text = fs::read_to_string(dg.join("info/exclude"))?;
         assert_eq!(text.lines().filter(|l| *l == rule).count(), 1);
         assert_eq!(text.matches("/target").count(), 1);
-        if rule == "two" { assert!(!text.contains("one")); }
+        if rule == "two" {
+            assert!(!text.contains("one"));
+        }
     }
     sync(&[])?;
     assert_eq!(git(&main, &["config", "--get", "core.excludesFile"]), "rules");
@@ -478,9 +504,13 @@ fn undo_interrupted_snap(packed: bool) -> anyhow::Result<()> {
         // Lock the common HEAD too so publication always fails after read-tree.
         fs::write(&packed_lock, "busy")?;
         repo.common_git().join("HEAD.lock")
-    } else { resolve_line_git_dir(&main)?.join("index.lock") };
+    } else {
+        resolve_line_git_dir(&main)?.join("index.lock")
+    };
     interrupted_snap(&sb, &repo, &main, &lock)?;
-    if packed { fs::remove_file(packed_lock)?; }
+    if packed {
+        fs::remove_file(packed_lock)?;
+    }
     assert_eq!(git(&main, &["show", ":seed"]), if packed { "snapped" } else { "base" });
     layr_ok(sb.home(), Some(&main), &["undo"]);
     assert_eq!(fs::read_to_string(main.join("seed"))?, "base");

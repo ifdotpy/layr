@@ -1,6 +1,9 @@
 //! A comparison is two frozen *contents* at one HEAD. A probe must never
 //! reconstruct either side from the (possibly edited) working directory.
-use crate::{Repo, repo::{Entries, WorkTree}};
+use crate::{
+    Repo,
+    repo::{Entries, WorkTree},
+};
 use anyhow::{Context, Result, bail};
 use layr_objects::GitOid;
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,7 +56,9 @@ impl<'r> RunDelta<'r> {
             }
         }
         let paths = changes(&before, &after);
-        if !at_head { base.dirty_paths = changes(&head, &before); }
+        if !at_head {
+            base.dirty_paths = changes(&head, &before);
+        }
         let local_config = serde_json::to_vec(&repo.load_project_local_config()?)?;
         Ok(Self { repo, base, work, head, before, after, paths, local_config, runs: OnceLock::new() })
     }
@@ -186,8 +191,12 @@ impl<'r> RunDelta<'r> {
             let b = edits.get(p).map_or_else(|| self.before.get(p), Option::as_ref);
             if a != b {
                 dirty.push(p.clone());
-                if let Some(leaf) = a { old.insert(p.clone(), leaf.clone()); }
-                if let Some(leaf) = b { new.insert(p.clone(), leaf.clone()); }
+                if let Some(leaf) = a {
+                    old.insert(p.clone(), leaf.clone());
+                }
+                if let Some(leaf) = b {
+                    new.insert(p.clone(), leaf.clone());
+                }
             }
         }
         let mut tree = self.repo.pin_tree(id, self.work.layer_heads.clone(), dirty)?;

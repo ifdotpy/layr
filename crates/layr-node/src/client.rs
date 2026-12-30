@@ -2,13 +2,13 @@
 //! `layr node unmount`, `layr node freeze`, `layr node status`) to talk to `layr-node-daemon`.
 
 use crate::daemon::{
-    FreezeRequest, FreezeResponse, LeaseQueryRequest, MountLeaseInfo, MountRequest, MountResponse,
-    NodeHealthResponse, UnmountRequest,
+    FreezeRequest, FreezeResponse, LeaseQueryRequest, MountLeaseInfo, MountRequest, MountResponse, NodeHealthResponse,
+    UnmountRequest,
 };
 use crate::engine::{RoLeaseRequest, RoLeaseResponse, RoReleaseRequest};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use layr_objects::fsutil::http1_exchange;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{Serialize, de::DeserializeOwned};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
@@ -17,8 +17,8 @@ pub const DEFAULT_NODE_SOCKET: &str = "/run/layr/api.sock";
 pub const DEFAULT_CACHE_NAME: &str = "target-erofs";
 
 fn unix_http_raw(socket_path: &Path, method: &str, path: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>)> {
-    let mut stream = UnixStream::connect(socket_path)
-        .with_context(|| format!("connect to Layr NodeDaemon at {}", socket_path.display()))?;
+    let mut stream =
+        UnixStream::connect(socket_path).with_context(|| format!("connect to Layr NodeDaemon at {}", socket_path.display()))?;
     stream.set_read_timeout(Some(Duration::from_secs(120)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     Ok(http1_exchange(&mut stream, method, path, None, body.unwrap_or(&[]), false)?)
@@ -39,8 +39,12 @@ fn node_post(socket_path: &Path, path: &str, req: &impl Serialize) -> Result<Vec
     ok_body(path, unix_http_raw(socket_path, "POST", path, Some(&serde_json::to_vec(req)?))?)
 }
 
-pub fn node_health(socket_path: &Path) -> Result<NodeHealthResponse> { node_get(socket_path, "/v1/health") }
-pub fn node_leases(socket_path: &Path) -> Result<Vec<MountLeaseInfo>> { node_get(socket_path, "/v1/leases") }
+pub fn node_health(socket_path: &Path) -> Result<NodeHealthResponse> {
+    node_get(socket_path, "/v1/health")
+}
+pub fn node_leases(socket_path: &Path) -> Result<Vec<MountLeaseInfo>> {
+    node_get(socket_path, "/v1/leases")
+}
 
 pub fn node_mount(socket_path: &Path, req: &MountRequest) -> Result<MountResponse> {
     Ok(serde_json::from_slice(&node_post(socket_path, "/v1/mount", req)?)?)
@@ -57,7 +61,9 @@ pub fn node_freeze(socket_path: &Path, req: &FreezeRequest) -> Result<FreezeResp
 pub fn node_lease_info(socket_path: &Path, req: &LeaseQueryRequest) -> Result<Option<MountLeaseInfo>> {
     let path = "/v1/lease-info";
     let reply = unix_http_raw(socket_path, "POST", path, Some(&serde_json::to_vec(req)?))?;
-    if reply.0 == 404 { return Ok(None); }
+    if reply.0 == 404 {
+        return Ok(None);
+    }
     Ok(Some(serde_json::from_slice(&ok_body(path, reply)?)?))
 }
 

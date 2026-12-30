@@ -1,5 +1,5 @@
-use std::fs;
 use crate::support::{layr_ok, run_layr, tmp_dir};
+use std::fs;
 
 #[test]
 fn e2e_p3_stash_pop_restores_working_tree_without_commit() {
@@ -20,9 +20,7 @@ fn e2e_p3_stash_pop_restores_working_tree_without_commit() {
 
     fs::write(main_dir.join("b.txt"), "committed-b\n").unwrap();
     layr_ok(&home, Some(&main_dir), &["snap", "-m", "update b"]);
-    let head_before = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"])
-        .trim()
-        .to_string();
+    let head_before = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"]).trim().to_string();
 
     // Unrelated dirty edit in `other.txt` must be preserved alongside stash pop
     fs::write(main_dir.join("other.txt"), "keep-me\n").unwrap();
@@ -31,9 +29,7 @@ fn e2e_p3_stash_pop_restores_working_tree_without_commit() {
     assert_eq!(pop_v["has_conflicts"], false);
     assert_eq!(pop_v["commit_oid"].as_str().unwrap(), head_before);
 
-    let head_after = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"])
-        .trim()
-        .to_string();
+    let head_after = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"]).trim().to_string();
     assert_eq!(head_after, head_before, "stash pop must NOT create a commit or move HEAD");
     assert_eq!(fs::read_to_string(main_dir.join("a.txt")).unwrap(), "stashed-a\n");
     assert_eq!(fs::read_to_string(main_dir.join("wip.txt")).unwrap(), "draft\n");
@@ -51,9 +47,7 @@ fn e2e_p3_stash_pop_restores_working_tree_without_commit() {
     layr_ok(&home, Some(&main_dir), &["git", "stash", "push", "-m", "conflict-wip"]);
     fs::write(main_dir.join("a.txt"), "head-side\n").unwrap();
     layr_ok(&home, Some(&main_dir), &["snap", "-m", "head edit a"]);
-    let head_conflict = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"])
-        .trim()
-        .to_string();
+    let head_conflict = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"]).trim().to_string();
 
     // Local dirty edit on the same path must refuse cleanly without mutating disk or dropping stash
     fs::write(main_dir.join("a.txt"), "dirty-local\n").unwrap();
@@ -67,14 +61,16 @@ fn e2e_p3_stash_pop_restores_working_tree_without_commit() {
     let cpop_v: serde_json::Value = serde_json::from_str(&cpop_out).unwrap();
     assert_eq!(cpop_v["has_conflicts"], true);
     assert_eq!(cpop_v["commit_oid"].as_str().unwrap(), head_conflict);
-    let head_after_conflict = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"])
-        .trim()
-        .to_string();
+    let head_after_conflict = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"]).trim().to_string();
     assert_eq!(head_after_conflict, head_conflict, "conflicting stash pop must NOT move HEAD");
     let conflicted_body = fs::read_to_string(main_dir.join("a.txt")).unwrap();
     assert!(conflicted_body.contains("<<<<<<<"), "expected conflict markers in working tree: {conflicted_body}");
     let stashes_kept = layr_ok(&home, Some(&main_dir), &["--json", "git", "stash", "list"]);
-    assert_eq!(serde_json::from_str::<serde_json::Value>(&stashes_kept).unwrap().as_array().unwrap().len(), 1, "conflicting stash must be preserved");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stashes_kept).unwrap().as_array().unwrap().len(),
+        1,
+        "conflicting stash must be preserved"
+    );
 
     // 3. Stashed executable bit (`chmod +x`) survives stash push + pop on clean HEAD.
     #[cfg(unix)]
@@ -89,11 +85,7 @@ fn e2e_p3_stash_pop_restores_working_tree_without_commit() {
         layr_ok(&home, Some(&main_dir), &["git", "stash", "push", "-m", "chmod-x"]);
         assert_eq!(fs::metadata(&script).unwrap().permissions().mode() & 0o111, 0);
         layr_ok(&home, Some(&main_dir), &["git", "stash", "pop"]);
-        assert_ne!(
-            fs::metadata(&script).unwrap().permissions().mode() & 0o111,
-            0,
-            "executable bit must survive stash pop"
-        );
+        assert_ne!(fs::metadata(&script).unwrap().permissions().mode() & 0o111, 0, "executable bit must survive stash pop");
     }
 
     // 4. `--since` rejects naive datetime without timezone instead of silently dropping the time-of-day.
@@ -110,24 +102,17 @@ fn e2e_p3_stash_pop_restores_working_tree_without_commit() {
     let log_v: serde_json::Value = serde_json::from_str(&log_feat).unwrap();
     assert_eq!(log_v[0]["message"].as_str().unwrap(), "feat(r5): title\n\nBody paragraph");
     // Landing `<current-line>` from `<current-line>` must advance `main`, NOT self-merge!
-    let main_before = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"])
-        .trim()
-        .to_string();
+    let main_before = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"]).trim().to_string();
     layr_ok(&home, Some(&feat_dir), &["land", "feat-r5"]);
-    let main_after = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"])
-        .trim()
-        .to_string();
+    let main_after = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"]).trim().to_string();
     assert_ne!(main_before, main_after, "layr land <current-line> must advance main");
     assert!(main_dir.join("r5.txt").exists(), "r5.txt must exist on main after land");
     // Self-land on `main` must fail clearly.
     let self_land = run_layr(&home, Some(&main_dir), &["land", "main"]);
     assert!(!self_land.status.success(), "layr land main from main must be refused");
     // `bisect -- true` must refuse instead of falsely blaming `bad`.
-    let bad_bisect = run_layr(
-        &home,
-        Some(&main_dir),
-        &["run", "--bisect", &format!("{main_before}..{main_after}"), "--", "true"],
-    );
+    let bad_bisect =
+        run_layr(&home, Some(&main_dir), &["run", "--bisect", &format!("{main_before}..{main_after}"), "--", "true"]);
     assert!(!bad_bisect.status.success(), "bisect must fail when bad commit exits 0");
 
     // 6. `snap --amend` reuses HEAD message when `-m` omitted, `diff A..B`, and `log <rev> --path` walks ancestors.

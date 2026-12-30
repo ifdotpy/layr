@@ -70,12 +70,7 @@ impl Backend {
             Self::OverlayFs => Caps(Caps::UPPER_LAYER.0),
             Self::Fuse => Caps(Caps::UPPER_LAYER.0 | Caps::VFS_COUNTERS.0 | Caps::NEEDS_DAEMON.0),
             Self::Apfs => Caps(Caps::REFLINK.0 | Caps::SNAPSHOT.0),
-            Self::FsKit => Caps(
-                Caps::REFLINK.0
-                    | Caps::UPPER_LAYER.0
-                    | Caps::VFS_COUNTERS.0
-                    | Caps::NEEDS_DAEMON.0,
-            ),
+            Self::FsKit => Caps(Caps::REFLINK.0 | Caps::UPPER_LAYER.0 | Caps::VFS_COUNTERS.0 | Caps::NEEDS_DAEMON.0),
         }
     }
 
@@ -83,10 +78,7 @@ impl Backend {
     pub fn sandbox_base_dir(self) -> PathBuf {
         let cfg = crate::TestConfig::current();
         match self {
-            Self::OverlayFs => cfg
-                .overlayfs_root
-                .clone()
-                .unwrap_or_else(std::env::temp_dir),
+            Self::OverlayFs => cfg.overlayfs_root.clone().unwrap_or_else(std::env::temp_dir),
             _ => std::env::temp_dir(),
         }
     }
@@ -97,19 +89,10 @@ impl Backend {
         match self {
             Self::Plain => true,
             Self::Btrfs => cfg!(target_os = "linux") && dir_is_btrfs(&std::env::temp_dir()),
-            Self::OverlayFs => {
-                cfg!(target_os = "linux")
-                    && cfg
-                        .overlayfs_root
-                        .as_deref()
-                        .is_some_and(dir_is_writable_dir)
-            }
+            Self::OverlayFs => cfg!(target_os = "linux") && cfg.overlayfs_root.as_deref().is_some_and(dir_is_writable_dir),
             Self::Fuse => cfg!(target_os = "linux") && fuse_is_usable(),
             Self::Apfs => cfg!(target_os = "macos") && dir_is_apfs(&std::env::temp_dir()),
-            Self::FsKit => {
-                cfg!(target_os = "macos")
-                    && Path::new("/System/Library/Frameworks/FSKit.framework").exists()
-            }
+            Self::FsKit => cfg!(target_os = "macos") && Path::new("/System/Library/Frameworks/FSKit.framework").exists(),
         }
     }
 
@@ -121,10 +104,7 @@ impl Backend {
         }
         let cfg = crate::TestConfig::current();
         if cfg.requires_backend(self) {
-            panic!(
-                "backend '{}' is required by strict test configuration but unavailable on this host",
-                self.name()
-            );
+            panic!("backend '{}' is required by strict test configuration but unavailable on this host", self.name());
         }
         eprintln!("skipped (backend '{}' unavailable locally)", self.name());
         false
@@ -135,11 +115,7 @@ fn dir_is_writable_dir(p: &Path) -> bool {
     if !p.is_dir() {
         return false;
     }
-    let probe = p.join(format!(
-        ".layr-probe-{}-{}",
-        std::process::id(),
-        uuid::Uuid::now_v7().simple()
-    ));
+    let probe = p.join(format!(".layr-probe-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
     if OpenOptions::new().write(true).create_new(true).open(&probe).is_ok() {
         let _ = std::fs::remove_file(&probe);
         true
@@ -158,9 +134,7 @@ fn fuse_is_usable() -> bool {
         return false;
     }
     let path_var = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path_var).any(|d| {
-        d.join("fusermount3").is_file() || d.join("fusermount").is_file()
-    })
+    std::env::split_paths(&path_var).any(|d| d.join("fusermount3").is_file() || d.join("fusermount").is_file())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -177,25 +151,41 @@ fn dir_is_btrfs(dir: &Path) -> bool {
     statfs_dir(dir).is_some_and(|s| s.f_type as i64 == layr_objects::fsutil::BTRFS_SUPER_MAGIC)
 }
 #[cfg(not(target_os = "linux"))]
-fn dir_is_btrfs(_dir: &Path) -> bool { false }
+fn dir_is_btrfs(_dir: &Path) -> bool {
+    false
+}
 
 #[cfg(target_os = "macos")]
 fn dir_is_apfs(dir: &Path) -> bool {
     statfs_dir(dir).is_some_and(|s| unsafe { std::ffi::CStr::from_ptr(s.f_fstypename.as_ptr()) }.to_str() == Ok("apfs"))
 }
 #[cfg(not(target_os = "macos"))]
-fn dir_is_apfs(_dir: &Path) -> bool { false }
+fn dir_is_apfs(_dir: &Path) -> bool {
+    false
+}
 
 /// Map a lowercase backend token to `Backend`.
 #[macro_export]
 #[doc(hidden)]
 macro_rules! __backend_variant {
-    (plain) => { $crate::Backend::Plain };
-    (btrfs) => { $crate::Backend::Btrfs };
-    (overlayfs) => { $crate::Backend::OverlayFs };
-    (fuse) => { $crate::Backend::Fuse };
-    (apfs) => { $crate::Backend::Apfs };
-    (fskit) => { $crate::Backend::FsKit };
+    (plain) => {
+        $crate::Backend::Plain
+    };
+    (btrfs) => {
+        $crate::Backend::Btrfs
+    };
+    (overlayfs) => {
+        $crate::Backend::OverlayFs
+    };
+    (fuse) => {
+        $crate::Backend::Fuse
+    };
+    (apfs) => {
+        $crate::Backend::Apfs
+    };
+    (fskit) => {
+        $crate::Backend::FsKit
+    };
 }
 
 /// Generate one snake_case `#[test]` per listed backend without needing a proc-macro crate.

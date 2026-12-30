@@ -330,7 +330,11 @@ pub(crate) fn fuse_attr_from_attr(attr: &crate::FileAttr) -> abi::fuse_attr {
     let (crtime_secs, crtime_nanos) = time_from_system_time(&attr.crtime);
 
     abi::fuse_attr {
-        ino: if attr.st_ino != 0 { attr.st_ino } else { attr.ino.0 },
+        ino: if attr.st_ino != 0 {
+            attr.st_ino
+        } else {
+            attr.ino.0
+        },
         size: attr.size,
         blocks: attr.blocks,
         atime: atime_secs,

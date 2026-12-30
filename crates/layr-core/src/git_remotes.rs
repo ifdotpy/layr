@@ -5,7 +5,7 @@
 //! every machine. Each remote gets a `pushurl` that always fails: a plain `git push` from a line
 //! folder must not send the line's commits past `layr push` and its layer checks.
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -46,9 +46,16 @@ pub fn is_scp_ssh_url(url: &str, allow_alias: bool) -> bool {
         None if allow_alias => (false, url),
         None => return false,
     };
-    let Some((host, path)) = (if let Some(s) = rest.strip_prefix('[') { s.split_once("]:") } else { rest.split_once(':') }) else { return false; };
-    !host.is_empty() && !host.starts_with('-') && !host.contains(['/', '[', ']'])
-        && !path.is_empty() && !path.starts_with(':') && !path.starts_with("//")
+    let Some((host, path)) = (if let Some(s) = rest.strip_prefix('[') { s.split_once("]:") } else { rest.split_once(':') })
+    else {
+        return false;
+    };
+    !host.is_empty()
+        && !host.starts_with('-')
+        && !host.contains(['/', '[', ']'])
+        && !path.is_empty()
+        && !path.starts_with(':')
+        && !path.starts_with("//")
         && (has_user || path.contains('/') || path.ends_with(".git"))
 }
 
@@ -82,13 +89,23 @@ pub fn is_git_http_url(url: &str) -> bool {
 /// depend on the current folder).
 pub fn is_git_remote_url(raw: &str) -> bool {
     let url = raw.trim();
-    if is_git_remote_helper(url) || ["peer://", "layr+http://", "layr://", "s3+file://", "s3://"].iter().any(|p| url.starts_with(p)) {
+    if is_git_remote_helper(url)
+        || ["peer://", "layr+http://", "layr://", "s3+file://", "s3://"].iter().any(|p| url.starts_with(p))
+    {
         return false;
     }
-    if url.starts_with("ssh://") || url.starts_with("file://") || is_git_tcp_url(url) || is_scp_ssh_url(url, true) { return true; }
-    if url.starts_with("http://") || url.starts_with("https://") { return is_git_http_url(url); }
-    if url.contains("://") { return false; }
-    url.starts_with('/') || url.starts_with("./") || url.starts_with("../")
+    if url.starts_with("ssh://") || url.starts_with("file://") || is_git_tcp_url(url) || is_scp_ssh_url(url, true) {
+        return true;
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return is_git_http_url(url);
+    }
+    if url.contains("://") {
+        return false;
+    }
+    url.starts_with('/')
+        || url.starts_with("./")
+        || url.starts_with("../")
         || (!url.starts_with('-') && url.ends_with(".git") && url.split_once(':').is_none_or(|(pre, _)| pre.contains('/')))
 }
 
@@ -118,8 +135,12 @@ fn section_kind(line: &str) -> Option<bool> {
 pub fn without_remotes(text: &str) -> String {
     let (mut out, mut in_remote) = (String::new(), false);
     for line in text.split_inclusive('\n') {
-        if let Some(remote) = section_kind(line) { in_remote = remote; }
-        if !in_remote { out.push_str(line); }
+        if let Some(remote) = section_kind(line) {
+            in_remote = remote;
+        }
+        if !in_remote {
+            out.push_str(line);
+        }
     }
     out
 }
@@ -127,7 +148,9 @@ pub fn without_remotes(text: &str) -> String {
 /// `text` with its `remote` sections replaced by those for `remotes`.
 pub fn with_remotes(text: &str, remotes: &BTreeMap<String, String>) -> String {
     let mut out = without_remotes(text);
-    if !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
     out.push_str(&render_remote_config(remotes));
     out
 }
@@ -141,7 +164,14 @@ fn read_non_symlink(path: &Path, label: &str) -> Result<Option<Vec<u8>>> {
     }
 }
 
-fn write_atomic_replacing(tmp: &Path, path: &Path, data: &[u8], copy_mode: bool, sync: bool, busy_msg: Option<&str>) -> Result<()> {
+fn write_atomic_replacing(
+    tmp: &Path,
+    path: &Path,
+    data: &[u8],
+    copy_mode: bool,
+    sync: bool,
+    busy_msg: Option<&str>,
+) -> Result<()> {
     let mut f = match fs::OpenOptions::new().write(true).create_new(true).open(tmp) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && busy_msg.is_some() => bail!("{}", busy_msg.unwrap()),
@@ -154,11 +184,15 @@ fn write_atomic_replacing(tmp: &Path, path: &Path, data: &[u8], copy_mode: bool,
             f.set_permissions(fs::Permissions::from_mode(fs::metadata(path)?.permissions().mode() & 0o777))?;
         }
         f.write_all(data)?;
-        if sync { f.sync_all()?; }
+        if sync {
+            f.sync_all()?;
+        }
         fs::rename(tmp, path)?;
         Ok(())
     })();
-    if written.is_err() { let _ = fs::remove_file(tmp); }
+    if written.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
     written
 }
 
@@ -167,10 +201,14 @@ fn write_atomic_replacing(tmp: &Path, path: &Path, data: &[u8], copy_mode: bool,
 /// whether the file changed; a missing `config` is left missing.
 pub fn sync_git_config_remotes(dot_git_dir: &Path, remotes: &BTreeMap<String, String>) -> Result<bool> {
     let path = dot_git_dir.join("config");
-    let Some(raw) = read_non_symlink(&path, "Git config")? else { return Ok(false); };
+    let Some(raw) = read_non_symlink(&path, "Git config")? else {
+        return Ok(false);
+    };
     let cur = String::from_utf8(raw).map_err(|e| anyhow::anyhow!("non-UTF-8 Git config '{}': {e}", path.display()))?;
     let want = with_remotes(&cur, remotes);
-    if want == cur { return Ok(false); }
+    if want == cur {
+        return Ok(false);
+    }
     let lock = dot_git_dir.join("config.lock");
     let busy = format!("'{}' exists: another git process writes the config", lock.display());
     write_atomic_replacing(&lock, &path, want.as_bytes(), true, true, Some(&busy)).map(|()| true)
@@ -232,15 +270,27 @@ pub(crate) fn git_global_config_file() -> Option<std::path::PathBuf> {
 
 /// Parse a simple Git INI value without backslash escapes; returns `None` on escapes or unclosed quotes.
 pub(crate) fn strip_git_cfg_val(raw: &str) -> Option<String> {
-    if raw.contains('\\') { return None; }
+    if raw.contains('\\') {
+        return None;
+    }
     let (mut out, mut in_q, mut end_non_ws) = (String::new(), false, 0usize);
     for ch in raw.trim_start().chars() {
-        if ch == '"' { in_q = !in_q; end_non_ws = out.len(); continue; }
-        if !in_q && (ch == '#' || ch == ';') { break; }
+        if ch == '"' {
+            in_q = !in_q;
+            end_non_ws = out.len();
+            continue;
+        }
+        if !in_q && (ch == '#' || ch == ';') {
+            break;
+        }
         out.push(ch);
-        if in_q || !ch.is_ascii_whitespace() { end_non_ws = out.len(); }
+        if in_q || !ch.is_ascii_whitespace() {
+            end_non_ws = out.len();
+        }
     }
-    if in_q { return None; }
+    if in_q {
+        return None;
+    }
     out.truncate(end_non_ws);
     Some(out)
 }
@@ -249,19 +299,32 @@ pub(crate) fn strip_git_cfg_val(raw: &str) -> Option<String> {
 /// line continuations. Invokes `f(section_lower, key_lower, opt_raw_value)` for each entry; returns
 /// `false` on anything complex so callers safely fall back to native `git`.
 pub(crate) fn scan_simple_git_config(raw: &str, mut f: impl FnMut(&str, &str, Option<&str>) -> bool) -> bool {
-    if raw.starts_with('\u{feff}') { return false; }
+    if raw.starts_with('\u{feff}') {
+        return false;
+    }
     let mut sec = String::new();
     for line in raw.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with(['#', ';'])) {
-        if line.ends_with('\\') { return false; }
+        if line.ends_with('\\') {
+            return false;
+        }
         if let Some(rest) = line.strip_prefix('[') {
-            let Some(inner) = rest.strip_suffix(']') else { return false; };
+            let Some(inner) = rest.strip_suffix(']') else {
+                return false;
+            };
             sec = inner.trim().to_ascii_lowercase();
             let head = sec.split(|c: char| c.is_ascii_whitespace() || c == '"' || c == '.').next().unwrap_or("");
-            if matches!(head, "include" | "includeif") { return false; }
+            if matches!(head, "include" | "includeif") {
+                return false;
+            }
             continue;
         }
-        let (k, v) = match line.split_once('=') { Some((k, v)) => (k, Some(v)), None => (line, None) };
-        if !f(&sec, &k.trim().to_ascii_lowercase(), v) { return false; }
+        let (k, v) = match line.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (line, None),
+        };
+        if !f(&sec, &k.trim().to_ascii_lowercase(), v) {
+            return false;
+        }
     }
     true
 }
@@ -273,22 +336,31 @@ fn scan_git_config_paths(paths: &[std::path::PathBuf], mut f: impl FnMut(&str, &
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return false,
         };
-        if !scan_simple_git_config(&raw, &mut f) { return false; }
+        if !scan_simple_git_config(&raw, &mut f) {
+            return false;
+        }
     }
     true
 }
 
 fn scan_effective_git_configs_with(
-    base_configs: &[std::path::PathBuf], common_config: &Path, wt_config: &Path,
+    base_configs: &[std::path::PathBuf],
+    common_config: &Path,
+    wt_config: &Path,
     mut f: impl FnMut(&str, &str, Option<&str>) -> bool,
 ) -> bool {
-    if !scan_git_config_paths(base_configs, &mut f) { return false; }
+    if !scan_git_config_paths(base_configs, &mut f) {
+        return false;
+    }
     let mut wt_enabled = false;
     let common_slice = [common_config.to_path_buf()];
     let ok = scan_git_config_paths(&common_slice, |sec, k, raw_v| {
         if (sec, k) == ("extensions", "worktreeconfig") {
             let v_opt = match raw_v {
-                Some(rv) => match strip_git_cfg_val(rv) { Some(s) => Some(s.to_ascii_lowercase()), None => return false },
+                Some(rv) => match strip_git_cfg_val(rv) {
+                    Some(s) => Some(s.to_ascii_lowercase()),
+                    None => return false,
+                },
                 None => None,
             };
             match v_opt.as_deref() {
@@ -299,7 +371,9 @@ fn scan_effective_git_configs_with(
         }
         f(sec, k, raw_v)
     });
-    if !ok { return false; }
+    if !ok {
+        return false;
+    }
     if wt_enabled {
         let wt_slice = [wt_config.to_path_buf()];
         return scan_git_config_paths(&wt_slice, &mut f);
@@ -320,8 +394,11 @@ fn scan_effective_git_configs(dg: &Path, f: impl FnMut(&str, &str, Option<&str>)
 }
 
 fn inspect_git_index_config_with(
-    base_configs: &[std::path::PathBuf], common_config: &Path, wt_config: &Path,
-    default_global_attrs: Option<&Path>, system_attrs: Option<&Path>,
+    base_configs: &[std::path::PathBuf],
+    common_config: &Path,
+    wt_config: &Path,
+    default_global_attrs: Option<&Path>,
+    system_attrs: Option<&Path>,
 ) -> (bool, bool, bool) {
     let (mut split_enabled, mut custom_expire) = (true, false);
     let (mut attrs_active, mut autocrlf_active, mut eol_active) = (None, false, false);
@@ -334,7 +411,10 @@ fn inspect_git_index_config_with(
             return true;
         }
         let v_opt = match raw_v {
-            Some(rv) => match strip_git_cfg_val(rv) { Some(s) => Some(s.to_ascii_lowercase()), None => return false },
+            Some(rv) => match strip_git_cfg_val(rv) {
+                Some(s) => Some(s.to_ascii_lowercase()),
+                None => return false,
+            },
             None => None,
         };
         match (sec, k, v_opt.as_deref()) {
@@ -381,21 +461,33 @@ pub(crate) fn inspect_git_index_config(dg: &Path) -> (bool, bool, bool) {
     #[cfg(not(unix))]
     let system_attrs: Option<&Path> = None;
     inspect_git_index_config_with(
-        &base, &common.join("config"), &dg.join("config.worktree"),
-        default_global_attrs.as_deref(), system_attrs,
+        &base,
+        &common.join("config"),
+        &dg.join("config.worktree"),
+        default_global_attrs.as_deref(),
+        system_attrs,
     )
 }
 
 /// Pure-Rust check matching `clean_git_in` (which strips `GIT_*`) whether Git config declares any
 /// `core.excludesFile` other than `managed_path`. Returns `false` to fall back to native `git`.
 fn no_external_excludes_configured(dg: &Path, managed_path: &Path) -> bool {
-    if !cfg!(target_os = "linux") { return false; }
-    let Some(managed_s) = managed_path.to_str() else { return false; };
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    let Some(managed_s) = managed_path.to_str() else {
+        return false;
+    };
     let managed_canon = managed_path.canonicalize().ok();
     scan_effective_git_configs(dg, |sec, k, raw_v| {
-        if sec != "core" || k != "excludesfile" { return true; }
-        let Some(val) = raw_v.and_then(strip_git_cfg_val) else { return false; };
-        val == managed_s || (Path::new(&val).is_absolute() && managed_canon.is_some() && Path::new(&val).canonicalize().ok() == managed_canon)
+        if sec != "core" || k != "excludesfile" {
+            return true;
+        }
+        let Some(val) = raw_v.and_then(strip_git_cfg_val) else {
+            return false;
+        };
+        val == managed_s
+            || (Path::new(&val).is_absolute() && managed_canon.is_some() && Path::new(&val).canonicalize().ok() == managed_canon)
     })
 }
 
@@ -403,13 +495,16 @@ fn no_external_excludes_configured(dg: &Path, managed_path: &Path) -> bool {
 /// underneath the managed worktree override. Never inherit our own output.
 pub(crate) fn inherited_excludes(dg: &Path, path: &Path) -> Result<Vec<u8>> {
     let default_ignore = || {
-        std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
-        .or_else(|| {
-            let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
-            #[cfg(windows)]
-            let home = home.or_else(|| std::env::var_os("USERPROFILE"));
-            home.map(|v| Path::new(&v).join(".config"))
-        }).map(|p| p.join("git/ignore"))
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
+                #[cfg(windows)]
+                let home = home.or_else(|| std::env::var_os("USERPROFILE"));
+                home.map(|v| Path::new(&v).join(".config"))
+            })
+            .map(|p| p.join("git/ignore"))
     };
     let source = if no_external_excludes_configured(dg, path) {
         default_ignore()
@@ -419,23 +514,33 @@ pub(crate) fn inherited_excludes(dg: &Path, path: &Path) -> Result<Vec<u8>> {
             bail!("cannot read core.excludesFile: {}", String::from_utf8_lossy(&output.stderr));
         }
         let managed = path.canonicalize().ok();
-        std::str::from_utf8(&output.stdout)?.split_terminator('\0').rev()
-            .map(std::path::PathBuf::from).find(|src| {
-                src != path && !(src.is_absolute() && managed.is_some() && src.canonicalize().ok() == managed)
-            }).or_else(default_ignore)
+        std::str::from_utf8(&output.stdout)?
+            .split_terminator('\0')
+            .rev()
+            .map(std::path::PathBuf::from)
+            .find(|src| src != path && !(src.is_absolute() && managed.is_some() && src.canonicalize().ok() == managed))
+            .or_else(default_ignore)
     };
-    let Some(mut src) = source.filter(|s| !s.as_os_str().is_empty()) else { return Ok(Vec::new()); };
+    let Some(mut src) = source.filter(|s| !s.as_os_str().is_empty()) else {
+        return Ok(Vec::new());
+    };
     if src.is_relative() {
         let back = fs::read_to_string(dg.join("gitdir"))?;
         let root = dg.join(back.trim());
         src = root.parent().ok_or_else(|| anyhow::anyhow!("invalid worktree backlink"))?.join(src);
     }
-    if !src.try_exists()? || src.canonicalize().ok().is_some_and(|p| Some(p) == path.canonicalize().ok()) { return Ok(Vec::new()); }
-    if !src.is_file() { bail!("invalid core.excludesFile {}", src.display()); }
+    if !src.try_exists()? || src.canonicalize().ok().is_some_and(|p| Some(p) == path.canonicalize().ok()) {
+        return Ok(Vec::new());
+    }
+    if !src.is_file() {
+        bail!("invalid core.excludesFile {}", src.display());
+    }
     let rules = fs::read(src)?;
     let mut block = format!("{INHERITED_START}\n").into_bytes();
     block.extend_from_slice(&rules);
-    if !block.ends_with(b"\n") { block.push(b'\n'); }
+    if !block.ends_with(b"\n") {
+        block.push(b'\n');
+    }
     writeln!(block, "{INHERITED_END}")?;
     Ok(block)
 }
@@ -447,23 +552,33 @@ fn configure_excludes(dg: &Path, path: &Path, enable: bool) -> Result<()> {
     if !enable && !wt_cfg.as_ref().is_some_and(|cfg| cfg.windows(key.len()).any(|w| w.eq_ignore_ascii_case(key))) {
         return Ok(());
     }
-    if enable && let Some(raw_bytes) = wt_cfg.as_deref()
+    if enable
+        && let Some(raw_bytes) = wt_cfg.as_deref()
         && let Ok(raw) = std::str::from_utf8(raw_bytes)
         && let Some(want) = path.to_str()
     {
         let mut hits = 0usize;
         let ok = scan_simple_git_config(raw, |sec, k, v| {
-            if sec != "core" || k != "excludesfile" { return true; }
-            if v.and_then(strip_git_cfg_val).as_deref() != Some(want) { return false; }
+            if sec != "core" || k != "excludesfile" {
+                return true;
+            }
+            if v.and_then(strip_git_cfg_val).as_deref() != Some(want) {
+                return false;
+            }
             hits += 1;
             true
         });
-        if ok && hits == 1 { return Ok(()); }
+        if ok && hits == 1 {
+            return Ok(());
+        }
     }
     let mut cmd = crate::git::clean_git_in(dg);
     cmd.args(["config", "--worktree"]);
-    if enable { cmd.args(["--fixed-value", "--replace-all", "core.excludesFile"]).arg(path).arg(path); }
-    else { cmd.args(["--fixed-value", "--unset-all", "core.excludesFile"]).arg(path); }
+    if enable {
+        cmd.args(["--fixed-value", "--replace-all", "core.excludesFile"]).arg(path).arg(path);
+    } else {
+        cmd.args(["--fixed-value", "--unset-all", "core.excludesFile"]).arg(path);
+    }
     let out = cmd.output()?;
     if !out.status.success() && (enable || out.status.code() != Some(5)) {
         bail!("cannot update worktree excludes: {}", String::from_utf8_lossy(&out.stderr));
@@ -474,11 +589,19 @@ fn configure_excludes(dg: &Path, path: &Path, enable: bool) -> Result<()> {
 /// Maintain a managed block in `<dot_git_dir>/info/exclude` for literal workspace cache paths
 /// (directory-only `.gitignore` rules like `/target/` do not ignore managed symlinks).
 pub fn sync_git_info_exclude<S: AsRef<str>>(dot_git_dir: &Path, paths: &[S]) -> Result<()> {
-    let Ok(dm) = fs::symlink_metadata(dot_git_dir) else { return Ok(()); };
-    if dm.file_type().is_symlink() { bail!("refusing to write through symlinked Git dir '{}'", dot_git_dir.display()); }
-    if !dm.is_dir() { return Ok(()); }
+    let Ok(dm) = fs::symlink_metadata(dot_git_dir) else {
+        return Ok(());
+    };
+    if dm.file_type().is_symlink() {
+        bail!("refusing to write through symlinked Git dir '{}'", dot_git_dir.display());
+    }
+    if !dm.is_dir() {
+        return Ok(());
+    }
     let info = dot_git_dir.join("info");
-    if fs::symlink_metadata(&info).is_ok_and(|m| m.file_type().is_symlink()) { bail!("refusing to write through symlinked Git info dir '{}'", info.display()); }
+    if fs::symlink_metadata(&info).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("refusing to write through symlinked Git info dir '{}'", info.display());
+    }
     let path = info.join("exclude");
     let linked = dot_git_dir.join("commondir").try_exists()?;
     let (cur, existed) = match read_non_symlink(&path, "Git exclude")? {
@@ -490,16 +613,32 @@ pub fn sync_git_info_exclude<S: AsRef<str>>(dot_git_dir: &Path, paths: &[S]) -> 
     for line in cur.split_inclusive(|&b| b == b'\n') {
         let trimmed = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n")).unwrap_or(line);
         if let Some(marker) = end {
-            if trimmed == marker { end = None; }
-        } else if trimmed == EXCLUDE_START.as_bytes() { end = Some(EXCLUDE_END.as_bytes()); }
-        else if linked && trimmed == INHERITED_START.as_bytes() { end = Some(INHERITED_END.as_bytes()); }
-        else { user.extend_from_slice(line); }
+            if trimmed == marker {
+                end = None;
+            }
+        } else if trimmed == EXCLUDE_START.as_bytes() {
+            end = Some(EXCLUDE_END.as_bytes());
+        } else if linked && trimmed == INHERITED_START.as_bytes() {
+            end = Some(INHERITED_END.as_bytes());
+        } else {
+            user.extend_from_slice(line);
+        }
     }
-    if end.is_some() { bail!("unterminated exclude block in {}", path.display()); }
-    let entries: std::collections::BTreeSet<String> = paths.iter().filter_map(|raw| {
-        let p = raw.as_ref().trim_matches('/').trim_start_matches("./").trim_matches('/');
-        (!p.is_empty() && p != "." && !p.contains(['\n', '\r'])).then(|| format!("/{}\n", p.replace('\\', "\\\\").replace('*', "\\*").replace('?', "\\?").replace('[', "\\[").replace(' ', "\\ ")))
-    }).collect();
+    if end.is_some() {
+        bail!("unterminated exclude block in {}", path.display());
+    }
+    let entries: std::collections::BTreeSet<String> = paths
+        .iter()
+        .filter_map(|raw| {
+            let p = raw.as_ref().trim_matches('/').trim_start_matches("./").trim_matches('/');
+            (!p.is_empty() && p != "." && !p.contains(['\n', '\r'])).then(|| {
+                format!(
+                    "/{}\n",
+                    p.replace('\\', "\\\\").replace('*', "\\*").replace('?', "\\?").replace('[', "\\[").replace(' ', "\\ ")
+                )
+            })
+        })
+        .collect();
     let enable = !entries.is_empty() || user.iter().any(|b| !b.is_ascii_whitespace());
     if linked && enable {
         let mut rules = inherited_excludes(dot_git_dir, &path)?;
@@ -507,17 +646,25 @@ pub fn sync_git_info_exclude<S: AsRef<str>>(dot_git_dir: &Path, paths: &[S]) -> 
         user = rules;
     }
     if !entries.is_empty() {
-        if !user.is_empty() && !user.ends_with(b"\n") { user.push(b'\n'); }
-        user.extend_from_slice(EXCLUDE_START.as_bytes()); user.push(b'\n');
-        for e in entries { user.extend_from_slice(e.as_bytes()); }
-        user.extend_from_slice(EXCLUDE_END.as_bytes()); user.push(b'\n');
+        if !user.is_empty() && !user.ends_with(b"\n") {
+            user.push(b'\n');
+        }
+        user.extend_from_slice(EXCLUDE_START.as_bytes());
+        user.push(b'\n');
+        for e in entries {
+            user.extend_from_slice(e.as_bytes());
+        }
+        user.extend_from_slice(EXCLUDE_END.as_bytes());
+        user.push(b'\n');
     }
     if user != cur {
         fs::create_dir_all(&info)?;
         let tmp = info.join(format!(".exclude.{}.tmp", uuid::Uuid::now_v7().simple()));
         write_atomic_replacing(&tmp, &path, &user, existed, false, None)?;
     }
-    if linked { configure_excludes(dot_git_dir, &dot_git_dir.canonicalize()?.join("info/exclude"), enable)?; }
+    if linked {
+        configure_excludes(dot_git_dir, &dot_git_dir.canonicalize()?.join("info/exclude"), enable)?;
+    }
     Ok(())
 }
 
@@ -538,17 +685,43 @@ mod tests {
 
     #[test]
     fn the_setting_takes_network_urls_only() {
-        for url in ["/srv/p.git", "./p.git", "file:///srv/p.git", "git:///srv/p.git", "git://", "git://:9418/p", "ext::sh -c x", "peer://h:7421", "", "https://h/a b"] {
+        for url in [
+            "/srv/p.git",
+            "./p.git",
+            "file:///srv/p.git",
+            "git:///srv/p.git",
+            "git://",
+            "git://:9418/p",
+            "ext::sh -c x",
+            "peer://h:7421",
+            "",
+            "https://h/a b",
+        ] {
             assert!(!origin_setting_ok(url), "{url}");
         }
     }
 
     #[test]
     fn only_git_remotes_count() {
-        for url in ["git@github.com:o/p.git", "ssh://git@h/p", "git://h/p", "https://github.com/o/p", "https://h/p.git", "/srv/p.git", "file:///srv/p"] {
+        for url in [
+            "git@github.com:o/p.git",
+            "ssh://git@h/p",
+            "git://h/p",
+            "https://github.com/o/p",
+            "https://h/p.git",
+            "/srv/p.git",
+            "file:///srv/p",
+        ] {
             assert!(is_git_remote_url(url), "{url}");
         }
-        for url in ["peer://100.77.236.71:7421", "https://cloud.layr.ws/v2/p/layr-cloud", "layr://cloud.layr.ws", "s3://b/p", "s3+file:///d", "http://10.0.0.1:7420"] {
+        for url in [
+            "peer://100.77.236.71:7421",
+            "https://cloud.layr.ws/v2/p/layr-cloud",
+            "layr://cloud.layr.ws",
+            "s3://b/p",
+            "s3+file:///d",
+            "http://10.0.0.1:7420",
+        ] {
             assert!(!is_git_remote_url(url), "{url}");
         }
     }
@@ -556,7 +729,10 @@ mod tests {
     #[test]
     fn the_remote_sections_go_and_the_others_stay() {
         let text = "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = a\n[diff]\n\tcolor = auto\n[remote \"up\"]\n\turl = b\n[Remote.old]\n\turl = c\n[branch \"main\"]\n\tremote = origin\n";
-        assert_eq!(without_remotes(text), "[core]\n\tbare = false\n[diff]\n\tcolor = auto\n[branch \"main\"]\n\tremote = origin\n");
+        assert_eq!(
+            without_remotes(text),
+            "[core]\n\tbare = false\n[diff]\n\tcolor = auto\n[branch \"main\"]\n\tremote = origin\n"
+        );
     }
 
     #[test]
@@ -686,7 +862,8 @@ mod tests {
         fs::write(&cfg, "[core]\n\tattributesFile =\n\tautocrlf = input\n").unwrap();
         fs::write(&wt_cfg, "[core]\n\tautocrlf = false\n").unwrap();
         assert!(check().1, "disabled worktreeConfig must not let stale config.worktree cancel autocrlf");
-        fs::write(&cfg, "[core]\n\trepositoryformatversion = 0\n\tattributesFile =\n[extensions]\n\tworktreeConfig = true\n").unwrap();
+        fs::write(&cfg, "[core]\n\trepositoryformatversion = 0\n\tattributesFile =\n[extensions]\n\tworktreeConfig = true\n")
+            .unwrap();
         fs::write(&wt_cfg, "[core]\n\tautocrlf = input\n").unwrap();
         assert!(check().1, "format 0 repo with worktreeConfig = true must honor config.worktree autocrlf=input");
         fs::write(&cfg, "[core]\n\trepositoryformatversion = 1\n\tattributesFile =\n\tautocrlf = input\n[extensions]\n\tworktreeConfig = true\n").unwrap();

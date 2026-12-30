@@ -5,7 +5,7 @@
 //! non-Linux hosts.
 
 use crate::FuseMountConfig;
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use layr_vfs_core::{LayerSpec, LineVfs, OverlapRegistry, TreeCache};
 use std::sync::Arc;
 
@@ -42,12 +42,7 @@ impl FuseHub {
         &self.overlap_registry
     }
 
-    pub fn mount_line(
-        &self,
-        _name: impl Into<String>,
-        _vfs: Arc<LineVfs>,
-        _cfg: FuseMountConfig,
-    ) -> Result<()> {
+    pub fn mount_line(&self, _name: impl Into<String>, _vfs: Arc<LineVfs>, _cfg: FuseMountConfig) -> Result<()> {
         Err(anyhow!(UNSUPPORTED_MSG))
     }
 
@@ -56,11 +51,7 @@ impl FuseHub {
         Err(anyhow!(UNSUPPORTED_MSG))
     }
 
-    pub fn unmount_line_checked(
-        &self,
-        _name: &str,
-        _expected_token: Option<&str>,
-    ) -> Result<crate::UnmountStatus> {
+    pub fn unmount_line_checked(&self, _name: &str, _expected_token: Option<&str>) -> Result<crate::UnmountStatus> {
         Err(anyhow!(UNSUPPORTED_MSG))
     }
 

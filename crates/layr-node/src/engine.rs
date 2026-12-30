@@ -4,20 +4,13 @@
 //! Owns the single per-node NVMe `ObjectPool`, RAM `ChunkLru`, `ChunkStats`, and lease-counted
 //! shared read-only EROFS mounts (`SharedRoMount`).
 
-use crate::block_store::{
-    peer_client_from_url, BlockBackend, ChunkLru, ChunkStats, ChunkedBlockDevice,
-    RemoteChunkFetcher,
-};
-use crate::erofs::{
-    BlockImageKind, BlockImageManifest, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_EXT4, IMAGE_ENTRY_MANIFEST,
-};
+use crate::block_store::{BlockBackend, ChunkLru, ChunkStats, ChunkedBlockDevice, RemoteChunkFetcher, peer_client_from_url};
+use crate::erofs::{BlockImageKind, BlockImageManifest, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_EXT4, IMAGE_ENTRY_MANIFEST};
 use crate::nbd::NbdServer;
-use crate::ublk::{
-    is_ublk_fallback_error, resolve_block_backend, BlockBackendMode, UblkServer,
-};
-use anyhow::{anyhow, bail, Context, Result};
+use crate::ublk::{BlockBackendMode, UblkServer, is_ublk_fallback_error, resolve_block_backend};
+use anyhow::{Context, Result, anyhow, bail};
 use layr_net::PeerClient;
-use layr_objects::{decode_and_verify_blob_frame, EntryKind, ObjectId, ObjectPool, Tree};
+use layr_objects::{EntryKind, ObjectId, ObjectPool, Tree, decode_and_verify_blob_frame};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -156,13 +149,21 @@ impl NodeImageEngine {
         self
     }
 
-    pub fn pool(&self) -> &ObjectPool { &self.pool }
-    pub fn stats(&self) -> &Arc<ChunkStats> { &self.stats }
-    pub fn active_ro_trees(&self) -> usize { self.ro_mounts.lock().unwrap().len() }
+    pub fn pool(&self) -> &ObjectPool {
+        &self.pool
+    }
+    pub fn stats(&self) -> &Arc<ChunkStats> {
+        &self.stats
+    }
+    pub fn active_ro_trees(&self) -> usize {
+        self.ro_mounts.lock().unwrap().len()
+    }
     pub fn active_ro_lease_count(&self) -> usize {
         self.ro_leases.lock().unwrap().values().map(HashSet::len).sum()
     }
-    pub fn nvme_pool_bytes(&self) -> u64 { self.nvme_pool_bytes.load(Ordering::Relaxed) }
+    pub fn nvme_pool_bytes(&self) -> u64 {
+        self.nvme_pool_bytes.load(Ordering::Relaxed)
+    }
 
     pub fn refresh_nvme_pool_bytes(&self) {
         if let Ok((_, mut bytes)) = self.pool.disk_stats() {
@@ -188,7 +189,9 @@ impl NodeImageEngine {
             for f in rd.flatten() {
                 let p = f.path();
                 let Ok(m) = fs::symlink_metadata(&p) else { continue };
-                if !m.is_file() { continue; }
+                if !m.is_file() {
+                    continue;
+                }
                 let fname = f.file_name().to_string_lossy().into_owned();
                 let Ok(id) = ObjectId::from_hex(&fname) else { continue };
                 files.push((m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len(), id, p));
@@ -197,8 +200,12 @@ impl NodeImageEngine {
         files.sort_by_key(|(mt, _, _, _)| *mt);
         let mut bytes = current_bytes;
         for (_, len, id, path) in files {
-            if bytes <= target { break; }
-            if self.shared_lru.lock().unwrap().contains(&id) { continue; }
+            if bytes <= target {
+                break;
+            }
+            if self.shared_lru.lock().unwrap().contains(&id) {
+                continue;
+            }
             if fs::remove_file(&path).is_ok() {
                 bytes = bytes.saturating_sub(len);
             }
@@ -220,8 +227,12 @@ impl NodeImageEngine {
     /// Best-effort pin of `tree_id` on `peer_url` via `/v2/objects/has` so peer GC does not sweep
     /// chunks backing a freshly acquired node lease.
     pub(crate) fn pin_tree_on_peer(&self, peer_url: Option<&str>, tree_id: ObjectId) {
-        let Some(u) = peer_url.or(self.default_peer_url.as_deref()) else { return; };
-        let Ok(Some(client)) = self.get_or_create_peer_client(u) else { return; };
+        let Some(u) = peer_url.or(self.default_peer_url.as_deref()) else {
+            return;
+        };
+        let Ok(Some(client)) = self.get_or_create_peer_client(u) else {
+            return;
+        };
         let mut ids = vec![tree_id];
         if let Ok(raw) = self.pool.get_blob(&tree_id)
             && let Ok(tree) = Tree::decode(&raw)
@@ -254,9 +265,17 @@ impl NodeImageEngine {
         let mut needed_blobs = Vec::new();
         for entry in tree.entries.values() {
             match entry.kind {
-                EntryKind::Dir => if let Some(sub) = entry.object_id { self.ensure_tree_closure_local(sub, fetcher)?; }
+                EntryKind::Dir => {
+                    if let Some(sub) = entry.object_id {
+                        self.ensure_tree_closure_local(sub, fetcher)?;
+                    }
+                }
                 EntryKind::File | EntryKind::Executable | EntryKind::Conflict => {
-                    if let Some(oid) = entry.object_id && !self.pool.has_blob(&oid) { needed_blobs.push(oid); }
+                    if let Some(oid) = entry.object_id
+                        && !self.pool.has_blob(&oid)
+                    {
+                        needed_blobs.push(oid);
+                    }
                 }
                 EntryKind::Symlink => {}
             }
@@ -278,7 +297,10 @@ impl NodeImageEngine {
     /// Load the manifest and the ordered chunk ids of the block image published as `tree`, fetching
     /// whichever of their blobs are missing locally.
     pub(crate) fn load_image_chunks(
-        &self, tree_id: ObjectId, tree: &Tree, fetcher: &RemoteChunkFetcher,
+        &self,
+        tree_id: ObjectId,
+        tree: &Tree,
+        fetcher: &RemoteChunkFetcher,
     ) -> Result<(BlockImageManifest, Vec<ObjectId>)> {
         let fetch_entry = |name: &str| -> Result<ObjectId> {
             let oid = tree.entries.get(name).and_then(|e| e.object_id).ok_or_else(|| anyhow!("tree {tree_id} missing {name}"))?;
@@ -302,23 +324,39 @@ impl NodeImageEngine {
 
     /// Block device over `chunks` that shares this node's pool, RAM cache and counters.
     pub(crate) fn open_chunked_device(
-        &self, manifest: BlockImageManifest, chunks: Vec<ObjectId>, fetcher: RemoteChunkFetcher,
+        &self,
+        manifest: BlockImageManifest,
+        chunks: Vec<ObjectId>,
+        fetcher: RemoteChunkFetcher,
     ) -> ChunkedBlockDevice {
         ChunkedBlockDevice::new_with_shared_lru(
-            manifest, chunks, self.pool.clone(), fetcher, self.rt.clone(), self.shared_lru.clone(), self.stats.clone(),
+            manifest,
+            chunks,
+            self.pool.clone(),
+            fetcher,
+            self.rt.clone(),
+            self.shared_lru.clone(),
+            self.stats.clone(),
         )
     }
 
     pub(crate) fn load_block_device(
-        &self, tree_id: ObjectId, peer_url: Option<&str>, s3_url: Option<&str>, project: Option<&str>, cache_name: Option<&str>,
+        &self,
+        tree_id: ObjectId,
+        peer_url: Option<&str>,
+        s3_url: Option<&str>,
+        project: Option<&str>,
+        cache_name: Option<&str>,
     ) -> Result<(BlockImageManifest, Arc<ChunkedBlockDevice>, usize)> {
         let fetcher = RemoteChunkFetcher::from_urls(&self.layr_home, peer_url, s3_url)?;
         let tree = self.load_tree(tree_id, &fetcher)?;
         let (manifest, chunks) = self.load_image_chunks(tree_id, &tree, &fetcher)?;
-        let dev = Arc::new(
-            self.open_chunked_device(manifest.clone(), chunks, fetcher)
-                .with_hotset_peer_and_cache(tree_id.to_hex(), self.data_root.clone(), project, cache_name),
-        );
+        let dev = Arc::new(self.open_chunked_device(manifest.clone(), chunks, fetcher).with_hotset_peer_and_cache(
+            tree_id.to_hex(),
+            self.data_root.clone(),
+            project,
+            cache_name,
+        ));
         let prefetched = dev.prefetch_metadata()?;
         if manifest.kind == BlockImageKind::Erofs {
             dev.attach_erofs_metadata_index();
@@ -360,14 +398,23 @@ impl NodeImageEngine {
     }
 
     pub(crate) fn ensure_shared_ro_erofs(
-        &self, tree_id: ObjectId, peer_url: Option<&str>, s3_url: Option<&str>,
-        project: Option<&str>, cache_name: Option<&str>, holder_id: Option<&str>,
+        &self,
+        tree_id: ObjectId,
+        peer_url: Option<&str>,
+        s3_url: Option<&str>,
+        project: Option<&str>,
+        cache_name: Option<&str>,
+        holder_id: Option<&str>,
     ) -> Result<(Arc<SharedRoMount>, bool, usize)> {
         let key = tree_id.to_hex();
-        if let Some(hit) = self.try_hit_ro_mount(&key, holder_id) { return Ok(hit); }
+        if let Some(hit) = self.try_hit_ro_mount(&key, holder_id) {
+            return Ok(hit);
+        }
 
         let _guard = self.ro_mount_lock.lock().unwrap();
-        if let Some(hit) = self.try_hit_ro_mount(&key, holder_id) { return Ok(hit); }
+        if let Some(hit) = self.try_hit_ro_mount(&key, holder_id) {
+            return Ok(hit);
+        }
 
         self.evict_idle_ro_mounts(self.max_idle_ro_mounts);
 
@@ -383,7 +430,9 @@ impl NodeImageEngine {
         let _ = dev.prefetch_hot_chunks();
 
         let shared = Arc::new(SharedRoMount {
-            mount_point, manifest, device: dev,
+            mount_point,
+            manifest,
+            device: dev,
             last_used_seq: AtomicU64::new(self.ro_use_seq.fetch_add(1, Ordering::Relaxed)),
             _block_dev: block_dev,
         });
@@ -400,7 +449,12 @@ impl NodeImageEngine {
         let peer_url = req.remote_url.as_deref().or(self.default_peer_url.as_deref());
         let s3_url = req.s3_url.as_deref().or(self.default_s3_prefix.as_deref());
         let (ro, hit, prefetched) = self.ensure_shared_ro_erofs(
-            tree_id, peer_url, s3_url, Some(&req.project), req.cache_name.as_deref(), Some(&req.holder_id),
+            tree_id,
+            peer_url,
+            s3_url,
+            Some(&req.project),
+            req.cache_name.as_deref(),
+            Some(&req.holder_id),
         )?;
         Ok(RoLeaseResponse {
             ok: true,
@@ -421,7 +475,9 @@ impl NodeImageEngine {
         if let Some(wanted) = tree_id {
             if let Some(holders) = leases.get_mut(wanted) {
                 removed = holders.remove(holder_id);
-                if holders.is_empty() { leases.remove(wanted); }
+                if holders.is_empty() {
+                    leases.remove(wanted);
+                }
             }
         } else {
             leases.retain(|_, holders| {
@@ -451,10 +507,7 @@ impl NodeImageEngine {
             }
             idle.sort_by_key(|(seq, _)| *seq);
             let remove_count = idle.len() - keep_idle;
-            idle.into_iter()
-                .take(remove_count)
-                .filter_map(|(_, key)| ro_map.remove(&key))
-                .collect()
+            idle.into_iter().take(remove_count).filter_map(|(_, key)| ro_map.remove(&key)).collect()
         };
         for ro in evicted {
             let _ = ro.device.flush_hotset();

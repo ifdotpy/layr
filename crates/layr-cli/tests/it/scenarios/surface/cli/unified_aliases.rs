@@ -1,6 +1,6 @@
+use crate::support::{layr_bin, layr_ok, run_layr, tmp_dir};
 use std::fs;
 use std::process::Command;
-use crate::support::{layr_bin, layr_ok, run_layr, tmp_dir};
 
 #[test]
 fn e2e_v23_unified_cli_surface_and_legacy_aliases() {
@@ -33,18 +33,9 @@ fn e2e_v23_unified_cli_surface_and_legacy_aliases() {
     ] {
         assert!(help.contains(expected), "missing v2.3 command `{expected}` in --help:\n{help}");
     }
-    for hidden in [
-        "  commit ",
-        "  line ",
-        "  merge ",
-        "  peer ",
-        "  host ",
-        "  node ",
-        "  debug ",
-        "  change ",
-        "  queue ",
-        "  protect ",
-    ] {
+    for hidden in
+        ["  commit ", "  line ", "  merge ", "  peer ", "  host ", "  node ", "  debug ", "  change ", "  queue ", "  protect "]
+    {
         assert!(!help.contains(hidden), "legacy command `{hidden}` should be hidden from --help:\n{help}");
     }
 
@@ -59,9 +50,7 @@ fn e2e_v23_unified_cli_surface_and_legacy_aliases() {
     fs::write(main_dir.join("hello.txt"), "v1\n").unwrap();
     layr_ok(&home, Some(&main_dir), &["snap", "-m", "initial v2.3 snap"]);
 
-    let head_before_artifact = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"])
-    .trim()
-    .to_string();
+    let head_before_artifact = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"]).trim().to_string();
 
     // 3. Artifact snapshot (`layr snap --artifact target`) MUST NOT move HEAD. The build starts
     //    from an empty directory Layr recorded.
@@ -70,9 +59,7 @@ fn e2e_v23_unified_cli_surface_and_legacy_aliases() {
     fs::write(main_dir.join("target/debug/out.rlib"), "fake-rlib").unwrap();
     let art_out = layr_ok(&home, Some(&main_dir), &["snap", "--artifact", "target", "--format", "tree"]);
     assert!(art_out.contains("Saved cache 'target'"), "unexpected artifact snap output: {art_out}");
-    let head_after_artifact = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"])
-    .trim()
-    .to_string();
+    let head_after_artifact = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"]).trim().to_string();
     assert_eq!(head_before_artifact, head_after_artifact, "--artifact must never advance HEAD");
 
     // 4. `layr fork` (create + list), `layr run check:ok`, `layr review`, `layr land`, `layr close`.
@@ -101,9 +88,7 @@ fn e2e_v23_unified_cli_surface_and_legacy_aliases() {
         layr_ok(&home, Some(&a1_dir), &["review", "approve", &change_id]);
     }
 
-    let a1_oid = layr_ok(&home, Some(&a1_dir), &["git", "rev-parse", "@"])
-        .trim()
-        .to_string();
+    let a1_oid = layr_ok(&home, Some(&a1_dir), &["git", "rev-parse", "@"]).trim().to_string();
     layr_ok(&home, Some(&main_dir), &["land", &a1_oid, "--expect", &head_after_artifact]);
     assert_eq!(fs::read_to_string(main_dir.join("feature.txt")).unwrap(), "from agent-1\n");
 
@@ -119,14 +104,12 @@ fn e2e_v23_unified_cli_surface_and_legacy_aliases() {
     layr_ok(&home, Some(&main_dir), &["trust", "gate", "main", "--require", "ok"]);
     let d_stat = layr_ok(&home, Some(&main_dir), &["daemon", "status"]);
     assert!(d_stat.contains("layr-host:"), "daemon status: {d_stat}");
-    let h_stat_json: serde_json::Value = serde_json::from_str(&layr_ok(&home, Some(&main_dir), &["host", "status", "--json"])).expect("stopped host status --json must be valid JSON");
+    let h_stat_json: serde_json::Value = serde_json::from_str(&layr_ok(&home, Some(&main_dir), &["host", "status", "--json"]))
+        .expect("stopped host status --json must be valid JSON");
     assert_eq!(h_stat_json["running"], false);
     assert!(h_stat_json["state"].is_null() && h_stat_json["live"].is_null());
     let ver = layr_ok(&home, Some(&main_dir), &["sys", "version"]);
-    assert!(
-        ver.contains(&format!("layr version {}", env!("CARGO_PKG_VERSION"))),
-        "sys version: {ver}"
-    );
+    assert!(ver.contains(&format!("layr version {}", env!("CARGO_PKG_VERSION"))), "sys version: {ver}");
     let node_missing = run_layr(
         &home,
         Some(&main_dir),
@@ -151,7 +134,8 @@ fn e2e_v23_unified_cli_surface_and_legacy_aliases() {
         let mut stdin = mcp_child.stdin.take().unwrap();
         writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#).unwrap();
         writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{}}}}"#).unwrap();
-        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"layr_status","arguments":{{}}}}}}"#).unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"layr_status","arguments":{{}}}}}}"#)
+            .unwrap();
     }
     let mcp_out = mcp_child.wait_with_output().unwrap();
     assert!(mcp_out.status.success(), "layr mcp serve failed: {}", String::from_utf8_lossy(&mcp_out.stderr));
@@ -284,11 +268,23 @@ fn json_flag_never_emits_non_json_across_cli_surface() {
     }
 
     // `run --memo <name> --freeze-on-fail --json` with non-zero exit + freeze must emit ONE valid JSON doc.
-    let memo_fail = run_layr(&home, Some(&main_dir), &[
-        "--json", "run", "--memo", "m-fail", "--freeze-on-fail",
-        "--workspace", main_dir.to_str().unwrap(),
-        "--", "sh", "-c", "echo fail-out; exit 7",
-    ]);
+    let memo_fail = run_layr(
+        &home,
+        Some(&main_dir),
+        &[
+            "--json",
+            "run",
+            "--memo",
+            "m-fail",
+            "--freeze-on-fail",
+            "--workspace",
+            main_dir.to_str().unwrap(),
+            "--",
+            "sh",
+            "-c",
+            "echo fail-out; exit 7",
+        ],
+    );
     assert_eq!(memo_fail.status.code(), Some(7), "memo failure exit code: {}", String::from_utf8_lossy(&memo_fail.stderr));
     let memo_json: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&memo_fail.stdout).trim())
         .expect("run --memo --freeze-on-fail --json must emit ONE valid JSON doc");
@@ -301,8 +297,8 @@ fn json_flag_never_emits_non_json_across_cli_surface() {
     fs::write(qdir.join("q.txt"), "q\n").unwrap();
     layr_ok(&home, Some(&qdir), &["snap", "-m", "qspec work"]);
     let q_out = layr_ok(&home, Some(&main_dir), &["--json", "land", "qspec", "--queue", "--speculative"]);
-    let q_json: serde_json::Value = serde_json::from_str(q_out.trim())
-        .expect("land --queue --speculative --json must emit ONE valid JSON doc");
+    let q_json: serde_json::Value =
+        serde_json::from_str(q_out.trim()).expect("land --queue --speculative --json must emit ONE valid JSON doc");
     assert!(q_json["queued"]["id"].is_string() && q_json["outcomes"].is_array(), "unexpected queue json: {q_json}");
 
     // `peer serve --json` must persist host.json BEFORE emitting startup JSON:
@@ -311,8 +307,13 @@ fn json_flag_never_emits_non_json_across_cli_surface() {
     fs::create_dir_all(bad_home.join("host.json")).unwrap();
     let bad_peer = run_layr(&bad_home, None, &["--json", "peer", "serve", "--listen", "127.0.0.1:0"]);
     assert!(!bad_peer.status.success(), "peer serve with dir at host.json must fail");
-    assert!(String::from_utf8_lossy(&bad_peer.stdout).trim().is_empty(), "failed peer serve must not emit startup JSON: {}", String::from_utf8_lossy(&bad_peer.stdout));
-    let bad_peer_err: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&bad_peer.stderr).trim()).expect("peer serve error JSON");
+    assert!(
+        String::from_utf8_lossy(&bad_peer.stdout).trim().is_empty(),
+        "failed peer serve must not emit startup JSON: {}",
+        String::from_utf8_lossy(&bad_peer.stdout)
+    );
+    let bad_peer_err: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&bad_peer.stderr).trim()).expect("peer serve error JSON");
     assert_eq!(bad_peer_err["ok"], false);
     let _ = fs::remove_dir_all(&bad_home);
 
@@ -329,9 +330,11 @@ fn json_flag_never_emits_non_json_across_cli_surface() {
     std::io::BufRead::read_line(&mut std::io::BufReader::new(peer_child.stdout.take().unwrap()), &mut line).unwrap();
     let started: serde_json::Value = serde_json::from_str(line.trim()).expect("peer serve startup JSON");
     assert!(started["listen_addr"].is_string() && started["peer_id"].is_string(), "startup JSON: {started}");
-    let peer_st: serde_json::Value = serde_json::from_str(layr_ok(&peer_home, None, &["--json", "host", "status"]).trim()).unwrap();
+    let peer_st: serde_json::Value =
+        serde_json::from_str(layr_ok(&peer_home, None, &["--json", "host", "status"]).trim()).unwrap();
     assert_eq!(peer_st["running"], true, "immediate host status --json after peer startup must report running=true: {peer_st}");
-    let peer_stop: serde_json::Value = serde_json::from_str(layr_ok(&peer_home, None, &["--json", "host", "stop"]).trim()).unwrap();
+    let peer_stop: serde_json::Value =
+        serde_json::from_str(layr_ok(&peer_home, None, &["--json", "host", "stop"]).trim()).unwrap();
     assert_eq!(peer_stop["stopped"], true, "host stop --json: {peer_stop}");
     assert!(peer_child.wait().unwrap().success(), "peer serve should exit cleanly on stop");
     let _ = fs::remove_dir_all(&peer_home);
@@ -360,7 +363,8 @@ fn stress_remediation_cli_contracts() {
         fs::write(main_dir.join("a.txt"), format!("{i}\n")).unwrap();
         layr_ok(&home, Some(&main_dir), &["snap", "-m", &format!("c{i}")]);
     }
-    let log_json: serde_json::Value = serde_json::from_str(&layr_ok(&home, Some(&main_dir), &["--json", "log", "@", "-n", "5"])).unwrap();
+    let log_json: serde_json::Value =
+        serde_json::from_str(&layr_ok(&home, Some(&main_dir), &["--json", "log", "@", "-n", "5"])).unwrap();
     assert_eq!(log_json.as_array().unwrap().len(), 5, "log @ -n 5 must walk history: {log_json}");
 
     // 3. `land` refuses a source line with uncommitted main-layer edits.
@@ -393,7 +397,11 @@ fn stress_remediation_cli_contracts() {
     fs::write(ckpt_dir.join("e_99.meta.json"), "{broken").unwrap();
     let list_out = run_layr(&home, Some(&main_dir), &["undo", "--checkpoints"]);
     assert!(list_out.status.success());
-    assert!(String::from_utf8_lossy(&list_out.stderr).contains("damaged checkpoint"), "stderr={}", String::from_utf8_lossy(&list_out.stderr));
+    assert!(
+        String::from_utf8_lossy(&list_out.stderr).contains("damaged checkpoint"),
+        "stderr={}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
     let rb_out = run_layr(&home, Some(&main_dir), &["undo", "--checkpoint", "99"]);
     assert!(!rb_out.status.success());
     assert!(String::from_utf8_lossy(&rb_out.stderr).contains("corrupt"));

@@ -4,8 +4,7 @@ use anyhow::Result;
 use std::path::Path;
 
 use super::{
-    checkout_revisions, unknown_toolchain, CacheAdapter, RelocateContext, RelocateReport,
-    CLANG_REVISION, RUST_REVISION,
+    CLANG_REVISION, CacheAdapter, RUST_REVISION, RelocateContext, RelocateReport, checkout_revisions, unknown_toolchain,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -14,7 +13,9 @@ pub struct NoopAdapter;
 pub(crate) struct ExecutableAdapter(pub(crate) &'static str);
 
 impl CacheAdapter for ExecutableAdapter {
-    fn needs_workspace(&self) -> bool { true }
+    fn needs_workspace(&self) -> bool {
+        true
+    }
     fn checkout_identity(&self, name: &str, root: &Path) -> Option<String> {
         match name {
             "clang" | "clang++" => checkout_revisions(root, &[CLANG_REVISION]),
@@ -32,13 +33,21 @@ impl CacheAdapter for ExecutableAdapter {
         };
         Some(probe().unwrap_or_else(|| unknown_toolchain(self.0)))
     }
-    fn name(&self) -> &'static str { self.0 }
-    fn relocate(&self, ctx: &RelocateContext) -> Result<RelocateReport> { NoopAdapter.relocate(ctx) }
+    fn name(&self) -> &'static str {
+        self.0
+    }
+    fn relocate(&self, ctx: &RelocateContext) -> Result<RelocateReport> {
+        NoopAdapter.relocate(ctx)
+    }
 }
 
 impl CacheAdapter for NoopAdapter {
-    fn executable<'a>(&self, _: &'a str) -> Option<&'a str> { None }
-    fn identity(&self, _: &str, _: &Path) -> Option<String> { None }
+    fn executable<'a>(&self, _: &'a str) -> Option<&'a str> {
+        None
+    }
+    fn identity(&self, _: &str, _: &Path) -> Option<String> {
+        None
+    }
 
     fn name(&self) -> &'static str {
         "none"
@@ -48,4 +57,3 @@ impl CacheAdapter for NoopAdapter {
         Ok(RelocateReport { baseline_mtime: Some(ctx.baseline_mtime), ..Default::default() })
     }
 }
-

@@ -1,15 +1,11 @@
-use crate::context::{preview, CliCtx};
+use crate::context::{CliCtx, preview};
 use crate::host_vfs::{
-    host_health, host_try_checkpoint, host_try_fork, host_try_fsmonitor, host_try_mount_line,
-    host_try_rollback, host_try_switch_base, host_try_unmount_line,
-    host_try_who_else_verified, Detach,
-    ForkLineRequest, MountLineRequest,
+    Detach, ForkLineRequest, MountLineRequest, host_health, host_try_checkpoint, host_try_fork, host_try_fsmonitor,
+    host_try_mount_line, host_try_rollback, host_try_switch_base, host_try_unmount_line, host_try_who_else_verified,
 };
-use anyhow::{anyhow, bail, Context, Result};
-use layr_core::git_remotes::{origin_setting_ok, GIT_ORIGIN_KEY};
-use layr_core::{
-    now_unix, short_oid, CommitOptions, FileChangeKind, Repo,
-};
+use anyhow::{Context, Result, anyhow, bail};
+use layr_core::git_remotes::{GIT_ORIGIN_KEY, origin_setting_ok};
+use layr_core::{CommitOptions, FileChangeKind, Repo, now_unix, short_oid};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
@@ -19,8 +15,12 @@ use std::time::Duration;
 
 pub fn cmd_init(ctx: &CliCtx, name: Option<String>, from_git: Option<PathBuf>) -> Result<()> {
     let project_name = name.unwrap_or_else(|| {
-        from_git.as_deref().and_then(|p| p.file_name()).or_else(|| ctx.cwd.file_name())
-            .map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "project".to_string())
+        from_git
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .or_else(|| ctx.cwd.file_name())
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "project".to_string())
     });
     // An import reserves the project: until it succeeds no command opens it, and a failure removes it.
     let guard = from_git.is_some().then(|| layr_core::CloneProjectGuard::reserve(&ctx.home, &project_name)).transpose()?;
@@ -34,10 +34,13 @@ pub fn cmd_init(ctx: &CliCtx, name: Option<String>, from_git: Option<PathBuf>) -
     if let (Some(git_src), Some(guard)) = (from_git, guard) {
         let worktree = git_src.join(".git").try_exists()?;
         let git_dir = if worktree { layr_core::resolve_line_git_dir(&git_src)? } else { git_src.clone() };
-        if !git_dir.is_dir() { bail!("git repository not found at {}", git_src.display()); }
+        if !git_dir.is_dir() {
+            bail!("git repository not found at {}", git_src.display());
+        }
         let oid = repo.import_new_project_from_git(&git_dir, "HEAD", &guard)?;
         guard.commit();
-        let (uncommitted, gitignored) = if worktree { scan_git_working_tree_unimported(&git_src) } else { (Vec::new(), Vec::new()) };
+        let (uncommitted, gitignored) =
+            if worktree { scan_git_working_tree_unimported(&git_src) } else { (Vec::new(), Vec::new()) };
         if ctx.json {
             return ctx.emit_json(&serde_json::json!({
                 "project": project_name, "path": main_line.path, "imported_oid": oid.to_hex(),
@@ -47,15 +50,25 @@ pub fn cmd_init(ctx: &CliCtx, name: Option<String>, from_git: Option<PathBuf>) -
         println!("Initialized Layr v2 project '{project_name}' from Git ({})", short_oid(&oid.to_hex()));
         println!("  main line: {}", main_line.path);
         if !uncommitted.is_empty() || !gitignored.is_empty() {
-            eprintln!("warning: --from-git imported committed Git history only; local files remain in {} (not copied):", git_src.display());
+            eprintln!(
+                "warning: --from-git imported committed Git history only; local files remain in {} (not copied):",
+                git_src.display()
+            );
             for (label, list) in [("uncommitted", &uncommitted), ("gitignored", &gitignored)] {
-                if !list.is_empty() { eprintln!("  {label} ({}): {}", list.len(), preview(list, 10)); }
+                if !list.is_empty() {
+                    eprintln!("  {label} ({}): {}", list.len(), preview(list, 10));
+                }
             }
-            eprintln!("  Keep '{}' until you migrate needed local/private files (e.g. via `layr layer create private --visibility private`).", git_src.display());
+            eprintln!(
+                "  Keep '{}' until you migrate needed local/private files (e.g. via `layr layer create private --visibility private`).",
+                git_src.display()
+            );
         }
         return Ok(());
     }
-    if ctx.json { return ctx.emit_json(&serde_json::json!({ "project": project_name, "path": main_line.path })); }
+    if ctx.json {
+        return ctx.emit_json(&serde_json::json!({ "project": project_name, "path": main_line.path }));
+    }
     println!("Initialized Layr v2 project '{project_name}'");
     println!("  main line: {}", main_line.path);
     Ok(())
@@ -65,7 +78,9 @@ pub fn query_status(ctx: &CliCtx, all_overlaps: bool) -> Result<(String, layr_ap
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
     let is_live = repo.get_line(&line)?.is_some_and(|l| l.mount_kind == "fuse");
-    let (own, own_gap) = if !is_live { (None, None) } else {
+    let (own, own_gap) = if !is_live {
+        (None, None)
+    } else {
         match host_try_fsmonitor(&ctx.home, &repo.project, &line, "0").map(|fm| fm.live_lower()) {
             None => (None, Some("the LayrFS host did not answer for this line".to_owned())),
             Some(Ok((trees, dirty))) => (Some(layr_core::LiveLower { trees, dirty: dirty.into_iter().collect() }), None),
@@ -75,24 +90,42 @@ pub fn query_status(ctx: &CliCtx, all_overlaps: bool) -> Result<(String, layr_ap
     // One request for every live sibling on an FSKit volume; a FUSE host answers per line. Sent
     // only when the radar asks: a clean line has no path to check.
     let all_live = std::cell::OnceCell::new();
-    let mut st = repo.status_with_options(&line, all_overlaps, |name| {
-        let lr = repo.get_line(name).ok().flatten()?;
-        let (lower, dirty) = match all_live.get_or_init(|| crate::host_vfs::fskit_live_dirty_all(&ctx.home, &repo.project)) {
-            Some(all) => { let d = all.get(name)?; (d.lower.clone(), d.dirty_paths.clone()) }
-            None => host_try_fsmonitor(&ctx.home, &repo.project, name, "0")?.live_lower().ok()?,
-        };
-        if repo.line_head_trees(&lr).ok().as_ref() != Some(&lower) { return None; }
-        Some(dirty.into_iter().collect())
-    }, own)?;
-    if let (Some(reason), Some(gap)) = (st.full_scan_reason.as_mut(), own_gap) { *reason = gap; }
+    let mut st = repo.status_with_options(
+        &line,
+        all_overlaps,
+        |name| {
+            let lr = repo.get_line(name).ok().flatten()?;
+            let (lower, dirty) = match all_live.get_or_init(|| crate::host_vfs::fskit_live_dirty_all(&ctx.home, &repo.project)) {
+                Some(all) => {
+                    let d = all.get(name)?;
+                    (d.lower.clone(), d.dirty_paths.clone())
+                }
+                None => host_try_fsmonitor(&ctx.home, &repo.project, name, "0")?.live_lower().ok()?,
+            };
+            if repo.line_head_trees(&lr).ok().as_ref() != Some(&lower) {
+                return None;
+            }
+            Some(dirty.into_iter().collect())
+        },
+        own,
+    )?;
+    if let (Some(reason), Some(gap)) = (st.full_scan_reason.as_mut(), own_gap) {
+        *reason = gap;
+    }
 
     if let Some(lr) = repo.get_line(&line)? {
-        if lr.mount_kind == "native" { check_native_view(&repo, &lr)?; }
+        if lr.mount_kind == "native" {
+            check_native_view(&repo, &lr)?;
+        }
         let dir = repo.project_dir.join("checkpoints").join(lr.storage_key());
-        st.latest_checkpoint = load_cli_checkpoints_checked(&dir).0.pop()
+        st.latest_checkpoint = load_cli_checkpoints_checked(&dir)
+            .0
+            .pop()
             .map(|c| layr_api::CheckpointBrief { epoch: c.epoch, label: c.label })
-            .or_else(|| (lr.mount_kind == "fuse" && lr.active_epoch > 0)
-                .then_some(layr_api::CheckpointBrief { epoch: lr.active_epoch as u32, label: None }));
+            .or_else(|| {
+                (lr.mount_kind == "fuse" && lr.active_epoch > 0)
+                    .then_some(layr_api::CheckpointBrief { epoch: lr.active_epoch as u32, label: None })
+            });
     }
     if let Some(head) = st.layer_heads.get("main") {
         // Keep the most recent result. A failure at the same timestamp wins.
@@ -100,12 +133,14 @@ pub fn query_status(ctx: &CliCtx, all_overlaps: bool) -> Result<(String, layr_ap
         for att in layr_collab::list_attachments(&repo, Some("commit"), Some(head), Some(layr_collab::AttachmentKind::Check))? {
             let p = att.payload;
             let name = p["check"].as_str().or_else(|| p["name"].as_str()).unwrap_or("unknown");
-            let code = p["exit_code"].as_i64().or_else(|| p["status"].as_str().map(|s| {
-                i64::from(!s.eq_ignore_ascii_case("pass") && !s.eq_ignore_ascii_case("ok"))
-            }));
+            let code = p["exit_code"].as_i64().or_else(|| {
+                p["status"].as_str().map(|s| i64::from(!s.eq_ignore_ascii_case("pass") && !s.eq_ignore_ascii_case("ok")))
+            });
             let rank = (att.created_at, code != Some(0));
             let entry = latest.entry(name.to_owned()).or_insert((rank, code));
-            if rank > entry.0 { *entry = (rank, code); }
+            if rank > entry.0 {
+                *entry = (rank, code);
+            }
         }
         st.checks_at_head = latest.into_iter().map(|(name, (_, exit_code))| layr_api::CheckBrief { name, exit_code }).collect();
     }
@@ -115,7 +150,9 @@ pub fn query_status(ctx: &CliCtx, all_overlaps: bool) -> Result<(String, layr_ap
     if st.head_has_conflicts || st.changes_by_layer.values().flatten().any(|f| f.kind == FileChangeKind::Conflicted) {
         st.next.push("resolve conflicts, then `layr snap --amend`".into());
     } else if let (Some(a), Some(b)) = layers {
-        for layer in [a, b] { st.next.push(format!("layr snap --layer {layer} -m \"<message>\"")); }
+        for layer in [a, b] {
+            st.next.push(format!("layr snap --layer {layer} -m \"<message>\""));
+        }
     } else {
         if layers.0.is_some_and(|layer| layer == "main")
             && !st.changes_by_layer["main"].iter().any(|f| f.path == "layr.toml")
@@ -125,20 +162,29 @@ pub fn query_status(ctx: &CliCtx, all_overlaps: bool) -> Result<(String, layr_ap
         {
             let mut local = cfg.checks.iter().filter(|(_, c)| c.peer.is_none() && !c.command.trim().is_empty());
             if let Some((name, _)) = local.next() {
-                if local.next().is_none() && !name.is_empty() && !name.starts_with('-')
-                    && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)) {
+                if local.next().is_none()
+                    && !name.is_empty()
+                    && !name.starts_with('-')
+                    && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+                {
                     st.next.push(format!("layr run --work --check {name}"));
                 } else {
-                    st.next.push("choose a local check from layr.toml or project config for `layr run --work --check <name>`".into());
+                    st.next.push(
+                        "choose a local check from layr.toml or project config for `layr run --work --check <name>`".into(),
+                    );
                 }
             }
         }
-        if layers.0.is_some() { st.next.push("layr snap -m \"<message>\"".into()); }
+        if layers.0.is_some() {
+            st.next.push("layr snap -m \"<message>\"".into());
+        }
         // `main` names the line; on the `main` line itself only the ref is the target.
         if st.base_behind > 0 {
             st.next.push(if line == "main" { "layr git rebase refs/heads/main" } else { "layr git rebase main" }.into());
         }
-        if layers.0.is_none() && line != "main" && st.base_ahead > 0 { st.next.push("layr land --preview".into()); }
+        if layers.0.is_none() && line != "main" && st.base_ahead > 0 {
+            st.next.push("layr land --preview".into());
+        }
     }
     Ok((repo.project, st))
 }
@@ -146,12 +192,7 @@ pub fn query_status(ctx: &CliCtx, all_overlaps: bool) -> Result<(String, layr_ap
 /// Resolve a user/agent-supplied file path into a normalized repo-relative path.
 /// Handles absolute paths inside the active line directory, subdirectory-relative paths from `ctx.cwd`,
 /// and returns `Ok(None)` when the path refers to the workspace root itself (e.g. `.` or `line.path`).
-pub(crate) fn resolve_cli_repo_path(
-    ctx: &CliCtx,
-    repo: &Repo,
-    line_name: &str,
-    raw: &str,
-) -> Result<Option<String>> {
+pub(crate) fn resolve_cli_repo_path(ctx: &CliCtx, repo: &Repo, line_name: &str, raw: &str) -> Result<Option<String>> {
     if raw.is_empty() {
         return Ok(None);
     }
@@ -159,10 +200,7 @@ pub(crate) fn resolve_cli_repo_path(
         let line_root = PathBuf::from(&line.path);
         let canon_root = fs::canonicalize(&line_root).unwrap_or_else(|_| line_root.clone());
         let canon_cwd = fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
-        let cwd_rel_opt = canon_cwd
-            .strip_prefix(&canon_root)
-            .ok()
-            .filter(|r| !r.as_os_str().is_empty());
+        let cwd_rel_opt = canon_cwd.strip_prefix(&canon_root).ok().filter(|r| !r.as_os_str().is_empty());
 
         if raw == "." || raw == "./" {
             return match cwd_rel_opt {
@@ -179,11 +217,18 @@ pub(crate) fn resolve_cli_repo_path(
             let canon_p = loop {
                 match fs::canonicalize(dir) {
                     Ok(base) => break base.join(p.strip_prefix(dir)?),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && let Some(parent) = dir.parent() => dir = parent,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            && let Some(parent) = dir.parent() =>
+                    {
+                        dir = parent
+                    }
                     Err(e) => return Err(e.into()),
                 }
             };
-            if canon_p == canon_root { return Ok(None); }
+            if canon_p == canon_root {
+                return Ok(None);
+            }
             if let Ok(rel) = canon_p.strip_prefix(&canon_root) {
                 let s = rel.to_string_lossy().replace('\\', "/");
                 return if s.is_empty() { Ok(None) } else { Ok(Some(layr_core::normalize_repo_path(&s)?)) };
@@ -195,11 +240,16 @@ pub(crate) fn resolve_cli_repo_path(
             let explicit_rel = raw.starts_with("./") || raw.starts_with(".\\");
             let candidate = cwd_rel.join(p);
             let cand_s = candidate.to_string_lossy().replace('\\', "/");
-            let (exists_cwd, exists_root) = (line_root.join(&candidate).symlink_metadata().is_ok(), line_root.join(p).symlink_metadata().is_ok());
-            let deleted_in_cwd = !exists_cwd && !exists_root && layr_core::normalize_repo_path(&cand_s).ok().is_some_and(|norm| {
-                let prefix = format!("{norm}/");
-                repo.status(&line.name).ok().is_some_and(|st| st.changes_by_layer.values().flatten().any(|f| f.path == norm || f.path.starts_with(&prefix)))
-            });
+            let (exists_cwd, exists_root) =
+                (line_root.join(&candidate).symlink_metadata().is_ok(), line_root.join(p).symlink_metadata().is_ok());
+            let deleted_in_cwd = !exists_cwd
+                && !exists_root
+                && layr_core::normalize_repo_path(&cand_s).ok().is_some_and(|norm| {
+                    let prefix = format!("{norm}/");
+                    repo.status(&line.name).ok().is_some_and(|st| {
+                        st.changes_by_layer.values().flatten().any(|f| f.path == norm || f.path.starts_with(&prefix))
+                    })
+                });
             if explicit_rel || (exists_cwd && !exists_root) || deleted_in_cwd {
                 return Ok(Some(layr_core::normalize_repo_path(&cand_s)?));
             }
@@ -221,11 +271,19 @@ fn overlap_rows(st: &layr_api::StatusReport) -> Vec<(&'static str, Vec<&str>, Ve
         let saved: Vec<&str> = st.unlanded_overlaps.get(path).into_iter().flatten().map(String::as_str).collect();
         // A set pays off only for a long list.
         let set: Option<HashSet<&str>> = (saved.len() > 8).then(|| saved.iter().copied().collect());
-        let dirty = siblings.iter().map(String::as_str).filter(|s| !set.as_ref().map_or_else(|| saved.contains(s), |set| set.contains(s))).collect();
+        let dirty = siblings
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !set.as_ref().map_or_else(|| saved.contains(s), |set| set.contains(s)))
+            .collect();
         for (relation, lines) in [("also dirty in", dirty), ("unlanded in", saved)] {
-            if lines.is_empty() { continue; }
+            if lines.is_empty() {
+                continue;
+            }
             let row = *row_of.entry((relation, lines.clone())).or_insert(rows.len());
-            if row == rows.len() { rows.push((relation, lines, Vec::new())); }
+            if row == rows.len() {
+                rows.push((relation, lines, Vec::new()));
+            }
             rows[row].2.push(path);
         }
     }
@@ -236,31 +294,53 @@ pub fn cmd_status(ctx: &CliCtx, paths: Vec<String>, all_overlaps: bool) -> Resul
     if !paths.is_empty() {
         let (repo, line, mut norms) = (ctx.open_repo()?, ctx.active_line(), Vec::new());
         for p in &paths {
-            if let Some(norm) = resolve_cli_repo_path(ctx, &repo, &line, p)? { norms.push(norm); }
+            if let Some(norm) = resolve_cli_repo_path(ctx, &repo, &line, p)? {
+                norms.push(norm);
+            }
         }
         let reps = norms.iter().map(|n| query_who_else(&repo, &line, n)).collect::<Result<Vec<_>>>()?;
         if !reps.is_empty() {
-            if ctx.json { return if let [rep] = &reps[..] { ctx.emit_json(rep) } else { ctx.emit_json(&reps) }; }
-            for (i, rep) in reps.iter().enumerate() { if i > 0 { println!(); } print_who_else_human(rep); }
+            if ctx.json {
+                return if let [rep] = &reps[..] { ctx.emit_json(rep) } else { ctx.emit_json(&reps) };
+            }
+            for (i, rep) in reps.iter().enumerate() {
+                if i > 0 {
+                    println!();
+                }
+                print_who_else_human(rep);
+            }
             return Ok(());
         }
     }
     let (project, st) = query_status(ctx, all_overlaps)?;
-    if ctx.json { return ctx.emit_json(&st); }
+    if ctx.json {
+        return ctx.emit_json(&st);
+    }
     println!("Project: {}  Line: {}", project, st.line);
     if !st.layer_heads.is_empty() {
         let heads: Vec<String> = st.layer_heads.iter().map(|(l, oid)| format!("{l}@{}", short_oid(oid))).collect();
         println!("Heads:   {}", heads.join("  "));
     }
-    if let Some(ref w) = st.git_head_warning { println!("Warning: {w}"); }
-    if st.base_ahead > 0 || st.base_behind > 0 { println!("vs main: {} ahead, {} behind", st.base_ahead, st.base_behind); }
-    if let Some(ref ck) = st.latest_checkpoint { println!("Ckpt:    epoch {}{}", ck.epoch, ck.label.as_deref().map(|l| format!(" ({l})")).unwrap_or_default()); }
+    if let Some(ref w) = st.git_head_warning {
+        println!("Warning: {w}");
+    }
+    if st.base_ahead > 0 || st.base_behind > 0 {
+        println!("vs main: {} ahead, {} behind", st.base_ahead, st.base_behind);
+    }
+    if let Some(ref ck) = st.latest_checkpoint {
+        println!("Ckpt:    epoch {}{}", ck.epoch, ck.label.as_deref().map(|l| format!(" ({l})")).unwrap_or_default());
+    }
     if st.changes_by_layer.values().all(Vec::is_empty) {
-        if st.head_has_conflicts { println!("HEAD has unresolved conflicts (e.g. file/directory conflict) — resolve and run `layr snap --amend`."); }
-        else { println!("Working copy clean."); }
+        if st.head_has_conflicts {
+            println!("HEAD has unresolved conflicts (e.g. file/directory conflict) — resolve and run `layr snap --amend`.");
+        } else {
+            println!("Working copy clean.");
+        }
     } else {
         for (layer, items) in &st.changes_by_layer {
-            for e in items { println!("  {} [{layer}] {}", change_code(&e.kind), e.path); }
+            for e in items {
+                println!("  {} [{layer}] {}", change_code(&e.kind), e.path);
+            }
         }
     }
     let max = if all_overlaps { usize::MAX } else { 3 };
@@ -275,16 +355,31 @@ pub fn cmd_status(ctx: &CliCtx, paths: Vec<String>, all_overlaps: bool) -> Resul
             hidden |= paths.len() > max || lines.len() > max;
         }
         if !st.stale_overlap_lines.is_empty() {
-            println!("  ({} inactive >7d: {} — pass --all-overlaps)", st.stale_overlap_lines.len(), preview(&st.stale_overlap_lines, max));
+            println!(
+                "  ({} inactive >7d: {} — pass --all-overlaps)",
+                st.stale_overlap_lines.len(),
+                preview(&st.stale_overlap_lines, max)
+            );
         }
         if !st.unrecorded_overlap_lines.is_empty() {
-            println!("  ({} with no recorded activity, maybe inactive — run `layr sys sweep` once to record it)", st.unrecorded_overlap_lines.len());
+            println!(
+                "  ({} with no recorded activity, maybe inactive — run `layr sys sweep` once to record it)",
+                st.unrecorded_overlap_lines.len()
+            );
         }
     }
-    if !st.uncovered_lines.is_empty() { println!("{NOT_CHECKED}: {}", preview(&st.uncovered_lines, max)); }
-    if hidden { println!("(names shortened — pass --all-overlaps)"); }
-    if let Some(reason) = &st.full_scan_reason { eprintln!("layr: read every file of this live line: {reason}"); }
-    if !st.next.is_empty() { println!("Next:    {}", st.next.join("  |  ")); }
+    if !st.uncovered_lines.is_empty() {
+        println!("{NOT_CHECKED}: {}", preview(&st.uncovered_lines, max));
+    }
+    if hidden {
+        println!("(names shortened — pass --all-overlaps)");
+    }
+    if let Some(reason) = &st.full_scan_reason {
+        eprintln!("layr: read every file of this live line: {reason}");
+    }
+    if !st.next.is_empty() {
+        println!("Next:    {}", st.next.join("  |  "));
+    }
     Ok(())
 }
 
@@ -327,7 +422,9 @@ impl DiffArgs {
         let line = ctx.active_line();
         let layer = self.layer.as_deref().filter(|s| !s.is_empty());
         let lname = layer.unwrap_or("main");
-        if let Some(path) = self.path.filter(|s| !s.is_empty()) { self.paths.insert(0, path); }
+        if let Some(path) = self.path.filter(|s| !s.is_empty()) {
+            self.paths.insert(0, path);
+        }
         let exists = |path: &str| match ctx.cwd.join(path).symlink_metadata() {
             Ok(_) => Ok(true),
             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(false),
@@ -337,7 +434,10 @@ impl DiffArgs {
         let (base, target) = match (self.rev1.as_deref(), self.rev2.as_deref()) {
             (None, None) => (None, None),
             (None, Some(_)) => bail!("rev2 requires rev1"),
-            (Some(range), None) if (mcp || range != "..") && let Some((a, b)) = range.split_once("..") => {
+            (Some(range), None)
+                if (mcp || range != "..")
+                    && let Some((a, b)) = range.split_once("..") =>
+            {
                 let end = |r: &str| resolve(if r.is_empty() { "@" } else { r });
                 end(a)?.zip(end(b)?).unzip()
             }
@@ -347,7 +447,9 @@ impl DiffArgs {
             },
         };
         // CLI positional arguments can also be paths. MCP revision fields cannot.
-        if base.is_none() && let Some(a) = self.rev1.as_deref() {
+        if base.is_none()
+            && let Some(a) = self.rev1.as_deref()
+        {
             if mcp || !self.paths.is_empty() || (self.rev2.is_some() && !exists(a)?) {
                 bail!("unknown revision '{a}'; use -- for a deleted path");
             }
@@ -362,36 +464,60 @@ impl DiffArgs {
             let path = if Path::new(p).components().any(|c| c == std::path::Component::ParentDir) {
                 absolute = ctx.cwd.join(p);
                 absolute.to_str().context("non-UTF-8 path")?
-            } else { p };
-            if let Some(p) = resolve_cli_repo_path(ctx, &repo, &line, path)? { paths.push(p); }
+            } else {
+                p
+            };
+            if let Some(p) = resolve_cli_repo_path(ctx, &repo, &line, path)? {
+                paths.push(p);
+            }
         }
-        let selection = self.hunk.as_deref().map(|id| -> Result<_> {
-            let (key, n) = id.split_once('.').ok_or_else(|| anyhow!("expected a hunk ID.N from --compact"))?;
-            Ok((key, n.parse::<usize>()?))
-        }).transpose()?;
+        let selection = self
+            .hunk
+            .as_deref()
+            .map(|id| -> Result<_> {
+                let (key, n) = id.split_once('.').ok_or_else(|| anyhow!("expected a hunk ID.N from --compact"))?;
+                Ok((key, n.parse::<usize>()?))
+            })
+            .transpose()?;
         let auto = !mcp && !self.full && !self.stat && !self.compact && selection.is_none() && self.paths.is_empty();
         let mut diff = layr_core::conflict::Diff::new(self.compact || self.stat, selection.map(|(_, n)| n))
             .summaries(self.stat || auto, self.compact);
         repo.collect_diff_between(&line, layer, &paths, base.as_deref(), target.as_deref(), &mut diff)?;
         // A bare CLI path may have been deleted. In that case the diff identifies it.
-        if base.is_none() && diff.files == 0 && let Some(path) = &self.rev1 && !exists(path)? {
+        if base.is_none()
+            && diff.files == 0
+            && let Some(path) = &self.rev1
+            && !exists(path)?
+        {
             bail!("unknown revision or path '{path}'");
         }
-        if let Some((id, _)) = selection && (id != diff.id() || diff.patch.is_empty()) {
+        if let Some((id, _)) = selection
+            && (id != diff.id() || diff.patch.is_empty())
+        {
             bail!("stale or unknown hunk, refresh with --compact");
         }
         let bytes = diff.patch.len();
         let truncated = auto && (diff.files > 20 || bytes > 16_384);
         let mut body = if self.compact && diff.files > 0 {
             format!("hunk {}.N\n{}", diff.id(), diff.ranges)
-        } else if self.stat || truncated { diff.stat } else { diff.patch };
+        } else if self.stat || truncated {
+            diff.stat
+        } else {
+            diff.patch
+        };
         if !mcp && ctx.json {
-            body = format!("{}\n", serde_json::json!({
-                "rev1": self.rev1, "rev2": self.rev2, "layer": self.layer, "paths": self.paths,
-                "files": diff.files, "truncated": truncated, "diff": body,
-            }));
+            body = format!(
+                "{}\n",
+                serde_json::json!({
+                    "rev1": self.rev1, "rev2": self.rev2, "layer": self.layer, "paths": self.paths,
+                    "files": diff.files, "truncated": truncated, "diff": body,
+                })
+            );
         } else if !mcp && truncated {
-            body.push_str(&format!("... (diff auto-summarized: {} files, {bytes} bytes; pass a path, --compact or --full)\n", diff.files));
+            body.push_str(&format!(
+                "... (diff auto-summarized: {} files, {bytes} bytes; pass a path, --compact or --full)\n",
+                diff.files
+            ));
         }
         Ok(body)
     }
@@ -400,12 +526,20 @@ impl DiffArgs {
 /// Shared snapshot + live LayrFS (FUSE3) base-switch helper used by CLI & MCP.
 /// Always clears ONLY paths actually committed so unselected files, dirty sibling layers, and
 /// `.gitignore`-matched local artifacts are preserved untouched.
-pub fn execute_commit_and_sync(ctx: &CliCtx, repo: &Repo, line: &str, opts: CommitOptions) -> Result<Vec<layr_core::CommitRecord>> {
+pub fn execute_commit_and_sync(
+    ctx: &CliCtx,
+    repo: &Repo,
+    line: &str,
+    opts: CommitOptions,
+) -> Result<Vec<layr_core::CommitRecord>> {
     Ok(execute_commit_with_prev(ctx, repo, line, opts)?.0)
 }
 
 fn execute_commit_with_prev(
-    ctx: &CliCtx, repo: &Repo, line: &str, opts: CommitOptions,
+    ctx: &CliCtx,
+    repo: &Repo,
+    line: &str,
+    opts: CommitOptions,
 ) -> Result<(Vec<layr_core::CommitRecord>, BTreeMap<String, String>)> {
     let _ws_lock = repo.lock_line_workspace(line)?;
     let pre_line = repo.get_line(line)?;
@@ -421,50 +555,70 @@ fn execute_commit_with_prev(
             Err(reason) => eprintln!("layr: read every file of this live line: {reason}"),
         }
     }
-    if let Some(lr) = &pre_line && !is_fuse { check_native_view(repo, lr)?; }
+    if let Some(lr) = &pre_line
+        && !is_fuse
+    {
+        check_native_view(repo, lr)?;
+    }
     // Say why every file is read, as `status` does, instead of falling back without a word.
     opts.full_scan_notice = Some(|reason| eprintln!("layr: read every file of this live line: {reason}"));
     let commits = repo.commit_unlocked(line, opts)?;
-    if is_fuse
-        && let Ok(Some(updated_line)) = repo.get_line(line) {
-            let clear_paths = repo.committed_changed_paths(&prev_heads, &updated_line.layer_heads, &commits);
-            let ts = now_unix();
-            match host_try_switch_base(&ctx.home, &repo.project, line, ts, updated_line.layer_heads, false, clear_paths) {
-                crate::host_vfs::SwitchBaseStatus::Switched => {
-                    let ckpt_root = repo.line_checkpoints_dir(line);
-                    if let Ok(rd) = fs::read_dir(&ckpt_root) {
-                        for e in rd.flatten() {
-                            if e.file_name().to_str().is_some_and(|n| n.starts_with("v_") && n.ends_with(".meta.json")) {
-                                let _ = fs::remove_file(e.path());
-                            }
+    if is_fuse && let Ok(Some(updated_line)) = repo.get_line(line) {
+        let clear_paths = repo.committed_changed_paths(&prev_heads, &updated_line.layer_heads, &commits);
+        let ts = now_unix();
+        match host_try_switch_base(&ctx.home, &repo.project, line, ts, updated_line.layer_heads, false, clear_paths) {
+            crate::host_vfs::SwitchBaseStatus::Switched => {
+                let ckpt_root = repo.line_checkpoints_dir(line);
+                if let Ok(rd) = fs::read_dir(&ckpt_root) {
+                    for e in rd.flatten() {
+                        if e.file_name().to_str().is_some_and(|n| n.starts_with("v_") && n.ends_with(".meta.json")) {
+                            let _ = fs::remove_file(e.path());
                         }
                     }
-                    let _ = set_line_active_epoch(repo, line, 0);
                 }
-                crate::host_vfs::SwitchBaseStatus::NotMounted => {}
-                crate::host_vfs::SwitchBaseStatus::UnsupportedHost => {
-                    bail!("running LayrFS host is older than this CLI and does not support partial base switch; restart `layr host`");
-                }
-                crate::host_vfs::SwitchBaseStatus::Failed => {
-                    if crate::host_vfs::has_live_vfs_control(&ctx.home, &repo.project) {
-                        bail!("failed to switch live LayrFS base for line '{line}' after snap");
-                    }
+                let _ = set_line_active_epoch(repo, line, 0);
+            }
+            crate::host_vfs::SwitchBaseStatus::NotMounted => {}
+            crate::host_vfs::SwitchBaseStatus::UnsupportedHost => {
+                bail!("running LayrFS host is older than this CLI and does not support partial base switch; restart `layr host`");
+            }
+            crate::host_vfs::SwitchBaseStatus::Failed => {
+                if crate::host_vfs::has_live_vfs_control(&ctx.home, &repo.project) {
+                    bail!("failed to switch live LayrFS base for line '{line}' after snap");
                 }
             }
         }
+    }
     drop(_ws_lock);
     Ok((commits, prev_heads))
 }
 
-pub fn cmd_commit(ctx: &CliCtx, message: String, layer: Option<String>, amend: bool, allow_mixed: bool, paths: Vec<String>) -> Result<()> {
+pub fn cmd_commit(
+    ctx: &CliCtx,
+    message: String,
+    layer: Option<String>,
+    amend: bool,
+    allow_mixed: bool,
+    paths: Vec<String>,
+) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
-    let norm_paths = paths.into_iter().filter_map(|raw| {
-        if raw.is_empty() { Some(Err(anyhow!("path cannot be empty"))) } else { resolve_cli_repo_path(ctx, &repo, &line, &raw).transpose() }
-    }).collect::<Result<Vec<_>>>()?;
-    let (commits, prev_heads) = execute_commit_with_prev(ctx, &repo, &line, CommitOptions {
-        message, layer, allow_mixed, amend, paths: norm_paths, ..Default::default()
-    })?;
+    let norm_paths = paths
+        .into_iter()
+        .filter_map(|raw| {
+            if raw.is_empty() {
+                Some(Err(anyhow!("path cannot be empty")))
+            } else {
+                resolve_cli_repo_path(ctx, &repo, &line, &raw).transpose()
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (commits, prev_heads) = execute_commit_with_prev(
+        ctx,
+        &repo,
+        &line,
+        CommitOptions { message, layer, allow_mixed, amend, paths: norm_paths, ..Default::default() },
+    )?;
     ctx.emit_or(&commits, || {
         for c in &commits {
             let base = c.on_base.as_ref().map(|b| format!(" (on base {})", short_oid(&b.to_hex()))).unwrap_or_default();
@@ -473,9 +627,17 @@ pub fn cmd_commit(ctx: &CliCtx, message: String, layer: Option<String>, amend: b
             let cmp = if amend { prev_heads.get(&c.layer).map(String::as_str) } else { c.parents.first().map(String::as_str) };
             match repo.commit_file_changes_from(c, cmp) {
                 Ok(Some(mut files)) => {
-                    files.sort_by_key(|(k, _)| match k { FileChangeKind::Added => 0u8, FileChangeKind::Modified => 1, _ => 2 });
-                    for (k, p) in files.iter().take(20) { println!("  {} {p}", change_code(k)); }
-                    if files.len() > 20 { println!("  ... (+{} more)", files.len() - 20); }
+                    files.sort_by_key(|(k, _)| match k {
+                        FileChangeKind::Added => 0u8,
+                        FileChangeKind::Modified => 1,
+                        _ => 2,
+                    });
+                    for (k, p) in files.iter().take(20) {
+                        println!("  {} {p}", change_code(k));
+                    }
+                    if files.len() > 20 {
+                        println!("  ... (+{} more)", files.len() - 20);
+                    }
                 }
                 Ok(None) => {}
                 Err(e) => eprintln!("warning: could not list committed files: {e:#}"),
@@ -485,7 +647,12 @@ pub fn cmd_commit(ctx: &CliCtx, message: String, layer: Option<String>, amend: b
 }
 
 fn change_code(kind: &FileChangeKind) -> &'static str {
-    match kind { FileChangeKind::Added => "A", FileChangeKind::Modified => "M", FileChangeKind::Deleted => "D", FileChangeKind::Conflicted => "!" }
+    match kind {
+        FileChangeKind::Added => "A",
+        FileChangeKind::Modified => "M",
+        FileChangeKind::Deleted => "D",
+        FileChangeKind::Conflicted => "!",
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -500,13 +667,19 @@ pub struct LogFilter {
 
 fn parse_time_filter(raw: &str, end_of_day: bool) -> Result<i64> {
     let s = raw.trim();
-    if let Ok(ts) = s.parse::<i64>() { return Ok(ts); }
+    if let Ok(ts) = s.parse::<i64>() {
+        return Ok(ts);
+    }
     for (suffix, mult) in [("s", 1i64), ("m", 60), ("h", 3600), ("d", 86_400), ("w", 604_800)] {
-        if let Some(num_s) = s.strip_suffix(suffix) && let Ok(n) = num_s.parse::<i64>() {
+        if let Some(num_s) = s.strip_suffix(suffix)
+            && let Ok(n) = num_s.parse::<i64>()
+        {
             return Ok(now_unix().saturating_sub(n.saturating_mul(mult)));
         }
     }
-    if let Ok(ts) = s.parse::<jiff::Timestamp>() { return Ok(ts.as_second()); }
+    if let Ok(ts) = s.parse::<jiff::Timestamp>() {
+        return Ok(ts.as_second());
+    }
     if let Ok(date) = jiff::civil::Date::strptime("%Y-%m-%d", s) {
         let dt = if end_of_day { date.at(23, 59, 59, 0) } else { date.at(0, 0, 0, 0) };
         return Ok(jiff::tz::Offset::UTC.to_timestamp(dt).map_err(|_| anyhow!("invalid date '{raw}'"))?.as_second());
@@ -514,59 +687,109 @@ fn parse_time_filter(raw: &str, end_of_day: bool) -> Result<i64> {
     bail!("invalid date/time '{raw}' (expected YYYY-MM-DD, RFC3339, unix seconds, or relative like 24h / 7d)")
 }
 
-pub fn query_log(ctx: &CliCtx, revset: Option<&str>, layer: &str, limit: usize, filter: &LogFilter) -> Result<Vec<layr_core::CommitRecord>> {
-    if limit == 0 { return Ok(Vec::new()); }
+pub fn query_log(
+    ctx: &CliCtx,
+    revset: Option<&str>,
+    layer: &str,
+    limit: usize,
+    filter: &LogFilter,
+) -> Result<Vec<layr_core::CommitRecord>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
     let trimmed = revset.map(str::trim).filter(|s| !s.is_empty());
-    let is_compound = trimmed.is_some_and(|t| t.contains("..") || t.contains('|') || t.contains('&') || t.contains('(') || t.starts_with('~'));
+    let is_compound =
+        trimmed.is_some_and(|t| t.contains("..") || t.contains('|') || t.contains('&') || t.contains('(') || t.starts_with('~'));
     let since_ts = filter.since.as_deref().map(|s| parse_time_filter(s, false)).transpose()?;
     let until_ts = filter.until.as_deref().map(|s| parse_time_filter(s, true)).transpose()?;
     let author_lc = filter.author.as_deref().map(str::to_lowercase);
     let grep_lc = filter.grep.as_deref().map(str::to_lowercase);
     let mut norm_paths = Vec::new();
     for raw in &filter.paths {
-        if let Some(p) = resolve_cli_repo_path(ctx, &repo, &line, raw)? { norm_paths.push(p); }
+        if let Some(p) = resolve_cli_repo_path(ctx, &repo, &line, raw)? {
+            norm_paths.push(p);
+        }
     }
     let mut out = Vec::with_capacity(limit.min(64));
     let mut check_commit = |c: layr_core::CommitRecord| -> Result<bool> {
-        if since_ts.is_some_and(|s| c.timestamp < s) || until_ts.is_some_and(|u| c.timestamp > u)
+        if since_ts.is_some_and(|s| c.timestamp < s)
+            || until_ts.is_some_and(|u| c.timestamp > u)
             || author_lc.as_ref().is_some_and(|a| !c.author.to_lowercase().contains(a))
             || grep_lc.as_ref().is_some_and(|g| !c.message.to_lowercase().contains(g))
-        { return Ok(false); }
+        {
+            return Ok(false);
+        }
         if !norm_paths.is_empty() {
             let mut hit = false;
-            for p in &norm_paths { if repo.commit_touches_path_prefix(&c, p)? { hit = true; break; } }
-            if !hit { return Ok(false); }
+            for p in &norm_paths {
+                if repo.commit_touches_path_prefix(&c, p)? {
+                    hit = true;
+                    break;
+                }
+            }
+            if !hit {
+                return Ok(false);
+            }
         }
         if let Some(needle) = filter.pickaxe.as_deref().filter(|s| !s.is_empty())
             && !repo.commit_matches_pickaxe(&c, needle, &norm_paths)?
-        { return Ok(false); }
+        {
+            return Ok(false);
+        }
         out.push(c);
         Ok(out.len() >= limit)
     };
     let start = match trimmed {
         Some(expr) if is_compound => {
             for oid in repo.eval_revset(Some(&line), layer, expr)? {
-                if let Some(c) = repo.get_commit(&oid)? && check_commit(c)? { break; }
+                if let Some(c) = repo.get_commit(&oid)?
+                    && check_commit(c)?
+                {
+                    break;
+                }
             }
             return Ok(out);
         }
         Some(expr) => Some(repo.resolve_exact_rev(Some(&line), layer, expr)?),
         None => repo.resolve_single_rev(Some(&line), layer, "@")?,
     };
-    let Some(start) = start else { return Ok(Vec::new()); };
-    repo.log_first_parent_filtered(&start, layer, limit, since_ts, until_ts, author_lc.as_deref(), grep_lc.as_deref(), &norm_paths, filter.pickaxe.as_deref())
+    let Some(start) = start else {
+        return Ok(Vec::new());
+    };
+    repo.log_first_parent_filtered(
+        &start,
+        layer,
+        limit,
+        since_ts,
+        until_ts,
+        author_lc.as_deref(),
+        grep_lc.as_deref(),
+        &norm_paths,
+        filter.pickaxe.as_deref(),
+    )
 }
 
 pub fn cmd_log(ctx: &CliCtx, revset: Option<String>, layer: String, limit: usize, filter: LogFilter) -> Result<()> {
     let commits = query_log(ctx, revset.as_deref(), &layer, limit, &filter)?;
     ctx.emit_or(&commits, || {
-        if commits.is_empty() { println!("(no commits in layer '{layer}')"); return; }
+        if commits.is_empty() {
+            println!("(no commits in layer '{layer}')");
+            return;
+        }
         for c in &commits {
             let conf = if c.has_conflicts { " [CONFLICT]" } else { "" };
             let date = jiff::Timestamp::from_second(c.timestamp).map(|t| t.strftime("%Y-%m-%d").to_string()).unwrap_or_default();
-            println!("{}  {} [{}] ({}) {}{}", short_oid(&c.oid), date, c.layer, c.author, c.message.lines().next().unwrap_or(""), conf);
+            println!(
+                "{}  {} [{}] ({}) {}{}",
+                short_oid(&c.oid),
+                date,
+                c.layer,
+                c.author,
+                c.message.lines().next().unwrap_or(""),
+                conf
+            );
         }
     })
 }
@@ -612,24 +835,44 @@ pub fn cmd_show(ctx: &CliCtx, rev: String, layer: Option<String>) -> Result<()> 
     // Support `<rev>:<path>` exact-state file reading without materializing a workspace (#165).
     if let Some((rev_part, path_part)) = rev.split_once(':') {
         let file = query_show_file(ctx, if rev_part.is_empty() { "@" } else { rev_part }, path_part, layer.as_deref())?;
-        if ctx.json { ctx.emit_json(&file.into_dto())?; } else { crate::output(|out| out.write_all(&file.bytes)); }
+        if ctx.json {
+            ctx.emit_json(&file.into_dto())?;
+        } else {
+            crate::output(|out| out.write_all(&file.bytes));
+        }
         return Ok(());
     }
     let (c, changed_files, atts) = query_show_commit(ctx, &rev, layer.as_deref())?;
     if ctx.json {
-        return ctx.emit_json(&serde_json::json!({ "commit": c, "changed_files": changed_files, "attachments": compact_attachments_json(&atts) }));
+        return ctx.emit_json(
+            &serde_json::json!({ "commit": c, "changed_files": changed_files, "attachments": compact_attachments_json(&atts) }),
+        );
     }
     println!("commit {}\nlayer:     {}\nchange-id: {}\nauthor:    {}", c.oid, c.layer, c.change_id, c.author);
-    if !c.parents.is_empty() { println!("parents:   {}", c.parents.join(" ")); }
-    if let Some(ref b) = c.on_base { println!("on-base:   {}", b.to_hex()); }
-    if c.has_conflicts { println!("status:    CONFLICTED"); }
+    if !c.parents.is_empty() {
+        println!("parents:   {}", c.parents.join(" "));
+    }
+    if let Some(ref b) = c.on_base {
+        println!("on-base:   {}", b.to_hex());
+    }
+    if c.has_conflicts {
+        println!("status:    CONFLICTED");
+    }
     println!("\n    {}\n\nChanged files ({}):", c.message.trim(), changed_files.len());
-    for k in &changed_files { println!("  {k}"); }
+    for k in &changed_files {
+        println!("  {k}");
+    }
     crate::cmd_collab::print_attachments(&atts);
     Ok(())
 }
 
-pub fn query_blame_at(ctx: &CliCtx, rev: Option<&str>, path: &str, explicit_layer: Option<&str>, range: Option<(usize, usize)>) -> Result<layr_api::BlameAtRev> {
+pub fn query_blame_at(
+    ctx: &CliCtx,
+    rev: Option<&str>,
+    path: &str,
+    explicit_layer: Option<&str>,
+    range: Option<(usize, usize)>,
+) -> Result<layr_api::BlameAtRev> {
     let (repo, _, norm, oid) = resolve_file_at(ctx, path, explicit_layer, rev.unwrap_or("@"))?;
     repo.blame_at(&oid, &norm, range)
 }
@@ -644,8 +887,12 @@ pub fn cmd_blame(ctx: &CliCtx, path: String, rev: Option<String>, layer: Option<
         let legacy: Vec<_> = blame.rows.iter().map(|r| (short_oid(&r.oid), r.author.clone(), r.line, r.text.clone())).collect();
         return ctx.emit_json(&legacy);
     }
-    for row in &blame.rows { println!("{} ({:<12} {:>4}) {}", short_oid(&row.oid), row.author, row.line, row.text); }
-    if let Some(ref reason) = blame.truncated_reason { eprintln!("layr: blame history incomplete: {reason}"); }
+    for row in &blame.rows {
+        println!("{} ({:<12} {:>4}) {}", short_oid(&row.oid), row.author, row.line, row.text);
+    }
+    if let Some(ref reason) = blame.truncated_reason {
+        eprintln!("layr: blame history incomplete: {reason}");
+    }
     Ok(())
 }
 
@@ -690,7 +937,9 @@ fn print_who_else_human(rep: &layr_api::WhoElseReport) {
             println!("  ~ {}  [{}]", m.line, source_name(m.source));
         }
     }
-    if !rep.uncovered_lines.is_empty() { println!("  {NOT_CHECKED}: {}", rep.uncovered_lines.join(", ")); }
+    if !rep.uncovered_lines.is_empty() {
+        println!("  {NOT_CHECKED}: {}", rep.uncovered_lines.join(", "));
+    }
     for n in &rep.notes {
         let excerpt: String = n.body.lines().next().unwrap_or("").chars().take(240).collect();
         println!("  [{}] {}", n.tag, excerpt);
@@ -701,20 +950,32 @@ fn print_who_else_human(rep: &layr_api::WhoElseReport) {
 pub fn parse_line_range(raw: &str) -> Result<(usize, usize)> {
     let trimmed = raw.trim();
     if let Some((a, b)) = trimmed.split_once(',').or_else(|| trimmed.split_once('-')) {
-        Ok((a.trim().parse().map_err(|_| anyhow!("invalid start line '{a}'"))?, b.trim().parse().map_err(|_| anyhow!("invalid end line '{b}'"))?))
+        Ok((
+            a.trim().parse().map_err(|_| anyhow!("invalid start line '{a}'"))?,
+            b.trim().parse().map_err(|_| anyhow!("invalid end line '{b}'"))?,
+        ))
     } else {
         let line: usize = trimmed.parse().map_err(|_| anyhow!("invalid line number '{trimmed}'"))?;
         Ok((line, line))
     }
 }
 
-pub fn query_why(ctx: &CliCtx, rev: &str, path: &str, explicit_layer: Option<&str>, range: Option<(usize, usize)>) -> Result<layr_api::WhyReport> {
+pub fn query_why(
+    ctx: &CliCtx,
+    rev: &str,
+    path: &str,
+    explicit_layer: Option<&str>,
+    range: Option<(usize, usize)>,
+) -> Result<layr_api::WhyReport> {
     let (repo, line, norm, oid) = resolve_file_at(ctx, path, explicit_layer, rev)?;
     let mut rep = layr_collab::explain_why(&repo, &oid, &norm, range)?;
     // Embed active sibling edits/unlanded/queued status so pre-edit context takes 1 call.
     let live = host_try_who_else_verified(&repo, &norm);
     match repo.who_else(&line, &norm, live.as_ref()) {
-        Ok(who) => { rep.siblings = who.matches; rep.uncovered_siblings = who.uncovered_lines; }
+        Ok(who) => {
+            rep.siblings = who.matches;
+            rep.uncovered_siblings = who.uncovered_lines;
+        }
         Err(e) => rep.uncovered_siblings.push(format!("<sibling-lookup-error: {e}>")),
     }
     Ok(rep)
@@ -722,48 +983,93 @@ pub fn query_why(ctx: &CliCtx, rev: &str, path: &str, explicit_layer: Option<&st
 
 fn excerpt_line(s: &str, max_chars: usize) -> String {
     let line = s.lines().next().unwrap_or("").trim();
-    if line.chars().count() <= max_chars { line.to_string() }
-    else { format!("{}…", line.chars().take(max_chars).collect::<String>()) }
+    if line.chars().count() <= max_chars {
+        line.to_string()
+    } else {
+        format!("{}…", line.chars().take(max_chars).collect::<String>())
+    }
 }
 
 pub fn cmd_why(ctx: &CliCtx, path: String, rev: String, lines: Option<String>, layer: Option<String>) -> Result<()> {
     let range = lines.as_deref().map(parse_line_range).transpose()?;
     let rep = query_why(ctx, &rev, &path, layer.as_deref(), range)?;
-    if ctx.json { return ctx.emit_json(&rep); }
+    if ctx.json {
+        return ctx.emit_json(&rep);
+    }
     let range_hdr = rep.range.map(|r| format!(" L{}-{}", r.start_line, r.end_line)).unwrap_or_default();
     println!("{} @ {} [{}]{range_hdr} (first parent)", rep.path, short_oid(&rep.oid), rep.layer);
-    if rep.origins.is_empty() { println!("  (empty file — no lines attributed)"); }
+    if rep.origins.is_empty() {
+        println!("  (empty file — no lines attributed)");
+    }
     for origin in &rep.origins {
-        let spans = origin.spans.iter()
-            .map(|s| if s.start_line == s.end_line { format!("L{}", s.start_line) } else { format!("L{}-{}", s.start_line, s.end_line) })
-            .collect::<Vec<_>>().join(",");
-        if origin.unresolved { println!("  {spans}  unknown (blame incomplete: {})", origin.subject); continue; }
-        println!("  {spans}  {}{} ({}) — {}", short_oid(&origin.oid), if origin.merge { " [merge]" } else { "" }, origin.author, origin.subject);
+        let spans = origin
+            .spans
+            .iter()
+            .map(|s| {
+                if s.start_line == s.end_line {
+                    format!("L{}", s.start_line)
+                } else {
+                    format!("L{}-{}", s.start_line, s.end_line)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        if origin.unresolved {
+            println!("  {spans}  unknown (blame incomplete: {})", origin.subject);
+            continue;
+        }
+        println!(
+            "  {spans}  {}{} ({}) — {}",
+            short_oid(&origin.oid),
+            if origin.merge { " [merge]" } else { "" },
+            origin.author,
+            origin.subject
+        );
         for ch in &origin.changes {
-            let src = ch.source_head_oid.as_deref().filter(|&s| s != ch.head_oid).map(|s| format!(" from {}", short_oid(s))).unwrap_or_default();
+            let src = ch
+                .source_head_oid
+                .as_deref()
+                .filter(|&s| s != ch.head_oid)
+                .map(|s| format!(" from {}", short_oid(s)))
+                .unwrap_or_default();
             println!("      change {} [{} via {}{src}]: {}", ch.id, ch.status, basis_name(ch.basis), ch.title);
         }
-        if origin.source_head_unrecorded { println!("      note: original pre-landing source head is unrecorded"); }
+        if origin.source_head_unrecorded {
+            println!("      note: original pre-landing source head is unrecorded");
+        }
         for rv in &origin.reviews {
             let ex = excerpt_line(&rv.body, 280);
-            if ex.is_empty() { println!("      review [{}] by {}", rv.verdict, rv.author_peer); }
-            else { println!("      review [{}] by {}: {ex}", rv.verdict, rv.author_peer); }
+            if ex.is_empty() {
+                println!("      review [{}] by {}", rv.verdict, rv.author_peer);
+            } else {
+                println!("      review [{}] by {}: {ex}", rv.verdict, rv.author_peer);
+            }
         }
         for ck in &origin.checks {
-            let status = match ck.exit_code { Some(0) => "pass".into(), Some(c) => format!("fail({c})"), None => "unknown".into() };
+            let status = match ck.exit_code {
+                Some(0) => "pass".into(),
+                Some(c) => format!("fail({c})"),
+                None => "unknown".into(),
+            };
             println!("      check {} = {status} on {} [{}]", ck.name, short_oid(&ck.tested_oid), basis_name(ck.basis));
         }
-        for note in &origin.notes { println!("      note [{}] by {}: {}", note.tag, note.author_peer, excerpt_line(&note.body, 280)); }
+        for note in &origin.notes {
+            println!("      note [{}] by {}: {}", note.tag, note.author_peer, excerpt_line(&note.body, 280));
+        }
     }
     if !rep.path_notes.is_empty() {
         println!("\nNotes on '{}':", rep.path);
-        for note in &rep.path_notes { println!("  [{}] by {}: {}", note.tag, note.author_peer, excerpt_line(&note.body, 280)); }
+        for note in &rep.path_notes {
+            println!("  [{}] by {}: {}", note.tag, note.author_peer, excerpt_line(&note.body, 280));
+        }
     }
     if !rep.siblings.is_empty() {
         let parts: Vec<String> = rep.siblings.iter().map(|m| format!("{} ({})", m.line, source_name(m.source))).collect();
         println!("\nActive siblings on '{}': {}", rep.path, parts.join(", "));
     }
-    if let Some(ref reason) = rep.truncated_reason { eprintln!("layr: why history incomplete: {reason}"); }
+    if let Some(ref reason) = rep.truncated_reason {
+        eprintln!("layr: why history incomplete: {reason}");
+    }
     Ok(())
 }
 
@@ -780,16 +1086,17 @@ pub struct LandExtra {
 pub(crate) enum LandOutcome {
     Preview(serde_json::Value, bool),
     Queued(layr_collab::ChangeRecord),
-    Merged {
-        result: layr_core::MergeResult,
-        closed_line: Option<String>,
-        kept_open_reason: Option<String>,
-    },
+    Merged { result: layr_core::MergeResult, closed_line: Option<String>, kept_open_reason: Option<String> },
 }
 
 pub(crate) fn execute_land(
-    ctx: &CliCtx, rev: Option<String>, queue: bool, target_ref: Option<String>,
-    title: Option<String>, expect: Option<String>, extra: LandExtra,
+    ctx: &CliCtx,
+    rev: Option<String>,
+    queue: bool,
+    target_ref: Option<String>,
+    title: Option<String>,
+    expect: Option<String>,
+    extra: LandExtra,
 ) -> Result<LandOutcome> {
     if extra.preview && (queue || title.is_some() || extra.rebase || extra.close || extra.message.is_some()) {
         bail!("preview cannot queue, snapshot, rebase or close a line");
@@ -802,10 +1109,17 @@ pub(crate) fn execute_land(
         match &target_ref {
             Some(t) => {
                 let tb = t.strip_prefix("refs/heads/").unwrap_or(t);
-                if repo.get_line(tb)?.is_none() { bail!("target line '{tb}' not found (from --target '{t}')"); }
+                if repo.get_line(tb)?.is_none() {
+                    bail!("target line '{tb}' not found (from --target '{t}')");
+                }
                 tb.to_string()
             }
-            None if (rev.is_none() || rev.as_deref() == Some(line.as_str())) && line != "main" && repo.get_line("main")?.is_some() => "main".to_string(),
+            None if (rev.is_none() || rev.as_deref() == Some(line.as_str()))
+                && line != "main"
+                && repo.get_line("main")?.is_some() =>
+            {
+                "main".to_string()
+            }
             None => line.clone(),
         }
     };
@@ -816,14 +1130,21 @@ pub(crate) fn execute_land(
     // stale expect leaves the source line untouched! (Queued changes store `expect` on the change
     // for dequeue-time verification.)
     let resolved_expect = if !queue && let Some(ref exp_rev) = expect {
-        if exp_rev.trim().is_empty() { bail!("revision is empty"); }
+        if exp_rev.trim().is_empty() {
+            bail!("revision is empty");
+        }
         let exp_oid = repo.resolve_exact_rev(Some(&merge_dest_line), "main", exp_rev)?;
         let actual = repo.get_line(&merge_dest_line)?.and_then(|l| l.layer_heads.get("main").cloned());
         if actual.as_deref() != Some(exp_oid.as_str()) {
-            bail!("expected target line '{merge_dest_line}' at {exp_oid}, actual {}; source untouched", actual.as_deref().unwrap_or("<missing>"));
+            bail!(
+                "expected target line '{merge_dest_line}' at {exp_oid}, actual {}; source untouched",
+                actual.as_deref().unwrap_or("<missing>")
+            );
         }
         Some(exp_oid)
-    } else { None };
+    } else {
+        None
+    };
     // Check destination HEAD drift BEFORE `-m` auto-snap so a drifted target never leaves an
     // orphaned commit on the source line.
     if !queue && !extra.preview {
@@ -834,20 +1155,36 @@ pub(crate) fn execute_land(
     if let Some(msg) = extra.message {
         let (_, st) = query_status(ctx, false)?;
         if st.changes_by_layer.get(layr_core::MAIN_LAYER).is_some_and(|v| !v.is_empty()) {
-            execute_commit_and_sync(ctx, &repo, &line, CommitOptions { message: msg, layer: Some(layr_core::MAIN_LAYER.to_string()), ..Default::default() })?;
+            execute_commit_and_sync(
+                ctx,
+                &repo,
+                &line,
+                CommitOptions { message: msg, layer: Some(layr_core::MAIN_LAYER.to_string()), ..Default::default() },
+            )?;
         }
     }
     let rev_expr = rev.as_deref().unwrap_or("@");
-    if !extra.preview { repo.repair_pending_workspace(Repo::rev_line_name(Some(&line), rev_expr))?; }
+    if !extra.preview {
+        repo.repair_pending_workspace(Repo::rev_line_name(Some(&line), rev_expr))?;
+    }
     let check_source_clean = |expr: &str, resolved_oid: &str, strict_match: bool| -> Result<()> {
-        let from = match expr { "@" | "HEAD" | "head" => line.as_str(), name => name.strip_prefix("refs/heads/").unwrap_or(name) };
-        let Some(src) = repo.get_line(from)? else { return Ok(()); };
-        if extra.preview && src.name == merge_dest_line { bail!("cannot preview a line against itself"); }
+        let from = match expr {
+            "@" | "HEAD" | "head" => line.as_str(),
+            name => name.strip_prefix("refs/heads/").unwrap_or(name),
+        };
+        let Some(src) = repo.get_line(from)? else {
+            return Ok(());
+        };
+        if extra.preview && src.name == merge_dest_line {
+            bail!("cannot preview a line against itself");
+        }
         let at_head = src.layer_heads.get("main").map(String::as_str) == Some(resolved_oid);
         if src.mount_kind == "lazy" || (strict_match && !at_head) {
             bail!("landing requires a hydrated source line '{from}' at {resolved_oid}");
         }
-        if !at_head { return Ok(()); }
+        if !at_head {
+            return Ok(());
+        }
         repo.ensure_line_clean_for_tree_op(&src.name, "landing")?;
         if extra.preview && repo.workspace_changes(&src.name)?.iter().any(|(l, v)| l != layr_core::MAIN_LAYER && !v.is_empty()) {
             bail!("source line '{from}' has uncommitted changes; commit with `layr snap -m <message>` before landing");
@@ -859,11 +1196,17 @@ pub(crate) fn execute_land(
             let target_oid = repo.get_ref("main", target_ref_name)?.map(|r| r.target_oid);
             let bases: Vec<&str> = target_oid.iter().map(String::as_str).collect();
             if let Some(bad) = repo.first_conflicted_in_range(&bases, head_oid)? {
-                bail!("cannot queue into '{target_ref_name}' — commit {} in the landed range has unresolved conflicts; rewrite/squash or rebase cleanly first", short_oid(&bad));
+                bail!(
+                    "cannot queue into '{target_ref_name}' — commit {} in the landed range has unresolved conflicts; rewrite/squash or rebase cleanly first",
+                    short_oid(&bad)
+                );
             }
             Ok(())
         };
-        if let Some(ref r) = rev && r.starts_with("ch-") && let Some(existing) = layr_collab::get_change(&repo, r)? {
+        if let Some(ref r) = rev
+            && r.starts_with("ch-")
+            && let Some(existing) = layr_collab::get_change(&repo, r)?
+        {
             check_queue_range(&existing.target_ref, &existing.head_oid)?;
             return Ok(LandOutcome::Queued(layr_collab::queue_change_with_expect(&repo, r, expect.as_deref())?));
         }
@@ -888,9 +1231,13 @@ pub(crate) fn execute_land(
     let source = rev.as_deref().unwrap_or(&line);
     repo.check_rev_git_head_synced(Some(&line), source)?;
     let rebase_source_line = if extra.rebase && source != merge_dest_line {
-        if repo.get_line(source)?.is_none() { bail!("--rebase requires source '{source}' to be an existing line"); }
+        if repo.get_line(source)?.is_none() {
+            bail!("--rebase requires source '{source}' to be an existing line");
+        }
         Some(source)
-    } else { None };
+    } else {
+        None
+    };
 
     let max_attempts = if resolved_expect.is_none() && !extra.preview { 8 } else { 1 };
     let mut pinned_src_oid = repo.resolve_exact_rev(Some(&line), "main", rev_expr)?;
@@ -904,7 +1251,10 @@ pub(crate) fn execute_land(
                 let detail = if rb.conflicted_paths.is_empty() {
                     format!("rebase onto '{merge_dest_line}' left unresolved conflicts; resolve in '{rb_line}' before landing")
                 } else {
-                    format!("rebase onto '{merge_dest_line}' hit conflicts in: {}; resolve in '{rb_line}' before landing", rb.conflicted_paths.join(", "))
+                    format!(
+                        "rebase onto '{merge_dest_line}' hit conflicts in: {}; resolve in '{rb_line}' before landing",
+                        rb.conflicted_paths.join(", ")
+                    )
                 };
                 bail!("{detail}");
             }
@@ -927,21 +1277,34 @@ pub(crate) fn execute_land(
             // When syncing `main` into an unprotected feature line, ignore historical conflicted
             // commits that already live on `main` (Opus F3).
             let main_head = (merge_dest_line != "main" && protection.is_none())
-                .then(|| repo.get_line("main").ok().flatten().and_then(|l| l.layer_heads.get("main").cloned())).flatten();
+                .then(|| repo.get_line("main").ok().flatten().and_then(|l| l.layer_heads.get("main").cloned()))
+                .flatten();
             let mut bases = vec![prep.base_oid.as_str()];
-            if let Some(ref mh) = main_head { bases.push(mh.as_str()); }
+            if let Some(ref mh) = main_head {
+                bases.push(mh.as_str());
+            }
             let mut found = repo.first_conflicted_in_range(&bases, &merge_src_rev)?;
-            if found.is_none() && ref_base != prep.base_oid { found = repo.first_conflicted_in_range(&[ref_base], &prep.base_oid)?; }
+            if found.is_none() && ref_base != prep.base_oid {
+                found = repo.first_conflicted_in_range(&[ref_base], &prep.base_oid)?;
+            }
             found
         };
         if !extra.preview {
             if prep.has_conflicts && !allow_merge_conflicts {
-                let detail = if prep.conflicted_paths.is_empty() { "unresolved conflict markers".into() }
-                    else { format!("conflicts in: {}", prep.conflicted_paths.join(", ")) };
-                bail!("cannot land into '{merge_dest_line}' cleanly — {detail}. '{merge_dest_line}' left untouched. Resolve in '{line}' before landing.");
+                let detail = if prep.conflicted_paths.is_empty() {
+                    "unresolved conflict markers".into()
+                } else {
+                    format!("conflicts in: {}", prep.conflicted_paths.join(", "))
+                };
+                bail!(
+                    "cannot land into '{merge_dest_line}' cleanly — {detail}. '{merge_dest_line}' left untouched. Resolve in '{line}' before landing."
+                );
             }
             if let Some(ref bad) = range_conflict {
-                bail!("cannot land into '{merge_dest_line}' — commit {} in the landed range has unresolved conflicts; rewrite/squash or rebase cleanly before landing", short_oid(bad));
+                bail!(
+                    "cannot land into '{merge_dest_line}' — commit {} in the landed range has unresolved conflicts; rewrite/squash or rebase cleanly before landing",
+                    short_oid(bad)
+                );
             }
         }
         let (mut checks, mut caches) = (BTreeMap::new(), layr_run::GateCaches::default());
@@ -949,40 +1312,75 @@ pub(crate) fn execute_land(
         let mut failed = has_conflict;
         // A partial gate has no published cache outputs. Run it in order so
         // later checks see what their predecessors produced.
-        if !has_conflict && let Some(prot) = &protection
+        if !has_conflict
+            && let Some(prot) = &protection
             && (extra.preview || !repo.missing_required_checks(&prot.ref_name, &prep.candidate_oid)?.is_empty())
         {
-            if extra.preview && prep.base_ref_oid.as_ref() != Some(&prep.base_oid) { bail!("target ref differs from target line"); }
+            if extra.preview && prep.base_ref_oid.as_ref() != Some(&prep.base_oid) {
+                bail!("target ref differs from target line");
+            }
             for (i, name) in prot.checks.iter().enumerate() {
                 let job = extra.preview.then(|| layr_run::Job::new(&repo, None)).transpose()?.map(std::sync::Arc::new);
-                let res = caches.run(&repo, layr_run::RunSpec {
-                    job: job.clone(), rev: prep.candidate_oid.clone(), line_context: Some(line.clone()),
-                    preview: extra.preview.then(|| prep.base_oid.clone()), trusted_config_ref: Some(prot.ref_name.clone()),
-                    check_name: Some(name.clone()), save_caches: !extra.preview || i + 1 < prot.checks.len(), ..Default::default()
-                })?;
+                let res = caches.run(
+                    &repo,
+                    layr_run::RunSpec {
+                        job: job.clone(),
+                        rev: prep.candidate_oid.clone(),
+                        line_context: Some(line.clone()),
+                        preview: extra.preview.then(|| prep.base_oid.clone()),
+                        trusted_config_ref: Some(prot.ref_name.clone()),
+                        check_name: Some(name.clone()),
+                        save_caches: !extra.preview || i + 1 < prot.checks.len(),
+                        ..Default::default()
+                    },
+                )?;
                 if let Some(job) = job {
-                    if res.commit_oid != prep.candidate_oid { bail!("candidate changed during preview"); }
+                    if res.commit_oid != prep.candidate_oid {
+                        bail!("candidate changed during preview");
+                    }
                     failed |= res.exit_code != 0;
                     let report = crate::jobs::finish(&repo, &job, Ok((res, None)))?;
-                    checks.insert(name.clone(), serde_json::json!({"exit_code":report["exit_code"],"log_ref":report["log_ref"],"run_id":job.id}));
+                    checks.insert(
+                        name.clone(),
+                        serde_json::json!({"exit_code":report["exit_code"],"log_ref":report["log_ref"],"run_id":job.id}),
+                    );
                 } else if res.exit_code != 0 {
-                    bail!("protected ref '{}': required check '{name}' failed (exit {}) on {}; ref unchanged", prot.ref_name, res.exit_code, short_oid(&prep.candidate_oid));
+                    bail!(
+                        "protected ref '{}': required check '{name}' failed (exit {}) on {}; ref unchanged",
+                        prot.ref_name,
+                        res.exit_code,
+                        short_oid(&prep.candidate_oid)
+                    );
                 }
             }
         }
         if extra.preview {
-            let status = if has_conflict { "conflict" } else if failed { "failed" } else if checks.is_empty() { "unchecked" } else { "passed" };
+            let status = if has_conflict {
+                "conflict"
+            } else if failed {
+                "failed"
+            } else if checks.is_empty() {
+                "unchecked"
+            } else {
+                "passed"
+            };
             let candidate = repo.get_commit(&prep.candidate_oid)?.ok_or_else(|| anyhow!("preview candidate missing"))?;
             let apply = (!failed).then_some(["land", &merge_src_rev, "--target", &merge_dest_line, "--expect", &prep.base_oid]);
-            return Ok(LandOutcome::Preview(serde_json::json!({
-                "status": status, "source_oid": merge_src_rev, "target_oid": prep.base_oid, "candidate_oid": prep.candidate_oid,
-                "tree": candidate.tree_id, "target": merge_dest_line,
-                "conflicts": prep.conflicted_paths, "conflicted_commit": range_conflict, "checks": checks, "apply": apply,
-                "requires_approval": protection.is_some_and(|p| p.require_approval)
-            }), failed));
+            return Ok(LandOutcome::Preview(
+                serde_json::json!({
+                    "status": status, "source_oid": merge_src_rev, "target_oid": prep.base_oid, "candidate_oid": prep.candidate_oid,
+                    "tree": candidate.tree_id, "target": merge_dest_line,
+                    "conflicts": prep.conflicted_paths, "conflicted_commit": range_conflict, "checks": checks, "apply": apply,
+                    "requires_approval": protection.is_some_and(|p| p.require_approval)
+                }),
+                failed,
+            ));
         }
         match repo.finish_prepared_merge_with_caches(prep, &caches.roots()) {
-            Ok(res) => { final_res = Some(res); break; }
+            Ok(res) => {
+                final_res = Some(res);
+                break;
+            }
             Err(e) if attempt + 1 < max_attempts && e.is::<layr_core::repo::MergeTargetChanged>() => continue,
             Err(e) => return Err(e),
         }
@@ -992,41 +1390,62 @@ pub(crate) fn execute_land(
     res.union_merged = rebase_union;
     layr_core::add_union_merges(&mut res.union_merged, merge_union);
     let source_name = source.strip_prefix("refs/heads/").unwrap_or(source);
-    let source_line_name = if res.has_conflicts { None }
-        else if source_name != merge_dest_line && repo.get_line(source_name)?.is_some() { Some(source_name.to_owned()) }
-        else if merge_dest_line != line { Some(line.clone()) }
-        else { None };
+    let source_line_name = if res.has_conflicts {
+        None
+    } else if source_name != merge_dest_line && repo.get_line(source_name)?.is_some() {
+        Some(source_name.to_owned())
+    } else if merge_dest_line != line {
+        Some(line.clone())
+    } else {
+        None
+    };
     if let Some(ref src_line) = source_line_name
-        && let Err(err) = layr_cache::CacheManager::promote_landed_caches(&repo, src_line, &merge_dest_line, &landed_src_oid, &res.commit_oid)
+        && let Err(err) =
+            layr_cache::CacheManager::promote_landed_caches(&repo, src_line, &merge_dest_line, &landed_src_oid, &res.commit_oid)
     {
         eprintln!("warning: landed cleanly, but cache promotion from '{src_line}' to '{merge_dest_line}' skipped: {err:#}");
     }
-    let close_target = if !extra.close || res.has_conflicts { None }
-        else { source_line_name.filter(|s| s != "main") };
+    let close_target = if !extra.close || res.has_conflicts { None } else { source_line_name.filter(|s| s != "main") };
     let (mut closed_line, mut kept_open_reason) = (None, None);
     if let Some(target_to_close) = close_target {
         match close_line_checked_at_tip(ctx, &repo, &target_to_close, false, Some(&landed_src_oid)) {
             Ok(CloseOutcome::Closed) => closed_line = Some(target_to_close),
-            Ok(CloseOutcome::TipMoved(cur_tip)) => kept_open_reason = Some(format!(
-                "kept '{target_to_close}' open: tip ({}) differs from landed revision ({})",
-                cur_tip.as_deref().map(short_oid).unwrap_or_else(|| "<none>".to_string()), short_oid(&landed_src_oid)
-            )),
+            Ok(CloseOutcome::TipMoved(cur_tip)) => {
+                kept_open_reason = Some(format!(
+                    "kept '{target_to_close}' open: tip ({}) differs from landed revision ({})",
+                    cur_tip.as_deref().map(short_oid).unwrap_or_else(|| "<none>".to_string()),
+                    short_oid(&landed_src_oid)
+                ))
+            }
             Err(err) => kept_open_reason = Some(format!("kept '{target_to_close}' open: close failed after landing: {err:#}")),
         }
     }
     Ok(LandOutcome::Merged { result: res, closed_line, kept_open_reason })
 }
 
-pub(crate) fn land_merged_json(result: &layr_core::MergeResult, closed_line: Option<String>, kept_open_reason: Option<String>) -> Result<serde_json::Value> {
+pub(crate) fn land_merged_json(
+    result: &layr_core::MergeResult,
+    closed_line: Option<String>,
+    kept_open_reason: Option<String>,
+) -> Result<serde_json::Value> {
     let mut v = serde_json::to_value(result)?;
-    if let Some(closed) = closed_line { v["closed_line"] = closed.into(); }
-    if let Some(note) = kept_open_reason { v["kept_open_reason"] = note.into(); }
+    if let Some(closed) = closed_line {
+        v["closed_line"] = closed.into();
+    }
+    if let Some(note) = kept_open_reason {
+        v["kept_open_reason"] = note.into();
+    }
     Ok(v)
 }
 
 pub fn cmd_merge(
-    ctx: &CliCtx, rev: Option<String>, queue: bool, target_ref: Option<String>,
-    title: Option<String>, expect: Option<String>, extra: LandExtra,
+    ctx: &CliCtx,
+    rev: Option<String>,
+    queue: bool,
+    target_ref: Option<String>,
+    title: Option<String>,
+    expect: Option<String>,
+    extra: LandExtra,
 ) -> Result<i32> {
     match execute_land(ctx, rev, queue, target_ref, title, expect, extra)? {
         LandOutcome::Preview(report, failed) => {
@@ -1037,7 +1456,9 @@ pub fn cmd_merge(
             if ctx.json {
                 ctx.emit_json(&ch)?;
             } else {
-                let needs_review = ctx.open_repo().ok()
+                let needs_review = ctx
+                    .open_repo()
+                    .ok()
                     .and_then(|r| layr_collab::check_non_check_gate(&r, &ch.target_ref, Some(&ch.id)).ok())
                     .is_some_and(|m| m.iter().any(|x| x == "review:approve"));
                 let suffix = if needs_review { format!(" (needs `layr review approve {}`)", ch.id) } else { String::new() };
@@ -1051,10 +1472,15 @@ pub fn cmd_merge(
                 return Ok(exit);
             }
             print_union_merged(&res.union_merged);
-            if res.has_conflicts { println!("Merged into {} with conflicts in: {}", res.commit_oid, res.conflicted_paths.join(", ")); }
-            else if let Some(closed) = closed_line { println!("Merged cleanly -> {} (closed '{closed}')", res.commit_oid); }
-            else if let Some(note) = kept_open_reason { eprintln!("Merged cleanly -> {} ({note})", res.commit_oid); }
-            else { println!("Merged cleanly -> {}", res.commit_oid); }
+            if res.has_conflicts {
+                println!("Merged into {} with conflicts in: {}", res.commit_oid, res.conflicted_paths.join(", "));
+            } else if let Some(closed) = closed_line {
+                println!("Merged cleanly -> {} (closed '{closed}')", res.commit_oid);
+            } else if let Some(note) = kept_open_reason {
+                eprintln!("Merged cleanly -> {} ({note})", res.commit_oid);
+            } else {
+                println!("Merged cleanly -> {}", res.commit_oid);
+            }
             return Ok(exit);
         }
     }
@@ -1070,14 +1496,20 @@ pub(crate) fn print_union_merged(list: &[layr_core::UnionMerge]) {
 
 /// With `--json`, print a stop as JSON on stdout. The command still fails with exit code 1.
 fn emit_conflict_stop(ctx: &CliCtx, err: anyhow::Error) -> anyhow::Error {
-    if ctx.json && let Some(stop) = err.downcast_ref::<layr_core::ConflictStop>() { let _ = ctx.emit_json(stop); }
+    if ctx.json
+        && let Some(stop) = err.downcast_ref::<layr_core::ConflictStop>()
+    {
+        let _ = ctx.emit_json(stop);
+    }
     err
 }
 
 /// A result that did not stop: `stopped: false` next to `has_conflicts` and `conflicted_paths`.
 fn emit_unstopped_json<T: serde::Serialize>(ctx: &CliCtx, res: &T) -> Result<()> {
     let mut v = serde_json::to_value(res)?;
-    if let Some(obj) = v.as_object_mut() { obj.insert("stopped".into(), false.into()); }
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("stopped".into(), false.into());
+    }
     ctx.emit_json(&v)
 }
 
@@ -1091,7 +1523,9 @@ fn print_conflicts_kept(how: &str, paths: &[String], has_conflicts: bool) {
 
 /// `--stop-on-conflicts`, or `[rebase] stop_on_conflicts` in the line's effective `layr.toml`.
 fn stop_rebase_on_conflicts(repo: &layr_core::Repo, line: &str, flag: Option<bool>) -> Result<bool> {
-    if let Some(stop) = flag { return Ok(stop); }
+    if let Some(stop) = flag {
+        return Ok(stop);
+    }
     let path = repo.get_line(line)?.map(|l| PathBuf::from(l.path));
     Ok(repo.load_effective_config(path.as_deref())?.rebase.stop_on_conflicts.unwrap_or(false))
 }
@@ -1101,16 +1535,28 @@ pub fn cmd_rebase(ctx: &CliCtx, onto: String, stop_on_conflicts: Option<bool>) -
     let stop = stop_rebase_on_conflicts(&repo, &line, stop_on_conflicts)?;
     let onto_oid = repo.resolve_exact_rev(Some(&line), "main", &onto)?;
     let res = repo.rebase_with(&line, &onto, stop).map_err(|e| emit_conflict_stop(ctx, e))?;
-    if ctx.json { return emit_unstopped_json(ctx, &res); }
-    if res.base_oid.is_none() { // only when the line already contains `onto`
-        println!("Already up to date: line '{line}' already contains {onto} ({}); head stays at {}", short_oid(&onto_oid), short_oid(&res.commit_oid));
+    if ctx.json {
+        return emit_unstopped_json(ctx, &res);
+    }
+    if res.base_oid.is_none() {
+        // only when the line already contains `onto`
+        println!(
+            "Already up to date: line '{line}' already contains {onto} ({}); head stays at {}",
+            short_oid(&onto_oid),
+            short_oid(&res.commit_oid)
+        );
         return Ok(());
     }
     print_union_merged(&res.union_merged);
-    for oid in &res.dropped_commits { println!("dropped {}: its change is already in {onto}", short_oid(oid)); }
+    for oid in &res.dropped_commits {
+        println!("dropped {}: its change is already in {onto}", short_oid(oid));
+    }
     print_conflicts_kept("committed", &res.conflicted_paths, res.has_conflicts);
-    if res.has_conflicts { println!("Rebased onto {onto} -> {} with conflicts in: {}", short_oid(&res.commit_oid), res.conflicted_paths.join(", ")); }
-    else { println!("Rebased cleanly -> {}", short_oid(&res.commit_oid)); }
+    if res.has_conflicts {
+        println!("Rebased onto {onto} -> {} with conflicts in: {}", short_oid(&res.commit_oid), res.conflicted_paths.join(", "));
+    } else {
+        println!("Rebased cleanly -> {}", short_oid(&res.commit_oid));
+    }
     Ok(())
 }
 
@@ -1123,17 +1569,26 @@ pub fn cmd_stash_pop(ctx: &CliCtx, stash_ref: Option<String>, stop_on_conflicts:
     let (repo, line) = (ctx.open_repo()?, ctx.active_line());
     let stop = stop_rebase_on_conflicts(&repo, &line, stop_on_conflicts)?;
     let res = repo.stash_pop_with(&line, stash_ref.as_deref(), stop).map_err(|e| emit_conflict_stop(ctx, e))?;
-    if ctx.json { return emit_unstopped_json(ctx, &res); }
+    if ctx.json {
+        return emit_unstopped_json(ctx, &res);
+    }
     print_union_merged(&res.union_merged);
     print_conflicts_kept("written", &res.conflicted_paths, res.has_conflicts);
-    if res.has_conflicts { println!("Restored stash into working tree with conflicts ({} file(s)); stash kept", res.conflicted_paths.len()); }
-    else { println!("Restored stash into working tree (head unchanged at {})", short_oid(&res.commit_oid)); }
+    if res.has_conflicts {
+        println!("Restored stash into working tree with conflicts ({} file(s)); stash kept", res.conflicted_paths.len());
+    } else {
+        println!("Restored stash into working tree (head unchanged at {})", short_oid(&res.commit_oid));
+    }
     Ok(())
 }
 
 pub fn cmd_stash_list(ctx: &CliCtx) -> Result<()> {
     let refs = ctx.open_repo()?.list_refs(Some("main"), Some("refs/stash/"))?;
-    ctx.emit_or(&refs, || for r in &refs { println!("{} -> {}", r.name, short_oid(&r.target_oid)); })
+    ctx.emit_or(&refs, || {
+        for r in &refs {
+            println!("{} -> {}", r.name, short_oid(&r.target_oid));
+        }
+    })
 }
 
 fn run_single_commit_op(
@@ -1147,7 +1602,9 @@ fn run_single_commit_op(
     let line = ctx.active_line();
     let stop = stop_rebase_on_conflicts(&repo, &line, stop_on_conflicts)?;
     let res = op(&repo, &line, rev, stop).map_err(|e| emit_conflict_stop(ctx, e))?;
-    if ctx.json { return emit_unstopped_json(ctx, &res); }
+    if ctx.json {
+        return emit_unstopped_json(ctx, &res);
+    }
     print_union_merged(&res.union_merged);
     print_conflicts_kept("committed", &res.conflicted_paths, res.has_conflicts);
     println!("{verb} {rev} -> {} (conflicts={})", short_oid(&res.commit_oid), res.has_conflicts);
@@ -1188,9 +1645,14 @@ fn record_rejection(repo: &Repo, head: Option<&str>, reason: &str, paths: Vec<St
 /// Close and MCP checkpoint rollback annotate only discarded files. Empty paths
 /// would attach a note to every file on a shared base commit.
 pub(crate) fn discard<T>(
-    repo: &Repo, line: &str, reason: Option<&str>, action: impl FnOnce() -> Result<T>,
+    repo: &Repo,
+    line: &str,
+    reason: Option<&str>,
+    action: impl FnOnce() -> Result<T>,
 ) -> Result<(T, Option<anyhow::Error>)> {
-    let Some(reason) = reason.filter(|s| !s.trim().is_empty()) else { return Ok((action()?, None)); };
+    let Some(reason) = reason.filter(|s| !s.trim().is_empty()) else {
+        return Ok((action()?, None));
+    };
     let (head, paths) = line_rejection(repo, line)?;
     let result = action()?;
     // A note failure must never prompt a retry of the successful action.
@@ -1207,7 +1669,10 @@ pub(crate) fn require_ctx_line(ctx: &CliCtx, repo: &Repo, what: &str) -> Result<
                 let root = fs::canonicalize(&line.path).unwrap_or_else(|_| PathBuf::from(&line.path));
                 let cwd = fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
                 if cwd != root && !cwd.starts_with(&root) {
-                    bail!("{what}, and {} is not inside line '{name}'; cd into a line folder or pass -l <line>", ctx.cwd.display());
+                    bail!(
+                        "{what}, and {} is not inside line '{name}'; cd into a line folder or pass -l <line>",
+                        ctx.cwd.display()
+                    );
                 }
             }
             Ok(())
@@ -1217,23 +1682,33 @@ pub(crate) fn require_ctx_line(ctx: &CliCtx, repo: &Repo, what: &str) -> Result<
 }
 
 pub(crate) fn undo_with_fuse_sync(
-    ctx: &CliCtx, repo: &Repo, expected_op_id: Option<&str>, reason: Option<&str>,
+    ctx: &CliCtx,
+    repo: &Repo,
+    expected_op_id: Option<&str>,
+    reason: Option<&str>,
 ) -> Result<(layr_core::OpLogEntry, Option<anyhow::Error>)> {
     if ctx.explicit_line.is_some() || expected_op_id.is_none() {
         require_ctx_line(ctx, repo, "undo without `--op <id>` (MCP: expected_op_id) takes back an op of one line")?;
     }
     // Use the same before/after pair for live mounts and project-wide undo attribution.
     let reason = reason.filter(|s| !s.trim().is_empty());
-    let before: BTreeMap<_, _> = repo.list_lines().unwrap_or_default().into_iter()
+    let before: BTreeMap<_, _> = repo
+        .list_lines()
+        .unwrap_or_default()
+        .into_iter()
         .filter(|l| reason.is_some() || l.mount_kind == "fuse")
-        .map(|l| (l.name, (l.mount_kind, l.layer_heads))).collect();
+        .map(|l| (l.name, (l.mount_kind, l.layer_heads)))
+        .collect();
     let op = repo.undo_expected_for_line(Some(&ctx.active_line()), expected_op_id)?;
-    if matches!(op.kind.as_str(), "line_new" | "line_fork") { crate::host_vfs::trigger_trash_reap(&ctx.home); }
+    if matches!(op.kind.as_str(), "line_new" | "line_fork") {
+        crate::host_vfs::trigger_trash_reap(&ctx.home);
+    }
     let mut moved = BTreeMap::new();
     let empty = BTreeMap::new();
     for l in repo.list_lines().unwrap_or_default() {
         let prior = before.get(&l.name);
-        if reason.is_some() && let Some((_, heads)) = prior
+        if reason.is_some()
+            && let Some((_, heads)) = prior
             && let (Some(old), Some(new)) = (heads.get("main"), l.layer_heads.get("main"))
             && old != new
         {
@@ -1244,16 +1719,19 @@ pub(crate) fn undo_with_fuse_sync(
             let prev = prev_fuse.unwrap_or(&empty);
             let mut clear = repo.committed_changed_paths(prev, &l.layer_heads, &[]);
             clear.extend(repo.committed_changed_paths(&l.layer_heads, prev, &[]));
-            clear.sort(); clear.dedup();
+            clear.sort();
+            clear.dedup();
             let _ = host_try_switch_base(&ctx.home, &repo.project, &l.name, now_unix(), l.layer_heads, false, clear);
         }
     }
     let warning = reason.and_then(|reason| {
-        let head = moved.values().next().map(|(_, oid)| oid.clone())
-            .or_else(|| main_head(repo, &ctx.active_line()).ok().flatten());
+        let head =
+            moved.values().next().map(|(_, oid)| oid.clone()).or_else(|| main_head(repo, &ctx.active_line()).ok().flatten());
         let mut paths = Vec::new();
         for (old, new) in moved.values() {
-            if let Ok(Some(diff)) = repo.changed_paths_between(new, old) { paths.extend(diff); }
+            if let Ok(Some(diff)) = repo.changed_paths_between(new, old) {
+                paths.extend(diff);
+            }
         }
         record_rejection(repo, head.as_deref(), reason, paths).err()
     });
@@ -1274,31 +1752,51 @@ pub fn cmd_undo(ctx: &CliCtx, expected_op_id: Option<String>, reason: Option<&st
 
 pub fn cmd_op_log(ctx: &CliCtx, limit: usize) -> Result<()> {
     let ops = ctx.open_repo()?.op_log(limit)?;
-    ctx.emit_or(&ops, || for op in &ops { println!("{}  [{}] {}", op.op_id, op.kind, op.summary); })
+    ctx.emit_or(&ops, || {
+        for op in &ops {
+            println!("{}  [{}] {}", op.op_id, op.kind, op.summary);
+        }
+    })
 }
 
 /// RAII guard tracking directories atomically created by this operation (`fs::create_dir`),
 /// guaranteeing pre-existing directories are never removed on rollback or concurrent races.
 pub(crate) struct OwnedDirsGuard(Vec<PathBuf>);
 impl OwnedDirsGuard {
-    pub(crate) fn new() -> Self { Self(Vec::new()) }
+    pub(crate) fn new() -> Self {
+        Self(Vec::new())
+    }
     pub(crate) fn create_fresh(&mut self, p: &Path) -> Result<()> {
-        if let Some(par) = p.parent() { fs::create_dir_all(par)?; }
-        fs::create_dir(p).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists {
-            anyhow!("refusing to overwrite occupied destination '{}'", p.display())
-        } else { e.into() })?;
+        if let Some(par) = p.parent() {
+            fs::create_dir_all(par)?;
+        }
+        fs::create_dir(p).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                anyhow!("refusing to overwrite occupied destination '{}'", p.display())
+            } else {
+                e.into()
+            }
+        })?;
         self.0.push(p.to_path_buf());
         Ok(())
     }
-    pub(crate) fn disarm(mut self) { self.0.clear(); }
+    pub(crate) fn disarm(mut self) {
+        self.0.clear();
+    }
 }
 impl Drop for OwnedDirsGuard {
-    fn drop(&mut self) { for p in self.0.iter().rev() { let _ = fs::remove_dir_all(p); } }
+    fn drop(&mut self) {
+        for p in self.0.iter().rev() {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
 }
 
 fn ensure_project_subdir_safe(repo: &Repo, sub: &str) -> Result<PathBuf> {
     let dir = repo.project_dir.join(sub);
-    if dir.symlink_metadata().is_err() { fs::create_dir_all(&dir)?; }
+    if dir.symlink_metadata().is_err() {
+        fs::create_dir_all(&dir)?;
+    }
     repo.validated_project_subdir(sub).ok_or_else(|| anyhow!("refusing to use unsafe or symlinked project subdir '{sub}'"))
 }
 
@@ -1342,7 +1840,9 @@ pub struct LineNewArgs {
 
 /// A name for a new line. The words that list workspaces are refused here only: older lines can have them.
 fn validate_new_line_name(name: &str) -> Result<()> {
-    if matches!(name, "ls" | "list" | "lines") { bail!("'{name}' cannot be a workspace name; use `layr ls` to list workspaces"); }
+    if matches!(name, "ls" | "list" | "lines") {
+        bail!("'{name}' cannot be a workspace name; use `layr ls` to list workspaces");
+    }
     Repo::validate_line_name(name)
 }
 
@@ -1353,7 +1853,9 @@ pub(crate) fn create_line_with_policy(repo: &Repo, mounts: &[String], args: Line
     let write_policy = layr_vfs_core::WritePolicy { read_only, allow_write, deny_write };
     // Retained work is restored into a local native copy on every platform.
     let replay = from.as_deref().is_some_and(|r| r.starts_with("run:"));
-    if replay && has_write_policy { bail!("run inputs cannot be combined with write-policy flags"); }
+    if replay && has_write_policy {
+        bail!("run inputs cannot be combined with write-policy flags");
+    }
     if !replay && attach_path.is_none() {
         #[cfg(target_os = "macos")]
         crate::host_vfs::ensure_fskit_manifest(repo)?;
@@ -1363,27 +1865,45 @@ pub(crate) fn create_line_with_policy(repo: &Repo, mounts: &[String], args: Line
             return create_live_line(repo, name, heads, None, mounts, write_policy, volume);
         }
     }
-    if has_write_policy { bail!("write policy requires a live LayrFS host (Linux FUSE3 or a mounted macOS FSKit project)"); }
+    if has_write_policy {
+        bail!("write policy requires a live LayrFS host (Linux FUSE3 or a mounted macOS FSKit project)");
+    }
     let fresh_checkout = attach_path.is_none() && !replay;
-    let (line, mut caches) = repo.create_native_line_prepared(&name, from.as_deref(), attach_path.as_deref(), !no_private, None, |line, lowered| {
-        let cache_existed = repo.project_dir.join("caches").join(&line.name).symlink_metadata().is_ok();
-        let outcomes = crate::cmd_collab::warm_line_mode(repo, line, mounts, None, false, fresh_checkout, from.as_deref(), Some(lowered))?;
-        if !cache_existed { repo.mark_line_cache_owner(line); }
-        Ok(outcomes)
-    })?;
+    let (line, mut caches) =
+        repo.create_native_line_prepared(&name, from.as_deref(), attach_path.as_deref(), !no_private, None, |line, lowered| {
+            let cache_existed = repo.project_dir.join("caches").join(&line.name).symlink_metadata().is_ok();
+            let outcomes = crate::cmd_collab::warm_line_mode(
+                repo,
+                line,
+                mounts,
+                None,
+                false,
+                fresh_checkout,
+                from.as_deref(),
+                Some(lowered),
+            )?;
+            if !cache_existed {
+                repo.mark_line_cache_owner(line);
+            }
+            Ok(outcomes)
+        })?;
     crate::cmd_collab::report_missing(&mut caches, mounts);
     Ok(CreatedLine { line, caches })
 }
 
 pub fn cmd_line_list(ctx: &CliCtx) -> Result<()> {
     let repo = ctx.open_repo()?;
-    if ctx.json { return ctx.emit_json(&repo.line_summaries()?); }
+    if ctx.json {
+        return ctx.emit_json(&repo.line_summaries()?);
+    }
     for l in repo.list_lines()? {
         let head = l.layer_heads.get(layr_core::MAIN_LAYER).map(|h| short_oid(h)).unwrap_or_else(|| "empty".into());
         println!("{:<18} {:<10} last_dirty={:<3} {}", l.name, head, l.dirty_paths.len(), l.path);
     }
     let archived = repo.list_archived_lines()?.len();
-    if archived > 0 { println!("({archived} archived lines not shown: `layr sys archive --list`)"); }
+    if archived > 0 {
+        println!("({archived} archived lines not shown: `layr sys archive --list`)");
+    }
     Ok(())
 }
 
@@ -1391,8 +1911,11 @@ fn check_offline_state(repo: &Repo, line: &layr_core::LineRecord) -> Result<()> 
     let dir = repo.project_dir.join("vfs-state").join(line.storage_key());
     let journal = dir.join("journal.bin");
     let epochs = dir.join("epochs");
-    if journal.try_exists()? && layr_vfs_core::MetadataJournal::read_complete_ops(&journal)?
-        .iter().any(|op| !matches!(op, layr_vfs_core::JournalOp::ManagedLink { .. })) {
+    if journal.try_exists()?
+        && layr_vfs_core::MetadataJournal::read_complete_ops(&journal)?
+            .iter()
+            .any(|op| !matches!(op, layr_vfs_core::JournalOp::ManagedLink { .. }))
+    {
         bail!("line '{}' has offline LayrFS state, mount it and preserve the edits first", line.name);
     }
     if epochs.try_exists()? {
@@ -1409,7 +1932,9 @@ fn check_offline_state(repo: &Repo, line: &layr_core::LineRecord) -> Result<()> 
 // Older macOS clients exposed a native checkout and an independent writable
 // FSKit upper under the same name. A native scan cannot see the latter.
 fn check_native_view(repo: &Repo, line: &layr_core::LineRecord) -> Result<Option<String>> {
-    if !repo.has_legacy_fskit_view(line)? { return Ok(None); }
+    if !repo.has_legacy_fskit_view(line)? {
+        return Ok(None);
+    }
     let Some(fm) = crate::host_vfs::fskit_monitor(repo, &line.name)? else {
         check_offline_state(repo, line)?;
         return Ok(None);
@@ -1434,9 +1959,15 @@ pub(crate) fn close_line_checked(ctx: &CliCtx, repo: &Repo, name: &str, force: b
 /// Close line `name` cleanly. When `expected_tip` is `Some`, verifies `main` head matches
 /// under the workspace lock; returns `TipMoved` without closing if it moved.
 fn close_line_checked_at_tip(
-    ctx: &CliCtx, repo: &Repo, name: &str, force: bool, expected_tip: Option<&str>,
+    ctx: &CliCtx,
+    repo: &Repo,
+    name: &str,
+    force: bool,
+    expected_tip: Option<&str>,
 ) -> Result<CloseOutcome> {
-    if name == layr_core::MAIN_LAYER { bail!("cannot delete primary line 'main'"); }
+    if name == layr_core::MAIN_LAYER {
+        bail!("cannot delete primary line 'main'");
+    }
     let tip_moved = |lr: &layr_core::LineRecord| -> Option<CloseOutcome> {
         let exp = expected_tip?;
         let cur = lr.layer_heads.get("main").cloned();
@@ -1444,7 +1975,9 @@ fn close_line_checked_at_tip(
     };
     let mut ws_lock = repo.lock_line_workspace(name)?;
     let mut lr = repo.require_line(name)?;
-    if let Some(moved) = tip_moved(&lr) { return Ok(moved); }
+    if let Some(moved) = tip_moved(&lr) {
+        return Ok(moved);
+    }
     let native = lr.mount_kind != "fuse";
     let closed = |ws_lock| {
         drop(ws_lock);
@@ -1452,7 +1985,9 @@ fn close_line_checked_at_tip(
         Ok(CloseOutcome::Closed)
     };
     if native && !repo.has_legacy_fskit_view(&lr)? {
-        if !force { repo.check_line_clean_for_delete_unlocked(name)?; }
+        if !force {
+            repo.check_line_clean_for_delete_unlocked(name)?;
+        }
         repo.delete_checked_line(name, force)?;
         return closed(ws_lock);
     }
@@ -1461,7 +1996,9 @@ fn close_line_checked_at_tip(
             if force { Ok(None) } else { check_native_view(repo, lr) }
         } else if lr.is_attached {
             let token = crate::host_vfs::fskit_monitor(repo, name)?.map(|fm| fm.token);
-            if token.is_none() && !force { bail!("mount the FSKit project before closing '{name}'"); }
+            if token.is_none() && !force {
+                bail!("mount the FSKit project before closing '{name}'");
+            }
             Ok(token)
         } else {
             Ok(host_try_fsmonitor(&ctx.home, &repo.project, name, "0").map(|fm| fm.token))
@@ -1470,7 +2007,9 @@ fn close_line_checked_at_tip(
     let mut token = refresh_token(&lr)?;
     if !native && !lr.is_attached && !force && token.is_none() {
         if lr.storage_id.is_none() {
-            bail!("line '{name}' is a legacy LayrFS line (no storage id) and cannot be remounted to verify cleanliness; pass --force to close it");
+            bail!(
+                "line '{name}' is a legacy LayrFS line (no storage id) and cannot be remounted to verify cleanliness; pass --force to close it"
+            );
         }
         let orig_id = (lr.storage_id.clone(), lr.mount_kind.clone(), lr.is_attached);
         drop(ws_lock);
@@ -1480,15 +2019,21 @@ fn close_line_checked_at_tip(
         if (lr.storage_id.clone(), lr.mount_kind.clone(), lr.is_attached) != orig_id {
             bail!("line '{name}' was replaced concurrently while recovering; retry");
         }
-        if let Some(moved) = tip_moved(&lr) { return Ok(moved); }
-        if recovered { token = refresh_token(&lr)?; }
+        if let Some(moved) = tip_moved(&lr) {
+            return Ok(moved);
+        }
+        if recovered {
+            token = refresh_token(&lr)?;
+        }
     }
     let mut attempt = 0;
     let detached = loop {
         attempt += 1;
         if !force {
             if !native && token.is_none() {
-                bail!("line '{name}' is an offline LayrFS line; start or restart `layr host` to verify cleanliness or pass --force");
+                bail!(
+                    "line '{name}' is an offline LayrFS line; start or restart `layr host` to verify cleanliness or pass --force"
+                );
             }
             // On a mounted line the scan sees ignored files and reverted edits.
             repo.check_line_clean_for_delete_unlocked(name)?;
@@ -1504,11 +2049,15 @@ fn close_line_checked_at_tip(
         bail!("failed to unmount live LayrFS line '{name}', refusing to delete active mount");
     }
     #[cfg(target_os = "linux")]
-    if detached == Detach::Absent && !native && !lr.is_attached && force
-        && let Some(lines_dir) = repo.validated_project_subdir("lines") {
-            let key = format!("{}/{name}", repo.project);
-            crate::host_vfs::recovery::detach_dead_mount(&lines_dir.join(name), &key)?;
-        }
+    if detached == Detach::Absent
+        && !native
+        && !lr.is_attached
+        && force
+        && let Some(lines_dir) = repo.validated_project_subdir("lines")
+    {
+        let key = format!("{}/{name}", repo.project);
+        crate::host_vfs::recovery::detach_dead_mount(&lines_dir.join(name), &key)?;
+    }
     if !force && detached != Detach::Checked {
         if native {
             // Legacy native FSKit close: always recheck detached journal when detach was not
@@ -1536,20 +2085,16 @@ fn validate_expect_tip(exp: &str) -> Result<&str> {
     Ok(exp)
 }
 
-pub fn cmd_line_delete(
-    ctx: &CliCtx, name: String, force: bool, reason: Option<&str>, expect_tip: Option<&str>,
-) -> Result<()> {
+pub fn cmd_line_delete(ctx: &CliCtx, name: String, force: bool, reason: Option<&str>, expect_tip: Option<&str>) -> Result<()> {
     let expected = expect_tip.map(validate_expect_tip).transpose()?;
     let repo = ctx.open_repo()?;
-    let (_, warning) = discard(&repo, &name, reason, || {
-        match close_line_checked_at_tip(ctx, &repo, &name, force, expected)? {
-            CloseOutcome::Closed => Ok(()),
-            CloseOutcome::TipMoved(cur) => bail!(
-                "kept '{name}' open: tip ({}) differs from --expect-tip ({})",
-                cur.as_deref().map(short_oid).unwrap_or_else(|| "<none>".to_string()),
-                expected.map(short_oid).unwrap_or_default()
-            ),
-        }
+    let (_, warning) = discard(&repo, &name, reason, || match close_line_checked_at_tip(ctx, &repo, &name, force, expected)? {
+        CloseOutcome::Closed => Ok(()),
+        CloseOutcome::TipMoved(cur) => bail!(
+            "kept '{name}' open: tip ({}) differs from --expect-tip ({})",
+            cur.as_deref().map(short_oid).unwrap_or_else(|| "<none>".to_string()),
+            expected.map(short_oid).unwrap_or_default()
+        ),
     })?;
     warn_reason_note("line closed", warning);
     ctx.emit_or(&serde_json::json!({ "closed": name, "force": force }), || println!("Deleted line '{name}'"))
@@ -1565,8 +2110,13 @@ fn configure_live_git_fsmonitor(repo: &Repo, git_dir: &Path, line: &str) -> Resu
     Ok(hook)
 }
 
-fn create_live_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, String>,
-    source: Option<&layr_core::LineRecord>, mounts: &[String], write_policy: layr_vfs_core::WritePolicy,
+fn create_live_line(
+    repo: &Repo,
+    name: String,
+    layer_heads: BTreeMap<String, String>,
+    source: Option<&layr_core::LineRecord>,
+    mounts: &[String],
+    write_policy: layr_vfs_core::WritePolicy,
     volume: Option<PathBuf>,
 ) -> Result<CreatedLine> {
     let _locks = repo.lock_line_creation(&name, source)?;
@@ -1583,10 +2133,21 @@ fn create_live_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, Str
     let state = ensure_project_subdir_safe(repo, "vfs-state")?.join(&sid);
     owned.create_fresh(&state)?;
     let line = layr_core::LineRecord {
-        name: name.clone(), path: mount.to_string_lossy().into_owned(), mount_kind: "fuse".into(),
-        layer_heads, active_epoch: 0, attached_ref: Some(format!("refs/heads/{name}")), change_id: layr_core::new_change_id(),
-        dirty_paths: Vec::new(), unlanded_paths: Vec::new(), storage_id: Some(sid), is_attached: volume.is_some(), created_at: now_unix(),
-        write_activity: Default::default(), write_activity_gen: 0, pending_workspace_op: false,
+        name: name.clone(),
+        path: mount.to_string_lossy().into_owned(),
+        mount_kind: "fuse".into(),
+        layer_heads,
+        active_epoch: 0,
+        attached_ref: Some(format!("refs/heads/{name}")),
+        change_id: layr_core::new_change_id(),
+        dirty_paths: Vec::new(),
+        unlanded_paths: Vec::new(),
+        storage_id: Some(sid),
+        is_attached: volume.is_some(),
+        created_at: now_unix(),
+        write_activity: Default::default(),
+        write_activity_gen: 0,
+        pending_workspace_op: false,
     };
     let head = line.layer_heads.get("main").map(String::as_str);
     let git = repo.prepare_fuse_git(&line)?;
@@ -1600,18 +2161,30 @@ fn create_live_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, Str
     managed_links.insert(".git".into(), git.to_string_lossy().into_owned());
     let state_dir = state.to_string_lossy().into_owned();
     let mut req = MountLineRequest {
-        project: repo.project.clone(), line_name: line.name.clone(), mount_point: line.path.clone(),
-        state_dir, baseline_mtime: warm.baseline_mtime, managed_links, layer_heads: line.layer_heads.clone(),
-        use_uring: volume.is_none(), write_policy,
+        project: repo.project.clone(),
+        line_name: line.name.clone(),
+        mount_point: line.path.clone(),
+        state_dir,
+        baseline_mtime: warm.baseline_mtime,
+        managed_links,
+        layer_heads: line.layer_heads.clone(),
+        use_uring: volume.is_none(),
+        write_policy,
     };
     let mount_res = if volume.is_some() {
         crate::host_vfs::mount_fskit(&repo.home, &mut req, source.map(|s| s.name.as_str())).map(|()| true)
     } else if let Some(src) = source {
-        host_try_fork(&repo.home, &ForkLineRequest {
-            project: repo.project.clone(), src_line: src.name.clone(), dst_line: line.name.clone(),
-            dst_mount_point: line.path.clone(), dst_state_dir: req.state_dir.clone(),
-            dst_managed_links: std::mem::take(&mut req.managed_links),
-        })
+        host_try_fork(
+            &repo.home,
+            &ForkLineRequest {
+                project: repo.project.clone(),
+                src_line: src.name.clone(),
+                dst_line: line.name.clone(),
+                dst_mount_point: line.path.clone(),
+                dst_state_dir: req.state_dir.clone(),
+                dst_managed_links: std::mem::take(&mut req.managed_links),
+            },
+        )
     } else {
         host_try_mount_line(&repo.home, &req)
     };
@@ -1625,19 +2198,19 @@ fn create_live_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, Str
             return Err(e);
         }
     };
-    if !mounted { bail!("host declined live LayrFS line '{}'", line.name); }
+    if !mounted {
+        bail!("host declined live LayrFS line '{}'", line.name);
+    }
     let result = (|| {
         if volume.is_some() && repo.vfs_offline(&line) {
             bail!("FSKit did not expose '{}' at {}", line.name, line.path);
         }
         warm.finish_line(repo, &line)?;
-        if !cache_existed { repo.mark_line_cache_owner(&line); }
-        let register = || repo.register_fuse_line(&line);
-        if volume.is_some() {
-            crate::host_vfs::write_macos_fskit_manifest(&repo.home, &req, register)
-        } else {
-            register()
+        if !cache_existed {
+            repo.mark_line_cache_owner(&line);
         }
+        let register = || repo.register_fuse_line(&line);
+        if volume.is_some() { crate::host_vfs::write_macos_fskit_manifest(&repo.home, &req, register) } else { register() }
     })();
     if let Err(e) = result {
         if !host_try_unmount_line(&repo.home, &repo.project, &line.name).unwrap_or(false) {
@@ -1649,14 +2222,22 @@ fn create_live_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, Str
     owned.disarm();
     // The new line's files are its head tree, which the index holds: Git may trust every entry
     // until the host reports a write. Without this the first `git status` reads every file.
-    let written = || host_try_fsmonitor(&repo.home, &repo.project, &line.name, "0").and_then(|r| r.git_changes()).map(|(_, p)| p)
-        .context("the LayrFS host did not list the line's writes, or does not track files open for writing");
+    let written = || {
+        host_try_fsmonitor(&repo.home, &repo.project, &line.name, "0")
+            .and_then(|r| r.git_changes())
+            .map(|(_, p)| p)
+            .context("the LayrFS host did not list the line's writes, or does not track files open for writing")
+    };
     match layr_core::git::mark_index_fsmonitor_valid(Path::new(&line.path), &git, &hook, written) {
         Ok(None) => {}
         Ok(Some(why)) => eprintln!("warning: Git will check every file of '{}' once: {why}", line.name),
-        Err(e) => bail!("line '{}' was created, but its Git index may trust changed files: {e:#}\n\
+        Err(e) => bail!(
+            "line '{}' was created, but its Git index may trust changed files: {e:#}\n\
             fix it with: git -C '{}' ls-files -z | git -C '{}' update-index -z --no-fsmonitor-valid --stdin",
-            line.name, line.path, line.path),
+            line.name,
+            line.path,
+            line.path
+        ),
     }
     let mut caches = warm.reports.iter().map(|r| (r.cache_name.clone(), crate::cmd_collab::cache_outcome(r))).collect();
     crate::cmd_collab::report_missing(&mut caches, mounts);
@@ -1677,17 +2258,25 @@ pub(crate) fn fork_line(repo: &Repo, dst: String, name: String, mounts: &[String
             bail!("cannot fork offline FUSE line '{name}'; start layr host first");
         }
         let volume = if src.is_attached {
-            if repo.vfs_offline(&src) { bail!("remount the FSKit project at its original path before forking"); }
+            if repo.vfs_offline(&src) {
+                bail!("remount the FSKit project at its original path before forking");
+            }
             Some(crate::host_vfs::fskit_volume(repo)?.context("mount the FSKit project before forking")?)
-        } else { None };
+        } else {
+            None
+        };
         create_live_line(repo, dst, src.layer_heads.clone(), Some(&src), mounts, Default::default(), volume)
     } else {
         let token = check_native_view(repo, &src)?;
         let (line, mut caches) = repo.create_native_line(&dst, None, None, true, Some(&src), |line| {
             let cache_existed = repo.project_dir.join("caches").join(&line.name).symlink_metadata().is_ok();
             let caches = crate::cmd_collab::warm_line(repo, line, mounts, Some(&src), false)?;
-            if !cache_existed { repo.mark_line_cache_owner(line); }
-            if token != check_native_view(repo, &src)? { bail!("input_changed: FSKit source changed while forking"); }
+            if !cache_existed {
+                repo.mark_line_cache_owner(line);
+            }
+            if token != check_native_view(repo, &src)? {
+                bail!("input_changed: FSKit source changed while forking");
+            }
             Ok(caches)
         })?;
         crate::cmd_collab::report_missing(&mut caches, mounts);
@@ -1709,26 +2298,34 @@ struct CliCheckpointMeta {
 
 fn load_cli_checkpoints_checked(dir: &Path) -> (Vec<CliCheckpointMeta>, Vec<(String, String)>) {
     let (mut out, mut damaged, mut seen) = (Vec::new(), Vec::new(), std::collections::HashSet::new());
-    let Ok(rd) = fs::read_dir(dir) else { return (out, damaged); };
+    let Ok(rd) = fs::read_dir(dir) else {
+        return (out, damaged);
+    };
     let entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
     // Pass order: live VFS (`v_*.meta.json`), native sibling (`e_*.meta.json`), legacy (`e_*/.checkpoint.json`).
-    let mut push = |name: String, path: PathBuf, force_live: Option<bool>| {
-        match fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<CliCheckpointMeta>(&s).map_err(|e| e.to_string())) {
-            Ok(mut m) => {
-                let has_tree = dir.join(format!("e_{}", m.epoch)).join("tree").is_dir();
-                if force_live.is_none() && !m.live_vfs && m.base_heads.is_some() && !has_tree {
-                    damaged.push((name, format!("checkpoint epoch {} data directory is missing", m.epoch)));
-                    return;
-                }
-                m.live_vfs = force_live.unwrap_or(m.live_vfs || !has_tree);
-                if seen.insert((m.live_vfs, m.epoch)) { out.push(m); }
+    let mut push = |name: String, path: PathBuf, force_live: Option<bool>| match fs::read_to_string(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|s| serde_json::from_str::<CliCheckpointMeta>(&s).map_err(|e| e.to_string()))
+    {
+        Ok(mut m) => {
+            let has_tree = dir.join(format!("e_{}", m.epoch)).join("tree").is_dir();
+            if force_live.is_none() && !m.live_vfs && m.base_heads.is_some() && !has_tree {
+                damaged.push((name, format!("checkpoint epoch {} data directory is missing", m.epoch)));
+                return;
             }
-            Err(err) => damaged.push((name, err)),
+            m.live_vfs = force_live.unwrap_or(m.live_vfs || !has_tree);
+            if seen.insert((m.live_vfs, m.epoch)) {
+                out.push(m);
+            }
         }
+        Err(err) => damaged.push((name, err)),
     };
     for (prefix, force_live) in [("v_", Some(true)), ("e_", None)] {
         for p in &entries {
-            if let Some(n) = p.file_name().and_then(|n| n.to_str()) && n.starts_with(prefix) && n.ends_with(".meta.json") {
+            if let Some(n) = p.file_name().and_then(|n| n.to_str())
+                && n.starts_with(prefix)
+                && n.ends_with(".meta.json")
+            {
                 push(n.to_owned(), p.clone(), force_live);
             }
         }
@@ -1752,7 +2349,10 @@ fn checkpoint_epoch(name: &str, kind: char) -> Option<u64> {
 }
 
 fn set_line_active_epoch(repo: &Repo, line_name: &str, epoch: u64) -> Result<()> {
-    repo.db.write(|tx| { tx.execute("UPDATE lines SET active_epoch = ?1 WHERE name = ?2", rusqlite::params![epoch as i64, line_name])?; Ok(()) })
+    repo.db.write(|tx| {
+        tx.execute("UPDATE lines SET active_epoch = ?1 WHERE name = ?2", rusqlite::params![epoch as i64, line_name])?;
+        Ok(())
+    })
 }
 
 pub(crate) fn execute_checkpoint_save(ctx: &CliCtx, message: Option<String>) -> Result<serde_json::Value> {
@@ -1766,37 +2366,77 @@ pub(crate) fn execute_checkpoint_save(ctx: &CliCtx, message: Option<String>) -> 
         fs::write(&probe, b"")?;
         let _ = fs::remove_file(&probe);
         let Some(epoch) = host_try_checkpoint(&ctx.home, &repo.project, &line_name, &label) else {
-            bail!("live LayrFS checkpoint failed for line '{line_name}'; ensure `layr host` is running and state directory is writable");
+            bail!(
+                "live LayrFS checkpoint failed for line '{line_name}'; ensure `layr host` is running and state directory is writable"
+            );
         };
-        let meta = CliCheckpointMeta { epoch: epoch as u32, created_at: now_unix(), label: message, deleted_paths: Vec::new(), base_heads: None, live_vfs: true };
+        let meta = CliCheckpointMeta {
+            epoch: epoch as u32,
+            created_at: now_unix(),
+            label: message,
+            deleted_paths: Vec::new(),
+            base_heads: None,
+            live_vfs: true,
+        };
         fs::write(ckpt_root.join(format!("v_{epoch}.meta.json")), serde_json::to_vec_pretty(&meta)?)?;
         set_line_active_epoch(&repo, &line_name, epoch)?;
         return Ok(serde_json::json!({ "epoch": epoch, "live_vfs": true, "line": line_name }));
     }
     repo.repair_pending_workspace_unlocked(&line_name)?;
     let line = repo.require_line(&line_name)?;
-    if line.mount_kind == "lazy" { bail!("line '{line_name}' is a lazy (unmaterialized) clone; run `layr pull` to hydrate before creating checkpoints"); }
+    if line.mount_kind == "lazy" {
+        bail!("line '{line_name}' is a lazy (unmaterialized) clone; run `layr pull` to hydrate before creating checkpoints");
+    }
     check_native_view(&repo, &line)?;
     fs::create_dir_all(&ckpt_root)?;
-    let mut next_epoch = load_cli_checkpoints_checked(&ckpt_root).0.iter().filter(|m| !m.live_vfs).map(|m| m.epoch).max().map(|e| e + 1).unwrap_or(1);
-    while ckpt_root.join(format!("e_{next_epoch}.meta.json")).exists() || ckpt_root.join(format!("e_{next_epoch}")).exists() { next_epoch += 1; }
+    let mut next_epoch = load_cli_checkpoints_checked(&ckpt_root)
+        .0
+        .iter()
+        .filter(|m| !m.live_vfs)
+        .map(|m| m.epoch)
+        .max()
+        .map(|e| e + 1)
+        .unwrap_or(1);
+    while ckpt_root.join(format!("e_{next_epoch}.meta.json")).exists() || ckpt_root.join(format!("e_{next_epoch}")).exists() {
+        next_epoch += 1;
+    }
     let tree_dir = ckpt_root.join(format!("e_{next_epoch}")).join("tree");
-    if tree_dir.symlink_metadata().is_ok() { remove_stale_dir(&tree_dir)?; }
+    if tree_dir.symlink_metadata().is_ok() {
+        remove_stale_dir(&tree_dir)?;
+    }
     fs::create_dir_all(&tree_dir)?;
     let (root, mut deleted_paths) = (PathBuf::from(&line.path), Vec::new());
     for entry in repo.workspace_changes_unlocked(&line)?.values().flatten() {
         if entry.kind == FileChangeKind::Deleted {
-            if root.join(&entry.path).symlink_metadata().is_err() { deleted_paths.push(entry.path.clone()); }
+            if root.join(&entry.path).symlink_metadata().is_err() {
+                deleted_paths.push(entry.path.clone());
+            }
             continue;
         }
         let (src, dst) = (root.join(&entry.path), tree_dir.join(&entry.path));
         if let Ok(meta) = fs::symlink_metadata(&src) {
-            if let Some(p) = dst.parent() { fs::create_dir_all(p)?; }
-            if meta.file_type().is_symlink() { #[cfg(unix)] { let _ = fs::remove_file(&dst); std::os::unix::fs::symlink(fs::read_link(&src)?, &dst)?; } }
-            else if meta.is_file() { layr_objects::reflink_file(&src, &dst)?; }
+            if let Some(p) = dst.parent() {
+                fs::create_dir_all(p)?;
+            }
+            if meta.file_type().is_symlink() {
+                #[cfg(unix)]
+                {
+                    let _ = fs::remove_file(&dst);
+                    std::os::unix::fs::symlink(fs::read_link(&src)?, &dst)?;
+                }
+            } else if meta.is_file() {
+                layr_objects::reflink_file(&src, &dst)?;
+            }
         }
     }
-    let meta = CliCheckpointMeta { epoch: next_epoch, created_at: now_unix(), label: message, deleted_paths, base_heads: Some(line.layer_heads), live_vfs: false };
+    let meta = CliCheckpointMeta {
+        epoch: next_epoch,
+        created_at: now_unix(),
+        label: message,
+        deleted_paths,
+        base_heads: Some(line.layer_heads),
+        live_vfs: false,
+    };
     fs::write(ckpt_root.join(format!("e_{next_epoch}.meta.json")), serde_json::to_vec_pretty(&meta)?)?;
     set_line_active_epoch(&repo, &line_name, u64::from(next_epoch))?;
     Ok(serde_json::to_value(&meta)?)
@@ -1804,7 +2444,9 @@ pub(crate) fn execute_checkpoint_save(ctx: &CliCtx, message: Option<String>) -> 
 
 pub fn cmd_checkpoint_save(ctx: &CliCtx, message: Option<String>) -> Result<()> {
     let val = execute_checkpoint_save(ctx, message)?;
-    if ctx.json { return ctx.emit_json(&val); }
+    if ctx.json {
+        return ctx.emit_json(&val);
+    }
     if val.get("live_vfs").and_then(|v| v.as_bool()) == Some(true) {
         println!("Saved 1-ms VFS checkpoint epoch {} for live line '{}'", val["epoch"], val["line"].as_str().unwrap_or(""));
     } else {
@@ -1825,12 +2467,18 @@ pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, repo: &Repo, epoch: Opti
         };
         if let Ok(rd) = fs::read_dir(&ckpt_root) {
             for e in rd.flatten() {
-                let Some(n) = e.file_name().to_str().map(str::to_owned) else { continue; };
-                let live_ep = checkpoint_epoch(&n, 'v').or_else(|| checkpoint_epoch(&n, 'e').filter(|ep| {
-                    let dir = ckpt_root.join(format!("e_{ep}"));
-                    !dir.join("tree").is_dir() && !dir.join(".checkpoint.json").is_file()
-                }));
-                if live_ep.is_some_and(|ep| ep > target) { let _ = fs::remove_file(e.path()); }
+                let Some(n) = e.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let live_ep = checkpoint_epoch(&n, 'v').or_else(|| {
+                    checkpoint_epoch(&n, 'e').filter(|ep| {
+                        let dir = ckpt_root.join(format!("e_{ep}"));
+                        !dir.join("tree").is_dir() && !dir.join(".checkpoint.json").is_file()
+                    })
+                });
+                if live_ep.is_some_and(|ep| ep > target) {
+                    let _ = fs::remove_file(e.path());
+                }
             }
         }
         set_line_active_epoch(repo, &line_name, target)?;
@@ -1845,11 +2493,13 @@ pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, repo: &Repo, epoch: Opti
         Some(e) => e,
         None => {
             let best_valid = list.last().map(|m| m.epoch);
-            let bad_newer = damaged.iter().find(|(n, _)| {
-                checkpoint_epoch(n, 'e').is_none_or(|e| best_valid.is_none_or(|v| e >= u64::from(v)))
-            });
+            let bad_newer = damaged
+                .iter()
+                .find(|(n, _)| checkpoint_epoch(n, 'e').is_none_or(|e| best_valid.is_none_or(|v| e >= u64::from(v))));
             if let Some((name, err)) = bad_newer {
-                bail!("latest checkpoint metadata ({name}) is corrupt: {err}; pass --checkpoint <epoch> to roll back to an earlier valid checkpoint");
+                bail!(
+                    "latest checkpoint metadata ({name}) is corrupt: {err}; pass --checkpoint <epoch> to roll back to an earlier valid checkpoint"
+                );
             }
             best_valid.ok_or_else(|| anyhow!("no checkpoints saved for line '{line_name}'"))?
         }
@@ -1876,37 +2526,53 @@ pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, repo: &Repo, epoch: Opti
     let mut dirty_tracked: Vec<(String, String)> = Vec::new();
     for (layer, entries) in changes {
         for entry in entries {
-            if entry.kind == FileChangeKind::Added { added_paths.push(root.join(entry.path)); }
-            else { dirty_tracked.push((layer.clone(), entry.path)); }
+            if entry.kind == FileChangeKind::Added {
+                added_paths.push(root.join(entry.path));
+            } else {
+                dirty_tracked.push((layer.clone(), entry.path));
+            }
         }
     }
     let same_heads = target_heads == &line.layer_heads;
     let deleted_set: std::collections::HashSet<&str> = meta.deleted_paths.iter().map(String::as_str).collect();
-    let mut removable: std::collections::HashSet<PathBuf> = added_paths.iter().cloned().chain(meta.deleted_paths.iter().map(|r| root.join(r))).collect();
+    let mut removable: std::collections::HashSet<PathBuf> =
+        added_paths.iter().cloned().chain(meta.deleted_paths.iter().map(|r| root.join(r))).collect();
     let mut restore_files: BTreeMap<String, layr_core::FlatFile> = BTreeMap::new();
     let mut restore_gitlinks: Vec<String> = Vec::new();
     let full_restore = if same_heads {
         let mut head_commits: BTreeMap<&str, layr_core::CommitRecord> = BTreeMap::new();
         for (l, oid) in target_heads {
-            head_commits.insert(l.as_str(), repo.get_commit(oid)?.ok_or_else(|| anyhow!("missing commit {oid} for layer '{l}'"))?);
+            head_commits
+                .insert(l.as_str(), repo.get_commit(oid)?.ok_or_else(|| anyhow!("missing commit {oid} for layer '{l}'"))?);
         }
         let mut priv_cache: BTreeMap<String, BTreeMap<String, layr_core::FlatFile>> = BTreeMap::new();
         for (layer, rel) in &dirty_tracked {
-            if deleted_set.contains(rel.as_str()) { continue; }
+            if deleted_set.contains(rel.as_str()) {
+                continue;
+            }
             let c = head_commits.get(layer.as_str()).ok_or_else(|| anyhow!("missing head commit for layer '{layer}'"))?;
             if layer == layr_core::MAIN_LAYER || repo.layer_uses_git_objects(layer) || c.tree_id.len() == 40 {
                 let Some((oid, mode)) = repo.resolve_git_path_oid(&c.tree_id, rel)? else {
                     bail!("tracked path '{rel}' missing from commit {}", c.oid);
                 };
-                if mode == 0o160000 { restore_gitlinks.push(rel.clone()); continue; }
+                if mode == 0o160000 {
+                    restore_gitlinks.push(rel.clone());
+                    continue;
+                }
                 let (layr_objects::GitObjKind::Blob, bytes) = repo.pool.get_git_object(&oid)? else {
                     bail!("expected Git blob for '{rel}' in commit {}", c.oid);
                 };
                 ensure_no_dir_collision(&root.join(rel), &removable)?;
-                restore_files.insert(rel.clone(), layr_core::FlatFile { mode: mode & 0o777, bytes, symlink: mode == 0o120000, mtime: 0 });
+                restore_files
+                    .insert(rel.clone(), layr_core::FlatFile { mode: mode & 0o777, bytes, symlink: mode == 0o120000, mtime: 0 });
             } else {
-                if !priv_cache.contains_key(layer) { priv_cache.insert(layer.clone(), repo.read_commit_files(c)?); }
-                let flat = priv_cache[layer].get(rel).ok_or_else(|| anyhow!("tracked path '{rel}' missing from private commit {}", c.oid))?.clone();
+                if !priv_cache.contains_key(layer) {
+                    priv_cache.insert(layer.clone(), repo.read_commit_files(c)?);
+                }
+                let flat = priv_cache[layer]
+                    .get(rel)
+                    .ok_or_else(|| anyhow!("tracked path '{rel}' missing from private commit {}", c.oid))?
+                    .clone();
                 ensure_no_dir_collision(&root.join(rel), &removable)?;
                 restore_files.insert(rel.clone(), flat);
             }
@@ -1916,26 +2582,47 @@ pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, repo: &Repo, epoch: Opti
         let (base_f, cur_f) = (repo.collect_heads_files(target_heads)?, repo.collect_heads_files(&line.layer_heads)?);
         let removed_old: Vec<PathBuf> = cur_f.keys().filter(|r| !base_f.contains_key(*r)).map(|r| root.join(r)).collect();
         removable.extend(removed_old.iter().cloned());
-        for rel in base_f.keys() { ensure_no_dir_collision(&root.join(rel), &removable)?; }
+        for rel in base_f.keys() {
+            ensure_no_dir_collision(&root.join(rel), &removable)?;
+        }
         Some(removed_old)
     };
     check_overlay_collisions(&src_dir, &root, is_new_fmt, &removable)?;
     repo.db.write(|tx| {
-        if let Some(act) = pre_activity { layr_core::Repo::record_write_activity_tx(tx, &line, act)?; }
+        if let Some(act) = pre_activity {
+            layr_core::Repo::record_write_activity_tx(tx, &line, act)?;
+        }
         layr_core::Repo::note_workspace_write_tx(tx, &line_name)
     })?;
-    let remove_p = |p: &Path| { if p.symlink_metadata().is_ok() { let _ = fs::remove_file(p); prune_empty_ancestors(&root, p); } };
-    for p in &added_paths { remove_p(p); }
+    let remove_p = |p: &Path| {
+        if p.symlink_metadata().is_ok() {
+            let _ = fs::remove_file(p);
+            prune_empty_ancestors(&root, p);
+        }
+    };
+    for p in &added_paths {
+        remove_p(p);
+    }
     if let Some(removed_old) = full_restore {
-        for p in &removed_old { remove_p(p); }
+        for p in &removed_old {
+            remove_p(p);
+        }
         let mut base_line = line.clone();
         base_line.layer_heads = target_heads.clone();
         repo.materialize_line_layers(&base_line)?;
     } else {
-        for (rel, flat) in &restore_files { layr_core::Repo::validate_workspace_rel_path(&root, rel)?; repo.write_flat_file(&line, rel, flat)?; }
-        for rel in &restore_gitlinks { layr_core::Repo::validate_workspace_rel_path(&root, rel)?; fs::create_dir_all(root.join(rel))?; }
+        for (rel, flat) in &restore_files {
+            layr_core::Repo::validate_workspace_rel_path(&root, rel)?;
+            repo.write_flat_file(&line, rel, flat)?;
+        }
+        for rel in &restore_gitlinks {
+            layr_core::Repo::validate_workspace_rel_path(&root, rel)?;
+            fs::create_dir_all(root.join(rel))?;
+        }
     }
-    for rel in &meta.deleted_paths { remove_p(&root.join(rel)); }
+    for rel in &meta.deleted_paths {
+        remove_p(&root.join(rel));
+    }
     copy_overlay_dir(&src_dir, &root, is_new_fmt)?;
     repo.db.write(|tx| {
         tx.execute("UPDATE lines SET active_epoch = ?1 WHERE name = ?2", rusqlite::params![i64::from(target), line_name])?;
@@ -1958,7 +2645,9 @@ pub fn cmd_checkpoint_rollback(ctx: &CliCtx, epoch: Option<u32>, reason: Option<
         });
         warn_reason_note("undo succeeded", note.err());
     }
-    if ctx.json { return ctx.emit_json(&val); }
+    if ctx.json {
+        return ctx.emit_json(&val);
+    }
     let (line_name, target) = (val["line"].as_str().unwrap_or(""), &val["epoch"]);
     let kind = if val.get("vfs").is_some() { "live VFS line" } else { "line" };
     println!("Rolled back {kind} '{line_name}' to checkpoint epoch {target}");
@@ -1971,9 +2660,13 @@ fn remove_stale_dir(dir: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let mut stack = vec![dir.to_path_buf()];
         while let Some(d) = stack.pop() {
-            if let Ok(m) = fs::symlink_metadata(&d) && m.is_dir() {
+            if let Ok(m) = fs::symlink_metadata(&d)
+                && m.is_dir()
+            {
                 let _ = fs::set_permissions(&d, fs::Permissions::from_mode(m.permissions().mode() | 0o700));
-                if let Ok(rd) = fs::read_dir(&d) { stack.extend(rd.flatten().map(|e| e.path())); }
+                if let Ok(rd) = fs::read_dir(&d) {
+                    stack.extend(rd.flatten().map(|e| e.path()));
+                }
             }
         }
     }
@@ -1983,17 +2676,26 @@ fn remove_stale_dir(dir: &Path) -> Result<()> {
 pub fn cmd_checkpoint_list(ctx: &CliCtx) -> Result<()> {
     let (repo, line_name) = (ctx.open_repo()?, ctx.active_line());
     let (list, damaged) = load_cli_checkpoints_checked(&repo.line_checkpoints_dir(&line_name));
-    for (name, err) in &damaged { eprintln!("warning: damaged checkpoint metadata '{name}': {err}"); }
+    for (name, err) in &damaged {
+        eprintln!("warning: damaged checkpoint metadata '{name}': {err}");
+    }
     ctx.emit_or(&list, || {
-        if list.is_empty() { println!("(no checkpoints for line '{line_name}')"); }
-        else { for m in &list { println!("epoch {:>3}  ts={}  {}", m.epoch, m.created_at, m.label.as_deref().unwrap_or("")); } }
+        if list.is_empty() {
+            println!("(no checkpoints for line '{line_name}')");
+        } else {
+            for m in &list {
+                println!("epoch {:>3}  ts={}  {}", m.epoch, m.created_at, m.label.as_deref().unwrap_or(""));
+            }
+        }
     })
 }
 
 fn prune_empty_ancestors(root: &Path, path: &Path) {
     let mut cur = path.parent();
     while let Some(d) = cur {
-        if d == root || !d.starts_with(root) || fs::remove_dir(d).is_err() { break; }
+        if d == root || !d.starts_with(root) || fs::remove_dir(d).is_err() {
+            break;
+        }
         cur = d.parent();
     }
 }
@@ -2003,7 +2705,9 @@ fn dir_all_files_removable(dir: &Path, removable: &std::collections::HashSet<Pat
         let p = e?.path();
         let m = fs::symlink_metadata(&p)?;
         if m.is_dir() {
-            if !dir_all_files_removable(&p, removable)? { return Ok(false); }
+            if !dir_all_files_removable(&p, removable)? {
+                return Ok(false);
+            }
         } else if !removable.contains(&p) {
             return Ok(false);
         }
@@ -2024,11 +2728,15 @@ fn walk_overlay_entries(
     is_isolated_tree: bool,
     mut on_entry: impl FnMut(&Path, &Path, &fs::Metadata) -> Result<()>,
 ) -> Result<()> {
-    if !src.is_dir() { return Ok(()); }
+    if !src.is_dir() {
+        return Ok(());
+    }
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let fname = entry.file_name();
-        if !is_isolated_tree && (fname == ".checkpoint.json" || fname == ".epoch.json" || fname == ".tombstones") { continue; }
+        if !is_isolated_tree && (fname == ".checkpoint.json" || fname == ".epoch.json" || fname == ".tombstones") {
+            continue;
+        }
         let (sp, dp) = (entry.path(), dst.join(&fname));
         let meta = fs::symlink_metadata(&sp)?;
         on_entry(&sp, &dp, &meta)?;
@@ -2036,10 +2744,17 @@ fn walk_overlay_entries(
     Ok(())
 }
 
-fn check_overlay_collisions(src: &Path, dst: &Path, is_isolated_tree: bool, removable: &std::collections::HashSet<PathBuf>) -> Result<()> {
+fn check_overlay_collisions(
+    src: &Path,
+    dst: &Path,
+    is_isolated_tree: bool,
+    removable: &std::collections::HashSet<PathBuf>,
+) -> Result<()> {
     walk_overlay_entries(src, dst, is_isolated_tree, |sp, dp, meta| {
         if meta.is_dir() {
-            if dp.is_dir() { check_overlay_collisions(sp, dp, is_isolated_tree, removable)?; }
+            if dp.is_dir() {
+                check_overlay_collisions(sp, dp, is_isolated_tree, removable)?;
+            }
         } else {
             ensure_no_dir_collision(dp, removable)?;
         }
@@ -2050,15 +2765,24 @@ fn check_overlay_collisions(src: &Path, dst: &Path, is_isolated_tree: bool, remo
 fn copy_overlay_dir(src: &Path, dst: &Path, is_isolated_tree: bool) -> Result<()> {
     walk_overlay_entries(src, dst, is_isolated_tree, |sp, dp, meta| {
         if meta.is_dir() {
-            if fs::symlink_metadata(dp).is_ok_and(|m| !m.is_dir()) { let _ = fs::remove_file(dp); }
+            if fs::symlink_metadata(dp).is_ok_and(|m| !m.is_dir()) {
+                let _ = fs::remove_file(dp);
+            }
             fs::create_dir_all(dp)?;
             copy_overlay_dir(sp, dp, is_isolated_tree)?;
         } else if meta.file_type().is_symlink() || meta.is_file() {
-            if let Some(p) = dp.parent() { fs::create_dir_all(p)?; }
-            if fs::symlink_metadata(dp).is_ok_and(|m| m.is_dir()) { Repo::remove_empty_dir_tree(dp)?; }
+            if let Some(p) = dp.parent() {
+                fs::create_dir_all(p)?;
+            }
+            if fs::symlink_metadata(dp).is_ok_and(|m| m.is_dir()) {
+                Repo::remove_empty_dir_tree(dp)?;
+            }
             if meta.file_type().is_symlink() {
                 #[cfg(unix)]
-                { let _ = fs::remove_file(dp); std::os::unix::fs::symlink(fs::read_link(sp)?, dp)?; }
+                {
+                    let _ = fs::remove_file(dp);
+                    std::os::unix::fs::symlink(fs::read_link(sp)?, dp)?;
+                }
             } else {
                 layr_objects::reflink_file(sp, dp)?;
             }
@@ -2070,14 +2794,28 @@ fn copy_overlay_dir(src: &Path, dst: &Path, is_isolated_tree: bool) -> Result<()
 pub fn cmd_ref_set(ctx: &CliCtx, name: String, rev: String, layer: String, immutable: bool) -> Result<()> {
     let repo = ctx.open_repo()?;
     let oid = repo.resolve_exact_rev(Some(&ctx.active_line()), &layer, &rev)?;
-    if layer == "main" { repo.ensure_ref_admits_commit(&name, &oid)?; }
+    if layer == "main" {
+        repo.ensure_ref_admits_commit(&name, &oid)?;
+    }
     repo.set_ref(&layer, &name, &oid, immutable)?;
-    ctx.emit_or(&serde_json::json!({ "layer": layer, "name": name, "oid": oid, "immutable": immutable }), || println!("Set {layer}:{name} -> {}", short_oid(&oid)))
+    ctx.emit_or(&serde_json::json!({ "layer": layer, "name": name, "oid": oid, "immutable": immutable }), || {
+        println!("Set {layer}:{name} -> {}", short_oid(&oid))
+    })
 }
 
 pub fn cmd_ref_list(ctx: &CliCtx, layer: Option<String>, prefix: Option<String>) -> Result<()> {
     let refs = ctx.open_repo()?.list_refs(layer.as_deref(), prefix.as_deref())?;
-    ctx.emit_or(&refs, || for r in &refs { println!("{:<10} {:<32} {}{}", r.layer, r.name, short_oid(&r.target_oid), if r.immutable { " [immutable]" } else { "" }); })
+    ctx.emit_or(&refs, || {
+        for r in &refs {
+            println!(
+                "{:<10} {:<32} {}{}",
+                r.layer,
+                r.name,
+                short_oid(&r.target_oid),
+                if r.immutable { " [immutable]" } else { "" }
+            );
+        }
+    })
 }
 
 pub fn cmd_ref_delete(ctx: &CliCtx, name: String, layer: String) -> Result<()> {
@@ -2086,7 +2824,9 @@ pub fn cmd_ref_delete(ctx: &CliCtx, name: String, layer: String) -> Result<()> {
 }
 
 pub fn cmd_tag(ctx: &CliCtx, name: Option<String>, rev: Option<String>) -> Result<()> {
-    let Some(tag_name) = name else { return cmd_ref_list(ctx, Some(layr_core::MAIN_LAYER.into()), Some("refs/tags/".into())); };
+    let Some(tag_name) = name else {
+        return cmd_ref_list(ctx, Some(layr_core::MAIN_LAYER.into()), Some("refs/tags/".into()));
+    };
     let repo = ctx.open_repo()?;
     let target = rev.unwrap_or_else(|| "@".to_string());
     let oid = repo.resolve_exact_rev(Some(&ctx.active_line()), layr_core::MAIN_LAYER, &target)?;
@@ -2105,7 +2845,15 @@ pub fn cmd_layer_list(ctx: &CliCtx) -> Result<()> {
                 (layr_core::LayerVisibility::Git, Some(url)) => format!("remote={url}"),
                 (layr_core::LayerVisibility::Git, None) => "remote=(local)".to_string(),
                 (layr_core::LayerVisibility::Private, _) => format!("peers={}", l.wrapped_keys.len()),
-                (layr_core::LayerVisibility::Asset, _) => format!("peers={}{}", l.wrapped_keys.len(), rcfg.layers.get(&l.name).and_then(|d| d.max_cache_gb).map(|gb| format!(" max_cache_gb={gb}GiB")).unwrap_or_default()),
+                (layr_core::LayerVisibility::Asset, _) => format!(
+                    "peers={}{}",
+                    l.wrapped_keys.len(),
+                    rcfg.layers
+                        .get(&l.name)
+                        .and_then(|d| d.max_cache_gb)
+                        .map(|gb| format!(" max_cache_gb={gb}GiB"))
+                        .unwrap_or_default()
+                ),
                 (layr_core::LayerVisibility::Public, _) => "base".to_string(),
             };
             println!("{:<14} {:<10} paths={:?} {}", l.name, l.visibility.as_str(), l.paths, extra);
@@ -2144,15 +2892,30 @@ pub fn cmd_layer_create(ctx: &CliCtx, args: LayerCreateArgs) -> Result<()> {
         Some("private") => "private",
         Some("asset") => "asset",
         Some(other) => bail!("invalid layer visibility '{other}' (expected 'git', 'private', or 'asset')"),
-        None => if remote.is_some() || from_git.is_some() { "git" } else { "private" },
+        None => {
+            if remote.is_some() || from_git.is_some() {
+                "git"
+            } else {
+                "private"
+            }
+        }
     };
-    if vis != "git" && from_git.is_some() { bail!("--from-git is only valid for visibility='git' layers"); }
-    if vis != "git" && remote.is_some() { bail!("--remote is only valid for visibility='git' layers (ADR-0009)"); }
-    if vis != "asset" && max_cache_gb.is_some() { bail!("--max-cache-gb is only valid for visibility='asset' layers"); }
+    if vis != "git" && from_git.is_some() {
+        bail!("--from-git is only valid for visibility='git' layers");
+    }
+    if vis != "git" && remote.is_some() {
+        bail!("--remote is only valid for visibility='git' layers (ADR-0009)");
+    }
+    if vis != "asset" && max_cache_gb.is_some() {
+        bail!("--max-cache-gb is only valid for visibility='asset' layers");
+    }
 
     let (l, imported_tip) = match vis {
         "git" => match from_git {
-            Some(git_path) => { let (rec, tip) = repo.import_git_layer(&name, paths, &git_path, remote)?; (rec, Some(tip)) }
+            Some(git_path) => {
+                let (rec, tip) = repo.import_git_layer(&name, paths, &git_path, remote)?;
+                (rec, Some(tip))
+            }
             None => (repo.create_git_layer(&name, paths, remote)?, None),
         },
         "asset" => (repo.create_asset_layer(&name, paths, max_cache_gb)?, None),
@@ -2160,8 +2923,19 @@ pub fn cmd_layer_create(ctx: &CliCtx, args: LayerCreateArgs) -> Result<()> {
     };
     ctx.emit_or(&l, || {
         match l.visibility {
-            layr_core::LayerVisibility::Git => println!("Created git-backed access layer '{}' ({}paths={:?}, remote={})", l.name, imported_tip.as_deref().map(|t| format!("imported tip={}, ", short_oid(t))).unwrap_or_default(), l.paths, l.remote_url.as_deref().unwrap_or("(none)")),
-            layr_core::LayerVisibility::Asset => println!("Created E2EE asset layer '{}' (paths={:?}{})", l.name, l.paths, max_cache_gb.map(|gb| format!(", max_cache_gb={gb}GiB")).unwrap_or_default()),
+            layr_core::LayerVisibility::Git => println!(
+                "Created git-backed access layer '{}' ({}paths={:?}, remote={})",
+                l.name,
+                imported_tip.as_deref().map(|t| format!("imported tip={}, ", short_oid(t))).unwrap_or_default(),
+                l.paths,
+                l.remote_url.as_deref().unwrap_or("(none)")
+            ),
+            layr_core::LayerVisibility::Asset => println!(
+                "Created E2EE asset layer '{}' (paths={:?}{})",
+                l.name,
+                l.paths,
+                max_cache_gb.map(|gb| format!(", max_cache_gb={gb}GiB")).unwrap_or_default()
+            ),
             _ => println!("Created encrypted layer '{}' (paths={:?})", l.name, l.paths),
         }
         if ctx.active_line() != layr_core::MAIN_LAYER {
@@ -2179,7 +2953,9 @@ pub fn cmd_layer_grant(ctx: &CliCtx, layer_name: String, peer_id: String) -> Res
     let target_db = if layr_net::get_peer(&home_db, &peer.peer_id)?.is_some() { &home_db } else { &repo.db };
     layr_net::grant_caps(target_db, &peer.peer_id, &[format!("layer:{}/{layer_name}", repo.project)])?;
     repo.grant_layer_to_peer(&layer_name, &peer.peer_id, &box_pub)?;
-    ctx.emit_or(&serde_json::json!({ "layer": layer_name, "peer_id": peer.peer_id, "peer_name": peer.name }), || println!("Granted layer '{layer_name}' to peer '{}' ({})", peer.name, peer.peer_id))
+    ctx.emit_or(&serde_json::json!({ "layer": layer_name, "peer_id": peer.peer_id, "peer_name": peer.name }), || {
+        println!("Granted layer '{layer_name}' to peer '{}' ({})", peer.name, peer.peer_id)
+    })
 }
 
 pub fn cmd_watch(ctx: &CliCtx, once: bool, interval_ms: u64) -> Result<()> {
@@ -2189,17 +2965,25 @@ pub fn cmd_watch(ctx: &CliCtx, once: bool, interval_ms: u64) -> Result<()> {
         let mut by_path: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for l in &lines {
             if let Ok(changes) = repo.workspace_changes(&l.name) {
-                for e in changes.into_values().flatten() { by_path.entry(e.path).or_default().push(l.name.clone()); }
+                for e in changes.into_values().flatten() {
+                    by_path.entry(e.path).or_default().push(l.name.clone());
+                }
             }
         }
         let overlaps: BTreeMap<String, Vec<String>> = by_path.into_iter().filter(|(_, ls)| ls.len() > 1).collect();
-        if ctx.json { ctx.emit_json(&overlaps)?; }
-        else if overlaps.is_empty() { println!("[watch] {} lines clean / zero overlaps", lines.len()); }
-        else {
+        if ctx.json {
+            ctx.emit_json(&overlaps)?;
+        } else if overlaps.is_empty() {
+            println!("[watch] {} lines clean / zero overlaps", lines.len());
+        } else {
             println!("[watch] {} overlapping path(s):", overlaps.len());
-            for (p, ls) in &overlaps { println!("  ! {p}  ({})", ls.join(", ")); }
+            for (p, ls) in &overlaps {
+                println!("  ! {p}  ({})", ls.join(", "));
+            }
         }
-        if once || crate::OUTPUT_ERROR.get().is_some() { break; }
+        if once || crate::OUTPUT_ERROR.get().is_some() {
+            break;
+        }
         thread::sleep(Duration::from_millis(interval_ms.max(250)));
     }
     Ok(())
@@ -2212,7 +2996,9 @@ const OFFLINE_FSMONITOR_TOKEN: &str = "layr:offline";
 /// Git `core.fsmonitor` v2 protocol hook (`ADR-0005`):
 /// prints `<new_token>\0<changed_path_1>\0<changed_path_2>\0` to stdout.
 pub fn cmd_fsmonitor(ctx: &CliCtx, _version: u32, token: String) -> Result<()> {
-    if ctx.json { bail!("`git fsmonitor` answers in Git's hook protocol and has no JSON output"); }
+    if ctx.json {
+        bail!("`git fsmonitor` answers in Git's hook protocol and has no JSON output");
+    }
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
     let live = host_try_fsmonitor(&ctx.home, &repo.project, &line, &token).and_then(|r| r.git_changes());
@@ -2222,7 +3008,9 @@ pub fn cmd_fsmonitor(ctx: &CliCtx, _version: u32, token: String) -> Result<()> {
     let (new_token, paths) = git_fsmonitor_answer(&token, live);
     crate::output(|out| {
         write!(out, "{new_token}\0")?;
-        for p in paths { write!(out, "{p}\0")?; }
+        for p in paths {
+            write!(out, "{p}\0")?;
+        }
         out.flush()
     });
     Ok(())
@@ -2246,7 +3034,9 @@ fn git_fsmonitor_answer(token: &str, live: Option<(String, Vec<String>)>) -> (St
 /// Resolve a revset (`@`, `main`, commit prefix, etc.) to its canonical commit OID.
 pub fn cmd_rev_parse(ctx: &CliCtx, rev: String, layer: String, short: bool) -> Result<()> {
     let normalized = if rev == "HEAD" || rev == "head" { "@" } else { rev.as_str() };
-    let oid = ctx.open_repo()?.resolve_single_rev(Some(&ctx.active_line()), &layer, normalized)?
+    let oid = ctx
+        .open_repo()?
+        .resolve_single_rev(Some(&ctx.active_line()), &layer, normalized)?
         .ok_or_else(|| anyhow!("cannot resolve revision '{rev}' on layer '{layer}'"))?;
     let shown = if short { short_oid(&oid) } else { oid };
     ctx.emit_or(&serde_json::json!({ "rev": rev, "layer": layer, "oid": shown }), || println!("{shown}"))
@@ -2259,15 +3049,28 @@ pub fn cmd_config_list(ctx: &CliCtx) -> Result<()> {
     // `git.origin` is a project-local setting only; a committed `[git]` table does not count.
     cfg.git = repo.load_project_local_config()?.git;
     ctx.emit_or(&cfg, || {
-        for (name, c) in &cfg.checks { println!("check.{name}={}", c.command); }
-        for (branch, p) in &cfg.protect { println!("protect.{branch}=checks:{:?},require_approval:{}", p.checks, p.require_approval); }
+        for (name, c) in &cfg.checks {
+            println!("check.{name}={}", c.command);
+        }
+        for (branch, p) in &cfg.protect {
+            println!("protect.{branch}=checks:{:?},require_approval:{}", p.checks, p.require_approval);
+        }
         for (name, cache) in &cfg.caches {
             let or_unset = |v: Option<String>| v.unwrap_or_else(|| "unset".into());
-            println!("cache.{name}=path:{},adapter:{},history:{},limit_gb:{}", cache.path, cache.adapter,
-                or_unset(cache.history.map(|h| h.to_string())), or_unset(cache.limit_gb.map(|g| g.to_string())));
+            println!(
+                "cache.{name}=path:{},adapter:{},history:{},limit_gb:{}",
+                cache.path,
+                cache.adapter,
+                or_unset(cache.history.map(|h| h.to_string())),
+                or_unset(cache.limit_gb.map(|g| g.to_string()))
+            );
         }
-        if let Some(url) = &cfg.git.origin { println!("{GIT_ORIGIN_KEY}={url}"); }
-        if let Some(days) = cfg.lines.archive_after_days { println!("{ARCHIVE_AFTER_DAYS_KEY}={days}"); }
+        if let Some(url) = &cfg.git.origin {
+            println!("{GIT_ORIGIN_KEY}={url}");
+        }
+        if let Some(days) = cfg.lines.archive_after_days {
+            println!("{ARCHIVE_AFTER_DAYS_KEY}={days}");
+        }
     })
 }
 
@@ -2304,7 +3107,9 @@ pub fn cmd_config_get(ctx: &CliCtx, key: String) -> Result<()> {
         } else if let Some(name) = key.strip_prefix("cache.") {
             effective()?.caches.get(name).map(serde_json::to_string).transpose()?
         } else {
-            bail!("unsupported config key '{key}' (use check.<name>, protect.<ref>, cache.<name>, git.origin, lines.archive_after_days, user.name, or user.email)");
+            bail!(
+                "unsupported config key '{key}' (use check.<name>, protect.<ref>, cache.<name>, git.origin, lines.archive_after_days, user.name, or user.email)"
+            );
         }
     };
     let value = value.ok_or_else(|| anyhow!("config key '{key}' not found"))?;
@@ -2318,37 +3123,65 @@ fn print_config_set(ctx: &CliCtx, key: &str, value: &str) -> Result<()> {
 pub fn cmd_config_set(ctx: &CliCtx, key: String, value: String) -> Result<()> {
     if let Some(field) = author_config_field(&key) {
         let value = value.trim().to_string();
-        if value.is_empty() { bail!("{key} must not be empty"); }
-        if field == "email" && !value.contains('@') { bail!("{key} must be an email address"); }
+        if value.is_empty() {
+            bail!("{key} must not be empty");
+        }
+        if field == "email" && !value.contains('@') {
+            bail!("{key} must be an email address");
+        }
         let mut cfg = layr_core::GlobalConfig::load_or_init(&ctx.home)?;
         let author = cfg.author.get_or_insert_with(Default::default);
-        if field == "name" { author.name = value.clone(); } else { author.email = value.clone(); }
+        if field == "name" {
+            author.name = value.clone();
+        } else {
+            author.email = value.clone();
+        }
         cfg.save(&ctx.home)?;
         return print_config_set(ctx, &key, &value);
     }
     let repo = ctx.open_repo()?;
-    if key == GIT_ORIGIN_KEY { return set_git_origin(ctx, &repo, &key, value.trim()); }
+    if key == GIT_ORIGIN_KEY {
+        return set_git_origin(ctx, &repo, &key, value.trim());
+    }
     if key == ARCHIVE_AFTER_DAYS_KEY {
         let v = value.trim();
-        let days = if v.is_empty() || v == "0" { None } else { Some(v.parse::<u32>().with_context(|| format!("{key} must be a whole number of days"))?) };
+        let days = if v.is_empty() || v == "0" {
+            None
+        } else {
+            Some(v.parse::<u32>().with_context(|| format!("{key} must be a whole number of days"))?)
+        };
         let mut cfg = repo.load_project_local_config()?;
         cfg.lines.archive_after_days = days;
         repo.save_repo_config(&cfg)?;
-        if ctx.json { return ctx.emit_json(&serde_json::json!({ "ok": true, "key": key, "value": days })); }
-        match days { Some(d) => println!("Set {key} = {d} (`layr sys sweep` archives lines inactive this long)"), None => println!("Removed {key}") }
+        if ctx.json {
+            return ctx.emit_json(&serde_json::json!({ "ok": true, "key": key, "value": days }));
+        }
+        match days {
+            Some(d) => println!("Set {key} = {d} (`layr sys sweep` archives lines inactive this long)"),
+            None => println!("Removed {key}"),
+        }
         return Ok(());
     }
     let Some(name) = key.strip_prefix("check.") else {
-        bail!("unsupported config set key '{key}' (supports check.<name>, git.origin, lines.archive_after_days, user.name, user.email)");
+        bail!(
+            "unsupported config set key '{key}' (supports check.<name>, git.origin, lines.archive_after_days, user.name, user.email)"
+        );
     };
     // Patch only `checks.<name>.command` in `<project_dir>/layr.toml` so committed check fields
     // (`save_caches`, `peer`, `inputs`) and other local settings remain untouched.
     let local_path = repo.project_dir.join("layr.toml");
-    let mut root: toml::Table = if local_path.is_file() { toml::from_str(&fs::read_to_string(&local_path)?)? } else { toml::Table::new() };
-    let checks = root.entry("checks").or_insert_with(|| toml::Value::Table(toml::Table::new()))
-        .as_table_mut().ok_or_else(|| anyhow!("[checks] in layr.toml is not a table"))?;
-    let entry = checks.entry(name.to_string()).or_insert_with(|| toml::Value::Table(toml::Table::new()))
-        .as_table_mut().ok_or_else(|| anyhow!("[checks.{name}] in layr.toml is not a table"))?;
+    let mut root: toml::Table =
+        if local_path.is_file() { toml::from_str(&fs::read_to_string(&local_path)?)? } else { toml::Table::new() };
+    let checks = root
+        .entry("checks")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| anyhow!("[checks] in layr.toml is not a table"))?;
+    let entry = checks
+        .entry(name.to_string())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| anyhow!("[checks.{name}] in layr.toml is not a table"))?;
     entry.insert("command".into(), toml::Value::String(value.clone()));
     layr_objects::fsutil::write_file_atomic(&local_path, toml::to_string_pretty(&root)?.as_bytes(), "toml", None, false)?;
     print_config_set(ctx, &key, &value)
@@ -2358,34 +3191,67 @@ pub fn cmd_config_set(ctx: &CliCtx, key: String, value: String) -> Result<()> {
 /// empty value removes the setting. The `.git/config` of each line changes at once.
 fn set_git_origin(ctx: &CliCtx, repo: &layr_core::Repo, key: &str, value: &str) -> Result<()> {
     if !value.is_empty() && !origin_setting_ok(value) {
-        bail!("{key} must be an https://, ssh:// or git:// URL, or user@host:path, without a password or a character that git config quotes");
+        bail!(
+            "{key} must be an https://, ssh:// or git:// URL, or user@host:path, without a password or a character that git config quotes"
+        );
     }
     let mut cfg = repo.load_project_local_config()?;
     cfg.git.origin = (!value.is_empty()).then(|| value.to_string());
     repo.save_repo_config(&cfg)?;
     let lines = repo.sync_all_line_git_remotes()?;
     ctx.emit_or(&serde_json::json!({ "ok": true, "key": key, "value": cfg.git.origin, "lines_updated": lines }), || {
-        match &cfg.git.origin { Some(url) => println!("Set {key} = {url}"), None => println!("Removed {key}") }
-        if !lines.is_empty() { println!("Updated .git/config of {} line(s): {}", lines.len(), lines.join(", ")); }
+        match &cfg.git.origin {
+            Some(url) => println!("Set {key} = {url}"),
+            None => println!("Removed {key}"),
+        }
+        if !lines.is_empty() {
+            println!("Updated .git/config of {} line(s): {}", lines.len(), lines.join(", "));
+        }
     })
 }
 
 /// Inspect a local Git working tree before/after `--from-git` import to surface uncommitted
 /// changes and non-build-cache gitignored paths that are NOT copied by Git history import.
 fn scan_git_working_tree_unimported(git_src: &Path) -> (Vec<String>, Vec<String>) {
-    let Ok(out) = std::process::Command::new("git").arg("-C").arg(git_src).args(["status", "--porcelain", "--ignored=matching", "-uall"]).output() else {
+    let Ok(out) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(git_src)
+        .args(["status", "--porcelain", "--ignored=matching", "-uall"])
+        .output()
+    else {
         return (Vec::new(), Vec::new());
     };
-    if !out.status.success() { return (Vec::new(), Vec::new()); }
-    const IGNORED_NOISE: &[&str] = &[".DS_Store", "target", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", "dist", "build", ".next", ".turbo"];
+    if !out.status.success() {
+        return (Vec::new(), Vec::new());
+    }
+    const IGNORED_NOISE: &[&str] = &[
+        ".DS_Store",
+        "target",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        "dist",
+        "build",
+        ".next",
+        ".turbo",
+    ];
     let (mut uncommitted, mut gitignored) = (Vec::new(), Vec::new());
     for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if line.len() < 4 { continue; }
+        if line.len() < 4 {
+            continue;
+        }
         let (code, path) = (&line[..2], line[3..].trim().trim_matches('"').to_string());
-        if path.is_empty() { continue; }
+        if path.is_empty() {
+            continue;
+        }
         let top = path.trim_end_matches('/').split('/').next().unwrap_or("");
         if code == "!!" {
-            if !IGNORED_NOISE.contains(&top) && !path.ends_with("/.DS_Store") { gitignored.push(path); }
+            if !IGNORED_NOISE.contains(&top) && !path.ends_with("/.DS_Store") {
+                gitignored.push(path);
+            }
         } else if path != ".DS_Store" && !path.ends_with("/.DS_Store") {
             uncommitted.push(path);
         }
@@ -2398,7 +3264,9 @@ fn scan_git_working_tree_unimported(git_src: &Path) -> (Vec<String>, Vec<String>
 /// "2 of 5 lines not archived:" followed by one line per failure.
 pub(crate) fn failure_summary(verb: &str, failed: &[(String, String)], total: usize) -> String {
     let mut out = format!("{} of {total} lines not {verb}:", failed.len());
-    for (name, why) in failed { out.push_str(&format!("\n  '{name}': {why}")); }
+    for (name, why) in failed {
+        out.push_str(&format!("\n  '{name}': {why}"));
+    }
     out
 }
 
@@ -2430,8 +3298,12 @@ pub(crate) fn run_archive_policy(ctx: &CliCtx, repo: &layr_core::Repo, days: u32
 pub(crate) fn print_archive_plan(plan: &ArchivePlan) {
     let now = now_unix();
     let ready = plan.candidates.iter().filter(|c| c.blocked.is_none()).count();
-    println!("Lines inactive for {}+ days: {} ({ready} can be archived, {} blocked)",
-        plan.inactive_days, plan.candidates.len(), plan.candidates.len() - ready);
+    println!(
+        "Lines inactive for {}+ days: {} ({ready} can be archived, {} blocked)",
+        plan.inactive_days,
+        plan.candidates.len(),
+        plan.candidates.len() - ready
+    );
     for c in &plan.candidates {
         let age = layr_core::format_age(now - c.last_activity);
         let kept = if c.dirty_paths > 0 { format!(", {} changed files kept", c.dirty_paths) } else { String::new() };
@@ -2442,9 +3314,15 @@ pub(crate) fn print_archive_plan(plan: &ArchivePlan) {
             None => {}
         }
     }
-    for (name, why) in &plan.failed { println!("  failed         {name:<24} {why}"); }
-    if !plan.applied && ready > 0 { println!("Nothing changed. Pass --apply to archive them."); }
-    if !plan.archived.is_empty() { println!("Restore a line with `layr sys restore <name>`."); }
+    for (name, why) in &plan.failed {
+        println!("  failed         {name:<24} {why}");
+    }
+    if !plan.applied && ready > 0 {
+        println!("Nothing changed. Pass --apply to archive them.");
+    }
+    if !plan.archived.is_empty() {
+        println!("Restore a line with `layr sys restore <name>`.");
+    }
 }
 
 fn run_batch_names<T, F>(names: &[String], mut f: F) -> (Vec<T>, Vec<(String, String)>)
@@ -2467,11 +3345,19 @@ pub fn cmd_archive(ctx: &CliCtx, names: Vec<String>, inactive_days: Option<u32>,
     if list {
         let archived = repo.list_archived_lines()?;
         return ctx.emit_or(&archived, || {
-            if archived.is_empty() { println!("No archived lines."); }
+            if archived.is_empty() {
+                println!("No archived lines.");
+            }
             let now = now_unix();
             for a in &archived {
-                println!("{:<24} archived {} ago, last activity {} ago, {} changed files kept  {}",
-                    a.name, layr_core::format_age(now - a.archived_at), layr_core::format_age(now - a.last_activity), a.dirty_paths, a.archive_dir.display());
+                println!(
+                    "{:<24} archived {} ago, last activity {} ago, {} changed files kept  {}",
+                    a.name,
+                    layr_core::format_age(now - a.archived_at),
+                    layr_core::format_age(now - a.last_activity),
+                    a.dirty_paths,
+                    a.archive_dir.display()
+                );
             }
         });
     }
@@ -2482,9 +3368,13 @@ pub fn cmd_archive(ctx: &CliCtx, names: Vec<String>, inactive_days: Option<u32>,
                 let kept = if a.dirty_paths > 0 { format!(" ({} changed files kept)", a.dirty_paths) } else { String::new() };
                 println!("Archived line '{}'{kept} -> {}", a.name, a.archive_dir.display());
             }
-            if !done.is_empty() { println!("Restore with `layr sys restore <name>`."); }
+            if !done.is_empty() {
+                println!("Restore with `layr sys restore <name>`.");
+            }
         })?;
-        if !failed.is_empty() { bail!("{}", failure_summary("archived", &failed, names.len())); }
+        if !failed.is_empty() {
+            bail!("{}", failure_summary("archived", &failed, names.len()));
+        }
         return Ok(());
     }
     let Some(days) = inactive_days.or(repo.load_project_local_config()?.lines.archive_after_days.filter(|d| *d > 0)) else {
@@ -2492,7 +3382,9 @@ pub fn cmd_archive(ctx: &CliCtx, names: Vec<String>, inactive_days: Option<u32>,
     };
     let plan = run_archive_policy(ctx, &repo, days, apply)?;
     ctx.emit_or(&plan, || print_archive_plan(&plan))?;
-    if !plan.failed.is_empty() { bail!("{}", failure_summary("archived", &plan.failed, plan.failed.len() + plan.archived.len())); }
+    if !plan.failed.is_empty() {
+        bail!("{}", failure_summary("archived", &plan.failed, plan.failed.len() + plan.archived.len()));
+    }
     Ok(())
 }
 
@@ -2501,9 +3393,13 @@ pub fn cmd_restore(ctx: &CliCtx, names: Vec<String>) -> Result<()> {
     let repo = ctx.open_repo()?;
     let (done, failed) = run_batch_names(&names, |n| repo.line_restore(n));
     ctx.emit_or(&serde_json::json!({ "restored": done, "failed": failed }), || {
-        for l in &done { println!("Restored line '{}' at {}", l.name, l.path); }
+        for l in &done {
+            println!("Restored line '{}' at {}", l.name, l.path);
+        }
     })?;
-    if !failed.is_empty() { bail!("{}", failure_summary("restored", &failed, names.len())); }
+    if !failed.is_empty() {
+        bail!("{}", failure_summary("restored", &failed, names.len()));
+    }
     Ok(())
 }
 
@@ -2514,16 +3410,36 @@ mod from_git_scan_tests {
 
     #[test]
     fn scan_git_working_tree_reports_uncommitted_and_gitignored() {
-        let dir = std::env::temp_dir().join(format!("layr-from-git-scan-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let dir = std::env::temp_dir().join(format!(
+            "layr-from-git-scan-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("interview/candidates")).unwrap();
         fs::create_dir_all(dir.join("target/debug")).unwrap();
         fs::write(dir.join(".gitignore"), "/interview/\n/target/\n.env\n.DS_Store\n").unwrap();
         fs::write(dir.join("README.md"), "v1\n").unwrap();
-        let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&dir).args(args).status().unwrap().success(), "git {args:?}");
-        for args in [&["init", "-q"][..], &["config", "user.email", "test@layr.local"], &["config", "user.name", "Test"], &["add", ".gitignore", "README.md"], &["commit", "-q", "-m", "init"]] { git(args); }
-        for (p, c) in [("README.md", "v2-dirty\n"), ("draft.txt", "untracked\n"), ("interview/candidates/notes.md", "secret\n"), (".env", "SECRET=1\n"), (".DS_Store", "noise"), ("target/debug/bin", "noise")] {
+        let git = |args: &[&str]| {
+            assert!(Command::new("git").arg("-C").arg(&dir).args(args).status().unwrap().success(), "git {args:?}")
+        };
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "test@layr.local"],
+            &["config", "user.name", "Test"],
+            &["add", ".gitignore", "README.md"],
+            &["commit", "-q", "-m", "init"],
+        ] {
+            git(args);
+        }
+        for (p, c) in [
+            ("README.md", "v2-dirty\n"),
+            ("draft.txt", "untracked\n"),
+            ("interview/candidates/notes.md", "secret\n"),
+            (".env", "SECRET=1\n"),
+            (".DS_Store", "noise"),
+            ("target/debug/bin", "noise"),
+        ] {
             fs::write(dir.join(p), c).unwrap();
         }
         let (uncommitted, gitignored) = scan_git_working_tree_unimported(&dir);
@@ -2536,9 +3452,11 @@ mod from_git_scan_tests {
 
 #[cfg(test)]
 mod git_fsmonitor_answer_tests {
-    use super::{git_fsmonitor_answer, OFFLINE_FSMONITOR_TOKEN};
+    use super::{OFFLINE_FSMONITOR_TOKEN, git_fsmonitor_answer};
 
-    fn host(paths: &[&str]) -> Option<(String, Vec<String>)> { Some(("layr:7:9".into(), paths.iter().map(|p| p.to_string()).collect())) }
+    fn host(paths: &[&str]) -> Option<(String, Vec<String>)> {
+        Some(("layr:7:9".into(), paths.iter().map(|p| p.to_string()).collect()))
+    }
 
     #[test]
     fn only_a_position_of_the_current_generation_trusts_the_host_list() {

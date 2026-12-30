@@ -1,6 +1,6 @@
+use crate::support::{layr_ok, run_layr, tmp_dir};
 use std::fs;
 use std::path::Path;
-use crate::support::{layr_ok, run_layr, tmp_dir};
 
 /// #496: `--amend` (also as `layr commit --amend`) refuses with exit 2 when the head is
 /// already held by the line's target, a remote ref, or another line. Amending a commit that
@@ -26,7 +26,10 @@ fn amend_refuses_to_rewrite_held_history() {
         let out = run_layr(&home, Some(dir), args);
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{out:?}");
-        assert!(err.contains(&format!("refusing to amend {}", &before[..10])) && err.contains(holder) && err.contains("layr snap -m"), "{err}");
+        assert!(
+            err.contains(&format!("refusing to amend {}", &before[..10])) && err.contains(holder) && err.contains("layr snap -m"),
+            "{err}"
+        );
         assert_eq!(head(dir), before, "a refused amend changes nothing");
     };
 

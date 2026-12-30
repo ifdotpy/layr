@@ -1,6 +1,6 @@
 //! Detached attempts survive their client, but never outlive a cancellation request.
 // # ci: macos overlayfs
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -35,7 +35,9 @@ fn reconnect_wait_stream_and_cancel() {
     let first = mcp(json!({"bg":true,"command":["sh","-c","echo ready; (sleep 3; touch \"$1\") & wait","sh",home.join("leak")]}));
     let id = first["id"].as_str().unwrap();
     for _ in 0..200 {
-        if run(&["--id", id, "--cursor", "0"])["log"] == "ready\n" { break; }
+        if run(&["--id", id, "--cursor", "0"])["log"] == "ready\n" {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(mcp(json!({"id":id, "cursor":0}))["log"], "ready\n");
@@ -54,7 +56,7 @@ fn reconnect_wait_stream_and_cancel() {
     assert_eq!(got["run"]["freshness"], "stale", "{got}");
     assert_eq!(got["run"]["tree"], pending["tree"]);
     assert_eq!(got["log"], "second");
-    let big = run(&["--bg","--","sh","-c","printf 'error: early\\n'; yes abc | head -n 262150; exit 7"]);
+    let big = run(&["--bg", "--", "sh", "-c", "printf 'error: early\\n'; yes abc | head -n 262150; exit 7"]);
     let id = big["id"].as_str().unwrap();
     let result = run(&["--id", id, "--wait"]);
     assert_eq!(result["exit_code"], 7);
@@ -64,16 +66,20 @@ fn reconnect_wait_stream_and_cancel() {
     loop {
         let reply = run(&["--id", id, "--cursor", &buffer.len().to_string()]);
         let s = reply["log"].as_str().unwrap();
-        if s.is_empty() { break; }
+        if s.is_empty() {
+            break;
+        }
         buffer.push_str(s);
         assert_eq!(reply["cursor"], buffer.len());
     }
     assert_eq!(buffer, format!("error: early\n{}", "abc\n".repeat(262150)));
     let late = run(&["--", "sh", "-c", "(sleep 0.1; echo late) &"]);
     assert_eq!(late["tail"][0], "late");
-    repo.db.write(|tx| Ok(tx.execute_batch(
-        "CREATE TRIGGER reject_log BEFORE INSERT ON run_logs BEGIN SELECT RAISE(FAIL, 'test'); END;"
-    )?)).unwrap();
+    repo.db
+        .write(|tx| {
+            Ok(tx.execute_batch("CREATE TRIGGER reject_log BEFORE INSERT ON run_logs BEGIN SELECT RAISE(FAIL, 'test'); END;")?)
+        })
+        .unwrap();
     let fail = run(&["--bg", "--", "sh", "-c", "echo failed; exit 43"]);
     let failed = run(&["--id", fail["id"].as_str().unwrap(), "--wait", "--cursor", "0"]);
     assert_eq!(failed["exit_code"], 43, "{failed}");
@@ -82,14 +88,17 @@ fn reconnect_wait_stream_and_cancel() {
     let lost = "run-0123456789abcdef0123456789abcdef";
     fs::write(repo.project_dir.join(format!("runs/.{lost}.log")), "partial").unwrap();
     assert_eq!(run(&["--id", lost, "--wait"])["state"], "lost");
-    assert!(!cmd(&["run","--id","../bad","--cancel"]).output().unwrap().status.success());
+    assert!(!cmd(&["run", "--id", "../bad", "--cancel"]).output().unwrap().status.success());
     std::thread::sleep(Duration::from_secs(3));
     assert!(!home.join("leak").exists());
     fs::remove_dir_all(home).unwrap();
 }
 
 /// A fake run whose worker lock the test holds, so completion happens exactly when the test says.
-struct HeldRun { id: String, lock: fs::File }
+struct HeldRun {
+    id: String,
+    lock: fs::File,
+}
 
 impl HeldRun {
     fn new(repo: &layr_core::Repo, n: u8) -> Self {
@@ -100,15 +109,23 @@ impl HeldRun {
     }
     /// Commit a report the way the worker does: before it releases the lock.
     fn commit(&self, repo: &layr_core::Repo, report: Value) {
-        repo.db.write(|tx| Ok(tx.execute("INSERT INTO run_logs(commit_oid, object_id, run_id, report) VALUES ('', '', ?1, ?2)",
-            rusqlite::params![self.id, report.to_string()])?)).unwrap();
+        repo.db
+            .write(|tx| {
+                Ok(tx.execute(
+                    "INSERT INTO run_logs(commit_oid, object_id, run_id, report) VALUES ('', '', ?1, ?2)",
+                    rusqlite::params![self.id, report.to_string()],
+                )?)
+            })
+            .unwrap();
     }
 }
 
 fn exits_within(child: &mut std::process::Child, limit: Duration) -> bool {
     let started = std::time::Instant::now();
     while started.elapsed() < limit {
-        if child.try_wait().unwrap().is_some() { return true; }
+        if child.try_wait().unwrap().is_some() {
+            return true;
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
     false
@@ -136,8 +153,16 @@ fn wait_returns_on_completion_and_timeout_keeps_the_run_alive() {
         id
     };
     fs::write(root.join("input"), "base").unwrap();
-    assert!(Command::new(crate::support::layr_bin()).current_dir(&root).arg("--home").arg(&home)
-        .args(["snap", "-m", "base"]).status().unwrap().success());
+    assert!(
+        Command::new(crate::support::layr_bin())
+            .current_dir(&root)
+            .arg("--home")
+            .arg(&home)
+            .args(["snap", "-m", "base"])
+            .status()
+            .unwrap()
+            .success()
+    );
     fs::create_dir_all(repo.project_dir.join("runs")).unwrap();
 
     // Race: a report committed under the worker's lock is terminal, never `timed_out`.
@@ -161,11 +186,15 @@ fn wait_returns_on_completion_and_timeout_keeps_the_run_alive() {
     let pending = HeldRun::new(&repo, 3);
     let (code, live) = cli(&["--id", &pending.id, "--timeout", "0.05"]);
     assert_eq!((code, live["timed_out"].as_bool(), live["state"].as_str()), (Some(124), Some(true), Some("queued")), "{live}");
-    let mut waiters: Vec<_> = [&["--timeout", "120"][..], &["--wait"]].iter()
-        .map(|w| layr(&[&["--id", pending.id.as_str()][..], w].concat()).stdout(Stdio::piped()).spawn().unwrap()).collect();
+    let mut waiters: Vec<_> = [&["--timeout", "120"][..], &["--wait"]]
+        .iter()
+        .map(|w| layr(&[&["--id", pending.id.as_str()][..], w].concat()).stdout(Stdio::piped()).spawn().unwrap())
+        .collect();
     // Under load a waiter may still be starting; it must be blocked, not finished.
     std::thread::sleep(Duration::from_secs(2));
-    for w in &mut waiters { assert!(w.try_wait().unwrap().is_none(), "returned before completion"); }
+    for w in &mut waiters {
+        assert!(w.try_wait().unwrap().is_none(), "returned before completion");
+    }
     pending.commit(&repo, json!({"state":"failed","exit_code":5}));
     pending.lock.unlock().unwrap();
     for w in &mut waiters {
@@ -177,7 +206,11 @@ fn wait_returns_on_completion_and_timeout_keeps_the_run_alive() {
     let ok = bg("sleep 1; exit 0");
     let (code, done) = cli(&["--id", &ok, "--timeout", "60"]);
     assert_eq!((code, done["state"].as_str(), done.get("timed_out")), (Some(0), Some("passed"), None), "{done}");
-    for args in [&["--id", ok.as_str(), "--wait"][..], &["--id", ok.as_str(), "--timeout", "30"], &["--id", ok.as_str(), "--timeout", "0"]] {
+    for args in [
+        &["--id", ok.as_str(), "--wait"][..],
+        &["--id", ok.as_str(), "--timeout", "30"],
+        &["--id", ok.as_str(), "--timeout", "0"],
+    ] {
         let (code, again) = cli(args);
         assert_eq!((code, again["exit_code"].as_i64(), again.get("timed_out")), (Some(0), Some(0), None), "{again}");
     }
@@ -193,7 +226,9 @@ fn wait_returns_on_completion_and_timeout_keeps_the_run_alive() {
     let mut expiries = 0;
     let last = loop {
         let (code, report) = cli(&["--id", &later, "--timeout", "0.4"]);
-        if code != Some(124) { break (code, report); }
+        if code != Some(124) {
+            break (code, report);
+        }
         assert_eq!(report["timed_out"], true);
         expiries += 1;
         assert!(expiries < 200, "never finished");
@@ -224,14 +259,23 @@ fn wait_returns_on_completion_and_timeout_keeps_the_run_alive() {
     assert!(matches!(cli(&["--id", &slow]).1["state"].as_str(), Some("queued" | "running")));
     assert_eq!(cli(&["--id", &slow, "--cancel"]).1["state"], "cancelled");
     let (code, cancelled) = cli(&["--id", &slow, "--timeout", "5"]);
-    assert_eq!((code, cancelled["state"].as_str(), cancelled.get("timed_out")), (Some(1), Some("cancelled"), None), "{cancelled}");
+    assert_eq!(
+        (code, cancelled["state"].as_str(), cancelled.get("timed_out")),
+        (Some(1), Some("cancelled"), None),
+        "{cancelled}"
+    );
     let lost = "run-0123456789abcdef0123456789abcdee";
     fs::write(repo.project_dir.join(format!("runs/.{lost}.log")), "partial").unwrap();
     let (code, gone) = cli(&["--id", lost, "--timeout", "5"]);
     assert_eq!((code, gone["state"].as_str(), gone.get("timed_out")), (Some(1), Some("lost"), None), "{gone}");
 
-    for args in [&["--timeout", "1", "--", "true"][..], &["--id", &ok, "--timeout=-1"], &["--id", &ok, "--timeout=NaN"],
-        &["--id", &ok, "--timeout=inf"], &["--id", &ok, "--timeout", "x"]] {
+    for args in [
+        &["--timeout", "1", "--", "true"][..],
+        &["--id", &ok, "--timeout=-1"],
+        &["--id", &ok, "--timeout=NaN"],
+        &["--id", &ok, "--timeout=inf"],
+        &["--id", &ok, "--timeout", "x"],
+    ] {
         let out = layr(args).output().unwrap();
         assert!(!out.status.success(), "{args:?} {out:?}");
     }
@@ -246,7 +290,10 @@ fn usage(pid: u32) -> (usize, usize) {
         return (count("task"), count("fd"));
     }
     let lines = |cmd: &mut Command| String::from_utf8(cmd.output().unwrap().stdout).unwrap().lines().count();
-    (lines(Command::new("ps").args(["-M", "-p", &pid.to_string()])), lines(Command::new("lsof").args(["-n", "-P", "-p", &pid.to_string()])))
+    (
+        lines(Command::new("ps").args(["-M", "-p", &pid.to_string()])),
+        lines(Command::new("lsof").args(["-n", "-P", "-p", &pid.to_string()])),
+    )
 }
 
 #[test]
@@ -256,14 +303,34 @@ fn mcp_timeouts_reuse_one_waiter_per_run() {
     let _repo = layr_core::Repo::init(&home, "demo").unwrap();
     let root = home.join("projects/demo/lines/main");
     fs::write(root.join("input"), "base").unwrap();
-    assert!(Command::new(crate::support::layr_bin()).current_dir(&root).arg("--home").arg(&home)
-        .args(["snap", "-m", "base"]).status().unwrap().success());
-    let mut server = Command::new(crate::support::layr_bin()).current_dir(&root).arg("--home").arg(&home)
-        .args(["mcp", "serve"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    assert!(
+        Command::new(crate::support::layr_bin())
+            .current_dir(&root)
+            .arg("--home")
+            .arg(&home)
+            .args(["snap", "-m", "base"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut server = Command::new(crate::support::layr_bin())
+        .current_dir(&root)
+        .arg("--home")
+        .arg(&home)
+        .args(["mcp", "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
     let (mut input, mut output) = (server.stdin.take().unwrap(), std::io::BufReader::new(server.stdout.take().unwrap()));
     let mut call = |mut args: Value| -> Result<Value, String> {
         args["cwd"] = json!(root);
-        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"layr_run","arguments":args}})).unwrap();
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"layr_run","arguments":args}})
+        )
+        .unwrap();
         let mut line = String::new();
         output.read_line(&mut line).unwrap();
         let reply: Value = serde_json::from_str(&line).unwrap();
@@ -277,19 +344,25 @@ fn mcp_timeouts_reuse_one_waiter_per_run() {
     };
     assert_eq!(call(json!({"id":slow})).unwrap().get("timed_out"), None);
     let base = usage(server.id());
-    for _ in 0..4 { expire(&mut call, 0.0); }
+    for _ in 0..4 {
+        expire(&mut call, 0.0);
+    }
     assert_eq!(usage(server.id()), base, "a zero timeout must not start a waiter");
     expire(&mut call, 0.05);
     let waiting = usage(server.id());
     assert_eq!(waiting, (base.0 + 1, base.1 + 1), "one waiter thread and descriptor per live run");
-    for _ in 0..12 { expire(&mut call, 0.05); }
+    for _ in 0..12 {
+        expire(&mut call, 0.05);
+    }
     assert_eq!(usage(server.id()), waiting, "repeated timeouts must reuse the waiter");
     assert!(call(json!({"id":slow,"timeout":-1})).is_err());
     assert!(call(json!({"id":slow,"cancel":true,"timeout":1})).is_err());
     assert_eq!(call(json!({"id":slow,"cancel":true})).unwrap()["state"], "cancelled");
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let settled = |u: (usize, usize)| u.0 <= base.0 && u.1 <= base.1;
-    while !settled(usage(server.id())) && std::time::Instant::now() < deadline { std::thread::sleep(Duration::from_millis(50)); }
+    while !settled(usage(server.id())) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert!(settled(usage(server.id())), "the waiter must exit with its run: {:?} vs {base:?}", usage(server.id()));
     // Runs share the FIFO lease, so this one starts only after the cancelled run released it.
     let quick = call(json!({"bg":true,"command":["sh","-c","sleep 0.5; exit 4"]})).unwrap()["id"].as_str().unwrap().to_string();
@@ -305,21 +378,27 @@ fn failed_attempts_keep_only_public_outputs_and_compare_matched_measurements() {
     let home = std::env::temp_dir().join(format!("compare-{}", uuid::Uuid::now_v7()));
     let repo = layr_core::Repo::init(&home, "demo").unwrap();
     let root = home.join("projects/demo/lines/main");
-    let cli = |args: &[&str]| Command::new(crate::support::layr_bin())
-        .current_dir(&root).arg("--home").arg(&home).args(args).output().unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(crate::support::layr_bin()).current_dir(&root).arg("--home").arg(&home).args(args).output().unwrap()
+    };
     let run = |args: &[&str]| -> Value {
         let out = cli(&[&["--json", "run"][..], args].concat());
         serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"))
     };
-    fs::write(root.join("layr.toml"), r#"
+    fs::write(
+        root.join("layr.toml"),
+        r#"
 [checks.bench]
 command = "cp input report; ln -s /etc/passwd escape; echo failure; exit 9"
 inputs = ["input"]
 tools = []
 artifacts = ["missing", "escape", "../outside"]
 metrics = "report"
-"#).unwrap();
-    fs::write(root.join("input"), r#"{"p50":{"value":9,"unit":"ms"},"x":{"value":5,"unit":"s"},"old":{"value":1,"unit":"B"}}"#).unwrap();
+"#,
+    )
+    .unwrap();
+    fs::write(root.join("input"), r#"{"p50":{"value":9,"unit":"ms"},"x":{"value":5,"unit":"s"},"old":{"value":1,"unit":"B"}}"#)
+        .unwrap();
     assert!(cli(&["snap", "-m", "bench"]).status.success());
     let first = run(&["--work", "--check", "bench"]);
     assert_eq!(first["exit_code"], 9, "{first}");
@@ -344,9 +423,14 @@ metrics = "report"
     let bad = run(&["--id", other, "--compare", id]);
     assert_eq!(bad["comparison"]["status"], "different_conditions");
     assert_eq!(bad["comparison"]["differences"], serde_json::json!(["slots"]), "{bad}");
-    let out = Command::new(crate::support::layr_bin()).current_dir(&root)
-        .env("BENCH_SEED", "private-value").arg("--home").arg(&home)
-        .args(["--json", "run", "--work", "--check", "bench"]).output().unwrap();
+    let out = Command::new(crate::support::layr_bin())
+        .current_dir(&root)
+        .env("BENCH_SEED", "private-value")
+        .arg("--home")
+        .arg(&home)
+        .args(["--json", "run", "--work", "--check", "bench"])
+        .output()
+        .unwrap();
     let changed: Value = serde_json::from_slice(&out.stdout).unwrap();
     let report = run(&["--id", changed["run"]["id"].as_str().unwrap(), "--compare", id]);
     assert_eq!(report["comparison"]["differences"], serde_json::json!(["fingerprint"]));
@@ -370,14 +454,21 @@ fn check_identity_uses_the_selected_config_and_real_environment() {
     let root = home.join("projects/demo/lines/main");
     let cli = |args: &[&str]| {
         let mut c = Command::new(crate::support::layr_bin());
-        c.current_dir(&root).arg("--home").arg(&home).args(args)
-            .env_remove("FEATURE_OK").env("LAYR_RUN_ID", "outer").env("LAYR_COMMIT", "outer");
+        c.current_dir(&root)
+            .arg("--home")
+            .arg(&home)
+            .args(args)
+            .env_remove("FEATURE_OK")
+            .env("LAYR_RUN_ID", "outer")
+            .env("LAYR_COMMIT", "outer");
         c
     };
     fs::write(root.join("input"), "original").unwrap();
     assert!(cli(&["snap", "-m", "original"]).status().unwrap().success());
     let old = repo.get_line("main").unwrap().unwrap().layer_heads["main"].clone();
-    fs::write(root.join("layr.toml"), r#"
+    fs::write(
+        root.join("layr.toml"),
+        r#"
 [checks.unit]
 command = 'test -z "${LAYR_COMMIT+x}${LAYR_RUN_ID+x}" && test "${FEATURE_OK-unset}" = unset'
 inputs = ["input"]
@@ -386,7 +477,9 @@ tools = []
 command = 'echo "${LAYR_LEASE_TICKET-unset}"'
 inputs = ["input"]
 tools = []
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     assert!(cli(&["snap", "-m", "declare check"]).status().unwrap().success());
     assert!(!cli(&["run", &old, "--check", "unit"]).status().unwrap().success());
     // A project overlay can amend a real command but cannot supply an empty one.
@@ -395,7 +488,9 @@ tools = []
     assert!(!empty.status.success() && String::from_utf8_lossy(&empty.stderr).contains("no command"), "{empty:?}");
     let check = |value: Option<&str>| -> Value {
         let mut c = cli(&["--json", "run", "--check", "unit"]);
-        if let Some(v) = value { c.env("FEATURE_OK", v); }
+        if let Some(v) = value {
+            c.env("FEATURE_OK", v);
+        }
         let out = c.output().unwrap();
         serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"))
     };
@@ -410,13 +505,12 @@ tools = []
         assert!(out.status.success(), "{out:?}");
         serde_json::from_slice(&out.stdout).unwrap()
     };
-    assert_eq!(nested(&["--check","unit"])["skipped"], true);
-    assert_eq!(nested(&["--check","lease"])["tail"][0], ticket);
-    assert_eq!(nested(&["--no-lease","--check","lease"])["tail"][0], "unset");
+    assert_eq!(nested(&["--check", "unit"])["skipped"], true);
+    assert_eq!(nested(&["--check", "lease"])["tail"][0], ticket);
+    assert_eq!(nested(&["--no-lease", "--check", "lease"])["tail"][0], "unset");
     drop(parent);
     assert_eq!(check(Some(""))["exit_code"], 1);
-    assert!(cli(&["run", "--", "sh", "-c", r#"test -n "$LAYR_COMMIT" && test -n "$LAYR_RUN_ID""#])
-        .status().unwrap().success());
+    assert!(cli(&["run", "--", "sh", "-c", r#"test -n "$LAYR_COMMIT" && test -n "$LAYR_RUN_ID""#]).status().unwrap().success());
     fs::remove_dir_all(&home).unwrap();
 }
 
@@ -439,8 +533,8 @@ fn empty_checks_cannot_approve_a_merge() -> anyhow::Result<()> {
     let head = || repo.get_ref("main", "refs/heads/main");
     let before = head()?.unwrap().target_oid;
     for args in [vec!["land", "--preview"], vec!["land"]] {
-        let out = Command::new(crate::support::layr_bin()).current_dir(&topic.path)
-            .arg("--home").arg(&home).args(args).output()?;
+        let out =
+            Command::new(crate::support::layr_bin()).current_dir(&topic.path).arg("--home").arg(&home).args(args).output()?;
         assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("no command"), "{out:?}");
         assert_eq!(head()?.unwrap().target_oid, before);
     }
@@ -455,14 +549,24 @@ fn metric_environment_is_opt_in_and_never_weakens_reuse() {
     let root = home.join("projects/demo/lines/main");
     let cli = |args: &[&str], call: &str, seed: Option<&str>| -> Value {
         let mut cmd = Command::new(crate::support::layr_bin());
-        cmd.current_dir(&root).arg("--home").arg(&home).arg("--json").args(args)
-            .env("CODEX_TOOL_CALL_ID", call).env("PWD", call).env_remove("BENCH_SEED");
-        if let Some(value) = seed { cmd.env("BENCH_SEED", value); }
+        cmd.current_dir(&root)
+            .arg("--home")
+            .arg(&home)
+            .arg("--json")
+            .args(args)
+            .env("CODEX_TOOL_CALL_ID", call)
+            .env("PWD", call)
+            .env_remove("BENCH_SEED");
+        if let Some(value) = seed {
+            cmd.env("BENCH_SEED", value);
+        }
         let out = cmd.output().unwrap();
         assert!(out.status.success(), "{out:?}");
         serde_json::from_slice(&out.stdout).unwrap()
     };
-    fs::write(root.join("layr.toml"), r#"
+    fs::write(
+        root.join("layr.toml"),
+        r#"
 [checks.import]
 command = "cp input report"
 inputs = ["input"]
@@ -474,13 +578,18 @@ command = "true"
 inputs = ["input"]
 tools = []
 compare_env = []
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     fs::write(root.join("input"), r#"{"p50":{"value":5,"unit":"ms"}}"#).unwrap();
     cli(&["snap", "-m", "bench"], "a", None);
     let measure = |call: &str, seed: Option<&str>| cli(&["run", "--check", "import"], call, seed);
     let first = measure("a", None);
-    let compare = |other: &Value| cli(&["run", "--id", other["run"]["id"].as_str().unwrap(),
-        "--compare", first["run"]["id"].as_str().unwrap()], "d", None)["comparison"].clone();
+    let compare = |other: &Value| {
+        cli(&["run", "--id", other["run"]["id"].as_str().unwrap(), "--compare", first["run"]["id"].as_str().unwrap()], "d", None)
+            ["comparison"]
+            .clone()
+    };
     let next = measure("b", None);
     assert_ne!(first["run"]["fingerprint"], next["run"]["fingerprint"]);
     assert_eq!(compare(&next)["metrics"]["p50"]["delta"], 0.0);

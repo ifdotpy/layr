@@ -5,7 +5,7 @@
 use crate::model::now_unix;
 use crate::repo::{FlatFile, Repo};
 use anyhow::Result;
-use layr_objects::{git_hash, GitObjKind, GitOid};
+use layr_objects::{GitObjKind, GitOid, git_hash};
 use rusqlite::params;
 use std::collections::HashMap;
 use std::fs;
@@ -16,23 +16,46 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StatEntry {
-    dev: i64, ino: i64, size: i64, mtime_sec: i64, mtime_nsec: i64,
-    ctime_sec: i64, ctime_nsec: i64, mode: i64, pub(crate) git_oid: String,
+    dev: i64,
+    ino: i64,
+    size: i64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+    mode: i64,
+    pub(crate) git_oid: String,
 }
 
 impl StatEntry {
     pub(crate) fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Self)> {
-        Ok((r.get(0)?, Self {
-            dev: r.get(1)?, ino: r.get(2)?, size: r.get(3)?, mtime_sec: r.get(4)?, mtime_nsec: r.get(5)?,
-            ctime_sec: r.get(6)?, ctime_nsec: r.get(7)?, mode: r.get(8)?, git_oid: r.get(9)?,
-        }))
+        Ok((
+            r.get(0)?,
+            Self {
+                dev: r.get(1)?,
+                ino: r.get(2)?,
+                size: r.get(3)?,
+                mtime_sec: r.get(4)?,
+                mtime_nsec: r.get(5)?,
+                ctime_sec: r.get(6)?,
+                ctime_nsec: r.get(7)?,
+                mode: r.get(8)?,
+                git_oid: r.get(9)?,
+            },
+        ))
     }
 
     pub(crate) fn from_key(k: layr_objects::fsutil::FileStatKey, mode: u32, git_oid: String) -> Self {
         Self {
-            dev: k.dev as i64, ino: k.ino as i64, size: k.size as i64,
-            mtime_sec: k.mtime_secs, mtime_nsec: k.mtime_nanos as i64,
-            ctime_sec: k.ctime_secs, ctime_nsec: k.ctime_nanos, mode: (mode & 0o777) as i64, git_oid,
+            dev: k.dev as i64,
+            ino: k.ino as i64,
+            size: k.size as i64,
+            mtime_sec: k.mtime_secs,
+            mtime_nsec: k.mtime_nanos as i64,
+            ctime_sec: k.ctime_secs,
+            ctime_nsec: k.ctime_nanos,
+            mode: (mode & 0o777) as i64,
+            git_oid,
         }
     }
 
@@ -44,25 +67,35 @@ impl StatEntry {
         Self::from_key(layr_objects::fsutil::FileStatKey::of(meta), mode, git_oid)
     }
 
-    pub(crate) fn mode(&self) -> u32 { self.mode as u32 }
+    pub(crate) fn mode(&self) -> u32 {
+        self.mode as u32
+    }
 
     pub(crate) fn same_inode_identity(&self, cur: &Self) -> bool {
-        self.dev == cur.dev && self.ino == cur.ino && self.size == cur.size
+        self.dev == cur.dev
+            && self.ino == cur.ino
+            && self.size == cur.size
             && ((self.mode & 0o111) != 0) == ((cur.mode & 0o111) != 0)
     }
 
     /// Whether every later change to the file gets a different `ctime`. A stat is cached, and a
     /// cached one is used, only when this holds for the current stat.
     pub(crate) fn settled(&self, fence: &StatFence) -> bool {
-        fence.dev == self.dev && self.mtime_sec > 0 && self.ctime_sec > 0
+        fence.dev == self.dev
+            && self.mtime_sec > 0
+            && self.ctime_sec > 0
             && (0..1_000_000_000).contains(&self.ctime_nsec)
             && (self.ctime_sec, self.ctime_nsec) < fence.before
     }
 
     pub(crate) fn matches(&self, cur: &Self) -> bool {
-        self.dev == cur.dev && self.ino == cur.ino && self.size == cur.size
-            && self.mtime_sec == cur.mtime_sec && self.mtime_nsec == cur.mtime_nsec
-            && self.ctime_sec == cur.ctime_sec && self.ctime_nsec == cur.ctime_nsec
+        self.dev == cur.dev
+            && self.ino == cur.ino
+            && self.size == cur.size
+            && self.mtime_sec == cur.mtime_sec
+            && self.mtime_nsec == cur.mtime_nsec
+            && self.ctime_sec == cur.ctime_sec
+            && self.ctime_nsec == cur.ctime_nsec
             && ((self.mode & 0o111) != 0) == ((cur.mode & 0o111) != 0)
     }
 }
@@ -100,16 +133,30 @@ pub(crate) fn clock_marker(root: &Path, dev: i64, advance: bool) -> Option<(i64,
     {
         use std::os::fd::{AsRawFd, FromRawFd};
         use std::os::unix::fs::OpenOptionsExt;
-        let dir = fs::OpenOptions::new().read(true)
+        let dir = fs::OpenOptions::new()
+            .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(root.join(".git")).ok()?;
+            .open(root.join(".git"))
+            .ok()?;
         let meta = dir.metadata().ok()?;
-        let file = if meta.is_file() && meta.nlink() == 1 { dir } else {
-            if !meta.is_dir() { return None; }
-            if meta.dev() as i64 != dev { return None; }
+        let file = if meta.is_file() && meta.nlink() == 1 {
+            dir
+        } else {
+            if !meta.is_dir() {
+                return None;
+            }
+            if meta.dev() as i64 != dev {
+                return None;
+            }
             let name = c"layr-clock";
             // SAFETY: `dir` is an open directory descriptor and `name` is NUL-terminated.
-            let open_ro = || unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+            let open_ro = || unsafe {
+                libc::openat(
+                    dir.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
             let mut fd = open_ro();
             if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
                 let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
@@ -123,26 +170,39 @@ pub(crate) fn clock_marker(root: &Path, dev: i64, advance: bool) -> Option<(i64,
                 }
                 fd = open_ro();
             }
-            if fd < 0 { return None; }
+            if fd < 0 {
+                return None;
+            }
             // SAFETY: `fd` is a fresh descriptor that nothing else owns.
             unsafe { fs::File::from_raw_fd(fd) }
         };
         let fm = file.metadata().ok()?;
-        if !fm.is_file() || fm.dev() as i64 != dev { return None; }
-        let read = || layr_objects::fsutil::ctime_marker(&file)
-            .filter(|m| m.dev as i64 == dev && (0..1_000_000_000).contains(&m.ctime_nanos))
-            .map(|m| (m.ctime_secs, m.ctime_nanos));
+        if !fm.is_file() || fm.dev() as i64 != dev {
+            return None;
+        }
+        let read = || {
+            layr_objects::fsutil::ctime_marker(&file)
+                .filter(|m| m.dev as i64 == dev && (0..1_000_000_000).contains(&m.ctime_nanos))
+                .map(|m| (m.ctime_secs, m.ctime_nanos))
+        };
         let start = read()?;
-        if !advance { return Some(start); }
+        if !advance {
+            return Some(start);
+        }
         for _ in 0..50 {
             let cur = read()?;
-            if cur > start { return Some(cur); }
+            if cur > start {
+                return Some(cur);
+            }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         None
     }
     #[cfg(not(unix))]
-    { let _ = (root, dev, advance); None }
+    {
+        let _ = (root, dev, advance);
+        None
+    }
 }
 
 pub(crate) fn trusted_device(root: &Path) -> Option<i64> {
@@ -156,7 +216,9 @@ pub(crate) fn trusted_device(root: &Path) -> Option<i64> {
 
 impl Repo {
     pub(crate) fn load_stat_cache(&self, line_name: &str, fence: Option<StatFence>) -> HashMap<String, StatEntry> {
-        if fence.is_none() { return HashMap::new(); }
+        if fence.is_none() {
+            return HashMap::new();
+        }
         match self.db.query_vec(
             "SELECT path, dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, mode, git_oid FROM stat_cache WHERE line_name = ?1",
             params![line_name],
@@ -173,18 +235,24 @@ impl Repo {
     /// Hash one workspace file, or take its hash from a settled cache entry. Returns the entry to
     /// store when the stat is settled and the bytes read have the size the stat reported.
     pub(crate) fn stat_hash_file(
-        path: &Path, meta: &fs::Metadata, rel: &str, stat_map: &HashMap<String, StatEntry>,
-        fence: Option<StatFence>, keep_bytes: bool,
+        path: &Path,
+        meta: &fs::Metadata,
+        rel: &str,
+        stat_map: &HashMap<String, StatEntry>,
+        fence: Option<StatFence>,
+        keep_bytes: bool,
     ) -> Result<(u32, GitOid, Option<Vec<u8>>, Option<StatEntry>)> {
         let stat = StatEntry::from_meta(meta, String::new());
         let settled = meta.is_file() && fence.is_some_and(|f| stat.settled(&f));
-        if settled && let Some(e) = stat_map.get(rel).filter(|e| e.matches(&stat))
+        if settled
+            && let Some(e) = stat_map.get(rel).filter(|e| e.matches(&stat))
             && let Ok(oid) = GitOid::from_hex(&e.git_oid)
         {
             layr_objects::cost::inc(layr_objects::cost::Cost::StatCacheHits);
             return Ok((stat.mode(), oid, None, None));
         }
-        let update = |oid: &GitOid, len: u64| (settled && len == meta.len()).then(|| StatEntry { git_oid: oid.to_hex(), ..stat.clone() });
+        let update =
+            |oid: &GitOid, len: u64| (settled && len == meta.len()).then(|| StatEntry { git_oid: oid.to_hex(), ..stat.clone() });
         if !keep_bytes && meta.is_file() {
             let (oid, len) = layr_objects::hash_git_blob_file(path, meta.len())?;
             layr_objects::cost::inc(layr_objects::cost::Cost::FilesHashed);
@@ -199,8 +267,15 @@ impl Repo {
         Ok((file.mode, oid, keep_bytes.then_some(file.bytes), update(&oid, len)))
     }
 
-    pub(crate) fn insert_stat_entries_tx(tx: &rusqlite::Connection, line_name: &str, entries: &[(String, StatEntry)], replace: bool) -> Result<()> {
-        if entries.is_empty() { return Ok(()); }
+    pub(crate) fn insert_stat_entries_tx(
+        tx: &rusqlite::Connection,
+        line_name: &str,
+        entries: &[(String, StatEntry)],
+        replace: bool,
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
         let verb = if replace { "INSERT OR REPLACE" } else { "INSERT OR IGNORE" };
         // Multi-row VALUES batches (500 rows × 10 per-row params + ?1 line_name = 5,001 params,
         // well under SQLite's 32,766 limit) keep bulk seeding / cold scans at O(1) SQL statements.
@@ -209,7 +284,9 @@ impl Repo {
                 "{verb} INTO stat_cache(line_name, path, dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, mode, git_oid) VALUES "
             );
             for i in 0..chunk.len() {
-                if i > 0 { sql.push(','); }
+                if i > 0 {
+                    sql.push(',');
+                }
                 sql.push_str("(?1,?,?,?,?,?,?,?,?,?,?)");
             }
             let mut stmt = tx.prepare(&sql)?;
@@ -234,11 +311,16 @@ impl Repo {
     }
 
     pub(crate) fn apply_stat_cache_tx(
-        tx: &rusqlite::Connection, line_name: &str, stale_paths: &[String], updates: &[(String, StatEntry)],
+        tx: &rusqlite::Connection,
+        line_name: &str,
+        stale_paths: &[String],
+        updates: &[(String, StatEntry)],
     ) -> Result<()> {
         if !stale_paths.is_empty() {
             let mut del = tx.prepare_cached("DELETE FROM stat_cache WHERE line_name = ?1 AND path = ?2")?;
-            for p in stale_paths { del.execute(params![line_name, p])?; }
+            for p in stale_paths {
+                del.execute(params![line_name, p])?;
+            }
         }
         Self::insert_stat_entries_tx(tx, line_name, updates, true)
     }
@@ -246,11 +328,17 @@ impl Repo {
     /// Run an optional stat-cache update inside a SQLite savepoint so a cache error warns without
     /// rolling back the enclosing authoritative transaction.
     pub(crate) fn best_effort_stat_cache_tx(
-        tx: &rusqlite::Connection, line_name: &str, f: impl FnOnce(&rusqlite::Connection) -> Result<()>,
+        tx: &rusqlite::Connection,
+        line_name: &str,
+        f: impl FnOnce(&rusqlite::Connection) -> Result<()>,
     ) {
-        if tx.execute_batch("SAVEPOINT layr_stat_cache").is_err() { return; }
+        if tx.execute_batch("SAVEPOINT layr_stat_cache").is_err() {
+            return;
+        }
         match f(tx) {
-            Ok(()) => { let _ = tx.execute_batch("RELEASE SAVEPOINT layr_stat_cache"); }
+            Ok(()) => {
+                let _ = tx.execute_batch("RELEASE SAVEPOINT layr_stat_cache");
+            }
             Err(e) => {
                 let _ = tx.execute_batch("ROLLBACK TO SAVEPOINT layr_stat_cache; RELEASE SAVEPOINT layr_stat_cache");
                 eprintln!("warning: cannot update the stat cache of line '{line_name}': {e:#}");
@@ -262,26 +350,41 @@ impl Repo {
     /// and cached `dirty_paths_json` in one write transaction. A stat-cache-only failure is warned
     /// and ignored; a lost activity record fails closed so an active line is never hidden.
     pub(crate) fn write_scan_state(
-        &self, line: &crate::model::LineRecord, write_stats: bool, stale_paths: &[String], updates: &[(String, StatEntry)],
-        activity: Option<crate::model::WriteActivity>, dirty_paths: Option<&[String]>,
+        &self,
+        line: &crate::model::LineRecord,
+        write_stats: bool,
+        stale_paths: &[String],
+        updates: &[(String, StatEntry)],
+        activity: Option<crate::model::WriteActivity>,
+        dirty_paths: Option<&[String]>,
     ) -> Result<()> {
         let do_stats = write_stats && (!stale_paths.is_empty() || !updates.is_empty());
-        if !do_stats && activity.is_none() && dirty_paths.is_none() { return Ok(()); }
+        if !do_stats && activity.is_none() && dirty_paths.is_none() {
+            return Ok(());
+        }
         let authoritative = activity.is_some() || dirty_paths.is_some();
         let body = |tx: &rusqlite::Transaction<'_>| {
-            if do_stats { Self::apply_stat_cache_tx(tx, &line.name, stale_paths, updates)?; }
+            if do_stats {
+                Self::apply_stat_cache_tx(tx, &line.name, stale_paths, updates)?;
+            }
             if let Some(dirty) = dirty_paths {
-                tx.execute("UPDATE lines SET dirty_paths_json = ?1 WHERE name = ?2 AND layer_heads_json = ?3",
-                    params![serde_json::to_string(dirty)?, line.name, serde_json::to_string(&line.layer_heads)?])?;
+                tx.execute(
+                    "UPDATE lines SET dirty_paths_json = ?1 WHERE name = ?2 AND layer_heads_json = ?3",
+                    params![serde_json::to_string(dirty)?, line.name, serde_json::to_string(&line.layer_heads)?],
+                )?;
             }
             activity.map_or(Ok(()), |at| Self::record_write_activity_tx(tx, line, at))
         };
         let written = if authoritative { self.db.write(body) } else { self.db.write_cache(body) };
-        if authoritative { return written; }
+        if authoritative {
+            return written;
+        }
         if let Err(e) = written {
             eprintln!(
                 "warning: cannot update the stat cache of line '{}' ({} new entries, {} stale paths), so the next scan may hash these files again: {e:#}",
-                line.name, updates.len(), stale_paths.len()
+                line.name,
+                updates.len(),
+                stale_paths.len()
             );
         }
         Ok(())
@@ -290,8 +393,9 @@ impl Repo {
     /// A scan of a workspace whose `ctime` is not trusted (a FUSE mount, LayrFS or foreign) drops
     /// the line's rows: no stat key is kept for it, even one stored before the mount.
     pub(crate) fn drop_untrusted_stat_cache(&self, line_name: &str) {
-        let any = self.db.read(|c| Ok(c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM stat_cache WHERE line_name = ?1)", [line_name], |r| r.get::<_, bool>(0))?));
+        let any = self.db.read(|c| {
+            Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM stat_cache WHERE line_name = ?1)", [line_name], |r| r.get::<_, bool>(0))?)
+        });
         let dropped = match any {
             Ok(false) => return,
             Ok(true) => self.db.write(|tx| Self::clear_stat_cache_tx(tx, line_name)),

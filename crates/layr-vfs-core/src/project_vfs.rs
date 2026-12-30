@@ -9,12 +9,10 @@
 
 use crate::mtime::wall_clock_now;
 use crate::overlap::OverlapRegistry;
-use crate::readdir::{DirEntry, ReaddirCache, ReaddirPage, DEFAULT_READDIR_CACHE_CAPACITY};
+use crate::readdir::{DEFAULT_READDIR_CACHE_CAPACITY, DirEntry, ReaddirCache, ReaddirPage};
 use crate::tree_cache::TreeCache;
-use crate::types::{
-    current_uid_gid, FileAttr, FileType, SetAttr, StatFs, VfsError, VfsResult, XattrPolicy, ROOT_INO,
-};
-use crate::vfs::{validate_name, LineVfs};
+use crate::types::{FileAttr, FileType, ROOT_INO, SetAttr, StatFs, VfsError, VfsResult, XattrPolicy, current_uid_gid};
+use crate::vfs::{LineVfs, validate_name};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -143,10 +141,15 @@ impl ProjectVfs {
     /// Returns the global root inode number of the mounted line.
     pub fn add_line(&self, name: impl Into<String>, vfs: Arc<LineVfs>) -> VfsResult<u64> {
         let line = vfs.clone();
-        self.attach(|m| &mut m.lines, name.into(), vfs, |name| {
-            line.set_line_name(name.to_owned());
-            line.attach_overlap_registry(self.overlap_registry.clone());
-        })
+        self.attach(
+            |m| &mut m.lines,
+            name.into(),
+            vfs,
+            |name| {
+                line.set_line_name(name.to_owned());
+                line.attach_overlap_registry(self.overlap_registry.clone());
+            },
+        )
     }
 
     /// Dynamically detach `/lines/<name>`, closing its cached FDs.
@@ -157,7 +160,9 @@ impl ProjectVfs {
     /// Do not detach a workspace that changed during the caller's clean scan.
     pub fn remove_line_if_unchanged(&self, name: &str, token: Option<&str>) -> VfsResult<Option<Arc<LineVfs>>> {
         let mut g = self.mounts.write().unwrap();
-        if let Some(token) = token && let Some(child) = g.lines.get(name) {
+        if let Some(token) = token
+            && let Some(child) = g.lines.get(name)
+        {
             // The two mount maps own one reference each. Any other holder
             // may still be writing after looking up its inode.
             if Arc::strong_count(&child.vfs) != 2 || child.vfs.fsmonitor_query_v2(token).0 != token {
@@ -319,15 +324,17 @@ impl ProjectVfs {
         if mount_id == 0 {
             // The synthetic directories change only when a line or run is added or removed.
             let version = self.mounts.read().unwrap().version;
-            return self.readdir_cache.page((local_dir, 0, version), cookie, max_entries, || Ok(match local_dir {
-                PROJECT_ROOT_INO => vec![
-                    DirEntry { ino: LINES_DIR_INO, kind: FileType::Directory, name: "lines".into(), cookie: 0 },
-                    DirEntry { ino: RUNS_DIR_INO, kind: FileType::Directory, name: "runs".into(), cookie: 0 },
-                ],
-                LINES_DIR_INO => Self::readdir_mounted_children(&self.mounts.read().unwrap().lines),
-                RUNS_DIR_INO => Self::readdir_mounted_children(&self.mounts.read().unwrap().runs),
-                _ => return Err(VfsError::NotFound),
-            }));
+            return self.readdir_cache.page((local_dir, 0, version), cookie, max_entries, || {
+                Ok(match local_dir {
+                    PROJECT_ROOT_INO => vec![
+                        DirEntry { ino: LINES_DIR_INO, kind: FileType::Directory, name: "lines".into(), cookie: 0 },
+                        DirEntry { ino: RUNS_DIR_INO, kind: FileType::Directory, name: "runs".into(), cookie: 0 },
+                    ],
+                    LINES_DIR_INO => Self::readdir_mounted_children(&self.mounts.read().unwrap().lines),
+                    RUNS_DIR_INO => Self::readdir_mounted_children(&self.mounts.read().unwrap().runs),
+                    _ => return Err(VfsError::NotFound),
+                })
+            });
         }
 
         let mut page = self.get_mount(mount_id)?.readdir(local_dir, cookie, max_entries)?;
@@ -337,7 +344,12 @@ impl ProjectVfs {
         Ok(page)
     }
 
-    pub fn readdir_with_attrs(&self, dir_ino: u64, cookie: u64, max_entries: usize) -> VfsResult<(ReaddirPage, Vec<Option<FileAttr>>)> {
+    pub fn readdir_with_attrs(
+        &self,
+        dir_ino: u64,
+        cookie: u64,
+        max_entries: usize,
+    ) -> VfsResult<(ReaddirPage, Vec<Option<FileAttr>>)> {
         let (mount_id, local_dir) = decode_global_ino(dir_ino);
         if mount_id == 0 {
             let page = self.readdir(dir_ino, cookie, max_entries)?;

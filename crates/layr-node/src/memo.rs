@@ -3,8 +3,8 @@
 //! negative-lookup (`ENOENT`) & directory-listing soundness, and Ed25519 cryptographic attestation
 //! (`attestation: PASS`) persisted locally and on `layr-peer` (`layr-cache-0`).
 
-use anyhow::{bail, Context, Result};
-use layr_core::{now_unix, verify_peer_signature, GlobalConfig};
+use anyhow::{Context, Result, bail};
+use layr_core::{GlobalConfig, now_unix, verify_peer_signature};
 use layr_net::PeerClient;
 use layr_objects::ObjectId;
 use rayon::prelude::*;
@@ -139,8 +139,8 @@ pub fn run_memoized_with_vfs_trace(
     if spec.command.is_empty() {
         bail!("layr memo run requires a command after `--`");
     }
-    let workspace = fs::canonicalize(&spec.workspace)
-        .with_context(|| format!("canonicalize workspace {}", spec.workspace.display()))?;
+    let workspace =
+        fs::canonicalize(&spec.workspace).with_context(|| format!("canonicalize workspace {}", spec.workspace.display()))?;
     let cfg = GlobalConfig::load_or_init(layr_home)?;
 
     let mut env_with_home = vec![("LAYR_HOME".to_string(), layr_home.to_string_lossy().into_owned())];
@@ -150,7 +150,10 @@ pub fn run_memoized_with_vfs_trace(
     for k in &spec.env_keys {
         if let Some(v) = override_map.get(k.as_str()) {
             env_map.insert(k.clone(), (*v).to_string());
-        } else if k != "LAYR_PROJECT" && k != "LAYR_LINE" && let Ok(v) = std::env::var(k) {
+        } else if k != "LAYR_PROJECT"
+            && k != "LAYR_LINE"
+            && let Ok(v) = std::env::var(k)
+        {
             env_map.insert(k.clone(), v);
         }
     }
@@ -158,7 +161,9 @@ pub fn run_memoized_with_vfs_trace(
     let (arch, os) = (std::env::consts::ARCH, std::env::consts::OS);
     let action_seed = compute_action_seed(&spec.project, &spec.name, &spec.command, &env_map, arch, os);
 
-    let peer_client = spec.remote_url.as_deref()
+    let peer_client = spec
+        .remote_url
+        .as_deref()
         .and_then(|u| crate::block_store::peer_client_from_cfg(&cfg, u, Some(std::time::Duration::from_secs(10))).ok().flatten());
     let local_store_dir = layr_home.join("memo_cache");
     fs::create_dir_all(&local_store_dir)?;
@@ -169,7 +174,9 @@ pub fn run_memoized_with_vfs_trace(
         let candidates = load_candidate_attestations(&local_store_dir, peer_client.as_deref(), &spec.project, &action_seed);
         for (att_id, att) in candidates {
             match verify_attestation_against_workspace(&workspace, &att) {
-                Ok(()) => return Ok(MemoRunReport { action_seed, ..MemoRunReport::from_attestation(att, att_id, true, t0, None) }),
+                Ok(()) => {
+                    return Ok(MemoRunReport { action_seed, ..MemoRunReport::from_attestation(att, att_id, true, t0, None) });
+                }
                 Err(reason) => last_miss_reason = Some(reason),
             }
         }
@@ -188,17 +195,14 @@ pub fn run_memoized_with_vfs_trace(
     let exec_ms = exec_start.elapsed().as_millis() as u64;
 
     // Combine explicit extra inputs + traced reads, excluding outputs written by the command itself.
-    let mut read_candidates: Vec<String> = traced
-        .read_paths
-        .iter()
-        .filter(|p| !traced.written_paths.contains(*p))
-        .cloned()
-        .collect();
+    let mut read_candidates: Vec<String> =
+        traced.read_paths.iter().filter(|p| !traced.written_paths.contains(*p)).cloned().collect();
     for extra in &spec.extra_inputs {
         if let Some(rel) = normalize_rel_path(extra)
-            && !read_candidates.contains(&rel) {
-                read_candidates.push(rel);
-            }
+            && !read_candidates.contains(&rel)
+        {
+            read_candidates.push(rel);
+        }
     }
 
     // Hash all read files in parallel with rayon + blake3.
@@ -208,11 +212,8 @@ pub fn run_memoized_with_vfs_trace(
         .collect();
 
     // Negative lookups: exclude anything the command itself created during execution.
-    let negative_paths: Vec<String> = traced
-        .negative_paths
-        .into_iter()
-        .filter(|p| !traced.written_paths.contains(p) && !workspace.join(p).exists())
-        .collect();
+    let negative_paths: Vec<String> =
+        traced.negative_paths.into_iter().filter(|p| !traced.written_paths.contains(p) && !workspace.join(p).exists()).collect();
 
     // Directory listings (sorted entry names hash) for sound `readdir`/`glob` invalidation.
     let dir_vec: Vec<String> = traced.dir_paths.into_iter().collect();
@@ -246,7 +247,9 @@ pub fn run_memoized_with_vfs_trace(
 
     let att = VfsAttestation {
         signature: cfg.peer.sign_bytes(&serde_json::to_vec(&body)?)?,
-        body, signer_peer_id: cfg.peer.id.clone(), signer_pub_b64: cfg.peer.sign_public_b64.clone(),
+        body,
+        signer_peer_id: cfg.peer.id.clone(),
+        signer_pub_b64: cfg.peer.sign_public_b64.clone(),
     };
     let att_bytes = serde_json::to_vec(&att)?;
     let att_oid = ObjectId::hash_tagged(b"RAW1", &att_bytes);
@@ -262,7 +265,13 @@ pub fn run_memoized_with_vfs_trace(
 }
 
 impl MemoRunReport {
-    fn from_attestation(att: VfsAttestation, attestation_id: String, hit: bool, started: Instant, miss_reason: Option<String>) -> Self {
+    fn from_attestation(
+        att: VfsAttestation,
+        attestation_id: String,
+        hit: bool,
+        started: Instant,
+        miss_reason: Option<String>,
+    ) -> Self {
         let body = att.body;
         Self {
             hit,
@@ -290,14 +299,18 @@ pub fn verify_attestation_against_workspace(workspace: &Path, att: &VfsAttestati
         return Err("Ed25519 signature verification FAILED".into());
     }
     for neg in &att.body.negative_paths {
-        if fs::symlink_metadata(workspace.join(neg)).is_ok() { return Err(format!("ENOENT path now exists: {neg}")); }
+        if fs::symlink_metadata(workspace.join(neg)).is_ok() {
+            return Err(format!("ENOENT path now exists: {neg}"));
+        }
     }
     let reads: Vec<_> = att.body.read_files.iter().collect();
     if let Some(reason) = reads.par_iter().find_map_any(|(rel, expected)| match hash_path_content(&workspace.join(rel)) {
         Ok(actual) if actual == **expected => None,
         Ok(_) => Some(format!("modified read input: {rel}")),
         Err(_) => Some(format!("missing read input: {rel}")),
-    }) { return Err(reason); }
+    }) {
+        return Err(reason);
+    }
 
     let dirs: Vec<_> = att.body.dir_entries.iter().collect();
     if let Some(reason) = dirs.par_iter().find_map_any(|(rel, expected)| {
@@ -308,17 +321,37 @@ pub fn verify_attestation_against_workspace(workspace: &Path, att: &VfsAttestati
             Ok(_) => Some(format!("directory entries changed: {label}")),
             Err(_) => Some(format!("directory missing: {label}")),
         }
-    }) { return Err(reason); }
+    }) {
+        return Err(reason);
+    }
     Ok(())
 }
 
-fn compute_action_seed(project: &str, name: &str, command: &[String], env: &BTreeMap<String, String>, arch: &str, os: &str) -> String {
+fn compute_action_seed(
+    project: &str,
+    name: &str,
+    command: &[String],
+    env: &BTreeMap<String, String>,
+    arch: &str,
+    os: &str,
+) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"layr-memo-v1\0");
-    for s in [project, name, arch, os] { h.update(s.as_bytes()); h.update(b"\0"); }
-    for arg in command { h.update(arg.as_bytes()); h.update(b"\0"); }
+    for s in [project, name, arch, os] {
+        h.update(s.as_bytes());
+        h.update(b"\0");
+    }
+    for arg in command {
+        h.update(arg.as_bytes());
+        h.update(b"\0");
+    }
     h.update(b"\xff");
-    for (k, v) in env { h.update(k.as_bytes()); h.update(b"="); h.update(v.as_bytes()); h.update(b"\0"); }
+    for (k, v) in env {
+        h.update(k.as_bytes());
+        h.update(b"=");
+        h.update(v.as_bytes());
+        h.update(b"\0");
+    }
     h.finalize().to_hex().to_string()
 }
 
@@ -330,43 +363,81 @@ fn hash_path_content(path: &Path) -> Result<String> {
         h.update(fs::read_link(path)?.to_string_lossy().as_bytes());
         return Ok(h.finalize().to_hex().to_string());
     }
-    if meta.is_file() { return Ok(blake3::hash(&fs::read(path)?).to_hex().to_string()); }
+    if meta.is_file() {
+        return Ok(blake3::hash(&fs::read(path)?).to_hex().to_string());
+    }
     bail!("not a file or symlink: {}", path.display())
 }
 
 fn hash_dir_listing(dir: &Path) -> Result<String> {
-    let mut names: Vec<String> = fs::read_dir(dir)?.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect::<Result<_>>()?;
+    let mut names: Vec<String> =
+        fs::read_dir(dir)?.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect::<Result<_>>()?;
     names.sort();
     let mut h = blake3::Hasher::new();
     h.update(b"dir-v1\0");
-    for n in &names { h.update(n.as_bytes()); h.update(b"\0"); }
+    for n in &names {
+        h.update(n.as_bytes());
+        h.update(b"\0");
+    }
     Ok(h.finalize().to_hex().to_string())
 }
 
 fn truncate_output(s: &str) -> String {
-    if s.len() <= MAX_STORED_OUTPUT_BYTES { s.to_owned() }
-    else { format!("{}\n...[truncated]", &s[..s.floor_char_boundary(MAX_STORED_OUTPUT_BYTES)]) }
+    if s.len() <= MAX_STORED_OUTPUT_BYTES {
+        s.to_owned()
+    } else {
+        format!("{}\n...[truncated]", &s[..s.floor_char_boundary(MAX_STORED_OUTPUT_BYTES)])
+    }
 }
 
-fn load_candidate_attestations(local_dir: &Path, peer: Option<&PeerClient>, project: &str, action_seed: &str) -> Vec<(String, VfsAttestation)> {
+fn load_candidate_attestations(
+    local_dir: &Path,
+    peer: Option<&PeerClient>,
+    project: &str,
+    action_seed: &str,
+) -> Vec<(String, VfsAttestation)> {
     let mut ids: Vec<String> = Vec::new();
     let mut merge_idx = |bytes: &[u8]| {
         if let Ok(rec) = serde_json::from_slice::<MemoIndexRecord>(bytes) {
-            for id in rec.attestation_ids { if !ids.contains(&id) { ids.push(id); } }
+            for id in rec.attestation_ids {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
         }
     };
-    if let Ok(bytes) = fs::read(local_dir.join(format!("idx-{action_seed}.json"))) { merge_idx(&bytes); }
-    if let Some(p) = peer && let Ok(Some((_, bytes))) = p.get_action_blocking(project, &format!("memo-idx:{action_seed}")) { merge_idx(&bytes); }
-    ids.into_iter().filter(|id| ObjectId::from_hex(id).is_ok()).take(MAX_ATTESTATIONS_PER_SEED).filter_map(|id| {
-        let att_path = local_dir.join(format!("att-{id}.json"));
-        let bytes = fs::read(&att_path).ok().or_else(|| {
-            peer?.get_action_blocking(project, &format!("memo-att:{id}")).ok()?.map(|(_, b)| { let _ = fs::write(&att_path, &b); b })
-        })?;
-        serde_json::from_slice::<VfsAttestation>(&bytes).ok().map(|att| (id, att))
-    }).collect()
+    if let Ok(bytes) = fs::read(local_dir.join(format!("idx-{action_seed}.json"))) {
+        merge_idx(&bytes);
+    }
+    if let Some(p) = peer
+        && let Ok(Some((_, bytes))) = p.get_action_blocking(project, &format!("memo-idx:{action_seed}"))
+    {
+        merge_idx(&bytes);
+    }
+    ids.into_iter()
+        .filter(|id| ObjectId::from_hex(id).is_ok())
+        .take(MAX_ATTESTATIONS_PER_SEED)
+        .filter_map(|id| {
+            let att_path = local_dir.join(format!("att-{id}.json"));
+            let bytes = fs::read(&att_path).ok().or_else(|| {
+                peer?.get_action_blocking(project, &format!("memo-att:{id}")).ok()?.map(|(_, b)| {
+                    let _ = fs::write(&att_path, &b);
+                    b
+                })
+            })?;
+            serde_json::from_slice::<VfsAttestation>(&bytes).ok().map(|att| (id, att))
+        })
+        .collect()
 }
 
-fn store_attestation(local_dir: &Path, peer: Option<&PeerClient>, project: &str, action_seed: &str, att_oid: &ObjectId, att_bytes: &[u8]) -> Result<()> {
+fn store_attestation(
+    local_dir: &Path,
+    peer: Option<&PeerClient>,
+    project: &str,
+    action_seed: &str,
+    att_oid: &ObjectId,
+    att_bytes: &[u8],
+) -> Result<()> {
     let att_id = att_oid.to_hex();
     fs::write(local_dir.join(format!("att-{att_id}.json")), att_bytes)?;
     let idx_path = local_dir.join(format!("idx-{action_seed}.json"));
@@ -390,10 +461,11 @@ fn normalize_rel_path(raw: &str) -> Option<String> {
 }
 
 fn is_excluded_rel(rel_str: &str, excludes: &[String]) -> bool {
-    !rel_str.is_empty() && excludes.iter().any(|ex| {
-        let ex_clean = ex.trim_end_matches('/');
-        !ex_clean.is_empty() && (rel_str == ex_clean || rel_str.starts_with(&format!("{ex_clean}/")))
-    })
+    !rel_str.is_empty()
+        && excludes.iter().any(|ex| {
+            let ex_clean = ex.trim_end_matches('/');
+            !ex_clean.is_empty() && (rel_str == ex_clean || rel_str.starts_with(&format!("{ex_clean}/")))
+        })
 }
 
 fn workspace_rel(workspace: &Path, abs_path: &Path, excludes: &[String]) -> Option<String> {
@@ -407,29 +479,36 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => { out.pop(); }
+            Component::ParentDir => {
+                out.pop();
+            }
             other => out.push(other.as_os_str()),
         }
     }
     out
 }
 
-fn normalize_external_vfs_path(
-    workspace: &Path, raw: &str, excludes: &[String], allow_root: bool,
-) -> Option<String> {
+fn normalize_external_vfs_path(workspace: &Path, raw: &str, excludes: &[String], allow_root: bool) -> Option<String> {
     let trimmed = raw.trim();
     let rel = if Path::new(trimmed).is_absolute() {
         workspace_rel(workspace, Path::new(trimmed), excludes)?
     } else {
         let norm = normalize_rel_path(trimmed)?;
-        if is_excluded_rel(&norm, excludes) { return None; }
+        if is_excluded_rel(&norm, excludes) {
+            return None;
+        }
         norm
     };
     (!rel.is_empty() || allow_root).then_some(rel)
 }
 
 fn external_trace_to_result(
-    workspace: &Path, exclude_prefixes: &[String], exit_code: i32, stdout: &[u8], stderr: &[u8], ext: &ExternalVfsTrace,
+    workspace: &Path,
+    exclude_prefixes: &[String],
+    exit_code: i32,
+    stdout: &[u8],
+    stderr: &[u8],
+    ext: &ExternalVfsTrace,
 ) -> TraceResult {
     let normalize = |paths: &BTreeSet<String>, allow_root: bool| {
         paths.iter().filter_map(|p| normalize_external_vfs_path(workspace, p, exclude_prefixes, allow_root)).collect()
@@ -507,13 +586,7 @@ fn run_with_workspace_manifest_fallback(
     })
 }
 
-fn walk_workspace(
-    root: &Path,
-    dir: &Path,
-    excludes: &[String],
-    files: &mut BTreeSet<String>,
-    dirs: &mut BTreeSet<String>,
-) {
+fn walk_workspace(root: &Path, dir: &Path, excludes: &[String], files: &mut BTreeSet<String>, dirs: &mut BTreeSet<String>) {
     if let Some(rel) = workspace_rel(root, dir, excludes) {
         dirs.insert(rel);
     }
@@ -689,10 +762,7 @@ mod linux_tracer {
     ) -> Result<TraceResult> {
         // Prepare CStrings before fork so the child does zero heap allocation after fork!
         let c_prog = CString::new(command[0].as_str())?;
-        let c_args: Vec<CString> = command
-            .iter()
-            .map(|a| CString::new(a.as_str()))
-            .collect::<std::result::Result<_, _>>()?;
+        let c_args: Vec<CString> = command.iter().map(|a| CString::new(a.as_str())).collect::<std::result::Result<_, _>>()?;
         let mut c_argv: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
         c_argv.push(std::ptr::null());
         let mut c_env_owned: Vec<CString> = Vec::new();
@@ -757,18 +827,8 @@ mod linux_tracer {
                 if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     libc::_exit(124);
                 }
-                let fprog = SockFprog {
-                    len: bpf.len() as u16,
-                    filter: bpf.as_ptr(),
-                };
-                if libc::prctl(
-                    libc::PR_SET_SECCOMP,
-                    libc::SECCOMP_MODE_FILTER,
-                    &fprog as *const SockFprog,
-                    0,
-                    0,
-                ) != 0
-                {
+                let fprog = SockFprog { len: bpf.len() as u16, filter: bpf.as_ptr() };
+                if libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &fprog as *const SockFprog, 0, 0) != 0 {
                     libc::_exit(123);
                 }
                 if c_envp.is_empty() {
@@ -799,8 +859,7 @@ mod linux_tracer {
             bail!("child exited before ptrace attach (status={status})");
         }
 
-        let opts =
-            PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK | PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC | PTRACE_O_TRACESECCOMP;
+        let opts = PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK | PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC | PTRACE_O_TRACESECCOMP;
         if unsafe { libc::syscall(libc::SYS_ptrace, PTRACE_SETOPTIONS, pid, 0, opts) } != 0 {
             let err = std::io::Error::last_os_error();
             unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -814,10 +873,7 @@ mod linux_tracer {
 
         let mut seen_pids: HashSet<libc::pid_t> = HashSet::new();
         seen_pids.insert(pid);
-        let mut res = TraceResult {
-            backend: "seccomp-ptrace".to_string(),
-            ..Default::default()
-        };
+        let mut res = TraceResult { backend: "seccomp-ptrace".to_string(), ..Default::default() };
         let mut root_exit: Option<i32> = None;
 
         loop {
@@ -875,27 +931,10 @@ mod linux_tracer {
         })
     }
 
-    fn inspect_seccomp_syscall(
-        pid: libc::pid_t,
-        workspace: &Path,
-        excludes: &[String],
-        res: &mut TraceResult,
-    ) {
+    fn inspect_seccomp_syscall(pid: libc::pid_t, workspace: &Path, excludes: &[String], res: &mut TraceResult) {
         let mut regs = UserRegs::default();
-        let mut iov = libc::iovec {
-            iov_base: (&mut regs as *mut UserRegs).cast(),
-            iov_len: std::mem::size_of::<UserRegs>(),
-        };
-        if unsafe {
-            libc::syscall(
-                libc::SYS_ptrace,
-                PTRACE_GETREGSET,
-                pid,
-                NT_PRSTATUS,
-                &mut iov as *mut libc::iovec,
-            )
-        } != 0
-        {
+        let mut iov = libc::iovec { iov_base: (&mut regs as *mut UserRegs).cast(), iov_len: std::mem::size_of::<UserRegs>() };
+        if unsafe { libc::syscall(libc::SYS_ptrace, PTRACE_GETREGSET, pid, NT_PRSTATUS, &mut iov as *mut libc::iovec) } != 0 {
             return;
         }
 
@@ -953,7 +992,7 @@ mod linux_tracer {
             56 => Some((regs.regs[0] as i32, regs.regs[1], (regs.regs[2] & write_mask) != 0)), // openat
             437 => Some((regs.regs[0] as i32, regs.regs[1], false)), // openat2 (conservatively track; flags in struct)
             79 | 78 | 48 | 439 | 291 => Some((regs.regs[0] as i32, regs.regs[1], false)), // newfstatat/readlinkat/faccessat/faccessat2/statx
-            221 => Some((libc::AT_FDCWD, regs.regs[0], false)), // execve
+            221 => Some((libc::AT_FDCWD, regs.regs[0], false)),                           // execve
             _ => None,
         }
     }
@@ -964,7 +1003,7 @@ mod linux_tracer {
         let write_mask = (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as u64;
         match nr {
             2 => Some((libc::AT_FDCWD, regs.rdi, (regs.rsi & write_mask) != 0)), // open
-            4 | 6 | 21 | 59 | 89 => Some((libc::AT_FDCWD, regs.rdi, false)),    // stat/lstat/access/execve/readlink
+            4 | 6 | 21 | 59 | 89 => Some((libc::AT_FDCWD, regs.rdi, false)),     // stat/lstat/access/execve/readlink
             257 => Some((regs.rdi as i32, regs.rsi, (regs.rdx & write_mask) != 0)), // openat
             262 | 267 | 269 | 332 | 437 | 439 => Some((regs.rdi as i32, regs.rsi, false)),
             _ => None,
@@ -976,14 +1015,8 @@ mod linux_tracer {
         // Read up to page boundary first so we never fault on an unmapped next page!
         let page_rem = 4096 - ((addr as usize) & 4095);
         let first_len = page_rem.min(buf.len());
-        let local_iov = libc::iovec {
-            iov_base: buf.as_mut_ptr().cast(),
-            iov_len: first_len,
-        };
-        let remote_iov = libc::iovec {
-            iov_base: addr as *mut libc::c_void,
-            iov_len: first_len,
-        };
+        let local_iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: first_len };
+        let remote_iov = libc::iovec { iov_base: addr as *mut libc::c_void, iov_len: first_len };
         let n = unsafe {
             libc::syscall(
                 libc::SYS_process_vm_readv,

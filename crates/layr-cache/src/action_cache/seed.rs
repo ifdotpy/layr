@@ -2,14 +2,13 @@
 //! `.o` objects in a Ninja/GN out-dir or `compile_commands.json` without recompiling.
 
 use super::{
-    clang, compute_action_key, compute_direct_key, compiler_version_fingerprint,
-    contains_time_macro, effective_action_cache_budget, encode_artifact, enforce_action_cache_budget,
-    has_include_probe, is_supported_cc_binary, keep_within_cap, load_valid_manifest, parse_cacheable_compile,
-    parse_makefile_deps, run_preprocessor, store_direct_manifest, ActionExecCtx,
-    ACTION_CACHE_MAX_BYTES_ENV, ParsedCompile, PreparedCompileMiss,
+    ACTION_CACHE_MAX_BYTES_ENV, ActionExecCtx, ParsedCompile, PreparedCompileMiss, clang, compiler_version_fingerprint,
+    compute_action_key, compute_direct_key, contains_time_macro, effective_action_cache_budget, encode_artifact,
+    enforce_action_cache_budget, has_include_probe, is_supported_cc_binary, keep_within_cap, load_valid_manifest,
+    parse_cacheable_compile, parse_makefile_deps, run_preprocessor, store_direct_manifest,
 };
 use crate::cache_common::{lookup_action_oid, resolve_under, upsert_action_row};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use layr_core::ProjectDb;
 use layr_objects::ObjectPool;
 use rayon::prelude::*;
@@ -25,10 +24,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[derive(Clone, Debug, Deserialize)]
 pub struct CompDbEntry {
     pub directory: String,
-    #[serde(default)] pub command: Option<String>,
-    #[serde(default)] pub arguments: Option<Vec<String>>,
-    #[serde(default)] pub file: Option<String>,
-    #[serde(default)] pub output: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub arguments: Option<Vec<String>>,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub output: Option<String>,
 }
 
 /// Options controlling `seed_compdb` execution.
@@ -58,14 +61,23 @@ pub struct SeedReport {
 }
 
 #[derive(Debug)]
-enum EntryOutcome { Seeded, AlreadyCached, SkippedStale, SkippedPassthrough(String) }
+enum EntryOutcome {
+    Seeded,
+    AlreadyCached,
+    SkippedStale,
+    SkippedPassthrough(String),
+}
 
 enum WorkItem {
     MissingOutput,
     Compile { dir: PathBuf, out: Option<String>, argv: Vec<String> },
 }
 
-struct NinjaDepsEntry { recorded_mtime: SystemTime, whole_sec: bool, deps: Vec<String> }
+struct NinjaDepsEntry {
+    recorded_mtime: SystemTime,
+    whole_sec: bool,
+    deps: Vec<String>,
+}
 
 impl NinjaDepsEntry {
     fn matches_mtime(&self, obj_mtime: SystemTime) -> bool {
@@ -87,25 +99,35 @@ impl NinjaDepsMap {
     }
 
     fn parse(raw: &[u8]) -> Option<Self> {
-        if raw.len() < 16 || &raw[..12] != b"# ninjadeps\n" { return None; }
+        if raw.len() < 16 || &raw[..12] != b"# ninjadeps\n" {
+            return None;
+        }
         let version = u32::from_le_bytes(raw[12..16].try_into().ok()?);
-        if version != 3 && version != 4 { return None; }
+        if version != 3 && version != 4 {
+            return None;
+        }
         let (mut nodes, mut by_out, mut pos) = (Vec::<String>::new(), HashMap::<u32, (SystemTime, Vec<u32>)>::new(), 16usize);
         while pos + 4 <= raw.len() {
             let header = u32::from_le_bytes(raw[pos..pos + 4].try_into().ok()?);
             pos += 4;
             let (is_deps, size) = ((header & 0x8000_0000) != 0, (header & 0x7fff_ffff) as usize);
-            if size == 0 || size % 4 != 0 || pos + size > raw.len() { break; }
+            if size == 0 || size % 4 != 0 || pos + size > raw.len() {
+                break;
+            }
             let payload = &raw[pos..pos + size];
             pos += size;
             if !is_deps {
                 let checksum = u32::from_le_bytes(payload[size - 4..].try_into().ok()?);
-                if checksum != !(nodes.len() as u32) { break; }
+                if checksum != !(nodes.len() as u32) {
+                    break;
+                }
                 let Ok(s) = std::str::from_utf8(&payload[..size - 4]) else { break };
                 nodes.push(s.trim_end_matches('\0').to_string());
             } else {
                 let (hdr_words, words) = (if version == 4 { 3 } else { 2 }, size / 4);
-                if words < hdr_words { break; }
+                if words < hdr_words {
+                    break;
+                }
                 let word = |idx: usize| u32::from_le_bytes(payload[idx * 4..(idx + 1) * 4].try_into().unwrap());
                 let out_id = word(0);
                 let mtime = if version == 4 {
@@ -119,7 +141,9 @@ impl NinjaDepsMap {
         let mut map = HashMap::with_capacity(by_out.len());
         for (out_id, (recorded_mtime, dep_ids)) in by_out {
             let Some(out_path) = nodes.get(out_id as usize) else { continue };
-            let Some(deps) = dep_ids.into_iter().map(|id| nodes.get(id as usize).cloned()).collect::<Option<Vec<_>>>() else { continue };
+            let Some(deps) = dep_ids.into_iter().map(|id| nodes.get(id as usize).cloned()).collect::<Option<Vec<_>>>() else {
+                continue;
+            };
             map.insert(norm_rel(out_path), NinjaDepsEntry { recorded_mtime, whole_sec: version == 3, deps });
         }
         Some(Self(map))
@@ -131,7 +155,9 @@ impl NinjaDepsMap {
 }
 
 fn norm_rel(mut s: &str) -> String {
-    while let Some(rest) = s.strip_prefix("./") { s = rest; }
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
     s.to_string()
 }
 
@@ -140,11 +166,19 @@ pub fn split_shell_command(cmd: &str) -> Option<Vec<String>> {
     let (mut out, mut cur, mut in_token, mut chars) = (Vec::new(), String::new(), false, cmd.chars().peekable());
     while let Some(ch) = chars.next() {
         match ch {
-            ' ' | '\t' | '\n' | '\r' if in_token => { out.push(std::mem::take(&mut cur)); in_token = false; }
+            ' ' | '\t' | '\n' | '\r' if in_token => {
+                out.push(std::mem::take(&mut cur));
+                in_token = false;
+            }
             ' ' | '\t' | '\n' | '\r' => {}
             '\'' => {
                 in_token = true;
-                loop { match chars.next()? { '\'' => break, c => cur.push(c) } }
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => cur.push(c),
+                    }
+                }
             }
             '"' => {
                 in_token = true;
@@ -152,8 +186,13 @@ pub fn split_shell_command(cmd: &str) -> Option<Vec<String>> {
                     match chars.next()? {
                         '"' => break,
                         '\\' => match chars.peek().copied() {
-                            Some(esc @ ('"' | '\\' | '$' | '`')) => { chars.next(); cur.push(esc); }
-                            Some('\n') => { chars.next(); }
+                            Some(esc @ ('"' | '\\' | '$' | '`')) => {
+                                chars.next();
+                                cur.push(esc);
+                            }
+                            Some('\n') => {
+                                chars.next();
+                            }
                             _ => cur.push('\\'),
                         },
                         c => cur.push(c),
@@ -162,12 +201,21 @@ pub fn split_shell_command(cmd: &str) -> Option<Vec<String>> {
             }
             '\\' => {
                 in_token = true;
-                match chars.next() { Some('\n') => {} Some(c) => cur.push(c), None => cur.push('\\') }
+                match chars.next() {
+                    Some('\n') => {}
+                    Some(c) => cur.push(c),
+                    None => cur.push('\\'),
+                }
             }
-            c => { in_token = true; cur.push(c); }
+            c => {
+                in_token = true;
+                cur.push(c);
+            }
         }
     }
-    if in_token { out.push(cur); }
+    if in_token {
+        out.push(cur);
+    }
     Some(out)
 }
 
@@ -191,7 +239,9 @@ pub fn strip_compiler_wrappers(mut argv: &[String]) -> &[String] {
 
 /// Resolve the Ninja binary for `--ninja-dir` (prefers Chromium's `third_party/ninja/ninja`).
 pub fn resolve_ninja_binary(ninja_dir: &Path, explicit: Option<&Path>) -> PathBuf {
-    if let Some(p) = explicit { return p.to_path_buf(); }
+    if let Some(p) = explicit {
+        return p.to_path_buf();
+    }
     if let Some(bundled) = ninja_dir.parent().and_then(Path::parent).map(|p| p.join("third_party/ninja/ninja"))
         && bundled.is_file()
     {
@@ -202,9 +252,15 @@ pub fn resolve_ninja_binary(ninja_dir: &Path, explicit: Option<&Path>) -> PathBu
 
 /// Extract compilation database entries from a Ninja build directory via `ninja -t compdb`.
 pub fn load_compdb_from_ninja(ninja_dir: &Path, ninja_bin: Option<&Path>) -> Result<Vec<CompDbEntry>> {
-    if !ninja_dir.is_dir() { bail!("ninja build directory does not exist: {}", ninja_dir.display()); }
+    if !ninja_dir.is_dir() {
+        bail!("ninja build directory does not exist: {}", ninja_dir.display());
+    }
     let bin = resolve_ninja_binary(ninja_dir, ninja_bin);
-    let out = Command::new(&bin).arg("-C").arg(ninja_dir).args(["-t", "compdb"]).output()
+    let out = Command::new(&bin)
+        .arg("-C")
+        .arg(ninja_dir)
+        .args(["-t", "compdb"])
+        .output()
         .with_context(|| format!("run {} -C {} -t compdb", bin.display(), ninja_dir.display()))?;
     if !out.status.success() {
         bail!("ninja -t compdb failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim());
@@ -220,15 +276,17 @@ pub fn load_compdb_from_file(path: &Path) -> Result<Vec<CompDbEntry>> {
 
 /// Seed `pool` + `db` from a Ninja build directory.
 pub fn seed_from_ninja_dir(
-    pool: &ObjectPool, db: &ProjectDb, ninja_dir: &Path, ninja_bin: Option<&Path>, opts: &SeedOptions,
+    pool: &ObjectPool,
+    db: &ProjectDb,
+    ninja_dir: &Path,
+    ninja_bin: Option<&Path>,
+    opts: &SeedOptions,
 ) -> Result<SeedReport> {
     seed_compdb(pool, db, &load_compdb_from_ninja(ninja_dir, ninja_bin)?, opts)
 }
 
 /// Seed `pool` + `db` from a `compile_commands.json` file.
-pub fn seed_from_compdb_file(
-    pool: &ObjectPool, db: &ProjectDb, compdb_path: &Path, opts: &SeedOptions,
-) -> Result<SeedReport> {
+pub fn seed_from_compdb_file(pool: &ObjectPool, db: &ProjectDb, compdb_path: &Path, opts: &SeedOptions) -> Result<SeedReport> {
     seed_compdb(pool, db, &load_compdb_from_file(compdb_path)?, opts)
 }
 
@@ -258,14 +316,20 @@ fn classify_entry(entry: &CompDbEntry, canon_dirs: &HashMap<&str, PathBuf>) -> O
     let compile_item = |argv: &[String]| {
         let argv = strip_compiler_wrappers(argv);
         let (compiler, args) = argv.split_first()?;
-        if !is_supported_cc_binary(compiler) || !args.iter().any(|a| a == "-c") { return None; }
+        if !is_supported_cc_binary(compiler) || !args.iter().any(|a| a == "-c") {
+            return None;
+        }
         Some(if missing_out {
             WorkItem::MissingOutput
         } else {
             WorkItem::Compile { dir: dir.clone(), out: entry.output.clone(), argv: argv.to_vec() }
         })
     };
-    if let Some(args) = &entry.arguments && !args.is_empty() { return compile_item(args); }
+    if let Some(args) = &entry.arguments
+        && !args.is_empty()
+    {
+        return compile_item(args);
+    }
     let cmd = entry.command.as_deref()?.trim();
     if cmd.is_empty() || !cmd.contains("-c") || !fast_starts_with_cc(cmd) {
         return None;
@@ -296,7 +360,9 @@ pub fn seed_compdb(pool: &ObjectPool, db: &ProjectDb, entries: &[CompDbEntry], o
                 keep += 1;
                 if matches!(item, WorkItem::Compile { .. }) {
                     built += 1;
-                    if built >= lim { break; }
+                    if built >= lim {
+                        break;
+                    }
                 }
             }
             work.truncate(keep);
@@ -317,7 +383,9 @@ pub fn seed_compdb(pool: &ObjectPool, db: &ProjectDb, entries: &[CompDbEntry], o
             })
             .collect()
     };
-    let outcomes = if let Some(jobs) = opts.jobs && jobs > 0 {
+    let outcomes = if let Some(jobs) = opts.jobs
+        && jobs > 0
+    {
         rayon::ThreadPoolBuilder::new().num_threads(jobs).build()?.install(run_pipeline)
     } else {
         run_pipeline()
@@ -351,17 +419,25 @@ fn all_deps_not_newer(cwd: &Path, deps: &[String], obj_mtime: SystemTime) -> boo
 
 fn check_object_fresh(cwd: &Path, parsed: &ParsedCompile, ninja_deps: &HashMap<PathBuf, NinjaDepsMap>) -> Option<SystemTime> {
     let obj_meta = fs::metadata(resolve_under(cwd, &parsed.output_file)).ok()?;
-    if !obj_meta.is_file() { return None; }
+    if !obj_meta.is_file() {
+        return None;
+    }
     let obj_mtime = obj_meta.modified().ok()?;
-    if fs::metadata(resolve_under(cwd, &parsed.input_file)).ok()?.modified().ok()? > obj_mtime { return None; }
+    if fs::metadata(resolve_under(cwd, &parsed.input_file)).ok()?.modified().ok()? > obj_mtime {
+        return None;
+    }
     if let Some(dep_rel) = &parsed.dep_file {
         let abs_dep = resolve_under(cwd, dep_rel);
         if abs_dep.is_file() {
             let deps = parse_makefile_deps(&fs::read_to_string(&abs_dep).ok()?);
-            if deps.is_empty() || !all_deps_not_newer(cwd, &deps, obj_mtime) { return None; }
+            if deps.is_empty() || !all_deps_not_newer(cwd, &deps, obj_mtime) {
+                return None;
+            }
         } else {
             let entry = ninja_deps.get(cwd).and_then(|m| m.get(&parsed.output_file))?;
-            if !entry.matches_mtime(obj_mtime) || !all_deps_not_newer(cwd, &entry.deps, obj_mtime) { return None; }
+            if !entry.matches_mtime(obj_mtime) || !all_deps_not_newer(cwd, &entry.deps, obj_mtime) {
+                return None;
+            }
         }
     }
     Some(obj_mtime)
@@ -372,17 +448,29 @@ fn artifact_cached(pool: &ObjectPool, db: &ProjectDb, action_key: &str) -> bool 
 }
 
 fn direct_manifest_valid_and_cached(pool: &ObjectPool, db: &ProjectDb, canonical_args: &[String], direct_key: &str) -> bool {
-    load_valid_manifest(pool, db, canonical_args, direct_key).ok().flatten().is_some_and(|m| artifact_cached(pool, db, &m.action_key))
+    load_valid_manifest(pool, db, canonical_args, direct_key)
+        .ok()
+        .flatten()
+        .is_some_and(|m| artifact_cached(pool, db, &m.action_key))
 }
 
 fn memoized_compiler_version(
-    db: &ProjectDb, compiler: &str, cwd: &Path, env: &BTreeMap<String, String>,
+    db: &ProjectDb,
+    compiler: &str,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
     memo: &Mutex<HashMap<(String, PathBuf), Option<String>>>,
 ) -> Option<String> {
     let key = (compiler.to_string(), cwd.to_path_buf());
-    if let Ok(guard) = memo.lock() && let Some(cached) = guard.get(&key) { return cached.clone(); }
+    if let Ok(guard) = memo.lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        return cached.clone();
+    }
     let probed = compiler_version_fingerprint(db, compiler, cwd, env);
-    if let Ok(mut guard) = memo.lock() { guard.insert(key, probed.clone()); }
+    if let Ok(mut guard) = memo.lock() {
+        guard.insert(key, probed.clone());
+    }
     probed
 }
 
@@ -396,8 +484,13 @@ fn extract_output_arg(args: &[String]) -> Option<&str> {
 
 #[allow(clippy::too_many_arguments)]
 fn seed_one(
-    pool: &ObjectPool, db: &ProjectDb, cwd: &Path, entry_output: Option<&str>, argv: &[String],
-    env: &BTreeMap<String, String>, ninja_deps: &HashMap<PathBuf, NinjaDepsMap>,
+    pool: &ObjectPool,
+    db: &ProjectDb,
+    cwd: &Path,
+    entry_output: Option<&str>,
+    argv: &[String],
+    env: &BTreeMap<String, String>,
+    ninja_deps: &HashMap<PathBuf, NinjaDepsMap>,
     version_memo: &Mutex<HashMap<(String, PathBuf), Option<String>>>,
 ) -> EntryOutcome {
     let (compiler, compiler_args) = (&argv[0], &argv[1..]);
@@ -415,10 +508,9 @@ fn seed_one(
     if contains_time_macro(&raw_source) {
         return EntryOutcome::SkippedPassthrough("source uses __DATE__, __TIME__ or __TIMESTAMP__".into());
     }
-    let max_bytes = std::env::var(ACTION_CACHE_MAX_BYTES_ENV)
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok());
-    let ctx = ActionExecCtx { cwd: cwd.to_path_buf(), env: env.clone(), disable_direct: false, action_cache_max_bytes: max_bytes };
+    let max_bytes = std::env::var(ACTION_CACHE_MAX_BYTES_ENV).ok().and_then(|raw| raw.trim().parse::<u64>().ok());
+    let ctx =
+        ActionExecCtx { cwd: cwd.to_path_buf(), env: env.clone(), disable_direct: false, action_cache_max_bytes: max_bytes };
     let Some(ver) = memoized_compiler_version(db, compiler, cwd, env, version_memo) else {
         return EntryOutcome::SkippedPassthrough("compiler --version failed".into());
     };
@@ -435,7 +527,9 @@ fn seed_one(
     let Some(pp) = run_preprocessor(compiler, &parsed, &ctx, frameworks) else {
         return EntryOutcome::SkippedPassthrough("preprocessor failed".into());
     };
-    if !all_deps_not_newer(cwd, &pp.dependencies, obj_mtime) { return EntryOutcome::SkippedStale; }
+    if !all_deps_not_newer(cwd, &pp.dependencies, obj_mtime) {
+        return EntryOutcome::SkippedStale;
+    }
     let Some(action_key) = compute_action_key(&version, &parsed, &pp, &source_hash, &ctx) else {
         return EntryOutcome::SkippedPassthrough("dependency list unreadable".into());
     };
@@ -443,27 +537,38 @@ fn seed_one(
     let cc_already = artifact_cached(pool, db, &prepared.action_key);
     let dm_needed = prepared.dep_paths.is_some()
         && !direct_manifest_valid_and_cached(pool, db, &prepared.canonical_args, &prepared.direct_key);
-    if cc_already && !dm_needed { return EntryOutcome::AlreadyCached; }
+    if cc_already && !dm_needed {
+        return EntryOutcome::AlreadyCached;
+    }
 
     let cap = effective_action_cache_budget(db, cwd, ctx.action_cache_max_bytes);
     let obj_len = if !cc_already {
         let abs_output = resolve_under(cwd, &prepared.output_file);
         let Ok(obj_bytes) = fs::read(&abs_output) else { return EntryOutcome::SkippedStale };
-        if fs::metadata(&abs_output).and_then(|m| m.modified()).ok() != Some(obj_mtime) { return EntryOutcome::SkippedStale; }
+        if fs::metadata(&abs_output).and_then(|m| m.modified()).ok() != Some(obj_mtime) {
+            return EntryOutcome::SkippedStale;
+        }
         let payload = encode_artifact(&obj_bytes);
         let len = payload.len() as u64;
         if cap.is_some_and(|c| len > c) {
             enforce_action_cache_budget(db, cwd, ctx.action_cache_max_bytes, &[]);
             return EntryOutcome::SkippedPassthrough("artifact exceeds action cache budget".into());
         }
-        let Ok(oid) = pool.put_blob(&payload) else { return EntryOutcome::SkippedPassthrough("failed to store object blob".into()); };
+        let Ok(oid) = pool.put_blob(&payload) else {
+            return EntryOutcome::SkippedPassthrough("failed to store object blob".into());
+        };
         if upsert_action_row(db, &prepared.action_key, &oid, len as i64).is_err() {
             return EntryOutcome::SkippedPassthrough("failed to record action cache row".into());
         }
         len
     } else {
-        db.query_opt("SELECT bytes FROM action_cache WHERE key = ?1", rusqlite::params![&prepared.action_key], |r| r.get::<_, i64>(0))
-            .ok().flatten().unwrap_or(0).max(0) as u64
+        db.query_opt("SELECT bytes FROM action_cache WHERE key = ?1", rusqlite::params![&prepared.action_key], |r| {
+            r.get::<_, i64>(0)
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+        .max(0) as u64
     };
     let dm_len = if dm_needed { store_direct_manifest(pool, db, &prepared, cap).unwrap_or(0) } else { 0 };
     let keep = keep_within_cap(cap, &[(&prepared.action_key, obj_len), (&prepared.direct_key, dm_len)]);
@@ -499,7 +604,9 @@ mod tests {
         buf.extend_from_slice(&out_id.to_le_bytes());
         buf.extend_from_slice(&(mtime_ns as u32).to_le_bytes());
         buf.extend_from_slice(&((mtime_ns >> 32) as u32).to_le_bytes());
-        for &d in dep_ids { buf.extend_from_slice(&d.to_le_bytes()); }
+        for &d in dep_ids {
+            buf.extend_from_slice(&d.to_le_bytes());
+        }
         buf
     }
 
@@ -512,16 +619,20 @@ mod tests {
         assert_eq!(toks[3], "-Werror=#pragma");
         assert_eq!(toks[4], "-fmodule-name=//base:base");
         assert_eq!(strip_compiler_wrappers(&toks)[0], "../../bin/clang++");
-        let layr_cc: Vec<String> = ["/usr/local/bin/layr-cc", "clang++", "-c", "a.cc", "-o", "a.o"].into_iter().map(String::from).collect();
+        let layr_cc: Vec<String> =
+            ["/usr/local/bin/layr-cc", "clang++", "-c", "a.cc", "-o", "a.o"].into_iter().map(String::from).collect();
         assert_eq!(strip_compiler_wrappers(&layr_cc)[0], "clang++");
-        let layr_sub: Vec<String> = ["layr", "cache", "cc", "--", "clang++", "-c", "a.cc", "-o", "a.o"].into_iter().map(String::from).collect();
+        let layr_sub: Vec<String> =
+            ["layr", "cache", "cc", "--", "clang++", "-c", "a.cc", "-o", "a.o"].into_iter().map(String::from).collect();
         assert_eq!(strip_compiler_wrappers(&layr_sub)[0], "clang++");
         assert!(split_shell_command(r#"clang++ "unterminated"#).is_none());
     }
 
     #[test]
     fn seed_cc_migrates_sccache_layr_cc_and_ninja_deps_and_fails_closed_on_stale_objects() {
-        if !has_clang() { return; }
+        if !has_clang() {
+            return;
+        }
         let root = std::env::temp_dir().join(format!("layr-seed-cc-{}", rand::random::<u64>()));
         let repo = Repo::init(root.join("home"), "seedproj").unwrap();
         let build = root.join("out");
@@ -531,7 +642,14 @@ mod tests {
         fs::write(build.join("b.cc"), "int b() { return 7; }\n").unwrap();
         fs::write(build.join("stale.cc"), "int s() { return 1; }\n").unwrap();
         for (src, obj, dep) in [("a.cc", "a.o", "a.o.d"), ("b.cc", "b.o", "b.o.d"), ("stale.cc", "stale.o", "stale.o.d")] {
-            assert!(Command::new("clang++").current_dir(&build).args(["-MMD", "-MF", dep, "-O2", "-c", src, "-o", obj]).status().unwrap().success());
+            assert!(
+                Command::new("clang++")
+                    .current_dir(&build)
+                    .args(["-MMD", "-MF", dep, "-O2", "-c", src, "-o", obj])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
         }
         let past = SystemTime::now() - Duration::from_secs(60);
         let stale_f = fs::File::open(build.join("stale.o")).unwrap();
@@ -540,7 +658,11 @@ mod tests {
 
         let dir_s = build.to_string_lossy().to_string();
         let mk = |cmd: &str, f: &str, o: &str| CompDbEntry {
-            directory: dir_s.clone(), command: Some(cmd.into()), arguments: None, file: Some(f.into()), output: Some(o.into()),
+            directory: dir_s.clone(),
+            command: Some(cmd.into()),
+            arguments: None,
+            file: Some(f.into()),
+            output: Some(o.into()),
         };
         let entries = vec![
             mk("sccache clang++ -MMD -MF a.o.d -O2 -c a.cc -o a.o", "a.cc", "a.o"),
@@ -559,7 +681,8 @@ mod tests {
         assert_eq!((rep2.seeded, rep2.already_cached), (0, 1));
 
         // `.ninja_deps` v4 allows seeding b.o even after Ninja deleted b.o.d!
-        let b_ns = fs::metadata(build.join("b.o")).unwrap().modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
+        let b_ns =
+            fs::metadata(build.join("b.o")).unwrap().modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
         fs::write(build.join(".ninja_deps"), build_ninja_deps_v4(&["b.o", "b.cc"], 0, b_ns, &[1])).unwrap();
         let rep_nd = seed_compdb(&repo.pool, &repo.db, &entries[1..2], &opts).unwrap();
         assert_eq!((rep_nd.seeded, rep_nd.skipped_stale), (1, 0));
@@ -567,10 +690,19 @@ mod tests {
         // Header newer than .o fails closed as skipped_stale.
         fs::write(build.join("hdr.h"), "#define H 1\n").unwrap();
         fs::write(build.join("hdr.cc"), "#include \"hdr.h\"\nint h() { return H; }\n").unwrap();
-        assert!(Command::new("clang++").current_dir(&build).args(["-MMD", "-MF", "hdr.o.d", "-O2", "-c", "hdr.cc", "-o", "hdr.o"]).status().unwrap().success());
+        assert!(
+            Command::new("clang++")
+                .current_dir(&build)
+                .args(["-MMD", "-MF", "hdr.o.d", "-O2", "-c", "hdr.cc", "-o", "hdr.o"])
+                .status()
+                .unwrap()
+                .success()
+        );
         let hf = fs::File::open(build.join("hdr.h")).unwrap();
         layr_objects::fsutil::set_mtime(&hf, SystemTime::now() + Duration::from_secs(60)).unwrap();
-        let rep_hdr = seed_compdb(&repo.pool, &repo.db, &[mk("clang++ -MMD -MF hdr.o.d -O2 -c hdr.cc -o hdr.o", "hdr.cc", "hdr.o")], &opts).unwrap();
+        let rep_hdr =
+            seed_compdb(&repo.pool, &repo.db, &[mk("clang++ -MMD -MF hdr.o.d -O2 -c hdr.cc -o hdr.o", "hdr.cc", "hdr.o")], &opts)
+                .unwrap();
         assert_eq!((rep_hdr.seeded, rep_hdr.skipped_stale), (0, 1));
 
         // Delete a.o and verify layr-cc gets an instant Direct Mode hit even with a mutated PATH!
@@ -579,7 +711,8 @@ mod tests {
         let mut ctx = ActionExecCtx { cwd: fs::canonicalize(&build).unwrap(), ..ActionExecCtx::from_current_process() };
         let orig_path = ctx.env.get("PATH").cloned().unwrap_or_else(|| "/usr/bin:/bin".into());
         ctx.env.insert("PATH".into(), format!("/mutated/path/dir:{orig_path}"));
-        let argv: Vec<String> = ["clang++", "-MMD", "-MF", "a.o.d", "-O2", "-c", "a.cc", "-o", "a.o"].into_iter().map(String::from).collect();
+        let argv: Vec<String> =
+            ["clang++", "-MMD", "-MF", "a.o.d", "-O2", "-c", "a.cc", "-o", "a.o"].into_iter().map(String::from).collect();
         ActionCache::zero_stats(&repo.db).unwrap();
         match ActionCache::lookup_in_ctx(&repo.pool, &repo.db, &argv, &ctx, None).unwrap() {
             crate::ActionLookupOutcome::Hit { .. } => {}

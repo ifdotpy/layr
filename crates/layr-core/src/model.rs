@@ -147,8 +147,16 @@ pub enum WriteActivity {
 
 impl WriteActivity {
     /// The stored `lines.write_activity_at`: `NULL` is unrecorded, a negative value untrusted.
-    pub fn from_db(at: Option<i64>) -> Self { at.map_or(Self::Unrecorded, |at| if at < 0 { Self::Untrusted } else { Self::Recorded(at) }) }
-    pub fn to_db(self) -> Option<i64> { match self { Self::Unrecorded => None, Self::Untrusted => Some(-1), Self::Recorded(at) => Some(at.max(0)) } }
+    pub fn from_db(at: Option<i64>) -> Self {
+        at.map_or(Self::Unrecorded, |at| if at < 0 { Self::Untrusted } else { Self::Recorded(at) })
+    }
+    pub fn to_db(self) -> Option<i64> {
+        match self {
+            Self::Unrecorded => None,
+            Self::Untrusted => Some(-1),
+            Self::Recorded(at) => Some(at.max(0)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -190,7 +198,9 @@ pub struct CommitOptions {
 pub struct AmendRefused(pub String);
 
 impl std::fmt::Display for AmendRefused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 impl std::error::Error for AmendRefused {}
@@ -215,8 +225,13 @@ pub struct ConflictStop {
 impl ConflictStop {
     pub fn new(operation: &str, line: &str, at: &str, subject: &str, conflicted_paths: Vec<String>) -> Self {
         Self {
-            operation: operation.into(), line: line.into(), at: at.into(), subject: subject.into(),
-            conflicted_paths, has_conflicts: true, stopped: true,
+            operation: operation.into(),
+            line: line.into(),
+            at: at.into(),
+            subject: subject.into(),
+            conflicted_paths,
+            has_conflicts: true,
+            stopped: true,
         }
     }
 }
@@ -224,7 +239,9 @@ impl ConflictStop {
 impl std::fmt::Display for ConflictStop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} stopped at {}", self.operation, self.at)?;
-        if !self.subject.is_empty() { write!(f, " \"{}\"", self.subject)?; }
+        if !self.subject.is_empty() {
+            write!(f, " \"{}\"", self.subject)?;
+        }
         write!(f, ": conflicts in: {}. Line '{}' is unchanged.", self.conflicted_paths.join(", "), self.line)
     }
 }
@@ -301,16 +318,17 @@ pub const WORK_SLOTS_DIR: &str = ".work-slots";
 
 pub fn format_age(age_secs: i64) -> String {
     let s = age_secs.max(0);
-    if s >= 86_400 { format!("{}d", s / 86_400) }
-    else if s >= 3_600 { format!("{}h", s / 3_600) }
-    else { format!("{}m", (s / 60).max(1)) }
+    if s >= 86_400 {
+        format!("{}d", s / 86_400)
+    } else if s >= 3_600 {
+        format!("{}h", s / 3_600)
+    } else {
+        format!("{}m", (s / 60).max(1))
+    }
 }
 
 pub fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 pub fn new_change_id() -> String {

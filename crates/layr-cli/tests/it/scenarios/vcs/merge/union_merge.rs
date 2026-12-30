@@ -1,6 +1,6 @@
+use crate::support::{assert_ok, layr_ok, run_layr, tmp_dir};
 use std::fs;
 use std::path::Path;
-use crate::support::{assert_ok, layr_ok, run_layr, tmp_dir};
 
 #[test]
 fn union_merge_attribute_resolves_appends_and_reports_them() {
@@ -54,7 +54,11 @@ fn union_merge_attribute_resolves_appends_and_reports_them() {
     assert!(out.contains("MERGED") && out.contains("union-merged: docs/decision-log.md (1 region)"), "{out}");
     let e_head = {
         let e = new_line("e");
-        fs::write(e.join("docs/decision-log.md"), format!("{}\n## D006\ne entry\n", fs::read_to_string(e.join("docs/decision-log.md")).unwrap())).unwrap();
+        fs::write(
+            e.join("docs/decision-log.md"),
+            format!("{}\n## D006\ne entry\n", fs::read_to_string(e.join("docs/decision-log.md")).unwrap()),
+        )
+        .unwrap();
         layr_ok(&home, Some(&e), &["snap", "-m", "e: D006"]);
         append(&main_dir, "## D007\nmain entry 2", "main: D007");
         layr_ok(&home, Some(&e), &["rev-parse", "@"]).trim().to_string()

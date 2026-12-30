@@ -139,30 +139,41 @@ fn recovery_metadata(root: &Path, storage: &str, key: &str, strict_journal: bool
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Recovery { Startup, Unknown, Unmounted, Historical, RestartRisk }
+pub enum Recovery {
+    Startup,
+    Unknown,
+    Unmounted,
+    Historical,
+    RestartRisk,
+}
 
 /// The errors in host.json are a startup snapshot. Inspect only those lines,
 /// without opening a writable Repo or replaying a mounted line's journal.
 pub fn status<'a>(home: &Path, st: &'a HostStateFile, mounted: &[String], complete: bool) -> BTreeMap<&'a str, Recovery> {
-    use rusqlite::OptionalExtension;
     use Recovery::*;
+    use rusqlite::OptionalExtension;
 
     let mut projects = BTreeMap::new();
     let mut classify = |key: &'a str| {
         let Some((project, name)) = key.split_once('/') else { return Startup };
         let live = mounted.iter().any(|k| k == key);
-        if (!live && !complete) || Repo::validate_open_project_name(project).is_err() { return Unknown; }
+        if (!live && !complete) || Repo::validate_open_project_name(project).is_err() {
+            return Unknown;
+        }
         let dir = home.join("projects").join(project);
         let db = projects.entry(project).or_insert_with(|| {
             // A read-only WAL connection could otherwise create the missing shared-memory file.
-            if dir.join("meta.sqlite-wal").exists() && !dir.join("meta.sqlite-shm").exists() { return None; }
+            if dir.join("meta.sqlite-wal").exists() && !dir.join("meta.sqlite-shm").exists() {
+                return None;
+            }
             layr_core::ProjectDb::open_probe(&dir.join("meta.sqlite"))
         });
         let Some(db) = db else { return Unknown };
-        let row = db.query_row(
-            "SELECT storage_id FROM lines WHERE name=?1 AND mount_kind='fuse' AND is_attached=0",
-            [name], |r| r.get::<_, Option<String>>(0),
-        ).optional();
+        let row = db
+            .query_row("SELECT storage_id FROM lines WHERE name=?1 AND mount_kind='fuse' AND is_attached=0", [name], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .optional();
         match row {
             Err(_) => Unknown,
             Ok(None) => Historical,
@@ -170,7 +181,12 @@ pub fn status<'a>(home: &Path, st: &'a HostStateFile, mounted: &[String], comple
             Ok(Some(id)) => {
                 let root = dir.join("vfs-state");
                 if root.symlink_metadata().is_ok_and(|m| m.is_dir())
-                    && recovery_metadata(&root, &id.unwrap_or_default(), key, false).is_ok() { Historical } else { RestartRisk }
+                    && recovery_metadata(&root, &id.unwrap_or_default(), key, false).is_ok()
+                {
+                    Historical
+                } else {
+                    RestartRisk
+                }
             }
         }
     };
@@ -207,11 +223,7 @@ pub(super) fn recover_line(host: &VfsHostState, repo: &Repo, name: &str, strict_
         use_uring: meta.use_uring,
         layer_heads: line.layer_heads,
         managed_links: BTreeMap::new(),
-        write_policy: WritePolicy {
-            read_only: meta.read_only,
-            allow_write: meta.allow_write,
-            deny_write: meta.deny_write,
-        },
+        write_policy: WritePolicy { read_only: meta.read_only, allow_write: meta.allow_write, deny_write: meta.deny_write },
     };
     mount_line_blocking(host, request, Some(meta.mount_inode))
 }
@@ -222,7 +234,9 @@ pub fn recover(host: &VfsHostState) -> BTreeMap<String, String> {
     let projects = match Repo::list_projects(&host.home) {
         Ok(projects) => projects,
         Err(e) => {
-            if fuse_active { errors.insert("projects".to_owned(), format!("{e:#}")); }
+            if fuse_active {
+                errors.insert("projects".to_owned(), format!("{e:#}"));
+            }
             return errors;
         }
     };
@@ -239,14 +253,18 @@ pub fn recover(host: &VfsHostState) -> BTreeMap<String, String> {
                         && host.hub.get_line(&hub_key(&project, &line.name)).is_none()
                     {
                         if !fuse_active {
-                            let state_dir = repo.validated_project_subdir("vfs-state")
+                            let state_dir = repo
+                                .validated_project_subdir("vfs-state")
                                 .unwrap_or_else(|| repo.project_dir.join("vfs-state"))
                                 .join(line.storage_key());
                             #[cfg(target_os = "linux")]
                             let (why, action) = if !layr_vfs_fuse::fuse_direct_io_mmap_available() {
                                 ("Linux >= 6.6 with FUSE direct-I/O mmap is required", "upgrade kernel or downgrade Layr")
                             } else {
-                                ("FUSE3 is unavailable on this host (check /dev/fuse and fusermount3)", "restore FUSE3 access or inspect upper files")
+                                (
+                                    "FUSE3 is unavailable on this host (check /dev/fuse and fusermount3)",
+                                    "restore FUSE3 access or inspect upper files",
+                                )
                             };
                             #[cfg(not(target_os = "linux"))]
                             let (why, action) = ("FUSE3 is unavailable on this host", "inspect upper files");
@@ -264,7 +282,9 @@ pub fn recover(host: &VfsHostState) -> BTreeMap<String, String> {
                 }
             }
             Err(e) => {
-                if fuse_active { errors.insert(project, format!("{e:#}")); }
+                if fuse_active {
+                    errors.insert(project, format!("{e:#}"));
+                }
             }
         }
     }
@@ -282,10 +302,12 @@ mod tests {
         let home = dir.join("home");
         let repo = Repo::init(&home, "demo").unwrap();
         let sid = "-0123456789abcdef0123456789abcdef";
-        repo.db.write(|tx| {
-            tx.execute("UPDATE lines SET mount_kind='fuse', storage_id=?1 WHERE name='main'", rusqlite::params![sid])?;
-            Ok(())
-        }).unwrap();
+        repo.db
+            .write(|tx| {
+                tx.execute("UPDATE lines SET mount_kind='fuse', storage_id=?1 WHERE name='main'", rusqlite::params![sid])?;
+                Ok(())
+            })
+            .unwrap();
         let mut host = VfsHostState::new(home.clone());
         host.vfs_backend = "materialized".to_owned();
         let errs = recover(&host);

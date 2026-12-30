@@ -1,13 +1,21 @@
 use super::NinjaAdapter;
 use crate::adapters::{CacheAdapter, MtimeUnavailable, RelocateContext};
-use std::{fs, path::{Path, PathBuf}, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 struct Cleanup(PathBuf);
 impl Drop for Cleanup {
-    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
-fn at(path: &Path, time: SystemTime) { fs::File::open(path).unwrap().set_modified(time).unwrap(); }
+fn at(path: &Path, time: SystemTime) {
+    fs::File::open(path).unwrap().set_modified(time).unwrap();
+}
 
 /// `.ninja_log` holds the restat time Ninja compares for each output. Its oldest record bounds the
 /// sources. A record after the log's own last write comes from another clock (`touch` from another
@@ -21,10 +29,16 @@ fn ninja_log_records_bound_the_baseline_or_fail_closed() {
     fs::write(out.join("build.ninja"), "rule copy\n  command = cp $in $out\nbuild result: copy ../input\n").unwrap();
     fs::write(out.join("result"), "A").unwrap();
     let t = 1_700_000_000;
-    for f in ["build.ninja", "result"] { at(&out.join(f), UNIX_EPOCH + Duration::from_secs(t)); }
+    for f in ["build.ninja", "result"] {
+        at(&out.join(f), UNIX_EPOCH + Duration::from_secs(t));
+    }
     let ctx = RelocateContext {
-        old_root: None, new_root: root.0.clone(), cache_dir: out.clone(), cache_rel_path: "out".into(),
-        baseline_mtime: layr_core::now_unix(), origin: None,
+        old_root: None,
+        new_root: root.0.clone(),
+        cache_dir: out.clone(),
+        cache_rel_path: "out".into(),
+        baseline_mtime: layr_core::now_unix(),
+        origin: None,
     };
     let relocate = |log: &str| {
         fs::write(out.join(".ninja_log"), log).unwrap();
@@ -35,9 +49,15 @@ fn ninja_log_records_bound_the_baseline_or_fail_closed() {
     // v6 and v7 always hold nanoseconds, also below 2^40: 1.5 s after 1970 is second 1 (`rev5af1/early.sh`).
     assert_eq!(relocate("# ninja log v7\n1\t2\t1500000000\tresult\t8e34135c908fe275\n").unwrap().baseline_mtime, Some(1));
     assert_eq!(relocate("# ninja log v6\n1\t2\t0\tresult\t8e34135c908fe275\n").unwrap().baseline_mtime, Some(t as i64));
-    assert_eq!(relocate(&format!("# ninja log v5\n1\t2\t{}\tresult\t8e34135c\n", t - 7)).unwrap().baseline_mtime, Some(t as i64 - 7));
+    assert_eq!(
+        relocate(&format!("# ninja log v5\n1\t2\t{}\tresult\t8e34135c\n", t - 7)).unwrap().baseline_mtime,
+        Some(t as i64 - 7)
+    );
     // Ninja 1.9-1.11 write v5 logs with nanosecond timestamps (>= 1e12).
-    assert_eq!(relocate(&format!("# ninja log v5\n1\t2\t{}\tresult\t8e34135c\n", (t - 9) * 1_000_000_000 + 5)).unwrap().baseline_mtime, Some(t as i64 - 9));
+    assert_eq!(
+        relocate(&format!("# ninja log v5\n1\t2\t{}\tresult\t8e34135c\n", (t - 9) * 1_000_000_000 + 5)).unwrap().baseline_mtime,
+        Some(t as i64 - 9)
+    );
     let tomorrow = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 86_400;
     let rejected = [
         record(tomorrow),
@@ -71,9 +91,11 @@ fn ninja_log_records_bound_the_baseline_or_fail_closed() {
 /// - `displaced`: an existing old cache displaced by `replace_dir` must not bump workspace dirs.
 #[test]
 fn git_install_marks_changed_inputs_and_their_directories_newer_than_outputs() {
-    use crate::{store::install_git_cache, CacheOriginMeta, PlatformKey};
+    use crate::{CacheOriginMeta, PlatformKey, store::install_git_cache};
     use std::process::Command;
-    if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) { return eprintln!("skipping: ninja unavailable"); }
+    if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return eprintln!("skipping: ninja unavailable");
+    }
     let run = |dir: &Path, cmd: &str| {
         let out = Command::new("sh").args(["-c", cmd]).current_dir(dir).output().unwrap();
         assert!(out.status.success(), "{cmd}: {}", String::from_utf8_lossy(&out.stderr));
@@ -114,19 +136,43 @@ fn git_install_marks_changed_inputs_and_their_directories_newer_than_outputs() {
             _ => "mkdir watched && echo A >watched/A && git add input watched",
         };
         let saved_rel = if case == "displaced" { "a/b/saved" } else { "saved" };
-        let warm = run(&root.0, &format!("git init -q && echo A >input && {add} && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm warm --no-verify && git write-tree && ninja -C {cache_rel} >&2 && mv {cache_rel} {saved_rel}"));
+        let warm = run(
+            &root.0,
+            &format!(
+                "git init -q && echo A >input && {add} && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm warm --no-verify && git write-tree && ninja -C {cache_rel} >&2 && mv {cache_rel} {saved_rel}"
+            ),
+        );
         run(&root.0, edit);
         if case == "zero" {
             fs::write(staged_dir.join("other"), "").unwrap();
             at(&staged_dir.join("other"), UNIX_EPOCH + Duration::from_nanos(5));
         }
         let is_untracked = matches!(case, "untracked" | "bare" | "bare-nested" | "tmp-sibling" | "tmp-bare");
-        let untracked: Vec<_> = ["watched/B", "watched/sub/B", ".tmp-inputs/sub/B"].map(|p| root.0.join(p)).into_iter().filter(|p| p.exists()).collect();
+        let untracked: Vec<_> = ["watched/B", "watched/sub/B", ".tmp-inputs/sub/B"]
+            .map(|p| root.0.join(p))
+            .into_iter()
+            .filter(|p| p.exists())
+            .collect();
         for p in [
-            "input", "watched", "watched/sub", "watched/B", "watched/sub/B",
-            ".tmp-inputs", ".tmp-inputs/sub", ".tmp-inputs/sub/B", "a",
-        ].iter().filter(|p| root.0.join(p).exists()) { at(&root.0.join(p), old); }
-        let head = run(&root.0, if is_untracked || case == "displaced" { "git write-tree" } else { "git add -A -- input watched && git write-tree" });
+            "input",
+            "watched",
+            "watched/sub",
+            "watched/B",
+            "watched/sub/B",
+            ".tmp-inputs",
+            ".tmp-inputs/sub",
+            ".tmp-inputs/sub/B",
+            "a",
+        ]
+        .iter()
+        .filter(|p| root.0.join(p).exists())
+        {
+            at(&root.0.join(p), old);
+        }
+        let head = run(
+            &root.0,
+            if is_untracked || case == "displaced" { "git write-tree" } else { "git add -A -- input watched && git write-tree" },
+        );
         let mut meta = CacheOriginMeta::verified(warm.trim(), "ninja", &platform, Path::new(cache_rel));
         meta.baseline_mtime = 1_700_000_000;
         meta.save(&staged_dir).unwrap();
@@ -142,16 +188,20 @@ fn git_install_marks_changed_inputs_and_their_directories_newer_than_outputs() {
         }
         assert_eq!(fs::read_to_string(cache_dir.join("result")).unwrap(), expected, "{case}");
         if is_untracked {
-            for p in untracked { assert_eq!(fs::metadata(p).unwrap().modified().unwrap(), old, "{case}"); }
+            for p in untracked {
+                assert_eq!(fs::metadata(p).unwrap().modified().unwrap(), old, "{case}");
+            }
         }
     }
 }
 
 #[test]
 fn git_install_protects_sibling_caches_from_lowering() {
-    use crate::{store::install_git_cache, CacheOriginMeta, PlatformKey};
+    use crate::{CacheOriginMeta, PlatformKey, store::install_git_cache};
     use std::process::Command;
-    if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) { return eprintln!("skipping: ninja unavailable"); }
+    if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return eprintln!("skipping: ninja unavailable");
+    }
     let run = |dir: &Path, cmd: &str| {
         let out = Command::new("sh").args(["-c", cmd]).current_dir(dir).output().unwrap();
         assert!(out.status.success(), "{cmd}: {}", String::from_utf8_lossy(&out.stderr));
@@ -161,9 +211,17 @@ fn git_install_protects_sibling_caches_from_lowering() {
     // Either install order keeps both graphs correct; unknown/conflicting/unreadable/spaced sibling
     // caches remain protected; unreadable or unwritable sibling lists fail without lowering sources.
     for case in [
-        "ancestor-first", "exact-first", "unknown-adapter", "conflicting-adapter",
-        "unreadable-parent", "trailing-space", "brackets", "embedded-newline",
-        "unmarked-registry", "unreadable-list", "unwritable-list",
+        "ancestor-first",
+        "exact-first",
+        "unknown-adapter",
+        "conflicting-adapter",
+        "unreadable-parent",
+        "trailing-space",
+        "brackets",
+        "embedded-newline",
+        "unmarked-registry",
+        "unreadable-list",
+        "unwritable-list",
     ] {
         let one_rel = match case {
             "unreadable-parent" => "obj/one",
@@ -176,12 +234,25 @@ fn git_install_protects_sibling_caches_from_lowering() {
         let root = Cleanup(std::env::temp_dir().join(format!("layr-ninja-git-sib-{}", rand::random::<u64>())));
         fs::create_dir_all(root.0.join(one_rel)).unwrap();
         fs::create_dir_all(root.0.join("out/two")).unwrap();
-        fs::write(root.0.join(one_rel).join("build.ninja"), format!("rule cp\n  command = cp $in $out\nbuild result: cp {depth}\n")).unwrap();
-        fs::write(root.0.join("out/two/build.ninja"), "rule cp\n  command = cp $in $out\nbuild result: cp ../../input\n").unwrap();
+        fs::write(
+            root.0.join(one_rel).join("build.ninja"),
+            format!("rule cp\n  command = cp $in $out\nbuild result: cp {depth}\n"),
+        )
+        .unwrap();
+        fs::write(root.0.join("out/two/build.ninja"), "rule cp\n  command = cp $in $out\nbuild result: cp ../../input\n")
+            .unwrap();
         // Commit A: build sibling `one` (older outputs) and save it aside.
-        let warm_a = run(&root.0, &format!("git init -q && echo A >input && git add input && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm A --no-verify && git write-tree && ninja -C '{one_rel}' >&2 && mv '{one_rel}' saved_one"));
+        let warm_a = run(
+            &root.0,
+            &format!(
+                "git init -q && echo A >input && git add input && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm A --no-verify && git write-tree && ninja -C '{one_rel}' >&2 && mv '{one_rel}' saved_one"
+            ),
+        );
         // Commit B: edit `input` to B, build `two`, age `two` older than `one` so lowering `two` would break `one`.
-        let head_b = run(&root.0, "echo B >input && git add input && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm B --no-verify && git write-tree && ninja -C out/two >&2 && mv out/two saved_two");
+        let head_b = run(
+            &root.0,
+            "echo B >input && git add input && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm B --no-verify && git write-tree && ninja -C out/two >&2 && mv out/two saved_two",
+        );
         let t_one = 1_700_000_200i64;
         let t_two = 1_700_000_100i64;
         for (dir, ts) in [("saved_one", t_one), ("saved_two", t_two)] {
@@ -190,11 +261,18 @@ fn git_install_protects_sibling_caches_from_lowering() {
             for e in fs::read_dir(root.0.join(dir)).unwrap() {
                 let p = e.unwrap().path();
                 if p.ends_with(".ninja_log") {
-                    let log: String = fs::read_to_string(&p).unwrap().lines().enumerate().map(|(i, l)| {
-                        let mut f: Vec<&str> = l.split('\t').collect();
-                        if i > 0 && f.len() > 2 { f[2] = &ns; }
-                        f.join("\t") + "\n"
-                    }).collect();
+                    let log: String = fs::read_to_string(&p)
+                        .unwrap()
+                        .lines()
+                        .enumerate()
+                        .map(|(i, l)| {
+                            let mut f: Vec<&str> = l.split('\t').collect();
+                            if i > 0 && f.len() > 2 {
+                                f[2] = &ns;
+                            }
+                            f.join("\t") + "\n"
+                        })
+                        .collect();
                     fs::write(&p, log).unwrap();
                 }
                 at(&p, when);
@@ -211,8 +289,14 @@ fn git_install_protects_sibling_caches_from_lowering() {
         let one = || install_git_cache(&root.0.join("saved_one"), &root.0, &d1, &platform, t_one, warm_a.trim(), head_b.trim());
         let two = || install_git_cache(&root.0.join("saved_two"), &root.0, &d2, &platform, t_two, head_b.trim(), head_b.trim());
         match case {
-            "ancestor-first" | "trailing-space" | "brackets" | "embedded-newline" => { one().unwrap(); two().unwrap(); }
-            "exact-first" => { two().unwrap(); one().unwrap(); }
+            "ancestor-first" | "trailing-space" | "brackets" | "embedded-newline" => {
+                one().unwrap();
+                two().unwrap();
+            }
+            "exact-first" => {
+                two().unwrap();
+                one().unwrap();
+            }
             "unknown-adapter" => {
                 one().unwrap();
                 let mut m = CacheOriginMeta::load(&root.0.join(one_rel)).unwrap().unwrap();
@@ -237,7 +321,9 @@ fn git_install_protects_sibling_caches_from_lowering() {
                     res.unwrap();
                 }
                 #[cfg(not(unix))]
-                { continue; }
+                {
+                    continue;
+                }
             }
             _ => {
                 #[cfg(unix)]
@@ -251,13 +337,21 @@ fn git_install_protects_sibling_caches_from_lowering() {
                     fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o755)).unwrap();
                     assert!(err.is_err(), "an unwritable git lock dir must fail the install");
                     run(&root.0, "ninja -C out/two >&2");
-                    assert_eq!(fs::read_to_string(root.0.join("out/two/result")).unwrap(), "B\n", "rolled-back graph must still rebuild B");
+                    assert_eq!(
+                        fs::read_to_string(root.0.join("out/two/result")).unwrap(),
+                        "B\n",
+                        "rolled-back graph must still rebuild B"
+                    );
                 }
                 continue;
             }
         }
         run(&root.0, &format!("ninja -C '{one_rel}' >&2"));
-        assert_eq!(fs::read_to_string(root.0.join(one_rel).join("result")).unwrap(), "B\n", "{case}: sibling `one` must not be made stale by `two`");
+        assert_eq!(
+            fs::read_to_string(root.0.join(one_rel).join("result")).unwrap(),
+            "B\n",
+            "{case}: sibling `one` must not be made stale by `two`"
+        );
         // `two`'s outputs are older than `one`'s: no time of `input` keeps both warm, so it rebuilds.
         run(&root.0, "ninja -C out/two >&2");
         assert_eq!(fs::read_to_string(root.0.join("out/two/result")).unwrap(), "B\n", "{case}");
@@ -269,9 +363,11 @@ fn git_install_protects_sibling_caches_from_lowering() {
 /// an untracked file that came and went count.
 #[test]
 fn a_listing_change_saved_without_a_rebuild_rebuilds_on_restore() {
-    use crate::{store::install_git_cache, CacheManager, InstallChecks, PlatformKey, SaveOutcome};
+    use crate::{CacheManager, InstallChecks, PlatformKey, SaveOutcome, store::install_git_cache};
     use std::process::Command;
-    if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) { return eprintln!("skipping: ninja unavailable"); }
+    if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return eprintln!("skipping: ninja unavailable");
+    }
     for case in ["deleted", "transient"] {
         let dir = Cleanup(std::env::temp_dir().join(format!("layr-ninja-listing-{case}-{}", rand::random::<u64>())));
         let repo = layr_core::Repo::init(dir.0.join("home"), "demo").unwrap();
@@ -287,15 +383,34 @@ fn a_listing_change_saved_without_a_rebuild_rebuilds_on_restore() {
         let a = run(&format!("git init -q; mkdir src; echo a >src/keep; {seed} {stage}"));
         let decl = layr_core::CacheDecl { path: "out".into(), adapter: "ninja".into(), history: None, limit_gb: None };
         let p = PlatformKey::for_workspace("ninja", &root);
-        let save = |head: &str| match CacheManager::save_declared(&repo, &root, &out, false, head, "out", &decl, &p, &mut InstallChecks::default()).unwrap() {
+        let save = |head: &str| match CacheManager::save_declared(
+            &repo,
+            &root,
+            &out,
+            false,
+            head,
+            "out",
+            &decl,
+            &p,
+            &mut InstallChecks::default(),
+        )
+        .unwrap()
+        {
             SaveOutcome::Published(e) => e,
             other => panic!("{case}: {other:?}"),
         };
         save(&a);
         fs::write(out.join("build.ninja"), "rule list\n  command = ls $in > $out\nbuild result: list ../src\n").unwrap();
-        if case == "transient" { run("echo b >src/gone"); }
+        if case == "transient" {
+            run("echo b >src/gone");
+        }
         run("ninja -C out");
-        let b = if case == "deleted" { run(&format!("rm src/gone; {stage}")) } else { run("rm src/gone"); a.clone() };
+        let b = if case == "deleted" {
+            run(&format!("rm src/gone; {stage}"))
+        } else {
+            run("rm src/gone");
+            a.clone()
+        };
         let e = save(&b);
         let staged = root.join("staged");
         repo.pool.checkout_cache_tree(&e.tree_id, &staged).unwrap();
@@ -310,9 +425,11 @@ fn a_listing_change_saved_without_a_rebuild_rebuilds_on_restore() {
 /// donor's writes as obligations: the copy rebuilds once against the restored source.
 #[test]
 fn an_adopted_live_copy_carries_the_donors_writes() {
-    use crate::{store::RestoreBatch, CacheManager, InstallChecks, PlatformKey, SaveOutcome};
+    use crate::{CacheManager, InstallChecks, PlatformKey, SaveOutcome, store::RestoreBatch};
     use std::process::Command;
-    if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) { return eprintln!("skipping: ninja unavailable"); }
+    if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return eprintln!("skipping: ninja unavailable");
+    }
     let run = |dir: &Path, cmd: &str| {
         let o = Command::new("sh").args(["-ec", cmd]).current_dir(dir).output().unwrap();
         assert!(o.status.success(), "{cmd}: {}", String::from_utf8_lossy(&o.stderr));
@@ -322,14 +439,18 @@ fn an_adopted_live_copy_carries_the_donors_writes() {
     let repo = layr_core::Repo::init(dir.0.join("home"), "demo").unwrap();
     let root = dir.0.join("git");
     fs::create_dir_all(&root).unwrap();
-    run(&root, "git init -q; echo A >input; printf '[caches.graph]\\npath = \"out\"\\nadapter = \"ninja\"\\n' >layr.toml; git add input layr.toml; git update-ref HEAD $(echo t | git -c user.name=t -c user.email=t@t commit-tree $(git write-tree))");
+    run(
+        &root,
+        "git init -q; echo A >input; printf '[caches.graph]\\npath = \"out\"\\nadapter = \"ninja\"\\n' >layr.toml; git add input layr.toml; git update-ref HEAD $(echo t | git -c user.name=t -c user.email=t@t commit-tree $(git write-tree))",
+    );
     let a = repo.import_from_git_dir(&root.join(".git"), "HEAD").unwrap().to_hex();
     let line = repo.get_line("main").unwrap().unwrap();
     let (from, to) = (PathBuf::from(&line.path), dir.0.join("fork"));
     let decl = layr_core::CacheDecl { path: "out".into(), adapter: "ninja".into(), history: None, limit_gb: None };
     let (p, out) = (PlatformKey::for_workspace("ninja", &from), from.join("out"));
     fs::create_dir_all(&out).unwrap();
-    let saved = CacheManager::save_declared(&repo, &from, &out, true, &a, "graph", &decl, &p, &mut InstallChecks::default()).unwrap();
+    let saved =
+        CacheManager::save_declared(&repo, &from, &out, true, &a, "graph", &decl, &p, &mut InstallChecks::default()).unwrap();
     assert!(matches!(saved, SaveOutcome::Published(_)));
     fs::write(out.join("build.ninja"), "rule cp\n  command = cp $in $out\nbuild result: cp ../input\n").unwrap();
     // Pin donor output and v5 second-resolution log to `eq_t` and reverted input to `eq_t + 1ns`
@@ -339,20 +460,34 @@ fn an_adopted_live_copy_carries_the_donors_writes() {
     run(&from, "echo B > input; ninja -C out; echo A > input");
     let sec = eq_t.duration_since(UNIX_EPOCH).unwrap().as_secs().to_string();
     let log_path = out.join(".ninja_log");
-    let log: String = fs::read_to_string(&log_path).unwrap().lines().enumerate().map(|(i, l)| {
-        if i == 0 { return "# ninja log v5\n".to_owned(); }
-        let mut f: Vec<&str> = l.split('\t').collect();
-        if f.len() > 2 { f[2] = &sec; }
-        f.join("\t") + "\n"
-    }).collect();
+    let log: String = fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .enumerate()
+        .map(|(i, l)| {
+            if i == 0 {
+                return "# ninja log v5\n".to_owned();
+            }
+            let mut f: Vec<&str> = l.split('\t').collect();
+            if f.len() > 2 {
+                f[2] = &sec;
+            }
+            f.join("\t") + "\n"
+        })
+        .collect();
     fs::write(&log_path, log).unwrap();
-    for p in [out.join("result"), out.join("build.ninja"), log_path] { at(&p, eq_t); }
+    for p in [out.join("result"), out.join("build.ninja"), log_path] {
+        at(&p, eq_t);
+    }
     at(&from.join("input"), eq_t + Duration::from_nanos(1));
     assert!(repo.workspace_changes_unlocked(&line).unwrap().values().all(|v| v.is_empty()));
     run(&from, &format!("cp -a . {}", to.display()));
     let mut batch = RestoreBatch::for_workspace(&line);
     let none = None::<fn(&mut RestoreBatch) -> anyhow::Result<crate::MaterializeReport>>;
-    let mut r = CacheManager::adopt_or_restore(&repo, "fork", "graph", &decl, Some((&to.join("out"), &from)), &to, &mut batch, none).unwrap().unwrap();
+    let mut r =
+        CacheManager::adopt_or_restore(&repo, "fork", "graph", &decl, Some((&to.join("out"), &from)), &to, &mut batch, none)
+            .unwrap()
+            .unwrap();
     batch.include(&decl, &mut r).unwrap();
     batch.finish(&to, std::slice::from_mut(&mut r)).unwrap();
     assert!(r.preserved, "{:?}", r.diagnostic);
@@ -366,19 +501,14 @@ fn ninja_v5_nanosecond_log_and_epoch_zero_round_trip() {
     let out = dir.0.join("out");
     fs::create_dir_all(&out).unwrap();
     // Ninja 1.9-1.11 writes v5 logs with nanosecond timestamps; Ninja 1.8 wrote v5 seconds.
-    fs::write(
-        out.join(".ninja_log"),
-        "# ninja log v5\n0\t5\t1700000000123456789\tns.o\taaaa\n",
-    ).unwrap();
+    fs::write(out.join(".ninja_log"), "# ninja log v5\n0\t5\t1700000000123456789\tns.o\taaaa\n").unwrap();
     let mut base = Some((i64::MAX, u32::MAX));
     super::bound_by_ninja_log(&out.join(".ninja_log"), &mut base, false, false, &mut std::collections::HashMap::new()).unwrap();
     assert_eq!(base, Some((1_700_000_000, 123_456_789)));
-    fs::write(
-        out.join(".ninja_log"),
-        "# ninja log v5\n0\t5\t1700000005\tsec.o\tbbbb\n",
-    ).unwrap();
+    fs::write(out.join(".ninja_log"), "# ninja log v5\n0\t5\t1700000005\tsec.o\tbbbb\n").unwrap();
     let mut base_sec = Some((i64::MAX, u32::MAX));
-    super::bound_by_ninja_log(&out.join(".ninja_log"), &mut base_sec, false, false, &mut std::collections::HashMap::new()).unwrap();
+    super::bound_by_ninja_log(&out.join(".ninja_log"), &mut base_sec, false, false, &mut std::collections::HashMap::new())
+        .unwrap();
     assert_eq!(base_sec, Some((1_700_000_005, 0)));
 
     // Exact Unix epoch zero (1970-01-01T00:00:00Z) round-trips through ObjectPool cache trees.
@@ -395,9 +525,11 @@ fn ninja_v5_nanosecond_log_and_epoch_zero_round_trip() {
 
 #[test]
 fn git_install_rejects_empty_registry_bad_toml_and_preserves_dir_mtime() {
-    use crate::{store::install_git_cache, CacheOriginMeta, PlatformKey};
+    use crate::{CacheOriginMeta, PlatformKey, store::install_git_cache};
     use std::process::Command;
-    if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) { return eprintln!("skipping: ninja unavailable"); }
+    if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return eprintln!("skipping: ninja unavailable");
+    }
     let run = |dir: &Path, cmd: &str| {
         let out = Command::new("sh").args(["-ec", cmd]).current_dir(dir).output().unwrap();
         assert!(out.status.success(), "{cmd}: {}", String::from_utf8_lossy(&out.stderr));
@@ -406,18 +538,30 @@ fn git_install_rejects_empty_registry_bad_toml_and_preserves_dir_mtime() {
     let root = Cleanup(std::env::temp_dir().join(format!("layr-ninja-git-hard-{}", rand::random::<u64>())));
     fs::create_dir_all(root.0.join("out/sub")).unwrap();
     fs::write(root.0.join("out/build.ninja"), "rule cp\n  command = cp $in $out\nbuild sub/result: cp ../input\n").unwrap();
-    let head = run(&root.0, "git init -q && echo A >input && git add input && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm A --no-verify && ninja -C out >&2 && mv out saved && git rev-parse HEAD");
+    let head = run(
+        &root.0,
+        "git init -q && echo A >input && git add input && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm A --no-verify && ninja -C out >&2 && mv out saved && git rev-parse HEAD",
+    );
     let platform = PlatformKey::current("ninja-1.13.2");
     let old = UNIX_EPOCH + Duration::from_secs(1_700_000_100);
     let ns = old.duration_since(UNIX_EPOCH).unwrap().as_nanos().to_string();
     let log_path = root.0.join("saved/.ninja_log");
-    let log: String = fs::read_to_string(&log_path).unwrap().lines().enumerate().map(|(i, l)| {
-        let mut f: Vec<&str> = l.split('\t').collect();
-        if i > 0 && f.len() > 2 { f[2] = &ns; }
-        f.join("\t") + "\n"
-    }).collect();
+    let log: String = fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .enumerate()
+        .map(|(i, l)| {
+            let mut f: Vec<&str> = l.split('\t').collect();
+            if i > 0 && f.len() > 2 {
+                f[2] = &ns;
+            }
+            f.join("\t") + "\n"
+        })
+        .collect();
     fs::write(&log_path, log).unwrap();
-    for p in ["saved/build.ninja", "saved/.ninja_log", "saved/sub/result", "saved/sub", "saved"] { at(&root.0.join(p), old); }
+    for p in ["saved/build.ninja", "saved/.ninja_log", "saved/sub/result", "saved/sub", "saved"] {
+        at(&root.0.join(p), old);
+    }
     let mut m = CacheOriginMeta::verified(&head, "ninja", &platform, Path::new("out"));
     m.baseline_mtime = 1_700_000_100;
     m.save(&root.0.join("saved")).unwrap();
@@ -436,9 +580,11 @@ fn git_install_rejects_empty_registry_bad_toml_and_preserves_dir_mtime() {
 
 #[test]
 fn git_depth3_sibling_assume_unchanged_legacy_log_and_stamp_overflow() {
-    use crate::{store::install_git_cache, CacheOriginMeta, PlatformKey};
+    use crate::{CacheOriginMeta, PlatformKey, store::install_git_cache};
     use std::process::Command;
-    if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) { return; }
+    if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return;
+    }
     let run = |cwd: &Path, script: &str| {
         let out = Command::new("sh").current_dir(cwd).args(["-c", script]).output().unwrap();
         assert!(out.status.success(), "{script}\n{}", String::from_utf8_lossy(&out.stderr));
@@ -465,8 +611,10 @@ fn git_depth3_sibling_assume_unchanged_legacy_log_and_stamp_overflow() {
     let ambig = dir.0.join(".ninja_log_ambig");
     fs::write(&ambig, "# ninja log v7\n0\t5\t1700000100055000000\tapp\taaaa\n0\t5\t1700000100077000000\tgen\tbbbb\n").unwrap();
     at(&ambig, UNIX_EPOCH + Duration::from_secs(1_700_000_100));
-    assert!(super::bound_by_ninja_log(&ambig, &mut None, true, true, &mut std::collections::HashMap::new()).is_err(),
-        "two outputs sharing a truncated second with distinct ns must be rejected");
+    assert!(
+        super::bound_by_ninja_log(&ambig, &mut None, true, true, &mut std::collections::HashMap::new()).is_err(),
+        "two outputs sharing a truncated second with distinct ns must be rejected"
+    );
 
     // Cross-log ambiguity: parent and nested `.ninja_log` each have one output, sharing a
     // truncated second with distinct nanoseconds -> rejected across the tree.
@@ -486,14 +634,16 @@ fn git_depth3_sibling_assume_unchanged_legacy_log_and_stamp_overflow() {
         baseline_mtime: 1_700_000_100,
         origin: Some(CacheOriginMeta { version: 0, ..Default::default() }),
     };
-    assert!(NinjaAdapter.relocate(&split_ctx).is_err(),
-        "cross-log same-second distinct-ns legacy graph must be rejected");
+    assert!(NinjaAdapter.relocate(&split_ctx).is_err(), "cross-log same-second distinct-ns legacy graph must be rejected");
 
     // 2. Invalid obligation timestamp `[9223372036854775807, 1000000000]` rejected cleanly without panic.
     let bad_dir = dir.0.join("bad-stamp");
     fs::create_dir_all(&bad_dir).unwrap();
-    fs::write(bad_dir.join(crate::CACHE_META_FILE),
-        r#"{"adapter":"ninja","baseline_mtime":1700000100,"version":3,"obligations":{"a":[9223372036854775807,1000000000]}}"#).unwrap();
+    fs::write(
+        bad_dir.join(crate::CACHE_META_FILE),
+        r#"{"adapter":"ninja","baseline_mtime":1700000100,"version":3,"obligations":{"a":[9223372036854775807,1000000000]}}"#,
+    )
+    .unwrap();
     assert!(CacheOriginMeta::load(&bad_dir).is_err());
 
     // 3. Depth-3 untracked Git sibling (`out/linux/one`) protects `input` from being lowered by `out/two`,
@@ -501,22 +651,38 @@ fn git_depth3_sibling_assume_unchanged_legacy_log_and_stamp_overflow() {
     let root = dir.0.join("repo");
     fs::create_dir_all(root.join("out/linux/one")).unwrap();
     fs::create_dir_all(root.join("out/two")).unwrap();
-    fs::write(root.join("out/linux/one/build.ninja"), "rule cp\n  command = cp $in $out\nbuild app: cp ../../../input\n").unwrap();
+    fs::write(root.join("out/linux/one/build.ninja"), "rule cp\n  command = cp $in $out\nbuild app: cp ../../../input\n")
+        .unwrap();
     fs::write(root.join("out/two/build.ninja"), "rule cp\n  command = cp $in $out\nbuild app: cp ../../input\n").unwrap();
-    let c_a = run(&root, "git init -q && echo A >input && git add input && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm A --no-verify && ninja -C out/linux/one >&2 && mv out/linux/one saved1 && git rev-parse HEAD");
-    let c_b = run(&root, "echo B >input && git add input && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm B --no-verify && ninja -C out/two >&2 && mv out/two saved2 && git rev-parse HEAD");
+    let c_a = run(
+        &root,
+        "git init -q && echo A >input && git add input && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm A --no-verify && ninja -C out/linux/one >&2 && mv out/linux/one saved1 && git rev-parse HEAD",
+    );
+    let c_b = run(
+        &root,
+        "echo B >input && git add input && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm B --no-verify && ninja -C out/two >&2 && mv out/two saved2 && git rev-parse HEAD",
+    );
     let platform = PlatformKey::current("ninja-1.13.2");
     let stamp_dir = |d: &Path, commit: &str, path: &str, secs: u64| {
         let t = UNIX_EPOCH + Duration::from_secs(secs);
         let ns = t.duration_since(UNIX_EPOCH).unwrap().as_nanos().to_string();
         let lp = d.join(".ninja_log");
-        let txt: String = fs::read_to_string(&lp).unwrap().lines().enumerate().map(|(i, l)| {
-            let mut f: Vec<&str> = l.split('\t').collect();
-            if i > 0 && f.len() > 2 { f[2] = &ns; }
-            f.join("\t") + "\n"
-        }).collect();
+        let txt: String = fs::read_to_string(&lp)
+            .unwrap()
+            .lines()
+            .enumerate()
+            .map(|(i, l)| {
+                let mut f: Vec<&str> = l.split('\t').collect();
+                if i > 0 && f.len() > 2 {
+                    f[2] = &ns;
+                }
+                f.join("\t") + "\n"
+            })
+            .collect();
         fs::write(&lp, txt).unwrap();
-        for p in ["build.ninja", ".ninja_log", "app"] { at(&d.join(p), t); }
+        for p in ["build.ninja", ".ninja_log", "app"] {
+            at(&d.join(p), t);
+        }
         at(d, t);
         let mut m = CacheOriginMeta::verified(commit, "ninja", &platform, Path::new(path));
         m.baseline_mtime = secs as i64;
@@ -530,29 +696,43 @@ fn git_depth3_sibling_assume_unchanged_legacy_log_and_stamp_overflow() {
     let raised = fs::metadata(root.join("input")).unwrap().modified().unwrap();
     assert!(raised > UNIX_EPOCH + Duration::from_secs(1_700_000_200));
     assert_eq!(install_git_cache(&root.join("saved2"), &root, &d2, &platform, 1_700_000_100, &c_b, &c_b).unwrap(), None);
-    assert!(fs::metadata(root.join("input")).unwrap().modified().unwrap() > UNIX_EPOCH + Duration::from_secs(1_700_000_200),
-        "depth-3 untracked sibling must block lowering input below its outputs");
+    assert!(
+        fs::metadata(root.join("input")).unwrap().modified().unwrap() > UNIX_EPOCH + Duration::from_secs(1_700_000_200),
+        "depth-3 untracked sibling must block lowering input below its outputs"
+    );
 
     // 4. Partly tracked sibling directory (`out/linux/one/.gitkeep` tracked in Git) still discovers
     //    the direct sidecar file emitted by `git ls-files --others --directory` and blocks lowering.
     fs::write(root.join("out/linux/one/.gitkeep"), "").unwrap();
-    let c_c = run(&root, "git add -f out/linux/one/.gitkeep && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm C --no-verify && git rev-parse HEAD");
+    let c_c = run(
+        &root,
+        "git add -f out/linux/one/.gitkeep && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm C --no-verify && git rev-parse HEAD",
+    );
     fs::create_dir_all(root.join("out/two")).unwrap();
     fs::write(root.join("out/two/build.ninja"), "rule cp\n  command = cp $in $out\nbuild app: cp ../../input\n").unwrap();
     run(&root, "ninja -C out/two >&2 && mv out/two saved2b");
     stamp_dir(&root.join("saved2b"), &c_c, "out/two", 1_700_000_100);
     assert_eq!(install_git_cache(&root.join("saved2b"), &root, &d2, &platform, 1_700_000_100, &c_c, &c_c).unwrap(), None);
-    assert!(fs::metadata(root.join("input")).unwrap().modified().unwrap() > UNIX_EPOCH + Duration::from_secs(1_700_000_200),
-        "direct sidecar in partly-tracked sibling dir must block lowering");
+    assert!(
+        fs::metadata(root.join("input")).unwrap().modified().unwrap() > UNIX_EPOCH + Duration::from_secs(1_700_000_200),
+        "direct sidecar in partly-tracked sibling dir must block lowering"
+    );
 
     // 5. `--assume-unchanged` local file edit and retargeted symlink are never lowered below outputs.
     fs::remove_dir_all(root.join("out")).unwrap();
     fs::create_dir_all(root.join("out/two")).unwrap();
-    fs::write(root.join("out/two/build.ninja"), "rule cat2\n  command = cat $in > $out\nbuild app: cat2 ../../input ../../selected\n").unwrap();
+    fs::write(
+        root.join("out/two/build.ninja"),
+        "rule cat2\n  command = cat $in > $out\nbuild app: cat2 ../../input ../../selected\n",
+    )
+    .unwrap();
     fs::write(root.join("other"), "OTHER\n").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink("input", root.join("selected")).unwrap();
-    let c_d = run(&root, "git add other selected && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm D --no-verify && ninja -C out/two >&2 && mv out/two saved3 && git rev-parse HEAD");
+    let c_d = run(
+        &root,
+        "git add other selected && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm D --no-verify && ninja -C out/two >&2 && mv out/two saved3 && git rev-parse HEAD",
+    );
     stamp_dir(&root.join("saved3"), &c_d, "out/two", 1_700_000_100);
     run(&root, "git update-index --assume-unchanged input selected && echo HIDDEN >input");
     #[cfg(unix)]
@@ -563,11 +743,15 @@ fn git_depth3_sibling_assume_unchanged_legacy_log_and_stamp_overflow() {
     let hidden_mtime = fs::metadata(root.join("input")).unwrap().modified().unwrap();
     assert_eq!(install_git_cache(&root.join("saved3"), &root, &d2, &platform, 1_700_000_100, &c_d, &c_d).unwrap(), None);
     let after = fs::metadata(root.join("input")).unwrap().modified().unwrap();
-    assert!(after >= hidden_mtime && after > UNIX_EPOCH + Duration::from_secs(1_700_000_100),
-        "hidden --assume-unchanged edit must not be lowered: {after:?} vs {hidden_mtime:?}");
+    assert!(
+        after >= hidden_mtime && after > UNIX_EPOCH + Duration::from_secs(1_700_000_100),
+        "hidden --assume-unchanged edit must not be lowered: {after:?} vs {hidden_mtime:?}"
+    );
     #[cfg(unix)]
-    assert!(fs::metadata(root.join("other")).unwrap().modified().unwrap() > UNIX_EPOCH + Duration::from_secs(1_700_000_100),
-        "target of hidden --assume-unchanged retargeted symlink must stay newer than cached outputs");
+    assert!(
+        fs::metadata(root.join("other")).unwrap().modified().unwrap() > UNIX_EPOCH + Duration::from_secs(1_700_000_100),
+        "target of hidden --assume-unchanged retargeted symlink must stay newer than cached outputs"
+    );
 
     // 6. Manual Git save with an `--assume-unchanged` edit records an obligation (never publishes
     //    clean under unprefixed toolchain for HEAD).
@@ -575,10 +759,25 @@ fn git_depth3_sibling_assume_unchanged_legacy_log_and_stamp_overflow() {
     let repo = layr_core::Repo::init(&home, "git-assume").unwrap();
     let out_dir = root.join("out/two");
     let save_out = crate::CacheManager::save_declared(
-        &repo, &root, &out_dir, false, &c_d, "two", &d2, &platform, &mut crate::InstallChecks::default(),
-    ).unwrap();
-    let crate::SaveOutcome::Published(rec) = save_out else { panic!("expected published v3 entry, got {save_out:?}"); };
-    assert!(rec.toolchain.starts_with("v3/"), "hidden --assume-unchanged edit must publish with obligations under v3/: {}", rec.toolchain);
+        &repo,
+        &root,
+        &out_dir,
+        false,
+        &c_d,
+        "two",
+        &d2,
+        &platform,
+        &mut crate::InstallChecks::default(),
+    )
+    .unwrap();
+    let crate::SaveOutcome::Published(rec) = save_out else {
+        panic!("expected published v3 entry, got {save_out:?}");
+    };
+    assert!(
+        rec.toolchain.starts_with("v3/"),
+        "hidden --assume-unchanged edit must publish with obligations under v3/: {}",
+        rec.toolchain
+    );
     let saved_meta = CacheOriginMeta::load(&out_dir).unwrap().unwrap();
     let owed = saved_meta.obligations.unwrap();
     assert_eq!(owed.get("input"), Some(&(0, 0)), "hidden edit must be recorded as obligation: {owed:?}");

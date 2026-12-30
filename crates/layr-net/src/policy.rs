@@ -4,7 +4,7 @@
 use crate::gc_coord::GcCoordinator;
 use crate::protocol::{CacheEntryRecord, PeerClient};
 use crate::util::{project_db_path, run_blocking};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use layr_core::{ProjectDb, Repo};
 use layr_objects::ObjectPool;
 use serde::{Deserialize, Serialize};
@@ -36,8 +36,12 @@ pub struct StorePolicy {
     pub gc_watermark_percent: u8,
 }
 
-fn default_gc_grace_secs() -> u64 { 600 }
-fn default_gc_watermark_percent() -> u8 { 85 }
+fn default_gc_grace_secs() -> u64 {
+    600
+}
+fn default_gc_watermark_percent() -> u8 {
+    85
+}
 
 impl Default for StorePolicy {
     fn default() -> Self {
@@ -120,11 +124,7 @@ pub struct StorePolicyState {
 
 impl StorePolicyState {
     pub fn new(policy: StorePolicy) -> Self {
-        Self {
-            policy,
-            watermark_notify: Arc::new(Notify::new()),
-            last_gc: Mutex::new(None),
-        }
+        Self { policy, watermark_notify: Arc::new(Notify::new()), last_gc: Mutex::new(None) }
     }
 
     pub fn last_gc(&self) -> Option<AdminGcResponse> {
@@ -165,18 +165,29 @@ impl StorePolicy {
         self.max_pool_bytes > 0 && self.gc_watermark_percent > 0 && pool_bytes >= threshold
     }
 
-    pub fn collect_status(&self, home: &Path, pool: &ObjectPool, last_gc: Option<AdminGcResponse>) -> Result<AdminStatusResponse> {
+    pub fn collect_status(
+        &self,
+        home: &Path,
+        pool: &ObjectPool,
+        last_gc: Option<AdminGcResponse>,
+    ) -> Result<AdminStatusResponse> {
         let (pool_blobs, pool_bytes) = pool.disk_stats().unwrap_or((0, 0));
         let mut projects = Vec::new();
         for (project, db_path) in home_project_dbs(home)? {
-            let Ok(db) = ProjectDb::open_existing(&db_path) else { continue; };
+            let Ok(db) = ProjectDb::open_existing(&db_path) else {
+                continue;
+            };
             let total_cache_bytes = db.total_cache_bytes().unwrap_or(0);
             let caches = db
                 .cache_entries_summary()
                 .unwrap_or_default()
                 .into_iter()
                 .map(|(cache_name, format, toolchain, entries, bytes)| AdminCacheGroup {
-                    cache_name, format, toolchain, entries, bytes,
+                    cache_name,
+                    format,
+                    toolchain,
+                    entries,
+                    bytes,
                 })
                 .collect();
             projects.push(AdminProjectSummary { project, total_cache_bytes, caches });
@@ -185,17 +196,27 @@ impl StorePolicy {
     }
 
     /// Execute one full policy-enforced GC cycle without stalling concurrent peer handlers.
-    pub async fn run_gc_cycle_with_pool(&self, home: PathBuf, pool: Option<&ObjectPool>, gc_coord: &GcCoordinator) -> Result<AdminGcResponse> {
+    pub async fn run_gc_cycle_with_pool(
+        &self,
+        home: PathBuf,
+        pool: Option<&ObjectPool>,
+        gc_coord: &GcCoordinator,
+    ) -> Result<AdminGcResponse> {
         let _serial = gc_coord.lock_gc_serial().await;
         let (policy, grace) = (self.clone(), Duration::from_secs(self.gc_grace_secs));
         let pin_ttl = grace.max(Duration::from_secs(1800));
         let (h_meta, p_meta) = (home.clone(), policy.clone());
         let mut pruned_entries = run_blocking("GC metadata prune", move || {
             let mut n = prune_home_cache_entries(&h_meta, p_meta.keep_cache_entries)?;
-            if p_meta.max_action_cache_bytes > 0 { n += prune_home_action_cache(&h_meta, p_meta.max_action_cache_bytes)?; }
-            if p_meta.max_project_bytes > 0 { n += prune_over_project_quota(&h_meta, p_meta.max_project_bytes)?; }
+            if p_meta.max_action_cache_bytes > 0 {
+                n += prune_home_action_cache(&h_meta, p_meta.max_action_cache_bytes)?;
+            }
+            if p_meta.max_project_bytes > 0 {
+                n += prune_over_project_quota(&h_meta, p_meta.max_project_bytes)?;
+            }
             Ok(n)
-        }).await?;
+        })
+        .await?;
         let mut rep = gc_coord.run_nonblocking_sweep_with_pool(&home, pool, grace, pin_ttl).await?;
         let mut corrupt_pruned = 0usize;
         if rep.scanned_objects == 0 {
@@ -212,7 +233,9 @@ impl StorePolicy {
             while rep.kept_bytes > policy.max_pool_bytes {
                 if freed_meta == 0 {
                     let h = home.clone();
-                    if !run_blocking("GC oldest prune", move || prune_oldest_home_cache_entry_keeping_one(&h)).await? { break; }
+                    if !run_blocking("GC oldest prune", move || prune_oldest_home_cache_entry_keeping_one(&h)).await? {
+                        break;
+                    }
                 }
                 pruned_entries += freed_meta.max(1);
                 freed_meta = 0;
@@ -220,8 +243,12 @@ impl StorePolicy {
             }
         }
         Ok(AdminGcResponse {
-            pruned_entries, corrupt_pruned, scanned_objects: rep.scanned_objects,
-            deleted_objects: rep.deleted_objects, freed_bytes: rep.freed_bytes, kept_bytes: rep.kept_bytes,
+            pruned_entries,
+            corrupt_pruned,
+            scanned_objects: rep.scanned_objects,
+            deleted_objects: rep.deleted_objects,
+            freed_bytes: rep.freed_bytes,
+            kept_bytes: rep.kept_bytes,
         })
     }
 }
@@ -236,7 +263,9 @@ fn check_project_name(project: &str) -> Result<()> {
 pub fn delete_project_dir(home: &Path, project: &str) -> Result<usize> {
     check_project_name(project)?;
     let proj_dir = home.join("projects").join(project);
-    if !proj_dir.is_dir() { bail!("project '{project}' not found"); }
+    if !proj_dir.is_dir() {
+        bail!("project '{project}' not found");
+    }
     let db_path = project_db_path(home, project);
     let pruned = if db_path.is_file() {
         ProjectDb::open_existing(&db_path).and_then(|db| db.prune_cache_entries(None)).unwrap_or(0)
@@ -250,7 +279,9 @@ pub fn delete_project_dir(home: &Path, project: &str) -> Result<usize> {
 pub fn prune_project_caches(home: &Path, project: &str, cache_name: Option<&str>) -> Result<usize> {
     check_project_name(project)?;
     let db_path = project_db_path(home, project);
-    if !db_path.is_file() { bail!("project '{project}' not found"); }
+    if !db_path.is_file() {
+        bail!("project '{project}' not found");
+    }
     let db = ProjectDb::open_existing(&db_path)?;
     db.ensure_schema_not_newer("cache prune")?;
     db.prune_cache_entries(cache_name)
@@ -258,7 +289,10 @@ pub fn prune_project_caches(home: &Path, project: &str, cache_name: Option<&str>
 
 /// Every project of `home` that has a metadata database.
 fn home_project_dbs(home: &Path) -> Result<Vec<(String, PathBuf)>> {
-    let with_path = |project: String| { let path = project_db_path(home, &project); (project, path) };
+    let with_path = |project: String| {
+        let path = project_db_path(home, &project);
+        (project, path)
+    };
     Ok(Repo::list_projects(home)?.into_iter().map(with_path).filter(|(_, path)| path.is_file()).collect())
 }
 
@@ -280,13 +314,17 @@ fn open_for_sweep(db_path: &Path, what: &str) -> Result<Option<ProjectDb>> {
 fn prune_each_project(home: &Path, what: &str, prune: impl Fn(&ProjectDb) -> Result<usize>) -> Result<usize> {
     let mut pruned = 0usize;
     for (_, db_path) in home_project_dbs(home)? {
-        if let Some(db) = open_for_sweep(&db_path, what)? { pruned += prune(&db)?; }
+        if let Some(db) = open_for_sweep(&db_path, what)? {
+            pruned += prune(&db)?;
+        }
     }
     Ok(pruned)
 }
 
 pub fn prune_home_cache_entries(home: &Path, keep_entries: usize) -> Result<usize> {
-    if keep_entries == 0 { return Ok(0); }
+    if keep_entries == 0 {
+        return Ok(0);
+    }
     prune_each_project(home, "cache entry prune", |db| db.prune_cache_entries_keep(keep_entries))
 }
 
@@ -314,7 +352,9 @@ fn prune_oldest_home_cache_entry_keeping_one(home: &Path) -> Result<bool> {
     // Evict from the largest project first so one bloated repo bears eviction pressure first.
     projects_by_size.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
     for (_, db_path) in projects_by_size {
-        if let Some(db) = open_for_sweep(&db_path, "pool size prune")? && db.prune_oldest_cache_entry_keeping_one()? {
+        if let Some(db) = open_for_sweep(&db_path, "pool size prune")?
+            && db.prune_oldest_cache_entry_keeping_one()?
+        {
             return Ok(true);
         }
     }
@@ -351,14 +391,19 @@ impl PeerClient {
 
 type AdminError = (http::StatusCode, String);
 
-fn admin_internal(err: anyhow::Error) -> AdminError { (http::StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")) }
+fn admin_internal(err: anyhow::Error) -> AdminError {
+    (http::StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}"))
+}
 
 fn admin_json<T: Serialize>(v: &T) -> std::result::Result<Vec<u8>, AdminError> {
     serde_json::to_vec(v).map_err(|e| admin_internal(e.into()))
 }
 
 async fn run_admin_gc(
-    home: &Path, pool: &ObjectPool, gc: &Arc<GcCoordinator>, policy_state: &Arc<StorePolicyState>,
+    home: &Path,
+    pool: &ObjectPool,
+    gc: &Arc<GcCoordinator>,
+    policy_state: &Arc<StorePolicyState>,
 ) -> std::result::Result<AdminGcResponse, AdminError> {
     let rep = policy_state.policy.run_gc_cycle_with_pool(home.to_path_buf(), Some(pool), gc).await.map_err(admin_internal)?;
     pool.reload_packs();
@@ -368,28 +413,45 @@ async fn run_admin_gc(
 
 /// Dispatch authenticated `/v2/admin/{status|gc|prune}` requests on `PeerServer`.
 pub(crate) async fn handle_admin_endpoint(
-    method: &http::Method, subpath: &str, body: &[u8], home: &Path, pool: &ObjectPool,
-    gc: &Arc<GcCoordinator>, policy_state: &Arc<StorePolicyState>,
+    method: &http::Method,
+    subpath: &str,
+    body: &[u8],
+    home: &Path,
+    pool: &ObjectPool,
+    gc: &Arc<GcCoordinator>,
+    policy_state: &Arc<StorePolicyState>,
 ) -> std::result::Result<Vec<u8>, AdminError> {
     match (method, subpath) {
         (&http::Method::GET, "status") => {
             let (h, p, ps) = (home.to_path_buf(), pool.clone(), policy_state.clone());
-            admin_json(&run_blocking("admin status", move || ps.policy.collect_status(&h, &p, ps.last_gc())).await.map_err(admin_internal)?)
+            admin_json(
+                &run_blocking("admin status", move || ps.policy.collect_status(&h, &p, ps.last_gc()))
+                    .await
+                    .map_err(admin_internal)?,
+            )
         }
         (&http::Method::POST, "gc") => admin_json(&run_admin_gc(home, pool, gc, policy_state).await?),
         (&http::Method::POST, "prune") => {
             let req: AdminPruneRequest = serde_json::from_slice(body)
                 .map_err(|e| (http::StatusCode::BAD_REQUEST, format!("invalid AdminPruneRequest JSON: {e}")))?;
-            let (h, proj, cname, del_proj) = (home.to_path_buf(), req.project.clone(), req.cache_name.clone(), req.delete_project);
+            let (h, proj, cname, del_proj) =
+                (home.to_path_buf(), req.project.clone(), req.cache_name.clone(), req.delete_project);
             let pruned_entries = tokio::task::spawn_blocking(move || {
                 if del_proj { delete_project_dir(&h, &proj) } else { prune_project_caches(&h, &proj, cname.as_deref()) }
-            }).await.map_err(|e| admin_internal(anyhow!("admin prune panicked: {e}")))?
-                .map_err(|e| {
-                    let msg = format!("{e:#}");
-                    (if msg.contains("not found") { http::StatusCode::NOT_FOUND } else { http::StatusCode::BAD_REQUEST }, msg)
-                })?;
+            })
+            .await
+            .map_err(|e| admin_internal(anyhow!("admin prune panicked: {e}")))?
+            .map_err(|e| {
+                let msg = format!("{e:#}");
+                (if msg.contains("not found") { http::StatusCode::NOT_FOUND } else { http::StatusCode::BAD_REQUEST }, msg)
+            })?;
             let gc_rep = if req.run_gc { Some(run_admin_gc(home, pool, gc, policy_state).await?) } else { None };
-            admin_json(&AdminPruneResponse { project: req.project, pruned_entries, project_deleted: req.delete_project, gc: gc_rep })
+            admin_json(&AdminPruneResponse {
+                project: req.project,
+                pruned_entries,
+                project_deleted: req.delete_project,
+                gc: gc_rep,
+            })
         }
         _ => Err((http::StatusCode::NOT_FOUND, format!("unknown admin endpoint: {method} /v2/admin/{subpath}"))),
     }
@@ -421,14 +483,16 @@ mod legacy_skip_tests {
         let c = Repo::init(&dir, "c-healthy").unwrap();
         let peer_id = "peer-deadbeef-legacy-skip";
         let home_peers = ProjectDb::open(dir.join("peers.sqlite")).unwrap();
-        home_peers.write(|tx| {
-            tx.execute(
-                "INSERT INTO peers(peer_id, name, pub_sign, pub_box, caps_json, added_at)
+        home_peers
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO peers(peer_id, name, pub_sign, pub_box, caps_json, added_at)
                  VALUES (?1, 'p', '00', '00', '[\"read\",\"write\"]', 1)",
-                [peer_id],
-            )?;
-            Ok(())
-        }).unwrap();
+                    [peer_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         for repo in [&a, &c] {
             repo.db.write(|tx| {
                 tx.execute(
@@ -456,8 +520,12 @@ mod legacy_skip_tests {
 
         assert!(crate::peer::revoke_peer(&home_peers, peer_id).unwrap());
         for repo in [&a, &c] {
-            let rem_caches: i64 = repo.db.read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM cache_entries", [], |r| r.get(0))?)).unwrap();
-            let rem_peers: i64 = repo.db.read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM peers WHERE peer_id = ?1", [peer_id], |r| r.get(0))?)).unwrap();
+            let rem_caches: i64 =
+                repo.db.read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM cache_entries", [], |r| r.get(0))?)).unwrap();
+            let rem_peers: i64 = repo
+                .db
+                .read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM peers WHERE peer_id = ?1", [peer_id], |r| r.get(0))?))
+                .unwrap();
             assert_eq!(rem_caches, 1, "healthy project {} must be pruned", repo.project);
             assert_eq!(rem_peers, 0, "healthy project {} must have peer revoked", repo.project);
         }

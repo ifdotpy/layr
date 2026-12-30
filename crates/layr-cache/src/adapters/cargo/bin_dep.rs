@@ -95,7 +95,9 @@ pub(super) fn relocate_cargo_binary_dep(path: &Path, pairs: &[(String, String)])
         if kind == BinDepKind::Absolute
             && let Ok(s) = std::str::from_utf8(&data[range.clone()])
             && let Some((new, rest)) = pairs.iter().find_map(|(old, new)| {
-                if old.is_empty() { return None; }
+                if old.is_empty() {
+                    return None;
+                }
                 let rest = s.strip_prefix(old.as_str())?;
                 (rest.is_empty() || rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\')))
                     .then_some((new.as_str(), rest))
@@ -139,10 +141,15 @@ pub(super) fn cargo_binary_dep_hits(
             }
             continue;
         }
-        if let Some(u) = dep_matches_unbumpable(p, wctx.root, wctx.new_prefix, wctx.old_prefix, wctx.ws_rel, wctx.unbumpable, false) {
+        if let Some(u) =
+            dep_matches_unbumpable(p, wctx.root, wctx.new_prefix, wctx.old_prefix, wctx.ws_rel, wctx.unbumpable, false)
+        {
             return Ok(Some(u.to_owned()));
         }
-        if kind == BinDepKind::Absolute && Path::new(p).is_absolute() && let Some(u) = super::watch::trace_abs_hit(p, wctx, dir_cache) {
+        if kind == BinDepKind::Absolute
+            && Path::new(p).is_absolute()
+            && let Some(u) = super::watch::trace_abs_hit(p, wctx, dir_cache)
+        {
             return Ok(Some(u));
         }
     }

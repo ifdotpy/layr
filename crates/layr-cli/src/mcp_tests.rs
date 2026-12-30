@@ -1,7 +1,7 @@
-use std::path::PathBuf;
 use super::*;
-use layr_collab::{add_review, attach_with_blobs, open_change, AttachmentKind};
+use layr_collab::{AttachmentKind, add_review, attach_with_blobs, open_change};
 use layr_core::{CommitOptions, Repo};
+use std::path::PathBuf;
 
 fn test_ctx() -> CliCtx {
     CliCtx {
@@ -18,26 +18,14 @@ fn test_ctx() -> CliCtx {
 #[test]
 fn mcp_initialize_and_tools_list_return_valid_schema() {
     let ctx = test_ctx();
-    let init_raw = handle_mcp_line(
-        &ctx,
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
-    )
-    .unwrap();
+    let init_raw = handle_mcp_line(&ctx, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#).unwrap();
     let init: Value = serde_json::from_str(&init_raw).unwrap();
     assert_eq!(init["result"]["serverInfo"]["name"], "layr");
     assert_eq!(init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
     assert!(init["result"]["instructions"].as_str().unwrap().contains("layr_status"));
 
-    let list_raw = handle_mcp_line(
-        &ctx,
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
-    )
-    .unwrap();
-    assert!(
-        list_raw.len() < 5_000,
-        "tools/list schema must stay compact (<5.0 KB), got {} bytes",
-        list_raw.len()
-    );
+    let list_raw = handle_mcp_line(&ctx, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#).unwrap();
+    assert!(list_raw.len() < 5_000, "tools/list schema must stay compact (<5.0 KB), got {} bytes", list_raw.len());
     let list: Value = serde_json::from_str(&list_raw).unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
@@ -64,11 +52,7 @@ fn mcp_initialize_and_tools_list_return_valid_schema() {
     insta::assert_json_snapshot!("mcp_tools_list", list["result"]);
 
     // Notifications must produce no reply.
-    assert!(handle_mcp_line(
-        &ctx,
-        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-    )
-    .is_none());
+    assert!(handle_mcp_line(&ctx, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,).is_none());
 }
 
 #[test]
@@ -76,8 +60,15 @@ fn selectors_are_checked_before_side_effects() {
     let home = std::env::temp_dir().join(format!("selectors-{}", uuid::Uuid::now_v7()));
     let repo = Repo::init(&home, "demo").unwrap();
     let cwd = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
-    let ctx = CliCtx { home: home.clone(), project: Some("demo".into()), line: Some("main".into()),
-        explicit_project: None, explicit_line: None, json: true, cwd: cwd.clone() };
+    let ctx = CliCtx {
+        home: home.clone(),
+        project: Some("demo".into()),
+        line: Some("main".into()),
+        explicit_project: None,
+        explicit_line: None,
+        json: true,
+        cwd: cwd.clone(),
+    };
     let call = |name, args| match dispatch_in_process(&ctx, name, args) {
         InProcessDispatch::Handled(Ok(text)) => Some(serde_json::from_str::<Value>(&text).unwrap()),
         _ => None,
@@ -91,19 +82,36 @@ fn selectors_are_checked_before_side_effects() {
     std::fs::write(cwd.join("layr.toml"), "[checks.unit]\ncommand = \"grep -q good input\"\n").unwrap();
     commit("good");
     std::fs::write(cwd.join("input"), "broken").unwrap();
-    let count = || repo.db.read(|db| Ok(db.query_row(
-        "SELECT (SELECT count(*) FROM run_logs), (SELECT count(*) FROM op_log)", [],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?)).unwrap();
+    let count = || {
+        repo.db
+            .read(|db| {
+                Ok(db.query_row("SELECT (SELECT count(*) FROM run_logs), (SELECT count(*) FROM op_log)", [], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })?)
+            })
+            .unwrap()
+    };
     let before = count();
-    for args in [json!({"reV":old}), json!({"rev":"check:undefined"}), json!({"worker":true}), json!({"work":true,"rev":"@"}),
-                 json!({"slots":0,"exclusive":true}), json!({"slots":0,"no_lease":true}),
-                 json!({"rev":" "}), json!({"control":{"bg":true}}), json!({"bg":true,"on_peer":"peer"})] {
+    for args in [
+        json!({"reV":old}),
+        json!({"rev":"check:undefined"}),
+        json!({"worker":true}),
+        json!({"work":true,"rev":"@"}),
+        json!({"slots":0,"exclusive":true}),
+        json!({"slots":0,"no_lease":true}),
+        json!({"rev":" "}),
+        json!({"control":{"bg":true}}),
+        json!({"bg":true,"on_peer":"peer"}),
+    ] {
         let mut args = args;
         args["command"] = json!(["true"]);
         assert!(call("layr_run", args.clone()).is_none(), "{args}");
     }
-    for args in [json!({"name":"bad","from":"main","from_line":"main"}),
-                 json!({"name":"bad","from_lien":"main"}), json!({"name":"bad","from_line":""})] {
+    for args in [
+        json!({"name":"bad","from":"main","from_line":"main"}),
+        json!({"name":"bad","from_lien":"main"}),
+        json!({"name":"bad","from_line":""}),
+    ] {
         assert!(call("layr_fork", args.clone()).is_none(), "{args}");
     }
     assert!(repo.get_line("bad").unwrap().is_none());
@@ -122,11 +130,7 @@ fn selectors_are_checked_before_side_effects() {
 
 #[test]
 fn mcp_in_process_write_tools_fork_snap_run_land_and_undo() {
-    let home = std::env::temp_dir().join(format!(
-        "layr2-mcp-write-{}-{}",
-        std::process::id(),
-        uuid::Uuid::now_v7().simple()
-    ));
+    let home = std::env::temp_dir().join(format!("layr2-mcp-write-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
     let _ = std::fs::remove_dir_all(&home);
     let repo = Repo::init(&home, "wproj").unwrap();
     let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
@@ -179,41 +183,17 @@ fn mcp_in_process_write_tools_fork_snap_run_land_and_undo() {
 
 #[test]
 fn mcp_in_process_tools_serve_show_blame_who_else_why_and_review() {
-    let home = std::env::temp_dir().join(format!(
-        "layr2-mcp-inproc-{}-{}",
-        std::process::id(),
-        uuid::Uuid::now_v7().simple()
-    ));
+    let home = std::env::temp_dir().join(format!("layr2-mcp-inproc-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
     let _ = std::fs::remove_dir_all(&home);
     let repo = Repo::init(&home, "agentproj").unwrap();
     let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
 
     std::fs::write(main_dir.join("lib.rs"), "fn alpha() {}\nfn beta() {}\n").unwrap();
-    let c1 = repo
-        .commit(
-            "main",
-            CommitOptions {
-                message: "init lib".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let c1 = repo.commit("main", CommitOptions { message: "init lib".into(), ..Default::default() }).unwrap();
     let c1_oid = c1[0].oid.clone();
 
-    std::fs::write(
-        main_dir.join("lib.rs"),
-        "fn alpha() {}\nfn beta() {}\nfn gamma() {}\n",
-    )
-    .unwrap();
-    let c2 = repo
-        .commit(
-            "main",
-            CommitOptions {
-                message: "add gamma".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    std::fs::write(main_dir.join("lib.rs"), "fn alpha() {}\nfn beta() {}\nfn gamma() {}\n").unwrap();
+    let c2 = repo.commit("main", CommitOptions { message: "add gamma".into(), ..Default::default() }).unwrap();
     let c2_oid = c2[0].oid.clone();
 
     // Attach a change, review, and check attestation to c2
@@ -231,11 +211,7 @@ fn mcp_in_process_tools_serve_show_blame_who_else_why_and_review() {
 
     // Fork a sibling line and edit `lib.rs` there (without committing)
     let sib = repo.line_new("agent-2", Some(&c2_oid), None).unwrap();
-    std::fs::write(
-        PathBuf::from(&sib.path).join("lib.rs"),
-        "fn alpha() {}\nfn beta() {}\nfn gamma_wip() {}\n",
-    )
-    .unwrap();
+    std::fs::write(PathBuf::from(&sib.path).join("lib.rs"), "fn alpha() {}\nfn beta() {}\nfn gamma_wip() {}\n").unwrap();
 
     // Build an MCP context started at repo root (no explicit line), then pass `cwd`
     let ctx = CliCtx::resolve_at(Some(home.clone()), None, None, false, main_dir.clone()).unwrap();
@@ -251,30 +227,23 @@ fn mcp_in_process_tools_serve_show_blame_who_else_why_and_review() {
     };
 
     // 1. layr_show at exact earlier rev c1
-    let file_dto: layr_api::FileAtRev = serde_json::from_str(&mcp_ok_text(
-        10,
-        json!({ "name": "layr_show", "arguments": { "rev": &c1_oid, "path": "lib.rs" } }),
-    ))
-    .unwrap();
+    let file_dto: layr_api::FileAtRev =
+        serde_json::from_str(&mcp_ok_text(10, json!({ "name": "layr_show", "arguments": { "rev": &c1_oid, "path": "lib.rs" } })))
+            .unwrap();
     assert_eq!(file_dto.oid, c1_oid);
     assert_eq!(file_dto.content, "fn alpha() {}\nfn beta() {}\n");
 
     // 2. layr_why at c2 covers lines 1-2 (c1) and line 3 (c2) in one call
-    let why_all_dto: layr_api::WhyReport = serde_json::from_str(&mcp_ok_text(
-        11,
-        json!({ "name": "layr_why", "arguments": { "rev": &c2_oid, "path": "lib.rs" } }),
-    ))
-    .unwrap();
+    let why_all_dto: layr_api::WhyReport =
+        serde_json::from_str(&mcp_ok_text(11, json!({ "name": "layr_why", "arguments": { "rev": &c2_oid, "path": "lib.rs" } })))
+            .unwrap();
     assert_eq!(why_all_dto.origins.len(), 2);
     assert_eq!(why_all_dto.origins[0].oid, c1_oid);
     assert_eq!(why_all_dto.origins[1].oid, c2_oid);
 
     // 3. layr_status(path) on main sees agent-2's live working tree edit BEFORE main edits!
-    let who_dto: layr_api::WhoElseReport = serde_json::from_str(&mcp_ok_text(
-        12,
-        json!({ "name": "layr_status", "arguments": { "path": "lib.rs" } }),
-    ))
-    .unwrap();
+    let who_dto: layr_api::WhoElseReport =
+        serde_json::from_str(&mcp_ok_text(12, json!({ "name": "layr_status", "arguments": { "path": "lib.rs" } }))).unwrap();
     assert_eq!(who_dto.matches.len(), 1);
     assert_eq!(who_dto.matches[0].line, "agent-2");
 
@@ -291,20 +260,14 @@ fn mcp_in_process_tools_serve_show_blame_who_else_why_and_review() {
     );
 
     // 3a-2. layr_status on agent-2 returns 1-call handoff with next[] and checks_at_head!
-    let st_dto: layr_api::StatusReport = serde_json::from_str(&mcp_ok_text(
-        122,
-        json!({ "name": "layr_status", "arguments": { "cwd": &sib.path } }),
-    ))
-    .unwrap();
+    let st_dto: layr_api::StatusReport =
+        serde_json::from_str(&mcp_ok_text(122, json!({ "name": "layr_status", "arguments": { "cwd": &sib.path } }))).unwrap();
     assert!(st_dto.checks_at_head.iter().any(|c| c.name == "unit" && c.exit_code == Some(0)));
     assert!(st_dto.next.iter().any(|n| n.contains("layr snap")));
 
     // 3a-3. layr_log returns compact entries without tree_id bloat.
-    let log_arr: Vec<Value> = serde_json::from_str(&mcp_ok_text(
-        123,
-        json!({ "name": "layr_log", "arguments": { "limit": 5 } }),
-    ))
-    .unwrap();
+    let log_arr: Vec<Value> =
+        serde_json::from_str(&mcp_ok_text(123, json!({ "name": "layr_log", "arguments": { "limit": 5 } }))).unwrap();
     assert!(!log_arr.is_empty());
     assert!(log_arr[0].get("subject").is_some());
     assert!(log_arr[0].get("tree_id").is_none());
@@ -335,22 +298,14 @@ fn mcp_in_process_tools_serve_show_blame_who_else_why_and_review() {
     assert_eq!(why_dto.origins[0].reviews[0].verdict, "approve");
     assert_eq!(why_dto.origins[0].checks[0].name, "unit");
     assert_eq!(why_dto.origins[0].checks[0].exit_code, Some(0));
-    let all_notes: Vec<_> = why_dto
-        .origins
-        .iter()
-        .flat_map(|o| o.notes.iter())
-        .chain(why_dto.path_notes.iter())
-        .collect();
+    let all_notes: Vec<_> = why_dto.origins.iter().flat_map(|o| o.notes.iter()).chain(why_dto.path_notes.iter()).collect();
     assert!(
         all_notes.iter().any(|n| n.tag == "rejected" && n.body.contains("gamma_wip")),
         "expected rejected note from layr_close(reason) in layr_why, got {why_dto:?}"
     );
 
     // 5. layr_review lists and shows the change
-    let rev_text = mcp_ok_text(
-        14,
-        json!({ "name": "layr_review", "arguments": { "id": &ch.id } }),
-    );
+    let rev_text = mcp_ok_text(14, json!({ "name": "layr_review", "arguments": { "id": &ch.id } }));
     assert!(rev_text.contains("LGTM, clean helper"));
 
     // 6. Array arguments are rejected with JSON-RPC InvalidParams (-32602) without mutating state,
@@ -359,10 +314,7 @@ fn mcp_in_process_tools_serve_show_blame_who_else_why_and_review() {
     assert_eq!(arr_resp["error"]["code"], -32602);
     assert!(repo.get_line("should-not-create").unwrap().is_none());
 
-    let null_bool_resp = mcp_call(
-        16,
-        json!({ "name": "layr_undo", "arguments": { "log": null, "checkpoint": null } }),
-    );
+    let null_bool_resp = mcp_call(16, json!({ "name": "layr_undo", "arguments": { "log": null, "checkpoint": null } }));
     assert!(null_bool_resp.get("error").is_none());
 
     // 7. Explicit `arguments: null`, non-string `cwd`, and wrong parameter types return -32602.
@@ -406,10 +358,7 @@ fn mcp_in_process_tools_serve_show_blame_who_else_why_and_review() {
         .or_else(|| undo_val["ops"][0]["id"].as_str())
         .or_else(|| undo_val[0]["id"].as_str())
         .unwrap_or_else(|| panic!("layr_undo(log=true) returned no op id: {undo_val}"));
-    mcp_ok_text(
-        23,
-        json!({ "name": "layr_undo", "arguments": { "cwd": main_dir.to_string_lossy(), "expected_op_id": op } }),
-    );
+    mcp_ok_text(23, json!({ "name": "layr_undo", "arguments": { "cwd": main_dir.to_string_lossy(), "expected_op_id": op } }));
     let head_undone = repo.get_line("main").unwrap().unwrap().layer_heads["main"].clone();
     assert_eq!(head_undone, head_before, "layr_undo did not restore head_before");
 
@@ -421,7 +370,8 @@ fn mcp_in_process_tools_serve_show_blame_who_else_why_and_review() {
 
     let tmp_outside = std::env::temp_dir().join(format!("layr-mcp-outside-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&tmp_outside).unwrap();
-    let pinned_ctx = CliCtx::resolve_at(Some(home.clone()), Some("demo".into()), Some("main".into()), false, main_dir.clone()).unwrap();
+    let pinned_ctx =
+        CliCtx::resolve_at(Some(home.clone()), Some("demo".into()), Some("main".into()), false, main_dir.clone()).unwrap();
     std::fs::write(main_dir.join("dirty.txt"), "must not commit via outside cwd\n").unwrap();
     let outside_snap_raw = handle_mcp_line(
         &pinned_ctx,
@@ -535,9 +485,7 @@ fn every_declared_mcp_tool_is_exercised_by_tests() {
         fn visit_expr_macro(&mut self, node: &'ast ExprMacro) {
             if node.mac.path.is_ident("json") {
                 let _ = syn::parse::Parser::parse2(
-                    |input: syn::parse::ParseStream<'_>| {
-                        Self::scan_nested_objects(input, &mut self.dispatched)
-                    },
+                    |input: syn::parse::ParseStream<'_>| Self::scan_nested_objects(input, &mut self.dispatched),
                     node.mac.tokens.clone(),
                 );
             }
@@ -545,9 +493,8 @@ fn every_declared_mcp_tool_is_exercised_by_tests() {
         }
     }
 
-    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    let manifest_dir =
+        std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
 
     let mut collector = ToolCallCollector { dispatched: BTreeSet::new() };
     let mcp_src = std::fs::read_to_string(manifest_dir.join("src/mcp_tests.rs")).unwrap();
@@ -593,10 +540,7 @@ fn every_declared_mcp_tool_is_exercised_by_tests() {
             missing.push(name.to_string());
         }
     }
-    assert!(
-        missing.is_empty(),
-        "MCP tools declared in TOOLS have no `tools/call` test exercising them: {missing:?}"
-    );
+    assert!(missing.is_empty(), "MCP tools declared in TOOLS have no `tools/call` test exercising them: {missing:?}");
 }
 
 #[test]
@@ -605,8 +549,13 @@ fn mcp_blame_sys_stats_amend_bisect_and_pickaxe() {
     let repo = Repo::init(&home, "demo").unwrap();
     let cwd = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
     let ctx = CliCtx {
-        home: home.clone(), project: Some("demo".into()), line: Some("main".into()),
-        explicit_project: None, explicit_line: None, json: true, cwd: cwd.clone(),
+        home: home.clone(),
+        project: Some("demo".into()),
+        line: Some("main".into()),
+        explicit_project: None,
+        explicit_line: None,
+        json: true,
+        cwd: cwd.clone(),
     };
     let send = |req: Value| -> Value {
         let raw = handle_mcp_line(&ctx, &req.to_string()).unwrap();
@@ -616,8 +565,12 @@ fn mcp_blame_sys_stats_amend_bisect_and_pickaxe() {
     };
 
     std::fs::write(cwd.join("a.txt"), "line1\nMAGIC_NEEDLE\nline3\n").unwrap();
-    let c1 = send(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"layr_snap","arguments":{"message":"initial"}}}))[0]["oid"]
-        .as_str().unwrap().to_string();
+    let c1 = send(
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"layr_snap","arguments":{"message":"initial"}}}),
+    )[0]["oid"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Amend tip commit via MCP `layr_snap(amend=true)` (first with new message, then reusing message).
     std::fs::write(cwd.join("a.txt"), "line1\nMAGIC_NEEDLE\nline3 amended\n").unwrap();
@@ -626,8 +579,12 @@ fn mcp_blame_sys_stats_amend_bisect_and_pickaxe() {
     assert_ne!(c1_amended, c1);
     assert!(repo.get_commit(&c1_amended).unwrap().unwrap().parents.is_empty());
     std::fs::write(cwd.join("a.txt"), "line1\nMAGIC_NEEDLE\nline3 amended 2\n").unwrap();
-    let c1_reused = send(json!({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"layr_snap","arguments":{"amend":true}}}))[0]["oid"]
-        .as_str().unwrap().to_string();
+    let c1_reused =
+        send(json!({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"layr_snap","arguments":{"amend":true}}}))[0]
+            ["oid"]
+            .as_str()
+            .unwrap()
+            .to_string();
     assert_eq!(repo.get_commit(&c1_reused).unwrap().unwrap().message, "initial amended");
     let c1_amended = c1_reused;
 
@@ -636,11 +593,17 @@ fn mcp_blame_sys_stats_amend_bisect_and_pickaxe() {
     let c2 = send(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"layr_snap","arguments":{"message":"introduce bad"}}}))[0]["oid"]
         .as_str().unwrap().to_string();
     std::fs::write(cwd.join("other.txt"), "noise\n").unwrap();
-    let c3 = send(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"layr_snap","arguments":{"message":"noise"}}}))[0]["oid"]
-        .as_str().unwrap().to_string();
+    let c3 =
+        send(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"layr_snap","arguments":{"message":"noise"}}}))
+            [0]["oid"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
     // `layr_blame`: compact deduplicated commits map + line range.
-    let blame = send(json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"layr_blame","arguments":{"path":"a.txt","start_line":2,"end_line":3}}}));
+    let blame = send(
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"layr_blame","arguments":{"path":"a.txt","start_line":2,"end_line":3}}}),
+    );
     assert_eq!(blame["lines"].as_array().unwrap().len(), 2, "{blame}");
     assert_eq!(blame["commits"].as_object().unwrap().len(), 1, "expected deduplicated commits map: {blame}");
 
@@ -649,7 +612,9 @@ fn mcp_blame_sys_stats_amend_bisect_and_pickaxe() {
     assert!(stats.get("caches").is_some() && stats.get("action_cache").is_some(), "{stats}");
 
     // `layr_log(pickaxe=...)`: returns only the commit changing MAGIC_NEEDLE count.
-    let picked = send(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"layr_log","arguments":{"pickaxe":"MAGIC_NEEDLE"}}}));
+    let picked = send(
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"layr_log","arguments":{"pickaxe":"MAGIC_NEEDLE"}}}),
+    );
     let picked_arr = picked.as_array().unwrap();
     assert_eq!(picked_arr.len(), 1, "{picked}");
     assert_eq!(picked_arr[0]["oid"], c1_amended);
@@ -660,9 +625,14 @@ fn mcp_blame_sys_stats_amend_bisect_and_pickaxe() {
         "command": ["sh", "-c", "test ! -f flag.txt"]
     }}}));
     assert_eq!(bis["first_bad_oid"], c2, "{bis}");
-    let bad_bis_raw = handle_mcp_line(&ctx, &json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"layr_run","arguments":{
-        "bisect": format!("{c1_amended}..{c3}"), "rev": "@", "command": ["true"]
-    }}}).to_string()).unwrap();
+    let bad_bis_raw = handle_mcp_line(
+        &ctx,
+        &json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"layr_run","arguments":{
+            "bisect": format!("{c1_amended}..{c3}"), "rev": "@", "command": ["true"]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
     let bad_bis: Value = serde_json::from_str(&bad_bis_raw).unwrap();
     assert_eq!(bad_bis["result"]["isError"], true, "bisect+rev must fail: {bad_bis}");
 

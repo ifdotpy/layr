@@ -1,7 +1,7 @@
-use anyhow::{bail, Context, Result};
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use anyhow::{Context, Result, bail};
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rand::{rngs::SysRng, TryRng};
+use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -148,14 +148,12 @@ pub struct CacheLimits {
 pub fn take_cache_limits(tbl: &mut toml::Table) -> Result<BTreeMap<String, CacheLimits>> {
     let mut out = BTreeMap::new();
     let Some(caches) = tbl.get_mut("caches").and_then(|v| v.as_table_mut()) else { return Ok(out) };
-    let partial: Vec<String> = caches.iter()
-        .filter(|(_, v)| v.as_table().is_some_and(|t| !t.contains_key("path")))
-        .map(|(k, _)| k.clone())
-        .collect();
+    let partial: Vec<String> =
+        caches.iter().filter(|(_, v)| v.as_table().is_some_and(|t| !t.contains_key("path"))).map(|(k, _)| k.clone()).collect();
     for name in partial {
         let value = caches.remove(&name).expect("listed above");
-        let limits: CacheLimits = value.try_into()
-            .with_context(|| format!("[caches.{name}] without `path` may only set `history` and `limit_gb`"))?;
+        let limits: CacheLimits =
+            value.try_into().with_context(|| format!("[caches.{name}] without `path` may only set `history` and `limit_gb`"))?;
         out.insert(name, limits);
     }
     Ok(out)
@@ -192,7 +190,9 @@ pub struct LinesDecl {
 }
 
 impl LinesDecl {
-    pub fn is_empty(&self) -> bool { self.archive_after_days.is_none() }
+    pub fn is_empty(&self) -> bool {
+        self.archive_after_days.is_none()
+    }
 }
 
 /// `[rebase]` in `layr.toml`.
@@ -206,7 +206,9 @@ pub struct RebaseDecl {
 }
 
 impl RebaseDecl {
-    pub fn is_empty(&self) -> bool { self.stop_on_conflicts.is_none() }
+    pub fn is_empty(&self) -> bool {
+        self.stop_on_conflicts.is_none()
+    }
 }
 
 /// `[git]` in the project-local `layr.toml`.
@@ -219,7 +221,9 @@ pub struct GitDecl {
 }
 
 impl GitDecl {
-    pub fn is_empty(&self) -> bool { self.origin.is_none() }
+    pub fn is_empty(&self) -> bool {
+        self.origin.is_none()
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -356,9 +360,10 @@ pub fn verify_peer_signature(pub_sign_b64: &str, msg: &[u8], sig_b64: &str) -> R
 pub fn layr_home() -> PathBuf {
     for var in ["LAYR_HOME", "LAYR2_HOME"] {
         if let Ok(v) = std::env::var(var)
-            && !v.trim().is_empty() {
-                return PathBuf::from(v);
-            }
+            && !v.trim().is_empty()
+        {
+            return PathBuf::from(v);
+        }
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
     PathBuf::from(home).join(".layr")
@@ -430,7 +435,11 @@ impl RepoConfig {
         let raw_tbl: toml::Table = toml::from_str(text)?;
         let mut cfg: Self = toml::from_str(text)?;
         for (name, decl) in &mut cfg.layers {
-            decl.paths_set = raw_tbl.get("layers").and_then(|v| v.get(name)).and_then(|v| v.as_table()).is_some_and(|t| t.contains_key("paths"));
+            decl.paths_set = raw_tbl
+                .get("layers")
+                .and_then(|v| v.get(name))
+                .and_then(|v| v.as_table())
+                .is_some_and(|t| t.contains_key("paths"));
             if decl.visibility.trim().is_empty() {
                 decl.visibility = if name == "main" {
                     "public".to_string()
@@ -446,10 +455,7 @@ impl RepoConfig {
                 bail!("layer 'main' must have visibility = 'public'");
             }
             if !matches!(decl.visibility.as_str(), "public" | "git" | "private" | "asset") {
-                bail!(
-                    "layer '{name}' has invalid visibility '{}' (expected public, git, private, or asset)",
-                    decl.visibility
-                );
+                bail!("layer '{name}' has invalid visibility '{}' (expected public, git, private, or asset)", decl.visibility);
             }
         }
         Ok(cfg)
@@ -457,7 +463,9 @@ impl RepoConfig {
 
     fn resolve_layr_toml(line_root: &Path) -> Result<Option<PathBuf>> {
         let path = line_root.join("layr.toml");
-        let Some(meta) = layr_objects::fsutil::lstat_opt(&path)? else { return Ok(None); };
+        let Some(meta) = layr_objects::fsutil::lstat_opt(&path)? else {
+            return Ok(None);
+        };
         if meta.file_type().is_symlink() {
             let root = fs::canonicalize(line_root)?;
             let resolved = fs::canonicalize(&path).with_context(|| format!("resolve symlink {}", path.display()))?;
@@ -473,7 +481,9 @@ impl RepoConfig {
     }
 
     pub fn load(line_root: &Path) -> Result<Self> {
-        let Some(target) = Self::resolve_layr_toml(line_root)? else { return Ok(Self::default()); };
+        let Some(target) = Self::resolve_layr_toml(line_root)? else {
+            return Ok(Self::default());
+        };
         let text = fs::read_to_string(&target)?;
         Self::parse(&text).with_context(|| format!("parse {}", line_root.join("layr.toml").display()))
     }
@@ -491,31 +501,56 @@ impl RepoConfig {
     /// root's `layr.toml`, cached in-process only when the file's stat key is settled and trusted.
     pub fn load_action_cache(project_dir: &Path, cwd: &Path) -> ActionCacheDecl {
         use std::sync::{Mutex, OnceLock};
-        static CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, (layr_objects::fsutil::FileStatKey, ActionCacheDecl)>>> = OnceLock::new();
+        static CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, (layr_objects::fsutil::FileStatKey, ActionCacheDecl)>>> =
+            OnceLock::new();
         #[derive(Deserialize, Default)]
-        struct ActionCacheOnly { #[serde(default)] action_cache: ActionCacheDecl }
+        struct ActionCacheOnly {
+            #[serde(default)]
+            action_cache: ActionCacheDecl,
+        }
         let read_one = |path: &Path| -> ActionCacheDecl {
-            if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) { return ActionCacheDecl::default(); }
-            let Ok(file) = fs::File::open(path) else { return ActionCacheDecl::default(); };
+            if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+                return ActionCacheDecl::default();
+            }
+            let Ok(file) = fs::File::open(path) else {
+                return ActionCacheDecl::default();
+            };
             let now = crate::now_unix();
             let stat = file.metadata().ok().map(|m| layr_objects::fsutil::FileStatKey::of(&m));
             let trusted = stat.as_ref().is_some_and(|s| s.trusted(&file, now));
             let map = CACHE.get_or_init(Default::default);
-            if trusted && let Some(s) = &stat && let Some((k, v)) = map.lock().unwrap().get(path) && k == s {
+            if trusted
+                && let Some(s) = &stat
+                && let Some((k, v)) = map.lock().unwrap().get(path)
+                && k == s
+            {
                 return v.clone();
             }
-            let val = fs::read_to_string(path).ok()
+            let val = fs::read_to_string(path)
+                .ok()
                 .and_then(|s| toml::from_str::<ActionCacheOnly>(&s).ok())
                 .map(|c| c.action_cache)
                 .unwrap_or_default();
-            if trusted && let Some(s) = stat { map.lock().unwrap().insert(path.to_path_buf(), (s, val.clone())); }
+            if trusted && let Some(s) = stat {
+                map.lock().unwrap().insert(path.to_path_buf(), (s, val.clone()));
+            }
             val
         };
         let mut out = ActionCacheDecl::default();
         let merge = |dst: &mut ActionCacheDecl, src: ActionCacheDecl| {
-            for p in src.clang_plugins { if !p.is_empty() && !dst.clang_plugins.contains(&p) { dst.clang_plugins.push(p); } }
-            for f in src.allow_flags { if !f.is_empty() && !dst.allow_flags.contains(&f) { dst.allow_flags.push(f); } }
-            if dst.max_mb.is_none() { dst.max_mb = src.max_mb; }
+            for p in src.clang_plugins {
+                if !p.is_empty() && !dst.clang_plugins.contains(&p) {
+                    dst.clang_plugins.push(p);
+                }
+            }
+            for f in src.allow_flags {
+                if !f.is_empty() && !dst.allow_flags.contains(&f) {
+                    dst.allow_flags.push(f);
+                }
+            }
+            if dst.max_mb.is_none() {
+                dst.max_mb = src.max_mb;
+            }
         };
         merge(&mut out, read_one(&project_dir.join("layr.toml")));
         if let Some(line_root) = cwd.ancestors().find(|d| d.join(".git").exists()) {
@@ -548,7 +583,9 @@ impl RepoConfig {
 /// reports it, with empty values left out. Uses a pure-Rust fast path and falls back to `git`
 /// on `[include]`/`[includeIf]`, non-UTF-8 files, or backslash escapes.
 fn git_global_identity() -> BTreeMap<String, String> {
-    if let Some(fast) = try_git_global_identity_fast() { return fast; }
+    if let Some(fast) = try_git_global_identity_fast() {
+        return fast;
+    }
     let out = std::process::Command::new("git")
         .args(["config", "--global", "-z", "--get-regexp", r"^user\.(name|email)$"])
         .stdin(std::process::Stdio::null())
@@ -562,32 +599,53 @@ fn git_global_identity() -> BTreeMap<String, String> {
     // `-z` prints `<key>\n<value>\0` per entry, in file order: a later entry wins.
     for entry in out.stdout.split(|&b| b == 0) {
         let entry = String::from_utf8_lossy(entry);
-        if entry.is_empty() { continue; }
+        if entry.is_empty() {
+            continue;
+        }
         // A key set without `=` has no newline and no value.
         let (key, value) = entry.split_once('\n').unwrap_or((&entry, ""));
         let value = value.trim();
-        if value.is_empty() { found.remove(key); } else { found.insert(key.to_owned(), value.to_owned()); }
+        if value.is_empty() {
+            found.remove(key);
+        } else {
+            found.insert(key.to_owned(), value.to_owned());
+        }
     }
     found
 }
 
 fn try_git_global_identity_fast() -> Option<BTreeMap<String, String>> {
-    let Some(path) = crate::git_remotes::git_global_config_file() else { return Some(BTreeMap::new()); };
+    let Some(path) = crate::git_remotes::git_global_config_file() else {
+        return Some(BTreeMap::new());
+    };
     let mut found = BTreeMap::new();
     let Some(raw) = layr_objects::fsutil::opt_io(fs::read_to_string(&path)).ok()? else { return Some(found) };
     let ok = crate::git_remotes::scan_simple_git_config(&raw, |sec, k, raw_v| {
-        if sec != "user" || (k != "name" && k != "email") { return true; }
+        if sec != "user" || (k != "name" && k != "email") {
+            return true;
+        }
         let fk = format!("user.{k}");
-        let Some(raw_v) = raw_v else { found.remove(&fk); return true; };
-        let Some(v) = crate::git_remotes::strip_git_cfg_val(raw_v) else { return false; };
-        if v.is_empty() { found.remove(&fk); } else { found.insert(fk, v); }
+        let Some(raw_v) = raw_v else {
+            found.remove(&fk);
+            return true;
+        };
+        let Some(v) = crate::git_remotes::strip_git_cfg_val(raw_v) else {
+            return false;
+        };
+        if v.is_empty() {
+            found.remove(&fk);
+        } else {
+            found.insert(fk, v);
+        }
         true
     });
     ok.then_some(found)
 }
 
 fn hostname_fallback() -> String {
-    if let Ok(h) = std::env::var("HOSTNAME") && !h.trim().is_empty() {
+    if let Ok(h) = std::env::var("HOSTNAME")
+        && !h.trim().is_empty()
+    {
         return h;
     }
     #[cfg(unix)]

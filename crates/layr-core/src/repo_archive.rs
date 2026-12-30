@@ -15,10 +15,10 @@
 //! `.git` (and stays incomplete if neither does), and `line_restore` accepts either.
 
 use crate::model::*;
-use crate::repo::{same_fs_dev, Repo};
-use anyhow::{anyhow, bail, Context, Result};
+use crate::repo::{Repo, same_fs_dev};
+use anyhow::{Context, Result, anyhow, bail};
 use layr_objects::fsutil::{lstat_opt, opt_io};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -57,7 +57,9 @@ fn value_to_json(v: rusqlite::types::ValueRef<'_>) -> Result<serde_json::Value> 
     Ok(match v {
         ValueRef::Null => serde_json::Value::Null,
         ValueRef::Integer(i) => serde_json::Value::from(i),
-        ValueRef::Real(f) => serde_json::Number::from_f64(f).map(serde_json::Value::Number).context("non-finite REAL in lines row")?,
+        ValueRef::Real(f) => {
+            serde_json::Number::from_f64(f).map(serde_json::Value::Number).context("non-finite REAL in lines row")?
+        }
         ValueRef::Text(t) => serde_json::Value::String(std::str::from_utf8(t).context("non-UTF-8 TEXT in lines row")?.to_owned()),
         ValueRef::Blob(_) => bail!("BLOB column in lines row is not supported by archive"),
     })
@@ -117,13 +119,20 @@ fn mount_points() -> Result<Vec<PathBuf>> {
         // SAFETY: getfsstat fills at most `bufsize` bytes of plain statfs records.
         unsafe {
             let n = libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT);
-            if n < 0 { bail!("cannot read the mount table: {}", std::io::Error::last_os_error()); }
+            if n < 0 {
+                bail!("cannot read the mount table: {}", std::io::Error::last_os_error());
+            }
             let mut buf: Vec<libc::statfs> = vec![std::mem::zeroed(); n as usize + 16];
             let bytes = (buf.len() * std::mem::size_of::<libc::statfs>()) as libc::c_int;
             let n = libc::getfsstat(buf.as_mut_ptr(), bytes, libc::MNT_NOWAIT);
-            if n < 0 { bail!("cannot read the mount table: {}", std::io::Error::last_os_error()); }
+            if n < 0 {
+                bail!("cannot read the mount table: {}", std::io::Error::last_os_error());
+            }
             buf.truncate(n as usize);
-            Ok(buf.iter().map(|s| PathBuf::from(std::ffi::OsStr::from_bytes(CStr::from_ptr(s.f_mntonname.as_ptr()).to_bytes()))).collect())
+            Ok(buf
+                .iter()
+                .map(|s| PathBuf::from(std::ffi::OsStr::from_bytes(CStr::from_ptr(s.f_mntonname.as_ptr()).to_bytes())))
+                .collect())
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -151,28 +160,42 @@ impl Repo {
         let mut rows = stmt.query(params![name])?;
         let Some(r) = rows.next()? else { return Ok(None) };
         let mut map = Row::new();
-        for (i, c) in cols.iter().enumerate() { map.insert(c.clone(), value_to_json(r.get_ref(i)?)?); }
+        for (i, c) in cols.iter().enumerate() {
+            map.insert(c.clone(), value_to_json(r.get_ref(i)?)?);
+        }
         Ok(Some(map))
     }
 
     /// Decode an archived row. Fails closed on any missing or mistyped column, because GC roots
     /// come from it: empty heads would let GC sweep the line's commits.
-    fn decode_archived(project_dir: &Path, (name, row_json, archive_rel, archived_at, last_activity, dirty_paths): ArchivedRow) -> Result<ArchivedLine> {
+    fn decode_archived(
+        project_dir: &Path,
+        (name, row_json, archive_rel, archived_at, last_activity, dirty_paths): ArchivedRow,
+    ) -> Result<ArchivedLine> {
         (|| -> Result<ArchivedLine> {
             let row: Row = serde_json::from_str(&row_json).context("row_json is not a JSON object")?;
             Self::validate_line_name(&name)?;
-            if req_str(&row, "name")? != name { bail!("row name does not match"); }
-            let layer_heads: BTreeMap<String, String> = serde_json::from_str(&req_str(&row, "layer_heads_json")?).context("layer_heads_json")?;
+            if req_str(&row, "name")? != name {
+                bail!("row name does not match");
+            }
+            let layer_heads: BTreeMap<String, String> =
+                serde_json::from_str(&req_str(&row, "layer_heads_json")?).context("layer_heads_json")?;
             let pending_heads: Option<BTreeMap<String, String>> = opt_str(&row, "pending_from_heads_json")?
-                .map(|s| serde_json::from_str(&s).context("pending_from_heads_json")).transpose()?;
+                .map(|s| serde_json::from_str(&s).context("pending_from_heads_json"))
+                .transpose()?;
             let dirty: Vec<String> = serde_json::from_str(&req_str(&row, "dirty_paths_json")?).context("dirty_paths_json")?;
             let storage_id = opt_str(&row, "storage_id")?;
-            if storage_id.as_deref().is_some_and(|s| !single_component(s)) { bail!("storage_id is not one path component"); }
+            if storage_id.as_deref().is_some_and(|s| !single_component(s)) {
+                bail!("storage_id is not one path component");
+            }
             let rel = Path::new(&archive_rel);
             let mut comps = rel.components();
             let ok_rel = comps.next() == Some(Component::Normal(ARCHIVE_DIR.as_ref()))
-                && matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none();
-            if !ok_rel { bail!("archive_dir '{archive_rel}' is not {ARCHIVE_DIR}/<one folder>"); }
+                && matches!(comps.next(), Some(Component::Normal(_)))
+                && comps.next().is_none();
+            if !ok_rel {
+                bail!("archive_dir '{archive_rel}' is not {ARCHIVE_DIR}/<one folder>");
+            }
             let archive_dir = project_dir.join(rel);
             // The activity fields are internal and skipped by LineRecord's JSON decoder.
             let at = match row.get("write_activity_at") {
@@ -180,15 +203,33 @@ impl Repo {
                 _ => Some(req_int(&row, "write_activity_at")?),
             };
             let record = LineRecord {
-                name: name.clone(), path: archive_dir.to_string_lossy().into_owned(), layer_heads,
-                mount_kind: req_str(&row, "mount_kind")?, change_id: req_str(&row, "change_id")?,
-                created_at: req_int(&row, "created_at")?, active_epoch: req_int(&row, "active_epoch")?.max(0) as u64,
-                attached_ref: opt_str(&row, "attached_ref")?, is_attached: false, storage_id,
-                dirty_paths: dirty, unlanded_paths: Vec::new(), pending_workspace_op: pending_heads.is_some(),
-                write_activity: WriteActivity::from_db(at), write_activity_gen: req_int(&row, "write_activity_gen")?,
+                name: name.clone(),
+                path: archive_dir.to_string_lossy().into_owned(),
+                layer_heads,
+                mount_kind: req_str(&row, "mount_kind")?,
+                change_id: req_str(&row, "change_id")?,
+                created_at: req_int(&row, "created_at")?,
+                active_epoch: req_int(&row, "active_epoch")?.max(0) as u64,
+                attached_ref: opt_str(&row, "attached_ref")?,
+                is_attached: false,
+                storage_id,
+                dirty_paths: dirty,
+                unlanded_paths: Vec::new(),
+                pending_workspace_op: pending_heads.is_some(),
+                write_activity: WriteActivity::from_db(at),
+                write_activity_gen: req_int(&row, "write_activity_gen")?,
             };
-            Ok(ArchivedLine { name: name.clone(), record, pending_heads, archive_dir, archived_at, last_activity, dirty_paths: dirty_paths.max(0) as usize })
-        })().with_context(|| format!("corrupt archived row for line '{name}'"))
+            Ok(ArchivedLine {
+                name: name.clone(),
+                record,
+                pending_heads,
+                archive_dir,
+                archived_at,
+                last_activity,
+                dirty_paths: dirty_paths.max(0) as usize,
+            })
+        })()
+        .with_context(|| format!("corrupt archived row for line '{name}'"))
     }
 
     const ARCHIVED_COLS: &'static str = "name, row_json, archive_dir, archived_at, last_activity, dirty_paths";
@@ -205,7 +246,11 @@ impl Repo {
     }
 
     pub fn get_archived_line(&self, name: &str) -> Result<Option<ArchivedLine>> {
-        let row = self.db.query_opt(&format!("SELECT {} FROM archived_lines WHERE name = ?1", Self::ARCHIVED_COLS), params![name], |r| r.try_into())?;
+        let row = self.db.query_opt(
+            &format!("SELECT {} FROM archived_lines WHERE name = ?1", Self::ARCHIVED_COLS),
+            params![name],
+            |r| r.try_into(),
+        )?;
         row.map(|row| Self::decode_archived(&self.project_dir, row)).transpose()
     }
 
@@ -236,9 +281,13 @@ impl Repo {
     /// True when an older macOS client left an FSKit view of this line (an upper folder under
     /// `vfs-state/` or an entry in `layrfs2-project.json`). Fails on an unreadable manifest.
     pub fn has_legacy_fskit_view(&self, line: &LineRecord) -> Result<bool> {
-        if self.project_dir.join("vfs-state").join(line.storage_key()).try_exists()? { return Ok(true); }
+        if self.project_dir.join("vfs-state").join(line.storage_key()).try_exists()? {
+            return Ok(true);
+        }
         let path = self.project_dir.join("layrfs2-project.json");
-        if !path.try_exists()? { return Ok(false); }
+        if !path.try_exists()? {
+            return Ok(false);
+        }
         let manifest: serde_json::Value = serde_json::from_slice(&fs::read(&path)?).context("invalid FSKit manifest")?;
         let lines = manifest["lines"].as_array().context("invalid FSKit manifest")?;
         Ok(lines.iter().any(|entry| entry["name"] == line.name))
@@ -264,11 +313,21 @@ impl Repo {
 
     /// Checks that need only the row.
     fn archive_row_blocker(line: &LineRecord, current_line: Option<&str>) -> Result<()> {
-        if line.name == crate::layer::MAIN_LAYER { bail!("'main' is never archived"); }
-        if current_line == Some(line.name.as_str()) { bail!("it is the current line"); }
-        if line.mount_kind != "native" { bail!("mount kind '{}' is not supported (native lines only)", line.mount_kind); }
-        if line.is_attached { bail!("attached folder {} is not managed by Layr", line.path); }
-        if line.storage_id.as_deref().is_some_and(|s| !single_component(s)) { bail!("storage id is not one path component"); }
+        if line.name == crate::layer::MAIN_LAYER {
+            bail!("'main' is never archived");
+        }
+        if current_line == Some(line.name.as_str()) {
+            bail!("it is the current line");
+        }
+        if line.mount_kind != "native" {
+            bail!("mount kind '{}' is not supported (native lines only)", line.mount_kind);
+        }
+        if line.is_attached {
+            bail!("attached folder {} is not managed by Layr", line.path);
+        }
+        if line.storage_id.as_deref().is_some_and(|s| !single_component(s)) {
+            bail!("storage id is not one path component");
+        }
         Ok(())
     }
 
@@ -279,15 +338,30 @@ impl Repo {
 
     /// Live checks on the workspace: folder shape, pending update, legacy FSKit view, linked
     /// worktrees, mounts and processes (including this one). Fails closed on anything uncertain.
-    fn archive_live_blocker(&self, line: &LineRecord, managed: &Path, held: Option<&[crate::proc_paths::HeldPath]>) -> Result<()> {
+    fn archive_live_blocker(
+        &self,
+        line: &LineRecord,
+        managed: &Path,
+        held: Option<&[crate::proc_paths::HeldPath]>,
+    ) -> Result<()> {
         let meta = fs::symlink_metadata(managed).with_context(|| format!("workspace {} is missing", managed.display()))?;
-        if meta.file_type().is_symlink() || !meta.is_dir() { bail!("workspace {} is not a plain folder", managed.display()); }
-        if self.read_pending_workspace_json(&line.name)?.is_some() { bail!("an interrupted workspace update is pending; run `layr status` in it first"); }
-        if self.has_legacy_fskit_view(line)? { bail!("it has a legacy FSKit view"); }
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            bail!("workspace {} is not a plain folder", managed.display());
+        }
+        if self.read_pending_workspace_json(&line.name)?.is_some() {
+            bail!("an interrupted workspace update is pending; run `layr status` in it first");
+        }
+        if self.has_legacy_fskit_view(line)? {
+            bail!("it has a legacy FSKit view");
+        }
         self.own_git_mirror_on_parent_fs(line, managed)?;
-        if let Some(m) = mount_points()?.into_iter().find(|m| m.starts_with(managed)) { bail!("a file system is mounted at {}", m.display()); }
+        if let Some(m) = mount_points()?.into_iter().find(|m| m.starts_with(managed)) {
+            bail!("a file system is mounted at {}", m.display());
+        }
         let cwd = std::env::current_dir().context("cannot read the current folder")?;
-        if fs::canonicalize(&cwd).unwrap_or(cwd).starts_with(managed) { bail!("this command runs inside it"); }
+        if fs::canonicalize(&cwd).unwrap_or(cwd).starts_with(managed) {
+            bail!("this command runs inside it");
+        }
         let held = held.context("cannot list processes that use the workspace on this platform")?;
         if let Some(h) = crate::proc_paths::first_held_under(held, managed) {
             bail!("process {} uses it ({} {})", h.pid, h.kind, h.path.display());
@@ -300,27 +374,38 @@ impl Repo {
     fn own_git_mirror_on_parent_fs(&self, line: &LineRecord, dir: &Path) -> Result<()> {
         let dg = self.checked_git_dir(line, dir)?;
         let gm = fs::symlink_metadata(&dg).with_context(|| format!("{} is missing", dg.display()))?;
-        if gm.file_type().is_symlink() || !gm.is_dir() { bail!("{} is not a plain Layr Git mirror", dg.display()); }
+        if gm.file_type().is_symlink() || !gm.is_dir() {
+            bail!("{} is not a plain Layr Git mirror", dg.display());
+        }
         let head = dg.join("HEAD");
-        if !fs::symlink_metadata(&head).is_ok_and(|m| m.is_file()) { bail!("{} is not a plain file", head.display()); }
+        if !fs::symlink_metadata(&head).is_ok_and(|m| m.is_file()) {
+            bail!("{} is not a plain file", head.display());
+        }
         let root = dir.canonicalize()?;
         let entries = fs::read_dir(self.common_git().join("worktrees"))?;
         crate::git_store::visit_worktrees(entries, Some(&dg), |other| {
             let back = other.join("gitdir");
-            if !back.symlink_metadata()?.is_file() { bail!("invalid linked worktree {}", back.display()); }
+            if !back.symlink_metadata()?.is_file() {
+                bail!("invalid linked worktree {}", back.display());
+            }
             let location = other.join(fs::read_to_string(back)?.trim());
             // An offline checkout can lack even the parent of .git. Resolve its nearest existing ancestor.
             let mut inside = location.starts_with(dir) || location.starts_with(&root);
             if !inside {
                 for path in location.ancestors() {
                     match path.canonicalize() {
-                        Ok(p) => { inside = p.starts_with(&root); break; }
+                        Ok(p) => {
+                            inside = p.starts_with(&root);
+                            break;
+                        }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                         Err(e) => return Err(e.into()),
                     }
                 }
             }
-            if inside { bail!("it has linked Git worktrees in {}", other.display()); }
+            if inside {
+                bail!("it has linked Git worktrees in {}", other.display());
+            }
             Ok(())
         })?;
         let linked = dg.join("worktrees");
@@ -328,7 +413,9 @@ impl Repo {
             bail!("it has linked Git worktrees in {}", linked.display());
         }
         let parent = dir.parent().context("bad workspace path")?;
-        if !same_fs_dev(parent, dir) { bail!("workspace {} is a mount point", dir.display()); }
+        if !same_fs_dev(parent, dir) {
+            bail!("workspace {} is a mount point", dir.display());
+        }
         Ok(())
     }
 
@@ -339,16 +426,21 @@ impl Repo {
         let held = crate::proc_paths::held_paths();
         let mut out = Vec::new();
         for line in self.list_lines()? {
-            if line.name == crate::layer::MAIN_LAYER || line.mount_kind != "native" || line.is_attached { continue; }
+            if line.name == crate::layer::MAIN_LAYER || line.mount_kind != "native" || line.is_attached {
+                continue;
+            }
             let (last_activity, dirty_paths, mut blocked) = match self.line_last_activity(&line) {
                 Ok(a) if a.uncertain => (a.at, a.dirty, Some("write times cannot be trusted".to_owned())),
                 Ok(a) => (a.at, a.dirty, None),
                 Err(e) => (line.created_at, 0, Some(format!("cannot read workspace: {e:#}"))),
             };
-            if blocked.is_none() && last_activity > cutoff { continue; }
-            if blocked.is_none() && let Err(e) = Self::archive_row_blocker(&line, current_line)
-                .and_then(|()| self.managed_line_dir(&line.name))
-                .and_then(|m| self.archive_live_blocker(&line, &m, held.as_deref()))
+            if blocked.is_none() && last_activity > cutoff {
+                continue;
+            }
+            if blocked.is_none()
+                && let Err(e) = Self::archive_row_blocker(&line, current_line)
+                    .and_then(|()| self.managed_line_dir(&line.name))
+                    .and_then(|m| self.archive_live_blocker(&line, &m, held.as_deref()))
             {
                 blocked = Some(format!("{e:#}"));
             }
@@ -379,16 +471,25 @@ impl Repo {
         // Only the inactivity policy depends on age. An explicit archive by name moves whatever
         // the line holds, so untrusted write times do not block it.
         if let Some(cut) = max_activity {
-            if activity.uncertain { bail!("write times of its changed files cannot be trusted"); }
-            if activity.at > cut { bail!("it became active after the plan was made"); }
+            if activity.uncertain {
+                bail!("write times of its changed files cannot be trusted");
+            }
+            if activity.at > cut {
+                bail!("it became active after the plan was made");
+            }
         }
         self.archive_live_blocker(&line, &managed, crate::proc_paths::held_paths().as_deref())?;
         fs::create_dir_all(self.project_dir.join(ARCHIVE_DIR))?;
         let archive_root = self.validated_project_subdir(ARCHIVE_DIR).context("archive folder is not a plain project folder")?;
-        let leaf = match &line.storage_id { Some(sid) => sid.clone(), None => format!("{name}{}", Self::new_line_storage_id()) };
+        let leaf = match &line.storage_id {
+            Some(sid) => sid.clone(),
+            None => format!("{name}{}", Self::new_line_storage_id()),
+        };
         let archive_rel = Path::new(ARCHIVE_DIR).join(&leaf);
         let target = archive_root.join(&leaf);
-        if fs::symlink_metadata(&target).is_ok() { bail!("{} already exists", target.display()); }
+        if fs::symlink_metadata(&target).is_ok() {
+            bail!("{} already exists", target.display());
+        }
         let archived_at = now_unix();
         // GC marks under the exclusive barrier: it sees the line either active in lines/ or archived in archive/.
         let moves = self.lock_archive_moves()?;
@@ -410,11 +511,15 @@ impl Repo {
             // Put the row back: the folder never moved.
             let undo = self.db.write(|tx| Self::reinsert_archived_row_tx(tx, name, None));
             let e = anyhow!(e).context(format!("move {} to {}", managed.display(), target.display()));
-            return Err(match undo { Ok(()) => e, Err(u) => e.context(format!("also failed to restore the line row: {u:#}")) });
+            return Err(match undo {
+                Ok(()) => e,
+                Err(u) => e.context(format!("also failed to restore the line row: {u:#}")),
+            });
         }
         if let Err(e) = self.relink_worktree(&line, &target) {
             fs::rename(&target, &managed).with_context(|| format!("{e:#}; also failed to move {} back", target.display()))?;
-            self.db.write(|tx| Self::reinsert_archived_row_tx(tx, name, None))
+            self.db
+                .write(|tx| Self::reinsert_archived_row_tx(tx, name, None))
                 .with_context(|| format!("{e:#}; also failed to restore line {name}"))?;
             self.relink_worktree(&line, &managed).with_context(|| format!("{e:#}; also failed to restore Git link"))?;
             return Err(e);
@@ -427,10 +532,14 @@ impl Repo {
     /// Move the archived row back to `lines`. `path` replaces the stored path (restore writes the
     /// current managed path, so a moved `LAYR_HOME` does not turn the line into an attached one).
     fn reinsert_archived_row_tx(tx: &rusqlite::Connection, name: &str, path: Option<&str>) -> Result<()> {
-        let row_json: String = tx.query_row("SELECT row_json FROM archived_lines WHERE name = ?1", params![name], |r| r.get(0))
-            .optional()?.ok_or_else(|| anyhow!("line '{name}' is not archived"))?;
+        let row_json: String = tx
+            .query_row("SELECT row_json FROM archived_lines WHERE name = ?1", params![name], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| anyhow!("line '{name}' is not archived"))?;
         let mut row: Row = serde_json::from_str(&row_json)?;
-        if req_str(&row, "name")? != name { bail!("archived row of '{name}' names another line"); }
+        if req_str(&row, "name")? != name {
+            bail!("archived row of '{name}' names another line");
+        }
         if let Some(p) = path {
             // Files may have changed while parked. Invalidate pre-archive scans as well.
             let next = req_int(&row, "write_activity_gen")?.checked_add(1).context("write activity generation overflow")?;
@@ -439,9 +548,13 @@ impl Repo {
             row.insert("path".into(), p.into());
             row.insert("is_attached".into(), 0.into());
         }
-        let live_cols: std::collections::HashSet<String> = tx.prepare("SELECT name FROM pragma_table_info('lines')")?
-            .query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<_>>()?;
-        if let Some(c) = row.keys().find(|c| !live_cols.contains(*c)) { bail!("archived row has column '{c}' that table lines no longer has"); }
+        let live_cols: std::collections::HashSet<String> = tx
+            .prepare("SELECT name FROM pragma_table_info('lines')")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if let Some(c) = row.keys().find(|c| !live_cols.contains(*c)) {
+            bail!("archived row has column '{c}' that table lines no longer has");
+        }
         let cols: Vec<&String> = row.keys().collect();
         let sql = format!(
             "INSERT INTO lines({}) VALUES({})",
@@ -463,7 +576,9 @@ impl Repo {
             Ok(Some(_)) => anyhow!("line '{name}' is not archived"),
             _ => anyhow!("archived line '{name}' not found"),
         })?;
-        if self.get_line(name)?.is_some() { bail!("an active line '{name}' already exists"); }
+        if self.get_line(name)?.is_some() {
+            bail!("an active line '{name}' already exists");
+        }
         fs::create_dir_all(self.project_dir.join("lines"))?;
         let managed = self.managed_line_dir(name)?;
         let leaf = a.archive_dir.file_name().context("bad archive folder")?;
@@ -487,20 +602,28 @@ impl Repo {
         let barrier = self.pool.lock_gc_shared()?;
         let moved = match (src, in_archive, in_lines) {
             (Some(src), true, false) => {
-                self.own_git_mirror_on_parent_fs(&a.record, &src).with_context(|| format!("{} is not the archived workspace", src.display()))?;
+                self.own_git_mirror_on_parent_fs(&a.record, &src)
+                    .with_context(|| format!("{} is not the archived workspace", src.display()))?;
                 fs::rename(&src, &managed).with_context(|| format!("move {} back to {}", src.display(), managed.display()))?;
                 Some(src)
             }
             // A crash after the DB update left the folder in place.
             (_, false, true) => {
-                self.own_git_mirror_on_parent_fs(&a.record, &managed).with_context(|| format!("{} is not the archived workspace", managed.display()))?;
+                self.own_git_mirror_on_parent_fs(&a.record, &managed)
+                    .with_context(|| format!("{} is not the archived workspace", managed.display()))?;
                 None
             }
             (_, true, true) => bail!("both {} and {} exist; move one away first", a.archive_dir.display(), managed.display()),
             _ => bail!("workspace of archived line '{name}' is missing ({})", a.archive_dir.display()),
         };
-        if let Err(e) = self.relink_worktree(&a.record, &managed).and_then(|_| self.db.write(|tx| Self::reinsert_archived_row_tx(tx, name, Some(&stored_path)))) {
-            if let Some(src) = moved && let Err(m) = fs::rename(&managed, &src).map_err(anyhow::Error::from).and_then(|_| self.relink_worktree(&a.record, &src)) {
+        if let Err(e) = self
+            .relink_worktree(&a.record, &managed)
+            .and_then(|_| self.db.write(|tx| Self::reinsert_archived_row_tx(tx, name, Some(&stored_path))))
+        {
+            if let Some(src) = moved
+                && let Err(m) =
+                    fs::rename(&managed, &src).map_err(anyhow::Error::from).and_then(|_| self.relink_worktree(&a.record, &src))
+            {
                 return Err(e.context(format!("also failed to move {} back to {}: {m}", managed.display(), src.display())));
             }
             return Err(e);
@@ -508,7 +631,9 @@ impl Repo {
         drop(barrier);
         drop(moves);
         let line = self.get_line(name)?.context("restored row vanished")?;
-        if !self.sync_git_alternates_if_stale() { eprintln!("warning: restored line '{name}', but its Git alternates could not be refreshed"); }
+        if !self.sync_git_alternates_if_stale() {
+            eprintln!("warning: restored line '{name}', but its Git alternates could not be refreshed");
+        }
         self.sync_line_cache_excludes(&line);
         Ok(line)
     }

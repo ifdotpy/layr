@@ -6,21 +6,56 @@ use std::process::Command;
 // The flags of one Blink compile that are not -I, -D or -W, in GN order.
 // Paths are relative to an out-dir two levels below the checkout.
 const CHROMIUM_FLAGS: &[&str] = &[
-    "-fno-delete-null-pointer-checks", "-fno-strict-overflow", "-fno-ident", "-fno-math-errno",
-    "-fno-strict-aliasing", "-fstack-protector", "-fdiagnostics-show-inlining-chain",
-    "-fcolor-diagnostics", "-fmerge-all-constants", "-fcrash-diagnostics-dir=../../tools/clang/crashreports",
-    "-fno-lifetime-dse", "-mllvm", "-instcombine-lower-dbg-declare=0", "-mllvm",
-    "-split-threshold-for-reg-with-hint=0", "-ffp-contract=off", "-fcomplete-member-pointers",
-    "--target=arm64-apple-macos", "-mno-outline", "-no-canonical-prefixes", "-ffile-compilation-dir=.",
+    "-fno-delete-null-pointer-checks",
+    "-fno-strict-overflow",
+    "-fno-ident",
+    "-fno-math-errno",
+    "-fno-strict-aliasing",
+    "-fstack-protector",
+    "-fdiagnostics-show-inlining-chain",
+    "-fcolor-diagnostics",
+    "-fmerge-all-constants",
+    "-fcrash-diagnostics-dir=../../tools/clang/crashreports",
+    "-fno-lifetime-dse",
+    "-mllvm",
+    "-instcombine-lower-dbg-declare=0",
+    "-mllvm",
+    "-split-threshold-for-reg-with-hint=0",
+    "-ffp-contract=off",
+    "-fcomplete-member-pointers",
+    "--target=arm64-apple-macos",
+    "-mno-outline",
+    "-no-canonical-prefixes",
+    "-ffile-compilation-dir=.",
     "--warning-suppression-mappings=../../build/config/warning_suppression.txt",
-    "-fno-omit-frame-pointer", "-ftrivial-auto-var-init=pattern", "-mmacos-version-min=13.0",
-    "-fsanitize=array-bounds", "-fsanitize=return", "-fsanitize-trap=array-bounds", "-fsanitize-trap=return",
-    "-fsanitize-ignore-for-ubsan-feature=array-bounds", "-fsanitize-ignore-for-ubsan-feature=return",
-    "-fvisibility=hidden", "-O2", "-g0", "-std=c++23", "-fno-exceptions", "-fno-rtti", "-nostdinc++",
-    "-isystem../../third_party/libc++/src/include", "-fvisibility-inlines-hidden",
+    "-fno-omit-frame-pointer",
+    "-ftrivial-auto-var-init=pattern",
+    "-mmacos-version-min=13.0",
+    "-fsanitize=array-bounds",
+    "-fsanitize=return",
+    "-fsanitize-trap=array-bounds",
+    "-fsanitize-trap=return",
+    "-fsanitize-ignore-for-ubsan-feature=array-bounds",
+    "-fsanitize-ignore-for-ubsan-feature=return",
+    "-fvisibility=hidden",
+    "-O2",
+    "-g0",
+    "-std=c++23",
+    "-fno-exceptions",
+    "-fno-rtti",
+    "-nostdinc++",
+    "-isystem../../third_party/libc++/src/include",
+    "-fvisibility-inlines-hidden",
     "-fmodule-name=//third_party/blink/renderer/core:core_hot_Private",
-    "-Wall", "-Wno-unused-variable", "-Wexit-time-destructors", "-Wno-#warnings", "-Werror=return-type",
-    "-Xclang", "-sys-header-deps", "-I../..", "-DNDEBUG",
+    "-Wall",
+    "-Wno-unused-variable",
+    "-Wexit-time-destructors",
+    "-Wno-#warnings",
+    "-Werror=return-type",
+    "-Xclang",
+    "-sys-header-deps",
+    "-I../..",
+    "-DNDEBUG",
 ];
 // Flags whose value is the next argument.
 const PAIRS: &[&str] = &["-mllvm", "-Xclang"];
@@ -103,7 +138,9 @@ fn without(flags: &[&str], index: usize) -> Vec<String> {
 fn stub_compiler(dir: &Path) -> String {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join("clang++");
-    fs::write(&path, r#"#!/bin/sh
+    fs::write(
+        &path,
+        r#"#!/bin/sh
 mode=; out=; mf=; src=; supp=; tgt=; prev=; md=
 for a in "$@"; do
   case "$prev" in
@@ -131,7 +168,9 @@ case "$mode" in
   C) { echo OBJ; cat "$src" "$(dirname "$src")/a.h"; if [ -n "$supp" ]; then cat "$supp"; fi; } > "$out" ;;
   *) exit 1 ;;
 esac
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     path.display().to_string()
 }
@@ -292,13 +331,28 @@ fn chromium_command_hits_and_keys_the_suppression_file_contents() {
 // System Clang: every flag of the list that it accepts, plus a real SDK on macOS.
 fn real_flags(sdk: &mut String) -> Vec<&str> {
     let mut flags = vec![
-        "-fno-delete-null-pointer-checks", "-fno-strict-overflow", "-fno-ident", "-fstack-protector",
-        "-fmerge-all-constants", "-fcrash-diagnostics-dir=../../crashreports", "-ffp-contract=off",
-        "-fcomplete-member-pointers", "-no-canonical-prefixes", "-ftrivial-auto-var-init=pattern",
-        "-fsanitize=array-bounds", "-fsanitize=return", "-fsanitize-trap=array-bounds", "-fsanitize-trap=return",
-        "-fmodule-name=//src:a", "-ffile-compilation-dir=.", "-Wno-unused-variable", "-Wexit-time-destructors",
+        "-fno-delete-null-pointer-checks",
+        "-fno-strict-overflow",
+        "-fno-ident",
+        "-fstack-protector",
+        "-fmerge-all-constants",
+        "-fcrash-diagnostics-dir=../../crashreports",
+        "-ffp-contract=off",
+        "-fcomplete-member-pointers",
+        "-no-canonical-prefixes",
+        "-ftrivial-auto-var-init=pattern",
+        "-fsanitize=array-bounds",
+        "-fsanitize=return",
+        "-fsanitize-trap=array-bounds",
+        "-fsanitize-trap=return",
+        "-fmodule-name=//src:a",
+        "-ffile-compilation-dir=.",
+        "-Wno-unused-variable",
+        "-Wexit-time-destructors",
         // Full debug info: with -ffile-compilation-dir=. the object must not hold the out-dir.
-        "-O2", "-g", "-I../../src",
+        "-O2",
+        "-g",
+        "-I../../src",
     ];
     if cfg!(target_os = "macos")
         && let Ok(out) = Command::new("xcrun").arg("--show-sdk-path").output()
@@ -342,7 +396,11 @@ fn sysroot_and_isystem_header_edits_miss() {
     fs::create_dir_all(root.join("sys")).unwrap();
     fs::write(root.join("sdk/usr/include/sdk_value.h"), "#define SDK_VALUE 1\n").unwrap();
     fs::write(root.join("sys/sys_value.h"), "#define SYS_VALUE 2\n").unwrap();
-    fs::write(root.join("src/a.c"), "#include <sdk_value.h>\n#include <sys_value.h>\nint value(void) { return SDK_VALUE + SYS_VALUE; }\n").unwrap();
+    fs::write(
+        root.join("src/a.c"),
+        "#include <sdk_value.h>\n#include <sys_value.h>\nint value(void) { return SDK_VALUE + SYS_VALUE; }\n",
+    )
+    .unwrap();
     // Darwin searches <-isysroot>/usr/include. Other targets use --sysroot for that.
     let sysroot: &[&str] = if cfg!(target_os = "macos") { &["-isysroot", "../../sdk"] } else { &["--sysroot=../../sdk"] };
     let mut args = command("clang", &[sysroot, &["-isystem", "../../sys", "-fno-ident", "-Wno-unused-variable"]].concat());
@@ -376,7 +434,8 @@ fn sys_header_deps_depfile_is_cached_and_keyed() {
     let root = &checkout.root;
     fs::create_dir_all(root.join("sys")).unwrap();
     fs::write(root.join("sys/sys_value.h"), "#define SYS_VALUE 2\n").unwrap();
-    fs::write(root.join("src/a.c"), "#include <sys_value.h>\n#include \"a.h\"\nint value(void) { return SYS_VALUE + VALUE; }\n").unwrap();
+    fs::write(root.join("src/a.c"), "#include <sys_value.h>\n#include \"a.h\"\nint value(void) { return SYS_VALUE + VALUE; }\n")
+        .unwrap();
     let c_command = |flags: &[&str]| {
         let mut args = command("clang", &[&["-isystem", "../../sys", "-fno-ident", "-ffile-compilation-dir=."], flags].concat());
         let input = args.iter().position(|a| a == "../../src/a.cc").unwrap();
@@ -421,10 +480,14 @@ fn objc_command(compiler: &str, flags: &[&str]) -> Vec<String> {
 #[test]
 fn objective_c_flags_are_cached_and_keyed() {
     let checkout = Checkout::new("objc");
-    fs::write(checkout.root.join("src/a.m"), r#"#include "a.h"
+    fs::write(
+        checkout.root.join("src/a.m"),
+        r#"#include "a.h"
 __attribute__((objc_root_class)) @interface Box { id item; } - (int)value; @end
 @implementation Box - (int)value { int (^block)(void) = ^{ return VALUE; }; return block(); } @end
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let args = objc_command("clang", OBJC_FLAGS);
     let parsed = checkout.parse(&args).unwrap();
     let mut expected: Vec<String> = OBJC_FLAGS.iter().map(|f| f.to_string()).collect();
@@ -579,9 +642,17 @@ fn chromium_x86_isa_signed_zeros_and_ext_tsp_flags_cache_and_distinguish_keys() 
     let compiler = stub_compiler(&checkout.root);
     let a = checkout.out("A");
     let flags = [
-        "-mllvm", "-enable-ext-tsp-block-placement=1",
+        "-mllvm",
+        "-enable-ext-tsp-block-placement=1",
         "-fno-signed-zeros",
-        "-mmmx", "-msse2", "-msse3", "-mssse3", "-msse4.1", "-msse4.2", "-mavx", "-mavx2",
+        "-mmmx",
+        "-msse2",
+        "-msse3",
+        "-mssse3",
+        "-msse4.1",
+        "-msse4.2",
+        "-mavx",
+        "-mavx2",
     ];
     let args = command(&compiler, &flags);
     assert_eq!(checkout.build(&a, &args), Ok("miss"));
@@ -602,10 +673,7 @@ fn chromium_x86_isa_signed_zeros_and_ext_tsp_flags_cache_and_distinguish_keys() 
     assert_ne!(key(&["-fasynchronous-unwind-tables"]), key(&["-fno-asynchronous-unwind-tables"]));
     assert_ne!(key(&["-msse2"]), key(&["-mavx2"]));
     assert_ne!(key(&["-mavx2"]), key(&["-mno-avx2"]));
-    assert_ne!(
-        key(&["-mllvm", "-enable-ext-tsp-block-placement=1"]),
-        key(&["-mllvm", "-enable-ext-tsp-block-placement=0"]),
-    );
+    assert_ne!(key(&["-mllvm", "-enable-ext-tsp-block-placement=1"]), key(&["-mllvm", "-enable-ext-tsp-block-placement=0"]),);
     assert!(checkout.parse(&command("clang++", &["-mllvm", "-print-after-all"])).is_err());
     assert!(checkout.parse(&command("clang++", &["-mllvm", "-enable-ext-tsp-block-placement=/tmp/x"])).is_err());
     assert!(checkout.parse(&command("clang++", &["-mllvm", "-enable-ext-tsp-block-placement=2"])).is_err());
@@ -655,14 +723,33 @@ fn chromium_linux_crel_and_vectorize_flags_cache_and_distinguish_keys() {
     let compiler = stub_compiler(&checkout.root);
     let a = checkout.out("A");
     let linux_flags = [
-        "--target=x86_64-unknown-linux-gnu", "-m64", "-msse3", "-fPIC",
-        "-fno-delete-null-pointer-checks", "-fno-strict-overflow", "-fno-ident", "-fno-math-errno",
-        "-fno-strict-aliasing", "-fstack-protector", "-funwind-tables", "-fasynchronous-unwind-tables",
-        "-ffunction-sections", "-fdata-sections", "-fno-omit-frame-pointer",
+        "--target=x86_64-unknown-linux-gnu",
+        "-m64",
+        "-msse3",
+        "-fPIC",
+        "-fno-delete-null-pointer-checks",
+        "-fno-strict-overflow",
+        "-fno-ident",
+        "-fno-math-errno",
+        "-fno-strict-aliasing",
+        "-fstack-protector",
+        "-funwind-tables",
+        "-fasynchronous-unwind-tables",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-fno-omit-frame-pointer",
         "-Wa,--crel,--allow-experimental-crel",
-        "-fno-tree-vectorize", "-fno-slp-vectorize", "-fno-vectorize",
-        "-ffile-compilation-dir=.", "-no-canonical-prefixes", "-O2", "-g0", "-Werror", "-std=c++23",
-        "-fno-exceptions", "-fno-rtti",
+        "-fno-tree-vectorize",
+        "-fno-slp-vectorize",
+        "-fno-vectorize",
+        "-ffile-compilation-dir=.",
+        "-no-canonical-prefixes",
+        "-O2",
+        "-g0",
+        "-Werror",
+        "-std=c++23",
+        "-fno-exceptions",
+        "-fno-rtti",
     ];
     let args = command(&compiler, &linux_flags);
     assert_eq!(checkout.build(&a, &args), Ok("miss"));
@@ -681,13 +768,18 @@ fn chromium_linux_crel_and_vectorize_flags_cache_and_distinguish_keys() {
 
     // Unsafe or malformed `-Wa,...` assembler flags must still pass through fail-closed.
     for bad in ["-Wa,", "-Wa,--crel,", "-Wa,--gdwarf-5", "-Wa,--crel,-al=out.lst", "-Wa,-adhln"] {
-        assert_eq!(checkout.parse(&command("clang++", &[bad])).err().as_deref(), Some(format!("unsupported flag {bad}").as_str()), "{bad}");
+        assert_eq!(
+            checkout.parse(&command("clang++", &[bad])).err().as_deref(),
+            Some(format!("unsupported flag {bad}").as_str()),
+            "{bad}"
+        );
     }
 
     if !system_clang() || !cfg!(target_os = "linux") {
         return;
     }
-    fs::write(checkout.root.join("src/a.cc"), "extern int ext_fn(int);\nint crel_sum(int x) { return ext_fn(x) + 1; }\n").unwrap();
+    fs::write(checkout.root.join("src/a.cc"), "extern int ext_fn(int);\nint crel_sum(int x) { return ext_fn(x) + 1; }\n")
+        .unwrap();
     let plain = command("clang++", &["-O2", "-Werror", "-fno-tree-vectorize"]);
     let crel = command("clang++", &["-O2", "-Werror", "-fno-tree-vectorize", "-Wa,--crel,--allow-experimental-crel"]);
     let compile_read = |cmd: &[String], want: &'static str| {
@@ -725,24 +817,36 @@ fn universal_section_addrsig_gcc_toolchain_and_declared_clang_plugins_cache_soun
         "-fno-unique-section-names",
         "-faddrsig",
         "--gcc-toolchain=/opt/sdk/toolchain",
-        "-Xclang", "-add-plugin", "-Xclang", "my-check",
-        "-Xclang", "-plugin-arg-my-check", "-Xclang", "strict-mode",
-        "-Xclang", "-plugin-arg-my-check", "-Xclang", "exclude-dir=../../vendor/",
-        "-Xclang", "-plugin-arg-my-check", "-Xclang", "config=../../build/config/plugin_cfg.yaml",
-        "-Xclang", "-add-plugin", "-Xclang", "path-audit",
-        "-Xclang", "-plugin-arg-path-audit", "-Xclang", "../../build/config/rules.txt",
+        "-Xclang",
+        "-add-plugin",
+        "-Xclang",
+        "my-check",
+        "-Xclang",
+        "-plugin-arg-my-check",
+        "-Xclang",
+        "strict-mode",
+        "-Xclang",
+        "-plugin-arg-my-check",
+        "-Xclang",
+        "exclude-dir=../../vendor/",
+        "-Xclang",
+        "-plugin-arg-my-check",
+        "-Xclang",
+        "config=../../build/config/plugin_cfg.yaml",
+        "-Xclang",
+        "-add-plugin",
+        "-Xclang",
+        "path-audit",
+        "-Xclang",
+        "-plugin-arg-path-audit",
+        "-Xclang",
+        "../../build/config/rules.txt",
     ];
     assert!(checkout.parse(&command("clang++", &plugin_flags)).is_err());
 
     // Declare plugins generically via layr.toml: tracked line config + project-local config both work.
-    fs::write(
-        checkout.root.join("layr.toml"),
-        "[action_cache]\nclang_plugins = [\"my-check\"]\n",
-    ).unwrap();
-    fs::write(
-        checkout.repo.project_dir.join("layr.toml"),
-        "[action_cache]\nclang_plugins = [\"path-audit\"]\n",
-    ).unwrap();
+    fs::write(checkout.root.join("layr.toml"), "[action_cache]\nclang_plugins = [\"my-check\"]\n").unwrap();
+    fs::write(checkout.repo.project_dir.join("layr.toml"), "[action_cache]\nclang_plugins = [\"path-audit\"]\n").unwrap();
 
     let args = command(&compiler, &plugin_flags);
     assert_eq!(checkout.build(&a, &args), Ok("miss"));
@@ -852,7 +956,9 @@ fn universal_section_addrsig_gcc_toolchain_and_declared_clang_plugins_cache_soun
     // Rule-dependent shim: editing a plugin rule file changes compiler exit code / object bytes.
     let shim = checkout.root.join("rule-shim-dir/clang++");
     fs::create_dir_all(shim.parent().unwrap()).unwrap();
-    fs::write(&shim, r#"#!/bin/sh
+    fs::write(
+        &shim,
+        r#"#!/bin/sh
 mode=; out=; mf=; src=; prev=; rule=
 for a in "$@"; do
   case "$prev" in
@@ -877,7 +983,9 @@ elif [ "$mode" = C ]; then
   [ "$content" = "deny" ] && exit 1
   printf 'OBJ:%s\n' "$content" > "$out"
 fi
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
     let rule_file = a.join("shim.rules");
     fs::write(&rule_file, "allow-v1").unwrap();
@@ -899,52 +1007,73 @@ fi
     };
     fs::write(&rule_file, "allow-race").unwrap();
     compile(&a, &shim_args);
-    assert!(ActionCache::store_prepared(&checkout.repo.pool, &checkout.repo.db, &miss).unwrap().is_none(),
-        "changed plugin rule must prevent storing prepared miss");
+    assert!(
+        ActionCache::store_prepared(&checkout.repo.pool, &checkout.repo.db, &miss).unwrap().is_none(),
+        "changed plugin rule must prevent storing prepared miss"
+    );
     fs::write(&rule_file, "deny").unwrap();
     let _ = fs::remove_file(a.join("obj/a.o"));
-    assert!(matches!(
-        ActionCache::lookup_in_ctx(&checkout.repo.pool, &checkout.repo.db, &shim_args, &miss_ctx, None).unwrap(),
-        ActionLookupOutcome::Miss(_)
-    ), "direct lookup must miss when race was rejected");
+    assert!(
+        matches!(
+            ActionCache::lookup_in_ctx(&checkout.repo.pool, &checkout.repo.db, &shim_args, &miss_ctx, None).unwrap(),
+            ActionLookupOutcome::Miss(_)
+        ),
+        "direct lookup must miss when race was rejected"
+    );
     let pp_ctx = ActionExecCtx { disable_direct: true, ..miss_ctx.clone() };
-    assert!(matches!(
-        ActionCache::lookup_in_ctx(&checkout.repo.pool, &checkout.repo.db, &shim_args, &pp_ctx, None).unwrap(),
-        ActionLookupOutcome::Miss(_)
-    ), "preprocessed lookup must miss when race was rejected");
+    assert!(
+        matches!(
+            ActionCache::lookup_in_ctx(&checkout.repo.pool, &checkout.repo.db, &shim_args, &pp_ctx, None).unwrap(),
+            ActionLookupOutcome::Miss(_)
+        ),
+        "preprocessed lookup must miss when race was rejected"
+    );
 
     // Also catch absence followed by creation between lookup and store.
     let late_rule = a.join("late.rules");
     let _ = fs::remove_file(&late_rule);
     let late_args = command(shim.to_str().unwrap(), &["-Xclang", "-plugin-arg-my-check", "-Xclang", "rule=late.rules"]);
-    let late_miss = match ActionCache::lookup_in_ctx(&checkout.repo.pool, &checkout.repo.db, &late_args, &miss_ctx, None).unwrap() {
+    let late_miss = match ActionCache::lookup_in_ctx(&checkout.repo.pool, &checkout.repo.db, &late_args, &miss_ctx, None).unwrap()
+    {
         ActionLookupOutcome::Miss(m) => m,
         other => panic!("expected miss for absent late rule, got {other:?}"),
     };
     fs::write(&late_rule, "allow-late").unwrap();
     compile(&a, &late_args);
-    assert!(ActionCache::store_prepared(&checkout.repo.pool, &checkout.repo.db, &late_miss).unwrap().is_none(),
-        "creating a previously absent plugin candidate must prevent storing prepared miss");
+    assert!(
+        ActionCache::store_prepared(&checkout.repo.pool, &checkout.repo.db, &late_miss).unwrap().is_none(),
+        "creating a previously absent plugin candidate must prevent storing prepared miss"
+    );
 
     // Serialized PreparedCompileMiss stays linear in plugin argument length even with hundreds of '=' signs
     // (kept under macOS PATH_MAX=1024 even under long TMPDIRs).
     let many_eq = format!("{}end", format!("{}x/", "=".repeat(240)).repeat(2));
     let many_eq_args = command(shim.to_str().unwrap(), &["-Xclang", "-plugin-arg-my-check", "-Xclang", &many_eq]);
-    let many_eq_miss = match ActionCache::lookup_in_ctx(&checkout.repo.pool, &checkout.repo.db, &many_eq_args, &miss_ctx, None).unwrap() {
-        ActionLookupOutcome::Miss(m) => m,
-        other => panic!("expected miss for many-equals plugin arg, got {other:?}"),
-    };
+    let many_eq_miss =
+        match ActionCache::lookup_in_ctx(&checkout.repo.pool, &checkout.repo.db, &many_eq_args, &miss_ctx, None).unwrap() {
+            ActionLookupOutcome::Miss(m) => m,
+            other => panic!("expected miss for many-equals plugin arg, got {other:?}"),
+        };
     let encoded_len = serde_json::to_vec(&many_eq_miss).unwrap().len();
-    assert!(encoded_len < many_eq.len() * 2 + 4096, "PreparedCompileMiss blew up to {encoded_len} bytes for {}-byte arg", many_eq.len());
+    assert!(
+        encoded_len < many_eq.len() * 2 + 4096,
+        "PreparedCompileMiss blew up to {encoded_len} bytes for {}-byte arg",
+        many_eq.len()
+    );
 
     // Finding 3: pre-existing oversized last_remote_error in stats JSON is normalized on next counter write.
     let stats_path = checkout.repo.db.path().with_file_name(STATS_FILE_NAME);
     let huge = "E".repeat(16_384);
-    fs::write(&stats_path, serde_json::to_vec(&PersistedCounters {
-        remote_errors: 1,
-        last_remote_error: Some(huge),
-        ..PersistedCounters::default()
-    }).unwrap()).unwrap();
+    fs::write(
+        &stats_path,
+        serde_json::to_vec(&PersistedCounters {
+            remote_errors: 1,
+            last_remote_error: Some(huge),
+            ..PersistedCounters::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
     bump_counter(&checkout.repo.db, CounterKind::Hit { direct: false, remote: None }).unwrap();
     let raw_after = fs::read_to_string(&stats_path).unwrap();
     assert!(raw_after.len() < 1024, "oversized last_remote_error must be truncated on write, got {} bytes", raw_after.len());
@@ -985,7 +1114,8 @@ fn real_clang_gcc_toolchain_and_plugin_payload_isolation() {
     fs::create_dir_all(a.join("sdk/include/c++/13")).unwrap();
     fs::write(a.join("sdk/include/c++/13/num.h"), "#define NUM 13\n").unwrap();
     fs::write(a.join("tc.cc"), "#include <num.h>\nint num = NUM;\n").unwrap();
-    let tc_args: Vec<String> = ["clang++", "--gcc-toolchain=sdk", "-c", "tc.cc", "-o", "tc.o"].into_iter().map(String::from).collect();
+    let tc_args: Vec<String> =
+        ["clang++", "--gcc-toolchain=sdk", "-c", "tc.cc", "-o", "tc.o"].into_iter().map(String::from).collect();
     ActionCache::zero_stats(&checkout.repo.db).unwrap();
     assert_eq!(checkout.build(&a, &tc_args), Ok("miss"));
     let obj13 = fs::read(a.join("tc.o")).unwrap();
@@ -1005,10 +1135,11 @@ fn real_clang_gcc_toolchain_and_plugin_payload_isolation() {
     fs::create_dir_all(a.join("second")).unwrap();
     fs::write(a.join("second/n.h"), "#define K 2\n").unwrap();
     fs::write(a.join("inc.cc"), "#include <n.h>\nint k = K;\n").unwrap();
-    let inc_args: Vec<String> = [
-        "clang++", "-c", "inc.cc", "-o", "inc.o",
-        "-Xclang", "-plugin-arg-audit", "-Xclang", "-I", "-Ifirst", "-Isecond",
-    ].into_iter().map(String::from).collect();
+    let inc_args: Vec<String> =
+        ["clang++", "-c", "inc.cc", "-o", "inc.o", "-Xclang", "-plugin-arg-audit", "-Xclang", "-I", "-Ifirst", "-Isecond"]
+            .into_iter()
+            .map(String::from)
+            .collect();
     assert_eq!(checkout.build(&a, &inc_args), Ok("miss"));
     let obj_k2 = fs::read(a.join("inc.o")).unwrap();
     assert_eq!(checkout.build(&a, &inc_args), Ok("hit"));
@@ -1020,13 +1151,37 @@ fn real_clang_gcc_toolchain_and_plugin_payload_isolation() {
     // Finding 3: plugin payload `-gno-record-command-line` must not disable `-grecord-command-line`.
     fs::write(a.join("rec.cc"), "int x = 1;\n").unwrap();
     let rec1: Vec<String> = [
-        "clang++", "-g", "-grecord-command-line", "-c", "rec.cc", "-o", "first.o",
-        "-Xclang", "-plugin-arg-audit", "-Xclang", "-gno-record-command-line",
-    ].into_iter().map(String::from).collect();
+        "clang++",
+        "-g",
+        "-grecord-command-line",
+        "-c",
+        "rec.cc",
+        "-o",
+        "first.o",
+        "-Xclang",
+        "-plugin-arg-audit",
+        "-Xclang",
+        "-gno-record-command-line",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     let rec2: Vec<String> = [
-        "clang++", "-g", "-grecord-command-line", "-c", "rec.cc", "-o", "second.o",
-        "-Xclang", "-plugin-arg-audit", "-Xclang", "-gno-record-command-line",
-    ].into_iter().map(String::from).collect();
+        "clang++",
+        "-g",
+        "-grecord-command-line",
+        "-c",
+        "rec.cc",
+        "-o",
+        "second.o",
+        "-Xclang",
+        "-plugin-arg-audit",
+        "-Xclang",
+        "-gno-record-command-line",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     assert_eq!(checkout.build(&a, &rec1), Ok("miss"));
     assert_eq!(checkout.build(&a, &rec2), Ok("miss"), "changing -o with -grecord-command-line must miss despite plugin payload");
     assert_ne!(fs::read(a.join("first.o")).unwrap(), fs::read(a.join("second.o")).unwrap());
@@ -1036,35 +1191,77 @@ fn real_clang_gcc_toolchain_and_plugin_payload_isolation() {
 fn m160_flags_are_accepted_and_malformed_variants_rejected() {
     let checkout = Checkout::new("m160-flags");
     let valid_single: &[&str] = &[
-        "-fmodule-local-hints", "-fno-module-local-hints",
-        "-fsized-deallocation", "-fno-sized-deallocation",
-        "-falign-functions", "-fno-align-functions",
-        "-fobjc-exceptions", "-fno-objc-exceptions",
-        "-fshort-enums", "-fno-short-enums",
-        "-fparse-all-comments", "-fno-parse-all-comments",
-        "-fexperimental-relative-c++-abi-vtables", "-fno-experimental-relative-c++-abi-vtables",
-        "-mavx512f", "-mno-avx512f", "-mavx512bw", "-mavx512cd", "-mavx512dq", "-mavx512vl",
-        "-mavx512vnni", "-mavx512vbmi", "-mavx512fp16", "-mavx512bf16", "-mavxvnni",
-        "-mavxvnniint8", "-mgfni", "-mamx-int8", "-mamx-tile", "-mamx-fp16", "-mno-amx-fp16",
-        "-fsanitize=alloc-token", "-fsanitize=array-bounds,alloc-token",
-        "-fsanitize-trap=alloc-token", "-fsanitize-ignore-for-ubsan-feature=alloc-token",
-        "-fno-sanitize=function", "-fno-sanitize=alloc-token", "-fno-sanitize=array-bounds,function",
-        "-fvisibility-global-new-delete=default", "-fvisibility-global-new-delete=protected",
-        "-fvisibility-global-new-delete=hidden", "-fvisibility-global-new-delete=force-hidden",
+        "-fmodule-local-hints",
+        "-fno-module-local-hints",
+        "-fsized-deallocation",
+        "-fno-sized-deallocation",
+        "-falign-functions",
+        "-fno-align-functions",
+        "-fobjc-exceptions",
+        "-fno-objc-exceptions",
+        "-fshort-enums",
+        "-fno-short-enums",
+        "-fparse-all-comments",
+        "-fno-parse-all-comments",
+        "-fexperimental-relative-c++-abi-vtables",
+        "-fno-experimental-relative-c++-abi-vtables",
+        "-mavx512f",
+        "-mno-avx512f",
+        "-mavx512bw",
+        "-mavx512cd",
+        "-mavx512dq",
+        "-mavx512vl",
+        "-mavx512vnni",
+        "-mavx512vbmi",
+        "-mavx512fp16",
+        "-mavx512bf16",
+        "-mavxvnni",
+        "-mavxvnniint8",
+        "-mgfni",
+        "-mamx-int8",
+        "-mamx-tile",
+        "-mamx-fp16",
+        "-mno-amx-fp16",
+        "-fsanitize=alloc-token",
+        "-fsanitize=array-bounds,alloc-token",
+        "-fsanitize-trap=alloc-token",
+        "-fsanitize-ignore-for-ubsan-feature=alloc-token",
+        "-fno-sanitize=function",
+        "-fno-sanitize=alloc-token",
+        "-fno-sanitize=array-bounds,function",
+        "-fvisibility-global-new-delete=default",
+        "-fvisibility-global-new-delete=protected",
+        "-fvisibility-global-new-delete=hidden",
+        "-fvisibility-global-new-delete=force-hidden",
         "-ferror-limit=19",
-        "-mbranch-protection=none", "-mbranch-protection=standard",
+        "-mbranch-protection=none",
+        "-mbranch-protection=standard",
         "-mbranch-protection=bti+pac-ret+leaf+b-key+pc+gcs",
-        "-mprefer-vector-width=256", "-mprefer-vector-width=none",
-        "-mcmodel=tiny", "-mcmodel=small", "-mcmodel=kernel", "-mcmodel=medium", "-mcmodel=large",
-        "--system-header-prefix=v8", "--no-system-header-prefix=cppgc/",
-        "-miphoneos-version-min=16.0", "-mios-version-min=17.4", "-mios-simulator-version-min=18.0",
+        "-mprefer-vector-width=256",
+        "-mprefer-vector-width=none",
+        "-mcmodel=tiny",
+        "-mcmodel=small",
+        "-mcmodel=kernel",
+        "-mcmodel=medium",
+        "-mcmodel=large",
+        "--system-header-prefix=v8",
+        "--no-system-header-prefix=cppgc/",
+        "-miphoneos-version-min=16.0",
+        "-mios-version-min=17.4",
+        "-mios-simulator-version-min=18.0",
         "-mtargetos=ios26.0-simulator",
-        "-Xclang=-sys-header-deps", "-Xclang=-fno-cxx-modules",
-        "-Xclang=-fno-lifetime-safety-inference", "-Xclang=-falloc-token-mode=typefunchashpointersplit",
-        "-Wa,-fdebug-compilation-dir,.", "-Wa,--crel,-fdebug-compilation-dir,../src",
-        "-ObjC", "-ObjC++",
-        "-gsimple-template-names", "-gno-simple-template-names",
-        "-gsimple-template-names=simple", "-gsimple-template-names=mangled",
+        "-Xclang=-sys-header-deps",
+        "-Xclang=-fno-cxx-modules",
+        "-Xclang=-fno-lifetime-safety-inference",
+        "-Xclang=-falloc-token-mode=typefunchashpointersplit",
+        "-Wa,-fdebug-compilation-dir,.",
+        "-Wa,--crel,-fdebug-compilation-dir,../src",
+        "-ObjC",
+        "-ObjC++",
+        "-gsimple-template-names",
+        "-gno-simple-template-names",
+        "-gsimple-template-names=simple",
+        "-gsimple-template-names=mangled",
         "-mmark-bti-property",
     ];
     for flag in valid_single {
@@ -1106,10 +1303,7 @@ fn m160_flags_are_accepted_and_malformed_variants_rejected() {
         let parsed = checkout.parse(&command("clang++", &[flag])).unwrap();
         assert!(parsed.canonical_args.iter().any(|a| a == flag));
         assert!(parsed.preprocess_args.iter().any(|a| a == flag));
-        assert_eq!(
-            checkout.parse(&command("g++", &[flag])).err().as_deref(),
-            Some(format!("unsupported flag {flag}").as_str()),
-        );
+        assert_eq!(checkout.parse(&command("g++", &[flag])).err().as_deref(), Some(format!("unsupported flag {flag}").as_str()),);
     }
 
     // Malformed / unsafe variants must fail closed
@@ -1245,10 +1439,14 @@ fn sys_header_deps_uses_single_pass_preprocessor_with_identical_deps() {
     use std::os::unix::fs::PermissionsExt;
     let count_file = checkout.root.join("e_count.txt");
     let wrapper = checkout.root.join("clang++");
-    fs::write(&wrapper, format!(
-        "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"-E\" ] && echo 1 >> \"{}\"; done\nexec clang++ \"$@\"\n",
-        count_file.display()
-    )).unwrap();
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"-E\" ] && echo 1 >> \"{}\"; done\nexec clang++ \"$@\"\n",
+            count_file.display()
+        ),
+    )
+    .unwrap();
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
     let args = command(wrapper.to_str().unwrap(), &["-Xclang", "-sys-header-deps"]);
     let parsed = checkout.parse(&args).unwrap();
@@ -1270,7 +1468,9 @@ fn allow_flags_accepts_safe_custom_tokens_and_rejects_denied_hazards() {
     assert!(parsed.preprocess_args.contains(&"-fcustom-safe-opt".to_string()));
 
     // Every denied hazard flag must STILL pass through even when listed in `allow_flags`.
-    for hazard in ["-ftime-trace", "-ftime-report", "-fproc-stat-report", "-gsplit-dwarf", "-fprofile-generate", "-fthinlto-index=a.bc"] {
+    for hazard in
+        ["-ftime-trace", "-ftime-report", "-fproc-stat-report", "-gsplit-dwarf", "-fprofile-generate", "-fthinlto-index=a.bc"]
+    {
         assert!(
             checkout.parse(&command("clang++", &[hazard])).is_err(),
             "denied hazard flag {hazard} must never be admitted by allow_flags"
@@ -1285,10 +1485,13 @@ fn corpora_directories_are_all_cacheable() {
     let mut seen = 0usize;
     for entry in fs::read_dir(&corpora_dir).expect("read corpora dir") {
         let dir = entry.unwrap().path();
-        if !dir.is_dir() { continue; }
+        if !dir.is_dir() {
+            continue;
+        }
         let args_path = dir.join("args.txt");
         let raw = fs::read_to_string(&args_path).unwrap_or_else(|e| panic!("read {}: {e}", args_path.display()));
-        let args: Vec<String> = raw.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string).collect();
+        let args: Vec<String> =
+            raw.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string).collect();
         checkout.parse_all(&args).unwrap_or_else(|errs| panic!("corpus {} failed: {errs:?}", dir.display()));
         seen += 1;
     }
@@ -1310,14 +1513,17 @@ fn thinlto_and_pgo_cold_opt_cache_real_clang_bitcode() {
     let checkout = Checkout::new("thinlto");
     let a = checkout.out("A");
     let b = checkout.out("B");
-    let lto_flags: &[&str] = &[
-        "-O2", "-flto=thin", "-fsplit-lto-unit", "-fwhole-program-vtables",
-        "-fvisibility=hidden", "-ffile-compilation-dir=.",
-    ];
+    let lto_flags: &[&str] =
+        &["-O2", "-flto=thin", "-fsplit-lto-unit", "-fwhole-program-vtables", "-fvisibility=hidden", "-ffile-compilation-dir=."];
     let pgo_flags: &[&str] = &[
-        "-O2", "-flto=thin", "-fsplit-lto-unit", "-fwhole-program-vtables",
-        "-fvisibility=hidden", "-ffile-compilation-dir=.",
-        "-mllvm", "-pgo-cold-func-opt=minsize",
+        "-O2",
+        "-flto=thin",
+        "-fsplit-lto-unit",
+        "-fwhole-program-vtables",
+        "-fvisibility=hidden",
+        "-ffile-compilation-dir=.",
+        "-mllvm",
+        "-pgo-cold-func-opt=minsize",
     ];
     // Always verify parsing accepts the full Chromium ThinLTO + PGO cold-opt command and keys distinct values.
     let pgo_cmd = command("clang++", pgo_flags);
@@ -1361,35 +1567,97 @@ fn clang_triple_oracle_validates_flag_tables() {
     }
     // Flags that target another OS/arch or are Clang-fork-only (explicitly listed, never silently skipped).
     const CROSS_OR_FORK_ONLY: &[&str] = &[
-        "-mmark-bti-property", "-moutline", "-mno-outline", "-m32",
-        "-fobjc-weak", "-fblocks", "-fobjc-arc", "-fobjc-arc-exceptions", "-fobjc-exceptions",
-        "-ObjC", "-ObjC++", "-fmodule-local-hints", "-fexperimental-relative-c++-abi-vtables",
-        "-fdiagnostics-show-inlining-chain", "-mmacos-version-min", "-mmacosx-version-min",
-        "-miphoneos-version-min", "-mios-version-min", "-mios-simulator-version-min",
-        "-mtargetos", "-mbranch-protection", "-fvisibility-global-new-delete",
-        "-falloc-token-mode", "-fno-lifetime-safety-inference",
+        "-mmark-bti-property",
+        "-moutline",
+        "-mno-outline",
+        "-m32",
+        "-fobjc-weak",
+        "-fblocks",
+        "-fobjc-arc",
+        "-fobjc-arc-exceptions",
+        "-fobjc-exceptions",
+        "-ObjC",
+        "-ObjC++",
+        "-fmodule-local-hints",
+        "-fexperimental-relative-c++-abi-vtables",
+        "-fdiagnostics-show-inlining-chain",
+        "-mmacos-version-min",
+        "-mmacosx-version-min",
+        "-miphoneos-version-min",
+        "-mios-version-min",
+        "-mios-simulator-version-min",
+        "-mtargetos",
+        "-mbranch-protection",
+        "-fvisibility-global-new-delete",
+        "-falloc-token-mode",
+        "-fno-lifetime-safety-inference",
         // Prefix/search/macro flags whose syntax needs a path or macro payload, tested individually in flag_tests.
-        "-D", "-U", "-I", "-F", "-iframework", "-isystem", "-iquote", "-idirafter",
-        "-std=", "-stdlib=", "--target=", "--sysroot=", "-fvisibility=",
-        "-fdebug-prefix-map=", "-ffile-prefix-map=", "-fmacro-prefix-map=", "-gdwarf-",
-        "-nostdinc", "-nostdinc++", "-fsanitize-ignore-for-ubsan-feature",
-        "-enable-ext-tsp-block-placement", "-split-threshold-for-reg-with-hint",
+        "-D",
+        "-U",
+        "-I",
+        "-F",
+        "-iframework",
+        "-isystem",
+        "-iquote",
+        "-idirafter",
+        "-std=",
+        "-stdlib=",
+        "--target=",
+        "--sysroot=",
+        "-fvisibility=",
+        "-fdebug-prefix-map=",
+        "-ffile-prefix-map=",
+        "-fmacro-prefix-map=",
+        "-gdwarf-",
+        "-nostdinc",
+        "-nostdinc++",
+        "-fsanitize-ignore-for-ubsan-feature",
+        "-enable-ext-tsp-block-placement",
+        "-split-threshold-for-reg-with-hint",
     ];
     // Flags that require `-flto=thin` + `-fvisibility=hidden` to be accepted by Clang.
-    const NEEDS_LTO: &[&str] = &[
-        "-fsplit-lto-unit", "-fwhole-program-vtables", "-fforce-emit-vtables", "-fvirtual-function-elimination",
-    ];
+    const NEEDS_LTO: &[&str] =
+        &["-fsplit-lto-unit", "-fwhole-program-vtables", "-fforce-emit-vtables", "-fvirtual-function-elimination"];
     const SIDECAR_CC1_MARKERS: &[&str] = &[
-        "-ftime-trace=", "-opt-record-file", "-stack-usage-file", "-split-dwarf-file",
-        "-fprofile-instrument=", "-fcoverage-mapping",
+        "-ftime-trace=",
+        "-opt-record-file",
+        "-stack-usage-file",
+        "-split-dwarf-file",
+        "-fprofile-instrument=",
+        "-fcoverage-mapping",
     ];
 
     let skip_for_host = |name: &str| -> bool {
-        if CROSS_OR_FORK_ONLY.contains(&name) { return true; }
-        if cfg!(target_arch = "x86_64") && name == "-mcpu" { return true; }
-        if cfg!(target_arch = "aarch64") && (name == "-m64" || name == "-march" || name == "-mcmodel" || name == "-mprefer-vector-width"
-            || name.starts_with("-mmmx") || name.starts_with("-msse") || name.starts_with("-mssse") || name.starts_with("-mavx")
-            || matches!(name, "-mfma" | "-mf16c" | "-mbmi" | "-mbmi2" | "-mpopcnt" | "-maes" | "-mpclmul" | "-msha" | "-mgfni" | "-mamx-int8" | "-mamx-tile" | "-mamx-fp16"))
+        if CROSS_OR_FORK_ONLY.contains(&name) {
+            return true;
+        }
+        if cfg!(target_arch = "x86_64") && name == "-mcpu" {
+            return true;
+        }
+        if cfg!(target_arch = "aarch64")
+            && (name == "-m64"
+                || name == "-march"
+                || name == "-mcmodel"
+                || name == "-mprefer-vector-width"
+                || name.starts_with("-mmmx")
+                || name.starts_with("-msse")
+                || name.starts_with("-mssse")
+                || name.starts_with("-mavx")
+                || matches!(
+                    name,
+                    "-mfma"
+                        | "-mf16c"
+                        | "-mbmi"
+                        | "-mbmi2"
+                        | "-mpopcnt"
+                        | "-maes"
+                        | "-mpclmul"
+                        | "-msha"
+                        | "-mgfni"
+                        | "-mamx-int8"
+                        | "-mamx-tile"
+                        | "-mamx-fp16"
+                ))
         {
             return true;
         }
@@ -1418,9 +1686,13 @@ fn clang_triple_oracle_validates_flag_tables() {
     let mut cases: Vec<Vec<String>> = Vec::new();
     for &(shape, names) in flags::DRIVER.iter().chain(flags::DRIVER_CLANG.iter()) {
         for &name in names {
-            if skip_for_host(name) { continue; }
+            if skip_for_host(name) {
+                continue;
+            }
             for tok in sample_for(shape, name) {
-                if tok == "-gsimple-template-names=simple" { continue; }
+                if tok == "-gsimple-template-names=simple" {
+                    continue;
+                }
                 if NEEDS_LTO.contains(&name) {
                     let lto = if name == "-fvirtual-function-elimination" { "-flto=full" } else { "-flto=thin" };
                     cases.push(vec![lto.into(), "-fvisibility=hidden".into(), tok]);
@@ -1432,14 +1704,22 @@ fn clang_triple_oracle_validates_flag_tables() {
     }
     for &(shape, names) in flags::MLLVM {
         for &name in names {
-            if skip_for_host(name) { continue; }
-            for tok in sample_for(shape, name) { cases.push(vec!["-mllvm".into(), tok]); }
+            if skip_for_host(name) {
+                continue;
+            }
+            for tok in sample_for(shape, name) {
+                cases.push(vec!["-mllvm".into(), tok]);
+            }
         }
     }
     for &(shape, names) in flags::XCLANG {
         for &name in names {
-            if skip_for_host(name) { continue; }
-            for tok in sample_for(shape, name) { cases.push(vec!["-Xclang".into(), tok]); }
+            if skip_for_host(name) {
+                continue;
+            }
+            for tok in sample_for(shape, name) {
+                cases.push(vec!["-Xclang".into(), tok]);
+            }
         }
     }
     assert!(cases.len() >= 60, "oracle must exercise the majority of flag rows, got {}", cases.len());
@@ -1456,9 +1736,12 @@ fn clang_triple_oracle_validates_flag_tables() {
     let mut skipped_unsupported = Vec::new();
     for extra in &cases {
         // 1. `-###` oracle: exactly 1 `-cc1` job and zero sidecar output markers.
-        let cc1 = Command::new("clang").current_dir(&d1)
-            .args(["-###", "-c", "a.c", "-o", "a.o", "-ffile-compilation-dir=."]).args(extra)
-            .output().unwrap();
+        let cc1 = Command::new("clang")
+            .current_dir(&d1)
+            .args(["-###", "-c", "a.c", "-o", "a.o", "-ffile-compilation-dir=."])
+            .args(extra)
+            .output()
+            .unwrap();
         let cc1_stderr = String::from_utf8_lossy(&cc1.stderr);
         if !cc1.status.success() {
             if is_unsupported_by_host_clang(&cc1_stderr) {
@@ -1477,9 +1760,12 @@ fn clang_triple_oracle_validates_flag_tables() {
         let mut unsupported_in_cc1 = false;
         for (idx, dir) in [&d1, &d2].into_iter().enumerate() {
             let _ = fs::remove_file(dir.join("a.o"));
-            let out = Command::new("clang").current_dir(dir)
-                .args(["-c", "a.c", "-o", "a.o", "-ffile-compilation-dir=.", "-w"]).args(extra)
-                .output().unwrap();
+            let out = Command::new("clang")
+                .current_dir(dir)
+                .args(["-c", "a.c", "-o", "a.o", "-ffile-compilation-dir=.", "-w"])
+                .args(extra)
+                .output()
+                .unwrap();
             if !out.status.success() {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 if idx == 0 && is_unsupported_by_host_clang(&stderr) {
@@ -1492,8 +1778,8 @@ fn clang_triple_oracle_validates_flag_tables() {
             }
             assert!(out.stdout.is_empty(), "flag {extra:?} wrote unexpected stdout: {}", String::from_utf8_lossy(&out.stdout));
             assert!(out.stderr.is_empty(), "flag {extra:?} wrote unexpected stderr: {}", String::from_utf8_lossy(&out.stderr));
-            let mut entries: Vec<String> = fs::read_dir(dir).unwrap()
-                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            let mut entries: Vec<String> =
+                fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
             entries.sort();
             assert_eq!(entries, vec!["a.c", "a.o"], "flag {extra:?} wrote extra sidecar files: {entries:?}");
         }
@@ -1532,7 +1818,8 @@ fn allow_flags_denies_config_coverage_native_and_link_does_not_flood_reasons() {
             "clang",
             &["-c".into(), "a.c".into(), "-o".into(), "a.o".into(), bad.into()],
             &main_dir,
-        ).expect_err("hazard flag must be denied even when listed in allow_flags");
+        )
+        .expect_err("hazard flag must be denied even when listed in allow_flags");
         assert!(err.iter().any(|r| r.contains("denied hazard flag") && r.contains(bad)), "got: {err:?}");
     }
     // Link command (no -c) must return ONLY ["no -c"], never flooding linker flags into reasons.
@@ -1541,7 +1828,8 @@ fn allow_flags_denies_config_coverage_native_and_link_does_not_flood_reasons() {
         "clang++",
         &["a.o".into(), "-o".into(), "app".into(), "-L/usr/lib".into(), "-Wl,--gc-sections".into(), "-fuse-ld=lld".into()],
         &main_dir,
-    ).unwrap_err();
+    )
+    .unwrap_err();
     assert_eq!(link_err, vec!["no -c".to_string()]);
     // u64::MAX cap must not overflow hysteresis calculation.
     enforce_action_cache_budget(&repo.db, &main_dir, Some(u64::MAX), &[]);

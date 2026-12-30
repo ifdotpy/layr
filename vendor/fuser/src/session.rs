@@ -231,9 +231,13 @@ impl<FS: Filesystem> Session<FS> {
     pub fn from_fd_ready(filesystem: FS, fd: OwnedFd, acl: SessionACL, config: Config) -> Self {
         let ch = Channel::new(Arc::new(DevFuse(File::from(fd))));
         Session {
-            filesystem: FilesystemHolder { fs: Some(filesystem) },
+            filesystem: FilesystemHolder {
+                fs: Some(filesystem),
+            },
             ch,
-            mount: UmountOnDrop { mount: Arc::new(Mutex::new(None)) },
+            mount: UmountOnDrop {
+                mount: Arc::new(Mutex::new(None)),
+            },
             allowed: acl,
             session_owner: geteuid(),
             proto_version: None,
@@ -316,8 +320,14 @@ impl<FS: Filesystem> Session<FS> {
 
         // layr patch: ring threads of FUSE over io_uring, when asked for (`crate::set_uring`).
         #[cfg(target_os = "linux")]
-        let uring_threads = if crate::uring::PAYLOAD.load(std::sync::atomic::Ordering::Relaxed) > 0 {
-            crate::uring::spawn(filesystem.clone(), channels[0].dev(), allowed, session_owner)
+        let uring_threads = if crate::uring::PAYLOAD.load(std::sync::atomic::Ordering::Relaxed) > 0
+        {
+            crate::uring::spawn(
+                filesystem.clone(),
+                channels[0].dev(),
+                allowed,
+                session_owner,
+            )
         } else {
             Vec::new()
         };
@@ -330,7 +340,9 @@ impl<FS: Filesystem> Session<FS> {
                 ch,
                 allowed,
                 session_owner,
-                pause: crate::PAUSABLE.load(std::sync::atomic::Ordering::Relaxed).then(|| pause.clone()),
+                pause: crate::PAUSABLE
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .then(|| pause.clone()),
             };
             threads.push(
                 thread::Builder::new()
@@ -586,9 +598,18 @@ impl<FS: Filesystem> SessionEventLoop<FS> {
                             }
                             req.dispatch(self)
                         }
-                        None => return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid request")),
+                        None => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Invalid request",
+                            ));
+                        }
                     },
-                    Err(nix::errno::Errno::ENOENT | nix::errno::Errno::EINTR | nix::errno::Errno::EAGAIN) => {}
+                    Err(
+                        nix::errno::Errno::ENOENT
+                        | nix::errno::Errno::EINTR
+                        | nix::errno::Errno::EAGAIN,
+                    ) => {}
                     Err(nix::errno::Errno::ENODEV) => return Ok(()),
                     Err(err) => return Err(err.into()),
                 }

@@ -19,12 +19,8 @@ pub const CONFLICT_END: &str = ">>>>>>> theirs";
 
 /// Detect whether file content (UTF-8 or binary) still carries unresolved Layr/Git conflict markers.
 pub fn contains_conflict_markers(bytes: &[u8]) -> bool {
-    let any_line = |pred: fn(&[u8]) -> bool| {
-        bytes.split(|&b| b == b'\n').any(|raw| pred(raw.strip_suffix(b"\r").unwrap_or(raw)))
-    };
-    any_line(|l| l.starts_with(b"<<<<<<< "))
-        && any_line(|l| l == b"=======")
-        && any_line(|l| l.starts_with(b">>>>>>> "))
+    let any_line = |pred: fn(&[u8]) -> bool| bytes.split(|&b| b == b'\n').any(|raw| pred(raw.strip_suffix(b"\r").unwrap_or(raw)));
+    any_line(|l| l.starts_with(b"<<<<<<< ")) && any_line(|l| l == b"=======") && any_line(|l| l.starts_with(b">>>>>>> "))
 }
 
 /// Three-way merge of UTF-8 text (or binary fallback). Never aborts: unresolved
@@ -58,11 +54,8 @@ fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8], union: bool) -> (MergeOut
         return (MergeOutcome { content: ours.to_vec(), has_conflicts: false, auto_resolved: false }, 0);
     }
 
-    let (Ok(b_str), Ok(o_str), Ok(t_str)) = (
-        std::str::from_utf8(base),
-        std::str::from_utf8(ours),
-        std::str::from_utf8(theirs),
-    ) else {
+    let (Ok(b_str), Ok(o_str), Ok(t_str)) = (std::str::from_utf8(base), std::str::from_utf8(ours), std::str::from_utf8(theirs))
+    else {
         // Binary conflict: keep ours with a conflict flag
         let mut marker = Vec::new();
         marker.extend_from_slice(b"<<<<<<< ours (binary)\n");
@@ -154,24 +147,20 @@ pub fn extract_conflict_hunks(path: &str, bytes: &[u8]) -> Vec<ConflictHunk> {
     };
     let lines: Vec<&str> = text.lines().collect();
     let mut hunks = Vec::new();
-    let cap_line = |s: &str| -> String {
-        if s.len() <= 400 {
-            s.to_string()
-        } else {
-            format!("{}…", &s[..s.floor_char_boundary(400)])
-        }
-    };
+    let cap_line =
+        |s: &str| -> String { if s.len() <= 400 { s.to_string() } else { format!("{}…", &s[..s.floor_char_boundary(400)]) } };
     let mut iter = lines.iter().copied().enumerate();
     while let Some((start_idx, line)) = iter.next() {
         if !line.starts_with("<<<<<<< ") {
             continue;
         }
-        let before: Vec<String> = lines[start_idx.saturating_sub(2)..start_idx]
-            .iter()
-            .map(|s| cap_line(s))
-            .collect();
+        let before: Vec<String> = lines[start_idx.saturating_sub(2)..start_idx].iter().map(|s| cap_line(s)).collect();
         let (mut ours, mut base, mut theirs) = (Vec::new(), Vec::new(), Vec::new());
-        enum Section { Ours, Base, Theirs }
+        enum Section {
+            Ours,
+            Base,
+            Theirs,
+        }
         let mut sec = Section::Ours;
         let mut end_idx = None;
         for (idx, l) in iter.by_ref() {
@@ -191,21 +180,9 @@ pub fn extract_conflict_hunks(path: &str, bytes: &[u8]) -> Vec<ConflictHunk> {
             }
         }
         if let Some(end_idx) = end_idx {
-            let after: Vec<String> = lines[end_idx + 1..]
-                .iter()
-                .take(2)
-                .take_while(|l| !l.starts_with("<<<<<<< "))
-                .map(|s| cap_line(s))
-                .collect();
-            hunks.push(ConflictHunk {
-                path: path.to_string(),
-                line: start_idx + 1,
-                before,
-                ours,
-                base,
-                theirs,
-                after,
-            });
+            let after: Vec<String> =
+                lines[end_idx + 1..].iter().take(2).take_while(|l| !l.starts_with("<<<<<<< ")).map(|s| cap_line(s)).collect();
+            hunks.push(ConflictHunk { path: path.to_string(), line: start_idx + 1, before, ours, base, theirs, after });
         }
     }
     hunks
@@ -297,39 +274,53 @@ impl Diff {
         let (a, am) = old.unwrap_or_default();
         let (b, bm) = new.unwrap_or_default();
         let same_bytes = a == b;
-        if same_bytes && am == bm { return; }
+        if same_bytes && am == bm {
+            return;
+        }
         self.files += 1;
         self.hash.update(path.as_bytes()).update(&[0]);
         for (bytes, mode) in [(&a, am), (&b, bm)] {
             self.hash.update(&mode.to_le_bytes()).update(&(bytes.len() as u64).to_le_bytes()).update(bytes);
         }
         // A selected hunk still needs the input hash of every subsequent file.
-        if self.skip_ranges && self.skip_stat && self.selection.is_some_and(|n| n <= self.count) { return; }
+        if self.skip_ranges && self.skip_stat && self.selection.is_some_and(|n| n <= self.count) {
+            return;
+        }
         use std::fmt::Write;
         let escaped;
-        let name = if path.chars().any(char::is_control) { escaped = format!("{path:?}"); &escaped } else { path };
+        let name = if path.chars().any(char::is_control) {
+            escaped = format!("{path:?}");
+            &escaped
+        } else {
+            path
+        };
         let mut first = true;
-        if !self.skip_ranges { self.ranges.push_str(name); }
+        if !self.skip_ranges {
+            self.ranges.push_str(name);
+        }
         let mut emit = |range: &dyn std::fmt::Display, patch: &dyn std::fmt::Display, binary: bool| {
             self.count += 1;
-            if !self.skip_ranges { write!(self.ranges, " {}{range}", self.count).unwrap(); }
+            if !self.skip_ranges {
+                write!(self.ranges, " {}{range}", self.count).unwrap();
+            }
             if !self.summary && self.selection.is_none_or(|n| n == self.count) {
-                if first && !binary { writeln!(self.patch, "--- a/{name}\n+++ b/{name}").unwrap(); }
+                if first && !binary {
+                    writeln!(self.patch, "--- a/{name}\n+++ b/{name}").unwrap();
+                }
                 write!(self.patch, "{patch}").unwrap();
                 first = false;
             }
         };
         if same_bytes || (am != bm && am != 0 && bm != 0) {
-            let mode = |m| std::fmt::from_fn(move |f| {
-                if m == 0 { f.write_str("absent") } else { write!(f, "{m:06o}") }
-            });
+            let mode = |m| std::fmt::from_fn(move |f| if m == 0 { f.write_str("absent") } else { write!(f, "{m:06o}") });
             emit(&":mode", &format_args!("# mode {} -> {}\n", mode(am), mode(bm)), false);
         }
         let (mut adds, mut dels) = (0, 0);
         let mut binary = false;
         if !same_bytes {
             if let (Ok(x), Ok(y)) = (std::str::from_utf8(&a), std::str::from_utf8(&b))
-                && !x.contains('\0') && !y.contains('\0')
+                && !x.contains('\0')
+                && !y.contains('\0')
             {
                 let script = TextDiff::from_lines(x, y);
                 if !self.skip_stat {
@@ -348,10 +339,15 @@ impl Diff {
                 emit(&":bin", &format_args!("Binary files a/{name} and b/{name} differ\n"), true);
             }
         }
-        if !self.skip_ranges { self.ranges.push('\n'); }
+        if !self.skip_ranges {
+            self.ranges.push('\n');
+        }
         if !self.skip_stat {
-            if binary { writeln!(self.stat, "{name} | Bin").unwrap(); }
-            else { writeln!(self.stat, "{name} | +{adds} -{dels}").unwrap(); }
+            if binary {
+                writeln!(self.stat, "{name} | Bin").unwrap();
+            } else {
+                writeln!(self.stat, "{name} | +{adds} -{dels}").unwrap();
+            }
         }
     }
 }
@@ -551,11 +547,7 @@ mod tests {
         assert!(!m2.has_conflicts && m2.content == b"1a\n2\n3\n4b\n");
         let m_empty = merge_3way(b"a\nb\n", b"b\n", b"a\n");
         assert!(!m_empty.has_conflicts && m_empty.content.is_empty());
-        let m_chain = merge_3way(
-            b"a\nb\nc\nd\ne\n",
-            b"A1\nA2\nc\nD1\ne\n",
-            b"a\nB1\nB2\nd\nE1\n",
-        );
+        let m_chain = merge_3way(b"a\nb\nc\nd\ne\n", b"A1\nA2\nc\nD1\ne\n", b"a\nB1\nB2\nd\nE1\n");
         assert!(m_chain.has_conflicts);
         let chain_hunks = extract_conflict_hunks("chain.txt", &m_chain.content);
         assert_eq!(chain_hunks.len(), 1);

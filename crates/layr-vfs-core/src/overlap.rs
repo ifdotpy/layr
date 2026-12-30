@@ -24,10 +24,7 @@ pub struct OverlapRegistry {
 
 impl std::fmt::Debug for OverlapRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OverlapRegistry")
-            .field("listening", &self.has_listener())
-            .field("seq", &self.dirty_seq())
-            .finish()
+        f.debug_struct("OverlapRegistry").field("listening", &self.has_listener()).field("seq", &self.dirty_seq()).finish()
     }
 }
 
@@ -86,19 +83,14 @@ pub struct FsMonitorLog {
 
 fn next_fsmonitor_generation() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
     let seq = NEXT.fetch_add(1, Ordering::Relaxed);
     (nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (seq << 1)) | 1
 }
 
 impl std::fmt::Debug for FsMonitorLog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FsMonitorLog")
-            .field("clock", &self.current_token())
-            .finish()
+        f.debug_struct("FsMonitorLog").field("clock", &self.current_token()).finish()
     }
 }
 
@@ -110,11 +102,7 @@ impl Default for FsMonitorLog {
 
 impl FsMonitorLog {
     pub fn new() -> Self {
-        Self {
-            generation: next_fsmonitor_generation(),
-            clock: AtomicU64::new(1),
-            inner: Mutex::default(),
-        }
+        Self { generation: next_fsmonitor_generation(), clock: AtomicU64::new(1), inner: Mutex::default() }
     }
 
     /// Advance the monotonic clock without adding a user-visible dirty path
@@ -182,11 +170,8 @@ impl FsMonitorLog {
         let g = self.inner.lock().unwrap();
         let now = self.clock.load(Ordering::Acquire);
         let full = token == 0 || token < g.reset_clock || token > now;
-        let mut out: Vec<String> = g
-            .changes
-            .iter()
-            .filter(|&(_path, &tick)| full || tick > token).map(|(path, &_tick)| path.clone())
-            .collect();
+        let mut out: Vec<String> =
+            g.changes.iter().filter(|&(_path, &tick)| full || tick > token).map(|(path, &_tick)| path.clone()).collect();
         out.sort();
         (now, out, full)
     }
@@ -199,7 +184,9 @@ impl FsMonitorLog {
     pub fn fsmonitor_query_v2(&self, token: &str) -> (String, Vec<String>) {
         let parsed = fsmonitor_position(token.trim()).filter(|(g, _)| *g == self.generation).map_or(0, |(_, clock)| clock);
         let (new_tok, mut paths, full) = self.since(parsed);
-        if full && token.trim() != "0" { paths.insert(0, "/".into()); }
+        if full && token.trim() != "0" {
+            paths.insert(0, "/".into());
+        }
         (format!("layr:{}:{new_tok}", self.generation), paths)
     }
 }
@@ -218,13 +205,19 @@ pub fn collect_line_overlaps(
     mut siblings: Vec<(String, Arc<crate::LineVfs>)>,
 ) -> std::collections::BTreeMap<String, Vec<String>> {
     let mut overlaps = std::collections::BTreeMap::new();
-    let Some(dirty) = cur.and_then(|c| c.open_dirty_paths()) else { return overlaps; };
+    let Some(dirty) = cur.and_then(|c| c.open_dirty_paths()) else {
+        return overlaps;
+    };
     siblings.sort_by(|a, b| a.0.cmp(&b.0));
     for p in dirty {
-        let sibs: Vec<String> = siblings.iter()
-            .filter(|&(_name, v)| v.who_else_snapshot(&p).is_some_and(|(_, d)| d)).map(|(name, _v)| name.clone())
+        let sibs: Vec<String> = siblings
+            .iter()
+            .filter(|&(_name, v)| v.who_else_snapshot(&p).is_some_and(|(_, d)| d))
+            .map(|(name, _v)| name.clone())
             .collect();
-        if !sibs.is_empty() { overlaps.insert(p, sibs); }
+        if !sibs.is_empty() {
+            overlaps.insert(p, sibs);
+        }
     }
     overlaps
 }
@@ -238,7 +231,9 @@ pub fn collect_line_who_else(
     for (name, vfs) in lines {
         if let Some((lower, is_dirty)) = vfs.who_else_snapshot(rel_path) {
             covered.push(name.clone());
-            if is_dirty { dirty.push(name.clone()); }
+            if is_dirty {
+                dirty.push(name.clone());
+            }
             lower_by_line.insert(name, lower);
         }
     }
@@ -311,7 +306,9 @@ mod tests {
             obs_cb.lock().unwrap().push((line.to_string(), path.to_string(), seq));
             // The callback may use the registry, even to clear itself, without a deadlock.
             assert_eq!(reg_cb.dirty_seq(), seq);
-            if seq == 3 { reg_cb.set_dirty_listener(None); }
+            if seq == 3 {
+                reg_cb.set_dirty_listener(None);
+            }
         })));
 
         reg.mark_dirty("line-a", "src/lib.rs");

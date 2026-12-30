@@ -32,9 +32,8 @@ fn setup_seeded_repo(label: &str, n_files: usize) -> (RepoFixture, u64) {
 }
 
 fn golden_path(name: &str) -> PathBuf {
-    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    let manifest_dir =
+        std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     manifest_dir.join("tests/it/scenarios/vcs/lines").join(name)
 }
 
@@ -112,10 +111,7 @@ fn measure_places_cost_out_before_double_dash_and_rejects_non_layr_cmd() {
     let rel_err = fx.sb.layr("layr", Some(&fx.main), ["status"]).measure().err().expect("relative binary path must fail");
     assert!(rel_err.to_string().contains("absolute path"), "unexpected relative-path error: {rel_err:#}");
     let marker = fx.sb.dir().join("shim-ran");
-    let fake_shim = fx
-        .sb
-        .shim_script("layr", &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()))
-        .unwrap();
+    let fake_shim = fx.sb.shim_script("layr", &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display())).unwrap();
     let shim_err = fx.sb.layr(&fake_shim, None, ["status"]).measure().err().expect("sandbox shim must fail");
     assert!(shim_err.to_string().contains("refuses sandbox-local shim"), "unexpected shim error: {shim_err:#}");
     assert!(!marker.exists(), "fake `layr` shim must be rejected before executing");
@@ -174,19 +170,13 @@ fn noop_snap_and_amend_obey_cost_contracts_and_golden() {
     let (noop_out, noop_cost) = fx.layr(&fx.main, ["snap", "-m", "noop"]).measure_any().unwrap();
     assert!(!noop_out.success, "no-op snap on clean workspace should not create empty commit");
     let noop_msg = format!("{}{}", noop_out.stdout, noop_out.stderr);
-    assert!(
-        noop_msg.contains("nothing to commit"),
-        "expected 'nothing to commit' diagnostic for no-op snap, got: {noop_msg}"
-    );
+    assert!(noop_msg.contains("nothing to commit"), "expected 'nothing to commit' diagnostic for no-op snap, got: {noop_msg}");
     assert_cost!(noop_cost, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0 });
 
     // Single-file edit + wait past racy-ctime window + amend hashes 1 file and matches golden deterministically.
     fs::write(fx.main.join("pkg_01/f_000.rs"), "pub const V_1_0: usize = 555;\n").unwrap();
     wait_past_racy_ctime_window(unix_now_secs());
-    let (_out, amend_cost) = fx
-        .layr(&fx.main, ["snap", "--amend", "-m", "amended"])
-        .measure()
-        .unwrap();
+    let (_out, amend_cost) = fx.layr(&fx.main, ["snap", "--amend", "-m", "amended"]).measure().unwrap();
     assert_cost!(amend_cost, { FilesHashed == 1, ObjectsWritten >= 1, ObjectsWritten <= 4, ObjectsDeduped == 0, SqlWriteTxns == 2 });
     // Compare stable structural counters via golden `.cost.json` (strip SQL statement/open counts
     // that depend on minor SQLite/PRAGMA differences).
@@ -222,19 +212,26 @@ fn fork_and_close_scale_as_o_1_db_work_with_zero_hashing() {
     let probe_cow = |dir: &std::path::Path| -> bool {
         let src = dir.join(".layr-cow-probe-src");
         let dst = dir.join(".layr-cow-probe-dst");
-        let ok = fs::write(&src, b"probe").ok().and_then(|()| {
-            let sf = fs::File::open(&src).ok()?;
-            let df = fs::File::create(&dst).ok()?;
-            layr_objects::reflink::try_ficlone_fd(&sf, &df).ok()
-        }).unwrap_or(false);
+        let ok = fs::write(&src, b"probe")
+            .ok()
+            .and_then(|()| {
+                let sf = fs::File::open(&src).ok()?;
+                let df = fs::File::create(&dst).ok()?;
+                layr_objects::reflink::try_ficlone_fd(&sf, &df).ok()
+            })
+            .unwrap_or(false);
         let _ = fs::remove_file(&src);
         let _ = fs::remove_file(&dst);
         ok
     };
     let cow100 = probe_cow(fx100.sb.home());
     let cow200 = probe_cow(fx200.sb.home());
-    if cow100 { assert!(fork100.get(layr_testkit::Cost::ReflinkFiles) >= 95, "CoW FS must reflink donor files: {fork100:?}"); }
-    if cow200 { assert!(fork200.get(layr_testkit::Cost::ReflinkFiles) >= 195, "CoW FS must reflink donor files: {fork200:?}"); }
+    if cow100 {
+        assert!(fork100.get(layr_testkit::Cost::ReflinkFiles) >= 95, "CoW FS must reflink donor files: {fork100:?}");
+    }
+    if cow200 {
+        assert!(fork200.get(layr_testkit::Cost::ReflinkFiles) >= 195, "CoW FS must reflink donor files: {fork200:?}");
+    }
     let lim100 = if cow100 { 15 } else { 120 };
     let lim200 = if cow200 { 25 } else { 230 };
     assert_cost!(fork100, { FilesHashed == 0, ObjectsWritten == 0, ObjectReads <= lim100, DbOpens <= 6, SqlWriteTxns <= 1, SqlStatements <= 52 });
@@ -504,7 +501,9 @@ fn log_why_and_git_commands_scale_as_o_1_db_opens() {
     // Settle both lines past the racy-ctime window and warm their stat caches, so the measured
     // status writes nothing.
     wait_past_racy_ctime_window(unix_now_secs());
-    for fx in [&fx20, &fx40] { fx.layr(&fx.line("feat"), ["status", "--json"]).ok().unwrap(); }
+    for fx in [&fx20, &fx40] {
+        fx.layr(&fx.line("feat"), ["status", "--json"]).ok().unwrap();
+    }
     let (st_out20, st20) = fx20.layr(&fx20.line("feat"), ["status", "--json"]).measure().unwrap();
     let (st_out40, st40) = fx40.layr(&fx40.line("feat"), ["status", "--json"]).measure().unwrap();
     assert_eq!(st_out20.json_value().unwrap()["base_ahead"], 2);
@@ -569,7 +568,9 @@ fn undo_land_and_warm_run_work_obey_cost_contracts() {
     fs::write(fx.main.join("main_only.txt"), "from main\n").unwrap();
     fx.layr(&fx.main, ["snap", "-m", "main change"]).ok().unwrap();
     wait_past_racy_ctime_window(unix_now_secs());
-    for line in [&topic, &fx.main] { fx.layr(line, ["status", "--json"]).ok().unwrap(); }
+    for line in [&topic, &fx.main] {
+        fx.layr(line, ["status", "--json"]).ok().unwrap();
+    }
 
     let (_, l_prev) = fx.layr(&topic, ["land", "--preview", "--json"]).measure().unwrap();
     assert_cost!(l_prev, { ObjectsWritten <= 4, SqlWriteTxns <= 2, DbOpens <= 6 });
@@ -598,10 +599,8 @@ fn undo_land_and_warm_run_work_obey_cost_contracts() {
         assert_cost!(run_second, { ObjectsWritten <= 1, ObjectBytesWritten <= 128, BytesHashed <= 1024, DbOpens <= 16 });
         return;
     }
-    let (warm_out, run_warm) = fx
-        .layr(&fx.main, ["run", "--work", "--", "sh", "-c", "wc -c < target/debug/dep.rlib"])
-        .measure()
-        .unwrap();
+    let (warm_out, run_warm) =
+        fx.layr(&fx.main, ["run", "--work", "--", "sh", "-c", "wc -c < target/debug/dep.rlib"]).measure().unwrap();
     assert_eq!(warm_out.stdout.trim(), "4099", "warm run --work must reuse 4099-byte target/debug/dep.rlib from work slot");
     assert_cost!(run_warm, { ObjectsWritten <= 1, ObjectBytesWritten <= 128, BytesHashed <= 1024, CopyFallbackFiles <= 4, CacheMiss == 0, DbOpens <= 16 });
 }
@@ -859,7 +858,11 @@ fn same_heads_checkpoint_rollback_preserves_rerouted_files_and_private_perms() {
     fs::remove_file(&sec_file).unwrap();
 
     fx.layr(&fx.main, ["undo", "--checkpoint", "1"]).ok().unwrap();
-    assert_eq!(fs::read_to_string(fx.main.join("src/a.txt")).unwrap(), "main-content\n", "rerouted tracked file must be restored");
+    assert_eq!(
+        fs::read_to_string(fx.main.join("src/a.txt")).unwrap(),
+        "main-content\n",
+        "rerouted tracked file must be restored"
+    );
     assert_eq!(fs::read_to_string(&sec_file).unwrap(), "top-secret\n", "deleted private file must be restored");
     #[cfg(unix)]
     assert_eq!(fs::metadata(&sec_file).unwrap().permissions().mode() & 0o777, 0o600, "private file mode 0600 must be preserved");
@@ -906,7 +909,11 @@ fn fork_and_land_preserve_warm_build_cache_and_seeded_stat_cache() {
     let fork2_json = fork2_out.json_value().unwrap();
     let cache_state = fork2_json["caches"]["build"].as_str().unwrap_or("");
     assert!(cache_state == "exact" || cache_state.starts_with("ancestor "), "fork2 must start warm after land: {fork2_json}");
-    assert_eq!(fs::read(fx.line("feat2").join("out/artifact.bin")).unwrap(), b"warm-v2", "fork2 must adopt promoted warm-v2 cache");
+    assert_eq!(
+        fs::read(fx.line("feat2").join("out/artifact.bin")).unwrap(),
+        b"warm-v2",
+        "fork2 must adopt promoted warm-v2 cache"
+    );
     assert_cost!(fork2_cost, { FilesHashed == 0, CacheMiss == 0, DbOpens <= 6, SqlWriteTxns <= 2 });
 
     // Mtime-based cache (`cargo` adapter) lowers clean source mtimes during `fork`; verify
@@ -958,7 +965,12 @@ fn directory_to_symlink_swap_undo_obeys_cost_contract() {
     assert_eq!(fs::read_to_string(fx.main.join(".vscode/sub/nested.json")).unwrap(), "{\"n\":1}\n");
     assert_eq!(fs::read_to_string(fx.main.join(".zed/extensions.json")).unwrap(), "{\"rec\":[\"z\"]}\n");
     assert_eq!(fs::read_to_string(fx.main.join(".zed/sub")).unwrap(), "obstructing regular file in target\n");
-    assert!(fx.layr(&fx.main, ["status", "--json"]).ok().unwrap().json_value().unwrap()["changes_by_layer"].as_object().unwrap().is_empty());
+    assert!(
+        fx.layr(&fx.main, ["status", "--json"]).ok().unwrap().json_value().unwrap()["changes_by_layer"]
+            .as_object()
+            .unwrap()
+            .is_empty()
+    );
     assert!(fx.sb.cmd("git", Some(&fx.main), ["status", "--porcelain"]).ok().unwrap().stdout.trim().is_empty());
 
     // Untracked symlinked ancestor must still be refused by undo.
@@ -990,26 +1002,50 @@ fn feature_line_layer_reroute_isolates_siblings_and_undo_restores_layers() {
 
     // Partial encrypted snap relying on uncommitted widening on a feature line must be refused.
     let rr = fx.line("rr");
-    fs::write(rr.join("layr.toml"), "[layers.secrets]\nvisibility = \"private\"\npaths = [\"secrets/**\", \"docs/diagrams/**\"]\n").unwrap();
+    fs::write(
+        rr.join("layr.toml"),
+        "[layers.secrets]\nvisibility = \"private\"\npaths = [\"secrets/**\", \"docs/diagrams/**\"]\n",
+    )
+    .unwrap();
     let partial = fx.layr(&rr, ["snap", "--layer", "secrets", "-m", "partial reroute"]).run().unwrap();
     assert!(!partial.success, "partial encrypted snap relying on uncommitted layr.toml widening must be refused");
 
     // Full `--allow-mixed` snap on `rr` succeeds and keeps sibling `other` and `main` 100% clean.
     fx.layr(&rr, ["snap", "--allow-mixed", "-m", "reroute diagrams on rr"]).ok().unwrap();
     let (other_st, other_cost) = fx.layr(&fx.line("other"), ["status", "--json"]).measure().unwrap();
-    assert!(other_st.json_value().unwrap()["changes_by_layer"].as_object().unwrap().is_empty(), "sibling line polluted: {}", other_st.stdout);
+    assert!(
+        other_st.json_value().unwrap()["changes_by_layer"].as_object().unwrap().is_empty(),
+        "sibling line polluted: {}",
+        other_st.stdout
+    );
     assert_cost!(other_cost, { FilesHashed == 0, SqlWriteTxns == 0, DbOpens <= 6 });
-    assert!(fx.layr(&fx.main, ["status", "--json"]).ok().unwrap().json_value().unwrap()["changes_by_layer"].as_object().unwrap().is_empty());
+    assert!(
+        fx.layr(&fx.main, ["status", "--json"]).ok().unwrap().json_value().unwrap()["changes_by_layer"]
+            .as_object()
+            .unwrap()
+            .is_empty()
+    );
 
     // Undo on `rr` restores `rr` cleanly; all lines stay clean.
     fx.layr(&rr, ["undo", "--json"]).ok().unwrap();
     for dir in [&rr, &fx.line("other"), &fx.main] {
-        assert!(fx.layr(dir, ["status", "--json"]).ok().unwrap().json_value().unwrap()["changes_by_layer"].as_object().unwrap().is_empty(), "dirty after rr undo: {}", dir.display());
+        assert!(
+            fx.layr(dir, ["status", "--json"]).ok().unwrap().json_value().unwrap()["changes_by_layer"]
+                .as_object()
+                .unwrap()
+                .is_empty(),
+            "dirty after rr undo: {}",
+            dir.display()
+        );
     }
 
     // Re-apply widening on `rr`, land onto `main` (syncs global `layers.paths_json`), then verify
     // zero-leak undo guard refuses when a sibling holds an uncommitted secret under `docs/diagrams/`.
-    fs::write(rr.join("layr.toml"), "[layers.secrets]\nvisibility = \"private\"\npaths = [\"secrets/**\", \"docs/diagrams/**\"]\n").unwrap();
+    fs::write(
+        rr.join("layr.toml"),
+        "[layers.secrets]\nvisibility = \"private\"\npaths = [\"secrets/**\", \"docs/diagrams/**\"]\n",
+    )
+    .unwrap();
     fx.layr(&rr, ["snap", "--allow-mixed", "-m", "reroute for land"]).ok().unwrap();
     fx.layr(&rr, ["land", "--json"]).ok().unwrap();
     let leak_file = fx.line("other").join("docs/diagrams/uncommitted-secret.mmd");
@@ -1020,13 +1056,23 @@ fn feature_line_layer_reroute_isolates_siblings_and_undo_restores_layers() {
     let unconfirmed = fx.layr(&fx.main, ["undo"]).fails().unwrap().stderr;
     assert!(unconfirmed.contains("shared state") && unconfirmed.contains(land_op), "{unconfirmed}");
     let refused_undo = fx.layr(&fx.main, ["undo", "--op", land_op]).fails().unwrap().stderr;
-    assert!(refused_undo.contains("uncommitted-secret.mmd"), "undo narrowing encrypted layer with uncommitted sibling secret must be refused: {refused_undo}");
+    assert!(
+        refused_undo.contains("uncommitted-secret.mmd"),
+        "undo narrowing encrypted layer with uncommitted sibling secret must be refused: {refused_undo}"
+    );
     fs::remove_file(&leak_file).unwrap();
 
     // Once the uncommitted secret is removed, undo succeeds and restores `layers.paths_json`.
     fx.layr(&fx.main, ["undo", "--op", land_op, "--json"]).ok().unwrap();
     for dir in [&fx.line("other"), &fx.main] {
-        assert!(fx.layr(dir, ["status", "--json"]).ok().unwrap().json_value().unwrap()["changes_by_layer"].as_object().unwrap().is_empty(), "dirty after land undo: {}", dir.display());
+        assert!(
+            fx.layr(dir, ["status", "--json"]).ok().unwrap().json_value().unwrap()["changes_by_layer"]
+                .as_object()
+                .unwrap()
+                .is_empty(),
+            "dirty after land undo: {}",
+            dir.display()
+        );
     }
 }
 
@@ -1035,8 +1081,7 @@ fn feature_line_layer_reroute_isolates_siblings_and_undo_restores_layers() {
 #[test]
 fn nested_cargo_workspace_glob_cache_promotion_rebuilds_zero_units() {
     let fx = RepoFixture::init("cost-cargo-nested-glob", "demo");
-    if !has_trusted_ctime(&fx)
-        || !std::process::Command::new("cargo").arg("--version").output().is_ok_and(|o| o.status.success())
+    if !has_trusted_ctime(&fx) || !std::process::Command::new("cargo").arg("--version").output().is_ok_and(|o| o.status.success())
     {
         return;
     }
@@ -1044,7 +1089,11 @@ fn nested_cargo_workspace_glob_cache_promotion_rebuilds_zero_units() {
     fs::create_dir_all(fx.main.join("crates/app/bin_b/src")).unwrap();
     fs::write(fx.main.join("layr.toml"), "[caches.cargo]\npath = \"target\"\nadapter = \"cargo\"\n").unwrap();
     fs::write(fx.main.join("Cargo.toml"), "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*/*\"]\n").unwrap();
-    fs::write(fx.main.join("crates/domain/core_a/Cargo.toml"), "[package]\nname = \"core_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    fs::write(
+        fx.main.join("crates/domain/core_a/Cargo.toml"),
+        "[package]\nname = \"core_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
     fs::write(fx.main.join("crates/domain/core_a/src/lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
     fs::write(fx.main.join("crates/app/bin_b/Cargo.toml"), "[package]\nname = \"bin_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncore_a = { path = \"../../domain/core_a\" }\n").unwrap();
     fs::write(fx.main.join("crates/app/bin_b/src/main.rs"), "fn main() { println!(\"{}\", core_a::v()); }\n").unwrap();
@@ -1074,10 +1123,14 @@ fn nested_cargo_workspace_glob_cache_promotion_rebuilds_zero_units() {
     assert_cost!(post_cost, { FilesHashed == 0, CacheMiss == 0, DbOpens <= 6, SqlWriteTxns <= 2 });
     let post = fx.line("post");
     let check = fx.sb.cmd("cargo", Some(&post), ["check", "-v", "--offline", "--workspace"]).ok().unwrap();
-    let rebuilt: Vec<&str> = check.stderr.lines().filter(|l| {
-        let t = l.trim_start();
-        t.starts_with("Compiling ") || t.starts_with("Checking ")
-    }).collect();
+    let rebuilt: Vec<&str> = check
+        .stderr
+        .lines()
+        .filter(|l| {
+            let t = l.trim_start();
+            t.starts_with("Compiling ") || t.starts_with("Checking ")
+        })
+        .collect();
     assert!(rebuilt.is_empty(), "post-land fork must rebuild 0 units, got: {rebuilt:?}\nstderr:\n{}", check.stderr);
     let (_, st_cost) = fx.layr(&post, ["status", "--json"]).measure().unwrap();
     assert_cost!(st_cost, { FilesHashed == 0, SqlWriteTxns == 0, DbOpens <= 6 });

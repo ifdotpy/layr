@@ -1,8 +1,8 @@
 #![cfg(target_os = "linux")]
 
+use crate::support::{assert_ok, layr_bin, layr_ok, run_layr, tmp_dir};
 use std::fs;
 use std::process::Command;
-use crate::support::{assert_ok, layr_bin, layr_ok, run_layr, tmp_dir};
 
 #[test]
 fn cli_live_host_fuse3_mount_checkpoint_fork_overlap_fsmonitor_and_run() {
@@ -63,10 +63,7 @@ fn cli_live_host_fuse3_mount_checkpoint_fork_overlap_fsmonitor_and_run() {
 
     // Verify reading BOTH Git lower + encrypted private layer live through kernel FUSE3!
     assert_eq!(fs::read_to_string(dir_a.join("src.txt")).unwrap(), "hello-from-git-tree\n");
-    assert_eq!(
-        fs::read_to_string(dir_a.join(".env.secret")).unwrap(),
-        "TOKEN=decrypted-through-fuse3\n"
-    );
+    assert_eq!(fs::read_to_string(dir_a.join(".env.secret")).unwrap(), "TOKEN=decrypted-through-fuse3\n");
     // Verify managed symlink for `target` points to native host cache dir (0% FUSE compile overhead!)
     let target_link = fs::read_link(dir_a.join("target")).unwrap();
     assert!(target_link.to_string_lossy().contains("caches/live-a/target"));
@@ -121,24 +118,27 @@ fn cli_live_host_fuse3_mount_checkpoint_fork_overlap_fsmonitor_and_run() {
     assert_eq!(fs::read_to_string(dir_fk.join("src.txt")).unwrap(), "edited-in-live-fuse3\n");
 
     // 7. Live ephemeral FUSE3 `layr2 run @`!
-    let run_out = run_layr(
-        &home,
-        Some(&dir_a),
-        &["run", "@", "--", "sh", "-c", "cat src.txt && cat .env.secret"],
-    );
+    let run_out = run_layr(&home, Some(&dir_a), &["run", "@", "--", "sh", "-c", "cat src.txt && cat .env.secret"]);
     let run_stdout = assert_ok(&run_out, "run @ fuse3");
     let run_stderr = String::from_utf8_lossy(&run_out.stderr);
     assert!(run_stdout.contains("hello-from-git-tree"));
     assert!(run_stdout.contains("TOKEN=decrypted-through-fuse3"));
     assert!(run_stderr.contains("[layr run/fuse3]"), "expected live fuse3 run: {run_stderr}");
 
-    let work = run_layr(&home, Some(&dir_a), &["--json", "run", "--work", "--", "sh", "-c", "cat src.txt && git status --porcelain -- target"]);
+    let work = run_layr(
+        &home,
+        Some(&dir_a),
+        &["--json", "run", "--work", "--", "sh", "-c", "cat src.txt && git status --porcelain -- target"],
+    );
     let digest: layr_api::RunDigest = serde_json::from_str(&assert_ok(&work, "work on FUSE")).unwrap();
     assert_eq!(digest.tail, ["edited-in-live-fuse3"]);
     assert_eq!(digest.run.unwrap().freshness, "current");
 
-    let failure = run_layr(&home, Some(&dir_a), &["--json", "run", "--freeze-on-fail", "--", "sh", "-c",
-        "echo output > target/crash.txt; rm layr.toml; exit 23"]);
+    let failure = run_layr(
+        &home,
+        Some(&dir_a),
+        &["--json", "run", "--freeze-on-fail", "--", "sh", "-c", "echo output > target/crash.txt; rm layr.toml; exit 23"],
+    );
     assert_eq!(failure.status.code(), Some(23), "{failure:?}");
     let digest: layr_api::RunDigest = serde_json::from_slice(&failure.stdout).unwrap();
     let out = home.join("failed-fuse");
@@ -147,7 +147,7 @@ fn cli_live_host_fuse3_mount_checkpoint_fork_overlap_fsmonitor_and_run() {
     assert!(!out.join("state/.git").is_symlink());
 
     // 7b. Live VFS Agent Guardrails: `--no-private --allow-write src/**`!
-    let new_guard = layr_ok(&home, Some(&main_dir), &[ "line", "new", "agent-guarded", "--no-private", "--allow-write", "src/**", ]);
+    let new_guard = layr_ok(&home, Some(&main_dir), &["line", "new", "agent-guarded", "--no-private", "--allow-write", "src/**"]);
     assert!(new_guard.contains("live FUSE3"));
     let dir_g = home.join("projects/vfstest/lines/agent-guarded");
     // Private layer `.env.secret` MUST be invisible!

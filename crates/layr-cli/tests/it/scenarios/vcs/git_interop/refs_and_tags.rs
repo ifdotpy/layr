@@ -14,40 +14,21 @@ fn git_ref_and_tag_lifecycle() {
     fs::write(main.join("hello.txt"), "hi\n").unwrap();
     sb.layr(layr_bin(), Some(&main), ["snap", "-m", "initial"]).ok().unwrap();
 
-    sb.layr(layr_bin(), Some(&main), ["git", "tag", "v0.1.0"])
-        .ok()
-        .unwrap();
-    sb.layr(layr_bin(), Some(&main), ["git", "ref", "set", "refs/heads/scratch", "@"])
-        .ok()
-        .unwrap();
+    sb.layr(layr_bin(), Some(&main), ["git", "tag", "v0.1.0"]).ok().unwrap();
+    sb.layr(layr_bin(), Some(&main), ["git", "ref", "set", "refs/heads/scratch", "@"]).ok().unwrap();
 
-    let refs = sb
-        .layr(layr_bin(), Some(&main), ["git", "ref", "list", "--json"])
-        .ok()
-        .unwrap();
+    let refs = sb.layr(layr_bin(), Some(&main), ["git", "ref", "list", "--json"]).ok().unwrap();
     assert!(refs.stdout.contains("refs/tags/v0.1.0"), "missing tag: {}", refs.stdout);
     assert!(refs.stdout.contains("refs/heads/scratch"), "missing ref: {}", refs.stdout);
 
     // Immutable tag cannot be deleted; mutable branch ref can.
-    let del_tag = sb
-        .layr(layr_bin(), Some(&main), ["git", "ref", "delete", "refs/tags/v0.1.0"])
-        .run()
-        .unwrap();
+    let del_tag = sb.layr(layr_bin(), Some(&main), ["git", "ref", "delete", "refs/tags/v0.1.0"]).run().unwrap();
     assert!(!del_tag.success && del_tag.stderr.contains("immutable"), "got stderr: {}", del_tag.stderr);
 
-    sb.layr(layr_bin(), Some(&main), ["git", "ref", "delete", "refs/heads/scratch"])
-        .ok()
-        .unwrap();
+    sb.layr(layr_bin(), Some(&main), ["git", "ref", "delete", "refs/heads/scratch"]).ok().unwrap();
 
-    let after = sb
-        .layr(layr_bin(), Some(&main), ["git", "ref", "list", "--json"])
-        .ok()
-        .unwrap();
-    assert!(
-        !after.stdout.contains("refs/heads/scratch"),
-        "deleted ref still listed: {}",
-        after.stdout
-    );
+    let after = sb.layr(layr_bin(), Some(&main), ["git", "ref", "list", "--json"]).ok().unwrap();
+    assert!(!after.stdout.contains("refs/heads/scratch"), "deleted ref still listed: {}", after.stdout);
 }
 
 /// List and import native-only Git refs (tags, nested tags, blob tags, unknown history) so `layr close` succeeds.
@@ -129,21 +110,33 @@ fn native_ref_list_and_import_unblocks_close() {
     assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&still.stdout).unwrap().len(), 7);
 
     // 6. Selective import imports only the requested ref and prints the exact full ref deletion hint.
-    let one = sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "w", "refs/tags/archive/ann-known"]).ok().unwrap();
+    let one =
+        sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "w", "refs/tags/archive/ann-known"]).ok().unwrap();
     assert!(one.stdout.contains("without `--branch` publishes every recorded tag"), "stdout: {}", one.stdout);
     assert!(one.stdout.contains("layr git ref delete refs/tags/archive/ann-known"), "stdout: {}", one.stdout);
     let rem = sb.layr(layr_bin(), Some(&main), ["git", "ref", "native", "w", "--json"]).ok().unwrap();
     assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&rem.stdout).unwrap().len(), 6);
 
     // 7. Full import of remaining refs in `w` (leaving light-known for step 11 undo test) imports objects, history, tags, and private ref.
-    let imp = sb.layr(layr_bin(), Some(&main), [
-        "git", "ref", "import", "--line", "w",
-        "refs/tags/archive/light-unknown",
-        "refs/tags/archive/ann-unknown",
-        "refs/tags/archive/nested",
-        "refs/tags/archive/blob-tag",
-        "refs/worktree/pin-native",
-    ]).ok().unwrap();
+    let imp = sb
+        .layr(
+            layr_bin(),
+            Some(&main),
+            [
+                "git",
+                "ref",
+                "import",
+                "--line",
+                "w",
+                "refs/tags/archive/light-unknown",
+                "refs/tags/archive/ann-unknown",
+                "refs/tags/archive/nested",
+                "refs/tags/archive/blob-tag",
+                "refs/worktree/pin-native",
+            ],
+        )
+        .ok()
+        .unwrap();
     assert!(imp.stdout.contains("Imported 5 ref(s)"), "stdout: {}", imp.stdout);
     assert!(imp.stdout.contains("without `--branch` publishes every recorded tag"), "stdout: {}", imp.stdout);
     assert!(!imp.stdout.contains("refs/tags/<name>"), "multi-tag notice must use a real ref name: {}", imp.stdout);
@@ -151,7 +144,9 @@ fn native_ref_list_and_import_unblocks_close() {
     assert_eq!(
         serde_json::from_str::<Vec<serde_json::Value>>(
             &sb.layr(layr_bin(), Some(&main), ["git", "ref", "native", "w", "--json"]).ok().unwrap().stdout
-        ).unwrap().len(),
+        )
+        .unwrap()
+        .len(),
         1
     );
 
@@ -160,10 +155,7 @@ fn native_ref_list_and_import_unblocks_close() {
         sb.layr(layr_bin(), Some(&main), ["git", "rev-parse", "archive/ann-unknown"]).ok().unwrap().stdout.trim(),
         native_tip
     );
-    assert_eq!(
-        sb.layr(layr_bin(), Some(&main), ["git", "rev-parse", "archive/nested"]).ok().unwrap().stdout.trim(),
-        native_tip
-    );
+    assert_eq!(sb.layr(layr_bin(), Some(&main), ["git", "rev-parse", "archive/nested"]).ok().unwrap().stdout.trim(), native_tip);
     let log = sb.layr(layr_bin(), Some(&main), ["log", "archive/ann-unknown", "-n", "5"]).ok().unwrap();
     assert!(log.stdout.contains("native commit 2") && log.stdout.contains("native commit 1"), "log: {}", log.stdout);
 
@@ -173,8 +165,14 @@ fn native_ref_list_and_import_unblocks_close() {
     let repo = layr_core::Repo::open(sb.home(), "demo").unwrap();
     assert_eq!(repo.get_ref("main", "refs/tags/archive/ann-known").unwrap().unwrap().target_oid, ann_known_oid);
     assert_eq!(repo.get_ref("main", "refs/tags/archive/nested").unwrap().unwrap().target_oid, nested_oid);
-    assert_eq!(repo.pool.get_git_object(&layr_objects::GitOid::from_hex(&ann_unknown_oid).unwrap()).unwrap().0, layr_objects::GitObjKind::Tag);
-    assert_eq!(repo.pool.get_git_object(&layr_objects::GitOid::from_hex(&nested_oid).unwrap()).unwrap().0, layr_objects::GitObjKind::Tag);
+    assert_eq!(
+        repo.pool.get_git_object(&layr_objects::GitOid::from_hex(&ann_unknown_oid).unwrap()).unwrap().0,
+        layr_objects::GitObjKind::Tag
+    );
+    assert_eq!(
+        repo.pool.get_git_object(&layr_objects::GitOid::from_hex(&nested_oid).unwrap()).unwrap().0,
+        layr_objects::GitObjKind::Tag
+    );
     assert!(repo.get_commit(&native_tip).unwrap().is_some());
 
     // 10. Imported tags are mutable by default so unwanted tags can be deleted before pushing to a Git remote,
@@ -190,20 +188,23 @@ fn native_ref_list_and_import_unblocks_close() {
     // 11. Importing a tag that conflicts with an existing immutable Layr tag fails closed.
     sb.layr(layr_bin(), Some(&main), ["git", "tag", "archive/conflict", "@"]).ok().unwrap();
     git(&w2, &["tag", "-fa", "archive/conflict", "-m", "native ann", &base_oid]);
-    let conflict = sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "w2", "refs/tags/archive/conflict"]).run().unwrap();
+    let conflict =
+        sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "w2", "refs/tags/archive/conflict"]).run().unwrap();
     assert!(!conflict.success && conflict.stderr.contains("already exists in Layr"), "stderr: {}", conflict.stderr);
 
     // Importing the non-conflicting lightweight tag in w2 still succeeds, and `layr undo --op` reverts it.
     sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "w2", "refs/tags/archive/light-known"]).ok().unwrap();
     assert_eq!(repo.get_ref("main", "refs/tags/archive/light-known").unwrap().unwrap().target_oid, base_oid);
-    let ops: Vec<serde_json::Value> = serde_json::from_str(&sb.layr(layr_bin(), Some(&main), ["undo", "--log", "--json"]).ok().unwrap().stdout).unwrap();
+    let ops: Vec<serde_json::Value> =
+        serde_json::from_str(&sb.layr(layr_bin(), Some(&main), ["undo", "--log", "--json"]).ok().unwrap().stdout).unwrap();
     let op_id = ops[0]["op_id"].as_str().unwrap();
     sb.layr(layr_bin(), Some(&main), ["undo", "--op", op_id]).ok().unwrap();
     assert!(repo.get_ref("main", "refs/tags/archive/light-known").unwrap().is_none());
 
     // 12. Symbolic refs and active line branches are refused on import.
     git(&w2, &["symbolic-ref", "refs/tags/archive/sym", "refs/heads/main"]);
-    let sym_err = sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "w2", "refs/tags/archive/sym"]).run().unwrap();
+    let sym_err =
+        sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "w2", "refs/tags/archive/sym"]).run().unwrap();
     assert!(!sym_err.success && sym_err.stderr.contains("symbolic Git ref"), "stderr: {}", sym_err.stderr);
     git(&w2, &["symbolic-ref", "-d", "refs/tags/archive/sym"]);
     fs::write(w2.join("drifted.txt"), "drift\n").unwrap();
@@ -230,7 +231,10 @@ fn native_ref_list_and_import_unblocks_close() {
     sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "main", "refs/keep/archive"]).ok().unwrap();
     assert_eq!(repo.get_ref("main", "refs/keep/archive").unwrap().unwrap().target_oid, v2_oid);
     git(&main, &["tag", "archive/imm-tag", &v2_oid]);
-    let imm_out = sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "main", "--immutable", "refs/tags/archive/imm-tag"]).ok().unwrap();
+    let imm_out = sb
+        .layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "main", "--immutable", "refs/tags/archive/imm-tag"])
+        .ok()
+        .unwrap();
     assert!(imm_out.stdout.contains("without `--branch` publishes every recorded tag"), "stdout: {}", imm_out.stdout);
     assert!(!imm_out.stdout.contains("layr git ref delete"), "immutable import must not suggest delete: {}", imm_out.stdout);
 
@@ -242,10 +246,7 @@ fn native_ref_list_and_import_unblocks_close() {
         cur_oid = git(&main, &["rev-parse", &format!("refs/tags/{tname}")]);
     }
     sb.layr(layr_bin(), Some(&main), ["git", "ref", "import", "--line", "main", "refs/tags/archive/deep-17"]).ok().unwrap();
-    assert_eq!(
-        sb.layr(layr_bin(), Some(&main), ["git", "rev-parse", "archive/deep-17"]).ok().unwrap().stdout.trim(),
-        v2_oid
-    );
+    assert_eq!(sb.layr(layr_bin(), Some(&main), ["git", "rev-parse", "archive/deep-17"]).ok().unwrap().stdout.trim(), v2_oid);
 }
 
 /// Shared-git worktree-private refs block `layr close`, listing/dry-run write zero files, and symlinked `.git` is refused.
@@ -280,22 +281,25 @@ fn native_ref_shared_worktree_readonly_and_symlink_guards() {
 
     // 2. Listing and `--dry-run` perform zero writes across the entire project directory.
     let proj_dir = sb.home().join("projects/demo");
-    let snap_tree = |root: &std::path::Path| -> std::collections::BTreeMap<std::path::PathBuf, (u64, Option<std::time::SystemTime>)> {
-        let mut out = std::collections::BTreeMap::new();
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(d) = stack.pop() {
-            if let Ok(rd) = fs::read_dir(&d) {
-                for e in rd.flatten() {
-                    let p = e.path();
-                    if let Ok(m) = fs::symlink_metadata(&p) {
-                        out.insert(p.clone(), (m.len(), m.modified().ok()));
-                        if m.is_dir() { stack.push(p); }
+    let snap_tree =
+        |root: &std::path::Path| -> std::collections::BTreeMap<std::path::PathBuf, (u64, Option<std::time::SystemTime>)> {
+            let mut out = std::collections::BTreeMap::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(d) = stack.pop() {
+                if let Ok(rd) = fs::read_dir(&d) {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        if let Ok(m) = fs::symlink_metadata(&p) {
+                            out.insert(p.clone(), (m.len(), m.modified().ok()));
+                            if m.is_dir() {
+                                stack.push(p);
+                            }
+                        }
                     }
                 }
             }
-        }
-        out
-    };
+            out
+        };
     let before = snap_tree(&proj_dir);
     let listed = sb.layr(layr_bin(), Some(&main), ["git", "ref", "native", "--json"]).ok().unwrap();
     assert!(listed.stdout.contains("refs/worktree/keep"), "stdout: {}", listed.stdout);
@@ -320,7 +324,11 @@ fn native_ref_shared_worktree_readonly_and_symlink_guards() {
         let orig = fs::read_to_string(&alt).unwrap();
         fs::write(&alt, format!("{orig}{}\n", ext.join(".git/objects").display())).unwrap();
         let alt_err = sb.layr(layr_bin(), Some(&main), ["git", "ref", "native", "main"]).run().unwrap();
-        assert!(!alt_err.success && alt_err.stderr.contains("does not have a valid shared Layr Git registration"), "stderr: {}", alt_err.stderr);
+        assert!(
+            !alt_err.success && alt_err.stderr.contains("does not have a valid shared Layr Git registration"),
+            "stderr: {}",
+            alt_err.stderr
+        );
         fs::write(&alt, &orig).unwrap();
     }
 }

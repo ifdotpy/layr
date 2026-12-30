@@ -8,9 +8,7 @@ use std::process::Command;
 
 fn layr_cmd(home: &Path, cwd: &Path) -> Command {
     let mut cmd = Command::new(crate::support::layr_bin());
-    cmd.current_dir(cwd)
-        .env("LAYR_HOME", home)
-        .env("LAYR_ROOT", home.join("root"));
+    cmd.current_dir(cwd).env("LAYR_HOME", home).env("LAYR_ROOT", home.join("root"));
     cmd
 }
 
@@ -34,12 +32,16 @@ impl TmpHome {
 }
 
 impl AsRef<Path> for TmpHome {
-    fn as_ref(&self) -> &Path { &self.0 }
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
 }
 
 impl std::ops::Deref for TmpHome {
     type Target = Path;
-    fn deref(&self) -> &Path { &self.0 }
+    fn deref(&self) -> &Path {
+        &self.0
+    }
 }
 
 impl TmpHome {
@@ -71,7 +73,9 @@ impl TmpHome {
 
 impl Drop for TmpHome {
     fn drop(&mut self) {
-        if self.0.exists() && let Err(e) = self.remove_inner() {
+        if self.0.exists()
+            && let Err(e) = self.remove_inner()
+        {
             eprintln!("TmpHome cleanup failed for {}: {e}", self.0.display());
         }
     }
@@ -113,10 +117,7 @@ fn dead_host_force_close_detaches_enotconn_mount_and_core_guard_blocks_raw_delet
     assert!(repo.get_line("dead-line")?.is_none());
     assert!(!dead_dir.exists());
     let rows = layr_objects::mountinfo::read()?;
-    assert!(
-        !rows.iter().any(|r| r.is_layr_source("demo/dead-line")),
-        "stale mount remained in mountinfo: {rows:?}"
-    );
+    assert!(!rows.iter().any(|r| r.is_layr_source("demo/dead-line")), "stale mount remained in mountinfo: {rows:?}");
     drop(host);
     home.cleanup()?;
     Ok(())
@@ -149,17 +150,14 @@ fn land_close_preserves_merge_success_on_close_failure_and_close_expect_tip_guar
     run_ok(&home, &stash_dir, &["snap", "-m", "v2"]);
     // Create a private native Git worktree ref so unforced close fails after landing.
     let tip = repo.get_line("stash-line")?.unwrap().layer_heads["main"].clone();
-    let st = Command::new("git")
-        .current_dir(&stash_dir)
-        .args(["update-ref", "refs/worktree/keep", &tip])
-        .output()?;
+    let st = Command::new("git").current_dir(&stash_dir).args(["update-ref", "refs/worktree/keep", &tip]).output()?;
     assert!(st.status.success(), "{st:?}");
 
     let cmd_out = layr_cmd(&home, &stash_dir).args(["--json", "land", "--close"]).output()?;
     assert!(!cmd_out.status.success(), "land --close must exit non-zero when close fails: {cmd_out:?}");
     let raw_out = String::from_utf8_lossy(&cmd_out.stdout);
-    let out: Value = serde_json::from_str(&raw_out)
-        .unwrap_or_else(|e| panic!("failed to parse land --json output: {e}; raw={raw_out:?}"));
+    let out: Value =
+        serde_json::from_str(&raw_out).unwrap_or_else(|e| panic!("failed to parse land --json output: {e}; raw={raw_out:?}"));
     assert_eq!(fs::read_to_string(main.join("f.txt"))?, "v2\n");
     assert!(
         out["kept_open_reason"].as_str().is_some_and(|s| s.contains("close failed after landing")),
@@ -180,10 +178,7 @@ fn legacy_null_storage_id_fuse_line_reports_clear_error_and_retires_dirs_on_forc
 
     repo.line_new("legacy-fuse", None, None)?;
     repo.db.write(|tx| {
-        tx.execute(
-            "UPDATE lines SET mount_kind = 'fuse', storage_id = NULL WHERE name = 'legacy-fuse'",
-            [],
-        )?;
+        tx.execute("UPDATE lines SET mount_kind = 'fuse', storage_id = NULL WHERE name = 'legacy-fuse'", [])?;
         Ok(())
     })?;
     for rel in ["vfs-state/legacy-fuse", "git/legacy-fuse.git", "checkpoints/legacy-fuse"] {

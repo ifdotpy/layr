@@ -1,8 +1,8 @@
 //! `layr cache seed-cc`: seed `layr-cc` action cache from a warm Ninja/GN out-dir or compdb.
 
 use crate::context::CliCtx;
-use anyhow::{bail, Result};
-use layr_cache::{seed_from_compdb_file, seed_from_ninja_dir, ActionExecCtx, SeedOptions};
+use anyhow::{Result, bail};
+use layr_cache::{ActionExecCtx, SeedOptions, seed_from_compdb_file, seed_from_ninja_dir};
 use std::path::PathBuf;
 
 #[derive(clap::Args, Debug, Clone)]
@@ -29,11 +29,7 @@ pub fn cmd_cache_seed_cc(ctx: &CliCtx, args: CacheSeedCcArgs) -> Result<()> {
         bail!("pass --ninja-dir <dir> or --compdb <file>");
     }
     let repo = ctx.open_repo()?;
-    let opts = SeedOptions {
-        jobs: args.jobs,
-        limit: args.limit,
-        env: ActionExecCtx::from_current_process().env,
-    };
+    let opts = SeedOptions { jobs: args.jobs, limit: args.limit, env: ActionExecCtx::from_current_process().env };
     let report = if let Some(dir) = &args.ninja_dir {
         let abs_dir = if dir.is_absolute() { dir.clone() } else { ctx.cwd.join(dir) };
         seed_from_ninja_dir(&repo.pool, &repo.db, &abs_dir, args.ninja.as_deref(), &opts)?
@@ -79,26 +75,40 @@ mod tests {
         let _repo = Repo::init(&home, "proj").unwrap();
         let ctx = CliCtx::explicit(Some(home), Some("proj".into()), None, true, root.clone()).unwrap();
 
-        let err = cmd_cache_seed_cc(&ctx, CacheSeedCcArgs {
-            ninja_dir: None, compdb: None, ninja: None, jobs: None, limit: None,
-        }).unwrap_err();
+        let err =
+            cmd_cache_seed_cc(&ctx, CacheSeedCcArgs { ninja_dir: None, compdb: None, ninja: None, jobs: None, limit: None })
+                .unwrap_err();
         assert!(err.to_string().contains("--ninja-dir"));
 
         if Command::new("clang++").arg("--version").output().is_ok_and(|o| o.status.success()) {
             let out = root.join("out");
             fs::create_dir_all(&out).unwrap();
             fs::write(out.join("x.cc"), "int x() { return 9; }\n").unwrap();
-            assert!(Command::new("clang++").current_dir(&out).args(["-MMD", "-MF", "x.o.d", "-c", "x.cc", "-o", "x.o"]).status().unwrap().success());
+            assert!(
+                Command::new("clang++")
+                    .current_dir(&out)
+                    .args(["-MMD", "-MF", "x.o.d", "-c", "x.cc", "-o", "x.o"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
             let compdb = out.join("compile_commands.json");
-            fs::write(&compdb, serde_json::json!([{
-                "directory": out.to_string_lossy(),
-                "command": "sccache clang++ -MMD -MF x.o.d -c x.cc -o x.o",
-                "file": "x.cc",
-                "output": "x.o"
-            }]).to_string()).unwrap();
-            cmd_cache_seed_cc(&ctx, CacheSeedCcArgs {
-                ninja_dir: None, compdb: Some(compdb), ninja: None, jobs: Some(1), limit: Some(10),
-            }).unwrap();
+            fs::write(
+                &compdb,
+                serde_json::json!([{
+                    "directory": out.to_string_lossy(),
+                    "command": "sccache clang++ -MMD -MF x.o.d -c x.cc -o x.o",
+                    "file": "x.cc",
+                    "output": "x.o"
+                }])
+                .to_string(),
+            )
+            .unwrap();
+            cmd_cache_seed_cc(
+                &ctx,
+                CacheSeedCcArgs { ninja_dir: None, compdb: Some(compdb), ninja: None, jobs: Some(1), limit: Some(10) },
+            )
+            .unwrap();
         }
         let _ = fs::remove_dir_all(&root);
     }

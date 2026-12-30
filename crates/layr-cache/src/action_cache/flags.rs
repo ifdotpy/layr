@@ -21,54 +21,220 @@ pub(super) enum Shape {
 }
 
 pub(super) const UBSAN: &[&str] = &[
-    "undefined", "integer", "bounds", "nullability", "alignment", "array-bounds", "bool", "builtin",
-    "enum", "float-cast-overflow", "float-divide-by-zero", "implicit-conversion",
-    "implicit-integer-truncation", "implicit-integer-sign-change", "integer-divide-by-zero",
-    "local-bounds", "nonnull-attribute", "null", "nullability-arg", "nullability-assign",
-    "nullability-return", "object-size", "pointer-overflow", "return", "returns-nonnull-attribute",
-    "shift", "shift-base", "shift-exponent", "signed-integer-overflow", "unreachable",
-    "unsigned-integer-overflow", "unsigned-shift-base", "vla-bound", "alloc-token",
+    "undefined",
+    "integer",
+    "bounds",
+    "nullability",
+    "alignment",
+    "array-bounds",
+    "bool",
+    "builtin",
+    "enum",
+    "float-cast-overflow",
+    "float-divide-by-zero",
+    "implicit-conversion",
+    "implicit-integer-truncation",
+    "implicit-integer-sign-change",
+    "integer-divide-by-zero",
+    "local-bounds",
+    "nonnull-attribute",
+    "null",
+    "nullability-arg",
+    "nullability-assign",
+    "nullability-return",
+    "object-size",
+    "pointer-overflow",
+    "return",
+    "returns-nonnull-attribute",
+    "shift",
+    "shift-base",
+    "shift-exponent",
+    "signed-integer-overflow",
+    "unreachable",
+    "unsigned-integer-overflow",
+    "unsigned-shift-base",
+    "vla-bound",
+    "alloc-token",
 ];
 
-fn word(v: &str) -> bool { !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric()) }
-fn digits(v: &str) -> bool { !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) }
-fn dotted(v: &str) -> bool { !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) }
-fn version(v: &str) -> bool { !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.') }
-fn some(v: &str) -> bool { !v.is_empty() }
+fn word(v: &str) -> bool {
+    !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+fn digits(v: &str) -> bool {
+    !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())
+}
+fn dotted(v: &str) -> bool {
+    !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+fn version(v: &str) -> bool {
+    !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+fn some(v: &str) -> bool {
+    !v.is_empty()
+}
 /// Explicit CPUs are deterministic; `native` depends on the host.
-fn cpu(v: &str) -> bool { v.split('+').next().is_some_and(|b| !b.is_empty() && !b.eq_ignore_ascii_case("native")) }
+fn cpu(v: &str) -> bool {
+    v.split('+').next().is_some_and(|b| !b.is_empty() && !b.eq_ignore_ascii_case("native"))
+}
 
 /// Driver flags accepted for both Clang and GCC. Checked against real `clang` in `flag_tests.rs`.
 pub(super) const DRIVER: &[(Shape, &[&str])] = &[
-    (Exact, &[
-        "-g", "-g0", "-g1", "-g2", "-g3", "-gline-tables-only", "-ggdb", "-gsimple-template-names", "-gno-simple-template-names",
-        "-grecord-command-line", "-gno-record-command-line", "-grecord-gcc-switches", "-gno-record-gcc-switches",
-        "-O", "-O0", "-O1", "-O2", "-O3", "-Os", "-Oz", "-Og", "-Ofast", "-fstack-protector-strong", "-fstack-protector-all",
-        "-moutline", "-mno-outline", "-mmark-bti-property", "-pthread", "-pipe", "-pedantic", "-pedantic-errors", "-w",
-        "-nostdinc", "-nostdinc++", "-m32", "-m64",
-    ]),
-    (Toggle, &[
-        "-fPIC", "-fpic", "-fPIE", "-fpie", "-fexceptions", "-frtti", "-ffunction-sections", "-fdata-sections",
-        "-funique-section-names", "-faddrsig", "-fomit-frame-pointer", "-fvisibility-inlines-hidden", "-fstrict-aliasing",
-        "-fcommon", "-fcolor-diagnostics", "-fmath-errno", "-fsigned-zeros", "-funwind-tables", "-fasynchronous-unwind-tables",
-        "-frecord-command-line", "-frecord-gcc-switches", "-fdelete-null-pointer-checks", "-fstrict-overflow", "-fident",
-        "-fstack-protector", "-fmerge-all-constants", "-flifetime-dse", "-fcomplete-member-pointers",
-        "-fdiagnostics-show-inlining-chain", "-ftree-vectorize", "-fvectorize", "-fslp-vectorize", "-fobjc-weak", "-fblocks",
-        "-fobjc-arc", "-fobjc-arc-exceptions", "-fmodule-local-hints", "-fsized-deallocation", "-falign-functions",
-        "-fobjc-exceptions", "-fshort-enums", "-fparse-all-comments", "-fexperimental-relative-c++-abi-vtables",
-        "-mmmx", "-msse", "-msse2", "-msse3", "-mssse3", "-msse4.1", "-msse4.2", "-mavx", "-mavx2", "-mfma", "-mf16c", "-mbmi",
-        "-mbmi2", "-mpopcnt", "-maes", "-mpclmul", "-msha", "-mavx512f", "-mavx512bw", "-mavx512cd", "-mavx512dq", "-mavx512vl",
-        "-mavx512vnni", "-mavx512vbmi", "-mavx512fp16", "-mavx512bf16", "-mavxvnni", "-mavxvnniint8", "-mgfni", "-mamx-int8",
-        "-mamx-tile", "-mamx-fp16",
-    ]),
-    (Prefix, &[
-        "-D", "-U", "-I", "-F", "-iframework", "-isystem", "-iquote", "-idirafter", "-std=", "-stdlib=", "--target=", "--sysroot=",
-        "-fvisibility=", "-fdebug-prefix-map=", "-ffile-prefix-map=", "-fmacro-prefix-map=", "-gdwarf-",
-    ]),
+    (
+        Exact,
+        &[
+            "-g",
+            "-g0",
+            "-g1",
+            "-g2",
+            "-g3",
+            "-gline-tables-only",
+            "-ggdb",
+            "-gsimple-template-names",
+            "-gno-simple-template-names",
+            "-grecord-command-line",
+            "-gno-record-command-line",
+            "-grecord-gcc-switches",
+            "-gno-record-gcc-switches",
+            "-O",
+            "-O0",
+            "-O1",
+            "-O2",
+            "-O3",
+            "-Os",
+            "-Oz",
+            "-Og",
+            "-Ofast",
+            "-fstack-protector-strong",
+            "-fstack-protector-all",
+            "-moutline",
+            "-mno-outline",
+            "-mmark-bti-property",
+            "-pthread",
+            "-pipe",
+            "-pedantic",
+            "-pedantic-errors",
+            "-w",
+            "-nostdinc",
+            "-nostdinc++",
+            "-m32",
+            "-m64",
+        ],
+    ),
+    (
+        Toggle,
+        &[
+            "-fPIC",
+            "-fpic",
+            "-fPIE",
+            "-fpie",
+            "-fexceptions",
+            "-frtti",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-funique-section-names",
+            "-faddrsig",
+            "-fomit-frame-pointer",
+            "-fvisibility-inlines-hidden",
+            "-fstrict-aliasing",
+            "-fcommon",
+            "-fcolor-diagnostics",
+            "-fmath-errno",
+            "-fsigned-zeros",
+            "-funwind-tables",
+            "-fasynchronous-unwind-tables",
+            "-frecord-command-line",
+            "-frecord-gcc-switches",
+            "-fdelete-null-pointer-checks",
+            "-fstrict-overflow",
+            "-fident",
+            "-fstack-protector",
+            "-fmerge-all-constants",
+            "-flifetime-dse",
+            "-fcomplete-member-pointers",
+            "-fdiagnostics-show-inlining-chain",
+            "-ftree-vectorize",
+            "-fvectorize",
+            "-fslp-vectorize",
+            "-fobjc-weak",
+            "-fblocks",
+            "-fobjc-arc",
+            "-fobjc-arc-exceptions",
+            "-fmodule-local-hints",
+            "-fsized-deallocation",
+            "-falign-functions",
+            "-fobjc-exceptions",
+            "-fshort-enums",
+            "-fparse-all-comments",
+            "-fexperimental-relative-c++-abi-vtables",
+            "-mmmx",
+            "-msse",
+            "-msse2",
+            "-msse3",
+            "-mssse3",
+            "-msse4.1",
+            "-msse4.2",
+            "-mavx",
+            "-mavx2",
+            "-mfma",
+            "-mf16c",
+            "-mbmi",
+            "-mbmi2",
+            "-mpopcnt",
+            "-maes",
+            "-mpclmul",
+            "-msha",
+            "-mavx512f",
+            "-mavx512bw",
+            "-mavx512cd",
+            "-mavx512dq",
+            "-mavx512vl",
+            "-mavx512vnni",
+            "-mavx512vbmi",
+            "-mavx512fp16",
+            "-mavx512bf16",
+            "-mavxvnni",
+            "-mavxvnniint8",
+            "-mgfni",
+            "-mamx-int8",
+            "-mamx-tile",
+            "-mamx-fp16",
+        ],
+    ),
+    (
+        Prefix,
+        &[
+            "-D",
+            "-U",
+            "-I",
+            "-F",
+            "-iframework",
+            "-isystem",
+            "-iquote",
+            "-idirafter",
+            "-std=",
+            "-stdlib=",
+            "--target=",
+            "--sysroot=",
+            "-fvisibility=",
+            "-fdebug-prefix-map=",
+            "-ffile-prefix-map=",
+            "-fmacro-prefix-map=",
+            "-gdwarf-",
+        ],
+    ),
     (Each(',', &[UBSAN]), &["-fsanitize", "-fsanitize-trap", "-fsanitize-ignore-for-ubsan-feature"]),
     (Each(',', &[UBSAN, &["function"]]), &["-fno-sanitize"]),
     (Each('+', &[&["none", "standard", "bti", "pac-ret", "leaf", "b-key", "pc", "gcs"]]), &["-mbranch-protection"]),
-    (Eq(version), &["-mmacos-version-min", "-mmacosx-version-min", "-miphoneos-version-min", "-mios-version-min", "-mios-simulator-version-min"]),
+    (
+        Eq(version),
+        &[
+            "-mmacos-version-min",
+            "-mmacosx-version-min",
+            "-miphoneos-version-min",
+            "-mios-version-min",
+            "-mios-simulator-version-min",
+        ],
+    ),
     (Eq(cpu), &["-march", "-mcpu", "-mtune"]),
     (Eq(dotted), &["-mtargetos"]),
     (Eq(digits), &["-ferror-limit", "-mprefer-vector-width"]),
@@ -100,10 +266,8 @@ pub(super) const MLLVM: &[(Shape, &[&str])] = &[
 ];
 
 /// `-Xclang <option>` without its own arguments. `-sys-header-deps` changes only the `-MMD` depfile.
-pub(super) const XCLANG: &[(Shape, &[&str])] = &[
-    (Exact, &["-sys-header-deps", "-fno-cxx-modules", "-fno-lifetime-safety-inference"]),
-    (Eq(word), &["-falloc-token-mode"]),
-];
+pub(super) const XCLANG: &[(Shape, &[&str])] =
+    &[(Exact, &["-sys-header-deps", "-fno-cxx-modules", "-fno-lifetime-safety-inference"]), (Eq(word), &["-falloc-token-mode"])];
 
 /// Soundness-hazard flags that `[action_cache] allow_flags` may never admit (extra outputs,
 /// sidecar files, unkeyed inputs, config/plugin indirection, host-dependent tuning,
@@ -111,34 +275,91 @@ pub(super) const XCLANG: &[(Shape, &[&str])] = &[
 /// both single-dash and double-dash GCC/Clang spellings (e.g. `-specs`/`--specs`,
 /// `-coverage`/`--coverage`/`--cover`, `-save-temps`/`--save-temps=obj`) are rejected.
 const DENY_ALLOW_NORM_PREFIXES: &[&str] = &[
-    "specs", "cover", "config", "save-temps", "save-stats", "fuse-ld", "sysroot", "isysroot",
-    "include", "imacros", "iquote", "isystem", "idirafter", "iprefix", "iwithprefix",
-    "fplugin", "fpass-plugin", "fdump-", "fsyntax-only", "emit-ast", "emit-llvm",
-    "fembed-bitcode", "ftime-trace", "ftime-report", "fproc-stat-report",
-    "fsave-optimization-record", "foptimization-record-", "fstack-usage", "fcallgraph-info",
-    "fopt-info", "aux-info", "dumpbase", "dumpdir", "gsplit-dwarf", "fthinlto-index",
-    "fthinlto-link-bitcode", "flto-jobs", "fprofile-", "fcs-profile-", "fmemory-profile",
-    "fcoverage-", "ftest-coverage", "fmodules", "fmodule-", "fprebuilt-module-path",
-    "fimplicit-module-maps", "fbuild-session-file", "fdepscan", "fdepfile-entry",
-    "ivfsoverlay", "fsanitize-coverage-", "fsanitize-blacklist", "fsanitize-ignorelist",
-    "fsanitize-system-ignorelist", "fxray-always-instrument", "fxray-never-instrument",
-    "fxray-attr-list", "print-", "Wa,", "Wl,", "Wp,", "Xclang", "mllvm",
+    "specs",
+    "cover",
+    "config",
+    "save-temps",
+    "save-stats",
+    "fuse-ld",
+    "sysroot",
+    "isysroot",
+    "include",
+    "imacros",
+    "iquote",
+    "isystem",
+    "idirafter",
+    "iprefix",
+    "iwithprefix",
+    "fplugin",
+    "fpass-plugin",
+    "fdump-",
+    "fsyntax-only",
+    "emit-ast",
+    "emit-llvm",
+    "fembed-bitcode",
+    "ftime-trace",
+    "ftime-report",
+    "fproc-stat-report",
+    "fsave-optimization-record",
+    "foptimization-record-",
+    "fstack-usage",
+    "fcallgraph-info",
+    "fopt-info",
+    "aux-info",
+    "dumpbase",
+    "dumpdir",
+    "gsplit-dwarf",
+    "fthinlto-index",
+    "fthinlto-link-bitcode",
+    "flto-jobs",
+    "fprofile-",
+    "fcs-profile-",
+    "fmemory-profile",
+    "fcoverage-",
+    "ftest-coverage",
+    "fmodules",
+    "fmodule-",
+    "fprebuilt-module-path",
+    "fimplicit-module-maps",
+    "fbuild-session-file",
+    "fdepscan",
+    "fdepfile-entry",
+    "ivfsoverlay",
+    "fsanitize-coverage-",
+    "fsanitize-blacklist",
+    "fsanitize-ignorelist",
+    "fsanitize-system-ignorelist",
+    "fxray-always-instrument",
+    "fxray-never-instrument",
+    "fxray-attr-list",
+    "print-",
+    "Wa,",
+    "Wl,",
+    "Wp,",
+    "Xclang",
+    "mllvm",
 ];
 const DENY_ALLOW_RAW_PREFIXES: &[&str] = &["-o", "-M", "-x", "-B", "-I", "-L"];
-const DENY_ALLOW_NORM_EXACT: &[&str] = &[
-    "c", "E", "S", "P", "H", "dM", "dD", "dN", "dI", "dU",
-    "march=native", "mtune=native", "mcpu=native",
-];
+const DENY_ALLOW_NORM_EXACT: &[&str] =
+    &["c", "E", "S", "P", "H", "dM", "dD", "dN", "dI", "dU", "march=native", "mtune=native", "mcpu=native"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum AllowVerdict { Admitted, DeniedHazard, NotListed }
+pub(super) enum AllowVerdict {
+    Admitted,
+    DeniedHazard,
+    NotListed,
+}
 
 fn matches(rules: &[(Shape, &[&str])], arg: &str) -> bool {
     let (name, value) = arg.split_once('=').map_or((arg, None), |(n, v)| (n, Some(v)));
     rules.iter().any(|(shape, names)| match (shape, value) {
         (Exact, None) => names.contains(&arg),
-        (Toggle, None) => names.contains(&arg) || ["-fno-", "-mno-"].iter().any(|no| arg.strip_prefix(no)
-            .is_some_and(|rest| names.iter().any(|n| n[..2] == no[..2] && &n[2..] == rest))),
+        (Toggle, None) => {
+            names.contains(&arg)
+                || ["-fno-", "-mno-"]
+                    .iter()
+                    .any(|no| arg.strip_prefix(no).is_some_and(|rest| names.iter().any(|n| n[..2] == no[..2] && &n[2..] == rest)))
+        }
         (Prefix, _) => names.iter().any(|n| arg.starts_with(n)),
         (Eq(ok), Some(v)) => names.contains(&name) && ok(v),
         (OneOf(set), Some(v)) => names.contains(&name) && set.contains(&v),
@@ -156,8 +377,12 @@ fn warning(arg: &str) -> bool {
 pub(super) fn driver(arg: &str, is_clang: bool) -> bool {
     matches(DRIVER, arg) || (is_clang && matches(DRIVER_CLANG, arg)) || warning(arg)
 }
-pub(super) fn mllvm(arg: &str) -> bool { matches(MLLVM, arg) }
-pub(super) fn xclang(arg: &str) -> bool { matches(XCLANG, arg) }
+pub(super) fn mllvm(arg: &str) -> bool {
+    matches(MLLVM, arg)
+}
+pub(super) fn xclang(arg: &str) -> bool {
+    matches(XCLANG, arg)
+}
 
 /// Check whether `arg` is explicitly listed in `[action_cache] allow_flags` and safe to admit.
 /// Rejects all `--` long options so GCC's unambiguous `--<prefix>` abbreviations (e.g. `--cov`,

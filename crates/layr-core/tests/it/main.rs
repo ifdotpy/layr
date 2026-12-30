@@ -18,8 +18,7 @@ pub(crate) fn isolated_git_cmd() -> Command {
             cmd.env_remove(&k);
         }
     }
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null");
     cmd
 }
 

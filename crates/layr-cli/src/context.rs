@@ -1,5 +1,5 @@
-use anyhow::{anyhow, bail, Result};
-use layr_core::{layr_home, Repo};
+use anyhow::{Result, anyhow, bail};
+use layr_core::{Repo, layr_home};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -47,11 +47,17 @@ impl CliCtx {
             && self.project.as_ref().is_none_or(|p| *p == project)
         {
             self.project = Some(project);
-            if self.line.is_none() { self.line = line; }
+            if self.line.is_none() {
+                self.line = line;
+            }
         }
-        if self.project.is_none() && let Some((project, line)) = detect_from_marker(&self.cwd) {
+        if self.project.is_none()
+            && let Some((project, line)) = detect_from_marker(&self.cwd)
+        {
             self.project = Some(project);
-            if self.line.is_none() { self.line = line; }
+            if self.line.is_none() {
+                self.line = line;
+            }
         }
     }
 
@@ -68,7 +74,13 @@ impl CliCtx {
     }
 
     /// Home-wide diagnostics must not discover or open workspaces.
-    pub fn explicit(home: Option<PathBuf>, project: Option<String>, line: Option<String>, json: bool, cwd: PathBuf) -> Result<Self> {
+    pub fn explicit(
+        home: Option<PathBuf>,
+        project: Option<String>,
+        line: Option<String>,
+        json: bool,
+        cwd: PathBuf,
+    ) -> Result<Self> {
         let home = Repo::abs_path_at(&cwd, &home.unwrap_or_else(layr_home))?;
         let project = project.or_else(|| env::var("LAYR_PROJECT").ok());
         let line = line.or_else(|| env::var("LAYR_LINE").ok());
@@ -85,11 +97,25 @@ impl CliCtx {
                 bail!("requested cwd '{}' is not an existing directory", resolved.display());
             }
             // Explicit `cwd` must discover project & line solely from `resolved`, never from server `-l` or `LAYR_PROJECT`/`LAYR_LINE`.
-            let mut ctx = Self { home: self.home.clone(), explicit_project: None, explicit_line: None, project: None, line: None, json, cwd: resolved };
+            let mut ctx = Self {
+                home: self.home.clone(),
+                explicit_project: None,
+                explicit_line: None,
+                project: None,
+                line: None,
+                json,
+                cwd: resolved,
+            };
             ctx.discover_from_cwd();
             return Ok(ctx);
         }
-        Self::resolve_at(Some(self.home.clone()), self.explicit_project.clone(), self.explicit_line.clone(), json, self.cwd.clone())
+        Self::resolve_at(
+            Some(self.home.clone()),
+            self.explicit_project.clone(),
+            self.explicit_line.clone(),
+            json,
+            self.cwd.clone(),
+        )
     }
 
     pub fn require_project(&self) -> Result<String> {
@@ -103,11 +129,15 @@ impl CliCtx {
         let names = Repo::list_projects(&self.home).unwrap_or_default();
         let inside_projects = canon_cwd.starts_with(&canon_projects)
             || has_nested_project_db(Path::new(""), &canon_cwd)
-            || names.iter().any(|p| canon_cwd.starts_with(fs::canonicalize(projects_dir.join(p)).unwrap_or_else(|_| projects_dir.join(p))));
+            || names
+                .iter()
+                .any(|p| canon_cwd.starts_with(fs::canonicalize(projects_dir.join(p)).unwrap_or_else(|_| projects_dir.join(p))));
         if !inside_projects && names.len() == 1 {
             let has_rel = list_resolved_lines_readonly(&self.home, &names[0])
                 .is_some_and(|ls| ls.iter().any(|(_, p)| !Path::new(p).is_absolute()));
-            if !has_rel { return Ok(names[0].clone()); }
+            if !has_rel {
+                return Ok(names[0].clone());
+            }
         }
         // A missing WAL index can hide a project from read-only discovery.
         // Surface its diagnostic without inferring membership from the path.
@@ -117,11 +147,15 @@ impl CliCtx {
             Repo::open_project_db_readonly(&self.home, &name)?;
         }
         let known = if names.is_empty() { String::new() } else { format!(" (available projects: {})", preview(&names, 10)) };
-        bail!("cannot detect Layr project from current directory {}; pass --project <name> or cd into a line folder{known}", self.cwd.display())
+        bail!(
+            "cannot detect Layr project from current directory {}; pass --project <name> or cd into a line folder{known}",
+            self.cwd.display()
+        )
     }
 
     pub fn project_for_workspace(&self, workspace: Option<&Path>) -> Result<String> {
-        self.project.clone()
+        self.project
+            .clone()
             .or_else(|| workspace?.file_name()?.to_str().map(ToOwned::to_owned))
             .ok_or_else(|| anyhow!("pass -p <project> (or a named workspace directory)"))
     }
@@ -166,15 +200,24 @@ impl CliCtx {
 
     /// Emit compact JSON when `--json` is active, otherwise run the human-readable formatter.
     pub fn emit_or<T: serde::Serialize>(&self, value: &T, human: impl FnOnce()) -> Result<()> {
-        if self.json { self.emit_json(value) } else { human(); Ok(()) }
+        if self.json {
+            self.emit_json(value)
+        } else {
+            human();
+            Ok(())
+        }
     }
 }
 
 fn has_nested_project_db(base: &Path, target: &Path) -> bool {
     let mut cur = target;
     while cur != base {
-        if layr_core::ProjectDb::is_layr_project_db(&cur.join("meta.sqlite")) { return true; }
-        let Some(par) = cur.parent() else { break; };
+        if layr_core::ProjectDb::is_layr_project_db(&cur.join("meta.sqlite")) {
+            return true;
+        }
+        let Some(par) = cur.parent() else {
+            break;
+        };
         cur = par;
     }
     false
@@ -183,22 +226,21 @@ fn has_nested_project_db(base: &Path, target: &Path) -> bool {
 fn list_resolved_lines_readonly(home: &Path, project: &str) -> Option<Vec<(String, String)>> {
     let abs_home = Repo::abs_home_path(home).ok()?;
     let (project_dir, conn) = Repo::open_project_db_readonly(&abs_home, project).ok()?;
-    let rows: Vec<(String, String, Option<String>, bool)> = if let Ok(mut stmt) = conn.prepare("SELECT name, path, storage_id, is_attached FROM lines") {
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)))
-            .ok()?
-            .flatten()
-            .collect()
-    } else {
-        let mut stmt = conn.prepare("SELECT name, path FROM lines").ok()?;
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, None, false)))
-            .ok()?
-            .flatten()
-            .collect()
-    };
-    Some(rows.into_iter().map(|(name, raw, sid, att)| {
-        let (path, _) = Repo::resolve_line_path_for(&abs_home, &project_dir, &name, &raw, sid.as_deref(), att);
-        (name, path)
-    }).collect())
+    let rows: Vec<(String, String, Option<String>, bool)> =
+        if let Ok(mut stmt) = conn.prepare("SELECT name, path, storage_id, is_attached FROM lines") {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0))).ok()?.flatten().collect()
+        } else {
+            let mut stmt = conn.prepare("SELECT name, path FROM lines").ok()?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, None, false))).ok()?.flatten().collect()
+        };
+    Some(
+        rows.into_iter()
+            .map(|(name, raw, sid, att)| {
+                let (path, _) = Repo::resolve_line_path_for(&abs_home, &project_dir, &name, &raw, sid.as_deref(), att);
+                (name, path)
+            })
+            .collect(),
+    )
 }
 
 /// The one project whose folder holds `canon_cwd`, when that is certain without opening any
@@ -208,16 +250,19 @@ fn list_resolved_lines_readonly(home: &Path, project: &str) -> Option<Vec<(Strin
 fn project_folder_holding(home: &Path, canon_cwd: &Path) -> Option<String> {
     let projects_dir = home.join("projects");
     let canon_projects = fs::canonicalize(&projects_dir).ok()?;
-    let Some(std::path::Component::Normal(first)) = canon_cwd.strip_prefix(&canon_projects).ok()?.components().next() else { return None };
-    let no_symlinks = fs::read_dir(&projects_dir).ok()?
-        .all(|e| e.and_then(|e| e.file_type()).is_ok_and(|t| !t.is_symlink()));
+    let Some(std::path::Component::Normal(first)) = canon_cwd.strip_prefix(&canon_projects).ok()?.components().next() else {
+        return None;
+    };
+    let no_symlinks = fs::read_dir(&projects_dir).ok()?.all(|e| e.and_then(|e| e.file_type()).is_ok_and(|t| !t.is_symlink()));
     no_symlinks.then(|| first.to_string_lossy().into_owned())
 }
 
 /// Project names whose lines can hold `canon_cwd`, not yet checked to be Layr projects:
 /// [`best_line`] checks each with the same probe that reads its lines.
 fn candidate_names(home: &Path, canon_cwd: &Path) -> Vec<String> {
-    if let Some(name) = project_folder_holding(home, canon_cwd) { return vec![name]; }
+    if let Some(name) = project_folder_holding(home, canon_cwd) {
+        return vec![name];
+    }
     let mut names: Vec<String> = fs::read_dir(home.join("projects"))
         .map(|entries| entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
         .unwrap_or_default();
@@ -258,21 +303,26 @@ fn git_link_project(home: &Path, canon_cwd: &Path) -> Option<String> {
 /// line instead of a `realpath`, which on a LayrFS mount is a round trip per path component.
 fn best_line(home: &Path, projects: &[String], canon_cwd: &Path) -> Option<(usize, String, String, PathBuf)> {
     use std::os::unix::fs::MetadataExt;
-    let ancestors: Vec<(&Path, u64, u64)> = canon_cwd.ancestors()
-        .filter_map(|a| fs::metadata(a).ok().map(|m| (a, m.dev(), m.ino())))
-        .collect();
+    let ancestors: Vec<(&Path, u64, u64)> =
+        canon_cwd.ancestors().filter_map(|a| fs::metadata(a).ok().map(|m| (a, m.dev(), m.ino()))).collect();
     let mut best: Option<(usize, String, String, PathBuf)> = None;
     for pname in projects {
         let Some(lines) = list_resolved_lines_readonly(home, pname) else { continue };
         for (lname, lpath) in lines {
             let raw = Path::new(&lpath);
-            if !raw.is_absolute() { continue; }
+            if !raw.is_absolute() {
+                continue;
+            }
             let held = match fs::metadata(raw) {
-                Ok(m) => ancestors.iter().find(|(_, dev, ino)| (*dev, *ino) == (m.dev(), m.ino())).map(|(a, _, _)| a.to_path_buf()),
+                Ok(m) => {
+                    ancestors.iter().find(|(_, dev, ino)| (*dev, *ino) == (m.dev(), m.ino())).map(|(a, _, _)| a.to_path_buf())
+                }
                 // A missing line folder can only match by its recorded path.
                 Err(_) => canon_cwd.starts_with(raw).then(|| raw.to_path_buf()),
             };
-            if let Some(lp) = held && best.as_ref().is_none_or(|(bl, _, _, _)| lp.as_os_str().len() > *bl) {
+            if let Some(lp) = held
+                && best.as_ref().is_none_or(|(bl, _, _, _)| lp.as_os_str().len() > *bl)
+            {
                 best = Some((lp.as_os_str().len(), pname.clone(), lname, lp));
             }
         }
@@ -287,7 +337,9 @@ fn detect_from_cwd(home: &Path, cwd: &Path) -> Option<(String, Option<String>)> 
     // the only match. Otherwise check every candidate.
     let hinted = git_link_project(home, &canon_cwd).and_then(|p| best_line(home, &[p], &canon_cwd));
     if let Some((_, proj, line, lp)) = hinted.or_else(|| best_line(home, &candidate_names(home, &canon_cwd), &canon_cwd)) {
-        if has_nested_project_db(&lp, &canon_cwd) { return None; }
+        if has_nested_project_db(&lp, &canon_cwd) {
+            return None;
+        }
         return Some((proj, Some(line)));
     }
     let projects = candidate_projects(home, &canon_cwd);
@@ -296,14 +348,20 @@ fn detect_from_cwd(home: &Path, cwd: &Path) -> Option<(String, Option<String>)> 
         let proj_dir = projects_dir.join(&proj);
         let canon_proj = fs::canonicalize(&proj_dir).unwrap_or(proj_dir);
         if let Ok(rel) = canon_cwd.strip_prefix(&canon_proj) {
-            if has_nested_project_db(&canon_proj, &canon_cwd) { return None; }
+            if has_nested_project_db(&canon_proj, &canon_cwd) {
+                return None;
+            }
             let comps: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
             return match comps.first().map(String::as_str) {
                 None | Some("runs") | Some("caches") => Some((proj, None)),
                 Some("lines") => match comps.get(1) {
-                    Some(ln) if Repo::open_project_db_readonly(home, &proj).ok().is_some_and(|(_, conn)| {
-                        conn.query_row("SELECT 1 FROM lines WHERE name = ?1", [ln.as_str()], |_| Ok(())).is_ok()
-                    }) => None,
+                    Some(ln)
+                        if Repo::open_project_db_readonly(home, &proj).ok().is_some_and(|(_, conn)| {
+                            conn.query_row("SELECT 1 FROM lines WHERE name = ?1", [ln.as_str()], |_| Ok(())).is_ok()
+                        }) =>
+                    {
+                        None
+                    }
                     other => Some((proj, other.cloned())),
                 },
                 _ => None,
@@ -318,14 +376,16 @@ fn detect_from_marker(cwd: &Path) -> Option<(String, Option<String>)> {
     while let Some(dir) = cur {
         let marker = dir.join(".layr-project");
         if marker.is_file()
-            && let Ok(raw) = fs::read_to_string(&marker) {
-                let mut parts = raw.trim().split(':');
-                if let Some(p) = parts.next()
-                    && !p.is_empty() {
-                        let l = parts.next().filter(|s| !s.is_empty()).map(str::to_string);
-                        return Some((p.to_string(), l));
-                    }
+            && let Ok(raw) = fs::read_to_string(&marker)
+        {
+            let mut parts = raw.trim().split(':');
+            if let Some(p) = parts.next()
+                && !p.is_empty()
+            {
+                let l = parts.next().filter(|s| !s.is_empty()).map(str::to_string);
+                return Some((p.to_string(), l));
             }
+        }
         cur = dir.parent();
     }
     None
@@ -449,7 +509,10 @@ mod tests {
         fs::create_dir_all(&nested_in_ext).unwrap();
         fs::copy(p_one.project_dir.join("meta.sqlite"), ext_ws.join(".layr-cache/child/meta.sqlite")).unwrap();
         let ctx_ext_nested = CliCtx::resolve_at(Some(home_one), None, None, false, nested_in_ext).unwrap();
-        assert!(ctx_ext_nested.require_project().is_err(), "single-project fallback must refuse nested project inside external --attach");
+        assert!(
+            ctx_ext_nested.require_project().is_err(),
+            "single-project fallback must refuse nested project inside external --attach"
+        );
         // Relocated home: managed line paths must rebind to the new `<home>/projects/<p>/lines/<name>`,
         // and recreating the stale pre-relocation directory must NOT match the relocated project!
         let old_home = base.join("reloc_old");

@@ -23,7 +23,9 @@ fn run_layr(home: &Path, cwd: &Path, args: &[&str]) -> String {
 fn age_sources(root: &Path, when: std::time::SystemTime) -> anyhow::Result<()> {
     for e in fs::read_dir(root)? {
         let p = e?.path();
-        if p.file_name().is_some_and(|n| n == ".git" || n == "out") { continue; }
+        if p.file_name().is_some_and(|n| n == ".git" || n == "out") {
+            continue;
+        }
         if p.symlink_metadata()?.is_file() {
             fs::File::options().write(true).open(&p)?.set_modified(when)?;
         }
@@ -33,19 +35,30 @@ fn age_sources(root: &Path, when: std::time::SystemTime) -> anyhow::Result<()> {
 
 fn age_outputs(dir: &Path, when: std::time::SystemTime) -> anyhow::Result<()> {
     for e in fs::read_dir(dir)? {
-        let (e, path) = { let e = e?; (e.file_type()?, e.path()) };
+        let (e, path) = {
+            let e = e?;
+            (e.file_type()?, e.path())
+        };
         if e.is_dir() {
             age_outputs(&path, when)?;
             fs::File::open(&path)?.set_modified(when)?;
         }
-        if !e.is_file() { continue; }
+        if !e.is_file() {
+            continue;
+        }
         if path.ends_with(".ninja_log") {
             let ns = when.duration_since(std::time::UNIX_EPOCH)?.as_nanos().to_string();
-            let log: String = fs::read_to_string(&path)?.lines().enumerate().map(|(i, line)| {
-                let mut fields: Vec<&str> = line.split('\t').collect();
-                if i > 0 && fields.len() > 2 { fields[2] = &ns; }
-                fields.join("\t") + "\n"
-            }).collect();
+            let log: String = fs::read_to_string(&path)?
+                .lines()
+                .enumerate()
+                .map(|(i, line)| {
+                    let mut fields: Vec<&str> = line.split('\t').collect();
+                    if i > 0 && fields.len() > 2 {
+                        fields[2] = &ns;
+                    }
+                    fields.join("\t") + "\n"
+                })
+                .collect();
             fs::write(&path, log)?;
         }
         fs::File::options().write(true).open(&path)?.set_modified(when)?;
@@ -118,30 +131,38 @@ fn all_restored_graphs_share_one_source_clock() -> anyhow::Result<()> {
     let main = repo.project_dir.join("lines/main");
     let command = || layr_cmd(&home, &main);
     let run = |args: &[&str]| run_layr(&home, &main, args);
-    fs::write(main.join("layr.toml"), r#"
+    fs::write(
+        main.join("layr.toml"),
+        r#"
 [caches.a]
 path = "out/one"
 adapter = "gn"
 [caches.b]
 path = "out/two"
 adapter = "gn"
-"#)?;
+"#,
+    )?;
     fs::write(main.join("extra"), "base")?;
     fs::write(main.join("replacement"), "new")?;
     let build = |line: &Path, dir: &str| run_ninja(&line.join("out").join(dir));
     for (name, value) in [("a", "one"), ("b", "two")] {
         fs::write(main.join("input"), value)?;
         let old = (name == "a").then(|| std::time::SystemTime::now() - std::time::Duration::from_secs(60));
-        if let Some(t) = old { age_sources(&main, t - std::time::Duration::from_secs(1))?; }
+        if let Some(t) = old {
+            age_sources(&main, t - std::time::Duration::from_secs(1))?;
+        }
         run(&["snap", "-m", value]);
         run(&["cache", "warm", name]);
         let cache = main.join("out").join(value);
         fs::create_dir_all(&cache)?;
-        fs::write(cache.join("build.ninja"), r#"rule copy
+        fs::write(
+            cache.join("build.ninja"),
+            r#"rule copy
   command = cp $in $out
 build result: copy ../../input
 build extra: copy ../../extra
-"#)?;
+"#,
+        )?;
         build(&main, value);
         if let Some(t) = old {
             // Force distinct baselines even when both snapshots are saved
@@ -233,7 +254,9 @@ build extra: copy ../../extra
             assert_eq!(repo.get_line(&name)?.unwrap().mount_kind, kind);
             assert_eq!(line.join("out/one").exists(), selection != "b");
             assert_eq!(line.join("out/two").exists(), selection != "a");
-            if selection != "a" { assert!(report.contains("exact"), "{report}"); }
+            if selection != "a" {
+                assert!(report.contains("exact"), "{report}");
+            }
             if selection == "a" {
                 // A later restore must not hide a rebuild already pending in
                 // the live graph, either in a copy or in the original line (native and FUSE alike).
@@ -372,8 +395,7 @@ fn relative_build_graph_survives_restore_and_fork() -> anyhow::Result<()> {
         String::from_utf8(out.stdout).unwrap()
     };
     let build = |name: &str, warm| {
-        let out = Command::new("ninja").args(["-C", "out/Default", "-d", "explain"])
-            .current_dir(line(name)).output().unwrap();
+        let out = Command::new("ninja").args(["-C", "out/Default", "-d", "explain"]).current_dir(line(name)).output().unwrap();
         assert!(out.status.success(), "{name}: {out:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout).contains("no work to do"), warm, "{name}: {out:?}");
     };
@@ -381,7 +403,9 @@ fn relative_build_graph_survives_restore_and_fork() -> anyhow::Result<()> {
     let edit = "int value() { return 2; }\n";
     fs::write(line("main/b.cc"), base)?;
     fs::write(line("main/.gitignore"), "ignored.tmp\n")?;
-    fs::write(line("main/layr.toml"), r#"
+    fs::write(
+        line("main/layr.toml"),
+        r#"
 [caches.objects]
 path = "out/Default"
 adapter = "gn"
@@ -389,16 +413,20 @@ adapter = "gn"
 command = "ninja -C out/Default"
 [checks.verify]
 command = "test -f ready"
-"#)?;
+"#,
+    )?;
     run("main", &["snap", "-m", "base"], true);
     run("main", &["cache", "warm", "objects"], true);
     fs::create_dir_all(line("main/out/Default"))?;
-    fs::write(line("main/out/Default/build.ninja"), r#"rule cxx
+    fs::write(
+        line("main/out/Default/build.ninja"),
+        r#"rule cxx
   command = clang++ -MMD -MF $out.d -c $in -o $out
   depfile = $out.d
   deps = gcc
 build test.o: cxx ../../b.cc
-"#)?;
+"#,
+    )?;
     build("main", false);
     run("main", &["cache", "save", "objects"], true);
     run("main", &["fork", "other", "--mount", "unrelated"], true);
@@ -513,8 +541,9 @@ build test.o: cxx ../../b.cc
 
 #[test]
 fn siso_relocates_its_own_state_in_the_final_directory() -> anyhow::Result<()> {
-    if !Command::new("siso").args(["fs", "relocate", "-h"]).output()
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stderr).contains("-from") || String::from_utf8_lossy(&o.stdout).contains("-from")) {
+    if !Command::new("siso").args(["fs", "relocate", "-h"]).output().is_ok_and(|o| {
+        String::from_utf8_lossy(&o.stderr).contains("-from") || String::from_utf8_lossy(&o.stdout).contains("-from")
+    }) {
         eprintln!("skipping Siso test, siso fs relocate unavailable");
         return Ok(());
     }
@@ -522,10 +551,13 @@ fn siso_relocates_its_own_state_in_the_final_directory() -> anyhow::Result<()> {
     let repo = layr_core::Repo::init(&home, "demo")?;
     let root = repo.project_dir.join("lines/main");
     fs::create_dir_all(root.join("build/config/siso"))?;
-    fs::write(root.join("build/config/siso/main.star"), r#"load("@builtin//struct.star", "module")
+    fs::write(
+        root.join("build/config/siso/main.star"),
+        r#"load("@builtin//struct.star", "module")
 def init(ctx):
     return module("config", step_config = "{}", filegroups = {}, handlers = {})
-"#)?;
+"#,
+    )?;
     fs::write(root.join("input"), "original")?;
     fs::write(root.join("layr.toml"), "[caches.graph]\npath='out'\nadapter='siso'\n")?;
     let command = || layr_cmd(&home, &root);
@@ -590,10 +622,7 @@ fn close_from_inside_cwd_recovers_offline_and_retires_cache_fast() -> anyhow::Re
         run(&topic, &["snap", "-m", "topic edit"]);
         let mut holder = Command::new("sleep").arg("30").current_dir(&topic).spawn()?;
         run(&topic, &["land", "--close"]);
-        assert!(
-            holder.try_wait()?.is_none(),
-            "land --close must return without blocking on CWD holder"
-        );
+        assert!(holder.try_wait()?.is_none(), "land --close must return without blocking on CWD holder");
         assert!(repo.get_line("topic")?.is_none());
         let _ = holder.kill();
         let _ = holder.wait();
@@ -637,24 +666,28 @@ fn close_from_inside_cwd_recovers_offline_and_retires_cache_fast() -> anyhow::Re
         assert!(repo.project_dir.join("caches/fast-close/.layr-owner").is_file());
         let cache_dir = repo.project_dir.join("caches/fast-close/target/sub");
         fs::create_dir_all(&cache_dir)?;
-        for i in 0..50 { fs::write(cache_dir.join(format!("obj-{i}.o")), b"data")?; }
+        for i in 0..50 {
+            fs::write(cache_dir.join(format!("obj-{i}.o")), b"data")?;
+        }
         run(&main, &["close", "--force", "fast-close"]);
         assert!(!repo.project_dir.join("caches/fast-close").exists());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let expected_kept = vec![
-            std::ffi::OsString::from("0123456789abcdef0123456789abcdef-cache"),
-            std::ffi::OsString::from("unrelated.keep"),
-        ];
+        let expected_kept =
+            vec![std::ffi::OsString::from("0123456789abcdef0123456789abcdef-cache"), std::ffi::OsString::from("unrelated.keep")];
         while std::time::Instant::now() < deadline {
             let mut names: Vec<_> = fs::read_dir(&trash_dir)?.flatten().map(|e| e.file_name()).collect();
             names.sort();
-            if names == expected_kept { break; }
+            if names == expected_kept {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         let mut remaining: Vec<_> = fs::read_dir(&trash_dir)?.flatten().map(|e| e.file_name()).collect();
         remaining.sort();
         assert_eq!(remaining, expected_kept);
-        for name in expected_kept { fs::remove_file(trash_dir.join(name))?; }
+        for name in expected_kept {
+            fs::remove_file(trash_dir.join(name))?;
+        }
 
         // 4. Crashed host (`SIGKILL`) with a busy CWD inside the disconnected mount still recovers cleanly.
         run(&main, &["fork", "crash-busy"]);
@@ -695,7 +728,9 @@ fn close_cache_owner_and_trash_safety_invariants() -> anyhow::Result<()> {
     let trash_dir = repo.project_dir.join(".layr-trash");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while std::time::Instant::now() < deadline {
-        if trash_dir.read_dir().map(|mut it| it.next().is_none()).unwrap_or(true) { break; }
+        if trash_dir.read_dir().map(|mut it| it.next().is_none()).unwrap_or(true) {
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
     assert!(trash_dir.read_dir().map(|mut it| it.next().is_none()).unwrap_or(true));
@@ -780,7 +815,10 @@ fn close_cache_owner_and_trash_safety_invariants() -> anyhow::Result<()> {
 /// Saves Ninja graph `a` (`out/one`) at commit `first` and graph `b` (`out/two`) at commit
 /// `second`. Each copies `input`, and their outputs are `older_age` and `newer_age` seconds old.
 fn save_two_graphs(home: &Path, main: &Path, older_age: u64, newer_age: u64) -> anyhow::Result<()> {
-    fs::write(main.join("layr.toml"), "[caches.a]\npath = \"out/one\"\nadapter = \"gn\"\n[caches.b]\npath = \"out/two\"\nadapter = \"gn\"\n")?;
+    fs::write(
+        main.join("layr.toml"),
+        "[caches.a]\npath = \"out/one\"\nadapter = \"gn\"\n[caches.b]\npath = \"out/two\"\nadapter = \"gn\"\n",
+    )?;
     fs::write(main.join("extra"), "base")?;
     for (name, dir, value, age) in [("a", "one", "first", older_age), ("b", "two", "second", newer_age)] {
         let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
@@ -790,7 +828,10 @@ fn save_two_graphs(home: &Path, main: &Path, older_age: u64, newer_age: u64) -> 
         run_layr(home, main, &["cache", "warm", name]);
         let cache = main.join("out").join(dir);
         fs::create_dir_all(&cache)?;
-        fs::write(cache.join("build.ninja"), "rule copy\n  command = cp $in $out\nbuild result: copy ../../input\nbuild extra: copy ../../extra\n")?;
+        fs::write(
+            cache.join("build.ninja"),
+            "rule copy\n  command = cp $in $out\nbuild result: copy ../../input\nbuild extra: copy ../../extra\n",
+        )?;
         run_ninja(&cache);
         // Give the saved outputs a known baseline, as if built `age` secs ago.
         age_outputs(&cache, when)?;
@@ -882,7 +923,10 @@ fn empty_ancestor_cache_does_not_dirty_an_exact_graph() -> anyhow::Result<()> {
     let main = repo.project_dir.join("lines/main");
     let run = |cwd: &Path, args: &[&str]| run_layr(&home, cwd, args);
     let build = |line: &Path| run_ninja(&line.join("out/two"));
-    fs::write(main.join("layr.toml"), "[caches.a]\npath = \"out/one\"\nadapter = \"cargo\"\n[caches.b]\npath = \"out/two\"\nadapter = \"gn\"\n")?;
+    fs::write(
+        main.join("layr.toml"),
+        "[caches.a]\npath = \"out/one\"\nadapter = \"cargo\"\n[caches.b]\npath = \"out/two\"\nadapter = \"gn\"\n",
+    )?;
     fs::write(main.join("extra"), "base")?;
     fs::write(main.join("input"), "first")?;
     run(&main, &["snap", "-m", "first"]);
@@ -897,7 +941,10 @@ fn empty_ancestor_cache_does_not_dirty_an_exact_graph() -> anyhow::Result<()> {
     run(&main, &["cache", "warm", "b"]);
     let two = main.join("out/two");
     fs::create_dir_all(&two)?;
-    fs::write(two.join("build.ninja"), "rule copy\n  command = cp $in $out\nbuild result: copy ../../input\nbuild extra: copy ../../extra\n")?;
+    fs::write(
+        two.join("build.ninja"),
+        "rule copy\n  command = cp $in $out\nbuild result: copy ../../input\nbuild extra: copy ../../extra\n",
+    )?;
     build(&main);
     age_outputs(&two, baseline)?;
     run(&main, &["cache", "save", "b"]);
@@ -932,7 +979,10 @@ fn folders_of_an_ancestor_cache_do_not_dirty_an_exact_graph() -> anyhow::Result<
     let build = |line: &Path, out_dir: &str| run_ninja(&line.join(out_dir));
     let rules = |input: &str| format!("rule copy\n  command = cp $in $out\nbuild sub/deep/result: copy ../../{input}\n");
     let t1 = std::time::SystemTime::now() - std::time::Duration::from_secs(300);
-    fs::write(main.join("layr.toml"), "[caches.a]\npath = \"out/one\"\nadapter = \"gn\"\n[caches.b]\npath = \"out/two\"\nadapter = \"gn\"\n")?;
+    fs::write(
+        main.join("layr.toml"),
+        "[caches.a]\npath = \"out/one\"\nadapter = \"gn\"\n[caches.b]\npath = \"out/two\"\nadapter = \"gn\"\n",
+    )?;
     fs::write(main.join("shared"), "first")?;
     age_sources(&main, t1 - std::time::Duration::from_secs(1))?;
     run(&main, &["snap", "-m", "first"]);
@@ -1115,10 +1165,12 @@ fn run_work_slot_warms_repeats_without_touching_source_cache() -> anyhow::Result
 
     // Dirty `src/lib.rs` and run a simulated Cargo exit-101 build that populates `target/dep.rlib`.
     fs::write(fx.main.join("src/lib.rs"), "pub fn v() -> i32 { 2 }\n")?;
-    let r1 = fx.layr(&fx.main, [
-        "run", "--work", "--", "sh", "-c",
-        "mkdir -p target/debug && echo dep > target/debug/dep.rlib && exit 101",
-    ]).run()?;
+    let r1 = fx
+        .layr(
+            &fx.main,
+            ["run", "--work", "--", "sh", "-c", "mkdir -p target/debug && echo dep > target/debug/dep.rlib && exit 101"],
+        )
+        .run()?;
     assert_eq!(r1.status_code, Some(101));
     assert!(!fx.main.join("target/debug/dep.rlib").exists(), "run --work must never mutate source line target/");
 
@@ -1184,10 +1236,8 @@ fn nested_node_lockfile_invalidates_cached_node_modules() -> anyhow::Result<()> 
     // Unrelated symlink keeps the nested npm cache warm (`ancestor`).
     std::os::unix::fs::symlink("README.md", fx.main.join("unrelated_link"))?;
     fx.layr(&fx.main, ["snap", "-m", "unrelated symlink"]).ok()?;
-    let warm: serde_json::Value = fx
-        .layr(&fx.main, ["fork", "warm-sub", "--mount", "npm", "--json"])
-        .env("PATH", &path_env)
-        .json()?;
+    let warm: serde_json::Value =
+        fx.layr(&fx.main, ["fork", "warm-sub", "--mount", "npm", "--json"]).env("PATH", &path_env).json()?;
     assert!(
         warm["caches"]["npm"].as_str().is_some_and(|s| s.starts_with("ancestor")),
         "expected warm ancestor nested npm cache after unrelated symlink: {warm}"
@@ -1196,10 +1246,8 @@ fn nested_node_lockfile_invalidates_cached_node_modules() -> anyhow::Result<()> 
     // Editing `web-npm/package-lock.json` must trigger lockfile-stale cold fallback.
     fs::write(fx.main.join("web-npm/package-lock.json"), lock.replace(r#""name":"web""#, r#""name":"web","rev":2"#))?;
     fx.layr(&fx.main, ["snap", "-m", "bump nested lockfile"]).ok()?;
-    let stale: serde_json::Value = fx
-        .layr(&fx.main, ["fork", "stale-sub", "--mount", "npm", "--json"])
-        .env("PATH", &path_env)
-        .json()?;
+    let stale: serde_json::Value =
+        fx.layr(&fx.main, ["fork", "stale-sub", "--mount", "npm", "--json"]).env("PATH", &path_env).json()?;
     let npm_status = stale["caches"]["npm"].as_str().unwrap_or("");
     assert!(
         npm_status.contains("cold") && npm_status.contains("lockfile stale"),

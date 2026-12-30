@@ -138,10 +138,10 @@ impl EpochManager {
     pub fn observe_replayed_upper(&mut self, epoch: u64, rel_path: &str) {
         self.next_epoch_id = self.next_epoch_id.max(epoch.saturating_add(1));
         if let Some(seq_str) = rel_path.rsplit('/').next().and_then(|s| s.strip_prefix("u_"))
-            && let Ok(seq) = seq_str.parse::<u64>() {
-                self.next_file_seq
-                    .fetch_max(seq.saturating_add(1), Ordering::AcqRel);
-            }
+            && let Ok(seq) = seq_str.parse::<u64>()
+        {
+            self.next_file_seq.fetch_max(seq.saturating_add(1), Ordering::AcqRel);
+        }
     }
 
     /// Return the absolute host path for a stored relative upper path (`e_<id>/files/u_<seq>`).
@@ -283,19 +283,9 @@ impl EpochManager {
         let mut out: Vec<EpochInfo> = self
             .snapshots
             .values()
-            .map(|s| EpochInfo {
-                epoch_id: s.epoch_id,
-                label: s.label.clone(),
-                created_at: s.created_at,
-                frozen: true,
-            })
+            .map(|s| EpochInfo { epoch_id: s.epoch_id, label: s.label.clone(), created_at: s.created_at, frozen: true })
             .collect();
-        out.push(EpochInfo {
-            epoch_id: self.active_epoch,
-            label: "active".to_string(),
-            created_at: 0,
-            frozen: false,
-        });
+        out.push(EpochInfo { epoch_id: self.active_epoch, label: "active".to_string(), created_at: 0, frozen: false });
         out
     }
 

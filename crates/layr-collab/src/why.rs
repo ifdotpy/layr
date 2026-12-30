@@ -4,23 +4,17 @@
 //! and what prior approaches were rejected/decided on this path" strictly over existing Layr v2
 //! metadata (`commits`, `changes`, `attachments`) with explicit [`WhyBasis`] provenance tags.
 
-use crate::{parse_attachment_row, AttachmentKind, AttachmentRecord, ChangeRecord, ChangeStatus};
-use anyhow::{bail, Result};
+use crate::{AttachmentKind, AttachmentRecord, ChangeRecord, ChangeStatus, parse_attachment_row};
+use anyhow::{Result, bail};
 use layr_api::{
-    WhyBasis, WhyChangeLink, WhyCheckEvidence, WhyNoteEvidence, WhyOrigin, WhyReport,
-    WhyReviewEvidence, WhySpan, API_MAJOR,
+    API_MAJOR, WhyBasis, WhyChangeLink, WhyCheckEvidence, WhyNoteEvidence, WhyOrigin, WhyReport, WhyReviewEvidence, WhySpan,
 };
 use layr_core::Repo;
 use rusqlite::params;
 use std::collections::{BTreeMap, HashSet};
 
 /// Explain a file (or 1-based inclusive line range) at an exact commit OID.
-pub fn explain_why(
-    repo: &Repo,
-    oid: &str,
-    rel_path: &str,
-    range: Option<(usize, usize)>,
-) -> Result<WhyReport> {
+pub fn explain_why(repo: &Repo, oid: &str, rel_path: &str, range: Option<(usize, usize)>) -> Result<WhyReport> {
     let blame = repo.blame_at(oid, rel_path, range)?;
 
     // Group line numbers into contiguous spans per distinct origin OID, keeping unresolved
@@ -53,10 +47,7 @@ pub fn explain_why(
             oid: "unknown".to_string(),
             change_id: String::new(),
             author: "unknown".to_string(),
-            subject: blame
-                .truncated_reason
-                .clone()
-                .unwrap_or_else(|| "blame history incomplete".to_string()),
+            subject: blame.truncated_reason.clone().unwrap_or_else(|| "blame history incomplete".to_string()),
             timestamp: 0,
             spans: collapse_spans(&unresolved_lines),
             unresolved: true,
@@ -73,23 +64,14 @@ pub fn explain_why(
     // revision (not `refs/heads/main` and not any active line's current tip), exclude notes
     // recorded strictly after that commit so future rejections never explain yesterday's code.
     let target_commit = repo.get_commit(&blame.oid)?;
-    let main_tip = repo
-        .get_ref(&blame.layer, "refs/heads/main")
-        .ok()
-        .flatten()
-        .map(|r| r.target_oid);
+    let main_tip = repo.get_ref(&blame.layer, "refs/heads/main").ok().flatten().map(|r| r.target_oid);
     let is_active_line_tip = repo
         .list_lines()
         .unwrap_or_default()
         .iter()
         .any(|l| l.layer_heads.get(&blame.layer).map(String::as_str) == Some(blame.oid.as_str()));
-    let is_current_tip =
-        main_tip.as_deref() == Some(blame.oid.as_str()) || main_tip.is_none() || is_active_line_tip;
-    let cutoff_ts = if is_current_tip {
-        None
-    } else {
-        target_commit.as_ref().map(|c| c.timestamp)
-    };
+    let is_current_tip = main_tip.as_deref() == Some(blame.oid.as_str()) || main_tip.is_none() || is_active_line_tip;
+    let cutoff_ts = if is_current_tip { None } else { target_commit.as_ref().map(|c| c.timestamp) };
     let path_notes = collect_path_notes(repo, &blame.path, &blame.layer, cutoff_ts, &seen_note_ids)?;
 
     Ok(WhyReport {
@@ -112,10 +94,7 @@ fn collapse_spans(lines: &[usize]) -> Vec<WhySpan> {
     for &ln in lines {
         match spans.last_mut() {
             Some(last) if ln == last.end_line + 1 => last.end_line = ln,
-            _ => spans.push(WhySpan {
-                start_line: ln,
-                end_line: ln,
-            }),
+            _ => spans.push(WhySpan { start_line: ln, end_line: ln }),
         }
     }
     spans
@@ -148,14 +127,11 @@ fn collect_path_notes(
                 continue;
             }
             if let Some(cutoff) = max_created_at
-                && att.created_at > cutoff {
-                    continue;
-                }
-            let note_layer = att
-                .payload
-                .get("layer")
-                .and_then(|v| v.as_str())
-                .unwrap_or("main");
+                && att.created_at > cutoff
+            {
+                continue;
+            }
+            let note_layer = att.payload.get("layer").and_then(|v| v.as_str()).unwrap_or("main");
             if note_layer != layer {
                 continue;
             }
@@ -185,8 +161,13 @@ fn build_origin_evidence(
         None if repo.layer_uses_git_objects(layer) => {
             let id = layr_objects::GitOid::from_hex(origin_oid)?;
             let c = repo.pool.get_git_commit(&id)?;
-            (format!("{} <{}>", c.author_name, c.author_email), c.message, c.timestamp,
-                c.change_id.unwrap_or_else(|| format!("git-{}", id.short())), c.parents.len() > 1)
+            (
+                format!("{} <{}>", c.author_name, c.author_email),
+                c.message,
+                c.timestamp,
+                c.change_id.unwrap_or_else(|| format!("git-{}", id.short())),
+                c.parents.len() > 1,
+            )
         }
         None => bail!("attributed commit '{origin_oid}' not found"),
     };
@@ -202,17 +183,14 @@ fn build_origin_evidence(
              ORDER BY created_at ASC",
             crate::CHANGE_COLS,
         ))?;
-        let changes: Vec<ChangeRecord> = ch_stmt
-            .query_map(params![origin_oid, &change_id], crate::change_from_row)?
-            .collect::<rusqlite::Result<_>>()?;
+        let changes: Vec<ChangeRecord> =
+            ch_stmt.query_map(params![origin_oid, &change_id], crate::change_from_row)?.collect::<rusqlite::Result<_>>()?;
 
         // 2. Sibling commits sharing the same `change_id` in this layer (e.g. pre-rebase revisions).
-        let mut sib_stmt = conn.prepare(
-            "SELECT oid FROM commits WHERE layer = ?1 AND change_id = ?2 AND oid != ?3 ORDER BY timestamp ASC",
-        )?;
-        let siblings: Vec<String> = sib_stmt
-            .query_map(params![layer, &change_id, origin_oid], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        let mut sib_stmt =
+            conn.prepare("SELECT oid FROM commits WHERE layer = ?1 AND change_id = ?2 AND oid != ?3 ORDER BY timestamp ASC")?;
+        let siblings: Vec<String> =
+            sib_stmt.query_map(params![layer, &change_id, origin_oid], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
 
         // 3. Collect all relevant target IDs for attachment lookup.
         let mut commit_targets: Vec<(String, WhyBasis)> = vec![(origin_oid.to_owned(), WhyBasis::ExactCommit)];
@@ -222,9 +200,10 @@ fn build_origin_evidence(
         for ch in &changes {
             if classify_change_basis(ch, origin_oid) == WhyBasis::QueueLanding
                 && let Some(ref src) = ch.source_head_oid
-                    && seen_commit_targets.insert(src.clone()) {
-                        commit_targets.push((src.clone(), WhyBasis::QueueLanding));
-                    }
+                && seen_commit_targets.insert(src.clone())
+            {
+                commit_targets.push((src.clone(), WhyBasis::QueueLanding));
+            }
         }
         for s in &siblings {
             if seen_commit_targets.insert(s.clone()) {
@@ -305,12 +284,7 @@ fn build_origin_evidence(
                     .and_then(|v| v.as_str())
                     .unwrap_or("comment")
                     .to_string();
-                let body = att
-                    .payload
-                    .get("body")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let body = att.payload.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 reviews.push(WhyReviewEvidence {
                     attachment_id: att.id,
                     target_kind: att.target_kind,
@@ -331,16 +305,8 @@ fn build_origin_evidence(
                     .unwrap_or("unknown")
                     .to_string();
                 let exit_code = att.payload.get("exit_code").and_then(|v| v.as_i64());
-                let runner_peer = att
-                    .payload
-                    .get("runner_peer")
-                    .and_then(|v| v.as_str())
-                    .map(ToOwned::to_owned);
-                let reused_from_commit = att
-                    .payload
-                    .get("reused_from_commit")
-                    .and_then(|v| v.as_str())
-                    .map(ToOwned::to_owned);
+                let runner_peer = att.payload.get("runner_peer").and_then(|v| v.as_str()).map(ToOwned::to_owned);
+                let reused_from_commit = att.payload.get("reused_from_commit").and_then(|v| v.as_str()).map(ToOwned::to_owned);
                 checks.push(WhyCheckEvidence {
                     attachment_id: att.id,
                     tested_oid: att.target_id,
@@ -388,27 +354,13 @@ fn extract_note_paths(payload: &serde_json::Value) -> Vec<String> {
     payload
         .get("paths")
         .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str().map(ToOwned::to_owned))
-                .collect()
-        })
+        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(ToOwned::to_owned)).collect())
         .unwrap_or_default()
 }
 
 fn note_from_attachment(att: AttachmentRecord, basis: WhyBasis) -> WhyNoteEvidence {
-    let tag = att
-        .payload
-        .get("tag")
-        .and_then(|v| v.as_str())
-        .unwrap_or("note")
-        .to_string();
-    let body = att
-        .payload
-        .get("body")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    let tag = att.payload.get("tag").and_then(|v| v.as_str()).unwrap_or("note").to_string();
+    let body = att.payload.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let paths = extract_note_paths(&att.payload);
     WhyNoteEvidence {
         attachment_id: att.id,
@@ -425,11 +377,7 @@ fn note_from_attachment(att: AttachmentRecord, basis: WhyBasis) -> WhyNoteEviden
 
 fn classify_change_basis(ch: &ChangeRecord, commit_oid: &str) -> WhyBasis {
     if ch.head_oid == commit_oid {
-        if ch.status == ChangeStatus::Merged {
-            WhyBasis::QueueLanding
-        } else {
-            WhyBasis::ExactCommit
-        }
+        if ch.status == ChangeStatus::Merged { WhyBasis::QueueLanding } else { WhyBasis::ExactCommit }
     } else if ch.source_head_oid.as_deref() == Some(commit_oid) {
         WhyBasis::ExactCommit
     } else {

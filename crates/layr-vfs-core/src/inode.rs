@@ -16,7 +16,7 @@
 //!   uses owner-writable `0o700`/`0o600`), eliminating the `0555` parent chmod trap
 //!   and `0444` git-pack `EACCES`.
 
-use crate::mtime::{ns_time, wall_clock_ns, MtimePolicy};
+use crate::mtime::{MtimePolicy, ns_time, wall_clock_ns};
 use crate::tree_cache::LowerTreeRef;
 use crate::types::{FileAttr, FileType, ROOT_INO};
 use layr_objects::{GitOid, LayerKey, ObjectId};
@@ -40,11 +40,7 @@ pub struct LowerDirBinding {
 pub enum LowerRef {
     GitBlob(GitOid),
     PlainBlob(ObjectId),
-    EncryptedBlob {
-        id: ObjectId,
-        layer_name: String,
-        key: LayerKey,
-    },
+    EncryptedBlob { id: ObjectId, layer_name: String, key: LayerKey },
     SymlinkGit(GitOid),
     SymlinkInline(String),
     Dirs(Vec<LowerDirBinding>),
@@ -186,17 +182,13 @@ impl Inode {
 
     #[inline]
     pub fn inc_lookup(&self, delta: u64) -> u64 {
-        self.nlookup
-            .fetch_add(delta, Ordering::AcqRel)
-            .saturating_add(delta)
+        self.nlookup.fetch_add(delta, Ordering::AcqRel).saturating_add(delta)
     }
 
     /// Saturating decrement of `nlookup`; returns the new count.
     #[inline]
     pub fn dec_lookup(&self, delta: u64) -> u64 {
-        self.nlookup
-            .update(Ordering::AcqRel, Ordering::Acquire, |n| n.saturating_sub(delta))
-            .saturating_sub(delta)
+        self.nlookup.update(Ordering::AcqRel, Ordering::Acquire, |n| n.saturating_sub(delta)).saturating_sub(delta)
     }
 
     #[inline]
@@ -228,10 +220,22 @@ pub struct InodeInit {
 impl InodeInit {
     pub fn new(kind: FileType, parent_ino: u64, name: String, mode: u32, mtime: i64) -> Self {
         Self {
-            kind, parent_ino, name, mode, size: 0, mtime, mtime_nsec: 0,
-            has_explicit_mtime: false, in_upper: false, initial_nlookup: 0,
-            lower_ref: None, upper_rel_path: None, upper_epoch: None,
-            symlink_target: None, is_managed_link: false, opaque: false,
+            kind,
+            parent_ino,
+            name,
+            mode,
+            size: 0,
+            mtime,
+            mtime_nsec: 0,
+            has_explicit_mtime: false,
+            in_upper: false,
+            initial_nlookup: 0,
+            lower_ref: None,
+            upper_rel_path: None,
+            upper_epoch: None,
+            symlink_target: None,
+            is_managed_link: false,
+            opaque: false,
         }
     }
 
@@ -261,8 +265,11 @@ impl InodeInit {
                 upper_epoch: self.upper_epoch,
                 symlink_target: self.symlink_target,
                 is_managed_link: self.is_managed_link,
-                dir: (self.kind == FileType::Directory)
-                    .then(|| DirState { opaque: self.opaque, version: 1, ..DirState::default() }),
+                dir: (self.kind == FileType::Directory).then(|| DirState {
+                    opaque: self.opaque,
+                    version: 1,
+                    ..DirState::default()
+                }),
             }),
         })
     }
@@ -294,9 +301,7 @@ pub struct InodeSlab {
 
 impl std::fmt::Debug for InodeSlab {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InodeSlab")
-            .field("live_count", &self.live_count())
-            .finish()
+        f.debug_struct("InodeSlab").field("live_count", &self.live_count()).finish()
     }
 }
 
@@ -341,11 +346,7 @@ impl InodeSlab {
     pub fn alloc(&self, init: InodeInit) -> Arc<Inode> {
         let mut g = self.inner.write().unwrap();
         let (min_gen, base_ctime) = (g.min_generation, g.base_ctime_ns);
-        let free_idx = if init.in_upper {
-            g.upper_free_list.pop().or_else(|| g.free_list.pop())
-        } else {
-            g.free_list.pop()
-        };
+        let free_idx = if init.in_upper { g.upper_free_list.pop().or_else(|| g.free_list.pop()) } else { g.free_list.pop() };
         let (idx, generation, ctime_ns) = if let Some(free_idx) = free_idx {
             let slot = &mut g.slots[free_idx];
             slot.generation = slot.generation.saturating_add(1).max(min_gen).max(1);
@@ -377,7 +378,11 @@ impl InodeSlab {
         slot.generation = slot.generation.saturating_add(1).max(1);
         slot.min_ctime_ns = slot.min_ctime_ns.max(removed.ctime_ns.load(Ordering::Acquire));
         removed.generation.store(slot.generation, Ordering::Release);
-        if removed.in_upper.load(Ordering::Acquire) { g.upper_free_list.push(idx); } else { g.free_list.push(idx); }
+        if removed.in_upper.load(Ordering::Acquire) {
+            g.upper_free_list.push(idx);
+        } else {
+            g.free_list.push(idx);
+        }
         g.live_count = g.live_count.saturating_sub(1);
         Some(removed)
     }
@@ -437,7 +442,9 @@ impl InodeSlab {
 
     /// Inode of the directory that holds `ino`, or `None` if `ino` is detached. Root is its own parent.
     pub fn parent_of(&self, ino: u64) -> Option<u64> {
-        if ino == ROOT_INO { return Some(ROOT_INO); }
+        if ino == ROOT_INO {
+            return Some(ROOT_INO);
+        }
         let parent = self.get(ino)?.parent_ino.load(Ordering::Acquire);
         self.is_attached(ino).then_some(parent)
     }
@@ -580,7 +587,11 @@ mod tests {
         let init = |name: &str| InodeInit::new(FileType::Regular, ROOT_INO, name.into(), 0o644, 100);
         let first = slab.alloc(init("a"));
         let fresh = slab.alloc(init("b"));
-        assert_eq!(first.ctime_ns.load(Ordering::Acquire), fresh.ctime_ns.load(Ordering::Acquire), "fresh slots share the base time");
+        assert_eq!(
+            first.ctime_ns.load(Ordering::Acquire),
+            fresh.ctime_ns.load(Ordering::Acquire),
+            "fresh slots share the base time"
+        );
         first.touch();
         let seen = first.ctime_ns.load(Ordering::Acquire);
         slab.free(first.ino);

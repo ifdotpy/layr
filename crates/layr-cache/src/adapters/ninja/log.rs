@@ -1,6 +1,6 @@
 //! `.ninja_log` validation and baseline-time bounding.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -67,7 +67,9 @@ pub(crate) fn bound_by_ninja_log(
         }
         if !at.is_zero() {
             latest_by_out.insert(out, at);
-            if at > max_at { max_at = at; }
+            if at > max_at {
+                max_at = at;
+            }
             let st = (at.as_secs() as i64, if sec_trunc { 0 } else { at.subsec_nanos() });
             crate::inputs::lower_to(baseline, st);
         }

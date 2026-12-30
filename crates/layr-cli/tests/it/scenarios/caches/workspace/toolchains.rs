@@ -7,11 +7,17 @@ use std::path::Path;
 use std::process::Command;
 
 fn run(home: &Path, cwd: &Path, args: &[&str], success: bool) -> String {
-    let path = std::env::join_paths(std::iter::once(home.join("bin"))
-        .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
-    let out = Command::new(crate::support::layr_bin()).current_dir(cwd)
-        .env("LAYR_HOME", home).env("LAYR_ROOT", home.join("root")).env("PATH", path)
-        .args(args).output().unwrap();
+    let path =
+        std::env::join_paths(std::iter::once(home.join("bin")).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())))
+            .unwrap();
+    let out = Command::new(crate::support::layr_bin())
+        .current_dir(cwd)
+        .env("LAYR_HOME", home)
+        .env("LAYR_ROOT", home.join("root"))
+        .env("PATH", path)
+        .args(args)
+        .output()
+        .unwrap();
     assert_eq!(out.status.success(), success, "{args:?} {out:?}");
     String::from_utf8(if success { out.stdout } else { out.stderr }).unwrap()
 }
@@ -34,7 +40,9 @@ fn compiler_roll_is_cold_until_the_matching_version_returns() -> Result<()> {
     let bin = home.join("bin");
     fs::create_dir(&bin)?;
     let cli = |args: &[&str]| run(&home, &root, args, true);
-    fs::write(root.join("layr.toml"), r#"
+    fs::write(
+        root.join("layr.toml"),
+        r#"
 [caches.build]
 adapter = "gn"
 path = "out"
@@ -42,17 +50,21 @@ path = "out"
 tools = ["python3", "clang++"]
 command = "true"
 inputs = ["source"]
-"#)?;
+"#,
+    )?;
     fs::write(root.join("source"), "unchanged")?;
     cli(&["snap", "-m", "base"]);
     let graph = root.join("out/Default");
     fs::create_dir_all(&graph)?;
     fs::write(graph.join("build.ninja"), "build x: phony\n")?;
     fs::write(graph.join("x"), "built by A")?;
-    for name in ["clang", "clang++", "python3"] { tool(&bin.join(name), "18.0.0-A")?; }
+    for name in ["clang", "clang++", "python3"] {
+        tool(&bin.join(name), "18.0.0-A")?;
+    }
     let fork = |name, live| -> String {
         let opts = if live { &["--from-line", "main"][..] } else { &[][..] };
-        let report: Value = serde_json::from_str(&cli(&[&["fork", name, "--mount", "build", "--json"][..], opts].concat())).unwrap();
+        let report: Value =
+            serde_json::from_str(&cli(&[&["fork", name, "--mount", "build", "--json"][..], opts].concat())).unwrap();
         report["caches"]["build"].as_str().unwrap().into()
     };
     // An unmarked cold build now saves cleanly without cold-seeding, and a toolchain roll
@@ -105,7 +117,9 @@ fn saved_provenance_applies_to_live_builds_and_manual_warm() -> Result<()> {
     let bin = home.join("bin");
     fs::create_dir(&bin)?;
     let run = |cwd: &Path, args: &[&str], ok| run(&home, cwd, args, ok);
-    fs::write(root.join("layr.toml"), r#"
+    fs::write(
+        root.join("layr.toml"),
+        r#"
 [caches.graph]
 path = "out"
 adapter = "ninja"
@@ -115,9 +129,12 @@ adapter = "python3"
 [caches.rs]
 path = "target"
 adapter = "cargo"
-"#)?;
+"#,
+    )?;
     run(&root, &["snap", "-m", "base"], true);
-    for name in ["clang", "clang++", "python3", "rustc"] { tool(&bin.join(name), "18.0.0-A")?; }
+    for name in ["clang", "clang++", "python3", "rustc"] {
+        tool(&bin.join(name), "18.0.0-A")?;
+    }
     run(&root, &["cache", "warm"], true);
     let caches = [("py", "python-build"), ("rs", "target"), ("graph", "out")];
     for (_, path) in caches {
@@ -132,9 +149,11 @@ adapter = "cargo"
         assert_eq!(fs::read(restored.join(path).join("result"))?, b"A", "{name}");
     }
     // Only the C++ driver changes. C and C++ need not be aliases.
-    for name in ["clang++", "python3", "rustc"] { tool(&bin.join(name), "18.0.1-B")?; }
-    let live: Value = serde_json::from_str(&run(&root,
-        &["fork", "live", "--from-line", "main", "--mount", "all", "--json"], true))?;
+    for name in ["clang++", "python3", "rustc"] {
+        tool(&bin.join(name), "18.0.1-B")?;
+    }
+    let live: Value =
+        serde_json::from_str(&run(&root, &["fork", "live", "--from-line", "main", "--mount", "all", "--json"], true))?;
     for (name, path) in caches {
         assert!(live["caches"][name].as_str().unwrap().contains("toolchain_changed"), "{live}");
         assert!(!lines.join("live").join(path).join("result").exists());
@@ -172,21 +191,27 @@ fn warming_a_graph_keeps_a_physical_cargo_build_out_of_date() -> Result<()> {
     let repo = layr_core::Repo::init(&home, "demo")?;
     let root = repo.project_dir.join("lines/main");
     let cli = |args: &[&str]| run(&home, &root, args, true);
-    fs::write(root.join("layr.toml"), r#"
+    fs::write(
+        root.join("layr.toml"),
+        r#"
 [caches.rs]
 path = "target"
 adapter = "cargo"
 [caches.graph]
 path = "out"
 adapter = "gn"
-"#)?;
+"#,
+    )?;
     fs::write(root.join("Cargo.toml"), "[workspace]\n[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n")?;
     fs::create_dir(root.join("src"))?;
     let source = root.join("src/main.rs");
     let build = || -> Result<Vec<u8>> {
-        let out = Command::new("cargo").current_dir(&root)
+        let out = Command::new("cargo")
+            .current_dir(&root)
             .args(["run", "--quiet", "--offline", "--target-dir", "target"])
-            .env_remove("RUSTC_WRAPPER").env_remove("RUSTC_WORKSPACE_WRAPPER").output()?;
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .output()?;
         assert!(out.status.success(), "{out:?}");
         Ok(out.stdout)
     };
@@ -217,9 +242,12 @@ fn external_build_belongs_to_the_clean_git_root() -> Result<()> {
     fs::write(root.join("input"), "original")?;
     fs::write(sub.join("layr.toml"), "[caches.graph]\npath='out'\nadapter='gn'\n")?;
     let git = |args: &[&str]| {
-        let out = Command::new("git").current_dir(&root)
+        let out = Command::new("git")
+            .current_dir(&root)
             .args(["-c", "user.name=Tester", "-c", "user.email=test@example.com"])
-            .args(args).output().unwrap();
+            .args(args)
+            .output()
+            .unwrap();
         assert!(out.status.success(), "{out:?}");
     };
     fs::write(root.join("layr.toml"), "[caches.graph]\npath='sub/out'\nadapter='gn'\n")?;
@@ -253,16 +281,14 @@ fn moving_a_graph_changes_what_relative_inputs_mean() -> Result<()> {
     let repo = layr_core::Repo::init(&home, "demo")?;
     let root = repo.project_dir.join("lines/main");
     let cli = |args: &[&str]| run(&home, &root, args, true);
-    let declare = |path| fs::write(root.join("layr.toml"),
-        format!("[caches.graph]\npath='{path}'\nadapter='gn'\n"));
+    let declare = |path| fs::write(root.join("layr.toml"), format!("[caches.graph]\npath='{path}'\nadapter='gn'\n"));
     fs::create_dir_all(root.join("sub/out"))?;
     fs::write(root.join("input"), "one")?;
     fs::write(root.join("sub/input"), "two")?;
     declare("sub/out")?;
     cli(&["snap", "-m", "base"]);
     cli(&["cache", "save", "graph"]);
-    fs::write(root.join("sub/out/build.ninja"),
-        "rule copy\n  command = cp $in $out\nbuild result: copy ../input\n")?;
+    fs::write(root.join("sub/out/build.ninja"), "rule copy\n  command = cp $in $out\nbuild result: copy ../input\n")?;
     fs::write(root.join("sub/out/result"), "two")?;
     cli(&["cache", "save", "graph"]);
     fs::rename(root.join("sub/out"), home.join("saved"))?;
@@ -290,11 +316,20 @@ fn cache_stats_count_parallel_compiler_processes() -> Result<()> {
     tool(&compiler, "test")?;
     let mut children = Vec::new();
     for _ in 0..16 {
-        children.push(Command::new(&wrapper).current_dir(&root)
-            .env("LAYR_HOME", &home).env("LAYR_ROOT", home.join("root"))
-            .arg(&compiler).arg("--version").stdout(std::process::Stdio::null()).spawn()?);
+        children.push(
+            Command::new(&wrapper)
+                .current_dir(&root)
+                .env("LAYR_HOME", &home)
+                .env("LAYR_ROOT", home.join("root"))
+                .arg(&compiler)
+                .arg("--version")
+                .stdout(std::process::Stdio::null())
+                .spawn()?,
+        );
     }
-    for mut child in children { assert!(child.wait()?.success()); }
+    for mut child in children {
+        assert!(child.wait()?.success());
+    }
     let stats: Value = serde_json::from_str(&run(&home, &root, &["cache", "stats", "--json"], true))?;
     assert_eq!(stats["action_cache"]["passthroughs"], 16);
     fs::remove_dir_all(home)?;

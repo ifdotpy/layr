@@ -8,7 +8,7 @@
 //!   dependencies, restricting filesystem access strictly to the workspace, declared caches, `/tmp`,
 //!   and read-only system runtime paths.
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -51,15 +51,20 @@ pub fn build_sandboxed_command(
         c
     } else {
         #[cfg(target_os = "macos")]
-        { build_macos_seatbelt_command(program, args, workspace_dir, layr_home, policy)? }
+        {
+            build_macos_seatbelt_command(program, args, workspace_dir, layr_home, policy)?
+        }
         #[cfg(target_os = "linux")]
-        { build_linux_landlock_command(program, args, workspace_dir, layr_home, policy)? }
+        {
+            build_linux_landlock_command(program, args, workspace_dir, layr_home, policy)?
+        }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        { let _ = (workspace_dir, layr_home); bail!("OS process sandboxing is only implemented on macOS (Seatbelt) and Linux (Landlock)"); }
+        {
+            let _ = (workspace_dir, layr_home);
+            bail!("OS process sandboxing is only implemented on macOS (Seatbelt) and Linux (Landlock)");
+        }
     };
-    cmd.env("LAYR_HOME", layr_home)
-        .env_remove("LAYR_PROJECT")
-        .env_remove("LAYR_LINE");
+    cmd.env("LAYR_HOME", layr_home).env_remove("LAYR_PROJECT").env_remove("LAYR_LINE");
     Ok(cmd)
 }
 
@@ -69,15 +74,7 @@ fn default_sensitive_paths(layr_home: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(home) = std::env::var("HOME") {
         let h = PathBuf::from(home);
-        for rel in [
-            ".ssh",
-            ".aws",
-            ".gnupg",
-            ".config/layr-secrets",
-            ".kube",
-            ".netrc",
-            ".npmrc",
-        ] {
+        for rel in [".ssh", ".aws", ".gnupg", ".config/layr-secrets", ".kube", ".netrc", ".npmrc"] {
             let p = h.join(rel);
             if p.exists() {
                 out.push(p);
@@ -95,10 +92,7 @@ fn default_sensitive_paths(layr_home: &Path) -> Vec<PathBuf> {
 #[cfg(target_os = "macos")]
 fn sbpl_escape(path: &Path) -> String {
     let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    canon
-        .to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
+    canon.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 #[cfg(target_os = "macos")]
@@ -119,15 +113,9 @@ fn build_macos_seatbelt_command(
 
     // 1. Deny ALL writes globally, then allow writes strictly inside workspace + extra_rw_paths + dev/tmp
     sbpl.push_str("(deny file-write*)\n");
-    sbpl.push_str(&format!(
-        "(allow file-write* (subpath \"{}\"))\n",
-        sbpl_escape(workspace_dir)
-    ));
+    sbpl.push_str(&format!("(allow file-write* (subpath \"{}\"))\n", sbpl_escape(workspace_dir)));
     for rw in &policy.extra_rw_paths {
-        sbpl.push_str(&format!(
-            "(allow file-write* (subpath \"{}\"))\n",
-            sbpl_escape(rw)
-        ));
+        sbpl.push_str(&format!("(allow file-write* (subpath \"{}\"))\n", sbpl_escape(rw)));
     }
     for dev in ["/dev/null", "/dev/zero", "/dev/tty", "/dev/fd"] {
         sbpl.push_str(&format!("(allow file-write* (literal \"{dev}\"))\n"));
@@ -205,9 +193,7 @@ fn build_linux_landlock_command(
         )
     };
     if abi < 1 {
-        bail!(
-            "Linux kernel Landlock LSM unavailable (abi={abi}); cannot enforce --sandbox"
-        );
+        bail!("Linux kernel Landlock LSM unavailable (abi={abi}); cannot enforce --sandbox");
     }
 
     let mut handled_fs: u64 = ACCESS_EXECUTE
@@ -256,9 +242,7 @@ fn build_linux_landlock_command(
     // SAFETY: only async-signal-safe syscalls (`open`, `close`, `prctl`, `syscall`) are called inside `pre_exec`.
     unsafe {
         cmd.pre_exec(move || {
-            let attr = LandlockRulesetAttr {
-                handled_access_fs: handled_fs,
-            };
+            let attr = LandlockRulesetAttr { handled_access_fs: handled_fs };
             let ruleset_fd = libc::syscall(
                 libc::SYS_landlock_create_ruleset,
                 &attr as *const LandlockRulesetAttr,
@@ -270,20 +254,14 @@ fn build_linux_landlock_command(
             }
 
             let add_paths = |paths: &[CString], access: u64, is_dir: bool| {
-                let flags = if is_dir {
-                    libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY
-                } else {
-                    libc::O_PATH | libc::O_CLOEXEC
-                };
+                let flags =
+                    if is_dir { libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY } else { libc::O_PATH | libc::O_CLOEXEC };
                 for cpath in paths {
                     let fd = libc::open(cpath.as_ptr(), flags);
                     if fd < 0 {
                         continue;
                     }
-                    let rule = LandlockPathBeneathAttr {
-                        allowed_access: access,
-                        parent_fd: fd,
-                    };
+                    let rule = LandlockPathBeneathAttr { allowed_access: access, parent_fd: fd };
                     let _ = libc::syscall(
                         libc::SYS_landlock_add_rule,
                         ruleset_fd,

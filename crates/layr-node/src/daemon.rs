@@ -4,20 +4,16 @@
 //!
 //! Shares a single `NodeImageEngine` with the optional in-process `containerd` snapshotter.
 
-use crate::block_store::{
-    peer_client_from_url, BlockBackend, ChunkedBlockDevice, CowBlockDevice,
-    RemoteChunkFetcher,
-};
+use crate::block_store::{BlockBackend, ChunkedBlockDevice, CowBlockDevice, RemoteChunkFetcher, peer_client_from_url};
 use crate::engine::{
-    mount_fs, umount_lazy, AttachedBlockDevice, NodeImageEngine, RoLeaseRequest, RoReleaseRequest,
-    MAX_IDLE_RO_MOUNTS,
+    AttachedBlockDevice, MAX_IDLE_RO_MOUNTS, NodeImageEngine, RoLeaseRequest, RoReleaseRequest, mount_fs, umount_lazy,
 };
 use crate::erofs::{
-    build_erofs_tree_to_pool_filtered, extract_erofs_bytes, BlockImageKind, DEFAULT_IMAGE_CHUNK_SIZE,
-    IMAGE_ENTRY_EROFS, IMAGE_ENTRY_MANIFEST,
+    BlockImageKind, DEFAULT_IMAGE_CHUNK_SIZE, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_MANIFEST, build_erofs_tree_to_pool_filtered,
+    extract_erofs_bytes,
 };
-use crate::ublk::{resolve_block_backend, BlockBackendMode};
-use anyhow::{anyhow, bail, Context, Result};
+use crate::ublk::{BlockBackendMode, resolve_block_backend};
+use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -42,8 +38,12 @@ use tokio::net::{TcpListener, UnixListener};
 
 pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
-fn default_drain_timeout_secs() -> u64 { 30 }
-fn default_max_ro_trees() -> usize { crate::engine::MAX_IDLE_RO_MOUNTS }
+fn default_drain_timeout_secs() -> u64 {
+    30
+}
+fn default_max_ro_trees() -> usize {
+    crate::engine::MAX_IDLE_RO_MOUNTS
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeDaemonConfig {
@@ -163,7 +163,9 @@ impl Default for MountRequest {
     }
 }
 
-fn default_mount_mode() -> String { "erofs-overlay".to_string() }
+fn default_mount_mode() -> String {
+    "erofs-overlay".to_string()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MountResponse {
@@ -230,7 +232,9 @@ pub struct FreezeResponse {
     pub freeze_ms: u64,
 }
 
-fn default_health_block_backend() -> String { BlockBackendMode::Nbd.as_str().to_string() }
+fn default_health_block_backend() -> String {
+    BlockBackendMode::Nbd.as_str().to_string()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeHealthResponse {
@@ -262,19 +266,19 @@ pub struct NodeHealthResponse {
 /// 1. `from_state_dir` (frozen PR artifact / `node freeze` state) — highest priority
 /// 2. `extra_lowers` (explicit extra lower layers, in order)
 /// 3. `base_lower` (warm `main` `target-erofs` base) — lowest priority
-pub fn build_overlay_lowerdirs(
-    base_lower: &Path,
-    from_state_dir: Option<&Path>,
-    extra_lowers: &[PathBuf],
-) -> Vec<PathBuf> {
+pub fn build_overlay_lowerdirs(base_lower: &Path, from_state_dir: Option<&Path>, extra_lowers: &[PathBuf]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::with_capacity(extra_lowers.len() + 2);
     let mut push_unique = |p: &Path| {
         if !out.iter().any(|existing| existing == p) {
             out.push(p.to_path_buf());
         }
     };
-    if let Some(state_dir) = from_state_dir { push_unique(state_dir); }
-    for extra in extra_lowers { push_unique(extra); }
+    if let Some(state_dir) = from_state_dir {
+        push_unique(state_dir);
+    }
+    for extra in extra_lowers {
+        push_unique(extra);
+    }
     push_unique(base_lower);
     out
 }
@@ -293,10 +297,8 @@ pub fn is_mountable_image_entry(
     if ce.cache_name != cache_name || ce.toolchain.starts_with("v3/") {
         return false;
     }
-    let is_block_image = matches!(
-        ce.format.as_str(),
-        layr_core::db::CACHE_FORMAT_EROFS | layr_core::db::CACHE_FORMAT_EXT4
-    ) || ce.toolchain == raw_noop;
+    let is_block_image = matches!(ce.format.as_str(), layr_core::db::CACHE_FORMAT_EROFS | layr_core::db::CACHE_FORMAT_EXT4)
+        || ce.toolchain == raw_noop;
     if !is_block_image {
         return false;
     }
@@ -358,12 +360,24 @@ impl DaemonState {
         })
     }
 
-    pub fn engine(&self) -> &Arc<NodeImageEngine> { &self.engine }
-    pub fn refresh_nvme_pool_bytes(&self) { self.engine.refresh_nvme_pool_bytes(); }
-    pub fn pool(&self) -> &ObjectPool { self.engine.pool() }
-    pub fn active_mounts(&self) -> usize { self.pod_mounts.lock().unwrap().len() }
-    pub fn is_draining(&self) -> bool { self.draining.load(Ordering::Acquire) }
-    pub fn begin_drain(&self) { self.draining.store(true, Ordering::Release); }
+    pub fn engine(&self) -> &Arc<NodeImageEngine> {
+        &self.engine
+    }
+    pub fn refresh_nvme_pool_bytes(&self) {
+        self.engine.refresh_nvme_pool_bytes();
+    }
+    pub fn pool(&self) -> &ObjectPool {
+        self.engine.pool()
+    }
+    pub fn active_mounts(&self) -> usize {
+        self.pod_mounts.lock().unwrap().len()
+    }
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+    pub fn begin_drain(&self) {
+        self.draining.store(true, Ordering::Release);
+    }
 
     pub fn render_prometheus_metrics(&self) -> String {
         self.engine.stats().render_prometheus_metrics(self.active_mounts())
@@ -380,10 +394,10 @@ impl DaemonState {
         }
         if let Some(ref raw_path) = req.path {
             let target = fs::canonicalize(raw_path).unwrap_or_else(|_| PathBuf::from(raw_path));
-            return pods.values().find(|pm| {
-                pm.merged_path == target
-                    || fs::canonicalize(&pm.merged_path).ok().as_ref() == Some(&target)
-            }).map(|pm| pm.info.clone());
+            return pods
+                .values()
+                .find(|pm| pm.merged_path == target || fs::canonicalize(&pm.merged_path).ok().as_ref() == Some(&target))
+                .map(|pm| pm.info.clone());
         }
         None
     }
@@ -403,37 +417,43 @@ impl DaemonState {
             if is_mountable_image_entry(ce, cache_name, &raw, req.toolchain.as_deref()) {
                 match by_commit.get(ce.commit_oid.as_str()) {
                     Some(prev) if prev.created_at >= ce.created_at => {}
-                    _ => { by_commit.insert(ce.commit_oid.as_str(), ce); }
+                    _ => {
+                        by_commit.insert(ce.commit_oid.as_str(), ce);
+                    }
                 }
             }
         }
         let matched = if let Some(ref key) = req.key {
-            by_commit.get(key.as_str()).copied().or_else(|| {
-                (!req.exact_key).then(|| by_commit.values().copied().max_by_key(|ce| ce.created_at)).flatten()
-            })
+            by_commit
+                .get(key.as_str())
+                .copied()
+                .or_else(|| (!req.exact_key).then(|| by_commit.values().copied().max_by_key(|ce| ce.created_at)).flatten())
         } else {
             req.ancestors
                 .iter()
                 .find_map(|oid| by_commit.get(oid.as_str()).copied())
                 .or_else(|| by_commit.values().copied().max_by_key(|ce| ce.created_at))
         }
-        .ok_or_else(|| anyhow!(
-            "no mountable image '{cache_name}' found for project '{}'; publish an EROFS/ext4 image or pass --tree-id",
-            req.project
-        ))?;
+        .ok_or_else(|| {
+            anyhow!(
+                "no mountable image '{cache_name}' found for project '{}'; publish an EROFS/ext4 image or pass --tree-id",
+                req.project
+            )
+        })?;
 
-        Ok((
-            matched.tree_id,
-            matched.baseline_mtime,
-            Some(matched.commit_oid.clone()),
-        ))
+        Ok((matched.tree_id, matched.baseline_mtime, Some(matched.commit_oid.clone())))
     }
 
     fn fetch_meta_snapshot(
-        &self, project: &str, peer_url: Option<&str>, s3_url: Option<&str>,
+        &self,
+        project: &str,
+        peer_url: Option<&str>,
+        s3_url: Option<&str>,
     ) -> Result<layr_net::ProjectMetaSnapshot> {
         let cache_key = format!("{project}|{}|{}", peer_url.unwrap_or(""), s3_url.unwrap_or(""));
-        if let Some((ts, snap)) = self.meta_cache.lock().unwrap().get(&cache_key) && ts.elapsed() < META_CACHE_TTL {
+        if let Some((ts, snap)) = self.meta_cache.lock().unwrap().get(&cache_key)
+            && ts.elapsed() < META_CACHE_TTL
+        {
             return Ok(snap.clone());
         }
         if let Some(u) = peer_url
@@ -481,17 +501,25 @@ impl DaemonState {
         Ok(clean)
     }
 
-    fn resolve_from_state_target(&self, state_id: &str, peer_url: Option<&str>, s3_url: Option<&str>) -> Result<(String, ObjectId, RemoteChunkFetcher)> {
+    fn resolve_from_state_target(
+        &self,
+        state_id: &str,
+        peer_url: Option<&str>,
+        s3_url: Option<&str>,
+    ) -> Result<(String, ObjectId, RemoteChunkFetcher)> {
         let clean_id = Self::clean_state_id(state_id)?;
-        let state_oid = ObjectId::from_hex(clean_id)
-            .with_context(|| format!("invalid from_state ObjectId '{clean_id}'"))?;
+        let state_oid = ObjectId::from_hex(clean_id).with_context(|| format!("invalid from_state ObjectId '{clean_id}'"))?;
         let fetcher = RemoteChunkFetcher::from_urls(&self.cfg.layr_home, peer_url, s3_url)?;
         self.engine.ensure_blob_local(state_oid, &fetcher)?;
         let raw = self.engine.pool.get_blob(&state_oid)?;
         let target_tree_id = if Tree::decode(&raw).is_ok() {
             state_oid
         } else if let Ok(snap) = serde_json::from_slice::<crate::debug::DebugSnapshotManifest>(&raw) {
-            let hex = snap.body.overlay_tree_id.as_deref().or(snap.body.capture_tree_id.as_deref())
+            let hex = snap
+                .body
+                .overlay_tree_id
+                .as_deref()
+                .or(snap.body.capture_tree_id.as_deref())
                 .ok_or_else(|| anyhow!("debug snapshot '{clean_id}' contains no artifact tree"))?;
             ObjectId::from_hex(hex)?
         } else {
@@ -504,9 +532,13 @@ impl DaemonState {
         let clean_id = Self::clean_state_id(state_id)?;
         let states_root = self.cfg.data_root.join("states");
         let state_dir = states_root.join(clean_id);
-        if state_dir.is_dir() { return Ok(state_dir); }
+        if state_dir.is_dir() {
+            return Ok(state_dir);
+        }
         let _guard = self.state_materialize_lock.lock().unwrap();
-        if state_dir.is_dir() { return Ok(state_dir); }
+        if state_dir.is_dir() {
+            return Ok(state_dir);
+        }
         fs::create_dir_all(&states_root)?;
         let (clean_id, target_tree_id, fetcher) = self.resolve_from_state_target(clean_id, peer_url, s3_url)?;
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -518,14 +550,22 @@ impl DaemonState {
         }
         if let Err(err) = fs::rename(&staging_dir, &state_dir) {
             let _ = fs::remove_dir_all(&staging_dir);
-            if state_dir.is_dir() { return Ok(state_dir); }
-            return Err(err).with_context(|| format!("publish materialized state {} -> {}", staging_dir.display(), state_dir.display()));
+            if state_dir.is_dir() {
+                return Ok(state_dir);
+            }
+            return Err(err)
+                .with_context(|| format!("publish materialized state {} -> {}", staging_dir.display(), state_dir.display()));
         }
         prune_old_state_dirs(&states_root, MAX_CACHED_STATE_DIRS);
         Ok(state_dir)
     }
 
-    pub fn resolve_from_state_erofs_tree_id(&self, state_id: &str, peer_url: Option<&str>, s3_url: Option<&str>) -> Result<Option<ObjectId>> {
+    pub fn resolve_from_state_erofs_tree_id(
+        &self,
+        state_id: &str,
+        peer_url: Option<&str>,
+        s3_url: Option<&str>,
+    ) -> Result<Option<ObjectId>> {
         let (_, target_tree_id, fetcher) = self.resolve_from_state_target(state_id, peer_url, s3_url)?;
         let tree = self.engine.load_tree(target_tree_id, &fetcher)?;
         Ok(is_erofs_image_tree(&tree).then_some(target_tree_id))
@@ -586,9 +626,8 @@ impl DaemonState {
         };
 
         if req.mode == "cow-block" {
-            let (manifest, base_dev, prefetched) = self.engine.load_block_device(
-                tree_id, peer_url, s3_url, Some(&req.project), req.cache_name.as_deref(),
-            )?;
+            let (manifest, base_dev, prefetched) =
+                self.engine.load_block_device(tree_id, peer_url, s3_url, Some(&req.project), req.cache_name.as_deref())?;
             let _ = base_dev.prefetch_hot_chunks();
             self.engine.pin_tree_on_peer(peer_url, tree_id);
             let cow_dev = Arc::new(CowBlockDevice::create(base_dev.clone(), pod_dir.join("cow.blk"))?);
@@ -597,16 +636,30 @@ impl DaemonState {
             return Ok(finish_mount(
                 PodMount {
                     info: base_info(None),
-                    merged_path: merged_path.clone(), upper_path: None, pod_dir,
-                    devices: vec![base_dev], ro_keys: Vec::new(), is_cow: true, _cow_dev: Some(block_dev),
+                    merged_path: merged_path.clone(),
+                    upper_path: None,
+                    pod_dir,
+                    devices: vec![base_dev],
+                    ro_keys: Vec::new(),
+                    is_cow: true,
+                    _cow_dev: Some(block_dev),
                 },
-                None, manifest.baseline_mtime, manifest.total_bytes, false, prefetched,
+                None,
+                manifest.baseline_mtime,
+                manifest.total_bytes,
+                false,
+                prefetched,
             ));
         }
 
         let base_cache_name = req.cache_name.as_deref().or(Some(crate::client::DEFAULT_CACHE_NAME));
         let (base_ro, ro_hit, mut prefetched) = self.engine.ensure_shared_ro_erofs(
-            tree_id, peer_url, s3_url, Some(&req.project), base_cache_name, Some(&lease_holder),
+            tree_id,
+            peer_url,
+            s3_url,
+            Some(&req.project),
+            base_cache_name,
+            Some(&lease_holder),
         )?;
         let mut devices: Vec<Arc<ChunkedBlockDevice>> = Vec::new();
         let mut ro_keys: Vec<String> = vec![tree_id.to_hex()];
@@ -616,7 +669,12 @@ impl DaemonState {
                 match self.resolve_from_state_erofs_tree_id(state_id, peer_url, s3_url)? {
                     Some(state_erofs_id) => {
                         let (state_ro, _, state_pf) = self.engine.ensure_shared_ro_erofs(
-                            state_erofs_id, peer_url, s3_url, Some(&req.project), None, Some(&lease_holder),
+                            state_erofs_id,
+                            peer_url,
+                            s3_url,
+                            Some(&req.project),
+                            None,
+                            Some(&lease_holder),
                         )?;
                         prefetched += state_pf;
                         devices.push(state_ro.device.clone());
@@ -631,21 +689,19 @@ impl DaemonState {
         let mut extra_lower_paths: Vec<PathBuf> = Vec::new();
         for extra_hex in req.extra_lower_trees.iter().rev() {
             let extra_id = ObjectId::from_hex(extra_hex)?;
-            let (extra_ro, _, extra_pf) = self.engine.ensure_shared_ro_erofs(
-                extra_id, peer_url, s3_url, Some(&req.project), None, Some(&lease_holder),
-            )?;
+            let (extra_ro, _, extra_pf) =
+                self.engine.ensure_shared_ro_erofs(extra_id, peer_url, s3_url, Some(&req.project), None, Some(&lease_holder))?;
             prefetched += extra_pf;
             devices.push(extra_ro.device.clone());
             ro_keys.push(extra_id.to_hex());
             extra_lower_paths.push(extra_ro.mount_point.clone());
         }
         devices.push(base_ro.device.clone());
-        let lower_dirs: Vec<String> = build_overlay_lowerdirs(
-            &base_ro.mount_point, from_state_dir.as_deref(), &extra_lower_paths,
-        )
-        .into_iter()
-        .map(|p| p.to_string_lossy().to_string())
-        .collect();
+        let lower_dirs: Vec<String> =
+            build_overlay_lowerdirs(&base_ro.mount_point, from_state_dir.as_deref(), &extra_lower_paths)
+                .into_iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
 
         let (upper_dir, work_dir) = (pod_dir.join("upper"), pod_dir.join("work"));
         fs::create_dir_all(&upper_dir)?;
@@ -658,7 +714,9 @@ impl DaemonState {
 
         let opts = format!(
             "lowerdir={},upperdir={},workdir={},index=off,metacopy=off",
-            lower_dirs.join(":"), upper_dir.display(), work_dir.display(),
+            lower_dirs.join(":"),
+            upper_dir.display(),
+            work_dir.display(),
         );
         mount_fs("overlay", Path::new("overlay"), &merged_path, &opts)?;
 
@@ -666,21 +724,38 @@ impl DaemonState {
         Ok(finish_mount(
             PodMount {
                 info: base_info(upper_str.clone()),
-                merged_path: merged_path.clone(), upper_path: Some(upper_dir), pod_dir,
-                devices, ro_keys, is_cow: false, _cow_dev: None,
+                merged_path: merged_path.clone(),
+                upper_path: Some(upper_dir),
+                pod_dir,
+                devices,
+                ro_keys,
+                is_cow: false,
+                _cow_dev: None,
             },
-            upper_str, base_ro.manifest.baseline_mtime, base_ro.manifest.total_bytes, ro_hit, prefetched,
+            upper_str,
+            base_ro.manifest.baseline_mtime,
+            base_ro.manifest.total_bytes,
+            ro_hit,
+            prefetched,
         ))
     }
 
     fn handle_unmount(&self, pod_id: &str) -> Result<bool> {
         let pm = self.pod_mounts.lock().unwrap().remove(pod_id);
-        let Some(mut pm) = pm else { return Ok(false); };
+        let Some(mut pm) = pm else {
+            return Ok(false);
+        };
         for dev in &pm.devices {
-            if pm.is_cow { let _ = dev.flush_hotset(); } else { let _ = dev.persist_hotset_snapshot(); }
+            if pm.is_cow {
+                let _ = dev.flush_hotset();
+            } else {
+                let _ = dev.persist_hotset_snapshot();
+            }
         }
         let _ = umount_lazy(&pm.merged_path);
-        if let Some(ref mut dev) = pm._cow_dev { dev.detach(); }
+        if let Some(ref mut dev) = pm._cow_dev {
+            dev.detach();
+        }
         let _ = fs::remove_dir_all(&pm.merged_path);
         let _ = fs::remove_dir_all(&pm.pod_dir);
         let lease_holder = format!("pod:{pod_id}");
@@ -694,23 +769,29 @@ impl DaemonState {
         let t0 = Instant::now();
         let (upper, devices, ro_keys) = {
             let guard = self.pod_mounts.lock().unwrap();
-            guard.get(&req.pod_id)
+            guard
+                .get(&req.pod_id)
                 .and_then(|pm| Some((pm.upper_path.clone()?, pm.devices.clone(), pm.ro_keys.clone())))
                 .ok_or_else(|| anyhow!("no overlayfs upperdir mounted for pod '{}'", req.pod_id))?
         };
         let base_mtime_cutoff = {
             let guard = self.engine.ro_mounts.lock().unwrap();
-            ro_keys.iter()
-                .filter_map(|k| guard.get(k).map(|ro| ro.manifest.baseline_mtime))
-                .filter(|&m| m > 0)
-                .max()
+            ro_keys.iter().filter_map(|k| guard.get(k).map(|ro| ro.manifest.baseline_mtime)).filter(|&m| m > 0).max()
         };
-        for dev in &devices { let _ = dev.persist_hotset_snapshot(); }
+        for dev in &devices {
+            let _ = dev.persist_hotset_snapshot();
+        }
         let now = layr_core::now_unix();
         let skip_cutoff = base_mtime_cutoff.filter(|&m| m < now);
         let rep = build_erofs_tree_to_pool_filtered(
-            &upper, now, self.cfg.default_uid, self.cfg.default_gid,
-            DEFAULT_IMAGE_CHUNK_SIZE, None, skip_cutoff, &self.engine.pool,
+            &upper,
+            now,
+            self.cfg.default_uid,
+            self.cfg.default_gid,
+            DEFAULT_IMAGE_CHUNK_SIZE,
+            None,
+            skip_cutoff,
+            &self.engine.pool,
         )?;
         let mut chunks_pushed = 0usize;
         if req.push_to_peer
@@ -756,13 +837,8 @@ impl DaemonState {
     }
 }
 
-pub async fn spawn_metrics_server(
-    addr: &str,
-    state: Arc<DaemonState>,
-) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
-    let tcp = TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("bind NodeDaemon metrics TCP listener on {addr}"))?;
+pub async fn spawn_metrics_server(addr: &str, state: Arc<DaemonState>) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let tcp = TcpListener::bind(addr).await.with_context(|| format!("bind NodeDaemon metrics TCP listener on {addr}"))?;
     let local_addr = tcp.local_addr()?;
     let handle = tokio::spawn(async move {
         while let Ok((stream, _)) = tcp.accept().await {
@@ -782,8 +858,12 @@ pub async fn spawn_metrics_server(
 pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
     fs::create_dir_all(&cfg.data_root)?;
     fs::create_dir_all(&cfg.mount_root)?;
-    if let Some(parent) = cfg.socket_path.parent() { fs::create_dir_all(parent)?; }
-    if cfg.socket_path.exists() { let _ = fs::remove_file(&cfg.socket_path); }
+    if let Some(parent) = cfg.socket_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if cfg.socket_path.exists() {
+        let _ = fs::remove_file(&cfg.socket_path);
+    }
 
     #[cfg(target_os = "linux")]
     {
@@ -830,13 +910,16 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
         }
     }));
 
-    let listener = UnixListener::bind(&cfg.socket_path)
-        .with_context(|| format!("bind Unix socket {}", cfg.socket_path.display()))?;
+    let listener =
+        UnixListener::bind(&cfg.socket_path).with_context(|| format!("bind Unix socket {}", cfg.socket_path.display()))?;
     let _ = fs::set_permissions(&cfg.socket_path, fs::Permissions::from_mode(0o666));
 
     eprintln!(
         "Layr v2 NodeDaemon listening on unix://{} (nvme={}, mounts={}, drain={}s)",
-        cfg.socket_path.display(), cfg.data_root.display(), cfg.mount_root.display(), cfg.drain_timeout_secs,
+        cfg.socket_path.display(),
+        cfg.data_root.display(),
+        cfg.mount_root.display(),
+        cfg.drain_timeout_secs,
     );
 
     let mut drain_deadline: Option<Instant> = None;
@@ -852,7 +935,9 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
 
     loop {
         if let Some(deadline) = drain_deadline {
-            if state.active_mounts() == 0 || Instant::now() >= deadline { break; }
+            if state.active_mounts() == 0 || Instant::now() >= deadline {
+                break;
+            }
             tokio::select! {
                 accept_res = listener.accept() => if let Ok((stream, _)) = accept_res { spawn_conn(stream, state.clone()); },
                 _ = tokio::time::sleep(Duration::from_millis(200)) => {}
@@ -873,9 +958,13 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
     }
 
     eprintln!("Layr NodeDaemon shutting down cleanly...");
-    for task in background_tasks { task.abort(); }
+    for task in background_tasks {
+        task.abort();
+    }
     let pod_ids: Vec<String> = state.pod_mounts.lock().unwrap().keys().cloned().collect();
-    for pid in pod_ids { let _ = state.handle_unmount(&pid); }
+    for pid in pod_ids {
+        let _ = state.handle_unmount(&pid);
+    }
     state.engine.shutdown_ro_mounts();
     let _ = fs::remove_file(&cfg.socket_path);
     Ok(())
@@ -907,7 +996,9 @@ fn observability_reply(method: &Method, path: &str, state: &DaemonState) -> Resu
             let h = state.handle_health();
             json_resp(if h.draining { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK }, &h)
         }
-        (&Method::GET, "/metrics") => Ok((StatusCode::OK, PROMETHEUS_CONTENT_TYPE, state.render_prometheus_metrics().into_bytes())),
+        (&Method::GET, "/metrics") => {
+            Ok((StatusCode::OK, PROMETHEUS_CONTENT_TYPE, state.render_prometheus_metrics().into_bytes()))
+        }
         _ => json_err(StatusCode::NOT_FOUND, "not found"),
     }
 }
@@ -923,7 +1014,9 @@ async fn handle_http_inner(req: Request<Incoming>, state: Arc<DaemonState>) -> R
             None => json_err(StatusCode::NOT_FOUND, "lease not found"),
         },
         (Method::POST, "/v1/ro-acquire") => {
-            if state.is_draining() { return json_err(StatusCode::SERVICE_UNAVAILABLE, "node daemon is draining"); }
+            if state.is_draining() {
+                return json_err(StatusCode::SERVICE_UNAVAILABLE, "node daemon is draining");
+            }
             let rreq: RoLeaseRequest = read_json_body(req).await?;
             let eng = state.engine().clone();
             json_resp(StatusCode::OK, &run_blocking("ro-acquire", move || eng.acquire_ro_lease(&rreq)).await?)
@@ -931,11 +1024,14 @@ async fn handle_http_inner(req: Request<Incoming>, state: Arc<DaemonState>) -> R
         (Method::POST, "/v1/ro-release") => {
             let rreq: RoReleaseRequest = read_json_body(req).await?;
             let eng = state.engine().clone();
-            let released = run_blocking("ro-release", move || Ok(eng.release_ro_lease(&rreq.holder_id, rreq.tree_id.as_deref()))).await?;
+            let released =
+                run_blocking("ro-release", move || Ok(eng.release_ro_lease(&rreq.holder_id, rreq.tree_id.as_deref()))).await?;
             json_resp(StatusCode::OK, &serde_json::json!({ "ok": true, "released": released }))
         }
         (Method::POST, "/v1/mount") => {
-            if state.is_draining() { return json_err(StatusCode::SERVICE_UNAVAILABLE, "node daemon is draining"); }
+            if state.is_draining() {
+                return json_err(StatusCode::SERVICE_UNAVAILABLE, "node daemon is draining");
+            }
             let mreq: MountRequest = read_json_body(req).await?;
             let st = state.clone();
             json_resp(StatusCode::OK, &run_blocking("mount", move || st.handle_mount(mreq)).await?)
@@ -956,39 +1052,51 @@ async fn handle_http_inner(req: Request<Incoming>, state: Arc<DaemonState>) -> R
 }
 
 fn build_http_resp(reply: Result<HttpReply>) -> Response<Full<Bytes>> {
-    let (code, content_type, body) = reply.unwrap_or_else(|err| (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "application/json",
-        serde_json::json!({ "error": format!("{err:#}") }).to_string().into_bytes(),
-    ));
+    let (code, content_type, body) = reply.unwrap_or_else(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "application/json",
+            serde_json::json!({ "error": format!("{err:#}") }).to_string().into_bytes(),
+        )
+    });
     Response::builder().status(code).header("content-type", content_type).body(Full::new(Bytes::from(body))).unwrap()
 }
 
 pub(crate) async fn handle_http(
-    req: Request<Incoming>, state: Arc<DaemonState>,
+    req: Request<Incoming>,
+    state: Arc<DaemonState>,
 ) -> std::result::Result<Response<Full<Bytes>>, hyper::Error> {
     Ok(build_http_resp(handle_http_inner(req, state).await))
 }
 
 async fn handle_metrics_http(
-    req: Request<Incoming>, state: Arc<DaemonState>,
+    req: Request<Incoming>,
+    state: Arc<DaemonState>,
 ) -> std::result::Result<Response<Full<Bytes>>, hyper::Error> {
     Ok(build_http_resp(observability_reply(req.method(), req.uri().path(), &state)))
 }
 
 pub(crate) fn prune_old_state_dirs(states_root: &Path, max_keep: usize) {
-    let Ok(rd) = fs::read_dir(states_root) else { return; };
+    let Ok(rd) = fs::read_dir(states_root) else {
+        return;
+    };
     let mut entries: Vec<(std::time::SystemTime, PathBuf)> = rd
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let name = e.file_name();
-            if name.to_string_lossy().starts_with(".tmp-") { return None; }
+            if name.to_string_lossy().starts_with(".tmp-") {
+                return None;
+            }
             let meta = e.metadata().ok()?;
-            if !meta.is_dir() { return None; }
+            if !meta.is_dir() {
+                return None;
+            }
             Some((meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH), e.path()))
         })
         .collect();
-    if entries.len() <= max_keep { return; }
+    if entries.len() <= max_keep {
+        return;
+    }
     entries.sort_by_key(|(mtime, _)| *mtime);
     let remove_count = entries.len() - max_keep;
     for (_, path) in entries.into_iter().take(remove_count) {
@@ -996,10 +1104,12 @@ pub(crate) fn prune_old_state_dirs(states_root: &Path, max_keep: usize) {
     }
 }
 
-fn chown_path(path: &Path, uid: u32, gid: u32) { let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid)); }
+fn chown_path(path: &Path, uid: u32, gid: u32) {
+    let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
+}
 
 async fn shutdown_signal() {
-    use tokio::signal::unix::{signal, SignalKind};
+    use tokio::signal::unix::{SignalKind, signal};
     let Ok(mut sigterm) = signal(SignalKind::terminate()) else {
         let _ = tokio::signal::ctrl_c().await;
         return;

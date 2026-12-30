@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use layr_objects::cost::Cost;
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, Expr, ExprCall, ExprPath, ImplItemFn, Item, ItemConst, ItemFn, ItemImpl, ItemMod,
-    ItemStatic, ItemTrait, TraitItemFn,
+    Attribute, Expr, ExprCall, ExprPath, ImplItemFn, Item, ItemConst, ItemFn, ItemImpl, ItemMod, ItemStatic, ItemTrait,
+    TraitItemFn,
 };
 
 use super::{PILLARS as CLOSED_PILLARS, manifest_dir};
@@ -29,22 +29,14 @@ fn scenarios_root() -> PathBuf {
 }
 
 fn v2_crates_root() -> PathBuf {
-    manifest_dir()
-        .parent()
-        .expect("crates")
-        .to_path_buf()
+    manifest_dir().parent().expect("crates").to_path_buf()
 }
 
 fn declared_child_mods(mod_rs: &Path, errors: &mut Vec<String>) -> BTreeSet<String> {
-    let src = fs::read_to_string(mod_rs)
-        .unwrap_or_else(|e| panic!("read {}: {e}", mod_rs.display()));
-    let file = syn::parse_file(&src)
-        .unwrap_or_else(|e| panic!("syn parse {}: {e}", mod_rs.display()));
+    let src = fs::read_to_string(mod_rs).unwrap_or_else(|e| panic!("read {}: {e}", mod_rs.display()));
+    let file = syn::parse_file(&src).unwrap_or_else(|e| panic!("syn parse {}: {e}", mod_rs.display()));
     if file.attrs.iter().any(is_permanently_disabled_cfg) {
-        errors.push(format!(
-            "{}: permanently-disabled `#![cfg(any())]` on mod.rs is forbidden",
-            mod_rs.display()
-        ));
+        errors.push(format!("{}: permanently-disabled `#![cfg(any())]` on mod.rs is forbidden", mod_rs.display()));
     }
     let mut mods = BTreeSet::new();
     for item in file.items {
@@ -76,10 +68,7 @@ fn declared_child_mods(mod_rs: &Path, errors: &mut Vec<String>) -> BTreeSet<Stri
 
 fn check_dir_depth_and_orphans(dir: &Path, depth: usize, errors: &mut Vec<String>) {
     if depth > MAX_SCENARIO_DIR_DEPTH {
-        errors.push(format!(
-            "scenario directory exceeds max depth {MAX_SCENARIO_DIR_DEPTH}: {}",
-            dir.display()
-        ));
+        errors.push(format!("scenario directory exceeds max depth {MAX_SCENARIO_DIR_DEPTH}: {}", dir.display()));
     }
 
     let mod_rs = dir.join("mod.rs");
@@ -116,10 +105,7 @@ fn check_dir_depth_and_orphans(dir: &Path, depth: usize, errors: &mut Vec<String
                     let sp = snap_entry.unwrap().path();
                     let sm = fs::symlink_metadata(&sp).unwrap();
                     if !sm.is_file() || sp.extension().and_then(|e| e.to_str()) != Some("snap") {
-                        errors.push(format!(
-                            "snapshots/ directory may contain only .snap files: {}",
-                            sp.display()
-                        ));
+                        errors.push(format!("snapshots/ directory may contain only .snap files: {}", sp.display()));
                     }
                 }
                 continue;
@@ -131,10 +117,7 @@ fn check_dir_depth_and_orphans(dir: &Path, depth: usize, errors: &mut Vec<String
             if let Ok(parsed) = syn::parse_file(&src)
                 && parsed.attrs.iter().any(is_permanently_disabled_cfg)
             {
-                errors.push(format!(
-                    "{}: permanently-disabled `#![cfg(any())]` on scenario file is forbidden",
-                    path.display()
-                ));
+                errors.push(format!("{}: permanently-disabled `#![cfg(any())]` on scenario file is forbidden", path.display()));
             }
             let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
             on_disk.insert(stem);
@@ -142,16 +125,10 @@ fn check_dir_depth_and_orphans(dir: &Path, depth: usize, errors: &mut Vec<String
     }
 
     for orphan in on_disk.difference(&declared) {
-        errors.push(format!(
-            "orphan module '{orphan}' in {} not declared in mod.rs",
-            dir.display()
-        ));
+        errors.push(format!("orphan module '{orphan}' in {} not declared in mod.rs", dir.display()));
     }
     for missing in declared.difference(&on_disk) {
-        errors.push(format!(
-            "mod.rs in {} declares missing module '{missing}'",
-            dir.display()
-        ));
+        errors.push(format!("mod.rs in {} declares missing module '{missing}'", dir.display()));
     }
 }
 
@@ -179,27 +156,16 @@ fn closed_pillar_list_depth_cap_and_no_orphan_scenario_files() {
         if name == "_template" || name == "mod.rs" || name == "README.md" {
             continue;
         }
-        assert!(
-            entry.path().is_dir(),
-            "unexpected non-directory entry directly under scenarios/: {}",
-            entry.path().display()
-        );
+        assert!(entry.path().is_dir(), "unexpected non-directory entry directly under scenarios/: {}", entry.path().display());
         actual_pillars.push(name);
     }
     actual_pillars.sort();
     let expected: Vec<String> = CLOSED_PILLARS.iter().map(|s| s.to_string()).collect();
-    assert_eq!(
-        actual_pillars, expected,
-        "scenarios/ must contain ONLY the closed 6-pillar set"
-    );
+    assert_eq!(actual_pillars, expected, "scenarios/ must contain ONLY the closed 6-pillar set");
 
     let mut errors = Vec::new();
     check_dir_depth_and_orphans(&root, 0, &mut errors);
-    assert!(
-        errors.is_empty(),
-        "scenario hierarchy hygiene check failed:\n  - {}",
-        errors.join("\n  - ")
-    );
+    assert!(errors.is_empty(), "scenario hierarchy hygiene check failed:\n  - {}", errors.join("\n  - "));
 }
 
 fn is_permanently_disabled_cfg(attr: &Attribute) -> bool {
@@ -268,9 +234,8 @@ fn eval_cfg_ast(meta: &syn::Meta) -> ProdCfg {
         }
         syn::Meta::NameValue(_) => ProdCfg::Unknown,
         syn::Meta::List(list) => {
-            let Ok(nested) = list.parse_args_with(
-                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-            ) else {
+            let Ok(nested) = list.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
+            else {
                 return ProdCfg::Unknown;
             };
             if list.path.is_ident("all") {
@@ -293,9 +258,7 @@ fn is_test_attr(attr: &Attribute) -> bool {
     if !attr.path().is_ident("cfg") {
         return false;
     }
-    let Ok(nested) = attr.parse_args_with(
-        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-    ) else {
+    let Ok(nested) = attr.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated) else {
         return false;
     };
     nested.len() == 1 && eval_cfg_ast(&nested[0]) == ProdCfg::False
@@ -474,10 +437,7 @@ fn every_cost_counter_is_instrumented_in_production_code() {
     for path in prod_files {
         // Skip the definition file itself (`layr-objects/src/cost.rs`) and `*_tests.rs` test modules.
         if path.ends_with("layr-objects/src/cost.rs")
-            || path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with("_tests.rs"))
+            || path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with("_tests.rs"))
         {
             continue;
         }
@@ -490,11 +450,8 @@ fn every_cost_counter_is_instrumented_in_production_code() {
         }
     }
 
-    let missing: Vec<String> = Cost::ALL
-        .iter()
-        .map(|c| format!("{c:?}"))
-        .filter(|variant| !collector.seen.contains(variant))
-        .collect();
+    let missing: Vec<String> =
+        Cost::ALL.iter().map(|c| format!("{c:?}")).filter(|variant| !collector.seen.contains(variant)).collect();
     assert!(
         missing.is_empty(),
         "Cost counters defined in layr-objects/src/cost.rs have no production inc()/add() call site: {missing:?}"
@@ -509,10 +466,8 @@ fn costs_hierarchy_has_one_strict_contract_per_leaf_and_no_orphans() {
             errors.push(format!("missing mod.rs in {}", dir.display()));
             return;
         }
-        let mod_src = fs::read_to_string(&mod_rs)
-            .unwrap_or_else(|e| panic!("read {}: {e}", mod_rs.display()));
-        let mod_ast = syn::parse_file(&mod_src)
-            .unwrap_or_else(|e| panic!("syn parse {}: {e}", mod_rs.display()));
+        let mod_src = fs::read_to_string(&mod_rs).unwrap_or_else(|e| panic!("read {}: {e}", mod_rs.display()));
+        let mod_ast = syn::parse_file(&mod_src).unwrap_or_else(|e| panic!("syn parse {}: {e}", mod_rs.display()));
         if !mod_ast.attrs.is_empty() {
             errors.push(format!("{}: attributes forbidden on costs/ mod.rs", mod_rs.display()));
         }
@@ -524,7 +479,10 @@ fn costs_hierarchy_has_one_strict_contract_per_leaf_and_no_orphans() {
                     declared.insert(s.strip_prefix("r#").unwrap_or(&s).to_string());
                 }
                 _ => {
-                    errors.push(format!("{}: costs/**/mod.rs may contain ONLY plain private `mod <name>;` declarations", mod_rs.display()));
+                    errors.push(format!(
+                        "{}: costs/**/mod.rs may contain ONLY plain private `mod <name>;` declarations",
+                        mod_rs.display()
+                    ));
                 }
             }
         }
@@ -549,8 +507,7 @@ fn costs_hierarchy_has_one_strict_contract_per_leaf_and_no_orphans() {
                 on_disk.insert(stem);
                 *leaf_count += 1;
                 let src = fs::read_to_string(&path).unwrap();
-                let parsed = syn::parse_file(&src)
-                    .unwrap_or_else(|e| panic!("syn parse {}: {e}", path.display()));
+                let parsed = syn::parse_file(&src).unwrap_or_else(|e| panic!("syn parse {}: {e}", path.display()));
                 if !parsed.attrs.is_empty() {
                     errors.push(format!("{}: file-level attributes forbidden in costs/", path.display()));
                 }
@@ -563,10 +520,14 @@ fn costs_hierarchy_has_one_strict_contract_per_leaf_and_no_orphans() {
                     }
                 }
                 fn use_tree_allowed(tree: &syn::UseTree) -> bool {
-                    if has_use_rename(tree) { return false; }
+                    if has_use_rename(tree) {
+                        return false;
+                    }
                     match tree {
                         syn::UseTree::Path(p) if p.ident == "layr_testkit" => true,
-                        syn::UseTree::Path(p) if p.ident == "crate" => matches!(&*p.tree, syn::UseTree::Path(s) if s.ident == "support"),
+                        syn::UseTree::Path(p) if p.ident == "crate" => {
+                            matches!(&*p.tree, syn::UseTree::Path(s) if s.ident == "support")
+                        }
                         _ => false,
                     }
                 }
@@ -580,35 +541,48 @@ fn costs_hierarchy_has_one_strict_contract_per_leaf_and_no_orphans() {
                         }
                         Item::Fn(f) => {
                             if f.sig.ident != "contract" {
-                                errors.push(format!("{}: only `#[test] fn contract()` is allowed in costs/, found `{}`", path.display(), f.sig.ident));
+                                errors.push(format!(
+                                    "{}: only `#[test] fn contract()` is allowed in costs/, found `{}`",
+                                    path.display(),
+                                    f.sig.ident
+                                ));
                                 continue;
                             }
                             if f.attrs.len() != 1 || !f.attrs[0].path().is_ident("test") {
-                                errors.push(format!("{}: fn contract must carry ONLY `#[test]` (no #[should_panic]/#[ignore]/#[cfg])", path.display()));
+                                errors.push(format!(
+                                    "{}: fn contract must carry ONLY `#[test]` (no #[should_panic]/#[ignore]/#[cfg])",
+                                    path.display()
+                                ));
                             }
                             let is_direct_contract_call = match f.block.stmts.as_slice() {
                                 [syn::Stmt::Expr(Expr::Call(call), _)] if call.attrs.is_empty() => match &*call.func {
                                     Expr::Path(ExprPath { path: p, attrs, .. }) if attrs.is_empty() => {
                                         let segs: Vec<String> = p.segments.iter().map(|s| s.ident.to_string()).collect();
-                                        segs == ["cost", "contract"]
-                                            || segs == ["layr_testkit", "cost", "contract"]
+                                        segs == ["cost", "contract"] || segs == ["layr_testkit", "cost", "contract"]
                                     }
                                     _ => false,
                                 },
                                 _ => false,
                             };
                             if !is_direct_contract_call {
-                                errors.push(format!("{}: fn contract body must be a single unconditional `cost::contract(...)` call", path.display()));
+                                errors.push(format!(
+                                    "{}: fn contract body must be a single unconditional `cost::contract(...)` call",
+                                    path.display()
+                                ));
                             }
                             contract_tests += 1;
                         }
                         _ => {
-                            errors.push(format!("{}: only `use` and `#[test] fn contract()` items are allowed in costs/", path.display()));
+                            errors.push(format!(
+                                "{}: only `use` and `#[test] fn contract()` items are allowed in costs/",
+                                path.display()
+                            ));
                         }
                     }
                 }
                 if contract_tests != 1 {
-                    errors.push(format!("{}: expected exactly 1 `#[test] fn contract()`, found {contract_tests}", path.display()));
+                    errors
+                        .push(format!("{}: expected exactly 1 `#[test] fn contract()`, found {contract_tests}", path.display()));
                 }
             } else {
                 errors.push(format!("unexpected file in costs/: {}", path.display()));
@@ -635,11 +609,7 @@ fn costs_hierarchy_has_one_strict_contract_per_leaf_and_no_orphans() {
     let mut leaf_count = 0usize;
     check_costs_dir(&root, 0, &mut errors, &mut leaf_count);
     assert!(leaf_count >= 55, "expected >= 55 leaf cost contracts under costs/, found {leaf_count}");
-    assert!(
-        errors.is_empty(),
-        "costs/ hierarchy hygiene check failed:\n  - {}",
-        errors.join("\n  - ")
-    );
+    assert!(errors.is_empty(), "costs/ hierarchy hygiene check failed:\n  - {}", errors.join("\n  - "));
 }
 
 #[test]
@@ -652,9 +622,7 @@ fn every_cost_counter_is_asserted_in_tests() {
         fn visit_expr_path(&mut self, node: &'ast ExprPath) {
             if let Some(last) = node.path.segments.last() {
                 let id = last.ident.to_string();
-                if self.all_names.contains(&id)
-                    && node.path.segments.iter().any(|s| s.ident == "Cost")
-                {
+                if self.all_names.contains(&id) && node.path.segments.iter().any(|s| s.ident == "Cost") {
                     self.seen.insert(id);
                 }
             }
@@ -666,7 +634,9 @@ fn every_cost_counter_is_asserted_in_tests() {
                     while !cur.eof() {
                         if let Some((ident, next)) = cur.ident() {
                             let s = ident.to_string();
-                            if all.contains(&s) { seen.insert(s); }
+                            if all.contains(&s) {
+                                seen.insert(s);
+                            }
                             cur = next;
                         } else if let Some((inner, _, _, next)) = cur.any_group() {
                             walk(inner, all, seen);
@@ -735,10 +705,6 @@ fn cfg_predicate_classification_handles_nested_logic() {
     for (src, expected_test_only) in cases {
         let file = syn::parse_file(src).unwrap_or_else(|e| panic!("parse `{src}`: {e}"));
         let Item::Fn(f) = &file.items[0] else { panic!("expected fn") };
-        assert_eq!(
-            has_test_attr(&f.attrs),
-            expected_test_only,
-            "misclassified `{src}`"
-        );
+        assert_eq!(has_test_attr(&f.attrs), expected_test_only, "misclassified `{src}`");
     }
 }

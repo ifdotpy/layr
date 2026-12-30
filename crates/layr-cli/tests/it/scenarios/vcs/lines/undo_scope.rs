@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use layr_testkit::assert_cost;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::support::RepoFixture;
 
@@ -20,7 +20,9 @@ fn latest_op(fx: &RepoFixture) -> String {
 /// `layr_undo` over MCP with `cwd`: `Ok` with the undone op, or `Err` with the message.
 fn mcp_undo(fx: &RepoFixture, cwd: &Path, op: Option<&str>) -> Result<Value, String> {
     let mut args = json!({ "cwd": cwd });
-    if let Some(op) = op { args["expected_op_id"] = json!(op); }
+    if let Some(op) = op {
+        args["expected_op_id"] = json!(op);
+    }
     mcp_undo_from(fx, &fx.main, args)
 }
 
@@ -39,7 +41,10 @@ fn assert_refused(fx: &RepoFixture, line: &str, why: &str) -> String {
     let cli = fx.layr(&fx.line(line), ["undo"]).fails().unwrap().stderr;
     let mcp = mcp_undo(fx, &fx.line(line), None).unwrap_err();
     for text in [&cli, &mcp] {
-        assert!(text.contains(why) && text.contains("layr undo --log") && text.contains(&format!("layr undo --op {op}")), "{why}: {text}");
+        assert!(
+            text.contains(why) && text.contains("layr undo --log") && text.contains(&format!("layr undo --op {op}")),
+            "{why}: {text}"
+        );
     }
     assert_eq!(latest_op(fx), op, "a refused undo changes nothing");
     op
@@ -50,7 +55,9 @@ fn assert_refused(fx: &RepoFixture, line: &str, why: &str) -> String {
 fn bare_undo_takes_only_an_op_of_the_current_line() {
     let fx = RepoFixture::init("undo-scope", "app");
     snap(&fx, "main", "base.txt");
-    for line in ["a", "b"] { fx.layr(&fx.main, ["fork", line]).ok().unwrap(); }
+    for line in ["a", "b"] {
+        fx.layr(&fx.main, ["fork", line]).ok().unwrap();
+    }
     snap(&fx, "a", "one.txt");
     snap(&fx, "a", "two.txt");
 
@@ -63,7 +70,9 @@ fn bare_undo_takes_only_an_op_of_the_current_line() {
     // With its op id, the op of line `a` can be undone from line `b`. A stale id is refused.
     let stale = fx.layr(&fx.line("b"), ["undo", "--op", &op]).fails().unwrap().stderr;
     assert!(stale.contains("a newer operation occurred"), "{stale}");
-    for blank in ["", "  "] { assert!(mcp_undo(&fx, &fx.line("b"), Some(blank)).unwrap_err().contains("`expected_op_id` cannot be empty")); }
+    for blank in ["", "  "] {
+        assert!(mcp_undo(&fx, &fx.line("b"), Some(blank)).unwrap_err().contains("`expected_op_id` cannot be empty"));
+    }
     fx.layr(&fx.line("b"), ["undo", "--op", &latest_op(&fx)]).ok().unwrap();
     assert!(!fx.line("a").join("one.txt").exists());
 
@@ -96,7 +105,9 @@ fn stash_ops_are_owned_and_shared_ops_need_an_op_id() {
     let list = fx.layr(&a, ["git", "stash", "list"]).ok().unwrap().stdout;
     let stash = list.split_whitespace().find(|w| w.starts_with("refs/stash/a/")).unwrap();
     fx.layr(&fx.line("b"), ["git", "stash", "pop", stash]).ok().unwrap();
-    for line in ["a", "b"] { assert_refused(&fx, line, "changed several lines or shared state"); }
+    for line in ["a", "b"] {
+        assert_refused(&fx, line, "changed several lines or shared state");
+    }
     fx.layr(&a, ["undo", "--op", &latest_op(&fx)]).ok().unwrap();
     assert!(fx.layr(&a, ["git", "stash", "list"]).ok().unwrap().stdout.contains(stash));
 
@@ -168,7 +179,9 @@ fn undo_with_an_op_id_takes_back_a_clean_fork() {
 #[test]
 fn undo_outside_a_line_needs_a_line_or_an_op_id() {
     let fx = RepoFixture::init("undo-outside", "app");
-    for file in ["one.txt", "two.txt", "three.txt"] { snap(&fx, "main", file); }
+    for file in ["one.txt", "two.txt", "three.txt"] {
+        snap(&fx, "main", file);
+    }
     let project_dir = fx.main.join("../..").canonicalize().unwrap();
     let op = latest_op(&fx);
     let cli = fx.layr(&project_dir, ["undo"]).fails().unwrap().stderr;
@@ -208,12 +221,17 @@ fn undo_does_not_blame_an_op_for_a_restored_line() {
 fn undo_keeps_the_rows_of_other_lines() {
     let fx = RepoFixture::init("undo-rows", "app");
     snap(&fx, "main", "base.txt");
-    for line in ["a", "b"] { fx.layr(&fx.main, ["fork", line]).ok().unwrap(); }
+    for line in ["a", "b"] {
+        fx.layr(&fx.main, ["fork", line]).ok().unwrap();
+    }
     snap(&fx, "a", "one.txt");
     let db = rusqlite::Connection::open(fx.sb.home().join("projects/app/meta.sqlite")).unwrap();
     db.execute("UPDATE lines SET active_epoch = 7, storage_id = '-moved', dirty_paths_json = '[\"x\"]', write_activity_gen = 41 WHERE name = 'b'", []).unwrap();
     let row = |name: &str| -> Vec<rusqlite::types::Value> {
-        db.query_row("SELECT * FROM lines WHERE name = ?1", [name], |r| (0..r.as_ref().column_count()).map(|i| r.get(i)).collect()).unwrap()
+        db.query_row("SELECT * FROM lines WHERE name = ?1", [name], |r| {
+            (0..r.as_ref().column_count()).map(|i| r.get(i)).collect()
+        })
+        .unwrap()
     };
     let before = (row("a"), row("b"), row("main"));
     fx.layr(&fx.line("a"), ["undo"]).ok().unwrap();
@@ -229,14 +247,23 @@ fn undo_reads_op_logs_without_the_attached_flag() {
     let attached = fx.sb.dir().join("att");
     fx.layr(&fx.main, ["fork", "att", "--attach", attached.to_str().unwrap()]).ok().unwrap();
     fx.layr(&fx.main, ["fork", "b"]).ok().unwrap();
-    for line in ["b", "att"] { fx.layr(&fx.main, ["close", line]).ok().unwrap(); }
+    for line in ["b", "att"] {
+        fx.layr(&fx.main, ["close", line]).ok().unwrap();
+    }
     let db = rusqlite::Connection::open(fx.sb.home().join("projects/app/meta.sqlite")).unwrap();
     for flag in ["true", "false"] {
         let field = format!(",\"is_attached\":{flag}");
-        let edited = db.execute("UPDATE op_log SET before_json = replace(before_json, ?1, ''), after_json = replace(after_json, ?1, '')", [&field]).unwrap();
+        let edited = db
+            .execute(
+                "UPDATE op_log SET before_json = replace(before_json, ?1, ''), after_json = replace(after_json, ?1, '')",
+                [&field],
+            )
+            .unwrap();
         assert!(edited > 0);
     }
-    let left: i64 = db.query_row("SELECT count(*) FROM op_log WHERE before_json || after_json LIKE '%is_attached%'", [], |r| r.get(0)).unwrap();
+    let left: i64 = db
+        .query_row("SELECT count(*) FROM op_log WHERE before_json || after_json LIKE '%is_attached%'", [], |r| r.get(0))
+        .unwrap();
     assert_eq!(left, 0);
     for (line, flag) in [("att", true), ("b", false)] {
         fx.layr(&fx.main, ["undo", "--op", &latest_op(&fx)]).ok().unwrap();

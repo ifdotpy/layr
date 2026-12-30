@@ -22,8 +22,7 @@ impl MountRow {
 
     /// True when this row has LayrFS fstype and exact source `layr:<key>` (any `dev`).
     pub fn is_layr_source(&self, key: &str) -> bool {
-        matches!(self.fstype.as_str(), "fuse.layrfs" | "fuse")
-            && self.source.strip_prefix("layr:") == Some(key)
+        matches!(self.fstype.as_str(), "fuse.layrfs" | "fuse") && self.source.strip_prefix("layr:") == Some(key)
     }
 }
 
@@ -92,7 +91,9 @@ fn parse_row(line: &[u8]) -> Option<MountRow> {
 }
 
 /// Parse `/proc/self/mountinfo` bytes in kernel order (last row at a path is topmost).
-pub fn parse(raw: &[u8]) -> Vec<MountRow> { raw.split(|&b| b == b'\n').filter_map(parse_row).collect() }
+pub fn parse(raw: &[u8]) -> Vec<MountRow> {
+    raw.split(|&b| b == b'\n').filter_map(parse_row).collect()
+}
 
 /// Read and parse `/proc/self/mountinfo` on Linux; returns an empty list on other OSes.
 pub fn read() -> std::io::Result<Vec<MountRow>> {

@@ -13,15 +13,14 @@
 //! - `POST /v2/projects/{project}/run`
 
 use crate::gc_coord::GcCoordinator;
-use crate::pairing::{handle_pair_request, PairRequest, PeerPairState};
+use crate::pairing::{PairRequest, PeerPairState, handle_pair_request};
 use crate::peer::{
-    find_peer_in_home, has_cap, has_layer_cap_for_project, register_peer, sign_request,
+    HEADER_PEER, HEADER_SIG, HEADER_TS, find_peer_in_home, has_cap, has_layer_cap_for_project, register_peer, sign_request,
     verify_request_sig,
-    HEADER_PEER, HEADER_SIG, HEADER_TS,
 };
 use crate::util::project_db_path;
-use anyhow::{anyhow, bail, Context, Result};
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use anyhow::{Context, Result, anyhow, bail};
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -29,12 +28,10 @@ use hyper::body::{Body as _, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
-use layr_core::{
-    GlobalConfig, LayerRecord, LayerVisibility, LocalPeerConfig, PeerRecord, RefRecord, Repo, SyncRefOutcome,
-};
+use layr_core::{GlobalConfig, LayerRecord, LayerVisibility, LocalPeerConfig, PeerRecord, RefRecord, Repo, SyncRefOutcome};
 use layr_objects::{GitOid, ObjectId, ObjectPool};
 use rayon::prelude::*;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::SocketAddr;
@@ -75,33 +72,51 @@ pub fn encode_batch_frames(items: &[BatchFrame]) -> Vec<u8> {
 }
 
 pub fn decode_batch_frames(body: &[u8]) -> Result<Vec<BatchFrame>> {
-    if body.len() < 8 || &body[..4] != BATCH_MAGIC { bail!("invalid LBP1 batch magic"); }
+    if body.len() < 8 || &body[..4] != BATCH_MAGIC {
+        bail!("invalid LBP1 batch magic");
+    }
     let count = u32::from_be_bytes(body[4..8].try_into()?) as usize;
-    if count > 4096 { bail!("too many objects in LBP1 batch ({count})"); }
+    if count > 4096 {
+        bail!("too many objects in LBP1 batch ({count})");
+    }
     let (mut pos, mut out) = (8usize, Vec::with_capacity(count));
     for _ in 0..count {
-        if pos + 2 > body.len() { bail!("truncated LBP1 batch entry header"); }
+        if pos + 2 > body.len() {
+            bail!("truncated LBP1 batch entry header");
+        }
         let (kind, id_len) = (body[pos], body[pos + 1] as usize);
         pos += 2;
-        if pos + id_len + 4 > body.len() { bail!("truncated LBP1 batch entry id"); }
+        if pos + id_len + 4 > body.len() {
+            bail!("truncated LBP1 batch entry id");
+        }
         let id = std::str::from_utf8(&body[pos..pos + id_len]).context("non-utf8 LBP1 object id")?.to_string();
         pos += id_len;
         let data_len = u32::from_be_bytes(body[pos..pos + 4].try_into()?) as usize;
         pos += 4;
-        if pos + data_len > body.len() { bail!("truncated LBP1 batch object payload"); }
+        if pos + data_len > body.len() {
+            bail!("truncated LBP1 batch object payload");
+        }
         out.push((kind, id, body[pos..pos + data_len].to_vec()));
         pos += data_len;
     }
-    if pos != body.len() { bail!("trailing bytes in LBP1 batch payload"); }
+    if pos != body.len() {
+        bail!("trailing bytes in LBP1 batch payload");
+    }
     Ok(out)
 }
 
 /// Validate magic header and bounded decompressed length of an untrusted blob frame.
 pub fn validate_raw_blob_frame(frame: &[u8]) -> Result<()> {
-    if frame.len() < 12 { bail!("truncated object frame ({} bytes)", frame.len()); }
-    if &frame[..4] != b"RAW1" && &frame[..4] != b"CHK1" { bail!("invalid object frame magic (expected RAW1 or CHK1)"); }
+    if frame.len() < 12 {
+        bail!("truncated object frame ({} bytes)", frame.len());
+    }
+    if &frame[..4] != b"RAW1" && &frame[..4] != b"CHK1" {
+        bail!("invalid object frame magic (expected RAW1 or CHK1)");
+    }
     let raw_len = u64::from_le_bytes(frame[4..12].try_into()?);
-    if raw_len > MAX_NETWORK_FRAME_RAW_LEN { bail!("object frame raw_len {raw_len} exceeds maximum allowed {MAX_NETWORK_FRAME_RAW_LEN}"); }
+    if raw_len > MAX_NETWORK_FRAME_RAW_LEN {
+        bail!("object frame raw_len {raw_len} exceeds maximum allowed {MAX_NETWORK_FRAME_RAW_LEN}");
+    }
     Ok(())
 }
 
@@ -161,7 +176,9 @@ pub fn build_http_client_with_timeout(timeout: Duration) -> Result<reqwest::Clie
 pub fn build_http_client_with_timeouts(timeout: Duration, connect_timeout: Option<Duration>) -> Result<reqwest::Client> {
     let make = || {
         let mut b = reqwest::Client::builder().pool_max_idle_per_host(64).tcp_nodelay(true).timeout(timeout);
-        if let Some(ct) = connect_timeout { b = b.connect_timeout(ct); }
+        if let Some(ct) = connect_timeout {
+            b = b.connect_timeout(ct);
+        }
         b
     };
     make().build().or_else(|_| make().use_preconfigured_tls(fallback_webpki_tls_config()).build()).context("build reqwest client")
@@ -174,8 +191,12 @@ pub fn build_blocking_http_client(
 ) -> Result<reqwest::blocking::Client> {
     let make = || {
         let mut b = reqwest::blocking::Client::builder().timeout(timeout);
-        if let Some(ct) = connect_timeout { b = b.connect_timeout(ct); }
-        if no_proxy { b = b.no_proxy(); }
+        if let Some(ct) = connect_timeout {
+            b = b.connect_timeout(ct);
+        }
+        if no_proxy {
+            b = b.no_proxy();
+        }
         b
     };
     make()
@@ -296,16 +317,30 @@ impl AttachmentRecord {
 
     pub fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
-            id: r.get(0)?, target_kind: r.get(1)?, target_id: r.get(2)?, kind: r.get(3)?,
-            author_peer: r.get(4)?, signature: r.get(5)?, payload_json: r.get(6)?,
-            blobs: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(), created_at: r.get(8)?,
+            id: r.get(0)?,
+            target_kind: r.get(1)?,
+            target_id: r.get(2)?,
+            kind: r.get(3)?,
+            author_peer: r.get(4)?,
+            signature: r.get(5)?,
+            payload_json: r.get(6)?,
+            blobs: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
+            created_at: r.get(8)?,
         })
     }
 
     pub fn insert_ignore_tx(&self, tx: &rusqlite::Transaction<'_>) -> Result<usize> {
         layr_core::db::insert_attachment_ignore_tx(
-            tx, &self.id, &self.target_kind, &self.target_id, &self.kind, &self.author_peer,
-            &self.signature, &self.payload_json, &serde_json::to_string(&self.blobs)?, self.created_at,
+            tx,
+            &self.id,
+            &self.target_kind,
+            &self.target_id,
+            &self.kind,
+            &self.author_peer,
+            &self.signature,
+            &self.payload_json,
+            &serde_json::to_string(&self.blobs)?,
+            self.created_at,
         )
     }
 }
@@ -405,14 +440,16 @@ pub struct RemoteRunResponse {
     pub stderr: String,
     pub duration_ms: u64,
     pub runner_peer_id: String,
-    #[serde(default)] pub check_attachment: Option<AttachmentRecord>,
-    #[serde(default)] pub updated_caches: Vec<CacheEntryRecord>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub skipped_caches: Vec<layr_cache::SkippedSave>,
+    #[serde(default)]
+    pub check_attachment: Option<AttachmentRecord>,
+    #[serde(default)]
+    pub updated_caches: Vec<CacheEntryRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_caches: Vec<layr_cache::SkippedSave>,
 }
 
 /// Server-injected callback invoked on `POST /v2/projects/{project}/run`.
-pub type RemoteRunHandler =
-    Arc<dyn Fn(RemoteRunRequest) -> Result<RemoteRunResponse> + Send + Sync + 'static>;
+pub type RemoteRunHandler = Arc<dyn Fn(RemoteRunRequest) -> Result<RemoteRunResponse> + Send + Sync + 'static>;
 
 // =============================================================================
 // Shared Project Metadata Read / Apply Helpers
@@ -425,11 +462,14 @@ pub fn read_project_meta_snapshot(
     include_caches: bool,
 ) -> Result<ProjectMetaSnapshot> {
     let all_layers = repo.list_layers()?;
-    let wildcard_layers: HashSet<String> = all_layers.iter().filter(|l| l.visibility != LayerVisibility::Git).map(|l| l.name.clone()).collect();
+    let wildcard_layers: HashSet<String> =
+        all_layers.iter().filter(|l| l.visibility != LayerVisibility::Git).map(|l| l.name.clone()).collect();
     let layer_ok = |layer: &str| -> bool {
         match allowed_layers {
             None => true,
-            Some(s) => s.contains(layer) || (s.contains("*") && (layer == layr_core::MAIN_LAYER || wildcard_layers.contains(layer))),
+            Some(s) => {
+                s.contains(layer) || (s.contains("*") && (layer == layr_core::MAIN_LAYER || wildcard_layers.contains(layer)))
+            }
         }
     };
     let layers: Vec<LayerRecord> = all_layers.into_iter().filter(|l| layer_ok(&l.name)).collect();
@@ -437,8 +477,11 @@ pub fn read_project_meta_snapshot(
     let mut disallowed_ref_names = HashSet::new();
     let mut refs = Vec::new();
     for r in all_refs {
-        if layer_ok(&r.layer) && layr_core::git::validate_git_ref_name(&r.name).is_ok() { refs.push(r); }
-        else { disallowed_ref_names.insert(r.name); }
+        if layer_ok(&r.layer) && layr_core::git::validate_git_ref_name(&r.name).is_ok() {
+            refs.push(r);
+        } else {
+            disallowed_ref_names.insert(r.name);
+        }
     }
 
     fn query_rows<T>(
@@ -507,7 +550,14 @@ pub fn read_project_meta_snapshot(
     })?;
 
     let mut snap = ProjectMetaSnapshot {
-        project: repo.project.clone(), layers, refs, commits, cache_entries, action_cache, changes, attachments,
+        project: repo.project.clone(),
+        layers,
+        refs,
+        commits,
+        cache_entries,
+        action_cache,
+        changes,
+        attachments,
     };
     filter_attachments_to_snapshot(&mut snap, allowed_layers, &disallowed_ref_names);
     Ok(snap)
@@ -517,25 +567,54 @@ pub fn read_project_meta_snapshot(
 /// same-layer refs, excluding abandoned/amended rows while keeping `GET /meta` responses complete.
 pub(crate) fn prune_unreachable_encrypted_commits(snap: &mut ProjectMetaSnapshot) {
     let enc_layers: HashSet<&str> = snap.layers.iter().filter(|l| l.visibility.is_encrypted()).map(|l| l.name.as_str()).collect();
-    if enc_layers.is_empty() { return; }
-    let enc_parents: std::collections::HashMap<(&str, &str), &[String]> = snap.commits.iter()
-        .filter(|c| enc_layers.contains(c.layer.as_str())).map(|c| ((c.layer.as_str(), c.oid.as_str()), c.parents.as_slice())).collect();
-    let (mut reachable, mut q): (HashSet<(String, String)>, std::collections::VecDeque<(String, String)>) =
-        (HashSet::new(), snap.refs.iter().filter(|r| enc_layers.contains(r.layer.as_str())).map(|r| (r.layer.clone(), r.target_oid.clone())).collect());
+    if enc_layers.is_empty() {
+        return;
+    }
+    let enc_parents: std::collections::HashMap<(&str, &str), &[String]> = snap
+        .commits
+        .iter()
+        .filter(|c| enc_layers.contains(c.layer.as_str()))
+        .map(|c| ((c.layer.as_str(), c.oid.as_str()), c.parents.as_slice()))
+        .collect();
+    let (mut reachable, mut q): (HashSet<(String, String)>, std::collections::VecDeque<(String, String)>) = (
+        HashSet::new(),
+        snap.refs
+            .iter()
+            .filter(|r| enc_layers.contains(r.layer.as_str()))
+            .map(|r| (r.layer.clone(), r.target_oid.clone()))
+            .collect(),
+    );
     while let Some((lay, oid)) = q.pop_front() {
-        if !reachable.insert((lay.clone(), oid.clone())) { continue; }
-        if let Some(ps) = enc_parents.get(&(lay.as_str(), oid.as_str())) { for p in *ps { q.push_back((lay.clone(), p.clone())); } }
+        if !reachable.insert((lay.clone(), oid.clone())) {
+            continue;
+        }
+        if let Some(ps) = enc_parents.get(&(lay.as_str(), oid.as_str())) {
+            for p in *ps {
+                q.push_back((lay.clone(), p.clone()));
+            }
+        }
     }
     snap.commits.retain(|c| !enc_layers.contains(c.layer.as_str()) || reachable.contains(&(c.layer.clone(), c.oid.clone())));
 }
 
 fn change_from_wire_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChangeRecord> {
     Ok(ChangeRecord {
-        id: r.get(0)?, change_id: r.get(1)?, target_ref: r.get(2)?, head_oid: r.get(3)?,
-        source_head_oid: r.get(4)?, expected_target_oid: r.get(5)?,
+        id: r.get(0)?,
+        change_id: r.get(1)?,
+        target_ref: r.get(2)?,
+        head_oid: r.get(3)?,
+        source_head_oid: r.get(4)?,
+        expected_target_oid: r.get(5)?,
         paths: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
-        title: r.get(7)?, description: r.get(8)?, status: r.get(9)?, author_peer: r.get(10)?,
-        queued_at: r.get(11)?, created_at: r.get(12)?, updated_at: r.get(13)?, updated_ms: r.get(14)?, expect_ms: r.get(15)?,
+        title: r.get(7)?,
+        description: r.get(8)?,
+        status: r.get(9)?,
+        author_peer: r.get(10)?,
+        queued_at: r.get(11)?,
+        created_at: r.get(12)?,
+        updated_at: r.get(13)?,
+        updated_ms: r.get(14)?,
+        expect_ms: r.get(15)?,
     })
 }
 
@@ -548,7 +627,9 @@ pub(crate) fn sanitize_wire_change(mut c: ChangeRecord, now_s: i64) -> ChangeRec
     c.updated_ms = c.updated_ms.clamp(0, max_ms);
     c.expect_ms = if c.expected_target_oid.is_some() { c.expect_ms.clamp(0, max_ms) } else { 0 };
     c.queued_at = c.queued_at.map(|q| {
-        if q == 0 && c.created_at == 0 { return now_s.saturating_mul(1000); }
+        if q == 0 && c.created_at == 0 {
+            return now_s.saturating_mul(1000);
+        }
         let ms = if q < 1_000_000_000_000 { q.saturating_mul(1000) } else { q };
         ms.clamp(c.created_at.saturating_mul(1000), max_ms)
     });
@@ -562,18 +643,31 @@ pub(crate) fn sanitize_wire_change(mut c: ChangeRecord, now_s: i64) -> ChangeRec
 ///    two `Some` values resolve by `(expect_ms, oid)` independently of status updates.
 pub(crate) fn merge_change_record(a: &ChangeRecord, b: &ChangeRecord) -> ChangeRecord {
     fn eff_ms(c: &ChangeRecord) -> i64 {
-        if c.updated_ms > 0 { c.updated_ms } else { c.updated_at.saturating_mul(1000).saturating_add(if c.status == "closed" { 999 } else { 0 }) }
+        if c.updated_ms > 0 {
+            c.updated_ms
+        } else {
+            c.updated_at.saturating_mul(1000).saturating_add(if c.status == "closed" { 999 } else { 0 })
+        }
     }
     fn key(c: &ChangeRecord) -> (bool, i64, u8, &str) {
-        let rank = match c.status.as_str() { "merged" => 4u8, "closed" => 3, "queued" => 2, _ => 1 };
+        let rank = match c.status.as_str() {
+            "merged" => 4u8,
+            "closed" => 3,
+            "queued" => 2,
+            _ => 1,
+        };
         (c.status == "merged", eff_ms(c), rank, c.head_oid.as_str())
     }
     let (ka, kb) = (key(a), key(b));
     let (win, lose) = if kb > ka { (b, a) } else { (a, b) };
     let mut out = win.clone();
     out.created_at = a.created_at.min(b.created_at);
-    if out.source_head_oid.is_none() { out.source_head_oid = lose.source_head_oid.clone(); }
-    if out.paths.is_empty() { out.paths = lose.paths.clone(); }
+    if out.source_head_oid.is_none() {
+        out.source_head_oid = lose.source_head_oid.clone();
+    }
+    if out.paths.is_empty() {
+        out.paths = lose.paths.clone();
+    }
     let (e_oid, e_ms) = match (&a.expected_target_oid, &b.expected_target_oid) {
         (Some(ea), Some(eb)) if (b.expect_ms, eb.as_str()) > (a.expect_ms, ea.as_str()) => (Some(eb.clone()), b.expect_ms),
         (Some(ea), Some(_)) => (Some(ea.clone()), a.expect_ms),
@@ -584,7 +678,10 @@ pub(crate) fn merge_change_record(a: &ChangeRecord, b: &ChangeRecord) -> ChangeR
     out.expected_target_oid = e_oid;
     out.expect_ms = e_ms;
     out.queued_at = if ka == kb {
-        match (a.queued_at, b.queued_at) { (Some(x), Some(y)) => Some(x.min(y)), (x, y) => x.or(y) }
+        match (a.queued_at, b.queued_at) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        }
     } else if win.status == "queued" && lose.status != "queued" && win.queued_at.is_none() {
         Some(win.updated_at.saturating_mul(1000))
     } else {
@@ -605,11 +702,7 @@ pub fn filter_attachments_to_snapshot(
     let layer_ok = |l: &str| allow_all || allowed_layers.is_some_and(|set| set.contains(l));
     let commit_ids: HashSet<&str> = snap.commits.iter().map(|c| c.oid.as_str()).collect();
     let ref_names: HashSet<&str> = snap.refs.iter().map(|r| r.name.as_str()).collect();
-    let change_ids: HashSet<&str> = snap
-        .changes
-        .iter()
-        .flat_map(|c| [c.id.as_str(), c.change_id.as_str()])
-        .collect();
+    let change_ids: HashSet<&str> = snap.changes.iter().flat_map(|c| [c.id.as_str(), c.change_id.as_str()]).collect();
     snap.attachments.retain(|att| match att.target_kind.as_str() {
         "commit" => commit_ids.contains(att.target_id.as_str()),
         "change" => change_ids.contains(att.target_id.as_str()) && layer_ok("main"),
@@ -634,12 +727,24 @@ pub(crate) struct HttpError {
 }
 
 impl HttpError {
-    pub fn new(status: StatusCode, msg: impl Into<String>) -> Self { Self { status, message: msg.into() } }
-    pub fn bad_request(msg: impl Into<String>) -> Self { Self::new(StatusCode::BAD_REQUEST, msg) }
-    pub fn unauthorized(msg: impl Into<String>) -> Self { Self::new(StatusCode::UNAUTHORIZED, msg) }
-    pub fn forbidden(msg: impl Into<String>) -> Self { Self::new(StatusCode::FORBIDDEN, msg) }
-    pub fn not_found(msg: impl Into<String>) -> Self { Self::new(StatusCode::NOT_FOUND, msg) }
-    pub fn internal(err: anyhow::Error) -> Self { Self::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()) }
+    pub fn new(status: StatusCode, msg: impl Into<String>) -> Self {
+        Self { status, message: msg.into() }
+    }
+    pub fn bad_request(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, msg)
+    }
+    pub fn unauthorized(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, msg)
+    }
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, msg)
+    }
+    pub fn not_found(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, msg)
+    }
+    pub fn internal(err: anyhow::Error) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+    }
     pub fn storage(err: anyhow::Error) -> Self {
         for cause in err.chain() {
             let mapped = if let Some(rusqlite::Error::SqliteFailure(ffi, _)) = cause.downcast_ref() {
@@ -650,16 +755,25 @@ impl HttpError {
                 }
             } else if let Some(io) = cause.downcast_ref::<std::io::Error>() {
                 match io.kind() {
-                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => Some((StatusCode::SERVICE_UNAVAILABLE, "readonly_db")),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
+                        Some((StatusCode::SERVICE_UNAVAILABLE, "readonly_db"))
+                    }
                     std::io::ErrorKind::StorageFull => Some((StatusCode::INSUFFICIENT_STORAGE, "storage_full")),
                     _ => None,
                 }
-            } else { None };
-            if let Some((status, code)) = mapped { return Self::new(status, format!("{code}: {err}")); }
+            } else {
+                None
+            };
+            if let Some((status, code)) = mapped {
+                return Self::new(status, format!("{code}: {err}"));
+            }
         }
         let msg = err.to_string();
-        if msg.contains("readonly database") { Self::new(StatusCode::SERVICE_UNAVAILABLE, format!("readonly_db: {msg}")) }
-        else { Self::new(StatusCode::INTERNAL_SERVER_ERROR, msg) }
+        if msg.contains("readonly database") {
+            Self::new(StatusCode::SERVICE_UNAVAILABLE, format!("readonly_db: {msg}"))
+        } else {
+            Self::new(StatusCode::INTERNAL_SERVER_ERROR, msg)
+        }
     }
 }
 
@@ -700,14 +814,18 @@ pub(crate) fn apply_project_meta_opts(
 ) -> std::result::Result<ProjectPushResponse, HttpError> {
     // 1. Validate capabilities & zero-leak invariants BEFORE taking any write transaction.
     let require_cap = |layer: &str| -> Result<(), HttpError> {
-        if let Some(peer) = peer_opt && !has_layer_cap_for_project(peer, &repo.project, layer) {
+        if let Some(peer) = peer_opt
+            && !has_layer_cap_for_project(peer, &repo.project, layer)
+        {
             return Err(HttpError::forbidden(format!("peer '{}' lacks capability 'layer:{layer}'", peer.peer_id)));
         }
         Ok(())
     };
     for layer in &req.layers {
         if layer.name == "main" {
-            if layer.visibility != LayerVisibility::Public { return Err(HttpError::bad_request("layer 'main' must be public")); }
+            if layer.visibility != LayerVisibility::Public {
+                return Err(HttpError::bad_request("layer 'main' must be public"));
+            }
         } else {
             layr_core::layer::validate_non_main_layer_name(&layer.name).map_err(|e| HttpError::bad_request(e.to_string()))?;
             require_cap(&layer.name)?;
@@ -715,30 +833,38 @@ pub(crate) fn apply_project_meta_opts(
     }
 
     let existing_layers = repo.list_layers().map_err(HttpError::internal)?;
-    let mut layer_vis: BTreeMap<String, LayerVisibility> = existing_layers
-        .iter()
-        .map(|l| (l.name.clone(), l.visibility.clone()))
-        .collect();
+    let mut layer_vis: BTreeMap<String, LayerVisibility> =
+        existing_layers.iter().map(|l| (l.name.clone(), l.visibility.clone())).collect();
     let trusted_peers = crate::peer::load_merged_peers(repo);
     let existing_by_name: BTreeMap<String, LayerRecord> = existing_layers.iter().map(|l| (l.name.clone(), l.clone())).collect();
     let local_peer_id = repo.global_cfg.peer.id.clone();
     let local_box_sec = repo.global_cfg.peer.box_secret_bytes().ok();
     let active_keys = repo.layer_keys().unwrap_or_default();
-    let wk_signed_by_trusted = |wk: &layr_objects::WrappedLayerKey, lname: &str, kid: &str, fallback_paths: &[String]| -> Option<&PeerRecord> {
-        let (spid, sig) = (wk.signer_peer_id.as_deref()?, wk.signature_b64.as_deref()?);
-        let tp = trusted_peers.get(spid)?;
-        let sp = wk.signed_paths.as_deref().unwrap_or(fallback_paths);
-        let payload = wk.rotation_signature_payload(&repo.project, lname, kid, sp);
-        layr_core::verify_peer_signature(&tp.pub_sign, payload.as_bytes(), sig).unwrap_or(false).then_some(tp)
-    };
+    let wk_signed_by_trusted =
+        |wk: &layr_objects::WrappedLayerKey, lname: &str, kid: &str, fallback_paths: &[String]| -> Option<&PeerRecord> {
+            let (spid, sig) = (wk.signer_peer_id.as_deref()?, wk.signature_b64.as_deref()?);
+            let tp = trusted_peers.get(spid)?;
+            let sp = wk.signed_paths.as_deref().unwrap_or(fallback_paths);
+            let payload = wk.rotation_signature_payload(&repo.project, lname, kid, sp);
+            layr_core::verify_peer_signature(&tp.pub_sign, payload.as_bytes(), sig).unwrap_or(false).then_some(tp)
+        };
     let is_auth_signer = |tp: &PeerRecord, ex: &LayerRecord| -> bool {
         let ex_local = ex.wrapped_keys.iter().find(|w| w.peer_id == local_peer_id);
         let ex_unsigned = ex_local.is_some_and(|w| w.signer_peer_id.is_none() && w.key_epoch == 0);
-        let ex_grantor = ex.key_id.as_deref().and_then(|ekid| ex_local.and_then(|w| wk_signed_by_trusted(w, &ex.name, ekid, &ex.paths).map(|p| p.peer_id.as_str())));
-        let ex_owner = ex_local.is_none() && ex.key_id.as_deref().is_some_and(|ekid| {
-            ex.wrapped_keys.iter().any(|w| wk_signed_by_trusted(w, &ex.name, ekid, &ex.paths).is_some_and(|p| p.peer_id == tp.peer_id))
+        let ex_grantor = ex.key_id.as_deref().and_then(|ekid| {
+            ex_local.and_then(|w| wk_signed_by_trusted(w, &ex.name, ekid, &ex.paths).map(|p| p.peer_id.as_str()))
         });
-        tp.caps.iter().any(|c| c == "admin") || has_layer_cap_for_project(tp, &repo.project, &ex.name) || ex_grantor == Some(tp.peer_id.as_str()) || ex_owner || (ex_unsigned && tp.caps.iter().any(|c| c == "write"))
+        let ex_owner = ex_local.is_none()
+            && ex.key_id.as_deref().is_some_and(|ekid| {
+                ex.wrapped_keys
+                    .iter()
+                    .any(|w| wk_signed_by_trusted(w, &ex.name, ekid, &ex.paths).is_some_and(|p| p.peer_id == tp.peer_id))
+            });
+        tp.caps.iter().any(|c| c == "admin")
+            || has_layer_cap_for_project(tp, &repo.project, &ex.name)
+            || ex_grantor == Some(tp.peer_id.as_str())
+            || ex_owner
+            || (ex_unsigned && tp.caps.iter().any(|c| c == "write"))
     };
     let mut sanitized_layers: Vec<(LayerRecord, bool)> = Vec::with_capacity(req.layers.len());
     let mut candidate_layers = existing_layers.clone();
@@ -753,40 +879,85 @@ pub(crate) fn apply_project_meta_opts(
         let sig_paths = if layer.paths.is_empty() { ex_opt.map(|e| e.paths.as_slice()).unwrap_or(&[]) } else { &layer.paths };
         let introducing_paths = !layer.paths.is_empty() && ex_opt.is_none_or(|e| e.paths.is_empty());
         let has_any_signed = layer.wrapped_keys.iter().any(|w| w.signer_peer_id.is_some());
-        let trusted_covers_paths = !layer.paths.is_empty() && layer.key_id.as_deref().is_some_and(|kid| {
-            layer.wrapped_keys.iter().any(|w| w.signed_paths.as_deref() == Some(layer.paths.as_slice()) && wk_signed_by_trusted(w, &layer.name, kid, sig_paths).is_some())
-        });
+        let trusted_covers_paths = !layer.paths.is_empty()
+            && layer.key_id.as_deref().is_some_and(|kid| {
+                layer.wrapped_keys.iter().any(|w| {
+                    w.signed_paths.as_deref() == Some(layer.paths.as_slice())
+                        && wk_signed_by_trusted(w, &layer.name, kid, sig_paths).is_some()
+                })
+            });
         let mut kept_wks = Vec::with_capacity(layer.wrapped_keys.len());
         let mut clamp_paths: Vec<String> = Vec::new();
         let mut heal_legacy_kid: Option<String> = None;
         for mut wk in layer.wrapped_keys.drain(..) {
             let mut wk_trusted_sig = false;
-            if let Some(spid) = wk.signer_peer_id.as_deref() && trusted_peers.contains_key(spid) {
+            if let Some(spid) = wk.signer_peer_id.as_deref()
+                && trusted_peers.contains_key(spid)
+            {
                 if layer.key_id.as_deref().and_then(|kid| wk_signed_by_trusted(&wk, &layer.name, kid, sig_paths)).is_none() {
-                    return Err(HttpError::bad_request(format!("layer '{}' signature verification failed for peer '{spid}'", layer.name)));
+                    return Err(HttpError::bad_request(format!(
+                        "layer '{}' signature verification failed for peer '{spid}'",
+                        layer.name
+                    )));
                 }
-                if introducing_paths && let Some(sp) = wk.signed_paths.as_deref() && sp != layer.paths.as_slice() {
+                if introducing_paths
+                    && let Some(sp) = wk.signed_paths.as_deref()
+                    && sp != layer.paths.as_slice()
+                {
                     if !sp.iter().all(|p| layer.paths.contains(p)) {
-                        return Err(HttpError::bad_request(format!("layer '{}' signature verification failed for peer '{spid}'", layer.name)));
+                        return Err(HttpError::bad_request(format!(
+                            "layer '{}' signature verification failed for peer '{spid}'",
+                            layer.name
+                        )));
                     }
                     if !trusted_covers_paths {
-                        for p in sp { if !clamp_paths.contains(p) { clamp_paths.push(p.clone()); } }
+                        for p in sp {
+                            if !clamp_paths.contains(p) {
+                                clamp_paths.push(p.clone());
+                            }
+                        }
                     }
                 }
                 wk_trusted_sig = true;
-            } else { wk.key_epoch = 0; wk.signer_peer_id = None; wk.signature_b64 = None; wk.signed_paths = None; }
-            if wk.peer_id == local_peer_id && layer.visibility.is_encrypted() && let Some(ref sec) = local_box_sec {
-                let Ok(unwrapped) = layr_objects::unwrap_layer_key(&wk, &layer.name, sec) else { continue; };
+            } else {
+                wk.key_epoch = 0;
+                wk.signer_peer_id = None;
+                wk.signature_b64 = None;
+                wk.signed_paths = None;
+            }
+            if wk.peer_id == local_peer_id
+                && layer.visibility.is_encrypted()
+                && let Some(ref sec) = local_box_sec
+            {
+                let Ok(unwrapped) = layr_objects::unwrap_layer_key(&wk, &layer.name, sec) else {
+                    continue;
+                };
                 if let Some(ex) = ex_opt {
-                    let ex_ep = ex.wrapped_keys.iter().filter(|w| w.signer_peer_id.is_some()).map(|w| w.key_epoch).max().unwrap_or(0);
+                    let ex_ep =
+                        ex.wrapped_keys.iter().filter(|w| w.signer_peer_id.is_some()).map(|w| w.key_epoch).max().unwrap_or(0);
                     let ex_has_signed = ex.wrapped_keys.iter().any(|w| w.signer_peer_id.is_some());
-                    let leg_heal = !ex_has_signed && has_any_signed && layer.key_id.as_deref() == Some(unwrapped.key_id().as_str())
+                    let leg_heal = !ex_has_signed
+                        && has_any_signed
+                        && layer.key_id.as_deref() == Some(unwrapped.key_id().as_str())
                         && active_keys.get(&layer.name).is_some_and(|k| k.key_id() == unwrapped.key_id());
-                    let exp = if (wk_trusted_sig && wk.key_epoch > ex_ep) || leg_heal || ex.key_id.is_none() { layer.key_id.as_deref() } else { ex.key_id.as_deref() };
-                    if (ex.key_id.is_some() || has_any_signed) && exp.is_some_and(|kid| unwrapped.key_id() != kid) { continue; }
-                    if ex.key_id.is_none() && !has_any_signed && layer.key_id.as_deref().is_some_and(|kid| unwrapped.key_id() != kid) { heal_legacy_kid = Some(unwrapped.key_id()); }
+                    let exp = if (wk_trusted_sig && wk.key_epoch > ex_ep) || leg_heal || ex.key_id.is_none() {
+                        layer.key_id.as_deref()
+                    } else {
+                        ex.key_id.as_deref()
+                    };
+                    if (ex.key_id.is_some() || has_any_signed) && exp.is_some_and(|kid| unwrapped.key_id() != kid) {
+                        continue;
+                    }
+                    if ex.key_id.is_none()
+                        && !has_any_signed
+                        && layer.key_id.as_deref().is_some_and(|kid| unwrapped.key_id() != kid)
+                    {
+                        heal_legacy_kid = Some(unwrapped.key_id());
+                    }
                 } else if has_any_signed {
-                    if layer.key_id.as_deref().is_some_and(|kid| unwrapped.key_id() != kid) { continue; }
+                    if layer.key_id.as_deref().is_some_and(|kid| unwrapped.key_id() != kid) {
+                        continue;
+                    }
                 } else if layer.key_id.as_deref().is_some_and(|kid| unwrapped.key_id() != kid) {
                     heal_legacy_kid = Some(unwrapped.key_id());
                 }
@@ -794,21 +965,40 @@ pub(crate) fn apply_project_meta_opts(
             kept_wks.push(wk);
         }
         layer.wrapped_keys = kept_wks;
-        if introducing_paths && !trusted_covers_paths && !clamp_paths.is_empty() { layer.paths = clamp_paths; }
-        if let Some(hkid) = heal_legacy_kid { layer.key_id = Some(hkid); }
+        if introducing_paths && !trusted_covers_paths && !clamp_paths.is_empty() {
+            layer.paths = clamp_paths;
+        }
+        if let Some(hkid) = heal_legacy_kid {
+            layer.key_id = Some(hkid);
+        }
         let mut allow_widen = false;
         if let Some(ex_vis) = layer_vis.get(&layer.name) {
             if *ex_vis != layer.visibility {
-                return Err(HttpError::bad_request(format!("cannot change existing layer '{}' visibility from '{}' to '{}'", layer.name, ex_vis.as_str(), layer.visibility.as_str())));
+                return Err(HttpError::bad_request(format!(
+                    "cannot change existing layer '{}' visibility from '{}' to '{}'",
+                    layer.name,
+                    ex_vis.as_str(),
+                    layer.visibility.as_str()
+                )));
             }
-            if !layer.paths.is_empty() && let Some(cand) = candidate_layers.iter_mut().find(|l| l.name == layer.name) {
+            if !layer.paths.is_empty()
+                && let Some(cand) = candidate_layers.iter_mut().find(|l| l.name == layer.name)
+            {
                 let is_superset = !cand.paths.is_empty() && layr_core::layer::strictly_widens_paths(&layer.paths, &cand.paths);
-                let auth_widen = is_superset && ex_opt.is_some_and(|ex| layer.key_id.as_deref().is_some_and(|kid| {
-                    layer.wrapped_keys.iter().any(|w| w.signed_paths.as_deref() == Some(layer.paths.as_slice())
-                        && wk_signed_by_trusted(w, &layer.name, kid, &layer.paths).is_some_and(|tp| is_auth_signer(tp, ex)))
-                }));
+                let auth_widen = is_superset
+                    && ex_opt.is_some_and(|ex| {
+                        layer.key_id.as_deref().is_some_and(|kid| {
+                            layer.wrapped_keys.iter().any(|w| {
+                                w.signed_paths.as_deref() == Some(layer.paths.as_slice())
+                                    && wk_signed_by_trusted(w, &layer.name, kid, &layer.paths)
+                                        .is_some_and(|tp| is_auth_signer(tp, ex))
+                            })
+                        })
+                    });
                 if cand.paths.is_empty() || auth_widen {
-                    cand.paths = layer.paths.clone(); routing_changed = true; allow_widen = auth_widen;
+                    cand.paths = layer.paths.clone();
+                    routing_changed = true;
+                    allow_widen = auth_widen;
                 }
             }
         } else {
@@ -819,24 +1009,50 @@ pub(crate) fn apply_project_meta_opts(
         sanitized_layers.push((layer, allow_widen));
     }
     if routing_changed {
-        repo.verify_layer_routing_preserved(&existing_layers, &candidate_layers).map_err(|e| HttpError::bad_request(e.to_string()))?;
+        repo.verify_layer_routing_preserved(&existing_layers, &candidate_layers)
+            .map_err(|e| HttpError::bad_request(e.to_string()))?;
     }
     let verified_rotation_layer = |layer: &LayerRecord| -> Option<LayerRecord> {
         let new_kid = layer.key_id.as_deref()?;
-        if !layer.visibility.is_encrypted() || layer.wrapped_keys.is_empty() { return None; }
+        if !layer.visibility.is_encrypted() || layer.wrapped_keys.is_empty() {
+            return None;
+        }
         let ex = existing_by_name.get(&layer.name)?;
-        if ex.key_id.as_deref() == Some(new_kid) || repo.layer_key_history(&layer.name).iter().any(|hk| hk.key_id() == new_kid) { return None; }
-        let ex_epoch = ex.key_id.as_deref().map(|ekid| {
-            ex.wrapped_keys.iter().filter(|w| wk_signed_by_trusted(w, &layer.name, ekid, &ex.paths).is_some()).map(|w| w.key_epoch).max().unwrap_or(0)
-        }).unwrap_or(0);
+        if ex.key_id.as_deref() == Some(new_kid) || repo.layer_key_history(&layer.name).iter().any(|hk| hk.key_id() == new_kid) {
+            return None;
+        }
+        let ex_epoch = ex
+            .key_id
+            .as_deref()
+            .map(|ekid| {
+                ex.wrapped_keys
+                    .iter()
+                    .filter(|w| wk_signed_by_trusted(w, &layer.name, ekid, &ex.paths).is_some())
+                    .map(|w| w.key_epoch)
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
         let sig_paths = if layer.paths.is_empty() { &ex.paths } else { &layer.paths };
-        let mut verified_wks: Vec<layr_objects::WrappedLayerKey> = layer.wrapped_keys.iter().filter(|wk| {
-            wk.key_epoch > ex_epoch && wk_signed_by_trusted(wk, &layer.name, new_kid, sig_paths).is_some_and(|tp| is_auth_signer(tp, ex))
-        }).cloned().collect();
+        let mut verified_wks: Vec<layr_objects::WrappedLayerKey> = layer
+            .wrapped_keys
+            .iter()
+            .filter(|wk| {
+                wk.key_epoch > ex_epoch
+                    && wk_signed_by_trusted(wk, &layer.name, new_kid, sig_paths).is_some_and(|tp| is_auth_signer(tp, ex))
+            })
+            .cloned()
+            .collect();
         let max_ep = verified_wks.iter().map(|w| w.key_epoch).max()?;
         verified_wks.retain(|w| w.key_epoch == max_ep);
-        if layer.wrapped_keys.iter().any(|w| w.peer_id == local_peer_id) && !verified_wks.iter().any(|w| w.peer_id == local_peer_id) { return None; }
-        let mut filtered = layer.clone(); filtered.wrapped_keys = verified_wks; Some(filtered)
+        if layer.wrapped_keys.iter().any(|w| w.peer_id == local_peer_id)
+            && !verified_wks.iter().any(|w| w.peer_id == local_peer_id)
+        {
+            return None;
+        }
+        let mut filtered = layer.clone();
+        filtered.wrapped_keys = verified_wks;
+        Some(filtered)
     };
     let mut resolved_layers: Vec<(LayerRecord, bool, bool, bool)> = Vec::with_capacity(sanitized_layers.len());
     for (layer, allow_widen) in &sanitized_layers {
@@ -848,7 +1064,8 @@ pub(crate) fn apply_project_meta_opts(
             resolved_layers.push((rot_layer, true, true, *allow_widen));
         } else {
             let heal_kid = existing_by_name.get(&layer.name).is_some_and(|ex| {
-                ex.key_id != layer.key_id && !ex.wrapped_keys.iter().any(|w| w.signer_peer_id.is_some())
+                ex.key_id != layer.key_id
+                    && !ex.wrapped_keys.iter().any(|w| w.signer_peer_id.is_some())
                     && layer.wrapped_keys.iter().any(|w| w.signer_peer_id.is_some())
                     && active_keys.get(&layer.name).is_some_and(|k| Some(k.key_id().as_str()) == layer.key_id.as_deref())
             });
@@ -859,28 +1076,39 @@ pub(crate) fn apply_project_meta_opts(
     let mut incoming_commits: BTreeMap<String, (&WireCommitRecord, Vec<u8>, Option<Vec<u8>>)> = BTreeMap::new();
     for c in &req.commits {
         require_cap(&c.layer)?;
-        let msg_blob = B64.decode(&c.message_blob_b64).map_err(|e| HttpError::bad_request(format!("bad message_blob_b64: {e}")))?;
+        let msg_blob =
+            B64.decode(&c.message_blob_b64).map_err(|e| HttpError::bad_request(format!("bad message_blob_b64: {e}")))?;
         let raw_git = match &c.raw_git_b64 {
             Some(s) => Some(B64.decode(s).map_err(|e| HttpError::bad_request(format!("bad raw_git_b64: {e}")))?),
             None => None,
         };
-        let vis = layer_vis.get(&c.layer).cloned().unwrap_or_else(|| {
-            if c.layer == layr_core::MAIN_LAYER { LayerVisibility::Public } else { LayerVisibility::Private }
-        });
+        let vis = layer_vis
+            .get(&c.layer)
+            .cloned()
+            .unwrap_or_else(|| if c.layer == layr_core::MAIN_LAYER { LayerVisibility::Public } else { LayerVisibility::Private });
         if c.layer == layr_core::MAIN_LAYER || vis == LayerVisibility::Git {
             if c.layer == layr_core::MAIN_LAYER && c.on_base.is_some() {
                 return Err(HttpError::bad_request("zero-leak violation: public layer 'main' commit must not set on_base"));
             }
             if GitOid::from_hex(&c.oid).is_err() || GitOid::from_hex(&c.tree_id).is_err() {
                 let kind = if c.layer == layr_core::MAIN_LAYER { "public" } else { "git" };
-                return Err(HttpError::bad_request(format!("{kind} layer '{}' commit '{}' must use canonical 40-char Git SHA-1 OIDs", c.layer, c.oid)));
+                return Err(HttpError::bad_request(format!(
+                    "{kind} layer '{}' commit '{}' must use canonical 40-char Git SHA-1 OIDs",
+                    c.layer, c.oid
+                )));
             }
         } else {
             if ObjectId::from_hex(&c.oid).is_err() || ObjectId::from_hex(&c.tree_id).is_err() {
-                return Err(HttpError::bad_request(format!("private layer '{}' commit '{}' must use 64-char BLAKE3 ObjectIds", c.layer, c.oid)));
+                return Err(HttpError::bad_request(format!(
+                    "private layer '{}' commit '{}' must use 64-char BLAKE3 ObjectIds",
+                    c.layer, c.oid
+                )));
             }
             if msg_blob.len() < 5 || &msg_blob[..5] != b"LYRE1" {
-                return Err(HttpError::bad_request(format!("zero-leak violation: private layer '{}' commit '{}' message_blob is not AEAD encrypted (missing LYRE1 header)", c.layer, c.oid)));
+                return Err(HttpError::bad_request(format!(
+                    "zero-leak violation: private layer '{}' commit '{}' message_blob is not AEAD encrypted (missing LYRE1 header)",
+                    c.layer, c.oid
+                )));
             }
         }
         if c.on_base.as_deref().is_some_and(|b| GitOid::from_hex(b).is_err()) {
@@ -889,7 +1117,9 @@ pub(crate) fn apply_project_meta_opts(
         incoming_commits.insert(c.oid.clone(), (c, msg_blob, raw_git));
     }
 
-    for r in &req.refs { require_cap(&r.layer)?; }
+    for r in &req.refs {
+        require_cap(&r.layer)?;
+    }
 
     // 2. Apply all metadata in a single fast millisecond transaction (holding shared GC barrier).
     let gc_barrier = hold_barrier.then(|| repo.pool.lock_gc_shared().map_err(HttpError::internal)).transpose()?;
@@ -1043,10 +1273,19 @@ pub(crate) fn apply_project_meta_opts(
     drop(gc_barrier);
     let main_moved = res.map_err(|e| {
         let msg = e.to_string();
-        if msg.contains("immutable") || msg.contains("protected ref") { HttpError::forbidden(msg) }
-        else if msg.contains("invalid Git ref name") || msg.contains("refusing ") || msg.contains("encrypted layer") || msg.contains("missing git object") { HttpError::bad_request(msg) }
-        else if msg.contains("push lease mismatch") { HttpError { status: StatusCode::CONFLICT, message: msg } }
-        else { HttpError::internal(e) }
+        if msg.contains("immutable") || msg.contains("protected ref") {
+            HttpError::forbidden(msg)
+        } else if msg.contains("invalid Git ref name")
+            || msg.contains("refusing ")
+            || msg.contains("encrypted layer")
+            || msg.contains("missing git object")
+        {
+            HttpError::bad_request(msg)
+        } else if msg.contains("push lease mismatch") {
+            HttpError { status: StatusCode::CONFLICT, message: msg }
+        } else {
+            HttpError::internal(e)
+        }
     })?;
     repo.mirror_moved_main_refs(&main_moved);
     Ok(resp)
@@ -1054,20 +1293,31 @@ pub(crate) fn apply_project_meta_opts(
 
 #[derive(Default)]
 struct ServerMetrics {
-    requests_total: AtomicU64, action_hits_total: AtomicU64, action_misses_total: AtomicU64,
+    requests_total: AtomicU64,
+    action_hits_total: AtomicU64,
+    action_misses_total: AtomicU64,
     meta_not_modified_total: AtomicU64,
-    bytes_sent_total: AtomicU64, bytes_received_total: AtomicU64,
+    bytes_sent_total: AtomicU64,
+    bytes_received_total: AtomicU64,
     pool_stats_cache: Mutex<Option<(Instant, u64, u64)>>,
 }
 
 impl ServerMetrics {
-    fn new() -> Self { Self::default() }
+    fn new() -> Self {
+        Self::default()
+    }
     fn record_stored(&self, count: u64, bytes: u64) {
-        if let Some((_, b, sz)) = self.pool_stats_cache.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { *b += count; *sz += bytes; }
+        if let Some((_, b, sz)) = self.pool_stats_cache.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            *b += count;
+            *sz += bytes;
+        }
     }
     async fn pool_stats(&self, pool: ObjectPool) -> (u64, u64) {
         if let Some((at, blobs, bytes)) = *self.pool_stats_cache.lock().unwrap_or_else(|e| e.into_inner())
-            && at.elapsed() < POOL_STATS_CACHE_TTL { return (blobs, bytes); }
+            && at.elapsed() < POOL_STATS_CACHE_TTL
+        {
+            return (blobs, bytes);
+        }
         let (blobs, bytes) = tokio::task::spawn_blocking(move || pool.disk_stats().unwrap_or((0, 0))).await.unwrap_or((0, 0));
         *self.pool_stats_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), blobs, bytes));
         (blobs, bytes)
@@ -1076,12 +1326,23 @@ impl ServerMetrics {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct ProjectActionCacheCounters { hits: u64, direct_hits: u64, remote_hits: u64, remote_errors: u64, misses: u64 }
+struct ProjectActionCacheCounters {
+    hits: u64,
+    direct_hits: u64,
+    remote_hits: u64,
+    remote_errors: u64,
+    misses: u64,
+}
 
 fn escape_prom_label(val: &str) -> String {
     let mut out = String::with_capacity(val.len());
     for ch in val.chars() {
-        match ch { '\\' => out.push_str("\\\\"), '"' => out.push_str("\\\""), '\n' => out.push_str("\\n"), c => out.push(c) }
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
     }
     out
 }
@@ -1096,23 +1357,58 @@ async fn render_prometheus_metrics(state: &ServerState) -> String {
         let mut items = Vec::new();
         for entry in std::fs::read_dir(&projects_dir).into_iter().flatten().flatten() {
             let p = entry.path();
-            if p.is_dir() && let Some(name) = entry.file_name().to_str().map(str::to_string)
+            if p.is_dir()
+                && let Some(name) = entry.file_name().to_str().map(str::to_string)
                 && let Ok(raw) = std::fs::read_to_string(p.join("action_cache_stats.json"))
                 && let Ok(c) = serde_json::from_str::<ProjectActionCacheCounters>(&raw)
-            { items.push((name, c)); }
+            {
+                items.push((name, c));
+            }
         }
         items.sort_by(|a, b| a.0.cmp(&b.0));
         items
-    }).await.unwrap_or_default();
+    })
+    .await
+    .unwrap_or_default();
 
     let mut out = String::with_capacity(1024 + project_stats.len() * 256);
     for (name, ty, help, val) in [
-        ("layr_peer_requests_total", "counter", "Total HTTP requests handled by this Layr peer server.", count(&m.requests_total)),
-        ("layr_peer_action_hits_total", "counter", "Total remote action cache hits served by this Layr peer server.", count(&m.action_hits_total)),
-        ("layr_peer_action_misses_total", "counter", "Total remote action cache misses on this Layr peer server.", count(&m.action_misses_total)),
-        ("layr_peer_meta_not_modified_total", "counter", "Project meta requests answered 304 Not Modified by this Layr peer server.", count(&m.meta_not_modified_total)),
-        ("layr_peer_bytes_sent_total", "counter", "Total HTTP response body bytes sent by this Layr peer server.", count(&m.bytes_sent_total)),
-        ("layr_peer_bytes_received_total", "counter", "Total HTTP request body bytes received by this Layr peer server.", count(&m.bytes_received_total)),
+        (
+            "layr_peer_requests_total",
+            "counter",
+            "Total HTTP requests handled by this Layr peer server.",
+            count(&m.requests_total),
+        ),
+        (
+            "layr_peer_action_hits_total",
+            "counter",
+            "Total remote action cache hits served by this Layr peer server.",
+            count(&m.action_hits_total),
+        ),
+        (
+            "layr_peer_action_misses_total",
+            "counter",
+            "Total remote action cache misses on this Layr peer server.",
+            count(&m.action_misses_total),
+        ),
+        (
+            "layr_peer_meta_not_modified_total",
+            "counter",
+            "Project meta requests answered 304 Not Modified by this Layr peer server.",
+            count(&m.meta_not_modified_total),
+        ),
+        (
+            "layr_peer_bytes_sent_total",
+            "counter",
+            "Total HTTP response body bytes sent by this Layr peer server.",
+            count(&m.bytes_sent_total),
+        ),
+        (
+            "layr_peer_bytes_received_total",
+            "counter",
+            "Total HTTP request body bytes received by this Layr peer server.",
+            count(&m.bytes_received_total),
+        ),
         ("layr_object_pool_blobs", "gauge", "Total objects stored in the local Layr object pool.", pool_blobs),
         ("layr_object_pool_bytes", "gauge", "Total bytes stored in the local Layr object pool.", pool_bytes),
     ] {
@@ -1147,20 +1443,31 @@ struct ServerState {
 
 /// Live HTTP/1.1 + HTTP/2 Peer Server serving objects, metadata, pairing, and remote runs.
 pub struct PeerServer {
-    local_addr: SocketAddr, pool: ObjectPool, gc: Arc<GcCoordinator>,
+    local_addr: SocketAddr,
+    pool: ObjectPool,
+    gc: Arc<GcCoordinator>,
     policy: Arc<crate::policy::StorePolicyState>,
-    shutdown_tx: Option<oneshot::Sender<()>>, task: Option<tokio::task::JoinHandle<()>>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl PeerServer {
     /// Bind and start serving Layr v2 peer endpoints on `listen_addr` (e.g. `"127.0.0.1:0"`).
-    pub async fn bind(home: impl AsRef<Path>, listen_addr: &str, pair_state: Option<Arc<PeerPairState>>, remote_run_handler: Option<RemoteRunHandler>) -> Result<Self> {
+    pub async fn bind(
+        home: impl AsRef<Path>,
+        listen_addr: &str,
+        pair_state: Option<Arc<PeerPairState>>,
+        remote_run_handler: Option<RemoteRunHandler>,
+    ) -> Result<Self> {
         Self::bind_with_policy(home, listen_addr, pair_state, remote_run_handler, crate::policy::StorePolicy::default()).await
     }
 
     pub async fn bind_with_policy(
-        home: impl AsRef<Path>, listen_addr: &str, pair_state: Option<Arc<PeerPairState>>,
-        remote_run_handler: Option<RemoteRunHandler>, store_policy: crate::policy::StorePolicy,
+        home: impl AsRef<Path>,
+        listen_addr: &str,
+        pair_state: Option<Arc<PeerPairState>>,
+        remote_run_handler: Option<RemoteRunHandler>,
+        store_policy: crate::policy::StorePolicy,
     ) -> Result<Self> {
         let home = home.as_ref().to_path_buf();
         let _ = GlobalConfig::load_or_init(&home)?;
@@ -1169,7 +1476,15 @@ impl PeerServer {
         let policy = Arc::new(crate::policy::StorePolicyState::new(store_policy));
         let listener = TcpListener::bind(listen_addr).await.with_context(|| format!("bind PeerServer on {listen_addr}"))?;
         let local_addr = listener.local_addr()?;
-        let state = Arc::new(ServerState { home, pool: pool.clone(), gc: gc.clone(), policy: policy.clone(), pair_state, remote_run_handler, metrics: ServerMetrics::new() });
+        let state = Arc::new(ServerState {
+            home,
+            pool: pool.clone(),
+            gc: gc.clone(),
+            policy: policy.clone(),
+            pair_state,
+            remote_run_handler,
+            metrics: ServerMetrics::new(),
+        });
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             loop {
@@ -1192,22 +1507,42 @@ impl PeerServer {
         });
         Ok(Self { local_addr, pool, gc, policy, shutdown_tx: Some(shutdown_tx), task: Some(task) })
     }
-    pub fn local_addr(&self) -> SocketAddr { self.local_addr }
-    pub fn http_url(&self) -> String { format!("http://{}", self.local_addr) }
-    pub fn peer_url(&self) -> String { format!("peer://{}", self.local_addr) }
-    pub fn gc_coordinator(&self) -> Arc<GcCoordinator> { self.gc.clone() }
-    pub fn policy_state(&self) -> Arc<crate::policy::StorePolicyState> { self.policy.clone() }
-    pub fn object_pool(&self) -> ObjectPool { self.pool.clone() }
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+    pub fn http_url(&self) -> String {
+        format!("http://{}", self.local_addr)
+    }
+    pub fn peer_url(&self) -> String {
+        format!("peer://{}", self.local_addr)
+    }
+    pub fn gc_coordinator(&self) -> Arc<GcCoordinator> {
+        self.gc.clone()
+    }
+    pub fn policy_state(&self) -> Arc<crate::policy::StorePolicyState> {
+        self.policy.clone()
+    }
+    pub fn object_pool(&self) -> ObjectPool {
+        self.pool.clone()
+    }
     /// Gracefully stop accepting new connections.
-    pub fn shutdown(mut self) { self.stop_inner(); }
+    pub fn shutdown(mut self) {
+        self.stop_inner();
+    }
     fn stop_inner(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() { let _ = tx.send(()); }
-        if let Some(t) = self.task.take() { t.abort(); }
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(t) = self.task.take() {
+            t.abort();
+        }
     }
 }
 
 impl Drop for PeerServer {
-    fn drop(&mut self) { self.stop_inner(); }
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
 }
 
 fn reply(status: StatusCode, content_type: &'static str, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
@@ -1227,26 +1562,25 @@ pub fn meta_etag(body: &[u8]) -> String {
 }
 
 fn if_none_match(headers: &http::HeaderMap, etag: &str) -> bool {
-    headers.get_all(http::header::IF_NONE_MATCH).iter().filter_map(|v| v.to_str().ok())
+    headers
+        .get_all(http::header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
         .any(|v| v.split(',').any(|tag| tag.trim() == etag))
 }
 
-fn error_response(err: HttpError) -> Response<Full<Bytes>> { json_response(err.status, &serde_json::json!({ "error": err.message })) }
+fn error_response(err: HttpError) -> Response<Full<Bytes>> {
+    json_response(err.status, &serde_json::json!({ "error": err.message }))
+}
 
-async fn handle_http_request(
-    state: Arc<ServerState>,
-    req: Request<Incoming>,
-) -> Response<Full<Bytes>> {
+async fn handle_http_request(state: Arc<ServerState>, req: Request<Incoming>) -> Response<Full<Bytes>> {
     state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
     let resp = match dispatch_request(state.clone(), req).await {
         Ok(resp) => resp,
         Err(err) => error_response(err),
     };
     if let Some(len) = resp.body().size_hint().exact() {
-        state
-            .metrics
-            .bytes_sent_total
-            .fetch_add(len, Ordering::Relaxed);
+        state.metrics.bytes_sent_total.fetch_add(len, Ordering::Relaxed);
     }
     resp
 }
@@ -1261,10 +1595,7 @@ fn authenticate_request(
     required_cap: &str,
 ) -> std::result::Result<PeerRecord, HttpError> {
     let header_str = |name: &'static str| -> std::result::Result<&str, HttpError> {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| HttpError::unauthorized(format!("missing {name} header")))
+        headers.get(name).and_then(|v| v.to_str().ok()).ok_or_else(|| HttpError::unauthorized(format!("missing {name} header")))
     };
     let (peer_id, ts, sig) = (header_str(HEADER_PEER)?, header_str(HEADER_TS)?, header_str(HEADER_SIG)?);
     let peer = find_peer_in_home(home, project_opt, peer_id)
@@ -1289,42 +1620,47 @@ async fn dispatch_request(
     let method = req.method().clone();
     let uri = req.uri().clone();
     let path = uri.path().to_string();
-    let path_and_query = uri
-        .path_and_query()
-        .map(|pq| pq.as_str().to_string())
-        .unwrap_or_else(|| path.clone());
+    let path_and_query = uri.path_and_query().map(|pq| pq.as_str().to_string()).unwrap_or_else(|| path.clone());
     // Peer query params stay raw (matching client serialization and signed `path_and_query`)
     // so literal percent-containing identifiers like `team%41` round-trip unchanged.
-    let query: BTreeMap<String, String> = uri.query().unwrap_or("")
-        .split('&').filter(|p| !p.is_empty())
-        .map(|p| { let (k, v) = p.split_once('=').unwrap_or((p, "")); (k.to_owned(), v.to_owned()) })
+    let query: BTreeMap<String, String> = uri
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            (k.to_owned(), v.to_owned())
+        })
         .collect();
     let headers = req.headers().clone();
 
-    let body_bytes = req
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| HttpError::bad_request(format!("read request body: {e}")))?
-        .to_bytes();
-    state
-        .metrics
-        .bytes_received_total
-        .fetch_add(body_bytes.len() as u64, Ordering::Relaxed);
+    let body_bytes =
+        req.into_body().collect().await.map_err(|e| HttpError::bad_request(format!("read request body: {e}")))?.to_bytes();
+    state.metrics.bytes_received_total.fetch_add(body_bytes.len() as u64, Ordering::Relaxed);
 
     // 1. GET /v2/health
     if method == Method::GET && path == "/v2/health" {
         let cfg = GlobalConfig::load_or_init(&state.home).map_err(HttpError::internal)?;
-        return Ok(json_response(StatusCode::OK, &HealthResponse {
-            peer_id: cfg.peer.id, name: cfg.peer.name, pub_sign: cfg.peer.sign_public_b64,
-            pub_box: cfg.peer.box_public_b64, version: "2".into(), push_expect_cas: true,
-        }));
+        return Ok(json_response(
+            StatusCode::OK,
+            &HealthResponse {
+                peer_id: cfg.peer.id,
+                name: cfg.peer.name,
+                pub_sign: cfg.peer.sign_public_b64,
+                pub_box: cfg.peer.box_public_b64,
+                version: "2".into(),
+                push_expect_cas: true,
+            },
+        ));
     }
     if method == Method::GET && path == "/metrics" {
         return Ok(reply(StatusCode::OK, PROMETHEUS_CONTENT_TYPE, render_prometheus_metrics(&state).await));
     }
     if method == Method::POST && path == "/v2/pair" {
-        let Some(ps) = &state.pair_state else { return Err(HttpError::forbidden("pairing is not enabled on this server")); };
+        let Some(ps) = &state.pair_state else {
+            return Err(HttpError::forbidden("pairing is not enabled on this server"));
+        };
         let pair_req: PairRequest = parse_body_json(&body_bytes, "PairRequest")?;
         let resp = handle_pair_request(&state.home, ps, pair_req).map_err(|e| {
             let msg = e.to_string();
@@ -1348,8 +1684,10 @@ async fn dispatch_request(
 
     if let Some(sub) = path.strip_prefix("/v2/admin/") {
         let _peer = auth(None, if method == Method::GET { "read" } else { "write" })?;
-        let body = crate::policy::handle_admin_endpoint(&method, sub, &body_bytes, &state.home, &state.pool, &state.gc, &state.policy)
-            .await.map_err(|(s, m)| HttpError::new(s, m))?;
+        let body =
+            crate::policy::handle_admin_endpoint(&method, sub, &body_bytes, &state.home, &state.pool, &state.gc, &state.policy)
+                .await
+                .map_err(|(s, m)| HttpError::new(s, m))?;
         return Ok(reply(StatusCode::OK, "application/json", body));
     }
 
@@ -1360,45 +1698,80 @@ async fn dispatch_request(
         let (pool, gc, _gc_guard) = (state.pool.clone(), state.gc.clone(), state.gc.read_owned().await);
         let resp = tokio::task::spawn_blocking(move || {
             let _g = _gc_guard;
-            let blob_res: Vec<_> = req_obj.blobs.into_par_iter()
-                .filter_map(|s| ObjectId::from_hex(&s).ok().map(|id| (pool.touch_blob_if_present(&id), id, s))).collect();
-            let (oids, names): (Vec<_>, Vec<_>) = req_obj.git.into_iter()
-                .filter_map(|s| GitOid::from_hex(&s).ok().map(|oid| (oid, s))).unzip();
+            let blob_res: Vec<_> = req_obj
+                .blobs
+                .into_par_iter()
+                .filter_map(|s| ObjectId::from_hex(&s).ok().map(|id| (pool.touch_blob_if_present(&id), id, s)))
+                .collect();
+            let (oids, names): (Vec<_>, Vec<_>) =
+                req_obj.git.into_iter().filter_map(|s| GitOid::from_hex(&s).ok().map(|oid| (oid, s))).unzip();
             let missing = pool.missing_git_for_transfer(&oids).map_err(HttpError::internal)?;
             let (mut resp, mut pin_b, mut pin_g) = (ObjectsHasResponse::default(), Vec::new(), Vec::new());
-            for (have, id, s) in blob_res { if have { pin_b.push(id); resp.have_blobs.push(s); } else { resp.missing_blobs.push(s); } }
+            for (have, id, s) in blob_res {
+                if have {
+                    pin_b.push(id);
+                    resp.have_blobs.push(s);
+                } else {
+                    resp.missing_blobs.push(s);
+                }
+            }
             for (oid, s) in oids.into_iter().zip(names) {
-                if missing.contains(&oid) { resp.missing_git.push(s); } else { pin_g.push(oid); resp.have_git.push(s); }
+                if missing.contains(&oid) {
+                    resp.missing_git.push(s);
+                } else {
+                    pin_g.push(oid);
+                    resp.have_git.push(s);
+                }
             }
             gc.pin_objects(&pin_b, &pin_g);
             Ok::<_, HttpError>(resp)
-        }).await.map_err(|e| HttpError::internal(anyhow!("objects/has task panicked: {e}")))??;
+        })
+        .await
+        .map_err(|e| HttpError::internal(anyhow!("objects/has task panicked: {e}")))??;
         return Ok(json_response(StatusCode::OK, &resp));
     }
 
     // 3b. POST /v2/objects/batch-put (LBP1 binary batch upload)
     if method == Method::POST && path == "/v2/objects/batch-put" {
         let _peer = auth(None, "write")?;
-        let (pool, gc, gc_guard, body_for_put) = (state.pool.clone(), state.gc.clone(), state.gc.read_owned().await, body_bytes.clone());
+        let (pool, gc, gc_guard, body_for_put) =
+            (state.pool.clone(), state.gc.clone(), state.gc.read_owned().await, body_bytes.clone());
         let (stored_blobs, stored_git) = tokio::task::spawn_blocking(move || {
             let _gc_guard = gc_guard;
             let frames = decode_batch_frames(&body_for_put).map_err(|e| HttpError::bad_request(e.to_string()))?;
             let (mut parsed_blobs, mut parsed_git) = (Vec::new(), Vec::new());
             for (kind, id, data) in frames {
                 match kind {
-                    BATCH_KIND_BLOB => parsed_blobs.push((ObjectId::from_hex(&id).map_err(|e| HttpError::bad_request(format!("invalid blob id: {e}")))?, data)),
-                    BATCH_KIND_GIT => parsed_git.push((GitOid::from_hex(&id).map_err(|e| HttpError::bad_request(format!("invalid git oid: {e}")))?, data)),
+                    BATCH_KIND_BLOB => parsed_blobs.push((
+                        ObjectId::from_hex(&id).map_err(|e| HttpError::bad_request(format!("invalid blob id: {e}")))?,
+                        data,
+                    )),
+                    BATCH_KIND_GIT => parsed_git.push((
+                        GitOid::from_hex(&id).map_err(|e| HttpError::bad_request(format!("invalid git oid: {e}")))?,
+                        data,
+                    )),
                     _ => return Err(HttpError::bad_request("unknown LBP1 batch object kind")),
                 }
             }
             let (nb, ng) = (parsed_blobs.len(), parsed_git.len());
-            parsed_blobs.par_iter().try_for_each(|(oid, data)| pool.put_blob_raw_frame(oid, data, false)).map_err(HttpError::internal)?;
+            parsed_blobs
+                .par_iter()
+                .try_for_each(|(oid, data)| pool.put_blob_raw_frame(oid, data, false))
+                .map_err(HttpError::internal)?;
             parsed_git.par_iter().try_for_each(|(oid, data)| pool.put_git_raw(oid, data)).map_err(HttpError::internal)?;
-            gc.pin_objects(&parsed_blobs.iter().map(|(id, _)| *id).collect::<Vec<_>>(), &parsed_git.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+            gc.pin_objects(
+                &parsed_blobs.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                &parsed_git.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            );
             Ok::<_, HttpError>((nb, ng))
-        }).await.map_err(|e| HttpError::internal(anyhow!("objects/batch-put task panicked: {e}")))??;
+        })
+        .await
+        .map_err(|e| HttpError::internal(anyhow!("objects/batch-put task panicked: {e}")))??;
         state.metrics.record_stored((stored_blobs + stored_git) as u64, body_bytes.len() as u64);
-        return Ok(json_response(StatusCode::OK, &serde_json::json!({ "stored_blobs": stored_blobs, "stored_git": stored_git, "skipped": 0 })));
+        return Ok(json_response(
+            StatusCode::OK,
+            &serde_json::json!({ "stored_blobs": stored_blobs, "stored_git": stored_git, "skipped": 0 }),
+        ));
     }
 
     // 3c. POST /v2/objects/batch-get (JSON request -> LBP1 binary response)
@@ -1407,23 +1780,41 @@ async fn dispatch_request(
         let req_obj: ObjectsHasRequest = parse_body_json(&body_bytes, "batch-get")?;
         let pool = state.pool.clone();
         let encoded = tokio::task::spawn_blocking(move || {
-            let blob_frames: Vec<_> = req_obj.blobs.into_par_iter()
-                .filter_map(|s| ObjectId::from_hex(&s).ok().and_then(|id| pool.get_blob_raw_frame(&id).ok()).map(|f| (BATCH_KIND_BLOB, s, f))).collect();
-            let git_frames: Vec<_> = req_obj.git.into_par_iter()
-                .filter_map(|s| GitOid::from_hex(&s).ok().and_then(|oid| pool.get_git_raw(&oid).ok()).map(|r| (BATCH_KIND_GIT, s, r))).collect();
+            let blob_frames: Vec<_> = req_obj
+                .blobs
+                .into_par_iter()
+                .filter_map(|s| {
+                    ObjectId::from_hex(&s).ok().and_then(|id| pool.get_blob_raw_frame(&id).ok()).map(|f| (BATCH_KIND_BLOB, s, f))
+                })
+                .collect();
+            let git_frames: Vec<_> = req_obj
+                .git
+                .into_par_iter()
+                .filter_map(|s| {
+                    GitOid::from_hex(&s).ok().and_then(|oid| pool.get_git_raw(&oid).ok()).map(|r| (BATCH_KIND_GIT, s, r))
+                })
+                .collect();
             let (mut items, mut total_bytes) = (Vec::with_capacity(blob_frames.len() + git_frames.len()), 0usize);
             for (kind, id_str, data) in blob_frames.into_iter().chain(git_frames) {
-                if !items.is_empty() && total_bytes + data.len() > MAX_BATCH_GET_BYTES { break; }
+                if !items.is_empty() && total_bytes + data.len() > MAX_BATCH_GET_BYTES {
+                    break;
+                }
                 total_bytes += data.len();
                 items.push((kind, id_str, data));
             }
             encode_batch_frames(&items)
-        }).await.map_err(|e| HttpError::internal(anyhow!("objects/batch-get task panicked: {e}")))?;
+        })
+        .await
+        .map_err(|e| HttpError::internal(anyhow!("objects/batch-get task panicked: {e}")))?;
         return Ok(reply(StatusCode::OK, "application/octet-stream", encoded));
     }
 
     // 4 & 5. GET/PUT /v2/objects/{blob,git}/{id}
-    if let Some((is_blob, id_hex)) = path.strip_prefix("/v2/objects/blob/").map(|s| (true, s)).or_else(|| path.strip_prefix("/v2/objects/git/").map(|s| (false, s))) {
+    if let Some((is_blob, id_hex)) = path
+        .strip_prefix("/v2/objects/blob/")
+        .map(|s| (true, s))
+        .or_else(|| path.strip_prefix("/v2/objects/git/").map(|s| (false, s)))
+    {
         if id_hex.contains('/') || id_hex.is_empty() {
             return Err(HttpError::bad_request(if is_blob { "invalid blob id path" } else { "invalid git oid path" }));
         }
@@ -1432,12 +1823,17 @@ async fn dispatch_request(
             Method::GET => {
                 let _peer = auth(None, "read")?;
                 let bytes = if is_blob {
-                    let oid = ObjectId::from_hex(id_hex).map_err(|e| HttpError::bad_request(format!("invalid blob ObjectId: {e}")))?;
-                    if !pool.has_blob(&oid) { return Err(HttpError::not_found(format!("blob {oid} not found"))); }
+                    let oid =
+                        ObjectId::from_hex(id_hex).map_err(|e| HttpError::bad_request(format!("invalid blob ObjectId: {e}")))?;
+                    if !pool.has_blob(&oid) {
+                        return Err(HttpError::not_found(format!("blob {oid} not found")));
+                    }
                     pool.get_blob_raw_frame(&oid).map_err(HttpError::internal)?
                 } else {
                     let git_oid = GitOid::from_hex(id_hex).map_err(|e| HttpError::bad_request(format!("invalid GitOid: {e}")))?;
-                    if !pool.has_git(&git_oid) { return Err(HttpError::not_found(format!("git object {git_oid} not found"))); }
+                    if !pool.has_git(&git_oid) {
+                        return Err(HttpError::not_found(format!("git object {git_oid} not found")));
+                    }
                     pool.get_git_raw(&git_oid).map_err(HttpError::internal)?
                 };
                 return Ok(reply(StatusCode::OK, "application/octet-stream", bytes));
@@ -1445,7 +1841,8 @@ async fn dispatch_request(
             Method::PUT => {
                 let (_peer, _gc_guard) = (auth(None, "write")?, state.gc.read_owned().await);
                 let (key, val) = if is_blob {
-                    let oid = ObjectId::from_hex(id_hex).map_err(|e| HttpError::bad_request(format!("invalid blob ObjectId: {e}")))?;
+                    let oid =
+                        ObjectId::from_hex(id_hex).map_err(|e| HttpError::bad_request(format!("invalid blob ObjectId: {e}")))?;
                     let is_private = query.get("private").is_some_and(|v| v == "1" || v == "true");
                     validate_raw_blob_frame(&body_bytes).map_err(|e| HttpError::bad_request(e.to_string()))?;
                     pool.put_blob_raw_frame(&oid, &body_bytes, is_private).map_err(|e| HttpError::bad_request(e.to_string()))?;
@@ -1472,7 +1869,10 @@ async fn dispatch_request(
         }
         if parts.len() == 3 && !parts[0].is_empty() && parts[1] == "action" {
             let (project, key) = (parts[0], parts[2]);
-            if key.is_empty() || key.len() > 256 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.')) {
+            if key.is_empty()
+                || key.len() > 256
+                || !key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.'))
+            {
                 return Err(HttpError::bad_request("invalid action cache key"));
             }
             match method {
@@ -1482,8 +1882,11 @@ async fn dispatch_request(
                         return Err(HttpError::not_found(format!("project '{project}' not found")));
                     }
                     let repo = Repo::open(&state.home, project).map_err(HttpError::storage)?;
-                    let oid_opt = repo.db.query_opt("SELECT object_id FROM action_cache WHERE key = ?1", params![key], |r| r.get::<_, String>(0))
-                        .map_err(HttpError::internal)?.and_then(|s| ObjectId::from_hex(&s).ok());
+                    let oid_opt = repo
+                        .db
+                        .query_opt("SELECT object_id FROM action_cache WHERE key = ?1", params![key], |r| r.get::<_, String>(0))
+                        .map_err(HttpError::internal)?
+                        .and_then(|s| ObjectId::from_hex(&s).ok());
                     let Some(oid) = oid_opt else {
                         state.metrics.action_misses_total.fetch_add(1, Ordering::Relaxed);
                         return Err(HttpError::not_found(format!("action key '{key}' not found")));
@@ -1494,34 +1897,54 @@ async fn dispatch_request(
                     };
                     state.metrics.action_hits_total.fetch_add(1, Ordering::Relaxed);
                     let now = layr_core::now_unix();
-                    let _ = repo.db.write(|tx| { tx.execute("UPDATE action_cache SET last_used_at = ?1 WHERE key = ?2", params![now, key])?; Ok(()) });
+                    let _ = repo.db.write(|tx| {
+                        tx.execute("UPDATE action_cache SET last_used_at = ?1 WHERE key = ?2", params![now, key])?;
+                        Ok(())
+                    });
                     let mut resp = reply(StatusCode::OK, "application/octet-stream", payload);
                     resp.headers_mut().insert(HEADER_OBJECT_ID, HeaderValue::from_str(&oid.to_hex()).expect("hex object id"));
                     return Ok(resp);
                 }
                 Method::PUT => {
                     let peer = auth(Some(project), "write")?;
-                    let expected_oid_hex = headers.get(HEADER_OBJECT_ID).and_then(|v| v.to_str().ok())
+                    let expected_oid_hex = headers
+                        .get(HEADER_OBJECT_ID)
+                        .and_then(|v| v.to_str().ok())
                         .ok_or_else(|| HttpError::bad_request(format!("missing {HEADER_OBJECT_ID} header")))?;
-                    let expected_oid = ObjectId::from_hex(expected_oid_hex).map_err(|e| HttpError::bad_request(format!("invalid object id: {e}")))?;
+                    let expected_oid = ObjectId::from_hex(expected_oid_hex)
+                        .map_err(|e| HttpError::bad_request(format!("invalid object id: {e}")))?;
                     let computed_oid = ObjectPool::blob_object_id(&body_bytes).map_err(HttpError::internal)?;
                     if computed_oid != expected_oid {
-                        return Err(HttpError::bad_request(format!("action payload digest mismatch: header={expected_oid} computed={computed_oid}")));
+                        return Err(HttpError::bad_request(format!(
+                            "action payload digest mismatch: header={expected_oid} computed={computed_oid}"
+                        )));
                     }
                     let repo = open_or_init_repo(project, &peer)?;
                     repo.db.ensure_writable().map_err(HttpError::storage)?;
                     let _gc_guard = state.gc.read_owned().await;
                     let _gc_barrier = state.pool.lock_gc_shared().map_err(HttpError::storage)?;
                     let now = layr_core::now_unix();
-                    let row = ActionCacheRecord { key: key.to_string(), object_id: computed_oid.to_hex(), bytes: body_bytes.len() as u64, created_at: now, last_used_at: now };
-                    let stored_oid = repo.db.write(|tx| {
-                        upsert_action_cache(tx, &row)?;
-                        state.pool.put_blob(&body_bytes)
-                    }).map_err(HttpError::storage)?;
+                    let row = ActionCacheRecord {
+                        key: key.to_string(),
+                        object_id: computed_oid.to_hex(),
+                        bytes: body_bytes.len() as u64,
+                        created_at: now,
+                        last_used_at: now,
+                    };
+                    let stored_oid = repo
+                        .db
+                        .write(|tx| {
+                            upsert_action_cache(tx, &row)?;
+                            state.pool.put_blob(&body_bytes)
+                        })
+                        .map_err(HttpError::storage)?;
                     state.gc.pin_objects(&[stored_oid], &[]);
                     state.metrics.record_stored(1, body_bytes.len() as u64);
                     state.gc.note_metadata_commit();
-                    return Ok(json_response(StatusCode::OK, &serde_json::json!({ "stored": true, "key": key, "object_id": stored_oid.to_hex() })));
+                    return Ok(json_response(
+                        StatusCode::OK,
+                        &serde_json::json!({ "stored": true, "key": key, "object_id": stored_oid.to_hex() }),
+                    ));
                 }
                 _ => return Err(HttpError::new(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")),
             }
@@ -1536,10 +1959,21 @@ async fn dispatch_request(
                     }
                     let repo = Repo::open(&state.home, project).map_err(HttpError::storage)?;
                     let include_caches = query.get("include_caches").is_none_or(|v| v != "0" && v != "false");
-                    let requested: Option<BTreeSet<String>> = query.get("layers").map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
-                    let effective: BTreeSet<String> = repo.list_layers().map_err(HttpError::internal)?.into_iter().map(|l| l.name)
-                        .filter(|lname| requested.as_ref().is_none_or(|s| s.contains("*") || s.contains(lname)) && has_layer_cap_for_project(&peer, project, lname)).collect();
-                    let mut snap = read_project_meta_snapshot(&repo, Some(&effective), include_caches).map_err(HttpError::internal)?;
+                    let requested: Option<BTreeSet<String>> = query
+                        .get("layers")
+                        .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
+                    let effective: BTreeSet<String> = repo
+                        .list_layers()
+                        .map_err(HttpError::internal)?
+                        .into_iter()
+                        .map(|l| l.name)
+                        .filter(|lname| {
+                            requested.as_ref().is_none_or(|s| s.contains("*") || s.contains(lname))
+                                && has_layer_cap_for_project(&peer, project, lname)
+                        })
+                        .collect();
+                    let mut snap =
+                        read_project_meta_snapshot(&repo, Some(&effective), include_caches).map_err(HttpError::internal)?;
                     if let Some(since_ts) = query.get("since_ts").and_then(|s| s.parse::<i64>().ok()) {
                         snap.commits.retain(|c| c.timestamp >= since_ts);
                         snap.cache_entries.retain(|ce| ce.last_used_at >= since_ts);
@@ -1553,13 +1987,23 @@ async fn dispatch_request(
                     let reply = Response::builder().header(http::header::ETAG, &etag);
                     if if_none_match(&headers, &etag) {
                         state.metrics.meta_not_modified_total.fetch_add(1, Ordering::Relaxed);
-                        return Ok(reply.status(StatusCode::NOT_MODIFIED).body(Full::new(Bytes::new())).expect("build 304 response"));
+                        return Ok(reply
+                            .status(StatusCode::NOT_MODIFIED)
+                            .body(Full::new(Bytes::new()))
+                            .expect("build 304 response"));
                     }
-                    return Ok(reply.status(StatusCode::OK).header("content-type", "application/json")
-                        .body(Full::new(Bytes::from(body))).expect("build meta response"));
+                    return Ok(reply
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Full::new(Bytes::from(body)))
+                        .expect("build meta response"));
                 }
                 (Method::POST, "push") => {
-                    let (peer, push_req, _gc_guard) = (auth(Some(project), "write")?, parse_body_json::<ProjectPushRequest>(&body_bytes, "ProjectPushRequest")?, state.gc.read_owned().await);
+                    let (peer, push_req, _gc_guard) = (
+                        auth(Some(project), "write")?,
+                        parse_body_json::<ProjectPushRequest>(&body_bytes, "ProjectPushRequest")?,
+                        state.gc.read_owned().await,
+                    );
                     if let Err(msg) = state.policy.policy.validate_push_entries(&push_req.cache_entries) {
                         return Err(HttpError::new(StatusCode::PAYLOAD_TOO_LARGE, msg));
                     }
@@ -1567,26 +2011,38 @@ async fn dispatch_request(
                     let source = format!("peer {} ({})", peer.name, layr_core::short_oid(&peer.peer_id));
                     let (peer_c, source_c) = (peer.clone(), source.clone());
                     let has_caches = !push_req.cache_entries.is_empty();
-                    let resp = tokio::task::spawn_blocking(move || apply_project_meta_checked(&repo, &push_req, Some(&peer_c), &source_c))
-                        .await.map_err(|e| HttpError::internal(anyhow!("push apply task panicked: {e}")))??;
+                    let resp = tokio::task::spawn_blocking(move || {
+                        apply_project_meta_checked(&repo, &push_req, Some(&peer_c), &source_c)
+                    })
+                    .await
+                    .map_err(|e| HttpError::internal(anyhow!("push apply task panicked: {e}")))??;
                     state.gc.note_metadata_commit();
-                    for why in &resp.refused_refs { eprintln!("layr peer: refused ref from {source} for '{project}': {why}"); }
+                    for why in &resp.refused_refs {
+                        eprintln!("layr peer: refused ref from {source} for '{project}': {why}");
+                    }
                     if has_caches && state.policy.policy.max_pool_bytes > 0 {
                         let st = state.clone();
-                        tokio::spawn(async move { st.policy.maybe_signal_watermark(st.metrics.pool_stats(st.pool.clone()).await.1); });
+                        tokio::spawn(async move {
+                            st.policy.maybe_signal_watermark(st.metrics.pool_stats(st.pool.clone()).await.1);
+                        });
                     }
                     return Ok(json_response(StatusCode::OK, &resp));
                 }
                 (Method::POST, "run") => {
                     let peer = auth(Some(project), "run")?;
                     let Some(handler) = state.remote_run_handler.clone() else {
-                        return Err(HttpError::new(StatusCode::NOT_IMPLEMENTED, "remote run execution is not enabled on this peer"));
+                        return Err(HttpError::new(
+                            StatusCode::NOT_IMPLEMENTED,
+                            "remote run execution is not enabled on this peer",
+                        ));
                     };
                     let mut run_req: RemoteRunRequest = parse_body_json(&body_bytes, "RemoteRunRequest")?;
                     run_req.project = project.to_string();
                     run_req.requester_peer_id = Some(peer.peer_id);
-                    let run_resp = tokio::task::spawn_blocking(move || handler(run_req)).await
-                        .map_err(|e| HttpError::internal(anyhow!("remote run task panicked: {e}")))?.map_err(HttpError::internal)?;
+                    let run_resp = tokio::task::spawn_blocking(move || handler(run_req))
+                        .await
+                        .map_err(|e| HttpError::internal(anyhow!("remote run task panicked: {e}")))?
+                        .map_err(HttpError::internal)?;
                     return Ok(json_response(StatusCode::OK, &run_resp));
                 }
                 _ => {}
@@ -1613,24 +2069,24 @@ pub struct PeerClient {
 fn resolve_bearer_token(explicit: Option<&str>) -> Option<String> {
     let read_val = |raw: &str| -> Option<String> {
         let t = raw.trim();
-        if t.is_empty() { return None; }
+        if t.is_empty() {
+            return None;
+        }
         if let Some(p) = t.strip_prefix("file:").or_else(|| t.strip_prefix('@')) {
             let tok = std::fs::read_to_string(p.trim()).ok()?.trim().to_string();
             return (!tok.is_empty()).then_some(tok);
         }
         Some(t.to_string())
     };
-    explicit.and_then(read_val)
+    explicit
+        .and_then(read_val)
         .or_else(|| std::env::var("LAYR_GATEWAY_TOKEN").ok().and_then(|v| read_val(&v)))
         .or_else(|| std::env::var("LAYR_GATEWAY_TOKEN_FILE").ok().and_then(|p| read_val(&format!("file:{}", p.trim()))))
 }
 
 impl std::fmt::Debug for PeerClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PeerClient")
-            .field("base_url", &self.base_url)
-            .field("peer_id", &self.local_peer.id)
-            .finish()
+        f.debug_struct("PeerClient").field("base_url", &self.base_url).field("peer_id", &self.local_peer.id).finish()
     }
 }
 
@@ -1655,37 +2111,69 @@ impl PeerClient {
         self
     }
 
-    pub fn base_url(&self) -> &str { &self.base_url }
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
 
     async fn send_signed_extra(
-        &self, method: reqwest::Method, path_and_query: &str, body: Vec<u8>,
-        content_type: Option<&str>, extra_headers: &[(&str, &str)],
+        &self,
+        method: reqwest::Method,
+        path_and_query: &str,
+        body: Vec<u8>,
+        content_type: Option<&str>,
+        extra_headers: &[(&str, &str)],
     ) -> Result<reqwest::Response> {
         let auth = sign_request(&self.local_peer, method.as_str(), path_and_query, &body)?;
         let url = format!("{}{path_and_query}", self.base_url);
-        let mut req = self.client.request(method, &url)
-            .header(HEADER_PEER, auth.peer_id).header(HEADER_TS, auth.ts).header(HEADER_SIG, auth.sig);
-        if let Some(tok) = &self.bearer_token { req = req.header("authorization", format!("Bearer {tok}")); }
-        if let Some(ct) = content_type { req = req.header("content-type", ct); }
-        for (k, v) in extra_headers { req = req.header(*k, *v); }
-        if !body.is_empty() { req = req.body(body); }
+        let mut req = self
+            .client
+            .request(method, &url)
+            .header(HEADER_PEER, auth.peer_id)
+            .header(HEADER_TS, auth.ts)
+            .header(HEADER_SIG, auth.sig);
+        if let Some(tok) = &self.bearer_token {
+            req = req.header("authorization", format!("Bearer {tok}"));
+        }
+        if let Some(ct) = content_type {
+            req = req.header("content-type", ct);
+        }
+        for (k, v) in extra_headers {
+            req = req.header(*k, *v);
+        }
+        if !body.is_empty() {
+            req = req.body(body);
+        }
         req.send().await.with_context(|| format!("HTTP request {url}"))
     }
 
-    pub(crate) async fn send_signed(&self, method: reqwest::Method, path_and_query: &str, body: Vec<u8>, content_type: Option<&str>) -> Result<reqwest::Response> {
+    pub(crate) async fn send_signed(
+        &self,
+        method: reqwest::Method,
+        path_and_query: &str,
+        body: Vec<u8>,
+        content_type: Option<&str>,
+    ) -> Result<reqwest::Response> {
         self.send_signed_extra(method, path_and_query, body, content_type, &[]).await
     }
     pub(crate) async fn ensure_ok(resp: reqwest::Response, label: &str) -> Result<reqwest::Response> {
         let status = resp.status();
-        if status.is_success() { return Ok(resp); }
+        if status.is_success() {
+            return Ok(resp);
+        }
         let body = resp.text().await.unwrap_or_default();
-        let hint = if body.contains("unknown v2 endpoint") { "; a Layr Cloud remote URL must name this project: <origin>/v2/p/<project>" } else { "" };
+        let hint = if body.contains("unknown v2 endpoint") {
+            "; a Layr Cloud remote URL must name this project: <origin>/v2/p/<project>"
+        } else {
+            ""
+        };
         bail!("{label} failed ({status}): {}{hint}", body.trim())
     }
     /// Signed `GET`; a 404 reply is `None`.
     async fn get_opt(&self, path: &str) -> Result<Option<reqwest::Response>> {
         let resp = self.send_signed(reqwest::Method::GET, path, Vec::new(), None).await?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND { return Ok(None); }
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
         Self::ensure_ok(resp, &format!("GET {path}")).await.map(Some)
     }
     async fn get_opt_bytes(&self, path: &str) -> Result<Option<Vec<u8>>> {
@@ -1698,20 +2186,31 @@ impl PeerClient {
         let resp = self.client.get(&url).send().await.with_context(|| format!("GET {url}"))?;
         Self::ensure_ok(resp, &format!("GET {path}")).await
     }
-    pub(crate) async fn post_signed_json<Req: Serialize + ?Sized, Resp: for<'de> Deserialize<'de>>(&self, path: &str, req: &Req, decode_label: &'static str) -> Result<Resp> {
+    pub(crate) async fn post_signed_json<Req: Serialize + ?Sized, Resp: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        req: &Req,
+        decode_label: &'static str,
+    ) -> Result<Resp> {
         let resp = self.send_signed(reqwest::Method::POST, path, serde_json::to_vec(req)?, Some("application/json")).await?;
         Self::ensure_ok(resp, &format!("POST {path}")).await?.json().await.context(decode_label)
     }
     fn project_meta_path(project: &str, layers: Option<&[String]>, include_caches: bool, since_ts: Option<i64>) -> String {
         let mut params = Vec::new();
-        if let Some(ls) = layers.filter(|l| !l.is_empty()) { params.push(format!("layers={}", ls.join(","))); }
+        if let Some(ls) = layers.filter(|l| !l.is_empty()) {
+            params.push(format!("layers={}", ls.join(",")));
+        }
         params.push(format!("include_caches={}", usize::from(include_caches)));
-        if let Some(ts) = since_ts { params.push(format!("since_ts={ts}")); }
+        if let Some(ts) = since_ts {
+            params.push(format!("since_ts={ts}"));
+        }
         format!("/v2/projects/{project}/meta?{}", params.join("&"))
     }
 
     async fn put_signed_bytes(&self, path: &str, body: &[u8], extra_headers: &[(&str, &str)]) -> Result<()> {
-        let resp = self.send_signed_extra(reqwest::Method::PUT, path, body.to_vec(), Some("application/octet-stream"), extra_headers).await?;
+        let resp = self
+            .send_signed_extra(reqwest::Method::PUT, path, body.to_vec(), Some("application/octet-stream"), extra_headers)
+            .await?;
         Self::ensure_ok(resp, &format!("PUT {path}")).await?;
         Ok(())
     }
@@ -1734,19 +2233,32 @@ impl PeerClient {
         self.post_signed_json("/v2/objects/has", &payload, "decode ObjectsHasResponse").await
     }
 
-    pub async fn get_blob(&self, id: &ObjectId) -> Result<Option<Vec<u8>>> { self.get_opt_bytes(&format!("/v2/objects/blob/{}", id.to_hex())).await }
-    pub async fn put_blob(&self, id: &ObjectId, frame: &[u8], private: bool) -> Result<()> {
-        self.put_signed_bytes(&format!("/v2/objects/blob/{}{}", id.to_hex(), if private { "?private=1" } else { "" }), frame, &[]).await
+    pub async fn get_blob(&self, id: &ObjectId) -> Result<Option<Vec<u8>>> {
+        self.get_opt_bytes(&format!("/v2/objects/blob/{}", id.to_hex())).await
     }
-    pub async fn get_git(&self, oid: &GitOid) -> Result<Option<Vec<u8>>> { self.get_opt_bytes(&format!("/v2/objects/git/{}", oid.to_hex())).await }
-    pub async fn put_git(&self, oid: &GitOid, raw: &[u8]) -> Result<()> { self.put_signed_bytes(&format!("/v2/objects/git/{}", oid.to_hex()), raw, &[]).await }
+    pub async fn put_blob(&self, id: &ObjectId, frame: &[u8], private: bool) -> Result<()> {
+        self.put_signed_bytes(&format!("/v2/objects/blob/{}{}", id.to_hex(), if private { "?private=1" } else { "" }), frame, &[])
+            .await
+    }
+    pub async fn get_git(&self, oid: &GitOid) -> Result<Option<Vec<u8>>> {
+        self.get_opt_bytes(&format!("/v2/objects/git/{}", oid.to_hex())).await
+    }
+    pub async fn put_git(&self, oid: &GitOid, raw: &[u8]) -> Result<()> {
+        self.put_signed_bytes(&format!("/v2/objects/git/{}", oid.to_hex()), raw, &[]).await
+    }
 
     /// Batch-upload blobs & git objects in a single `LBP1` binary HTTP/2 request.
     /// Returns `Ok(true)` on success, `Ok(false)` if the remote does not support `batch-put` (404/405).
     pub async fn batch_put(&self, items: &[BatchFrame]) -> Result<bool> {
-        if items.is_empty() { return Ok(true); }
-        let resp = self.send_signed(reqwest::Method::POST, "/v2/objects/batch-put", encode_batch_frames(items), Some(BATCH_MEDIA_TYPE)).await?;
-        if matches!(resp.status(), reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED) { return Ok(false); }
+        if items.is_empty() {
+            return Ok(true);
+        }
+        let resp = self
+            .send_signed(reqwest::Method::POST, "/v2/objects/batch-put", encode_batch_frames(items), Some(BATCH_MEDIA_TYPE))
+            .await?;
+        if matches!(resp.status(), reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED) {
+            return Ok(false);
+        }
         Self::ensure_ok(resp, "POST /v2/objects/batch-put").await?;
         Ok(true)
     }
@@ -1754,28 +2266,50 @@ impl PeerClient {
     /// Batch-download blobs & git objects in a single `LBP1` binary HTTP/2 reply.
     /// Returns `Ok(None)` if the remote does not support `batch-get` (404/405).
     pub async fn batch_get(&self, blobs: &[String], git: &[String]) -> Result<Option<Vec<BatchFrame>>> {
-        if blobs.is_empty() && git.is_empty() { return Ok(Some(Vec::new())); }
+        if blobs.is_empty() && git.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
         let body = serde_json::to_vec(&ObjectsHasRequest { blobs: blobs.to_vec(), git: git.to_vec() })?;
         let resp = self.send_signed(reqwest::Method::POST, "/v2/objects/batch-get", body, Some("application/json")).await?;
-        if matches!(resp.status(), reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED) { return Ok(None); }
+        if matches!(resp.status(), reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED) {
+            return Ok(None);
+        }
         Ok(Some(decode_batch_frames(&Self::ensure_ok(resp, "POST /v2/objects/batch-get").await?.bytes().await?)?))
     }
 
-    pub async fn get_project_meta(&self, project: &str, layers: Option<&[String]>, include_caches: bool) -> Result<ProjectMetaSnapshot> {
+    pub async fn get_project_meta(
+        &self,
+        project: &str,
+        layers: Option<&[String]>,
+        include_caches: bool,
+    ) -> Result<ProjectMetaSnapshot> {
         self.get_project_meta_since(project, layers, include_caches, None).await
     }
 
-    pub async fn get_project_meta_since(&self, project: &str, layers: Option<&[String]>, include_caches: bool, since_ts: Option<i64>) -> Result<ProjectMetaSnapshot> {
+    pub async fn get_project_meta_since(
+        &self,
+        project: &str,
+        layers: Option<&[String]>,
+        include_caches: bool,
+        since_ts: Option<i64>,
+    ) -> Result<ProjectMetaSnapshot> {
         let path = Self::project_meta_path(project, layers, include_caches, since_ts);
         Self::ensure_ok(self.send_signed(reqwest::Method::GET, &path, Vec::new(), None).await?, &format!("GET {path}"))
-            .await?.json().await.context("decode ProjectMetaSnapshot")
+            .await?
+            .json()
+            .await
+            .context("decode ProjectMetaSnapshot")
     }
 
     /// Like [`Self::get_project_meta`], but sends `etag` as `If-None-Match`. A peer that
     /// supports it answers 304, and the result is [`MetaFetch::NotModified`]. Older peers
     /// ignore the header and send the full snapshot without an ETag.
     pub async fn get_project_meta_if_changed(
-        &self, project: &str, layers: Option<&[String]>, include_caches: bool, etag: Option<&str>,
+        &self,
+        project: &str,
+        layers: Option<&[String]>,
+        include_caches: bool,
+        etag: Option<&str>,
     ) -> Result<MetaFetch> {
         let path = Self::project_meta_path(project, layers, include_caches, None);
         let extra: Vec<(&str, &str)> = etag.map(|e| ("if-none-match", e)).into_iter().collect();
@@ -1790,7 +2324,9 @@ impl PeerClient {
     }
 
     pub async fn get_project_meta_opt(&self, project: &str, include_caches: bool) -> Result<Option<ProjectMetaSnapshot>> {
-        let Some(resp) = self.get_opt(&Self::project_meta_path(project, None, include_caches, None)).await? else { return Ok(None) };
+        let Some(resp) = self.get_opt(&Self::project_meta_path(project, None, include_caches, None)).await? else {
+            return Ok(None);
+        };
         resp.json().await.context("decode ProjectMetaSnapshot").map(Some)
     }
 
@@ -1803,41 +2339,67 @@ impl PeerClient {
     pub async fn get_action(&self, project: &str, key: &str) -> Result<Option<(ObjectId, Vec<u8>)>> {
         let path = format!("/v2/projects/{project}/action/{key}");
         let Some(resp) = self.get_opt(&path).await? else { return Ok(None) };
-        let oid_hex = resp.headers().get(HEADER_OBJECT_ID).and_then(|v| v.to_str().ok())
+        let oid_hex = resp
+            .headers()
+            .get(HEADER_OBJECT_ID)
+            .and_then(|v| v.to_str().ok())
             .ok_or_else(|| anyhow!("GET {path} missing {HEADER_OBJECT_ID} header"))?;
         Ok(Some((ObjectId::from_hex(oid_hex)?, resp.bytes().await?.to_vec())))
     }
     pub async fn put_action(&self, project: &str, key: &str, oid: &ObjectId, payload: &[u8]) -> Result<()> {
-        self.put_signed_bytes(&format!("/v2/projects/{project}/action/{key}"), payload, &[(HEADER_OBJECT_ID, &oid.to_hex())]).await
+        self.put_signed_bytes(&format!("/v2/projects/{project}/action/{key}"), payload, &[(HEADER_OBJECT_ID, &oid.to_hex())])
+            .await
     }
 
     // --- Blocking Wrappers (safe inside or outside Tokio runtimes) ---
 
     pub(crate) fn run_blocking<F, Fut, T>(&self, f: F) -> T
-    where F: FnOnce(Self) -> Fut, Fut: std::future::Future<Output = T> + Send + 'static, T: Send + 'static {
+    where
+        F: FnOnce(Self) -> Fut,
+        Fut: std::future::Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
         block_on_net(f(self.clone()))
     }
-    pub fn get_project_meta_blocking(&self, project: &str, layers: Option<&[String]>, include_caches: bool) -> Result<ProjectMetaSnapshot> {
+    pub fn get_project_meta_blocking(
+        &self,
+        project: &str,
+        layers: Option<&[String]>,
+        include_caches: bool,
+    ) -> Result<ProjectMetaSnapshot> {
         let (p, l) = (project.to_string(), layers.map(|s| s.to_vec()));
         self.run_blocking(move |me| async move { me.get_project_meta(&p, l.as_deref(), include_caches).await })
     }
-    pub fn get_project_meta_if_changed_blocking(&self, project: &str, layers: Option<&[String]>, include_caches: bool, etag: Option<&str>) -> Result<MetaFetch> {
+    pub fn get_project_meta_if_changed_blocking(
+        &self,
+        project: &str,
+        layers: Option<&[String]>,
+        include_caches: bool,
+        etag: Option<&str>,
+    ) -> Result<MetaFetch> {
         let (p, l, e) = (project.to_string(), layers.map(|s| s.to_vec()), etag.map(str::to_string));
-        self.run_blocking(move |me| async move { me.get_project_meta_if_changed(&p, l.as_deref(), include_caches, e.as_deref()).await })
+        self.run_blocking(move |me| async move {
+            me.get_project_meta_if_changed(&p, l.as_deref(), include_caches, e.as_deref()).await
+        })
     }
     pub fn get_project_meta_opt_blocking(&self, project: &str, include_caches: bool) -> Result<Option<ProjectMetaSnapshot>> {
-        let p = project.to_string(); self.run_blocking(move |me| async move { me.get_project_meta_opt(&p, include_caches).await })
+        let p = project.to_string();
+        self.run_blocking(move |me| async move { me.get_project_meta_opt(&p, include_caches).await })
     }
     pub fn push_project_meta_blocking(&self, project: &str, req: &ProjectPushRequest) -> Result<ProjectPushResponse> {
-        let (p, r) = (project.to_string(), req.clone()); self.run_blocking(move |me| async move { me.push_project_meta(&p, &r).await })
+        let (p, r) = (project.to_string(), req.clone());
+        self.run_blocking(move |me| async move { me.push_project_meta(&p, &r).await })
     }
     pub fn get_action_blocking(&self, project: &str, key: &str) -> Result<Option<(ObjectId, Vec<u8>)>> {
-        let (p, k) = (project.to_string(), key.to_string()); self.run_blocking(move |me| async move { me.get_action(&p, &k).await })
+        let (p, k) = (project.to_string(), key.to_string());
+        self.run_blocking(move |me| async move { me.get_action(&p, &k).await })
     }
     pub fn put_action_blocking(&self, project: &str, key: &str, oid: &ObjectId, payload: &[u8]) -> Result<()> {
-        let (p, k, o, d) = (project.to_string(), key.to_string(), *oid, payload.to_vec()); self.run_blocking(move |me| async move { me.put_action(&p, &k, &o, &d).await })
+        let (p, k, o, d) = (project.to_string(), key.to_string(), *oid, payload.to_vec());
+        self.run_blocking(move |me| async move { me.put_action(&p, &k, &o, &d).await })
     }
     pub fn remote_run_blocking(&self, project: &str, req: &RemoteRunRequest) -> Result<RemoteRunResponse> {
-        let (p, r) = (project.to_string(), req.clone()); self.run_blocking(move |me| async move { me.remote_run(&p, &r).await })
+        let (p, r) = (project.to_string(), req.clone());
+        self.run_blocking(move |me| async move { me.remote_run(&p, &r).await })
     }
 }

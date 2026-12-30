@@ -11,36 +11,24 @@ use crate::support::RepoFixture;
 #[test]
 fn direct_merge_materializes_conflicts_resolves_and_preserves_layer_isolation() {
     let fx = RepoFixture::init("direct-merge-conflicts", "app");
-    fx.layr(&fx.main, ["layer", "create", "private", "--paths", ".secret/*"])
-        .ok()
-        .unwrap();
+    fx.layr(&fx.main, ["layer", "create", "private", "--paths", ".secret/*"]).ok().unwrap();
 
     fs::write(fx.main.join("shared.txt"), "line1\nbase\nline3\n").unwrap();
     fs::create_dir_all(fx.main.join(".secret")).unwrap();
     fs::write(fx.main.join(".secret/token.env"), "MAIN_SECRET=1\n").unwrap();
-    fx.layr(&fx.main, ["snap", "--layer", "main", "-m", "base main"])
-        .ok()
-        .unwrap();
-    fx.layr(&fx.main, ["snap", "--layer", "private", "-m", "base priv"])
-        .ok()
-        .unwrap();
+    fx.layr(&fx.main, ["snap", "--layer", "main", "-m", "base main"]).ok().unwrap();
+    fx.layr(&fx.main, ["snap", "--layer", "private", "-m", "base priv"]).ok().unwrap();
 
     // Diverge `topic` and `main` on the same line of `shared.txt`, plus distinct private edits.
     fx.layr(&fx.main, ["fork", "topic"]).ok().unwrap();
     let topic = fx.line("topic");
     fs::write(topic.join("shared.txt"), "line1\ntopic-change\nline3\n").unwrap();
     fs::write(topic.join(".secret/token.env"), "TOPIC_SECRET=2\n").unwrap();
-    fx.layr(&topic, ["snap", "--layer", "main", "-m", "topic main"])
-        .ok()
-        .unwrap();
-    fx.layr(&topic, ["snap", "--layer", "private", "-m", "topic priv"])
-        .ok()
-        .unwrap();
+    fx.layr(&topic, ["snap", "--layer", "main", "-m", "topic main"]).ok().unwrap();
+    fx.layr(&topic, ["snap", "--layer", "private", "-m", "topic priv"]).ok().unwrap();
 
     fs::write(fx.main.join("shared.txt"), "line1\nmain-change\nline3\n").unwrap();
-    fx.layr(&fx.main, ["snap", "--layer", "main", "-m", "main edit"])
-        .ok()
-        .unwrap();
+    fx.layr(&fx.main, ["snap", "--layer", "main", "-m", "main edit"]).ok().unwrap();
 
     let st_before = fx.layr(&fx.main, ["status", "--json"]).ok().unwrap().json_value().unwrap();
     let main_before = st_before["layer_heads"]["main"].as_str().unwrap().to_string();
@@ -50,16 +38,15 @@ fn direct_merge_materializes_conflicts_resolves_and_preserves_layer_isolation() 
 
     // Direct `layr merge topic --json` materializes first-class diff3 conflict markers (ADR-0004).
     let merge_out = fx.layr(&fx.main, ["merge", "topic", "--json"]).run().unwrap();
-    let merge_val: serde_json::Value = serde_json::from_str(&merge_out.stdout)
-        .unwrap_or_else(|e| panic!("expected JSON from `layr merge`: {e}\nstdout={}\nstderr={}", merge_out.stdout, merge_out.stderr));
+    let merge_val: serde_json::Value = serde_json::from_str(&merge_out.stdout).unwrap_or_else(|e| {
+        panic!("expected JSON from `layr merge`: {e}\nstdout={}\nstderr={}", merge_out.stdout, merge_out.stderr)
+    });
     assert_eq!(merge_val["has_conflicts"], true, "expected conflict report: {merge_val}");
 
     let conflicted = fs::read_to_string(fx.main.join("shared.txt")).unwrap();
     let expected_block = "main-change\n||||||| base\nbase\n=======\ntopic-change\n";
     assert!(
-        conflicted.contains("<<<<<<<")
-            && conflicted.contains(expected_block)
-            && conflicted.contains(">>>>>>>"),
+        conflicted.contains("<<<<<<<") && conflicted.contains(expected_block) && conflicted.contains(">>>>>>>"),
         "expected ordered diff3 conflict block in shared.txt, got:\n{conflicted}"
     );
 
@@ -70,10 +57,7 @@ fn direct_merge_materializes_conflicts_resolves_and_preserves_layer_isolation() 
     assert_eq!(merge_commit["has_conflicts"], true, "merge commit must mark has_conflicts=true: {merge_commit}");
     let merge_parents_arr = merge_commit["parents"].as_array().unwrap();
     assert_eq!(merge_parents_arr.len(), 2, "conflicted merge commit must have exact 2 parents: {merge_commit}");
-    let merge_parents: BTreeSet<&str> = merge_parents_arr
-        .iter()
-        .map(|p| p.as_str().unwrap())
-        .collect();
+    let merge_parents: BTreeSet<&str> = merge_parents_arr.iter().map(|p| p.as_str().unwrap()).collect();
     assert_eq!(merge_parents, expected_parents, "conflicted merge commit must have exact 2 parents: {merge_commit}");
 
     let st_conflicted = fx.layr(&fx.main, ["status", "--json"]).ok().unwrap().json_value().unwrap();
@@ -94,9 +78,7 @@ fn direct_merge_materializes_conflicts_resolves_and_preserves_layer_isolation() 
 
     // Resolve by writing clean content and running `snap --amend` (preserves both merge parents).
     fs::write(fx.main.join("shared.txt"), "line1\nresolved\nline3\n").unwrap();
-    fx.layr(&fx.main, ["snap", "--amend", "--layer", "main", "-m", "resolve shared.txt"])
-        .ok()
-        .unwrap();
+    fx.layr(&fx.main, ["snap", "--amend", "--layer", "main", "-m", "resolve shared.txt"]).ok().unwrap();
 
     // Verify final resolved commit retains exact 2 parents, clears conflict flag, and cleans status.
     let log_resolved = fx.layr(&fx.main, ["log", "-n", "1", "--json"]).ok().unwrap().json_value().unwrap();
@@ -104,29 +86,13 @@ fn direct_merge_materializes_conflicts_resolves_and_preserves_layer_isolation() 
     let resolved_oid = resolved_commit["oid"].as_str().unwrap().to_string();
     assert_eq!(resolved_commit["has_conflicts"], false, "resolved commit must clear has_conflicts: {resolved_commit}");
     let resolved_parents_arr = resolved_commit["parents"].as_array().unwrap();
-    assert_eq!(
-        resolved_parents_arr.len(),
-        2,
-        "resolved merge commit must preserve exact 2 parents: {resolved_commit}"
-    );
-    let resolved_parents: BTreeSet<&str> = resolved_parents_arr
-        .iter()
-        .map(|p| p.as_str().unwrap())
-        .collect();
-    assert_eq!(
-        resolved_parents, expected_parents,
-        "resolved merge commit must preserve exact 2 parents: {resolved_commit}"
-    );
+    assert_eq!(resolved_parents_arr.len(), 2, "resolved merge commit must preserve exact 2 parents: {resolved_commit}");
+    let resolved_parents: BTreeSet<&str> = resolved_parents_arr.iter().map(|p| p.as_str().unwrap()).collect();
+    assert_eq!(resolved_parents, expected_parents, "resolved merge commit must preserve exact 2 parents: {resolved_commit}");
 
     let st_after = fx.layr(&fx.main, ["status", "--json"]).ok().unwrap().json_value().unwrap();
-    assert!(
-        st_after["changes_by_layer"].as_object().unwrap().is_empty(),
-        "status must be clean after resolution: {st_after}"
-    );
-    assert_ne!(
-        st_after["head_has_conflicts"], true,
-        "head_has_conflicts must be cleared after resolution: {st_after}"
-    );
+    assert!(st_after["changes_by_layer"].as_object().unwrap().is_empty(), "status must be clean after resolution: {st_after}");
+    assert_ne!(st_after["head_has_conflicts"], true, "head_has_conflicts must be cleared after resolution: {st_after}");
     assert_eq!(
         st_after["layer_heads"]["private"].as_str(),
         Some(priv_before.as_str()),
@@ -185,20 +151,12 @@ fn land_refuses_intermediate_conflicted_commit_in_range() {
 
     let land_err = fx.layr(&topic, ["land", "--target", "main"]).run().unwrap();
     assert!(!land_err.success, "land must fail when range contains conflicted commit");
-    assert!(
-        land_err.stderr.contains("unresolved conflicts"),
-        "unexpected stderr: {}",
-        land_err.stderr
-    );
+    assert!(land_err.stderr.contains("unresolved conflicts"), "unexpected stderr: {}", land_err.stderr);
 
     // `land --queue` must also reject the conflicted range (Opus B3 / Astra #9).
     let queue_err = fx.layr(&topic, ["land", "--queue", "--target", "main"]).run().unwrap();
     assert!(!queue_err.success, "land --queue must fail when range contains conflicted commit");
-    assert!(
-        queue_err.stderr.contains("unresolved conflicts"),
-        "unexpected queue stderr: {}",
-        queue_err.stderr
-    );
+    assert!(queue_err.stderr.contains("unresolved conflicts"), "unexpected queue stderr: {}", queue_err.stderr);
 
     // Direct `layr land` from unprotected `main` must refuse newly generated conflicts (Astra #10).
     fx.layr(&fx.main, ["fork", "div"]).ok().unwrap();
@@ -244,6 +202,7 @@ fn log_pickaxe_and_utc_date_output() {
 
     let dir_hits = fx.layr(&fx.main, ["log", "-S", "PROTO_VER", "--path", "sub", "--json"]).ok().unwrap().json_value().unwrap();
     assert_eq!(dir_hits.as_array().unwrap().len(), 1);
-    let range_hits = fx.layr(&fx.main, ["log", &format!("{c0}..{c3}"), "-S", "PROTO_VER", "--json"]).ok().unwrap().json_value().unwrap();
+    let range_hits =
+        fx.layr(&fx.main, ["log", &format!("{c0}..{c3}"), "-S", "PROTO_VER", "--json"]).ok().unwrap().json_value().unwrap();
     assert_eq!(range_hits.as_array().unwrap()[0]["oid"], c1);
 }

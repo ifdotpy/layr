@@ -29,21 +29,19 @@
 //!   sharing ONE `Arc<TreeCache>` and ONE `Arc<OverlapRegistry>`, using transactional
 //!   freeze + verified lazy detach + `fusectl` abort so busy CWDs never deadlock.
 
-use crate::{parse_fuse_conf_allow_other, FuseMountConfig};
-use anyhow::{anyhow, Context, Result};
+use crate::{FuseMountConfig, parse_fuse_conf_allow_other};
+use anyhow::{Context, Result, anyhow};
 use fuser::{
-    AccessFlags, BackgroundSession, BsdFileFlags, Config as FuserConfig, Errno,
-    FileAttr as FuseFileAttr, FileHandle, FileType as FuseFileType, Filesystem, FopenFlags,
-    Generation, INodeNo, InitFlags, KernelConfig, LockOwner, MountOption, Notifier, OpenFlags,
-    RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty,
-    ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, Session, SessionACL,
-    TimeOrNow, WriteFlags,
+    AccessFlags, BackgroundSession, BsdFileFlags, Config as FuserConfig, Errno, FileAttr as FuseFileAttr, FileHandle,
+    FileType as FuseFileType, Filesystem, FopenFlags, Generation, INodeNo, InitFlags, KernelConfig, LockOwner, MountOption,
+    Notifier, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty,
+    ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, Session, SessionACL, TimeOrNow, WriteFlags,
 };
 use layr_objects::fsutil::time_parts;
 use layr_objects::mountinfo::{self, MountRow};
 use layr_vfs_core::{
-    wall_clock_now, DirEntry, FileAttr, FileType, InvalidationTarget, LayerSpec, LineVfs,
-    OverlapRegistry, SetAttr, StampedLru, TreeCache, VfsError, VfsResult, ROOT_INO,
+    DirEntry, FileAttr, FileType, InvalidationTarget, LayerSpec, LineVfs, OverlapRegistry, ROOT_INO, SetAttr, StampedLru,
+    TreeCache, VfsError, VfsResult, wall_clock_now,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -87,23 +85,37 @@ pub fn fuse_direct_io_mmap_available() -> bool {
 
 /// Check whether Linux FUSE-over-`io_uring` is enabled in the kernel and `io_uring_setup(2)` is permitted.
 pub fn fuse_uring_available() -> bool {
-    let enabled = fs::read_to_string("/sys/module/fuse/parameters/enable_uring")
-        .is_ok_and(|s| matches!(s.trim(), "Y" | "1"));
-    if !enabled { return false; }
+    let enabled = fs::read_to_string("/sys/module/fuse/parameters/enable_uring").is_ok_and(|s| matches!(s.trim(), "Y" | "1"));
+    if !enabled {
+        return false;
+    }
     let mut params = [0u64; 15];
     // SAFETY: valid zeroed 120-byte `io_uring_params` struct passed to `io_uring_setup`.
     let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, 2u32, params.as_mut_ptr()) } as i32;
-    if fd >= 0 { unsafe { libc::close(fd); } true } else { false }
+    if fd >= 0 {
+        unsafe {
+            libc::close(fd);
+        }
+        true
+    } else {
+        false
+    }
 }
 
 /// Determine whether FUSE3 mounts should attempt `allow_other` + `default_permissions`.
 fn fuse_allow_other_enabled() -> bool {
     if let Ok(val) = std::env::var("LAYR_FUSE_ALLOW_OTHER") {
         let t = val.trim();
-        if t == "0" || t.eq_ignore_ascii_case("false") { return false; }
-        if t == "1" || t.eq_ignore_ascii_case("true") { return true; }
+        if t == "0" || t.eq_ignore_ascii_case("false") {
+            return false;
+        }
+        if t == "1" || t.eq_ignore_ascii_case("true") {
+            return true;
+        }
     }
-    if unsafe { libc::geteuid() == 0 } { return true; }
+    if unsafe { libc::geteuid() == 0 } {
+        return true;
+    }
     fs::read_to_string("/etc/fuse.conf").is_ok_and(|c| parse_fuse_conf_allow_other(&c))
 }
 
@@ -115,15 +127,19 @@ fn build_fuser_config(name: &str, allow_other: bool) -> FuserConfig {
     fuser_cfg.mount_options = vec![
         MountOption::FSName(format!("layr:{name}")),
         MountOption::Subtype("layrfs".to_string()),
-        MountOption::RW, MountOption::NoDev, MountOption::NoSuid, MountOption::NoAtime,
+        MountOption::RW,
+        MountOption::NoDev,
+        MountOption::NoSuid,
+        MountOption::NoAtime,
     ];
-    if allow_other { fuser_cfg.mount_options.push(MountOption::DefaultPermissions); }
+    if allow_other {
+        fuser_cfg.mount_options.push(MountOption::DefaultPermissions);
+    }
     fuser_cfg
 }
 
 fn is_permission_denied(err: &io::Error) -> bool {
-    err.kind() == io::ErrorKind::PermissionDenied
-        || matches!(err.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES))
+    err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES))
 }
 
 #[inline]
@@ -311,7 +327,9 @@ impl LayrFuseFs {
     /// until `release`.
     fn open_handle(&self, ino: u64, open_flags: i32) -> (FileHandle, FopenFlags) {
         let writable = open_flags & libc::O_ACCMODE != libc::O_RDONLY;
-        if writable { self.vfs.mark_ino_dirty_for_open(ino); }
+        if writable {
+            self.vfs.mark_ino_dirty_for_open(ino);
+        }
         (FileHandle(u64::from(writable)), Self::file_open_flags(open_flags))
     }
 
@@ -350,7 +368,9 @@ impl LayrFuseFs {
     ///
     /// Returns `Ok(None)` when `offset == EOF_OFFSET` (caller should reply empty immediately).
     fn load_dir_page(&self, dir_ino: u64, offset: u64) -> Result<Option<DirPage>, Errno> {
-        if offset == EOF_OFFSET { return Ok(None); }
+        if offset == EOF_OFFSET {
+            return Ok(None);
+        }
         let mut start = 0;
         if offset != 0 {
             let (cursor_id, idx) = decode_dir_offset(offset).ok_or(Errno::EINVAL)?;
@@ -497,7 +517,10 @@ impl Filesystem for LayrFuseFs {
 
     fn mknod(&self, _req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, _rdev: u32, reply: ReplyEntry) {
         let ftype = mode & libc::S_IFMT;
-        if ftype != 0 && ftype != libc::S_IFREG { reply.error(Errno::EPERM); return; }
+        if ftype != 0 && ftype != libc::S_IFREG {
+            reply.error(Errno::EPERM);
+            return;
+        }
         self.send_entry(utf8(name).and_then(|name| self.vfs.create(parent.0, name, mode & 0o7777)), reply);
     }
 
@@ -519,8 +542,14 @@ impl Filesystem for LayrFuseFs {
     }
 
     fn rename(
-        &self, _req: &Request, parent: INodeNo, name: &OsStr,
-        newparent: INodeNo, newname: &OsStr, flags: RenameFlags, reply: ReplyEmpty,
+        &self,
+        _req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        newparent: INodeNo,
+        newname: &OsStr,
+        flags: RenameFlags,
+        reply: ReplyEmpty,
     ) {
         if flags.intersects(RenameFlags::RENAME_EXCHANGE | RenameFlags::RENAME_WHITEOUT) {
             reply.error(Errno::EINVAL);
@@ -564,29 +593,32 @@ impl Filesystem for LayrFuseFs {
         // so a concurrent CoW/truncate cannot publish a frozen descriptor under the new generation.
         let fd_gen = self.vfs.fd_cache().inval_gen();
         if let Some((upper_abs, _)) = self.vfs.upper_file_for_ino(ino.0)
-            && let Ok(file) = self.vfs.fd_cache().get_or_open_read_checked(ino.0, &upper_abs, fd_gen) {
-                // Confirm no concurrent CoW epoch transition swapped `upper_abs` while opening,
-                // and clamp to the freshly read committed size.
-                if let Some((p, file_size)) = self.vfs.upper_file_for_ino(ino.0) && p == upper_abs {
-                    // Bytes past the recorded size belong to no write (`LineVfs::read` clamps too).
-                    let want = (size as u64).min(file_size.saturating_sub(offset)) as usize;
-                    READ_BUF.with_borrow_mut(|buf| {
-                        if buf.len() < want {
-                            buf.resize(want, 0);
-                        }
-                        match read_full_at(&file, &mut buf[..want], offset) {
-                            Ok(n) => reply.data(&buf[..n]),
-                            Err(e) => reply.error(Errno::from(e)),
-                        }
-                        if buf.capacity() > MAX_RETAINED_READ_BUF {
-                            buf.clear();
-                            buf.shrink_to(MAX_RETAINED_READ_BUF);
-                        }
-                    });
-                    return;
-                }
-                self.vfs.fd_cache().drop_read_fd(ino.0);
+            && let Ok(file) = self.vfs.fd_cache().get_or_open_read_checked(ino.0, &upper_abs, fd_gen)
+        {
+            // Confirm no concurrent CoW epoch transition swapped `upper_abs` while opening,
+            // and clamp to the freshly read committed size.
+            if let Some((p, file_size)) = self.vfs.upper_file_for_ino(ino.0)
+                && p == upper_abs
+            {
+                // Bytes past the recorded size belong to no write (`LineVfs::read` clamps too).
+                let want = (size as u64).min(file_size.saturating_sub(offset)) as usize;
+                READ_BUF.with_borrow_mut(|buf| {
+                    if buf.len() < want {
+                        buf.resize(want, 0);
+                    }
+                    match read_full_at(&file, &mut buf[..want], offset) {
+                        Ok(n) => reply.data(&buf[..n]),
+                        Err(e) => reply.error(Errno::from(e)),
+                    }
+                    if buf.capacity() > MAX_RETAINED_READ_BUF {
+                        buf.clear();
+                        buf.shrink_to(MAX_RETAINED_READ_BUF);
+                    }
+                });
+                return;
             }
+            self.vfs.fd_cache().drop_read_fd(ino.0);
+        }
 
         match self.vfs.read(ino.0, offset, size) {
             Ok(data) => reply.data(&data),
@@ -623,8 +655,19 @@ impl Filesystem for LayrFuseFs {
         reply.error(Errno::ENOSYS);
     }
 
-    fn release(&self, _req: &Request, ino: INodeNo, fh: FileHandle, _flags: OpenFlags, _lock_owner: Option<LockOwner>, _flush: bool, reply: ReplyEmpty) {
-        if fh.0 == 1 { self.vfs.release_writable_open(ino.0); }
+    fn release(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        if fh.0 == 1 {
+            self.vfs.release_writable_open(ino.0);
+        }
         reply.ok();
     }
 
@@ -663,14 +706,7 @@ impl Filesystem for LayrFuseFs {
         reply.ok();
     }
 
-    fn readdirplus(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        _fh: FileHandle,
-        offset: u64,
-        mut reply: ReplyDirectoryPlus,
-    ) {
+    fn readdirplus(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, offset: u64, mut reply: ReplyDirectoryPlus) {
         let dir_ino = ino.0;
         let page = match self.load_dir_page(dir_ino, offset) {
             Ok(Some(page)) => page,
@@ -694,7 +730,9 @@ impl Filesystem for LayrFuseFs {
                     let fuse_attr = self.to_fuse_attr(&attr);
                     let next_off = page.offset_after(idx);
                     if reply.add(INodeNo(attr.ino), next_off, name, &self.attr_ttl, &fuse_attr, Generation(attr.generation)) {
-                        if is_lookup { self.vfs.forget(attr.ino, 1); }
+                        if is_lookup {
+                            self.vfs.forget(attr.ino, 1);
+                        }
                         finished = false;
                         break;
                     }
@@ -702,7 +740,10 @@ impl Filesystem for LayrFuseFs {
                 }
                 Err(VfsError::NotFound) if is_lookup => continue,
                 Err(e) => {
-                    if !added_any { reply.error(vfs_err_to_errno(e)); return; }
+                    if !added_any {
+                        reply.error(vfs_err_to_errno(e));
+                        return;
+                    }
                     finished = false;
                     break;
                 }
@@ -713,18 +754,39 @@ impl Filesystem for LayrFuseFs {
         reply.ok();
     }
 
-    fn fsyncdir(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _datasync: bool, reply: ReplyEmpty) { Self::send_empty(self.vfs.sync_journal(), reply); }
+    fn fsyncdir(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _datasync: bool, reply: ReplyEmpty) {
+        Self::send_empty(self.vfs.sync_journal(), reply);
+    }
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
         match self.vfs.statfs() {
             Ok(st) => reply.statfs(st.blocks, st.bfree, st.bavail, st.files, st.ffree, st.bsize, st.namelen, st.frsize),
             Err(e) => reply.error(vfs_err_to_errno(e)),
         }
     }
-    fn setxattr(&self, _req: &Request, _ino: INodeNo, _name: &OsStr, _value: &[u8], _flags: i32, _position: u32, reply: ReplyEmpty) { reply.error(Errno::ENOSYS); }
-    fn getxattr(&self, _req: &Request, _ino: INodeNo, _name: &OsStr, _size: u32, reply: ReplyXattr) { reply.error(Errno::ENOSYS); }
-    fn listxattr(&self, _req: &Request, _ino: INodeNo, _size: u32, reply: ReplyXattr) { reply.error(Errno::ENOSYS); }
-    fn removexattr(&self, _req: &Request, _ino: INodeNo, _name: &OsStr, reply: ReplyEmpty) { reply.error(Errno::ENOSYS); }
-    fn access(&self, _req: &Request, _ino: INodeNo, _mask: AccessFlags, reply: ReplyEmpty) { reply.error(Errno::ENOSYS); }
+    fn setxattr(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _name: &OsStr,
+        _value: &[u8],
+        _flags: i32,
+        _position: u32,
+        reply: ReplyEmpty,
+    ) {
+        reply.error(Errno::ENOSYS);
+    }
+    fn getxattr(&self, _req: &Request, _ino: INodeNo, _name: &OsStr, _size: u32, reply: ReplyXattr) {
+        reply.error(Errno::ENOSYS);
+    }
+    fn listxattr(&self, _req: &Request, _ino: INodeNo, _size: u32, reply: ReplyXattr) {
+        reply.error(Errno::ENOSYS);
+    }
+    fn removexattr(&self, _req: &Request, _ino: INodeNo, _name: &OsStr, reply: ReplyEmpty) {
+        reply.error(Errno::ENOSYS);
+    }
+    fn access(&self, _req: &Request, _ino: INodeNo, _mask: AccessFlags, reply: ReplyEmpty) {
+        reply.error(Errno::ENOSYS);
+    }
 
     fn create(&self, _req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, flags: i32, reply: ReplyCreate) {
         match utf8(name).and_then(|name| self.vfs.create(parent.0, name, mode & 0o7777)) {
@@ -763,9 +825,7 @@ pub struct FuseHub {
 
 impl std::fmt::Debug for FuseHub {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FuseHub")
-            .field("mounted_lines", &self.list_mounted())
-            .finish()
+        f.debug_struct("FuseHub").field("mounted_lines", &self.list_mounted()).finish()
     }
 }
 
@@ -793,12 +853,7 @@ impl FuseHub {
 
     /// Mount `vfs` at `cfg.mount_point` under line name `name`, spawning the FUSE
     /// session and waiting until the mount is live and serving kernel requests.
-    pub fn mount_line(
-        &self,
-        name: impl Into<String>,
-        vfs: Arc<LineVfs>,
-        cfg: FuseMountConfig,
-    ) -> Result<()> {
+    pub fn mount_line(&self, name: impl Into<String>, vfs: Arc<LineVfs>, cfg: FuseMountConfig) -> Result<()> {
         let name = name.into();
         if name.is_empty() {
             return Err(anyhow!("line name must not be empty"));
@@ -820,25 +875,32 @@ impl FuseHub {
         let want_uring = cfg.use_uring && fuse_uring_available();
         let make_session = |allow_other: bool| {
             fuser::set_uring(if want_uring { URING_PAYLOAD_SIZE } else { 0 });
-            Session::new(LayrFuseFs::new(vfs.clone(), &cfg, want_uring), &cfg.mount_point, &build_fuser_config(&name, allow_other))
+            Session::new(
+                LayrFuseFs::new(vfs.clone(), &cfg, want_uring),
+                &cfg.mount_point,
+                &build_fuser_config(&name, allow_other),
+            )
         };
         let session = match make_session(try_allow_other) {
             Ok(session) => session,
             Err(err) if try_allow_other && is_permission_denied(&err) => {
                 // Graceful fallback for unprivileged hosts without `user_allow_other`.
-                make_session(false).with_context(|| format!(
-                    "failed to mount FUSE line '{name}' at {} (fallback without allow_other after: {err})", cfg.mount_point.display()
-                ))?
+                make_session(false).with_context(|| {
+                    format!(
+                        "failed to mount FUSE line '{name}' at {} (fallback without allow_other after: {err})",
+                        cfg.mount_point.display()
+                    )
+                })?
             }
-            Err(err) => return Err(anyhow::Error::from(err).context(format!("failed to mount FUSE line '{name}' at {}", cfg.mount_point.display()))),
+            Err(err) => {
+                return Err(anyhow::Error::from(err)
+                    .context(format!("failed to mount FUSE line '{name}' at {}", cfg.mount_point.display())));
+            }
         };
         let notifier = session.notifier();
-        let mut bg = session.spawn().with_context(|| {
-            format!(
-                "failed to spawn FUSE session thread for line '{name}' at {}",
-                cfg.mount_point.display()
-            )
-        })?;
+        let mut bg = session
+            .spawn()
+            .with_context(|| format!("failed to spawn FUSE session thread for line '{name}' at {}", cfg.mount_point.display()))?;
 
         // Wait until the kernel mount is actively answering `getattr(ROOT_INO)` before
         // returning to the caller.
@@ -846,12 +908,8 @@ impl FuseHub {
             let _ = bg.umount();
             // A session that refused the kernel (`init`) says why.
             let err = bg.join().map_or_else(anyhow::Error::from, |()| err);
-            return Err(err).with_context(|| {
-                format!(
-                    "FUSE mount for line '{name}' at {} did not become ready",
-                    cfg.mount_point.display()
-                )
-            });
+            return Err(err)
+                .with_context(|| format!("FUSE mount for line '{name}' at {} did not become ready", cfg.mount_point.display()));
         }
 
         let mount_point = fs::canonicalize(&cfg.mount_point).unwrap_or(cfg.mount_point);
@@ -867,26 +925,18 @@ impl FuseHub {
             // Permanently close VFS so an unverified session can never stay writable outside the hub.
             vfs.mark_closed_and_unmount();
             bg.disarm_mount();
-            let _ = std::thread::Builder::new().name("fuse-reap".into()).spawn(move || { let _ = bg.join(); });
-            return Err(anyhow!(
-                "failed to verify LayrFS mount identity for line '{name}' at {}",
-                mount_point.display()
-            ));
+            let _ = std::thread::Builder::new().name("fuse-reap".into()).spawn(move || {
+                let _ = bg.join();
+            });
+            return Err(anyhow!("failed to verify LayrFS mount identity for line '{name}' at {}", mount_point.display()));
         }
         // Attach the hub's shared OverlapRegistry only after verification succeeds (under `mount_lock`)
         // so a failed or losing concurrent mount never sends dirty events.
         vfs.attach_overlap_registry(self.overlap_registry.clone());
-        self.mounted.write().unwrap().insert(
-            name,
-            MountedLine {
-                vfs,
-                mount_point,
-                mount_dev,
-                abort_fd,
-                notifier,
-                session: Some(bg),
-            },
-        );
+        self.mounted
+            .write()
+            .unwrap()
+            .insert(name, MountedLine { vfs, mount_point, mount_dev, abort_fd, notifier, session: Some(bg) });
         Ok(())
     }
 
@@ -902,11 +952,7 @@ impl FuseHub {
 
     /// Transactionally freeze, verify `expected_token` (if any), detach from the VFS namespace,
     /// close & sync `LineVfs`, and reap the FUSE session without deadlocking on lingering CWDs.
-    pub fn unmount_line_checked(
-        &self,
-        name: &str,
-        expected_token: Option<&str>,
-    ) -> Result<crate::UnmountStatus> {
+    pub fn unmount_line_checked(&self, name: &str, expected_token: Option<&str>) -> Result<crate::UnmountStatus> {
         let (status, reap) = self.detach_inner(name, expected_token)?;
         if let Some(handle) = reap {
             wait_reap(handle, std::time::Instant::now() + Duration::from_millis(200));
@@ -920,12 +966,8 @@ impl FuseHub {
         expected_token: Option<&str>,
     ) -> Result<(crate::UnmountStatus, Option<std::thread::JoinHandle<()>>)> {
         let _detach_guard = self.detach_lock.lock().unwrap();
-        let Some((vfs, mount_point, mount_dev)) = self
-            .mounted
-            .read()
-            .unwrap()
-            .get(name)
-            .map(|m| (m.vfs.clone(), m.mount_point.clone(), m.mount_dev))
+        let Some((vfs, mount_point, mount_dev)) =
+            self.mounted.read().unwrap().get(name).map(|m| (m.vfs.clone(), m.mount_point.clone(), m.mount_dev))
         else {
             return Ok((crate::UnmountStatus::NotMounted, None));
         };
@@ -950,8 +992,15 @@ impl FuseHub {
             let abort_fd = m.abort_fd.take();
             session.disarm_mount();
             drop(m);
-            if let Some(mut f) = abort_fd { let _ = std::io::Write::write_all(&mut f, b"1"); }
-            std::thread::Builder::new().name("fuse-reap".into()).spawn(move || { let _ = session.join(); }).ok()
+            if let Some(mut f) = abort_fd {
+                let _ = std::io::Write::write_all(&mut f, b"1");
+            }
+            std::thread::Builder::new()
+                .name("fuse-reap".into())
+                .spawn(move || {
+                    let _ = session.join();
+                })
+                .ok()
         });
         Ok((crate::UnmountStatus::Detached { token_checked: expected_token.is_some() }, reap))
     }
@@ -968,7 +1017,9 @@ impl FuseHub {
             }
         }
         let deadline = std::time::Instant::now() + Duration::from_millis(500);
-        for h in reaps { wait_reap(h, deadline); }
+        for h in reaps {
+            wait_reap(h, deadline);
+        }
         first_err.map_or(Ok(()), Err)
     }
 
@@ -981,11 +1032,7 @@ impl FuseHub {
 
     /// Look up the live [`Arc<LineVfs>`] for a mounted line.
     pub fn get_line(&self, name: &str) -> Option<Arc<LineVfs>> {
-        self.mounted
-            .read()
-            .unwrap()
-            .get(name)
-            .map(|m| m.vfs.clone())
+        self.mounted.read().unwrap().get(name).map(|m| m.vfs.clone())
     }
 
     fn require_line(&self, name: &str) -> Result<Arc<LineVfs>> {
@@ -1063,7 +1110,9 @@ impl Drop for FuseHub {
         // Never let `Mount::drop` perform an unverified pathname unmount on a line whose
         // ownership-checked detach failed (for example, an overmounted path).
         for m in self.mounted.write().unwrap().values_mut() {
-            if let Some(s) = m.session.as_mut() { s.disarm_mount(); }
+            if let Some(s) = m.session.as_mut() {
+                s.disarm_mount();
+            }
         }
     }
 }
@@ -1071,10 +1120,15 @@ impl Drop for FuseHub {
 /// A writable handle needs direct I/O that programs can still map: without it, the kernel would
 /// cache bytes the core refused, and a save could take them. Such a kernel gets no writable mount.
 fn require_direct_io_mmap(caps: InitFlags) -> io::Result<()> {
-    if caps.contains(InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP) { return Ok(()); }
-    Err(io::Error::new(io::ErrorKind::Unsupported, "this kernel's FUSE lacks FUSE_DIRECT_IO_ALLOW_MMAP (Linux 6.6 or later), \
+    if caps.contains(InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "this kernel's FUSE lacks FUSE_DIRECT_IO_ALLOW_MMAP (Linux 6.6 or later), \
         which live lines need to keep written bytes coherent; upgrade the kernel, or use a native checkout \
-        (`layr line new <name> --attach <dir>`)"))
+        (`layr line new <name> --attach <dir>`)",
+    ))
 }
 
 fn wait_until_mount_ready(mount_point: &Path) -> Result<()> {
@@ -1083,10 +1137,7 @@ fn wait_until_mount_ready(mount_point: &Path) -> Result<()> {
         match fs::metadata(mount_point) {
             Ok(meta) if meta.is_dir() => return Ok(()),
             Ok(_) => {
-                return Err(anyhow!(
-                    "mount point {} is not a directory",
-                    mount_point.display()
-                ));
+                return Err(anyhow!("mount point {} is not a directory", mount_point.display()));
             }
             Err(err) => {
                 if std::time::Instant::now() >= deadline {
@@ -1102,7 +1153,9 @@ fn wait_reap(handle: std::thread::JoinHandle<()>, deadline: std::time::Instant) 
     while !handle.is_finished() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(2));
     }
-    if handle.is_finished() { let _ = handle.join(); }
+    if handle.is_finished() {
+        let _ = handle.join();
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1138,7 +1191,9 @@ fn row_is_visible(rows: &[MountRow], target: &MountRow, dev: u64, key: &str) -> 
 /// family (including bind/propagated aliases) must be visible and uncovered at its path and
 /// all of its ancestor directories.
 fn family_state(rows: &[MountRow], dev: u64, key: &str) -> MountOwnership {
-    if dev == 0 { return MountOwnership::Ambiguous; }
+    if dev == 0 {
+        return MountOwnership::Ambiguous;
+    }
     let ours = |r: &MountRow| r.is_layr(dev, key);
     if !rows.iter().any(ours) {
         return MountOwnership::Detached;
@@ -1151,7 +1206,9 @@ fn family_state(rows: &[MountRow], dev: u64, key: &str) -> MountOwnership {
 }
 
 fn open_fusectl_abort(mount_dev: u64) -> Option<fs::File> {
-    if mount_dev == 0 || libc::major(mount_dev) != 0 { return None; }
+    if mount_dev == 0 || libc::major(mount_dev) != 0 {
+        return None;
+    }
     fs::OpenOptions::new().write(true).open(format!("/sys/fs/fuse/connections/{}/abort", libc::minor(mount_dev))).ok()
 }
 
@@ -1181,9 +1238,9 @@ fn reap_child_bounded(mut child: std::process::Child) {
         }
     }
     // Child may be stuck in uninterruptible kernel wait; reap off the caller's deadline.
-    let _ = std::thread::Builder::new()
-        .name("cmd-reap".into())
-        .spawn(move || { let _ = child.wait(); });
+    let _ = std::thread::Builder::new().name("cmd-reap".into()).spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 fn run_cmd_bounded(bin: &str, args: &[&OsStr], timeout: Duration) -> Result<(), String> {
@@ -1200,7 +1257,9 @@ fn run_cmd_bounded(bin: &str, args: &[&OsStr], timeout: Duration) -> Result<(), 
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                if status.success() { return Ok(()); }
+                if status.success() {
+                    return Ok(());
+                }
                 let err = child.stderr.take().map(read_stderr_nonblocking).unwrap_or_default();
                 return Err(format!("{bin} exited {:?}: {err}", status.code()));
             }
@@ -1265,38 +1324,56 @@ fn detach_layr_mounts_inner(point: &Path, dev: u64, key: &str, dead: bool) -> Re
     let max_passes = initial.iter().filter(|r| r.is_layr(dev, key)).count().saturating_add(2);
     let mut rows = initial;
     for _ in 0..max_passes {
-        if !check_owned(&rows, "is ambiguous or overmounted")? { return Ok(()); }
+        if !check_owned(&rows, "is ambiguous or overmounted")? {
+            return Ok(());
+        }
         // Detach bind/propagated aliases first so the primary mount remains live if an alias fails.
-        let chosen = rows.iter().rfind(|r| r.is_layr(dev, key) && r.mount_point != point)
-            .or_else(|| rows.iter().rfind(|r| r.is_layr(dev, key))).unwrap();
+        let chosen = rows
+            .iter()
+            .rfind(|r| r.is_layr(dev, key) && r.mount_point != point)
+            .or_else(|| rows.iter().rfind(|r| r.is_layr(dev, key)))
+            .unwrap();
         let (target_id, target) = (chosen.mount_id, chosen.mount_point.clone());
         if !verify_target_visible(&target, dev, dead) {
             return Err(anyhow!("refusing to detach {}: visible mount identity did not match", target.display()));
         }
         let mut last_err = String::new();
         let flags = rustix::mount::UnmountFlags::DETACH | rustix::mount::UnmountFlags::NOFOLLOW;
-        if let Err(e) = rustix::mount::unmount(&target, flags) && e != rustix::io::Errno::NOENT {
+        if let Err(e) = rustix::mount::unmount(&target, flags)
+            && e != rustix::io::Errno::NOENT
+        {
             let args = [OsStr::new("-u"), OsStr::new("-q"), OsStr::new("-z"), OsStr::new("--"), target.as_os_str()];
             // Re-verify mountinfo ownership and visible identity immediately before EACH helper.
             for bin in ["fusermount3", "fusermount"] {
                 rows = mountinfo::read().context("re-read /proc/self/mountinfo")?;
-                if !check_owned(&rows, "became ambiguous before fallback")? { return Ok(()); }
-                if !target_row_matches(&rows, target_id, &target, dev, key) { break; }
+                if !check_owned(&rows, "became ambiguous before fallback")? {
+                    return Ok(());
+                }
+                if !target_row_matches(&rows, target_id, &target, dev, key) {
+                    break;
+                }
                 if !verify_target_visible(&target, dev, dead) {
-                    return Err(anyhow!("refusing to detach {}: visible mount identity changed before fallback", target.display()));
+                    return Err(anyhow!(
+                        "refusing to detach {}: visible mount identity changed before fallback",
+                        target.display()
+                    ));
                 }
                 match run_cmd_bounded(bin, &args, Duration::from_secs(3)) {
                     Ok(()) => break,
                     Err(fe) => {
                         let timed_out = fe.contains("timed out");
                         last_err = fe;
-                        if timed_out { break; }
+                        if timed_out {
+                            break;
+                        }
                     }
                 }
             }
         }
         rows = mountinfo::read().context("re-read /proc/self/mountinfo")?;
-        if family_state(&rows, dev, key) == MountOwnership::Detached { return Ok(()); }
+        if family_state(&rows, dev, key) == MountOwnership::Detached {
+            return Ok(());
+        }
         if target_row_matches(&rows, target_id, &target, dev, key) {
             if last_err.is_empty() {
                 last_err = "detach succeeded but mount remained active".to_string();
@@ -1311,8 +1388,7 @@ fn detach_layr_mounts_inner(point: &Path, dev: u64, key: &str, dead: bool) -> Re
 mod tests {
     use super::*;
     use layr_objects::{
-        encode_git_tree, EntryKind, GitObjKind, GitOid, GitTreeEntry, LayerKey, ObjectId,
-        ObjectPool, Tree, TreeEntry,
+        EntryKind, GitObjKind, GitOid, GitTreeEntry, LayerKey, ObjectId, ObjectPool, Tree, TreeEntry, encode_git_tree,
     };
     use layr_vfs_core::{LayerSpec, LineConfig, WritePolicy};
     use std::collections::{BTreeMap, HashSet};
@@ -1322,12 +1398,7 @@ mod tests {
     use std::process::Command;
 
     fn tmp_dir(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!(
-            "layr-vfs-fuse-{}-{}-{}",
-            tag,
-            std::process::id(),
-            rand::random::<u32>()
-        ));
+        let p = std::env::temp_dir().join(format!("layr-vfs-fuse-{}-{}-{}", tag, std::process::id(), rand::random::<u32>()));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
@@ -1346,13 +1417,10 @@ mod tests {
     }
 
     fn fuse_mount_probe() -> bool {
-        if !crate::fuse_direct_io_mmap_available() { return false; }
-        if OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/fuse")
-            .is_err()
-        {
+        if !crate::fuse_direct_io_mmap_available() {
+            return false;
+        }
+        if OpenOptions::new().read(true).write(true).open("/dev/fuse").is_err() {
             return false;
         }
         // Root can mount directly via mount(2); unprivileged users need fusermount3 or fusermount.
@@ -1369,43 +1437,23 @@ mod tests {
     }
 
     fn build_sample_git_main(pool: &ObjectPool) -> GitOid {
-        let readme_oid = pool
-            .put_git_object(GitObjKind::Blob, b"hello from canonical main\n")
-            .unwrap();
-        let lib_oid = pool
-            .put_git_object(GitObjKind::Blob, b"pub fn answer() -> i32 { 42 }\n")
-            .unwrap();
+        let readme_oid = pool.put_git_object(GitObjKind::Blob, b"hello from canonical main\n").unwrap();
+        let lib_oid = pool.put_git_object(GitObjKind::Blob, b"pub fn answer() -> i32 { 42 }\n").unwrap();
         let link_oid = pool.put_git_object(GitObjKind::Blob, b"README.md").unwrap();
 
         let src_tree_oid = pool
             .put_git_object(
                 GitObjKind::Tree,
-                &encode_git_tree(&[GitTreeEntry {
-                    mode: 0o100644,
-                    name: "lib.rs".into(),
-                    oid: lib_oid,
-                }]),
+                &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "lib.rs".into(), oid: lib_oid }]),
             )
             .unwrap();
 
         pool.put_git_object(
             GitObjKind::Tree,
             &encode_git_tree(&[
-                GitTreeEntry {
-                    mode: 0o100644,
-                    name: "README.md".into(),
-                    oid: readme_oid,
-                },
-                GitTreeEntry {
-                    mode: 0o120000,
-                    name: "readme_link".into(),
-                    oid: link_oid,
-                },
-                GitTreeEntry {
-                    mode: 0o040000,
-                    name: "src".into(),
-                    oid: src_tree_oid,
-                },
+                GitTreeEntry { mode: 0o100644, name: "README.md".into(), oid: readme_oid },
+                GitTreeEntry { mode: 0o120000, name: "readme_link".into(), oid: link_oid },
+                GitTreeEntry { mode: 0o040000, name: "src".into(), oid: src_tree_oid },
             ]),
         )
         .unwrap()
@@ -1413,14 +1461,10 @@ mod tests {
 
     fn build_sample_private_layer(pool: &ObjectPool, key: &LayerKey) -> ObjectId {
         let secret_bytes = b"API_KEY=super-secret-fuse\n";
-        let secret_id = pool
-            .put_private_object(key, "private", "blob", secret_bytes)
-            .unwrap();
+        let secret_id = pool.put_private_object(key, "private", "blob", secret_bytes).unwrap();
 
         let priv_src_bytes = b"pub fn secret_fn() -> &'static str { \"ok\" }\n";
-        let priv_src_blob_id = pool
-            .put_private_object(key, "private", "blob", priv_src_bytes)
-            .unwrap();
+        let priv_src_blob_id = pool.put_private_object(key, "private", "blob", priv_src_bytes).unwrap();
 
         let mut priv_src_entries = BTreeMap::new();
         priv_src_entries.insert(
@@ -1430,24 +1474,16 @@ mod tests {
                 kind: EntryKind::File,
                 mode: 0o600,
                 size: priv_src_bytes.len() as u64,
-                mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false,
+                mtime: 1_750_000_000,
+                mtime_nsec: 0,
+                epoch_mtime: false,
                 git_oid: None,
                 object_id: Some(priv_src_blob_id),
                 symlink_target: None,
             },
         );
-        let priv_src_tree_id = pool
-            .put_private_object(
-                key,
-                "private",
-                "tree",
-                &Tree {
-                    entries: priv_src_entries,
-                }
-                .encode()
-                .unwrap(),
-            )
-            .unwrap();
+        let priv_src_tree_id =
+            pool.put_private_object(key, "private", "tree", &Tree { entries: priv_src_entries }.encode().unwrap()).unwrap();
 
         let mut root_entries = BTreeMap::new();
         root_entries.insert(
@@ -1457,7 +1493,9 @@ mod tests {
                 kind: EntryKind::File,
                 mode: 0o600,
                 size: secret_bytes.len() as u64,
-                mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false,
+                mtime: 1_750_000_000,
+                mtime_nsec: 0,
+                epoch_mtime: false,
                 git_oid: None,
                 object_id: Some(secret_id),
                 symlink_target: None,
@@ -1470,23 +1508,15 @@ mod tests {
                 kind: EntryKind::Dir,
                 mode: 0o755,
                 size: 0,
-                mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false,
+                mtime: 1_750_000_000,
+                mtime_nsec: 0,
+                epoch_mtime: false,
                 git_oid: None,
                 object_id: Some(priv_src_tree_id),
                 symlink_target: None,
             },
         );
-        pool.put_private_object(
-            key,
-            "private",
-            "tree",
-            &Tree {
-                entries: root_entries,
-            }
-            .encode()
-            .unwrap(),
-        )
-        .unwrap()
+        pool.put_private_object(key, "private", "tree", &Tree { entries: root_entries }.encode().unwrap()).unwrap()
     }
 
     #[test]
@@ -1514,29 +1544,19 @@ mod tests {
     fn build_fuser_config_and_permission_denied_helpers() {
         let cfg_allow = build_fuser_config("alpha", true);
         assert_eq!(cfg_allow.acl, SessionACL::All);
-        assert!(cfg_allow
-            .mount_options
-            .contains(&MountOption::DefaultPermissions));
+        assert!(cfg_allow.mount_options.contains(&MountOption::DefaultPermissions));
 
         let cfg_owner = build_fuser_config("alpha", false);
         assert_eq!(cfg_owner.acl, SessionACL::Owner);
-        assert!(!cfg_owner
-            .mount_options
-            .contains(&MountOption::DefaultPermissions));
+        assert!(!cfg_owner.mount_options.contains(&MountOption::DefaultPermissions));
 
         assert!(is_permission_denied(&io::Error::new(
             io::ErrorKind::PermissionDenied,
             "only allowed if 'user_allow_other' is set"
         )));
-        assert!(is_permission_denied(&io::Error::from_raw_os_error(
-            libc::EPERM
-        )));
-        assert!(is_permission_denied(&io::Error::from_raw_os_error(
-            libc::EACCES
-        )));
-        assert!(!is_permission_denied(&io::Error::from_raw_os_error(
-            libc::ENOENT
-        )));
+        assert!(is_permission_denied(&io::Error::from_raw_os_error(libc::EPERM)));
+        assert!(is_permission_denied(&io::Error::from_raw_os_error(libc::EACCES)));
+        assert!(!is_permission_denied(&io::Error::from_raw_os_error(libc::ENOENT)));
     }
 
     #[test]
@@ -1560,55 +1580,34 @@ mod tests {
                 dir.join("state"),
                 pool,
                 hub.tree_cache().clone(),
-                vec![
-                    LayerSpec::git("main", main_root, 1_720_000_000),
-                    LayerSpec::encrypted("private", priv_root, priv_key),
-                ],
+                vec![LayerSpec::git("main", main_root, 1_720_000_000), LayerSpec::encrypted("private", priv_root, priv_key)],
                 baseline,
             ))
             .unwrap(),
         );
 
         let mnt = dir.join("mnt");
-        hub.mount_line("read-line", vfs, FuseMountConfig::new(&mnt))
-            .unwrap();
+        hub.mount_line("read-line", vfs, FuseMountConfig::new(&mnt)).unwrap();
         assert_eq!(hub.list_mounted(), vec!["read-line"]);
 
         // Read lower Git file
-        assert_eq!(
-            fs::read_to_string(mnt.join("README.md")).unwrap(),
-            "hello from canonical main\n"
-        );
+        assert_eq!(fs::read_to_string(mnt.join("README.md")).unwrap(), "hello from canonical main\n");
         // Read Git symlink
-        assert_eq!(
-            fs::read_link(mnt.join("readme_link")).unwrap(),
-            PathBuf::from("README.md")
-        );
+        assert_eq!(fs::read_link(mnt.join("readme_link")).unwrap(), PathBuf::from("README.md"));
         // Read transparently decrypted encrypted private file
-        assert_eq!(
-            fs::read_to_string(mnt.join(".env.secret")).unwrap(),
-            "API_KEY=super-secret-fuse\n"
-        );
+        assert_eq!(fs::read_to_string(mnt.join(".env.secret")).unwrap(), "API_KEY=super-secret-fuse\n");
         // Merged `src/` directory exposes BOTH lower Git `lib.rs` and private `secret.rs`
         // and reports matching `d_ino == st_ino`!
         let mut src_names = Vec::new();
         for entry in fs::read_dir(mnt.join("src")).unwrap() {
             let entry = entry.unwrap();
             let st = fs::symlink_metadata(entry.path()).unwrap();
-            assert_eq!(
-                entry.ino(),
-                st.ino(),
-                "d_ino must match st_ino for {:?}",
-                entry.file_name()
-            );
+            assert_eq!(entry.ino(), st.ino(), "d_ino must match st_ino for {:?}", entry.file_name());
             src_names.push(entry.file_name().to_string_lossy().into_owned());
         }
         src_names.sort();
         assert_eq!(src_names, vec!["lib.rs", "secret.rs"]);
-        assert_eq!(
-            fs::read_to_string(mnt.join("src/secret.rs")).unwrap(),
-            "pub fn secret_fn() -> &'static str { \"ok\" }\n"
-        );
+        assert_eq!(fs::read_to_string(mnt.join("src/secret.rs")).unwrap(), "pub fn secret_fn() -> &'static str { \"ok\" }\n");
 
         // Clean unmount without EBUSY
         hub.unmount_line("read-line").unwrap();
@@ -1631,10 +1630,7 @@ mod tests {
         let baseline = 1_700_000_000i64;
 
         let hub = FuseHub::default();
-        let layers = vec![
-            LayerSpec::git("main", main_root, 1_720_000_000),
-            LayerSpec::encrypted("private", priv_root, priv_key),
-        ];
+        let layers = vec![LayerSpec::git("main", main_root, 1_720_000_000), LayerSpec::encrypted("private", priv_root, priv_key)];
 
         let vfs_a = Arc::new(
             LineVfs::open(LineConfig::new(
@@ -1648,60 +1644,40 @@ mod tests {
             .unwrap(),
         );
         let vfs_b = Arc::new(
-            LineVfs::open(LineConfig::new(
-                "line-b",
-                dir.join("state-b"),
-                pool,
-                hub.tree_cache().clone(),
-                layers,
-                baseline,
-            ))
-            .unwrap(),
+            LineVfs::open(LineConfig::new("line-b", dir.join("state-b"), pool, hub.tree_cache().clone(), layers, baseline))
+                .unwrap(),
         );
 
         let mnt_a = dir.join("mnt-a");
         let mnt_b = dir.join("mnt-b");
-        hub.mount_line("line-a", vfs_a, FuseMountConfig::new(&mnt_a))
-            .unwrap();
-        hub.mount_line("line-b", vfs_b, FuseMountConfig::new(&mnt_b))
-            .unwrap();
+        hub.mount_line("line-a", vfs_a, FuseMountConfig::new(&mnt_a)).unwrap();
+        hub.mount_line("line-b", vfs_b, FuseMountConfig::new(&mnt_b)).unwrap();
 
         let (tok0, _) = hub.get_line("line-a").unwrap().fsmonitor_since(0);
 
         // Unmodified lower files MUST have deterministic mtime <= baseline.
         let readme_meta = fs::metadata(mnt_a.join("README.md")).unwrap();
-        assert!(
-            readme_meta.mtime() <= baseline,
-            "lower git mtime {} > baseline {baseline}",
-            readme_meta.mtime()
-        );
+        assert!(readme_meta.mtime() <= baseline, "lower git mtime {} > baseline {baseline}", readme_meta.mtime());
         let secret_meta = fs::metadata(mnt_a.join(".env.secret")).unwrap();
-        assert!(
-            secret_meta.mtime() <= baseline,
-            "lower private mtime {} > baseline {baseline}",
-            secret_meta.mtime()
-        );
+        assert!(secret_meta.mtime() <= baseline, "lower private mtime {} > baseline {baseline}", secret_meta.mtime());
 
         // Creating a new file gives real wall-clock mtime > baseline.
         let created_path = mnt_a.join("created.txt");
         fs::write(&created_path, b"hello new file\n").unwrap();
-        assert_eq!(
-            fs::read_to_string(&created_path).unwrap(),
-            "hello new file\n"
-        );
+        assert_eq!(fs::read_to_string(&created_path).unwrap(), "hello new file\n");
         assert!(fs::metadata(&created_path).unwrap().mtime() > baseline);
 
         // Modifying a lower file promotes to upper with mtime > baseline.
         fs::write(mnt_a.join("README.md"), b"modified in line-a\n").unwrap();
-        assert_eq!(
-            fs::read_to_string(mnt_a.join("README.md")).unwrap(),
-            "modified in line-a\n"
-        );
+        assert_eq!(fs::read_to_string(mnt_a.join("README.md")).unwrap(), "modified in line-a\n");
         assert!(fs::metadata(mnt_a.join("README.md")).unwrap().mtime() > baseline);
 
         // R5: the kernel sees a real ctime. A same-size overwrite with its old mtime put back, and
         // a rename (which returns no attributes), both move it forward.
-        let ctime = |p: &Path| { let m = fs::metadata(p).unwrap(); (m.ctime(), m.ctime_nsec(), m.mtime(), m.mtime_nsec(), m.len()) };
+        let ctime = |p: &Path| {
+            let m = fs::metadata(p).unwrap();
+            (m.ctime(), m.ctime_nsec(), m.mtime(), m.mtime_nsec(), m.len())
+        };
         let readme = mnt_a.join("README.md");
         let before = ctime(&readme);
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1713,7 +1689,10 @@ mod tests {
         assert!((after.0, after.1) > (before.0, before.1), "a backdated same-size overwrite must advance ctime");
         std::thread::sleep(std::time::Duration::from_millis(5));
         fs::rename(&readme, mnt_a.join("README.moved")).unwrap();
-        assert!((ctime(&mnt_a.join("README.moved")).0, ctime(&mnt_a.join("README.moved")).1) > (after.0, after.1), "rename must advance ctime");
+        assert!(
+            (ctime(&mnt_a.join("README.moved")).0, ctime(&mnt_a.join("README.moved")).1) > (after.0, after.1),
+            "rename must advance ctime"
+        );
         fs::rename(mnt_a.join("README.moved"), &readme).unwrap();
 
         // Truncating a file (including clearing suid/sgid on size change!)
@@ -1726,11 +1705,7 @@ mod tests {
             f.set_len(4).unwrap();
         }
         assert_eq!(fs::read(&suid_path).unwrap(), b"0123");
-        assert_eq!(
-            fs::metadata(&suid_path).unwrap().mode() & 0o4000,
-            0,
-            "S_ISUID must be cleared on truncate"
-        );
+        assert_eq!(fs::metadata(&suid_path).unwrap().mode() & 0o4000, 0, "S_ISUID must be cleared on truncate");
 
         // Unmodified sibling still has mtime <= baseline.
         assert!(fs::metadata(mnt_a.join(".env.secret")).unwrap().mtime() <= baseline);
@@ -1774,7 +1749,10 @@ mod tests {
         let dir = tmp_dir("partial");
         let hub = FuseHub::default();
         let pool = ObjectPool::open(dir.join("objects")).unwrap();
-        let vfs = Arc::new(LineVfs::open(LineConfig::new("x", dir.join("state"), pool, hub.tree_cache().clone(), vec![], 1_700_000_000)).unwrap());
+        let vfs = Arc::new(
+            LineVfs::open(LineConfig::new("x", dir.join("state"), pool, hub.tree_cache().clone(), vec![], 1_700_000_000))
+                .unwrap(),
+        );
         let mnt = dir.join("mnt");
         hub.mount_line("x", vfs.clone(), FuseMountConfig::new(&mnt)).unwrap();
         let f = mnt.join("f");
@@ -1794,7 +1772,13 @@ mod tests {
                     let (mut same, mut other) = ([0; 4], [0; 4]);
                     let same_ok = rw.read_exact_at(&mut same, at).is_ok() && same == *b"FFdd";
                     let other_ok = ro.read_exact_at(&mut other, at).is_ok() && other == *b"FFdd";
-                    libc::_exit(if !same_ok { 201 } else if !other_ok { 202 } else { wrote });
+                    libc::_exit(if !same_ok {
+                        201
+                    } else if !other_ok {
+                        202
+                    } else {
+                        wrote
+                    });
                 }
                 libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
                 let mut old: libc::rlimit = std::mem::zeroed();
@@ -1823,7 +1807,9 @@ mod tests {
         };
         let unmap = |m: &mut [u8]| unsafe { assert_eq!(libc::munmap(m.as_mut_ptr().cast(), m.len()), 0) };
         let served = vfs.read(ino, 0, 4096).unwrap();
-        for (file, flags) in [(&ro, libc::MAP_SHARED), (&ro, libc::MAP_PRIVATE), (&rw, libc::MAP_SHARED), (&rw, libc::MAP_PRIVATE)] {
+        for (file, flags) in
+            [(&ro, libc::MAP_SHARED), (&ro, libc::MAP_PRIVATE), (&rw, libc::MAP_SHARED), (&rw, libc::MAP_PRIVATE)]
+        {
             let m = map(file, libc::PROT_READ, flags);
             assert_eq!(&m[..], &served[..]);
             unmap(m);
@@ -1888,7 +1874,19 @@ mod tests {
             let dir = tmp_dir("shrink");
             let hub = FuseHub::default();
             let pool = ObjectPool::open(dir.join("objects")).unwrap();
-            let open = || Arc::new(LineVfs::open(LineConfig::new("x", dir.join("state"), pool.clone(), hub.tree_cache().clone(), vec![], 1_700_000_000)).unwrap());
+            let open = || {
+                Arc::new(
+                    LineVfs::open(LineConfig::new(
+                        "x",
+                        dir.join("state"),
+                        pool.clone(),
+                        hub.tree_cache().clone(),
+                        vec![],
+                        1_700_000_000,
+                    ))
+                    .unwrap(),
+                )
+            };
             let vfs = open();
             let mnt = dir.join("mnt");
             hub.mount_line("x", vfs.clone(), FuseMountConfig::new(&mnt)).unwrap();
@@ -1896,7 +1894,11 @@ mod tests {
             fs::write(&f, b"abcd").unwrap();
             let (rw, ro) = (OpenOptions::new().read(true).write(true).open(&f).unwrap(), fs::File::open(&f).unwrap());
             let ino = ro.metadata().unwrap().ino();
-            let read = |h: &fs::File| { let mut b = [0; 4]; let n = h.read_at(&mut b, 0).unwrap(); b[..n].to_vec() };
+            let read = |h: &fs::File| {
+                let mut b = [0; 4];
+                let n = h.read_at(&mut b, 0).unwrap();
+                b[..n].to_vec()
+            };
             assert_eq!(read(&ro), b"abcd"); // the kernel caches the pages
             let backing = fs::canonicalize(vfs.upper_file_for_ino(ino).unwrap().0).unwrap();
             *FAIL_TRUNCATE.lock().unwrap() = Some(backing.clone());
@@ -1904,7 +1906,11 @@ mod tests {
             assert!(FAIL_TRUNCATE.lock().unwrap().is_none(), "the host failed the cut");
             assert_eq!(fs::read(&backing).unwrap(), b"abcd");
             let kept = b"abcd"[..size as usize].to_vec();
-            assert_eq!((read(&ro), read(&rw), vfs.read(ino, 0, 4).unwrap()), (kept.clone(), kept.clone(), kept.clone()), "size {size}");
+            assert_eq!(
+                (read(&ro), read(&rw), vfs.read(ino, 0, 4).unwrap()),
+                (kept.clone(), kept.clone(), kept.clone()),
+                "size {size}"
+            );
             assert_eq!(ro.metadata().unwrap().len(), size);
             drop((rw, ro));
             hub.unmount_line("x").unwrap();
@@ -1943,24 +1949,13 @@ mod tests {
         // Populate 150 lower Git files inside `bulk/`, then create 150 more upper files
         // through the live FUSE mount -> 300 total files to `rm -rf`!
         let blob_oid = pool.put_git_object(GitObjKind::Blob, b"payload").unwrap();
-        let bulk_entries: Vec<GitTreeEntry> = (0..150)
-            .map(|i| GitTreeEntry {
-                mode: 0o100644,
-                name: format!("f_{i:04}.txt"),
-                oid: blob_oid,
-            })
-            .collect();
-        let bulk_oid = pool
-            .put_git_object(GitObjKind::Tree, &encode_git_tree(&bulk_entries))
-            .unwrap();
+        let bulk_entries: Vec<GitTreeEntry> =
+            (0..150).map(|i| GitTreeEntry { mode: 0o100644, name: format!("f_{i:04}.txt"), oid: blob_oid }).collect();
+        let bulk_oid = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&bulk_entries)).unwrap();
         let root_oid = pool
             .put_git_object(
                 GitObjKind::Tree,
-                &encode_git_tree(&[GitTreeEntry {
-                    mode: 0o040000,
-                    name: "bulk".into(),
-                    oid: bulk_oid,
-                }]),
+                &encode_git_tree(&[GitTreeEntry { mode: 0o040000, name: "bulk".into(), oid: bulk_oid }]),
             )
             .unwrap();
 
@@ -1978,8 +1973,7 @@ mod tests {
         );
 
         let mnt = dir.join("mnt");
-        hub.mount_line("rmrf-line", vfs, FuseMountConfig::new(&mnt))
-            .unwrap();
+        hub.mount_line("rmrf-line", vfs, FuseMountConfig::new(&mnt)).unwrap();
 
         let bulk_dir = mnt.join("bulk");
         for i in 150..300 {
@@ -1996,21 +1990,12 @@ mod tests {
 
         // Real recursive `rm -rf` through the live kernel FUSE mount!
         fs::remove_dir_all(&bulk_dir).unwrap();
-        assert!(
-            !bulk_dir.exists(),
-            "bulk directory must be completely removed"
-        );
+        assert!(!bulk_dir.exists(), "bulk directory must be completely removed");
 
         // Open-unlinked file survival test through live FUSE mount before unmount.
         let ephemeral = mnt.join("open_unlinked.dat");
         {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .read(true)
-                .write(true)
-                .open(&ephemeral)
-                .unwrap();
+            let mut f = OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&ephemeral).unwrap();
             f.write_all(b"still-alive-after-unlink").unwrap();
             fs::remove_file(&ephemeral).unwrap();
             assert!(!ephemeral.exists());
@@ -2037,17 +2022,11 @@ mod tests {
         let dir = tmp_dir("live-inval");
         let pool = ObjectPool::open(dir.join("objects")).unwrap();
         let main_v1 = build_sample_git_main(&pool);
-        let v2_readme = pool
-            .put_git_object(GitObjKind::Blob, b"switched base v2 readme\n")
-            .unwrap();
+        let v2_readme = pool.put_git_object(GitObjKind::Blob, b"switched base v2 readme\n").unwrap();
         let main_v2 = pool
             .put_git_object(
                 GitObjKind::Tree,
-                &encode_git_tree(&[GitTreeEntry {
-                    mode: 0o100644,
-                    name: "README.md".into(),
-                    oid: v2_readme,
-                }]),
+                &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "README.md".into(), oid: v2_readme }]),
             )
             .unwrap();
 
@@ -2072,26 +2051,17 @@ mod tests {
 
         let readme = mnt.join("README.md");
         // 1. Read lower file -> populates kernel dcache & page cache.
-        assert_eq!(
-            fs::read_to_string(&readme).unwrap(),
-            "hello from canonical main\n"
-        );
+        assert_eq!(fs::read_to_string(&readme).unwrap(), "hello from canonical main\n");
         // 2. Edit file and read back -> kernel page cache holds checkpointed contents.
         fs::write(&readme, b"checkpointed contents v1\n").unwrap();
-        assert_eq!(
-            fs::read_to_string(&readme).unwrap(),
-            "checkpointed contents v1\n"
-        );
+        assert_eq!(fs::read_to_string(&readme).unwrap(), "checkpointed contents v1\n");
 
         // 3. Checkpoint!
         let cp0 = hub.get_line("inval-line").unwrap().checkpoint("before-overwrite").unwrap();
 
         // 4. Overwrite, read (polluting kernel page cache), then unlink + create junk.
         fs::write(&readme, b"CORRUPTED AFTER CHECKPOINT\n").unwrap();
-        assert_eq!(
-            fs::read_to_string(&readme).unwrap(),
-            "CORRUPTED AFTER CHECKPOINT\n"
-        );
+        assert_eq!(fs::read_to_string(&readme).unwrap(), "CORRUPTED AFTER CHECKPOINT\n");
         fs::remove_file(&readme).unwrap();
         assert!(!readme.exists());
         let junk = mnt.join("junk.tmp");
@@ -2103,27 +2073,15 @@ mod tests {
         assert!(invalidated >= 1);
 
         // 6. Immediately read through POSIX fs::read_to_string: ZERO stale kernel cache!
-        assert_eq!(
-            fs::read_to_string(&readme).unwrap(),
-            "checkpointed contents v1\n"
-        );
+        assert_eq!(fs::read_to_string(&readme).unwrap(), "checkpointed contents v1\n");
         assert!(!junk.exists());
 
         // 7. Also verify switch_base_line immediately invalidates kernel cache!
         let sb_invalidated = hub
-            .switch_base_line(
-                "inval-line",
-                vec![LayerSpec::git("main", main_v2, 1_700_000_200)],
-                Some(1_700_000_200),
-                true,
-                &[],
-            )
+            .switch_base_line("inval-line", vec![LayerSpec::git("main", main_v2, 1_700_000_200)], Some(1_700_000_200), true, &[])
             .unwrap();
         assert!(sb_invalidated >= 1);
-        assert_eq!(
-            fs::read_to_string(&readme).unwrap(),
-            "switched base v2 readme\n"
-        );
+        assert_eq!(fs::read_to_string(&readme).unwrap(), "switched base v2 readme\n");
 
         hub.unmount_line("inval-line").unwrap();
         assert!(hub.list_mounted().is_empty());
@@ -2164,14 +2122,10 @@ mod tests {
         );
 
         let mnt = dir.join("mnt");
-        hub.mount_line("policy-line", vfs, FuseMountConfig::new(&mnt))
-            .unwrap();
+        hub.mount_line("policy-line", vfs, FuseMountConfig::new(&mnt)).unwrap();
 
         // Reads outside allow_write still succeed cleanly.
-        assert_eq!(
-            fs::read_to_string(mnt.join("README.md")).unwrap(),
-            "hello from canonical main\n"
-        );
+        assert_eq!(fs::read_to_string(mnt.join("README.md")).unwrap(), "hello from canonical main\n");
 
         // Creating or modifying files outside allow_write MUST return EROFS!
         let err = fs::write(mnt.join("blocked.txt"), b"nope").unwrap_err();
@@ -2192,10 +2146,7 @@ mod tests {
         // Writing inside `crates/foo/**` succeeds!
         let allowed_file = mnt.join("crates/foo/lib.rs");
         fs::write(&allowed_file, b"pub fn allowed() {}\n").unwrap();
-        assert_eq!(
-            fs::read_to_string(&allowed_file).unwrap(),
-            "pub fn allowed() {}\n"
-        );
+        assert_eq!(fs::read_to_string(&allowed_file).unwrap(), "pub fn allowed() {}\n");
 
         // Denied file inside `crates/foo/**` fails with EROFS.
         let err = fs::write(mnt.join("crates/foo/secret.key"), b"nope").unwrap_err();
@@ -2206,10 +2157,7 @@ mod tests {
         assert_eq!(err.raw_os_error(), Some(libc::EROFS));
         let renamed = mnt.join("crates/foo/mod.rs");
         fs::rename(&allowed_file, &renamed).unwrap();
-        assert_eq!(
-            fs::read_to_string(&renamed).unwrap(),
-            "pub fn allowed() {}\n"
-        );
+        assert_eq!(fs::read_to_string(&renamed).unwrap(), "pub fn allowed() {}\n");
 
         hub.unmount_line("policy-line").unwrap();
         assert!(hub.list_mounted().is_empty());
@@ -2240,19 +2188,12 @@ mod tests {
         hub.mount_line("busy-line", vfs.clone(), FuseMountConfig::new(&mnt)).unwrap();
 
         // Hold CWD inside the live mount via a child process (simulating `dev land` / shell).
-        let mut holder = Command::new("sleep")
-            .arg("30")
-            .current_dir(&mnt)
-            .spawn()
-            .unwrap();
+        let mut holder = Command::new("sleep").arg("30").current_dir(&mnt).spawn().unwrap();
 
         // Capture token, then mutate concurrently: checked unmount must return Stale and keep mount live.
         let (stale_tok, _) = hub.fsmonitor_query_v2("busy-line", "0").unwrap();
         fs::write(mnt.join("concurrent.txt"), b"must-not-lose\n").unwrap();
-        assert_eq!(
-            hub.unmount_line_checked("busy-line", Some(&stale_tok)).unwrap(),
-            crate::UnmountStatus::Stale
-        );
+        assert_eq!(hub.unmount_line_checked("busy-line", Some(&stale_tok)).unwrap(), crate::UnmountStatus::Stale);
         assert_eq!(hub.list_mounted(), vec!["busy-line".to_string()]);
         assert_eq!(fs::read_to_string(mnt.join("concurrent.txt")).unwrap(), "must-not-lose\n");
 
@@ -2266,10 +2207,7 @@ mod tests {
         );
         assert!(t0.elapsed() < Duration::from_secs(2), "busy detach took {:?}", t0.elapsed());
         assert!(hub.list_mounted().is_empty());
-        assert_eq!(
-            family_state(&mountinfo::read().unwrap(), mount_dev, "busy-line"),
-            MountOwnership::Detached
-        );
+        assert_eq!(family_state(&mountinfo::read().unwrap(), mount_dev, "busy-line"), MountOwnership::Detached);
         assert!(matches!(vfs.lookup(ROOT_INO, "README.md"), Err(VfsError::Stale)));
 
         // Mount a replacement under the same name, then drop the old `Arc<LineVfs>`: the
@@ -2373,12 +2311,9 @@ mod tests {
 
         // Non-blocking stderr drain must not hang when a grandchild inherits stderr.
         let t1 = std::time::Instant::now();
-        let err2 = run_cmd_bounded(
-            "sh",
-            &[OsStr::new("-c"), OsStr::new("(sleep 5) & echo boom >&2; exit 1")],
-            Duration::from_secs(2),
-        )
-        .unwrap_err();
+        let err2 =
+            run_cmd_bounded("sh", &[OsStr::new("-c"), OsStr::new("(sleep 5) & echo boom >&2; exit 1")], Duration::from_secs(2))
+                .unwrap_err();
         assert!(err2.contains("boom"), "{err2}");
         assert!(t1.elapsed() < Duration::from_secs(1), "stderr drain hung: {:?}", t1.elapsed());
     }

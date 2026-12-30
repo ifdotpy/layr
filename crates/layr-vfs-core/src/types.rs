@@ -197,11 +197,7 @@ pub enum LayerSource {
     /// Unencrypted Layr `Tree` stored in `ObjectPool::blobs/`.
     LayrTree { root_tree: ObjectId },
     /// AEAD-encrypted private Layr `Tree` stored in `ObjectPool::blobs/`.
-    EncryptedTree {
-        root_tree: ObjectId,
-        layer_name: String,
-        key: LayerKey,
-    },
+    EncryptedTree { root_tree: ObjectId, layer_name: String, key: LayerKey },
 }
 
 /// One layer in a line's stacked lower layers (ordered lowest to highest priority).
@@ -213,32 +209,16 @@ pub struct LayerSpec {
 
 impl LayerSpec {
     pub fn git(name: impl Into<String>, root_tree: GitOid, default_mtime: i64) -> Self {
-        Self {
-            name: name.into(),
-            source: LayerSource::GitTree {
-                root_tree,
-                default_mtime,
-            },
-        }
+        Self { name: name.into(), source: LayerSource::GitTree { root_tree, default_mtime } }
     }
 
     pub fn layr(name: impl Into<String>, root_tree: ObjectId) -> Self {
-        Self {
-            name: name.into(),
-            source: LayerSource::LayrTree { root_tree },
-        }
+        Self { name: name.into(), source: LayerSource::LayrTree { root_tree } }
     }
 
     pub fn encrypted(name: impl Into<String>, root_tree: ObjectId, key: LayerKey) -> Self {
         let name = name.into();
-        Self {
-            source: LayerSource::EncryptedTree {
-                root_tree,
-                layer_name: name.clone(),
-                key,
-            },
-            name,
-        }
+        Self { source: LayerSource::EncryptedTree { root_tree, layer_name: name.clone(), key }, name }
     }
 }
 
@@ -331,7 +311,10 @@ impl CompiledWritePolicy {
         let norm = normalize_policy_path(rel_path);
         let matches_dir = |set: &GlobSet| set.is_match(norm) || (!norm.is_empty() && set.is_match(format!("{norm}/")));
         !self.deny_set.as_ref().is_some_and(matches_dir)
-            && self.allow_set.as_ref().is_none_or(|allow| matches_dir(allow) || is_intermediate_dir_for_any(norm, &self.allow_segments))
+            && self
+                .allow_set
+                .as_ref()
+                .is_none_or(|allow| matches_dir(allow) || is_intermediate_dir_for_any(norm, &self.allow_segments))
     }
 }
 
@@ -391,10 +374,7 @@ fn segment_matches(pattern_seg: &str, dir_seg: &str) -> bool {
     if pattern_seg == dir_seg {
         return true;
     }
-    GlobBuilder::new(pattern_seg)
-        .literal_separator(true)
-        .build()
-        .is_ok_and(|g| g.compile_matcher().is_match(dir_seg))
+    GlobBuilder::new(pattern_seg).literal_separator(true).build().is_ok_and(|g| g.compile_matcher().is_match(dir_seg))
 }
 
 /// Current process effective UID/GID (never spoofed from `.git/index`).

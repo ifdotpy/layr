@@ -64,7 +64,9 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
 // Without a stable file identity, with_conn opens a fresh connection rather
 // than risking reads against a replaced project database.
 #[cfg(not(unix))]
-fn file_identity(_: &Path) -> Option<(u64, u64)> { None }
+fn file_identity(_: &Path) -> Option<(u64, u64)> {
+    None
+}
 
 pub const CACHE_FORMAT_TREE: &str = "tree";
 pub const CACHE_FORMAT_EROFS: &str = "erofs";
@@ -117,10 +119,10 @@ impl WarmCacheAttach {
                 "SELECT toolchain, created_at, last_used_at FROM cache_entries
                  WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain IN (?5, ?6)",
             )?;
-            let rows = stmt.query_map(
-                rusqlite::params![commit, self.cache_name, self.os, self.arch, self.toolchain, sibling],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
+            let rows = stmt
+                .query_map(rusqlite::params![commit, self.cache_name, self.os, self.arch, self.toolchain, sibling], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
             rows.collect::<rusqlite::Result<_>>()?
         };
         let mut max_used = used;
@@ -342,8 +344,16 @@ pub const ATTACHMENT_SELECT_COLS: &str =
     "id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at";
 
 pub fn insert_attachment_ignore_tx(
-    tx: &Transaction<'_>, id: &str, target_kind: &str, target_id: &str, kind: &str,
-    author_peer: &str, signature: &str, payload_json: &str, blobs_json: &str, created_at: i64,
+    tx: &Transaction<'_>,
+    id: &str,
+    target_kind: &str,
+    target_id: &str,
+    kind: &str,
+    author_peer: &str,
+    signature: &str,
+    payload_json: &str,
+    blobs_json: &str,
+    created_at: i64,
 ) -> Result<usize> {
     Ok(tx.execute(
         "INSERT OR IGNORE INTO attachments(id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -373,7 +383,9 @@ END;
 pub struct LegacySchemaError(String);
 
 impl std::fmt::Display for LegacySchemaError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 impl std::error::Error for LegacySchemaError {}
 
@@ -408,7 +420,8 @@ impl ProjectDb {
         LegacySchemaError(format!(
             "database {} uses legacy schema version {ver} (< {CURRENT_SCHEMA_VERSION}){tail}",
             path.display(),
-        )).into()
+        ))
+        .into()
     }
 
     /// Inspect `PRAGMA user_version` without opening read-write or creating/checkpointing WAL sidecars.
@@ -432,7 +445,9 @@ impl ProjectDb {
             match Connection::open_with_flags(path, flags) {
                 Ok(c) => c,
                 Err(e) => {
-                    if let Some(c) = Self::probe_connection(path, false, false) { return Ok(c); }
+                    if let Some(c) = Self::probe_connection(path, false, false) {
+                        return Ok(c);
+                    }
                     return Err(e).with_context(|| format!("open sqlite read-only {}", path.display()));
                 }
             }
@@ -478,7 +493,9 @@ impl ProjectDb {
             Ok(m) if m.is_file() && m.len() < 16 => return Err(Some(false)),
             Ok(m) if m.is_file() => {}
             Ok(_) => return Err(Some(false)),
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Err(Some(false)),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                return Err(Some(false));
+            }
             Err(_) => return Err(None),
         }
         let inspect = |conn: &Connection| {
@@ -509,7 +526,9 @@ impl ProjectDb {
             Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::NotADatabase) => {
                 // Distinguish plain non-SQLite files (`Some(false)`) from a corrupted SQLite header (`None`).
                 drop(conn);
-                let Ok(mut f) = std::fs::File::open(path) else { return Err(None); };
+                let Ok(mut f) = std::fs::File::open(path) else {
+                    return Err(None);
+                };
                 let mut hdr = [0u8; 16];
                 match f.read_exact(&mut hdr) {
                     Ok(()) if &hdr == b"SQLite format 3\0" => Err(None),
@@ -562,24 +581,31 @@ impl ProjectDb {
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
         use rusqlite::config::DbConfig;
         let path = path.as_ref().to_path_buf();
-        if let Ok(m) = std::fs::metadata(&path) && m.len() > 0 && m.len() < 512 {
+        if let Ok(m) = std::fs::metadata(&path)
+            && m.len() > 0
+            && m.len() < 512
+        {
             anyhow::bail!("corrupt or truncated sqlite database {}", path.display());
         }
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let before = file_identity(&path);
-        let mut conn = Connection::open_with_flags(&path, flags)
-            .with_context(|| format!("open existing sqlite {}", path.display()))?;
+        let mut conn =
+            Connection::open_with_flags(&path, flags).with_context(|| format!("open existing sqlite {}", path.display()))?;
         let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
         let file = before.filter(|b| file_identity(&path) == Some(*b)); // no replace raced the open
         configure_conn(&mut conn, BUSY_TIMEOUT, true)?;
-        let ver: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))
+        let ver: i32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
             .with_context(|| format!("read schema version of {}", path.display()))?;
         let db = Self::with_path(path.clone());
         if ver < CURRENT_SCHEMA_VERSION {
-            let has_tables: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%')",
-                [], |r| r.get(0),
-            ).with_context(|| format!("read schema tables of {}", path.display()))?;
+            let has_tables: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%')",
+                    [],
+                    |r| r.get(0),
+                )
+                .with_context(|| format!("read schema tables of {}", path.display()))?;
             if ver > 0 || has_tables {
                 let has_wal = wal_path_for(&path).symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
                 if !has_wal {
@@ -648,8 +674,14 @@ impl ProjectDb {
     pub fn skip_for_sweep(&self, what: &str) -> bool {
         match self.schema_is_newer_than_binary() {
             Ok(false) => false,
-            Ok(true) => { eprintln!("warning: {what} skipped {}: written by a newer Layr", self.path.display()); true }
-            Err(e) => { eprintln!("warning: {what} skipped {}: schema version unreadable: {e:#}", self.path.display()); true }
+            Ok(true) => {
+                eprintln!("warning: {what} skipped {}: written by a newer Layr", self.path.display());
+                true
+            }
+            Err(e) => {
+                eprintln!("warning: {what} skipped {}: schema version unreadable: {e:#}", self.path.display());
+                true
+            }
         }
     }
 
@@ -658,8 +690,11 @@ impl ProjectDb {
     }
 
     pub fn prune_cache_entries_keep(&self, keep_entries: usize) -> Result<usize> {
-        if keep_entries == 0 { return Ok(0); }
-        let sql = format!("DELETE FROM cache_entries WHERE rowid IN (SELECT rowid FROM ({CACHE_BUCKET_RANK_FROM}) WHERE rn > ?1)");
+        if keep_entries == 0 {
+            return Ok(0);
+        }
+        let sql =
+            format!("DELETE FROM cache_entries WHERE rowid IN (SELECT rowid FROM ({CACHE_BUCKET_RANK_FROM}) WHERE rn > ?1)");
         self.write(|tx| Ok(tx.execute(&sql, rusqlite::params![keep_entries as i64])?))
     }
 
@@ -681,20 +716,34 @@ impl ProjectDb {
         // O(1) read fast path: skip full-table scans on every store, and never touch newer schemas.
         let fast: Option<(i32, Option<u64>)> = self.read(|c| {
             let ver: i32 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            if ver > CURRENT_SCHEMA_VERSION { return Ok(Some((ver, None))); }
-            let total = c.query_row("SELECT total_bytes FROM action_cache_meta WHERE id = 1", [], |r| r.get::<_, i64>(0))
-                .ok().map(|v| v.max(0) as u64);
+            if ver > CURRENT_SCHEMA_VERSION {
+                return Ok(Some((ver, None)));
+            }
+            let total = c
+                .query_row("SELECT total_bytes FROM action_cache_meta WHERE id = 1", [], |r| r.get::<_, i64>(0))
+                .ok()
+                .map(|v| v.max(0) as u64);
             Ok(Some((ver, total)))
         })?;
         if let Some((ver, total_opt)) = fast {
-            if ver > CURRENT_SCHEMA_VERSION { return Ok(0); }
-            if let Some(total_now) = total_opt && total_now <= trigger_bytes { return Ok(0); }
+            if ver > CURRENT_SCHEMA_VERSION {
+                return Ok(0);
+            }
+            if let Some(total_now) = total_opt
+                && total_now <= trigger_bytes
+            {
+                return Ok(0);
+            }
         }
         self.write(|tx| {
             let ver: i32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            if ver > CURRENT_SCHEMA_VERSION { return Ok(0); }
+            if ver > CURRENT_SCHEMA_VERSION {
+                return Ok(0);
+            }
             let mut total = Self::ensure_action_cache_accounting_tx(tx)?;
-            if total <= trigger_bytes { return Ok(0); }
+            if total <= trigger_bytes {
+                return Ok(0);
+            }
             let mut deleted = 0usize;
             let mut cursor: (i64, i64, i64) = (i64::MIN, i64::MIN, i64::MIN);
             let mut select_stmt = tx.prepare(
@@ -707,12 +756,19 @@ impl ProjectDb {
                 let batch: Vec<(String, u64, i64, i64, i64)> = select_stmt
                     .query_map(rusqlite::params![cursor.0, cursor.1, cursor.2], |r| {
                         Ok((r.get(0)?, r.get::<_, i64>(1)?.max(0) as u64, r.get(2)?, r.get(3)?, r.get(4)?))
-                    })?.collect::<std::result::Result<_, _>>()?;
-                if batch.is_empty() { break; }
+                    })?
+                    .collect::<std::result::Result<_, _>>()?;
+                if batch.is_empty() {
+                    break;
+                }
                 for (key, bytes, lu, ca, rid) in batch {
                     cursor = (lu, ca, rid);
-                    if total <= target_bytes { break; }
-                    if keep.contains(&key.as_str()) { continue; }
+                    if total <= target_bytes {
+                        break;
+                    }
+                    if keep.contains(&key.as_str()) {
+                        continue;
+                    }
                     deleted += del_stmt.execute(rusqlite::params![key])?;
                     total = total.saturating_sub(bytes);
                 }
@@ -722,9 +778,13 @@ impl ProjectDb {
     }
 
     pub fn prune_oldest_cache_entry_keeping_one(&self) -> Result<bool> {
-        let sql = format!("SELECT rowid FROM ({CACHE_BUCKET_RANK_FROM}) WHERE rn > 1 ORDER BY last_used_at ASC, created_at ASC, rowid ASC LIMIT 1");
+        let sql = format!(
+            "SELECT rowid FROM ({CACHE_BUCKET_RANK_FROM}) WHERE rn > 1 ORDER BY last_used_at ASC, created_at ASC, rowid ASC LIMIT 1"
+        );
         self.write(|tx| {
-            let Some(rowid): Option<i64> = tx.query_row(&sql, [], |r| r.get(0)).ok() else { return Ok(false); };
+            let Some(rowid): Option<i64> = tx.query_row(&sql, [], |r| r.get(0)).ok() else {
+                return Ok(false);
+            };
             Ok(tx.execute("DELETE FROM cache_entries WHERE rowid = ?1", rusqlite::params![rowid])? > 0)
         })
     }
@@ -762,8 +822,7 @@ impl ProjectDb {
     }
 
     pub fn connect(&self) -> Result<Connection> {
-        let mut conn = Connection::open(&self.path)
-            .with_context(|| format!("open sqlite {}", self.path.display()))?;
+        let mut conn = Connection::open(&self.path).with_context(|| format!("open sqlite {}", self.path.display()))?;
         configure_conn(&mut conn, BUSY_TIMEOUT, true)?;
         Ok(conn)
     }
@@ -771,7 +830,8 @@ impl ProjectDb {
     fn init_schema(&self) -> Result<()> {
         *self.shared.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let conn = self.connect()?;
-        let mode: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
+        let mode: String = conn
+            .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
             .with_context(|| format!("enable WAL journal_mode on {}", self.path.display()))?;
         if !mode.eq_ignore_ascii_case("wal") {
             anyhow::bail!("failed to enable SQLite WAL journal_mode on {} (got '{mode}')", self.path.display());
@@ -781,10 +841,13 @@ impl ProjectDb {
         // one IMMEDIATE write transaction so concurrent first opens never race.
         self.write(|tx| {
             let ver: i32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            if ver >= CURRENT_SCHEMA_VERSION { return Ok(()); }
+            if ver >= CURRENT_SCHEMA_VERSION {
+                return Ok(());
+            }
             let has_tables: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%')",
-                [], |r| r.get(0),
+                [],
+                |r| r.get(0),
             )?;
             if ver > 0 || has_tables {
                 return Err(Self::legacy_schema_err(&self.path, ver));
@@ -849,7 +912,8 @@ impl ProjectDb {
                 return Err(rusqlite::Error::SqliteFailure(
                     rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
                     Some("attempt to write a readonly database".into()),
-                ).into());
+                )
+                .into());
             }
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute("DELETE FROM action_cache WHERE 0", [])?;
@@ -897,7 +961,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("layr-db-newer-{}", rand::random::<u64>()));
         let db = ProjectDb::open(dir.join("meta.sqlite")).unwrap();
         let ver = |db: &ProjectDb| db.read(|c| Ok(c.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?)).unwrap();
-        db.write(|tx| { tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 1)?; Ok(()) }).unwrap();
+        db.write(|tx| {
+            tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 1)?;
+            Ok(())
+        })
+        .unwrap();
         db.init_schema().unwrap();
         assert_eq!(ver(&db), CURRENT_SCHEMA_VERSION + 1);
         let reopened = ProjectDb::open_existing(dir.join("meta.sqlite")).unwrap();
@@ -911,15 +979,35 @@ mod tests {
     fn read_snapshot_never_sees_half_of_a_row_move() {
         let dir = std::env::temp_dir().join(format!("layr-db-snapshot-{}", rand::random::<u64>()));
         let db = ProjectDb::open(dir.join("meta.sqlite")).unwrap();
-        db.write(|tx| { tx.execute_batch("CREATE TABLE a(n TEXT); CREATE TABLE b(n TEXT); INSERT INTO a VALUES('x');")?; Ok(()) }).unwrap();
-        let count = |c: &Connection, t: &str| -> Result<i64> { Ok(c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))?) };
-        let move_row = |from: &str, to: &str| db.write(|tx| {
-            tx.execute_batch(&format!("DELETE FROM {from}; INSERT INTO {to} VALUES('x');"))?;
+        db.write(|tx| {
+            tx.execute_batch("CREATE TABLE a(n TEXT); CREATE TABLE b(n TEXT); INSERT INTO a VALUES('x');")?;
             Ok(())
-        }).unwrap();
-        let seen = db.read_snapshot(|c| { let a = count(c, "a")?; move_row("a", "b"); Ok(a + count(c, "b")?) }).unwrap();
+        })
+        .unwrap();
+        let count =
+            |c: &Connection, t: &str| -> Result<i64> { Ok(c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))?) };
+        let move_row = |from: &str, to: &str| {
+            db.write(|tx| {
+                tx.execute_batch(&format!("DELETE FROM {from}; INSERT INTO {to} VALUES('x');"))?;
+                Ok(())
+            })
+            .unwrap()
+        };
+        let seen = db
+            .read_snapshot(|c| {
+                let a = count(c, "a")?;
+                move_row("a", "b");
+                Ok(a + count(c, "b")?)
+            })
+            .unwrap();
         assert_eq!(seen, 1, "the row must be seen exactly once");
-        let seen = db.read(|c| { let b = count(c, "b")?; move_row("b", "a"); Ok(b + count(c, "a")?) }).unwrap();
+        let seen = db
+            .read(|c| {
+                let b = count(c, "b")?;
+                move_row("b", "a");
+                Ok(b + count(c, "a")?)
+            })
+            .unwrap();
         assert_eq!(seen, 2, "control: two plain reads see the row twice");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -930,22 +1018,30 @@ mod tests {
         let db = ProjectDb::open(dir.join("meta.sqlite")).unwrap();
         let oid = |b: u8| layr_objects::ObjectId::hash_bytes(&[b]);
         let attach = |tc: &str, b: u8| WarmCacheAttach {
-            cache_name: "cargo".into(), os: "linux".into(), arch: "x86_64".into(),
-            toolchain: tc.into(), format: CACHE_FORMAT_TREE.into(), tree_id: oid(b), baseline_mtime: 100, bytes: 10,
+            cache_name: "cargo".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            toolchain: tc.into(),
+            format: CACHE_FORMAT_TREE.into(),
+            tree_id: oid(b),
+            baseline_mtime: 100,
+            bytes: 10,
         };
-        let rows = || -> Vec<(String, String, i64, i64)> {
-            db.query_vec(
+        let rows =
+            || -> Vec<(String, String, i64, i64)> {
+                db.query_vec(
                 "SELECT toolchain, tree_id, created_at, last_used_at FROM cache_entries WHERE commit_oid='c1' ORDER BY toolchain",
                 [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             ).unwrap()
-        };
+            };
         // 1. Newer raw (200), then older raw (100) ignored, then equal-second v3 (200) ignored.
         db.write(|tx| {
             attach("rust", 1).apply_synced_tx(tx, "c1", 200, 200)?;
             attach("rust", 2).apply_synced_tx(tx, "c1", 100, 250)?;
             attach("v3/rust", 3).apply_synced_tx(tx, "c1", 200, 200)?;
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(rows(), vec![("rust".into(), oid(1).to_hex(), 200, 250)]);
 
         // 2. Strictly newer v3 (300) replaces raw (200); older raw (100) is ignored (no duplicate).
@@ -953,7 +1049,8 @@ mod tests {
             attach("v3/rust", 4).apply_synced_tx(tx, "c1", 300, 300)?;
             attach("rust", 5).apply_synced_tx(tx, "c1", 100, 100)?;
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(rows(), vec![("v3/rust".into(), oid(4).to_hex(), 300, 300)]);
 
         // 3. Equal-second clean raw (300) beats v3 (300) and deletes sibling.
@@ -967,7 +1064,8 @@ mod tests {
             attach("v3/rust", 10).record_tx(tx, "c1", 300, 200)?; // pre-existing mixed-client duplicate alongside raw@300
             attach("v3/rust", 11).apply_synced_tx(tx, "c1", 150, 350)?;
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(rows(), vec![("rust".into(), oid(6).to_hex(), 300, 350)]);
         assert_eq!(db.prune_cache_entries_keep(2).unwrap(), 0);
 
@@ -976,10 +1074,12 @@ mod tests {
             attach("v3/rust", 7).apply_synced_tx(tx, "c2", 400, 400)?;
             attach("rust", 8).apply_synced_tx(tx, "c3", 500, 500)?;
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
         let evicted = db.prune_cache_entries_keep(2).unwrap();
         assert_eq!(evicted, 2);
-        let kept: Vec<String> = db.query_vec("SELECT commit_oid FROM cache_entries ORDER BY commit_oid", [], |r| r.get(0)).unwrap();
+        let kept: Vec<String> =
+            db.query_vec("SELECT commit_oid FROM cache_entries ORDER BY commit_oid", [], |r| r.get(0)).unwrap();
         assert_eq!(kept, vec!["c2", "c3"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -992,18 +1092,18 @@ mod tests {
             let path = dir.join("meta.sqlite");
             {
                 let conn = Connection::open(&path).unwrap();
-                conn.execute_batch(&format!(
-                    "CREATE TABLE layers(name TEXT PRIMARY KEY); PRAGMA user_version = {ver};"
-                )).unwrap();
+                conn.execute_batch(&format!("CREATE TABLE layers(name TEXT PRIMARY KEY); PRAGMA user_version = {ver};")).unwrap();
             }
             let err = if existing { ProjectDb::open_existing(&path) } else { ProjectDb::open(&path) }
                 .expect_err("pre-v23 schema must fail closed");
             let msg = format!("{err:#}");
             assert!(msg.contains("legacy schema version") && msg.contains("v2.23.x"), "{msg}");
             assert!(ProjectDb::is_legacy_schema_err(&err), "must be typed LegacySchemaError");
-            assert!(!dir.join("meta.sqlite-wal").exists() && !dir.join("meta.sqlite-shm").exists(), "clean legacy rejection must not create WAL/SHM sidecars");
-            let got: i32 = Connection::open(&path).unwrap()
-                .pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+            assert!(
+                !dir.join("meta.sqlite-wal").exists() && !dir.join("meta.sqlite-shm").exists(),
+                "clean legacy rejection must not create WAL/SHM sidecars"
+            );
+            let got: i32 = Connection::open(&path).unwrap().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
             assert_eq!(got, ver, "failed open must not mutate user_version");
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -1023,14 +1123,18 @@ mod tests {
         let wpath = wdir.join("meta.sqlite");
         {
             let c = Connection::open(&wpath).unwrap();
-            c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE layers(name TEXT PRIMARY KEY); PRAGMA user_version=22;").unwrap();
+            c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE layers(name TEXT PRIMARY KEY); PRAGMA user_version=22;")
+                .unwrap();
         }
         let w_before = std::fs::read(&wpath).unwrap();
         assert!(!wdir.join("meta.sqlite-wal").exists() && !wdir.join("meta.sqlite-shm").exists());
         assert!(ProjectDb::open(&wpath).is_err());
         assert!(ProjectDb::open_existing(&wpath).is_err());
         assert_eq!(std::fs::read(&wpath).unwrap(), w_before, "clean WAL v22 DB bytes changed");
-        assert!(!wdir.join("meta.sqlite-wal").exists() && !wdir.join("meta.sqlite-shm").exists(), "clean WAL v22 rejection left sidecars");
+        assert!(
+            !wdir.join("meta.sqlite-wal").exists() && !wdir.join("meta.sqlite-shm").exists(),
+            "clean WAL v22 rejection left sidecars"
+        );
         let _ = std::fs::remove_dir_all(&wdir);
         // Main-file v23 + uncheckpointed WAL downgrading to v22 must be rejected without checkpointing.
         let ddir = std::env::temp_dir().join(format!("layr-db-wal-downgrade-{}", rand::random::<u64>()));
@@ -1064,7 +1168,8 @@ mod tests {
                  CREATE TABLE layers(name TEXT PRIMARY KEY);
                  INSERT INTO layers(name) VALUES ('main');
                  PRAGMA user_version = 22;",
-            ).unwrap();
+            )
+            .unwrap();
             let _reader = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
             _reader.execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM layers;").unwrap();
             conn.execute("INSERT INTO layers(name) VALUES ('wal-only')", []).unwrap();
@@ -1091,8 +1196,10 @@ mod tests {
                  VALUES ('k1','a',100,1,1), ('k2','b',200,2,2), ('k3','c',300,3,3);",
             )?;
             Ok(())
-        }).unwrap();
-        let meta_total: i64 = db.read(|c| Ok(c.query_row("SELECT total_bytes FROM action_cache_meta WHERE id=1", [], |r| r.get(0))?)).unwrap();
+        })
+        .unwrap();
+        let meta_total: i64 =
+            db.read(|c| Ok(c.query_row("SELECT total_bytes FROM action_cache_meta WHERE id=1", [], |r| r.get(0))?)).unwrap();
         assert_eq!(meta_total, 600);
         // Newer schema must refuse automatic eviction completely.
         db.write(|tx| Ok(tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 100)?)).unwrap();
@@ -1100,7 +1207,8 @@ mod tests {
         // Restore current version and verify bounded LRU eviction updates action_cache_meta.
         db.write(|tx| Ok(tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?)).unwrap();
         assert_eq!(db.prune_action_cache_to_bytes_keeping(350, 350, &["k3"]).unwrap(), 2);
-        let after: i64 = db.read(|c| Ok(c.query_row("SELECT total_bytes FROM action_cache_meta WHERE id=1", [], |r| r.get(0))?)).unwrap();
+        let after: i64 =
+            db.read(|c| Ok(c.query_row("SELECT total_bytes FROM action_cache_meta WHERE id=1", [], |r| r.get(0))?)).unwrap();
         assert_eq!(after, 300);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1119,11 +1227,14 @@ mod tests {
             Ok(())
         }).unwrap();
         let summary = db.cache_entries_summary().unwrap();
-        assert_eq!(summary, vec![
-            ("pgdata-ext4".into(), "ext4".into(), "noop".into(), 1, 200),
-            ("target".into(), "tree".into(), "tc1".into(), 1, 300),
-            ("target-erofs".into(), "erofs".into(), "noop".into(), 1, 100),
-        ]);
+        assert_eq!(
+            summary,
+            vec![
+                ("pgdata-ext4".into(), "ext4".into(), "noop".into(), 1, 200),
+                ("target".into(), "tree".into(), "tc1".into(), 1, 300),
+                ("target-erofs".into(), "erofs".into(), "noop".into(), 1, 100),
+            ]
+        );
         assert_eq!(db.total_cache_bytes().unwrap(), 600);
         assert_eq!(db.prune_cache_entries(Some("pgdata-ext4")).unwrap(), 1);
         assert_eq!(db.total_cache_bytes().unwrap(), 400);
@@ -1142,9 +1253,12 @@ mod tests {
         let a = ProjectDb::open(&path).unwrap();
         let other = ProjectDb::open_existing(&path).unwrap();
         let pin = |db: &ProjectDb, glob: String| {
-            db.write(|tx| Ok(tx.execute("INSERT INTO layer_pins(layer, path_glob, pinned_at) VALUES('main', ?1, 0)", [glob])?)).unwrap();
+            db.write(|tx| Ok(tx.execute("INSERT INTO layer_pins(layer, path_glob, pinned_at) VALUES('main', ?1, 0)", [glob])?))
+                .unwrap();
         };
-        let count = |db: &ProjectDb| -> i64 { db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM layer_pins", [], |r| r.get(0))?)).unwrap() };
+        let count = |db: &ProjectDb| -> i64 {
+            db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM layer_pins", [], |r| r.get(0))?)).unwrap()
+        };
 
         // 1. A commit by another connection is visible to the next call.
         pin(&a, "a0".into());
@@ -1153,35 +1267,58 @@ mod tests {
         assert_eq!(count(&a), 2, "the shared connection served an old snapshot");
 
         // 2. Nested calls take a fresh connection instead of deadlocking on the shared one.
-        let nested = a.read(|c| {
-            let mut stmt = c.prepare("SELECT path_glob FROM layer_pins ORDER BY path_glob")?;
-            let mut rows = stmt.query([])?;
-            let _first = rows.next()?;
-            pin(&a, "a1".into());
-            Ok(count(&a))
-        }).unwrap();
+        let nested = a
+            .read(|c| {
+                let mut stmt = c.prepare("SELECT path_glob FROM layer_pins ORDER BY path_glob")?;
+                let mut rows = stmt.query([])?;
+                let _first = rows.next()?;
+                pin(&a, "a1".into());
+                Ok(count(&a))
+            })
+            .unwrap();
         assert_eq!(nested, 3);
 
         // 3. A transaction left open inside a call is never carried into the next call.
         a.read(|c| {
             c.execute_batch("BEGIN")?;
             Ok(c.query_row("SELECT COUNT(*) FROM layer_pins", [], |r| r.get::<_, i64>(0))?)
-        }).unwrap();
+        })
+        .unwrap();
         pin(&other, "b1".into());
         assert_eq!(count(&a), 4, "an open transaction leaked into the next call");
         pin(&a, "a2".into());
 
         // 4. Writers on clones of one handle and on other handles, with readers, never fail
         //    with "database is locked" and never lose a write.
-        let threads: Vec<_> = (0..8).map(|t| {
-            let db = if t % 2 == 0 { a.clone() } else { ProjectDb::open_existing(&path).unwrap() };
-            std::thread::spawn(move || for i in 0..40 {
-                db.write(|tx| Ok(tx.execute("INSERT INTO layer_pins(layer, path_glob, pinned_at) VALUES('main', ?1, 0)", [format!("t{t}-{i}")])?)).unwrap();
-                let seen: i64 = db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM layer_pins WHERE path_glob LIKE ?1", [format!("t{t}-%")], |r| r.get(0))?)).unwrap();
-                assert_eq!(seen, i + 1, "a thread did not see its own committed write");
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let db = if t % 2 == 0 { a.clone() } else { ProjectDb::open_existing(&path).unwrap() };
+                std::thread::spawn(move || {
+                    for i in 0..40 {
+                        db.write(|tx| {
+                            Ok(tx.execute(
+                                "INSERT INTO layer_pins(layer, path_glob, pinned_at) VALUES('main', ?1, 0)",
+                                [format!("t{t}-{i}")],
+                            )?)
+                        })
+                        .unwrap();
+                        let seen: i64 = db
+                            .read(|c| {
+                                Ok(c.query_row(
+                                    "SELECT COUNT(*) FROM layer_pins WHERE path_glob LIKE ?1",
+                                    [format!("t{t}-%")],
+                                    |r| r.get(0),
+                                )?)
+                            })
+                            .unwrap();
+                        assert_eq!(seen, i + 1, "a thread did not see its own committed write");
+                    }
+                })
             })
-        }).collect();
-        for t in threads { t.join().unwrap(); }
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
         assert_eq!(count(&a), 5 + 8 * 40);
 
         // 5. With shared connections still open and no reader pinning the WAL, a copy of the
@@ -1189,12 +1326,15 @@ mod tests {
         pin(&a, "after".into());
         let copy = dir.join("copy.sqlite");
         std::fs::copy(&path, &copy).unwrap();
-        let copied: i64 = Connection::open(&copy).unwrap().query_row("SELECT COUNT(*) FROM layer_pins", [], |r| r.get(0)).unwrap();
+        let copied: i64 =
+            Connection::open(&copy).unwrap().query_row("SELECT COUNT(*) FROM layer_pins", [], |r| r.get(0)).unwrap();
         assert_eq!(copied, 6 + 8 * 40, "committed writes stayed only in the WAL");
 
         // 6. A removed and recreated database is reopened, not read through the old file.
         drop(other);
-        for suffix in ["", "-wal", "-shm"] { let _ = std::fs::remove_file(dir.join(format!("meta.sqlite{suffix}"))); }
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(dir.join(format!("meta.sqlite{suffix}")));
+        }
         let fresh = ProjectDb::open(&path).unwrap();
         pin(&fresh, "new".into());
         assert_eq!(count(&a), 1, "the shared connection kept reading the removed file");
@@ -1210,9 +1350,12 @@ mod tests {
         let a = ProjectDb::open(&path).unwrap();
         let other = ProjectDb::open_existing(&path).unwrap();
         let pin = |db: &ProjectDb, glob: &str| {
-            db.write(|tx| Ok(tx.execute("INSERT INTO layer_pins(layer, path_glob, pinned_at) VALUES('main', ?1, 0)", [glob])?)).unwrap();
+            db.write(|tx| Ok(tx.execute("INSERT INTO layer_pins(layer, path_glob, pinned_at) VALUES('main', ?1, 0)", [glob])?))
+                .unwrap();
         };
-        let count = |db: &ProjectDb| -> i64 { db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM layer_pins", [], |r| r.get(0))?)).unwrap() };
+        let count = |db: &ProjectDb| -> i64 {
+            db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM layer_pins", [], |r| r.get(0))?)).unwrap()
+        };
         pin(&a, "a0");
         assert_eq!(count(&a), 1);
 
@@ -1230,7 +1373,9 @@ mod tests {
         assert_eq!(count(&a), 2, "the next call read through the panicked call's snapshot");
         // A connection-local TEMP table proves the following call reuses the same connection.
         a.read(|c| Ok(c.execute_batch("CREATE TEMP TABLE shared_marker(x)")?)).unwrap();
-        let reused: i64 = a.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM temp.sqlite_master WHERE name = 'shared_marker'", [], |r| r.get(0))?)).unwrap();
+        let reused: i64 = a
+            .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM temp.sqlite_master WHERE name = 'shared_marker'", [], |r| r.get(0))?))
+            .unwrap();
         assert_eq!(reused, 1, "the shared connection was not reused after a panic");
         drop((a, other));
         let _ = std::fs::remove_dir_all(&dir);

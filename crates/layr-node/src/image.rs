@@ -6,8 +6,8 @@
 //! `containerd.io/snapshot/layr.*` annotations so `layr-snapshotter` on EKS AL2023 mounts
 //! the rootfs via lazy-paged NBD+EROFS in `<50 ms` without downloading multi-GB tarballs.
 
-use crate::erofs::{build_erofs_tree_to_pool, DEFAULT_IMAGE_CHUNK_SIZE};
-use anyhow::{anyhow, bail, Context, Result};
+use crate::erofs::{DEFAULT_IMAGE_CHUNK_SIZE, build_erofs_tree_to_pool};
+use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use layr_core::now_unix;
 use layr_objects::ObjectPool;
@@ -58,11 +58,7 @@ pub struct ImageComposeReport {
 /// Compose `spec.layers` (directories or `.tar`/`.tar.gz` archives) into a single EROFS v1
 /// chunked CAS image, push chunks to `layr-peer`, and optionally publish a 2 KiB OCI v1.1
 /// manifest to ECR/OCI registry.
-pub fn compose_and_publish_image(
-    layr_home: &Path,
-    pool: &ObjectPool,
-    spec: &ImageComposeSpec,
-) -> Result<ImageComposeReport> {
+pub fn compose_and_publish_image(layr_home: &Path, pool: &ObjectPool, spec: &ImageComposeSpec) -> Result<ImageComposeReport> {
     let t0 = Instant::now();
     if spec.layers.is_empty() {
         bail!("at least one --layer directory or tar archive is required");
@@ -74,11 +70,7 @@ pub fn compose_and_publish_image(
         temp_stage = None;
         spec.layers[0].clone()
     } else {
-        let stage = std::env::temp_dir().join(format!(
-            "layr-img-compose-{}-{}",
-            std::process::id(),
-            now_unix()
-        ));
+        let stage = std::env::temp_dir().join(format!("layr-img-compose-{}-{}", std::process::id(), now_unix()));
         let _ = fs::remove_dir_all(&stage);
         fs::create_dir_all(&stage)?;
         for layer in &spec.layers {
@@ -119,7 +111,9 @@ pub fn compose_and_publish_image(
         chunks_pushed = crate::block_store::push_tree_closure_to_peer(pool, client, rep.tree_id, None)?;
     }
 
-    let oci_manifest_digest = spec.oci_ref.as_deref()
+    let oci_manifest_digest = spec
+        .oci_ref
+        .as_deref()
         .map(|oci_ref| push_layr_oci_manifest(oci_ref, spec, &rep.tree_id.to_hex(), rep.manifest.total_bytes))
         .transpose()?;
     let push_ms = t_push.elapsed().as_millis() as u64;
@@ -162,11 +156,16 @@ fn sha256_digest(bytes: &[u8]) -> String {
 }
 
 fn with_opt_auth(req: reqwest::blocking::RequestBuilder, auth: Option<&str>) -> reqwest::blocking::RequestBuilder {
-    match auth { Some(a) => req.header("Authorization", a), None => req }
+    match auth {
+        Some(a) => req.header("Authorization", a),
+        None => req,
+    }
 }
 
 fn check_oci_resp(resp: reqwest::blocking::Response, label: &str) -> Result<reqwest::blocking::Response> {
-    if resp.status().is_success() { return Ok(resp); }
+    if resp.status().is_success() {
+        return Ok(resp);
+    }
     let status = resp.status();
     bail!("{label} ({status}): {}", resp.text().unwrap_or_default());
 }
@@ -174,7 +173,9 @@ fn check_oci_resp(resp: reqwest::blocking::Response, label: &str) -> Result<reqw
 /// Build a tiny valid empty gzipped tar layer (~120 bytes) + OCI config + 2 KiB OCI v1.1 manifest
 /// carrying `containerd.io/snapshot/layr.*` annotations, and push to any OCI registry (incl. ECR).
 pub fn build_layr_oci_artifacts(
-    spec: &ImageComposeSpec, tree_id: &str, total_bytes: u64,
+    spec: &ImageComposeSpec,
+    tree_id: &str,
+    total_bytes: u64,
 ) -> Result<(Vec<u8>, String, Vec<u8>, String, Vec<u8>, String)> {
     let empty_tar = vec![0u8; 1024];
     let diff_id = sha256_digest(&empty_tar);
@@ -183,14 +184,22 @@ pub fn build_layr_oci_artifacts(
     let layer_gz = gz_enc.finish()?;
     let layer_digest = sha256_digest(&layer_gz);
 
-    let env = if spec.env.is_empty() { vec!["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()] } else { spec.env.clone() };
+    let env = if spec.env.is_empty() {
+        vec!["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()]
+    } else {
+        spec.env.clone()
+    };
     let mut config_obj = serde_json::json!({
         "architecture": spec.arch, "os": spec.os,
         "config": { "Env": env, "WorkingDir": spec.workdir, "User": spec.user },
         "rootfs": { "type": "layers", "diff_ids": [diff_id] },
     });
-    if !spec.entrypoint.is_empty() { config_obj["config"]["Entrypoint"] = serde_json::json!(spec.entrypoint); }
-    if !spec.cmd.is_empty() { config_obj["config"]["Cmd"] = serde_json::json!(spec.cmd); }
+    if !spec.entrypoint.is_empty() {
+        config_obj["config"]["Entrypoint"] = serde_json::json!(spec.entrypoint);
+    }
+    if !spec.cmd.is_empty() {
+        config_obj["config"]["Cmd"] = serde_json::json!(spec.cmd);
+    }
     let config_bytes = serde_json::to_vec(&config_obj)?;
     let config_digest = sha256_digest(&config_bytes);
 
@@ -199,8 +208,12 @@ pub fn build_layr_oci_artifacts(
         (ANNO_LAYR_PROJECT, spec.project.clone()),
         (ANNO_LAYR_TOTAL_BYTES, total_bytes.to_string()),
     ]);
-    if let Some(ref p) = spec.peer_url { annos.insert(ANNO_LAYR_PEER, p.clone()); }
-    if let Some(ref s) = spec.s3_url { annos.insert(ANNO_LAYR_S3, s.clone()); }
+    if let Some(ref p) = spec.peer_url {
+        annos.insert(ANNO_LAYR_PEER, p.clone());
+    }
+    if let Some(ref s) = spec.s3_url {
+        annos.insert(ANNO_LAYR_S3, s.clone());
+    }
 
     let manifest = serde_json::json!({
         "schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
@@ -214,12 +227,14 @@ pub fn build_layr_oci_artifacts(
 }
 
 fn push_layr_oci_manifest(oci_ref: &str, spec: &ImageComposeSpec, tree_id: &str, total_bytes: u64) -> Result<String> {
-    let (host, rest) = oci_ref.split_once('/').ok_or_else(|| anyhow!("OCI ref must be <registry>/<repo>:<tag>, got '{oci_ref}'"))?;
+    let (host, rest) =
+        oci_ref.split_once('/').ok_or_else(|| anyhow!("OCI ref must be <registry>/<repo>:<tag>, got '{oci_ref}'"))?;
     let (repo, tag) = rest.rsplit_once(':').unwrap_or((rest, "latest"));
     let scheme = if host.starts_with("127.0.0.1") || host.starts_with("localhost") { "http" } else { "https" };
     let base = format!("{scheme}://{host}");
 
-    let (layer_gz, layer_digest, config_bytes, config_digest, manifest_bytes, manifest_digest) = build_layr_oci_artifacts(spec, tree_id, total_bytes)?;
+    let (layer_gz, layer_digest, config_bytes, config_digest, manifest_bytes, manifest_digest) =
+        build_layr_oci_artifacts(spec, tree_id, total_bytes)?;
     let auth = resolve_oci_auth_header(host, spec.oci_auth_token.as_deref())?;
     let client = layr_net::build_blocking_http_client(std::time::Duration::from_secs(60), None, false)?;
 
@@ -227,18 +242,37 @@ fn push_layr_oci_manifest(oci_ref: &str, spec: &ImageComposeSpec, tree_id: &str,
     upload_oci_blob(&client, &base, repo, &config_digest, &config_bytes, auth.as_deref())?;
 
     let manifest_url = format!("{base}/v2/{repo}/manifests/{tag}");
-    let req = with_opt_auth(client.put(&manifest_url).header("Content-Type", "application/vnd.oci.image.manifest.v1+json").body(manifest_bytes), auth.as_deref());
+    let req = with_opt_auth(
+        client.put(&manifest_url).header("Content-Type", "application/vnd.oci.image.manifest.v1+json").body(manifest_bytes),
+        auth.as_deref(),
+    );
     check_oci_resp(req.send().with_context(|| format!("PUT {manifest_url}"))?, "OCI manifest push failed")?;
     Ok(manifest_digest)
 }
 
-fn upload_oci_blob(client: &reqwest::blocking::Client, base: &str, repo: &str, digest: &str, data: &[u8], auth: Option<&str>) -> Result<()> {
+fn upload_oci_blob(
+    client: &reqwest::blocking::Client,
+    base: &str,
+    repo: &str,
+    digest: &str,
+    data: &[u8],
+    auth: Option<&str>,
+) -> Result<()> {
     let head_url = format!("{base}/v2/{repo}/blobs/{digest}");
-    if with_opt_auth(client.head(&head_url), auth).send().is_ok_and(|r| r.status().is_success()) { return Ok(()); }
+    if with_opt_auth(client.head(&head_url), auth).send().is_ok_and(|r| r.status().is_success()) {
+        return Ok(());
+    }
 
     let start_url = format!("{base}/v2/{repo}/blobs/uploads/");
-    let sresp = check_oci_resp(with_opt_auth(client.post(&start_url), auth).send().with_context(|| format!("POST {start_url}"))?, "OCI upload init failed")?;
-    let loc = sresp.headers().get("location").and_then(|v| v.to_str().ok()).ok_or_else(|| anyhow!("OCI upload init response missing Location header"))?;
+    let sresp = check_oci_resp(
+        with_opt_auth(client.post(&start_url), auth).send().with_context(|| format!("POST {start_url}"))?,
+        "OCI upload init failed",
+    )?;
+    let loc = sresp
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| anyhow!("OCI upload init response missing Location header"))?;
     let sep = if loc.contains('?') { '&' } else { '?' };
     let (put_url, send_auth) = if loc.starts_with("http://") || loc.starts_with("https://") {
         let same_origin = loc.strip_prefix(base).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?']));
@@ -246,7 +280,10 @@ fn upload_oci_blob(client: &reqwest::blocking::Client, base: &str, repo: &str, d
     } else {
         (format!("{base}{loc}{sep}digest={digest}"), true)
     };
-    let preq = with_opt_auth(client.put(&put_url).header("Content-Type", "application/octet-stream").body(data.to_vec()), send_auth.then_some(auth).flatten());
+    let preq = with_opt_auth(
+        client.put(&put_url).header("Content-Type", "application/octet-stream").body(data.to_vec()),
+        send_auth.then_some(auth).flatten(),
+    );
     check_oci_resp(preq.send().with_context(|| format!("PUT {put_url}"))?, "OCI blob PUT failed")?;
     Ok(())
 }
@@ -256,20 +293,25 @@ fn resolve_oci_auth_header(host: &str, explicit_token: Option<&str>) -> Result<O
     if let Some(tok) = explicit_token {
         return Ok(Some(if tok.starts_with("Basic ") || tok.starts_with("Bearer ") { tok.to_owned() } else { basic(tok) }));
     }
-    if let Ok(tok) = std::env::var("LAYR_OCI_TOKEN") && !tok.is_empty() { return Ok(Some(basic(&tok))); }
+    if let Ok(tok) = std::env::var("LAYR_OCI_TOKEN")
+        && !tok.is_empty()
+    {
+        return Ok(Some(basic(&tok)));
+    }
     // Auto-fetch ECR auth token if host matches `<acct>.dkr.ecr.<region>.amazonaws.com`
     if host.contains(".dkr.ecr.") && host.ends_with(".amazonaws.com") {
         let parts: Vec<&str> = host.split('.').collect();
         if parts.len() >= 6 {
             let region = parts[3];
-            let out = Command::new("aws")
-                .args(["ecr", "get-login-password", "--region", region])
-                .output();
+            let out = Command::new("aws").args(["ecr", "get-login-password", "--region", region]).output();
             if let Ok(o) = out
-                && o.status.success() {
-                    let pw = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                    if !pw.is_empty() { return Ok(Some(basic(&pw))); }
+                && o.status.success()
+            {
+                let pw = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                if !pw.is_empty() {
+                    return Ok(Some(basic(&pw)));
                 }
+            }
         }
     }
     Ok(None)

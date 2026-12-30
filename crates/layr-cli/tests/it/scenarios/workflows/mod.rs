@@ -1,3 +1,3 @@
-mod run;
-mod diagnose;
 mod collab;
+mod diagnose;
+mod run;

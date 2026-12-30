@@ -11,7 +11,7 @@
 
 use layr_core::Repo;
 use layr_objects::{GitOid, ObjectPool};
-use layr_vfs_core::{LayerSpec, LineConfig, LineVfs, ProjectVfs, TreeCache, ROOT_INO};
+use layr_vfs_core::{LayerSpec, LineConfig, LineVfs, ProjectVfs, ROOT_INO, TreeCache};
 use std::collections::BTreeMap;
 use std::fs;
 #[cfg(target_os = "linux")]
@@ -24,12 +24,7 @@ const NUM_DIRS: usize = 50;
 const FILES_PER_DIR: usize = 100; // 5,000 files total!
 
 fn tmp_dir(name: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!(
-        "layr2-bench-{}-{}-{}",
-        name,
-        std::process::id(),
-        uuid::Uuid::now_v7().simple()
-    ));
+    let p = std::env::temp_dir().join(format!("layr2-bench-{}-{}-{}", name, std::process::id(), uuid::Uuid::now_v7().simple()));
     let _ = fs::remove_dir_all(&p);
     fs::create_dir_all(&p).unwrap();
     p
@@ -43,18 +38,11 @@ fn build_5k_git_tree(repo: &Repo) -> (GitOid, i64) {
             let body = format!("pub fn f_{d}_{f}() -> u32 {{ {} }}\n", d * 1000 + f);
             files.insert(
                 path,
-                layr_core::FlatFile {
-                    mode: 0o644,
-                    bytes: body.into_bytes(),
-                    symlink: false,
-                    mtime: 1_760_000_000,
-                },
+                layr_core::FlatFile { mode: 0o644, bytes: body.into_bytes(), symlink: false, mtime: 1_760_000_000 },
             );
         }
     }
-    let commit = repo
-        .create_main_commit(&files, vec![], "bench 5k files", "bench", "bench@layr.local", None, None)
-        .unwrap();
+    let commit = repo.create_main_commit(&files, vec![], "bench 5k files", "bench", "bench@layr.local", None, None).unwrap();
     repo.set_ref("main", "refs/heads/main", &commit.oid, false).unwrap();
     let tree_oid = GitOid::from_hex(&commit.tree_id).unwrap();
     (tree_oid, commit.timestamp)
@@ -210,8 +198,7 @@ fn main() {
     println!("5. O(dirty) fsmonitor v2 (3/5000 dirty):       {:>7.1} us (returned {} paths)", fsm_us, changed.len());
 
     let t_fork = Instant::now();
-    pvfs.fork_line("line-1", "line-1-fork", home.join("pvfs-state/line-1-fork"))
-        .unwrap();
+    pvfs.fork_line("line-1", "line-1-fork", home.join("pvfs-state/line-1-fork")).unwrap();
     let fork_ms = t_fork.elapsed().as_secs_f64() * 1000.0;
     println!("6. CoW ProjectVfs fork_line (dirty 5k line):   {:>7.2} ms", fork_ms);
 
@@ -231,15 +218,11 @@ fn main() {
     }
     assert_eq!(need_rebuild, 3);
     assert_eq!(skipped, total_files - 3);
-    println!(
-        "7. Incremental build mtime check:              {need_rebuild} rebuilt, {skipped} skipped (0 false rebuilds!)"
-    );
+    println!("7. Incremental build mtime check:              {need_rebuild} rebuilt, {skipped} skipped (0 false rebuilds!)");
 
     // 7b. In-memory LRU ChunkCache speedup on repeated reads of an 8 MiB multi-chunk blob!
     {
-        let big_data: Vec<u8> = (0usize..(8 * 1024 * 1024))
-            .map(|i| ((i.wrapping_mul(37) ^ (i >> 8)) & 0xFF) as u8)
-            .collect();
+        let big_data: Vec<u8> = (0usize..(8 * 1024 * 1024)).map(|i| ((i.wrapping_mul(37) ^ (i >> 8)) & 0xFF) as u8).collect();
         let big_blob_id = pool.put_blob(&big_data).unwrap();
         let mut tree = layr_objects::Tree::default();
         tree.entries.insert(
@@ -249,7 +232,9 @@ fn main() {
                 kind: layr_objects::EntryKind::File,
                 mode: 0o644,
                 size: big_data.len() as u64,
-                mtime: baseline_mtime, mtime_nsec: 0, epoch_mtime: false,
+                mtime: baseline_mtime,
+                mtime_nsec: 0,
+                epoch_mtime: false,
                 git_oid: None,
                 object_id: Some(big_blob_id),
                 symlink_target: None,
@@ -288,7 +273,7 @@ fn main() {
     #[cfg(target_os = "linux")]
     {
         use layr_vfs_core::OverlapRegistry;
-        use layr_vfs_fuse::{fuse_uring_available, FuseHub, FuseMountConfig};
+        use layr_vfs_fuse::{FuseHub, FuseMountConfig, fuse_uring_available};
         if Path::new("/dev/fuse").exists() {
             let uring_avail = fuse_uring_available();
             let hub = FuseHub::new(Arc::new(TreeCache::new()), Arc::new(OverlapRegistry::new()));
@@ -314,10 +299,7 @@ fn main() {
             let mnt_ms = t_mnt.elapsed().as_secs_f64() * 1000.0;
 
             let mode = if uring_avail { "io_uring" } else { "/dev/fuse" };
-            println!(
-                "8a. LIVE Linux FUSE3 ({mode}) mount ({total_files} files): {:>7.2} ms",
-                mnt_ms
-            );
+            println!("8a. LIVE Linux FUSE3 ({mode}) mount ({total_files} files): {:>7.2} ms", mnt_ms);
 
             let t_fw1 = Instant::now();
             let (fd1, ff1) = walk_os_tree(&mnt);
@@ -342,32 +324,19 @@ fn main() {
             // Real file touch through kernel FUSE3 + verify deterministic mtime via POSIX stat!
             let p0 = mnt.join("pkg_00/mod_000.rs");
             let p1 = mnt.join("pkg_00/mod_001.rs");
-            let m0_before = fs::metadata(&p0)
-                .unwrap()
-                .modified()
-                .unwrap()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as i64;
+            let m0_before =
+                fs::metadata(&p0).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
             assert!(m0_before <= baseline_mtime);
             fs::write(&p0, "// kernel fuse3 edit\n").unwrap();
-            let m0_after = fs::metadata(&p0)
-                .unwrap()
-                .modified()
-                .unwrap()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as i64;
-            let m1_untouched = fs::metadata(&p1)
-                .unwrap()
-                .modified()
-                .unwrap()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as i64;
+            let m0_after =
+                fs::metadata(&p0).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+            let m1_untouched =
+                fs::metadata(&p1).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
             assert!(m0_after > baseline_mtime);
             assert!(m1_untouched <= baseline_mtime);
-            println!("8d. LIVE Linux FUSE3 POSIX stat mtime invariant: PASS (dirty={m0_after} > baseline={baseline_mtime} >= clean={m1_untouched})");
+            println!(
+                "8d. LIVE Linux FUSE3 POSIX stat mtime invariant: PASS (dirty={m0_after} > baseline={baseline_mtime} >= clean={m1_untouched})"
+            );
 
             hub.unmount_line_checked("bench-fuse", None).unwrap();
         }

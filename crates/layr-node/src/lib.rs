@@ -18,47 +18,42 @@ pub mod snapshotter;
 pub mod ublk;
 
 pub use block_store::{
-    hotset_file_path, load_hotset_indices, save_hotset_indices, BlockBackend, ChunkStats,
-    ChunkedBlockDevice, CowBlockDevice, FetchTier, HotsetRecorder, RemoteChunkFetcher,
-    HOTSET_MAX_CHUNKS, HOTSET_RECORD_WINDOW,
+    BlockBackend, ChunkStats, ChunkedBlockDevice, CowBlockDevice, FetchTier, HOTSET_MAX_CHUNKS, HOTSET_RECORD_WINDOW,
+    HotsetRecorder, RemoteChunkFetcher, hotset_file_path, load_hotset_indices, save_hotset_indices,
 };
 pub use client::{
-    node_freeze, node_health, node_lease_info, node_leases, node_mount, node_ro_acquire,
-    node_ro_release, node_unmount, DEFAULT_NODE_SOCKET,
+    DEFAULT_NODE_SOCKET, node_freeze, node_health, node_lease_info, node_leases, node_mount, node_ro_acquire, node_ro_release,
+    node_unmount,
 };
 pub use daemon::{
-    build_overlay_lowerdirs, is_mountable_image_entry, run_node_daemon, spawn_metrics_server,
-    DaemonState, FreezeRequest, FreezeResponse, LeaseQueryRequest, MountLeaseInfo, MountRequest,
-    MountResponse, NodeDaemonConfig, NodeHealthResponse, UnmountRequest, PROMETHEUS_CONTENT_TYPE,
+    DaemonState, FreezeRequest, FreezeResponse, LeaseQueryRequest, MountLeaseInfo, MountRequest, MountResponse, NodeDaemonConfig,
+    NodeHealthResponse, PROMETHEUS_CONTENT_TYPE, UnmountRequest, build_overlay_lowerdirs, is_mountable_image_entry,
+    run_node_daemon, spawn_metrics_server,
+};
+pub use debug::{
+    DebugFreezeReport, DebugFreezeSpec, DebugRestoreReport, DebugSnapshotBody, DebugSnapshotManifest, debug_freeze, debug_restore,
 };
 pub use engine::{NodeImageEngine, RoLeaseRequest, RoLeaseResponse, RoReleaseRequest};
-pub use debug::{
-    debug_freeze, debug_restore, DebugFreezeReport, DebugFreezeSpec, DebugRestoreReport,
-    DebugSnapshotBody, DebugSnapshotManifest,
-};
 pub use erofs::{
-    build_erofs_tree_to_pool, build_erofs_tree_to_pool_filtered, build_raw_ext4_tree_to_pool,
-    extract_erofs_bytes, BlockImageKind, BlockImageManifest, ErofsBuildReport,
-    DEFAULT_CACHE_CHUNK_SIZE, DEFAULT_IMAGE_CHUNK_SIZE, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_EXT4,
-    IMAGE_ENTRY_MANIFEST,
+    BlockImageKind, BlockImageManifest, DEFAULT_CACHE_CHUNK_SIZE, DEFAULT_IMAGE_CHUNK_SIZE, ErofsBuildReport, IMAGE_ENTRY_EROFS,
+    IMAGE_ENTRY_EXT4, IMAGE_ENTRY_MANIFEST, build_erofs_tree_to_pool, build_erofs_tree_to_pool_filtered,
+    build_raw_ext4_tree_to_pool, extract_erofs_bytes,
 };
 pub use image::{
-    build_layr_oci_artifacts, compose_and_publish_image, ImageComposeReport, ImageComposeSpec,
-    ANNO_LAYR_PEER, ANNO_LAYR_PROJECT, ANNO_LAYR_S3, ANNO_LAYR_TOTAL_BYTES, ANNO_LAYR_TREE_ID,
+    ANNO_LAYR_PEER, ANNO_LAYR_PROJECT, ANNO_LAYR_S3, ANNO_LAYR_TOTAL_BYTES, ANNO_LAYR_TREE_ID, ImageComposeReport,
+    ImageComposeSpec, build_layr_oci_artifacts, compose_and_publish_image,
 };
 pub use memo::{
-    run_memoized, run_memoized_with_vfs_trace, verify_attestation_against_workspace, ExternalVfsTrace, MemoRunReport, MemoRunSpec, VfsAttestation, VfsAttestationBody,
+    ExternalVfsTrace, MemoRunReport, MemoRunSpec, VfsAttestation, VfsAttestationBody, run_memoized, run_memoized_with_vfs_trace,
+    verify_attestation_against_workspace,
 };
-pub use nbd::{attach_nbd, ensure_nbd_module, serve_nbd_stream, AttachedNbd, NbdServer};
-pub use snapshotter::{
-    run_snapshotter_server, run_snapshotter_server_with_engine, SnapshotterConfig,
-};
+pub use nbd::{AttachedNbd, NbdServer, attach_nbd, ensure_nbd_module, serve_nbd_stream};
+pub use snapshotter::{SnapshotterConfig, run_snapshotter_server, run_snapshotter_server_with_engine};
 pub use ublk::{
-    handle_ublk_io_request, is_ublk_fallback_error, resolve_block_backend, ublk_available,
-    BlockBackendMode, UblkParamBasic, UblkParamDevt, UblkParamDiscard, UblkParams, UblkServer,
-    UblksrvCtrlCmd, UblksrvCtrlDevInfo, UblksrvIoCmd, UblksrvIoDesc, UBLK_IO_COMMIT_AND_FETCH_REQ,
-    UBLK_IO_FETCH_REQ, UBLK_U_CMD_ADD_DEV, UBLK_U_CMD_DEL_DEV, UBLK_U_CMD_SET_PARAMS,
-    UBLK_U_CMD_START_DEV, UBLK_U_CMD_STOP_DEV,
+    BlockBackendMode, UBLK_IO_COMMIT_AND_FETCH_REQ, UBLK_IO_FETCH_REQ, UBLK_U_CMD_ADD_DEV, UBLK_U_CMD_DEL_DEV,
+    UBLK_U_CMD_SET_PARAMS, UBLK_U_CMD_START_DEV, UBLK_U_CMD_STOP_DEV, UblkParamBasic, UblkParamDevt, UblkParamDiscard,
+    UblkParams, UblkServer, UblksrvCtrlCmd, UblksrvCtrlDevInfo, UblksrvIoCmd, UblksrvIoDesc, handle_ublk_io_request,
+    is_ublk_fallback_error, resolve_block_backend, ublk_available,
 };
 
 #[cfg(test)]
@@ -76,10 +71,7 @@ mod tests {
         let p = std::env::temp_dir().join(format!(
             "layr-node-test-{tag}-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
         fs::create_dir_all(&p).unwrap();
         p
@@ -238,11 +230,7 @@ mod tests {
         let (layer_gz, _ld, _cfg, _cd, manifest_bytes, _md) =
             build_layr_oci_artifacts(&spec, &rep.tree_id, rep.total_bytes).unwrap();
         assert!(layer_gz.len() < 256, "stub layer must be tiny, got {}", layer_gz.len());
-        assert!(
-            manifest_bytes.len() < 2048,
-            "OCI manifest must be <2 KiB, got {} bytes",
-            manifest_bytes.len()
-        );
+        assert!(manifest_bytes.len() < 2048, "OCI manifest must be <2 KiB, got {} bytes", manifest_bytes.len());
         let manifest_str = String::from_utf8(manifest_bytes).unwrap();
         assert!(manifest_str.contains(ANNO_LAYR_TREE_ID));
         assert!(manifest_str.contains(&rep.tree_id));
@@ -266,8 +254,7 @@ mod tests {
             command: vec![
                 "sh".into(),
                 "-c".into(),
-                "cat input.txt; test -f override.toml && echo HAS_OVERRIDE || echo NO_OVERRIDE"
-                    .into(),
+                "cat input.txt; test -f override.toml && echo HAS_OVERRIDE || echo NO_OVERRIDE".into(),
             ],
             env_keys: vec![],
             exclude_prefixes: vec![".git".into()],
@@ -303,7 +290,10 @@ mod tests {
         let r2_fork = run_memoized(&home, &fork_spec).unwrap();
         assert!(r2_fork.hit && r2_fork.stdout == r1.stdout, "identical inputs must HIT across lines/workspaces");
         let att_raw = fs::read_to_string(home.join("memo_cache").join(format!("att-{}.json", r1.attestation_id))).unwrap();
-        assert!(!att_raw.contains("phase3-memo") && !att_raw.contains("__LAYR_MEMO_WORKSPACE"), "attestation must not leak local workspace path");
+        assert!(
+            !att_raw.contains("phase3-memo") && !att_raw.contains("__LAYR_MEMO_WORKSPACE"),
+            "attestation must not leak local workspace path"
+        );
 
         // 3. Modify read input -> MUST MISS!
         fs::write(ws.join("input.txt"), b"v2").unwrap();
@@ -312,11 +302,8 @@ mod tests {
         assert!(r3.stdout.contains("v2"));
 
         // 4. Directly verify ENOENT negative-lookup soundness + Ed25519 tamper rejection!
-        let att_path = home
-            .join("memo_cache")
-            .join(format!("att-{}.json", r3.attestation_id));
-        let mut att: VfsAttestation =
-            serde_json::from_slice(&fs::read(&att_path).unwrap()).unwrap();
+        let att_path = home.join("memo_cache").join(format!("att-{}.json", r3.attestation_id));
+        let mut att: VfsAttestation = serde_json::from_slice(&fs::read(&att_path).unwrap()).unwrap();
         // Re-sign with explicit negative path `override.toml` (tests ENOENT logic on macOS & Linux)
         let cfg = layr_core::GlobalConfig::load_or_init(&home).unwrap();
         att.body.negative_paths = vec!["override.toml".into()];
@@ -333,10 +320,7 @@ mod tests {
         // Tampering signature MUST fail verification!
         att.signature = "AAAA".into();
         let sig_err = verify_attestation_against_workspace(&ws, &att).unwrap_err();
-        assert!(
-            sig_err.contains("signature") || sig_err.contains("FAILED"),
-            "unexpected sig err: {sig_err}"
-        );
+        assert!(sig_err.contains("signature") || sig_err.contains("FAILED"), "unexpected sig err: {sig_err}");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -371,23 +355,10 @@ mod tests {
         assert!(frep.file_count >= 2);
 
         let out_dir = dir.join("restored");
-        let rrep = debug_restore(
-            &home,
-            &pool,
-            "fieldview",
-            &frep.state_id,
-            &out_dir,
-            None,
-            None,
-            false,
-        )
-        .unwrap();
+        let rrep = debug_restore(&home, &pool, "fieldview", &frep.state_id, &out_dir, None, None, false).unwrap();
         assert!(rrep.signature_verified);
         assert_eq!(rrep.extracted_files, 2);
-        assert_eq!(
-            fs::read_to_string(out_dir.join("state/logs/panic.log")).unwrap(),
-            "thread panicked at sql.rs:42\n"
-        );
+        assert_eq!(fs::read_to_string(out_dir.join("state/logs/panic.log")).unwrap(), "thread panicked at sql.rs:42\n");
         assert_eq!(rrep.metadata.exit_code, Some(101));
         assert!(out_dir.join("DEBUG_META.json").is_file());
 
@@ -401,24 +372,13 @@ mod tests {
         fs::create_dir_all(&src).unwrap();
         // Create enough data (> 6 x 64 KiB chunks) so we have distinct cold data chunks beyond metadata.
         for i in 0..8 {
-            let payload: Vec<u8> = (0..(64 * 1024))
-                .map(|b| ((b + i * 31) % 251) as u8)
-                .collect();
+            let payload: Vec<u8> = (0..(64 * 1024)).map(|b| ((b + i * 31) % 251) as u8).collect();
             fs::write(src.join(format!("blob_{i:02}.bin")), &payload).unwrap();
         }
 
         let data_root = dir.join("node-data");
         let pool = ObjectPool::open(data_root.join("objects")).unwrap();
-        let rep = build_erofs_tree_to_pool(
-            &src,
-            1_796_500_000,
-            1001,
-            1001,
-            DEFAULT_IMAGE_CHUNK_SIZE,
-            None,
-            &pool,
-        )
-        .unwrap();
+        let rep = build_erofs_tree_to_pool(&src, 1_796_500_000, 1001, 1001, DEFAULT_IMAGE_CHUNK_SIZE, None, &pool).unwrap();
         assert!(rep.chunk_count >= 8, "expected >= 8 chunks, got {}", rep.chunk_count);
 
         let tree = Tree::decode(&pool.get_blob(&rep.tree_id).unwrap()).unwrap();
@@ -478,12 +438,7 @@ mod tests {
         assert_eq!(dev2.load_learned_hotset().unwrap(), vec![5, 2, 7]);
         let enqueued = dev2.prefetch_hot_chunks();
         assert_eq!(enqueued, vec![5, 2, 7]);
-        assert_eq!(
-            stats2
-                .hotset_prefetched_chunks
-                .load(std::sync::atomic::Ordering::Relaxed),
-            3
-        );
+        assert_eq!(stats2.hotset_prefetched_chunks.load(std::sync::atomic::Ordering::Relaxed), 3);
 
         // Wait briefly for the async NVMe->RAM warm task to populate the LRU for learned chunks.
         rt.block_on(async {
@@ -505,10 +460,7 @@ mod tests {
         }
         assert!(!cap_rec.is_recording());
         assert_eq!(cap_rec.recorded_indices().len(), HOTSET_MAX_CHUNKS);
-        assert_eq!(
-            load_hotset_indices(&cap_rec.path()).unwrap().len(),
-            HOTSET_MAX_CHUNKS
-        );
+        assert_eq!(load_hotset_indices(&cap_rec.path()).unwrap().len(), HOTSET_MAX_CHUNKS);
 
         // Verify background timer auto-persists hotset when the recording window closes.
         let win_tree = "window-auto-flush-tree";
@@ -521,11 +473,7 @@ mod tests {
             32,
             Arc::new(ChunkStats::default()),
         )
-        .with_hotset_window(
-            win_tree,
-            data_root.clone(),
-            std::time::Duration::from_millis(25),
-        );
+        .with_hotset_window(win_tree, data_root.clone(), std::time::Duration::from_millis(25));
         dev_win.record_chunk_access(1);
         dev_win.record_chunk_access(3);
         let win_path = hotset_file_path(&data_root, win_tree);
@@ -581,41 +529,22 @@ mod tests {
 
         // Verify optional TCP metrics_listen server serves GET /metrics & GET /health (and rejects /v1/mount).
         rt.block_on(async {
-            let (addr, handle) = spawn_metrics_server("127.0.0.1:0", state.clone())
-                .await
-                .unwrap();
+            let (addr, handle) = spawn_metrics_server("127.0.0.1:0", state.clone()).await.unwrap();
 
             let client = reqwest::Client::new();
-            let resp = client
-                .get(format!("http://{addr}/metrics"))
-                .send()
-                .await
-                .unwrap();
+            let resp = client.get(format!("http://{addr}/metrics")).send().await.unwrap();
             assert_eq!(resp.status(), reqwest::StatusCode::OK);
-            assert_eq!(
-                resp.headers()
-                    .get("content-type")
-                    .and_then(|v| v.to_str().ok()),
-                Some(PROMETHEUS_CONTENT_TYPE)
-            );
+            assert_eq!(resp.headers().get("content-type").and_then(|v| v.to_str().ok()), Some(PROMETHEUS_CONTENT_TYPE));
             let body = resp.text().await.unwrap();
             assert_eq!(body, rendered);
 
-            let health_resp = client
-                .get(format!("http://{addr}/health"))
-                .send()
-                .await
-                .unwrap();
+            let health_resp = client.get(format!("http://{addr}/health")).send().await.unwrap();
             assert_eq!(health_resp.status(), reqwest::StatusCode::OK);
             let health_json: NodeHealthResponse = health_resp.json().await.unwrap();
             assert_eq!(health_json.status, "ok");
             assert_eq!(health_json.hotset_prefetched_chunks, 42);
 
-            let forbidden_resp = client
-                .post(format!("http://{addr}/v1/mount"))
-                .send()
-                .await
-                .unwrap();
+            let forbidden_resp = client.post(format!("http://{addr}/v1/mount")).send().await.unwrap();
             assert_eq!(forbidden_resp.status(), reqwest::StatusCode::NOT_FOUND);
 
             handle.abort();
@@ -629,24 +558,17 @@ mod tests {
             let st = state.clone();
             let srv_task = tokio::spawn(async move {
                 let io = hyper_util::rt::TokioIo::new(srv);
-                let svc = hyper::service::service_fn(move |req| {
-                    crate::daemon::handle_http(req, st.clone())
-                });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(io, svc)
-                    .await;
+                let svc = hyper::service::service_fn(move |req| crate::daemon::handle_http(req, st.clone()));
+                let _ = hyper::server::conn::http1::Builder::new().serve_connection(io, svc).await;
             });
 
-            cli.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                .await
-                .unwrap();
+            cli.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
             let mut raw = String::new();
             cli.read_to_string(&mut raw).await.unwrap();
 
             assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected response: {raw}");
             assert!(
-                raw.to_ascii_lowercase()
-                    .contains(&format!("content-type: {}", PROMETHEUS_CONTENT_TYPE)),
+                raw.to_ascii_lowercase().contains(&format!("content-type: {}", PROMETHEUS_CONTENT_TYPE)),
                 "missing Prometheus content-type header in: {raw}"
             );
             assert!(raw.ends_with(&rendered));
@@ -679,48 +601,24 @@ mod tests {
         assert_eq!(BlockBackendMode::from_str("nbd").unwrap(), BlockBackendMode::Nbd);
         assert!(BlockBackendMode::from_str("iscsi").is_err());
 
-        assert_eq!(
-            serde_json::to_string(&BlockBackendMode::Ublk).unwrap(),
-            "\"ublk\""
-        );
-        assert_eq!(
-            serde_json::from_str::<BlockBackendMode>("\"nbd\"").unwrap(),
-            BlockBackendMode::Nbd
-        );
+        assert_eq!(serde_json::to_string(&BlockBackendMode::Ublk).unwrap(), "\"ublk\"");
+        assert_eq!(serde_json::from_str::<BlockBackendMode>("\"nbd\"").unwrap(), BlockBackendMode::Nbd);
 
-        assert_eq!(
-            ublk::resolve_block_backend_with(BlockBackendMode::Auto, true),
-            BlockBackendMode::Ublk
-        );
-        assert_eq!(
-            ublk::resolve_block_backend_with(BlockBackendMode::Auto, false),
-            BlockBackendMode::Nbd
-        );
-        assert_eq!(
-            ublk::resolve_block_backend_with(BlockBackendMode::Ublk, false),
-            BlockBackendMode::Ublk
-        );
-        assert_eq!(
-            ublk::resolve_block_backend_with(BlockBackendMode::Nbd, true),
-            BlockBackendMode::Nbd
-        );
+        assert_eq!(ublk::resolve_block_backend_with(BlockBackendMode::Auto, true), BlockBackendMode::Ublk);
+        assert_eq!(ublk::resolve_block_backend_with(BlockBackendMode::Auto, false), BlockBackendMode::Nbd);
+        assert_eq!(ublk::resolve_block_backend_with(BlockBackendMode::Ublk, false), BlockBackendMode::Ublk);
+        assert_eq!(ublk::resolve_block_backend_with(BlockBackendMode::Nbd, true), BlockBackendMode::Nbd);
         assert_eq!(
             resolve_block_backend(BlockBackendMode::Auto),
-            if ublk_available() {
-                BlockBackendMode::Ublk
-            } else {
-                BlockBackendMode::Nbd
-            }
+            if ublk_available() { BlockBackendMode::Ublk } else { BlockBackendMode::Nbd }
         );
 
         // 3. Verify graceful fallback error classification (ENOSYS / EPERM / ENOENT).
         for code in [libc::ENOSYS, libc::EPERM, libc::ENOENT] {
-            let err = anyhow::Error::new(std::io::Error::from_raw_os_error(code))
-                .context("open ublk");
+            let err = anyhow::Error::new(std::io::Error::from_raw_os_error(code)).context("open ublk");
             assert!(is_ublk_fallback_error(&err), "errno {code} must trigger NBD fallback");
         }
-        let non_fallback =
-            anyhow::Error::new(std::io::Error::from_raw_os_error(libc::EIO)).context("io fail");
+        let non_fallback = anyhow::Error::new(std::io::Error::from_raw_os_error(libc::EIO)).context("io fail");
         assert!(!is_ublk_fallback_error(&non_fallback));
 
         // 4. Verify UblkParams + handle_ublk_io_request against ChunkedBlockDevice & CowBlockDevice!
@@ -729,16 +627,7 @@ mod tests {
         fs::create_dir_all(&src).unwrap();
         fs::write(src.join("hello.txt"), b"hello-ublk-block").unwrap();
         let pool = ObjectPool::open(dir.join("pool")).unwrap();
-        let rep = build_erofs_tree_to_pool(
-            &src,
-            1_796_500_000,
-            1000,
-            1000,
-            DEFAULT_IMAGE_CHUNK_SIZE,
-            None,
-            &pool,
-        )
-        .unwrap();
+        let rep = build_erofs_tree_to_pool(&src, 1_796_500_000, 1000, 1000, DEFAULT_IMAGE_CHUNK_SIZE, None, &pool).unwrap();
         let tree = Tree::decode(&pool.get_blob(&rep.tree_id).unwrap()).unwrap();
         let img_oid = tree.entries.get(IMAGE_ENTRY_EROFS).unwrap().object_id.unwrap();
         let cm = pool.get_chunk_manifest(&img_oid).unwrap();
@@ -765,16 +654,8 @@ mod tests {
             addr: 0,
         };
         assert_eq!(handle_ublk_io_request(ro_dev.as_ref(), &read_desc, &mut buf), 4096);
-        let write_desc = UblksrvIoDesc {
-            op_flags: ublk::UBLK_IO_OP_WRITE as u32,
-            nr_sectors: 1,
-            start_sector: 0,
-            addr: 0,
-        };
-        assert_eq!(
-            handle_ublk_io_request(ro_dev.as_ref(), &write_desc, &mut buf),
-            -libc::EROFS
-        );
+        let write_desc = UblksrvIoDesc { op_flags: ublk::UBLK_IO_OP_WRITE as u32, nr_sectors: 1, start_sector: 0, addr: 0 };
+        assert_eq!(handle_ublk_io_request(ro_dev.as_ref(), &write_desc, &mut buf), -libc::EROFS);
 
         let cow = Arc::new(CowBlockDevice::create(ro_dev, dir.join("cow.blk")).unwrap());
         let rw_params = UblkParams::for_backend(cow.total_bytes(), false, 512 * 1024);
@@ -782,12 +663,7 @@ mod tests {
         let mut wbuf = vec![0xABu8; 512];
         assert_eq!(handle_ublk_io_request(cow.as_ref(), &write_desc, &mut wbuf), 512);
         let mut rbuf = vec![0u8; 512];
-        let read1 = UblksrvIoDesc {
-            op_flags: ublk::UBLK_IO_OP_READ as u32,
-            nr_sectors: 1,
-            start_sector: 0,
-            addr: 0,
-        };
+        let read1 = UblksrvIoDesc { op_flags: ublk::UBLK_IO_OP_READ as u32, nr_sectors: 1, start_sector: 0, addr: 0 };
         assert_eq!(handle_ublk_io_request(cow.as_ref(), &read1, &mut rbuf), 512);
         assert_eq!(rbuf, wbuf);
 
@@ -810,20 +686,13 @@ mod tests {
         let extra2 = Path::new("/run/layr/mounts/ro/delta-b").to_path_buf();
 
         let stacked = build_overlay_lowerdirs(base, Some(state), &[extra1.clone(), extra2.clone()]);
-        assert_eq!(
-            stacked,
-            vec![state.to_path_buf(), extra1.clone(), extra2.clone(), base.to_path_buf()]
-        );
+        assert_eq!(stacked, vec![state.to_path_buf(), extra1.clone(), extra2.clone(), base.to_path_buf()]);
 
         let without_state = build_overlay_lowerdirs(base, None, std::slice::from_ref(&extra1));
         assert_eq!(without_state, vec![extra1.clone(), base.to_path_buf()]);
 
         // Duplicates are deduplicated keeping highest-precedence position.
-        let deduped = build_overlay_lowerdirs(
-            base,
-            Some(state),
-            &[state.to_path_buf(), extra1.clone(), base.to_path_buf()],
-        );
+        let deduped = build_overlay_lowerdirs(base, Some(state), &[state.to_path_buf(), extra1.clone(), base.to_path_buf()]);
         assert_eq!(deduped, vec![state.to_path_buf(), extra1, base.to_path_buf()]);
 
         // Verify MountRequest serde with and without `from_state`.
@@ -844,47 +713,25 @@ mod tests {
         let pr_upper = dir.join("pr-upper");
         fs::create_dir_all(pr_upper.join("debug/deps")).unwrap();
         fs::write(pr_upper.join("debug/deps/libapp.rlib"), b"pr-compiled-rlib").unwrap();
-        let erofs_rep = build_erofs_tree_to_pool(
-            &pr_upper,
-            1_796_500_000,
-            1000,
-            1000,
-            DEFAULT_IMAGE_CHUNK_SIZE,
-            None,
-            state_daemon.pool(),
-        )
-        .unwrap();
+        let erofs_rep =
+            build_erofs_tree_to_pool(&pr_upper, 1_796_500_000, 1000, 1000, DEFAULT_IMAGE_CHUNK_SIZE, None, state_daemon.pool())
+                .unwrap();
         let erofs_state_id = erofs_rep.tree_id.to_hex();
-        let mat_dir = state_daemon
-            .resolve_from_state_dir(&erofs_state_id, None, None)
-            .unwrap();
+        let mat_dir = state_daemon.resolve_from_state_dir(&erofs_state_id, None, None).unwrap();
         assert_eq!(mat_dir, cfg.data_root.join("states").join(&erofs_state_id));
-        assert_eq!(
-            fs::read(mat_dir.join("debug/deps/libapp.rlib")).unwrap(),
-            b"pr-compiled-rlib"
-        );
+        assert_eq!(fs::read(mat_dir.join("debug/deps/libapp.rlib")).unwrap(), b"pr-compiled-rlib");
         // Second resolution is an immediate local cache hit.
-        let mat_dir2 = state_daemon
-            .resolve_from_state_dir(&erofs_state_id, None, None)
-            .unwrap();
+        let mat_dir2 = state_daemon.resolve_from_state_dir(&erofs_state_id, None, None).unwrap();
         assert_eq!(mat_dir2, mat_dir);
 
         // 2b. Standard Layr cache Tree (`layr snap --artifact --format tree` format)
         let tree_src = dir.join("tree-artifact");
         fs::create_dir_all(tree_src.join("bin")).unwrap();
         fs::write(tree_src.join("bin/server"), b"elf-binary-payload").unwrap();
-        let (cache_tree_id, _) = state_daemon
-            .pool()
-            .ingest_dir_as_cache_tree(&tree_src)
-            .unwrap();
+        let (cache_tree_id, _) = state_daemon.pool().ingest_dir_as_cache_tree(&tree_src).unwrap();
         let tree_state_id = cache_tree_id.to_hex();
-        let tree_mat_dir = state_daemon
-            .resolve_from_state_dir(&tree_state_id, None, None)
-            .unwrap();
-        assert_eq!(
-            fs::read(tree_mat_dir.join("bin/server")).unwrap(),
-            b"elf-binary-payload"
-        );
+        let tree_mat_dir = state_daemon.resolve_from_state_dir(&tree_state_id, None, None).unwrap();
+        assert_eq!(fs::read(tree_mat_dir.join("bin/server")).unwrap(), b"elf-binary-payload");
 
         // Verify no stray staging directories remain under `<data_root>/states`.
         for entry in fs::read_dir(cfg.data_root.join("states")).unwrap() {
@@ -893,9 +740,7 @@ mod tests {
         }
 
         // Reject path traversal in state_id.
-        assert!(state_daemon
-            .resolve_from_state_dir("../escape", None, None)
-            .is_err());
+        assert!(state_daemon.resolve_from_state_dir("../escape", None, None).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -964,11 +809,7 @@ mod tests {
         assert!(r2.attestation_verified);
         assert_eq!(r2.trace_backend, "vfs-native");
         assert_eq!(r2.stdout, r1.stdout);
-        assert_eq!(
-            invocations.load(Ordering::SeqCst),
-            1,
-            "provider closure MUST NOT run on cache HIT"
-        );
+        assert_eq!(invocations.load(Ordering::SeqCst), 1, "provider closure MUST NOT run on cache HIT");
 
         // 3. Modifying an untraced file outside watched dir still HITs!
         fs::write(ws.join("unrelated.txt"), b"changed-but-untraced").unwrap();
@@ -981,10 +822,7 @@ mod tests {
         let r4 = run_memoized_with_vfs_trace(&home, &spec, Some(&provider)).unwrap();
         assert!(!r4.hit, "creating previously-ENOENT file MUST produce a cache MISS");
         assert!(
-            r4.miss_reason
-                .as_deref()
-                .unwrap_or("")
-                .contains("ENOENT path now exists"),
+            r4.miss_reason.as_deref().unwrap_or("").contains("ENOENT path now exists"),
             "unexpected miss reason: {:?}",
             r4.miss_reason
         );
@@ -1018,19 +856,8 @@ mod tests {
         let src = dir.join("erofs-src");
         fs::create_dir_all(&src).unwrap();
         fs::write(src.join("bin.rlib"), vec![0xABu8; 4096]).unwrap();
-        let rep = build_erofs_tree_to_pool(
-            &src,
-            1_700_000_000,
-            1000,
-            1000,
-            64 * 1024,
-            None,
-            state.pool(),
-        )
-        .unwrap();
-        let resolved = state
-            .resolve_from_state_erofs_tree_id(&rep.tree_id.to_hex(), None, None)
-            .unwrap();
+        let rep = build_erofs_tree_to_pool(&src, 1_700_000_000, 1000, 1000, 64 * 1024, None, state.pool()).unwrap();
+        let resolved = state.resolve_from_state_erofs_tree_id(&rep.tree_id.to_hex(), None, None).unwrap();
         assert_eq!(resolved, Some(rep.tree_id));
 
         // 2. Plain non-EROFS Tree -> returns `None` (falls back to `resolve_from_state_dir`).
@@ -1043,16 +870,16 @@ mod tests {
                 kind: layr_objects::EntryKind::File,
                 mode: 0o644,
                 size: 5,
-                mtime: 0, mtime_nsec: 0, epoch_mtime: false,
+                mtime: 0,
+                mtime_nsec: 0,
+                epoch_mtime: false,
                 git_oid: None,
                 object_id: Some(file_oid),
                 symlink_target: None,
             },
         );
         let plain_oid = state.pool().put_blob(&plain_tree.encode().unwrap()).unwrap();
-        let resolved_plain = state
-            .resolve_from_state_erofs_tree_id(&plain_oid.to_hex(), None, None)
-            .unwrap();
+        let resolved_plain = state.resolve_from_state_erofs_tree_id(&plain_oid.to_hex(), None, None).unwrap();
         assert_eq!(resolved_plain, None);
 
         // 3. `prune_old_state_dirs` keeps newest `max_keep` dirs and ignores `.tmp-*` staging dirs.
@@ -1074,15 +901,8 @@ mod tests {
 
         // 4. Lazy hot-set window does NOT expire during idle pre-build setup before first access.
         let encoded = crate::block_store::encode_hotset_indices(&[7, 2, 7, 9]);
-        assert_eq!(
-            crate::block_store::decode_hotset_indices(&encoded).unwrap(),
-            vec![7, 2, 9]
-        );
-        let rec = Arc::new(HotsetRecorder::with_window(
-            "lazy-tree",
-            dir.join("data"),
-            std::time::Duration::from_millis(40),
-        ));
+        assert_eq!(crate::block_store::decode_hotset_indices(&encoded).unwrap(), vec![7, 2, 9]);
+        let rec = Arc::new(HotsetRecorder::with_window("lazy-tree", dir.join("data"), std::time::Duration::from_millis(40)));
         std::thread::sleep(std::time::Duration::from_millis(70));
         assert!(rec.is_recording(), "window must stay open until first chunk access");
         rec.record(42);
@@ -1108,14 +928,8 @@ mod tests {
             let set_mtime = |p: &std::path::Path, secs: i64| {
                 let cpath = std::ffi::CString::new(p.to_string_lossy().as_bytes()).unwrap();
                 let ts = [
-                    libc::timespec {
-                        tv_sec: secs as libc::time_t,
-                        tv_nsec: 0,
-                    },
-                    libc::timespec {
-                        tv_sec: secs as libc::time_t,
-                        tv_nsec: 0,
-                    },
+                    libc::timespec { tv_sec: secs as libc::time_t, tv_nsec: 0 },
+                    libc::timespec { tv_sec: secs as libc::time_t, tv_nsec: 0 },
                 ];
                 unsafe {
                     assert_eq!(libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), ts.as_ptr(), 0), 0);
@@ -1126,23 +940,11 @@ mod tests {
         }
 
         let pool = ObjectPool::open(dir.join("pool")).unwrap();
-        let rep = build_erofs_tree_to_pool_filtered(
-            &upper,
-            cutoff + 20,
-            1000,
-            1000,
-            64 * 1024,
-            None,
-            Some(cutoff),
-            &pool,
-        )
-        .unwrap();
+        let rep =
+            build_erofs_tree_to_pool_filtered(&upper, cutoff + 20, 1000, 1000, 64 * 1024, None, Some(cutoff), &pool).unwrap();
         #[cfg(unix)]
         {
-            assert_eq!(
-                rep.manifest.file_count, 1,
-                "untouched copy-up at cutoff mtime must be skipped, modified file kept"
-            );
+            assert_eq!(rep.manifest.file_count, 1, "untouched copy-up at cutoff mtime must be skipped, modified file kept");
             let tree = Tree::decode(&pool.get_blob(&rep.tree_id).unwrap()).unwrap();
             let img_oid = tree.entries.get(IMAGE_ENTRY_EROFS).unwrap().object_id.unwrap();
             let cm = pool.get_chunk_manifest(&img_oid).unwrap();
@@ -1185,11 +987,7 @@ mod tests {
         let src_a = dir.join("tree-a");
         fs::create_dir_all(src_a.join("debug/deps")).unwrap();
         fs::write(src_a.join("debug/deps/libserde-1111222233334444.rlib"), vec![1u8; 96 * 1024]).unwrap();
-        fs::write(
-            src_a.join("debug/deps/libfieldview_backend-0123456789abcdef.rlib"),
-            vec![2u8; 96 * 1024],
-        )
-        .unwrap();
+        fs::write(src_a.join("debug/deps/libfieldview_backend-0123456789abcdef.rlib"), vec![2u8; 96 * 1024]).unwrap();
         let rep_a = build_erofs_tree_to_pool(&src_a, 1_700_000_000, 1000, 1000, chunk_size, None, &pool).unwrap();
         let tree_a = Tree::decode(&pool.get_blob(&rep_a.tree_id).unwrap()).unwrap();
         let cm_a = pool.get_chunk_manifest(&tree_a.entries[IMAGE_ENTRY_EROFS].object_id.unwrap()).unwrap();
@@ -1214,11 +1012,7 @@ mod tests {
         fs::create_dir_all(src_b.join("debug/deps")).unwrap();
         fs::write(src_b.join("debug/deps/libaaa_new_dep-9999888877776666.rlib"), vec![9u8; 200 * 1024]).unwrap();
         fs::write(src_b.join("debug/deps/libserde-1111222233334444.rlib"), vec![1u8; 96 * 1024]).unwrap();
-        fs::write(
-            src_b.join("debug/deps/libfieldview_backend-fedcba9876543210.rlib"),
-            vec![3u8; 96 * 1024],
-        )
-        .unwrap();
+        fs::write(src_b.join("debug/deps/libfieldview_backend-fedcba9876543210.rlib"), vec![3u8; 96 * 1024]).unwrap();
         let rep_b = build_erofs_tree_to_pool(&src_b, 1_700_000_100, 1000, 1000, chunk_size, None, &pool).unwrap();
         let tree_b = Tree::decode(&pool.get_blob(&rep_b.tree_id).unwrap()).unwrap();
         let cm_b = pool.get_chunk_manifest(&tree_b.entries[IMAGE_ENTRY_EROFS].object_id.unwrap()).unwrap();
@@ -1246,15 +1040,33 @@ mod tests {
     #[test]
     fn mountable_image_entry_decouples_format_from_toolchain() {
         let mk = |name: &str, format: &str, tc: &str| layr_net::CacheEntryRecord {
-            commit_oid: "c1".into(), cache_name: name.into(), os: "linux".into(), arch: "aarch64".into(),
-            toolchain: tc.into(), format: format.into(), tree_id: layr_objects::ObjectId::ZERO,
-            baseline_mtime: 100, bytes: 1024, created_at: 100, last_used_at: 100,
+            commit_oid: "c1".into(),
+            cache_name: name.into(),
+            os: "linux".into(),
+            arch: "aarch64".into(),
+            toolchain: tc.into(),
+            format: format.into(),
+            tree_id: layr_objects::ObjectId::ZERO,
+            baseline_mtime: 100,
+            bytes: 1024,
+            created_at: 100,
+            last_used_at: 100,
         };
         let raw_noop = layr_cache::PlatformKey::for_adapter("noop").toolchain;
         // Clean EROFS image with real compiler toolchain is mountable without requiring adapter=noop!
         assert!(is_mountable_image_entry(&mk("target-erofs", "erofs", "rustc 1.100.0"), "target-erofs", &raw_noop, None));
-        assert!(is_mountable_image_entry(&mk("target-erofs", "erofs", "rustc 1.100.0"), "target-erofs", &raw_noop, Some("rustc 1.100.0")));
-        assert!(!is_mountable_image_entry(&mk("target-erofs", "erofs", "rustc 1.100.0"), "target-erofs", &raw_noop, Some("rustc 1.99.0")));
+        assert!(is_mountable_image_entry(
+            &mk("target-erofs", "erofs", "rustc 1.100.0"),
+            "target-erofs",
+            &raw_noop,
+            Some("rustc 1.100.0")
+        ));
+        assert!(!is_mountable_image_entry(
+            &mk("target-erofs", "erofs", "rustc 1.100.0"),
+            "target-erofs",
+            &raw_noop,
+            Some("rustc 1.99.0")
+        ));
         // Obligation-bearing v3/ entries are ALWAYS rejected by name.
         assert!(!is_mountable_image_entry(&mk("target-erofs", "erofs", "v3/rustc 1.100.0"), "target-erofs", &raw_noop, None));
         // Plain directory trees with non-noop toolchain are rejected; legacy noop rows stay compatible.
@@ -1281,12 +1093,16 @@ mod tests {
                 let st = srv_state.clone();
                 tokio::spawn(async move {
                     let svc = hyper::service::service_fn(move |req| crate::daemon::handle_http(req, st.clone()));
-                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(stream), svc).await;
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                        .await;
                 });
             }
         });
         for _ in 0..50 {
-            if sock.exists() { break; }
+            if sock.exists() {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
 
@@ -1301,7 +1117,8 @@ mod tests {
         state.begin_drain();
         assert!(state.handle_health().draining);
         assert!(node_health(&sock).is_err());
-        let m_err = node_mount(&sock, &MountRequest { project: "p".into(), pod_id: "p1".into(), ..MountRequest::default() }).unwrap_err();
+        let m_err =
+            node_mount(&sock, &MountRequest { project: "p".into(), pod_id: "p1".into(), ..MountRequest::default() }).unwrap_err();
         assert!(m_err.to_string().contains("draining"), "{m_err:#}");
 
         server.abort();

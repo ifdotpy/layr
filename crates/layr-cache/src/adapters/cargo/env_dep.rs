@@ -17,7 +17,9 @@ fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
         cur = cur.parent()?;
     }
     let mut resolved = fs::canonicalize(cur).ok()?;
-    for part in tail.into_iter().rev() { resolved.push(part); }
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
     Some(resolved)
 }
 
@@ -25,14 +27,24 @@ fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
 /// canonicalized pair when `old_root` crosses a symlink prefix (e.g. macOS `/var -> /private/var`).
 pub(super) fn relocation_pairs(old_root: Option<&Path>, new_root: &Path) -> Vec<(String, String)> {
     let new_prefix = normalize_prefix(new_root);
-    let Some(old_path) = old_root else { return Vec::new(); };
+    let Some(old_path) = old_root else {
+        return Vec::new();
+    };
     let old_prefix = normalize_prefix(old_path);
-    if old_prefix.is_empty() || old_prefix == new_prefix { return Vec::new(); }
+    if old_prefix.is_empty() || old_prefix == new_prefix {
+        return Vec::new();
+    }
     let canon_old = canonicalize_existing_prefix(old_path).map(|p| normalize_prefix(&p));
     let canon_new = canonicalize_existing_prefix(new_root).map(|p| normalize_prefix(&p));
-    if canon_old.is_some() && canon_old == canon_new { return Vec::new(); }
+    if canon_old.is_some() && canon_old == canon_new {
+        return Vec::new();
+    }
     let mut pairs = vec![(old_prefix.clone(), new_prefix)];
-    if let (Some(co), Some(cn)) = (canon_old, canon_new) && !co.is_empty() && co != old_prefix && co != cn {
+    if let (Some(co), Some(cn)) = (canon_old, canon_new)
+        && !co.is_empty()
+        && co != old_prefix
+        && co != cn
+    {
         pairs.push((co, cn));
     }
     pairs.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
@@ -41,15 +53,18 @@ pub(super) fn relocation_pairs(old_root: Option<&Path>, new_root: &Path) -> Vec<
 
 /// Single-pass left-to-right replacement across `(old, new)` pairs in O(K*L) time.
 pub(super) fn replace_pairs<'a>(text: &'a str, pairs: &[(String, String)]) -> Cow<'a, str> {
-    if pairs.is_empty() { return Cow::Borrowed(text); }
-    let mut next: Vec<Option<usize>> = pairs.iter()
-        .map(|(old, _)| (!old.is_empty()).then(|| text.find(old.as_str())).flatten())
-        .collect();
+    if pairs.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut next: Vec<Option<usize>> =
+        pairs.iter().map(|(old, _)| (!old.is_empty()).then(|| text.find(old.as_str())).flatten()).collect();
     let (mut out, mut cursor) = (None::<String>, 0usize);
     loop {
         let mut best: Option<(usize, usize, &str)> = None;
         for (slot, (old, new)) in next.iter_mut().zip(pairs) {
-            if let Some(pos) = *slot && pos < cursor {
+            if let Some(pos) = *slot
+                && pos < cursor
+            {
                 *slot = text[cursor..].find(old.as_str()).map(|rel| cursor + rel);
             }
             if let Some(pos) = *slot
@@ -65,13 +80,18 @@ pub(super) fn replace_pairs<'a>(text: &'a str, pairs: &[(String, String)]) -> Co
         cursor = pos + len;
     }
     match out {
-        Some(mut buf) => { buf.push_str(&text[cursor..]); Cow::Owned(buf) }
+        Some(mut buf) => {
+            buf.push_str(&text[cursor..]);
+            Cow::Owned(buf)
+        }
         None => Cow::Borrowed(text),
     }
 }
 
 fn unescape_env_dep_val(raw: &str) -> Cow<'_, str> {
-    if !raw.contains('\\') { return Cow::Borrowed(raw); }
+    if !raw.contains('\\') {
+        return Cow::Borrowed(raw);
+    }
     let (mut out, mut chars) = (String::with_capacity(raw.len()), raw.chars());
     while let Some(c) = chars.next() {
         if c == '\\' {
@@ -80,7 +100,10 @@ fn unescape_env_dep_val(raw: &str) -> Cow<'_, str> {
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
                 Some('0') => out.push('\0'),
-                Some(other) => { out.push('\\'); out.push(other); }
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
                 None => out.push('\\'),
             }
         } else {
@@ -93,8 +116,14 @@ fn unescape_env_dep_val(raw: &str) -> Cow<'_, str> {
 pub(super) fn norm_win_for_match(s: &str) -> String {
     let mut bytes = s.replace('\\', "/").replace("//?/UNC/", "//").replace("//?/", "").into_bytes();
     for i in 0..bytes.len().saturating_sub(2) {
-        if bytes[i].is_ascii_uppercase() && bytes[i + 1] == b':' && bytes[i + 2] == b'/'
-            && (i == 0 || matches!(bytes[i - 1], b':' | b';' | b'=' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b',' | b'(' | b'[' | b'{'))
+        if bytes[i].is_ascii_uppercase()
+            && bytes[i + 1] == b':'
+            && bytes[i + 2] == b'/'
+            && (i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b':' | b';' | b'=' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b',' | b'(' | b'[' | b'{'
+                ))
         {
             bytes[i] = bytes[i].to_ascii_lowercase();
         }
@@ -103,17 +132,22 @@ pub(super) fn norm_win_for_match(s: &str) -> String {
 }
 
 pub(super) fn env_val_references_root(val: &str, old: &str) -> bool {
-    if old.is_empty() { return false; }
+    if old.is_empty() {
+        return false;
+    }
     let check = |hay: &str, needle: &str| -> bool {
-        if needle.is_empty() { return false; }
-        let is_before = |b: u8| matches!(b, b':' | b';' | b'=' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b',' | b'(' | b'[' | b'{');
-        let is_after = |b: u8| matches!(b, b'/' | b'\\' | b':' | b';' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b',' | b')' | b']' | b'}');
+        if needle.is_empty() {
+            return false;
+        }
+        let is_before =
+            |b: u8| matches!(b, b':' | b';' | b'=' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b',' | b'(' | b'[' | b'{');
+        let is_after = |b: u8| {
+            matches!(b, b'/' | b'\\' | b':' | b';' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b',' | b')' | b']' | b'}')
+        };
         let mut from = 0usize;
         while let Some(rel) = hay[from..].find(needle) {
             let (start, end) = (from + rel, from + rel + needle.len());
-            if (start == 0 || is_before(hay.as_bytes()[start - 1]))
-                && (end == hay.len() || is_after(hay.as_bytes()[end]))
-            {
+            if (start == 0 || is_before(hay.as_bytes()[start - 1])) && (end == hay.len() || is_after(hay.as_bytes()[end])) {
                 return true;
             }
             from = start + hay[start..].chars().next().map_or(1, char::len_utf8);
@@ -128,11 +162,15 @@ fn dep_info_has_prereq_under(text: &str, dir: &str) -> bool {
         if cfg!(windows) { Cow::Owned(norm_win_for_match(s)) } else { Cow::Borrowed(s) }
     }
     let dir = norm(dir.trim_end_matches(['/', '\\']));
-    if dir.is_empty() { return false; }
+    if dir.is_empty() {
+        return false;
+    }
     let mut found = false;
     for_each_makefile_prereq(text, false, true, |tok| {
         let tok = norm(tok);
-        if let Some(rest) = tok.strip_prefix(dir.as_ref()) && rest.starts_with('/') {
+        if let Some(rest) = tok.strip_prefix(dir.as_ref())
+            && rest.starts_with('/')
+        {
             found = true;
             return true;
         }
@@ -141,21 +179,33 @@ fn dep_info_has_prereq_under(text: &str, dir: &str) -> bool {
     found
 }
 
-pub(super) enum DepRelocate { Unchanged, Rewritten, StaleEnvDep { rewritten: bool } }
+pub(super) enum DepRelocate {
+    Unchanged,
+    Rewritten,
+    StaleEnvDep { rewritten: bool },
+}
 
 pub(super) fn relocate_dep_info_file(path: &Path, pairs: &[(String, String)]) -> Result<Result<DepRelocate, String>> {
     let (bytes, orig_mtime) = read_with_mtime(path)?;
-    if bytes.contains(&0) { return Ok(Err("corrupted Cargo dep-info (NUL byte)".into())); }
-    let Ok(text) = std::str::from_utf8(&bytes) else { return Ok(Err("corrupted Cargo dep-info (invalid UTF-8)".into())); };
+    if bytes.contains(&0) {
+        return Ok(Err("corrupted Cargo dep-info (NUL byte)".into()));
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(Err("corrupted Cargo dep-info (invalid UTF-8)".into()));
+    };
     if text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).is_some_and(|l| !l.contains(':')) {
         return Ok(Err("corrupted Cargo dep-info (missing ':' separator)".into()));
     }
-    if pairs.is_empty() { return Ok(Ok(DepRelocate::Unchanged)); }
+    if pairs.is_empty() {
+        return Ok(Ok(DepRelocate::Unchanged));
+    }
 
     let mut dep_pairs: Vec<(String, String)> = Vec::with_capacity(pairs.len() * 2);
     for (old, new) in pairs {
         let (old_esc, new_esc) = (old.replace(' ', "\\ "), new.replace(' ', "\\ "));
-        if old_esc != *old { dep_pairs.push((old_esc, new_esc.clone())); }
+        if old_esc != *old {
+            dep_pairs.push((old_esc, new_esc.clone()));
+        }
         dep_pairs.push((old.clone(), new_esc));
     }
     dep_pairs.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
@@ -183,6 +233,11 @@ pub(super) fn relocate_dep_info_file(path: &Path, pairs: &[(String, String)]) ->
         }
     }
     let rewritten = if updated != text { write_relocated(path, updated.as_bytes(), orig_mtime)? } else { false };
-    Ok(Ok(if stale_env_dep { DepRelocate::StaleEnvDep { rewritten } }
-        else if rewritten { DepRelocate::Rewritten } else { DepRelocate::Unchanged }))
+    Ok(Ok(if stale_env_dep {
+        DepRelocate::StaleEnvDep { rewritten }
+    } else if rewritten {
+        DepRelocate::Rewritten
+    } else {
+        DepRelocate::Unchanged
+    }))
 }

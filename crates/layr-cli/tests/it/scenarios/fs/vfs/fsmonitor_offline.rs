@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use crate::support::{layr_bin, RepoFixture};
+use crate::support::{RepoFixture, layr_bin};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git").current_dir(dir).args(args).output().unwrap();
@@ -32,12 +32,19 @@ fn fresh_host(home: &Path, tracks: bool) -> Arc<Mutex<Vec<String>>> {
             let mut req = Vec::new();
             let mut buf = [0u8; 4096];
             while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-                match conn.read(&mut buf) { Ok(0) | Err(_) => break, Ok(n) => req.extend_from_slice(&buf[..n]) }
+                match conn.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&buf[..n]),
+                }
             }
             let line = String::from_utf8_lossy(&req).lines().next().unwrap_or_default().to_owned();
             log.lock().unwrap().push(line);
             let body = format!(r#"{{"token":"layr:9:1","paths":[],"tracks_writable_opens":{tracks}}}"#);
-            let _ = write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
         }
     });
     let state = serde_json::json!({
@@ -59,16 +66,23 @@ fn offline_fsmonitor_token_makes_git_recheck_after_the_host_returns() {
     git(main, &["config", "--worktree", "core.fsmonitorHookVersion", "2"]);
 
     // No host: Git checks every file, finds the tree clean and marks the entries valid.
-    let out = Command::new("git").current_dir(main).args(["status", "--porcelain"]).env("GIT_TRACE_FSMONITOR", "1").output().unwrap();
+    let out =
+        Command::new("git").current_dir(main).args(["status", "--porcelain"]).env("GIT_TRACE_FSMONITOR", "1").output().unwrap();
     assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
     let trace = String::from_utf8_lossy(&out.stderr);
-    assert!(trace.contains("mark_fsmonitor_clean 'a'") && trace.contains("write fsmonitor extension successful 'layr:offline'"), "{trace}");
+    assert!(
+        trace.contains("mark_fsmonitor_clean 'a'") && trace.contains("write fsmonitor extension successful 'layr:offline'"),
+        "{trace}"
+    );
 
     // A host comes back with an empty change log; the edit happened while nobody watched.
     let seen = fresh_host(fx.sb.home(), true);
     fs::write(main.join("a"), "two, longer\n").unwrap();
     assert_eq!(git(main, &["status", "--porcelain"]), " M a\n");
-    assert!(seen.lock().unwrap().iter().any(|l| l.contains("/_host/fsmonitor") && l.contains("token=layr%3Aoffline")), "{seen:?}");
+    assert!(
+        seen.lock().unwrap().iter().any(|l| l.contains("/_host/fsmonitor") && l.contains("token=layr%3Aoffline")),
+        "{seen:?}"
+    );
 }
 
 /// A host that does not list files open for writing (an older extension) may miss a write
@@ -88,9 +102,13 @@ fn a_host_without_writable_open_tracking_is_not_trusted() {
     // The same position from a host that cannot see mapped writes is not trusted.
     let seen = fresh_host(fx.sb.home(), false);
     fs::write(main.join("a"), "two, longer\n").unwrap();
-    let out = Command::new("git").current_dir(main).args(["status", "--porcelain"]).env("GIT_TRACE_FSMONITOR", "1").output().unwrap();
+    let out =
+        Command::new("git").current_dir(main).args(["status", "--porcelain"]).env("GIT_TRACE_FSMONITOR", "1").output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), " M a\n");
     let trace = String::from_utf8_lossy(&out.stderr);
-    assert!(trace.contains("read fsmonitor extension successful 'layr:9:1'") && trace.contains("successful 'layr:offline'"), "{trace}");
+    assert!(
+        trace.contains("read fsmonitor extension successful 'layr:9:1'") && trace.contains("successful 'layr:offline'"),
+        "{trace}"
+    );
     assert!(seen.lock().unwrap().iter().any(|l| l.contains("token=layr%3A9%3A1")), "{seen:?}");
 }

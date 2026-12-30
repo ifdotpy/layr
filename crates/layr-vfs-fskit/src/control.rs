@@ -5,12 +5,12 @@
 //! wakeup fd so `stop()` / `layr_vfs_project_close()` shuts down instantly with
 //! zero polling and removes the socket file cleanly.
 
-use crate::{parse_layers_json, parse_layers_value, Errno, ProjectState};
+use crate::{Errno, ProjectState, parse_layers_json, parse_layers_value};
 use layr_objects::fsutil::parse_query_form;
 use layr_vfs_core::overlap::{collect_line_overlaps, collect_line_who_else};
 use layr_vfs_core::{LayerSpec, LineVfs, VfsError, VfsResult, WritePolicy};
-use serde::{de::DeserializeOwned, Deserialize};
-use serde_json::{json, Value};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Read, Write};
@@ -18,7 +18,7 @@ use std::net::TcpListener;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -136,7 +136,9 @@ impl Drop for ControlServer {
         self.shutdown.store(true, Ordering::SeqCst);
         // The only write to this pipe, so it always has room and cannot block.
         let _ = self.wake.1.write_all(&[1]);
-        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
         let (lock, cvar) = &*self.in_flight;
         if let Ok(guard) = lock.lock() {
             let _ = cvar.wait_timeout_while(guard, Duration::from_secs(2), |cnt| *cnt > 0);
@@ -152,13 +154,19 @@ impl Drop for InFlightGuard {
         let (lock, cvar) = &*self.0;
         if let Ok(mut g) = lock.lock() {
             *g = g.saturating_sub(1);
-            if *g == 0 { cvar.notify_all(); }
+            if *g == 0 {
+                cvar.notify_all();
+            }
         }
     }
 }
 
 fn accept_loop(
-    listener: ControlListener, wake_rx: &PipeReader, state: Arc<ProjectState>, shutdown: Arc<AtomicBool>, in_flight: InFlight,
+    listener: ControlListener,
+    wake_rx: &PipeReader,
+    state: Arc<ProjectState>,
+    shutdown: Arc<AtomicBool>,
+    in_flight: InFlight,
 ) {
     let listener_fd = listener.raw_fd();
     while !shutdown.load(Ordering::Acquire) {
@@ -167,20 +175,34 @@ fn accept_loop(
             libc::pollfd { fd: wake_rx.as_raw_fd(), events: libc::POLLIN, revents: 0 },
         ];
         if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted { continue; }
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
             break;
         }
-        if shutdown.load(Ordering::Acquire) || (fds[1].revents & libc::POLLIN) != 0 { break; }
-        if (fds[0].revents & libc::POLLIN) == 0 { continue; }
+        if shutdown.load(Ordering::Acquire) || (fds[1].revents & libc::POLLIN) != 0 {
+            break;
+        }
+        if (fds[0].revents & libc::POLLIN) == 0 {
+            continue;
+        }
         loop {
-            if shutdown.load(Ordering::Acquire) { return; }
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
             let res = match &listener {
                 ControlListener::Unix(ul) => ul.accept().map(|(s, _)| {
-                    let _ = (s.set_nonblocking(false), s.set_read_timeout(Some(IO_TIMEOUT)), s.set_write_timeout(Some(IO_TIMEOUT)));
+                    let _ =
+                        (s.set_nonblocking(false), s.set_read_timeout(Some(IO_TIMEOUT)), s.set_write_timeout(Some(IO_TIMEOUT)));
                     spawn_conn(s, None, &state, &in_flight);
                 }),
                 ControlListener::Tcp { listener: tl, token } => tl.accept().map(|(s, _)| {
-                    let _ = (s.set_nodelay(true), s.set_nonblocking(false), s.set_read_timeout(Some(IO_TIMEOUT)), s.set_write_timeout(Some(IO_TIMEOUT)));
+                    let _ = (
+                        s.set_nodelay(true),
+                        s.set_nonblocking(false),
+                        s.set_read_timeout(Some(IO_TIMEOUT)),
+                        s.set_write_timeout(Some(IO_TIMEOUT)),
+                    );
                     spawn_conn(s, Some(token.clone()), &state, &in_flight);
                 }),
             };
@@ -194,7 +216,10 @@ fn accept_loop(
 }
 
 fn spawn_conn<S: Read + Write + Send + 'static>(
-    mut stream: S, required_token: Option<String>, state: &Arc<ProjectState>, in_flight: &InFlight,
+    mut stream: S,
+    required_token: Option<String>,
+    state: &Arc<ProjectState>,
+    in_flight: &InFlight,
 ) {
     let can_spawn = in_flight.0.lock().is_ok_and(|mut g| (*g < MAX_CONCURRENT_CONNS).then(|| *g += 1).is_some());
     if can_spawn {
@@ -280,35 +305,52 @@ fn handle_connection<S: Read + Write>(stream: S, required_token: Option<&str>, s
 fn read_line_capped<R: BufRead>(reader: &mut R, max_remaining: &mut usize) -> Result<Option<String>, HttpResponse> {
     let mut line = String::new();
     let n = reader.read_line(&mut line).map_err(|e| HttpResponse::error(400, format!("read error: {e}")))?;
-    if n == 0 { return Ok(None); }
-    if n > *max_remaining { return Err(HttpResponse::error(413, "HTTP headers too large")); }
+    if n == 0 {
+        return Ok(None);
+    }
+    if n > *max_remaining {
+        return Err(HttpResponse::error(413, "HTTP headers too large"));
+    }
     *max_remaining -= n;
     Ok(Some(line))
 }
 
 fn parse_http_request<R: BufRead>(reader: &mut R) -> Result<Option<HttpRequest>, HttpResponse> {
     let mut budget = MAX_HEADER_BYTES;
-    let Some(req_line) = read_line_capped(reader, &mut budget)? else { return Ok(None); };
+    let Some(req_line) = read_line_capped(reader, &mut budget)? else {
+        return Ok(None);
+    };
     let mut parts = req_line.trim_end_matches(['\r', '\n']).split_whitespace();
     let method = parts.next().ok_or_else(|| HttpResponse::error(400, "missing HTTP method"))?.to_string();
     let target = parts.next().ok_or_else(|| HttpResponse::error(400, "missing HTTP request target"))?;
     parts.next().filter(|s| s.starts_with("HTTP/")).ok_or_else(|| HttpResponse::error(400, "invalid HTTP version"))?;
-    let (path, query) = target.split_once('?').map_or((target.to_string(), String::new()), |(p, q)| (p.to_string(), q.to_string()));
+    let (path, query) =
+        target.split_once('?').map_or((target.to_string(), String::new()), |(p, q)| (p.to_string(), q.to_string()));
     let (mut content_length, mut chunked, mut auth_token) = (None, false, None);
     loop {
-        let Some(hdr_line) = read_line_capped(reader, &mut budget)? else { return Err(HttpResponse::error(400, "unexpected EOF in HTTP headers")); };
+        let Some(hdr_line) = read_line_capped(reader, &mut budget)? else {
+            return Err(HttpResponse::error(400, "unexpected EOF in HTTP headers"));
+        };
         let trimmed = hdr_line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() { break; }
+        if trimmed.is_empty() {
+            break;
+        }
         if let Some((name, val)) = trimmed.split_once(':') {
             let (lname, val) = (name.trim().to_ascii_lowercase(), val.trim());
             match lname.as_str() {
                 "content-length" => {
                     let len = val.parse::<usize>().map_err(|_| HttpResponse::error(400, "invalid Content-Length"))?;
-                    if len > MAX_BODY_BYTES { return Err(HttpResponse::error(413, "request body too large")); }
+                    if len > MAX_BODY_BYTES {
+                        return Err(HttpResponse::error(413, "request body too large"));
+                    }
                     content_length = Some(len);
                 }
                 "transfer-encoding" if val.to_ascii_lowercase().contains("chunked") => chunked = true,
-                "authorization" => if let Some(tok) = val.strip_prefix("Bearer ").or_else(|| val.strip_prefix("bearer ")) { auth_token = Some(tok.trim().to_string()); },
+                "authorization" => {
+                    if let Some(tok) = val.strip_prefix("Bearer ").or_else(|| val.strip_prefix("bearer ")) {
+                        auth_token = Some(tok.trim().to_string());
+                    }
+                }
                 "x-layr-token" => auth_token = Some(val.to_string()),
                 _ => {}
             }
@@ -338,11 +380,15 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, HttpResponse
         if chunk_len == 0 {
             loop {
                 size_line.clear();
-                if reader.read_line(&mut size_line).unwrap_or(0) == 0 || size_line.trim_end_matches(['\r', '\n']).is_empty() { break; }
+                if reader.read_line(&mut size_line).unwrap_or(0) == 0 || size_line.trim_end_matches(['\r', '\n']).is_empty() {
+                    break;
+                }
             }
             break;
         }
-        if out.len().saturating_add(chunk_len) > MAX_BODY_BYTES { return Err(HttpResponse::error(413, "chunked body too large")); }
+        if out.len().saturating_add(chunk_len) > MAX_BODY_BYTES {
+            return Err(HttpResponse::error(413, "chunked body too large"));
+        }
         let start = out.len();
         out.resize(start + chunk_len, 0);
         reader.read_exact(&mut out[start..]).map_err(|e| HttpResponse::error(400, format!("short chunk body: {e}")))?;
@@ -441,20 +487,26 @@ struct SwitchBaseRequest {
     clear_paths: Vec<String>,
 }
 
-fn default_true() -> bool { true }
+fn default_true() -> bool {
+    true
+}
 
 fn parse_optional_layers(val: Option<&Value>, default_mtime: i64) -> Result<Vec<LayerSpec>, HttpResponse> {
     match val {
         None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::String(s)) => parse_layers_json(s, default_mtime)
-            .map_err(|_| HttpResponse::error(400, "invalid layers_json string")),
-        Some(other) => parse_layers_value(other, default_mtime)
-            .map_err(|_| HttpResponse::error(400, "invalid layers_json array")),
+        Some(Value::String(s)) => {
+            parse_layers_json(s, default_mtime).map_err(|_| HttpResponse::error(400, "invalid layers_json string"))
+        }
+        Some(other) => {
+            parse_layers_value(other, default_mtime).map_err(|_| HttpResponse::error(400, "invalid layers_json array"))
+        }
     }
 }
 
 fn set_managed_links(vfs: &LineVfs, links: &BTreeMap<String, String>) -> VfsResult<()> {
-    for (rel, target) in links { vfs.set_managed_link(rel, target)?; }
+    for (rel, target) in links {
+        vfs.set_managed_link(rel, target)?;
+    }
     Ok(())
 }
 
@@ -506,7 +558,9 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> Result<HttpRespo
         }
         ("POST", "/_host/remove-line") => {
             let r: RemoveLineRequest = parse_body(req)?;
-            state.project.remove_line_if_unchanged(&r.line_name, r.expected_token.as_deref())?
+            state
+                .project
+                .remove_line_if_unchanged(&r.line_name, r.expected_token.as_deref())?
                 .ok_or_else(|| not_mounted("line", &r.line_name))?;
             json!({ "ok": true, "token_checked": r.expected_token.is_some() })
         }
@@ -538,7 +592,8 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> Result<HttpRespo
         ("POST", "/_host/rollback") => {
             let r: RollbackRequest = parse_body(req)?;
             let vfs = mounted_line(state, &r.line_name)?;
-            let target = r.epoch
+            let target = r
+                .epoch
                 .or_else(|| vfs.epochs().iter().rev().find(|e| e.frozen).map(|e| e.epoch_id))
                 .ok_or_else(|| HttpResponse::error(400, "no checkpoints saved on live mount"))?;
             vfs.rollback(target)?;
@@ -553,7 +608,9 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> Result<HttpRespo
             json!({ "ok": true })
         }
         ("GET", "/_host/overlaps") => {
-            let line = parse_query_form(&req.query).remove("line").filter(|s| !s.is_empty())
+            let line = parse_query_form(&req.query)
+                .remove("line")
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| HttpResponse::error(400, "missing 'line' query param"))?;
             let siblings = mounted_lines(state).filter(|(name, _)| *name != line).collect();
             json!({ "overlaps": collect_line_overlaps(state.project.line(&line).as_deref(), siblings) })
@@ -580,7 +637,9 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> Result<HttpRespo
         }
         ("GET", "/_host/fsmonitor") => {
             let mut params = parse_query_form(&req.query);
-            let line = params.remove("line").filter(|s| !s.is_empty())
+            let line = params
+                .remove("line")
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| HttpResponse::error(400, "missing 'line' query parameter"))?;
             let vfs = mounted_line(state, &line)?;
             let (token, paths) = vfs.fsmonitor_query_v2(params.get("token").map_or("0", String::as_str));

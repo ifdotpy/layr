@@ -1,6 +1,6 @@
 //! Small helpers shared by the peer, policy and transport modules.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use std::path::{Path, PathBuf};
 
 /// Location of a project's metadata database below `home`.

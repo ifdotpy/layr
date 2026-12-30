@@ -9,13 +9,10 @@ use crate::peer::{decode_box_public, derive_peer_id, register_peer_in_home};
 use crate::protocol::{block_on_net, build_http_client};
 use crate::remote::{cloud_base_url, peer_base_url};
 use crate::util::project_db_path;
-use anyhow::{bail, Context, Result};
-use layr_core::{
-    now_unix, CacheSyncPolicy, GlobalConfig, LayerVisibility, PeerRecord, RemotePolicyConfig, Repo,
-    SyncMode,
-};
-use layr_objects::{unwrap_layer_key, WrappedLayerKey};
-use rand::{rngs::SysRng, TryRng};
+use anyhow::{Context, Result, bail};
+use layr_core::{CacheSyncPolicy, GlobalConfig, LayerVisibility, PeerRecord, RemotePolicyConfig, Repo, SyncMode, now_unix};
+use layr_objects::{WrappedLayerKey, unwrap_layer_key};
+use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -51,10 +48,7 @@ pub fn generate_pair_code() -> String {
 }
 
 fn normalize_code(code: &str) -> String {
-    code.chars()
-        .filter(|c| !c.is_whitespace() && *c != '-')
-        .map(|c| c.to_ascii_uppercase())
-        .collect()
+    code.chars().filter(|c| !c.is_whitespace() && *c != '-').map(|c| c.to_ascii_uppercase()).collect()
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -96,27 +90,13 @@ pub struct ConsumedPairGrant {
 impl PeerPairState {
     /// Create a fresh single-use pairing state with an automatically generated 8-char code
     /// and default full capabilities (`read`, `write`, `run`).
-    pub fn generate(
-        ttl_secs: u64,
-        granted_layers: Vec<String>,
-        project: Option<String>,
-    ) -> Self {
-        Self::generate_with_caps(
-            ttl_secs,
-            vec!["read".into(), "write".into(), "run".into()],
-            granted_layers,
-            project,
-        )
+    pub fn generate(ttl_secs: u64, granted_layers: Vec<String>, project: Option<String>) -> Self {
+        Self::generate_with_caps(ttl_secs, vec!["read".into(), "write".into(), "run".into()], granted_layers, project)
     }
 
     /// Create a fresh single-use pairing state with explicit base capabilities (`base_caps`)
     /// and an optional list of private `layers` to unlock.
-    pub fn generate_with_caps(
-        ttl_secs: u64,
-        base_caps: Vec<String>,
-        layers: Vec<String>,
-        project: Option<String>,
-    ) -> Self {
+    pub fn generate_with_caps(ttl_secs: u64, base_caps: Vec<String>, layers: Vec<String>, project: Option<String>) -> Self {
         let code = generate_pair_code();
         Self::with_code_and_caps(code, ttl_secs, base_caps, layers, project)
     }
@@ -132,11 +112,8 @@ impl PeerPairState {
     ) -> Self {
         let display_code = code.into();
         let normalized_code = normalize_code(&display_code);
-        let mut caps: BTreeSet<String> = base_caps
-            .into_iter()
-            .map(|c| c.trim().to_string())
-            .filter(|c| !c.is_empty() && !c.starts_with("layer:"))
-            .collect();
+        let mut caps: BTreeSet<String> =
+            base_caps.into_iter().map(|c| c.trim().to_string()).filter(|c| !c.is_empty() && !c.starts_with("layer:")).collect();
         let clean_layers: Vec<String> = granted_layers
             .into_iter()
             .map(|l| l.trim().to_string())
@@ -185,21 +162,24 @@ impl PeerPairState {
             bail!("pairing code has expired");
         }
         let submitted = normalize_code(submitted_code);
-        if submitted.is_empty()
-            || !constant_time_eq(submitted.as_bytes(), guard.normalized_code.as_bytes())
-        {
+        if submitted.is_empty() || !constant_time_eq(submitted.as_bytes(), guard.normalized_code.as_bytes()) {
             bail!("invalid pairing code");
         }
         let caller = (peer_id.to_string(), pub_sign.to_string(), pub_box.to_string());
-        if let Some(prev) = &guard.consumed_by && prev != &caller {
+        if let Some(prev) = &guard.consumed_by
+            && prev != &caller
+        {
             bail!("pairing code has already been used");
         }
         guard.consumed_by = Some(caller);
-        Ok((ConsumedPairGrant {
-            granted_layers: guard.granted_layers.clone(),
-            granted_caps: guard.granted_caps.clone(),
-            project: guard.project.clone(),
-        }, guard.completed_response.clone()))
+        Ok((
+            ConsumedPairGrant {
+                granted_layers: guard.granted_layers.clone(),
+                granted_caps: guard.granted_caps.clone(),
+                project: guard.project.clone(),
+            },
+            guard.completed_response.clone(),
+        ))
     }
 
     pub fn record_completed(&self, resp: PairResponse) {
@@ -259,11 +239,7 @@ pub struct PairOutcome {
 }
 
 /// Server-side handler for `POST /v2/pair`.
-pub fn handle_pair_request(
-    home: &Path,
-    pair_state: &PeerPairState,
-    req: PairRequest,
-) -> Result<PairResponse> {
+pub fn handle_pair_request(home: &Path, pair_state: &PeerPairState, req: PairRequest) -> Result<PairResponse> {
     // 1. Validate joining peer's cryptographic identity BEFORE consuming the code.
     let expected_id = derive_peer_id(&req.pub_sign)?;
     if req.peer_id != expected_id {
@@ -281,14 +257,17 @@ pub fn handle_pair_request(
     }
 
     // 3. Determine effective private layers and capabilities (never implicitly grant `layer:*` or `run`).
-    let requested_private: BTreeSet<String> = req.requested_layers.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && s != "main").collect();
+    let requested_private: BTreeSet<String> =
+        req.requested_layers.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && s != "main").collect();
     let effective_layers: Vec<String> = if requested_private.is_empty() {
         grant.granted_layers.clone()
     } else {
         grant.granted_layers.iter().filter(|l| requested_private.contains(*l)).cloned().collect()
     };
     let mut caps: BTreeSet<String> = grant.granted_caps.iter().filter(|c| !c.starts_with("layer:")).cloned().collect();
-    for l in &effective_layers { caps.insert(format!("layer:{l}")); }
+    for l in &effective_layers {
+        caps.insert(format!("layer:{l}"));
+    }
     let granted_caps: Vec<String> = caps.into_iter().collect();
 
     let joining_peer = PeerRecord {
@@ -303,27 +282,39 @@ pub fn handle_pair_request(
     // 4. Target projects on server + peer registration.
     let target_projects: Vec<String> = if let Some(p) = grant.project.as_deref() {
         vec![p.to_string()]
-    } else if let Some(p) = req.project.as_deref() && project_db_path(home, p).is_file() {
+    } else if let Some(p) = req.project.as_deref()
+        && project_db_path(home, p).is_file()
+    {
         vec![p.to_string()]
     } else {
         Repo::list_projects(home).unwrap_or_default()
     };
     register_peer_in_home(home, None, &joining_peer)?;
-    for proj in &target_projects { let _ = register_peer_in_home(home, Some(proj), &joining_peer); }
+    for proj in &target_projects {
+        let _ = register_peer_in_home(home, Some(proj), &joining_peer);
+    }
 
     // 5. Wrap any granted private layer keys for the joining peer via X25519 `wrap_layer_key`.
     let mut granted_layers_out = Vec::new();
     for proj in &target_projects {
-        let Ok(repo) = Repo::open(home, proj) else { continue; };
+        let Ok(repo) = Repo::open(home, proj) else {
+            continue;
+        };
         for layer_name in &effective_layers {
-            if !repo.list_layers()?.iter().any(|l| l.name == *layer_name && l.visibility.is_encrypted()) { continue; }
+            if !repo.list_layers()?.iter().any(|l| l.name == *layer_name && l.visibility.is_encrypted()) {
+                continue;
+            }
             if repo.grant_layer_to_peer(layer_name, &req.peer_id, &peer_box_pub).is_ok()
                 && let Some(updated) = repo.list_layers()?.into_iter().find(|l| l.name == *layer_name)
                 && let Some(wk) = updated.wrapped_keys.into_iter().find(|w| w.peer_id == req.peer_id)
             {
                 granted_layers_out.push(PairGrantedLayer {
-                    project: proj.clone(), layer_name: layer_name.clone(),
-                    visibility: updated.visibility, key_id: updated.key_id, paths: updated.paths, wrapped_key: wk,
+                    project: proj.clone(),
+                    layer_name: layer_name.clone(),
+                    visibility: updated.visibility,
+                    key_id: updated.key_id,
+                    paths: updated.paths,
+                    wrapped_key: wk,
                 });
             }
         }
@@ -331,9 +322,12 @@ pub fn handle_pair_request(
 
     let server_cfg = GlobalConfig::load_or_init(home)?;
     let resp = PairResponse {
-        peer_id: server_cfg.peer.id, name: server_cfg.peer.name,
-        pub_sign: server_cfg.peer.sign_public_b64, pub_box: server_cfg.peer.box_public_b64,
-        granted_caps, granted_layers: granted_layers_out,
+        peer_id: server_cfg.peer.id,
+        name: server_cfg.peer.name,
+        pub_sign: server_cfg.peer.sign_public_b64,
+        pub_box: server_cfg.peer.box_public_b64,
+        granted_caps,
+        granted_layers: granted_layers_out,
     };
     pair_state.record_completed(resp.clone());
     Ok(resp)
@@ -396,12 +390,7 @@ pub async fn pair_with_peer_async(
     };
 
     let client = build_http_client()?;
-    let resp = client
-        .post(&url)
-        .json(&req_body)
-        .send()
-        .await
-        .with_context(|| format!("POST {url}"))?;
+    let resp = client.post(&url).json(&req_body).send().await.with_context(|| format!("POST {url}"))?;
 
     let status = resp.status();
     if !status.is_success() {
@@ -413,10 +402,7 @@ pub async fn pair_with_peer_async(
     // Cryptographically verify the server's peer_id matches its Ed25519 public key.
     let expected_server_id = derive_peer_id(&pair_resp.pub_sign)?;
     if pair_resp.peer_id != expected_server_id {
-        bail!(
-            "server peer_id '{}' does not match its Ed25519 public key",
-            pair_resp.peer_id
-        );
+        bail!("server peer_id '{}' does not match its Ed25519 public key", pair_resp.peer_id);
     }
     let _ = decode_box_public(&pair_resp.pub_box)?;
 
@@ -445,9 +431,11 @@ pub async fn pair_with_peer_async(
     // Also include any layer:<name> capabilities returned by server (e.g. zero-knowledge sync)
     for cap in &pair_resp.granted_caps {
         if let Some(lname) = cap.strip_prefix("layer:")
-            && !lname.is_empty() && lname != "*" {
-                layers_allowed.insert(lname.to_string());
-            }
+            && !lname.is_empty()
+            && lname != "*"
+        {
+            layers_allowed.insert(lname.to_string());
+        }
     }
 
     // Save the remote into `~/.layr/config.toml` with symmetric LAN defaults.
@@ -481,20 +469,11 @@ pub async fn pair_with_peer_async(
         }
     }
 
-    Ok(PairOutcome {
-        remote_name,
-        remote_policy,
-        server_peer,
-        unlocked_layers,
-    })
+    Ok(PairOutcome { remote_name, remote_policy, server_peer, unlocked_layers })
 }
 
 fn upsert_wrapped_layer(repo: &Repo, gl: &PairGrantedLayer) -> Result<()> {
-    let vis = if gl.visibility.is_encrypted() {
-        gl.visibility.clone()
-    } else {
-        layr_core::LayerVisibility::Private
-    };
+    let vis = if gl.visibility.is_encrypted() { gl.visibility.clone() } else { layr_core::LayerVisibility::Private };
     let rec = layr_core::LayerRecord {
         name: gl.layer_name.clone(),
         visibility: vis,
@@ -509,7 +488,10 @@ fn upsert_wrapped_layer(repo: &Repo, gl: &PairGrantedLayer) -> Result<()> {
         let mut candidate = existing.clone();
         let mut changed = false;
         if let Some(ex) = candidate.iter_mut().find(|l| l.name == rec.name) {
-            if ex.paths.is_empty() { ex.paths = rec.paths.clone(); changed = true; }
+            if ex.paths.is_empty() {
+                ex.paths = rec.paths.clone();
+                changed = true;
+            }
         } else {
             candidate.push(rec.clone());
             changed = true;
@@ -529,7 +511,8 @@ fn upsert_wrapped_layer(repo: &Repo, gl: &PairGrantedLayer) -> Result<()> {
 }
 
 fn sanitize_remote_name(name: &str, fallback_id: &str) -> String {
-    let clean: String = name.trim().chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '-' }).collect();
+    let clean: String =
+        name.trim().chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '-' }).collect();
     if clean.is_empty() { format!("peer-{}", &fallback_id[..fallback_id.len().min(8)]) } else { clean }
 }
 

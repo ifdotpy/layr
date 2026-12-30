@@ -21,10 +21,7 @@ pub struct MtimePolicy {
 impl MtimePolicy {
     /// Create a new policy with the given warm-cache `baseline_mtime` (Unix seconds).
     pub fn new(baseline_mtime: i64) -> Self {
-        Self {
-            baseline_mtime: AtomicI64::new(baseline_mtime),
-            default_lower_mtime: AtomicI64::new(baseline_mtime),
-        }
+        Self { baseline_mtime: AtomicI64::new(baseline_mtime), default_lower_mtime: AtomicI64::new(baseline_mtime) }
     }
 
     #[inline]

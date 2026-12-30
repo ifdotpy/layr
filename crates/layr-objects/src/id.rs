@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::str::FromStr;
@@ -8,25 +8,35 @@ macro_rules! impl_hex_id {
         impl $name {
             pub const LEN: usize = $len;
             pub const ZERO: Self = Self([0u8; $len]);
-            pub fn to_hex(&self) -> String { hex::encode(self.0) }
-            pub fn short(&self) -> String { self.to_hex()[..$short].to_string() }
-            pub fn bucket(&self) -> String { format!("{:02x}", self.0[0]) }
+            pub fn to_hex(&self) -> String {
+                hex::encode(self.0)
+            }
+            pub fn short(&self) -> String {
+                self.to_hex()[..$short].to_string()
+            }
+            pub fn bucket(&self) -> String {
+                format!("{:02x}", self.0[0])
+            }
             pub fn from_hex(s: &str) -> Result<Self> {
                 let s = s.trim();
                 let mut out = [0u8; $len];
                 if s.len() != $len * 2 {
                     anyhow::bail!(
                         "invalid {} hex length: expected {} hex chars ({} bytes), got {} ('{s}')",
-                        stringify!($name), $len * 2, $len, s.len()
+                        stringify!($name),
+                        $len * 2,
+                        $len,
+                        s.len()
                     );
                 }
-                hex::decode_to_slice(s, &mut out)
-                    .map_err(|e| anyhow!("invalid {} hex '{s}': {e}", stringify!($name)))?;
+                hex::decode_to_slice(s, &mut out).map_err(|e| anyhow!("invalid {} hex '{s}': {e}", stringify!($name)))?;
                 Ok(Self(out))
             }
         }
         impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(&self.to_hex()) }
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.to_hex())
+            }
         }
         impl fmt::Debug for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -35,7 +45,9 @@ macro_rules! impl_hex_id {
         }
         impl FromStr for $name {
             type Err = anyhow::Error;
-            fn from_str(s: &str) -> Result<Self> { Self::from_hex(s) }
+            fn from_str(s: &str) -> Result<Self> {
+                Self::from_hex(s)
+            }
         }
         impl Serialize for $name {
             fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {

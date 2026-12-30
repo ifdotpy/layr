@@ -3,7 +3,7 @@
 //! (`action_cache.rs`) and the build-graph adapters.
 
 use anyhow::{Context, Result};
-use layr_core::{now_unix, ProjectDb};
+use layr_core::{ProjectDb, now_unix};
 use layr_objects::ObjectId;
 use rusqlite::params;
 use serde::de::DeserializeOwned;
@@ -42,7 +42,9 @@ pub(crate) fn open_lock_file(path: &Path, write: bool) -> std::io::Result<Option
     let Some(meta) = layr_objects::fsutil::lstat_opt(path)? else { return Ok(None) };
     regular(meta)?;
     let file = layr_objects::fsutil::opt_io(layr_objects::fsutil::open_nofollow(path, write, false))?;
-    if let Some(file) = &file { regular(file.metadata()?)?; }
+    if let Some(file) = &file {
+        regular(file.metadata()?)?;
+    }
     Ok(file)
 }
 
@@ -61,12 +63,16 @@ pub(crate) fn resolve_no_symlink(base: &Path, p: &str) -> std::result::Result<Op
             Component::RootDir => cur.push(c.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                if !cur.as_os_str().is_empty() && !check(&cur)? { return Ok(None); }
+                if !cur.as_os_str().is_empty() && !check(&cur)? {
+                    return Ok(None);
+                }
                 cur.pop();
             }
             Component::Normal(s) => {
                 cur.push(s);
-                if !check(&cur)? { return Ok(None); }
+                if !check(&cur)? {
+                    return Ok(None);
+                }
             }
         }
     }
@@ -85,9 +91,15 @@ pub(crate) fn resolve_under(cwd: &Path, p: &Path) -> PathBuf {
 pub(crate) fn find_makefile_rule_colon(line: &str) -> Option<usize> {
     let (bytes, mut i) = (line.as_bytes(), 0usize);
     while i < bytes.len() {
-        if bytes[i] == b'\\' { i += 2; continue; }
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
         if bytes[i] == b':' {
-            if i == 1 && bytes[0].is_ascii_alphabetic() && matches!(bytes.get(2), Some(b'/' | b'\\')) { i += 1; continue; }
+            if i == 1 && bytes[0].is_ascii_alphabetic() && matches!(bytes.get(2), Some(b'/' | b'\\')) {
+                i += 1;
+                continue;
+            }
             return Some(i);
         }
         i += 1;
@@ -113,34 +125,66 @@ pub(crate) fn find_ninja_rule_colon(line: &str) -> Option<usize> {
 pub(crate) fn tokenize_makefile_prereqs(rest: &str, ninja: bool, mut on_tok: impl FnMut(String)) {
     let (mut cur, mut iter) = (String::new(), rest.chars());
     let mut flush = |cur: &mut String| {
-        if ninja && cur.ends_with(':') { cur.pop(); }
-        if !cur.is_empty() { on_tok(std::mem::take(cur)); }
+        if ninja && cur.ends_with(':') {
+            cur.pop();
+        }
+        if !cur.is_empty() {
+            on_tok(std::mem::take(cur));
+        }
     };
     while let Some(ch) = iter.next() {
         if ch == '\\' {
             if ninja {
                 let mut n = 1usize;
-                while iter.as_str().starts_with('\\') { iter.next(); n += 1; }
+                while iter.as_str().starts_with('\\') {
+                    iter.next();
+                    n += 1;
+                }
                 match iter.as_str().chars().next() {
-                    Some(' ') if n % 2 == 1 => { cur.extend(std::iter::repeat_n('\\', n / 2)); cur.push(iter.next().unwrap()); }
+                    Some(' ') if n % 2 == 1 => {
+                        cur.extend(std::iter::repeat_n('\\', n / 2));
+                        cur.push(iter.next().unwrap());
+                    }
                     Some(' ') => cur.extend(std::iter::repeat_n('\\', n)),
-                    Some('#') => { cur.extend(std::iter::repeat_n('\\', n - 1)); cur.push('#'); iter.next(); }
+                    Some('#') => {
+                        cur.extend(std::iter::repeat_n('\\', n - 1));
+                        cur.push('#');
+                        iter.next();
+                    }
                     Some(':') => {
                         iter.next();
-                        if iter.as_str().is_empty() || iter.as_str().starts_with([' ', '\t', '\r', '\n']) { cur.extend(std::iter::repeat_n('\\', n)); }
-                        else { cur.extend(std::iter::repeat_n('\\', n - 1)); cur.push(':'); }
+                        if iter.as_str().is_empty() || iter.as_str().starts_with([' ', '\t', '\r', '\n']) {
+                            cur.extend(std::iter::repeat_n('\\', n));
+                        } else {
+                            cur.extend(std::iter::repeat_n('\\', n - 1));
+                            cur.push(':');
+                        }
                     }
-                    Some('\r') if n == 1 => { iter.next(); flush(&mut cur); }
-                    Some(c) if !matches!(c, '\r' | '\n') => { cur.extend(std::iter::repeat_n('\\', n)); cur.push(c); iter.next(); }
+                    Some('\r') if n == 1 => {
+                        iter.next();
+                        flush(&mut cur);
+                    }
+                    Some(c) if !matches!(c, '\r' | '\n') => {
+                        cur.extend(std::iter::repeat_n('\\', n));
+                        cur.push(c);
+                        iter.next();
+                    }
                     _ => cur.extend(std::iter::repeat_n('\\', n)),
                 }
                 continue;
             }
-            if iter.as_str().chars().next().is_some_and(|n| matches!(n, ' ' | '#' | '\\' | ':')) { cur.push(iter.next().unwrap()); continue; }
+            if iter.as_str().chars().next().is_some_and(|n| matches!(n, ' ' | '#' | '\\' | ':')) {
+                cur.push(iter.next().unwrap());
+                continue;
+            }
             cur.push(ch);
-        } else if ninja && ch == '$' && iter.as_str().starts_with('$') { cur.push(iter.next().unwrap()); }
-        else if (!ninja && ch.is_ascii_whitespace()) || (ninja && is_ninja_sep_char(ch)) { flush(&mut cur); }
-        else { cur.push(ch); }
+        } else if ninja && ch == '$' && iter.as_str().starts_with('$') {
+            cur.push(iter.next().unwrap());
+        } else if (!ninja && ch.is_ascii_whitespace()) || (ninja && is_ninja_sep_char(ch)) {
+            flush(&mut cur);
+        } else {
+            cur.push(ch);
+        }
     }
     flush(&mut cur);
 }
@@ -150,13 +194,30 @@ pub(crate) fn for_each_makefile_prereq(text: &str, ninja: bool, first_rule_only:
     let mut cont = String::new();
     for raw_line in text.lines().chain(std::iter::once("")) {
         let trimmed = raw_line.trim_end_matches('\r');
-        if let Some(stripped) = trimmed.strip_suffix('\\') { cont.push_str(stripped); cont.push(' '); continue; }
-        let line = if cont.is_empty() { trimmed.to_owned() } else { cont.push_str(trimmed); std::mem::take(&mut cont) };
-        if line.trim_start().starts_with('#') { continue; }
+        if let Some(stripped) = trimmed.strip_suffix('\\') {
+            cont.push_str(stripped);
+            cont.push(' ');
+            continue;
+        }
+        let line = if cont.is_empty() {
+            trimmed.to_owned()
+        } else {
+            cont.push_str(trimmed);
+            std::mem::take(&mut cont)
+        };
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
         let Some(colon) = find_makefile_rule_colon(&line) else { continue };
         let mut stop = false;
-        tokenize_makefile_prereqs(&line[colon + 1..], ninja, |tok| { if !stop { stop = f(&tok); } });
-        if stop || first_rule_only { break; }
+        tokenize_makefile_prereqs(&line[colon + 1..], ninja, |tok| {
+            if !stop {
+                stop = f(&tok);
+            }
+        });
+        if stop || first_rule_only {
+            break;
+        }
     }
 }
 
@@ -183,14 +244,19 @@ pub(crate) fn is_abs_dep_path(p: &str) -> bool {
 }
 
 pub(crate) fn is_unbumpable_or_ancestor<'a>(rel: &str, unbumpable: &'a [String]) -> Option<&'a str> {
-    unbumpable.iter().map(String::as_str).find(|&u| u == rel || (rel.starts_with(u) && rel.as_bytes().get(u.len()) == Some(&b'/')))
+    unbumpable
+        .iter()
+        .map(String::as_str)
+        .find(|&u| u == rel || (rel.starts_with(u) && rel.as_bytes().get(u.len()) == Some(&b'/')))
 }
 
 fn has_delimited_seg(hay: &str, needle: &str) -> bool {
     let mut off = 0;
     while let Some(rel) = hay[off..].find('/') {
         let start = off + rel + 1;
-        if hay[start..].strip_prefix(needle).is_some_and(|r| r.starts_with('/')) { return true; }
+        if hay[start..].strip_prefix(needle).is_some_and(|r| r.starts_with('/')) {
+            return true;
+        }
         off = start;
     }
     false
@@ -223,7 +289,9 @@ pub(crate) fn walk_symlink_queue<T>(
     on_step(&cur, queue.is_empty(), false)?;
     while let Some(seg) = queue.pop_front() {
         if seg == ".." {
-            if let Some(v) = on_parent_escape(&cur) { return ControlFlow::Break(v); }
+            if let Some(v) = on_parent_escape(&cur) {
+                return ControlFlow::Break(v);
+            }
             cur.pop();
         } else {
             cur.push(&seg);
@@ -233,9 +301,14 @@ pub(crate) fn walk_symlink_queue<T>(
             Ok(m) if m.file_type().is_symlink() => {
                 on_step(&cur, queue.is_empty(), true)?;
                 hops += 1;
-                if hops > MAX_SYMLINK_HOPS { return ControlFlow::Break(on_err()); }
-                let Ok(target) = fs::read_link(&cur) else { return ControlFlow::Break(on_err()); };
-                let mut next_base = if target.is_absolute() { PathBuf::new() } else { cur.parent().unwrap_or(Path::new("/")).to_path_buf() };
+                if hops > MAX_SYMLINK_HOPS {
+                    return ControlFlow::Break(on_err());
+                }
+                let Ok(target) = fs::read_link(&cur) else {
+                    return ControlFlow::Break(on_err());
+                };
+                let mut next_base =
+                    if target.is_absolute() { PathBuf::new() } else { cur.parent().unwrap_or(Path::new("/")).to_path_buf() };
                 let mut next_q = VecDeque::new();
                 push_path_components(&target, &mut next_base, &mut next_q, true);
                 next_q.append(&mut queue);
@@ -269,23 +342,37 @@ pub(crate) fn trace_symlink_queue(
         }
         let rel = p.strip_prefix(canon_root).ok()?;
         let s = norm_os_path(rel);
-        if s.is_empty() { return at_end.then(|| unbumpable[0].clone()); }
-        if at_end { path_overlaps_unbumpable(&s, unbumpable, false).map(str::to_owned) }
-        else { is_unbumpable_or_ancestor(&s, unbumpable).map(str::to_owned) }
+        if s.is_empty() {
+            return at_end.then(|| unbumpable[0].clone());
+        }
+        if at_end {
+            path_overlaps_unbumpable(&s, unbumpable, false).map(str::to_owned)
+        } else {
+            is_unbumpable_or_ancestor(&s, unbumpable).map(str::to_owned)
+        }
     };
     let res = walk_symlink_queue(
         base.to_path_buf(),
         queue,
         &|p| (fail_on_escape && p == canon_root).then(|| unbumpable.first().cloned()),
         &mut |p, at_end, is_link| {
-            if is_link { return ControlFlow::Continue(()); }
-            if let Some(hit) = check_in_root(p, at_end) { return ControlFlow::Break(Some(hit)); }
-            if at_end && is_ignored_dir(p) { return ControlFlow::Break(None); }
+            if is_link {
+                return ControlFlow::Continue(());
+            }
+            if let Some(hit) = check_in_root(p, at_end) {
+                return ControlFlow::Break(Some(hit));
+            }
+            if at_end && is_ignored_dir(p) {
+                return ControlFlow::Break(None);
+            }
             ControlFlow::Continue(())
         },
         &|_, _, kind| {
-            if kind == std::io::ErrorKind::NotFound { ControlFlow::Continue(()) }
-            else { ControlFlow::Break(unbumpable.first().cloned()) }
+            if kind == std::io::ErrorKind::NotFound {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(unbumpable.first().cloned())
+            }
         },
         &|| unbumpable.first().cloned(),
     );
@@ -298,7 +385,9 @@ pub(crate) fn trace_symlink_queue(
 }
 
 pub(crate) fn symlink_chain_hits(root: &Path, start: &str, unbumpable: &[String]) -> Option<String> {
-    if unbumpable.is_empty() { return None; }
+    if unbumpable.is_empty() {
+        return None;
+    }
     let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut queue = VecDeque::new();
     push_path_components(Path::new(start), &mut PathBuf::new(), &mut queue, false);
@@ -309,10 +398,17 @@ pub(crate) fn symlink_chain_hits(root: &Path, start: &str, unbumpable: &[String]
 /// test whether it overlaps any repo-relative unbumpable changed path (exact, parent, child,
 /// or traversed symlink).
 pub(crate) fn dep_matches_unbumpable<'a>(
-    raw: &str, root: &Path, root_prefix: &str, old_prefix: Option<&str>, base_rel: Option<&str>,
-    unbumpable: &'a [String], allow_suffix: bool,
+    raw: &str,
+    root: &Path,
+    root_prefix: &str,
+    old_prefix: Option<&str>,
+    base_rel: Option<&str>,
+    unbumpable: &'a [String],
+    allow_suffix: bool,
 ) -> Option<&'a str> {
-    if unbumpable.is_empty() { return None; }
+    if unbumpable.is_empty() {
+        return None;
+    }
     let win = cfg!(windows)
         || old_prefix.is_some_and(|p| p.contains('\\'))
         || (raw.len() >= 3 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':' && raw.as_bytes()[2] == b'\\');
@@ -320,12 +416,20 @@ pub(crate) fn dep_matches_unbumpable<'a>(
     let root_p = root_prefix.trim_end_matches('/');
     let old_p = old_prefix.map(|o| o.trim_end_matches('/'));
     let s = norm_raw.trim_end_matches('/');
-    if s.is_empty() { return None; }
+    if s.is_empty() {
+        return None;
+    }
     let first = || unbumpable.first().map(String::as_str);
-    if s == root_p || old_p == Some(s) { return first(); }
-    let rel = s.strip_prefix(root_p).and_then(|r| r.strip_prefix('/'))
+    if s == root_p || old_p == Some(s) {
+        return first();
+    }
+    let rel = s
+        .strip_prefix(root_p)
+        .and_then(|r| r.strip_prefix('/'))
         .or_else(|| old_p.and_then(|o| s.strip_prefix(o)).and_then(|r| r.strip_prefix('/')));
-    if rel.is_none() && is_abs_dep_path(raw) { return None; }
+    if rel.is_none() && is_abs_dep_path(raw) {
+        return None;
+    }
     let joined = match (rel, base_rel) {
         (Some(r), _) => r.to_owned(),
         (None, Some(b)) if !b.is_empty() => format!("{b}/{s}"),
@@ -339,30 +443,27 @@ pub(crate) fn dep_matches_unbumpable<'a>(
     for seg in joined.split('/') {
         match seg {
             "" | "." => {}
-            ".." => if parts.pop().is_none() { had_leading_parent = true; },
+            ".." => {
+                if parts.pop().is_none() {
+                    had_leading_parent = true;
+                }
+            }
             other => parts.push(other),
         }
     }
-    if parts.is_empty() { return first(); }
+    if parts.is_empty() {
+        return first();
+    }
     path_overlaps_unbumpable(&parts.join("/"), unbumpable, allow_suffix || had_leading_parent)
 }
 
 pub(crate) fn lookup_action_oid(db: &ProjectDb, key: &str) -> Result<Option<ObjectId>> {
     Ok(db
-        .query_opt(
-            "SELECT object_id FROM action_cache WHERE key = ?1",
-            params![key],
-            |r| r.get::<_, String>(0),
-        )?
+        .query_opt("SELECT object_id FROM action_cache WHERE key = ?1", params![key], |r| r.get::<_, String>(0))?
         .and_then(|s| ObjectId::from_hex(&s).ok()))
 }
 
-pub(crate) fn upsert_action_row(
-    db: &ProjectDb,
-    key: &str,
-    oid: &ObjectId,
-    stored_len: i64,
-) -> Result<()> {
+pub(crate) fn upsert_action_row(db: &ProjectDb, key: &str, oid: &ObjectId, stored_len: i64) -> Result<()> {
     let now = now_unix();
     db.write(|tx| {
         tx.execute(
@@ -427,17 +528,14 @@ impl ResponseFiles {
 
     /// Never store a build under the lookup key if its arguments changed during compilation.
     pub(crate) fn unchanged(&self) -> bool {
-        self.0.iter().all(|(path, digest)| {
-            path.is_file() && crate::digest_cache::hash_file_blake3(path).is_ok_and(|h| h == *digest)
-        })
+        self.0
+            .iter()
+            .all(|(path, digest)| path.is_file() && crate::digest_cache::hash_file_blake3(path).is_ok_and(|h| h == *digest))
     }
 }
 
 pub(crate) fn run_passthrough(compiler: &str, args: &[String]) -> Result<i32> {
-    let status = Command::new(compiler)
-        .args(args)
-        .status()
-        .with_context(|| format!("exec compiler '{compiler}'"))?;
+    let status = Command::new(compiler).args(args).status().with_context(|| format!("exec compiler '{compiler}'"))?;
     Ok(status.code().unwrap_or(1))
 }
 
@@ -454,7 +552,9 @@ pub(crate) fn touch_action_keys(db: &ProjectDb, keys: &[&str]) {
 
 pub(crate) fn is_native_executable_binary(path: &Path) -> bool {
     let mut magic = [0u8; 4];
-    if fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_err() { return false; }
+    if fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_err() {
+        return false;
+    }
     matches!(
         &magic,
         b"\x7fELF"
@@ -472,10 +572,7 @@ pub(crate) fn write_output_file_atomic(path: &Path, bytes: &[u8], tag: &str) -> 
 }
 
 pub(crate) fn read_json_file<T: DeserializeOwned + Default>(path: &Path) -> T {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
 pub(crate) fn write_json_file<T: Serialize>(path: &Path, value: &T, tag: &str) {

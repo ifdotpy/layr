@@ -9,9 +9,7 @@ use std::path::Path;
 use crate::support::RepoFixture;
 
 fn assert_hex_oid(val: &serde_json::Value, field: &str) -> String {
-    let s = val
-        .as_str()
-        .unwrap_or_else(|| panic!("expected string for {field}, got {val:?}"));
+    let s = val.as_str().unwrap_or_else(|| panic!("expected string for {field}, got {val:?}"));
     assert!(
         s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
         "expected 40-char lowercase hex SHA-1 for {field}, got '{s}'"
@@ -20,10 +18,7 @@ fn assert_hex_oid(val: &serde_json::Value, field: &str) -> String {
 }
 
 fn assert_unix_ts(val: &serde_json::Value, field: &str) {
-    assert!(
-        val.as_i64().is_some_and(|t| t > 1_000_000_000),
-        "expected positive unix timestamp for {field}, got {val:?}"
-    );
+    assert!(val.as_i64().is_some_and(|t| t > 1_000_000_000), "expected positive unix timestamp for {field}, got {val:?}");
 }
 
 fn assert_commit_fields(commit: &serde_json::Value, label: &str) -> String {
@@ -34,13 +29,8 @@ fn assert_commit_fields(commit: &serde_json::Value, label: &str) -> String {
         "{label}.change_id must be a non-empty string: {commit}"
     );
     assert_unix_ts(&commit["timestamp"], &format!("{label}.timestamp"));
-    assert!(
-        commit["author"].as_str().is_some_and(|s| !s.is_empty()),
-        "{label}.author must be a non-empty string: {commit}"
-    );
-    let parents = commit["parents"]
-        .as_array()
-        .unwrap_or_else(|| panic!("{label}.parents must be an array: {commit}"));
+    assert!(commit["author"].as_str().is_some_and(|s| !s.is_empty()), "{label}.author must be a non-empty string: {commit}");
+    let parents = commit["parents"].as_array().unwrap_or_else(|| panic!("{label}.parents must be an array: {commit}"));
     for (i, p) in parents.iter().enumerate() {
         assert_hex_oid(p, &format!("{label}.parents[{i}]"));
     }
@@ -50,14 +40,8 @@ fn assert_commit_fields(commit: &serde_json::Value, label: &str) -> String {
 fn assert_line_fields(entry: &serde_json::Value, expected_path: &Path, expected_head: &str, label: &str) {
     let head = assert_hex_oid(&entry["layer_heads"]["main"], &format!("{label}.layer_heads.main"));
     assert_eq!(head, expected_head, "{label}.layer_heads.main mismatch");
-    let got_path = entry["path"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{label}.path must be a string: {entry}"));
-    assert_eq!(
-        Path::new(got_path),
-        expected_path,
-        "{label}.path must match line directory"
-    );
+    let got_path = entry["path"].as_str().unwrap_or_else(|| panic!("{label}.path must be a string: {entry}"));
+    assert_eq!(Path::new(got_path), expected_path, "{label}.path must match line directory");
     assert!(
         entry["storage_id"].as_str().is_some_and(|s| !s.is_empty()),
         "{label}.storage_id must be a non-empty string: {entry}"
@@ -104,9 +88,7 @@ fn canonical_status_and_log_json_match_insta_contracts() {
 #[test]
 fn canonical_dirty_private_and_overlap_status_json_match_insta_contracts() {
     let fx = RepoFixture::init("insta-dirty-status", "demo");
-    fx.layr(&fx.main, ["layer", "create", "private", "--paths", ".secret/*"])
-        .ok()
-        .unwrap();
+    fx.layr(&fx.main, ["layer", "create", "private", "--paths", ".secret/*"]).ok().unwrap();
     fs::write(fx.main.join(".gitignore"), "*.tmp\n").unwrap();
     fs::write(fx.main.join("keep.txt"), "v1\n").unwrap();
     fs::write(fx.main.join("drop.txt"), "bye\n").unwrap();
@@ -131,12 +113,7 @@ fn canonical_dirty_private_and_overlap_status_json_match_insta_contracts() {
         ".layer_heads.main" => "[oid]",
     });
 
-    let who_val = fx
-        .layr(&fx.main, ["status", "keep.txt", "--json"])
-        .ok()
-        .unwrap()
-        .json_value()
-        .unwrap();
+    let who_val = fx.layr(&fx.main, ["status", "keep.txt", "--json"]).ok().unwrap().json_value().unwrap();
     insta::assert_json_snapshot!("cli_status_who_else", who_val);
 }
 
@@ -149,12 +126,7 @@ fn canonical_fork_snap_diff_merge_and_close_json_match_insta_contracts() {
     fs::write(fx.main.join("b.txt"), "orig\n").unwrap();
 
     // 1. `snap --json`
-    let snap_val = fx
-        .layr(&fx.main, ["snap", "-m", "base", "--json"])
-        .ok()
-        .unwrap()
-        .json_value()
-        .unwrap();
+    let snap_val = fx.layr(&fx.main, ["snap", "-m", "base", "--json"]).ok().unwrap().json_value().unwrap();
     let snap_arr = snap_val.as_array().expect("snap --json must return commit array");
     assert_eq!(snap_arr.len(), 1);
     let base_oid = assert_commit_fields(&snap_arr[0], "snap[0]");
@@ -168,12 +140,7 @@ fn canonical_fork_snap_diff_merge_and_close_json_match_insta_contracts() {
     });
 
     // 2. `fork --json` and `line list --json`
-    let fork_val = fx
-        .layr(&fx.main, ["fork", "topic", "--json"])
-        .ok()
-        .unwrap()
-        .json_value()
-        .unwrap();
+    let fork_val = fx.layr(&fx.main, ["fork", "topic", "--json"]).ok().unwrap().json_value().unwrap();
     let topic = fx.line("topic");
     assert_line_fields(&fork_val, &topic, &base_oid, "fork");
     insta::assert_json_snapshot!("cli_fork_line", fork_val, {
@@ -184,12 +151,7 @@ fn canonical_fork_snap_diff_merge_and_close_json_match_insta_contracts() {
         ".layer_heads.main" => "[oid]",
     });
 
-    let list_val = fx
-        .layr(&fx.main, ["line", "list", "--json"])
-        .ok()
-        .unwrap()
-        .json_value()
-        .unwrap();
+    let list_val = fx.layr(&fx.main, ["line", "list", "--json"]).ok().unwrap().json_value().unwrap();
     let list_arr = list_val.as_array().unwrap();
     assert_eq!(list_arr.len(), 2);
     for entry in list_arr {
@@ -207,21 +169,11 @@ fn canonical_fork_snap_diff_merge_and_close_json_match_insta_contracts() {
 
     // 3. `diff --json` (working + rev-range)
     fs::write(topic.join("a.txt"), "line1\nline2-topic\n").unwrap();
-    let diff_work = fx
-        .layr(&topic, ["diff", "--full", "--json"])
-        .ok()
-        .unwrap()
-        .json_value()
-        .unwrap();
+    let diff_work = fx.layr(&topic, ["diff", "--full", "--json"]).ok().unwrap().json_value().unwrap();
     insta::assert_json_snapshot!("cli_diff_working", diff_work);
 
     fx.layr(&topic, ["snap", "-m", "topic edit"]).ok().unwrap();
-    let diff_rev = fx
-        .layr(&topic, ["diff", "@^..@", "--full", "--json"])
-        .ok()
-        .unwrap()
-        .json_value()
-        .unwrap();
+    let diff_rev = fx.layr(&topic, ["diff", "@^..@", "--full", "--json"]).ok().unwrap().json_value().unwrap();
     insta::assert_json_snapshot!("cli_diff_rev_range", diff_rev);
 
     // 4. Clean 3-way `merge --json`
@@ -229,12 +181,7 @@ fn canonical_fork_snap_diff_merge_and_close_json_match_insta_contracts() {
     fx.layr(&fx.main, ["snap", "-m", "main edit"]).ok().unwrap();
     let main_before_merge = fx.layr(&fx.main, ["rev-parse", "@"]).ok().unwrap().stdout.trim().to_string();
     assert_ne!(main_before_merge, base_oid);
-    let merge_val = fx
-        .layr(&fx.main, ["merge", "topic", "--json"])
-        .ok()
-        .unwrap()
-        .json_value()
-        .unwrap();
+    let merge_val = fx.layr(&fx.main, ["merge", "topic", "--json"]).ok().unwrap().json_value().unwrap();
     assert_eq!(merge_val["has_conflicts"], false);
     assert_eq!(
         assert_hex_oid(&merge_val["base_oid"], "merge.base_oid"),
@@ -249,11 +196,6 @@ fn canonical_fork_snap_diff_merge_and_close_json_match_insta_contracts() {
     });
 
     // 5. `close --json`
-    let close_val = fx
-        .layr(&fx.main, ["close", "topic", "--json"])
-        .ok()
-        .unwrap()
-        .json_value()
-        .unwrap();
+    let close_val = fx.layr(&fx.main, ["close", "topic", "--json"]).ok().unwrap().json_value().unwrap();
     insta::assert_json_snapshot!("cli_close_line", close_val);
 }

@@ -1,15 +1,14 @@
 //! Ownership and reachability-based build cache GC (no arbitrary size cap required).
 
-use crate::adapters::{dir_disk_usage, raw_toolchain, ORIGIN_VERSION};
+use crate::adapters::{ORIGIN_VERSION, dir_disk_usage, raw_toolchain};
 use crate::cache_common::open_lock_file;
 use crate::store::{
-    cache_entry_from_row, delete_cache_key_tx, is_real_dir, probe_unpacked_lock_noncreating, remove_path_any,
-    remove_unpacked_if_unused, CacheEntryRecord, CacheManager, ENTRY_COLUMNS,
-    EVICT_PROTECT_RECENT_SECS,
+    CacheEntryRecord, CacheManager, ENTRY_COLUMNS, EVICT_PROTECT_RECENT_SECS, cache_entry_from_row, delete_cache_key_tx,
+    is_real_dir, probe_unpacked_lock_noncreating, remove_path_any, remove_unpacked_if_unused,
 };
 use anyhow::Result;
-use layr_core::{now_unix, Repo};
-use rusqlite::{params, OptionalExtension};
+use layr_core::{Repo, now_unix};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
@@ -84,12 +83,18 @@ fn plan_reachable_entries(
         })?;
         for row in rows {
             let (name, heads_json, pending_json, storage_id, archived) = row?;
-            if !archived { active_lines += 1; }
-            if let Some(sid) = storage_id { active_storage_keys.insert(sid); }
+            if !archived {
+                active_lines += 1;
+            }
+            if let Some(sid) = storage_id {
+                active_storage_keys.insert(sid);
+            }
             active_storage_keys.insert(name.clone());
             for raw in [Some(heads_json), pending_json].into_iter().flatten() {
                 let map: BTreeMap<String, String> = serde_json::from_str(&raw)?;
-                if name == layr_core::MAIN_LAYER && let Some(h) = map.get(layr_core::MAIN_LAYER) {
+                if name == layr_core::MAIN_LAYER
+                    && let Some(h) = map.get(layr_core::MAIN_LAYER)
+                {
                     rollback_heads.insert(h.clone());
                 }
                 root_commits.extend(map.into_values());
@@ -98,11 +103,7 @@ fn plan_reachable_entries(
     }
 
     if let Some(main_ref_oid) = conn
-        .query_row(
-            "SELECT target_oid FROM refs WHERE layer = 'main' AND name = 'refs/heads/main'",
-            [],
-            |r| r.get::<_, String>(0),
-        )
+        .query_row("SELECT target_oid FROM refs WHERE layer = 'main' AND name = 'refs/heads/main'", [], |r| r.get::<_, String>(0))
         .optional()?
     {
         rollback_heads.insert(main_ref_oid.clone());
@@ -125,11 +126,8 @@ fn plan_reachable_entries(
         .query_map([], cache_entry_from_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    let (ac_count, ac_bytes): (i64, i64) = conn.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(MAX(bytes, 0)), 0) FROM action_cache",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let (ac_count, ac_bytes): (i64, i64) =
+        conn.query_row("SELECT COUNT(*), COALESCE(SUM(MAX(bytes, 0)), 0) FROM action_cache", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
 
     let mut groups: BTreeSet<(String, String, String, String)> = BTreeSet::new();
     let mut kept_keys: HashSet<EntryKey> = HashSet::new();
@@ -154,9 +152,7 @@ fn plan_reachable_entries(
         let ver_tc = format!("v{ORIGIN_VERSION}/{raw_tc}");
         for root in &root_commits {
             if let Some(rec) = Repo::find_ancestor(conn, root, 8192, |oid| {
-                Ok(lookup
-                    .query_row(params![oid, cache_name, os, arch, ver_tc, raw_tc], cache_entry_from_row)
-                    .optional()?)
+                Ok(lookup.query_row(params![oid, cache_name, os, arch, ver_tc, raw_tc], cache_entry_from_row).optional()?)
             })? {
                 kept_keys.insert(entry_key(&rec));
             }
@@ -194,7 +190,10 @@ fn plan_reachable_entries(
 /// Finished trees in `_unpacked`, as `(tree id, path)`. Symlinks and `.tmp-` staging are left out.
 fn unpacked_trees(repo: &Repo) -> impl Iterator<Item = (String, PathBuf)> {
     let root = repo.validated_caches_root().map(|caches| caches.join("_unpacked")).filter(|root| is_real_dir(root));
-    root.and_then(|root| fs::read_dir(root).ok()).into_iter().flatten().flatten()
+    root.and_then(|root| fs::read_dir(root).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
         .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
         .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
         .filter(|(tree, _)| !tree.starts_with(".tmp-"))
@@ -207,9 +206,13 @@ fn sweep_orphan_work_slots(
     count_bytes: bool,
     in_use_skipped: &mut Vec<String>,
 ) -> Result<(usize, u64)> {
-    let Some(caches) = repo.validated_caches_root() else { return Ok((0, 0)); };
+    let Some(caches) = repo.validated_caches_root() else {
+        return Ok((0, 0));
+    };
     let slots_root = caches.join(layr_core::WORK_SLOTS_DIR);
-    if !is_real_dir(&slots_root) { return Ok((0, 0)); }
+    if !is_real_dir(&slots_root) {
+        return Ok((0, 0));
+    }
     let list_locks = |dir: &Path| {
         fs::read_dir(dir)
             .and_then(|rd| rd.map(|e| e.map(|e| e.path())).collect::<std::io::Result<BTreeSet<_>>>())
@@ -252,11 +255,8 @@ fn sweep_orphan_work_slots(
 impl CacheManager {
     /// Prune `.work-slots/<storage_key>` directories belonging to closed/deleted lines.
     pub fn sweep_orphan_work_slots(repo: &Repo, dry_run: bool) -> Result<usize> {
-        let active: HashSet<String> = repo
-            .list_lines_with_archived()?
-            .into_iter()
-            .flat_map(|l| [l.storage_key().to_owned(), l.name])
-            .collect();
+        let active: HashSet<String> =
+            repo.list_lines_with_archived()?.into_iter().flat_map(|l| [l.storage_key().to_owned(), l.name]).collect();
         let mut skipped = Vec::new();
         Ok(sweep_orphan_work_slots(repo, &active, dry_run, false, &mut skipped)?.0)
     }
@@ -276,10 +276,11 @@ impl CacheManager {
         repo.db.ensure_schema_not_newer("cache GC")?;
         let mut leased_trees = HashSet::new();
         for (tree, _) in unpacked_trees(repo) {
-            if probe_unpacked_lock_noncreating(repo, &tree, dry_run)? { leased_trees.insert(tree); }
+            if probe_unpacked_lock_noncreating(repo, &tree, dry_run)? {
+                leased_trees.insert(tree);
+            }
         }
-        let recent_cutoff = (!grace.is_zero())
-            .then(|| now_unix().saturating_sub(grace.as_secs().min(i64::MAX as u64) as i64));
+        let recent_cutoff = (!grace.is_zero()).then(|| now_unix().saturating_sub(grace.as_secs().min(i64::MAX as u64) as i64));
 
         let plan = if dry_run {
             repo.db.read(|conn| plan_reachable_entries(conn, &leased_trees, recent_cutoff))?
@@ -295,7 +296,9 @@ impl CacheManager {
 
         let mut report = ReachableGcReport { mode: "reachable".into(), dry_run, ..plan.report };
         for (tree, path) in unpacked_trees(repo) {
-            if plan.remaining_tree_ids.contains(&tree) { continue; }
+            if plan.remaining_tree_ids.contains(&tree) {
+                continue;
+            }
             let bytes = dir_disk_usage(&path);
             match if dry_run { Ok(!leased_trees.contains(&tree)) } else { remove_unpacked_if_unused(repo, &tree) } {
                 Ok(true) => {
@@ -312,7 +315,8 @@ impl CacheManager {
             sweep_orphan_work_slots(repo, &plan.active_storage_keys, dry_run, true, &mut report.in_use_skipped)?;
         // Immediate disk bytes reclaimed right now (without double-counting `evicted_cache_bytes`,
         // which reports unreferenced pool bytes eligible for `layr sys gc`).
-        report.freed_bytes = report.cleaned_unpacked_bytes
+        report.freed_bytes = report
+            .cleaned_unpacked_bytes
             .saturating_add(report.removed_orphan_line_bytes)
             .saturating_add(report.removed_orphan_work_slot_bytes);
         Ok(report)
@@ -320,23 +324,28 @@ impl CacheManager {
 }
 
 pub(crate) fn sweep_orphan_line_cache_dirs(
-    repo: &Repo, grace: Duration, dry_run: bool, in_use_skipped: &mut Vec<String>,
+    repo: &Repo,
+    grace: Duration,
+    dry_run: bool,
+    in_use_skipped: &mut Vec<String>,
 ) -> Result<(usize, u64)> {
     let (mut removed_dirs, mut freed_bytes) = (0usize, 0u64);
-    let Some(canon_caches) = repo.validated_caches_root() else { return Ok((0, 0)); };
+    let Some(canon_caches) = repo.validated_caches_root() else {
+        return Ok((0, 0));
+    };
     let referenced = repo.referenced_cache_scopes(dry_run)?;
     let now = SystemTime::now();
     for entry in fs::read_dir(&canon_caches).into_iter().flatten().flatten() {
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-        if !meta.is_dir() { continue; }
+        if !meta.is_dir() {
+            continue;
+        }
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == "_unpacked" || name.starts_with('.') || name.starts_with("run-") || referenced.contains(&name) {
             continue;
         }
-        if !grace.is_zero()
-            && !meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= grace)
-        {
+        if !grace.is_zero() && !meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= grace) {
             continue;
         }
         let Ok(canon_target) = fs::canonicalize(&path) else { continue };
@@ -345,12 +354,16 @@ pub(crate) fn sweep_orphan_line_cache_dirs(
         }
         // Serialize against concurrent `layr fork` / `layr line new` using only the line lock file
         // (preserving canonical lock order `line lock -> archive-move.lock` without taking `snapshot_barrier`).
-        let _line_lock = if dry_run { None } else {
+        let _line_lock = if dry_run {
+            None
+        } else {
             let Ok(lock) = repo.try_lock_line_file(&name) else {
                 in_use_skipped.push(format!("caches/{name}"));
                 continue;
             };
-            if repo.get_line(&name)?.is_some() || repo.referenced_cache_scopes(false)?.contains(&name) { continue; }
+            if repo.get_line(&name)?.is_some() || repo.referenced_cache_scopes(false)?.contains(&name) {
+                continue;
+            }
             Some(lock)
         };
         let bytes = dir_disk_usage(&canon_target);

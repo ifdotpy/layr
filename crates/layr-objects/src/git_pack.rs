@@ -11,10 +11,10 @@
 //! a cycle check.
 
 use crate::fsutil::opt_io;
-use crate::git_codec::{git_hash, GitObjKind};
+use crate::git_codec::{GitObjKind, git_hash};
 use crate::id::GitOid;
-use anyhow::{anyhow, bail, Context, Result};
-use flate2::{write::ZlibEncoder, Compression, Crc, Decompress, FlushDecompress, Status};
+use anyhow::{Context, Result, anyhow, bail};
+use flate2::{Compression, Crc, Decompress, FlushDecompress, Status, write::ZlibEncoder};
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -65,7 +65,9 @@ impl std::fmt::Display for ObjectTooLarge {
 impl std::error::Error for ObjectTooLarge {}
 
 fn too_large(what: impl FnOnce() -> String, size: u64, limit: usize) -> Result<()> {
-    if size > limit as u64 { return Err(ObjectTooLarge { what: what(), size, limit }.into()); }
+    if size > limit as u64 {
+        return Err(ObjectTooLarge { what: what(), size, limit }.into());
+    }
     Ok(())
 }
 
@@ -144,16 +146,21 @@ fn idx_bucket(idx: &[u8], first: u8) -> std::ops::Range<usize> {
 }
 
 /// The object ID of entry `i`.
-fn idx_oid(idx: &[u8], i: usize) -> &[u8] { &idx[IDX_HEADER + i * 20..IDX_HEADER + i * 20 + 20] }
+fn idx_oid(idx: &[u8], i: usize) -> &[u8] {
+    &idx[IDX_HEADER + i * 20..IDX_HEADER + i * 20 + 20]
+}
 
 /// The pack offset of entry `i`. Large offsets are read only from the 64-bit table, which ends
 /// 40 bytes before the end of the index (the pack and index checksums).
 fn idx_offset(idx: &[u8], count: usize, i: usize) -> Option<u64> {
     let at32 = count.checked_mul(24)?.checked_add(IDX_HEADER)?.checked_add(i.checked_mul(4)?)?;
     let off32 = u32::from_be_bytes(idx.get(at32..at32.checked_add(4)?)?.try_into().ok()?);
-    if off32 & 0x8000_0000 == 0 { return Some(off32 as u64); }
+    if off32 & 0x8000_0000 == 0 {
+        return Some(off32 as u64);
+    }
     let at = ((off32 & 0x7fff_ffff) as usize).checked_mul(8)?.checked_add(count.checked_mul(28)?.checked_add(IDX_HEADER)?)?;
-    idx.get(at..at.checked_add(8)?.min(idx.len().checked_sub(40)?)).filter(|b| b.len() == 8)
+    idx.get(at..at.checked_add(8)?.min(idx.len().checked_sub(40)?))
+        .filter(|b| b.len() == 8)
         .map(|b| u64::from_be_bytes(b.try_into().unwrap()))
 }
 
@@ -161,23 +168,31 @@ impl GitPack {
     /// Open `<name>.idx` and its `<name>.pack`. Checks the index size against the pack's object
     /// count before reading it, then the index checksum, the fanout, the order of object IDs,
     /// and that every offset points into the pack data.
-    pub fn open(idx_path: &Path) -> Result<Self> { Self::open_limited(idx_path, MAX_PACKED_OBJECT) }
+    pub fn open(idx_path: &Path) -> Result<Self> {
+        Self::open_limited(idx_path, MAX_PACKED_OBJECT)
+    }
 
     /// [`Self::open`] with a different in-memory limit for reads.
     pub fn open_limited(idx_path: &Path, limit: usize) -> Result<Self> {
         let pack_path = idx_path.with_extension("pack");
         let file = File::open(&pack_path).with_context(|| format!("open {}", pack_path.display()))?;
         let pack_len = file.metadata()?.len();
-        if pack_len < PACK_HEADER + 20 { bail!("truncated Git pack {}", pack_path.display()); }
+        if pack_len < PACK_HEADER + 20 {
+            bail!("truncated Git pack {}", pack_path.display());
+        }
         let mut head = [0u8; 12];
         let mut tail = [0u8; 20];
         read_at(&file, 0, &mut head)?;
         read_at(&file, pack_len - 20, &mut tail)?;
-        if &head[..4] != b"PACK" || be32(&head, 4) != 2 { bail!("unsupported Git pack {}", pack_path.display()); }
+        if &head[..4] != b"PACK" || be32(&head, 4) != 2 {
+            bail!("unsupported Git pack {}", pack_path.display());
+        }
         let count = be32(&head, 8) as usize;
         // Every entry takes at least two bytes, so the count is bounded by the pack size.
         let bad_count = || anyhow!("Git pack {} claims {count} objects", pack_path.display());
-        if count as u64 > pack_len / 2 { return Err(bad_count()); }
+        if count as u64 > pack_len / 2 {
+            return Err(bad_count());
+        }
         let small = count.checked_mul(28).and_then(|n| n.checked_add(IDX_HEADER + 40)).ok_or_else(bad_count)?;
         let largest = count.checked_mul(8).and_then(|n| n.checked_add(small)).ok_or_else(bad_count)?;
         let idx_file = File::open(idx_path).with_context(|| format!("open {}", idx_path.display()))?;
@@ -191,33 +206,57 @@ impl GitPack {
             bail!("unsupported Git pack index {}", idx_path.display());
         }
         let (body, sum) = idx.split_at(idx.len() - 20);
-        if Sha1::digest(body)[..] != *sum { bail!("Git pack index {} fails its checksum", idx_path.display()); }
+        if Sha1::digest(body)[..] != *sum {
+            bail!("Git pack index {} fails its checksum", idx_path.display());
+        }
         let fan = |i: usize| be32(&idx, 8 + i * 4) as usize;
         // Monotonic and ending at `count`, so every bucket, used or not, stays inside the ID table.
-        if (1..256).any(|i| fan(i) < fan(i - 1)) { bail!("corrupt fanout in {}", idx_path.display()); }
-        if fan(255) != count { bail!("Git pack {} does not match its index", pack_path.display()); }
+        if (1..256).any(|i| fan(i) < fan(i - 1)) {
+            bail!("corrupt fanout in {}", idx_path.display());
+        }
+        if fan(255) != count {
+            bail!("Git pack {} does not match its index", pack_path.display());
+        }
         if tail[..] != idx[idx.len() - 40..idx.len() - 20] {
             bail!("Git pack {} checksum does not match its index", pack_path.display());
         }
         for i in 0..count {
             let oid = idx_oid(&idx, i);
-            if !idx_bucket(&idx, oid[0]).contains(&i) { bail!("corrupt fanout in {}", idx_path.display()); }
-            if i > 0 && idx_oid(&idx, i - 1) >= oid { bail!("unsorted object IDs in {}", idx_path.display()); }
+            if !idx_bucket(&idx, oid[0]).contains(&i) {
+                bail!("corrupt fanout in {}", idx_path.display());
+            }
+            if i > 0 && idx_oid(&idx, i - 1) >= oid {
+                bail!("unsorted object IDs in {}", idx_path.display());
+            }
             let off = idx_offset(&idx, count, i).ok_or_else(|| anyhow!("corrupt large offset in {}", idx_path.display()))?;
-            if off < PACK_HEADER || off >= pack_len - 20 { bail!("offset {off} outside the pack in {}", idx_path.display()); }
+            if off < PACK_HEADER || off >= pack_len - 20 {
+                bail!("offset {off} outside the pack in {}", idx_path.display());
+            }
         }
         Ok(Self {
-            idx_path: idx_path.to_path_buf(), pack_path, file, idx, count, pack_len, limit,
+            idx_path: idx_path.to_path_buf(),
+            pack_path,
+            file,
+            idx,
+            count,
+            pack_len,
+            limit,
             cache: std::array::from_fn(|_| RwLock::default()),
         })
     }
 
-    pub fn path(&self) -> &Path { &self.pack_path }
+    pub fn path(&self) -> &Path {
+        &self.pack_path
+    }
 
     /// Number of objects in the pack.
-    pub fn len(&self) -> usize { self.count }
+    pub fn len(&self) -> usize {
+        self.count
+    }
 
-    pub fn is_empty(&self) -> bool { self.count == 0 }
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
 
     /// Every object ID the index lists, in index order.
     pub fn oids(&self) -> impl Iterator<Item = GitOid> + '_ {
@@ -243,7 +282,9 @@ impl GitPack {
         self.position(oid).map(|i| idx_offset(&self.idx, self.count, i).unwrap_or(u64::MAX))
     }
 
-    fn shard_idx(at: u64) -> usize { ((at >> 4) as usize) & 15 }
+    fn shard_idx(at: u64) -> usize {
+        ((at >> 4) as usize) & 15
+    }
 
     fn cached(&self, at: u64) -> Option<Arc<CachedBase>> {
         self.cache[Self::shard_idx(at)].read().unwrap_or_else(|e| e.into_inner()).get(&at).cloned()
@@ -254,22 +295,32 @@ impl GitPack {
     /// Charge at least 128 bytes so even empty bases consume cache budget.
     fn remember(&self, at: u64, kind: GitObjKind, body: &[u8]) {
         let n = body.len().max(128);
-        if n > DELTA_CACHE_BYTES / 8 { return; }
+        if n > DELTA_CACHE_BYTES / 8 {
+            return;
+        }
         let idx = Self::shard_idx(at);
         let mut cache = self.cache[idx].write().unwrap_or_else(|e| e.into_inner());
-        if cache.contains_key(&at) { return; }
-        let reserve = || DELTA_CACHE_TOTAL.try_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
-            (total + n <= DELTA_CACHE_BYTES).then_some(total + n)
-        }).is_ok();
+        if cache.contains_key(&at) {
+            return;
+        }
+        let reserve = || {
+            DELTA_CACHE_TOTAL
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |total| (total + n <= DELTA_CACHE_BYTES).then_some(total + n))
+                .is_ok()
+        };
         if !reserve() {
             *cache = DeltaCache::default();
             if !reserve() {
                 drop(cache);
                 for (i, sh) in self.cache.iter().enumerate() {
-                    if i != idx { *sh.write().unwrap_or_else(|e| e.into_inner()) = DeltaCache::default(); }
+                    if i != idx {
+                        *sh.write().unwrap_or_else(|e| e.into_inner()) = DeltaCache::default();
+                    }
                 }
                 cache = self.cache[idx].write().unwrap_or_else(|e| e.into_inner());
-                if cache.contains_key(&at) || !reserve() { return; }
+                if cache.contains_key(&at) || !reserve() {
+                    return;
+                }
             }
         }
         cache.insert(at, Arc::new(CachedBase(kind, body.to_vec())));
@@ -278,20 +329,28 @@ impl GitPack {
     /// True while both `.idx` and `.pack` still exist at their pool paths (matching dev/ino on Unix
     /// so unlinked, renamed, or externally hard-linked packs are never trusted after pack GC).
     fn is_at_path(&self) -> bool {
-        if !self.idx_path.is_file() { return false; }
+        if !self.idx_path.is_file() {
+            return false;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let (Ok(fm), Ok(pm)) = (self.file.metadata(), fs::metadata(&self.pack_path)) else { return false; };
+            let (Ok(fm), Ok(pm)) = (self.file.metadata(), fs::metadata(&self.pack_path)) else {
+                return false;
+            };
             pm.is_file() && fm.dev() == pm.dev() && fm.ino() == pm.ino()
         }
         #[cfg(not(unix))]
-        { self.pack_path.is_file() }
+        {
+            self.pack_path.is_file()
+        }
     }
 
     fn parse_entry_header(&self, at: u64, head: &mut [u8]) -> Result<(EntryBase, u64, usize, usize)> {
         let end = self.pack_len - 20;
-        if at < PACK_HEADER || at >= end { bail!("Git pack entry offset {at} outside {}", self.pack_path.display()); }
+        if at < PACK_HEADER || at >= end {
+            bail!("Git pack entry offset {at} outside {}", self.pack_path.display());
+        }
         let corrupt = || anyhow!("corrupt entry header at {at} in {}", self.pack_path.display());
         let len = (end - at).min(head.len() as u64) as usize;
         let head = &mut head[..len];
@@ -300,7 +359,9 @@ impl GitPack {
         let mut size = (head[0] & 0x0f) as u64;
         let (mut used, mut shift) = (1, 4);
         while head[used - 1] & 0x80 != 0 {
-            if shift > 57 { return Err(corrupt()); }
+            if shift > 57 {
+                return Err(corrupt());
+            }
             size |= ((*head.get(used).ok_or_else(corrupt)? & 0x7f) as u64) << shift;
             shift += 7;
             used += 1;
@@ -310,11 +371,15 @@ impl GitPack {
                 let mut back = (*head.get(used).ok_or_else(corrupt)? & 0x7f) as u64;
                 used += 1;
                 while head[used - 1] & 0x80 != 0 {
-                    if back >= 1 << 56 { return Err(corrupt()); }
+                    if back >= 1 << 56 {
+                        return Err(corrupt());
+                    }
                     back = ((back + 1) << 7) | (*head.get(used).ok_or_else(corrupt)? & 0x7f) as u64;
                     used += 1;
                 }
-                if back == 0 || back > at - PACK_HEADER { return Err(corrupt()); }
+                if back == 0 || back > at - PACK_HEADER {
+                    return Err(corrupt());
+                }
                 EntryBase::Offset(back)
             }
             OBJ_REF_DELTA => {
@@ -322,7 +387,9 @@ impl GitPack {
                 used += 20;
                 EntryBase::Ref(GitOid(oid.try_into().unwrap()))
             }
-            c => EntryBase::Whole(code_kind(c).ok_or_else(|| anyhow!("unknown Git pack entry type {c} at {at} in {}", self.pack_path.display()))?),
+            c => EntryBase::Whole(
+                code_kind(c).ok_or_else(|| anyhow!("unknown Git pack entry type {c} at {at} in {}", self.pack_path.display()))?,
+            ),
         };
         Ok((base, size, used, len))
     }
@@ -333,7 +400,9 @@ impl GitPack {
         let mut head = [0u8; 128];
         let (base, size, used, len) = self.parse_entry_header(at, &mut head)?;
         too_large(|| format!("pack entry at {at} in {}", self.pack_path.display()), size, self.limit)?;
-        if matches!(base, EntryBase::Whole(_)) { return Ok(size); }
+        if matches!(base, EntryBase::Whole(_)) {
+            return Ok(size);
+        }
         let mut dec = Decompress::new(true);
         let mut prefix = [0u8; 32];
         let mut in_off = at + used as u64;
@@ -403,8 +472,12 @@ fn read_packed(pack: &Arc<GitPack>, offset: u64, locate: LocateBase<'_>, limit: 
     let mut seen: HashSet<(usize, u64)> = HashSet::new();
     let (mut cur, mut at, mut buffered) = (pack.clone(), offset, 0u64);
     let (kind, mut body) = loop {
-        if deltas.len() > MAX_DELTA_CHAIN { bail!("Git delta chain too deep in {}", cur.pack_path.display()); }
-        if !seen.insert((Arc::as_ptr(&cur) as usize, at)) { bail!("Git delta cycle at {at} in {}", cur.pack_path.display()); }
+        if deltas.len() > MAX_DELTA_CHAIN {
+            bail!("Git delta chain too deep in {}", cur.pack_path.display());
+        }
+        if !seen.insert((Arc::as_ptr(&cur) as usize, at)) {
+            bail!("Git delta cycle at {at} in {}", cur.pack_path.display());
+        }
         if let Some(hit) = cur.cached(at) {
             too_large(|| "cached delta base".to_string(), hit.1.len() as u64, limit)?;
             break (hit.0, hit.1.clone());
@@ -416,7 +489,9 @@ fn read_packed(pack: &Arc<GitPack>, offset: u64, locate: LocateBase<'_>, limit: 
         }
         match base {
             EntryBase::Whole(kind) => {
-                if !deltas.is_empty() { cur.remember(at, kind, &data); }
+                if !deltas.is_empty() {
+                    cur.remember(at, kind, &data);
+                }
                 break (kind, data);
             }
             EntryBase::Offset(back) => {
@@ -430,7 +505,10 @@ fn read_packed(pack: &Arc<GitPack>, offset: u64, locate: LocateBase<'_>, limit: 
                     None => locate(&base)?.ok_or_else(|| anyhow!("missing Git delta base {base}"))?,
                 };
                 match found {
-                    Located::Packed(p, off) => { cur = p; at = off; }
+                    Located::Packed(p, off) => {
+                        cur = p;
+                        at = off;
+                    }
                     Located::Whole(obj) => break obj,
                 }
             }
@@ -440,7 +518,9 @@ fn read_packed(pack: &Arc<GitPack>, offset: u64, locate: LocateBase<'_>, limit: 
     for (i, (entry_pack, entry_at, delta)) in deltas.into_iter().rev().enumerate() {
         body = apply_delta(&body, &delta, limit)?;
         // A resolved delta that serves as a base for later reads is worth keeping.
-        if i + 1 < last { entry_pack.remember(entry_at, kind, &body); }
+        if i + 1 < last {
+            entry_pack.remember(entry_at, kind, &body);
+        }
     }
     Ok((kind, body))
 }
@@ -449,7 +529,9 @@ fn read_packed(pack: &Arc<GitPack>, offset: u64, locate: LocateBase<'_>, limit: 
 fn read_verified(oid: &GitOid, hit: &PackHit, locate: LocateBase<'_>, limit: usize) -> Result<GitObject> {
     let (pack, offset) = hit;
     let (kind, body) = read_packed(pack, *offset, locate, limit).with_context(|| format!("read Git object {oid}"))?;
-    if git_hash(kind, &body) != *oid { bail!("git object integrity failure for {oid} in {}", pack.pack_path.display()); }
+    if git_hash(kind, &body) != *oid {
+        bail!("git object integrity failure for {oid} in {}", pack.pack_path.display());
+    }
     Ok((kind, body))
 }
 
@@ -464,41 +546,64 @@ fn idx_names(dir: &Path) -> Result<Vec<OsString>> {
     let mut names = Vec::new();
     for entry in opt_io(fs::read_dir(dir)).with_context(list)?.into_iter().flatten() {
         let name = entry.with_context(list)?.file_name();
-        if Path::new(&name).extension().is_some_and(|x| x == "idx") { names.push(name); }
+        if Path::new(&name).extension().is_some_and(|x| x == "idx") {
+            names.push(name);
+        }
     }
     names.sort();
     Ok(names)
 }
 
-fn inflate_pack_entry(file: &File, at: u64, end: u64, head: &[u8], used: usize, size: usize, pack_path: &Path) -> Result<Vec<u8>> {
+fn inflate_pack_entry(
+    file: &File,
+    at: u64,
+    end: u64,
+    head: &[u8],
+    used: usize,
+    size: usize,
+    pack_path: &Path,
+) -> Result<Vec<u8>> {
     thread_local! { static INFLATE: std::cell::RefCell<Decompress> = std::cell::RefCell::new(Decompress::new(true)); }
     INFLATE.with(|cell| {
         let mut dec = cell.borrow_mut();
         dec.reset(true);
-        let (mut out, mut pos, mut chunk, mut inp, mut in_off) = (Vec::with_capacity(size.min(MAX_PREALLOC)), at + head.len() as u64, [0u8; 8192], &head[used..], 0usize);
+        let (mut out, mut pos, mut chunk, mut inp, mut in_off) =
+            (Vec::with_capacity(size.min(MAX_PREALLOC)), at + head.len() as u64, [0u8; 8192], &head[used..], 0usize);
         loop {
             if in_off == inp.len() && pos < end {
                 let want = (end - pos).min(chunk.len() as u64) as usize;
                 let n = pread(file, &mut chunk[..want], pos)?;
-                if n == 0 { bail!("unexpected end of Git pack {}", pack_path.display()); }
+                if n == 0 {
+                    bail!("unexpected end of Git pack {}", pack_path.display());
+                }
                 pos += n as u64;
                 inp = &chunk[..n];
                 in_off = 0;
             }
-            if out.len() == out.capacity() { out.reserve(size.saturating_sub(out.len()).clamp(64, MAX_PREALLOC)); }
+            if out.len() == out.capacity() {
+                out.reserve(size.saturating_sub(out.len()).clamp(64, MAX_PREALLOC));
+            }
             let (before_in, before_out) = (dec.total_in(), dec.total_out());
-            let status = dec.decompress_vec(&inp[in_off..], &mut out, FlushDecompress::None)
+            let status = dec
+                .decompress_vec(&inp[in_off..], &mut out, FlushDecompress::None)
                 .with_context(|| format!("inflate entry at {at} in {}", pack_path.display()))?;
             in_off += (dec.total_in() - before_in) as usize;
-            if out.len() > size { bail!("Git pack entry at {at} has the wrong size in {}", pack_path.display()); }
+            if out.len() > size {
+                bail!("Git pack entry at {at} has the wrong size in {}", pack_path.display());
+            }
             match status {
                 Status::StreamEnd => break,
-                Status::Ok | Status::BufError if dec.total_in() == before_in && dec.total_out() == before_out && in_off == inp.len() && pos >= end =>
-                    bail!("inflate entry at {at} in {}: unexpected EOF", pack_path.display()),
+                Status::Ok | Status::BufError
+                    if dec.total_in() == before_in && dec.total_out() == before_out && in_off == inp.len() && pos >= end =>
+                {
+                    bail!("inflate entry at {at} in {}: unexpected EOF", pack_path.display())
+                }
                 Status::Ok | Status::BufError => {}
             }
         }
-        if out.len() != size { bail!("Git pack entry at {at} has the wrong size in {}", pack_path.display()); }
+        if out.len() != size {
+            bail!("Git pack entry at {at} has the wrong size in {}", pack_path.display());
+        }
         Ok(out)
     })
 }
@@ -524,7 +629,9 @@ fn read_at(file: &File, at: u64, buf: &mut [u8]) -> Result<()> {
     let mut done = 0;
     while done < buf.len() {
         let n = pread(file, &mut buf[done..], at + done as u64)?;
-        if n == 0 { bail!("unexpected end of Git pack"); }
+        if n == 0 {
+            bail!("unexpected end of Git pack");
+        }
         done += n;
     }
     Ok(())
@@ -536,9 +643,13 @@ fn delta_size(delta: &[u8], pos: &mut usize) -> Result<usize> {
         let b = *delta.get(*pos).ok_or_else(|| anyhow!("truncated Git delta"))?;
         *pos += 1;
         v |= ((b & 0x7f) as u64) << shift;
-        if b & 0x80 == 0 { break; }
+        if b & 0x80 == 0 {
+            break;
+        }
         shift += 7;
-        if shift >= 63 { bail!("corrupt Git delta size"); }
+        if shift >= 63 {
+            bail!("corrupt Git delta size");
+        }
     }
     Ok(usize::try_from(v)?)
 }
@@ -547,7 +658,9 @@ fn delta_size(delta: &[u8], pos: &mut usize) -> Result<usize> {
 /// before any output is allocated.
 pub fn apply_delta(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>> {
     let mut pos = 0;
-    if delta_size(delta, &mut pos)? != base.len() { bail!("Git delta base size mismatch"); }
+    if delta_size(delta, &mut pos)? != base.len() {
+        bail!("Git delta base size mismatch");
+    }
     let target = delta_size(delta, &mut pos)?;
     too_large(|| "Git delta target".to_string(), target as u64, limit)?;
     let mut out = Vec::with_capacity(target.min(base.len().max(MAX_PREALLOC)));
@@ -556,28 +669,39 @@ pub fn apply_delta(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>> {
         pos += 1;
         if op & 0x80 != 0 {
             let mut field = |bits: u8, shift: u32| -> Result<usize> {
-                if op & bits == 0 { return Ok(0); }
+                if op & bits == 0 {
+                    return Ok(0);
+                }
                 let b = *delta.get(pos).ok_or_else(|| anyhow!("truncated Git delta copy"))?;
                 pos += 1;
                 Ok((b as usize) << shift)
             };
             let off = field(0x01, 0)? | field(0x02, 8)? | field(0x04, 16)? | field(0x08, 24)?;
             let mut len = field(0x10, 0)? | field(0x20, 8)? | field(0x40, 16)?;
-            if len == 0 { len = 0x10000; }
-            let src = base.get(off..off.checked_add(len).ok_or_else(|| anyhow!("Git delta overflow"))?)
+            if len == 0 {
+                len = 0x10000;
+            }
+            let src = base
+                .get(off..off.checked_add(len).ok_or_else(|| anyhow!("Git delta overflow"))?)
                 .ok_or_else(|| anyhow!("Git delta copy out of range"))?;
-            if out.len() + src.len() > target { bail!("Git delta overruns its target size"); }
+            if out.len() + src.len() > target {
+                bail!("Git delta overruns its target size");
+            }
             out.extend_from_slice(src);
         } else if op != 0 {
             let src = delta.get(pos..pos + op as usize).ok_or_else(|| anyhow!("truncated Git delta insert"))?;
-            if out.len() + src.len() > target { bail!("Git delta overruns its target size"); }
+            if out.len() + src.len() > target {
+                bail!("Git delta overruns its target size");
+            }
             out.extend_from_slice(src);
             pos += op as usize;
         } else {
             bail!("reserved Git delta opcode");
         }
     }
-    if out.len() != target { bail!("Git delta target size mismatch"); }
+    if out.len() != target {
+        bail!("Git delta target size mismatch");
+    }
     Ok(out)
 }
 
@@ -619,10 +743,17 @@ impl GitPackSet {
         let key = self.id;
         let first = THREAD_PINS.with(|pins| {
             let mut pins = pins.borrow_mut();
-            if let Some((_, n)) = pins.iter_mut().find(|(k, _)| *k == key) { *n += 1; false }
-            else { pins.push((key, 1)); true }
+            if let Some((_, n)) = pins.iter_mut().find(|(k, _)| *k == key) {
+                *n += 1;
+                false
+            } else {
+                pins.push((key, 1));
+                true
+            }
         });
-        if first { self.reload_if_changed(); }
+        if first {
+            self.reload_if_changed();
+        }
     }
 
     pub(crate) fn pin_exit(&self) {
@@ -630,7 +761,11 @@ impl GitPackSet {
         THREAD_PINS.with(|pins| {
             let mut pins = pins.borrow_mut();
             if let Some(pos) = pins.iter().position(|(k, _)| *k == key) {
-                if pins[pos].1 > 1 { pins[pos].1 -= 1; } else { pins.swap_remove(pos); }
+                if pins[pos].1 > 1 {
+                    pins[pos].1 -= 1;
+                } else {
+                    pins.swap_remove(pos);
+                }
             }
         });
     }
@@ -640,7 +775,9 @@ impl GitPackSet {
         THREAD_PINS.with(|pins| pins.borrow().iter().any(|(k, n)| *k == key && *n > 0))
     }
 
-    pub fn dir(&self) -> &Path { &self.dir }
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
 
     /// The directory time and its sorted `.idx` names. The time is read first, so a pack that
     /// arrives during the listing changes one of the two on the next check.
@@ -657,7 +794,10 @@ impl GitPackSet {
         let (mut packs, mut failed) = (Vec::new(), Vec::new());
         let (dir_mtime, idx_names) = match self.scan() {
             Ok(listing) => listing,
-            Err(e) => { failed.push(format!("{e:#}")); (None, Vec::new()) }
+            Err(e) => {
+                failed.push(format!("{e:#}"));
+                (None, Vec::new())
+            }
         };
         for name in &idx_names {
             let path = self.dir.join(name);
@@ -669,19 +809,26 @@ impl GitPackSet {
                 },
             }
         }
-        *self.state.write().unwrap_or_else(|e| e.into_inner()) = PackSetState { loaded: true, dir_mtime, idx_names, packs, failed };
+        *self.state.write().unwrap_or_else(|e| e.into_inner()) =
+            PackSetState { loaded: true, dir_mtime, idx_names, packs, failed };
     }
 
-    fn state(&self) -> RwLockReadGuard<'_, PackSetState> { self.state.read().unwrap_or_else(|e| e.into_inner()) }
+    fn state(&self) -> RwLockReadGuard<'_, PackSetState> {
+        self.state.read().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn unchanged(&self, st: &PackSetState) -> bool {
-        st.loaded && st.failed.is_empty() && st.packs.iter().all(|p| p.is_at_path())
+        st.loaded
+            && st.failed.is_empty()
+            && st.packs.iter().all(|p| p.is_at_path())
             && self.scan().is_ok_and(|(mtime, names)| st.dir_mtime == mtime && st.idx_names == names)
     }
 
     /// Avoid re-reading and verifying every index for each batch of a transfer.
     pub(crate) fn reload_if_changed(&self) {
-        if !self.unchanged(&self.state()) { self.reload(); }
+        if !self.unchanged(&self.state()) {
+            self.reload();
+        }
     }
 
     /// Find `oid`, checking the directory for added packs on a miss. A hit in a pack whose index
@@ -691,7 +838,9 @@ impl GitPackSet {
             let st = self.state();
             if st.loaded {
                 if let Some(hit) = find_in(&st.packs, oid) {
-                    if hit.0.is_at_path() { return Ok(Some(hit)); }
+                    if hit.0.is_at_path() {
+                        return Ok(Some(hit));
+                    }
                 } else if self.unchanged(&st) {
                     return Ok(None);
                 }
@@ -719,9 +868,13 @@ impl GitPackSet {
     /// Find `oid` in the packs loaded now. Unless `pinned`, a hit in an unlinked pack reloads the set first.
     fn find_loaded(&self, oid: &GitOid, pinned: bool) -> Option<PackHit> {
         let st = self.state();
-        if !st.loaded { return None; }
+        if !st.loaded {
+            return None;
+        }
         let hit = find_in(&st.packs, oid)?;
-        if pinned || hit.0.is_at_path() { return Some(hit); }
+        if pinned || hit.0.is_at_path() {
+            return Some(hit);
+        }
         drop(st);
         self.reload();
         find_in(&self.state().packs, oid)
@@ -733,10 +886,14 @@ impl GitPackSet {
     }
 
     /// Whether a pack holds `oid`. Fails when no readable pack holds it and a pack is unreadable.
-    pub fn contains(&self, oid: &GitOid) -> Result<bool> { Ok(self.lookup(oid)?.is_some()) }
+    pub fn contains(&self, oid: &GitOid) -> Result<bool> {
+        Ok(self.lookup(oid)?.is_some())
+    }
 
     /// A snapshot for one import. The caller holds the shared GC barrier.
-    pub(crate) fn loaded_packs(&self) -> Vec<Arc<GitPack>> { self.state().packs.clone() }
+    pub(crate) fn loaded_packs(&self) -> Vec<Arc<GitPack>> {
+        self.state().packs.clone()
+    }
 
     /// Read and verify `oid`. `Ok(None)` only when no pack holds it and every pack opened.
     pub fn read(&self, oid: &GitOid) -> Result<Option<GitObject>> {
@@ -788,7 +945,9 @@ struct TempFiles {
 
 impl Drop for TempFiles {
     fn drop(&mut self) {
-        for p in &self.paths { let _ = fs::remove_file(p); }
+        for p in &self.paths {
+            let _ = fs::remove_file(p);
+        }
     }
 }
 
@@ -821,12 +980,21 @@ impl GitPackWriter {
     pub fn create(tmp_dir: &Path, count: u32) -> Result<Self> {
         fs::create_dir_all(tmp_dir)?;
         let tmp_pack = tmp_dir.join(format!("tmp-gitpack-{}-{:016x}.pack", std::process::id(), rand::random::<u64>()));
-        let file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&tmp_pack)
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&tmp_pack)
             .with_context(|| format!("create {}", tmp_pack.display()))?;
         let temp = TempFiles { paths: vec![tmp_pack.clone(), tmp_pack.with_extension("idx")] };
         let mut w = Self {
-            tmp_pack, out: std::io::BufWriter::with_capacity(1 << 20, file), hasher: Sha1::new(),
-            entries: Vec::with_capacity(count as usize), pos: 0, expected: count, temp,
+            tmp_pack,
+            out: std::io::BufWriter::with_capacity(1 << 20, file),
+            hasher: Sha1::new(),
+            entries: Vec::with_capacity(count as usize),
+            pos: 0,
+            expected: count,
+            temp,
         };
         let mut head = Vec::with_capacity(12);
         head.extend_from_slice(b"PACK");
@@ -845,7 +1013,9 @@ impl GitPackWriter {
 
     /// Append an entry produced by [`encode_pack_entry`] for an object whose ID the caller verified.
     pub fn append(&mut self, oid: GitOid, entry: &[u8]) -> Result<()> {
-        if self.entries.len() >= self.expected as usize { bail!("more objects than announced for the Git pack"); }
+        if self.entries.len() >= self.expected as usize {
+            bail!("more objects than announced for the Git pack");
+        }
         let mut crc = Crc::new();
         crc.update(entry);
         self.entries.push((oid, crc.sum(), self.pos));
@@ -854,7 +1024,9 @@ impl GitPackWriter {
 
     /// Finish the pack into `pack_dir`.
     pub fn finish(mut self, pack_dir: &Path) -> Result<PackWrite> {
-        if self.entries.is_empty() { bail!("cannot write an empty Git pack"); }
+        if self.entries.is_empty() {
+            bail!("cannot write an empty Git pack");
+        }
         let count = u32::try_from(self.entries.len())?;
         let mut file = self.out.into_inner().map_err(|e| e.into_error())?;
         let sum: [u8; 20] = if count == self.expected {
@@ -875,16 +1047,27 @@ impl GitPackWriter {
 
         let mut entries = self.entries;
         entries.sort_unstable_by_key(|e| e.0.0);
-        if entries.windows(2).any(|w| w[0].0 == w[1].0) { bail!("duplicate object in Git pack"); }
+        if entries.windows(2).any(|w| w[0].0 == w[1].0) {
+            bail!("duplicate object in Git pack");
+        }
         let mut idx = Vec::with_capacity(IDX_HEADER + entries.len() * 28 + 40);
         idx.extend_from_slice(&IDX_MAGIC);
         idx.extend_from_slice(&2u32.to_be_bytes());
         let mut fan = [0u32; 256];
-        for (oid, _, _) in &entries { fan[oid.0[0] as usize] += 1; }
+        for (oid, _, _) in &entries {
+            fan[oid.0[0] as usize] += 1;
+        }
         let mut total = 0;
-        for n in fan { total += n; idx.extend_from_slice(&total.to_be_bytes()); }
-        for (oid, _, _) in &entries { idx.extend_from_slice(&oid.0); }
-        for (_, crc, _) in &entries { idx.extend_from_slice(&crc.to_be_bytes()); }
+        for n in fan {
+            total += n;
+            idx.extend_from_slice(&total.to_be_bytes());
+        }
+        for (oid, _, _) in &entries {
+            idx.extend_from_slice(&oid.0);
+        }
+        for (_, crc, _) in &entries {
+            idx.extend_from_slice(&crc.to_be_bytes());
+        }
         let mut large = Vec::new();
         for (_, _, off) in &entries {
             if *off < 0x8000_0000 {
@@ -894,7 +1077,9 @@ impl GitPackWriter {
                 large.push(*off);
             }
         }
-        for off in large { idx.extend_from_slice(&off.to_be_bytes()); }
+        for off in large {
+            idx.extend_from_slice(&off.to_be_bytes());
+        }
         idx.extend_from_slice(&sum);
         let idx_sum: [u8; 20] = Sha1::digest(&idx).into();
         idx.extend_from_slice(&idx_sum);
@@ -906,7 +1091,9 @@ impl GitPackWriter {
 
         if !pack_dir.is_dir() {
             fs::create_dir_all(pack_dir)?;
-            if let Some(parent) = pack_dir.parent() { sync_dir(parent)?; }
+            if let Some(parent) = pack_dir.parent() {
+                sync_dir(parent)?;
+            }
         }
         let name = format!("pack-{}", hex::encode(sum));
         let (pack, index) = (pack_dir.join(format!("{name}.pack")), pack_dir.join(format!("{name}.idx")));
@@ -916,12 +1103,16 @@ impl GitPackWriter {
         };
         // Same content gives the same name. Keep an existing pair only when it is complete;
         // otherwise replace it with the pack just written.
-        if complete_pair(&pack, &index, &sum) { return reused(); }
+        if complete_pair(&pack, &index, &sum) {
+            return reused();
+        }
         // Another import may publish the same pair at any moment, so a failed rename accepts a
         // complete pair. The final `.pack` is never removed: without its `.idx` it is never read.
         for (tmp, dst) in [(&self.tmp_pack, &pack), (&tmp_idx, &index)] {
             if let Err(e) = fs::rename(tmp, dst) {
-                if complete_pair(&pack, &index, &sum) { return reused(); }
+                if complete_pair(&pack, &index, &sum) {
+                    return reused();
+                }
                 return Err(e).with_context(|| format!("move {} into place", dst.display()));
             }
             sync_dir(pack_dir)?;
@@ -936,7 +1127,9 @@ impl GitPackWriter {
 fn complete_pair(pack: &Path, index: &Path, sum: &[u8; 20]) -> bool {
     use std::io::Seek;
     GitPack::open(index).ok().and_then(|opened| {
-        if opened.path() != pack { return None; }
+        if opened.path() != pack {
+            return None;
+        }
         let len = opened.pack_len;
         let mut reader = BufReader::new(opened.file);
         reader.rewind().ok()?;
@@ -952,7 +1145,9 @@ fn sha1_of(reader: &mut impl Read) -> Result<[u8; 20]> {
     let mut buf = vec![0u8; 1 << 20];
     loop {
         let n = reader.read(&mut buf)?;
-        if n == 0 { break; }
+        if n == 0 {
+            break;
+        }
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finalize().into())
@@ -967,13 +1162,13 @@ pub(crate) fn freshen_pack(pack: &Path) -> Result<()> {
     // Open both files before changing either timestamp so a symlink leaves its sibling untouched.
     #[cfg(unix)]
     let (idx, data) = {
-        use rustix::fs::{open, openat, Mode, OFlags};
+        use rustix::fs::{Mode, OFlags, open, openat};
         // Git packs can be read-only. Pin each directory so a rename cannot redirect openat.
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let git_fd = open(git, flags | OFlags::DIRECTORY, Mode::empty()).with_context(|| format!("open {}", git.display()))?;
         let name = dir.file_name().context("missing pack directory name")?;
-        let dir_fd = openat(&git_fd, name, flags | OFlags::DIRECTORY, Mode::empty())
-            .with_context(|| format!("open {}", dir.display()))?;
+        let dir_fd =
+            openat(&git_fd, name, flags | OFlags::DIRECTORY, Mode::empty()).with_context(|| format!("open {}", dir.display()))?;
         let member = |path: &Path| -> Result<File> {
             let name = path.file_name().context("missing pack file name")?;
             Ok(openat(&dir_fd, name, flags, Mode::empty()).with_context(|| format!("open {}", path.display()))?.into())
@@ -983,7 +1178,9 @@ pub(crate) fn freshen_pack(pack: &Path) -> Result<()> {
     #[cfg(not(unix))]
     let (idx, data) = {
         for path in [git, dir, &index, pack] {
-            if fs::symlink_metadata(path)?.is_symlink() { bail!("refusing to freshen through {}", path.display()); }
+            if fs::symlink_metadata(path)?.is_symlink() {
+                bail!("refusing to freshen through {}", path.display());
+            }
         }
         (File::options().write(true).open(&index)?, File::options().write(true).open(pack)?)
     };
@@ -1014,7 +1211,9 @@ impl SourceGitObjects {
                 Err(e) if depth > 0 && e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e).with_context(|| format!("open Git objects directory {}", dir.display())),
             };
-            if !seen.insert(canon.clone()) { continue; }
+            if !seen.insert(canon.clone()) {
+                continue;
+            }
             let pack_dir = canon.join("pack");
             let mut packs = Vec::new();
             for name in idx_names(&pack_dir)? {
@@ -1024,7 +1223,9 @@ impl SourceGitObjects {
             let read_alts = || format!("read {}", alts_path.display());
             if let Some(file) = opt_io(File::open(&alts_path)).with_context(read_alts)? {
                 file.take(MAX_PREALLOC as u64 + 1).read_to_string(&mut alts).with_context(read_alts)?;
-                if alts.len() > MAX_PREALLOC { bail!("oversized Git alternates file in {}", canon.display()); }
+                if alts.len() > MAX_PREALLOC {
+                    bail!("oversized Git alternates file in {}", canon.display());
+                }
             }
             if depth < 5 {
                 for line in alts.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
@@ -1037,7 +1238,9 @@ impl SourceGitObjects {
         Ok(Self { dirs, limit })
     }
 
-    fn find(&self, oid: &GitOid) -> Option<PackHit> { find_in(self.dirs.iter().flat_map(|(_, packs)| packs), oid) }
+    fn find(&self, oid: &GitOid) -> Option<PackHit> {
+        find_in(self.dirs.iter().flat_map(|(_, packs)| packs), oid)
+    }
 
     fn read_loose(&self, oid: &GitOid, limit: usize) -> Result<Option<GitObject>> {
         let hex = oid.to_hex();
@@ -1051,8 +1254,11 @@ impl SourceGitObjects {
             let mut first = Vec::with_capacity(64);
             (&mut dec).take(64).read_to_end(&mut first).with_context(|| format!("inflate {}", path.display()))?;
             let nul = first.iter().position(|&b| b == 0).ok_or_else(bad)?;
-            let (kind, size) = std::str::from_utf8(&first[..nul]).ok().and_then(|h| h.split_once(' '))
-                .and_then(|(k, n)| Some((GitObjKind::from_str(k).ok()?, n.parse::<u64>().ok()?))).ok_or_else(bad)?;
+            let (kind, size) = std::str::from_utf8(&first[..nul])
+                .ok()
+                .and_then(|h| h.split_once(' '))
+                .and_then(|(k, n)| Some((GitObjKind::from_str(k).ok()?, n.parse::<u64>().ok()?)))
+                .ok_or_else(bad)?;
             too_large(|| format!("loose object {}", path.display()), size, limit)?;
             let mut body = Vec::with_capacity((size as usize).min(MAX_PREALLOC));
             body.extend_from_slice(&first[nul + 1..]);
@@ -1088,8 +1294,8 @@ impl SourceGitObjects {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git_codec::decode_loose_git;
     use crate::ObjectPool;
+    use crate::git_codec::decode_loose_git;
     use std::process::Command;
 
     fn tmp_dir(name: &str) -> PathBuf {
@@ -1099,11 +1305,17 @@ mod tests {
     }
 
     fn git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git").current_dir(dir).args(args)
-            .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@example.com")
-            .env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@example.com")
-            .output().unwrap();
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()
     }
@@ -1114,7 +1326,9 @@ mod tests {
         git(&src, &["init", "-q", "-b", "main"]);
         for round in 0..4 {
             for i in 0..40 {
-                let body: String = (0..60).map(|l| if l == round { format!("round {round} file {i}\n") } else { format!("line {l} of file {i}\n") }).collect();
+                let body: String = (0..60)
+                    .map(|l| if l == round { format!("round {round} file {i}\n") } else { format!("line {l} of file {i}\n") })
+                    .collect();
                 fs::create_dir_all(src.join(format!("d{}", i % 5))).unwrap();
                 fs::write(src.join(format!("d{}/f{i}.txt", i % 5)), body).unwrap();
             }
@@ -1129,13 +1343,15 @@ mod tests {
     }
 
     fn reachable(src: &Path) -> Vec<GitOid> {
-        git(src, &["rev-list", "--objects", "HEAD"]).lines()
-            .map(|l| GitOid::from_hex(l.split(' ').next().unwrap()).unwrap()).collect()
+        git(src, &["rev-list", "--objects", "HEAD"])
+            .lines()
+            .map(|l| GitOid::from_hex(l.split(' ').next().unwrap()).unwrap())
+            .collect()
     }
 
     fn only_file(dir: &Path, ext: &str) -> PathBuf {
-        let found: Vec<PathBuf> = fs::read_dir(dir).unwrap().flatten().map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == ext)).collect();
+        let found: Vec<PathBuf> =
+            fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == ext)).collect();
         assert_eq!(found.len(), 1, "{found:?}");
         found[0].clone()
     }
@@ -1143,14 +1359,22 @@ mod tests {
     /// A pack written from raw entries, for hand-made (possibly hostile) content.
     fn raw_pack(dir: &Path, entries: &[(GitOid, Vec<u8>)]) -> PathBuf {
         let mut w = GitPackWriter::create(&dir.join("tmp"), entries.len() as u32).unwrap();
-        for (oid, e) in entries { w.append(*oid, e).unwrap(); }
-        match w.finish(&dir.join("pack")).unwrap() { PackWrite::Written(p) | PackWrite::Existing(p) => p }
+        for (oid, e) in entries {
+            w.append(*oid, e).unwrap();
+        }
+        match w.finish(&dir.join("pack")).unwrap() {
+            PackWrite::Written(p) | PackWrite::Existing(p) => p,
+        }
     }
 
     fn entry_header(code: u8, size: u64) -> Vec<u8> {
         let mut out = Vec::new();
         let (mut byte, mut size) = ((code << 4) | (size & 0x0f) as u8, size >> 4);
-        while size != 0 { out.push(byte | 0x80); byte = (size & 0x7f) as u8; size >>= 7; }
+        while size != 0 {
+            out.push(byte | 0x80);
+            byte = (size & 0x7f) as u8;
+            size >>= 7;
+        }
         out.push(byte);
         out
     }
@@ -1192,13 +1416,20 @@ mod tests {
         let blobs = |kind: GitObjKind, _: &[u8]| kind == GitObjKind::Blob;
         let report = pool.import_git_objects_packed(&src.join(".git/objects"), &oids, &blobs).unwrap();
         assert_eq!((report.packed, report.absent.len()), (oids.len(), 0));
-        let blob_count = git(&src, &["rev-list", "--objects", "--filter=object:type=blob", "HEAD"]).lines()
-            .filter(|l| l.contains(' ')).count();
+        let blob_count = git(&src, &["rev-list", "--objects", "--filter=object:type=blob", "HEAD"])
+            .lines()
+            .filter(|l| l.contains(' '))
+            .count();
         assert_eq!(report.kept.len(), blob_count);
 
         // Each object reads back from the pool exactly as Git prints it.
-        let mut cat = Command::new("git").current_dir(&src).args(["cat-file", "--batch"])
-            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut cat = Command::new("git")
+            .current_dir(&src)
+            .args(["cat-file", "--batch"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
         let list: String = oids.iter().map(|o| format!("{o}\n")).collect();
         cat.stdin.take().unwrap().write_all(list.as_bytes()).unwrap();
         let batch = cat.wait_with_output().unwrap().stdout;
@@ -1245,7 +1476,9 @@ mod tests {
         assert!(matches!(w.finish(&home.join("git/pack")).unwrap(), PackWrite::Existing(_)));
         assert_eq!(fs::read_dir(home.join("git/pack")).unwrap().count(), 2);
         assert!(fs::read_dir(home.join("tmp")).unwrap().next().is_none());
-        for d in [src, home, dst] { let _ = fs::remove_dir_all(d); }
+        for d in [src, home, dst] {
+            let _ = fs::remove_dir_all(d);
+        }
     }
 
     #[test]
@@ -1254,15 +1487,20 @@ mod tests {
         let pack_dir = src.join(".git/objects/pack");
         let pack = Arc::new(GitPack::open(&only_file(&pack_dir, "idx")).unwrap());
         let oids = reachable(&src);
-        let refs = oids.iter().filter_map(|o| pack.find(o))
-            .filter(|off| matches!(pack.read_entry(*off, MAX_PACKED_OBJECT).unwrap().0, EntryBase::Ref(_))).count();
+        let refs = oids
+            .iter()
+            .filter_map(|o| pack.find(o))
+            .filter(|off| matches!(pack.read_entry(*off, MAX_PACKED_OBJECT).unwrap().0, EntryBase::Ref(_)))
+            .count();
         assert!(refs > 0, "fixture must contain REF_DELTA entries");
         let source = SourceGitObjects::open(&src.join(".git/objects"), MAX_PACKED_OBJECT).unwrap();
         let set = GitPackSet::new(pack_dir);
         for oid in &oids {
             let (kind, body) = source.read(oid).unwrap().unwrap();
             assert_eq!(git_hash(kind, &body), *oid);
-            if pack.find(oid).is_some() { assert_eq!(set.read(oid).unwrap().unwrap().1, body); }
+            if pack.find(oid).is_some() {
+                assert_eq!(set.read(oid).unwrap().unwrap().1, body);
+            }
         }
         let _ = fs::remove_dir_all(src);
     }
@@ -1318,8 +1556,8 @@ mod tests {
     fn index_checksum_and_large_offsets_are_checked() {
         let dir = tmp_dir("idx");
         let bodies = [&b"one\n"[..], b"two\n"];
-        let entries: Vec<(GitOid, Vec<u8>)> = bodies.iter()
-            .map(|b| (git_hash(GitObjKind::Blob, b), encode_pack_entry(GitObjKind::Blob, b).unwrap())).collect();
+        let entries: Vec<(GitOid, Vec<u8>)> =
+            bodies.iter().map(|b| (git_hash(GitObjKind::Blob, b), encode_pack_entry(GitObjKind::Blob, b).unwrap())).collect();
         let pack = raw_pack(&dir, &entries);
         let idx = pack.with_extension("idx");
         let original = fs::read(&idx).unwrap();
@@ -1332,7 +1570,9 @@ mod tests {
             body.extend_from_slice(&real.to_be_bytes());
         });
         let set = GitPackSet::new(dir.join("pack"));
-        for (oid, _) in &entries { assert!(set.read(oid).unwrap().is_some()); }
+        for (oid, _) in &entries {
+            assert!(set.read(oid).unwrap().is_some());
+        }
 
         // A large-offset index past the table, or a flipped checksum byte, makes the pack
         // unreadable, and reads fail instead of reporting the object as absent.
@@ -1351,10 +1591,17 @@ mod tests {
         assert!(set.contains(&GitOid([9; 20])).is_err());
 
         // Writing the same objects again replaces the damaged index.
-        assert!(matches!(GitPackWriter::create(&dir.join("tmp"), 2).and_then(|mut w| {
-            for (oid, e) in &entries { w.append(*oid, e)?; }
-            w.finish(&dir.join("pack"))
-        }).unwrap(), PackWrite::Written(_)));
+        assert!(matches!(
+            GitPackWriter::create(&dir.join("tmp"), 2)
+                .and_then(|mut w| {
+                    for (oid, e) in &entries {
+                        w.append(*oid, e)?;
+                    }
+                    w.finish(&dir.join("pack"))
+                })
+                .unwrap(),
+            PackWrite::Written(_)
+        ));
         assert_eq!(fs::read(&idx).unwrap(), original);
         assert!(GitPackSet::new(dir.join("pack")).read(&entries[1].0).unwrap().is_some());
         let _ = fs::remove_dir_all(dir);
@@ -1420,7 +1667,9 @@ mod tests {
         let failures = oids.iter().filter(|oid| fresh.get_git_object(oid).is_err()).count();
         assert!(failures >= 1, "a flipped byte must fail a read, never return wrong content");
         for oid in &oids {
-            if let Ok((kind, body)) = fresh.get_git_object(oid) { assert_eq!(git_hash(kind, &body), *oid); }
+            if let Ok((kind, body)) = fresh.get_git_object(oid) {
+                assert_eq!(git_hash(kind, &body), *oid);
+            }
         }
         // A damaged index makes every pool lookup that misses the readable objects fail.
         let idx = pack.with_extension("idx");
@@ -1440,7 +1689,9 @@ mod tests {
         *src_bytes.last_mut().unwrap() ^= 1;
         fs::write(&src_idx, src_bytes).unwrap();
         assert!(SourceGitObjects::open(&src.join(".git/objects"), MAX_PACKED_OBJECT).is_err());
-        for d in [src, home] { let _ = fs::remove_dir_all(d); }
+        for d in [src, home] {
+            let _ = fs::remove_dir_all(d);
+        }
     }
 
     #[test]
@@ -1455,14 +1706,18 @@ mod tests {
         assert_eq!((report.packed, report.absent), (oids.len() - 1, vec![ghost]));
         let out = git(&src, &["verify-pack", "-v", only_file(&home.join("git/pack"), "idx").to_str().unwrap()]);
         assert!(out.contains(&format!("non delta: {}", oids.len() - 1)), "{out}");
-        for d in [src, home] { let _ = fs::remove_dir_all(d); }
+        for d in [src, home] {
+            let _ = fs::remove_dir_all(d);
+        }
     }
 
     fn blob_entry(body: &[u8]) -> (GitOid, Vec<u8>) {
         (git_hash(GitObjKind::Blob, body), encode_pack_entry(GitObjKind::Blob, body).unwrap())
     }
 
-    fn is_too_large(e: &anyhow::Error) -> bool { e.downcast_ref::<ObjectTooLarge>().is_some() }
+    fn is_too_large(e: &anyhow::Error) -> bool {
+        e.downcast_ref::<ObjectTooLarge>().is_some()
+    }
 
     #[test]
     fn memory_limits_are_checked_before_data_is_inflated() {
@@ -1502,11 +1757,21 @@ mod tests {
         let oids = reachable(&src);
         let home = tmp_dir("large");
         let pool = ObjectPool::open(&home).unwrap();
-        let report = pool.import_git_objects_packed_limited(&src.join(".git/objects"), &oids, &|_, _| false, 1000, crate::pool::PACK_IMPORT_BUFFER).unwrap();
+        let report = pool
+            .import_git_objects_packed_limited(
+                &src.join(".git/objects"),
+                &oids,
+                &|_, _| false,
+                1000,
+                crate::pool::PACK_IMPORT_BUFFER,
+            )
+            .unwrap();
         assert!(report.large.contains(&big), "{:?}", report.large);
         assert_eq!(report.packed + report.large.len(), oids.len());
         assert!(report.absent.is_empty());
-        for d in [src, home] { let _ = fs::remove_dir_all(d); }
+        for d in [src, home] {
+            let _ = fs::remove_dir_all(d);
+        }
     }
 
     #[cfg(unix)]
@@ -1555,7 +1820,9 @@ mod tests {
         let set = GitPackSet::new(pack_dir.clone());
         let res = set.read(&obj.0);
         fs::set_permissions(&pack_dir, fs::Permissions::from_mode(0o755)).unwrap();
-        if !listable { assert!(res.is_err(), "an unreadable directory must not look empty"); }
+        if !listable {
+            assert!(res.is_err(), "an unreadable directory must not look empty");
+        }
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1565,14 +1832,17 @@ mod tests {
         let obj = blob_entry(b"published\n");
         let mut w = GitPackWriter::create(&dir.join("tmp"), 1).unwrap();
         w.append(obj.0, &obj.1).unwrap();
-        let name = format!("pack-{}", hex::encode({
-            let mut h = Sha1::new();
-            h.update(b"PACK");
-            h.update(2u32.to_be_bytes());
-            h.update(1u32.to_be_bytes());
-            h.update(&obj.1);
-            <[u8; 20]>::from(h.finalize())
-        }));
+        let name = format!(
+            "pack-{}",
+            hex::encode({
+                let mut h = Sha1::new();
+                h.update(b"PACK");
+                h.update(2u32.to_be_bytes());
+                h.update(1u32.to_be_bytes());
+                h.update(&obj.1);
+                <[u8; 20]>::from(h.finalize())
+            })
+        );
         // Something already holds the index name, so the rename fails.
         fs::create_dir_all(dir.join("pack").join(format!("{name}.idx/held"))).unwrap();
         assert!(w.finish(&dir.join("pack")).is_err());
@@ -1599,7 +1869,9 @@ mod tests {
         let idx = |bucket: u32| {
             let mut idx = IDX_MAGIC.to_vec();
             idx.extend_from_slice(&2u32.to_be_bytes());
-            for i in 0..256 { idx.extend_from_slice(&(if i == 0x10 { bucket } else { 0 }).to_be_bytes()); }
+            for i in 0..256 {
+                idx.extend_from_slice(&(if i == 0x10 { bucket } else { 0 }).to_be_bytes());
+            }
             idx.extend_from_slice(&sum);
             let idx_sum = Sha1::digest(&idx);
             idx.extend_from_slice(&idx_sum);
@@ -1635,7 +1907,9 @@ mod tests {
             a.remember(at, GitObjKind::Blob, &base);
             b.remember(at, GitObjKind::Blob, &base);
         }
-        let held = |p: &GitPack| p.cache.iter().map(|s| s.read().unwrap().values().map(|base| base.1.len()).sum::<usize>()).sum::<usize>();
+        let held = |p: &GitPack| {
+            p.cache.iter().map(|s| s.read().unwrap().values().map(|base| base.1.len()).sum::<usize>()).sum::<usize>()
+        };
         let total = held(&a) + held(&b);
         assert!((1..=DELTA_CACHE_BYTES).contains(&total), "{total} bytes cached");
         drop((a, b));
@@ -1696,7 +1970,9 @@ mod tests {
         assert_eq!(report.absent, ids[1..]);
         assert!(report.peak_bytes > 66 << 20 && report.peak_bytes <= crate::pool::PACK_IMPORT_BUFFER);
         assert_eq!(pool.get_git_object(&tip).unwrap().1, b"b");
-        for d in [objects, home] { let _ = fs::remove_dir_all(d); }
+        for d in [objects, home] {
+            let _ = fs::remove_dir_all(d);
+        }
     }
 
     #[test]
@@ -1707,7 +1983,14 @@ mod tests {
         // Incompressible bodies, so Git stores them whole and their entries stay near `SIZE`.
         let mut x = 0x9e37_79b9_7f4a_7c15u64;
         for i in 0..48 {
-            let body: Vec<u8> = (0..SIZE).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect();
+            let body: Vec<u8> = (0..SIZE)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect();
             fs::write(src.join(format!("f{i}.bin")), body).unwrap();
         }
         git(&src, &["add", "-A"]);
@@ -1716,12 +1999,17 @@ mod tests {
         let oids = reachable(&src);
         let objects = src.join(".git/objects");
         let calls = AtomicUsize::new(0);
-        let count = |_: GitObjKind, _: &[u8]| { calls.fetch_add(1, Ordering::Relaxed); false };
+        let count = |_: GitObjKind, _: &[u8]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            false
+        };
         let threads = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
         let budget = 8 << 10;
         let home = tmp_dir("budget-pool");
         let pool = ObjectPool::open(&home).unwrap();
-        let report = threads.install(|| pool.import_git_objects_packed_limited(&objects, &oids, &count, MAX_PACKED_OBJECT, budget)).unwrap();
+        let report = threads
+            .install(|| pool.import_git_objects_packed_limited(&objects, &oids, &count, MAX_PACKED_OBJECT, budget))
+            .unwrap();
         assert_eq!(report.packed, oids.len());
         assert_eq!(calls.load(Ordering::Relaxed), oids.len());
         // Only the object the writer needs next may go past a tiny test budget.
@@ -1730,15 +2018,22 @@ mod tests {
         // A budget below every object still finishes, one object at a time, into the same pack.
         let tiny = tmp_dir("budget-tiny");
         let tiny_pool = ObjectPool::open(&tiny).unwrap();
-        threads.install(|| tiny_pool.import_git_objects_packed_limited(&objects, &oids, &|_, _| false, MAX_PACKED_OBJECT, 1)).unwrap();
+        threads
+            .install(|| tiny_pool.import_git_objects_packed_limited(&objects, &oids, &|_, _| false, MAX_PACKED_OBJECT, 1))
+            .unwrap();
         assert_eq!(only_file(&home.join("git/pack"), "pack").file_name(), only_file(&tiny.join("git/pack"), "pack").file_name());
         let parallel = tmp_dir("budget-parallel");
         let parallel_pool = ObjectPool::open(&parallel).unwrap();
         let normal = threads.install(|| parallel_pool.import_git_objects_packed(&objects, &oids, &count)).unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 2 * oids.len());
         assert!(normal.peak_bytes <= crate::pool::PACK_IMPORT_BUFFER);
-        assert_eq!(only_file(&home.join("git/pack"), "pack").file_name(), only_file(&parallel.join("git/pack"), "pack").file_name());
-        for d in [src, home, tiny, parallel] { let _ = fs::remove_dir_all(d); }
+        assert_eq!(
+            only_file(&home.join("git/pack"), "pack").file_name(),
+            only_file(&parallel.join("git/pack"), "pack").file_name()
+        );
+        for d in [src, home, tiny, parallel] {
+            let _ = fs::remove_dir_all(d);
+        }
     }
 
     #[test]
@@ -1800,7 +2095,9 @@ mod tests {
         // Build a valid zlib stream with 32 empty non-final stored blocks (5 bytes each = 160 bytes)
         // before the final stored block carrying `delta_payload`.
         let mut z = vec![0x78u8, 0x01];
-        for _ in 0..32 { z.extend_from_slice(&[0x00, 0x00, 0x00, 0xff, 0xff]); }
+        for _ in 0..32 {
+            z.extend_from_slice(&[0x00, 0x00, 0x00, 0xff, 0xff]);
+        }
         z.push(0x01); // final stored block
         let dlen = delta_payload.len() as u16;
         z.extend_from_slice(&dlen.to_le_bytes());
@@ -1808,7 +2105,10 @@ mod tests {
         z.extend_from_slice(&delta_payload);
         // Adler-32 of delta_payload
         let (mut s1, mut s2) = (1u32, 0u32);
-        for &b in &delta_payload { s1 = (s1 + b as u32) % 65521; s2 = (s2 + s1) % 65521; }
+        for &b in &delta_payload {
+            s1 = (s1 + b as u32) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
         z.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
         let mut delta_entry = entry_header(OBJ_REF_DELTA, delta_payload.len() as u64);
         delta_entry.extend_from_slice(&base_oid.0);
@@ -1822,6 +2122,8 @@ mod tests {
         assert_eq!(stream_set.size(&target_oid).unwrap(), Some(5));
         assert!(stream_set.size(&huge_oid).is_err(), "over-limit pack entry size must be refused");
 
-        for d in [src, home, ref_src, stream_dir] { let _ = fs::remove_dir_all(d); }
+        for d in [src, home, ref_src, stream_dir] {
+            let _ = fs::remove_dir_all(d);
+        }
     }
 }

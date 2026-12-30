@@ -7,7 +7,7 @@
 
 use crate::id::ObjectId;
 use crate::pool::MIN_BLOB_FRAME_LEN;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -98,23 +98,21 @@ impl PackStore {
         let mut index = HashMap::new();
         let mut total_bytes = 0u64;
         let Ok(rd) = fs::read_dir(&self.root) else { return };
-        let mut idx_files: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "idx"))
-            .collect();
+        let mut idx_files: Vec<PathBuf> =
+            rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "idx")).collect();
         idx_files.sort();
         let idx_count = idx_files.len();
         for idx_path in idx_files {
             let Some(stem) = idx_path.file_stem().and_then(|s| s.to_str()) else { continue };
             let pack_path = self.root.join(format!("{stem}.pack"));
-            let (Ok(file), Ok(meta), Ok(idx_bytes)) =
-                (File::open(&pack_path), fs::metadata(&pack_path), fs::read(&idx_path))
+            let (Ok(file), Ok(meta), Ok(idx_bytes)) = (File::open(&pack_path), fs::metadata(&pack_path), fs::read(&idx_path))
             else {
                 continue;
             };
             let Some(body) = idx_bytes.strip_prefix(PACK_IDX_MAGIC) else { continue };
-            if !body.len().is_multiple_of(PACK_IDX_REC_LEN) { continue; }
+            if !body.len().is_multiple_of(PACK_IDX_REC_LEN) {
+                continue;
+            }
             let pack_len = meta.len();
             let pack_idx = packs.len();
             let recs = body.as_chunks::<PACK_IDX_REC_LEN>().0;
@@ -123,10 +121,14 @@ impl PackStore {
                 let id = ObjectId(rec[0..32].try_into().unwrap());
                 let offset = u64::from_le_bytes(rec[32..40].try_into().unwrap());
                 let len = u32::from_le_bytes(rec[40..44].try_into().unwrap());
-                if (len as u64) < MIN_BLOB_FRAME_LEN || offset.saturating_add(len as u64) > pack_len { break; }
+                if (len as u64) < MIN_BLOB_FRAME_LEN || offset.saturating_add(len as u64) > pack_len {
+                    break;
+                }
                 entries.push((id, PackLoc { pack_idx, offset, len }));
             }
-            if entries.len() != recs.len() { continue; }
+            if entries.len() != recs.len() {
+                continue;
+            }
             packs.push(PackFile {
                 name: stem.to_string(),
                 file: Arc::new(file),
@@ -138,8 +140,7 @@ impl PackStore {
                 index.entry(id).or_insert(loc);
             }
         }
-        *self.state.write().unwrap_or_else(|e| e.into_inner()) =
-            PackState { dir_mtime, idx_count, packs, index, total_bytes };
+        *self.state.write().unwrap_or_else(|e| e.into_inner()) = PackState { dir_mtime, idx_count, packs, index, total_bytes };
     }
 
     pub fn refresh_if_changed(&self) -> bool {
@@ -171,7 +172,9 @@ impl PackStore {
         };
         let Some(p) = path else { return false };
         let touched = crate::pool::touch_mtime(&p);
-        if !touched { self.reload(); }
+        if !touched {
+            self.reload();
+        }
         touched
     }
 
@@ -226,7 +229,9 @@ impl PackStore {
         fs::write(&tmp_idx, &idx_buf).context("write temp pack idx")?;
         if let Err(e) = fs::rename(&tmp_pack, &dst_pack).and_then(|()| fs::rename(&tmp_idx, &dst_idx)) {
             // The names are unique to this call, so nothing here belongs to another writer.
-            for path in [&tmp_pack, &tmp_idx, &dst_pack] { let _ = fs::remove_file(path); }
+            for path in [&tmp_pack, &tmp_idx, &dst_pack] {
+                let _ = fs::remove_file(path);
+            }
             return Err(e.into());
         }
         self.reload();
@@ -282,7 +287,9 @@ impl PackStore {
         let mut cur_bytes = 0u64;
 
         let mut flush_pack = |items: &mut Vec<(ObjectId, Vec<u8>)>, paths: &mut Vec<PathBuf>, bytes: &mut u64| -> Result<()> {
-            if items.is_empty() { return Ok(()); }
+            if items.is_empty() {
+                return Ok(());
+            }
             self.write_pack(items)?;
             report.packs_written += 1;
             report.blobs_packed += items.len() as u64;
@@ -317,7 +324,12 @@ impl PackStore {
 
     /// Read-only phase of packfile GC: scans loaded packs without mutating disk and returns
     /// base counters for untouched packs plus drop/repack candidates for lock-coordinated commit.
-    pub fn plan_gc_packs_at(&self, live_blobs: &HashSet<ObjectId>, cutoff: SystemTime, grace: Duration) -> (PackGcReport, Vec<PackGcCandidate>) {
+    pub fn plan_gc_packs_at(
+        &self,
+        live_blobs: &HashSet<ObjectId>,
+        cutoff: SystemTime,
+        grace: Duration,
+    ) -> (PackGcReport, Vec<PackGcCandidate>) {
         self.refresh_if_changed();
         let threshold = cutoff.checked_sub(grace);
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
@@ -328,9 +340,7 @@ impl PackStore {
         let mut report = PackGcReport::default();
         let mut candidates = Vec::new();
         for (i, p) in st.packs.iter().enumerate() {
-            let mtime = fs::metadata(self.root.join(format!("{}.pack", p.name)))
-                .and_then(|m| m.modified())
-                .unwrap_or(p.mtime);
+            let mtime = fs::metadata(self.root.join(format!("{}.pack", p.name))).and_then(|m| m.modified()).unwrap_or(p.mtime);
             let old_enough = threshold.is_some_and(|t| mtime < t);
             let (mut surviving, mut dead_ids, mut dead_b) = (Vec::new(), Vec::new(), 0u64);
             for (id, off, len) in by_pack[i].drain(..) {
@@ -383,7 +393,9 @@ impl PackStore {
         let stale = threshold.is_some_and(|t| {
             fs::metadata(self.root.join(format!("{name}.pack"))).and_then(|m| m.modified()).is_ok_and(|m| m < t)
         });
-        if !stale { return Ok(false); }
+        if !stale {
+            return Ok(false);
+        }
         let _ = fs::remove_file(self.root.join(format!("{name}.idx")));
         let _ = fs::remove_file(self.root.join(format!("{name}.pack")));
         Ok(true)
@@ -391,15 +403,27 @@ impl PackStore {
 
     /// Reclaim dead space inside packfiles: drops 100%-dead packs strictly older than `cutoff - grace`,
     /// repacking >50%-dead packs into fresh immutable packs before removing old ones under `barrier_path`.
-    pub fn gc_packs_at(&self, live_blobs: &HashSet<ObjectId>, cutoff: SystemTime, grace: Duration, barrier_path: &Path) -> Result<PackGcReport> {
+    pub fn gc_packs_at(
+        &self,
+        live_blobs: &HashSet<ObjectId>,
+        cutoff: SystemTime,
+        grace: Duration,
+        barrier_path: &Path,
+    ) -> Result<PackGcReport> {
         let (mut report, candidates) = self.plan_gc_packs_at(live_blobs, cutoff, grace);
         let threshold = cutoff.checked_sub(grace);
         let mut changed = false;
         for cand in candidates {
             if self.write_repack_candidate(&cand)? && self.remove_pack_if_stale(&cand.name, threshold, barrier_path)? {
                 report.deleted_objects += cand.dead_ids.len() as u64;
-                if cand.surviving.is_empty() { report.freed_bytes += cand.size_bytes; report.packs_removed += 1; }
-                else { report.freed_bytes += cand.size_bytes.saturating_sub(cand.live_bytes); report.kept_bytes += cand.live_bytes; report.packs_repacked += 1; }
+                if cand.surviving.is_empty() {
+                    report.freed_bytes += cand.size_bytes;
+                    report.packs_removed += 1;
+                } else {
+                    report.freed_bytes += cand.size_bytes.saturating_sub(cand.live_bytes);
+                    report.kept_bytes += cand.live_bytes;
+                    report.packs_repacked += 1;
+                }
                 changed = true;
             } else {
                 report.kept_bytes += cand.size_bytes;

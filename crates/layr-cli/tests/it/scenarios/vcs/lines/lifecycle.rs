@@ -18,10 +18,7 @@ fn native_line_fork_and_close_enforce_dirty_guard_and_cleanup() {
     fx.layr(&fx.main, ["fork", "feat"]).ok().unwrap();
     let feat = fx.line("feat");
     assert_eq!(fs::read_to_string(feat.join("app.rs")).unwrap(), "pub fn v() -> u32 { 1 }\n");
-    assert_eq!(
-        fx.layr(&feat, ["rev-parse", "@"]).ok().unwrap().stdout.trim(),
-        main_head
-    );
+    assert_eq!(fx.layr(&feat, ["rev-parse", "@"]).ok().unwrap().stdout.trim(), main_head);
 
     // Advance `feat`, then fork `feat2` from `feat` using legacy `line fork --from-line feat`
     // invoked from `main` (so ignoring `--from-line` would fork `main` instead of `feat`).
@@ -33,10 +30,7 @@ fn native_line_fork_and_close_enforce_dirty_guard_and_cleanup() {
     layr_ok(fx.sb.home(), Some(&fx.main), &["line", "fork", "--from-line", "feat", "feat2"]);
     let feat2 = fx.line("feat2");
     assert_eq!(fs::read_to_string(feat2.join("app.rs")).unwrap(), "pub fn v() -> u32 { 2 }\n");
-    assert_eq!(
-        fx.layr(&feat2, ["rev-parse", "@"]).ok().unwrap().stdout.trim(),
-        feat_head
-    );
+    assert_eq!(fx.layr(&feat2, ["rev-parse", "@"]).ok().unwrap().stdout.trim(), feat_head);
 
     let list_names = || -> Vec<String> {
         let lines: Vec<serde_json::Value> = layr_json(fx.sb.home(), Some(&fx.main), &["line", "list", "--json"]);
@@ -60,11 +54,7 @@ fn native_line_fork_and_close_enforce_dirty_guard_and_cleanup() {
     // 3. Dirty `feat` refuses legacy `line delete` without `--force`, preserves unsaved bytes and listing, succeeds with `--force`.
     fs::write(feat.join("wip.txt"), "wip\n").unwrap();
     let del_err = layr_err(fx.sb.home(), Some(&fx.main), &["line", "delete", "feat"]);
-    let del_msg = format!(
-        "{}{}",
-        String::from_utf8_lossy(&del_err.stdout),
-        String::from_utf8_lossy(&del_err.stderr)
-    );
+    let del_msg = format!("{}{}", String::from_utf8_lossy(&del_err.stdout), String::from_utf8_lossy(&del_err.stderr));
     assert!(
         del_msg.contains("uncommitted changes") && del_msg.contains("--force"),
         "expected dirty line-delete refusal diagnostic, got: {del_msg}"

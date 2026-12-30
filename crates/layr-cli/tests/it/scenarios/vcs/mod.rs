@@ -1,5 +1,5 @@
-mod lines;
-mod layers;
-mod merge;
-mod history;
 mod git_interop;
+mod history;
+mod layers;
+mod lines;
+mod merge;

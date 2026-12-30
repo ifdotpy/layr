@@ -1,5 +1,5 @@
-use std::fs;
 use crate::support::{layr_ok, tmp_dir};
+use std::fs;
 
 #[test]
 fn e2e_p2_path_snap_private_layer_rebase_and_readonly_gate_inspect() {

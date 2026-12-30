@@ -15,8 +15,10 @@
 //! send no ETag get a full pull every cycle, as before.
 
 use anyhow::Result;
-use layr_core::{now_unix, CommitOptions, FileChangeKind, Repo, SyncMode};
-use layr_net::{effective_remotes, push_snapshot_digest, sync_pull_if_changed, sync_push_with_options, PullOutcome, RemoteTransport};
+use layr_core::{CommitOptions, FileChangeKind, Repo, SyncMode, now_unix};
+use layr_net::{
+    PullOutcome, RemoteTransport, effective_remotes, push_snapshot_digest, sync_pull_if_changed, sync_push_with_options,
+};
 use layr_vfs_core::OverlapRegistry;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -136,11 +138,7 @@ impl SyncCoordinator {
 
     /// Return the latest status snapshot for `/_host/health` and `layr daemon status`.
     pub fn snapshot(&self) -> SyncStatusSnapshot {
-        let mut snap = self
-            .status
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let mut snap = self.status.lock().map(|g| g.clone()).unwrap_or_default();
         snap.dirty_events_seen = self.dirty_events.load(Ordering::Relaxed);
         snap
     }
@@ -197,10 +195,7 @@ impl SyncCoordinator {
                 .into_iter()
                 .filter(|(_, policy)| {
                     policy.sync == SyncMode::Continuous
-                        && matches!(
-                            RemoteTransport::parse(&policy.url),
-                            Ok(RemoteTransport::Peer { .. })
-                        )
+                        && matches!(RemoteTransport::parse(&policy.url), Ok(RemoteTransport::Peer { .. }))
                 })
                 .map(|(name, policy)| (name, policy.url))
                 .collect();
@@ -246,16 +241,9 @@ impl SyncCoordinator {
         let dirty_seen = self.dirty_events.load(Ordering::Relaxed);
         let now = now_unix();
 
-        let mut guard = self
-            .status
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.status.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.enabled = enabled;
-        guard.mode = if enabled {
-            "continuous".to_string()
-        } else {
-            "idle".to_string()
-        };
+        guard.mode = if enabled { "continuous".to_string() } else { "idle".to_string() };
         guard.synced_projects = synced_projects;
         guard.cycles = guard.cycles.saturating_add(1);
         guard.last_sync_at = Some(now);
@@ -278,19 +266,35 @@ impl SyncCoordinator {
 fn auto_snap_eligible_layers(repo: &Repo) -> Result<()> {
     let rcfg = repo.load_repo_config().unwrap_or_default();
     let auto_layers: Vec<String> = rcfg.layers.iter().filter(|(_, d)| d.auto_snap).map(|(n, _)| n.clone()).collect();
-    if auto_layers.is_empty() { return Ok(()); }
-    let Some(main_line) = repo.get_line("main")? else { return Ok(()); };
-    if !Path::new(&main_line.path).is_dir() { return Ok(()); }
+    if auto_layers.is_empty() {
+        return Ok(());
+    }
+    let Some(main_line) = repo.get_line("main")? else {
+        return Ok(());
+    };
+    if !Path::new(&main_line.path).is_dir() {
+        return Ok(());
+    }
     let st = repo.status("main")?;
-    if st.git_head_warning.is_some() { return Ok(()); }
+    if st.git_head_warning.is_some() {
+        return Ok(());
+    }
     for layer_name in auto_layers {
-        let Some(entries) = st.changes_by_layer.get(&layer_name) else { continue; };
-        if entries.is_empty() || entries.iter().any(|e| e.kind == FileChangeKind::Conflicted || st.overlaps.contains_key(&e.path)) {
+        let Some(entries) = st.changes_by_layer.get(&layer_name) else {
+            continue;
+        };
+        if entries.is_empty() || entries.iter().any(|e| e.kind == FileChangeKind::Conflicted || st.overlaps.contains_key(&e.path))
+        {
             continue;
         }
         let _ws_lock = repo.lock_line_workspace("main")?;
-        if repo.get_line("main")?.is_none_or(|l| repo.check_line_git_head_synced(&l).is_err()) { return Ok(()); }
-        repo.commit_unlocked("main", CommitOptions { message: "auto-snap: continuous sync".into(), layer: Some(layer_name), ..Default::default() })?;
+        if repo.get_line("main")?.is_none_or(|l| repo.check_line_git_head_synced(&l).is_err()) {
+            return Ok(());
+        }
+        repo.commit_unlocked(
+            "main",
+            CommitOptions { message: "auto-snap: continuous sync".into(), layer: Some(layer_name), ..Default::default() },
+        )?;
         drop(_ws_lock);
     }
     Ok(())
@@ -302,7 +306,9 @@ fn held_lines(repo: &Repo, checks_main: bool) -> Result<BTreeMap<String, String>
     for l in if checks_main { repo.list_lines()? } else { Vec::new() } {
         let name = l.name.clone();
         if let Err(e) = crate::cmd_net::check_line_record_synced(repo, l) {
-            if name == layr_core::MAIN_LAYER { return Err(e); }
+            if name == layr_core::MAIN_LAYER {
+                return Err(e);
+            }
             held.insert(name, format!("{e:#}"));
         }
     }
@@ -360,7 +366,9 @@ fn sync_project_with_continuous_remote(repo: &Repo, remote_name: &str, state: &m
         let digest = push_snapshot_digest(repo, remote_name, &held).ok();
         let same = !full && digest.is_some() && digest == state.push_digest;
         if !same {
-            for (line, why) in &held_why { eprintln!("layr sync: not pushing line '{line}' to '{remote_name}': {why}"); }
+            for (line, why) in &held_why {
+                eprintln!("layr sync: not pushing line '{line}' to '{remote_name}': {why}");
+            }
             state.push_digest = None;
             sync_push_with_options(repo, remote_name, None, None, None, None, &held)?;
             state.push_digest = digest;
@@ -385,10 +393,14 @@ fn fast_forward_clean_lines(repo: &Repo) -> Result<()> {
     let (lines, layers, unlocked) = (repo.list_lines()?, repo.list_layers()?, repo.layer_keys().unwrap_or_default());
     for line in lines {
         let (line_path, is_lazy) = (Path::new(&line.path), line.mount_kind == "lazy");
-        if line.pending_workspace_op && repo.repair_pending_workspace(&line.name).is_err() { continue; }
+        if line.pending_workspace_op && repo.repair_pending_workspace(&line.name).is_err() {
+            continue;
+        }
         let mut new_heads = line.layer_heads.clone();
         let mut try_ff = |layer: &str, ref_name: &str, check_readable: bool| -> Result<()> {
-            let Some(r) = repo.get_ref(layer, ref_name)? else { return Ok(()); };
+            let Some(r) = repo.get_ref(layer, ref_name)? else {
+                return Ok(());
+            };
             let can_ff = match line.layer_heads.get(layer).map(String::as_str) {
                 None => true,
                 Some(h) if h != r.target_oid => repo.is_ancestor(h, &r.target_oid).unwrap_or(false),
@@ -409,12 +421,20 @@ fn fast_forward_clean_lines(repo: &Repo) -> Result<()> {
         }
         if new_heads != line.layer_heads {
             let _ws_lock = repo.lock_line_workspace(&line.name)?;
-            if !is_lazy && repo.repair_pending_workspace_unlocked(&line.name).is_err() { continue; }
-            let Some(mut cur) = repo.get_line(&line.name)? else { continue; };
-            if cur.layer_heads != line.layer_heads || cur.mount_kind != line.mount_kind { continue; }
+            if !is_lazy && repo.repair_pending_workspace_unlocked(&line.name).is_err() {
+                continue;
+            }
+            let Some(mut cur) = repo.get_line(&line.name)? else {
+                continue;
+            };
+            if cur.layer_heads != line.layer_heads || cur.mount_kind != line.mount_kind {
+                continue;
+            }
             // Skip lines with uncommitted edits or drifted native Git HEAD (never overwrite local work!).
             if repo.check_line_git_head_synced(&cur).is_err()
-                || (!is_lazy && line_path.is_dir() && !repo.workspace_changes_unlocked(&cur).is_ok_and(|c| c.values().all(Vec::is_empty)))
+                || (!is_lazy
+                    && line_path.is_dir()
+                    && !repo.workspace_changes_unlocked(&cur).is_ok_and(|c| c.values().all(Vec::is_empty)))
             {
                 continue;
             }
@@ -430,15 +450,12 @@ fn fast_forward_clean_lines(repo: &Repo) -> Result<()> {
 mod tests {
     use super::*;
     use layr_core::{CacheSyncPolicy, GlobalConfig, PeerRecord, RemotePolicyConfig};
-    use layr_net::{register_peer_in_home, PeerServer};
+    use layr_net::{PeerServer, register_peer_in_home};
     use std::fs;
 
     fn tmp_home(label: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!(
-            "layr-sync-loop-{label}-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7().simple()
-        ));
+        let p =
+            std::env::temp_dir().join(format!("layr-sync-loop-{label}-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
@@ -468,7 +485,9 @@ mod tests {
         fs::write(&lock, "busy")?;
         assert!(fast_forward_clean_lines(&repo).is_err());
         assert!(repo.has_pending_workspace_op("main")?);
-        if check_held { assert!(held_lines(&repo, true).is_err()); }
+        if check_held {
+            assert!(held_lines(&repo, true).is_err());
+        }
         fs::remove_file(lock)?;
         fs::write(main.join("file"), "later")?;
         if check_held {
@@ -490,11 +509,19 @@ mod tests {
         let cfg_a = GlobalConfig::load_or_init(&home_a).unwrap();
         let cfg_b = GlobalConfig::load_or_init(&home_b).unwrap();
         let server_b = rt.block_on(async { PeerServer::bind(&home_b, "127.0.0.1:0", None, None).await.unwrap() });
-        register_peer_in_home(&home_b, None, &PeerRecord {
-            peer_id: cfg_a.peer.id.clone(), name: cfg_a.peer.name.clone(),
-            pub_sign: cfg_a.peer.sign_public_b64.clone(), pub_box: cfg_a.peer.box_public_b64.clone(),
-            caps: vec!["read".into(), "write".into(), "layer:main".into()], added_at: now_unix(),
-        }).unwrap();
+        register_peer_in_home(
+            &home_b,
+            None,
+            &PeerRecord {
+                peer_id: cfg_a.peer.id.clone(),
+                name: cfg_a.peer.name.clone(),
+                pub_sign: cfg_a.peer.sign_public_b64.clone(),
+                pub_box: cfg_a.peer.box_public_b64.clone(),
+                caps: vec!["read".into(), "write".into(), "layer:main".into()],
+                added_at: now_unix(),
+            },
+        )
+        .unwrap();
 
         let repo_a = Repo::init(&home_a, "demo").unwrap();
         let main_a = PathBuf::from(repo_a.get_line("main").unwrap().unwrap().path);
@@ -503,10 +530,18 @@ mod tests {
             repo.commit("main", CommitOptions { message: msg.into(), ..Default::default() }).unwrap();
         };
         let mut rcfg = repo_a.load_repo_config().unwrap();
-        rcfg.remotes.insert("peer-b".into(), RemotePolicyConfig {
-            url: server_b.peer_url(), priority: 10, caches: CacheSyncPolicy::OnDemand, layers: vec!["main".into()],
-            peer_id: Some(cfg_b.peer.id.clone()), auth_token: None, sync: SyncMode::Continuous,
-        });
+        rcfg.remotes.insert(
+            "peer-b".into(),
+            RemotePolicyConfig {
+                url: server_b.peer_url(),
+                priority: 10,
+                caches: CacheSyncPolicy::OnDemand,
+                layers: vec!["main".into()],
+                peer_id: Some(cfg_b.peer.id.clone()),
+                auth_token: None,
+                sync: SyncMode::Continuous,
+            },
+        );
         repo_a.save_repo_config(&rcfg).unwrap();
         commit(&repo_a, &main_a, "README.md", "initial");
 
@@ -538,11 +573,16 @@ mod tests {
         let mut line_b = repo_b.get_line("main").unwrap().unwrap();
         line_b.layer_heads.insert("main".into(), head_a.clone());
         repo_b.materialize_line_layers(&line_b).unwrap();
-        repo_b.db.write(|tx| {
-            tx.execute("UPDATE lines SET layer_heads_json = ?1 WHERE name = 'main'",
-                rusqlite::params![serde_json::to_string(&line_b.layer_heads)?])?;
-            Ok(())
-        }).unwrap();
+        repo_b
+            .db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE lines SET layer_heads_json = ?1 WHERE name = 'main'",
+                    rusqlite::params![serde_json::to_string(&line_b.layer_heads)?],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         repo_b.refresh_line_git("main").unwrap();
         commit(&repo_b, Path::new(&line_b.path), "b.txt", "from B");
         let (_, _, pulled, _, _) = cycle();
@@ -577,11 +617,7 @@ mod tests {
         let cfg_b = GlobalConfig::load_or_init(&home_b).unwrap();
 
         // Start a live PeerServer on peer B.
-        let server_b = rt.block_on(async {
-            PeerServer::bind(&home_b, "127.0.0.1:0", None, None)
-                .await
-                .unwrap()
-        });
+        let server_b = rt.block_on(async { PeerServer::bind(&home_b, "127.0.0.1:0", None, None).await.unwrap() });
         let peer_b_url = server_b.peer_url();
 
         // Register peer A on peer B with full layer access.
@@ -590,12 +626,7 @@ mod tests {
             name: cfg_a.peer.name.clone(),
             pub_sign: cfg_a.peer.sign_public_b64.clone(),
             pub_box: cfg_a.peer.box_public_b64.clone(),
-            caps: vec![
-                "read".into(),
-                "write".into(),
-                "layer:main".into(),
-                "layer:assets".into(),
-            ],
+            caps: vec!["read".into(), "write".into(), "layer:main".into(), "layer:assets".into()],
             added_at: now_unix(),
         };
         register_peer_in_home(&home_b, None, &peer_a_rec).unwrap();
@@ -605,24 +636,12 @@ mod tests {
         let repo_a = Repo::init(&home_a, "demo").unwrap();
         let main_a = PathBuf::from(repo_a.get_line("main").unwrap().unwrap().path);
         fs::write(main_a.join("README.md"), "# Demo\n").unwrap();
-        repo_a
-            .commit(
-                "main",
-                CommitOptions {
-                    message: "initial".into(),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+        repo_a.commit("main", CommitOptions { message: "initial".into(), ..Default::default() }).unwrap();
 
-        repo_a
-            .create_asset_layer("assets", vec!["assets/**".into()], Some(10))
-            .unwrap();
+        repo_a.create_asset_layer("assets", vec!["assets/**".into()], Some(10)).unwrap();
         // Grant asset layer key to peer B so peer B can also decrypt it.
         let b_box = layr_net::decode_box_public(&cfg_b.peer.box_public_b64).unwrap();
-        repo_a
-            .grant_layer_to_peer("assets", &cfg_b.peer.id, &b_box)
-            .unwrap();
+        repo_a.grant_layer_to_peer("assets", &cfg_b.peer.id, &b_box).unwrap();
 
         let mut rcfg_a = repo_a.load_repo_config().unwrap();
         rcfg_a.layers.get_mut("assets").unwrap().auto_snap = true;
@@ -675,17 +694,12 @@ mod tests {
 
         // Verify auto-snap cleared dirty files in `assets` on peer A.
         let st_a = repo_a.status("main").unwrap();
-        assert!(
-            !st_a.changes_by_layer.contains_key("assets"),
-            "assets layer should be clean after auto-snap"
-        );
+        assert!(!st_a.changes_by_layer.contains_key("assets"), "assets layer should be clean after auto-snap");
 
         // Verify peer B received both `main` and encrypted `assets` refs!
         let repo_b = Repo::open(&home_b, "demo").unwrap();
         assert!(repo_b.get_ref("main", "refs/heads/main").unwrap().is_some());
-        let asset_ref_b = repo_b
-            .get_ref("assets", "refs/layers/assets/heads/main")
-            .unwrap();
+        let asset_ref_b = repo_b.get_ref("assets", "refs/layers/assets/heads/main").unwrap();
         assert!(asset_ref_b.is_some(), "peer B should receive auto-snapped asset layer ref");
 
         // Now advance `main` on peer B, then verify peer A fast-forwards when clean
@@ -708,37 +722,20 @@ mod tests {
         repo_b.refresh_line_git("main").unwrap();
         let main_b_dir = PathBuf::from(&updated_b_line.path);
         fs::write(main_b_dir.join("FROM_B.txt"), "hello from peer B\n").unwrap();
-        repo_b
-            .commit(
-                "main",
-                CommitOptions {
-                    message: "from peer B".into(),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+        repo_b.commit("main", CommitOptions { message: "from peer B".into(), ..Default::default() }).unwrap();
 
         // First make `main` on peer A dirty -> sync cycle must NOT overwrite peer A's dirty file!
         fs::write(main_a.join("README.md"), "# Local dirty edit\n").unwrap();
         let snap2 = coord_a.run_cycle_blocking();
         assert!(snap2.last_error.is_none(), "unexpected error: {:?}", snap2.last_error);
-        assert_eq!(
-            fs::read_to_string(main_a.join("README.md")).unwrap(),
-            "# Local dirty edit\n"
-        );
-        assert!(
-            !main_a.join("FROM_B.txt").exists(),
-            "dirty line must not be overwritten during continuous sync pull"
-        );
+        assert_eq!(fs::read_to_string(main_a.join("README.md")).unwrap(), "# Local dirty edit\n");
+        assert!(!main_a.join("FROM_B.txt").exists(), "dirty line must not be overwritten during continuous sync pull");
 
         // Now restore `README.md` so peer A's `main` is clean -> next sync cycle fast-forwards!
         fs::write(main_a.join("README.md"), "# Demo\n").unwrap();
         let snap3 = coord_a.run_cycle_blocking();
         assert!(snap3.last_error.is_none(), "unexpected error: {:?}", snap3.last_error);
-        assert_eq!(
-            fs::read_to_string(main_a.join("FROM_B.txt")).unwrap(),
-            "hello from peer B\n"
-        );
+        assert_eq!(fs::read_to_string(main_a.join("FROM_B.txt")).unwrap(), "hello from peer B\n");
 
         // Finally shut down peer B and verify offline error is captured gracefully without panicking.
         server_b.shutdown();
@@ -755,16 +752,32 @@ mod tests {
         let cfg_a = GlobalConfig::load_or_init(home).unwrap();
         let cfg_b = GlobalConfig::load_or_init(&home_b).unwrap();
         let server_b = rt.block_on(async { PeerServer::bind(&home_b, "127.0.0.1:0", None, None).await.unwrap() });
-        register_peer_in_home(&home_b, None, &PeerRecord {
-            peer_id: cfg_a.peer.id.clone(), name: cfg_a.peer.name.clone(),
-            pub_sign: cfg_a.peer.sign_public_b64.clone(), pub_box: cfg_a.peer.box_public_b64.clone(),
-            caps: vec!["read".into(), "write".into(), "layer:main".into()], added_at: now_unix(),
-        }).unwrap();
+        register_peer_in_home(
+            &home_b,
+            None,
+            &PeerRecord {
+                peer_id: cfg_a.peer.id.clone(),
+                name: cfg_a.peer.name.clone(),
+                pub_sign: cfg_a.peer.sign_public_b64.clone(),
+                pub_box: cfg_a.peer.box_public_b64.clone(),
+                caps: vec!["read".into(), "write".into(), "layer:main".into()],
+                added_at: now_unix(),
+            },
+        )
+        .unwrap();
         let mut rcfg = repo.load_project_local_config().unwrap();
-        rcfg.remotes.insert("peer-b".into(), RemotePolicyConfig {
-            url: server_b.peer_url(), priority: 10, caches: CacheSyncPolicy::OnDemand, layers: vec!["main".into()],
-            peer_id: Some(cfg_b.peer.id.clone()), auth_token: None, sync: SyncMode::Continuous,
-        });
+        rcfg.remotes.insert(
+            "peer-b".into(),
+            RemotePolicyConfig {
+                url: server_b.peer_url(),
+                priority: 10,
+                caches: CacheSyncPolicy::OnDemand,
+                layers: vec!["main".into()],
+                peer_id: Some(cfg_b.peer.id.clone()),
+                auth_token: None,
+                sync: SyncMode::Continuous,
+            },
+        );
         repo.save_repo_config(&rcfg).unwrap();
         (server_b, home_b)
     }
@@ -789,8 +802,12 @@ mod tests {
         fs::write(PathBuf::from(&sib.path).join("b.txt"), "sib\n").unwrap();
         let c2 = repo.commit("sib", CommitOptions { message: "sib".into(), ..Default::default() }).unwrap()[0].oid.clone();
         let git = |args: &[&str]| {
-            let out = std::process::Command::new("git").current_dir(&sib.path)
-                .args(["-c", "user.name=T", "-c", "user.email=t@e"]).args(args).output().unwrap();
+            let out = std::process::Command::new("git")
+                .current_dir(&sib.path)
+                .args(["-c", "user.name=T", "-c", "user.email=t@e"])
+                .args(args)
+                .output()
+                .unwrap();
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
         git(&["commit", "--allow-empty", "-m", "native on sib"]);
@@ -798,7 +815,11 @@ mod tests {
         let snap = coord.run_cycle_blocking();
         assert_eq!(snap.last_cycle.failed, 0, "a drifted sibling must not fail the cycle: {:?}", snap.last_error);
         assert_eq!(remote_ref("refs/heads/main").as_deref(), Some(c1.as_str()));
-        assert_eq!(remote_ref("refs/heads/sib").as_deref(), Some(c1.as_str()), "a held line keeps its remote ref, never moved or deleted");
+        assert_eq!(
+            remote_ref("refs/heads/sib").as_deref(),
+            Some(c1.as_str()),
+            "a held line keeps its remote ref, never moved or deleted"
+        );
 
         // Once the drift clears, the next incremental cycle pushes the ref: the digest covered the held set.
         git(&["reset", "--soft", &c2]);
@@ -819,15 +840,28 @@ mod tests {
         fs::write(main.join("a.txt"), "v1\n").unwrap();
         repo.commit("main", CommitOptions { message: "v1".into(), ..Default::default() }).unwrap();
         let mut rcfg = repo.load_project_local_config().unwrap();
-        rcfg.remotes.insert("cloud".into(), RemotePolicyConfig {
-            url: "http://127.0.0.1:1/v2/p/other".into(), priority: 10, caches: CacheSyncPolicy::OnDemand, layers: vec!["main".into()],
-            peer_id: None, auth_token: None, sync: SyncMode::Continuous,
-        });
+        rcfg.remotes.insert(
+            "cloud".into(),
+            RemotePolicyConfig {
+                url: "http://127.0.0.1:1/v2/p/other".into(),
+                priority: 10,
+                caches: CacheSyncPolicy::OnDemand,
+                layers: vec!["main".into()],
+                peer_id: None,
+                auth_token: None,
+                sync: SyncMode::Continuous,
+            },
+        );
         repo.save_repo_config(&rcfg).unwrap();
         let snap = SyncCoordinator::new(home.clone()).run_cycle_blocking();
         assert_eq!((snap.last_cycle.failed, snap.last_cycle.pushed), (1, 0));
-        assert!(snap.last_error.as_deref().is_some_and(|e| e.contains("serves Layr Cloud project 'other'") && e.contains("this project is 'demo'")),
-            "last_error={:?}", snap.last_error);
+        assert!(
+            snap.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("serves Layr Cloud project 'other'") && e.contains("this project is 'demo'")),
+            "last_error={:?}",
+            snap.last_error
+        );
         let _ = fs::remove_dir_all(&home);
     }
 
@@ -836,7 +870,8 @@ mod tests {
         let home = tmp_home("native-head-skip");
         let repo = Repo::init(&home, "demo").unwrap();
         let main = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
-        fs::write(main.join("layr.toml"), "[layers.notes]\npaths = [\"notes/**\"]\nvisibility = \"private\"\nauto_snap = true\n").unwrap();
+        fs::write(main.join("layr.toml"), "[layers.notes]\npaths = [\"notes/**\"]\nvisibility = \"private\"\nauto_snap = true\n")
+            .unwrap();
         fs::write(main.join("a.txt"), "v1\n").unwrap();
         let c1 = repo.commit("main", CommitOptions { message: "v1".into(), ..Default::default() }).unwrap()[0].oid.clone();
         repo.sync_declared_layers_from_config(Some(&main)).unwrap();
@@ -851,8 +886,12 @@ mod tests {
         repo.set_ref("main", "refs/heads/main", &c2, false).unwrap();
 
         let git = |args: &[&str]| {
-            let out = std::process::Command::new("git").current_dir(&main)
-                .args(["-c", "user.name=T", "-c", "user.email=t@e"]).args(args).output().unwrap();
+            let out = std::process::Command::new("git")
+                .current_dir(&main)
+                .args(["-c", "user.name=T", "-c", "user.email=t@e"])
+                .args(args)
+                .output()
+                .unwrap();
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
@@ -880,16 +919,32 @@ mod tests {
         let cfg_a = GlobalConfig::load_or_init(&home).unwrap();
         let cfg_b = GlobalConfig::load_or_init(&home_b).unwrap();
         let server_b = rt.block_on(async { PeerServer::bind(&home_b, "127.0.0.1:0", None, None).await.unwrap() });
-        register_peer_in_home(&home_b, None, &PeerRecord {
-            peer_id: cfg_a.peer.id.clone(), name: cfg_a.peer.name.clone(),
-            pub_sign: cfg_a.peer.sign_public_b64.clone(), pub_box: cfg_a.peer.box_public_b64.clone(),
-            caps: vec!["read".into(), "write".into(), "layer:main".into()], added_at: now_unix(),
-        }).unwrap();
+        register_peer_in_home(
+            &home_b,
+            None,
+            &PeerRecord {
+                peer_id: cfg_a.peer.id.clone(),
+                name: cfg_a.peer.name.clone(),
+                pub_sign: cfg_a.peer.sign_public_b64.clone(),
+                pub_box: cfg_a.peer.box_public_b64.clone(),
+                caps: vec!["read".into(), "write".into(), "layer:main".into()],
+                added_at: now_unix(),
+            },
+        )
+        .unwrap();
         let mut rcfg = repo.load_project_local_config().unwrap();
-        rcfg.remotes.insert("peer-b".into(), RemotePolicyConfig {
-            url: server_b.peer_url(), priority: 10, caches: CacheSyncPolicy::OnDemand, layers: vec!["main".into()],
-            peer_id: Some(cfg_b.peer.id.clone()), auth_token: None, sync: SyncMode::Continuous,
-        });
+        rcfg.remotes.insert(
+            "peer-b".into(),
+            RemotePolicyConfig {
+                url: server_b.peer_url(),
+                priority: 10,
+                caches: CacheSyncPolicy::OnDemand,
+                layers: vec!["main".into()],
+                peer_id: Some(cfg_b.peer.id.clone()),
+                auth_token: None,
+                sync: SyncMode::Continuous,
+            },
+        );
         repo.save_repo_config(&rcfg).unwrap();
         let coord = SyncCoordinator::new(home.clone());
         let snap = coord.run_cycle_blocking();

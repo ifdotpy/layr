@@ -1,7 +1,7 @@
+use crate::support::{assert_ok, layr_ok, run_layr, tmp_dir};
 use std::fs;
 use std::path::Path;
 use std::process::Output;
-use crate::support::{assert_ok, layr_ok, run_layr, tmp_dir};
 
 #[test]
 fn rebase_stops_on_new_conflicts_only_when_asked() {
@@ -93,7 +93,8 @@ fn no_stop_on_conflicts_overrides_the_project_setting() {
 
     // Both flags together are refused before anything runs.
     let before = head();
-    let out = run_layr(&home, Some(&feat_dir), &["git", "cherry-pick", &main_head, "--stop-on-conflicts", "--no-stop-on-conflicts"]);
+    let out =
+        run_layr(&home, Some(&feat_dir), &["git", "cherry-pick", &main_head, "--stop-on-conflicts", "--no-stop-on-conflicts"]);
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("cannot be used with"), "{out:?}");
     assert_eq!(head(), before);
 

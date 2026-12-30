@@ -1,36 +1,55 @@
 //! Each project uses one shared bare Git repository (`common.git`) with linked worktrees.
 //! The workspace is never authoritative for the location of writable Git metadata.
-use crate::{git, LineRecord, Repo};
-use anyhow::{bail, Context, Result};
+use crate::{LineRecord, Repo, git};
+use anyhow::{Context, Result, bail};
 use layr_objects::GitOid;
-use std::{collections::HashSet, fs, path::{Path, PathBuf}};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// Read a gitfile relative to its containing directory, as Git does. Callers
 /// that write to the result must additionally check the registered identity.
 pub fn resolve_line_git_dir(root: &Path) -> Result<PathBuf> {
     let path = root.join(".git");
     let meta = path.symlink_metadata()?;
-    if meta.is_dir() { return Ok(path.canonicalize()?); }
+    if meta.is_dir() {
+        return Ok(path.canonicalize()?);
+    }
     let dir = if meta.is_symlink() {
         root.join(fs::read_link(&path)?)
     } else {
-        if !meta.is_file() || meta.len() > 8192 { bail!("invalid gitfile {}", path.display()); }
+        if !meta.is_file() || meta.len() > 8192 {
+            bail!("invalid gitfile {}", path.display());
+        }
         use std::io::Read;
         let file = layr_objects::fsutil::open_nofollow(&path, false, false)?;
-        if !file.metadata()?.is_file() { bail!("invalid gitfile {}", path.display()); }
+        if !file.metadata()?.is_file() {
+            bail!("invalid gitfile {}", path.display());
+        }
         let mut raw = String::new();
         file.take(8193).read_to_string(&mut raw)?;
-        if raw.len() > 8192 { bail!("oversized gitfile {}", path.display()); }
-        let value = raw.trim_end_matches(['\n','\r']).strip_prefix("gitdir: ")
-            .filter(|s| !s.is_empty() && !s.contains(['\n','\r'])).context("invalid .git gitfile")?;
+        if raw.len() > 8192 {
+            bail!("oversized gitfile {}", path.display());
+        }
+        let value = raw
+            .trim_end_matches(['\n', '\r'])
+            .strip_prefix("gitdir: ")
+            .filter(|s| !s.is_empty() && !s.contains(['\n', '\r']))
+            .context("invalid .git gitfile")?;
         root.join(value)
     };
-    if !dir.is_dir() { bail!("invalid .git target {}", dir.display()); }
+    if !dir.is_dir() {
+        bail!("invalid .git target {}", dir.display());
+    }
     Ok(dir.canonicalize()?)
 }
 
 fn plain_dir(path: &Path) -> Result<()> {
-    if !path.symlink_metadata()?.is_dir() { bail!("not a plain Git directory: {}", path.display()); }
+    if !path.symlink_metadata()?.is_dir() {
+        bail!("not a plain Git directory: {}", path.display());
+    }
     Ok(())
 }
 
@@ -44,7 +63,9 @@ pub(crate) enum WorktreeUndo {
 }
 
 impl Repo {
-    pub fn common_git(&self) -> PathBuf { self.project_dir.join("common.git") }
+    pub fn common_git(&self) -> PathBuf {
+        self.project_dir.join("common.git")
+    }
 
     pub(crate) fn has_valid_common_git_dir(project_dir: &Path) -> bool {
         let common = project_dir.join("common.git");
@@ -76,11 +97,21 @@ impl Repo {
         }
         for e in fs::read_dir(pdir.join("lines")).ok().into_iter().flatten().flatten() {
             let dot_git = e.path().join(".git");
-            let Ok(m) = dot_git.symlink_metadata() else { continue; };
-            if m.is_dir() { return "mixed common.git + standalone per-line .git dir (run `layr sys migrate-git --apply` with layr v2.23.x)"; }
+            let Ok(m) = dot_git.symlink_metadata() else {
+                continue;
+            };
+            if m.is_dir() {
+                return "mixed common.git + standalone per-line .git dir (run `layr sys migrate-git --apply` with layr v2.23.x)";
+            }
             let raw = if m.is_file() {
-                fs::read_to_string(&dot_git).ok().and_then(|s| s.lines().next()?.strip_prefix("gitdir:").map(|t| PathBuf::from(t.trim())))
-            } else if m.file_type().is_symlink() { fs::read_link(&dot_git).ok() } else { None };
+                fs::read_to_string(&dot_git)
+                    .ok()
+                    .and_then(|s| s.lines().next()?.strip_prefix("gitdir:").map(|t| PathBuf::from(t.trim())))
+            } else if m.file_type().is_symlink() {
+                fs::read_link(&dot_git).ok()
+            } else {
+                None
+            };
             if let Some(tp) = raw.map(|tp| if tp.is_absolute() { tp } else { e.path().join(tp) })
                 && !(tp.symlink_metadata().is_ok_and(|tm| tm.is_dir()) && is_file(tp.join("HEAD")))
             {
@@ -115,9 +146,15 @@ impl Repo {
             fs::create_dir_all(dir.join(p))?;
         }
         fs::write(dir.join("HEAD"), "ref: refs/heads/main\n")?;
-        fs::write(dir.join("config"), "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tcheckStat = minimal\n\tsplitIndex = true\n\tlogAllRefUpdates = true\n[extensions]\n\tworktreeConfig = true\n")?;
+        fs::write(
+            dir.join("config"),
+            "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tcheckStat = minimal\n\tsplitIndex = true\n\tlogAllRefUpdates = true\n[extensions]\n\tworktreeConfig = true\n",
+        )?;
         fs::write(dir.join("config.worktree"), "[core]\n\tbare = true\n")?;
-        git::write_alternates_atomic(&dir.join("objects/info/alternates"), &format!("{}\n", self.pool.git_objects_dir().display()))
+        git::write_alternates_atomic(
+            &dir.join("objects/info/alternates"),
+            &format!("{}\n", self.pool.git_objects_dir().display()),
+        )
     }
 
     pub fn line_git_dir(&self, line: &LineRecord) -> PathBuf {
@@ -125,9 +162,13 @@ impl Repo {
     }
 
     pub(crate) fn registration_id(line: &LineRecord) -> Result<&str> {
-        if Self::line_attached_ref(line) != format!("refs/heads/{}", line.name) { bail!("unexpected attached branch for {}", line.name); }
+        if Self::line_attached_ref(line) != format!("refs/heads/{}", line.name) {
+            bail!("unexpected attached branch for {}", line.name);
+        }
         let id = line.storage_id.as_deref().context("missing Git worktree id")?;
-        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { bail!("invalid Git worktree id"); }
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            bail!("invalid Git worktree id");
+        }
         Ok(id)
     }
 
@@ -143,15 +184,22 @@ impl Repo {
         let dir = self.registration_path(line)?;
         plain_dir(&dir)?;
         for file in ["locked", "commondir", "gitdir"] {
-            if !dir.join(file).symlink_metadata()?.is_file() { bail!("invalid worktree {file}"); }
+            if !dir.join(file).symlink_metadata()?.is_file() {
+                bail!("invalid worktree {file}");
+            }
         }
-        if dir.join("HEAD").symlink_metadata().is_ok_and(|m| !m.is_file()) { bail!("invalid worktree HEAD"); }
-        if fs::read_to_string(dir.join("commondir"))?.trim() != "../.." { bail!("invalid Git commondir"); }
+        if dir.join("HEAD").symlink_metadata().is_ok_and(|m| !m.is_file()) {
+            bail!("invalid worktree HEAD");
+        }
+        if fs::read_to_string(dir.join("commondir"))?.trim() != "../.." {
+            bail!("invalid Git commondir");
+        }
         if (line.mount_kind != "fuse" || !self.vfs_offline(line) || root.join(".git").symlink_metadata().is_ok())
             && (root.join(".git").symlink_metadata()?.is_symlink() != (line.mount_kind == "fuse")
-                || resolve_line_git_dir(root)? != dir.canonicalize()?) {
-                bail!("line '{}' has a modified .git link", line.name);
-            }
+                || resolve_line_git_dir(root)? != dir.canonicalize()?)
+        {
+            bail!("line '{}' has a modified .git link", line.name);
+        }
         Ok(dir)
     }
 
@@ -162,14 +210,18 @@ impl Repo {
         }
         let back = dir.join("gitdir");
         let value = format!("{}\n", root.join(".git").display());
-        if fs::read_to_string(&back)? != value { write(&back, &value)?; }
+        if fs::read_to_string(&back)? != value {
+            write(&back, &value)?;
+        }
         Ok(())
     }
 
     /// Check all registered HEADs, including user-created Git worktrees and
     /// offline mounts. Git update-ref alone ignores checkout ownership.
     pub(crate) fn check_branch_owner(&self, name: &str, owner: Option<&Path>) -> Result<()> {
-        if !name.starts_with("refs/heads/") { return Ok(()); }
+        if !name.starts_with("refs/heads/") {
+            return Ok(());
+        }
         let common = self.common_git();
         plain_dir(&common)?;
         plain_dir(&common.join("worktrees"))?;
@@ -203,11 +255,15 @@ impl Repo {
         for other in refs.iter().filter(|r| collides(&branch, r)) {
             if other.starts_with(&format!("{branch}/")) && self.get_ref("main", other)?.is_some() {
                 detached = true;
-            } else { bail!("Git branch {branch} conflicts with existing {other}"); }
+            } else {
+                bail!("Git branch {branch} conflicts with existing {other}");
+            }
         }
         let head = if detached {
             format!("{}\n", line.layer_heads.get("main").context("cannot detach an unborn line")?)
-        } else { format!("ref: {branch}\n") };
+        } else {
+            format!("ref: {branch}\n")
+        };
         // Publish a complete, already locked registration. Never expose a
         // commondir outside worktrees to a workspace or to a Git writer.
         let tmp = common.join(format!("register-{}", uuid::Uuid::now_v7()));
@@ -217,17 +273,21 @@ impl Repo {
             fs::write(tmp.join("commondir"), "../..\n")?;
             fs::write(tmp.join("gitdir"), format!("{}\n", root.join(".git").display()))?;
             fs::write(tmp.join("HEAD"), head)?;
-            if detached { fs::write(tmp.join("layr-detached"), &branch)?; }
+            if detached {
+                fs::write(tmp.join("layr-detached"), &branch)?;
+            }
             let monitor = if line.mount_kind == "fuse" { "layr git fsmonitor" } else { "false" };
             fs::write(tmp.join("config.worktree"), format!("[core]\n\tfsmonitor = {monitor}\n"))?;
             fs::rename(&tmp, dir)?;
             Ok(())
         })();
-        if result.is_err() { let _ = fs::remove_dir_all(tmp); }
+        if result.is_err() {
+            let _ = fs::remove_dir_all(tmp);
+        }
         result?;
         if line.mount_kind != "fuse" {
-            let target = if line.is_attached { dir.to_owned() }
-                else { Path::new("../../common.git/worktrees").join(line.storage_key()) };
+            let target =
+                if line.is_attached { dir.to_owned() } else { Path::new("../../common.git/worktrees").join(line.storage_key()) };
             use std::io::Write;
             writeln!(fs::File::create_new(root.join(".git"))?, "gitdir: {}", target.display())?;
         }
@@ -239,19 +299,29 @@ impl Repo {
     }
 
     pub(crate) fn sync_worktree_with_hints(
-        &self, line: &LineRecord, expected: Option<Option<&str>>, publish: bool,
+        &self,
+        line: &LineRecord,
+        expected: Option<Option<&str>>,
+        publish: bool,
         stat_hint: Option<&std::collections::HashMap<String, crate::stat_cache::StatEntry>>,
         tree_hint: Option<&std::collections::BTreeMap<String, crate::repo_merge::GitTreeLeaf>>,
     ) -> Result<()> {
         let dir = self.registration_path(line)?;
         let root = Path::new(&line.path);
         let fresh = !dir.try_exists()?;
-        if !publish && !fresh { bail!("Git worktree registration already exists"); }
-        if fresh { self.register_worktree(line, &dir)?; }
-        else { self.relink_worktree(line, root)?; }
+        if !publish && !fresh {
+            bail!("Git worktree registration already exists");
+        }
+        if fresh {
+            self.register_worktree(line, &dir)?;
+        } else {
+            self.relink_worktree(line, root)?;
+        }
         let branch = Self::line_attached_ref(line);
         self.check_branch_owner(&branch, Some(&dir))?;
-        if !self.sync_git_alternates_if_stale() { bail!("invalid Git alternates"); }
+        if !self.sync_git_alternates_if_stale() {
+            bail!("invalid Git alternates");
+        }
         let oid = line.layer_heads.get("main").map(|s| GitOid::from_hex(s)).transpose()?;
         let work = if fresh && line.mount_kind == "fuse" { &dir } else { root };
         let synced = git::read_synced_index_head_checked(&dir)?;
@@ -260,20 +330,42 @@ impl Repo {
             .then(|| git::current_live_fsmonitor_hook(&self.home, &self.project, &line.name))
             .flatten();
         let tree_of = |h: &str| self.get_commit(h).ok().flatten().and_then(|c| GitOid::from_hex(&c.tree_id).ok());
-        let verified_prev = old.flatten().and_then(|o| crate::git_index::verified_index_for(&dir, o).map(|(s, strict)| (o, tree_of(o), s, strict)));
+        let verified_prev = old
+            .flatten()
+            .and_then(|o| crate::git_index::verified_index_for(&dir, o).map(|(s, strict)| (o, tree_of(o), s, strict)));
         let new_tree = line.layer_heads.get("main").and_then(|h| tree_of(h));
-        git::sync_index(work, &dir, &line.name, oid.as_ref(), old, Some(&self.common_git()), publish, hook.as_deref(), Some(&self.pool), verified_prev, new_tree, stat_hint, tree_hint)?;
+        git::sync_index(
+            work,
+            &dir,
+            &line.name,
+            oid.as_ref(),
+            old,
+            Some(&self.common_git()),
+            publish,
+            hook.as_deref(),
+            Some(&self.pool),
+            verified_prev,
+            new_tree,
+            stat_hint,
+            tree_hint,
+        )?;
         self.sync_git_dir_remotes(&self.common_git());
-        if work != dir { self.sync_git_dir_cache_excludes(root, &dir); }
+        if work != dir {
+            self.sync_git_dir_cache_excludes(root, &dir);
+        }
         Ok(())
     }
 
     pub fn prepare_fuse_git(&self, line: &LineRecord) -> Result<PathBuf> {
         let dir = self.line_git_dir(line);
         let path = self.registration_path(line)?;
-        if path.try_exists()? { bail!("Git worktree registration already exists"); }
+        if path.try_exists()? {
+            bail!("Git worktree registration already exists");
+        }
         if let Err(e) = self.sync_worktree(line, None, false) {
-            if path.try_exists()? { fs::remove_dir_all(path)?; }
+            if path.try_exists()? {
+                fs::remove_dir_all(path)?;
+            }
             return Err(e);
         }
         Ok(dir)
@@ -285,8 +377,12 @@ impl Repo {
         plain_dir(&dir)?;
         let branch = Self::line_attached_ref(line);
         let head = dir.join("HEAD");
-        if !head.symlink_metadata()?.is_file() { bail!("invalid worktree HEAD"); }
-        if parse_worktree_head(&fs::read_to_string(head)?)?.is_none() { return Ok(()); }
+        if !head.symlink_metadata()?.is_file() {
+            bail!("invalid worktree HEAD");
+        }
+        if parse_worktree_head(&fs::read_to_string(head)?)?.is_none() {
+            return Ok(());
+        }
         if let Some(tip) = line.layer_heads.get("main") {
             git::detach_head(&dir, &branch, tip, None)
         } else {
@@ -302,9 +398,13 @@ impl Repo {
         self.check_branch_owner(&name, Some(&dir))?;
         let head = fs::read_to_string(dir.join("HEAD"))?;
         if git::is_expected_detached_branch(&dir, &name) {
-            if Some(head.trim()) != line.layer_heads.get("main").map(String::as_str) { bail!("detached HEAD moved during fork"); }
+            if Some(head.trim()) != line.layer_heads.get("main").map(String::as_str) {
+                bail!("detached HEAD moved during fork");
+            }
         } else {
-            if head.trim() != format!("ref: {name}") { bail!("Git HEAD moved during fork"); }
+            if head.trim() != format!("ref: {name}") {
+                bail!("Git HEAD moved during fork");
+            }
             if let Some(oid) = line.layer_heads.get("main") {
                 git::update_refs(&self.common_git(), [(name.as_str(), Some(oid.as_str()), "")].into_iter())?;
                 return Ok(true);
@@ -316,24 +416,39 @@ impl Repo {
     /// Keep a detached checkout usable until retirement succeeds, including
     /// external workspaces which are never retired by Layr.
     pub(crate) fn release_worktree(&self, line: &LineRecord, oid: Option<&str>, force: bool) -> Result<()> {
-        if force && line.storage_id.is_none() { return Ok(()); }
+        if force && line.storage_id.is_none() {
+            return Ok(());
+        }
         let dir = self.registration_path(line)?;
         let name = Self::line_attached_ref(line);
         self.check_branch_owner(&name, Some(&dir))?;
         let missing = force && !dir.try_exists()?;
-        let attached = if missing { false } else {
+        let attached = if missing {
+            false
+        } else {
             plain_dir(&dir)?;
-            if git::is_expected_detached_branch(&dir, &name) { return Ok(()); }
-            if !dir.join("HEAD").symlink_metadata()?.is_file() { bail!("invalid worktree HEAD"); }
+            if git::is_expected_detached_branch(&dir, &name) {
+                return Ok(());
+            }
+            if !dir.join("HEAD").symlink_metadata()?.is_file() {
+                bail!("invalid worktree HEAD");
+            }
             let raw = fs::read_to_string(dir.join("HEAD"))?;
             raw.trim().strip_prefix("ref:").map(str::trim) == Some(&name)
         };
-        if !attached && !force { bail!("Git HEAD moved before closing {}", line.name); }
+        if !attached && !force {
+            bail!("Git HEAD moved before closing {}", line.name);
+        }
         if force {
-            if git::validate_strict_git_ref_name(&name).is_err() { return Ok(()); }
-            let refs = Self::run_git_stdout("--git-dir", &self.common_git(),
-                &["for-each-ref", "--format=%(refname) %(objectname)", &name])?;
-            let actual = refs.lines().filter_map(|s| s.split_once(' ')).find(|(n,_)| *n == name).map(|(_,o)| o);
+            if git::validate_strict_git_ref_name(&name).is_err() {
+                return Ok(());
+            }
+            let refs = Self::run_git_stdout(
+                "--git-dir",
+                &self.common_git(),
+                &["for-each-ref", "--format=%(refname) %(objectname)", &name],
+            )?;
+            let actual = refs.lines().filter_map(|s| s.split_once(' ')).find(|(n, _)| *n == name).map(|(_, o)| o);
             if actual != oid {
                 // Leave a native branch untouched, even on an originally unborn line.
                 if attached && let Some(tip) = actual.or(oid) {
@@ -346,10 +461,14 @@ impl Repo {
             }
         }
         if let Some(old) = oid {
-            if attached { return git::detach_and_delete(&self.common_git(), line.storage_key(), &name, old); }
+            if attached {
+                return git::detach_and_delete(&self.common_git(), line.storage_key(), &name, old);
+            }
             git::update_refs(&self.common_git(), [(name.as_str(), None, old)].into_iter())?;
         } else if attached {
-            if git::resolve_git_head_checked(&dir, Some(&self.pool), Some(&self.db))?.is_some() { bail!("Git branch {name} has a native commit"); }
+            if git::resolve_git_head_checked(&dir, Some(&self.pool), Some(&self.db))?.is_some() {
+                bail!("Git branch {name} has a native commit");
+            }
             git::set_symbolic_head(&dir, &format!("refs/layr/unborn/{}", line.storage_key()))?;
         }
         Ok(())
@@ -362,9 +481,13 @@ impl Repo {
             for change in changes.into_iter().rev() {
                 let rollback = match &change {
                     WorktreeUndo::Reattach(line) => self.reattach_worktree(line),
-                    WorktreeUndo::Release(line) => self.release_worktree(line, line.layer_heads.get("main").map(String::as_str), false),
+                    WorktreeUndo::Release(line) => {
+                        self.release_worktree(line, line.layer_heads.get("main").map(String::as_str), false)
+                    }
                 };
-                if let Err(e) = rollback { err = err.context(format!("also failed to restore Git state: {e:#}")); }
+                if let Err(e) = rollback {
+                    err = err.context(format!("also failed to restore Git state: {e:#}"));
+                }
             }
             err
         })
@@ -373,7 +496,9 @@ impl Repo {
     pub(crate) fn reattach_worktree(&self, line: &LineRecord) -> Result<()> {
         let dir = self.checked_git_dir(line, Path::new(&line.path))?;
         let name = Self::line_attached_ref(line);
-        if git::is_expected_detached_branch(&dir, &name) { return Ok(()); }
+        if git::is_expected_detached_branch(&dir, &name) {
+            return Ok(());
+        }
         self.check_branch_owner(&name, Some(&dir))?;
         git::reattach_head(&dir, line.storage_key(), &name, line.layer_heads.get("main").map(String::as_str))
     }
@@ -390,46 +515,71 @@ impl Repo {
                 let name = Self::line_attached_ref(&line);
                 if line.storage_id.is_some() && git::is_expected_detached_branch(&self.registration_path(&line)?, &name) {
                     detached.insert(name.to_lowercase());
-                } else { checked_out.insert(name); }
+                } else {
+                    checked_out.insert(name);
+                }
             }
         }
-        let allowed = |n: &str| Self::mirrorable_ref(n) && !detached.contains(&n.to_lowercase())
-            && !checked_out.iter().any(|r| collides(n, r));
-        let refs = if names.is_empty() { self.list_refs(Some("main"), None)? }
-            else { names.iter().map(|n| self.get_ref("main", n)).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect() };
+        let allowed = |n: &str| {
+            Self::mirrorable_ref(n) && !detached.contains(&n.to_lowercase()) && !checked_out.iter().any(|r| collides(n, r))
+        };
+        let refs = if names.is_empty() {
+            self.list_refs(Some("main"), None)?
+        } else {
+            names.iter().map(|n| self.get_ref("main", n)).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect()
+        };
         let refs: Vec<_> = refs.into_iter().filter(|r| allowed(&r.name)).collect();
-        let prune: Vec<_> = removed.iter().filter(|(n,_)| allowed(n)).cloned().collect();
+        let prune: Vec<_> = removed.iter().filter(|(n, _)| allowed(n)).cloned().collect();
         self.mirror_git_refs(&dg, names, &refs, &prune)
     }
 
     fn can_overwrite_mirror_ref(&self, name: &str, old: &str) -> Result<bool> {
-        if self.get_commit(old)?.is_none() { return Ok(false); }
-        if !name.starts_with("refs/heads/") || name == crate::repo::MAIN_REF { return Ok(true); }
+        if self.get_commit(old)?.is_none() {
+            return Ok(false);
+        }
+        if !name.starts_with("refs/heads/") || name == crate::repo::MAIN_REF {
+            return Ok(true);
+        }
         let lines = self.list_lines_with_archived()?;
-        let Some(owner) = lines.iter().find(|l| Self::line_attached_ref(l) == name) else { return Ok(true); };
+        let Some(owner) = lines.iter().find(|l| Self::line_attached_ref(l) == name) else {
+            return Ok(true);
+        };
         self.db.read(|conn| Ok(Self::line_written_ref_oids_tx(conn, owner, name)?.contains(old)))
     }
 
     /// One Git read per store, including packed refs. An old tip outside
     /// Layr's history belongs to native Git. CAS protects concurrent updates.
     pub(crate) fn mirror_git_refs(
-        &self, dg: &Path, scopes: &[&str], refs: &[crate::model::RefRecord], prune: &[(String, HashSet<String>)],
+        &self,
+        dg: &Path,
+        scopes: &[&str],
+        refs: &[crate::model::RefRecord],
+        prune: &[(String, HashSet<String>)],
     ) -> Result<()> {
-        if refs.is_empty() && prune.is_empty() { return Ok(()); }
+        if refs.is_empty() && prune.is_empty() {
+            return Ok(());
+        }
         let mut args = vec!["for-each-ref", "--format=%(refname) %(objectname)"];
-        if dg != self.common_git() { args.extend_from_slice(scopes); }
+        if dg != self.common_git() {
+            args.extend_from_slice(scopes);
+        }
         let raw = Self::run_git_stdout("--git-dir", dg, &args)?;
         let current: std::collections::BTreeMap<_, _> = raw.lines().filter_map(|s| s.split_once(' ')).collect();
         let mut edits = Vec::new();
         for (name, allowed) in prune {
             if let Some(&cur) = current.get(name.as_str()) {
-                if allowed.contains(cur) { edits.push((name.as_str(), None, cur)); }
-                else { eprintln!("warning: preserving independent Git ref {name} in {}", dg.display()); }
+                if allowed.contains(cur) {
+                    edits.push((name.as_str(), None, cur));
+                } else {
+                    eprintln!("warning: preserving independent Git ref {name} in {}", dg.display());
+                }
             }
         }
         for r in refs {
             let old = current.get(r.name.as_str()).copied().unwrap_or("");
-            if old == r.target_oid || git::validate_strict_git_ref_name(&r.name).is_err() { continue; }
+            if old == r.target_oid || git::validate_strict_git_ref_name(&r.name).is_err() {
+                continue;
+            }
             if !old.is_empty() && !self.can_overwrite_mirror_ref(&r.name, old)? {
                 eprintln!("warning: preserving independent Git ref {} in {}", r.name, dg.display());
             } else {
@@ -439,13 +589,18 @@ impl Repo {
         if dg == self.common_git() {
             let mut names: HashSet<_> = current.keys().copied().collect();
             for &(name, new, _) in &edits {
-                if new.is_some() && names.insert(name) && let Some(other) = names.iter().find(|&&n| n != name && collides(name, n)) {
+                if new.is_some()
+                    && names.insert(name)
+                    && let Some(other) = names.iter().find(|&&n| n != name && collides(name, n))
+                {
                     bail!("Git ref {name} conflicts with {other}");
                 }
             }
             return git::update_refs(dg, edits.into_iter());
         }
-        if !edits.is_empty() { git::update_mirrors(dg, edits.into_iter()); }
+        if !edits.is_empty() {
+            git::update_mirrors(dg, edits.into_iter());
+        }
         Ok(())
     }
 }
@@ -461,7 +616,9 @@ pub(crate) fn parse_worktree_head(raw: &str) -> Result<Option<&str>> {
         git::validate_strict_git_ref_name(name)?;
         return Ok(Some(name));
     }
-    if value.len() != 40 || GitOid::from_hex(value)? == GitOid::ZERO { bail!("invalid worktree HEAD"); }
+    if value.len() != 40 || GitOid::from_hex(value)? == GitOid::ZERO {
+        bail!("invalid worktree HEAD");
+    }
     Ok(None)
 }
 
@@ -475,7 +632,9 @@ fn worktree_heads(common: &Path, owner: Option<&Path>) -> Result<Vec<(PathBuf, S
     };
     visit_worktrees(entries, owner, |dir| {
         let path = dir.join("HEAD");
-        if !path.symlink_metadata()?.is_file() { bail!("invalid worktree registration"); }
+        if !path.symlink_metadata()?.is_file() {
+            bail!("invalid worktree registration");
+        }
         if let Some(head) = parse_worktree_head(&fs::read_to_string(path)?)? {
             heads.push((dir.to_owned(), head.to_owned()));
         }
@@ -485,19 +644,32 @@ fn worktree_heads(common: &Path, owner: Option<&Path>) -> Result<Vec<(PathBuf, S
 }
 
 /// Closing a sibling can remove its registration between read_dir and any file read.
-pub(crate) fn visit_worktrees(entries: fs::ReadDir, owner: Option<&Path>, mut inspect: impl FnMut(&Path) -> Result<()>) -> Result<()> {
+pub(crate) fn visit_worktrees(
+    entries: fs::ReadDir,
+    owner: Option<&Path>,
+    mut inspect: impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
     for entry in entries {
         let dir = entry?.path();
-        if Some(dir.as_path()) == owner { continue; }
+        if Some(dir.as_path()) == owner {
+            continue;
+        }
         let mut read = || -> Result<()> {
             let meta = dir.symlink_metadata()?;
-            if meta.is_file() && dir.ends_with(".DS_Store") { return Ok(()); }
-            if !meta.is_dir() { bail!("invalid worktree registration"); }
+            if meta.is_file() && dir.ends_with(".DS_Store") {
+                return Ok(());
+            }
+            if !meta.is_dir() {
+                bail!("invalid worktree registration");
+            }
             inspect(&dir)
         };
         if let Err(e) = read() {
             if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                && !dir.try_exists()? { continue; }
+                && !dir.try_exists()?
+            {
+                continue;
+            }
             return Err(e.context(format!("inspect worktree {}", dir.display())));
         }
     }

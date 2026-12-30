@@ -1,6 +1,6 @@
 use std::fs;
 
-use crate::support::{layr_bin, sandbox, RepoFixture};
+use crate::support::{RepoFixture, layr_bin, sandbox};
 
 /// `layr fork ls` and `layr line new ls` point to `layr ls`. Fork options without a name or next to `--list` are refused instead of ignored. None creates a line.
 #[test]
@@ -11,20 +11,39 @@ fn fork_refuses_list_words_and_options_without_a_name() {
         assert!(err.contains(why), "{args:?}: {err}");
     };
     for word in ["ls", "list", "lines"] {
-        for verb in [&["fork"][..], &["line", "new"], &["line", "fork"]] { refused(&[verb, &[word]].concat(), "use `layr ls` to list workspaces"); }
+        for verb in [&["fork"][..], &["line", "new"], &["line", "fork"]] {
+            refused(&[verb, &[word]].concat(), "use `layr ls` to list workspaces");
+        }
     }
     let dir = fx.sb.dir().join("attached");
     let dir = dir.to_str().unwrap();
-    for opts in [&["--attach", dir][..], &["--from", "@"], &["--mount", "all"], &["--no-private"], &["--read-only"], &["--allow-write", "src/**"]] {
+    for opts in [
+        &["--attach", dir][..],
+        &["--from", "@"],
+        &["--mount", "all"],
+        &["--no-private"],
+        &["--read-only"],
+        &["--allow-write", "src/**"],
+    ] {
         refused(&[&["fork"], opts].concat(), "fork options require a workspace name");
         refused(&[&["fork", "--list"], opts].concat(), "--list cannot be combined");
     }
-    for opts in [&["--from-state", "s"][..], &["--tree-id", "t"], &["--s3", "s3://b"], &["--workspace", "."], &["--extra-lower", "x"],
-        &["--remote", "r"], &["--skip-git-mtime-sync"], &["--mount-crash"]] {
+    for opts in [
+        &["--from-state", "s"][..],
+        &["--tree-id", "t"],
+        &["--s3", "s3://b"],
+        &["--workspace", "."],
+        &["--extra-lower", "x"],
+        &["--remote", "r"],
+        &["--skip-git-mtime-sync"],
+        &["--mount-crash"],
+    ] {
         refused(&[&["fork"], opts].concat(), "require --pod-id or --from crash:<id>");
         refused(&[&["fork", "--list"], opts].concat(), "--list cannot be combined");
     }
-    for opts in [["--from-line", "main"], ["--pod-id", "p"]] { refused(&[&["fork", "--list"], &opts[..]].concat(), "--list cannot be combined"); }
+    for opts in [["--from-line", "main"], ["--pod-id", "p"]] {
+        refused(&[&["fork", "--list"], &opts[..]].concat(), "--list cannot be combined");
+    }
     // The name of a crash restore is a folder, so any word goes: this one fails only because the snapshot does not exist.
     let crash = fx.layr(&fx.main, ["fork", "list", "--from", "crash:0123456789"]).fails().unwrap().stderr;
     assert!(!crash.contains("workspace name"), "{crash}");
@@ -77,7 +96,9 @@ fn run_work_needs_a_line() {
 fn no_project_error_names_projects_and_version_needs_none() {
     let sb = sandbox("no-project");
     let layr = |args: &[&str]| sb.layr(layr_bin(), Some(sb.dir()), args.iter().copied());
-    for name in ["one", "two"] { layr(&["new", name]).ok().unwrap(); }
+    for name in ["one", "two"] {
+        layr(&["new", name]).ok().unwrap();
+    }
     let err = layr(&["status"]).fails().unwrap().stderr;
     assert!(err.contains("pass --project <name>") && err.contains("(available projects: one, two)"), "{err}");
     let version = env!("CARGO_PKG_VERSION");
@@ -94,9 +115,12 @@ fn help_accepts_legacy_aliases() {
     let sb = sandbox("help-aliases");
     let help = |args: &[&str]| sb.layr(layr_bin(), Some(sb.dir()), args.iter().copied()).ok().unwrap().stdout;
     for (alias, command) in [
-        (&["help", "comment"][..], &["help", "review", "comment"][..]), (&["help", "screenshot"], &["help", "review", "attach"]),
-        (&["help", "peer", "join"], &["help", "trust", "join"]), (&["peer", "help", "list"], &["help", "trust", "peers"]),
-        (&["help", "ls"], &["help", "fork"]), (&["help", "op", "log"], &["help", "undo"]),
+        (&["help", "comment"][..], &["help", "review", "comment"][..]),
+        (&["help", "screenshot"], &["help", "review", "attach"]),
+        (&["help", "peer", "join"], &["help", "trust", "join"]),
+        (&["peer", "help", "list"], &["help", "trust", "peers"]),
+        (&["help", "ls"], &["help", "fork"]),
+        (&["help", "op", "log"], &["help", "undo"]),
     ] {
         let text = help(alias);
         assert!(text.contains("Usage: ") && text == help(command), "{alias:?}: {text}");
