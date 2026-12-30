@@ -660,7 +660,7 @@ fn read_push_snapshot(
 ) -> Result<ProjectMetaSnapshot> {
     let mut snapshot = read_project_meta_snapshot(repo, Some(allowed_layers), include_caches)?;
     hold_line_refs(&mut snapshot, held_lines);
-    negotiate::prune_unreachable_encrypted_commits(&mut snapshot);
+    negotiate::prune_unreachable_push_commits(repo, &mut snapshot);
     Ok(snapshot)
 }
 
@@ -781,7 +781,17 @@ pub fn sync_push_with_options(
                     if snapshot.layers.iter().any(|l| l.visibility.is_encrypted()) {
                         prepare_push_snapshot(repo, remote_name, existing.as_ref(), &mut snapshot)?;
                     }
-                    let common = existing.as_ref().map(|m| m.common.clone()).unwrap_or_default();
+                    let mut common = existing.as_ref().map(|m| m.common.clone()).unwrap_or_default();
+                    if !common.is_empty()
+                        && let Some(ref remote_meta) = existing
+                    {
+                        let mut seen: HashSet<String> = common.iter().cloned().collect();
+                        for r in &remote_meta.refs {
+                            if seen.insert(r.target_oid.clone()) {
+                                common.push(r.target_oid.clone());
+                            }
+                        }
+                    }
                     let remote_refs: HashSet<(&str, &str)> = existing
                         .as_ref()
                         .filter(|m| !m.common.is_empty())
@@ -973,19 +983,15 @@ fn sync_pull_inner(
             let allowed_layers = compute_allowed_layers(&policy, None);
             let layers_vec: Vec<String> = allowed_layers.iter().cloned().collect();
             let backend = ObjectBackend::connect(&transport, cfg.peer, policy.auth_token.clone())?;
-            let caches_mode = format!(
-                "{}:{}",
-                if eager_cache_blobs {
-                    "eager"
-                } else if fetch_cache_meta {
-                    "ondemand"
-                } else {
-                    "never"
-                },
-                if fetch_only { "fetch" } else { "pull" }
-            );
+            let caches_mode = if eager_cache_blobs {
+                "eager"
+            } else if fetch_cache_meta {
+                "ondemand"
+            } else {
+                "never"
+            };
             let now = layr_core::now_unix();
-            let cur_hash = negotiate::cursor_state_hash(repo, &policy.url, &allowed_layers, &caches_mode)?;
+            let cur_hash = negotiate::cursor_state_hash(repo, &policy.url, &allowed_layers, caches_mode)?;
             let saved = negotiate::load_cursor(repo, remote_name, &policy.url);
             let saved_ok = cur_hash.as_ref().is_some_and(|h| {
                 saved
@@ -993,9 +999,10 @@ fn sync_pull_inner(
                     .is_some_and(|s| s.state_hash == *h && now.saturating_sub(s.full_at) < negotiate::CURSOR_FULL_SYNC_SECS)
             });
             let cursor_hydrated = saved_ok && (explicit_etag.is_some() || use_saved_cursor);
+            let can_use_saved_etag = cursor_hydrated && saved.as_ref().is_some_and(|s| fetch_only || !s.fetch_only);
             let req_etag = explicit_etag
                 .map(str::to_string)
-                .or_else(|| cursor_hydrated.then(|| saved.as_ref().and_then(|s| s.etag.clone())).flatten());
+                .or_else(|| can_use_saved_etag.then(|| saved.as_ref().and_then(|s| s.etag.clone())).flatten());
             let have =
                 if cursor_hydrated { negotiate::build_have_oids(repo, &allowed_layers).unwrap_or_default() } else { Vec::new() };
             let (snap, etag) = match backend.get_meta_if_changed(
@@ -1023,14 +1030,14 @@ fn sync_pull_inner(
             )?;
             if complete
                 && matches!(backend, ObjectBackend::Peer(_))
-                && let Ok(Some(state_hash)) = negotiate::cursor_state_hash(repo, &policy.url, &allowed_layers, &caches_mode)
+                && let Ok(Some(state_hash)) = negotiate::cursor_state_hash(repo, &policy.url, &allowed_layers, caches_mode)
             {
                 let full_at = if cursor_hydrated { saved.map_or(now, |s| s.full_at) } else { now };
                 negotiate::save_cursor(
                     repo,
                     remote_name,
                     &policy.url,
-                    &negotiate::SyncCursor { etag: etag.clone(), state_hash, full_at },
+                    &negotiate::SyncCursor { etag: etag.clone(), state_hash, full_at, fetch_only },
                 );
             }
             Ok((PullOutcome::Pulled { report: Box::new(report), etag }, label))

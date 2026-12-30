@@ -94,7 +94,7 @@ fn walk_workspace_entry(
     router: &LayerRouter,
     visit: &mut Visit,
 ) -> Result<()> {
-    let (rel, meta) = (path.strip_prefix(root)?.to_string_lossy().replace('\\', "/"), path.symlink_metadata()?);
+    let (rel, meta) = (crate::path_to_repo_rel(path.strip_prefix(root)?), path.symlink_metadata()?);
     let Some(owner) = filter.owner(router, path, &rel, &meta) else { return Ok(()) };
     if meta.is_dir() {
         return walk_workspace_dir(root, path, filter, router, visit);

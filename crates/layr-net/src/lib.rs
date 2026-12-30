@@ -3562,7 +3562,7 @@ mod tests {
             .unwrap();
         rotate_private_layer_key(&repo_r36, "private").unwrap();
         let mut snap_after_rot = read_project_meta_snapshot(&repo_r36, None, false).unwrap();
-        negotiate::prune_unreachable_encrypted_commits(&mut snap_after_rot);
+        negotiate::prune_unreachable_push_commits(&repo_r36, &mut snap_after_rot);
         let err_owner = remote::prepare_push_snapshot(&repo_r36, "s3", None, &mut snap_after_rot).unwrap_err().to_string();
         assert!(
             err_owner.contains("retired/stale key"),
@@ -3580,7 +3580,7 @@ mod tests {
             snap_amended.commits.iter().filter(|c| c.layer == "private").count() >= 2,
             "GET /meta snapshot must remain complete for servers"
         );
-        negotiate::prune_unreachable_encrypted_commits(&mut snap_amended);
+        negotiate::prune_unreachable_push_commits(&repo_r36, &mut snap_amended);
         assert_eq!(
             snap_amended.commits.iter().filter(|c| c.layer == "private").count(),
             1,
@@ -5292,5 +5292,113 @@ mod tests {
             assert!(loaded <= max_batch_ids, "cap={cap_per_reply}: server inspected {loaded} batch IDs (max {max_batch_ids})");
             assert_eq!(singles, expect_singles, "cap={cap_per_reply}: unexpected single-GET count");
         }
+    }
+
+    #[tokio::test]
+    async fn wide_multi_branch_push_keeps_small_has_bypass_and_fetch_only_reuses_have() {
+        let dir = std::env::temp_dir().join(format!("layr-net-wide-have-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (home_srv, home_cli) = (dir.join("srv"), dir.join("cli"));
+        let _cfg_srv = GlobalConfig::load_or_init(&home_srv).unwrap();
+        let cfg_cli = GlobalConfig::load_or_init(&home_cli).unwrap();
+        register_peer(
+            &open_home_peers_db(&home_srv).unwrap(),
+            &PeerRecord {
+                peer_id: cfg_cli.peer.id.clone(),
+                name: "cli".into(),
+                pub_sign: cfg_cli.peer.sign_public_b64.clone(),
+                pub_box: cfg_cli.peer.box_public_b64.clone(),
+                caps: vec!["read".into(), "write".into(), "layer:*".into()],
+                added_at: now_unix(),
+            },
+        )
+        .unwrap();
+        let srv_repo = Repo::init(&home_srv, "wide").unwrap();
+        let srv_main = std::path::PathBuf::from(&srv_repo.get_line("main").unwrap().unwrap().path);
+        std::fs::write(srv_main.join("base.txt"), "base\n").unwrap();
+        srv_repo.commit("main", CommitOptions { message: "base".into(), ..Default::default() }).unwrap();
+        // Create 110 branches (> MAX_HAVE_OIDS = 96) so depth-first starvation would overflow `have`.
+        for i in 0..110 {
+            let bn = format!("b-{i:03}");
+            let lr = srv_repo.line_fork("main", &bn).unwrap();
+            std::fs::write(std::path::PathBuf::from(&lr.path).join(format!("f{i}.txt")), format!("v{i}\n")).unwrap();
+            srv_repo.commit(&bn, CommitOptions { message: format!("c{i}"), ..Default::default() }).unwrap();
+            srv_repo.line_delete(&bn, true).unwrap();
+        }
+        let server = PeerServer::bind(&home_srv, "127.0.0.1:0", None, None).await.unwrap();
+        let url = server.peer_url();
+        let (hc, u1) = (home_cli.clone(), url.clone());
+        tokio::task::spawn_blocking(move || {
+            let repo = Repo::init(&hc, "wide").unwrap();
+            let mut rcfg = repo.load_project_local_config().unwrap();
+            rcfg.remotes.insert(
+                "hub".into(),
+                RemotePolicyConfig {
+                    url: u1,
+                    priority: 50,
+                    caches: CacheSyncPolicy::OnDemand,
+                    layers: vec!["*".into()],
+                    peer_id: None,
+                    auth_token: None,
+                    sync: SyncMode::Manual,
+                },
+            );
+            repo.save_repo_config(&rcfg).unwrap();
+            sync_pull(&repo, "hub", Some(false)).unwrap();
+
+            // 1. Create 50 abandoned/undone local commits, then push a 1-line leaf commit on a 110-branch repo:
+            // unreachable commits must be pruned from push so small-push skips `/v2/objects/has` (<= 3 requests)!
+            let scrap = repo.line_fork("main", "scrap").unwrap();
+            for i in 0..50 {
+                std::fs::write(std::path::PathBuf::from(&scrap.path).join("scrap.txt"), format!("abandoned-{i}\n")).unwrap();
+                repo.commit("scrap", CommitOptions { message: format!("abandoned-{i}"), amend: i > 0, ..Default::default() })
+                    .unwrap();
+            }
+            repo.line_delete("scrap", true).unwrap();
+            repo.delete_ref("main", "refs/heads/scrap").unwrap();
+            let lr = repo.line_fork("main", "leaf").unwrap();
+            std::fs::write(std::path::PathBuf::from(&lr.path).join("leaf.txt"), "leaf\n").unwrap();
+            repo.commit("leaf", CommitOptions { message: "leaf edit".into(), ..Default::default() }).unwrap();
+            let before = layr_objects::cost::snapshot();
+            let ops_before = layr_objects::cost::net_ops_snapshot();
+            let rep = sync_push(&repo, "hub", Some(false)).unwrap();
+            assert_eq!(rep.synced_commits, 1);
+            let after = layr_objects::cost::snapshot();
+            let reqs = after.get(layr_objects::cost::Cost::NetRequests) - before.get(layr_objects::cost::Cost::NetRequests);
+            let new_ops: std::collections::BTreeSet<_> =
+                layr_objects::cost::net_ops_snapshot().difference(&ops_before).cloned().collect();
+            assert!(reqs <= 3, "expected <= 3 requests on 110-branch 1-commit push, got reqs={reqs} new_ops={new_ops:?}");
+            assert!(!new_ops.contains("peer/has"), "small 1-commit push on 110-branch repo should bypass /has: {new_ops:?}");
+
+            // 2. Server advances `main`; `pull --fetch-only` reuses `have` (delta, not full 110-commit meta),
+            // then `pull` fast-forwards `main` without stale 304, then repeat `pull` gets 304 (0 bytes)!
+            let srv_r = Repo::open(&home_srv, "wide").unwrap();
+            std::fs::write(srv_main.join("base.txt"), "base-2\n").unwrap();
+            let new_main = srv_r.commit("main", CommitOptions { message: "srv-advance".into(), ..Default::default() }).unwrap()
+                [0]
+            .oid
+            .clone();
+            let fetched = sync_fetch(&repo, "hub", Some(false)).unwrap();
+            assert_eq!(fetched.synced_commits, 1, "fetch-only after pull must negotiate delta via have: {fetched:?}");
+            assert_ne!(repo.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid, new_main);
+            let pulled = sync_pull(&repo, "hub", Some(false)).unwrap();
+            assert_eq!(
+                repo.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid,
+                new_main,
+                "pull must fast-forward after fetch-only: {pulled:?}"
+            );
+            let before_idle = layr_objects::cost::snapshot();
+            let idle = sync_pull(&repo, "hub", Some(false)).unwrap();
+            assert_eq!(idle.synced_commits, 0);
+            let after_idle = layr_objects::cost::snapshot();
+            assert_eq!(
+                after_idle.get(layr_objects::cost::Cost::NetBytesReceived)
+                    - before_idle.get(layr_objects::cost::Cost::NetBytesReceived),
+                0
+            );
+        })
+        .await
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

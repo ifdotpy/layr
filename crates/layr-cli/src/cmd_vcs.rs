@@ -242,7 +242,7 @@ pub(crate) fn resolve_cli_repo_path(ctx: &CliCtx, repo: &Repo, line_name: &str, 
     if raw.is_empty() {
         return Ok(None);
     }
-    let slash_norm = |p: &Path| normalize_repo_path(&p.to_string_lossy().replace('\\', "/"));
+    let slash_norm = |p: &Path| normalize_repo_path(&layr_core::path_to_repo_rel(p));
     if let Ok(Some(line)) = repo.get_line(line_name) {
         let line_root = Path::new(&line.path);
         let (canon_root, canon_cwd) = (canon_or(line_root), canon_or(&ctx.cwd));

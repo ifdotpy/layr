@@ -36,7 +36,7 @@ const FILE_TOKEN_BUDGETS: &[(&str, usize)] = &[
     ("crates/layr-net/src/protocol.rs", 22_000),
     ("crates/layr-net/src/remote.rs", 14_100),
     ("crates/layr-net/src/wire.rs", 3_000),
-    ("crates/layr-net/src/negotiate.rs", 3_150),
+    ("crates/layr-net/src/negotiate.rs", 3_350),
     ("crates/layr-net/src/transfer.rs", 10_250),
     ("crates/layr-net/src/fetch_warm.rs", 1_700),
     ("crates/layr-objects/src/cdc.rs", 500),

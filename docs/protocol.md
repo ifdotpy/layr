@@ -165,10 +165,10 @@ Behavior:
 Clients persist `<project_dir>/sync_cursors/<16-hex-hash(remote\0url)>.json`:
 
 ```json
-{ "etag": "\"m-...\"", "state_hash": "<32-hex>", "full_at": 1767091200 }
+{ "etag": "\"m-...\"", "state_hash": "<32-hex>", "full_at": 1767091200, "fetch_only": false }
 ```
 
-`state_hash` hashes `(remote_url, caches_mode, allowed_layers, sorted unlocked layer key_ids, sorted local refs, sorted local cache_entries)` and invalidates automatically if an eager cache entry's tree is absent from the local pool. Any local ref change (commit, undo, rebase), cache prune/GC, cache-mode switch (`on-demand` -> `--caches`), layer-filter change, or newly unlocked layer key automatically invalidates the cursor and triggers a full sync. Cursors are saved only after a complete pull (zero missing objects), lazy repos never store/use a cursor, and cursors force a full reconciliation at least every 24 hours (`CURSOR_FULL_SYNC_SECS = 86400`).
+`state_hash` hashes `(remote_url, caches_mode, allowed_layers, sorted unlocked layer key_ids, sorted local refs, sorted local cache_entries)` and invalidates automatically if an eager cache entry's tree is absent from the local pool. Switching between `pull` and `pull --fetch-only` preserves `have` negotiation (avoiding redundant full-metadata downloads), while omitting `If-None-Match` when transitioning from `fetch_only: true` to a full `pull` so local `refs/heads/*` still fast-forward. Any local ref change (commit, undo, rebase), cache prune/GC, cache-mode switch (`on-demand` -> `--caches`), layer-filter change, or newly unlocked layer key automatically invalidates the cursor and triggers a full sync. Cursors are saved only after a complete pull (zero missing objects), lazy repos never store/use a cursor, and cursors force a full reconciliation at least every 24 hours (`CURSOR_FULL_SYNC_SECS = 86400`).
 
 #### `POST /v2/projects/{project}/push`
 
@@ -208,8 +208,8 @@ Clients persist `<project_dir>/sync_cursors/<16-hex-hash(remote\0url)>.json`:
 
 ### 5.1 Push Optimization
 
-1. Negotiates `common` and server version in one compressed `GET /v2/projects/{project}/meta?have=...&include_caches=0`.
-2. Walks only commits outside `ancestry(common)`, diffing each Git commit tree against its parent tree(s) so unchanged subtrees and files are never read or queried (`O(changed paths)`).
+1. Prunes unreachable abandoned/amended/undone local commits from the outgoing snapshot (`prune_unreachable_push_commits`: encrypted layers stay rooted at same-layer refs; non-encrypted layers root at same-layer refs, peeled annotated tags, changes, and pushed cache entries), then negotiates `common` and server version in one compressed `GET /v2/projects/{project}/meta?have=...&include_caches=0` (using two-pass `build_have_oids`: distinct ref tips first, then exponential ancestors) and augments `common` with `existing.refs` targets on non-lazy peers.
+2. Walks only commits outside `ancestry(common)`, diffing each Git commit tree (and peeled annotated-tag target commit) against its parent tree(s) so unchanged subtrees and files are never read or queried (`O(changed paths)`).
 3. **Small-push `/has` bypass:** When `common` is non-empty, `include_caches == false`, total candidate objects `<= 64`, and total loose size `<= 1 MiB`, the client skips `/v2/objects/has` and pushes directly, saving an entire RTT.
 4. Batches uploads in `LBP1` (`<= 256` items, `<= 32 MiB`, single items `> 16 MiB` sent via single PUT) using Kind 3 + `zstd` for Git objects on v2.2 peers.
 

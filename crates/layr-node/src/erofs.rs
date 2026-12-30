@@ -855,7 +855,7 @@ impl<'a> ErofsReader<'a> {
 }
 
 fn validate_erofs_entry_name(name: &str) -> Result<()> {
-    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains('\0') {
+    if name.is_empty() || name.contains('/') || (cfg!(windows) && name.contains('\\')) || name.contains('\0') {
         bail!("unsafe EROFS entry name: '{name}'");
     }
     let mut comps = Path::new(name).components();

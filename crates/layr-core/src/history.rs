@@ -509,9 +509,16 @@ pub(crate) fn split_parent_suffix(rev: &str) -> Option<(&str, Vec<usize>)> {
     if is_tilde { (n > 0 && n <= 10_000).then(|| (base, vec![0; n])) } else { (n >= 1).then(|| (base, vec![n - 1])) }
 }
 
-/// Normalize a user-supplied repo-relative path (strips leading `./` or `/`, converts `\`, rejects `..`).
+/// Convert a workspace-relative `Path` into a forward-slash repo path, preserving literal `\` on Unix.
+pub fn path_to_repo_rel(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy();
+    if cfg!(windows) && s.contains('\\') { s.replace('\\', "/") } else { s.into_owned() }
+}
+
+/// Normalize a user-supplied repo-relative path (strips leading `./` or `/`, converts `\` on Windows, rejects `..`).
 pub fn normalize_repo_path(raw: &str) -> Result<String> {
-    let replaced = raw.replace('\\', "/");
+    let replaced: std::borrow::Cow<'_, str> =
+        if cfg!(windows) && raw.contains('\\') { raw.replace('\\', "/").into() } else { raw.into() };
     let mut parts = Vec::new();
     for seg in replaced.split('/') {
         match seg {

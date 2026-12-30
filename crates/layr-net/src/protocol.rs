@@ -1153,7 +1153,9 @@ pub(crate) fn apply_project_meta_opts(
             HttpError::internal(e)
         }
     })?;
-    repo.mirror_moved_main_refs(&main_moved);
+    if !allow_unhydrated {
+        repo.mirror_moved_main_refs(&main_moved);
+    }
     Ok(resp)
 }
 

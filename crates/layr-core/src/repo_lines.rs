@@ -755,7 +755,7 @@ impl Repo {
                 }
                 let mut isolated = Vec::new();
                 for (path, target) in links {
-                    let path = path.to_string_lossy().replace('\\', "/");
+                    let path = crate::path_to_repo_rel(&path);
                     if let Some(link) = before.remove(&path)
                         && link != (0o120000, layr_objects::git_hash(GitObjKind::Blob, target.as_os_str().as_encoded_bytes()))
                     {

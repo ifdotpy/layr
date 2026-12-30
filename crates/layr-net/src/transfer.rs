@@ -537,14 +537,18 @@ pub(crate) fn collect_push_objects(
                 GitObjKind::Tree => diff_git_tree_local(pool, tgt, &[], &mut seen_t, &mut git, &mut skipped),
                 GitObjKind::Commit => {
                     git.insert(tgt);
-                    diff_git_tree_local(
-                        pool,
-                        layr_objects::decode_git_commit(&pool.get_git_object(&tgt)?.1)?.tree,
-                        &[],
-                        &mut seen_t,
-                        &mut git,
-                        &mut skipped,
-                    );
+                    let parsed = layr_objects::decode_git_commit(&pool.get_git_object(&tgt)?.1)?;
+                    let bases: Vec<_> = parsed
+                        .parents
+                        .iter()
+                        .filter_map(|p| {
+                            let h = p.to_hex();
+                            (c_anc.contains(h.as_str()) || trees.get(h.as_str()).is_some_and(|t| seen_t.contains(t)))
+                                .then(|| trees.get(h.as_str()).copied())
+                                .flatten()
+                        })
+                        .collect();
+                    diff_git_tree_local(pool, parsed.tree, &bases, &mut seen_t, &mut git, &mut skipped);
                 }
                 GitObjKind::Blob => {
                     git.insert(tgt);

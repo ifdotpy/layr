@@ -4695,7 +4695,11 @@ impl Repo {
                 if md.is_dir() {
                     stack.push(p);
                 } else {
-                    let rel = p.strip_prefix(root).ok().and_then(|r| r.to_str()).map(|s| s.replace('\\', "/"));
+                    let rel = p
+                        .strip_prefix(root)
+                        .ok()
+                        .and_then(|r| r.to_str())
+                        .map(|s| if cfg!(windows) && s.contains('\\') { s.replace('\\', "/") } else { s.to_owned() });
                     if !rel.as_deref().is_some_and(|r| allowed.contains(r)) {
                         return Ok(false);
                     }
@@ -6299,7 +6303,7 @@ pub(crate) fn find_nested_git_or_project_db(root: &Path) -> NestedHazard {
                 && p.join(".git").symlink_metadata().is_ok()
                 && let Ok(rel) = p.strip_prefix(root)
             {
-                return NestedHazard::GitRepo(rel.to_string_lossy().replace('\\', "/"));
+                return NestedHazard::GitRepo(crate::path_to_repo_rel(rel));
             }
             stack.push((p, next_skip_git));
         }
