@@ -57,6 +57,29 @@ fn write(path: &Path, data: &str) -> Result<()> {
     layr_objects::fsutil::write_file_atomic(path, data.as_bytes(), "git", None, false)
 }
 
+/// Repair older live FUSE worktrees whose `config.worktree` configured Layr's fsmonitor hook
+/// without `fsmonitor.allowRemote`, respecting any explicit `allowRemote` (including `false`).
+fn ensure_fuse_allow_remote(dir: &Path) -> Result<()> {
+    let path = dir.join("config.worktree");
+    let Ok(raw) = fs::read_to_string(&path) else { return Ok(()) };
+    let (mut sec, mut layr_hook, mut has_allow) = (String::new(), false, false);
+    for t in raw.lines().map(str::trim).filter(|t| !t.is_empty() && !t.starts_with(['#', ';'])) {
+        if let Some((hdr, _)) = t.strip_prefix('[').and_then(|r| r.split_once(']')) {
+            sec = hdr.trim().to_ascii_lowercase();
+        } else if let Some((k, v)) = t.split_once('=') {
+            match (sec.as_str(), k.trim().to_ascii_lowercase().as_str()) {
+                ("core", "fsmonitor") => layr_hook = v.contains("git fsmonitor"),
+                ("fsmonitor", "allowremote") => has_allow = true,
+                _ => {}
+            }
+        }
+    }
+    if layr_hook && !has_allow {
+        write(&path, &format!("{}{}[fsmonitor]\n\tallowRemote = true\n", raw, if raw.ends_with('\n') { "" } else { "\n" }))?;
+    }
+    Ok(())
+}
+
 pub(crate) enum WorktreeUndo {
     Reattach(LineRecord),
     Release(LineRecord),
@@ -214,6 +237,9 @@ impl Repo {
         if fs::read_to_string(&back)? != value {
             write(&back, &value)?;
         }
+        if line.mount_kind == "fuse" {
+            ensure_fuse_allow_remote(&dir)?;
+        }
         Ok(())
     }
 
@@ -277,8 +303,14 @@ impl Repo {
             if detached {
                 fs::write(tmp.join("layr-detached"), &branch)?;
             }
-            let monitor = if line.mount_kind == "fuse" { "layr git fsmonitor" } else { "false" };
-            fs::write(tmp.join("config.worktree"), format!("[core]\n\tfsmonitor = {monitor}\n"))?;
+            let worktree_cfg = if line.mount_kind == "fuse" {
+                let hook = git::current_live_fsmonitor_hook(&self.home, &self.project, &line.name)
+                    .unwrap_or_else(|| "layr git fsmonitor".into());
+                git::live_worktree_config(&hook)
+            } else {
+                "[core]\n\tfsmonitor = false\n".into()
+            };
+            fs::write(tmp.join("config.worktree"), worktree_cfg)?;
             fs::rename(&tmp, dir)?;
             Ok(())
         })();
@@ -675,4 +707,45 @@ pub(crate) fn visit_worktrees(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod fsmonitor_config_tests {
+    use super::ensure_fuse_allow_remote;
+    use crate::git;
+    use std::fs;
+
+    #[test]
+    fn ensure_fuse_allow_remote_repairs_layr_hook_only_when_unset() {
+        let dir = std::env::temp_dir().join(format!("layr-allow-remote-{}", uuid::Uuid::now_v7().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.worktree");
+
+        // 1. Old Layr worktree config without allowRemote gets repaired.
+        fs::write(&cfg, "[core]\n\tfsmonitor = '/usr/bin/layr' --project 'p' git fsmonitor\n\tfsmonitorHookVersion = 2\n")
+            .unwrap();
+        ensure_fuse_allow_remote(&dir).unwrap();
+        let body = fs::read_to_string(&cfg).unwrap();
+        assert!(body.contains("[fsmonitor]\n\tallowRemote = true\n"), "{body}");
+        // Idempotent second call.
+        ensure_fuse_allow_remote(&dir).unwrap();
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), body);
+
+        // 2. Explicit allowRemote = false is respected.
+        let explicit_false = "[core]\n\tfsmonitor = layr git fsmonitor\n[fsmonitor]\n\tallowRemote = false\n";
+        fs::write(&cfg, explicit_false).unwrap();
+        ensure_fuse_allow_remote(&dir).unwrap();
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), explicit_false);
+
+        // 3. Disabled or non-Layr hook is left alone.
+        let disabled = "[core]\n\tfsmonitor = false\n";
+        fs::write(&cfg, disabled).unwrap();
+        ensure_fuse_allow_remote(&dir).unwrap();
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), disabled);
+
+        // 4. live_worktree_config properly quotes hooks containing single quotes and backslashes.
+        let quoted = git::live_worktree_config("'/tmp/o'\\''connor/layr' --line 'a \"b\"' git fsmonitor");
+        assert!(quoted.contains("allowRemote = true") && quoted.contains("\\\\") && quoted.contains("\\\""), "{quoted}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

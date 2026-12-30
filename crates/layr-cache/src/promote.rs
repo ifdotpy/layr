@@ -284,20 +284,11 @@ fn transfer_live_cache(
         }
         if handler.evidence() == Evidence::Install {
             let alias = decl.adapter.to_ascii_lowercase();
-            if !unmarked && meta.install_identity.is_none() {
-                if meta.lockfile_hash.is_none() {
-                    bail!("node_modules cache missing recorded lockfile hash");
-                }
-                bail!("unverified: legacy install lacks manifest identity");
-            }
-            let staged_install = installed_at(&alias, donor_root, Path::new(&decl.path), &staging)
-                .context("unverified: the cloned install does not match its lockfile")?;
-            if !unmarked && meta.install_identity.as_deref() != Some(staged_install.inputs.v3_id.as_str()) {
-                bail!("unverified: the install does not match its saved lockfile hash");
-            }
-            meta.version = ORIGIN_VERSION;
-            meta.install_identity = Some(staged_install.inputs.v3_id);
-            meta.lockfile_hash = Some(staged_install.inputs.legacy_id);
+            crate::store::verify_live_install_origin(&mut meta, unmarked, || {
+                let s = installed_at(&alias, donor_root, Path::new(&decl.path), &staging)
+                    .context("unverified: the cloned install does not match its lockfile")?;
+                Ok((s.inputs.v3_id, s.inputs.legacy_id))
+            })?;
         }
         if let Some(saved) = &meta.platform {
             if !platform.known() || saved.raw() != platform.raw() {
@@ -339,9 +330,9 @@ fn transfer_live_cache(
                 let listing = History::Layr(repo).listing(&commit)?;
                 let mut captured =
                     capture_obligations(donor_root, &listing, floor, meta.settled_at, None, false, MAX_OBLIGATIONS).map_err(
-                        |r| match r {
-                            SkipReason::PendingInputs => anyhow!("pending_inputs: donor has too many changed inputs"),
-                            _ => anyhow!("unknown: cannot capture donor inputs"),
+                        |(r, msg)| match r {
+                            SkipReason::PendingInputs => anyhow!("pending_inputs: {msg}"),
+                            _ => anyhow!("unknown: {msg}"),
                         },
                     )?;
                 for p in donor_dirty {

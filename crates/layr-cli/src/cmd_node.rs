@@ -12,9 +12,7 @@ use layr_node::{
     run_snapshotter_server,
 };
 use layr_objects::ObjectPool;
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Debug, Clone)]
 pub struct NodeMountArgs {
@@ -55,25 +53,8 @@ pub fn cmd_node_mount(ctx: &CliCtx, args: NodeMountArgs) -> Result<()> {
         skip_git_mtime_sync,
     } = args;
     let project = ctx.project_for_workspace(workspace.as_deref())?;
-    let (mut ancestors, mut head_oid) = (Vec::new(), None);
-    let canon_ws = match workspace {
-        Some(ref w) if w.is_dir() => {
-            let c = fs::canonicalize(w)?;
-            if let Ok(out) = Command::new("git").arg("-C").arg(&c).args(["rev-list", "--max-count=512", "HEAD"]).output()
-                && out.status.success()
-            {
-                ancestors = String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .collect();
-                head_oid = ancestors.first().cloned();
-            }
-            Some(c)
-        }
-        _ => None,
-    };
+    let canon_ws = workspace.as_ref().filter(|w| w.is_dir()).map(std::fs::canonicalize).transpose()?;
+    let (ancestors, head_oid) = canon_ws.as_deref().map(crate::cmd_cache_vol::git_ancestors).unwrap_or_default();
     if tree_id.is_none() && !node_health(&socket)?.raw_images_by_name {
         bail!("image_mount_requires_new_daemon: upgrade layr-node or pass --tree-id for by-name image mounts");
     }
@@ -94,50 +75,16 @@ pub fn cmd_node_mount(ctx: &CliCtx, args: NodeMountArgs) -> Result<()> {
 
     // Link `<workspace>/<target_path>` -> `rep.merged_path` if workspace was provided.
     if let Some(ref ws) = canon_ws {
-        if !skip_git_mtime_sync
-            && rep.baseline_mtime > 0
-            && let (Some(head), Some(warm)) = (&head_oid, &rep.commit_oid)
-        {
-            let check = layr_cache::sync_workspace_source_mtimes_from_git(
-                ws,
-                &target_path,
-                None,
-                warm,
-                head,
-                rep.baseline_mtime,
-                None,
-                |unbumpable, bumped_links| {
-                    layr_cache::verify_unbumpable_dir(
-                        Path::new(&rep.merged_path),
-                        ws,
-                        &target_path,
-                        None,
-                        rep.baseline_mtime,
-                        None,
-                        unbumpable,
-                        bumped_links,
-                    )
-                    .map(|_| ())
-                },
-            );
-            if let Err(e) = check {
-                node_unmount(&socket, &req.pod_id)?;
-                return Err(e);
-            }
-        }
-        let link_path = ws.join(&target_path);
-        if let Some(parent) = link_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if let Ok(meta) = fs::symlink_metadata(&link_path) {
-            if meta.is_dir() {
-                fs::remove_dir_all(&link_path)?;
-            } else {
-                fs::remove_file(&link_path)?;
-            }
-        }
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&rep.merged_path, &link_path)?;
+        crate::cmd_cache_vol::sync_mounted_cache_mtimes(
+            ws,
+            &target_path,
+            head_oid.as_deref(),
+            &rep,
+            skip_git_mtime_sync,
+            &socket,
+            &req.pod_id,
+        )?;
+        crate::cmd_cache_vol::attach_symlink(Path::new(&rep.merged_path), &ws.join(&target_path))?;
     }
 
     ctx.emit_or(&rep, || {
@@ -180,7 +127,7 @@ pub fn cmd_node_status(ctx: &CliCtx, socket: PathBuf) -> Result<()> {
     })
 }
 
-fn record_image_entry(
+pub(crate) fn record_image_entry(
     repo: &Repo,
     commit_oid: &str,
     cache_name: &str,
@@ -367,6 +314,31 @@ pub(crate) fn exec_memo_report(
     options.execute(ctx, project, name, command, remote, mode)
 }
 
+pub(crate) fn print_memo_report(rep: &layr_node::MemoRunReport) {
+    if !rep.stdout.is_empty() {
+        print!("{}", rep.stdout);
+    }
+    if !rep.stderr.is_empty() {
+        eprint!("{}", rep.stderr);
+    }
+    let trace = format!("{} reads, {} ENOENT, {} dirs", rep.read_file_count, rep.negative_path_count, rep.dir_count);
+    let (duration, backend) = (rep.original_duration_ms, &rep.trace_backend);
+    if rep.hit {
+        eprintln!(
+            "layr memo: HIT ({} ms vs {duration} ms original | verified {trace} | Ed25519 attestation: PASS by {} | backend={backend})",
+            rep.elapsed_ms,
+            short_oid(&rep.signer_peer_id)
+        );
+    } else {
+        let reason = rep.miss_reason.as_deref().unwrap_or("cold");
+        eprintln!(
+            "layr memo: MISS ({reason} | ran in {duration} ms, exit={} | recorded {trace} | signed attestation {} | backend={backend})",
+            rep.exit_code,
+            short_oid(&rep.attestation_id)
+        );
+    }
+}
+
 pub fn cmd_memo_run(
     ctx: &CliCtx,
     name: String,
@@ -376,18 +348,7 @@ pub fn cmd_memo_run(
     command: Vec<String>,
 ) -> Result<i32> {
     let rep = exec_memo_report(ctx, name, options, remote, mode, command)?;
-    ctx.emit_or(&rep, || {
-        if !rep.stdout.is_empty() { print!("{}", rep.stdout); }
-        if !rep.stderr.is_empty() { eprint!("{}", rep.stderr); }
-        let trace = format!("{} reads, {} ENOENT, {} dirs", rep.read_file_count, rep.negative_path_count, rep.dir_count);
-        let (duration, backend) = (rep.original_duration_ms, &rep.trace_backend);
-        if rep.hit {
-            eprintln!("layr memo: HIT ({} ms vs {duration} ms original | verified {trace} | Ed25519 attestation: PASS by {} | backend={backend})", rep.elapsed_ms, short_oid(&rep.signer_peer_id));
-        } else {
-            let reason = rep.miss_reason.as_deref().unwrap_or("cold");
-            eprintln!("layr memo: MISS ({reason} | ran in {duration} ms, exit={} | recorded {trace} | signed attestation {} | backend={backend})", rep.exit_code, short_oid(&rep.attestation_id));
-        }
-    })?;
+    ctx.emit_or(&rep, || print_memo_report(&rep))?;
     Ok(rep.exit_code)
 }
 
@@ -428,14 +389,16 @@ pub(crate) fn exec_debug_freeze(ctx: &CliCtx, args: DebugFreezeArgs) -> Result<l
     debug_freeze(&ctx.home, &pool, &spec)
 }
 
+pub(crate) fn print_debug_freeze(rep: &layr_node::DebugFreezeReport) {
+    println!(
+        "Frozen crash snapshot state_id={} ({} files, {} bytes, {} ms)",
+        rep.state_id, rep.file_count, rep.total_bytes, rep.elapsed_ms
+    );
+}
+
 pub fn cmd_debug_freeze(ctx: &CliCtx, args: DebugFreezeArgs) -> Result<()> {
     let rep = exec_debug_freeze(ctx, args)?;
-    ctx.emit_or(&rep, || {
-        println!(
-            "Frozen crash snapshot state_id={} ({} files, {} bytes, {} ms)",
-            rep.state_id, rep.file_count, rep.total_bytes, rep.elapsed_ms
-        );
-    })
+    ctx.emit_or(&rep, || print_debug_freeze(&rep))
 }
 
 pub fn cmd_debug_restore(

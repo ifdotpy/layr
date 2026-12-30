@@ -973,17 +973,13 @@ impl ObjectPool {
     ///
     /// See [`Self::ingest_cache`] for the stat index and the caller's contract.
     pub fn ingest_dir_as_cache_tree(&self, dir: &Path) -> Result<(ObjectId, u64)> {
-        let (tree, bytes, _) = self.ingest_cache_with_mtime(dir, "")?;
+        let (tree, bytes, _) = self.ingest_cache(dir, false, &|_, _| false)?;
         Ok((tree, bytes))
     }
 
-    /// Compute the newest output timestamp in the same scan, ignoring adapter metadata.
-    pub fn ingest_cache_with_mtime(&self, dir: &Path, metadata_name: &str) -> Result<(ObjectId, u64, Option<i64>)> {
-        self.ingest_cache(dir, metadata_name, false)
-    }
-
-    /// Build graphs need a baseline older than every output, including previous builds. The root
-    /// file `metadata_name` is left out: the caller attaches its own.
+    /// Build graphs need a baseline older than every output, including previous builds. Entries
+    /// matched by `skip(path, is_dir)` are omitted (such as the root sidecar or non-relocatable
+    /// adapter directories like Cargo's `incremental/`).
     ///
     /// A racy-safe per-directory stat index (`<objects>/stat_index/<hash>.tsv`) keyed by `rel_path`
     /// and the full `FileStatKey` (device, inode, size, `mtime` and `ctime`) lets unchanged files skip
@@ -994,7 +990,12 @@ impl ObjectPool {
     /// the producer is quiescent and has closed every writable shared mapping of a file under `dir`
     /// before the call. A write through a mapping keeps both times, so the index would return the
     /// old blob. Filesystems that never advance times for such writes (tmpfs) get no reuse.
-    pub fn ingest_cache(&self, dir: &Path, metadata_name: &str, oldest_output: bool) -> Result<(ObjectId, u64, Option<i64>)> {
+    pub fn ingest_cache(
+        &self,
+        dir: &Path,
+        oldest_output: bool,
+        skip: &dyn Fn(&Path, bool) -> bool,
+    ) -> Result<(ObjectId, u64, Option<i64>)> {
         /// A cache tree entry; `time` is `None` when the filesystem gave none.
         fn cache_entry(
             name: String,
@@ -1119,7 +1120,7 @@ impl ObjectPool {
             mode: u32,
             mtime: Option<(i64, u32)>,
             all_files: &mut Vec<PendingFile>,
-            metadata_name: &str,
+            skip: &dyn Fn(&Path, bool) -> bool,
             trust: &dyn Fn(&FileStatKey) -> bool,
         ) -> Result<PendingDir> {
             let mut node =
@@ -1129,8 +1130,7 @@ impl ObjectPool {
                 let ename = entry.file_name().to_string_lossy().to_string();
                 let path = entry.path();
                 let meta = fs::symlink_metadata(&path)?;
-                // Only the root sidecar is metadata. A nested file of that name is an output.
-                if rel_prefix.is_empty() && ename == metadata_name {
+                if skip(&path, meta.is_dir()) {
                     continue;
                 }
                 // Exact and signed: a time before 1970 is kept, and fails a restore that needs it.
@@ -1153,7 +1153,7 @@ impl ObjectPool {
                         Some(target),
                     ));
                 } else if meta.is_dir() {
-                    let child = scan_dir(&path, &rel, ename, emode | 0o040000, emtime_opt, all_files, metadata_name, trust)?;
+                    let child = scan_dir(&path, &rel, ename, emode | 0o040000, emtime_opt, all_files, skip, trust)?;
                     node.newest = node.newest.max(child.newest);
                     node.subdirs.push(child);
                 } else if meta.is_file() {
@@ -1184,7 +1184,7 @@ impl ObjectPool {
         };
 
         let mut all_files = Vec::new();
-        let root_node = scan_dir(dir, "", String::new(), 0o040755, None, &mut all_files, metadata_name, &trust)?;
+        let root_node = scan_dir(dir, "", String::new(), 0o040755, None, &mut all_files, skip, &trust)?;
 
         // Hard links of one inode share one read in a quiescent ingest: each file names the file it
         // reuses. A link whose stat changed during the scan (or synthetic (0,0) ids) is read on its own.

@@ -1016,6 +1016,11 @@ pub fn cmd_clone(ctx: &CliCtx, source: String, project: String, lazy: bool, remo
     }
     pull_git_layers_into(&repo, layr_core::MAIN_LAYER, &mut rep)?;
     clone_guard.commit();
+    if let Some(main_line) = repo.get_line(layr_core::MAIN_LAYER)?
+        && main_line.layer_heads.contains_key(layr_core::MAIN_LAYER)
+    {
+        crate::cmd_collab::warm_line(&repo, &main_line, &[], None, false)?;
+    }
     emit_pull_git_layers_summary(ctx, &format!("Cloned '{project}' from '{rname}'"), &rep)
 }
 

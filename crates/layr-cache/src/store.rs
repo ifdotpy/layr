@@ -719,12 +719,13 @@ impl CacheManager {
         checks: &mut InstallChecks,
     ) -> Result<Admission> {
         let evidence = adapter_evidence(adapter);
-        let skip = |reason| {
+        let skip = |reason, detail: Option<String>| {
             Ok(Admission::Skip(SkippedSave {
                 cache_name: name.to_owned(),
                 requested_commit: head.to_owned(),
                 reason,
                 origin_commit: origin.and_then(CacheOriginMeta::commit).map(str::to_owned),
+                detail: detail.map(|d| truncate_diagnostic(&d, 256)),
             }))
         };
         if evidence == Evidence::None {
@@ -732,7 +733,7 @@ impl CacheManager {
         }
         if evidence == Evidence::Install {
             if origin.and_then(|o| o.platform.as_ref()).is_some_and(|saved| !platform.known() || saved.raw() != platform.raw()) {
-                return skip(SkipReason::Changed);
+                return skip(SkipReason::Changed, Some("saved install platform differs from current toolchain".into()));
             }
             return match root
                 .filter(|root| {
@@ -742,31 +743,37 @@ impl CacheManager {
                 .and_then(|root| installed(&adapter.to_ascii_lowercase(), root, rel, checks))
             {
                 Some(identity) => Ok(Admission::Publish(Some(identity), BTreeMap::new())),
-                None => skip(SkipReason::Unverified),
+                None => skip(SkipReason::Unverified, Some("install metadata does not match workspace lockfile".into())),
             };
         }
         if !platform.known() {
-            return skip(SkipReason::Changed);
+            return skip(SkipReason::Changed, Some(format!("toolchain '{}' is unavailable", platform.toolchain)));
         }
         if let Some(o) = origin
             && (o.platform.is_some() || o.graph_path.is_some() || !o.adapter.is_empty())
             && !o.selected_for(adapter, platform, rel)
         {
-            return skip(SkipReason::Changed);
+            return skip(SkipReason::Changed, Some("cache toolchain, adapter, or path changed after restore".into()));
         }
-        let Ok(floor) = adapter_for_name(adapter).input_floor(dir, root, rel.to_str().unwrap_or("")) else {
-            return skip(SkipReason::Unknown);
+        let floor = match adapter_for_name(adapter).input_floor(dir, root, rel.to_str().unwrap_or("")) {
+            Ok(floor) => floor,
+            Err(_) => return skip(SkipReason::Unknown, Some(format!("cannot read build metadata under '{}'", rel.display()))),
         };
         let Some(floor) = floor else {
             // A restore that degraded to an empty graph (`obligations: None`) must not publish empty
             // outputs over a warm ancestor.
             if origin.is_some_and(|o| o.obligations.is_none()) {
-                return skip(SkipReason::Unknown);
+                return skip(
+                    SkipReason::Unknown,
+                    Some(format!("cache '{}' is empty after a degraded restore without build history", rel.display())),
+                );
             }
             return Ok(Admission::Publish(None, BTreeMap::new()));
         };
         let owed = if let Some(root) = root {
-            let Ok(listing) = history.listing(head) else { return skip(SkipReason::Unknown) };
+            let Ok(listing) = history.listing(head) else {
+                return skip(SkipReason::Unknown, Some("cannot read tracked inputs for HEAD commit".into()));
+            };
             let verify_blobs = matches!(history, History::Git(_));
             match capture_obligations(
                 root,
@@ -778,7 +785,7 @@ impl CacheManager {
                 MAX_OBLIGATIONS,
             ) {
                 Ok(owed) => owed,
-                Err(reason) => return skip(reason),
+                Err((reason, msg)) => return skip(reason, Some(msg)),
             }
         } else if let Some((commit, prev)) = origin.and_then(CacheOriginMeta::origin)
             && commit == head
@@ -788,11 +795,14 @@ impl CacheManager {
                 owed.retain(|_, s| *s == (0, 0) || *s >= floor.min_output);
             }
             if owed.len() > MAX_OBLIGATIONS {
-                return skip(SkipReason::PendingInputs);
+                return skip(
+                    SkipReason::PendingInputs,
+                    Some(format!("more than {MAX_OBLIGATIONS} pending inputs carried by cache")),
+                );
             }
             owed
         } else {
-            return skip(SkipReason::Unknown);
+            return skip(SkipReason::Unknown, Some("missing workspace root and cache origin does not match HEAD".into()));
         };
         Ok(Admission::Publish(None, owed))
     }
@@ -1046,7 +1056,13 @@ impl CacheManager {
         };
         let (raw_tree_id, total_bytes, baseline) = repo
             .pool
-            .ingest_cache(&real_src, CACHE_META_FILE, handler.in_workspace())
+            .ingest_cache(&real_src, handler.in_workspace(), &|path, is_dir| {
+                if is_dir {
+                    handler.skip_dir(path)
+                } else {
+                    path.parent() == Some(real_src.as_path()) && path.file_name().is_some_and(|n| n == CACHE_META_FILE)
+                }
+            })
             .with_context(|| format!("ingest cache dir {}", real_src.display()))?;
         let baseline_mtime = baseline.unwrap_or_else(now_unix);
         meta.baseline_mtime = baseline_mtime;
@@ -1216,19 +1232,6 @@ impl CacheManager {
     ) -> Result<MaterializeReport> {
         let line = repo.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
         Self::restore_line(repo, &line, cache_name, cache_decl, commit_oid, platform, direct_unpack)
-    }
-
-    /// Validate changed inputs before publishing a graph. Clamp unchanged
-    /// inputs only after every declaration has been considered.
-    pub fn restore_for_batch(
-        repo: &Repo,
-        line: &LineRecord,
-        name: &str,
-        decl: &CacheDecl,
-        staged: &[CacheEntryRecord],
-        batch: &mut RestoreBatch,
-    ) -> Result<MaterializeReport> {
-        Self::restore_for_batch_with_platform(repo, line, name, decl, None, staged, batch)
     }
 
     /// Prepare an empty cold cache directory (and managed symlink when out-of-workspace) for a
@@ -1543,20 +1546,10 @@ impl CacheManager {
             let mut meta = loaded.unwrap_or_default();
             if handler.evidence() == Evidence::Install {
                 let alias = decl.adapter.to_ascii_lowercase();
-                if !unmarked && meta.install_identity.is_none() {
-                    if meta.lockfile_hash.is_none() {
-                        bail!("node_modules cache missing recorded lockfile hash");
-                    }
-                    bail!("unverified: legacy install lacks manifest identity");
-                }
-                let (v3_id, legacy_id) = installed(&alias, from, Path::new(&decl.path), &mut InstallChecks::default())
-                    .context("unverified: the install does not match its lockfile")?;
-                if !unmarked && meta.install_identity.as_deref() != Some(v3_id.as_str()) {
-                    bail!("unverified: the install does not match its saved lockfile hash");
-                }
-                meta.version = ORIGIN_VERSION;
-                meta.install_identity = Some(v3_id);
-                meta.lockfile_hash = Some(legacy_id);
+                verify_live_install_origin(&mut meta, unmarked, || {
+                    installed(&alias, from, Path::new(&decl.path), &mut InstallChecks::default())
+                        .context("unverified: the install does not match its lockfile")
+                })?;
             }
             if let Some(saved) = &meta.platform {
                 let current = PlatformKey::for_workspace(&decl.adapter, to);
@@ -1574,9 +1567,9 @@ impl CacheManager {
                 };
                 let listing = History::Layr(repo).listing(&commit)?;
                 let captured = capture_obligations(from, &listing, floor, meta.settled_at, None, false, MAX_OBLIGATIONS)
-                    .map_err(|r| match r {
-                        SkipReason::PendingInputs => anyhow!("pending_inputs: donor has too many changed inputs"),
-                        _ => anyhow!("unknown: cannot capture donor inputs"),
+                    .map_err(|(r, msg)| match r {
+                        SkipReason::PendingInputs => anyhow!("pending_inputs: {msg}"),
+                        _ => anyhow!("unknown: {msg}"),
                     })?;
                 meta.version = ORIGIN_VERSION;
                 meta.source_commit.get_or_insert(commit);
@@ -4143,6 +4136,27 @@ fn set_dir_mtime(root: &RootDir, rel: &Path, target: SystemTime, expected: Syste
         return Ok(());
     }
     put_back_mtime(&dir, expected)
+}
+
+pub(crate) fn verify_live_install_origin(
+    meta: &mut CacheOriginMeta,
+    unmarked: bool,
+    compute_ids: impl FnOnce() -> Result<(String, String)>,
+) -> Result<()> {
+    if !unmarked && meta.install_identity.is_none() {
+        if meta.lockfile_hash.is_none() {
+            bail!("node_modules cache missing recorded lockfile hash");
+        }
+        bail!("unverified: legacy install lacks manifest identity");
+    }
+    let (v3_id, legacy_id) = compute_ids()?;
+    if !unmarked && meta.install_identity.as_deref() != Some(v3_id.as_str()) {
+        bail!("unverified: the install does not match its saved lockfile hash");
+    }
+    meta.version = ORIGIN_VERSION;
+    meta.install_identity = Some(v3_id);
+    meta.lockfile_hash = Some(legacy_id);
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1247,8 +1247,9 @@ fn normalize_legacy_argv(mut argv: Vec<String>) -> Vec<String> {
     argv
 }
 
-fn run_cli(cli: Cli) -> Result<i32> {
-    let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+fn run_cli(mut cli: Cli) -> Result<i32> {
+    let orig_cwd = std::env::current_dir().ok();
+    let base = orig_cwd.clone().unwrap_or_else(|| PathBuf::from("."));
     let cwd = if let Some(dir) = cli.cwd {
         let abs = if dir.is_absolute() { dir } else { base.join(dir) };
         let canon = std::fs::canonicalize(&abs)
@@ -1262,226 +1263,261 @@ fn run_cli(cli: Cli) -> Result<i32> {
     } else {
         base
     };
+    // Accept explicit `-l <name>` as the workspace name for `close` and `fork` (never `LAYR_LINE`/cwd).
+    match &mut cli.cmd {
+        Cmd::Close { pod_id: None, name, .. } if cli.line.is_some() => {
+            let flag = cli.line.take().unwrap();
+            match name {
+                Some(pos) if *pos != flag => {
+                    anyhow::bail!("conflicting workspace names: '{pos}' and --line '{flag}'");
+                }
+                None => *name = Some(flag),
+                _ => {}
+            }
+        }
+        Cmd::Fork(opts) if !opts.list && opts.name.is_none() && opts.pod_id.is_none() && !opts.restores_crash() => {
+            if let Some(flag) = cli.line.take() {
+                opts.name = Some(flag);
+            }
+        }
+        _ => {}
+    }
     let resolve = match cli.cmd {
         Cmd::Daemon { sub: DaemonCmd::Status { .. } } | Cmd::Sys { sub: SysCmd::Doctor | SysCmd::Version } => CliCtx::explicit,
         _ => CliCtx::resolve_at,
     };
     let ctx = resolve(cli.home, cli.project, cli.line, cli.json, cwd)?;
-    match cli.cmd {
-        // Primary v2.3 Surface
-        Cmd::New { src, name, from_git, full, remote_name, priority } => {
-            cmd_surface::cmd_new(&ctx, src, name, from_git, full, remote_name, priority)?
-        }
-        Cmd::Fork(opts) => cmd_surface::cmd_fork(&ctx, opts)?,
-        Cmd::Close { pod_id: Some(pid), socket, .. } => cmd_node::cmd_node_unmount(&ctx, socket, pid)?,
-        Cmd::Close { name, force, reason, expect_tip, .. } => {
-            let name = name.ok_or_else(|| anyhow::anyhow!("specify a workspace name: `layr close <name>`"))?;
-            cmd_vcs::cmd_line_delete(&ctx, name, force, reason.as_deref(), expect_tip.as_deref())?;
-        }
-        Cmd::Snap(opts) => cmd_surface::cmd_snap(&ctx, opts)?,
-        Cmd::Status { all_overlaps, paths } => cmd_vcs::cmd_status(&ctx, paths, all_overlaps)?,
-        Cmd::Diff(opts) => {
-            let body = opts.render(&ctx, false)?;
-            if ctx.json {
-                output_json(body.trim_end_matches('\n'));
-            } else {
-                print!("{body}");
+    let code = (|| -> Result<i32> {
+        let ctx = &ctx;
+        match cli.cmd {
+            // Primary v2.3 Surface
+            Cmd::New { src, name, from_git, full, remote_name, priority } => {
+                cmd_surface::cmd_new(ctx, src, name, from_git, full, remote_name, priority)?
             }
-        }
-        Cmd::Log { revset, layer, limit, author, since, until, grep, pickaxe, path, oneline: _, mut paths } => {
-            if let Some(p) = path {
-                paths.insert(0, p);
+            Cmd::Fork(opts) => cmd_surface::cmd_fork(ctx, opts)?,
+            Cmd::Close { pod_id: Some(pid), socket, .. } => cmd_node::cmd_node_unmount(ctx, socket, pid)?,
+            Cmd::Close { name, force, reason, expect_tip, .. } => {
+                let name = name.ok_or_else(|| anyhow::anyhow!("specify a workspace name: `layr close <name>`"))?;
+                cmd_vcs::cmd_line_delete(ctx, orig_cwd.as_deref(), name, force, reason.as_deref(), expect_tip.as_deref())?;
             }
-            cmd_vcs::cmd_log(&ctx, revset, layer, limit, cmd_vcs::LogFilter { author, since, until, grep, pickaxe, paths })?
-        }
-        Cmd::Undo { checkpoints: true, .. } => cmd_vcs::cmd_checkpoint_list(&ctx)?,
-        Cmd::Undo { log: true, limit, .. } => cmd_vcs::cmd_op_log(&ctx, limit)?,
-        Cmd::Undo { checkpoint: Some(epoch), reason, .. } => {
-            cmd_vcs::cmd_checkpoint_rollback(&ctx, Some(epoch), reason.as_deref())?
-        }
-        Cmd::Undo { expected_op_id, reason, .. } => cmd_vcs::cmd_undo(&ctx, expected_op_id, reason.as_deref())?,
-        Cmd::Run(opts) => return cmd_surface::cmd_run_unified(&ctx, opts),
-        Cmd::Layer { sub } => match sub {
-            LayerCmd::List => cmd_vcs::cmd_layer_list(&ctx)?,
-            LayerCmd::Create(args) => cmd_vcs::cmd_layer_create(&ctx, args)?,
-            LayerCmd::Grant { layer, peer_id } => cmd_vcs::cmd_layer_grant(&ctx, layer, peer_id)?,
-            LayerCmd::Rotate { layer } => cmd_net::cmd_layer_rotate(&ctx, layer)?,
-        },
-        Cmd::Review { sub, change_id, verdict, body } => match sub {
-            Some(ReviewCmd::Open { rev, target, title, body, expect }) => {
-                cmd_collab::cmd_change_open(&ctx, rev, target, title, body, expect)?
+            Cmd::Snap(opts) => return cmd_surface::cmd_snap(ctx, opts),
+            Cmd::Status { all_overlaps, paths } => cmd_vcs::cmd_status(ctx, paths, all_overlaps)?,
+            Cmd::Diff(opts) => {
+                let body = opts.render(ctx, false)?;
+                if ctx.json {
+                    output_json(body.trim_end_matches('\n'));
+                } else {
+                    print!("{body}");
+                }
             }
-            Some(ReviewCmd::List { status }) => cmd_collab::cmd_change_list(&ctx, status)?,
-            Some(ReviewCmd::Show { id }) => cmd_collab::cmd_change_show(&ctx, id)?,
-            Some(ReviewCmd::Close { id }) => cmd_collab::cmd_change_close(&ctx, id)?,
-            Some(ReviewCmd::Approve { change_id, body }) => cmd_collab::cmd_review(&ctx, change_id, "approve".into(), body)?,
-            Some(ReviewCmd::RequestChanges { change_id, body }) => {
-                cmd_collab::cmd_review(&ctx, change_id, "request-changes".into(), body)?
+            Cmd::Log { revset, layer, limit, author, since, until, grep, pickaxe, path, oneline: _, mut paths } => {
+                if let Some(p) = path {
+                    paths.insert(0, p);
+                }
+                cmd_vcs::cmd_log(ctx, revset, layer, limit, cmd_vcs::LogFilter { author, since, until, grep, pickaxe, paths })?
             }
-            Some(ReviewCmd::Comment(a)) => cmd_collab::cmd_comment(&ctx, a.target_id, a.body)?,
-            Some(ReviewCmd::Attach(a)) => cmd_collab::cmd_screenshot(&ctx, a.target_id, a.file, a.caption)?,
-            None => {
-                let cid = change_id
-                    .ok_or_else(|| anyhow::anyhow!("specify a subcommand (`layr review open|ls|approve|comment|attach`)"))?;
-                cmd_collab::cmd_review(&ctx, cid, verdict, body)?;
+            Cmd::Undo { checkpoints: true, .. } => cmd_vcs::cmd_checkpoint_list(ctx)?,
+            Cmd::Undo { log: true, limit, .. } => cmd_vcs::cmd_op_log(ctx, limit)?,
+            Cmd::Undo { checkpoint: Some(epoch), reason, .. } => {
+                cmd_vcs::cmd_checkpoint_rollback(ctx, Some(epoch), reason.as_deref())?
             }
-        },
-        Cmd::Land(opts) => return opts.run(&ctx),
-        Cmd::Release { tag, rev, public_url, token_file, state, append, no_local, files } => {
-            if !no_local {
-                cmd_collab::cmd_release(&ctx, tag.clone(), rev, files.clone())?;
-            }
-            if let Some(url) = public_url {
-                cmd_release::cmd_release_publish(&ctx, tag, url, token_file, state, append, files)?;
-            } else if no_local {
-                anyhow::bail!("--no-local requires --public-url");
-            }
-        }
-        Cmd::Pull { remote, caches, fetch_only } => {
-            if fetch_only {
-                cmd_net::cmd_fetch(&ctx, remote, caches)?;
-            } else {
-                cmd_net::cmd_pull(&ctx, remote, caches)?;
-            }
-        }
-        Cmd::Push(opts) => cmd_surface::cmd_push_unified(&ctx, opts)?,
-        Cmd::Trust { sub } => match sub {
-            TrustCmd::Id => cmd_net::cmd_peer_id(&ctx)?,
-            TrustCmd::Invite { role, pair } => {
-                cmd_net::cmd_trust_invite(&ctx, role, pair.listen, pair.layers, pair.ttl, pair.pair_project)?
-            }
-            TrustCmd::Pair(pair) => cmd_net::cmd_peer_serve(
-                &ctx,
-                cmd_net::PeerServeOptions::for_pairing(pair.listen, None, pair.layers, pair.ttl, pair.pair_project),
-            )?,
-            TrustCmd::Join { addr, code, layers } => cmd_net::cmd_peer_join(&ctx, addr, code, layers)?,
-            TrustCmd::Peers => cmd_net::cmd_peer_list(&ctx)?,
-            TrustCmd::Grant { peer_id, caps } => cmd_net::cmd_peer_grant(&ctx, peer_id, caps)?,
-            TrustCmd::Revoke { peer_id, caps, all, rotate_layers } => {
-                cmd_net::cmd_trust_revoke(&ctx, peer_id, caps, all, rotate_layers)?
-            }
-            TrustCmd::Gate { ref_name, checks, require_review, clear } => {
-                cmd_collab::cmd_protect(&ctx, ref_name, checks, require_review, clear)?
-            }
-            TrustCmd::Remote { sub } => match sub {
-                RemoteCmd::Add(args) => cmd_net::cmd_remote_add(&ctx, args)?,
-                RemoteCmd::List => cmd_net::cmd_remote_list(&ctx)?,
-                RemoteCmd::Remove { name, local } => cmd_net::cmd_remote_remove(&ctx, name, local)?,
+            Cmd::Undo { expected_op_id, reason, .. } => cmd_vcs::cmd_undo(ctx, expected_op_id, reason.as_deref())?,
+            Cmd::Run(opts) => return cmd_surface::cmd_run_unified(ctx, opts),
+            Cmd::Layer { sub } => match sub {
+                LayerCmd::List => cmd_vcs::cmd_layer_list(ctx)?,
+                LayerCmd::Create(args) => cmd_vcs::cmd_layer_create(ctx, args)?,
+                LayerCmd::Grant { layer, peer_id } => cmd_vcs::cmd_layer_grant(ctx, layer, peer_id)?,
+                LayerCmd::Rotate { layer } => cmd_net::cmd_layer_rotate(ctx, layer)?,
             },
-        },
-        Cmd::Mcp { sub: McpCmd::Serve } => mcp::cmd_mcp_serve(&ctx)?,
-        Cmd::Daemon { sub } => match sub {
-            DaemonCmd::Start(opts) => cmd_surface::cmd_daemon_start(&ctx, *opts)?,
-            DaemonCmd::Stop => cmd_net::cmd_host_stop(&ctx)?,
-            DaemonCmd::Restart => cmd_net::lifecycle::restart(&ctx)?,
-            DaemonCmd::Status { role, socket } => cmd_surface::cmd_daemon_status(&ctx, role, socket)?,
-        },
-        Cmd::Sys { sub } => match sub {
-            SysCmd::Gc { stats, grace_secs, max_cache_gb } => cmd_net::cmd_gc(&ctx, stats, grace_secs, max_cache_gb)?,
-            SysCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(&ctx, s.name, s.dry_run, s.grace_secs, s.trash_only, true)?,
-            SysCmd::Archive { names, inactive_days, apply, list } => {
-                cmd_vcs::cmd_archive(&ctx, names, inactive_days, apply, list)?
+            Cmd::Review { sub, change_id, verdict, body } => match sub {
+                Some(ReviewCmd::Open { rev, target, title, body, expect }) => {
+                    cmd_collab::cmd_change_open(ctx, rev, target, title, body, expect)?
+                }
+                Some(ReviewCmd::List { status }) => cmd_collab::cmd_change_list(ctx, status)?,
+                Some(ReviewCmd::Show { id }) => cmd_collab::cmd_change_show(ctx, id)?,
+                Some(ReviewCmd::Close { id }) => cmd_collab::cmd_change_close(ctx, id)?,
+                Some(ReviewCmd::Approve { change_id, body }) => cmd_collab::cmd_review(ctx, change_id, "approve".into(), body)?,
+                Some(ReviewCmd::RequestChanges { change_id, body }) => {
+                    cmd_collab::cmd_review(ctx, change_id, "request-changes".into(), body)?
+                }
+                Some(ReviewCmd::Comment(a)) => cmd_collab::cmd_comment(ctx, a.target_id, a.body)?,
+                Some(ReviewCmd::Attach(a)) => cmd_collab::cmd_screenshot(ctx, a.target_id, a.file, a.caption)?,
+                None => {
+                    let cid = change_id
+                        .ok_or_else(|| anyhow::anyhow!("specify a subcommand (`layr review open|ls|approve|comment|attach`)"))?;
+                    cmd_collab::cmd_review(ctx, cid, verdict, body)?;
+                }
+            },
+            Cmd::Land(opts) => return opts.run(ctx),
+            Cmd::Release { tag, rev, public_url, token_file, state, append, no_local, files } => {
+                if !no_local {
+                    cmd_collab::cmd_release(ctx, tag.clone(), rev, files.clone())?;
+                }
+                if let Some(url) = public_url {
+                    cmd_release::cmd_release_publish(ctx, tag, url, token_file, state, append, files)?;
+                } else if no_local {
+                    anyhow::bail!("--no-local requires --public-url");
+                }
             }
-            SysCmd::Restore { names } => cmd_vcs::cmd_restore(&ctx, names)?,
-            SysCmd::Stats { reset } => cmd_collab::cmd_cache_stats(&ctx, reset)?,
-            SysCmd::Doctor => cmd_net::cmd_doctor(&ctx)?,
-            SysCmd::Config { sub } => match sub {
-                ConfigCmd::Get { key } => cmd_vcs::cmd_config_get(&ctx, key)?,
-                ConfigCmd::Set { key, value } => cmd_vcs::cmd_config_set(&ctx, key, value)?,
-                ConfigCmd::List => cmd_vcs::cmd_config_list(&ctx)?,
+            Cmd::Pull { remote, caches, fetch_only } => {
+                if fetch_only {
+                    cmd_net::cmd_fetch(ctx, remote, caches)?;
+                } else {
+                    cmd_net::cmd_pull(ctx, remote, caches)?;
+                }
+            }
+            Cmd::Push(opts) => cmd_surface::cmd_push_unified(ctx, opts)?,
+            Cmd::Trust { sub } => match sub {
+                TrustCmd::Id => cmd_net::cmd_peer_id(ctx)?,
+                TrustCmd::Invite { role, pair } => {
+                    cmd_net::cmd_trust_invite(ctx, role, pair.listen, pair.layers, pair.ttl, pair.pair_project)?
+                }
+                TrustCmd::Pair(pair) => cmd_net::cmd_peer_serve(
+                    ctx,
+                    cmd_net::PeerServeOptions::for_pairing(pair.listen, None, pair.layers, pair.ttl, pair.pair_project),
+                )?,
+                TrustCmd::Join { addr, code, layers } => cmd_net::cmd_peer_join(ctx, addr, code, layers)?,
+                TrustCmd::Peers => cmd_net::cmd_peer_list(ctx)?,
+                TrustCmd::Grant { peer_id, caps } => cmd_net::cmd_peer_grant(ctx, peer_id, caps)?,
+                TrustCmd::Revoke { peer_id, caps, all, rotate_layers } => {
+                    cmd_net::cmd_trust_revoke(ctx, peer_id, caps, all, rotate_layers)?
+                }
+                TrustCmd::Gate { ref_name, checks, require_review, clear } => {
+                    cmd_collab::cmd_protect(ctx, ref_name, checks, require_review, clear)?
+                }
+                TrustCmd::Remote { sub } => match sub {
+                    RemoteCmd::Add(args) => cmd_net::cmd_remote_add(ctx, args)?,
+                    RemoteCmd::List => cmd_net::cmd_remote_list(ctx)?,
+                    RemoteCmd::Remove { name, local } => cmd_net::cmd_remote_remove(ctx, name, local)?,
+                },
             },
-            SysCmd::Update(args) => cmd_release::cmd_self_update(&ctx, args)?,
-            SysCmd::Version => cmd_surface::print_version(&ctx)?,
-            SysCmd::Watch { once, interval_ms } => cmd_vcs::cmd_watch(&ctx, once, interval_ms)?,
-        },
-        Cmd::Git { sub } => match sub {
-            GitBridgeCmd::Fsmonitor { version, token } => cmd_vcs::cmd_fsmonitor(&ctx, version, token)?,
-            GitBridgeCmd::RevParse { rev, layer, short } => cmd_vcs::cmd_rev_parse(&ctx, rev, layer, short)?,
-            GitBridgeCmd::Show { rev, layer } => cmd_vcs::cmd_show(&ctx, rev, layer)?,
-            GitBridgeCmd::Blame { path, rev, layer } => cmd_vcs::cmd_blame(&ctx, path, rev, layer)?,
-            GitBridgeCmd::Ref { sub } => match sub {
-                RefCmd::Set { name, rev, layer, immutable } => cmd_vcs::cmd_ref_set(&ctx, name, rev, layer, immutable)?,
-                RefCmd::List { layer, prefix } => cmd_vcs::cmd_ref_list(&ctx, layer, prefix)?,
-                RefCmd::Delete { name, layer } => cmd_vcs::cmd_ref_delete(&ctx, name, layer)?,
-                RefCmd::Native { line_name } => cmd_net::cmd_ref_native(&ctx, line_name)?,
-                RefCmd::Import { refs, immutable, dry_run } => cmd_net::cmd_ref_import(&ctx, refs, immutable, dry_run)?,
+            Cmd::Mcp { sub: McpCmd::Serve } => mcp::cmd_mcp_serve(ctx)?,
+            Cmd::Daemon { sub } => match sub {
+                DaemonCmd::Start(opts) => cmd_surface::cmd_daemon_start(ctx, *opts)?,
+                DaemonCmd::Stop => cmd_net::cmd_host_stop(ctx)?,
+                DaemonCmd::Restart => cmd_net::lifecycle::restart(ctx)?,
+                DaemonCmd::Status { role, socket } => cmd_surface::cmd_daemon_status(ctx, role, socket)?,
             },
-            GitBridgeCmd::Tag { name, rev } => cmd_vcs::cmd_tag(&ctx, name, rev)?,
-            GitBridgeCmd::Stash { sub } => match sub {
-                StashCmd::Push { message } => cmd_vcs::cmd_stash_push(&ctx, message)?,
-                StashCmd::Pop { stash_ref, stop } => cmd_vcs::cmd_stash_pop(&ctx, stash_ref, stop.choice())?,
-                StashCmd::List => cmd_vcs::cmd_stash_list(&ctx)?,
+            Cmd::Sys { sub } => match sub {
+                SysCmd::Gc { stats, grace_secs, max_cache_gb } => cmd_net::cmd_gc(ctx, stats, grace_secs, max_cache_gb)?,
+                SysCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(ctx, s.name, s.dry_run, s.grace_secs, s.trash_only, true)?,
+                SysCmd::Archive { names, inactive_days, apply, list } => {
+                    cmd_vcs::cmd_archive(ctx, names, inactive_days, apply, list)?
+                }
+                SysCmd::Restore { names } => cmd_vcs::cmd_restore(ctx, names)?,
+                SysCmd::Stats { reset } => cmd_collab::cmd_cache_stats(ctx, reset)?,
+                SysCmd::Doctor => cmd_net::cmd_doctor(ctx)?,
+                SysCmd::Config { sub } => match sub {
+                    ConfigCmd::Get { key } => cmd_vcs::cmd_config_get(ctx, key)?,
+                    ConfigCmd::Set { key, value } => cmd_vcs::cmd_config_set(ctx, key, value)?,
+                    ConfigCmd::List => cmd_vcs::cmd_config_list(ctx)?,
+                },
+                SysCmd::Update(args) => cmd_release::cmd_self_update(ctx, args)?,
+                SysCmd::Version => cmd_surface::print_version(ctx)?,
+                SysCmd::Watch { once, interval_ms } => cmd_vcs::cmd_watch(ctx, once, interval_ms)?,
             },
-            GitBridgeCmd::Rebase { onto, stop } => cmd_vcs::cmd_rebase(&ctx, onto, stop.choice())?,
-            GitBridgeCmd::CherryPick { rev, stop } => cmd_vcs::cmd_cherry_pick(&ctx, rev, stop.choice())?,
-            GitBridgeCmd::Revert { rev, stop } => cmd_vcs::cmd_revert(&ctx, rev, stop.choice())?,
-        },
-        Cmd::Why { path, rev, lines, layer } => cmd_vcs::cmd_why(&ctx, path, rev, lines, layer)?,
+            Cmd::Git { sub } => match sub {
+                GitBridgeCmd::Fsmonitor { version, token } => cmd_vcs::cmd_fsmonitor(ctx, version, token)?,
+                GitBridgeCmd::RevParse { rev, layer, short } => cmd_vcs::cmd_rev_parse(ctx, rev, layer, short)?,
+                GitBridgeCmd::Show { rev, layer } => cmd_vcs::cmd_show(ctx, rev, layer)?,
+                GitBridgeCmd::Blame { path, rev, layer } => cmd_vcs::cmd_blame(ctx, path, rev, layer)?,
+                GitBridgeCmd::Ref { sub } => match sub {
+                    RefCmd::Set { name, rev, layer, immutable } => cmd_vcs::cmd_ref_set(ctx, name, rev, layer, immutable)?,
+                    RefCmd::List { layer, prefix } => cmd_vcs::cmd_ref_list(ctx, layer, prefix)?,
+                    RefCmd::Delete { name, layer } => cmd_vcs::cmd_ref_delete(ctx, name, layer)?,
+                    RefCmd::Native { line_name } => cmd_net::cmd_ref_native(ctx, line_name)?,
+                    RefCmd::Import { refs, immutable, dry_run } => cmd_net::cmd_ref_import(ctx, refs, immutable, dry_run)?,
+                },
+                GitBridgeCmd::Tag { name, rev } => cmd_vcs::cmd_tag(ctx, name, rev)?,
+                GitBridgeCmd::Stash { sub } => match sub {
+                    StashCmd::Push { message } => cmd_vcs::cmd_stash_push(ctx, message)?,
+                    StashCmd::Pop { stash_ref, stop } => cmd_vcs::cmd_stash_pop(ctx, stash_ref, stop.choice())?,
+                    StashCmd::List => cmd_vcs::cmd_stash_list(ctx)?,
+                },
+                GitBridgeCmd::Rebase { onto, stop } => cmd_vcs::cmd_rebase(ctx, onto, stop.choice())?,
+                GitBridgeCmd::CherryPick { rev, stop } => cmd_vcs::cmd_cherry_pick(ctx, rev, stop.choice())?,
+                GitBridgeCmd::Revert { rev, stop } => cmd_vcs::cmd_revert(ctx, rev, stop.choice())?,
+            },
+            Cmd::Why { path, rev, lines, layer } => cmd_vcs::cmd_why(ctx, path, rev, lines, layer)?,
 
-        // Remaining Legacy v2 Subcommands
-        Cmd::Merge { rev, queue, target, title, expect } => {
-            return cmd_vcs::cmd_merge(
-                &ctx,
-                Some(rev),
-                queue,
-                queue.then_some(target),
-                title,
-                expect,
-                cmd_vcs::LandExtra { allow_conflicts: true, ..Default::default() },
-            );
-        }
-        Cmd::Line { sub: LineCmd::Fork { dst, from_line } } => cmd_vcs::cmd_line_fork(&ctx, dst, from_line, &[])?,
-        Cmd::Checkpoint { sub: CheckpointCmd::Rollback { epoch } } => cmd_vcs::cmd_checkpoint_rollback(&ctx, epoch, None)?,
-        Cmd::Cache { sub } => match sub {
-            CacheCmd::Mount(args) => cmd_cache_vol::cmd_cache_mount(&ctx, args)?,
-            CacheCmd::Publish(args) => cmd_cache_vol::cmd_cache_publish(&ctx, args)?,
-            CacheCmd::Unmount { pod_id, socket } => cmd_node::cmd_node_unmount(&ctx, socket, pod_id)?,
-            CacheCmd::Status { peer, socket } => cmd_cache_vol::cmd_cache_status(&ctx, peer, socket)?,
-            CacheCmd::Save { name, workspace, erofs, erofs_only } => {
-                cmd_collab::cmd_cache_save(&ctx, name, workspace, erofs, erofs_only)?
+            // Remaining Legacy v2 Subcommands
+            Cmd::Merge { rev, queue, target, title, expect } => {
+                return cmd_vcs::cmd_merge(
+                    ctx,
+                    Some(rev),
+                    queue,
+                    queue.then_some(target),
+                    title,
+                    expect,
+                    cmd_vcs::LandExtra { allow_conflicts: true, ..Default::default() },
+                );
             }
-            CacheCmd::SaveExt4 { name, image_path, workspace } => {
-                cmd_node::cmd_cache_save_ext4(&ctx, name, image_path, workspace)?
+            Cmd::Line { sub: LineCmd::Fork { dst, from_line } } => cmd_vcs::cmd_line_fork(ctx, dst, from_line, &[])?,
+            Cmd::Checkpoint { sub: CheckpointCmd::Rollback { epoch } } => cmd_vcs::cmd_checkpoint_rollback(ctx, epoch, None)?,
+            Cmd::Cache { sub } => match sub {
+                CacheCmd::Mount(args) => cmd_cache_vol::cmd_cache_mount(ctx, args)?,
+                CacheCmd::Publish(args) => cmd_cache_vol::cmd_cache_publish(ctx, args)?,
+                CacheCmd::Unmount { pod_id, socket } => cmd_node::cmd_node_unmount(ctx, socket, pod_id)?,
+                CacheCmd::Status { peer, socket } => cmd_cache_vol::cmd_cache_status(ctx, peer, socket)?,
+                CacheCmd::Save { name, workspace, erofs, erofs_only } => {
+                    return cmd_collab::cmd_cache_save(ctx, name, workspace, erofs, erofs_only);
+                }
+                CacheCmd::SaveExt4 { name, image_path, workspace } => {
+                    cmd_node::cmd_cache_save_ext4(ctx, name, image_path, workspace)?
+                }
+                CacheCmd::Warm { name } => cmd_collab::cmd_cache_warm(ctx, name)?,
+                CacheCmd::FetchWarm(args) => cmd_collab::cmd_cache_fetch_warm(ctx, args)?,
+                CacheCmd::Stats { reset } => cmd_collab::cmd_cache_stats(ctx, reset)?,
+                CacheCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(ctx, s.name, s.dry_run, s.grace_secs, s.trash_only, false)?,
+                CacheCmd::Clean => cmd_collab::cmd_cache_clean(ctx)?,
+                CacheCmd::Gc { max_gb, reachable: _, dry_run } => cmd_collab::cmd_cache_gc(ctx, max_gb, dry_run)?,
+                CacheCmd::Cc { args } => return cmd_collab::cmd_cache_cc(ctx, args),
+                CacheCmd::SeedCc(args) => cmd_cache_seed::cmd_cache_seed_cc(ctx, args)?,
+            },
+            Cmd::Bisect { good, bad, on_peer, command } => cmd_collab::cmd_bisect(ctx, good, bad, on_peer, command)?,
+            Cmd::Queue { sub: QueueCmd::Add { change_id, expect } } => cmd_collab::cmd_queue_add(ctx, change_id, expect)?,
+            Cmd::Node { sub: NodeCmd::Freeze { socket, pod_id, remote, push } } => {
+                cmd_node::cmd_node_freeze(ctx, socket, pod_id, remote, push)?
             }
-            CacheCmd::Warm { name } => cmd_collab::cmd_cache_warm(&ctx, name)?,
-            CacheCmd::FetchWarm(args) => cmd_collab::cmd_cache_fetch_warm(&ctx, args)?,
-            CacheCmd::Stats { reset } => cmd_collab::cmd_cache_stats(&ctx, reset)?,
-            CacheCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(&ctx, s.name, s.dry_run, s.grace_secs, s.trash_only, false)?,
-            CacheCmd::Clean => cmd_collab::cmd_cache_clean(&ctx)?,
-            CacheCmd::Gc { max_gb, reachable: _, dry_run } => cmd_collab::cmd_cache_gc(&ctx, max_gb, dry_run)?,
-            CacheCmd::Cc { args } => return cmd_collab::cmd_cache_cc(&ctx, args),
-            CacheCmd::SeedCc(args) => cmd_cache_seed::cmd_cache_seed_cc(&ctx, args)?,
-        },
-        Cmd::Bisect { good, bad, on_peer, command } => cmd_collab::cmd_bisect(&ctx, good, bad, on_peer, command)?,
-        Cmd::Queue { sub: QueueCmd::Add { change_id, expect } } => cmd_collab::cmd_queue_add(&ctx, change_id, expect)?,
-        Cmd::Node { sub: NodeCmd::Freeze { socket, pod_id, remote, push } } => {
-            cmd_node::cmd_node_freeze(&ctx, socket, pod_id, remote, push)?
-        }
-        Cmd::Image { sub: ImageCmd::Compose { layers, img } } => cmd_node::cmd_image_compose(&ctx, layers, img)?,
-        Cmd::Snapshotter { sub: SnapshotterCmd::Serve { socket, root, node_socket, peer } } => {
-            cmd_node::cmd_snapshotter_serve(socket, root, node_socket, peer)?
-        }
-        Cmd::Memo { sub: MemoCmd::Run { name, options, remote, command } } => {
-            return cmd_node::cmd_memo_run(&ctx, name, options, remote, layr_run::LeaseMode::Disabled, command);
-        }
-        Cmd::Debug { sub } => match sub {
-            DebugCmd::Freeze(args) => cmd_node::cmd_debug_freeze(&ctx, args)?,
-            DebugCmd::Restore { state_id, out, remote, socket, mount } => {
-                cmd_node::cmd_debug_restore(&ctx, state_id, out, remote, socket, mount)?
+            Cmd::Image { sub: ImageCmd::Compose { layers, img } } => cmd_node::cmd_image_compose(ctx, layers, img)?,
+            Cmd::Snapshotter { sub: SnapshotterCmd::Serve { socket, root, node_socket, peer } } => {
+                cmd_node::cmd_snapshotter_serve(socket, root, node_socket, peer)?
             }
-        },
-        Cmd::Peer { sub } => match sub {
-            PeerCmd::Status { peer } => cmd_net::cmd_peer_admin_status(&ctx, peer)?,
-            PeerCmd::Gc { peer } => cmd_net::cmd_peer_admin_gc(&ctx, peer)?,
-            PeerCmd::Prune { project, peer, cache, gc, delete_project } => {
-                cmd_net::cmd_peer_admin_prune(&ctx, peer, project, cache, gc, delete_project)?
+            Cmd::Memo { sub: MemoCmd::Run { name, options, remote, command } } => {
+                return cmd_node::cmd_memo_run(ctx, name, options, remote, layr_run::LeaseMode::Disabled, command);
             }
-        },
-        Cmd::Clone { source, project, lazy, remote_name, priority } => {
-            cmd_net::cmd_clone(&ctx, source, project, lazy, remote_name, priority)?
+            Cmd::Debug { sub } => match sub {
+                DebugCmd::Freeze(args) => cmd_node::cmd_debug_freeze(ctx, args)?,
+                DebugCmd::Restore { state_id, out, remote, socket, mount } => {
+                    cmd_node::cmd_debug_restore(ctx, state_id, out, remote, socket, mount)?
+                }
+            },
+            Cmd::Peer { sub } => match sub {
+                PeerCmd::Status { peer } => cmd_net::cmd_peer_admin_status(ctx, peer)?,
+                PeerCmd::Gc { peer } => cmd_net::cmd_peer_admin_gc(ctx, peer)?,
+                PeerCmd::Prune { project, peer, cache, gc, delete_project } => {
+                    cmd_net::cmd_peer_admin_prune(ctx, peer, project, cache, gc, delete_project)?
+                }
+            },
+            Cmd::Clone { source, project, lazy, remote_name, priority } => {
+                cmd_net::cmd_clone(ctx, source, project, lazy, remote_name, priority)?
+            }
         }
+        Ok(0)
+    })()?;
+    if !ctx.json
+        && let Some(ref orig) = orig_cwd
+        && !orig.exists()
+    {
+        let dest = ctx
+            .open_repo()
+            .ok()
+            .and_then(|r| r.get_line(layr_core::MAIN_LAYER).ok().flatten())
+            .map(|l| l.path)
+            .unwrap_or_else(|| "..".into());
+        eprintln!("note: your shell's previous directory no longer exists; run `cd '{dest}'`");
     }
-    Ok(0)
+    Ok(code)
 }
 
 fn matched_leaf_path(mut m: &clap::ArgMatches) -> String {
@@ -1711,6 +1747,10 @@ mod surface_tests {
         // Help forms for bare `host` and `help host` rewrite to `daemon`.
         assert_eq!(normalize_legacy_argv(vec!["layr".into(), "host".into(), "--help".into()]), vec!["layr", "daemon", "--help"]);
         assert_eq!(normalize_legacy_argv(vec!["layr".into(), "help".into(), "host".into()]), vec!["layr", "help", "daemon"]);
+        // Land accepts `--into` as alias of `--target`, and `fork`/`close` accept `-l`.
+        assert!(matches!(parse(&["layr", "land", "--into", "main"]).unwrap().cmd, Cmd::Land(_)));
+        assert_eq!(parse(&["layr", "close", "-l", "feat"]).unwrap().line.as_deref(), Some("feat"));
+        assert_eq!(parse(&["layr", "fork", "-l", "feat", "--from", "main"]).unwrap().line.as_deref(), Some("feat"));
     }
 
     #[test]

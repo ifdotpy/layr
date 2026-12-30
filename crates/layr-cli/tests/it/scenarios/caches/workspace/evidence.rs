@@ -502,8 +502,11 @@ fn a_graph_is_not_published_as_an_image() {
     std::thread::sleep(Duration::from_millis(20));
     fs::write(p.main.join("input"), "B").unwrap();
     p.ok(&["snap", "-m", "B"]);
-    let only: serde_json::Value = serde_json::from_str(&p.ok(&["--json", "cache", "save", "graph", "--erofs-only"])).unwrap();
+    let only_out = p.sb.layr(layr_bin(), Some(&p.main), ["--json", "cache", "save", "graph", "--erofs-only"]).run().unwrap();
+    assert_eq!(only_out.status_code, Some(1), "skipped-only cache save must exit 1: {}\n{}", only_out.stdout, only_out.stderr);
+    let only: serde_json::Value = serde_json::from_str(&only_out.stdout).unwrap();
     assert_eq!(only["skipped"][0]["reason"], "image", "{only}");
+    assert!(only["skipped"][0]["detail"].is_string(), "skip detail must be populated: {only}");
     assert!(only["saved"].as_array().unwrap().is_empty(), "{only}");
     let both: serde_json::Value = serde_json::from_str(&p.ok(&["--json", "cache", "save", "graph", "--erofs"])).unwrap();
     assert_eq!(
@@ -699,8 +702,15 @@ impl Project {
 
     /// `cache save` of `cache` in `line`: its skip reason, or `None` when it published.
     fn save(&self, line: &Path, cache: &str) -> Option<String> {
-        let save: serde_json::Value = serde_json::from_str(&self.layr(line, &["--json", "cache", "save", cache])).unwrap();
-        save["skipped"][0]["reason"].as_str().map(str::to_owned)
+        let out = self.sb.layr(layr_bin(), Some(line), ["--json", "cache", "save", cache]).run().unwrap();
+        let save: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+        let reason = save["skipped"][0]["reason"].as_str().map(str::to_owned);
+        if reason.is_some() {
+            assert_eq!(out.status_code, Some(1), "skipped save must exit 1: {}\n{}", out.stdout, out.stderr);
+        } else {
+            assert!(out.success, "published save must exit 0: {}\n{}", out.stdout, out.stderr);
+        }
+        reason
     }
 
     /// The `deps` row and what `build` printed.
@@ -1081,10 +1091,18 @@ fn a_skipped_install_names_its_restored_revision(backend: Backend) {
         &p.layr(&first, &["--json", "run", "--save-caches", "--", "sh", "-c", "rm node_modules/.package-lock.json"]),
     )
     .unwrap();
-    let skip = serde_json::json!([{ "cache_name": "deps", "requested_commit": a, "origin_commit": a, "reason": "unverified" }]);
+    let skip = serde_json::json!([{
+        "cache_name": "deps",
+        "requested_commit": a,
+        "origin_commit": a,
+        "reason": "unverified",
+        "detail": "install metadata does not match workspace lockfile",
+    }]);
     assert_eq!(run["skipped_caches"], skip, "{run}");
     fs::remove_file(first.join("node_modules/.package-lock.json")).unwrap();
-    let save: serde_json::Value = serde_json::from_str(&p.layr(&first, &["--json", "cache", "save", "deps"])).unwrap();
+    let save_out = p.sb.layr(layr_bin(), Some(&first), ["--json", "cache", "save", "deps"]).run().unwrap();
+    assert_eq!(save_out.status_code, Some(1), "{}\n{}", save_out.stdout, save_out.stderr);
+    let save: serde_json::Value = serde_json::from_str(&save_out.stdout).unwrap();
     assert_eq!(save["skipped"][0], skip[0], "{save}");
     assert!(save["saved"].as_array().unwrap().is_empty(), "{save}");
 }

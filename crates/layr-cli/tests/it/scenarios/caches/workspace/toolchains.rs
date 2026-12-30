@@ -19,7 +19,7 @@ fn run(home: &Path, cwd: &Path, args: &[&str], success: bool) -> String {
         .output()
         .unwrap();
     assert_eq!(out.status.success(), success, "{args:?} {out:?}");
-    String::from_utf8(if success { out.stdout } else { out.stderr }).unwrap()
+    String::from_utf8(if success || !out.stdout.is_empty() { out.stdout } else { out.stderr }).unwrap()
 }
 
 #[cfg(unix)]
@@ -73,7 +73,7 @@ inputs = ["source"]
     tool(&bin.join("clang"), "18.0.1-B")?;
     for opts in [&["--erofs-only"][..], &[][..]] {
         let args = [&["cache", "save", "build"][..], opts].concat();
-        assert!(cli(&args).contains("Skipped cache 'build'"));
+        assert!(run(&home, &root, &args, false).contains("Skipped cache 'build'"));
     }
     assert_eq!(repo.db.read(|c| Ok(c.query_row("SELECT count(*) FROM cache_entries", [], |r| r.get::<_, i64>(0))?))?, 1);
     for (name, live) in [("saved", false), ("copied", true)] {
@@ -298,7 +298,10 @@ fn moving_a_graph_changes_what_relative_inputs_mean() -> Result<()> {
     assert!(report.contains("cache_path_changed"), "{report}");
     assert!(!root.with_file_name("relocated").join("out/result").exists());
     fs::rename(home.join("saved"), root.join("out"))?;
-    assert!(cli(&["cache", "save", "graph"]).contains("Skipped cache 'graph': its toolchain, adapter or path changed"));
+    assert!(
+        run(&home, &root, &["cache", "save", "graph"], false)
+            .contains("Skipped cache 'graph': its toolchain, adapter or path changed")
+    );
     assert_eq!(fs::read_to_string(root.join("out/result"))?, "two");
     fs::remove_dir_all(home)?;
     Ok(())

@@ -359,7 +359,7 @@ impl Repo {
             bail!("a file system is mounted at {}", m.display());
         }
         let cwd = std::env::current_dir().context("cannot read the current folder")?;
-        if fs::canonicalize(&cwd).unwrap_or(cwd).starts_with(managed) {
+        if crate::path_is_within(&cwd, managed) {
             bail!("this command runs inside it");
         }
         let held = held.context("cannot list processes that use the workspace on this platform")?;

@@ -565,10 +565,10 @@ fn multi_cache_restore_preserves_dir_mtimes_and_rejects_future_outputs() {
     let forked = repo.line_new("forked", Some(&c1), None).unwrap();
     let forked_root = PathBuf::from(&forked.path);
     let mut batch = RestoreBatch::for_snapshot(&forked);
-    let mut r1 = CacheManager::restore_for_batch(&repo, &forked, "cargo", &d1, &[], &mut batch).unwrap();
+    let mut r1 = CacheManager::restore_for_batch_with_platform(&repo, &forked, "cargo", &d1, None, &[], &mut batch).unwrap();
     batch.include(&d1, &mut r1).unwrap();
     std::thread::sleep(Duration::from_millis(20));
-    let mut r2 = CacheManager::restore_for_batch(&repo, &forked, "cargo_osr", &d2, &[], &mut batch).unwrap();
+    let mut r2 = CacheManager::restore_for_batch_with_platform(&repo, &forked, "cargo_osr", &d2, None, &[], &mut batch).unwrap();
     batch.include(&d2, &mut r2).unwrap();
     batch.finish(&forked_root, &mut [r1.clone(), r2.clone()]).unwrap();
 
@@ -593,7 +593,8 @@ fn multi_cache_restore_preserves_dir_mtimes_and_rejects_future_outputs() {
 
     let fut_line = repo.line_new("future-check", Some(&c2), None).unwrap();
     let mut fut_batch = RestoreBatch::for_snapshot(&fut_line);
-    let fut_rep = CacheManager::restore_for_batch(&repo, &fut_line, "cargo_osr", &d2, &[], &mut fut_batch).unwrap();
+    let fut_rep =
+        CacheManager::restore_for_batch_with_platform(&repo, &fut_line, "cargo_osr", &d2, None, &[], &mut fut_batch).unwrap();
     assert!(
         !fut_rep.warm_hit
             && fut_rep.cold_fallback

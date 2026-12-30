@@ -471,7 +471,7 @@ pub fn cmd_cache_save(
     workspace: Option<PathBuf>,
     erofs: bool,
     erofs_only: bool,
-) -> Result<()> {
+) -> Result<i32> {
     let external = workspace.is_some();
     let (repo, root, head) = if let Some(ws) = workspace {
         let root = fs::canonicalize(&ws).map_err(|e| anyhow!("canonicalize workspace {}: {e}", ws.display()))?;
@@ -496,14 +496,14 @@ pub fn cmd_cache_save(
 
     let scope = (!external).then(|| ctx.active_line());
     check_cache_source(&repo, &root, scope.as_deref(), &rcfg, name.as_deref())?;
-    let mut saved = 0usize;
-    let (mut results, mut skipped, mut checks) = (Vec::new(), Vec::new(), layr_cache::InstallChecks::default());
+    let (mut results, mut skipped, mut missing, mut checks) =
+        (Vec::new(), Vec::new(), Vec::new(), layr_cache::InstallChecks::default());
     for (cname, decl) in rcfg.caches.iter().filter(|(c, _)| name.as_ref().is_none_or(|n| n == *c)) {
         let dir = CacheManager::declared_dir(&repo, &root, scope.as_deref(), cname, decl)?;
         if !dir.try_exists()? {
+            missing.push(serde_json::json!({ "cache": cname, "path": decl.path }));
             continue;
         }
-        saved += 1;
         let platform = layr_cache::PlatformKey::for_workspace(&decl.adapter, &root);
         let (entry, skip, can_image) = if erofs_only {
             let daemon_lease_ok = external
@@ -543,6 +543,7 @@ pub fn cmd_cache_save(
                     .as_ref()
                     .and_then(|m| m.commit())
                     .map(str::to_owned),
+                detail: Some("image publication requires a clean build without pending input obligations".into()),
             });
             (None, sk, ok)
         } else {
@@ -556,7 +557,10 @@ pub fn cmd_cache_save(
         };
         if let Some(skip) = skip {
             if !ctx.json {
-                println!("Skipped cache '{cname}': {}", skip.reason);
+                match &skip.detail {
+                    Some(d) => println!("Skipped cache '{cname}': {} ({d})", skip.reason),
+                    None => println!("Skipped cache '{cname}': {}", skip.reason),
+                }
             }
             skipped.push(skip);
             continue;
@@ -612,15 +616,22 @@ pub fn cmd_cache_save(
             "image": image, "image_skipped": refused.then_some(layr_cache::SkipReason::Image), "eviction": eviction,
         }));
     }
-    ctx.emit_or(&serde_json::json!({ "saved": results, "skipped": skipped }), || {
-        if saved == 0 {
-            if rcfg.caches.is_empty() {
-                println!("No [caches.*] entries declared in layr.toml (.layrattributes `regenerable` only excludes paths from snapshots).\nAdd e.g.:\n  [caches.cargo]\n  path = \"target\"\n  adapter = \"cargo\"");
-            } else {
-                println!("Declared cache directories do not exist on disk in '{}'.", root.display());
-            }
+    ctx.emit_or(&serde_json::json!({ "saved": results, "skipped": skipped, "missing": missing }), || {
+        if rcfg.caches.is_empty() {
+            println!("No [caches.*] entries declared in layr.toml (.layrattributes `regenerable` only excludes paths from snapshots).\nAdd e.g.:\n  [caches.cargo]\n  path = \"target\"\n  adapter = \"cargo\"");
+        } else if !missing.is_empty() {
+            let names: Vec<String> = missing
+                .iter()
+                .filter_map(|m| Some(format!("{} ({})", m["cache"].as_str()?, m["path"].as_str()?)))
+                .collect();
+            println!(
+                "Declared cache directories do not exist on disk in '{}': {}.",
+                root.display(),
+                names.join(", ")
+            );
         }
-    })
+    })?;
+    Ok(if results.is_empty() { 1 } else { 0 })
 }
 
 fn print_save_eviction(ev: &layr_cache::SaveEviction) {
@@ -755,6 +766,7 @@ pub(crate) fn warm_line_mode(
         &mut std::collections::HashMap<String, (layr_objects::fsutil::FileStatKey, layr_objects::fsutil::FileStatKey, u32)>,
     >,
 ) -> Result<CacheOutcomes> {
+    let cache_existed = !explicit && repo.project_dir.join("caches").join(&line.name).symlink_metadata().is_ok();
     let root = Path::new(&line.path);
     let config = repo.load_effective_config(Some(root))?;
     let mut outcomes = BTreeMap::new();
@@ -831,6 +843,9 @@ pub(crate) fn warm_line_mode(
         }
     }
     batch.finish(root, &mut [])?;
+    if !explicit && !cache_existed {
+        repo.mark_line_cache_owner(line);
+    }
     if let Some(out) = lowered_out {
         out.extend(batch.lowered_stats);
     }

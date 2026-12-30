@@ -408,6 +408,8 @@ pub struct SkippedSave {
     pub requested_commit: String,
     pub origin_commit: Option<String>,
     pub reason: SkipReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

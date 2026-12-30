@@ -271,7 +271,13 @@ fn cache_save_distinguishes_undeclared_caches_from_missing_dirs() -> anyhow::Res
     fs::write(main.join(".layrattributes"), "target/** regenerable\n")?;
     fs::create_dir_all(main.join("target"))?;
     run(&["snap", "-m", "init"]);
-    let empty_out = run(&["cache", "save"]);
+    let run_fail = |args: &[&str]| {
+        let out =
+            Command::new(crate::support::layr_bin()).current_dir(&main).arg("--home").arg(&home).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "expected exit 1 for {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let empty_out = run_fail(&["cache", "save"]);
     assert!(empty_out.contains("[caches.cargo]"), "{empty_out}");
     assert!(empty_out.contains("path = \"target\""), "{empty_out}");
     assert!(empty_out.contains("adapter = \"cargo\""), "{empty_out}");
@@ -281,9 +287,12 @@ fn cache_save_distinguishes_undeclared_caches_from_missing_dirs() -> anyhow::Res
     fs::remove_dir_all(main.join("target"))?;
     fs::write(main.join("layr.toml"), "[caches.cargo]\npath = \"target\"\nadapter = \"cargo\"\n")?;
     run(&["snap", "-m", "declare cache"]);
-    let missing_out = run(&["cache", "save"]);
+    let missing_out = run_fail(&["cache", "save"]);
     assert!(missing_out.contains("do not exist on disk"), "{missing_out}");
     assert!(!missing_out.contains("[caches.cargo]"), "{missing_out}");
+    let missing_json: serde_json::Value = serde_json::from_str(&run_fail(&["cache", "save", "--json"]))?;
+    assert_eq!(missing_json["saved"], serde_json::json!([]));
+    assert_eq!(missing_json["missing"], serde_json::json!([{ "cache": "cargo", "path": "target" }]));
     let unknown = Command::new(crate::support::layr_bin())
         .current_dir(&main)
         .arg("--home")

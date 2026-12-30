@@ -96,6 +96,15 @@ impl CacheAdapter for CargoAdapter {
         &["CACHEDIR.TAG", ".rustc_info.json", ".cargo-lock"]
     }
 
+    fn skip_dir(&self, dir: &Path) -> bool {
+        dir.file_name().is_some_and(|n| n == "incremental")
+            && dir.parent().is_some_and(|p| {
+                fs::symlink_metadata(p.join(".fingerprint")).is_ok_and(|m| m.is_dir())
+                    || fs::symlink_metadata(p.join(".cargo-lock")).is_ok_and(|m| m.is_file())
+            })
+            && !is_cargo_profile_dir(dir)
+    }
+
     fn input_floor(
         &self,
         cache_dir: &Path,

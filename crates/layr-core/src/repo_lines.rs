@@ -1243,6 +1243,21 @@ impl Repo {
         self.check_line_git_head_synced(line).map_err(|e| anyhow!("{e}; or pass --force"))
     }
 
+    fn open_readonly_native_scan(
+        home: &Path,
+        project: &str,
+    ) -> Result<(PathBuf, PathBuf, rusqlite::Connection, layr_objects::ObjectPool)> {
+        let home = Self::abs_home_path(home)?;
+        let (project_dir, probe) = Self::open_project_db_readonly(&home, project)?;
+        let version: i32 = probe.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version > crate::db::CURRENT_SCHEMA_VERSION {
+            bail!("newer schema version {version}, upgrade Layr first");
+        }
+        Self::require_common_git_dir(&project_dir, project)?;
+        let pool = layr_objects::ObjectPool::open_readonly(home.join("objects"));
+        Ok((home, project_dir, probe, pool))
+    }
+
     /// Strictly read-only list of native-only Git refs across active and archived lines
     /// without creating locks, repairing alternates, or running schema migrations.
     pub fn list_native_only_refs_readonly(
@@ -1250,15 +1265,8 @@ impl Repo {
         project: &str,
         line_name: Option<&str>,
     ) -> Result<Vec<NativeOnlyRef>> {
-        let home = Self::abs_home_path(home.as_ref())?;
-        let (project_dir, mut probe) = Self::open_project_db_readonly(&home, project)?;
+        let (home, project_dir, mut probe, pool) = Self::open_readonly_native_scan(home.as_ref(), project)?;
         let db = probe.transaction()?;
-        let version: i32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version > crate::db::CURRENT_SCHEMA_VERSION {
-            bail!("newer schema version {version}, upgrade Layr first");
-        }
-        let pool = layr_objects::ObjectPool::open_readonly(home.join("objects"));
-        Self::require_common_git_dir(&project_dir, project)?;
         let (active, archived) = Self::load_lines_for_native_scan(&home, &project_dir, &db)?;
         let mut out = Vec::new();
         let mut seen_shared = HashSet::new();
@@ -1294,15 +1302,8 @@ impl Repo {
         line_name: &str,
         selected: &[String],
     ) -> Result<NativeRefImportReport> {
-        let home = Self::abs_home_path(home.as_ref())?;
-        let (project_dir, mut probe) = Self::open_project_db_readonly(&home, project)?;
+        let (home, project_dir, mut probe, pool) = Self::open_readonly_native_scan(home.as_ref(), project)?;
         let db = probe.transaction()?;
-        let version: i32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version > crate::db::CURRENT_SCHEMA_VERSION {
-            bail!("newer schema version {version}, upgrade Layr first");
-        }
-        let pool = layr_objects::ObjectPool::open_readonly(home.join("objects"));
-        Self::require_common_git_dir(&project_dir, project)?;
         let (active, _) = Self::load_lines_for_native_scan(&home, &project_dir, &db)?;
         let active_names: HashSet<String> = active.iter().map(|l| l.name.clone()).collect();
         let line = active.into_iter().find(|l| l.name == line_name).ok_or_else(|| anyhow!("line '{line_name}' not found"))?;

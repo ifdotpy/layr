@@ -690,7 +690,7 @@ fn run_local(
                 commit_oid,
                 &run_root,
                 &mut batch,
-                |batch| CacheManager::restore_for_batch(repo, &ephemeral_line, &name, &decl, staged, batch),
+                |batch| CacheManager::restore_for_batch_with_platform(repo, &ephemeral_line, &name, &decl, None, staged, batch),
             )?;
             batch.include(&decl, &mut report)?;
             warn_restore(&report);

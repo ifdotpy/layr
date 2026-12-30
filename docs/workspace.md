@@ -75,6 +75,12 @@ Implementation of the Layr v2 architecture ([`docs/adr/0001`–`0009`](adr/READM
   builds, cold starts and missing declarations. A copied build must pass the
   relocation adapter before use. On filesystems without reflinks, isolation
   requires copying the build files, even when no caches are selected for restore.
+- Live LayrFS lines (Linux FUSE3 and macOS FSKit) intentionally do not implement
+  POSIX hard links (`link(2)` returns `EPERM`). Declare `node_modules` as a managed
+  cache in `layr.toml` (e.g. `adapter = "pnpm"`) so it lives on the native filesystem
+  where hard links work and `layr fork` materializes it via reflink without copying.
+  For one-off copies into a live line, use `cp -a --no-preserve=links` (which keeps
+  modes and timestamps without calling `link(2)`).
 - A failed local `run --freeze-on-fail --json` returns the executed workspace's
   `state_id`. Inspect it with `debug restore <state_id> --out <directory>`.
   The snapshot includes recent outputs in managed caches, selected by file

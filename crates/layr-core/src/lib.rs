@@ -45,6 +45,13 @@ pub use repo_gc::{
 pub use repo_lines::{NativeOnlyRef, NativeRefImportReport, shell_quote_arg};
 pub use revset::{RevsetContext, eval_revset};
 
+/// True when `path` is equal to or inside `root`, resolving symlinks when possible.
+pub fn path_is_within(path: &std::path::Path, root: &std::path::Path) -> bool {
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canon_path == canon_root || canon_path.starts_with(&canon_root)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

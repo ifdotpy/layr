@@ -411,5 +411,91 @@ fn stress_remediation_cli_contracts() {
     let st_out = layr_ok(&home, Some(&main_dir), &["daemon", "status"]);
     assert!(st_out.contains("NOT RUNNING"), "stale peer pid must print NOT RUNNING: {st_out}");
 
+    // 8. CLI flag ergonomics: `fork -l`, `close -l` (and conflict rejection), `land --into main`,
+    //    plus `LAYR_LINE` never silently selects a line for `close` or `fork`.
+    layr_ok(&home, Some(&main_dir), &["fork", "-l", "via-flag", "--from", "main"]);
+    let flag_dir = home.join("projects/app/lines/via-flag");
+    assert!(flag_dir.is_dir());
+    fs::write(flag_dir.join("f.txt"), "flag-edit\n").unwrap();
+    layr_ok(&home, Some(&flag_dir), &["snap", "-m", "flag commit"]);
+    layr_ok(&home, Some(&flag_dir), &["land", "--into", "main"]);
+    assert!(
+        !run_layr(&home, Some(&main_dir), &["close", "via-flag", "-l", "other"]).status.success(),
+        "conflicting positional and -l on close must fail"
+    );
+    let env_close = Command::new(crate::support::layr_bin())
+        .current_dir(&main_dir)
+        .env("LAYR_HOME", &home)
+        .env("LAYR_LINE", "via-flag")
+        .arg("close")
+        .output()
+        .unwrap();
+    assert!(!env_close.status.success(), "LAYR_LINE must not close a line implicitly");
+
+    // 9. `close` refuses when caller cwd is inside the line (root, subdir, symlink, `-C`, `--force`);
+    //    `land --close` from inside succeeds and prints a `cd` hint.
+    let sub = flag_dir.join("nested");
+    fs::create_dir_all(&sub).unwrap();
+    let sym = home.join("sym-via-flag");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&flag_dir, &sym).unwrap();
+    for (dir, args) in [
+        (&flag_dir, &["close", "via-flag"][..]),
+        (&sub, &["close", "via-flag", "--force"][..]),
+        (&flag_dir, &["-C", main_dir.to_str().unwrap(), "close", "via-flag"][..]),
+        #[cfg(unix)]
+        (&sym, &["close", "-l", "via-flag"][..]),
+    ] {
+        let out = run_layr(&home, Some(dir), args);
+        assert!(!out.status.success(), "close from inside cwd must refuse: {args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("cd '") && err.contains("layr close via-flag"), "missing cd hint: {err}");
+        assert!(flag_dir.is_dir(), "refused close must leave line intact");
+    }
+    layr_ok(&home, Some(&main_dir), &["close", "-l", "via-flag", "--force"]);
+    assert!(!flag_dir.exists());
+
+    layr_ok(&home, Some(&main_dir), &["fork", "land-inside", "--from", "main"]);
+    let li_dir = home.join("projects/app/lines/land-inside");
+    fs::write(li_dir.join("li.txt"), "ok\n").unwrap();
+    layr_ok(&home, Some(&li_dir), &["snap", "-m", "li"]);
+    let land_close = run_layr(&home, Some(&li_dir), &["land", "--into", "main", "--close"]);
+    assert!(land_close.status.success(), "land --close from inside must succeed: {land_close:?}");
+    assert!(
+        String::from_utf8_lossy(&land_close.stderr).contains("previous directory no longer exists; run `cd '"),
+        "expected orphaned-cwd note: {}",
+        String::from_utf8_lossy(&land_close.stderr)
+    );
+
+    // 10. `new --from-git` reports ignored `target/` in `skipped_gitignored` and mounts declared caches on `main`.
+    let src_git = tmp_dir("from-git-target-cache");
+    fs::create_dir_all(src_git.join("target/debug")).unwrap();
+    fs::write(src_git.join(".gitignore"), "/target/\n").unwrap();
+    fs::write(src_git.join("layr.toml"), "[caches.target]\npath = \"target\"\nadapter = \"none\"\n").unwrap();
+    fs::write(src_git.join("target/debug/bin"), "local-build").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "t@layr.local"],
+        &["config", "user.name", "T"],
+        &["add", ".gitignore", "layr.toml"],
+        &["commit", "-qm", "init"],
+    ] {
+        assert!(Command::new("git").arg("-C").arg(&src_git).args(args).status().unwrap().success());
+    }
+    let imp: serde_json::Value =
+        serde_json::from_str(&layr_ok(&home, None, &["new", "imported", "--from-git", src_git.to_str().unwrap(), "--json"]))
+            .unwrap();
+    assert!(
+        imp["skipped_gitignored"].as_array().unwrap().iter().any(|v| v == "target/"),
+        "target/ must appear in skipped_gitignored: {imp}"
+    );
+    assert!(imp["caches"]["target"].is_string(), "declared cache must be warmed on main: {imp}");
+    let imp_main = std::path::PathBuf::from(imp["path"].as_str().unwrap());
+    assert!(
+        fs::symlink_metadata(imp_main.join("target")).unwrap().file_type().is_symlink(),
+        "main line must mount managed target symlink on --from-git"
+    );
+    let _ = fs::remove_dir_all(&src_git);
+
     let _ = fs::remove_dir_all(&home);
 }
