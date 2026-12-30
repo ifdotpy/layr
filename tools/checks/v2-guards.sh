@@ -23,8 +23,8 @@ def parse_ids(path):
         ids.append(m.group(1).strip("'\"") if m else None)
     return ids
 
-def has_nonempty_invalid(path):
-    lines = path.read_text().splitlines()
+def doc_has_nonempty_invalid(doc):
+    lines = doc.splitlines()
     for i, line in enumerate(lines):
         if re.match(r"^invalid:\s*$", line):
             for nxt in lines[i + 1:]:
@@ -43,12 +43,16 @@ for p in yaml_files("tools/ast-grep"):
         sys.exit(f"ast-grep rule document missing top-level id: {p}")
     rule_ids.update(rids)
 for p in yaml_files("tools/ast-grep-tests"):
-    tids = parse_ids(p)
-    if not tids or any(t is None for t in tids):
-        sys.exit(f"ast-grep test document missing top-level id: {p}")
-    test_ids.update(tids)
-    if not has_nonempty_invalid(p):
-        bad_tests.append(str(p))
+    docs = [d for d in re.split(r"(?m)^---\s*$", p.read_text()) if d.strip()]
+    if not docs:
+        sys.exit(f"ast-grep test file empty: {p}")
+    for doc in docs:
+        m = re.search(r"(?m)^id:\s*([^\s#]+)", doc)
+        if not m:
+            sys.exit(f"ast-grep test document missing top-level id: {p}")
+        test_ids.add(m.group(1).strip("'\""))
+        if not doc_has_nonempty_invalid(doc):
+            bad_tests.append(str(p))
 if rule_ids != test_ids:
     sys.exit(f"ast-grep 1:1 rule/test id mismatch: missing_tests={sorted(rule_ids - test_ids)}, orphan_tests={sorted(test_ids - rule_ids)}")
 if bad_tests:

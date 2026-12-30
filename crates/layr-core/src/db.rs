@@ -475,20 +475,12 @@ impl ProjectDb {
     pub(crate) fn inspect_project(path: &Path, recover: bool) -> std::result::Result<Connection, Option<bool>> {
         use std::io::Read;
         match std::fs::metadata(path) {
+            Ok(m) if m.is_file() && m.len() < 16 => return Err(Some(false)),
             Ok(m) if m.is_file() => {}
             Ok(_) => return Err(Some(false)),
             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Err(Some(false)),
             Err(_) => return Err(None),
         }
-        let Ok(mut f) = std::fs::File::open(path) else { return Err(None); };
-        let mut hdr = [0u8; 16];
-        match f.read_exact(&mut hdr) {
-            Ok(()) if &hdr == b"SQLite format 3\0" => {}
-            Ok(()) => return Err(Some(false)),
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(Some(false)),
-            Err(_) => return Err(None),
-        }
-        drop(f);
         let inspect = |conn: &Connection| {
             conn.busy_timeout(BUSY_TIMEOUT)?;
             conn.query_row(
@@ -500,6 +492,8 @@ impl ProjectDb {
                 |r| r.get::<_, i64>(0),
             )
         };
+        // Open through SQLite directly without a raw `fs::File::open` on valid databases so we
+        // never release process-wide POSIX `fcntl` locks held by another SQLite connection.
         let mut conn = Self::probe_connection(path, false, recover).ok_or(None)?;
         let mut columns = inspect(&conn);
         // An exclusive writer can checkpoint and remove -shm while this
@@ -512,6 +506,18 @@ impl ProjectDb {
         match columns {
             Ok(12) => Ok(conn),
             Ok(_) => Err(Some(false)),
+            Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::NotADatabase) => {
+                // Distinguish plain non-SQLite files (`Some(false)`) from a corrupted SQLite header (`None`).
+                drop(conn);
+                let Ok(mut f) = std::fs::File::open(path) else { return Err(None); };
+                let mut hdr = [0u8; 16];
+                match f.read_exact(&mut hdr) {
+                    Ok(()) if &hdr == b"SQLite format 3\0" => Err(None),
+                    Ok(()) => Err(Some(false)),
+                    Err(ioe) if ioe.kind() == std::io::ErrorKind::UnexpectedEof => Err(Some(false)),
+                    Err(_) => Err(None),
+                }
+            }
             Err(_) => Err(None),
         }
     }

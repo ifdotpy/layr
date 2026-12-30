@@ -67,20 +67,24 @@ impl Repo {
             }
             return "retired per-line .git mirrors (run `layr sys migrate-git --apply` with layr v2.23.x first)";
         }
+        let is_file = |p: PathBuf| p.symlink_metadata().is_ok_and(|m| m.is_file());
+        for e in fs::read_dir(pdir.join("common.git/worktrees")).ok().into_iter().flatten().flatten() {
+            let reg = e.path();
+            if reg.symlink_metadata().is_ok_and(|m| m.is_dir()) && (!is_file(reg.join("HEAD")) || !is_file(reg.join("gitdir"))) {
+                return "incomplete common.git worktree registration (missing registration dir or HEAD)";
+            }
+        }
         for e in fs::read_dir(pdir.join("lines")).ok().into_iter().flatten().flatten() {
             let dot_git = e.path().join(".git");
-            if let Ok(m) = dot_git.symlink_metadata() {
-                if m.is_dir() {
-                    return "mixed common.git + standalone per-line .git dir (run `layr sys migrate-git --apply` with layr v2.23.x)";
-                }
-                if m.is_file() {
-                    let target = fs::read_to_string(&dot_git).ok()
-                        .and_then(|s| s.lines().next()?.strip_prefix("gitdir:").map(|t| t.trim().to_string()))
-                        .map(|t| { let tp = PathBuf::from(t); if tp.is_absolute() { tp } else { e.path().join(tp) } });
-                    if !target.is_some_and(|t| t.symlink_metadata().is_ok_and(|tm| tm.is_dir()) && t.join("HEAD").symlink_metadata().is_ok_and(|hm| hm.is_file())) {
-                        return "incomplete common.git worktree registration (missing registration dir or HEAD)";
-                    }
-                }
+            let Ok(m) = dot_git.symlink_metadata() else { continue; };
+            if m.is_dir() { return "mixed common.git + standalone per-line .git dir (run `layr sys migrate-git --apply` with layr v2.23.x)"; }
+            let raw = if m.is_file() {
+                fs::read_to_string(&dot_git).ok().and_then(|s| s.lines().next()?.strip_prefix("gitdir:").map(|t| PathBuf::from(t.trim())))
+            } else if m.file_type().is_symlink() { fs::read_link(&dot_git).ok() } else { None };
+            if let Some(tp) = raw.map(|tp| if tp.is_absolute() { tp } else { e.path().join(tp) })
+                && !(tp.symlink_metadata().is_ok_and(|tm| tm.is_dir()) && is_file(tp.join("HEAD")))
+            {
+                return "incomplete common.git worktree registration (missing registration dir or HEAD)";
             }
         }
         "shared common.git"

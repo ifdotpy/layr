@@ -263,7 +263,11 @@ impl Repo {
                     bail!("refusing to attach inside Layr storage directory '{}'", canon_proj.display());
                 }
                 let db_path = proj_dir.join("meta.sqlite");
-                if db_path.symlink_metadata().is_err() { continue; }
+                match db_path.symlink_metadata() {
+                    Ok(_) => {}
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => continue,
+                    Err(e) => return Err(e).with_context(|| format!("inspect project '{proj}' ({}) to verify non-overlapping workspace path", db_path.display())),
+                }
                 let conn = ProjectDb::open_ro_wal_aware(&db_path)
                     .with_context(|| format!("cannot inspect project '{proj}' ({}) to verify non-overlapping workspace path", db_path.display()))?;
                 let rows: Vec<(String, String, Option<String>, bool)> = conn

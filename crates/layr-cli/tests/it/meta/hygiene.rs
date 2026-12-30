@@ -519,12 +519,12 @@ fn costs_hierarchy_has_one_strict_contract_per_leaf_and_no_orphans() {
         let mut declared = BTreeSet::new();
         for item in &mod_ast.items {
             match item {
-                Item::Mod(m) if m.content.is_none() && m.attrs.is_empty() => {
+                Item::Mod(m) if m.content.is_none() && m.attrs.is_empty() && matches!(m.vis, syn::Visibility::Inherited) => {
                     let s = m.ident.to_string();
                     declared.insert(s.strip_prefix("r#").unwrap_or(&s).to_string());
                 }
                 _ => {
-                    errors.push(format!("{}: costs/**/mod.rs may contain ONLY plain `mod <name>;` declarations", mod_rs.display()));
+                    errors.push(format!("{}: costs/**/mod.rs may contain ONLY plain private `mod <name>;` declarations", mod_rs.display()));
                 }
             }
         }
@@ -554,7 +554,16 @@ fn costs_hierarchy_has_one_strict_contract_per_leaf_and_no_orphans() {
                 if !parsed.attrs.is_empty() {
                     errors.push(format!("{}: file-level attributes forbidden in costs/", path.display()));
                 }
+                fn has_use_rename(tree: &syn::UseTree) -> bool {
+                    match tree {
+                        syn::UseTree::Rename(_) => true,
+                        syn::UseTree::Path(p) => has_use_rename(&p.tree),
+                        syn::UseTree::Group(g) => g.items.iter().any(has_use_rename),
+                        _ => false,
+                    }
+                }
                 fn use_tree_allowed(tree: &syn::UseTree) -> bool {
+                    if has_use_rename(tree) { return false; }
                     match tree {
                         syn::UseTree::Path(p) if p.ident == "layr_testkit" => true,
                         syn::UseTree::Path(p) if p.ident == "crate" => matches!(&*p.tree, syn::UseTree::Path(s) if s.ident == "support"),

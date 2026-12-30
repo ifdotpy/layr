@@ -95,6 +95,9 @@ impl CacheAdapter for NodeAdapter {
                 Ok(Some(target.is_relative()))
             })
             .collect::<Result<Vec<_>>>()?;
+        let canon_root = fs::canonicalize(&ctx.new_root).unwrap_or_else(|_| ctx.new_root.clone());
+        let canon_cache = fs::canonicalize(&ctx.cache_dir).unwrap_or_else(|_| ctx.cache_dir.clone());
+        let canon_scope = ctx.cache_dir.parent().and_then(Path::parent).and_then(|p| fs::canonicalize(p).ok());
         symlinks.par_iter().zip(&rewrites).try_for_each(|(link, rewrite)| -> Result<()> {
             let target = fs::read_link(link)?;
             // Paths inside the destination cache are checked in `cache_dir`, which may not be
@@ -103,7 +106,7 @@ impl CacheAdapter for NodeAdapter {
                 Ok(rest) if target.is_absolute() => ctx.cache_dir.join(rest),
                 _ => link.parent().unwrap_or(&ctx.cache_dir).join(&target),
             };
-            if !resolved.exists() {
+            let Ok(canon) = fs::canonicalize(&resolved) else {
                 let relative = rewrite.unwrap_or(target.is_relative());
                 bail!(
                     "broken {}link {} -> {}",
@@ -111,6 +114,11 @@ impl CacheAdapter for NodeAdapter {
                     Path::new(&ctx.cache_rel_path).join(link.strip_prefix(&ctx.cache_dir).unwrap_or(link)).display(),
                     resolved.display()
                 );
+            };
+            let in_scope = resolved.starts_with(&ctx.new_root)
+                && canon_scope.as_deref().is_some_and(|s| canon.starts_with(s));
+            if !canon.starts_with(&canon_root) && !canon.starts_with(&canon_cache) && !in_scope {
+                bail!("relocated link {} escapes workspace via {}", link.display(), canon.display());
             }
             Ok(())
         })?;

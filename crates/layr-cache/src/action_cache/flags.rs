@@ -124,10 +124,10 @@ const DENY_ALLOW_NORM_PREFIXES: &[&str] = &[
     "fsanitize-system-ignorelist", "fxray-always-instrument", "fxray-never-instrument",
     "fxray-attr-list", "print-", "Wa,", "Wl,", "Wp,", "Xclang", "mllvm",
 ];
-const DENY_ALLOW_RAW_PREFIXES: &[&str] = &["-o", "-M", "-x", "-B", "-I", "-L", "--output"];
+const DENY_ALLOW_RAW_PREFIXES: &[&str] = &["-o", "-M", "-x", "-B", "-I", "-L"];
 const DENY_ALLOW_NORM_EXACT: &[&str] = &[
-    "c", "E", "S", "P", "H", "dM", "dD", "dN", "dI", "dU", "o", "M", "MM", "MD", "MMD", "MF",
-    "MT", "MQ", "MJ", "x", "B", "I", "L", "march=native", "mtune=native", "mcpu=native",
+    "c", "E", "S", "P", "H", "dM", "dD", "dN", "dI", "dU",
+    "march=native", "mtune=native", "mcpu=native",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,11 +160,16 @@ pub(super) fn mllvm(arg: &str) -> bool { matches(MLLVM, arg) }
 pub(super) fn xclang(arg: &str) -> bool { matches(XCLANG, arg) }
 
 /// Check whether `arg` is explicitly listed in `[action_cache] allow_flags` and safe to admit.
+/// Rejects all `--` long options so GCC's unambiguous `--<prefix>` abbreviations (e.g. `--cov`,
+/// `--sav`, `--write-dependencies`, `--specs`, `--config`) can never bypass the hazard deny-list.
 pub(super) fn check_user_allowed(arg: &str, allow_flags: &[String]) -> AllowVerdict {
     if !allow_flags.iter().any(|f| f == arg) {
         return AllowVerdict::NotListed;
     }
-    let norm = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')).unwrap_or("");
+    if arg.starts_with("--") {
+        return AllowVerdict::DeniedHazard;
+    }
+    let norm = arg.strip_prefix('-').unwrap_or("");
     if !norm.is_empty()
         && !arg.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
         && !DENY_ALLOW_NORM_EXACT.contains(&norm)
