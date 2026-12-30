@@ -396,6 +396,21 @@ fn run_impl(
     let commit_oid = repo
         .resolve_single_rev(spec.line_context.as_deref(), "main", &spec.rev)?
         .ok_or_else(|| anyhow!("cannot resolve revision '{}'", spec.rev))?;
+    let rev_trimmed = spec.rev.trim();
+    let line_name =
+        if matches!(rev_trimmed, "@" | "HEAD" | "head") { spec.line_context.as_deref().unwrap_or("main") } else { rev_trimmed };
+    if let Some(line) = repo.get_line(line_name)? {
+        let branch = line.attached_ref.unwrap_or_else(|| format!("refs/heads/{line_name}"));
+        if let Some(tip) = repo.get_ref("main", &branch)?
+            && tip.target_oid != commit_oid
+            && repo.is_ancestor(&commit_oid, &tip.target_oid)?
+        {
+            cache_warning(
+                spec.job.as_deref(),
+                format!("line '{line_name}' is behind {branch}; pass {branch} to run the newer commit"),
+            );
+        }
+    }
 
     if spec.preview.is_some() {
         if spec.work || spec.keep_workspace || spec.check_name.is_none() || !spec.command.is_empty() || host.is_some() {
@@ -1911,6 +1926,55 @@ mod tests {
         )
         .unwrap();
         assert_eq!(env_run.stdout, format!("{}||", repo.home.display()));
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn stale_line_run_warns_for_named_and_head_revs_only() {
+        let home = std::env::temp_dir().join(format!("layr-run-stale-{}", uuid::Uuid::now_v7().simple()));
+        let repo = Repo::init(&home, "demo").unwrap();
+        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+
+        fs::write(main_dir.join("v.txt"), "one\n").unwrap();
+        let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
+        let side = repo.line_new("side", Some(&c1), None).unwrap();
+        fs::write(PathBuf::from(&side.path).join("v.txt"), "two\n").unwrap();
+        let c2 = repo.commit("side", CommitOptions { message: "c2".into(), ..Default::default() }).unwrap()[0].oid.clone();
+        repo.set_ref("main", "refs/heads/main", &c2, false).unwrap();
+
+        let run_with = |rev: &str, line_ctx: Option<&str>, expected: &str| {
+            let job = Arc::new(Job::new(&repo, None).unwrap());
+            let res = run_workspace(
+                &repo,
+                RunSpec {
+                    job: Some(job.clone()),
+                    rev: rev.into(),
+                    line_context: line_ctx.map(str::to_owned),
+                    command: vec!["sh".into(), "-c".into(), format!("test \"$(cat v.txt)\" = {expected}")],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let warnings = job.cache_warnings.lock().unwrap().clone();
+            (res, warnings)
+        };
+
+        let (r_name, w_name) = run_with("main", None, "one");
+        assert_eq!((r_name.exit_code, r_name.commit_oid.as_str()), (0, c1.as_str()));
+        assert!(w_name.iter().any(|w| w.contains("line 'main' is behind refs/heads/main")), "{w_name:?}");
+
+        let (r_at, w_at) = run_with("@", Some("main"), "one");
+        assert_eq!((r_at.exit_code, r_at.commit_oid.as_str()), (0, c1.as_str()));
+        assert!(w_at.iter().any(|w| w.contains("line 'main' is behind refs/heads/main")), "{w_at:?}");
+
+        let (r_ref, w_ref) = run_with("refs/heads/main", None, "two");
+        assert_eq!((r_ref.exit_code, r_ref.commit_oid.as_str()), (0, c2.as_str()));
+        assert!(w_ref.is_empty(), "{w_ref:?}");
+
+        let (r_oid, w_oid) = run_with(&c1, None, "one");
+        assert_eq!((r_oid.exit_code, r_oid.commit_oid.as_str()), (0, c1.as_str()));
+        assert!(w_oid.is_empty(), "{w_oid:?}");
 
         let _ = fs::remove_dir_all(&home);
     }
