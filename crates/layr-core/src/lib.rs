@@ -4326,8 +4326,8 @@ url = "git://example.com/repo.git"
                     let src = format!("w{i}");
                     b.wait();
                     for _ in 0..16 {
-                        let prep = r.prepare_merge_candidate("integ", &src).unwrap();
-                        match r.finish_prepared_merge(prep) {
+                        let res = r.prepare_merge_candidate("integ", &src).and_then(|prep| r.finish_prepared_merge(prep));
+                        match res {
                             Ok(_) => return Ok(()),
                             Err(e) if e.is::<crate::repo::MergeTargetChanged>() => continue,
                             Err(e) => return Err(format!("{e:#}")),

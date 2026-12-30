@@ -8,11 +8,45 @@ echo "==> 1. ast-grep rules & rule unit tests"
 ast-grep scan crates/
 ast-grep test --skip-snapshot-tests
 python3 - <<'PYTHON'
-import pathlib, sys
-rules = {p.stem for p in pathlib.Path("tools/ast-grep").glob("*.yml")}
-tests = {p.stem.removesuffix("-test") for p in pathlib.Path("tools/ast-grep-tests").glob("*-test.yml")}
-if rules != tests:
-    sys.exit(f"ast-grep 1:1 rule/test mismatch: missing_tests={sorted(rules - tests)}, orphan_tests={sorted(tests - rules)}")
+import pathlib, re, sys
+
+def yaml_files(root):
+    return sorted(p for p in pathlib.Path(root).rglob("*") if p.is_file() and p.suffix in {".yml", ".yaml"})
+
+def parse_id(path):
+    m = re.search(r"(?m)^id:\s*([^\s#]+)", path.read_text())
+    return m.group(1).strip("'\"") if m else None
+
+def has_nonempty_invalid(path):
+    lines = path.read_text().splitlines()
+    for i, line in enumerate(lines):
+        if re.match(r"^invalid:\s*$", line):
+            for nxt in lines[i + 1:]:
+                if not nxt.strip() or nxt.lstrip().startswith("#"):
+                    continue
+                return nxt.startswith((" ", "\t", "-")) and nxt.lstrip().startswith("-")
+            return False
+        if re.match(r"^invalid:\s*\[.+\]", line):
+            return True
+    return False
+
+rule_ids, test_ids, bad_tests = set(), set(), []
+for p in yaml_files("tools/ast-grep"):
+    rid = parse_id(p)
+    if not rid:
+        sys.exit(f"ast-grep rule missing top-level id: {p}")
+    rule_ids.add(rid)
+for p in yaml_files("tools/ast-grep-tests"):
+    tid = parse_id(p)
+    if not tid:
+        sys.exit(f"ast-grep test missing top-level id: {p}")
+    test_ids.add(tid)
+    if not has_nonempty_invalid(p):
+        bad_tests.append(str(p))
+if rule_ids != test_ids:
+    sys.exit(f"ast-grep 1:1 rule/test id mismatch: missing_tests={sorted(rule_ids - test_ids)}, orphan_tests={sorted(test_ids - rule_ids)}")
+if bad_tests:
+    sys.exit(f"ast-grep tests missing non-empty invalid cases: {bad_tests}")
 PYTHON
 
 echo "==> 2. cargo-deny dependency policy (deny.toml: advisories, bans, licenses, sources)"

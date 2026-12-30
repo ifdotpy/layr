@@ -1350,7 +1350,7 @@ fn clang_triple_oracle_validates_flag_tables() {
         if CROSS_OR_FORK_ONLY.contains(&name) { return true; }
         if cfg!(target_arch = "x86_64") && name == "-mcpu" { return true; }
         if cfg!(target_arch = "aarch64") && (name == "-march" || name == "-mcmodel" || name == "-mprefer-vector-width"
-            || name.starts_with("-mmmx") || name.starts_with("-msse") || name.starts_with("-mavx")
+            || name.starts_with("-mmmx") || name.starts_with("-msse") || name.starts_with("-mssse") || name.starts_with("-mavx")
             || matches!(name, "-mfma" | "-mf16c" | "-mbmi" | "-mbmi2" | "-mpopcnt" | "-maes" | "-mpclmul" | "-msha" | "-mgfni" | "-mamx-int8" | "-mamx-tile" | "-mamx-fp16"))
         {
             return true;

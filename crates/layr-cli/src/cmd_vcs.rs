@@ -815,14 +815,15 @@ pub(crate) fn execute_land(
     // Verify `--expect` BEFORE auto-committing dirty changes via `-m` on direct lands so a
     // stale expect leaves the source line untouched! (Queued changes store `expect` on the change
     // for dequeue-time verification.)
-    if !queue && let Some(ref exp_rev) = expect {
+    let resolved_expect = if !queue && let Some(ref exp_rev) = expect {
         if exp_rev.trim().is_empty() { bail!("revision is empty"); }
         let exp_oid = repo.resolve_exact_rev(Some(&merge_dest_line), "main", exp_rev)?;
         let actual = repo.get_line(&merge_dest_line)?.and_then(|l| l.layer_heads.get("main").cloned());
         if actual.as_deref() != Some(exp_oid.as_str()) {
             bail!("expected target line '{merge_dest_line}' at {exp_oid}, actual {}; source untouched", actual.as_deref().unwrap_or("<missing>"));
         }
-    }
+        Some(exp_oid)
+    } else { None };
     // Check destination HEAD drift BEFORE `-m` auto-snap so a drifted target never leaves an
     // orphaned commit on the source line.
     if !queue && !extra.preview {
@@ -891,10 +892,16 @@ pub(crate) fn execute_land(
         Some(source)
     } else { None };
 
-    let max_attempts = if expect.is_none() && !extra.preview { 8 } else { 1 };
+    let max_attempts = if resolved_expect.is_none() && !extra.preview { 8 } else { 1 };
+    let mut pinned_src_oid = repo.resolve_exact_rev(Some(&line), "main", rev_expr)?;
     let (mut final_res, mut landed_src_oid, mut rebase_union) = (None, String::new(), Vec::new());
     for attempt in 0..max_attempts {
         if let Some(ref rb_line) = rebase_source_line {
+            let cur_src = repo.get_line(rb_line)?.and_then(|l| l.layer_heads.get("main").cloned());
+            if cur_src.as_deref() != Some(pinned_src_oid.as_str()) {
+                bail!("source line '{rb_line}' changed concurrently during land retry (expected {}, actual {}); aborting without landing new commits",
+                    short_oid(&pinned_src_oid), cur_src.as_deref().map(short_oid).unwrap_or_else(|| "<none>".into()));
+            }
             let stop = stop_rebase_on_conflicts(&repo, rb_line, None)?;
             let rb = repo.rebase_with(rb_line, &merge_dest_line, stop)?;
             rebase_union = rb.union_merged.clone();
@@ -906,11 +913,16 @@ pub(crate) fn execute_land(
                 };
                 bail!("{detail}");
             }
+            pinned_src_oid = rb.commit_oid;
         }
-        let merge_src_rev = repo.resolve_exact_rev(Some(&line), "main", rev_expr)?;
-        check_source_clean(rev_expr, &merge_src_rev, extra.preview || rev.is_none())?;
+        let merge_src_rev = pinned_src_oid.clone();
+        check_source_clean(rev_expr, &merge_src_rev, extra.preview || (rev.is_none() && attempt == 0))?;
         landed_src_oid = merge_src_rev.clone();
-        let prep = repo.prepare_merge_candidate_with_expect(&merge_dest_line, &merge_src_rev, expect.as_deref())?;
+        let prep = match repo.prepare_merge_candidate_with_expect(&merge_dest_line, &merge_src_rev, resolved_expect.as_deref()) {
+            Ok(p) => p,
+            Err(e) if attempt + 1 < max_attempts && e.is::<layr_core::repo::MergeTargetChanged>() => continue,
+            Err(e) => return Err(e),
+        };
         let protection = prep.target_ref.as_deref().map(|r| repo.get_protection(r)).transpose()?.flatten();
         let allow_merge_conflicts = extra.allow_conflicts && merge_dest_line == line && protection.is_none();
         let range_conflict = if allow_merge_conflicts {

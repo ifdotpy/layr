@@ -2743,6 +2743,12 @@ impl Repo {
             && self.common_git().join(format!("refs/heads/{line_name}.lock")).try_exists()? {
             bail!("Git branch refs/heads/{line_name} is locked");
         }
+        if snapping_main && !self.vfs_offline(&line) && Path::new(&line.path).is_dir()
+            && let Ok(dg) = self.registration_path(&line) && dg.is_dir()
+            && !dg.join("HEAD").symlink_metadata().is_ok_and(|m| m.is_file())
+        {
+            bail!("line '{}' ({}) is missing .git/HEAD; restore .git/HEAD or inspect .git", line.name, line.path);
+        }
         self.write_op("commit", &format!("commit on {line_name}: {summary_msg}"), |tx| {
             for (index, raw, conflicts) in git_rows {
                 let rec = &created[index];
@@ -3044,9 +3050,24 @@ impl Repo {
         let old_heads = line.layer_heads.clone();
         let base_oid = self.merge_base(&ours_oid, &theirs_oid)?;
 
+        let check_transition_locked = |candidate_oid: &str| -> Result<()> {
+            let _ws_lock = self.lock_line_workspace(line_name)?;
+            self.repair_pending_workspace_unlocked(line_name)?;
+            let cur = self.require_line(line_name)?;
+            let cur_head = cur.layer_heads.get("main").map(String::as_str);
+            if cur_head != Some(ours_oid.as_str()) {
+                bail!(MergeTargetChanged(format!(
+                    "target line '{line_name}' changed during merge preparation: expected {ours_oid}, actual {}; target untouched",
+                    cur_head.unwrap_or("<none>")
+                )));
+            }
+            self.check_main_entries_transition_safe(&cur, Some(&ours_oid), Some(candidate_oid))
+        };
+
         if base_oid.as_deref() == Some(ours_oid.as_str()) {
-            self.check_main_entries_transition_safe(&line, Some(&ours_oid), Some(&theirs_oid))?;
             let has_conflicts = self.get_commit(&theirs_oid)?.is_some_and(|c| c.has_conflicts);
+            drop(_gc_barrier);
+            check_transition_locked(&theirs_oid)?;
             return Ok(PreparedMerge {
                 line_name: line_name.to_string(), source_rev: source_rev.to_string(), target_ref: line.attached_ref.clone(),
                 base_oid: ours_oid, base_ref_oid, expected_target_oid, old_heads, candidate_oid: theirs_oid, is_fast_forward: true,
@@ -3110,9 +3131,9 @@ impl Repo {
         let (identity_name, identity_email) = self.global_cfg.commit_identity();
         let commit = self.create_git_commit_record("main", tree_oid, vec![GitOid::from_hex(&ours_oid)?, GitOid::from_hex(&theirs_oid)?], None, &msg, &identity_name, &identity_email, None, None, !conflicted.is_empty() || inherited_conflict)?;
         self.set_commit_conflict_paths(&commit.oid, &conflicted)?;
-        self.check_main_entries_transition_safe(&line, Some(&ours_oid), Some(&commit.oid))?;
-
         let pin = self.pin_run_roots("tree", &(&commit.tree_id, &BTreeMap::from([(crate::MAIN_LAYER.to_string(), commit.oid.clone())])))?;
+        drop(_gc_barrier);
+        check_transition_locked(&commit.oid)?;
         Ok(PreparedMerge {
             line_name: line_name.to_string(), source_rev: source_rev.to_string(), target_ref: line.attached_ref.clone(),
             base_oid: ours_oid, base_ref_oid, expected_target_oid, old_heads, candidate_oid: commit.oid, is_fast_forward: false,

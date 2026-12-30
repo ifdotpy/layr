@@ -770,8 +770,12 @@ impl Repo {
     /// `refs/heads/<line>`), verify its native Git `HEAD` has not drifted from Layr's `main` head.
     pub fn check_rev_git_head_synced(&self, line_context: Option<&str>, rev: &str) -> Result<()> {
         let target = Self::rev_line_name(line_context, rev);
-        if let Some(lr) = self.get_line(target)? {
-            self.check_line_git_head_synced(&lr)?;
+        if self.get_line(target)?.is_some() {
+            let _ws_lock = self.lock_line_workspace(target)?;
+            self.repair_pending_workspace_unlocked(target)?;
+            if let Some(lr) = self.get_line(target)? {
+                self.check_line_git_head_synced(&lr)?;
+            }
         }
         Ok(())
     }
