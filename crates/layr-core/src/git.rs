@@ -71,11 +71,24 @@ fn git_in(git_dir: &Path) -> Command {
     cmd
 }
 
+pub fn validate_git_remote_url(url: &str) -> Result<()> {
+    if url.is_empty()
+        || url.starts_with('-')
+        || url.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || crate::git_remotes::is_git_remote_helper(url)
+    {
+        bail!("invalid Git remote URL '{url}'");
+    }
+    Ok(())
+}
+
 fn git_net_cmd(git_dir: &Path, op: layr_objects::cost::NetOp, remote_url: &str) -> Command {
     if is_network_git_url(remote_url) {
         layr_objects::cost::record_net_subprocess(op, remote_url.len() as u64, 0);
     }
-    git_in(git_dir)
+    let mut cmd = git_in(git_dir);
+    cmd.args(["-c", "protocol.ext.allow=never"]);
+    cmd
 }
 
 fn git_output_checked(cmd: &mut Command, label: &str) -> Result<Vec<u8>> {
@@ -973,6 +986,7 @@ pub fn git_ls_remote_oid(_pool: &ObjectPool, remote_url: &str, remote_ref: &str)
 }
 
 fn git_ls_remote_oid_in_bridge(git_dir: &Path, remote_url: &str, remote_ref: &str) -> Result<Option<GitOid>> {
+<<<<<<< ours
     validate_git_remote_args(remote_url, remote_ref)?;
     let stdout = git_output_checked(
         git_net_cmd(git_dir, layr_objects::cost::net_op::git::LS_REMOTE, remote_url).args([
@@ -985,6 +999,26 @@ fn git_ls_remote_oid_in_bridge(git_dir: &Path, remote_url: &str, remote_ref: &st
         &format!("git ls-remote {remote_url} {remote_ref}"),
     )?;
     for line in String::from_utf8_lossy(&stdout).lines() {
+||||||| base
+    let out = git_net_cmd(git_dir, layr_objects::cost::net_op::git::LS_REMOTE, remote_url)
+        .args(["ls-remote", "--refs", remote_url, remote_ref])
+        .output()
+        .context("spawn git ls-remote")?;
+    if !out.status.success() {
+        bail!("git ls-remote {remote_url} {remote_ref} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+=======
+    validate_git_remote_url(remote_url)?;
+    let out = git_net_cmd(git_dir, layr_objects::cost::net_op::git::LS_REMOTE, remote_url)
+        .args(["ls-remote", "--refs", "--", remote_url, remote_ref])
+        .output()
+        .context("spawn git ls-remote")?;
+    if !out.status.success() {
+        bail!("git ls-remote {remote_url} {remote_ref} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+>>>>>>> theirs
         let mut parts = line.split_whitespace();
         if let (Some(oid_hex), Some(rname)) = (parts.next(), parts.next())
             && rname == remote_ref
@@ -1062,7 +1096,7 @@ pub(crate) fn push_ref(
     fs::write(tmp.join("objects/info/alternates"), format!("{}\n", pool.git_objects_dir_for(algo).display()))?;
     write_git_ref_checked(&tmp, remote_ref, &local_oid.to_hex())?;
     let mut cmd = git_in(&tmp);
-    cmd.arg("push");
+    cmd.args(["-c", "protocol.ext.allow=never", "push"]);
     if let Some(lock) = lock {
         // Noninteractive push reads EOF. Using the empty branch lock as stdin
         // keeps the lock in Git even if Layr dies before receive-pack finishes.
@@ -1191,7 +1225,12 @@ pub fn git_fetch_public_with_have(
     remote_ref: &str,
     known_tips: &[GitOid],
 ) -> Result<(GitOid, GitImport)> {
+<<<<<<< ours
     validate_git_remote_args(remote_url, remote_ref)?;
+||||||| base
+=======
+    validate_git_remote_url(remote_url)?;
+>>>>>>> theirs
     let algo = if let Some(first) = known_tips.first() {
         first.algo()
     } else {
@@ -1223,6 +1262,7 @@ pub fn git_fetch_public_with_have(
         fs::write(tmp.join("packed-refs"), packed)?;
     }
 
+<<<<<<< ours
     git_output_checked(
         git_net_cmd(&tmp, layr_objects::cost::net_op::git::FETCH, remote_url).args([
             "fetch",
@@ -1233,6 +1273,23 @@ pub fn git_fetch_public_with_have(
         ]),
         &format!("git fetch from {remote_url}"),
     )?;
+||||||| base
+    let out = git_net_cmd(&tmp, layr_objects::cost::net_op::git::FETCH, remote_url)
+        .args(["fetch", "--no-tags", remote_url, &format!("{remote_ref}:refs/tmp/fetched")])
+        .output()
+        .context("spawn git fetch")?;
+    if !out.status.success() {
+        bail!("git fetch from {remote_url} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+=======
+    let out = git_net_cmd(&tmp, layr_objects::cost::net_op::git::FETCH, remote_url)
+        .args(["fetch", "--no-tags", "--", remote_url, &format!("{remote_ref}:refs/tmp/fetched")])
+        .output()
+        .context("spawn git fetch")?;
+    if !out.status.success() {
+        bail!("git fetch from {remote_url} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+>>>>>>> theirs
 
     let tip = rev_parse_oid(&tmp, "refs/tmp/fetched", "refs/tmp/fetched")?;
     let exclude = (!valid_tips.is_empty()).then_some("refs/layr-have/*");
@@ -1988,5 +2045,15 @@ mod fsmonitor_valid_tests {
         assert!(back_1.contains("worktreeConfig = true"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_git_remote_url_rejects_options_helpers_and_control_chars() {
+        for bad in ["", "-u", "--upload-pack=sh -c id", "ext::sh -c id", "fd::3", "https://a.test/r.git\n"] {
+            assert!(super::validate_git_remote_url(bad).is_err(), "must reject {bad:?}");
+        }
+        for ok in ["https://github.com/org/repo.git", "git@github.com:org/repo.git", "/tmp/bare.git", "ssh://[::1]/repo.git"] {
+            assert!(super::validate_git_remote_url(ok).is_ok(), "must accept {ok:?}");
+        }
     }
 }

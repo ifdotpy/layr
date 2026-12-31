@@ -33,13 +33,15 @@ pub(crate) struct GitTreeLeaf {
     pub oid: GitOid,
 }
 
+pub(crate) type GitTreeEntries = BTreeMap<String, GitTreeLeaf>;
+
 /// The same observation feeds status, path-limited commits and frozen working trees.
 #[derive(Default)]
 pub(crate) struct WorkspaceScan {
     pub changes: BTreeMap<String, Vec<FileStatus>>,
     pub dirty: Vec<String>,
     pub git: BTreeMap<String, BTreeMap<String, (GitTreeLeaf, Option<Vec<u8>>)>>,
-    pub base: BTreeMap<String, BTreeMap<String, GitTreeLeaf>>,
+    pub base: BTreeMap<String, GitTreeEntries>,
     pub private: BTreeMap<String, BTreeMap<String, FlatFile>>,
     pub stat_fence_trusted: bool,
     pub stat_stale: Vec<String>,
@@ -294,12 +296,12 @@ impl WorkspaceProbe {
 impl Repo {
     /// Read a canonical Git tree recursively into lightweight `(mode, oid, symlink)` entries
     /// WITHOUT decompressing any blob objects.
-    pub(crate) fn read_git_tree_entries(&self, tree_oid: &GitOid) -> Result<BTreeMap<String, GitTreeLeaf>> {
+    pub(crate) fn read_git_tree_entries(&self, tree_oid: &GitOid) -> Result<GitTreeEntries> {
         crate::flat_tree::cached(&self.project_dir, tree_oid, || Self::read_git_tree_entries_from_pool(&self.pool, tree_oid))
     }
 
-    pub(crate) fn read_git_tree_entries_from_pool(pool: &ObjectPool, tree_oid: &GitOid) -> Result<BTreeMap<String, GitTreeLeaf>> {
-        fn walk(pool: &ObjectPool, oid: &GitOid, prefix: &mut String, out: &mut BTreeMap<String, GitTreeLeaf>) -> Result<()> {
+    pub(crate) fn read_git_tree_entries_from_pool(pool: &ObjectPool, tree_oid: &GitOid) -> Result<GitTreeEntries> {
+        fn walk(pool: &ObjectPool, oid: &GitOid, prefix: &mut String, out: &mut GitTreeEntries) -> Result<()> {
             let (kind, raw) = pool.get_git_object(oid)?;
             if kind != GitObjKind::Tree {
                 bail!("expected git tree at {oid}, got {kind:?}");
@@ -327,7 +329,7 @@ impl Repo {
         Ok(out)
     }
 
-    pub(crate) fn read_commit_git_entries(&self, commit_oid: &str) -> Result<BTreeMap<String, GitTreeLeaf>> {
+    pub(crate) fn read_commit_git_entries(&self, commit_oid: &str) -> Result<GitTreeEntries> {
         self.read_git_tree_entries(&GitOid::from_hex(&self.require_commit(commit_oid)?.tree_id)?)
     }
 
@@ -431,8 +433,8 @@ impl Repo {
     pub(crate) fn splice_git_tree_diff(
         &self,
         base_tree: GitOid,
-        base_entries: &BTreeMap<String, GitTreeLeaf>,
-        new_entries: &BTreeMap<String, GitTreeLeaf>,
+        base_entries: &GitTreeEntries,
+        new_entries: &GitTreeEntries,
     ) -> Result<GitOid> {
         let delta = new_entries
             .iter()
@@ -454,10 +456,10 @@ impl Repo {
     #[allow(clippy::type_complexity)]
     pub(crate) fn merge_git_tree_entries(
         &self,
-        base: &BTreeMap<String, GitTreeLeaf>,
-        ours: &BTreeMap<String, GitTreeLeaf>,
-        theirs: &BTreeMap<String, GitTreeLeaf>,
-    ) -> Result<(BTreeMap<String, GitTreeLeaf>, Vec<String>, Vec<layr_api::ConflictHunk>, Vec<String>, Vec<UnionMerge>)> {
+        base: &GitTreeEntries,
+        ours: &GitTreeEntries,
+        theirs: &GitTreeEntries,
+    ) -> Result<(GitTreeEntries, Vec<String>, Vec<layr_api::ConflictHunk>, Vec<String>, Vec<UnionMerge>)> {
         let (mut out, mut conflicted, mut hunks, mut auto_resolved, mut union_merged) =
             (BTreeMap::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut union_attrs: Option<UnionAttrs> = None;
@@ -485,7 +487,9 @@ impl Repo {
                     out.insert(p.clone(), o.clone());
                 }
                 (base_opt, Some(o), Some(t)) => {
-                    if o.is_symlink() != t.is_symlink()
+                    if o.is_symlink()
+                        || t.is_symlink()
+                        || base_opt.is_some_and(GitTreeLeaf::is_symlink)
                         || o.is_gitlink()
                         || t.is_gitlink()
                         || base_opt.is_some_and(GitTreeLeaf::is_gitlink)
@@ -524,21 +528,33 @@ impl Repo {
                 }
                 (Some(b), Some(keep), None) | (Some(b), None, Some(keep)) if !keep.same_as(b) => {
                     conflicted.push(p.clone());
-                    if keep.is_gitlink() || b.is_gitlink() {
+                    if keep.is_gitlink() || b.is_gitlink() || keep.is_symlink() || b.is_symlink() || keep.oid == b.oid {
                         out.insert(p.clone(), keep.clone());
                     } else {
                         let (bb, kb) = (self.read_blob_bytes(&b.oid)?, self.read_blob_bytes(&keep.oid)?);
-                        let res = if ours.contains_key(p) {
-                            merge_3way_for_path(Some(p), &bb, &kb, &[])
+                        let (ours_b, theirs_b) =
+                            if ours.contains_key(p) { (kb.as_slice(), &[][..]) } else { (&[][..], kb.as_slice()) };
+                        let res = merge_3way_for_path(Some(p), &bb, ours_b, theirs_b);
+                        let content = if res.has_conflicts {
+                            res.content
                         } else {
-                            merge_3way_for_path(Some(p), &bb, &[], &kb)
+                            let mut c = Vec::with_capacity(kb.len() + 64);
+                            for (hdr, body) in [(&b"<<<<<<< ours\n"[..], ours_b), (&b"=======\n"[..], theirs_b)] {
+                                c.extend_from_slice(hdr);
+                                c.extend_from_slice(body);
+                                if !body.is_empty() && !body.ends_with(b"\n") {
+                                    c.push(b'\n');
+                                }
+                            }
+                            c.extend_from_slice(b">>>>>>> theirs\n");
+                            c
                         };
-                        hunks.extend(extract_conflict_hunks(p, &res.content));
+                        hunks.extend(extract_conflict_hunks(p, &content));
                         out.insert(
                             p.clone(),
                             GitTreeLeaf {
                                 mode: keep.mode,
-                                oid: self.pool.put_git_object_with(self.git_hash_algo(), GitObjKind::Blob, &res.content)?,
+                                oid: self.pool.put_git_object_with(self.git_hash_algo(), GitObjKind::Blob, &content)?,
                             },
                         );
                     }
@@ -611,7 +627,7 @@ impl Repo {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_main_commit_from_entries(
         &self,
-        entries: &BTreeMap<String, GitTreeLeaf>,
+        entries: &GitTreeEntries,
         parents: Vec<GitOid>,
         message: &str,
         author_name: &str,
@@ -635,9 +651,14 @@ impl Repo {
         )
     }
 
+    pub fn tree_has_conflict_markers(&self, tree: &GitOid) -> Result<bool> {
+        let entries = self.read_git_tree_entries(tree)?;
+        self.tree_entries_carry_conflict_markers(&entries, entries.keys())
+    }
+
     pub(crate) fn tree_entries_carry_conflict_markers(
         &self,
-        entries: &BTreeMap<String, GitTreeLeaf>,
+        entries: &GitTreeEntries,
         check_paths: impl Iterator<Item = impl AsRef<str>>,
     ) -> Result<bool> {
         for p in check_paths {
@@ -660,8 +681,8 @@ impl Repo {
         op_verb: &str,
         op_kind: &str,
         op_summary: &str,
-        base_entries: &BTreeMap<String, GitTreeLeaf>,
-        theirs_entries: &BTreeMap<String, GitTreeLeaf>,
+        base_entries: &GitTreeEntries,
+        theirs_entries: &GitTreeEntries,
         theirs_conflict: Option<(&str, bool)>,
         commit_message: &str,
         author_raw: Option<&str>,
@@ -776,7 +797,7 @@ impl Repo {
         rel: &str,
         dst: &Path,
         deleted_paths: &BTreeSet<&str>,
-        old_entries: &BTreeMap<String, GitTreeLeaf>,
+        old_entries: &GitTreeEntries,
     ) -> bool {
         deleted_paths.iter().any(|old_rel| {
             if !old_rel.eq_ignore_ascii_case(rel) || *old_rel == rel {
@@ -834,7 +855,7 @@ impl Repo {
         if let (Some(ot), Some(nt)) = (old_tree, new_tree) {
             git_index::note_tree_diff(ot, nt, idx_diff);
         }
-        let deleted_map: BTreeMap<String, GitTreeLeaf> = diff
+        let deleted_map: GitTreeEntries = diff
             .iter()
             .filter_map(|(rel, ol, nl)| {
                 let of = ol.as_ref()?;
@@ -960,8 +981,8 @@ impl Repo {
     pub(crate) fn apply_git_entries(
         &self,
         line: &LineRecord,
-        old_entries: &BTreeMap<String, GitTreeLeaf>,
-        new_entries: &BTreeMap<String, GitTreeLeaf>,
+        old_entries: &GitTreeEntries,
+        new_entries: &GitTreeEntries,
         router: Option<LayerRouter>,
     ) -> Result<()> {
         let keep = |rel: &str| router.as_ref().is_none_or(|r| r.layer_for_path(rel) == MAIN_LAYER);
@@ -1016,7 +1037,7 @@ impl Repo {
         layers: &[LayerRecord],
         isolated: &[String],
         only: Option<&HashSet<String>>,
-        preloaded: Option<&BTreeMap<String, (BTreeMap<String, GitTreeLeaf>, bool)>>,
+        preloaded: Option<&BTreeMap<String, (GitTreeEntries, bool)>>,
         mut visit: F,
     ) -> Result<(BTreeMap<String, GitOid>, bool)>
     where
@@ -1351,7 +1372,7 @@ pub(crate) struct UnionAttrs {
 }
 
 impl UnionAttrs {
-    pub(crate) fn load(repo: &Repo, tree: &BTreeMap<String, GitTreeLeaf>) -> Result<Self> {
+    pub(crate) fn load(repo: &Repo, tree: &GitTreeEntries) -> Result<Self> {
         let mut files: Vec<(&String, &GitTreeLeaf)> = tree
             .iter()
             .filter(|(p, leaf)| {

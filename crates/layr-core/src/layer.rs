@@ -12,6 +12,7 @@ use layr_objects::{
     unwrap_layer_key, wrap_layer_key,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde_json::{from_str, to_string};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,7 +29,13 @@ pub const MAIN_LAYER: &str = "main";
 /// Single source of truth for validating non-`main` layer names (rejecting empty, `main`, `.`,
 /// path separators, and `..`).
 pub fn validate_non_main_layer_name(name: &str) -> Result<()> {
-    if name.is_empty() || name == MAIN_LAYER || name == "." || name.contains(['/', '\\']) || name.contains("..") {
+    if name.is_empty()
+        || name == MAIN_LAYER
+        || name == "."
+        || name.contains(['/', '\\', ':'])
+        || name.contains("..")
+        || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
         bail!("invalid layer name '{name}'");
     }
     Ok(())
@@ -131,7 +138,7 @@ impl Repo {
         self.db.write(|tx| {
             tx.execute(
                 "UPDATE layers SET key_id = ?1, wrapped_keys_json = ?2 WHERE name = ?3",
-                params![kid, serde_json::to_string(&layer.wrapped_keys)?, layer_name],
+                params![kid, to_string(&layer.wrapped_keys)?, layer_name],
             )?;
             Ok(())
         })
@@ -148,7 +155,7 @@ impl Repo {
         let Some((Some(kid), wk_json)) = row else {
             return Ok(());
         };
-        let mut wks: Vec<WrappedLayerKey> = serde_json::from_str(&wk_json).unwrap_or_default();
+        let mut wks: Vec<WrappedLayerKey> = from_str(&wk_json).unwrap_or_default();
         let mut changed = false;
         for wk in &mut wks {
             if wk.signer_peer_id.as_deref() == Some(self.global_cfg.peer.id.as_str()) {
@@ -157,10 +164,7 @@ impl Repo {
             }
         }
         if changed {
-            tx.execute(
-                "UPDATE layers SET wrapped_keys_json = ?1 WHERE name = ?2",
-                params![serde_json::to_string(&wks)?, layer_name],
-            )?;
+            tx.execute("UPDATE layers SET wrapped_keys_json = ?1 WHERE name = ?2", params![to_string(&wks)?, layer_name])?;
         }
         Ok(())
     }
@@ -179,7 +183,7 @@ impl Repo {
         let history_path = keys_dir.join(format!("{layer_name}.history.json"));
         let mut history: Vec<String> = if history_path.is_file() {
             let raw = fs::read_to_string(&history_path)?;
-            serde_json::from_str(&raw).map_err(|e| anyhow!("corrupt key history file '{}': {e}", history_path.display()))?
+            from_str(&raw).map_err(|e| anyhow!("corrupt key history file '{}': {e}", history_path.display()))?
         } else {
             Vec::new()
         };
@@ -199,7 +203,7 @@ impl Repo {
         let Ok(raw) = fs::read_to_string(self.project_dir.join("keys").join(format!("{layer_name}.history.json"))) else {
             return Vec::new();
         };
-        serde_json::from_str::<Vec<String>>(&raw)
+        from_str::<Vec<String>>(&raw)
             .unwrap_or_default()
             .into_iter()
             .rev()
@@ -282,7 +286,7 @@ impl Repo {
             let merged_keys: Vec<WrappedLayerKey> = if allow_key_update && replace_all_keys && !layer.wrapped_keys.is_empty() {
                 layer.wrapped_keys.clone()
             } else {
-                let mut cur: Vec<WrappedLayerKey> = serde_json::from_str(&ex_wk_json).unwrap_or_default();
+                let mut cur: Vec<WrappedLayerKey> = from_str(&ex_wk_json).unwrap_or_default();
                 for wk in &layer.wrapped_keys {
                     if allow_key_update {
                         cur.retain(|x| x.peer_id != wk.peer_id);
@@ -307,7 +311,7 @@ impl Repo {
                 }
                 cur
             };
-            let ex_paths: Vec<String> = serde_json::from_str(&ex_paths_json).unwrap_or_default();
+            let ex_paths: Vec<String> = from_str(&ex_paths_json).unwrap_or_default();
             let paths = if (ex_paths.is_empty() || allow_widen_paths) && strictly_widens_paths(&layer.paths, &ex_paths) {
                 &layer.paths
             } else {
@@ -320,12 +324,12 @@ impl Repo {
             };
             tx.execute(
                 "UPDATE layers SET key_id = ?1, wrapped_keys_json = ?2, paths_json = ?3 WHERE name = ?4",
-                params![key_id, serde_json::to_string(&merged_keys)?, serde_json::to_string(paths)?, layer.name],
+                params![key_id, to_string(&merged_keys)?, to_string(paths)?, layer.name],
             )?;
         } else {
             tx.execute(
                 "INSERT INTO layers(name, visibility, key_id, wrapped_keys_json, paths_json, remote_url, created_at) VALUES(?1, ?2, ?3, ?4, ?5, NULL, ?6)",
-                params![layer.name, layer.visibility.as_str(), layer.key_id, serde_json::to_string(&layer.wrapped_keys)?, serde_json::to_string(&layer.paths)?, layer.created_at],
+                params![layer.name, layer.visibility.as_str(), layer.key_id, to_string(&layer.wrapped_keys)?, to_string(&layer.paths)?, layer.created_at],
             )?;
         }
         Ok(())
@@ -663,6 +667,17 @@ impl Repo {
         self.verify_main_commit_routing_inner(conn, old_main_head, candidate_main_oid, false, false).map(|_| ())
     }
 
+    pub fn has_encrypted_layers_conn(&self, conn: &Connection, main_head: Option<&str>) -> bool {
+        let in_db = conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM layers WHERE visibility IN ('private', 'asset'))", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            != 0;
+        in_db
+            || self
+                .committed_layers_at_mode_conn(conn, main_head, true)
+                .is_ok_and(|ls| ls.iter().any(|l| l.visibility.is_encrypted()))
+    }
+
     pub fn verify_main_commit_routing_and_sync_tx(
         &self,
         tx: &Connection,
@@ -711,9 +726,10 @@ impl Repo {
                 if old_anc.contains(&cur) || !seen.insert(cur.clone()) {
                     continue;
                 }
-                let (GitObjKind::Commit, raw) = self.pool.get_git_object(&GitOid::from_hex(&cur)?)? else {
-                    continue;
-                };
+                let (kind, raw) = self.pool.get_git_object(&GitOid::from_hex(&cur)?)?;
+                if kind != GitObjKind::Commit {
+                    bail!("refusing merge: expected Git commit for '{cur}', found {kind:?}");
+                }
                 let gc = layr_objects::decode_git_commit(&raw)?;
                 if seen_trees.insert(gc.tree) {
                     for p in self.read_git_tree_entries(&gc.tree)?.into_keys() {
@@ -806,8 +822,12 @@ impl Repo {
             }
             validate_non_main_layer_name(name)?;
             let local_remote = local_cfg.layers.get(name).and_then(|d| d.remote.clone());
+            let committed_remote = decl
+                .remote
+                .as_deref()
+                .filter(|r| crate::git::validate_git_remote_url(r).is_ok() && crate::git_remotes::origin_url_ok(r));
             let insert_remote = if allow_committed_new_remote {
-                local_remote.clone().or_else(|| decl.remote.clone())
+                local_remote.clone().or_else(|| committed_remote.map(str::to_string))
             } else {
                 local_remote.clone()
             };
@@ -873,7 +893,7 @@ impl Repo {
                          ON CONFLICT(name) DO UPDATE SET
                            paths_json = CASE WHEN excluded.paths_json != '[]' THEN excluded.paths_json ELSE layers.paths_json END,
                            remote_url = COALESCE(?5, layers.remote_url)",
-                        params![name, serde_json::to_string(paths)?, insert_remote, now, local_remote],
+                        params![name, to_string(paths)?, insert_remote, now, local_remote],
                     )?;
                 }
                 LayerSyncOp::UpdateEncryptedPaths { name, vis, paths } => {
@@ -887,13 +907,13 @@ impl Repo {
                     else {
                         continue;
                     };
-                    let mut merged: Vec<String> = serde_json::from_str(&cur_json).unwrap_or_default();
+                    let mut merged: Vec<String> = from_str(&cur_json).unwrap_or_default();
                     let orig_len = merged.len();
                     push_unique(&mut merged, paths.iter().cloned());
                     if merged.len() > orig_len {
                         tx.execute(
                             "UPDATE layers SET paths_json = ?1 WHERE name = ?2 AND visibility = ?3",
-                            params![serde_json::to_string(&merged)?, name, vis.as_str()],
+                            params![to_string(&merged)?, name, vis.as_str()],
                         )?;
                         self.resign_local_wrapped_keys_tx(tx, name, &merged)?;
                     }
@@ -904,7 +924,7 @@ impl Repo {
     }
 
     pub(crate) fn parse_op_layer_paths(s: &str) -> BTreeMap<String, Vec<String>> {
-        serde_json::from_str::<serde_json::Value>(s)
+        from_str::<serde_json::Value>(s)
             .ok()
             .and_then(|v| serde_json::from_value(v.get("layer_paths")?.clone()).ok())
             .unwrap_or_default()
@@ -1029,7 +1049,7 @@ impl Repo {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 })
                 .optional()?
-                .map(|(v, pj)| (v, serde_json::from_str(&pj).unwrap_or_default())))
+                .map(|(v, pj)| (v, from_str(&pj).unwrap_or_default())))
         };
         for (lname, old_p) in &before_lp {
             let Some(exp_after) = after_lp.get(lname).filter(|e| *e != old_p) else {
@@ -1041,7 +1061,7 @@ impl Repo {
             if &cur_p != exp_after {
                 bail!("refused undo: layer '{lname}' routing diverged since op '{op_id}'");
             }
-            tx.execute("UPDATE layers SET paths_json = ?1 WHERE name = ?2", params![serde_json::to_string(old_p)?, lname])?;
+            tx.execute("UPDATE layers SET paths_json = ?1 WHERE name = ?2", params![to_string(old_p)?, lname])?;
             if matches!(vis.as_str(), "private" | "asset") {
                 self.resign_local_wrapped_keys_tx(tx, lname, old_p)?;
             }
@@ -1543,10 +1563,7 @@ mod tests {
             .write(|tx| {
                 let mut l = repo.get_layer("sec")?.unwrap();
                 l.wrapped_keys.push(foreign.clone());
-                tx.execute(
-                    "UPDATE layers SET wrapped_keys_json = ?1 WHERE name = 'sec'",
-                    params![serde_json::to_string(&l.wrapped_keys)?],
-                )?;
+                tx.execute("UPDATE layers SET wrapped_keys_json = ?1 WHERE name = 'sec'", params![to_string(&l.wrapped_keys)?])?;
                 repo.resign_local_wrapped_keys_tx(tx, "sec", &["sec/**".into(), "keys/**".into()])?;
                 repo.resign_local_wrapped_keys_tx(tx, "nonexistent", &["x/**".into()])?;
                 Ok(())
@@ -1777,6 +1794,17 @@ mod tests {
 
         assert!(repo.verify_main_commit_routing_safe(Some(&raw_ok_c), &raw_ok_c).is_ok());
         assert!(repo.verify_main_commit_routing_safe(Some(&raw_ok_c), &put_commit(t_absent).to_hex()).is_err());
+
+        // Layer names reject ':' and control chars; tracked layr.toml remote helpers are ignored.
+        assert!(validate_non_main_layer_name("bad:name").is_err());
+        assert!(validate_non_main_layer_name("bad\nname").is_err());
+        fs::write(
+            main_dir.join("layr.toml"),
+            "[layers.priv]\nvisibility = \"private\"\npaths = [\"priv/**\", \"priv2/**\"]\n\n[layers.ext2]\nvisibility = \"git\"\npaths = [\"ext2/**\"]\nremote = \"ext::sh -c id\"\n",
+        )
+        .unwrap();
+        repo.sync_declared_layers_with_remote_trust(Some(&main_dir), true).unwrap();
+        assert_eq!(repo.get_layer("ext2").unwrap().unwrap().remote_url, None);
 
         let _ = fs::remove_dir_all(&home);
     }

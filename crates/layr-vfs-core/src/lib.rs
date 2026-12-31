@@ -4229,6 +4229,13 @@ mod tests {
             v_cap.rollback(cp_id).unwrap();
         }
         assert!(max_rb_ino <= 4, "copy-up+rollback cycle must reuse inode slots (max_rb_ino={max_rb_ino})");
+
+        // 9. Rollback must preserve epoch backing files still referenced by a detached open inode.
+        let f_attr = v_cap.lookup(ROOT_INO, "f").unwrap();
+        v_cap.write(f_attr.ino, 0, b"post-cp-open-data").unwrap();
+        v_cap.rollback(cp_id).unwrap();
+        assert_eq!(v_cap.read(f_attr.ino, 0, 64).unwrap(), b"post-cp-open-data");
+        v_cap.forget(f_attr.ino, 1);
         v_cap.unmount();
     }
 }

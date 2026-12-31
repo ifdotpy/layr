@@ -194,7 +194,9 @@ impl MetadataJournal {
     /// Recovery needs at least one valid record. Inspect only the first frame,
     /// without replaying or repairing the live journal.
     pub fn has_records(path: &Path) -> Result<bool> {
+        const MAX_FIRST_FRAME_LEN: u32 = 64 * 1024 * 1024;
         let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
         let mut header = [0; 16];
         file.read_exact(&mut header)?;
         if &header[..8] != JOURNAL_MAGIC {
@@ -202,6 +204,9 @@ impl MetadataJournal {
         }
         let mut frame = header[8..].to_vec();
         let len = u32::from_le_bytes(frame[..4].try_into().unwrap());
+        if len == 0 || len > MAX_FIRST_FRAME_LEN || u64::from(len) > file_len.saturating_sub(16) {
+            return Ok(false);
+        }
         file.take(u64::from(len)).read_to_end(&mut frame)?;
         Ok(!decode_frames(&frame).0.is_empty())
     }
@@ -512,6 +517,9 @@ mod tests {
         let bad = dir.join("bad.bin");
         fs::write(&bad, [JOURNAL_MAGIC.as_slice(), &[0u8; 8]].concat()).unwrap();
         assert!(!MetadataJournal::has_records(&bad).unwrap());
+        let huge = dir.join("huge.bin");
+        fs::write(&huge, [JOURNAL_MAGIC.as_slice(), &u32::MAX.to_le_bytes(), &[0u8; 4]].concat()).unwrap();
+        assert!(!MetadataJournal::has_records(&huge).unwrap());
         assert!(MetadataJournal::read_complete_ops(&path).is_err());
         let (mut j, replayed) = MetadataJournal::open_and_replay(&path).unwrap();
         assert_eq!(replayed, ops);

@@ -3,18 +3,20 @@
 use crate::db::ProjectDb;
 use crate::layer::MAIN_LAYER;
 use crate::model::{LineRecord, WriteActivity};
-use crate::repo::Repo;
+use crate::repo::{LayerHeads, Repo};
 use anyhow::{Result, bail};
 use layr_objects::{
     EntryKind, GcReport, GcSweepPlan, GitObjKind, GitOid, ObjectId, ObjectPool, Tree,
     fsutil::{lstat_opt, opt_io},
     git_codec::git_tree_entries_with,
 };
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, from_str};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
@@ -222,11 +224,25 @@ impl Repo {
                 })
                 .unwrap_or_default()
                 .into_iter()
+<<<<<<< ours
                 .filter(|(_, _, _, hex)| {
                     ObjectId::from_hex(hex).is_err_and(|_| true)
                         || ObjectId::from_hex(hex).is_ok_and(|tid| {
                             !pinned_blobs.contains(&tid) && !cache_tree_objects_complete(&pool, &tid, &mut HashSet::new())
                         })
+||||||| base
+                .filter(|(_, _, _, hex)| match ObjectId::from_hex(hex) {
+                    Ok(tid) => !pinned_blobs.contains(&tid) && !cache_tree_objects_complete(&pool, &tid, &mut HashSet::new()),
+                    Err(_) => true,
+=======
+                .filter(|(_, _, _, hex)| match ObjectId::from_hex(hex) {
+                    Ok(tid) => {
+                        !pinned_blobs.contains(&tid)
+                            && pool.has_blob(&tid)
+                            && !cache_tree_objects_complete(&pool, &tid, &mut HashSet::new())
+                    }
+                    Err(_) => true,
+>>>>>>> theirs
                 })
                 .collect();
             if bad.is_empty() {
@@ -234,8 +250,12 @@ impl Repo {
             }
             pruned += db.write(|tx| {
                 let mut n = 0usize;
-                for (rowid, commit_oid, cache_name, _) in &bad {
-                    if tx.execute("DELETE FROM cache_entries WHERE rowid = ?1", [rowid])? != 0 {
+                for (rowid, commit_oid, cache_name, tree_id) in &bad {
+                    if tx.execute(
+                        "DELETE FROM cache_entries WHERE rowid = ?1 AND tree_id = ?2",
+                        rusqlite::params![rowid, tree_id],
+                    )? != 0
+                    {
                         eprintln!(
                             "Background GC: pruned corrupt cache entry {pname}/{cache_name}@{} (missing objects)",
                             crate::short_oid(commit_oid)
@@ -514,7 +534,7 @@ impl Repo {
                         PathBuf::from(p)
                     });
                     for raw in [Some(h), pending].into_iter().flatten() {
-                        match serde_json::from_str::<BTreeMap<String, String>>(&raw) {
+                        match from_str::<LayerHeads>(&raw) {
                             Ok(map) => roots.extend(map),
                             Err(_) => (complete_blob_mark, complete_git_mark) = (false, false),
                         }
@@ -554,39 +574,46 @@ impl Repo {
                 (complete_blob_mark, complete_git_mark) = (false, false);
             }
             let mut git_root_trees: HashSet<GitOid> = HashSet::new();
-            let mut mark_input = |(tree, heads): (String, BTreeMap<String, String>)| -> Result<()> {
+            let mut mark_input = |(tree, heads): (String, LayerHeads)| -> Result<()> {
                 git_root_trees.insert(GitOid::from_hex(&tree)?);
                 roots.extend(heads);
                 Ok(())
             };
             each_row(conn, "SELECT work_input FROM run_logs WHERE work_input IS NOT NULL", |r| {
-                mark_input(serde_json::from_str(&r.get::<_, String>(0)?)?)
+                mark_input(from_str(&r.get::<_, String>(0)?)?)
             })?;
             let mut visited_cache_trees = HashSet::new();
-            if let Some(runs) = self.validated_project_subdir("runs") {
-                for entry in fs::read_dir(runs)? {
-                    let entry = entry?;
-                    let name = entry.file_name();
-                    let name = name.to_string_lossy();
-                    let cache = name.starts_with(".cache-");
-                    if !(cache || name.starts_with(".tree-")) {
-                        continue;
-                    }
-                    let Some(file) = open_run_pin(&entry)? else { continue };
-                    if file.try_lock().is_ok() {
-                        let _ = fs::remove_file(entry.path()); // Owner exited without dropping the pin.
-                        continue;
-                    }
-                    if cache {
-                        for id in serde_json::from_reader::<_, Vec<ObjectId>>(file)? {
-                            if !collect_cache_tree_oids(&self.pool, &id, live_blobs, &mut visited_cache_trees) {
-                                complete_blob_mark = false;
+            match lstat_opt(&self.project_dir.join("runs")) {
+                Ok(None) => {}
+                Ok(Some(m)) if m.is_dir() => match self.validated_project_subdir("runs") {
+                    Some(runs) => {
+                        for entry in fs::read_dir(runs)? {
+                            let entry = entry?;
+                            let name = entry.file_name();
+                            let name = name.to_string_lossy();
+                            let cache = name.starts_with(".cache-");
+                            if !(cache || name.starts_with(".tree-")) {
+                                continue;
+                            }
+                            let Some(file) = open_run_pin(&entry)? else { continue };
+                            if file.try_lock().is_ok() {
+                                let _ = fs::remove_file(entry.path()); // Owner exited without dropping the pin.
+                                continue;
+                            }
+                            if cache {
+                                for id in serde_json::from_reader::<_, Vec<ObjectId>>(file)? {
+                                    if !collect_cache_tree_oids(&self.pool, &id, live_blobs, &mut visited_cache_trees) {
+                                        complete_blob_mark = false;
+                                    }
+                                }
+                            } else {
+                                mark_input(serde_json::from_reader(file)?)?;
                             }
                         }
-                    } else {
-                        mark_input(serde_json::from_reader(file)?)?;
                     }
-                }
+                    None => (complete_blob_mark, complete_git_mark) = (false, false),
+                },
+                _ => (complete_blob_mark, complete_git_mark) = (false, false),
             }
             let mut commits_map: HashMap<String, (String, String, bool)> = HashMap::new();
             each_row(conn, "SELECT oid, tree_id, parents_json, raw_git IS NOT NULL FROM commits", |r| {
@@ -623,15 +650,46 @@ impl Repo {
                             }
                         }
                         _ => complete_git_mark = false,
+                        if oid.len() == 64 && self.git_hash_algo() == layr_objects::GitHashAlgo::Sha256 {
+                            complete_git_mark = false;
+                        }
                     }
                     continue;
                 };
+<<<<<<< ours
                 let parents_ok = serde_json::from_str::<Vec<String>>(parents_s)
                     .map(|ps| roots.extend(ps.into_iter().map(|p| (layer.clone(), p))))
                     .is_ok();
                 if !parents_ok {
                     (complete_blob_mark, complete_git_mark) = (false, false);
                 }
+||||||| base
+                let parents_ok = match serde_json::from_str::<Vec<String>>(parents_s) {
+                    Ok(parents) => {
+                        for p in parents {
+                            roots.push((layer.clone(), p));
+                        }
+                        true
+                    }
+                    Err(_) => {
+                        (complete_blob_mark, complete_git_mark) = (false, false);
+                        false
+                    }
+                };
+=======
+                let parents_ok = match from_str::<Vec<String>>(parents_s) {
+                    Ok(parents) => {
+                        for p in parents {
+                            roots.push((layer.clone(), p));
+                        }
+                        true
+                    }
+                    Err(_) => {
+                        (complete_blob_mark, complete_git_mark) = (false, false);
+                        false
+                    }
+                };
+>>>>>>> theirs
                 if is_git {
                     if let Ok(go) = GitOid::from_hex(&oid) {
                         live_git.insert(go);
@@ -643,6 +701,7 @@ impl Repo {
                         } else {
                             complete_git_mark = false;
                         }
+<<<<<<< ours
                     } else {
                         complete_git_mark = false;
                     }
@@ -651,17 +710,46 @@ impl Repo {
                     if let Ok(pt) = ObjectId::from_hex(tree_id) {
                         live_blobs.insert(pt);
                         complete_blob_mark &= self
+||||||| base
+                        _ => complete_git_mark = false,
+                    }
+                } else {
+                    if let Ok(po) = ObjectId::from_hex(&oid) {
+                        live_blobs.insert(po);
+                    }
+                    if let Ok(pt) = ObjectId::from_hex(tree_id) {
+                        live_blobs.insert(pt);
+                        let ok = self
+=======
+                        _ => complete_git_mark = false,
+                    }
+                } else {
+                    mark_hex_blob(&oid, live_blobs, &mut complete_blob_mark, |_| true);
+                    if let Some(pt) = mark_hex_blob(tree_id, live_blobs, &mut complete_blob_mark, |_| true)
+                        && self
+>>>>>>> theirs
                             .get_private_object_any_key(&layer, "tree", &pt, keys.get(&layer))
                             .ok()
                             .and_then(|raw| Tree::decode(&raw).ok())
                             .map(|t| live_blobs.extend(t.entries.values().filter_map(|e| e.object_id)))
+<<<<<<< ours
                             .is_some();
+||||||| base
+                            .is_some();
+                        if !ok {
+                            complete_blob_mark = false;
+                        }
+=======
+                            .is_none()
+                    {
+                        complete_blob_mark = false;
+>>>>>>> theirs
                     }
                 }
             }
             complete_git_mark &= collect_git_tree_oids_parallel(pool, pinned, &git_root_trees, live_git, visited_trees);
             each_row(conn, "SELECT tree_id FROM cache_entries", |r| {
-                if let Ok(tid) = ObjectId::from_hex(&r.get::<_, String>(0)?)
+                if let Some(tid) = mark_hex_blob(&r.get::<_, String>(0)?, live_blobs, &mut complete_blob_mark, |_| false)
                     && self.pool.has_blob(&tid)
                     && !collect_cache_tree_oids(&self.pool, &tid, live_blobs, &mut visited_cache_trees)
                 {
@@ -674,13 +762,17 @@ impl Repo {
                 "SELECT object_id FROM action_cache UNION ALL SELECT object_id FROM run_logs
                 UNION ALL SELECT value FROM run_logs, json_each(report, '$.artifacts')",
                 |r| {
-                    live_blobs.extend(ObjectId::from_hex(&r.get::<_, String>(0)?).ok().filter(|oid| self.pool.has_blob(oid)));
+                    mark_hex_blob(&r.get::<_, String>(0)?, live_blobs, &mut complete_blob_mark, |id| self.pool.has_blob(id));
                     Ok(())
                 },
             )?;
             each_row(conn, "SELECT blobs_json FROM attachments", |r| {
-                match serde_json::from_str::<Vec<String>>(&r.get::<_, String>(0)?) {
-                    Ok(list) => live_blobs.extend(list.iter().filter_map(|s| ObjectId::from_hex(s).ok())),
+                match from_str::<Vec<String>>(&r.get::<_, String>(0)?) {
+                    Ok(list) => {
+                        for s in &list {
+                            mark_hex_blob(s, live_blobs, &mut complete_blob_mark, |_| true);
+                        }
+                    }
                     Err(_) => complete_blob_mark = false,
                 }
                 Ok(())
@@ -696,6 +788,26 @@ impl Repo {
             Ok(())
         })?;
         Ok((complete_blob_mark, complete_git_mark))
+    }
+}
+
+fn mark_hex_blob(
+    hex: &str,
+    live: &mut HashSet<ObjectId>,
+    ok: &mut bool,
+    keep: impl FnOnce(&ObjectId) -> bool,
+) -> Option<ObjectId> {
+    match ObjectId::from_hex(hex) {
+        Ok(id) => {
+            if keep(&id) {
+                live.insert(id);
+            }
+            Some(id)
+        }
+        Err(_) => {
+            *ok = false;
+            None
+        }
     }
 }
 
@@ -719,7 +831,7 @@ pub struct ActivityBackfill {
     /// Recorded as untrusted: the file times cannot be trusted, so the line always counts as active.
     pub untrusted: Vec<String>,
     /// Line -> why it still has no record (busy, pending, closed, or the scan failed).
-    pub unrecorded: BTreeMap<String, String>,
+    pub unrecorded: LayerHeads,
 }
 
 /// Result of [`Repo::sweep_orphan_run_state`]. Paths are relative to the project dir.
@@ -893,7 +1005,19 @@ fn remove_dir_safe_inner(path: &Path, expected_dev: Option<u64>, mounts: &HashSe
         return true;
     };
     #[cfg(unix)]
+<<<<<<< ours
     if !meta.is_symlink() && (mounts.contains(path) || (meta.is_dir() && expected_dev.is_some_and(|d| meta.dev() != d))) {
+||||||| base
+    if !meta.is_symlink()
+        && (mounts.contains(path)
+            || (meta.is_dir() && {
+                use std::os::unix::fs::MetadataExt;
+                expected_dev.is_some_and(|d| meta.dev() != d)
+            }))
+    {
+=======
+    if !meta.is_symlink() && (mounts.contains(path) || (meta.is_dir() && { expected_dev.is_some_and(|d| meta.dev() != d) })) {
+>>>>>>> theirs
         return false;
     }
     #[cfg(not(unix))]
@@ -912,7 +1036,6 @@ fn remove_dir_safe_inner(path: &Path, expected_dev: Option<u64>, mounts: &HashSe
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let mode = meta.permissions().mode();
         if mode & 0o700 != 0o700
             && let Ok(dir_f) = layr_objects::fsutil::open_nofollow(path, false, true)
@@ -991,6 +1114,7 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
                     && is_layr_project_dir(&canon)
                 {
                     #[cfg(unix)]
+<<<<<<< ours
                     {
                         let Ok(cm) = fs::metadata(&canon) else {
                             complete = false;
@@ -1005,6 +1129,23 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
                         }
                     }
                     if visited.insert(canon.clone()) {
+||||||| base
+                    let new_ino = fs::metadata(&canon)
+                        .ok()
+                        .map(|cm| {
+                            use std::os::unix::fs::MetadataExt;
+                            visited_ino.insert((cm.dev(), cm.ino()))
+                        })
+                        .unwrap_or(true);
+                    #[cfg(not(unix))]
+                    let new_ino = true;
+                    if visited.insert(canon.clone()) && new_ino {
+=======
+                    let new_ino = fs::metadata(&canon).ok().map(|cm| visited_ino.insert((cm.dev(), cm.ino()))).unwrap_or(true);
+                    #[cfg(not(unix))]
+                    let new_ino = true;
+                    if visited.insert(canon.clone()) && new_ino {
+>>>>>>> theirs
                         out.push(canon.clone());
                         stack.push((canon, true, false));
                     }
@@ -1021,6 +1162,7 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
                 continue;
             }
             #[cfg(unix)]
+<<<<<<< ours
             match e
                 .metadata()
                 .ok()
@@ -1031,6 +1173,24 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
                 None => {
                     complete = false;
                     continue;
+||||||| base
+            if let Ok(m) = e.metadata() {
+                use std::os::unix::fs::MetadataExt;
+                if !visited_ino.insert((m.dev(), m.ino())) {
+                    // Confirm canonical path on inode collision so filesystems with non-unique
+                    // inodes never silently skip a distinct project during GC.
+                    if fs::canonicalize(&p).ok().is_none_or(|c| !visited.insert(c)) {
+                        continue;
+                    }
+=======
+            if let Ok(m) = e.metadata()
+                && !visited_ino.insert((m.dev(), m.ino()))
+            {
+                // Confirm canonical path on inode collision so filesystems with non-unique
+                // inodes never silently skip a distinct project during GC.
+                if fs::canonicalize(&p).ok().is_none_or(|c| !visited.insert(c)) {
+                    continue;
+>>>>>>> theirs
                 }
             }
             #[cfg(not(unix))]
@@ -1096,7 +1256,7 @@ fn collect_checkpoint_roots(ckpt_dir: &Path, roots: &mut Vec<(String, String)>) 
         if !is_plain_file(p) {
             return false;
         }
-        let Some(map) = fs::read_to_string(p).ok().and_then(|r| serde_json::from_str::<Map<String, Value>>(&r).ok()) else {
+        let Some(map) = fs::read_to_string(p).ok().and_then(|r| from_str::<Map<String, Value>>(&r).ok()) else {
             return false;
         };
         match map.get("base_heads") {
@@ -1800,7 +1960,6 @@ fn gc_keeps_import_packs_it_cannot_prove_dead() {
     // A project whose database cannot be read makes Git reachability incomplete.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         Repo::init(&home, "broken").unwrap();
         let db = home.join("projects/broken/meta.sqlite");
         fs::set_permissions(&db, fs::Permissions::from_mode(0o000)).unwrap();
@@ -1966,7 +2125,6 @@ fn trash_sweep_and_safe_remove_invariants() {
         fn drop(&mut self) {
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
                 let mut stack = vec![self.0.clone()];
                 while let Some(d) = stack.pop() {
                     let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
@@ -2020,7 +2178,6 @@ fn trash_sweep_and_safe_remove_invariants() {
     fs::write(ro_sub.join("a.txt"), b"data").unwrap();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o555)).unwrap();
     }
     assert!(move_to_trash(&repo.project_dir, &victim, "line"));
@@ -2070,7 +2227,6 @@ fn trash_sweep_and_safe_remove_invariants() {
     // Mode 0400 directory concealing a genuine Layr meta.sqlite must still be preserved after chmod 0700.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let hidden_db_dir = home.join("hidden-db-0400");
         fs::create_dir_all(&hidden_db_dir).unwrap();
         fs::copy(nested_proj_dir.join("meta.sqlite"), hidden_db_dir.join("meta.sqlite")).unwrap();
@@ -2583,6 +2739,51 @@ fn gc_sweeps_dead_sha256_objects_and_packs_and_keeps_deleted_git_layer_history()
     assert!(repo.pool.has_git(&live_oid), "live SHA-256 commit must survive GC");
     assert!(repo.pool.has_git(&ext_oid), "deleted SHA-256 git layer commit in op_log must survive GC");
     assert!(repo.pool.has_git(&ext_blob), "deleted SHA-256 git layer blob in op_log must survive GC");
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn gc_fails_closed_on_corrupt_hex_and_bad_runs_and_preserves_unhydrated_cache_rows() {
+    let home = std::env::temp_dir().join(format!("layr-gc-failclosed-{}", uuid::Uuid::now_v7()));
+    let _ = fs::remove_dir_all(&home);
+    let repo = Repo::init(&home, "demo").unwrap();
+
+    // Unhydrated remote-only cache entry (root tree blob absent locally) must NOT be pruned.
+    let remote_tree = ObjectId::hash_tagged(b"RAW1", b"remote-only-cache-tree");
+    repo.db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at, format)
+                 VALUES('c1', 'cargo', 'linux', 'x86_64', 'rustc', ?1, 1, 10, 1, 1, 'dir')",
+                rusqlite::params![remote_tree.to_hex()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(Repo::prune_corrupt_cache_entries(&home, Duration::ZERO, &HashSet::new()).unwrap(), 0);
+
+    // Corrupt non-hex tree_id causes blob mark to fail closed.
+    repo.db
+        .write(|tx| {
+            tx.execute("UPDATE cache_entries SET tree_id = 'not-valid-hex' WHERE cache_name = 'cargo'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let (mut lb, mut lg, mut vt) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let (b_ok, _) = repo.collect_live_objects_visited(&repo.pool, false, &mut lb, &mut lg, &mut vt).unwrap();
+    assert!(!b_ok, "invalid hex in cache_entries must fail blob mark closed");
+
+    // Non-directory `runs` path causes both blob and git marks to fail closed.
+    repo.db
+        .write(|tx| {
+            tx.execute("DELETE FROM cache_entries", [])?;
+            Ok(())
+        })
+        .unwrap();
+    fs::write(repo.project_dir.join("runs"), b"not-a-dir").unwrap();
+    let (b_ok2, g_ok2) = repo.collect_live_objects_visited(&repo.pool, false, &mut lb, &mut lg, &mut vt).unwrap();
+    assert!(!b_ok2 && !g_ok2, "non-dir runs must fail closed");
 
     let _ = fs::remove_dir_all(&home);
 }

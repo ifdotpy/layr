@@ -29,8 +29,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 const LIFECYCLE_OPEN: u8 = 0;
 const LIFECYCLE_FREEZING: u8 = 1;
@@ -224,15 +225,13 @@ impl LineVfs {
 
     #[inline]
     fn ensure_open(&self) -> VfsResult<()> {
-        if self.lifecycle.load(Ordering::Acquire) == LIFECYCLE_CLOSED { Err(VfsError::Stale) } else { Ok(()) }
+        if self.lifecycle.load(Acquire) == LIFECYCLE_CLOSED { Err(VfsError::Stale) } else { Ok(()) }
     }
 
     #[inline]
     fn ensure_writable(&self) -> VfsResult<()> {
-        match self.lifecycle.load(Ordering::Acquire) {
-            LIFECYCLE_OPEN if self.journal_torn.load(Ordering::Acquire) => {
-                Err(VfsError::Io("the journal ends in a torn frame".into()))
-            }
+        match self.lifecycle.load(Acquire) {
+            LIFECYCLE_OPEN if self.journal_torn.load(Acquire) => Err(VfsError::Io("the journal ends in a torn frame".into())),
             LIFECYCLE_OPEN => Ok(()),
             LIFECYCLE_FREEZING => Err(VfsError::ReadOnly),
             _ => Err(VfsError::Stale),
@@ -241,7 +240,7 @@ impl LineVfs {
 
     pub fn sync_journal(&self) -> VfsResult<()> {
         self.ensure_open()?;
-        self.journal.lock().unwrap().sync()
+        self.journal_l().sync()
     }
 
     fn attr(&self, node: &Inode) -> FileAttr {
@@ -264,8 +263,8 @@ impl LineVfs {
     pub fn sync_inode(&self, ino: u64, datasync: bool) -> VfsResult<()> {
         let _eg = self.read_epoch();
         let node = self.open_node(ino)?;
-        let upper = if node.kind == FileType::Regular && node.in_upper.load(Ordering::Acquire) {
-            node.lock_state().upper_rel_path.as_ref().map(|r| self.epochs.read().unwrap().resolve_upper_path(r))
+        let upper = if node.kind == FileType::Regular && node.in_upper.load(Acquire) {
+            node.lock_state().upper_rel_path.as_ref().map(|r| self.epochs_r().resolve_upper_path(r))
         } else {
             None
         };
@@ -280,14 +279,48 @@ impl LineVfs {
                 }
             }
         }
-        self.journal.lock().unwrap().sync()
+        self.journal_l().sync()
+    }
+
+    fn epochs_r(&self) -> RwLockReadGuard<'_, EpochManager> {
+        self.epochs.read().unwrap()
+    }
+    fn epochs_w(&self) -> RwLockWriteGuard<'_, EpochManager> {
+        self.epochs.write().unwrap()
+    }
+    fn dirty_r(&self) -> RwLockReadGuard<'_, HashSet<String>> {
+        self.dirty_paths.read().unwrap()
+    }
+    fn dirty_w(&self) -> RwLockWriteGuard<'_, HashSet<String>> {
+        self.dirty_paths.write().unwrap()
+    }
+    fn epoch_w(&self) -> RwLockWriteGuard<'_, ()> {
+        self.epoch_lock.write().unwrap()
+    }
+    fn journal_l(&self) -> MutexGuard<'_, MetadataJournal> {
+        self.journal.lock().unwrap()
+    }
+    fn xattrs_l(&self) -> MutexGuard<'_, HashMap<(u64, u64), BTreeMap<String, Vec<u8>>>> {
+        self.xattrs.lock().unwrap()
+    }
+    fn managed_r(&self) -> RwLockReadGuard<'_, BTreeMap<String, String>> {
+        self.managed_links.read().unwrap()
+    }
+    fn managed_w(&self) -> RwLockWriteGuard<'_, BTreeMap<String, String>> {
+        self.managed_links.write().unwrap()
+    }
+    fn layers_r(&self) -> RwLockReadGuard<'_, Vec<LayerSpec>> {
+        self.layers.read().unwrap()
+    }
+    fn writers_l(&self) -> MutexGuard<'_, BTreeMap<u64, u32>> {
+        self.open_writers.lock().unwrap()
     }
 
     /// Acquire the `epoch_lock` barrier, verify `expected_token`, and atomically freeze new writes.
     /// Taking the write lock first ensures a rejected token never causes concurrent writes to see `EROFS`.
     pub fn freeze_for_detach(&self, expected_token: Option<&str>) -> VfsResult<()> {
-        let _eg = self.epoch_lock.write().unwrap();
-        if self.lifecycle.load(Ordering::Acquire) != LIFECYCLE_OPEN {
+        let _eg = self.epoch_w();
+        if self.lifecycle.load(Acquire) != LIFECYCLE_OPEN {
             return Err(VfsError::Stale);
         }
         if let Some(tok) = expected_token
@@ -295,19 +328,19 @@ impl LineVfs {
         {
             return Err(VfsError::Stale);
         }
-        self.lifecycle.store(LIFECYCLE_FREEZING, Ordering::Release);
+        self.lifecycle.store(LIFECYCLE_FREEZING, Release);
         Ok(())
     }
 
     /// Roll back [`Self::freeze_for_detach`] when an OS detach fails.
     pub fn unfreeze_detach(&self) {
-        let _ = self.lifecycle.compare_exchange(LIFECYCLE_FREEZING, LIFECYCLE_OPEN, Ordering::AcqRel, Ordering::Acquire);
+        let _ = self.lifecycle.compare_exchange(LIFECYCLE_FREEZING, LIFECYCLE_OPEN, AcqRel, Acquire);
     }
 
     /// Permanently close this VFS after confirmed OS detach, draining readers and syncing the journal.
     pub fn mark_closed_and_unmount(&self) {
-        let _eg = self.epoch_lock.write().unwrap();
-        self.lifecycle.store(LIFECYCLE_CLOSED, Ordering::Release);
+        let _eg = self.epoch_w();
+        self.lifecycle.store(LIFECYCLE_CLOSED, Release);
         self.unmount();
     }
 
@@ -317,7 +350,7 @@ impl LineVfs {
         let active = !policy.is_unrestricted();
         let compiled = policy.compile();
         *self.write_policy.write().unwrap() = compiled;
-        self.has_write_policy.store(active, Ordering::Release);
+        self.has_write_policy.store(active, Release);
     }
 
     /// Attach or swap the shared [`OverlapRegistry`] (used by [`ProjectVfs`]).
@@ -334,7 +367,7 @@ impl LineVfs {
         self.ensure_open().ok()?;
         let node = self.slab.get(ino)?;
         let rel = node.lock_state().upper_rel_path.clone()?;
-        Some((self.epochs.read().unwrap().resolve_upper_path(&rel), node.size.load(Ordering::Acquire)))
+        Some((self.epochs_r().resolve_upper_path(&rel), node.size.load(Acquire)))
     }
 
     /// Check whether `ino` is attached all the way to root (full ancestor walk).
@@ -399,7 +432,7 @@ impl LineVfs {
                 FileType::Directory => return Err(VfsError::IsDir),
                 _ => return Err(VfsError::InvalidInput("not a regular file".into())),
             }
-            if self.has_write_policy.load(Ordering::Acquire) {
+            if self.has_write_policy.load(Acquire) {
                 self.check_inode_write_allowed(self.slab.path_of(ino).as_deref())?;
             } else {
                 self.ensure_writable()?;
@@ -417,9 +450,9 @@ impl LineVfs {
     fn add_open_writer(&self, ino: u64) {
         let Some(node) = self.slab.get(ino) else { return };
         {
-            let mut w = self.open_writers.lock().unwrap();
+            let mut w = self.writers_l();
             *w.entry(ino).or_default() += 1;
-            node.writable_opens.fetch_add(1, Ordering::AcqRel);
+            node.writable_opens.fetch_add(1, AcqRel);
         }
         self.mark_open_path_dirty(&node);
     }
@@ -432,7 +465,7 @@ impl LineVfs {
         if let Some(node) = &node {
             self.mark_open_path_dirty(node);
         }
-        let mut w = self.open_writers.lock().unwrap();
+        let mut w = self.writers_l();
         if let Some(n) = w.get_mut(&ino) {
             *n -= 1;
             if *n == 0 {
@@ -440,7 +473,7 @@ impl LineVfs {
             }
         }
         if let Some(node) = node {
-            let _ = node.writable_opens.try_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
+            let _ = node.writable_opens.try_update(AcqRel, Acquire, |n| Some(n.saturating_sub(1)));
         }
     }
 
@@ -454,7 +487,7 @@ impl LineVfs {
 
     /// The paths of files open for writing now.
     fn open_writer_paths(&self) -> Vec<String> {
-        let inos: Vec<u64> = self.open_writers.lock().unwrap().keys().copied().collect();
+        let inos: Vec<u64> = self.writers_l().keys().copied().collect();
         inos.into_iter()
             .filter_map(|ino| {
                 let node = self.slab.get(ino)?;
@@ -500,7 +533,7 @@ impl LineVfs {
             if let Some(ref p) = path_opt {
                 self.append_journal(&JournalOp::Chmod { path: p.clone(), mode: perm })?;
             }
-            node.mode.store(perm, Ordering::Release);
+            node.mode.store(perm, Release);
             if let Some(ref p) = path_opt
                 && !node.lock_state().is_managed_link
             {
@@ -526,7 +559,7 @@ impl LineVfs {
                         mtime_nsec: mtime_ns,
                     })?;
                 }
-                node.size.store(new_size, Ordering::Release);
+                node.size.store(new_size, Release);
                 node.set_mtime((mtime_s, mtime_ns));
                 Ok(())
             })?;
@@ -546,7 +579,7 @@ impl LineVfs {
                     self.append_journal(&JournalOp::SetMtime { path: p.clone(), mtime: new_mtime, mtime_nsec: nsec })?;
                 }
                 node.set_mtime((new_mtime, nsec));
-                node.has_explicit_mtime.store(true, Ordering::Release);
+                node.has_explicit_mtime.store(true, Release);
                 st.is_managed_link
             };
             if let Some(ref p) = path_opt
@@ -569,7 +602,7 @@ impl LineVfs {
         let dir_node = self.get_dir(dir_ino)?;
         // Read the key before listing: a change during the build keys a newer listing, never an older one.
         let version = dir_node.lock_state().dir.as_ref().map_or(0, |d| d.version);
-        let key = (dir_ino, dir_node.generation.load(Ordering::Acquire), version);
+        let key = (dir_ino, dir_node.generation.load(Acquire), version);
         self.readdir_cache.page(key, cookie, max_entries, || self.list_dir(dir_ino, &dir_node))
     }
 
@@ -590,7 +623,7 @@ impl LineVfs {
             .map(|entry| {
                 self.slab
                     .get(entry.ino)
-                    .filter(|n| n.parent_ino.load(Ordering::Acquire) == dir_ino && n.kind == entry.kind)
+                    .filter(|n| n.parent_ino.load(Acquire) == dir_ino && n.kind == entry.kind)
                     .map(|n| self.attr(&n))
             })
             .collect();
@@ -657,44 +690,44 @@ impl LineVfs {
     /// Writable opens of `ino`, for tests.
     #[cfg(test)]
     pub(crate) fn slab_inode_writable_opens(&self, ino: u64) -> u32 {
-        self.slab.get(ino).map_or(0, |n| n.writable_opens.load(Ordering::Acquire))
+        self.slab.get(ino).map_or(0, |n| n.writable_opens.load(Acquire))
     }
 
     /// The recorded dirty set without the files open for writing, for tests.
     #[cfg(test)]
     pub(crate) fn dirty_paths_raw(&self) -> HashSet<String> {
-        self.dirty_paths.read().unwrap().clone()
+        self.dirty_r().clone()
     }
 
     /// Isolate the open-writer set from recorded edits in tests.
     #[cfg(test)]
     pub(crate) fn clear_recorded_dirty_paths(&self) {
-        self.dirty_paths.write().unwrap().clear();
+        self.dirty_w().clear();
     }
 
     /// Items with stored attributes, for tests that check nothing leaks.
     #[cfg(test)]
     pub(crate) fn xattr_items(&self) -> usize {
-        self.xattrs.lock().unwrap().len()
+        self.xattrs_l().len()
     }
 
     fn xattr_key(&self, ino: u64) -> VfsResult<(u64, u64)> {
         let node = self.open_node(ino)?;
-        Ok((ino, node.generation.load(Ordering::Acquire)))
+        Ok((ino, node.generation.load(Acquire)))
     }
 
     /// The value of extended attribute `name` of `ino`.
     pub fn getxattr(&self, ino: u64, name: &str) -> VfsResult<Vec<u8>> {
         let _eg = self.read_epoch();
         let key = self.xattr_key(ino)?;
-        self.xattrs.lock().unwrap().get(&key).and_then(|m| m.get(name)).cloned().ok_or(VfsError::NoXattr)
+        self.xattrs_l().get(&key).and_then(|m| m.get(name)).cloned().ok_or(VfsError::NoXattr)
     }
 
     /// The names of the extended attributes of `ino`, sorted.
     pub fn listxattr(&self, ino: u64) -> VfsResult<Vec<String>> {
         let _eg = self.read_epoch();
         let key = self.xattr_key(ino)?;
-        Ok(self.xattrs.lock().unwrap().get(&key).map(|m| m.keys().cloned().collect()).unwrap_or_default())
+        Ok(self.xattrs_l().get(&key).map(|m| m.keys().cloned().collect()).unwrap_or_default())
     }
 
     /// Set (`value = Some`) or remove (`XattrPolicy::Delete`) extended attribute `name` of `ino`.
@@ -715,7 +748,7 @@ impl LineVfs {
         }
         self.check_inode_write_allowed(self.slab.path_of(ino).as_deref())?;
         let key = self.xattr_key(ino)?;
-        let mut all = self.xattrs.lock().unwrap();
+        let mut all = self.xattrs_l();
         let exists = all.get(&key).is_some_and(|m| m.contains_key(name));
         match (policy, exists) {
             (XattrPolicy::Create, true) => return Err(VfsError::AlreadyExists),
@@ -768,8 +801,8 @@ impl LineVfs {
         }
 
         // Fast path: upper file served via bounded LRU FdCache (pread outside locks).
-        if node.in_upper.load(Ordering::Acquire) {
-            let file_size = node.size.load(Ordering::Acquire);
+        if node.in_upper.load(Acquire) {
+            let file_size = node.size.load(Acquire);
             let want = dst.len().min(file_size.saturating_sub(offset) as usize);
             if want == 0 {
                 return Ok((0, self.attr(&node)));
@@ -778,7 +811,7 @@ impl LineVfs {
             let upper_abs = {
                 let st = node.lock_state();
                 let rel = st.upper_rel_path.as_deref().ok_or_else(|| VfsError::Io("upper inode missing backing path".into()))?;
-                self.epochs.read().unwrap().resolve_upper_path(rel)
+                self.epochs_r().resolve_upper_path(rel)
             };
             let file = self.fd_cache.get_or_open_read_checked(ino, &upper_abs, read_gen)?;
             let n = pread_into(&file, offset, &mut dst[..want])?;
@@ -788,10 +821,10 @@ impl LineVfs {
         // Lower read-only blob path (hits process-wide LRU ChunkCache on repeated reads).
         let lower_ref = node.lock_state().lower_ref.clone();
         if let Some(LowerRef::GitBlob(cur_oid)) = &lower_ref {
-            let parent_ino = node.parent_ino.load(Ordering::Acquire);
+            let parent_ino = node.parent_ino.load(Acquire);
             if let Some(parent) = self.slab.get(parent_ino)
-                && !parent.siblings_prefetched.load(Ordering::Relaxed)
-                && !parent.siblings_prefetched.swap(true, Ordering::AcqRel)
+                && !parent.siblings_prefetched.load(Relaxed)
+                && !parent.siblings_prefetched.swap(true, AcqRel)
             {
                 let child_inos: Vec<u64> = parent
                     .state
@@ -805,10 +838,7 @@ impl LineVfs {
                     .into_iter()
                     .filter_map(|cino| {
                         let c = self.slab.get(cino)?;
-                        if c.kind != FileType::Regular
-                            || c.in_upper.load(Ordering::Relaxed)
-                            || c.size.load(Ordering::Relaxed) > 128 * 1024
-                        {
+                        if c.kind != FileType::Regular || c.in_upper.load(Relaxed) || c.size.load(Relaxed) > 128 * 1024 {
                             return None;
                         }
                         match c.lock_state().lower_ref {
@@ -824,10 +854,10 @@ impl LineVfs {
         }
         let bytes = self.read_lower_blob(lower_ref.as_ref())?;
         let verified_len = bytes.len() as u64;
-        if node.size.load(Ordering::Acquire) != verified_len && !node.in_upper.load(Ordering::Acquire) {
+        if node.size.load(Acquire) != verified_len && !node.in_upper.load(Acquire) {
             let _st = node.lock_state();
-            if !node.in_upper.load(Ordering::Acquire) {
-                node.size.store(verified_len, Ordering::Release);
+            if !node.in_upper.load(Acquire) {
+                node.size.store(verified_len, Release);
             }
         }
         let attr = self.attr(&node);
@@ -864,7 +894,7 @@ impl LineVfs {
         let _wg = node.write_lock.lock().unwrap();
         let (upper_rel, upper_epoch, upper_abs) = self.ensure_writable_upper(&node)?;
         let file = self.fd_cache.get_or_open_write(ino, &upper_abs)?;
-        let old_size = node.size.load(Ordering::Acquire);
+        let old_size = node.size.load(Acquire);
         if offset > old_size {
             trim_unrecorded(&file, old_size)?;
         }
@@ -879,7 +909,7 @@ impl LineVfs {
         let end_pos = offset.saturating_add(written as u64);
         let new_size = old_size.max(end_pos);
         let (mtime_s, mtime_ns) = self.mtime_policy.upper_mtime();
-        let mode = node.mode.load(Ordering::Acquire);
+        let mode = node.mode.load(Acquire);
 
         // Journal BEFORE publishing new_size/mtime so concurrent readers stay clamped to old_size
         // if journal append fails.
@@ -903,7 +933,7 @@ impl LineVfs {
             }
             return Err(e);
         }
-        node.size.store(new_size, Ordering::Release);
+        node.size.store(new_size, Release);
         node.set_mtime((mtime_s, mtime_ns));
         node.touch();
         // Completion notification after bytes and metadata are visible (advances fsmonitor token).
@@ -976,7 +1006,7 @@ impl LineVfs {
     pub fn create_with_parent(&self, parent: u64, name: &str, mode: u32) -> VfsResult<(FileAttr, FileAttr)> {
         let perm = mode_or(mode, 0o644);
         self.create_child_entry(parent, name, false, || {
-            let (epoch, upper_rel, upper_abs) = self.epochs.read().unwrap().alloc_upper_rel_path()?;
+            let (epoch, upper_rel, upper_abs) = self.epochs_r().alloc_upper_rel_path()?;
             #[cfg(unix)]
             let file = {
                 use std::os::unix::fs::OpenOptionsExt;
@@ -1050,9 +1080,9 @@ impl LineVfs {
             st.attached = false;
             st.detached_parent_ino = parent;
         }
-        node.parent_ino.store(0, Ordering::Release);
+        node.parent_ino.store(0, Release);
         if node.kind != FileType::Directory {
-            node.nlink.store(0, Ordering::Release);
+            node.nlink.store(0, Release);
         }
         node.touch();
         if node.lookup_count() == 0 {
@@ -1303,7 +1333,7 @@ impl LineVfs {
 
     /// The target a rename must store in `src`, when `src` is a symlink of the lower layers.
     fn promoted_link_target(&self, src: &Arc<Inode>) -> VfsResult<Option<String>> {
-        if src.kind != FileType::Symlink || src.in_upper.load(Ordering::Acquire) {
+        if src.kind != FileType::Symlink || src.in_upper.load(Acquire) {
             return Ok(None);
         }
         self.readlink_node(src).map(Some)
@@ -1368,10 +1398,10 @@ impl LineVfs {
     /// directory's entries comes in the order of their times.
     pub fn set_managed_link(&self, rel_path: &str, target: &str) -> VfsResult<FileAttr> {
         let rel_path = normalize_rel_path(rel_path)?;
-        let _eg = self.epoch_lock.write().unwrap();
+        let _eg = self.epoch_w();
         self.ensure_writable()?;
         // Each mount installs its links again: the same link changes nothing.
-        if self.managed_links.read().unwrap().get(&rel_path).is_some_and(|t| t == target)
+        if self.managed_r().get(&rel_path).is_some_and(|t| t == target)
             && let Some(link) = self.resolve_path(&rel_path)
             && link.lock_state().symlink_target.as_deref() == Some(target)
         {
@@ -1397,9 +1427,9 @@ impl LineVfs {
     /// Record `rel_path -> target` with a fresh install ID and retire any descendant managed links
     /// beneath `rel_path/` (since `rel_path` is now a symlink, never a directory).
     fn install_managed_link_entry(&self, rel_path: String, target: String) {
-        let id = self.next_link_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.next_link_id.fetch_add(1, Relaxed);
         let prefix = format!("{rel_path}/");
-        let mut ml = self.managed_links.write().unwrap();
+        let mut ml = self.managed_w();
         let mut ids = self.managed_link_ids.write().unwrap();
         for k in keys_under(&ml, &prefix) {
             ml.remove(&k);
@@ -1410,7 +1440,7 @@ impl LineVfs {
     }
 
     fn forget_managed_link(&self, rel_path: &str) {
-        self.managed_links.write().unwrap().remove(rel_path);
+        self.managed_w().remove(rel_path);
         self.managed_link_ids.write().unwrap().remove(rel_path);
     }
 
@@ -1419,10 +1449,10 @@ impl LineVfs {
     #[cfg(test)]
     pub fn remove_managed_link(&self, rel_path: &str) -> VfsResult<()> {
         let rel_path = normalize_rel_path(rel_path)?;
-        let _eg = self.epoch_lock.write().unwrap();
+        let _eg = self.epoch_w();
         self.ensure_writable()?;
         let link = self.resolve_path(&rel_path).filter(|node| node.lock_state().is_managed_link);
-        if link.is_none() && !self.managed_links.read().unwrap().contains_key(&rel_path) {
+        if link.is_none() && !self.managed_r().contains_key(&rel_path) {
             return Ok(());
         }
         let changed = self.mtime_policy.upper_mtime();
@@ -1443,7 +1473,7 @@ impl LineVfs {
     }
 
     pub fn managed_links(&self) -> BTreeMap<String, String> {
-        self.managed_links.read().unwrap().clone()
+        self.managed_r().clone()
     }
 
     fn lower_root_trees(&self) -> BTreeMap<String, String> {
@@ -1467,12 +1497,12 @@ impl LineVfs {
     /// prefix) is dirty on this VFS under `epoch_lock`, returning `None` if closed/freezing.
     pub fn who_else_snapshot(&self, rel_path: &str) -> Option<(BTreeMap<String, String>, bool)> {
         let _eg = self.read_epoch();
-        if self.lifecycle.load(Ordering::Acquire) != LIFECYCLE_OPEN {
+        if self.lifecycle.load(Acquire) != LIFECYCLE_OPEN {
             return None;
         }
         let dirty = {
             let open = self.open_writer_paths();
-            let d = self.dirty_paths.read().unwrap();
+            let d = self.dirty_r();
             std::iter::successors(Some(rel_path.trim_matches('/')), |p| p.rsplit_once('/').map(|(parent, _)| parent))
                 .any(|p| d.contains(p) || open.iter().any(|o| o == p))
         };
@@ -1489,7 +1519,7 @@ impl LineVfs {
     /// Return the exact sorted list of dirty relative paths in `O(dirty)`.
     pub fn dirty_paths(&self) -> Vec<String> {
         let mut out = self.open_writer_paths();
-        out.extend(self.dirty_paths.read().unwrap().iter().cloned());
+        out.extend(self.dirty_r().iter().cloned());
         out.sort();
         out.dedup();
         out
@@ -1498,7 +1528,7 @@ impl LineVfs {
     /// Atomically sample sorted dirty paths under `epoch_lock`, returning `None` if freezing/closed.
     pub fn open_dirty_paths(&self) -> Option<Vec<String>> {
         let _eg = self.read_epoch();
-        if self.lifecycle.load(Ordering::Acquire) != LIFECYCLE_OPEN {
+        if self.lifecycle.load(Acquire) != LIFECYCLE_OPEN {
             return None;
         }
         Some(self.dirty_paths())
@@ -1525,19 +1555,19 @@ impl LineVfs {
     /// 1-ms checkpoint: freezes the active upper epoch read-only and opens a fresh empty
     /// writable epoch on top with zero file copies.
     pub fn checkpoint(&self, label: &str) -> VfsResult<u64> {
-        let _eg = self.epoch_lock.write().unwrap();
+        let _eg = self.epoch_w();
         self.ensure_writable()?;
         let (ts, _) = wall_clock_now();
         let snapshot = self.capture_overlay_snapshot(label, ts);
         let frozen_epoch = {
-            let ep = self.epochs.read().unwrap();
+            let ep = self.epochs_r();
             let (frozen, next) = ep.peek_checkpoint();
             ep.ensure_epoch_dir(next)?;
             frozen
         };
         // Journal before mutating live epoch state so a failed append never leaves an unreplayable epoch.
         self.append_journal(&JournalOp::EpochPush { epoch_id: frozen_epoch, label: label.to_string(), timestamp: ts })?;
-        let pushed = self.epochs.write().unwrap().push_checkpoint(snapshot)?;
+        let pushed = self.epochs_w().push_checkpoint(snapshot)?;
         debug_assert_eq!(pushed, frozen_epoch);
         Ok(frozen_epoch)
     }
@@ -1552,46 +1582,49 @@ impl LineVfs {
     /// inode generations so kernel VFS adapters (e.g. Linux FUSE `Notifier`) can immediately
     /// purge cached dentries and pagecache.
     pub fn rollback_with_invalidations(&self, epoch: u64) -> VfsResult<Vec<InvalidationTarget>> {
-        let _eg = self.epoch_lock.write().unwrap();
+        let _eg = self.epoch_w();
         self.ensure_writable()?;
         let (snap, new_active) = {
-            let ep = self.epochs.read().unwrap();
+            let ep = self.epochs_r();
             let (snap, next) = ep.peek_rollback(epoch)?;
             ep.ensure_epoch_dir(next)?;
             (snap, next)
         };
 
-        let mut extra_paths: HashSet<String> = self.dirty_paths.read().unwrap().clone();
+        let mut extra_paths: HashSet<String> = self.dirty_r().clone();
         extra_paths.extend(snap.dirty_paths.iter().cloned());
         extra_paths.extend(snap.root_whiteouts.iter().cloned());
         extra_paths.extend(snap.entries.iter().map(|entry| entry.rel_path.clone()));
         let targets = self.collect_invalidation_targets(&extra_paths);
 
-        // Journal before discarding active backing files or mutating live state.
+        // Journal and sync BEFORE discarding active backing files or mutating live state.
         self.append_journal(&JournalOp::EpochRollback { target_epoch: epoch, new_active_epoch: new_active })?;
+        self.journal_l().sync()?;
         self.restore_overlay_snapshot(&snap, true)?;
-        self.epochs.write().unwrap().rollback(epoch)?;
-        debug_assert_eq!(self.epochs.read().unwrap().active_epoch(), new_active);
+        let live_epochs: HashSet<u64> =
+            self.slab.all_non_root_inodes().into_iter().filter_map(|n| n.lock_state().upper_epoch).collect();
+        self.epochs_w().rollback(epoch, &live_epochs)?;
+        debug_assert_eq!(self.epochs_r().active_epoch(), new_active);
         Ok(targets)
     }
 
     pub fn epochs(&self) -> Vec<EpochInfo> {
-        self.epochs.read().unwrap().list_epochs()
+        self.epochs_r().list_epochs()
     }
 
     /// `< 1 ms` CoW fork of this live dirty line into `dst_state_dir` sharing the exact
     /// same process-wide `Arc<TreeCache>` and `ObjectPool`.
     pub fn fork_state(&self, dst_state_dir: impl AsRef<Path>, new_line_name: impl Into<String>) -> VfsResult<LineVfs> {
-        let _eg = self.epoch_lock.write().unwrap();
+        let _eg = self.epoch_w();
         self.ensure_open()?;
         let dst_state_dir = dst_state_dir.as_ref().to_path_buf();
         ensure_owner_dir(&dst_state_dir)?;
 
         // Flush our journal so the fork's journal is completely up-to-date.
-        self.journal.lock().unwrap().sync()?;
+        self.journal_l().sync()?;
 
         // Clone epoch files CoW (`clonefile` / `FICLONE`) + snapshot metadata.
-        let forked_epochs = self.epochs.read().unwrap().clone_for_fork(&dst_state_dir)?;
+        let forked_epochs = self.epochs_r().clone_for_fork(&dst_state_dir)?;
 
         // Copy/reflink the journal file into dst_state_dir.
         let src_journal = self.state_dir.join("journal.bin");
@@ -1602,9 +1635,9 @@ impl LineVfs {
 
         let (ts, _) = wall_clock_now();
         let snap = self.capture_overlay_snapshot("fork", ts);
-        let managed = self.managed_links.read().unwrap().clone();
+        let managed = self.managed_r().clone();
         let (journal, _) = MetadataJournal::open_and_replay(&dst_journal)?;
-        let layers = self.layers.read().unwrap().clone();
+        let layers = self.layers_r().clone();
         let cfg = LineConfig::new(
             new_line_name,
             dst_state_dir,
@@ -1615,7 +1648,7 @@ impl LineVfs {
         );
         let forked = Self::new_instance(cfg, forked_epochs, journal, self.write_policy.read().unwrap().clone());
 
-        forked.next_link_id.store(self.next_link_id.load(Ordering::Acquire), Ordering::Release);
+        forked.next_link_id.store(self.next_link_id.load(Acquire), Release);
         forked.restore_overlay_snapshot(&snap, false)?;
         // Managed targets belong to the parent. Durably clear inherited keys in the
         // copied journal without reinstalling them over the restored snapshot.
@@ -1647,10 +1680,10 @@ impl LineVfs {
         reset_upper: bool,
         clear_paths: &[String],
     ) -> VfsResult<Vec<InvalidationTarget>> {
-        let _eg = self.epoch_lock.write().unwrap();
+        let _eg = self.epoch_w();
         self.ensure_writable()?;
-        let old_dirty: HashSet<String> = self.dirty_paths.read().unwrap().clone();
-        let old_root_bindings = layers_to_root_bindings(&self.layers.read().unwrap());
+        let old_dirty: HashSet<String> = self.dirty_r().clone();
+        let old_root_bindings = layers_to_root_bindings(&self.layers_r());
 
         let root_bindings = layers_to_root_bindings(&new_layers);
 
@@ -1667,8 +1700,8 @@ impl LineVfs {
                 rst.lower_ref = Some(LowerRef::Dirs(root_bindings));
                 rst.dir = Some(DirState::default());
             }
-            let obsolete = self.epochs.write().unwrap().reset_all()?;
-            self.dirty_paths.write().unwrap().clear();
+            let obsolete = self.epochs_w().reset_all()?;
+            self.dirty_w().clear();
             self.reapply_managed_links()?;
             self.fsmonitor.record_reset(old_dirty);
             self.compact_journal_locked()?;
@@ -1701,7 +1734,7 @@ impl LineVfs {
             self.mtime_policy.set_baseline_mtime(bm);
         }
 
-        let mut dirty = self.dirty_paths.write().unwrap();
+        let mut dirty = self.dirty_w();
         let mut targets = Vec::new();
         let mut deferred_upper = Vec::new();
         {
@@ -1763,7 +1796,7 @@ impl LineVfs {
         self.fsmonitor.record_changes(affected);
         // Live VFS checkpoints are scoped to the current lower base; expire rollback snapshots
         // without deleting epoch files that active overlay inodes or open descriptors still use.
-        self.epochs.write().unwrap().expire_checkpoints();
+        self.epochs_w().expire_checkpoints();
         self.compact_journal_locked()?;
         // Remove obsolete upper backing files ONLY AFTER the compacted journal is durably published.
         for (urel, uep) in deferred_upper {
@@ -1777,8 +1810,8 @@ impl LineVfs {
     pub fn unmount(&self) {
         self.fd_cache.clear();
         self.readdir_cache.clear();
-        self.xattrs.lock().unwrap().clear();
-        let _ = self.journal.lock().unwrap().sync();
+        self.xattrs_l().clear();
+        let _ = self.journal_l().sync();
         *self.overlap_registry.write().unwrap() = None;
     }
 
@@ -1999,11 +2032,11 @@ impl LineVfs {
 
     fn compact_journal_locked(&self) -> VfsResult<()> {
         let (ts, _) = wall_clock_now();
-        let cur_root = layers_to_root_bindings(&self.layers.read().unwrap());
+        let cur_root = layers_to_root_bindings(&self.layers_r());
         let mut snap = self.capture_overlay_snapshot("compact", ts);
-        let active_epoch = self.epochs.read().unwrap().active_epoch();
+        let active_epoch = self.epochs_r().active_epoch();
         self.materialize_relocated_snapshot(&mut snap, active_epoch, &cur_root)?;
-        let mut frozen = self.epochs.read().unwrap().frozen_snapshots();
+        let mut frozen = self.epochs_r().frozen_snapshots();
         let mut ops = Vec::new();
 
         // Public compaction (`switch_base`) expires rollback checkpoints first, so `frozen` is
@@ -2011,7 +2044,7 @@ impl LineVfs {
         // records do not carry per-install IDs.
         for (idx, (epoch_id, fsnap)) in frozen.iter_mut().enumerate() {
             self.materialize_relocated_snapshot(fsnap, *epoch_id, &cur_root)?;
-            self.epochs.write().unwrap().replace_frozen_snapshot(*epoch_id, fsnap.clone());
+            self.epochs_w().replace_frozen_snapshot(*epoch_id, fsnap.clone());
             if idx > 0 {
                 ops.push(JournalOp::Demote { path: String::new() });
             }
@@ -2025,21 +2058,21 @@ impl LineVfs {
             ops.push(JournalOp::Demote { path: String::new() });
         }
         Self::append_snapshot_ops(&snap, &mut ops);
-        self.journal.lock().unwrap().compact(&ops)?;
-        self.journal_torn.store(false, Ordering::Release);
+        self.journal_l().compact(&ops)?;
+        self.journal_torn.store(false, Release);
         Ok(())
     }
 
     fn append_journal(&self, op: &JournalOp) -> VfsResult<()> {
-        let mut journal = self.journal.lock().unwrap();
-        journal.append(op).map(drop).inspect_err(|_| self.journal_torn.store(journal.is_torn(), Ordering::Release))
+        let mut journal = self.journal_l();
+        journal.append(op).map(drop).inspect_err(|_| self.journal_torn.store(journal.is_torn(), Release))
     }
 
     fn record_dirty_local(&self, rel_path: &str) {
         if rel_path.is_empty() {
             return;
         }
-        let mut g = self.dirty_paths.write().unwrap();
+        let mut g = self.dirty_w();
         if !g.contains(rel_path) {
             g.insert(rel_path.to_string());
         }
@@ -2271,7 +2304,7 @@ impl LineVfs {
 
     fn check_inode_write_allowed(&self, rel_path: Option<&str>) -> VfsResult<()> {
         self.ensure_writable()?;
-        if !self.has_write_policy.load(Ordering::Acquire) {
+        if !self.has_write_policy.load(Acquire) {
             return Ok(());
         }
         let policy = self.write_policy.read().unwrap();
@@ -2283,7 +2316,7 @@ impl LineVfs {
 
     fn check_child_write_allowed(&self, parent: u64, name: &str, is_mkdir: bool) -> VfsResult<()> {
         self.ensure_writable()?;
-        if !self.has_write_policy.load(Ordering::Acquire) {
+        if !self.has_write_policy.load(Acquire) {
             return Ok(());
         }
         let policy = self.write_policy.read().unwrap();
@@ -2326,7 +2359,7 @@ impl LineVfs {
         }
 
         for node in self.slab.all_non_root_inodes() {
-            let cur_parent = node.parent_ino.load(Ordering::Acquire);
+            let cur_parent = node.parent_ino.load(Acquire);
             let (attached, detached_parent, name, whiteouts) = {
                 let st = node.lock_state();
                 let wos = st.dir.as_ref().map(|d| d.whiteouts.iter().cloned().collect::<Vec<_>>()).unwrap_or_default();
@@ -2372,7 +2405,7 @@ impl LineVfs {
     /// Copy a lower blob into a new upper file of `epoch`. Returns its relative path, path and size.
     fn copy_lower_to_upper(&self, lower_ref: Option<&LowerRef>, epoch: u64) -> VfsResult<(String, PathBuf, u64)> {
         let bytes = self.read_lower_blob(lower_ref)?;
-        let (_, rel, abs) = self.epochs.read().unwrap().alloc_upper_in_epoch(epoch)?;
+        let (_, rel, abs) = self.epochs_r().alloc_upper_in_epoch(epoch)?;
         let mut f = File::create(&abs)?;
         ensure_owner_rw_file(&abs)?;
         f.write_all(&bytes)?;
@@ -2382,44 +2415,44 @@ impl LineVfs {
     /// Ensure `node` has a writable upper file inside `active_epoch`.
     /// Drops any stale read FDs on copy-up or CoW epoch transition!
     fn ensure_writable_upper(&self, node: &Arc<Inode>) -> VfsResult<(String, u64, PathBuf)> {
-        let active_epoch = self.epochs.read().unwrap().active_epoch();
-        if node.in_upper.load(Ordering::Acquire) {
+        let active_epoch = self.epochs_r().active_epoch();
+        if node.in_upper.load(Acquire) {
             let st = node.lock_state();
             if st.upper_epoch == Some(active_epoch)
                 && let Some(ref rel) = st.upper_rel_path
             {
-                return Ok((rel.clone(), active_epoch, self.epochs.read().unwrap().resolve_upper_path(rel)));
+                return Ok((rel.clone(), active_epoch, self.epochs_r().resolve_upper_path(rel)));
             }
         }
         let (is_upper, old_rel, lower_ref) = {
             let st = node.lock_state();
-            (node.in_upper.load(Ordering::Acquire), st.upper_rel_path.clone(), st.lower_ref.clone())
+            (node.in_upper.load(Acquire), st.upper_rel_path.clone(), st.lower_ref.clone())
         };
         let ((new_epoch, new_rel, new_abs), copied_size) = if is_upper {
             let old = old_rel.as_deref().ok_or_else(|| VfsError::Io("upper file missing path".into()))?;
-            (self.epochs.read().unwrap().cow_clone_to_active(old)?, None)
+            (self.epochs_r().cow_clone_to_active(old)?, None)
         } else {
             let (rel, abs, size) = self.copy_lower_to_upper(lower_ref.as_ref(), active_epoch)?;
             ((active_epoch, rel, abs), Some(size))
         };
         let mut st = node.lock_state();
-        if node.in_upper.load(Ordering::Acquire)
+        if node.in_upper.load(Acquire)
             && st.upper_epoch == Some(active_epoch)
             && let Some(ref w) = st.upper_rel_path
         {
             let _ = fs::remove_file(&new_abs);
-            return Ok((w.clone(), active_epoch, self.epochs.read().unwrap().resolve_upper_path(w)));
+            return Ok((w.clone(), active_epoch, self.epochs_r().resolve_upper_path(w)));
         }
         // Sync verified lower length before exposing the upper file so copy-up write/truncate
         // can never trim verified content against a stale or damaged header size.
         if let Some(sz) = copied_size {
-            node.size.store(sz, Ordering::Release);
+            node.size.store(sz, Release);
         }
         // Update upper backing path first, then drop cached FDs + bump inval_gen under lock
         // so concurrent readers cannot re-insert the old frozen backing descriptor.
         st.upper_rel_path = Some(new_rel.clone());
         st.upper_epoch = Some(new_epoch);
-        node.in_upper.store(true, Ordering::Release);
+        node.in_upper.store(true, Release);
         self.fd_cache.drop_all_for_ino(node.ino);
         Ok((new_rel, new_epoch, new_abs))
     }
@@ -2439,15 +2472,15 @@ impl LineVfs {
         new_size: u64,
         commit: impl FnOnce(String, u64) -> VfsResult<()>,
     ) -> VfsResult<()> {
-        let active_epoch = self.epochs.read().unwrap().active_epoch();
+        let active_epoch = self.epochs_r().active_epoch();
 
         if new_size == 0 {
             let mut st = node.lock_state();
-            if node.in_upper.load(Ordering::Acquire)
+            if node.in_upper.load(Acquire)
                 && st.upper_epoch == Some(active_epoch)
                 && let Some(rel) = st.upper_rel_path.clone()
             {
-                let abs = self.epochs.read().unwrap().resolve_upper_path(&rel);
+                let abs = self.epochs_r().resolve_upper_path(&rel);
                 let f = OpenOptions::new().write(true).open(&abs)?;
                 commit(rel, active_epoch)?;
                 self.fd_cache.drop_all_for_ino(node.ino);
@@ -2455,7 +2488,7 @@ impl LineVfs {
                 return Ok(());
             }
             // Lower file OR frozen epoch file -> directly create empty 0-byte upper file!
-            let (ep, rel, abs) = self.epochs.read().unwrap().alloc_upper_rel_path()?;
+            let (ep, rel, abs) = self.epochs_r().alloc_upper_rel_path()?;
             File::create(&abs)?;
             ensure_owner_rw_file(&abs)?;
             if let Err(e) = commit(rel.clone(), ep) {
@@ -2465,13 +2498,13 @@ impl LineVfs {
             self.fd_cache.drop_all_for_ino(node.ino);
             st.upper_rel_path = Some(rel);
             st.upper_epoch = Some(ep);
-            node.in_upper.store(true, Ordering::Release);
+            node.in_upper.store(true, Release);
             return Ok(());
         }
 
         let (rel, ep, abs) = self.ensure_writable_upper(node)?;
         let f = self.fd_cache.get_or_open_write(node.ino, &abs)?;
-        let old_size = node.size.load(Ordering::Acquire);
+        let old_size = node.size.load(Acquire);
         if new_size <= old_size {
             commit(rel, ep)?;
             cut_committed(&f, new_size);
@@ -2487,7 +2520,7 @@ impl LineVfs {
     }
 
     fn maybe_remove_upper_file(&self, rel: &str, ep: u64) {
-        let epochs = self.epochs.read().unwrap();
+        let epochs = self.epochs_r();
         if !epochs.is_epoch_frozen(ep) {
             let _ = fs::remove_file(epochs.resolve_upper_path(rel));
         }
@@ -2498,7 +2531,7 @@ impl LineVfs {
             return;
         }
         self.fd_cache.drop_all_for_ino(node.ino);
-        self.xattrs.lock().unwrap().remove(&(node.ino, node.generation.load(Ordering::Acquire)));
+        self.xattrs_l().remove(&(node.ino, node.generation.load(Acquire)));
         if node.kind == FileType::Directory {
             self.readdir_cache.evict_dir(node.ino);
         }
@@ -2516,7 +2549,7 @@ impl LineVfs {
         // Keep FSKit from reopening the item between clearing its state and freeing the slot.
         let mut held = self.fskit_writers.lock().unwrap();
         held.remove(&ino);
-        self.open_writers.lock().unwrap().remove(&ino);
+        self.writers_l().remove(&ino);
         self.slab.free(ino);
     }
 
@@ -2614,7 +2647,7 @@ impl LineVfs {
             (dir.opaque, dir.whiteouts.clone(), dir.child_pairs())
         };
 
-        let cur_root = layers_to_root_bindings(&self.layers.read().unwrap());
+        let cur_root = layers_to_root_bindings(&self.layers_r());
         let mut entries = Vec::new();
         self.collect_snapshot_children(
             "",
@@ -2626,17 +2659,17 @@ impl LineVfs {
         );
 
         OverlaySnapshot {
-            epoch_id: self.epochs.read().unwrap().active_epoch(),
+            epoch_id: self.epochs_r().active_epoch(),
             label: label.to_string(),
             created_at,
             root_opaque,
             root_whiteouts,
-            root_mode: root.mode.load(Ordering::Acquire),
+            root_mode: root.mode.load(Acquire),
             root_mtime: root.get_mtime(),
-            root_explicit_mtime: root.has_explicit_mtime.load(Ordering::Acquire),
+            root_explicit_mtime: root.has_explicit_mtime.load(Acquire),
             entries,
-            dirty_paths: self.dirty_paths.read().unwrap().clone(),
-            managed_links: self.managed_links.read().unwrap().clone(),
+            dirty_paths: self.dirty_r().clone(),
+            managed_links: self.managed_r().clone(),
             managed_link_ids: self.managed_link_ids.read().unwrap().clone(),
         }
     }
@@ -2655,10 +2688,10 @@ impl LineVfs {
                 continue;
             };
             let rel_path = join_rel(prefix, name);
-            let in_upper = node.in_upper.load(Ordering::Acquire);
-            let explicit_mtime = node.has_explicit_mtime.load(Ordering::Acquire);
-            let mode = node.mode.load(Ordering::Acquire);
-            let size = node.size.load(Ordering::Acquire);
+            let in_upper = node.in_upper.load(Acquire);
+            let explicit_mtime = node.has_explicit_mtime.load(Acquire);
+            let mode = node.mode.load(Acquire);
+            let size = node.size.load(Acquire);
             let (mtime, mtime_nsec) = node.get_mtime();
 
             let kind = match node.kind {
@@ -2677,7 +2710,7 @@ impl LineVfs {
                         }
                         _ => true,
                     };
-                    let has_explicit_mode = differs_from_parent || self.dirty_paths.read().unwrap().contains(&rel_path);
+                    let has_explicit_mode = differs_from_parent || self.dirty_r().contains(&rel_path);
                     if !explicit_mtime && !has_explicit_mode {
                         continue;
                     }
@@ -2758,7 +2791,7 @@ impl LineVfs {
                         || dir_mode_changed
                         || !sub_entries.is_empty()
                         || relocated_lref.is_some()
-                        || self.dirty_paths.read().unwrap().contains(&rel_path)
+                        || self.dirty_r().contains(&rel_path)
                     {
                         out.push(SnapshotEntry {
                             rel_path,
@@ -2840,13 +2873,13 @@ impl LineVfs {
     fn materialize_leaf_to_upper(&self, node: &Arc<Inode>) -> VfsResult<()> {
         node.touch();
         match node.kind {
-            FileType::Regular if !node.in_upper.load(Ordering::Acquire) => {
+            FileType::Regular if !node.in_upper.load(Acquire) => {
                 let _ = self.ensure_writable_upper(node)?;
             }
-            FileType::Symlink if !node.in_upper.load(Ordering::Acquire) => {
+            FileType::Symlink if !node.in_upper.load(Acquire) => {
                 let target = self.readlink_node(node)?;
                 node.lock_state().symlink_target.get_or_insert(target);
-                node.in_upper.store(true, Ordering::Release);
+                node.in_upper.store(true, Release);
             }
             _ => {}
         }
@@ -2914,7 +2947,7 @@ impl LineVfs {
         };
         match node.kind {
             FileType::Regular if entry.kind != EntryKind::Symlink => {
-                let cur_mode = node.mode.load(Ordering::Acquire);
+                let cur_mode = node.mode.load(Acquire);
                 let lower_exec = entry.kind == EntryKind::Executable || (entry.mode & 0o111) != 0;
                 let mode_ok = match binding.tree_ref {
                     LowerTreeRef::Git(_) => ((cur_mode & 0o111) != 0) == lower_exec,
@@ -3060,14 +3093,14 @@ impl LineVfs {
             let crel = join_rel(dir_rel, &cname);
             if child.kind == FileType::Directory {
                 self.preflight_detached_dirs(cino, &crel, dir_stays_opaque, old_root, new_root, clear_paths)?;
-            } else if !child.in_upper.load(Ordering::Acquire)
+            } else if !child.in_upper.load(Acquire)
                 && (dir_stays_opaque
                     || (self.lower_blob_matches_new(&child, new_root, &crel).is_none()
                         && (dir_was_detached
                             || clear_paths.iter().any(|c| c == &crel)
-                            || self.dirty_paths.read().unwrap().contains(&crel)
-                            || child.has_explicit_mtime.load(Ordering::Acquire)
-                            || child.writable_opens.load(Ordering::Acquire) > 0)))
+                            || self.dirty_r().contains(&crel)
+                            || child.has_explicit_mtime.load(Acquire)
+                            || child.writable_opens.load(Acquire) > 0)))
             {
                 if child.kind == FileType::Regular {
                     let _ = self.read_lower_blob(child.lock_state().lower_ref.as_ref())?;
@@ -3102,7 +3135,7 @@ impl LineVfs {
             dir_node.touch();
             if !dir_was_detached {
                 if new_bindings.is_none() {
-                    dir_node.in_upper.store(true, Ordering::Release);
+                    dir_node.in_upper.store(true, Release);
                 }
                 dir_node.lock_state().lower_ref = new_bindings.map(LowerRef::Dirs);
             } else {
@@ -3122,7 +3155,7 @@ impl LineVfs {
                         d.whiteouts.clear();
                     }
                     st.lower_ref = None;
-                    dir_node.in_upper.store(true, Ordering::Release);
+                    dir_node.in_upper.store(true, Release);
                 } else {
                     let nb = new_bindings.as_ref().unwrap();
                     let cur_children: HashSet<String> = dir_node
@@ -3176,8 +3209,8 @@ impl LineVfs {
                 continue;
             }
             // A file open for writing can still change through a mapping: it stays attached and dirty.
-            let open_rel = (child.writable_opens.load(Ordering::Acquire) > 0).then(|| crel.clone());
-            if ctx.clear_set.contains(crel.as_str()) && !dir_stays_opaque && child.writable_opens.load(Ordering::Acquire) == 0 {
+            let open_rel = (child.writable_opens.load(Acquire) > 0).then(|| crel.clone());
+            if ctx.clear_set.contains(crel.as_str()) && !dir_stays_opaque && child.writable_opens.load(Acquire) == 0 {
                 if let Some((new_lref, new_size)) = self.inode_matches_new_lower(&child, ctx.new_root, &crel) {
                     self.fd_cache.drop_all_for_ino(cino);
                     child.touch();
@@ -3186,9 +3219,9 @@ impl LineVfs {
                         let mut cst = child.lock_state();
                         cst.lower_ref = Some(new_lref);
                         cst.symlink_target = None;
-                        child.in_upper.store(false, Ordering::Release);
-                        child.has_explicit_mtime.store(false, Ordering::Release);
-                        child.size.store(new_size, Ordering::Release);
+                        child.in_upper.store(false, Release);
+                        child.has_explicit_mtime.store(false, Release);
+                        child.size.store(new_size, Release);
                         cst.upper_rel_path.take().zip(cst.upper_epoch.take())
                     };
                     if let Some(d) = dir_node.lock_state().dir.as_mut() {
@@ -3199,13 +3232,13 @@ impl LineVfs {
                     }
                     ctx.dirty.remove(&crel);
                     ctx.targets.push(InvalidationTarget { parent_ino: dir_ino, name: cname, ino: Some(cino) });
-                } else if !child.in_upper.load(Ordering::Acquire) {
+                } else if !child.in_upper.load(Acquire) {
                     if self.lower_blob_matches_new(&child, ctx.new_root, &crel).is_none() {
                         self.materialize_leaf_to_upper(&child)?;
                     }
                     ctx.dirty.insert(crel);
                 }
-            } else if !child.in_upper.load(Ordering::Acquire) {
+            } else if !child.in_upper.load(Acquire) {
                 if dir_stays_opaque {
                     self.materialize_leaf_to_upper(&child)?;
                     ctx.dirty.insert(crel);
@@ -3215,7 +3248,7 @@ impl LineVfs {
                     }
                 } else if dir_was_detached
                     || ctx.dirty.contains(&crel)
-                    || child.has_explicit_mtime.load(Ordering::Acquire)
+                    || child.has_explicit_mtime.load(Acquire)
                     || self.lower_blob_matches_new(&child, ctx.old_root, &crel).is_none()
                 {
                     self.materialize_leaf_to_upper(&child)?;
@@ -3248,20 +3281,20 @@ impl LineVfs {
                     && d.children.iter().all(|(cname, &ino)| {
                         let crel = join_rel(dir_rel, cname);
                         self.slab.get(ino).is_none_or(|n| {
-                            !n.in_upper.load(Ordering::Acquire)
-                                && n.writable_opens.load(Ordering::Acquire) == 0
-                                && (n.kind == FileType::Directory || !n.has_explicit_mtime.load(Ordering::Acquire))
+                            !n.in_upper.load(Acquire)
+                                && n.writable_opens.load(Acquire) == 0
+                                && (n.kind == FileType::Directory || !n.has_explicit_mtime.load(Acquire))
                                 && !ctx.dirty.contains(&crel)
                         })
                     })
             });
             if dir_clean {
                 dir_node.touch();
-                dir_node.in_upper.store(false, Ordering::Release);
-                let mode_matches = (dir_node.mode.load(Ordering::Acquire) & 0o777) == (lower_mode & 0o777);
+                dir_node.in_upper.store(false, Release);
+                let mode_matches = (dir_node.mode.load(Acquire) & 0o777) == (lower_mode & 0o777);
                 if ctx.clear_set.contains(dir_rel) || mode_matches {
                     if ctx.clear_set.contains(dir_rel) {
-                        dir_node.has_explicit_mtime.store(false, Ordering::Release);
+                        dir_node.has_explicit_mtime.store(false, Release);
                     }
                     ctx.dirty.remove(dir_rel);
                 }
@@ -3282,16 +3315,16 @@ impl LineVfs {
         }
         match node.kind {
             FileType::Regular => {
-                if !node.in_upper.load(Ordering::Acquire) {
+                if !node.in_upper.load(Acquire) {
                     let old_lref = node.lock_state().lower_ref.clone()?;
                     if lower_ref_same(&old_lref, &new_lref) {
-                        return Some((new_lref, node.size.load(Ordering::Acquire)));
+                        return Some((new_lref, node.size.load(Acquire)));
                     }
                     let new_bytes = self.read_lower_blob(Some(&new_lref)).ok()?;
                     let old_bytes = self.read_lower_blob(Some(&old_lref)).ok()?;
                     return (*old_bytes == *new_bytes).then_some((new_lref, new_bytes.len() as u64));
                 }
-                let cur_sz = node.size.load(Ordering::Acquire);
+                let cur_sz = node.size.load(Acquire);
                 if let Ok(Some(ResolvedLower::NonDir { entry, .. })) = self.resolve_lower_path(new_root_bindings, rel_path)
                     && entry.size > 0
                     && cur_sz != entry.size
@@ -3299,7 +3332,7 @@ impl LineVfs {
                     return None;
                 }
                 let urel = node.lock_state().upper_rel_path.clone()?;
-                let mut cur_bytes = fs::read(self.epochs.read().unwrap().resolve_upper_path(&urel)).ok()?;
+                let mut cur_bytes = fs::read(self.epochs_r().resolve_upper_path(&urel)).ok()?;
                 cur_bytes.truncate(usize::try_from(cur_sz).ok()?);
                 if let LowerRef::GitBlob(oid) = &new_lref {
                     return (layr_objects::git_hash_with(oid.algo(), layr_objects::GitObjKind::Blob, &cur_bytes) == *oid)
@@ -3309,10 +3342,10 @@ impl LineVfs {
                 (cur_bytes == *new_bytes).then_some((new_lref, new_bytes.len() as u64))
             }
             FileType::Symlink => {
-                if !node.in_upper.load(Ordering::Acquire)
+                if !node.in_upper.load(Acquire)
                     && node.lock_state().lower_ref.as_ref().is_some_and(|old| lower_ref_same(old, &new_lref))
                 {
-                    return Some((new_lref, node.size.load(Ordering::Acquire)));
+                    return Some((new_lref, node.size.load(Acquire)));
                 }
                 let cur_target = self.readlink_node(node).ok()?;
                 let new_target = self.lower_symlink_target(Some(new_lref.clone())).ok()?;
@@ -3326,9 +3359,9 @@ impl LineVfs {
         self.fd_cache.clear();
         self.readdir_cache.clear();
         // Every generation changes below, so no stored attribute stays reachable.
-        self.xattrs.lock().unwrap().clear();
+        self.xattrs_l().clear();
         for node in self.slab.all_non_root_inodes() {
-            let prev_parent = node.parent_ino.load(Ordering::Acquire);
+            let prev_parent = node.parent_ino.load(Acquire);
             {
                 let mut st = node.lock_state();
                 st.attached = false;
@@ -3338,10 +3371,10 @@ impl LineVfs {
                 if clear_upper {
                     st.upper_rel_path = None;
                     st.upper_epoch = None;
-                    node.in_upper.store(false, Ordering::Release);
+                    node.in_upper.store(false, Release);
                 }
             }
-            node.parent_ino.store(0, Ordering::Release);
+            node.parent_ino.store(0, Release);
             if node.lookup_count() == 0 {
                 self.free_inode(node.ino);
             }
@@ -3350,16 +3383,16 @@ impl LineVfs {
     }
 
     fn restore_overlay_snapshot(&self, snap: &OverlaySnapshot, reconcile_managed: bool) -> VfsResult<()> {
-        let old_dirty: HashSet<String> = self.dirty_paths.read().unwrap().clone();
+        let old_dirty: HashSet<String> = self.dirty_r().clone();
         self.detach_all_non_root_inodes(false);
 
         // Restore root directory state.
-        let root_bindings = layers_to_root_bindings(&self.layers.read().unwrap());
+        let root_bindings = layers_to_root_bindings(&self.layers_r());
         {
             let root = self.slab.root();
-            root.mode.store(snap.root_mode, Ordering::Release);
+            root.mode.store(snap.root_mode, Release);
             root.set_mtime(snap.root_mtime);
-            root.has_explicit_mtime.store(snap.root_explicit_mtime, Ordering::Release);
+            root.has_explicit_mtime.store(snap.root_explicit_mtime, Release);
             let mut rst = root.lock_state();
             rst.lower_ref = Some(LowerRef::Dirs(root_bindings.clone()));
             rst.dir = Some(DirState {
@@ -3438,7 +3471,7 @@ impl LineVfs {
         }
 
         // Restore dirty paths & notify FsMonitorLog.
-        *self.dirty_paths.write().unwrap() = snap.dirty_paths.clone();
+        *self.dirty_w() = snap.dirty_paths.clone();
         let affected: HashSet<String> = old_dirty.union(&snap.dirty_paths).cloned().collect();
         self.fsmonitor.record_reset(affected);
         Ok(())
@@ -3452,7 +3485,7 @@ impl LineVfs {
         // Pre-scan all journaled upper files so any allocation during replay never collides with a later `u_<seq>`.
         let mut max_replayed_upper_epoch: u64 = 0;
         {
-            let mut ep = self.epochs.write().unwrap();
+            let mut ep = self.epochs_w();
             for op in ops {
                 match op {
                     JournalOp::Create { upper_file, epoch, .. }
@@ -3493,7 +3526,7 @@ impl LineVfs {
                 }
                 JournalOp::Truncate { path, upper_file, epoch, size, mtime, mtime_nsec } => {
                     let norm = normalize_rel_path(path)?;
-                    let mode = self.resolve_path(&norm).map_or(0o644, |n| n.mode.load(Ordering::Acquire));
+                    let mode = self.resolve_path(&norm).map_or(0o644, |n| n.mode.load(Acquire));
                     self.replay_upper_file(&norm, upper_file, *epoch, *size, mode, (*mtime, *mtime_nsec))?;
                     self.mark_dirty_path(&norm);
                 }
@@ -3502,9 +3535,9 @@ impl LineVfs {
                     let (parent, base) = self.resolve_parent_dir(&norm, Some((*mtime, *mtime_nsec)))?;
                     if let Ok(existing) = self.resolve_child(parent.ino, &base, false) {
                         if existing.kind == FileType::Directory {
-                            existing.mode.store(*mode & 0o7777, Ordering::Release);
+                            existing.mode.store(*mode & 0o7777, Release);
                             existing.set_mtime((*mtime, *mtime_nsec));
-                            existing.in_upper.store(true, Ordering::Release);
+                            existing.in_upper.store(true, Release);
                             if *opaque && let Some(d) = existing.lock_state().dir.as_mut() {
                                 d.opaque = true;
                             }
@@ -3568,7 +3601,7 @@ impl LineVfs {
                 JournalOp::Chmod { path, mode } => {
                     if let Ok(norm) = normalize_meta_path(path) {
                         if let Some(n) = self.resolve_path(&norm) {
-                            n.mode.store(*mode & 0o7777, Ordering::Release);
+                            n.mode.store(*mode & 0o7777, Release);
                         }
                         self.mark_dirty_path(&norm);
                     }
@@ -3578,15 +3611,15 @@ impl LineVfs {
                         && let Some(n) = self.resolve_path(&norm)
                     {
                         n.set_mtime((*mtime, *mtime_nsec));
-                        n.has_explicit_mtime.store(true, Ordering::Release);
+                        n.has_explicit_mtime.store(true, Release);
                     }
                 }
                 JournalOp::EpochPush { epoch_id, label, timestamp } => {
                     let snap = self.capture_overlay_snapshot(label, *timestamp);
-                    self.epochs.write().unwrap().replay_push_checkpoint(*epoch_id, snap)?;
+                    self.epochs_w().replay_push_checkpoint(*epoch_id, snap)?;
                 }
                 JournalOp::EpochRollback { target_epoch, new_active_epoch } => {
-                    let snap = self.epochs.write().unwrap().replay_rollback(*target_epoch, *new_active_epoch)?;
+                    let snap = self.epochs_w().replay_rollback(*target_epoch, *new_active_epoch)?;
                     self.restore_overlay_snapshot(&snap, true)?;
                 }
                 JournalOp::Demote { .. } => {
@@ -3594,12 +3627,12 @@ impl LineVfs {
                     if let Some(d) = self.slab.root().lock_state().dir.as_mut() {
                         *d = DirState::default();
                     }
-                    self.dirty_paths.write().unwrap().clear();
+                    self.dirty_w().clear();
                     self.reapply_managed_links()?;
                 }
             }
         }
-        self.epochs.write().unwrap().ensure_active_epoch_at_least(max_replayed_upper_epoch)?;
+        self.epochs_w().ensure_active_epoch_at_least(max_replayed_upper_epoch)?;
         Ok(())
     }
 
@@ -3615,10 +3648,10 @@ impl LineVfs {
         let (parent, base) = self.resolve_parent_dir(rel_path, Some((mtime, mtime_nsec)))?;
         if let Ok(existing) = self.resolve_child(parent.ino, &base, false) {
             if existing.kind == FileType::Regular {
-                existing.size.store(size, Ordering::Release);
-                existing.mode.store(mode & 0o7777, Ordering::Release);
+                existing.size.store(size, Release);
+                existing.mode.store(mode & 0o7777, Release);
                 existing.set_mtime((mtime, mtime_nsec));
-                existing.in_upper.store(true, Ordering::Release);
+                existing.in_upper.store(true, Release);
                 let mut st = existing.lock_state();
                 st.upper_rel_path = Some(upper_file.to_string());
                 st.upper_epoch = Some(epoch);
@@ -3650,7 +3683,7 @@ impl LineVfs {
             let mut sst = src.lock_state();
             if let Some(target) = promoted_link {
                 sst.symlink_target.get_or_insert(target);
-                src.in_upper.store(true, Ordering::Release);
+                src.in_upper.store(true, Release);
             }
             sst.name = new_name.to_string();
             if src.kind == FileType::Directory
@@ -3661,7 +3694,7 @@ impl LineVfs {
                 d.opaque = true;
             }
         }
-        src.parent_ino.store(new_parent, Ordering::Release);
+        src.parent_ino.store(new_parent, Release);
     }
 
     fn can_place_managed_link(&self, rel_path: &str, allow_existing_leaf: bool) -> bool {
@@ -3690,7 +3723,7 @@ impl LineVfs {
     /// link relocate back to their snapshot path unless that path is reserved by a staying link;
     /// newer or retargeted links (fresh ID) stay at their current path when free.
     fn reconcile_managed_links_for_snapshot(&self, snap: &OverlaySnapshot) -> VfsResult<()> {
-        let cur = self.managed_links.read().unwrap().clone();
+        let cur = self.managed_r().clone();
         let cur_ids = self.managed_link_ids.read().unwrap().clone();
         if cur.is_empty() {
             return Ok(());
@@ -3737,13 +3770,13 @@ impl LineVfs {
                 next_ids.insert(path, id);
             }
         }
-        *self.managed_links.write().unwrap() = next;
+        *self.managed_w() = next;
         *self.managed_link_ids.write().unwrap() = next_ids;
         Ok(())
     }
 
     fn move_managed_links(&self, from: &str, to: &str, src_is_dir: bool, src_is_managed: bool, dst_is_managed: bool) {
-        let mut ml = self.managed_links.write().unwrap();
+        let mut ml = self.managed_w();
         let mut ids = self.managed_link_ids.write().unwrap();
         if !src_is_dir {
             if src_is_managed || dst_is_managed {
