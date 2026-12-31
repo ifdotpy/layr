@@ -1028,9 +1028,12 @@ impl CacheManager {
             Some(root) => Some(fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()).to_string_lossy().to_string()),
             None => infer_origin_root(repo, src_dir, &real_src)?,
         };
-        let effective_rel = rel
-            .map(Path::to_path_buf)
-            .or_else(|| origin_root.as_deref().and_then(|root| real_src.strip_prefix(root).ok().map(Path::to_path_buf)));
+        let effective_rel = rel.map(Path::to_path_buf).or_else(|| {
+            origin_root.as_deref().and_then(|root| {
+                let canon_root = fs::canonicalize(root).unwrap_or_else(|_| PathBuf::from(root));
+                real_src.strip_prefix(&canon_root).ok().map(Path::to_path_buf)
+            })
+        });
         if handler.in_workspace() {
             let root = explicit_origin_root.context("missing workspace for build graph")?;
             let path = effective_rel.as_deref().context("cache outside workspace")?;
