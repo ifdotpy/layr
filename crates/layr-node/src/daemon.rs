@@ -582,24 +582,45 @@ impl DaemonState {
         let _ = self.handle_unmount(&req.pod_id);
 
         let lease_holder = format!("pod:{}", req.pod_id);
-        let pod_id_for_finish = req.pod_id.clone();
-        let finish_mount = |mut pod_mount: PodMount,
-                            upper_path: Option<String>,
+        let ensure_ro =
+            |id, cache| self.engine.ensure_shared_ro_erofs(id, peer_url, s3_url, Some(&req.project), cache, Some(&lease_holder));
+        let finish_mount = |merged_path: PathBuf,
+                            upper_path: Option<PathBuf>,
+                            pod_dir: PathBuf,
+                            devices: Vec<Arc<ChunkedBlockDevice>>,
+                            ro_keys: Vec<String>,
+                            is_cow: bool,
+                            is_ro: bool,
+                            cow_dev: Option<AttachedBlockDevice>,
                             manifest_baseline: i64,
                             total_bytes: u64,
                             shared_ro_hit: bool,
                             metadata_chunks_fetched: usize| {
             let baseline = if manifest_baseline > 0 { manifest_baseline } else { fallback_baseline };
-            let merged_str = pod_mount.merged_path.to_string_lossy().to_string();
-            pod_mount.info.baseline_mtime = baseline;
-            self.pod_mounts.lock().unwrap().insert(pod_id_for_finish.clone(), pod_mount);
+            let merged_str = merged_path.to_string_lossy().to_string();
+            let upper_str = upper_path.as_ref().map(|p| p.to_string_lossy().to_string());
+            let info = MountLeaseInfo {
+                pod_id: req.pod_id.clone(),
+                project: req.project.clone(),
+                cache_name: req.cache_name.clone(),
+                merged_path: merged_str.clone(),
+                upper_path: upper_str.clone(),
+                tree_id: tree_id.to_hex(),
+                baseline_mtime: baseline,
+                mode: req.mode.clone(),
+                mounted_at: layr_core::now_unix(),
+            };
+            self.pod_mounts.lock().unwrap().insert(
+                req.pod_id.clone(),
+                PodMount { info, merged_path, upper_path, pod_dir, devices, ro_keys, is_cow, is_ro, _cow_dev: cow_dev },
+            );
             MountResponse {
                 ok: true,
-                pod_id: pod_id_for_finish,
+                pod_id: req.pod_id.clone(),
                 tree_id: tree_id.to_hex(),
                 commit_oid: matched_commit,
                 merged_path: merged_str,
-                upper_path,
+                upper_path: upper_str,
                 baseline_mtime: baseline,
                 total_bytes,
                 shared_ro_hit,
@@ -608,44 +629,20 @@ impl DaemonState {
             }
         };
 
-        let make_info = |merged: &Path, upper: Option<String>| MountLeaseInfo {
-            pod_id: req.pod_id.clone(),
-            project: req.project.clone(),
-            cache_name: req.cache_name.clone(),
-            merged_path: merged.to_string_lossy().to_string(),
-            upper_path: upper,
-            tree_id: tree_id.to_hex(),
-            baseline_mtime: 0,
-            mode: req.mode.clone(),
-            mounted_at: layr_core::now_unix(),
-        };
-
+        let base_cache = req.cache_name.as_deref().or(Some(crate::client::DEFAULT_CACHE_NAME));
         if req.mode == "erofs-ro" {
-            let base_cache_name = req.cache_name.as_deref().or(Some(crate::client::DEFAULT_CACHE_NAME));
-            let (base_ro, ro_hit, prefetched) = self.engine.ensure_shared_ro_erofs(
-                tree_id,
-                peer_url,
-                s3_url,
-                Some(&req.project),
-                base_cache_name,
-                Some(&lease_holder),
-            )?;
-            let ro_path = base_ro.mount_point.clone();
+            let (ro, ro_hit, prefetched) = ensure_ro(tree_id, base_cache)?;
             return Ok(finish_mount(
-                PodMount {
-                    info: make_info(&ro_path, None),
-                    merged_path: ro_path,
-                    upper_path: None,
-                    pod_dir: PathBuf::new(),
-                    devices: vec![base_ro.device.clone()],
-                    ro_keys: vec![tree_id.to_hex()],
-                    is_cow: false,
-                    is_ro: true,
-                    _cow_dev: None,
-                },
+                ro.mount_point.clone(),
                 None,
-                base_ro.manifest.baseline_mtime,
-                base_ro.manifest.total_bytes,
+                PathBuf::new(),
+                vec![ro.device.clone()],
+                vec![tree_id.to_hex()],
+                false,
+                true,
+                None,
+                ro.manifest.baseline_mtime,
+                ro.manifest.total_bytes,
                 ro_hit,
                 prefetched,
             ));
@@ -665,18 +662,14 @@ impl DaemonState {
             let block_dev = self.engine.attach_block_device(cow_dev)?;
             mount_fs("ext4", block_dev.dev_path(), &merged_path, "rw,noatime,nodiratime")?;
             return Ok(finish_mount(
-                PodMount {
-                    info: make_info(&merged_path, None),
-                    merged_path: merged_path.clone(),
-                    upper_path: None,
-                    pod_dir,
-                    devices: vec![base_dev],
-                    ro_keys: Vec::new(),
-                    is_cow: true,
-                    is_ro: false,
-                    _cow_dev: Some(block_dev),
-                },
+                merged_path,
                 None,
+                pod_dir,
+                vec![base_dev],
+                Vec::new(),
+                true,
+                false,
+                Some(block_dev),
                 manifest.baseline_mtime,
                 manifest.total_bytes,
                 false,
@@ -684,15 +677,7 @@ impl DaemonState {
             ));
         }
 
-        let base_cache_name = req.cache_name.as_deref().or(Some(crate::client::DEFAULT_CACHE_NAME));
-        let (base_ro, ro_hit, mut prefetched) = self.engine.ensure_shared_ro_erofs(
-            tree_id,
-            peer_url,
-            s3_url,
-            Some(&req.project),
-            base_cache_name,
-            Some(&lease_holder),
-        )?;
+        let (base_ro, ro_hit, mut prefetched) = ensure_ro(tree_id, base_cache)?;
         let mut devices: Vec<Arc<ChunkedBlockDevice>> = Vec::new();
         let mut ro_keys: Vec<String> = vec![tree_id.to_hex()];
 
@@ -700,14 +685,7 @@ impl DaemonState {
             Some(state_id) if !state_id.trim().is_empty() => {
                 match self.resolve_from_state_erofs_tree_id(state_id, peer_url, s3_url)? {
                     Some(state_erofs_id) => {
-                        let (state_ro, _, state_pf) = self.engine.ensure_shared_ro_erofs(
-                            state_erofs_id,
-                            peer_url,
-                            s3_url,
-                            Some(&req.project),
-                            None,
-                            Some(&lease_holder),
-                        )?;
+                        let (state_ro, _, state_pf) = ensure_ro(state_erofs_id, None)?;
                         prefetched += state_pf;
                         devices.push(state_ro.device.clone());
                         ro_keys.push(state_erofs_id.to_hex());
@@ -721,8 +699,7 @@ impl DaemonState {
         let mut extra_lower_paths: Vec<PathBuf> = Vec::new();
         for extra_hex in req.extra_lower_trees.iter().rev() {
             let extra_id = ObjectId::from_hex(extra_hex)?;
-            let (extra_ro, _, extra_pf) =
-                self.engine.ensure_shared_ro_erofs(extra_id, peer_url, s3_url, Some(&req.project), None, Some(&lease_holder))?;
+            let (extra_ro, _, extra_pf) = ensure_ro(extra_id, None)?;
             prefetched += extra_pf;
             devices.push(extra_ro.device.clone());
             ro_keys.push(extra_id.to_hex());
@@ -752,20 +729,15 @@ impl DaemonState {
         );
         mount_fs("overlay", Path::new("overlay"), &merged_path, &opts)?;
 
-        let upper_str = Some(upper_dir.to_string_lossy().to_string());
         Ok(finish_mount(
-            PodMount {
-                info: make_info(&merged_path, upper_str.clone()),
-                merged_path: merged_path.clone(),
-                upper_path: Some(upper_dir),
-                pod_dir,
-                devices,
-                ro_keys,
-                is_cow: false,
-                is_ro: false,
-                _cow_dev: None,
-            },
-            upper_str,
+            merged_path,
+            Some(upper_dir),
+            pod_dir,
+            devices,
+            ro_keys,
+            false,
+            false,
+            None,
             base_ro.manifest.baseline_mtime,
             base_ro.manifest.total_bytes,
             ro_hit,

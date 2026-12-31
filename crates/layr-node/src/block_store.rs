@@ -133,23 +133,8 @@ const PEER_FETCH_MAX_ATTEMPTS: usize = 5;
 const PEER_FETCH_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 
 fn is_retryable_peer_error(err: &anyhow::Error) -> bool {
-    let msg = format!("{err:#}").to_ascii_lowercase();
-    // Do not retry authoritative client/auth/not-found failures.
-    !(msg.contains("http 400")
-        || msg.contains("http 401")
-        || msg.contains("http 403")
-        || msg.contains("http 404")
-        || msg.contains("http 405")
-        || msg.contains("status 400")
-        || msg.contains("status 401")
-        || msg.contains("status 403")
-        || msg.contains("status 404")
-        || msg.contains("status 405")
-        || msg.contains("400 bad request")
-        || msg.contains("401 unauthorized")
-        || msg.contains("403 forbidden")
-        || msg.contains("404 not found")
-        || msg.contains("405 method not allowed"))
+    let msg = format!("{err:#}");
+    !["(400 ", "(401 ", "(403 ", "(404 ", "(405 "].iter().any(|s| msg.contains(s))
 }
 
 async fn retry_peer_op<T, F, Fut>(label: &str, mut op: F) -> Result<T>
@@ -162,19 +147,11 @@ where
         match op().await {
             Ok(v) => return Ok(v),
             Err(e) if attempt < PEER_FETCH_MAX_ATTEMPTS && is_retryable_peer_error(&e) => {
-                eprintln!(
-                    "layr-node: transient peer error during {label} (attempt {attempt}/{PEER_FETCH_MAX_ATTEMPTS}, retrying in {}ms): {e:#}",
-                    backoff.as_millis()
-                );
+                eprintln!("layr-node: {label} retry {attempt}/{PEER_FETCH_MAX_ATTEMPTS}: {e:#}");
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(2));
             }
-            Err(e) => {
-                if attempt > 1 {
-                    eprintln!("layr-node: peer error during {label} persisted after {attempt} attempts: {e:#}");
-                }
-                return Err(e);
-            }
+            Err(e) => return Err(e),
         }
     }
     unreachable!()

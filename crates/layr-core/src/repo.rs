@@ -5803,18 +5803,16 @@ impl Repo {
         } else {
             let mut refs = self.list_refs(Some(layer_name), None).unwrap_or_default();
             let tracking = remote_name.map(|r| format!("refs/remotes/{r}/{short_branch}"));
-            let priority = |name: &str| -> u8 {
-                if tracking.as_deref() == Some(name) {
-                    0
-                } else if name == remote_ref {
+            refs.sort_by_key(|a| {
+                let prio = if tracking.as_deref() == Some(a.name.as_str()) {
+                    0u8
+                } else if a.name == remote_ref || a.name == MAIN_REF {
                     1
-                } else if name == MAIN_REF {
-                    2
                 } else {
-                    3
-                }
-            };
-            refs.sort_by_key(|a| (priority(&a.name), std::cmp::Reverse(a.updated_at)));
+                    2
+                };
+                (prio, std::cmp::Reverse(a.updated_at))
+            });
             refs.into_iter().filter_map(|r| GitOid::from_hex(&r.target_oid).ok()).take(64).collect()
         };
         let fetch = || {
