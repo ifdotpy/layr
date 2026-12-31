@@ -9,8 +9,9 @@
 //! - Atomic `temp + sync_data + rename` compaction.
 
 use crate::types::{VfsError, VfsResult as Result};
+use layr_objects::fsutil::opt_io;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const JOURNAL_MAGIC: &[u8; 8] = b"LYRJ0002";
@@ -158,10 +159,7 @@ impl MetadataJournal {
             fs::create_dir_all(parent)?;
         }
 
-        let raw = match fs::read(&path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
-            read => read?,
-        };
+        let raw = opt_io(fs::read(&path))?.unwrap_or_default();
         let (ops, mut offset) = if raw.is_empty() {
             (Vec::new(), 0)
         } else if let Some(body) = raw.strip_prefix(JOURNAL_MAGIC) {
@@ -240,13 +238,7 @@ impl MetadataJournal {
             )));
         }
         self.scratch.clear();
-        self.scratch.resize(8, 0);
-        encode_op_into(op, &mut self.scratch);
-        let payload = &self.scratch[8..];
-        let len = payload.len() as u32;
-        let crc = crc32fast::hash(payload);
-        self.scratch[0..4].copy_from_slice(&len.to_le_bytes());
-        self.scratch[4..8].copy_from_slice(&crc.to_le_bytes());
+        encode_frame(op, &mut self.scratch);
         if let Err(e) = self.file.write_all(&self.scratch) {
             // A frame can be written in part (`EFBIG`, `ENOSPC`): cut it off, so later frames replay.
             self.torn = self.file.set_len(self.offset).and_then(|()| self.file.seek(SeekFrom::Start(self.offset))).is_err();
@@ -278,10 +270,12 @@ impl MetadataJournal {
 
         let mut total_bytes = JOURNAL_MAGIC.len() as u64;
         let mut tmp = OpenOptions::new().create_new(true).read(true).write(true).open(&tmp_path)?;
+        let mut frame = Vec::with_capacity(256);
         let res = (|| -> Result<()> {
             tmp.write_all(JOURNAL_MAGIC)?;
             for op in ops {
-                let frame = wrap_frame(&encode_op(op));
+                frame.clear();
+                encode_frame(op, &mut frame);
                 tmp.write_all(&frame)?;
                 total_bytes = total_bytes.saturating_add(frame.len() as u64);
             }
@@ -305,14 +299,12 @@ impl MetadataJournal {
     }
 }
 
-fn wrap_frame(payload: &[u8]) -> Vec<u8> {
-    let crc = crc32fast::hash(payload);
-    let len = payload.len() as u32;
-    let mut out = Vec::with_capacity(8 + payload.len());
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(payload);
-    out
+fn encode_frame(op: &JournalOp, buf: &mut Vec<u8>) {
+    buf.resize(8, 0);
+    encode_op_into(op, buf);
+    let (hdr, payload) = buf.split_at_mut(8);
+    hdr[..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    hdr[4..].copy_from_slice(&crc32fast::hash(payload).to_le_bytes());
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,25 +314,17 @@ enum FrameStop {
     Corrupt(&'static str),
 }
 
-fn is_valid_tag(tag: u8) -> bool {
-    (TAG_WRITE..=TAG_DEMOTE).contains(&tag)
-}
-
 fn preserve_corrupt_journal(path: &Path, raw: &[u8], reason: &str) -> VfsError {
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("journal.bin");
     let backup = path.with_file_name(format!("{fname}.corrupt.{}.{}", std::process::id(), rand::random::<u32>()));
-    let write_res = OpenOptions::new().create_new(true).write(true).open(&backup).and_then(|mut f| {
+    let note = match OpenOptions::new().create_new(true).write(true).open(&backup).and_then(|mut f| {
         f.write_all(raw)?;
         f.sync_data()
-    });
-    match write_res {
-        Ok(()) => VfsError::Io(format!("corrupt journal {} ({reason}); preserved copy at {}", path.display(), backup.display())),
-        Err(e) => VfsError::Io(format!(
-            "corrupt journal {} ({reason}); failed to save backup copy at {}: {e}",
-            path.display(),
-            backup.display()
-        )),
-    }
+    }) {
+        Ok(()) => format!("preserved copy at {}", backup.display()),
+        Err(e) => format!("failed to save backup copy at {}: {e}", backup.display()),
+    };
+    VfsError::Io(format!("corrupt journal {} ({reason}); {note}", path.display()))
 }
 
 /// Decode the valid frames at the start of `buf`, the byte length of that prefix,
@@ -355,14 +339,11 @@ fn decode_frames(buf: &[u8]) -> (Vec<JournalOp>, usize, FrameStop) {
         }
         let len = u32::from_le_bytes(rest[0..4].try_into().unwrap()) as usize;
         let expected_crc = u32::from_le_bytes(rest[4..8].try_into().unwrap());
-        if len == 0 || len > MAX_FRAME_LEN {
+        let Some(frame_len) = (1..=MAX_FRAME_LEN).contains(&len).then(|| 8usize.checked_add(len)).flatten() else {
             return (ops, valid, FrameStop::Corrupt("invalid frame length"));
-        }
-        let Some(frame_len) = 8usize.checked_add(len) else {
-            return (ops, valid, FrameStop::Corrupt("frame length overflow"));
         };
         if frame_len > rest.len() {
-            if rest.len() > 8 && !is_valid_tag(rest[8]) {
+            if rest.len() > 8 && !(TAG_WRITE..=TAG_DEMOTE).contains(&rest[8]) {
                 return (ops, valid, FrameStop::Corrupt("invalid frame tag"));
             }
             return (ops, valid, FrameStop::TruncatedTail);
@@ -434,6 +415,7 @@ macro_rules! journal_op_codec {
             }
         }
 
+        #[cfg(test)]
         fn encode_op(op: &JournalOp) -> Vec<u8> {
             let mut out = Vec::with_capacity(64);
             encode_op_into(op, &mut out);

@@ -167,31 +167,21 @@ pub fn extract_conflict_hunks(path: &str, bytes: &[u8]) -> Vec<ConflictHunk> {
             continue;
         }
         let before: Vec<String> = lines[start_idx.saturating_sub(2)..start_idx].iter().map(|s| cap_line(s)).collect();
-        let (mut ours, mut base, mut theirs) = (Vec::new(), Vec::new(), Vec::new());
-        enum Section {
-            Ours,
-            Base,
-            Theirs,
-        }
-        let mut sec = Section::Ours;
-        let mut end_idx = None;
+        let (mut secs, mut sec, mut end_idx) = ([Vec::new(), Vec::new(), Vec::new()], 0usize, None);
         for (idx, l) in iter.by_ref() {
             if l.starts_with("||||||| ") {
-                sec = Section::Base;
+                sec = 1;
             } else if l == "=======" {
-                sec = Section::Theirs;
+                sec = 2;
             } else if l.starts_with(">>>>>>> ") {
                 end_idx = Some(idx);
                 break;
             } else {
-                match sec {
-                    Section::Ours => ours.push(cap_line(l)),
-                    Section::Base => base.push(cap_line(l)),
-                    Section::Theirs => theirs.push(cap_line(l)),
-                }
+                secs[sec].push(cap_line(l));
             }
         }
         if let Some(end_idx) = end_idx {
+            let [ours, base, theirs] = secs;
             let after: Vec<String> =
                 lines[end_idx + 1..].iter().take(2).take_while(|l| !l.starts_with("<<<<<<< ")).map(|s| cap_line(s)).collect();
             hunks.push(ConflictHunk { path: path.to_string(), line: start_idx + 1, before, ours, base, theirs, after });

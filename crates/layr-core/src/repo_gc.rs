@@ -13,7 +13,8 @@ use layr_objects::{
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::ErrorKind;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
@@ -44,12 +45,15 @@ fn sweep_repos(repos: Vec<Repo>, grace: Duration) {
 
 fn remove_dir_checked(path: &Path, expected_dev: u64, mounts: &HashSet<PathBuf>) -> Result<()> {
     #[cfg(unix)]
-    return remove_dir_same_dev(path, expected_dev, mounts);
+    if !remove_dir_safe_inner(path, Some(expected_dev), mounts, None) {
+        bail!("could not safely remove {} (mount point, project database, or I/O error)", path.display());
+    }
     #[cfg(not(unix))]
     {
         let _ = (expected_dev, mounts);
-        Ok(fs::remove_dir_all(path)?)
+        fs::remove_dir_all(path)?;
     }
+    Ok(())
 }
 
 /// Dedicated per-project staging directory for O(1) deferred deletion by `layr host` / `layr gc`.
@@ -58,16 +62,17 @@ pub const TRASH_DIR: &str = ".layr-trash";
 /// Canonicalize `project_dir` (following a symlinked project root) and validate that `sub` is a
 /// non-symlink direct child directory inside it.
 pub(crate) fn validated_subdir_under(project_dir: &Path, sub: &str) -> Option<(PathBuf, PathBuf)> {
-    let canon_proj = fs::canonicalize(project_dir).ok()?;
-    if !canon_proj.is_dir() {
-        return None;
-    }
+    let canon_proj = fs::canonicalize(project_dir).ok().filter(|p| p.is_dir())?;
     let dir = canon_proj.join(sub);
-    if !is_plain_dir(&dir) {
-        return None;
-    }
-    let canon_dir = fs::canonicalize(&dir).ok()?;
+    let canon_dir = is_plain_dir(&dir).then(|| fs::canonicalize(&dir).ok()).flatten()?;
     (canon_dir.parent() == Some(canon_proj.as_path())).then_some((canon_proj, canon_dir))
+}
+
+fn try_lock_run_file(lock_path: &Path, run: &str) -> std::result::Result<Option<fs::File>, String> {
+    opt_io(fs::File::options().read(true).write(true).open(lock_path))
+        .map_err(|e| format!("cannot open runs/.{run}.lock: {e}"))?
+        .map(|f| f.try_lock().map(|()| f).map_err(|_| format!("run lock runs/.{run}.lock is held")))
+        .transpose()
 }
 
 fn older_than_grace(meta: &fs::Metadata, now: SystemTime, grace: Duration) -> bool {
@@ -133,12 +138,10 @@ impl Repo {
             let pname = pdir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let r = match Self::open_dir(home, pdir, pname.clone()) {
                 Ok(r) if !r.db.skip_for_sweep("GC") => r,
-                Ok(_) => {
-                    (b_all, g_all) = (false, false);
-                    continue;
-                }
-                Err(e) => {
-                    eprintln!("warning: GC skipped project '{pname}' (pool sweep paused for safety): {e:#}");
+                res => {
+                    if let Err(e) = res {
+                        eprintln!("warning: GC skipped project '{pname}' (pool sweep paused for safety): {e:#}");
+                    }
                     (b_all, g_all) = (false, false);
                     continue;
                 }
@@ -207,20 +210,23 @@ impl Repo {
             if db.skip_for_sweep("corrupt cache prune") {
                 continue;
             }
-            let rows: Vec<(i64, String, String, String)> = db
+            let bad: Vec<_> = db
                 .read(|conn| {
                     let mut stmt =
                         conn.prepare("SELECT rowid, commit_oid, cache_name, tree_id FROM cache_entries WHERE created_at <= ?1")?;
                     Ok(stmt
-                        .query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                        .query_map([cutoff], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+                        })?
                         .collect::<std::result::Result<Vec<_>, _>>()?)
                 })
-                .unwrap_or_default();
-            let bad: Vec<_> = rows
+                .unwrap_or_default()
                 .into_iter()
-                .filter(|(_, _, _, hex)| match ObjectId::from_hex(hex) {
-                    Ok(tid) => !pinned_blobs.contains(&tid) && !cache_tree_objects_complete(&pool, &tid, &mut HashSet::new()),
-                    Err(_) => true,
+                .filter(|(_, _, _, hex)| {
+                    ObjectId::from_hex(hex).is_err_and(|_| true)
+                        || ObjectId::from_hex(hex).is_ok_and(|tid| {
+                            !pinned_blobs.contains(&tid) && !cache_tree_objects_complete(&pool, &tid, &mut HashSet::new())
+                        })
                 })
                 .collect();
             if bad.is_empty() {
@@ -258,44 +264,32 @@ impl Repo {
         let now = SystemTime::now();
         let Ok(rd) = fs::read_dir(&canon_runs) else { return };
         for entry in rd.flatten() {
-            let name_os = entry.file_name();
+            let (path, name_os) = (entry.path(), entry.file_name());
             let name = name_os.to_string_lossy();
+            let Ok(meta) = path.symlink_metadata() else { continue };
             if name.starts_with(".run-") && name.ends_with(".log") {
-                if let Ok(meta) = entry.path().symlink_metadata()
-                    && meta.is_file()
+                if meta.is_file()
                     && older_than_grace(&meta, now, grace)
-                    && let Ok(f) = fs::File::open(entry.path())
-                    && f.try_lock().is_ok()
+                    && fs::File::open(&path).is_ok_and(|f| f.try_lock().is_ok())
                 {
                     for ext in ["log", "cancel", "result", "result.tmp"] {
-                        let _ = fs::remove_file(entry.path().with_extension(ext));
+                        let _ = fs::remove_file(path.with_extension(ext));
                     }
                 }
                 continue;
             }
-            if !name.starts_with("run-") {
-                continue;
-            }
-            let path = entry.path();
-            let Ok(meta) = path.symlink_metadata() else { continue };
-            if !meta.is_dir() || canon_runs.join(format!(".{name}.keep")).exists() || dir_contains_project_db(&path) {
+            if !name.starts_with("run-")
+                || !meta.is_dir()
+                || canon_runs.join(format!(".{name}.keep")).exists()
+                || dir_contains_project_db(&path)
+                || !older_than_grace(&meta, now, grace)
+            {
                 continue;
             }
             let lock_path = canon_runs.join(format!(".{name}.lock"));
-            let held_lock = if lock_path.is_file() {
-                let Ok(f) = fs::File::options().read(true).write(true).open(&lock_path) else {
-                    continue;
-                };
-                if f.try_lock().is_err() {
-                    continue;
-                }
-                Some(f)
-            } else {
-                None
-            };
-            if !older_than_grace(&meta, now, grace) {
+            let Ok(held_lock) = try_lock_run_file(&lock_path, &name) else {
                 continue;
-            }
+            };
             #[cfg(unix)]
             if dir_contains_mount_or_other_dev(&path, runs_dev, &mount_points) {
                 continue;
@@ -322,48 +316,34 @@ impl Repo {
             if dry_run {
                 continue;
             }
-            let skip = |report: &mut ActivityBackfill, why: &str| {
-                report.unrecorded.insert(line.name.clone(), why.to_owned());
-            };
-            let Ok(_lock) = self.try_lock_line_workspace(&line.name) else {
-                skip(&mut report, "workspace is busy");
-                continue;
-            };
-            let Some(line) = self.get_line(&line.name)? else {
-                skip(&mut report, "line was closed");
-                continue;
-            };
-            if !scannable(&line) {
-                skip(&mut report, "the line changed before the scan");
-                continue;
-            }
-            // Another process can record the line between `list_lines` and here.
-            match line.write_activity {
-                WriteActivity::Recorded(_) => {
-                    report.recorded.push(line.name);
-                    continue;
+            let scan = || -> std::result::Result<WriteActivity, String> {
+                let _lock = self.try_lock_line_workspace(&line.name).map_err(|_| "workspace is busy".to_owned())?;
+                let cur = self.get_line(&line.name).map_err(|e| format!("{e:#}"))?.ok_or("line was closed")?;
+                if !scannable(&cur) {
+                    return Err("the line changed before the scan".into());
                 }
-                WriteActivity::Untrusted => {
-                    report.untrusted.push(line.name);
-                    continue;
+                if cur.write_activity != WriteActivity::Unrecorded {
+                    return Ok(cur.write_activity);
                 }
-                WriteActivity::Unrecorded => {}
-            }
-            if line.pending_workspace_op {
-                skip(&mut report, "a workspace operation is pending");
-                continue;
-            }
-            if let Err(e) =
-                self.effective_layers_for_line(Path::new(&line.path)).and_then(|layers| self.scan_layers(&line, &layers))
-            {
-                skip(&mut report, &format!("{e:#}"));
-                continue;
-            }
-            match self.get_line(&line.name)?.map(|l| l.write_activity) {
-                None => skip(&mut report, "line was closed"),
-                Some(WriteActivity::Unrecorded) => skip(&mut report, "the line changed during the scan"),
-                Some(WriteActivity::Untrusted) => report.untrusted.push(line.name),
-                Some(WriteActivity::Recorded(_)) => report.recorded.push(line.name),
+                if cur.pending_workspace_op {
+                    return Err("a workspace operation is pending".into());
+                }
+                self.effective_layers_for_line(Path::new(&cur.path))
+                    .and_then(|layers| self.scan_layers(&cur, &layers))
+                    .map_err(|e| format!("{e:#}"))?;
+                let after = self.get_line(&cur.name).map_err(|e| format!("{e:#}"))?.ok_or("line was closed")?;
+                if after.write_activity == WriteActivity::Unrecorded {
+                    return Err("the line changed during the scan".into());
+                }
+                Ok(after.write_activity)
+            };
+            match scan() {
+                Ok(WriteActivity::Recorded(_)) => report.recorded.push(line.name),
+                Ok(WriteActivity::Untrusted) => report.untrusted.push(line.name),
+                Ok(WriteActivity::Unrecorded) => {}
+                Err(why) => {
+                    report.unrecorded.insert(line.name, why);
+                }
             }
         }
         Ok(report)
@@ -402,69 +382,47 @@ impl Repo {
         let held = crate::proc_paths::held_paths();
         let now = SystemTime::now();
         for (root, rel, path, run) in candidates {
-            let skip =
-                |report: &mut RunStateSweep, reason: String| report.skipped.push(RunStateSkip { path: rel.clone(), reason });
             let Ok(meta) = path.symlink_metadata() else { continue };
-            if !meta.is_dir() {
-                skip(&mut report, "not a plain directory".into());
-                continue;
-            }
-            match lstat_opt(&runs.join(&run)) {
-                Ok(Some(_)) => continue,
+            let res = (|| -> std::result::Result<Option<u64>, String> {
+                if !meta.is_dir() {
+                    return Err("not a plain directory".into());
+                }
+                if lstat_opt(&runs.join(&run)).map_err(|e| format!("cannot check runs/{run}: {e}"))?.is_some() {
+                    return Ok(None);
+                }
+                if referenced.contains(&run) || storage_keys.contains(&run) {
+                    return Err(format!("line '{run}' uses this name"));
+                }
+                let _lock = try_lock_run_file(&runs.join(format!(".{run}.lock")), &run)?;
+                if !older_than_grace(&meta, now, grace) {
+                    return Err("newer than the grace period".into());
+                }
+                let held = held.as_deref().ok_or("cannot list process paths on this platform")?;
+                if let Some(h) = crate::proc_paths::first_held_under(held, &path) {
+                    return Err(format!("in use: pid {} has {} {}", h.pid, h.kind, h.path.display()));
+                }
+                if dir_contains_project_db(&path) {
+                    return Err("contains a project database".into());
+                }
+                let dev = path_dev(&root).unwrap_or(0);
+                #[cfg(unix)]
+                if dir_contains_mount_or_other_dev(&path, dev, &mount_points) {
+                    return Err("contains a mount point or unreadable directory".into());
+                }
+                let bytes = dir_apparent_bytes(&path);
+                if !dry_run {
+                    remove_dir_checked(&path, dev, &mount_points).map_err(|e| format!("remove failed: {e:#}"))?;
+                }
+                Ok(Some(bytes))
+            })();
+            match res {
+                Ok(Some(bytes)) => {
+                    report.freed_bytes += bytes;
+                    report.removed.push(RunStateRemoved { path: rel, bytes });
+                }
                 Ok(None) => {}
-                Err(e) => {
-                    skip(&mut report, format!("cannot check runs/{run}: {e}"));
-                    continue;
-                }
+                Err(reason) => report.skipped.push(RunStateSkip { path: rel, reason }),
             }
-            if referenced.contains(&run) || storage_keys.contains(&run) {
-                skip(&mut report, format!("line '{run}' uses this name"));
-                continue;
-            }
-            let lock_path = runs.join(format!(".{run}.lock"));
-            let _lock = match opt_io(fs::File::options().read(true).write(true).open(&lock_path)) {
-                Ok(Some(f)) => {
-                    if f.try_lock().is_err() {
-                        skip(&mut report, format!("run lock runs/.{run}.lock is held"));
-                        continue;
-                    }
-                    Some(f)
-                }
-                Ok(None) => None,
-                Err(e) => {
-                    skip(&mut report, format!("cannot open runs/.{run}.lock: {e}"));
-                    continue;
-                }
-            };
-            if !older_than_grace(&meta, now, grace) {
-                skip(&mut report, "newer than the grace period".into());
-                continue;
-            }
-            let Some(held) = held.as_deref() else {
-                skip(&mut report, "cannot list process paths on this platform".into());
-                continue;
-            };
-            if let Some(h) = crate::proc_paths::first_held_under(held, &path) {
-                skip(&mut report, format!("in use: pid {} has {} {}", h.pid, h.kind, h.path.display()));
-                continue;
-            }
-            if dir_contains_project_db(&path) {
-                skip(&mut report, "contains a project database".into());
-                continue;
-            }
-            let dev = path_dev(&root).unwrap_or(0);
-            #[cfg(unix)]
-            if dir_contains_mount_or_other_dev(&path, dev, &mount_points) {
-                skip(&mut report, "contains a mount point or unreadable directory".into());
-                continue;
-            }
-            let bytes = dir_apparent_bytes(&path);
-            if !dry_run && let Err(e) = remove_dir_checked(&path, dev, &mount_points) {
-                skip(&mut report, format!("remove failed: {e:#}"));
-                continue;
-            }
-            report.freed_bytes += bytes;
-            report.removed.push(RunStateRemoved { path: rel, bytes });
         }
         Ok(report)
     }
@@ -486,19 +444,14 @@ impl Repo {
         stop: Option<&AtomicBool>,
         mut failed: Option<&mut HashSet<PathBuf>>,
     ) -> usize {
-        let projects = home.as_ref().join("projects");
-        let Ok(rd) = fs::read_dir(&projects) else {
-            return 0;
-        };
         let mut removed = 0;
-        for entry in rd.flatten() {
+        for entry in fs::read_dir(home.as_ref().join("projects")).into_iter().flatten().flatten() {
             if is_stopped(stop) {
                 break;
             }
-            let Some((canon_pdir, canon_trash)) = validated_subdir_under(&entry.path(), TRASH_DIR) else {
-                continue;
-            };
-            removed += sweep_trash_dir(&canon_pdir, &canon_trash, stop, failed.as_deref_mut());
+            if let Some((canon_pdir, canon_trash)) = validated_subdir_under(&entry.path(), TRASH_DIR) {
+                removed += sweep_trash_dir(&canon_pdir, &canon_trash, stop, failed.as_deref_mut());
+            }
         }
         removed
     }
@@ -522,23 +475,17 @@ impl Repo {
         live_git: &mut HashSet<GitOid>,
         visited_trees: &mut HashSet<GitOid>,
     ) -> Result<(bool, bool)> {
-        // A schema newer than this binary may hold roots it cannot read (archived lines were one).
-        if self.db.schema_is_newer_than_binary()? {
-            return Ok((false, false));
-        }
         let (mut complete_blob_mark, mut complete_git_mark) = (true, true);
-        let keys = match self.layer_keys() {
-            Ok(k) => k,
-            Err(_) => {
-                complete_blob_mark = false;
-                BTreeMap::new()
-            }
-        };
+        let keys = self.layer_keys().unwrap_or_else(|_| {
+            complete_blob_mark = false;
+            BTreeMap::new()
+        });
         self.db.read(|conn| {
             // A newer Layr may keep roots this version does not read (for example archived lines).
             let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
             if version > crate::db::CURRENT_SCHEMA_VERSION {
                 (complete_blob_mark, complete_git_mark) = (false, false);
+                return Ok(());
             }
             let mut roots: Vec<(String, String)> = Vec::new();
             let mut git_layers: HashSet<String> = HashSet::from([MAIN_LAYER.to_string()]);
@@ -659,79 +606,60 @@ impl Repo {
                     || has_raw_git
                     || GitOid::from_hex(&oid).is_ok_and(|go| pool.has_git(&go));
                 let Some((tree_id, parents_s, _)) = entry else {
-                    if is_git {
-                        match GitOid::from_hex(&oid)
-                            .ok()
-                            .and_then(|go| pool.peel_git_tag_chain(&go, pinned, false).ok().flatten())
-                        {
-                            Some((tags, target, GitObjKind::Commit)) if !tags.is_empty() => {
-                                live_git.extend(tags);
-                                roots.push((layer.clone(), target.to_hex()));
-                            }
-                            Some((tags, target, GitObjKind::Tree)) => {
-                                live_git.extend(tags);
-                                live_git.insert(target);
+                    if !is_git {
+                        complete_blob_mark = false;
+                        continue;
+                    }
+                    match GitOid::from_hex(&oid).ok().and_then(|go| pool.peel_git_tag_chain(&go, pinned, false).ok().flatten()) {
+                        Some((tags, target, GitObjKind::Commit)) if !tags.is_empty() => {
+                            live_git.extend(tags);
+                            roots.push((layer.clone(), target.to_hex()));
+                        }
+                        Some((tags, target, kind @ (GitObjKind::Tree | GitObjKind::Blob))) => {
+                            live_git.extend(tags);
+                            live_git.insert(target);
+                            if kind == GitObjKind::Tree {
                                 git_root_trees.insert(target);
                             }
-                            Some((tags, target, GitObjKind::Blob)) => {
-                                live_git.extend(tags);
-                                live_git.insert(target);
-                            }
-                            _ => complete_git_mark = false,
                         }
-                    } else {
-                        complete_blob_mark = false;
+                        _ => complete_git_mark = false,
                     }
                     continue;
                 };
-                let parents_ok = match serde_json::from_str::<Vec<String>>(parents_s) {
-                    Ok(parents) => {
-                        for p in parents {
-                            roots.push((layer.clone(), p));
-                        }
-                        true
-                    }
-                    Err(_) => {
-                        (complete_blob_mark, complete_git_mark) = (false, false);
-                        false
-                    }
-                };
+                let parents_ok = serde_json::from_str::<Vec<String>>(parents_s)
+                    .map(|ps| roots.extend(ps.into_iter().map(|p| (layer.clone(), p))))
+                    .is_ok();
+                if !parents_ok {
+                    (complete_blob_mark, complete_git_mark) = (false, false);
+                }
                 if is_git {
-                    match (GitOid::from_hex(&oid), GitOid::from_hex(tree_id)) {
-                        (Ok(go), Ok(gt)) => {
-                            live_git.insert(go);
+                    if let Ok(go) = GitOid::from_hex(&oid) {
+                        live_git.insert(go);
+                        if let Ok(gt) = GitOid::from_hex(tree_id) {
                             git_root_trees.insert(gt);
                             if parents_ok {
                                 visited_git_commits.insert(go);
                             }
-                        }
-                        (Ok(go), Err(_)) => {
-                            live_git.insert(go);
+                        } else {
                             complete_git_mark = false;
                         }
-                        _ => complete_git_mark = false,
+                    } else {
+                        complete_git_mark = false;
                     }
                 } else {
-                    if let Ok(po) = ObjectId::from_hex(&oid) {
-                        live_blobs.insert(po);
-                    }
+                    live_blobs.extend(ObjectId::from_hex(&oid).ok());
                     if let Ok(pt) = ObjectId::from_hex(tree_id) {
                         live_blobs.insert(pt);
-                        let ok = self
+                        complete_blob_mark &= self
                             .get_private_object_any_key(&layer, "tree", &pt, keys.get(&layer))
                             .ok()
                             .and_then(|raw| Tree::decode(&raw).ok())
                             .map(|t| live_blobs.extend(t.entries.values().filter_map(|e| e.object_id)))
                             .is_some();
-                        if !ok {
-                            complete_blob_mark = false;
-                        }
                     }
                 }
             }
-            if !collect_git_tree_oids_parallel(pool, pinned, &git_root_trees, live_git, visited_trees) {
-                complete_git_mark = false;
-            }
+            complete_git_mark &= collect_git_tree_oids_parallel(pool, pinned, &git_root_trees, live_git, visited_trees);
             each_row(conn, "SELECT tree_id FROM cache_entries", |r| {
                 if let Ok(tid) = ObjectId::from_hex(&r.get::<_, String>(0)?)
                     && self.pool.has_blob(&tid)
@@ -817,16 +745,16 @@ pub struct RunStateSkip {
 
 /// Apparent size of the files under `dir` (symlinks are not followed).
 fn dir_apparent_bytes(dir: &Path) -> u64 {
-    let mut total = 0;
-    let mut stack = vec![dir.to_path_buf()];
+    let (mut total, mut stack) = (0, vec![dir.to_path_buf()]);
     while let Some(d) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
-            let Ok(m) = e.path().symlink_metadata() else { continue };
-            if m.is_dir() {
-                stack.push(e.path());
-            } else {
-                total += m.len();
+        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if let Ok(m) = p.symlink_metadata() {
+                if m.is_dir() {
+                    stack.push(p);
+                } else {
+                    total += m.len();
+                }
             }
         }
     }
@@ -839,7 +767,6 @@ fn read_active_mount_points() -> Option<HashSet<PathBuf>> {
 
 #[cfg(unix)]
 fn dir_contains_mount_or_other_dev(dir: &Path, expected_dev: u64, mounts: &HashSet<PathBuf>) -> bool {
-    use std::os::unix::fs::MetadataExt;
     let Ok(meta) = dir.symlink_metadata() else {
         return true;
     };
@@ -849,30 +776,17 @@ fn dir_contains_mount_or_other_dev(dir: &Path, expected_dev: u64, mounts: &HashS
     if meta.dev() != expected_dev || mounts.contains(dir) {
         return true;
     }
-    if !meta.is_dir() {
-        return false;
-    }
-    let Ok(rd) = fs::read_dir(dir) else {
-        return true;
-    };
-    rd.flatten().any(|e| dir_contains_mount_or_other_dev(&e.path(), expected_dev, mounts))
-}
-
-#[cfg(unix)]
-fn remove_dir_same_dev(dir: &Path, expected_dev: u64, mounts: &HashSet<PathBuf>) -> Result<()> {
-    if !remove_dir_safe_inner(dir, Some(expected_dev), mounts, None) {
-        bail!("could not safely remove {} (mount point, project database, or I/O error)", dir.display());
-    }
-    Ok(())
+    meta.is_dir()
+        && fs::read_dir(dir)
+            .map_or(true, |rd| rd.flatten().any(|e| dir_contains_mount_or_other_dev(&e.path(), expected_dev, mounts)))
 }
 
 fn is_trash_entry_name(name: &str) -> bool {
-    let Some((hex, kind)) = name.split_once('-') else {
-        return false;
-    };
-    hex.len() == 32
-        && hex.bytes().all(|b| b.is_ascii_hexdigit())
-        && matches!(kind, "line" | "cache" | "vfs-state" | "git" | "checkpoints")
+    name.split_once('-').is_some_and(|(hex, kind)| {
+        hex.len() == 32
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            && matches!(kind, "line" | "cache" | "vfs-state" | "git" | "checkpoints")
+    })
 }
 
 /// Atomically move `target` into `<project_dir>/.layr-trash/<uuid7>-<kind>` in O(1).
@@ -902,7 +816,6 @@ pub(crate) fn remove_dir_safe_preserving_dbs(target: &Path) -> bool {
 fn path_dev(p: &Path) -> Option<u64> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
         p.symlink_metadata().ok().map(|m| m.dev())
     }
     #[cfg(not(unix))]
@@ -927,27 +840,20 @@ fn sweep_trash_dir(
     let entries: Vec<PathBuf> = rd
         .flatten()
         .filter_map(|e| {
-            let name = e.file_name();
             let p = e.path();
-            let is_dir = e.file_type().is_ok_and(|ft| ft.is_dir());
-            (is_dir && is_trash_entry_name(&name.to_string_lossy()) && !failed.as_ref().is_some_and(|f| f.contains(&p)))
-                .then_some(p)
+            (e.file_type().is_ok_and(|ft| ft.is_dir())
+                && is_trash_entry_name(&e.file_name().to_string_lossy())
+                && !failed.as_ref().is_some_and(|f| f.contains(&p)))
+            .then_some(p)
         })
         .collect();
-    if entries.is_empty() {
-        return 0;
-    }
-    // Verify the owning root is a genuine Layr project before deleting anything.
-    if !is_layr_project_dir(project_dir) {
+    if entries.is_empty() || !is_layr_project_dir(project_dir) {
         return 0;
     }
     // Only parse /proc/self/mountinfo when there are actual trash directories to sweep.
-    let Some(mounts) = read_active_mount_points() else {
+    let Some(mounts) = read_active_mount_points().filter(|m| !m.contains(trash)) else {
         return 0;
     };
-    if mounts.contains(trash) {
-        return 0;
-    }
     let expected_dev = path_dev(project_dir);
     if path_dev(trash) != expected_dev || (cfg!(unix) && expected_dev.is_none()) {
         return 0;
@@ -987,13 +893,7 @@ fn remove_dir_safe_inner(path: &Path, expected_dev: Option<u64>, mounts: &HashSe
         return true;
     };
     #[cfg(unix)]
-    if !meta.is_symlink()
-        && (mounts.contains(path)
-            || (meta.is_dir() && {
-                use std::os::unix::fs::MetadataExt;
-                expected_dev.is_some_and(|d| meta.dev() != d)
-            }))
-    {
+    if !meta.is_symlink() && (mounts.contains(path) || (meta.is_dir() && expected_dev.is_some_and(|d| meta.dev() != d))) {
         return false;
     }
     #[cfg(not(unix))]
@@ -1030,13 +930,7 @@ fn remove_dir_safe_inner(path: &Path, expected_dev: Option<u64>, mounts: &HashSe
         if is_stopped(stop) {
             return false;
         }
-        let Ok(e) = entry else {
-            kept = true;
-            continue;
-        };
-        if !remove_dir_safe_inner(&e.path(), expected_dev, mounts, stop) {
-            kept = true;
-        }
+        kept |= entry.map_or(true, |e| !remove_dir_safe_inner(&e.path(), expected_dev, mounts, stop));
     }
     !kept && opt_io(fs::remove_dir(path)).is_ok()
 }
@@ -1053,14 +947,11 @@ pub fn dir_contains_project_db(dir: &Path) -> bool {
             return true;
         };
         for entry in rd {
-            let Ok(e) = entry else {
-                return true;
-            };
-            let Ok(ft) = e.file_type() else {
+            let Ok((p, ft)) = entry.and_then(|e| Ok((e.path(), e.file_type()?))) else {
                 return true;
             };
             if ft.is_dir() {
-                stack.push(e.path());
+                stack.push(p);
             }
         }
     }
@@ -1088,15 +979,11 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
             }
         };
         for entry in rd {
-            let Ok(e) = entry else {
+            let Ok((ft, e)) = entry.and_then(|e| Ok((e.file_type()?, e))) else {
                 complete = false;
                 continue;
             };
             let p = e.path();
-            let Ok(ft) = e.file_type() else {
-                complete = false;
-                continue;
-            };
             if ft.is_symlink() {
                 if is_root
                     && let Ok(canon) = fs::canonicalize(&p)
@@ -1105,7 +992,6 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
                 {
                     #[cfg(unix)]
                     {
-                        use std::os::unix::fs::MetadataExt;
                         let Ok(cm) = fs::metadata(&canon) else {
                             complete = false;
                             continue;
@@ -1135,19 +1021,14 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
                 continue;
             }
             #[cfg(unix)]
-            match e.metadata() {
-                Ok(m) => {
-                    use std::os::unix::fs::MetadataExt;
-                    match dedup_dir_by_inode(&p, (m.dev(), m.ino()), &mut visited_ino, &mut visited, |x| fs::canonicalize(x)) {
-                        DirDedup::Visit => {}
-                        DirDedup::Skip => continue,
-                        DirDedup::Incomplete => {
-                            complete = false;
-                            continue;
-                        }
-                    }
-                }
-                Err(_) => {
+            match e
+                .metadata()
+                .ok()
+                .and_then(|m| dedup_dir_by_inode(&p, (m.dev(), m.ino()), &mut visited_ino, &mut visited, |x| fs::canonicalize(x)))
+            {
+                Some(true) => {}
+                Some(false) => continue,
+                None => {
                     complete = false;
                     continue;
                 }
@@ -1162,41 +1043,25 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
                 }
             }
             let db_path = p.join("meta.sqlite");
-            let is_proj = match lstat_opt(&db_path) {
-                Ok(Some(sm)) if sm.is_file() => match ProjectDb::probe_layr_project_db(&db_path) {
-                    Some(true) => {
-                        out.push(p.clone());
-                        true
-                    }
-                    Some(false) => false,
-                    None => {
-                        complete = false;
-                        false
-                    }
-                },
-                Ok(None) => false,
-                Ok(Some(_)) | Err(_) => {
-                    complete = false;
-                    false
-                }
+            let verdict = match lstat_opt(&db_path) {
+                Ok(Some(sm)) if sm.is_file() => ProjectDb::probe_layr_project_db(&db_path),
+                Ok(None) => Some(false),
+                _ => None,
             };
-            stack.push((p, is_proj || inside_project, false));
+            if verdict == Some(true) {
+                out.push(p.clone());
+            } else if verdict.is_none() {
+                complete = false;
+            }
+            stack.push((p, verdict == Some(true) || inside_project, false));
         }
     }
     (out, complete)
 }
 
-#[cfg(unix)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DirDedup {
-    Visit,
-    Skip,
-    Incomplete,
-}
-
 /// Deduplicate directories by `(dev, ino)` without calling `canonicalize` on the common path.
-/// On an inode collision, confirm canonical paths and fail closed (`Incomplete`) if `canonicalize`
-/// fails so GC never silently skips a project and marks discovery complete.
+/// Returns `Some(true)` to visit, `Some(false)` to skip, or `None` when `canonicalize` fails
+/// on an inode collision so GC fails closed instead of silently skipping a project.
 #[cfg(unix)]
 fn dedup_dir_by_inode(
     path: &Path,
@@ -1204,21 +1069,15 @@ fn dedup_dir_by_inode(
     visited_ino: &mut HashMap<(u64, u64), PathBuf>,
     visited: &mut HashSet<PathBuf>,
     mut canon: impl FnMut(&Path) -> std::io::Result<PathBuf>,
-) -> DirDedup {
+) -> Option<bool> {
     match visited_ino.entry(ino_key) {
         std::collections::hash_map::Entry::Vacant(v) => {
             v.insert(path.to_path_buf());
-            DirDedup::Visit
+            Some(true)
         }
         std::collections::hash_map::Entry::Occupied(o) => {
-            let Ok(prev_canon) = canon(o.get()) else {
-                return DirDedup::Incomplete;
-            };
-            visited.insert(prev_canon);
-            let Ok(cur_canon) = canon(path) else {
-                return DirDedup::Incomplete;
-            };
-            if visited.insert(cur_canon) { DirDedup::Visit } else { DirDedup::Skip }
+            visited.insert(canon(o.get()).ok()?);
+            Some(visited.insert(canon(path).ok()?))
         }
     }
 }
@@ -1257,44 +1116,34 @@ fn collect_checkpoint_roots(ckpt_dir: &Path, roots: &mut Vec<(String, String)>) 
         }
     };
     for le in lines_rd {
-        let Ok(le) = le else {
+        let Ok(lp) = le.map(|e| e.path()) else {
             complete = false;
             continue;
         };
-        let lp = le.path();
         let Ok(lm) = lp.symlink_metadata() else {
             complete = false;
             continue;
         };
-        if lm.is_symlink() {
+        if lm.is_symlink() || !lm.is_dir() {
+            complete &= !lm.is_symlink();
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&lp) else {
             complete = false;
             continue;
-        }
-        if !lm.is_dir() {
-            continue;
-        }
-        match fs::read_dir(&lp) {
-            Ok(rd) => {
-                for e in rd {
-                    let Ok(e) = e else {
-                        complete = false;
-                        continue;
-                    };
-                    let p = e.path();
-                    let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    if (fname.starts_with("e_") || fname.starts_with("v_")) && fname.ends_with(".meta.json") {
-                        complete &= ingest(&p);
-                    } else if fname.starts_with("e_") && is_plain_dir(&p) {
-                        let leg = p.join(".checkpoint.json");
-                        match lstat_opt(&leg) {
-                            Ok(None) => {}
-                            Ok(Some(_)) if ingest(&leg) => {}
-                            _ => complete = false,
-                        }
-                    }
-                }
+        };
+        for e in rd {
+            let Ok(p) = e.map(|e| e.path()) else {
+                complete = false;
+                continue;
+            };
+            let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if (fname.starts_with("e_") || fname.starts_with("v_")) && fname.ends_with(".meta.json") {
+                complete &= ingest(&p);
+            } else if fname.starts_with("e_") && is_plain_dir(&p) {
+                let leg = p.join(".checkpoint.json");
+                complete &= matches!(lstat_opt(&leg), Ok(None)) || matches!(lstat_opt(&leg), Ok(Some(_)) if ingest(&leg));
             }
-            Err(_) => complete = false,
         }
     }
     complete
@@ -1314,10 +1163,10 @@ fn walk_dir_files_checked(dir: &Path, mut on_file: impl FnMut(&fs::DirEntry) -> 
             return false;
         };
         for entry in rd {
-            let Ok(e) = entry else {
-                return false;
-            };
-            let Ok(ft) = e.file_type() else {
+            let Ok((e, ft)) = entry.and_then(|e| {
+                let ft = e.file_type()?;
+                Ok((e, ft))
+            }) else {
                 return false;
             };
             if ft.is_dir() {
@@ -1492,104 +1341,81 @@ fn mark_native_git_roots(
         Err(_) => complete = false,
     }
     let legacy = proj_git.canonicalize().ok();
+    let common_canon = common.canonicalize().ok();
     let mut seen = HashSet::new();
     for raw_dg in git_dirs {
-        let dg = match opt_io(raw_dg.symlink_metadata()) {
-            Ok(Some(m)) if m.is_symlink() => match raw_dg.canonicalize() {
-                Ok(dir)
-                    if dir.is_dir()
-                        && dir.parent().is_some_and(|p| Some(p) == registrations.as_deref() || Some(p) == legacy.as_deref()) =>
-                {
-                    dir
-                }
-                _ => {
-                    complete = false;
-                    continue;
-                }
-            },
-            Ok(Some(m)) if m.is_dir() => raw_dg,
-            Ok(Some(m)) if m.is_file() => match crate::resolve_line_git_dir(raw_dg.parent().unwrap()) {
-                Ok(dir) if dir.parent() == registrations.as_deref() => dir,
-                _ => {
-                    complete = false;
-                    continue;
-                }
-            },
-            Ok(None) => {
-                if raw_dg.symlink_metadata().is_ok() {
-                    complete = false;
-                }
-                continue;
-            }
-            Ok(Some(_)) | Err(_) => {
-                complete = false;
-                continue;
-            }
-        };
-        let canon = fs::canonicalize(&dg).unwrap_or_else(|_| dg.clone());
-        let is_common = common.canonicalize().ok().as_ref() == Some(&canon);
-        let registered = registrations.as_ref().is_some_and(|root| canon.parent() == Some(root));
-        if !seen.insert(canon) {
-            continue;
-        }
-        if !git_metadata_dir_safe(&dg.join("logs")) || !git_metadata_dir_safe(&dg.join("refs")) {
-            complete = false;
-            continue;
-        }
-        let mut args = vec!["rev-list", "--objects", "--all", "--indexed-objects", "--reflog"];
-        let head_p = dg.join("HEAD");
-        match lstat_opt(&head_p) {
-            Ok(Some(m)) if m.is_file() => match fs::read_to_string(&head_p) {
-                Ok(s) if GitOid::from_hex(s.trim()).is_ok() => args.push("HEAD"),
-                Ok(_) => {}
-                Err(_) => {
-                    complete = false;
-                    continue;
-                }
-            },
-            Ok(None) => {
-                if dg.join("index").exists() || dg.join("refs").exists() {
-                    complete = false;
-                }
-                continue;
-            }
-            Ok(Some(_)) | Err(_) => {
-                complete = false;
-                continue;
-            }
-        }
-        // Without --single-worktree Git includes every registered HEAD, index
-        // and reflog in the common walk. Validate each directory above, but
-        // avoid repeating that whole walk once per line.
-        if registered {
-            match fs::read_dir(dg.join("refs")) {
-                Ok(mut entries) => match entries.next() {
-                    None => continue,
-                    Some(Ok(_)) => args.insert(2, "--single-worktree"),
-                    Some(Err(_)) => return false,
-                },
-                Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                Err(_) => return false,
-            }
-        }
-        if db_git_complete && native_git_roots_already_marked(&dg, is_common, live_git, visited_git_commits) {
-            continue;
-        }
-        match crate::git::clean_git_cmd().arg("--no-replace-objects").arg("--git-dir").arg(&dg).args(&args).output() {
-            Ok(out) if out.status.success() && out.stderr.is_empty() => {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    let Some(tok) = line.split_whitespace().next() else {
-                        continue;
-                    };
-                    if let Ok(o) = GitOid::from_hex(tok) {
-                        live_git.insert(o);
-                    } else {
-                        complete = false;
+        complete &= (|| -> bool {
+            let dg = match opt_io(raw_dg.symlink_metadata()) {
+                Ok(Some(m)) if m.is_symlink() => match raw_dg.canonicalize() {
+                    Ok(dir)
+                        if dir.is_dir()
+                            && dir
+                                .parent()
+                                .is_some_and(|p| Some(p) == registrations.as_deref() || Some(p) == legacy.as_deref()) =>
+                    {
+                        dir
                     }
+                    _ => return false,
+                },
+                Ok(Some(m)) if m.is_dir() => raw_dg,
+                Ok(Some(m)) if m.is_file() => match crate::resolve_line_git_dir(raw_dg.parent().unwrap()) {
+                    Ok(dir) if dir.parent() == registrations.as_deref() => dir,
+                    _ => return false,
+                },
+                Ok(None) => return raw_dg.symlink_metadata().is_err(),
+                _ => return false,
+            };
+            let canon = fs::canonicalize(&dg).unwrap_or_else(|_| dg.clone());
+            let is_common = common_canon.as_ref() == Some(&canon);
+            let registered = registrations.as_ref().is_some_and(|root| canon.parent() == Some(root));
+            if !seen.insert(canon) {
+                return true;
+            }
+            if !git_metadata_dir_safe(&dg.join("logs")) || !git_metadata_dir_safe(&dg.join("refs")) {
+                return false;
+            }
+            let mut args = vec!["rev-list", "--objects", "--all", "--indexed-objects", "--reflog"];
+            let head_p = dg.join("HEAD");
+            match lstat_opt(&head_p) {
+                Ok(Some(m)) if m.is_file() => match fs::read_to_string(&head_p) {
+                    Ok(s) if GitOid::from_hex(s.trim()).is_ok() => args.push("HEAD"),
+                    Ok(_) => {}
+                    Err(_) => return false,
+                },
+                Ok(None) => return !(dg.join("index").exists() || dg.join("refs").exists()),
+                _ => return false,
+            }
+            // Without --single-worktree Git includes every registered HEAD, index
+            // and reflog in the common walk. Validate each directory above, but
+            // avoid repeating that whole walk once per line.
+            if registered {
+                match opt_io(fs::read_dir(dg.join("refs"))) {
+                    Ok(None) => return true,
+                    Ok(Some(mut entries)) => match entries.next() {
+                        None => return true,
+                        Some(Ok(_)) => args.insert(2, "--single-worktree"),
+                        Some(Err(_)) => return false,
+                    },
+                    Err(_) => return false,
                 }
             }
-            _ => complete = false,
-        }
+            if db_git_complete && native_git_roots_already_marked(&dg, is_common, live_git, visited_git_commits) {
+                return true;
+            }
+            let Ok(out) = crate::git::clean_git_cmd().arg("--no-replace-objects").arg("--git-dir").arg(&dg).args(&args).output()
+            else {
+                return false;
+            };
+            if !out.status.success() || !out.stderr.is_empty() {
+                return false;
+            }
+            String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split_whitespace().next()).fold(true, |ok, tok| {
+                GitOid::from_hex(tok).is_ok_and(|o| {
+                    live_git.insert(o);
+                    ok
+                })
+            })
+        })();
     }
     complete
 }
@@ -1718,13 +1544,12 @@ fn collect_debug_snapshot_blobs(dir: &Path, pool: &ObjectPool, live_blobs: &mut 
         let Some(state) = path.file_stem().and_then(|s| ObjectId::from_hex(s.to_str()?).ok()) else {
             return false;
         };
-        if !entry.file_type().is_ok_and(|t| t.is_file()) {
-            return false;
-        }
-        let Ok(raw) = fs::read(path) else {
-            return false;
-        };
-        let Ok(manifest) = serde_json::from_slice::<Map<String, Value>>(&raw) else {
+        let Some(manifest) = entry
+            .file_type()
+            .is_ok_and(|t| t.is_file())
+            .then(|| fs::read(path).ok().and_then(|raw| serde_json::from_slice::<Map<String, Value>>(&raw).ok()))
+            .flatten()
+        else {
             return false;
         };
         let Some(body) = manifest.get("body").and_then(Value::as_object) else {
@@ -1737,10 +1562,10 @@ fn collect_debug_snapshot_blobs(dir: &Path, pool: &ObjectPool, live_blobs: &mut 
             let Some(value) = body.get(*key).filter(|v| !v.is_null()) else {
                 return true;
             };
-            let Some(id) = value.as_str().and_then(|s| ObjectId::from_hex(s).ok()) else {
-                return false;
-            };
-            !pool.has_blob(&id) || collect_cache_tree_oids(pool, &id, live_blobs, &mut visited)
+            value
+                .as_str()
+                .and_then(|s| ObjectId::from_hex(s).ok())
+                .is_some_and(|id| !pool.has_blob(&id) || collect_cache_tree_oids(pool, &id, live_blobs, &mut visited))
         })
     })
 }
@@ -2493,24 +2318,32 @@ fn gc_root_matrix_and_fail_closed_invariants() {
         let mut visited = HashSet::new();
         let p1 = Path::new("/projects/a");
         let p2 = Path::new("/projects/b");
-        assert_eq!(dedup_dir_by_inode(p1, (1, 42), &mut visited_ino, &mut visited, |p| Ok(p.to_path_buf())), DirDedup::Visit);
+        assert_eq!(dedup_dir_by_inode(p1, (1, 42), &mut visited_ino, &mut visited, |p| Ok(p.to_path_buf())), Some(true));
         // Same canonical path -> deduplicated skip.
-        assert_eq!(dedup_dir_by_inode(p2, (1, 42), &mut visited_ino, &mut visited, |_| Ok(p1.to_path_buf())), DirDedup::Skip);
+        assert_eq!(dedup_dir_by_inode(p2, (1, 42), &mut visited_ino, &mut visited, |_| Ok(p1.to_path_buf())), Some(false));
         // Distinct canonical path on non-unique inode FS -> visited.
-        assert_eq!(dedup_dir_by_inode(p2, (1, 42), &mut visited_ino, &mut visited, |p| Ok(p.to_path_buf())), DirDedup::Visit);
-        // Canonicalize failure on current or previous path -> Incomplete (fail closed).
+        assert_eq!(dedup_dir_by_inode(p2, (1, 42), &mut visited_ino, &mut visited, |p| Ok(p.to_path_buf())), Some(true));
+        // Canonicalize failure on current or previous path -> None (fail closed).
         let p3 = Path::new("/projects/c");
         assert_eq!(
             dedup_dir_by_inode(p3, (1, 42), &mut visited_ino, &mut visited, |p| {
-                if p == p3 { Err(std::io::Error::new(ErrorKind::PermissionDenied, "denied")) } else { Ok(p.to_path_buf()) }
+                if p == p3 {
+                    Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))
+                } else {
+                    Ok(p.to_path_buf())
+                }
             }),
-            DirDedup::Incomplete
+            None
         );
         assert_eq!(
             dedup_dir_by_inode(p3, (1, 42), &mut visited_ino, &mut visited, |p| {
-                if p == p1 { Err(std::io::Error::new(ErrorKind::PermissionDenied, "denied")) } else { Ok(p.to_path_buf()) }
+                if p == p1 {
+                    Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))
+                } else {
+                    Ok(p.to_path_buf())
+                }
             }),
-            DirDedup::Incomplete
+            None
         );
     }
 
