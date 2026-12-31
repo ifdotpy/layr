@@ -4,7 +4,7 @@ mod lockfile;
 #[cfg(test)]
 pub(crate) use lockfile::install_identity;
 pub use lockfile::{InstallChecks, installed};
-pub(crate) use lockfile::{NO_LOCKFILE_SENTINEL, StagedInstall, installed_at, is_legacy_lockfile, legacy_lockfile_sidecar};
+pub(crate) use lockfile::{StagedInstall, installed_at, legacy_lockfile_sidecar};
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
@@ -51,8 +51,8 @@ impl CacheAdapter for NodeAdapter {
 
         let old_root = ctx.old_root.clone();
 
-        // 1. The lockfiles and manifests from the root to the cache, and the manager, are unchanged.
-        verify_lockfile(self.0, &ctx.new_root, &ctx.cache_rel_path, ctx.origin.as_ref())?;
+        // 1. The lockfiles from the root to the cache (or manifests when lockless) are unchanged.
+        verify_lockfile(self.0, ctx)?;
 
         // 2. Re-point links that leave the cache, then verify every link resolves. Absolute links
         //    under the old root move to the new root. Relative links that climb out of the cache

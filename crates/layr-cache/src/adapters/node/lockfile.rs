@@ -1,6 +1,6 @@
-//! What decides a Node install: the lockfiles and manifests from the workspace root down to the
-//! cache, read without following links, and the record of the installed lockfile that the
-//! package manager keeps in `node_modules`.
+//! What decides a Node install: the lockfiles from the workspace root down to the cache (or
+//! manifests when no lockfile exists), read without following links, and the record of the
+//! installed lockfile that the package manager keeps in `node_modules`.
 
 use anyhow::{Context, Result, bail};
 use layr_objects::fsutil::lstat_opt;
@@ -13,7 +13,7 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use crate::adapters::registry::cache_ancestor_dirs;
-use crate::adapters::{CacheOriginMeta, ORIGIN_VERSION, legacy_rows_enabled};
+use crate::adapters::{ORIGIN_VERSION, RelocateContext, legacy_rows_enabled};
 
 /// Prefix of the identity of an install without a lockfile.
 pub(crate) const NO_LOCKFILE_SENTINEL: &str = "none";
@@ -30,12 +30,6 @@ pub(crate) fn legacy_lockfile_sidecar(dir: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// True when `path`'s filename is one of the lockfiles hashed by 2.15.x.
-pub(crate) fn is_legacy_lockfile(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    LEGACY_LOCKFILES.contains(&name)
-}
-
 /// Each lockfile, its manager, and the record of the installed lockfile that manager keeps in
 /// `node_modules` (Bun keeps none).
 const LOCKFILES: &[(&str, &str, Option<&str>)] = &[
@@ -47,7 +41,7 @@ const LOCKFILES: &[(&str, &str, Option<&str>)] = &[
     ("bun.lockb", "bun", None),
 ];
 
-/// Files beside the lockfiles that also decide the install.
+/// Files hashed when no lockfile exists along the workspace-to-cache path.
 const MANIFESTS: &[&str] = &["package.json", "pnpm-workspace.yaml"];
 
 /// The lockfile nearest to the cache, with the bytes the identity hashed.
@@ -58,18 +52,17 @@ struct Lock {
     bytes: Vec<u8>,
 }
 
-/// The v3 identity (lockfiles + manifests + manager), legacy 2.15.x lockfile-only digest (or
-/// `"none"`), all ancestor lockfile & manifest Git blob OIDs (present or absent), and the nearest
-/// lockfile.
+/// The v3 identity (lockfiles when any exist, else manifests + manager), companion `lockfile_hash`
+/// (`v3_id` when locked, `"none"` when lockless), all hashed ancestor Git blob OIDs (present or
+/// absent), and the nearest lockfile.
 pub(crate) struct NodeInputs {
     pub v3_id: String,
     pub legacy_id: String,
-    pub has_manifests: bool,
     pub input_oids: BTreeMap<String, Option<GitOid>>,
     nearest: Option<Lock>,
 }
 
-/// Verified install inputs for legacy compatibility checks.
+/// Verified install inputs for legacy and live-donor compatibility checks.
 /// `self_verified` is true only when `modules_dir` itself carried and matched an exact in-tree
 /// lockfile record (`.package-lock.json`, `.pnpm/lock.yaml`, or Yarn 1 `.yarn-integrity`).
 pub(crate) struct StagedInstall {
@@ -77,43 +70,33 @@ pub(crate) struct StagedInstall {
     pub self_verified: bool,
 }
 
-/// Lockfiles counted by 2.15.x (`npm-shrinkwrap.json` was added in v3).
-const LEGACY_LOCKFILES: &[&str] = &["pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lock", "bun.lockb"];
-
-/// Compute v3 and legacy 2.15.x install identities in one file pass. Fails when an input is not a
-/// regular file, or when one directory holds the lockfiles of two managers.
+/// Compute install identity from ancestor lockfiles (or ancestor manifests when no lockfile
+/// exists). Fails when an input is not a regular file, or when one directory holds the lockfiles
+/// of two managers.
 fn inputs(alias: &str, root: &Path, rel: Option<&Path>) -> Result<NodeInputs> {
-    let (mut hasher, mut legacy_hasher) = (blake3::Hasher::new(), blake3::Hasher::new());
-    let (mut nearest, mut found_legacy, mut has_manifests) = (None, false, false);
+    let dirs = cache_ancestor_dirs(root, rel)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut nearest = None;
     let mut input_oids = BTreeMap::new();
-    for (prefix, dir) in cache_ancestor_dirs(root, rel)? {
+    let mut feed = |dir: &Path, prefix: &str, name: &str| {
+        let (path, key) = (dir.join(name), format!("{prefix}{name}"));
+        let bytes = match path.symlink_metadata() {
+            Ok(m) if m.is_file() => fs::read(&path).with_context(|| format!("read {}", path.display()))?,
+            Ok(_) => bail!("{} is not a regular file", path.display()),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                input_oids.insert(key, None);
+                return Ok(None);
+            }
+            Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+        };
+        hasher.update(key.as_bytes()).update(&[0]).update(&(bytes.len() as u64).to_le_bytes()).update(&bytes);
+        input_oids.insert(key, Some(git_hash(GitObjKind::Blob, &bytes)));
+        Ok(Some((path, bytes)))
+    };
+    for (prefix, dir) in &dirs {
         let mut level: Option<Lock> = None;
-        for name in LOCKFILES.iter().map(|(name, ..)| *name).chain(MANIFESTS.iter().copied()) {
-            let path = dir.join(name);
-            let bytes = match path.symlink_metadata() {
-                Ok(m) if m.is_file() => fs::read(&path).with_context(|| format!("read {}", path.display()))?,
-                Ok(_) => bail!("{} is not a regular file", path.display()),
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    input_oids.insert(format!("{prefix}{name}"), None);
-                    continue;
-                }
-                Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
-            };
-            let parts = [prefix.as_bytes(), name.as_bytes(), &[0], &(bytes.len() as u64).to_le_bytes(), &bytes];
-            for part in parts {
-                hasher.update(part);
-            }
-            input_oids.insert(format!("{prefix}{name}"), Some(git_hash(GitObjKind::Blob, &bytes)));
-            if LEGACY_LOCKFILES.contains(&name) {
-                found_legacy = true;
-                for part in parts {
-                    legacy_hasher.update(part);
-                }
-            }
-            let Some(&(_, manager, record)) = LOCKFILES.iter().find(|(lock, ..)| *lock == name) else {
-                has_manifests = true;
-                continue;
-            };
+        for &(name, manager, record) in LOCKFILES {
+            let Some((path, bytes)) = feed(dir, prefix, name)? else { continue };
             match &level {
                 Some(found) if found.manager != manager => {
                     bail!("ambiguous lockfiles: {} holds lockfiles of {} and {manager}", dir.display(), found.manager)
@@ -124,10 +107,20 @@ fn inputs(alias: &str, root: &Path, rel: Option<&Path>) -> Result<NodeInputs> {
         }
         nearest = level.or(nearest);
     }
-    let id = hex::encode(hasher.finalize().as_bytes());
-    let v3_id = if nearest.is_some() { id } else { format!("{NO_LOCKFILE_SENTINEL}:{alias}:{id}") };
-    let legacy_id = if found_legacy { hex::encode(legacy_hasher.finalize().as_bytes()) } else { NO_LOCKFILE_SENTINEL.to_owned() };
-    Ok(NodeInputs { v3_id, legacy_id, has_manifests, input_oids, nearest })
+    if nearest.is_none() {
+        for (prefix, dir) in &dirs {
+            for name in MANIFESTS {
+                feed(dir, prefix, name)?;
+            }
+        }
+    }
+    let id = hasher.finalize().to_hex().to_string();
+    let (v3_id, legacy_id) = if nearest.is_some() {
+        (id.clone(), id)
+    } else {
+        (format!("{NO_LOCKFILE_SENTINEL}:{alias}:{id}"), NO_LOCKFILE_SENTINEL.to_owned())
+    };
+    Ok(NodeInputs { v3_id, legacy_id, input_oids, nearest })
 }
 
 #[cfg(test)]
@@ -156,7 +149,7 @@ pub fn installed(alias: &str, root: &Path, rel: &Path, checks: &mut InstallCheck
 pub(crate) fn installed_at(alias: &str, root: &Path, rel: &Path, modules_dir: &Path) -> Option<StagedInstall> {
     let inputs = inputs(alias, root, Some(rel)).ok()?;
     let Some(lock) = &inputs.nearest else {
-        return (!inputs.has_manifests).then_some(StagedInstall { inputs, self_verified: false });
+        return inputs.input_oids.values().all(Option::is_none).then_some(StagedInstall { inputs, self_verified: false });
     };
     let lock_dir = lock.path.parent().unwrap_or(Path::new(""));
     let cache_abs = root.join(rel);
@@ -439,40 +432,19 @@ fn yarn_string(s: &str) -> Option<Cow<'_, str>> {
     }
 }
 
-pub(super) fn verify_lockfile(
-    alias: &str,
-    new_root: &Path,
-    cache_rel_path: &str,
-    origin: Option<&CacheOriginMeta>,
-) -> Result<()> {
-    let rel = (!cache_rel_path.is_empty()).then(|| Path::new(cache_rel_path));
-    let parsed = inputs(alias, new_root, rel)?;
-    let short = |s: &str| s[..s.floor_char_boundary(s.len().min(17))].to_owned();
-    let is_legacy = origin.is_some_and(|m| m.version < ORIGIN_VERSION && m.install_identity.is_none()) && legacy_rows_enabled();
-    if is_legacy {
-        let recorded =
-            origin.and_then(|m| m.lockfile_hash.as_deref()).context("node_modules cache missing recorded lockfile hash")?;
-        if recorded == NO_LOCKFILE_SENTINEL && parsed.has_manifests {
-            bail!("node_modules lockfile stale: legacy lockless cache cannot verify package manifests");
-        }
-        if recorded != parsed.legacy_id && recorded != parsed.v3_id {
-            bail!(
-                "node_modules lockfile stale: legacy lockfile changed (cached={}, workspace={})",
-                short(recorded),
-                short(&parsed.legacy_id)
-            );
-        }
-        return Ok(());
+pub(super) fn verify_lockfile(alias: &str, ctx: &RelocateContext) -> Result<()> {
+    let rel = (!ctx.cache_rel_path.is_empty()).then(|| Path::new(&ctx.cache_rel_path));
+    let want = inputs(alias, &ctx.new_root, rel)?.v3_id;
+    let meta = ctx.origin.as_ref();
+    if !legacy_rows_enabled() && meta.is_some_and(|m| m.version < ORIGIN_VERSION) {
+        bail!("node_modules lockfile stale: legacy cache disabled");
     }
-    let recorded = origin
+    let recorded = meta
         .and_then(|m| m.install_identity.as_deref().or(m.lockfile_hash.as_deref()))
         .context("node_modules cache missing recorded lockfile hash")?;
-    if recorded != parsed.v3_id {
-        bail!(
-            "node_modules lockfile stale: lockfiles, manifests or manager changed (cached={}, workspace={})",
-            short(recorded),
-            short(&parsed.v3_id)
-        );
+    if recorded == want {
+        return Ok(());
     }
-    Ok(())
+    let short = |s: &str| s[..s.floor_char_boundary(17)].to_owned();
+    bail!("node_modules lockfile stale: install inputs changed (cached={}, workspace={})", short(recorded), short(&want));
 }

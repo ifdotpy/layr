@@ -139,6 +139,16 @@ save_caches = true
     let head = digest(run(&check));
     assert_eq!(head["skipped"], true);
     assert_eq!(head["run"]["freshness"], "stale");
+    // Explicit commit run does not compare against the dirty active line and prints the commit OID
+    // on the unified summary line without `workspace=`.
+    let explicit = run(&["run", head_oid, "--", "true"]);
+    assert_ok(&explicit, "explicit commit run");
+    let explicit_stderr = String::from_utf8_lossy(&explicit.stderr);
+    assert_eq!(explicit_stderr.matches(&format!("commit={head_short}")).count(), 1, "{explicit_stderr}");
+    assert!(!explicit_stderr.contains("workspace=") && !explicit_stderr.contains(tree_short), "{explicit_stderr}");
+    assert!(explicit_stderr.contains("id=run-"), "{explicit_stderr}");
+    let explicit_json = digest(run(&["--json", "run", head_oid, "--", "true"]));
+    assert_eq!(explicit_json["run"]["freshness"], "unknown");
     let work = digest(run(&["--json", "run", "--work", "--check", "smoke"]));
     assert_eq!(work["exit_code"], 1);
     assert_eq!(work["tail"][0], "2");

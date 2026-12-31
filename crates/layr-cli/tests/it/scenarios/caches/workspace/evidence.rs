@@ -729,8 +729,9 @@ impl Project {
 }
 
 /// An install publishes when its manager's record shows it was made from the current lockfile,
-/// whether it was installed by hand or by a saving check. A changed lockfile or manifest selects a
-/// cold install, another declared alias does not, and a linked lockfile is refused.
+/// whether it was installed by hand or by a saving check. A changed lockfile selects a cold
+/// install, editing `package.json` without changing the lockfile stays warm, another declared
+/// alias does not invalidate, and a linked lockfile is refused.
 fn an_install_publishes_while_its_record_matches_the_lockfile(backend: Backend) {
     for manager in ["npm", "pnpm"] {
         let Some(p) = node_project(&format!("node-{manager}"), backend, manager) else { continue };
@@ -759,11 +760,15 @@ fn an_install_publishes_while_its_record_matches_the_lockfile(backend: Backend) 
         assert!(fs::read_to_string(&record).unwrap().contains("dep-2.0.0.tgz"), "{}", record.display());
         assert_eq!(fs::read_to_string(p.line("a").join("node_modules/dep/version")).unwrap(), "A");
 
-        // A lifecycle script in the manifest changes the install, though the lockfile does not.
-        fs::write(p.main.join("package.json"), r#"{"name":"app","version":"1.0.0","dependencies":{"dep":"file:vendor/dep-2.0.0.tgz"},"scripts":{"postinstall":"true"}}"#).unwrap();
+        // Editing package.json without changing the lockfile keeps the Node cache warm.
+        fs::write(
+            p.main.join("package.json"),
+            r#"{"name":"app","version":"1.0.0","dependencies":{"dep":"file:vendor/dep-2.0.0.tgz"},"scripts":{"check":"true"}}"#,
+        )
+        .unwrap();
         p.ok(&["snap", "-m", "script"]);
         let report = p.fork_cache("script", "deps");
-        assert!(report.starts_with("cold"), "{report}");
+        assert!(report.starts_with("ancestor"), "{report}");
 
         // The lockfile names the manager, whatever Node alias is declared.
         fs::write(

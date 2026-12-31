@@ -433,10 +433,6 @@ impl S3Store {
             .map(|(b, e)| Ok((serde_json::from_slice(&b)?, e)))
             .transpose()
     }
-    pub fn put_project_meta(&self, project: &str, snap: &ProjectMetaSnapshot) -> Result<()> {
-        let _ = self.put_project_meta_if_match(project, snap, None)?;
-        Ok(())
-    }
     pub fn put_project_meta_if_match(&self, project: &str, snap: &ProjectMetaSnapshot, cond: Option<&str>) -> Result<bool> {
         let (s, r, b, c) =
             (self.clone(), format!("projects/{project}/meta.json"), serde_json::to_vec_pretty(snap)?, cond.map(str::to_string));
@@ -520,10 +516,6 @@ pub fn resolve_remote_policy(repo: &Repo, remote_name: &str) -> Result<(GlobalCo
 fn is_empty_git_remote_ref_error(err_text: &str) -> bool {
     let lower = err_text.to_ascii_lowercase();
     lower.contains("couldn't find remote ref") || lower.contains("could not find remote ref")
-}
-
-pub fn sync_push_git_layers(repo: &Repo, explicit_layers: Option<&[String]>, branch: &str) -> Result<GitLayerSyncReport> {
-    sync_push_git_layers_with_expect(repo, explicit_layers, branch, None)
 }
 
 pub fn sync_push_git_layers_with_expect(
@@ -662,9 +654,24 @@ fn effective_include_caches(transport: &RemoteTransport, policy: &RemotePolicyCo
     !transport.is_git() && override_opt.unwrap_or(policy.caches == CacheSyncPolicy::Auto)
 }
 
+/// Options for [`sync_push_with_options`]. For `peer://`, `layr://` and `s3://` remotes the refs
+/// of `held_lines` are not sent (see [`hold_line_refs`]); `main` must never be held.
+#[derive(Default)]
+pub struct PushOptions<'a> {
+    pub explicit_layers: Option<&'a [String]>,
+    pub include_caches: Option<bool>,
+    pub expected_target_oid: Option<&'a str>,
+    pub keep_cache_entries: Option<usize>,
+    pub held_lines: Option<&'a BTreeSet<String>>,
+    /// Additional commit OIDs preserved as push roots (e.g. unreferenced commits for remote
+    /// `--on <peer>` runs or speculative merge-queue drains).
+    pub extra_roots: &'a [String],
+}
+
 /// Push local commits, refs, objects, and (per policy) warm caches to a configured remote.
-pub fn sync_push(repo: &Repo, remote_name: &str, include_caches_override: Option<bool>) -> Result<SyncReport> {
-    sync_push_layers(repo, remote_name, None, include_caches_override)
+#[cfg(test)]
+pub(crate) fn sync_push(repo: &Repo, remote_name: &str, include_caches_override: Option<bool>) -> Result<SyncReport> {
+    sync_push_with_options(repo, remote_name, PushOptions { include_caches: include_caches_override, ..Default::default() })
 }
 
 /// Push tags. A non-Git remote gets `main`, without the refs of `held_lines`.
@@ -686,33 +693,15 @@ pub fn sync_push_tags(repo: &Repo, remote_name: &str, held_lines: &BTreeSet<Stri
         }
         return Ok(SyncReport { transferred_git, synced_refs: pushed_refs, ..SyncReport::new(remote_name, "git") });
     }
-    sync_push_with_options(repo, remote_name, Some(&[layr_core::MAIN_LAYER.to_string()]), Some(false), None, None, held_lines)
-}
-
-pub fn sync_push_layers(
-    repo: &Repo,
-    remote_name: &str,
-    explicit_layers: Option<&[String]>,
-    include_caches_override: Option<bool>,
-) -> Result<SyncReport> {
-    sync_push_with_expect(repo, remote_name, explicit_layers, include_caches_override, None)
-}
-
-pub fn sync_push_with_expect(
-    repo: &Repo,
-    remote_name: &str,
-    explicit_layers: Option<&[String]>,
-    include_caches_override: Option<bool>,
-    expected_target_oid: Option<&str>,
-) -> Result<SyncReport> {
     sync_push_with_options(
         repo,
         remote_name,
-        explicit_layers,
-        include_caches_override,
-        expected_target_oid,
-        None,
-        &BTreeSet::new(),
+        PushOptions {
+            explicit_layers: Some(&[layr_core::MAIN_LAYER.to_string()]),
+            include_caches: Some(false),
+            held_lines: Some(held_lines),
+            ..Default::default()
+        },
     )
 }
 
@@ -742,51 +731,17 @@ fn read_push_snapshot(
     Ok(snapshot)
 }
 
-/// [`sync_push`] preserving additional commit OIDs as push roots (e.g. for remote `--on <peer>`
-/// runs or speculative queue drains whose candidate commits have no live ref).
-pub fn sync_push_with_extra_roots(
-    repo: &Repo,
-    remote_name: &str,
-    include_caches_override: Option<bool>,
-    extra_roots: &[String],
-) -> Result<SyncReport> {
-    sync_push_inner(repo, remote_name, None, include_caches_override, None, None, &BTreeSet::new(), extra_roots)
-}
-
-/// [`sync_push`] with every option. For `peer://`, `layr://` and `s3://` remotes the refs of
-/// `held_lines` are not sent (see [`hold_line_refs`]); `main` must never be held.
-pub fn sync_push_with_options(
-    repo: &Repo,
-    remote_name: &str,
-    explicit_layers: Option<&[String]>,
-    include_caches_override: Option<bool>,
-    expected_target_oid: Option<&str>,
-    keep_cache_entries: Option<usize>,
-    held_lines: &BTreeSet<String>,
-) -> Result<SyncReport> {
-    sync_push_inner(
-        repo,
-        remote_name,
+pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<'_>) -> Result<SyncReport> {
+    let empty_held = BTreeSet::new();
+    let PushOptions {
         explicit_layers,
-        include_caches_override,
+        include_caches: include_caches_override,
         expected_target_oid,
         keep_cache_entries,
         held_lines,
-        &[],
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sync_push_inner(
-    repo: &Repo,
-    remote_name: &str,
-    explicit_layers: Option<&[String]>,
-    include_caches_override: Option<bool>,
-    expected_target_oid: Option<&str>,
-    keep_cache_entries: Option<usize>,
-    held_lines: &BTreeSet<String>,
-    extra_roots: &[String],
-) -> Result<SyncReport> {
+        extra_roots,
+    } = opts;
+    let held_lines = held_lines.unwrap_or(&empty_held);
     if held_lines.contains(layr_core::MAIN_LAYER) {
         bail!("line 'main' cannot be held back from a push");
     }
@@ -989,7 +944,7 @@ fn sync_push_inner(
                             );
                         }
                         if let Some(k) = keep_cache_entries.filter(|&k| k > 0) {
-                            crate::s3_sigv4::prune_meta_snapshot_caches_with_pool(&mut merged, k, Some(&repo.pool));
+                            crate::s3_sigv4::prune_meta_snapshot_caches(&mut merged, k, Some(&repo.pool));
                         }
                         if s3.put_project_meta_if_match(&repo.project, &merged, cond)? {
                             final_merged = Some(merged);
@@ -1614,7 +1569,8 @@ pub(crate) fn prepare_push_snapshot(
 
 #[cfg(test)]
 pub(crate) use crate::s3_sigv4::merge_meta_snapshots;
-pub use crate::s3_sigv4::prune_meta_snapshot_caches;
+#[cfg(test)]
+pub(crate) use crate::s3_sigv4::prune_meta_snapshot_caches;
 
 /// A client of a throwaway HTTP/1.1 peer that answers each `"<METHOD> <path>"` and body with `respond`.
 #[cfg(test)]
@@ -1844,7 +1800,7 @@ mod git_url_tests {
         let c1 = base.cache_entries.iter().find(|c| c.commit_oid == "c1").unwrap();
         assert_eq!((c1.toolchain.as_str(), c1.created_at), ("rustc", 200));
         base.cache_entries.push(mk("c3", "v3/rustc", 150));
-        super::prune_meta_snapshot_caches(&mut base, 1);
+        super::prune_meta_snapshot_caches(&mut base, 1, None);
         assert_eq!(base.cache_entries.len(), 1);
         assert_eq!(base.cache_entries[0].commit_oid, "c1");
     }

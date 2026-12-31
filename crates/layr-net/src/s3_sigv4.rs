@@ -424,11 +424,7 @@ pub(crate) fn merge_meta_snapshots_checked(
 
 /// Trim `meta.cache_entries` to at most `max_keep` newest entries per `(cache_name, os, arch,
 /// toolchain)` and drop commits that are no longer referenced by any ref or retained cache entry.
-pub fn prune_meta_snapshot_caches(meta: &mut crate::protocol::ProjectMetaSnapshot, max_keep: usize) {
-    prune_meta_snapshot_caches_with_pool(meta, max_keep, None);
-}
-
-pub(crate) fn prune_meta_snapshot_caches_with_pool(
+pub(crate) fn prune_meta_snapshot_caches(
     meta: &mut crate::protocol::ProjectMetaSnapshot,
     max_keep: usize,
     pool: Option<&layr_objects::ObjectPool>,

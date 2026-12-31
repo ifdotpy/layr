@@ -636,5 +636,24 @@ fn mcp_blame_sys_stats_amend_bisect_and_pickaxe() {
     let bad_bis: Value = serde_json::from_str(&bad_bis_raw).unwrap();
     assert_eq!(bad_bis["result"]["isError"], true, "bisect+rev must fail: {bad_bis}");
 
+    // `layr_close`: refuse when requested `cwd` is inside the line, succeed when outside.
+    let feat = repo.line_new("mcp-guard", Some(&c3), None).unwrap();
+    let inside_raw = handle_mcp_line(
+        &ctx,
+        &json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"layr_close","arguments":{
+            "name": "mcp-guard", "cwd": feat.path
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let inside: Value = serde_json::from_str(&inside_raw).unwrap();
+    assert_eq!(inside["result"]["isError"], true, "layr_close with cwd inside line must refuse: {inside}");
+    assert!(repo.get_line("mcp-guard").unwrap().is_some(), "mcp-guard must remain open after refusal");
+    let closed = send(json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"layr_close","arguments":{
+        "name": "mcp-guard", "cwd": cwd.to_string_lossy()
+    }}}));
+    assert_eq!(closed["closed"], "mcp-guard");
+    assert!(repo.get_line("mcp-guard").unwrap().is_none(), "mcp-guard must close when cwd is outside");
+
     let _ = std::fs::remove_dir_all(&home);
 }

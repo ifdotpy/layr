@@ -14,11 +14,11 @@ use layr_core::{
     shell_quote_arg, short_oid,
 };
 use layr_net::{
-    AdminPruneRequest, PeerPairState, PeerServer, RemoteTransport, StorePolicy, SyncReport, caps_for_role,
+    AdminPruneRequest, PeerPairState, PeerServer, PushOptions, RemoteTransport, StorePolicy, SyncReport, caps_for_role,
     compute_allowed_layers, effective_remotes, find_peer_in_home, grant_caps, has_layer_cap_for_project, lazy_clone_project,
     list_peers, open_home_peers_db, pair_with_peer, resolve_peer_client_url, resolve_remote_policy, revoke_caps, revoke_peer,
-    rotate_private_layer_key, sync_fetch, sync_pull, sync_pull_git_layers, sync_push_git_layers,
-    sync_push_git_layers_with_expect, sync_push_tags, sync_push_with_options,
+    rotate_private_layer_key, sync_fetch, sync_pull, sync_pull_git_layers, sync_push_git_layers_with_expect, sync_push_tags,
+    sync_push_with_options,
 };
 use layr_objects::{GitOid, ObjectPool};
 use layr_run::build_remote_run_handler;
@@ -823,15 +823,18 @@ pub fn cmd_push(
             sync_push_with_options(
                 &repo,
                 rname,
-                (!layers.is_empty()).then_some(layers.as_slice()),
-                cache_opt,
-                expect.as_deref(),
-                keep_cache_entries,
-                &held,
+                PushOptions {
+                    explicit_layers: (!layers.is_empty()).then_some(layers.as_slice()),
+                    include_caches: cache_opt,
+                    expected_target_oid: expect.as_deref(),
+                    keep_cache_entries,
+                    held_lines: Some(&held),
+                    ..Default::default()
+                },
             )?
         };
         if !tags_only && layers.is_empty() && !git_layer_names.is_empty() {
-            let gl_rep = sync_push_git_layers(&repo, None, MAIN_LAYER)?;
+            let gl_rep = sync_push_git_layers_with_expect(&repo, None, MAIN_LAYER, None)?;
             report.synced_git_layers = gl_rep.synced.iter().map(|(l, _)| l.clone()).collect();
         }
         if !ctx.json {

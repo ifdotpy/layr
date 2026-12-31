@@ -124,9 +124,10 @@ pub fn execute_run(
 
 pub fn print_run(repo: &Repo, res: &RunResult, state_id: Option<&str>) {
     let (label, run_meta) = res.run.as_ref().map_or(("commit", String::new()), |i| {
+        let ws = if i.freshness == "unknown" { String::new() } else { format!(" workspace={}", i.freshness) };
         let skipped = if i.cache_save_skipped { " cache_publication=skipped" } else { "" };
         let lbl = if i.kind == "work" { "work_base" } else { "commit" };
-        (lbl, format!(" workspace={}{skipped} id={}", i.freshness, i.id))
+        (lbl, format!("{ws}{skipped} id={}", i.id))
     });
     if res.skipped_unchanged {
         eprintln!(

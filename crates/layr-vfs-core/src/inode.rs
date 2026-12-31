@@ -22,7 +22,7 @@ use crate::types::{FileAttr, FileType, ROOT_INO};
 use layr_objects::{GitOid, LayerKey, ObjectId};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 /// Maximum directory depth guarded against cycles during ancestor walks.
 const MAX_ANCESTOR_DEPTH: usize = 4096;
@@ -154,6 +154,11 @@ impl Inode {
             ctime_nsec,
             atime: mtime,
         }
+    }
+
+    #[inline]
+    pub fn lock_state(&self) -> MutexGuard<'_, InodeState> {
+        self.state.lock().unwrap()
     }
 
     /// Record a change: every mutation of content, size, mode, times, name or children calls this.
@@ -437,7 +442,7 @@ impl InodeSlab {
     ///
     /// Returns `true` iff `ino` and EVERY ancestor up to `ROOT_INO` is live and attached.
     pub fn is_attached(&self, ino: u64) -> bool {
-        ino == ROOT_INO || self.walk_to_root(ino, |node| node.state.lock().unwrap().attached.then_some(())).is_some()
+        ino == ROOT_INO || self.walk_to_root(ino, |node| node.lock_state().attached.then_some(())).is_some()
     }
 
     /// Inode of the directory that holds `ino`, or `None` if `ino` is detached. Root is its own parent.
@@ -457,7 +462,7 @@ impl InodeSlab {
         }
         let mut parts: Vec<String> = Vec::with_capacity(8);
         self.walk_to_root(ino, |node| {
-            let st = node.state.lock().unwrap();
+            let st = node.lock_state();
             if node.ino != ROOT_INO {
                 if st.name.is_empty() {
                     return None;
@@ -502,7 +507,7 @@ impl InodeSlab {
             };
             let prev_parent = node.parent_ino.load(Ordering::Acquire);
             let children = {
-                let mut st = node.state.lock().unwrap();
+                let mut st = node.lock_state();
                 st.attached = false;
                 if prev_parent != 0 {
                     st.detached_parent_ino = prev_parent;
@@ -573,7 +578,7 @@ mod tests {
 
         // Even if ONLY `dir` is detached (without touching `child.parent_ino`),
         // full ancestor walk MUST detect `child` is orphaned!
-        dir.state.lock().unwrap().attached = false;
+        dir.lock_state().attached = false;
         dir.parent_ino.store(0, Ordering::Release);
         assert!(!slab.is_attached(child.ino));
         assert_eq!(slab.path_of(child.ino), None);

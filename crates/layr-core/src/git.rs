@@ -984,10 +984,6 @@ fn git_ls_remote_oid_in_bridge(git_dir: &Path, remote_url: &str, remote_ref: &st
     Ok(None)
 }
 
-pub fn git_push_public(pool: &ObjectPool, remote_url: &str, local_oid: &GitOid, remote_ref: &str) -> Result<()> {
-    git_push_public_outcome(pool, remote_url, local_oid, remote_ref).map(drop)
-}
-
 pub fn git_push_public_outcome(
     pool: &ObjectPool,
     remote_url: &str,
@@ -1173,12 +1169,6 @@ pub(crate) fn push_ref(
     Ok(outcome)
 }
 
-/// Fetch a ref from a Git remote (local bare repo, SSH, HTTPS/GitHub) and import all
-/// canonical Git objects (commits, trees, blobs) into `pool.git_objects_dir()`.
-pub fn git_fetch_public(pool: &ObjectPool, remote_url: &str, remote_ref: &str) -> Result<(GitOid, GitImport)> {
-    git_fetch_public_with_have(pool, remote_url, remote_ref, &[])
-}
-
 fn is_network_git_url(url: &str) -> bool {
     url.starts_with("http://")
         || url.starts_with("https://")
@@ -1247,7 +1237,7 @@ pub struct GitImport {
 }
 
 /// Import reachable canonical Git objects starting at `tip` from any existing `.git` directory
-/// into `pool`. Used both by `git_fetch_public` and `layr init --from-git`.
+/// into `pool`. Used both by `git_fetch_public_with_have` and `layr init --from-git`.
 pub fn import_git_dir_objects(git_dir: &Path, pool: &ObjectPool, tip: &GitOid) -> Result<GitImport> {
     import_git_dir_objects_multi(git_dir, pool, &[*tip])
 }

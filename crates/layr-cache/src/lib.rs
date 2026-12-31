@@ -2097,7 +2097,11 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
     #[test]
     fn pnpm_relative_workspace_link_points_at_destination_package() {
         let home = tmp_dir("pnpm-link");
-        let repo = Repo::init(&home, "web").unwrap();
+        let real_home = home.join("real");
+        let link_home = home.join("via-link");
+        fs::create_dir_all(&real_home).unwrap();
+        std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
+        let repo = Repo::init(&link_home, "web").unwrap();
         let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
         write_file_all(&main_dir.join("pnpm-lock.yaml"), b"lockfileVersion: '9.0'\n");
         write_file_all(&main_dir.join("packages/demo/index.js"), b"module.exports = 1;\n");

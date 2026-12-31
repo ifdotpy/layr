@@ -27,6 +27,11 @@ pub fn adapter_evidence(adapter: &str) -> Evidence {
     adapter_for_name(adapter).evidence()
 }
 
+fn tracks_path(adapter: &str) -> bool {
+    let h = adapter_for_name(adapter);
+    h.in_workspace() || h.evidence() == Evidence::Install
+}
+
 /// Sidecar metadata stored inside content-addressed cache trees so relocation adapters
 /// know where the cache originated without mutating the SQLite schema.
 pub const CACHE_META_FILE: &str = ".layr-cache-meta.json";
@@ -53,8 +58,8 @@ pub struct CacheOriginMeta {
     pub baseline_mtime: i64,
     #[serde(default)]
     pub lockfile_hash: Option<String>,
-    /// Stronger v3 install identity (lockfiles + manifests + manager). Ignored by 2.15.x peers,
-    /// which continue reading `lockfile_hash`.
+    /// Install identity (lockfiles, or manifests + manager when lockless). Ignored by 2.15.x
+    /// peers, which continue reading `lockfile_hash`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,7 +98,7 @@ impl CacheOriginMeta {
         Self {
             adapter: adapter.into(),
             platform: platform.filter(|p| p.known()).map(PlatformKey::raw),
-            graph_path: adapter_for_name(adapter).in_workspace().then(|| rel.to_owned()),
+            graph_path: tracks_path(adapter).then(|| rel.to_owned()),
             ..Default::default()
         }
     }
@@ -113,7 +118,7 @@ impl CacheOriginMeta {
         let handler = adapter_for_name(adapter);
         adapter_for_name(&self.adapter).name() == handler.name()
             && self.platform.as_ref().map(PlatformKey::raw) == Some(platform.raw())
-            && (!handler.in_workspace() || self.graph_path.as_deref() == Some(rel))
+            && (!tracks_path(adapter) || self.graph_path.as_deref() == Some(rel))
     }
 
     pub(crate) fn check_path(&self, path: &Path) -> Result<()> {

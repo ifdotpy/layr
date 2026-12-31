@@ -4,9 +4,7 @@
 use crate::adapters::{
     CACHE_META_FILE, CacheOriginMeta, MtimeUnavailable, ORIGIN_VERSION, RelocateContext, RelocateReport, Stamp, adapter_for_name,
     adapter_known_non_mtime, clamp_baseline_mtime, dir_disk_usage, legacy_rows_enabled,
-    node::{
-        InstallChecks, NO_LOCKFILE_SENTINEL, StagedInstall, installed, installed_at, is_legacy_lockfile, legacy_lockfile_sidecar,
-    },
+    node::{InstallChecks, StagedInstall, installed, installed_at, legacy_lockfile_sidecar},
     raw_toolchain, registry, stamp_to_system_time,
 };
 use crate::inputs::{capture_obligations, lower_to, stamp_of};
@@ -713,8 +711,13 @@ impl CacheManager {
             return Ok(Admission::Publish(None, BTreeMap::new()));
         }
         if evidence == Evidence::Install {
-            if origin.and_then(|o| o.platform.as_ref()).is_some_and(|saved| !platform.known() || saved.raw() != platform.raw()) {
-                return skip(SkipReason::Changed, "saved install platform differs from current toolchain");
+            if let Some(o) = origin {
+                if o.check_path(rel).is_err() {
+                    return skip(SkipReason::Changed, "saved install path differs from current declaration");
+                }
+                if o.platform.as_ref().is_some_and(|saved| !platform.known() || saved.raw() != platform.raw()) {
+                    return skip(SkipReason::Changed, "saved install platform differs from current toolchain");
+                }
             }
             return match root
                 .filter(|root| {
@@ -1025,9 +1028,12 @@ impl CacheManager {
             Some(root) => Some(fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()).to_string_lossy().to_string()),
             None => infer_origin_root(repo, src_dir, &real_src)?,
         };
-        let effective_rel = rel
-            .map(Path::to_path_buf)
-            .or_else(|| origin_root.as_deref().and_then(|root| real_src.strip_prefix(root).ok().map(Path::to_path_buf)));
+        let effective_rel = rel.map(Path::to_path_buf).or_else(|| {
+            origin_root.as_deref().and_then(|root| {
+                let canon_root = fs::canonicalize(root).unwrap_or_else(|_| PathBuf::from(root));
+                real_src.strip_prefix(&canon_root).ok().map(Path::to_path_buf)
+            })
+        });
         if handler.in_workspace() {
             let root = explicit_origin_root.context("missing workspace for build graph")?;
             let path = effective_rel.as_deref().context("cache outside workspace")?;
@@ -1528,9 +1534,11 @@ impl CacheManager {
             let unmarked = loaded.is_none();
             let mut meta = loaded.unwrap_or_default();
             if handler.evidence() == Evidence::Install {
-                let alias = decl.adapter.to_ascii_lowercase();
-                verify_live_install_origin(&mut meta, unmarked, || {
-                    installed(&alias, from, Path::new(&decl.path), &mut InstallChecks::default())
+                let (alias, rel) = (decl.adapter.to_ascii_lowercase(), Path::new(&decl.path));
+                // Check the donor's own directory: a copied managed tree already had workspace
+                // symlinks rewritten from `from` to `to`.
+                verify_live_install_origin(&mut meta, unmarked, rel, || {
+                    installed_at(&alias, from, rel, &from.join(rel))
                         .context("unverified: the install does not match its lockfile")
                 })?;
             }
@@ -1763,10 +1771,23 @@ impl CacheManager {
             rep.native_dir.clone_from(&rep.symlink_path);
             rep.preserved = true;
         }
-        if let Some(saved) = CacheOriginMeta::load(&rep.native_dir)?.and_then(|m| m.platform)
-            && (!platform.known() || saved.raw() != platform.raw())
-        {
-            bail!("toolchain_changed: {} is unchanged. Start a clean build before warming it", rep.native_dir.display());
+        let rel = Path::new(&decl.path);
+        let saved_meta = CacheOriginMeta::load(&rep.native_dir)?;
+        let stale_managed = link
+            && !rep.preserved
+            && rep.native_dir.is_dir()
+            && (saved_meta.as_ref().is_some_and(|m| m.check_path(rel).is_err())
+                || (adapter_evidence(&decl.adapter) == Evidence::Install
+                    && fs::read_link(&rep.symlink_path).ok().as_ref() != Some(&rep.native_dir)));
+        if stale_managed {
+            remove_path_any(&rep.native_dir)?;
+        } else if let Some(saved) = saved_meta {
+            saved.check_path(rel)?;
+            if let Some(plat) = saved.platform
+                && (!platform.known() || plat.raw() != platform.raw())
+            {
+                bail!("toolchain_changed: {} is unchanged. Start a clean build before warming it", rep.native_dir.display());
+            }
         }
         if rep.preserved {
             return Ok(rep);
@@ -2164,21 +2185,32 @@ fn check_row(
     if evidence == Evidence::None {
         return Ok(meta);
     }
+    let rel = Path::new(&decl.path);
     if let Some(meta) = &meta {
-        meta.check_path(Path::new(&decl.path))?;
+        meta.check_path(rel)?;
     }
+    let upgrade_v223_node = evidence == Evidence::Install
+        && legacy_rows_enabled()
+        && rel == Path::new("node_modules")
+        && meta.as_ref().is_some_and(|m| m.version == ORIGIN_VERSION && m.graph_path.is_none());
     let strict = raw_toolchain(&platform.toolchain).len() != platform.toolchain.len()
         || !legacy_rows_enabled()
-        || meta.as_ref().is_some_and(|m| m.version == ORIGIN_VERSION);
+        || (meta.as_ref().is_some_and(|m| m.version == ORIGIN_VERSION) && !upgrade_v223_node);
     if strict {
         if !meta.as_ref().is_some_and(|m| {
-            m.origin().is_some_and(|(c, _)| c == commit)
-                && platform.known()
-                && m.selected_for(&decl.adapter, platform, Path::new(&decl.path))
+            m.origin().is_some_and(|(c, _)| c == commit) && platform.known() && m.selected_for(&decl.adapter, platform, rel)
         }) {
             bail!("row_mismatch: the saved tree is not the build its row names");
         }
     } else {
+        if let Some(m) = &meta
+            && m.version == ORIGIN_VERSION
+            && (!m.origin().is_some_and(|(c, _)| c == commit)
+                || !platform.known()
+                || adapter_for_name(&m.adapter).name() != adapter_for_name(&decl.adapter).name())
+        {
+            bail!("row_mismatch: the saved tree is not the build its row names");
+        }
         if let Some(saved) = meta.as_ref().and_then(|m| m.platform.as_ref())
             && (!platform.known() || saved.raw() != platform.raw())
         {
@@ -2187,40 +2219,34 @@ fn check_row(
         if evidence == Evidence::Install {
             let saved = meta.as_ref().and_then(|m| m.lockfile_hash.clone()).or_else(|| legacy_lockfile_sidecar(dir));
             let StagedInstall { inputs: staged, self_verified } =
-                installed_at(&decl.adapter.to_ascii_lowercase(), workspace_root, Path::new(&decl.path), dir)
+                installed_at(&decl.adapter.to_ascii_lowercase(), workspace_root, rel, dir)
                     .ok_or_else(|| anyhow!("row_mismatch: legacy install does not match workspace lockfile"))?;
-            if saved.is_none() && !self_verified {
+            if upgrade_v223_node {
+                let m = meta.as_ref().unwrap();
+                if !self_verified || m.lockfile_hash.as_deref() != Some(staged.v3_id.as_str()) {
+                    bail!("row_mismatch: v2.23 install does not match current lockfile");
+                }
+            } else if saved.is_none() && !self_verified {
                 bail!("row_mismatch: legacy install missing recorded lockfile hash");
+            } else if let Some(saved) = saved.as_deref()
+                && saved != staged.v3_id
+            {
+                bail!("row_mismatch: legacy install does not match saved lockfile hash");
             }
-            if let Some(saved) = saved.as_deref() {
-                if saved == NO_LOCKFILE_SENTINEL
-                    && (staged.has_manifests || staged.input_oids.iter().any(|(k, v)| !is_legacy_lockfile(k) && v.is_some()))
-                {
-                    bail!("row_mismatch: legacy lockless cache cannot verify package manifests or shrinkwrap");
-                }
-                if saved != staged.legacy_id && saved != staged.v3_id {
-                    bail!("row_mismatch: legacy install does not match saved lockfile hash");
-                }
-            }
-            // Verify every input omitted from the saved digest against the cached commit before
-            // upgrading staging to v3 (when `saved` is absent, verify ALL ancestor lockfiles and
-            // manifests so ancestor lockfile, Yarn 1 integrity, and pnpm env-doc changes fail closed).
+            // Verify every hashed ancestor input (lockfiles, shrinkwrap, or lockless manifests)
+            // against the cached commit before upgrading staging to v3.
             let listing = history
                 .listing(commit)
-                .map_err(|_| anyhow!("row_mismatch: cannot verify legacy install manifests for commit {commit}"))?;
-            let check_all = saved.is_none();
+                .map_err(|_| anyhow!("row_mismatch: cannot verify legacy install inputs for commit {commit}"))?;
             for (mpath, ws_oid) in &staged.input_oids {
-                if !check_all && is_legacy_lockfile(mpath) {
-                    continue;
-                }
                 if listing.get(mpath).copied() != ws_oid.map(|oid| (oid, false)) {
                     bail!("row_mismatch: legacy install input '{mpath}' changed since cached commit");
                 }
             }
-            let mut upgraded =
-                meta.unwrap_or_else(|| CacheOriginMeta::selected(&decl.adapter, Some(platform), Path::new(&decl.path)));
+            let mut upgraded = meta.unwrap_or_else(|| CacheOriginMeta::selected(&decl.adapter, Some(platform), rel));
             upgraded.version = ORIGIN_VERSION;
             upgraded.source_commit = Some(commit.to_owned());
+            upgraded.graph_path = Some(rel.to_owned());
             upgraded.install_identity = Some(staged.v3_id);
             upgraded.lockfile_hash = Some(staged.legacy_id);
             upgraded.save(dir)?;
@@ -4100,21 +4126,31 @@ fn set_dir_mtime(root: &RootDir, rel: &Path, target: SystemTime, expected: Syste
 pub(crate) fn verify_live_install_origin(
     meta: &mut CacheOriginMeta,
     unmarked: bool,
-    compute_ids: impl FnOnce() -> Result<(String, String)>,
+    rel: &Path,
+    compute: impl FnOnce() -> Result<StagedInstall>,
 ) -> Result<()> {
-    if !unmarked && meta.install_identity.is_none() {
-        if meta.lockfile_hash.is_none() {
-            bail!("node_modules cache missing recorded lockfile hash");
+    if !unmarked {
+        meta.check_path(rel)?;
+        if meta.install_identity.is_none() {
+            if meta.lockfile_hash.is_none() {
+                bail!("node_modules cache missing recorded lockfile hash");
+            }
+            bail!("unverified: legacy install lacks v3 install identity");
         }
-        bail!("unverified: legacy install lacks manifest identity");
     }
-    let (v3_id, legacy_id) = compute_ids()?;
-    if !unmarked && meta.install_identity.as_deref() != Some(v3_id.as_str()) {
+    let StagedInstall { inputs, self_verified } = compute()?;
+    let matched = (meta.graph_path.as_deref() == Some(rel) && meta.install_identity.as_deref() == Some(inputs.v3_id.as_str()))
+        || (self_verified
+            && rel == Path::new("node_modules")
+            && meta.graph_path.is_none()
+            && meta.lockfile_hash.as_deref() == Some(inputs.v3_id.as_str()));
+    if !unmarked && !matched {
         bail!("unverified: the install does not match its saved lockfile hash");
     }
     meta.version = ORIGIN_VERSION;
-    meta.install_identity = Some(v3_id);
-    meta.lockfile_hash = Some(legacy_id);
+    meta.graph_path = Some(rel.to_owned());
+    meta.install_identity = Some(inputs.v3_id);
+    meta.lockfile_hash = Some(inputs.legacy_id);
     Ok(())
 }
 

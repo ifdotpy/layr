@@ -43,17 +43,16 @@ pub use protocol::{
     read_project_meta_snapshot, validate_raw_blob_frame,
 };
 pub use remote::{
-    GitLayerSyncReport, LazyCloneReport, PullOutcome, RemoteTransport, S3Store, SyncReport, compute_allowed_layers,
-    effective_remotes, lazy_clone_project, prune_meta_snapshot_caches, push_snapshot_digest, resolve_remote_policy, run_aws,
-    sync_fetch, sync_pull, sync_pull_git_layers, sync_pull_if_changed, sync_push, sync_push_git_layers,
-    sync_push_git_layers_with_expect, sync_push_layers, sync_push_tags, sync_push_with_expect, sync_push_with_extra_roots,
-    sync_push_with_options,
+    GitLayerSyncReport, LazyCloneReport, PullOutcome, PushOptions, RemoteTransport, S3Store, SyncReport, compute_allowed_layers,
+    effective_remotes, lazy_clone_project, push_snapshot_digest, resolve_remote_policy, run_aws, sync_fetch, sync_pull,
+    sync_pull_git_layers, sync_pull_if_changed, sync_push_git_layers_with_expect, sync_push_tags, sync_push_with_options,
 };
 pub use transfer::push_tree_closure_to_peer;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote::{prune_meta_snapshot_caches, sync_push};
     use layr_core::{
         CacheSyncPolicy, CommitOptions, GlobalConfig, PeerRecord, RemotePolicyConfig, Repo, SyncMode, now_unix,
         verify_peer_signature,
@@ -703,7 +702,11 @@ mod tests {
         cfg_a.save(&home_a).unwrap();
 
         // Explicitly asking to push `private` layer to a Git remote MUST BE REFUSED!
-        let refuse = sync_push_layers(&repo_a, "origin", Some(&["private".into()]), None);
+        let refuse = sync_push_with_options(
+            &repo_a,
+            "origin",
+            PushOptions { explicit_layers: Some(&["private".into()]), ..Default::default() },
+        );
         assert!(refuse.is_err(), "explicit push of private layer to git remote must fail");
 
         // Normal `sync_push` pushes `main` ONLY and filters `private`!
@@ -1067,7 +1070,7 @@ mod tests {
         assert!(bogus_expect.is_err(), "direct git-layer push must enforce --expect");
 
         // Push upper Git layers to their respective dedicated bare Git repos
-        let gl_push = sync_push_git_layers(&repo_a, None, "main").unwrap();
+        let gl_push = sync_push_git_layers_with_expect(&repo_a, None, "main", None).unwrap();
         assert_eq!(gl_push.synced.len(), 2);
 
         // Verify strict physical isolation across all 3 bare Git repositories!
@@ -1591,7 +1594,7 @@ mod tests {
             attachments: vec![],
             common: vec![],
         };
-        prune_meta_snapshot_caches(&mut snap, 1);
+        prune_meta_snapshot_caches(&mut snap, 1, None);
         assert_eq!(snap.cache_entries.len(), 2);
         assert!(snap.cache_entries.iter().any(|e| e.commit_oid == "c3" && e.arch == "aarch64"));
         assert!(snap.cache_entries.iter().any(|e| e.commit_oid == "c1" && e.arch == "x86_64"));
@@ -2659,7 +2662,13 @@ mod tests {
             "git push must filter out E2EE asset layer: {:?}",
             git_rep.filtered_layers
         );
-        let explicit_err = sync_push_layers(&repo_a, "github", Some(&["assets".into()]), None).unwrap_err().to_string();
+        let explicit_err = sync_push_with_options(
+            &repo_a,
+            "github",
+            PushOptions { explicit_layers: Some(&["assets".into()]), ..Default::default() },
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             explicit_err.contains("zero-leak"),
             "explicit push of asset layer to git remote must fail zero-leak guard: {explicit_err}"
@@ -3253,7 +3262,7 @@ mod tests {
         let snap_wide = protocol::ProjectMetaSnapshot { project: "rotp".into(), layers: vec![widened_l], ..Default::default() };
         let snap_stale =
             protocol::ProjectMetaSnapshot { project: "rotp".into(), layers: vec![pre_widen_b], ..Default::default() };
-        s3_store.put_project_meta("rotp", &snap_wide).unwrap();
+        s3_store.put_project_meta_if_match("rotp", &snap_wide, None).unwrap();
         let merged = remote::merge_meta_snapshots(s3_store.get_project_meta("rotp").unwrap().unwrap(), &snap_stale);
         assert_eq!(merged.layers[0].paths, vec![".env*".to_string(), "keys_widen/**".to_string()]);
         let home_c28 = tmp_dir("r28-fresh-c");
@@ -5618,11 +5627,12 @@ mod tests {
         let r3 = sync_push_with_options(
             &repo_a,
             &rname,
-            Some(&["private".into()]),
-            Some(false),
-            Some(&c2),
-            None,
-            &std::collections::BTreeSet::new(),
+            PushOptions {
+                explicit_layers: Some(&["private".into()]),
+                include_caches: Some(false),
+                expected_target_oid: Some(&c2),
+                ..Default::default()
+            },
         )
         .expect("layer-restricted --expect push must query main");
         assert!(r3.transferred_blobs >= 1);
