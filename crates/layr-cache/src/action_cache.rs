@@ -32,7 +32,7 @@ use layr_core::{ProjectDb, now_unix};
 use layr_objects::fsutil::FileStatKey;
 use layr_objects::{ObjectId, ObjectPool};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -367,7 +367,10 @@ impl ActionCache {
         let restore = |obj_bytes: &[u8], store_local: bool| -> Result<()> {
             restore_cc_outputs(&ctx.cwd, dep_file.as_deref(), prepared.depfile.as_deref(), &prepared.output_file, obj_bytes)?;
             if store_local {
-                let mlen = store_direct_manifest(pool, db, &prepared, cap).unwrap_or(0);
+                let mlen = match store_direct_manifest(pool, db, &prepared, cap) {
+                    Ok(DirectStoreOutcome::Stored(n)) => n,
+                    _ => 0,
+                };
                 if mlen > 0 {
                     let obj_len = encode_artifact(obj_bytes).len() as u64;
                     prune_action_budget(db, cap, &[(&prepared.action_key, obj_len), (&prepared.direct_key, mlen)]);
@@ -413,7 +416,10 @@ impl ActionCache {
         }
         let oid = pool.put_blob(&payload)?;
         upsert_action_row(db, &prepared.action_key, &oid, stored_len as i64)?;
-        let manifest_len = store_direct_manifest(pool, db, prepared, cap).unwrap_or(0);
+        let manifest_len = match store_direct_manifest(pool, db, prepared, cap) {
+            Ok(DirectStoreOutcome::Stored(n)) => n,
+            _ => 0,
+        };
         prune_action_budget(db, cap, &[(&prepared.action_key, stored_len), (&prepared.direct_key, manifest_len)]);
         Ok(Some((prepared.action_key.clone(), oid, payload)))
     }
@@ -1346,8 +1352,48 @@ fn record_non_framework_probe(
     Some(())
 }
 
-fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedCompileMiss, cap: Option<u64>) -> Result<u64> {
-    let Some(dep_paths) = &prepared.dep_paths else { return Ok(0) };
+const DIRECT_UNCACHEABLE_MAX: usize = 16_384;
+static DIRECT_UNCACHEABLE: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+
+enum DirectStoreOutcome {
+    Stored(u64),
+    Uncacheable,
+    Retryable,
+}
+
+fn direct_uncacheable_set() -> &'static Mutex<HashSet<(String, String)>> {
+    DIRECT_UNCACHEABLE.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+pub(crate) fn is_direct_uncacheable(direct_key: &str, action_key: &str) -> bool {
+    let guard = direct_uncacheable_set().lock().unwrap_or_else(|e| e.into_inner());
+    guard.contains(&(direct_key.to_owned(), action_key.to_owned()))
+}
+
+fn mark_direct_uncacheable(direct_key: &str, action_key: &str) -> DirectStoreOutcome {
+    let mut guard = direct_uncacheable_set().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= DIRECT_UNCACHEABLE_MAX {
+        guard.clear();
+    }
+    guard.insert((direct_key.to_owned(), action_key.to_owned()));
+    DirectStoreOutcome::Uncacheable
+}
+
+fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedCompileMiss, cap: Option<u64>) -> Result<DirectStoreOutcome> {
+    // Response-file compiles omit `dep_paths` even though they share keys with plain commands;
+    // never memoize them as uncacheable so the plain invocation can still populate `dm:`.
+    let Some(dep_paths) = &prepared.dep_paths else {
+        return Ok(DirectStoreOutcome::Retryable);
+    };
+    if direct_uncacheable_set()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(prepared.direct_key.clone(), prepared.action_key.clone()))
+    {
+        return Ok(DirectStoreOutcome::Uncacheable);
+    }
+    let mark = || mark_direct_uncacheable(&prepared.direct_key, &prepared.action_key);
     let cwd = &prepared.cwd;
     let abs_input = resolve_under(cwd, &prepared.input_file);
     let mut trace = prepared.framework_trace.clone();
@@ -1356,7 +1402,7 @@ fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedC
         Vec::new()
     } else if let Some(search) = &prepared.framework_search {
         if !search.unchanged() {
-            return Ok(0);
+            return Ok(DirectStoreOutcome::Retryable);
         }
         Vec::new()
     } else {
@@ -1370,18 +1416,18 @@ fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedC
     // Scan the primary source file for literal `__has_include` probes or unsafe constructs.
     let input_bytes = fs::read(&abs_input)?;
     let Some(input_probes) = probes::scan_include_probes(&input_bytes, is_framework) else {
-        return Ok(0);
+        return Ok(mark());
     };
     for probe in &input_probes {
         if let Some(t) = trace.as_deref_mut() {
             if t.record_probe(&abs_input, probe).is_none() {
-                return Ok(0);
+                return Ok(mark());
             }
         } else if !is_framework
             && prepared.framework_search.is_none()
             && record_non_framework_probe(&abs_input, probe, &search_dirs, &mut headers, &mut seen_headers, &mut shadow_set).is_none()
         {
-            return Ok(0);
+            return Ok(mark());
         }
     }
 
@@ -1392,21 +1438,21 @@ fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedC
         }
         let bytes = fs::read(&abs)?;
         if contains_time_macro(&bytes) {
-            return Ok(0);
+            return Ok(mark());
         }
         let Some(dep_probes) = probes::scan_include_probes(&bytes, is_framework) else {
-            return Ok(0);
+            return Ok(mark());
         };
         for probe in &dep_probes {
             if let Some(t) = trace.as_deref_mut() {
                 if t.record_probe(&abs, probe).is_none() {
-                    return Ok(0);
+                    return Ok(mark());
                 }
             } else if !is_framework
                 && prepared.framework_search.is_none()
                 && record_non_framework_probe(&abs, probe, &search_dirs, &mut headers, &mut seen_headers, &mut shadow_set).is_none()
             {
-                return Ok(0);
+                return Ok(mark());
             }
         }
         let digest = blake3::hash(&bytes).to_hex().to_string();
@@ -1439,10 +1485,10 @@ fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedC
 
     let framework_search = if let Some(t) = trace {
         let Some(search) = t.finish() else {
-            return Ok(0);
+            return Ok(mark());
         };
         if !search.unchanged() {
-            return Ok(0);
+            return Ok(DirectStoreOutcome::Retryable);
         }
         Some(Box::new(search))
     } else {
@@ -1458,11 +1504,11 @@ fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedC
     };
     let bytes = serde_json::to_vec(&manifest)?;
     if cap.is_some_and(|c| bytes.len() as u64 > c) {
-        return Ok(0);
+        return Ok(DirectStoreOutcome::Retryable);
     }
     let oid = pool.put_blob(&bytes)?;
     upsert_action_row(db, &prepared.direct_key, &oid, bytes.len() as i64)?;
-    Ok(bytes.len() as u64)
+    Ok(DirectStoreOutcome::Stored(bytes.len() as u64))
 }
 
 /// The manifest stored under `direct_key`, if every lookup and header it recorded is unchanged.

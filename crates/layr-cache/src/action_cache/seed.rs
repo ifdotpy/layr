@@ -564,7 +564,14 @@ fn seed_one(
     } else {
         action_row_bytes(db, &prepared.action_key)
     };
-    let dm_len = if dm_needed { store_direct_manifest(pool, db, &prepared, cap).unwrap_or(0) } else { 0 };
+    let dm_len = if dm_needed {
+        match store_direct_manifest(pool, db, &prepared, cap) {
+            Ok(super::DirectStoreOutcome::Stored(n)) => n,
+            _ => 0,
+        }
+    } else {
+        0
+    };
     prune_action_budget(db, cap, &[(&prepared.action_key, obj_len), (&prepared.direct_key, dm_len)]);
     EntryOutcome::Seeded
 }

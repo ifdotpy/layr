@@ -1938,3 +1938,56 @@ fn defaults_cache_limit_gb_zero_makes_action_cache_unlimited() {
     fs::write(co.repo.project_dir.join("layr.toml"), "[action_cache]\nmax_mb = 512\n").unwrap();
     assert_eq!(effective_action_cache_budget(&co.repo.db, &cwd, None), Some(512 * 1024 * 1024));
 }
+
+#[test]
+fn uncacheable_direct_manifest_is_memoized_and_recovers_after_header_edit() {
+    let co = Checkout::new("dm-uncacheable-memo");
+    fs::create_dir_all(co.root.join("inc")).unwrap();
+    fs::create_dir_all(co.root.join("src")).unwrap();
+    let hdr = co.root.join("inc/stamp.h");
+    fs::write(&hdr, "static const char kStamp[] = __DATE__;\n").unwrap();
+    fs::write(co.root.join("src/u.c"), "#include \"stamp.h\"\nconst char *get_stamp(void) { return kStamp; }\n").unwrap();
+    let cwd = co.out("A");
+    let args: Vec<String> = vec![
+        "clang".into(),
+        "-c".into(),
+        "-I../../inc".into(),
+        "../../src/u.c".into(),
+        "-o".into(),
+        "obj/u.o".into(),
+    ];
+    let ctx = ActionExecCtx { cwd: cwd.clone(), ..ActionExecCtx::from_current_process() };
+    let miss1 = match ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &args, &ctx, None).unwrap() {
+        ActionLookupOutcome::Miss(m) => m,
+        other => panic!("expected miss, got {other:?}"),
+    };
+    compile(&cwd, &args);
+    ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &miss1).unwrap().expect("cc entry stored");
+    let dm_count = |co: &Checkout| -> i64 {
+        co.repo.db.read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM action_cache WHERE key LIKE 'dm:%'", [], |r| r.get(0))?)).unwrap()
+    };
+    assert_eq!(dm_count(&co), 0);
+    assert!(is_direct_uncacheable(&miss1.direct_key, &miss1.action_key));
+
+    // Replays hit `cc:` and remain memoized without creating a `dm:` manifest.
+    assert_eq!(co.build(&cwd, &args), Ok("hit"));
+    assert_eq!(co.build(&cwd, &args), Ok("hit"));
+    assert_eq!(dm_count(&co), 0);
+    assert!(is_direct_uncacheable(&miss1.direct_key, &miss1.action_key));
+
+    // Removing `__DATE__` changes `action_key`, bypasses the old memo, stores `dm:`, and hits directly.
+    fs::write(&hdr, "static const char kStamp[] = \"fixed\";\n").unwrap();
+    let miss2 = match ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &args, &ctx, None).unwrap() {
+        ActionLookupOutcome::Miss(m) => m,
+        other => panic!("expected miss after header edit, got {other:?}"),
+    };
+    assert_ne!(miss2.action_key, miss1.action_key);
+    assert!(!is_direct_uncacheable(&miss2.direct_key, &miss2.action_key));
+    compile(&cwd, &args);
+    ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &miss2).unwrap().expect("updated cc entry stored");
+    assert_eq!(dm_count(&co), 1);
+
+    let before_direct = ActionCache::stats(&co.repo.db).unwrap().direct_hits;
+    assert_eq!(co.build(&cwd, &args), Ok("hit"));
+    assert_eq!(ActionCache::stats(&co.repo.db).unwrap().direct_hits, before_direct + 1);
+}
