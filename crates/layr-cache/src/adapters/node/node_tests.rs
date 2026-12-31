@@ -269,6 +269,33 @@ fn v223_upgrade_shrinkwrap_removal_path_repoint_and_lockless() {
     publish_raw(&c_mono, "pkg_deps_old", &pkg_a_src, &pnpm_plat, &v2235_a_meta);
     let rep_b_old = restore(&line_mono, "pkg_deps_old", &decl_b);
     assert!(rep_b_old.cold_fallback && !rep_b_old.warm_hit, "repointed v2.23.5 cache must go cold: {rep_b_old:?}");
+    // Unmarked managed backing dir from A must also be isolated when repointed to B.
+    let unmarked_backing = crate::store::cache_native_dir(&repo.project_dir, "main", "pkg_unmarked", "packages/a/node_modules");
+    fs::create_dir_all(unmarked_backing.join("dep")).unwrap();
+    fs::write(unmarked_backing.join("dep/version"), b"A").unwrap();
+    let _ = fs::remove_file(ws.join("packages/b/node_modules"));
+    let rep_unmarked = restore(&line_mono, "pkg_unmarked", &decl_b);
+    assert!(!rep_unmarked.preserved && !rep_unmarked.native_dir.join("dep/version").exists());
+    // Physical in-workspace dir with a mismatched graph_path must fail closed WITHOUT deleting files.
+    let phys_dir = ws.join("out/Default");
+    fs::create_dir_all(&phys_dir).unwrap();
+    fs::write(phys_dir.join("keep.txt"), b"keep").unwrap();
+    CacheOriginMeta {
+        version: crate::adapters::ORIGIN_VERSION,
+        adapter: "ninja".into(),
+        platform: Some(PlatformKey::for_workspace("ninja", &ws).raw()),
+        graph_path: Some(PathBuf::from("out/Other")),
+        ..Default::default()
+    }
+    .save(&phys_dir)
+    .unwrap();
+    let decl_ninja = layr_core::CacheDecl { path: "out/Default".into(), adapter: "ninja".into(), history: None, limit_gb: None };
+    let mut batch_phys = crate::store::RestoreBatch::for_workspace(&line_mono);
+    assert!(
+        CacheManager::restore_for_batch_with_platform(&repo, &line_mono, "gn", &decl_ninja, None, &[], &mut batch_phys).is_err()
+    );
+    assert!(phys_dir.join("keep.txt").is_file(), "physical directory must never be deleted on path mismatch");
+    let _ = fs::remove_dir_all(ws.join("out"));
 
     // Live fork adoption (`adopt_live`) of a restored npm workspace with a `link: true` package
     // must preserve the warm install even after clone rewrote workspace links to the destination.

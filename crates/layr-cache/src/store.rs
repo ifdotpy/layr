@@ -1768,13 +1768,19 @@ impl CacheManager {
             rep.native_dir.clone_from(&rep.symlink_path);
             rep.preserved = true;
         }
-        if let Some(saved) = CacheOriginMeta::load(&rep.native_dir)? {
-            if saved.check_path(Path::new(&decl.path)).is_err() {
-                if rep.preserved {
-                    saved.check_path(Path::new(&decl.path))?;
-                }
-                remove_path_any(&rep.native_dir)?;
-            } else if let Some(plat) = saved.platform
+        let rel = Path::new(&decl.path);
+        let saved_meta = CacheOriginMeta::load(&rep.native_dir)?;
+        let stale_managed = link
+            && !rep.preserved
+            && rep.native_dir.is_dir()
+            && (saved_meta.as_ref().is_some_and(|m| m.check_path(rel).is_err())
+                || (adapter_evidence(&decl.adapter) == Evidence::Install
+                    && fs::read_link(&rep.symlink_path).ok().as_ref() != Some(&rep.native_dir)));
+        if stale_managed {
+            remove_path_any(&rep.native_dir)?;
+        } else if let Some(saved) = saved_meta {
+            saved.check_path(rel)?;
+            if let Some(plat) = saved.platform
                 && (!platform.known() || plat.raw() != platform.raw())
             {
                 bail!("toolchain_changed: {} is unchanged. Start a clean build before warming it", rep.native_dir.display());
@@ -4130,7 +4136,7 @@ pub(crate) fn verify_live_install_origin(
         }
     }
     let StagedInstall { inputs, self_verified } = compute()?;
-    let matched = meta.install_identity.as_deref() == Some(inputs.v3_id.as_str())
+    let matched = (meta.graph_path.as_deref() == Some(rel) && meta.install_identity.as_deref() == Some(inputs.v3_id.as_str()))
         || (self_verified
             && rel == Path::new("node_modules")
             && meta.graph_path.is_none()
