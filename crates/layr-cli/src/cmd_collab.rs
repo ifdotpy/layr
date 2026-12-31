@@ -123,19 +123,14 @@ pub fn execute_run(
 }
 
 pub fn print_run(repo: &Repo, res: &RunResult, state_id: Option<&str>) {
-    if let Some(info) = &res.run {
-        eprintln!(
-            "[{}] {}={} workspace={}{}",
-            info.id,
-            info.kind,
-            short_oid(&info.tree),
-            info.freshness,
-            if info.cache_save_skipped { " cache publication skipped" } else { "" }
-        );
-    }
+    let (label, run_meta) = res.run.as_ref().map_or(("commit", String::new()), |i| {
+        let skipped = if i.cache_save_skipped { " cache_publication=skipped" } else { "" };
+        let lbl = if i.kind == "work" { "work_base" } else { "commit" };
+        (lbl, format!(" workspace={}{skipped} id={}", i.freshness, i.id))
+    });
     if res.skipped_unchanged {
         eprintln!(
-            "[layr run] commit={} exit=0 SKIPPED_UNCHANGED (reused from {})",
+            "[layr run] {label}={} exit=0 SKIPPED_UNCHANGED (reused from {}){run_meta}",
             short_oid(&res.commit_oid),
             short_oid(res.reused_from_commit.as_deref().unwrap_or("")),
         );
@@ -152,7 +147,7 @@ pub fn print_run(repo: &Repo, res: &RunResult, state_id: Option<&str>) {
         let backend = if run_host(repo).is_some() && res.runner_peer == repo.global_cfg.peer.id { "/fuse3" } else { "" };
         let slots = if res.work_slots_saved > 0 { format!(" work_slots_saved={}", res.work_slots_saved) } else { String::new() };
         eprintln!(
-            "[layr run{backend}] commit={} peer={} exit={} duration={}ms caches_saved={}{slots}",
+            "[layr run{backend}] {label}={} peer={} exit={} duration={}ms caches_saved={}{slots}{run_meta}",
             short_oid(&res.commit_oid),
             res.runner_peer,
             res.exit_code,

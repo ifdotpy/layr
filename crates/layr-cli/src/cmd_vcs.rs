@@ -351,10 +351,12 @@ pub fn cmd_status(ctx: &CliCtx, paths: Vec<String>, all_overlaps: bool) -> Resul
     }
     let (project, st) = query_status(ctx, all_overlaps)?;
     ctx.emit_or(&st, || {
-        println!("Project: {}  Line: {}", project, st.line);
-        if !st.layer_heads.is_empty() {
-            let heads: Vec<_> = st.layer_heads.iter().map(|(l, oid)| format!("{l}@{}", short_oid(oid))).collect();
-            println!("Heads:   {}", heads.join("  "));
+        let mut heads = st.layer_heads.clone();
+        let head = heads.remove(MAIN_LAYER).map(|h| format!("  Head: {}", short_oid(&h))).unwrap_or_default();
+        println!("Project: {project}  Line: {}{head}", st.line);
+        if !heads.is_empty() {
+            let layers: Vec<_> = heads.iter().map(|(l, oid)| format!("{l}@{}", short_oid(oid))).collect();
+            println!("Layers:  {}", layers.join("  "));
         }
         if let Some(ref w) = st.git_head_warning {
             println!("Warning: {w}");
@@ -372,9 +374,14 @@ pub fn cmd_status(ctx: &CliCtx, paths: Vec<String>, all_overlaps: bool) -> Resul
                 println!("Working copy clean.");
             }
         } else {
-            for (layer, items) in &st.changes_by_layer {
+            let mut order: Vec<(&str, &Vec<_>)> =
+                st.changes_by_layer.get(MAIN_LAYER).into_iter().map(|v| (MAIN_LAYER, v)).collect();
+            order.extend(st.changes_by_layer.iter().filter(|(l, _)| l.as_str() != MAIN_LAYER).map(|(l, v)| (l.as_str(), v)));
+            for (layer, items) in order {
+                let tag = if layer == MAIN_LAYER { String::new() } else { format!("[{layer}] ") };
                 for e in items {
-                    println!("  {} [{layer}] {}", change_code(&e.kind), e.path);
+                    let p = if layer == MAIN_LAYER && e.path.starts_with('[') { format!("./{}", e.path) } else { e.path.clone() };
+                    println!("  {} {tag}{p}", change_code(&e.kind));
                 }
             }
         }

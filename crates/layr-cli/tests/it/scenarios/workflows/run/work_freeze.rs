@@ -77,6 +77,10 @@ fn work_run_pins_input_before_waiting_and_never_certifies_head() {
 command = "cat value && grep -q '^1$' value"
 inputs = ["value"]
 tools = []
+
+[checks.cached]
+command = "true"
+save_caches = true
 "#,
     )
     .unwrap();
@@ -84,8 +88,54 @@ tools = []
     fs::write(&file, "1\n").unwrap();
     assert_ok(&run(&["snap", "-m", "baseline"]), "commit");
     let check = ["--json", "run", "--check", "smoke"];
-    assert_eq!(digest(run(&check))["run"]["freshness"], "current");
+    let baseline = digest(run(&check));
+    assert_eq!(baseline["run"]["freshness"], "current");
+    let head_oid = baseline["commit_oid"].as_str().unwrap();
+    let head_short = &head_oid[..10];
+    let tree_short = &baseline["run"]["tree"].as_str().unwrap()[..10];
+    assert_ne!(head_short, tree_short);
+
+    // Human output must report a single summary line with the real commit OID (never the tree SHA)
+    // across executed commit runs, SKIPPED_UNCHANGED runs, and `--work` (`work_base=`) runs.
+    let human_exec = run(&["run", "--", "true"]);
+    assert!(human_exec.status.success(), "{human_exec:?}");
+    let exec_err = String::from_utf8_lossy(&human_exec.stderr);
+    assert_eq!(exec_err.matches(&format!("commit={head_short}")).count(), 1, "{exec_err}");
+    assert_eq!(exec_err.matches("workspace=").count(), 1, "{exec_err}");
+    assert!(!exec_err.contains("[run-") && !exec_err.contains(tree_short), "{exec_err}");
+    assert!(exec_err.contains("workspace=current id=run-"), "{exec_err}");
+
+    let human_skipped = run(&["run", "--check", "smoke"]);
+    assert!(human_skipped.status.success(), "{human_skipped:?}");
+    let skipped_err = String::from_utf8_lossy(&human_skipped.stderr);
+    assert!(skipped_err.contains("SKIPPED_UNCHANGED"), "{skipped_err}");
+    assert_eq!(skipped_err.matches(&format!("commit={head_short}")).count(), 1, "{skipped_err}");
+    assert_eq!(skipped_err.matches("workspace=").count(), 1, "{skipped_err}");
+    assert!(!skipped_err.contains("[run-") && !skipped_err.contains(tree_short), "{skipped_err}");
+    assert!(skipped_err.contains("workspace=current id=run-"), "{skipped_err}");
+
     fs::write(&file, "2\n").unwrap();
+    let human_stale = run(&["run", "--check", "smoke"]);
+    assert!(human_stale.status.success(), "{human_stale:?}");
+    let stale_err = String::from_utf8_lossy(&human_stale.stderr);
+    assert!(stale_err.contains("SKIPPED_UNCHANGED") && stale_err.contains("workspace=stale id=run-"), "{stale_err}");
+
+    let human_work = run(&["run", "--work", "--check", "smoke"]);
+    assert_eq!(human_work.status.code(), Some(1), "{human_work:?}");
+    let work_err = String::from_utf8_lossy(&human_work.stderr);
+    assert!(work_err.contains(&format!("work_base={head_short}")), "{work_err}");
+    assert_eq!(work_err.matches("workspace=").count(), 1, "{work_err}");
+    assert!(!work_err.contains("commit=") && !work_err.contains("[run-"), "{work_err}");
+    assert!(work_err.contains("workspace=current id=run-"), "{work_err}");
+
+    let human_work_cached = run(&["run", "--work", "--check", "cached"]);
+    assert!(human_work_cached.status.success(), "{human_work_cached:?}");
+    let work_cached_err = String::from_utf8_lossy(&human_work_cached.stderr);
+    assert!(
+        work_cached_err.contains("work_base=") && work_cached_err.contains("workspace=current cache_publication=skipped id=run-"),
+        "{work_cached_err}"
+    );
+
     let head = digest(run(&check));
     assert_eq!(head["skipped"], true);
     assert_eq!(head["run"]["freshness"], "stale");
