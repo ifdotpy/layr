@@ -10,7 +10,7 @@ use crate::repo_merge::{GitTreeLeaf, WorkspaceProbe};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use layr_api::{BlameAtRev, BlameRow, FileAtRev, FileEncoding, WhoElseEntry, WhoElseReport, WhoElseSource};
-use layr_objects::{EntryKind, GitObjKind, GitOid, ObjectId, find_git_tree_entry, git_codec::git_tree_entries};
+use layr_objects::{EntryKind, GitObjKind, GitOid, ObjectId};
 use rusqlite::{Connection, OptionalExtension, Statement, params};
 use similar::{DiffTag, TextDiff};
 use std::cmp::Ordering;
@@ -326,16 +326,17 @@ impl<'a> LineQuery<'a> {
     }
 
     fn walk_entry(&mut self, oid: &str, path: &str) -> Result<Option<(GitOid, u32)>> {
-        if oid.len() != 40 {
-            let commit = self.repo.get_commit(oid)?.ok_or_else(|| anyhow!("missing commit {oid}"))?;
-            return Ok(self
-                .repo
-                .read_file_in_commit(&commit, path)?
-                .map(|(bytes, mode)| (layr_objects::git_hash(GitObjKind::Blob, &bytes), mode)));
-        }
         if !self.trees.contains_key(oid) {
-            let tree: String =
-                self.conn.prepare_cached("SELECT tree_id FROM commits WHERE oid = ?1")?.query_row([oid], |r| r.get(0))?;
+            let (layer, tree): (String, String) = self
+                .conn
+                .prepare_cached("SELECT layer, tree_id FROM commits WHERE oid = ?1")?
+                .query_row([oid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            if layer != crate::MAIN_LAYER && !self.repo.layer_uses_git_objects(&layer) && oid.len() != 40 {
+                let commit = self.repo.get_commit(oid)?.ok_or_else(|| anyhow!("missing commit {oid}"))?;
+                return Ok(self.repo.read_file_in_commit(&commit, path)?.map(|(bytes, mode)| {
+                    (layr_objects::git_hash_with(self.repo.git_hash_algo(), GitObjKind::Blob, &bytes), mode)
+                }));
+            }
             self.trees.insert(oid.to_owned(), GitOid::from_hex(&tree)?);
         }
         walk_git_path(self.trees[oid], path, |dir, part| {
@@ -345,7 +346,7 @@ impl<'a> LineQuery<'a> {
                     bail!("expected Git tree {dir}");
                 }
                 let mut entries = HashMap::new();
-                for entry in git_tree_entries(&raw) {
+                for entry in layr_objects::git_tree_entries_with(dir.algo(), &raw) {
                     let (name, oid, mode) = entry?;
                     entries.insert(name.to_vec(), (oid, mode));
                 }
@@ -360,7 +361,15 @@ impl<'a> LineQuery<'a> {
     }
 
     fn has_tracked_dir(&mut self, oid: &str, dir: &str) -> bool {
-        if oid.len() != 40 {
+        let is_git = self.trees.contains_key(oid)
+            || oid.len() == 40
+            || self
+                .conn
+                .prepare_cached("SELECT layer FROM commits WHERE oid = ?1")
+                .ok()
+                .and_then(|mut s| s.query_row([oid], |r| r.get::<_, String>(0)).ok())
+                .is_some_and(|l| l == crate::MAIN_LAYER || self.repo.layer_uses_git_objects(&l));
+        if !is_git {
             let Ok(Some(commit)) = self.repo.get_commit(oid) else {
                 return false;
             };
@@ -688,7 +697,7 @@ impl Repo {
             if kind != GitObjKind::Tree {
                 bail!("expected Git tree {dir}");
             }
-            let entry = find_git_tree_entry(&body, part)?;
+            let entry = layr_objects::find_git_tree_entry_with(dir.algo(), &body, part)?;
             cache.insert((dir, part), entry);
             Ok(entry)
         })
@@ -711,10 +720,10 @@ impl Default for ShardedBlobCounts {
 
 impl ShardedBlobCounts {
     fn get(&self, oid: &GitOid) -> Option<usize> {
-        self.shards[(oid.0[0] & 0x0f) as usize].lock().unwrap().get(oid).copied()
+        self.shards[(oid.as_bytes()[0] & 0x0f) as usize].lock().unwrap().get(oid).copied()
     }
     fn insert(&self, oid: GitOid, count: usize) {
-        self.shards[(oid.0[0] & 0x0f) as usize].lock().unwrap().insert(oid, count);
+        self.shards[(oid.as_bytes()[0] & 0x0f) as usize].lock().unwrap().insert(oid, count);
     }
 }
 
@@ -846,7 +855,7 @@ impl Repo {
                 return Ok(true);
             }
         }
-        let load_raw = |e: GitStep| -> Result<Option<Vec<u8>>> {
+        let load_raw = |e: GitStep| -> Result<Option<(layr_objects::GitHashAlgo, Vec<u8>)>> {
             let Some((id, _)) = e.filter(|&(_, m)| m == 0o040000) else {
                 return Ok(None);
             };
@@ -854,13 +863,13 @@ impl Repo {
             if kind != GitObjKind::Tree {
                 bail!("expected Git tree {id}, got {kind:?}");
             }
-            Ok(Some(raw))
+            Ok(Some((id.algo(), raw)))
         };
-        fn parse_entries(raw: Option<&[u8]>) -> Result<Vec<(&[u8], GitOid, u32)>> {
-            let Some(raw) = raw else { return Ok(Vec::new()) };
+        fn parse_entries(raw: Option<(layr_objects::GitHashAlgo, &[u8])>) -> Result<Vec<(&[u8], GitOid, u32)>> {
+            let Some((algo, raw)) = raw else { return Ok(Vec::new()) };
             let mut out = Vec::new();
             let mut sorted = true;
-            for entry in git_tree_entries(raw) {
+            for entry in layr_objects::git_tree_entries_with(algo, raw) {
                 let (name, oid, mode) = entry?;
                 if sorted
                     && let Some(&(pn, _, pm)) = out.last()
@@ -876,7 +885,10 @@ impl Repo {
             Ok(out)
         }
         let (craw, oraw) = (load_raw(cur)?, load_raw(old)?);
-        let (cm, om) = (parse_entries(craw.as_deref())?, parse_entries(oraw.as_deref())?);
+        let (cm, om) = (
+            parse_entries(craw.as_ref().map(|(a, r)| (*a, r.as_slice())))?,
+            parse_entries(oraw.as_ref().map(|(a, r)| (*a, r.as_slice())))?,
+        );
         let (mut i, mut j) = (0, 0);
         while i < cm.len() || j < om.len() {
             let ord = match (cm.get(i), om.get(j)) {
@@ -1113,7 +1125,7 @@ impl Repo {
             Bytes(Vec<u8>),
         }
         let mut read = |commit: &Step| -> Result<File> {
-            if commit.oid.len() != 40 {
+            if commit.layer != MAIN_LAYER && !self.layer_uses_git_objects(&commit.layer) && commit.oid.len() != 40 {
                 last_blob = None;
                 return Ok(match self.read_private_file(&commit.layer, &commit.tree_id, &norm)? {
                     Some((bytes, _)) => File::Bytes(bytes),
@@ -1562,7 +1574,7 @@ impl Repo {
             if kind != GitObjKind::Tree {
                 bail!("expected Git tree object {oid}, got {kind:?}");
             }
-            for entry in git_tree_entries(&raw) {
+            for entry in layr_objects::git_tree_entries_with(oid.algo(), &raw) {
                 let (name, oid, mode) = entry?;
                 entries.entry(name.to_vec()).or_insert([None, None])[side] = Some((oid, mode));
             }

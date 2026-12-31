@@ -13,11 +13,12 @@ pub mod reflink;
 
 pub use crypto::{LayerKey, WrappedLayerKey, decode_b64_array, unwrap_layer_key, wrap_layer_key};
 pub use git_codec::{
-    GitCommitData, GitObjKind, GitTreeEntry, decode_git_commit, decode_git_tag, decode_git_tree, decode_loose_git,
-    encode_git_commit, encode_git_tree, encode_loose_git, find_git_tree_entry, git_hash, git_tree_entries, hash_git_blob_file,
-    sha1_digest,
+    GitCommitData, GitObjKind, GitTreeEntry, decode_git_commit, decode_git_tag, decode_git_tree, decode_git_tree_with,
+    decode_loose_git, decode_loose_git_with, encode_git_commit, encode_git_tree, encode_loose_git, encode_loose_git_with,
+    find_git_tree_entry, find_git_tree_entry_with, git_digest, git_hash, git_hash_with, git_tree_entries, git_tree_entries_with,
+    hash_git_blob_file, hash_git_blob_file_with, sha1_digest, sha256_digest,
 };
-pub use id::{GitOid, ObjectId};
+pub use id::{GitHashAlgo, GitOid, ObjectId};
 pub use pack::{
     DEFAULT_COMPACT_BUDGET_BYTES, DEFAULT_MIN_PACK_BLOBS, PACK_TARGET_BYTES, PackCompactReport, PackGcCandidate, PackGcReport,
     PackStore,
@@ -360,7 +361,7 @@ mod tests {
         let dup_tree = b"tree 1111111111111111111111111111111111111111\n\
                          tree 2222222222222222222222222222222222222222\n\
                          author A <a@b> 1 +0000\n\nmsg\n";
-        assert_eq!(decode_git_commit(dup_tree).unwrap().tree, GitOid([0x11; 20]));
+        assert_eq!(decode_git_commit(dup_tree).unwrap().tree, GitOid::Sha1([0x11; 20]));
 
         let err = GitOid::from_hex("abcd").unwrap_err().to_string();
         assert!(err.contains("40") && err.contains("4"), "expected length diagnostics, got: {err}");

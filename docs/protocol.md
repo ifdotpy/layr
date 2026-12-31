@@ -95,9 +95,15 @@ Layr blobs are content-addressed by 32-byte BLAKE3 `ObjectId`s and stored/transf
 Media type: `application/vnd.layr.ids-v2`
 
 ```text
+LID1 (SHA-1 only):
 +-------------+------------------+------------------+-------------------------+------------------------+
 | "LID1" (4B) | blob_count (u32) | git_count (u32)  | blob_ids (32B * N)      | git_oids (20B * M)     |
 +-------------+------------------+------------------+-------------------------+------------------------+
+
+LID2 (variable-length Git OIDs, e.g. SHA-256):
++-------------+------------------+------------------+-------------------------+----------------------------------+
+| "LID2" (4B) | blob_count (u32) | git_count (u32)  | blob_ids (32B * N)      | (oid_len (u8) | oid_bytes) * M   |
++-------------+------------------+------------------+-------------------------+----------------------------------+
 ```
 
 - Integers are big-endian.
@@ -116,8 +122,8 @@ Item[i]: kind (u8) | id_len (u8) | id_ascii (id_len B) | data_len (u32 BE) | dat
 | `kind` | Name | `id_ascii` | `data` | Notes |
 | --- | --- | --- | --- | --- |
 | `1` | `BATCH_KIND_BLOB` | 64-char hex `ObjectId` | Raw `RAW1`/`CHK1` frame (already zstd) | Never re-compressed at HTTP layer |
-| `2` | `BATCH_KIND_GIT` | 40-char hex `GitOid` | Loose Git zlib frame (`zlib(hdr \|\| body)`) | Legacy v2.0 & single-object fallback |
-| `3` | `BATCH_KIND_GIT_RAW` | 40-char hex `GitOid` | `kind_tag (1B) \|\| raw_git_body` | v2.2 cross-object zstd + pack-per-batch receive |
+| `2` | `BATCH_KIND_GIT` | 40- or 64-char hex `GitOid` | Loose Git zlib frame (`zlib(hdr \|\| body)`) | Legacy v2.0 & single-object fallback |
+| `3` | `BATCH_KIND_GIT_RAW` | 40- or 64-char hex `GitOid` | `kind_tag (1B) \|\| raw_git_body` | v2.2 cross-object zstd + pack-per-batch receive |
 
 - `kind_tag` mapping for Kind 3: `1 = Commit`, `2 = Tree`, `3 = Blob`, `4 = Tag`.
 - **Absent marker (v2.2 `LID1` `batch-get` only):** `data_len == 0` explicitly signals that the server does not hold `id_ascii`, preventing the client from retrying missing objects via individual `GET`s.

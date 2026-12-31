@@ -613,7 +613,9 @@ fn run_local(
 
     // Keep every ephemeral path (including managed links) under the same
     // physical root. The failure snapshot verifies exact link targets.
-    let repo = &Repo { project_dir: repo.project_dir.canonicalize()?, ..repo.clone() };
+    let mut canon_repo = repo.clone();
+    canon_repo.project_dir = repo.project_dir.canonicalize()?;
+    let repo = &canon_repo;
     let runs_dir = repo.project_dir.join("runs");
     fs::create_dir_all(&runs_dir)?;
     let run_lock_path = runs_dir.join(format!(".{run_id}.lock"));
@@ -669,7 +671,7 @@ fn run_local(
         let mut warm = layr_cache::prepare_fuse_caches(repo, &run_id, &run_root, Some(commit_oid), now_unix(), &[], None)?;
         warm.managed_links.insert(".git".into(), git.to_string_lossy().into_owned());
         effective_sandbox.extra_rw_paths.push(git);
-        effective_sandbox.extra_ro_paths.extend([repo.pool.git_objects_dir(), repo.git_packs_dir()]);
+        effective_sandbox.extra_ro_paths.extend([repo.git_objects_dir(), repo.git_packs_dir()]);
         guard.mounted = Some(host);
         let mounted = host.mount(repo, &ephemeral_line, &mut warm);
         #[cfg(unix)]

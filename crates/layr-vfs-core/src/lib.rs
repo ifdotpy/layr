@@ -1550,7 +1550,7 @@ mod tests {
             .put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "top".into(), oid: top }]))
             .unwrap();
         // The new base names a directory whose tree is not in the pool.
-        let missing = GitOid([7u8; 20]);
+        let missing = GitOid::Sha1([7u8; 20]);
         let root_new = pool
             .put_git_object(
                 GitObjKind::Tree,

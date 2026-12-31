@@ -1593,6 +1593,7 @@ mod tests {
             changes: vec![],
             attachments: vec![],
             common: vec![],
+            git_hash_algo: None,
         };
         prune_meta_snapshot_caches(&mut snap, 1, None);
         assert_eq!(snap.cache_entries.len(), 2);
@@ -5926,5 +5927,140 @@ mod tests {
         assert!(cli_repo.pool.has_git(&blob_oid), "restored blob must be downloaded on retry");
 
         server.shutdown();
+    }
+
+    #[test]
+    fn stale_handle_and_concurrent_first_pushes_sha1_vs_sha256_never_mix() {
+        use base64::Engine as _;
+        use layr_objects::{GitHashAlgo, GitObjKind};
+        use std::sync::{Arc, Barrier};
+
+        let seq = std::sync::atomic::AtomicU64::new(0);
+        let mk_home = |label: &str| {
+            let n = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!("layr2-net-{label}-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            p
+        };
+
+        let make_push_req = |algo: GitHashAlgo, tag: &str| -> ProjectPushRequest {
+            let blob_oid = layr_objects::git_hash_with(algo, GitObjKind::Blob, tag.as_bytes());
+            let tree_raw = layr_objects::encode_git_tree(&[layr_objects::GitTreeEntry {
+                mode: 0o100644,
+                name: "f.txt".into(),
+                oid: blob_oid,
+            }]);
+            let tree_oid = layr_objects::git_hash_with(algo, GitObjKind::Tree, &tree_raw);
+            let commit_raw = format!("tree {tree_oid}\nauthor t <t@e> 1 +0000\ncommitter t <t@e> 1 +0000\n\n{tag}\n");
+            let commit_oid = layr_objects::git_hash_with(algo, GitObjKind::Commit, commit_raw.as_bytes());
+            ProjectPushRequest {
+                commits: vec![protocol::WireCommitRecord {
+                    oid: commit_oid.to_hex(),
+                    layer: "main".into(),
+                    change_id: format!("chg-{tag}"),
+                    parents: vec![],
+                    tree_id: tree_oid.to_hex(),
+                    on_base: None,
+                    author: "t <t@e>".into(),
+                    message_blob_b64: base64::engine::general_purpose::STANDARD.encode(tag.as_bytes()),
+                    has_conflicts: false,
+                    conflict_paths: vec![],
+                    timestamp: 1,
+                    raw_git_b64: Some(base64::engine::general_purpose::STANDARD.encode(commit_raw.as_bytes())),
+                }],
+                refs: vec![layr_core::RefRecord {
+                    layer: "main".into(),
+                    name: "refs/heads/main".into(),
+                    target_oid: commit_oid.to_hex(),
+                    immutable: false,
+                    updated_at: 1,
+                }],
+                git_hash_algo: (algo == GitHashAlgo::Sha256).then(|| "sha256".into()),
+                ..Default::default()
+            }
+        };
+
+        let assert_unmixed = |home: &std::path::Path, proj: &str| {
+            let check = Repo::open(home, proj).unwrap();
+            let algo = check.git_hash_algo();
+            let expected_len = algo.hex_len();
+            let snap = protocol::read_project_meta_snapshot(&check, None, false).unwrap();
+            assert!(!snap.commits.is_empty(), "winner must have stored a commit");
+            assert!(
+                snap.commits.iter().all(|c| c.oid.len() == expected_len && c.tree_id.len() == expected_len),
+                "mixed commit lengths in {proj}: algo={algo}, commits={:?}",
+                snap.commits.iter().map(|c| &c.oid).collect::<Vec<_>>()
+            );
+            assert!(
+                snap.refs.iter().all(|r| r.target_oid.len() == expected_len),
+                "mixed ref lengths in {proj}: algo={algo}, refs={:?}",
+                snap.refs.iter().map(|r| &r.target_oid).collect::<Vec<_>>()
+            );
+            let mut vis = std::collections::BTreeMap::new();
+            for l in &snap.layers {
+                vis.insert(l.name.clone(), l.visibility.clone());
+            }
+            let inferred =
+                remote::infer_and_validate_git_algo(snap.git_hash_algo.as_deref(), &vis, &snap.commits, &snap.refs, None)
+                    .expect("exported snapshot must never contain mixed hash algorithms");
+            assert_eq!(inferred, Some(algo));
+        };
+
+        // 1. Stale handle opened before SHA-256 switch must refuse both peer push and local commit/ref writes.
+        let stale_home = mk_home("stale-handle-256");
+        let _init = Repo::init(&stale_home, "demo").unwrap();
+        let h_stale = Repo::open(&stale_home, "demo").unwrap();
+        let h_stale_local = Repo::open(&stale_home, "demo").unwrap();
+        let h_stale_ref = Repo::open(&stale_home, "demo").unwrap();
+        let h_256 = Repo::open(&stale_home, "demo").unwrap();
+        assert_eq!(h_stale.git_hash_algo(), GitHashAlgo::Sha1);
+        assert_eq!(h_stale_local.git_hash_algo(), GitHashAlgo::Sha1);
+
+        let req256 = make_push_req(GitHashAlgo::Sha256, "first-256");
+        let req1 = make_push_req(GitHashAlgo::Sha1, "late-sha1");
+        protocol::apply_project_meta_opts(&h_256, &req256, None, "push256", true, true).unwrap();
+        let stale_err = protocol::apply_project_meta_opts(&h_stale, &req1, None, "push1", true, true);
+        assert!(stale_err.is_err(), "stale SHA-1 handle must reject push after SHA-256 switch");
+        assert!(
+            h_stale_local
+                .create_main_commit(&std::collections::BTreeMap::new(), vec![], "stale local", "t", "t@e", None, Some(2))
+                .is_err(),
+            "stale SHA-1 handle must reject local commit after SHA-256 switch"
+        );
+        assert!(
+            h_stale_ref.set_ref("main", "refs/tags/stale", &req1.commits[0].oid, false).is_err(),
+            "stale SHA-1 handle must reject ref write after SHA-256 switch"
+        );
+        assert_unmixed(&stale_home, "demo");
+        let _ = fs::remove_dir_all(&stale_home);
+
+        // 2. Forced overlapping concurrent first pushes (SHA-1 vs SHA-256) across 40 rounds.
+        for round in 0..40 {
+            let home = mk_home(&format!("race-256-{round}"));
+            let _init = Repo::init(&home, "race").unwrap();
+            let h1 = Repo::open(&home, "race").unwrap();
+            let h2 = Repo::open(&home, "race").unwrap();
+            let req_a = make_push_req(GitHashAlgo::Sha1, &format!("r{round}-sha1"));
+            let req_b = make_push_req(GitHashAlgo::Sha256, &format!("r{round}-sha256"));
+            let barrier = Arc::new(Barrier::new(2));
+            let b1 = barrier.clone();
+            let t1 = std::thread::spawn(move || {
+                b1.wait();
+                protocol::apply_project_meta_opts(&h1, &req_a, None, "t1", true, true).is_ok()
+            });
+            let t2 = std::thread::spawn(move || {
+                barrier.wait();
+                protocol::apply_project_meta_opts(&h2, &req_b, None, "t2", true, true).is_ok()
+            });
+            let (ok1, ok2) = (t1.join().unwrap(), t2.join().unwrap());
+            assert_eq!(
+                usize::from(ok1) + usize::from(ok2),
+                1,
+                "round {round}: exactly one concurrent first push must win (ok1={ok1}, ok2={ok2})"
+            );
+            assert_unmixed(&home, "race");
+            let _ = fs::remove_dir_all(&home);
+        }
     }
 }

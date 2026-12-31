@@ -124,6 +124,7 @@ fn validate_or_repair_git_alternates(project_dir: &Path, pool_git_dir: &Path, al
     let mut needs_rebind = false;
     let mut has_pool = false;
     let mut has_packs = false;
+    let expected_pool_suffix = if pool_git_dir.ends_with("objects/git-sha256") { "objects/git-sha256" } else { "objects/git" };
     for line in &lines {
         let p = Path::new(line);
         if !p.is_absolute() {
@@ -133,7 +134,7 @@ fn validate_or_repair_git_alternates(project_dir: &Path, pool_git_dir: &Path, al
             has_pool = true;
         } else if matches_path(p, &packs) {
             has_packs = true;
-        } else if matches!(p.try_exists(), Ok(false)) && p.ends_with("objects/git") {
+        } else if matches!(p.try_exists(), Ok(false)) && p.ends_with(expected_pool_suffix) {
             has_pool = true;
             needs_rebind = true;
         } else if matches!(p.try_exists(), Ok(false)) && p.ends_with("git-packs") {
@@ -757,7 +758,15 @@ impl Repo {
                 for (path, target) in links {
                     let path = crate::path_to_repo_rel(&path);
                     if let Some(link) = before.remove(&path)
-                        && link != (0o120000, layr_objects::git_hash(GitObjKind::Blob, target.as_os_str().as_encoded_bytes()))
+                        && link
+                            != (
+                                0o120000,
+                                layr_objects::git_hash_with(
+                                    self.git_hash_algo(),
+                                    GitObjKind::Blob,
+                                    target.as_os_str().as_encoded_bytes(),
+                                ),
+                            )
                     {
                         bail!("input_changed: managed link changed while forking");
                     }
@@ -829,7 +838,7 @@ impl Repo {
     /// Identify our object pool by directory, including aliases such as
     /// /tmp and /private/tmp. Only repair a missing Layr pool after a move.
     pub(crate) fn sync_git_alternates_if_stale(&self) -> bool {
-        validate_or_repair_git_alternates(&self.project_dir, &self.pool.git_objects_dir(), true)
+        validate_or_repair_git_alternates(&self.project_dir, &self.git_objects_dir(), true)
     }
 
     pub(crate) fn check_no_staged_git_index_edits(
@@ -1420,8 +1429,7 @@ impl Repo {
         };
 
         // Revalidate Git dir (no repair) and raw refs (exact OID + non-symbolic) before committing.
-        let valid_dir =
-            Self::validated_line_git_dir_for_scan(&self.project_dir, &self.pool.git_objects_dir(), &line, false, false)?;
+        let valid_dir = Self::validated_line_git_dir_for_scan(&self.project_dir, &self.git_objects_dir(), &line, false, false)?;
         for dg in by_dir.keys() {
             if dg != &valid_dir {
                 bail!("Git directory '{}' for line '{line_name}' changed during import; retry", dg.display());
@@ -1632,8 +1640,8 @@ impl Repo {
     ) -> Result<Vec<ScannedNativeRef>> {
         let name = &line.name;
         let mut out = Vec::new();
-        let dg =
-            Self::validated_line_git_dir_for_scan(project_dir, &pool.git_objects_dir(), line, archived, allow_repair_alternates)?;
+        let git_obj_dir = pool.git_objects_dir_for(git::detect_git_hash_algo_from_config(&project_dir.join("common.git"))?);
+        let dg = Self::validated_line_git_dir_for_scan(project_dir, &git_obj_dir, line, archived, allow_repair_alternates)?;
         let own_ref = Self::line_attached_ref(line);
         let mut commit_stmt = conn.prepare_cached("SELECT 1 FROM commits WHERE oid = ?1")?;
         let mut ref_stmt = conn.prepare_cached("SELECT target_oid, immutable FROM refs WHERE layer = ?1 AND name = ?2")?;
@@ -1956,6 +1964,7 @@ mod index_fast_path_tests {
     fn rejects_gitlinks_sparse_dirs_and_lowercase_extensions() {
         let dg = std::env::temp_dir().join(format!("layr2-idx-test-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
         fs::create_dir_all(&dg).unwrap();
+        fs::write(dg.join("config"), "[core]\n\trepositoryformatversion = 0\n").unwrap();
         let idx = dg.join("index");
         let no_gitlinks = || {
             crate::git_index::read_git_index(&dg).is_some_and(|d| !d.entries.iter().any(|e| e.is_gitlink()) && !d.has_unmerged)
