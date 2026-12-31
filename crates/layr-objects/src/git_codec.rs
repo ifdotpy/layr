@@ -1,7 +1,8 @@
-use crate::id::GitOid;
+use crate::id::{GitHashAlgo, GitOid};
 use anyhow::{Result, anyhow, bail};
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 use std::cmp::Ordering;
 use std::io::{Read, Write};
 
@@ -40,22 +41,74 @@ pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
     Sha1::digest(data).into()
 }
 
+/// Compute raw SHA-256 digest of `data`.
+pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
+/// Compute raw digest of `data` using `algo`, wrapped as a [`GitOid`].
+pub fn git_digest(algo: GitHashAlgo, data: &[u8]) -> GitOid {
+    match algo {
+        GitHashAlgo::Sha1 => GitOid::Sha1(sha1_digest(data)),
+        GitHashAlgo::Sha256 => GitOid::Sha256(sha256_digest(data)),
+    }
+}
+
 /// Compute canonical Git SHA-1 object ID (`"<kind> <len>\0<body>"`).
 pub fn git_hash(kind: GitObjKind, body: &[u8]) -> GitOid {
+    git_hash_with(GitHashAlgo::Sha1, kind, body)
+}
+
+/// Streaming Git object hasher supporting SHA-1 and SHA-256.
+pub enum GitHasher {
+    Sha1(Sha1),
+    Sha256(Sha256),
+}
+
+impl GitHasher {
+    pub fn new(algo: GitHashAlgo) -> Self {
+        match algo {
+            GitHashAlgo::Sha1 => Self::Sha1(Sha1::new()),
+            GitHashAlgo::Sha256 => Self::Sha256(Sha256::new()),
+        }
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Sha1(h) => h.update(bytes),
+            Self::Sha256(h) => h.update(bytes),
+        }
+    }
+
+    pub fn finalize(self) -> GitOid {
+        match self {
+            Self::Sha1(h) => GitOid::Sha1(h.finalize().into()),
+            Self::Sha256(h) => GitOid::Sha256(h.finalize().into()),
+        }
+    }
+}
+
+/// Compute canonical Git object ID (`"<kind> <len>\0<body>"`) using `algo`.
+pub fn git_hash_with(algo: GitHashAlgo, kind: GitObjKind, body: &[u8]) -> GitOid {
     crate::cost::add(crate::cost::Cost::ObjectBytesHashed, body.len() as u64);
     let mut hdr = [0u8; 32];
     let mut cur = std::io::Cursor::new(&mut hdr[..]);
     let _ = write!(cur, "{} {}\0", kind.as_str(), body.len());
     let n = cur.position() as usize;
-    let mut hasher = Sha1::new();
+    let mut hasher = GitHasher::new(algo);
     hasher.update(&hdr[..n]);
     hasher.update(body);
-    GitOid(hasher.finalize().into())
+    hasher.finalize()
 }
 
-/// Encode a canonical loose Git object (zlib-compressed `"<kind> <len>\0<body>"`).
+/// Encode a canonical loose Git object (zlib-compressed `"<kind> <len>\0<body>"`), hashing with SHA-1.
 pub fn encode_loose_git(kind: GitObjKind, body: &[u8]) -> Result<(GitOid, Vec<u8>)> {
-    let oid = git_hash(kind, body);
+    encode_loose_git_with(GitHashAlgo::Sha1, kind, body)
+}
+
+/// Encode a canonical loose Git object (zlib-compressed `"<kind> <len>\0<body>"`), hashing with `algo`.
+pub fn encode_loose_git_with(algo: GitHashAlgo, kind: GitObjKind, body: &[u8]) -> Result<(GitOid, Vec<u8>)> {
+    let oid = git_hash_with(algo, kind, body);
     crate::cost::add(crate::cost::Cost::ObjectBytesTranscoded, body.len() as u64);
     let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
     let header = format!("{} {}\0", kind.as_str(), body.len());
@@ -66,6 +119,11 @@ pub fn encode_loose_git(kind: GitObjKind, body: &[u8]) -> Result<(GitOid, Vec<u8
 
 /// Decode a canonical loose Git object, verifying header length, compressed stream completeness, and SHA-1.
 pub fn decode_loose_git(compressed: &[u8]) -> Result<(GitObjKind, GitOid, Vec<u8>)> {
+    decode_loose_git_with(GitHashAlgo::Sha1, compressed)
+}
+
+/// Decode a canonical loose Git object, verifying header length, compressed stream completeness, and `algo` digest.
+pub fn decode_loose_git_with(algo: GitHashAlgo, compressed: &[u8]) -> Result<(GitObjKind, GitOid, Vec<u8>)> {
     let mut raw = Vec::new();
     let mut dec = ZlibDecoder::new(compressed);
     dec.read_to_end(&mut raw)?;
@@ -87,7 +145,7 @@ pub fn decode_loose_git(compressed: &[u8]) -> Result<(GitObjKind, GitOid, Vec<u8
     }
     crate::cost::add(crate::cost::Cost::ObjectBytesTranscoded, actual_len as u64);
     crate::cost::add(crate::cost::Cost::ObjectBytesHashed, raw.len() as u64);
-    let oid = GitOid(sha1_digest(&raw));
+    let oid = git_digest(algo, &raw);
     raw.drain(..=nul);
     Ok((kind, oid, raw))
 }
@@ -95,6 +153,11 @@ pub fn decode_loose_git(compressed: &[u8]) -> Result<(GitObjKind, GitOid, Vec<u8
 /// Stream a regular file in 64 KiB chunks to compute its canonical Git blob SHA-1 without
 /// buffering the entire file in memory. Retries streaming if the file size changes mid-read.
 pub fn hash_git_blob_file(path: &std::path::Path, expected_len: u64) -> Result<(GitOid, u64)> {
+    hash_git_blob_file_with(GitHashAlgo::Sha1, path, expected_len)
+}
+
+/// Stream a regular file in 64 KiB chunks to compute its canonical Git blob ID using `algo`.
+pub fn hash_git_blob_file_with(algo: GitHashAlgo, path: &std::path::Path, expected_len: u64) -> Result<(GitOid, u64)> {
     let mut len = expected_len;
     let mut buf = [0u8; 64 * 1024];
     for attempt in 0..3 {
@@ -102,7 +165,7 @@ pub fn hash_git_blob_file(path: &std::path::Path, expected_len: u64) -> Result<(
         if attempt > 0 {
             len = f.metadata()?.len();
         }
-        let mut hasher = Sha1::new();
+        let mut hasher = GitHasher::new(algo);
         hasher.update(format!("blob {len}\0").as_bytes());
         let mut total = 0u64;
         let mut mismatch = false;
@@ -119,7 +182,7 @@ pub fn hash_git_blob_file(path: &std::path::Path, expected_len: u64) -> Result<(
             hasher.update(&buf[..n]);
         }
         if !mismatch && total == len {
-            return Ok((GitOid(hasher.finalize().into()), total));
+            return Ok((hasher.finalize(), total));
         }
     }
     bail!("file '{}' changed size repeatedly while hashing", path.display())
@@ -173,13 +236,19 @@ pub fn encode_git_tree(entries: &[GitTreeEntry]) -> Vec<u8> {
         out.push(b' ');
         out.extend_from_slice(e.name.as_bytes());
         out.push(0);
-        out.extend_from_slice(&e.oid.0);
+        out.extend_from_slice(e.oid.as_bytes());
     }
     out
 }
 
 /// Git names are bytes. Decode text only at the workspace/API boundary.
-pub fn git_tree_entries(mut raw: &[u8]) -> impl Iterator<Item = Result<(&[u8], GitOid, u32)>> {
+pub fn git_tree_entries(raw: &[u8]) -> impl Iterator<Item = Result<(&[u8], GitOid, u32)>> {
+    git_tree_entries_with(GitHashAlgo::Sha1, raw)
+}
+
+/// Parse raw Git tree entries with explicit hash algorithm (`20` bytes for SHA-1, `32` for SHA-256).
+pub fn git_tree_entries_with(algo: GitHashAlgo, mut raw: &[u8]) -> impl Iterator<Item = Result<(&[u8], GitOid, u32)>> {
+    let oid_len = algo.byte_len();
     std::iter::from_fn(move || {
         if raw.is_empty() {
             return None;
@@ -193,15 +262,19 @@ pub fn git_tree_entries(mut raw: &[u8]) -> impl Iterator<Item = Result<(&[u8], G
             if matches!(name, b"" | b"." | b"..") || name.eq_ignore_ascii_case(b".git") || name.contains(&b'/') {
                 bail!("malformed git tree: unsafe entry name");
             }
-            let (oid, tail) = after_nul.split_at_checked(GitOid::LEN).ok_or_else(|| anyhow!("truncated git tree entry oid"))?;
+            let (oid, tail) = after_nul.split_at_checked(oid_len).ok_or_else(|| anyhow!("truncated git tree entry oid"))?;
             raw = tail;
-            Ok((name, GitOid(oid.try_into()?), mode))
+            Ok((name, GitOid::from_slice(oid)?, mode))
         })())
     })
 }
 
 pub fn decode_git_tree(raw: &[u8]) -> Result<Vec<GitTreeEntry>> {
-    git_tree_entries(raw)
+    decode_git_tree_with(GitHashAlgo::Sha1, raw)
+}
+
+pub fn decode_git_tree_with(algo: GitHashAlgo, raw: &[u8]) -> Result<Vec<GitTreeEntry>> {
+    git_tree_entries_with(algo, raw)
         .map(|entry| {
             let (name, oid, mode) = entry?;
             Ok(GitTreeEntry { mode, name: std::str::from_utf8(name)?.to_owned(), oid })
@@ -210,7 +283,11 @@ pub fn decode_git_tree(raw: &[u8]) -> Result<Vec<GitTreeEntry>> {
 }
 
 pub fn find_git_tree_entry(raw: &[u8], target_name: &str) -> Result<Option<(GitOid, u32)>> {
-    for entry in git_tree_entries(raw) {
+    find_git_tree_entry_with(GitHashAlgo::Sha1, raw, target_name)
+}
+
+pub fn find_git_tree_entry_with(algo: GitHashAlgo, raw: &[u8], target_name: &str) -> Result<Option<(GitOid, u32)>> {
+    for entry in git_tree_entries_with(algo, raw) {
         let (name, oid, mode) = entry?;
         if name == target_name.as_bytes() {
             return Ok(Some((oid, mode)));
@@ -325,9 +402,9 @@ pub fn decode_git_tag(raw: &[u8]) -> Result<(GitOid, GitObjKind)> {
 #[test]
 fn git_tag_decode_parses_headers_and_rejects_malformed() {
     let raw = b"object 1111111111111111111111111111111111111111\ntype commit\ntag v1.0\ntagger T <t@e> 1 +0000\n\nrelease\n";
-    assert_eq!(decode_git_tag(raw).unwrap(), (GitOid([0x11; 20]), GitObjKind::Commit));
+    assert_eq!(decode_git_tag(raw).unwrap(), (GitOid::Sha1([0x11; 20]), GitObjKind::Commit));
     let nested = b"object 2222222222222222222222222222222222222222\ntype tag\ntag outer\n";
-    assert_eq!(decode_git_tag(nested).unwrap(), (GitOid([0x22; 20]), GitObjKind::Tag));
+    assert_eq!(decode_git_tag(nested).unwrap(), (GitOid::Sha1([0x22; 20]), GitObjKind::Tag));
     assert!(decode_git_tag(b"type commit\n\nhi\n").is_err());
     assert!(decode_git_tag(b"object 1111111111111111111111111111111111111111\n\nhi\n").is_err());
     assert!(decode_git_tag(b"object 1111111111111111111111111111111111111111\ntype bogus\n\n").is_err());
@@ -341,7 +418,7 @@ fn git_commit_keeps_graph_strict_and_text_fallible() {
                 author Jos\xe9 <mail> 123 -0530\nencoding ISO-8859-1\n\
                 gpgsig x\n parent invalid\nchange-id id\n\ncaf\xe9";
     let c = decode_git_commit(raw).unwrap();
-    assert_eq!(c.parents, [GitOid([0x22; 20]), GitOid([0x33; 20])]);
+    assert_eq!(c.parents, [GitOid::Sha1([0x22; 20]), GitOid::Sha1([0x33; 20])]);
     assert_eq!(c.author_name, "José");
     assert_eq!(c.timestamp, 123);
     assert_eq!(c.tz_offset, "-0530");

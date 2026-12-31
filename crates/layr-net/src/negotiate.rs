@@ -299,7 +299,8 @@ pub fn check_push_parents_reachable(repo: &Repo, req: &ProjectPushRequest) -> Re
         if o.len() == 40 {
             GitOid::from_hex(o).is_ok_and(|g| repo.pool.has_git(&g))
         } else {
-            ObjectId::from_hex(o).is_ok_and(|b| repo.pool.has_blob(&b))
+            GitOid::from_hex(o).is_ok_and(|g| repo.pool.has_git(&g))
+                || ObjectId::from_hex(o).is_ok_and(|b| repo.pool.has_blob(&b))
         }
     };
     for (o, need_reach) in checks {

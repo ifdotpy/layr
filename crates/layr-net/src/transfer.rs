@@ -11,7 +11,7 @@ use crate::wire::{
 };
 use anyhow::{Result, anyhow, bail};
 use layr_objects::cost::{self, Cost};
-use layr_objects::{EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, decode_git_tree};
+use layr_objects::{EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, decode_git_tree_with};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -380,11 +380,11 @@ fn diff_tree_entries(
         .iter()
         .filter_map(|bt| {
             let (GitObjKind::Tree, r) = pool.get_git_object(bt).ok()? else { return None };
-            Some(decode_git_tree(&r).ok()?.into_iter().map(|e| (e.name.clone(), (e.is_dir(), e.oid))).collect())
+            Some(decode_git_tree_with(bt.algo(), &r).ok()?.into_iter().map(|e| (e.name.clone(), (e.is_dir(), e.oid))).collect())
         })
         .collect();
     let (mut dirs, mut blobs, mut skipped) = (Vec::new(), Vec::new(), 0);
-    for e in decode_git_tree(&raw).unwrap_or_default() {
+    for e in decode_git_tree_with(tid.algo(), &raw).unwrap_or_default() {
         if e.mode == 0o160000 {
             continue;
         }
@@ -1170,10 +1170,10 @@ mod transfer_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn ids_that_a_peer_repeats_across_pages_are_uploaded_once() {
         let blobs: BTreeMap<ObjectId, bool> = (0..HAS_JSON_BATCH as u16 + 4).map(|n| (absent(n), n == 0)).collect();
-        let git = BTreeSet::from([GitOid([7; 20])]);
+        let git = BTreeSet::from([GitOid::Sha1([7; 20])]);
         let mut echoed: Vec<String> = blobs.keys().map(ObjectId::to_hex).collect();
         echoed.extend([absent(1).to_hex().to_uppercase(), ObjectId([9; 32]).to_hex()]);
-        let oid = GitOid([7; 20]).to_hex();
+        let oid = GitOid::Sha1([7; 20]).to_hex();
         let reply = serde_json::json!({ "have_blobs": [], "missing_blobs": echoed, "have_git": [], "missing_git": [oid, oid] })
             .to_string();
         let peer = mock_peer(move |_, _| (200, reply.clone().into_bytes()));

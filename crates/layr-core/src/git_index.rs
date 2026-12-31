@@ -12,7 +12,7 @@ use crate::repo_merge::GitTreeLeaf;
 use crate::stat_cache::StatEntry;
 use anyhow::{Context, Result, bail, ensure};
 use layr_objects::fsutil::{open_nofollow, write_file_atomic};
-use layr_objects::{GitOid, ObjectPool};
+use layr_objects::{GitHashAlgo, GitOid, ObjectPool};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -26,10 +26,10 @@ const SPLIT_MAX_DELTA: usize = 256;
 /// Matches Git's default `splitIndex.sharedIndexExpire = 2.weeks.ago`.
 const SHARED_INDEX_EXPIRE_SECS: u64 = 14 * 86_400;
 
-/// Small process-local ring of `(dot_git_dir, index_sha1, head_oid)` already proven clean
-/// against `head_oid`'s tree. Content-addressed by the 20-byte index checksum so any external
+/// Small process-local ring of `(dot_git_dir, index_hash, head_oid)` already proven clean
+/// against `head_oid`'s tree. Content-addressed by the index checksum so any external
 /// index modification immediately invalidates the entry.
-static VERIFIED_INDEXES: Mutex<Vec<(PathBuf, [u8; 20], String)>> = Mutex::new(Vec::new());
+static VERIFIED_INDEXES: Mutex<Vec<(PathBuf, GitOid, String)>> = Mutex::new(Vec::new());
 /// Content-addressed `(old_tree, new_tree) -> diff` ring so `sync_index` reuses the exact diff
 /// just computed by `snap` / `undo` / `land` with zero extra `ObjectReads`.
 static TREE_DIFF_CACHE: Mutex<Vec<(GitOid, GitOid, BTreeMap<Vec<u8>, Option<GitTreeLeaf>>)>> = Mutex::new(Vec::new());
@@ -55,15 +55,15 @@ fn find_tree_diff(old_tree: GitOid, new_tree: GitOid) -> Option<BTreeMap<Vec<u8>
     lock_unpoison(&TREE_DIFF_CACHE).iter().find(|(a, b, _)| *a == old_tree && *b == new_tree).map(|(_, _, d)| d.clone())
 }
 
-pub(crate) fn note_verified_index(dg: &Path, sha1: [u8; 20], head_oid: &str) {
+pub(crate) fn note_verified_index(dg: &Path, sha1: GitOid, head_oid: &str) {
     push_ring(&VERIFIED_INDEXES, 16, |(p, _, _)| p == dg, (dg.to_path_buf(), sha1, head_oid.to_owned()));
 }
 
-/// Returns `(index_sha1, in_process)`: `in_process == true` means this process already verified
+/// Returns `(index_hash, in_process)`: `in_process == true` means this process already verified
 /// the index during the current command (mismatch => concurrent external modification => bail);
 /// `in_process == false` comes from the persisted `layr-index-synced` marker (mismatch => fall
 /// through cleanly to full sync, e.g. when recovering a prior interrupted command).
-pub(crate) fn verified_index_for(dg: &Path, head_oid: &str) -> Option<([u8; 20], bool)> {
+pub(crate) fn verified_index_for(dg: &Path, head_oid: &str) -> Option<(GitOid, bool)> {
     if let Some(sha) = lock_unpoison(&VERIFIED_INDEXES).iter().find(|(p, _, h)| p == dg && h == head_oid).map(|(_, s, _)| *s) {
         return Some((sha, true));
     }
@@ -99,7 +99,7 @@ impl IndexEntry {
 
 pub(crate) struct DecodedIndex {
     pub(crate) entries: Vec<IndexEntry>,
-    pub(crate) index_sha1: [u8; 20],
+    pub(crate) index_sha1: GitOid,
     pub(crate) mtime_sec: u32,
     pub(crate) has_unmerged: bool,
     pub(crate) has_intent_to_add: bool,
@@ -223,14 +223,16 @@ fn encode_ewah(bits: &[usize]) -> Vec<u8> {
 
 /// Parsed raw Git index before resolving any `link` split-index extension (returned as raw payload
 /// plus `has_obj_ext` whenever any optional uppercase extension like `TREE` or `REUC` is present).
-type RawIndex<'a> = (Vec<IndexEntry>, [u8; 20], Option<(GitOid, &'a [u8])>, bool);
+type RawIndex<'a> = (Vec<IndexEntry>, GitOid, Option<(GitOid, &'a [u8])>, bool);
 
-fn parse_raw_index(data: &[u8], allow_link: bool, allow_skip_hash: bool) -> Result<Option<RawIndex<'_>>> {
-    ensure!(data.len() >= 32 && &data[..4] == b"DIRC", "not a Git index");
-    let body_end = data.len() - 20;
-    let sha: [u8; 20] = data[body_end..].try_into()?;
-    if !allow_skip_hash || sha.iter().any(|&b| b != 0) {
-        ensure!(layr_objects::sha1_digest(&data[..body_end]) == sha, "Git index checksum mismatch");
+fn parse_raw_index(data: &[u8], algo: GitHashAlgo, allow_link: bool, allow_skip_hash: bool) -> Result<Option<RawIndex<'_>>> {
+    let oid_len = algo.byte_len();
+    let entry_fixed = 40 + oid_len + 2;
+    ensure!(data.len() >= 12 + oid_len && &data[..4] == b"DIRC", "not a Git index");
+    let body_end = data.len() - oid_len;
+    let sha = GitOid::from_slice(&data[body_end..])?;
+    if !allow_skip_hash || !sha.is_zero() {
+        ensure!(layr_objects::git_digest(algo, &data[..body_end]) == sha, "Git index checksum mismatch");
     }
     let (ver, count) = (be32(data, 4), be32(data, 8) as usize);
     if !(2..=4).contains(&ver) {
@@ -239,17 +241,17 @@ fn parse_raw_index(data: &[u8], allow_link: bool, allow_skip_hash: bool) -> Resu
     let (mut pos, mut entries, mut prev_path) = (12usize, Vec::with_capacity(count.min(65536)), Vec::new());
     for _ in 0..count {
         let start = pos;
-        ensure!(pos + 62 <= body_end, "truncated Git index entry");
+        ensure!(pos + entry_fixed <= body_end, "truncated Git index entry");
         let stat = std::array::from_fn(|i| be32(data, pos + i * 4));
         let mode = stat[6];
         // Sparse-directory entries (0o040000) can hide gitlinks or staged edits: fall back to Git.
         if (mode & 0o170000) == 0o040000 {
             return Ok(None);
         }
-        let oid = GitOid(data[pos + 40..pos + 60].try_into()?);
-        let flags = be16(data, pos + 60);
+        let oid = GitOid::from_slice(&data[pos + 40..pos + 40 + oid_len])?;
+        let flags = be16(data, pos + 40 + oid_len);
         let mut ext_flags = 0u16;
-        pos += 62;
+        pos += entry_fixed;
         if ver >= 3 && (flags & 0x4000) != 0 {
             ensure!(pos + 2 <= body_end, "truncated Git index entry");
             ext_flags = be16(data, pos);
@@ -296,10 +298,10 @@ fn parse_raw_index(data: &[u8], allow_link: bool, allow_skip_hash: bool) -> Resu
         ensure!(next <= body_end, "truncated Git index extension");
         if sig == b"link" {
             ensure!(allow_link && link.is_none(), "shared Git index has its own link extension");
-            ensure!(elen >= 20, "truncated link extension");
-            let base_oid = GitOid(data[payload_start..payload_start + 20].try_into()?);
-            if base_oid != GitOid::ZERO {
-                link = Some((base_oid, &data[payload_start + 20..next]));
+            ensure!(elen >= oid_len, "truncated link extension");
+            let base_oid = GitOid::from_slice(&data[payload_start..payload_start + oid_len])?;
+            if !base_oid.is_zero() {
+                link = Some((base_oid, &data[payload_start + oid_len..next]));
             }
         } else if sig[0].is_ascii_uppercase() {
             has_obj_ext = true; // e.g. `TREE` / `REUC` can reference Git objects beyond `entries`.
@@ -354,12 +356,13 @@ fn unix_secs(t: SystemTime) -> u32 {
 }
 
 fn read_git_index_inner(dot_git_dir: &Path, allow_skip_hash: bool) -> Result<Option<DecodedIndex>> {
+    let algo = crate::git::detect_git_hash_algo_from_config(&common_git_dir(dot_git_dir));
     let mut f =
         fs::File::open(dot_git_dir.join("index")).with_context(|| format!("cannot read {}/index", dot_git_dir.display()))?;
     let mtime_sec = f.metadata().ok().and_then(|m| m.modified().ok()).map_or(0, unix_secs);
     let mut data = Vec::new();
     f.read_to_end(&mut data)?;
-    let Some((entries, index_sha1, link, top_obj_ext)) = parse_raw_index(&data, true, allow_skip_hash)? else {
+    let Some((entries, index_sha1, link, top_obj_ext)) = parse_raw_index(&data, algo, true, allow_skip_hash)? else {
         return Ok(None);
     };
     let overlay_sticky = entries.iter().any(IndexEntry::has_sticky_flag);
@@ -370,10 +373,10 @@ fn read_git_index_inner(dot_git_dir: &Path, allow_skip_hash: bool) -> Result<Opt
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e).with_context(|| format!("cannot read {}", shared.display())),
         };
-        let Some((base_entries, base_sha1, _, b_ext)) = parse_raw_index(&base_data, false, allow_skip_hash)? else {
+        let Some((base_entries, base_sha1, _, b_ext)) = parse_raw_index(&base_data, algo, false, allow_skip_hash)? else {
             return Ok(None);
         };
-        if (!allow_skip_hash || base_sha1 != [0u8; 20]) && base_sha1 != base_oid.0 {
+        if (!allow_skip_hash || !base_sha1.is_zero()) && base_sha1 != base_oid {
             return Ok(None);
         }
         let base_sticky = base_entries.iter().any(IndexEntry::has_sticky_flag);
@@ -488,7 +491,8 @@ fn stat_for_leaf(work_tree: &Path, rel: &str, leaf: &GitTreeLeaf, stat_hint: Opt
         let Ok(target) = fs::read_link(&full) else {
             return zero;
         };
-        let oid = layr_objects::git_hash(layr_objects::GitObjKind::Blob, target.as_os_str().as_encoded_bytes());
+        let oid =
+            layr_objects::git_hash_with(leaf.oid.algo(), layr_objects::GitObjKind::Blob, target.as_os_str().as_encoded_bytes());
         return if oid == leaf.oid { stat_from_meta(&meta, leaf.mode) } else { zero };
     }
     if !meta.is_file() {
@@ -522,8 +526,14 @@ fn smudge_if_tick_changed(entries: &mut [IndexEntry], start_sec: u32) {
     }
 }
 
-fn encode_v2_index(entries: &[IndexEntry], link_ext: Option<(GitOid, &[usize], &[usize])>) -> (Vec<u8>, GitOid) {
-    let mut buf = Vec::with_capacity(32 + entries.len() * 88);
+fn encode_v2_index(
+    algo: GitHashAlgo,
+    entries: &[IndexEntry],
+    link_ext: Option<(GitOid, &[usize], &[usize])>,
+) -> (Vec<u8>, GitOid) {
+    let oid_len = algo.byte_len();
+    let entry_fixed = 40 + oid_len + 2;
+    let mut buf = Vec::with_capacity(12 + oid_len + entries.len() * (entry_fixed + 26));
     buf.extend_from_slice(b"DIRC");
     buf.extend_from_slice(&2u32.to_be_bytes());
     buf.extend_from_slice(&(entries.len() as u32).to_be_bytes());
@@ -531,22 +541,22 @@ fn encode_v2_index(entries: &[IndexEntry], link_ext: Option<(GitOid, &[usize], &
         for word in e.stat {
             buf.extend_from_slice(&word.to_be_bytes());
         }
-        buf.extend_from_slice(&e.oid.0);
+        buf.extend_from_slice(e.oid.as_bytes());
         buf.extend_from_slice(&(e.path.len().min(0x0fff) as u16).to_be_bytes());
         buf.extend_from_slice(&e.path);
-        buf.resize(buf.len() + (8 - ((62 + e.path.len()) & 7)), 0);
+        buf.resize(buf.len() + (8 - ((entry_fixed + e.path.len()) & 7)), 0);
     }
     if let Some((base_oid, del_bits, rep_bits)) = link_ext {
         let (del, rep) = (encode_ewah(del_bits), encode_ewah(rep_bits));
         buf.extend_from_slice(b"link");
-        buf.extend_from_slice(&((20 + del.len() + rep.len()) as u32).to_be_bytes());
-        buf.extend_from_slice(&base_oid.0);
+        buf.extend_from_slice(&((oid_len + del.len() + rep.len()) as u32).to_be_bytes());
+        buf.extend_from_slice(base_oid.as_bytes());
         buf.extend_from_slice(&del);
         buf.extend_from_slice(&rep);
     }
-    let sha = layr_objects::sha1_digest(&buf);
-    buf.extend_from_slice(&sha);
-    (buf, GitOid(sha))
+    let sha = layr_objects::git_digest(algo, &buf);
+    buf.extend_from_slice(sha.as_bytes());
+    (buf, sha)
 }
 
 struct IndexLock {
@@ -605,15 +615,16 @@ pub(crate) fn sync_git_index_from_pool(
     dot_git_dir: &Path,
     work_tree: &Path,
     pool: &ObjectPool,
-    verified_prev: Option<(&str, Option<GitOid>, [u8; 20], bool)>,
+    verified_prev: Option<(&str, Option<GitOid>, GitOid, bool)>,
     new_oid: &GitOid,
     new_tree_hint: Option<GitOid>,
     stat_hint: Option<&HashMap<String, StatEntry>>,
     tree_hint: Option<&BTreeMap<String, GitTreeLeaf>>,
-) -> Result<Option<[u8; 20]>> {
+) -> Result<Option<GitOid>> {
     if !can_write_index(dot_git_dir, work_tree) {
         return Ok(None);
     }
+    let algo = new_oid.algo();
     let _pin = pool.pin_git_packs(false)?;
     let new_tree = match new_tree_hint {
         Some(t) => t,
@@ -719,7 +730,7 @@ pub(crate) fn sync_git_index_from_pool(
                     }));
                     merged.extend(di.filter_map(|(p, l)| l.map(|leaf| make_entry(p, leaf))));
                     smudge_if_tick_changed(&mut merged, start_sec);
-                    if let Some(sha) = write_entries_with_base(dot_git_dir, lock, &merged, dec.shared_base.as_ref())? {
+                    if let Some(sha) = write_entries_with_base(dot_git_dir, algo, lock, &merged, dec.shared_base.as_ref())? {
                         note_verified_index(dot_git_dir, sha, &new_oid_hex);
                         return Ok(Some(sha));
                     }
@@ -740,7 +751,7 @@ pub(crate) fn sync_git_index_from_pool(
             Err(_) => return Ok(None),
         },
     };
-    if let Some(sha) = write_tree_locked(dot_git_dir, wt, lock, start_sec, existing, tree, stat_hint)? {
+    if let Some(sha) = write_tree_locked(dot_git_dir, algo, wt, lock, start_sec, existing, tree, stat_hint)? {
         note_verified_index(dot_git_dir, sha, &new_oid_hex);
         return Ok(Some(sha));
     }
@@ -782,21 +793,23 @@ fn verify_shared_index_file(path: &Path, expected_oid: GitOid) -> bool {
     let Ok(data) = fs::read(path) else {
         return false;
     };
-    parse_raw_index(&data, false, false)
+    parse_raw_index(&data, expected_oid.algo(), false, false)
         .ok()
         .flatten()
-        .is_some_and(|(_, sha, nested, _)| nested.is_none() && sha == expected_oid.0)
+        .is_some_and(|(_, sha, nested, _)| nested.is_none() && sha == expected_oid)
 }
 
 fn write_entries_with_base(
     dot_git_dir: &Path,
+    algo: GitHashAlgo,
     lock: IndexLock,
     entries: &[IndexEntry],
     shared_base: Option<&(GitOid, Vec<IndexEntry>)>,
-) -> Result<Option<[u8; 20]>> {
+) -> Result<Option<GitOid>> {
     let (split_enabled, _, custom_expire) = git_remotes::inspect_git_index_config(dot_git_dir);
     if split_enabled
         && let Some((base_oid, base)) = shared_base
+        && base_oid.algo() == algo
         && base.len() >= SPLIT_MIN_ENTRIES
     {
         let (mut del_bits, mut rep_bits, mut rep_entries, mut add_entries) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -832,16 +845,16 @@ fn write_entries_with_base(
         let limit = (base.len() / 8).clamp(SPLIT_MIN_ENTRIES, SPLIT_MAX_DELTA);
         if del_bits.len() + rep_entries.len() + add_entries.len() <= limit {
             rep_entries.extend(add_entries);
-            let (bytes, sha) = encode_v2_index(&rep_entries, Some((*base_oid, &del_bits, &rep_bits)));
+            let (bytes, sha) = encode_v2_index(algo, &rep_entries, Some((*base_oid, &del_bits, &rep_bits)));
             freshen_shared_index(&dot_git_dir.join(format!("sharedindex.{}", base_oid.to_hex())));
             lock.commit(&bytes)?;
-            return Ok(Some(sha.0));
+            return Ok(Some(sha));
         }
     }
-    let (full_bytes, full_oid) = encode_v2_index(entries, None);
+    let (full_bytes, full_oid) = encode_v2_index(algo, entries, None);
     if !split_enabled || entries.len() < SPLIT_MIN_ENTRIES {
         lock.commit(&full_bytes)?;
-        return Ok(Some(full_oid.0));
+        return Ok(Some(full_oid));
     }
     let shared_path = dot_git_dir.join(format!("sharedindex.{}", full_oid.to_hex()));
     if verify_shared_index_file(&shared_path, full_oid) {
@@ -849,21 +862,22 @@ fn write_entries_with_base(
     } else {
         write_file_atomic(&shared_path, &full_bytes, "sharedindex", None, true)?;
     }
-    let (split_bytes, split_oid) = encode_v2_index(&[], Some((full_oid, &[], &[])));
+    let (split_bytes, split_oid) = encode_v2_index(algo, &[], Some((full_oid, &[], &[])));
     lock.commit(&split_bytes)?;
     expire_old_shared_indexes(dot_git_dir, full_oid, custom_expire);
-    Ok(Some(split_oid.0))
+    Ok(Some(split_oid))
 }
 
 fn write_tree_locked(
     dot_git_dir: &Path,
+    algo: GitHashAlgo,
     wt: &Path,
     lock: IndexLock,
     start_sec: u32,
     existing: Option<DecodedIndex>,
     tree: &BTreeMap<String, GitTreeLeaf>,
     stat_hint: Option<&HashMap<String, StatEntry>>,
-) -> Result<Option<[u8; 20]>> {
+) -> Result<Option<GitOid>> {
     if tree.keys().any(|k| k.as_bytes().contains(&0) || is_gitattributes(k.as_bytes())) {
         return Ok(None);
     }
@@ -892,7 +906,7 @@ fn write_tree_locked(
         })
         .collect();
     smudge_if_tick_changed(&mut entries, start_sec);
-    write_entries_with_base(dot_git_dir, lock, &entries, existing.as_ref().and_then(|d| d.shared_base.as_ref()))
+    write_entries_with_base(dot_git_dir, algo, lock, &entries, existing.as_ref().and_then(|d| d.shared_base.as_ref()))
 }
 
 #[cfg(test)]
@@ -905,6 +919,11 @@ pub(crate) fn write_git_index(
     if !can_write_index(dot_git_dir, work_tree) {
         return Ok(false);
     }
+    let algo = tree
+        .values()
+        .next()
+        .map(|l| l.oid.algo())
+        .unwrap_or_else(|| crate::git::detect_git_hash_algo_from_config(&common_git_dir(dot_git_dir)));
     let wt = if work_tree != dot_git_dir && work_tree.is_dir() { work_tree } else { Path::new("") };
     let lock = IndexLock::acquire(dot_git_dir)?;
     let start_sec = unix_secs(SystemTime::now());
@@ -912,7 +931,7 @@ pub(crate) fn write_git_index(
     if existing.as_ref().is_some_and(|d| d.has_sticky_flags) {
         return Ok(false);
     }
-    Ok(write_tree_locked(dot_git_dir, wt, lock, start_sec, existing, tree, stat_hint)?.is_some())
+    Ok(write_tree_locked(dot_git_dir, algo, wt, lock, start_sec, existing, tree, stat_hint)?.is_some())
 }
 
 #[cfg(test)]
@@ -1012,7 +1031,7 @@ mod tests {
             git(path, &["update-index", "--split-index"]);
             assert_eq!(read_gitlinks(&dg)?, Some(git_gitlinks(path)));
             let staged = repo.read_synced_staged_gitlinks(line, Some(&line.layer_heads["main"]))?.unwrap();
-            assert_eq!(staged["sub"].0, [id; 20]);
+            assert_eq!(staged["sub"].as_bytes(), &[id; 20]);
         }
         Ok(())
     }
@@ -1046,7 +1065,10 @@ mod tests {
             assert_eq!(ours, git_gitlinks(dir), "index version {version}, split {split}");
             if split {
                 let idx = fs::read(dir.join(".git/index")).unwrap();
-                assert!(parse_raw_index(&idx, true, true).unwrap().unwrap().2.is_some(), "the test must exercise a split index");
+                assert!(
+                    parse_raw_index(&idx, GitHashAlgo::Sha1, true, true).unwrap().unwrap().2.is_some(),
+                    "the test must exercise a split index"
+                );
             }
         }
     }
@@ -1122,9 +1144,9 @@ mod tests {
 
     #[test]
     fn malformed_v4_path_prefixes_are_errors() {
-        assert!(parse_raw_index(&v4_index(&[0]), true, true).unwrap().is_some());
-        assert!(parse_raw_index(&v4_index(&[1]), true, true).is_err());
-        assert!(parse_raw_index(&v4_index(&[0xff; 12]), true, true).is_err());
+        assert!(parse_raw_index(&v4_index(&[0]), GitHashAlgo::Sha1, true, true).unwrap().is_some());
+        assert!(parse_raw_index(&v4_index(&[1]), GitHashAlgo::Sha1, true, true).is_err());
+        assert!(parse_raw_index(&v4_index(&[0xff; 12]), GitHashAlgo::Sha1, true, true).is_err());
     }
 
     #[test]

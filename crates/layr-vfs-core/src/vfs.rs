@@ -3302,7 +3302,7 @@ impl LineVfs {
                 let mut cur_bytes = fs::read(self.epochs.read().unwrap().resolve_upper_path(&urel)).ok()?;
                 cur_bytes.truncate(usize::try_from(cur_sz).ok()?);
                 if let LowerRef::GitBlob(oid) = &new_lref {
-                    return (layr_objects::git_hash(layr_objects::GitObjKind::Blob, &cur_bytes) == *oid)
+                    return (layr_objects::git_hash_with(oid.algo(), layr_objects::GitObjKind::Blob, &cur_bytes) == *oid)
                         .then_some((new_lref, cur_bytes.len() as u64));
                 }
                 let new_bytes = self.read_lower_blob(Some(&new_lref)).ok()?;

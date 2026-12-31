@@ -6,7 +6,7 @@ use crate::model::{LineRecord, WriteActivity, now_unix};
 use crate::repo::{FlatFile, Repo};
 use anyhow::Result;
 use layr_objects::fsutil::FileStatKey;
-use layr_objects::{GitObjKind, GitOid, git_hash};
+use layr_objects::{GitObjKind, GitOid};
 use rusqlite::{Connection, Transaction, params};
 use std::collections::HashMap;
 use std::fs;
@@ -227,7 +227,8 @@ impl Repo {
 
     /// Hash one workspace file, or take its hash from a settled cache entry. Returns the entry to
     /// store when the stat is settled and the bytes read have the size the stat reported.
-    pub(crate) fn stat_hash_file(
+    pub(crate) fn stat_hash_file_with(
+        algo: layr_objects::GitHashAlgo,
         path: &Path,
         meta: &fs::Metadata,
         rel: &str,
@@ -240,6 +241,7 @@ impl Repo {
         if settled
             && let Some(e) = stat_map.get(rel).filter(|e| e.matches(&stat))
             && let Ok(oid) = GitOid::from_hex(&e.git_oid)
+            && oid.algo() == algo
         {
             layr_objects::cost::inc(layr_objects::cost::Cost::StatCacheHits);
             return Ok((stat.mode(), oid, None, None));
@@ -247,7 +249,7 @@ impl Repo {
         let update =
             |oid: &GitOid, len: u64| (settled && len == meta.len()).then(|| StatEntry { git_oid: oid.to_hex(), ..stat.clone() });
         if !keep_bytes && meta.is_file() {
-            let (oid, len) = layr_objects::hash_git_blob_file(path, meta.len())?;
+            let (oid, len) = layr_objects::hash_git_blob_file_with(algo, path, meta.len())?;
             layr_objects::cost::inc(layr_objects::cost::Cost::FilesHashed);
             layr_objects::cost::add(layr_objects::cost::Cost::BytesHashed, len);
             return Ok((FlatFile::mode(meta), oid, None, update(&oid, len)));
@@ -256,8 +258,20 @@ impl Repo {
         let len = file.bytes.len() as u64;
         layr_objects::cost::inc(layr_objects::cost::Cost::FilesHashed);
         layr_objects::cost::add(layr_objects::cost::Cost::BytesHashed, len);
-        let oid = git_hash(GitObjKind::Blob, &file.bytes);
+        let oid = layr_objects::git_hash_with(algo, GitObjKind::Blob, &file.bytes);
         Ok((file.mode, oid, keep_bytes.then_some(file.bytes), update(&oid, len)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stat_hash_file(
+        path: &Path,
+        meta: &fs::Metadata,
+        rel: &str,
+        stat_map: &HashMap<String, StatEntry>,
+        fence: Option<StatFence>,
+        keep_bytes: bool,
+    ) -> Result<(u32, GitOid, Option<Vec<u8>>, Option<StatEntry>)> {
+        Self::stat_hash_file_with(layr_objects::GitHashAlgo::Sha1, path, meta, rel, stat_map, fence, keep_bytes)
     }
 
     pub(crate) fn insert_stat_entries_tx(
@@ -490,9 +504,9 @@ mod tests {
         let f = ws.join("a.txt");
         fs::write(&f, "AAAA\n").unwrap();
         let meta = fs::metadata(&f).unwrap();
-        let stale = git_hash(GitObjKind::Blob, b"BBBB\n");
+        let stale = layr_objects::git_hash(GitObjKind::Blob, b"BBBB\n");
         let map: HashMap<String, StatEntry> = [("a.txt".to_owned(), StatEntry::from_meta(&meta, stale.to_hex()))].into();
-        let real = git_hash(GitObjKind::Blob, b"AAAA\n");
+        let real = layr_objects::git_hash(GitObjKind::Blob, b"AAAA\n");
 
         // A fence at or before the file's ctime: the matching entry is ignored and nothing is stored.
         let stat = StatEntry::from_meta(&meta, String::new());

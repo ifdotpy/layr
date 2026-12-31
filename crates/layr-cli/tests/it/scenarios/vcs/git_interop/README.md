@@ -17,6 +17,7 @@
 | `dot_git_index` | `e2e_native_line_and_run_expose_dot_git_and_index` | e2e native line and run expose dot git and index |
 | `dot_git_index` | `managed_cache_symlinks_excluded_and_snap_lists_files` | Managed cache symlinks stay hidden via `.git/info/exclude` and `layr snap` lists captured files. |
 | `from_git_import` | `from_git_bulk_import_writes_one_pack_matching_source_tree_and_files` | `layr new --from-git` copies a whole history (deltified pack, loose objects and an alternate) |
+| `from_git_import` | `from_git_sha256_import_snap_private_zero_leak_push_and_clone` | SHA-256 Git repos (`extensions.objectFormat = sha256`) work across packed import, snap, private overlay zero-leak push, clone, and GC |
 | `migrate_git` | `retired_per_line_git_layout_fails_closed_with_migration_guidance` | retired per line git layout fails closed with migration guidance |
 | `push_and_config` | `e2e_commit_author_config_and_git_branch_push` | e2e commit author config and git branch push |
 | `push_and_config` | `e2e_line_git_config_shows_project_remotes_and_git_origin` | e2e line git config shows project remotes and git origin |

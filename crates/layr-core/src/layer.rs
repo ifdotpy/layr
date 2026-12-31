@@ -428,7 +428,7 @@ impl Repo {
             if kind != GitObjKind::Tree {
                 bail!("expected git tree at {}, got {kind:?}", cur_tree.to_hex());
             }
-            let Some((oid, mode)) = layr_objects::find_git_tree_entry(&raw, &comp)? else {
+            let Some((oid, mode)) = layr_objects::find_git_tree_entry_with(cur_tree.algo(), &raw, &comp)? else {
                 return Ok(if !followed_link {
                     CommittedToml::Absent
                 } else {
@@ -1585,7 +1585,7 @@ mod tests {
             let mut raw = Vec::new();
             for (name, mode, oid) in entries {
                 raw.extend_from_slice(format!("{mode:o} {name}\0").as_bytes());
-                raw.extend_from_slice(&oid.0);
+                raw.extend_from_slice(oid.as_bytes());
             }
             repo.pool.put_git_object(GitObjKind::Tree, &raw).unwrap()
         };

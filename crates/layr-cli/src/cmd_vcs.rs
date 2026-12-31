@@ -2039,8 +2039,8 @@ fn close_line_checked_at_tip(
 }
 
 fn validate_expect_tip(exp: &str) -> Result<&str> {
-    if exp.len() != 40 || !exp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        bail!("invalid --expect-tip '{exp}': expected a full 40-character lowercase hex commit OID");
+    if !(exp.len() == 40 || exp.len() == 64) || !exp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        bail!("invalid --expect-tip '{exp}': expected a full 40- or 64-character lowercase hex commit OID");
     }
     Ok(exp)
 }

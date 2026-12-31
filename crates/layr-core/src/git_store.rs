@@ -2,7 +2,7 @@
 //! The workspace is never authoritative for the location of writable Git metadata.
 use crate::{LineRecord, Repo, git};
 use anyhow::{Context, Result, bail};
-use layr_objects::GitOid;
+use layr_objects::{GitHashAlgo, GitOid};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
@@ -171,19 +171,25 @@ impl Repo {
     }
 
     pub(crate) fn init_git_store_at(&self, dir: &Path) -> Result<()> {
+        let algo = self.git_hash_algo();
         for p in ["objects/info", "refs/heads", "refs/tags", "logs/refs", "worktrees", "info"] {
             fs::create_dir_all(dir.join(p))?;
         }
         fs::write(dir.join("HEAD"), "ref: refs/heads/main\n")?;
+        let ext_fmt = match algo {
+            GitHashAlgo::Sha1 => "",
+            GitHashAlgo::Sha256 => "\tobjectFormat = sha256\n",
+        };
         fs::write(
             dir.join("config"),
-            "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tcheckStat = minimal\n\tsplitIndex = true\n\tlogAllRefUpdates = true\n[extensions]\n\tworktreeConfig = true\n",
+            format!(
+                "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tcheckStat = minimal\n\tsplitIndex = true\n\tlogAllRefUpdates = true\n[extensions]\n\tworktreeConfig = true\n{ext_fmt}"
+            ),
         )?;
         fs::write(dir.join("config.worktree"), "[core]\n\tbare = true\n")?;
-        git::write_alternates_atomic(
-            &dir.join("objects/info/alternates"),
-            &format!("{}\n", self.pool.git_objects_dir().display()),
-        )
+        let obj_dir = self.pool.git_objects_dir_for(algo);
+        fs::create_dir_all(&obj_dir)?;
+        git::write_alternates_atomic(&dir.join("objects/info/alternates"), &format!("{}\n", obj_dir.display()))
     }
 
     pub fn line_git_dir(&self, line: &LineRecord) -> PathBuf {
@@ -659,7 +665,7 @@ pub(crate) fn parse_worktree_head(raw: &str) -> Result<Option<&str>> {
         git::validate_strict_git_ref_name(name)?;
         return Ok(Some(name));
     }
-    if value.len() != 40 || GitOid::from_hex(value)? == GitOid::ZERO {
+    if !(value.len() == 40 || value.len() == 64) || GitOid::from_hex(value)?.is_zero() {
         bail!("invalid worktree HEAD");
     }
     Ok(None)

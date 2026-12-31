@@ -9,7 +9,7 @@
 
 use crate::chunk_cache::{ChunkCache, ChunkCacheKey, DEFAULT_CHUNK_CACHE_BYTES};
 use crate::types::{VfsError, VfsResult};
-use layr_objects::{EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, TreeEntry, decode_git_tree};
+use layr_objects::{EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, TreeEntry, decode_git_tree_with};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -190,7 +190,7 @@ impl TreeCache {
     }
 
     fn decode_git_tree_from_pool(pool: &ObjectPool, oid: &GitOid) -> VfsResult<Tree> {
-        let git_entries = decode_git_tree(&git_object_of_kind(pool, oid, GitObjKind::Tree)?)?;
+        let git_entries = decode_git_tree_with(oid.algo(), &git_object_of_kind(pool, oid, GitObjKind::Tree)?)?;
         let mut entries = BTreeMap::new();
         for ge in git_entries {
             let (entry_kind, mode) = match ge.mode {

@@ -14,7 +14,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use layr_objects::{
     GitObjKind, GitOid, GitTreeEntry, ObjectPool, encode_git_tree,
     fsutil::{lstat_opt, opt_io},
-    git_hash,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -64,7 +63,7 @@ impl GitTreeLeaf {
         } else {
             fs::read(root.join(path))?
         };
-        if git_hash(GitObjKind::Blob, &disk) != self.oid {
+        if layr_objects::git_hash_with(self.oid.algo(), GitObjKind::Blob, &disk) != self.oid {
             bail!("input_changed: {path}");
         }
         Ok(disk.into())
@@ -306,7 +305,7 @@ impl Repo {
                 bail!("expected git tree at {oid}, got {kind:?}");
             }
             let base_len = prefix.len();
-            for entry in layr_objects::git_tree_entries(&raw) {
+            for entry in layr_objects::git_tree_entries_with(oid.algo(), &raw) {
                 let (name, oid, mode) = entry?;
                 let name = std::str::from_utf8(name).context("non-UTF-8 Git tree entry name")?;
                 if base_len != 0 {
@@ -346,6 +345,7 @@ impl Repo {
         }
         fn apply(
             pool: &ObjectPool,
+            algo: layr_objects::GitHashAlgo,
             base: Option<GitOid>,
             patch: &Patch<'_>,
             prefix: &str,
@@ -357,7 +357,7 @@ impl Repo {
                 if kind != GitObjKind::Tree {
                     bail!("expected git tree at {oid}, got {kind:?}");
                 }
-                for e in layr_objects::git_tree_entries(&raw) {
+                for e in layr_objects::git_tree_entries_with(oid.algo(), &raw) {
                     let (name, id, mode) = e?;
                     let norm = if (mode & 0o170000) == 0o040000 { 0o040000 } else { GitTreeLeaf::from_git_mode(mode, id).mode };
                     entries.insert(std::str::from_utf8(name)?.to_owned(), (norm, id));
@@ -374,7 +374,7 @@ impl Repo {
                     Some(_) => bail!("file/directory path conflict at '{prefix}{name}'"),
                     None => None,
                 };
-                match apply(pool, sub_base, sub, &format!("{prefix}{name}/"), false)? {
+                match apply(pool, algo, sub_base, sub, &format!("{prefix}{name}/"), false)? {
                     Some(sub_oid) => {
                         entries.insert(name.to_owned(), (0o040000, sub_oid));
                     }
@@ -399,8 +399,9 @@ impl Repo {
             }
             let list: Vec<GitTreeEntry> =
                 entries.into_iter().map(|(name, (mode, oid))| GitTreeEntry { mode, name, oid }).collect();
-            Ok(Some(pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&list))?))
+            Ok(Some(pool.put_git_object_with(algo, GitObjKind::Tree, &encode_git_tree(&list))?))
         }
+        let algo = base_tree.map_or_else(|| self.git_hash_algo(), |id| id.algo());
         let (mut root, mut any) = (Patch::default(), false);
         for (path, leaf) in changes {
             let mut parts = path.split('/').filter(|s| !s.is_empty());
@@ -417,7 +418,7 @@ impl Repo {
         if !any && let Some(base) = base_tree {
             return Ok(base);
         }
-        Ok(apply(&self.pool, base_tree, &root, "", true)?.expect("root tree always created"))
+        Ok(apply(&self.pool, algo, base_tree, &root, "", true)?.expect("root tree always created"))
     }
 
     pub(crate) fn write_git_tree_from_entries<'a>(
@@ -510,7 +511,7 @@ impl Repo {
                             } else if res.auto_resolved {
                                 auto_resolved.push(p.clone());
                             }
-                            self.pool.put_git_object(GitObjKind::Blob, &res.content)?
+                            self.pool.put_git_object_with(self.git_hash_algo(), GitObjKind::Blob, &res.content)?
                         };
                         out.insert(p.clone(), GitTreeLeaf { mode, oid: new_oid });
                     }
@@ -535,7 +536,10 @@ impl Repo {
                         hunks.extend(extract_conflict_hunks(p, &res.content));
                         out.insert(
                             p.clone(),
-                            GitTreeLeaf { mode: keep.mode, oid: self.pool.put_git_object(GitObjKind::Blob, &res.content)? },
+                            GitTreeLeaf {
+                                mode: keep.mode,
+                                oid: self.pool.put_git_object_with(self.git_hash_algo(), GitObjKind::Blob, &res.content)?,
+                            },
                         );
                     }
                 }
@@ -749,7 +753,11 @@ impl Repo {
     fn entry_matches_leaf(dst: &Path, meta: &fs::Metadata, expected: &GitTreeLeaf) -> Result<bool> {
         if expected.is_symlink() {
             return Ok(meta.is_symlink()
-                && git_hash(GitObjKind::Blob, fs::read_link(dst)?.as_os_str().as_encoded_bytes()) == expected.oid);
+                && layr_objects::git_hash_with(
+                    expected.oid.algo(),
+                    GitObjKind::Blob,
+                    fs::read_link(dst)?.as_os_str().as_encoded_bytes(),
+                ) == expected.oid);
         }
         if expected.is_gitlink() || !meta.is_file() {
             return Ok(false);
@@ -1128,7 +1136,8 @@ impl Repo {
         let hashed: Vec<(String, (u32, GitOid), Option<StatEntry>)> = pending
             .par_iter()
             .map(|(rel, cacheable, path, meta)| {
-                let (mode, oid, _, update) = Self::stat_hash_file(path, meta, rel, &stat_map, fence, false)?;
+                let (mode, oid, _, update) =
+                    Self::stat_hash_file_with(self.git_hash_algo(), path, meta, rel, &stat_map, fence, false)?;
                 Ok((rel.clone(), (mode, oid), update.filter(|_| *cacheable)))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1248,7 +1257,8 @@ impl Repo {
                 files.insert(rel, (leaf.clone(), None));
                 return Ok(());
             }
-            let (mode, oid, bytes, update) = Self::stat_hash_file(path, meta, &rel, &stat_map, fence, keep_bytes)?;
+            let (mode, oid, bytes, update) =
+                Self::stat_hash_file_with(self.git_hash_algo(), path, meta, &rel, &stat_map, fence, keep_bytes)?;
             if let Some(u) = update {
                 stat_updates.push((rel.clone(), u));
             }
@@ -1473,7 +1483,7 @@ mod tests {
             [(&b"40755 dir\0"[..], sub_tree), (&b"40000 empty\0"[..], empty_tree), (&b"100775 run.sh\0"[..], blob_a)]
         {
             raw.extend_from_slice(hdr);
-            raw.extend_from_slice(&oid.0);
+            raw.extend_from_slice(oid.as_bytes());
         }
         let base_tree = repo.pool.put_git_object(GitObjKind::Tree, &raw).unwrap();
         let leaf = GitTreeLeaf::from_git_mode(0o100644, blob_b);

@@ -33,10 +33,12 @@ const KEEP: usize = 64;
 const MAGIC: &[u8; 8] = b"LAYRFT01";
 
 fn decode(tree: &GitOid, bytes: &[u8]) -> Option<BTreeMap<String, GitTreeLeaf>> {
-    let body_len = bytes.len().checked_sub(8 + 20 + 32)?;
-    let (head, rest) = bytes.split_at(28);
+    let oid_len = tree.byte_len();
+    let head_len = 8 + oid_len;
+    let body_len = bytes.len().checked_sub(head_len + 32)?;
+    let (head, rest) = bytes.split_at(head_len);
     let (body, sum) = rest.split_at(body_len);
-    if &head[..8] != MAGIC || head[8..] != tree.0 || blake3::hash(body).as_bytes() != sum {
+    if &head[..8] != MAGIC || &head[8..] != tree.as_bytes() || blake3::hash(body).as_bytes() != sum {
         return None;
     }
     let mut out = BTreeMap::new();
@@ -44,10 +46,10 @@ fn decode(tree: &GitOid, bytes: &[u8]) -> Option<BTreeMap<String, GitTreeLeaf>> 
     while !cur.is_empty() {
         let len = u32::from_le_bytes(cur.get(..4)?.try_into().ok()?) as usize;
         let (path_end, mode_end) = (len.checked_add(4)?, len.checked_add(8)?);
-        let end = len.checked_add(28)?;
+        let end = mode_end.checked_add(oid_len)?;
         let path = std::str::from_utf8(cur.get(4..path_end)?).ok()?.to_owned();
         let mode = u32::from_le_bytes(cur.get(path_end..mode_end)?.try_into().ok()?);
-        let oid = GitOid(cur.get(mode_end..end)?.try_into().ok()?);
+        let oid = GitOid::from_slice(cur.get(mode_end..end)?).ok()?;
         out.insert(path, GitTreeLeaf::from_git_mode(mode, oid));
         cur = &cur[end..];
     }
@@ -60,11 +62,11 @@ fn store(path: &Path, tree: &GitOid, entries: &BTreeMap<String, GitTreeLeaf>) ->
         body.extend_from_slice(&u32::try_from(p.len())?.to_le_bytes());
         body.extend_from_slice(p.as_bytes());
         body.extend_from_slice(&leaf.mode.to_le_bytes());
-        body.extend_from_slice(&leaf.oid.0);
+        body.extend_from_slice(leaf.oid.as_bytes());
     }
-    let mut file = Vec::with_capacity(body.len() + 60);
+    let mut file = Vec::with_capacity(body.len() + 8 + tree.byte_len() + 32);
     file.extend_from_slice(MAGIC);
-    file.extend_from_slice(&tree.0);
+    file.extend_from_slice(tree.as_bytes());
     file.extend_from_slice(&body);
     file.extend_from_slice(blake3::hash(&body).as_bytes());
     let dir = path.parent().context("flat tree cache path has no parent")?;
@@ -97,7 +99,7 @@ mod tests {
             .map(|i| {
                 (
                     format!("dir{}/file-{i}", i % 7),
-                    GitTreeLeaf::from_git_mode(if i % 5 == 0 { 0o100755 } else { 0o100644 }, GitOid([i as u8; 20])),
+                    GitTreeLeaf::from_git_mode(if i % 5 == 0 { 0o100755 } else { 0o100644 }, GitOid::Sha1([i as u8; 20])),
                 )
             })
             .collect()
@@ -117,11 +119,11 @@ mod tests {
     #[test]
     fn a_large_tree_is_read_once_and_then_served_from_its_copy() {
         let dir = scratch();
-        let (oid, want) = (GitOid([1; 20]), tree(MIN_ENTRIES));
+        let (oid, want) = (GitOid::Sha1([1; 20]), tree(MIN_ENTRIES));
         assert_eq!(read_count(&dir, &oid, &want), 1);
         assert_eq!(read_count(&dir, &oid, &want), 0);
         // A small tree is cheap to read: no copy.
-        let (small, few) = (GitOid([2; 20]), tree(MIN_ENTRIES - 1));
+        let (small, few) = (GitOid::Sha1([2; 20]), tree(MIN_ENTRIES - 1));
         assert_eq!(read_count(&dir, &small, &few), 1);
         assert!(!dir.join(DIR).join(small.to_string()).exists());
         let _ = fs::remove_dir_all(&dir);
@@ -130,14 +132,14 @@ mod tests {
     #[test]
     fn a_damaged_or_foreign_copy_is_never_served() {
         let dir = scratch();
-        let (oid, want) = (GitOid([3; 20]), tree(MIN_ENTRIES));
+        let (oid, want) = (GitOid::Sha1([3; 20]), tree(MIN_ENTRIES));
         assert_eq!(read_count(&dir, &oid, &want), 1);
         let path = dir.join(DIR).join(oid.to_string());
         let good = fs::read(&path).unwrap();
         // One flipped byte in the entries, a truncated file, and another tree's copy under this name.
         let mut flipped = good.clone();
         flipped[40] ^= 1;
-        let other = GitOid([4; 20]);
+        let other = GitOid::Sha1([4; 20]);
         assert_eq!(read_count(&dir, &other, &tree(MIN_ENTRIES + 1)), 1);
         let foreign = fs::read(dir.join(DIR).join(other.to_string())).unwrap();
         for bad in [flipped, good[..good.len() - 1].to_vec(), good[..10].to_vec(), foreign] {
@@ -152,7 +154,7 @@ mod tests {
         let dir = scratch();
         let want = tree(MIN_ENTRIES);
         for i in 0..KEEP + 3 {
-            read_count(&dir, &GitOid([i as u8 + 10; 20]), &want);
+            read_count(&dir, &GitOid::Sha1([i as u8 + 10; 20]), &want);
         }
         assert_eq!(fs::read_dir(dir.join(DIR)).unwrap().count(), KEEP);
         let _ = fs::remove_dir_all(&dir);

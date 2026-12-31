@@ -170,7 +170,7 @@ impl<'r> RunDelta<'r> {
                 bail!("invalid partial edit for '{path}'");
             }
             let entry = edits.get_mut(path).and_then(Option::as_mut).context("missing edit target")?;
-            entry.oid = self.repo.pool.put_git_object(layr_objects::GitObjKind::Blob, bytes)?;
+            entry.oid = self.repo.pool.put_git_object_with(self.repo.git_hash_algo(), layr_objects::GitObjKind::Blob, bytes)?;
         }
         let id = if edits.is_empty() {
             self.base.tree_id.clone()

@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 use layr_objects::{
     EntryKind, GcReport, GcSweepPlan, GitObjKind, GitOid, ObjectId, ObjectPool, Tree,
     fsutil::{lstat_opt, opt_io},
-    git_codec::git_tree_entries,
+    git_codec::git_tree_entries_with,
 };
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1334,7 +1334,7 @@ fn native_git_roots_already_marked(
                 let (Some(old_s), Some(new_s)) = (toks.next(), toks.next()) else {
                     return false;
                 };
-                [old_s, new_s].into_iter().all(|s| visited(s) || GitOid::from_hex(s).is_ok_and(|o| o == GitOid::ZERO))
+                [old_s, new_s].into_iter().all(|s| visited(s) || GitOid::from_hex(s).is_ok_and(|o| o.is_zero()))
             })
         })
     };
@@ -1560,7 +1560,7 @@ fn collect_git_tree_oids_parallel(
                     return (false, Vec::new(), Vec::new());
                 };
                 let (mut subdirs, mut blobs) = (Vec::new(), Vec::new());
-                for entry in git_tree_entries(&raw) {
+                for entry in git_tree_entries_with(oid.algo(), &raw) {
                     let Ok((_, id, mode)) = entry else {
                         return (false, subdirs, blobs);
                     };
@@ -1729,12 +1729,12 @@ fn gc_preserves_noncanonical_dir_mode_and_duplicate_tree_commit() {
     // Subtree with regular file
     let mut sub_raw = Vec::new();
     sub_raw.extend_from_slice(b"100644 x\0");
-    sub_raw.extend_from_slice(&blob.0);
+    sub_raw.extend_from_slice(blob.as_bytes());
     let sub_tree = pool.put_git_object(GitObjKind::Tree, &sub_raw).unwrap();
     // Root tree with noncanonical directory mode `40755`
     let mut root_raw = Vec::new();
     root_raw.extend_from_slice(b"40755 dir\0");
-    root_raw.extend_from_slice(&sub_tree.0);
+    root_raw.extend_from_slice(sub_tree.as_bytes());
     let root_tree = pool.put_git_object(GitObjKind::Tree, &root_raw).unwrap();
     let mut live = HashSet::new();
     // Pre-insert `sub_tree` in `live` as if previously encountered as a leaf — separate visited_trees must still walk it!
@@ -1746,7 +1746,7 @@ fn gc_preserves_noncanonical_dir_mode_and_duplicate_tree_commit() {
     let mut empty_live = HashSet::new();
     assert!(collect_git_tree_oids_parallel(&pool, false, &HashSet::new(), &mut empty_live, &mut HashSet::new()));
     assert!(empty_live.is_empty());
-    let missing_tree = GitOid([0xEE; 20]);
+    let missing_tree = GitOid::Sha1([0xEE; 20]);
     assert!(!collect_git_tree_oids_parallel(&pool, false, &HashSet::from([missing_tree]), &mut empty_live, &mut HashSet::new()));
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1995,7 +1995,7 @@ fn gc_keeps_import_pack_whose_index_entry_for_a_live_object_is_damaged() {
     let mut bytes = fs::read(&idx).unwrap();
     let header = 8 + 256 * 4;
     let count = u32::from_be_bytes(bytes[header - 4..header].try_into().unwrap()) as usize;
-    let at = (0..count).map(|i| header + i * 20).find(|&at| bytes[at..at + 20] == blob.0).unwrap();
+    let at = (0..count).map(|i| header + i * 20).find(|&at| &bytes[at..at + 20] == blob.as_bytes()).unwrap();
     bytes[at + 19] ^= 0x01;
     fs::write(&idx, &bytes).unwrap();
     let rep = Repo::gc_all_projects(&home, Duration::ZERO).unwrap();
@@ -2257,7 +2257,7 @@ fn gc_root_matrix_and_fail_closed_invariants() {
     let only_db_blob = repo.pool.put_git_object(GitObjKind::Blob, b"db-ref-only-blob").unwrap();
     let mut db_tree_raw = Vec::new();
     db_tree_raw.extend_from_slice(b"100644 only.txt\0");
-    db_tree_raw.extend_from_slice(&only_db_blob.0);
+    db_tree_raw.extend_from_slice(only_db_blob.as_bytes());
     let only_db_tree = repo.pool.put_git_object(GitObjKind::Tree, &db_tree_raw).unwrap();
     let only_db_commit = repo
         .pool
@@ -2339,7 +2339,7 @@ fn gc_root_matrix_and_fail_closed_invariants() {
     let chg_blob = repo.pool.put_git_object(GitObjKind::Blob, b"chg-live-blob").unwrap();
     let mut chg_tree_raw = Vec::new();
     chg_tree_raw.extend_from_slice(b"100644 c.txt\0");
-    chg_tree_raw.extend_from_slice(&chg_blob.0);
+    chg_tree_raw.extend_from_slice(chg_blob.as_bytes());
     let chg_tree = repo.pool.put_git_object(GitObjKind::Tree, &chg_tree_raw).unwrap();
     let chg_commit = repo
         .pool

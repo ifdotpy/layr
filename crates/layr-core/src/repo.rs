@@ -336,6 +336,21 @@ pub struct Repo {
     pub pool: ObjectPool,
     pub db: ProjectDb,
     pub global_cfg: GlobalConfig,
+    git_hash_algo: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+fn encode_git_algo(algo: layr_objects::GitHashAlgo) -> u8 {
+    match algo {
+        layr_objects::GitHashAlgo::Sha1 => 0,
+        layr_objects::GitHashAlgo::Sha256 => 1,
+    }
+}
+
+fn decode_git_algo(v: u8) -> layr_objects::GitHashAlgo {
+    match v {
+        1 => layr_objects::GitHashAlgo::Sha256,
+        _ => layr_objects::GitHashAlgo::Sha1,
+    }
 }
 
 // Test hook: runs inside `collect_referenced_cache_scopes` after the workspaces are listed and
@@ -442,7 +457,17 @@ impl Repo {
                 params![global_cfg.peer.id, global_cfg.peer.name, global_cfg.peer.sign_public_b64, global_cfg.peer.box_public_b64, serde_json::to_string(&["read", "write", "admin", "run"])?, now])?;
             Ok(())
         })?;
-        let repo = Self { home, project: project.to_string(), project_dir, pool, db, global_cfg };
+        let repo = Self {
+            home,
+            project: project.to_string(),
+            project_dir,
+            pool,
+            db,
+            global_cfg,
+            git_hash_algo: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(encode_git_algo(
+                layr_objects::GitHashAlgo::Sha1,
+            ))),
+        };
         repo.init_common_git()?;
         repo.ensure_main_line()?;
         Ok(repo)
@@ -521,9 +546,65 @@ impl Repo {
         let pool = ObjectPool::open(home.join("objects"))?;
         let db = ProjectDb::open_existing(&db_path)?;
         Self::ensure_project_not_cloning(&project_dir, &project)?;
-        let repo = Self { home: home.to_path_buf(), project, project_dir, pool, db, global_cfg };
+        let algo = git::detect_git_hash_algo_from_config(&project_dir.join("common.git"));
+        let repo = Self {
+            home: home.to_path_buf(),
+            project,
+            project_dir,
+            pool,
+            db,
+            global_cfg,
+            git_hash_algo: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(encode_git_algo(algo))),
+        };
         repo.require_common_git()?;
         Ok(repo)
+    }
+
+    pub fn git_hash_algo(&self) -> layr_objects::GitHashAlgo {
+        decode_git_algo(self.git_hash_algo.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    pub fn git_objects_dir(&self) -> PathBuf {
+        self.pool.git_objects_dir_for(self.git_hash_algo())
+    }
+
+    /// Configure the project's canonical Git hash algorithm (`sha1` or `sha256`).
+    /// Allowed when the project already uses `algo`, or when no Git commits exist yet.
+    pub fn configure_git_hash_algo(&self, algo: layr_objects::GitHashAlgo) -> Result<()> {
+        let current = self.git_hash_algo();
+        if current == algo {
+            let obj_dir = self.pool.git_objects_dir_for(algo);
+            if !obj_dir.is_dir() {
+                fs::create_dir_all(&obj_dir)?;
+            }
+            return Ok(());
+        }
+        let has_main_commits: bool =
+            self.db.query_opt("SELECT 1 FROM commits WHERE layer = ?1 LIMIT 1", params![MAIN_LAYER], |_| Ok(()))?.is_some();
+        if has_main_commits {
+            bail!("cannot switch project '{}' from Git {current} to {algo}: repository already has Git commits", self.project);
+        }
+        let common = self.common_git();
+        let cfg_path = common.join("config");
+        let raw = fs::read_to_string(&cfg_path).with_context(|| format!("read {}", cfg_path.display()))?;
+        let updated = match algo {
+            layr_objects::GitHashAlgo::Sha256 => {
+                if raw.contains("objectFormat") {
+                    raw
+                } else if raw.contains("[extensions]") {
+                    raw.replacen("[extensions]\n", "[extensions]\n\tobjectFormat = sha256\n", 1)
+                } else {
+                    format!("{raw}{}[extensions]\n\tobjectFormat = sha256\n", if raw.ends_with('\n') { "" } else { "\n" })
+                }
+            }
+            layr_objects::GitHashAlgo::Sha1 => raw,
+        };
+        layr_objects::fsutil::write_file_atomic(&cfg_path, updated.as_bytes(), "git-config", None, false)?;
+        let obj_dir = self.pool.git_objects_dir_for(algo);
+        fs::create_dir_all(&obj_dir)?;
+        git::write_alternates_atomic(&common.join("objects/info/alternates"), &format!("{}\n", obj_dir.display()))?;
+        self.git_hash_algo.store(encode_git_algo(algo), std::sync::atomic::Ordering::Release);
+        Ok(())
     }
 
     pub fn list_projects(home: impl AsRef<Path>) -> Result<Vec<String>> {
@@ -927,7 +1008,7 @@ impl Repo {
     pub fn write_git_tree_from_flat(&self, files: &BTreeMap<String, FlatFile>) -> Result<GitOid> {
         let mut entries = BTreeMap::new();
         for (path, file) in files {
-            let oid = self.pool.put_git_object(GitObjKind::Blob, &file.bytes)?;
+            let oid = self.pool.put_git_object_with(self.git_hash_algo(), GitObjKind::Blob, &file.bytes)?;
             let mode = if file.symlink { 0o120000 } else { file.mode & 0o777 };
             entries.insert(path.clone(), GitTreeLeaf::from_git_mode(mode, oid));
         }
@@ -1167,7 +1248,7 @@ impl Repo {
             message: git_message.clone(),
             change_id: Some(cid.clone()),
         });
-        let oid = self.pool.put_git_object(GitObjKind::Commit, &raw_git)?;
+        let oid = self.pool.put_git_object_with(tree_oid.algo(), GitObjKind::Commit, &raw_git)?;
         let rec = CommitRecord {
             oid: oid.to_hex(),
             layer: layer_name.to_string(),
@@ -2899,7 +2980,11 @@ impl Repo {
             } else {
                 let (leaf, bytes) = &scan.git[layer][path];
                 if !leaf.is_gitlink() {
-                    self.pool.put_git_object(GitObjKind::Blob, &leaf.disk_bytes(root, path, bytes)?)?;
+                    self.pool.put_git_object_with(
+                        self.git_hash_algo(),
+                        GitObjKind::Blob,
+                        &leaf.disk_bytes(root, path, bytes)?,
+                    )?;
                 }
                 delta.push((path.as_str(), Some(leaf)));
             }
@@ -5718,6 +5803,9 @@ impl Repo {
         };
         let fetch = || {
             let (tip, import) = git_fetch_public_with_have(&self.pool, remote_url, &remote_ref, &known_tips)?;
+            if layer_name == MAIN_LAYER {
+                self.configure_git_hash_algo(tip.algo())?;
+            }
             let indexed = self.index_git_history_scanned(layer_name, &[tip], true, &import.clean_blobs)?;
             Ok((tip, (tip, import.imported.len(), indexed), import.pin))
         };
@@ -5839,6 +5927,7 @@ impl Repo {
 
     fn import_git_dir_into_main(&self, git_dir: &Path, ref_name: &str, reserved: bool) -> Result<GitOid> {
         let tip = GitOid::from_hex(&Self::run_git_stdout("--git-dir", git_dir, &["rev-parse", ref_name])?)?;
+        self.configure_git_hash_algo(tip.algo())?;
         let import = import_git_dir_objects(git_dir, &self.pool, &tip)?;
         self.index_git_history_scanned("main", &[tip], true, &import.clean_blobs)?;
         self.set_ref_db("main", MAIN_REF, &tip.to_hex(), false)?;
@@ -6241,7 +6330,7 @@ fn git_history_repairs_legacy_index_and_preserves_original_oid() -> Result<()> {
 
     // A name outside UTF-8 in a deleted file must not block importing the current tree.
     let mut raw_tree = b"100644 weird\xff\0".to_vec();
-    raw_tree.extend_from_slice(&repo.pool.put_git_object(GitObjKind::Blob, b"old")?.0);
+    raw_tree.extend_from_slice(repo.pool.put_git_object(GitObjKind::Blob, b"old")?.as_bytes());
     let historical = repo.pool.put_git_object(GitObjKind::Tree, &raw_tree)?;
     let id = repo.pool.put_git_object(
         GitObjKind::Commit,
