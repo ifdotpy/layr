@@ -400,9 +400,12 @@ fn run_impl(
     let rev_trimmed = spec.rev.trim();
     let is_head_rev = matches!(rev_trimmed, "@" | "HEAD" | "head");
     let line_name = if is_head_rev { spec.line_context.as_deref().unwrap_or("main") } else { rev_trimmed };
-    let resolved_line = repo.get_line(line_name)?;
-    if let Some(ref line) = resolved_line {
-        let branch = line.attached_ref.clone().unwrap_or_else(|| format!("refs/heads/{line_name}"));
+    let mut tracks_line = spec.work;
+    if (is_head_rev || layr_core::history::split_parent_suffix(rev_trimmed).is_none())
+        && let Some(line) = repo.get_line(line_name)?
+        && line.layer_heads.get("main").map(String::as_str) == Some(commit_oid.as_str())
+    {
+        let branch = line.attached_ref.unwrap_or_else(|| format!("refs/heads/{line_name}"));
         if let Some(tip) = repo.get_ref("main", &branch)?
             && tip.target_oid != commit_oid
             && repo.is_ancestor(&commit_oid, &tip.target_oid)?
@@ -412,9 +415,12 @@ fn run_impl(
                 format!("line '{line_name}' is behind {branch}; pass {branch} to run the newer commit"),
             );
         }
-    }
-    if !spec.work {
-        spec.line_context = resolved_line.filter(|_| !is_head_rev || spec.line_context.is_some()).map(|l| l.name);
+        if !is_head_rev {
+            spec.line_context = Some(line.name);
+            tracks_line = true;
+        } else if spec.line_context.is_some() {
+            tracks_line = true;
+        }
     }
 
     if spec.preview.is_some() {
@@ -471,9 +477,10 @@ fn run_impl(
         return run_on_remote_peer(repo, &commit_oid, remote_name, &spec);
     }
 
-    run_local(repo, &commit_oid, &spec, declared_check.as_ref(), explicit_cmd_override, host, on_failure, gate)
+    run_local(repo, &commit_oid, &spec, declared_check.as_ref(), explicit_cmd_override, host, on_failure, gate, tracks_line)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_local(
     repo: &Repo,
     commit_oid: &str,
@@ -483,6 +490,7 @@ fn run_local(
     host: Option<&dyn RunHost>,
     on_failure: Option<FailureHook<'_>>,
     gate: Option<&mut GateCaches>,
+    tracks_line: bool,
 ) -> Result<RunResult> {
     let publish = !spec.work && spec.preview.is_none();
     let line = spec.line_context.as_deref();
@@ -547,12 +555,14 @@ fn run_local(
         if transient {
             return Ok(result);
         }
-        let freshness =
-            match line.filter(|_| !spec.sandbox.no_private).map(|name| repo.matches_work_tree(name, &tree, &layer_heads)) {
-                Some(Ok(true)) => "current",
-                Some(Ok(false)) => "stale",
-                _ => "unknown",
-            };
+        let freshness = match line
+            .filter(|_| tracks_line && !spec.sandbox.no_private)
+            .map(|name| repo.matches_work_tree(name, &tree, &layer_heads))
+        {
+            Some(Ok(true)) => "current",
+            Some(Ok(false)) => "stale",
+            _ => "unknown",
+        };
         let mode = match (result.skipped_unchanged, spec.lease) {
             (true, _) | (_, LeaseMode::Disabled) => "none",
             (_, LeaseMode::Exclusive) => "exclusive",
@@ -1088,7 +1098,7 @@ pub fn build_remote_run_handler(home: PathBuf) -> RemoteRunHandler {
             env: clean_env,
             ..Default::default()
         };
-        let res = run_local(&repo, &req.commit_oid, &spec, None, false, None, None, None)?;
+        let res = run_local(&repo, &req.commit_oid, &spec, None, false, None, None, None, false)?;
         let check_attachment = match &res.check_attachment_id {
             None => None,
             Some(id) => repo.db.query_opt(
@@ -2005,6 +2015,62 @@ mod tests {
         assert_eq!((r_side.exit_code, r_side.commit_oid.as_str()), (0, c2.as_str()));
         assert_eq!(r_side.run.as_ref().unwrap().freshness, "current");
         assert!(w_side.is_empty(), "{w_side:?}");
+
+        // Parent suffix rev (`side^`) does not track a workspace even if it points to `main`'s commit.
+        let (r_parent, w_parent) = run_with("side^", Some("main"), "one");
+        assert_eq!((r_parent.exit_code, r_parent.commit_oid.as_str()), (0, c1.as_str()));
+        assert_eq!(r_parent.run.as_ref().unwrap().freshness, "unknown");
+        assert!(w_parent.is_empty(), "{w_parent:?}");
+
+        // Dirty `main` does not taint `side`, and dirty `side` reports `stale` even from clean `main`.
+        fs::write(main_dir.join("v.txt"), "dirty-main\n").unwrap();
+        let (r_side_clean, _) = run_with("side", Some("main"), "two");
+        assert_eq!(r_side_clean.run.as_ref().unwrap().freshness, "current");
+        fs::write(PathBuf::from(&side.path).join("v.txt"), "dirty-side\n").unwrap();
+        let (r_side_dirty, _) = run_with("side", Some("main"), "two");
+        assert_eq!(r_side_dirty.run.as_ref().unwrap().freshness, "stale");
+        fs::write(main_dir.join("v.txt"), "one\n").unwrap();
+
+        // Explicit commit OID with declared `tools` still reuses pre-lease when the active line is
+        // clean at that commit, while reporting `freshness == "unknown"`.
+        let side_dir = PathBuf::from(&side.path);
+        fs::write(side_dir.join("v.txt"), "two\n").unwrap();
+        let mut rcfg = layr_core::RepoConfig::default();
+        rcfg.checks.insert(
+            "tooled".into(),
+            layr_core::CheckDecl {
+                command: "true".into(),
+                inputs: vec!["v.txt".into()],
+                tools: Some(vec!["cargo".into()]),
+                ..Default::default()
+            },
+        );
+        rcfg.save(&side_dir).unwrap();
+        let c3 = repo.commit("side", CommitOptions { message: "c3".into(), ..Default::default() }).unwrap()[0].oid.clone();
+        let first = run_workspace(
+            &repo,
+            RunSpec {
+                rev: c3.clone(),
+                line_context: Some("side".into()),
+                check_name: Some("tooled".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!((first.exit_code, first.skipped_unchanged), (0, false));
+        let _lease = MachineLease::acquire(&home, LeaseMode::Exclusive).unwrap();
+        let reused = run_workspace(
+            &repo,
+            RunSpec {
+                rev: c3.clone(),
+                line_context: Some("side".into()),
+                check_name: Some("tooled".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!((reused.exit_code, reused.skipped_unchanged), (0, true));
+        assert_eq!(reused.run.as_ref().unwrap().freshness, "unknown");
 
         let _ = fs::remove_dir_all(&home);
     }

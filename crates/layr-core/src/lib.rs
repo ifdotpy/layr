@@ -32,8 +32,8 @@ pub use conflict::{
 };
 pub use db::ProjectDb;
 pub use git::{
-    GitImport, GitPushOutcome, git_fetch_public, git_fetch_public_with_have, git_ls_remote_oid, git_push_public,
-    git_push_public_with_lease, import_git_dir_objects, import_git_dir_objects_multi, import_git_objects_batch,
+    GitImport, GitPushOutcome, git_fetch_public_with_have, git_ls_remote_oid, git_push_public_with_lease, import_git_dir_objects,
+    import_git_dir_objects_multi, import_git_objects_batch,
 };
 pub use history::{RawFileAtRev, normalize_repo_path, path_to_repo_rel};
 pub use layer::{LayerRouter, MAIN_LAYER, unlock_peer_layers};
@@ -838,7 +838,7 @@ mod tests {
         fs::write(main_dir.join("a.txt"), "base\n").unwrap();
         let base_c = snap_msg(&repo, "main", "base")[0].clone();
         let base_oid = layr_objects::GitOid::from_hex(&base_c.oid).unwrap();
-        git_push_public(&repo.pool, bare.to_str().unwrap(), &base_oid, "refs/heads/main").unwrap();
+        crate::git::git_push_public_outcome(&repo.pool, bare.to_str().unwrap(), &base_oid, "refs/heads/main").unwrap();
 
         // 1. Barrier-synchronized server-side `--force-with-lease` race:
         //    Both threads pass the `ls-remote` pre-check seeing `base_oid`, synchronize on a
@@ -1040,7 +1040,7 @@ mod tests {
         //    Two threads both pass pre-check seeing `base_oid`, synchronize on a Barrier, and
         //    push the EXACT SAME candidate `c1` with `--expect base_oid`. Exactly ONE succeeds;
         //    the other fails with "already installed concurrently" (or lease rejected).
-        git_push_public(&repo.pool, bare.to_str().unwrap(), &base_oid, "refs/heads/main").unwrap();
+        crate::git::git_push_public_outcome(&repo.pool, bare.to_str().unwrap(), &base_oid, "refs/heads/main").unwrap();
         let feat = repo.line_new("feat", Some(&base_c.oid), None).unwrap();
         fs::write(Path::new(&feat.path).join("feat.txt"), "hello\n").unwrap();
         let feat_c = snap_msg(&repo, "feat", "feat")[0].clone();

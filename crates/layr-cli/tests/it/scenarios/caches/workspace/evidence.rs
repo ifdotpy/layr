@@ -729,8 +729,9 @@ impl Project {
 }
 
 /// An install publishes when its manager's record shows it was made from the current lockfile,
-/// whether it was installed by hand or by a saving check. A changed lockfile or manifest selects a
-/// cold install, another declared alias does not, and a linked lockfile is refused.
+/// whether it was installed by hand or by a saving check. A changed lockfile selects a cold
+/// install, editing `package.json` without changing the lockfile stays warm, another declared
+/// alias does not invalidate, and a linked lockfile is refused.
 fn an_install_publishes_while_its_record_matches_the_lockfile(backend: Backend) {
     for manager in ["npm", "pnpm"] {
         let Some(p) = node_project(&format!("node-{manager}"), backend, manager) else { continue };

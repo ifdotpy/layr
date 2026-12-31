@@ -242,12 +242,12 @@ refused. npm's record names versions, not contents, and only what the lockfile
 names: after `npm install --package-lock-only` swaps a package for another of
 the same version or removes one, the record still matches while the old package
 stays installed. Run a real install after any lockfile-only change. A lockfile
-the package manager refuses is a manual edit and is not validated by Layr. Editing
-`package.json` (for example scripts or formatting) without changing the lockfile
-keeps the cache warm; if a lifecycle script (`postinstall`) or install profile
-changes without touching the lockfile, reinstall and save again. As in earlier
-versions, the key does not see lifecycle scripts, `NODE_ENV` or other install
-profiles, or edits inside `node_modules` after the install. In the run that first installs a pnpm workspace whose
+the package manager refuses is a manual edit and is not validated by Layr. Editing `package.json` (for example scripts or formatting) or
+`pnpm-workspace.yaml` layout settings (such as `nodeLinker` or hoisting) without
+changing the lockfile keeps the cache warm; if a lifecycle script (`postinstall`),
+layout setting, or install profile changes without touching the lockfile,
+reinstall and save again. The key likewise does not see `NODE_ENV` or edits
+inside `node_modules` after the install. In the run that first installs a pnpm workspace whose
 packages are separate caches, the package links resolve from Layr's cache
 directory and may not be readable until the next restore.
 EROFS images (`cache save --erofs`) are built for plain outputs and clean
@@ -584,7 +584,10 @@ Work attempts neither certify a commit nor publish its caches. A work run reuses
 the previous one's build directories only where Layr can watch its writes: on a
 native tmpfs workspace each work run starts cold. The JSON
 `run` field identifies the attempt, input tree, layer snapshot and whether
-the source still matches at completion. A checkpoint does not advance HEAD.
+the source still matches at completion (`freshness`). Explicit commit OIDs and
+refs (such as `refs/heads/main`) do not track a live line, so they report
+`freshness: "unknown"` in JSON and omit `workspace=` from the human receipt. A
+checkpoint does not advance HEAD.
 A named check uses the selected revision's configuration with the project
 overrides. A missing definition fails explicitly.
 

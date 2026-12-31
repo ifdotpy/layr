@@ -280,11 +280,10 @@ fn transfer_live_cache(
             bail!("degraded: donor cache has unknown build history");
         }
         if handler.evidence() == Evidence::Install {
-            let alias = decl.adapter.to_ascii_lowercase();
-            verify_live_install_origin(&mut meta, unmarked, || {
-                let s = installed_at(&alias, donor_root, Path::new(&decl.path), &staging)
-                    .context("unverified: the cloned install does not match its lockfile")?;
-                Ok((s.inputs.v3_id, s.inputs.legacy_id))
+            let (alias, rel) = (decl.adapter.to_ascii_lowercase(), Path::new(&decl.path));
+            verify_live_install_origin(&mut meta, unmarked, rel, || {
+                installed_at(&alias, donor_root, rel, &staging)
+                    .context("unverified: the cloned install does not match its lockfile")
             })?;
         }
         if let Some(saved) = &meta.platform {

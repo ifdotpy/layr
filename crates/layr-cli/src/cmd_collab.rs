@@ -131,6 +131,7 @@ pub fn print_run(repo: &Repo, res: &RunResult, state_id: Option<&str>) {
     });
 ||||||| base
     if let Some(info) = &res.run {
+<<<<<<< ours
         eprintln!(
             "[{}] {}={} workspace={}{}",
             info.id,
@@ -143,6 +144,11 @@ pub fn print_run(repo: &Repo, res: &RunResult, state_id: Option<&str>) {
 =======
     if let Some(info) = &res.run {
         let oid = if info.kind == "commit" && !res.commit_oid.is_empty() { &res.commit_oid } else { &info.tree };
+||||||| base
+        let oid = if info.kind == "commit" && !res.commit_oid.is_empty() { &res.commit_oid } else { &info.tree };
+=======
+        let oid = if info.kind == "commit" { &res.commit_oid } else { &info.tree };
+>>>>>>> theirs
         let ws = if info.freshness == "unknown" { String::new() } else { format!(" workspace={}", info.freshness) };
         let skipped = if info.cache_save_skipped { " cache publication skipped" } else { "" };
         eprintln!("[{}] {}={}{ws}{skipped}", info.id, info.kind, short_oid(oid));

@@ -132,70 +132,210 @@ fn manifests_managers_and_ambiguous_lockfiles_decide_the_identity() {
 }
 
 #[test]
-fn v223_cache_upgrades_warm_across_manifest_edits_and_lockless_still_invalidates() {
+fn v223_upgrade_shrinkwrap_removal_path_repoint_and_lockless() {
     let dir = TempDirGuard::new("v223-upgrade");
-    let ws = dir.0.join("ws");
-    let nm = ws.join("node_modules");
-    fs::create_dir_all(nm.join(".pnpm")).unwrap();
-    let lock = b"lockfileVersion: '9.0'\n\nimporters: {}\n";
-    fs::write(ws.join("pnpm-lock.yaml"), lock).unwrap();
-    fs::write(nm.join(".pnpm/lock.yaml"), lock).unwrap();
-    fs::write(ws.join("package.json"), br#"{"name":"app","scripts":{"check":"echo v1"}}"#).unwrap();
+    let repo = Repo::init(dir.0.join("home"), "app").unwrap();
+    let ws = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+    let snap =
+        |msg: &str| repo.commit("main", CommitOptions { message: msg.into(), ..Default::default() }).unwrap()[0].oid.clone();
+    let restore = |line: &layr_core::LineRecord, name: &str, decl: &layr_core::CacheDecl| {
+        let mut batch = crate::store::RestoreBatch::for_workspace(line);
+        CacheManager::restore_for_batch_with_platform(&repo, line, name, decl, None, &[], &mut batch).unwrap()
+    };
+    let publish_raw = |commit: &str, name: &str, src: &Path, plat: &PlatformKey, meta: &CacheOriginMeta| {
+        let _ = fs::remove_file(src.join(crate::CACHE_META_FILE));
+        meta.save(src).unwrap();
+        let (tree_id, bytes) = repo.pool.ingest_dir_as_cache_tree(src).unwrap();
+        let rec = crate::CacheEntryRecord {
+            commit_oid: commit.to_owned(),
+            cache_name: name.to_owned(),
+            os: plat.os.clone(),
+            arch: plat.arch.clone(),
+            toolchain: plat.raw().toolchain,
+            format: layr_core::db::CACHE_FORMAT_TREE.into(),
+            tree_id,
+            baseline_mtime: 1_700_000_000,
+            bytes,
+            created_at: 1_700_000_000,
+            last_used_at: 1_700_000_000,
+        };
+        CacheManager::record_entry(&repo, &rec).unwrap();
+    };
 
-    let (lock_only_id, legacy_id) =
-        super::installed("pnpm", &ws, Path::new("node_modules"), &mut InstallChecks::default()).unwrap();
+    // 1. Existing v2.23.5 pnpm cache (graph_path: None, manifest-inclusive install_identity,
+    //    lockfile-only lockfile_hash) warms across package.json & pnpm-workspace.yaml edits and
+    //    upgrades its sidecar with graph_path + install_identity.
+    let plock = b"lockfileVersion: '9.0'\n\nimporters: {}\n";
+    fs::write(ws.join("pnpm-lock.yaml"), plock).unwrap();
+    fs::write(ws.join("package.json"), br#"{"name":"app","scripts":{"check":"echo v1"}}"#).unwrap();
+    fs::write(ws.join("pnpm-workspace.yaml"), b"packages:\n  - packages/*\n").unwrap();
+    let c1 = snap("pnpm-1");
+    let pnpm_plat = PlatformKey::for_workspace("pnpm", &ws);
+    let pnpm_src = dir.0.join("pnpm-src");
+    fs::create_dir_all(pnpm_src.join(".pnpm")).unwrap();
+    fs::write(pnpm_src.join(".pnpm/lock.yaml"), plock).unwrap();
+    let (lock_only_id, legacy_id) = super::installed_at("pnpm", &ws, Path::new("node_modules"), &pnpm_src)
+        .map(|s| (s.inputs.v3_id, s.inputs.legacy_id))
+        .unwrap();
     assert_eq!(lock_only_id, legacy_id);
 
-    // 1. Existing v2.23.x cache (whose install_identity included package.json, while lockfile_hash
-    //    recorded the lockfile-only hash) warms cleanly even after package.json is edited.
     let v223_meta = CacheOriginMeta {
         version: crate::adapters::ORIGIN_VERSION,
+        source_commit: Some(c1.clone()),
+        obligations: Some(Default::default()),
         origin_root: Some(ws.to_string_lossy().to_string()),
         adapter: "pnpm".into(),
+        platform: Some(pnpm_plat.raw()),
+        graph_path: None,
         install_identity: Some("deadbeef".repeat(8)),
         lockfile_hash: Some(lock_only_id.clone()),
+        baseline_mtime: 1_700_000_000,
         ..Default::default()
     };
-    v223_meta.save(&nm).unwrap();
+    publish_raw(&c1, "node", &pnpm_src, &pnpm_plat, &v223_meta);
     fs::write(ws.join("package.json"), br#"{"name":"app","scripts":{"check":"echo v2"}}"#).unwrap();
-    NodeAdapter("pnpm").relocate(&mk_ctx(&ws, &nm, "node_modules")).unwrap();
+    fs::write(ws.join("pnpm-workspace.yaml"), b"packages:\n  - packages/*\nnodeLinker: hoisted\n").unwrap();
+    snap("pnpm-2-manifest-edit");
+    let decl_node = layr_core::CacheDecl { path: "node_modules".into(), adapter: "pnpm".into(), history: None, limit_gb: None };
+    let rep = restore(&repo.get_line("main").unwrap().unwrap(), "node", &decl_node);
+    assert!(rep.warm_hit && !rep.cold_fallback, "v2.23.5 pnpm cache must warm across manifest edit: {rep:?}");
+    let upgraded = CacheOriginMeta::load(&rep.native_dir).unwrap().unwrap();
+    assert_eq!(upgraded.graph_path.as_deref(), Some(Path::new("node_modules")));
+    assert_eq!(upgraded.install_identity.as_deref(), Some(lock_only_id.as_str()));
+
+    // Live donor adoption of a v2.23.5 self-verified root install also upgrades cleanly.
     let mut donor_meta = v223_meta.clone();
-    crate::store::verify_live_install_origin(&mut donor_meta, false, || Ok((lock_only_id.clone(), legacy_id.clone()))).unwrap();
+    crate::store::verify_live_install_origin(&mut donor_meta, false, Path::new("node_modules"), || {
+        Ok(super::installed_at("pnpm", &ws, Path::new("node_modules"), &pnpm_src).unwrap())
+    })
+    .unwrap();
+    assert_eq!(donor_meta.graph_path.as_deref(), Some(Path::new("node_modules")));
     assert_eq!(donor_meta.install_identity.as_deref(), Some(lock_only_id.as_str()));
 
-    // 2. Changing pnpm-lock.yaml still fails closed for the v2.23.x cache.
-    fs::write(ws.join("pnpm-lock.yaml"), b"lockfileVersion: '9.1'\n\nimporters: {}\n").unwrap();
-    let err = NodeAdapter("pnpm").relocate(&mk_ctx(&ws, &nm, "node_modules")).unwrap_err().to_string();
-    assert!(err.contains("lockfile stale"), "{err}");
+    // Symlinked package.json is ignored when a lockfile exists.
+    #[cfg(unix)]
+    {
+        fs::remove_file(ws.join("package.json")).unwrap();
+        std::os::unix::fs::symlink("pnpm-workspace.yaml", ws.join("package.json")).unwrap();
+        assert_eq!(install_identity("pnpm", &ws, Some(Path::new("node_modules"))).unwrap(), lock_only_id);
+        fs::remove_file(ws.join("package.json")).unwrap();
+        fs::write(ws.join("package.json"), br#"{"name":"app"}"#).unwrap();
+    }
 
-    // 3. npm-shrinkwrap.json never false-hits on a stale v2.23.x meta.
+    // 2. Repointing a monorepo package cache (`packages/a/node_modules` -> `packages/b/node_modules`)
+    //    must fail closed for both v2.23.6 and v2.23.5 rows even when both share one root lockfile.
+    fs::create_dir_all(ws.join("packages/a")).unwrap();
+    fs::create_dir_all(ws.join("packages/b")).unwrap();
+    let c_mono = snap("mono");
+    let pkg_a_src = dir.0.join("pkg-a-src");
+    fs::create_dir_all(pkg_a_src.join("dep")).unwrap();
+    fs::write(pkg_a_src.join("dep/version"), b"A").unwrap();
+    let v2236_a_meta = CacheOriginMeta {
+        install_identity: Some(lock_only_id.clone()),
+        lockfile_hash: Some(lock_only_id.clone()),
+        ..CacheOriginMeta::verified(&c_mono, "pnpm", &pnpm_plat, Path::new("packages/a/node_modules"))
+    };
+    publish_raw(&c_mono, "pkg_deps", &pkg_a_src, &pnpm_plat, &v2236_a_meta);
+    let decl_a =
+        layr_core::CacheDecl { path: "packages/a/node_modules".into(), adapter: "pnpm".into(), history: None, limit_gb: None };
+    let decl_b =
+        layr_core::CacheDecl { path: "packages/b/node_modules".into(), adapter: "pnpm".into(), history: None, limit_gb: None };
+    let line_mono = repo.get_line("main").unwrap().unwrap();
+    assert!(restore(&line_mono, "pkg_deps", &decl_a).warm_hit, "matching graph_path warms");
+    let rep_b = restore(&line_mono, "pkg_deps", &decl_b);
+    assert!(rep_b.cold_fallback && !rep_b.warm_hit, "repointed v2.23.6 cache must go cold: {rep_b:?}");
+    let v2235_a_meta = CacheOriginMeta { graph_path: None, install_identity: Some("deadbeef".repeat(8)), ..v2236_a_meta };
+    publish_raw(&c_mono, "pkg_deps_old", &pkg_a_src, &pnpm_plat, &v2235_a_meta);
+    let rep_b_old = restore(&line_mono, "pkg_deps_old", &decl_b);
+    assert!(rep_b_old.cold_fallback && !rep_b_old.warm_hit, "repointed v2.23.5 cache must go cold: {rep_b_old:?}");
+
+    // 3. Deleting `npm-shrinkwrap.json` beside an unchanged `package-lock.json` must fail closed
+    //    for both newly saved v2.23.6 rows and v2.23.5 rows (same-dir and recordless live donor).
+    let _ = fs::remove_dir_all(ws.join("node_modules"));
+    let _ = fs::remove_dir_all(ws.join("packages"));
     fs::remove_file(ws.join("pnpm-lock.yaml")).unwrap();
-    fs::write(ws.join("npm-shrinkwrap.json"), br#"{"packages":{}}"#).unwrap();
-    let sw_meta = CacheOriginMeta {
-        version: crate::adapters::ORIGIN_VERSION,
-        origin_root: Some(ws.to_string_lossy().to_string()),
-        adapter: "npm".into(),
+    fs::remove_file(ws.join("pnpm-workspace.yaml")).unwrap();
+    let npm_lock =
+        |v: &str| format!(r#"{{"lockfileVersion":3,"packages":{{"":{{"name":"app"}},"node_modules/dep":{{"version":"{v}"}}}}}}"#);
+    fs::write(ws.join("npm-shrinkwrap.json"), npm_lock("2.0.0")).unwrap();
+    fs::write(ws.join("package-lock.json"), npm_lock("1.0.0")).unwrap();
+    let c_sw1 = snap("sw-both");
+    let npm_plat = PlatformKey::for_workspace("npm", &ws);
+    let sw_src = dir.0.join("sw-src");
+    fs::create_dir_all(sw_src.join("dep")).unwrap();
+    fs::write(sw_src.join("dep/package.json"), r#"{"name":"dep","version":"2.0.0"}"#).unwrap();
+    fs::write(sw_src.join(".package-lock.json"), npm_lock("2.0.0")).unwrap();
+    let staged_sw = super::installed_at("npm", &ws, Path::new("node_modules"), &sw_src).unwrap();
+    assert_eq!(staged_sw.inputs.v3_id, staged_sw.inputs.legacy_id, "v2.23.6 includes shrinkwrap in both fields");
+    let sw_v2236_meta = CacheOriginMeta {
+        install_identity: Some(staged_sw.inputs.v3_id.clone()),
+        lockfile_hash: Some(staged_sw.inputs.legacy_id.clone()),
+        ..CacheOriginMeta::verified(&c_sw1, "npm", &npm_plat, Path::new("node_modules"))
+    };
+    publish_raw(&c_sw1, "sw_new", &sw_src, &npm_plat, &sw_v2236_meta);
+    // Simulate a v2.23.5 row whose lockfile_hash hashed package-lock.json only (excluding shrinkwrap).
+    let pkg_only_hash = {
+        let mut h = blake3::Hasher::new();
+        let bytes = npm_lock("1.0.0").into_bytes();
+        h.update(b"package-lock.json").update(&[0]).update(&(bytes.len() as u64).to_le_bytes()).update(&bytes);
+        h.finalize().to_hex().to_string()
+    };
+    let sw_v2235_meta = CacheOriginMeta {
+        graph_path: None,
         install_identity: Some("deadbeef".repeat(8)),
-        lockfile_hash: Some(NO_LOCKFILE_SENTINEL.into()),
+        lockfile_hash: Some(pkg_only_hash.clone()),
+        ..sw_v2236_meta
+    };
+    publish_raw(&c_sw1, "sw_old", &sw_src, &npm_plat, &sw_v2235_meta);
+
+    fs::remove_file(ws.join("npm-shrinkwrap.json")).unwrap();
+    snap("sw-removed");
+    let decl_npm = layr_core::CacheDecl { path: "node_modules".into(), adapter: "npm".into(), history: None, limit_gb: None };
+    let line_sw2 = repo.get_line("main").unwrap().unwrap();
+    assert!(restore(&line_sw2, "sw_new", &decl_npm).cold_fallback, "deleting shrinkwrap must fail closed on v2.23.6 row");
+    assert!(restore(&line_sw2, "sw_old", &decl_npm).cold_fallback, "deleting shrinkwrap must fail closed on v2.23.5 row");
+    // Recordless manager (Bun) under a deleted ancestor shrinkwrap must fail live donor adoption too.
+    fs::remove_file(ws.join("package-lock.json")).unwrap();
+    fs::write(ws.join("bun.lock"), b"{}").unwrap();
+    let bun_only_id = install_identity("bun", &ws, Some(Path::new("node_modules"))).unwrap();
+    let mut bun_v2235 = CacheOriginMeta {
+        version: crate::adapters::ORIGIN_VERSION,
+        adapter: "bun".into(),
+        graph_path: None,
+        install_identity: Some("deadbeef".repeat(8)),
+        lockfile_hash: Some(bun_only_id),
         ..Default::default()
     };
-    sw_meta.save(&nm).unwrap();
-    assert!(NodeAdapter("npm").relocate(&mk_ctx(&ws, &nm, "node_modules")).unwrap_err().to_string().contains("lockfile stale"));
+    assert!(
+        crate::store::verify_live_install_origin(&mut bun_v2235, false, Path::new("node_modules"), || {
+            Ok(super::installed_at("bun", &ws, Path::new("node_modules"), &sw_src).unwrap())
+        })
+        .is_err(),
+        "recordless v2.23.5 live donor must not adopt via lockfile_hash fallback"
+    );
 
-    // 4. Lockless project invalidates on package.json edits and never matches lockfile_hash="none".
-    fs::remove_file(ws.join("npm-shrinkwrap.json")).unwrap();
+    // 4. Lockless project invalidates on package.json and pnpm-workspace.yaml edits.
+    fs::remove_file(ws.join("bun.lock")).unwrap();
+    let nm = ws.join("node_modules");
+    fs::create_dir_all(&nm).unwrap();
+    fs::write(ws.join("package.json"), br#"{"name":"app","scripts":{"check":"echo v1"}}"#).unwrap();
     let lockless_id = install_identity("pnpm", &ws, Some(Path::new("node_modules"))).unwrap();
-    let lockless_meta = CacheOriginMeta {
+    CacheOriginMeta {
         version: crate::adapters::ORIGIN_VERSION,
         origin_root: Some(ws.to_string_lossy().to_string()),
         adapter: "pnpm".into(),
         install_identity: Some(lockless_id),
         lockfile_hash: Some(NO_LOCKFILE_SENTINEL.into()),
         ..Default::default()
-    };
-    lockless_meta.save(&nm).unwrap();
+    }
+    .save(&nm)
+    .unwrap();
     NodeAdapter("pnpm").relocate(&mk_ctx(&ws, &nm, "node_modules")).unwrap();
-    fs::write(ws.join("package.json"), br#"{"name":"app","scripts":{"check":"echo v3"}}"#).unwrap();
+    fs::write(ws.join("package.json"), br#"{"name":"app","scripts":{"check":"echo v2"}}"#).unwrap();
+    assert!(NodeAdapter("pnpm").relocate(&mk_ctx(&ws, &nm, "node_modules")).unwrap_err().to_string().contains("lockfile stale"));
+    fs::write(ws.join("package.json"), br#"{"name":"app","scripts":{"check":"echo v1"}}"#).unwrap();
+    NodeAdapter("pnpm").relocate(&mk_ctx(&ws, &nm, "node_modules")).unwrap();
+    fs::write(ws.join("pnpm-workspace.yaml"), b"packages:\n  - a\n").unwrap();
     assert!(NodeAdapter("pnpm").relocate(&mk_ctx(&ws, &nm, "node_modules")).unwrap_err().to_string().contains("lockfile stale"));
 }
 
@@ -639,7 +779,8 @@ fn legacy_npm_and_pnpm_verify_staged_modules_and_interop_identities() {
     let (v3_id, legacy_id) = (staged_res.inputs.v3_id, staged_res.inputs.legacy_id);
     assert_eq!(v3_id, legacy_id, "with a standard lockfile, v3 identity hashes lockfiles only and matches legacy_id");
     let legacy_meta = CacheOriginMeta { version: 0, lockfile_hash: Some(legacy_id.clone()), ..Default::default() };
-    super::verify_lockfile("pnpm", &ws2, "node_modules", Some(&legacy_meta)).unwrap();
+    legacy_meta.save(&staged_pnpm).unwrap();
+    NodeAdapter("pnpm").relocate(&mk_ctx(&ws2, &staged_pnpm, "node_modules")).unwrap();
     #[cfg(unix)]
     {
         let outside = dir.0.join("outside-pnpm");

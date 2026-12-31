@@ -44,15 +44,15 @@ pub use protocol::{
 };
 pub use remote::{
     GitLayerSyncReport, LazyCloneReport, PullOutcome, PushOptions, RemoteTransport, S3Store, SyncReport, compute_allowed_layers,
-    effective_remotes, lazy_clone_project, prune_meta_snapshot_caches, push_snapshot_digest, resolve_remote_policy, run_aws,
-    sync_fetch, sync_pull, sync_pull_git_layers, sync_pull_if_changed, sync_push, sync_push_git_layers_with_expect,
-    sync_push_tags, sync_push_with_options,
+    effective_remotes, lazy_clone_project, push_snapshot_digest, resolve_remote_policy, run_aws, sync_fetch, sync_pull,
+    sync_pull_git_layers, sync_pull_if_changed, sync_push_git_layers_with_expect, sync_push_tags, sync_push_with_options,
 };
 pub use transfer::push_tree_closure_to_peer;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote::{prune_meta_snapshot_caches, sync_push};
     use layr_core::{
         CacheSyncPolicy, CommitOptions, GlobalConfig, PeerRecord, RemotePolicyConfig, Repo, SyncMode, now_unix,
         verify_peer_signature,
@@ -1594,7 +1594,7 @@ mod tests {
             attachments: vec![],
             common: vec![],
         };
-        prune_meta_snapshot_caches(&mut snap, 1);
+        prune_meta_snapshot_caches(&mut snap, 1, None);
         assert_eq!(snap.cache_entries.len(), 2);
         assert!(snap.cache_entries.iter().any(|e| e.commit_oid == "c3" && e.arch == "aarch64"));
         assert!(snap.cache_entries.iter().any(|e| e.commit_oid == "c1" && e.arch == "x86_64"));
@@ -3262,7 +3262,7 @@ mod tests {
         let snap_wide = protocol::ProjectMetaSnapshot { project: "rotp".into(), layers: vec![widened_l], ..Default::default() };
         let snap_stale =
             protocol::ProjectMetaSnapshot { project: "rotp".into(), layers: vec![pre_widen_b], ..Default::default() };
-        s3_store.put_project_meta("rotp", &snap_wide).unwrap();
+        s3_store.put_project_meta_if_match("rotp", &snap_wide, None).unwrap();
         let merged = remote::merge_meta_snapshots(s3_store.get_project_meta("rotp").unwrap().unwrap(), &snap_stale);
         assert_eq!(merged.layers[0].paths, vec![".env*".to_string(), "keys_widen/**".to_string()]);
         let home_c28 = tmp_dir("r28-fresh-c");

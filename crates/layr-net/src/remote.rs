@@ -433,10 +433,6 @@ impl S3Store {
             .map(|(b, e)| Ok((serde_json::from_slice(&b)?, e)))
             .transpose()
     }
-    pub fn put_project_meta(&self, project: &str, snap: &ProjectMetaSnapshot) -> Result<()> {
-        let _ = self.put_project_meta_if_match(project, snap, None)?;
-        Ok(())
-    }
     pub fn put_project_meta_if_match(&self, project: &str, snap: &ProjectMetaSnapshot, cond: Option<&str>) -> Result<bool> {
         let (s, r, b, c) =
             (self.clone(), format!("projects/{project}/meta.json"), serde_json::to_vec_pretty(snap)?, cond.map(str::to_string));
@@ -667,11 +663,14 @@ pub struct PushOptions<'a> {
     pub expected_target_oid: Option<&'a str>,
     pub keep_cache_entries: Option<usize>,
     pub held_lines: Option<&'a BTreeSet<String>>,
+    /// Additional commit OIDs preserved as push roots (e.g. unreferenced commits for remote
+    /// `--on <peer>` runs or speculative merge-queue drains).
     pub extra_roots: &'a [String],
 }
 
 /// Push local commits, refs, objects, and (per policy) warm caches to a configured remote.
-pub fn sync_push(repo: &Repo, remote_name: &str, include_caches_override: Option<bool>) -> Result<SyncReport> {
+#[cfg(test)]
+pub(crate) fn sync_push(repo: &Repo, remote_name: &str, include_caches_override: Option<bool>) -> Result<SyncReport> {
     sync_push_with_options(repo, remote_name, PushOptions { include_caches: include_caches_override, ..Default::default() })
 }
 
@@ -945,7 +944,7 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
                             );
                         }
                         if let Some(k) = keep_cache_entries.filter(|&k| k > 0) {
-                            crate::s3_sigv4::prune_meta_snapshot_caches_with_pool(&mut merged, k, Some(&repo.pool));
+                            crate::s3_sigv4::prune_meta_snapshot_caches(&mut merged, k, Some(&repo.pool));
                         }
                         if s3.put_project_meta_if_match(&repo.project, &merged, cond)? {
                             final_merged = Some(merged);
@@ -1570,7 +1569,8 @@ pub(crate) fn prepare_push_snapshot(
 
 #[cfg(test)]
 pub(crate) use crate::s3_sigv4::merge_meta_snapshots;
-pub use crate::s3_sigv4::prune_meta_snapshot_caches;
+#[cfg(test)]
+pub(crate) use crate::s3_sigv4::prune_meta_snapshot_caches;
 
 /// A client of a throwaway HTTP/1.1 peer that answers each `"<METHOD> <path>"` and body with `respond`.
 #[cfg(test)]
@@ -1800,7 +1800,7 @@ mod git_url_tests {
         let c1 = base.cache_entries.iter().find(|c| c.commit_oid == "c1").unwrap();
         assert_eq!((c1.toolchain.as_str(), c1.created_at), ("rustc", 200));
         base.cache_entries.push(mk("c3", "v3/rustc", 150));
-        super::prune_meta_snapshot_caches(&mut base, 1);
+        super::prune_meta_snapshot_caches(&mut base, 1, None);
         assert_eq!(base.cache_entries.len(), 1);
         assert_eq!(base.cache_entries[0].commit_oid, "c1");
     }
