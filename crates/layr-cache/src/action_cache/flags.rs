@@ -118,6 +118,7 @@ pub(super) const DRIVER: &[(Shape, &[&str])] = &[
             "-nostdinc++",
             "-m32",
             "-m64",
+            "-ansi",
         ],
     ),
     (

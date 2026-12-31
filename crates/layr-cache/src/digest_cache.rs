@@ -16,6 +16,7 @@ use crate::action_cache::probes::contains_bytes;
 use anyhow::{Result, bail};
 use layr_core::now_unix;
 use layr_objects::fsutil::FileStatKey;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
@@ -32,16 +33,70 @@ pub(crate) struct HeaderFlags {
     pub(crate) gcc_raw_safe: bool,
 }
 
+pub(crate) fn strip_line_splices(s: &str) -> Cow<'_, str> {
+    if !s.contains('\\') && !s.contains("??/") {
+        return Cow::Borrowed(s);
+    }
+    let norm = s.replace("\r\n", "\n").replace("\n\r", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(norm.len());
+    for line in norm.split_inclusive('\n') {
+        if let Some(body) = line
+            .strip_suffix('\n')
+            .map(|l| l.trim_end_matches([' ', '\t', '\x0b', '\x0c']))
+            .and_then(|l| l.strip_suffix("??/").or_else(|| l.strip_suffix('\\')))
+        {
+            out.push_str(body);
+        } else {
+            out.push_str(line);
+        }
+    }
+    Cow::Owned(out)
+}
+
+type MemoMap<V> = RwLock<HashMap<PathBuf, (FileStatKey, V)>>;
+
+fn memo_get<V: Clone>(c: &MemoMap<V>, p: &Path, k: &FileStatKey) -> Option<V> {
+    c.read().ok()?.get(p).filter(|(ck, _)| ck == k).map(|(_, v)| v.clone())
+}
+
+fn memo_put<V>(c: &MemoMap<V>, p: &Path, k: &FileStatKey, v: V) {
+    if let Ok(mut g) = c.write() {
+        if g.len() >= MAX_DIGEST_CACHE_ENTRIES {
+            g.clear();
+        }
+        g.insert(p.into(), (k.clone(), v));
+    }
+}
+
+fn open_regular_stat(path: &Path) -> Result<(File, FileStatKey, bool)> {
+    let f = File::open(path)?;
+    let m = f.metadata()?;
+    if !m.is_file() {
+        bail!("not a regular file: {}", path.display());
+    }
+    let k = FileStatKey::of(&m);
+    let safe = k.trusted(&f, now_unix());
+    Ok((f, k, safe))
+}
+
 impl HeaderFlags {
     pub(crate) fn scan(bytes: &[u8]) -> Self {
+        let any_b = |xs: &[&str]| xs.iter().any(|p| contains_bytes(bytes, p.as_bytes()));
         let has_wdate_time = contains_bytes(bytes, b"Wdate-time");
-        let has_rewrite_sentinel = contains_bytes(bytes, b"disabled by -frewrite-includes")
-            || contains_bytes(bytes, b"evaluated by -frewrite-includes")
-            || contains_bytes(bytes, b"expanded by -frewrite-includes")
-            || contains_bytes(bytes, b"clang -E -dI");
+        let has_rewrite_sentinel = any_b(&[
+            "disabled by -frewrite-includes",
+            "evaluated by -frewrite-includes",
+            "expanded by -frewrite-includes",
+            "clang -E -dI",
+        ]);
         let gcc_raw_safe = !bytes.contains(&0)
-            && std::str::from_utf8(bytes)
-                .is_ok_and(|s| !["__has_include", "__has_embed", "??", "##", "%:"].iter().any(|p| s.contains(p)));
+            && std::str::from_utf8(bytes).is_ok_and(|s| {
+                let n = strip_line_splices(s);
+                !["??", "##", "%:"].iter().any(|p| s.contains(p))
+                    && !["__has_include", "__has_embed", "__DATE__", "__TIME__", "__TIMESTAMP__", "??", "##", "%:"]
+                        .iter()
+                        .any(|p| n.contains(p))
+            });
         Self { has_wdate_time, has_rewrite_sentinel, gcc_raw_safe }
     }
 }
@@ -49,25 +104,12 @@ impl HeaderFlags {
 /// Open `path` once and return `(blake3_hex, stat_key, content_flags)` with a racy-safe
 /// process-local memo on trusted local filesystems. Bails if `fstat` changes mid-read.
 pub(crate) fn hash_and_scan_file_cached(path: &Path) -> Result<(String, FileStatKey, HeaderFlags)> {
-    static CACHE: OnceLock<RwLock<HashMap<PathBuf, (FileStatKey, String, HeaderFlags)>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-
-    let mut file = File::open(path)?;
-    let meta_before = file.metadata()?;
-    if !meta_before.is_file() {
-        bail!("not a regular file: {}", path.display());
+    static CACHE: OnceLock<MemoMap<(String, HeaderFlags)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let (mut file, key_before, safe_before) = open_regular_stat(path)?;
+    if safe_before && let Some((hex, flags)) = memo_get(cache, path, &key_before) {
+        return Ok((hex, key_before, flags));
     }
-    let key_before = FileStatKey::of(&meta_before);
-    let safe_before = key_before.trusted(&file, now_unix());
-
-    if safe_before
-        && let Ok(guard) = cache.read()
-        && let Some((cached_key, cached_hex, cached_flags)) = guard.get(path)
-        && *cached_key == key_before
-    {
-        return Ok((cached_hex.clone(), key_before, *cached_flags));
-    }
-
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     if !file.metadata().is_ok_and(|m| FileStatKey::of(&m) == key_before) {
@@ -75,11 +117,8 @@ pub(crate) fn hash_and_scan_file_cached(path: &Path) -> Result<(String, FileStat
     }
     let hex = blake3::hash(&bytes).to_hex().to_string();
     let flags = HeaderFlags::scan(&bytes);
-    if safe_before && let Ok(mut guard) = cache.write() {
-        if guard.len() >= MAX_DIGEST_CACHE_ENTRIES {
-            guard.clear();
-        }
-        guard.insert(path.to_path_buf(), (key_before.clone(), hex.clone(), flags));
+    if safe_before {
+        memo_put(cache, path, &key_before, (hex.clone(), flags));
     }
     Ok((hex, key_before, flags))
 }
@@ -95,40 +134,19 @@ pub(crate) fn hash_file_blake3_with_memo(
     on_miss: impl FnOnce(&FileStatKey) -> Option<String>,
     on_store: impl FnOnce(&FileStatKey, &str),
 ) -> Result<String> {
-    static CACHE: OnceLock<RwLock<HashMap<PathBuf, (FileStatKey, String)>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-
-    let mut file = File::open(path)?;
-    let meta_before = file.metadata()?;
-    if !meta_before.is_file() {
-        anyhow::bail!("not a regular file: {}", path.display());
-    }
-    let key_before = FileStatKey::of(&meta_before);
-    let safe_before = key_before.trusted(&file, now_unix());
-
-    if safe_before
-        && let Ok(guard) = cache.read()
-        && let Some((cached_key, cached_hex)) = guard.get(path)
-        && *cached_key == key_before
-    {
-        return Ok(cached_hex.clone());
-    }
-    let remember = |hex: &str| {
-        if let Ok(mut guard) = cache.write() {
-            if guard.len() >= MAX_DIGEST_CACHE_ENTRIES {
-                guard.clear();
-            }
-            guard.insert(path.to_path_buf(), (key_before.clone(), hex.to_owned()));
-        }
-    };
-    if safe_before && let Some(hex) = on_miss(&key_before) {
-        remember(&hex);
+    static CACHE: OnceLock<MemoMap<String>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let (mut file, key_before, safe_before) = open_regular_stat(path)?;
+    if safe_before && let Some(hex) = memo_get(cache, path, &key_before) {
         return Ok(hex);
     }
-
+    if safe_before && let Some(hex) = on_miss(&key_before) {
+        memo_put(cache, path, &key_before, hex.clone());
+        return Ok(hex);
+    }
     let hex = hash_open_file_blake3(&mut file)?;
     if safe_before && file.metadata().is_ok_and(|m| FileStatKey::of(&m) == key_before) {
-        remember(&hex);
+        memo_put(cache, path, &key_before, hex.clone());
         on_store(&key_before, &hex);
     }
     Ok(hex)
@@ -148,4 +166,34 @@ pub(crate) fn hash_open_file_blake3(file: &mut File) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(file)?;
     Ok(hasher.finalize().to_hex().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gcc_raw_safe_normalizes_line_splices() {
+        assert_eq!(strip_line_splices("plain"), "plain");
+        assert_eq!(strip_line_splices("__has_\\\ninclude(\"opt.h\")"), "__has_include(\"opt.h\")");
+        assert_eq!(strip_line_splices("__has_\\\r\ninclude(\"opt.h\")"), "__has_include(\"opt.h\")");
+        assert_eq!(strip_line_splices("__has_??/\ninclude(\"opt.h\")"), "__has_include(\"opt.h\")");
+        assert_eq!(strip_line_splices("__has_??/\r\ninclude(\"opt.h\")"), "__has_include(\"opt.h\")");
+        assert_eq!(strip_line_splices("abc\\"), "abc\\");
+        assert_eq!(strip_line_splices("a\\\n\\\nb"), "ab");
+
+        for unsafe_src in [
+            b"#if __has_\\\ninclude(\"opt.h\")\n".as_slice(),
+            b"#if __has_\\\r\ninclude_next(\"opt.h\")\n",
+            b"#if __has_??/\nembed(\"opt.h\")\n",
+            b"#if __has_??/\r\ninclude(\"opt.h\")\n",
+            b"#if __has_?\\\n?/\ninclude(\"opt.h\")\n",
+            b"const char *d = __DA\\\nTE__;\n",
+            b"const char *t = __TI\\\r\nME__;\n",
+            b"const char *ts = __TIME??/\nSTAMP__;\n",
+        ] {
+            assert!(!HeaderFlags::scan(unsafe_src).gcc_raw_safe, "expected unsafe for {:?}", String::from_utf8_lossy(unsafe_src));
+        }
+        assert!(HeaderFlags::scan(b"int x = 1;\n#include \"a.h\"\n").gcc_raw_safe);
+    }
 }

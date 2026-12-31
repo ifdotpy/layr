@@ -9,10 +9,11 @@ use crate::store::{
 };
 use anyhow::Result;
 use layr_core::{MAIN_LAYER, Repo, WORK_SLOTS_DIR, now_unix};
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs;
+use std::fs::{File, canonicalize, read_dir};
+use std::io::Result as IoResult;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -55,9 +56,9 @@ struct DbReachPlan {
     remaining_tree_ids: HashSet<String>,
 }
 
-fn collect_root_commits(conn: &rusqlite::Connection) -> Result<(usize, BTreeSet<String>, HashSet<String>)> {
+fn collect_root_commits(conn: &Connection) -> Result<(usize, BTreeSet<String>, HashSet<String>)> {
     let (mut root_commits, mut rollback_heads, mut active_storage_keys, mut active_lines) =
-        (BTreeSet::<String>::new(), BTreeSet::<String>::new(), HashSet::<String>::new(), 0);
+        (BTreeSet::new(), BTreeSet::new(), HashSet::new(), 0);
 
     {
         let mut stmt = conn.prepare(
@@ -118,11 +119,7 @@ fn collect_root_commits(conn: &rusqlite::Connection) -> Result<(usize, BTreeSet<
     Ok((active_lines, root_commits, active_storage_keys))
 }
 
-fn plan_reachable_entries(
-    conn: &rusqlite::Connection,
-    leased_trees: &HashSet<String>,
-    recent_cutoff: Option<i64>,
-) -> Result<DbReachPlan> {
+fn plan_reachable_entries(conn: &Connection, leased_trees: &HashSet<String>, recent_cutoff: Option<i64>) -> Result<DbReachPlan> {
     let (active_lines, root_commits, active_storage_keys) = collect_root_commits(conn)?;
 
     let rows = query_cache_entries(conn, "", [])?;
@@ -140,8 +137,9 @@ fn plan_reachable_entries(
             kept_keys.insert(entry_key(r));
         } else {
             groups.insert((r.cache_name.clone(), r.os.clone(), r.arch.clone(), raw_toolchain(&r.toolchain).to_owned()));
-            if leased_trees.contains(&r.tree_id.to_hex()) {
-                leased_candidates.push((entry_key(r), r.tree_id.to_hex()));
+            let tid = r.tree_id.to_hex();
+            if leased_trees.contains(&tid) {
+                leased_candidates.push((entry_key(r), tid));
             }
         }
     }
@@ -187,7 +185,7 @@ fn plan_reachable_entries(
 /// Finished trees in `_unpacked`, as `(tree id, path)`. Symlinks and `.tmp-` staging are left out.
 pub(crate) fn unpacked_trees(repo: &Repo) -> impl Iterator<Item = (String, PathBuf)> {
     validated_unpacked_root(repo)
-        .and_then(|root| fs::read_dir(root).ok())
+        .and_then(|root| read_dir(root).ok())
         .into_iter()
         .flatten()
         .flatten()
@@ -211,19 +209,19 @@ fn sweep_orphan_work_slots(
         return Ok((0, 0));
     }
     let list_locks = |dir: &Path| {
-        fs::read_dir(dir)
-            .and_then(|rd| rd.map(|e| e.map(|e| e.path())).collect::<std::io::Result<BTreeSet<_>>>())
+        read_dir(dir)
+            .and_then(|rd| rd.map(|e| e.map(|e| e.path())).collect::<IoResult<BTreeSet<_>>>())
             .ok()
             .map(|paths| paths.into_iter().filter(|p| p.extension().is_some_and(|x| x == "lock")).collect::<BTreeSet<_>>())
     };
     let (mut removed, mut freed) = (0, 0);
-    for store in fs::read_dir(&slots_root).into_iter().flatten().flatten() {
+    for store in read_dir(&slots_root).into_iter().flatten().flatten() {
         let key = store.file_name().to_string_lossy().into_owned();
         if active_storage_keys.contains(&key) || !store.file_type().is_ok_and(|ft| ft.is_dir()) {
             continue;
         }
         let Some(listed) = list_locks(&store.path()) else { continue };
-        let held: Option<Vec<fs::File>> = if dry_run {
+        let held: Option<Vec<File>> = if dry_run {
             let free = |p: &PathBuf| open_lock_file(p, false).is_ok_and(|f| f.is_none_or(|f| f.try_lock_shared().is_ok()));
             listed.iter().all(free).then(Vec::new)
         } else {
@@ -252,7 +250,7 @@ fn sweep_orphan_work_slots(
 impl CacheManager {
     /// Prune `.work-slots/<storage_key>` directories belonging to closed/deleted lines.
     pub fn sweep_orphan_work_slots(repo: &Repo, dry_run: bool) -> Result<usize> {
-        let active: HashSet<String> =
+        let active: HashSet<_> =
             repo.list_lines_with_archived()?.into_iter().flat_map(|l| [l.storage_key().to_owned(), l.name]).collect();
         let mut skipped = Vec::new();
         Ok(sweep_orphan_work_slots(repo, &active, dry_run, false, &mut skipped)?.0)
@@ -282,28 +280,26 @@ impl CacheManager {
         // recheck roots/freshness and delete stale rows.
         let mut plan = repo.db.read(|conn| plan_reachable_entries(conn, &leased_trees, cutoff()))?;
         if !dry_run && !plan.evicted.is_empty() {
-            let (kept_back, kept_back_bytes, remaining) = repo.db.write(|tx| {
+            let (kb, kbb, live) = repo.db.write(|tx| {
                 let (_, cur_roots, _) = collect_root_commits(tx)?;
-                let (mut n, mut b) = (0, 0);
-                let fresh_cutoff = cutoff();
-                let stale_ok = cur_roots.is_subset(&plan.root_commits);
+                let (mut n, mut b, fc, ok) = (0, 0, cutoff(), cur_roots.is_subset(&plan.root_commits));
                 for c in &plan.evicted {
-                    if !stale_ok || delete_cache_key_if_stale_tx(tx, c, fresh_cutoff)? == 0 {
+                    if !ok || delete_cache_key_if_stale_tx(tx, c, fc)? == 0 {
                         n += 1;
                         b += c.bytes;
                     }
                 }
-                let live: HashSet<String> = tx
+                let live: HashSet<_> = tx
                     .prepare("SELECT DISTINCT tree_id FROM cache_entries")?
                     .query_map([], |r| r.get(0))?
                     .collect::<rusqlite::Result<_>>()?;
                 Ok((n, b, live))
             })?;
-            plan.report.evicted_cache_entries -= kept_back;
-            plan.report.evicted_cache_bytes -= kept_back_bytes;
-            plan.report.kept_cache_entries += kept_back;
-            plan.report.kept_cache_bytes += kept_back_bytes;
-            plan.remaining_tree_ids = remaining;
+            plan.report.evicted_cache_entries -= kb;
+            plan.report.evicted_cache_bytes -= kbb;
+            plan.report.kept_cache_entries += kb;
+            plan.report.kept_cache_bytes += kbb;
+            plan.remaining_tree_ids = live;
         }
 
         let mut report = ReachableGcReport { mode: "reachable".into(), dry_run, ..plan.report };
@@ -347,7 +343,7 @@ pub(crate) fn sweep_orphan_line_cache_dirs(
     };
     let now = SystemTime::now();
     let mut candidates = Vec::new();
-    for entry in fs::read_dir(&canon_caches).into_iter().flatten().flatten() {
+    for entry in read_dir(&canon_caches).into_iter().flatten().flatten() {
         let path = entry.path();
         let Ok(meta) = path.symlink_metadata() else { continue };
         if !meta.is_dir() {
@@ -370,7 +366,7 @@ pub(crate) fn sweep_orphan_line_cache_dirs(
         if referenced.contains(&name) {
             continue;
         }
-        let Ok(canon_target) = fs::canonicalize(&path) else { continue };
+        let Ok(canon_target) = canonicalize(&path) else { continue };
         if canon_target.parent() != Some(canon_caches.as_path()) || layr_core::dir_contains_project_db(&canon_target) {
             continue;
         }

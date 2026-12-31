@@ -2962,9 +2962,9 @@ fn real_clang_direct_mode_round3_regressions() {
     let (rk1, ro1) = run_ctx(&r17u_args);
     assert_eq!(rk1, "miss");
     let (rk2, ro2) = run_ctx(&r17u_args);
-    assert_eq!(rk2, "direct");
+    assert_eq!(rk2, "pp");
     assert_eq!(ro1, ro2);
-    // Clang skips `#if __has_include("opt_r17u.h")` while recovering inside `#if 0`, so fresh -c still matches ro1.
+    // P2-4 fails closed on unwrapped `#if` during error recovery; fresh -c still matches ro1.
     fs::write(inc.join("opt_r17u.h"), "#define V 16\n").unwrap();
     compile(&a, &r17u_args);
     assert_eq!(fs::read(a.join("obj/case.o")).unwrap(), ro1);
@@ -3094,4 +3094,562 @@ fn real_clang_direct_mode_round3_regressions() {
             assert_eq!(run_ctx(&sargs).0, "direct", "SDK <{hdr}> warm compile must be direct hit");
         }
     }
+}
+
+#[test]
+fn strip_warning_overrides_removes_both_suppression_mapping_forms() {
+    let args: Vec<String> = [
+        "-O2",
+        "--warning-suppression-mappings=foo.txt",
+        "-Wall",
+        "--warning-suppression-mappings",
+        "bar.txt",
+        "-Wno-date-time",
+        "-w",
+        "-Werror",
+        "-Werror=format",
+        "-DFOO=1",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let kept: Vec<&str> = strip_warning_overrides(&args).collect();
+    assert_eq!(kept, vec!["-O2", "-Wall", "-DFOO=1"]);
+
+    let co = Checkout::new("r4-parse-msvc");
+    let out = co.out("A");
+    fs::write(co.root.join("src/m.c"), "int m(void) { return 0; }\n").unwrap();
+    let mk = |extra: &[&str]| -> Vec<String> {
+        let mut v = vec!["-c".into(), "../../src/m.c".into(), "-o".into(), "obj/m.o".into()];
+        v.extend(extra.iter().map(|s| s.to_string()));
+        v
+    };
+    let p1 = parse_cacheable_compile(&co.repo.db, "clang", &mk(&["--target=x86_64-pc-windows-msvc"]), &out).unwrap();
+    assert!(p1.msvc_target, "--target=x86_64-pc-windows-msvc must enable msvc_target");
+    let p2 = parse_cacheable_compile(&co.repo.db, "clang", &mk(&["-target", "aarch64-pc-windows-msvc"]), &out).unwrap();
+    assert!(p2.msvc_target, "-target aarch64-pc-windows-msvc must enable msvc_target");
+    let p3 = parse_cacheable_compile(&co.repo.db, "clang", &mk(&["--target=arm64-apple-darwin"]), &out).unwrap();
+    assert!(!p3.msvc_target, "--target=arm64-apple-darwin must not enable msvc_target");
+}
+
+#[test]
+fn real_clang_direct_mode_round4_regressions() {
+    if !system_clang() {
+        return;
+    }
+    let co = Checkout::new("dm-r4");
+    let a = co.out("A");
+    let base_ctx = ActionExecCtx { cwd: a.clone(), ..ActionExecCtx::from_current_process() };
+    let run_with_ctx = |ctx: &ActionExecCtx, args: &[String]| -> (String, Vec<u8>) {
+        let before_dh = ActionCache::stats(&co.repo.db).unwrap().direct_hits;
+        let kind = match ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, args, ctx, None).unwrap() {
+            ActionLookupOutcome::Hit { .. } => {
+                if ActionCache::stats(&co.repo.db).unwrap().direct_hits > before_dh {
+                    "direct"
+                } else {
+                    "pp"
+                }
+            }
+            ActionLookupOutcome::Miss(miss) => {
+                compile(&ctx.cwd, args);
+                let _ = ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &miss).unwrap();
+                "miss"
+            }
+            ActionLookupOutcome::Passthrough { .. } => {
+                compile(&ctx.cwd, args);
+                "pass"
+            }
+        };
+        let obj = fs::read(ctx.cwd.join("obj/case.o")).unwrap();
+        let _ = fs::remove_file(ctx.cwd.join("obj/case.o"));
+        (kind.into(), obj)
+    };
+    let run_ctx = |args: &[String]| run_with_ctx(&base_ctx, args);
+    let mk_args = |compiler: &str, std_flag: &str, src: &str, extra: &[&str]| -> Vec<String> {
+        let mut v = vec![compiler.into()];
+        if !std_flag.is_empty() {
+            v.push(std_flag.into());
+        }
+        v.extend(["-MMD".into(), "-MF".into(), "obj/case.o.d".into()]);
+        v.extend(extra.iter().map(|s| s.to_string()));
+        v.extend(["-c".into(), src.into(), "-o".into(), "obj/case.o".into()]);
+        v
+    };
+    let assert_direct_invalidates = |name: &str, args: &[String], opt_path: &Path, opt_body: &str| {
+        let (k1, o1) = run_ctx(args);
+        assert_eq!(k1, "miss", "{name}: first compile");
+        let (k2, o2) = run_ctx(args);
+        assert_eq!(k2, "direct", "{name}: second compile must be direct hit");
+        assert_eq!(o1, o2, "{name}: identical bytes");
+        if let Some(p) = opt_path.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(opt_path, opt_body).unwrap();
+        let (k3, o3) = run_ctx(args);
+        assert_eq!(k3, "miss", "{name}: creating {} must invalidate direct hit", opt_path.display());
+        assert_ne!(o1, o3, "{name}: new object must differ");
+    };
+    let assert_never_direct_then_updates = |name: &str, args: &[String], opt_path: &Path, opt_body: &str| {
+        let (k1, o1) = run_ctx(args);
+        assert_eq!(k1, "miss", "{name}: first compile");
+        assert_eq!(run_ctx(args).0, "pp", "{name}: must fail closed to pp");
+        if let Some(p) = opt_path.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(opt_path, opt_body).unwrap();
+        let (k3, o3) = run_ctx(args);
+        assert_eq!(k3, "miss", "{name}: creating {} must miss", opt_path.display());
+        assert_ne!(o1, o3, "{name}: new object must differ");
+    };
+
+    let inc = co.root.join("r4_inc");
+    fs::create_dir_all(&inc).unwrap();
+
+    // P1-1: $, non-ASCII UTF-8, and UCN macro names in source and included headers.
+    let p1_cases: &[(&str, &str, &str)] = &[
+        (
+            "r4_dollar",
+            "opt_p1_dollar.h",
+            "#define $H __has_include(\"opt_p1_dollar.h\")\n#if $H\n#include \"opt_p1_dollar.h\"\n#else\n#define V 1\n#endif\n",
+        ),
+        (
+            "r4_utf8_e",
+            "opt_p1_utf8.h",
+            "#define \u{00e9} __has_include(\"opt_p1_utf8.h\")\n#if \u{00e9}\n#include \"opt_p1_utf8.h\"\n#else\n#define V 1\n#endif\n",
+        ),
+        (
+            "r4_utf8_cyr",
+            "opt_p1_cyr.h",
+            "#define \u{041f}\u{0420}\u{041e}\u{0412}\u{0415}\u{0420}\u{041a}\u{0410} __has_include(\"opt_p1_cyr.h\")\n#if \u{041f}\u{0420}\u{041e}\u{0412}\u{0415}\u{0420}\u{041a}\u{0410}\n#include \"opt_p1_cyr.h\"\n#else\n#define V 1\n#endif\n",
+        ),
+        (
+            "r4_ucn_same",
+            "opt_p1_ucn1.h",
+            "#define \\u00e9 __has_include(\"opt_p1_ucn1.h\")\n#if \\u00e9\n#include \"opt_p1_ucn1.h\"\n#else\n#define V 1\n#endif\n",
+        ),
+        (
+            "r4_ucn_utf8",
+            "opt_p1_ucn2.h",
+            "#define \\u00e9 __has_include(\"opt_p1_ucn2.h\")\n#if \u{00e9}\n#include \"opt_p1_ucn2.h\"\n#else\n#define V 1\n#endif\n",
+        ),
+        (
+            "r4_ucn_big",
+            "opt_p1_ucn3.h",
+            "#define \\U000000ea __has_include(\"opt_p1_ucn3.h\")\n#if \\U000000ea\n#include \"opt_p1_ucn3.h\"\n#else\n#define V 1\n#endif\n",
+        ),
+        (
+            "r4_ucn_alias",
+            "opt_p1_ucn4.h",
+            "#define \\u00e9 __has_include(\"opt_p1_ucn4.h\")\n#define A \\u00e9\n#if A\n#include \"opt_p1_ucn4.h\"\n#else\n#define V 1\n#endif\n",
+        ),
+    ];
+    for (idx, (name, opt, body)) in p1_cases.iter().enumerate() {
+        let src = format!("{body}int f() {{ return V; }}\n");
+        let srel = format!("../../src/{name}.cc");
+        fs::write(co.root.join(format!("src/{name}.cc")), &src).unwrap();
+        assert_never_direct_then_updates(
+            name,
+            &mk_args("clang++", "-std=c++20", &srel, &["-I../../r4_inc"]),
+            &inc.join(opt),
+            &format!("#define V {}\n", idx + 10),
+        );
+        let hopt = format!("hdr_{opt}");
+        let hbody = body.replace(opt, &hopt);
+        fs::write(co.root.join(format!("src/{name}.h")), hbody).unwrap();
+        fs::write(co.root.join(format!("src/{name}_hdr.cc")), format!("#include \"{name}.h\"\nint f() {{ return V; }}\n"))
+            .unwrap();
+        let hrel = format!("../../src/{name}_hdr.cc");
+        assert_never_direct_then_updates(
+            &format!("{name}_hdr"),
+            &mk_args("clang++", "-std=c++20", &hrel, &["-I../../r4_inc"]),
+            &inc.join(&hopt),
+            &format!("#define V {}\n", idx + 30),
+        );
+    }
+
+    // P1-2: --warning-suppression-mappings must not suppress -Wdate-time detection, and must stay in the cache key.
+    let ws = co.root.join("r4_ws.txt");
+    fs::write(&ws, "[date-time]\nsrc:*\n").unwrap();
+    let eq_probe = Command::new("clang")
+        .args(["-E", "-x", "c", "/dev/null", &format!("--warning-suppression-mappings={}", ws.display()), "-o", "/dev/null"])
+        .output();
+    let eq_ok = eq_probe.is_ok_and(|o| o.status.success());
+    if cfg!(target_os = "macos") {
+        assert!(eq_ok, "--warning-suppression-mappings= must be supported on macOS Clang");
+    }
+    let ws_flag = "--warning-suppression-mappings=../../r4_ws.txt";
+    if eq_ok {
+        fs::write(co.root.join("src/r4_ws_time.c"), "const char *t(void) { return __TIME__; }\n").unwrap();
+        assert_eq!(
+            run_ctx(&mk_args("clang", "-std=c11", "../../src/r4_ws_time.c", &[ws_flag])).0,
+            "pass",
+            "__TIME__ with --warning-suppression-mappings must pass through"
+        );
+        fs::write(co.root.join("src/r4_ws_ok.c"), "int ok(void) { return 7; }\n").unwrap();
+        let ws_ok_args = mk_args("clang", "-std=c11", "../../src/r4_ws_ok.c", &[ws_flag]);
+        assert_eq!(run_ctx(&ws_ok_args).0, "miss");
+        assert_eq!(run_ctx(&ws_ok_args).0, "direct");
+        fs::write(&ws, "[unused-variable]\nsrc:*\n").unwrap();
+        assert_eq!(run_ctx(&ws_ok_args).0, "miss", "editing suppression mapping file must invalidate cache key");
+    }
+
+    // P2-4: All 8 rewriter desync spellings must never return direct hits.
+    let desync_cases: &[(&str, &str, &str, &str)] = &[
+        ("r4_ds1", "clang++", "-std=c++20", "/**/ #pragma mark foo /*\n"),
+        ("r4_ds2", "clang++", "-std=c++20", "#pragma /**/ mark foo /*\n"),
+        ("r4_ds3", "clang++", "-std=c++20", "%:pragma mark foo /*\n"),
+        ("r4_ds4", "clang", "-std=c11", "#pragma mark foo ??/\n/*\n"),
+        ("r4_ds5", "clang++", "-std=c++20", "#warning foo \\\n/*\n"),
+        ("r4_ds6", "clang++", "-std=c++20", "#war\\\nning foo /*\n"),
+        ("r4_ds7", "clang++", "-std=c++20", "/**/ #warning foo /*\n"),
+        ("r4_ds8", "clang++", "-std=c++20", "# /**/ warning foo /*\n"),
+    ];
+    for (idx, (name, cc, std_f, prefix)) in desync_cases.iter().enumerate() {
+        let ext = if *cc == "clang++" { "cc" } else { "c" };
+        let opt = format!("opt_{name}.h");
+        let src = format!(
+            "#define V 1\n{prefix}\n#if __has_include(\"{opt}\")\n#undef V\n#include \"{opt}\"\n#endif\nint f(void) {{ return V; }}\n"
+        );
+        fs::write(co.root.join(format!("src/{name}.{ext}")), src).unwrap();
+        let rel = format!("../../src/{name}.{ext}");
+        let args = mk_args(cc, std_f, &rel, &["-I../../r4_inc"]);
+        assert_never_direct_then_updates(name, &args, &inc.join(&opt), &format!("#define V {}\n", 40 + idx));
+    }
+    fs::write(
+        co.root.join("src/r4_ds_ok_err.cc"),
+        "#if 0\n#error \\\n\"msg\"\n#endif\n#if __has_include(\"opt_ds_ok1.h\")\n#include \"opt_ds_ok1.h\"\n#else\n#define V 1\n#endif\nint f() { return V; }\n",
+    )
+    .unwrap();
+    assert_direct_invalidates(
+        "r4_ds_ok_err",
+        &mk_args("clang++", "-std=c++20", "../../src/r4_ds_ok_err.cc", &["-I../../r4_inc"]),
+        &inc.join("opt_ds_ok1.h"),
+        "#define V 51\n",
+    );
+    fs::write(
+        co.root.join("src/r4_ds_ok_def.cc"),
+        "#define ML_MACRO(x) \\\n  ((x) + 1)\n#if __has_include(\"opt_ds_ok2.h\")\n#include \"opt_ds_ok2.h\"\n#else\n#define V 1\n#endif\nint f() { return ML_MACRO(V); }\n",
+    )
+    .unwrap();
+    assert_direct_invalidates(
+        "r4_ds_ok_def",
+        &mk_args("clang++", "-std=c++20", "../../src/r4_ds_ok_def.cc", &["-I../../r4_inc"]),
+        &inc.join("opt_ds_ok2.h"),
+        "#define V 52\n",
+    );
+
+    // P2-5: Raw strings (single-line and multiline) in C++20 and digit-separator ambiguity in C17/default C.
+    fs::write(
+        co.root.join("src/r4_raw_sl.cc"),
+        "#define SND(a,b,c) (b)\n#define X SND(R\"x(\")x\", __has_include(<opt_rsl.h>), R\"(\")\")\n#if X\n#include <opt_rsl.h>\n#else\n#define V 1\n#endif\nint f() { return V; }\n",
+    )
+    .unwrap();
+    assert_never_direct_then_updates(
+        "r4_raw_sl",
+        &mk_args("clang++", "-std=c++20", "../../src/r4_raw_sl.cc", &["-I../../r4_inc"]),
+        &inc.join("opt_rsl.h"),
+        "#define V 61\n",
+    );
+    fs::write(
+        co.root.join("src/r4_raw_ml.cc"),
+        "#define SND(a,b,c) (b)\n#define X SND(R\"d(\n\"\n)d\", __has_include(<opt_rml.h>), R\"(\")\")\n#if X\n#include <opt_rml.h>\n#else\n#define V 1\n#endif\nint f() { return V; }\n",
+    )
+    .unwrap();
+    assert_never_direct_then_updates(
+        "r4_raw_ml",
+        &mk_args("clang++", "-std=c++20", "../../src/r4_raw_ml.cc", &["-I../../r4_inc"]),
+        &inc.join("opt_rml.h"),
+        "#define V 62\n",
+    );
+    fs::write(
+        co.root.join("src/r4_c17_mac.c"),
+        "#define SND(a,b,c) (b)\n#define X SND(1'a', __has_include(<opt_c17m.h>), '\\'')\n#if X\n#include <opt_c17m.h>\n#else\n#define V 1\n#endif\nint f(void) { return V; }\n",
+    )
+    .unwrap();
+    assert_never_direct_then_updates(
+        "r4_c17_mac",
+        &mk_args("clang", "-std=c17", "../../src/r4_c17_mac.c", &["-I../../r4_inc"]),
+        &inc.join("opt_c17m.h"),
+        "#define V 63\n",
+    );
+    fs::write(
+        co.root.join("src/r4_c17_dir.c"),
+        "#define SND(a,b,c) (b)\n#if SND(1'a', __has_include(<opt_c17d.h>), '\\'')\n#include <opt_c17d.h>\n#else\n#define V 1\n#endif\nint f(void) { return V; }\n",
+    )
+    .unwrap();
+    assert_direct_invalidates(
+        "r4_c17_dir",
+        &mk_args("clang", "-std=c17", "../../src/r4_c17_dir.c", &["-I../../r4_inc"]),
+        &inc.join("opt_c17d.h"),
+        "#define V 64\n",
+    );
+    fs::write(
+        co.root.join("src/r4_c_def.c"),
+        "#define SND(a,b,c) (b)\n#define X SND(1'a', __has_include(<opt_cdef.h>), '\\'')\n#if X\n#include <opt_cdef.h>\n#else\n#define V 1\n#endif\nint f(void) { return V; }\n",
+    )
+    .unwrap();
+    assert_never_direct_then_updates(
+        "r4_c_def",
+        &mk_args("clang", "", "../../src/r4_c_def.c", &["-I../../r4_inc"]),
+        &inc.join("opt_cdef.h"),
+        "#define V 65\n",
+    );
+
+    // P2-6: Strict C89/C90/C94 and -ansi must not treat // as a line comment in #if.
+    for (idx, std_flag) in ["-std=c89", "-std=c90", "-std=iso9899:1990", "-std=iso9899:199409", "-ansi"].iter().enumerate() {
+        let name = format!("r4_c89_{idx}");
+        let opt = format!("opt_c89_{idx}.h");
+        fs::write(
+            co.root.join(format!("src/{name}.c")),
+            format!("#if (4 //**/ 2) && __has_include(\"{opt}\")\n#include \"{opt}\"\n#else\n#define V 1\n#endif\nint f(void) {{ return V; }}\n"),
+        )
+        .unwrap();
+        let rel = format!("../../src/{name}.c");
+        assert_direct_invalidates(
+            &name,
+            &mk_args("clang", std_flag, &rel, &["-I../../r4_inc"]),
+            &inc.join(&opt),
+            &format!("#define V {}\n", 70 + idx),
+        );
+    }
+
+    // P2-7: MSVC target searches every ancestor includer directory on include_stack.
+    let (md1, md2) = (co.root.join("r4_md1"), co.root.join("r4_md2"));
+    fs::create_dir_all(&md1).unwrap();
+    fs::create_dir_all(&md2).unwrap();
+    fs::write(md1.join("a.h"), "#include \"b.h\"\n").unwrap();
+    fs::write(md2.join("b.h"), "#if __has_include(\"opt_msvc.h\")\n#include \"opt_msvc.h\"\n#else\n#define V 1\n#endif\n")
+        .unwrap();
+    fs::write(co.root.join("src/r4_msvc.c"), "#include \"a.h\"\nint f(void) { return V; }\n").unwrap();
+    let msvc_args = mk_args(
+        "clang",
+        "-std=c11",
+        "../../src/r4_msvc.c",
+        &["--target=x86_64-pc-windows-msvc", "-I../../r4_md1", "-I../../r4_md2"],
+    );
+    if Command::new("clang").args(&msvc_args[1..]).current_dir(&a).output().is_ok_and(|o| o.status.success()) {
+        let _ = fs::remove_file(a.join("obj/case.o"));
+        assert_direct_invalidates("r4_msvc_stack", &msvc_args, &md1.join("opt_msvc.h"), "#define V 81\n");
+    }
+
+    // P2-8: Missing presumed #line filename and include dir containing `"` store as Uncacheable (pp), never Retryable.
+    fs::write(co.root.join("src/r4_line.c"), "#line 1 \"grammar.y\"\nint f(void) { return 9; }\n").unwrap();
+    let line_args = mk_args("clang", "-std=c11", "../../src/r4_line.c", &[]);
+    let ActionLookupOutcome::Miss(l_miss) =
+        ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &line_args, &base_ctx, None).unwrap()
+    else {
+        panic!("expected miss for r4_line");
+    };
+    assert!(matches!(l_miss.direct_prep, DirectPrep::Uncacheable(_)), "missing #line file must be Uncacheable");
+    compile(&a, &line_args);
+    assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &l_miss).unwrap().is_some());
+    assert_eq!(run_ctx(&line_args).0, "pp");
+
+    fs::write(co.root.join("src/r4_line_rsp.c"), "#line 1 \"grammar.y\"\nint f(void) { return 10; }\n").unwrap();
+    fs::write(a.join("r4_line.rsp"), "-std=c11 -MMD -MF obj/case.o.d -c ../../src/r4_line_rsp.c -o obj/case.o\n").unwrap();
+    let rsp_args = vec!["clang".to_string(), "@r4_line.rsp".to_string()];
+    let ActionLookupOutcome::Miss(rsp_miss) =
+        ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &rsp_args, &base_ctx, None).unwrap()
+    else {
+        panic!("expected miss for r4_line rsp");
+    };
+    assert!(matches!(rsp_miss.direct_prep, DirectPrep::Disabled), "response file must be Disabled");
+    compile(&a, &rsp_args);
+    assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &rsp_miss).unwrap().is_some());
+    assert_eq!(run_ctx(&rsp_args).0, "pp");
+
+    fs::write(co.root.join("src/r4_line_nd.c"), "#line 1 \"grammar.y\"\nint f(void) { return 11; }\n").unwrap();
+    let nd_args = mk_args("clang", "-std=c11", "../../src/r4_line_nd.c", &[]);
+    let no_dm_ctx = ActionExecCtx { disable_direct: true, ..base_ctx.clone() };
+    let ActionLookupOutcome::Miss(nd_miss) =
+        ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &nd_args, &no_dm_ctx, None).unwrap()
+    else {
+        panic!("expected miss for r4_line disable_direct");
+    };
+    assert!(matches!(nd_miss.direct_prep, DirectPrep::Disabled));
+    compile(&a, &nd_args);
+    assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &nd_miss).unwrap().is_some());
+    assert_eq!(run_with_ctx(&no_dm_ctx, &nd_args).0, "pp");
+
+    let qdir = co.root.join("r4_inc\"q");
+    fs::create_dir_all(&qdir).unwrap();
+    fs::write(co.root.join("src/r4_qdir.c"), "int qf(void) { return 3; }\n").unwrap();
+    let q_args = mk_args("clang", "-std=c11", "../../src/r4_qdir.c", &["-I../../r4_inc\"q"]);
+    let ActionLookupOutcome::Miss(q_miss) =
+        ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &q_args, &base_ctx, None).unwrap()
+    else {
+        panic!("expected miss for r4_qdir");
+    };
+    assert!(matches!(q_miss.direct_prep, DirectPrep::Uncacheable(_)), "quote in include dir must be Uncacheable");
+    compile(&a, &q_args);
+    assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &q_miss).unwrap().is_some());
+    assert_eq!(run_ctx(&q_args).0, "pp");
+
+    // P3-10: __has_include(<a/**/b.h>) with `a b.h` present must fail closed to pp.
+    fs::write(inc.join("a b.h"), "#define V 99\n").unwrap();
+    fs::write(
+        co.root.join("src/r4_cmt_hdr.c"),
+        "#if __has_include(<a/**/b.h>)\n#define V 2\n#else\n#define V 1\n#endif\nint f(void) { return V; }\n",
+    )
+    .unwrap();
+    let ch_args = mk_args("clang", "-std=c11", "../../src/r4_cmt_hdr.c", &["-I../../r4_inc"]);
+    assert_eq!(run_ctx(&ch_args).0, "miss");
+    assert_eq!(run_ctx(&ch_args).0, "pp");
+
+    // P3-11: TOCTOU watched_dirs for Disabled (-imacros, including subdir), Uncacheable(None) (#line), and Ready.
+    let (ti1, ti2) = (co.root.join("r4_ti1"), co.root.join("r4_ti2"));
+    fs::create_dir_all(ti1.join("sub")).unwrap();
+    fs::create_dir_all(ti2.join("sub")).unwrap();
+    fs::write(ti2.join("ta.h"), "#define VA 1\n").unwrap();
+    fs::write(ti2.join("sub/sb.h"), "#define VS 1\n").unwrap();
+    fs::write(co.root.join("src/r4_imac.h"), "#define IM 1\n").unwrap();
+    fs::write(co.root.join("src/r4_imac.c"), "#include \"ta.h\"\n#include \"sub/sb.h\"\nint f(void) { return IM + VA + VS; }\n")
+        .unwrap();
+    let im_args = mk_args(
+        "clang",
+        "-std=c11",
+        "../../src/r4_imac.c",
+        &["-imacros", "../../src/r4_imac.h", "-I../../r4_ti1", "-I../../r4_ti2"],
+    );
+    for (label, shadow, delete_after) in [
+        ("imacros_leave", ti1.join("ta.h"), false),
+        ("imacros_del", ti1.join("ta.h"), true),
+        ("imacros_subdir", ti1.join("sub/sb.h"), true),
+    ] {
+        let ActionLookupOutcome::Miss(m) =
+            ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &im_args, &base_ctx, None).unwrap()
+        else {
+            panic!("expected miss for {label}");
+        };
+        assert!(matches!(m.direct_prep, DirectPrep::Disabled), "{label}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        compile(&a, &im_args);
+        fs::write(&shadow, "#define SHADOW 999\n").unwrap();
+        if delete_after {
+            fs::remove_file(&shadow).unwrap();
+        }
+        assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m).unwrap().is_none(), "{label} must reject store");
+        assert!(lookup_action_oid(&co.repo.db, &m.action_key).unwrap().is_none(), "{label} must not store cc:");
+        assert!(lookup_action_oid(&co.repo.db, &m.direct_key).unwrap().is_none(), "{label} must not store dm:");
+        let _ = fs::remove_file(&shadow);
+    }
+
+    let existing = co.root.join("r4_existing.h");
+    fs::write(&existing, "#define EX 1\n").unwrap();
+    fs::write(
+        co.root.join("src/r4_line_ex.c"),
+        "#include \"ta.h\"\n#line 1 \"../../r4_existing.h\"\nint f(void) { return VA; }\n",
+    )
+    .unwrap();
+    let lex_args = mk_args("clang", "-std=c11", "../../src/r4_line_ex.c", &["-I../../r4_ti1", "-I../../r4_ti2"]);
+    for (label, delete_after) in [("line_ex_leave", false), ("line_ex_del", true)] {
+        let ActionLookupOutcome::Miss(m) =
+            ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &lex_args, &base_ctx, None).unwrap()
+        else {
+            panic!("expected miss for {label}");
+        };
+        assert!(matches!(m.direct_prep, DirectPrep::Uncacheable(None)), "{label}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        compile(&a, &lex_args);
+        let shadow = ti1.join("ta.h");
+        fs::write(&shadow, "#define VA 999\n").unwrap();
+        if delete_after {
+            fs::remove_file(&shadow).unwrap();
+        }
+        assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m).unwrap().is_none(), "{label} must reject store");
+        assert!(lookup_action_oid(&co.repo.db, &m.action_key).unwrap().is_none(), "{label} must not store cc:");
+        assert!(lookup_action_oid(&co.repo.db, &m.direct_key).unwrap().is_none(), "{label} must not store dm:");
+        let _ = fs::remove_file(&shadow);
+    }
+
+    fs::write(co.root.join("src/r4_ready_del.c"), "#include \"ta.h\"\nint f(void) { return VA; }\n").unwrap();
+    let rd_args = mk_args("clang", "-std=c11", "../../src/r4_ready_del.c", &["-I../../r4_ti1", "-I../../r4_ti2"]);
+    let ActionLookupOutcome::Miss(rd_miss) =
+        ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &rd_args, &base_ctx, None).unwrap()
+    else {
+        panic!("expected miss for r4_ready_del");
+    };
+    assert!(matches!(rd_miss.direct_prep, DirectPrep::Ready(_)));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    compile(&a, &rd_args);
+    let shadow = ti1.join("ta.h");
+    fs::write(&shadow, "#define VA 999\n").unwrap();
+    fs::remove_file(&shadow).unwrap();
+    assert!(
+        ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &rd_miss).unwrap().is_none(),
+        "Ready create+delete must reject store"
+    );
+    assert!(lookup_action_oid(&co.repo.db, &rd_miss.action_key).unwrap().is_none());
+    assert!(lookup_action_oid(&co.repo.db, &rd_miss.direct_key).unwrap().is_none());
+
+    // P3-12: Only `ignored` diagnostic pragmas trigger passthrough, with accurate reason text.
+    fs::write(co.root.join("src/r4_pwarn_ok.cc"), "#pragma clang diagnostic warning \"-Weverything\"\nint f() { return 1; }\n")
+        .unwrap();
+    let pw_ok = mk_args("clang++", "-std=c++20", "../../src/r4_pwarn_ok.cc", &[]);
+    assert_eq!(run_ctx(&pw_ok).0, "miss");
+    assert_eq!(run_ctx(&pw_ok).0, "direct");
+
+    fs::write(
+        co.root.join("src/r4_pwarn_time.cc"),
+        "#pragma clang diagnostic warning \"-Weverything\"\nconst char *t() { return __TIME__; }\n",
+    )
+    .unwrap();
+    let ActionLookupOutcome::Passthrough { reason: r_time } = ActionCache::lookup_in_ctx(
+        &co.repo.pool,
+        &co.repo.db,
+        &mk_args("clang++", "-std=c++20", "../../src/r4_pwarn_time.cc", &[]),
+        &base_ctx,
+        None,
+    )
+    .unwrap() else {
+        panic!("expected passthrough for warning -Weverything with __TIME__");
+    };
+    assert!(r_time.contains("__DATE__"), "unexpected reason: {r_time}");
+
+    fs::write(
+        co.root.join("src/r4_pign_notime.cc"),
+        "#pragma clang diagnostic ignored \"-Weverything\"\nint f() { return 1; }\n",
+    )
+    .unwrap();
+    let ActionLookupOutcome::Passthrough { reason: r_ign } = ActionCache::lookup_in_ctx(
+        &co.repo.pool,
+        &co.repo.db,
+        &mk_args("clang++", "-std=c++20", "../../src/r4_pign_notime.cc", &[]),
+        &base_ctx,
+        None,
+    )
+    .unwrap() else {
+        panic!("expected passthrough for ignored -Weverything");
+    };
+    assert_eq!(r_ign, "date-time diagnostic suppressed by pragma");
+
+    // P3-13: Stable header with future mtime caches cleanly; mutating it during -c (keeping future mtime) still rejects store.
+    let fut_hdr = co.root.join("src/r4_future.h");
+    let fut_time = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    fs::write(&fut_hdr, "#define VF 1\n").unwrap();
+    fs::File::open(&fut_hdr).unwrap().set_modified(fut_time).unwrap();
+    fs::write(co.root.join("src/r4_future.cc"), "#include \"r4_future.h\"\nint f() { return VF; }\n").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let fut_args = mk_args("clang++", "-std=c++20", "../../src/r4_future.cc", &[]);
+    let (fk1, fo1) = run_ctx(&fut_args);
+    assert_eq!(fk1, "miss");
+    let (fk2, fo2) = run_ctx(&fut_args);
+    assert_eq!(fk2, "direct", "unchanged future-mtime header must cache and direct-hit");
+    assert_eq!(fo1, fo2);
+
+    fs::write(&fut_hdr, "#define VF 2\n").unwrap();
+    fs::File::open(&fut_hdr).unwrap().set_modified(fut_time).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let ActionLookupOutcome::Miss(fm) =
+        ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &fut_args, &base_ctx, None).unwrap()
+    else {
+        panic!("expected miss after future header edit");
+    };
+    compile(&a, &fut_args);
+    fs::write(&fut_hdr, "#define VF 3\n").unwrap();
+    fs::File::open(&fut_hdr).unwrap().set_modified(fut_time).unwrap();
+    assert!(
+        ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &fm).unwrap().is_none(),
+        "mutating future-mtime header during -c must reject store even if mtime is unchanged"
+    );
 }

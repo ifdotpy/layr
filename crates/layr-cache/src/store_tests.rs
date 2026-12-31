@@ -1,5 +1,6 @@
 use super::*;
 use layr_objects::{GitObjKind, git_hash};
+use std::fs;
 
 fn tmp_ws(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("layr-mtime-{tag}-{}-{}", std::process::id(), rand::random::<u32>()));

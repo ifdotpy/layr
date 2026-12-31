@@ -109,9 +109,15 @@ pub(crate) fn checkout_revisions(root: &Path, paths: &[&str]) -> Option<String> 
     Some(hash.finalize().to_hex().to_string())
 }
 
+use crate::digest_cache::hash_file_blake3_cached;
 use anyhow::{Result, bail};
+use layr_core::CacheDecl;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::env::{
+    self,
+    consts::{ARCH, OS},
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -129,7 +135,7 @@ impl PlatformKey {
     pub fn current(toolchain: impl Into<String>) -> Self {
         let raw = toolchain.into();
         let key = adapter_for_name(&raw).identity(&raw, Path::new(".")).unwrap_or(raw);
-        Self::exact(std::env::consts::OS, std::env::consts::ARCH, key)
+        Self::exact(OS, ARCH, key)
     }
 
     pub fn for_adapter(adapter: &str) -> Self {
@@ -140,7 +146,7 @@ impl PlatformKey {
         let key = adapter_for_name(adapter)
             .identity(adapter, root)
             .unwrap_or_else(|| if adapter.is_empty() { "none".into() } else { adapter.to_ascii_lowercase() });
-        Self::exact(std::env::consts::OS, std::env::consts::ARCH, key)
+        Self::exact(OS, ARCH, key)
     }
 
     pub fn exact(os: impl Into<String>, arch: impl Into<String>, toolchain: impl Into<String>) -> Self {
@@ -170,12 +176,12 @@ pub fn raw_toolchain(tc: &str) -> &str {
 }
 
 pub fn legacy_rows_enabled() -> bool {
-    !matches!(std::env::var("LAYR_CACHE_LEGACY_ROWS").ok().as_deref(), Some("0" | "false"))
+    !matches!(env::var("LAYR_CACHE_LEGACY_ROWS").ok().as_deref(), Some("0" | "false"))
 }
 
 /// Compatibility default for Git workspaces without a cache declaration.
-pub fn workspace_cache(name: Option<&str>) -> layr_core::CacheDecl {
-    layr_core::CacheDecl { path: name.unwrap_or("target").into(), adapter: "cargo".into(), history: None, limit_gb: None }
+pub fn workspace_cache(name: Option<&str>) -> CacheDecl {
+    CacheDecl { path: name.unwrap_or("target").into(), adapter: "cargo".into(), history: None, limit_gb: None }
 }
 
 fn version(mut command: Command) -> Option<String> {
@@ -187,7 +193,7 @@ fn version(mut command: Command) -> Option<String> {
 }
 
 pub(crate) fn executable_path(bin: &str, search: &str, root: &Path) -> Option<PathBuf> {
-    std::env::split_paths(search).map(|p| root.join(p).join(bin)).find(|p| {
+    env::split_paths(search).map(|p| root.join(p).join(bin)).find(|p| {
         let Ok(meta) = p.metadata() else { return false };
         #[cfg(unix)]
         if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 == 0 {
@@ -198,16 +204,16 @@ pub(crate) fn executable_path(bin: &str, search: &str, root: &Path) -> Option<Pa
 }
 
 fn executable_digest(bin: &str, search: &str, root: &Path) -> Option<String> {
-    crate::digest_cache::hash_file_blake3_cached(&executable_path(bin, search, root)?).ok()
+    hash_file_blake3_cached(&executable_path(bin, search, root)?).ok()
 }
 
 fn workspace_binary(bin: &str, root: &Path) -> Option<String> {
-    let path = executable_path(bin, &std::env::var("PATH").ok()?, root)?;
+    let path = executable_path(bin, &env::var("PATH").ok()?, root)?;
     workspace_binary_at(bin, root, &path)
 }
 
 pub(crate) fn workspace_binary_at(bin: &str, root: &Path, path: &Path) -> Option<String> {
-    let digest = crate::digest_cache::hash_file_blake3_cached(path).ok()?;
+    let digest = hash_file_blake3_cached(path).ok()?;
     Some(format!("{}:{digest}", workspace_version(bin, root)?))
 }
 
@@ -226,7 +232,7 @@ pub fn check_tools(
     if tools.is_empty() {
         return Some(Vec::new());
     }
-    let path = env.get("PATH").cloned().or_else(|| std::env::var("PATH").ok())?;
+    let path = env.get("PATH").cloned().or_else(|| env::var("PATH").ok())?;
     tools
         .iter()
         .map(|name| {

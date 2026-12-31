@@ -3,16 +3,17 @@
 //! Uses the compiler's real search list (`-v`) and expanded include spellings (`-dI`) from the
 //! same preprocessing invocation so system directories, `CPATH`/`C_INCLUDE_PATH`, quote-vs-angle
 //! ordering, `#include_next` root indices, directory collisions, and Apple frameworks stay exact.
-use super::probes::IncludeProbe;
+use super::probes::{IncludeProbe, is_virt, is_virt_path, parse_line_marker};
+use super::stat_tainted_during_prep;
 use layr_objects::fsutil::FileStatKey;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{Metadata, canonicalize, metadata};
+use std::io::ErrorKind::{InvalidInput, NotADirectory, NotFound};
 use std::path::{Component, Path, PathBuf};
 use std::str::from_utf8;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 pub(crate) fn supported(args: &[String]) -> bool {
     cfg!(unix)
@@ -41,7 +42,7 @@ fn unc<T>(o: Option<T>) -> Result<T, TraceErr> {
 }
 
 fn io_trace_err(err: std::io::Error) -> TraceErr {
-    if matches!(err.kind(), ErrorKind::NotADirectory | ErrorKind::InvalidInput) { Uncacheable } else { Retryable }
+    if matches!(err.kind(), NotADirectory | InvalidInput) { Uncacheable } else { Retryable }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -52,7 +53,7 @@ pub(crate) struct Search {
     identities: BTreeMap<PathBuf, (u64, u64, bool)>,
 }
 
-fn identity(meta: &fs::Metadata) -> (u64, u64) {
+fn identity(meta: &Metadata) -> (u64, u64) {
     let key = FileStatKey::of(meta);
     (key.dev, key.ino)
 }
@@ -74,7 +75,17 @@ pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
 }
 
 fn canon(path: &Path) -> Result<PathBuf, TraceErr> {
-    fs::canonicalize(path).map_err(io_trace_err)
+    canonicalize(path).map_err(io_trace_err)
+}
+
+fn canon_marker(path: &Path, deps: &BTreeSet<PathBuf>) -> Result<PathBuf, TraceErr> {
+    canonicalize(path).map_err(|e| if e.kind() == NotFound && !deps.contains(path) { Uncacheable } else { io_trace_err(e) })
+}
+
+pub(crate) fn stderr_search_dirs(cwd: &Path, stderr: &[u8]) -> Vec<PathBuf> {
+    let mut s = Search::default();
+    let _ = from_utf8(stderr).map(|t| s.roots(cwd, t));
+    s.identities.into_keys().chain(s.absent).collect()
 }
 
 impl Search {
@@ -83,20 +94,29 @@ impl Search {
         &self.absent
     }
 
+    pub(crate) fn dir_paths(&self) -> Vec<PathBuf> {
+        self.identities
+            .iter()
+            .filter(|(_, x)| x.2)
+            .map(|(p, _)| p.clone())
+            .chain(self.absent.iter().filter_map(|p| p.parent().map(Path::to_path_buf)))
+            .collect()
+    }
+
     pub(crate) fn unchanged(&self) -> bool {
         self.absent.iter().all(|p| matches!(p.try_exists(), Ok(false)))
-            && self.identities.iter().all(|(path, &(dev, ino, is_dir))| {
-                fs::metadata(path).is_ok_and(|m| identity(&m) == (dev, ino) && if is_dir { m.is_dir() } else { m.is_file() })
+            && self.identities.iter().all(|(p, &(d, i, dir))| {
+                metadata(p).is_ok_and(|m| identity(&m) == (d, i) && if dir { m.is_dir() } else { m.is_file() })
             })
     }
 
-    fn stat(&mut self, path: &Path) -> Lookup<fs::Metadata> {
+    fn stat(&mut self, path: &Path) -> Lookup<Metadata> {
         if self.absent.contains(path) {
             return Ok(None);
         }
-        match fs::metadata(path) {
-            Ok(meta) => Ok(Some(meta)),
-            Err(e) if e.kind() == ErrorKind::NotFound => {
+        match metadata(path) {
+            Ok(m) => Ok(Some(m)),
+            Err(e) if e.kind() == NotFound => {
                 self.absent.insert(path.into());
                 Ok(None)
             }
@@ -104,12 +124,12 @@ impl Search {
         }
     }
 
-    fn pin_meta(&mut self, path: PathBuf, meta: &fs::Metadata, dir: bool) -> Result<(), TraceErr> {
-        if let Some(&(_, _, was_dir)) = self.identities.get(&path) {
-            return if was_dir == dir { Ok(()) } else { Err(Uncacheable) };
+    fn pin_meta(&mut self, path: PathBuf, meta: &Metadata, dir: bool) -> Result<(), TraceErr> {
+        if let Some(w) = self.identities.get(&path) {
+            return if w.2 == dir { Ok(()) } else { Err(Uncacheable) };
         }
         if if dir { !meta.is_dir() } else { !meta.is_file() } {
-            return Err(Uncacheable); // For example an Xcode header map in the search list.
+            return Err(Uncacheable);
         }
         let (dev, ino) = identity(meta);
         self.identities.insert(path, (dev, ino, dir));
@@ -122,40 +142,51 @@ impl Search {
     }
 
     fn roots(&mut self, cwd: &Path, stderr: &str) -> Result<Vec<Root>, TraceErr> {
-        let mut lines = stderr.lines();
+        let (mut lines, mut ok) = (stderr.lines(), true);
         loop {
             let line = unc(lines.next())?;
             if line == "#include \"...\" search starts here:" {
                 break;
             }
-            if let Some(name) = line.strip_prefix("ignoring nonexistent directory \"") {
-                self.absent.insert(cwd.join(unc(name.strip_suffix('"'))?));
-            } else if let Some(name) = line.strip_prefix("ignoring duplicate directory \"").and_then(|r| r.strip_suffix('"')) {
-                self.pin(&cwd.join(name), true)?;
+            if let Some((miss, inner)) = line
+                .strip_prefix("ignoring nonexistent directory \"")
+                .map(|r| (true, r))
+                .or_else(|| line.strip_prefix("ignoring duplicate directory \"").map(|r| (false, r)))
+                .and_then(|(m, r)| r.strip_suffix('"').map(|i| (m, i)))
+            {
+                if inner.contains('"') {
+                    ok = false;
+                    continue;
+                }
+                let p = cwd.join(inner);
+                if miss {
+                    self.absent.insert(p);
+                } else {
+                    self.pin(&p, true)?;
+                }
             } else if line.contains("duplicates a system directory") {
-                // In this case Clang reports the retained system name twice
-                // and omits the original, potentially symlinked user root.
-                return Err(Uncacheable);
+                ok = false;
             }
         }
-        let mut roots = Vec::new();
-        let mut quote_only = true;
+        let (mut res, mut quote_only) = (Vec::new(), true);
         for line in lines {
             match line {
                 "#include <...> search starts here:" if quote_only => quote_only = false,
-                "End of search list." if !quote_only => return Ok(roots),
+                "End of search list." if !quote_only => return if ok { Ok(res) } else { Err(Uncacheable) },
                 _ => {
                     let name = unc(line.strip_prefix(' '))?;
-                    if name.ends_with(" (headermap)") {
-                        return Err(Uncacheable);
+                    if name.ends_with(" (headermap)") || name.contains('"') {
+                        ok = false;
+                        continue;
                     }
-                    let framework = name.strip_suffix(" (framework directory)");
-                    if framework.is_some() && cwd.join(name).try_exists().map_err(io_trace_err)? {
-                        return Err(Uncacheable); // A literal suffix in an ordinary -I path is ambiguous.
+                    let fw = name.strip_suffix(" (framework directory)");
+                    if fw.is_some() && cwd.join(name).try_exists().map_err(io_trace_err)? {
+                        ok = false;
+                        continue;
                     }
-                    let path = cwd.join(framework.unwrap_or(name));
+                    let path = cwd.join(fw.unwrap_or(name));
                     self.pin(&path, true)?;
-                    roots.push(Root { path, framework: framework.is_some(), quote_only });
+                    res.push(Root { path, framework: fw.is_some(), quote_only });
                 }
             }
         }
@@ -213,6 +244,7 @@ impl Search {
         Ok(Some(None))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_from(
         &mut self,
         roots: &[Root],
@@ -220,16 +252,23 @@ impl Search {
         origin: Option<&Path>,
         include_stack: &[PathBuf],
         is_quoted: bool,
+        msvc_include: bool,
         name: &Path,
     ) -> Lookup<(PathBuf, Option<i32>)> {
         if matches!(name.components().next(), Some(Component::RootDir | Component::Prefix(_))) {
             return Err(Uncacheable);
         }
         let is_plain = is_plain_rel(name);
-        if let Some(dir) = origin
-            && self.has_header(dir, name)?.is_some()
-        {
-            return Ok(Some((dir.join(name), None)));
+        let mut checked = Vec::new();
+        let ancestors = (msvc_include && is_quoted).then(|| include_stack.iter().rev().filter_map(|p| p.parent()));
+        for dir in origin.into_iter().chain(ancestors.into_iter().flatten()) {
+            if checked.contains(&dir) {
+                continue;
+            }
+            if self.has_header(dir, name)?.is_some() {
+                return Ok(Some((dir.join(name), None)));
+            }
+            checked.push(dir);
         }
         let mut parts = name.components();
         let first = is_plain.then(|| parts.next().and_then(|c| c.as_os_str().to_str())).flatten();
@@ -255,7 +294,7 @@ impl Search {
             }
         }
         if let Some(first) = fw_target {
-            let mut seen_outer: Vec<&Path> = Vec::new();
+            let mut seen_outer = Vec::new();
             for inc in include_stack.iter().rev() {
                 let Some(outer) = Self::outermost_framework(inc) else { continue };
                 if seen_outer.contains(&outer) {
@@ -277,14 +316,6 @@ impl Search {
     }
 }
 
-fn path_modified_after(path: &Path, started: SystemTime) -> bool {
-    let Ok(dur) = started.duration_since(UNIX_EPOCH) else { return true };
-    let Ok(meta) = fs::metadata(path) else { return false };
-    let key = FileStatKey::of(&meta);
-    let mark = (dur.as_secs() as i64, dur.subsec_nanos() as i64);
-    (key.mtime_secs, key.mtime_nanos as i64) > mark || (key.ctime_secs, key.ctime_nanos) > mark
-}
-
 /// Transient compiler search state used during lookup to resolve literal `__has_include` probes
 /// and verify `-dI` vs `-MD` before finalizing `Search`.
 #[cfg_attr(test, derive(Debug))]
@@ -295,6 +326,7 @@ pub(crate) struct TraceState {
     probed: BTreeSet<PathBuf>,
     dependencies: BTreeSet<PathBuf>,
     header_roots: BTreeMap<PathBuf, i32>,
+    msvc_include: bool,
 }
 
 impl TraceState {
@@ -307,7 +339,7 @@ impl TraceState {
     pub(crate) fn record_probe(&mut self, probe: &IncludeProbe) -> Result<(), TraceErr> {
         let file = unc(probe.include_stack.last())?;
         let name = Path::new(&probe.name);
-        if !is_plain_rel(name) {
+        if !is_plain_rel(name) || (probe.is_next && probe.is_quoted && self.msvc_include) {
             return Err(Uncacheable);
         }
         let (start_idx, origin) = if probe.is_next {
@@ -319,9 +351,15 @@ impl TraceState {
         } else {
             (0, if probe.is_quoted { Some(unc(file.parent())?) } else { None })
         };
-        if let Some((path, _)) =
-            self.search.resolve_from(&self.roots, start_idx, origin, &probe.include_stack, probe.is_quoted, name)?
-        {
+        if let Some((path, _)) = self.search.resolve_from(
+            &self.roots,
+            start_idx,
+            origin,
+            &probe.include_stack,
+            probe.is_quoted,
+            self.msvc_include,
+            name,
+        )? {
             self.search.pin(&path, false)?;
             self.probed.insert(normalize_lexical(&path));
         }
@@ -331,15 +369,13 @@ impl TraceState {
     /// Verify every `-dI` include is in `-MD` and every `-MD` dependency is accounted for by
     /// `-dI`, forced `-include`, metadata deps, or a literal `__has_include` probe, then pin all.
     pub(crate) fn finish(mut self) -> Result<Search, TraceErr> {
-        let canon_set = |paths: &BTreeSet<PathBuf>| paths.iter().map(|p| canon(p)).collect::<Result<BTreeSet<_>, _>>();
-        let seen_canon = canon_set(&self.seen)?;
-        let deps_canon = canon_set(&self.dependencies)?;
-        let probed_canon = canon_set(&self.probed)?;
-        if !seen_canon.is_subset(&deps_canon) || !deps_canon.iter().all(|d| seen_canon.contains(d) || probed_canon.contains(d)) {
+        let cs = |ps: &BTreeSet<PathBuf>| ps.iter().map(|p| canon(p)).collect::<Result<BTreeSet<_>, _>>();
+        let (seen, deps, probed) = (cs(&self.seen)?, cs(&self.dependencies)?, cs(&self.probed)?);
+        if !seen.is_subset(&deps) || !deps.iter().all(|d| seen.contains(d) || probed.contains(d)) {
             return Err(Uncacheable);
         }
-        for path in &self.dependencies {
-            self.search.pin(path, false)?;
+        for p in &self.dependencies {
+            self.search.pin(p, false)?;
         }
         Ok(self.search)
     }
@@ -356,6 +392,7 @@ pub(crate) fn trace(
     isysroot: Option<&Path>,
     content_paths: &[PathBuf],
     prep_started: Option<SystemTime>,
+    msvc_include: bool,
 ) -> Result<TraceState, TraceErr> {
     let mut search = Search::default();
     // An absent SDKROOT can be ignored without any diagnostic from the driver.
@@ -364,6 +401,9 @@ pub(crate) fn trace(
     }
     let stderr_str = from_utf8(stderr).map_err(|_| Uncacheable)?;
     let is_clang = stderr_str.contains("clang -cc1") || stderr_str.contains("clang version ");
+    let msvc_include = msvc_include
+        || (is_clang
+            && stderr_str.lines().any(|l| l.contains("-cc1") && l.split_whitespace().any(|t| t == "-fms-compatibility")));
     let roots = search.roots(cwd, stderr_str)?;
     let dependencies: BTreeSet<_> = deps.iter().map(|p| normalize_lexical(&cwd.join(p))).collect();
     let deps_canon: BTreeSet<_> = dependencies.iter().map(|p| canon(p)).collect::<Result<_, _>>()?;
@@ -371,21 +411,21 @@ pub(crate) fn trace(
     // Clang emits SDKSettings.json and content-flagged config files in `-MD` without `-dI` lines.
     // The SDK root may come from an explicit `-isysroot` flag or the driver's implicit `-cc1 -isysroot`.
     let mut toks = stderr_str.split_whitespace();
-    let implicit_sysroot = toks.find(|&t| t == "-isysroot").and_then(|_| toks.next()).map(|s| cwd.join(s.trim_matches('"')));
+    let imp = toks.find(|&t| t == "-isysroot").and_then(|_| toks.next()).map(|s| cwd.join(s.trim_matches('"')));
     for p in isysroot
         .map(PathBuf::from)
         .into_iter()
-        .chain(implicit_sysroot)
+        .chain(imp)
         .map(|s| s.join("SDKSettings.json"))
         .chain(content_paths.iter().cloned())
         .map(|p| normalize_lexical(&p))
     {
-        match fs::canonicalize(&p) {
+        match canonicalize(&p) {
             Ok(c) if deps_canon.contains(&c) => {
                 search.pin(&p, false)?;
                 seen.insert(p);
             }
-            Err(e) if e.kind() != ErrorKind::NotFound => return Err(io_trace_err(e)),
+            Err(e) if e.kind() != NotFound => return Err(io_trace_err(e)),
             _ => {}
         }
     }
@@ -404,9 +444,8 @@ pub(crate) fn trace(
         Ok(norm)
     };
     let main_input = record_seen(cwd.join(input), None)?;
-
-    let is_virt = |s: &str| matches!(s, "<built-in>" | "<command line>" | "<command-line>");
-    let same = |a: &Path, b: &Path| -> Result<bool, TraceErr> { Ok(a == b || canon(a)? == canon(b)?) };
+    let same_marker =
+        |a: &Path, b: &Path| -> Result<bool, TraceErr> { Ok(a == b || canon(a)? == canon_marker(b, &dependencies)?) };
     let mut stack = vec![(main_input, None)];
     let mut pending_root: Option<(PathBuf, Option<i32>)> = None;
     for line in from_utf8(stdout).map_err(|_| Uncacheable)?.lines() {
@@ -414,11 +453,10 @@ pub(crate) fn trace(
         if let Some(marker) = directive.strip_prefix(' ')
             && marker.starts_with(|c: char| c.is_ascii_digit())
         {
-            let (_, rest) = unc(marker.split_once('"'))?;
-            let (file, flags) = unc(rest.split_once('"'))?;
+            let (file, kind) = unc(parse_line_marker(marker))?;
             let virt = is_virt(file);
             let fpath = if virt { PathBuf::from(file) } else { normalize_lexical(&cwd.join(file)) };
-            match flags.split_whitespace().next() {
+            match kind {
                 Some("1") => {
                     let r_idx = if !is_clang
                         && pending_root.is_none()
@@ -426,16 +464,23 @@ pub(crate) fn trace(
                         && fpath.file_name() == Some(OsStr::new("stdc-predef.h"))
                     {
                         let (resolved, idx) =
-                            unc(search.resolve_from(&roots, 0, None, &[], false, Path::new("stdc-predef.h"))?)?;
-                        if !same(&resolved, &fpath)? {
+                            unc(search.resolve_from(&roots, 0, None, &[], false, false, Path::new("stdc-predef.h"))?)?;
+                        if !same_marker(&resolved, &fpath)? {
                             return Err(Uncacheable);
                         }
                         record_seen(resolved, idx)?;
                         idx
                     } else if !virt {
                         match pending_root.take() {
-                            Some(p) if same(&p.0, &fpath)? => p.1,
-                            Some(p) if prep_started.is_some_and(|t| path_modified_after(&p.0, t)) => return Err(Retryable),
+                            Some(p) if same_marker(&p.0, &fpath)? => p.1,
+                            Some(p)
+                                if prep_started.is_some_and(|t| {
+                                    metadata(&p.0)
+                                        .is_ok_and(|m| stat_tainted_during_prep(&FileStatKey::of(&m), t, SystemTime::now()))
+                                }) =>
+                            {
+                                return Err(Retryable);
+                            }
                             _ => None,
                         }
                     } else {
@@ -452,7 +497,7 @@ pub(crate) fn trace(
                 continue;
             }
             let top = &unc(stack.last())?.0;
-            if if virt { top != &fpath } else { !same(top, &fpath)? } {
+            if if virt { top != &fpath } else { !same_marker(top, &fpath)? } {
                 return Err(Uncacheable);
             }
         } else if let Some(inc) = directive.strip_suffix(" /* clang -E -dI */").or_else(|| (!is_clang).then_some(directive)) {
@@ -470,8 +515,12 @@ pub(crate) fn trace(
             } else {
                 (true, unc(spelling.strip_prefix('"').and_then(|s| s.strip_suffix('"')))?)
             };
+            if is_next && is_quoted && msvc_include {
+                return Err(Uncacheable);
+            }
+            let inc_stack: Vec<_> = stack.iter().filter(|(p, _)| !is_virt_path(p)).map(|(p, _)| p.clone()).collect();
             let (parent_path, parent_idx) = unc(stack.last())?;
-            let parent_virt = parent_path.to_str().is_some_and(is_virt);
+            let parent_virt = is_virt_path(parent_path);
             let (start_idx, origin) = if parent_virt {
                 (0, is_quoted.then_some(cwd))
             } else if is_next && let Some(i) = *parent_idx {
@@ -480,14 +529,18 @@ pub(crate) fn trace(
                 }
                 (i as usize + 1, None)
             } else {
-                if !is_next && is_quoted && !deps_canon.contains(&canon(parent_path)?) {
-                    return Err(Uncacheable);
+                if !is_next && is_quoted {
+                    let extra = if msvc_include { inc_stack.as_slice() } else { &[] };
+                    for p in std::iter::once(parent_path).chain(extra) {
+                        if !deps_canon.contains(&canon(p)?) {
+                            return Err(Uncacheable);
+                        }
+                    }
                 }
                 (0, is_quoted.then(|| parent_path.parent()).flatten())
             };
-            let inc_stack: Vec<PathBuf> =
-                stack.iter().filter(|(p, _)| !p.to_str().is_some_and(is_virt)).map(|(p, _)| p.clone()).collect();
-            let resolved_opt = search.resolve_from(&roots, start_idx, origin, &inc_stack, is_quoted, Path::new(raw_name))?;
+            let resolved_opt =
+                search.resolve_from(&roots, start_idx, origin, &inc_stack, is_quoted, msvc_include, Path::new(raw_name))?;
             let (resolved, root_idx) = match resolved_opt {
                 Some(pair) => pair,
                 None if !dependencies.iter().all(|p| p.exists()) => return Err(Retryable),
@@ -503,12 +556,13 @@ pub(crate) fn trace(
     if stack.len() != 1 {
         return Err(Uncacheable);
     }
-    Ok(TraceState { search, roots, seen, probed: BTreeSet::new(), dependencies, header_roots })
+    Ok(TraceState { search, roots, seen, probed: BTreeSet::new(), dependencies, header_roots, msvc_include })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn unobservable_arg_queries_are_rejected() {
@@ -536,7 +590,7 @@ mod tests {
         }
         let input = Path::new("input.c");
         let run = |txt: &[u8], d: &[u8], sdk: Option<&str>| {
-            trace(&cwd, input, &deps, txt, d, sdk, None, &[], None).ok().and_then(|s| s.finish().ok())
+            trace(&cwd, input, &deps, txt, d, sdk, None, &[], None, false).ok()?.finish().ok()
         };
         let search = run(trace_text.as_bytes(), dirs, None).unwrap();
         assert_eq!(
@@ -590,10 +644,9 @@ mod tests {
             "# 2 \"input.cc\" 2\n",
         );
         let deps = vec!["input.cc".to_string(), "gen/stamp.h".to_string(), "r1/stdint.h".to_string(), "r3/stdint.h".to_string()];
-        let search = trace(&cwd, Path::new("input.cc"), &deps, trace_text.as_bytes(), dirs, None, None, &[], None)
-            .ok()
-            .and_then(|s| s.finish().ok())
+        let st = trace(&cwd, Path::new("input.cc"), &deps, trace_text.as_bytes(), dirs, None, None, &[], None, false)
             .expect("include_next + forced -include should trace cleanly");
+        let search = st.finish().expect("include_next + forced -include should finish cleanly");
         assert!(search.absent.contains(&cwd.join("r2/stdint.h")));
         assert!(search.unchanged());
         fs::write(cwd.join("r2/stdint.h"), []).unwrap();
@@ -620,7 +673,7 @@ mod tests {
             IncludeProbe { is_next: false, is_quoted: false, name: "inactive.h".into(), include_stack: vec![input.clone()] };
 
         let deps = vec!["input.cc".to_string(), "inc/active.h".to_string()];
-        let mut st = trace(&cwd, Path::new("input.cc"), &deps, trace_text, dirs, None, None, &[], None).unwrap();
+        let mut st = trace(&cwd, Path::new("input.cc"), &deps, trace_text, dirs, None, None, &[], None, false).unwrap();
         st.record_probe(&active_probe).unwrap();
         st.record_probe(&inactive_probe).unwrap();
         let search = st.finish().expect("active and inactive probes should finish cleanly");
@@ -630,7 +683,8 @@ mod tests {
         fs::write(&inactive, []).unwrap();
 
         let deps_extra = vec!["input.cc".to_string(), "inc/active.h".to_string(), "inc/extra.h".to_string()];
-        let mut st_extra = trace(&cwd, Path::new("input.cc"), &deps_extra, trace_text, dirs, None, None, &[], None).unwrap();
+        let mut st_extra =
+            trace(&cwd, Path::new("input.cc"), &deps_extra, trace_text, dirs, None, None, &[], None, false).unwrap();
         st_extra.record_probe(&active_probe).unwrap();
         assert!(st_extra.finish().is_err(), "unexplained dep in -MD must fail closed");
         fs::remove_dir_all(cwd).unwrap();
@@ -647,10 +701,9 @@ mod tests {
         let trace_text =
             concat!("# 1 \"input.cc\"\n", "#include <ios> /* clang -E -dI */\n", "# 1 \"r2/ios\" 1\n", "# 2 \"input.cc\" 2\n",);
         let deps = vec!["input.cc".to_string(), "r2/ios".to_string()];
-        let mut search = trace(&cwd, Path::new("input.cc"), &deps, trace_text.as_bytes(), dirs, None, None, &[], None)
-            .ok()
-            .and_then(|s| s.finish().ok())
-            .expect("directory matching header name in r1 should continue to r2/ios");
+        let st = trace(&cwd, Path::new("input.cc"), &deps, trace_text.as_bytes(), dirs, None, None, &[], None, false)
+            .expect("directory matching header name in r1 should trace cleanly");
+        let mut search = st.finish().expect("directory matching header name in r1 should continue to r2/ios");
         assert!(search.unchanged());
         fs::remove_dir(cwd.join("r1/ios")).unwrap();
         fs::write(cwd.join("r1/ios"), []).unwrap();
@@ -680,10 +733,9 @@ mod tests {
             "# 2 \"sub/input.cc\" 2\n",
         );
         let deps = vec!["sub/input.cc".to_string(), "dir2/shared/cfg.h".to_string()];
-        let search = trace(&cwd, Path::new("sub/input.cc"), &deps, trace_text.as_bytes(), dirs, None, None, &[], None)
-            .ok()
-            .and_then(|s| s.finish().ok())
-            .expect("relative ../ include should resolve across non-framework roots");
+        let st = trace(&cwd, Path::new("sub/input.cc"), &deps, trace_text.as_bytes(), dirs, None, None, &[], None, false)
+            .expect("relative ../ include should trace cleanly");
+        let search = st.finish().expect("relative ../ include should resolve across non-framework roots");
         assert!(search.unchanged());
         fs::create_dir_all(cwd.join("dir1/shared")).unwrap();
         fs::write(cwd.join("dir1/shared/cfg.h"), []).unwrap();
@@ -717,7 +769,7 @@ mod tests {
             "# 3 \"main.c\" 2\n",
         );
         let deps = vec!["main.c".to_string(), "sys/stdc-predef.h".to_string(), "inc/sub/h.h".to_string()];
-        let mut st = trace(&cwd, Path::new("main.c"), &deps, gcc_stdout.as_bytes(), dirs, None, None, &[], None)
+        let mut st = trace(&cwd, Path::new("main.c"), &deps, gcc_stdout.as_bytes(), dirs, None, None, &[], None, false)
             .expect("GCC -E -v -dI trace with stdc-predef.h should succeed");
         // ENOTDIR `<ver/opt.h>` fails closed as Uncacheable (never collapsed to Absent).
         let enotdir =
@@ -757,7 +809,7 @@ mod tests {
         };
 
         // Absent Foo.framework/Frameworks invalidates once subframework header is created.
-        let mut st = trace(&cwd, Path::new("main.c"), &deps, trace_text.as_bytes(), dirs, None, None, &[], None).unwrap();
+        let mut st = trace(&cwd, Path::new("main.c"), &deps, trace_text.as_bytes(), dirs, None, None, &[], None, false).unwrap();
         st.record_probe(&probe).unwrap();
         let search = st.finish().unwrap();
         assert!(search.unchanged());
@@ -772,26 +824,27 @@ mod tests {
             name: "Bar/opt.h".into(),
             include_stack: vec![cwd.join("main.c"), foo_h.clone(), plain_h.clone()],
         };
-        let mut st2 = trace(&cwd, Path::new("main.c"), &deps, trace_text.as_bytes(), dirs, None, None, &[], None).unwrap();
+        let mut st2 = trace(&cwd, Path::new("main.c"), &deps, trace_text.as_bytes(), dirs, None, None, &[], None, false).unwrap();
         st2.record_probe(&plain_probe).unwrap();
         assert!(st2.finish().unwrap().unchanged());
 
         // .system_framework inside enclosing or subframework fails closed as Uncacheable.
         fs::write(cwd.join("fw/Foo.framework/Frameworks/Bar.framework/.system_framework"), []).unwrap();
-        let mut st3 = trace(&cwd, Path::new("main.c"), &deps, trace_text.as_bytes(), dirs, None, None, &[], None).unwrap();
+        let mut st3 = trace(&cwd, Path::new("main.c"), &deps, trace_text.as_bytes(), dirs, None, None, &[], None, false).unwrap();
         assert_eq!(st3.record_probe(&probe), Err(TraceErr::Uncacheable));
         fs::remove_file(cwd.join("fw/Foo.framework/Frameworks/Bar.framework/.system_framework")).unwrap();
 
         // Subframework containing its own Frameworks/ dir fails closed as Uncacheable.
         fs::create_dir_all(cwd.join("fw/Foo.framework/Frameworks/Bar.framework/Frameworks")).unwrap();
-        let mut st_deep = trace(&cwd, Path::new("main.c"), &deps, trace_text.as_bytes(), dirs, None, None, &[], None).unwrap();
+        let mut st_deep =
+            trace(&cwd, Path::new("main.c"), &deps, trace_text.as_bytes(), dirs, None, None, &[], None, false).unwrap();
         assert_eq!(st_deep.record_probe(&probe), Err(TraceErr::Uncacheable));
         fs::remove_dir(cwd.join("fw/Foo.framework/Frameworks/Bar.framework/Frameworks")).unwrap();
 
         // Headermap search entry fails closed as Uncacheable (not Retryable).
         let hmap_dirs = b"#include \"...\" search starts here:\n#include <...> search starts here:\n foo.hmap (headermap)\nEnd of search list.\n";
         assert_eq!(
-            trace(&cwd, Path::new("main.c"), &deps, trace_text.as_bytes(), hmap_dirs, None, None, &[], None).err(),
+            trace(&cwd, Path::new("main.c"), &deps, trace_text.as_bytes(), hmap_dirs, None, None, &[], None, false).err(),
             Some(TraceErr::Uncacheable)
         );
 
@@ -823,7 +876,7 @@ mod tests {
             "fw/A.framework/Frameworks/B.framework/Headers/B.h".into(),
             "fw/A.framework/Frameworks/C.framework/Headers/opt.h".into(),
         ];
-        let n_st = trace(&cwd, Path::new("main.c"), &n_deps, n_trace.as_bytes(), dirs, None, None, &[], None).unwrap();
+        let n_st = trace(&cwd, Path::new("main.c"), &n_deps, n_trace.as_bytes(), dirs, None, None, &[], None, false).unwrap();
         assert!(n_st.finish().unwrap().unchanged());
 
         // Transient shadow created after prep_started returns Retryable, not Uncacheable.
@@ -837,15 +890,54 @@ mod tests {
             concat!("# 1 \"main.c\"\n", "#include <x.h> /* clang -E -dI */\n", "# 1 \"s2/x.h\" 1\n", "# 2 \"main.c\" 2\n",);
         let s_deps = vec!["main.c".to_string(), "s2/x.h".to_string()];
         assert_eq!(
-            trace(&cwd, Path::new("main.c"), &s_deps, s_trace.as_bytes(), s_dirs, None, None, &[], Some(before)).err(),
+            trace(&cwd, Path::new("main.c"), &s_deps, s_trace.as_bytes(), s_dirs, None, None, &[], Some(before), false).err(),
             Some(TraceErr::Retryable)
         );
 
         // P2-12: transient IO error inside trace returns Retryable, not Uncacheable.
         let missing_deps = vec!["main.c".to_string(), "does/not/exist.h".to_string()];
         assert_eq!(
-            trace(&cwd, Path::new("main.c"), &missing_deps, b"# 1 \"main.c\"\n", dirs, None, None, &[], None).err(),
+            trace(&cwd, Path::new("main.c"), &missing_deps, b"# 1 \"main.c\"\n", dirs, None, None, &[], None, false).err(),
             Some(TraceErr::Retryable)
+        );
+
+        // P2-7: MSVC target searches every ancestor includer directory on include_stack.
+        fs::create_dir_all(cwd.join("m1")).unwrap();
+        fs::create_dir_all(cwd.join("m2")).unwrap();
+        fs::write(cwd.join("m1/a.h"), []).unwrap();
+        fs::write(cwd.join("m2/b.h"), []).unwrap();
+        let m_dirs = b"#include \"...\" search starts here:\n#include <...> search starts here:\nEnd of search list.\n";
+        let m_trace = concat!(
+            "# 1 \"main.c\"\n",
+            "#include \"m1/a.h\" /* clang -E -dI */\n",
+            "# 1 \"m1/a.h\" 1\n",
+            "#include \"../m2/b.h\" /* clang -E -dI */\n",
+            "# 1 \"m1/../m2/b.h\" 1\n",
+            "# 2 \"m1/a.h\" 2\n",
+            "# 2 \"main.c\" 2\n",
+        );
+        let m_deps = vec!["main.c".into(), "m1/a.h".into(), "m2/b.h".into()];
+        let mut m_st =
+            trace(&cwd, Path::new("main.c"), &m_deps, m_trace.as_bytes(), m_dirs, None, None, &[], None, true).unwrap();
+        let m_probe = IncludeProbe {
+            is_next: false,
+            is_quoted: true,
+            name: "opt.h".into(),
+            include_stack: vec![cwd.join("main.c"), cwd.join("m1/a.h"), cwd.join("m2/b.h")],
+        };
+        m_st.record_probe(&m_probe).unwrap();
+        let m_search = m_st.finish().unwrap();
+        assert!(m_search.absent.contains(&cwd.join("m1/opt.h")), "expected ancestor m1/opt.h pinned");
+        assert!(m_search.unchanged());
+        fs::write(cwd.join("m1/opt.h"), []).unwrap();
+        assert!(!m_search.unchanged(), "creating ancestor m1/opt.h must invalidate MSVC probe");
+
+        // P2-8: missing #line presumed filename returns Uncacheable (not Retryable).
+        let l_trace = b"# 1 \"main.c\"\n# 1 \"grammar.y\"\n";
+        let l_deps = vec!["main.c".into()];
+        assert_eq!(
+            trace(&cwd, Path::new("main.c"), &l_deps, l_trace, dirs, None, None, &[], None, false).err(),
+            Some(TraceErr::Uncacheable)
         );
 
         fs::remove_dir_all(cwd).unwrap();
